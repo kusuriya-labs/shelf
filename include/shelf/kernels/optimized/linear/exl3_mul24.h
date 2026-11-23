@@ -93,6 +93,9 @@ hipError_t launch_exl3_mul24_prefill_super64_fused(
     const int32_t* slots, const uint16_t* svh, void* out, uint32_t out_row_stride,
     uint32_t rows, uint32_t n, uint32_t k, hipStream_t stream);
 
+hipError_t launch_exl3_mul24_recon_wmma(
+    const uint16_t* trellis, uint32_t bits, int8_t* dense, uint32_t n, uint32_t k, hipStream_t stream, bool input_k_major = false);
+
 
 // (128 output columns each).
 
