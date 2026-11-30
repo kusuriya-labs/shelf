@@ -94,6 +94,7 @@ struct Config {
     uint32_t rows = 8;
     bool fp8 = false;
     bool prefill = false;
+    bool compare_fp8_prefill = false;
     bool zero_k = false;
     bool zero_v = false;
     float scale = 0.125f;
@@ -174,6 +175,7 @@ bool run_case(const Config& cfg, const char* label) {
             const uint32_t cap = cfg.page_tokens * cfg.num_pages;
             pos = cfg.visible_override > 1u ? cfg.visible_override - 1u : 0u;
             if (pos > cap - 1u) pos = cap - 1u;
+            if (cfg.compare_fp8_prefill) pos -= cfg.rows - 1u - r;
         }
         row_pos[r] = pos;
     }
@@ -195,7 +197,10 @@ bool run_case(const Config& cfg, const char* label) {
         }
     }
 
-    std::vector<uint16_t> q(q_elems);
+    const size_t q_alloc_elems = cfg.compare_fp8_prefill
+        ? static_cast<size_t>((cfg.rows + 63u) / 64u * 64u) * q_features
+        : q_elems;
+    std::vector<uint16_t> q(q_alloc_elems);
     for (size_t i = 0; i < q_elems; ++i)
         q[i] = bf16_bits((rng1k(cfg.seed * 9000u + i)) / 128.0);
 
@@ -313,7 +318,7 @@ bool run_case(const Config& cfg, const char* label) {
     }
 
     std::vector<float> ref(static_cast<size_t>(cfg.rows) * q_features, 0.0f);
-    for (uint32_t r = 0; r < cfg.rows; ++r) {
+    for (uint32_t r = 0; !cfg.compare_fp8_prefill && r < cfg.rows; ++r) {
         const uint32_t slot = row_seq[r];
         std::vector<uint32_t> keys;
         if (cfg.tree) {
@@ -408,7 +413,7 @@ bool run_case(const Config& cfg, const char* label) {
     Dev d;
     bool ok = true;
     const size_t pool_bytes = cfg.fp8 ? pool_elems : pool_elems * 2;
-    if (hipMalloc(&d.q, q_elems * 2) != hipSuccess) ok = false;
+    if (hipMalloc(&d.q, q_alloc_elems * 2) != hipSuccess) ok = false;
     if (hipMalloc(&d.out, q_elems * 4) != hipSuccess) ok = false;
     if (hipMalloc(&d.row_seq, cfg.rows * 4) != hipSuccess) ok = false;
     if (hipMalloc(&d.row_pos, cfg.rows * 4) != hipSuccess) ok = false;
@@ -427,7 +432,7 @@ bool run_case(const Config& cfg, const char* label) {
     }
     if (!ok) { std::printf("FAIL: %s alloc\n", label); free_dev(d); check(false, label); return false; }
 
-    if (hipMemcpy(d.q, q.data(), q_elems * 2, hipMemcpyHostToDevice) != hipSuccess) ok = false;
+    if (hipMemcpy(d.q, q.data(), q_alloc_elems * 2, hipMemcpyHostToDevice) != hipSuccess) ok = false;
     if (hipMemset(d.out, 0, q_elems * 4) != hipSuccess) ok = false;
     if (hipMemcpy(d.row_seq, row_seq.data(), cfg.rows * 4, hipMemcpyHostToDevice) != hipSuccess) ok = false;
     if (hipMemcpy(d.row_pos, row_pos.data(), cfg.rows * 4, hipMemcpyHostToDevice) != hipSuccess) ok = false;
@@ -483,6 +488,36 @@ bool run_case(const Config& cfg, const char* label) {
         c.mask_block_shift = cfg.mask_block_shift;
     }
 
+    const auto launch_fp8_prefill = [&](uint32_t max_visible) {
+        return ::shelf::kernel::launch_attention_paged_prefill_fp8_e4m3(
+            c, static_cast<const fp8*>(d.k_pool), static_cast<const fp8*>(d.v_pool),
+            static_cast<const float*>(d.k_scale), static_cast<const float*>(d.v_scale),
+            0, max_visible);
+    };
+    if (cfg.compare_fp8_prefill) {
+        using DType = ::shelf::kernel::PagedAttentionOutputDType;
+        for (const DType dtype : {DType::F32, DType::BF16}) {
+            c.output_dtype = dtype;
+            const size_t bytes = q_elems * (dtype == DType::F32 ? 4u : 2u);
+            std::vector<uint8_t> baseline(bytes), candidate(bytes);
+            const bool same =
+                hipMemset(d.out, 0xa5, bytes) == hipSuccess &&
+                launch_fp8_prefill(0u) == hipSuccess &&
+                hipMemcpy(baseline.data(), d.out, bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+                hipMemset(d.out, 0x5a, bytes) == hipSuccess &&
+                launch_fp8_prefill(cfg.visible_override) == hipSuccess &&
+                hipMemcpy(candidate.data(), d.out, bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+                baseline == candidate;
+            char type_label[192];
+            std::snprintf(type_label, sizeof(type_label), "%s %s", label,
+                          dtype == DType::F32 ? "F32" : "BF16");
+            check(same, type_label);
+            ok = ok && same;
+        }
+        free_dev(d);
+        return ok;
+    }
+
     hipError_t h = hipSuccess;
     if (cfg.prefill && cfg.fp8) {
         if (!g_wmma12) {
@@ -490,9 +525,7 @@ bool run_case(const Config& cfg, const char* label) {
             ++skipped_cases;
             return true;
         }
-        h = ::shelf::kernel::launch_attention_paged_prefill_fp8_e4m3(
-            c, static_cast<const fp8*>(d.k_pool), static_cast<const fp8*>(d.v_pool),
-            static_cast<const float*>(d.k_scale), static_cast<const float*>(d.v_scale), 0);
+        h = launch_fp8_prefill(0u);
     } else if (cfg.prefill) {
         h = ::shelf::kernel::launch_attention_paged_prefill_bf16(
             c, static_cast<const bf16t*>(d.k_pool), static_cast<const bf16t*>(d.v_pool), 0);
@@ -1001,6 +1034,47 @@ int main() {
     run_case(c, "bf16 QSA MASKED DECODE qh=12 kvh=2 hd=256 page=64 vis=2048 blocks=512");
     c.fp8 = true;
     run_case(c, "fp8 QSA MASKED DECODE qh=12 kvh=2 hd=256 page=64 vis=2048 blocks=512");
+
+    c = Config{};
+    c.rows = 65;
+    c.q_heads = 24;
+    c.kv_heads = 4;
+    c.head_dim = 256;
+    c.page_tokens = 16;
+    c.num_pages = 257;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = c.num_pages;
+    c.max_sequences = 1;
+    c.visible_override = 4099;
+    c.fp8 = true;
+    c.prefill = true;
+    c.compare_fp8_prefill = true;
+    run_case(c, "fp8 two-head prefill bit exact");
+    c.q_heads = 12;
+    run_case(c, "fp8 prefill odd group fallback bit exact");
+    c.q_heads = 24;
+    c.mask_blocks = 1025;
+    c.mask_block_shift = 2;
+    run_case(c, "fp8 prefill QSA mask fallback bit exact");
+    c.mask_blocks = 0;
+    c.visible_override = 127;
+    run_case(c, "fp8 prefill short fallback bit exact");
+    c.num_pages = 513;
+    c.block_table_stride = c.num_pages;
+    c.rows = 64;
+    c.visible_override = 4096;
+    run_case(c, "fp8 two-head prefill full tile threshold bit exact");
+    c.rows = 128;
+    c.q_heads = 4;
+    c.kv_heads = 2;
+    c.visible_override = 4100;
+    run_case(c, "fp8 two-head prefill group2 bit exact");
+    c.rows = 96;
+    c.q_heads = 16;
+    c.kv_heads = 1;
+    c.visible_override = 8192;
+    run_case(c, "fp8 two-head prefill group16 partial tile full page bit exact");
 
     std::printf("\nResults: %d passed, %d failed, %d skipped\n", passed, failed, skipped_cases);
     if (failed == 0 && passed == 0)

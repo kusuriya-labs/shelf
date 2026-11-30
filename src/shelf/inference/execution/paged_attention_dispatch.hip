@@ -687,6 +687,7 @@ PhysicalResolveStatus append_prefill_region(
     const PagedAttentionResolvedArgs& a,
     const ::shelf::kernel::PagedAttentionCommonArgs& region,
     const HostExecutionContext& ctx,
+    uint32_t max_visible_tokens,
     PhysicalPagedAttentionPlan& out) {
     if (out.physical_count >= kPhysicalPagedAttentionMaxKernels)
         return PhysicalResolveStatus::NotApplicable;
@@ -695,6 +696,9 @@ PhysicalResolveStatus append_prefill_region(
     fill_prefill_pools(a, k);
     if (k.variant == PhysicalPagedAttentionVariant::Unsupported)
         return PhysicalResolveStatus::NotApplicable;
+    if (k.variant == PhysicalPagedAttentionVariant::Fp8E4M3Prefill &&
+        a.common.block_mask == nullptr)
+        k.max_visible_tokens = max_visible_tokens;
     if (k.variant == PhysicalPagedAttentionVariant::OctavePrefill &&
         ctx.decode_attn_partials != nullptr) {
         const uint64_t required =
@@ -798,7 +802,7 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
         }
         if (plan.use_prefill) {
             if (append_prefill_region(a, paged_region_mask(a.common, drop_mask), ctx,
-                                      out) != PhysicalResolveStatus::Applicable)
+                                      ctx.spec.max_visible_tokens, out) != PhysicalResolveStatus::Applicable)
                 return PhysicalResolveStatus::NotApplicable;
             return PhysicalResolveStatus::Applicable;
         }
@@ -866,8 +870,11 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
                 return PhysicalResolveStatus::NotApplicable;
             out.use_prefill = true;
         } else if (a.common.head_dim == 256u && d.row_count >= prefill_min_rows) {
+            const uint32_t max_visible =
+                d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL
+                    ? d.sequence_length : 0u;
             if (append_prefill_region(a, paged_region_mask(region, drop_mask), ctx,
-                                      out) != PhysicalResolveStatus::Applicable)
+                                      max_visible, out) != PhysicalResolveStatus::Applicable)
                 return PhysicalResolveStatus::NotApplicable;
             out.use_prefill = true;
         } else if (append_decode_region(a, paged_region_mask(region, drop_mask), ctx, out,
@@ -990,7 +997,8 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     reinterpret_cast<const ::shelf::kernel::fp8e4m3_storage_t*>(k.k_pool),
                     reinterpret_cast<const ::shelf::kernel::fp8e4m3_storage_t*>(k.v_pool),
                     reinterpret_cast<const float*>(k.k_scale_pool),
-                    reinterpret_cast<const float*>(k.v_scale_pool), stream);
+                    reinterpret_cast<const float*>(k.v_scale_pool), stream,
+                    k.max_visible_tokens);
                 break;
             case PhysicalPagedAttentionVariant::OctavePrefill:
                 if (k.partials != 0u) {

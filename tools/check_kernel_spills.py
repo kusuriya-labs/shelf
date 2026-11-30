@@ -20,6 +20,7 @@ KERNELS = {
     "src/shelf/kernels/optimized/linear/fp8.hip": "gemm_fp8_",
     "src/shelf/kernels/optimized/activation_quantize.hip": "activation_quantize_fp8_",
     "src/shelf/kernels/optimized/attention/paged_decode.hip": "fp8_impl",
+    "src/shelf/kernels/optimized/attention/paged_prefill.hip": "attention_paged_prefill_fp8_impl",
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
 }
 
@@ -27,6 +28,7 @@ LIMITS = {
     "gemm_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "activation_quantize_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "attention_paged_prefill_fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
@@ -79,7 +81,7 @@ def demangle(names):
 def analyze(source, command, workdir, keep):
     with tempfile.NamedTemporaryFile(suffix=".s", dir=workdir, delete=False) as tmp:
         asm_path = tmp.name
-    cmd = command + ["-S", "-o", asm_path]
+    cmd = command + ["--offload-device-only", "-S", "-o", asm_path]
     proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True)
     if proc.returncode != 0:
         Path(asm_path).unlink(missing_ok=True)
@@ -130,11 +132,13 @@ def main():
         if rows is None:
             failures.append(f"{source}: compile failed\n{err}")
             continue
-        for row in rows:
-            if prefix not in row["name"]:
-                continue
+        matched = [row for row in rows if prefix in row["name"]]
+        if not matched:
+            failures.append(f"{source}: {prefix} の ISA メタデータが見つからない")
+            continue
+        for row in matched:
             limits = LIMITS[prefix]
-            bad = [key for key, cap in limits.items() if row.get(key, 0) > cap]
+            bad = [key for key, cap in limits.items() if key not in row or row[key] > cap]
             short = row["short"].split("(")[0].split("::")[-1]
             if not args.list and bad:
                 short = row["short"]

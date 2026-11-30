@@ -1576,9 +1576,7 @@ __device__ __forceinline__ float group_sum8(float x) {
     return x;
 }
 
-struct PrefillShared {
-    unsigned char k_page[kPageTokens][kPitch8];
-    unsigned char v_page[kHeadDim][kVPitch];
+struct PrefillHeadShared {
     float s_part[kMTiles][kDimHalves][16][kSmaxPitch];
     unsigned char p_tile[kTileRows][kPPitch];
     float p_scale[kTileRows];
@@ -1586,6 +1584,12 @@ struct PrefillShared {
     float row_sum[kTileRows];
     float row_alpha[kTileRows];
     float q_scale[kTileRows];
+};
+
+struct PrefillShared {
+    alignas(8) unsigned char k_page[kPageTokens][kPitch8];
+    unsigned char v_page[kHeadDim][kVPitch];
+    PrefillHeadShared heads[1];
     uint32_t vis[kTileRows];
     uint32_t rows_here;
     uint32_t visible_max;
@@ -1595,7 +1599,30 @@ struct PrefillShared {
     uint32_t page_bits[kPageBitmapWords];
 };
 
-__global__ __launch_bounds__(kThreads, 2)
+struct alignas(8) PrefillPairKRow {
+    unsigned char bytes[kHeadDim];
+    float k_scale;
+    float v_scale;
+};
+
+static_assert(sizeof(PrefillPairKRow) == kPitch8);
+
+struct PrefillPairShared {
+    PrefillPairKRow k_page[kPageTokens];
+    unsigned char v_page[kHeadDim][kVPitch];
+    PrefillHeadShared heads[2];
+    uint32_t vis[kTileRows];
+    uint32_t rows_here;
+    uint32_t visible_max;
+    uint32_t page_count;
+    uint32_t invalid;
+    const uint32_t* block_table;
+};
+
+static_assert(sizeof(PrefillPairShared) <= 32u * 1024u);
+
+template <bool Pair>
+__global__ __launch_bounds__(kThreads * (Pair ? 2u : 1u), 2)
 void attention_paged_prefill_fp8_impl(
     const PagedAttentionCommonArgs a,
     const fp8* k_pool,
@@ -1608,21 +1635,30 @@ void attention_paged_prefill_fp8_impl(
     const uint32_t q_per_kv = q_heads / kv_heads;
     const float scale = a.scale;
 
+    constexpr uint32_t block_threads = kThreads * (Pair ? 2u : 1u);
     const uint32_t row0 = blockIdx.x * kTileRows;
-    const uint32_t q_head = blockIdx.y;
-    const uint32_t kv_head = q_head / q_per_kv;
+    const uint32_t block_tid = threadIdx.x;
+    const uint32_t head_in_block = Pair ? block_tid / kThreads : 0u;
+    const uint32_t q_head0 = Pair ? blockIdx.y * 2u : blockIdx.y;
+    const uint32_t q_head = q_head0 + head_in_block;
+    const uint32_t kv_head = q_head0 / q_per_kv;
 
     if (row0 >= a.rows) return;
 
-    const uint32_t tid = threadIdx.x;
+    const uint32_t tid = Pair ? block_tid % kThreads : block_tid;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5u;
     const uint32_t hi = lane >> 4u;
     const uint32_t lo = lane & 15u;
 
-    __shared__ PrefillShared s;
+    __shared__ std::conditional_t<Pair, PrefillPairShared, PrefillShared> s;
+    auto& h = s.heads[head_in_block];
+    const auto k_bytes = [&](uint32_t t) -> unsigned char* {
+        if constexpr (Pair) return s.k_page[t].bytes;
+        else return s.k_page[t];
+    };
 
-    if (tid == 0u) {
+    if (block_tid == 0u) {
         uint32_t rows = a.rows - row0;
         if (rows > kTileRows) rows = kTileRows;
         s.rows_here = rows;
@@ -1650,18 +1686,21 @@ void attention_paged_prefill_fp8_impl(
     const uint32_t* block_table = s.block_table;
 
     bool page_filter = false;
-    if (a.block_mask != nullptr && page_count <= kPageBitmapWords * 32u) {
-        page_filter = true;
-        paged_build_page_bits(a.block_mask, a.mask_stride, a.mask_block_shift, row0,
-                              rows, visible_max, kPageTokens, page_count,
-                              kPageBitmapWords, s.page_bits);
+    if constexpr (!Pair) {
+        if (a.block_mask != nullptr && page_count <= kPageBitmapWords * 32u) {
+            page_filter = true;
+            paged_build_page_bits(a.block_mask, a.mask_stride, a.mask_block_shift, row0,
+                                  rows, visible_max, kPageTokens, page_count,
+                                  kPageBitmapWords, s.page_bits);
+        }
     }
 
+    if (block_tid < kTileRows)
+        s.vis[block_tid] = (block_tid < rows) ? (a.row_positions[row0 + block_tid] + 1u) : 0u;
     if (tid < kTileRows) {
-        s.vis[tid] = (tid < rows) ? (a.row_positions[row0 + tid] + 1u) : 0u;
-        s.row_max[tid] = -FLT_MAX;
-        s.row_sum[tid] = 0.0f;
-        s.row_alpha[tid] = 0.0f;
+        h.row_max[tid] = -FLT_MAX;
+        h.row_sum[tid] = 0.0f;
+        h.row_alpha[tid] = 0.0f;
     }
 
     const uint32_t mt = warp % kMTiles;
@@ -1692,18 +1731,26 @@ void attention_paged_prefill_fp8_impl(
             local_max = fmaxf(local_max, __shfl_xor(local_max, 2, 32));
             local_max = fmaxf(local_max, __shfl_xor(local_max, 1, 32));
             if (qseg == 0u)
-                s.q_scale[qrow] = (qrow < rows && local_max > 0.0f) ? local_max / kE4m3Max : 1.0f;
+                h.q_scale[qrow] = (qrow < rows && local_max > 0.0f) ? local_max / kE4m3Max : 1.0f;
         }
     }
     detail::lds_barrier();
 
     i32x2_t q_frag[kKsPerWarp];
     {
-        const float inv_qs = 1.0f / s.q_scale[mt * 16u + (lane & 15u)];
+        const uint32_t qrow = mt * 16u + (lane & 15u);
+        const float inv_qs = 1.0f / h.q_scale[qrow];
+        const unsigned short* q_row = reinterpret_cast<const unsigned short*>(q_base)
+            + static_cast<size_t>(lane & 15u) * a.q_row_stride;
+        if constexpr (Pair) {
+            if (qrow >= rows)
+                q_row = reinterpret_cast<const unsigned short*>(a.q)
+                    + static_cast<size_t>(row0) * a.q_row_stride
+                    + static_cast<size_t>(q_head) * kHeadDim;
+        }
         #pragma unroll
         for (uint32_t ks = 0u; ks < kKsPerWarp; ++ks) {
-            const unsigned short* p = reinterpret_cast<const unsigned short*>(q_base)
-                + static_cast<size_t>(lane & 15u) * a.q_row_stride
+            const unsigned short* p = q_row
                 + (kq * kKsPerWarp + ks) * 16u + 4u * (lane >> 4u);
             const uint2 w0 = *reinterpret_cast<const uint2*>(p);
             const uint2 w1 = *reinterpret_cast<const uint2*>(p + 8);
@@ -1734,39 +1781,49 @@ void attention_paged_prefill_fp8_impl(
     for (uint32_t page_index = 0u; page_index < page_count; ++page_index) {
         const uint32_t page = block_table[page_index];
         if (page >= a.num_pages) {
+            if constexpr (Pair) return;
             if (tid == 0u) s.invalid = 1u;
             break;
         }
         const uint32_t page_start = page_index * kPageTokens;
         uint32_t tokens_here = visible_max - page_start;
         if (tokens_here > kPageTokens) tokens_here = kPageTokens;
-        if (page_filter && !paged_page_selected(s.page_bits, page_index)) continue;
+        if constexpr (!Pair) {
+            if (page_filter && !paged_page_selected(s.page_bits, page_index)) continue;
+        }
         const uint64_t page_base = layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
         const size_t scale_page_base =
             scale_layer_base + static_cast<size_t>(page) * kPageTokens * a.kv_heads;
         const fp8* k_src = k_pool + page_base + head_off;
         const fp8* v_src = v_pool + page_base + head_off;
+        if constexpr (Pair) {
+            if (block_tid < kPageTokens) {
+                const size_t idx = scale_page_base + static_cast<size_t>(block_tid) * kv_heads + kv_head;
+                s.k_page[block_tid].k_scale = k_scale_pool[idx];
+                s.k_page[block_tid].v_scale = v_scale_pool[idx];
+            }
+        }
         auto store_chunk = [&](uint32_t t, uint32_t c) {
             const size_t off = static_cast<size_t>(t) * a.elems_per_token + c * 8u;
             const uint2 pk = *reinterpret_cast<const uint2*>(k_src + off);
             const uint2 pv = *reinterpret_cast<const uint2*>(v_src + off);
-            *reinterpret_cast<uint2*>(&s.k_page[t][c * 8u]) = pk;
+            *reinterpret_cast<uint2*>(k_bytes(t) + c * 8u) = pk;
             const unsigned char* vbytes = reinterpret_cast<const unsigned char*>(&pv);
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j)
                 s.v_page[c * 8u + j][t] = vbytes[j];
         };
         if (page_index + 1u < page_count) {
-            for (uint32_t i = tid; i < kChunksPerPage; i += kThreads)
+            for (uint32_t i = block_tid; i < kChunksPerPage; i += block_threads)
                 store_chunk(i / kChunksPerRow, i % kChunksPerRow);
         } else {
-            for (uint32_t i = tid; i < kChunksPerPage; i += kThreads) {
+            for (uint32_t i = block_tid; i < kChunksPerPage; i += block_threads) {
                 const uint32_t t = i / kChunksPerRow;
                 const uint32_t c = i % kChunksPerRow;
                 if (t < tokens_here) {
                     store_chunk(t, c);
                 } else {
-                    *reinterpret_cast<uint2*>(&s.k_page[t][c * 8u]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(k_bytes(t) + c * 8u) = make_uint2(0u, 0u);
                     #pragma unroll
                     for (uint32_t j = 0u; j < 8u; ++j)
                         s.v_page[c * 8u + j][t] = 0u;
@@ -1780,12 +1837,12 @@ void attention_paged_prefill_fp8_impl(
             #pragma unroll
             for (uint32_t ks = 0u; ks < kKsPerWarp; ++ks) {
                 const uint32_t k0 = (kq * kKsPerWarp + ks) * 16u;
-                const i32x2_t fb = frag_kn_fp8(&s.k_page[0][0], kPitch8, lane & 15u, k0, lane);
+                const i32x2_t fb = frag_kn_fp8(k_bytes(lane & 15u), kPitch8, 0u, k0, lane);
                 c = wmma_fp8(q_frag[ks], fb, c);
             }
             #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e)
-                s.s_part[mt][kq][8u * hi + e][lo] = c[e];
+                h.s_part[mt][kq][8u * hi + e][lo] = c[e];
         }
         detail::lds_barrier();
 
@@ -1796,56 +1853,64 @@ void attention_paged_prefill_fp8_impl(
             for (uint32_t r = tid >> 3u; r < kTileRows; r += kRowsPerPass) {
                 const uint32_t pmt = r >> 4u;
                 const uint32_t rr = r & 15u;
-                float sa = s.s_part[pmt][0][rr][ta];
-                float sb = s.s_part[pmt][0][rr][tb];
+                float sa = h.s_part[pmt][0][rr][ta];
+                float sb = h.s_part[pmt][0][rr][tb];
                 #pragma unroll
                 for (uint32_t kh = 1u; kh < kDimHalves; ++kh) {
-                    sa += s.s_part[pmt][kh][rr][ta];
-                    sb += s.s_part[pmt][kh][rr][tb];
+                    sa += h.s_part[pmt][kh][rr][ta];
+                    sb += h.s_part[pmt][kh][rr][tb];
                 }
                 const uint32_t visr = s.vis[r];
                 const uint32_t mask_row = row0 + r;
-                const bool va = (page_start + ta) < visr &&
+                const bool va = (page_start + ta) < visr && (Pair ||
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
-                                        a.mask_block_shift, mask_row, page_start + ta);
-                const bool vb = (page_start + tb) < visr &&
+                                        a.mask_block_shift, mask_row, page_start + ta));
+                const bool vb = (page_start + tb) < visr && (Pair ||
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
-                                        a.mask_block_shift, mask_row, page_start + tb);
+                                        a.mask_block_shift, mask_row, page_start + tb));
                 const size_t sa_idx = scale_page_base + static_cast<size_t>(ta) * a.kv_heads + kv_head;
                 const size_t sb_idx = scale_page_base + static_cast<size_t>(tb) * a.kv_heads + kv_head;
-                const float qsc = s.q_scale[r];
-                sa = va ? sa * qsc * scale * k_scale_pool[sa_idx] : -FLT_MAX;
-                sb = vb ? sb * qsc * scale * k_scale_pool[sb_idx] : -FLT_MAX;
+                const float qsc = h.q_scale[r];
+                auto k_scale = [&](uint32_t t, size_t idx) {
+                    if constexpr (Pair) return s.k_page[t].k_scale;
+                    else return k_scale_pool[idx];
+                };
+                auto v_scale = [&](uint32_t t, size_t idx) {
+                    if constexpr (Pair) return s.k_page[t].v_scale;
+                    else return v_scale_pool[idx];
+                };
+                sa = va ? sa * qsc * scale * k_scale(ta, sa_idx) : -FLT_MAX;
+                sb = vb ? sb * qsc * scale * k_scale(tb, sb_idx) : -FLT_MAX;
                 const float pmax = group_max8(fmaxf(sa, sb));
-                const float m_old = s.row_max[r];
+                const float m_old = h.row_max[r];
                 const float m_new = fmaxf(m_old, pmax);
                 const float alpha = __expf(m_old - m_new);
                 const float pa = va ? __expf(sa - m_new) : 0.0f;
                 const float pb = vb ? __expf(sb - m_new) : 0.0f;
                 const float psum = group_sum8(pa + pb);
-                const float pva = pa * v_scale_pool[sa_idx];
-                const float pvb = pb * v_scale_pool[sb_idx];
+                const float pva = pa * v_scale(ta, sa_idx);
+                const float pvb = pb * v_scale(tb, sb_idx);
                 const float pmax_v = group_max8(fmaxf(pva, pvb));
                 const bool p_live = pmax_v > kPQuantMinScale;
                 const float inv_pv = p_live ? 1.0f / pmax_v : 0.0f;
-                s.p_tile[r][ta] = e4m3_encode_u8(pva * inv_pv);
-                s.p_tile[r][tb] = e4m3_encode_u8(pvb * inv_pv);
-                if (tg == 0u) s.p_scale[r] = p_live ? pmax_v : 0.0f;
+                h.p_tile[r][ta] = e4m3_encode_u8(pva * inv_pv);
+                h.p_tile[r][tb] = e4m3_encode_u8(pvb * inv_pv);
                 if (tg == 0u) {
-                    s.row_max[r] = m_new;
-                    s.row_sum[r] = s.row_sum[r] * alpha + psum;
-                    s.row_alpha[r] = alpha;
+                    h.p_scale[r] = p_live ? pmax_v : 0.0f;
+                    h.row_max[r] = m_new;
+                    h.row_sum[r] = h.row_sum[r] * alpha + psum;
+                    h.row_alpha[r] = alpha;
                 }
             }
         }
         detail::lds_barrier();
 
         {
-            const i32x2_t fa = frag_kn_fp8(&s.p_tile[0][0], kPPitch,
+            const i32x2_t fa = frag_kn_fp8(&h.p_tile[0][0], kPPitch,
                                           mt * 16u + (lane & 15u), 0u, lane);
             #pragma unroll
             for (uint32_t e = 0u; e < 8u; ++e) {
-                const float al = s.row_alpha[mt * 16u + 8u * hi + e];
+                const float al = h.row_alpha[mt * 16u + 8u * hi + e];
                 #pragma unroll
                 for (uint32_t nt = 0u; nt < kOfrags; ++nt) oacc[nt][e] *= al;
             }
@@ -1856,7 +1921,7 @@ void attention_paged_prefill_fp8_impl(
                 const wf8_t c = wmma_fp8(fa, fb, wf8_t{});
                 #pragma unroll
                 for (uint32_t e = 0u; e < 8u; ++e)
-                    oacc[nt][e] += c[e] * s.p_scale[mt * 16u + 8u * hi + e];
+                    oacc[nt][e] += c[e] * h.p_scale[mt * 16u + 8u * hi + e];
             }
         }
         detail::lds_barrier();
@@ -1864,7 +1929,7 @@ void attention_paged_prefill_fp8_impl(
 
     if (s.invalid != 0u) return;
 
-    if (tid < kTileRows && tid < rows) s.row_sum[tid] = 1.0f / s.row_sum[tid];
+    if (tid < kTileRows && tid < rows) h.row_sum[tid] = 1.0f / h.row_sum[tid];
     detail::lds_barrier();
 
     const uint32_t r_base = mt * 16u + 8u * hi;
@@ -1875,7 +1940,7 @@ void attention_paged_prefill_fp8_impl(
         for (uint32_t e = 0u; e < 8u; ++e) {
             const uint32_t r = r_base + e;
             if (r < rows) {
-                const float v = oacc[nt][e] * s.row_sum[r];
+                const float v = oacc[nt][e] * h.row_sum[r];
                 const size_t o = static_cast<size_t>(row0 + r) * a.output_row_stride
                     + static_cast<size_t>(q_head) * kHeadDim + dim;
                 if (a.output_dtype == PagedAttentionOutputDType::F32) {
@@ -1896,7 +1961,8 @@ hipError_t launch_attention_paged_prefill_fp8_e4m3(
     const ::shelf::kernel::fp8e4m3_storage_t* v_pool,
     const float* k_scale_pool,
     const float* v_scale_pool,
-    hipStream_t stream) {
+    hipStream_t stream,
+    uint32_t max_visible_tokens) {
     using namespace v_prefill_fp8;
     if (common.rows == 0u || common.head_dim != kHeadDim) return hipErrorInvalidValue;
     if (common.page_tokens != kPageTokens) return hipErrorInvalidValue;
@@ -1910,8 +1976,17 @@ hipError_t launch_attention_paged_prefill_fp8_e4m3(
         return hipErrorInvalidValue;
     const uint32_t tiles = (common.rows + kTileRows - 1u) / kTileRows;
     const PagedAttentionCommonArgs a = common;
-    attention_paged_prefill_fp8_impl<<<dim3(tiles, common.q_heads), kThreads, 0, stream>>>(
-        a, k_pool, v_pool, k_scale_pool, v_scale_pool, common.output);
+    if (max_visible_tokens >= 4096u && common.rows >= kTileRows &&
+        common.block_mask == nullptr && common.tree_anc_offsets == nullptr &&
+        (common.q_heads / common.kv_heads) % 2u == 0u) {
+        attention_paged_prefill_fp8_impl<true>
+            <<<dim3(tiles, common.q_heads / 2u), kThreads * 2u, 0, stream>>>(
+                a, k_pool, v_pool, k_scale_pool, v_scale_pool, common.output);
+    } else {
+        attention_paged_prefill_fp8_impl<false>
+            <<<dim3(tiles, common.q_heads), kThreads, 0, stream>>>(
+                a, k_pool, v_pool, k_scale_pool, v_scale_pool, common.output);
+    }
     return hipGetLastError();
 }
 
