@@ -932,8 +932,12 @@ hipError_t launch_gdn_recurrence_f32_wmma(
     const bool is_single_row_batch =
         args.max_request_rows == 1u ||
         (args.actual_rows == 1u && args.num_requests == 1u);
+    const bool state_aligned =
+        (reinterpret_cast<uintptr_t>(args.recurrent_state) & 15u) == 0u &&
+        (args.recurrent_slot_stride & 3u) == 0u &&
+        (args.recurrent_layer_stride & 3u) == 0u;
     if (decode_vec && gdn_recurrence_lossy_enabled() && is_single_row_batch &&
-        args.head_k == 128u && (args.head_v % 32u) == 0u) {
+        state_aligned && args.head_k == 128u && (args.head_v % 32u) == 0u) {
         return launch_gdn_recurrence_f32_decode_vec(a, stream);
     }
     static const bool v32 = [] {

@@ -5,9 +5,12 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <type_traits>
 
 namespace shelf::kernel {
 namespace gdn_decode_impl {
+
+static_assert(std::is_same_v<::shelf::state::GdnStateScalar, float>);
 
 namespace {
 
@@ -221,6 +224,22 @@ hipError_t launch_gdn_recurrence_f32_decode_vec(
     const GdnRecurrenceArgs& args, hipStream_t stream) {
     constexpr uint32_t kVTile = 32u;
     constexpr uint32_t kThreads = 128u;
+    if (args.head_k != 128u) return hipErrorInvalidValue;
+    if (args.head_v == 0u || (args.head_v % kVTile) != 0u) return hipErrorInvalidValue;
+    if (args.key_heads == 0u || args.num_v_heads == 0u ||
+        (args.num_v_heads % args.key_heads) != 0u)
+        return hipErrorInvalidValue;
+    if (args.num_requests == 0u || args.actual_rows == 0u || args.max_sequences == 0u)
+        return hipErrorInvalidValue;
+    if (args.q == nullptr || args.k == nullptr || args.v == nullptr ||
+        args.a == nullptr || args.b == nullptr || args.dt_bias == nullptr ||
+        args.a_log == nullptr || args.recurrent_state == nullptr ||
+        args.output == nullptr || args.requests == nullptr)
+        return hipErrorInvalidValue;
+    if ((reinterpret_cast<uintptr_t>(args.recurrent_state) & 15u) != 0u ||
+        (args.recurrent_slot_stride & 3u) != 0u ||
+        (args.recurrent_layer_stride & 3u) != 0u)
+        return hipErrorInvalidValue;
     const uint32_t vgroups = args.head_v / kVTile;
     const uint64_t grid_x = static_cast<uint64_t>(args.num_requests) * args.num_v_heads * vgroups;
     if (grid_x == 0u) return hipErrorInvalidValue;
