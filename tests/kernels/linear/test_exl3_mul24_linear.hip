@@ -234,6 +234,10 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
         Dev<float> d_out2(static_cast<size_t>(rows) * n);
         HIP_OK(shelf::kernel::launch_exl3_mul24_recon(d_trellis.p, bits, d_dense.p, n, k, nullptr));
         HIP_OK(hipMemset(d_count.p, 0, sizeof(uint32_t)));
+        {
+            const std::vector<int32_t> pending(rows, shelf::kernel::kExl3RowSlotPending);
+            HIP_OK(hipMemcpy(d_slots.p, pending.data(), pending.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        }
         HIP_OK(shelf::kernel::launch_exl3_mul24_rowscale_fused(
             d_codes.p, d_scales.p, d_rs.p, d_slots.p, d_count.p, d_codes_f.p, d_scales_f.p,
             rows, cap, k, code_stride, scale_stride_bytes, 0.5f, nullptr));
@@ -524,6 +528,129 @@ bool head_row_parity() {
     return true;
 }
 
+bool rowprepare_deterministic(uint32_t rows, uint32_t k, uint32_t flag_stride) {
+    const uint32_t cap = static_cast<uint32_t>(shelf::kernel::exl3_mul24_flag_cap(rows));
+    const uint32_t groups = k / 128u;
+    const uint32_t code_stride = (k + 15u) & ~15u;
+    const uint32_t scale_stride_bytes = ((groups * 4u) + 15u) & ~15u;
+    const uint32_t scale_stride_floats = scale_stride_bytes / 4u;
+
+    std::mt19937 rng(20261130u + rows + flag_stride);
+    std::uniform_int_distribution<int> cd(-127, 127);
+    std::vector<int8_t> codes_init(static_cast<size_t>(rows) * code_stride);
+    for (auto& v : codes_init) v = static_cast<int8_t>(cd(rng));
+    std::vector<float> scales(static_cast<size_t>(rows) * scale_stride_floats, 0.0f);
+    std::vector<uint8_t> is_flagged(rows, 0u);
+    uint32_t flagged_total = 0u;
+    for (uint32_t m = 0u; m < rows; ++m) {
+        for (uint32_t g = 0u; g < groups; ++g)
+            scales[static_cast<size_t>(m) * scale_stride_floats + g] = 0.05f + 0.001f * static_cast<float>((m + g) % 17u);
+        if ((m % flag_stride) == 1u) {
+            const uint32_t spike_g = (m * 7u + 3u) % groups;
+            scales[static_cast<size_t>(m) * scale_stride_floats + spike_g] = 10.0f;
+            is_flagged[m] = 1u;
+            ++flagged_total;
+        }
+    }
+    const uint32_t want_count = std::min(flagged_total, cap);
+
+    Dev<int8_t> d_codes(codes_init.size());
+    Dev<float> d_scales(scales.size());
+    Dev<float> d_rs(rows);
+    Dev<int32_t> d_slots(rows);
+    Dev<uint32_t> d_count(1);
+    Dev<int8_t> d_codes_f(static_cast<size_t>(cap) * code_stride);
+    Dev<float> d_scales_f(static_cast<size_t>(cap) * scale_stride_floats);
+    auto validate = [&](uint32_t r, uint32_t c, uint32_t width, uint32_t cs, uint32_t ss) {
+        return shelf::kernel::launch_exl3_mul24_rowscale_fused(
+            d_codes.p, d_scales.p, d_rs.p, d_slots.p, d_count.p, d_codes_f.p, d_scales_f.p,
+            r, c, width, cs, ss, 0.5f, nullptr);
+    };
+    if (validate(0, 0, 0, 0, 0) != hipSuccess || validate(rows, 0, k, code_stride, scale_stride_bytes) != hipErrorInvalidValue ||
+        validate(rows, cap, k - 1, code_stride, scale_stride_bytes) != hipErrorInvalidValue ||
+        validate(rows, cap, k, k - 16, scale_stride_bytes) != hipErrorInvalidValue ||
+        validate(rows, cap, k, code_stride, (groups - 1) * 4) != hipErrorInvalidValue) return false;
+    HIP_OK(hipMemcpy(d_scales.p, scales.data(), scales.size() * sizeof(float), hipMemcpyHostToDevice));
+
+    std::vector<int8_t> ref_codes(codes_init.size());
+    std::vector<float> ref_rs(rows);
+    std::vector<int32_t> ref_slots(rows);
+    std::vector<int8_t> ref_codes_f(static_cast<size_t>(cap) * code_stride);
+    std::vector<float> ref_scales_f(static_cast<size_t>(cap) * scale_stride_floats);
+    uint32_t ref_count = 0u;
+
+    constexpr int kRepeats = 16;
+    for (int rep = 0; rep < kRepeats; ++rep) {
+        HIP_OK(hipMemcpy(d_codes.p, codes_init.data(), codes_init.size(), hipMemcpyHostToDevice));
+        HIP_OK(hipMemset(d_count.p, 0, sizeof(uint32_t)));
+        {
+            const std::vector<int32_t> pending(rows, shelf::kernel::kExl3RowSlotPending);
+            HIP_OK(hipMemcpy(d_slots.p, pending.data(), pending.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        }
+        HIP_OK(hipMemset(d_codes_f.p, 0, static_cast<size_t>(cap) * code_stride));
+        HIP_OK(hipMemset(d_scales_f.p, 0, static_cast<size_t>(cap) * scale_stride_floats * sizeof(float)));
+        HIP_OK(shelf::kernel::launch_exl3_mul24_rowscale_fused(
+            d_codes.p, d_scales.p, d_rs.p, d_slots.p, d_count.p, d_codes_f.p, d_scales_f.p,
+            rows, cap, k, code_stride, scale_stride_bytes, 0.5f, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<int8_t> got_codes(codes_init.size());
+        std::vector<float> got_rs(rows);
+        std::vector<int32_t> got_slots(rows);
+        std::vector<int8_t> got_codes_f(static_cast<size_t>(cap) * code_stride);
+        std::vector<float> got_scales_f(static_cast<size_t>(cap) * scale_stride_floats);
+        uint32_t got_count = 0u;
+        HIP_OK(hipMemcpy(got_codes.data(), d_codes.p, got_codes.size(), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(got_rs.data(), d_rs.p, got_rs.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(got_slots.data(), d_slots.p, got_slots.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(&got_count, d_count.p, sizeof(uint32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(got_codes_f.data(), d_codes_f.p, got_codes_f.size(), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(got_scales_f.data(), d_scales_f.p, got_scales_f.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+        if (rep == 0) {
+            if (got_count != want_count) {
+                std::printf("FAIL rowprepare_deterministic count=%u want=%u\n", got_count, want_count);
+                return false;
+            }
+            uint32_t next_slot = 0u;
+            for (uint32_t m = 0u; m < rows; ++m) {
+                const int32_t want_slot = (is_flagged[m] && next_slot < cap)
+                    ? static_cast<int32_t>(next_slot++)
+                    : -1;
+                if (got_slots[m] != want_slot) {
+                    std::printf("FAIL rowprepare_deterministic row=%u slot=%d want=%d\n", m, got_slots[m], want_slot);
+                    return false;
+                }
+                if (want_slot >= 0) {
+                    if (std::memcmp(got_codes_f.data() + static_cast<size_t>(want_slot) * code_stride,
+                                    codes_init.data() + static_cast<size_t>(m) * code_stride, k) != 0 ||
+                        std::memcmp(got_scales_f.data() + static_cast<size_t>(want_slot) * scale_stride_floats,
+                                    scales.data() + static_cast<size_t>(m) * scale_stride_floats,
+                                    static_cast<size_t>(groups) * sizeof(float)) != 0) {
+                        std::printf("FAIL rowprepare_deterministic payload mismatch row=%u slot=%d\n", m, want_slot);
+                        return false;
+                    }
+                }
+            }
+            ref_count = got_count;
+            ref_slots = std::move(got_slots);
+            ref_rs = std::move(got_rs);
+            ref_codes = std::move(got_codes);
+            ref_codes_f = std::move(got_codes_f);
+            ref_scales_f = std::move(got_scales_f);
+        } else {
+            if (got_count != ref_count || got_slots != ref_slots || got_rs != ref_rs ||
+                got_codes != ref_codes || got_codes_f != ref_codes_f || got_scales_f != ref_scales_f) {
+                std::printf("FAIL rowprepare_deterministic non-deterministic at rep=%d\n", rep);
+                return false;
+            }
+        }
+    }
+    std::printf("PASS rowprepare_deterministic rows=%u k=%u flagged=%u cap=%u\n",
+                rows, k, flagged_total, cap);
+    return true;
+}
+
 bool bench_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits) {
     const uint32_t kt = k / 16u, nt = n / 16u;
     const uint32_t code_stride = k, groups = k / 128u;
@@ -590,6 +717,11 @@ int main() {
     ok &= run_case(7, 384, 640, 4, 6u, 3u);
     ok &= run_case(16, 256, 1024, 6, 7u, 8u);
     ok &= run_case(5, 128, 896, 5, 8u, 4u);
+    ok &= rowprepare_deterministic(1024u, 5120u, 3u);
+    ok &= rowprepare_deterministic(512u, 5120u, 16u);
+    ok &= rowprepare_deterministic(8192u, 640u, 5u);
+    ok &= rowprepare_deterministic(4099u, 640u, 16u);
+    ok &= rowprepare_deterministic(1025u, 640u, 1u);
     std::printf(ok ? "ALL PASS\n" : "SOME FAILED\n");
     return ok ? 0 : 1;
 }

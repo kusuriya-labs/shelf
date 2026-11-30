@@ -11,10 +11,7 @@ namespace shelf::kernel {
 namespace {
 using namespace exl3_detail::mul24;
 
-// One block per row: the row peak / squared sum decide whether a single row scale is good
-// enough, flagged rows get a compact slot with an atomic append, the rest are re-rounded in
-// place to the peak. This replaces the former rowstat + rowslot + rowfinish launch chain.
-__global__ void __launch_bounds__(256) exl3_mul24_rowprepare_kernel(
+__global__ void __launch_bounds__(256) exl3_mul24_rowprepare_ordered_kernel(
     int8_t* __restrict__ codes,
     const float* __restrict__ scales,
     float* __restrict__ rowscale,
@@ -26,13 +23,19 @@ __global__ void __launch_bounds__(256) exl3_mul24_rowprepare_kernel(
     const uint32_t scale_row_stride_floats,
     const uint32_t groups,
     const uint32_t k,
+    const uint32_t rows,
     const uint32_t cap,
     const float share) {
     __shared__ float red[2][8];
+    __shared__ uint32_t s_cnt[8];
+    __shared__ uint32_t s_row;
+    __shared__ uint32_t s_flag;
     __shared__ float s_peak;
     __shared__ int32_t s_slot;
-    const uint32_t m = blockIdx.x;
     const uint32_t t = threadIdx.x;
+    if (t == 0u) s_row = __hip_atomic_fetch_add(count, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    const uint32_t m = s_row;
     float peak = 0.0f, sq = 0.0f;
     for (uint32_t g = t; g < groups; g += 256u) {
         const float sg = scales[static_cast<size_t>(m) * scale_row_stride_floats + g];
@@ -49,19 +52,44 @@ __global__ void __launch_bounds__(256) exl3_mul24_rowprepare_kernel(
     if (t == 0u) {
         float pk = red[0][0], sm = red[1][0];
         for (uint32_t i = 1u; i < 8u; ++i) { pk = fmaxf(pk, red[0][i]); sm += red[1][i]; }
+        const bool flagged = pk > 0.0f && pk * pk > share * sm;
         rowscale[m] = pk;
         s_peak = pk;
-        int32_t slot = -1;
-        if (pk > 0.0f && pk * pk > share * sm) {
-            const uint32_t at = atomicAdd(count, 1u);
-            if (at < cap) {
-                slot = static_cast<int32_t>(at);
-            } else {
-                atomicSub(count, 1u);
+        s_flag = flagged ? 1u : 0u;
+        __hip_atomic_store(&slots[m], flagged ? 1 : -1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    const bool flagged = s_flag != 0u;
+    if (flagged || m == rows - 1u) {
+        uint32_t below = 0u;
+        for (;;) {
+            below = 0u;
+            bool pending = false;
+            for (size_t j = t; j < m; j += 256u) {
+                const int32_t v = __hip_atomic_load(&slots[j], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                pending |= (v == kExl3RowSlotPending);
+                below += (v >= 0) ? 1u : 0u;
             }
+            if (!__syncthreads_or(pending)) break;
+            __builtin_amdgcn_s_sleep(2);
         }
-        slots[m] = slot;
-        s_slot = slot;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) below += __shfl_xor(below, off, 32);
+        if ((t & 31u) == 0u) s_cnt[t >> 5u] = below;
+        __syncthreads();
+        if (t == 0u) {
+            uint32_t rank = 0u;
+            for (uint32_t i = 0u; i < 8u; ++i) rank += s_cnt[i];
+            const int32_t slot = (flagged && rank < cap) ? static_cast<int32_t>(rank) : -1;
+            if (flagged) __hip_atomic_store(&slots[m], slot, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (m == rows - 1u) {
+                const uint32_t total = rank + (flagged ? 1u : 0u);
+                __hip_atomic_store(count, total < cap ? total : cap, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            s_slot = slot;
+        }
+    } else if (t == 0u) {
+        s_slot = -1;
     }
     __syncthreads();
     const int32_t slot = s_slot;
@@ -111,11 +139,14 @@ hipError_t launch_exl3_mul24_rowscale_fused(
         slots == nullptr || codes_f == nullptr || scales_f == nullptr || cap == 0u)
         return hipErrorInvalidValue;
     if (k == 0u || (k % kBlock) != 0u || (scale_row_stride_bytes % 4u) != 0u ||
-        (code_row_stride_bytes % 16u) != 0u)
+        (code_row_stride_bytes % 16u) != 0u || code_row_stride_bytes < k ||
+        scale_row_stride_bytes / 4u < k / kBlock)
         return hipErrorInvalidValue;
-    exl3_mul24_rowprepare_kernel<<<rows, 256, 0, stream>>>(
+    const uint32_t groups = k / kBlock;
+    const uint32_t scale_row_stride_floats = scale_row_stride_bytes / 4u;
+    exl3_mul24_rowprepare_ordered_kernel<<<rows, 256, 0, stream>>>(
         codes, scales, rowscale, slots, count, codes_f, scales_f, code_row_stride_bytes,
-        scale_row_stride_bytes / 4u, k / kBlock, k, cap, share);
+        scale_row_stride_floats, groups, k, rows, cap, share);
     return hipGetLastError();
 }
 
