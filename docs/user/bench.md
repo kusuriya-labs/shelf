@@ -253,7 +253,9 @@ model-dispatch correctness path の codes / scales も一致することを確�
 --seed N                         (default 1234)
 --device N                       (default 0)
 --verify-small-m                 (speculative verify rows 1,2,4,8)
---split N                        (rows を N launch に分割)
+--split N                        (rows を N launch に分割。bf16 --impl smallm では k wave 数)
+--bf16-ot N                      (bf16 --impl smallm の出力 tile 数 1|2|4, default 2)
+--cold                           (重みを複製して巡回し、L3 ではなく DRAM から読む。bf16 / fp8)
 --check                          (verify selected path vs the correctness path)
 --out PATH                       (append CSV rows)
 ```
@@ -261,7 +263,7 @@ model-dispatch correctness path の codes / scales も一致することを確�
 `--impl` は dtype ごとに次を強制する。`auto` は production selector を使う。
 
 ```text
-bf16   auto|wmma|wide|splitk|exact|smallrows
+bf16   auto|wmma|wide|splitk|exact|smallrows|smallm|lt
 fp8    auto|splitk|rowblock1|rowblock2|rowblock4|prefill2d
 mxfp4  auto|splitk|rowblock1|rowblock2|rowblock4|prefill2d
 ```

@@ -1752,6 +1752,43 @@ arrival counter、release store）で、1 スレッドあたり 1 回だけ実�
 system fence は全スレッドが毎回実行していた。fence なしの 78.5 は生成列が壊れるため
 性能値として採用しない。
 
+## 2026-11-30 BF16 small-M `WmmaSmallM`（rows 17〜128）
+
+R9700 × 1（`ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55`）、ROCm 10.2、Release、
+measurement revision: `exp/issue31-smallm-gemm` の `565c88cb`。比較元は `origin/main` の
+`b5e873ed`。経緯と判断は
+[../research/20261130/issue31_smallm_gemm.md](../research/20261130/issue31_smallm_gemm.md)。
+すべて 5 ペア交互 AB/BA の中央値で、すべてのペアで B が速かった。
+
+`shelf-bench gemm --dtype bf16 --cold`（重みを DRAM から読む。p50 µs、A = 変更前の経路、B = 本変更）:
+
+| shape | rows | A | B | A/B |
+| --- | ---: | ---: | ---: | ---: |
+| 17408:5120 | 32 | 1106 | 299 | 3.70x |
+| 17408:5120 | 64 | 1956 | 305 | 6.41x |
+| 5120:17408 | 64 | 669 | 307 | 2.18x |
+| 5120:5120 | 64 | 190 | 95 | 2.00x |
+| 1024:5120 | 32 | 81 | 23 | 3.53x |
+| 248320:5120（lm_head） | 32 | 10319 | 4150 | 2.49x |
+| 248320:5120（lm_head） | 64 | 18599 | 4223 | 4.40x |
+| 17408:5120 | 112 | 1377 | 344 | 4.01x |
+
+rows 24〜64 の 56 セルの geomean は 1.90 倍。DRAM 床は 636 GB/s で重みを 1 回読む時間
+（17408:5120 は 280 µs、lm_head は 4000 µs）。
+
+`shelf-server`（`--dflash2-drafts 7 --max-concurrent-requests 16 --prefix-cache 0`、
+target `Qwen3.8-27B-EXL3-INT8-3.05bpw-issue52`、drafter `Qwen3.8-27B-DFlash2`）、
+`track-d --mode decode --max-tokens 1024 --temperature 0`、server を AB/BA で 10 回起動:
+
+| 同時数 | aggregate tok/s（A → B） | 比 | 受理率 |
+| ---: | --- | ---: | --- |
+| 4 | 182.7 → 202.9 | 1.111x | 0.441 → 0.442 |
+| 8 | 229.1 → 265.0 | 1.157x | 0.441 → 0.442 |
+| 16 | 209.9 → 223.7 | 1.066x | 0.441 → 0.442 |
+
+コマンドは research 記録の「再現」節にある。rows 128 以上の BF16 は hipBLASLt のままで、
+この節の値には含まない。
+
 ## 記録規則
 
 - 新しい計測をしていない数値は更新しない。

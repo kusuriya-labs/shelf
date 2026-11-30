@@ -24,7 +24,9 @@ verify し、一致した prefix だけを commit する。
   方式で、出力分布は target の分布に一致する。round で消費した row 数だけ
   `sample_index` を進め、RNG key の再利用を避けている。
 - bf16 GEMM の kernel は実行行数だけで決まる。`rows == 1` は `ExactRows` の 1 行版、
-  `2 <= rows <= 16` は multi-row `ExactRows`、`rows >= 17` は WMMA 系である。decode と
+  `2 <= rows <= 16` は multi-row `ExactRows`、`17 <= rows <= 128` は K が 64 の倍数で整列を
+  満たすとき `WmmaSmallM`（満たさないとき、および out 257〜512 の `ExactRows` chunk を除く）、
+  それ以外の `rows >= 17` は WMMA 系である。decode と
   verify で同じ行数なら同じ kernel になるため、batch 構成の違いで kernel が切り替わらない。
   GDN recurrence だけは execution role が Verify のとき serial 系 variant を固定選択する。
 - drafter は 1 round で anchor 1 row + draft `block_size - 1` row を陽に処理する

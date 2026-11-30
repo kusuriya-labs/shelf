@@ -103,6 +103,14 @@ optimized variantは `src/shelf/kernels/optimized/` に実装する。
     DFlash2 の accept は target logits が変わるためプロンプト依存で、
     `run.sh` の en_db では悪化した。既定化の条件を満たさないため selector から外した。
   - 実測と判断は [../research/20261116/bf16_small_rows.md](../research/20261116/bf16_small_rows.md)。
+- rows 17〜128 の BF16 は `WmmaSmallM` が担う。K が 64 の倍数、weight と input が
+  16 byte 整列、input stride が 8 の倍数のときに選ばれ、満たさないときは従来の WMMA 系を使う。
+  1 block が `KW` 個の wave で K を分担し、F32 accumulator を LDS で wave 昇順に足す。
+  縮約順は K と `KW` だけで決まり、rows に依存しない。`OT`（出力 tile 数）と `KW` は
+  `bf16_smallm_config(rows, out_features)` が決める。`KW × OT × MT` は LDS の 32 KiB で
+  制限され、`MT > 4` では `OT = 1` のみ。rows 1〜16 の `ExactRows` と、out 257〜512 の
+  chunked `ExactRows`（rows 1 と byte 一致する順序）は置き換えない。
+  実測と判断は [../research/20261130/issue31_smallm_gemm.md](../research/20261130/issue31_smallm_gemm.md)。
 
 ### linear / FP8 W8A8
 

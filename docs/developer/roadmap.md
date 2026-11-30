@@ -34,14 +34,14 @@ draft GPU 時間は request 数に比例して増える。
 
 優先順は次のとおり。
 
-1. **BF16 small-M（M≤64）** と **kernel trace 内訳に基づく launch 削減**。
-   FP8 / MXFP4 の in-block split-K は実装済みである。BF16 の
-   block-per-output-row `SmallRows` と M=9..16 の Wmma 切替は実装したが、
-   非投機 decode が横ばい（EXL3 28.39 → 28.40、MXFP4 27.27 → 27.27）で、
-   DFlash2 の accept もプロンプト依存だったため production selector には
-   接続していない（[../research/20261116/bf16_small_rows.md](../research/20261116/bf16_small_rows.md)）。
-   次は、非投機で明確な利得が出る形状に限定した再評価と、
-   内訳の rocprofv3 kernel-trace 取り直しである
+1. **kernel trace 内訳に基づく launch 削減**。
+   FP8 / MXFP4 の in-block split-K と BF16 rows 17〜128 の `WmmaSmallM` は実装済みである
+   （[../research/20261130/issue31_smallm_gemm.md](../research/20261130/issue31_smallm_gemm.md)）。
+   BF16 の block-per-output-row `SmallRows` と M=9..16 の Wmma 切替は、非投機 decode が
+   横ばい（EXL3 28.39 → 28.40、MXFP4 27.27 → 27.27）で DFlash2 の accept もプロンプト依存
+   だったため production selector には接続していない
+   （[../research/20261116/bf16_small_rows.md](../research/20261116/bf16_small_rows.md)）。
+   次は内訳の rocprofv3 kernel-trace 取り直しである
    （[../perf/methodology.md](../perf/methodology.md) §1）。
 2. **dynamic verify width**（round ごとの draft 数可変）。
 3. 自前計測のうえで採否: fp8 residual stream、KV 容量の決め方、
@@ -99,7 +99,9 @@ BF16 / FP8 構成でのカテゴリ別計測は未実施であり、`docs/perf/c
     `--max-num-batched-tokens` の既定 2048 が row bucket を決めている点に注意。
   - 投機推論は `requests × block_size` 行が flat 領域に収まることを確認し、accept 率と
     verify の内訳（draft / verify GPU ms）を同時に記録する。
-  - rows 8〜64 の BF16 / FP8 GEMM 効率（2〜4 倍の余地）を詰める。
+  - rows 8〜64 の BF16 / FP8 GEMM 効率。BF16 は rows 17〜128 の `WmmaSmallM` で DRAM 床の
+    1.1 倍前後まで詰めた（[../research/20261130/issue31_smallm_gemm.md](../research/20261130/issue31_smallm_gemm.md)）。
+    FP8 は DRAM 起点で床の 1.05〜1.3 倍で、残りは `17408:5120` と `12288:5120` の rows ≥48。
   - router 側は decode で 1.73 ms/token（4.5%）。`moe_router` は帯域限界の 3.6 倍、
     `moe_slot_scan` は prefill で 15 倍。融合（router + top-k + slot_scan + scatter）が候補。
 
