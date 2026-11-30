@@ -1309,9 +1309,11 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         self.dflash_weights = weights_result.release();
 
         const auto& text_config = self.state.model().hybrid_config();
-        const uint32_t batch_max_rows = std::min<uint32_t>(
-            self.state.config_.dflash2_sessions() * session_rows,
-            runtime::kDFlash2SpecMaxVerifyRows);
+        const uint32_t batch_max_rows = runtime::dflash2_batch_max_rows(
+            config.dflash_config.block_size, config.dflash_drafts,
+            self.state.config_.dflash2_sessions(),
+            self.state.config_.max_concurrent_requests,
+            self.state.config_.dflash2_tree_budget);
         std::vector<const shelf::weights::MatrixWeight*> head_shards;
         uint32_t head_vocab_offset = 0;
         uint32_t head_local_vocab = 0;

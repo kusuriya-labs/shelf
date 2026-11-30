@@ -11,9 +11,11 @@
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/common/qwen_hybrid/stop_tokens.h>
 #include <shelf/runtime/dflash2_spec_config.h>
+#include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/execution_types.h>
 #include <hip/hip_runtime.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 
@@ -32,6 +34,21 @@ constexpr uint32_t dflash2_session_rows(std::size_t block_size, uint32_t drafts,
     const uint32_t chain = block_size == 0u ? wanted
         : (wanted < block_size ? wanted : static_cast<uint32_t>(block_size));
     return tree_budget > chain ? tree_budget : chain;
+}
+constexpr uint32_t dflash2_batch_max_rows(
+    std::size_t block_size,
+    uint32_t drafts,
+    uint32_t sessions,
+    uint32_t max_concurrent_requests = 0u,
+    uint32_t tree_budget = 0u) noexcept {
+    const uint32_t s = sessions == 0u ? 1u : sessions;
+    const uint32_t session_rows = dflash2_session_rows(block_size, drafts, tree_budget);
+    const uint32_t extra_decode =
+        max_concurrent_requests > s ? max_concurrent_requests - s : 0u;
+    const uint64_t total = static_cast<uint64_t>(s) * session_rows + extra_decode;
+    return total > kDFlash2SpecMaxVerifyRows
+        ? kDFlash2SpecMaxVerifyRows
+        : static_cast<uint32_t>(total);
 }
 constexpr uint32_t dflash2_prefill_tail_position(uint32_t prompt_count, uint32_t page_tokens) noexcept {
     return page_tokens != 0u && prompt_count > page_tokens
@@ -343,6 +360,79 @@ struct DFlash2SpecBatchOutput {
     double draft_gpu_ms = 0.0;
     double verify_gpu_ms = 0.0;
 };
+
+struct DFlash2SpecBatchPreview {
+    uint32_t verify_requests = 0u;
+    uint32_t verify_rows = 0u;
+    uint32_t tree_budget = 0u;
+    bool tree_mode = false;
+    bool bridge = false;
+};
+
+struct DFlash2SpecBatchPreparedSlot {
+    DFlash2SpecDecoder* decoder = nullptr;
+    DFlash2SpecBatchSlot slot{};
+    int32_t anchor = 0;
+    uint32_t drafts = 0u;
+    uint32_t proposal_drafts = 0u;
+    uint32_t remaining = 0u;
+    uint32_t position = 0u;
+    uint32_t max_tree_rows = 0u;
+    uint32_t row_begin = 0u;
+    uint32_t total_rows = 0u;
+    uint64_t sample_index = 0u;
+    uint32_t thinking_allowance = kDFlash2NoThinkingAllowance;
+    int32_t thinking_close_token = -1;
+    bool batched = false;
+    bool stopped = false;
+    DFlash2Tree tree;
+    std::array<int32_t, kMaxBlockSize - 1u> draft_tokens{};
+};
+
+struct DFlash2SpecBatchPrepared {
+    std::vector<DFlash2SpecBatchPreparedSlot> plans;
+    uint32_t row_offset = 0u;
+    uint32_t verify_requests = 0u;
+    uint32_t verify_rows = 0u;
+    uint32_t total_rows = 0u;
+    uint32_t tree_budget = 0u;
+    bool tree_mode = false;
+    bool bridge = false;
+    bool batch_timing = false;
+    bool verify_events_recorded = false;
+    std::chrono::steady_clock::time_point round_t0{};
+    std::chrono::steady_clock::time_point phase_start{};
+    DFlash2SpecDecoder* propose_leader = nullptr;
+    DFlash2SpecDecoder* leader = nullptr;
+    std::vector<int32_t> token_ids;
+    std::vector<ScheduledRequest> requests;
+    std::vector<ExecuteBatchOptions> options;
+    double setup_ms = 0.0;
+    double draft_ms = 0.0;
+    double selection_ms = 0.0;
+    double metadata_ms = 0.0;
+    double verify_submit_ms = 0.0;
+    double decision_wait_ms = 0.0;
+    double explicit_sync_ms = 0.0;
+    unsigned sync_errors = 0u;
+};
+
+Result<DFlash2SpecBatchPreview> dflash2_spec_preview_batch(
+    const DFlash2SpecBatchContext& context,
+    std::span<const DFlash2SpecBatchSlot> slots,
+    uint32_t other_decoding_requests = 0u);
+
+Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
+    DFlash2SpecBatchContext& context,
+    std::span<const DFlash2SpecBatchSlot> slots,
+    uint32_t other_decoding_requests = 0u,
+    uint32_t row_offset = 0u);
+
+Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
+    DFlash2SpecBatchContext& context,
+    DFlash2SpecBatchPrepared& prepared,
+    const int32_t* batch_sampled,
+    const int32_t* batch_drafts = nullptr);
 
 Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
     DFlash2SpecBatchContext& context,

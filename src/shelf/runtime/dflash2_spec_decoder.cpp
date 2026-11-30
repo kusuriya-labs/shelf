@@ -2058,10 +2058,15 @@ Result<std::vector<int32_t>> dflash2_spec_propose_slot(
     return result;
 }
 
-Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
-    DFlash2SpecBatchContext& context,
+namespace {
+
+Status build_batch_plans(
+    const DFlash2SpecBatchContext& context,
     std::span<const DFlash2SpecBatchSlot> slots,
-    uint32_t other_decoding_requests) {
+    uint32_t other_decoding_requests,
+    uint32_t row_offset,
+    std::vector<DFlash2SpecBatchPreparedSlot>& plans,
+    DFlash2SpecBatchPreview& preview) {
     if (!context.initialized) {
         return Status::invalid_state("batch context is not initialized", __FILE__, __LINE__);
     }
@@ -2069,50 +2074,11 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         return Status::invalid_argument("batch step requires a slot", __FILE__, __LINE__);
     }
 
-    // Diagnostic host intervals are disjoint, but GPU work may continue across them.
-    static const bool profile = env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_TRACE", false);
-    const bool profile_sync = profile && env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_SYNC", false);
-    using Clock = std::chrono::steady_clock;
-    double explicit_sync_ms = 0;
-    unsigned sync_errors = 0;
-    auto phase_start = profile ? Clock::now() : Clock::time_point{};
-    double setup_ms = 0, draft_ms = 0, selection_ms = 0, metadata_ms = 0;
-    double verify_submit_ms = 0, decision_wait_ms = 0, accept_ms = 0;
-    double replay_ms = 0, gather_append_ms = 0, single_ms = 0;
-    auto mark = [&](double& phase) {
-        if (profile) {
-            if (profile_sync) {
-                const auto sync_start = Clock::now();
-                if (hipStreamSynchronize(slots.front().decoder->stream) != hipSuccess) ++sync_errors;
-                explicit_sync_ms += std::chrono::duration<double, std::milli>(Clock::now() - sync_start).count();
-            }
-            const auto now = Clock::now();
-            phase += std::chrono::duration<double, std::milli>(now - phase_start).count();
-            phase_start = now;
-        }
-    };
-    struct SlotPlan {
-        DFlash2SpecDecoder* decoder = nullptr;
-        const DFlash2SpecBatchSlot* slot = nullptr;
-        int32_t anchor = 0;
-        uint32_t drafts = 0u;
-        uint32_t proposal_drafts = 0u;
-        uint32_t remaining = 0u;
-        uint32_t position = 0u;
-        uint32_t max_tree_rows = 0u;
-        uint32_t row_begin = 0u;
-        uint32_t total_rows = 0u;
-        uint64_t sample_index = 0u;
-        uint32_t thinking_allowance = kDFlash2NoThinkingAllowance;
-        int32_t thinking_close_token = -1;
-        bool batched = false;
-        bool stopped = false;
-        DFlash2Tree tree;
-    };
-
-    std::vector<SlotPlan> plans;
+    plans.clear();
     plans.reserve(slots.size());
-    uint32_t row_cursor = 0u;
+    preview = DFlash2SpecBatchPreview{};
+
+    uint32_t row_cursor = row_offset;
     for (const DFlash2SpecBatchSlot& slot : slots) {
         DFlash2SpecDecoder* decoder = slot.decoder;
         if (decoder == nullptr || !decoder->initialized || decoder->sequence == nullptr ||
@@ -2142,9 +2108,9 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
                 drafts = to_boundary - 1u;
             }
         }
-        SlotPlan plan;
+        DFlash2SpecBatchPreparedSlot plan;
         plan.decoder = decoder;
-        plan.slot = &slot;
+        plan.slot = slot;
         plan.anchor = slot.anchor_token;
         plan.drafts = drafts;
         plan.proposal_drafts = std::max(drafts, std::min(slot.proposal_drafts, room_max));
@@ -2162,7 +2128,6 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         plan.thinking_close_token = slot.thinking_close_token;
         plan.batched = drafts > 0u || (slot.batch_anchor_only && room != 0u && slot.remaining_tokens != 0u);
         if (qwen_hybrid::is_stop_token(decoder->config.eos_tokens, slot.anchor_token)) {
-            // The stop token was already emitted by the caller; this slot runs nothing.
             plan.stopped = true;
             plan.batched = false;
             plan.drafts = 0u;
@@ -2171,79 +2136,166 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         if (plan.batched) {
             plan.row_begin = row_cursor;
             row_cursor += plan.total_rows;
+            ++preview.verify_requests;
         }
-        plans.push_back(plan);
+        plans.push_back(std::move(plan));
     }
 
-    uint32_t total_rows = row_cursor;
-    if (total_rows > context.max_rows) {
-        return Status::invalid_argument("batch rows exceed context capacity", __FILE__,
-                                        __LINE__);
-    }
-    if (total_rows > kDFlash2SpecMaxVerifyRows) {
-        return Status::invalid_argument("batch rows exceed verify row cap", __FILE__, __LINE__);
-    }
+    preview.verify_rows = row_cursor - row_offset;
 
-    std::vector<std::array<int32_t, ::shelf::runtime::kMaxBlockSize - 1u>> drafts(plans.size());
-    bool batch_timing = false;
-    for (const SlotPlan& plan : plans) {
-        if (plan.decoder->timing != nullptr) {
-            batch_timing = true;
-            break;
-        }
-    }
-    const uint32_t speculative_count = static_cast<uint32_t>(std::count_if(
-        plans.begin(), plans.end(), [](const SlotPlan& plan) { return plan.batched; }));
+    const uint32_t speculative_count = preview.verify_requests;
     const uint32_t decoding_count = other_decoding_requests + static_cast<uint32_t>(std::count_if(
-        plans.begin(), plans.end(), [](const SlotPlan& plan) { return !plan.stopped; }));
-    const uint32_t tree_budget = context.tree_budget_auto
+        plans.begin(), plans.end(), [](const DFlash2SpecBatchPreparedSlot& plan) { return !plan.stopped; }));
+    preview.tree_budget = context.tree_budget_auto
         ? auto_dflash2_tree_budget(speculative_count, decoding_count) : context.tree_budget;
-    if (context.tree_budget_auto && env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_ROUND", false))
-        std::fprintf(stderr, "DFLASH2_TREE_ROUND speculative=%u budget=%u decoding=%u\n",
-                     speculative_count, tree_budget, decoding_count);
-    const bool tree_mode = tree_budget != 0u &&
-        tree_budget > plans.front().decoder->config.num_drafts + 1u &&
+    preview.tree_mode = preview.tree_budget != 0u &&
+        preview.tree_budget > plans.front().decoder->config.num_drafts + 1u &&
         std::none_of(slots.begin(), slots.end(), [](const auto& slot) {
             return slot.disable_tree || slot.token_bitmask != nullptr || slot.precomputed_drafts != nullptr;
         });
-    if (tree_mode) {
-        for (const SlotPlan& plan : plans) {
+    if (preview.tree_mode) {
+        for (const DFlash2SpecBatchPreparedSlot& plan : plans) {
             if (plan.batched && plan.decoder->sampling.temperature != 0.0f)
                 return Status::unsupported("batch tree verification requires greedy sampling", __FILE__, __LINE__);
         }
     }
-    bool bridge = !tree_mode && context.verify_token_ids_device != nullptr &&
+    bool bridge = !preview.tree_mode && context.verify_token_ids_device != nullptr &&
                   context.decision_staging_device != nullptr;
-    bool has_precomputed = false;
     if (bridge) {
-        for (const SlotPlan& plan : plans) {
+        for (const DFlash2SpecBatchPreparedSlot& plan : plans) {
             if (!plan.batched) continue;
-            if (plan.slot->precomputed_drafts != nullptr) {
-                has_precomputed = true;
-            }
-            if (!plan.decoder->device_token_bridge || plan.slot->token_bitmask != nullptr) {
+            if (!plan.decoder->device_token_bridge || plan.slot.token_bitmask != nullptr) {
                 bridge = false;
                 break;
             }
         }
     }
-    mark(setup_ms);
-    const auto round_t0 = std::chrono::steady_clock::now();
-    bool verify_events_recorded = false;
+    preview.bridge = bridge;
+    return Status::make_ok();
+}
+
+void mark_batch_phase(
+    bool profile,
+    bool profile_sync,
+    hipStream_t stream,
+    std::chrono::steady_clock::time_point& phase_start,
+    double& explicit_sync_ms,
+    unsigned& sync_errors,
+    double& phase) {
+    if (!profile) return;
+    using Clock = std::chrono::steady_clock;
+    if (profile_sync) {
+        const auto sync_start = Clock::now();
+        if (hipStreamSynchronize(stream) != hipSuccess) ++sync_errors;
+        explicit_sync_ms +=
+            std::chrono::duration<double, std::milli>(Clock::now() - sync_start).count();
+    }
+    const auto now = Clock::now();
+    phase += std::chrono::duration<double, std::milli>(now - phase_start).count();
+    phase_start = now;
+}
+
+}  // namespace
+
+Result<DFlash2SpecBatchPreview> dflash2_spec_preview_batch(
+    const DFlash2SpecBatchContext& context,
+    std::span<const DFlash2SpecBatchSlot> slots,
+    uint32_t other_decoding_requests) {
+    std::vector<DFlash2SpecBatchPreparedSlot> plans;
+    DFlash2SpecBatchPreview preview;
+    const Status st = build_batch_plans(
+        context, slots, other_decoding_requests, 0u, plans, preview);
+    if (!st.ok()) return st;
+    return preview;
+}
+
+Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
+    DFlash2SpecBatchContext& context,
+    std::span<const DFlash2SpecBatchSlot> slots,
+    uint32_t other_decoding_requests,
+    uint32_t row_offset) {
+    static const bool profile = env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_TRACE", false);
+    const bool profile_sync = profile && env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_SYNC", false);
+    using Clock = std::chrono::steady_clock;
+
+    DFlash2SpecBatchPrepared prepared;
+    prepared.row_offset = row_offset;
+    prepared.phase_start = profile ? Clock::now() : Clock::time_point{};
+
+    DFlash2SpecBatchPreview preview;
+    const Status plan_st = build_batch_plans(
+        context, slots, other_decoding_requests, row_offset, prepared.plans, preview);
+    if (!plan_st.ok()) return plan_st;
+
+    prepared.verify_requests = preview.verify_requests;
+    prepared.verify_rows = preview.verify_rows;
+    prepared.total_rows = preview.verify_rows == 0u ? 0u : (row_offset + preview.verify_rows);
+    prepared.tree_budget = preview.tree_budget;
+    prepared.tree_mode = preview.tree_mode;
+    prepared.bridge = preview.bridge;
+
+    if (row_offset != 0u && prepared.tree_mode) {
+        return Status::unsupported(
+            "mixed batch does not support tree verification", __FILE__, __LINE__);
+    }
+    if (prepared.total_rows > context.max_rows) {
+        return Status::invalid_argument("batch rows exceed context capacity", __FILE__,
+                                        __LINE__);
+    }
+    if (prepared.total_rows > kDFlash2SpecMaxVerifyRows) {
+        return Status::invalid_argument("batch rows exceed verify row cap", __FILE__, __LINE__);
+    }
+
+    if (context.tree_budget_auto && env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_ROUND", false)) {
+        const uint32_t decoding_count = other_decoding_requests + static_cast<uint32_t>(std::count_if(
+            prepared.plans.begin(), prepared.plans.end(),
+            [](const DFlash2SpecBatchPreparedSlot& plan) { return !plan.stopped; }));
+        std::fprintf(stderr, "DFLASH2_TREE_ROUND speculative=%u budget=%u decoding=%u\n",
+                     prepared.verify_requests, prepared.tree_budget, decoding_count);
+    }
+
+    for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
+        if (plan.decoder->timing != nullptr) {
+            prepared.batch_timing = true;
+            break;
+        }
+    }
+
+    const hipStream_t trace_stream = prepared.plans.front().decoder->stream;
+    mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                     prepared.explicit_sync_ms, prepared.sync_errors, prepared.setup_ms);
+
+    if (prepared.verify_rows == 0u) {
+        return prepared;
+    }
+
+    bool has_precomputed = false;
+    if (prepared.bridge) {
+        for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
+            if (plan.batched && plan.slot.precomputed_drafts != nullptr) {
+                has_precomputed = true;
+                break;
+            }
+        }
+    }
+
+    prepared.round_t0 = Clock::now();
     std::vector<int32_t> precomputed_upload_host;
-    if (bridge && has_precomputed) {
-        precomputed_upload_host.resize(plans.size() * kDFlash2SpecMaxVerifyRows);
+    if (prepared.bridge && has_precomputed) {
+        precomputed_upload_host.resize(prepared.plans.size() * kDFlash2SpecMaxVerifyRows);
     }
     std::vector<dflash2::DFlash2ProposeRequest> propose_requests;
     std::vector<int32_t*> propose_outputs;
     dflash2::DFlash2Executor* propose_executor = nullptr;
-    DFlash2SpecDecoder* propose_leader = nullptr;
     hipStream_t propose_stream = nullptr;
-    for (std::size_t i = 0; i < plans.size(); ++i) {
-        SlotPlan& plan = plans[i];
+    for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
+        DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
         if (!plan.batched) continue;
         DFlash2SpecDecoder& decoder = *plan.decoder;
-        if (bridge) {
+        if (prepared.leader == nullptr) {
+            prepared.leader = &decoder;
+        }
+        if (prepared.bridge) {
             const hipError_t anchor_err = hipMemcpyAsync(
                 context.verify_token_ids_device + plan.row_begin, &plan.anchor,
                 sizeof(int32_t), hipMemcpyHostToDevice, decoder.stream);
@@ -2253,13 +2305,13 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             }
         }
         if (plan.drafts == 0u) continue;
-        if (plan.slot->precomputed_drafts != nullptr) {
-            std::copy_n(plan.slot->precomputed_drafts, plan.drafts, drafts[i].begin());
-            if (bridge) {
+        if (plan.slot.precomputed_drafts != nullptr) {
+            std::copy_n(plan.slot.precomputed_drafts, plan.drafts, plan.draft_tokens.begin());
+            if (prepared.bridge) {
                 int32_t* dst_host =
                     precomputed_upload_host.data() + i * kDFlash2SpecMaxVerifyRows;
                 dst_host[0] = plan.anchor;
-                std::copy_n(plan.slot->precomputed_drafts, plan.drafts, dst_host + 1u);
+                std::copy_n(plan.slot.precomputed_drafts, plan.drafts, dst_host + 1u);
                 const hipError_t upload_err = hipMemcpyAsync(
                     context.verify_token_ids_device + plan.row_begin, dst_host,
                     static_cast<std::size_t>(1u + plan.drafts) * sizeof(int32_t),
@@ -2273,7 +2325,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         }
         if (propose_executor == nullptr) {
             propose_executor = decoder.draft;
-            propose_leader = &decoder;
+            prepared.propose_leader = &decoder;
             propose_stream = decoder.stream;
         } else if (decoder.draft != propose_executor || decoder.stream != propose_stream) {
             return Status::unsupported(
@@ -2292,12 +2344,11 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         propose_outputs.push_back(plan.proposal_drafts > plan.drafts
                                       ? decoder.verify_token_ids_device
                                       : context.verify_token_ids_device + plan.row_begin + 1u);
-
     }
     if (propose_executor != nullptr) {
-        if (batch_timing) {
+        if (prepared.batch_timing) {
             const hipError_t start_err =
-                hipEventRecord(propose_leader->draft_start_event, propose_stream);
+                hipEventRecord(prepared.propose_leader->draft_start_event, propose_stream);
             if (start_err != hipSuccess) {
                 return Status::hip_error("batch draft start event",
                                          hipGetErrorString(start_err), __FILE__, __LINE__);
@@ -2307,8 +2358,8 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             *propose_executor, propose_requests.data(), propose_outputs.data(),
             static_cast<uint32_t>(propose_requests.size()), propose_stream);
         if (!st.ok()) return st;
-        for (const SlotPlan& plan : plans) {
-            if (!plan.batched || plan.slot->precomputed_drafts != nullptr ||
+        for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
+            if (!plan.batched || plan.slot.precomputed_drafts != nullptr ||
                 plan.proposal_drafts == plan.drafts) continue;
             const hipError_t relay = hipMemcpyAsync(
                 context.verify_token_ids_device + plan.row_begin + 1u,
@@ -2320,25 +2371,27 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
                                          __FILE__, __LINE__);
             }
         }
-        if (batch_timing) {
+        if (prepared.batch_timing) {
             const hipError_t stop_err =
-                hipEventRecord(propose_leader->draft_stop_event, propose_stream);
+                hipEventRecord(prepared.propose_leader->draft_stop_event, propose_stream);
             if (stop_err != hipSuccess) {
                 return Status::hip_error("batch draft stop event",
                                          hipGetErrorString(stop_err), __FILE__, __LINE__);
             }
         }
     }
-    mark(draft_ms);
-    const bool need_host_drafts = !tree_mode ||
+    mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                     prepared.explicit_sync_ms, prepared.sync_errors, prepared.draft_ms);
+
+    const bool need_host_drafts = !prepared.tree_mode ||
         env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_SHAPE", false) ||
         env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_CHAIN", false);
-    if (!bridge && need_host_drafts) {
-        for (std::size_t i = 0; i < plans.size(); ++i) {
-            SlotPlan& plan = plans[i];
-            if (!plan.batched || !plan.drafts || plan.slot->precomputed_drafts != nullptr) continue;
+    if (!prepared.bridge && need_host_drafts) {
+        for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
+            DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
+            if (!plan.batched || !plan.drafts || plan.slot.precomputed_drafts != nullptr) continue;
             const hipError_t err = hipMemcpy(
-                drafts[i].data(), context.verify_token_ids_device + plan.row_begin + 1u,
+                plan.draft_tokens.data(), context.verify_token_ids_device + plan.row_begin + 1u,
                 static_cast<std::size_t>(plan.drafts) * sizeof(int32_t),
                 hipMemcpyDeviceToHost);
             if (err != hipSuccess) {
@@ -2348,37 +2401,40 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         }
     }
 
-    if (tree_mode) {
+    if (prepared.tree_mode) {
         if (context.tree.empty())
             return Status::invalid_state("batch tree scratch is unavailable", __FILE__, __LINE__);
         uint32_t proposal_row = 0u;
-        for (std::size_t i = 0; i < plans.size(); ++i) {
-            SlotPlan& plan = plans[i];
+        for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
+            DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
             if (!plan.batched) continue;
             const uint32_t row = propose_requests.size() == 1u ? 0u : proposal_row + 1u;
             Status st = select_budget_tree(*plan.decoder, plan.anchor, plan.position, plan.max_tree_rows,
-                tree_budget, plan.drafts, row,
-                std::span<const int32_t>(drafts[i].data(), plan.drafts),
+                prepared.tree_budget, plan.drafts, row,
+                std::span<const int32_t>(plan.draft_tokens.data(), plan.drafts),
                 reinterpret_cast<shelf::kernel::DFlash2TreeProbabilities*>(context.tree.front().probability_scratch),
                 plan.tree);
             if (!st.ok()) return st;
             proposal_row += plan.proposal_drafts + 1u;
         }
-        row_cursor = 0u;
-        for (SlotPlan& plan : plans) {
+        uint32_t row_cursor = row_offset;
+        for (DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
             if (!plan.batched) continue;
             plan.row_begin = row_cursor;
             plan.total_rows = static_cast<uint32_t>(plan.tree.tokens.size());
             row_cursor += plan.total_rows;
         }
-        total_rows = row_cursor;
-        if (total_rows > context.max_rows || total_rows > kDFlash2SpecMaxVerifyRows)
+        prepared.verify_rows = row_cursor - row_offset;
+        prepared.total_rows = row_cursor;
+        if (prepared.total_rows > context.max_rows || prepared.total_rows > kDFlash2SpecMaxVerifyRows)
             return Status::invalid_argument("batch tree rows exceed capacity", __FILE__, __LINE__);
     }
 
-    mark(selection_ms);
-    for (std::size_t i = 0; i < plans.size(); ++i) {
-        SlotPlan& plan = plans[i];
+    mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                     prepared.explicit_sync_ms, prepared.sync_errors, prepared.selection_ms);
+
+    for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
+        DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
         if (!plan.batched) continue;
         DFlash2SpecDecoder& decoder = *plan.decoder;
         for (DFlash2GdnRankState& state : decoder.gdn_ranks) {
@@ -2403,20 +2459,21 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         }
     }
 
-    std::vector<int32_t> token_ids;
-    token_ids.reserve(total_rows);
-    std::vector<ScheduledRequest> requests;
-    requests.reserve(plans.size());
-    for (std::size_t i = 0; i < plans.size(); ++i) {
-        SlotPlan& plan = plans[i];
+    if (!prepared.bridge) {
+        prepared.token_ids.reserve(prepared.verify_rows);
+    }
+    prepared.requests.reserve(prepared.verify_requests);
+    for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
+        DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
         if (!plan.batched) continue;
         DFlash2SpecDecoder& decoder = *plan.decoder;
-        if (tree_mode) {
-            token_ids.insert(token_ids.end(), plan.tree.tokens.begin(), plan.tree.tokens.end());
-        } else if (!bridge) {
-            token_ids.push_back(plan.anchor);
+        if (prepared.tree_mode) {
+            prepared.token_ids.insert(
+                prepared.token_ids.end(), plan.tree.tokens.begin(), plan.tree.tokens.end());
+        } else if (!prepared.bridge) {
+            prepared.token_ids.push_back(plan.anchor);
             for (uint32_t j = 0; j < plan.drafts; ++j) {
-                token_ids.push_back(drafts[i][j]);
+                prepared.token_ids.push_back(plan.draft_tokens[j]);
             }
         }
         ScheduledRequest req;
@@ -2430,178 +2487,129 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         req.sample = true;
         req.num_output_rows = plan.total_rows;
         req.sampling = decoder.sampling;
-        req.token_bitmask = plan.slot->token_bitmask;
-        req.token_bitmask_row_stride = plan.slot->token_bitmask_row_stride_words;
+        req.token_bitmask = plan.slot.token_bitmask;
+        req.token_bitmask_row_stride = plan.slot.token_bitmask_row_stride_words;
         req.sampling_index = plan.sample_index;
-        requests.push_back(req);
+        prepared.requests.push_back(req);
     }
 
-    ScheduledBatch batch;
-    batch.token_ids = bridge ? context.verify_token_ids_device : token_ids.data();
-    batch.token_ids_location = bridge ? TokenIdsLocation::Device : TokenIdsLocation::Host;
-    batch.requests = requests;
-    batch.num_tokens = total_rows;
-    batch.num_requests = static_cast<uint32_t>(requests.size());
-    batch.num_decode_requests = 0u;
-    batch.num_verify_requests = static_cast<uint32_t>(requests.size());
-    batch.num_prefill_requests = 0u;
-    batch.speculative_verify = true;
+    prepared.options = build_batch_gdn_options(context, prepared.total_rows);
+    if (prepared.tree_mode) {
+        uint32_t ancestor_cursor = 0u;
+        for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
+            if (!plan.batched) continue;
+            for (uint32_t j = 0; j < plan.total_rows; ++j) {
+                const uint32_t row = plan.row_begin + j;
+                const int32_t parent = plan.tree.parent[j];
+                context.tree_parent_host[row] = parent < 0 ? -1 : parent + static_cast<int32_t>(plan.row_begin);
+                context.tree_depth_host[row] = plan.tree.depth[j];
+                context.tree_offsets_host[row] = ancestor_cursor;
+                context.tree_rope_host[row] = plan.tree.rope_positions[j];
+                context.tree_committed_end_host[row] = plan.position;
+                for (uint32_t k = plan.tree.ancestor_offsets[j]; k < plan.tree.ancestor_offsets[j + 1u]; ++k)
+                    context.tree_ancestors_host[ancestor_cursor++] = plan.tree.ancestor_positions[k];
+            }
+        }
+        context.tree_offsets_host[prepared.total_rows] = ancestor_cursor;
+        DFlash2SpecDecoder& leader = *prepared.leader;
+        for (std::size_t r = 0; r < prepared.options.size(); ++r) {
+            auto scope = shelf::gpu::ScopedDevice::create(leader.gdn_ranks[r].device);
+            if (!scope.ok()) return scope.status();
+            auto& tree = context.tree[r];
+            const auto copy = [](void* dst, const void* src, std::size_t bytes) {
+                return hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+            };
+            if (copy(tree.parent, context.tree_parent_host.data(), prepared.total_rows * sizeof(int32_t)) != hipSuccess ||
+                copy(tree.depth, context.tree_depth_host.data(), prepared.total_rows * sizeof(uint32_t)) != hipSuccess ||
+                copy(tree.ancestor_offsets, context.tree_offsets_host.data(), (prepared.total_rows + 1u) * sizeof(uint32_t)) != hipSuccess ||
+                copy(tree.ancestor_positions, context.tree_ancestors_host.data(), ancestor_cursor * sizeof(uint32_t)) != hipSuccess ||
+                copy(tree.rope_positions, context.tree_rope_host.data(), prepared.total_rows * sizeof(uint32_t)) != hipSuccess ||
+                copy(tree.committed_end, context.tree_committed_end_host.data(), prepared.total_rows * sizeof(uint32_t)) != hipSuccess)
+                return Status::hip_error("batch tree metadata upload", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+            prepared.options[r].gdn_compact.force_tree_chunk = 1u;
+            prepared.options[r].tree_row_parent = tree.parent;
+            prepared.options[r].tree_anc_offsets = tree.ancestor_offsets;
+            prepared.options[r].tree_anc_positions = tree.ancestor_positions;
+            prepared.options[r].tree_committed_end_rows = tree.committed_end;
+            prepared.options[r].rope_positions = tree.rope_positions;
+        }
+    }
+    mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                     prepared.explicit_sync_ms, prepared.sync_errors, prepared.metadata_ms);
+    return prepared;
+}
 
-    std::vector<int32_t> sampled;
-    std::vector<int32_t> decision_host;
-    if (total_rows > 0u) {
-        DFlash2SpecDecoder& leader = *plans.front().decoder;
-        std::vector<ExecuteBatchOptions> options = build_batch_gdn_options(context, total_rows);
-        if (tree_mode) {
-            uint32_t ancestor_cursor = 0u;
-            for (const SlotPlan& plan : plans) {
-                if (!plan.batched) continue;
-                for (uint32_t j = 0; j < plan.total_rows; ++j) {
-                    const uint32_t row = plan.row_begin + j;
-                    const int32_t parent = plan.tree.parent[j];
-                    context.tree_parent_host[row] = parent < 0 ? -1 : parent + static_cast<int32_t>(plan.row_begin);
-                    context.tree_depth_host[row] = plan.tree.depth[j];
-                    context.tree_offsets_host[row] = ancestor_cursor;
-                    context.tree_rope_host[row] = plan.tree.rope_positions[j];
-                    context.tree_committed_end_host[row] = plan.position;
-                    for (uint32_t k = plan.tree.ancestor_offsets[j]; k < plan.tree.ancestor_offsets[j + 1u]; ++k)
-                        context.tree_ancestors_host[ancestor_cursor++] = plan.tree.ancestor_positions[k];
-                }
-            }
-            context.tree_offsets_host[total_rows] = ancestor_cursor;
-            for (std::size_t r = 0; r < options.size(); ++r) {
-                auto scope = shelf::gpu::ScopedDevice::create(leader.gdn_ranks[r].device);
-                if (!scope.ok()) return scope.status();
-                auto& tree = context.tree[r];
-                const auto copy = [](void* dst, const void* src, std::size_t bytes) {
-                    return hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
-                };
-                if (copy(tree.parent, context.tree_parent_host.data(), total_rows * sizeof(int32_t)) != hipSuccess ||
-                    copy(tree.depth, context.tree_depth_host.data(), total_rows * sizeof(uint32_t)) != hipSuccess ||
-                    copy(tree.ancestor_offsets, context.tree_offsets_host.data(), (total_rows + 1u) * sizeof(uint32_t)) != hipSuccess ||
-                    copy(tree.ancestor_positions, context.tree_ancestors_host.data(), ancestor_cursor * sizeof(uint32_t)) != hipSuccess ||
-                    copy(tree.rope_positions, context.tree_rope_host.data(), total_rows * sizeof(uint32_t)) != hipSuccess ||
-                    copy(tree.committed_end, context.tree_committed_end_host.data(), total_rows * sizeof(uint32_t)) != hipSuccess)
-                    return Status::hip_error("batch tree metadata upload", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
-                options[r].gdn_compact.force_tree_chunk = 1u;
-                options[r].tree_row_parent = tree.parent;
-                options[r].tree_anc_offsets = tree.ancestor_offsets;
-                options[r].tree_anc_positions = tree.ancestor_positions;
-                options[r].tree_committed_end_rows = tree.committed_end;
-                options[r].rope_positions = tree.rope_positions;
-            }
+Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
+    DFlash2SpecBatchContext& context,
+    DFlash2SpecBatchPrepared& prepared,
+    const int32_t* batch_sampled,
+    const int32_t* batch_drafts) {
+    if (!context.initialized) {
+        return Status::invalid_state("batch context is not initialized", __FILE__, __LINE__);
+    }
+    if (prepared.plans.empty()) {
+        return Status::invalid_argument("batch commit requires prepared plans", __FILE__, __LINE__);
+    }
+    static const bool profile = env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_TRACE", false);
+    const bool profile_sync = profile && env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_SYNC", false);
+    using Clock = std::chrono::steady_clock;
+
+    const hipStream_t trace_stream = prepared.plans.front().decoder->stream;
+    if (profile && prepared.phase_start == Clock::time_point{}) {
+        prepared.phase_start = Clock::now();
+    }
+
+    double accept_ms = 0.0;
+    double replay_ms = 0.0;
+    double gather_append_ms = 0.0;
+    double single_ms = 0.0;
+
+    if (prepared.verify_rows > 0u) {
+        if (batch_sampled == nullptr) {
+            return Status::invalid_argument("batch commit requires sampled tokens", __FILE__, __LINE__);
         }
-        mark(metadata_ms);
-        if (batch_timing) {
-            const hipError_t start_err =
-                hipEventRecord(leader.verify_start_event, leader.stream);
-            if (start_err != hipSuccess) {
-                return Status::hip_error("batch verify start event",
-                                         hipGetErrorString(start_err), __FILE__, __LINE__);
+        if (prepared.bridge) {
+            if (batch_drafts == nullptr) {
+                return Status::invalid_argument("batch commit requires draft tokens", __FILE__, __LINE__);
             }
-            verify_events_recorded = true;
-        }
-        auto executed = leader.tp_hook != nullptr
-            ? leader.tp_hook->on_execute(batch, options.data())
-            : execute_batch(*leader.target, batch, leader.stream, options[0]);
-        if (!executed.ok()) return executed.status();
-        if (batch_timing) {
-            const hipError_t stop_err =
-                hipEventRecord(leader.verify_stop_event, leader.stream);
-            if (stop_err != hipSuccess) {
-                return Status::hip_error("batch verify stop event",
-                                         hipGetErrorString(stop_err), __FILE__, __LINE__);
-            }
-        }
-        mark(verify_submit_ms);
-        BatchExecutionOutput output = executed.release();
-        if (output.num_outputs < total_rows) {
-            return Status::invalid_state("batch verify output rows mismatch", __FILE__,
-                                         __LINE__);
-        }
-        sampled.resize(total_rows);
-        if (bridge) {
-            decision_host.assign(2u * context.max_rows, 0);
-            hipError_t relay = hipMemcpyAsync(
-                context.decision_staging_device, context.verify_token_ids_device,
-                static_cast<std::size_t>(total_rows) * sizeof(int32_t),
-                hipMemcpyDeviceToDevice, leader.stream);
-            if (relay != hipSuccess) {
-                return Status::hip_error("batch decision draft relay",
-                                         hipGetErrorString(relay), __FILE__, __LINE__);
-            }
-            relay = hipMemcpyAsync(
-                context.decision_staging_device + context.max_rows,
-                output.sampled_tokens.data<int32_t>(),
-                static_cast<std::size_t>(total_rows) * sizeof(int32_t),
-                hipMemcpyDeviceToDevice, leader.stream);
-            if (relay != hipSuccess) {
-                return Status::hip_error("batch decision sample relay",
-                                         hipGetErrorString(relay), __FILE__, __LINE__);
-            }
-            if (hipStreamSynchronize(leader.stream) != hipSuccess) {
-                return Status::hip_error("batch decision sync",
-                                         hipGetErrorString(hipGetLastError()), __FILE__,
-                                         __LINE__);
-            }
-            const hipError_t err = hipMemcpy(
-                decision_host.data(), context.decision_staging_device,
-                decision_host.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
-            if (err != hipSuccess) {
-                return Status::hip_error("batch decision copy", hipGetErrorString(err),
-                                         __FILE__, __LINE__);
-            }
-            for (std::size_t i = 0; i < plans.size(); ++i) {
-                const SlotPlan& plan = plans[i];
+            for (DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
                 if (!plan.batched) continue;
                 for (uint32_t j = 0; j < plan.drafts; ++j) {
-                    drafts[i][j] = decision_host[plan.row_begin + 1u + j];
+                    plan.draft_tokens[j] = batch_drafts[plan.row_begin + 1u + j];
                 }
-                for (uint32_t t = 0; t < plan.total_rows; ++t) {
-                    sampled[plan.row_begin + t] =
-                        decision_host[context.max_rows + plan.row_begin + t];
-                }
-            }
-        } else {
-            const hipError_t err = hipMemcpy(
-                sampled.data(), output.sampled_tokens.data<int32_t>(),
-                static_cast<std::size_t>(total_rows) * sizeof(int32_t),
-                hipMemcpyDeviceToHost);
-            if (err != hipSuccess) {
-                return Status::hip_error("batch verify sample copy", hipGetErrorString(err),
-                                         __FILE__, __LINE__);
             }
         }
+        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                         prepared.explicit_sync_ms, prepared.sync_errors, prepared.decision_wait_ms);
     }
 
-    mark(decision_wait_ms);
     DFlash2SpecBatchOutput out;
-    out.slots.resize(plans.size());
-    out.total_rows = total_rows;
+    out.slots.resize(prepared.plans.size());
+    out.total_rows = prepared.verify_rows;
     out.rounds = 1u;
-    if (batch_timing) {
+    if (prepared.batch_timing && prepared.verify_rows > 0u) {
         double draft_gpu_ms = 0.0;
-        if (propose_leader != nullptr) {
+        if (prepared.propose_leader != nullptr) {
             float elapsed = 0.0f;
-            if (hipEventElapsedTime(&elapsed, propose_leader->draft_start_event,
-                                    propose_leader->draft_stop_event) == hipSuccess) {
+            if (hipEventElapsedTime(&elapsed, prepared.propose_leader->draft_start_event,
+                                    prepared.propose_leader->draft_stop_event) == hipSuccess) {
                 draft_gpu_ms = static_cast<double>(elapsed);
             }
         }
-        if (verify_events_recorded) {
+        if (prepared.verify_events_recorded && prepared.leader != nullptr) {
             float elapsed = 0.0f;
-            if (hipEventElapsedTime(&elapsed, plans.front().decoder->verify_start_event,
-                                    plans.front().decoder->verify_stop_event) == hipSuccess) {
+            if (hipEventElapsedTime(&elapsed, prepared.leader->verify_start_event,
+                                    prepared.leader->verify_stop_event) == hipSuccess) {
                 out.verify_gpu_ms = static_cast<double>(elapsed);
             }
         }
         out.draft_gpu_ms = draft_gpu_ms;
         out.round_ms = std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - round_t0).count();
+                           Clock::now() - prepared.round_t0).count();
     }
 
-    for (std::size_t i = 0; i < plans.size(); ++i) {
-        SlotPlan& plan = plans[i];
+    for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
+        DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
         DFlash2SpecDecoder& decoder = *plan.decoder;
         DFlash2SpecIterationOutput& result_out = out.slots[i];
 
@@ -2612,18 +2620,19 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         }
         if (!plan.batched) continue;
 
-        if (!tree_mode && env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_CHAIN", false)) {
+        if (!prepared.tree_mode && env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_CHAIN", false)) {
             std::fprintf(stderr, "DFCAND pos=%u sample_index=%llu ids=", plan.position,
                          static_cast<unsigned long long>(plan.sample_index));
             for (uint32_t j = 0u; j < plan.drafts; ++j)
-                std::fprintf(stderr, "%s%d", j == 0u ? "" : ",", drafts[i][j]);
+                std::fprintf(stderr, "%s%d", j == 0u ? "" : ",", plan.draft_tokens[j]);
             std::fprintf(stderr, "\n");
         }
         SpecVerifyResult verify;
         DFlash2TreeWalk walk;
-        if (tree_mode) {
+        const int32_t* slot_sampled = batch_sampled + plan.row_begin;
+        if (prepared.tree_mode) {
             if (!walk_dflash2_tree(plan.tree.tokens, plan.tree.parent,
-                    std::span<const int32_t>(sampled.data() + plan.row_begin, plan.total_rows), walk))
+                    std::span<const int32_t>(slot_sampled, plan.total_rows), walk))
                 return Status::invalid_state("batch tree walk failed", __FILE__, __LINE__);
             const uint32_t accepted = static_cast<uint32_t>(walk.rows.size() - 1u);
             verify.num_drafts = plan.drafts;
@@ -2642,11 +2651,11 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             verify.num_emitted_tokens = static_cast<uint32_t>(verify.emitted_tokens.size());
             verify.num_committed_target_tokens = accepted + 1u;
         } else {
-            const uint32_t limit = std::min(plan.drafts, plan.slot->max_accept_drafts);
+            const uint32_t limit = std::min(plan.drafts, plan.slot.max_accept_drafts);
             if (limit == 0u) {
                 verify.first_reject_index = 0u;
                 verify.correction_valid = true;
-                const int32_t token = sampled[plan.row_begin];
+                const int32_t token = slot_sampled[0];
                 if (token < 0) return Status::invalid_state("invalid target token for the anchor", __FILE__, __LINE__);
                 verify.correction_token = plan.drafts == 0u && plan.thinking_allowance == 0u &&
                     plan.thinking_close_token >= 0 ? plan.thinking_close_token : token;
@@ -2655,20 +2664,20 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
                 verify.num_committed_target_tokens = 1u;
             } else {
                 const Status accept_st = spec_greedy_accept(
-                    drafts[i].data(), limit, sampled.data() + plan.row_begin, true, verify);
+                    plan.draft_tokens.data(), limit, slot_sampled, true, verify);
                 if (!accept_st.ok()) return accept_st;
             }
         }
-        if (plan.slot->stop_after_token >= 0) {
+        if (plan.slot.stop_after_token >= 0) {
             const auto end = std::find(verify.emitted_tokens.begin(), verify.emitted_tokens.end(),
-                                       plan.slot->stop_after_token);
+                                       plan.slot.stop_after_token);
             if (end != verify.emitted_tokens.end()) {
                 const uint32_t j = static_cast<uint32_t>(end - verify.emitted_tokens.begin());
                 verify.emitted_tokens.resize(j + 1u);
                 verify.num_accepted_drafts = j;
                 verify.num_committed_target_tokens = j + 1u;
                 verify.correction_valid = true;
-                verify.correction_token = plan.slot->stop_after_token;
+                verify.correction_token = plan.slot.stop_after_token;
                 verify.bonus_token_valid = false;
             }
         }
@@ -2684,7 +2693,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             if (token < 0 || static_cast<uint32_t>(token) >= decoder.target->model.config->vocab_size) {
                 char reason[160];
                 std::snprintf(reason, sizeof(reason), "invalid verify token %d at position %u, slot %u, row %u of %u",
-                              token, plan.position + j, decoder.sequence->slot, plan.row_begin + j, total_rows);
+                              token, plan.position + j, decoder.sequence->slot, plan.row_begin + j, prepared.total_rows);
                 return Status::invalid_state(reason, __FILE__, __LINE__);
             }
             result_out.emitted[j] = token;
@@ -2710,26 +2719,25 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             return Status::invalid_state("batch step page_tokens is zero", __FILE__, __LINE__);
         }
 
-        mark(accept_ms);
-        // Verify deferred the recurrent state write, so the live slot still holds the
-        // base state: replay the accepted prefix (all K+1 rows on a full accept).
+        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                         prepared.explicit_sync_ms, prepared.sync_errors, accept_ms);
         for (std::size_t r = 0; r < decoder.gdn_ranks.size(); ++r) {
             DFlash2GdnRankState& state = decoder.gdn_ranks[r];
             auto scope = shelf::gpu::ScopedDevice::create(state.device);
             if (!scope.ok()) return scope.status();
             Status st = Status::make_ok();
-            if (tree_mode || accepted != plan.drafts) {
+            if (prepared.tree_mode || accepted != plan.drafts) {
                 st = spec_gdn_restore_conv(
                     *state.pool, decoder.sequence->slot, state.conv_snapshot,
                     state.conv_bytes, state.stream);
                 if (!st.ok()) return st;
                 st = restore_gdn_spec_conv(
                     *state.pool, decoder.sequence->slot, context.history[r],
-                    plan.row_begin + (tree_mode ? walk.rows[accepted] : accepted), state.stream);
+                    plan.row_begin + (prepared.tree_mode ? walk.rows[accepted] : accepted), state.stream);
                 if (!st.ok()) return st;
             }
             if (state.executor != nullptr && context.spec_state[r].qsa.partial != nullptr) {
-                if (tree_mode) {
+                if (prepared.tree_mode) {
                     if (accepted + 1u > context.spec_state[r].qsa.rows ||
                         context.replay_rows[r] == nullptr) {
                         return Status::invalid_state(
@@ -2789,7 +2797,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             compact.k_layer_stride = context.compact[r].k_layer_stride;
             compact.a_layer_stride = context.compact[r].a_layer_stride;
             const int32_t* replay = nullptr;
-            if (tree_mode) {
+            if (prepared.tree_mode) {
                 for (uint32_t j = 0u; j <= accepted; ++j)
                     context.tree_replay_host[j] = static_cast<int32_t>(plan.row_begin + walk.rows[j]);
                 replay = context.tree[r].replay_rows;
@@ -2799,25 +2807,25 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
                     return Status::hip_error("batch tree replay rows upload", hipGetErrorString(err), __FILE__, __LINE__);
             }
             uint32_t rows = accepted + 1u;
-            if (plan.slot->page_tokens != 0u && plan.slot->capture_boundary) {
+            if (plan.slot.page_tokens != 0u && plan.slot.capture_boundary) {
                 const uint32_t end = plan.position + rows;
-                const uint32_t boundary = end - end % plan.slot->page_tokens;
+                const uint32_t boundary = end - end % plan.slot.page_tokens;
                 if (plan.position < boundary && boundary < end) {
                     const uint32_t prefix = boundary - plan.position;
                     st = commit_gdn_compact_log(
                         *state.pool, decoder.sequence->slot, compact, state.commit_request,
                         prefix, decoder.gdn_key_heads, state.stream, replay,
-                        tree_mode ? total_rows : 0u, tree_mode);
+                        prepared.tree_mode ? prepared.total_rows : 0u, prepared.tree_mode);
                     if (!st.ok()) return st;
                     const auto history_row = [&](uint32_t index) {
-                        return plan.row_begin + (tree_mode ? walk.rows[index] : index);
+                        return plan.row_begin + (prepared.tree_mode ? walk.rows[index] : index);
                     };
                     st = restore_gdn_spec_conv(*state.pool, decoder.sequence->slot,
                         context.history[r], history_row(prefix - 1u), state.stream);
                     if (!st.ok()) return st;
                     const uint32_t verify_end = decoder.sequence->position;
                     decoder.sequence->position = boundary;
-                    plan.slot->capture_boundary();
+                    plan.slot.capture_boundary();
                     decoder.sequence->position = verify_end;
                     st = restore_gdn_spec_conv(*state.pool, decoder.sequence->slot,
                         context.history[r], history_row(accepted), state.stream);
@@ -2837,12 +2845,13 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             st = commit_gdn_compact_log(
                 *state.pool, decoder.sequence->slot, compact, state.commit_request,
                 rows, decoder.gdn_key_heads, state.stream, replay,
-                tree_mode ? total_rows : 0u, tree_mode);
+                prepared.tree_mode ? prepared.total_rows : 0u, prepared.tree_mode);
             if (!st.ok()) return st;
         }
 
-        mark(replay_ms);
-        if (tree_mode) {
+        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                         prepared.explicit_sync_ms, prepared.sync_errors, replay_ms);
+        if (prepared.tree_mode) {
             Status st = gather_tree_path(decoder, plan.position,
                 std::span<const uint32_t>(walk.rows.data(), accepted + 1u), plan.row_begin);
             if (!st.ok()) return st;
@@ -2879,7 +2888,8 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             if (!st.ok()) return st;
         }
 
-        mark(gather_append_ms);
+        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                         prepared.explicit_sync_ms, prepared.sync_errors, gather_append_ms);
         decoder.sample_index = plan.sample_index + plan.total_rows;
 
         if (decoder.timing != nullptr) {
@@ -2916,28 +2926,143 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             decoder.sequence->slot, plan.total_rows, plan.drafts, accepted, result_out.emitted_count);
     }
 
-    for (std::size_t i = 0; i < plans.size(); ++i) {
-        const SlotPlan& plan = plans[i];
+    for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
+        const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
         if (plan.batched || plan.stopped) continue;
         auto& decoder = *plan.decoder;
         auto& result_out = out.slots[i];
         const int32_t forced = plan.thinking_allowance == 0u ? plan.thinking_close_token : -1;
-        const auto st = run_single_target(decoder, plan.anchor, result_out, forced, plan.slot->token_bitmask);
+        const auto st = run_single_target(decoder, plan.anchor, result_out, forced, plan.slot.token_bitmask);
         if (!st.ok()) return st;
-        mark(single_ms);
+        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                         prepared.explicit_sync_ms, prepared.sync_errors, single_ms);
         result_out.finished = qwen_hybrid::is_stop_token(decoder.config.eos_tokens, result_out.pending_token);
     }
 
     if (profile) {
-        mark(accept_ms);
+        mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
+                         prepared.explicit_sync_ms, prepared.sync_errors, accept_ms);
         std::fprintf(stderr, "DFPHASE time_ns=%lld sessions=%zu rows=%u tree=%u setup=%.6f draft_submit=%.6f selection_wait=%.6f metadata=%.6f verify_submit=%.6f decision_wait=%.6f accept=%.6f replay_submit=%.6f gather_append_submit=%.6f single=%.6f sync=%u sync_wait=%.6f sync_errors=%u\n",
                      static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()),
-                     plans.size(), total_rows, tree_mode ? 1u : 0u, setup_ms, draft_ms,
-                     selection_ms, metadata_ms, verify_submit_ms, decision_wait_ms,
+                     prepared.plans.size(), prepared.verify_rows, prepared.tree_mode ? 1u : 0u,
+                     prepared.setup_ms, prepared.draft_ms, prepared.selection_ms, prepared.metadata_ms,
+                     prepared.verify_submit_ms, prepared.decision_wait_ms,
                      accept_ms, replay_ms, gather_append_ms, single_ms,
-                     profile_sync ? 1u : 0u, explicit_sync_ms, sync_errors);
+                     profile_sync ? 1u : 0u, prepared.explicit_sync_ms, prepared.sync_errors);
     }
     return out;
+}
+
+Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
+    DFlash2SpecBatchContext& context,
+    std::span<const DFlash2SpecBatchSlot> slots,
+    uint32_t other_decoding_requests) {
+    auto prepared_res = dflash2_spec_prepare_batch(
+        context, slots, other_decoding_requests, 0u);
+    if (!prepared_res.ok()) return prepared_res.status();
+    DFlash2SpecBatchPrepared prepared = prepared_res.release();
+
+    static const bool profile = env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_TRACE", false);
+    const bool profile_sync = profile && env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_SYNC", false);
+
+    std::vector<int32_t> sampled;
+    std::vector<int32_t> decision_host;
+    if (prepared.verify_rows > 0u) {
+        DFlash2SpecDecoder& leader = *prepared.leader;
+        ScheduledBatch batch;
+        batch.token_ids = prepared.bridge
+            ? context.verify_token_ids_device
+            : prepared.token_ids.data();
+        batch.token_ids_location = prepared.bridge
+            ? TokenIdsLocation::Device
+            : TokenIdsLocation::Host;
+        batch.requests = prepared.requests;
+        batch.num_tokens = prepared.total_rows;
+        batch.num_requests = static_cast<uint32_t>(prepared.requests.size());
+        batch.num_decode_requests = 0u;
+        batch.num_verify_requests = static_cast<uint32_t>(prepared.requests.size());
+        batch.num_prefill_requests = 0u;
+        batch.speculative_verify = true;
+
+        if (prepared.batch_timing) {
+            const hipError_t start_err =
+                hipEventRecord(leader.verify_start_event, leader.stream);
+            if (start_err != hipSuccess) {
+                return Status::hip_error("batch verify start event",
+                                         hipGetErrorString(start_err), __FILE__, __LINE__);
+            }
+            prepared.verify_events_recorded = true;
+        }
+        auto executed = leader.tp_hook != nullptr
+            ? leader.tp_hook->on_execute(batch, prepared.options.data())
+            : execute_batch(*leader.target, batch, leader.stream, prepared.options[0]);
+        if (!executed.ok()) return executed.status();
+        if (prepared.batch_timing) {
+            const hipError_t stop_err =
+                hipEventRecord(leader.verify_stop_event, leader.stream);
+            if (stop_err != hipSuccess) {
+                return Status::hip_error("batch verify stop event",
+                                         hipGetErrorString(stop_err), __FILE__, __LINE__);
+            }
+        }
+        mark_batch_phase(profile, profile_sync, leader.stream, prepared.phase_start,
+                         prepared.explicit_sync_ms, prepared.sync_errors, prepared.verify_submit_ms);
+        BatchExecutionOutput output = executed.release();
+        if (output.num_outputs < prepared.total_rows) {
+            return Status::invalid_state("batch verify output rows mismatch", __FILE__,
+                                         __LINE__);
+        }
+        if (prepared.bridge) {
+            decision_host.assign(2u * context.max_rows, 0);
+            hipError_t relay = hipMemcpyAsync(
+                context.decision_staging_device, context.verify_token_ids_device,
+                static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
+                hipMemcpyDeviceToDevice, leader.stream);
+            if (relay != hipSuccess) {
+                return Status::hip_error("batch decision draft relay",
+                                         hipGetErrorString(relay), __FILE__, __LINE__);
+            }
+            relay = hipMemcpyAsync(
+                context.decision_staging_device + context.max_rows,
+                output.sampled_tokens.data<int32_t>(),
+                static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
+                hipMemcpyDeviceToDevice, leader.stream);
+            if (relay != hipSuccess) {
+                return Status::hip_error("batch decision sample relay",
+                                         hipGetErrorString(relay), __FILE__, __LINE__);
+            }
+            if (hipStreamSynchronize(leader.stream) != hipSuccess) {
+                return Status::hip_error("batch decision sync",
+                                         hipGetErrorString(hipGetLastError()), __FILE__,
+                                         __LINE__);
+            }
+            const hipError_t err = hipMemcpy(
+                decision_host.data(), context.decision_staging_device,
+                decision_host.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
+            if (err != hipSuccess) {
+                return Status::hip_error("batch decision copy", hipGetErrorString(err),
+                                         __FILE__, __LINE__);
+            }
+        } else {
+            sampled.resize(prepared.total_rows);
+            const hipError_t err = hipMemcpy(
+                sampled.data(), output.sampled_tokens.data<int32_t>(),
+                static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
+                hipMemcpyDeviceToHost);
+            if (err != hipSuccess) {
+                return Status::hip_error("batch verify sample copy", hipGetErrorString(err),
+                                         __FILE__, __LINE__);
+            }
+        }
+    }
+
+    const int32_t* sampled_ptr = prepared.verify_rows == 0u
+        ? nullptr
+        : (prepared.bridge ? (decision_host.data() + context.max_rows) : sampled.data());
+    const int32_t* drafts_ptr = (prepared.verify_rows > 0u && prepared.bridge)
+        ? decision_host.data()
+        : nullptr;
+    return dflash2_spec_commit_batch(context, prepared, sampled_ptr, drafts_ptr);
 }
 
 }  // namespace shelf::runtime

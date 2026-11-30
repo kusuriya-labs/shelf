@@ -647,7 +647,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
     return runtime::dflash2_footprint(
         state.config_.draft_config, spec_config, pool, state.config_.draft_bytes, lm_head_k,
         state.config_.dflash2_sessions(), state.config_.dflash2_prefill_rows,
-        exl3_mul24_head).total();
+        exl3_mul24_head, state.config_.max_concurrent_requests).total();
 }
 
 std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {

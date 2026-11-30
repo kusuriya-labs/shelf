@@ -45,7 +45,8 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
                                    std::size_t lm_head_k,
                                    uint32_t sessions,
                                    std::size_t prefill_rows = 0u,
-                                   bool exl3_mul24_head = false) noexcept;
+                                   bool exl3_mul24_head = false,
+                                   uint32_t max_concurrent_requests = 0u) noexcept;
 
 }  // namespace runtime
 }  // namespace shelf

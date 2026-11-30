@@ -190,6 +190,8 @@ class ContinuousBatcher {
     KVCapacitySnapshot kv_capacity_snapshot() const;
 
  private:
+    struct DFlash2RoundState;
+
     Status finish_request(RuntimeRequest& request, FinishReason reason, hipStream_t stream);
 
     void prefix_save_prefill(RuntimeRequest& request);
@@ -204,6 +206,18 @@ class ContinuousBatcher {
     Status open_dflash2_context(RuntimeRequest& request);
 
     Status open_dflash2_session(RuntimeRequest& request);
+
+    Status collect_dflash2_round(std::vector<RuntimeRequest*>& active,
+                                 DFlash2RoundState& state, bool& executed);
+
+    Status commit_dflash2_round_output(const DFlash2RoundState& state,
+                                       const DFlash2SpecBatchOutput& results,
+                                       bool& executed, uint32_t& tokens,
+                                       uint32_t& requests);
+
+    Status execute_dflash2_standalone(const DFlash2RoundState& state,
+                                      bool& executed, uint32_t& tokens,
+                                      uint32_t& requests);
 
     Status run_dflash2_round(std::vector<RuntimeRequest*>& active, bool& executed,
                              uint32_t& tokens, uint32_t& requests);
