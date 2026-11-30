@@ -500,7 +500,8 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
 }
 
 void ContinuousBatcher::prefix_begin_capture(RuntimeRequest& request) {
-    if (prefix_cache_ == nullptr || request.prefix_capture != 0) {
+    if (prefix_cache_ == nullptr || request.prefix_capture != 0 ||
+        (request.dflash == nullptr && request.max_new_tokens <= 1u)) {
         return;
     }
     if (prefix_cache_->strategy() == PrefixCacheStrategy::Slot) {
@@ -809,6 +810,17 @@ Result<StepResult> ContinuousBatcher::step() {
                 request.prefix_junction_position = junction;
                 request.prefix_save_position =
                     junction != 0u ? junction : tail;
+                if (request.dflash == nullptr && request.max_new_tokens <= 1u &&
+                    request.restored_tokens != 0u && junction == 0u &&
+                    matched < tail && input_len % config_.page_tokens != 0u) {
+                    uint64_t branch = hit.entry_id;
+                    for (uint32_t i = matched; i < matched + config_.page_tokens; ++i) {
+                        branch = (branch ^ prefix_tokens[i]) * 1099511628211ull;
+                    }
+                    auto& recent = recent_prefill_branches_[branch % recent_prefill_branches_.size()];
+                    if (recent != branch) request.prefix_save_position = 0u;
+                    recent = branch;
+                }
             }
         }
         auto claim_st = capacity_.register_claim(request.id, request.max_kv_pages);

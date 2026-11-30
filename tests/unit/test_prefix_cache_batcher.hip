@@ -65,6 +65,7 @@ struct RunOutcome {
     std::string error;
     std::vector<int32_t> tokens;
     uint32_t restored = 0;
+    uint32_t steps = 0;
 };
 
 static void run_request(ContinuousBatcher& batcher,
@@ -101,6 +102,7 @@ static void run_request(ContinuousBatcher& batcher,
     }
     out.tokens = request->generated;
     out.restored = request->restored_tokens;
+    out.steps = guard;
     out.ok = true;
 }
 
@@ -312,6 +314,28 @@ int main() {
     const PrefixCacheStats stats_final = cache.stats();
     check(stats_final.lookups == 3, "detached batcher performs no further lookups");
     check(stats_final.captures_active == 0, "no capture leaks after all runs");
+
+    batcher.set_prefix_cache(&cache);
+    std::vector<int32_t> seed(97, 17);
+    RunOutcome seeded;
+    run_request(batcher, seed, 1, seeded);
+    check(seeded.ok && seeded.restored == 0, "共有する接頭辞を登録する");
+    auto branch = seed;
+    branch.resize(96);
+    branch.resize(117, 3);
+    RunOutcome cold, repeated, promoted;
+    run_request(batcher, branch, 1, cold);
+    run_request(batcher, branch, 1, repeated);
+    run_request(batcher, branch, 1, promoted);
+    check(cold.ok && cold.restored == 96 && cold.steps == 1,
+          "初見の枝は共有接頭辞から一度の prefill で完了する");
+    check(repeated.ok && repeated.restored == 96 && repeated.steps == 2,
+          "同じ枝を再利用すると末尾境界を保存する");
+    check(promoted.ok && promoted.restored == 112 && promoted.steps == 1,
+          "保存した枝の末尾から復元する");
+    check(cold.tokens.size() == 1 && cold.tokens == repeated.tokens &&
+              cold.tokens == promoted.tokens,
+          "分割の有無と復元位置によらず生成結果が一致する");
 
     (void)batcher.cancel_all();
     executor_shutdown(executor);
