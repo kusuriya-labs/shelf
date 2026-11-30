@@ -23,7 +23,6 @@ struct MoePersistentB1Args {
     const shelf::bf16_t* attention_residual;
     shelf::bf16_t* layer_output;
     const shelf::bf16_t* router_weight;
-    float* router_logits;
     const shelf::bf16_t* shared_scale_weight;
     const uint8_t* routed_gate_trellis;
     const uint8_t* routed_gate_suh;

@@ -255,13 +255,16 @@ Status build_host_execution_context(
     }
     const uint64_t total_ws_bytes = executor.execution_workspace.allocation_bytes();
     constexpr uint64_t kCtrlBytes = (sizeof(::shelf::kernel::MoePersistentCtrl) + 255ull) & ~255ull;
-    const uint64_t ctrl_bytes = total_ws_bytes >= kCtrlBytes ? kCtrlBytes : 0ull;
-    const uint64_t ctrl_offset = total_ws_bytes >= kCtrlBytes
-        ? ((total_ws_bytes - kCtrlBytes) & ~255ull)
-        : 0ull;
-    if (ctrl_bytes != 0ull) {
-        ctx.moe_persistent_ctrl = ws_base + ctrl_offset;
-        ctx.moe_persistent_ctrl_bytes = ctrl_bytes;
+    uint64_t ctrl_bytes = 0ull;
+    uint64_t ctrl_offset = 0ull;
+    if (total_ws_bytes >= qsa_end + kCtrlBytes) {
+        const uint64_t candidate_offset = (total_ws_bytes - kCtrlBytes) & ~255ull;
+        if (candidate_offset >= qsa_end) {
+            ctrl_offset = candidate_offset;
+            ctrl_bytes = kCtrlBytes;
+            ctx.moe_persistent_ctrl = ws_base + ctrl_offset;
+            ctx.moe_persistent_ctrl_bytes = ctrl_bytes;
+        }
     }
     if (program_needs_exl3_workspace(program)) {
         const Exl3WorkspaceBytes exl3 = exl3_workspace_bytes(

@@ -365,7 +365,6 @@ int main() {
     pargs.attention_residual = d_res;
     pargs.layer_output = d_out_per;
     pargs.router_weight = d_router_w;
-    pargs.router_logits = d_logits;
     pargs.shared_scale_weight = d_scale_w;
     pargs.routed_gate_trellis = reinterpret_cast<const uint8_t*>(d_rg_tr);
     pargs.routed_gate_suh = reinterpret_cast<const uint8_t*>(d_rg_suh);

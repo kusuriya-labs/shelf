@@ -1253,9 +1253,22 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     else
         return kNone;
 
-    if (d1.scratch_slot != d2.scratch_slot || d1.scratch_slot != d3.scratch_slot ||
-        d1.scratch_slot != d4.scratch_slot || d1.scratch_slot != d5.scratch_slot ||
-        d1.scratch_slot != d7.scratch_slot || d1.scratch_slot != d14.scratch_slot)
+    auto same_scratch = [&](const DispatchBinding& d) {
+        return d.scratch_slot == d1.scratch_slot && d.scratch_tokens == d1.scratch_tokens &&
+            d.scratch_experts == d1.scratch_experts && d.scratch_top_k == d1.scratch_top_k;
+    };
+    auto shared_or_same_scratch = [&](const DispatchBinding& d) {
+        if (d.scratch_slot == ::shelf::runtime::kNoWorkspace &&
+            d.scratch_tokens == 0u && d.scratch_experts == 0u && d.scratch_top_k == 0u)
+            return true;
+        return same_scratch(d);
+    };
+    if (!same_scratch(d2) || !same_scratch(d3) || !same_scratch(d4) ||
+        !same_scratch(d5) || !shared_or_same_scratch(d6) || !same_scratch(d7) ||
+        !shared_or_same_scratch(d8) || !shared_or_same_scratch(d9) ||
+        !shared_or_same_scratch(d10) || !shared_or_same_scratch(d11) ||
+        !shared_or_same_scratch(d12) || !shared_or_same_scratch(d13) ||
+        !same_scratch(d14))
         return kNone;
 
     const uint32_t dead_slots[12] = {
@@ -1322,12 +1335,16 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
             v.row_stride >= feat && v.ptr != nullptr;
     };
 
-    HostResolvedValue v_post{}, v_res{}, v_out{}, v_logits{};
+    HostResolvedValue v_post{}, v_res{}, v_out{};
     HostResolvedValue v_rg{}, v_ru{}, v_rd{}, v_sg{}, v_su{}, v_sd{};
+    auto val_shape_ok = [&](uint32_t slot, ValueDType dt, ValueRowDomain dom, uint32_t feat) {
+        HostResolvedValue tmp{};
+        return get_val(slot, dt, dom, feat, tmp);
+    };
     if (!get_val(d0.input_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2048u, v_post) ||
         !get_val(res_slot, ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2048u, v_res) ||
         !get_val(d15.output_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2048u, v_out) ||
-        !get_val(d0.output_slots[0], ValueDType::F32, ValueRowDomain::TOKEN_ROWS, 256u, v_logits) ||
+        !val_shape_ok(d0.output_slots[0], ValueDType::F32, ValueRowDomain::TOKEN_ROWS, 256u) ||
         !get_val(d4.output_slots[0], ValueDType::BF16, ValueRowDomain::GROUPED_ROWS, 512u, v_rg) ||
         !get_val(d5.output_slots[0], ValueDType::BF16, ValueRowDomain::GROUPED_ROWS, 512u, v_ru) ||
         !get_val(d7.output_slots[0], ValueDType::BF16, ValueRowDomain::GROUPED_ROWS, 2048u, v_rd) ||
@@ -1346,6 +1363,16 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
         v_slogit.row_domain != ValueRowDomain::TOKEN_ROWS || v_slogit.feature_count != 1u ||
         v_sweight.dtype != ValueDType::F32 ||
         v_sweight.row_domain != ValueRowDomain::TOKEN_ROWS || v_sweight.feature_count != 1u)
+        return kNone;
+
+    auto grouped_bytes_ok = [&](uint32_t slot, const HostResolvedValue& v) {
+        const ::shelf::runtime::ValueBinding* vb = program.find_value(ValueId{slot});
+        return vb != nullptr &&
+            vb->bytes >= static_cast<uint64_t>(plan.row_capacity) * v.row_stride * 2ull;
+    };
+    if (!grouped_bytes_ok(d4.output_slots[0], v_rg) ||
+        !grouped_bytes_ok(d5.output_slots[0], v_ru) ||
+        !grouped_bytes_ok(d7.output_slots[0], v_rd))
         return kNone;
 
     struct Span { uintptr_t lo; uintptr_t hi; };
@@ -1376,13 +1403,29 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     if (moe_b1_gate_up::span_overlap(s_rd.lo, s_rd.hi, s_out.lo, s_out.hi) ||
         moe_b1_gate_up::span_overlap(s_sd.lo, s_sd.hi, s_out.lo, s_out.hi))
         return kNone;
+    if (moe_b1_gate_up::span_overlap(s_out.lo, s_out.hi, s_res.lo, s_res.hi) &&
+        s_out.lo != s_res.lo)
+        return kNone;
     const auto& plan_range = program.workspace.ranges[d1.scratch_slot];
     const uintptr_t plan_lo = reinterpret_cast<uintptr_t>(ctx.workspace + plan_range.offset);
     const uintptr_t plan_hi = plan_lo + plan_range.bytes;
-    if (moe_b1_gate_up::span_overlap(plan_lo, plan_hi, s_out.lo, s_out.hi))
+    if (moe_b1_gate_up::span_overlap(plan_lo, plan_hi, s_post.lo, s_post.hi) ||
+        moe_b1_gate_up::span_overlap(plan_lo, plan_hi, s_res.lo, s_res.hi) ||
+        moe_b1_gate_up::span_overlap(plan_lo, plan_hi, s_out.lo, s_out.hi))
         return kNone;
     for (uint32_t a = 0u; a < 6u; ++a) {
         if (moe_b1_gate_up::span_overlap(plan_lo, plan_hi, scratch_spans[a].lo, scratch_spans[a].hi))
+            return kNone;
+    }
+    const uintptr_t ctrl_lo = reinterpret_cast<uintptr_t>(ctx.moe_persistent_ctrl);
+    const uintptr_t ctrl_hi = ctrl_lo + ctx.moe_persistent_ctrl_bytes;
+    if (moe_b1_gate_up::span_overlap(ctrl_lo, ctrl_hi, s_post.lo, s_post.hi) ||
+        moe_b1_gate_up::span_overlap(ctrl_lo, ctrl_hi, s_res.lo, s_res.hi) ||
+        moe_b1_gate_up::span_overlap(ctrl_lo, ctrl_hi, s_out.lo, s_out.hi) ||
+        moe_b1_gate_up::span_overlap(ctrl_lo, ctrl_hi, plan_lo, plan_hi))
+        return kNone;
+    for (uint32_t a = 0u; a < 6u; ++a) {
+        if (moe_b1_gate_up::span_overlap(ctrl_lo, ctrl_hi, scratch_spans[a].lo, scratch_spans[a].hi))
             return kNone;
     }
 
@@ -1399,7 +1442,6 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     args.attention_residual = static_cast<const ::shelf::bf16_t*>(v_res.ptr);
     args.layer_output = static_cast<::shelf::bf16_t*>(v_out.ptr);
     args.router_weight = static_cast<const ::shelf::bf16_t*>(rw.device_ptr);
-    args.router_logits = static_cast<float*>(v_logits.ptr);
     args.shared_scale_weight = static_cast<const ::shelf::bf16_t*>(scw.device_ptr);
     args.routed_gate_trellis = static_cast<const uint8_t*>(rgw.codes);
     args.routed_gate_suh = static_cast<const uint8_t*>(rgw.exl3_suh);

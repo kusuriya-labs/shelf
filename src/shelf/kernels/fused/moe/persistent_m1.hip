@@ -99,9 +99,9 @@ __device__ __forceinline__ float warp_dot_bf16_2048(
 
 __device__ __forceinline__ void grid_barrier(
     MoePersistentCtrl* ctrl, uint64_t target, uint32_t tid, bool reset_queues) {
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (tid == 0u) {
-        __threadfence();
         const uint64_t old = __scoped_atomic_fetch_add(
             &ctrl->arrival, 1ull, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
         if (old == target * kGrid - 1ull) {
@@ -614,9 +614,9 @@ void moe_b1_persistent_kernel(MoePersistentB1Args args) {
 
     if (cta == 0u) {
         run_one_row_router_plan(args, s, tid);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
         if (tid == 0u) {
-            __threadfence();
             __scoped_atomic_store_n(&args.ctrl->plan_ready, 1u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         }
         __syncthreads();
@@ -777,7 +777,7 @@ bool moe_b1_persistent_m1_supported() {
 hipError_t launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStream_t stream) {
     if (args.post_norm == nullptr || args.attention_residual == nullptr ||
         args.layer_output == nullptr || args.router_weight == nullptr ||
-        args.router_logits == nullptr || args.shared_scale_weight == nullptr ||
+        args.shared_scale_weight == nullptr ||
         args.routed_gate_trellis == nullptr || args.routed_gate_suh == nullptr ||
         args.routed_gate_svh == nullptr || args.routed_up_trellis == nullptr ||
         args.routed_up_suh == nullptr || args.routed_up_svh == nullptr ||
@@ -800,7 +800,7 @@ hipError_t launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStrea
         return hipErrorInvalidValue;
     if (args.group_capacity < kTopK || args.gate_row_stride < kI ||
         args.up_row_stride < kI || args.expert_out_stride < kH ||
-        args.shared_gate_up_splits > 2u)
+        args.shared_gate_up_splits == 0u || args.shared_gate_up_splits > 2u)
         return hipErrorInvalidValue;
     moe_b1_persistent_kernel<<<dim3(kGrid, 1u, 1u), kThreads, 0, stream>>>(args);
     return hipGetLastError();
