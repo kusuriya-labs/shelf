@@ -290,7 +290,7 @@ class ToolChoiceTests(unittest.IsolatedAsyncioTestCase):
         request = self.request({"type": "function", "function": {"name": "weather"}})
         parsed = {"content": "", "tool_calls": [{"function": {"name": "weather", "arguments": {"city": "Tokyo"}}}]}
         with patch('serverlib.chat_service.codec.prompt_ids', return_value=[1, 2, 3]), \
-             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="</function></tool_call>")), \
+             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="</function></tool_call>", reasoning_tokens=0)), \
              patch('serverlib.chat_service.codec.parse_answer', return_value=parsed) as parse:
             prepared = service.prepare(request)
             self.assertEqual(tokenizer.last_text, "</think>\n\n<tool_call>\n<function=weather>\n")
@@ -307,7 +307,7 @@ class ToolChoiceTests(unittest.IsolatedAsyncioTestCase):
         request = self.request("required")
         service = ChatService(tokenizer, self.Compute("length"), "shelf", 128, inference_budget_tokens=32)
         with patch('serverlib.chat_service.codec.prompt_ids', return_value=[1]), \
-             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="weather")), \
+             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="weather", reasoning_tokens=0)), \
              patch('serverlib.chat_service.codec.parse_answer') as parse:
             events = [event async for event in service.stream(request)]
         self.assertEqual(len(events), 1)
@@ -316,7 +316,7 @@ class ToolChoiceTests(unittest.IsolatedAsyncioTestCase):
         service = ChatService(tokenizer, self.Compute(), "shelf", 128, inference_budget_tokens=32)
         invalid = {"content": "", "tool_calls": [{"function": {"name": "unknown", "arguments": {}}}]}
         with patch('serverlib.chat_service.codec.prompt_ids', return_value=[1]), \
-             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="unknown></function></tool_call>")), \
+             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="unknown></function></tool_call>", reasoning_tokens=0)), \
              patch('serverlib.chat_service.codec.parse_answer', return_value=invalid):
             with self.assertRaises(ChatServiceError):
                 _ = [event async for event in service.stream(request)]

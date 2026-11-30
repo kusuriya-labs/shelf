@@ -30,7 +30,7 @@ class StrictToolStreamTest(unittest.IsolatedAsyncioTestCase):
             yield {'token_id': 7}
             yield {'done': {'generated_ids': [7], 'finish_reason': 'stop'}}
         service._stream_open = stream
-        with patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer=answer, reasoning='')):
+        with patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer=answer, reasoning='', reasoning_tokens=0)):
             events = [event async for event in service._stream_strict_tools(prepared, request, {})]
         call = next(event for event in events if isinstance(event, ToolCallDelta))
         self.assertEqual(json.loads(call.arguments), {'s': '  x  ', 'n': 12, 'b': True})

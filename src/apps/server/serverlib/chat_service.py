@@ -90,6 +90,7 @@ class StreamDone:
     completion_tokens: Optional[int] = None
     cached_tokens: Optional[int] = None
     speculative_stats: Optional[dict] = None
+    reasoning_tokens: int = 0
 
 
 def _cached_tokens(done: dict) -> Optional[int]:
@@ -315,7 +316,8 @@ class ChatService:
                 content="".join(content), tool_calls=calls,
                 finish_reason=done.finish_reason, prompt_tokens=done.prompt_tokens,
                 completion_tokens=done.completion_tokens, cached_tokens=done.cached_tokens,
-                reasoning_content="".join(reasoning_parts))
+                reasoning_content="".join(reasoning_parts),
+                reasoning_tokens=done.reasoning_tokens)
 
         done = await self._generate(prepared, request)
 
@@ -401,7 +403,7 @@ class ChatService:
 
     async def _stream_impl(self, prepared: PreparedChat,
                            request: ChatRequest) -> AsyncIterator[Any]:
-        tracker = {"tokens": 0}
+        tracker = {"tokens": 0, "reasoning_tokens": 0}
         strict = bool(prepared.tools and any(t["function"].get("strict") for t in prepared.tools))
         inner = (self._stream_strict_tools(prepared, request, tracker) if strict
                  else self._stream_forced_tools(prepared, request, tracker) if prepared.tool_prefix
@@ -420,7 +422,8 @@ class ChatService:
                         if prefix:
                             yield ContentDelta(prefix)
                         yield StreamDone("stop", prompt_tokens=len(prepared.prompt_ids),
-                                         completion_tokens=tracker["tokens"])
+                                         completion_tokens=tracker["tokens"],
+                                         reasoning_tokens=tracker["reasoning_tokens"])
                         return
                     hold = max((size for stop in request.stop
                                 for size in range(1, min(len(stop) - 1, len(pending)) + 1)
@@ -467,6 +470,7 @@ class ChatService:
                     generated.append(int(event["token_id"]))
                     tracker["tokens"] = len(generated)
                     for delta in regions.feed(generated[-1:]):
+                        tracker["reasoning_tokens"] = regions.reasoning_tokens
                         yield _region_event(delta)
                 elif "done" in event:
                     done = event["done"]
@@ -474,12 +478,14 @@ class ChatService:
                     log_tokens(final_ids)
                     tracker["tokens"] = len(final_ids)
                     for delta in self._region_tail(regions, generated, final_ids):
+                        tracker["reasoning_tokens"] = regions.reasoning_tokens
                         yield _region_event(delta)
                     yield StreamDone(map_finish_reason(
                         str(done.get("finish_reason", "")), has_tool_calls=False),
                         prompt_tokens=len(prepared.prompt_ids),
                         completion_tokens=len(final_ids),
-                        cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"))
+                        cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
+                        reasoning_tokens=regions.reasoning_tokens)
                     return
         except ComputeInvalidArgument as exc:
             raise OpenAIProtocolError(str(exc)) from exc
@@ -515,6 +521,7 @@ class ChatService:
         tracker["tokens"] = len(final_ids)
         log_tokens(final_ids)
         split = codec.split_generation(self._processor, final_ids, thinking=prepared.enable_thinking)
+        tracker["reasoning_tokens"] = split.reasoning_tokens
         if split.reasoning:
             yield ReasoningDelta(split.reasoning)
         answer, complete = _complete_tool_text(split.answer)
@@ -548,7 +555,8 @@ class ChatService:
         self._validate_forced_calls(request, calls, finish)
         yield StreamDone(map_finish_reason(finish, has_tool_calls=bool(calls)),
                          prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(final_ids),
-                         cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"))
+                         cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
+                         reasoning_tokens=split.reasoning_tokens)
 
     async def _stream_forced_tools(self, prepared: PreparedChat,
                                    request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
@@ -574,8 +582,10 @@ class ChatService:
         final_ids = [int(x) for x in done.get("generated_ids", generated)]
         tracker["tokens"] = len(final_ids)
         log_tokens(final_ids)
-        answer = prepared.tool_prefix + codec.split_generation(
-            self._processor, final_ids, thinking=False).answer
+        split = codec.split_generation(
+            self._processor, final_ids, thinking=False)
+        tracker["reasoning_tokens"] = split.reasoning_tokens
+        answer = prepared.tool_prefix + split.answer
         close = answer.rfind("</tool_call>")
         calls = []
         if close >= 0:
@@ -594,7 +604,8 @@ class ChatService:
                 yield delta
         yield StreamDone(map_finish_reason(finish, has_tool_calls=bool(calls)),
             prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(final_ids),
-            cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"))
+            cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
+            reasoning_tokens=split.reasoning_tokens)
 
     async def _stream_tools(self, prepared: PreparedChat,
                             request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
@@ -612,6 +623,7 @@ class ChatService:
                     generated.append(int(event["token_id"]))
                     tracker["tokens"] = len(generated)
                     for delta in regions.feed(generated[-1:]):
+                        tracker["reasoning_tokens"] = regions.reasoning_tokens
                         for item in self._consume_region(delta, parser, state):
                             yield item
                 elif "done" in event:
@@ -620,6 +632,7 @@ class ChatService:
                     log_tokens(final_ids)
                     tracker["tokens"] = len(final_ids)
                     for delta in self._region_tail(regions, generated, final_ids):
+                        tracker["reasoning_tokens"] = regions.reasoning_tokens
                         for item in self._consume_region(delta, parser, state):
                             yield item
 
@@ -659,7 +672,8 @@ class ChatService:
             str(done.get("finish_reason", "")), has_tool_calls=state["calls"] > 0),
             prompt_tokens=len(prepared.prompt_ids),
             completion_tokens=len(final_ids),
-            cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"))
+            cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
+            reasoning_tokens=regions.reasoning_tokens)
 
     def _region_tail(self, regions, generated: list[int],
                      final_ids: list[int]) -> list[Any]:
