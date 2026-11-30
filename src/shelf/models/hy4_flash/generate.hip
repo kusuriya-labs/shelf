@@ -7,12 +7,10 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
+#include <shelf/models/hy4_flash/tp_team.h>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
-#include <thread>
-#include <mutex>
 #include <numeric>
 #include <shelf/models/hy4_flash/target.h>
 #include <cstring>
@@ -1034,6 +1032,7 @@ int Hy4DflyAdaptiveController::observe(double accepted_per_lane, int batch_size,
     return current_k;
 }
 
+
 std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count, int chunk, float temperature,
               uint64_t seed, const Path &logits_file, int top_k, float top_p, const std::function<void(int)> &emit,
               bool ignore_eos, Hy4PrefixSlot *prefix_slot, Hy4PrefixStats *prefix_stats, size_t *restored_out,
@@ -1128,154 +1127,117 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         std::array<int, max_verify_rows> histogram{};
     };
     std::array<Lane, 4> lane;
-    std::exception_ptr failure;
-    bool failure_is_abort = false;
-    std::mutex failure_mutex;
     std::vector<int> shared_tokens;
     int shared_keep = 0;
-    gpu.reset_collectives();
-    auto run = [&](int rank) {
-        try {
-            checked(hipSetDevice(gpu.physical[rank]));
-            auto now = std::chrono::steady_clock::now;
-            Target target(gpu, temperature, seed, top_k, top_p, rank, resolved_drafts);
-            if (use_snap && restored > 0 && size_t(rank) < pending_restore.size())
-                restore_swa_snapshot(gpu, 0, rank, target.op.stream, pending_restore[rank]);
-            if (restored > 0)
-                target.history.assign(ids.begin(), ids.begin() + restored);
-            Hy4DflyAdaptiveController controller(resolved_drafts);
-            auto begin = now();
-            int next = 0;
-            for (size_t first = restored; first < ids.size(); first += chunk) {
-                auto end = std::min(first + chunk, ids.size());
-                auto output = target.forward({ids.begin() + first, ids.begin() + end}, false,
-                                             end == ids.size(), rank == 0 ? logits_file : Path{});
-                if (!output.empty())
-                    next = output.back();
+    TpTeam team(gpu);
+    team.run([&](int rank) {
+        auto now = std::chrono::steady_clock::now;
+        Target target(gpu, temperature, seed, top_k, top_p, rank, resolved_drafts);
+        if (use_snap && restored > 0 && size_t(rank) < pending_restore.size())
+            restore_swa_snapshot(gpu, 0, rank, target.op.stream, pending_restore[rank]);
+        if (restored > 0)
+            target.history.assign(ids.begin(), ids.begin() + restored);
+        Hy4DflyAdaptiveController controller(resolved_drafts);
+        auto begin = now();
+        int next = 0;
+        for (size_t first = restored; first < ids.size(); first += chunk) {
+            auto end = std::min(first + chunk, ids.size());
+            auto output = target.forward({ids.begin() + first, ids.begin() + end}, false,
+                                         end == ids.size(), rank == 0 ? logits_file : Path{});
+            if (!output.empty())
+                next = output.back();
+        }
+        size_t max_written = ids.size();
+        if (prefix_slot && prefix_stats && prefix_stats->enabled &&
+            size_t(rank) < prefix_slot->swa_snap.size() && align_hy4_prefix(ids.size(), ids.size() + 1) > 0)
+            save_swa_snapshot(gpu, 0, rank, target.op.stream, prefix_slot->swa_snap[rank]);
+        gpu.collect_route_counts(rank);
+        auto prefill = now();
+        lane[rank].pp_attn = gpu.attention_ms;
+        lane[rank].pp_ffn = gpu.ffn_ms;
+        lane[rank].pp_transfer = gpu.transfer_ms;
+        lane[rank].pp_head = target.head_ms;
+        lane[rank].pp_routes = gpu.routed_rows[rank];
+        lane[rank].pp_expert = gpu.expert_ms[rank];
+        if (rank == 0 && gpu.tp_size == 1) {
+            lane[0].pp_routes_all = gpu.routed_rows;
+            lane[0].pp_expert_all = gpu.expert_ms;
+        }
+        auto broadcast = [&](std::vector<int> &tokens, int &keep) {
+            if (gpu.tp_size == 1) return;
+            if (rank == 0) {
+                shared_tokens = tokens;
+                shared_keep = keep;
             }
-            size_t max_written = ids.size();
-            if (prefix_slot && prefix_stats && prefix_stats->enabled &&
-                size_t(rank) < prefix_slot->swa_snap.size() && align_hy4_prefix(ids.size(), ids.size() + 1) > 0)
-                save_swa_snapshot(gpu, 0, rank, target.op.stream, prefix_slot->swa_snap[rank]);
-            gpu.collect_route_counts(rank);
-            auto prefill = now();
-            lane[rank].pp_attn = gpu.attention_ms;
-            lane[rank].pp_ffn = gpu.ffn_ms;
-            lane[rank].pp_transfer = gpu.transfer_ms;
-            lane[rank].pp_head = target.head_ms;
-            lane[rank].pp_routes = gpu.routed_rows[rank];
-            lane[rank].pp_expert = gpu.expert_ms[rank];
-            if (rank == 0 && gpu.tp_size == 1) {
-                lane[0].pp_routes_all = gpu.routed_rows;
-                lane[0].pp_expert_all = gpu.expert_ms;
+            gpu.all_barrier->arrive_and_wait();
+            tokens = shared_tokens;
+            keep = shared_keep;
+            gpu.all_barrier->arrive_and_wait();
+        };
+        std::vector<int> initial{next};
+        int shared_value = 0;
+        if (rank == 0 && emit) emit(next);
+        broadcast(initial, shared_value);
+        std::vector<int> generated{initial[0]};
+        auto append = [&](int id) {
+            generated.push_back(id);
+            if (rank == 0 && emit) emit(id);
+        };
+        auto &stats = lane[rank];
+        while (int(generated.size()) < count && (ignore_eos || generated.back() != 120025)) {
+            int anchor = generated.back();
+            const int drafts = target.draft_tokens;
+            const int block_rows = drafts + 1;
+            const size_t draft_end = target.history.size() + size_t(block_rows);
+            const bool draft_fits_kv = gpu.kv_pages_total == 0 ||
+                gpu.pages_for_tokens(draft_end) <= gpu.slot_page_tables[0].size();
+            if (!gpu.model.has_draft || draft_end > gpu.tokens || !draft_fits_kv ||
+                int(generated.size()) + 1 == count) {
+                max_written = std::max(max_written, target.history.size() + 1);
+                auto output = target.forward({anchor}, false);
+                if (rank == 0 && emit) emit(output[0]);
+                broadcast(output, shared_value);
+                generated.push_back(output[0]);
+                continue;
             }
-            auto broadcast = [&](std::vector<int> &tokens, int &keep) {
-                if (gpu.tp_size == 1) return;
-                if (rank == 0) {
-                    shared_tokens = tokens;
-                    shared_keep = keep;
-                }
-                gpu.all_barrier->arrive_and_wait();
-                tokens = shared_tokens;
-                keep = shared_keep;
-                gpu.all_barrier->arrive_and_wait();
-            };
-            std::vector<int> initial{next};
-            int shared_value = 0;
-            if (rank == 0 && emit) emit(next);
-            broadcast(initial, shared_value);
-            std::vector<int> generated{initial[0]};
-            auto append = [&](int id) {
-                generated.push_back(id);
-                if (rank == 0 && emit) emit(id);
-            };
-            auto &stats = lane[rank];
-            while (int(generated.size()) < count && (ignore_eos || generated.back() != 120025)) {
-                int anchor = generated.back();
-                const int drafts = target.draft_tokens;
-                const int block_rows = drafts + 1;
-                const size_t draft_end = target.history.size() + size_t(block_rows);
-                const bool draft_fits_kv = gpu.kv_pages_total == 0 ||
-                    gpu.pages_for_tokens(draft_end) <= gpu.slot_page_tables[0].size();
-                if (!gpu.model.has_draft || draft_end > gpu.tokens || !draft_fits_kv ||
-                    int(generated.size()) + 1 == count) {
-                    max_written = std::max(max_written, target.history.size() + 1);
-                    auto output = target.forward({anchor}, false);
-                    if (rank == 0 && emit) emit(output[0]);
-                    broadcast(output, shared_value);
-                    generated.push_back(output[0]);
-                    continue;
-                }
-                std::chrono::steady_clock::time_point draft_begin;
-                if (gpu.tp_size == 1 && target.op.rank == 0 && gpu.expert_begin[0])
-                    draft_begin = now();
-                auto draft = target.propose(anchor);
-                if (gpu.tp_size == 1 && target.op.rank == 0 && gpu.expert_begin[0])
-                    stats.draft += std::chrono::duration<double, std::milli>(now() - draft_begin).count();
-                broadcast(draft, shared_value);
-                std::vector<int> block{anchor};
-                block.insert(block.end(), draft.begin(), draft.end());
-                max_written = std::max(max_written, target.history.size() + size_t(block_rows));
-                auto actual = target.forward(block, true);
-                int keep = 1;
-                if (gpu.tp_size == 1 || !gpu.lm_head_tp || rank == 0)
-                    keep = verify_speculation(target.op, target.target_probs, target.draft_probs,
-                                              target.history.size() - drafts, seed, draft, actual);
-                broadcast(actual, keep);
-                ++stats.rounds;
-                stats.accepted += keep - 1;
-                ++stats.histogram[keep - 1];
-                target.accept(keep, block_rows);
-                target.draft_tokens = controller.observe(keep - 1, 1, use_adaptive);
-                for (int i = 0; i < keep && int(generated.size()) < count; ++i) {
-                    append(actual[i]);
-                    if (!ignore_eos && actual[i] == 120025)
-                        break;
-                }
-            }
-            gpu.collect_route_counts(rank);
-            stats.generated = std::move(generated);
-            stats.history = std::move(target.history);
-            stats.max_written = max_written;
-            stats.head = target.head_ms;
-            stats.final_drafts = target.draft_tokens;
-            stats.k_switches = controller.switches;
-            stats.acc_ema = controller.acc_ema;
-            stats.prefill = std::chrono::duration<double>(prefill - begin).count();
-            stats.decode = std::chrono::duration<double>(now() - prefill).count();
-        } catch (...) {
-            auto error = std::current_exception();
-            bool aborted = false;
-            try { std::rethrow_exception(error); }
-            catch (const CollectiveAborted &) { aborted = true; }
-            catch (...) {}
-            gpu.abort_collectives();
-            std::lock_guard<std::mutex> lock(failure_mutex);
-            if (!failure || (failure_is_abort && !aborted)) {
-                failure = error;
-                failure_is_abort = aborted;
+            std::chrono::steady_clock::time_point draft_begin;
+            if (gpu.tp_size == 1 && target.op.rank == 0 && gpu.expert_begin[0])
+                draft_begin = now();
+            auto draft = target.propose(anchor);
+            if (gpu.tp_size == 1 && target.op.rank == 0 && gpu.expert_begin[0])
+                stats.draft += std::chrono::duration<double, std::milli>(now() - draft_begin).count();
+            broadcast(draft, shared_value);
+            std::vector<int> block{anchor};
+            block.insert(block.end(), draft.begin(), draft.end());
+            max_written = std::max(max_written, target.history.size() + size_t(block_rows));
+            auto actual = target.forward(block, true);
+            int keep = 1;
+            if (gpu.tp_size == 1 || !gpu.lm_head_tp || rank == 0)
+                keep = verify_speculation(target.op, target.target_probs, target.draft_probs,
+                                          target.history.size() - drafts, seed, draft, actual);
+            broadcast(actual, keep);
+            ++stats.rounds;
+            stats.accepted += keep - 1;
+            ++stats.histogram[keep - 1];
+            target.accept(keep, block_rows);
+            target.draft_tokens = controller.observe(keep - 1, 1, use_adaptive);
+            for (int i = 0; i < keep && int(generated.size()) < count; ++i) {
+                append(actual[i]);
+                if (!ignore_eos && actual[i] == 120025)
+                    break;
             }
         }
-    };
-    if (gpu.tp_size == 1) {
-        run(0);
-    } else {
-        std::vector<std::thread> threads;
-        threads.reserve(gpu.ranks);
-        try {
-            for (int r = 0; r < gpu.ranks; ++r)
-                threads.emplace_back(run, r);
-        } catch (...) {
-            gpu.abort_collectives();
-            for (auto &thread : threads)
-                thread.join();
-            throw;
-        }
-        for (auto &thread : threads)
-            thread.join();
-    }
-    if (failure)
-        std::rethrow_exception(failure);
+        gpu.collect_route_counts(rank);
+        stats.generated = std::move(generated);
+        stats.history = std::move(target.history);
+        stats.max_written = max_written;
+        stats.head = target.head_ms;
+        stats.final_drafts = target.draft_tokens;
+        stats.k_switches = controller.switches;
+        stats.acc_ema = controller.acc_ema;
+        stats.prefill = std::chrono::duration<double>(prefill - begin).count();
+        stats.decode = std::chrono::duration<double>(now() - prefill).count();
+    });
     if (prefix_slot && prefix_stats && prefix_stats->enabled) {
         prefix_slot->tokens = lane[0].history;
         prefix_slot->max_written = lane[0].max_written;
@@ -1859,105 +1821,6 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
             for (int i = 0; i < keep; ++i) emit(lane.id, actual[i]);
     }
 }
-class TpTeam {
-  public:
-    explicit TpTeam(Residency &gpu) : gpu(gpu), n(gpu.tp_size > 1 ? gpu.ranks : 1) {
-        if (n <= 1)
-            return;
-        for (int r = 1; r < n; ++r)
-            workers.emplace_back([this, r] { worker(r); });
-    }
-    ~TpTeam() {
-        if (n <= 1)
-            return;
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            stop = true;
-            ++epoch;
-        }
-        cv.notify_all();
-        for (auto &w : workers)
-            w.join();
-    }
-    template <class Fn> void run(Fn &&fn) {
-        if (n <= 1) {
-            fn(0);
-            return;
-        }
-        gpu.reset_collectives();
-        failures.assign(n, nullptr);
-        is_abort.assign(n, false);
-        current = [&](int r) { fn(r); };
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            remaining = n - 1;
-            ++epoch;
-        }
-        cv.notify_all();
-        run_one(0);
-        {
-            std::unique_lock<std::mutex> lock(mu);
-            done_cv.wait(lock, [&] { return remaining == 0; });
-        }
-        std::exception_ptr first;
-        bool first_abort = false;
-        for (int r = 0; r < n; ++r) {
-            if (!failures[r])
-                continue;
-            if (!first || (first_abort && !is_abort[r])) {
-                first = failures[r];
-                first_abort = is_abort[r];
-            }
-        }
-        if (first)
-            std::rethrow_exception(first);
-    }
-
-  private:
-    Residency &gpu;
-    int n;
-    std::vector<std::thread> workers;
-    std::mutex mu;
-    std::condition_variable cv, done_cv;
-    size_t epoch = 0;
-    int remaining = 0;
-    bool stop = false;
-    std::function<void(int)> current;
-    std::vector<std::exception_ptr> failures;
-    std::vector<bool> is_abort;
-    void run_one(int r) {
-        try {
-            checked(hipSetDevice(gpu.physical[r]));
-            current(r);
-        } catch (...) {
-            auto err = std::current_exception();
-            bool aborted = false;
-            try {
-                std::rethrow_exception(err);
-            } catch (const CollectiveAborted &) {
-                aborted = true;
-            } catch (...) {}
-            gpu.abort_collectives();
-            failures[r] = err;
-            is_abort[r] = aborted;
-        }
-    }
-    void worker(int r) {
-        size_t seen = 0;
-        for (;;) {
-            std::unique_lock<std::mutex> lock(mu);
-            cv.wait(lock, [&] { return stop || epoch != seen; });
-            if (stop)
-                return;
-            seen = epoch;
-            lock.unlock();
-            run_one(r);
-            lock.lock();
-            if (--remaining == 0)
-                done_cv.notify_one();
-        }
-    }
-};
 }
 std::vector<std::vector<int>> generate_batch(Residency &gpu, const std::vector<std::vector<int>> &prompts,
                                               const std::vector<int> &counts, const Hy4BatchOptions &options,

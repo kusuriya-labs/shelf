@@ -10,7 +10,7 @@
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
-#include <thread>
+#include <shelf/models/hy4_flash/tp_team.h>
 
 namespace shelf::hy4 {
 void benchmark_hy4_decode(Residency &gpu);
@@ -145,7 +145,7 @@ Path resolve_engram(const Path &body) {
     return env && *env ? Path(env) : body;
 }
 
-void reserve_logical(Residency &gpu, size_t work = size_t(1) << 30) {
+void reserve_logical(Residency &gpu) {
     auto align = [](size_t n) { return (n + 255) & ~size_t(255); };
     gpu.ranks = gpu.model.ranks;
     gpu.lm_head_tp = gpu.model.split_lm_head;
@@ -164,6 +164,8 @@ void reserve_logical(Residency &gpu, size_t work = size_t(1) << 30) {
     gpu.graph_room = graph_topology(gpu.ep_size, gpu.tp_size, true, true, peer);
     for (int r = 0; r < gpu.ranks; ++r) {
         const bool attention_rank = gpu.tp_size > 1 || r == 0;
+        const size_t work = gpu.tp_size > 1 ? size_t(1) << 30
+                                            : (r == 0 ? size_t(2) << 30 : size_t(512) << 20);
         size_t overhead = work + Residency::matrix_bytes;
         if (attention_rank) {
             overhead += align(41 * 512 * sizeof(int)) + align(41 * 512 * sizeof(float)) + 256;
@@ -1116,33 +1118,12 @@ void compare_lm_head_tp(const Path &body, const Path &draft) {
     setenv("SHELF_HY4_DRAFT_GRAPH", "1", 1);
 }
 
-template <class Fn> void run_ranks(Residency &gpu, Fn &&fn) {
-    gpu.reset_collectives();
-    std::array<std::exception_ptr, 4> failures{};
-    std::array<std::jthread, 4> workers;
-    for (int r = 0; r < gpu.ranks; ++r)
-        workers[r] = std::jthread([&, r] {
-            try {
-                checked(hipSetDevice(gpu.physical[r]));
-                fn(r);
-            } catch (...) {
-                failures[r] = std::current_exception();
-                gpu.abort_collectives();
-            }
-        });
-    for (auto &w : workers)
-        w.join();
-    for (auto &f : failures)
-        if (f)
-            std::rethrow_exception(f);
-}
-
 std::vector<Output> run_tp(Residency &gpu, bool graphs) {
     setenv("SHELF_HY4_GRAPH", graphs ? "1" : "0", 1);
     setenv("SHELF_HY4_DRAFT_GRAPH", graphs ? "1" : "0", 1);
     reset_history(gpu);
     std::vector<Output> rank0_results;
-    run_ranks(gpu, [&](int rank) {
+    TpTeam(gpu).run([&](int rank) {
         Target target(gpu, 0.8f, 42, 0, 1, rank, 5);
         target.history.assign(7, 120000);
         std::vector<Output> results;
@@ -1193,7 +1174,7 @@ void check_tp_capture_failure(Residency &gpu) {
         setenv("SHELF_HY4_DRAFT_GRAPH", inject ? "1" : "0", 1);
         reset_history(gpu);
         std::vector<int> rank0_ids, rank0_draft;
-        run_ranks(gpu, [&](int rank) {
+        TpTeam(gpu).run([&](int rank) {
             Target target(gpu, 0.f, 177, 0, 1.f, rank, 5);
             target.history.assign(2047, 120000);
             if (rank == 0)
@@ -1223,7 +1204,7 @@ void check_tp_capture_failure(Residency &gpu) {
 std::vector<float> tp_prefill_logits(Residency &gpu, const std::vector<int> &prompt, int chunk, int *head_arg = nullptr) {
     std::vector<float> logits(120832);
     int argmax_id = -1;
-    run_ranks(gpu, [&](int rank) {
+    TpTeam(gpu).run([&](int rank) {
         Target target(gpu, 0.f, 0, 0, 1.f, rank);
         for (size_t i = 0; i < prompt.size(); i += chunk) {
             size_t end = std::min(i + chunk, prompt.size());
@@ -1263,6 +1244,50 @@ int argmax_of(const std::vector<float> &logits) {
     return int(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }
 
+void check_prefill_workspace(Checkpoint &model) {
+    setenv("SHELF_HY4_EP_TRANSPORT", "push", 1);
+    setenv("SHELF_HY4_GRAPH", "1", 1);
+    model.has_draft = true;
+    Residency gpu(model, max_prefill_chunk + 1);
+    reserve_logical(gpu);
+    if (gpu.prefill_rows() != max_prefill_chunk)
+        throw std::runtime_error("最大チャンク用の領域が予約されていません");
+    if (gpu.tp_size > 1) {
+        auto &arena = gpu.workspace[1];
+        const size_t size = arena.size;
+        arena.size = 0;
+        for (bool batch : {false, true}) {
+            bool caught = false;
+            try {
+                if (batch)
+                    generate_batch(gpu, {{802}}, {1}, {});
+                else
+                    generate(gpu, {802}, 1, 1, 0, 0, {});
+            } catch (const std::runtime_error &e) {
+                caught = std::string_view(e.what()).find("rank 1: 作業域の容量が不足しています") != std::string_view::npos;
+                if (!caught) throw;
+            }
+            if (!caught)
+                throw std::runtime_error("rank 1 の作業域エラーを呼び出し元で捕捉できません");
+        }
+        arena.size = size;
+        printf("ep=%d tp=%d worker_exception=pass\n", gpu.ep_size, gpu.tp_size);
+    }
+    std::vector<int> prompt(max_prefill_chunk);
+    for (size_t i = 0; i < prompt.size(); ++i)
+        prompt[i] = 100 + int((i * 37) % 1024);
+    int split = gpu.tp_size == 4 ? 2752 : (gpu.tp_size == 2 ? 3328 : 1024);
+    auto expected = generate(gpu, prompt, 1, split, 0, 0, {});
+    auto actual = generate(gpu, prompt, 1, max_prefill_chunk, 0, 0, {});
+    if (actual.size() != 1 || actual != expected)
+        throw std::runtime_error("最大チャンクの生成 ID が分割時と一致しません");
+    printf("ep=%d tp=%d chunk=%d/%d argmax=%d workspace_peak=%zu workspace_limit=%zu\n",
+           gpu.ep_size, gpu.tp_size, split, max_prefill_chunk, actual.front(),
+           gpu.workspace[0].peak, gpu.workspace[0].size);
+    fflush(stdout);
+    gpu.shutdown();
+}
+
 void compare_tp(const Path &body, const Path &engram, const Path &draft) {
     const std::vector<int> prompt20{802, 8778, 299, 9480, 341, 39144, 13, 360, 46544, 52315,
                                     533, 10044, 565, 1823, 269, 7370, 587, 269, 10575, 2417};
@@ -1296,6 +1321,7 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
         Owners owners = make_tp_owners(tp == 4 ? 4 : ep);
         Checkpoint model(body, engram, draft, owners, ep, tp);
         share_tp_weights(model);
+        check_prefill_workspace(model);
         if (tp == 1) {
             setenv("SHELF_HY4_EP_TRANSPORT", "push", 1);
             model.has_draft = true;
@@ -1502,8 +1528,11 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 std::vector<std::vector<int>> generated(2);
                 Hy4BatchSession session(gpu, [&](int id, int token) { generated[id].push_back(token); },
                                          [](int, const auto &, const char *) {});
-                for (int i = 0; i < 2; ++i)
+                for (int i = 0; i < 2; ++i) {
+                    options.draft_tokens = graph ? default_draft_tokens : (i == 0 ? 2 : 5);
                     session.admit({i, inputs[i], 6, options});
+                }
+                session.set_prefill_decode_interval(0);
                 while (session.active() || session.queued())
                     session.step();
                 if (generated != expected) {

@@ -16,11 +16,15 @@ Attention は展開前の KV latent を用い、query と value に fold 済み�
 
 Prefill の固定 EXL3 射影は 256 行以上で、K-major の trellis を N-major の INT8 タイルへ作業域内で展開する。同じタイルを複数の入力行で共有し、128 個の K 要素ごとに INT32 の積和へ入力スケールを掛ける。出力回転までの K の分割と BF16 丸め位置は小さい行数の経路と共通である。
 
-Prefill MoE は最大 1024 入力行ずつ処理する。GPU で top-16 を expert 順に並べ、rank ごとのビットマスク、expert ごとの件数と開始位置を求める。同じ expert への入力を最大 32 行にまとめ、gate と up の入力回転、SwiGLU と down の入力回転をそれぞれ融合する。expert 内の作業行と元の加算位置の対応を GPU に保持する。push と peer では宛先に経路を持つ行の latent と、その rank の選択情報だけを転送する。戻りは push では送信側が rank 0 の領域へ直接書き、peer では rank 0 が受信側の部分和を直接読んで加算する。host 転送には方向ごとの pinned buffer と event を使う。
+TP の eager 実行では共有 FFN が別の stream で動く。共有 FFN の作業域で最も高い使用位置を記録し、その後ろを routed expert に割り当てる。合流するまで、線形射影の一時領域と出力の両方を保護する。
+
+Prefill MoE の routed expert は最大 1024 入力行ずつ処理する。GPU で top-16 を expert 順に並べ、rank ごとのビットマスク、expert ごとの件数と開始位置を求める。同じ expert への入力を最大 32 行にまとめ、gate と up の入力回転、SwiGLU と down の入力回転をそれぞれ融合する。expert 内の作業行と元の加算位置の対応を GPU に保持する。push と peer では宛先に経路を持つ行の latent と、その rank の選択情報だけを転送する。戻りは push では送信側が rank 0 の領域へ直接書き、peer では rank 0 が受信側の部分和を直接読んで加算する。host 転送には方向ごとの pinned buffer と event を使う。
 
 疎な層の Indexer は各 query の直前までに完了した 4-token グループから 511 個を選び、現在グループの causal な末尾を加える。位置 2047 までは全履歴を使う。位置 4096 以降の prefill では 16 ヘッドと 16 グループの BF16 内積を WMMA で求める。スコアの上位 16 ビットから 511 位を含む区間を決め、query と key の最大絶対値、head weight の絶対値和から求めた丸め誤差の余裕を両端に加える。この区間のスコアを scalar 経路と同じ順序で再計算してから、同点をグループ番号順に扱う radix 選択を行う。decode、verify と 6 行以下の入力は scalar 経路を使う。
 
 EP の prefill は最大 4096 行を受け付ける。attention の一時行列は最大 1024 query 行ずつ再利用し、疎な長文では 16 行ずつ処理する。疎な選択結果の領域は予約長と実行できるチャンク長の小さい方に合わせて作業域内に確保する。EP の作業域は rank 0 が 2 GiB、peer が 512 MiB である。TP は `tp_prefill_rows = 4096` まで受け付け、1 GiB の作業域内でチャンク処理する。
+
+TP の生成とバッチセッションは rank 0 を呼び出し元のスレッドで実行する。他の rank が失敗すると collective と Graph capture の待ち合わせを中断し、全 rank の終了を待ってから呼び出し元に rank 番号とエラーの内容を通知する。
 
 Target の Graph は各 MoE 層で scatter、rank ごとの expert、合流の順に実行する。scatter と expert の完了はホスト側で event を記録し、受信側の stream が待つ。合流後は同じ作業域を次の層で再利用し、最終層では head の正規化結果を DFly2 用の state に保存する。Graph キャッシュのキーには行数、verify、2048 境界までの行数、KV のバケット、作業域の開始位置を含める。単一 DFly2 は受理した行、位置、seed、入力 ID を起動ごとに更新する。サンプリング設定は DFly2 のキャッシュキーに含める。
 

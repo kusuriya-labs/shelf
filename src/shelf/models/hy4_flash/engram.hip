@@ -181,9 +181,13 @@ void Ops::prefetch_engram(const std::vector<int> &ids, const std::vector<int> &p
         engram_future.wait();
     engram_data.reset();
     engram_future = std::async(std::launch::async, [this, ids, prior] {
-        std::array<std::vector<uint8_t>, 4> result;
-        for (int g = 0; g < 4; ++g)
-            result[g] = gather_engram(gpu.model, 1 + 10 * g, int(ids.size()), ids, prior);
+        EngramResult result;
+        try {
+            for (int g = 0; g < 4; ++g)
+                result.data[g] = gather_engram(gpu.model, 1 + 10 * g, int(ids.size()), ids, prior);
+        } catch (...) {
+            result.error.capture();
+        }
         return result;
     });
 }
@@ -191,7 +195,10 @@ std::vector<uint8_t> Ops::take_engram(int group) {
     if (!engram_data) {
         if (!engram_future.valid())
             return {};
-        engram_data = engram_future.get();
+        auto result = engram_future.get();
+        if (result.error.message[0])
+            throw std::runtime_error(result.error.message);
+        engram_data = std::move(result.data);
     }
     return std::move((*engram_data)[group]);
 }

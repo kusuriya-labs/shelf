@@ -28,7 +28,11 @@ class Ops {
     bool batch_decode = false;
     bool slot_draft = false;
     Region &arena;
-    std::future<std::array<std::vector<uint8_t>, 4>> engram_future;
+    struct EngramResult {
+        std::array<std::vector<uint8_t>, 4> data;
+        WorkerError error;
+    };
+    std::future<EngramResult> engram_future;
     std::optional<std::array<std::vector<uint8_t>, 4>> engram_data;
     const int *prefill_ids = nullptr;
     hipStream_t stream = nullptr;
