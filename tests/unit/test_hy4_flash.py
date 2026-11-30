@@ -215,9 +215,11 @@ class Hy4FlashTests(unittest.TestCase):
             with patch.object(sys, "argv", argv), patch.object(placement, "checkpoint_sizes",
                     side_effect=[(4329651680, experts), (424428112, {})]), patch.object(
                     placement, "split_checkpoint_sizes",
-                    side_effect=[(2900 << 20, 1400 << 20), (350 << 20, 74 << 20)]), contextlib.redirect_stdout(output):
+                    side_effect=[(2900 << 20, 1400 << 20), (350 << 20, 74 << 20)]), patch.object(
+                    placement, "lm_head_size", return_value=278609920), contextlib.redirect_stdout(output):
                 placement.main()
             result = json.loads(output.getvalue())
+            self.assertEqual(result["lm_head_bytes_per_rank"], 278609920 // 4)
             self.assertEqual(result["expert_bytes"], EXPERT_BYTES)
             self.assertEqual(result["graph_bytes_per_rank"], 256 << 20)
             self.assertEqual(sum(result["rank_experts"]), 41 * 512)

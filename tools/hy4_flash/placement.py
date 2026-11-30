@@ -261,7 +261,7 @@ def main():
     graph_bytes = GRAPH_HEADROOM
     base = [int(w * GIB) + matrix_bytes + graph_bytes for w in args.workspace]
     routing_bytes = 41 * 512 * 4 + 256
-    physical_ranks = len(args.capacity) * args.tensor_parallel
+    physical_ranks = len(args.capacity) * tp_div
     split_lm_head = (
         physical_ranks > 1
         and 120832 % (physical_ranks * 128) == 0
