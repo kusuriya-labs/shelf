@@ -73,6 +73,8 @@ Residency::Residency(Checkpoint &model, size_t tokens, int slots, size_t kv_pool
     }
     const char *wmma = std::getenv("SHELF_HY4_INDEX_WMMA");
     index_wmma = !wmma || std::string_view(wmma) != "0";
+    const char *persistent = std::getenv("SHELF_HY4_MOE_PERSISTENT");
+    persistent_moe = persistent && std::string_view(persistent) == "1";
     const char *draft = std::getenv("SHELF_HY4_BATCH_DFLY");
     batch_draft = slots > 1 && model.has_draft && (!draft || std::string_view(draft) != "0");
     if (batch_draft)

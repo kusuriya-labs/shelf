@@ -309,6 +309,115 @@ void benchmark_hy4_decode(Residency &gpu) {
     }
 }
 
+void check_hy4_persistent(Checkpoint &model) {
+    Residency gpu(model, 1);
+    gpu.ranks = 1;
+    constexpr size_t bytes = 512ull << 20;
+    auto memory = gpu::GpuArena::create(0, bytes);
+    if (!memory.ok()) throw std::runtime_error(memory.status().message());
+    gpu.arenas.push_back(memory.release());
+    auto allocation = gpu.arenas.back().allocate_aligned(bytes, 256);
+    if (!allocation.ok()) throw std::runtime_error(allocation.status().message());
+    auto base = static_cast<uint8_t *>(allocation.value().data());
+    Region weights{base, bytes - (8ull << 20)};
+    gpu.weight_base[0] = base;
+    gpu.workspace[0] = {base + weights.size, bytes - weights.size};
+    checked(hipStreamCreateWithFlags(&gpu.compute[0], hipStreamNonBlocking));
+    gpu.reserve_experts(0, weights);
+    Ops op(gpu);
+    const std::string prefix = "model.layers.1.mlp.";
+    auto load = [&](Weight &w) {
+        auto ptr = static_cast<uint8_t *>(weights.next(w.bytes));
+        w.offset = ptr - base;
+        checked(hipMemcpy(ptr, w.host, w.bytes, hipMemcpyHostToDevice));
+    };
+    for (auto &[name, w] : model.local[0])
+        if (name.starts_with("lm_head.") || (name.starts_with(prefix) && !name.starts_with(prefix + "experts.")))
+            load(w);
+    auto u16 = [&](const std::string &name) { return static_cast<const uint16_t *>(op.param(name).p); };
+    Mat x = input(op, 1, 3072);
+    auto picks = static_cast<Hy4Route *>(op.arena.next(16 * sizeof(Hy4Route)));
+    route_select(op, x, u16(prefix + "gate.weight"), static_cast<const float *>(op.param(prefix + "gate.e_score_correction_bias").p),
+                 nullptr, picks);
+    std::array<Hy4Route, 16> host_routes;
+    op.copy(host_routes.data(), picks, sizeof(host_routes), hipMemcpyDeviceToHost);
+    for (auto route : host_routes)
+        for (auto kind : {"gate_proj", "up_proj", "down_proj"})
+            for (auto suffix : {".suh", ".svh", ".trellis"})
+                load(model.local[0].at(prefix + "experts." + std::to_string(route.expert) + "." + kind + suffix));
+    std::vector<Hy4ExpertProjection> table(512 * 3);
+    for (auto route : host_routes) {
+        int i = 3 * route.expert;
+        for (auto kind : {"gate_proj", "up_proj", "down_proj"}) {
+            std::string key = prefix + "experts." + std::to_string(route.expert) + "." + kind;
+            const auto &w = model.at(key + ".trellis", 0);
+            table[i++] = {u16(key + ".suh"), u16(key + ".svh"), static_cast<const uint32_t *>(gpu.device(w)),
+                          w.spec.shape[2] / 16, 1536, 1536};
+        }
+    }
+    op.copy(gpu.matrices[0], table.data(), table.size() * sizeof(table[0]), hipMemcpyHostToDevice);
+    checked(hipMemset(gpu.moe_owners[0], 0, 512 * sizeof(int)));
+    const size_t mark = op.arena.cursor;
+    std::vector<uint16_t> ref_hidden;
+    std::vector<float> ref_logits;
+    op.batch_decode = true;
+    for (bool graph : {false, true}) {
+        for (bool persistent : {false, true, true, false}) {
+            gpu.persistent_moe = persistent;
+            auto &plan = gpu.target_graphs[0];
+            GraphCapture capture(gpu, plan);
+            Mat y{};
+            auto enqueue = [&] {
+                op.arena.cursor = mark;
+                y = moe(op, 1, x);
+            };
+            if (graph) {
+                capture.begin(0);
+                op.capture = &capture;
+                enqueue();
+                capture.finish(plan.tail);
+                op.capture = nullptr;
+            }
+            auto run = [&] { if (graph) plan.launch(gpu); else enqueue(); };
+            run();
+            checked(hipStreamSynchronize(op.stream));
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 4; ++i) run();
+            checked(hipStreamSynchronize(op.stream));
+            const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 4;
+            std::vector<uint16_t> hidden(3072);
+            op.copy(hidden.data(), y.p, y.bytes(), hipMemcpyDeviceToHost);
+            auto codes = static_cast<int8_t *>(op.arena.next(3072));
+            auto scales = static_cast<float *>(op.arena.next(24 * sizeof(float)));
+            auto partial = static_cast<float *>(op.arena.next(hy4_vocab_size * sizeof(float)));
+            auto logits = static_cast<float *>(op.arena.next(hy4_vocab_size * sizeof(float)));
+            checked(shelf_hy4_head(y.p, u16("lm_head.suh"), u16("lm_head.svh"),
+                                   static_cast<const uint32_t *>(op.param("lm_head.trellis").p), codes, scales,
+                                   partial, logits, 1, op.stream));
+            std::vector<float> host(hy4_vocab_size);
+            op.copy(host.data(), logits, host.size() * sizeof(float), hipMemcpyDeviceToHost);
+            if (ref_hidden.empty()) {
+                ref_hidden = hidden;
+                ref_logits = host;
+            }
+            int diff = 0;
+            for (size_t i = 0; i < host.size(); ++i)
+                diff += std::bit_cast<uint32_t>(host[i]) != std::bit_cast<uint32_t>(ref_logits[i]);
+            auto id = std::max_element(host.begin(), host.end()) - host.begin();
+            printf("graph=%d persistent=%d MoE_us=%.3f logits_bit_diff=%d/%d id=%td\n",
+                   graph, persistent, us, diff, hy4_vocab_size, id);
+            if (diff || hidden != ref_hidden)
+                throw std::runtime_error("MoE 出力または logits が一致しません");
+            if (graph) {
+                std::string errors;
+                plan.release(gpu, errors);
+                if (!errors.empty()) throw std::runtime_error(errors);
+            }
+        }
+    }
+    gpu.shutdown();
+}
+
 void benchmark_hy4_moe(Residency &gpu) {
     Ops op(gpu);
     for (int rows : {1, 4, 8, 16, 32, 6, 24, 48, 96, 192}) {
