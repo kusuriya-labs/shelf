@@ -11,8 +11,10 @@ namespace shelf::qwen35moe {
 
 // GPU-resident rank-3 expert planes of one MoE layer.
 struct MoeExpertGroupWeights {
-    shelf::weights::MatrixWeight w13;  // fused gate/up, gate rows first
-    shelf::weights::MatrixWeight w2;   // down_proj
+    shelf::weights::MatrixWeight w13;
+    shelf::weights::MatrixWeight w2;
+    shelf::weights::MatrixWeight gate;
+    shelf::weights::MatrixWeight up;
 };
 
 // Loads one layer's routed experts as two rank-3 native SoA planes: the per-expert

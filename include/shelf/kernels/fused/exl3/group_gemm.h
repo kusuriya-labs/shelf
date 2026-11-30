@@ -12,5 +12,7 @@ namespace shelf::kernel {
 hipError_t launch_fused_input(const PlamoExl3ProjectionGroup &args, hipStream_t stream);
 hipError_t launch_fused_output(const PlamoExl3ProjectionGroup &args, uint32_t bits, hipStream_t stream);
 hipError_t launch_group_out(const PlamoExl3ProjectionGroup &args, hipStream_t stream);
+hipError_t launch_group_out_swiglu(const PlamoExl3ProjectionGroup &args, bf16_t *act_out,
+                                   uint32_t act_stride, hipStream_t stream);
 
 }  // namespace shelf::kernel

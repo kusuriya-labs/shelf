@@ -3,6 +3,7 @@
 #include <shelf/models/common/qwen_hybrid/head_lowering.h>
 #include <shelf/models/common/qwen_hybrid/geometry_check.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/qwen35moe/weights/moe_ffn_weights.h>
 #include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
 #include <shelf/runtime/graph/primitive_node.h>
 
@@ -34,6 +35,8 @@ struct LayerWeightIndices {
 
     uint32_t router = 0;
     uint32_t expert_w13 = 0;
+    uint32_t expert_gate = UINT32_MAX;
+    uint32_t expert_up = UINT32_MAX;
     uint32_t expert_w2 = 0;
     uint32_t shared_gate = 0;
     uint32_t shared_up = 0;
@@ -114,24 +117,48 @@ Status emit_moe_ffn(
         name_last("route");
     }
 
-    const RT::ValueId y13 = pg.alloc_value(plan.w13_rows, RT::ValueDType::BF16,
-                                           RT::ValueRowDomain::GROUPED_ROWS);
-    {
-        RT::MoeGroupedLinearNode n;
-        n.shape = RT::MatrixwiseShapeKey{plan.w13_rows, plan.w13_cols};
-        n.weight_index = weights.expert_w13;
-        n.out_dtype = RT::ValueDType::BF16;
-        em.emit(RT::PrimitiveNode{n}, {post_norm}, {y13});
-        name_last("expert_gate_up");
-    }
-    // The fused plane's two halves are read where they stand: gate rows first, then up
-    // rows. Nothing is split out of the plane.
-    const RT::ValueId gate_rows = pg.alloc_value(moe_intermediate, RT::ValueDType::BF16,
-                                                 RT::ValueRowDomain::GROUPED_ROWS);
-    const RT::ValueId up_rows = pg.alloc_value(moe_intermediate, RT::ValueDType::BF16,
+    RT::ValueId gate_rows{};
+    RT::ValueId up_rows{};
+    if (weights.expert_gate != UINT32_MAX) {
+        gate_rows = pg.alloc_value(moe_intermediate, RT::ValueDType::BF16,
+                                   RT::ValueRowDomain::GROUPED_ROWS);
+        {
+            RT::MoeGroupedLinearNode n;
+            n.shape = RT::MatrixwiseShapeKey{moe_intermediate, plan.w13_cols};
+            n.weight_index = weights.expert_gate;
+            n.out_dtype = RT::ValueDType::BF16;
+            em.emit(RT::PrimitiveNode{n}, {post_norm}, {gate_rows});
+            name_last("expert_gate");
+        }
+        up_rows = pg.alloc_value(moe_intermediate, RT::ValueDType::BF16,
+                                 RT::ValueRowDomain::GROUPED_ROWS);
+        {
+            RT::MoeGroupedLinearNode n;
+            n.shape = RT::MatrixwiseShapeKey{moe_intermediate, plan.w13_cols};
+            n.weight_index = weights.expert_up;
+            n.out_dtype = RT::ValueDType::BF16;
+            em.emit(RT::PrimitiveNode{n}, {post_norm}, {up_rows});
+            name_last("expert_up");
+        }
+    } else {
+        const RT::ValueId y13 = pg.alloc_value(plan.w13_rows, RT::ValueDType::BF16,
                                                RT::ValueRowDomain::GROUPED_ROWS);
-    pg.views.push_back(RT::PrimitiveValueView{gate_rows, y13, 0u, moe_intermediate});
-    pg.views.push_back(RT::PrimitiveValueView{up_rows, y13, moe_intermediate, moe_intermediate});
+        {
+            RT::MoeGroupedLinearNode n;
+            n.shape = RT::MatrixwiseShapeKey{plan.w13_rows, plan.w13_cols};
+            n.weight_index = weights.expert_w13;
+            n.out_dtype = RT::ValueDType::BF16;
+            em.emit(RT::PrimitiveNode{n}, {post_norm}, {y13});
+            name_last("expert_gate_up");
+        }
+        gate_rows = pg.alloc_value(moe_intermediate, RT::ValueDType::BF16,
+                                   RT::ValueRowDomain::GROUPED_ROWS);
+        up_rows = pg.alloc_value(moe_intermediate, RT::ValueDType::BF16,
+                                 RT::ValueRowDomain::GROUPED_ROWS);
+        pg.views.push_back(RT::PrimitiveValueView{gate_rows, y13, 0u, moe_intermediate});
+        pg.views.push_back(RT::PrimitiveValueView{up_rows, y13, moe_intermediate,
+                                                  moe_intermediate});
+    }
 
     const RT::ValueId expert_act = pg.alloc_value(moe_intermediate, RT::ValueDType::BF16,
                                                   RT::ValueRowDomain::GROUPED_ROWS);
@@ -360,7 +387,12 @@ Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_to_primitives(
             idx.attn_o = add_weight(lw.attn_o_proj);
         }
         idx.router = add_weight(lw.ffn.router);
-        idx.expert_w13 = add_weight(lw.ffn.expert_w13);
+        if (ffn_uses_exl3_experts(lw.ffn)) {
+            idx.expert_gate = add_weight(lw.ffn.expert_gate);
+            idx.expert_up = add_weight(lw.ffn.expert_up);
+        } else {
+            idx.expert_w13 = add_weight(lw.ffn.expert_w13);
+        }
         idx.expert_w2 = add_weight(lw.ffn.expert_w2);
         idx.shared_gate = add_weight(lw.ffn.shared_gate_proj);
         idx.shared_up = add_weight(lw.ffn.shared_up_proj);

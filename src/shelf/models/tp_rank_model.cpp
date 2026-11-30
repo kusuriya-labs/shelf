@@ -63,6 +63,8 @@ public:
             add_matrix_bytes(total, layer.ffn.shared_up_proj);
             add_matrix_bytes(total, layer.ffn.shared_down_proj);
             add_matrix_bytes(total, layer.ffn.expert_w13);
+            add_matrix_bytes(total, layer.ffn.expert_gate);
+            add_matrix_bytes(total, layer.ffn.expert_up);
             add_matrix_bytes(total, layer.ffn.expert_w2);
             if (layer.is_gdn) {
                 add_matrix_bytes(total, layer.attn_in_proj_qkv);
@@ -139,6 +141,9 @@ private:
         add(w.row_ref);
         add(w.compute_codes);
         add(w.compute_scales_bf16);
+        add(w.exl3_suh);
+        add(w.exl3_svh);
+        add(w.exl3_marker);
     }
 
     qmoe::Qwen35MoeModel model_;
@@ -871,6 +876,9 @@ private:
         add(w.row_ref);
         add(w.compute_codes);
         add(w.compute_scales_bf16);
+        add(w.exl3_suh);
+        add(w.exl3_svh);
+        add(w.exl3_marker);
     }
 
     qwen35qsa::Qwen35QsaModel model_;

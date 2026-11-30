@@ -3,6 +3,7 @@
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
+#include <hip/hip_bf16.h>
 #include <algorithm>
 #include <cstdint>
 
@@ -135,12 +136,88 @@ template <int BITS> __global__ void __launch_bounds__(128) group_gemm_fused(Plam
         return;
     }
 }
+
+__device__ __forceinline__ float swiglu_f32(float gate, float up) {
+    return up * (gate / (1.0f + expf(-gate)));
+}
+
+__global__ void __launch_bounds__(128) group_out_swiglu(PlamoExl3ProjectionGroup args,
+                                                        ::shelf::bf16_t *act_out, uint32_t act_stride) {
+    const auto gate = args.p[0];
+    const auto up = args.p[1];
+    const uint32_t n = gate.n, rows = args.rows;
+    constexpr int WAVES = 4;
+    const uint32_t m = blockIdx.x;
+    if (m >= rows)
+        return;
+    const uint32_t lane = threadIdx.x & 31u;
+    for (uint32_t cb = blockIdx.y * WAVES + (threadIdx.x >> 5u);
+         cb < min(n / kBlock, (blockIdx.y + 1u) * WAVES); cb += WAVES) {
+        const uint32_t col = cb * kBlock + lane * 4u;
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+        for (uint32_t z = 0u; z < gate.splits; ++z) {
+            const size_t base = (static_cast<size_t>(z) * rows + m) * n + col;
+            const float4 gy = *reinterpret_cast<const float4 *>(gate.yprime + base);
+            const float4 uy = *reinterpret_cast<const float4 *>(up.yprime + base);
+            g0 += gy.x; g1 += gy.y; g2 += gy.z; g3 += gy.w;
+            u0 += uy.x; u1 += uy.y; u2 += uy.z; u3 += uy.w;
+        }
+        exl3_detail::fwht128(g0, g1, g2, g3, lane);
+        exl3_detail::fwht128(u0, u1, u2, u3, lane);
+        g0 = (g0 * kInvSqrt128) * f16_bits_to_f32(gate.svh[col + 0u]);
+        g1 = (g1 * kInvSqrt128) * f16_bits_to_f32(gate.svh[col + 1u]);
+        g2 = (g2 * kInvSqrt128) * f16_bits_to_f32(gate.svh[col + 2u]);
+        g3 = (g3 * kInvSqrt128) * f16_bits_to_f32(gate.svh[col + 3u]);
+        u0 = (u0 * kInvSqrt128) * f16_bits_to_f32(up.svh[col + 0u]);
+        u1 = (u1 * kInvSqrt128) * f16_bits_to_f32(up.svh[col + 1u]);
+        u2 = (u2 * kInvSqrt128) * f16_bits_to_f32(up.svh[col + 2u]);
+        u3 = (u3 * kInvSqrt128) * f16_bits_to_f32(up.svh[col + 3u]);
+        const uint16_t gb0 = f32_to_bf16_rne_device(g0);
+        const uint16_t gb1 = f32_to_bf16_rne_device(g1);
+        const uint16_t gb2 = f32_to_bf16_rne_device(g2);
+        const uint16_t gb3 = f32_to_bf16_rne_device(g3);
+        const uint16_t ub0 = f32_to_bf16_rne_device(u0);
+        const uint16_t ub1 = f32_to_bf16_rne_device(u1);
+        const uint16_t ub2 = f32_to_bf16_rne_device(u2);
+        const uint16_t ub3 = f32_to_bf16_rne_device(u3);
+        const size_t index = static_cast<size_t>(m) * gate.out_stride + col;
+        uint2 gp;
+        gp.x = static_cast<uint32_t>(gb0) | (static_cast<uint32_t>(gb1) << 16u);
+        gp.y = static_cast<uint32_t>(gb2) | (static_cast<uint32_t>(gb3) << 16u);
+        *reinterpret_cast<uint2 *>(reinterpret_cast<::shelf::bf16_t *>(gate.out) + index) = gp;
+        uint2 vp;
+        vp.x = static_cast<uint32_t>(ub0) | (static_cast<uint32_t>(ub1) << 16u);
+        vp.y = static_cast<uint32_t>(ub2) | (static_cast<uint32_t>(ub3) << 16u);
+        *reinterpret_cast<uint2 *>(reinterpret_cast<::shelf::bf16_t *>(up.out) + index) = vp;
+        uint2 ap;
+        ap.x = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(
+                   swiglu_f32(bf16_bits_to_f32(gb0), bf16_bits_to_f32(ub0))))) |
+               (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(
+                   swiglu_f32(bf16_bits_to_f32(gb1), bf16_bits_to_f32(ub1))))) << 16u);
+        ap.y = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(
+                   swiglu_f32(bf16_bits_to_f32(gb2), bf16_bits_to_f32(ub2))))) |
+               (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(
+                   swiglu_f32(bf16_bits_to_f32(gb3), bf16_bits_to_f32(ub3))))) << 16u);
+        *reinterpret_cast<uint2 *>(act_out + static_cast<size_t>(m) * act_stride + col) = ap;
+    }
+}
 }  // namespace
 
 hipError_t launch_group_out(const PlamoExl3ProjectionGroup &args, hipStream_t stream) {
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < args.count; ++i) n = std::max(n, args.p[i].n);
     group_out<<<dim3(args.rows, (n / 128u + 3u) / 4u, args.count), 128, 0, stream>>>(args);
+    return hipGetLastError();
+}
+
+hipError_t launch_group_out_swiglu(const PlamoExl3ProjectionGroup &args, ::shelf::bf16_t *act_out,
+                                   uint32_t act_stride, hipStream_t stream) {
+    if (args.count != 2u || args.rows != 1u || act_out == nullptr || act_stride < args.p[0].n ||
+        args.p[0].n == 0u || args.p[0].n != args.p[1].n || args.p[0].splits != args.p[1].splits)
+        return hipErrorInvalidValue;
+    group_out_swiglu<<<dim3(args.rows, (args.p[0].n / 128u + 3u) / 4u, 1u), 128, 0, stream>>>(
+        args, act_out, act_stride);
     return hipGetLastError();
 }
 

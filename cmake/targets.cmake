@@ -179,6 +179,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/hyper_connection.hip
     src/shelf/kernels/fused/kv_append_octave.hip
     src/shelf/kernels/fused/moe/combine.hip
+    src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/moe/router.hip
     src/shelf/kernels/fused/ple_conv.hip
     src/shelf/kernels/fused/qsa_key_cache.hip

@@ -213,7 +213,8 @@ hipError_t launch_plamo_exl3_projection_rotate(const PlamoExl3ProjectionGroup &a
 }
 hipError_t launch_plamo_exl3_projection(const PlamoExl3ProjectionGroup &args, uint32_t bits,
                                         hipStream_t stream, uint32_t *launch_count,
-                                        bool allow_shape_fusion, bool input_rotated) {
+                                        bool allow_shape_fusion, bool input_rotated,
+                                        bf16_t *swiglu_out, uint32_t swiglu_out_stride) {
     if (launch_count)
         *launch_count = 0u;
     const bool grouped_3bit = bits == 3u && args.rows <= 16u && !allow_shape_fusion;
@@ -281,6 +282,8 @@ hipError_t launch_plamo_exl3_projection(const PlamoExl3ProjectionGroup &args, ui
                                  : launch_group_bits<8, 4, true>(args, stream);
     if (err != hipSuccess)
         return err;
+    if (swiglu_out != nullptr)
+        return launch_group_out_swiglu(args, swiglu_out, swiglu_out_stride, stream);
     const hipError_t out_error = launch_group_out(args, stream);
     if (out_error != hipSuccess) return out_error;
     return hipGetLastError();

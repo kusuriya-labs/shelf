@@ -8,8 +8,26 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace shelf::execution {
+
+inline bool moe_b1_opt_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHELF_MOE_B1_OPT");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+inline bool moe_persistent_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHELF_MOE_PERSISTENT");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
 
 struct HostExecutionContext;
 
@@ -111,6 +129,27 @@ uint32_t moe_group_rows(const ::shelf::runtime::DispatchBinding& b,
 Result<OptimizedLaunchResult> try_launch_moe_router(
     const ::shelf::runtime::Program& program,
     const ::shelf::runtime::DispatchBinding& b,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+Result<OptimizedLaunchResult> try_launch_moe_router_plan_fused(
+    const ::shelf::runtime::Program& program,
+    size_t dispatch_index,
+    size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+Result<OptimizedLaunchResult> try_launch_moe_gate_up_swiglu(
+    const ::shelf::runtime::Program& program,
+    size_t dispatch_index,
+    size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
+    const ::shelf::runtime::Program& program,
+    size_t dispatch_index,
+    size_t dispatch_end,
     HostExecutionContext& ctx,
     hipStream_t stream);
 
