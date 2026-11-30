@@ -245,6 +245,16 @@ select_bf16_gemm_config(const Bf16GemmSelectorInput& input) {
         return shelf::kernel::Bf16GemmConfig{Id::ExactRows, static_cast<uint8_t>(input.rows)};
     }
 
+    const bool exact_narrow_chunks =
+        input.allow_exact_rows &&
+        input.out_features > shelf::kernel::kBf16GemmSplitKMaxOutFeatures &&
+        input.out_features <= shelf::kernel::kBf16GemmExactRowsChunkNarrowMaxOutFeatures;
+    if (!exact_narrow_chunks) {
+        if (shelf::kernel::bf16_smallm_eligible(
+                input.rows, input.out_features, input.k, input.input_row_stride,
+                input.weight_aligned16, input.input_aligned16))
+            return shelf::kernel::bf16_smallm_config(input.rows, input.out_features);
+    }
     if (input.out_features <= shelf::kernel::kBf16GemmSplitKMaxOutFeatures)
         return shelf::kernel::Bf16GemmConfig{Id::WmmaKPartition, 0u};
     if (input.allow_exact_rows

@@ -7,6 +7,7 @@
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/dflash2/swiglu.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
+#include <shelf/inference/execution/gemm_lt.h>
 #include <shelf/inference/execution/selectors/linear_selector.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/program/linear_quant_contract.h>
@@ -54,6 +55,8 @@ struct Options {
     std::string shapes_spec;
     bool verify_small_m = false;
     uint32_t split = 1;
+    uint32_t bf16_ot = 2;
+    bool cold = false;
 };
 
 void usage(FILE* f) {
@@ -69,9 +72,11 @@ void usage(FILE* f) {
         "  --n N                          (default 5120)\n"
         "  --k N                          (default 5120)\n"
         "  --shapes N:K,N:K,...           (explicit shape list)\n"
-        "  --impl auto|wmma|wide|splitk|exact|smallrows  (bf16 forced implementation)\n"
+        "  --impl auto|wmma|wide|splitk|exact|smallrows|smallm|lt  (bf16 forced implementation)\n"
         "  --impl auto|gemv|splitk|rowblock1|2|4|prefill2d  (mxfp4 / fp8 forced implementation,\n"
         "                                                 gemv is mxfp4 only)\n"
+        "  --bf16-ot N                      bf16 smallm out tiles 1|2|4 (--impl smallm; --split sets k waves)\n"
+        "  --cold                           rotate weight copies so launches stream from DRAM, not L3\n"
         "  --fp8-split N                    fp8 split-K ways (default 8)\n"
         "  --fp8-split-mb N                 fp8 split-K row tile 1|2 (default auto)\n"
         "  --mxfp4-split N                  mxfp4 split-K ways (default 8)\n"
@@ -580,6 +585,10 @@ int run_gemm_bf16(Options& o) {
                     bf16_cfg = shelf::kernel::Bf16GemmConfig{Id::WmmaWide, 0u};
                 else if (o.impl == "splitk")
                     bf16_cfg = shelf::kernel::Bf16GemmConfig{Id::WmmaKPartition, 0u};
+                else if (o.impl == "smallm")
+                    bf16_cfg = shelf::kernel::Bf16GemmConfig{Id::WmmaSmallM, 0u,
+                                                          static_cast<uint8_t>(o.bf16_ot),
+                                                          static_cast<uint8_t>(o.split)};
                 else if (o.impl == "smallrows")
                     bf16_cfg = shelf::kernel::Bf16GemmConfig{Id::SmallRows,
                                                           static_cast<uint8_t>(rows)};
@@ -588,10 +597,31 @@ int run_gemm_bf16(Options& o) {
                                                           static_cast<uint8_t>(rows)};
                 eff = "gemm";
             }
+            std::vector<shelf::bf16_t*> cold_weights{w.d_weight};
+            if (o.cold) {
+                const size_t wbytes = static_cast<size_t>(shape.n) * shape.k * 2u;
+                const size_t copies = std::max<size_t>(1u, (size_t{256} << 20) / wbytes + 1u);
+                for (size_t c = 1; c < copies; ++c) {
+                    shelf::bf16_t* extra = nullptr;
+                    if (hipMalloc(reinterpret_cast<void**>(&extra), wbytes) != hipSuccess ||
+                        hipMemcpy(extra, w.d_weight, wbytes, hipMemcpyDeviceToDevice) != hipSuccess) {
+                        std::fprintf(stderr, "cold weight alloc failed %s\n", shape.name.c_str());
+                        rc = 1;
+                        break;
+                    }
+                    cold_weights.push_back(extra);
+                }
+                if (rc) break;
+            }
+            size_t launch_index = 0;
             auto launch_one = [&]() -> hipError_t {
+                if (o.impl == "lt")
+                    return shelf::execution::gemm_bf16_lt(
+                        cold_weights[launch_index++ % cold_weights.size()], d_input, d_output,
+                        rows, shape.n, shape.k, shape.k, shape.n, true, stream);
                 if (eff == "gemm")
                     return shelf::kernel::launch_gemm_bf16(
-                        bf16_cfg, w.d_weight, d_input, d_output,
+                        bf16_cfg, cold_weights[launch_index++ % cold_weights.size()], d_input, d_output,
                         shelf::kernel::Bf16GemmOutputDType::BF16, rows, shape.n, shape.k,
                         shape.k, shape.n, stream);
                 shelf::Status st = launch_correctness_linear_bf16(env, rows, stream);
@@ -680,6 +710,8 @@ int run_gemm_bf16(Options& o) {
                     }
                 }
             }
+            for (size_t c = 1; c < cold_weights.size(); ++c)
+                shelf::gpu::discard_cleanup_result(hipFree(cold_weights[c]));
             shelf::gpu::discard_cleanup_result(hipFree(d_input));
             shelf::gpu::discard_cleanup_result(hipFree(d_output));
             if (rc) break;
@@ -1075,6 +1107,26 @@ int run_gemm_fp8(Options& o) {
                 return 1;
             }
         }
+        std::vector<uint8_t*> cold_codes{d_codes};
+        std::vector<uint8_t*> cold_scales{d_scales};
+        if (o.cold) {
+            const size_t weight_bytes = static_cast<size_t>(n_tiled) * kp;
+            const size_t copies = std::max<size_t>(1u, (size_t{256} << 20) / weight_bytes + 1u);
+            for (size_t c = 1; c < copies; ++c) {
+                uint8_t* extra_codes = nullptr;
+                uint8_t* extra_scales = nullptr;
+                if (hipMalloc(reinterpret_cast<void**>(&extra_codes), weight_bytes) != hipSuccess ||
+                    hipMalloc(reinterpret_cast<void**>(&extra_scales), scales_bytes) != hipSuccess ||
+                    hipMemcpy(extra_codes, d_codes, weight_bytes, hipMemcpyDeviceToDevice) != hipSuccess ||
+                    hipMemcpy(extra_scales, d_scales, scales_bytes, hipMemcpyDeviceToDevice) != hipSuccess) {
+                    std::fprintf(stderr, "cold weight alloc failed %s\n", shape.name.c_str());
+                    return 1;
+                }
+                cold_codes.push_back(extra_codes);
+                cold_scales.push_back(extra_scales);
+            }
+        }
+        size_t fp8_launch_index = 0;
         for (uint32_t rows : o.rows) {
             shelf::bf16_t* d_input = nullptr;
             shelf::bf16_t* d_output = nullptr;
@@ -1135,6 +1187,7 @@ int run_gemm_fp8(Options& o) {
             const uint32_t split_parts = (o.split > 1u) ? o.split : 1u;
             const uint32_t split_sub = rows / split_parts;
             auto launch_one = [&]() -> hipError_t {
+                const size_t wi = fp8_launch_index++ % cold_codes.size();
                 for (uint32_t s = 0u; s < split_parts; ++s) {
                     const uint32_t sub_rows =
                         (s + 1u == split_parts) ? (rows - s * split_sub) : split_sub;
@@ -1144,8 +1197,8 @@ int run_gemm_fp8(Options& o) {
                     void* out_off = reinterpret_cast<uint8_t*>(d_output) +
                         static_cast<size_t>(s * split_sub) * n * 2u;
                     hipError_t e = shelf::kernel::launch_gemm_fp8_finegrained_w8a8_wmma_auto(
-                        fp8_cfg, d_codes,
-                        reinterpret_cast<const float*>(d_scales), a8_off, as_off, out_off,
+                        fp8_cfg, cold_codes[wi],
+                        reinterpret_cast<const float*>(cold_scales[wi]), a8_off, as_off, out_off,
                         shelf::kernel::Fp8FinegrainedGemmOutputDType::BF16, sub_rows, n, kp,
                         (kp / 128u) * 4u, kp, static_cast<uint32_t>(act_scale_stride), n,
                         stream);
@@ -1245,6 +1298,10 @@ int run_gemm_fp8(Options& o) {
                 }
             }
         }
+        for (size_t c = 1; c < cold_codes.size(); ++c) {
+            shelf::gpu::discard_cleanup_result(hipFree(cold_codes[c]));
+            shelf::gpu::discard_cleanup_result(hipFree(cold_scales[c]));
+        }
         shelf::gpu::discard_cleanup_result(hipFree(d_codes));
         shelf::gpu::discard_cleanup_result(hipFree(d_scales));
         if (rc) break;
@@ -1276,6 +1333,8 @@ int run_gemm(int argc, char** argv) {
         else if (a == "--device") o.device = std::stoi(next());
         else if (a == "--out") o.out = next();
         else if (a == "--verify-small-m") o.verify_small_m = true;
+        else if (a == "--bf16-ot") o.bf16_ot = static_cast<uint32_t>(std::stoi(next()));
+        else if (a == "--cold") o.cold = true;
         else if (a == "--split") o.split = static_cast<uint32_t>(std::stoi(next()));
         else if (a == "--mxfp4-split") o.mxfp4_split = static_cast<uint32_t>(std::stoi(next()));
         else if (a == "--fp8-split") o.fp8_split = static_cast<uint32_t>(std::stoi(next()));

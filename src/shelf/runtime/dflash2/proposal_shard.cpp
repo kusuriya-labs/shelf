@@ -10,6 +10,7 @@
 #include <shelf/runtime/program/int8_activation_workspace.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -255,7 +256,13 @@ Status proposal_shard_compute(
             config.id = shelf::kernel::Bf16GemmConfigId::ExactRows;
             config.exact_rows = static_cast<std::uint8_t>(rows);
         } else {
-            config.id = shelf::kernel::Bf16GemmConfigId::Wmma;
+            const bool small_m = shelf::kernel::bf16_smallm_eligible(
+                rows, head.rows, head.cols, hidden_stride,
+                (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u,
+                (reinterpret_cast<std::uintptr_t>(hidden) & 15u) == 0u);
+            config = small_m ? shelf::kernel::bf16_smallm_config(rows, head.rows)
+                             : shelf::kernel::Bf16GemmConfig{
+                                   shelf::kernel::Bf16GemmConfigId::Wmma, 0u};
         }
         const hipError_t herr = shelf::kernel::launch_gemm_bf16(
             config, static_cast<const bf16_t*>(weight), hidden, buffers.logits.data<float>(),

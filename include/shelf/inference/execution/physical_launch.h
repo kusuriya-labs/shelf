@@ -118,6 +118,7 @@ enum class PhysicalBf16Variant : uint8_t {
     Wmma = 3,
     ExactRowsDot2 = 4,
     SmallRows = 5,
+    WmmaSmallM = 6,
     Unsupported = 255,
 };
 

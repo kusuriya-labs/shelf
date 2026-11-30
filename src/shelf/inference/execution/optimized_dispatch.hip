@@ -513,6 +513,13 @@ Result<PhysicalResolveStatus> resolve_bf16_physical(
             out.grid_y = 1u;
             out.workgroup = ::shelf::kernel::kBf16GemmExactRowsThreads;
             break;
+        case ::shelf::kernel::Bf16GemmConfigId::WmmaSmallM:
+            out.variant = PhysicalBf16Variant::WmmaSmallM;
+            out.grid_x = (e.rows + ::shelf::kernel::kBf16WmmaOutTile * config->out_tiles - 1u) /
+                         (::shelf::kernel::kBf16WmmaOutTile * config->out_tiles);
+            out.grid_y = 1u;
+            out.workgroup = ::shelf::kernel::kBf16WmmaThreads * config->k_waves;
+            break;
         case ::shelf::kernel::Bf16GemmConfigId::WmmaKPartition:
             out.variant = PhysicalBf16Variant::WmmaKPartition;
             out.grid_x = ::shelf::kernel::bf16_wmma_grid_x(e.rows);

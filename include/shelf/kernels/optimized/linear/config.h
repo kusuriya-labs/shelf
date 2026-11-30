@@ -34,12 +34,43 @@ enum class Bf16GemmConfigId : uint8_t {
     ExactRows,
     ExactRowsDot2,
     SmallRows,
+    WmmaSmallM,
 };
 
 struct Bf16GemmConfig {
     Bf16GemmConfigId id = Bf16GemmConfigId::Wmma;
     uint8_t exact_rows = 0u;
+    uint8_t out_tiles = 0u;
+    uint8_t k_waves = 0u;
 };
+
+inline constexpr uint32_t kBf16GemmSmallMMinRows = kBf16GemmExactRowsKernelMax + 1u;
+inline constexpr uint32_t kBf16GemmSmallMMaxRows = 128u;
+inline constexpr uint32_t kBf16GemmSmallMWideRowTiles = 4u;
+inline constexpr uint32_t kBf16GemmSmallMKChunk = 64u;
+inline constexpr uint32_t kBf16GemmSmallMMaxLdsTiles = 32u;
+inline constexpr uint32_t kBf16GemmSmallMNarrowMaxOutFeatures = 2048u;
+inline constexpr uint32_t kBf16GemmSmallMWideMinOutFeatures = 8192u;
+inline constexpr uint8_t kBf16GemmSmallMNarrowWaves = 8u;
+inline constexpr uint8_t kBf16GemmSmallMWaves = 4u;
+
+constexpr bool bf16_smallm_eligible(uint32_t rows, uint32_t out_features, uint32_t k,
+                                    uint32_t input_row_stride, bool weight_aligned16,
+                                    bool input_aligned16) {
+    return rows >= kBf16GemmSmallMMinRows && rows <= kBf16GemmSmallMMaxRows &&
+           out_features != 0u && (k % kBf16GemmSmallMKChunk) == 0u && weight_aligned16 &&
+           input_aligned16 && (input_row_stride & (kBf16GemmExactRowStrideAlignment - 1u)) == 0u;
+}
+
+constexpr Bf16GemmConfig bf16_smallm_config(uint32_t rows, uint32_t out_features) {
+    const bool four_row_tiles = rows <= kBf16GemmSmallMWideRowTiles * 16u;
+    const bool narrow = out_features <= kBf16GemmSmallMNarrowMaxOutFeatures;
+    const bool wide = out_features >= kBf16GemmSmallMWideMinOutFeatures;
+    return Bf16GemmConfig{
+        Bf16GemmConfigId::WmmaSmallM, 0u,
+        static_cast<uint8_t>(wide && four_row_tiles ? 2u : 1u),
+        narrow && four_row_tiles ? kBf16GemmSmallMNarrowWaves : kBf16GemmSmallMWaves};
+}
 
 inline constexpr uint32_t kBlockScaledGemmRowTile = 16u;
 inline constexpr uint32_t kBlockScaledGemmRowBlockMinOutFeatures = 256u;
