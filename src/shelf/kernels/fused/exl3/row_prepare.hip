@@ -11,16 +11,6 @@ namespace shelf::kernel {
 namespace {
 using namespace exl3_detail::mul24;
 
-// One block per row, as in the former single-kernel form, but the compact slot is the row's rank
-// among the flagged rows (ascending row index), not an atomic arrival order. Rows are numbered by a
-// ticket on `count`, so every lower row belongs to a block that is already running; each row
-// publishes its flag in `slots` right after its statistics, and a flagged row (or the last row,
-// which writes `count`) only waits for the lower rows' flags. Rows that are not flagged never wait,
-// so the statistics of one row overlap the copy of another as before.
-// Contract: `count` == 0 and every `slots` entry == kExl3RowSlotPending on entry
-// (launch_exl3_mul24_rotate_quantize does both). Flagged rows beyond `cap` end as -1; they cannot
-// change the rank of any later row that still fits, because they already have `cap` flagged rows
-// before them.
 __global__ void __launch_bounds__(256) exl3_mul24_rowprepare_ordered_kernel(
     int8_t* __restrict__ codes,
     const float* __restrict__ scales,
@@ -43,7 +33,7 @@ __global__ void __launch_bounds__(256) exl3_mul24_rowprepare_ordered_kernel(
     __shared__ float s_peak;
     __shared__ int32_t s_slot;
     const uint32_t t = threadIdx.x;
-    if (t == 0u) s_row = atomicAdd(count, 1u);
+    if (t == 0u) s_row = __hip_atomic_fetch_add(count, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
     const uint32_t m = s_row;
     float peak = 0.0f, sq = 0.0f;
@@ -66,18 +56,17 @@ __global__ void __launch_bounds__(256) exl3_mul24_rowprepare_ordered_kernel(
         rowscale[m] = pk;
         s_peak = pk;
         s_flag = flagged ? 1u : 0u;
-        __hip_atomic_store(&slots[m], flagged ? 1 : -1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&slots[m], flagged ? 1 : -1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
     __syncthreads();
     const bool flagged = s_flag != 0u;
     if (flagged || m == rows - 1u) {
-        // Rank = number of flagged rows below m, read once every lower row has published.
         uint32_t below = 0u;
         for (;;) {
             below = 0u;
             bool pending = false;
-            for (uint32_t j = t; j < m; j += 256u) {
-                const int32_t v = __hip_atomic_load(&slots[j], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            for (size_t j = t; j < m; j += 256u) {
+                const int32_t v = __hip_atomic_load(&slots[j], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
                 pending |= (v == kExl3RowSlotPending);
                 below += (v >= 0) ? 1u : 0u;
             }
@@ -92,10 +81,10 @@ __global__ void __launch_bounds__(256) exl3_mul24_rowprepare_ordered_kernel(
             uint32_t rank = 0u;
             for (uint32_t i = 0u; i < 8u; ++i) rank += s_cnt[i];
             const int32_t slot = (flagged && rank < cap) ? static_cast<int32_t>(rank) : -1;
-            if (flagged) __hip_atomic_store(&slots[m], slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (flagged) __hip_atomic_store(&slots[m], slot, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             if (m == rows - 1u) {
                 const uint32_t total = rank + (flagged ? 1u : 0u);
-                __hip_atomic_store(count, total < cap ? total : cap, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(count, total < cap ? total : cap, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
             s_slot = slot;
         }
