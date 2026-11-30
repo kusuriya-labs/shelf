@@ -1,3 +1,4 @@
+#include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
@@ -39,7 +40,6 @@ constexpr uint32_t kChunks = kSuperK / 16u;
 constexpr uint32_t kPassA = (kBlockM * kChunks + kThreads - 1u) / kThreads;
 constexpr uint32_t kGroupM = 4u;
 constexpr uint32_t kGroups = kBlockM / 16u;
-constexpr float kInvSqrt128 = 0.08838834764831845f;
 
 template <bool FULL, bool FUSE>
 __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_kernel(
@@ -48,8 +48,10 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_kernel(
     const float* __restrict__ rowscale, const int32_t* __restrict__ slots,
     const uint16_t* __restrict__ svh, void* __restrict__ out,
     uint32_t out_row_stride) {
-    __shared__ int8_t smem[2u * kASize];
-    __shared__ int32_t scratch[16u * kBlockN];
+    __shared__ union {
+        int8_t smem[2u * kASize];
+        int32_t scratch[16u * kBlockN];
+    } lds;
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5u;
@@ -84,18 +86,16 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_kernel(
     uint4 ar[kPassA];
     const uint32_t ar0 = tid / kChunks, ac0 = (tid % kChunks) * 16u;
     auto load_a = [&](uint32_t s) {
-        const uint32_t k0 = s * kSuperK;
+        const size_t k0 = static_cast<size_t>(s) * kSuperK;
         #pragma unroll
         for (uint32_t p = 0; p < kPassA; ++p) {
-            const uint32_t r = ar0 + p * (kThreads / kChunks);
-            const uint32_t m = m0 + r;
-            ar[p] = (FULL || m < rows)
-                ? *reinterpret_cast<const uint4*>(a + static_cast<size_t>(m) * k + k0 + ac0)
-                : make_uint4(0, 0, 0, 0);
+            const uint32_t m = m0 + ar0 + p * (kThreads / kChunks);
+            const size_t offset = static_cast<size_t>(FULL ? m : min(m, rows - 1u)) * k;
+            ar[p] = *reinterpret_cast<const uint4*>(a + offset + ac0 + k0);
         }
     };
     auto store_a = [&](uint32_t buf) {
-        int8_t* da = smem + buf * kASize;
+        int8_t* da = lds.smem + buf * kASize;
         #pragma unroll
         for (uint32_t p = 0; p < kPassA; ++p) {
             const uint32_t r = ar0 + p * (kThreads / kChunks);
@@ -107,12 +107,13 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_kernel(
     };
 
     int32x2_t w[kTilesN][4];
+    const size_t w_nt_stride = static_cast<size_t>(ksuper) * 1024u;
+    const int8_t* const w_base = wshuf + static_cast<size_t>(ntile) * w_nt_stride + static_cast<size_t>(lane) * 32u;
     auto load_w_half = [&](uint32_t s, uint32_t h) {
+        const size_t s_off = static_cast<size_t>(s) * 1024u + h * 16u;
         #pragma unroll
         for (uint32_t nt = 0; nt < kTilesN; ++nt) {
-            const size_t base = ((static_cast<size_t>(ntile + nt) * ksuper + s) * 1024u) +
-                                static_cast<size_t>(lane) * 32u + h * 16u;
-            const uint4 lo = *reinterpret_cast<const uint4*>(wshuf + base);
+            const uint4 lo = *reinterpret_cast<const uint4*>(w_base + nt * w_nt_stride + s_off);
             w[nt][h * 2u + 0u][0] = static_cast<int32_t>(lo.x);
             w[nt][h * 2u + 0u][1] = static_cast<int32_t>(lo.y);
             w[nt][h * 2u + 1u][0] = static_cast<int32_t>(lo.z);
@@ -124,32 +125,30 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_kernel(
     load_w_half(0u, 0u);
     load_w_half(0u, 1u);
     store_a(0u);
-    __syncthreads();
+    detail::lds_barrier();
 
     for (uint32_t s = 0; s < ksuper; ++s) {
         const uint32_t sn = (s + 1u < ksuper) ? (s + 1u) : s;
         load_a(sn);
 
-        const int8_t* pa = smem + (s & 1u) * kASize;
+        const int8_t* pa = lds.smem + (s & 1u) * kASize;
         #pragma unroll
         for (uint32_t ks = 0; ks < kSteps; ++ks) {
-            int32x2_t af[kTilesM];
             #pragma unroll
-            for (uint32_t mt = 0; mt < kTilesM; ++mt)
-                af[mt] = *reinterpret_cast<const int32x2_t*>(
+            for (uint32_t mt = 0; mt < kTilesM; ++mt) {
+                const int32x2_t af = *reinterpret_cast<const int32x2_t*>(
                     pa + (wm * (kTilesM * 16u) + mt * 16u + row) * kStride + ks * 16u + half * 8u);
-            #pragma unroll
-            for (uint32_t mt = 0; mt < kTilesM; ++mt)
                 #pragma unroll
                 for (uint32_t nt = 0; nt < kTilesN; ++nt)
                     acc[mt][nt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                        true, af[mt], true, w[nt][ks], acc[mt][nt], false);
+                        true, af, true, w[nt][ks], acc[mt][nt], false);
+            }
             if (ks == 1u) load_w_half(sn, 0u);
             if (ks + 1u == kSteps) load_w_half(sn, 1u);
         }
 
         store_a((s + 1u) & 1u);
-        __syncthreads();
+        detail::lds_barrier();
     }
 
     if constexpr (!FUSE) {
@@ -167,7 +166,7 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_kernel(
     } else {
         uint32_t* const ob = reinterpret_cast<uint32_t*>(out);
         const uint32_t orow = out_row_stride / 2u;
-        #pragma unroll 1
+        #pragma unroll
         for (uint32_t g = 0; g < kGroups; ++g) {
             if (wm == g / kTilesM) {
                 const uint32_t mt = g % kTilesM;
@@ -175,10 +174,10 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_kernel(
                 for (uint32_t nt = 0; nt < kTilesN; ++nt)
                     #pragma unroll
                     for (uint32_t i = 0; i < 8u; ++i)
-                        scratch[(half * 8u + i) * kBlockN + wn * (kTilesN * 16u) + nt * 16u + row] =
+                        lds.scratch[(half * 8u + i) * kBlockN + wn * (kTilesN * 16u) + nt * 16u + row] =
                             acc[mt][nt][i];
             }
-            __syncthreads();
+            detail::lds_barrier();
             #pragma unroll
             for (uint32_t rr = 0; rr < 2u; ++rr) {
                 const uint32_t rl = wave * 2u + rr;
@@ -188,13 +187,13 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_kernel(
                 #pragma unroll
                 for (uint32_t b = 0; b < 2u; ++b) {
                     const uint32_t col = b * 128u + lane * 4u;
-                    const int4 a4 = *reinterpret_cast<const int4*>(&scratch[rl * kBlockN + col]);
+                    const int4 a4 = *reinterpret_cast<const int4*>(&lds.scratch[rl * kBlockN + col]);
                     const uint2 packed = rotate_i32_block_bf16(a4, rs, svh, n0 + col, lane);
                     *reinterpret_cast<uint2*>(ob + static_cast<size_t>(m) * orow +
                                               ((n0 + col) >> 1u)) = packed;
                 }
             }
-            __syncthreads();
+            detail::lds_barrier();
         }
     }
 }
@@ -214,6 +213,41 @@ inline uint32_t super64_launch_parts(uint32_t row_blocks, uint32_t n_blocks, uin
     if (parts > row_blocks) parts = row_blocks;
     return parts == 0u ? 1u : parts;
 }
+
+template <bool FUSE>
+hipError_t launch_super64_tiles(
+    const int8_t* codes, const int8_t* weights, int32_t* yprime, uint32_t rows,
+    uint32_t n, uint32_t k, const float* rowscale, const int32_t* slots,
+    const uint16_t* svh, void* out, uint32_t out_row_stride, hipStream_t stream) {
+    const uint32_t n_blocks = n / kBlockN;
+    const uint32_t full_blocks = rows / kBlockM;
+    if (full_blocks != 0u) {
+        const uint32_t parts = super64_launch_parts(full_blocks, n_blocks, k);
+        const uint32_t nb_part = (n_blocks + parts - 1u) / parts;
+        for (uint32_t b0 = 0u; b0 < n_blocks; b0 += nb_part) {
+            const dim3 grid(full_blocks, min(n_blocks - b0, nb_part));
+            exl3_mul24_prefill_super64_kernel<true, FUSE><<<grid, kThreads, 0, stream>>>(
+                codes, weights, yprime, rows, n, b0 * kBlockN, k,
+                rowscale, slots, svh, out, out_row_stride);
+            const auto err = hipGetLastError();
+            if (err != hipSuccess) return err;
+        }
+    }
+    const uint32_t tail = rows % kBlockM;
+    if (tail == 0u || n_blocks == 0u) return hipSuccess;
+    const size_t base = rows - tail;
+    if constexpr (FUSE) {
+        rowscale += base;
+        slots += base;
+        out = static_cast<uint16_t*>(out) + base * out_row_stride;
+    } else {
+        yprime += base * n;
+    }
+    exl3_mul24_prefill_super64_kernel<false, FUSE><<<dim3(1u, n_blocks), kThreads, 0, stream>>>(
+        codes + base * k, weights, yprime, tail, n, 0u, k,
+        rowscale, slots, svh, out, out_row_stride);
+    return hipGetLastError();
+}
 }  // namespace
 
 hipError_t launch_exl3_mul24_prefill_super64(
@@ -222,27 +256,8 @@ hipError_t launch_exl3_mul24_prefill_super64(
     if (rows == 0u) return hipSuccess;
     if (!codes || !weights_super64 || !yprime) return hipErrorInvalidValue;
     if ((n % kBlockN) != 0u || (k % kSuperK) != 0u) return hipErrorInvalidValue;
-    const uint32_t n_blocks = n / kBlockN;
-    const uint32_t row_blocks = (rows + kBlockM - 1u) / kBlockM;
-    const uint32_t parts = super64_launch_parts(row_blocks, n_blocks, k);
-    const uint32_t nb_part = (n_blocks + parts - 1u) / parts;
-    const bool full = (rows % kBlockM) == 0u;
-    for (uint32_t b0 = 0u; b0 < n_blocks; b0 += nb_part) {
-        const uint32_t part_blocks = min(n_blocks - b0, nb_part);
-        const dim3 grid(row_blocks, part_blocks);
-        const uint32_t n_base = b0 * kBlockN;
-        if (full) {
-            exl3_mul24_prefill_super64_kernel<true, false><<<grid, kThreads, 0, stream>>>(
-                codes, weights_super64, yprime, rows, n, n_base, k, nullptr, nullptr, nullptr,
-                nullptr, 0u);
-        } else {
-            exl3_mul24_prefill_super64_kernel<false, false><<<grid, kThreads, 0, stream>>>(
-                codes, weights_super64, yprime, rows, n, n_base, k, nullptr, nullptr, nullptr,
-                nullptr, 0u);
-        }
-        if (hipGetLastError() != hipSuccess) return hipGetLastError();
-    }
-    return hipGetLastError();
+    return launch_super64_tiles<false>(codes, weights_super64, yprime, rows, n, k,
+                                       nullptr, nullptr, nullptr, nullptr, 0u, stream);
 }
 
 hipError_t launch_exl3_mul24_prefill_super64_fused(
@@ -254,27 +269,8 @@ hipError_t launch_exl3_mul24_prefill_super64_fused(
         return hipErrorInvalidValue;
     if ((n % kBlockN) != 0u || (k % kSuperK) != 0u || (out_row_stride % 2u) != 0u)
         return hipErrorInvalidValue;
-    const uint32_t n_blocks = n / kBlockN;
-    const uint32_t row_blocks = (rows + kBlockM - 1u) / kBlockM;
-    const uint32_t parts = super64_launch_parts(row_blocks, n_blocks, k);
-    const uint32_t nb_part = (n_blocks + parts - 1u) / parts;
-    const bool full = (rows % kBlockM) == 0u;
-    for (uint32_t b0 = 0u; b0 < n_blocks; b0 += nb_part) {
-        const uint32_t part_blocks = min(n_blocks - b0, nb_part);
-        const dim3 grid(row_blocks, part_blocks);
-        const uint32_t n_base = b0 * kBlockN;
-        if (full) {
-            exl3_mul24_prefill_super64_kernel<true, true><<<grid, kThreads, 0, stream>>>(
-                codes, weights_super64, nullptr, rows, n, n_base, k, rowscale, slots, svh, out,
-                out_row_stride);
-        } else {
-            exl3_mul24_prefill_super64_kernel<false, true><<<grid, kThreads, 0, stream>>>(
-                codes, weights_super64, nullptr, rows, n, n_base, k, rowscale, slots, svh, out,
-                out_row_stride);
-        }
-        if (hipGetLastError() != hipSuccess) return hipGetLastError();
-    }
-    return hipGetLastError();
+    return launch_super64_tiles<true>(codes, weights_super64, nullptr, rows, n, k,
+                                      rowscale, slots, svh, out, out_row_stride, stream);
 }
 
 }  // namespace shelf::kernel
