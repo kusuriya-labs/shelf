@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -283,6 +284,23 @@ class ToolChoiceTests(unittest.IsolatedAsyncioTestCase):
         return parse_chat_request({"model": "shelf", "messages": [{"role": "user", "content": "hello"}],
             "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
             "tool_choice": choice, "max_tokens": 20})
+
+    async def test_prepare_does_not_block_loop(self):
+        loop = asyncio.get_running_loop()
+        acknowledged = threading.Event()
+        def tokenize(*args, **kwargs):
+            loop.call_soon_threadsafe(acknowledged.set)
+            if not acknowledged.wait(2):
+                raise RuntimeError("イベントループが停止しています")
+            return [1, 2]
+        service = ChatService(self.Tokenizer(), self.Compute(), "shelf", 128)
+        request = self.request("required")
+        with patch('serverlib.chat_service.codec.prompt_ids', side_effect=tokenize), \
+             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="weather")), \
+             patch('serverlib.chat_service.codec.parse_answer', return_value={"tool_calls": []}):
+            service._compute.finish = "length"
+            result = await service.complete(request)
+        self.assertEqual(result.finish_reason, "length")
 
     async def test_prefix_and_complete_tool(self):
         tokenizer = self.Tokenizer()

@@ -18,9 +18,11 @@ HTTP concerns live in ``shelf_server.py``; wire encoding lives in
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Optional
 
@@ -137,8 +139,10 @@ class ChatService:
                  large_context_tokens: int = 0,
                  large_context_inference_budget_tokens: int = 0,
                  reasoning_close_token: int = -1, vocab_size: int = 0,
-                 supports_reasoning: bool = True):
+                 supports_reasoning: bool = True, prompt_processor=None):
         self._processor = processor
+        self._prompt_processor = processor if prompt_processor is None else prompt_processor
+        self._prepare_lock = threading.Lock()
         self._compute = compute
         self._model_name = model_name
         self._max_seq_len = max_seq_len
@@ -149,7 +153,7 @@ class ChatService:
         self._reasoning_close_token = reasoning_close_token
         self._supports_reasoning = bool(supports_reasoning)
         from .structured_output import GrammarFactory
-        self._grammar_factory = GrammarFactory(processor, vocab_size)
+        self._grammar_factory = GrammarFactory(self._prompt_processor, vocab_size)
 
     @property
     def model_name(self) -> str:
@@ -194,13 +198,17 @@ class ChatService:
     # ------------------------------------------------------------------ prepare
 
     def prepare(self, request: ChatRequest) -> PreparedChat:
+        with self._prepare_lock:
+            return self._prepare(request)
+
+    def _prepare(self, request: ChatRequest) -> PreparedChat:
         messages = openai_messages_to_hf(request.messages)
 
         tools = request.tools if request.tool_choice != "none" else None
         strict_tools = bool(tools and any(t["function"].get("strict") for t in tools))
         if strict_tools and request.stop:
             raise OpenAIProtocolError("strict tools do not support stop", param="stop", code="unsupported_parameter")
-        tokenizer = getattr(self._processor, "tokenizer", self._processor)
+        tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
         translation = type(tokenizer).__name__ == "Plamo3Tokenizer"
         if request.template_kwargs and not translation:
             raise OpenAIProtocolError(
@@ -223,7 +231,7 @@ class ChatService:
                                "preserved_thinking": request.preserve_thinking}
         try:
             prompt_ids = codec.prompt_ids(
-                self._processor,
+                self._prompt_processor,
                 messages,
                 tools=tools,
                 enable_thinking=request.enable_thinking,
@@ -245,7 +253,6 @@ class ChatService:
             if request.forced_tool_name is not None:
                 tool_prefix += request.forced_tool_name + ">\n"
             prefix = ("</think>\n\n" if request.enable_thinking else "") + tool_prefix
-            tokenizer = getattr(self._processor, "tokenizer", self._processor)
             prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
 
         if len(prompt_ids) >= self._max_seq_len:
@@ -295,7 +302,7 @@ class ChatService:
     # ----------------------------------------------------------------- non-stream
 
     async def complete(self, request: ChatRequest) -> AssistantResult:
-        prepared = self.prepare(request)
+        prepared = await asyncio.to_thread(self.prepare, request)
         if request.stop or prepared.tool_prefix or prepared.grammar is not None:
             content, reasoning_parts, calls = [], [], []
             done = None
@@ -391,7 +398,7 @@ class ChatService:
     async def stream(self, request: ChatRequest,
                      prepared: Optional[PreparedChat] = None) -> AsyncIterator[Any]:
         if prepared is None:
-            prepared = self.prepare(request)
+            prepared = await asyncio.to_thread(self.prepare, request)
         inner = self._stream_impl(prepared, request)
         try:
             async for event in inner:

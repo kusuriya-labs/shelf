@@ -271,7 +271,7 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             )
 
         if chat.stream:
-            prepared = service.prepare(chat)
+            prepared = await asyncio.to_thread(service.prepare, chat)
             return await handle_streaming(request, service, chat, prepared)
 
         result = await _complete_watching_disconnect(request, service, chat)
@@ -312,7 +312,7 @@ async def handle_responses(request: web.Request) -> web.Response:
                 f"model not found: {chat.model}", param="model",
                 code="model_not_found", status=404)
         if chat.stream:
-            prepared = service.prepare(chat)
+            prepared = await asyncio.to_thread(service.prepare, chat)
             return await stream_response(request, service, chat, prepared)
         result = await _complete_watching_disconnect(request, service, chat)
         if result is None:
@@ -854,6 +854,11 @@ async def _serve(opts) -> int:
         _log(f"  probe: {reasoning_capability}")
         return 2
 
+    prompt_processor = await asyncio.to_thread(
+        codec.load_processor, opts.model_dir, max_seq_len=opts.max_seq_len)
+    if is_hy4:
+        prompt_processor._shelf_hy4 = True
+
     compute = AsyncComputeClient(
         build_compute_argv(opts),
         max_inflight=opts.max_concurrent_requests,
@@ -883,6 +888,7 @@ async def _serve(opts) -> int:
 
     service = ChatService(
         processor=processor,
+        prompt_processor=prompt_processor,
         compute=compute,
         model_name=opts.model,
         max_seq_len=opts.max_seq_len,
