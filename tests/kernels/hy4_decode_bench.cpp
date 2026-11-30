@@ -554,8 +554,10 @@ void benchmark_hy4_steps(Residency &gpu) {
                 (gpu.draft_replays > draft_before) != (graph && gpu.model.has_draft))
                 throw std::runtime_error("計測時の生成 ID または Graph の起動条件が異なります");
             std::sort(times.begin(), times.end());
-            printf("B=%d draft=%d graph=%d trial=%d step_ms=%.5f\n", batch, gpu.model.has_draft, graph,
-                   trial, times[times.size() / 2]);
+            uint64_t ids_hash = 14695981039346656037ull;
+            for (int id : generated) ids_hash = (ids_hash ^ uint32_t(id)) * 1099511628211ull;
+            printf("B=%d draft=%d graph=%d trial=%d step_ms=%.5f ids=%zu ids_hash=%016llx\n", batch, gpu.model.has_draft,
+                   graph, trial, times[times.size() / 2], generated.size(), static_cast<unsigned long long>(ids_hash));
             fflush(stdout);
         }
     }
