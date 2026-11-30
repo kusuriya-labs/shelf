@@ -229,7 +229,6 @@ class ComputeSession {
     Status initialize_pipeline_parallel();
     std::size_t drafter_reserve_bytes(const ::shelf::state::GdnStatePool& pool) const;
     std::size_t mtp_batch_requests(uint32_t num_drafts) const;
-    void apply_auto_working_set_reserve();
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

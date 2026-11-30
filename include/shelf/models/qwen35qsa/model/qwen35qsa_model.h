@@ -57,6 +57,11 @@ private:
     Qwen35QsaTextConfig text_config_;
 };
 
+Result<shelf::qwen35::ExecutorPlan> plan_qwen35qsa_model_executor(
+    const Qwen35QsaModel& model,
+    std::uint32_t max_sequences,
+    const shelf::qwen35::ExecutorConfig& config);
+
 // Lowers the sparse backbone and hands it to the shared executor with the QSA state pool
 // sized from the same block count the graph was lowered with.
 Result<shelf::qwen35::Executor> create_qwen35qsa_model_executor(

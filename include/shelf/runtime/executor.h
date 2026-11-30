@@ -459,9 +459,72 @@ struct Executor {
     ::shelf::runtime::StreamSignal completion_signal{};
 };
 
+struct ExecutorPlan {
+    ExecutorConfig config;
+    RuntimeModelView model;
+    uint32_t max_batch_rows = 0;
+    uint32_t max_batch_rows_padded = 0;
+    uint32_t max_scheduled_requests = 0;
+    uint32_t max_scheduled_output_rows = 0;
+    std::size_t logits_width = 0;
+    std::size_t external_input_count = 0;
+    std::size_t external_output_count = 0;
+    std::size_t external_hidden_width = 0;
+    std::size_t normed_token_hidden_width = 0;
+    std::size_t pipeline_hidden_width = 0;
+    uint32_t rope_half = 0;
+    uint32_t rope_table_count = 0;
+    bool first_stage = true;
+    bool last_stage = true;
+
+    bool uses_qsa_state = false;
+    std::uint32_t qsa_layers = 0;
+    std::uint32_t qsa_head_dim = 0;
+    std::uint32_t qsa_max_blocks = 0;
+    std::uint32_t qsa_compress_ratio = 0;
+    bool uses_ple_conv_state = false;
+    std::uint32_t ple_conv_layers = 0;
+    std::uint32_t ple_conv_channels = 0;
+    uint32_t max_sequences = 0;
+
+    ::shelf::runtime::ProgramSet program_set;
+    std::vector<::shelf::runtime::TpExecutionSchedule> tp_schedules;
+    std::vector<::shelf::runtime::WeightSlot> host_weight_slots;
+    std::vector<::shelf::runtime::StaticParameterSlot> host_parameter_slots;
+
+    std::vector<std::uint32_t> layer_output_layers;
+    std::vector<std::uint32_t> layer_output_value_ids;
+    std::vector<std::string> trace_names;
+    std::vector<std::uint32_t> trace_value_ids;
+    std::vector<std::uint32_t> layer_override_value_ids;
+    std::vector<std::uint32_t> layer_override_rows;
+    std::vector<std::uint32_t> layer_override_hidden;
+    std::vector<std::vector<std::uint16_t>> layer_override_host;
+
+    std::size_t max_program_workspace_bytes = 0;
+    std::size_t exec_workspace_bytes = 0;
+    std::uint64_t max_staging_bytes = 0;
+    uint32_t stochastic_topk_partitions = 0;
+    std::size_t stochastic_topk_scratch_bytes = 0;
+    std::size_t arena_bytes = 0;
+    std::function<Status(Executor&)> post_create;
+};
+
 // The layer input overrides named in the environment, as host data. `hidden` is the model's
 // hidden width, which fixes the row count of each override file.
 std::vector<LayerOverrideSource> read_layer_override_sources(uint32_t hidden);
+
+Result<ExecutorPlan> plan_executor(
+    ExecutorModelInput&& input,
+    uint32_t max_sequences,
+    const ExecutorConfig& config);
+
+Result<Executor> create_executor_from_plan(
+    ExecutorPlan&& plan,
+    SequenceSlotPool& sequence_pool,
+    GdnStatePool& gdn_state_pool,
+    PagedKVPool& kv_pool,
+    gpu::GpuArena& arena);
 
 Result<Executor> create_executor(
     ExecutorModelInput&& input,

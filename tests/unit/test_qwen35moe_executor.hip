@@ -356,14 +356,29 @@ int main() {
         ec2.max_batch_rows = rows;
         ec2.max_scheduled_requests = 1u;
         ec2.max_scheduled_output_rows = 1u;
-        auto exec_result =
-            model.create_executor(seq_pool, gdn_pool, kv_pool, gpu_arena, ec2);
+        auto plan_result = model.plan_executor(seq_pool.max_sequences(), ec2);
+        if (!plan_result.ok()) {
+            std::printf("FAIL: %s plan_executor: %s\n", tag.c_str(),
+                        plan_result.status().message().c_str());
+            ++failed;
+            continue;
+        }
+        q35::ExecutorPlan exec_plan = plan_result.release();
+        const std::size_t planned_arena_bytes = exec_plan.arena_bytes;
+        const std::size_t arena_before = gpu_arena.used();
+        auto exec_result = model.create_executor_from_plan(
+            std::move(exec_plan), seq_pool, gdn_pool, kv_pool, gpu_arena);
+        const std::size_t actual_arena_bytes = gpu_arena.used() - arena_before;
         if (!exec_result.ok()) {
-            std::printf("FAIL: %s create_executor: %s\n", tag.c_str(),
+            std::printf("FAIL: %s create_executor_from_plan: %s\n", tag.c_str(),
                         exec_result.status().message().c_str());
             ++failed;
             continue;
         }
+        check(actual_arena_bytes <= planned_arena_bytes,
+              tag + ": executor plan arena_bytes covers actual arena allocation");
+        check(planned_arena_bytes - actual_arena_bytes <= 8192u,
+              tag + ": executor plan arena_bytes stays within alignment bound");
         q35::Executor ex = exec_result.release();
         const auto bucket = rt::resolve_row_bucket(rows);
         const rt::Program* program = nullptr;

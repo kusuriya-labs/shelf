@@ -80,6 +80,11 @@ public:
 
     bool uses_exl3_linear() const override { return qmoe::uses_exl3_linear(model_.weights()); }
 
+    Result<q35::ExecutorPlan> plan_executor(std::uint32_t max_sequences,
+                                            const q35::ExecutorConfig& config) const override {
+        return plan_moe_model_executor(model_, max_sequences, config);
+    }
+
     Result<q35::Executor> create_executor(q35::SequenceSlotPool& sequence_pool,
                                           q35::GdnStatePool& gdn_state_pool,
                                           q35::PagedKVPool& kv_pool, gpu::GpuArena& arena,
@@ -143,6 +148,11 @@ public:
 
     bool uses_exl3_linear() const override {
         return q35::uses_exl3_linear(model_.weights().backbone);
+    }
+
+    Result<q35::ExecutorPlan> plan_executor(std::uint32_t max_sequences,
+                                            const q35::ExecutorConfig& config) const override {
+        return q35qsa::plan_qwen35qsa_model_executor(model_, max_sequences, config);
     }
 
     Result<q35::Executor> create_executor(q35::SequenceSlotPool& sequence_pool,
@@ -236,6 +246,11 @@ public:
     }
 
     bool uses_exl3_linear() const override { return true; }
+
+    Result<q35::ExecutorPlan> plan_executor(std::uint32_t max_sequences,
+                                            const q35::ExecutorConfig& config) const override {
+        return plan_qwen4exp_model_executor(model_, max_sequences, config);
+    }
 
     Result<q35::Executor> create_executor(q35::SequenceSlotPool& sequence_pool,
                                           q35::GdnStatePool& gdn_state_pool,

@@ -22,8 +22,10 @@ using Qwen35TensorParallelContext = ::shelf::runtime::TensorParallelContext;
 
 using ::shelf::runtime::complete_batch;
 using ::shelf::runtime::create_executor;
+using ::shelf::runtime::create_executor_from_plan;
 using ::shelf::runtime::execute_batch;
 using ::shelf::runtime::executor_shutdown;
+using ::shelf::runtime::plan_executor;
 using ::shelf::runtime::poll_decode;
 using ::shelf::runtime::read_layer_override_sources;
 using ::shelf::runtime::replay_qsa_spec_state;
@@ -35,6 +37,7 @@ using ::shelf::runtime::ExecuteBatchOptions;
 using ::shelf::runtime::Executor;
 using ::shelf::runtime::ExecutorConfig;
 using ::shelf::runtime::ExecutorModelInput;
+using ::shelf::runtime::ExecutorPlan;
 using ::shelf::runtime::ExternalInputPreparer;
 using ::shelf::runtime::ExternalPrefixRestoreHandler;
 using ::shelf::runtime::GraphCacheSlot;
@@ -181,9 +184,11 @@ using ::shelf::runtime::ProgramStagingMeta;
 
 using ::shelf::runtime::complete_batch;
 using ::shelf::runtime::create_executor;
+using ::shelf::runtime::create_executor_from_plan;
 using ::shelf::runtime::execute_batch;
 using ::shelf::runtime::executor_shutdown;
 using ::shelf::runtime::kMaxTargetHiddenTaps;
+using ::shelf::runtime::plan_executor;
 using ::shelf::runtime::poll_decode;
 using ::shelf::runtime::program_needs_exl3_workspace;
 using ::shelf::runtime::program_needs_qsa_workspace;
@@ -192,6 +197,11 @@ using ::shelf::runtime::program_set_needs_qsa_workspace;
 using ::shelf::runtime::read_layer_override_sources;
 using ::shelf::runtime::replay_qsa_spec_state;
 using ::shelf::runtime::submit_batch;
+
+Result<ExecutorPlan> plan_model_executor(
+    const Qwen35Model& model,
+    uint32_t max_sequences,
+    const ExecutorConfig& config);
 
 Result<Executor> create_model_executor(
     const Qwen35Model& model,
@@ -204,6 +214,7 @@ Result<Executor> create_model_executor(
 }  // namespace runtime
 
 using ::shelf::qwen35::runtime::create_model_executor;
+using ::shelf::qwen35::runtime::plan_model_executor;
 
 }  // namespace qwen35
 }  // namespace shelf

@@ -823,10 +823,12 @@ decoder あたりの GDN 消費（27B geometry、K=7）:
   `dflash2::kMaxBlockSize - 1`（`max_draft_tokens()` の compile-time 上限）。
 
 batch context（`DFlash2SpecBatchContext`）は binding ごとに conv history（`max_rows`
-行）と compact log（`max_rows` 行 × `{δ, k, a}`）を確保する。27B geometry では conv
+行）と compact log（`max_rows` 行 × `{δ, k, a}` 個別アライン＋`replay_rows` /
+`replay_positions`）を確保する。27B geometry では conv
 約 2.8 MiB/行、compact 約 2.3 MiB/行である。`max_rows` は 1 round の verify 行合計
-の上限に合わせる。tree では budget に応じて増やす。これは
-decoder 個別の history / snapshot / compact log とは別に確保する。
+の上限に合わせる。tree では budget に応じて増やす。`dflash2_footprint` では
+`spec_batch = align(spec_gdn_recurrent_bytes) + max(dflash2_spec_batch_context_bytes, step_only_bytes)`
+として、`step_buffers` の重複計上を避ける。
 
 capture:
 
@@ -1090,10 +1092,13 @@ serve の既定（`max_concurrent_requests × block_size`）ではこの値が�
 `max_concurrent_requests` を上げると drafter の logits buffer も増える。
 
 `dflash2_draft_scratch_bytes` / `dflash2_footprint` は target lm_head の形式
-（`exl3_mul24_head`）を受け取り、EXL3（mul24）のときだけ `exl3_lm_head_accum` 分の
-logits buffer を 1 つ加算する。BF16 / FP8 では `proposal_logits`
-1 つ分のみである。呼び出し側は target の `lm_head` の `quant_spec` から
-`exl3_mul24_head` を導く（TP では drafter が実際に借りる head、すなわち
+（`exl3_mul24_head`）と drafter の量子化有無（`quantized_linear`、既定 `true`）を受け取り、
+EXL3（mul24）のときだけ `exl3_lm_head_accum` 分の logits buffer を 1 つ、`quantized_linear`
+のときだけ INT8 activation linear workspace（`codes` / `scales` / `accum`）を加算する。
+BF16 / FP8 target では `proposal_logits` 1 つ分のみ、BF16 drafter（`!quantized_linear`）では
+INT8 linear workspace を計上しない。呼び出し側は target の `lm_head` の `quant_spec` から
+`exl3_mul24_head` を、drafter ディレクトリの `is_quantized_model_dir` から `quantized_linear`
+を導く（TP では drafter が実際に借りる head、すなわち
 Qwen4Exp の `weights().lm_head` か rank 0 の `private_lm_head()`）。
 
 ### env 一覧

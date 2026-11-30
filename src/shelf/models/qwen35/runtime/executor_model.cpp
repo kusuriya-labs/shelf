@@ -71,12 +71,9 @@ Status validate_geometry(const shelf::qwen_hybrid::QwenHybridConfig& tc,
 
 }  // namespace
 
-Result<Executor> create_model_executor(
+Result<ExecutorPlan> plan_model_executor(
     const Qwen35Model& model,
-    SequenceSlotPool& sequence_pool,
-    GdnStatePool& gdn_state_pool,
-    PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
+    uint32_t max_sequences,
     const ExecutorConfig& config) {
 
     std::vector<LayerOverrideSource> overrides =
@@ -108,8 +105,20 @@ Result<Executor> create_model_executor(
 
     ExecutorConfig exec_config = config;
     exec_config.validate_geometry = validate_geometry;
-    return create_executor(std::move(input), sequence_pool, gdn_state_pool, kv_pool, arena,
-                           exec_config);
+    return plan_executor(std::move(input), max_sequences, exec_config);
+}
+
+Result<Executor> create_model_executor(
+    const Qwen35Model& model,
+    SequenceSlotPool& sequence_pool,
+    GdnStatePool& gdn_state_pool,
+    PagedKVPool& kv_pool,
+    gpu::GpuArena& arena,
+    const ExecutorConfig& config) {
+    auto plan_res = plan_model_executor(model, sequence_pool.max_sequences(), config);
+    if (!plan_res.ok()) return plan_res.status();
+    return create_executor_from_plan(
+        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
 }
 
 }  // namespace runtime

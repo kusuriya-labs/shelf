@@ -93,6 +93,10 @@ public:
     // Qwen4Exp exposes the pre-mixer wide residual (hc * hidden).
     virtual std::uint32_t normed_token_hidden_width() const { return 0u; }
 
+    virtual shelf::Result<shelf::qwen35::ExecutorPlan> plan_executor(
+        std::uint32_t max_sequences,
+        const shelf::qwen35::ExecutorConfig& config) const = 0;
+
     virtual shelf::Result<shelf::qwen35::Executor> create_executor(
         shelf::qwen35::SequenceSlotPool& sequence_pool,
         shelf::qwen35::GdnStatePool& gdn_state_pool,
@@ -154,12 +158,22 @@ shelf::Status select_tp_rank_model(shelf::runtime::TpCoordinatorConfig& config);
 // Lowers a grouped-expert model with this rank's expert range and hands the shared lowered
 // form to the executor. LoadedModel and a tensor parallel rank both reach the executor this
 // way, so the lowering options are stated once.
+shelf::Result<shelf::qwen35::ExecutorPlan> plan_qwen4exp_model_executor(
+    const shelf::qwen4exp::Qwen4ExpModel& model,
+    std::uint32_t max_sequences,
+    const shelf::qwen35::ExecutorConfig& config);
+
 shelf::Result<shelf::qwen35::Executor> create_qwen4exp_model_executor(
     const shelf::qwen4exp::Qwen4ExpModel& model,
     shelf::qwen35::SequenceSlotPool& sequence_pool,
     shelf::qwen35::GdnStatePool& gdn_state_pool,
     shelf::qwen35::PagedKVPool& kv_pool,
     gpu::GpuArena& arena,
+    const shelf::qwen35::ExecutorConfig& config);
+
+shelf::Result<shelf::qwen35::ExecutorPlan> plan_moe_model_executor(
+    const shelf::qwen35moe::Qwen35MoeModel& model,
+    std::uint32_t max_sequences,
     const shelf::qwen35::ExecutorConfig& config);
 
 shelf::Result<shelf::qwen35::Executor> create_moe_model_executor(

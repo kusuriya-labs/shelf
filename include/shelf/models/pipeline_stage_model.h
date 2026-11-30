@@ -59,6 +59,10 @@ public:
     // execution workspace is large and only reserved when a linear actually uses it.
     virtual bool uses_exl3_linear() const = 0;
 
+    virtual shelf::Result<shelf::qwen35::ExecutorPlan> plan_executor(
+        std::uint32_t max_sequences,
+        const shelf::qwen35::ExecutorConfig& config) const = 0;
+
     virtual shelf::Result<shelf::qwen35::Executor> create_executor(
         shelf::qwen35::SequenceSlotPool& sequence_pool,
         shelf::qwen35::GdnStatePool& gdn_state_pool,

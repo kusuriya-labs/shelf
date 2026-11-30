@@ -104,6 +104,14 @@ int main() {
     const std::size_t scratch = dflash2_draft_scratch_bytes(config, 8u, 0u);
     check(scratch > 0u, "draft scratch is positive");
     check((scratch % 256u) == 0u, "draft scratch is alignment padded");
+    const std::size_t scratch_bf16 = dflash2_draft_scratch_bytes(config, 8u, 0u, 0u, false, false);
+    check(scratch > scratch_bf16, "quantized drafter adds linear workspace");
+    const std::size_t linear_ws =
+        ((2048u * config.tap_feature_size() + 255u) / 256u) * 256u +
+        ((2048u * (config.tap_feature_size() / 128u) * sizeof(float) + 255u) / 256u) * 256u +
+        ((2048u * config.intermediate_size * sizeof(float) + 255u) / 256u) * 256u;
+    check(scratch - scratch_bf16 == linear_ws,
+          "quantized drafter delta matches linear workspace");
     const std::size_t scratch_mul24 = dflash2_draft_scratch_bytes(config, 8u, 0u, 0u, true);
     const std::size_t logits_buffer =
         ((8u * config.vocab_size * sizeof(float) + 255u) / 256u) * 256u;

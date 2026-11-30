@@ -30,7 +30,8 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
                                         std::size_t rows,
                                         std::size_t lm_head_k,
                                         std::size_t prefill_rows = 0u,
-                                        bool exl3_mul24_head = false) noexcept;
+                                        bool exl3_mul24_head = false,
+                                        bool quantized_linear = true) noexcept;
 
 std::size_t dflash2_batch_tree_metadata_bytes(std::size_t max_rows, uint32_t tree_budget) noexcept;
 
@@ -45,7 +46,8 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
                                    std::size_t lm_head_k,
                                    uint32_t sessions,
                                    std::size_t prefill_rows = 0u,
-                                   bool exl3_mul24_head = false) noexcept;
+                                   bool exl3_mul24_head = false,
+                                   bool quantized_linear = true) noexcept;
 
 }  // namespace runtime
 }  // namespace shelf
