@@ -261,7 +261,7 @@ hipError_t shelf_hy4_linear_workspace(const uint16_t *input, const uint16_t *suh
             status = shelf::kernel::launch_exl3_mul24_recon_wmma(reinterpret_cast<const uint16_t *>(trellis),
                                                                  bits, expanded, padded_output, padded_input, stream, true);
             if (status == hipSuccess)
-                status = shelf::kernel::launch_exl3_mul24_prefill_wmma(codes, scales, padded_input, padded_input / 32,
+                status = shelf_hy4_prefill_wmma(codes, scales, padded_input, padded_input / 32,
                                                                        expanded, partial, rows, padded_output,
                                                                        padded_input, stream, splits);
         } else {

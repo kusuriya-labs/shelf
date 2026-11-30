@@ -41,13 +41,12 @@ target_compile_options(shelf_io PRIVATE -Wall -Wextra -Wpedantic -Werror=return-
 
 add_library(shelf_exl3_prefill STATIC
     src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill.hip
-    src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_wmma.hip
 )
 target_link_libraries(shelf_exl3_prefill PRIVATE shelf_core hip::host)
 set_target_properties(shelf_exl3_prefill PROPERTIES POSITION_INDEPENDENT_CODE ON)
 shelf_set_hip_archs(shelf_exl3_prefill)
 
-add_library(shelf_hy4_wmma OBJECT src/shelf/models/hy4_flash/wmma.hip src/shelf/models/hy4_flash/mla_prefill.hip)
+add_library(shelf_hy4_wmma OBJECT src/shelf/models/hy4_flash/prefill_wmma.hip src/shelf/models/hy4_flash/wmma.hip src/shelf/models/hy4_flash/mla_prefill.hip)
 target_link_libraries(shelf_hy4_wmma PRIVATE shelf_core hip::host)
 set_target_properties(shelf_hy4_wmma PROPERTIES HIP_ARCHITECTURES gfx1201 POSITION_INDEPENDENT_CODE ON)
 add_library(shelf_hy4_flash SHARED src/shelf/models/hy4_flash/linear.hip $<TARGET_OBJECTS:shelf_hy4_wmma>)
