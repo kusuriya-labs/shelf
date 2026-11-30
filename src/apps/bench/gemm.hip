@@ -588,6 +588,7 @@ int run_gemm_bf16(Options& o) {
                 else if (o.impl == "smallm")
                     bf16_cfg = shelf::kernel::Bf16GemmConfig{Id::WmmaSmallM, 0u,
                                                           static_cast<uint8_t>(o.bf16_ot),
+                                                          static_cast<uint8_t>(o.split),
                                                           static_cast<uint8_t>(o.split)};
                 else if (o.impl == "smallrows")
                     bf16_cfg = shelf::kernel::Bf16GemmConfig{Id::SmallRows,

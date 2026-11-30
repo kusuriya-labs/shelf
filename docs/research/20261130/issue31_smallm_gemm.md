@@ -53,15 +53,17 @@ FP8 の DRAM 起点の値は第 7 節にまとめる。
 
 ## 4. 設計: `WmmaSmallM`
 
-`src/shelf/kernels/optimized/linear/bf16.hip` の `gemm_bf16_wmma_smallm_kernel<MT, OT, KW>`。
+`src/shelf/kernels/optimized/linear/bf16.hip` の `gemm_bf16_wmma_smallm_kernel<MT, OT, KW, KP>`。
 
 - WMMA `f32_16x16x16_bf16`。A = 重み（16 出力）、B = 活性（16 token）。
 - **K 順列の自由度を使う。** 1 回の WMMA は 16 個の K を縮約するが、どの K を A / B に
   割り当てるかは A と B で揃っていれば任意である。lane の half `h` が 8 BF16（16 byte）を
   連続に読み、64 K を 4 回の WMMA で消化する。各 lane は重み・活性ともに 16 byte の load を
   4 本ずつ発行する。従来の kernel は重み・活性それぞれ 8 byte の load を k tile ごとに 2 本ずつ発行していた。
-- 1 block = `KW` wave。wave は K の 64 要素 chunk を連続区間で分担し、F32 accumulator を
-  LDS に書いて wave 昇順に足す。縮約順は rows に依存しない。
+- 1 block = `KW` wave。K の 64 要素 chunk を `KP`（論理分割数）個の連続区間に分け、区間 `q` は
+  wave `q mod KW`、ラウンド `q / KW` が担う。各区間の F32 accumulator を LDS に書き、区間番号の
+  昇順に足す。`KP` は out_features だけで決まり rows と K に依存しない。`KW < KP` のときも
+  部分和の区切りと加算順は `KW = KP` と同一なので、縮約順は rows に依存しない（第 10 節）。
 - 1 wave が `OT` 個の 16 出力 tile と `MT` 個の 16 token tile を持つ。`OT > 1` は活性
   fragment を出力 tile 間で共有し、活性の L2 トラフィックを減らす。
 - rows の端と out の端は pointer を最終行へ clamp し、store で mask する。
@@ -74,12 +76,13 @@ FP8 の DRAM 起点の値は第 7 節にまとめる。
 
 `bf16_smallm_config(rows, out_features)`（`config.h`）。
 
-| 条件 | `OT` | `KW` |
-| --- | ---: | ---: |
-| rows ≤64 かつ out ≤2048 | 1 | 8 |
-| rows ≤64 かつ 2048 < out < 8192 | 1 | 4 |
-| rows ≤64 かつ out ≥8192 | 2 | 4 |
-| rows 65〜128 | 1 | 4 |
+| 条件 | `OT` | `KW` | `KP` |
+| --- | ---: | ---: | ---: |
+| rows ≤64 かつ out ≤2048 | 1 | 8 | 8 |
+| rows ≤64 かつ 2048 < out < 8192 | 1 | 4 | 4 |
+| rows ≤64 かつ out ≥8192 | 2 | 4 | 4 |
+| rows 65〜128 かつ out ≤2048 | 1 | 4 | 8 |
+| rows 65〜128 かつ out > 2048 | 1 | 4 | 4 |
 
 掃引（`--impl smallm --bf16-ot {1,2,4} --split {1,2,4,8}`、rows 16〜64、34 shape）の要点:
 
@@ -277,3 +280,87 @@ SHELF_MODEL_DIR_DFLASH2=models/Qwen3.8-27B-DFlash2 \
 SHELF_MODEL_DIR_DFLASH2_TARGET=models/Qwen3.8-27B-EXL3-INT8-3.05bpw-issue52 \
 ./build/tests/test_dflash2_batch_perf
 ```
+
+## 10. Round 2: 行数に依存しない縮約順（Verifier 差し戻し対応）
+
+### 10.1 差し戻し内容と原因
+
+Verifier（`run-20261130T173503Z-38dfb236`）は `N=1024, K=2560` で rows 64 → 65 を実行し、共通する
+先頭 64 行が F32 で 51,208 / 65,536、BF16 で 10 個ビット不一致になることを示した。原因は
+`bf16_smallm_config` が narrow 出力で rows ≤64 のとき `KW=8`、rows 65〜128 のとき `KW=4` を返し、
+K の部分和の区切りが rows で変わることだった。既存の行数不変性テストは `KW` を固定していたので
+検出できなかった。
+
+### 10.2 修正
+
+- `Bf16GemmConfig` に論理 K 分割数 `k_parts` を追加した。`bf16_smallm_config` は `k_parts` を
+  out_features だけで決め（out ≤2048 は 8、それ以外は 4）、物理 wave 数 `k_waves` だけを rows の
+  LDS 上限（`KW × OT × MT ≤ 32`）に合わせて選ぶ。
+- kernel は `KP / KW` ラウンドで区間を処理する。ラウンド `r` の wave `w` が区間 `r × KW + w` の
+  accumulator を作り LDS に書き、担当 tile の owner wave が区間番号の昇順に running sum へ足す。
+  区間境界は `chunks × q / KP`、加算は 0 から区間 0, 1, …, KP-1 の順で、`KW = KP` の従来
+  kernel と同じ演算列になる。LDS は `KW` 枠のまま増えない。
+- ラウンド loop は `#pragma unroll 1`。unroll すると rows 128 の narrow 出力（8 row tile）で
+  p50 が 2 倍（`1024:2560` 16.8 → 32.7 µs）になったため止めた。
+- launcher は `k_waves == k_parts` の 4 通りと `(4, 8)` だけを受け付け、それ以外は
+  `hipErrorNotSupported`。`k_parts == 0` も同様。
+- ISA 契約: `check_kernel_spills.py` は small-M 67 kernel（従来 53）で VGPR 最大 251、LDS 最大
+  32 KiB、VGPR / SGPR spill と private segment は全て 0。
+
+### 10.3 回帰テスト
+
+- `test_gemm_bf16_smallm`: 本番 `select_bf16_gemm_config` を通し、rows 17〜127 の全行数で
+  先頭 rows 行を rows 128 の出力と F32 / BF16 双方でビット比較する。rows 64 / 65 を含み、
+  rows 128 経由の比較は任意の `(M1, M2)` の先頭 `min(M1, M2)` 行の一致を含意する。
+  形状は `1024:2560`、`1024:5120`、`48:5120`、`2560:5120`、`4096:5120`、`5120:6144`、
+  `8192:4096`、`12288:5120`。**F32 / BF16 とも不一致 0 件**（126/126 PASS）。
+- `test_qwen35_linear_selector`: rows 17〜128 の全行で `k_parts` が rows に依存せず、
+  `k_parts` が `k_waves` の倍数であることを 6 shape で確認する。rows 65 narrow は
+  `OT=1, KW=4, KP=8`。
+
+### 10.4 再計測
+
+`shelf-bench gemm --dtype bf16 --cold --warmup 10 --samples 6 --launches 6 --device 0`。A は Round 1
+（`2300eeea`）、B は本修正。AB/BA 交互 5 ペア。表は各側 p50 の中央値と A/B の中央値（1 より大きいほど B が速い）。
+
+| shape | rows | A p50 (µs) | B p50 (µs) | A/B | B が同等以上（≥0.99）のペア |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1024:2560 | 32 | 14.14 | 14.08 | 1.004 | 5/5 |
+| 1024:2560 | 64 | 15.20 | 15.22 | 0.997 | 5/5 |
+| 1024:2560 | 65 | 15.11 | 16.92 | 0.893 | 0/5 |
+| 1024:2560 | 96 | 15.48 | 17.08 | 0.903 | 0/5 |
+| 1024:2560 | 128 | 16.83 | 17.99 | 0.930 | 0/5 |
+| 1024:5120 | 32 | 22.80 | 22.77 | 1.003 | 5/5 |
+| 1024:5120 | 64 | 25.61 | 25.46 | 1.003 | 5/5 |
+| 1024:5120 | 65 | 24.71 | 24.92 | 0.994 | 4/5 |
+| 1024:5120 | 128 | 28.92 | 29.73 | 0.977 | 0/5 |
+| 5120:5120 | 32 | 91.38 | 91.44 | 1.000 | 5/5 |
+| 5120:5120 | 64 | 98.47 | 98.58 | 1.001 | 5/5 |
+| 5120:5120 | 128 | 115.69 | 115.77 | 0.999 | 5/5 |
+| 17408:5120 | 32 | 299.06 | 299.11 | 0.999 | 5/5 |
+| 17408:5120 | 64 | 305.16 | 304.93 | 1.001 | 5/5 |
+| 17408:5120 | 128 | 361.08 | 360.73 | 1.001 | 5/5 |
+| 5120:17408 | 32 | 295.92 | 295.26 | 1.002 | 5/5 |
+| 5120:17408 | 64 | 308.73 | 311.16 | 0.993 | 3/5 |
+| 5120:17408 | 128 | 363.49 | 366.76 | 0.989 | 2/5 |
+
+測定した 6 shape × rows 17 / 32 / 64 / 65 / 96 / 128 の 36 セル（上の表は抜粋）で、退行は narrow 出力（out ≤2048）の rows 65〜128 だけだった。この帯は 8 分割の縮約順を
+rows 17〜64 と揃えるため 4 wave が 2 ラウンドで処理する代償で、`1024:2560` で +1.8 µs
+（約 10%）、`1024:5120` で +0.2〜0.8 µs。Round 1 の第 5.1 節で `main` の WmmaWide は `1024:5120` rows 65〜127 を 80〜81 µs で実行しており、
+本修正の 24.9〜27.0 µs でも改善は維持される。rows 17〜64 の narrow 出力は `KW = KP = 8` で
+Round 1 と同じ演算列、同じ速度。wide 出力は `KW = KP = 4` で変更なし。
+rows 17 では 2 回の AB/BA 計測それぞれで 1〜2 セルに 0.78〜0.95 の最悪ペアが出たが、
+セルが毎回異なり中央値は 0.999〜1.001 のため、ノイズと判断した。
+
+### 10.5 再検証
+
+- Class 0（`cpu`）: Release ビルド成功。`ctest -L '^cpu$'` 162 件中 160 PASS、2 件は
+  外部チェックポイントがなく skip（`test_plamo3_checkpoint`、`test_qwen4exp_ple_prefetch`）。
+  `tools/check_kernel_spills.py` PASS。
+- Class 1（`shared`）: `ctest -L gpu1 -L required` 98 件中 96 PASS。`test_gemm_bf16_smallm`、
+  `test_gemm_bf16_wmma`、`test_gemm_bf16_correctness`、`test_gemm_bf16_exact_rows`、
+  `test_gemm_bf16_verify_exact`、`test_dflash2_bf16_geometry` は PASS。失敗 2 件は
+  `test_moe_layer_e2e` と `test_qwen35_gdn_gate_reference` で、どちらも `oracle*.safetensors`
+  の header が読めない fixture 不在（git LFS 未取得）が原因であり、BF16 small-M とは無関係。
+- 実モデル（DFlash2 compute / server / KL）は Round 2 では再実行していない。rows 17〜64 の
+  演算列は Round 1 と同一で、rows 65〜128 の narrow 出力だけが 4 分割から 8 分割へ変わる。

@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(kSplitThreadsPerBlock) gemm_bf16_splitk_wmma_k
 
 using uint4_t = uint32_t __attribute__((ext_vector_type(4)));
 
-template <uint32_t kRowTiles, uint32_t kOutTiles, uint32_t kWaves>
+template <uint32_t kRowTiles, uint32_t kOutTiles, uint32_t kWaves, uint32_t kParts>
 __global__ void __launch_bounds__(32u * kWaves) gemm_bf16_wmma_smallm_kernel(
     const shelf::bf16_t* __restrict__ weight,
     const shelf::bf16_t* __restrict__ input,
@@ -356,48 +356,59 @@ __global__ void __launch_bounds__(32u * kWaves) gemm_bf16_wmma_smallm_kernel(
         xrow[mt] = input + static_cast<size_t>(b_col) * input_row_stride + k_half * 8u;
     }
 
-    float8_t acc[kOutTiles][kRowTiles];
+    constexpr uint32_t kRounds = kParts / kWaves;
+    constexpr uint32_t kOwned = (kPairs + kWaves - 1u) / kWaves;
+    const uint32_t chunks = k / kChunk;
+    __shared__ float red[kWaves][kPairs][8][32];
+    float s[kOwned][8];
     #pragma unroll
-    for (uint32_t ot = 0; ot < kOutTiles; ++ot) {
+    for (uint32_t i = 0; i < kOwned; ++i) {
         #pragma unroll
-        for (uint32_t mt = 0; mt < kRowTiles; ++mt)
-            acc[ot][mt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t j = 0; j < 8u; ++j)
+            s[i][j] = 0.0f;
     }
 
-    const uint32_t chunks = k / kChunk;
-    const uint32_t c_begin = (chunks * wave) / kWaves;
-    const uint32_t c_end = (chunks * (wave + 1u)) / kWaves;
-    for (uint32_t c = c_begin; c < c_end; ++c) {
-        const uint32_t ks = c * kChunk;
-        uint4_t w[kOutTiles][4];
-        uint4_t x[kRowTiles][4];
+    #pragma unroll 1
+    for (uint32_t r = 0; r < kRounds; ++r) {
+        float8_t acc[kOutTiles][kRowTiles];
         #pragma unroll
         for (uint32_t ot = 0; ot < kOutTiles; ++ot) {
             #pragma unroll
-            for (uint32_t j = 0; j < 4u; ++j)
-                w[ot][j] = *reinterpret_cast<const uint4_t*>(wrow[ot] + ks + j * 16u);
+            for (uint32_t mt = 0; mt < kRowTiles; ++mt)
+                acc[ot][mt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         }
-        #pragma unroll
-        for (uint32_t mt = 0; mt < kRowTiles; ++mt) {
+        const uint32_t part = r * kWaves + wave;
+        const uint32_t c_begin = (chunks * part) / kParts;
+        const uint32_t c_end = (chunks * (part + 1u)) / kParts;
+        for (uint32_t c = c_begin; c < c_end; ++c) {
+            const uint32_t ks = c * kChunk;
+            uint4_t w[kOutTiles][4];
+            uint4_t x[kRowTiles][4];
             #pragma unroll
-            for (uint32_t j = 0; j < 4u; ++j)
-                x[mt][j] = *reinterpret_cast<const uint4_t*>(xrow[mt] + ks + j * 16u);
-        }
-        #pragma unroll
-        for (uint32_t j = 0; j < 4u; ++j) {
+            for (uint32_t ot = 0; ot < kOutTiles; ++ot) {
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j)
+                    w[ot][j] = *reinterpret_cast<const uint4_t*>(wrow[ot] + ks + j * 16u);
+            }
             #pragma unroll
             for (uint32_t mt = 0; mt < kRowTiles; ++mt) {
-                const short8_t b = __builtin_bit_cast(short8_t, x[mt][j]);
                 #pragma unroll
-                for (uint32_t ot = 0; ot < kOutTiles; ++ot)
-                    acc[ot][mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-                        __builtin_bit_cast(short8_t, w[ot][j]), b, acc[ot][mt]);
+                for (uint32_t j = 0; j < 4u; ++j)
+                    x[mt][j] = *reinterpret_cast<const uint4_t*>(xrow[mt] + ks + j * 16u);
+            }
+            #pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                #pragma unroll
+                for (uint32_t mt = 0; mt < kRowTiles; ++mt) {
+                    const short8_t b = __builtin_bit_cast(short8_t, x[mt][j]);
+                    #pragma unroll
+                    for (uint32_t ot = 0; ot < kOutTiles; ++ot)
+                        acc[ot][mt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                            __builtin_bit_cast(short8_t, w[ot][j]), b, acc[ot][mt]);
+                }
             }
         }
-    }
 
-    __shared__ float red[kWaves > 1u ? kWaves : 1u][kPairs][8][32];
-    if constexpr (kWaves > 1u) {
         #pragma unroll
         for (uint32_t ot = 0; ot < kOutTiles; ++ot) {
             #pragma unroll
@@ -408,52 +419,49 @@ __global__ void __launch_bounds__(32u * kWaves) gemm_bf16_wmma_smallm_kernel(
             }
         }
         detail::lds_barrier();
+        #pragma unroll
+        for (uint32_t i = 0; i < kOwned; ++i) {
+            const uint32_t p = i * kWaves + wave;
+            if (kPairs % kWaves != 0u && p >= kPairs)
+                continue;
+            #pragma unroll
+            for (uint32_t w = 0; w < kWaves; ++w) {
+                #pragma unroll
+                for (uint32_t j = 0; j < 8u; ++j)
+                    s[i][j] += red[w][p][j][lane];
+            }
+        }
+        if (r + 1u < kRounds)
+            detail::lds_barrier();
     }
 
     #pragma unroll
-    for (uint32_t ot = 0; ot < kOutTiles; ++ot) {
+    for (uint32_t i = 0; i < kOwned; ++i) {
+        const uint32_t p = i * kWaves + wave;
+        if (kPairs % kWaves != 0u && p >= kPairs)
+            continue;
+        const uint32_t ot = p / kRowTiles;
+        const uint32_t mt = p % kRowTiles;
+        const uint32_t t = mt * kTileRow + lane_low4;
+        if (t >= rows)
+            continue;
         #pragma unroll
-        for (uint32_t mt = 0; mt < kRowTiles; ++mt) {
-            const uint32_t p = ot * kRowTiles + mt;
-            if (kWaves > 1u && (p % kWaves) != wave)
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const uint32_t o = out_base + ot * kTileOut + 8u * k_half + j;
+            if (o >= out_features)
                 continue;
-            float s[8];
-            if constexpr (kWaves > 1u) {
-                #pragma unroll
-                for (uint32_t j = 0; j < 8u; ++j)
-                    s[j] = 0.0f;
-                #pragma unroll
-                for (uint32_t w = 0; w < kWaves; ++w) {
-                    #pragma unroll
-                    for (uint32_t j = 0; j < 8u; ++j)
-                        s[j] += red[w][p][j][lane];
-                }
+            const size_t out_idx = static_cast<size_t>(t) * output_row_stride + o;
+            if (output_dtype == static_cast<uint32_t>(Bf16GemmOutputDType::BF16)) {
+                static_cast<shelf::bf16_t*>(output)[out_idx] =
+                    shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(s[i][j]))};
             } else {
-                #pragma unroll
-                for (uint32_t j = 0; j < 8u; ++j)
-                    s[j] = acc[ot][mt][j];
-            }
-            const uint32_t t = mt * kTileRow + lane_low4;
-            if (t >= rows)
-                continue;
-            #pragma unroll
-            for (uint32_t j = 0; j < 8u; ++j) {
-                const uint32_t o = out_base + ot * kTileOut + 8u * k_half + j;
-                if (o >= out_features)
-                    continue;
-                const size_t out_idx = static_cast<size_t>(t) * output_row_stride + o;
-                if (output_dtype == static_cast<uint32_t>(Bf16GemmOutputDType::BF16)) {
-                    static_cast<shelf::bf16_t*>(output)[out_idx] =
-                        shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(s[j]))};
-                } else {
-                    static_cast<float*>(output)[out_idx] = s[j];
-                }
+                static_cast<float*>(output)[out_idx] = s[i][j];
             }
         }
     }
 }
 
-template <uint32_t kRowTiles, uint32_t kOutTiles, uint32_t kWaves>
+template <uint32_t kRowTiles, uint32_t kOutTiles, uint32_t kWaves, uint32_t kParts>
 hipError_t launch_smallm_variant(
     const shelf::bf16_t* weight, const shelf::bf16_t* input, void* output,
     Bf16GemmOutputDType output_dtype, uint32_t rows, uint32_t out_features, uint32_t k,
@@ -463,7 +471,7 @@ hipError_t launch_smallm_variant(
         return hipErrorNotSupported;
     } else {
         const dim3 grid((out_features + kTileOut * kOutTiles - 1u) / (kTileOut * kOutTiles), 1, 1);
-        gemm_bf16_wmma_smallm_kernel<kRowTiles, kOutTiles, kWaves>
+        gemm_bf16_wmma_smallm_kernel<kRowTiles, kOutTiles, kWaves, kParts>
             <<<grid, 32u * kWaves, 0, stream>>>(
                 weight, input, output, static_cast<uint32_t>(output_dtype), rows, out_features,
                 k, input_row_stride, output_row_stride);
@@ -473,24 +481,30 @@ hipError_t launch_smallm_variant(
 
 template <uint32_t kRowTiles, uint32_t kOutTiles>
 hipError_t launch_smallm_waves(
-    uint32_t waves, const shelf::bf16_t* weight, const shelf::bf16_t* input, void* output,
-    Bf16GemmOutputDType output_dtype, uint32_t rows, uint32_t out_features, uint32_t k,
-    uint32_t input_row_stride, uint32_t output_row_stride, hipStream_t stream) {
+    uint32_t waves, uint32_t parts, const shelf::bf16_t* weight, const shelf::bf16_t* input,
+    void* output, Bf16GemmOutputDType output_dtype, uint32_t rows, uint32_t out_features,
+    uint32_t k, uint32_t input_row_stride, uint32_t output_row_stride, hipStream_t stream) {
+    if (waves == 4u && parts == 8u)
+        return launch_smallm_variant<kRowTiles, kOutTiles, 4u, 8u>(
+            weight, input, output, output_dtype, rows, out_features, k, input_row_stride,
+            output_row_stride, stream);
+    if (waves != parts)
+        return hipErrorNotSupported;
     switch (waves) {
     case 1u:
-        return launch_smallm_variant<kRowTiles, kOutTiles, 1u>(
+        return launch_smallm_variant<kRowTiles, kOutTiles, 1u, 1u>(
             weight, input, output, output_dtype, rows, out_features, k, input_row_stride,
             output_row_stride, stream);
     case 2u:
-        return launch_smallm_variant<kRowTiles, kOutTiles, 2u>(
+        return launch_smallm_variant<kRowTiles, kOutTiles, 2u, 2u>(
             weight, input, output, output_dtype, rows, out_features, k, input_row_stride,
             output_row_stride, stream);
     case 4u:
-        return launch_smallm_variant<kRowTiles, kOutTiles, 4u>(
+        return launch_smallm_variant<kRowTiles, kOutTiles, 4u, 4u>(
             weight, input, output, output_dtype, rows, out_features, k, input_row_stride,
             output_row_stride, stream);
     case 8u:
-        return launch_smallm_variant<kRowTiles, kOutTiles, 8u>(
+        return launch_smallm_variant<kRowTiles, kOutTiles, 8u, 8u>(
             weight, input, output, output_dtype, rows, out_features, k, input_row_stride,
             output_row_stride, stream);
     default:
@@ -500,22 +514,22 @@ hipError_t launch_smallm_waves(
 
 template <uint32_t kRowTiles>
 hipError_t launch_smallm_out_tiles(
-    uint32_t out_tiles, uint32_t waves, const shelf::bf16_t* weight,
+    uint32_t out_tiles, uint32_t waves, uint32_t parts, const shelf::bf16_t* weight,
     const shelf::bf16_t* input, void* output, Bf16GemmOutputDType output_dtype, uint32_t rows,
     uint32_t out_features, uint32_t k, uint32_t input_row_stride, uint32_t output_row_stride,
     hipStream_t stream) {
     switch (out_tiles) {
     case 1u:
         return launch_smallm_waves<kRowTiles, 1u>(
-            waves, weight, input, output, output_dtype, rows, out_features, k,
+            waves, parts, weight, input, output, output_dtype, rows, out_features, k,
             input_row_stride, output_row_stride, stream);
     case 2u:
         return launch_smallm_waves<kRowTiles, 2u>(
-            waves, weight, input, output, output_dtype, rows, out_features, k,
+            waves, parts, weight, input, output, output_dtype, rows, out_features, k,
             input_row_stride, output_row_stride, stream);
     case 4u:
         return launch_smallm_waves<kRowTiles, 4u>(
-            waves, weight, input, output, output_dtype, rows, out_features, k,
+            waves, parts, weight, input, output, output_dtype, rows, out_features, k,
             input_row_stride, output_row_stride, stream);
     default:
         return hipErrorNotSupported;
@@ -534,35 +548,35 @@ hipError_t launch_gemm_bf16_wmma_smallm(
     switch (row_tiles) {
     case 1u:
         return launch_smallm_out_tiles<1u>(
-            config.out_tiles, config.k_waves, weight, input, output, output_dtype, rows,
+            config.out_tiles, config.k_waves, config.k_parts, weight, input, output, output_dtype, rows,
             out_features, k, input_row_stride, output_row_stride, stream);
     case 2u:
         return launch_smallm_out_tiles<2u>(
-            config.out_tiles, config.k_waves, weight, input, output, output_dtype, rows,
+            config.out_tiles, config.k_waves, config.k_parts, weight, input, output, output_dtype, rows,
             out_features, k, input_row_stride, output_row_stride, stream);
     case 3u:
         return launch_smallm_out_tiles<3u>(
-            config.out_tiles, config.k_waves, weight, input, output, output_dtype, rows,
+            config.out_tiles, config.k_waves, config.k_parts, weight, input, output, output_dtype, rows,
             out_features, k, input_row_stride, output_row_stride, stream);
     case 4u:
         return launch_smallm_out_tiles<4u>(
-            config.out_tiles, config.k_waves, weight, input, output, output_dtype, rows,
+            config.out_tiles, config.k_waves, config.k_parts, weight, input, output, output_dtype, rows,
             out_features, k, input_row_stride, output_row_stride, stream);
     case 5u:
         return launch_smallm_out_tiles<5u>(
-            config.out_tiles, config.k_waves, weight, input, output, output_dtype, rows,
+            config.out_tiles, config.k_waves, config.k_parts, weight, input, output, output_dtype, rows,
             out_features, k, input_row_stride, output_row_stride, stream);
     case 6u:
         return launch_smallm_out_tiles<6u>(
-            config.out_tiles, config.k_waves, weight, input, output, output_dtype, rows,
+            config.out_tiles, config.k_waves, config.k_parts, weight, input, output, output_dtype, rows,
             out_features, k, input_row_stride, output_row_stride, stream);
     case 7u:
         return launch_smallm_out_tiles<7u>(
-            config.out_tiles, config.k_waves, weight, input, output, output_dtype, rows,
+            config.out_tiles, config.k_waves, config.k_parts, weight, input, output, output_dtype, rows,
             out_features, k, input_row_stride, output_row_stride, stream);
     case 8u:
         return launch_smallm_out_tiles<8u>(
-            config.out_tiles, config.k_waves, weight, input, output, output_dtype, rows,
+            config.out_tiles, config.k_waves, config.k_parts, weight, input, output, output_dtype, rows,
             out_features, k, input_row_stride, output_row_stride, stream);
     default:
         return hipErrorNotSupported;

@@ -1,9 +1,11 @@
 #include <shelf/core/gpu/gfx_arch.h>
+#include <shelf/inference/execution/selectors/linear_selector.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -52,7 +54,7 @@ struct Problem {
 };
 
 Problem make_problem(uint32_t rows, uint32_t n, uint32_t k, uint32_t in_stride,
-                     uint32_t out_stride, uint32_t seed) {
+                     uint32_t out_stride, uint32_t seed, bool with_ref = true) {
     Problem p;
     p.rows = rows;
     p.n = n;
@@ -68,6 +70,7 @@ Problem make_problem(uint32_t rows, uint32_t n, uint32_t k, uint32_t in_stride,
     for (uint32_t m = 0; m < rows; ++m)
         for (uint32_t c = 0; c < k; ++c)
             p.x[static_cast<size_t>(m) * in_stride + c] = f32_bf16(xd(rng));
+    if (!with_ref) return p;
     p.ref.assign(static_cast<size_t>(rows) * n, 0.0f);
     for (uint32_t m = 0; m < rows; ++m)
         for (uint32_t o = 0; o < n; ++o) {
@@ -145,9 +148,10 @@ bool close_bf16(const Problem& p, const DeviceBuffers& d) {
     return true;
 }
 
-Bf16GemmConfig smallm(uint32_t out_tiles, uint32_t k_waves) {
+Bf16GemmConfig smallm(uint32_t out_tiles, uint32_t k_waves, uint32_t k_parts = 0u) {
     return Bf16GemmConfig{Bf16GemmConfigId::WmmaSmallM, 0u, static_cast<uint8_t>(out_tiles),
-                          static_cast<uint8_t>(k_waves)};
+                          static_cast<uint8_t>(k_waves),
+                          static_cast<uint8_t>(k_parts != 0u ? k_parts : k_waves)};
 }
 
 void accuracy_case(shelf::gpu::GpuArena& arena, hipStream_t stream, uint32_t rows, uint32_t n,
@@ -212,6 +216,77 @@ void row_invariance_case(shelf::gpu::GpuArena& arena, hipStream_t stream, uint32
             ok = false;
     }
     check(ok, label);
+}
+
+size_t count_mismatches(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    size_t bad = a.size() == b.size() ? 0u : a.size() + b.size();
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+        if (a[i] != b[i]) ++bad;
+    return bad;
+}
+
+std::vector<uint16_t> read_prefix(const void* device, size_t elems, size_t elem_bytes) {
+    std::vector<uint16_t> raw(elems * elem_bytes / 2u, 0);
+    if (hipMemcpy(raw.data(), device, elems * elem_bytes, hipMemcpyDeviceToHost) != hipSuccess)
+        raw.clear();
+    return raw;
+}
+
+void selector_invariance_case(shelf::gpu::GpuArena& arena, hipStream_t stream, uint32_t n,
+                              uint32_t k) {
+    char label[160];
+    std::snprintf(label, sizeof(label), "production selector row invariance n=%u k=%u", n, k);
+    constexpr uint32_t kMaxRows = 128u;
+    const Problem full = make_problem(kMaxRows, n, k, k, n, 0x5E1Eu + n + k, false);
+    DeviceBuffers d;
+    if (!upload(arena, full, d)) {
+        check(false, label);
+        return;
+    }
+    const auto select = [&](uint32_t rows) {
+        shelf::execution::Bf16GemmSelectorInput in;
+        in.rows = rows;
+        in.out_features = n;
+        in.k = k;
+        in.input_row_stride = k;
+        in.weight_aligned16 = true;
+        in.input_aligned16 = true;
+        return shelf::execution::select_bf16_gemm_config(in);
+    };
+    const auto run_selected = [&](uint32_t rows, Bf16GemmOutputDType dtype,
+                                  std::vector<uint16_t>& out) {
+        const auto cfg = select(rows);
+        if (!cfg.has_value() || cfg->id != Bf16GemmConfigId::WmmaSmallM) return false;
+        Problem part = full;
+        part.rows = rows;
+        if (run(*cfg, part, d, dtype, stream) != hipSuccess) return false;
+        out = read_prefix(d.out, static_cast<size_t>(rows) * n,
+                          dtype == Bf16GemmOutputDType::F32 ? 4u : 2u);
+        return !out.empty();
+    };
+    std::vector<uint16_t> ref_f32;
+    std::vector<uint16_t> ref_bf16;
+    bool ok = run_selected(kMaxRows, Bf16GemmOutputDType::F32, ref_f32) &&
+              run_selected(kMaxRows, Bf16GemmOutputDType::BF16, ref_bf16);
+    size_t bad_f32 = 0;
+    size_t bad_bf16 = 0;
+    for (uint32_t rows = 17u; ok && rows < kMaxRows; ++rows) {
+        std::vector<uint16_t> got_f32;
+        std::vector<uint16_t> got_bf16;
+        if (!run_selected(rows, Bf16GemmOutputDType::F32, got_f32) ||
+            !run_selected(rows, Bf16GemmOutputDType::BF16, got_bf16)) {
+            ok = false;
+            break;
+        }
+        bad_f32 += count_mismatches(
+            got_f32, std::vector<uint16_t>(ref_f32.begin(), ref_f32.begin() + got_f32.size()));
+        bad_bf16 += count_mismatches(
+            got_bf16,
+            std::vector<uint16_t>(ref_bf16.begin(), ref_bf16.begin() + got_bf16.size()));
+    }
+    if (!ok || bad_f32 != 0u || bad_bf16 != 0u)
+        std::printf("%s: f32 mismatches=%zu bf16 mismatches=%zu\n", label, bad_f32, bad_bf16);
+    check(ok && bad_f32 == 0u && bad_bf16 == 0u, label);
 }
 
 void unsupported_case(shelf::gpu::GpuArena& arena, hipStream_t stream) {
@@ -299,6 +374,11 @@ int main() {
     row_invariance_case(arena, stream, 333u, 1024u, 1u, 4u);
     row_invariance_case(arena, stream, 1030u, 640u, 2u, 4u);
     row_invariance_case(arena, stream, 48u, 320u, 1u, 8u);
+
+    const uint32_t selector_shapes[][2] = {{1024, 2560}, {1024, 5120}, {48, 5120},  {2560, 5120},
+                                           {4096, 5120}, {5120, 6144}, {8192, 4096}, {12288, 5120}};
+    for (const auto& sh : selector_shapes)
+        selector_invariance_case(arena, stream, sh[0], sh[1]);
 
     unsupported_case(arena, stream);
 

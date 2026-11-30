@@ -42,6 +42,7 @@ struct Bf16GemmConfig {
     uint8_t exact_rows = 0u;
     uint8_t out_tiles = 0u;
     uint8_t k_waves = 0u;
+    uint8_t k_parts = 0u;
 };
 
 inline constexpr uint32_t kBf16GemmSmallMMinRows = kBf16GemmExactRowsKernelMax + 1u;
@@ -69,7 +70,8 @@ constexpr Bf16GemmConfig bf16_smallm_config(uint32_t rows, uint32_t out_features
     return Bf16GemmConfig{
         Bf16GemmConfigId::WmmaSmallM, 0u,
         static_cast<uint8_t>(wide && four_row_tiles ? 2u : 1u),
-        narrow && four_row_tiles ? kBf16GemmSmallMNarrowWaves : kBf16GemmSmallMWaves};
+        narrow && four_row_tiles ? kBf16GemmSmallMNarrowWaves : kBf16GemmSmallMWaves,
+        narrow ? kBf16GemmSmallMNarrowWaves : kBf16GemmSmallMWaves};
 }
 
 inline constexpr uint32_t kBlockScaledGemmRowTile = 16u;
