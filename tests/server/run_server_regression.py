@@ -90,6 +90,7 @@ GROUPS = OrderedDict([
         "test_server_reasoning.py",
         "test_server_reasoning_stream.py",
         "test_server_reasoning_tools.py",
+        "test_server_issue12_reasoning_tokens.py",
     ]),
     ("unsupported", [
         "test_server_unsupported.py",
@@ -97,6 +98,7 @@ GROUPS = OrderedDict([
         "test_server_stop_prefix.py",
         "test_compute_prefix_contract.py",
         "test_feature_contract.py",
+        "test_server_issue13_content_validation.py",
     ]),
     ("concurrency-cancel", [
         "test_compute_cancel.py",

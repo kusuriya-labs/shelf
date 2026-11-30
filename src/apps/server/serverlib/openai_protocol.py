@@ -411,6 +411,7 @@ def parse_chat_request(body: Any,
         if not isinstance(message, dict):
             raise OpenAIProtocolError(
                 "message must be an object", param=f"messages[{index}]")
+        content_to_text(message.get("content"))
 
     stream = body.get("stream", False)
     if not isinstance(stream, bool):
@@ -510,10 +511,14 @@ def content_to_text(content: Any) -> str:
     if isinstance(content, list):
         parts = []
         for item in content:
-            if isinstance(item, dict) and item.get("type") == "text" and "text" in item:
-                parts.append(str(item["text"]))
-            elif isinstance(item, dict) and "text" in item:
-                parts.append(str(item["text"]))
+            if isinstance(item, dict) and "text" in item:
+                text = item["text"]
+                if not isinstance(text, str):
+                    raise OpenAIProtocolError(
+                        "message content part text must be a string",
+                        param="messages",
+                    )
+                parts.append(text)
             else:
                 raise OpenAIProtocolError(
                     "only text message content is supported",
