@@ -1060,6 +1060,21 @@ int main() {
     c.mask_blocks = 0;
     c.visible_override = 127;
     run_case(c, "fp8 prefill short fallback bit exact");
+    c.num_pages = 513;
+    c.block_table_stride = c.num_pages;
+    c.rows = 64;
+    c.visible_override = 4096;
+    run_case(c, "fp8 two-head prefill full tile threshold bit exact");
+    c.rows = 128;
+    c.q_heads = 4;
+    c.kv_heads = 2;
+    c.visible_override = 4100;
+    run_case(c, "fp8 two-head prefill group2 bit exact");
+    c.rows = 96;
+    c.q_heads = 16;
+    c.kv_heads = 1;
+    c.visible_override = 8192;
+    run_case(c, "fp8 two-head prefill group16 partial tile full page bit exact");
 
     std::printf("\nResults: %d passed, %d failed, %d skipped\n", passed, failed, skipped_cases);
     if (failed == 0 && passed == 0)
