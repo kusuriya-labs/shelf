@@ -11,61 +11,94 @@ namespace shelf::kernel {
 namespace {
 using namespace exl3_detail::mul24;
 
-// One block per row: the row peak / squared sum decide whether a single row scale is good
-// enough, flagged rows get a compact slot with an atomic append, the rest are re-rounded in
-// place to the peak. This replaces the former rowstat + rowslot + rowfinish launch chain.
-__global__ void __launch_bounds__(256) exl3_mul24_rowprepare_kernel(
-    int8_t* __restrict__ codes,
+__global__ void __launch_bounds__(256) exl3_mul24_rowstat_warp_kernel(
     const float* __restrict__ scales,
     float* __restrict__ rowscale,
     int32_t* __restrict__ slots,
-    uint32_t* __restrict__ count,
-    int8_t* __restrict__ codes_f,
-    float* __restrict__ scales_f,
-    const uint32_t code_row_stride,
+    const uint32_t rows,
     const uint32_t scale_row_stride_floats,
     const uint32_t groups,
-    const uint32_t k,
-    const uint32_t cap,
     const float share) {
-    __shared__ float red[2][8];
-    __shared__ float s_peak;
-    __shared__ int32_t s_slot;
-    const uint32_t m = blockIdx.x;
-    const uint32_t t = threadIdx.x;
-    float peak = 0.0f, sq = 0.0f;
-    for (uint32_t g = t; g < groups; g += 256u) {
-        const float sg = scales[static_cast<size_t>(m) * scale_row_stride_floats + g];
+    const uint32_t m = blockIdx.x * 8u + (threadIdx.x >> 5u);
+    if (m >= rows) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const float* srow = scales + static_cast<size_t>(m) * scale_row_stride_floats;
+    float peak = 0.0f;
+    float sq = 0.0f;
+    for (uint32_t g = lane; g < groups; g += 32u) {
+        const float sg = srow[g];
         peak = fmaxf(peak, sg);
         sq += sg * sg;
     }
 #pragma unroll
     for (uint32_t off = 16u; off > 0u; off >>= 1u) {
-        peak = fmaxf(peak, __shfl_xor(peak, off));
-        sq += __shfl_xor(sq, off);
+        peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+        sq += __shfl_xor(sq, off, 32);
     }
-    if ((t & 31u) == 0u) { red[0][t >> 5u] = peak; red[1][t >> 5u] = sq; }
-    __syncthreads();
-    if (t == 0u) {
-        float pk = red[0][0], sm = red[1][0];
-        for (uint32_t i = 1u; i < 8u; ++i) { pk = fmaxf(pk, red[0][i]); sm += red[1][i]; }
-        rowscale[m] = pk;
-        s_peak = pk;
-        int32_t slot = -1;
-        if (pk > 0.0f && pk * pk > share * sm) {
-            const uint32_t at = atomicAdd(count, 1u);
-            if (at < cap) {
-                slot = static_cast<int32_t>(at);
-            } else {
-                atomicSub(count, 1u);
-            }
+    if (lane == 0u) {
+        rowscale[m] = peak;
+        slots[m] = (peak > 0.0f && peak * peak > share * sq) ? 1 : -1;
+    }
+}
+
+__global__ void __launch_bounds__(1024) exl3_mul24_rowslot_fast_kernel(
+    int32_t* __restrict__ slots,
+    uint32_t* __restrict__ count,
+    const uint32_t rows,
+    const uint32_t cap) {
+    __shared__ uint32_t s_wave[2][32];
+    __shared__ uint32_t s_total[2];
+    const uint32_t t = threadIdx.x;
+    const uint32_t w = t >> 5u;
+    const uint32_t lane = t & 31u;
+    uint32_t running = 0u;
+    uint32_t iter = 0u;
+    for (uint32_t base = 0u; base < rows; base += 1024u, ++iter) {
+        const uint32_t buf = iter & 1u;
+        const uint32_t m = base + t;
+        const bool valid = m < rows;
+        const uint32_t f = (valid && slots[m] >= 0) ? 1u : 0u;
+        uint32_t wp = f;
+#pragma unroll
+        for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+            const uint32_t up = __shfl_up(wp, off, 32);
+            if (lane >= off) wp += up;
         }
-        slots[m] = slot;
-        s_slot = slot;
+        if (lane == 31u) s_wave[buf][w] = wp;
+        __syncthreads();
+        if (w == 0u) {
+            const uint32_t wsum = s_wave[buf][lane];
+            uint32_t ws = wsum;
+#pragma unroll
+            for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                const uint32_t up = __shfl_up(ws, off, 32);
+                if (lane >= off) ws += up;
+            }
+            s_wave[buf][lane] = ws - wsum;
+            if (lane == 31u) s_total[buf] = ws;
+        }
+        __syncthreads();
+        const uint32_t idx = running + s_wave[buf][w] + (wp - f);
+        if (valid) slots[m] = (f != 0u && idx < cap) ? static_cast<int32_t>(idx) : -1;
+        running += s_total[buf];
     }
-    __syncthreads();
-    const int32_t slot = s_slot;
-    const float pk = s_peak;
+    if (t == 0u) *count = (running < cap) ? running : cap;
+}
+
+__global__ void __launch_bounds__(256) exl3_mul24_rowfinish_f4_kernel(
+    int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    const float* __restrict__ rowscale,
+    const int32_t* __restrict__ slots,
+    int8_t* __restrict__ codes_f,
+    float* __restrict__ scales_f,
+    const uint32_t code_row_stride,
+    const uint32_t scale_row_stride_floats,
+    const uint32_t groups,
+    const uint32_t k) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    const int32_t slot = slots[m];
     int8_t* row = codes + static_cast<size_t>(m) * code_row_stride;
     const float* srow = scales + static_cast<size_t>(m) * scale_row_stride_floats;
     const uint32_t vecs = k / 16u;
@@ -78,6 +111,7 @@ __global__ void __launch_bounds__(256) exl3_mul24_rowprepare_kernel(
         for (uint32_t g = t; g < groups; g += 256u) sdst[g] = srow[g];
         return;
     }
+    const float pk = rowscale[m];
     if (pk <= 0.0f) return;
     uint4* row4 = reinterpret_cast<uint4*>(row);
     for (uint32_t i = t; i < vecs; i += 256u) {
@@ -113,9 +147,18 @@ hipError_t launch_exl3_mul24_rowscale_fused(
     if (k == 0u || (k % kBlock) != 0u || (scale_row_stride_bytes % 4u) != 0u ||
         (code_row_stride_bytes % 16u) != 0u)
         return hipErrorInvalidValue;
-    exl3_mul24_rowprepare_kernel<<<rows, 256, 0, stream>>>(
-        codes, scales, rowscale, slots, count, codes_f, scales_f, code_row_stride_bytes,
-        scale_row_stride_bytes / 4u, k / kBlock, k, cap, share);
+    const uint32_t groups = k / kBlock;
+    const uint32_t scale_row_stride_floats = scale_row_stride_bytes / 4u;
+    exl3_mul24_rowstat_warp_kernel<<<(rows + 7u) / 8u, 256, 0, stream>>>(
+        scales, rowscale, slots, rows, scale_row_stride_floats, groups, share);
+    const hipError_t stat_err = hipGetLastError();
+    if (stat_err != hipSuccess) return stat_err;
+    exl3_mul24_rowslot_fast_kernel<<<1, 1024, 0, stream>>>(slots, count, rows, cap);
+    const hipError_t slot_err = hipGetLastError();
+    if (slot_err != hipSuccess) return slot_err;
+    exl3_mul24_rowfinish_f4_kernel<<<rows, 256, 0, stream>>>(
+        codes, scales, rowscale, slots, codes_f, scales_f, code_row_stride_bytes,
+        scale_row_stride_floats, groups, k);
     return hipGetLastError();
 }
 
