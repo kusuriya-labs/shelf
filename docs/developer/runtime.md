@@ -171,12 +171,15 @@ MEMORY_PLAN tp rank N executor footprint: xx.xx GiB (reserve xx.xx GiB)
 ```
 
 内訳の支配項は program workspace（選択した row bucket の `program.workspace.total_bytes`
-+ scratch + attention partials）である。program workspace は `build_program_set` の
-結果から決まり、それは `create_model_executor` の内部で構築されるため plan 時点では
-正確な値が分からない。この不確実分を埋めるのが `--working-set-reserve-gib` であり、
-KV auto-fit の計算式には織り込めない。
++ scratch + attention partials）である。単一 GPU（`ComputeSession::initialize`）・
+TP（`TpRankRuntime::initialize`）・PP（`PipelineStageRuntime::initialize`）の各経路では、
+`plan_executor`（host 上の graph lowering + `build_program_set` +
+`build_tp_execution_schedule` + upper-bound `arena_bytes` 計算）を KV pool 確保前に
+実行して実測値 `plan.arena_bytes` を得るため、auto 時の実行時見積もりにヒューリスティック
+係数は入らない（KV pool 確保後に `create_executor_from_plan` で GPU / arena を割る）。
 
-`--working-set-reserve-gib 0`（既定）は auto であり、`executor_footprint.h` の式で決める。
+`--working-set-reserve-gib 0`（既定）かつ `plan_executor` を使わない fallback / テスト用には、
+`executor_footprint.h` の式を残している。
 
 ```text
 reserve = align(values_per_row × Npad × hidden × 2)

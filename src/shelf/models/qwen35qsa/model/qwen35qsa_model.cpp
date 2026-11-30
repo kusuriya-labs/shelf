@@ -81,12 +81,9 @@ Result<Qwen35QsaModel> Qwen35QsaModel::adopt(Qwen35QsaModelWeights&& weights,
     return Qwen35QsaModel(std::move(weights), std::move(text_config));
 }
 
-Result<shelf::qwen35::Executor> create_qwen35qsa_model_executor(
+Result<shelf::qwen35::ExecutorPlan> plan_qwen35qsa_model_executor(
     const Qwen35QsaModel& model,
-    shelf::qwen35::SequenceSlotPool& sequence_pool,
-    shelf::qwen35::GdnStatePool& gdn_state_pool,
-    shelf::qwen35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
+    std::uint32_t max_sequences,
     const shelf::qwen35::ExecutorConfig& config) {
     Qwen35QsaLowerOptions lower_options;
     lower_options.backbone.rope_profile = config.rope_profile;
@@ -108,8 +105,6 @@ Result<shelf::qwen35::Executor> create_qwen35qsa_model_executor(
     input.model.embed_tokens = &model.weights().backbone.embed_tokens;
     input.lowered = lowered.release();
 
-    // The pool is only needed when selection can prune, which the lowering decides from
-    // the same context length.
     const bool qsa_active = config.max_context_tokens > model.text_config().indexer.budget;
     if (qsa_active) {
         const auto layout =
@@ -121,8 +116,21 @@ Result<shelf::qwen35::Executor> create_qwen35qsa_model_executor(
         input.qsa_max_blocks = layout.max_blocks;
     }
 
-    return shelf::qwen35::create_executor(std::move(input), sequence_pool, gdn_state_pool,
-                                          kv_pool, arena, config);
+    return shelf::qwen35::plan_executor(std::move(input), max_sequences, config);
+}
+
+Result<shelf::qwen35::Executor> create_qwen35qsa_model_executor(
+    const Qwen35QsaModel& model,
+    shelf::qwen35::SequenceSlotPool& sequence_pool,
+    shelf::qwen35::GdnStatePool& gdn_state_pool,
+    shelf::qwen35::PagedKVPool& kv_pool,
+    gpu::GpuArena& arena,
+    const shelf::qwen35::ExecutorConfig& config) {
+    auto plan_res = plan_qwen35qsa_model_executor(
+        model, sequence_pool.max_sequences(), config);
+    if (!plan_res.ok()) return plan_res.status();
+    return shelf::qwen35::create_executor_from_plan(
+        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
 }
 
 std::size_t qwen35qsa_executor_reserve_bytes(

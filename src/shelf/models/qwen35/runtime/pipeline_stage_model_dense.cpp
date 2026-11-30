@@ -59,6 +59,11 @@ public:
         return ::shelf::qwen35::uses_exl3_linear(model_.weights());
     }
 
+    Result<ExecutorPlan> plan_executor(std::uint32_t max_sequences,
+                                       const ExecutorConfig& config) const override {
+        return plan_model_executor(model_, max_sequences, config);
+    }
+
     Result<Executor> create_executor(SequenceSlotPool& sequence_pool,
                                      GdnStatePool& gdn_state_pool, PagedKVPool& kv_pool,
                                      gpu::GpuArena& arena,

@@ -75,7 +75,8 @@ struct AllocResult {
 
 static AllocResult create_and_measure(const DFlash2Config& config, QuantSpecId spec,
                                       uint32_t local_vocab = 0, uint32_t vocab_offset = 0,
-                                      bool quiet = false, uint32_t head_rows = 0) {
+                                      bool quiet = false, uint32_t head_rows = 0,
+                                      bool quantized_drafter = true) {
     AllocResult result;
     auto arena_result = shelf::gpu::GpuArena::create(0, 64u * 1024u * 1024u);
     if (!arena_result.ok()) return result;
@@ -84,7 +85,9 @@ static AllocResult create_and_measure(const DFlash2Config& config, QuantSpecId s
     DFlash2Weights weights;
     weights.present = true;
     weights.layers.resize(config.num_hidden_layers);
-    weights.fc.encoding = shelf::weights::MatrixEncoding::Exl3;
+    weights.fc.encoding = quantized_drafter
+        ? shelf::weights::MatrixEncoding::Exl3
+        : shelf::weights::MatrixEncoding::Bf16;
     const uint32_t head_row_count = head_rows != 0u
         ? head_rows
         : (local_vocab != 0u ? local_vocab : static_cast<uint32_t>(config.vocab_size));
@@ -189,6 +192,18 @@ int main() {
           "mul24 footprint over-allocation is below one logits buffer");
     check(fp_bf16 - bf16.actual_bytes < logits_align256,
           "bf16 footprint over-allocation is below one logits buffer");
+
+    const AllocResult bf16_draft = create_and_measure(
+        config, QuantSpecId::BF16_V1, 0u, 0u, false, 0u, false);
+    check(bf16_draft.ok, "bf16 drafter executor created");
+    const std::size_t fp_bf16_draft =
+        dflash2_draft_scratch_bytes(config, rows, config.hidden_size, 0u, false, false);
+    check(fp_bf16_draft >= bf16_draft.actual_bytes,
+          "bf16 drafter footprint covers the allocation");
+    check(fp_bf16_draft < fp_bf16,
+          "bf16 drafter footprint drops the quantized linear workspace");
+    check(fp_bf16_draft - bf16_draft.actual_bytes < logits_align256,
+          "bf16 drafter footprint over-allocation is below one logits buffer");
 
     if (g_fail != 0) {
         std::printf("dflash2 executor alloc: failed=%d\n", g_fail);

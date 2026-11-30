@@ -139,23 +139,17 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     exec_config.stage = config.stage;
     exec_config.max_context_tokens = config.max_seq_len + 1u;
     exec_config.pipeline_hidden_width = config.pipeline_hidden_width;
+    auto exec_plan_res = stage->model_->plan_executor(config.max_scheduled_requests, exec_config);
+    if (!exec_plan_res.ok()) return exec_plan_res.status();
+    ExecutorPlan exec_plan = exec_plan_res.release();
     if (reserved == 0u) {
-        reserved = executor_reserve_bytes(
-            tc, stage->model_->token_row_ffn_size(), exec_config, 1u,
-            stage->model_->uses_exl3_linear());
-        reserved += stage->model_->ffn_workspace_reserve_bytes(config.max_batch_rows);
-        // The KV pool is sized from what the arena leaves after this reserve, so an estimate
-        // that is short of the executor's real footprint turns into a failed allocation. The
-        // auto path keeps slack back; an explicit --working-set-reserve is taken as given.
-        const std::size_t slack = std::max<std::size_t>(64ull << 20ull, arena_free_now / 100ull);
-        reserved += slack;
+        reserved = exec_plan.arena_bytes;
         std::fprintf(stderr,
                      "MEMORY_PLAN auto pipeline stage %u..%u: working set reserve %s "
-                     "(row bucket %u, incl. %s slack)\n",
+                     "(row bucket %u)\n",
                      config.stage.layers.layer_lo, config.stage.layers.layer_hi,
                      gpu::format_gib(reserved).c_str(),
-                     static_cast<unsigned>(config.max_batch_rows),
-                     gpu::format_gib(slack).c_str());
+                     static_cast<unsigned>(config.max_batch_rows));
     }
     if (arena_free_now <= reserved) {
         return Status::insufficient_memory(
@@ -203,9 +197,9 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     stage->kv_pool_.emplace(kv_result.release());
 
     const std::size_t executor_before = stage->arena_->used();
-    auto exec_result = stage->model_->create_executor(
-        stage->seq_pool_.value(), stage->gdn_pool_.value(), stage->kv_pool_.value(),
-        *stage->arena_, exec_config);
+    auto exec_result = create_executor_from_plan(
+        std::move(exec_plan), stage->seq_pool_.value(), stage->gdn_pool_.value(),
+        stage->kv_pool_.value(), *stage->arena_);
     std::fprintf(stderr,
                  "MEMORY_PLAN pipeline stage %u..%u device=%d executor footprint: %s\n",
                  config.stage.layers.layer_lo, config.stage.layers.layer_hi,

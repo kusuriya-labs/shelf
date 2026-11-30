@@ -141,6 +141,17 @@ public:
     std::size_t prefix_capture_state_bytes(std::size_t capture_slots,
                                            std::size_t max_context_tokens) const;
 
+    Result<shelf::qwen35::ExecutorPlan> plan_executor(
+        std::uint32_t max_sequences,
+        const shelf::qwen35::ExecutorConfig& config) const;
+
+    Result<shelf::qwen35::Executor> create_executor_from_plan(
+        shelf::qwen35::ExecutorPlan&& plan,
+        shelf::qwen35::SequenceSlotPool& sequence_pool,
+        shelf::qwen35::GdnStatePool& gdn_state_pool,
+        shelf::qwen35::PagedKVPool& kv_pool,
+        gpu::GpuArena& arena) const;
+
     Result<shelf::qwen35::Executor> create_executor(
         shelf::qwen35::SequenceSlotPool& sequence_pool,
         shelf::qwen35::GdnStatePool& gdn_state_pool,

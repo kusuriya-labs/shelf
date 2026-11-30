@@ -335,11 +335,8 @@ std::size_t LoadedModel::prefix_capture_state_bytes(std::size_t capture_slots,
         qsa_->text_config(), static_cast<std::uint32_t>(max_context_tokens), capture_slots);
 }
 
-Result<shelf::qwen35::Executor> LoadedModel::create_executor(
-    shelf::qwen35::SequenceSlotPool& sequence_pool,
-    shelf::qwen35::GdnStatePool& gdn_state_pool,
-    shelf::qwen35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
+Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
+    std::uint32_t max_sequences,
     const shelf::qwen35::ExecutorConfig& config) const {
 
     if (hunyuan_ != nullptr) {
@@ -360,8 +357,7 @@ Result<shelf::qwen35::Executor> LoadedModel::create_executor(
         shelf::qwen35::ExecutorConfig resolved = config;
         resolved.exl3_linear_shape = exl3_linear_shape();
         resolved.rope_profiles = {profile.value()};
-        return shelf::qwen35::create_executor(
-            std::move(input), sequence_pool, gdn_state_pool, kv_pool, arena, resolved);
+        return shelf::qwen35::plan_executor(std::move(input), max_sequences, resolved);
     }
     if (plamo_ != nullptr) {
         if (config.tp != nullptr || config.stage.enabled || config.target_hidden_tap_count != 0 ||
@@ -389,45 +385,70 @@ Result<shelf::qwen35::Executor> LoadedModel::create_executor(
         full.beta_fast = c.full_rope.beta_fast; full.beta_slow = c.full_rope.beta_slow;
         full.truncate = c.full_rope.truncate; full.float32_frequencies = true;
         resolved.rope_profiles = {local, full};
-        return shelf::qwen35::create_executor(std::move(input), sequence_pool, gdn_state_pool,
-                                               kv_pool, arena, resolved);
+        return shelf::qwen35::plan_executor(std::move(input), max_sequences, resolved);
     }
     if (qwen4exp_ != nullptr) {
-        auto created = shelf::models::create_qwen4exp_model_executor(
-            *qwen4exp_, sequence_pool, gdn_state_pool, kv_pool, arena, config);
-        if (created.ok() && moe_cache_ != nullptr) {
+        auto plan_res = plan_qwen4exp_model_executor(*qwen4exp_, max_sequences, config);
+        if (!plan_res.ok()) return plan_res.status();
+        shelf::qwen35::ExecutorPlan plan = plan_res.release();
+        if (moe_cache_ != nullptr) {
+            auto prev = std::move(plan.post_create);
             auto cache = moe_cache_;
-            created.value().after_batch = [cache](hipStream_t stream) {
-                return cache->step(stream);
+            plan.post_create = [prev = std::move(prev), cache](shelf::qwen35::Executor& ex) -> Status {
+                if (prev) {
+                    Status st = prev(ex);
+                    if (!st.ok()) return st;
+                }
+                ex.after_batch = [cache](hipStream_t stream) {
+                    return cache->step(stream);
+                };
+                return Status::make_ok();
             };
         }
-        return created;
+        return plan;
     }
     if (qsa_ != nullptr) {
         if (config.tp != nullptr && config.tp->tp_size > 1u) {
             return Status::unsupported(
                 "qwen35qsa: tensor parallel is not implemented", __FILE__, __LINE__);
         }
-        return shelf::qwen35qsa::create_qwen35qsa_model_executor(
-            *qsa_, sequence_pool, gdn_state_pool, kv_pool, arena, config);
+        return shelf::qwen35qsa::plan_qwen35qsa_model_executor(*qsa_, max_sequences, config);
     }
     shelf::qwen35::ExecutorConfig resolved = config;
     resolved.exl3_linear_shape = exl3_linear_shape();
     if (dense_ != nullptr) {
-        return shelf::qwen35::create_model_executor(*dense_, sequence_pool, gdn_state_pool,
-                                                    kv_pool, arena, resolved);
+        return shelf::qwen35::plan_model_executor(*dense_, max_sequences, resolved);
     }
 
-    // The MoE family's lowering options, including the rank's expert range, are built by one
-    // helper so a tensor parallel rank reaches the executor the same way.
     if (config.tp != nullptr && config.tp->tp_size > 1u && config.tp->global_num_experts == 0u) {
         return Status::unsupported(
             "a model with grouped experts needs a tensor parallel context that states its "
             "expert range: the expert planes are not part of the matrix partition contract",
             __FILE__, __LINE__);
     }
-    return create_moe_model_executor(
-        *moe_, sequence_pool, gdn_state_pool, kv_pool, arena, resolved);
+    return plan_moe_model_executor(*moe_, max_sequences, resolved);
+}
+
+Result<shelf::qwen35::Executor> LoadedModel::create_executor_from_plan(
+    shelf::qwen35::ExecutorPlan&& plan,
+    shelf::qwen35::SequenceSlotPool& sequence_pool,
+    shelf::qwen35::GdnStatePool& gdn_state_pool,
+    shelf::qwen35::PagedKVPool& kv_pool,
+    gpu::GpuArena& arena) const {
+    return shelf::qwen35::create_executor_from_plan(
+        std::move(plan), sequence_pool, gdn_state_pool, kv_pool, arena);
+}
+
+Result<shelf::qwen35::Executor> LoadedModel::create_executor(
+    shelf::qwen35::SequenceSlotPool& sequence_pool,
+    shelf::qwen35::GdnStatePool& gdn_state_pool,
+    shelf::qwen35::PagedKVPool& kv_pool,
+    gpu::GpuArena& arena,
+    const shelf::qwen35::ExecutorConfig& config) const {
+    auto plan_res = plan_executor(sequence_pool.max_sequences(), config);
+    if (!plan_res.ok()) return plan_res.status();
+    return create_executor_from_plan(
+        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
 }
 
 namespace {

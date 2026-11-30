@@ -160,46 +160,46 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
 
     const shelf::weights::Exl3LinearShape exl3_linear_shape =
         rank->model_->exl3_linear_shape();
+    std::uint32_t exec_tokens = config.max_batch_rows;
+    if (exec_tokens == 0) exec_tokens = config.max_seq_len;
+    const std::uint32_t row_bucket_max =
+        shelf::runtime::row_bucket_limit(shelf::runtime::RowBucket::R8192);
+    if (exec_tokens > row_bucket_max) exec_tokens = row_bucket_max;
+    if (exec_tokens == 0) exec_tokens = 1;
+
+    ExecutorConfig exec_config;
+    exec_config.max_batch_rows = exec_tokens;
+    exec_config.max_scheduled_requests = config.max_scheduled_requests;
+    exec_config.max_scheduled_output_rows = config.max_scheduled_output_rows;
+    exec_config.target_hidden_taps = config.target_hidden_taps;
+    exec_config.target_hidden_tap_count = config.target_hidden_tap_count;
+    exec_config.tp_combine_f32 = config.tp_combine_f32;
+    exec_config.emit_normed_token_hidden = config.emit_normed_token_hidden;
+    if (config.emit_normed_token_hidden) {
+        const std::uint32_t width = rank->model_->normed_token_hidden_width();
+        if (width != 0u) exec_config.normed_token_hidden_width = width;
+    }
+    exec_config.max_context_tokens = config.max_seq_len + 1u;
+    exec_config.pipeline_hidden_width = config.pipeline_hidden_width;
+    exec_config.rope_profile = config.rope_profile;
+    exec_config.stage = config.pipeline_stage;
+    exec_config.tp = &rank->context();
+    exec_config.exl3_linear_shape = exl3_linear_shape;
+
+    auto exec_plan_res = rank->model_->plan_executor(config.max_scheduled_requests, exec_config);
+    if (!exec_plan_res.ok()) return exec_plan_res.status();
+    ExecutorPlan exec_plan = exec_plan_res.release();
+
     const std::size_t arena_free_now =
         rank->arena_->capacity() - rank->arena_->used();
     std::size_t reserved = config.working_set_reserve_bytes;
     if (reserved == 0u) {
-        ExecutorConfig reserve_config;
-        reserve_config.max_batch_rows = config.max_batch_rows;
-        reserve_config.max_scheduled_requests = config.max_scheduled_requests;
-        reserve_config.max_scheduled_output_rows = config.max_scheduled_output_rows;
-        reserve_config.target_hidden_tap_count = config.target_hidden_tap_count;
-        reserve_config.exl3_linear_shape = exl3_linear_shape;
-        // The dense FFN term of the shared estimate stands in for the FFN activations that
-        // still sit at token rows: for a model with grouped experts those are its shared
-        // expert. The routed experts add their own group-row term.
-        reserved = executor_reserve_bytes(
-            tc, rank->model_->token_row_ffn_size(), reserve_config, config.tp_size,
-            rank->model_->uses_exl3_linear(),
-            rank->model_->uses_qsa_state());
-        reserved += rank->model_->ffn_workspace_reserve_bytes(config.max_batch_rows);
-        const std::size_t state_pools =
-            rank->model_->executor_state_reserve_bytes(config.max_scheduled_requests);
-        reserved += state_pools;
-        // The capacity formula is an estimate, and it is short of the executor's real footprint
-        // because the real workspace is the max program workspace, which the estimate only
-        // approximates. The gap grows with the row bucket (measured: 10 - 130 MiB on a 40 layer
-        // model, ~210 MiB on a 48 layer EXL3 model at a 2048 row bucket). The KV pool is sized
-        // from what is left, so an estimate that is too small turns into a failed allocation
-        // after the pool already took the arena. The auto path keeps slack back, scaled to the
-        // estimate so it tracks the row bucket; an explicit --working-set-reserve is taken as
-        // given. The scale is capped because the measured gap does not grow with the estimate
-        // past a few hundred MiB, and every MiB held back here is a MiB the KV pool cannot use.
-        const std::size_t slack = std::min<std::size_t>(
-            std::max<std::size_t>(64ull << 20ull, reserved / 8ull), 256ull << 20ull);
-        reserved += slack;
+        reserved = exec_plan.arena_bytes;
         std::fprintf(stderr,
-                     "MEMORY_PLAN auto tp rank %u: working set reserve %s (row bucket %u, "
-                     "incl. %s slack)\n",
+                     "MEMORY_PLAN auto tp rank %u: working set reserve %s (row bucket %u)\n",
                      static_cast<unsigned>(config.tp_rank),
                      gpu::format_gib(reserved).c_str(),
-                     static_cast<unsigned>(config.max_batch_rows),
-                     gpu::format_gib(slack).c_str());
+                     static_cast<unsigned>(exec_tokens));
     }
     plan.workspace = reserved;
     if (config.prefix_cache) {
@@ -325,36 +325,10 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     if (!kv_result.ok()) return kv_result.status();
     rank->kv_pool_.emplace(kv_result.release());
 
-    std::uint32_t exec_tokens = config.max_batch_rows;
-    if (exec_tokens == 0) exec_tokens = config.max_seq_len;
-    const std::uint32_t row_bucket_max =
-        shelf::runtime::row_bucket_limit(shelf::runtime::RowBucket::R8192);
-    if (exec_tokens > row_bucket_max) exec_tokens = row_bucket_max;
-    if (exec_tokens == 0) exec_tokens = 1;
-
-    ExecutorConfig exec_config;
-    exec_config.max_batch_rows = exec_tokens;
-    exec_config.max_scheduled_requests = config.max_scheduled_requests;
-    exec_config.max_scheduled_output_rows = config.max_scheduled_output_rows;
-    exec_config.target_hidden_taps = config.target_hidden_taps;
-    exec_config.target_hidden_tap_count = config.target_hidden_tap_count;
-    exec_config.tp_combine_f32 = config.tp_combine_f32;
-    exec_config.emit_normed_token_hidden = config.emit_normed_token_hidden;
-    if (config.emit_normed_token_hidden) {
-        const std::uint32_t width = rank->model_->normed_token_hidden_width();
-        if (width != 0u) exec_config.normed_token_hidden_width = width;
-    }
-    exec_config.max_context_tokens = config.max_seq_len + 1u;
-    exec_config.pipeline_hidden_width = config.pipeline_hidden_width;
-    exec_config.rope_profile = config.rope_profile;
-    exec_config.stage = config.pipeline_stage;
-    exec_config.tp = &rank->context();
-    exec_config.exl3_linear_shape = exl3_linear_shape;
-
     const std::size_t executor_before = rank->arena_->used();
-    auto exec_result = rank->model_->create_executor(
-        rank->seq_pool_.value(), rank->gdn_pool_.value(), rank->kv_pool_.value(),
-        arena, exec_config);
+    auto exec_result = create_executor_from_plan(
+        std::move(exec_plan), rank->seq_pool_.value(), rank->gdn_pool_.value(),
+        rank->kv_pool_.value(), arena);
     std::fprintf(stderr,
                  "MEMORY_PLAN tp rank %u executor footprint: %s (reserve %s)\n",
                  static_cast<unsigned>(config.tp_rank),

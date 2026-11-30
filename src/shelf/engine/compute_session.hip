@@ -353,10 +353,45 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
             return runtime::prefix_cache_bytes(prefix_config, gdn_layout, qsa, ple);
         };
 
+    runtime::ExecutorConfig exec_config;
+    exec_config.max_batch_rows = state.exec_max_tokens_;
+    exec_config.max_scheduled_requests = max_concurrent;
+    exec_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
+    exec_config.target_hidden_taps = state.config_.target_hidden_taps;
+    exec_config.target_hidden_tap_count = state.config_.target_hidden_tap_count;
+    exec_config.tp_combine_f32 = state.config_.tp_combine_f32;
+    exec_config.max_context_tokens = state.config_.max_seq_len + 1u;
+    exec_config.backend = state.config_.decode_backend;
+    exec_config.emit_normed_token_hidden = state.config_.mtp;
+    if (exec_config.emit_normed_token_hidden) {
+        const std::uint32_t width = state.model_->mtp_token_hidden_width();
+        if (width != 0u) exec_config.normed_token_hidden_width = width;
+    }
+    if (state.config_.rope_profile.has_value()) {
+        exec_config.rope_profile = *state.config_.rope_profile;
+    }
+
+    auto exec_plan_res = state.model_->plan_executor(max_concurrent, exec_config);
+    if (!exec_plan_res.ok()) return exec_plan_res.status();
+    runtime::ExecutorPlan exec_plan = exec_plan_res.release();
+
     runtime::PrefixCacheBytes prefix_bytes{};
     std::size_t prefix_capture_bytes = 0u;
     if (state.config_.prefix_cache) {
-        prefix_bytes = prefix_bytes_for(nullptr, nullptr);
+        std::optional<shelf::state::QsaKeyStatePoolLayout> qsa_layout;
+        std::optional<shelf::state::PleConvStatePoolLayout> ple_layout;
+        if (exec_plan.uses_qsa_state) {
+            qsa_layout = shelf::state::QsaKeyStatePoolLayout::make(
+                exec_plan.qsa_layers, exec_plan.qsa_head_dim,
+                exec_plan.qsa_compress_ratio, exec_plan.qsa_max_blocks);
+        }
+        if (exec_plan.uses_ple_conv_state) {
+            ple_layout = shelf::state::PleConvStatePoolLayout::make(
+                exec_plan.ple_conv_layers, exec_plan.ple_conv_channels);
+        }
+        prefix_bytes = prefix_bytes_for(
+            qsa_layout.has_value() ? &*qsa_layout : nullptr,
+            ple_layout.has_value() ? &*ple_layout : nullptr);
         prefix_capture_bytes = state.model_->prefix_capture_state_bytes(
             prefix_config.capture_slots, max_seq + 1u);
     }
@@ -371,7 +406,15 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     const std::size_t kv_required_bytes = required_pages * kv_page_bytes;
 
     const bool explicit_workspace = state.config_.working_set_reserve_bytes != 0u;
-    apply_auto_working_set_reserve();
+    if (!explicit_workspace) {
+        state.config_.working_set_reserve_bytes = exec_plan.arena_bytes;
+        fprintf(stderr, "MEMORY_PLAN auto: working set reserve %s (row bucket %u)\n",
+                gpu::format_gib(state.config_.working_set_reserve_bytes).c_str(),
+                static_cast<unsigned>(state.exec_max_tokens_));
+        fflush(stderr);
+    } else if (exec_plan.arena_bytes > state.config_.working_set_reserve_bytes) {
+        state.config_.working_set_reserve_bytes = exec_plan.arena_bytes;
+    }
     const std::size_t drafter_total_bytes = drafter_reserve_bytes(*state.gdn_pool_);
     std::size_t drafter_runtime_bytes = drafter_total_bytes > state.config_.draft_bytes
         ? drafter_total_bytes - state.config_.draft_bytes
@@ -383,14 +426,16 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         const std::size_t available_for_runtime =
             arena_free_now > fixed_bytes ? arena_free_now - fixed_bytes : 0u;
         if (state.config_.working_set_reserve_bytes > available_for_runtime) {
-            if (available_for_runtime < kAutoWorkspaceMinimumBytes) {
+            const std::size_t min_workspace =
+                std::max<std::size_t>(kAutoWorkspaceMinimumBytes, exec_plan.arena_bytes);
+            if (available_for_runtime < min_workspace) {
                 fprintf(stderr,
                         "MEMORY_PLAN auto: %s free after weights, but KV %s + drafter %s + "
                         "minimum workspace %s already exceed it\n",
                         gpu::format_gib(arena_free_now).c_str(),
                         gpu::format_gib(kv_required_bytes).c_str(),
                         gpu::format_gib(drafter_total_bytes).c_str(),
-                        gpu::format_gib(kAutoWorkspaceMinimumBytes).c_str());
+                        gpu::format_gib(min_workspace).c_str());
                 fflush(stderr);
                 return Status::insufficient_memory(
                     "free VRAM after weights cannot hold the required KV and workspace "
@@ -433,59 +478,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         return Status::make_ok();
     };
 
-    runtime::ExecutorConfig exec_config;
-    exec_config.max_batch_rows = state.exec_max_tokens_;
-    exec_config.max_scheduled_requests = max_concurrent;
-    exec_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
-    exec_config.target_hidden_taps = state.config_.target_hidden_taps;
-    exec_config.target_hidden_tap_count = state.config_.target_hidden_tap_count;
-    exec_config.tp_combine_f32 = state.config_.tp_combine_f32;
-    exec_config.max_context_tokens = state.config_.max_seq_len + 1u;
-    exec_config.backend = state.config_.decode_backend;
-    exec_config.emit_normed_token_hidden = state.config_.mtp;
-    if (exec_config.emit_normed_token_hidden) {
-        const std::uint32_t width = state.model_->mtp_token_hidden_width();
-        if (width != 0u) exec_config.normed_token_hidden_width = width;
-    }
-    if (state.config_.rope_profile.has_value()) {
-        exec_config.rope_profile = *state.config_.rope_profile;
-    }
-
-    auto create_executor_now = [&]() -> Status {
-        auto result = state.model_->create_executor(
-            *state.slot_pool_, *state.gdn_pool_, *state.kv_pool_, *state.arena_, exec_config);
-        if (!result.ok()) return result.status();
-        state.executor_ = result.release();
-        return Status::make_ok();
-    };
-
-    Status probe_status = create_kv_pool(1u);
-    if (!probe_status.ok()) return probe_status;
-    const std::size_t executor_before = state.arena_->used();
-    probe_status = create_executor_now();
-    if (!probe_status.ok()) return probe_status;
-    const std::size_t executor_bytes = state.arena_->used() - executor_before;
-    if (executor_bytes > state.config_.working_set_reserve_bytes) {
-        state.config_.working_set_reserve_bytes = executor_bytes;
-    }
-    fprintf(stderr,
-            "MEMORY_PLAN executor footprint: %s (reserve %s)\n",
-            gpu::format_gib(executor_bytes).c_str(),
-            gpu::format_gib(state.config_.working_set_reserve_bytes).c_str());
-    fflush(stderr);
-
-    if (state.config_.prefix_cache) {
-        prefix_bytes = prefix_bytes_for(
-            state.executor_.qsa_state_pool != nullptr ? &state.executor_.qsa_state_pool->layout() : nullptr,
-            state.executor_.ple_conv_state_pool != nullptr
-                ? &state.executor_.ple_conv_state_pool->layout()
-                : nullptr);
-    }
-
     const std::size_t arena_free = state.arena_->capacity() - state.arena_->used();
-    const std::size_t workspace_remaining = explicit_workspace
-        ? state.config_.working_set_reserve_bytes - executor_bytes : 0u;
-    const std::size_t base_reserve = workspace_remaining + prefix_bytes.total() +
+    const std::size_t executor_reserve =
+        std::max(exec_plan.arena_bytes, state.config_.working_set_reserve_bytes);
+    const std::size_t base_reserve = executor_reserve + prefix_bytes.total() +
         prefix_capture_bytes + drafter_total_bytes;
     const char* coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
     if (state.config_.draft_config_ready && state.config_.tp == 1 &&
@@ -536,8 +532,23 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
 
     Status kv_status = create_kv_pool(kv_pool_pages);
     if (!kv_status.ok()) return kv_status;
-    state.executor_.bind_kv_pool(*state.kv_pool_);
     const std::size_t used_after_kv = state.arena_->used();
+
+    const std::size_t executor_before = state.arena_->used();
+    auto exec_result = state.model_->create_executor_from_plan(
+        std::move(exec_plan), *state.slot_pool_, *state.gdn_pool_, *state.kv_pool_,
+        *state.arena_);
+    if (!exec_result.ok()) return exec_result.status();
+    state.executor_ = exec_result.release();
+    const std::size_t executor_bytes = state.arena_->used() - executor_before;
+    if (executor_bytes > state.config_.working_set_reserve_bytes) {
+        state.config_.working_set_reserve_bytes = executor_bytes;
+    }
+    fprintf(stderr,
+            "MEMORY_PLAN executor footprint: %s (reserve %s)\n",
+            gpu::format_gib(executor_bytes).c_str(),
+            gpu::format_gib(state.config_.working_set_reserve_bytes).c_str());
+    fflush(stderr);
 
     runtime::ContinuousBatcherConfig batcher_config;
     batcher_config.max_num_batched_tokens = state.exec_max_tokens_;
@@ -644,10 +655,13 @@ std::size_t ComputeSession::drafter_reserve_bytes(
         exl3_mul24_head = state.model_->lm_head().quant_spec ==
             quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
     }
+    const bool quantized_drafter =
+        !state.config_.dflash2_model_dir.empty() &&
+        shelf::weights::is_quantized_model_dir(state.config_.dflash2_model_dir);
     return runtime::dflash2_footprint(
         state.config_.draft_config, spec_config, pool, state.config_.draft_bytes, lm_head_k,
         state.config_.dflash2_sessions(), state.config_.dflash2_prefill_rows,
-        exl3_mul24_head).total();
+        exl3_mul24_head, quantized_drafter).total();
 }
 
 std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {
@@ -659,21 +673,6 @@ std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {
     if (verify_rows == 0u) return slots;
     if (rows / verify_rows < slots) slots = rows / verify_rows;
     return slots == 0u ? 1u : slots;
-}
-
-void ComputeSession::apply_auto_working_set_reserve() {
-    Impl& state = *impl_;
-    if (state.config_.working_set_reserve_bytes != 0u) {
-        return;
-    }
-    state.config_.working_set_reserve_bytes = state.model_->executor_reserve_bytes(
-        state.exec_max_tokens_, state.config_.max_concurrent_requests,
-        state.config_.max_scheduled_output_rows, state.config_.target_hidden_tap_count,
-        state.config_.tp, static_cast<std::size_t>(state.config_.max_seq_len) + 1u);
-    fprintf(stderr, "MEMORY_PLAN auto: working set reserve %s (row bucket %u)\n",
-            gpu::format_gib(state.config_.working_set_reserve_bytes).c_str(),
-            static_cast<unsigned>(state.exec_max_tokens_));
-    fflush(stderr);
 }
 
 Status ComputeSession::initialize_pipeline_parallel() {
@@ -840,7 +839,11 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.prefix_save_interval = state.config_.prefix_cache_save_interval;
     if (state.config_.draft_config_ready) {
         tp_config.drafter_config = &state.config_.draft_config;
-        tp_config.drafter_footprint = [](const shelf::runtime::DFlash2Config& cfg,
+        const bool quantized_drafter =
+            !state.config_.dflash2_model_dir.empty() &&
+            shelf::weights::is_quantized_model_dir(state.config_.dflash2_model_dir);
+        tp_config.drafter_footprint = [quantized_drafter](
+                                         const shelf::runtime::DFlash2Config& cfg,
                                          const shelf::runtime::DFlash2SpecDecoderConfig& spec,
                                          shelf::state::GdnStatePool& pool,
                                          std::size_t weights, std::size_t lm_head_k,
@@ -848,7 +851,7 @@ Status ComputeSession::initialize_tensor_parallel() {
                                          bool exl3_mul24_head) {
             return runtime::dflash2_footprint(
                 cfg, spec, pool, weights, lm_head_k, sessions, prefill_rows,
-                exl3_mul24_head);
+                exl3_mul24_head, quantized_drafter);
         };
         tp_config.drafter_weights_bytes = state.config_.draft_bytes;
         tp_config.drafter_drafts =

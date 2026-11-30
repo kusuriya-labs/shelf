@@ -84,9 +84,14 @@ graph に Sigmoid が現れないこと）を固定する。
 
 ---
 
-## 2. 初期化経路（`create_model_executor`）
+## 2. 初期化経路（`plan_model_executor` / `create_executor_from_plan` / `create_model_executor`）
 
-`Result<Executor> create_model_executor(const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&, const ExecutorConfig&)`
+- `Result<ExecutorPlan> plan_model_executor(const Qwen35Model&, const ExecutorConfig&)`
+  （host 上の graph lowering と `build_program_set` のみを行い、`arena_bytes` を確定する）
+- `Result<Executor> create_executor_from_plan(const ExecutorPlan&, const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&)`
+  （KV pool 確定後に GPU / arena を確保する）
+- `Result<Executor> create_model_executor(const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&, const ExecutorConfig&)`
+  （上記 2 段の合成ラッパー）
 
 ### 2.1 検証
 

@@ -2152,12 +2152,14 @@ bool program_set_needs_exl3_workspace(const ::shelf::runtime::ProgramSet& progra
     return false;
 }
 
-Result<Executor> create_executor(
+static void add_arena_alloc(std::size_t& total, std::size_t bytes, std::size_t alignment) noexcept {
+    if (bytes == 0u) return;
+    total += (alignment - 1u) + bytes;
+}
+
+Result<ExecutorPlan> plan_executor(
     ExecutorModelInput&& input,
-    SequenceSlotPool& sequence_pool,
-    GdnStatePool& gdn_state_pool,
-    PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
+    uint32_t max_sequences,
     const ExecutorConfig& config) {
 
     if (config.max_batch_rows == 0 || config.max_scheduled_requests == 0) {
@@ -2165,7 +2167,332 @@ Result<Executor> create_executor(
             "max_batch_rows and max_scheduled_requests must be > 0",
             __FILE__, __LINE__);
     }
+    if (input.model.config == nullptr) {
+        return Status::invalid_argument("model config must be non-null", __FILE__, __LINE__);
+    }
+    if (config.target_hidden_tap_count > kMaxTargetHiddenTaps) {
+        return Status::invalid_argument(
+            "target hidden tap count exceeds capacity", __FILE__, __LINE__);
+    }
+    if (input.lowered.graph.external_inputs.size() > 2u && config.external_mask_bytes == 0u) {
+        return Status::invalid_argument(
+            "third external input needs external_mask_bytes", __FILE__, __LINE__);
+    }
 
+    const shelf::qwen_hybrid::QwenHybridConfig& tc = *input.model.config;
+    const uint32_t rope_dim = static_cast<uint32_t>(
+        static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
+    if (rope_dim < 2u || rope_dim > 256u || (rope_dim & 1u) != 0u) {
+        return Status::invalid_argument("unsupported RoPE dimension", __FILE__, __LINE__);
+    }
+    const uint32_t rope_half = rope_dim / 2u;
+    const uint32_t rope_table_count = config.rope_profiles.empty()
+        ? 1u : static_cast<uint32_t>(config.rope_profiles.size());
+    for (uint32_t i = 0; i < rope_table_count; ++i) {
+        const auto& profile = config.rope_profiles.empty()
+            ? config.rope_profile : config.rope_profiles[i];
+        if (profile.rotary_dim != 0u && profile.rotary_dim != rope_dim) {
+            return Status::invalid_argument("RoPE table dimension mismatch", __FILE__, __LINE__);
+        }
+        if (profile.type == EffectiveRopeProfile::Type::NtkAlpha) {
+            if (!(profile.alpha > 0.0) || rope_dim <= 2u) {
+                return Status::invalid_argument("invalid NTK-alpha RoPE profile", __FILE__, __LINE__);
+            }
+        }
+        if (profile.float32_frequencies &&
+            profile.type == EffectiveRopeProfile::Type::Yarn && profile.truncate) {
+            return Status::invalid_argument("float32 YaRN requires non-truncated ramp", __FILE__, __LINE__);
+        }
+    }
+
+    const std::size_t H = tc.hidden_size;
+    const std::size_t H_pipeline =
+        config.pipeline_hidden_width != 0u ? config.pipeline_hidden_width : H;
+    const std::size_t V = tc.vocab_size;
+    std::size_t logits_width = V;
+    if (input.lowered.graph.external_outputs.size() >= 2u) {
+        const std::uint32_t eo_width =
+            input.lowered.graph.value_features(input.lowered.graph.external_outputs[1]);
+        if (eo_width > logits_width) logits_width = eo_width;
+    }
+    const uint32_t N = config.max_batch_rows;
+    const uint32_t R = config.max_scheduled_requests;
+    uint32_t Npad = N;
+    {
+        auto br = ::shelf::runtime::resolve_row_bucket(N);
+        if (br.ok()) {
+            const uint32_t lim = ::shelf::runtime::row_bucket_limit(br.value());
+            if (lim > Npad) Npad = lim;
+        }
+    }
+    uint32_t MO = config.max_scheduled_output_rows > R
+                      ? config.max_scheduled_output_rows
+                      : R;
+    if (MO > N) MO = N;
+
+    const bool stage_enabled = config.stage.enabled;
+    const std::uint32_t num_layers =
+        static_cast<std::uint32_t>(tc.num_hidden_layers);
+    const bool first_stage = !stage_enabled || config.stage.first();
+    const bool last_stage = !stage_enabled || config.stage.last(num_layers);
+
+    ExecutorPlan plan;
+    plan.config = config;
+    plan.config.max_scheduled_output_rows = MO;
+    plan.model = input.model;
+    plan.max_batch_rows = N;
+    plan.max_batch_rows_padded = Npad;
+    plan.max_scheduled_requests = R;
+    plan.max_scheduled_output_rows = MO;
+    plan.logits_width = logits_width;
+    plan.external_input_count = input.lowered.graph.external_inputs.size();
+    plan.external_output_count = input.lowered.graph.external_outputs.size();
+    plan.external_hidden_width =
+        config.external_hidden_width != 0u ? config.external_hidden_width : H;
+    plan.normed_token_hidden_width =
+        config.normed_token_hidden_width != 0u ? config.normed_token_hidden_width : H;
+    plan.pipeline_hidden_width = H_pipeline;
+    plan.rope_half = rope_half;
+    plan.rope_table_count = rope_table_count;
+    plan.first_stage = first_stage;
+    plan.last_stage = last_stage;
+    plan.uses_qsa_state = input.uses_qsa_state;
+    plan.qsa_layers = input.qsa_layers;
+    plan.qsa_head_dim = input.qsa_head_dim;
+    plan.qsa_max_blocks = input.qsa_max_blocks;
+    plan.qsa_compress_ratio = input.qsa_compress_ratio;
+    plan.uses_ple_conv_state = input.uses_ple_conv_state;
+    plan.ple_conv_layers = input.ple_conv_layers;
+    plan.ple_conv_channels = input.ple_conv_channels;
+    plan.max_sequences = max_sequences;
+
+    if ((plan.uses_qsa_state || plan.uses_ple_conv_state) && max_sequences == 0u) {
+        return Status::invalid_argument("max_sequences must be > 0 for executor state pools",
+                                        __FILE__, __LINE__);
+    }
+
+    auto& lowered = input.lowered;
+    for (auto& ov : input.layer_overrides) {
+        for (const auto& lv : lowered.layer_input_values) {
+            if (lv.first == ov.layer) {
+                plan.layer_override_value_ids.push_back(lv.second.id);
+                plan.layer_override_rows.push_back(ov.rows);
+                plan.layer_override_hidden.push_back(ov.hidden);
+                plan.layer_override_host.push_back(std::move(ov.host));
+                break;
+            }
+        }
+    }
+    for (const auto& lv : lowered.layer_output_values) {
+        plan.layer_output_layers.push_back(lv.first);
+        plan.layer_output_value_ids.push_back(lv.second.id);
+    }
+    for (const auto& lv : lowered.trace_values) {
+        plan.trace_names.push_back(lv.first);
+        plan.trace_value_ids.push_back(lv.second.id);
+    }
+    plan.host_weight_slots = std::move(lowered.weights);
+    plan.host_parameter_slots = std::move(lowered.parameters);
+    ::shelf::runtime::PrimitiveGraph lowered_graph = std::move(lowered.graph);
+    ::shelf::runtime::WeightTableView weight_view{
+        plan.host_weight_slots.data(), plan.host_weight_slots.size()};
+    ::shelf::runtime::StaticParameterTableView pview{
+        plan.host_parameter_slots.data(), plan.host_parameter_slots.size()};
+
+    ::shelf::runtime::ProgramBuildOptions opts;
+    opts.validate_workspace = true;
+    opts.max_token_rows = Npad;
+    opts.max_output_rows = MO;
+    if (const char* nwr = std::getenv("SHELF_NO_WORKSPACE_REUSE")) {
+        if (nwr[0] != '\0') opts.no_workspace_reuse = true;
+    }
+    auto set_res = ::shelf::runtime::build_program_set(
+        lowered_graph, weight_view, pview,
+        ::shelf::runtime::ExecutionClass::DECODE, opts);
+    if (!set_res.ok()) {
+        return set_res.status();
+    }
+    plan.program_set = set_res.release();
+
+    const LoweredStateRequirements state_req =
+        collect_lowered_state_requirements(plan.program_set);
+    if (state_req.needs_qsa && !plan.uses_qsa_state) {
+        return Status::invalid_state(
+            "lowered program needs QSA state but the model did not declare it",
+            __FILE__, __LINE__);
+    }
+    if (plan.uses_qsa_state && !state_req.needs_qsa) {
+        return Status::invalid_state(
+            "model declares QSA state but the lowered program does not use it",
+            __FILE__, __LINE__);
+    }
+    if (state_req.needs_qsa && state_req.qsa_layers != plan.qsa_layers) {
+        return Status::invalid_state(
+            "QSA state layer count does not match the lowered program",
+            __FILE__, __LINE__);
+    }
+    if (state_req.needs_ple_conv && !plan.uses_ple_conv_state) {
+        return Status::invalid_state(
+            "lowered program needs PLE conv state but the model did not declare it",
+            __FILE__, __LINE__);
+    }
+    if (plan.uses_ple_conv_state && !state_req.needs_ple_conv) {
+        return Status::invalid_state(
+            "model declares PLE conv state but the lowered program does not use it",
+            __FILE__, __LINE__);
+    }
+    if (state_req.needs_ple_conv && state_req.ple_conv_layers != plan.ple_conv_layers) {
+        return Status::invalid_state(
+            "PLE conv state layer count does not match the lowered program",
+            __FILE__, __LINE__);
+    }
+
+    if (config.tp != nullptr &&
+        (config.tp->tp_size > 1 || config.tp->ep_enabled)) {
+        plan.tp_schedules.reserve(::shelf::runtime::ProgramSet::kRowBucketCount);
+        for (const auto& prog : plan.program_set.programs) {
+            auto schedule_res =
+                ::shelf::runtime::build_tp_execution_schedule(
+                    lowered_graph, prog,
+                    config.tp->tp_size,
+                    config.tp->ep_size,
+                    config.tp->ep_enabled);
+            if (!schedule_res.ok()) {
+                return schedule_res.status();
+            }
+            if (!schedule_res.value().active()) {
+                return Status::invalid_argument(
+                    "tp execution schedule has no segments", __FILE__, __LINE__);
+            }
+            plan.tp_schedules.push_back(schedule_res.release());
+        }
+    }
+
+    std::size_t max_workspace_bytes = 0;
+    uint64_t max_staging_bytes = 0;
+    for (const auto& prog : plan.program_set.programs) {
+        max_workspace_bytes = std::max(max_workspace_bytes, prog.workspace.total_bytes);
+        max_staging_bytes = std::max(max_staging_bytes, ::shelf::runtime::max_host_staging_bytes(prog));
+    }
+    constexpr std::size_t kScratchBytes = 3145728u * sizeof(float);
+    const bool exl3_workspace = program_set_needs_exl3_workspace(plan.program_set);
+    const bool qsa_workspace = program_set_needs_qsa_workspace(plan.program_set);
+    plan.max_program_workspace_bytes = max_workspace_bytes;
+    plan.max_staging_bytes = max_staging_bytes;
+    plan.exec_workspace_bytes =
+        max_workspace_bytes + kScratchBytes + runtime::kDecodeAttnPartialBytes +
+        (exl3_workspace
+             ? exl3_workspace_bytes(Npad, config.exl3_linear_shape).total()
+             : 0u) +
+        (qsa_workspace ? ::shelf::kernel::qsa_select_workspace_bytes() : 0u) +
+        512u;
+
+    if (V > 0u && MO > 0u && last_stage) {
+        plan.stochastic_topk_partitions = shelf::kernel::dflash2_radix_default_partitions(V);
+        plan.stochastic_topk_scratch_bytes = shelf::kernel::dflash2_radix_topn_scratch_bytes(
+            MO, plan.stochastic_topk_partitions, V);
+    }
+
+    std::size_t arena_bytes = 0u;
+    add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(int32_t), 128u);
+    if (!first_stage) {
+        add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * H_pipeline * sizeof(bf16_t), 128u);
+    }
+    if (!last_stage) {
+        add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * H_pipeline * sizeof(bf16_t), 128u);
+    }
+    add_arena_alloc(arena_bytes, static_cast<std::size_t>(MO) * sizeof(int32_t), 128u);
+    if (last_stage) {
+        add_arena_alloc(arena_bytes, static_cast<std::size_t>(MO) * H * sizeof(bf16_t), 128u);
+        add_arena_alloc(arena_bytes, static_cast<std::size_t>(MO) * logits_width * sizeof(float), 128u);
+    }
+    if (plan.stochastic_topk_scratch_bytes > 0u) {
+        add_arena_alloc(arena_bytes,
+                        static_cast<std::size_t>(MO) * shelf::kernel::kSamplingMaxTopK * sizeof(int32_t),
+                        128u);
+        add_arena_alloc(arena_bytes,
+                        static_cast<std::size_t>(MO) * shelf::kernel::kSamplingMaxTopK * sizeof(float),
+                        128u);
+        add_arena_alloc(arena_bytes, plan.stochastic_topk_scratch_bytes, 128u);
+        add_arena_alloc(arena_bytes, static_cast<std::size_t>(MO) * sizeof(uint32_t), 128u);
+    }
+    add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * H * sizeof(bf16_t), 128u);
+    if (plan.external_input_count > 1u) {
+        add_arena_alloc(arena_bytes,
+                        static_cast<std::size_t>(Npad) * plan.external_hidden_width * sizeof(bf16_t),
+                        128u);
+    }
+    if (plan.external_input_count > 2u) {
+        add_arena_alloc(arena_bytes,
+                        static_cast<std::size_t>(Npad) * config.external_mask_bytes,
+                        128u);
+    }
+    if (config.emit_normed_token_hidden) {
+        add_arena_alloc(arena_bytes,
+                        static_cast<std::size_t>(Npad) * plan.normed_token_hidden_width * sizeof(bf16_t),
+                        128u);
+    }
+    for (uint32_t t = 0u; t < config.target_hidden_tap_count; ++t) {
+        add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * H * sizeof(bf16_t), 128u);
+    }
+
+    const std::size_t out_cap = std::max(R, Npad);
+    add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(int32_t), 128u);
+    add_arena_alloc(arena_bytes,
+                    static_cast<std::size_t>(R) * sizeof(::shelf::runtime::DeviceRequestDescriptor),
+                    128u);
+    add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(uint32_t), 128u);
+    add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(uint32_t), 128u);
+    add_arena_alloc(arena_bytes, out_cap * sizeof(uint32_t), 128u);
+    add_arena_alloc(arena_bytes,
+                    out_cap * sizeof(::shelf::runtime::DeviceSamplingParams),
+                    128u);
+    add_arena_alloc(arena_bytes, sizeof(::shelf::runtime::DeviceBatchContext), 128u);
+
+    if (plan.uses_qsa_state) {
+        const auto qsa_layout = ::shelf::state::QsaKeyStatePoolLayout::make(
+            plan.qsa_layers, plan.qsa_head_dim, plan.qsa_compress_ratio, plan.qsa_max_blocks);
+        if (qsa_layout.num_qsa_states == 0u || qsa_layout.head_dim == 0u ||
+            qsa_layout.compress_ratio == 0u || qsa_layout.max_blocks == 0u) {
+            return Status::invalid_argument("QsaKeyStatePoolLayout must be fully specified",
+                                            __FILE__, __LINE__);
+        }
+        const auto qsa_bytes = ::shelf::state::qsa_key_state_pool_bytes(max_sequences, qsa_layout);
+        add_arena_alloc(arena_bytes, qsa_bytes.pooled, ::shelf::state::kQsaKeyStatePoolAlignment);
+        add_arena_alloc(arena_bytes, qsa_bytes.partial, ::shelf::state::kQsaKeyStatePoolAlignment);
+        add_arena_alloc(arena_bytes, qsa_bytes.counts, ::shelf::state::kQsaKeyStatePoolAlignment);
+    }
+    if (plan.uses_ple_conv_state) {
+        const auto ple_layout = ::shelf::state::PleConvStatePoolLayout::make(
+            plan.ple_conv_layers, plan.ple_conv_channels);
+        if (ple_layout.num_ple_states == 0u || ple_layout.channels == 0u ||
+            ple_layout.history == 0u) {
+            return Status::invalid_argument("PLE conv state layout must be fully specified",
+                                            __FILE__, __LINE__);
+        }
+        const std::size_t ple_bytes =
+            ::shelf::state::ple_conv_state_pool_bytes(max_sequences, ple_layout);
+        add_arena_alloc(arena_bytes, ple_bytes, ::shelf::state::kPleConvStatePoolAlignment);
+    }
+
+    add_arena_alloc(arena_bytes, sizeof(uint32_t), 128u);
+    add_arena_alloc(arena_bytes, plan.exec_workspace_bytes, 128u);
+    add_arena_alloc(arena_bytes,
+                    static_cast<std::size_t>(rope_half) * rope_table_count * sizeof(double),
+                    128u);
+
+    plan.arena_bytes = arena_bytes;
+    return plan;
+}
+
+Result<Executor> create_executor_from_plan(
+    ExecutorPlan&& plan,
+    SequenceSlotPool& sequence_pool,
+    GdnStatePool& gdn_state_pool,
+    PagedKVPool& kv_pool,
+    gpu::GpuArena& arena) {
+
+    const ExecutorConfig& config = plan.config;
     if (kv_pool.dtype() != KVCacheDType::BF16
         && kv_pool.dtype() != KVCacheDType::FP8_E4M3
         && kv_pool.dtype() != KVCacheDType::OCTAVE) {
@@ -2216,7 +2543,7 @@ Result<Executor> create_executor(
         }
     }
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = *input.model.config;
+    const shelf::qwen_hybrid::QwenHybridConfig& tc = *plan.model.config;
     if (kv_pool.dtype() == KVCacheDType::OCTAVE) {
         const uint32_t rotary_dim = static_cast<uint32_t>(
             static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
@@ -2232,47 +2559,29 @@ Result<Executor> create_executor(
             tc, config.tp, config.stage, gdn_state_pool.layout(), kv_pool);
         if (!status.ok()) return status;
     }
-    const std::size_t H = tc.hidden_size;
-    const std::size_t H_pipeline =
-        config.pipeline_hidden_width != 0u ? config.pipeline_hidden_width : H;
-    const std::size_t V = tc.vocab_size;
-    std::size_t logits_width = V;
-    if (input.lowered.graph.external_outputs.size() >= 2u) {
-        const std::uint32_t eo_width =
-            input.lowered.graph.value_features(input.lowered.graph.external_outputs[1]);
-        if (eo_width > logits_width) logits_width = eo_width;
-    }
-    const uint32_t N = config.max_batch_rows;
-    const uint32_t R = config.max_scheduled_requests;
-    uint32_t Npad = N;
-    {
-        auto br = ::shelf::runtime::resolve_row_bucket(N);
-        if (br.ok()) {
-            const uint32_t lim = ::shelf::runtime::row_bucket_limit(br.value());
-            if (lim > Npad) Npad = lim;
-        }
+    if ((plan.uses_qsa_state || plan.uses_ple_conv_state) &&
+        sequence_pool.max_sequences() != plan.max_sequences) {
+        return Status::invalid_argument(
+            "sequence pool slot count does not match executor plan",
+            __FILE__, __LINE__);
     }
 
+    const std::size_t H = tc.hidden_size;
+    const std::size_t H_pipeline = plan.pipeline_hidden_width;
+    const std::size_t logits_width = plan.logits_width;
+    const uint32_t N = plan.max_batch_rows;
+    const uint32_t Npad = plan.max_batch_rows_padded;
+    const uint32_t R = plan.max_scheduled_requests;
+    const uint32_t MO = plan.max_scheduled_output_rows;
+    const bool first_stage = plan.first_stage;
+    const bool last_stage = plan.last_stage;
+
     Executor ex;
-    ex.model = input.model;
+    ex.model = plan.model;
     ex.sequence_pool = &sequence_pool;
     ex.gdn_state_pool = &gdn_state_pool;
     ex.kv_pool = &kv_pool;
     ex.config = config;
-    if (config.target_hidden_tap_count > kMaxTargetHiddenTaps) {
-        return Status::invalid_argument(
-            "target hidden tap count exceeds capacity", __FILE__, __LINE__);
-    }
-    uint32_t MO = config.max_scheduled_output_rows > R
-                      ? config.max_scheduled_output_rows
-                      : R;
-    if (MO > N) MO = N;
-    ex.config.max_scheduled_output_rows = MO;
-    const bool stage_enabled = config.stage.enabled;
-    const std::uint32_t num_layers =
-        static_cast<std::uint32_t>(tc.num_hidden_layers);
-    const bool first_stage = !stage_enabled || config.stage.first();
-    const bool last_stage = !stage_enabled || config.stage.last(num_layers);
 
     auto st = allocate_contiguous_tensor<int32_t>(arena, {Npad}, ex.input_ids);
     if (!st.ok()) return st;
@@ -2296,36 +2605,31 @@ Result<Executor> create_executor(
         st = allocate_contiguous_tensor<float>(arena, {MO, logits_width}, ex.logits);
         if (!st.ok()) return st;
     }
-    if (V > 0u && MO > 0u && last_stage) {
-        ex.stochastic_topk_partitions = shelf::kernel::dflash2_radix_default_partitions(V);
-        const std::size_t radix_bytes = shelf::kernel::dflash2_radix_topn_scratch_bytes(
-            MO, ex.stochastic_topk_partitions, V);
-        if (radix_bytes > 0u) {
-            st = allocate_contiguous_tensor<int32_t>(
-                arena, {MO, shelf::kernel::kSamplingMaxTopK}, ex.stochastic_topk_ids);
-            if (!st.ok()) return st;
-            st = allocate_contiguous_tensor<float>(
-                arena, {MO, shelf::kernel::kSamplingMaxTopK}, ex.stochastic_topk_logits);
-            if (!st.ok()) return st;
-            st = allocate_contiguous_tensor<uint8_t>(
-                arena, {static_cast<uint32_t>(radix_bytes)}, ex.stochastic_topk_scratch);
-            if (!st.ok()) return st;
-            st = allocate_contiguous_tensor<uint32_t>(
-                arena, {MO}, ex.stochastic_topk_active_counts);
-            if (!st.ok()) return st;
-            ex.stochastic_topk_scratch_bytes = radix_bytes;
-        }
+    if (plan.stochastic_topk_scratch_bytes > 0u) {
+        ex.stochastic_topk_partitions = plan.stochastic_topk_partitions;
+        st = allocate_contiguous_tensor<int32_t>(
+            arena, {MO, shelf::kernel::kSamplingMaxTopK}, ex.stochastic_topk_ids);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<float>(
+            arena, {MO, shelf::kernel::kSamplingMaxTopK}, ex.stochastic_topk_logits);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<uint8_t>(
+            arena, {static_cast<uint32_t>(plan.stochastic_topk_scratch_bytes)},
+            ex.stochastic_topk_scratch);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<uint32_t>(
+            arena, {MO}, ex.stochastic_topk_active_counts);
+        if (!st.ok()) return st;
+        ex.stochastic_topk_scratch_bytes = plan.stochastic_topk_scratch_bytes;
     }
     st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, H}, ex.token_hidden);
     if (!st.ok()) return st;
-    if (input.lowered.graph.external_inputs.size() > 1u) {
-        const std::size_t external_width =
-            config.external_hidden_width != 0u ? config.external_hidden_width : H;
-        st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, external_width},
+    if (plan.external_input_count > 1u) {
+        st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, plan.external_hidden_width},
                                                 ex.input_hidden);
         if (!st.ok()) return st;
         const std::size_t staging_bytes =
-            static_cast<std::size_t>(Npad) * external_width * sizeof(bf16_t);
+            static_cast<std::size_t>(Npad) * plan.external_hidden_width * sizeof(bf16_t);
         const hipError_t staging_error = hipHostMalloc(
             &ex.external_input_staging, staging_bytes, hipHostMallocDefault);
         if (staging_error != hipSuccess) {
@@ -2335,19 +2639,13 @@ Result<Executor> create_executor(
         }
         ex.external_input_staging_bytes = staging_bytes;
     }
-    if (input.lowered.graph.external_inputs.size() > 2u) {
-        if (config.external_mask_bytes == 0u) {
-            return Status::invalid_argument(
-                "third external input needs external_mask_bytes", __FILE__, __LINE__);
-        }
+    if (plan.external_input_count > 2u) {
         st = allocate_contiguous_tensor<uint8_t>(
             arena, {Npad, config.external_mask_bytes}, ex.input_mask);
         if (!st.ok()) return st;
     }
     if (config.emit_normed_token_hidden) {
-        const std::size_t normed_width =
-            config.normed_token_hidden_width != 0u ? config.normed_token_hidden_width : H;
-        st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, normed_width},
+        st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, plan.normed_token_hidden_width},
                                                 ex.normed_token_hidden);
         if (!st.ok()) return st;
     }
@@ -2356,7 +2654,6 @@ Result<Executor> create_executor(
             arena, {Npad, H}, ex.dflash_target_hidden[t]);
         if (!st.ok()) return st;
     }
-
 
     auto bctx_res = ::shelf::runtime::create_device_batch_context(arena, R, Npad);
     if (!bctx_res.ok()) return bctx_res.status();
@@ -2436,27 +2733,27 @@ Result<Executor> create_executor(
     }
 #endif
 
-    if (input.uses_qsa_state) {
+    if (plan.uses_qsa_state) {
         auto pool = ::shelf::state::QsaKeyStatePool::create(
             arena, sequence_pool.max_sequences(),
             ::shelf::state::QsaKeyStatePoolLayout::make(
-                input.qsa_layers, input.qsa_head_dim, input.qsa_compress_ratio,
-                input.qsa_max_blocks));
+                plan.qsa_layers, plan.qsa_head_dim, plan.qsa_compress_ratio,
+                plan.qsa_max_blocks));
         if (!pool.ok()) return pool.status();
         ex.qsa_state_pool =
             std::make_unique<::shelf::state::QsaKeyStatePool>(pool.release());
     }
-    if (input.uses_ple_conv_state) {
+    if (plan.uses_ple_conv_state) {
         auto pool = ::shelf::state::PleConvStatePool::create(
             arena, sequence_pool.max_sequences(),
-            ::shelf::state::PleConvStatePoolLayout::make(input.ple_conv_layers,
-                                                         input.ple_conv_channels));
+            ::shelf::state::PleConvStatePoolLayout::make(plan.ple_conv_layers,
+                                                         plan.ple_conv_channels));
         if (!pool.ok()) return pool.status();
         ex.ple_conv_state_pool =
             std::make_unique<::shelf::state::PleConvStatePool>(pool.release());
     }
-    ex.uses_qsa_state = input.uses_qsa_state;
-    ex.uses_ple_conv_state = input.uses_ple_conv_state;
+    ex.uses_qsa_state = plan.uses_qsa_state;
+    ex.uses_ple_conv_state = plan.uses_ple_conv_state;
     {
         ::shelf::kernel::ModelDispatchStateView ms{};
         ms.block_table = sequence_pool.device_view();
@@ -2500,385 +2797,272 @@ Result<Executor> create_executor(
         if (herr2 != hipSuccess) {
             return Status::hip_error("hipStreamCreate program upload", hipGetErrorString(herr2), __FILE__, __LINE__);
         }
-        ::shelf::runtime::ProgramSet built_set;
-        auto& lowered = input.lowered;
-        for (auto& ov : input.layer_overrides) {
-            for (const auto& lv : lowered.layer_input_values) {
-                if (lv.first == ov.layer) {
-                    ex.layer_override_value_ids.push_back(lv.second.id);
-                    ex.layer_override_rows.push_back(ov.rows);
-                    ex.layer_override_hidden.push_back(ov.hidden);
-                    ex.layer_override_host.push_back(std::move(ov.host));
-                    break;
-                }
+        ex.layer_override_value_ids = std::move(plan.layer_override_value_ids);
+        ex.layer_override_rows = std::move(plan.layer_override_rows);
+        ex.layer_override_hidden = std::move(plan.layer_override_hidden);
+        ex.layer_override_host = std::move(plan.layer_override_host);
+        ex.layer_output_layers = std::move(plan.layer_output_layers);
+        ex.layer_output_value_ids = std::move(plan.layer_output_value_ids);
+        ex.trace_names = std::move(plan.trace_names);
+        ex.trace_value_ids = std::move(plan.trace_value_ids);
+        ex.host_weight_slots = std::move(plan.host_weight_slots);
+        ex.host_parameter_slots = std::move(plan.host_parameter_slots);
+
+        ::shelf::runtime::WeightTableView weight_view{
+            ex.host_weight_slots.data(), ex.host_weight_slots.size()};
+        ::shelf::runtime::StaticParameterTableView pview{
+            ex.host_parameter_slots.data(), ex.host_parameter_slots.size()};
+
+        ::shelf::runtime::ProgramSet built_set = std::move(plan.program_set);
+        if (!plan.tp_schedules.empty()) {
+            ex.tp_schedules = std::move(plan.tp_schedules);
+            ex.tp_segment_graphs.resize(ex.tp_schedules.size());
+            for (size_t i = 0; i < ex.tp_schedules.size(); ++i) {
+                ex.tp_segment_graphs[i].slots.resize(ex.tp_schedules[i].segments.size());
             }
+            ex.tp_rank = static_cast<int>(config.tp->tp_rank);
         }
-        for (const auto& lv : lowered.layer_output_values) {
-            ex.layer_output_layers.push_back(lv.first);
-            ex.layer_output_value_ids.push_back(lv.second.id);
-        }
-        for (const auto& lv : lowered.trace_values) {
-            ex.trace_names.push_back(lv.first);
-            ex.trace_value_ids.push_back(lv.second.id);
-        }
-        ex.host_weight_slots = std::move(lowered.weights);
-        std::vector<::shelf::runtime::StaticParameterSlot> param_slots =
-            std::move(lowered.parameters);
-        ex.host_parameter_slots = param_slots;
-        ::shelf::runtime::PrimitiveGraph lowered_graph = std::move(lowered.graph);
-        ::shelf::runtime::WeightTableView weight_view{nullptr, 0};
-        weight_view.slots = ex.host_weight_slots.data();
-        weight_view.count = ex.host_weight_slots.size();
-        {
-            ::shelf::runtime::ProgramBuildOptions opts;
-            opts.validate_workspace = true;
-            opts.max_token_rows = Npad;
-            opts.max_output_rows = MO;
-            if (const char* nwr = std::getenv("SHELF_NO_WORKSPACE_REUSE")) {
-                if (nwr[0] != '\0') opts.no_workspace_reuse = true;
-            }
-            ::shelf::runtime::StaticParameterTableView pview;
-            pview.slots = param_slots.data();
-            pview.count = param_slots.size();
-            auto set_res = ::shelf::runtime::build_program_set(
-                lowered_graph, weight_view, pview,
-                ::shelf::runtime::ExecutionClass::DECODE, opts);
-            if (!set_res.ok()) {
-                shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                return set_res.status();
-            }
-            built_set = set_res.release();
 
-            const LoweredStateRequirements state_req =
-                collect_lowered_state_requirements(built_set);
-            if (state_req.needs_qsa && !input.uses_qsa_state)
-                return Status::invalid_state(
-                    "lowered program needs QSA state but the model did not declare it",
-                    __FILE__, __LINE__);
-            if (input.uses_qsa_state && !state_req.needs_qsa)
-                return Status::invalid_state(
-                    "model declares QSA state but the lowered program does not use it",
-                    __FILE__, __LINE__);
-            if (state_req.needs_qsa && state_req.qsa_layers != input.qsa_layers)
-                return Status::invalid_state(
-                    "QSA state layer count does not match the lowered program",
-                    __FILE__, __LINE__);
-            if (state_req.needs_ple_conv && !input.uses_ple_conv_state)
-                return Status::invalid_state(
-                    "lowered program needs PLE conv state but the model did not declare it",
-                    __FILE__, __LINE__);
-            if (input.uses_ple_conv_state && !state_req.needs_ple_conv)
-                return Status::invalid_state(
-                    "model declares PLE conv state but the lowered program does not use it",
-                    __FILE__, __LINE__);
-            if (state_req.needs_ple_conv &&
-                state_req.ple_conv_layers != input.ple_conv_layers)
-                return Status::invalid_state(
-                    "PLE conv state layer count does not match the lowered program",
-                    __FILE__, __LINE__);
-
-            if (config.tp != nullptr &&
-                (config.tp->tp_size > 1 || config.tp->ep_enabled)) {
-                ex.tp_schedules.reserve(::shelf::runtime::ProgramSet::kRowBucketCount);
-                for (const auto& prog : built_set.programs) {
-                    auto schedule_res =
-                        ::shelf::runtime::build_tp_execution_schedule(
-                            lowered_graph, prog,
-                            config.tp != nullptr ? config.tp->tp_size : 1u,
-                            config.tp != nullptr ? config.tp->ep_size : 1u,
-                            config.tp != nullptr && config.tp->ep_enabled);
-                    if (!schedule_res.ok()) {
-                        shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                        return schedule_res.status();
-                    }
-                    if (!schedule_res.value().active()) {
-                        shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                        return Status::invalid_argument(
-                            "tp execution schedule has no segments", __FILE__, __LINE__);
-                    }
-                    ex.tp_schedules.push_back(schedule_res.release());
-                    ex.tp_segment_graphs.emplace_back();
-                    ex.tp_segment_graphs.back().slots.resize(
-                        ex.tp_schedules.back().segments.size());
-                }
-                ex.tp_rank = static_cast<int>(config.tp->tp_rank);
-            }
-
-            std::size_t max_workspace_bytes = 0;
-            uint64_t max_staging_bytes = 0;
-            for (auto& prog : built_set.programs) {
-                max_workspace_bytes =
-                    std::max(max_workspace_bytes, prog.workspace.total_bytes);
-                max_staging_bytes =
-                    std::max(max_staging_bytes, ::shelf::runtime::max_host_staging_bytes(prog));
-            }
-            constexpr std::size_t kScratchBytes = 3145728 * sizeof(float);
-            const bool exl3_workspace = program_set_needs_exl3_workspace(built_set);
-            const bool qsa_workspace = program_set_needs_qsa_workspace(built_set);
-            const std::size_t exec_workspace_bytes =
-                max_workspace_bytes + kScratchBytes + runtime::kDecodeAttnPartialBytes +
-                (exl3_workspace
-                     ? exl3_workspace_bytes(Npad, config.exl3_linear_shape).total()
-                     : 0u) +
-                (qsa_workspace ? ::shelf::kernel::qsa_select_workspace_bytes() : 0u) +
-                512u;
-            if (exec_workspace_bytes > 0) {
-                st = allocate_contiguous_tensor<uint8_t>(
-                    arena, {exec_workspace_bytes}, ex.execution_workspace);
-                if (!st.ok()) {
-                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                    return st;
-                }
-                hipError_t werr = hipMemsetAsync(
-                    ex.execution_workspace.data<uint8_t>(), 0, exec_workspace_bytes, upload_stream);
-                if (werr != hipSuccess) {
-                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                    return Status::hip_error("hipMemsetAsync execution_workspace",
-                                             hipGetErrorString(werr), __FILE__, __LINE__);
-                }
-            }
-
-            const uint32_t rope_dim = static_cast<uint32_t>(
-                static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
-            if (rope_dim < 2u || rope_dim > 256u || (rope_dim & 1u) != 0u) {
-                shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                return Status::invalid_argument("unsupported RoPE dimension", __FILE__, __LINE__);
-            }
-            const uint32_t rope_half = rope_dim / 2u;
-            ex.rope_table_stride = rope_half;
-            ex.rope_table_count = config.rope_profiles.empty()
-                ? 1u : static_cast<uint32_t>(config.rope_profiles.size());
-            st = allocate_contiguous_tensor<double>(
-                arena, {static_cast<std::size_t>(rope_half) * ex.rope_table_count}, ex.rope_inv_freq);
+        const std::size_t exec_workspace_bytes = plan.exec_workspace_bytes;
+        const uint64_t max_staging_bytes = plan.max_staging_bytes;
+        if (exec_workspace_bytes > 0) {
+            st = allocate_contiguous_tensor<uint8_t>(
+                arena, {exec_workspace_bytes}, ex.execution_workspace);
             if (!st.ok()) {
                 shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
                 return st;
             }
-            for (uint32_t i = 0; i < ex.rope_table_count; ++i) {
-                const auto& profile = config.rope_profiles.empty()
-                    ? config.rope_profile : config.rope_profiles[i];
-                if (profile.rotary_dim != 0u && profile.rotary_dim != rope_dim) {
-                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                    return Status::invalid_argument("RoPE table dimension mismatch", __FILE__, __LINE__);
-                }
-                float rope_theta = config.rope_profiles.empty()
-                    ? tc.rope_theta : static_cast<float>(profile.theta);
-                if (rope_theta <= 0.0f) rope_theta = 10000000.0f;
-                if (profile.type == EffectiveRopeProfile::Type::NtkAlpha) {
-                    if (!(profile.alpha > 0.0) || rope_dim <= 2u) {
-                        shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                        return Status::invalid_argument("invalid NTK-alpha RoPE profile", __FILE__, __LINE__);
-                    }
-                    const double ntk_exp =
-                        static_cast<double>(rope_dim) / static_cast<double>(rope_dim - 2u);
-                    rope_theta = static_cast<float>(
-                        static_cast<double>(rope_theta) * std::pow(profile.alpha, ntk_exp));
-                }
-                double* table = ex.rope_inv_freq.data<double>() + i * rope_half;
-                hipError_t rerr = hipSuccess;
-                if (profile.float32_frequencies) {
-                    if (profile.type == EffectiveRopeProfile::Type::Yarn && profile.truncate) {
-                        shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                        return Status::invalid_argument("float32 YaRN requires non-truncated ramp", __FILE__, __LINE__);
-                    }
-                    rerr = ::shelf::kernel::launch_rope_inv_freq_f32_init(
-                        table, rope_half, rope_theta, static_cast<float>(profile.factor),
-                        profile.original_max_position_embeddings, static_cast<float>(profile.beta_fast),
-                        static_cast<float>(profile.beta_slow),
-                        profile.type == EffectiveRopeProfile::Type::Yarn, upload_stream);
-                } else if (profile.type == EffectiveRopeProfile::Type::Yarn) {
-                    rerr = ::shelf::kernel::launch_rope_inv_freq_yarn_init(
-                        table, rope_half, rope_theta, static_cast<float>(profile.factor),
-                        profile.original_max_position_embeddings,
-                        static_cast<float>(profile.beta_fast), static_cast<float>(profile.beta_slow),
-                        profile.truncate, upload_stream);
-                } else {
-                    rerr = ::shelf::kernel::launch_rope_inv_freq_init(
-                        table, rope_half, rope_theta, upload_stream);
-                }
-                if (rerr != hipSuccess) {
-                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                    return Status::hip_error("rope inv_freq init launch",
-                                              hipGetErrorString(rerr), __FILE__, __LINE__);
-                }
-            }
-
-            auto wtable_res = runtime::upload_host_weight_table(
-                weight_view, &ex.host_weight_table, upload_stream);
-            if (!wtable_res.ok()) {
+            hipError_t werr = hipMemsetAsync(
+                ex.execution_workspace.data<uint8_t>(), 0, exec_workspace_bytes, upload_stream);
+            if (werr != hipSuccess) {
                 shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                return wtable_res;
+                return Status::hip_error("hipMemsetAsync execution_workspace",
+                                         hipGetErrorString(werr), __FILE__, __LINE__);
             }
+        }
 
-            {
-                auto pres = runtime::upload_host_parameter_table(
-                    pview, &ex.host_parameter_table, upload_stream);
-                if (!pres.ok()) {
-                    if (ex.host_weight_table != nullptr) {
-                        shelf::gpu::discard_cleanup_result(hipFree(ex.host_weight_table));
-                        ex.host_weight_table = nullptr;
-                    }
-                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                    return pres;
+        const uint32_t rope_half = plan.rope_half;
+        const uint32_t rope_dim = rope_half * 2u;
+        ex.rope_table_stride = rope_half;
+        ex.rope_table_count = plan.rope_table_count;
+        st = allocate_contiguous_tensor<double>(
+            arena, {static_cast<std::size_t>(rope_half) * ex.rope_table_count}, ex.rope_inv_freq);
+        if (!st.ok()) {
+            shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+            return st;
+        }
+        for (uint32_t i = 0; i < ex.rope_table_count; ++i) {
+            const auto& profile = config.rope_profiles.empty()
+                ? config.rope_profile : config.rope_profiles[i];
+            float rope_theta = config.rope_profiles.empty()
+                ? tc.rope_theta : static_cast<float>(profile.theta);
+            if (rope_theta <= 0.0f) rope_theta = 10000000.0f;
+            if (profile.type == EffectiveRopeProfile::Type::NtkAlpha) {
+                const double ntk_exp =
+                    static_cast<double>(rope_dim) / static_cast<double>(rope_dim - 2u);
+                rope_theta = static_cast<float>(
+                    static_cast<double>(rope_theta) * std::pow(profile.alpha, ntk_exp));
+            }
+            double* table = ex.rope_inv_freq.data<double>() + i * rope_half;
+            hipError_t rerr = hipSuccess;
+            if (profile.float32_frequencies) {
+                rerr = ::shelf::kernel::launch_rope_inv_freq_f32_init(
+                    table, rope_half, rope_theta, static_cast<float>(profile.factor),
+                    profile.original_max_position_embeddings, static_cast<float>(profile.beta_fast),
+                    static_cast<float>(profile.beta_slow),
+                    profile.type == EffectiveRopeProfile::Type::Yarn, upload_stream);
+            } else if (profile.type == EffectiveRopeProfile::Type::Yarn) {
+                rerr = ::shelf::kernel::launch_rope_inv_freq_yarn_init(
+                    table, rope_half, rope_theta, static_cast<float>(profile.factor),
+                    profile.original_max_position_embeddings,
+                    static_cast<float>(profile.beta_fast), static_cast<float>(profile.beta_slow),
+                    profile.truncate, upload_stream);
+            } else {
+                rerr = ::shelf::kernel::launch_rope_inv_freq_init(
+                    table, rope_half, rope_theta, upload_stream);
+            }
+            if (rerr != hipSuccess) {
+                shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+                return Status::hip_error("rope inv_freq init launch",
+                                          hipGetErrorString(rerr), __FILE__, __LINE__);
+            }
+        }
+
+        auto wtable_res = runtime::upload_host_weight_table(
+            weight_view, &ex.host_weight_table, upload_stream);
+        if (!wtable_res.ok()) {
+            shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+            return wtable_res;
+        }
+
+        {
+            auto pres = runtime::upload_host_parameter_table(
+                pview, &ex.host_parameter_table, upload_stream);
+            if (!pres.ok()) {
+                if (ex.host_weight_table != nullptr) {
+                    shelf::gpu::discard_cleanup_result(hipFree(ex.host_weight_table));
+                    ex.host_weight_table = nullptr;
                 }
+                shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+                return pres;
             }
+        }
 
-            {
-                constexpr size_t kMetaBucketCount =
-                    ::shelf::runtime::ProgramSet::kRowBucketCount;
-                ex.program_staging_meta.resize(kMetaBucketCount);
-                bool meta_upload_ok = true;
-                for (size_t b = 0; b < kMetaBucketCount && meta_upload_ok; ++b) {
-                    auto& prog = built_set.programs[b];
-                    const uint64_t rc = prog.workspace.ranges.size();
-                    const uint64_t sc = prog.states.size();
-                    const uint64_t mbytes =
-                        ::shelf::runtime::program_staging_meta_bytes(
-                            static_cast<uint32_t>(rc), static_cast<uint32_t>(sc));
-                    auto& meta = ex.program_staging_meta[b];
-                    meta.range_count = static_cast<uint32_t>(rc);
-                    meta.state_count = static_cast<uint32_t>(sc);
-                    if (mbytes == 0) continue;
-                    void* mb = nullptr;
-                    hipError_t merr = hipMalloc(&mb, mbytes);
+        {
+            constexpr size_t kMetaBucketCount =
+                ::shelf::runtime::ProgramSet::kRowBucketCount;
+            ex.program_staging_meta.resize(kMetaBucketCount);
+            bool meta_upload_ok = true;
+            for (size_t b = 0; b < kMetaBucketCount && meta_upload_ok; ++b) {
+                auto& prog = built_set.programs[b];
+                const uint64_t rc = prog.workspace.ranges.size();
+                const uint64_t sc = prog.states.size();
+                const uint64_t mbytes =
+                    ::shelf::runtime::program_staging_meta_bytes(
+                        static_cast<uint32_t>(rc), static_cast<uint32_t>(sc));
+                auto& meta = ex.program_staging_meta[b];
+                meta.range_count = static_cast<uint32_t>(rc);
+                meta.state_count = static_cast<uint32_t>(sc);
+                if (mbytes == 0) continue;
+                void* mb = nullptr;
+                hipError_t merr = hipMalloc(&mb, mbytes);
+                if (merr != hipSuccess) {
+                    meta_upload_ok = false;
+                    break;
+                }
+                uint8_t* p = static_cast<uint8_t*>(mb);
+                if (rc > 0) {
+                    std::vector<::shelf::runtime::DeviceWorkspaceRange> hr(rc);
+                    for (uint64_t i = 0; i < rc; ++i) {
+                        hr[i].offset = prog.workspace.ranges[i].offset;
+                        hr[i].bytes = prog.workspace.ranges[i].bytes;
+                    }
+                    merr = hipMemcpy(p, hr.data(),
+                                     rc * sizeof(::shelf::runtime::DeviceWorkspaceRange),
+                                     hipMemcpyHostToDevice);
                     if (merr != hipSuccess) {
+                        shelf::gpu::discard_cleanup_result(hipFree(mb));
                         meta_upload_ok = false;
                         break;
                     }
-                    uint8_t* p = static_cast<uint8_t*>(mb);
-                    if (rc > 0) {
-                        std::vector<::shelf::runtime::DeviceWorkspaceRange> hr(rc);
-                        for (uint64_t i = 0; i < rc; ++i) {
-                            hr[i].offset = prog.workspace.ranges[i].offset;
-                            hr[i].bytes = prog.workspace.ranges[i].bytes;
-                        }
-                        merr = hipMemcpy(p, hr.data(),
-                                         rc * sizeof(::shelf::runtime::DeviceWorkspaceRange),
-                                         hipMemcpyHostToDevice);
-                        if (merr != hipSuccess) {
-                            shelf::gpu::discard_cleanup_result(hipFree(mb));
-                            meta_upload_ok = false;
-                            break;
-                        }
-                        p += (rc * sizeof(::shelf::runtime::DeviceWorkspaceRange) + 15ull) & ~15ull;
-                    }
-                    if (sc > 0) {
-                        std::vector<::shelf::runtime::DeviceStateBinding> hs(sc);
-                        for (uint64_t i = 0; i < sc; ++i) {
-                            hs[i].slot = prog.states[i].slot;
-                            hs[i].kind = static_cast<uint8_t>(prog.states[i].kind);
-                            hs[i].state_index = prog.states[i].state_index;
-                        }
-                        merr = hipMemcpy(p, hs.data(),
-                                         sc * sizeof(::shelf::runtime::DeviceStateBinding),
-                                         hipMemcpyHostToDevice);
-                        if (merr != hipSuccess) {
-                            shelf::gpu::discard_cleanup_result(hipFree(mb));
-                            meta_upload_ok = false;
-                            break;
-                        }
-                    }
-                    const uint64_t ranges_bytes =
-                        (rc * sizeof(::shelf::runtime::DeviceWorkspaceRange) + 15ull) & ~15ull;
-                    meta.ranges = (rc > 0) ? mb : nullptr;
-                    meta.states = (rc > 0)
-                        ? (static_cast<uint8_t*>(mb) + ranges_bytes)
-                        : ((sc > 0) ? mb : nullptr);
-                    meta.device_bytes = mbytes;
+                    p += (rc * sizeof(::shelf::runtime::DeviceWorkspaceRange) + 15ull) & ~15ull;
                 }
-                if (!meta_upload_ok) {
-                    for (auto& meta : ex.program_staging_meta) {
-                        if (meta.device_bytes > 0) {
-                            shelf::gpu::discard_cleanup_result(hipFree(meta.ranges != nullptr ? meta.ranges : meta.states));
-                            meta = ProgramStagingMeta{};
-                        }
+                if (sc > 0) {
+                    std::vector<::shelf::runtime::DeviceStateBinding> hs(sc);
+                    for (uint64_t i = 0; i < sc; ++i) {
+                        hs[i].slot = prog.states[i].slot;
+                        hs[i].kind = static_cast<uint8_t>(prog.states[i].kind);
+                        hs[i].state_index = prog.states[i].state_index;
                     }
-                    ex.program_staging_meta.clear();
-                    if (ex.host_parameter_table != nullptr) {
-                        shelf::gpu::discard_cleanup_result(hipFree(ex.host_parameter_table));
-                        ex.host_parameter_table = nullptr;
+                    merr = hipMemcpy(p, hs.data(),
+                                     sc * sizeof(::shelf::runtime::DeviceStateBinding),
+                                     hipMemcpyHostToDevice);
+                    if (merr != hipSuccess) {
+                        shelf::gpu::discard_cleanup_result(hipFree(mb));
+                        meta_upload_ok = false;
+                        break;
                     }
-                    if (ex.host_weight_table != nullptr) {
-                        shelf::gpu::discard_cleanup_result(hipFree(ex.host_weight_table));
-                        ex.host_weight_table = nullptr;
-                    }
-                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                    return Status::hip_error("program staging meta upload",
-                                              hipGetErrorString(hipGetLastError()),
-                                              __FILE__, __LINE__);
                 }
+                const uint64_t ranges_bytes =
+                    (rc * sizeof(::shelf::runtime::DeviceWorkspaceRange) + 15ull) & ~15ull;
+                meta.ranges = (rc > 0) ? mb : nullptr;
+                meta.states = (rc > 0)
+                    ? (static_cast<uint8_t*>(mb) + ranges_bytes)
+                    : ((sc > 0) ? mb : nullptr);
+                meta.device_bytes = mbytes;
             }
-
-            if (max_staging_bytes > 0) {
-                hipError_t serr2 = hipMalloc(&ex.dispatch_staging, max_staging_bytes);
-                if (serr2 != hipSuccess) {
-                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                    return Status::hip_error("hipMalloc dispatch_staging",
-                                             hipGetErrorString(serr2), __FILE__, __LINE__);
+            if (!meta_upload_ok) {
+                for (auto& meta : ex.program_staging_meta) {
+                    if (meta.device_bytes > 0) {
+                        shelf::gpu::discard_cleanup_result(hipFree(meta.ranges != nullptr ? meta.ranges : meta.states));
+                        meta = ProgramStagingMeta{};
+                    }
                 }
-                ex.dispatch_staging_bytes = max_staging_bytes;
-                void* host_stage = nullptr;
-                hipError_t herr3 = hipHostMalloc(&host_stage, max_staging_bytes);
-                if (herr3 != hipSuccess) {
-                    shelf::gpu::discard_cleanup_result(hipFree(ex.dispatch_staging));
-                    ex.dispatch_staging = nullptr;
-                    ex.dispatch_staging_bytes = 0;
-                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                    return Status::hip_error("hipHostMalloc host_dispatch_staging",
-                                             hipGetErrorString(herr3), __FILE__, __LINE__);
+                ex.program_staging_meta.clear();
+                if (ex.host_parameter_table != nullptr) {
+                    shelf::gpu::discard_cleanup_result(hipFree(ex.host_parameter_table));
+                    ex.host_parameter_table = nullptr;
                 }
-                ex.host_dispatch_staging = host_stage;
+                if (ex.host_weight_table != nullptr) {
+                    shelf::gpu::discard_cleanup_result(hipFree(ex.host_weight_table));
+                    ex.host_weight_table = nullptr;
+                }
+                shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+                return Status::hip_error("program staging meta upload",
+                                          hipGetErrorString(hipGetLastError()),
+                                          __FILE__, __LINE__);
             }
+        }
 
-            {
-                constexpr size_t kBucketCount =
-                    ::shelf::runtime::ProgramSet::kRowBucketCount;
-                uint32_t max_bindings = 0;
+        if (max_staging_bytes > 0) {
+            hipError_t serr2 = hipMalloc(&ex.dispatch_staging, max_staging_bytes);
+            if (serr2 != hipSuccess) {
+                shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+                return Status::hip_error("hipMalloc dispatch_staging",
+                                         hipGetErrorString(serr2), __FILE__, __LINE__);
+            }
+            ex.dispatch_staging_bytes = max_staging_bytes;
+            void* host_stage = nullptr;
+            hipError_t herr3 = hipHostMalloc(&host_stage, max_staging_bytes);
+            if (herr3 != hipSuccess) {
+                shelf::gpu::discard_cleanup_result(hipFree(ex.dispatch_staging));
+                ex.dispatch_staging = nullptr;
+                ex.dispatch_staging_bytes = 0;
+                shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+                return Status::hip_error("hipHostMalloc host_dispatch_staging",
+                                         hipGetErrorString(herr3), __FILE__, __LINE__);
+            }
+            ex.host_dispatch_staging = host_stage;
+        }
+
+        {
+            constexpr size_t kBucketCount =
+                ::shelf::runtime::ProgramSet::kRowBucketCount;
+            uint32_t max_bindings = 0;
+            for (size_t b = 0; b < kBucketCount; ++b) {
+                max_bindings = std::max<uint32_t>(
+                    max_bindings, static_cast<uint32_t>(
+                        built_set.programs[b].dispatches.size()));
+            }
+            if (max_bindings > 0) {
+                ex.staging_pool.max_bindings = max_bindings;
+                const size_t nslots = kBucketCount * max_bindings;
+                ex.staging_pool.offsets.assign(nslots, 0);
+                ex.staging_pool.bytes.assign(nslots, 0);
+                ex.staging_pool.uploaded.assign(nslots, 0);
+                ex.staging_pool.run_seen.assign(nslots, 0);
+                ex.staging_pool.bucket_ran.assign(kBucketCount, 0);
+                uint64_t cur = 0;
                 for (size_t b = 0; b < kBucketCount; ++b) {
-                    max_bindings = std::max<uint32_t>(
-                        max_bindings, static_cast<uint32_t>(
-                            built_set.programs[b].dispatches.size()));
+                    auto& prog = built_set.programs[b];
+                    for (size_t i = 0; i < prog.dispatches.size(); ++i) {
+                        const uint64_t need =
+                            ::shelf::runtime::staging_bytes_for(prog.dispatches[i]);
+                        const uint64_t slot =
+                            ex.staging_pool.slot(static_cast<uint32_t>(b),
+                                                 static_cast<uint32_t>(i));
+                        ex.staging_pool.offsets[slot] = cur;
+                        ex.staging_pool.bytes[slot] = static_cast<uint32_t>(need);
+                        cur += (need + 15ull) & ~15ull;
+                    }
                 }
-                if (max_bindings > 0) {
-                    ex.staging_pool.max_bindings = max_bindings;
-                    const size_t nslots = kBucketCount * max_bindings;
-                    ex.staging_pool.offsets.assign(nslots, 0);
-                    ex.staging_pool.bytes.assign(nslots, 0);
-                    ex.staging_pool.uploaded.assign(nslots, 0);
-                    ex.staging_pool.run_seen.assign(nslots, 0);
-                    ex.staging_pool.bucket_ran.assign(kBucketCount, 0);
-                    uint64_t cur = 0;
-                    for (size_t b = 0; b < kBucketCount; ++b) {
-                        auto& prog = built_set.programs[b];
-                        for (size_t i = 0; i < prog.dispatches.size(); ++i) {
-                            const uint64_t need =
-                                ::shelf::runtime::staging_bytes_for(prog.dispatches[i]);
-                            const uint64_t slot =
-                                ex.staging_pool.slot(static_cast<uint32_t>(b),
-                                                     static_cast<uint32_t>(i));
-                            ex.staging_pool.offsets[slot] = cur;
-                            ex.staging_pool.bytes[slot] = static_cast<uint32_t>(need);
-                            cur += (need + 15ull) & ~15ull;
+                if (cur > 0) {
+                    hipError_t perr2 = hipMalloc(&ex.staging_pool.device, cur);
+                    if (perr2 != hipSuccess) {
+                        if (ex.dispatch_staging != nullptr) {
+                            shelf::gpu::discard_cleanup_result(hipFree(ex.dispatch_staging));
+                            ex.dispatch_staging = nullptr;
+                            ex.dispatch_staging_bytes = 0;
                         }
-                    }
-                    if (cur > 0) {
-                        hipError_t perr = hipMalloc(&ex.staging_pool.device, cur);
-                        if (perr != hipSuccess) {
-                            if (ex.dispatch_staging != nullptr) {
-                                shelf::gpu::discard_cleanup_result(hipFree(ex.dispatch_staging));
-                                ex.dispatch_staging = nullptr;
-                                ex.dispatch_staging_bytes = 0;
-                            }
-                            if (ex.host_dispatch_staging != nullptr) {
-                                shelf::gpu::discard_cleanup_result(hipHostFree(ex.host_dispatch_staging));
-                                ex.host_dispatch_staging = nullptr;
-                            }
-                            shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
-                            return Status::hip_error("hipMalloc staging_pool",
-                                                     hipGetErrorString(perr), __FILE__, __LINE__);
+                        if (ex.host_dispatch_staging != nullptr) {
+                            shelf::gpu::discard_cleanup_result(hipHostFree(ex.host_dispatch_staging));
+                            ex.host_dispatch_staging = nullptr;
                         }
-                        ex.staging_pool.pool_bytes = cur;
+                        shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+                        return Status::hip_error("hipMalloc staging_pool",
+                                                 hipGetErrorString(perr2), __FILE__, __LINE__);
                     }
+                    ex.staging_pool.pool_bytes = cur;
                 }
             }
         }
@@ -2897,7 +3081,25 @@ Result<Executor> create_executor(
         shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
     }
 
+    if (plan.post_create) {
+        Status post_st = plan.post_create(ex);
+        if (!post_st.ok()) return post_st;
+    }
+
     return ex;
+}
+
+Result<Executor> create_executor(
+    ExecutorModelInput&& input,
+    SequenceSlotPool& sequence_pool,
+    GdnStatePool& gdn_state_pool,
+    PagedKVPool& kv_pool,
+    gpu::GpuArena& arena,
+    const ExecutorConfig& config) {
+    auto plan_res = plan_executor(std::move(input), sequence_pool.max_sequences(), config);
+    if (!plan_res.ok()) return plan_res.status();
+    return create_executor_from_plan(
+        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
 }
 
 Result<BatchExecutionOutput> complete_batch(

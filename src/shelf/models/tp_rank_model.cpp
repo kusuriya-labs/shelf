@@ -106,6 +106,12 @@ public:
         return qmoe::exl3_linear_shape(model_.weights());
     }
 
+    shelf::Result<q35::ExecutorPlan> plan_executor(
+        std::uint32_t max_sequences,
+        const q35::ExecutorConfig& config) const override {
+        return plan_moe_model_executor(model_, max_sequences, config);
+    }
+
     shelf::Result<q35::Executor> create_executor(
         q35::SequenceSlotPool& sequence_pool, q35::GdnStatePool& gdn_state_pool,
         q35::PagedKVPool& kv_pool, gpu::GpuArena& arena,
@@ -352,6 +358,29 @@ public:
                                           model_.text_config().hidden_size);
     }
 
+    Result<q35::ExecutorPlan> plan_executor(
+        std::uint32_t max_sequences,
+        const q35::ExecutorConfig& config) const override {
+        auto plan_res = plan_qwen4exp_model_executor(model_, max_sequences, config);
+        if (!plan_res.ok()) return plan_res.status();
+        q35::ExecutorPlan plan = plan_res.release();
+        if (cache_ != nullptr) {
+            auto prev = std::move(plan.post_create);
+            auto cache = cache_;
+            plan.post_create = [prev = std::move(prev), cache](q35::Executor& ex) -> Status {
+                if (prev) {
+                    Status st = prev(ex);
+                    if (!st.ok()) return st;
+                }
+                ex.after_batch = [cache](hipStream_t stream) {
+                    return cache->step(stream);
+                };
+                return Status::make_ok();
+            };
+        }
+        return plan;
+    }
+
     Result<q35::Executor> create_executor(
         q35::SequenceSlotPool& sequence_pool, q35::GdnStatePool& gdn_state_pool,
         q35::PagedKVPool& kv_pool, gpu::GpuArena& arena,
@@ -425,12 +454,9 @@ void release_prefetched_qwen4exp_ple_table() {
     prefetched_ple.clear();
 }
 
-Result<q35::Executor> create_qwen4exp_model_executor(
+Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
     const qwen4exp::Qwen4ExpModel& model,
-    q35::SequenceSlotPool& sequence_pool,
-    q35::GdnStatePool& gdn_state_pool,
-    q35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
+    std::uint32_t max_sequences,
     const q35::ExecutorConfig& config) {
     const auto& cfg = model.text_config();
     qwen4exp::Qwen4ExpLowerOptions options;
@@ -468,46 +494,60 @@ Result<q35::Executor> create_qwen4exp_model_executor(
     input.ple_conv_layers = state_layouts.ple_conv.num_ple_states;
     input.ple_conv_channels = state_layouts.ple_conv.channels;
 
-    auto executor = q35::create_executor(std::move(input), sequence_pool, gdn_state_pool,
-                                         kv_pool, arena, config);
-    if (!executor.ok()) return executor.status();
+    auto plan_res = q35::plan_executor(std::move(input), max_sequences, config);
+    if (!plan_res.ok()) return plan_res.status();
+    q35::ExecutorPlan plan = plan_res.release();
     if (state_layouts.uses_ple_conv) {
         const auto& ple_table = model.ple_table();
-        auto runtime = qwen4exp::PleInputRuntime::create(
-            ple_table, static_cast<std::uint32_t>(cfg.hidden_size));
-        if (runtime == nullptr) {
-            return Status::invalid_state("PLE input runtime is empty", __FILE__, __LINE__);
-        }
-        executor.value().external_input_preparer =
-            [runtime](const ::shelf::scheduling::ScheduledBatch& batch,
-                      std::vector<bf16_t>& out) {
-                return runtime->prepare(batch, out);
-            };
-        executor.value().external_prefix_restore =
-            [runtime](::shelf::state::SequenceSlotId slot,
-                      std::span<const int32_t> tokens) {
-                return runtime->seed(slot, tokens);
-            };
-        executor.value().external_input_stateless =
-            [ple_table](std::span<const std::int32_t> prefix_tail,
-                        std::span<const std::int32_t> tokens,
-                        std::vector<bf16_t>& out) {
-                std::vector<std::int32_t> tail(prefix_tail.begin(), prefix_tail.end());
-                auto rows = ple_table->gather_bf16_stateless(tail, tokens);
-                if (!rows.ok()) return rows.status();
-                out = std::move(rows.value());
-                return Status::make_ok();
-            };
+        const std::uint32_t hidden = static_cast<std::uint32_t>(cfg.hidden_size);
+        plan.post_create = [ple_table, hidden](q35::Executor& ex) -> Status {
+            auto runtime = qwen4exp::PleInputRuntime::create(ple_table, hidden);
+            if (runtime == nullptr) {
+                return Status::invalid_state("PLE input runtime is empty", __FILE__, __LINE__);
+            }
+            ex.external_input_preparer =
+                [runtime](const ::shelf::scheduling::ScheduledBatch& batch,
+                          std::vector<bf16_t>& out) {
+                    return runtime->prepare(batch, out);
+                };
+            ex.external_prefix_restore =
+                [runtime](::shelf::state::SequenceSlotId slot,
+                          std::span<const int32_t> tokens) {
+                    return runtime->seed(slot, tokens);
+                };
+            ex.external_input_stateless =
+                [ple_table](std::span<const std::int32_t> prefix_tail,
+                            std::span<const std::int32_t> tokens,
+                            std::vector<bf16_t>& out) {
+                    std::vector<std::int32_t> tail(prefix_tail.begin(), prefix_tail.end());
+                    auto rows = ple_table->gather_bf16_stateless(tail, tokens);
+                    if (!rows.ok()) return rows.status();
+                    out = std::move(rows.value());
+                    return Status::make_ok();
+                };
+            return Status::make_ok();
+        };
     }
-    return executor;
+    return plan;
 }
 
-Result<q35::Executor> create_moe_model_executor(
-    const qmoe::Qwen35MoeModel& model,
+Result<q35::Executor> create_qwen4exp_model_executor(
+    const qwen4exp::Qwen4ExpModel& model,
     q35::SequenceSlotPool& sequence_pool,
     q35::GdnStatePool& gdn_state_pool,
     q35::PagedKVPool& kv_pool,
     gpu::GpuArena& arena,
+    const q35::ExecutorConfig& config) {
+    auto plan_res = plan_qwen4exp_model_executor(
+        model, sequence_pool.max_sequences(), config);
+    if (!plan_res.ok()) return plan_res.status();
+    return q35::create_executor_from_plan(
+        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
+}
+
+Result<q35::ExecutorPlan> plan_moe_model_executor(
+    const qmoe::Qwen35MoeModel& model,
+    std::uint32_t max_sequences,
     const q35::ExecutorConfig& config) {
     std::uint32_t tp_size = 1u;
     std::uint32_t tp_rank = 0u;
@@ -558,8 +598,20 @@ Result<q35::Executor> create_moe_model_executor(
     input.model.embed_tokens = &model.weights().embed_tokens;
     input.lowered = lowered.release();
     input.layer_overrides = std::move(overrides);
-    return q35::create_executor(std::move(input), sequence_pool, gdn_state_pool, kv_pool, arena,
-                                config);
+    return q35::plan_executor(std::move(input), max_sequences, config);
+}
+
+Result<q35::Executor> create_moe_model_executor(
+    const qmoe::Qwen35MoeModel& model,
+    q35::SequenceSlotPool& sequence_pool,
+    q35::GdnStatePool& gdn_state_pool,
+    q35::PagedKVPool& kv_pool,
+    gpu::GpuArena& arena,
+    const q35::ExecutorConfig& config) {
+    auto plan_res = plan_moe_model_executor(model, sequence_pool.max_sequences(), config);
+    if (!plan_res.ok()) return plan_res.status();
+    return q35::create_executor_from_plan(
+        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
 }
 
 Result<std::unique_ptr<TpRankModel>> build_qwen4exp_tp_rank_model(
@@ -783,6 +835,12 @@ public:
         const std::uint32_t slots = requested == 0u ? 1u : requested;
         const auto layout = qwen35qsa_state_layout(model_.text_config(), max_context_tokens_);
         return ::shelf::state::qsa_key_state_pool_bytes(slots, layout).total();
+    }
+
+    shelf::Result<q35::ExecutorPlan> plan_executor(
+        std::uint32_t max_sequences,
+        const q35::ExecutorConfig& config) const override {
+        return qwen35qsa::plan_qwen35qsa_model_executor(model_, max_sequences, config);
     }
 
     shelf::Result<q35::Executor> create_executor(

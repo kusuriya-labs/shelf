@@ -111,12 +111,15 @@ std::size_t dflash2_spec_batch_context_bytes(const ::shelf::state::GdnStatePool&
                         align_up(2u * max_rows * sizeof(int32_t));
     total += dflash2_batch_tree_metadata_bytes(max_rows, tree_budget);
     total += align_up(max_rows * view.conv_slot_stride * sizeof(bf16_t));
+    total += 2u * align_up(max_rows * sizeof(uint32_t));
 
     const std::size_t states = view.num_gdn_states;
     const std::size_t dper = max_rows * static_cast<std::size_t>(view.num_v_heads) * view.head_v;
     const std::size_t kper = max_rows * static_cast<std::size_t>(view.num_v_heads) * view.head_k;
     const std::size_t aper = max_rows * static_cast<std::size_t>(view.num_v_heads);
-    total += align_up(states * (dper + kper + aper) * sizeof(float));
+    total += align_up(states * dper * sizeof(float)) +
+             align_up(states * kper * sizeof(float)) +
+             align_up(states * aper * sizeof(float));
     return total;
 }
 
@@ -124,7 +127,8 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
                                         std::size_t rows,
                                         std::size_t lm_head_k,
                                         std::size_t prefill_rows,
-                                        bool exl3_mul24_head) noexcept {
+                                        bool exl3_mul24_head,
+                                        bool quantized_linear) noexcept {
     const std::size_t hidden = config.hidden_size;
     const std::size_t intermediate = config.intermediate_size;
     const std::size_t q_features = config.attention_q_rows();
@@ -158,13 +162,15 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
         ::shelf::runtime::Int8ActivationWorkspaceLayout::make(act_k, static_cast<uint32_t>(draft));
     total += align_up(act_layout.codes_bytes()) + align_up(act_layout.scales_bytes());
 
-    const std::size_t linear_rows = std::max(rows, ctx_rows);
-    const auto linear_layout = ::shelf::runtime::Int8ActivationWorkspaceLayout::make(
-        static_cast<uint32_t>(std::max({hidden, intermediate, config.tap_feature_size()})),
-        static_cast<uint32_t>(linear_rows));
-    total += align_up(linear_layout.codes_bytes()) + align_up(linear_layout.scales_bytes());
-    total += align_up(std::max(rows * 4u, ctx_rows) *
-                      std::max({hidden, intermediate, q_features, kv_features}) * sizeof(float));
+    if (quantized_linear) {
+        const std::size_t linear_rows = std::max(rows, ctx_rows);
+        const auto linear_layout = ::shelf::runtime::Int8ActivationWorkspaceLayout::make(
+            static_cast<uint32_t>(std::max({hidden, intermediate, config.tap_feature_size()})),
+            static_cast<uint32_t>(linear_rows));
+        total += align_up(linear_layout.codes_bytes()) + align_up(linear_layout.scales_bytes());
+        total += align_up(std::max(rows * 4u, ctx_rows) *
+                          std::max({hidden, intermediate, q_features, kv_features}) * sizeof(float));
+    }
 
     total += align_up(rows * (sizeof(uint32_t) + sizeof(int32_t) +
                               sizeof(::shelf::kernel::DFlash2RequestDescriptor)));
@@ -178,16 +184,15 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
                                    std::size_t lm_head_k,
                                    uint32_t sessions,
                                    std::size_t prefill_rows,
-                                   bool exl3_mul24_head) noexcept {
+                                   bool exl3_mul24_head,
+                                   bool quantized_linear) noexcept {
     DFlash2Footprint footprint;
     footprint.draft_weights = draft_weights_bytes;
     footprint.draft_scratch =
         dflash2_draft_scratch_bytes(
             config,
             rows_for(config, spec_config.num_drafts, sessions, spec_config.tree_budget),
-            lm_head_k, prefill_rows, exl3_mul24_head);
-    // Serve sessions skip the decoder-private history / compact log; one decoder's
-    // worth stays in spec_batch so the single-request path is still covered.
+            lm_head_k, prefill_rows, exl3_mul24_head, quantized_linear);
     footprint.session_slot =
         dflash2_context_state_bytes(config) +
         dflash2_spec_workspace_bytes(spec_config, pool, /*step_buffers=*/false,
@@ -196,10 +201,15 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
         kDFlash2SpecMaxVerifyRows,
         (sessions == 0u ? 1u : sessions) *
             dflash2_session_rows(config.block_size == 0u ? 1u : config.block_size, spec_config.num_drafts, spec_config.tree_budget));
-    footprint.spec_batch =
-        dflash2_spec_batch_context_bytes(pool, batch_rows, spec_config.tree_budget) +
-        (dflash2_spec_workspace_bytes(spec_config, pool, true, true) -
-         dflash2_spec_workspace_bytes(spec_config, pool, false, false));
+    const std::size_t rec_snapshot_bytes = align_up(spec_gdn_recurrent_bytes(pool));
+    const std::size_t batch_ctx_bytes =
+        dflash2_spec_batch_context_bytes(pool, batch_rows, spec_config.tree_budget);
+    const std::size_t step_only_bytes =
+        dflash2_spec_workspace_bytes(spec_config, pool, /*step_buffers=*/true,
+                                     /*rec_snapshot=*/false) -
+        dflash2_spec_workspace_bytes(spec_config, pool, /*step_buffers=*/false,
+                                     /*rec_snapshot=*/false);
+    footprint.spec_batch = rec_snapshot_bytes + std::max(batch_ctx_bytes, step_only_bytes);
     footprint.sessions = sessions == 0u ? 1u : sessions;
     return footprint;
 }
