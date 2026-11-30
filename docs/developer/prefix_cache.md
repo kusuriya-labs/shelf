@@ -119,7 +119,7 @@ restore 後の token 数は `done.restored_tokens` に入る。
 save は page 揃え位置でのみ発生する。radix では次の 3 種類である。
 
 - 入力末尾の直前の page 境界（tail）: `align_down(input_len - 1, page_tokens)`。
-  scheduler は prefill をこの位置で区切り、`save_input_boundary` が input prefix を
+  scheduler は原則として prefill をこの位置で区切り、`save_input_boundary` が input prefix を
   保存する。同一入力の再実行を restore できるようにするための点である。
   slot ではこの点だけを保存する。
 - 入力末尾（input end）: sequence position が入力長と一致し、page 揃えである場合。
@@ -129,11 +129,19 @@ save は page 揃え位置でのみ発生する。radix では次の 3 種類で
   prefill chunk 末端でしか作らないため、間隔は下限として働く。restore 位置が
   間隔の倍数でなくても発火する。`0` を指定すると定期 checkpoint を作らない。
 
+通常の radix で出力上限が 1 token 以下の場合、既存の entry から復元し、そこから
+新しい枝に進む要求では、ページに揃わない入力の tail 分割を見送る。初回の全長
+prefill、途中の分岐点を新規保存する要求、slot、DFlash2 はこれまで通り tail を保存する。
+枝の再利用は「復元した entry と次の 1 ページ」の指紋を直近の 64 枠で判定する。
+同じ枝が再び現れた場合は tail を保存し、次からより深い位置を復元できる。
+指紋は保存の要否だけに使い、復元時の token 照合や state の位置判定には使わない。
+
 decode では最終 prefill の完了時に capture を開始し、各 step 後に position が
 page 境界を新しく通過するたびに family state を capture slot へ copy する。
 出力末尾は EOS / `max_new_tokens` で終了し、capture 位置が最終 page 境界と一致するとき、
 `sequence.position` が commit 済みの token 列を `save_output_tail` で entry 化する。
 cancel などで境界が一致しない場合は capture を解放して保存しない。
+通常生成で出力上限が 1 token 以下の場合は decode がなく、rolling capture を開始しない。
 
 save の失敗で entry を作らない場合も、既存 entry は残す。`min_prefix_tokens`（64）未満は
 保存しない。
