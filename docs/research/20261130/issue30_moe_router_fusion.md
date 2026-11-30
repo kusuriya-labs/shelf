@@ -37,7 +37,7 @@ R9700 (`gfx1201`)、ROCm 10.2、Release、HIP Graph 有効のビルド。A は `
 
 ## 検証と実行記録
 
-- Class 0: Release ビルド、`ctest -L '^cpu$'` は 162/162 PASS、skip なし。`check_kernel_spills.py` に device 側 assembly を明示させ、カーネルのメタデータ未検出を失敗にした。新しい 256 / 512 スレッド版はともに VGPR 43、SGPR 52、spill 0、private 0 B、LDS 2624 B。
+- Class 0: Release ビルド、`ctest -L '^cpu$'` は 162/162 PASS（外部モデルディレクトリが必要な PLaMo 3 と Qwen4Exp の 2 件は環境変数・モデル不在で skip、本変更とは無関係）。`check_kernel_spills.py` に device 側 assembly を明示させ、カーネルのメタデータ未検出を失敗にした。新しい 256 / 512 スレッド版はともに VGPR 43、SGPR 52、spill 0、private 0 B、LDS 2624 B。
 - Class 1: router、grouped linear、combine、lowering、executor、rows parity、1 層 E2E の 7 件が PASS。1 層 E2E の LFS オブジェクトが実験用リモートになかったため、リポジトリの `tools/moe_layer_oracle_fixture.py` で HF f64 参照を再生成して使用した。追加の router テストでは 1、2、4、8、9、15、16 行を HIP Graph に capture/replay し、同値・非有限値、選択 expert/weight、頻度、スロット配置、padding を照合した。既存の 64/65/512 行のテストも PASS。
 - 実モデルの teacher-forced 6 位置で B=1/4/16 のいずれも平均 KL=0、logits 最大絶対差=0。`quality` が保存する各位置の第 1 系列の全語彙 logits は、A/B のダンプファイルとしてもバイト一致した。
 - 実験 `exp-issue30-moe-router`。baseline プロファイルの run は `run-20261130T134347Z-a47fd2c9`、候補は `run-20261130T140652Z-728cb928`。プロファイルの job は A `job-20261130T135641Z-d5283a65`、B `job-20261130T141934Z-cfc1e576`。
