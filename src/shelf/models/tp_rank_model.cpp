@@ -850,7 +850,7 @@ Status select_tp_rank_model(q35r::TpCoordinatorConfig& config) {
     auto family = probe_model_dir(config.model_dir);
     if (!family.ok()) return family.status();
     if (family.value() == ModelFamily::Inkling2)
-        return Status::unsupported("inkling2: host checkpoint only", __FILE__, __LINE__);
+        return Status::unsupported("inkling2: tensor/expert parallel is not supported", __FILE__, __LINE__);
     config.combine_backend =
         (family.value() == ModelFamily::Dense ||
          family.value() == ModelFamily::Qwen4Exp)

@@ -28,7 +28,8 @@ ModelInfo make_model_info(const LoadedModel& model) {
     const auto topology = shelf::qwen_hybrid::count_layer_topology(text_config);
     const ModelFamily family = model.family();
 
-    info.family_name = family == ModelFamily::HunyuanDense
+    info.family_name = family == ModelFamily::Inkling2 ? "inkling2"
+        : family == ModelFamily::HunyuanDense
         ? "hunyuan_v1_dense"
         : (family == ModelFamily::Plamo3
                ? "plamo3"

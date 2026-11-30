@@ -53,7 +53,7 @@ Result<std::optional<Config>> probe_config(const std::string& dir) {
             !t.at("use_value_norm_no_gamma").get<bool>() || t.value("loop_share_cache", false) ||
             (t.contains("loop_num_passes") && !t.at("loop_num_passes").is_null()) ||
             t.value("tie_word_embeddings", false) || t.value("pre_norm_pre_affine", false) ||
-            t.value("final_norm_pre_affine", false))
+            t.value("final_norm_pre_affine", false) || t.value("scoring_func", "sigmoid") != "sigmoid")
             return Status::unsupported("inkling2: unsupported text topology", __FILE__, __LINE__);
         Config c{};
         c.hidden = dimension(t, "hidden_size");

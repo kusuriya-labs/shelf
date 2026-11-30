@@ -22,6 +22,7 @@
 namespace shelf::models {
 
 const shelf::qwen_hybrid::QwenHybridConfig& LoadedModel::hybrid_config() const noexcept {
+    if (inkling2_ != nullptr) return inkling2_geometry_;
     if (hunyuan_ != nullptr) return hunyuan_->hybrid;
     if (plamo_ != nullptr) return plamo_->hybrid;
     if (qwen4exp_ != nullptr) {
@@ -39,6 +40,7 @@ const shelf::qwen_hybrid::QwenHybridConfig& LoadedModel::hybrid_config() const n
 }
 
 const shelf::weights::MatrixWeight& LoadedModel::embed_tokens() const noexcept {
+    if (inkling2_ != nullptr) return inkling2_->embedding();
     if (hunyuan_ != nullptr) return hunyuan_->weights.embed_tokens;
     if (plamo_ != nullptr) return plamo_->weights.embed_tokens;
     if (qwen4exp_ != nullptr) return qwen4exp_->weights().embed_tokens;
@@ -47,6 +49,7 @@ const shelf::weights::MatrixWeight& LoadedModel::embed_tokens() const noexcept {
 }
 
 const shelf::weights::MatrixWeight& LoadedModel::lm_head() const noexcept {
+    if (inkling2_ != nullptr) return inkling2_->lm_head();
     if (hunyuan_ != nullptr) return hunyuan_->weights.lm_head;
     if (plamo_ != nullptr) return plamo_->weights.lm_head;
     if (qwen4exp_ != nullptr) return qwen4exp_->weights().lm_head;
@@ -63,9 +66,28 @@ Result<LoadedModel> LoadedModel::load(
 
     auto family_result = probe_model_dir(model_dir);
     if (!family_result.ok()) return family_result.status();
-    if (family_result.value() == ModelFamily::Inkling2)
-        return Status::unsupported("inkling2: host checkpoint only", __FILE__, __LINE__);
     LoadedModel out;
+    if (family_result.value() == ModelFamily::Inkling2) {
+        shelf::qwen35::Qwen35LoadOptions options;
+        options.verify_quantized_payload_crc = verify_payload_crc;
+        options.load_mtp_layers = load_mtp;
+        auto loaded = load_model_weights(model_dir, arena, stream, options);
+        if (!loaded.ok()) return loaded.status();
+        out.inkling2_ = std::make_shared<shelf::inkling2::ModelWeights>(
+            std::get<shelf::inkling2::ModelWeights>(loaded.release()));
+        const auto& c = out.inkling2_->config();
+        auto& h = out.inkling2_geometry_;
+        h.vocab_size = c.unpadded_vocab;
+        h.hidden_size = c.hidden;
+        h.num_hidden_layers = shelf::inkling2::visits(c).size();
+        h.num_attention_heads = c.full.query;
+        h.num_key_value_heads = c.full.kv;
+        h.attention_head_dim = c.full.dim;
+        h.rms_norm_eps = c.norm_eps;
+        h.layer_types.assign(h.num_hidden_layers, 1);
+        h.declared_model_type = "inkling2_loop";
+        return out;
+    }
     if (family_result.value() == ModelFamily::HunyuanDense) {
         if (load_mtp) {
             return Status::unsupported("hunyuan_v1_dense has no MTP block", __FILE__, __LINE__);
@@ -279,6 +301,7 @@ std::size_t LoadedModel::executor_reserve_bytes(std::size_t max_batch_rows,
                                                 std::size_t target_hidden_tap_count,
                                                 std::size_t tp_size,
                                                 std::size_t max_context_tokens) const {
+    if (inkling2_ != nullptr) return 0;
     shelf::qwen35::ExecutorConfig reserve_config;
     reserve_config.max_batch_rows = static_cast<std::uint32_t>(max_batch_rows);
     reserve_config.max_scheduled_requests = static_cast<std::uint32_t>(max_scheduled_requests);
@@ -344,6 +367,8 @@ Result<shelf::qwen35::Executor> LoadedModel::create_executor(
     gpu::GpuArena& arena,
     const shelf::qwen35::ExecutorConfig& config) const {
 
+    if (inkling2_ != nullptr)
+        return Status::unsupported("inkling2: use create_inkling2_executor", __FILE__, __LINE__);
     if (hunyuan_ != nullptr) {
         if (config.tp != nullptr || config.stage.enabled || config.target_hidden_tap_count != 0 ||
             config.emit_normed_token_hidden || config.external_hidden_input) {
@@ -430,6 +455,13 @@ Result<shelf::qwen35::Executor> LoadedModel::create_executor(
     }
     return create_moe_model_executor(
         *moe_, sequence_pool, gdn_state_pool, kv_pool, arena, resolved);
+}
+
+Result<shelf::inkling2::Executor> LoadedModel::create_inkling2_executor(
+    gpu::GpuArena& arena, std::size_t max_tokens, hipStream_t stream) const {
+    if (inkling2_ == nullptr)
+        return Status::unsupported("not an inkling2 model", __FILE__, __LINE__);
+    return shelf::inkling2::Executor::create(inkling2_, arena, max_tokens, stream);
 }
 
 namespace {

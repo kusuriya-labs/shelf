@@ -19,7 +19,7 @@ namespace {
 Result<ModelClass> to_model_class(ModelFamily family) {
     switch (family) {
         case ModelFamily::Inkling2:
-            return Status::unsupported("inkling2: host checkpoint only", __FILE__, __LINE__);
+            return Status::unsupported("inkling2: the shared batch scheduler is not supported", __FILE__, __LINE__);
         case ModelFamily::Dense: return ModelClass::Dense;
         case ModelFamily::Moe: return ModelClass::Moe;
         case ModelFamily::Qsa: return ModelClass::Qsa;

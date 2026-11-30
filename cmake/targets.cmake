@@ -487,6 +487,8 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/config.cpp
     src/shelf/models/inkling2/checkpoint.cpp
     src/shelf/models/inkling2/reference.cpp
+    src/shelf/models/inkling2/gpu_ops.hip
+    src/shelf/models/inkling2/executor.cpp
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
@@ -506,6 +508,7 @@ target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src
 target_include_directories(shelf_models SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 target_link_libraries(shelf_models PUBLIC shelf_qwen35 shelf_qwen35_runtime shelf_qwen35moe shelf_qwen35qsa shelf_qwen4exp shelf_gpu)
 target_compile_options(shelf_models PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
+shelf_set_hip_archs(shelf_models)
 
 # Family-neutral speculative drafter runtime (MTP). The lowering of a family's MTP
 # block stays in that family; the drafter graph, reserve, snapshot and batch step are
@@ -551,6 +554,7 @@ endif()
 # Execution orchestration above the model layer. It resolves a request through
 # shelf::models and drives shelf::runtime; the application only sees its public API.
 add_library(shelf_engine STATIC
+    src/shelf/engine/inkling2_generation.cpp
     src/shelf/engine/compute_session.hip
     src/shelf/engine/speculation.hip
     src/shelf/engine/serve.hip

@@ -116,7 +116,7 @@ Result<TextPlan> read_text_plan(const std::string& dir, const Config& c) {
             for (auto s : {"attn.wk_dv.weight", "attn.wv_dv.weight"}) add(s, {kv, d});
             add("attn.q_l2_clip.scale", {h.query, h.dim});
             add("attn.rel_l2_clip.scale", {h.query, c.d_rel});
-            add("attn.rel_logits_proj.proj", {c.d_rel, c.extent});
+            add("attn.rel_logits_proj.proj", {c.d_rel, c.local[i] ? c.window : c.extent});
             if (c.local[i]) add("attn_norm.weight", {d});
             else for (auto s : {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"})
                 add(s, {d});

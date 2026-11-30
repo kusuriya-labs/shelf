@@ -300,7 +300,7 @@ Result<PipelineStageModelBuilder> select_pipeline_stage_model(const std::string&
     const auto family = probe_model_dir(model_dir);
     if (!family.ok()) return family.status();
     if (family.value() == ModelFamily::Inkling2)
-        return Status::unsupported("inkling2: host checkpoint only", __FILE__, __LINE__);
+        return Status::unsupported("inkling2: pipeline parallel is not supported", __FILE__, __LINE__);
     if (family.value() == ModelFamily::HunyuanDense)
         return Status::unsupported("hunyuan_v1_dense: runtime path is not connected", __FILE__, __LINE__);
     if (family.value() == ModelFamily::Plamo3)
