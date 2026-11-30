@@ -71,6 +71,7 @@ struct Region {
     uint8_t *base = nullptr;
     size_t size = 0;
     size_t cursor = 0;
+    size_t peak = 0;
     void *next(size_t length);
 };
 

@@ -493,6 +493,20 @@ Mat decode_experts(Ops &op, int layer, Mat latent, const Plan *plan, hipStream_t
     return output;
 }
 
+Mat start_shared_experts(Ops &op, const std::string &name, Mat x) {
+    auto &gpu = op.gpu;
+    int rank = op.rank;
+    checked(hipEventSynchronize(gpu.local_done[rank]));
+    gpu.record_event(gpu.local_ready[rank], rank, op.stream);
+    checked(hipStreamWaitEvent(gpu.local_expert[rank], gpu.local_ready[rank], 0));
+    Region region{op.arena.base, op.arena.size, op.arena.cursor};
+    Ops shared_op(gpu, rank, region, gpu.local_expert[rank]);
+    Mat shared = feedforward(shared_op, name, x);
+    op.arena.cursor = region.peak;
+    gpu.record_event(gpu.local_done[rank], rank, gpu.local_expert[rank]);
+    return shared;
+}
+
 template<class Plan>
 Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent, const Hy4Route *picks) {
     auto &gpu = op.gpu;
@@ -513,16 +527,8 @@ Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent,
     if (gpu.tp_size > 1) {
         Mat shared{};
         bool overlap = !capture;
-        if (overlap) {
-            checked(hipEventSynchronize(gpu.local_done[rank]));
-            gpu.record_event(gpu.local_ready[rank], rank, op.stream);
-            checked(hipStreamWaitEvent(gpu.local_expert[rank], gpu.local_ready[rank], 0));
-            const size_t shared_ws = size_t(x.rows) * (200u << 10) + (1u << 20);
-            Region shared_region{static_cast<uint8_t *>(op.arena.next(shared_ws)), shared_ws};
-            Ops shared_op(gpu, rank, shared_region, gpu.local_expert[rank]);
-            shared = feedforward(shared_op, prefix + "shared_experts", x);
-            gpu.record_event(gpu.local_done[rank], rank, gpu.local_expert[rank]);
-        }
+        if (overlap)
+            shared = start_shared_experts(op, prefix + "shared_experts", x);
         auto *result_f32 = static_cast<float *>(op.arena.next(size_t(x.rows) * 1536 * sizeof(float)));
         Mat result = decode_experts(op, layer, latent, reinterpret_cast<Plan *>(packets), op.stream, result_f32);
         gpu.tp_sum_f32(result.p, result_f32, rank, result.bytes(), capture);
@@ -788,17 +794,8 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
             active |= 1u << owner;
     Mat shared{};
     bool overlap_shared = gpu.tp_size > 1 && !op.capture;
-    if (overlap_shared) {
-        checked(hipEventSynchronize(gpu.local_done[op.rank]));
-        gpu.record_event(gpu.local_ready[op.rank], op.rank, op.stream);
-        checked(hipStreamWaitEvent(gpu.local_expert[op.rank], gpu.local_ready[op.rank], 0));
-        const size_t shared_ws = std::max(size_t(x.rows) * (80u << 10) + (8u << 20),
-                                          size_t(x.rows) * (200u << 10) + (1u << 20));
-        Region shared_region{static_cast<uint8_t *>(op.arena.next(shared_ws)), shared_ws};
-        Ops shared_op(gpu, op.rank, shared_region, gpu.local_expert[op.rank]);
-        shared = feedforward(shared_op, p + "shared_experts", x);
-        gpu.record_event(gpu.local_done[op.rank], op.rank, gpu.local_expert[op.rank]);
-    }
+    if (overlap_shared)
+        shared = start_shared_experts(op, p + "shared_experts", x);
     Mat result = op.mat(x.rows, 1536);
     float *result_f32 = gpu.tp_size > 1 ? static_cast<float *>(op.arena.next(size_t(x.rows) * 1536 * sizeof(float)))
                                         : nullptr;

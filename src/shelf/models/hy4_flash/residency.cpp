@@ -25,6 +25,7 @@ void *Region::next(size_t length) {
     if (start > size || length > size - start)
         throw std::runtime_error("作業域の容量が不足しています");
     cursor = start + length;
+    peak = std::max(peak, cursor);
     return base + start;
 }
 int Residency::parse_draft_tokens(std::string_view value) {
