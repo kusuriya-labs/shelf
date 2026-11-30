@@ -21,6 +21,14 @@ inline bool moe_b1_opt_enabled() noexcept {
     return enabled;
 }
 
+inline bool moe_persistent_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHELF_MOE_PERSISTENT");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
 struct HostExecutionContext;
 
 // The plan arrays of one routing round, read out of the program workspace range the binding
@@ -132,6 +140,13 @@ Result<OptimizedLaunchResult> try_launch_moe_router_plan_fused(
     hipStream_t stream);
 
 Result<OptimizedLaunchResult> try_launch_moe_gate_up_swiglu(
+    const ::shelf::runtime::Program& program,
+    size_t dispatch_index,
+    size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     const ::shelf::runtime::Program& program,
     size_t dispatch_index,
     size_t dispatch_end,

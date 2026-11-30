@@ -8,6 +8,7 @@
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/fused/moe/combine.h>
+#include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/kernels/fused/moe/router.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
@@ -17,6 +18,7 @@
 #include <shelf/quantization/quantization_types.h>
 #include <hip/hip_bf16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -1168,6 +1170,303 @@ Result<OptimizedLaunchResult> try_launch_moe_gate_up_swiglu(
     record_optimized_op();
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+}
+
+Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
+    const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
+    hipStream_t stream) {
+    static const bool diag_disabled = std::getenv("SHELF_OP_DUMP") != nullptr ||
+        std::getenv("SHELF_OP_SYNC") != nullptr ||
+        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
+    if (!moe_persistent_enabled() || diag_disabled || ctx.tp_active ||
+        ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
+        ctx.actual_rows != 1u || ctx.weights == nullptr ||
+        ctx.moe_persistent_ctrl == nullptr ||
+        ctx.moe_persistent_ctrl_bytes < sizeof(::shelf::kernel::MoePersistentCtrl) ||
+        !::shelf::runtime::is_target_execution_class(program.execution_class) ||
+        program.execution_class == ::shelf::runtime::ExecutionClass::PREFILL)
+        return kNone;
+    if (index + 16u > end) return kNone;
+    if (!::shelf::kernel::moe_b1_persistent_m1_supported()) return kNone;
+
+    const auto& d0 = program.dispatches[index + 0u];
+    const auto& d1 = program.dispatches[index + 1u];
+    const auto& d2 = program.dispatches[index + 2u];
+    const auto& d3 = program.dispatches[index + 3u];
+    const auto& d4 = program.dispatches[index + 4u];
+    const auto& d5 = program.dispatches[index + 5u];
+    const auto& d6 = program.dispatches[index + 6u];
+    const auto& d7 = program.dispatches[index + 7u];
+    const auto& d8 = program.dispatches[index + 8u];
+    const auto& d9 = program.dispatches[index + 9u];
+    const auto& d10 = program.dispatches[index + 10u];
+    const auto& d11 = program.dispatches[index + 11u];
+    const auto& d12 = program.dispatches[index + 12u];
+    const auto& d13 = program.dispatches[index + 13u];
+    const auto& d14 = program.dispatches[index + 14u];
+    const auto& d15 = program.dispatches[index + 15u];
+
+    if (d0.kernel_id != KernelId::LINEAR_BF16 || d0.input_count != 1u || d0.output_count != 1u ||
+        d1.kernel_id != KernelId::MOE_ROUTER || d1.input_count != 1u ||
+        d1.input_slots[0] != d0.output_slots[0] || d1.parameter_index1 != ::shelf::runtime::kNoParameter ||
+        d2.kernel_id != KernelId::MOE_PLAN_SCAN || d2.input_count != 0u ||
+        d2.parameter_index0 != ::shelf::runtime::kNoParameter ||
+        d3.kernel_id != KernelId::MOE_PLAN_SCATTER || d3.input_count != 0u ||
+        d4.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED || d4.input_count != 1u ||
+        d4.output_count != 1u || d4.input_slots[0] != d0.input_slots[0] ||
+        d4.host_weight_index != ::shelf::runtime::kNoWeight ||
+        d5.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED || d5.input_count != 1u ||
+        d5.output_count != 1u || d5.input_slots[0] != d0.input_slots[0] ||
+        d5.host_weight_index != ::shelf::runtime::kNoWeight ||
+        d6.kernel_id != KernelId::SWIGLU || d6.input_count != 2u || d6.output_count != 1u ||
+        d6.flags != 0u || d6.input_slots[0] != d4.output_slots[0] ||
+        d6.input_slots[1] != d5.output_slots[0] ||
+        d7.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED || d7.input_count != 1u ||
+        d7.output_count != 1u || d7.input_slots[0] != d6.output_slots[0] ||
+        d7.host_weight_index != ::shelf::runtime::kNoWeight ||
+        d8.kernel_id != KernelId::LINEAR_EXL3_INT8 || d8.input_count != 1u ||
+        d8.output_count != 1u || d8.input_slots[0] != d0.input_slots[0] ||
+        d9.kernel_id != KernelId::LINEAR_EXL3_INT8 || d9.input_count != 1u ||
+        d9.output_count != 1u || d9.input_slots[0] != d0.input_slots[0] ||
+        d10.kernel_id != KernelId::SWIGLU || d10.input_count != 2u || d10.output_count != 1u ||
+        d10.flags != 0u || d10.input_slots[0] != d8.output_slots[0] ||
+        d10.input_slots[1] != d9.output_slots[0] ||
+        d11.kernel_id != KernelId::LINEAR_EXL3_INT8 || d11.input_count != 1u ||
+        d11.output_count != 1u || d11.input_slots[0] != d10.output_slots[0] ||
+        d12.kernel_id != KernelId::LINEAR_BF16 || d12.input_count != 1u ||
+        d12.output_count != 1u || d12.input_slots[0] != d0.input_slots[0] ||
+        d13.kernel_id != KernelId::SIGMOID || d13.input_count != 1u || d13.output_count != 1u ||
+        d13.input_slots[0] != d12.output_slots[0] ||
+        d14.kernel_id != KernelId::MOE_COMBINE || d14.input_count != 3u ||
+        d14.output_count != 1u || d14.flags != 3u ||
+        d14.input_slots[0] != d7.output_slots[0] || d14.input_slots[1] != d11.output_slots[0] ||
+        d14.input_slots[2] != d13.output_slots[0] ||
+        d15.kernel_id != KernelId::RESIDUAL_ADD || d15.input_count != 2u || d15.output_count != 1u)
+        return kNone;
+
+    uint32_t res_slot = 0u;
+    if (d15.input_slots[0] == d14.output_slots[0])
+        res_slot = d15.input_slots[1];
+    else if (d15.input_slots[1] == d14.output_slots[0])
+        res_slot = d15.input_slots[0];
+    else
+        return kNone;
+
+    if (d1.scratch_slot != d2.scratch_slot || d1.scratch_slot != d3.scratch_slot ||
+        d1.scratch_slot != d4.scratch_slot || d1.scratch_slot != d5.scratch_slot ||
+        d1.scratch_slot != d7.scratch_slot || d1.scratch_slot != d14.scratch_slot)
+        return kNone;
+
+    const uint32_t dead_slots[12] = {
+        d0.output_slots[0], d4.output_slots[0], d5.output_slots[0], d6.output_slots[0],
+        d7.output_slots[0], d8.output_slots[0], d9.output_slots[0], d10.output_slots[0],
+        d11.output_slots[0], d12.output_slots[0], d13.output_slots[0], d14.output_slots[0]
+    };
+    for (size_t j = index + 16u; j < program.dispatches.size(); ++j) {
+        const auto& dj = program.dispatches[j];
+        for (uint32_t k = 0u; k < dj.input_count; ++k) {
+            for (uint32_t s = 0u; s < 12u; ++s) {
+                if (dj.input_slots[k] == dead_slots[s]) return kNone;
+            }
+        }
+    }
+
+    if (d0.weight_index >= ctx.weight_count || d4.weight_index >= ctx.weight_count ||
+        d5.weight_index >= ctx.weight_count || d7.weight_index >= ctx.weight_count ||
+        d8.weight_index >= ctx.weight_count || d9.weight_index >= ctx.weight_count ||
+        d11.weight_index >= ctx.weight_count || d12.weight_index >= ctx.weight_count)
+        return kNone;
+
+    const WeightSlot& rw = ctx.weights[d0.weight_index];
+    const WeightSlot& rgw = ctx.weights[d4.weight_index];
+    const WeightSlot& ruw = ctx.weights[d5.weight_index];
+    const WeightSlot& rdw = ctx.weights[d7.weight_index];
+    const WeightSlot& sgw = ctx.weights[d8.weight_index];
+    const WeightSlot& suw = ctx.weights[d9.weight_index];
+    const WeightSlot& sdw = ctx.weights[d11.weight_index];
+    const WeightSlot& scw = ctx.weights[d12.weight_index];
+
+    auto bf16_w_ok = [](const WeightSlot& w, uint32_t rows, uint32_t cols) {
+        return w.encoding == 0u && w.device_ptr != nullptr && w.codes == nullptr &&
+            w.scales == nullptr && w.experts == 1u && w.rows == rows && w.cols == cols &&
+            w.output_col_total == 0u;
+    };
+    constexpr uint8_t kMul24Spec = static_cast<uint8_t>(
+        ::shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16);
+    auto exl3_w_ok = [&](const WeightSlot& w, uint32_t experts, uint32_t rows, uint32_t cols) {
+        return w.encoding == 4u && w.compute_spec == kMul24Spec && w.device_ptr == nullptr &&
+            w.codes != nullptr && w.exl3_suh != nullptr && w.exl3_svh != nullptr &&
+            w.experts == experts && w.rows == rows && w.cols == cols && w.k_padded == cols &&
+            w.exl3_ka == 4u && w.exl3_half == 0u && !w.preshuffled && w.output_col_total == 0u;
+    };
+    if (!bf16_w_ok(rw, 256u, 2048u) || !bf16_w_ok(scw, 1u, 2048u) ||
+        !exl3_w_ok(rgw, 256u, 512u, 2048u) || !exl3_w_ok(ruw, 256u, 512u, 2048u) ||
+        !exl3_w_ok(rdw, 256u, 2048u, 512u) || !exl3_w_ok(sgw, 1u, 512u, 2048u) ||
+        !exl3_w_ok(suw, 1u, 512u, 2048u) || !exl3_w_ok(sdw, 1u, 2048u, 512u))
+        return kNone;
+
+    const Result<MoePlanView> plan_res = resolve_moe_plan(program, d1, ctx);
+    if (!plan_res.ok()) return plan_res.status();
+    const MoePlanView& plan = plan_res.value();
+    if (plan.tokens != 1u || plan.experts != 256u || plan.logit_experts != 256u ||
+        plan.top_k != 8u || plan.expert_begin != 0u || plan.group_capacity < 8u)
+        return kNone;
+
+    auto get_val = [&](uint32_t slot, ValueDType dt, ValueRowDomain dom, uint32_t feat,
+                       HostResolvedValue& v) {
+        const Result<HostResolvedValue> r = resolve_host_value(program, ValueId{slot}, ctx);
+        if (!r.ok()) return false;
+        v = r.value();
+        return v.dtype == dt && v.row_domain == dom && v.feature_count == feat &&
+            v.row_stride >= feat && v.ptr != nullptr;
+    };
+
+    HostResolvedValue v_post{}, v_res{}, v_out{}, v_logits{};
+    HostResolvedValue v_rg{}, v_ru{}, v_rd{}, v_sg{}, v_su{}, v_sd{};
+    if (!get_val(d0.input_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2048u, v_post) ||
+        !get_val(res_slot, ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2048u, v_res) ||
+        !get_val(d15.output_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2048u, v_out) ||
+        !get_val(d0.output_slots[0], ValueDType::F32, ValueRowDomain::TOKEN_ROWS, 256u, v_logits) ||
+        !get_val(d4.output_slots[0], ValueDType::BF16, ValueRowDomain::GROUPED_ROWS, 512u, v_rg) ||
+        !get_val(d5.output_slots[0], ValueDType::BF16, ValueRowDomain::GROUPED_ROWS, 512u, v_ru) ||
+        !get_val(d7.output_slots[0], ValueDType::BF16, ValueRowDomain::GROUPED_ROWS, 2048u, v_rd) ||
+        !get_val(d8.output_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 512u, v_sg) ||
+        !get_val(d9.output_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 512u, v_su) ||
+        !get_val(d11.output_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2048u, v_sd))
+        return kNone;
+    const Result<HostResolvedValue> v_slogit_res =
+        resolve_host_value(program, ValueId{d12.output_slots[0]}, ctx);
+    const Result<HostResolvedValue> v_sweight_res =
+        resolve_host_value(program, ValueId{d13.output_slots[0]}, ctx);
+    if (!v_slogit_res.ok() || !v_sweight_res.ok()) return kNone;
+    const HostResolvedValue v_slogit = v_slogit_res.value();
+    const HostResolvedValue v_sweight = v_sweight_res.value();
+    if ((v_slogit.dtype != ValueDType::BF16 && v_slogit.dtype != ValueDType::F32) ||
+        v_slogit.row_domain != ValueRowDomain::TOKEN_ROWS || v_slogit.feature_count != 1u ||
+        v_sweight.dtype != ValueDType::F32 ||
+        v_sweight.row_domain != ValueRowDomain::TOKEN_ROWS || v_sweight.feature_count != 1u)
+        return kNone;
+
+    struct Span { uintptr_t lo; uintptr_t hi; };
+    auto span_of = [](const HostResolvedValue& v, uint64_t rows, uint64_t elem) -> Span {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(v.ptr);
+        return {p, p + rows * v.row_stride * elem};
+    };
+    const Span s_post = span_of(v_post, 1u, 2u);
+    const Span s_res = span_of(v_res, 1u, 2u);
+    const Span s_out = span_of(v_out, 1u, 2u);
+    const Span s_rg = span_of(v_rg, plan.row_capacity, 2u);
+    const Span s_ru = span_of(v_ru, plan.row_capacity, 2u);
+    const Span s_rd = span_of(v_rd, plan.row_capacity, 2u);
+    const Span s_sg = span_of(v_sg, 1u, 2u);
+    const Span s_su = span_of(v_su, 1u, 2u);
+    const Span s_sd = span_of(v_sd, 1u, 2u);
+    const Span scratch_spans[6] = {s_rg, s_ru, s_rd, s_sg, s_su, s_sd};
+    for (uint32_t a = 0u; a < 6u; ++a) {
+        for (uint32_t b = a + 1u; b < 6u; ++b) {
+            if (moe_b1_gate_up::span_overlap(scratch_spans[a].lo, scratch_spans[a].hi,
+                                             scratch_spans[b].lo, scratch_spans[b].hi))
+                return kNone;
+        }
+        if (moe_b1_gate_up::span_overlap(scratch_spans[a].lo, scratch_spans[a].hi, s_post.lo, s_post.hi) ||
+            moe_b1_gate_up::span_overlap(scratch_spans[a].lo, scratch_spans[a].hi, s_res.lo, s_res.hi))
+            return kNone;
+    }
+    if (moe_b1_gate_up::span_overlap(s_rd.lo, s_rd.hi, s_out.lo, s_out.hi) ||
+        moe_b1_gate_up::span_overlap(s_sd.lo, s_sd.hi, s_out.lo, s_out.hi))
+        return kNone;
+    const auto& plan_range = program.workspace.ranges[d1.scratch_slot];
+    const uintptr_t plan_lo = reinterpret_cast<uintptr_t>(ctx.workspace + plan_range.offset);
+    const uintptr_t plan_hi = plan_lo + plan_range.bytes;
+    if (moe_b1_gate_up::span_overlap(plan_lo, plan_hi, s_out.lo, s_out.hi))
+        return kNone;
+    for (uint32_t a = 0u; a < 6u; ++a) {
+        if (moe_b1_gate_up::span_overlap(plan_lo, plan_hi, scratch_spans[a].lo, scratch_spans[a].hi))
+            return kNone;
+    }
+
+    const uint32_t shared_gu_scratch_rows = ctx.exl3_accum_bytes != 0ull
+        ? static_cast<uint32_t>(std::min<uint64_t>(ctx.exl3_accum_bytes / (512ull * 4ull), UINT32_MAX))
+        : 1u;
+    const uint32_t split_rows = ctx.splitk_tuning_rows != 0u ? ctx.splitk_tuning_rows : 1u;
+    const uint32_t shared_gu_splits = ::shelf::kernel::exl3_mul24_gemm_splits(
+        split_rows, 512u, 2048u, shared_gu_scratch_rows, 4u);
+    if (shared_gu_splits != 1u && shared_gu_splits != 2u) return kNone;
+
+    ::shelf::kernel::MoePersistentB1Args args{};
+    args.post_norm = static_cast<const ::shelf::bf16_t*>(v_post.ptr);
+    args.attention_residual = static_cast<const ::shelf::bf16_t*>(v_res.ptr);
+    args.layer_output = static_cast<::shelf::bf16_t*>(v_out.ptr);
+    args.router_weight = static_cast<const ::shelf::bf16_t*>(rw.device_ptr);
+    args.router_logits = static_cast<float*>(v_logits.ptr);
+    args.shared_scale_weight = static_cast<const ::shelf::bf16_t*>(scw.device_ptr);
+    args.routed_gate_trellis = static_cast<const uint8_t*>(rgw.codes);
+    args.routed_gate_suh = static_cast<const uint8_t*>(rgw.exl3_suh);
+    args.routed_gate_svh = static_cast<const uint8_t*>(rgw.exl3_svh);
+    args.routed_gate_trellis_stride = rgw.codes_batch_stride_bytes;
+    args.routed_gate_suh_stride = rgw.exl3_suh_batch_stride_bytes;
+    args.routed_gate_svh_stride = rgw.exl3_svh_batch_stride_bytes;
+    args.routed_up_trellis = static_cast<const uint8_t*>(ruw.codes);
+    args.routed_up_suh = static_cast<const uint8_t*>(ruw.exl3_suh);
+    args.routed_up_svh = static_cast<const uint8_t*>(ruw.exl3_svh);
+    args.routed_up_trellis_stride = ruw.codes_batch_stride_bytes;
+    args.routed_up_suh_stride = ruw.exl3_suh_batch_stride_bytes;
+    args.routed_up_svh_stride = ruw.exl3_svh_batch_stride_bytes;
+    args.routed_down_trellis = static_cast<const uint8_t*>(rdw.codes);
+    args.routed_down_suh = static_cast<const uint8_t*>(rdw.exl3_suh);
+    args.routed_down_svh = static_cast<const uint8_t*>(rdw.exl3_svh);
+    args.routed_down_trellis_stride = rdw.codes_batch_stride_bytes;
+    args.routed_down_suh_stride = rdw.exl3_suh_batch_stride_bytes;
+    args.routed_down_svh_stride = rdw.exl3_svh_batch_stride_bytes;
+    args.shared_gate_trellis = static_cast<const uint32_t*>(sgw.codes);
+    args.shared_gate_suh = static_cast<const uint16_t*>(sgw.exl3_suh);
+    args.shared_gate_svh = static_cast<const uint16_t*>(sgw.exl3_svh);
+    args.shared_up_trellis = static_cast<const uint32_t*>(suw.codes);
+    args.shared_up_suh = static_cast<const uint16_t*>(suw.exl3_suh);
+    args.shared_up_svh = static_cast<const uint16_t*>(suw.exl3_svh);
+    args.shared_down_trellis = static_cast<const uint32_t*>(sdw.codes);
+    args.shared_down_suh = static_cast<const uint16_t*>(sdw.exl3_suh);
+    args.shared_down_svh = static_cast<const uint16_t*>(sdw.exl3_svh);
+    args.gate_rows = static_cast<::shelf::bf16_t*>(v_rg.ptr);
+    args.up_rows = static_cast<::shelf::bf16_t*>(v_ru.ptr);
+    args.expert_out = static_cast<::shelf::bf16_t*>(v_rd.ptr);
+    args.shared_gate_out = static_cast<::shelf::bf16_t*>(v_sg.ptr);
+    args.shared_up_out = static_cast<::shelf::bf16_t*>(v_su.ptr);
+    args.shared_out = static_cast<::shelf::bf16_t*>(v_sd.ptr);
+    args.gate_row_stride = v_rg.row_stride;
+    args.up_row_stride = v_ru.row_stride;
+    args.expert_out_stride = v_rd.row_stride;
+    args.sel_expert = plan.arrays.sel_expert;
+    args.sel_weight = plan.arrays.sel_weight;
+    args.tile_counts = plan.arrays.tile_counts;
+    args.expert_row_begin = plan.arrays.expert_row_begin;
+    args.tile_base = plan.arrays.tile_base;
+    args.expert_group_begin = plan.arrays.expert_group_begin;
+    args.group_expert = plan.arrays.group_expert;
+    args.group_rows = plan.arrays.group_rows;
+    args.group_count = plan.arrays.group_count;
+    args.row_token = plan.arrays.row_token;
+    args.slot_row_of = plan.arrays.slot_row_of;
+    args.hit_slot = plan.arrays.hit_slot;
+    args.hit_rows = plan.arrays.hit_rows;
+    args.hit_base = plan.arrays.hit_base;
+    args.hit_count = plan.arrays.hit_count;
+    args.hit_expert_group_begin = plan.arrays.hit_expert_group_begin;
+    args.miss_count = plan.arrays.miss_count;
+    args.group_capacity = plan.group_capacity;
+    args.shared_logit_bf16 = v_slogit.dtype == ValueDType::BF16 ? 1u : 0u;
+    args.shared_gate_up_splits = shared_gu_splits;
+    args.error_word = ctx.error_word;
+    args.ctrl = static_cast<::shelf::kernel::MoePersistentCtrl*>(ctx.moe_persistent_ctrl);
+
+    const hipError_t herr = ::shelf::kernel::launch_moe_b1_persistent_m1(args, stream);
+    if (herr != hipSuccess)
+        return Status::hip_error("moe b1 persistent m1 launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    record_physical_launch(1u);
+    for (uint32_t k = 0u; k < 16u; ++k) record_optimized_op();
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 16u};
 }
 
 }

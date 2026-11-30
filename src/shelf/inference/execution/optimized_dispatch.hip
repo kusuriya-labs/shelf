@@ -2242,6 +2242,12 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_linear_exl3_with_boundary(program, dispatch_index, dispatch_end, ctx, stream);
         }
         case KernelId::LINEAR_BF16: {
+            if (ctx.actual_rows == 1u) {
+                auto persistent = try_launch_moe_b1_persistent(program, dispatch_index,
+                                                               dispatch_end, ctx, stream);
+                if (!persistent.ok() || persistent.value().kind == OptimizedLaunchKind::Launched)
+                    return persistent;
+            }
             auto pair = try_launch_linear_bf16_pair(program, dispatch_index, ctx, stream);
             if (!pair.ok() || pair.value().kind == OptimizedLaunchKind::Launched)
                 return pair;

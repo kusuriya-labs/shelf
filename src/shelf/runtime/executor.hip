@@ -1,4 +1,5 @@
 #include <shelf/runtime/executor.h>
+#include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/stream_bridge.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/inference/execution/program_executor.h>
@@ -252,11 +253,21 @@ Status build_host_execution_context(
             ws_base + qsa_end + score_bytes + state_bytes);
         qsa_end = (qsa_end + total + 255ull) & ~255ull;
     }
+    const uint64_t total_ws_bytes = executor.execution_workspace.allocation_bytes();
+    constexpr uint64_t kCtrlBytes = (sizeof(::shelf::kernel::MoePersistentCtrl) + 255ull) & ~255ull;
+    const uint64_t ctrl_bytes = total_ws_bytes >= kCtrlBytes ? kCtrlBytes : 0ull;
+    const uint64_t ctrl_offset = total_ws_bytes >= kCtrlBytes
+        ? ((total_ws_bytes - kCtrlBytes) & ~255ull)
+        : 0ull;
+    if (ctrl_bytes != 0ull) {
+        ctx.moe_persistent_ctrl = ws_base + ctrl_offset;
+        ctx.moe_persistent_ctrl_bytes = ctrl_bytes;
+    }
     if (program_needs_exl3_workspace(program)) {
         const Exl3WorkspaceBytes exl3 = exl3_workspace_bytes(
             padded_row_count(executor.config.max_batch_rows),
             executor.config.exl3_linear_shape);
-        const uint64_t workspace_bytes = executor.execution_workspace.allocation_bytes();
+        const uint64_t workspace_bytes = ctrl_bytes != 0ull ? ctrl_offset : total_ws_bytes;
         const uint64_t exl3_xrot_offset = qsa_end;
         if (exl3_xrot_offset + exl3.xrot > workspace_bytes) {
             return Status::insufficient_memory("execution workspace too small for EXL3 xrot",
@@ -2621,7 +2632,7 @@ Result<Executor> create_executor(
                      ? exl3_workspace_bytes(Npad, config.exl3_linear_shape).total()
                      : 0u) +
                 (qsa_workspace ? ::shelf::kernel::qsa_select_workspace_bytes() : 0u) +
-                512u;
+                512u + ((sizeof(::shelf::kernel::MoePersistentCtrl) + 255u) & ~255u) + 256u;
             if (exec_workspace_bytes > 0) {
                 st = allocate_contiguous_tensor<uint8_t>(
                     arena, {exec_workspace_bytes}, ex.execution_workspace);
