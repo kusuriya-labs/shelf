@@ -1085,11 +1085,13 @@ Result<StepResult> ContinuousBatcher::step() {
             return Status::invalid_state("sample output count mismatch", __FILE__, __LINE__);
         }
         if (prefix_cache_ != nullptr) {
-            for (auto& request : requests_) {
-                if (request.state != RequestState::Active || request.prefix_capture == 0) {
+            for (const auto& scheduled : target_plan.scheduled_requests) {
+                RuntimeRequest* request = resolve(scheduled);
+                if (request == nullptr || request->state != RequestState::Active ||
+                    request->prefix_capture == 0) {
                     continue;
                 }
-                prefix_capture_after_step(request);
+                prefix_capture_after_step(*request);
             }
         }
         return first_error;
@@ -1230,6 +1232,27 @@ Result<StepResult> ContinuousBatcher::step() {
                 mixed_batch.num_tokens = prepared.total_rows;
                 mixed_batch.speculative_verify = true;
                 mixed_batch.sampled_ids_only = false;
+                auto fail_mixed_batch = [&](const Status& err, bool poison_decode) -> Status {
+                    Status finish_err = Status::make_ok();
+                    if (poison_decode) {
+                        for (auto& scheduled : decode_plan.scheduled_requests) {
+                            RuntimeRequest* request = resolve(scheduled);
+                            if (request != nullptr && request->state == RequestState::Active) {
+                                request->sequence.mark_poisoned();
+                                auto st = finish_request(*request, FinishReason::Error, stream_);
+                                if (!st.ok() && finish_err.ok()) finish_err = st;
+                            }
+                        }
+                    }
+                    for (RuntimeRequest* request : dflash_state.slot_requests) {
+                        if (request != nullptr && request->state == RequestState::Active) {
+                            if (poison_decode) request->sequence.mark_poisoned();
+                            auto st = finish_request(*request, FinishReason::Error, stream_);
+                            if (!st.ok() && finish_err.ok()) finish_err = st;
+                        }
+                    }
+                    return finish_err.ok() ? err : finish_err;
+                };
                 if (prepared.bridge) {
                     const hipError_t upload_err = hipMemcpyAsync(
                         dflash_.batch->verify_token_ids_device,
@@ -1237,9 +1260,10 @@ Result<StepResult> ContinuousBatcher::step() {
                         static_cast<std::size_t>(decode_rows) * sizeof(int32_t),
                         hipMemcpyHostToDevice, prepared.leader->stream);
                     if (upload_err != hipSuccess) {
-                        return Status::hip_error(
-                            "mixed batch decode token upload",
-                            hipGetErrorString(upload_err), __FILE__, __LINE__);
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch decode token upload",
+                                              hipGetErrorString(upload_err), __FILE__, __LINE__),
+                            false);
                     }
                     mixed_batch.token_ids = dflash_.batch->verify_token_ids_device;
                     mixed_batch.token_ids_location = TokenIdsLocation::Device;
@@ -1259,9 +1283,10 @@ Result<StepResult> ContinuousBatcher::step() {
                     const hipError_t start_err = hipEventRecord(
                         prepared.leader->verify_start_event, prepared.leader->stream);
                     if (start_err != hipSuccess) {
-                        return Status::hip_error(
-                            "mixed batch verify start event",
-                            hipGetErrorString(start_err), __FILE__, __LINE__);
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch verify start event",
+                                              hipGetErrorString(start_err), __FILE__, __LINE__),
+                            false);
                     }
                     prepared.verify_events_recorded = true;
                 }
@@ -1303,15 +1328,18 @@ Result<StepResult> ContinuousBatcher::step() {
                     const hipError_t stop_err = hipEventRecord(
                         prepared.leader->verify_stop_event, prepared.leader->stream);
                     if (stop_err != hipSuccess) {
-                        return Status::hip_error(
-                            "mixed batch verify stop event",
-                            hipGetErrorString(stop_err), __FILE__, __LINE__);
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch verify stop event",
+                                              hipGetErrorString(stop_err), __FILE__, __LINE__),
+                            true);
                     }
                 }
                 BatchExecutionOutput output = exec_result.release();
                 if (output.num_outputs != prepared.total_rows) {
-                    return Status::invalid_state(
-                        "mixed batch output count mismatch", __FILE__, __LINE__);
+                    return fail_mixed_batch(
+                        Status::invalid_state("mixed batch output count mismatch", __FILE__,
+                                              __LINE__),
+                        true);
                 }
                 std::vector<int32_t> decision_host;
                 const int32_t* batch_sampled = nullptr;
@@ -1324,9 +1352,10 @@ Result<StepResult> ContinuousBatcher::step() {
                         static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
                         hipMemcpyDeviceToDevice, prepared.leader->stream);
                     if (relay != hipSuccess) {
-                        return Status::hip_error(
-                            "mixed batch draft relay",
-                            hipGetErrorString(relay), __FILE__, __LINE__);
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch draft relay",
+                                              hipGetErrorString(relay), __FILE__, __LINE__),
+                            true);
                     }
                     relay = hipMemcpyAsync(
                         dflash_.batch->decision_staging_device + dflash_.batch->max_rows,
@@ -1334,22 +1363,26 @@ Result<StepResult> ContinuousBatcher::step() {
                         static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
                         hipMemcpyDeviceToDevice, prepared.leader->stream);
                     if (relay != hipSuccess) {
-                        return Status::hip_error(
-                            "mixed batch sample relay",
-                            hipGetErrorString(relay), __FILE__, __LINE__);
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch sample relay",
+                                              hipGetErrorString(relay), __FILE__, __LINE__),
+                            true);
                     }
                     if (hipStreamSynchronize(prepared.leader->stream) != hipSuccess) {
-                        return Status::hip_error(
-                            "mixed batch decision sync",
-                            hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch decision sync",
+                                              hipGetErrorString(hipGetLastError()), __FILE__,
+                                              __LINE__),
+                            true);
                     }
                     const hipError_t err = hipMemcpy(
                         decision_host.data(), dflash_.batch->decision_staging_device,
                         decision_host.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
                     if (err != hipSuccess) {
-                        return Status::hip_error(
-                            "mixed batch decision copy",
-                            hipGetErrorString(err), __FILE__, __LINE__);
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch decision copy",
+                                              hipGetErrorString(err), __FILE__, __LINE__),
+                            true);
                     }
                     batch_sampled = decision_host.data() + dflash_.batch->max_rows;
                     batch_drafts = decision_host.data();
@@ -1357,17 +1390,20 @@ Result<StepResult> ContinuousBatcher::step() {
                     auto* host_sampled = static_cast<int32_t*>(executor_.host_sampled_staging);
                     if (output.num_outputs >
                         executor_.host_sampled_staging_bytes / sizeof(int32_t)) {
-                        return Status::invalid_state(
-                            "sample output exceeds host staging", __FILE__, __LINE__);
+                        return fail_mixed_batch(
+                            Status::invalid_state("sample output exceeds host staging", __FILE__,
+                                                  __LINE__),
+                            true);
                     }
                     if (output.num_outputs > 0u) {
                         const hipError_t copy_err = hipMemcpy(
                             host_sampled, output.sampled_tokens.data<int32_t>(),
                             output.num_outputs * sizeof(int32_t), hipMemcpyDeviceToHost);
                         if (copy_err != hipSuccess) {
-                            return Status::hip_error(
-                                "mixed batch hipMemcpy sampled tokens",
-                                hipGetErrorString(copy_err), __FILE__, __LINE__);
+                            return fail_mixed_batch(
+                                Status::hip_error("mixed batch hipMemcpy sampled tokens",
+                                                  hipGetErrorString(copy_err), __FILE__, __LINE__),
+                                true);
                         }
                     }
                     batch_sampled = host_sampled;
@@ -1381,8 +1417,12 @@ Result<StepResult> ContinuousBatcher::step() {
                 if (!commit_res.ok()) {
                     Status finish_err = decode_commit_st;
                     for (RuntimeRequest* request : dflash_state.slot_requests) {
-                        const Status st = finish_request(*request, FinishReason::Error, stream_);
-                        if (!st.ok() && finish_err.ok()) finish_err = st;
+                        if (request != nullptr && request->state == RequestState::Active) {
+                            request->sequence.mark_poisoned();
+                            const Status st =
+                                finish_request(*request, FinishReason::Error, stream_);
+                            if (!st.ok() && finish_err.ok()) finish_err = st;
+                        }
                     }
                     if (!finish_err.ok()) return finish_err;
                     return commit_res.status();
@@ -2040,17 +2080,6 @@ Status ContinuousBatcher::execute_dflash2_standalone(
                      results.draft_gpu_ms, results.verify_gpu_ms, cpu_ms);
     }
     return commit_dflash2_round_output(state, results, executed, tokens, requests);
-}
-
-Status ContinuousBatcher::run_dflash2_round(std::vector<RuntimeRequest*>& active,
-                                            bool& executed, uint32_t& tokens,
-                                            uint32_t& requests) {
-    DFlash2RoundState state;
-    const Status collect_st = collect_dflash2_round(active, state, executed);
-    if (!collect_st.ok()) {
-        return collect_st;
-    }
-    return execute_dflash2_standalone(state, executed, tokens, requests);
 }
 
 Status ContinuousBatcher::ensure_ngram_verify_initialized() {

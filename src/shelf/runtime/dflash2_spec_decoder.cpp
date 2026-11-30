@@ -2195,7 +2195,7 @@ void mark_batch_phase(
     phase_start = now;
 }
 
-}  // namespace
+}
 
 Result<DFlash2SpecBatchPreview> dflash2_spec_preview_batch(
     const DFlash2SpecBatchContext& context,

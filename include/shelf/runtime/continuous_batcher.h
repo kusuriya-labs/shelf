@@ -219,9 +219,6 @@ class ContinuousBatcher {
                                       bool& executed, uint32_t& tokens,
                                       uint32_t& requests);
 
-    Status run_dflash2_round(std::vector<RuntimeRequest*>& active, bool& executed,
-                             uint32_t& tokens, uint32_t& requests);
-
     Status ensure_ngram_verify_initialized();
     void shutdown_ngram_verify() noexcept;
     Status plan_ngram_round(SchedulePlan& plan, const std::vector<RuntimeRequest*>& active,
