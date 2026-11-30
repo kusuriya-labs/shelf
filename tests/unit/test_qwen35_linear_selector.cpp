@@ -84,6 +84,12 @@ bool is_bf16(const std::optional<Bf16GemmConfig>& c, Bf16GemmConfigId id,
     return true;
 }
 
+bool is_smallm(const std::optional<Bf16GemmConfig>& c, uint8_t out_tiles, uint8_t k_waves,
+               uint8_t k_parts) {
+    return c.has_value() && c->id == Bf16GemmConfigId::WmmaSmallM &&
+           c->out_tiles == out_tiles && c->k_waves == k_waves && c->k_parts == k_parts;
+}
+
 void test_bf16() {
     check(!sel_bf16(1, 123, 456, 456, true, true, true).has_value(),
           "bf16 unknown geometry -> no config");
@@ -119,10 +125,10 @@ void test_bf16() {
     check(is_bf16(sel_bf16(16, 48, 5120, 5120, true, true, true),
                   Bf16GemmConfigId::ExactRows, 16u),
           "bf16 narrow out stays ExactRows (SmallRows is opt-in only)");
-    check(is_bf16(sel_bf16(shelf::kernel::kBf16GemmExactRowsKernelMax + 1u, 1024, 2560, 2560,
-                           true, true, true),
-                  Bf16GemmConfigId::Wmma, 0u),
-          "bf16 rows past the exact kernel max -> Wmma");
+    check(is_smallm(sel_bf16(shelf::kernel::kBf16GemmExactRowsKernelMax + 1u, 1024, 2560, 2560,
+                             true, true, true),
+                    1u, 8u, 8u),
+          "bf16 rows past the exact kernel max -> WmmaSmallM narrow");
     check(is_bf16(sel_bf16(20u, 320, 10240, 10240, true, true, true),
                   Bf16GemmConfigId::ExactRows, 20u),
           "bf16 narrow out rows past the exact kernel max -> chunked ExactRows");
@@ -131,23 +137,57 @@ void test_bf16() {
                   Bf16GemmConfigId::ExactRows,
                   static_cast<uint8_t>(shelf::kernel::kBf16GemmExactRowsMax)),
           "bf16 narrow out at the exact rows max -> ExactRows(max)");
-    check(is_bf16(sel_bf16(20u, 1024, 2560, 2560, true, true, true),
+    check(is_smallm(sel_bf16(20u, 1024, 2560, 2560, true, true, true), 1u, 8u, 8u),
+          "bf16 out<=2048 rows past the exact kernel max -> WmmaSmallM 1x8");
+    check(is_smallm(sel_bf16(32u, 5120, 5120, 5120, true, true, true), 1u, 4u, 4u),
+          "bf16 mid out rows 32 -> WmmaSmallM 1x4");
+    check(is_smallm(sel_bf16(64u, 17408, 5120, 5120, true, true, true), 2u, 4u, 4u),
+          "bf16 wide out rows 64 -> WmmaSmallM 2x4");
+    check(is_smallm(sel_bf16(40u, 48, 5120, 5120, true, true, true), 1u, 8u, 8u),
+          "bf16 small out rows 40 -> WmmaSmallM instead of WmmaKPartition");
+    check(is_bf16(sel_bf16(17u, 1024, 2560, 2560, false, true, true),
                   Bf16GemmConfigId::Wmma, 0u),
-          "bf16 wide out rows past the exact kernel max -> Wmma");
+          "bf16 rows 17 weight unaligned -> Wmma");
+    check(is_bf16(sel_bf16(17u, 1024, 2560, 2559, true, true, true),
+                  Bf16GemmConfigId::Wmma, 0u),
+          "bf16 rows 17 row stride unaligned -> Wmma");
+    check(is_smallm(sel_bf16(20u, 1024, 2560, 2560, true, true, false), 1u, 8u, 8u),
+          "bf16 rows past the exact kernel max without exact rows -> WmmaSmallM");
+    check(is_smallm(sel_bf16(128u, 17408, 5120, 5120, true, true, true), 1u, 4u, 4u),
+          "bf16 rows 128 wide out -> WmmaSmallM 1x4");
+    check(is_smallm(sel_bf16(65u, 17408, 5120, 5120, true, true, true), 1u, 4u, 4u),
+          "bf16 rows 65 wide out -> WmmaSmallM 1x4");
     check(is_bf16(sel_bf16(8, 1024, 2560, 2560, false, true, true),
                   Bf16GemmConfigId::Wmma, 0u),
           "bf16 weight unaligned -> Wmma");
     check(is_bf16(sel_bf16(8, 1024, 2560, 2559, true, true, true),
                   Bf16GemmConfigId::Wmma, 0u),
           "bf16 row stride unaligned -> Wmma");
-    check(is_bf16(sel_bf16(65, 1024, 2560, 2560, true, true, true),
+    check(is_smallm(sel_bf16(65, 1024, 2560, 2560, true, true, true), 1u, 4u, 8u),
+          "bf16 rows=65 narrow out -> WmmaSmallM 1x4 over 8 K parts");
+    const uint32_t invariant_shapes[][2] = {{1024, 2560}, {1024, 5120}, {48, 5120},
+                                            {5120, 6144}, {8192, 4096}, {12288, 5120}};
+    bool parts_ok = true;
+    for (const auto& shape : invariant_shapes) {
+        const auto first = sel_bf16(shelf::kernel::kBf16GemmSmallMMinRows, shape[0], shape[1],
+                                    shape[1], true, true, true);
+        for (uint32_t rows = shelf::kernel::kBf16GemmSmallMMinRows;
+             rows <= shelf::kernel::kBf16GemmSmallMMaxRows; ++rows) {
+            const auto c = sel_bf16(rows, shape[0], shape[1], shape[1], true, true, true);
+            parts_ok = parts_ok && first.has_value() && c.has_value() &&
+                       c->id == Bf16GemmConfigId::WmmaSmallM &&
+                       c->k_parts == first->k_parts && c->k_parts % c->k_waves == 0u;
+        }
+    }
+    check(parts_ok, "bf16 WmmaSmallM k_parts depends on out_features only across rows 17..128");
+    check(is_bf16(sel_bf16(129, 1024, 2560, 2560, true, true, true),
                   Bf16GemmConfigId::WmmaWide, 0u),
-          "bf16 rows=65 -> WmmaWide");
+          "bf16 rows=129 -> WmmaWide");
 
     check(is_bf16(sel_bf16(2, 32, 2560, 2560, true, true, false),
                   Bf16GemmConfigId::WmmaKPartition, 0u),
           "bf16 small output geometry -> WmmaKPartition");
-    check(is_bf16(sel_bf16(65, 1024, 2560, 2560, true, true, false),
+    check(is_bf16(sel_bf16(129, 1024, 2560, 2560, true, true, false),
                   Bf16GemmConfigId::WmmaWide, 0u),
           "bf16 large rows -> WmmaWide");
     check(is_bf16(sel_bf16(2, 1024, 2560, 2560, true, true, false),

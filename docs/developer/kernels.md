@@ -103,6 +103,17 @@ optimized variantは `src/shelf/kernels/optimized/` に実装する。
     DFlash2 の accept は target logits が変わるためプロンプト依存で、
     `run.sh` の en_db では悪化した。既定化の条件を満たさないため selector から外した。
   - 実測と判断は [../research/20261116/bf16_small_rows.md](../research/20261116/bf16_small_rows.md)。
+- rows 17〜128 の BF16 は `WmmaSmallM` が担う。K が 64 の倍数、weight と input が
+  16 byte 整列、input stride が 8 の倍数のときに選ばれ、満たさないときは従来の WMMA 系を使う。
+  K を出力幅で決まる `KP` 個の論理区間に分ける（幅 2048 以下は 8、それ以外は 4）。
+  1 block の `KW` 個の wave が `KP / KW` ラウンドで部分和を LDS に書き、担当 wave が
+  区間番号の昇順に足す。同じ形状の重みなら、行数で `KW` が変わっても縮約順は変わらない。
+  `OT`（出力 tile 数）と `KW` は
+  `bf16_smallm_config(rows, out_features)` が決める。`KW × OT × MT` は LDS の 32 KiB で
+  制限され、`MT > 4` では `OT = 1` のみ。`ExactRows` を許可した出力幅 257〜512 は従来どおり、
+  17〜64 行では chunked `ExactRows` 系、65 行以上では `WmmaWide` を選ぶ。
+  target の BF16 linear は 128 行から hipBLASLt を優先する。
+  実測と判断は [../research/20261130/issue31_smallm_gemm.md](../research/20261130/issue31_smallm_gemm.md)。
 
 ### linear / FP8 W8A8
 

@@ -23,9 +23,9 @@ verify し、一致した prefix だけを commit する。
   stochastic の verify は target の sample 結果と draft を比較する sample-and-compare
   方式で、出力分布は target の分布に一致する。round で消費した row 数だけ
   `sample_index` を進め、RNG key の再利用を避けている。
-- bf16 GEMM の kernel は実行行数だけで決まる。`rows == 1` は `ExactRows` の 1 行版、
-  `2 <= rows <= 16` は multi-row `ExactRows`、`rows >= 17` は WMMA 系である。decode と
-  verify で同じ行数なら同じ kernel になるため、batch 構成の違いで kernel が切り替わらない。
+- BF16 GEMM の選択は行数・重みの形状・整列などの入力条件で決まり、decode と verify を区別しない。
+  1〜16 行には `ExactRows` 系、17〜128 行には `WmmaSmallM` がある。
+  適用条件と例外は [kernels.md](kernels.md#optimized) を参照。
   GDN recurrence だけは execution role が Verify のとき serial 系 variant を固定選択する。
 - drafter は 1 round で anchor 1 row + draft `block_size - 1` row を陽に処理する
   block-parallel 構成である。提案 block 内は非 causal。

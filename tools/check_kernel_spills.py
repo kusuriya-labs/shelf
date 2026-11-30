@@ -4,7 +4,7 @@
 build ディレクトリの compile_commands.json から実際のビルドフラグを取り、
 対象 translation unit を assembly へコンパイルして、kernel ごとに
 レジスタspill と private segment (local memory) 使用量を読む。
-FP8 kernel、MXFP4 GEMM kernel、EXL3 super64 prefill kernel は spill 0 / private segment 0 が契約である。
+対象 kernel は spill 0 / private segment 0 が契約である。
 """
 
 import argparse
@@ -25,6 +25,7 @@ KERNELS = {
     "src/shelf/kernels/optimized/attention/paged_prefill.hip": "attention_paged_prefill_fp8_impl",
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
     "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip": "exl3_mul24_prefill_super64_kernel",
+    "src/shelf/kernels/optimized/linear/bf16.hip": "gemm_bf16_wmma_smallm_",
 }
 
 LIMITS = {
@@ -36,6 +37,7 @@ LIMITS = {
     "attention_paged_prefill_fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "exl3_mul24_prefill_super64_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "gemm_bf16_wmma_smallm_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {
@@ -147,7 +149,11 @@ def main():
             continue
         for row in matched:
             limits = LIMITS[prefix]
-            bad = [key for key, cap in limits.items() if key not in row or row[key] > cap]
+            missing = limits.keys() - row.keys()
+            if missing:
+                failures.append(f"{source}: {row['name']} の必須項目がない: {sorted(missing)}")
+                continue
+            bad = [key for key, cap in limits.items() if row[key] > cap]
             short = row["short"].split("(")[0].split("::")[-1]
             if not args.list and bad:
                 short = row["short"]
