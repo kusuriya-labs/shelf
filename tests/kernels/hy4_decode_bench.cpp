@@ -360,6 +360,7 @@ void check_hy4_persistent(Checkpoint &model) {
     const size_t mark = op.arena.cursor;
     std::vector<uint16_t> ref_hidden;
     std::vector<float> ref_logits;
+    size_t baseline_nodes = 0;
     op.batch_decode = true;
     for (bool graph : {false, true}) {
         for (bool persistent : {false, true, true, false}) {
@@ -367,17 +368,27 @@ void check_hy4_persistent(Checkpoint &model) {
             auto &plan = gpu.target_graphs[0];
             GraphCapture capture(gpu, plan);
             Mat y{};
+            size_t nodes = 0;
             auto enqueue = [&] {
                 op.arena.cursor = mark;
                 y = moe(op, 1, x);
             };
             if (graph) {
-                capture.begin(0);
+                checked(hipStreamBeginCapture(op.stream, hipStreamCaptureModeThreadLocal));
                 op.capture = &capture;
                 enqueue();
-                capture.finish(plan.tail);
+                hipGraph_t recorded{};
+                checked(hipStreamEndCapture(op.stream, &recorded));
                 op.capture = nullptr;
+                checked(hipGraphGetNodes(recorded, nullptr, &nodes));
+                auto status = hipGraphInstantiate(&plan.tail, recorded, nullptr, nullptr, 0);
+                checked(hipGraphDestroy(recorded));
+                checked(status);
+                if (!persistent) baseline_nodes = nodes;
+                if (persistent && nodes >= baseline_nodes)
+                    throw std::runtime_error("融合経路で Graph のノード数が減っていません");
             }
+            checked(hipMemsetAsync(op.arena.base + mark, persistent ? 0xa5 : 0x5a, op.arena.size - mark, op.stream));
             auto run = [&] { if (graph) plan.launch(gpu); else enqueue(); };
             run();
             checked(hipStreamSynchronize(op.stream));
@@ -404,8 +415,8 @@ void check_hy4_persistent(Checkpoint &model) {
             for (size_t i = 0; i < host.size(); ++i)
                 diff += std::bit_cast<uint32_t>(host[i]) != std::bit_cast<uint32_t>(ref_logits[i]);
             auto id = std::max_element(host.begin(), host.end()) - host.begin();
-            printf("graph=%d persistent=%d MoE_us=%.3f logits_bit_diff=%d/%d id=%td\n",
-                   graph, persistent, us, diff, hy4_vocab_size, id);
+            printf("graph=%d persistent=%d nodes=%zu MoE_us=%.3f logits_bit_diff=%d/%d id=%td\n",
+                   graph, persistent, nodes, us, diff, hy4_vocab_size, id);
             if (diff || hidden != ref_hidden)
                 throw std::runtime_error("MoE 出力または logits が一致しません");
             if (graph) {
