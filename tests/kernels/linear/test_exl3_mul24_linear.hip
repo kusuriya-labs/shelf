@@ -234,6 +234,10 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
         Dev<float> d_out2(static_cast<size_t>(rows) * n);
         HIP_OK(shelf::kernel::launch_exl3_mul24_recon(d_trellis.p, bits, d_dense.p, n, k, nullptr));
         HIP_OK(hipMemset(d_count.p, 0, sizeof(uint32_t)));
+        {
+            const std::vector<int32_t> pending(rows, shelf::kernel::kExl3RowSlotPending);
+            HIP_OK(hipMemcpy(d_slots.p, pending.data(), pending.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        }
         HIP_OK(shelf::kernel::launch_exl3_mul24_rowscale_fused(
             d_codes.p, d_scales.p, d_rs.p, d_slots.p, d_count.p, d_codes_f.p, d_scales_f.p,
             rows, cap, k, code_stride, scale_stride_bytes, 0.5f, nullptr));
@@ -578,8 +582,11 @@ bool rowprepare_deterministic(uint32_t rows, uint32_t k, uint32_t flag_stride) {
     constexpr int kRepeats = 16;
     for (int rep = 0; rep < kRepeats; ++rep) {
         HIP_OK(hipMemcpy(d_codes.p, codes_init.data(), codes_init.size(), hipMemcpyHostToDevice));
-        HIP_OK(hipMemset(d_count.p, 0xA5, sizeof(uint32_t)));
-        HIP_OK(hipMemset(d_slots.p, 0x5A, static_cast<size_t>(rows) * sizeof(int32_t)));
+        HIP_OK(hipMemset(d_count.p, 0, sizeof(uint32_t)));
+        {
+            const std::vector<int32_t> pending(rows, shelf::kernel::kExl3RowSlotPending);
+            HIP_OK(hipMemcpy(d_slots.p, pending.data(), pending.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+        }
         HIP_OK(hipMemset(d_codes_f.p, 0, static_cast<size_t>(cap) * code_stride));
         HIP_OK(hipMemset(d_scales_f.p, 0, static_cast<size_t>(cap) * scale_stride_floats * sizeof(float)));
         HIP_OK(shelf::kernel::launch_exl3_mul24_rowscale_fused(
