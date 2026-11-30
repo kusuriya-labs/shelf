@@ -69,8 +69,8 @@ FP8 の DRAM 起点の値は第 7 節にまとめる。
 - rows の端と out の端は pointer を最終行へ clamp し、store で mask する。
 - 前提は K が 64 の倍数、weight と input が 16 byte 整列、input stride が 8 の倍数。
   満たさないときは selector が従来経路を返し、launcher は `hipErrorNotSupported` を返す。
-- LDS は `KW × OT × MT ≤ 32` KiB。`MT > 4` では `OT = 1` のみ。VGPR は最大 240、spill と
-  private segment は 0（[第 6 節](#6-検証)）。
+- LDS は `KW × OT × MT ≤ 32` KiB。`MT > 4` では `OT = 1` のみ。VGPR は Round 1 の最大 240 から
+  Round 2 で最大 251 になった。spill と private segment はいずれも 0（第 6 節・第 10.2 節）。
 
 ### 4.1 選択規則
 

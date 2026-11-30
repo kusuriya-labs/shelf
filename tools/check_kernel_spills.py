@@ -4,7 +4,7 @@
 build ディレクトリの compile_commands.json から実際のビルドフラグを取り、
 対象 translation unit を assembly へコンパイルして、kernel ごとに
 レジスタspill と private segment (local memory) 使用量を読む。
-FP8 kernel と MXFP4 GEMM kernel は spill 0 / private segment 0 が契約である。
+対象 kernel は spill 0 / private segment 0 が契約である。
 """
 
 import argparse
@@ -132,11 +132,16 @@ def main():
         if rows is None:
             failures.append(f"{source}: compile failed\n{err}")
             continue
-        for row in rows:
-            if prefix not in row["name"]:
-                continue
+        matched = [row for row in rows if prefix in row["name"]]
+        if not matched:
+            failures.append(f"{source}: {prefix} に一致する kernel がない")
+        for row in matched:
             limits = LIMITS[prefix]
-            bad = [key for key, cap in limits.items() if row.get(key, 0) > cap]
+            missing = limits.keys() - row.keys()
+            if missing:
+                failures.append(f"{source}: {row['name']} の必須項目がない: {sorted(missing)}")
+                continue
+            bad = [key for key, cap in limits.items() if row[key] > cap]
             short = row["short"].split("(")[0].split("::")[-1]
             if not args.list and bad:
                 short = row["short"]

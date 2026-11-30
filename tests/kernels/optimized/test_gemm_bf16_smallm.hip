@@ -142,6 +142,7 @@ bool close_bf16(const Problem& p, const DeviceBuffers& d) {
         for (uint32_t o = 0; o < p.n; ++o) {
             const float g = bf16bits_f32(got[static_cast<size_t>(m) * p.out_stride + o]);
             const float r = p.ref[static_cast<size_t>(m) * p.n + o];
+            if (!std::isfinite(g)) return false;
             if (std::fabs(g - r) > 1.5f * 0.00390625f * std::max(1.0f, std::fabs(r)) + 2e-3f)
                 return false;
         }
@@ -237,9 +238,9 @@ void selector_invariance_case(shelf::gpu::GpuArena& arena, hipStream_t stream, u
     char label[160];
     std::snprintf(label, sizeof(label), "production selector row invariance n=%u k=%u", n, k);
     constexpr uint32_t kMaxRows = 128u;
-    const Problem full = make_problem(kMaxRows, n, k, k, n, 0x5E1Eu + n + k, false);
+    Problem problem = make_problem(kMaxRows, n, k, k, n, 0x5E1Eu + n + k, false);
     DeviceBuffers d;
-    if (!upload(arena, full, d)) {
+    if (!upload(arena, problem, d)) {
         check(false, label);
         return;
     }
@@ -257,9 +258,8 @@ void selector_invariance_case(shelf::gpu::GpuArena& arena, hipStream_t stream, u
                                   std::vector<uint16_t>& out) {
         const auto cfg = select(rows);
         if (!cfg.has_value() || cfg->id != Bf16GemmConfigId::WmmaSmallM) return false;
-        Problem part = full;
-        part.rows = rows;
-        if (run(*cfg, part, d, dtype, stream) != hipSuccess) return false;
+        problem.rows = rows;
+        if (run(*cfg, problem, d, dtype, stream) != hipSuccess) return false;
         out = read_prefix(d.out, static_cast<size_t>(rows) * n,
                           dtype == Bf16GemmOutputDType::F32 ? 4u : 2u);
         return !out.empty();
@@ -325,7 +325,7 @@ void unsupported_case(shelf::gpu::GpuArena& arena, hipStream_t stream) {
           "LDS reduction tiles above the limit are not supported");
 }
 
-}  // namespace
+}
 
 int main() {
     std::printf("=== BF16 WMMA small-M GEMM Tests ===\n");

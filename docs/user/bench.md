@@ -269,6 +269,8 @@ mxfp4  auto|splitk|rowblock1|rowblock2|rowblock4|prefill2d
 ```
 
 `auto` の場合、選択された variant を `selected_variant` として stdout/CSV に出力する。
+BF16 で `selected_variant=correctness` の場合は `--cold` を指定しても同じ重みを読むため、
+DRAM 起点の比較には使わない。`selected_variant=gemm` は個々の BF16 kernel 名を区別しない。
 
 CSV 列:
 
