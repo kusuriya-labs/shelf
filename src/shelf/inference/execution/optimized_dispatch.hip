@@ -687,31 +687,44 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
             float* scales_f = reinterpret_cast<float*>(xr + layout.flagged_scales_offset);
             float* yprime2 = reinterpret_cast<float*>(static_cast<uint8_t*>(ctx.exl3_accum) + layout.flagged_yprime_offset);
             const uint32_t cap = static_cast<uint32_t>(::shelf::kernel::exl3_mul24_flag_cap(n_rows));
-            {
+            static const bool row_fuse = [] {
+                if (std::getenv("SHELF_DISABLE_EXL3_ROW_FUSE") != nullptr) return false;
+                const char* v = std::getenv("SHELF_EXL3_ROW_FUSE");
+                return v == nullptr || (v[0] != '\0' && v[0] != '0');
+            }();
+            const bool row_rq_fuse = row_fuse && n_rows >= 32u && k <= 32768u &&
+                (in.row_stride % 4u) == 0u && (code_stride % 16u) == 0u &&
+                (scale_stride_bytes % 4u) == 0u;
+            if (row_rq_fuse) {
                 const uint32_t timing = semantic_timing_enabled() ? semantic_timing_start(stream) : 0xffffffffu;
-                herr = ::shelf::kernel::launch_exl3_mul24_rotate_quantize(
-                    x, in.row_stride, suh, codes, scales, n_rows, k, code_stride,
-                    scale_stride_bytes, stream, count, slots);
+                herr = ::shelf::kernel::launch_exl3_mul24_rotate_quantize_rowscale(
+                    x, in.row_stride, suh, codes, scales, rowscale, slots, count, codes_f, scales_f,
+                    n_rows, cap, k, code_stride, scale_stride_bytes, flag_share, stream);
                 if (semantic_timing_enabled())
                     semantic_timing_finish(stream, timing, 0xffff0000u,
                                            static_cast<uint32_t>(SemPath::Optimized), 0);
-            }
-            if (herr == hipSuccess) {
-                const uint32_t timing = semantic_timing_enabled() ? semantic_timing_start(stream) : 0xffffffffu;
-                static const bool row_fuse = [] {
-                    if (std::getenv("SHELF_DISABLE_EXL3_ROW_FUSE") != nullptr) return false;
-                    const char* v = std::getenv("SHELF_EXL3_ROW_FUSE");
-                    return v == nullptr || (v[0] != '\0' && v[0] != '0');
-                }();
-                herr = row_fuse ? ::shelf::kernel::launch_exl3_mul24_rowscale_fused(
-                    codes, scales, rowscale, slots, count, codes_f, scales_f, n_rows, cap, k, code_stride,
-                    scale_stride_bytes, flag_share, stream)
-                                : ::shelf::kernel::launch_exl3_mul24_rowscale(
-                    codes, scales, rowscale, slots, count, codes_f, scales_f, n_rows, cap, k, code_stride,
-                    scale_stride_bytes, flag_share, stream);
-                if (semantic_timing_enabled())
-                    semantic_timing_finish(stream, timing, 0xffff0001u,
-                                           static_cast<uint32_t>(SemPath::Optimized), 0);
+            } else {
+                {
+                    const uint32_t timing = semantic_timing_enabled() ? semantic_timing_start(stream) : 0xffffffffu;
+                    herr = ::shelf::kernel::launch_exl3_mul24_rotate_quantize(
+                        x, in.row_stride, suh, codes, scales, n_rows, k, code_stride,
+                        scale_stride_bytes, stream, count, slots);
+                    if (semantic_timing_enabled())
+                        semantic_timing_finish(stream, timing, 0xffff0000u,
+                                               static_cast<uint32_t>(SemPath::Optimized), 0);
+                }
+                if (herr == hipSuccess) {
+                    const uint32_t timing = semantic_timing_enabled() ? semantic_timing_start(stream) : 0xffffffffu;
+                    herr = row_fuse ? ::shelf::kernel::launch_exl3_mul24_rowscale_fused(
+                        codes, scales, rowscale, slots, count, codes_f, scales_f, n_rows, cap, k, code_stride,
+                        scale_stride_bytes, flag_share, stream)
+                                    : ::shelf::kernel::launch_exl3_mul24_rowscale(
+                        codes, scales, rowscale, slots, count, codes_f, scales_f, n_rows, cap, k, code_stride,
+                        scale_stride_bytes, flag_share, stream);
+                    if (semantic_timing_enabled())
+                        semantic_timing_finish(stream, timing, 0xffff0001u,
+                                               static_cast<uint32_t>(SemPath::Optimized), 0);
+                }
             }
             if (herr == hipSuccess) {
                 const uint32_t timing = semantic_timing_enabled() ? semantic_timing_start(stream) : 0xffffffffu;
@@ -770,7 +783,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
                                            static_cast<uint32_t>(SemPath::Optimized), 0);
             }
             done = herr == hipSuccess;
-            launches += done ? 6u : 0u;
+            launches += done ? (row_rq_fuse ? 5u : 6u) : 0u;
         }
         if (!done && herr == hipSuccess) {
             const uint32_t split_rows =

@@ -651,6 +651,90 @@ bool rowprepare_deterministic(uint32_t rows, uint32_t k, uint32_t flag_stride) {
     return true;
 }
 
+bool test_fused_rotate_quantize_rowscale(uint32_t rows, uint32_t k, uint32_t seed) {
+    const uint32_t groups = k / 128u;
+    const uint32_t code_stride = k;
+    const uint32_t scale_stride_bytes = ((groups * 4u) + 15u) & ~15u;
+    const uint32_t scale_stride_floats = scale_stride_bytes / 4u;
+    const uint32_t cap = static_cast<uint32_t>(shelf::kernel::exl3_mul24_flag_cap(rows));
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> x(static_cast<size_t>(rows) * k), suh(k);
+    for (auto& v : x) v = shelf::f32_to_bf16_rne(nd(rng));
+    for (uint32_t m = 2u; m < rows; m += 3u) {
+        for (uint32_t c = 128u; c < 256u; ++c) {
+            x[static_cast<size_t>(m) * k + c] = shelf::f32_to_bf16_rne(nd(rng) * 300.0f);
+        }
+    }
+    for (auto& s : suh) {
+        const _Float16 h = static_cast<_Float16>((rng() & 1u) ? 1.0f : -1.0f);
+        std::memcpy(&s, &h, sizeof(s));
+    }
+
+    Dev<uint16_t> d_x(x.size()), d_suh(k);
+    HIP_OK(hipMemcpy(d_x.p, x.data(), x.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_suh.p, suh.data(), k * 2u, hipMemcpyHostToDevice));
+
+    Dev<int8_t> c_ref(static_cast<size_t>(rows) * code_stride), c_fused(static_cast<size_t>(rows) * code_stride);
+    Dev<float> s_ref(static_cast<size_t>(rows) * scale_stride_floats), s_fused(static_cast<size_t>(rows) * scale_stride_floats);
+    Dev<float> rs_ref(rows), rs_fused(rows);
+    Dev<int32_t> sl_ref(rows), sl_fused(rows);
+    Dev<uint32_t> cnt_ref(1), cnt_fused(1);
+    Dev<int8_t> cf_ref(static_cast<size_t>(cap) * code_stride), cf_fused(static_cast<size_t>(cap) * code_stride);
+    Dev<float> sf_ref(static_cast<size_t>(cap) * scale_stride_floats), sf_fused(static_cast<size_t>(cap) * scale_stride_floats);
+
+    HIP_OK(shelf::kernel::launch_exl3_mul24_rotate_quantize(
+        reinterpret_cast<const shelf::bf16_t*>(d_x.p), k, d_suh.p, c_ref.p, s_ref.p,
+        rows, k, code_stride, scale_stride_bytes, nullptr, cnt_ref.p, sl_ref.p));
+    HIP_OK(shelf::kernel::launch_exl3_mul24_rowscale_fused(
+        c_ref.p, s_ref.p, rs_ref.p, sl_ref.p, cnt_ref.p, cf_ref.p, sf_ref.p,
+        rows, cap, k, code_stride, scale_stride_bytes, 0.5f, nullptr));
+
+    HIP_OK(shelf::kernel::launch_exl3_mul24_rotate_quantize_rowscale(
+        reinterpret_cast<const shelf::bf16_t*>(d_x.p), k, d_suh.p, c_fused.p, s_fused.p,
+        rs_fused.p, sl_fused.p, cnt_fused.p, cf_fused.p, sf_fused.p,
+        rows, cap, k, code_stride, scale_stride_bytes, 0.5f, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+
+    std::vector<int8_t> hc_ref(static_cast<size_t>(rows) * code_stride), hc_fused(static_cast<size_t>(rows) * code_stride);
+    std::vector<float> hrs_ref(rows), hrs_fused(rows);
+    std::vector<int32_t> hsl_ref(rows), hsl_fused(rows);
+    uint32_t n_ref = 0, n_fused = 0;
+    HIP_OK(hipMemcpy(hc_ref.data(), c_ref.p, hc_ref.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hc_fused.data(), c_fused.p, hc_fused.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hrs_ref.data(), rs_ref.p, rows * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hrs_fused.data(), rs_fused.p, rows * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hsl_ref.data(), sl_ref.p, rows * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hsl_fused.data(), sl_fused.p, rows * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(&n_ref, cnt_ref.p, 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(&n_fused, cnt_fused.p, 4u, hipMemcpyDeviceToHost));
+
+    std::vector<int8_t> hcf_ref(static_cast<size_t>(cap) * code_stride), hcf_fused(static_cast<size_t>(cap) * code_stride);
+    std::vector<float> hsf_ref(static_cast<size_t>(cap) * scale_stride_floats), hsf_fused(static_cast<size_t>(cap) * scale_stride_floats);
+    HIP_OK(hipMemcpy(hcf_ref.data(), cf_ref.p, hcf_ref.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hcf_fused.data(), cf_fused.p, hcf_fused.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hsf_ref.data(), sf_ref.p, hsf_ref.size() * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hsf_fused.data(), sf_fused.p, hsf_fused.size() * 4u, hipMemcpyDeviceToHost));
+
+    bool ok = hc_ref == hc_fused && hrs_ref == hrs_fused && hsl_ref == hsl_fused &&
+              n_ref == cap && n_ref == n_fused;
+    for (uint32_t m = 0; m < rows && ok; ++m) {
+        if ((hsl_ref[m] >= 0) != (hsl_fused[m] >= 0)) { ok = false; break; }
+        if (hsl_ref[m] >= 0) {
+            const int32_t sr = hsl_ref[m], sf = hsl_fused[m];
+            if (std::memcmp(hcf_ref.data() + static_cast<size_t>(sr) * code_stride,
+                            hcf_fused.data() + static_cast<size_t>(sf) * code_stride, k) != 0 ||
+                std::memcmp(hsf_ref.data() + static_cast<size_t>(sr) * scale_stride_floats,
+                            hsf_fused.data() + static_cast<size_t>(sf) * scale_stride_floats,
+                            static_cast<size_t>(groups) * 4u) != 0) {
+                ok = false;
+            }
+        }
+    }
+    std::printf("fused_rotate_quantize_rowscale rows=%u k=%u count=%u: %s\n", rows, k, n_fused, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool bench_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits) {
     const uint32_t kt = k / 16u, nt = n / 16u;
     const uint32_t code_stride = k, groups = k / 128u;
@@ -722,6 +806,8 @@ int main() {
     ok &= rowprepare_deterministic(8192u, 640u, 5u);
     ok &= rowprepare_deterministic(4099u, 640u, 16u);
     ok &= rowprepare_deterministic(1025u, 640u, 1u);
+    ok &= test_fused_rotate_quantize_rowscale(64u, 5120u, 301u);
+    ok &= test_fused_rotate_quantize_rowscale(64u, 17408u, 302u);
     std::printf(ok ? "ALL PASS\n" : "SOME FAILED\n");
     return ok ? 0 : 1;
 }
