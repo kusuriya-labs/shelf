@@ -3,6 +3,7 @@
 #include <shelf/models/loaded_model.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 
 namespace {
@@ -182,6 +183,17 @@ void kernels(const HostCheckpoint& host, gpu::GpuArena& arena) {
                     unpack_elements += packed.cols;
                 }
             }
+            const auto x = make(packed.cols, 13, .00390625f);
+            const auto* x_d = upload<bf16_t>(arena, encoded(x));
+            const int expert = 3;
+            const auto* expert_d = upload<int>(arena, std::span(&expert, 1));
+            auto* products = buffer<float>(arena, packed.rows);
+            gpu_ops::packed_linear(x_d, packed, expert_d, products, 1, true, nullptr, false);
+            const auto baseline = download(products, packed.rows);
+            gpu_ops::packed_linear(x_d, packed, expert_d, products, 1, true, nullptr, true);
+            const auto candidate = download(products, packed.rows);
+            check(!std::memcmp(candidate.data(), baseline.data(), packed.rows * sizeof(float)),
+                  "native expert GEMV differs from reference");
         }
     }
     std::printf("kerns: AttnRes FP32 max_abs %.9g BF16 %.9g; controller %.9g; routing %.9g; unpack %d bit exact\n",
@@ -250,12 +262,47 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
                 min_cos, max_kl, worst);
 }
 
+void real_end_to_end(const std::string& dir, gpu::GpuArena& arena) {
+    const auto host = require(HostCheckpoint::open(dir));
+    const auto vocab = host.config().unpadded_vocab;
+    const auto loaded = require(models::LoadedModel::load(dir, arena, nullptr));
+    const std::array<std::uint32_t, 3> input{200002, 200004, 34182};
+    auto exec = require(loaded.create_inkling2_executor(arena, input.size(), nullptr));
+    const auto first = require(exec.forward(input));
+    check(first.size() == input.size() * vocab, "real model vocab size");
+    exec.reset();
+    auto before = require(exec.forward(std::span(input).first(2)));
+    const auto after = require(exec.forward(std::span(input).last(1)));
+    before.insert(before.end(), after.begin(), after.end());
+    check(!std::memcmp(first.data(), before.data(), first.size() * sizeof(float)),
+          "real checkpoint prefill/decode logits are not byte-identical");
+    Oracle oracle(host);
+    for (std::size_t t = 0; t < input.size(); ++t) {
+        const auto expected = oracle.token(input[t]);
+        Row actual(first.begin() + t * vocab, first.begin() + (t + 1) * vocab);
+        const auto abs = max_error(actual, expected);
+        const auto cos = dot(actual, expected) / std::sqrt(dot(actual, actual) * dot(expected, expected));
+        const auto divergence = kl(expected, actual);
+        const bool top = std::ranges::max_element(actual) - actual.begin()
+                      == std::ranges::max_element(expected) - expected.begin();
+        std::printf("real token %zu: max_abs %.9g cos %.10f KL %.9g top1 %d\n", t, abs, cos, divergence, top);
+        check(cos > .99 && divergence >= -1e-12 && divergence < .02 && top,
+              "real checkpoint reference parity mismatch");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     try {
-        check(argc == 2, "missing synthetic fixture path");
+        const bool real = argc == 3 && std::string_view(argv[1]) == "real";
+        check(argc == 2 || real, "missing checkpoint path");
+        const char* dir = real ? std::getenv(argv[2]) : argv[1];
+        if (real && (!dir || !*dir)) {
+            std::puts("Set SHELF_INKLING2_MODEL_DIR to run the real-checkpoint test");
+            return 77;
+        }
         int count = 0;
         hip(hipGetDeviceCount(&count));
         check(count == 1, "run with exactly one broker-assigned GPU");
@@ -263,10 +310,14 @@ int main(int argc, char** argv) {
         hip(hipGetDeviceProperties(&props, 0));
         check(std::string_view(props.gcnArchName).starts_with("gfx1201"), "requires gfx1201");
         std::printf("device: %s (%s)\n", props.name, props.gcnArchName);
-        auto arena = require(shelf::gpu::GpuArena::create(0, 64 * 1024 * 1024));
-        const auto host = require(HostCheckpoint::open(argv[1]));
-        kernels(host, arena);
-        end_to_end(argv[1], host, arena);
+        const std::size_t mib = 1024 * 1024;
+        auto arena = require(shelf::gpu::GpuArena::create(0, (real ? 19456 : 64) * mib));
+        if (real) real_end_to_end(dir, arena);
+        else {
+            const auto host = require(HostCheckpoint::open(dir));
+            kernels(host, arena);
+            end_to_end(dir, host, arena);
+        }
         check(arena.shutdown());
         return 0;
     } catch (const std::exception& error) {

@@ -47,6 +47,15 @@ detail and is not a `--variant` value.
 各サブコマンドの全 option は `shelf-bench <sub> --help` を参照。
 ベンチマーク実行時は同一 GPU 上で他プロセスと競合しないよう `flock /tmp/r9700.lock` 等の排他ロックを使用する。測定原則は [../perf/methodology.md](../perf/methodology.md)、関連する環境変数の一覧は [env_vars.md](env_vars.md) を参照。
 
+## Inkling-2-Mini
+
+配布チェックポイントを `--model-dir` に指定すると、`pp`、`tg`、`quality` は単一 GPU・単一シーケンス・BF16 KV の Inkling 専用経路を使う。`--tokens-file` は PSKLDTOK または空白区切りの ID ファイルを受け付ける。
+
+- `pp` の計測にはトークン列の実行と最終行の logits 取得を含む。`--runs` と `--warmup` を指定できる。
+- `tg` の forward は入力ファイルの続きで逐次 decode し、greedy は毎回 argmax を使う。`TG_PREFILL_*` は文脈準備、`TG_*` はウォームアップ後の decode の壁時計時間を示す。
+- `quality` は入力の次トークンを教師として、`--dump` に FP32 logits を書く。`--compare` では同じ入力・位置で作った dump との KL と top-1 一致率を出力する。比較に `SHELF_INKLING2_EXPERTS=reference` で取得した dump を使える。
+- 各コマンドが重み、KV、その他の状態、arena の確保量、`hipMemGetInfo` が示す空き VRAM の差をバイト単位で出力する。既定の `hipMalloc` 経路で確保量を抑えるには `--arena-gib` を明示する。
+
 ## pp
 
 <!-- cli:bench-pp -->

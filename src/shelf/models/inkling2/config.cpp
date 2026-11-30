@@ -67,6 +67,11 @@ Result<std::optional<Config>> probe_config(const std::string& dir) {
         c.window = dimension(t, "sliding_window_size");
         c.norm_eps = positive(t, "rms_norm_eps");
         c.unpadded_vocab = dimension(t, "unpadded_vocab_size");
+        if (const auto eos = root.find("eos_token_id"); eos != root.end()) {
+            if (!eos->is_number_unsigned() || eos->get<std::uint64_t>() >= c.unpadded_vocab)
+                throw std::invalid_argument("invalid eos_token_id");
+            c.eos_token = eos->get<std::uint32_t>();
+        }
         c.max_length = dimension(t, "model_max_length");
         c.log_scaling_floor = dimension(t, "log_scaling_n_floor");
         c.log_scaling_alpha = positive(t, "log_scaling_alpha");

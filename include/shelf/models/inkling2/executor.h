@@ -51,6 +51,8 @@ public:
                                        Output output = Output::All);
     void reset() noexcept { position_ = 0; }
     std::size_t position() const noexcept { return position_; }
+    std::size_t kv_bytes() const noexcept { return kv_bytes_; }
+    bool fast_experts() const noexcept { return fast_experts_; }
 
 private:
     Executor() = default;
@@ -74,6 +76,8 @@ private:
     std::array<State, 48> state_{};
     std::array<Visit, 48> plan_{};
     std::size_t limit_ = 0, position_ = 0;
+    std::size_t kv_bytes_ = 0;
+    bool fast_experts_ = false;
     bool failed_ = false;
 };
 

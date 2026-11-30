@@ -9,7 +9,8 @@ namespace shelf::engine {
 namespace {
 
 Result<std::vector<std::uint32_t>> generate(const std::string& dir, std::span<const std::uint32_t> prompt,
-                                            std::size_t count, gpu::GpuArena& arena) {
+                                            std::size_t count, const inkling2::Config& config,
+                                            gpu::GpuArena& arena) {
     auto model = models::LoadedModel::load(dir, arena, nullptr);
     if (!model.ok()) return model.status();
     auto executor = model.value().create_inkling2_executor(arena, prompt.size() + count - 1, nullptr);
@@ -17,7 +18,7 @@ Result<std::vector<std::uint32_t>> generate(const std::string& dir, std::span<co
     auto& e = executor.value();
     auto logits = e.forward(prompt, inkling2::Executor::Output::Last);
     if (!logits.ok()) return logits.status();
-    const auto vocab = model.value().hybrid_config().vocab_size;
+    const auto vocab = config.unpadded_vocab;
     std::vector<std::uint32_t> generated;
     for (std::size_t i = 0; i < count; ++i) {
         const auto begin = logits.value().end() - vocab;
@@ -25,6 +26,7 @@ Result<std::vector<std::uint32_t>> generate(const std::string& dir, std::span<co
         if (std::any_of(begin, end, [](float x) { return !std::isfinite(x); }))
             return Status::invalid_state("inkling2: non-finite logits", __FILE__, __LINE__);
         generated.push_back(static_cast<std::uint32_t>(std::max_element(begin, end) - begin));
+        if (config.eos_token == generated.back()) break;
         if (i + 1 < count) {
             logits = e.forward(std::span(generated).last(1));
             if (!logits.ok()) return logits.status();
@@ -62,7 +64,7 @@ Result<std::vector<std::uint32_t>> generate_inkling2(
     auto arena = gpu::GpuArena::create(0, arena_bytes);
     if (!arena.ok()) return arena.status();
     const std::vector<std::uint32_t> prompt(ids.begin(), ids.end());
-    auto result = generate(dir, prompt, count, arena.value());
+    auto result = generate(dir, prompt, count, *c.value(), arena.value());
     const auto shutdown = arena.value().shutdown();
     if (!shutdown.ok()) return result.ok() ? shutdown : shutdown.with_context(result.status().message());
     return result;

@@ -1,6 +1,7 @@
 import copy
 import json
 import math
+import os
 from pathlib import Path
 import random
 import struct
@@ -251,6 +252,10 @@ def exercise(dir, program):
         put("config.json", bad)
         run(error)
 
+    for eos in (-1, config["text_config"]["unpadded_vocab_size"], "3"):
+        put("config.json", dict(config, eos_token_id=eos))
+        run("invalid eos_token_id")
+
 
 if __name__ == "__main__":
     with TemporaryDirectory(dir=Path.cwd()) as tmp:
@@ -271,5 +276,30 @@ if __name__ == "__main__":
                 tokens = list(map(int, ids.partition("=")[2].split(",")))
                 if len(tokens) != 4 or any(x < 0 or x >= config["text_config"]["unpadded_vocab_size"] for x in tokens):
                     raise ValueError("invalid generated tokens")
+                (directory / "config.json").write_text(json.dumps(dict(config, eos_token_id=tokens[0])))
+                eos = subprocess.run([sys.argv[3], "inkling2", directory, prompt, "4", "64"],
+                                     check=True, capture_output=True, text=True)
+                if f"GENERATED_IDS={tokens[0]}\nGENERATED_TOKENS=1\n" != eos.stdout:
+                    raise ValueError("generation did not stop at EOS")
+            if len(sys.argv) > 4:
+                corpus = directory / "corpus.txt"
+                corpus.write_text("1 8 5 12 2 10 0\n")
+                common = ["--model-dir", directory, "--tokens-file", corpus, "--arena-gib", "0.0625"]
+
+                def bench(mode, *options, path="fast"):
+                    return subprocess.check_output([sys.argv[4], mode, *common, *options], text=True,
+                                                   env=dict(os.environ, SHELF_INKLING2_EXPERTS=path))
+
+                if "PP_TOKENS=3" not in bench("pp", "--prompt-tokens", "3", "--runs", "1"):
+                    raise ValueError("Inkling prefill bench did not run")
+                if "TG_TOKENS=3" not in bench("tg", "--context", "3", "--tokens", "3"):
+                    raise ValueError("Inkling decode bench did not run")
+                baseline, candidate = [directory / name for name in ("baseline.quality", "candidate.quality")]
+                opts = ("--context", "2", "--positions", "3")
+                bench("quality", *opts, "--dump", baseline, path="reference")
+                result = bench("quality", *opts, "--dump", candidate, "--compare", baseline)
+                if ("QUALITY_TOP1_AGREEMENT=1\n" not in result or "QUALITY_KL_MEAN=0\n" not in result or
+                        baseline.read_bytes() != candidate.read_bytes()):
+                    raise ValueError("Inkling quality bench differs between expert paths")
             raise SystemExit(0)
         exercise(directory, sys.argv[1])

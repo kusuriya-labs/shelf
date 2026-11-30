@@ -280,6 +280,50 @@ __global__ void inkling2_packed_linear(const bf16_t* x, Packed w, const int* ids
     if (threadIdx.x == 0) out[slot * w.rows + blockIdx.x] = bf(dot);
 }
 
+__device__ float fast_e4m3(unsigned code) {
+#if defined(__gfx1201__)
+    return __builtin_amdgcn_cvt_f32_fp8(code, 0);
+#else
+    return e4m3(static_cast<std::uint8_t>(code));
+#endif
+}
+
+template <bool nv>
+__global__ void inkling2_packed_linear_fast(const bf16_t* x, Packed w, const int* ids,
+                                           float* out, bool broadcast) {
+    __shared__ float scratch[threads];
+    const int slot = blockIdx.y, expert = ids[slot];
+    const int lane = threadIdx.x;
+    const auto row = static_cast<std::size_t>(expert) * w.rows + blockIdx.x;
+    constexpr int group = nv ? 16 : 32, packing = nv ? 2 : 1;
+    const auto* codes = w.codes + row * (w.cols / packing);
+    const auto* scales = w.scales + row * (w.cols / group);
+    const float outer = nv ? w.amax[expert] / *w.denominator : 1.f;
+    if (!broadcast) x += static_cast<std::size_t>(slot) * w.cols;
+    float dot = 0;
+    for (int i = lane; i < w.cols; i += threads) {
+        const unsigned scale = scales[i / group];
+        float decoded;
+        if constexpr (nv) {
+            const unsigned code = codes[i / 2] >> (4 * (lane & 1));
+            const auto magnitude = (0xc8643210u >> (4 * (code & 7u))) & 15u;
+            const float fp4 = copysignf(0.5f * magnitude, (code & 8u) ? -1.f : 1.f);
+            decoded = (fp4 * fast_e4m3(scale)) * outer;
+        } else {
+            const unsigned bits = scale == 0 ? 0x00400000u : scale == 255 ? 0x7fc00000u : scale << 23;
+            decoded = fast_e4m3(codes[i]) * __uint_as_float(bits);
+        }
+        dot += value(x[i]) * bf(decoded);
+    }
+    scratch[lane] = dot;
+    __syncthreads();
+    if (lane < 32) {
+        dot = (dot + scratch[lane + 64]) + (scratch[lane + 32] + scratch[lane + 96]);
+        for (int offset = 16; offset; offset /= 2) dot += __shfl_down(dot, offset, 32);
+        if (lane == 0) out[slot * w.rows + blockIdx.x] = bf(dot);
+    }
+}
+
 __global__ void inkling2_swiglu(const float* x, const float* routes, bf16_t* out, int width,
                                float gate_cap, float up_cap) {
     const int i = blockIdx.x * threads + threadIdx.x, s = blockIdx.y;
@@ -354,8 +398,11 @@ void route(const float* logits, const float* bias, int* ids, float* weights,
 }
 
 void packed_linear(const bf16_t* x, Packed w, const int* ids, float* out, int top_k,
-                   bool broadcast, hipStream_t s) {
-    inkling2_packed_linear<<<dim3(w.rows, top_k), threads, 0, s>>>(x, w, ids, out, broadcast);
+                    bool broadcast, hipStream_t s, bool fast) {
+    const dim3 grid(w.rows, top_k);
+    if (!fast) inkling2_packed_linear<<<grid, threads, 0, s>>>(x, w, ids, out, broadcast);
+    else if (w.amax) inkling2_packed_linear_fast<true><<<grid, threads, 0, s>>>(x, w, ids, out, broadcast);
+    else inkling2_packed_linear_fast<false><<<grid, threads, 0, s>>>(x, w, ids, out, broadcast);
 }
 
 void unpack_row(Packed w, int expert, int row, bf16_t* out, hipStream_t s) {

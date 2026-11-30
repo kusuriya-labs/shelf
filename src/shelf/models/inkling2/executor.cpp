@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 
@@ -159,6 +160,9 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     out.weights_ = std::move(weights);
     out.stream_ = stream;
     out.limit_ = max_tokens;
+    const char* path = std::getenv("SHELF_INKLING2_EXPERTS");
+    if (!path || std::string_view(path) == "fast") out.fast_experts_ = true;
+    else if (std::string_view(path) != "reference") return invalid("inkling2: invalid SHELF_INKLING2_EXPERTS");
     const auto& c = out.weights_->config_;
     out.plan_ = visits(c);
     auto layout = [&](std::byte* memory) {
@@ -183,11 +187,13 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
         take(w.router, c.experts); take(w.experts, c.top_k); take(w.routes, c.top_k);
         take(w.gate_up, 2 * c.intermediate * c.top_k); take(w.active, c.intermediate * c.top_k);
         take(w.down, d * c.top_k); take(w.logits, c.unpadded_vocab);
+        out.kv_bytes_ = 0;
         for (const Visit& visit : out.plan_) {
             auto& state = out.state_[visit.cache_slot];
             const auto h = visit.sliding ? c.swa : c.full;
             const auto width = h.kv * h.dim;
             state.capacity = visit.sliding ? std::min(max_tokens, c.window) : max_tokens;
+            out.kv_bytes_ += 2 * width * state.capacity * sizeof(bf16_t);
             take(state.key, width * state.capacity); take(state.value, width * state.capacity);
             take(state.k_conv, c.kernel * width); take(state.v_conv, c.kernel * width);
             take(state.attn_conv, c.kernel * d); take(state.mlp_conv, c.kernel * d);
@@ -285,9 +291,9 @@ Status Executor::step(std::uint32_t token, int pos, bool emit) {
         if (v.pass) blend_stream(l, 3, w.mlp);
         linear(w.mlp, l.router, w.router, c.experts, d, false, 0, s);
         route(w.router, l.router_bias, w.experts, w.routes, c.experts, top, c.route_scale, s);
-        packed_linear(w.mlp, l.gate_up, w.experts, w.gate_up, top, true, s);
+        packed_linear(w.mlp, l.gate_up, w.experts, w.gate_up, top, true, s, fast_experts_);
         swiglu(w.gate_up, w.routes, w.active, mid, top, c.gate_softcap, c.up_softcap, s);
-        packed_linear(w.active, l.down, w.experts, w.down, top, false, s);
+        packed_linear(w.active, l.down, w.experts, w.down, top, false, s, fast_experts_);
         combine(w.down, w.mlp_out, d, top, s);
         conv(w.mlp_out, {l.mlp_conv, nullptr, state.mlp_conv, d, static_cast<int>(c.kernel), 0},
              pos, attn_conv, v.starts_block ? nullptr : row(block), row(block), s);

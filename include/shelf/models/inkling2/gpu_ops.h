@@ -52,7 +52,7 @@ void attend(Attention attention, bf16_t* out, hipStream_t stream);
 void route(const float* logits, const float* bias, int* ids, float* weights,
            int experts, int top_k, float scale, hipStream_t stream);
 void packed_linear(const bf16_t* x, Packed weight, const int* ids, float* out, int top_k,
-                   bool broadcast, hipStream_t stream);
+                    bool broadcast, hipStream_t stream, bool fast = false);
 void unpack_row(Packed weight, int expert, int row, bf16_t* out, hipStream_t stream);
 void swiglu(const float* gate_up, const float* routes, bf16_t* out, int width, int top_k,
             float gate_cap, float up_cap, hipStream_t stream);

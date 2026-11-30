@@ -8,4 +8,6 @@ Prelude 6 層、Core 12 層を 3 パス、Coda 6 層の順で実行する。Core
 
 位置情報は学習済み相対バイアスと Full 層の log-scaling であり、テキスト本体に RoPE / YaRN は適用しない。MoE は `sigmoid(logit) + bias` で選択し、同点では小さい expert ID を優先する。選択した expert の重みだけを GPU で BF16 値へ展開し、BF16 入力との内積を FP32 で集計する。expert 入力の量子化は行わない。AttnRes の混合とコントローラーのゲートは FP32 で計算し、正規化した出力を BF16 で格納する。
 
+NVFP4 と MXFP8 は配布時の格納形式のまま使う。高速経路は E4M3 の展開に `gfx1201` の命令を使い、E2M1 の値と E8M0 のスケールをビット演算で復元する。BF16 に丸める箇所と内積の加算順は比較用経路と同じに保つ。
+
 共有バッチスケジューラ、prefix cache、並列分割、投機デコードはこの経路の対象外。単発の呼び出し方は [shelf-compute](../user/compute.md#inkling-2-mini-テキスト実行実験的) を参照。

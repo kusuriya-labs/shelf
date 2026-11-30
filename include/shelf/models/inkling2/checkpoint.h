@@ -18,6 +18,7 @@ struct Config {
     static constexpr std::size_t block_layers = 6, gate_rank = 64;
     std::size_t hidden, vocab, intermediate, experts, top_k, kernel, d_rel, extent, window;
     std::size_t unpadded_vocab, max_length, log_scaling_floor;
+    std::optional<std::uint32_t> eos_token;
     Heads full, swa;
     std::array<bool, layers> local{};
     float norm_eps, log_scaling_alpha, qk_clip, rel_clip, logit_softcap;

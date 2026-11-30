@@ -72,6 +72,7 @@ add_custom_target(shelf-server-stage ALL DEPENDS "${SHELF_SERVER_TARGET}")
 if(SHELF_BUILD_BENCHMARKS AND NOT SHELF_HY4_ONLY)
     add_executable(shelf-bench
         src/apps/bench/main.cpp
+        src/apps/bench/inkling2.cpp
         src/apps/bench/pp.hip
         src/apps/bench/tg.hip
         src/apps/bench/quality.hip

@@ -76,9 +76,14 @@ public:
     explicit Oracle(const HostCheckpoint& host) : host_(host), c_(host.config()) {}
 
     Row token(std::uint32_t id) {
-        auto embedding = get("embed.weight");
-        const auto begin = embedding.begin() + id * c_.hidden;
-        Stack stack{normalize(Row(begin, begin + c_.hidden), get("embed_norm.weight"), c_.norm_eps)};
+        const auto bytes = require(host_.bytes("model.llm.embed.weight"));
+        Row embedding(c_.hidden);
+        for (std::size_t i = 0; i < embedding.size(); ++i) {
+            shelf::bf16_t x;
+            std::memcpy(&x, bytes.data() + (id * c_.hidden + i) * sizeof(x), sizeof(x));
+            embedding[i] = decode(x);
+        }
+        Stack stack{normalize(std::move(embedding), get("embed_norm.weight"), c_.norm_eps)};
         for (std::size_t i = 0; i < 6; ++i) layer(stack, {}, i, history_[i]);
         const Stack prelude = stack;
         Stack bank;
@@ -89,9 +94,18 @@ public:
         }
         for (std::size_t i = 18; i < 24; ++i) layer(stack, {}, i, history_[24 + i]);
         auto x = mix(stack, get("attn_res.output_query"), c_.normalize_values);
-        Row logits = matvec(get("unembed.weight"), normalize(std::move(x), get("norm.weight"), c_.norm_eps), false);
-        logits.resize(c_.unpadded_vocab);
-        for (float& y : logits) y = cap(y, c_.logit_softcap);
+        x = normalize(std::move(x), get("norm.weight"), c_.norm_eps);
+        const auto unembed = require(host_.bytes("model.llm.unembed.weight"));
+        Row logits(c_.unpadded_vocab);
+        for (std::size_t row = 0; row < logits.size(); ++row) {
+            double acc = 0;
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                shelf::bf16_t w;
+                std::memcpy(&w, unembed.data() + (row * c_.hidden + i) * sizeof(w), sizeof(w));
+                acc += double(x[i]) * decode(w);
+            }
+            logits[row] = cap(static_cast<float>(acc), c_.logit_softcap);
+        }
         ++position_;
         return logits;
     }
