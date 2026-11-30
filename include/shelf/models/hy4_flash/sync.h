@@ -1,6 +1,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <cstdio>
 #include <mutex>
 #include <stdexcept>
 
@@ -8,6 +9,20 @@ namespace shelf::hy4 {
 class CollectiveAborted : public std::runtime_error {
 public:
     CollectiveAborted() : std::runtime_error("collective が中断されました") {}
+};
+
+struct WorkerError {
+    char message[512]{};
+
+    void capture() noexcept {
+        try {
+            throw;
+        } catch (const std::exception &e) {
+            std::snprintf(message, sizeof(message), "%s", *e.what() ? e.what() : "ワーカーで例外が発生しました");
+        } catch (...) {
+            std::snprintf(message, sizeof(message), "ワーカーで不明な例外が発生しました");
+        }
+    }
 };
 
 class SyncBarrier {

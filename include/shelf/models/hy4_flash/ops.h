@@ -28,7 +28,11 @@ class Ops {
     bool batch_decode = false;
     bool slot_draft = false;
     Region &arena;
-    std::future<std::array<std::vector<uint8_t>, 4>> engram_future;
+    struct EngramResult {
+        std::array<std::vector<uint8_t>, 4> data;
+        WorkerError error;
+    };
+    std::future<EngramResult> engram_future;
     std::optional<std::array<std::vector<uint8_t>, 4>> engram_data;
     const int *prefill_ids = nullptr;
     hipStream_t stream = nullptr;
@@ -38,6 +42,7 @@ class Ops {
     int max_kv_len = 0;
     explicit Ops(Residency &g, int r = 0) : gpu(g), rank(r), arena(g.workspace.at(r)), stream(g.compute.at(r)) {}
     ~Ops();
+    Ops(Residency &g, int r, Region &a, hipStream_t s) : gpu(g), rank(r), arena(a), stream(s) {}
     void prefetch_engram(const std::vector<int> &ids, const std::vector<int> &prior);
     std::vector<uint8_t> take_engram(int group);
     Mat mat(int rows, int cols);
