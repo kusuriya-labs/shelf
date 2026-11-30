@@ -284,8 +284,12 @@ bool run_case(const Case& c) {
     ka.recurrent_state = (fp16t*)buf.state_opt;
     ka.output = (float*)buf.out_opt;
     ka.requests = (const ::shelf::runtime::DeviceRequestDescriptor*)buf.requests;
+    uint32_t max_req_rows = 0u;
+    for (const auto& req : c.reqs)
+        if (req.row_count > max_req_rows) max_req_rows = req.row_count;
     ka.num_requests = nreq;
     ka.actual_rows = rows;
+    ka.max_request_rows = max_req_rows;
     ka.q_row_stride = qk;
     ka.k_row_stride = qk;
     ka.v_row_stride = vdim;
@@ -334,19 +338,23 @@ bool run_case(const Case& c) {
         std::vector<fp16t> candidate_state(so16.size());
         if (hipMemcpy(candidate_out.data(), buf.out_opt, candidate_out.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess ||
             hipMemcpy(candidate_state.data(), buf.state_opt, candidate_state.size() * sizeof(fp16t), hipMemcpyDeviceToHost) != hipSuccess) return false;
-        size_t output_changed = 0, state_changed = 0;
+        size_t exp_out_bad = 0, exp_state_bad = 0;
         double max_output_diff = 0.0, max_state_diff = 0.0;
-        for (size_t i = 0; i < oo.size(); ++i) {
-            if (std::memcmp(&oo[i], &candidate_out[i], sizeof(float))) ++output_changed;
-            max_output_diff = std::fmax(max_output_diff, std::fabs(double(oo[i]) - candidate_out[i]));
+        for (size_t i = 0; i < oc.size(); ++i) {
+            const double d = std::fabs(double(oc[i]) - candidate_out[i]);
+            max_output_diff = std::fmax(max_output_diff, d);
+            if (!std::isfinite(candidate_out[i]) || d / std::fmax(1.0, std::fabs(double(oc[i]))) > 2e-2)
+                ++exp_out_bad;
         }
-        for (size_t i = 0; i < so16.size(); ++i) {
-            if (std::memcmp(&so16[i], &candidate_state[i], sizeof(fp16t))) ++state_changed;
-            max_state_diff = std::fmax(max_state_diff, std::fabs(double(double(so16[i])) - candidate_state[i]));
+        for (size_t i = 0; i < sc16.size(); ++i) {
+            const double d = std::fabs(double(sc16[i]) - candidate_state[i]);
+            max_state_diff = std::fmax(max_state_diff, d);
+            if (!std::isfinite(candidate_state[i]) || d / std::fmax(1.0, std::fabs(double(sc16[i]))) > 1e-2)
+                ++exp_state_bad;
         }
-        experimental_pass = output_changed == 0u && state_changed == 0u;
-        std::printf("  [%s] experimental vs WMMA: changed=%zu/%zu max_abs=%.3e/%.3e %s\n", c.name,
-                    output_changed, state_changed, max_output_diff, max_state_diff,
+        experimental_pass = exp_out_bad == 0u && exp_state_bad == 0u;
+        std::printf("  [%s] experimental vs ref: bad=%zu/%zu max_abs=%.3e/%.3e %s\n", c.name,
+                    exp_out_bad, exp_state_bad, max_output_diff, max_state_diff,
                     experimental_pass ? "PASS" : "FAIL");
     }
     std::vector<float> sc(state_total), so(state_total);
@@ -524,6 +532,9 @@ int main() {
     run({"27b-tp2-prefill", 8, 24, 128, 128, 0, 1, 1, {{0, 0, 64}}, 64, 2028});
     run({"27b-tp2-decode-multi", 8, 24, 128, 128, 0, 1, 4,
          {{0, 0, 1}, {1, 1, 1}, {2, 2, 1}, {3, 3, 1}}, 4, 2029});
+    run({"27b-decode-1", 16, 48, 128, 128, 0, 1, 1, {{0, 0, 1}}, 1, 2030});
+    run({"27b-decode-multi", 16, 48, 128, 128, 0, 1, 4,
+         {{0, 0, 1}, {1, 1, 1}, {2, 2, 1}, {3, 3, 1}}, 4, 2031});
     run({"wmma-verify-m32", 16, 32, 128, 128, 0, 1, 4,
          {{0, 0, 8}, {1, 8, 8}, {2, 16, 8}, {3, 24, 8}}, 32, 3030, false, true});
     run({"wmma-verify-m32-27b", 8, 24, 128, 128, 0, 1, 4,

@@ -332,6 +332,7 @@ bool build(Env& e, uint32_t seed) {
     e.ka.requests = (const ::shelf::runtime::DeviceRequestDescriptor*)e.requests;
     e.ka.num_requests = nr;
     e.ka.actual_rows = rows;
+    e.ka.max_request_rows = e.max_request_rows;
     e.ka.q_row_stride = e.qk;
     e.ka.k_row_stride = e.qk;
     e.ka.v_row_stride = e.vdim;

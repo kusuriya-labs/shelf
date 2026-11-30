@@ -925,6 +925,17 @@ hipError_t launch_gdn_recurrence_f32_wmma(
     const uint64_t grid_x = static_cast<uint64_t>(args.num_requests) * args.num_v_heads * vgroups;
     if (grid_x == 0u) return hipErrorInvalidValue;
     const GdnRecurrenceArgs a = args;
+    static const bool decode_vec = [] {
+        const char* v = std::getenv("SHELF_GDN_DECODE_VEC");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    const bool is_single_row_batch =
+        args.max_request_rows == 1u ||
+        (args.actual_rows == 1u && args.num_requests == 1u);
+    if (decode_vec && gdn_recurrence_lossy_enabled() && is_single_row_batch &&
+        args.head_k == 128u && (args.head_v % 32u) == 0u) {
+        return launch_gdn_recurrence_f32_decode_vec(a, stream);
+    }
     static const bool v32 = [] {
         const char* v = std::getenv("SHELF_GDN_V32");
         return v == nullptr || v[0] == '\0' || v[0] != '0';
