@@ -82,6 +82,26 @@ def _resolve_compute_binary(explicit: str | None) -> str:
 
 
 def build_compute_argv(opts) -> list[str]:
+    if getattr(opts, "placement", None):
+        argv = [opts.compute, "hy4", "serve", "--model-dir", opts.model_dir,
+                "--engram-dir", opts.engram_dir or opts.model_dir, "--placement", opts.placement,
+                "--max-seq-len", str(opts.max_seq_len), "--chunk", str(opts.prefill_chunk),
+                "--max-concurrent-requests", str(opts.max_concurrent_requests)]
+        if opts.expert_parallel > 1 or opts.tensor_parallel > 1:
+            argv += ["--expert-parallel", str(opts.expert_parallel)]
+        if opts.tensor_parallel > 1:
+            argv += ["--tensor-parallel", str(opts.tensor_parallel)]
+        if opts.dfly_dir:
+            argv += ["--dfly-dir", opts.dfly_dir, "--dfly-drafts", str(opts.dfly_drafts)]
+            if opts.dfly_adaptive:
+                argv.append("--dfly-adaptive")
+        if not opts.prefix_cache:
+            argv += ["--prefix-cache", "0"]
+        if getattr(opts, "kv_pool_tokens", None) is not None:
+            argv += ["--kv-pool-tokens", str(opts.kv_pool_tokens)]
+        if getattr(opts, "prefill_decode_interval", None) is not None:
+            argv += ["--prefill-decode-interval", str(opts.prefill_decode_interval)]
+        return argv
     argv = [
         opts.compute,
         "--model-dir", opts.model_dir,
@@ -99,7 +119,7 @@ def build_compute_argv(opts) -> list[str]:
         "--rope-factor", opts.rope_factor,
         "--prefix-cache", str(opts.prefix_cache),
         "--prefix-cache-checkpoints", str(opts.prefix_cache_checkpoints),
-        "--prefix-cache-strategy", opts.prefix_cache_strategy,
+        "--prefix-cache-strategy", opts.prefix_cache_strategy if opts.prefix_cache_strategy != "off" else "radix",
         "--prefix-cache-save-interval", str(opts.prefix_cache_save_interval),
     ]
     if opts.prefill_chunk is not None:
@@ -443,6 +463,9 @@ async def handle_meta(request: web.Request) -> web.Response:
         wire = kv.to_wire()
         wire["stale"] = stale
         meta["kv_cache"] = wire
+        speculative = meta.get("speculative")
+        if speculative and speculative["method"] == "dfly2" and kv.draft_slots is not None:
+            meta["speculative"] = dict(speculative, slots=kv.draft_slots, stale=stale)
     return web.json_response(meta)
 
 
@@ -521,6 +544,13 @@ def tree_budget_value(text: str):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Shelf Server")
     parser.add_argument("--model-dir", required=True, help="model directory")
+    parser.add_argument("--placement", help="Hy4 の expert 配置表")
+    parser.add_argument("--engram-dir", help="Hy4 FP8 Engram のディレクトリ")
+    parser.add_argument("--dfly-dir", help="Hy4 DFly2 のディレクトリ")
+    parser.add_argument("--dfly-drafts", type=int, default=None, choices=(2, 3, 4, 5),
+                        help="Hy4 DFly2 draft tokens per round (default 4)")
+    parser.add_argument("--dfly-adaptive", action="store_true", default=None,
+                        help="adaptively adjust Hy4 DFly2 draft tokens per round")
     parser.add_argument("--model", default="shelf",
                         help="model name reported by the API")
     parser.add_argument("--host", default="127.0.0.1",
@@ -533,12 +563,14 @@ def parse_args(argv=None):
                         help="max sequence length (default 32768; PLaMo 3: 2048)")
     parser.add_argument("--max-num-batched-tokens", type=int, default=8192,
                         help="1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192）")
-    parser.add_argument("--prefill-chunk", type=int, default=8192,
-                        help="1ステップの prefill トークン数と executor の行数の上限（既定 8192）")
+    parser.add_argument("--prefill-chunk", type=int, default=None,
+                        help="1 ステップの prefill token 数と executor の行数上限（既定は 8192、Hy4 は 1024）")
+    parser.add_argument("--kv-pool-tokens", type=int, default=None,
+                        help="Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出）")
     parser.add_argument("--max-concurrent-requests", type=int, default=4,
                         help="max in-flight requests (default 4)")
     parser.add_argument("--prefill-decode-interval", type=int, default=None,
-                        help="prefill が N 回連続したら decode を優先する（既定の 0 で無効）")
+                        help="prefill が N 回連続したら decode を優先する（0 で無効、既定は Hy4 が 1、ほかは 0）")
 
     parser.add_argument("--inference-budget-tokens", type=int, default=32768,
                         help="max generated tokens per request (default 32768)")
@@ -558,9 +590,9 @@ def parse_args(argv=None):
                         help="comma separated GPU devices, one per rank; "
                              "count must match pipeline_parallel * expert_parallel * "
                              "tensor_parallel (default 0)")
-    parser.add_argument("--tensor-parallel", type=int, default=1, choices=(1, 2),
+    parser.add_argument("--tensor-parallel", type=int, default=1, choices=(1, 2, 4),
                         help="tensor parallel size forwarded to compute (default 1)")
-    parser.add_argument("--expert-parallel", type=int, default=1, choices=(1, 2, 4),
+    parser.add_argument("--expert-parallel", type=int, default=1, choices=(1, 2, 3, 4),
                         help="expert parallel size forwarded to compute (default 1)")
     parser.add_argument("--pipeline-parallel", type=int, default=1, choices=(1, 2, 4),
                         help="pipeline parallel size forwarded to compute "
@@ -584,7 +616,7 @@ def parse_args(argv=None):
     parser.add_argument("--prefix-cache-checkpoints", type=int, default=16,
                         help="ホストに保存する prefix checkpoint 数（既定 %(default)s）")
     parser.add_argument("--prefix-cache-strategy", default="radix",
-                        choices=("radix", "slot"),
+                        choices=("radix", "slot", "off"),
                         help="prefix cache entry strategy (default radix)")
     parser.add_argument("--prefix-cache-save-interval", type=int, default=16384,
                         help="periodic prefix checkpoint spacing in tokens; "
@@ -640,12 +672,20 @@ def parse_args(argv=None):
     parser.add_argument("--verify-weights", action="store_true",
                         help="verify quantized payload CRC32 on load")
     opts = parser.parse_args(argv)
+    if opts.prefix_cache_strategy == "off":
+        opts.prefix_cache = 0
+    if opts.prefill_chunk is None:
+        opts.prefill_chunk = 1024 if opts.placement else 8192
+    if opts.placement and not 1 <= opts.prefill_chunk <= 4096:
+        parser.error("Hy4 の --prefill-chunk は 1〜4096 で指定してください")
 
     devices = [part.strip() for part in opts.device.split(",") if part.strip()]
     if not devices or any(not device.isdigit() for device in devices):
         parser.error(f"bad --device: {opts.device}")
     parallel_width = (opts.pipeline_parallel * opts.expert_parallel *
                       opts.tensor_parallel)
+    if opts.expert_parallel == 3 and not opts.placement:
+        parser.error("EP=3 には Hy4 の配置表が必要です")
     if len(devices) != parallel_width:
         parser.error(f"--device expects {parallel_width} entries for "
                      f"--pipeline-parallel {opts.pipeline_parallel} * "
@@ -663,11 +703,16 @@ def parse_args(argv=None):
         parser.error("--max-seq-len must be >= 1")
     if not 16 <= opts.max_num_batched_tokens <= 8192:
         parser.error("--max-num-batched-tokens must be between 16 and 8192")
-    if opts.prefill_chunk is not None and not 16 <= opts.prefill_chunk <= 8192:
+    if not opts.placement and not 16 <= opts.prefill_chunk <= 8192:
         parser.error("--prefill-chunk must be between 16 and 8192")
     if opts.max_concurrent_requests < 1:
         parser.error("--max-concurrent-requests must be >= 1")
-    if opts.prefill_decode_interval is not None and not 0 <= opts.prefill_decode_interval <= 1024:
+    if opts.kv_pool_tokens is not None and opts.kv_pool_tokens < 1:
+        parser.error("--kv-pool-tokens must be >= 1")
+    if opts.prefill_decode_interval is not None and (opts.prefill_decode_interval < 0 or
+            (not opts.placement and opts.prefill_decode_interval > 1024)):
+        if opts.placement:
+            parser.error("--prefill-decode-interval must be >= 0")
         parser.error("--prefill-decode-interval must be between 0 and 1024")
     if opts.inference_budget_tokens < 1:
         parser.error("--inference-budget-tokens must be >= 1")
@@ -713,6 +758,25 @@ def parse_args(argv=None):
         parser.error("--ngram-max-match must be >= --ngram-min-match")
     if opts.ngram and opts.pipeline_parallel > 1:
         parser.error("--ngram requires --pipeline-parallel 1")
+    if opts.dfly_drafts is None:
+        env_drafts = os.environ.get("SHELF_HY4_DFLY_DRAFTS")
+        if env_drafts:
+            try:
+                opts.dfly_drafts = int(env_drafts)
+            except ValueError:
+                parser.error(f"invalid SHELF_HY4_DFLY_DRAFTS: {env_drafts}")
+            if opts.dfly_drafts not in (2, 3, 4, 5):
+                parser.error("SHELF_HY4_DFLY_DRAFTS must be 2, 3, 4, or 5")
+        else:
+            opts.dfly_drafts = 4
+    if opts.dfly_adaptive is None:
+        env_adaptive = os.environ.get("SHELF_HY4_DFLY_ADAPTIVE")
+        if env_adaptive is None or env_adaptive == "" or env_adaptive == "0":
+            opts.dfly_adaptive = False
+        elif env_adaptive == "1":
+            opts.dfly_adaptive = True
+        else:
+            parser.error("SHELF_HY4_DFLY_ADAPTIVE must be 0 or 1")
     return opts
 
 
@@ -729,6 +793,14 @@ def _validate_model_dirs(opts) -> None:
         opts.dflash2_model_dir = str(dflash2_dir)
 
 
+def speculative_meta(opts) -> dict | None:
+    if opts.dfly_dir and (opts.max_concurrent_requests == 1 or os.environ.get("SHELF_HY4_BATCH_DFLY") != "0"):
+        return {"method": "dfly2", "drafts": opts.dfly_drafts, "adaptive": bool(opts.dfly_adaptive)}
+    if opts.dflash2_model_dir:
+        return {"method": "dflash2", "drafts": opts.dflash2_drafts}
+    return None
+
+
 async def _serve(opts) -> int:
     try:
         config = json.loads((Path(opts.model_dir) / "config.json").read_text())
@@ -738,6 +810,26 @@ async def _serve(opts) -> int:
     is_plamo = model_type == "plamo3"
     is_hunyuan_dense = model_type == "hunyuan_v1_dense"
     non_reasoning = is_plamo or is_hunyuan_dense
+    is_hy4 = model_type == "hy_v4_flash"
+    if is_hy4 != bool(opts.placement) or (not is_hy4 and (opts.dfly_dir or opts.engram_dir)):
+        raise SystemExit("Hy4-flash には --placement と FP8 Engram が必要です")
+    if is_hy4:
+        if opts.ngram or opts.mtp or opts.dflash2_model_dir or opts.pipeline_parallel != 1:
+            raise SystemExit("Hy4-flash は --dfly-dir に対応します")
+        if opts.max_concurrent_requests > 32:
+            raise SystemExit("Hy4-flash の同時リクエスト数は 32 以下にしてください")
+        opts.max_num_batched_tokens = opts.prefill_chunk
+        opts.kv_cache_dtype = "octave"
+        if not opts.prefix_cache or opts.prefix_cache_strategy == "off":
+            opts.prefix_cache = 0
+            opts.prefix_cache_strategy = "off"
+            opts.prefix_cache_checkpoints = 0
+            opts.prefix_cache_save_interval = 0
+        else:
+            opts.prefix_cache_strategy = "slot"
+            opts.prefix_cache_checkpoints = opts.max_concurrent_requests
+            opts.prefix_cache_save_interval = 0
+
     if opts.max_seq_len is None:
         opts.max_seq_len = 2048 if is_plamo else 32768
     if is_plamo and opts.max_seq_len > 2048:
@@ -745,10 +837,18 @@ async def _serve(opts) -> int:
         return 2
     processor = await asyncio.to_thread(
         codec.load_processor, opts.model_dir, max_seq_len=opts.max_seq_len)
-    reasoning_capability = ({"thinking": False, "effort": False, "close_token": -1}
-                            if non_reasoning else await asyncio.to_thread(
-                                codec.reasoning_capability, processor))
-    if not non_reasoning and not (reasoning_capability["thinking"] and reasoning_capability["effort"]):
+    if is_hy4:
+        processor._shelf_hy4 = True
+        close_ids = processor.encode("</think:opensource>", add_special_tokens=False)
+        if len(close_ids) != 1:
+            raise SystemExit("Hy4 の思考終了 token が見つかりません")
+        processor._shelf_reasoning_close_ids = tuple(close_ids)
+        reasoning_capability = {"thinking": True, "effort": True, "close_token": -1}
+    elif non_reasoning:
+        reasoning_capability = {"thinking": False, "effort": False, "close_token": -1}
+    else:
+        reasoning_capability = await asyncio.to_thread(codec.reasoning_capability, processor)
+    if not non_reasoning and not is_hy4 and not (reasoning_capability["thinking"] and reasoning_capability["effort"]):
         _log("Reasoning is part of the Chat Completions contract, but the "
              "loaded chat template does not support it.")
         _log(f"  probe: {reasoning_capability}")
@@ -757,6 +857,7 @@ async def _serve(opts) -> int:
     compute = AsyncComputeClient(
         build_compute_argv(opts),
         max_inflight=opts.max_concurrent_requests,
+        startup_timeout=900.0 if is_hy4 else 300.0,
     )
     await compute.start()
 
@@ -813,10 +914,7 @@ async def _serve(opts) -> int:
         else:
             _log(f"PLaMo EXL3 chat warmup: {time.monotonic() - started:.2f}s")
 
-    if opts.dflash2_model_dir:
-        speculative = {"method": "dflash2", "drafts": opts.dflash2_drafts}
-    else:
-        speculative = None
+    speculative = speculative_meta(opts)
 
     server_meta = {
         "model": opts.model,
@@ -855,6 +953,11 @@ async def _serve(opts) -> int:
         },
     }
 
+    if is_hy4:
+        server_meta["reasoning"]["default_reasoning_effort"] = "medium"
+        server_meta["reasoning"]["default_native_effort"] = "high"
+        server_meta["inference_budget"]["answer_reserve_tokens"] = 0
+        server_meta["inference_budget"]["thinking_budget_tokens"] = 0
     app = create_app(service, compute, server_meta)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -883,25 +986,28 @@ async def _serve(opts) -> int:
         _log(_banner("Draft model:", Path(opts.dflash2_model_dir).name))
     _log(_banner("Inference budget:",
                  f"{opts.inference_budget_tokens} tokens "
-                 f"(thinking {thinking_budget_tokens(opts.inference_budget_tokens)}, "
-                 f"answer reserve {answer_reserve_tokens(opts.inference_budget_tokens)})"))
-    if opts.large_context_tokens > 0:
+                 f"(thinking {server_meta['inference_budget']['thinking_budget_tokens']}, "
+                 f"answer reserve {server_meta['inference_budget']['answer_reserve_tokens']})"))
+    if opts.large_context_tokens > 0 and not is_hy4:
         _log(_banner(f"  prompt > {opts.large_context_tokens}:",
                      f"{opts.large_context_inference_budget_tokens} tokens "
                      f"(thinking "
                      f"{thinking_budget_tokens(opts.large_context_inference_budget_tokens)})"))
-    if reasoning_capability["thinking"] and reasoning_capability["close_token"] < 0:
+    if not is_hy4 and reasoning_capability["thinking"] and reasoning_capability["close_token"] < 0:
         _log("  thinking budget is not enforced "
              "(the reasoning close tag is not one token)")
     if reasoning_capability["thinking"]:
         _log(_banner("Reasoning:",
                      f"enabled (thinking on, effort "
-                     f"{codec.DEFAULT_REASONING_EFFORT}, preserve_thinking on)"))
+                     f"{server_meta['reasoning']['default_reasoning_effort']}, preserve_thinking on)"))
         _log(_banner("Efforts:", ", ".join(codec.REASONING_EFFORTS)))
     else:
         _log(_banner("Reasoning:", "disabled"))
     _log("")
-    if is_plamo:
+    if is_hy4:
+        _log(_banner("Hy4-flash:", f"DFly2={bool(speculative)}"
+                     f"{' (adaptive)' if opts.dfly_adaptive and speculative else ''}, SSE"))
+    elif is_plamo:
         _log(_banner("Supported:",
                      "Chat Completions, Responses, SSE, translation, sampling, "
                      "concurrency, cancel"))

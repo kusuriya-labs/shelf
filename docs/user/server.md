@@ -68,22 +68,28 @@ Ready.
 | --- | --- |
 | `-h, --help` | show this help message and exit |
 | `--model-dir MODEL_DIR` | model directory |
+| `--placement PLACEMENT` | Hy4 の expert 配置表 |
+| `--engram-dir ENGRAM_DIR` | Hy4 FP8 Engram のディレクトリ |
+| `--dfly-dir DFLY_DIR` | Hy4 DFly2 のディレクトリ |
+| `--dfly-drafts {2,3,4,5}` | Hy4 DFly2 draft tokens per round (default 4) |
+| `--dfly-adaptive` | adaptively adjust Hy4 DFly2 draft tokens per round |
 | `--model MODEL` | model name reported by the API |
 | `--host HOST` | listen address (default 127.0.0.1) |
 | `--port PORT` | listen port (default 8000) |
 | `--compute COMPUTE` | shelf-compute path |
 | `--max-seq-len MAX_SEQ_LEN` | max sequence length (default 32768; PLaMo 3: 2048) |
 | `--max-num-batched-tokens MAX_NUM_BATCHED_TOKENS` | 1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192） |
-| `--prefill-chunk PREFILL_CHUNK` | 1ステップの prefill トークン数と executor の行数の上限（既定 8192） |
+| `--prefill-chunk PREFILL_CHUNK` | 1 ステップの prefill token 数と executor の行数上限（既定は 8192、Hy4 は 1024） |
+| `--kv-pool-tokens KV_POOL_TOKENS` | Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出） |
 | `--max-concurrent-requests MAX_CONCURRENT_REQUESTS` | max in-flight requests (default 4) |
-| `--prefill-decode-interval PREFILL_DECODE_INTERVAL` | prefill が N 回連続したら decode を優先する（既定の 0 で無効） |
+| `--prefill-decode-interval PREFILL_DECODE_INTERVAL` | prefill が N 回連続したら decode を優先する（0 で無効、既定は Hy4 が 1、ほかは 0） |
 | `--inference-budget-tokens INFERENCE_BUDGET_TOKENS` | max generated tokens per request (default 32768) |
 | `--large-context-tokens LARGE_CONTEXT_TOKENS` | prompt tokens above which the larger inference budget applies (default 262144) |
 | `--large-context-inference-budget-tokens LARGE_CONTEXT_INFERENCE_BUDGET_TOKENS` | max generated tokens for a request whose prompt is longer than --large-context-tokens (default 65536) |
 | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 0.8 GiB (default auto) |
 | `--device DEVICE` | comma separated GPU devices, one per rank; count must match pipeline_parallel * expert_parallel * tensor_parallel (default 0) |
-| `--tensor-parallel {1,2}` | tensor parallel size forwarded to compute (default 1) |
-| `--expert-parallel {1,2,4}` | expert parallel size forwarded to compute (default 1) |
+| `--tensor-parallel {1,2,4}` | tensor parallel size forwarded to compute (default 1) |
+| `--expert-parallel {1,2,3,4}` | expert parallel size forwarded to compute (default 1) |
 | `--pipeline-parallel {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
 | `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype (default bf16) |
 | `--page-tokens PAGE_TOKENS` | paged KV page size in tokens (default 16) |
@@ -93,7 +99,7 @@ Ready.
 | `--rope-factor {auto,1,2,4}` | static YaRN rope factor forwarded to compute (default auto) |
 | `--prefix-cache {0,1}` | enable prefix cache (default 1) |
 | `--prefix-cache-checkpoints PREFIX_CACHE_CHECKPOINTS` | ホストに保存する prefix checkpoint 数（既定 16） |
-| `--prefix-cache-strategy {radix,slot}` | prefix cache entry strategy (default radix) |
+| `--prefix-cache-strategy {radix,slot,off}` | prefix cache entry strategy (default radix) |
 | `--prefix-cache-save-interval PREFIX_CACHE_SAVE_INTERVAL` | periodic prefix checkpoint spacing in tokens; 0 disables periodic checkpoints (default 16384) |
 | `--dflash2-model-dir DFLASH2_MODEL_DIR` | DFlash2 draft model directory (enables speculative decoding) |
 | `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default 7) |
@@ -374,7 +380,7 @@ curl http://127.0.0.1:8000/v1/meta
 | `device` / `tensor_parallel` / `expert_parallel` / `pipeline_parallel` | `--device` / `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` |
 | `kv_cache_dtype` | KV cache の dtype |
 | `working_set_reserve_gib` | `--working-set-reserve-gib` |
-| `speculative` | 有効時の drafter（`{"method": "dflash2", "drafts": 7}` 等）。無効時は `null` |
+| `speculative` | 有効時の drafter（`{"method": "dflash2", "drafts": 7}` や `{"method": "dfly2", "drafts": 4, "adaptive": false}` 等）。無効時は `null` |
 | `reasoning` | reasoning の既定（`enabled` / `default_reasoning_effort` / `reasoning_efforts`） |
 | `prefix_cache` | compute の `capabilities.prefix_cache` |
 | `inflight` | 現在 generate 中の request 数 |
@@ -578,6 +584,10 @@ streaming 中の tool call にも対応する。OpenAI 形式の `delta.tool_cal
 model 固有の `<tool_call>` 等の markup は client へ漏れない。
 
 ### concurrency と cancel
+
+Hy4-flash の DFly2 で `--dfly-adaptive` を指定すると、要求ごとに候補数を調整する。`GET /v1/meta` の `speculative.drafts` は初期値である。連続バッチの統計を取得できる場合、`speculative.slots` に稼働中のスロット番号、現在の候補数 `draft_tokens`、要求内の切替回数 `k_switches`、受理数の移動平均 `acc_ema` が並ぶ。`stale` が真の場合は直前に取得した値を示す。compute の JSONL では `done` が完了した要求の値を返し、`stats.k_switches` が全要求の累計を返す。
+
+Hy4-flash は `--max-concurrent-requests` で 1〜32 スロットを予約する。`/v1/meta` の KV 統計では DSA 12 層の共有ページプールにおける 256 token 単位（`page_tokens = 256`）の総ページ数・使用中ページ数・空きページ数を返し、`--kv-pool-tokens` で総容量を指定できる。TP=1 ではページ予算と空きスロットに応じて要求を受け入れ（不足時は LRU Prefix Cache 解放後に `waiting` で Admission Control）、`--prefill-decode-interval`（既定 `1`）で長文 prefill チャンク間に decode を優先割り込みして token を配信する。単一スロットの Graph と複数スロットの DFly2 の切り替え、必要な KV 容量、複数 GPU での照合手順は [Hy4-flash の実行](hy4_flash.md)を参照する。
 
 `--max-concurrent-requests N` は最大 in-flight request 数であり、同時に 1 executor step で
 scheduler が扱える最大 request 数でもある。physical KV capacity は起動時に arena の余りから
