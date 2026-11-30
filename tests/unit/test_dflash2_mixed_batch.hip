@@ -3,6 +3,8 @@
 #include <shelf/runtime/dflash2/executor.h>
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
+#include <shelf/runtime/continuous_batcher.h>
+#include <shelf/runtime/dflash2/dflash2_session_pool.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
@@ -203,8 +205,9 @@ int main() {
     const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
     const uint32_t num_attn_layers = count_attention_layers(tc);
     const uint32_t num_pages = 8u * ceil_div(required_seq_len, page_tokens) + 24u;
-    const uint32_t max_requests = 2u;
-    const uint32_t max_rows = max_requests * block_rows;
+    const uint32_t max_requests = 4u;
+    const uint32_t max_rows = shelf::runtime::dflash2_batch_max_rows(
+        block_rows, k, 2u, max_requests);
 
     auto seq_pool_result = shelf::state::SequenceSlotPool::create(arena, 8u, num_pages + 8u);
     auto gdn_pool_result = shelf::state::GdnStatePool::create(
@@ -236,7 +239,7 @@ int main() {
     shelf::qwen35::Executor ex = exec_result.release();
 
     DFlash2ExecutorConfig draft_cfg;
-    draft_cfg.max_rows = block_rows;
+    draft_cfg.max_rows = max_rows;
     draft_cfg.max_context_rows = static_cast<uint32_t>(config.sliding_window);
     draft_cfg.target_lm_head = &model.weights().lm_head;
     draft_cfg.target_embed_tokens = &model.weights().embed_tokens;
@@ -382,6 +385,145 @@ int main() {
         (void)::shelf::runtime::dflash2::dflash2_context_shutdown(*bundles[i].context);
         (void)shelf::state::release_paged_sequence_state(*bundles[i].seq, stream);
     }
+    {
+        shelf::runtime::DFlash2SpecDecoderConfig pool_dcfg;
+        pool_dcfg.num_drafts = k;
+        auto pool_res = shelf::runtime::DFlash2SessionPool::create(
+            ex, &draft, gdn_pool, arena, pool_dcfg, 2u, stream, &bindings);
+        check(pool_res.ok(), "batcher session pool create");
+        if (!pool_res.ok()) return 1;
+        shelf::runtime::DFlash2SessionPool session_pool = pool_res.release();
+
+        auto run_batcher = [&](bool mixed_enabled,
+                               std::array<std::vector<int32_t>, 4>& generated_out,
+                               uint32_t& steady_steps,
+                               uint32_t& single_submission_steps,
+                               uint32_t& two_submission_steps) -> bool {
+            setenv("SHELF_DFLASH2_MIXED_BATCH", mixed_enabled ? "1" : "0", 1);
+            shelf::runtime::ContinuousBatcherConfig bcfg;
+            bcfg.max_scheduled_requests = max_requests;
+            bcfg.max_num_batched_tokens = max_rows;
+            bcfg.max_seq_len = required_seq_len;
+            bcfg.page_tokens = page_tokens;
+            shelf::runtime::ContinuousBatcher batcher(
+                ex, seq_pool, gdn_pool, kv_pool, bcfg, stream);
+
+            shelf::runtime::DFlash2BatcherBinding binding_cfg;
+            binding_cfg.config = &config;
+            binding_cfg.executor = &draft;
+            binding_cfg.batch = &batch_ctx;
+            binding_cfg.arena = &arena;
+            binding_cfg.sessions = &session_pool;
+            binding_cfg.num_drafts = k;
+            binding_cfg.rank_bindings = &bindings;
+            const shelf::Status bind_st = batcher.set_dflash2(binding_cfg);
+            check(bind_st.ok(), "batcher set_dflash2");
+            if (!bind_st.ok()) return false;
+
+            std::array<uint64_t, 4> req_ids{};
+            const std::array<bool, 4> use_spec{true, false, true, false};
+            for (std::size_t i = 0; i < 4u; ++i) {
+                std::vector<int32_t> p(prompt_tokens);
+                for (uint32_t j = 0; j < prompt_tokens; ++j) {
+                    p[j] = static_cast<int32_t>(100u + ((j + i * 7u) * 37u + 11u) % 2000u);
+                }
+                auto sub = batcher.submit(
+                    std::move(p), 12u, shelf::runtime::SamplingConfig{}, use_spec[i]);
+                check(sub.ok(), "batcher submit");
+                if (!sub.ok()) return false;
+                req_ids[i] = sub.value();
+            }
+
+            steady_steps = 0u;
+            single_submission_steps = 0u;
+            two_submission_steps = 0u;
+            while (batcher.has_pending()) {
+                uint32_t active_spec = 0u;
+                uint32_t active_decode = 0u;
+                bool any_prefill = false;
+                bool any_spec_final_token = false;
+                for (std::size_t i = 0; i < 4u; ++i) {
+                    const auto* req = batcher.request(req_ids[i]);
+                    if (req == nullptr ||
+                        req->state != shelf::runtime::RequestState::Active ||
+                        req->generated_tokens >= req->max_new_tokens) {
+                        continue;
+                    }
+                    if (req->dflash != nullptr && req->dflash->ready) {
+                        ++active_spec;
+                        if (req->max_new_tokens - req->generated_tokens <= 1u) {
+                            any_spec_final_token = true;
+                        }
+                    } else if (req->dflash == nullptr) {
+                        if (req->sequence.position < req->input_tokens.size()) {
+                            any_prefill = true;
+                        } else if (req->pending_decode_token >= 0) {
+                            ++active_decode;
+                        }
+                    }
+                }
+                const uint64_t before_sub = ex.next_submission_id;
+                auto step_res = batcher.step();
+                check(step_res.ok(), "batcher step");
+                if (!step_res.ok()) {
+                    std::printf("FAIL batcher step: %s\n",
+                                step_res.status().message().c_str());
+                    return false;
+                }
+                const uint64_t sub_delta = ex.next_submission_id - before_sub;
+                if (active_spec > 0u && active_decode > 0u &&
+                    !any_prefill && !any_spec_final_token) {
+                    ++steady_steps;
+                    if (sub_delta == 1u) {
+                        ++single_submission_steps;
+                    } else if (sub_delta == 2u) {
+                        ++two_submission_steps;
+                    }
+                }
+            }
+
+            for (std::size_t i = 0; i < 4u; ++i) {
+                const auto* req = batcher.request(req_ids[i]);
+                check(req != nullptr &&
+                          req->state == shelf::runtime::RequestState::Finished,
+                      "batcher request finished");
+                if (req == nullptr) return false;
+                generated_out[i] = req->generated;
+                check(batcher.retire(req_ids[i]).ok(), "batcher retire");
+            }
+            return true;
+        };
+
+        std::array<std::vector<int32_t>, 4> off_tokens;
+        std::array<std::vector<int32_t>, 4> on_tokens;
+        uint32_t off_steady = 0u;
+        uint32_t off_single = 0u;
+        uint32_t off_two = 0u;
+        uint32_t on_steady = 0u;
+        uint32_t on_single = 0u;
+        uint32_t on_two = 0u;
+        const bool off_ok = run_batcher(
+            false, off_tokens, off_steady, off_single, off_two);
+        const bool on_ok = run_batcher(
+            true, on_tokens, on_steady, on_single, on_two);
+        unsetenv("SHELF_DFLASH2_MIXED_BATCH");
+        std::printf(
+            "continuous batcher off(steady=%u single=%u two=%u) on(steady=%u single=%u two=%u)\n",
+            off_steady, off_single, off_two, on_steady, on_single, on_two);
+        check(off_ok && on_ok, "continuous batcher mixed parity runs");
+        check(off_steady > 0u && off_two > 0u && off_single == 0u,
+              "legacy path uses two submissions per steady mixed step");
+        check(on_steady > 0u && on_single == on_steady && on_two == 0u,
+              "mixed path uses one submission per steady mixed step");
+        if (off_ok && on_ok) {
+            for (std::size_t i = 0; i < 4u; ++i) {
+                check(off_tokens[i] == on_tokens[i],
+                      "continuous batcher mixed tokens match legacy");
+            }
+        }
+        check(session_pool.shutdown().ok(), "batcher session pool shutdown");
+    }
+
     check(shelf::runtime::shutdown_dflash2_spec_batch_context(batch_ctx).ok(),
           "batch context shutdown");
 

@@ -229,21 +229,15 @@ int main(int argc, char** argv) {
             config.max_scheduled_output_rows = batch_rows;
         }
         if (shelf::app::compute_dflash_enabled(opt)) {
-            const uint32_t batch_rows = config.dflash2_sessions() *
-                shelf::runtime::dflash2_session_rows(
-                    dflash_config.block_size, config.dflash2_drafts, config.dflash2_tree_budget);
+            const uint32_t batch_rows = shelf::runtime::dflash2_batch_max_rows(
+                dflash_config.block_size, config.dflash2_drafts, config.dflash2_sessions(),
+                config.max_concurrent_requests, config.dflash2_tree_budget);
             if (config.max_num_batched_tokens < batch_rows) {
                 config.max_num_batched_tokens = batch_rows;
             }
-            uint32_t output_rows =
-                batch_rows < shelf::runtime::kDFlash2SpecMaxVerifyRows
-                    ? batch_rows
-                    : shelf::runtime::kDFlash2SpecMaxVerifyRows;
-            // Non-speculative requests still need one output row each.
-            if (output_rows < config.max_concurrent_requests) {
-                output_rows = config.max_concurrent_requests;
+            if (config.max_scheduled_output_rows < batch_rows) {
+                config.max_scheduled_output_rows = batch_rows;
             }
-            config.max_scheduled_output_rows = output_rows;
             config.target_hidden_tap_count =
                 static_cast<uint32_t>(dflash_config.num_target_layer_ids);
             for (std::size_t t = 0; t < dflash_config.num_target_layer_ids; ++t) {

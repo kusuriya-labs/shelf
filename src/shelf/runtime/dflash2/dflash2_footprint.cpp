@@ -185,7 +185,8 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
                                    uint32_t sessions,
                                    std::size_t prefill_rows,
                                    bool exl3_mul24_head,
-                                   bool quantized_linear) noexcept {
+                                   bool quantized_linear,
+                                   uint32_t max_concurrent_requests) noexcept {
     DFlash2Footprint footprint;
     footprint.draft_weights = draft_weights_bytes;
     footprint.draft_scratch =
@@ -197,10 +198,9 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
         dflash2_context_state_bytes(config) +
         dflash2_spec_workspace_bytes(spec_config, pool, /*step_buffers=*/false,
                                      /*rec_snapshot=*/false);
-    const std::size_t batch_rows = std::min<std::size_t>(
-        kDFlash2SpecMaxVerifyRows,
-        (sessions == 0u ? 1u : sessions) *
-            dflash2_session_rows(config.block_size == 0u ? 1u : config.block_size, spec_config.num_drafts, spec_config.tree_budget));
+    const std::size_t batch_rows = dflash2_batch_max_rows(
+        config.block_size == 0u ? 1u : config.block_size, spec_config.num_drafts,
+        sessions, max_concurrent_requests, spec_config.tree_budget);
     const std::size_t rec_snapshot_bytes = align_up(spec_gdn_recurrent_bytes(pool));
     const std::size_t batch_ctx_bytes =
         dflash2_spec_batch_context_bytes(pool, batch_rows, spec_config.tree_budget);

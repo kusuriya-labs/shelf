@@ -15,10 +15,38 @@
 #include <cstdio>
 #include <ctime>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 
 namespace shelf {
 namespace runtime {
+
+namespace {
+
+constexpr uint32_t kDFlash2MixedBatchMaxVerifyRequests = 64u;
+
+bool dflash2_mixed_batch_enabled() noexcept {
+    const char* value = std::getenv("SHELF_DFLASH2_MIXED_BATCH");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+}
+
+bool env_flag_set(const char* name) noexcept {
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+}
+
+struct ContinuousBatcher::DFlash2RoundState {
+    uint32_t adaptive_batch_size = 0u;
+    std::vector<DFlash2SpecBatchSlot> slots;
+    std::vector<RuntimeRequest*> slot_requests;
+    std::vector<bool> slot_used_ngram;
+    uint32_t other_decoding_requests = 0u;
+    std::vector<DFlash2SpecTiming> timing_before;
+    timespec host_start{};
+    std::chrono::steady_clock::time_point host_wall_start{};
+};
 
 ContinuousBatcher::ContinuousBatcher(
     Executor& executor,
@@ -857,10 +885,32 @@ Result<StepResult> ContinuousBatcher::step() {
     bool dflash_executed = false;
     uint32_t dflash_tokens = 0;
     uint32_t dflash_requests = 0;
-    const Status dflash_st = run_dflash2_round(active_requests, dflash_executed,
-                                               dflash_tokens, dflash_requests);
-    if (!dflash_st.ok()) {
-        return dflash_st;
+    DFlash2RoundState dflash_state;
+    if (dflash2_available()) {
+        const Status collect_st =
+            collect_dflash2_round(active_requests, dflash_state, dflash_executed);
+        if (!collect_st.ok()) {
+            return collect_st;
+        }
+        const bool has_decode_ready = std::any_of(
+            active_requests.begin(), active_requests.end(),
+            [](const RuntimeRequest* request) {
+                return request->state == RequestState::Active &&
+                       !request->waiting_for_token_bitmask &&
+                       request->sequence.position >= request->input_tokens.size() &&
+                       request->pending_decode_token >= 0;
+            });
+        if (!dflash_state.slots.empty() &&
+            (!dflash2_mixed_batch_enabled() || !has_decode_ready)) {
+            const Status dflash_st = execute_dflash2_standalone(
+                dflash_state, dflash_executed, dflash_tokens, dflash_requests);
+            if (!dflash_st.ok()) {
+                return dflash_st;
+            }
+            dflash_state.slots.clear();
+            dflash_state.slot_requests.clear();
+            dflash_state.slot_used_ngram.clear();
+        }
     }
     kv_state = build_kv_banker_state();
 
@@ -871,6 +921,548 @@ Result<StepResult> ContinuousBatcher::step() {
         return plan_result.status();
     }
     SchedulePlan plan = plan_result.release();
+
+    std::unordered_map<uint64_t, RuntimeRequest*> by_handle;
+    for (auto& request : requests_) {
+        if (!request.sequence.is_allocated()) {
+            continue;
+        }
+        const auto handle = request.sequence.request_handle();
+        by_handle[::shelf::runtime::request_handle_key(handle)] = &request;
+    }
+
+    auto resolve = [&](const ScheduledRequest& scheduled) -> RuntimeRequest* {
+        const uint64_t key = ::shelf::runtime::request_handle_key(scheduled.handle);
+        auto it = by_handle.find(key);
+        if (it == by_handle.end()) {
+            return nullptr;
+        }
+        RuntimeRequest* request = it->second;
+        if (!::shelf::runtime::request_handle_equal(
+                request->sequence.request_handle(), scheduled.handle)) {
+            return nullptr;
+        }
+        return request;
+    };
+
+    auto commit_plan_outputs = [&](const SchedulePlan& target_plan,
+                                   const int32_t* target_sampled,
+                                   uint32_t num_outputs) -> Status {
+        if (dflash_.adaptive) {
+            std::vector<dflash2::DFlash2TargetTapAppendRequest> tap_requests;
+            std::vector<DFlash2SpecDecoder*> tap_decoders;
+            tap_requests.reserve(target_plan.scheduled_requests.size());
+            tap_decoders.reserve(target_plan.scheduled_requests.size());
+            for (const auto& scheduled : target_plan.scheduled_requests) {
+                RuntimeRequest* request = resolve(scheduled);
+                if (request == nullptr || request->dflash == nullptr ||
+                    scheduled.execution_class != ::shelf::runtime::ExecutionClass::DECODE ||
+                    request->pending_decode_token < 0) {
+                    continue;
+                }
+                DFlash2SpecDecoder& decoder = *request->dflash->decoder;
+                dflash2::DFlash2TargetTapAppendRequest tap_request;
+                tap_request.context = decoder.context;
+                tap_request.position = scheduled.prefix_tokens;
+                for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
+                    tap_request.taps[t] =
+                        executor_.dflash_target_hidden[t].data<bf16_t>() +
+                        static_cast<std::size_t>(scheduled.token_begin) * decoder.hidden_size;
+                }
+                tap_requests.push_back(tap_request);
+                tap_decoders.push_back(&decoder);
+            }
+            if (!tap_requests.empty()) {
+                const Status st = dflash2::dflash2_append_target_taps_batch(
+                    *dflash_.executor, tap_requests.data(),
+                    static_cast<uint32_t>(tap_requests.size()), stream_);
+                if (!st.ok()) return st;
+                for (DFlash2SpecDecoder* decoder : tap_decoders) ++decoder->sample_index;
+            }
+        }
+        Status first_error = Status::make_ok();
+        uint32_t row = 0;
+        for (const auto& scheduled : target_plan.scheduled_requests) {
+            RuntimeRequest* request_ptr = resolve(scheduled);
+            if (request_ptr == nullptr) {
+                return Status::invalid_state("planned sequence not found", __FILE__, __LINE__);
+            }
+            RuntimeRequest& request = *request_ptr;
+            if (scheduled.execution_class == ExecutionClass::SPEC_VERIFY) {
+                if (scheduled.num_tokens > num_outputs - row) {
+                    return Status::invalid_state(
+                        "ngram verify output count mismatch", __FILE__, __LINE__);
+                }
+                const Status st = commit_ngram_verify(
+                    request, scheduled,
+                    target_plan.token_ids.data() + scheduled.token_begin + 1u,
+                    target_sampled + row);
+                if (!st.ok()) {
+                    if (first_error.ok()) first_error = st;
+                    if (request.state == RequestState::Active) {
+                        request.sequence.mark_poisoned();
+                        request.error_message = st.message();
+                        const Status cleanup =
+                            finish_request(request, FinishReason::Error, stream_);
+                        if (!cleanup.ok()) return cleanup;
+                    }
+                }
+                row += scheduled.num_tokens;
+                continue;
+            }
+            int32_t token = -1;
+            if (scheduled.compute_logits) {
+                if (row >= num_outputs) {
+                    return Status::invalid_state(
+                        "sample output index out of range", __FILE__, __LINE__);
+                }
+                token = target_sampled[row];
+                ++row;
+            }
+            const bool final_prefill =
+                scheduled.execution_class == ::shelf::runtime::ExecutionClass::PREFILL &&
+                scheduled.prefix_tokens + scheduled.num_tokens ==
+                    static_cast<uint32_t>(request.input_tokens.size());
+            if (prefix_cache_ != nullptr &&
+                scheduled.execution_class == ::shelf::runtime::ExecutionClass::PREFILL) {
+                prefix_save_prefill(request);
+                if (final_prefill) {
+                    prefix_begin_capture(request);
+                }
+            }
+            if (scheduled.compute_logits) {
+                if (scheduled.sample) {
+                    if (token < 0) {
+                        char reason[160];
+                        std::snprintf(
+                            reason, sizeof(reason),
+                            "greedy sampling returned %d for request %lld at position %u (output %u of %u)",
+                            token, static_cast<long long>(request.external_request_id),
+                            scheduled.prefix_tokens, row - 1u, num_outputs);
+                        return Status::invalid_state(reason, __FILE__, __LINE__);
+                    }
+                    const CommitAction action =
+                        commit_sampled_token(request, token, config_.eos_token_ids);
+                    if (config_.ngram.enabled) {
+                        request.ngram.ingest_timed(request.generated.back());
+                    }
+                    if (dflash_.adaptive && request.dflash != nullptr &&
+                        scheduled.execution_class == ::shelf::runtime::ExecutionClass::DECODE &&
+                        action == CommitAction::Continue) {
+                        DFlash2SpecDecoder& decoder = *request.dflash->decoder;
+                        decoder.token_history.push_back(request.generated.back());
+                        if (decoder.token_history.size() > 8192u) {
+                            decoder.token_history.erase(
+                                decoder.token_history.begin(),
+                                decoder.token_history.end() - 4096u);
+                        }
+                        request.dflash->pending_token = request.pending_decode_token;
+                        request.pending_decode_token = -1;
+                    }
+                    if (action == CommitAction::Finished) {
+                        auto st = finish_request(request, request.finish_reason, stream_);
+                        if (!st.ok() && first_error.ok()) {
+                            first_error = st;
+                        }
+                    }
+                } else {
+                    if (token != -1) {
+                        return Status::invalid_state(
+                            "logits-only request returned sampled token", __FILE__, __LINE__);
+                    }
+                }
+            } else if (final_prefill) {
+                const CommitAction action = commit_final_prefill_without_sample(request);
+                if (action == CommitAction::Finished) {
+                    auto st = finish_request(request, request.finish_reason, stream_);
+                    if (!st.ok() && first_error.ok()) {
+                        first_error = st;
+                    }
+                }
+            }
+        }
+        if (row != num_outputs) {
+            return Status::invalid_state("sample output count mismatch", __FILE__, __LINE__);
+        }
+        if (prefix_cache_ != nullptr) {
+            for (const auto& scheduled : target_plan.scheduled_requests) {
+                RuntimeRequest* request = resolve(scheduled);
+                if (request == nullptr || request->state != RequestState::Active ||
+                    request->prefix_capture == 0) {
+                    continue;
+                }
+                prefix_capture_after_step(*request);
+            }
+        }
+        return first_error;
+    };
+
+    if (!dflash_state.slots.empty()) {
+        bool can_mix = dflash2_mixed_batch_enabled() &&
+                       plan.batch.num_decode_requests > 0u &&
+                       !executor_.config.stage.enabled;
+        DFlash2SpecBatchPreview preview{};
+        if (can_mix) {
+            auto preview_res = dflash2_spec_preview_batch(
+                *dflash_.batch, dflash_state.slots, dflash_state.other_decoding_requests);
+            if (!preview_res.ok()) {
+                can_mix = false;
+            } else {
+                preview = preview_res.value();
+                const uint32_t decode_requests = plan.batch.num_decode_requests;
+                const uint32_t total_rows = decode_requests + preview.verify_rows;
+                const uint32_t total_requests = decode_requests + preview.verify_requests;
+                const std::size_t host_cap =
+                    executor_.host_sampled_staging_bytes / sizeof(int32_t);
+                can_mix = !preview.tree_mode &&
+                          preview.verify_requests > 0u &&
+                          preview.verify_rows > 0u &&
+                          preview.verify_requests <= kDFlash2MixedBatchMaxVerifyRequests &&
+                          total_rows <= dflash_.batch->max_rows &&
+                          total_rows <= kDFlash2SpecMaxVerifyRows &&
+                          total_rows <= config_.max_num_batched_tokens &&
+                          (config_.max_scheduled_requests == 0u ||
+                           total_requests <= config_.max_scheduled_requests) &&
+                          (executor_.config.max_scheduled_output_rows == 0u ||
+                           total_rows <= executor_.config.max_scheduled_output_rows) &&
+                          (preview.bridge || total_rows <= host_cap);
+            }
+        }
+        if (!can_mix) {
+            const Status dflash_st = execute_dflash2_standalone(
+                dflash_state, dflash_executed, dflash_tokens, dflash_requests);
+            if (!dflash_st.ok()) {
+                return dflash_st;
+            }
+        } else {
+            SchedulePlan decode_plan;
+            SchedulePlan prefill_plan;
+            for (const auto& scheduled : plan.scheduled_requests) {
+                if (scheduled.execution_class == ExecutionClass::DECODE) {
+                    const Status st = decode_plan.append_decode(
+                        scheduled.sequence,
+                        plan.token_ids[scheduled.token_begin],
+                        scheduled.prefix_tokens,
+                        scheduled.compute_logits,
+                        scheduled.sample,
+                        scheduled.sampling,
+                        scheduled.sampling_index);
+                    if (!st.ok()) return st;
+                    decode_plan.scheduled_requests.back().token_bitmask =
+                        scheduled.token_bitmask;
+                } else {
+                    const Status st = prefill_plan.append_prefill(
+                        scheduled.sequence,
+                        std::span<const int32_t>(
+                            plan.token_ids.data() + scheduled.token_begin,
+                            scheduled.num_tokens),
+                        scheduled.prefix_tokens,
+                        scheduled.compute_logits,
+                        scheduled.sample,
+                        scheduled.sampling,
+                        scheduled.sampling_index);
+                    if (!st.ok()) return st;
+                    prefill_plan.scheduled_requests.back().token_bitmask =
+                        scheduled.token_bitmask;
+                }
+            }
+            decode_plan.finalize();
+            prefill_plan.finalize();
+            if (dflash_.adaptive) {
+                for (auto& scheduled : decode_plan.scheduled_requests) {
+                    RuntimeRequest* request = resolve(scheduled);
+                    if (request != nullptr && request->dflash != nullptr &&
+                        request->pending_decode_token >= 0) {
+                        scheduled.sampling_index = request->dflash->decoder->sample_index;
+                    }
+                }
+                decode_plan.batch.requests = decode_plan.scheduled_requests;
+            }
+            const uint32_t decode_rows =
+                static_cast<uint32_t>(decode_plan.token_ids.size());
+            auto prepared_res = dflash2_spec_prepare_batch(
+                *dflash_.batch, dflash_state.slots,
+                dflash_state.other_decoding_requests, decode_rows);
+            if (!prepared_res.ok()) {
+                Status finish_err = Status::make_ok();
+                for (RuntimeRequest* request : dflash_state.slot_requests) {
+                    const Status st = finish_request(*request, FinishReason::Error, stream_);
+                    if (!st.ok() && finish_err.ok()) finish_err = st;
+                }
+                if (!finish_err.ok()) return finish_err;
+                return prepared_res.status();
+            }
+            DFlash2SpecBatchPrepared prepared = prepared_res.release();
+            if (prepared.verify_rows == 0u) {
+                auto commit_res = dflash2_spec_commit_batch(
+                    *dflash_.batch, prepared, nullptr, nullptr);
+                if (!commit_res.ok()) {
+                    Status finish_err = Status::make_ok();
+                    for (RuntimeRequest* request : dflash_state.slot_requests) {
+                        const Status st =
+                            finish_request(*request, FinishReason::Error, stream_);
+                        if (!st.ok() && finish_err.ok()) finish_err = st;
+                    }
+                    if (!finish_err.ok()) return finish_err;
+                    return commit_res.status();
+                }
+                const Status commit_st = commit_dflash2_round_output(
+                    dflash_state, commit_res.value(), dflash_executed,
+                    dflash_tokens, dflash_requests);
+                if (!commit_st.ok()) return commit_st;
+            } else {
+                std::vector<ScheduledRequest> mixed_requests;
+                mixed_requests.reserve(decode_plan.batch.requests.size() +
+                                       prepared.requests.size());
+                mixed_requests.insert(mixed_requests.end(),
+                                      decode_plan.batch.requests.begin(),
+                                      decode_plan.batch.requests.end());
+                mixed_requests.insert(mixed_requests.end(),
+                                      prepared.requests.begin(),
+                                      prepared.requests.end());
+                std::vector<int32_t> mixed_tokens;
+                ScheduledBatch mixed_batch;
+                mixed_batch.requests = mixed_requests;
+                mixed_batch.num_decode_requests =
+                    static_cast<uint32_t>(decode_plan.batch.requests.size());
+                mixed_batch.num_verify_requests = prepared.verify_requests;
+                mixed_batch.num_prefill_requests = 0u;
+                mixed_batch.num_requests =
+                    static_cast<uint32_t>(mixed_requests.size());
+                mixed_batch.num_tokens = prepared.total_rows;
+                mixed_batch.speculative_verify = true;
+                mixed_batch.sampled_ids_only = false;
+                auto fail_mixed_batch = [&](const Status& err, bool poison_decode) -> Status {
+                    Status finish_err = Status::make_ok();
+                    if (poison_decode) {
+                        for (auto& scheduled : decode_plan.scheduled_requests) {
+                            RuntimeRequest* request = resolve(scheduled);
+                            if (request != nullptr && request->state == RequestState::Active) {
+                                request->sequence.mark_poisoned();
+                                auto st = finish_request(*request, FinishReason::Error, stream_);
+                                if (!st.ok() && finish_err.ok()) finish_err = st;
+                            }
+                        }
+                    }
+                    for (RuntimeRequest* request : dflash_state.slot_requests) {
+                        if (request != nullptr && request->state == RequestState::Active) {
+                            if (poison_decode) request->sequence.mark_poisoned();
+                            auto st = finish_request(*request, FinishReason::Error, stream_);
+                            if (!st.ok() && finish_err.ok()) finish_err = st;
+                        }
+                    }
+                    return finish_err.ok() ? err : finish_err;
+                };
+                if (prepared.bridge) {
+                    const hipError_t upload_err = hipMemcpyAsync(
+                        dflash_.batch->verify_token_ids_device,
+                        decode_plan.token_ids.data(),
+                        static_cast<std::size_t>(decode_rows) * sizeof(int32_t),
+                        hipMemcpyHostToDevice, prepared.leader->stream);
+                    if (upload_err != hipSuccess) {
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch decode token upload",
+                                              hipGetErrorString(upload_err), __FILE__, __LINE__),
+                            false);
+                    }
+                    mixed_batch.token_ids = dflash_.batch->verify_token_ids_device;
+                    mixed_batch.token_ids_location = TokenIdsLocation::Device;
+                } else {
+                    mixed_tokens.reserve(prepared.total_rows);
+                    mixed_tokens.insert(mixed_tokens.end(),
+                                        decode_plan.token_ids.begin(),
+                                        decode_plan.token_ids.end());
+                    mixed_tokens.insert(mixed_tokens.end(),
+                                        prepared.token_ids.begin(),
+                                        prepared.token_ids.end());
+                    mixed_batch.token_ids = mixed_tokens.data();
+                    mixed_batch.token_ids_location = TokenIdsLocation::Host;
+                }
+                const auto exec_started = std::chrono::steady_clock::now();
+                if (prepared.batch_timing) {
+                    const hipError_t start_err = hipEventRecord(
+                        prepared.leader->verify_start_event, prepared.leader->stream);
+                    if (start_err != hipSuccess) {
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch verify start event",
+                                              hipGetErrorString(start_err), __FILE__, __LINE__),
+                            false);
+                    }
+                    prepared.verify_events_recorded = true;
+                }
+                auto exec_result = [&] {
+                    if (tp_batch_hook_ != nullptr) {
+                        return prepared.options.empty()
+                            ? tp_batch_hook_->on_execute(mixed_batch)
+                            : tp_batch_hook_->on_execute(mixed_batch, prepared.options.data());
+                    }
+                    if (prepared.options.empty()) {
+                        return execute_batch(executor_, mixed_batch, stream_);
+                    }
+                    return execute_batch(
+                        executor_, mixed_batch, stream_, prepared.options.front());
+                }();
+                const auto bt_exec_end = bt_wall ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
+                if (!exec_result.ok()) {
+                    Status first_error = Status::make_ok();
+                    for (auto& scheduled : decode_plan.scheduled_requests) {
+                        if (!scheduled.sequence->is_poisoned()) continue;
+                        RuntimeRequest* request = resolve(scheduled);
+                        if (request != nullptr && request->state == RequestState::Active) {
+                            auto st = finish_request(*request, FinishReason::Error, stream_);
+                            if (!st.ok() && first_error.ok()) first_error = st;
+                        }
+                    }
+                    for (RuntimeRequest* request : dflash_state.slot_requests) {
+                        if (request != nullptr && request->state == RequestState::Active) {
+                            request->sequence.mark_poisoned();
+                            auto st = finish_request(*request, FinishReason::Error, stream_);
+                            if (!st.ok() && first_error.ok()) first_error = st;
+                        }
+                    }
+                    if (!first_error.ok()) return first_error;
+                    return exec_result.status();
+                }
+                if (prepared.batch_timing) {
+                    const hipError_t stop_err = hipEventRecord(
+                        prepared.leader->verify_stop_event, prepared.leader->stream);
+                    if (stop_err != hipSuccess) {
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch verify stop event",
+                                              hipGetErrorString(stop_err), __FILE__, __LINE__),
+                            true);
+                    }
+                }
+                BatchExecutionOutput output = exec_result.release();
+                if (output.num_outputs != prepared.total_rows) {
+                    return fail_mixed_batch(
+                        Status::invalid_state("mixed batch output count mismatch", __FILE__,
+                                              __LINE__),
+                        true);
+                }
+                std::vector<int32_t> decision_host;
+                const int32_t* batch_sampled = nullptr;
+                const int32_t* batch_drafts = nullptr;
+                if (prepared.bridge) {
+                    decision_host.assign(2u * dflash_.batch->max_rows, 0);
+                    hipError_t relay = hipMemcpyAsync(
+                        dflash_.batch->decision_staging_device,
+                        dflash_.batch->verify_token_ids_device,
+                        static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
+                        hipMemcpyDeviceToDevice, prepared.leader->stream);
+                    if (relay != hipSuccess) {
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch draft relay",
+                                              hipGetErrorString(relay), __FILE__, __LINE__),
+                            true);
+                    }
+                    relay = hipMemcpyAsync(
+                        dflash_.batch->decision_staging_device + dflash_.batch->max_rows,
+                        output.sampled_tokens.data<int32_t>(),
+                        static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
+                        hipMemcpyDeviceToDevice, prepared.leader->stream);
+                    if (relay != hipSuccess) {
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch sample relay",
+                                              hipGetErrorString(relay), __FILE__, __LINE__),
+                            true);
+                    }
+                    if (hipStreamSynchronize(prepared.leader->stream) != hipSuccess) {
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch decision sync",
+                                              hipGetErrorString(hipGetLastError()), __FILE__,
+                                              __LINE__),
+                            true);
+                    }
+                    const hipError_t err = hipMemcpy(
+                        decision_host.data(), dflash_.batch->decision_staging_device,
+                        decision_host.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
+                    if (err != hipSuccess) {
+                        return fail_mixed_batch(
+                            Status::hip_error("mixed batch decision copy",
+                                              hipGetErrorString(err), __FILE__, __LINE__),
+                            true);
+                    }
+                    batch_sampled = decision_host.data() + dflash_.batch->max_rows;
+                    batch_drafts = decision_host.data();
+                } else {
+                    auto* host_sampled = static_cast<int32_t*>(executor_.host_sampled_staging);
+                    if (output.num_outputs >
+                        executor_.host_sampled_staging_bytes / sizeof(int32_t)) {
+                        return fail_mixed_batch(
+                            Status::invalid_state("sample output exceeds host staging", __FILE__,
+                                                  __LINE__),
+                            true);
+                    }
+                    if (output.num_outputs > 0u) {
+                        const hipError_t copy_err = hipMemcpy(
+                            host_sampled, output.sampled_tokens.data<int32_t>(),
+                            output.num_outputs * sizeof(int32_t), hipMemcpyDeviceToHost);
+                        if (copy_err != hipSuccess) {
+                            return fail_mixed_batch(
+                                Status::hip_error("mixed batch hipMemcpy sampled tokens",
+                                                  hipGetErrorString(copy_err), __FILE__, __LINE__),
+                                true);
+                        }
+                    }
+                    batch_sampled = host_sampled;
+                }
+                const auto bt_sync_end = bt_wall ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
+                const Status decode_commit_st = commit_plan_outputs(
+                    decode_plan, batch_sampled, decode_rows);
+                auto commit_res = dflash2_spec_commit_batch(
+                    *dflash_.batch, prepared, batch_sampled, batch_drafts);
+                if (!commit_res.ok()) {
+                    Status finish_err = decode_commit_st;
+                    for (RuntimeRequest* request : dflash_state.slot_requests) {
+                        if (request != nullptr && request->state == RequestState::Active) {
+                            request->sequence.mark_poisoned();
+                            const Status st =
+                                finish_request(*request, FinishReason::Error, stream_);
+                            if (!st.ok() && finish_err.ok()) finish_err = st;
+                        }
+                    }
+                    if (!finish_err.ok()) return finish_err;
+                    return commit_res.status();
+                }
+                const Status verify_commit_st = commit_dflash2_round_output(
+                    dflash_state, commit_res.value(), dflash_executed,
+                    dflash_tokens, dflash_requests);
+                if (!decode_commit_st.ok()) return decode_commit_st;
+                if (!verify_commit_st.ok()) return verify_commit_st;
+                if (bt_wall) {
+                    const auto bt_end = std::chrono::steady_clock::now();
+                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &bt_cpu_end);
+                    const double cpu_ms =
+                        (bt_cpu_end.tv_sec - bt_cpu_start.tv_sec) * 1000.0 +
+                        (bt_cpu_end.tv_nsec - bt_cpu_start.tv_nsec) / 1000000.0;
+                    auto ms = [](auto x, auto y) {
+                        return std::chrono::duration<double, std::milli>(y - x).count();
+                    };
+                    std::fprintf(
+                        stderr,
+                        "STEPWALL rows=%u pre=%.3f exec_submit=%.3f sync=%.3f post=%.3f total=%.3f cpu=%.3f\n",
+                        mixed_batch.num_requests, ms(bt_step_t0, exec_started),
+                        ms(exec_started, bt_exec_end), ms(bt_exec_end, bt_sync_end),
+                        ms(bt_sync_end, bt_end), ms(bt_step_t0, bt_end), cpu_ms);
+                }
+                if (config_.prefill_decode_interval != 0u) {
+                    prefill_chunks_since_decode_ = 0u;
+                }
+                if (prefill_plan.empty()) {
+                    record_adaptive_actual();
+                    return StepResult{true, decode_rows + dflash_tokens,
+                                      decode_rows + dflash_requests};
+                }
+                dflash_tokens += decode_rows;
+                dflash_requests += decode_rows;
+                plan = std::move(prefill_plan);
+            }
+        }
+    }
+
     if (config_.prefill_decode_interval != 0u) {
         if (plan.batch.num_decode_requests || dflash_executed)
             prefill_chunks_since_decode_ = 0u;
@@ -902,29 +1494,6 @@ Result<StepResult> ContinuousBatcher::step() {
             }
         }
     }
-
-    std::unordered_map<uint64_t, RuntimeRequest*> by_handle;
-    for (auto& request : requests_) {
-        if (!request.sequence.is_allocated()) {
-            continue;
-        }
-        const auto handle = request.sequence.request_handle();
-        by_handle[::shelf::runtime::request_handle_key(handle)] = &request;
-    }
-
-    auto resolve = [&](const ScheduledRequest& scheduled) -> RuntimeRequest* {
-        const uint64_t key = ::shelf::runtime::request_handle_key(scheduled.handle);
-        auto it = by_handle.find(key);
-        if (it == by_handle.end()) {
-            return nullptr;
-        }
-        RuntimeRequest* request = it->second;
-        if (!::shelf::runtime::request_handle_equal(
-                request->sequence.request_handle(), scheduled.handle)) {
-            return nullptr;
-        }
-        return request;
-    };
 
     if (dflash_.adaptive) {
         for (auto& scheduled : plan.scheduled_requests) {
@@ -1023,143 +1592,7 @@ Result<StepResult> ContinuousBatcher::step() {
 
     const auto bt_sync_end = bt_wall ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
-    if (dflash_.adaptive) {
-        std::vector<dflash2::DFlash2TargetTapAppendRequest> tap_requests;
-        std::vector<DFlash2SpecDecoder*> tap_decoders;
-        tap_requests.reserve(plan.scheduled_requests.size());
-        tap_decoders.reserve(plan.scheduled_requests.size());
-        for (const auto& scheduled : plan.scheduled_requests) {
-            RuntimeRequest* request = resolve(scheduled);
-            if (request == nullptr || request->dflash == nullptr ||
-                scheduled.execution_class != ::shelf::runtime::ExecutionClass::DECODE ||
-                request->pending_decode_token < 0) continue;
-            DFlash2SpecDecoder& decoder = *request->dflash->decoder;
-            dflash2::DFlash2TargetTapAppendRequest tap_request;
-            tap_request.context = decoder.context;
-            tap_request.position = scheduled.prefix_tokens;
-            for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
-                tap_request.taps[t] = executor_.dflash_target_hidden[t].data<bf16_t>() +
-                    static_cast<std::size_t>(scheduled.token_begin) * decoder.hidden_size;
-            }
-            tap_requests.push_back(tap_request);
-            tap_decoders.push_back(&decoder);
-        }
-        if (!tap_requests.empty()) {
-            const Status st = dflash2::dflash2_append_target_taps_batch(
-                *dflash_.executor, tap_requests.data(), static_cast<uint32_t>(tap_requests.size()), stream_);
-            if (!st.ok()) return st;
-            for (DFlash2SpecDecoder* decoder : tap_decoders) ++decoder->sample_index;
-        }
-    }
-    Status first_error = Status::make_ok();
-    uint32_t row = 0;
-    for (auto& scheduled : plan.scheduled_requests) {
-        RuntimeRequest* request_ptr = resolve(scheduled);
-        if (request_ptr == nullptr) {
-            return Status::invalid_state("planned sequence not found", __FILE__, __LINE__);
-        }
-        RuntimeRequest& request = *request_ptr;
-        if (scheduled.execution_class == ExecutionClass::SPEC_VERIFY) {
-            if (scheduled.num_tokens > output.num_outputs - row) {
-                return Status::invalid_state("ngram verify output count mismatch", __FILE__, __LINE__);
-            }
-            const Status st = commit_ngram_verify(request, scheduled,
-                plan.token_ids.data() + scheduled.token_begin + 1u, host_sampled + row);
-            if (!st.ok()) {
-                if (first_error.ok()) first_error = st;
-                if (request.state == RequestState::Active) {
-                    request.sequence.mark_poisoned();
-                    request.error_message = st.message();
-                    const Status cleanup = finish_request(request, FinishReason::Error, stream_);
-                    if (!cleanup.ok()) return cleanup;
-                }
-            }
-            row += scheduled.num_tokens;
-            continue;
-        }
-        int32_t token = -1;
-        if (scheduled.compute_logits) {
-            if (row >= output.num_outputs) {
-                return Status::invalid_state(
-                    "sample output index out of range", __FILE__, __LINE__);
-            }
-            token = host_sampled[row];
-            ++row;
-        }
-        {
-            const bool final_prefill =
-                scheduled.execution_class == ::shelf::runtime::ExecutionClass::PREFILL &&
-                scheduled.prefix_tokens + scheduled.num_tokens ==
-                    static_cast<uint32_t>(request.input_tokens.size());
-            if (prefix_cache_ != nullptr &&
-                scheduled.execution_class == ::shelf::runtime::ExecutionClass::PREFILL) {
-                prefix_save_prefill(request);
-                if (final_prefill) {
-                    prefix_begin_capture(request);
-                }
-            }
-            if (scheduled.compute_logits) {
-                if (scheduled.sample) {
-                    if (token < 0) {
-                        char reason[160];
-                        std::snprintf(reason, sizeof(reason),
-                            "greedy sampling returned %d for request %lld at position %u (output %u of %u)",
-                            token, static_cast<long long>(request.external_request_id), scheduled.prefix_tokens,
-                            row - 1u, output.num_outputs);
-                        return Status::invalid_state(reason, __FILE__, __LINE__);
-                    }
-                    const CommitAction action =
-                        commit_sampled_token(request, token, config_.eos_token_ids);
-                    if (config_.ngram.enabled) {
-                        request.ngram.ingest_timed(request.generated.back());
-                    }
-                    if (dflash_.adaptive && request.dflash != nullptr &&
-                        scheduled.execution_class == ::shelf::runtime::ExecutionClass::DECODE &&
-                        action == CommitAction::Continue) {
-                        DFlash2SpecDecoder& decoder = *request.dflash->decoder;
-                        decoder.token_history.push_back(request.generated.back());
-                        if (decoder.token_history.size() > 8192u) {
-                            decoder.token_history.erase(decoder.token_history.begin(),
-                                decoder.token_history.end() - 4096u);
-                        }
-                        request.dflash->pending_token = request.pending_decode_token;
-                        request.pending_decode_token = -1;
-                    }
-                    if (action == CommitAction::Finished) {
-                        auto st = finish_request(request, request.finish_reason, stream_);
-                        if (!st.ok() && first_error.ok()) {
-                            first_error = st;
-                        }
-                    }
-                } else {
-                    if (token != -1) {
-                        return Status::invalid_state(
-                            "logits-only request returned sampled token", __FILE__, __LINE__);
-                    }
-                }
-            } else if (final_prefill) {
-                const CommitAction action = commit_final_prefill_without_sample(request);
-                if (action == CommitAction::Finished) {
-                    auto st = finish_request(request, request.finish_reason, stream_);
-                    if (!st.ok() && first_error.ok()) {
-                        first_error = st;
-                    }
-                }
-            }
-        }
-    }
-    if (row != output.num_outputs) {
-        return Status::invalid_state(
-            "sample output count mismatch", __FILE__, __LINE__);
-    }
-    if (prefix_cache_ != nullptr) {
-        for (auto& request : requests_) {
-            if (request.state != RequestState::Active || request.prefix_capture == 0) {
-                continue;
-            }
-            prefix_capture_after_step(request);
-        }
-    }
+    const Status first_error = commit_plan_outputs(plan, host_sampled, output.num_outputs);
     if (!first_error.ok()) {
         return first_error;
     }
@@ -1321,35 +1754,30 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
     return Status::make_ok();
 }
 
-Status ContinuousBatcher::run_dflash2_round(std::vector<RuntimeRequest*>& active,
-                                            bool& executed, uint32_t& tokens,
-                                            uint32_t& requests) {
+Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& active,
+                                                DFlash2RoundState& state,
+                                                bool& executed) {
     if (!dflash2_available()) {
         return Status::make_ok();
     }
-    static const bool host_trace = std::getenv("SHELF_DFLASH2_COST_TRACE") != nullptr;
-    static const char* phase_trace_env = std::getenv("SHELF_DFLASH2_BATCH_PHASE_TRACE");
-    static const bool phase_trace = phase_trace_env != nullptr && phase_trace_env[0] != '\0' &&
-                                    phase_trace_env[0] != '0';
-    timespec host_start{}, host_end{};
-    const auto host_wall_start = host_trace ? std::chrono::steady_clock::now()
-                                            : std::chrono::steady_clock::time_point{};
-    if (host_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &host_start);
-    uint32_t host_sessions = 0u;
-    uint32_t host_rows = 0u;
-    const uint32_t adaptive_batch_size = dflash_.adaptive
+    const bool host_trace = env_flag_set("SHELF_DFLASH2_COST_TRACE");
+    state.host_wall_start = host_trace ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
+    if (host_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &state.host_start);
+    state.adaptive_batch_size = dflash_.adaptive
         ? select_dflash2_adaptive(active, dflash_, config_, adaptive_round_) : 0u;
-    std::vector<DFlash2SpecBatchSlot> slots;
-    std::vector<RuntimeRequest*> slot_requests;
-    std::vector<bool> slot_used_ngram;
+    state.slots.clear();
+    state.slot_requests.clear();
+    state.slot_used_ngram.clear();
+    state.other_decoding_requests = 0u;
+    state.timing_before.clear();
     std::vector<RuntimeRequest*> pending_finish;
-    uint32_t other_decoding_requests = 0u;
     for (RuntimeRequest* request : active) {
         if (request->state != RequestState::Active) continue;
         if (request->dflash == nullptr) {
             if (request->generated_tokens > 0u &&
                 request->generated_tokens < request->max_new_tokens &&
-                request->finish_reason == FinishReason::None) ++other_decoding_requests;
+                request->finish_reason == FinishReason::None) ++state.other_decoding_requests;
             continue;
         }
         if (request->finish_reason != FinishReason::None) {
@@ -1376,7 +1804,7 @@ Status ContinuousBatcher::run_dflash2_round(std::vector<RuntimeRequest*>& active
         bool adaptive_ngram_rescue = false;
         if (dflash_.adaptive && !request->structured_dflash && request->dflash->adaptive_rows == 0u) {
             if (config_.ngram.enabled && draft_room > 0u) {
-                const uint32_t k = std::min(request->dflash->adaptive.ceiling(adaptive_batch_size),
+                const uint32_t k = std::min(request->dflash->adaptive.ceiling(state.adaptive_batch_size),
                                             draft_room);
                 const OnlineNgramProposal prop = request->ngram.propose(k, stochastic);
                 if (prop.hit) {
@@ -1386,7 +1814,7 @@ Status ContinuousBatcher::run_dflash2_round(std::vector<RuntimeRequest*>& active
             }
             if (!adaptive_ngram_rescue) {
                 request->pending_decode_token = request->dflash->pending_token;
-                ++other_decoding_requests;
+                ++state.other_decoding_requests;
                 continue;
             }
         }
@@ -1476,9 +1904,9 @@ Status ContinuousBatcher::run_dflash2_round(std::vector<RuntimeRequest*>& active
                 use_ngram_for_slot = true;
             }
         }
-        slots.push_back(slot);
-        slot_requests.push_back(request);
-        slot_used_ngram.push_back(use_ngram_for_slot);
+        state.slots.push_back(slot);
+        state.slot_requests.push_back(request);
+        state.slot_used_ngram.push_back(use_ngram_for_slot);
     }
 
     Status first_error = Status::make_ok();
@@ -1493,146 +1921,165 @@ Status ContinuousBatcher::run_dflash2_round(std::vector<RuntimeRequest*>& active
     if (!first_error.ok()) {
         return first_error;
     }
+    if (dflash_.stats != nullptr && !state.slots.empty()) {
+        state.timing_before.reserve(state.slot_requests.size());
+        for (RuntimeRequest* request : state.slot_requests) {
+            state.timing_before.push_back(request->dflash->timing);
+        }
+    }
+    return Status::make_ok();
+}
 
-    if (!slots.empty()) {
-        std::vector<DFlash2SpecTiming> timing_before;
-        if (dflash_.stats != nullptr) {
-            timing_before.reserve(slot_requests.size());
-            for (RuntimeRequest* request : slot_requests) {
-                timing_before.push_back(request->dflash->timing);
+Status ContinuousBatcher::commit_dflash2_round_output(
+    const DFlash2RoundState& state,
+    const DFlash2SpecBatchOutput& results,
+    bool& executed,
+    uint32_t& tokens,
+    uint32_t& requests) {
+    const bool phase_trace = env_flag_set("SHELF_DFLASH2_BATCH_PHASE_TRACE");
+    const bool host_trace = env_flag_set("SHELF_DFLASH2_COST_TRACE");
+    executed = true;
+    requests += static_cast<uint32_t>(state.slots.size());
+    tokens += results.total_rows;
+    if (dflash_.stats != nullptr) {
+        DFlash2BatcherStats& stats = *dflash_.stats;
+        ++stats.rounds;
+        stats.round_ms += results.round_ms;
+        stats.draft_gpu_ms += results.draft_gpu_ms;
+        stats.verify_gpu_ms += results.verify_gpu_ms;
+        for (std::size_t i = 0; i < state.slot_requests.size(); ++i) {
+            const DFlash2SpecTiming& now = state.slot_requests[i]->dflash->timing;
+            const DFlash2SpecTiming& before = state.timing_before[i];
+            stats.draft_ms += now.draft_ms - before.draft_ms;
+            stats.draft_d2h_ms += now.draft_d2h_ms - before.draft_d2h_ms;
+            stats.proposal_wait_ms += now.proposal_wait_ms - before.proposal_wait_ms;
+            stats.proposal_copy_ms += now.proposal_copy_ms - before.proposal_copy_ms;
+            stats.gdn_snapshot_ms += now.gdn_snapshot_ms - before.gdn_snapshot_ms;
+            stats.verify_ms += now.verify_ms - before.verify_ms;
+            stats.decision_wait_ms += now.decision_wait_ms - before.decision_wait_ms;
+            stats.decision_copy_ms += now.decision_copy_ms - before.decision_copy_ms;
+            stats.gdn_restore_ms += now.gdn_restore_ms - before.gdn_restore_ms;
+            stats.rerun_ms += now.rerun_ms - before.rerun_ms;
+            stats.commit_ms += now.dflash_commit_ms - before.dflash_commit_ms;
+            stats.verify_rows += now.verify_rows_total - before.verify_rows_total;
+        }
+    }
+    Status first_error = Status::make_ok();
+    for (std::size_t i = 0; i < state.slot_requests.size(); ++i) {
+        RuntimeRequest& request = *state.slot_requests[i];
+        if (request.structured_dflash && request.draft_mask_state == DraftMaskState::Ready) {
+            request.draft_mask_state = DraftMaskState::Idle;
+            request.pending_drafts.clear();
+            request.draft_bitmask = nullptr;
+        }
+        const DFlash2SpecIterationOutput& step = results.slots[i];
+        request.dflash_stats.proposed_drafts += step.num_drafts;
+        request.dflash_stats.accepted_drafts += step.num_accepted;
+        if (phase_trace) {
+            std::fprintf(stderr, "DFPHASE_REQUEST id=%lld slot=%u accepted=%u emitted=%u drafts=%u\n",
+                         static_cast<long long>(request.external_request_id),
+                         request.sequence.slot, step.num_accepted, step.emitted_count, step.num_drafts);
+        }
+        if (dflash_.adaptive && !request.structured_dflash) {
+            request.dflash->adaptive.observe(step.num_accepted, step.num_drafts,
+                                             state.slot_used_ngram[i], state.adaptive_batch_size);
+        }
+        if (state.slot_used_ngram[i]) {
+            request.ngram.record_outcome(step.num_accepted);
+            request.ngram_round_active = false;
+        }
+        for (uint32_t j = 0; j < step.emitted_count; ++j) {
+            request.generated.push_back(step.emitted[j]);
+            note_generated_token(request, step.emitted[j]);
+            if (config_.ngram.enabled) {
+                request.ngram.ingest_timed(step.emitted[j]);
             }
         }
-        static const bool cost_trace = std::getenv("SHELF_DFLASH2_COST_TRACE") != nullptr;
-        timespec cpu_start{}, cpu_end{};
-        if (cost_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start);
-        const auto cost_start = cost_trace ? std::chrono::steady_clock::now()
-                                            : std::chrono::steady_clock::time_point{};
-        auto batch_result = dflash2_spec_step_batch(*dflash_.batch, slots, other_decoding_requests);
-        if (cost_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end);
-        const double cost_wall = cost_trace ? std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - cost_start).count() : 0.0;
-        if (!batch_result.ok()) {
-            for (RuntimeRequest* request : slot_requests) {
-                const Status st = finish_request(*request, FinishReason::Error, stream_);
-                if (!st.ok() && first_error.ok()) first_error = st;
-            }
-            if (!first_error.ok()) {
-                return first_error;
-            }
-            return batch_result.status();
-        }
-        auto results = batch_result.release();
-        host_sessions = static_cast<uint32_t>(slots.size());
-        host_rows = results.total_rows;
-        if (cost_trace) {
-            const double cpu_ms = (cpu_end.tv_sec - cpu_start.tv_sec) * 1000.0 +
-                                  (cpu_end.tv_nsec - cpu_start.tv_nsec) / 1000000.0;
-            std::fprintf(stderr, "DFCOST sessions=%zu rows=%u wall=%.3f draft_gpu=%.3f verify_gpu=%.3f cpu=%.3f\n",
-                         slots.size(), results.total_rows, cost_wall,
-                         results.draft_gpu_ms, results.verify_gpu_ms, cpu_ms);
-        }
-        executed = true;
-        requests = static_cast<uint32_t>(slots.size());
-        tokens = results.total_rows;
+        request.generated_tokens = static_cast<uint32_t>(request.generated.size());
+        request.dflash->pending_token = step.pending_token;
         if (dflash_.stats != nullptr) {
             DFlash2BatcherStats& stats = *dflash_.stats;
-            ++stats.rounds;
-            stats.round_ms += results.round_ms;
-            stats.draft_gpu_ms += results.draft_gpu_ms;
-            stats.verify_gpu_ms += results.verify_gpu_ms;
-            for (std::size_t i = 0; i < slot_requests.size(); ++i) {
-                const DFlash2SpecTiming& now = slot_requests[i]->dflash->timing;
-                const DFlash2SpecTiming& before = timing_before[i];
-                stats.draft_ms += now.draft_ms - before.draft_ms;
-                stats.draft_d2h_ms += now.draft_d2h_ms - before.draft_d2h_ms;
-                stats.proposal_wait_ms += now.proposal_wait_ms - before.proposal_wait_ms;
-                stats.proposal_copy_ms += now.proposal_copy_ms - before.proposal_copy_ms;
-                stats.gdn_snapshot_ms += now.gdn_snapshot_ms - before.gdn_snapshot_ms;
-                stats.verify_ms += now.verify_ms - before.verify_ms;
-                stats.decision_wait_ms += now.decision_wait_ms - before.decision_wait_ms;
-                stats.decision_copy_ms += now.decision_copy_ms - before.decision_copy_ms;
-                stats.gdn_restore_ms += now.gdn_restore_ms - before.gdn_restore_ms;
-                stats.rerun_ms += now.rerun_ms - before.rerun_ms;
-                stats.commit_ms += now.dflash_commit_ms - before.dflash_commit_ms;
-                stats.verify_rows += now.verify_rows_total - before.verify_rows_total;
+            stats.proposed_drafts += step.num_drafts;
+            stats.accepted_drafts += step.num_accepted;
+            stats.generated_tokens += step.emitted_count;
+            if (step.num_drafts != 0u) {
+                if (step.num_accepted == step.num_drafts) ++stats.full_accepts;
+                else ++stats.partial_accepts;
+            }
+            const uint32_t bucket = std::min<uint32_t>(
+                request.sequence.position / kDFlash2PositionBucketTokens,
+                kDFlash2PositionBuckets - 1u);
+            DFlash2PositionStats& position = stats.position[bucket];
+            ++position.rounds;
+            position.accepted_drafts += step.num_accepted;
+            position.generated_tokens += step.emitted_count;
+            if (state.slot_requests.size() == 1u) {
+                position.round_ms += results.round_ms;
             }
         }
-        for (std::size_t i = 0; i < slot_requests.size(); ++i) {
-            RuntimeRequest& request = *slot_requests[i];
-            if (request.structured_dflash && request.draft_mask_state == DraftMaskState::Ready) {
-                request.draft_mask_state = DraftMaskState::Idle;
-                request.pending_drafts.clear();
-                request.draft_bitmask = nullptr;
-            }
-            const DFlash2SpecIterationOutput& step = results.slots[i];
-            request.dflash_stats.proposed_drafts += step.num_drafts;
-            request.dflash_stats.accepted_drafts += step.num_accepted;
-            if (phase_trace) {
-                std::fprintf(stderr, "DFPHASE_REQUEST id=%lld slot=%u accepted=%u emitted=%u drafts=%u\n",
-                             static_cast<long long>(request.external_request_id),
-                             request.sequence.slot, step.num_accepted, step.emitted_count, step.num_drafts);
-            }
-            if (dflash_.adaptive && !request.structured_dflash) {
-                request.dflash->adaptive.observe(step.num_accepted, step.num_drafts,
-                                                 slot_used_ngram[i], adaptive_batch_size);
-            }
-            if (slot_used_ngram[i]) {
-                request.ngram.record_outcome(step.num_accepted);
-                request.ngram_round_active = false;
-            }
-            for (uint32_t j = 0; j < step.emitted_count; ++j) {
-                request.generated.push_back(step.emitted[j]);
-                note_generated_token(request, step.emitted[j]);
-                if (config_.ngram.enabled) {
-                    request.ngram.ingest_timed(step.emitted[j]);
-                }
-            }
-            request.generated_tokens = static_cast<uint32_t>(request.generated.size());
-            request.dflash->pending_token = step.pending_token;
-            if (dflash_.stats != nullptr) {
-                DFlash2BatcherStats& stats = *dflash_.stats;
-                stats.proposed_drafts += step.num_drafts;
-                stats.accepted_drafts += step.num_accepted;
-                stats.generated_tokens += step.emitted_count;
-                if (step.num_drafts != 0u) {
-                    if (step.num_accepted == step.num_drafts) ++stats.full_accepts;
-                    else ++stats.partial_accepts;
-                }
-                const uint32_t bucket = std::min<uint32_t>(
-                    request.sequence.position / kDFlash2PositionBucketTokens,
-                    kDFlash2PositionBuckets - 1u);
-                DFlash2PositionStats& position = stats.position[bucket];
-                ++position.rounds;
-                position.accepted_drafts += step.num_accepted;
-                position.generated_tokens += step.emitted_count;
-                if (slot_requests.size() == 1u) {
-                    position.round_ms += results.round_ms;
-                }
-            }
-            prefix_capture_after_step(request);
-            if (step.finished) {
-                request.finish_reason = FinishReason::Eos;
-            } else if (request.generated_tokens >= request.max_new_tokens) {
-                request.finish_reason = FinishReason::MaxNewTokens;
-            }
-            if (request.finish_reason != FinishReason::None) {
-                const Status st =
-                    finish_request(request, request.finish_reason, stream_);
-                if (!st.ok() && first_error.ok()) first_error = st;
-            }
+        prefix_capture_after_step(request);
+        if (step.finished) {
+            request.finish_reason = FinishReason::Eos;
+        } else if (request.generated_tokens >= request.max_new_tokens) {
+            request.finish_reason = FinishReason::MaxNewTokens;
+        }
+        if (request.finish_reason != FinishReason::None) {
+            const Status st =
+                finish_request(request, request.finish_reason, stream_);
+            if (!st.ok() && first_error.ok()) first_error = st;
         }
     }
-
-    if (host_trace && host_sessions != 0u) {
+    if (host_trace && !state.slots.empty()) {
+        timespec host_end{};
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &host_end);
-        const double cpu_ms = (host_end.tv_sec - host_start.tv_sec) * 1000.0 +
-                              (host_end.tv_nsec - host_start.tv_nsec) / 1000000.0;
+        const double cpu_ms = (host_end.tv_sec - state.host_start.tv_sec) * 1000.0 +
+                              (host_end.tv_nsec - state.host_start.tv_nsec) / 1000000.0;
         const double wall_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - host_wall_start).count();
-        std::fprintf(stderr, "DFHOST sessions=%u rows=%u wall=%.3f cpu=%.3f\n",
-                     host_sessions, host_rows, wall_ms, cpu_ms);
+            std::chrono::steady_clock::now() - state.host_wall_start).count();
+        std::fprintf(stderr, "DFHOST sessions=%zu rows=%u wall=%.3f cpu=%.3f\n",
+                     state.slots.size(), results.total_rows, wall_ms, cpu_ms);
     }
     return first_error;
+}
+
+Status ContinuousBatcher::execute_dflash2_standalone(
+    const DFlash2RoundState& state,
+    bool& executed,
+    uint32_t& tokens,
+    uint32_t& requests) {
+    if (state.slots.empty()) {
+        return Status::make_ok();
+    }
+    const bool cost_trace = env_flag_set("SHELF_DFLASH2_COST_TRACE");
+    timespec cpu_start{}, cpu_end{};
+    if (cost_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start);
+    const auto cost_start = cost_trace ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
+    auto batch_result = dflash2_spec_step_batch(
+        *dflash_.batch, state.slots, state.other_decoding_requests);
+    if (cost_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end);
+    const double cost_wall = cost_trace ? std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - cost_start).count() : 0.0;
+    if (!batch_result.ok()) {
+        Status first_error = Status::make_ok();
+        for (RuntimeRequest* request : state.slot_requests) {
+            const Status st = finish_request(*request, FinishReason::Error, stream_);
+            if (!st.ok() && first_error.ok()) first_error = st;
+        }
+        if (!first_error.ok()) {
+            return first_error;
+        }
+        return batch_result.status();
+    }
+    auto results = batch_result.release();
+    if (cost_trace) {
+        const double cpu_ms = (cpu_end.tv_sec - cpu_start.tv_sec) * 1000.0 +
+                              (cpu_end.tv_nsec - cpu_start.tv_nsec) / 1000000.0;
+        std::fprintf(stderr, "DFCOST sessions=%zu rows=%u wall=%.3f draft_gpu=%.3f verify_gpu=%.3f cpu=%.3f\n",
+                     state.slots.size(), results.total_rows, cost_wall,
+                     results.draft_gpu_ms, results.verify_gpu_ms, cpu_ms);
+    }
+    return commit_dflash2_round_output(state, results, executed, tokens, requests);
 }
 
 Status ContinuousBatcher::ensure_ngram_verify_initialized() {

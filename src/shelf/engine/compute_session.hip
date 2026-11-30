@@ -661,7 +661,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
     return runtime::dflash2_footprint(
         state.config_.draft_config, spec_config, pool, state.config_.draft_bytes, lm_head_k,
         state.config_.dflash2_sessions(), state.config_.dflash2_prefill_rows,
-        exl3_mul24_head, quantized_drafter).total();
+        exl3_mul24_head, quantized_drafter, state.config_.max_concurrent_requests).total();
 }
 
 std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {
@@ -842,7 +842,7 @@ Status ComputeSession::initialize_tensor_parallel() {
         const bool quantized_drafter =
             !state.config_.dflash2_model_dir.empty() &&
             shelf::weights::is_quantized_model_dir(state.config_.dflash2_model_dir);
-        tp_config.drafter_footprint = [quantized_drafter](
+        tp_config.drafter_footprint = [quantized_drafter, max_requests = state.config_.max_concurrent_requests](
                                          const shelf::runtime::DFlash2Config& cfg,
                                          const shelf::runtime::DFlash2SpecDecoderConfig& spec,
                                          shelf::state::GdnStatePool& pool,
@@ -851,7 +851,7 @@ Status ComputeSession::initialize_tensor_parallel() {
                                          bool exl3_mul24_head) {
             return runtime::dflash2_footprint(
                 cfg, spec, pool, weights, lm_head_k, sessions, prefill_rows,
-                exl3_mul24_head, quantized_drafter);
+                exl3_mul24_head, quantized_drafter, max_requests);
         };
         tp_config.drafter_weights_bytes = state.config_.draft_bytes;
         tp_config.drafter_drafts =
