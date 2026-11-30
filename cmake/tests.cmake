@@ -92,6 +92,8 @@ endfunction()
 
 shelf_add_test(NAME test_arena_budget SOURCE unit/test_arena_budget.cpp LABELS "cpu;required")
 target_include_directories(test_arena_budget PRIVATE "${CMAKE_SOURCE_DIR}/src")
+shelf_add_test(NAME test_jsonl_input SOURCE unit/test_jsonl_input.cpp LABELS "cpu;required" TIMEOUT 15)
+target_include_directories(test_jsonl_input PRIVATE "${CMAKE_SOURCE_DIR}/src")
 add_test(NAME test_server_arena_gib COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_arena_gib.py")
 set_tests_properties(test_server_arena_gib PROPERTIES LABELS "cpu;required")
 

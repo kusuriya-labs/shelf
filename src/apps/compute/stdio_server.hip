@@ -1,4 +1,5 @@
 #include "stdio_server.h"
+#include "jsonl_input.h"
 
 #include <shelf/engine/serve.h>
 #include <shelf/runtime/runtime_request.h>
@@ -140,41 +141,6 @@ bool decode_mask_words(const std::string& encoded, std::size_t expected_bytes,
     return true;
 }
 
-struct JsonlInput {
-    std::string buffer;
-    bool eof = false;
-};
-
-void jsonl_poll_and_read(JsonlInput& input, bool block) {
-    if (input.eof) return;
-    struct pollfd descriptor;
-    descriptor.fd = STDIN_FILENO;
-    descriptor.events = POLLIN;
-    descriptor.revents = 0;
-    const int timeout_ms = block ? -1 : 0;
-    const int ready = ::poll(&descriptor, 1, timeout_ms);
-    if (ready <= 0) return;
-    if ((descriptor.revents & (POLLIN | POLLHUP | POLLERR)) == 0) return;
-    char chunk[4096];
-    const ssize_t count = ::read(STDIN_FILENO, chunk, sizeof(chunk));
-    if (count > 0) {
-        input.buffer.append(chunk, static_cast<std::size_t>(count));
-    } else if (count == 0) {
-        input.eof = true;
-    } else if (errno != EAGAIN && errno != EINTR) {
-        input.eof = true;
-    }
-}
-
-bool jsonl_take_line(JsonlInput& input, std::string& line) {
-    const std::size_t newline = input.buffer.find('\n');
-    if (newline == std::string::npos) return false;
-    line = input.buffer.substr(0, newline);
-    input.buffer.erase(0, newline + 1);
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    return true;
-}
-
 struct MtpPrefillCancel {
     JsonlInput* input = nullptr;
     int64_t external_id = 0;
@@ -186,7 +152,7 @@ bool mtp_prefill_should_stop(void* opaque) {
     if (cancel->input == nullptr) return false;
     jsonl_poll_and_read(*cancel->input, false);
     const std::string& buffer = cancel->input->buffer;
-    std::size_t line_begin = 0u;
+    std::size_t line_begin = cancel->input->begin;
     while (true) {
         const std::size_t newline = buffer.find('\n', line_begin);
         if (newline == std::string::npos) break;
@@ -481,9 +447,14 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     }
     std::unique_ptr<shelf::engine::ServeController> serve = controller_result.release();
 
+    const int flags = ::fcntl(STDIN_FILENO, F_GETFL);
+    if (flags < 0 || ::fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
+        std::perror("serve stdin");
+        return 1;
+    }
     fprintf(stderr, "SHELF_SERVE_READY\n");
     fflush(stderr);
-    JsonlInput input;
+    JsonlInput input{STDIN_FILENO};
     bool exit_requested = false;
     while (!exit_requested) {
         const bool mtp_idle = !serve->mtp_enabled() || !serve->has_mtp_active();
@@ -683,7 +654,8 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                                                       : nlohmann::json(),
                        "unknown op");
         }
-        if (exit_requested) break;
+        if (exit_requested || input.error ||
+            (input.eof && serve->all_waiting_for_mask() && !serve->has_mtp_active())) break;
         if ((serve->mtp_enabled() && serve->has_mtp_active()) || serve->has_inflight()) {
             std::vector<ServeEvent> events;
             serve->step(events);
@@ -692,6 +664,8 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
             break;
         }
     }
+    if (::fcntl(STDIN_FILENO, F_SETFL, flags) < 0 && !input.error) input.error = errno;
+    if (input.error) fprintf(stderr, "serve stdin: %s\n", std::strerror(input.error));
     if (serve->has_inflight()) {
         std::vector<ServeEvent> events;
         serve->cancel_all_inflight(events);
@@ -704,7 +678,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
         fprintf(stderr, "runtime shutdown failed: %s\n", shutdown_st.message().c_str());
         return 1;
     }
-    return 0;
+    return input.error ? 1 : 0;
 }
 
 }  // namespace shelf::app
