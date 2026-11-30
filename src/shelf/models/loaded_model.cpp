@@ -63,6 +63,8 @@ Result<LoadedModel> LoadedModel::load(
 
     auto family_result = probe_model_dir(model_dir);
     if (!family_result.ok()) return family_result.status();
+    if (family_result.value() == ModelFamily::Inkling2)
+        return Status::unsupported("inkling2: host checkpoint only", __FILE__, __LINE__);
     LoadedModel out;
     if (family_result.value() == ModelFamily::HunyuanDense) {
         if (load_mtp) {

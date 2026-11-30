@@ -1,6 +1,7 @@
 #include <shelf/models/model_weights_factory.h>
 
 #include <shelf/models/hunyuan_dense/model/config.h>
+#include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
@@ -35,6 +36,9 @@ Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
         if (!config.ok()) return config.status();
         return ModelFamily::Plamo3;
     }
+    auto inkling = shelf::inkling2::probe_config(model_dir);
+    if (!inkling.ok()) return inkling.status();
+    if (inkling.value()) return ModelFamily::Inkling2;
     auto experts = shelf::qwen35moe::read_declared_num_experts(model_dir);
     if (!experts.ok()) return experts.status();
     auto ple = shelf::qwen_hybrid::has_text_config_key(model_dir, "ple_layer_ids");
@@ -57,6 +61,8 @@ Result<LoadedModelWeights> load_model_weights(
     if (!family.ok()) return family.status();
 
     switch (family.value()) {
+        case ModelFamily::Inkling2:
+            return Status::unsupported("inkling2: host checkpoint only", __FILE__, __LINE__);
         case ModelFamily::HunyuanDense: {
             if (options.stage.enabled || options.load_mtp_layers || options.weights.partition_plan ||
                 !options.load_embedding || !options.load_lm_head || !options.load_final_norm)

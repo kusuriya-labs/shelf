@@ -23,6 +23,7 @@ enum class ModelFamily : std::uint8_t {
     Qwen4Exp,
     Plamo3,
     HunyuanDense,
+    Inkling2,
 };
 
 using LoadedModelWeights = std::variant<

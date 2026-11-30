@@ -96,6 +96,13 @@ add_test(NAME test_server_arena_gib COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/t
 set_tests_properties(test_server_arena_gib PROPERTIES LABELS "cpu;required")
 
 shelf_add_test(NAME test_safetensors_writer SOURCE unit/test_safetensors_writer.cpp LABELS "cpu;required" LIBRARIES shelf_io)
+add_executable(test_inkling2_checkpoint "${_SHELF_TESTS_ROOT}/unit/test_inkling2_checkpoint.cpp")
+target_link_libraries(test_inkling2_checkpoint PRIVATE shelf_models)
+shelf_set_rocm_rpath(test_inkling2_checkpoint)
+add_test(NAME test_inkling2_checkpoint COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
+    $<TARGET_FILE:test_inkling2_checkpoint>)
+set_tests_properties(test_inkling2_checkpoint PROPERTIES LABELS "cpu;required" TIMEOUT 60)
+shelf_add_test(NAME test_inkling2_reference SOURCE unit/test_inkling2_reference.cpp LABELS "cpu;required" LIBRARIES shelf_models)
 shelf_add_test(NAME test_safetensors_population SOURCE unit/test_safetensors_population.cpp LABELS "cpu;required" LIBRARIES shelf_io)
 shelf_add_test(NAME test_expert_slice_fixture SOURCE unit/test_expert_slice_fixture.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_weights shelf_io)
 shelf_add_test(NAME test_expert_slice_load SOURCE unit/test_expert_slice_load.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_kernels_correctness shelf_qwen35_kernels_optimized)

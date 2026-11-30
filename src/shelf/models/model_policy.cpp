@@ -16,8 +16,10 @@
 namespace shelf::models {
 namespace {
 
-ModelClass to_model_class(ModelFamily family) noexcept {
+Result<ModelClass> to_model_class(ModelFamily family) {
     switch (family) {
+        case ModelFamily::Inkling2:
+            return Status::unsupported("inkling2: host checkpoint only", __FILE__, __LINE__);
         case ModelFamily::Dense: return ModelClass::Dense;
         case ModelFamily::Moe: return ModelClass::Moe;
         case ModelFamily::Qsa: return ModelClass::Qsa;
@@ -81,7 +83,9 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     } else {
         auto family = probe_model_dir(request.model_dir);
         if (!family.ok()) return family.status();
-        out.model_class = to_model_class(family.value());
+        auto model_class = to_model_class(family.value());
+        if (!model_class.ok()) return model_class.status();
+        out.model_class = model_class.value();
     }
     out.display_family = display_family(out.model_class);
     out.max_seq_len = request.max_seq_len;
