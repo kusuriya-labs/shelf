@@ -870,8 +870,11 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
                 return PhysicalResolveStatus::NotApplicable;
             out.use_prefill = true;
         } else if (a.common.head_dim == 256u && d.row_count >= prefill_min_rows) {
+            const uint32_t max_visible =
+                d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL
+                    ? d.sequence_length : 0u;
             if (append_prefill_region(a, paged_region_mask(region, drop_mask), ctx,
-                                      d.sequence_length, out) != PhysicalResolveStatus::Applicable)
+                                      max_visible, out) != PhysicalResolveStatus::Applicable)
                 return PhysicalResolveStatus::NotApplicable;
             out.use_prefill = true;
         } else if (append_decode_region(a, paged_region_mask(region, drop_mask), ctx, out,
