@@ -722,7 +722,133 @@ __global__ void __launch_bounds__(kRouterThreads) moe_one_row_router_plan_kernel
     }
 }
 
+template<unsigned Threads>
+__global__ void __launch_bounds__(Threads) moe_decode_plan_kernel(
+    const float* logits, uint32_t stride, MoePlanArrays p, uint32_t rows,
+    uint32_t capacity, uint32_t* error_word, uint32_t* route_freq) {
+    const unsigned tid = threadIdx.x, lane = tid % 32u, token = tid / 32u;
+    __shared__ unsigned masks[256], first_group[256], wave_rows[8], wave_groups[8];
+    __shared__ unsigned selected[16 * 8];
+    if (tid < 256) masks[tid] = 0;
+    for (unsigned r = tid; r < capacity; r += Threads) p.row_token[r] = -1;
+    __syncthreads();
+    if (token < rows) {
+        float x[8], peak = -INFINITY;
+        unsigned invalid = 0;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            const float v = logits[token * size_t(stride) + j * 32 + lane];
+            invalid |= !isfinite(v);
+            x[j] = isfinite(v) ? v : -INFINITY;
+            peak = fmaxf(peak, x[j]);
+        }
+        if (__ballot(invalid) && lane == 0 && error_word)
+            atomicCAS(error_word, static_cast<unsigned>(runtime::ProgramStatus::COMPLETE),
+                      static_cast<unsigned>(runtime::ProgramStatus::NUMERIC_ERROR));
+        #pragma unroll
+        for (unsigned off = 16; off; off >>= 1) peak = fmaxf(peak, __shfl_xor(peak, off));
+        if (!isfinite(peak)) peak = 0;
+        float lo = 0, hi = 0;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j += 2) {
+            x[j] = expf(x[j] - peak);
+            x[j+1] = expf(x[j+1] - peak);
+            lo += x[j];
+            hi += x[j+1];
+        }
+        #pragma unroll
+        for (unsigned off = 16; off; off >>= 1) {
+            lo += __shfl_xor(lo, off);
+            hi += __shfl_xor(hi, off);
+        }
+        const float sum = __shfl(lo + hi, 0);
+        const float inv = sum > 0 ? 1.f / sum : 0.f;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) x[j] *= inv;
+        float chosen_sum = 0, weight = 0;
+        unsigned expert = 0;
+        for (unsigned k = 0; k < 8; ++k) {
+            float best = -1.f;
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j) best = fmaxf(best, x[j]);
+            #pragma unroll
+            for (unsigned off = 16; off; off >>= 1) best = fmaxf(best, __shfl_xor(best, off));
+            unsigned idx = 256;
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j) if (x[j] == best) idx = min(idx, j * 32 + lane);
+            #pragma unroll
+            for (unsigned off = 16; off; off >>= 1) idx = min(idx, __shfl_xor(idx, off));
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j) if (idx == j * 32 + lane) x[j] = -1.f;
+            chosen_sum += best;
+            if (lane == k) { expert = idx; weight = best; }
+        }
+        if (lane < 8) {
+            const unsigned slot = token * 8 + lane;
+            selected[slot] = expert;
+            p.sel_expert[slot] = expert;
+            p.sel_weight[slot] = chosen_sum > 0 ? weight / chosen_sum : 0;
+            atomicOr(&masks[expert], 1u << token);
+        }
+    }
+    __syncthreads();
+    unsigned n = 0, row = 0, group = 0;
+    if (tid < 256) {
+        n = __popc(masks[tid]);
+        const unsigned active = __ballot(n != 0);
+        row = n;
+        #pragma unroll
+        for (unsigned off = 1; off < 32; off <<= 1) {
+            unsigned other = __shfl_up(row, off);
+            if (lane >= off) row += other;
+        }
+        if (lane == 31) {
+            wave_rows[token] = row;
+            wave_groups[token] = __popc(active);
+        }
+        row -= n;
+        group = __popc(active & ((1u << lane) - 1));
+    }
+    __syncthreads();
+    if (tid < 256) {
+        for (unsigned w = 0; w < token; ++w) { row += wave_rows[w]; group += wave_groups[w]; }
+        first_group[tid] = group;
+        p.expert_row_begin[tid] = p.tile_base[tid] = row;
+        p.expert_group_begin[tid] = group;
+        if (n) {
+            p.group_rows[group] = p.hit_rows[group] = n;
+            p.hit_slot[group] = p.group_expert[group] = tid;
+            p.hit_base[group] = p.hit_expert_group_begin[tid] = group;
+            if (route_freq) atomicAdd(route_freq + tid, n);
+        }
+        if (tid == 255) {
+            p.expert_row_begin[256] = row + n;
+            p.expert_group_begin[256] = *p.group_count = *p.hit_count = group + (n != 0);
+            *p.miss_count = 0;
+        }
+    }
+    __syncthreads();
+    if (tid < rows * 8) {
+        const unsigned e = selected[tid], t = tid / 8;
+        const unsigned r = first_group[e] * kGroupRows + __popc(masks[e] & ((1u << t) - 1));
+        p.row_token[r] = t;
+        p.slot_row_of[tid] = r;
+    }
+}
+
 }  // namespace
+
+hipError_t launch_moe_decode_plan(const float* logits, uint32_t stride, MoePlanArrays p,
+                                  uint32_t rows, uint32_t* error_word, uint32_t* route_freq,
+                                  hipStream_t stream) {
+    if (rows == 0 || rows > 16 || stride < 256 || logits == nullptr) return hipErrorInvalidValue;
+    const unsigned capacity = moe_group_row_capacity(rows, 256, 8);
+    if (rows <= 8)
+        moe_decode_plan_kernel<256><<<1, 256, 0, stream>>>(logits, stride, p, rows, capacity, error_word, route_freq);
+    else
+        moe_decode_plan_kernel<512><<<1, 512, 0, stream>>>(logits, stride, p, rows, capacity, error_word, route_freq);
+    return hipGetLastError();
+}
 
 hipError_t launch_moe_router(
     const float* logits,

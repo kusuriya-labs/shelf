@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 KERNELS = {
+    "src/shelf/kernels/fused/moe/router.hip": "moe_decode_plan_kernel",
     "src/shelf/kernels/optimized/linear/fp8.hip": "gemm_fp8_",
     "src/shelf/kernels/optimized/activation_quantize.hip": "activation_quantize_fp8_",
     "src/shelf/kernels/optimized/attention/paged_decode.hip": "fp8_impl",
@@ -26,6 +27,7 @@ KERNELS = {
 }
 
 LIMITS = {
+    "moe_decode_plan_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "activation_quantize_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},

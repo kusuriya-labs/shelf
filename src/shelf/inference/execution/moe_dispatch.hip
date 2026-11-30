@@ -454,9 +454,10 @@ Result<MoePlanView> resolve_moe_plan(const Program& program, const DispatchBindi
 }
 
 Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
-                                                    const DispatchBinding& b,
+                                                    size_t index, size_t end,
                                                     HostExecutionContext& ctx,
                                                     hipStream_t stream) {
+    const auto& b = program.dispatches[index];
     const Result<MoePlanView> plan = resolve_moe_plan(program, b, ctx);
     if (!plan.ok()) return plan.status();
     if (b.input_count != 1u) return bad("moe router: input_count != 1");
@@ -479,6 +480,31 @@ Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
         }
         route_freq = reinterpret_cast<uint32_t*>(
             const_cast<void*>(ctx.host_parameters[b.parameter_index1].device_ptr));
+    }
+    const auto& p = plan.value();
+    static const bool fuse = std::getenv("SHELF_DISABLE_MOE_SCAN_SCATTER") == nullptr &&
+        std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
+    if (fuse && p.tokens <= 16u && p.experts == 256u && p.logit_experts == 256u &&
+        p.expert_begin == 0u && p.top_k == 8u && !ctx.value_trace && !ctx.layer_override_count &&
+        index + 2u < end && index + 2u < program.dispatches.size()) {
+        const auto& scan = program.dispatches[index + 1u];
+        const auto& scatter = program.dispatches[index + 2u];
+        const auto same_plan = [&](const DispatchBinding& other) {
+            return other.input_count == 0u && other.scratch_slot == b.scratch_slot &&
+                   other.scratch_tokens == b.scratch_tokens && other.scratch_experts == b.scratch_experts &&
+                   other.scratch_top_k == b.scratch_top_k;
+        };
+        if (scan.kernel_id == KernelId::MOE_PLAN_SCAN && scatter.kernel_id == KernelId::MOE_PLAN_SCATTER &&
+            scan.parameter_index0 == ::shelf::runtime::kNoParameter && same_plan(scan) && same_plan(scatter)) {
+            const auto err = ::shelf::kernel::launch_moe_decode_plan(
+                static_cast<const float*>(in.ptr), in.row_stride, p.arrays, p.tokens,
+                ctx.error_word, route_freq, stream);
+            if (err != hipSuccess)
+                return Status::hip_error("moe decode plan", hipGetErrorString(err), __FILE__, __LINE__);
+            record_physical_launch(1u);
+            for (unsigned i = 0; i < 3u; ++i) record_optimized_op();
+            return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+        }
     }
     const hipError_t herr = ::shelf::kernel::launch_moe_router(
         static_cast<const float*>(in.ptr), in.row_stride, plan.value().arrays.sel_expert,

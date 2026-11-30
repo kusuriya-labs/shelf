@@ -2225,7 +2225,7 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             auto fused = try_launch_moe_router_plan_fused(program, dispatch_index, dispatch_end,
                                                           ctx, stream);
             if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
-            return try_launch_moe_router(program, b, ctx, stream);
+            return try_launch_moe_router(program, dispatch_index, dispatch_end, ctx, stream);
         }
         case KernelId::MOE_PLAN_SCAN: {
             auto fused = try_launch_moe_plan_scan_scatter(program, dispatch_index, dispatch_end,

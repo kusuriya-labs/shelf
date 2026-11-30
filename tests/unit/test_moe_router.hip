@@ -561,6 +561,10 @@ void run_unsafe_logits_case(const Buffers& b, hipStream_t stream) {
 namespace {
 
 struct PlanSnapshot {
+    std::vector<int32_t> expert;
+    std::vector<float> weight;
+    std::vector<uint32_t> frequency, counts, hit_begin;
+    uint32_t error = 0;
     std::vector<uint32_t> row_begin;
     std::vector<uint32_t> tile_base;
     std::vector<uint32_t> group_begin;
@@ -574,7 +578,7 @@ struct PlanSnapshot {
 };
 
 bool run_plan(Buffers& b, hipStream_t stream, uint32_t rows, uint32_t experts, uint32_t top_k,
-              int32_t* slot_map, bool fused, PlanSnapshot& out) {
+              int32_t* slot_map, bool fused, PlanSnapshot& out, bool full = false) {
     const uint32_t tiles = moe_slot_tile_count(rows);
     const uint32_t groups = moe_group_count_upper_bound(rows, experts, top_k);
     const uint32_t capacity = moe_group_row_capacity(rows, experts, top_k);
@@ -588,18 +592,41 @@ bool run_plan(Buffers& b, hipStream_t stream, uint32_t rows, uint32_t experts, u
     auto* miss_count = dalloc<uint32_t>(1);
     auto* hit_begin = dalloc<uint32_t>(experts + 1u);
     auto* miss_begin = dalloc<uint32_t>(experts + 1u);
-    bool ok = hipMemset(b.tile_counts, 0,
-                        static_cast<std::size_t>(experts) * tiles * sizeof(uint32_t)) == hipSuccess &&
-        launch_moe_router(b.logits, experts, b.sel_expert, b.sel_weight, b.tile_counts, rows,
-                          experts, top_k, 0u, experts, b.error_word, stream) == hipSuccess;
-    if (ok && fused) {
+    auto* freq = dalloc<uint32_t>(experts);
+    bool ok = hipMemset(b.tile_counts, 0, static_cast<std::size_t>(experts) * tiles * sizeof(uint32_t)) == hipSuccess &&
+        hipMemset(b.error_word, 0, sizeof(uint32_t)) == hipSuccess &&
+        hipMemset(freq, 0, experts * sizeof(uint32_t)) == hipSuccess &&
+        hipMemset(hit_begin, 0xff, (experts + 1) * sizeof(uint32_t)) == hipSuccess;
+    if (ok && full) {
+        shelf::kernel::MoePlanArrays p{b.sel_expert, b.sel_weight, b.tile_counts, b.expert_row_begin,
+            b.tile_base, b.expert_group_begin, b.group_expert, b.group_rows, b.group_count,
+            b.row_token, b.slot_row_of, hit_slot, hit_rows, hit_base, hit_count, miss_slot,
+            miss_rows, miss_base, miss_count, hit_begin, miss_begin};
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        ok = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess;
+        if (ok) {
+            const auto launch = shelf::kernel::launch_moe_decode_plan(
+                b.logits, experts, p, rows, b.error_word, freq, stream);
+            const auto end = hipStreamEndCapture(stream, &graph);
+            ok = launch == hipSuccess && end == hipSuccess;
+        }
+        if (ok) ok = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess;
+        if (ok) ok = hipGraphLaunch(exec, stream) == hipSuccess && hipStreamSynchronize(stream) == hipSuccess;
+        if (exec && hipGraphExecDestroy(exec) != hipSuccess) ok = false;
+        if (graph && hipGraphDestroy(graph) != hipSuccess) ok = false;
+    } else if (ok) {
+        ok = launch_moe_router(b.logits, experts, b.sel_expert, b.sel_weight, b.tile_counts, rows,
+                               experts, top_k, 0u, experts, b.error_word, stream, freq) == hipSuccess;
+    }
+    if (ok && !full && fused) {
         ok = launch_moe_slot_scan_scatter_split(
                  b.tile_counts, b.expert_row_begin, b.tile_base, b.expert_group_begin,
                  b.group_expert, b.group_rows, b.group_count, b.row_token, slot_map, hit_slot,
                  hit_rows, hit_base, hit_count, miss_slot, miss_rows, miss_base, miss_count,
                  hit_begin, miss_begin, b.sel_expert, b.slot_row_of, rows, experts, top_k,
                  stream) == hipSuccess;
-    } else if (ok) {
+    } else if (ok && !full) {
         ok = launch_moe_slot_scan_split(
                  b.tile_counts, b.expert_row_begin, b.tile_base, b.expert_group_begin,
                  b.group_expert, b.group_rows, b.group_count, b.row_token, slot_map, hit_slot,
@@ -611,6 +638,12 @@ bool run_plan(Buffers& b, hipStream_t stream, uint32_t rows, uint32_t experts, u
     }
     if (ok) ok = hipStreamSynchronize(stream) == hipSuccess;
     if (ok) {
+        out.expert = d2h(b.sel_expert, rows * top_k);
+        out.weight = d2h(b.sel_weight, rows * top_k);
+        out.frequency = d2h(freq, experts);
+        out.counts = d2h(b.tile_counts, experts * tiles);
+        out.error = d2h(b.error_word, 1)[0];
+        out.hit_begin = d2h(hit_begin, experts + 1);
         out.row_begin = d2h(b.expert_row_begin, experts + 1u);
         out.tile_base = d2h(b.tile_base, static_cast<std::size_t>(experts) * tiles);
         out.group_begin = d2h(b.expert_group_begin, experts + 1u);
@@ -628,6 +661,7 @@ bool run_plan(Buffers& b, hipStream_t stream, uint32_t rows, uint32_t experts, u
         out.miss_base = d2h(miss_base, groups);
         out.miss_count = d2h(miss_count, 1u);
     }
+    shelf::gpu::discard_cleanup_result(hipFree(freq));
     shelf::gpu::discard_cleanup_result(hipFree(hit_slot));
     shelf::gpu::discard_cleanup_result(hipFree(hit_rows));
     shelf::gpu::discard_cleanup_result(hipFree(hit_base));
@@ -687,6 +721,44 @@ void check_fused_scan_scatter(Buffers& b, hipStream_t stream) {
               hipErrorNotSupported,
           tag + ": a row count that needs several tiles is rejected");
     shelf::gpu::discard_cleanup_result(hipFree(slot_map));
+}
+
+void check_decode_plan(Buffers& b, hipStream_t stream) {
+    check(shelf::kernel::launch_moe_decode_plan(b.logits, 256, {}, 17, nullptr, nullptr, stream) ==
+              hipErrorInvalidValue, "decode plan row limit");
+    for (const unsigned rows : {1u, 2u, 4u, 8u, 9u, 15u, 16u}) {
+        for (const bool invalid : {false, true}) {
+            auto logits = make_logits(rows, 256, 8, 781u + rows, true);
+            if (invalid) {
+                std::fill_n(logits.begin(), 256, -INFINITY);
+                logits[4] = NAN;
+            }
+            h2d(b.logits, logits);
+            PlanSnapshot a{}, c{};
+            if (!run_plan(b, stream, rows, 256, 8, nullptr, true, a) ||
+                hipMemset(b.row_token, 0x42, moe_group_row_capacity(rows, 256, 8) * sizeof(int32_t)) != hipSuccess ||
+                hipMemset(b.sel_weight, 0xff, rows * 8 * sizeof(float)) != hipSuccess ||
+                hipMemset(b.sel_expert, 0xff, rows * 8 * sizeof(int32_t)) != hipSuccess ||
+                hipMemset(b.slot_row_of, 0xff, rows * 8 * sizeof(int32_t)) != hipSuccess ||
+                !run_plan(b, stream, rows, 256, 8, nullptr, true, c, true)) {
+                check(false, "decode plan launch");
+                continue;
+            }
+            const auto active = [](auto x, unsigned n) { x.resize(n); return x; };
+            const unsigned n = a.group_count[0];
+            check(a.expert == c.expert && a.weight == c.weight && a.frequency == c.frequency &&
+                  a.error == c.error && a.counts == c.counts && a.row_begin == c.row_begin &&
+                  a.tile_base == c.tile_base && a.group_begin == c.group_begin &&
+                  a.group_count == c.group_count && a.row_token == c.row_token &&
+                  a.slot_row_of == c.slot_row_of && a.hit_count == c.hit_count &&
+                  a.miss_count == c.miss_count && a.hit_begin == c.hit_begin &&
+                  active(a.group_expert,n) == active(c.group_expert,n) &&
+                  active(a.group_rows,n) == active(c.group_rows,n) &&
+                  active(a.hit_slot,n) == active(c.hit_slot,n) &&
+                  active(a.hit_rows,n) == active(c.hit_rows,n) &&
+                  active(a.hit_base,n) == active(c.hit_base,n), "decode plan parity");
+        }
+    }
 }
 
 void check_split_scan(Buffers& b, hipStream_t stream) {
@@ -899,6 +971,7 @@ int main() {
     run_expert_axis_split_case(b, stream);
     check_split_scan(b, stream);
     check_fused_scan_scatter(b, stream);
+    check_decode_plan(b, stream);
 
     shelf::gpu::discard_cleanup_result(hipFree(b.logits));
     shelf::gpu::discard_cleanup_result(hipFree(b.error_word));
