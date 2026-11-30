@@ -133,8 +133,7 @@ __device__ bool route_better(float a, int ai, float b, int bi) {
     return a > b || (a == b && ai < bi);
 }
 template<bool Persistent = false>
-__global__ void choose(const float *scores, const float *bias, Hy4Route *out, Hy4PersistentWork *work = nullptr,
-                       uint64_t *totals = nullptr) {
+__global__ void choose(const float *scores, const float *bias, Hy4Route *out, uint64_t *totals = nullptr) {
     __shared__ float values[2][256], weight_sum;
     __shared__ int ids[2][256];
     int t = threadIdx.x, row = blockIdx.x, lane = t % 32, wave = t / 32;
@@ -187,8 +186,6 @@ __global__ void choose(const float *scores, const float *bias, Hy4Route *out, Hy
         out[row * 16 + index] = {row, expert, scores[expert] / weight_sum * 3.998f};
     }
     if constexpr (Persistent) {
-        if (t < 12 * 32)
-            work->arrived[t / 32][t % 32] = 0;
         if (!t)
             *totals += 16;
     }
@@ -945,7 +942,7 @@ Mat moe(Ops &op, int layer, Mat x) {
             auto *scores = static_cast<float *>(op.arena.next(512 * sizeof(float)));
             router_single<<<128, 128, 0, op.stream>>>(x, static_cast<const uint16_t *>(op.param(p + "gate.weight").p), scores);
             choose<true><<<1, 512, 0, op.stream>>>(scores, static_cast<const float *>(op.param(p + "gate.e_score_correction_bias").p),
-                                                  work->routes, work, op.gpu.moe_counts[op.rank]);
+                                                  work->routes, op.gpu.moe_counts[op.rank]);
             checked(hipGetLastError());
             auto segment = op.capture && !op.batch_decode ? &op.capture->plan.layers[layer - 1] : nullptr;
             if (segment) {

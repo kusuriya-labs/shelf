@@ -19,7 +19,7 @@ Prefill の固定 EXL3 射影は 256 行以上で、K-major の trellis を N-ma
 TP の eager 実行では共有 FFN が別の stream で動く。共有 FFN の作業域で最も高い使用位置を記録し、その後ろを routed expert に割り当てる。合流するまで、線形射影の一時領域と出力の両方を保護する。
 
 `SHELF_HY4_MOE_PERSISTENT=1` は、EP=TP=1 の 1 行 MoE で有効になる実験用の経路である。既定値は無効。共有 expert の gate/up が同じビット幅で、gate/up/down が所定形状の 3 または 4 bit の場合に使う。expert の個別計時中は従来の経路を使う。
-ルーターは重みの正規化後に expert ID の昇順で書き出す。共有 expert と routed expert は、同じストリーム上で gate/up/SwiGLU と down/加重和の二段に分けて処理する。各段は固定数の CTA で出力タイルを分担する。加重和は各列で最後の書き込みを行ったスレッドが、expert ID 順に BF16 で計算する。外側の latent 射影と hyper-connection は既存の経路を使う。
+ルーターは重みの正規化後に expert ID の昇順で書き出す。共有 expert と routed expert は、同じストリーム上で gate/up/SwiGLU と down の二段に分けて処理する。各段は固定数の CTA で出力タイルを分担する。down 完了後、各列の加重和を expert ID 順に BF16 で計算する。外側の latent 射影と hyper-connection は既存の経路を使う。
 
 `test_hy4_graph BODY persistent` は第 1 MoE 層で選択される 16 expert と共有 expert、router、語彙射影のみを転送する。固定入力で従来経路と実験経路を直接起動および Graph 再生し、層出力とそこから求めた全語彙 logits のビット列を比較する。表示する時間には語彙射影を含めない。
 

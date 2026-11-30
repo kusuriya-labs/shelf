@@ -6,7 +6,6 @@ namespace shelf::hy4 {
 
 struct alignas(16) Hy4PersistentWork {
     Hy4Route routes[16];
-    unsigned arrived[12][32];
     alignas(16) int8_t codes[17][1536];
     float scales[17][12];
     uint16_t values[16][1536];
