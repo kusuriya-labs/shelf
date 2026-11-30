@@ -2139,7 +2139,7 @@ Result<OptimizedLaunchResult> try_launch_optimized(
         case KernelId::LINEAR_MXFP4_W4A8:
             return try_launch_linear_mxfp4(program, b, ctx, stream);
         case KernelId::MOE_ROUTER:
-            return try_launch_moe_router(program, b, ctx, stream);
+            return try_launch_moe_router(program, dispatch_index, dispatch_end, ctx, stream);
         case KernelId::MOE_PLAN_SCAN: {
             auto fused = try_launch_moe_plan_scan_scatter(program, dispatch_index, dispatch_end,
                                                           ctx, stream);

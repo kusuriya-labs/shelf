@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/kernels/fused/moe/plan_arrays.h>
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>
 
@@ -118,6 +119,10 @@ hipError_t launch_moe_slot_scan(
     uint32_t experts,
     uint32_t top_k,
     hipStream_t stream);
+
+hipError_t launch_moe_decode_plan(const float* logits, uint32_t stride, MoePlanArrays plan,
+                                  uint32_t rows, uint32_t* error_word, uint32_t* route_freq,
+                                  hipStream_t stream);
 
 // Split variant. `expert_slot` maps a local expert to a VRAM slot (>= 0) or a host
 // slot (-1 - slot); a null map serves every expert from VRAM. `hit_*` and `miss_*`

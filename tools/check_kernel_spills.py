@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 KERNELS = {
+    "src/shelf/kernels/fused/moe/router.hip": "moe_decode_plan_kernel",
     "src/shelf/kernels/optimized/linear/fp8.hip": "gemm_fp8_",
     "src/shelf/kernels/optimized/activation_quantize.hip": "activation_quantize_fp8_",
     "src/shelf/kernels/optimized/attention/paged_decode.hip": "fp8_impl",
@@ -24,6 +25,7 @@ KERNELS = {
 }
 
 LIMITS = {
+    "moe_decode_plan_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "activation_quantize_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
@@ -79,7 +81,7 @@ def demangle(names):
 def analyze(source, command, workdir, keep):
     with tempfile.NamedTemporaryFile(suffix=".s", dir=workdir, delete=False) as tmp:
         asm_path = tmp.name
-    cmd = command + ["-S", "-o", asm_path]
+    cmd = command + ["--offload-device-only", "-S", "-o", asm_path]
     proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True)
     if proc.returncode != 0:
         Path(asm_path).unlink(missing_ok=True)
@@ -130,6 +132,8 @@ def main():
         if rows is None:
             failures.append(f"{source}: compile failed\n{err}")
             continue
+        if not any(prefix in row["name"] for row in rows):
+            failures.append(f"{source}: {prefix} のメタデータが見つからない")
         for row in rows:
             if prefix not in row["name"]:
                 continue
