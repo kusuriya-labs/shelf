@@ -43,6 +43,54 @@ Status load_aux_matrix(const qqb::QuantizedModelReader& reader, const std::strin
     return Status::make_ok();
 }
 
+Status check_exl3_plane(const MatrixWeight& w, uint32_t experts, uint32_t rows, uint32_t cols,
+                        const char* tag) {
+    if (w.encoding != shelf::weights::MatrixEncoding::Exl3)
+        return Status::invalid_argument(
+            (std::string(tag) + ": expert plane is not EXL3").c_str(), __FILE__, __LINE__);
+    if (w.experts != experts)
+        return Status::invalid_argument(
+            (std::string(tag) + ": expert count differs from the plan").c_str(), __FILE__,
+            __LINE__);
+    if (w.rows != rows || w.cols != cols || w.k_padded != cols)
+        return Status::invalid_argument(
+            (std::string(tag) + ": per-expert geometry differs from the plan").c_str(),
+            __FILE__, __LINE__);
+    if ((rows % 128u) != 0u || (cols % 128u) != 0u || w.exl3_half)
+        return Status::invalid_argument(
+            (std::string(tag) + ": EXL3 expert shape or bit rate is unsupported").c_str(),
+            __FILE__, __LINE__);
+    const uint64_t words = 16u * w.exl3_ka;
+    const uint64_t trellis_bytes = (static_cast<uint64_t>(cols) / 16u) *
+                                   (static_cast<uint64_t>(rows) / 16u) * words * 2u;
+    if (w.exl3_ka < 1u || w.exl3_ka > 8u || w.preshuffled ||
+        w.codes_row_stride_bytes != (rows / 16u) * words * 2u ||
+        w.codes_batch_stride_bytes != trellis_bytes ||
+        w.exl3_suh_batch_stride_bytes != static_cast<uint64_t>(cols) * 2u ||
+        w.exl3_svh_batch_stride_bytes != static_cast<uint64_t>(rows) * 2u ||
+        w.exl3_marker_batch_stride_bytes != 4u)
+        return Status::invalid_argument(
+            (std::string(tag) + ": EXL3 expert strides or bit rate differ from the payload")
+            .c_str(),
+            __FILE__, __LINE__);
+    if (w.codes.ndim() != 2 || w.exl3_suh.ndim() != 2 || w.exl3_svh.ndim() != 2 ||
+        w.exl3_marker.ndim() != 2 ||
+        w.codes.element_size() != 1u || w.codes.dim(1) != trellis_bytes ||
+        w.exl3_suh.element_size() != sizeof(uint16_t) ||
+        w.exl3_svh.element_size() != sizeof(uint16_t) || w.exl3_marker.element_size() != 1u ||
+        static_cast<uint32_t>(w.codes.dim(0)) != experts ||
+        static_cast<uint32_t>(w.exl3_suh.dim(0)) != experts ||
+        static_cast<uint32_t>(w.exl3_svh.dim(0)) != experts ||
+        static_cast<uint32_t>(w.exl3_marker.dim(0)) != experts ||
+        static_cast<uint32_t>(w.exl3_suh.dim(1)) != cols ||
+        static_cast<uint32_t>(w.exl3_svh.dim(1)) != rows ||
+        static_cast<uint32_t>(w.exl3_marker.dim(1)) != 4u)
+        return Status::invalid_argument(
+            (std::string(tag) + ": EXL3 expert planes are not [experts][geometry]").c_str(),
+            __FILE__, __LINE__);
+    return Status::make_ok();
+}
+
 Status check_plane(const MatrixWeight& w, uint32_t experts, uint32_t rows, uint32_t cols,
                    uint32_t k_padded, uint32_t codes_row_stride, uint32_t scales_row_stride,
                    uint64_t codes_batch_stride, uint64_t scales_batch_stride,
@@ -121,16 +169,43 @@ Status moe_ffn_weights_match(const MoeFfnWeights& w, const MoeExpertGroupPlan& p
             "moe plan: the expert range does not split the config's expert count", __FILE__,
             __LINE__);
 
-    Status st = check_plane(w.expert_w13, plan.experts, plan.w13_rows, plan.w13_cols,
-                            plan.w13_k_padded, plan.w13_codes_row_stride_bytes,
-                            plan.w13_scales_row_stride_bytes, plan.w13_codes_batch_stride_bytes,
-                            plan.w13_scales_batch_stride_bytes, "moe w13");
-    if (!st.ok()) return st;
-    st = check_plane(w.expert_w2, plan.experts, plan.w2_rows, plan.w2_cols, plan.w2_k_padded,
-                     plan.w2_codes_row_stride_bytes, plan.w2_scales_row_stride_bytes,
-                     plan.w2_codes_batch_stride_bytes, plan.w2_scales_batch_stride_bytes,
-                     "moe w2");
-    if (!st.ok()) return st;
+    Status st = Status::make_ok();
+    if (ffn_uses_exl3_experts(w)) {
+        if (w.expert_w13.encoding != shelf::weights::MatrixEncoding::Bf16 ||
+            w.expert_w13.codes.ndim() != 0u)
+            return Status::invalid_argument(
+                "moe exl3: a fused gate / up plane must not coexist with separate experts",
+                __FILE__, __LINE__);
+        st = check_exl3_plane(w.expert_gate, plan.experts, plan.w13_gate_rows, plan.w13_cols,
+                              "moe gate");
+        if (!st.ok()) return st;
+        st = check_exl3_plane(w.expert_up, plan.experts, plan.w13_up_rows, plan.w13_cols,
+                              "moe up");
+        if (!st.ok()) return st;
+        if (w.expert_gate.codes.data<void>() == w.expert_up.codes.data<void>() ||
+            w.expert_gate.exl3_suh.data<void>() == w.expert_up.exl3_suh.data<void>() ||
+            w.expert_gate.exl3_svh.data<void>() == w.expert_up.exl3_svh.data<void>())
+            return Status::invalid_argument(
+                "moe exl3: gate and up must own separate expert planes", __FILE__, __LINE__);
+        st = check_exl3_plane(w.expert_w2, plan.experts, plan.w2_rows, plan.w2_cols, "moe w2");
+        if (!st.ok()) return st;
+    } else {
+        st = check_plane(w.expert_w13, plan.experts, plan.w13_rows, plan.w13_cols,
+                         plan.w13_k_padded, plan.w13_codes_row_stride_bytes,
+                         plan.w13_scales_row_stride_bytes, plan.w13_codes_batch_stride_bytes,
+                         plan.w13_scales_batch_stride_bytes, "moe w13");
+        if (!st.ok()) return st;
+        if (w.expert_gate.encoding != shelf::weights::MatrixEncoding::Bf16 ||
+            w.expert_up.encoding != shelf::weights::MatrixEncoding::Bf16)
+            return Status::invalid_argument(
+                "moe mxfp4: separate gate / up planes must not coexist with a fused plane",
+                __FILE__, __LINE__);
+        st = check_plane(w.expert_w2, plan.experts, plan.w2_rows, plan.w2_cols, plan.w2_k_padded,
+                         plan.w2_codes_row_stride_bytes, plan.w2_scales_row_stride_bytes,
+                         plan.w2_codes_batch_stride_bytes, plan.w2_scales_batch_stride_bytes,
+                         "moe w2");
+        if (!st.ok()) return st;
+    }
 
     const uint32_t hidden = plan.w13_cols;
     // The router selects over every expert of the config on every rank: a rank that owned
@@ -330,6 +405,8 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
         auto group = load_moe_expert_group(reader, plan, arena, stream);
         if (!group.ok()) return group.status();
         layer.ffn.expert_w13 = group.value().w13;
+        layer.ffn.expert_gate = group.value().gate;
+        layer.ffn.expert_up = group.value().up;
         layer.ffn.expert_w2 = group.value().w2;
 
         st = load_aux_matrix(reader, plan.mlp_prefix, kRouter, arena, stream, options.weights,

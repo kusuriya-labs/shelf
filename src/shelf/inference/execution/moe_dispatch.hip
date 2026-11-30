@@ -10,8 +10,12 @@
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/router.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
+#include <shelf/kernels/optimized/linear/exl3_family/group_plan.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/quantization/quantization_types.h>
+#include <hip/hip_bf16.h>
 
 #include <cstdint>
 #include <cstring>
@@ -37,6 +41,354 @@ constexpr OptimizedLaunchResult kNone{OptimizedLaunchKind::NotApplicable};
 
 Status bad(const char* msg) {
     return Status::invalid_state(msg, __FILE__, __LINE__);
+}
+
+}
+
+namespace moe_b1_gate_up {
+
+namespace krn = ::shelf::kernel;
+
+bool span_overlap(uintptr_t a0, uintptr_t a1, uintptr_t b0, uintptr_t b1) {
+    return a0 < b1 && b0 < a1;
+}
+
+constexpr uint32_t kH = 2048u;
+constexpr uint32_t kI = 512u;
+constexpr uint32_t kRowTile = 16u;
+constexpr uint32_t kOutBlock = 128u;
+constexpr uint32_t kBits = 4u;
+constexpr uint32_t kXqPitch = 272u;
+constexpr float kInvSqrt128 = 0.08838834764831844055f;
+
+using f32x8_t = float __attribute__((ext_vector_type(8)));
+using int32x2_t = int32_t __attribute__((ext_vector_type(2)));
+using int32x8_t = int32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ float bf16_value(const shelf::bf16_t* p) {
+    return __uint_as_float(static_cast<uint32_t>(p->data) << 16u);
+}
+
+template <uint32_t BITS>
+__device__ __forceinline__ void decode_biased(const uint32_t* tile, uint32_t lane,
+                                               uint32_t (&biased)[8]) {
+    constexpr uint32_t kWords = 8u * BITS;
+    constexpr uint32_t kBitsTotal = 256u * BITS;
+    constexpr bool kAligned = (BITS % 4u) == 0u;
+    constexpr bool kNeedW2 = kAligned
+        ? ((((BITS + 16u) % 32u) + 7u * BITS + 16u) > 64u)
+        : true;
+    const uint32_t base_bit = (lane * 8u * BITS + BITS + kBitsTotal - 16u) % kBitsTotal;
+    const uint32_t off = base_bit & 31u;
+    const uint32_t i0 = base_bit >> 5u;
+    const uint32_t i1 = (i0 + 1u) % kWords;
+    const uint32_t i2 = (i0 + 2u) % kWords;
+    const uint32_t w0 = tile[i0];
+    const uint32_t w1 = tile[i1];
+    const uint32_t w2 = kNeedW2 ? tile[i2] : 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        uint32_t pos;
+        if constexpr (kAligned) {
+            constexpr uint32_t off_c = (BITS + 32u - 16u) % 32u;
+            pos = off_c + i * BITS;
+        } else {
+            pos = off + i * BITS;
+        }
+        const uint32_t e = pos + 16u;
+        const uint32_t wl = (e - 1u) >> 5u;
+        const uint32_t r = 32u - (e - 32u * wl);
+        const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
+        const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
+        const uint32_t state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
+        biased[i] = __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false) >> 2u;
+    }
+}
+
+__global__ __launch_bounds__(512u)
+void one_row_gate_up_swiglu_kernel(krn::Exl3GemmArgs gate, krn::Exl3GemmArgs up,
+                                   shelf::bf16_t* act_out, uint32_t act_row_stride) {
+    constexpr uint32_t kT = 512u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t half = warp >> 3u;
+    const uint32_t w = warp & 7u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lane16 = lane & 15u;
+    const uint32_t lane_high = lane >> 4;
+    const uint32_t n0 = blockIdx.x * kOutBlock;
+    uint32_t r0 = 0u;
+    uint32_t active_rows = 0u;
+    uint32_t group_base = 0u;
+    if (!krn::exl3_detail::resolve_group_plan<1u>(gate, blockIdx.z, r0, active_rows, group_base))
+        return;
+    uint32_t u_r0 = 0u;
+    uint32_t up_rows = 0u;
+    uint32_t up_base = 0u;
+    if (!krn::exl3_detail::resolve_group_plan<1u>(up, blockIdx.z, u_r0, up_rows, up_base))
+        return;
+    if (active_rows != 1u || up_rows != 1u || group_base != up_base) return;
+    __shared__ __align__(16) uint8_t xbuf[2][kRowTile * kXqPitch];
+    __shared__ __align__(16) float xs[2][16];
+    __shared__ __align__(16) float accum[2][kOutBlock];
+    __shared__ __align__(16) shelf::bf16_t gate_smem[kOutBlock];
+    __shared__ __align__(16) shelf::bf16_t up_smem[kOutBlock];
+    __shared__ __align__(16) shelf::bf16_t raw_x[2048];
+    if (warp == 0u) {
+        const uint32_t token = static_cast<uint32_t>(gate.row_token[blockIdx.z * kRowTile]);
+        const shelf::bf16_t* xrow = static_cast<const shelf::bf16_t*>(gate.input) +
+                                    static_cast<uint64_t>(token) * gate.input_row_stride;
+#pragma unroll
+        for (uint32_t i = 0u; i < 64u; ++i) raw_x[i * 32u + lane] = xrow[i * 32u + lane];
+    }
+    __syncthreads();
+    krn::Exl3GemmArgs args = half == 0u ? gate : up;
+    const uint32_t h = half;
+    const uint16_t* suh = static_cast<const uint16_t*>(args.suh);
+    const uint16_t* svh = static_cast<const uint16_t*>(args.svh);
+    const uint32_t n_tiles_total = args.out_features / 16u;
+    const uint32_t* trellis = static_cast<const uint32_t*>(args.trellis);
+    const uint32_t k_chunks = args.k / 128u;
+    const uint32_t n_tile = blockIdx.x * (kOutBlock / 16u) + w;
+    f32x8_t acc{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (uint32_t c = 0u; c < k_chunks; ++c) {
+        __syncthreads();
+        const uint32_t k_base = c * 128u;
+        float suh_v[4];
+#pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i)
+            suh_v[i] = __half2float(__ushort_as_half(suh[k_base + lane * 4u + i]));
+        if (w == 0u) {
+            const shelf::bf16_t* src = raw_x + k_base + lane * 4u;
+            float v0 = bf16_value(src + 0u) * suh_v[0];
+            float v1 = bf16_value(src + 1u) * suh_v[1];
+            float v2 = bf16_value(src + 2u) * suh_v[2];
+            float v3 = bf16_value(src + 3u) * suh_v[3];
+            krn::exl3_detail::fwht128(v0, v1, v2, v3, lane);
+            v0 *= kInvSqrt128;
+            v1 *= kInvSqrt128;
+            v2 *= kInvSqrt128;
+            v3 *= kInvSqrt128;
+            float peak = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+#pragma unroll
+            for (uint32_t off = 16u; off > 0u; off >>= 1u)
+                peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+            const float scale = peak / 127.0f;
+            const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+            auto quant = [&](float v) -> uint32_t {
+                const float q = fminf(fmaxf(rintf(v * inv), -128.0f), 127.0f);
+                return static_cast<uint32_t>(static_cast<int32_t>(q)) & 0xFFu;
+            };
+            const uint32_t packed = quant(v0) | (quant(v1) << 8u) |
+                                    (quant(v2) << 16u) | (quant(v3) << 24u);
+            *reinterpret_cast<uint32_t*>(xbuf[h] + lane * 4u) = packed;
+            if (lane == 0u) xs[h][c] = scale;
+        }
+        __syncthreads();
+        int32x8_t acci{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            uint32_t biased[8];
+            const uint32_t* tile =
+                trellis + static_cast<uint64_t>((c * 8u + ks) * n_tiles_total + n_tile) *
+                              (8u * kBits);
+            decode_biased<kBits>(tile, lane, biased);
+            const int32x2_t b = *reinterpret_cast<const int32x2_t*>(xbuf[h] + ks * 16u + lane_high * 8u);
+            int32x2_t a;
+            a[0] = static_cast<int32_t>((biased[0] | (biased[1] << 8u) |
+                                        (biased[2] << 16u) | (biased[3] << 24u)) ^
+                                       0x80808080u);
+            a[1] = static_cast<int32_t>((biased[4] | (biased[5] << 8u) |
+                                        (biased[6] << 16u) | (biased[7] << 24u)) ^
+                                       0x80808080u);
+            acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acci, false);
+        }
+        const float row_scale = xs[h][c];
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) acc[j] += static_cast<float>(acci[j]) * row_scale;
+    }
+    __syncthreads();
+    if (lane16 == 0u)
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j)
+            accum[h][w * 16u + lane_high * 8u + j] = acc[j];
+    __syncthreads();
+    if (w == 0u) {
+        float v0 = accum[h][lane * 4u + 0u];
+        float v1 = accum[h][lane * 4u + 1u];
+        float v2 = accum[h][lane * 4u + 2u];
+        float v3 = accum[h][lane * 4u + 3u];
+        krn::exl3_detail::fwht128(v0, v1, v2, v3, lane);
+        const float scale = kInvSqrt128 * shelf::quantization::exl3::kExl3Int8GridStep;
+        const uint32_t col = n0 + lane * 4u;
+        const float y0 = v0 * scale * __half2float(__ushort_as_half(svh[col + 0u]));
+        const float y1 = v1 * scale * __half2float(__ushort_as_half(svh[col + 1u]));
+        const float y2 = v2 * scale * __half2float(__ushort_as_half(svh[col + 2u]));
+        const float y3 = v3 * scale * __half2float(__ushort_as_half(svh[col + 3u]));
+        shelf::bf16_t* smem = h == 0u ? gate_smem : up_smem;
+        smem[lane * 4u + 0u] = shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(y0))};
+        smem[lane * 4u + 1u] = shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(y1))};
+        smem[lane * 4u + 2u] = shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(y2))};
+        smem[lane * 4u + 3u] = shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(y3))};
+    }
+    __syncthreads();
+    const uint32_t local = tid - h * 256u;
+    shelf::bf16_t* dst = static_cast<shelf::bf16_t*>(args.output) +
+                         static_cast<uint64_t>(group_base) * kRowTile * args.output_row_stride + n0;
+    for (uint32_t c = local; c < kOutBlock; c += 256u) dst[c] = (h == 0u ? gate_smem : up_smem)[c];
+    __syncthreads();
+    shelf::bf16_t* ybase = act_out + static_cast<uint64_t>(group_base) * kRowTile * act_row_stride + n0;
+    for (uint32_t c = tid; c < kOutBlock; c += kT) {
+        const float g = bf16_value(gate_smem + c);
+        const float u = bf16_value(up_smem + c);
+        const float a = g / (1.0f + expf(-g));
+        ybase[c] = shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(u * a))};
+    }
+}
+
+struct Match {
+    krn::Exl3GemmArgs gate{};
+    krn::Exl3GemmArgs up{};
+    void* act = nullptr;
+    uint32_t act_stride = 0;
+    uint32_t grid_z = 0;
+};
+
+bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& out) {
+    static const bool diag_disabled = std::getenv("SHELF_OP_DUMP") != nullptr ||
+        std::getenv("SHELF_OP_SYNC") != nullptr ||
+        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
+    if (!moe_b1_opt_enabled() || diag_disabled || ctx.tp_active ||
+        s < 2u || s + 1u >= program.dispatches.size())
+        return false;
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
+        ctx.actual_rows != 1u ||
+        !::shelf::runtime::is_target_execution_class(program.execution_class) ||
+        program.execution_class == ::shelf::runtime::ExecutionClass::PREFILL)
+        return false;
+    const auto& gd = program.dispatches[s - 2u];
+    const auto& ud = program.dispatches[s - 1u];
+    const auto& sd = program.dispatches[s];
+    const auto& dd = program.dispatches[s + 1u];
+    if (gd.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED ||
+        ud.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED ||
+        sd.kernel_id != KernelId::SWIGLU || sd.flags != 0u ||
+        dd.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED)
+        return false;
+    if (gd.input_count != 1u || gd.output_count != 1u ||
+        ud.input_count != 1u || ud.output_count != 1u ||
+        sd.input_count != 2u || sd.output_count != 1u ||
+        dd.input_count != 1u || dd.output_count != 1u)
+        return false;
+    if (sd.input_slots[0] != gd.output_slots[0] ||
+        sd.input_slots[1] != ud.output_slots[0] ||
+        dd.input_slots[0] != sd.output_slots[0] ||
+        gd.input_slots[0] != ud.input_slots[0])
+        return false;
+    if (gd.output_slots[0] == ud.output_slots[0] ||
+        gd.output_slots[0] == sd.output_slots[0] ||
+        ud.output_slots[0] == sd.output_slots[0])
+        return false;
+    if (gd.host_weight_index != ::shelf::runtime::kNoWeight ||
+        ud.host_weight_index != ::shelf::runtime::kNoWeight ||
+        dd.host_weight_index != ::shelf::runtime::kNoWeight)
+        return false;
+    if (ud.scratch_slot != gd.scratch_slot || dd.scratch_slot != gd.scratch_slot)
+        return false;
+    for (size_t j = s + 2u; j < program.dispatches.size(); ++j) {
+        const auto& d = program.dispatches[j];
+        for (uint32_t k = 0u; k < d.input_count; ++k)
+            if (d.input_slots[k] == gd.output_slots[0] ||
+                d.input_slots[k] == ud.output_slots[0] ||
+                d.input_slots[k] == sd.output_slots[0])
+                return false;
+    }
+    if (ctx.weights == nullptr || gd.weight_index >= ctx.weight_count ||
+        ud.weight_index >= ctx.weight_count)
+        return false;
+    const WeightSlot gw = ctx.weights[gd.weight_index];
+    const WeightSlot uw = ctx.weights[ud.weight_index];
+    auto weight_ok = [](const WeightSlot& w) {
+        return w.encoding == 4u &&
+            w.compute_spec == static_cast<uint8_t>(
+                ::shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16) &&
+            w.codes != nullptr && w.exl3_suh != nullptr && w.exl3_svh != nullptr &&
+            w.experts >= 2u && w.k_padded == kH && w.cols == kH && w.rows == kI &&
+            w.exl3_ka == 4u && w.exl3_half == 0u && (w.rows & 127u) == 0u;
+    };
+    if (!weight_ok(gw) || !weight_ok(uw)) return false;
+    const Result<HostResolvedValue> in_res =
+        resolve_host_value(program, ValueId{gd.input_slots[0]}, ctx);
+    if (!in_res.ok()) return false;
+    const HostResolvedValue in = in_res.value();
+    if (in.dtype != ValueDType::BF16 ||
+        in.row_domain != ValueRowDomain::TOKEN_ROWS ||
+        in.feature_count != kH || in.row_stride < in.feature_count || in.ptr == nullptr)
+        return false;
+    auto out_ok = [&](uint32_t slot, HostResolvedValue& v) {
+        const Result<HostResolvedValue> r = resolve_host_value(program, ValueId{slot}, ctx);
+        if (!r.ok()) return false;
+        v = r.value();
+        return v.dtype == ValueDType::BF16 && v.row_domain == ValueRowDomain::GROUPED_ROWS &&
+            v.feature_count == kI && v.row_stride >= kI && v.ptr != nullptr;
+    };
+    HostResolvedValue go{}, uo{}, ao{};
+    if (!out_ok(gd.output_slots[0], go) || !out_ok(ud.output_slots[0], uo) ||
+        !out_ok(sd.output_slots[0], ao))
+        return false;
+    const Result<MoePlanView> plan = resolve_moe_plan(program, gd, ctx);
+    if (!plan.ok()) return false;
+    if (plan.value().tokens != 1u || plan.value().top_k != 8u ||
+        plan.value().group_capacity == 0u)
+        return false;
+    const uint64_t n = static_cast<uint64_t>(plan.value().row_capacity) * kI * 2u;
+    const uintptr_t g0 = reinterpret_cast<uintptr_t>(go.ptr);
+    const uintptr_t u0 = reinterpret_cast<uintptr_t>(uo.ptr);
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(ao.ptr);
+    if (span_overlap(g0, g0 + n, u0, u0 + n) ||
+        span_overlap(g0, g0 + n, a0, a0 + n) ||
+        span_overlap(u0, u0 + n, a0, a0 + n))
+        return false;
+    const uint64_t in_bytes = static_cast<uint64_t>(plan.value().tokens) * in.row_stride * 2u;
+    const uintptr_t i0 = reinterpret_cast<uintptr_t>(in.ptr);
+    if (span_overlap(i0, i0 + in_bytes, g0, g0 + n) ||
+        span_overlap(i0, i0 + in_bytes, u0, u0 + n) ||
+        span_overlap(i0, i0 + in_bytes, a0, a0 + n))
+        return false;
+    auto make_args = [&](const WeightSlot& w, void* output, uint32_t out_stride) {
+        krn::Exl3GemmArgs a{};
+        a.trellis = w.codes;
+        a.suh = w.exl3_suh;
+        a.svh = w.exl3_svh;
+        a.input = in.ptr;
+        a.output = output;
+        a.rows = kRowTile;
+        a.out_features = kI;
+        a.k = kH;
+        a.input_row_stride = in.row_stride;
+        a.output_row_stride = out_stride;
+        a.output_dtype = 0u;
+        a.ka = w.exl3_ka;
+        a.half = w.exl3_half;
+        a.groups = 1u;
+        a.group_expert = plan.value().arrays.hit_slot;
+        a.group_rows = plan.value().arrays.hit_rows;
+        a.group_count = plan.value().arrays.hit_count;
+        a.expert_group_begin = plan.value().arrays.expert_group_begin;
+        a.row_token = plan.value().arrays.row_token;
+        a.group_row_base = plan.value().arrays.hit_base;
+        a.trellis_batch_stride = w.codes_batch_stride_bytes;
+        a.suh_batch_stride = w.exl3_suh_batch_stride_bytes;
+        a.svh_batch_stride = w.exl3_svh_batch_stride_bytes;
+        return a;
+    };
+    out.gate = make_args(gw, go.ptr, go.row_stride);
+    out.up = make_args(uw, uo.ptr, uo.row_stride);
+    out.act = ao.ptr;
+    out.act_stride = ao.row_stride;
+    out.grid_z = plan.value().group_capacity;
+    return true;
 }
 
 }
@@ -137,6 +489,69 @@ Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
     record_physical_launch(1u);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+}
+
+Result<OptimizedLaunchResult> try_launch_moe_router_plan_fused(
+    const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
+    hipStream_t stream) {
+    static const bool diag_disabled = std::getenv("SHELF_DISABLE_MOE_SCAN_SCATTER") != nullptr ||
+        std::getenv("SHELF_OP_DUMP") != nullptr || std::getenv("SHELF_OP_SYNC") != nullptr ||
+        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
+    if (!moe_b1_opt_enabled() || diag_disabled || ctx.tp_active || ctx.value_trace != nullptr ||
+        ctx.layer_override_count != 0u || ctx.num_prefill_requests != 0u ||
+        ctx.num_verify_requests != 0u || ctx.actual_rows != 1u ||
+        !::shelf::runtime::is_target_execution_class(program.execution_class) ||
+        program.execution_class == ::shelf::runtime::ExecutionClass::PREFILL)
+        return kNone;
+    if (index + 2u >= end) return kNone;
+    const auto& rb = program.dispatches[index];
+    const auto& sb = program.dispatches[index + 1u];
+    const auto& cb = program.dispatches[index + 2u];
+    if (rb.kernel_id != KernelId::MOE_ROUTER || sb.kernel_id != KernelId::MOE_PLAN_SCAN ||
+        cb.kernel_id != KernelId::MOE_PLAN_SCATTER)
+        return kNone;
+    if (rb.input_count != 1u || sb.input_count != 0u || cb.input_count != 0u) return kNone;
+    if (rb.scratch_slot != sb.scratch_slot || rb.scratch_slot != cb.scratch_slot) return kNone;
+    if (rb.scratch_tokens != sb.scratch_tokens || rb.scratch_tokens != cb.scratch_tokens ||
+        rb.scratch_experts != sb.scratch_experts || rb.scratch_experts != cb.scratch_experts ||
+        rb.scratch_top_k != sb.scratch_top_k || rb.scratch_top_k != cb.scratch_top_k)
+        return kNone;
+    if (sb.parameter_index0 != ::shelf::runtime::kNoParameter) return kNone;
+    if (rb.parameter_index1 != ::shelf::runtime::kNoParameter) return kNone;
+    const Result<MoePlanView> plan = resolve_moe_plan(program, rb, ctx);
+    if (!plan.ok()) return plan.status();
+    if (plan.value().tokens != 1u ||
+        plan.value().experts > ::shelf::kernel::kMoeRouterMaxExperts ||
+        plan.value().logit_experts != plan.value().experts ||
+        plan.value().top_k > ::shelf::kernel::kMoeRouterMaxTopK ||
+        plan.value().expert_begin != 0u ||
+        plan.value().group_capacity < plan.value().top_k)
+        return kNone;
+    const Result<HostResolvedValue> in_res =
+        resolve_host_value(program, ValueId{rb.input_slots[0]}, ctx);
+    if (!in_res.ok()) return in_res.status();
+    const HostResolvedValue in = in_res.value();
+    if (in.dtype != ValueDType::F32 || in.row_domain != ValueRowDomain::TOKEN_ROWS ||
+        in.feature_count != plan.value().logit_experts || in.ptr == nullptr ||
+        in.row_stride < in.feature_count)
+        return kNone;
+    const auto& a = plan.value().arrays;
+    const hipError_t herr = ::shelf::kernel::launch_moe_one_row_router_plan(
+        static_cast<const float*>(in.ptr), in.row_stride, a.sel_expert, a.sel_weight,
+        a.tile_counts, a.expert_row_begin, a.tile_base, a.expert_group_begin, a.group_expert,
+        a.group_rows, a.group_count, a.row_token, a.slot_row_of, a.hit_slot, a.hit_rows,
+        a.hit_base, a.hit_count, a.hit_expert_group_begin, a.miss_count,
+        plan.value().logit_experts, plan.value().top_k, plan.value().expert_begin,
+        plan.value().experts, plan.value().group_capacity, ctx.error_word, stream);
+    if (herr == hipErrorNotSupported) return kNone;
+    if (herr != hipSuccess)
+        return Status::hip_error("moe one row router plan launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    record_physical_launch(1u);
+    record_optimized_op();
+    record_optimized_op();
+    record_optimized_op();
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
 }
 
 Result<OptimizedLaunchResult> try_launch_moe_plan_scan(const Program& program,
@@ -424,6 +839,10 @@ MoeSwigluProducer moe_find_swiglu_producer(
         }
     }
     if (src == nullptr) return out;
+    moe_b1_gate_up::Match fused_match{};
+    if (ctx.actual_rows == 1u && moe_b1_opt_enabled() &&
+        moe_b1_gate_up::match(program, src_index, ctx, fused_match))
+        return out;
     for (size_t idx = src_index + 1u; idx < program.dispatches.size(); ++idx) {
         const auto& d = program.dispatches[idx];
         if (&d == &b) continue;
@@ -729,6 +1148,26 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_gate(
     hipStream_t stream, const void* gate_logits, uint32_t gate_logits_row_stride) {
     return moe_combine_launch(program, b, ctx, stream, gate_logits,
                               gate_logits_row_stride);
+}
+
+Result<OptimizedLaunchResult> try_launch_moe_gate_up_swiglu(
+    const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (index + 3u >= end) return kNone;
+    moe_b1_gate_up::Match m{};
+    if (!moe_b1_gate_up::match(program, index + 2u, ctx, m)) return kNone;
+    const dim3 grid(moe_b1_gate_up::kI / moe_b1_gate_up::kOutBlock, 1u, m.grid_z);
+    moe_b1_gate_up::one_row_gate_up_swiglu_kernel<<<grid, 512u, 0, stream>>>(
+        m.gate, m.up, static_cast<shelf::bf16_t*>(m.act), m.act_stride);
+    const hipError_t herr = hipGetLastError();
+    if (herr != hipSuccess)
+        return Status::hip_error("moe b1 gate up swiglu launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    record_physical_launch(1u);
+    record_optimized_op();
+    record_optimized_op();
+    record_optimized_op();
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
 }
 
 }

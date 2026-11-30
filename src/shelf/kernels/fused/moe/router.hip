@@ -475,6 +475,253 @@ __global__ void __launch_bounds__(kScanThreads) moe_slot_scan_scatter_kernel(
         rows, experts, top_k, 1u);
 }
 
+__device__ __forceinline__ void moe_one_row_router_body(
+    const float* __restrict__ row,
+    uint32_t tid,
+    uint32_t experts,
+    uint32_t top_k,
+    uint32_t tile,
+    uint32_t tiles,
+    uint32_t expert_begin,
+    uint32_t owned_experts,
+    uint32_t* error_word,
+    uint32_t* route_freq,
+    int32_t* __restrict__ sel_expert,
+    float* __restrict__ sel_weight,
+    uint32_t* __restrict__ tile_counts,
+    float* s_val,
+    int32_t* s_idx,
+    uint32_t* s_non_finite,
+    int32_t* s_win_idx,
+    float* s_win_val) {
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    __shared__ float wave_max[kRouterWaves];
+    __shared__ float wave_sum[kRouterWaves];
+    float v[kRouterMaxPerThread];
+    uint32_t idx[kRouterMaxPerThread];
+    uint32_t n = 0u;
+    uint32_t non_finite = 0u;
+    float best = -INFINITY;
+    for (uint32_t e = tid; e < experts; e += kRouterThreads) {
+        const float raw = row[e];
+        const bool finite = isfinite(raw);
+        if (!finite)
+            ++non_finite;
+        const float x = finite ? raw : -INFINITY;
+        idx[n] = e;
+        v[n] = x;
+        ++n;
+        if (x > best)
+            best = x;
+    }
+
+    #pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u)
+        non_finite += __shfl_xor_sync(0xffffffffULL, non_finite, off);
+    if (lane == 0u)
+        s_non_finite[wave] = non_finite;
+    #pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u)
+        best = fmaxf(best, __shfl_xor_sync(0xffffffffULL, best, off));
+    if (lane == 0u)
+        wave_max[wave] = best;
+    __syncthreads();
+    uint32_t row_non_finite = s_non_finite[0];
+    #pragma unroll
+    for (uint32_t w = 1u; w < kRouterWaves; ++w)
+        row_non_finite += s_non_finite[w];
+    if (row_non_finite != 0u && tid == 0u && error_word != nullptr) {
+        atomicCAS(error_word,
+                  static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
+                  static_cast<uint32_t>(::shelf::runtime::ProgramStatus::NUMERIC_ERROR));
+    }
+    float row_max = wave_max[0];
+    #pragma unroll
+    for (uint32_t w = 1u; w < kRouterWaves; ++w)
+        if (wave_max[w] > row_max)
+            row_max = wave_max[w];
+    if (!isfinite(row_max))
+        row_max = 0.0f;
+
+    float sum = 0.0f;
+    for (uint32_t i = 0u; i < n; ++i) {
+        v[i] = expf(v[i] - row_max);
+        sum += v[i];
+    }
+    #pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u)
+        sum += __shfl_xor_sync(0xffffffffULL, sum, off);
+    if (lane == 0u)
+        wave_sum[wave] = sum;
+    __syncthreads();
+    float row_sum = 0.0f;
+    #pragma unroll
+    for (uint32_t w = 0u; w < kRouterWaves; ++w)
+        row_sum += wave_sum[w];
+    const float inv_sum = row_sum > 0.0f ? 1.0f / row_sum : 0.0f;
+    for (uint32_t i = 0u; i < n; ++i)
+        v[i] *= inv_sum;
+
+    for (uint32_t j = 0u; j < top_k; ++j) {
+        float lv = -1.0f;
+        int32_t li = static_cast<int32_t>(kMoeRouterMaxExperts);
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (v[i] > lv || (v[i] == lv && idx[i] < static_cast<uint32_t>(li))) {
+                lv = v[i];
+                li = static_cast<int32_t>(idx[i]);
+            }
+        }
+        #pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+            const float ov = __shfl_xor_sync(0xffffffffULL, lv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffULL, li, off);
+            if (better_pair(ov, oi, lv, li)) {
+                lv = ov;
+                li = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_val[wave] = lv;
+            s_idx[wave] = li;
+        }
+        __syncthreads();
+        float bv = s_val[0];
+        int32_t bi = s_idx[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < kRouterWaves; ++w) {
+            if (better_pair(s_val[w], s_idx[w], bv, bi)) {
+                bv = s_val[w];
+                bi = s_idx[w];
+            }
+        }
+        if (tid == 0u) {
+            s_win_idx[j] = bi;
+            s_win_val[j] = bv;
+        }
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (static_cast<int32_t>(idx[i]) == bi)
+                v[i] = -1.0f;
+        }
+        __syncthreads();
+    }
+
+    float sel_sum = 0.0f;
+    for (uint32_t j = 0u; j < top_k; ++j)
+        sel_sum += s_win_val[j];
+    if (tid < top_k) {
+        const int32_t e = s_win_idx[tid];
+        const bool owned = static_cast<uint32_t>(e) >= expert_begin &&
+                           static_cast<uint32_t>(e) < expert_begin + owned_experts;
+        const float w = sel_sum > 0.0f ? s_win_val[tid] / sel_sum : 0.0f;
+        sel_expert[tid] = owned ? e - static_cast<int32_t>(expert_begin) : kMoeSlotNotOwned;
+        sel_weight[tid] = w;
+        if (owned) {
+            const uint32_t local = static_cast<uint32_t>(e - expert_begin);
+            atomicAdd(&tile_counts[static_cast<size_t>(local) * tiles + tile], 1u);
+            if (route_freq != nullptr) atomicAdd(&route_freq[local], 1u);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kRouterThreads) moe_one_row_router_plan_kernel(
+    const float* __restrict__ logits,
+    uint32_t logits_row_stride,
+    int32_t* __restrict__ sel_expert,
+    float* __restrict__ sel_weight,
+    uint32_t* __restrict__ tile_counts,
+    uint32_t* __restrict__ expert_row_begin,
+    uint32_t* __restrict__ tile_base,
+    uint32_t* __restrict__ expert_group_begin,
+    uint32_t* __restrict__ group_expert,
+    uint32_t* __restrict__ group_rows,
+    uint32_t* __restrict__ group_count,
+    int32_t* __restrict__ row_token,
+    int32_t* __restrict__ slot_row_of,
+    uint32_t* __restrict__ hit_slot,
+    uint32_t* __restrict__ hit_rows,
+    uint32_t* __restrict__ hit_base,
+    uint32_t* __restrict__ hit_count,
+    uint32_t* __restrict__ hit_expert_group_begin,
+    uint32_t* __restrict__ miss_count,
+    uint32_t experts,
+    uint32_t top_k,
+    uint32_t expert_begin,
+    uint32_t owned_experts,
+    uint32_t group_capacity,
+    uint32_t* error_word) {
+    const uint32_t tid = threadIdx.x;
+    (void)logits_row_stride;
+    __shared__ float s_val[kRouterWaves];
+    __shared__ int32_t s_idx[kRouterWaves];
+    __shared__ uint32_t s_non_finite[kRouterWaves];
+    __shared__ int32_t s_win_idx[kMoeRouterMaxTopK];
+    __shared__ float s_win_val[kMoeRouterMaxTopK];
+    moe_one_row_router_body(logits, tid, experts,
+                            top_k, 0u, 1u, expert_begin, owned_experts, error_word, nullptr,
+                            sel_expert, sel_weight, tile_counts, s_val, s_idx, s_non_finite,
+                            s_win_idx, s_win_val);
+    __syncthreads();
+    __shared__ uint32_t s_sorted[kMoeRouterMaxTopK];
+    __shared__ uint32_t s_group_of[kMoeRouterMaxTopK];
+    if (tid == 0u) {
+        uint32_t order[kMoeRouterMaxTopK];
+        #pragma unroll
+        for (uint32_t j = 0u; j < top_k; ++j)
+            order[j] = static_cast<uint32_t>(s_win_idx[j]);
+        for (uint32_t i = 1u; i < top_k; ++i) {
+            const uint32_t v = order[i];
+            uint32_t p = i;
+            while (p > 0u && order[p - 1u] > v) {
+                order[p] = order[p - 1u];
+                --p;
+            }
+            order[p] = v;
+        }
+        for (uint32_t g = 0u; g < top_k; ++g)
+            s_sorted[g] = order[g];
+        for (uint32_t j = 0u; j < top_k; ++j) {
+            uint32_t g = 0u;
+            while (g < top_k && s_sorted[g] != static_cast<uint32_t>(s_win_idx[j])) ++g;
+            s_group_of[j] = g;
+        }
+    }
+    __syncthreads();
+    for (uint32_t e = tid; e < experts; e += kRouterThreads) {
+        uint32_t before = 0u;
+        for (uint32_t g = 0u; g < top_k; ++g)
+            if (s_sorted[g] < e) ++before;
+        expert_row_begin[e] = before;
+        tile_base[e] = before;
+        expert_group_begin[e] = before < group_capacity ? before : group_capacity;
+        tile_counts[e] = 0u;
+    }
+    if (tid == 0u) {
+        expert_row_begin[experts] = top_k;
+        expert_group_begin[experts] = top_k < group_capacity ? top_k : group_capacity;
+        group_count[0] = top_k;
+        hit_count[0] = top_k;
+        miss_count[0] = 0u;
+        for (uint32_t g = 0u; g < top_k; ++g) {
+            group_expert[g] = s_sorted[g];
+            group_rows[g] = 1u;
+            hit_slot[g] = s_sorted[g];
+            hit_rows[g] = 1u;
+            hit_base[g] = g;
+            hit_expert_group_begin[s_sorted[g]] = g;
+        }
+        for (uint32_t j = 0u; j < top_k; ++j)
+            slot_row_of[j] = static_cast<int32_t>(s_group_of[j] * kGroupRows);
+    }
+    for (uint32_t r = tid; r < group_capacity * kGroupRows; r += kRouterThreads)
+        row_token[r] = -1;
+    __syncthreads();
+    if (tid == 0u) {
+        for (uint32_t g = 0u; g < top_k; ++g)
+            row_token[g * kGroupRows] = 0;
+    }
+}
+
 }  // namespace
 
 hipError_t launch_moe_router(
@@ -656,6 +903,53 @@ hipError_t launch_moe_slot_scan_scatter_split(
         miss_slot, miss_rows, miss_base, miss_count, hit_expert_group_begin,
         miss_expert_group_begin, experts, 1u, group_capacity, sel_expert, slot_row_of, rows,
         top_k);
+    return hipGetLastError();
+}
+
+hipError_t launch_moe_one_row_router_plan(
+    const float* logits,
+    uint32_t logits_row_stride,
+    int32_t* sel_expert,
+    float* sel_weight,
+    uint32_t* tile_counts,
+    uint32_t* expert_row_begin,
+    uint32_t* tile_base,
+    uint32_t* expert_group_begin,
+    uint32_t* group_expert,
+    uint32_t* group_rows,
+    uint32_t* group_count,
+    int32_t* row_token,
+    int32_t* slot_row_of,
+    uint32_t* hit_slot,
+    uint32_t* hit_rows,
+    uint32_t* hit_base,
+    uint32_t* hit_count,
+    uint32_t* hit_expert_group_begin,
+    uint32_t* miss_count,
+    uint32_t experts,
+    uint32_t top_k,
+    uint32_t expert_begin,
+    uint32_t owned_experts,
+    uint32_t group_capacity,
+    uint32_t* error_word,
+    hipStream_t stream) {
+    if (logits == nullptr || sel_expert == nullptr || sel_weight == nullptr ||
+        tile_counts == nullptr || expert_row_begin == nullptr || tile_base == nullptr ||
+        expert_group_begin == nullptr || group_expert == nullptr || group_rows == nullptr ||
+        group_count == nullptr || row_token == nullptr || slot_row_of == nullptr ||
+        hit_slot == nullptr || hit_rows == nullptr || hit_base == nullptr ||
+        hit_count == nullptr || hit_expert_group_begin == nullptr || miss_count == nullptr)
+        return hipErrorInvalidValue;
+    if (experts == 0u || experts > kMoeRouterMaxExperts) return hipErrorInvalidValue;
+    if (top_k == 0u || top_k > kMoeRouterMaxTopK || top_k > experts) return hipErrorInvalidValue;
+    if (owned_experts != experts || expert_begin != 0u) return hipErrorNotSupported;
+    if (group_capacity < top_k) return hipErrorInvalidValue;
+    if (logits_row_stride < experts) return hipErrorInvalidValue;
+    moe_one_row_router_plan_kernel<<<1, kRouterThreads, 0, stream>>>(
+        logits, logits_row_stride, sel_expert, sel_weight, tile_counts, expert_row_begin,
+        tile_base, expert_group_begin, group_expert, group_rows, group_count, row_token,
+        slot_row_of, hit_slot, hit_rows, hit_base, hit_count, hit_expert_group_begin,
+        miss_count, experts, top_k, expert_begin, owned_experts, group_capacity, error_word);
     return hipGetLastError();
 }
 

@@ -3,6 +3,7 @@
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/exl3/row_prepare.h>
 #include <shelf/kernels/fused/exl3/grouped.h>
+#include <shelf/kernels/fused/exl3/group_gemm.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/inference/execution/boundary_deferred.h>
@@ -75,6 +76,68 @@ uint32_t rows_for(const HostResolvedValue& v, const HostExecutionContext& ctx) {
     if (v.row_domain == ValueRowDomain::OUTPUT_ROWS)
         return ctx.actual_outputs;
     return ctx.actual_rows != 0 ? ctx.actual_rows : 1u;
+}
+
+bool b1_shared_out_swiglu_target(
+    const ::shelf::runtime::Program& program, size_t first, size_t end,
+    HostExecutionContext& ctx, const ::shelf::kernel::PlamoExl3ProjectionGroup& group,
+    ::shelf::bf16_t*& act_out, uint32_t& act_stride) {
+    static const bool diag_disabled = std::getenv("SHELF_OP_DUMP") != nullptr ||
+        std::getenv("SHELF_OP_SYNC") != nullptr ||
+        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr ||
+        std::getenv("SHELF_EXL3_INT8_DENSE") != nullptr;
+    if (!moe_b1_opt_enabled() || diag_disabled || ctx.tp_active ||
+        ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
+        ctx.actual_rows != 1u ||
+        !::shelf::runtime::is_target_execution_class(program.execution_class) ||
+        program.execution_class == ::shelf::runtime::ExecutionClass::PREFILL)
+        return false;
+    if (first + 2u >= end || group.count != 2u || group.rows != 1u ||
+        group.k != 2048u || group.p[0].n != 512u || group.p[1].n != 512u ||
+        group.p[0].splits != group.p[1].splits || group.p[0].splits == 0u ||
+        group.p[0].splits > 16u)
+        return false;
+    const auto& gd = program.dispatches[first];
+    const auto& ud = program.dispatches[first + 1u];
+    const auto& sd = program.dispatches[first + 2u];
+    if (gd.kernel_id != KernelId::LINEAR_EXL3_INT8 ||
+        ud.kernel_id != KernelId::LINEAR_EXL3_INT8 ||
+        sd.kernel_id != KernelId::SWIGLU || sd.input_count != 2u ||
+        sd.output_count != 1u || gd.output_count != 1u || ud.output_count != 1u ||
+        sd.input_slots[0] != gd.output_slots[0] ||
+        sd.input_slots[1] != ud.output_slots[0] || sd.flags != 0u)
+        return false;
+    if (gd.output_slots[0] == ud.output_slots[0] ||
+        gd.output_slots[0] == sd.output_slots[0] ||
+        ud.output_slots[0] == sd.output_slots[0])
+        return false;
+    for (size_t j = first + 3u; j < program.dispatches.size(); ++j) {
+        const auto& d = program.dispatches[j];
+        for (uint32_t k = 0u; k < d.input_count; ++k)
+            if (d.input_slots[k] == gd.output_slots[0] ||
+                d.input_slots[k] == ud.output_slots[0])
+                return false;
+    }
+    auto gate = resolve_host_value(program, ::shelf::runtime::ValueId{gd.output_slots[0]}, ctx);
+    auto up = resolve_host_value(program, ::shelf::runtime::ValueId{ud.output_slots[0]}, ctx);
+    auto act = resolve_host_value(program, ::shelf::runtime::ValueId{sd.output_slots[0]}, ctx);
+    if (!gate.ok() || !up.ok() || !act.ok()) return false;
+    auto out_ok = [](const HostResolvedValue& v) {
+        return v.dtype == ValueDType::BF16 && v.row_domain == ValueRowDomain::TOKEN_ROWS &&
+            v.feature_count == 512u && v.row_stride >= 512u && v.ptr != nullptr;
+    };
+    if (!out_ok(gate.value()) || !out_ok(up.value()) || !out_ok(act.value())) return false;
+    const uintptr_t g0 = reinterpret_cast<uintptr_t>(gate.value().ptr);
+    const uintptr_t u0 = reinterpret_cast<uintptr_t>(up.value().ptr);
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(act.value().ptr);
+    constexpr uint64_t bytes = 512u * 2u;
+    auto overlap = [](uintptr_t x, uintptr_t y) { return x < y + bytes && y < x + bytes; };
+    if (a0 % alignof(uint2) != 0u || overlap(g0, u0) || overlap(g0, a0) || overlap(u0, a0))
+        return false;
+    act_out = static_cast<::shelf::bf16_t*>(act.value().ptr);
+    act_stride = act.value().row_stride;
+    return true;
 }
 
 }  // namespace
@@ -1168,6 +1231,11 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
         yoffset += static_cast<uint64_t>(rows) * p.n * p.splits * 4u;
         if (xoffset > ctx.exl3_xrot_bytes || yoffset > ctx.exl3_accum_bytes) return miss;
     }
+    ::shelf::bf16_t* b1_act = nullptr;
+    uint32_t b1_act_stride = 0u;
+    if (producer == nullptr && deferred == nullptr && !is_plamo && !use_prefill &&
+        weight.exl3_ka == 4u)
+        b1_shared_out_swiglu_target(program, first, end, ctx, group, b1_act, b1_act_stride);
     uint32_t launch_count = 0u;
     hipError_t err = hipSuccess;
     if (group.three_bit_mask == (1u << count) - 1u) group.three_bit_mask = 0u;
@@ -1279,15 +1347,17 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
         }
     } else {
         err = ::shelf::kernel::launch_plamo_exl3_projection(group, weight.exl3_ka, stream, &launch_count,
-                                                            is_plamo, producer != nullptr);
+                                                            is_plamo, producer != nullptr,
+                                                            b1_act, b1_act_stride);
         if (producer != nullptr) ++launch_count;
     }
     if (err != hipSuccess)
         return Status::hip_error(is_plamo ? "plamo exl3 projection" : "exl3 grouped projection",
                                  hipGetErrorString(err), __FILE__, __LINE__);
     record_physical_launch(launch_count);
-    for (uint32_t j = 0u; j < count; ++j) record_optimized_op();
-    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, count};
+    const uint32_t consumed = count + (b1_act != nullptr ? 1u : 0u);
+    for (uint32_t j = 0u; j < consumed; ++j) record_optimized_op();
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, consumed};
 }
 
 Result<KernelMode> read_kernel_mode() {
@@ -2138,8 +2208,12 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_linear_fp8_ptpc(program, b, ctx, stream);
         case KernelId::LINEAR_MXFP4_W4A8:
             return try_launch_linear_mxfp4(program, b, ctx, stream);
-        case KernelId::MOE_ROUTER:
+        case KernelId::MOE_ROUTER: {
+            auto fused = try_launch_moe_router_plan_fused(program, dispatch_index, dispatch_end,
+                                                          ctx, stream);
+            if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
             return try_launch_moe_router(program, b, ctx, stream);
+        }
         case KernelId::MOE_PLAN_SCAN: {
             auto fused = try_launch_moe_plan_scan_scatter(program, dispatch_index, dispatch_end,
                                                           ctx, stream);
@@ -2151,8 +2225,15 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_moe_plan_scatter(program, b, ctx, stream);
         case KernelId::LINEAR_MXFP4_W4A8_GROUPED:
             return try_launch_moe_grouped_linear(program, b, ctx, stream);
-        case KernelId::LINEAR_EXL3_INT8_GROUPED:
+        case KernelId::LINEAR_EXL3_INT8_GROUPED: {
+            if (ctx.actual_rows == 1u) {
+                auto fused = try_launch_moe_gate_up_swiglu(program, dispatch_index, dispatch_end,
+                                                           ctx, stream);
+                if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched)
+                    return fused;
+            }
             return try_launch_moe_grouped_exl3(program, b, ctx, stream);
+        }
         case KernelId::MOE_COMBINE:
             return try_launch_moe_combine(program, b, ctx, stream);
         case KernelId::LINEAR_EXL3_INT8: {
