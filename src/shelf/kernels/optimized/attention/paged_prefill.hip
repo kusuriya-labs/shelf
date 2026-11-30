@@ -1599,8 +1599,16 @@ struct PrefillShared {
     uint32_t page_bits[kPageBitmapWords];
 };
 
+struct alignas(8) PrefillPairKRow {
+    unsigned char bytes[kHeadDim];
+    float k_scale;
+    float v_scale;
+};
+
+static_assert(sizeof(PrefillPairKRow) == kPitch8);
+
 struct PrefillPairShared {
-    alignas(8) unsigned char k_page[kPageTokens][kPitch8];
+    PrefillPairKRow k_page[kPageTokens];
     unsigned char v_page[kHeadDim][kVPitch];
     PrefillHeadShared heads[2];
     uint32_t vis[kTileRows];
@@ -1609,9 +1617,9 @@ struct PrefillPairShared {
     uint32_t page_count;
     uint32_t invalid;
     const uint32_t* block_table;
-    float k_scale[kPageTokens];
-    float v_scale[kPageTokens];
 };
+
+static_assert(sizeof(PrefillPairShared) <= 32u * 1024u);
 
 template <bool Pair>
 __global__ __launch_bounds__(kThreads * (Pair ? 2u : 1u), 2)
@@ -1645,6 +1653,10 @@ void attention_paged_prefill_fp8_impl(
 
     __shared__ std::conditional_t<Pair, PrefillPairShared, PrefillShared> s;
     auto& h = s.heads[head_in_block];
+    const auto k_bytes = [&](uint32_t t) -> unsigned char* {
+        if constexpr (Pair) return s.k_page[t].bytes;
+        else return s.k_page[t];
+    };
 
     if (block_tid == 0u) {
         uint32_t rows = a.rows - row0;
@@ -1787,15 +1799,15 @@ void attention_paged_prefill_fp8_impl(
         if constexpr (Pair) {
             if (block_tid < kPageTokens) {
                 const size_t idx = scale_page_base + static_cast<size_t>(block_tid) * kv_heads + kv_head;
-                s.k_scale[block_tid] = k_scale_pool[idx];
-                s.v_scale[block_tid] = v_scale_pool[idx];
+                s.k_page[block_tid].k_scale = k_scale_pool[idx];
+                s.k_page[block_tid].v_scale = v_scale_pool[idx];
             }
         }
         auto store_chunk = [&](uint32_t t, uint32_t c) {
             const size_t off = static_cast<size_t>(t) * a.elems_per_token + c * 8u;
             const uint2 pk = *reinterpret_cast<const uint2*>(k_src + off);
             const uint2 pv = *reinterpret_cast<const uint2*>(v_src + off);
-            *reinterpret_cast<uint2*>(&s.k_page[t][c * 8u]) = pk;
+            *reinterpret_cast<uint2*>(k_bytes(t) + c * 8u) = pk;
             const unsigned char* vbytes = reinterpret_cast<const unsigned char*>(&pv);
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j)
@@ -1811,7 +1823,7 @@ void attention_paged_prefill_fp8_impl(
                 if (t < tokens_here) {
                     store_chunk(t, c);
                 } else {
-                    *reinterpret_cast<uint2*>(&s.k_page[t][c * 8u]) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(k_bytes(t) + c * 8u) = make_uint2(0u, 0u);
                     #pragma unroll
                     for (uint32_t j = 0u; j < 8u; ++j)
                         s.v_page[c * 8u + j][t] = 0u;
@@ -1825,7 +1837,7 @@ void attention_paged_prefill_fp8_impl(
             #pragma unroll
             for (uint32_t ks = 0u; ks < kKsPerWarp; ++ks) {
                 const uint32_t k0 = (kq * kKsPerWarp + ks) * 16u;
-                const i32x2_t fb = frag_kn_fp8(&s.k_page[0][0], kPitch8, lane & 15u, k0, lane);
+                const i32x2_t fb = frag_kn_fp8(k_bytes(lane & 15u), kPitch8, 0u, k0, lane);
                 c = wmma_fp8(q_frag[ks], fb, c);
             }
             #pragma unroll
@@ -1860,11 +1872,11 @@ void attention_paged_prefill_fp8_impl(
                 const size_t sb_idx = scale_page_base + static_cast<size_t>(tb) * a.kv_heads + kv_head;
                 const float qsc = h.q_scale[r];
                 auto k_scale = [&](uint32_t t, size_t idx) {
-                    if constexpr (Pair) return s.k_scale[t];
+                    if constexpr (Pair) return s.k_page[t].k_scale;
                     else return k_scale_pool[idx];
                 };
                 auto v_scale = [&](uint32_t t, size_t idx) {
-                    if constexpr (Pair) return s.v_scale[t];
+                    if constexpr (Pair) return s.k_page[t].v_scale;
                     else return v_scale_pool[idx];
                 };
                 sa = va ? sa * qsc * scale * k_scale(ta, sa_idx) : -FLT_MAX;
