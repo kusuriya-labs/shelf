@@ -411,6 +411,60 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
 
 
 
+bool super64_tail_parity() {
+    constexpr uint32_t padded = 2176, n = 512, k = 128, stride = n + 16;
+    std::mt19937 rng(2401u);
+    std::vector<int8_t> codes(padded * k), weights(n * k);
+    std::vector<float> scales(padded);
+    std::vector<int32_t> slots(padded);
+    std::vector<uint16_t> svh(n, 0x3c00u);
+    for (auto& v : codes) v = static_cast<int8_t>(rng());
+    for (auto& v : weights) v = static_cast<int8_t>(rng());
+    for (uint32_t m = 0; m < padded; ++m) {
+        scales[m] = static_cast<float>(m + 1u) / padded;
+        slots[m] = m % 7u == 1u ? 0 : -1;
+    }
+    Dev<int8_t> a(codes.size()), w(weights.size());
+    Dev<float> rs(padded);
+    Dev<int32_t> sl(padded), acc(padded * n);
+    Dev<uint16_t> signs(n), out(padded * stride);
+    HIP_OK(hipMemcpy(a.p, codes.data(), codes.size(), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(w.p, weights.data(), weights.size(), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(rs.p, scales.data(), padded * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(sl.p, slots.data(), padded * sizeof(int32_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(signs.p, svh.data(), n * sizeof(uint16_t), hipMemcpyHostToDevice));
+    std::vector<int32_t> ref_acc(padded * n), got_acc(ref_acc.size());
+    std::vector<uint16_t> ref_out(padded * stride), got_out(ref_out.size());
+    auto run = [&](uint32_t rows, auto& host_acc, auto& host_out) {
+        HIP_OK(hipMemset(acc.p, 0x55, host_acc.size() * sizeof(int32_t)));
+        HIP_OK(hipMemset(out.p, 0x55, host_out.size() * sizeof(uint16_t)));
+        HIP_OK(shelf::kernel::launch_exl3_mul24_prefill_super64(a.p, w.p, acc.p, rows, n, k, nullptr));
+        HIP_OK(shelf::kernel::launch_exl3_mul24_prefill_super64_fused(
+            a.p, w.p, rs.p, sl.p, signs.p, out.p, stride, rows, n, k, nullptr));
+        HIP_OK(hipMemcpy(host_acc.data(), acc.p, host_acc.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(host_out.data(), out.p, host_out.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        return true;
+    };
+    if (!run(padded, ref_acc, ref_out)) return false;
+    for (uint32_t rows : {1u, 127u, 129u, 255u, 2156u}) {
+        if (!run(rows, got_acc, got_out)) return false;
+        for (size_t i = 0; i < got_acc.size(); ++i)
+            if (got_acc[i] != (i / n < rows ? ref_acc[i] : 0x55555555)) {
+                std::printf("FAIL super64 int32 rows=%u index=%zu\n", rows, i);
+                return false;
+            }
+        for (size_t i = 0; i < got_out.size(); ++i) {
+            const auto m = i / stride;
+            const auto expected = m < rows && i % stride < n && slots[m] < 0 ? ref_out[i] : 0x5555;
+            if (got_out[i] != expected) {
+                std::printf("FAIL super64 BF16 rows=%u index=%zu\n", rows, i);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool row_parity(uint32_t bits, uint32_t n = 1024u, uint32_t k = 5120u, uint32_t capacity = 1024u) {
     constexpr uint32_t rows = 8u;
     for (uint32_t scratch_rows : {8u, 16u, 32u, 48u, 64u, 1024u}) {
@@ -771,6 +825,7 @@ int main() {
         bench_case(1, 5120, 17408, 4); bench_case(600, 5120, 17408, 4); bench_case(1, 12288, 5120, 4); bench_case(1, 248320, 5120, 6);
         return 0;
     }
+    ok &= super64_tail_parity();
     ok &= row_parity(4u);
     ok &= row_parity(6u);
     ok &= row_parity(4u, 5120u, 17408u);
