@@ -4,7 +4,7 @@
 build ディレクトリの compile_commands.json から実際のビルドフラグを取り、
 対象 translation unit を assembly へコンパイルして、kernel ごとに
 レジスタspill と private segment (local memory) 使用量を読む。
-FP8 kernel と MXFP4 GEMM kernel は spill 0 / private segment 0 が契約である。
+FP8 kernel、MXFP4 GEMM kernel、EXL3 super64 prefill kernel は spill 0 / private segment 0 が契約である。
 """
 
 import argparse
@@ -21,6 +21,7 @@ KERNELS = {
     "src/shelf/kernels/optimized/activation_quantize.hip": "activation_quantize_fp8_",
     "src/shelf/kernels/optimized/attention/paged_decode.hip": "fp8_impl",
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
+    "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip": "exl3_mul24_prefill_super64_kernel",
 }
 
 LIMITS = {
@@ -28,6 +29,7 @@ LIMITS = {
     "activation_quantize_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "exl3_mul24_prefill_super64_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {
@@ -49,6 +51,9 @@ def build_command(compile_db, source, source_root):
             i = 0
             while i < len(args):
                 a = args[i]
+                if i == 0 and Path(a).name == "ccache":
+                    i += 1
+                    continue
                 if a == "-o":
                     i += 2
                     continue
@@ -63,7 +68,7 @@ def build_command(compile_db, source, source_root):
             src = Path(entry["file"])
             if not src.is_absolute():
                 src = Path(entry.get("directory", source_root)) / src
-            out += ["-c", "-x", "hip", str(src)]
+            out += ["--offload-device-only", "-S", "-x", "hip", str(src)]
             return out
     return None
 
@@ -79,7 +84,7 @@ def demangle(names):
 def analyze(source, command, workdir, keep):
     with tempfile.NamedTemporaryFile(suffix=".s", dir=workdir, delete=False) as tmp:
         asm_path = tmp.name
-    cmd = command + ["-S", "-o", asm_path]
+    cmd = command + ["-o", asm_path]
     proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True)
     if proc.returncode != 0:
         Path(asm_path).unlink(missing_ok=True)
@@ -130,9 +135,11 @@ def main():
         if rows is None:
             failures.append(f"{source}: compile failed\n{err}")
             continue
+        matched = 0
         for row in rows:
             if prefix not in row["name"]:
                 continue
+            matched += 1
             limits = LIMITS[prefix]
             bad = [key for key, cap in limits.items() if row.get(key, 0) > cap]
             short = row["short"].split("(")[0].split("::")[-1]
@@ -144,6 +151,8 @@ def main():
                   f"{'' if not bad else '  <-- ' + ','.join(bad)}")
             if bad:
                 failures.append(f"{source}: {row['short']} が契約超過 {bad}")
+        if matched == 0:
+            failures.append(f"{source}: '{prefix}' に一致する kernel が見つからない")
 
     if failures:
         print("", file=sys.stderr)
