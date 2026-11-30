@@ -22,6 +22,8 @@ Release ビルド成功。`ctest -L '^cpu$'` は 163/163 合格、スキップ�
 
 `tests/server/` の GPU 不要の 19 スクリプトが合格（`job-20261130T115924Z-f4cbc21f` の `TEST_RESULT`）。同じジョブで追加実行した `test_feature_contract.py` は量子化方式の検証前にデバイスを初期化するため、CPU クラスでは R9700 の検査で停止した。
 
+R9700 の `shared` クラス（4 GiB）で `test_feature_contract.py` を再実行し、2 項目とも合格した（`job-20261130T120103Z-851ad0c1`）。同クラスの `test_prefix_cache_batcher`、`test_paged_attention`、`test_token_bitmask` も 3/3 合格、スキップなし（`job-20261130T115936Z-df269c4c`）。
+
 実モデルで `test_server_concurrency.py` は 21/21 合格（ストリーム混在、ツール呼び出しの分離、切断後の継続、compute PID の維持を含む）。性能測定では A/B 各 360 件、計 720/720 件が完了した。実行ログは `job-20261130T120038Z-ca9c8cd5`。GPU の競合検出は 0 件。
 
 ## AB/BA の結果
@@ -48,3 +50,5 @@ Release ビルド成功。`ctest -L '^cpu$'` は 163/163 合格、スキップ�
 short_2k・同時数 16 では、B の全 24 ステップのうち `requests>=2` は 22、`>=4` は 20、`>=8` は 12。A の全 130 ステップではそれぞれ 2、0、0。物理 attention の prefill region 上限は 64 で、今回の同時数では上限エラーもタイムアウトもなかった。
 
 **性能面の判定:** 一括処理の復元を確認。短文 143 tok・同時数 16 の +23.6% は当初予想の +25% にわずかに届かないが、512 tok の +29.6% と short_2k の +18.9% は予想を上回った。一方、short_2k・同時数 16 の TTFT は中央値が 18.6% 短縮したのに対し、p95 は **10.4% 悪化**した。全要求の待ち時間が改善したとは判断しない。Verifier では長い裾の再現性と要求別の待ち時間を重点確認する。
+
+**Forge 判定: ACCEPT（`state:heavy-queue`）。** CPU・共有 GPU・実モデルの機能検証を通過し、両方の測定順でバッチ化と集約スループットの改善が再現したため、上記の p95 の結果を添えて次の検証へ進める。
