@@ -18,6 +18,7 @@ void benchmark_hy4_index(Residency &gpu);
 void check_hy4_prefill_capacity(Residency &gpu, int rows);
 void benchmark_hy4_prefill(Residency &gpu, int rows);
 void benchmark_hy4_moe(Residency &gpu);
+void check_hy4_persistent(Checkpoint &model);
 void benchmark_hy4_router(Residency &gpu);
 void benchmark_hy4_steps(Residency &gpu);
 void benchmark_hy4_ctx(Residency &gpu, int ctx);
@@ -1593,6 +1594,11 @@ int main(int argc, char **argv) {
     try {
         bool micro = argc == 3 && std::string_view(argv[2]) == "microbench";
         bool moe = argc == 3 && std::string_view(argv[2]) == "moebench";
+        if (argc == 3 && std::string_view(argv[2]) == "persistent") {
+            Checkpoint model(argv[1], resolve_engram(argv[1]), {}, Owners{}, 1, 1);
+            check_hy4_persistent(model);
+            return 0;
+        }
         bool bits3 = argc == 3 && std::string_view(argv[2]) == "bits3bench";
         bool router_b = argc == 3 && std::string_view(argv[2]) == "routerbench";
         bool steps = (argc == 5 || argc == 6) && std::string_view(argv[3]) == "stepbench";

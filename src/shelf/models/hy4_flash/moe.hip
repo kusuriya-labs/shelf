@@ -1,4 +1,5 @@
 #include <shelf/models/hy4_flash/decoder.h>
+#include <shelf/models/hy4_flash/persistent.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <algorithm>
 #include <rocprim/block/block_scan.hpp>
@@ -131,7 +132,8 @@ __global__ void router(Mat x, const uint16_t *weight, float *scores) {
 __device__ bool route_better(float a, int ai, float b, int bi) {
     return a > b || (a == b && ai < bi);
 }
-__global__ void choose(const float *scores, const float *bias, Hy4Route *out) {
+template<bool Persistent = false>
+__global__ void choose(const float *scores, const float *bias, Hy4Route *out, uint64_t *totals = nullptr) {
     __shared__ float values[2][256], weight_sum;
     __shared__ int ids[2][256];
     int t = threadIdx.x, row = blockIdx.x, lane = t % 32, wave = t / 32;
@@ -174,8 +176,19 @@ __global__ void choose(const float *scores, const float *bias, Hy4Route *out) {
         weight_sum = sum;
     }
     __syncthreads();
-    if (t < 16)
-        out[row * 16 + t] = {row, ids[0][t], scores[ids[0][t]] / weight_sum * 3.998f};
+    if (t < 16) {
+        int expert = ids[0][t], index = t;
+        if constexpr (Persistent) {
+            index = 0;
+            for (int i = 0; i < 16; ++i)
+                index += ids[0][i] < expert;
+        }
+        out[row * 16 + index] = {row, expert, scores[expert] / weight_sum * 3.998f};
+    }
+    if constexpr (Persistent) {
+        if (!t)
+            *totals += 16;
+    }
 }
 __device__ __forceinline__ float sig_max_deriv(float d, float eps) {
     float a = fmaxf(0.f, fabsf(d) - eps);
@@ -755,22 +768,23 @@ void peer_prefill_packet(void *dst, const void *src, int rows, int group, hipStr
     copy_prefill<<<rows, 128, 0, stream>>>(static_cast<PrefillRoutes *>(dst), static_cast<const PrefillRoutes *>(src), group);
     checked(hipGetLastError());
 }
+static Hy4ExpertProjection shared_projection(Ops &op, const std::string &name, int k, int n) {
+    const auto *w = op.gpu.model.find(name + ".trellis", op.rank);
+    const auto *shape = op.gpu.model.shape_of(name, op.rank);
+    if (!w || !shape || *shape != std::array<int, 2>{k, n} ||
+        w->spec.shape.size() != 3 || w->spec.shape[0] != size_t(k / 16) ||
+        w->spec.shape[1] != size_t(n / 16) || (w->spec.shape[2] != 48 && w->spec.shape[2] != 64))
+        return {};
+    return {static_cast<const uint16_t *>(op.param(name + ".suh").p),
+            static_cast<const uint16_t *>(op.param(name + ".svh").p), static_cast<const uint32_t *>(op.gpu.device(*w)),
+            uint64_t(w->spec.shape[2] / 16), k, n};
+}
+
 Mat feedforward(Ops &op, const std::string &p, Mat x, bool clip) {
     if (!clip && x.rows <= 16 && x.cols == 3072 &&
         p.ends_with(".shared_experts")) {
-        auto projection = [&](const std::string &name) {
-            const auto *w = op.gpu.model.find(name + ".trellis", op.rank);
-            const auto *shape = op.gpu.model.shape_of(name, op.rank);
-            if (!w || !shape || *shape != std::array<int, 2>{3072, 1536} ||
-                w->spec.shape.size() != 3 || w->spec.shape[0] != 192 ||
-                w->spec.shape[1] != 96 || (w->spec.shape[2] != 48 && w->spec.shape[2] != 64))
-                return Hy4ExpertProjection{};
-            return Hy4ExpertProjection{static_cast<const uint16_t *>(op.param(name + ".suh").p),
-                                       static_cast<const uint16_t *>(op.param(name + ".svh").p),
-                                       static_cast<const uint32_t *>(op.gpu.device(*w)),
-                                       uint64_t(w->spec.shape[2] / 16), 3072, 1536};
-        };
-        auto gate = projection(p + ".gate_proj"), up = projection(p + ".up_proj");
+        auto gate = shared_projection(op, p + ".gate_proj", 3072, 1536);
+        auto up = shared_projection(op, p + ".up_proj", 3072, 1536);
         if (gate.trellis && up.trellis && gate.bits == up.bits) {
             Mat activation = op.mat(x.rows, 1536);
             size_t mark = op.arena.cursor;
@@ -915,6 +929,36 @@ void route_select(Ops &op, Mat x, const uint16_t *weight, const float *bias, con
 Mat moe(Ops &op, int layer, Mat x) {
     std::string p = "model.layers." + std::to_string(layer) + ".mlp.";
     Mat latent = op.linear(p + "routed_expert_down_proj", x);
+    if (op.gpu.persistent_moe && x.rows == 1 && x.cols == 3072 && op.gpu.ep_size == 1 && op.gpu.tp_size == 1 &&
+        !op.gpu.expert_begin[op.rank]) {
+        auto s = p + "shared_experts.";
+        Hy4SharedExpert shared{shared_projection(op, s + "gate_proj", 3072, 1536),
+                               shared_projection(op, s + "up_proj", 3072, 1536),
+                               shared_projection(op, s + "down_proj", 1536, 3072)};
+        if (shared.gate.trellis && shared.up.trellis && shared.down.trellis && shared.gate.bits == shared.up.bits) {
+            Mat routed = op.mat(1, 1536), local = op.mat(1, 3072);
+            const auto mark = op.arena.cursor;
+            auto *work = static_cast<Hy4PersistentWork *>(op.arena.next(sizeof(Hy4PersistentWork)));
+            auto *scores = static_cast<float *>(op.arena.next(512 * sizeof(float)));
+            router_single<<<128, 128, 0, op.stream>>>(x, static_cast<const uint16_t *>(op.param(p + "gate.weight").p), scores);
+            choose<true><<<1, 512, 0, op.stream>>>(scores, static_cast<const float *>(op.param(p + "gate.e_score_correction_bias").p),
+                                                  work->routes, op.gpu.moe_counts[op.rank]);
+            checked(hipGetLastError());
+            auto segment = op.capture && !op.batch_decode ? &op.capture->plan.layers[layer - 1] : nullptr;
+            if (segment) {
+                op.capture->finish(segment->scatter);
+                op.capture->begin(op.rank);
+            }
+            checked(persistent_experts(x.p, latent.p, op.gpu.matrices[op.rank] + (layer - 1) * 1536,
+                                       shared, work, routed.p, local.p, op.stream));
+            if (segment) {
+                op.capture->finish(segment->expert[op.rank]);
+                op.capture->begin(op.rank);
+            }
+            op.arena.cursor = mark;
+            return op.norm_bias(op.linear(p + "routed_expert_up_proj", routed), local.p, p + "combine_output_norm.weight");
+        }
+    }
     auto picks = static_cast<Hy4Route *>(op.arena.next(size_t(x.rows) * 16 * sizeof(Hy4Route)));
     const float *w_norms = op.gpu.gate_expert_norms[op.rank] ? op.gpu.gate_expert_norms[op.rank] + (layer - 1) * 512 : nullptr;
     route_select(op, x, static_cast<const uint16_t *>(op.param(p + "gate.weight").p),

@@ -18,6 +18,11 @@ Prefill の固定 EXL3 射影は 256 行以上で、K-major の trellis を N-ma
 
 TP の eager 実行では共有 FFN が別の stream で動く。共有 FFN の作業域で最も高い使用位置を記録し、その後ろを routed expert に割り当てる。合流するまで、線形射影の一時領域と出力の両方を保護する。
 
+`SHELF_HY4_MOE_PERSISTENT=1` は、EP=TP=1 の 1 行 MoE で有効になる実験用の経路である。既定値は無効。共有 expert の gate/up が同じビット幅で、gate/up/down が所定形状の 3 または 4 bit の場合に使う。expert の個別計時中は従来の経路を使う。
+ルーターは重みの正規化後に expert ID の昇順で書き出す。共有 expert と routed expert は、同じストリーム上で gate/up/SwiGLU と down の二段に分けて処理する。各段は固定数の CTA で出力タイルを分担する。down 完了後、各列の加重和を expert ID 順に BF16 で計算する。外側の latent 射影と hyper-connection は既存の経路を使う。
+
+`test_hy4_graph BODY persistent` は第 1 MoE 層で選択される 16 expert と共有 expert、router、語彙射影のみを転送する。固定入力で従来経路と実験経路を直接起動および Graph 再生し、層出力とそこから求めた全語彙 logits のビット列を比較する。表示する時間には語彙射影を含めない。
+
 Prefill MoE の routed expert は最大 1024 入力行ずつ処理する。GPU で top-16 を expert 順に並べ、rank ごとのビットマスク、expert ごとの件数と開始位置を求める。同じ expert への入力を最大 32 行にまとめ、gate と up の入力回転、SwiGLU と down の入力回転をそれぞれ融合する。expert 内の作業行と元の加算位置の対応を GPU に保持する。push と peer では宛先に経路を持つ行の latent と、その rank の選択情報だけを転送する。戻りは push では送信側が rank 0 の領域へ直接書き、peer では rank 0 が受信側の部分和を直接読んで加算する。host 転送には方向ごとの pinned buffer と event を使う。
 
 疎な層の Indexer は各 query の直前までに完了した 4-token グループから 511 個を選び、現在グループの causal な末尾を加える。位置 2047 までは全履歴を使う。位置 4096 以降の prefill では 16 ヘッドと 16 グループの BF16 内積を WMMA で求める。スコアの上位 16 ビットから 511 位を含む区間を決め、query と key の最大絶対値、head weight の絶対値和から求めた丸め誤差の余裕を両端に加える。この区間のスコアを scalar 経路と同じ順序で再計算してから、同点をグループ番号順に扱う radix 選択を行う。decode、verify と 6 行以下の入力は scalar 経路を使う。

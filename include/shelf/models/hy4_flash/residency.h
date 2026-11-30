@@ -86,6 +86,7 @@ struct Residency {
     bool batch_draft;
     bool adaptive_draft = false;
     bool index_wmma = true;
+    bool persistent_moe = false;
     std::array<std::vector<std::array<int, 42>>, 4> sparse_last;
     size_t prefill_rows() const { return std::min(tokens, size_t(tp_size > 1 ? tp_prefill_rows : max_prefill_chunk)); }
     int moe_group(int rank) const { return tp_size == 4 ? rank : rank / tp_size; }

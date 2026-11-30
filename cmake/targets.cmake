@@ -64,6 +64,7 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/absorbed.hip
     src/shelf/models/hy4_flash/engram.hip
     src/shelf/models/hy4_flash/moe.hip
+    src/shelf/models/hy4_flash/persistent.hip
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
