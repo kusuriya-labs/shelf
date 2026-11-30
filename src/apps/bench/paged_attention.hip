@@ -576,7 +576,7 @@ hipError_t launch_prefill(const Env& e, hipStream_t s) {
     if (e.p.fp8)
         return ::shelf::kernel::launch_attention_paged_prefill_fp8_e4m3(
             e.common, (const fp8*)e.k_pool, (const fp8*)e.v_pool, (const float*)e.k_scale,
-            (const float*)e.v_scale, s);
+            (const float*)e.v_scale, s, e.visible);
     return ::shelf::kernel::launch_attention_paged_prefill_bf16(
         e.common, (const shelf::bf16_t*)e.k_pool, (const shelf::bf16_t*)e.v_pool, s);
 }

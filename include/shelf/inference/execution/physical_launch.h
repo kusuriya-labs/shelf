@@ -360,6 +360,7 @@ struct PhysicalPagedAttentionKernel {
     uint32_t workgroup = 0;
     uint32_t row_begin = 0;
     uint32_t source_layer = 0;
+    uint32_t max_visible_tokens = 0;
     ::shelf::kernel::OctaveKVCacheFormat octave_format{};
 };
 

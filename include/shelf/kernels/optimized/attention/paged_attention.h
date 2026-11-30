@@ -250,7 +250,8 @@ launch_attention_paged_prefill_fp8_e4m3(
     const float* k_scale_pool,
     const float* v_scale_pool,
 
-    hipStream_t stream);
+    hipStream_t stream,
+    uint32_t max_visible_tokens = 0u);
 
 hipError_t
 launch_attention_paged_fp8_e4m3(
