@@ -205,10 +205,8 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
     const std::size_t batch_ctx_bytes =
         dflash2_spec_batch_context_bytes(pool, batch_rows, spec_config.tree_budget);
     const std::size_t step_only_bytes =
-        dflash2_spec_workspace_bytes(spec_config, pool, /*step_buffers=*/true,
-                                     /*rec_snapshot=*/false) -
-        dflash2_spec_workspace_bytes(spec_config, pool, /*step_buffers=*/false,
-                                     /*rec_snapshot=*/false);
+        dflash2_spec_workspace_bytes(spec_config, pool, true, false) -
+        dflash2_spec_workspace_bytes(spec_config, pool, false, false);
     footprint.spec_batch = rec_snapshot_bytes + std::max(batch_ctx_bytes, step_only_bytes);
     footprint.sessions = sessions == 0u ? 1u : sessions;
     return footprint;

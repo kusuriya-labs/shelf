@@ -1,10 +1,10 @@
 # Issue #11: GDN Recurrence M=1 Decode 専用ベクトル経路化および Prefill v32 評価
 
-実験 ID: `exp-issue11-gdn-rec`  
-対象 Issue: [#11](https://github.com/jyohukuchan/shelf-swarm-lab/issues/11)  
-ベースライン revision: `main` (`b5e873ed`)  
-環境: AMD Radeon AI PRO R9700 (`gfx1201`, `ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55`), ROCm 10.2  
-実モデル: `/home/homelab1/datapool/ai_models/safetensors/Qwen3.8-27B-EXL3-INT8-3.05bpw-issue52`（48 GDN 層、`kh=16, nvh=48, hk=128, hv=128`）
+- 実験 ID: `exp-issue11-gdn-rec`
+- 対象 Issue: [#11](https://github.com/jyohukuchan/shelf-swarm-lab/issues/11)
+- ベースライン revision: `main` (`b5e873ed`)
+- 環境: AMD Radeon AI PRO R9700 (`gfx1201`, `ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55`), ROCm 10.2
+- 実モデル: `/home/homelab1/datapool/ai_models/safetensors/Qwen3.8-27B-EXL3-INT8-3.05bpw-issue52`（48 GDN 層、`kh=16, nvh=48, hk=128, hv=128`）
 
 ---
 

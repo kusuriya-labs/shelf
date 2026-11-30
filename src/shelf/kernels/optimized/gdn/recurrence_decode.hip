@@ -211,14 +211,14 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_body(const GdnRecurren
     }
 }
 
-}  // namespace
+}
 
 extern "C" __global__ __launch_bounds__(128)
 void shelf_gdn_recurrence_decode_vec_v32_t128(GdnRecurrenceArgs a) {
     gdn_recurrence_decode_vec_body<32u, 128u>(a);
 }
 
-}  // namespace gdn_decode_impl
+}
 
 hipError_t launch_gdn_recurrence_f32_decode_vec(
     const GdnRecurrenceArgs& args, hipStream_t stream) {
@@ -249,4 +249,4 @@ hipError_t launch_gdn_recurrence_f32_decode_vec(
     return hipGetLastError();
 }
 
-}  // namespace shelf::kernel
+}
