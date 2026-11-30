@@ -557,6 +557,15 @@ bool rowprepare_deterministic(uint32_t rows, uint32_t k, uint32_t flag_stride) {
     Dev<uint32_t> d_count(1);
     Dev<int8_t> d_codes_f(static_cast<size_t>(cap) * code_stride);
     Dev<float> d_scales_f(static_cast<size_t>(cap) * scale_stride_floats);
+    auto validate = [&](uint32_t r, uint32_t c, uint32_t width, uint32_t cs, uint32_t ss) {
+        return shelf::kernel::launch_exl3_mul24_rowscale_fused(
+            d_codes.p, d_scales.p, d_rs.p, d_slots.p, d_count.p, d_codes_f.p, d_scales_f.p,
+            r, c, width, cs, ss, 0.5f, nullptr);
+    };
+    if (validate(0, 0, 0, 0, 0) != hipSuccess || validate(rows, 0, k, code_stride, scale_stride_bytes) != hipErrorInvalidValue ||
+        validate(rows, cap, k - 1, code_stride, scale_stride_bytes) != hipErrorInvalidValue ||
+        validate(rows, cap, k, k - 16, scale_stride_bytes) != hipErrorInvalidValue ||
+        validate(rows, cap, k, code_stride, (groups - 1) * 4) != hipErrorInvalidValue) return false;
     HIP_OK(hipMemcpy(d_scales.p, scales.data(), scales.size() * sizeof(float), hipMemcpyHostToDevice));
 
     std::vector<int8_t> ref_codes(codes_init.size());
@@ -703,6 +712,9 @@ int main() {
     ok &= run_case(5, 128, 896, 5, 8u, 4u);
     ok &= rowprepare_deterministic(1024u, 5120u, 3u);
     ok &= rowprepare_deterministic(512u, 5120u, 16u);
+    ok &= rowprepare_deterministic(8192u, 640u, 5u);
+    ok &= rowprepare_deterministic(4099u, 640u, 16u);
+    ok &= rowprepare_deterministic(1025u, 640u, 1u);
     std::printf(ok ? "ALL PASS\n" : "SOME FAILED\n");
     return ok ? 0 : 1;
 }

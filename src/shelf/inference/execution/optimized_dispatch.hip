@@ -770,7 +770,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
                                            static_cast<uint32_t>(SemPath::Optimized), 0);
             }
             done = herr == hipSuccess;
-            launches += done ? 6u : 0u;
+            launches += done ? 8u : 0u;
         }
         if (!done && herr == hipSuccess) {
             const uint32_t split_rows =

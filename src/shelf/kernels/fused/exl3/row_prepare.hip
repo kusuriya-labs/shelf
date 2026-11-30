@@ -52,10 +52,9 @@ __global__ void __launch_bounds__(1024) exl3_mul24_rowslot_fast_kernel(
     const uint32_t w = t >> 5u;
     const uint32_t lane = t & 31u;
     uint32_t running = 0u;
-    uint32_t iter = 0u;
-    for (uint32_t base = 0u; base < rows; base += 1024u, ++iter) {
+    for (uint32_t iter = 0u; iter <= (rows - 1u) / 1024u; ++iter) {
         const uint32_t buf = iter & 1u;
-        const uint32_t m = base + t;
+        const uint32_t m = iter * 1024u + t;
         const bool valid = m < rows;
         const uint32_t f = (valid && slots[m] >= 0) ? 1u : 0u;
         uint32_t wp = f;
@@ -145,11 +144,12 @@ hipError_t launch_exl3_mul24_rowscale_fused(
         slots == nullptr || codes_f == nullptr || scales_f == nullptr || cap == 0u)
         return hipErrorInvalidValue;
     if (k == 0u || (k % kBlock) != 0u || (scale_row_stride_bytes % 4u) != 0u ||
-        (code_row_stride_bytes % 16u) != 0u)
+        (code_row_stride_bytes % 16u) != 0u || code_row_stride_bytes < k ||
+        scale_row_stride_bytes / 4u < k / kBlock)
         return hipErrorInvalidValue;
     const uint32_t groups = k / kBlock;
     const uint32_t scale_row_stride_floats = scale_row_stride_bytes / 4u;
-    exl3_mul24_rowstat_warp_kernel<<<(rows + 7u) / 8u, 256, 0, stream>>>(
+    exl3_mul24_rowstat_warp_kernel<<<1u + (rows - 1u) / 8u, 256, 0, stream>>>(
         scales, rowscale, slots, rows, scale_row_stride_floats, groups, share);
     const hipError_t stat_err = hipGetLastError();
     if (stat_err != hipSuccess) return stat_err;
