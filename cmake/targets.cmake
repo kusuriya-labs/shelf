@@ -182,6 +182,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/moe/combine.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/plamo3/megakernel.hip
+    src/shelf/kernels/fused/hunyuan_dense/decode.hip
     src/shelf/kernels/fused/moe/router.hip
     src/shelf/kernels/fused/ple_conv.hip
     src/shelf/kernels/fused/qsa_key_cache.hip
@@ -362,6 +363,7 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/qsa_dispatch.hip
     src/shelf/inference/execution/l2_normalize_dispatch.hip
     src/shelf/inference/execution/optimized_dispatch.hip
+    src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
     src/shelf/inference/execution/paged_attention_dispatch.hip
     src/shelf/inference/execution/physical_launch.hip
     src/shelf/inference/execution/program_executor.hip

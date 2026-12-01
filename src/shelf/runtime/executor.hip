@@ -196,6 +196,7 @@ Status build_host_execution_context(
     ctx.batch_context = executor.batch_context;
     ctx.value_trace = executor.value_trace;
     ctx.role = role;
+    ctx.hunyuan_dense = executor.model.config->declared_model_type == "hunyuan_v1_dense";
     ctx.tp_graph_replay_only = options.tp_graph_replay_only;
     ctx.spec.gdn_spec_history = options.gdn_spec_history;
     ctx.spec.gdn_compact = options.gdn_compact;

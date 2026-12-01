@@ -7,6 +7,7 @@
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/moe_hybrid_decode.h>
 #include <shelf/kernels/fused/moe/hybrid_decode.h>
+#include <shelf/inference/execution/hunyuan_decode.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/inference/execution/boundary_deferred.h>
 #include <shelf/inference/execution/final_producer.h>
@@ -2298,6 +2299,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
         case KernelId::LINEAR_INT8_W32:
             return try_launch_linear_int8_w32(program, b, ctx, stream);
         case KernelId::RMS_NORM: {
+            if (ctx.hunyuan_dense && ctx.actual_rows == 1u) {
+                auto fused = try_hunyuan_decode(program, dispatch_index, dispatch_end, ctx, stream);
+                if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
+            }
             auto fp8 = try_launch_fp8_norm_quantize(program, dispatch_index, dispatch_end, ctx, stream);
             if (!fp8.ok() || fp8.value().kind == OptimizedLaunchKind::Launched) return fp8;
             auto gdn_mxfp4 = try_launch_mxfp4_gdn_gated_quantize(

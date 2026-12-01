@@ -233,6 +233,7 @@ shelf_add_test(NAME test_moe_config SOURCE unit/test_moe_config.cpp LABELS "cpu;
 shelf_add_test(NAME test_plamo3_lowering SOURCE unit/test_plamo3_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
 shelf_add_test(NAME test_hunyuan_dense_config SOURCE unit/test_hunyuan_dense_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime)
 shelf_add_test(NAME test_hunyuan_dense_lowering SOURCE unit/test_hunyuan_dense_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
+shelf_add_test(NAME test_hunyuan_dense_megakernel SOURCE unit/test_hunyuan_dense_megakernel.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_plamo_exl3_projection SOURCE kernels/linear/test_plamo_exl3_projection.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_fixedcost_hipfire_producer SOURCE kernels/linear/test_fixedcost_hipfire_producer.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_plamo_exl3_prefill SOURCE kernels/linear/test_plamo_exl3_prefill.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_gpu)
@@ -472,6 +473,7 @@ add_custom_target(
         test_moe_combine
         test_moe_persistent_m1
         test_qwen35moe_decode_fusion
+        test_hunyuan_dense_megakernel
         test_moe_layer_e2e
         test_qwen35moe_model_load
         test_qwen35moe_lowering

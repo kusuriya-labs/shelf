@@ -192,6 +192,7 @@ struct HostExecutionContext {
     void* tp_peer_out = nullptr;
     bool capturing_graph = false;
     bool tp_active = false;
+    bool hunyuan_dense = false;
     bool tp_peer_armed = false;
     bool tp_peer_written = false;
     bool sampled_ids_only = false;
