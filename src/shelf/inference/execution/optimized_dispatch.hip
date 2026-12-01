@@ -5,6 +5,8 @@
 #include <shelf/kernels/fused/exl3/grouped.h>
 #include <shelf/kernels/fused/exl3/group_gemm.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
+#include <shelf/inference/execution/moe_hybrid_decode.h>
+#include <shelf/kernels/fused/moe/hybrid_decode.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/inference/execution/boundary_deferred.h>
 #include <shelf/inference/execution/final_producer.h>
@@ -864,8 +866,12 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
                 splits = 4u;
             herr = final_producer ? launch_final_gather_norm_rotate(
                 *final_producer, suh, codes, scales, n_rows, code_stride, scale_stride_bytes, stream) :
+                attn_producer && attn_producer->b1_hybrid ? ::shelf::kernel::launch_moe_hybrid_attn_rotate(
+                    *attn_producer, suh, codes, scales, stream) :
                 attn_producer ? ::shelf::kernel::launch_exl3_attn_rotate_rows(
-                *attn_producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
+                    *attn_producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
+                gdn_producer && gdn_producer->b1_hybrid ? ::shelf::kernel::launch_moe_hybrid_gdn_rotate(
+                    *gdn_producer, suh, codes, scales, stream) :
                 gdn_producer ? ::shelf::kernel::launch_exl3_gdn_rotate_rows(
                 *gdn_producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
                 producer ? ::shelf::kernel::launch_exl3_swiglu_rotate_rows(
@@ -1285,9 +1291,12 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
             return Status::hip_error("plamo swiglu rotate", hipGetErrorString(err), __FILE__, __LINE__);
     }
     if (producer != nullptr && producer->kernel_id == KernelId::RMS_NORM) {
-        if (!is_plamo || rows != 1u || group.k != 2560u ||
+        const bool hybrid = !is_plamo && group.k == 2048u && weight.exl3_ka == 4u &&
+            weight.rows == 8192u && moe_hybrid_decode_enabled(program, ctx);
+        if (rows != 1u || (!hybrid && (!is_plamo || group.k != 2560u)) ||
             producer->output_count != 1u || producer->output_slots[0] != binding.input_slots[0] ||
-            producer->flags != static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::OFFSET_BF16)) return miss;
+            producer->flags != static_cast<uint32_t>(hybrid ? ::shelf::runtime::RmsNormWeightMode::ONE_PLUS
+                                                           : ::shelf::runtime::RmsNormWeightMode::OFFSET_BF16)) return miss;
         PhysicalRmsNormLaunch norm{};
         auto resolved = resolve_rmsnorm_physical(program, *producer, ctx, norm);
         if (!resolved.ok()) return resolved.status();
@@ -1298,7 +1307,14 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
             norm.output_dtype != ::shelf::kernel::RmsNormDataType::BF16 ||
             (norm.input + group.k * 2u > norm.output && norm.output + group.k * 2u > norm.input))
             return miss;
-        err = ::shelf::kernel::launch_plamo_exl3_norm_rotate(
+        if (hybrid) {
+            if (norm.variant != PhysicalRmsNormVariant::Bf16PfOnePlus || norm.workgroup != 256u ||
+                (norm.input & 7u) || !norm.weight) return miss;
+            err = ::shelf::kernel::launch_moe_hybrid_norm_rotate(
+                group, reinterpret_cast<const ::shelf::bf16_t*>(norm.input),
+                reinterpret_cast<const ::shelf::bf16_t*>(norm.weight),
+                reinterpret_cast<::shelf::bf16_t*>(norm.output), norm.eps, stream);
+        } else err = ::shelf::kernel::launch_plamo_exl3_norm_rotate(
             group, reinterpret_cast<const ::shelf::bf16_t*>(norm.input),
             reinterpret_cast<const ::shelf::bf16_t*>(norm.weight),
             reinterpret_cast<::shelf::bf16_t*>(norm.output), norm.eps, norm.weight_offset, stream);
@@ -2056,7 +2072,10 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
         gather.output_slots[0] != norm.input_slots[0] || norm.output_slots[0] != linear.input_slots[0] ||
         linear.weight_index >= ctx.weight_count) return miss;
     const auto& w = ctx.weights[linear.weight_index];
-    if (w.rows != 248320u || w.cols != 5120u || w.k_padded != w.cols || w.exl3_ka != 6u ||
+    const bool qwen_moe = w.cols == 2048u && moe_hybrid_decode_enabled(program, ctx);
+    const uint32_t features = w.cols;
+    if (w.rows != 248320u || (features != 5120u && !qwen_moe) ||
+        w.k_padded != w.cols || w.exl3_ka != 6u ||
         w.encoding != 4u || w.experts != 1u || w.plamo_exl3_linear || w.device_ptr ||
         !w.codes || !w.exl3_suh || !w.exl3_svh || w.preshuffled || w.exl3_half ||
         w.output_col_total || w.output_col_offset) return miss;
@@ -2066,9 +2085,9 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
     auto output = resolve_host_value(program, ::shelf::runtime::ValueId{linear.output_slots[0]}, ctx);
     if (!input.ok() || !gathered.ok() || !normalized.ok() || !output.ok()) return miss;
     if (input.value().dtype != ValueDType::BF16 || gathered.value().dtype != ValueDType::BF16 ||
-        normalized.value().dtype != ValueDType::BF16 || input.value().feature_count != 5120u ||
-        gathered.value().feature_count != 5120u || normalized.value().feature_count != 5120u ||
-        input.value().row_stride < 5120u || (input.value().row_stride % 4u) != 0u ||
+        normalized.value().dtype != ValueDType::BF16 || input.value().feature_count != features ||
+        gathered.value().feature_count != features || normalized.value().feature_count != features ||
+        input.value().row_stride < features || (input.value().row_stride % 4u) != 0u ||
         input.value().row_domain != ValueRowDomain::TOKEN_ROWS ||
         gathered.value().row_domain != ValueRowDomain::OUTPUT_ROWS ||
         output.value().row_domain != ValueRowDomain::OUTPUT_ROWS || !input.value().ptr) return miss;
@@ -2080,11 +2099,11 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
          gathered_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW) ||
         (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
          norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW)) return miss;
-    if (!gathered.value().ptr || gathered.value().row_stride < 5120u) return miss;
+    if (!gathered.value().ptr || gathered.value().row_stride < features) return miss;
     const auto src_start = reinterpret_cast<uintptr_t>(input.value().ptr);
     const auto dst_start = reinterpret_cast<uintptr_t>(gathered.value().ptr);
-    const size_t src_size = (size_t(ctx.actual_rows - 1u) * input.value().row_stride + 5120u) * 2u;
-    const size_t dst_size = (size_t(ctx.actual_outputs - 1u) * gathered.value().row_stride + 5120u) * 2u;
+    const size_t src_size = (size_t(ctx.actual_rows - 1u) * input.value().row_stride + features) * 2u;
+    const size_t dst_size = (size_t(ctx.actual_outputs - 1u) * gathered.value().row_stride + features) * 2u;
     if (src_start < dst_start + dst_size && dst_start < src_start + src_size) return miss;
     for (size_t j = i + 3u; j < program.dispatches.size(); ++j)
         for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
@@ -2094,14 +2113,14 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
     if (!resolved.ok()) return resolved.status();
     if (resolved.value() != PhysicalResolveStatus::Applicable ||
         n.variant != PhysicalRmsNormVariant::Bf16PfOnePlus || n.rows != ctx.actual_outputs ||
-        n.features != 5120u || n.group_size != 5120u || n.workgroup != 256u || !n.weight) return miss;
+        n.features != features || n.group_size != features || n.workgroup != 256u || !n.weight) return miss;
     const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
         ctx.actual_outputs, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
     if (layout.chunk_rows != ctx.actual_outputs) return miss;
     FinalProducer producer{static_cast<const ::shelf::bf16_t*>(input.value().ptr),
         reinterpret_cast<const ::shelf::bf16_t*>(n.weight),
         static_cast<::shelf::bf16_t*>(gathered.value().ptr), ctx.batch_context,
-        input.value().row_stride, gathered.value().row_stride, n.eps};
+        input.value().row_stride, gathered.value().row_stride, n.eps, features};
     auto result = try_launch_linear_exl3_mul24(program, linear, ctx, stream, nullptr, nullptr, nullptr, nullptr, &producer);
     if (!result.ok()) return result;
     if (result.value().kind == OptimizedLaunchKind::Launched)
@@ -2417,6 +2436,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_elementwise(program, dispatch_index, ctx, stream);
         }
         case KernelId::SPLIT: {
+            auto moe = try_moe_hybrid_decode_fusion(program, dispatch_index, dispatch_end, ctx, stream);
+            if (!moe.ok() || moe.value().kind == OptimizedLaunchKind::Launched) return moe;
             auto fused = try_launch_attn_q(program, dispatch_index, dispatch_end, ctx, stream);
             if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
             return try_launch_elementwise(program, dispatch_index, ctx, stream);
@@ -2458,6 +2479,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                     const auto* sb = program.find_value(::shelf::runtime::ValueId{b.output_slots[0]});
                     const auto* mb = program.find_value(::shelf::runtime::ValueId{mul.output_slots[0]});
                     const auto& w = ctx.weights[linear.weight_index];
+                    const bool qwen_moe = w.rows == 2048u && w.cols == 4096u &&
+                        moe_hybrid_decode_enabled(program, ctx);
                     const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
                         product.rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
                     const auto disjoint = [](uint64_t a, size_t an, uint64_t x, size_t xn) {
@@ -2469,17 +2492,19 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                         sigmoid.profile == ElementwiseProfile::SigmoidBf16ToF32 &&
                         product.profile == ElementwiseProfile::MulF32F32ToBf16 &&
                         product.rows >= 1u && product.rows <= 16u && sigmoid.rows == product.rows &&
-                        sigmoid.features == 6144u && product.features == 6144u &&
+                         sigmoid.features == w.cols && product.features == w.cols &&
                         disjoint(sigmoid.out0, sig_bytes, product.in0, attn_bytes) &&
                         gate.ok() && linear_out.ok() && gate.value().row_domain == linear_out.value().row_domain &&
                         sb && mb && sb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                         mb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
-                        w.rows == 5120u && w.cols == 6144u && w.k_padded == w.cols && w.exl3_ka == 4u &&
+                         ((w.rows == 5120u && w.cols == 6144u) || qwen_moe) &&
+                         w.k_padded == w.cols && w.exl3_ka == 4u &&
                         w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
                         w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled && !w.exl3_half &&
                         !w.output_col_total && !w.output_col_offset && layout.chunk_rows == product.rows) {
                         ::shelf::kernel::Exl3AttnProducer producer{reinterpret_cast<const float*>(product.in0),
-                            reinterpret_cast<const ::shelf::bf16_t*>(sigmoid.in0), product.in0_stride, sigmoid.in0_stride};
+                             reinterpret_cast<const ::shelf::bf16_t*>(sigmoid.in0), product.in0_stride,
+                             sigmoid.in0_stride, qwen_moe};
                         auto result = try_launch_linear_exl3_with_boundary(program, dispatch_index + 2u, dispatch_end, ctx, stream, nullptr, nullptr, &producer);
                         if (!result.ok()) return result;
                         if (result.value().kind == OptimizedLaunchKind::Launched)
@@ -2490,6 +2515,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_elementwise(program, dispatch_index, ctx, stream);
         }
         case KernelId::RESIDUAL_ADD: {
+            auto moe = try_moe_hybrid_decode_fusion(program, dispatch_index, dispatch_end, ctx, stream);
+            if (!moe.ok() || moe.value().kind == OptimizedLaunchKind::Launched) return moe;
             auto fp8 = try_launch_fp8_residual_norm_quantize(
                 program, dispatch_index, dispatch_end, ctx, stream);
             if (!fp8.ok() || fp8.value().kind == OptimizedLaunchKind::Launched) return fp8;
@@ -2518,8 +2545,11 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_kv_append(program, dispatch_index, ctx, stream);
         case KernelId::PAGED_ATTENTION:
             return try_launch_paged_attention(program, dispatch_index, ctx, stream);
-        case KernelId::STATEFUL_CAUSAL_CONV1D:
+        case KernelId::STATEFUL_CAUSAL_CONV1D: {
+            auto moe = try_moe_hybrid_decode_fusion(program, dispatch_index, dispatch_end, ctx, stream);
+            if (!moe.ok() || moe.value().kind == OptimizedLaunchKind::Launched) return moe;
             return try_launch_gdn_conv1d(program, dispatch_index, ctx, stream);
+        }
         case KernelId::GDN_RECURRENCE:
             return try_launch_gdn_recurrence(program, dispatch_index, ctx, stream);
         case KernelId::HYPER_MIX:

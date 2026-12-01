@@ -250,6 +250,7 @@ shelf_add_test(NAME test_moe_router SOURCE unit/test_moe_router.hip LABELS "gpu1
 shelf_add_test(NAME test_moe_grouped_linear SOURCE unit/test_moe_grouped_linear.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_optimized shelf_qwen35moe shelf_quant_bundle shelf_gpu)
 shelf_add_test(NAME test_moe_combine SOURCE unit/test_moe_combine.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_moe_persistent_m1 SOURCE unit/test_moe_persistent_m1.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_optimized shelf_kernels_fused shelf_runtime shelf_gpu)
+shelf_add_test(NAME test_qwen35moe_decode_fusion SOURCE unit/test_qwen35moe_decode_fusion.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_kernels_fused shelf_gpu)
 shelf_add_test(NAME test_tp_combine_fused SOURCE unit/test_tp_combine_fused.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_gpu)
 shelf_add_test(NAME test_qwen35moe_model_load SOURCE unit/test_qwen35moe_model_load.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35moe shelf_qwen35 shelf_quant_bundle shelf_gpu)
 shelf_add_test(NAME test_qwen35moe_lowering SOURCE unit/test_qwen35moe_lowering.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
@@ -470,6 +471,7 @@ add_custom_target(
         test_moe_grouped_linear
         test_moe_combine
         test_moe_persistent_m1
+        test_qwen35moe_decode_fusion
         test_moe_layer_e2e
         test_qwen35moe_model_load
         test_qwen35moe_lowering

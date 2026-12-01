@@ -2,6 +2,7 @@
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
+#include <shelf/inference/execution/moe_hybrid_decode.h>
 #include <shelf/kernels/fused/exl3/producer_rotate_rows.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/workspace.h>
 #include <hip/hip_bf16.h>
@@ -92,9 +93,10 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     shape_ctx.actual_outputs = 1;
     auto resolved = resolve_rmsnorm_physical(p, a, shape_ctx, norm);
     if (!resolved.ok()) return resolved.status();
+    const bool qwen_moe = norm.features == 4096u && moe_hybrid_decode_enabled(p, ctx);
     if (resolved.value() != PhysicalResolveStatus::Applicable ||
         norm.variant != PhysicalRmsNormVariant::F32PgDirect || norm.group_size != 128 ||
-        norm.features != 6144) return none;
+        (norm.features != 6144u && !qwen_moe)) return none;
     auto input = resolve_host_value(p, ValueId{a.input_slots[0]}, ctx);
     auto gate = resolve_host_value(p, ValueId{b.input_slots[0]}, ctx);
     auto out = resolve_host_value(p, ValueId{c.output_slots[0]}, ctx);
@@ -107,7 +109,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     if (gate.value().dtype != ValueDType::BF16 || out.value().dtype != ValueDType::BF16 ||
         gate.value().feature_count != norm.features || out.value().feature_count != norm.features ||
         gate.value().ptr == nullptr || out.value().ptr == nullptr ||
-        gate.value().ptr == out.value().ptr) return none;
+        (!qwen_moe && gate.value().ptr == out.value().ptr)) return none;
     const uintptr_t dst = reinterpret_cast<uintptr_t>(out.value().ptr);
     const uintptr_t gate_ptr = reinterpret_cast<uintptr_t>(gate.value().ptr);
     const auto overlaps = [](uintptr_t x, size_t n, uintptr_t y, size_t m) {
@@ -120,8 +122,8 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     const size_t output_bytes = (capacity - 1) * out.value().row_stride * 2u + norm.features * 2u;
     const size_t gate_bytes = ((capacity - 1) * gate.value().row_stride + norm.features) * 2u;
     const size_t input_bytes = ((capacity - 1) * norm.input_row_stride + norm.features) * 4u;
-    if (overlaps(dst, output_bytes, gate_ptr, gate_bytes) ||
-        overlaps(dst, output_bytes, norm.input, input_bytes)) return none;
+    if (!qwen_moe && (overlaps(dst, output_bytes, gate_ptr, gate_bytes) ||
+        overlaps(dst, output_bytes, norm.input, input_bytes))) return none;
     static const bool rq_enabled = std::getenv("SHELF_DISABLE_GDN_RQ") == nullptr &&
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr &&
         std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr && std::getenv("SHELF_EXL3_INT8_DENSE") == nullptr;
@@ -138,7 +140,8 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
         const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
             rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
         if (linear_out.ok() && linear_out.value().row_domain == input.value().row_domain &&
-            w.rows == 5120u && w.cols == 6144u && w.k_padded == w.cols && w.exl3_ka == 4u &&
+            ((w.rows == 5120u && w.cols == 6144u) || (qwen_moe && w.rows == 2048u && w.cols == 4096u)) &&
+            w.k_padded == w.cols && w.exl3_ka == 4u &&
             w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
             w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled && !w.exl3_half &&
             !w.output_col_total && !w.output_col_offset && layout.chunk_rows == rows) {
@@ -146,13 +149,14 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
                 reinterpret_cast<const float*>(norm.input),
                 static_cast<const ::shelf::bf16_t*>(gate.value().ptr),
                 reinterpret_cast<const ::shelf::bf16_t*>(norm.weight),
-                norm.input_row_stride, gate.value().row_stride, norm.eps};
+                norm.input_row_stride, gate.value().row_stride, norm.eps, qwen_moe};
             auto result = try_launch_linear_exl3_with_boundary(p, i + 3u, end, ctx, stream, nullptr, &producer);
             if (!result.ok()) return result;
             if (result.value().kind == OptimizedLaunchKind::Launched)
                 return OptimizedLaunchResult{OptimizedLaunchKind::Launched, result.value().dispatch_count + 3u};
         }
     }
+    if (qwen_moe) return none;
     gdn_norm_gate<<<rows * (norm.features / norm.group_size), 32, 0, stream>>>(
         reinterpret_cast<const float*>(norm.input), reinterpret_cast<const bf16*>(norm.weight),
         static_cast<const bf16*>(gate.value().ptr), static_cast<bf16*>(out.value().ptr),
