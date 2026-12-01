@@ -233,8 +233,9 @@ void match_bf16(const Row& actual, const std::vector<double>& expected, double f
 void linear_batches(gpu::GpuArena& arena) {
     struct Case { int rows, cols, batch; bool round; float cap; };
     for (const Case c : {Case{1024, 1024, 1, true, 0}, {400, 1024, 3, true, 0}, {200, 512, 15, true, 0},
-                         {256, 1024, 16, true, 0}, {1024, 1024, 130, true, 0}, {128, 1024, 40, false, 0},
-                         {128, 1024, 1, false, 0}, {64, 256, 1, true, 0}, {1024, 512, 8, false, 30.f}}) {
+                          {256, 1024, 16, true, 0}, {1024, 1024, 130, true, 0}, {128, 1024, 40, false, 0},
+                          {128, 1024, 1, false, 0}, {64, 256, 1, true, 0}, {24, 256, 131, true, 0},
+                          {1024, 512, 8, false, 30.f}}) {
         const auto x = encoded(noise(static_cast<std::size_t>(c.batch) * c.cols, 1, 1));
         const auto w = encoded(noise(static_cast<std::size_t>(c.rows) * c.cols, 2, .05f));
         auto* out = buffer<float>(arena, static_cast<std::size_t>(c.batch) * c.rows);
@@ -334,7 +335,7 @@ void grouped_experts(const HostCheckpoint& host, gpu::GpuArena& arena) {
             auto* routes = buffer<int>(arena, experts * batch);
             auto* counts = buffer<int>(arena, experts);
             auto* tiles = buffer<int>(arena, 1 + experts + batch * top_k / gpu_ops::expert_tile);
-            gpu_ops::group_experts(ids, routes, counts, tiles, experts, batch, top_k, nullptr);
+            gpu_ops::group_experts(ids, routes, counts, tiles, experts, batch, top_k, gpu_ops::expert_tile, nullptr);
             for (const bool broadcast : {true, false}) {
                 const std::string part = broadcast ? "w13_weight" : "w2_weight";
                 const auto packed = load_packed(host, arena, root + part);
@@ -345,7 +346,7 @@ void grouped_experts(const HostCheckpoint& host, gpu::GpuArena& arena) {
                 auto* grouped = buffer<float>(arena, n);
                 auto* single = buffer<float>(arena, n);
                 gpu_ops::grouped_linear(x_d, packed, routes, counts, tiles, grouped, experts, batch, top_k,
-                                        broadcast, nullptr);
+                                         gpu_ops::expert_tile, broadcast, nullptr);
                 gpu_ops::packed_linear(x_d, packed, ids, single, top_k, broadcast, nullptr, true, batch);
                 const auto actual = download(grouped, n);
                 const auto baseline = download(single, n);
@@ -369,17 +370,80 @@ void grouped_experts(const HostCheckpoint& host, gpu::GpuArena& arena) {
     }
 }
 
+void grouped_moe(gpu::GpuArena& arena) {
+    constexpr int d = 64, mid = 64, experts = 7, top_k = 4, batch = 139;
+    constexpr float gate_cap = 4, up_cap = 25;
+    std::vector<int> assigned(batch * top_k);
+    for (int i = 0; i < batch; ++i) {
+        assigned[i * top_k] = 0;
+        for (int j = 1; j < top_k; ++j) assigned[i * top_k + j] = (i * 3 + j) % (experts - 1) + 1;
+    }
+    const auto* ids = upload<int>(arena, assigned);
+    auto* routes = buffer<int>(arena, experts * batch);
+    auto* counts = buffer<int>(arena, experts);
+    auto* tiles = buffer<int>(arena, 1 + experts + batch * top_k / gpu_ops::expert_tile);
+    auto gains = noise(batch * top_k, 18, .5f);
+    for (auto& v : gains) v += .6f;
+    const auto* gains_d = upload<float>(arena, gains);
+    const auto* x = upload<bf16_t>(arena, encoded(noise(batch * d, 19, .3f)));
+    auto* active = buffer<bf16_t>(arena, batch * top_k * mid);
+    auto* slots = buffer<bf16_t>(arena, batch * top_k * d);
+    auto* scratch = buffer<float>(arena, batch * top_k * 2 * mid);
+    auto* out = buffer<float>(arena, batch * d);
+    for (bool nv : {false, true}) {
+        auto make = [&](int rows, int cols, unsigned shift) {
+            std::vector<std::uint8_t> codes(experts * rows * cols / (nv ? 2 : 1));
+            std::vector<std::uint8_t> scales(experts * rows * cols / (nv ? 16 : 32));
+            for (std::size_t i = 0; i < codes.size(); ++i)
+                codes[i] = (i * 59 + i / 11 + shift) % (nv ? 256 : 119);
+            for (std::size_t i = 0; i < scales.size(); ++i)
+                scales[i] = (nv ? 18 : 123) + (i + i / 7 + shift) % 7;
+            const std::array<float, experts> amax{1.f, .7f, .5f, 1.3f, .9f, 1.5f, .91f};
+            const float denom = 2.75f;
+            return gpu_ops::Packed{upload<std::uint8_t>(arena, codes), upload<std::uint8_t>(arena, scales),
+                                   nv ? upload<float>(arena, amax) : nullptr,
+                                   nv ? upload<float>(arena, std::span(&denom, 1)) : nullptr, rows, cols};
+        };
+        const auto w13 = make(2 * mid, d, 8), w2 = make(d, mid, 19);
+        gpu_ops::packed_linear(x, w13, ids, scratch, top_k, true, nullptr, true, batch);
+        gpu_ops::swiglu(scratch, gains_d, active, mid, top_k, gate_cap, up_cap, nullptr, batch);
+        gpu_ops::packed_linear(active, w2, ids, scratch, top_k, false, nullptr, true, batch);
+        gpu_ops::combine(scratch, out, d, top_k, nullptr, batch);
+        const auto expected = download(out, batch * d);
+        for (int t : {64, 128}) {
+            gpu_ops::group_experts(ids, routes, counts, tiles, experts, batch, top_k, t, nullptr);
+            const auto ordered = download(routes, experts * batch);
+            const auto sizes = download(counts, experts);
+            for (int e = 0; e < experts; ++e) {
+                std::vector<int> filtered;
+                for (int s = 0; s < batch * top_k; ++s)
+                    if (assigned[s] == e) filtered.push_back(s);
+                check(static_cast<int>(filtered.size()) == sizes[e] &&
+                      std::equal(filtered.begin(), filtered.end(), ordered.begin() + e * batch),
+                      "expert route order or count mismatch");
+            }
+            gpu_ops::grouped_moe(x, w13, w2, routes, counts, tiles, gains_d, active, slots, out,
+                                 experts, batch, top_k, t, gate_cap, up_cap, nullptr);
+            match_bf16(download(out, batch * d), std::vector<double>(expected.begin(), expected.end()),
+                       .03, "fused grouped MoE differs from individual expert GEMV");
+        }
+    }
+}
+
 void attention_batches(gpu::GpuArena& arena) {
     constexpr int heads = 24, kv_heads = 8, dim = 128, d_rel = 16, extent = 1024, kv_width = kv_heads * dim;
     struct Case { int window, position, batch; };
     for (const Case c : {Case{0, 0, 1}, {0, 5, 1}, {0, 63, 1}, {0, 64, 1}, {0, 65, 3}, {0, 700, 1}, {0, 300, 5},
-                         {0, 200, 15}, {0, 300, 16}, {0, 100, 40}, {200, 700, 1}, {200, 500, 7}, {200, 450, 40}}) {
+                         {0, 200, 15}, {0, 300, 16}, {0, 0, 32}, {0, 100, 40}, {0, 1041, 35},
+                         {200, 700, 1}, {200, 500, 7}, {200, 450, 40}, {32, 47, 77}}) {
         const int capacity = c.window ? c.window : 1100, total = c.position + c.batch;
         const auto keys = encoded(noise(static_cast<std::size_t>(total) * kv_width, 31, 1));
         const auto values = encoded(noise(static_cast<std::size_t>(total) * kv_width, 32, 1));
         const auto relative = encoded(noise(d_rel * extent, 33, .3f));
-        const auto q = noise(static_cast<std::size_t>(c.batch) * heads * dim, 34, 3.f);
-        const auto r = noise(static_cast<std::size_t>(c.batch) * heads * d_rel, 35, 1.f);
+        auto q = noise(static_cast<std::size_t>(c.batch) * heads * dim, 34, 3.f);
+        auto r = noise(static_cast<std::size_t>(c.batch) * heads * d_rel, 35, 1.f);
+        for (auto& v : q) v = rounded(v);
+        for (auto& v : r) v = rounded(v);
         const auto gate = noise(static_cast<std::size_t>(c.batch) * heads * dim, 36, 2.f);
         const auto sink = noise(static_cast<std::size_t>(c.batch) * heads, 37, 1.f);
         std::vector<bf16_t> ring_keys(static_cast<std::size_t>(capacity) * kv_width), ring_values(ring_keys.size());
@@ -775,18 +839,177 @@ void decode_experts(gpu::GpuArena& arena) {
     }
 }
 
+void flash_precision(bool sliding) {
+    constexpr int heads = 3, dim = 128, rel = 16, extent = 1024, batch = 513;
+    const int pos = sliding ? 2087 : 8203, total = pos + batch, window = sliding ? extent : 0;
+    const int capacity = sliding ? window : total;
+    auto arena = require(gpu::GpuArena::create(0, std::size_t{64} << 20));
+    const auto k = encoded(noise(total * dim, 41, 1)), v = encoded(noise(total * dim, 42, 1));
+    auto q = noise(batch * heads * dim, 43, 1), r = noise(batch * heads * rel, 44, 1);
+    std::fill_n(q.begin(), dim, 4.f);
+    std::fill_n(r.begin(), rel, 4.f);
+    const auto gate = noise(q.size(), 45, 2);
+    auto sink = noise(batch * heads, 46, 2);
+    const auto bias = encoded(noise(rel * extent, 47, .5f));
+    for (int t = 0; t < batch; ++t) sink[t * heads + 1] = t % 2 ? 95.f : -110.f;
+    auto history = [&](const std::vector<bf16_t>& src) {
+        std::vector<bf16_t> ring(capacity * dim, {0x7fc0});
+        for (int t = std::max(0, pos - capacity); t < pos; ++t)
+            std::copy_n(src.data() + t * dim, dim, ring.data() + (t % capacity) * dim);
+        return upload<bf16_t>(arena, ring);
+    };
+    auto* dq = upload<float>(arena, q);
+    auto* dr = upload<float>(arena, r);
+    const auto* ones = upload<bf16_t>(arena, encoded(Row(heads * dim, 1)));
+    const float alpha = sliding ? 0.f : .1f;
+    constexpr float qclip = 22.627416998f, rclip = 8;
+    gpu_ops::clip(dq, ones, heads, dim, qclip, pos, alpha, 8192, nullptr, batch);
+    gpu_ops::clip(dr, ones, heads, rel, rclip, pos, alpha, 8192, nullptr, batch);
+    auto apply_scale = [&](Row& x, int width, float clip) {
+        for (int n = 0; n < batch * heads; ++n) {
+            const double tau = 1 + alpha * std::log(std::max(1., (pos + n / heads + 1.) / 8192.));
+            auto* y = x.data() + n * width;
+            double squares = 0;
+            for (int i = 0; i < width; ++i) squares += double(y[i]) * y[i];
+            const double gain = std::min(1., clip / (std::sqrt(squares) + 1e-6));
+            for (int i = 0; i < width; ++i) y[i] = rounded(rounded(y[i] * gain) * tau);
+        }
+    };
+    apply_scale(q, dim, qclip);
+    apply_scale(r, rel, rclip);
+    const auto* dk = upload<bf16_t>(arena, k);
+    const auto* dv = upload<bf16_t>(arena, v);
+    gpu_ops::Attention a{dq, dr, upload<float>(arena, gate), upload<float>(arena, sink),
+                         upload<bf16_t>(arena, bias), history(k), history(v), dk + pos * dim, dv + pos * dim,
+                         heads, 1, dim, rel, extent, capacity, window, pos};
+    auto* out = buffer<bf16_t>(arena, q.size());
+    gpu_ops::attend(a, out, nullptr, nullptr, batch);
+    const auto fast = download(out, q.size());
+    std::size_t flips = 0, ref_flips = 0, compared = 0;
+    for (int first : {0, 248, batch - 16}) {
+        auto ref = a;
+        ref.keys = dk; ref.values = dv; ref.chunk_keys = nullptr; ref.chunk_values = nullptr;
+        ref.capacity = total; ref.position += first;
+        ref.q += first * heads * dim; ref.gate += first * heads * dim;
+        ref.r += first * heads * rel; ref.sink += first * heads;
+        gpu_ops::attend(ref, out, nullptr, nullptr, 16);
+        const auto legacy = download(out, 16 * heads * dim);
+        for (int row : {first, first + 7, first + 15}) {
+            const int end = pos + row + 1, begin = window ? std::max(0, end - window) : 0;
+            for (int h = 0; h < heads; ++h) {
+                const int query = row * heads + h;
+                std::vector<double> p(end - begin);
+                for (int t = begin; t < end; ++t) {
+                    double dot = 0, b = 0;
+                    for (int d = 0; d < dim; ++d) dot += double(q[query * dim + d]) * decode(k[t * dim + d]);
+                    const int lag = end - 1 - t;
+                    if (lag < extent)
+                        for (int d = 0; d < rel; ++d) b += double(r[query * rel + d]) * decode(bias[d * extent + lag]);
+                    p[t - begin] = dot / std::sqrt(double(dim)) + rounded(static_cast<float>(b));
+                }
+                const auto m = std::max(double(sink[query]), *std::max_element(p.begin(), p.end()));
+                double z = std::exp(sink[query] - m);
+                for (double& x : p) z += (x = std::exp(x - m));
+                for (int d = 0; d < dim; ++d) {
+                    double pv = 0;
+                    for (int t = begin; t < end; ++t) pv += p[t - begin] * decode(v[t * dim + d]);
+                    const int i = query * dim + d;
+                    const auto gold = rounded(static_cast<float>(pv / z * sigmoid(gate[i])));
+                    const float f = decode(fast[i]), l = decode(legacy[i - first * heads * dim]);
+                    check(std::isfinite(f) && std::isfinite(l) &&
+                          std::max(std::abs(f - gold), std::abs(l - gold)) <= bf16_ulp(gold) + 1e-7,
+                          "long attention differs from FP64");
+                    flips += f != gold; ref_flips += l != gold; ++compared;
+                }
+            }
+        }
+    }
+    std::printf("long %s FP64 rounding differences: flash %zu, direct %zu / %zu\n",
+                sliding ? "SWA" : "Full", flips, ref_flips, compared);
+    check(ref_flips <= compared / 500 && flips <= ref_flips + compared / 500,
+          "excess long attention rounding differences");
+    check(arena.shutdown());
+}
+
+void flash_pv_cancellation(gpu::GpuArena& arena) {
+    constexpr int batch = 32, dim = 128, heads = 3, rel = 16;
+    Row r(batch * heads * rel), bias(rel * batch, 0), v(batch * dim);
+    for (int i = 0; i < batch * heads; ++i) r[i * rel] = 1;
+    std::fill_n(bias.begin(), batch, -110.f);
+    bias[0] = -.058837890625f; bias[1] = 0;
+    for (int i = 0; i < batch; ++i)
+        std::fill_n(v.begin() + i * dim, dim, i % 2 ? 245.f / 128 : -231.f / 128);
+    auto* zero = upload<float>(arena, Row(batch * heads * dim, 0));
+    auto* k = upload<bf16_t>(arena, encoded(Row(batch * dim, 0)));
+    auto* values = upload<bf16_t>(arena, encoded(v));
+    gpu_ops::Attention a{zero, upload<float>(arena, r), zero, upload<float>(arena, Row(batch * heads, -110)),
+                         upload<bf16_t>(arena, encoded(bias)), k, values, nullptr, nullptr,
+                         heads, 1, dim, rel, batch, 0, 0};
+    auto* out = buffer<bf16_t>(arena, batch * heads * dim);
+    gpu_ops::attend(a, out, nullptr, nullptr, batch);
+    const auto fast = download(out, batch * heads * dim);
+    gpu_ops::attend(a, out, nullptr, nullptr, 16);
+    const auto direct = download(out, 16 * heads * dim);
+    const double p = std::exp(double(bias[0])), expected = .5 * (245 * p - 231) / (128 * (1 + p));
+    std::printf("PV cancellation: FP64 %.9g, direct %.9g, flash %.9g\n", expected,
+                decode(direct[heads * dim]), decode(fast[heads * dim]));
+    for (int t = 1; t < batch; t += 2)
+        for (int i = 0; i < heads * dim; ++i) {
+            const double l = decode(direct[(t % 16) * heads * dim + i]);
+            check(std::abs(l - expected) < 3e-8, "direct PV cancellation differs from FP64");
+            check(std::abs(decode(fast[t * heads * dim + i]) - expected) < 3e-8,
+                  "flash PV cancellation differs from FP64");
+        }
+}
+
+void flash_bias_rounding(gpu::GpuArena& arena) {
+    constexpr int batch = 64, dim = 128, heads = 3, rel = 16;
+    Row r(batch * heads * rel), bias(rel * 2), v(batch * dim);
+    for (int d = 0; d < rel; ++d) bias[d * 2] = 1;
+    for (int i = 0; i < batch * heads; ++i) {
+        auto* x = r.data() + i * rel;
+        x[i % rel] = 1;
+        x[(i + 5) % rel] = -.306640625f;
+        x[(i + 9) % rel] = i % 3 ? -0x1p-25f : 0x1p-25f;
+    }
+    for (int i = 0; i < batch; ++i) std::fill_n(v.begin() + i * dim, dim, i % 2 ? 1.f : -2.f);
+    auto* zero = upload<float>(arena, Row(batch * heads * dim, 0));
+    auto* k = upload<bf16_t>(arena, encoded(Row(batch * dim, 0)));
+    auto* values = upload<bf16_t>(arena, encoded(v));
+    gpu_ops::Attention a{zero, upload<float>(arena, r), zero, upload<float>(arena, Row(batch * heads, -110)),
+                         upload<bf16_t>(arena, encoded(bias)), k, values, nullptr, nullptr,
+                         heads, 1, dim, rel, 2, batch, 2, 0};
+    auto* out = buffer<bf16_t>(arena, batch * heads * dim);
+    gpu_ops::attend(a, out, nullptr, nullptr, batch);
+    const auto fast = download(out, batch * heads * dim);
+    for (int i = heads; i < batch * heads; ++i) {
+        float b = 0;
+        for (int d = 0; d < rel; ++d) b += r[i * rel + d];
+        const double p = std::exp(double(rounded(b))), x = v[(i / heads) * dim], y = v[(i / heads - 1) * dim];
+        const double expected = rounded(static_cast<float>(.5 * (p * x + y) / (1 + p)));
+        for (int d = 0; d < dim; ++d)
+            check(std::abs(decode(fast[i * dim + d]) - expected) <= bf16_ulp(expected) + 1e-7,
+                  "flash relative bias changed the scalar BF16 rounding");
+    }
+}
+
 void batched_kernels(const HostCheckpoint& host) {
     auto arena = require(gpu::GpuArena::create(0, std::size_t{1024} << 20));
     linear_batches(arena);
     conv_batches(arena);
     route_batches(arena);
     grouped_experts(host, arena);
+    grouped_moe(arena);
     attention_batches(arena);
     decode_mixing(arena);
     decode_projections(arena);
     decode_attention_state(arena);
     decode_tail(arena);
     decode_experts(arena);
+    flash_pv_cancellation(arena);
+    flash_bias_rounding(arena);
+    flash_precision(true);
+    flash_precision(false);
     check(arena.shutdown());
     std::puts("batched kernels: projections, short conv, routing, grouped experts and attention match references");
 }

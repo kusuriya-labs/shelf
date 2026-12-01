@@ -34,8 +34,9 @@ struct Attention {
 inline constexpr int stack_rows = 1 + Config::layers / Config::block_layers;
 inline constexpr int attention_splits = 16;
 inline constexpr int attention_batch = 16;
-inline constexpr int expert_tile = 32;
+inline constexpr int expert_tile = 64;
 
+hipError_t prepare();
 void rms(const float* x, const bf16_t* norm, bf16_t* out, int width, float eps, hipStream_t stream,
          int batch = 1);
 void mix(const float* stack, int count, const float* addend, const float* query,
@@ -61,10 +62,14 @@ void route(const float* logits, const float* bias, int* ids, float* weights,
 void packed_linear(const bf16_t* x, Packed weight, const int* ids, float* out, int top_k,
                    bool broadcast, hipStream_t stream, bool fast = false, int batch = 1);
 void group_experts(const int* ids, int* routes, int* counts, int* tiles, int experts,
-                   int batch, int top_k, hipStream_t stream);
+                    int batch, int top_k, int tile_rows, hipStream_t stream);
 void grouped_linear(const bf16_t* x, Packed weight, const int* routes, const int* counts,
-                    const int* tiles, float* out, int experts, int batch, int top_k,
-                    bool broadcast, hipStream_t stream);
+                     const int* tiles, float* out, int experts, int batch, int top_k, int tile_rows,
+                     bool broadcast, hipStream_t stream);
+void grouped_moe(const bf16_t* x, Packed gate_up, Packed down, const int* routes, const int* counts,
+                 const int* tiles, const float* gains, bf16_t* active, bf16_t* slots, float* out,
+                 int experts, int batch, int top_k, int tile_rows, float gate_cap, float up_cap,
+                 hipStream_t stream);
 void unpack_row(Packed weight, int expert, int row, bf16_t* out, hipStream_t stream);
 void swiglu(const float* gate_up, const float* routes, bf16_t* out, int width, int top_k,
              float gate_cap, float up_cap, hipStream_t stream, int batch = 1);

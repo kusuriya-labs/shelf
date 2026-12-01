@@ -180,19 +180,22 @@ __global__ void inkling2_conv(const float* x, Conv w, int pos, const float* adde
 
 __global__ void inkling2_conv_batch(const float* x, Conv w, int pos, const float* addend,
                                    const float* residual, float* out, int batch) {
-    constexpr int channels = 32;
+    constexpr int channels = 32, rows = 32;
     __shared__ bf16_t history[32][channels];
     const int lane = threadIdx.x % channels;
     const int i = blockIdx.x * channels + lane;
-    for (int tap = threadIdx.x / channels; tap < w.taps; tap += threads / channels) {
-        if (i < w.width && tap < pos)
-            history[tap][lane] = w.history[((pos - 1 - tap) % w.taps) * w.width + i];
+    if (!blockIdx.y) {
+        for (int tap = threadIdx.x / channels; tap < w.taps; tap += threads / channels) {
+            if (i < w.width && tap < pos)
+                history[tap][lane] = w.history[((pos - 1 - tap) % w.taps) * w.width + i];
+        }
+        __syncthreads();
     }
-    __syncthreads();
     if (i >= w.width) return;
     const bool dyn = w.dynamic != nullptr;
     const float scale = rsqrtf(static_cast<float>(w.taps * (dyn ? 2 : 1) + 1));
-    for (int t = threadIdx.x / channels; t < batch; t += threads / channels) {
+    const int first = blockIdx.y * rows, end = min(first + rows, batch);
+    for (int t = first + threadIdx.x / channels; t < end; t += threads / channels) {
         const int at = pos + t, idx = t * w.width + i;
         float acc = 0;
         for (int k = 0; k < w.taps; ++k) {
@@ -205,9 +208,12 @@ __global__ void inkling2_conv_batch(const float* x, Conv w, int pos, const float
                                                              : value(history[lag - t - 1][lane]);
             acc += sample * tap;
         }
-        if (t >= batch - w.taps) w.history[(at % w.taps) * w.width + i] = encode(x[idx]);
         const float result = bf((acc + x[idx]) * scale);
         out[idx] = bf((residual ? residual[idx] : 0.f) + (addend ? addend[idx] : 0.f) + result);
+    }
+    if (!blockIdx.y) {
+        for (int t = max(0, batch - w.taps) + threadIdx.x / channels; t < batch; t += threads / channels)
+            w.history[((pos + t) % w.taps) * w.width + i] = encode(x[t * w.width + i]);
     }
 }
 
@@ -518,33 +524,156 @@ __global__ void inkling2_packed_linear_fast(const bf16_t* x, Packed w, const int
     if (!lane) out[slot * w.rows + feature] = bf(dot);
 }
 
-__global__ void inkling2_group_experts(const int* ids, int* routes, int* counts, int* tiles,
-                                     int experts, int batch, int top_k) {
-    for (int expert = threadIdx.x; expert < experts; expert += threads) {
-        int n = 0;
-        for (int i = 0; i < batch * top_k; ++i)
-            if (ids[i] == expert) routes[expert * batch + n++] = i;
-        counts[expert] = n;
+__global__ void inkling2_group_experts(const int* ids, int* routes, int* counts, int batch, int top_k) {
+    constexpr int waves = threads / 32;
+    extern __shared__ int selected[];
+    __shared__ int sizes[waves];
+    const int expert = blockIdx.x;
+    const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int rows = (batch + waves - 1) / waves;
+    const int first = wave * rows * top_k, end = min(first + rows * top_k, batch * top_k);
+    auto* local = selected + wave * rows;
+    int n = 0;
+    for (int base = first; base < end; base += 32) {
+        const int slot = base + lane;
+        const bool hit = slot < end && ids[slot] == expert;
+        const auto mask = static_cast<unsigned>(__ballot(hit));
+        if (hit) local[n + __popc(mask & ((1u << lane) - 1))] = slot;
+        n += __popc(mask);
     }
+    if (!lane) sizes[wave] = n;
     __syncthreads();
-    if (!threadIdx.x) {
-        int n = 0;
-        for (int expert = 0; expert < experts; ++expert)
-            for (int start = 0; start < counts[expert]; start += expert_tile)
-                tiles[++n] = expert * batch + start;
-        tiles[0] = n;
-    }
+    int offset = 0;
+    for (int j = 0; j < wave; ++j) offset += sizes[j];
+    for (int i = lane; i < n; i += 32) routes[expert * batch + offset + i] = local[i];
+    if (!threadIdx.x) counts[expert] = sizes[0] + sizes[1] + sizes[2] + sizes[3];
+}
+
+__global__ void inkling2_group_expert_tiles(const int* counts, int* tiles, int experts, int batch, int tile_rows) {
+    int n = 0;
+    for (int expert = 0; expert < experts; ++expert)
+        for (int start = 0; start < counts[expert]; start += tile_rows)
+            tiles[++n] = expert * batch + start;
+    tiles[0] = n;
 }
 
 using Frag = short __attribute__((ext_vector_type(8)));
 using Acc = float __attribute__((ext_vector_type(8)));
 
 __device__ Frag fragment(const bf16_t* x, int k) {
-    const uint4 v{*reinterpret_cast<const unsigned*>(x + k),
-                  *reinterpret_cast<const unsigned*>(x + k + 2),
-                  *reinterpret_cast<const unsigned*>(x + k + 8),
-                  *reinterpret_cast<const unsigned*>(x + k + 10)};
+    const auto lo = *reinterpret_cast<const uint2*>(x + k), hi = *reinterpret_cast<const uint2*>(x + k + 8);
+    const uint4 v{lo.x, lo.y, hi.x, hi.y};
     return __builtin_bit_cast(Frag, v);
+}
+
+template <bool wide>
+__global__ void inkling2_prefill_projection(const bf16_t* x, const bf16_t* w, float* out,
+                                           int n, int k, int batch, bool round) {
+#if defined(__gfx1201__)
+    constexpr int panel = 32, pitch = panel + 8, width = wide ? 64 : 16, height = wide ? 64 : 16;
+    constexpr int nthreads = wide ? 128 : 32, wavecols = wide ? 2 : 1, subtiles = wide ? 2 : 1;
+    __shared__ __align__(16) bf16_t xs[height][pitch], ws[width][pitch];
+    const int t = threadIdx.x, wave = t / 32, lane = t & 15, half = (t >> 4) & 1;
+    const int xrow = blockIdx.y * height, wrow = blockIdx.x * width;
+    const int q = (wave / wavecols) * 16 * subtiles, f = (wave % wavecols) * 16 * subtiles;
+    Acc acc[subtiles][subtiles]{};
+    for (int base = 0; base < k; base += panel) {
+        #pragma unroll
+        for (int j = 0; j < height * panel / 8; j += nthreads) {
+            const int i = j + t, r = i / (panel / 8), c = (i % (panel / 8)) * 8;
+            uint4 v{};
+            if (xrow + r < batch)
+                v = *reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(xrow + r) * k + base + c);
+            *reinterpret_cast<uint4*>(&xs[r][c]) = v;
+        }
+        #pragma unroll
+        for (int j = 0; j < width * panel / 8; j += nthreads) {
+            const int i = j + t, r = i / (panel / 8), c = (i % (panel / 8)) * 8;
+            uint4 v{};
+            if (wrow + r < n)
+                v = *reinterpret_cast<const uint4*>(w + static_cast<std::size_t>(wrow + r) * k + base + c);
+            *reinterpret_cast<uint4*>(&ws[r][c]) = v;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int p = 0; p < panel; p += 16) {
+            const int kk = p + half * 4;
+            #pragma unroll
+            for (int a = 0; a < subtiles; ++a) {
+                const auto weight = fragment(ws[f + a * 16 + lane], kk);
+                #pragma unroll
+                for (int b = 0; b < subtiles; ++b) {
+                    acc[b][a] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                        weight, fragment(xs[q + b * 16 + lane], kk), acc[b][a]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int b = 0; b < subtiles; ++b) {
+        const int r = xrow + q + b * 16 + lane;
+        if (r >= batch) continue;
+        #pragma unroll
+        for (int a = 0; a < subtiles; ++a) {
+            const int c = wrow + f + a * 16 + half * 8;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if (c + e < n) out[static_cast<std::size_t>(r) * n + c + e] = round ? bf(acc[b][a][e]) : acc[b][a][e];
+            }
+        }
+    }
+#endif
+}
+
+__global__ void inkling2_prefill_controller(float* dest, const float* message, Controller w,
+                                           const float* rank, int d, int batch) {
+#if defined(__gfx1201__)
+    constexpr int tokens = 32, width = 64, k = Config::gate_rank, pitch = k + 8;
+    static_assert(k == 64);
+    __shared__ __align__(16) bf16_t gain[width][pitch], forget[width][pitch], ranks[tokens][pitch];
+    const int t = threadIdx.x, wave = t / 32, lane = t & 15, half = (t >> 4) & 1;
+    const int row = blockIdx.y * tokens, col = blockIdx.x * width;
+    #pragma unroll
+    for (int j = 0; j < width * k / 8; j += threads) {
+        const int i = j + t, r = i / (k / 8), c = (i % (k / 8)) * 8;
+        const auto offset = (col + r) * k + c;
+        *reinterpret_cast<uint4*>(&gain[r][c]) = *reinterpret_cast<const uint4*>(w.gain + offset);
+        *reinterpret_cast<uint4*>(&forget[r][c]) = *reinterpret_cast<const uint4*>(w.forget + offset);
+    }
+    #pragma unroll
+    for (int j = 0; j < tokens * k / 4; j += threads) {
+        const int i = j + t, r = i / (k / 4), c = (i % (k / 4)) * 4;
+        uint4 v{};
+        if (row + r < batch) v = *reinterpret_cast<const uint4*>(rank + (row + r) * k + c);
+        *reinterpret_cast<uint2*>(&ranks[r][c]) = {(v.x >> 16) | (v.y & 0xffff0000u),
+                                                   (v.z >> 16) | (v.w & 0xffff0000u)};
+    }
+    __syncthreads();
+    Acc g0{}, g1{}, f0{}, f1{};
+    #pragma unroll
+    for (int j = 0; j < k; j += 16) {
+        const int p = j + half * 4, fc = wave * 16 + lane;
+        const auto g = fragment(gain[fc], p), f = fragment(forget[fc], p);
+        const auto x0 = fragment(ranks[lane], p), x1 = fragment(ranks[lane + 16], p);
+        g0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(g, x0, g0);
+        g1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(g, x1, g1);
+        f0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(f, x0, f0);
+        f1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(f, x1, f1);
+    }
+    const int offset = (row + lane) * d + col + wave * 16 + half * 8;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        if (row + lane < batch) {
+            const int i = offset + e;
+            dest[i] = (1.f - tanhf(f0[e])) * dest[i] + tanhf(g0[e]) * message[i];
+        }
+        if (row + lane + 16 < batch) {
+            const int i = offset + 16 * d + e;
+            dest[i] = (1.f - tanhf(f1[e])) * dest[i] + tanhf(g1[e]) * message[i];
+        }
+    }
+#endif
 }
 
 template <bool nv>
@@ -590,9 +719,11 @@ __global__ void inkling2_grouped_linear(const bf16_t* x, Packed w, const int* ro
 #if defined(__gfx1201__)
     if (static_cast<int>(blockIdx.y) >= tiles[0]) return;
     const int tile = tiles[blockIdx.y + 1], expert = tile / batch;
-    const int slot = (threadIdx.x & 15) + tile % batch;
+    const int start_row = tile % batch + blockIdx.z * 32;
+    if (start_row >= counts[expert]) return;
+    const int slot = (threadIdx.x & 15) + start_row;
     const bool valid = slot < counts[expert];
-    const bool second = tile % batch + 16 < counts[expert];
+    const bool second = start_row + 16 < counts[expert];
     const bool valid_second = slot + 16 < counts[expert];
     const int id = valid ? routes[expert * batch + slot] : 0;
     const int id_second = valid_second ? routes[expert * batch + slot + 16] : 0;
@@ -637,6 +768,319 @@ __global__ void inkling2_grouped_linear(const bf16_t* x, Packed w, const int* ro
 #endif
 }
 
+__device__ float fp4(unsigned code) {
+    const unsigned mag = code & 7u;
+    const unsigned bits = mag >= 2 ? (252u + mag) << 22 : mag * 0x3f000000u;
+    return __uint_as_float(bits | ((code & 8u) << 28));
+}
+
+#if defined(__gfx1201__)
+__device__ uint4 expand_mxfp8(unsigned lo, unsigned hi, float scale) {
+    unsigned p[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const auto word = j < 2 ? lo : hi;
+        const auto v = (j & 1) ? __builtin_amdgcn_cvt_pk_f32_fp8(word, true)
+                               : __builtin_amdgcn_cvt_pk_f32_fp8(word, false);
+        p[j] = static_cast<unsigned>(encode(v[0] * scale).data)
+             | (static_cast<unsigned>(encode(v[1] * scale).data) << 16);
+    }
+    return {p[0], p[1], p[2], p[3]};
+}
+
+__device__ uint2 expand_nvfp4_four(unsigned codes, uint4 table, unsigned sign) {
+    const unsigned pairs = (codes & 0xffu) | ((codes & 0xff00u) << 8);
+    const unsigned nibbles = (pairs & 0x000f000fu) | ((pairs & 0x00f000f0u) << 4);
+    const unsigned mag = nibbles & 0x07070707u;
+    const unsigned lo = __builtin_amdgcn_perm(table.y, table.x, mag);
+    const unsigned hi = __builtin_amdgcn_perm(table.w, table.z, mag)
+                      ^ (((nibbles & 0x08080808u) << 4) ^ sign);
+    return {__builtin_amdgcn_perm(hi, lo, 0x05010400u),
+            __builtin_amdgcn_perm(hi, lo, 0x07030602u)};
+}
+
+__device__ uint4 expand_nvfp4(unsigned codes, uint4 table, unsigned scale) {
+    if ((scale & 127u) == 127u) return {0x7fc07fc0u, 0x7fc07fc0u, 0x7fc07fc0u, 0x7fc07fc0u};
+    const unsigned sign = (0u - (scale >> 7)) & 0x80808080u;
+    const auto lo = expand_nvfp4_four(codes, table, sign);
+    const auto hi = expand_nvfp4_four(codes >> 16, table, sign);
+    return {lo.x, lo.y, hi.x, hi.y};
+}
+#endif
+
+template <bool nv, bool gate, int rows, int features>
+__global__ void inkling2_grouped_wmma(const bf16_t* x, Packed w, const int* routes,
+                                     const int* counts, const int* tiles, const float* gains,
+                                     bf16_t* out, int batch, int top_k, float gate_cap, float up_cap) {
+#if defined(__gfx1201__)
+    constexpr int panel = 64, pitch = panel + 8, col_waves = features / 32, row_waves = threads / 32 / col_waves;
+    constexpr int wave_rows = rows / row_waves / 16;
+    __shared__ __align__(16) bf16_t ws[features][pitch], xs[rows][pitch];
+    __shared__ int ids[rows];
+    __shared__ uint4 table[nv ? 128 : 1];
+    if (static_cast<int>(blockIdx.y) >= tiles[0]) return;
+    const int tile = tiles[blockIdx.y + 1], expert = tile / batch, start = tile % batch;
+    const int count = min(rows, counts[expert] - start);
+    const int tid = threadIdx.x, lane = tid & 15, half = (tid >> 4) & 1, wave = tid / 32;
+    const int row_wave = wave / col_waves, col_wave = (wave % col_waves) * 32;
+    const int first = blockIdx.x * features;
+    if (tid < count) ids[tid] = routes[tile + tid];
+    const int xrow = tid / (panel / 8), xk = (tid % (panel / 8)) * 8;
+    const int wrow = tid / (panel / 16), wk = (tid % (panel / 16)) * 16;
+    constexpr int group = nv ? 16 : 32, packing = nv ? 2 : 1;
+    const float outer = nv ? w.amax[expert] / *w.denominator : 1.f;
+    if constexpr (nv) {
+        const float scale = fast_e4m3(tid);
+        uint4 packed{};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned low = encode((fp4(j) * scale) * outer).data;
+            const unsigned high = encode((fp4(j + 4) * scale) * outer).data;
+            packed.x |= (low & 255u) << (8 * j);
+            packed.y |= (high & 255u) << (8 * j);
+            packed.z |= (low >> 8) << (8 * j);
+            packed.w |= (high >> 8) << (8 * j);
+        }
+        table[tid] = packed;
+    }
+    __syncthreads();
+    Acc a0[wave_rows]{}, a1[wave_rows]{};
+    for (int start_k = 0; start_k < w.cols; start_k += panel) {
+        #pragma unroll
+        for (int r = 0; r < rows; r += threads / (panel / 8)) {
+            const int row = r + xrow;
+            uint4 v{};
+            if (row < count) {
+                const int slot = ids[row];
+                const auto off = static_cast<std::size_t>(gate ? slot / top_k : slot) * w.cols;
+                v = *reinterpret_cast<const uint4*>(x + off + start_k + xk);
+            }
+            *reinterpret_cast<uint4*>(&xs[row][xk]) = v;
+        }
+        #pragma unroll
+        for (int f = 0; f < features; f += threads / (panel / 16)) {
+            const int r = f + wrow, k = start_k + wk;
+            const auto ix = static_cast<std::size_t>(expert) * w.rows + first + r;
+            const auto* codes = w.codes + ix * (w.cols / packing);
+            const auto* scales = w.scales + ix * (w.cols / group);
+            const unsigned code = scales[k / group];
+            uint4 low, high;
+            if constexpr (nv) {
+                const auto v = *reinterpret_cast<const uint2*>(codes + k / 2);
+                const auto decoded = table[code & 127u];
+                low = expand_nvfp4(v.x, decoded, code);
+                high = expand_nvfp4(v.y, decoded, code);
+            } else {
+                const auto v = *reinterpret_cast<const uint4*>(codes + k);
+                const float scale = fast_e8m0(code);
+                low = expand_mxfp8(v.x, v.y, scale);
+                high = expand_mxfp8(v.z, v.w, scale);
+            }
+            *reinterpret_cast<uint4*>(&ws[r][wk]) = low;
+            *reinterpret_cast<uint4*>(&ws[r][wk + 8]) = high;
+        }
+        __syncthreads();
+        if (row_wave * 16 < count) {
+            #pragma unroll
+            for (int j = 0; j < panel; j += 16) {
+                const int kk = j + half * 4;
+                const auto w0 = fragment(ws[col_wave + lane], kk), w1 = fragment(ws[col_wave + lane + 16], kk);
+                #pragma unroll
+                for (int r = 0; r < wave_rows; ++r) {
+                    const int block = (r * row_waves + row_wave) * 16;
+                    if (block >= count) continue;
+                    const auto b = fragment(xs[block + lane], kk);
+                    a0[r] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(w0, b, a0[r]);
+                    a1[r] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(w1, b, a1[r]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < wave_rows; ++r) {
+        const int row = (r * row_waves + row_wave) * 16 + lane;
+        if (row >= count) continue;
+        const int id = ids[row], col = first + col_wave + half * 8;
+        if constexpr (gate) {
+            const float gain = gains[id];
+            auto* dst = out + static_cast<std::size_t>(id) * (w.rows / 2) + col / 2;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float g0 = bf(a0[r][2 * j]), u0 = bf(a0[r][2 * j + 1]);
+                const float g1 = bf(a1[r][2 * j]), u1 = bf(a1[r][2 * j + 1]);
+                dst[j] = encode(soft(g0, gate_cap) * sigmoid(g0) * soft(u0, up_cap) * gain);
+                dst[8 + j] = encode(soft(g1, gate_cap) * sigmoid(g1) * soft(u1, up_cap) * gain);
+            }
+        } else {
+            auto* dst = out + static_cast<std::size_t>(id) * w.rows + col;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dst[j] = encode(a0[r][j]);
+                dst[16 + j] = encode(a1[r][j]);
+            }
+        }
+    }
+#endif
+}
+
+__global__ void inkling2_flash_prefill(Attention a, bf16_t* out, int batch) {
+#if defined(__gfx1201__)
+    constexpr int heads = 3, qtile = 16, ktile = 32, dim = 128, lags = 48;
+    __shared__ __align__(16) bf16_t keys[ktile][dim + 8], values[dim][ktile + 8];
+    __shared__ __align__(16) bf16_t biases[heads][qtile][lags], weights[3][heads][qtile][ktile];
+    const int i = threadIdx.x, lane = i & 15, half = (i >> 4) & 1, head = i / 32;
+    const int kv = blockIdx.y, first = blockIdx.x * qtile;
+    const int row = first + lane, pos = a.position + row, end = a.position + min(first + qtile, batch);
+    const int query = row * a.q_heads + kv * heads + head;
+    const int oldest = a.window ? max(0, a.position + first + 1 - a.window) : 0;
+    const int begin = a.window ? max(0, pos + 1 - a.window) : 0;
+    Frag r{}, ar{};
+    float maximum = 0.f, denom = 1.f;
+    if (row < batch) {
+        maximum = a.sink[query];
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int d = half * 4 + (e & 3) + (e / 4) * 8;
+            r[e] = static_cast<short>(__float_as_uint(a.r[query * 16 + d]) >> 16);
+            ar[e] = r[e] & 0x7fff;
+        }
+    }
+    Acc result[dim / 16]{};
+    for (int base = oldest / ktile * ktile; base < end; base += ktile) {
+        const int lag0 = a.position + first - base - (ktile - 1);
+        const bool has_bias = lag0 < a.extent;
+        #pragma unroll
+        for (int step = 0; step < ktile * (dim / 8); step += 32 * heads) {
+            const int j = step + i;
+            if (j >= ktile * (dim / 8)) continue;
+            const int tok = j / (dim / 8), d = (j % (dim / 8)) * 8;
+            uint4 k{}, v{};
+            if (base + tok >= oldest && base + tok < end) {
+                k = *reinterpret_cast<const uint4*>(kv_at(a, a.keys, a.chunk_keys, base + tok, kv) + d);
+                v = *reinterpret_cast<const uint4*>(kv_at(a, a.values, a.chunk_values, base + tok, kv) + d);
+            }
+            *reinterpret_cast<uint4*>(&keys[tok][d]) = k;
+            const auto pieces = __builtin_bit_cast(Frag, v);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) values[d + e][tok] = {static_cast<std::uint16_t>(pieces[e])};
+        }
+        if (has_bias) {
+            #pragma unroll
+            for (int l = 0; l < lags; l += 16) {
+                const int lag = lag0 + l + lane;
+                Frag rel{}, absrel{};
+                if (lag >= 0 && lag < a.extent) {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int d = half * 4 + (e & 3) + (e / 4) * 8;
+                        rel[e] = a.relative[d * a.extent + lag].data;
+                        absrel[e] = rel[e] & 0x7fff;
+                    }
+                }
+                const auto v = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(rel, r, Acc{});
+                const auto mag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(absrel, ar, Acc{});
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int index = lag0 + l + half * 8 + e;
+                    const float err = mag[e] * 0x1p-18f;
+                    float b = v[e];
+                    if (row < batch && index >= 0 && index < a.extent &&
+                        encode(b - err).data != encode(b + err).data) {
+                        b = 0;
+                        #pragma unroll
+                        for (int d = 0; d < 16; ++d) b += a.r[query * 16 + d] * value(a.relative[d * a.extent + index]);
+                    }
+                    biases[head][lane][l + half * 8 + e] = encode(b);
+                }
+            }
+        }
+        __syncthreads();
+        Acc scores[ktile / 16]{};
+        #pragma unroll
+        for (int d = 0; d < dim / 16; ++d) {
+            const int k = d * 16 + half * 4;
+            Frag q{};
+            if (row < batch) {
+                const auto* ptr = reinterpret_cast<const uint4*>(a.q + query * dim + k);
+                const auto lo = ptr[0], hi = ptr[2];
+                q = {static_cast<short>(lo.x >> 16), static_cast<short>(lo.y >> 16),
+                     static_cast<short>(lo.z >> 16), static_cast<short>(lo.w >> 16),
+                     static_cast<short>(hi.x >> 16), static_cast<short>(hi.y >> 16),
+                     static_cast<short>(hi.z >> 16), static_cast<short>(hi.w >> 16)};
+            }
+            #pragma unroll
+            for (int j = 0; j < ktile / 16; ++j) {
+                scores[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                    fragment(keys[j * 16 + lane], k), q, scores[j]);
+            }
+        }
+        float peak = -INFINITY;
+        #pragma unroll
+        for (int j = 0; j < ktile / 16; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int t = j * 16 + half * 8 + e;
+                const float bias = has_bias ? value(biases[head][lane][lane + ktile - 1 - t]) : 0.f;
+                const bool visible = row < batch && base + t >= begin && base + t <= pos;
+                const float score = visible ? scores[j][e] * 0.08838834764831845f + bias : -INFINITY;
+                scores[j][e] = score;
+                peak = fmaxf(peak, score);
+            }
+        }
+        peak = fmaxf(peak, __shfl_xor(peak, 16, 32));
+        if (peak == -INFINITY) peak = maximum;
+        const float next = fmaxf(peak, maximum);
+        const float previous = expf(maximum - next);
+        const float gain = expf(peak - next);
+        float total = 0.f;
+        #pragma unroll
+        for (int j = 0; j < ktile / 16; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int t = j * 16 + half * 8 + e;
+                const float p = expf(scores[j][e] - peak);
+                const auto hi = encode(p);
+                const float rem = p - value(hi);
+                const auto lo = encode(rem);
+                weights[0][head][lane][t] = hi;
+                weights[1][head][lane][t] = lo;
+                weights[2][head][lane][t] = encode(rem - value(lo));
+                total += p;
+            }
+        }
+        denom = denom * previous + gain * (total + __shfl_xor(total, 16, 32));
+        maximum = next;
+        __syncthreads();
+        #pragma unroll
+        for (int d = 0; d < dim / 16; ++d) {
+            Acc tile{};
+            #pragma unroll
+            for (int j = 0; j < ktile; j += 16) {
+                const int k = j + half * 4;
+                const auto v = fragment(values[d * 16 + lane], k);
+                #pragma unroll
+                for (int term = 0; term < 3; ++term)
+                    tile = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                        v, fragment(weights[term][head][lane], k), tile);
+            }
+            result[d] = result[d] * previous + tile * gain;
+        }
+        __syncthreads();
+    }
+    if (row >= batch) return;
+    const float inv = 1.f / denom;
+    #pragma unroll
+    for (int d = 0; d < dim / 16; ++d) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int j = query * dim + d * 16 + half * 8 + e;
+            out[j] = encode(result[d][e] * inv * sigmoid(a.gate[j]));
+        }
+    }
+#endif
+}
+
 __global__ void inkling2_swiglu(const float* x, const float* routes, bf16_t* out, int width,
                                float gate_cap, float up_cap) {
     const int i = blockIdx.x * threads + threadIdx.x, s = blockIdx.y + blockIdx.z * gridDim.y;
@@ -646,18 +1090,27 @@ __global__ void inkling2_swiglu(const float* x, const float* routes, bf16_t* out
     out[s * width + i] = encode(soft(gate, gate_cap) * sigmoid(gate) * soft(up, up_cap) * routes[s]);
 }
 
-__global__ void inkling2_combine(const float* x, float* out, int width, int top_k) {
+template <class T>
+__global__ void inkling2_combine(const T* x, float* out, int width, int top_k) {
     const int i = blockIdx.x * threads + threadIdx.x;
     if (i >= width) return;
     x += blockIdx.y * width * top_k;
     out += blockIdx.y * width;
     float result = 0;
-    for (int s = 0; s < top_k; ++s) result += x[s * width + i];
+    for (int s = 0; s < top_k; ++s) {
+        if constexpr (sizeof(T) == sizeof(bf16_t)) result += value(x[s * width + i]);
+        else result += x[s * width + i];
+    }
     out[i] = bf(result);
 }
 
 unsigned grid(int d) { return (static_cast<unsigned>(d) + threads - 1) / threads; }
 
+}
+
+hipError_t prepare() {
+    hipFuncAttributes attrs{};
+    return hipFuncGetAttributes(&attrs, reinterpret_cast<const void*>(inkling2_embed));
 }
 
 void rms(const float* x, const bf16_t* norm, bf16_t* out, int d, float eps, hipStream_t s, int batch) {
@@ -676,12 +1129,27 @@ hipError_t blend(float* dest, const float* message, Controller w, bf16_t* pair, 
     inkling2_pair<<<dim3(2, batch), threads, 0, s>>>(dest, message, pair, d);
     const auto status = linear(pair, w.down, rank, Config::gate_rank, 2 * d, true, 0, s, batch);
     if (status != hipSuccess) return status;
-    inkling2_blend<<<batch, threads, 0, s>>>(dest, message, w, rank, out, d, eps);
+    if (batch >= 128 && d % 64 == 0) {
+        inkling2_prefill_controller<<<dim3(d / 64, (batch + 31) / 32), threads, 0, s>>>(
+            dest, message, w, rank, d, batch);
+        rms(dest, w.norm, out, d, eps, s, batch);
+    } else {
+        inkling2_blend<<<batch, threads, 0, s>>>(dest, message, w, rank, out, d, eps);
+    }
     return hipGetLastError();
 }
 
 hipError_t linear(const bf16_t* x, const bf16_t* w, float* out, int rows, int cols, bool round,
                    float softcap, hipStream_t s, int batch) {
+    if (batch >= 128 && cols % 32 == 0 && !softcap) {
+        if (rows >= 128)
+            inkling2_prefill_projection<true><<<dim3((rows + 63) / 64, (batch + 63) / 64), 128, 0, s>>>(
+                x, w, out, rows, cols, batch, round);
+        else
+            inkling2_prefill_projection<false><<<dim3((rows + 15) / 16, (batch + 15) / 16), 32, 0, s>>>(
+                x, w, out, rows, cols, batch, round);
+        return hipGetLastError();
+    }
     if (cols % 8 != 0 || (batch < 16 && rows < 128)) {
         inkling2_linear<<<dim3(rows, batch), threads, 0, s>>>(x, w, out, cols, rows, round, softcap);
         return hipGetLastError();
@@ -706,7 +1174,8 @@ void conv(const float* x, Conv w, int pos, const float* addend, const float* res
     if (batch == 1)
         inkling2_conv<<<grid(w.width), threads, 0, s>>>(x, w, pos, addend, residual, out);
     else
-        inkling2_conv_batch<<<(w.width + 31) / 32, threads, 0, s>>>(x, w, pos, addend, residual, out, batch);
+        inkling2_conv_batch<<<dim3((w.width + 31) / 32, (batch + 31) / 32), threads, 0, s>>>(
+            x, w, pos, addend, residual, out, batch);
 }
 
 void clip(float* x, const bf16_t* scale, int heads, int d, float threshold,
@@ -727,6 +1196,10 @@ void commit_cache(const bf16_t* keys, const bf16_t* values, bf16_t* key_ring, bf
 }
 
 void attend(Attention a, bf16_t* out, float* partial, hipStream_t s, int batch) {
+    if (batch >= 32 && a.dim == 128 && a.d_rel == 16 && a.q_heads == 3 * a.kv_heads) {
+        inkling2_flash_prefill<<<dim3((batch + 15) / 16, a.kv_heads), 96, 0, s>>>(a, out, batch);
+        return;
+    }
     if (batch >= attention_batch) {
         inkling2_attention<true><<<dim3(a.q_heads, batch), threads, 0, s>>>(a, nullptr, out);
         return;
@@ -754,19 +1227,55 @@ void packed_linear(const bf16_t* x, Packed w, const int* ids, float* out, int to
 }
 
 void group_experts(const int* ids, int* routes, int* counts, int* tiles, int experts,
-                   int batch, int top_k, hipStream_t s) {
-    inkling2_group_experts<<<1, threads, 0, s>>>(ids, routes, counts, tiles, experts, batch, top_k);
+                   int batch, int top_k, int tile_rows, hipStream_t s) {
+    const int rows = (batch + threads / 32 - 1) / (threads / 32);
+    inkling2_group_experts<<<experts, threads, rows * (threads / 32) * sizeof(int), s>>>(
+        ids, routes, counts, batch, top_k);
+    inkling2_group_expert_tiles<<<1, 1, 0, s>>>(counts, tiles, experts, batch, tile_rows);
 }
 
 void grouped_linear(const bf16_t* x, Packed w, const int* routes, const int* counts,
-                    const int* tiles, float* out, int experts, int batch, int top_k,
-                    bool broadcast, hipStream_t s) {
-    const int total = batch * top_k, upper = experts + total / expert_tile;
-    const dim3 blocks((w.rows + 31) / 32, total < upper ? total : upper);
+                     const int* tiles, float* out, int experts, int batch, int top_k, int tile_rows,
+                     bool broadcast, hipStream_t s) {
+    const int total = batch * top_k, upper = experts + total / tile_rows;
+    const dim3 blocks((w.rows + 31) / 32, total < upper ? total : upper, tile_rows / 32);
     if (w.amax)
         inkling2_grouped_linear<true><<<blocks, 32, 0, s>>>(x, w, routes, counts, tiles, out, batch, top_k, broadcast);
     else
         inkling2_grouped_linear<false><<<blocks, 32, 0, s>>>(x, w, routes, counts, tiles, out, batch, top_k, broadcast);
+}
+
+void grouped_moe(const bf16_t* x, Packed gate_up, Packed down, const int* routes, const int* counts,
+                 const int* tiles, const float* gains, bf16_t* active, bf16_t* slots, float* out,
+                 int experts, int batch, int top_k, int tile_rows, float gate_cap, float up_cap,
+                 hipStream_t s) {
+    const int total = batch * top_k, upper = experts + total / tile_rows;
+    auto launch = [&]<bool gate, int rows>(const bf16_t* input, Packed w, bf16_t* output) {
+        auto run = [&]<int features>() {
+            const dim3 blocks(w.rows / features, total < upper ? total : upper);
+            if (w.amax)
+                inkling2_grouped_wmma<true, gate, rows, features><<<blocks, threads, 0, s>>>(
+                    input, w, routes, counts, tiles, gains, output, batch, top_k, gate_cap, up_cap);
+            else
+                inkling2_grouped_wmma<false, gate, rows, features><<<blocks, threads, 0, s>>>(
+                    input, w, routes, counts, tiles, gains, output, batch, top_k, gate_cap, up_cap);
+        };
+        if constexpr (rows == 64) {
+            if (w.rows % 128 == 0) {
+                run.template operator()<128>();
+                return;
+            }
+        }
+        run.template operator()<64>();
+    };
+    if (tile_rows == 128) {
+        launch.template operator()<true, 128>(x, gate_up, active);
+        launch.template operator()<false, 128>(active, down, slots);
+    } else {
+        launch.template operator()<true, 64>(x, gate_up, active);
+        launch.template operator()<false, 64>(active, down, slots);
+    }
+    inkling2_combine<<<dim3(grid(down.rows), batch), threads, 0, s>>>(slots, out, down.rows, top_k);
 }
 
 void unpack_row(Packed w, int expert, int row, bf16_t* out, hipStream_t s) {
