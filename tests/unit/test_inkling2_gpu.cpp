@@ -306,8 +306,9 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
                 min_cos, max_kl, worst);
 }
 
-void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool exl_fixture = false) {
+void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool expect_exl, bool exl_fixture) {
     const auto host = require(HostCheckpoint::open(dir));
+    check(host.config().exl3 == expect_exl, "unexpected checkpoint encoding");
     const auto vocab = host.config().unpadded_vocab;
     const auto loaded = require(models::LoadedModel::load(dir, arena, nullptr));
     const auto input = exl_fixture ? std::array<std::uint32_t, 3>{1, 8, 5}
@@ -327,7 +328,6 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool exl_fixt
         check(!std::equal(first.begin(), first.begin() + vocab, first.begin() + vocab), "stale EXL3 logits");
         return;
     }
-    check(!exl_fixture, "expected EXL3 checkpoint");
     Oracle oracle(host);
     for (std::size_t t = 0; t < input.size(); ++t) {
         const auto expected = oracle.token(input[t]);
@@ -365,7 +365,7 @@ int main(int argc, char** argv) {
         std::printf("device: %s (%s)\n", props.name, props.gcnArchName);
         const std::size_t mib = 1024 * 1024;
         auto arena = require(shelf::gpu::GpuArena::create(0, (real ? 19456 : exl ? 128 : 64) * mib));
-        if (real || exl) real_end_to_end(dir, arena, exl);
+        if (real || exl) real_end_to_end(dir, arena, exl || std::string_view(argv[2]) == "SHELF_INKLING2_EXL3_DIR", exl);
         else {
             const auto host = require(HostCheckpoint::open(dir));
             kernels(host, arena);
