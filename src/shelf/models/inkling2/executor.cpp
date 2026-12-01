@@ -283,7 +283,7 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     if (const char* splits = std::getenv("SHELF_INKLING2_EXL3_SPLITS")) {
         int a, b, c2, d2;
         if (std::sscanf(splits, "%d,%d,%d,%d", &a, &b, &c2, &d2) != 4 || std::min({a, b, c2, d2}) < 1 ||
-            std::max({a, b, c2, d2}) > 4 || d2 > 9)
+            std::max({a, b, c2, d2}) > 4)
             return invalid("inkling2: invalid SHELF_INKLING2_EXL3_SPLITS");
         out.exl_splits_ = {a, b, c2, d2};
     }

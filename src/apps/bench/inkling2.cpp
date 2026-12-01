@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 
 namespace shelf::bench {
 namespace {
@@ -189,6 +190,8 @@ Status speculate(const models::LoadedModel& model, Executor& exec, gpu::GpuArena
     bf16_t* previous = nullptr;
     auto status = hip_status(hipMalloc(&previous, taps * width * sizeof(bf16_t)), "inkling2: DSpark previous taps");
     if (!status.ok()) return status;
+    // frees on every early return below
+    const std::unique_ptr<bf16_t, void (*)(bf16_t*)> previous_guard(previous, [](bf16_t* p) { static_cast<void>(hipFree(p)); });
     std::vector<std::uint32_t> generated;
     std::size_t cycles = 0, histogram[rows] = {};
     exec.reset();
@@ -232,7 +235,6 @@ Status speculate(const models::LoadedModel& model, Executor& exec, gpu::GpuArena
         ++histogram[accepted];
     }
     const double seconds = std::chrono::duration<double>(Clock::now() - begin).count();
-    static_cast<void>(hipFree(previous));
     std::size_t matched = 0;
     const std::size_t compared = std::min(reference.size(), generated.size());
     while (matched < compared && reference[matched] == generated[matched]) ++matched;

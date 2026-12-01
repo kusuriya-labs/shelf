@@ -101,7 +101,9 @@ __device__ void rotate_out(const Task& t, int block, int lane, float (&v)[4]) {
     const std::uint64_t expert = t.expert ? static_cast<std::uint64_t>(*t.expert) : 0;
     const int col = block * 128 + lane * 4;
     v[0] = v[1] = v[2] = v[3] = 0.f;
-    for (int z = 0; z < t.splits; ++z) {
+    // splits with first >= groups never run in inkling2_exl_gemm, so their partial rows are unwritten
+    const int per_split = (static_cast<int>(t.k) / 128 + t.splits - 1) / t.splits;
+    for (int z = 0; z < t.splits && z * per_split < static_cast<int>(t.k) / 128; ++z) {
         const float4 y = *reinterpret_cast<const float4*>(t.partial + static_cast<std::size_t>(z) * t.n + col);
         v[0] += y.x;
         v[1] += y.y;
