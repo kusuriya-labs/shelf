@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 
 KERNELS = {
+    "src/shelf/kernels/fused/hunyuan_dense/decode.hip": "hymt_",
     "src/shelf/models/hy4_flash/persistent.hip": "hy4_persistent_",
     "src/shelf/kernels/fused/moe/router.hip": "moe_decode_plan_kernel",
     "src/shelf/kernels/optimized/linear/fp8.hip": "gemm_fp8_",
@@ -29,6 +30,7 @@ KERNELS = {
 }
 
 LIMITS = {
+    "hymt_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "hy4_persistent_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "moe_decode_plan_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
