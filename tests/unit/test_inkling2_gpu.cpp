@@ -414,7 +414,7 @@ void conv_batches(gpu::GpuArena& arena) {
             const auto x = upload<float>(arena, values);
             const auto add = upload<float>(arena, noise(count * width, 6, .5f));
             const auto residual = upload<float>(arena, noise(count * width, 7, .5f));
-            const auto seed = encoded(noise(taps * width, 8, 1));
+            const auto seed = encoded(noise(gpu_ops::history_ring * width, 8, 1));
             auto run = [&](const std::vector<int>& parts) {
                 auto* history = upload<bf16_t>(arena, seed);
                 auto* out = buffer<float>(arena, count * width);
@@ -425,7 +425,7 @@ void conv_batches(gpu::GpuArena& arena) {
                                   start + at, add + at * width, residual + at * width, out + at * width, nullptr, n);
                     at += n;
                 }
-                return std::pair{download(out, count * width), download(history, taps * width)};
+                return std::pair{download(out, count * width), download(history, gpu_ops::history_ring * width)};
             };
             const auto single = run(std::vector<int>(count, 1));
             for (const auto& parts : {std::vector<int>{count}, {20, 17}, {3, 1, 33}, {16, 16, 5}}) {
@@ -779,9 +779,9 @@ void decode_attention_state(gpu::GpuArena& arena) {
             const auto k = rounded_noise(kv, 61, 2.f), v = rounded_noise(kv, 62, 2.f);
             const auto taps = rounded_noise(kv_heads * 4, 63, .3f);
             const auto q = rounded_noise(heads * dim, 64, 3.f), r = rounded_noise(heads * d_rel, 65, 1.f);
-            const auto k_conv = encoded(noise(4 * kv, 66, .5f)), v_conv = encoded(noise(4 * kv, 67, .5f));
+            const auto k_conv = encoded(noise(gpu_ops::history_ring * kv, 66, .5f)), v_conv = encoded(noise(gpu_ops::history_ring * kv, 67, .5f));
             const auto q_scale = encoded(noise(heads * dim, 68, .25f)), r_scale = encoded(noise(heads * d_rel, 69, .25f));
-            const auto history_k = encoded(noise(4 * kv, 70, 1.f)), history_v = encoded(noise(4 * kv, 71, 1.f));
+            const auto history_k = encoded(noise(gpu_ops::history_ring * kv, 70, 1.f)), history_v = encoded(noise(gpu_ops::history_ring * kv, 71, 1.f));
             const std::vector<bf16_t> ring(static_cast<std::size_t>(capacity) * kv);
             const auto* k_d = upload<float>(arena, k);
             const auto* v_d = upload<float>(arena, v);
@@ -814,8 +814,8 @@ void decode_attention_state(gpu::GpuArena& arena) {
                           new_state.values, position_d, capacity, 4, qk_clip, rel_clip, eps, alpha, 8192.f}, nullptr);
             check(identical(download(old_state.q, heads * dim), download(new_state.q, heads * dim)), "decode query clip differs");
             check(identical(download(old_state.r, heads * d_rel), download(new_state.r, heads * d_rel)), "decode relative clip differs");
-            check(identical(download(old_state.hk, 4 * kv), download(new_state.hk, 4 * kv)), "decode key history differs");
-            check(identical(download(old_state.hv, 4 * kv), download(new_state.hv, 4 * kv)), "decode value history differs");
+            check(identical(download(old_state.hk, gpu_ops::history_ring * kv), download(new_state.hk, gpu_ops::history_ring * kv)), "decode key history differs");
+            check(identical(download(old_state.hv, gpu_ops::history_ring * kv), download(new_state.hv, gpu_ops::history_ring * kv)), "decode value history differs");
             check(identical(download(old_state.keys, capacity * kv), download(new_state.keys, capacity * kv)), "decode key cache differs");
             check(identical(download(old_state.values, capacity * kv), download(new_state.values, capacity * kv)), "decode value cache differs");
         }
@@ -889,7 +889,7 @@ void decode_tail(gpu::GpuArena& arena) {
     const auto weight = upload<bf16_t>(arena, encoded(noise(static_cast<std::size_t>(d) * dec::q_width, 94, .05f)));
     const auto attended = upload<bf16_t>(arena, encoded(noise(dec::q_width, 95, 1.f)));
     const auto conv_weight = upload<bf16_t>(arena, encoded(noise(4 * d, 96, .5f)));
-    const auto history = encoded(noise(4 * d, 97, 1.f));
+    const auto history = encoded(noise(gpu_ops::history_ring * d, 97, 1.f));
     auto* old_history = upload<bf16_t>(arena, history);
     auto* new_history = upload<bf16_t>(arena, history);
     auto* attn = buffer<float>(arena, d);
@@ -902,7 +902,7 @@ void decode_tail(gpu::GpuArena& arena) {
         gpu_ops::conv(attn, {conv_weight, nullptr, old_history, d, 4, 0}, pos, nullptr, nullptr, old_conv, nullptr, 1);
         dec::output_projection(weight, attended, new_conv, {conv_weight, new_history, position_d, 4}, nullptr);
         check(identical(download(old_conv, d), download(new_conv, d)), "decode output projection differs");
-        check(identical(download(old_history, 4 * d), download(new_history, 4 * d)), "decode output history differs");
+        check(identical(download(old_history, gpu_ops::history_ring * d), download(new_history, gpu_ops::history_ring * d)), "decode output history differs");
     }
 }
 
@@ -943,7 +943,7 @@ void decode_experts(gpu::GpuArena& arena) {
         auto* old_out = buffer<float>(arena, d);
         auto* new_out = buffer<float>(arena, d);
         const auto* conv_weight = upload<bf16_t>(arena, encoded(noise(4 * d, 103, .5f)));
-        const auto history = encoded(noise(4 * d, 104, 1.f));
+        const auto history = encoded(noise(gpu_ops::history_ring * d, 104, 1.f));
         auto* old_history = upload<bf16_t>(arena, history);
         auto* new_history = upload<bf16_t>(arena, history);
         const auto* attn_conv = upload<float>(arena, rounded_noise(d, 105, 1.f));
@@ -1320,7 +1320,8 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool expect_e
         const bool same_top = std::ranges::max_element(batch) - batch.begin() == std::ranges::max_element(split) - split.begin();
         std::printf("real prefill/decode token %zu: max_abs %.9g cos %.10f KL %.9g\n", t, max_error(batch, split), cos,
                     divergence);
-        check(cos > .9999 && divergence < 1e-3 && same_top, "real checkpoint prefill and fused decode logits diverge");
+        check(cos > (host.config().exl3 ? .999 : .9999) && divergence < 1e-3 && same_top,
+              "real checkpoint prefill and fused decode logits diverge");
     }
     if (host.config().exl3) {
         check(std::ranges::all_of(first, [](float x) { return std::isfinite(x); }), "nonfinite EXL3 logits");

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -278,6 +279,13 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     if (const char* trace = std::getenv("SHELF_INKLING2_FEATURES")) {
         out.host_trace_ = std::string_view(trace) == "1";
         out.trace_ = out.host_trace_ || std::string_view(trace) == "device";
+    }
+    if (const char* splits = std::getenv("SHELF_INKLING2_EXL3_SPLITS")) {
+        int a, b, c2, d2;
+        if (std::sscanf(splits, "%d,%d,%d,%d", &a, &b, &c2, &d2) != 4 || std::min({a, b, c2, d2}) < 1 ||
+            std::max({a, b, c2, d2}) > 4 || d2 > 9)
+            return invalid("inkling2: invalid SHELF_INKLING2_EXL3_SPLITS");
+        out.exl_splits_ = {a, b, c2, d2};
     }
     out.batch_ = std::min<std::size_t>(max_tokens, chunk_size);
     out.plan_ = visits(c);
@@ -732,9 +740,9 @@ Status Executor::record(hipStream_t s) {
         dec::project(tasks, s);
         if (c.exl3) {
             exl3_decode::Tasks qkv;
-            qkv.add(exl_task(xq, l.projections[0], w.q, w.exl_partial, 3));
-            qkv.add(exl_task(xk, l.projections[1], w.k, w.exl_partial + 3 * dec::q_width, 3));
-            qkv.add(exl_task(xv, l.projections[2], w.v, w.exl_partial + 3 * (dec::q_width + dec::kv_width), 3));
+            qkv.add(exl_task(xq, l.projections[0], w.q, w.exl_partial, exl_splits_[0]));
+            qkv.add(exl_task(xk, l.projections[1], w.k, w.exl_partial + 4 * dec::q_width, exl_splits_[0]));
+            qkv.add(exl_task(xv, l.projections[2], w.v, w.exl_partial + 4 * (dec::q_width + dec::kv_width), exl_splits_[0]));
             auto status = hip_status(exl3_decode::gemm(qkv, false, s), "inkling2 EXL3 qkv gemm");
             if (!status.ok()) return status;
             status = hip_status(exl3_decode::project(qkv, s), "inkling2 EXL3 qkv output");
@@ -751,7 +759,7 @@ Status Executor::record(hipStream_t s) {
         float* const attn_conv = v.starts_block ? row(++block) : w.conv_out;
         if (c.exl3) {
             exl3_decode::Tasks o;
-            o.add(exl_task(w.attended, l.projections[3], attn_conv, w.exl_partial, 4));
+            o.add(exl_task(w.attended, l.projections[3], attn_conv, w.exl_partial, exl_splits_[1]));
             auto status = hip_status(exl3_decode::gemm(o, false, s), "inkling2 EXL3 o gemm");
             if (!status.ok()) return status;
             status = hip_status(exl3_decode::project_conv(o, {l.attn_conv, state.attn_conv, position,
@@ -768,9 +776,9 @@ Status Executor::record(hipStream_t s) {
         if (c.exl3) {
             exl3_decode::Tasks gate_up, down;
             for (int slot = 0; slot < dec::top_k; ++slot) {
-                gate_up.add(exl_expert(w.mlp, l.exl_experts[0], w.experts + slot, w.exl_partial + slot * 2 * dec::hidden, 2));
+                gate_up.add(exl_expert(w.mlp, l.exl_experts[0], w.experts + slot, w.exl_partial + slot * 4 * dec::hidden, exl_splits_[2]));
                 down.add(exl_expert(w.active + slot * dec::intermediate, l.exl_experts[1], w.experts + slot,
-                                    w.exl_partial + slot * 3 * dec::hidden, 3));
+                                    w.exl_partial + slot * 4 * dec::hidden, exl_splits_[3]));
             }
             auto status = hip_status(exl3_decode::gemm(gate_up, true, s), "inkling2 EXL3 w13 gemm");
             if (!status.ok()) return status;
