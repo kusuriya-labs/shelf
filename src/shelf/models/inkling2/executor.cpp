@@ -275,7 +275,10 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
         else if (value == "rotated") out.exl_experts_mode_ = 2;
         else return invalid("inkling2: invalid SHELF_INKLING2_EXL3_EXPERTS");
     }
-    if (const char* trace = std::getenv("SHELF_INKLING2_FEATURES")) out.trace_ = std::string_view(trace) == "1";
+    if (const char* trace = std::getenv("SHELF_INKLING2_FEATURES")) {
+        out.host_trace_ = std::string_view(trace) == "1";
+        out.trace_ = out.host_trace_ || std::string_view(trace) == "device";
+    }
     out.batch_ = std::min<std::size_t>(max_tokens, chunk_size);
     out.plan_ = visits(c);
     auto layout = [&](std::byte* memory) {
@@ -832,7 +835,7 @@ Result<std::vector<float>> Executor::forward(std::span<const std::uint32_t> toke
         auto* logits = all ? result.data() + i * c.unpadded_vocab
                           : i + chunk.size() == tokens.size() ? result.data() : nullptr;
         auto status = step(chunk, position_ + i, output, logits);
-        if (status.ok() && trace_) {
+        if (status.ok() && host_trace_) {
             const auto at = features_.size();
             features_.resize(at + chunk.size() * 4 * c.hidden);
             status = hip_status(hipMemcpyAsync(features_.data() + at, work_.feat, chunk.size() * 4 * c.hidden * sizeof(bf16_t),

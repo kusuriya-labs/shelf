@@ -2,6 +2,7 @@
 #include "quality_core.h"
 
 #include <shelf/io/token_ids.h>
+#include <shelf/models/inkling2/dspark.h>
 #include <shelf/models/loaded_model.h>
 
 #include <chrono>
@@ -157,6 +158,96 @@ Status time(Executor& exec, const InklingOptions& opts, std::span<const std::uin
     return Status::make_ok();
 }
 
+// Exact speculative decoding with the checkpoint's DSpark draft (SHELF_INKLING2_SPEC=1 with tg --mode greedy):
+// the draft proposes 7 tokens, one 8-row verify pass of the target accepts the leading matches, and the output
+// is the target's greedy sequence. The single-token decode loop runs first as the reference.
+Status speculate(const models::LoadedModel& model, Executor& exec, gpu::GpuArena& arena, const InklingOptions& opts,
+                 const inkling2::Config& cfg, std::span<const std::uint32_t> tokens) {
+    using inkling2::DSpark;
+    constexpr int rows = DSpark::block, taps = DSpark::taps, width = DSpark::hidden;
+    const auto prompt = tokens.first(opts.context);
+    const std::size_t count = opts.tokens, vocab = cfg.unpadded_vocab;
+    if (!exec.tracing() && !std::getenv("SHELF_INKLING2_FEATURES")) return invalid("inkling2: set SHELF_INKLING2_FEATURES=device");
+    if (prompt.size() > 2048) return invalid("inkling2: speculative prompt must fit one chunk");
+    auto stop = [&](std::uint32_t id) { return cfg.eos_token && *cfg.eos_token == id; };
+    // reference: the single-token decode path
+    std::vector<std::uint32_t> reference;
+    exec.reset();
+    auto out = exec.forward(prompt, Executor::Output::Last);
+    if (!out.ok()) return out.status();
+    const auto ar_begin = Clock::now();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto id = static_cast<std::uint32_t>(quality::argmax(out.value().data(), out.value().size()));
+        reference.push_back(id);
+        if (stop(id) || i + 1 == count) break;
+        out = exec.forward(std::span(&id, 1), Executor::Output::Last);
+        if (!out.ok()) return out.status();
+    }
+    const double ar_seconds = std::chrono::duration<double>(Clock::now() - ar_begin).count();
+    auto drafter = DSpark::load(opts.model_dir, model.inkling2_weights(), arena, opts.context + opts.warmup + opts.tokens + 32, nullptr);
+    if (!drafter.ok()) return drafter.status();
+    bf16_t* previous = nullptr;
+    auto status = hip_status(hipMalloc(&previous, taps * width * sizeof(bf16_t)), "inkling2: DSpark previous taps");
+    if (!status.ok()) return status;
+    std::vector<std::uint32_t> generated;
+    std::size_t cycles = 0, histogram[rows] = {};
+    exec.reset();
+    out = exec.forward(prompt, Executor::Output::Last);
+    if (!out.ok()) return out.status();
+    status = drafter.value().append(exec.device_features(), static_cast<int>(prompt.size()), 0);
+    if (status.ok()) status = hip_status(hipMemcpy(previous, exec.device_features() + (prompt.size() - 1) * taps * width,
+                                                   taps * width * sizeof(bf16_t), hipMemcpyDeviceToDevice), "inkling2: previous taps");
+    if (!status.ok()) return status;
+    std::uint32_t anchor = static_cast<std::uint32_t>(quality::argmax(out.value().data(), out.value().size()));
+    generated.push_back(anchor);
+    int position = static_cast<int>(prompt.size());
+    const auto begin = Clock::now();
+    while (generated.size() < count && !stop(generated.back())) {
+        std::array<std::uint32_t, DSpark::drafts> proposal{};
+        std::array<float, DSpark::drafts> confidence{};
+        status = drafter.value().propose(anchor, position, previous, proposal, confidence);
+        if (!status.ok()) return status;
+        std::array<std::uint32_t, rows> batch{};
+        batch[0] = anchor;
+        std::copy(proposal.begin(), proposal.end(), batch.begin() + 1);
+        const auto verify = exec.forward(batch, Executor::Output::All);
+        if (!verify.ok()) return verify.status();
+        std::array<std::uint32_t, rows> target{};
+        for (int r = 0; r < rows; ++r)
+            target[r] = static_cast<std::uint32_t>(quality::argmax(verify.value().data() + r * vocab, vocab));
+        int accepted = 0;
+        while (accepted < DSpark::drafts && proposal[accepted] == target[accepted]) ++accepted;
+        for (int r = 0; r <= accepted && generated.size() < count; ++r) {
+            generated.push_back(target[r]);
+            if (stop(target[r])) break;
+        }
+        status = drafter.value().append(exec.device_features(), rows, position);
+        if (status.ok()) status = hip_status(hipMemcpy(previous, exec.device_features() + static_cast<std::size_t>(accepted) * taps * width,
+                                                       taps * width * sizeof(bf16_t), hipMemcpyDeviceToDevice), "inkling2: previous taps");
+        if (!status.ok()) return status;
+        exec.rewind(position + accepted + 1);
+        position += accepted + 1;
+        anchor = target[accepted];
+        ++cycles;
+        ++histogram[accepted];
+    }
+    const double seconds = std::chrono::duration<double>(Clock::now() - begin).count();
+    static_cast<void>(hipFree(previous));
+    std::size_t matched = 0;
+    const std::size_t compared = std::min(reference.size(), generated.size());
+    while (matched < compared && reference[matched] == generated[matched]) ++matched;
+    std::printf("AR_TOKENS=%zu\nAR_SECONDS=%.9f\nAR_TOKENS_PER_SEC=%.9f\n", reference.size(), ar_seconds,
+                reference.size() / ar_seconds);
+    std::printf("SPEC_TOKENS=%zu\nSPEC_CYCLES=%zu\nSPEC_SECONDS=%.9f\nSPEC_TOKENS_PER_SEC=%.9f\nSPEC_TAU=%.9f\n",
+                generated.size(), cycles, seconds, (generated.size() - 1) / seconds,
+                cycles ? static_cast<double>(generated.size() - 1) / cycles : 0.0);
+    std::printf("SPEC_MATCHED_PREFIX=%zu\nSPEC_COMPARED=%zu\nSPEC_IDENTICAL=%d\nSPEC_ACCEPT_HISTOGRAM=", matched, compared,
+                matched == compared && reference.size() == generated.size());
+    for (int a = 0; a < rows; ++a) std::printf("%s%zu", a ? "," : "", histogram[a]);
+    std::printf("\n");
+    return Status::make_ok();
+}
+
 Status run(const InklingOptions& opts, const inkling2::Config& cfg,
            std::span<const std::uint32_t> tokens, std::size_t start, gpu::GpuArena& arena,
            std::size_t free_before) {
@@ -165,7 +256,8 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
     if (!model.ok()) return model.status();
     const double load_sec = std::chrono::duration<double>(Clock::now() - load_begin).count();
     const auto weights = arena.used();
-    const auto limit = tokens.size() - (opts.kind == InklingBench::Quality);
+    const bool spec = opts.kind == InklingBench::Decode && std::getenv("SHELF_INKLING2_SPEC");
+    const auto limit = tokens.size() - (opts.kind == InklingBench::Quality) + (spec ? 32 : 0);
     auto exec = model.value().create_inkling2_executor(arena, limit, nullptr);
     if (!exec.ok()) return exec.status();
     std::size_t free_after, total;
@@ -179,7 +271,8 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
                 load_sec, opts.context, weights, kv,
                 arena.used() - weights - kv, arena.committed(), free_before > free_after ? free_before - free_after : 0);
     const auto result = opts.kind == InklingBench::Quality ? score(exec.value(), opts, tokens, cfg.unpadded_vocab, start)
-                                                           : time(exec.value(), opts, tokens);
+                      : spec ? speculate(model.value(), exec.value(), arena, opts, cfg, tokens)
+                             : time(exec.value(), opts, tokens);
     const auto closed = exec.value().shutdown();
     return result.ok() ? closed : result;
 }

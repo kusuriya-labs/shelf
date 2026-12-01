@@ -490,6 +490,7 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/gpu_ops.hip
     src/shelf/models/inkling2/decode_ops.hip
     src/shelf/models/inkling2/exl3_decode.hip
+    src/shelf/models/inkling2/dspark.hip
     src/shelf/models/inkling2/executor.cpp
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp

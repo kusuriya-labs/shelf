@@ -16,6 +16,8 @@ public:
     const Config& config() const noexcept { return config_; }
     const weights::MatrixWeight& embedding() const noexcept { return embedding_; }
     const weights::MatrixWeight& lm_head() const noexcept { return lm_head_; }
+    const bf16_t* embed_norm() const noexcept { return embed_norm_; }
+    int device() const noexcept { return device_; }
 
 private:
     friend class Executor;
@@ -66,7 +68,9 @@ public:
                                        Output output = Output::All);
     void reset() noexcept { position_ = 0; features_.clear(); }
     // SHELF_INKLING2_FEATURES=1: per position the DSpark taps (partials after visits 4, 22, 40 and the final norm output).
-    bool tracing() const noexcept { return trace_; }
+    bool tracing() const noexcept { return host_trace_; }
+    // SHELF_INKLING2_FEATURES=device keeps the taps of the latest chunk on the device: [rows][4][hidden] BF16.
+    const bf16_t* device_features() const noexcept { return work_.feat; }
     const std::vector<std::uint16_t>& features() const noexcept { return features_; }
     std::size_t position() const noexcept { return position_; }
     // Discards the positions at and after `position` (a rejected speculative suffix). The convolution history
@@ -74,7 +78,7 @@ public:
     void rewind(std::size_t position) noexcept {
         if (position >= position_) return;
         position_ = position;
-        if (trace_) features_.resize(position * 4 * config().hidden);
+        if (host_trace_) features_.resize(position * 4 * config().hidden);
     }
     std::size_t kv_bytes() const noexcept { return kv_bytes_; }
     bool fast_experts() const noexcept { return fast_experts_; }
@@ -136,7 +140,7 @@ private:
     std::size_t exl_accum_ = 0, exl_xrot_bytes_ = 0, exl_acc_bytes_ = 0;
     bool fast_experts_ = false;
     bool decode_ = false;
-    bool failed_ = false, trace_ = false;
+    bool failed_ = false, trace_ = false, host_trace_ = false;
     std::vector<std::uint16_t> features_;
     std::unique_ptr<DecodeGraph> graph_;
 };

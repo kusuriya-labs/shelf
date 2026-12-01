@@ -149,6 +149,7 @@ public:
         gpu::GpuArena& arena,
         const shelf::qwen35::ExecutorConfig& config) const;
 
+    const shelf::inkling2::ModelWeights& inkling2_weights() const noexcept { return *inkling2_; }
     Result<shelf::inkling2::Executor> create_inkling2_executor(
         gpu::GpuArena& arena, std::size_t max_tokens, hipStream_t stream) const;
 
