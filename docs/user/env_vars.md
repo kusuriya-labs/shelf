@@ -52,6 +52,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_EXL3_INT8_ROTATE_F4` | 未設定 | runtime | EXL3-INT8 出力回転の f4 / 列分割経路の上書き制御（設定時は汎用 projection group 統合も無効化される） |
 | `SHELF_EXL3_GROUPED_FUSE` | `2` | runtime | grouped EXL3（MoE）の融合 group 数（1 または 2） |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を上書きする（出力幅を割り切れない値はエラー） |
+| `SHELF_QWEN35MOE_FAST_DECODE` | `1` | runtime | 対応形状の Qwen3.5/3.6 MoE EXL3-INT8 で、単一リクエストの AR decode 融合を有効にする。`0` で既存経路に戻す。Persistent-M1 の切り替えとは独立 |
 
 ## 4. HIP Graph・GDN・Octave KV・PLaMo 3 制御
 

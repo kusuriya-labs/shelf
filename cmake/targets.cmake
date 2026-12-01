@@ -184,13 +184,15 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/moe/router.hip
     src/shelf/kernels/fused/ple_conv.hip
     src/shelf/kernels/fused/qsa_key_cache.hip
+    src/shelf/kernels/fused/moe/hybrid_decode.hip
     src/shelf/kernels/fused/silu_scale.hip
     src/shelf/kernels/fused/tp_combine.hip
 )
 
 add_library(shelf_kernels_fused STATIC ${SHELF_FUSED_KERNEL_SOURCES})
 target_compile_features(shelf_kernels_fused PRIVATE cxx_std_20)
-target_include_directories(shelf_kernels_fused PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_kernels_fused PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(shelf_kernels_fused PUBLIC shelf_core shelf_gpu)
 target_compile_options(shelf_kernels_fused PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_kernels_fused)
@@ -361,6 +363,7 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/paged_attention_dispatch.hip
     src/shelf/inference/execution/physical_launch.hip
     src/shelf/inference/execution/program_executor.hip
+    src/shelf/inference/execution/moe_hybrid_decode.hip
     src/shelf/inference/execution/weight_slot_validation.cpp
     src/shelf/inference/execution/rope_dispatch.hip
     src/shelf/inference/execution/sampling_dispatch.hip

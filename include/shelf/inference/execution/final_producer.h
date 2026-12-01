@@ -13,6 +13,7 @@ struct FinalProducer {
     uint32_t input_stride;
     uint32_t gathered_stride;
     float eps;
+    uint32_t features;
 };
 hipError_t launch_final_gather_norm_rotate(const FinalProducer&, const uint16_t*, int8_t*, float*,
                                           uint32_t, uint32_t, uint32_t, hipStream_t);
