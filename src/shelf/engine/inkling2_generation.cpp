@@ -32,6 +32,8 @@ Result<std::vector<std::uint32_t>> generate(const std::string& dir, std::span<co
             if (!logits.ok()) return logits.status();
         }
     }
+    const auto closed = e.shutdown();
+    if (!closed.ok()) return closed;
     return generated;
 }
 

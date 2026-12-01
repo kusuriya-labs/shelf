@@ -30,6 +30,24 @@ Status execution_status(hipStream_t stream) {
 
 }
 
+DecodeGraph::~DecodeGraph() { shutdown(); }
+
+Status DecodeGraph::shutdown() {
+    if (!exec && !capture) return Status::make_ok();
+    auto scope = gpu::ScopedDevice::create(device);
+    if (!scope.ok()) return scope.status();
+    auto status = Status::make_ok();
+    auto merge = [&](hipError_t error, const char* operation) {
+        auto next = hip_status(error, operation);
+        if (!next.ok()) status = status.ok() ? next : status.with_context(next.message());
+    };
+    if (exec) merge(hipGraphExecDestroy(exec), "inkling2 destroy decode graph");
+    if (capture) merge(hipStreamDestroy(capture), "inkling2 destroy capture stream");
+    exec = nullptr;
+    capture = nullptr;
+    return status;
+}
+
 Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& arena,
                                         hipStream_t stream) {
     auto ckpt = HostCheckpoint::open(dir);
@@ -160,6 +178,7 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     auto device = gpu::ScopedDevice::create(arena.device());
     if (!device.ok()) return device.status();
     Executor out;
+    const int weights_device = weights->device_;
     out.weights_ = std::move(weights);
     out.stream_ = stream;
     out.limit_ = max_tokens;
@@ -167,6 +186,14 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     if (!path || std::string_view(path) == "fast") out.fast_experts_ = true;
     else if (std::string_view(path) != "reference") return invalid("inkling2: invalid SHELF_INKLING2_EXPERTS");
     const auto& c = out.weights_->config_;
+    out.decode_ = out.fast_experts_ && decode_ops::supports(c);
+    const char* graph = std::getenv("SHELF_INKLING2_GRAPH");
+    if (graph && std::string_view(graph) != "0" && std::string_view(graph) != "1")
+        return invalid("inkling2: invalid SHELF_INKLING2_GRAPH");
+    if (out.decode_ && (!graph || std::string_view(graph) == "1")) {
+        out.graph_ = std::make_unique<DecodeGraph>();
+        out.graph_->device = weights_device;
+    }
     out.batch_ = std::min<std::size_t>(max_tokens, chunk_size);
     out.plan_ = visits(c);
     auto layout = [&](std::byte* memory) {
@@ -185,6 +212,10 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
         const auto r = heads * c.d_rel;
         auto& w = out.work_;
         take(w.tokens, b);
+        take(w.control, 2); take(w.counter, 1);
+        take(w.decode_mixed, decode_ops::max_streams * d); take(w.decode_message, decode_ops::max_streams * d);
+        take(w.decode_rank, decode_ops::max_streams * decode_ops::gate_rank);
+        take(w.decode_pair, decode_ops::max_streams * 2 * d);
         take(w.stack, b * gpu_ops::stack_rows * d);
         take(w.prelude, b * d); take(w.bank, 2 * b * d); take(w.attn, 3 * b * d); take(w.mlp, b * d);
         take(w.mixed, b * d); take(w.message, b * d); take(w.pair, 2 * b * d); take(w.rank, b * c.gate_rank);
@@ -224,10 +255,13 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     auto view = arena.allocate_aligned(bytes, 64);
     if (!view.ok()) return view.status();
     layout(static_cast<std::byte*>(view.value().data()));
+    auto cleared = hip_status(hipMemsetAsync(out.work_.counter, 0, sizeof(unsigned), stream), "inkling2 clear counter");
+    if (!cleared.ok()) return cleared;
     return out;
 }
 
 Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output output, float* logits) {
+    if (tokens.size() == 1 && decode_) return decode(tokens[0], pos, logits);
     using namespace gpu_ops;
     const auto& c = weights_->config_;
     auto& w = work_;
@@ -352,6 +386,149 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
         if (!status.ok()) return status;
     }
     return Status::make_ok();
+}
+
+Status Executor::decode(std::uint32_t token, int pos, float* logits) {
+    const std::array<std::uint32_t, 2> control{token, static_cast<std::uint32_t>(pos)};
+    auto status = hip_status(hipMemcpyAsync(work_.control, control.data(), sizeof(control),
+                                            hipMemcpyHostToDevice, stream_), "inkling2 upload decode control");
+    if (!status.ok()) return status;
+    if (!graph_) {
+        status = record(stream_);
+    } else {
+        if (!graph_->exec) status = capture();
+        if (!status.ok()) return status;
+        status = hip_status(hipGraphLaunch(graph_->exec, stream_), "inkling2 launch decode graph");
+    }
+    if (!status.ok() || !logits) return status;
+    return hip_status(hipMemcpyAsync(logits, work_.logits, weights_->config_.unpadded_vocab * sizeof(float),
+                                     hipMemcpyDeviceToHost, stream_), "inkling2 download logits");
+}
+
+Status Executor::capture() {
+    auto status = hip_status(hipStreamCreateWithFlags(&graph_->capture, hipStreamNonBlocking),
+                             "inkling2 create capture stream");
+    if (!status.ok()) return status;
+    status = hip_status(hipStreamBeginCapture(graph_->capture, hipStreamCaptureModeThreadLocal),
+                        "inkling2 begin decode capture");
+    if (!status.ok()) return status;
+    const auto recorded = record(graph_->capture);
+    hipGraph_t graph{};
+    const auto ended = hip_status(hipStreamEndCapture(graph_->capture, &graph), "inkling2 end decode capture");
+    if (!recorded.ok() || !ended.ok()) {
+        if (graph) static_cast<void>(hipGraphDestroy(graph));
+        return recorded.ok() ? ended : recorded;
+    }
+    status = hip_status(hipGraphInstantiate(&graph_->exec, graph, nullptr, nullptr, 0), "inkling2 instantiate decode graph");
+    const auto destroyed = hip_status(hipGraphDestroy(graph), "inkling2 destroy captured graph");
+    return status.ok() ? destroyed : status;
+}
+
+Status Executor::record(hipStream_t s) {
+    namespace dec = decode_ops;
+    const auto& c = weights_->config_;
+    auto& w = work_;
+    constexpr int d = dec::hidden, mid = dec::intermediate, top = dec::top_k;
+    const int* const position = reinterpret_cast<const int*>(w.control + 1);
+    auto row = [&](int i) { return w.stack + i * d; };
+    auto copy = [&](float* to, const float* from, std::size_t n) {
+        return hip_status(hipMemcpyAsync(to, from, n * sizeof(float), hipMemcpyDeviceToDevice, s),
+                          "inkling2 copy stack");
+    };
+    gpu_ops::embed(weights_->embedding_.bf16.data<bf16_t>(), w.control, weights_->embed_norm_, row(0), d,
+                   c.norm_eps, s, 1);
+    int block = 0;
+    for (const auto& v : plan_) {
+        const auto& l = weights_->layers_[v.physical];
+        auto& state = state_[v.cache_slot];
+        constexpr int prelude_block = Config::core_start / Config::block_layers;
+        if (v.restart) {
+            auto status = copy(w.bank, row(prelude_block + 1), 2 * d);
+            if (!status.ok()) return status;
+            block = prelude_block;
+            status = copy(row(block), w.prelude, d);
+            if (!status.ok()) return status;
+        } else if (v.physical == c.core_start) {
+            auto status = copy(w.prelude, row(block), d);
+            if (!status.ok()) return status;
+        }
+        auto stream_of = [&](int slot, int controller, const float* message_query, const bf16_t* norm,
+                             const float* query, bf16_t* out) {
+            return dec::Stream{query, message_query, v.pass ? nullptr : norm, out, w.decode_mixed + slot * d,
+                               w.decode_message + slot * d, w.decode_rank + slot * dec::gate_rank,
+                               w.decode_pair + 2 * slot * d, l.controllers[controller]};
+        };
+        auto mixing = [&](const dec::Streams& streams, const float* addend) {
+            if (!v.pass) {
+                dec::mix(w.stack, block + 1, d, addend, streams, c.normalize_values, c.norm_eps, s);
+                return;
+            }
+            dec::mix_controlled(w.stack, block + 1, d, addend, w.bank, streams, c.normalize_values, c.norm_eps, s);
+            if (streams.count == 1) {
+            }
+            dec::controller_rank(streams, s);
+            if (streams.count == 1) {
+            }
+            dec::controller_blend(streams, c.norm_eps, s);
+        };
+        const int count = v.sliding && !v.pass ? 1 : 3;
+        dec::Streams attn{};
+        attn.count = count;
+        for (int j = 0; j < count; ++j)
+            attn.item[j] = stream_of(j, j, j == 0 ? l.attn_message : l.kv_message + (j - 1) * d,
+                                     l.attn_norm[j], l.attn_query[j], w.attn + j * d);
+        if (!v.physical) gpu_ops::rms(row(0), l.attn_norm[0], w.attn, d, c.norm_eps, s, 1);
+        else mixing(attn, nullptr);
+        const bf16_t* const xq = w.attn;
+        const bf16_t* const xk = count == 3 ? w.attn + d : xq;
+        const bf16_t* const xv = count == 3 ? w.attn + 2 * d : xq;
+        dec::Tasks tasks;
+        tasks.add(l.q, xq, w.q, dec::q_width, d, true);
+        tasks.add(l.r, xq, w.r, dec::q_heads * dec::d_rel, d, true);
+        tasks.add(l.gate, xq, w.gate, dec::q_width, d, true);
+        tasks.add(l.sink, xq, w.sink, dec::q_heads, d, true);
+        tasks.add(l.k, xk, w.k, dec::kv_width, d, true);
+        tasks.add(l.v, xv, w.v, dec::kv_width, d, true);
+        if (!v.sliding) {
+            tasks.add(l.k_taps, xk, w.k_taps, dec::kv_heads * dec::taps, d, true);
+            tasks.add(l.v_taps, xv, w.v_taps, dec::kv_heads * dec::taps, d, true);
+        }
+        dec::project(tasks, s);
+        const float alpha = v.sliding ? 0.f : c.log_scaling_alpha;
+        dec::prepare({w.k, w.v, v.sliding ? nullptr : w.k_taps, v.sliding ? nullptr : w.v_taps, w.q, w.r,
+                      l.k_conv, l.v_conv, l.q_scale, l.r_scale, state.k_conv, state.v_conv, state.key,
+                      state.value, position, state.capacity, static_cast<int>(c.kernel), c.qk_clip, c.rel_clip, c.norm_eps, alpha,
+                      static_cast<float>(c.log_scaling_floor)}, s);
+        dec::attend({w.q, w.r, w.gate, w.sink, l.relative, state.key, state.value, w.attention_partial,
+                     w.attended, position, state.capacity, v.sliding ? state.capacity : 0,
+                     static_cast<int>(v.sliding ? c.window : c.extent), dec::head_dim}, s);
+        float* const attn_conv = v.starts_block ? row(++block) : w.conv_out;
+        dec::output_projection(l.o, w.attended, attn_conv, {l.attn_conv, state.attn_conv, position, static_cast<int>(c.kernel)}, s);
+        dec::Streams mlp{};
+        mlp.count = 1;
+        mlp.item[0] = stream_of(0, 3, v.pass ? l.attn_message + d : nullptr, l.mlp_norm, l.mlp_query, w.mlp);
+        mixing(mlp, v.starts_block ? nullptr : attn_conv);
+        dec::route({l.router, w.mlp, l.router_bias, w.router, w.experts, w.routes, w.counter, c.route_scale}, s);
+        const dec::Conv tail_conv{l.mlp_conv, state.mlp_conv, position, static_cast<int>(c.kernel)};
+        const float* const residual = v.starts_block ? nullptr : row(block);
+        dec::expert_gate_up(w.mlp, l.gate_up, w.experts, w.routes, w.active, c.gate_softcap, c.up_softcap, s);
+        dec::expert_down(w.active, l.down, w.experts, {residual, attn_conv, row(block), tail_conv}, s);
+    }
+    dec::Streams head{};
+    head.count = 1;
+    head.item[0].query = weights_->output_query_;
+    head.item[0].norm = weights_->norm_;
+    head.item[0].out = w.mlp;
+    dec::mix(w.stack, block + 1, d, nullptr, head, c.normalize_values, c.norm_eps, s);
+    dec::Tasks logits;
+    logits.add(weights_->lm_head_.bf16.data<bf16_t>(), w.mlp, w.logits, static_cast<int>(c.unpadded_vocab), d,
+               false, c.logit_softcap);
+    dec::project(logits, s);
+    return hip_status(hipGetLastError(), "inkling2 decode launch");
+}
+
+Status Executor::shutdown() {
+    return graph_ ? graph_->shutdown() : Status::make_ok();
 }
 
 Result<std::vector<float>> Executor::forward(std::span<const std::uint32_t> tokens, Output output) {

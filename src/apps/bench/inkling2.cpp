@@ -141,8 +141,10 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
                 "INKLING_ARENA_COMMITTED_BYTES=%zu\nINKLING_VRAM_DELTA_BYTES=%zu\n",
                 exec.value().fast_experts() ? "fast" : "reference", load_sec, opts.context, weights, kv,
                 arena.used() - weights - kv, arena.committed(), free_before > free_after ? free_before - free_after : 0);
-    return opts.kind == InklingBench::Quality ? score(exec.value(), opts, tokens, cfg.unpadded_vocab, start)
-                                               : time(exec.value(), opts, tokens);
+    const auto result = opts.kind == InklingBench::Quality ? score(exec.value(), opts, tokens, cfg.unpadded_vocab, start)
+                                                           : time(exec.value(), opts, tokens);
+    const auto closed = exec.value().shutdown();
+    return result.ok() ? closed : result;
 }
 
 }

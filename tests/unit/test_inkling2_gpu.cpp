@@ -1,8 +1,10 @@
 #include "inkling2_oracle.h"
 
+#include <shelf/models/inkling2/decode_ops.h>
 #include <shelf/models/loaded_model.h>
 
 #include <cstdio>
+#include <map>
 #include <cstdlib>
 #include <string_view>
 
@@ -431,13 +433,363 @@ void attention_batches(gpu::GpuArena& arena) {
     }
 }
 
+template <class T>
+bool identical(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(T));
+}
+
+Row rounded_noise(std::size_t n, unsigned seed, float scale) {
+    auto values = noise(n, seed, scale);
+    for (float& v : values) v = rounded(v);
+    return values;
+}
+
+void decode_mixing(gpu::GpuArena& arena) {
+    namespace dec = decode_ops;
+    constexpr int d = dec::hidden, rank = dec::gate_rank;
+    const float eps = 1e-6f;
+    const auto stack_d = upload<float>(arena, noise(5 * d, 41, 2.f));
+    const auto bank_d = upload<float>(arena, noise(2 * d, 42, 2.f));
+    const auto add_d = upload<float>(arena, noise(d, 43, .5f));
+    const auto query_d = upload<float>(arena, noise(d, 44, .5f));
+    const auto message_query_d = upload<float>(arena, noise(d, 45, .5f));
+    auto norm = noise(d, 46, .25f);
+    for (float& x : norm) x += 1.f;
+    const auto* norm_d = upload<bf16_t>(arena, encoded(norm));
+    const gpu_ops::Controller controller{upload<bf16_t>(arena, encoded(noise(rank * 2 * d, 47, .004f))),
+                                         upload<bf16_t>(arena, encoded(noise(d * rank, 48, .008f))),
+                                         upload<bf16_t>(arena, encoded(noise(d * rank, 49, .016f))), norm_d};
+    auto* old_out = buffer<bf16_t>(arena, d);
+    auto* new_out = buffer<bf16_t>(arena, d);
+    auto* old_mixed = buffer<float>(arena, d);
+    auto* old_message = buffer<float>(arena, d);
+    auto* dest = buffer<float>(arena, d);
+    auto* old_pair = buffer<bf16_t>(arena, 2 * d);
+    auto* old_rank = buffer<float>(arena, rank);
+    auto* new_mixed = buffer<float>(arena, d);
+    auto* new_message = buffer<float>(arena, d);
+    auto* new_pair = buffer<bf16_t>(arena, 2 * d);
+    auto* new_rank = buffer<float>(arena, rank);
+    for (const int rows : {1, 2, 4, 5}) {
+        for (const bool addend : {false, true}) {
+            for (const bool normalize : {false, true}) {
+                gpu_ops::mix(stack_d, rows, addend ? add_d : nullptr, query_d, old_mixed, norm_d, old_out, d,
+                             normalize, eps, nullptr, 1, d);
+                dec::Streams streams{};
+                streams.count = 1;
+                streams.item[0].query = query_d;
+                streams.item[0].norm = norm_d;
+                streams.item[0].out = new_out;
+                dec::mix(stack_d, rows, d, addend ? add_d : nullptr, streams, normalize, eps, nullptr);
+                check(identical(download(old_out, d), download(new_out, d)), "decode AttnRes differs from batch-1 AttnRes");
+                gpu_ops::mix(stack_d, rows, addend ? add_d : nullptr, query_d, old_mixed, nullptr, nullptr, d,
+                             normalize, eps, nullptr, 1, d);
+                gpu_ops::mix(bank_d, 2, nullptr, message_query_d, old_message, nullptr, nullptr, d, true, eps,
+                             nullptr, 1, d);
+                hip(hipMemcpy(dest, old_mixed, d * sizeof(float), hipMemcpyDeviceToDevice));
+                hip(gpu_ops::blend(dest, old_message, controller, old_pair, old_rank, old_out, d, eps, nullptr, 1));
+                streams.item[0] = {query_d, message_query_d, nullptr, new_out, new_mixed, new_message, new_rank,
+                                   new_pair, controller};
+                dec::mix_controlled(stack_d, rows, d, addend ? add_d : nullptr, bank_d, streams, normalize, eps,
+                                    nullptr);
+                dec::controller_rank(streams, nullptr);
+                dec::controller_blend(streams, eps, nullptr);
+                check(identical(download(old_mixed, d), download(new_mixed, d)), "decode controller mix differs");
+                check(identical(download(old_message, d), download(new_message, d)), "decode controller message differs");
+                check(identical(download(old_pair, 2 * d), download(new_pair, 2 * d)), "decode controller pair differs");
+                check(identical(download(old_rank, rank), download(new_rank, rank)), "decode controller rank differs");
+                check(identical(download(old_out, d), download(new_out, d)), "decode controller blend differs");
+            }
+        }
+    }
+    std::size_t flipped = 0;
+    for (unsigned trial = 0; trial < 400; ++trial) {
+        const int rows = 1 + trial % 5;
+        const bool addend = trial & 1, normalize = trial & 2;
+        const auto trial_stack = upload<float>(arena, noise(5 * d, 1000 + trial, 0.5f + trial % 7));
+        const auto trial_add = upload<float>(arena, noise(d, 2000 + trial, 1.f));
+        const auto trial_query = upload<float>(arena, noise(d, 3000 + trial, 1.f));
+        auto trial_norm = noise(d, 4000 + trial, .5f);
+        for (float& x : trial_norm) x += 1.f;
+        const auto* trial_norm_d = upload<bf16_t>(arena, encoded(trial_norm));
+        gpu_ops::mix(trial_stack, rows, addend ? trial_add : nullptr, trial_query, old_mixed, trial_norm_d, old_out, d,
+                     normalize, eps, nullptr, 1, d);
+        dec::Streams streams{};
+        streams.count = 1;
+        streams.item[0].query = trial_query;
+        streams.item[0].norm = trial_norm_d;
+        streams.item[0].out = new_out;
+        dec::mix(trial_stack, rows, d, addend ? trial_add : nullptr, streams, normalize, eps, nullptr);
+        const auto want = download(old_out, d), got = download(new_out, d);
+        for (int i = 0; i < d; ++i) {
+            if (want[i].data == got[i].data) continue;
+            ++flipped;
+            check(std::abs(decode(want[i]) - decode(got[i])) <= 2 * bf16_ulp(decode(want[i])),
+                  "decode AttnRes differs from batch-1 AttnRes by more than one rounding step");
+        }
+    }
+    check(flipped <= 400 * d / 10000, "decode AttnRes rounding flips exceed the allowed fraction");
+}
+
+void decode_projections(gpu::GpuArena& arena) {
+    namespace dec = decode_ops;
+    struct Case { int rows, cols; bool round; float cap; };
+    const std::array<Case, 7> cases{{{3072, 2304, true, 0}, {384, 2304, true, 0}, {24, 2304, true, 0},
+                                     {32, 2304, true, 0}, {128, 2304, false, 0}, {2304, 3072, true, 0},
+                                     {4096, 2304, false, 30.f}}};
+    dec::Tasks fused;
+    std::vector<std::pair<float*, std::vector<float>>> expected;
+    unsigned seed = 51;
+    for (const auto& c : cases) {
+        const auto* x = upload<bf16_t>(arena, encoded(noise(c.cols, seed++, 1.f)));
+        const auto* w = upload<bf16_t>(arena, encoded(noise(static_cast<std::size_t>(c.rows) * c.cols, seed++, .05f)));
+        auto* reference = buffer<float>(arena, c.rows);
+        auto* single_out = buffer<float>(arena, c.rows);
+        hip(gpu_ops::linear(x, w, reference, c.rows, c.cols, c.round, c.cap, nullptr, 1));
+        dec::Tasks single;
+        single.add(w, x, single_out, c.rows, c.cols, c.round, c.cap);
+        dec::project(single, nullptr);
+        const auto want = download(reference, c.rows);
+        check(identical(want, download(single_out, c.rows)), "decode projection differs from batch-1 projection");
+        if (c.rows == 4096) continue;
+        auto* fused_out = buffer<float>(arena, c.rows);
+        fused.add(w, x, fused_out, c.rows, c.cols, c.round, c.cap);
+        expected.push_back({fused_out, want});
+    }
+    dec::project(fused, nullptr);
+    for (const auto& [out, want] : expected)
+        check(identical(want, download(out, want.size())), "fused decode projections differ");
+}
+
+void decode_attention_state(gpu::GpuArena& arena) {
+    namespace dec = decode_ops;
+    constexpr int heads = 24, kv_heads = 8, dim = 128, d_rel = 16, extent = 1024, kv = kv_heads * dim, capacity = 16;
+    const float qk_clip = 22.627417f, rel_clip = 8.f, eps = 1e-6f;
+    for (const bool dynamic : {false, true}) {
+        for (const int pos : {0, 1, 2, 5, 40}) {
+            const float alpha = dynamic ? .1f : 0.f;
+            const auto k = rounded_noise(kv, 61, 2.f), v = rounded_noise(kv, 62, 2.f);
+            const auto taps = rounded_noise(kv_heads * 4, 63, .3f);
+            const auto q = rounded_noise(heads * dim, 64, 3.f), r = rounded_noise(heads * d_rel, 65, 1.f);
+            const auto k_conv = encoded(noise(4 * kv, 66, .5f)), v_conv = encoded(noise(4 * kv, 67, .5f));
+            const auto q_scale = encoded(noise(heads * dim, 68, .25f)), r_scale = encoded(noise(heads * d_rel, 69, .25f));
+            const auto history_k = encoded(noise(4 * kv, 70, 1.f)), history_v = encoded(noise(4 * kv, 71, 1.f));
+            const std::vector<bf16_t> ring(static_cast<std::size_t>(capacity) * kv);
+            const auto* k_d = upload<float>(arena, k);
+            const auto* v_d = upload<float>(arena, v);
+            const auto* taps_k = upload<float>(arena, taps);
+            const auto* taps_v = upload<float>(arena, taps);
+            const auto* k_conv_d = upload<bf16_t>(arena, k_conv);
+            const auto* v_conv_d = upload<bf16_t>(arena, v_conv);
+            const auto* q_scale_d = upload<bf16_t>(arena, q_scale);
+            const auto* r_scale_d = upload<bf16_t>(arena, r_scale);
+            const int position = pos;
+            const auto* position_d = upload<int>(arena, std::span(&position, 1));
+            struct State { float *q, *r; bf16_t *hk, *hv, *keys, *values; };
+            auto state = [&]() {
+                return State{upload<float>(arena, q), upload<float>(arena, r), upload<bf16_t>(arena, history_k),
+                             upload<bf16_t>(arena, history_v), upload<bf16_t>(arena, ring), upload<bf16_t>(arena, ring)};
+            };
+            auto old_state = state(), new_state = state();
+            auto* scratch = buffer<float>(arena, kv);
+            const std::size_t offset = static_cast<std::size_t>(pos % capacity) * kv;
+            gpu_ops::conv(k_d, {k_conv_d, dynamic ? taps_k : nullptr, old_state.hk, kv, 4, dim}, pos, nullptr, nullptr,
+                          scratch, nullptr, 1);
+            gpu_ops::cache(scratch, old_state.keys, kv_heads, dim, offset, qk_clip, eps, nullptr, 1);
+            gpu_ops::conv(v_d, {v_conv_d, dynamic ? taps_v : nullptr, old_state.hv, kv, 4, dim}, pos, nullptr, nullptr,
+                          scratch, nullptr, 1);
+            gpu_ops::cache(scratch, old_state.values, kv_heads, dim, offset, 0, eps, nullptr, 1);
+            gpu_ops::clip(old_state.q, q_scale_d, heads, dim, qk_clip, pos, alpha, 8192.f, nullptr, 1);
+            gpu_ops::clip(old_state.r, r_scale_d, heads, d_rel, rel_clip, pos, alpha, 8192.f, nullptr, 1);
+            dec::prepare({k_d, v_d, dynamic ? taps_k : nullptr, dynamic ? taps_v : nullptr, new_state.q, new_state.r,
+                          k_conv_d, v_conv_d, q_scale_d, r_scale_d, new_state.hk, new_state.hv, new_state.keys,
+                          new_state.values, position_d, capacity, 4, qk_clip, rel_clip, eps, alpha, 8192.f}, nullptr);
+            check(identical(download(old_state.q, heads * dim), download(new_state.q, heads * dim)), "decode query clip differs");
+            check(identical(download(old_state.r, heads * d_rel), download(new_state.r, heads * d_rel)), "decode relative clip differs");
+            check(identical(download(old_state.hk, 4 * kv), download(new_state.hk, 4 * kv)), "decode key history differs");
+            check(identical(download(old_state.hv, 4 * kv), download(new_state.hv, 4 * kv)), "decode value history differs");
+            check(identical(download(old_state.keys, capacity * kv), download(new_state.keys, capacity * kv)), "decode key cache differs");
+            check(identical(download(old_state.values, capacity * kv), download(new_state.values, capacity * kv)), "decode value cache differs");
+        }
+    }
+    struct Case { int window, position; };
+    for (const Case c : {Case{0, 0}, {0, 5}, {0, 11}, {0, 12}, {0, 13}, {0, 14}, {0, 15}, {0, 16}, {0, 31}, {0, 63}, {0, 64}, {0, 129}, {0, 700}, {200, 50}, {200, 700}, {1024, 1500}}) {
+        const int ring = c.window ? c.window : 1100;
+        const auto keys = upload<bf16_t>(arena, encoded(noise(static_cast<std::size_t>(ring) * kv, 81, 1.f)));
+        const auto values = upload<bf16_t>(arena, encoded(noise(static_cast<std::size_t>(ring) * kv, 82, 1.f)));
+        const auto relative = upload<bf16_t>(arena, encoded(noise(d_rel * extent, 83, .3f)));
+        const auto q = upload<float>(arena, noise(heads * dim, 84, 3.f));
+        const auto r = upload<float>(arena, noise(heads * d_rel, 85, 1.f));
+        const auto gate = upload<float>(arena, noise(heads * dim, 86, 2.f));
+        const auto sink = upload<float>(arena, noise(heads, 87, 1.f));
+        auto* old_partial = buffer<float>(arena, 15 * heads * gpu_ops::attention_splits * (dim + 2));
+        auto* new_partial = buffer<float>(arena, heads * dec::attention_splits * (dim + 2));
+        auto* old_out = buffer<bf16_t>(arena, heads * dim);
+        auto* new_out = buffer<bf16_t>(arena, heads * dim);
+        const int position = c.position;
+        const auto* position_d = upload<int>(arena, std::span(&position, 1));
+        gpu_ops::attend({q, r, gate, sink, relative, keys, values, nullptr, nullptr, heads, kv_heads, dim, d_rel, extent,
+                         ring, c.window, c.position}, old_out, old_partial, nullptr, 1);
+        dec::attend({q, r, gate, sink, relative, keys, values, new_partial, new_out, position_d, ring, c.window, extent, dim},
+                    nullptr);
+        const auto want = download(old_out, heads * dim), got = download(new_out, heads * dim);
+        {
+            gpu_ops::attend({q, r, gate, sink, relative, keys, values, nullptr, nullptr, heads, kv_heads, dim, d_rel, extent,
+                             ring, c.window, c.position}, old_out, old_partial, nullptr, 1);
+            dec::attend({q, r, gate, sink, relative, keys, values, new_partial, new_out, position_d, ring, c.window, extent, dim},
+                        nullptr);
+            std::printf("window %d position %d: old repeat %d new repeat %d\n", c.window, c.position,
+                        identical(want, download(old_out, heads * dim)), identical(got, download(new_out, heads * dim)));
+        }
+        if (!identical(want, got)) {
+            std::size_t differing = 0;
+            for (std::size_t i = 0; i < want.size(); ++i) differing += want[i].data != got[i].data;
+            std::printf("attention window %d position %d: %zu of %zu differ\n", c.window, c.position, differing, want.size());
+            const auto pw = download(old_partial, heads * 16 * (dim + 2)), pg = download(new_partial, heads * 16 * (dim + 2));
+            std::map<std::size_t, std::size_t> by_split;
+            for (std::size_t i = 0; i < pw.size(); ++i)
+                if (std::memcmp(&pw[i], &pg[i], 4)) ++by_split[i / (dim + 2)];
+            for (const auto& [slot, n] : by_split)
+                std::printf("head %zu split %zu: %zu partial values differ (max %.9g vs %.9g at lane %d)\n", slot / 16,
+                            slot % 16, n, pw[slot * (dim + 2) + dim], pg[slot * (dim + 2) + dim], dim);
+            for (std::size_t i = 0; i < want.size(); ++i)
+                if (want[i].data != got[i].data) std::printf("out %zu old %04x new %04x\n", i, want[i].data, got[i].data);
+        }
+        check(identical(want, got), "decode attention differs");
+    }
+}
+
+void decode_tail(gpu::GpuArena& arena) {
+    namespace dec = decode_ops;
+    constexpr int d = dec::hidden, experts = dec::experts, top = dec::top_k;
+    const auto router = upload<bf16_t>(arena, encoded(noise(static_cast<std::size_t>(experts) * d, 91, .05f)));
+    const auto x = upload<bf16_t>(arena, encoded(noise(d, 92, 1.f)));
+    const auto bias = upload<float>(arena, noise(experts, 93, .5f));
+    auto* logits = buffer<float>(arena, experts);
+    auto* ids = buffer<int>(arena, top);
+    auto* routes = buffer<float>(arena, top);
+    auto* old_logits = buffer<float>(arena, experts);
+    auto* old_ids = buffer<int>(arena, top);
+    auto* old_routes = buffer<float>(arena, top);
+    auto* counter = buffer<unsigned>(arena, 1);
+    hip(hipMemset(counter, 0, sizeof(unsigned)));
+    hip(gpu_ops::linear(x, router, old_logits, experts, d, false, 0, nullptr, 1));
+    gpu_ops::route(old_logits, bias, old_ids, old_routes, experts, top, 8.f, nullptr, 1);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        dec::route({router, x, bias, logits, ids, routes, counter, 8.f}, nullptr);
+        check(identical(download(old_logits, experts), download(logits, experts)), "decode router logits differ");
+        check(identical(download(old_ids, top), download(ids, top)), "decode router ids differ");
+        check(identical(download(old_routes, top), download(routes, top)), "decode router weights differ");
+    }
+    const auto weight = upload<bf16_t>(arena, encoded(noise(static_cast<std::size_t>(d) * dec::q_width, 94, .05f)));
+    const auto attended = upload<bf16_t>(arena, encoded(noise(dec::q_width, 95, 1.f)));
+    const auto conv_weight = upload<bf16_t>(arena, encoded(noise(4 * d, 96, .5f)));
+    const auto history = encoded(noise(4 * d, 97, 1.f));
+    auto* old_history = upload<bf16_t>(arena, history);
+    auto* new_history = upload<bf16_t>(arena, history);
+    auto* attn = buffer<float>(arena, d);
+    auto* old_conv = buffer<float>(arena, d);
+    auto* new_conv = buffer<float>(arena, d);
+    for (const int pos : {0, 2, 9}) {
+        const int position = pos;
+        const auto* position_d = upload<int>(arena, std::span(&position, 1));
+        hip(gpu_ops::linear(attended, weight, attn, d, dec::q_width, true, 0, nullptr, 1));
+        gpu_ops::conv(attn, {conv_weight, nullptr, old_history, d, 4, 0}, pos, nullptr, nullptr, old_conv, nullptr, 1);
+        dec::output_projection(weight, attended, new_conv, {conv_weight, new_history, position_d, 4}, nullptr);
+        check(identical(download(old_conv, d), download(new_conv, d)), "decode output projection differs");
+        check(identical(download(old_history, 4 * d), download(new_history, 4 * d)), "decode output history differs");
+    }
+}
+
+void decode_experts(gpu::GpuArena& arena) {
+    namespace dec = decode_ops;
+    constexpr int d = dec::hidden, mid = dec::intermediate, top = dec::top_k, population = 16;
+    const auto cfg_gate = 4.f, cfg_up = 25.f;
+    std::uint64_t state = 0x1234567;
+    auto next = [&]() {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<std::uint32_t>(state >> 33);
+    };
+    for (const bool nvfp4 : {true, false}) {
+        auto packed = [&](int rows, int cols) {
+            const std::size_t codes = static_cast<std::size_t>(population) * rows * (nvfp4 ? cols / 2 : cols);
+            const std::size_t scales = static_cast<std::size_t>(population) * rows * (nvfp4 ? cols / 16 : cols / 32);
+            std::vector<std::uint8_t> code_bytes(codes), scale_bytes(scales);
+            for (auto& b : code_bytes) {
+                b = next() & 255;
+                if (!nvfp4 && (b & 0x7f) == 0x7f) b = 0x3a;
+            }
+            for (auto& b : scale_bytes) b = nvfp4 ? 0x30 + next() % 16 : 118 + next() % 6;
+            const std::vector<float> amax(population, 2688.f * .01f), denominator{2688.f};
+            return gpu_ops::Packed{reinterpret_cast<const std::uint8_t*>(upload<std::uint8_t>(arena, code_bytes)),
+                                   reinterpret_cast<const std::uint8_t*>(upload<std::uint8_t>(arena, scale_bytes)),
+                                   nvfp4 ? upload<float>(arena, amax) : nullptr,
+                                   nvfp4 ? upload<float>(arena, denominator) : nullptr, rows, cols};
+        };
+        const auto gate_up = packed(2 * mid, d), down = packed(d, mid);
+        const std::array<int, top> assigned{3, 0, 7, 12, 5, 9, 15, 1};
+        const auto* ids = upload<int>(arena, std::span(assigned));
+        const auto* routes = upload<float>(arena, noise(top, 101, 1.f));
+        const auto* x = upload<bf16_t>(arena, encoded(noise(d, 102, 1.f)));
+        auto* expert_out = buffer<float>(arena, top * 2 * mid);
+        auto* old_active = buffer<bf16_t>(arena, top * mid);
+        auto* new_active = buffer<bf16_t>(arena, top * mid);
+        auto* mlp_out = buffer<float>(arena, d);
+        auto* old_out = buffer<float>(arena, d);
+        auto* new_out = buffer<float>(arena, d);
+        const auto* conv_weight = upload<bf16_t>(arena, encoded(noise(4 * d, 103, .5f)));
+        const auto history = encoded(noise(4 * d, 104, 1.f));
+        auto* old_history = upload<bf16_t>(arena, history);
+        auto* new_history = upload<bf16_t>(arena, history);
+        const auto* attn_conv = upload<float>(arena, rounded_noise(d, 105, 1.f));
+        const auto* residual = upload<float>(arena, rounded_noise(d, 106, 1.f));
+        const int position = 7;
+        const auto* position_d = upload<int>(arena, std::span(&position, 1));
+        gpu_ops::packed_linear(x, gate_up, ids, expert_out, top, true, nullptr, true, 1);
+        gpu_ops::swiglu(expert_out, routes, old_active, mid, top, cfg_gate, cfg_up, nullptr, 1);
+        gpu_ops::packed_linear(old_active, down, ids, expert_out, top, false, nullptr, true, 1);
+        gpu_ops::combine(expert_out, mlp_out, d, top, nullptr, 1);
+        gpu_ops::conv(mlp_out, {conv_weight, nullptr, old_history, d, 4, 0}, position, attn_conv, residual, old_out,
+                      nullptr, 1);
+        dec::expert_gate_up(x, gate_up, ids, routes, new_active, cfg_gate, cfg_up, nullptr);
+        dec::expert_down(old_active, down, ids, {residual, attn_conv, new_out, {conv_weight, new_history, position_d, 4}},
+                         nullptr);
+        auto relative_rms = [](const Row& actual, const Row& expected) {
+            double error = 0, norm = 0;
+            for (std::size_t i = 0; i < actual.size(); ++i) {
+                error += double(actual[i] - expected[i]) * (actual[i] - expected[i]);
+                norm += double(expected[i]) * expected[i];
+            }
+            return std::sqrt(error / norm);
+        };
+        auto floats = [](const std::vector<bf16_t>& raw) {
+            Row out(raw.size());
+            std::transform(raw.begin(), raw.end(), out.begin(), decode);
+            return out;
+        };
+        const auto active_error = relative_rms(floats(download(new_active, top * mid)),
+                                               floats(download(old_active, top * mid)));
+        const auto reference = download(old_out, d), actual = download(new_out, d);
+        const auto output_error = relative_rms(actual, reference);
+        std::printf("%s experts: gate/up relative RMS %.6g, down relative RMS %.6g\n", nvfp4 ? "nvfp4" : "mxfp8",
+                    active_error, output_error);
+        check(active_error < .01, "decode expert gate/up differs from native GEMV");
+        check(output_error < .01, "decode expert down differs from native GEMV");
+    }
+}
+
 void batched_kernels(const HostCheckpoint& host) {
-    auto arena = require(gpu::GpuArena::create(0, std::size_t{256} << 20));
+    auto arena = require(gpu::GpuArena::create(0, std::size_t{1024} << 20));
     linear_batches(arena);
     conv_batches(arena);
     route_batches(arena);
     grouped_experts(host, arena);
     attention_batches(arena);
+    decode_mixing(arena);
+    decode_projections(arena);
+    decode_attention_state(arena);
+    decode_tail(arena);
+    decode_experts(arena);
     check(arena.shutdown());
     std::puts("batched kernels: projections, short conv, routing, grouped experts and attention match references");
 }
@@ -536,8 +888,28 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena) {
     auto before = require(exec.forward(std::span(input).first(2)));
     const auto after = require(exec.forward(std::span(input).last(1)));
     before.insert(before.end(), after.begin(), after.end());
-    check(!std::memcmp(first.data(), before.data(), first.size() * sizeof(float)),
-          "real checkpoint prefill/decode logits are not byte-identical");
+    for (std::size_t t = 0; t < input.size(); ++t) {
+        const Row batch(first.begin() + t * vocab, first.begin() + (t + 1) * vocab);
+        const Row split(before.begin() + t * vocab, before.begin() + (t + 1) * vocab);
+        const auto cos = dot(batch, split) / std::sqrt(dot(batch, batch) * dot(split, split));
+        const auto divergence = kl(batch, split);
+        const bool same_top = std::ranges::max_element(batch) - batch.begin() == std::ranges::max_element(split) - split.begin();
+        std::printf("real prefill/decode token %zu: max_abs %.9g cos %.10f KL %.9g\n", t, max_error(batch, split), cos,
+                    divergence);
+        check(cos > .9999 && divergence < 1e-3 && same_top, "real checkpoint prefill and fused decode logits diverge");
+    }
+    setenv("SHELF_INKLING2_GRAPH", "0", 1);
+    auto eager = loaded.create_inkling2_executor(arena, input.size(), nullptr);
+    unsetenv("SHELF_INKLING2_GRAPH");
+    check(eager.ok(), "eager decode executor");
+    check(exec.decode_graph() && !eager.value().decode_graph(), "decode graph toggle");
+    auto eager_before = require(eager.value().forward(std::span(input).first(2)));
+    const auto eager_after = require(eager.value().forward(std::span(input).last(1)));
+    eager_before.insert(eager_before.end(), eager_after.begin(), eager_after.end());
+    check(!std::memcmp(before.data(), eager_before.data(), before.size() * sizeof(float)),
+          "decode graph replay and eager launch logits are not byte-identical");
+    check(eager.value().shutdown());
+    check(exec.shutdown());
     Oracle oracle(host);
     for (std::size_t t = 0; t < input.size(); ++t) {
         const auto expected = oracle.token(input[t]);

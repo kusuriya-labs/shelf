@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/models/inkling2/decode_ops.h>
 #include <shelf/models/inkling2/gpu_ops.h>
 #include <shelf/weights/matrix_weight.h>
 
@@ -38,6 +39,18 @@ private:
     std::array<Layer, Config::layers> layers_{};
 };
 
+struct DecodeGraph {
+    DecodeGraph() = default;
+    DecodeGraph(const DecodeGraph&) = delete;
+    DecodeGraph& operator=(const DecodeGraph&) = delete;
+    ~DecodeGraph();
+    Status shutdown();
+
+    int device = -1;
+    hipStream_t capture{};
+    hipGraphExec_t exec{};
+};
+
 class Executor {
 public:
     enum class Output { All, Last };
@@ -53,10 +66,15 @@ public:
     std::size_t position() const noexcept { return position_; }
     std::size_t kv_bytes() const noexcept { return kv_bytes_; }
     bool fast_experts() const noexcept { return fast_experts_; }
+    bool decode_graph() const noexcept { return graph_ != nullptr; }
+    Status shutdown();
 
 private:
     Executor() = default;
     Status step(std::span<const std::uint32_t> tokens, int position, Output output, float* logits);
+    Status decode(std::uint32_t token, int position, float* logits);
+    Status record(hipStream_t stream);
+    Status capture();
 
     struct State {
         bf16_t *key, *value, *k_conv, *v_conv, *attn_conv, *mlp_conv;
@@ -68,6 +86,10 @@ private:
         float *q, *k, *v, *r, *gate, *sink, *k_taps, *v_taps;
         float *attn_out, *conv_out, *mlp_out, *router, *routes, *expert_out, *logits;
         float *kv_conv, *attention_partial;
+        float *decode_mixed, *decode_message, *decode_rank;
+        bf16_t* decode_pair;
+        std::uint32_t* control;
+        unsigned* counter;
         bf16_t *attn, *mlp, *pair, *attended, *active, *chunk_keys, *chunk_values;
         int *experts, *expert_routes, *expert_counts, *expert_tiles;
         std::uint32_t* tokens;
@@ -81,7 +103,9 @@ private:
     std::size_t kv_bytes_ = 0;
     int batch_ = 1;
     bool fast_experts_ = false;
+    bool decode_ = false;
     bool failed_ = false;
+    std::unique_ptr<DecodeGraph> graph_;
 };
 
 }

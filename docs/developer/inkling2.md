@@ -13,3 +13,14 @@ Prefill は最大 512 トークンをチャンクとし、各論理層をチャ�
 NVFP4 と MXFP8 は配布時の格納形式のまま使う。高速経路は E4M3 の展開に `gfx1201` の命令を使い、E2M1 の値と E8M0 のスケールをビット演算で復元する。多行の BF16 射影は Shelf の WMMA GEMM を使い、MoE は選択結果を expert ごとにまとめて WMMA を実行する。単一行の主な BF16 射影は ExactRows、expert は wave32 GEMV を使う。BF16 に丸める箇所は保つが、計算順序が経路ごとに異なるため、チャンク分割や異なるカーネル間のビット一致は保証しない。
 
 共有バッチスケジューラ、prefix cache、並列分割、投機デコードはこの経路の対象外。単発の呼び出し方は [shelf-compute](../user/compute.md#inkling-2-mini-テキスト実行実験的) を参照。
+
+## 1 トークンの decode
+
+`forward` が 1 トークンだけを受け取り、`hidden` や head 数、expert 数などが `decode_ops::supports` の定数と一致し、`SHELF_INKLING2_EXPERTS` が `fast` のとき、Prelude から Coda までと語彙射影を専用の融合カーネル列で実行する。条件を満たさない場合は上記の汎用経路を使う。
+
+- 入力トークン ID と位置は 8 バイトの制御バッファに置き、`forward` ごとに 1 回だけ転送する。位置に依存するカーネル（short conv の履歴、KV リングの書き込み、Attention の長さ、log-scaling）はこのバッファを読むので、グラフの引数に位置を含めない。
+- 1 論理ステップ全体（埋め込みから語彙射影まで）を、最初の decode で専用 stream に HIP Graph としてキャプチャする。以後は制御バッファの更新と 1 回の `hipGraphLaunch` で再生する。`SHELF_INKLING2_GRAPH=0` では同じカーネルを eager で発行し、結果はグラフ再生とバイト一致する。キャプチャ stream とグラフは `Executor::shutdown()` が解放する。logits の転送だけはグラフの外で行う。
+- 1 起動で AttnRes 混合を全ストリーム分、Q/R/ゲート/sink/K/V/動的 tap の BF16 射影を 1 回の multi-GEMV、K/V の short conv・正規化・KV 書き込みと Q/R の clip を 1 回、o 射影と attention の short conv を 1 回、ルーターの射影と top-k 選択を 1 回で実行する。コントローラーは混合とメッセージ・pair の生成、rank-64 の down 射影、gain/forget と正規化の 3 起動に分ける。
+- Attention は位置から決まる分割数に関わらず分割数 16 のグリッドを発行し、不要な分割は即時に終了する。分割ごとの部分結果は外部メモリを経由して合成する。
+- NVFP4 の expert は、E2M1 を BF16 のペアに展開する 256 エントリの表（LDS）と `v_dot2_f32_bf16` で 16 要素ごとの内積を作り、E4M3 のブロックスケールを掛けて累積し、expert 外側のスケールを最後に 1 回掛ける。MXFP8 は E4M3 を BF16 のペアへ変換して同様に内積を作り、E8M0 のスケールを掛ける。w13 は gate/up の 2 行を同じ lane 群で計算して SwiGLU と routing 重みまで 1 起動で出力する。w2 は 8 個の expert の出力を総和し、MLP の short conv と残差の加算までを 1 起動で行う。NVFP4 では展開後の重みを BF16 に丸めずに内積を取るため、汎用経路の GEMV とはビット一致せず、差は BF16 の丸め境界の範囲に収まる。
+- BF16 に丸める箇所と FP32 のまま保持する箇所は汎用経路と同じにする。縮約の結合順は一部の融合カーネルで異なるため、汎用経路との出力は FP32 の最終桁でずれ、BF16 の丸めで 1 ステップ変わる要素がまれにある。

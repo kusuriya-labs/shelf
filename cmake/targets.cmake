@@ -488,6 +488,7 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/checkpoint.cpp
     src/shelf/models/inkling2/reference.cpp
     src/shelf/models/inkling2/gpu_ops.hip
+    src/shelf/models/inkling2/decode_ops.hip
     src/shelf/models/inkling2/executor.cpp
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
