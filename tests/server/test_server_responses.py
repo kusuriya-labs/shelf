@@ -296,7 +296,7 @@ class ToolChoiceTests(unittest.IsolatedAsyncioTestCase):
         service = ChatService(self.Tokenizer(), self.Compute(), "shelf", 128)
         request = self.request("required")
         with patch('serverlib.chat_service.codec.prompt_ids', side_effect=tokenize), \
-             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="weather")), \
+             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="weather", reasoning_tokens=0)), \
              patch('serverlib.chat_service.codec.parse_answer', return_value={"tool_calls": []}):
             service._compute.finish = "length"
             result = await service.complete(request)
