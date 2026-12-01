@@ -14,7 +14,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer
 
-from inkling2_calibration import QKVO, ROOT, expert_weight, layer, mix, norm
+from inkling2_calibration import QKVO, ROOT, expert_weight, layer, mix, norm, swiglu
 from validate_exl3 import validate
 
 
@@ -120,6 +120,7 @@ def coverage(visits, batches, experts):
 def convert(tensors, config, visits, head, batches, output, device):
     from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3_batch
     index = {}
+    fallback = {}
     def write(name, values):
         save_file(values, str(output / name))
         index.update(dict.fromkeys(values, name))
@@ -146,6 +147,14 @@ def convert(tensors, config, visits, head, batches, output, device):
                             row, slot = torch.where(ids == e)
                             samples.append(tr.get_tensor("x")[row] if src == "w13" else
                                            tr.get_tensor("active")[row, slot])
+                        if not any(len(x) for x in samples):
+                            samples = [tr.get_tensor("x")[::16].to(device) for tr in traces]
+                            if src == "w2":
+                                gu = expert_weight(tensors, prefix + "mlp.experts.w13_weight", e, device)
+                                samples = [swiglu(torch.nn.functional.linear(x, gu), config, 1.) for x in samples]
+                            item = fallback.setdefault((i, e), dict(layer=i, expert=e, routed_samples=0))
+                            item[src] = dict(samples=sum(map(len, samples)), method=(
+                                "layer_input_stride16" if src == "w13" else "expert_swiglu_stride16_route1"))
                         hdata.append(hessian(weight.size(1), samples, device, name))
                         weights.append(weight.T.contiguous())
                         args.append(dict(K=4, devices=[device], mul1=True, apply_out_scales=True, seed=0))
@@ -161,6 +170,7 @@ def convert(tensors, config, visits, head, batches, output, device):
             and not any(n.endswith(f".attn.{key}.weight") for key in QKVO)}
     write("other.safetensors", keep)
     (output / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}, indent=2))
+    return list(fallback.values())
 
 
 @torch.inference_mode()
@@ -216,9 +226,9 @@ def main():
                     extra.append(offset)
                     if not missing:
                         break
-                if missing:
-                    raise ValueError(f"標準校正データで未訪問の (層, expert): {sorted(missing)}")
-            convert(tensors, text, visits, torch.cat(heads), batches, out, device)
+            fallback = convert(tensors, text, visits, torch.cat(heads), batches, out, device)
+            if {(item["layer"], item["expert"]) for item in fallback} != missing:
+                raise ValueError("代替 Hessian と未訪問 expert の一覧が一致しません")
         for item in ("generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
                      "chat_template.jinja", "hf_quant_config.json"):
             shutil.copyfile(args.model / item, out / item)
@@ -229,7 +239,7 @@ def main():
         prefixes = validate(out)
         report = dict(prefixes=prefixes, mul1_marker="0x00DCD12D", has_mcg_or_s0=False,
                       quantization_config=cfg["quantization_config"], visits=dict(visits),
-                      routed_samples_min_max=bounds, gpu=torch.cuda.get_device_name(device),
+                      routed_samples_min_max=bounds, fallback=fallback, gpu=torch.cuda.get_device_name(device),
                       torch=torch.__version__, seconds=time.monotonic()-start)
         (out / "quantize_report.json").write_text(json.dumps(report, indent=2))
         out.rename(args.output)

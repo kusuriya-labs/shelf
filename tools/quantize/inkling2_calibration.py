@@ -112,6 +112,12 @@ def stream(w, dest, bank, query, name, gamma):
     return norm(dest, gamma)
 
 
+def swiglu(gu, cfg, route):
+    g, u = gu[:, 0::2].float(), gu[:, 1::2].float()
+    gc, uc = cfg["mlp_gate_softcap"], cfg["mlp_up_softcap"]
+    return ((gc * (g / gc).tanh()) * g.sigmoid() * (uc * (u / uc).tanh()) * route).to(BF)
+
+
 def layer(tensors, w, stack, bank, cfg, layer_id, queries, device):
     local = layer_id in cfg["local_layer_ids"]
     def gamma(s):
@@ -139,10 +145,8 @@ def layer(tensors, w, stack, bank, cfg, layer_id, queries, device):
         row, slot = torch.where(ids == e)
         if not row.numel():
             continue
-        gu = F.linear(flat[row], expert_weight(tensors, prefix + "w13_weight", e, device)).float()
-        g, u = gu[:, 0::2], gu[:, 1::2]
-        gc, uc = cfg["mlp_gate_softcap"], cfg["mlp_up_softcap"]
-        h = ((gc * (g / gc).tanh()) * g.sigmoid() * (uc * (u / uc).tanh()) * routes[row, slot, None]).to(BF)
+        gu = F.linear(flat[row], expert_weight(tensors, prefix + "w13_weight", e, device))
+        h = swiglu(gu, cfg, routes[row, slot, None])
         active[row, slot] = h
         outputs[row, slot] = F.linear(h, expert_weight(tensors, prefix + "w2_weight", e, device))
     m = outputs.float().sum(1).to(BF).reshape_as(x)

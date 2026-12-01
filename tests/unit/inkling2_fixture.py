@@ -328,6 +328,15 @@ if __name__ == "__main__":
         if len(sys.argv) > 2 and sys.argv[2] == "exl3":
             exl_bundle(directory)
             subprocess.run([sys.argv[1], "exl3", directory], check=True)
+            shard = directory / "packed.safetensors"
+            with shard.open("r+b") as f:
+                size, = struct.unpack("<Q", f.read(8))
+                spec = json.loads(f.read(size))["model.llm.layers.12.mlp.experts.1.w2.mul1"]
+                f.seek(8 + size + spec["data_offsets"][0])
+                f.write(struct.pack("<I", 0x83dcd12d))
+            bad = subprocess.run([sys.argv[1], "exl3", directory], capture_output=True, text=True)
+            if bad.returncode != 1 or "wrong mul24 marker" not in bad.stderr:
+                raise AssertionError(f"不正な expert codebook を検出できません: {bad.stderr}")
             raise SystemExit(0)
         if len(sys.argv) > 2 and sys.argv[2] == "gpu":
             config, quant, tensors = checkpoint(gpu=True)
