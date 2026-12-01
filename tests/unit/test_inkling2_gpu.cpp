@@ -4,7 +4,7 @@
 #include <shelf/models/loaded_model.h>
 
 #include <cstdio>
-#include <map>
+#include <cstring>
 #include <cstdlib>
 #include <string_view>
 
@@ -633,28 +633,6 @@ void decode_attention_state(gpu::GpuArena& arena) {
         dec::attend({q, r, gate, sink, relative, keys, values, new_partial, new_out, position_d, ring, c.window, extent, dim},
                     nullptr);
         const auto want = download(old_out, heads * dim), got = download(new_out, heads * dim);
-        {
-            gpu_ops::attend({q, r, gate, sink, relative, keys, values, nullptr, nullptr, heads, kv_heads, dim, d_rel, extent,
-                             ring, c.window, c.position}, old_out, old_partial, nullptr, 1);
-            dec::attend({q, r, gate, sink, relative, keys, values, new_partial, new_out, position_d, ring, c.window, extent, dim},
-                        nullptr);
-            std::printf("window %d position %d: old repeat %d new repeat %d\n", c.window, c.position,
-                        identical(want, download(old_out, heads * dim)), identical(got, download(new_out, heads * dim)));
-        }
-        if (!identical(want, got)) {
-            std::size_t differing = 0;
-            for (std::size_t i = 0; i < want.size(); ++i) differing += want[i].data != got[i].data;
-            std::printf("attention window %d position %d: %zu of %zu differ\n", c.window, c.position, differing, want.size());
-            const auto pw = download(old_partial, heads * 16 * (dim + 2)), pg = download(new_partial, heads * 16 * (dim + 2));
-            std::map<std::size_t, std::size_t> by_split;
-            for (std::size_t i = 0; i < pw.size(); ++i)
-                if (std::memcmp(&pw[i], &pg[i], 4)) ++by_split[i / (dim + 2)];
-            for (const auto& [slot, n] : by_split)
-                std::printf("head %zu split %zu: %zu partial values differ (max %.9g vs %.9g at lane %d)\n", slot / 16,
-                            slot % 16, n, pw[slot * (dim + 2) + dim], pg[slot * (dim + 2) + dim], dim);
-            for (std::size_t i = 0; i < want.size(); ++i)
-                if (want[i].data != got[i].data) std::printf("out %zu old %04x new %04x\n", i, want[i].data, got[i].data);
-        }
         check(identical(want, got), "decode attention differs");
     }
 }
@@ -680,6 +658,25 @@ void decode_tail(gpu::GpuArena& arena) {
         check(identical(download(old_logits, experts), download(logits, experts)), "decode router logits differ");
         check(identical(download(old_ids, top), download(ids, top)), "decode router ids differ");
         check(identical(download(old_routes, top), download(routes, top)), "decode router weights differ");
+    }
+    // 入力・出力領域を切り替えながら同じ counter を再利用しても、前回の route の完了状態が残らないこと。
+    struct Route { const bf16_t* x; const float* bias; float *logits, *routes; int* ids; float *old_logits, *old_routes; int* old_ids; };
+    auto make_route = [&](const bf16_t* x_in, const float* bias_in) {
+        Route r{x_in, bias_in, buffer<float>(arena, experts), buffer<float>(arena, top), buffer<int>(arena, top),
+                buffer<float>(arena, experts), buffer<float>(arena, top), buffer<int>(arena, top)};
+        hip(gpu_ops::linear(x_in, router, r.old_logits, experts, d, false, 0, nullptr, 1));
+        gpu_ops::route(r.old_logits, bias_in, r.old_ids, r.old_routes, experts, top, 8.f, nullptr, 1);
+        return r;
+    };
+    const std::array<Route, 2> sets{make_route(x, bias),
+                                    make_route(upload<bf16_t>(arena, encoded(noise(d, 107, 1.f))),
+                                               upload<float>(arena, noise(experts, 108, .5f)))};
+    for (const int which : {0, 1, 1, 0, 1, 0, 0}) {
+        const auto& r = sets[which];
+        dec::route({router, r.x, r.bias, r.logits, r.ids, r.routes, counter, 8.f}, nullptr);
+        check(identical(download(r.old_logits, experts), download(r.logits, experts)), "reused router logits differ");
+        check(download(r.old_ids, top) == download(r.ids, top), "reused router ids differ");
+        check(identical(download(r.old_routes, top), download(r.routes, top)), "reused router weights differ");
     }
     const auto weight = upload<bf16_t>(arena, encoded(noise(static_cast<std::size_t>(d) * dec::q_width, 94, .05f)));
     const auto attended = upload<bf16_t>(arena, encoded(noise(dec::q_width, 95, 1.f)));
@@ -876,6 +873,49 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
     check(max_error(last, Row(all.end() - vocab, all.end())) < .001f, "long last-only mismatch");
 }
 
+// decode 経路（実モデル次元のみ有効）の回帰試験。第 0 層が Full Attention の派生チェックポイントでも走る。
+void decode_regressions(const models::LoadedModel& loaded, gpu::GpuArena& arena, const std::array<std::uint32_t, 3>& input) {
+    // 別入力の decode 後に reset しても、先頭 token の logits は新規 executor と byte 単位で一致すること。
+    // 第 0 層の RMS が Q/K/V すべての入力を再計算しないと、前 token の K/V 入力が残って一致しない。
+    auto used = require(loaded.create_inkling2_executor(arena, 4, nullptr));
+    auto pristine = require(loaded.create_inkling2_executor(arena, 4, nullptr));
+    check(used.decode_graph() && pristine.decode_graph(), "decode path is unavailable");
+    for (const std::uint32_t other : {9u, 150000u, 34182u}) require(used.forward(std::span(&other, 1)));
+    used.reset();
+    const auto first = require(used.forward(std::span(input).first(1)));
+    const auto want = require(pristine.forward(std::span(input).first(1)));
+    check(first.size() == want.size() && !std::memcmp(first.data(), want.data(), first.size() * sizeof(float)),
+          "reset after unrelated decode changed the first token logits");
+    check(used.shutdown());
+    check(pristine.shutdown());
+
+    // 異なる token ID・位置・reset を挟んで同じ HIP Graph を再生しても、eager 起動と byte 単位で一致すること。
+    constexpr std::size_t steps = 12;
+    auto graphed = require(loaded.create_inkling2_executor(arena, steps, nullptr));
+    setenv("SHELF_INKLING2_GRAPH", "0", 1);
+    auto eager = loaded.create_inkling2_executor(arena, steps, nullptr);
+    unsetenv("SHELF_INKLING2_GRAPH");
+    check(eager.ok(), "eager decode executor");
+    check(graphed.decode_graph() && !eager.value().decode_graph(), "decode graph toggle");
+    const std::array<std::array<std::uint32_t, steps>, 3> sequences{{
+        {200002, 0, 77, 77, 34182, 123456, 1, 99999, 4, 4, 199999, 2},
+        {2, 150000, 5, 0, 8, 8, 13, 60000, 10, 1, 3, 200004},
+        {9, 9, 9, 1, 0, 15, 2, 7, 5, 120000, 6, 14}}};
+    for (const auto& ids : sequences) {
+        graphed.reset();
+        eager.value().reset();
+        for (const auto& id : ids) {
+            const auto expected = require(eager.value().forward(std::span(&id, 1)));
+            const auto actual = require(graphed.forward(std::span(&id, 1)));
+            check(expected.size() == actual.size() &&
+                  !std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)),
+                  "decode graph replay differs from eager launch");
+        }
+    }
+    check(eager.value().shutdown());
+    check(graphed.shutdown());
+}
+
 void real_end_to_end(const std::string& dir, gpu::GpuArena& arena) {
     const auto host = require(HostCheckpoint::open(dir));
     const auto vocab = host.config().unpadded_vocab;
@@ -910,6 +950,7 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena) {
           "decode graph replay and eager launch logits are not byte-identical");
     check(eager.value().shutdown());
     check(exec.shutdown());
+    decode_regressions(loaded, arena, input);
     Oracle oracle(host);
     for (std::size_t t = 0; t < input.size(); ++t) {
         const auto expected = oracle.token(input[t]);

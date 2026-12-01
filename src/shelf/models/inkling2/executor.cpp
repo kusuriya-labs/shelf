@@ -428,7 +428,7 @@ Status Executor::record(hipStream_t s) {
     namespace dec = decode_ops;
     const auto& c = weights_->config_;
     auto& w = work_;
-    constexpr int d = dec::hidden, mid = dec::intermediate, top = dec::top_k;
+    constexpr int d = dec::hidden;
     const int* const position = reinterpret_cast<const int*>(w.control + 1);
     auto row = [&](int i) { return w.stack + i * d; };
     auto copy = [&](float* to, const float* from, std::size_t n) {
@@ -464,20 +464,17 @@ Status Executor::record(hipStream_t s) {
                 return;
             }
             dec::mix_controlled(w.stack, block + 1, d, addend, w.bank, streams, c.normalize_values, c.norm_eps, s);
-            if (streams.count == 1) {
-            }
             dec::controller_rank(streams, s);
-            if (streams.count == 1) {
-            }
             dec::controller_blend(streams, c.norm_eps, s);
         };
         const int count = v.sliding && !v.pass ? 1 : 3;
         dec::Streams attn{};
         attn.count = count;
         for (int j = 0; j < count; ++j)
-            attn.item[j] = stream_of(j, j, j == 0 ? l.attn_message : l.kv_message + (j - 1) * d,
+            attn.item[j] = stream_of(j, j, !v.pass ? nullptr : j == 0 ? l.attn_message : l.kv_message + (j - 1) * d,
                                      l.attn_norm[j], l.attn_query[j], w.attn + j * d);
-        if (!v.physical) gpu_ops::rms(row(0), l.attn_norm[0], w.attn, d, c.norm_eps, s, 1);
+        if (!v.physical)
+            for (int j = 0; j < count; ++j) gpu_ops::rms(row(0), l.attn_norm[j], w.attn + j * d, d, c.norm_eps, s, 1);
         else mixing(attn, nullptr);
         const bf16_t* const xq = w.attn;
         const bf16_t* const xk = count == 3 ? w.attn + d : xq;

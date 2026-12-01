@@ -110,6 +110,17 @@ ROCm 10.2、Ninja Release、`gfx1201`。全ターゲットのビルドと `ctest
 
 M3 と同じ 4 プロンプト（日本語・英語・コード・推論）で `shelf-compute inkling2` を上限 512 トークンで実行した。すべて EOS `200006` で終了し、独立プロセスの 2 回で出力がバイト一致した。生成数は日本語 232、英語 131、コード 144、推論 176。
 
+## Verifier 差し戻し（`6919c38a`）への修正
+
+- **第 0 層が Full Attention の構成**：第 0 層の RMS を Q だけでなく Q/K/V の全ストリームに対して計算するようにした（以前は K/V 射影が前トークンの作業域を読んでいた）。
+- **null ポインターへのオフセット加算**：`kv_message` の参照は、コントローラーを使う層（`pass != 0`）のときだけ生成する。`-fsanitize=pointer-overflow` で、実モデルの 8 トークン prefill + 1 トークン decode を実行して検出 0 件（修正前は `executor.cpp:478` で `applying non-zero offset 9216 to null pointer` を検出）。
+- **回帰試験**：
+  - `test_inkling2_real_full0_gpu`：実チェックポイントの第 0 層を第 5 層の Full 専用テンソルで差し替えた派生チェックポイント（主 shard は reflink で複製、ヘッダーのみ書き換え。reflink が使えなければ skip）で `test_inkling2_gpu real` を実行する。修正前のコードでは失敗する。
+  - `test_inkling2_gpu` / `test_inkling2_real_gpu`：別入力の decode 後に reset しても先頭 token の logits が新規 executor とバイト一致すること、異なる ID・位置・reset を挟んだ HIP Graph 再生が eager 発行とバイト一致すること（実チェックポイント。合成チェックポイントは融合 decode の次元に合わないため通らない）。
+  - `test_inkling2_gpu`（`decode_tail`）：入力・出力領域を切り替えながら同じカウンターで融合ルーターを繰り返し、汎用経路とバイト一致すること。
+- **整理**：空の `if (streams.count == 1) {}` 2 箇所、未使用の `mid` / `top`、Attention 試験の詳細デバッグ出力を削除した。
+- **再検証**：Release ビルド、`ctest -L '^cpu$'` 164 / 164 PASS、カーネル spill / private 契約 OK（新規 14 カーネル）、`test_inkling2_*` 5 件すべて PASS（skip なし）。`tg` は 128 で 76.90、2,048 で 74.43 tok/s。グラフ再生と eager 発行の生成・`quality` dump はバイト一致、独立 2 回もバイト一致。EOS（`200006`）で終了することを英語・日本語の 2 プロンプトで確認した。A（`ca90c6f4`）との比較は、`corpus.ids` の 128 位置で KL 0.000174、top-1 一致 100%。
+
 ## 解釈と制約
 
 - **ビット一致の範囲**：AttnRes・コントローラー・射影・short conv・Attention の位置状態の各カーネルは、汎用経路の 1 バッチ呼び出しと同じ丸め位置・縮約順を目指し、乱数入力の単体試験ではバイト一致した。調査では、診断用のスイッチ（製品には含めない）で expert を汎用カーネルに戻し、実チェックポイントの短文 `quality` を A と比べた。それでも 5 行目の位置から出力がずれ、平均 KL は 0.0037 になった。1 論理層だけを融合カーネルにした場合も、層によって 17〜219 行目で初めて出力がずれ（ずれない層もあった）、原因は 1 要素の BF16 丸めが 1 ステップ変わる程度の差だった。単体試験の乱数入力ではまれにしか現れない差で、スカラー ALU の超越関数と VALU の結果の違い、縮約の結合順が候補。AttnRes 混合の正規化で原因の 1 つを特定したが、すべての箇所をバイト一致させる作業は行っていない。decode と汎用経路のビット一致は保証せず、`docs/developer/inkling2.md` に反映した。
