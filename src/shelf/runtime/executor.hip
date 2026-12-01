@@ -1,5 +1,6 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
+#include <shelf/kernels/fused/plamo3/megakernel.h>
 #include <shelf/runtime/stream_bridge.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/inference/execution/program_executor.h>
@@ -1118,6 +1119,7 @@ Result<PendingBatch> submit_co_batch(
         !executor.graph_failed &&
         (qsa_graph_enabled || !program_needs_qsa_workspace(*program)) &&
         (plamo ? (plamo_graph_enabled && R == 1u && N == 1u &&
+                  max_visible_tokens <= ::shelf::kernel::kPlamo3MaxVisible &&
                   exec_role == ::shelf::runtime::ExecutionRole::Decode)
                : ((R == 1u && N == 1u && exec_role == ::shelf::runtime::ExecutionRole::Decode) ||
                   verify_graph)) &&
