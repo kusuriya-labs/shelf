@@ -17,6 +17,7 @@ else()
 # Inference engine (raw token IDs in, GENERATED_IDS out).
 add_executable(shelf-compute
     src/apps/compute/hy4_compute.cpp
+    src/apps/compute/inkling2_compute.cpp
     src/apps/compute/main.hip
     src/apps/compute/compute_cli.cpp
     src/apps/compute/single_request.hip
@@ -71,6 +72,7 @@ add_custom_target(shelf-server-stage ALL DEPENDS "${SHELF_SERVER_TARGET}")
 if(SHELF_BUILD_BENCHMARKS AND NOT SHELF_HY4_ONLY)
     add_executable(shelf-bench
         src/apps/bench/main.cpp
+        src/apps/bench/inkling2.cpp
         src/apps/bench/pp.hip
         src/apps/bench/tg.hip
         src/apps/bench/quality.hip

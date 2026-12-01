@@ -1,6 +1,7 @@
 #include <shelf/models/model_weights_factory.h>
 
 #include <shelf/models/hunyuan_dense/model/config.h>
+#include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
@@ -10,6 +11,8 @@
 namespace shelf::models {
 
 ModelFamily model_family(const LoadedModelWeights& loaded) noexcept {
+    if (std::holds_alternative<shelf::inkling2::ModelWeights>(loaded))
+        return ModelFamily::Inkling2;
     if (std::holds_alternative<shelf::hunyuan_dense::ModelWeights>(loaded))
         return ModelFamily::HunyuanDense;
     if (std::holds_alternative<shelf::plamo3::ModelWeights>(loaded)) return ModelFamily::Plamo3;
@@ -35,6 +38,9 @@ Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
         if (!config.ok()) return config.status();
         return ModelFamily::Plamo3;
     }
+    auto inkling = shelf::inkling2::probe_config(model_dir);
+    if (!inkling.ok()) return inkling.status();
+    if (inkling.value()) return ModelFamily::Inkling2;
     auto experts = shelf::qwen35moe::read_declared_num_experts(model_dir);
     if (!experts.ok()) return experts.status();
     auto ple = shelf::qwen_hybrid::has_text_config_key(model_dir, "ple_layer_ids");
@@ -57,6 +63,15 @@ Result<LoadedModelWeights> load_model_weights(
     if (!family.ok()) return family.status();
 
     switch (family.value()) {
+        case ModelFamily::Inkling2: {
+            if (options.stage.enabled || options.load_mtp_layers || options.weights.partition_plan ||
+                !options.load_embedding || !options.load_lm_head || !options.load_final_norm ||
+                options.verify_quantized_payload_crc || options.quantize_lm_head_int8_w32)
+                return Status::unsupported("inkling2: unsupported text weight loading mode", __FILE__, __LINE__);
+            auto weights = shelf::inkling2::ModelWeights::load(model_dir, arena, stream);
+            if (!weights.ok()) return weights.status();
+            return LoadedModelWeights{weights.release()};
+        }
         case ModelFamily::HunyuanDense: {
             if (options.stage.enabled || options.load_mtp_layers || options.weights.partition_plan ||
                 !options.load_embedding || !options.load_lm_head || !options.load_final_norm)

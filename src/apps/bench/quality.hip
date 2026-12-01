@@ -1,4 +1,5 @@
 #include "bench_rope.h"
+#include "inkling2.h"
 #include "quality_core.h"
 
 #include <shelf/core/memory/arena.h>
@@ -292,6 +293,26 @@ int run_quality(int argc, char** argv) {
     if (!parse_args(argc, argv, opts)) {
         print_usage(stderr);
         return 2;
+    }
+
+    const auto inkling = shelf::inkling2::probe_config(opts.model_dir);
+    if (!inkling.ok()) {
+        fprintf(stderr, "%s\n", inkling.status().message().c_str());
+        return 1;
+    }
+    if (inkling.value()) {
+        if (opts.tp != 1 || opts.batch_size != 1 || opts.kv_dtype != shelf::kernel::KVCacheDType::BF16 ||
+            opts.rope_factor != "auto" || opts.dump_prefill || opts.prefill_chunk != 2048 ||
+            opts.page_tokens != 16) {
+            fprintf(stderr, "inkling2 quality requires single GPU, BF16 KV and batch size 1\n");
+            return 2;
+        }
+        return shelf::bench::run_inkling({
+            .kind = shelf::bench::InklingBench::Quality, .model_dir = opts.model_dir,
+            .tokens_file = opts.tokens_file, .device = opts.devices[0], .arena_gib = opts.arena_gib,
+            .context = static_cast<std::size_t>(opts.context), .tokens = static_cast<std::size_t>(opts.positions),
+            .score_start = static_cast<std::size_t>(opts.score_start), .dump = opts.dump_path,
+            .compare = opts.compare_path}, *inkling.value());
     }
 
     if (opts.dump_prefill && (opts.batch_size != 1 || opts.tp != 1 || opts.dump_path.empty() || !opts.compare_path.empty())) {

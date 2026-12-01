@@ -1,4 +1,5 @@
 #include "bench_rope.h"
+#include "inkling2.h"
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
@@ -452,6 +453,27 @@ int run_tg(int argc, char** argv) {
     if (!parse_args(argc, argv, opts)) {
         print_usage(stderr);
         return 2;
+    }
+
+    const auto inkling = shelf::inkling2::probe_config(opts.model_dir);
+    if (!inkling.ok()) {
+        fprintf(stderr, "%s\n", inkling.status().message().c_str());
+        return 1;
+    }
+    if (inkling.value()) {
+        if (opts.tp != 1 || opts.ep != 1 || opts.kv_cache_dtype != "bf16" ||
+            opts.rope_factor != "auto" || !opts.compute_logits || !opts.output.empty() ||
+            !opts.perf_stats_output.empty() || opts.gap_keepalive || opts.prefill_chunk != 128 ||
+            opts.page_tokens != 16) {
+            fprintf(stderr, "inkling2 tg requires single GPU, BF16 KV and logits\n");
+            return 2;
+        }
+        return shelf::bench::run_inkling({
+            .kind = shelf::bench::InklingBench::Decode, .model_dir = opts.model_dir,
+            .tokens_file = opts.tokens_file, .device = opts.devices[0], .arena_gib = opts.arena_gib,
+            .context = static_cast<std::size_t>(opts.context), .tokens = static_cast<std::size_t>(opts.tokens),
+            .warmup = static_cast<std::size_t>(opts.warmup), .offset = static_cast<std::size_t>(opts.tokens_offset),
+            .greedy = opts.mode == "greedy", .dump = {}, .compare = {}}, *inkling.value());
     }
 
     roctx_pause();

@@ -13,6 +13,16 @@ TP、pipeline parallel、MTP、DFlash2、2048 token 超の長文は未対応。
 2B の teacher-forced 比較では CPU BF16 参照との top-1 に不一致がある。
 入力 ID の作り方と測定結果は [PLaMo 3 開発メモ](../developer/plamo3.md) を参照。
 
+## Inkling-2-Mini テキスト実行（実験的）
+
+ROCm から見えるデバイス 0 が `gfx1201` の環境で、`inkling2_loop` チェックポイントと入力トークン ID ファイルを指定する。
+
+```bash
+build/shelf-compute inkling2 /path/to/checkpoint input_ids.txt 4 ARENA_MIB
+```
+
+`ARENA_MIB` には重みと推論状態を収める GPU メモリ容量を MiB 単位の整数で指定する。greedy で最大 `NEW_TOKENS` 個を生成し、`config.json` の EOS を生成した時点で打ち切る。出力の `GENERATED_IDS` には EOS も含む。入力 ID は配布の tokenizer と chat template で作成する。1 シーケンス・BF16 KV の経路で、`--serve-stdio`、prefix cache、複数 GPU、Vision、および DSpark には対応しない。測定方法は [shelf-bench](bench.md#inkling-2-mini) を参照。
+
 ## EXL3-INT8 prefill
 
 gfx1201 の EXL3-INT8（mul24）は、256 行以上の prefill を次の 1 経路で計算する。

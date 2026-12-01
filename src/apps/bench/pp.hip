@@ -1,5 +1,6 @@
 
 #include "bench_rope.h"
+#include "inkling2.h"
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
@@ -403,6 +404,26 @@ int run_pp(int argc, char** argv) {
     if (!parse_args(argc, argv, opts)) {
         print_usage(stderr);
         return 2;
+    }
+
+    const auto inkling = shelf::inkling2::probe_config(opts.model_dir);
+    if (!inkling.ok()) {
+        fprintf(stderr, "%s\n", inkling.status().message().c_str());
+        return 1;
+    }
+    if (inkling.value()) {
+        if (opts.tp != 1 || opts.kv_cache_dtype != "bf16" || opts.rope_factor != "auto" ||
+            !opts.output.empty() || !opts.perf_stats_output.empty() || opts.prefill_chunk ||
+            opts.gap_keepalive || opts.mode != "forward" || opts.page_tokens != 16) {
+            fprintf(stderr, "inkling2 pp requires single GPU, BF16 KV and forward mode\n");
+            return 2;
+        }
+        return shelf::bench::run_inkling({
+            .kind = shelf::bench::InklingBench::Prefill, .model_dir = opts.model_dir,
+            .tokens_file = opts.tokens_file, .device = opts.devices[0], .arena_gib = opts.arena_gib,
+            .context = static_cast<std::size_t>(opts.prompt_tokens),
+            .warmup = static_cast<std::size_t>(opts.warmup), .runs = static_cast<std::size_t>(opts.runs),
+            .offset = static_cast<std::size_t>(opts.tokens_offset), .dump = {}, .compare = {}}, *inkling.value());
     }
 
     if (shelf::qwen35::runtime::semantic_timing_enabled() &&

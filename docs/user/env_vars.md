@@ -30,6 +30,8 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
 | `SHELF_ARENA_VMM` | `0` | runtime | `1` で GPU arena に VMM 割り当て経路を使用する |
+| `SHELF_INKLING2_EXPERTS` | `fast` | Inkling `compute` / `bench` | `fast` は RDNA4 の native 展開、`reference` はソフトウェア展開による比較用経路 |
+| `SHELF_INKLING2_GRAPH` | `1` | Inkling `compute` / `bench` | `1` は 1 トークン decode を HIP Graph で再生する。`0` は同じカーネルを eager で発行する（ビット一致の検証用）。`SHELF_INKLING2_EXPERTS=reference` では decode 融合経路を使わない |
 | `SHELF_KV_POOL_PAGES` | 未設定（自動計算） | compute | 物理 KV pool のページ数を明示指定する（PP 等で全 stage のページ数を揃える用途） |
 | `SHELF_LM_HEAD_INT8` | `1` | compute / bench / runtime | `1` で BF16 の `lm_head` をロード時に INT8 W32 へ量子化する（`--lm-head-int8` と同等） |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式（`--tp-transport` と同等）。`host` は全方向でホスト転送、`auto` と `p2p` は検査を通った方向で peer 転送を使う |

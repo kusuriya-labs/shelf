@@ -2,6 +2,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
+#include <shelf/models/inkling2/executor.h>
 #include <shelf/models/plamo3/weights/model_weights.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
@@ -23,6 +24,7 @@ enum class ModelFamily : std::uint8_t {
     Qwen4Exp,
     Plamo3,
     HunyuanDense,
+    Inkling2,
 };
 
 using LoadedModelWeights = std::variant<
@@ -30,7 +32,8 @@ using LoadedModelWeights = std::variant<
     shelf::qwen35moe::Qwen35MoeModelWeights,
     shelf::qwen35qsa::Qwen35QsaModelWeights,
     shelf::plamo3::ModelWeights,
-    shelf::hunyuan_dense::ModelWeights>;
+    shelf::hunyuan_dense::ModelWeights,
+    shelf::inkling2::ModelWeights>;
 
 ModelFamily model_family(const LoadedModelWeights& loaded) noexcept;
 

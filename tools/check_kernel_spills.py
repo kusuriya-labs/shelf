@@ -26,6 +26,10 @@ KERNELS = {
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
     "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip": "exl3_mul24_prefill_super64_kernel",
     "src/shelf/kernels/optimized/linear/bf16.hip": "gemm_bf16_wmma_smallm_",
+    "src/shelf/models/inkling2/gpu_ops.hip": "inkling2_",
+    "src/shelf/models/inkling2/decode_ops.hip": "inkling2_dec_",
+    "src/shelf/models/inkling2/exl3_decode.hip": "inkling2_exl_",
+    "src/shelf/models/inkling2/dspark.hip": "dspark_",
 }
 
 LIMITS = {
@@ -38,6 +42,10 @@ LIMITS = {
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "exl3_mul24_prefill_super64_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_bf16_wmma_smallm_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "inkling2_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "inkling2_dec_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "inkling2_exl_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "dspark_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {

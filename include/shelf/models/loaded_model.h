@@ -65,6 +65,7 @@ public:
 
     [[nodiscard]]
     ModelFamily family() const noexcept {
+        if (inkling2_ != nullptr) return ModelFamily::Inkling2;
         if (hunyuan_ != nullptr) return ModelFamily::HunyuanDense;
         if (plamo_ != nullptr) return ModelFamily::Plamo3;
         if (qwen4exp_ != nullptr) return ModelFamily::Qwen4Exp;
@@ -159,6 +160,10 @@ public:
         gpu::GpuArena& arena,
         const shelf::qwen35::ExecutorConfig& config) const;
 
+    const shelf::inkling2::ModelWeights& inkling2_weights() const noexcept { return *inkling2_; }
+    Result<shelf::inkling2::Executor> create_inkling2_executor(
+        gpu::GpuArena& arena, std::size_t max_tokens, hipStream_t stream) const;
+
     // True when the checkpoint's own MTP block was loaded. That block is the drafter for
     // speculative decode; a model that was loaded without it has none.
     [[nodiscard]]
@@ -192,6 +197,8 @@ public:
 private:
     LoadedModel() = default;
 
+    std::shared_ptr<const shelf::inkling2::ModelWeights> inkling2_;
+    shelf::qwen_hybrid::QwenHybridConfig inkling2_geometry_;
     struct HunyuanDenseModel {
         shelf::hunyuan_dense::Config config;
         shelf::qwen_hybrid::QwenHybridConfig hybrid;
