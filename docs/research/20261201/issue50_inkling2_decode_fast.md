@@ -116,7 +116,7 @@ M3 と同じ 4 プロンプト（日本語・英語・コード・推論）で `
 - **null ポインターへのオフセット加算**：`kv_message` の参照は、コントローラーを使う層（`pass != 0`）のときだけ生成する。`-fsanitize=pointer-overflow` で、実モデルの 8 トークン prefill + 1 トークン decode を実行して検出 0 件（修正前は `executor.cpp:478` で `applying non-zero offset 9216 to null pointer` を検出）。
 - **回帰試験**：
   - `test_inkling2_real_full0_gpu`：実チェックポイントの第 0 層を第 5 層の Full 専用テンソルで差し替えた派生チェックポイント（主 shard は reflink で複製、ヘッダーのみ書き換え。reflink が使えなければ skip）で `test_inkling2_gpu real` を実行する。修正前のコードでは失敗する。
-  - `test_inkling2_gpu` / `test_inkling2_real_gpu`：別入力の decode 後に reset しても先頭 token の logits が新規 executor とバイト一致すること、異なる ID・位置・reset を挟んだ HIP Graph 再生が eager 発行とバイト一致すること（実チェックポイント。合成チェックポイントは融合 decode の次元に合わないため通らない）。
+  - `test_inkling2_real_gpu`（`test_inkling2_real_full0_gpu` でも同じ関数が走る）：別入力の decode 後に reset しても先頭 token の logits が新規 executor とバイト一致すること、異なる ID・位置・reset を挟んだ HIP Graph 再生が eager 発行とバイト一致すること（融合 decode は実モデルの次元でのみ有効で、合成チェックポイントでは通らないため実チェックポイントで行う）。
   - `test_inkling2_gpu`（`decode_tail`）：入力・出力領域を切り替えながら同じカウンターで融合ルーターを繰り返し、汎用経路とバイト一致すること。
 - **整理**：空の `if (streams.count == 1) {}` 2 箇所、未使用の `mid` / `top`、Attention 試験の詳細デバッグ出力を削除した。
 - **再検証**：Release ビルド、`ctest -L '^cpu$'` 164 / 164 PASS、カーネル spill / private 契約 OK（新規 14 カーネル）、`test_inkling2_*` 5 件すべて PASS（skip なし）。`tg` は 128 で 76.90、2,048 で 74.43 tok/s。グラフ再生と eager 発行の生成・`quality` dump はバイト一致、独立 2 回もバイト一致。EOS（`200006`）で終了することを英語・日本語の 2 プロンプトで確認した。A（`ca90c6f4`）との比較は、`corpus.ids` の 128 位置で KL 0.000174、top-1 一致 100%。
