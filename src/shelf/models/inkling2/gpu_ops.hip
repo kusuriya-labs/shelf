@@ -928,21 +928,22 @@ __global__ void inkling2_flash_prefill(Attention a, bf16_t* out, int batch) {
 #if defined(__gfx1201__)
     constexpr int heads = 3, qtile = 16, ktile = 32, dim = 128, lags = 48;
     __shared__ __align__(16) bf16_t keys[ktile][dim + 8], values[dim][ktile + 8];
-    __shared__ __align__(16) bf16_t biases[heads][qtile][lags], weights[2][heads][qtile][ktile];
+    __shared__ __align__(16) bf16_t biases[heads][qtile][lags], weights[3][heads][qtile][ktile];
     const int i = threadIdx.x, lane = i & 15, half = (i >> 4) & 1, head = i / 32;
     const int kv = blockIdx.y, first = blockIdx.x * qtile;
     const int row = first + lane, pos = a.position + row, end = a.position + min(first + qtile, batch);
     const int query = row * a.q_heads + kv * heads + head;
     const int oldest = a.window ? max(0, a.position + first + 1 - a.window) : 0;
     const int begin = a.window ? max(0, pos + 1 - a.window) : 0;
-    Frag r{};
+    Frag r{}, ar{};
     float maximum = 0.f, denom = 1.f;
     if (row < batch) {
         maximum = a.sink[query];
         #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            r[e] = static_cast<short>(__float_as_uint(a.r[query * 16 + half * 4 + e]) >> 16);
-            r[e + 4] = static_cast<short>(__float_as_uint(a.r[query * 16 + half * 4 + e + 8]) >> 16);
+        for (int e = 0; e < 8; ++e) {
+            const int d = half * 4 + (e & 3) + (e / 4) * 8;
+            r[e] = static_cast<short>(__float_as_uint(a.r[query * 16 + d]) >> 16);
+            ar[e] = r[e] & 0x7fff;
         }
     }
     Acc result[dim / 16]{};
@@ -968,17 +969,30 @@ __global__ void inkling2_flash_prefill(Attention a, bf16_t* out, int batch) {
             #pragma unroll
             for (int l = 0; l < lags; l += 16) {
                 const int lag = lag0 + l + lane;
-                Frag rel{};
+                Frag rel{}, absrel{};
                 if (lag >= 0 && lag < a.extent) {
                     #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        rel[e] = a.relative[(half * 4 + e) * a.extent + lag].data;
-                        rel[e + 4] = a.relative[(half * 4 + e + 8) * a.extent + lag].data;
+                    for (int e = 0; e < 8; ++e) {
+                        const int d = half * 4 + (e & 3) + (e / 4) * 8;
+                        rel[e] = a.relative[d * a.extent + lag].data;
+                        absrel[e] = rel[e] & 0x7fff;
                     }
                 }
                 const auto v = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(rel, r, Acc{});
+                const auto mag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(absrel, ar, Acc{});
                 #pragma unroll
-                for (int e = 0; e < 8; ++e) biases[head][lane][l + half * 8 + e] = encode(v[e]);
+                for (int e = 0; e < 8; ++e) {
+                    const int index = lag0 + l + half * 8 + e;
+                    const float err = mag[e] * 0x1p-18f;
+                    float b = v[e];
+                    if (row < batch && index >= 0 && index < a.extent &&
+                        encode(b - err).data != encode(b + err).data) {
+                        b = 0;
+                        #pragma unroll
+                        for (int d = 0; d < 16; ++d) b += a.r[query * 16 + d] * value(a.relative[d * a.extent + index]);
+                    }
+                    biases[head][lane][l + half * 8 + e] = encode(b);
+                }
             }
         }
         __syncthreads();
@@ -1001,7 +1015,7 @@ __global__ void inkling2_flash_prefill(Attention a, bf16_t* out, int batch) {
                     fragment(keys[j * 16 + lane], k), q, scores[j]);
             }
         }
-        float next = maximum;
+        float peak = -INFINITY;
         #pragma unroll
         for (int j = 0; j < ktile / 16; ++j) {
             #pragma unroll
@@ -1011,40 +1025,46 @@ __global__ void inkling2_flash_prefill(Attention a, bf16_t* out, int batch) {
                 const bool visible = row < batch && base + t >= begin && base + t <= pos;
                 const float score = visible ? scores[j][e] * 0.08838834764831845f + bias : -INFINITY;
                 scores[j][e] = score;
-                next = fmaxf(next, score);
+                peak = fmaxf(peak, score);
             }
         }
-        next = fmaxf(next, __shfl_xor(next, 16, 32));
+        peak = fmaxf(peak, __shfl_xor(peak, 16, 32));
+        if (peak == -INFINITY) peak = maximum;
+        const float next = fmaxf(peak, maximum);
         const float previous = expf(maximum - next);
+        const float gain = expf(peak - next);
         float total = 0.f;
         #pragma unroll
         for (int j = 0; j < ktile / 16; ++j) {
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int t = j * 16 + half * 8 + e;
-                const float p = expf(scores[j][e] - next);
+                const float p = expf(scores[j][e] - peak);
                 const auto hi = encode(p);
+                const float rem = p - value(hi);
+                const auto lo = encode(rem);
                 weights[0][head][lane][t] = hi;
-                weights[1][head][lane][t] = encode(p - value(hi));
+                weights[1][head][lane][t] = lo;
+                weights[2][head][lane][t] = encode(rem - value(lo));
                 total += p;
             }
         }
-        denom = denom * previous + (total + __shfl_xor(total, 16, 32));
+        denom = denom * previous + gain * (total + __shfl_xor(total, 16, 32));
         maximum = next;
         __syncthreads();
         #pragma unroll
-        for (int d = 0; d < dim / 16; ++d) result[d] *= previous;
-        #pragma unroll
-        for (int j = 0; j < ktile; j += 16) {
-            const int k = j + half * 4;
-            const auto p_hi = fragment(weights[0][head][lane], k);
-            const auto p_lo = fragment(weights[1][head][lane], k);
+        for (int d = 0; d < dim / 16; ++d) {
+            Acc tile{};
             #pragma unroll
-            for (int d = 0; d < dim / 16; ++d) {
+            for (int j = 0; j < ktile; j += 16) {
+                const int k = j + half * 4;
                 const auto v = fragment(values[d * 16 + lane], k);
-                result[d] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(v, p_hi, result[d]);
-                result[d] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(v, p_lo, result[d]);
+                #pragma unroll
+                for (int term = 0; term < 3; ++term)
+                    tile = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                        v, fragment(weights[term][head][lane], k), tile);
             }
+            result[d] = result[d] * previous + tile * gain;
         }
         __syncthreads();
     }
