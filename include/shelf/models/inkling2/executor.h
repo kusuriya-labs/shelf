@@ -64,7 +64,10 @@ public:
                                    std::size_t max_tokens, hipStream_t stream);
     Result<std::vector<float>> forward(std::span<const std::uint32_t> tokens,
                                        Output output = Output::All);
-    void reset() noexcept { position_ = 0; }
+    void reset() noexcept { position_ = 0; features_.clear(); }
+    // SHELF_INKLING2_FEATURES=1: per position the DSpark taps (partials after visits 4, 22, 40 and the final norm output).
+    bool tracing() const noexcept { return trace_; }
+    const std::vector<std::uint16_t>& features() const noexcept { return features_; }
     std::size_t position() const noexcept { return position_; }
     std::size_t kv_bytes() const noexcept { return kv_bytes_; }
     bool fast_experts() const noexcept { return fast_experts_; }
@@ -109,6 +112,7 @@ private:
         std::int32_t *row_token, *route_token, *route_row;
         int* exl_tiles;
         float* exl_partial;
+        bf16_t* feat;
         std::uint8_t *exl_xrot, *exl_acc;
         std::int8_t* exl_plane;
         float* exl_rowscale;
@@ -124,7 +128,8 @@ private:
     std::size_t exl_accum_ = 0, exl_xrot_bytes_ = 0, exl_acc_bytes_ = 0;
     bool fast_experts_ = false;
     bool decode_ = false;
-    bool failed_ = false;
+    bool failed_ = false, trace_ = false;
+    std::vector<std::uint16_t> features_;
     std::unique_ptr<DecodeGraph> graph_;
 };
 

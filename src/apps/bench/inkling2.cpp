@@ -5,6 +5,7 @@
 #include <shelf/models/loaded_model.h>
 
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 
 namespace shelf::bench {
@@ -106,17 +107,52 @@ Status time(Executor& exec, const InklingOptions& opts, std::span<const std::uin
         auto out = exec.forward(prompt, Executor::Output::Last);
         if (!out.ok()) return out.status();
         report("TG_PREFILL", prompt.size(), prefill_begin);
+        std::vector<std::uint32_t> sequence(prompt.begin(), prompt.end());
         Clock::time_point begin;
         for (std::size_t i = 0; i < opts.warmup + opts.tokens; ++i) {
             if (!finite(out.value())) return invalid("inkling2: non-finite decode logits");
             if (i == opts.warmup) begin = Clock::now();
             const auto id = opts.greedy ? quality::argmax(out.value().data(), out.value().size())
                                         : tokens[opts.context + i];
+            sequence.push_back(id);
             out = exec.forward(std::span(&id, 1), Executor::Output::Last);
             if (!out.ok()) return out.status();
         }
         report("TG", opts.tokens, begin);
         if (!finite(out.value())) return invalid("inkling2: non-finite decode logits");
+        const char* trace = std::getenv("SHELF_INKLING2_TRACE_FILE");
+        if (exec.tracing() && trace) {
+            sequence.push_back(quality::argmax(out.value().data(), out.value().size()));
+            const auto& features = exec.features();
+            FILE* file = std::fopen(trace, "wb");
+            if (!file) return invalid("inkling2: cannot open trace file");
+            const std::uint32_t header[4] = {2304, static_cast<std::uint32_t>(sequence.size()),
+                                            static_cast<std::uint32_t>(prompt.size()), 0};
+            const bool wrote = std::fwrite("PSFEAT01", 1, 8, file) == 8 && std::fwrite(header, sizeof(header), 1, file) == 1 &&
+                               std::fwrite(sequence.data(), sizeof(std::uint32_t), sequence.size(), file) == sequence.size() &&
+                               std::fwrite(features.data(), sizeof(std::uint16_t), features.size(), file) == features.size();
+            if (std::fclose(file) != 0 || !wrote) return invalid("inkling2: cannot write trace file");
+            std::printf("TRACE_TOKENS=%zu\nTRACE_FEATURE_ROWS=%zu\n", sequence.size(), features.size() / (4 * 2304));
+            // Exactness of a batched verify pass: 8 rows at a time through the multi-row path against the
+            // argmax of the single-token decode path that produced the sequence.
+            exec.reset();
+            auto first = exec.forward(prompt, Executor::Output::Last);
+            if (!first.ok()) return first.status();
+            std::size_t rows = 0, mismatch = 0;
+            auto compare = [&](std::span<const float> logits, std::size_t target) {
+                ++rows;
+                mismatch += quality::argmax(logits.data(), logits.size()) != sequence[target];
+            };
+            compare(first.value(), prompt.size());
+            for (std::size_t i = prompt.size(); i + 8 < sequence.size(); i += 8) {
+                const auto verify = exec.forward(std::span<const std::uint32_t>(sequence).subspan(i, 8), Executor::Output::All);
+                if (!verify.ok()) return verify.status();
+                const auto vocab = verify.value().size() / 8;
+                for (std::size_t r = 0; r < 8; ++r)
+                    compare(std::span(verify.value()).subspan(r * vocab, vocab), i + r + 1);
+            }
+            std::printf("VERIFY_ROWS=%zu\nVERIFY_ARGMAX_MISMATCH=%zu\n", rows, mismatch);
+        }
     }
     return Status::make_ok();
 }

@@ -1,0 +1,50 @@
+{
+ "en1": {
+  "text": "Explain in about 300 words how a transformer language model generates text, step by step.",
+  "tokens": 31
+ },
+ "en2": {
+  "text": "Write a short story of about 300 words about a lighthouse keeper who discovers a message in a bottle.",
+  "tokens": 37
+ },
+ "en3": {
+  "text": "Describe the main differences between TCP and UDP and when each should be used. Use about 250 words.",
+  "tokens": 35
+ },
+ "en4": {
+  "text": "Give a detailed explanation of how photosynthesis works, in about 300 words.",
+  "tokens": 29
+ },
+ "ja1": {
+  "text": "Transformer 言語モデルがテキストを生成する仕組みを、約 400 字で順を追って説明してください。",
+  "tokens": 49
+ },
+ "ja2": {
+  "text": "灯台守が瓶に入った手紙を見つける短い物語を、約 400 字で書いてください。",
+  "tokens": 45
+ },
+ "ja3": {
+  "text": "TCP と UDP の主な違いと、それぞれを使う場面を約 400 字で説明してください。",
+  "tokens": 46
+ },
+ "ja4": {
+  "text": "光合成の仕組みを、約 400 字で詳しく説明してください。",
+  "tokens": 36
+ },
+ "code1": {
+  "text": "Write a Python function that merges overlapping intervals, with a docstring and three unit tests.",
+  "tokens": 33
+ },
+ "code2": {
+  "text": "Implement a least-recently-used cache class in Python with get and put methods, and explain its complexity.",
+  "tokens": 35
+ },
+ "code3": {
+  "text": "Write a C++ function that reverses a singly linked list iteratively, and show a small main that tests it.",
+  "tokens": 38
+ },
+ "code4": {
+  "text": "Write a Python script that reads a CSV file and prints the average of each numeric column.",
+  "tokens": 32
+ }
+}

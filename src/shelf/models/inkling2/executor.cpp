@@ -275,6 +275,7 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
         else if (value == "rotated") out.exl_experts_mode_ = 2;
         else return invalid("inkling2: invalid SHELF_INKLING2_EXL3_EXPERTS");
     }
+    if (const char* trace = std::getenv("SHELF_INKLING2_FEATURES")) out.trace_ = std::string_view(trace) == "1";
     out.batch_ = std::min<std::size_t>(max_tokens, chunk_size);
     out.plan_ = visits(c);
     auto layout = [&](std::byte* memory) {
@@ -336,6 +337,7 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
                 take(w.exl_plane, std::size_t{3072} * 3072); take(w.exl_rowscale, b);
             }
         }
+        if (out.trace_) take(w.feat, b * 4 * d);
         take(w.logits, std::min<std::size_t>(b, logits_tile) * (c.exl3 ? out.weights_->lm_head_.rows : c.unpadded_vocab));
         out.kv_bytes_ = 0;
         for (const Visit& visit : out.plan_) {
@@ -401,6 +403,7 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
     int block = 0;
     const bool grouped = b >= 16 && fast_experts_ && !c.exl3;
     for (const auto& v : plan_) {
+        const int visit = static_cast<int>(&v - plan_.data());
         const auto& l = weights_->layers_[v.physical];
         auto& state = state_[v.cache_slot];
         constexpr int prelude_block = Config::core_start / Config::block_layers;
@@ -516,7 +519,19 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
         }
         conv(w.mlp_out, {l.mlp_conv, nullptr, state.mlp_conv, d, static_cast<int>(c.kernel), 0},
              pos, attn_conv, v.starts_block ? nullptr : row(block), row(block), s, b);
+        if (trace_ && (visit == 4 || visit == 22 || visit == 40))
+            tap(row(block), w.feat + (visit == 4 ? 0 : visit == 22 ? 1 : 2) * d, b, 4 * d, d, s);
     }
+    if (trace_)
+        for (int base = 0; base < b; base += logits_tile) {
+            const int count = std::min(logits_tile, b - base);
+            mix(w.stack + base * d, block + 1, nullptr, weights_->output_query_, w.mixed,
+                weights_->norm_, w.mlp, d, c.normalize_values, c.norm_eps, s, count, stride);
+            status = hip_status(hipMemcpy2DAsync(w.feat + base * 4 * d + 3 * d, 4 * d * sizeof(bf16_t), w.mlp,
+                                                 d * sizeof(bf16_t), d * sizeof(bf16_t), count,
+                                                 hipMemcpyDeviceToDevice, s), "inkling2 tap final norm");
+            if (!status.ok()) return status;
+        }
     if (!logits) return Status::make_ok();
     const int first = output == Output::All ? 0 : b - 1;
     for (int base = first; base < b; base += logits_tile) {
@@ -656,6 +671,7 @@ Status Executor::record(hipStream_t s) {
                    c.norm_eps, s, 1);
     int block = 0;
     for (const auto& v : plan_) {
+        const int visit = static_cast<int>(&v - plan_.data());
         const auto& l = weights_->layers_[v.physical];
         auto& state = state_[v.cache_slot];
         constexpr int prelude_block = Config::core_start / Config::block_layers;
@@ -766,6 +782,8 @@ Status Executor::record(hipStream_t s) {
             dec::expert_gate_up(w.mlp, l.gate_up, w.experts, w.routes, w.active, c.gate_softcap, c.up_softcap, s);
             dec::expert_down(w.active, l.down, w.experts, {residual, attn_conv, row(block), tail_conv}, s);
         }
+        if (trace_ && (visit == 4 || visit == 22 || visit == 40))
+            gpu_ops::tap(row(block), w.feat + (visit == 4 ? 0 : visit == 22 ? 1 : 2) * d, 1, 4 * d, d, s);
     }
     dec::Streams head{};
     head.count = 1;
@@ -773,6 +791,11 @@ Status Executor::record(hipStream_t s) {
     head.item[0].norm = weights_->norm_;
     head.item[0].out = w.mlp;
     dec::mix(w.stack, block + 1, d, nullptr, head, c.normalize_values, c.norm_eps, s);
+    if (trace_) {
+        auto status = hip_status(hipMemcpyAsync(w.feat + 3 * d, w.mlp, d * sizeof(bf16_t), hipMemcpyDeviceToDevice, s),
+                                 "inkling2 tap final norm");
+        if (!status.ok()) return status;
+    }
     if (c.exl3) {
         auto status = exl_linear(w.mlp, weights_->lm_head_, w.logits, c.logit_softcap, 1, s);
         if (!status.ok()) return status;
@@ -807,7 +830,14 @@ Result<std::vector<float>> Executor::forward(std::span<const std::uint32_t> toke
         const auto chunk = tokens.subspan(i, std::min<std::size_t>(batch_, tokens.size() - i));
         auto* logits = all ? result.data() + i * c.unpadded_vocab
                           : i + chunk.size() == tokens.size() ? result.data() : nullptr;
-        const auto status = step(chunk, position_ + i, output, logits);
+        auto status = step(chunk, position_ + i, output, logits);
+        if (status.ok() && trace_) {
+            const auto at = features_.size();
+            features_.resize(at + chunk.size() * 4 * c.hidden);
+            status = hip_status(hipMemcpyAsync(features_.data() + at, work_.feat, chunk.size() * 4 * c.hidden * sizeof(bf16_t),
+                                               hipMemcpyDeviceToHost, stream_), "inkling2 download features");
+            if (status.ok()) status = hip_status(hipStreamSynchronize(stream_), "inkling2 features");
+        }
         if (!status.ok()) {
             failed_ = true;
             const auto drained = execution_status(stream_);

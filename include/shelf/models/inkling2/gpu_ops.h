@@ -46,6 +46,8 @@ void exl_plan(const int* tiles, const int* routes, const int* counts, std::uint3
 hipError_t exl_experts(const bf16_t* x, ExpertPlanes w, const ExpertPlan& plan, bf16_t* grouped, float* out,
                        int batch, int top, bool broadcast, hipStream_t stream);
 void finish_linear(float* x, int n, float cap, hipStream_t stream);
+// rows x width F32 values (already BF16 representable) -> BF16 rows with a destination stride.
+void tap(const float* x, bf16_t* dst, int rows, int dst_stride, int width, hipStream_t stream);
 
 struct Attention {
     const float *q, *r, *gate, *sink;

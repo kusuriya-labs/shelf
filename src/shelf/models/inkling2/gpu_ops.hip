@@ -1108,6 +1108,11 @@ __global__ void inkling2_combine(const T* x, float* out, int width, int top_k) {
 
 unsigned grid(int d) { return (static_cast<unsigned>(d) + threads - 1) / threads; }
 
+__global__ void inkling2_tap(const float* x, bf16_t* dst, int dst_stride, int width) {
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i < width) dst[static_cast<std::size_t>(blockIdx.y) * dst_stride + i] = encode(x[static_cast<std::size_t>(blockIdx.y) * width + i]);
+}
+
 __global__ void inkling2_finish_linear(float* x, int n, float cap) {
     const int i = blockIdx.x * threads + threadIdx.x;
     if (i < n) x[i] = cap ? soft(x[i], cap) : bf(x[i]);
@@ -1193,6 +1198,10 @@ hipError_t exl_experts(const bf16_t* x, ExpertPlanes w, const ExpertPlan& plan, 
     }
     inkling2_gather<<<dim3(grid(w.n), batch * top), threads, 0, s>>>(grouped, plan.route_row, out, w.n);
     return hipGetLastError();
+}
+
+void tap(const float* x, bf16_t* dst, int rows, int dst_stride, int width, hipStream_t s) {
+    inkling2_tap<<<dim3(grid(width), rows), threads, 0, s>>>(x, dst, dst_stride, width);
 }
 
 void finish_linear(float* x, int n, float cap, hipStream_t s) {
