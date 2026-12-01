@@ -56,6 +56,14 @@ Result<std::optional<Config>> probe_config(const std::string& dir) {
             t.value("final_norm_pre_affine", false) || t.value("scoring_func", "sigmoid") != "sigmoid")
             return Status::unsupported("inkling2: unsupported text topology", __FILE__, __LINE__);
         Config c{};
+        if (root.contains("quantization_config") &&
+            root.at("quantization_config").value("quant_method", "") == "exl3") {
+            const auto& q = root.at("quantization_config");
+            if (q.value("codebook", "") != "mul1" || q.value("out_scales", "") != "always" ||
+                q.at("bits") != 4 || q.at("head_bits") != 6)
+                return Status::unsupported("inkling2: unsupported EXL3 recipe", __FILE__, __LINE__);
+            c.exl3 = true;
+        }
         c.hidden = dimension(t, "hidden_size");
         c.vocab = dimension(t, "vocab_size");
         c.intermediate = dimension(t, "intermediate_size");

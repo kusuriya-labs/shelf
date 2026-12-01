@@ -23,6 +23,16 @@ struct Conv {
     int width, taps, head_dim;
 };
 
+struct ExpertPlanes {
+    const void *trellis, *suh, *svh;
+    std::uint32_t n, k;
+};
+
+hipError_t exl_experts(const bf16_t* x, ExpertPlanes w, const int* ids, std::uint32_t* rows,
+                       std::int32_t* tokens, bf16_t* grouped, float* out, int top,
+                       bool broadcast, hipStream_t stream);
+void finish_linear(float* x, int n, float cap, hipStream_t stream);
+
 struct Attention {
     const float *q, *r, *gate, *sink;
     const bf16_t* relative;

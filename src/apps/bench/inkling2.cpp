@@ -139,7 +139,8 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
     std::printf("INKLING_EXPERTS=%s\nINKLING_LOAD_SECONDS=%.9f\nINKLING_CONTEXT=%zu\n"
                 "INKLING_WEIGHTS_BYTES=%zu\nINKLING_KV_BYTES=%zu\nINKLING_OTHER_STATE_BYTES=%zu\n"
                 "INKLING_ARENA_COMMITTED_BYTES=%zu\nINKLING_VRAM_DELTA_BYTES=%zu\n",
-                exec.value().fast_experts() ? "fast" : "reference", load_sec, opts.context, weights, kv,
+                cfg.exl3 ? "exl3_mul24" : exec.value().fast_experts() ? "fast" : "reference",
+                load_sec, opts.context, weights, kv,
                 arena.used() - weights - kv, arena.committed(), free_before > free_after ? free_before - free_after : 0);
     return opts.kind == InklingBench::Quality ? score(exec.value(), opts, tokens, cfg.unpadded_vocab, start)
                                                : time(exec.value(), opts, tokens);

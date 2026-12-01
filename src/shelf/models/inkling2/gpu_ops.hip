@@ -1,4 +1,5 @@
 #include <shelf/models/inkling2/gpu_ops.h>
+#include <shelf/kernels/fused/exl3/grouped.h>
 
 namespace shelf::inkling2::gpu_ops {
 namespace {
@@ -343,6 +344,50 @@ __global__ void inkling2_combine(const float* x, float* out, int width, int top_
 
 unsigned grid(int d) { return (static_cast<unsigned>(d) + threads - 1) / threads; }
 
+__global__ void inkling2_finish_linear(float* x, int n, float cap) {
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i < n) x[i] = cap ? soft(x[i], cap) : bf(x[i]);
+}
+
+__global__ void inkling2_groups(std::uint32_t* rows, std::int32_t* tokens, int top, bool broadcast) {
+    const int i = threadIdx.x;
+    if (i < top) {
+        rows[i] = 1;
+        tokens[i * kernel::kExl3W16A16RowTile] = broadcast ? 0 : i;
+    }
+    if (i == top) rows[top] = top;
+}
+
+__global__ void inkling2_gather(const bf16_t* x, float* y, int n) {
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i < n) y[blockIdx.y * n + i] = value(x[blockIdx.y * kernel::kExl3W16A16RowTile * n + i]);
+}
+
+}
+
+hipError_t exl_experts(const bf16_t* x, ExpertPlanes w, const int* ids, std::uint32_t* rows,
+                       std::int32_t* tokens, bf16_t* grouped, float* out, int top,
+                       bool broadcast, hipStream_t s) {
+    inkling2_groups<<<1, threads, 0, s>>>(rows, tokens, top, broadcast);
+    if (auto err = hipGetLastError(); err != hipSuccess) return err;
+    kernel::Exl3GemmArgs args{};
+    args.trellis = w.trellis; args.suh = w.suh; args.svh = w.svh;
+    args.k = args.input_row_stride = w.k;
+    args.out_features = args.output_row_stride = w.n;
+    args.input = x; args.output = grouped; args.ka = 4;
+    args.group_rows = rows; args.group_count = rows + top;
+    args.group_expert = reinterpret_cast<const std::uint32_t*>(ids);
+    args.row_token = tokens;
+    args.trellis_batch_stride = static_cast<std::uint64_t>(w.k) * w.n / 2;
+    args.suh_batch_stride = 2 * w.k; args.svh_batch_stride = 2 * w.n;
+    auto err = kernel::launch_exl3_mul24_grouped(args, 1, w.n / kernel::kExl3W16A16OutBlock, top, s);
+    if (err != hipSuccess) return err;
+    inkling2_gather<<<dim3(grid(w.n), top), threads, 0, s>>>(grouped, out, w.n);
+    return hipGetLastError();
+}
+
+void finish_linear(float* x, int n, float cap, hipStream_t s) {
+    inkling2_finish_linear<<<grid(n), threads, 0, s>>>(x, n, cap);
 }
 
 void rms(const float* x, const bf16_t* norm, float* out, int d, float eps, hipStream_t s) {

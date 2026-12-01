@@ -28,6 +28,8 @@ private:
         const bf16_t *k_conv, *v_conv, *k_taps, *v_taps, *router;
         std::array<gpu_ops::Controller, 4> controllers;
         gpu_ops::Packed gate_up, down;
+        std::array<weights::MatrixWeight, 4> projections;
+        std::array<gpu_ops::ExpertPlanes, 2> exl_experts{};
     };
 
     Config config_{};
@@ -69,6 +71,11 @@ private:
         float *attn_out, *conv_out, *mlp_out, *router, *routes, *gate_up, *down, *logits;
         bf16_t *attn, *mlp, *pair, *attended, *active;
         int* experts;
+        std::int8_t* codes;
+        float *scales, *accum;
+        bf16_t* grouped;
+        std::uint32_t* group_rows;
+        std::int32_t* row_token;
     } work_{};
 
     std::shared_ptr<const ModelWeights> weights_;

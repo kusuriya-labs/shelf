@@ -70,6 +70,24 @@ def shard_tensors(path):
         return result
 
 
+def check_finite(name, spec):
+    import numpy as np
+    dtype, shape, path, pos = spec
+    masks = {'BF16': ('<u2', 0x7f80), 'F16': ('<u2', 0x7c00), 'F32': ('<u4', 0x7f800000)}
+    if dtype not in masks:
+        return
+    typ, mask = masks[dtype]
+    with path.open('rb') as f:
+        f.seek(pos)
+        remaining = math.prod(shape)
+        while remaining:
+            n = min(remaining, 1 << 20)
+            values = np.fromfile(f, dtype=typ, count=n)
+            if len(values) != n or ((values & mask) == mask).any():
+                raise ValueError(f'非有限値または短い tensor: {name}')
+            remaining -= n
+
+
 def validate(root):
     root = Path(root).resolve(strict=True)
     config = read_json(safe_path(root, 'config.json'))
@@ -93,8 +111,8 @@ def validate(root):
         if not weight_map:
             raise ValueError('tensor がありません')
     for path in root.rglob('*.safetensors'):
-        if any(name.endswith('.s0') for name in shard_tensors(safe_path(root, str(path.relative_to(root))))):
-            raise ValueError(f'.s0 は使用できません: {path}')
+        if any(name.endswith(('.s0', '.mcg')) for name in shard_tensors(safe_path(root, str(path.relative_to(root))))):
+            raise ValueError(f'.s0 / .mcg は使用できません: {path}')
     tensors = {}
     for shard in set(weight_map.values()):
         path = safe_path(root, shard)
@@ -112,6 +130,9 @@ def validate(root):
     prefixes = {name[:-len(s)] for name in tensors for s in suffixes if name.endswith(s)}
     if not prefixes:
         raise ValueError('EXL3 tensor がありません')
+    if config.get('model_type') == 'inkling2_loop':
+        for name, spec in tensors.items():
+            check_finite(name, spec)
     for prefix in sorted(prefixes):
         if any(prefix + s not in tensors for s in suffixes):
             raise ValueError(f'EXL3 tensor が不足しています: {prefix}')

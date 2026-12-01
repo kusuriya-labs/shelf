@@ -46,6 +46,20 @@ python tools/quantize/shelf_quantize.py validate /path/to/output
 
 目安として、R9700 の `Qwen3.5-2B-BF16` を 4.0 bpw、既定 calibration、8 スレッドで変換した実測では、形式検査まで 16 分 40 秒、VRAM の観測最大約 9.6 GB、作業領域の観測最大約 15.6 GB、出力約 2.6 GB、ホストメモリの最大 RSS 約 33.4 GB だった。使用量は 2 秒間隔の観測値である。出力の整形時には出力先に一時的なコピーも作られるため、出力先にも余裕を持たせる。モデルや環境によって必要量と所要時間は変わる。
 
+### Inkling-2-Mini のテキスト重み
+
+`tools/quantize/inkling2_quantize.py` は `thinkingmachines/Inkling-2-Mini` の配布形式を入力に取る。CUDA 環境では [EXL3-INT8_Quantizer](https://github.com/jyohukuchan/EXL3-INT8_Quantizer/tree/3f3c34137b7f7db01a6faeceeaa64fb377bcd906) の依存パッケージを用意し、そのリポジトリで `python quantize.py build-ext --backend cuda` を実行する。`PYTHONPATH` にその `exl3_int8` ディレクトリを指定し、Shelf 側で以下を実行する。
+
+```bash
+EXL3_BACKEND=cuda PYTHONPATH=/path/to/EXL3-INT8_Quantizer/exl3_int8 \
+  python tools/quantize/inkling2_quantize.py --model /path/to/Inkling-2-Mini \
+    --work /path/to/calibration-work --output /path/to/new-bundle
+```
+
+既定の校正は同梱コーパスの 128 行 × 256 トークン。Core は同じ物理層を３回訪問し、各回の実活性を記録する。expert の入力は実際に選ばれたトークンに限る。未訪問の expert が残る場合は同じ標準コーパスから 1,024 トークンの行を追加し、それでも観測できない場合は層・expert 番号を表示して停止する。作業用ディスクには各訪問の活性を一時保存するため、出力サイズより大きな空き容量が必要になる。
+
+出力は Q/K/V/O とインターリーブ済み expert `w13`・`w2` が 4 bpw、`unembed` が 6 bpw。`hf_quant_config.json` は入力のパラメーター名と論理形状を検査するため保持する。実行形式は `config.json` と各射影の `mul1` マーカーで判定する。
+
 ### Ngram4 / Ngram5 の同時変換
 
 N-gram table を持つ対応 checkpoint では、変換コマンドに `--ngram ngram4` または `--ngram ngram5` を追加すると、table も量子化して同じ出力に含めて検査する（N-gram の対象 tensor がない checkpoint には指定しない）。事前に C 共有ライブラリをビルドしておく。

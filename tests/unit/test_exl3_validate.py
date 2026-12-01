@@ -56,6 +56,18 @@ class ValidateTest(unittest.TestCase):
         self.items['x.s0'] = ('F16', [1], bytes(2))
         self.rejected()
 
+    def test_mcg(self):
+        self.items['x.mcg'] = self.items['x.mul1']
+        self.rejected()
+
+    def test_inkling_nonfinite(self):
+        (self.root / 'config.json').write_text(json.dumps(
+            {'model_type': 'inkling2_loop', 'quantization_config': {'quant_method': 'exl3'}}))
+        for dtype, value in [('F16', 0xfc00), ('BF16', 0x7fc1), ('F32', 0x7f800000)]:
+            with self.subTest(dtype=dtype):
+                self.items['retained'] = (dtype, [1], struct.pack('<I' if dtype == 'F32' else '<H', value))
+                self.rejected()
+
     def test_unindexed_s0(self):
         self.write()
         header = json.dumps({'x.s0': {'dtype': 'F16', 'shape': [1], 'data_offsets': [0, 2]}}).encode()

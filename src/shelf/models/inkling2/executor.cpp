@@ -1,4 +1,7 @@
 #include <shelf/models/inkling2/executor.h>
+#include <shelf/kernels/fused/exl3/rotate_quantize.h>
+#include <shelf/kernels/optimized/linear/exl3_mul24.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <algorithm>
 #include <cmath>
@@ -52,6 +55,7 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
     const std::string root = "model.llm.";
     std::map<std::string, gpu::DeviceAllocationView> allocations;
     for (const auto& [name, spec] : host.plan()) {
+        if (spec.scheme == Scheme::Exl3) continue;
         auto bytes = host.bytes(name);
         if (!bytes.ok()) return bytes.status();
         if (spec.scheme == Scheme::Nvfp4 &&
@@ -90,7 +94,40 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
     };
     auto status = matrix("embed.weight", out.embedding_);
     if (!status.ok()) return status;
-    status = matrix("unembed.weight", out.lm_head_);
+    auto exl_matrix = [&](const std::string& stem, weights::MatrixWeight& w) -> Status {
+        auto load = [&](const char* suffix, gpu::Tensor& dst) -> Status {
+            const auto name = root + stem + suffix;
+            const auto& shape = host.plan().at(name).shape;
+            const auto bytes = host.bytes(name).value();
+            auto view = arena.allocate_aligned(bytes.size(), 16);
+            if (!view.ok()) return view.status();
+            auto tensor = gpu::Tensor::create<std::uint16_t>(view.value(), {bytes.size() / 2}, {1});
+            if (!tensor.ok()) return tensor.status();
+            dst = tensor.release();
+            std::vector<std::uint16_t> packed;
+            const void* src = bytes.data();
+            if (shape.size() == 3) {
+                w.cols = w.k_padded = shape[0] * 16;
+                w.rows = shape[1] * 16;
+                w.exl3_ka = shape[2] / 16;
+                packed.resize(bytes.size() / 2);
+                if (!quantization::exl3::exl3_tiles_to_nmajor(
+                        reinterpret_cast<const std::uint16_t*>(src), shape[0], shape[1], w.exl3_ka,
+                        packed.data(), 4)) return invalid("inkling2: invalid trellis");
+                src = packed.data();
+            }
+            return hip_status(hipMemcpy(dst.data<void>(), src, bytes.size(), hipMemcpyHostToDevice),
+                              "inkling2 EXL3 upload");
+        };
+        w.encoding = weights::MatrixEncoding::Exl3;
+        weights::apply_default_compute_spec(w);
+        auto st = load(".trellis", w.codes);
+        if (st.ok()) st = load(".suh", w.exl3_suh);
+        if (st.ok()) st = load(".svh", w.exl3_svh);
+        if (st.ok()) st = load(".mul1", w.exl3_marker);
+        return st;
+    };
+    status = c.exl3 ? exl_matrix("unembed", out.lm_head_) : matrix("unembed.weight", out.lm_head_);
     if (!status.ok()) return status;
     auto ptr = [&](const std::string& name) { return allocations.at(root + name).data(); };
     auto fp = [&](const std::string& name) { return static_cast<const float*>(ptr(name)); };
@@ -112,8 +149,17 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
         if (c.local[i]) l.attn_norm.fill(b("attn_norm.weight"));
         else l.attn_norm = {b("q_input_norm.weight"), b("k_input_norm.weight"), b("v_input_norm.weight")};
         l.mlp_norm = b("mlp_norm.weight");
-        l.q = b("attn.wq_du.weight"); l.k = b("attn.wk_dv.weight"); l.v = b("attn.wv_dv.weight");
-        l.r = b("attn.wr_du.weight"); l.o = b("attn.wo_ud.weight");
+        if (c.exl3) {
+            const std::array names{"wq_du", "wk_dv", "wv_dv", "wo_ud"};
+            for (unsigned j = 0; j < names.size(); ++j) {
+                status = exl_matrix(prefix + "attn." + names[j], l.projections[j]);
+                if (!status.ok()) return status;
+            }
+        } else {
+            l.q = b("attn.wq_du.weight"); l.k = b("attn.wk_dv.weight"); l.v = b("attn.wv_dv.weight");
+            l.o = b("attn.wo_ud.weight");
+        }
+        l.r = b("attn.wr_du.weight");
         l.gate = b("attn.gate_attn.weight"); l.sink = b("attn.attn_sink_proj.weight");
         l.q_scale = b("attn.q_l2_clip.scale"); l.r_scale = b("attn.rel_l2_clip.scale");
         l.relative = b("attn.rel_logits_proj.proj");
@@ -144,8 +190,30 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
                                    nv ? fp(name + "_amax") : nullptr,
                                    nv ? fp(name + "_outer_scale_denominator") : nullptr, rows, cols};
         };
-        l.gate_up = packed("w13", 2 * c.intermediate, c.hidden);
-        l.down = packed("w2", c.hidden, c.intermediate);
+        if (!c.exl3) {
+            l.gate_up = packed("w13", 2 * c.intermediate, c.hidden);
+            l.down = packed("w2", c.hidden, c.intermediate);
+        } else for (unsigned j = 0; j < 2; ++j) {
+            auto& w = l.exl_experts[j];
+            w.k = j ? c.intermediate : c.hidden;
+            w.n = j ? c.hidden : 2 * c.intermediate;
+            for (const std::string part : {"trellis", "suh", "svh"}) {
+                auto name = [&](unsigned e) {
+                    return root + prefix + "mlp.experts." + std::to_string(e) + (j ? ".w2." : ".w13.") + part;
+                };
+                const auto stride = host.bytes(name(0)).value().size();
+                auto view = arena.allocate_aligned(c.experts * stride, 16);
+                if (!view.ok()) return view.status();
+                auto* dest = static_cast<std::byte*>(view.value().data());
+                (part == "suh" ? w.suh : part == "svh" ? w.svh : w.trellis) = dest;
+                for (unsigned e = 0; e < c.experts; ++e) {
+                    const auto bytes = host.bytes(name(e)).value();
+                    status = hip_status(hipMemcpy(dest + e * stride, bytes.data(), stride, hipMemcpyHostToDevice),
+                                        "inkling2 expert upload");
+                    if (!status.ok()) return status;
+                }
+            }
+        }
     }
     return out;
 }
@@ -186,7 +254,15 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
         take(w.attn_out, d); take(w.conv_out, d); take(w.mlp_out, d);
         take(w.router, c.experts); take(w.experts, c.top_k); take(w.routes, c.top_k);
         take(w.gate_up, 2 * c.intermediate * c.top_k); take(w.active, c.intermediate * c.top_k);
-        take(w.down, d * c.top_k); take(w.logits, c.unpadded_vocab);
+        take(w.down, d * c.top_k);
+        if (c.exl3) {
+            const auto k = std::max(q, d);
+            take(w.codes, k); take(w.scales, k / 128);
+            take(w.accum, std::max<std::size_t>(out.weights_->lm_head_.rows, k));
+            take(w.grouped, kernel::kExl3W16A16RowTile * c.top_k * std::max(d, 2 * c.intermediate));
+            take(w.group_rows, c.top_k + 1); take(w.row_token, kernel::kExl3W16A16RowTile * c.top_k);
+        }
+        take(w.logits, c.exl3 ? out.weights_->lm_head_.rows : c.unpadded_vocab);
         out.kv_bytes_ = 0;
         for (const Visit& visit : out.plan_) {
             auto& state = out.state_[visit.cache_slot];
@@ -219,6 +295,17 @@ Status Executor::step(std::uint32_t token, int pos, bool emit) {
     };
     auto project = [&](const bf16_t* x, const bf16_t* matrix, float* out, int n, int k) {
         linear(x, matrix, out, n, k, true, 0, s);
+    };
+    auto exl = [&](const bf16_t* x, const weights::MatrixWeight& m, float* dst, float cap = 0) {
+        const auto k = m.cols, n = m.rows;
+        auto err = kernel::launch_exl3_mul24_rotate_quantize(x, k, m.exl3_suh.data<uint16_t>(),
+            w.codes, w.scales, 1, k, k, k / 128 * sizeof(float), s);
+        if (err == hipSuccess) err = kernel::launch_exl3_mul24_gemm(w.codes, w.scales, k,
+            k / 128 * sizeof(float), m.codes.data<uint16_t>(), m.exl3_ka, w.accum, 1, n, k, 1, s);
+        if (err == hipSuccess) err = kernel::launch_exl3_mul24_rotate_out(w.accum, m.exl3_svh.data<uint16_t>(),
+            dst, kernel::Exl3OutputDType::F32, 1, n, n, 1, s);
+        if (err == hipSuccess) finish_linear(dst, n, cap, s);
+        return hip_status(err, "inkling2 mul24 projection");
     };
     auto mixed = [&](int n, const float* add, const float* query, const bf16_t* norm, bf16_t* out) {
         mix(w.stack, n, add, query, w.mixed, norm, out, d, c.normalize_values, c.norm_eps, s);
@@ -260,12 +347,21 @@ Status Executor::step(std::uint32_t token, int pos, bool emit) {
         }
         const Heads h = v.sliding ? c.swa : c.full;
         const int qwidth = h.query * h.dim, kvwidth = h.kv * h.dim;
-        project(xq, l.q, w.q, qwidth, d);
+        if (c.exl3) {
+            auto st = exl(xq, l.projections[0], w.q);
+            if (!st.ok()) return st;
+        } else project(xq, l.q, w.q, qwidth, d);
         project(xq, l.r, w.r, h.query * c.d_rel, d);
         project(xq, l.gate, w.gate, qwidth, d);
         project(xq, l.sink, w.sink, h.query, d);
-        project(xk, l.k, w.k, kvwidth, d);
-        project(xv, l.v, w.v, kvwidth, d);
+        if (c.exl3) {
+            auto st = exl(xk, l.projections[1], w.k);
+            if (st.ok()) st = exl(xv, l.projections[2], w.v);
+            if (!st.ok()) return st;
+        } else {
+            project(xk, l.k, w.k, kvwidth, d);
+            project(xv, l.v, w.v, kvwidth, d);
+        }
         if (!v.sliding) {
             project(xk, l.k_taps, w.k_taps, h.kv * c.kernel, d);
             project(xv, l.v_taps, w.v_taps, h.kv * c.kernel, d);
@@ -283,7 +379,10 @@ Status Executor::step(std::uint32_t token, int pos, bool emit) {
                 static_cast<int>(h.kv), static_cast<int>(h.dim), static_cast<int>(c.d_rel),
                 static_cast<int>(v.sliding ? c.window : c.extent), state.capacity,
                 v.sliding ? state.capacity : 0, pos}, w.attended, s);
-        project(w.attended, l.o, w.attn_out, d, qwidth);
+        if (c.exl3) {
+            auto st = exl(w.attended, l.projections[3], w.attn_out);
+            if (!st.ok()) return st;
+        } else project(w.attended, l.o, w.attn_out, d, qwidth);
         float* attn_conv = v.starts_block ? row(++block) : w.conv_out;
         conv(w.attn_out, {l.attn_conv, nullptr, state.attn_conv, d, static_cast<int>(c.kernel), 0},
              pos, nullptr, nullptr, attn_conv, s);
@@ -291,15 +390,24 @@ Status Executor::step(std::uint32_t token, int pos, bool emit) {
         if (v.pass) blend_stream(l, 3, w.mlp);
         linear(w.mlp, l.router, w.router, c.experts, d, false, 0, s);
         route(w.router, l.router_bias, w.experts, w.routes, c.experts, top, c.route_scale, s);
-        packed_linear(w.mlp, l.gate_up, w.experts, w.gate_up, top, true, s, fast_experts_);
+        if (c.exl3) {
+            auto st = hip_status(exl_experts(w.mlp, l.exl_experts[0], w.experts, w.group_rows, w.row_token,
+                                             w.grouped, w.gate_up, top, true, s), "inkling2 mul24 w13");
+            if (!st.ok()) return st;
+        } else packed_linear(w.mlp, l.gate_up, w.experts, w.gate_up, top, true, s, fast_experts_);
         swiglu(w.gate_up, w.routes, w.active, mid, top, c.gate_softcap, c.up_softcap, s);
-        packed_linear(w.active, l.down, w.experts, w.down, top, false, s, fast_experts_);
+        if (c.exl3) {
+            auto st = hip_status(exl_experts(w.active, l.exl_experts[1], w.experts, w.group_rows, w.row_token,
+                                             w.grouped, w.down, top, false, s), "inkling2 mul24 w2");
+            if (!st.ok()) return st;
+        } else packed_linear(w.active, l.down, w.experts, w.down, top, false, s, fast_experts_);
         combine(w.down, w.mlp_out, d, top, s);
         conv(w.mlp_out, {l.mlp_conv, nullptr, state.mlp_conv, d, static_cast<int>(c.kernel), 0},
              pos, attn_conv, v.starts_block ? nullptr : row(block), row(block), s);
     }
     if (emit) {
         mixed(block + 1, nullptr, weights_->output_query_, weights_->norm_, w.mlp);
+        if (c.exl3) return exl(w.mlp, weights_->lm_head_, w.logits, c.logit_softcap);
         linear(w.mlp, weights_->lm_head_.bf16.data<bf16_t>(), w.logits, c.unpadded_vocab, d, false, c.logit_softcap, s);
     }
     return Status::make_ok();
