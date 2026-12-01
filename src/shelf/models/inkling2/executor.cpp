@@ -1,5 +1,9 @@
 #include <shelf/models/inkling2/executor.h>
+#include <shelf/models/inkling2/exl3_decode.h>
+#include <shelf/kernels/fused/exl3/rotate_out.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
+#include <shelf/kernels/fused/exl3/row_prepare.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/workspace.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
@@ -256,13 +260,20 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     if (!path || std::string_view(path) == "fast") out.fast_experts_ = true;
     else if (std::string_view(path) != "reference") return invalid("inkling2: invalid SHELF_INKLING2_EXPERTS");
     const auto& c = out.weights_->config_;
-    out.decode_ = out.fast_experts_ && !c.exl3 && decode_ops::supports(c);
+    out.decode_ = out.fast_experts_ && decode_ops::supports(c);
     const char* graph = std::getenv("SHELF_INKLING2_GRAPH");
     if (graph && std::string_view(graph) != "0" && std::string_view(graph) != "1")
         return invalid("inkling2: invalid SHELF_INKLING2_GRAPH");
     if (out.decode_ && (!graph || std::string_view(graph) == "1")) {
         out.graph_ = std::make_unique<DecodeGraph>();
         out.graph_->device = weights_device;
+    }
+    if (const char* mode = std::getenv("SHELF_INKLING2_EXL3_EXPERTS")) {
+        const std::string_view value(mode);
+        if (value == "plain") out.exl_experts_mode_ = 0;
+        else if (value == "fused") out.exl_experts_mode_ = 1;
+        else if (value == "rotated") out.exl_experts_mode_ = 2;
+        else return invalid("inkling2: invalid SHELF_INKLING2_EXL3_EXPERTS");
     }
     out.batch_ = std::min<std::size_t>(max_tokens, chunk_size);
     out.plan_ = visits(c);
@@ -310,9 +321,20 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
             out.exl_accum_ = std::max(b * k, std::min<std::size_t>(b, logits_tile) * rows);
             take(w.accum, out.exl_accum_);
             take(w.grouped, tiles * 16 * std::max<std::size_t>(d, 2 * c.intermediate));
-            take(w.group_expert, tiles); take(w.group_rows, tiles); take(w.group_count, 1);
+            take(w.group_expert, tiles); take(w.group_rows, tiles); take(w.group_count, 1); take(w.group_begin, c.experts);
+            if (out.exl_experts_mode_ > 1) { take(w.pre_codes, tiles * 16 * std::max<std::size_t>(d, 2 * c.intermediate)); take(w.pre_scales, tiles * 16 * std::max<std::size_t>(d, 2 * c.intermediate) / 128); }
             take(w.row_token, tiles * 16); take(w.route_token, tiles * 16); take(w.route_row, b * c.top_k);
             take(w.exl_tiles, tiles + 1);
+            take(w.exl_partial, 4 * 8 * 3072);
+            if (b >= 256) {
+                const auto layout = kernel::exl3_detail::mul24::make_workspace_layout(
+                    static_cast<std::uint32_t>(b), 3072, 3072, std::uint64_t{1} << 40, std::uint64_t{1} << 40,
+                    std::uint64_t{1} << 40);
+                out.exl_xrot_bytes_ = layout.xrot_bytes;
+                out.exl_acc_bytes_ = layout.accum_bytes;
+                take(w.exl_xrot, layout.xrot_bytes); take(w.exl_acc, layout.accum_bytes);
+                take(w.exl_plane, std::size_t{3072} * 3072); take(w.exl_rowscale, b);
+            }
         }
         take(w.logits, std::min<std::size_t>(b, logits_tile) * (c.exl3 ? out.weights_->lm_head_.rows : c.unpadded_vocab));
         out.kv_bytes_ = 0;
@@ -360,16 +382,7 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
         if (launch == hipSuccess) launch = linear(x, matrix, out, n, k, round, 0, s, b);
     };
     auto exl = [&](const bf16_t* x, const weights::MatrixWeight& m, float* dst, float cap = 0, int rows = -1) {
-        const auto k = m.cols, n = m.rows;
-        const auto r = static_cast<std::uint32_t>(rows < 0 ? b : rows);
-        auto err = kernel::launch_exl3_mul24_rotate_quantize(x, k, m.exl3_suh.data<uint16_t>(),
-            w.codes, w.scales, r, k, k, k / 128 * sizeof(float), s);
-        if (err == hipSuccess) err = kernel::launch_exl3_mul24_gemm(w.codes, w.scales, k,
-            k / 128 * sizeof(float), m.codes.data<uint16_t>(), m.exl3_ka, w.accum, r, n, k, 1, s);
-        if (err == hipSuccess) err = kernel::launch_exl3_mul24_rotate_out(w.accum, m.exl3_svh.data<uint16_t>(),
-            dst, kernel::Exl3OutputDType::F32, r, n, n, 1, s);
-        if (err == hipSuccess) finish_linear(dst, static_cast<int>(r * n), cap, s);
-        return hip_status(err, "inkling2 mul24 projection");
+        return exl_linear(x, m, dst, cap, rows < 0 ? b : rows, s);
     };
     auto mixed = [&](int n, const float* add, const float* query, const bf16_t* norm, bf16_t* out) {
         mix(w.stack, n, add, query, w.mixed, norm, out, d, c.normalize_values, c.norm_eps, s, b);
@@ -467,9 +480,10 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
         if (c.exl3) {
             group_experts(w.experts, w.expert_routes, w.expert_counts, w.exl_tiles, c.experts, b, top, 16, s);
             exl_plan(w.exl_tiles, w.expert_routes, w.expert_counts, w.group_expert, w.group_rows, w.group_count,
-                     w.row_token, w.route_token, w.route_row, b, top, c.experts, s);
-            const ExpertPlan plan{w.group_expert, w.group_rows, w.group_count, w.row_token, w.route_token, w.route_row,
-                                  static_cast<int>(c.experts + b * top / 16 + 1)};
+                     w.group_begin, w.row_token, w.route_token, w.route_row, b, top, c.experts, s);
+            const ExpertPlan plan{w.group_expert, w.group_rows, w.group_count, w.group_begin, w.row_token, w.route_token,
+                                  w.route_row, w.pre_codes, w.pre_scales,
+                                  static_cast<int>(c.experts + b * top / 16 + 1), b >= 32 ? exl_experts_mode_ : 0};
             auto st = hip_status(exl_experts(w.mlp, l.exl_experts[0], plan, w.grouped, w.expert_out, b, top, true, s),
                                  "inkling2 mul24 w13");
             if (!st.ok()) return st;
@@ -531,6 +545,55 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
     return Status::make_ok();
 }
 
+Status Executor::exl_linear(const bf16_t* x, const weights::MatrixWeight& m, float* dst, float cap, int rows,
+                            hipStream_t s) {
+    auto& w = work_;
+    const auto k = m.cols, n = m.rows, r = static_cast<std::uint32_t>(rows);
+    if (rows >= 256 && w.exl_plane && n % 256 == 0 && k % 64 == 0) return exl_dense(x, m, dst, cap, rows, s);
+    auto err = kernel::launch_exl3_mul24_rotate_quantize(x, k, m.exl3_suh.data<uint16_t>(),
+        w.codes, w.scales, r, k, k, k / 128 * sizeof(float), s);
+    if (err == hipSuccess) err = kernel::launch_exl3_mul24_gemm(w.codes, w.scales, k,
+        k / 128 * sizeof(float), m.codes.data<uint16_t>(), m.exl3_ka, w.accum, r, n, k, 1, s);
+    if (err == hipSuccess) err = kernel::launch_exl3_mul24_rotate_out(w.accum, m.exl3_svh.data<uint16_t>(),
+        dst, kernel::Exl3OutputDType::F32, r, n, n, 1, s);
+    if (err == hipSuccess) gpu_ops::finish_linear(dst, static_cast<int>(r * n), cap, s);
+    return hip_status(err, "inkling2 mul24 projection");
+}
+
+// Prefill-sized rows: one activation scale per row (rows with a dominant group keep their per-group codes), the
+// trellis is expanded once into a dense INT8 plane and an INT8 WMMA tile multiplies all rows.
+Status Executor::exl_dense(const bf16_t* x, const weights::MatrixWeight& m, float* dst, float cap, int rows,
+                           hipStream_t s) {
+    namespace mul24 = kernel::exl3_detail::mul24;
+    auto& w = work_;
+    const std::uint32_t k = m.cols, n = m.rows, r = rows;
+    const auto layout = mul24::make_workspace_layout(r, n, k, exl_xrot_bytes_, exl_acc_bytes_, std::size_t{3072} * 3072);
+    if (!layout.fits || layout.chunk_rows < r) return invalid("inkling2: EXL3 dense workspace");
+    auto* codes = reinterpret_cast<std::int8_t*>(w.exl_xrot + layout.codes_offset);
+    auto* scales = reinterpret_cast<float*>(w.exl_xrot + layout.scales_offset);
+    auto* slots = reinterpret_cast<std::int32_t*>(w.exl_xrot + layout.slots_offset);
+    auto* count = reinterpret_cast<std::uint32_t*>(w.exl_xrot + layout.count_offset);
+    auto* codes_f = reinterpret_cast<std::int8_t*>(w.exl_xrot + layout.flagged_codes_offset);
+    auto* scales_f = reinterpret_cast<float*>(w.exl_xrot + layout.flagged_scales_offset);
+    auto* acc = reinterpret_cast<std::int32_t*>(w.exl_acc + layout.yprime_offset);
+    auto* flagged = reinterpret_cast<float*>(w.exl_acc + layout.flagged_yprime_offset);
+    const std::uint32_t cap_rows = static_cast<std::uint32_t>(kernel::exl3_mul24_flag_cap(r));
+    const auto* trellis = m.codes.data<std::uint16_t>();
+    const auto* svh = m.exl3_svh.data<std::uint16_t>();
+    auto err = kernel::launch_exl3_mul24_rotate_quantize(x, k, m.exl3_suh.data<std::uint16_t>(), codes, scales, r, k,
+        layout.code_stride, layout.scale_stride_bytes, s, count);
+    if (err == hipSuccess) err = kernel::launch_exl3_mul24_rowscale_fused(codes, scales, w.exl_rowscale, slots, count,
+        codes_f, scales_f, r, cap_rows, k, layout.code_stride, layout.scale_stride_bytes, .5f, s);
+    if (err == hipSuccess) err = kernel::launch_exl3_mul24_recon_super64(trellis, m.exl3_ka, w.exl_plane, n, k, s);
+    if (err == hipSuccess) err = kernel::launch_exl3_mul24_prefill_super64(codes, w.exl_plane, acc, r, n, k, s);
+    if (err == hipSuccess) err = kernel::launch_exl3_mul24_gemm(codes_f, scales_f, layout.code_stride,
+        layout.scale_stride_bytes, trellis, m.exl3_ka, flagged, cap_rows, n, k, 1, s, count);
+    if (err == hipSuccess) err = kernel::launch_exl3_mul24_rotate_out_i32(acc, w.exl_rowscale, slots, flagged, svh,
+        dst, kernel::Exl3OutputDType::F32, r, n, n, s);
+    if (err == hipSuccess) gpu_ops::finish_linear(dst, static_cast<int>(r * n), cap, s);
+    return hip_status(err, "inkling2 mul24 dense projection");
+}
+
 Status Executor::decode(std::uint32_t token, int pos, float* logits) {
     const std::array<std::uint32_t, 2> control{token, static_cast<std::uint32_t>(pos)};
     auto status = hip_status(hipMemcpyAsync(work_.control, control.data(), sizeof(control),
@@ -578,6 +641,17 @@ Status Executor::record(hipStream_t s) {
         return hip_status(hipMemcpyAsync(to, from, n * sizeof(float), hipMemcpyDeviceToDevice, s),
                           "inkling2 copy stack");
     };
+    auto exl_task = [&](const bf16_t* x, const weights::MatrixWeight& m, float* out, float* partial, int splits) {
+        return exl3_decode::Task{x, m.exl3_suh.data<std::uint16_t>(), m.exl3_svh.data<std::uint16_t>(),
+                                 reinterpret_cast<const std::uint32_t*>(m.codes.data<std::uint16_t>()), nullptr, 0, 0, 0,
+                                 partial, out, static_cast<int>(m.rows), static_cast<int>(m.cols), splits, 0.f};
+    };
+    auto exl_expert = [&](const bf16_t* x, const gpu_ops::ExpertPlanes& plane, const int* id, float* partial, int splits) {
+        return exl3_decode::Task{x, static_cast<const std::uint16_t*>(plane.suh), static_cast<const std::uint16_t*>(plane.svh),
+                                 static_cast<const std::uint32_t*>(plane.trellis), id,
+                                 static_cast<std::uint64_t>(plane.k) * plane.n / 8, plane.k, plane.n, partial, nullptr,
+                                 static_cast<int>(plane.n), static_cast<int>(plane.k), splits, 0.f};
+    };
     gpu_ops::embed(weights_->embedding_.bf16.data<bf16_t>(), w.control, weights_->embed_norm_, row(0), d,
                    c.norm_eps, s, 1);
     int block = 0;
@@ -623,17 +697,29 @@ Status Executor::record(hipStream_t s) {
         const bf16_t* const xk = count == 3 ? w.attn + d : xq;
         const bf16_t* const xv = count == 3 ? w.attn + 2 * d : xq;
         dec::Tasks tasks;
-        tasks.add(l.q, xq, w.q, dec::q_width, d, true);
+        if (!c.exl3) tasks.add(l.q, xq, w.q, dec::q_width, d, true);
         tasks.add(l.r, xq, w.r, dec::q_heads * dec::d_rel, d, true);
         tasks.add(l.gate, xq, w.gate, dec::q_width, d, true);
         tasks.add(l.sink, xq, w.sink, dec::q_heads, d, true);
-        tasks.add(l.k, xk, w.k, dec::kv_width, d, true);
-        tasks.add(l.v, xv, w.v, dec::kv_width, d, true);
+        if (!c.exl3) {
+            tasks.add(l.k, xk, w.k, dec::kv_width, d, true);
+            tasks.add(l.v, xv, w.v, dec::kv_width, d, true);
+        }
         if (!v.sliding) {
             tasks.add(l.k_taps, xk, w.k_taps, dec::kv_heads * dec::taps, d, true);
             tasks.add(l.v_taps, xv, w.v_taps, dec::kv_heads * dec::taps, d, true);
         }
         dec::project(tasks, s);
+        if (c.exl3) {
+            exl3_decode::Tasks qkv;
+            qkv.add(exl_task(xq, l.projections[0], w.q, w.exl_partial, 3));
+            qkv.add(exl_task(xk, l.projections[1], w.k, w.exl_partial + 3 * dec::q_width, 3));
+            qkv.add(exl_task(xv, l.projections[2], w.v, w.exl_partial + 3 * (dec::q_width + dec::kv_width), 3));
+            auto status = hip_status(exl3_decode::gemm(qkv, false, s), "inkling2 EXL3 qkv gemm");
+            if (!status.ok()) return status;
+            status = hip_status(exl3_decode::project(qkv, s), "inkling2 EXL3 qkv output");
+            if (!status.ok()) return status;
+        }
         const float alpha = v.sliding ? 0.f : c.log_scaling_alpha;
         dec::prepare({w.k, w.v, v.sliding ? nullptr : w.k_taps, v.sliding ? nullptr : w.v_taps, w.q, w.r,
                       l.k_conv, l.v_conv, l.q_scale, l.r_scale, state.k_conv, state.v_conv, state.key,
@@ -643,7 +729,15 @@ Status Executor::record(hipStream_t s) {
                      w.attended, position, state.capacity, v.sliding ? state.capacity : 0,
                      static_cast<int>(v.sliding ? c.window : c.extent), dec::head_dim}, s);
         float* const attn_conv = v.starts_block ? row(++block) : w.conv_out;
-        dec::output_projection(l.o, w.attended, attn_conv, {l.attn_conv, state.attn_conv, position, static_cast<int>(c.kernel)}, s);
+        if (c.exl3) {
+            exl3_decode::Tasks o;
+            o.add(exl_task(w.attended, l.projections[3], attn_conv, w.exl_partial, 4));
+            auto status = hip_status(exl3_decode::gemm(o, false, s), "inkling2 EXL3 o gemm");
+            if (!status.ok()) return status;
+            status = hip_status(exl3_decode::project_conv(o, {l.attn_conv, state.attn_conv, position,
+                                                            static_cast<int>(c.kernel)}, s), "inkling2 EXL3 o output");
+            if (!status.ok()) return status;
+        } else dec::output_projection(l.o, w.attended, attn_conv, {l.attn_conv, state.attn_conv, position, static_cast<int>(c.kernel)}, s);
         dec::Streams mlp{};
         mlp.count = 1;
         mlp.item[0] = stream_of(0, 3, v.pass ? l.attn_message + d : nullptr, l.mlp_norm, l.mlp_query, w.mlp);
@@ -651,8 +745,27 @@ Status Executor::record(hipStream_t s) {
         dec::route({l.router, w.mlp, l.router_bias, w.router, w.experts, w.routes, w.counter, c.route_scale}, s);
         const dec::Conv tail_conv{l.mlp_conv, state.mlp_conv, position, static_cast<int>(c.kernel)};
         const float* const residual = v.starts_block ? nullptr : row(block);
-        dec::expert_gate_up(w.mlp, l.gate_up, w.experts, w.routes, w.active, c.gate_softcap, c.up_softcap, s);
-        dec::expert_down(w.active, l.down, w.experts, {residual, attn_conv, row(block), tail_conv}, s);
+        if (c.exl3) {
+            exl3_decode::Tasks gate_up, down;
+            for (int slot = 0; slot < dec::top_k; ++slot) {
+                gate_up.add(exl_expert(w.mlp, l.exl_experts[0], w.experts + slot, w.exl_partial + slot * 2 * dec::hidden, 2));
+                down.add(exl_expert(w.active + slot * dec::intermediate, l.exl_experts[1], w.experts + slot,
+                                    w.exl_partial + slot * 3 * dec::hidden, 3));
+            }
+            auto status = hip_status(exl3_decode::gemm(gate_up, true, s), "inkling2 EXL3 w13 gemm");
+            if (!status.ok()) return status;
+            status = hip_status(exl3_decode::project_swiglu(gate_up, w.routes, w.active, c.gate_softcap, c.up_softcap, s),
+                                "inkling2 EXL3 w13 output");
+            if (!status.ok()) return status;
+            status = hip_status(exl3_decode::gemm(down, true, s), "inkling2 EXL3 w2 gemm");
+            if (!status.ok()) return status;
+            status = hip_status(exl3_decode::project_combine(down, {residual, attn_conv, row(block), tail_conv}, s),
+                                "inkling2 EXL3 w2 output");
+            if (!status.ok()) return status;
+        } else {
+            dec::expert_gate_up(w.mlp, l.gate_up, w.experts, w.routes, w.active, c.gate_softcap, c.up_softcap, s);
+            dec::expert_down(w.active, l.down, w.experts, {residual, attn_conv, row(block), tail_conv}, s);
+        }
     }
     dec::Streams head{};
     head.count = 1;
@@ -660,10 +773,15 @@ Status Executor::record(hipStream_t s) {
     head.item[0].norm = weights_->norm_;
     head.item[0].out = w.mlp;
     dec::mix(w.stack, block + 1, d, nullptr, head, c.normalize_values, c.norm_eps, s);
-    dec::Tasks logits;
-    logits.add(weights_->lm_head_.bf16.data<bf16_t>(), w.mlp, w.logits, static_cast<int>(c.unpadded_vocab), d,
-               false, c.logit_softcap);
-    dec::project(logits, s);
+    if (c.exl3) {
+        auto status = exl_linear(w.mlp, weights_->lm_head_, w.logits, c.logit_softcap, 1, s);
+        if (!status.ok()) return status;
+    } else {
+        dec::Tasks logits;
+        logits.add(weights_->lm_head_.bf16.data<bf16_t>(), w.mlp, w.logits, static_cast<int>(c.unpadded_vocab), d,
+                   false, c.logit_softcap);
+        dec::project(logits, s);
+    }
     return hip_status(hipGetLastError(), "inkling2 decode launch");
 }
 

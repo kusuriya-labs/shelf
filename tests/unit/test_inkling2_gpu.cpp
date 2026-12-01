@@ -1,9 +1,11 @@
 #include "inkling2_oracle.h"
 
 #include <shelf/models/inkling2/decode_ops.h>
+#include <shelf/models/inkling2/exl3_decode.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -22,6 +24,8 @@ void check(bool passed, const char* message) {
 void check(Status status) {
     if (!status.ok()) throw std::runtime_error(status.message());
 }
+
+float f16_value(std::uint16_t bits) { return static_cast<float>(std::bit_cast<_Float16>(bits)); }
 
 void hip(hipError_t error) { check(error == hipSuccess, hipGetErrorString(error)); }
 
@@ -95,19 +99,24 @@ void kernels(const HostCheckpoint& host, gpu::GpuArena& arena) {
         auto* expert = buffer<std::uint32_t>(arena, tiles);
         auto* rows = buffer<std::uint32_t>(arena, tiles);
         auto* total = buffer<std::uint32_t>(arena, 1);
+        auto* begin = buffer<std::uint32_t>(arena, experts);
         auto* tokens = buffer<std::int32_t>(arena, 16 * tiles);
         auto* route_ids = buffer<std::int32_t>(arena, 16 * tiles);
         auto* route_row = buffer<std::int32_t>(arena, top);
         auto* group = buffer<bf16_t>(arena, 16 * tiles * n);
         gpu_ops::group_experts(ids, routes, counts, tile_list, experts, 1, top, 16, nullptr);
-        gpu_ops::exl_plan(tile_list, routes, counts, expert, rows, total, tokens, route_ids, route_row, 1, top,
+        gpu_ops::exl_plan(tile_list, routes, counts, expert, rows, total, begin, tokens, route_ids, route_row, 1, top,
                           experts, nullptr);
-        const gpu_ops::ExpertPlan plan{expert, rows, total, tokens, route_ids, route_row, tiles};
+        gpu_ops::ExpertPlan plan{expert, rows, total, begin, tokens, route_ids, route_row, nullptr, nullptr, tiles, 0};
         auto* output = buffer<float>(arena, top * n);
         Row input(top * k);
         input[0] = 1; input[128] = 2; input[k] = -2; input[k + 128] = 1;
         const auto* x = upload<bf16_t>(arena, encoded(input));
-        for (bool broadcast : {true, false}) {
+        plan.pre_codes = buffer<std::int8_t>(arena, 16 * tiles * k);
+        plan.pre_scales = buffer<float>(arena, 16 * tiles * k / 128);
+        for (int variant = 0; variant < 6; ++variant) {
+            const bool broadcast = variant % 2 == 0;
+            plan.mode = variant / 2;
             hip(gpu_ops::exl_experts(x, planes, plan, group, output, 1, top, broadcast, nullptr));
             auto actual = download(output, top * n);
             for (unsigned s = 0; s < top; ++s) {
@@ -131,6 +140,85 @@ void kernels(const HostCheckpoint& host, gpu::GpuArena& arena) {
                     check(std::abs(rounded(ref[i]) - actual[s*n+i]) <= .0078125f,
                           "Inkling EXL3 routed projection mismatch");
             }
+        }
+    }
+    {
+        constexpr unsigned k = 512, n = 256, count = 3, top = 2;
+        std::vector<std::uint16_t> words(count * n * k / 4);
+        unsigned seed = 66;
+        for (auto& word : words) word = (seed = seed * 1664525u + 1013904223u) >> 16;
+        std::vector<std::uint16_t> su(count * k), sv(count * n);
+        for (std::size_t i = 0; i < su.size(); ++i) su[i] = (i % 3) ? 0x3c00 : 0x3800;
+        for (std::size_t i = 0; i < sv.size(); ++i) sv[i] = (i % 5) ? 0x3c00 : 0x3400;
+        const std::array selected{2, 0};
+        auto* ids = upload<int>(arena, selected);
+        auto* trellis = upload<std::uint16_t>(arena, words);
+        auto* suh = upload<std::uint16_t>(arena, su);
+        auto* svh = upload<std::uint16_t>(arena, sv);
+        std::vector<std::uint16_t> dense(n * k / 4);
+        check(quantization::exl3::exl3_tiles_to_nmajor(words.data() + 2 * n * k / 4, k / 16, n / 16, 4, dense.data(), 4),
+              "n-major reorder");
+        auto* dense_d = upload<std::uint16_t>(arena, dense);
+        Row input(top * k);
+        for (std::size_t i = 0; i < input.size(); ++i) input[i] = (static_cast<int>((i * 37) % 23) - 11) / 8.f;
+        const auto* x = upload<bf16_t>(arena, encoded(input));
+        auto* partial = buffer<float>(arena, 4 * top * n);
+        auto* out = buffer<float>(arena, top * n);
+        auto reference = [&](unsigned plane, unsigned row) {
+            std::vector<std::int8_t> q(n * k);
+            check(quantization::exl3::exl3_decode_int8(words.data() + plane * n * k / 4, k / 16, n / 16, 4, q.data(), 1),
+                  "reference EXL3 decode");
+            Row rotated(k), ref(n);
+            for (unsigned g = 0; g < k / 128; ++g) {
+                Row v(128);
+                for (unsigned j = 0; j < 128; ++j)
+                    v[j] = input[row * k + g * 128 + j] * f16_value(su[plane * k + g * 128 + j]);
+                for (unsigned h = 1; h < 128; h *= 2)
+                    for (unsigned i = 0; i < 128; ++i)
+                        if (!(i & h)) { const float a = v[i], b = v[i + h]; v[i] = a + b; v[i + h] = a - b; }
+                float peak = 0;
+                for (auto& e : v) { e *= 0.08838834764831845f; peak = std::max(peak, std::abs(e)); }
+                const float scale = peak / 127.f;
+                for (unsigned j = 0; j < 128; ++j)
+                    rotated[g * 128 + j] = scale > 0 ? std::clamp(std::nearbyint(v[j] / scale), -128.f, 127.f) * scale : 0.f;
+            }
+            for (unsigned i = 0; i < n; ++i) {
+                double sum = 0;
+                for (unsigned j = 0; j < k; ++j) sum += q[i * k + j] * rotated[j];
+                ref[i] = sum * quantization::exl3::kExl3Int8GridStep;
+            }
+            for (unsigned b = 0; b < n / 128; ++b) {
+                for (unsigned h = 1; h < 128; h *= 2)
+                    for (unsigned i = 0; i < 128; ++i)
+                        if (!(i & h)) { const float a = ref[b * 128 + i], c = ref[b * 128 + i + h]; ref[b * 128 + i] = a + c; ref[b * 128 + i + h] = a - c; }
+                for (unsigned i = 0; i < 128; ++i)
+                    ref[b * 128 + i] = rounded((ref[b * 128 + i] * 0.08838834764831845f) * f16_value(sv[plane * n + b * 128 + i]));
+            }
+            return ref;
+        };
+        for (const unsigned splits : {1u, 2u, 4u}) {
+            exl3_decode::Tasks experts, projection;
+            for (unsigned slot = 0; slot < top; ++slot)
+                experts.add({x + slot * k, suh, svh, reinterpret_cast<const std::uint32_t*>(trellis), ids + slot,
+                             n * k / 8, k, n, partial + slot * splits * n, out + slot * n, n, k, static_cast<int>(splits), 0.f});
+            hip(exl3_decode::gemm(experts, true, nullptr));
+            hip(exl3_decode::project(experts, nullptr));
+            auto actual = download(out, top * n);
+            for (unsigned slot = 0; slot < top; ++slot) {
+                const auto ref = reference(selected[slot], slot);
+                for (unsigned i = 0; i < n; ++i)
+                    check(std::abs(ref[i] - actual[slot * n + i]) <= .0156f * std::max(1.f, std::abs(ref[i])),
+                          "Inkling EXL3 decode expert projection mismatch");
+            }
+            projection.add({x, suh + 2 * k, svh + 2 * n, reinterpret_cast<const std::uint32_t*>(dense_d), nullptr, 0, 0, 0,
+                            partial, out, n, k, static_cast<int>(splits), 0.f});
+            hip(exl3_decode::gemm(projection, false, nullptr));
+            hip(exl3_decode::project(projection, nullptr));
+            actual = download(out, n);
+            const auto ref = reference(2, 0);
+            for (unsigned i = 0; i < n; ++i)
+                check(std::abs(ref[i] - actual[i]) <= .0156f * std::max(1.f, std::abs(ref[i])),
+                      "Inkling EXL3 decode dense projection mismatch");
         }
     }
     auto make = [](std::size_t n, int seed, float scale) {
@@ -1223,6 +1311,23 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool expect_e
         check(std::ranges::all_of(first, [](float x) { return std::isfinite(x); }), "nonfinite EXL3 logits");
         check(*std::ranges::min_element(first) < *std::ranges::max_element(first), "constant EXL3 logits");
         check(!std::equal(first.begin(), first.begin() + vocab, first.begin() + vocab), "stale EXL3 logits");
+        if (exec.decode_graph()) {
+            setenv("SHELF_INKLING2_GRAPH", "0", 1);
+            auto eager = loaded.create_inkling2_executor(arena, 8, nullptr);
+            unsetenv("SHELF_INKLING2_GRAPH");
+            auto graphed = require(loaded.create_inkling2_executor(arena, 8, nullptr));
+            check(eager.ok() && !eager.value().decode_graph() && graphed.decode_graph(), "EXL3 decode graph toggle");
+            const std::array<std::uint32_t, 6> ids{1, 8, 5, 200002, 34182, 99999};
+            for (const auto id : ids) {
+                const auto expected = require(eager.value().forward(std::span(&id, 1)));
+                const auto actual = require(graphed.forward(std::span(&id, 1)));
+                check(expected.size() == actual.size() &&
+                      !std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)),
+                      "EXL3 decode graph replay differs from eager launch");
+            }
+            check(eager.value().shutdown());
+            check(graphed.shutdown());
+        }
         check(exec.shutdown());
         return;
     }

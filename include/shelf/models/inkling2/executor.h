@@ -76,6 +76,10 @@ private:
     Status step(std::span<const std::uint32_t> tokens, int position, Output output, float* logits);
     Status decode(std::uint32_t token, int position, float* logits);
     Status record(hipStream_t stream);
+    Status exl_dense(const bf16_t* x, const weights::MatrixWeight& m, float* dst, float cap, int rows,
+                     hipStream_t stream);
+    Status exl_linear(const bf16_t* x, const weights::MatrixWeight& m, float* dst, float cap, int rows,
+                      hipStream_t stream);
     Status capture();
 
     struct State {
@@ -99,9 +103,15 @@ private:
         std::int8_t* codes;
         float *scales, *accum;
         bf16_t* grouped;
-        std::uint32_t *group_expert, *group_rows, *group_count;
+        std::uint32_t *group_expert, *group_rows, *group_count, *group_begin;
+        std::int8_t* pre_codes;
+        float* pre_scales;
         std::int32_t *row_token, *route_token, *route_row;
         int* exl_tiles;
+        float* exl_partial;
+        std::uint8_t *exl_xrot, *exl_acc;
+        std::int8_t* exl_plane;
+        float* exl_rowscale;
     } work_{};
 
     std::shared_ptr<const ModelWeights> weights_;
@@ -110,8 +120,8 @@ private:
     std::array<Visit, 48> plan_{};
     std::size_t limit_ = 0, position_ = 0;
     std::size_t kv_bytes_ = 0;
-    int batch_ = 1;
-    std::size_t exl_accum_ = 0;
+    int batch_ = 1, exl_experts_mode_ = 0;
+    std::size_t exl_accum_ = 0, exl_xrot_bytes_ = 0, exl_acc_bytes_ = 0;
     bool fast_experts_ = false;
     bool decode_ = false;
     bool failed_ = false;

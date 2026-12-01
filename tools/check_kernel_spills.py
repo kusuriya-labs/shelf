@@ -23,6 +23,7 @@ KERNELS = {
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
     "src/shelf/models/inkling2/gpu_ops.hip": "inkling2_",
     "src/shelf/models/inkling2/decode_ops.hip": "inkling2_dec_",
+    "src/shelf/models/inkling2/exl3_decode.hip": "inkling2_exl_",
 }
 
 LIMITS = {
@@ -32,6 +33,7 @@ LIMITS = {
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "inkling2_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "inkling2_dec_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "inkling2_exl_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {

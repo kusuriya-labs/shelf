@@ -29,15 +29,19 @@ struct ExpertPlanes {
 };
 
 // Group plan built from group_experts(tile_rows = 16): one group per 16-row tile of one expert.
+// mode 0 launches the plain grouped kernel, 1 fuses two groups per expert block, 2 also rotates the activations once.
 struct ExpertPlan {
-    const std::uint32_t *expert, *rows, *count;
+    const std::uint32_t *expert, *rows, *count, *begin;
     const std::int32_t *tokens, *routes, *route_row;
-    int capacity;
+    std::int8_t* pre_codes;
+    float* pre_scales;
+    int capacity, mode;
 };
 
 void exl_plan(const int* tiles, const int* routes, const int* counts, std::uint32_t* expert,
-              std::uint32_t* rows, std::uint32_t* count, std::int32_t* tokens, std::int32_t* route_ids,
-              std::int32_t* route_row, int batch, int top, int experts, hipStream_t stream);
+              std::uint32_t* rows, std::uint32_t* count, std::uint32_t* begin, std::int32_t* tokens,
+              std::int32_t* route_ids, std::int32_t* route_row, int batch, int top, int experts,
+              hipStream_t stream);
 // out[batch * top][n] (F32, BF16-rounded) = expert projections; x is [batch][k] when broadcast, else [batch * top][k].
 hipError_t exl_experts(const bf16_t* x, ExpertPlanes w, const ExpertPlan& plan, bf16_t* grouped, float* out,
                        int batch, int top, bool broadcast, hipStream_t stream);
