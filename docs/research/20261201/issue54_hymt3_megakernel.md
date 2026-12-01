@@ -37,6 +37,8 @@ Q head ごとの CTA は現在位置の K/V を LDS から使い、過去の K/V
 
 両常駐版の `GREEDY_TOKEN_SUM` は標準と一致した。ただし `--offload-device-only` で取得したメタデータでは両方とも private segment が 256 bytes であり、採用条件を満たさない。全層版は 1.8B では分割融合と近い値、7B では分割融合より低い値だった。探索の単発値だけで優位性は主張しない。3 方式のうち、両モデルで品質・性能・private=0 をすべて確認した分割融合のみを作業ブランチに残した。
 
+全層版の `rocprofv3` トレースでも、両モデルとも 1 ステップあたり `hymt_persistent` が 1 回、embedding や lm_head なども含めた Shelf 全体で 10 回であることを確認した。
+
 ## プロファイル
 
 変更前の `6a732098` を単独で測った平均 tok/s は次のとおり。これは後述する 5 ペアの p50 中央値とは別の測定である。
@@ -144,6 +146,7 @@ Graph ON の内訳。時間は連続する 3 decode ステップのカーネル�
 実翻訳では各モデル自身の chat template に `Translate the following segment into Japanese, without additional explanation.` と改行 2 個、`The library opens at nine tomorrow morning.` を与えた。両モデル、融合 ON / OFF ともに「図書館は明日の朝9時に開館します。」を出力し、EOS を含む生成 ID 列もモデルごとに完全一致した（1.8B は 14 個、7B は 16 個）。
 
 - `shelf-compute --serve-stdio` で同じ executor に長さの異なる要求を A → B → A の順で渡し、両モデル × Graph ON/OFF × 融合 ON/OFF を検証した。各要求の終了時に使用中ページ数・活動中要求数が 0 に戻り、A の再実行結果と各条件のトークン列が一致した。Graph ON では両モデルとも capture と replay をログで確認し、capture ノード数は 751 → 335 だった。
+- FP8 KV へのフォールバックでも、両モデルの `tg24` で標準と生成 ID の合計・先頭 8 個が一致した。採用版の最終ビルドで BF16 KV の品質比較を再実行し、128 位置の dump 全体が標準経路と `cmp` で一致した。
 - `ctest -L '^cpu$'` は **163/163 PASS、skip なし**。任意の外部ファイルを使う 2 件には `SHELF_PLAMO3_MODEL_DIR` と `SHELF_QWEN4EXP_MODEL_DIR`（`ngram4-staging/qwen4exp-e2e-link`）を指定した。
 - `ctest -R hunyuan_dense` は 3/3 PASS。新規の自己完結型 GPU テストは両実形状で、独立の標準カーネルを合成した参照と **最終 hidden および K/V プール全体**をビット比較する。2 層、非連続物理ページ、位置 15 → 16、別 slot での位置 0 からの再開を含む。既存の `test_hunyuan_dense_exl3_synthetic.py` も PASS。
 - `python3 tools/check_kernel_spills.py --build-dir build` は全対象 PASS。追加した `hymt_norm_rotate` / `hymt_gemm` / `hymt_attention` / `hymt_residual` / `hymt_swiglu` の VGPR は順に 22 / 77 / 56 / 18 / 26。すべて VGPR spill = SGPR spill = private bytes = 0。
