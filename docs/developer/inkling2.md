@@ -24,3 +24,17 @@ NVFP4 と MXFP8 は配布時の格納形式のまま使う。多行の BF16 射�
 - Attention は位置から決まる分割数に関わらず分割数 16 のグリッドを発行し、不要な分割は即時に終了する。分割ごとの部分結果は外部メモリを経由して合成する。
 - NVFP4 の expert は、E2M1 を BF16 のペアに展開する 256 エントリの表（LDS）と `v_dot2_f32_bf16` で 16 要素ごとの内積を作り、E4M3 のブロックスケールを掛けて累積し、expert 外側のスケールを最後に 1 回掛ける。MXFP8 は E4M3 を BF16 のペアへ変換して同様に内積を作り、E8M0 のスケールを掛ける。w13 は gate/up の 2 行を同じ lane 群で計算して SwiGLU と routing 重みまで 1 起動で出力する。w2 は 8 個の expert の出力を総和し、MLP の short conv と残差の加算までを 1 起動で行う。NVFP4 では展開後の重みを BF16 に丸めずに内積を取るため、汎用経路の GEMV とはビット一致せず、差は BF16 の丸め境界の範囲に収まる。
 - BF16 に丸める箇所と FP32 のまま保持する箇所は汎用経路と同じにする。縮約の結合順は一部の融合カーネルで異なるため、汎用経路との出力は FP32 の最終桁でずれ、BF16 の丸めで 1 ステップ変わる要素がまれにある。
+
+## EXL3-INT8（mul24）の実行
+
+`config.json` の量子化が EXL3 のチェックポイントでは、Q/K/V/O・routed expert の `w13` / `w2`（4 bpw）と語彙射影（6 bpw）を EXL3-INT8 の trellis のまま常駐させる。Attention の R/gate/sink/動的 tap、ルーター、コントローラーは BF16 のまま使う。Q/K/V/O と語彙射影の trellis は N-major、expert は正準の K-tile 順に置く。
+
+- 1 トークンの decode は HIP Graph 内で次の専用カーネルを使う。`inkling2_exl_gemm` は各ブロックが自分の K 分割の活性だけを回転・INT8 量子化し、同じ起動で trellis を復号して INT8 WMMA を行う。`inkling2_exl_project*` は K 分割の総和、出力回転、BF16 丸めを行い、o 射影では short conv を、`w13` では softcap 付き SwiGLU とルーティング係数を、`w2` では 8 expert の総和・MLP short conv・残差加算を同じ起動に含める。expert の ID はデバイス上の top-k 結果から読む。K 分割数は `SHELF_INKLING2_EXL3_SPLITS=qkv,o,w13,w2`（各 1〜4）で変更できる。
+- 複数行は Q/K/V/O を `rotate_quantize`・GEMM・出力回転で、256 行以上の射影は行ごとのスケールにそろえた dense INT8 平面（trellis を一度展開）と INT8 WMMA タイルで処理する。routed expert は `group_experts` の 16 行タイルを group plan に変換し、`SHELF_INKLING2_EXL3_EXPERTS=plain|fused|rotated`（既定 `rotated`、32 行以上）で、素の grouped カーネル、2 グループ融合、活性を 1 回だけ回転する経路を選ぶ。
+- 語彙射影の出力は softcap を FP32 のまま適用する。decode と複数行の経路は縮約順が異なるため、logits は BF16 丸めの境界でずれる。
+
+## 投機デコードの下地
+
+- `SHELF_INKLING2_FEATURES=1|device` は、位置ごとに partial（訪問 4・22・40 の後の現在ブロック行）と final norm 出力の 4 タップを BF16 で記録する。`1` はホストへ蓄積し、`device` は最新チャンクをデバイスに残す。
+- short conv の履歴は 16 スロット、SWA の KV リングは window + 16 の容量を持ち、窓の指定は `window` で別に渡す。verify で書いた棄却行は以後の窓に残らず、`Executor::rewind` は位置を戻すだけでよい（8 行以内）。
+- `DSpark`（`mtp.safetensors`）は 3 層の 8 行ブロック ドラフターと Markov 再帰で 7 トークンを提案する。検証は 8 行を 1 回の `forward` で行い、先頭一致数だけを受理する。ターゲットが BF16 の語彙射影を持つ場合のみ使える。`shelf-bench tg --mode greedy` を `SHELF_INKLING2_SPEC=1`（`SHELF_INKLING2_FEATURES=device` が必要）で実行すると、単一トークン decode との出力一致と受理長を出力する。
