@@ -92,6 +92,9 @@ prefill の chunk 境界や prefix cache の有無によって、同じ入力の
 | `--prefix-cache-checkpoints N` | stored prefix checkpoints in host memory (default 16) |
 | `--prefix-cache-strategy MODE` | radix \| slot (default radix) |
 | `--prefix-cache-save-interval N` | periodic checkpoint spacing in tokens; 0 = disable periodic checkpoints (default 16384) |
+| `--kv-tier-dir PATH` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
+| `--kv-tier-l2-mib N` | kv-tier L2 host RAM capacity in MiB (default 1024) |
+| `--kv-tier-l3-mib N` | kv-tier L3 NVMe capacity in MiB (default 8192) |
 | `--serve-stdio` | serve JSON Lines generation requests on stdin/stdout |
 | `--help` | show this help |
 <!-- /cli:compute -->

@@ -20,6 +20,11 @@
 #include <string>
 #include <vector>
 
+namespace shelf::runtime {
+class KvTierAdapter;
+struct KvTierStats;
+}
+
 namespace shelf::engine {
 
 enum class ArenaBudgetMode {
@@ -94,6 +99,14 @@ struct ComputeConfig {
         runtime::PrefixCacheStrategy::Radix;
     uint32_t prefix_cache_slot_count = 0;
     uint32_t prefix_cache_save_interval = 16384;
+    std::string kv_tier_dir;
+    uint64_t kv_tier_l2_bytes = 1024ull * 1024ull * 1024ull;
+    uint64_t kv_tier_l3_bytes = 8ull * 1024ull * 1024ull * 1024ull;
+    uint64_t kv_tier_tenant_id = 0u;
+    uint64_t kv_tier_shared_namespace = 0u;
+    bool kv_tier_two_hit_admission = false;
+    bool kv_tier_cleanup_l3_on_drop = false;
+    std::shared_ptr<runtime::KvTierAdapter> shared_kv_tier;
     std::size_t working_set_reserve_bytes = 4ull * 1024ull * 1024ull * 1024ull;
     std::optional<runtime::EffectiveRopeProfile> rope_profile;
 };
@@ -200,6 +213,12 @@ class ComputeSession {
     bool dflash2_host_token_ids() const noexcept;
     bool dflash2_batcher_active() const noexcept;
     bool prefix_cache_active() const noexcept;
+    bool kv_tier_active() const noexcept;
+    Result<std::size_t> drain_kv_tier_l2_to_l3();
+    Status evict_hot_prefix_cache();
+    std::shared_ptr<runtime::KvTierAdapter> kv_tier_adapter() const noexcept;
+    Result<runtime::KvTierStats> kv_tier_stats() const;
+    runtime::PrefixCacheStats prefix_cache_stats() const;
     runtime::OnlineNgramStats ngram_stats() const noexcept;
     std::string prefix_cache_error() const;
     runtime::KVCapacitySnapshot kv_capacity_snapshot() const;

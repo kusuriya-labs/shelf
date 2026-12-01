@@ -342,6 +342,14 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     prefix_config.strategy = state.config_.prefix_cache_strategy;
     prefix_config.slot_count = state.config_.prefix_cache_slot_count;
     prefix_config.save_interval = state.config_.prefix_cache_save_interval;
+    prefix_config.kv_tier_dir = state.config_.kv_tier_dir;
+    prefix_config.kv_tier_l2_bytes = state.config_.kv_tier_l2_bytes;
+    prefix_config.kv_tier_l3_bytes = state.config_.kv_tier_l3_bytes;
+    prefix_config.kv_tier_tenant_id = state.config_.kv_tier_tenant_id;
+    prefix_config.kv_tier_shared_namespace = state.config_.kv_tier_shared_namespace;
+    prefix_config.kv_tier_two_hit_admission = state.config_.kv_tier_two_hit_admission;
+    prefix_config.kv_tier_cleanup_l3_on_drop = state.config_.kv_tier_cleanup_l3_on_drop;
+    prefix_config.shared_kv_tier = state.config_.shared_kv_tier;
     if (prefix_config.strategy == runtime::PrefixCacheStrategy::Slot) {
         prefix_config.checkpoints = prefix_config.slot_count + 1u;
         prefix_config.capture_slots = 0u;
@@ -1251,6 +1259,43 @@ bool ComputeSession::dflash2_batcher_active() const noexcept {
 
 bool ComputeSession::prefix_cache_active() const noexcept {
     return impl_->prefix_cache_.has_value();
+}
+
+bool ComputeSession::kv_tier_active() const noexcept {
+    return impl_->prefix_cache_.has_value() && impl_->prefix_cache_->kv_tier_active();
+}
+
+Result<std::size_t> ComputeSession::drain_kv_tier_l2_to_l3() {
+    if (!impl_->prefix_cache_.has_value()) {
+        return Status::invalid_state("prefix cache is not active", __FILE__, __LINE__);
+    }
+    return impl_->prefix_cache_->drain_tier_l2_to_l3();
+}
+
+Status ComputeSession::evict_hot_prefix_cache() {
+    if (!impl_->prefix_cache_.has_value()) {
+        return Status::invalid_state("prefix cache is not active", __FILE__, __LINE__);
+    }
+    return impl_->prefix_cache_->evict_all_hot(impl_->stream());
+}
+
+std::shared_ptr<runtime::KvTierAdapter> ComputeSession::kv_tier_adapter() const noexcept {
+    if (!impl_->prefix_cache_.has_value()) return nullptr;
+    return impl_->prefix_cache_->kv_tier_adapter();
+}
+
+Result<runtime::KvTierStats> ComputeSession::kv_tier_stats() const {
+    if (!impl_->prefix_cache_.has_value()) {
+        return Status::invalid_state("prefix cache is not active", __FILE__, __LINE__);
+    }
+    return impl_->prefix_cache_->kv_tier_stats();
+}
+
+runtime::PrefixCacheStats ComputeSession::prefix_cache_stats() const {
+    if (!impl_->prefix_cache_.has_value()) {
+        return runtime::PrefixCacheStats{};
+    }
+    return impl_->prefix_cache_->stats();
 }
 
 runtime::OnlineNgramStats ComputeSession::ngram_stats() const noexcept {

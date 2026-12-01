@@ -240,4 +240,7 @@ option(SHELF_BUILD_BENCHMARKS "Build Shelf benchmark executables" ON)
 # per-submission kernel sequence). Enabled by default.
 option(SHELF_HIP_GRAPH "Enable HIP graph execution mode" ON)
 
+option(SHELF_ENABLE_KV_TIER "Enable Rust kv-tier L2/L3 KV & hybrid state offload" OFF)
+set(SHELF_KV_TIER_DIR "" CACHE PATH "Path to kv-tier repository root")
+
 

@@ -9,11 +9,13 @@
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/runtime/kv_tier_adapter.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -38,6 +40,14 @@ struct PrefixCacheConfig {
     uint32_t spec_ring_bytes = 0;
     PrefixCacheStrategy strategy = PrefixCacheStrategy::Radix;
     uint32_t slot_count = 0;
+    std::string kv_tier_dir;
+    uint64_t kv_tier_l2_bytes = 1024ull * 1024ull * 1024ull;
+    uint64_t kv_tier_l3_bytes = 8ull * 1024ull * 1024ull * 1024ull;
+    uint64_t kv_tier_tenant_id = 0u;
+    uint64_t kv_tier_shared_namespace = 0u;
+    bool kv_tier_two_hit_admission = false;
+    bool kv_tier_cleanup_l3_on_drop = false;
+    std::shared_ptr<KvTierAdapter> shared_kv_tier;
 };
 
 inline constexpr uint32_t kInvalidReuseSlot = 0xFFFFFFFFu;
@@ -107,6 +117,9 @@ struct PrefixCacheStats {
     uint32_t used_pages = 0;
     uint32_t radix_nodes = 0;
     uint32_t captures_active = 0;
+    uint64_t tier_offloads = 0;
+    uint64_t tier_hits = 0;
+    uint64_t tier_restores = 0;
 };
 
 using CaptureId = uint32_t;
@@ -215,8 +228,25 @@ class PrefixCache {
 
     std::size_t reserved_bytes() const noexcept;
 
+    bool kv_tier_active() const noexcept { return kv_tier_ != nullptr; }
+
+    Result<std::size_t> drain_tier_l2_to_l3();
+
+    Status evict_all_hot(hipStream_t stream = nullptr);
+
+    Result<KvTierStats> kv_tier_stats() const;
+
+    std::shared_ptr<KvTierAdapter> kv_tier_adapter() const noexcept { return kv_tier_; }
+
  private:
     PrefixCache() = default;
+
+    struct TierHitRecord {
+        uint64_t entry_id = 0u;
+        std::vector<uint32_t> tokens;
+        uint32_t matched_pages = 0u;
+        uint32_t state_position = 0u;
+    };
 
     struct CaptureState {
         bool active = false;
@@ -231,6 +261,19 @@ class PrefixCache {
                                   const PagedSequenceState* seq);
 
     Result<uint32_t> acquire_state_slot(hipStream_t stream);
+
+    Status offload_to_tier(
+        const PagedSequenceState& seq,
+        std::span<const uint32_t> tokens,
+        uint32_t position,
+        uint32_t check_slot,
+        hipStream_t stream);
+
+    Status restore_from_tier(
+        uint64_t entry_id,
+        PagedSequenceState& dst,
+        hipStream_t stream,
+        SpecRingOut* ring);
 
     struct AuxSlot {
         uint32_t check_slot = 0;
@@ -260,6 +303,11 @@ class PrefixCache {
     std::unique_ptr<FamilyPrefixState> state_;
     std::unique_ptr<PrefixKVStore> kv_;
     std::shared_ptr<AuxTable> aux_;
+    std::shared_ptr<KvTierAdapter> kv_tier_;
+    ::shelf::state::ColdPageCodec cold_codec_;
+    uint64_t kv_tier_state_tag_ = 0u;
+    std::vector<TierHitRecord> tier_hits_;
+    uint64_t next_tier_entry_id_ = 1u;
     TpBatchHook* tp_hook_ = nullptr;
     PrefixCacheConfig config_;
     uint32_t page_tokens_ = 16;

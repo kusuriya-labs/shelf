@@ -129,6 +129,9 @@ int main(int argc, char** argv) {
         : 0u;
     config.prefix_cache_save_interval =
         static_cast<uint32_t>(opt.prefix_cache_save_interval);
+    config.kv_tier_dir = opt.kv_tier_dir;
+    config.kv_tier_l2_bytes = static_cast<uint64_t>(opt.kv_tier_l2_mib) * 1024ull * 1024ull;
+    config.kv_tier_l3_bytes = static_cast<uint64_t>(opt.kv_tier_l3_mib) * 1024ull * 1024ull;
     config.working_set_reserve_bytes =
         static_cast<std::size_t>(opt.working_set_reserve_gib) * 1024ull * 1024ull * 1024ull;
     if (resolved.has_rope_profile) config.rope_profile = resolved.rope_profile;

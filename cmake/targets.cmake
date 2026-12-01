@@ -216,6 +216,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/dflash2_spec_decoder.cpp
     src/shelf/runtime/continuous_batcher.cpp
     src/shelf/runtime/prefix_cache.cpp
+    src/shelf/runtime/kv_tier_adapter.cpp
     src/shelf/runtime/graph/primitive_graph.cpp
     src/shelf/runtime/stream_bridge.cpp
     src/shelf/runtime/program/program.cpp
@@ -234,6 +235,29 @@ target_include_directories(shelf_runtime SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_
 target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_kernels_fused)
 target_compile_options(shelf_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_runtime)
+
+if(SHELF_ENABLE_KV_TIER)
+    if(NOT SHELF_KV_TIER_DIR)
+        message(FATAL_ERROR "SHELF_ENABLE_KV_TIER=ON requires -DSHELF_KV_TIER_DIR=<path>")
+    endif()
+    set(_shelf_kv_tier_header "${SHELF_KV_TIER_DIR}/include/kv_tier.h")
+    set(_shelf_kv_tier_lib "${SHELF_KV_TIER_DIR}/target/release/libkv_tier.a")
+    if(NOT EXISTS "${_shelf_kv_tier_header}")
+        message(FATAL_ERROR "kv_tier.h not found at ${_shelf_kv_tier_header}")
+    endif()
+    if(NOT EXISTS "${_shelf_kv_tier_lib}")
+        message(FATAL_ERROR "libkv_tier.a not found at ${_shelf_kv_tier_lib} (run cargo build --release in ${SHELF_KV_TIER_DIR})")
+    endif()
+    find_package(Threads REQUIRED)
+    add_library(shelf_kv_tier_rust STATIC IMPORTED GLOBAL)
+    set_target_properties(shelf_kv_tier_rust PROPERTIES
+        IMPORTED_LOCATION "${_shelf_kv_tier_lib}"
+        INTERFACE_INCLUDE_DIRECTORIES "${SHELF_KV_TIER_DIR}/include"
+        INTERFACE_LINK_LIBRARIES "Threads::Threads;dl;m"
+    )
+    target_link_libraries(shelf_runtime PUBLIC shelf_kv_tier_rust)
+    target_compile_definitions(shelf_runtime PUBLIC SHELF_HAS_KV_TIER=1)
+endif()
 
 add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES})
 target_compile_features(shelf_kernels_optimized PRIVATE cxx_std_20)
@@ -290,11 +314,13 @@ add_library(shelf_inference_state STATIC
     src/shelf/inference/state/spec_state_history.cpp
     src/shelf/inference/state/ple_conv_state_pool.cpp
     src/shelf/inference/state/paged_kv_pool.cpp
+    src/shelf/inference/state/cold_page_codec.hip
 )
 target_compile_features(shelf_inference_state PRIVATE cxx_std_20)
 target_include_directories(shelf_inference_state PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(shelf_inference_state PUBLIC shelf_core shelf_gpu)
 target_compile_options(shelf_inference_state PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+shelf_set_hip_archs(shelf_inference_state)
 
 # Model-independent scheduling (sampling params / scheduled batch / schedule
 # plan / KV capacity / KV banker). Consumed by the Qwen35 runtime today and by

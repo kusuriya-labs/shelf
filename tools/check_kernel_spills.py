@@ -26,6 +26,7 @@ KERNELS = {
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
     "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip": "exl3_mul24_prefill_super64_kernel",
     "src/shelf/kernels/optimized/linear/bf16.hip": "gemm_bf16_wmma_smallm_",
+    "src/shelf/inference/state/cold_page_codec.hip": "cold_page_transfer_kernel",
 }
 
 LIMITS = {
@@ -38,6 +39,7 @@ LIMITS = {
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "exl3_mul24_prefill_super64_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_bf16_wmma_smallm_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "cold_page_transfer_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {

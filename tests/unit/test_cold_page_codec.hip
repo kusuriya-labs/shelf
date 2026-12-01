@@ -1,0 +1,222 @@
+#include <shelf/core/memory/arena.h>
+#include <shelf/inference/state/cold_page_codec.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/kernels/kv_types.h>
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+using shelf::gpu::GpuArena;
+using shelf::kernel::KVCacheDType;
+using shelf::kernel::OctaveKMode;
+using shelf::kernel::OctaveKVCacheFormat;
+using shelf::state::ColdPageCodec;
+using shelf::state::PageId;
+using shelf::state::PagedKVPool;
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char* name) {
+    if (cond) {
+        ++g_pass;
+        std::printf("PASS: %s\n", name);
+    } else {
+        ++g_fail;
+        std::printf("FAIL: %s\n", name);
+    }
+}
+
+void fill_bytes(std::vector<uint8_t>& buf, uint64_t seed) {
+    uint64_t x = seed ^ 0x9e3779b97f4a7c15ull;
+    for (std::size_t i = 0; i < buf.size(); ++i) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        buf[i] = static_cast<uint8_t>(x & 0xffu);
+    }
+}
+
+bool test_roundtrip_dtype(
+    GpuArena& arena,
+    hipStream_t stream,
+    KVCacheDType dtype,
+    OctaveKVCacheFormat fmt,
+    const char* label) {
+    constexpr uint32_t kNumPages = 24u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kLayers = 4u;
+    constexpr uint32_t kKvHeads = 2u;
+    constexpr uint32_t kHeadDim = 256u;
+
+    auto pool_res = PagedKVPool::create(
+        arena, kNumPages, kPageTokens, kLayers, kKvHeads, kHeadDim, dtype, fmt);
+    if (!pool_res.ok()) {
+        std::printf("FAIL %s: pool create: %s\n", label, pool_res.status().message().c_str());
+        return false;
+    }
+    PagedKVPool pool = pool_res.release();
+
+    const std::vector<PageId> src_pages = {21u, 3u, 15u, 0u, 18u, 7u, 12u, 5u, 19u, 9u};
+    const std::vector<PageId> dst_pages = {1u, 14u, 6u, 22u, 4u, 17u, 10u, 23u, 2u, 11u};
+
+    const std::size_t k_page_bytes =
+        dtype == KVCacheDType::OCTAVE
+            ? static_cast<std::size_t>(kPageTokens) * kKvHeads *
+                  shelf::kernel::octave_k_slot_bytes(fmt)
+            : static_cast<std::size_t>(kPageTokens) * kKvHeads * kHeadDim *
+                  (dtype == KVCacheDType::BF16 ? 2u : 1u);
+    const std::size_t v_page_bytes =
+        dtype == KVCacheDType::OCTAVE
+            ? static_cast<std::size_t>(kPageTokens) * kKvHeads *
+                  shelf::kernel::octave_v_slot_bytes(fmt)
+            : k_page_bytes;
+    const std::size_t scale_page_bytes =
+        dtype == KVCacheDType::FP8_E4M3
+            ? static_cast<std::size_t>(kPageTokens) * kKvHeads * sizeof(float)
+            : 0u;
+
+    std::vector<uint8_t> ref_k(src_pages.size() * kLayers * k_page_bytes);
+    std::vector<uint8_t> ref_v(src_pages.size() * kLayers * v_page_bytes);
+    std::vector<uint8_t> ref_ks(src_pages.size() * kLayers * scale_page_bytes);
+    std::vector<uint8_t> ref_vs(src_pages.size() * kLayers * scale_page_bytes);
+    fill_bytes(ref_k, 100u + static_cast<uint64_t>(dtype));
+    fill_bytes(ref_v, 200u + static_cast<uint64_t>(dtype));
+    fill_bytes(ref_ks, 300u + static_cast<uint64_t>(dtype));
+    fill_bytes(ref_vs, 400u + static_cast<uint64_t>(dtype));
+
+    for (std::size_t p = 0; p < src_pages.size(); ++p) {
+        const PageId pid = src_pages[p];
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            const std::size_t idx = p * kLayers + l;
+            auto k_view = pool.k_view(l, pid);
+            auto v_view = pool.v_view(l, pid);
+            if (hipMemcpyAsync(k_view.data<void>(), ref_k.data() + idx * k_page_bytes,
+                               k_page_bytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
+                hipMemcpyAsync(v_view.data<void>(), ref_v.data() + idx * v_page_bytes,
+                               v_page_bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return false;
+            }
+            if (scale_page_bytes != 0u) {
+                const std::size_t scale_off =
+                    (static_cast<std::size_t>(l) * kNumPages + pid) *
+                    (static_cast<std::size_t>(kPageTokens) * kKvHeads);
+                if (hipMemcpyAsync(pool.k_scale_pool().data<float>() + scale_off,
+                                   ref_ks.data() + idx * scale_page_bytes,
+                                   scale_page_bytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
+                    hipMemcpyAsync(pool.v_scale_pool().data<float>() + scale_off,
+                                   ref_vs.data() + idx * scale_page_bytes,
+                                   scale_page_bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (hipStreamSynchronize(stream) != hipSuccess) return false;
+
+    auto codec_res = ColdPageCodec::create(4u);
+    if (!codec_res.ok()) return false;
+    ColdPageCodec codec = codec_res.release();
+
+    const std::size_t page_bytes = ColdPageCodec::packed_page_bytes(pool);
+    std::vector<uint8_t> host_packed(src_pages.size() * page_bytes, 0u);
+    if (!codec.pack_pages_to_host(pool, src_pages, host_packed.data(),
+                                  host_packed.size(), stream).ok()) {
+        (void)codec.shutdown();
+        return false;
+    }
+    if (!codec.unpack_pages_from_host(pool, dst_pages, host_packed.data(),
+                                      host_packed.size(), stream).ok()) {
+        (void)codec.shutdown();
+        return false;
+    }
+    if (!codec.shutdown().ok()) return false;
+
+    std::vector<uint8_t> got_k(k_page_bytes);
+    std::vector<uint8_t> got_v(v_page_bytes);
+    std::vector<uint8_t> got_ks(scale_page_bytes);
+    std::vector<uint8_t> got_vs(scale_page_bytes);
+
+    for (std::size_t p = 0; p < dst_pages.size(); ++p) {
+        const PageId pid = dst_pages[p];
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            const std::size_t idx = p * kLayers + l;
+            auto k_view = pool.k_view(l, pid);
+            auto v_view = pool.v_view(l, pid);
+            if (hipMemcpy(got_k.data(), k_view.data<void>(), k_page_bytes,
+                          hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(got_v.data(), v_view.data<void>(), v_page_bytes,
+                          hipMemcpyDeviceToHost) != hipSuccess) {
+                return false;
+            }
+            if (std::memcmp(got_k.data(), ref_k.data() + idx * k_page_bytes, k_page_bytes) != 0 ||
+                std::memcmp(got_v.data(), ref_v.data() + idx * v_page_bytes, v_page_bytes) != 0) {
+                std::printf("FAIL %s: K/V mismatch at p=%zu l=%u\n", label, p, l);
+                return false;
+            }
+            if (scale_page_bytes != 0u) {
+                const std::size_t scale_off =
+                    (static_cast<std::size_t>(l) * kNumPages + pid) *
+                    (static_cast<std::size_t>(kPageTokens) * kKvHeads);
+                if (hipMemcpy(got_ks.data(), pool.k_scale_pool().data<float>() + scale_off,
+                              scale_page_bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                    hipMemcpy(got_vs.data(), pool.v_scale_pool().data<float>() + scale_off,
+                              scale_page_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                    return false;
+                }
+                if (std::memcmp(got_ks.data(), ref_ks.data() + idx * scale_page_bytes,
+                                scale_page_bytes) != 0 ||
+                    std::memcmp(got_vs.data(), ref_vs.data() + idx * scale_page_bytes,
+                                scale_page_bytes) != 0) {
+                    std::printf("FAIL %s: scale mismatch at p=%zu l=%u\n", label, p, l);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+}
+
+int main() {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
+        std::printf("SKIP: no HIP device\n");
+        return 77;
+    }
+    if (hipSetDevice(0) != hipSuccess) return 1;
+
+    hipStream_t stream = nullptr;
+    if (hipStreamCreate(&stream) != hipSuccess) return 1;
+
+    auto arena_res = GpuArena::create(0, 128ull * 1024ull * 1024ull);
+    if (!arena_res.ok()) {
+        (void)hipStreamDestroy(stream);
+        return 1;
+    }
+    GpuArena arena = arena_res.release();
+
+    check(test_roundtrip_dtype(arena, stream, KVCacheDType::BF16, {}, "bf16"),
+          "cold_page_codec_bf16");
+    check(test_roundtrip_dtype(arena, stream, KVCacheDType::FP8_E4M3, {}, "fp8"),
+          "cold_page_codec_fp8");
+    OctaveKVCacheFormat oct4{};
+    oct4.k_mode = OctaveKMode::Compact;
+    oct4.k_rope_bits = 4;
+    oct4.k_nope_bits = 4;
+    oct4.v_bits = 4;
+    check(test_roundtrip_dtype(arena, stream, KVCacheDType::OCTAVE, oct4, "octave_c4v4"),
+          "cold_page_codec_octave_c4v4");
+
+    (void)arena.shutdown();
+    (void)hipStreamDestroy(stream);
+    std::printf("test_cold_page_codec: passed=%d failed=%d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

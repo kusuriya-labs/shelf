@@ -1,0 +1,184 @@
+#pragma once
+
+#include <shelf/core/status.h>
+#include <shelf/inference/state/cold_page_codec.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <hip/hip_runtime.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <vector>
+
+struct kv_tier_handle;
+
+namespace shelf {
+namespace runtime {
+
+using ::shelf::state::ColdPageCodec;
+using ::shelf::state::PageId;
+using ::shelf::state::PagedKVPool;
+
+struct KvTierAdapterConfig {
+    std::string l3_dir;
+    std::size_t page_size_bytes = 256u * 1024u;
+    std::size_t l1_capacity_bytes = 256ull * 1024ull * 1024ull;
+    std::size_t l2_capacity_bytes = 1024ull * 1024ull * 1024ull;
+    std::size_t staging_pool_bytes = 256ull * 1024ull * 1024ull;
+    uint64_t l3_capacity_bytes = 8ull * 1024ull * 1024ull * 1024ull;
+    uint64_t l3_slab_size_bytes = 1024ull * 1024ull * 1024ull;
+    uint32_t l3_queue_depth = 32u;
+    uint32_t l3_ring_count = 2u;
+    bool l3_o_direct = true;
+    bool two_hit_admission = false;
+    bool enable_crc32 = true;
+    bool enable_prefetch_cost_cutoff = false;
+    bool cleanup_l3_on_drop = false;
+};
+
+struct KvTierTenantScope {
+    uint64_t tenant_id = 0u;
+    uint64_t shared_namespace = 0u;
+};
+
+struct KvTierPrefixHit {
+    std::size_t matched_chunks = 0u;
+    std::size_t l1_chunks = 0u;
+    std::size_t l2_chunks = 0u;
+    std::size_t l3_chunks = 0u;
+    bool has_state_hit = false;
+    uint8_t state_tier = 0u;
+};
+
+struct KvTierStats {
+    uint64_t l1_hits = 0u;
+    uint64_t l2_hits = 0u;
+    uint64_t l3_hits = 0u;
+    uint64_t misses = 0u;
+    uint64_t l1_entries = 0u;
+    uint64_t l2_entries = 0u;
+    uint64_t l3_entries = 0u;
+    uint64_t l1_bytes_used = 0u;
+    uint64_t l2_bytes_used = 0u;
+    uint64_t l3_bytes_used = 0u;
+    uint64_t l3_bytes_written = 0u;
+    uint64_t l3_bytes_read = 0u;
+    uint64_t lazy_spills = 0u;
+    uint64_t two_hit_skipped_spills = 0u;
+    uint64_t l2_evictions = 0u;
+    uint64_t l3_evictions = 0u;
+    uint64_t prefetch_aborted_deadline = 0u;
+    uint64_t prefetch_aborted_cost = 0u;
+    uint64_t crc_failures = 0u;
+    uint64_t active_leases = 0u;
+};
+
+uint64_t compute_kv_tier_state_tag(
+    const PagedKVPool& pool,
+    std::size_t state_bytes) noexcept;
+
+class KvTierAdapter {
+ public:
+    static bool is_compiled_in() noexcept;
+
+    static Result<std::unique_ptr<KvTierAdapter>> create(
+        const KvTierAdapterConfig& config,
+        uint32_t page_tokens);
+
+    KvTierAdapter(const KvTierAdapter&) = delete;
+    KvTierAdapter& operator=(const KvTierAdapter&) = delete;
+    ~KvTierAdapter() noexcept;
+
+    Status shutdown() noexcept;
+
+    uint32_t page_tokens() const noexcept { return page_tokens_; }
+
+    const KvTierAdapterConfig& config() const noexcept { return config_; }
+
+    Status compute_chunk_keys(
+        KvTierTenantScope scope,
+        std::span<const uint32_t> tokens,
+        std::vector<std::array<uint8_t, 32>>& out_keys) const;
+
+    Result<KvTierPrefixHit> lookup_prefix(
+        KvTierTenantScope scope,
+        std::span<const uint32_t> tokens,
+        uint64_t state_tag,
+        uint32_t max_position = 0xFFFFFFFFu) const;
+
+    Status put_pages_raw(
+        KvTierTenantScope scope,
+        std::span<const uint32_t> tokens,
+        const void* packed_pages,
+        std::size_t page_bytes,
+        std::size_t num_pages);
+
+    Status get_pages_raw(
+        KvTierTenantScope scope,
+        std::span<const uint32_t> tokens,
+        std::size_t num_pages,
+        void* out_packed_pages,
+        std::size_t page_bytes);
+
+    Status put_state_raw(
+        KvTierTenantScope scope,
+        std::span<const uint32_t> tokens,
+        uint64_t state_tag,
+        std::span<const std::byte> state_bytes,
+        uint32_t ring_length,
+        uint32_t ring_next_position);
+
+    Status get_state_raw(
+        KvTierTenantScope scope,
+        std::span<const uint32_t> tokens,
+        uint64_t state_tag,
+        std::span<std::byte> out_state_bytes,
+        uint32_t& out_ring_length,
+        uint32_t& out_ring_next_position);
+
+    Status offload_checkpoint(
+        KvTierTenantScope scope,
+        std::span<const uint32_t> tokens,
+        uint64_t state_tag,
+        const PagedKVPool& kv_pool,
+        std::span<const PageId> page_ids,
+        ColdPageCodec& codec,
+        std::span<const std::byte> state_bytes,
+        uint32_t ring_length,
+        uint32_t ring_next_position,
+        hipStream_t stream);
+
+    Status restore_checkpoint(
+        KvTierTenantScope scope,
+        std::span<const uint32_t> tokens,
+        uint32_t matched_pages,
+        uint64_t state_tag,
+        PagedKVPool& kv_pool,
+        std::span<const PageId> dst_page_ids,
+        ColdPageCodec& codec,
+        std::span<std::byte> out_state_bytes,
+        uint32_t& out_ring_length,
+        uint32_t& out_ring_next_position,
+        hipStream_t stream);
+
+    Result<std::size_t> drain_l2_to_l3();
+
+    Result<KvTierStats> stats() const;
+
+ private:
+    KvTierAdapter() = default;
+
+    KvTierAdapterConfig config_;
+    uint32_t page_tokens_ = 16u;
+    kv_tier_handle* handle_ = nullptr;
+    mutable std::mutex io_mutex_;
+    std::vector<uint8_t> page_staging_;
+    std::vector<uint8_t> state_staging_;
+};
+
+}
+}
