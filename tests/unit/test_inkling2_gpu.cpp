@@ -123,10 +123,10 @@ void kernels(const HostCheckpoint& host, gpu::GpuArena& arena) {
         const auto& w = controls[s];
         auto* dest_d = upload<float>(arena, dest[s]);
         auto* msg_d = upload<float>(arena, messages[s]);
-        gpu_ops::blend(dest_d, msg_d,
-                       {upload<bf16_t>(arena, encoded(w[0])), upload<bf16_t>(arena, encoded(w[1])),
-                        upload<bf16_t>(arena, encoded(w[2])), norm_d},
-                       pair, rank, narrow, d, eps, nullptr);
+        hip(gpu_ops::blend(dest_d, msg_d,
+                           {upload<bf16_t>(arena, encoded(w[0])), upload<bf16_t>(arena, encoded(w[1])),
+                             upload<bf16_t>(arena, encoded(w[2])), norm_d},
+                           pair, rank, narrow, d, eps, nullptr));
         blend_error = std::max(blend_error, max_error(download_bf16(d), expected[s]));
     }
     check(blend_error <= .0078125, "four-stream controller mismatch");
@@ -260,6 +260,26 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
     check(parity, "logit parity mismatch");
     std::printf("e2e: cos >= %.10f; KL <= %.9g; max_abs %.9g; top1 7/7; chunk/reset/fresh bit exact\n",
                 min_cos, max_kl, worst);
+
+    std::array<std::uint32_t, 74> longer{};
+    for (std::size_t i = 0; i < longer.size(); ++i) longer[i] = (i * 7 + i / 3) % vocab;
+    auto batched = require(loaded.create_inkling2_executor(arena, longer.size(), nullptr));
+    const auto prefix = std::span(longer).first(longer.size() - 1);
+    const auto all = require(batched.forward(prefix));
+    const auto next = require(batched.forward(std::span(longer).last(1)));
+    batched.reset();
+    auto split = require(batched.forward(prefix.first(23)));
+    const auto tail = require(batched.forward(prefix.subspan(23)));
+    split.insert(split.end(), tail.begin(), tail.end());
+    const auto split_next = require(batched.forward(std::span(longer).last(1)));
+    check(all.size() == split.size(), "long chunking logit shape");
+    const auto chunk_error = max_error(all, split);
+    const auto next_error = max_error(next, split_next);
+    std::printf("long e2e: chunk max_abs %.9g; continuation max_abs %.9g\n", chunk_error, next_error);
+    check(chunk_error < .04f && next_error < .04f, "long SWA wrap or split-K continuation mismatch");
+    batched.reset();
+    const auto last = require(batched.forward(prefix, Executor::Output::Last));
+    check(max_error(last, Row(all.end() - vocab, all.end())) < .001f, "long last-only mismatch");
 }
 
 void real_end_to_end(const std::string& dir, gpu::GpuArena& arena) {

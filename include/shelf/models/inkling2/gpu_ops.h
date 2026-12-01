@@ -27,35 +27,47 @@ struct Attention {
     const float *q, *r, *gate, *sink;
     const bf16_t* relative;
     const bf16_t *keys, *values;
+    const bf16_t *chunk_keys, *chunk_values;
     int q_heads, kv_heads, dim, d_rel, extent, capacity, window, position;
 };
 
 inline constexpr int stack_rows = 1 + Config::layers / Config::block_layers;
+inline constexpr int attention_splits = 16;
+inline constexpr int attention_batch = 16;
+inline constexpr int expert_tile = 32;
 
-void rms(const float* x, const bf16_t* norm, float* out, int width, float eps, hipStream_t stream);
-void rms(const float* x, const bf16_t* norm, bf16_t* out, int width, float eps, hipStream_t stream);
+void rms(const float* x, const bf16_t* norm, bf16_t* out, int width, float eps, hipStream_t stream,
+         int batch = 1);
 void mix(const float* stack, int count, const float* addend, const float* query,
          float* mixed, const bf16_t* norm, bf16_t* out,
-         int width, bool normalize, float eps, hipStream_t stream);
-void blend(float* dest, const float* message, Controller weights, bf16_t* pair, float* rank,
-           bf16_t* out, int width, float eps, hipStream_t stream);
-void linear(const bf16_t* x, const bf16_t* w, float* out, int rows, int cols, bool round,
-            float softcap, hipStream_t stream);
-void embed(const bf16_t* table, int token, float* out, int width, hipStream_t stream);
+         int width, bool normalize, float eps, hipStream_t stream, int batch = 1, int stride = 0);
+hipError_t blend(float* dest, const float* message, Controller weights, bf16_t* pair, float* rank,
+                 bf16_t* out, int width, float eps, hipStream_t stream, int batch = 1);
+hipError_t linear(const bf16_t* x, const bf16_t* w, float* out, int rows, int cols, bool round,
+                   float softcap, hipStream_t stream, int batch);
+void embed(const bf16_t* table, const std::uint32_t* tokens, const bf16_t* norm, float* out,
+           int width, float eps, hipStream_t stream, int batch);
 void conv(const float* x, Conv weights, int position, const float* addend, const float* residual,
-          float* out, hipStream_t stream);
+           float* out, hipStream_t stream, int batch);
 void clip(float* x, const bf16_t* scale, int heads, int width, float threshold,
-          float tau, hipStream_t stream);
-void cache(const float* x, bf16_t* dst, int heads, int dim, float threshold, float eps,
-           hipStream_t stream);
-void attend(Attention attention, bf16_t* out, hipStream_t stream);
+           int position, float alpha, float floor, hipStream_t stream, int batch);
+void cache(const float* x, bf16_t* dst, int heads, int dim, std::size_t offset, float threshold, float eps,
+           hipStream_t stream, int batch);
+void commit_cache(const bf16_t* keys, const bf16_t* values, bf16_t* key_ring, bf16_t* value_ring,
+                  int width, int position, int capacity, hipStream_t stream, int batch);
+void attend(Attention attention, bf16_t* out, float* partial, hipStream_t stream, int batch);
 void route(const float* logits, const float* bias, int* ids, float* weights,
-           int experts, int top_k, float scale, hipStream_t stream);
+            int experts, int top_k, float scale, hipStream_t stream, int batch = 1);
 void packed_linear(const bf16_t* x, Packed weight, const int* ids, float* out, int top_k,
-                    bool broadcast, hipStream_t stream, bool fast = false);
+                   bool broadcast, hipStream_t stream, bool fast = false, int batch = 1);
+void group_experts(const int* ids, int* routes, int* counts, int* tiles, int experts,
+                   int batch, int top_k, hipStream_t stream);
+void grouped_linear(const bf16_t* x, Packed weight, const int* routes, const int* counts,
+                    const int* tiles, float* out, int experts, int batch, int top_k,
+                    bool broadcast, hipStream_t stream);
 void unpack_row(Packed weight, int expert, int row, bf16_t* out, hipStream_t stream);
 void swiglu(const float* gate_up, const float* routes, bf16_t* out, int width, int top_k,
-            float gate_cap, float up_cap, hipStream_t stream);
-void combine(const float* experts, float* out, int width, int top_k, hipStream_t stream);
+             float gate_cap, float up_cap, hipStream_t stream, int batch = 1);
+void combine(const float* experts, float* out, int width, int top_k, hipStream_t stream, int batch);
 
 }

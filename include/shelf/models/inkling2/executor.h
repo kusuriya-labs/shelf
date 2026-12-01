@@ -56,7 +56,7 @@ public:
 
 private:
     Executor() = default;
-    Status step(std::uint32_t token, int position, bool emit);
+    Status step(std::span<const std::uint32_t> tokens, int position, Output output, float* logits);
 
     struct State {
         bf16_t *key, *value, *k_conv, *v_conv, *attn_conv, *mlp_conv;
@@ -66,9 +66,11 @@ private:
     struct Scratch {
         float *stack, *prelude, *bank, *mixed, *message, *rank;
         float *q, *k, *v, *r, *gate, *sink, *k_taps, *v_taps;
-        float *attn_out, *conv_out, *mlp_out, *router, *routes, *gate_up, *down, *logits;
-        bf16_t *attn, *mlp, *pair, *attended, *active;
-        int* experts;
+        float *attn_out, *conv_out, *mlp_out, *router, *routes, *expert_out, *logits;
+        float *kv_conv, *attention_partial;
+        bf16_t *attn, *mlp, *pair, *attended, *active, *chunk_keys, *chunk_values;
+        int *experts, *expert_routes, *expert_counts, *expert_tiles;
+        std::uint32_t* tokens;
     } work_{};
 
     std::shared_ptr<const ModelWeights> weights_;
@@ -77,6 +79,7 @@ private:
     std::array<Visit, 48> plan_{};
     std::size_t limit_ = 0, position_ = 0;
     std::size_t kv_bytes_ = 0;
+    int batch_ = 1;
     bool fast_experts_ = false;
     bool failed_ = false;
 };

@@ -9,6 +9,9 @@
 namespace shelf::inkling2 {
 namespace {
 
+constexpr int chunk_size = 512;
+constexpr int logits_tile = 8;
+
 Status invalid(const char* message) {
     return Status::invalid_argument(message, __FILE__, __LINE__);
 }
@@ -164,29 +167,40 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     if (!path || std::string_view(path) == "fast") out.fast_experts_ = true;
     else if (std::string_view(path) != "reference") return invalid("inkling2: invalid SHELF_INKLING2_EXPERTS");
     const auto& c = out.weights_->config_;
+    out.batch_ = std::min<std::size_t>(max_tokens, chunk_size);
     out.plan_ = visits(c);
     auto layout = [&](std::byte* memory) {
         std::size_t offset = 0;
         auto take = [&]<class T>(T*& dst, std::size_t count) {
-            offset = (offset + alignof(T) - 1) & ~(alignof(T) - 1);
+            offset = (offset + 15) & ~std::size_t{15};
             dst = memory ? reinterpret_cast<T*>(memory + offset) : nullptr;
             offset += count * sizeof(T);
         };
+        const std::size_t b = out.batch_;
         const auto d = c.hidden;
+        const auto heads = std::max(c.full.query, c.swa.query);
+        const auto head_dim = std::max(c.full.dim, c.swa.dim);
         const auto q = std::max(c.full.query * c.full.dim, c.swa.query * c.swa.dim);
         const auto kv = std::max(c.full.kv * c.full.dim, c.swa.kv * c.swa.dim);
-        const auto r = std::max(c.full.query, c.swa.query) * c.d_rel;
+        const auto r = heads * c.d_rel;
         auto& w = out.work_;
-        take(w.stack, gpu_ops::stack_rows * d);
-        take(w.prelude, d); take(w.bank, 2 * d); take(w.attn, 3 * d); take(w.mlp, d);
-        take(w.mixed, d); take(w.message, d); take(w.pair, 2 * d); take(w.rank, c.gate_rank);
-        take(w.q, q); take(w.k, kv); take(w.v, kv); take(w.r, r);
-        take(w.gate, q); take(w.sink, std::max(c.full.query, c.swa.query)); take(w.attended, q);
-        take(w.k_taps, c.full.kv * c.kernel); take(w.v_taps, c.full.kv * c.kernel);
-        take(w.attn_out, d); take(w.conv_out, d); take(w.mlp_out, d);
-        take(w.router, c.experts); take(w.experts, c.top_k); take(w.routes, c.top_k);
-        take(w.gate_up, 2 * c.intermediate * c.top_k); take(w.active, c.intermediate * c.top_k);
-        take(w.down, d * c.top_k); take(w.logits, c.unpadded_vocab);
+        take(w.tokens, b);
+        take(w.stack, b * gpu_ops::stack_rows * d);
+        take(w.prelude, b * d); take(w.bank, 2 * b * d); take(w.attn, 3 * b * d); take(w.mlp, b * d);
+        take(w.mixed, b * d); take(w.message, b * d); take(w.pair, 2 * b * d); take(w.rank, b * c.gate_rank);
+        take(w.q, b * q); take(w.k, b * kv); take(w.v, b * kv); take(w.r, b * r);
+        take(w.gate, b * q); take(w.sink, b * heads); take(w.attended, b * q);
+        take(w.k_taps, b * c.full.kv * c.kernel); take(w.v_taps, b * c.full.kv * c.kernel);
+        take(w.kv_conv, b * kv); take(w.chunk_keys, b * kv); take(w.chunk_values, b * kv);
+        take(w.attention_partial, std::min<std::size_t>(b, gpu_ops::attention_batch - 1)
+                                  * heads * gpu_ops::attention_splits * (head_dim + 2));
+        take(w.attn_out, b * d); take(w.conv_out, b * d); take(w.mlp_out, b * d);
+        take(w.router, b * c.experts); take(w.experts, b * c.top_k); take(w.routes, b * c.top_k);
+        take(w.expert_counts, c.experts); take(w.expert_routes, b * c.experts);
+        take(w.expert_tiles, 1 + c.experts + b * c.top_k / gpu_ops::expert_tile);
+        take(w.expert_out, b * std::max(2 * c.intermediate, d) * c.top_k);
+        take(w.active, b * c.intermediate * c.top_k);
+        take(w.logits, std::min<std::size_t>(b, logits_tile) * c.unpadded_vocab);
         out.kv_bytes_ = 0;
         for (const Visit& visit : out.plan_) {
             auto& state = out.state_[visit.cache_slot];
@@ -200,59 +214,70 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
         }
         return offset;
     };
-    auto view = arena.allocate_aligned(layout(nullptr), 64);
+    auto bytes = layout(nullptr);
+    const auto used = (arena.used() + 63) & ~std::size_t{63};
+    const auto remaining = used < arena.capacity() ? arena.capacity() - used : 0;
+    while (out.batch_ > 1 && bytes > remaining) {
+        out.batch_ /= 2;
+        bytes = layout(nullptr);
+    }
+    auto view = arena.allocate_aligned(bytes, 64);
     if (!view.ok()) return view.status();
     layout(static_cast<std::byte*>(view.value().data()));
     return out;
 }
 
-Status Executor::step(std::uint32_t token, int pos, bool emit) {
+Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output output, float* logits) {
     using namespace gpu_ops;
     const auto& c = weights_->config_;
     auto& w = work_;
-    const int d = c.hidden, mid = c.intermediate, top = c.top_k;
+    const int d = c.hidden, mid = c.intermediate, top = c.top_k, b = tokens.size(), stride = b * d;
     const auto s = stream_;
-    auto row = [&](int i) { return w.stack + i * d; };
+    auto row = [&](int i) { return w.stack + i * stride; };
     auto copy = [&](float* to, const float* from, std::size_t n) {
         return hip_status(hipMemcpyAsync(to, from, n * sizeof(float), hipMemcpyDeviceToDevice, s),
                           "inkling2 copy stack");
     };
-    auto project = [&](const bf16_t* x, const bf16_t* matrix, float* out, int n, int k) {
-        linear(x, matrix, out, n, k, true, 0, s);
+    hipError_t launch = hipSuccess;
+    auto project = [&](const bf16_t* x, const bf16_t* matrix, float* out, int n, int k, bool round = true) {
+        if (launch == hipSuccess) launch = linear(x, matrix, out, n, k, round, 0, s, b);
     };
     auto mixed = [&](int n, const float* add, const float* query, const bf16_t* norm, bf16_t* out) {
-        mix(w.stack, n, add, query, w.mixed, norm, out, d, c.normalize_values, c.norm_eps, s);
+        mix(w.stack, n, add, query, w.mixed, norm, out, d, c.normalize_values, c.norm_eps, s, b);
     };
     auto blend_stream = [&](const ModelWeights::Layer& l, int stream, bf16_t* dest) {
         const float* query = stream == 0 ? l.attn_message : stream == 3 ? l.attn_message + d
                                                                     : l.kv_message + (stream - 1) * d;
-        mix(w.bank, 2, nullptr, query, w.message, nullptr, nullptr, d, true, c.norm_eps, s);
-        blend(w.mixed, w.message, l.controllers[stream], w.pair, w.rank, dest, d, c.norm_eps, s);
+        if (launch != hipSuccess) return;
+        mix(w.bank, 2, nullptr, query, w.message, nullptr, nullptr, d, true, c.norm_eps, s, b);
+        launch = blend(w.mixed, w.message, l.controllers[stream], w.pair, w.rank, dest, d, c.norm_eps, s, b);
     };
-    embed(weights_->embedding_.bf16.data<bf16_t>(), token, row(0), d, s);
-    rms(row(0), weights_->embed_norm_, row(0), d, c.norm_eps, s);
+    auto status = hip_status(hipMemcpyAsync(w.tokens, tokens.data(), tokens.size_bytes(),
+                                           hipMemcpyHostToDevice, s), "inkling2 upload token IDs");
+    if (!status.ok()) return status;
+    embed(weights_->embedding_.bf16.data<bf16_t>(), w.tokens, weights_->embed_norm_, row(0), d, c.norm_eps, s, b);
     int block = 0;
-    const float tau = 1.f + c.log_scaling_alpha * std::log(std::max(1.f, (pos + 1.f) / c.log_scaling_floor));
+    const bool grouped = b >= expert_tile / 2 && fast_experts_;
     for (const auto& v : plan_) {
         const auto& l = weights_->layers_[v.physical];
         auto& state = state_[v.cache_slot];
         constexpr int prelude_block = Config::core_start / Config::block_layers;
         if (v.restart) {
-            auto status = copy(w.bank, row(prelude_block + 1), 2 * d);
+            status = copy(w.bank, row(prelude_block + 1), 2 * stride);
             if (!status.ok()) return status;
             block = prelude_block;
-            status = copy(row(block), w.prelude, d);
+            status = copy(row(block), w.prelude, stride);
             if (!status.ok()) return status;
         } else if (v.physical == c.core_start) {
-            auto status = copy(w.prelude, row(block), d);
+            status = copy(w.prelude, row(block), stride);
             if (!status.ok()) return status;
         }
         const bf16_t* const xq = w.attn;
         const bf16_t* xk = xq;
         const bf16_t* xv = xq;
         for (int j = 0; j < (v.sliding && !v.pass ? 1 : 3); ++j) {
-            bf16_t* dest = w.attn + j * d;
-            if (!v.physical) rms(row(0), l.attn_norm[j], dest, d, c.norm_eps, s);
+            bf16_t* dest = w.attn + j * stride;
+            if (!v.physical) rms(row(0), l.attn_norm[j], dest, d, c.norm_eps, s, b);
             else mixed(block + 1, nullptr, l.attn_query[j], v.pass ? nullptr : l.attn_norm[j], dest);
             if (v.pass) blend_stream(l, j, dest);
             if (j == 1) xk = dest;
@@ -270,37 +295,61 @@ Status Executor::step(std::uint32_t token, int pos, bool emit) {
             project(xk, l.k_taps, w.k_taps, h.kv * c.kernel, d);
             project(xv, l.v_taps, w.v_taps, h.kv * c.kernel, d);
         }
+        if (launch != hipSuccess) return hip_status(launch, "inkling2 attention projection");
+        const auto offset = b == 1 ? static_cast<std::size_t>(pos % state.capacity) * kvwidth : 0;
+        auto* keys = b == 1 ? state.key : w.chunk_keys;
+        auto* values = b == 1 ? state.value : w.chunk_values;
         conv(w.k, {l.k_conv, v.sliding ? nullptr : w.k_taps, state.k_conv, kvwidth,
-                   static_cast<int>(c.kernel), static_cast<int>(h.dim)}, pos, nullptr, nullptr, w.k, s);
+                   static_cast<int>(c.kernel), static_cast<int>(h.dim)}, pos, nullptr, nullptr, w.kv_conv, s, b);
+        cache(w.kv_conv, keys, h.kv, h.dim, offset, c.qk_clip, c.norm_eps, s, b);
         conv(w.v, {l.v_conv, v.sliding ? nullptr : w.v_taps, state.v_conv, kvwidth,
-                   static_cast<int>(c.kernel), static_cast<int>(h.dim)}, pos, nullptr, nullptr, w.v, s);
-        const auto offset = static_cast<std::size_t>(pos % state.capacity) * kvwidth;
-        cache(w.k, state.key + offset, h.kv, h.dim, c.qk_clip, c.norm_eps, s);
-        cache(w.v, state.value + offset, h.kv, h.dim, 0, c.norm_eps, s);
-        clip(w.q, l.q_scale, h.query, h.dim, c.qk_clip, v.sliding ? 1.f : tau, s);
-        clip(w.r, l.r_scale, h.query, c.d_rel, c.rel_clip, v.sliding ? 1.f : tau, s);
-        attend({w.q, w.r, w.gate, w.sink, l.relative, state.key, state.value, static_cast<int>(h.query),
+                   static_cast<int>(c.kernel), static_cast<int>(h.dim)}, pos, nullptr, nullptr, w.kv_conv, s, b);
+        cache(w.kv_conv, values, h.kv, h.dim, offset, 0, c.norm_eps, s, b);
+        const float alpha = v.sliding ? 0.f : c.log_scaling_alpha;
+        clip(w.q, l.q_scale, h.query, h.dim, c.qk_clip, pos, alpha, c.log_scaling_floor, s, b);
+        clip(w.r, l.r_scale, h.query, c.d_rel, c.rel_clip, pos, alpha, c.log_scaling_floor, s, b);
+        attend({w.q, w.r, w.gate, w.sink, l.relative, state.key, state.value,
+                b == 1 ? nullptr : keys, b == 1 ? nullptr : values, static_cast<int>(h.query),
                 static_cast<int>(h.kv), static_cast<int>(h.dim), static_cast<int>(c.d_rel),
                 static_cast<int>(v.sliding ? c.window : c.extent), state.capacity,
-                v.sliding ? state.capacity : 0, pos}, w.attended, s);
+                v.sliding ? state.capacity : 0, pos}, w.attended, w.attention_partial, s, b);
+        if (b > 1) commit_cache(keys, values, state.key, state.value, kvwidth, pos, state.capacity, s, b);
         project(w.attended, l.o, w.attn_out, d, qwidth);
         float* attn_conv = v.starts_block ? row(++block) : w.conv_out;
         conv(w.attn_out, {l.attn_conv, nullptr, state.attn_conv, d, static_cast<int>(c.kernel), 0},
-             pos, nullptr, nullptr, attn_conv, s);
+             pos, nullptr, nullptr, attn_conv, s, b);
         mixed(block + 1, v.starts_block ? nullptr : attn_conv, l.mlp_query, v.pass ? nullptr : l.mlp_norm, w.mlp);
         if (v.pass) blend_stream(l, 3, w.mlp);
-        linear(w.mlp, l.router, w.router, c.experts, d, false, 0, s);
-        route(w.router, l.router_bias, w.experts, w.routes, c.experts, top, c.route_scale, s);
-        packed_linear(w.mlp, l.gate_up, w.experts, w.gate_up, top, true, s, fast_experts_);
-        swiglu(w.gate_up, w.routes, w.active, mid, top, c.gate_softcap, c.up_softcap, s);
-        packed_linear(w.active, l.down, w.experts, w.down, top, false, s, fast_experts_);
-        combine(w.down, w.mlp_out, d, top, s);
+        project(w.mlp, l.router, w.router, c.experts, d, false);
+        if (launch != hipSuccess) return hip_status(launch, "inkling2 block projection");
+        route(w.router, l.router_bias, w.experts, w.routes, c.experts, top, c.route_scale, s, b);
+        if (grouped) group_experts(w.experts, w.expert_routes, w.expert_counts, w.expert_tiles, c.experts, b, top, s);
+        auto experts = [&](const bf16_t* x, Packed weight, float* out, bool broadcast) {
+            if (grouped)
+                grouped_linear(x, weight, w.expert_routes, w.expert_counts, w.expert_tiles, out,
+                               c.experts, b, top, broadcast, s);
+            else packed_linear(x, weight, w.experts, out, top, broadcast, s, fast_experts_, b);
+        };
+        experts(w.mlp, l.gate_up, w.expert_out, true);
+        swiglu(w.expert_out, w.routes, w.active, mid, top, c.gate_softcap, c.up_softcap, s, b);
+        experts(w.active, l.down, w.expert_out, false);
+        combine(w.expert_out, w.mlp_out, d, top, s, b);
         conv(w.mlp_out, {l.mlp_conv, nullptr, state.mlp_conv, d, static_cast<int>(c.kernel), 0},
-             pos, attn_conv, v.starts_block ? nullptr : row(block), row(block), s);
+             pos, attn_conv, v.starts_block ? nullptr : row(block), row(block), s, b);
     }
-    if (emit) {
-        mixed(block + 1, nullptr, weights_->output_query_, weights_->norm_, w.mlp);
-        linear(w.mlp, weights_->lm_head_.bf16.data<bf16_t>(), w.logits, c.unpadded_vocab, d, false, c.logit_softcap, s);
+    if (!logits) return Status::make_ok();
+    const int first = output == Output::All ? 0 : b - 1;
+    for (int base = first; base < b; base += logits_tile) {
+        const int count = std::min(logits_tile, b - base);
+        mix(w.stack + base * d, block + 1, nullptr, weights_->output_query_, w.mixed,
+            weights_->norm_, w.mlp, d, c.normalize_values, c.norm_eps, s, count, stride);
+        status = hip_status(linear(w.mlp, weights_->lm_head_.bf16.data<bf16_t>(), w.logits, c.unpadded_vocab,
+                                   d, false, c.logit_softcap, s, count), "inkling2 vocabulary projection");
+        if (!status.ok()) return status;
+        status = hip_status(hipMemcpyAsync(logits + (base - first) * c.unpadded_vocab, w.logits,
+                                          count * c.unpadded_vocab * sizeof(float), hipMemcpyDeviceToHost, s),
+                            "inkling2 download logits");
+        if (!status.ok()) return status;
     }
     return Status::make_ok();
 }
@@ -319,13 +368,11 @@ Result<std::vector<float>> Executor::forward(std::span<const std::uint32_t> toke
     auto device = gpu::ScopedDevice::create(weights_->device_);
     if (!device.ok()) return device.status();
     std::vector<float> result(rows * c.unpadded_vocab);
-    for (std::size_t i = 0; i < tokens.size(); ++i) {
-        const bool emit = all || i + 1 == tokens.size();
-        auto status = step(tokens[i], position_ + i, emit);
-        if (status.ok() && emit) {
-            status = hip_status(hipMemcpyAsync(result.data() + (all ? i : 0) * c.unpadded_vocab, work_.logits,
-                c.unpadded_vocab * sizeof(float), hipMemcpyDeviceToHost, stream_), "inkling2 download logits");
-        }
+    for (std::size_t i = 0; i < tokens.size(); i += batch_) {
+        const auto chunk = tokens.subspan(i, std::min<std::size_t>(batch_, tokens.size() - i));
+        auto* logits = all ? result.data() + i * c.unpadded_vocab
+                          : i + chunk.size() == tokens.size() ? result.data() : nullptr;
+        const auto status = step(chunk, position_ + i, output, logits);
         if (!status.ok()) {
             failed_ = true;
             const auto drained = execution_status(stream_);
