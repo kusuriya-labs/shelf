@@ -69,8 +69,16 @@ public:
     bool tracing() const noexcept { return trace_; }
     const std::vector<std::uint16_t>& features() const noexcept { return features_; }
     std::size_t position() const noexcept { return position_; }
+    // Discards the positions at and after `position` (a rejected speculative suffix). The convolution history
+    // and the sliding-window KV ring keep more slots than a verify pass overwrites, so moving the position suffices.
+    void rewind(std::size_t position) noexcept {
+        if (position >= position_) return;
+        position_ = position;
+        if (trace_) features_.resize(position * 4 * config().hidden);
+    }
     std::size_t kv_bytes() const noexcept { return kv_bytes_; }
     bool fast_experts() const noexcept { return fast_experts_; }
+    const Config& config() const noexcept { return weights_->config(); }
     bool decode_graph() const noexcept { return graph_ != nullptr; }
     Status shutdown();
 
@@ -87,7 +95,7 @@ private:
 
     struct State {
         bf16_t *key, *value, *k_conv, *v_conv, *attn_conv, *mlp_conv;
-        int capacity;
+        int capacity, window;
     };
 
     struct Scratch {

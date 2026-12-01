@@ -295,10 +295,10 @@ __device__ float conv_channel(const bf16_t* weight, const float* dynamic, bf16_t
         if (lag > pos) continue;
         const float tap = dyn ? value(weight[k * width + ch]) + dynamic[ch / head_dim_width * taps + k]
                               : value(weight[ch * taps + k]);
-        const float sample = lag ? value(history[(pos - lag) % taps * width + ch]) : x;
+        const float sample = lag ? value(history[(pos - lag) % gpu_ops::history_ring * width + ch]) : x;
         acc += sample * tap;
     }
-    history[pos % taps * width + ch] = encode(x);
+    history[pos % gpu_ops::history_ring * width + ch] = encode(x);
     return bf((acc + x) * rsqrtf(static_cast<float>(kernel * (dyn ? 2 : 1) + 1)));
 }
 

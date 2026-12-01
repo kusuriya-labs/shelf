@@ -1198,6 +1198,13 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
     check(Row(first.end() - vocab, first.end()) == require(fresh.forward(tokens, Executor::Output::Last)),
           "fresh state/last-only changed logits");
     check(first.size() == tokens.size() * vocab, "logit shape includes padding");
+    e.reset();
+    require(e.forward(std::span(tokens).first(3)));
+    require(e.forward(std::span(tokens).subspan(3, 4)));
+    e.rewind(5);
+    check(e.position() == 5, "rewind position");
+    const auto replayed = require(e.forward(std::span(tokens).subspan(5, 2)));
+    check(Row(first.begin() + 5 * vocab, first.end()) == replayed, "rewinding a verify pass changed logits");
     double min_cos = 1, max_kl = 0;
     float worst = 0;
     bool parity = true;
@@ -1235,6 +1242,14 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
     const auto next_error = max_error(next, split_next);
     std::printf("long e2e: chunk max_abs %.9g; continuation max_abs %.9g\n", chunk_error, next_error);
     check(chunk_error < .04f && next_error < .04f, "long SWA wrap or split-K continuation mismatch");
+    batched.reset();
+    require(batched.forward(prefix.first(40)));
+    require(batched.forward(prefix.subspan(40, 8)));
+    batched.rewind(43);
+    auto rolled = require(batched.forward(prefix.subspan(43)));
+    const auto rolled_next = require(batched.forward(std::span(longer).last(1)));
+    check(max_error(Row(all.begin() + 43 * vocab, all.end()), rolled) < .04f && max_error(next, rolled_next) < .04f,
+          "rewinding a verify pass across the SWA ring changed logits");
     batched.reset();
     const auto last = require(batched.forward(prefix, Executor::Output::Last));
     check(max_error(last, Row(all.end() - vocab, all.end())) < .001f, "long last-only mismatch");

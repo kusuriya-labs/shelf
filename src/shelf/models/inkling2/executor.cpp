@@ -344,11 +344,12 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
             auto& state = out.state_[visit.cache_slot];
             const auto h = visit.sliding ? c.swa : c.full;
             const auto width = h.kv * h.dim;
-            state.capacity = visit.sliding ? std::min(max_tokens, c.window) : max_tokens;
+            state.capacity = visit.sliding ? std::min(max_tokens, c.window + gpu_ops::history_ring) : max_tokens;
+            state.window = visit.sliding ? static_cast<int>(std::min(max_tokens, c.window)) : 0;
             out.kv_bytes_ += 2 * width * state.capacity * sizeof(bf16_t);
             take(state.key, width * state.capacity); take(state.value, width * state.capacity);
-            take(state.k_conv, c.kernel * width); take(state.v_conv, c.kernel * width);
-            take(state.attn_conv, c.kernel * d); take(state.mlp_conv, c.kernel * d);
+            take(state.k_conv, gpu_ops::history_ring * width); take(state.v_conv, gpu_ops::history_ring * width);
+            take(state.attn_conv, gpu_ops::history_ring * d); take(state.mlp_conv, gpu_ops::history_ring * d);
         }
         return offset;
     };
@@ -466,7 +467,7 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
                 b == 1 ? nullptr : keys, b == 1 ? nullptr : values, static_cast<int>(h.query),
                 static_cast<int>(h.kv), static_cast<int>(h.dim), static_cast<int>(c.d_rel),
                 static_cast<int>(v.sliding ? c.window : c.extent), state.capacity,
-                v.sliding ? state.capacity : 0, pos}, w.attended, w.attention_partial, s, b);
+                state.window, pos}, w.attended, w.attention_partial, s, b);
         if (b > 1) commit_cache(keys, values, state.key, state.value, kvwidth, pos, state.capacity, s, b);
         if (c.exl3) {
             auto st = exl(w.attended, l.projections[3], w.attn_out);
@@ -742,7 +743,7 @@ Status Executor::record(hipStream_t s) {
                       state.value, position, state.capacity, static_cast<int>(c.kernel), c.qk_clip, c.rel_clip, c.norm_eps, alpha,
                       static_cast<float>(c.log_scaling_floor)}, s);
         dec::attend({w.q, w.r, w.gate, w.sink, l.relative, state.key, state.value, w.attention_partial,
-                     w.attended, position, state.capacity, v.sliding ? state.capacity : 0,
+                     w.attended, position, state.capacity, state.window,
                      static_cast<int>(v.sliding ? c.window : c.extent), dec::head_dim}, s);
         float* const attn_conv = v.starts_block ? row(++block) : w.conv_out;
         if (c.exl3) {

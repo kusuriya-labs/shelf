@@ -172,10 +172,10 @@ __global__ void inkling2_conv(const float* x, Conv w, int pos, const float* adde
         if (lag > pos) continue;
         const float tap = dyn ? value(w.weight[k * w.width + i]) + w.dynamic[i / w.head_dim * w.taps + k]
                               : value(w.weight[i * w.taps + k]);
-        const float sample = lag ? value(w.history[(pos - lag) % w.taps * w.width + i]) : x[i];
+        const float sample = lag ? value(w.history[(pos - lag) % history_ring * w.width + i]) : x[i];
         acc += sample * tap;
     }
-    w.history[pos % w.taps * w.width + i] = encode(x[i]);
+    w.history[pos % history_ring * w.width + i] = encode(x[i]);
     const float result = bf((acc + x[i]) * rsqrtf(static_cast<float>(w.taps * (dyn ? 2 : 1) + 1)));
     out[i] = bf((residual ? residual[i] : 0.f) + (addend ? addend[i] : 0.f) + result);
 }
@@ -189,7 +189,7 @@ __global__ void inkling2_conv_batch(const float* x, Conv w, int pos, const float
     if (!blockIdx.y) {
         for (int tap = threadIdx.x / channels; tap < w.taps; tap += threads / channels) {
             if (i < w.width && tap < pos)
-                history[tap][lane] = w.history[((pos - 1 - tap) % w.taps) * w.width + i];
+                history[tap][lane] = w.history[((pos - 1 - tap) % history_ring) * w.width + i];
         }
         __syncthreads();
     }
@@ -214,8 +214,8 @@ __global__ void inkling2_conv_batch(const float* x, Conv w, int pos, const float
         out[idx] = bf((residual ? residual[idx] : 0.f) + (addend ? addend[idx] : 0.f) + result);
     }
     if (!blockIdx.y) {
-        for (int t = max(0, batch - w.taps) + threadIdx.x / channels; t < batch; t += threads / channels)
-            w.history[((pos + t) % w.taps) * w.width + i] = encode(x[t * w.width + i]);
+        for (int t = max(0, batch - history_ring) + threadIdx.x / channels; t < batch; t += threads / channels)
+            w.history[((pos + t) % history_ring) * w.width + i] = encode(x[t * w.width + i]);
     }
 }
 

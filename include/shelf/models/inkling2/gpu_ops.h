@@ -57,6 +57,9 @@ struct Attention {
     int q_heads, kv_heads, dim, d_rel, extent, capacity, window, position;
 };
 
+// Short-convolution history slots per channel. More than the taps, so that a verify pass of up to
+// history_ring - taps rows can be rolled back by moving the position alone.
+inline constexpr int history_ring = 16;
 inline constexpr int stack_rows = 1 + Config::layers / Config::block_layers;
 inline constexpr int attention_splits = 16;
 inline constexpr int attention_batch = 16;
