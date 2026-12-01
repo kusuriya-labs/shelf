@@ -29,6 +29,8 @@ private:
         const bf16_t *k_conv, *v_conv, *k_taps, *v_taps, *router;
         std::array<gpu_ops::Controller, 4> controllers;
         gpu_ops::Packed gate_up, down;
+        std::array<weights::MatrixWeight, 4> projections;
+        std::array<gpu_ops::ExpertPlanes, 2> exl_experts{};
     };
 
     Config config_{};
@@ -94,6 +96,12 @@ private:
         bf16_t* expert_slots;
         int *experts, *expert_routes, *expert_counts, *expert_tiles;
         std::uint32_t* tokens;
+        std::int8_t* codes;
+        float *scales, *accum;
+        bf16_t* grouped;
+        std::uint32_t *group_expert, *group_rows, *group_count;
+        std::int32_t *row_token, *route_token, *route_row;
+        int* exl_tiles;
     } work_{};
 
     std::shared_ptr<const ModelWeights> weights_;
@@ -103,6 +111,7 @@ private:
     std::size_t limit_ = 0, position_ = 0;
     std::size_t kv_bytes_ = 0;
     int batch_ = 1;
+    std::size_t exl_accum_ = 0;
     bool fast_experts_ = false;
     bool decode_ = false;
     bool failed_ = false;

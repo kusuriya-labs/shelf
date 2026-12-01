@@ -257,9 +257,87 @@ def exercise(dir, program):
         run("invalid eos_token_id")
 
 
+def exl_bundle(directory):
+    config, quant, tensors = checkpoint(gpu=True)
+    cfg = config["text_config"]
+    cfg.update(head_dim=128, swa_head_dim=128, intermediate_size=128, n_routed_experts=2, num_experts_per_tok=2)
+    config["quantization_config"] = dict(quant_method="exl3", bits=4, head_bits=6,
+                                         codebook="mul1", out_scales="always")
+    (directory / "config.json").write_text(json.dumps(config))
+    (directory / "hf_quant_config.json").write_text(json.dumps(quant))
+    dense, packed = {}, {}
+    rng = random.Random(48)
+    def projection(prefix, n, k, bits):
+        packed[prefix + ".trellis"] = ("I16", [k//16, n//16, 16*bits], rng.randbytes(n*k*bits//8))
+        for key, width in ((".suh", k), (".svh", n)):
+            packed[prefix + key] = ("F16", [width], struct.pack("<e", .125) * width)
+        packed[prefix + ".mul1"] = ("I32", [], struct.pack("<I", 0xdcd12d))
+    for name, (dtype, shape) in tensors.items():
+        if not name.startswith("model.llm."):
+            continue
+        if ".layers." in name:
+            layer = int(name.split(".")[3])
+            q, kv = (2, 1) if layer in cfg["local_layer_ids"] else (4, 2)
+            k = cfg["hidden_size"]
+            if ".mlp.experts." in name:
+                if name.endswith("_weight"):
+                    gu = name.endswith("w13_weight")
+                    for e in range(cfg["n_routed_experts"]):
+                        projection(name.rsplit(".", 1)[0] + f".{e}." + ("w13" if gu else "w2"),
+                                   256, k if gu else 128, 4)
+                continue
+            if any(name.endswith(s + ".weight") for s in ("wq_du", "wk_dv", "wv_dv", "wo_ud")):
+                n, cols = ((k, q*128) if "wo_ud" in name else
+                           ((q if "wq_du" in name else kv)*128, k))
+                projection(name[:-7], n, cols, 4)
+                continue
+            if "gate_attn.weight" in name:
+                shape = [q*128, k]
+            elif "q_l2_clip.scale" in name:
+                shape = [q, 128]
+            elif ".k_sconv." in name or ".v_sconv." in name:
+                if name.endswith("static_w"):
+                    shape = [4, kv*128]
+                elif name.endswith(".weight"):
+                    shape = [kv*128, 1, 4]
+            elif ".mlp.gate." in name:
+                shape = [2, *shape[1:]]
+        elif name == "model.llm.unembed.weight":
+            projection(name[:-7], 128, cfg["hidden_size"], 6)
+            continue
+        dense[name] = (dtype, shape)
+    write_shard(directory / "dense.safetensors", dense, gpu=True)
+    with (directory / "packed.safetensors").open("wb") as f:
+        offset = 0
+        header = {}
+        for n, (dtype, shape, data) in packed.items():
+            header[n] = dict(dtype=dtype, shape=shape, data_offsets=[offset, offset+len(data)])
+            offset += len(data)
+        raw = json.dumps(header).encode()
+        raw += b" " * (-len(raw) % 8)
+        f.write(struct.pack("<Q", len(raw)) + raw)
+        for _, _, data in packed.values():
+            f.write(data)
+    index = dict.fromkeys(dense, "dense.safetensors") | dict.fromkeys(packed, "packed.safetensors")
+    (directory / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=index)))
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(dir=Path.cwd()) as tmp:
         directory = Path(tmp)
+        if len(sys.argv) > 2 and sys.argv[2] == "exl3":
+            exl_bundle(directory)
+            subprocess.run([sys.argv[1], "exl3", directory], check=True)
+            shard = directory / "packed.safetensors"
+            with shard.open("r+b") as f:
+                size, = struct.unpack("<Q", f.read(8))
+                spec = json.loads(f.read(size))["model.llm.layers.12.mlp.experts.1.w2.mul1"]
+                f.seek(8 + size + spec["data_offsets"][0])
+                f.write(struct.pack("<I", 0x83dcd12d))
+            bad = subprocess.run([sys.argv[1], "exl3", directory], capture_output=True, text=True)
+            if bad.returncode != 1 or "wrong mul24 marker" not in bad.stderr:
+                raise AssertionError(f"不正な expert codebook を検出できません: {bad.stderr}")
+            raise SystemExit(0)
         if len(sys.argv) > 2 and sys.argv[2] == "gpu":
             config, quant, tensors = checkpoint(gpu=True)
             (directory / "config.json").write_text(json.dumps(config))

@@ -23,6 +23,26 @@ struct Conv {
     int width, taps, head_dim;
 };
 
+struct ExpertPlanes {
+    const void *trellis, *suh, *svh;
+    std::uint32_t n, k;
+};
+
+// Group plan built from group_experts(tile_rows = 16): one group per 16-row tile of one expert.
+struct ExpertPlan {
+    const std::uint32_t *expert, *rows, *count;
+    const std::int32_t *tokens, *routes, *route_row;
+    int capacity;
+};
+
+void exl_plan(const int* tiles, const int* routes, const int* counts, std::uint32_t* expert,
+              std::uint32_t* rows, std::uint32_t* count, std::int32_t* tokens, std::int32_t* route_ids,
+              std::int32_t* route_row, int batch, int top, int experts, hipStream_t stream);
+// out[batch * top][n] (F32, BF16-rounded) = expert projections; x is [batch][k] when broadcast, else [batch * top][k].
+hipError_t exl_experts(const bf16_t* x, ExpertPlanes w, const ExpertPlan& plan, bf16_t* grouped, float* out,
+                       int batch, int top, bool broadcast, hipStream_t stream);
+void finish_linear(float* x, int n, float cap, hipStream_t stream);
+
 struct Attention {
     const float *q, *r, *gate, *sink;
     const bf16_t* relative;

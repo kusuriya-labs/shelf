@@ -1,5 +1,6 @@
 #include <shelf/models/inkling2/gpu_ops.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
+#include <shelf/kernels/fused/exl3/grouped.h>
 
 namespace shelf::inkling2::gpu_ops {
 namespace {
@@ -1106,6 +1107,66 @@ __global__ void inkling2_combine(const T* x, float* out, int width, int top_k) {
 
 unsigned grid(int d) { return (static_cast<unsigned>(d) + threads - 1) / threads; }
 
+__global__ void inkling2_finish_linear(float* x, int n, float cap) {
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i < n) x[i] = cap ? soft(x[i], cap) : bf(x[i]);
+}
+
+// One thread per group. tiles[1 + g] = expert * batch + first route index in routes[].
+__global__ void inkling2_exl_plan(const int* tiles, const int* routes, const int* counts, std::uint32_t* expert,
+                                  std::uint32_t* rows, std::uint32_t* count, std::int32_t* tokens,
+                                  std::int32_t* routes_out, std::int32_t* route_row, int batch, int top) {
+    const int g = blockIdx.x * threads + threadIdx.x, n = tiles[0];
+    if (g == 0) *count = n;
+    if (g >= n) return;
+    const int tile = tiles[1 + g], e = tile / batch, start = tile % batch;
+    const int live = min(static_cast<int>(kernel::kExl3W16A16RowTile), counts[e] - start);
+    expert[g] = e;
+    rows[g] = live;
+    for (int r = 0; r < live; ++r) {
+        const int route = routes[tile + r];
+        tokens[g * kernel::kExl3W16A16RowTile + r] = route / top;
+        routes_out[g * kernel::kExl3W16A16RowTile + r] = route;
+        route_row[route] = g * kernel::kExl3W16A16RowTile + r;
+    }
+}
+
+// Group rows -> route order, widening to F32.
+__global__ void inkling2_gather(const bf16_t* grouped, const std::int32_t* route_row, float* y, int n) {
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i < n) y[blockIdx.y * n + i] = value(grouped[static_cast<std::size_t>(route_row[blockIdx.y]) * n + i]);
+}
+
+}
+
+void exl_plan(const int* tiles, const int* routes, const int* counts, std::uint32_t* expert, std::uint32_t* rows,
+              std::uint32_t* count, std::int32_t* tokens, std::int32_t* routes_out, std::int32_t* route_row,
+              int batch, int top, int experts, hipStream_t s) {
+    const int groups = experts + batch * top / static_cast<int>(kernel::kExl3W16A16RowTile) + 1;
+    inkling2_exl_plan<<<(groups + threads - 1) / threads, threads, 0, s>>>(tiles, routes, counts, expert, rows,
+                                                                            count, tokens, routes_out, route_row, batch, top);
+}
+
+hipError_t exl_experts(const bf16_t* x, ExpertPlanes w, const ExpertPlan& plan, bf16_t* grouped, float* out,
+                       int batch, int top, bool broadcast, hipStream_t s) {
+    kernel::Exl3GemmArgs args{};
+    args.trellis = w.trellis; args.suh = w.suh; args.svh = w.svh;
+    args.k = args.input_row_stride = w.k;
+    args.out_features = args.output_row_stride = w.n;
+    args.input = x; args.output = grouped; args.ka = 4;
+    args.group_rows = plan.rows; args.group_count = plan.count;
+    args.group_expert = plan.expert;
+    args.row_token = broadcast ? plan.tokens : plan.routes;
+    args.trellis_batch_stride = static_cast<std::uint64_t>(w.k) * w.n / 2;
+    args.suh_batch_stride = 2 * w.k; args.svh_batch_stride = 2 * w.n;
+    auto err = kernel::launch_exl3_mul24_grouped(args, 1, w.n / kernel::kExl3W16A16OutBlock, plan.capacity, s);
+    if (err != hipSuccess) return err;
+    inkling2_gather<<<dim3(grid(w.n), batch * top), threads, 0, s>>>(grouped, plan.route_row, out, w.n);
+    return hipGetLastError();
+}
+
+void finish_linear(float* x, int n, float cap, hipStream_t s) {
+    inkling2_finish_linear<<<grid(n), threads, 0, s>>>(x, n, cap);
 }
 
 hipError_t prepare() {

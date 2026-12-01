@@ -2,6 +2,7 @@
 
 #include <shelf/models/inkling2/decode_ops.h>
 #include <shelf/models/loaded_model.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <cstdio>
 #include <cstring>
@@ -77,6 +78,61 @@ gpu_ops::Packed load_packed(const HostCheckpoint& host, gpu::GpuArena& arena, co
 void kernels(const HostCheckpoint& host, gpu::GpuArena& arena) {
     constexpr int d = 256;
     const auto eps = host.config().norm_eps;
+    {
+        constexpr unsigned k = 256, n = 128, count = 3, top = 2;
+        std::vector<std::uint16_t> words(count * n * k / 4);
+        unsigned seed = 48;
+        for (auto& word : words) word = (seed = seed * 1664525u + 1013904223u) >> 16;
+        const std::vector<std::uint16_t> su(count * k, 0x3c00), sv(count * n, 0x3c00);
+        gpu_ops::ExpertPlanes planes{upload<std::uint16_t>(arena, words), upload<std::uint16_t>(arena, su),
+                                     upload<std::uint16_t>(arena, sv), n, k};
+        const std::array selected{2, 0};
+        auto* ids = upload<int>(arena, selected);
+        constexpr int experts = count, tiles = experts + 1;
+        auto* routes = buffer<int>(arena, experts);
+        auto* counts = buffer<int>(arena, experts);
+        auto* tile_list = buffer<int>(arena, tiles + 1);
+        auto* expert = buffer<std::uint32_t>(arena, tiles);
+        auto* rows = buffer<std::uint32_t>(arena, tiles);
+        auto* total = buffer<std::uint32_t>(arena, 1);
+        auto* tokens = buffer<std::int32_t>(arena, 16 * tiles);
+        auto* route_ids = buffer<std::int32_t>(arena, 16 * tiles);
+        auto* route_row = buffer<std::int32_t>(arena, top);
+        auto* group = buffer<bf16_t>(arena, 16 * tiles * n);
+        gpu_ops::group_experts(ids, routes, counts, tile_list, experts, 1, top, 16, nullptr);
+        gpu_ops::exl_plan(tile_list, routes, counts, expert, rows, total, tokens, route_ids, route_row, 1, top,
+                          experts, nullptr);
+        const gpu_ops::ExpertPlan plan{expert, rows, total, tokens, route_ids, route_row, tiles};
+        auto* output = buffer<float>(arena, top * n);
+        Row input(top * k);
+        input[0] = 1; input[128] = 2; input[k] = -2; input[k + 128] = 1;
+        const auto* x = upload<bf16_t>(arena, encoded(input));
+        for (bool broadcast : {true, false}) {
+            hip(gpu_ops::exl_experts(x, planes, plan, group, output, 1, top, broadcast, nullptr));
+            auto actual = download(output, top * n);
+            for (unsigned s = 0; s < top; ++s) {
+                std::vector<std::int8_t> q(n * k);
+                check(quantization::exl3::exl3_decode_int8(words.data() + selected[s] * n * k / 4,
+                      k / 16, n / 16, 4, q.data(), 1), "reference EXL3 decode");
+                Row ref(n);
+                for (unsigned i = 0; i < n; ++i) {
+                    double sum = 0;
+                    for (unsigned j = 0; j < k; ++j)
+                        sum += q[i*k+j] * input[(broadcast ? 0 : s*k) + (j/128)*128];
+                    ref[i] = sum * quantization::exl3::kExl3Int8GridStep / 128;
+                }
+                for (unsigned h = 1; h < n; h *= 2)
+                    for (unsigned i = 0; i < n; ++i)
+                        if (!(i & h)) {
+                            float a = ref[i], b = ref[i+h];
+                            ref[i] = a + b; ref[i+h] = a - b;
+                        }
+                for (unsigned i = 0; i < n; ++i)
+                    check(std::abs(rounded(ref[i]) - actual[s*n+i]) <= .0078125f,
+                          "Inkling EXL3 routed projection mismatch");
+            }
+        }
+    }
     auto make = [](std::size_t n, int seed, float scale) {
         Row out(n);
         for (std::size_t i = 0; i < n; ++i)
@@ -1139,11 +1195,13 @@ void decode_regressions(const models::LoadedModel& loaded, gpu::GpuArena& arena,
     check(graphed.shutdown());
 }
 
-void real_end_to_end(const std::string& dir, gpu::GpuArena& arena) {
+void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool expect_exl, bool exl_fixture) {
     const auto host = require(HostCheckpoint::open(dir));
+    check(host.config().exl3 == expect_exl, "unexpected checkpoint encoding");
     const auto vocab = host.config().unpadded_vocab;
     const auto loaded = require(models::LoadedModel::load(dir, arena, nullptr));
-    const std::array<std::uint32_t, 3> input{200002, 200004, 34182};
+    const auto input = exl_fixture ? std::array<std::uint32_t, 3>{1, 8, 5}
+                                   : std::array<std::uint32_t, 3>{200002, 200004, 34182};
     auto exec = require(loaded.create_inkling2_executor(arena, input.size(), nullptr));
     const auto first = require(exec.forward(input));
     check(first.size() == input.size() * vocab, "real model vocab size");
@@ -1160,6 +1218,13 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena) {
         std::printf("real prefill/decode token %zu: max_abs %.9g cos %.10f KL %.9g\n", t, max_error(batch, split), cos,
                     divergence);
         check(cos > .9999 && divergence < 1e-3 && same_top, "real checkpoint prefill and fused decode logits diverge");
+    }
+    if (host.config().exl3) {
+        check(std::ranges::all_of(first, [](float x) { return std::isfinite(x); }), "nonfinite EXL3 logits");
+        check(*std::ranges::min_element(first) < *std::ranges::max_element(first), "constant EXL3 logits");
+        check(!std::equal(first.begin(), first.begin() + vocab, first.begin() + vocab), "stale EXL3 logits");
+        check(exec.shutdown());
+        return;
     }
     setenv("SHELF_INKLING2_GRAPH", "0", 1);
     auto eager = loaded.create_inkling2_executor(arena, input.size(), nullptr);
@@ -1195,8 +1260,9 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     try {
         const bool real = argc == 3 && std::string_view(argv[1]) == "real";
-        check(argc == 2 || real, "missing checkpoint path");
-        const char* dir = real ? std::getenv(argv[2]) : argv[1];
+        const bool exl = argc == 3 && std::string_view(argv[1]) == "exl3";
+        check(argc == 2 || real || exl, "missing checkpoint path");
+        const char* dir = real ? std::getenv(argv[2]) : exl ? argv[2] : argv[1];
         if (real && (!dir || !*dir)) {
             std::puts("Set SHELF_INKLING2_MODEL_DIR to run the real-checkpoint test");
             return 77;
@@ -1209,8 +1275,8 @@ int main(int argc, char** argv) {
         check(std::string_view(props.gcnArchName).starts_with("gfx1201"), "requires gfx1201");
         std::printf("device: %s (%s)\n", props.name, props.gcnArchName);
         const std::size_t mib = 1024 * 1024;
-        auto arena = require(shelf::gpu::GpuArena::create(0, (real ? 19456 : 64) * mib));
-        if (real) real_end_to_end(dir, arena);
+        auto arena = require(shelf::gpu::GpuArena::create(0, (real ? 19456 : exl ? 128 : 64) * mib));
+        if (real || exl) real_end_to_end(dir, arena, exl || std::string_view(argv[2]) == "SHELF_INKLING2_EXL3_DIR", exl);
         else {
             const auto host = require(HostCheckpoint::open(dir));
             kernels(host, arena);

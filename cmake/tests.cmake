@@ -120,6 +120,12 @@ add_test(NAME test_inkling2_real_full0_gpu COMMAND python3 "${_SHELF_TESTS_ROOT}
     $<TARGET_FILE:test_inkling2_gpu> SHELF_INKLING2_MODEL_DIR)
 set_tests_properties(test_inkling2_real_full0_gpu PROPERTIES LABELS "gpu1;external_files;optional"
     TIMEOUT 900 SKIP_RETURN_CODE 77)
+add_test(NAME test_inkling2_exl3_gpu COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
+    $<TARGET_FILE:test_inkling2_gpu> exl3)
+set_tests_properties(test_inkling2_exl3_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 240)
+add_test(NAME test_inkling2_exl3_real_gpu COMMAND test_inkling2_gpu real SHELF_INKLING2_EXL3_DIR)
+set_tests_properties(test_inkling2_exl3_real_gpu PROPERTIES LABELS "gpu1;external_files;optional"
+    TIMEOUT 900 SKIP_RETURN_CODE 77)
 shelf_add_test(NAME test_safetensors_population SOURCE unit/test_safetensors_population.cpp LABELS "cpu;required" LIBRARIES shelf_io)
 shelf_add_test(NAME test_expert_slice_fixture SOURCE unit/test_expert_slice_fixture.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_weights shelf_io)
 shelf_add_test(NAME test_expert_slice_load SOURCE unit/test_expert_slice_load.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_kernels_correctness shelf_qwen35_kernels_optimized)

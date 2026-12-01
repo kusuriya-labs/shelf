@@ -24,6 +24,7 @@ struct Config {
     float norm_eps, log_scaling_alpha, qk_clip, rel_clip, logit_softcap;
     float gate_softcap, up_softcap, route_scale;
     bool normalize_values;
+    bool exl3 = false;
 };
 
 struct Visit {
@@ -34,7 +35,7 @@ struct Visit {
 Result<std::optional<Config>> probe_config(const std::string& dir);
 std::array<Visit, 48> visits(const Config& config);
 
-enum class Scheme { Bf16, F32, Nvfp4, Mxfp8 };
+enum class Scheme { Bf16, F32, Nvfp4, Mxfp8, Exl3 };
 
 struct TensorPlan {
     io::SType dtype;

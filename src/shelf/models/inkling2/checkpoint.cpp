@@ -77,6 +77,7 @@ Groups parse_groups(const Json& root) {
 
 Result<TextPlan> read_text_plan(const std::string& dir, const Config& c) {
     try {
+        if (c.exl3 && c.experts > 1024) return invalid("too many EXL3 experts");
         std::ifstream file(dir + "/hf_quant_config.json");
         auto groups = parse_groups(Json::parse(file));
         TextPlan plan;
@@ -93,8 +94,25 @@ Result<TextPlan> read_text_plan(const std::string& dir, const Config& c) {
                 throw std::invalid_argument("wrong parameter group: " + name);
             plan.emplace(name, TensorPlan{t, std::move(shape), id});
         };
+        auto exl = [&](const std::string& name, std::size_t n, std::size_t k, std::size_t bits) {
+            if (k % 128 || n % 128) throw std::invalid_argument("unaligned EXL3 matrix: " + name);
+            auto part = [&](const char* suffix, Type t, Shape shape) {
+                plan.emplace(name + suffix, TensorPlan{t, std::move(shape), Scheme::Exl3});
+            };
+            part(".suh", Type::F16, {k});
+            part(".svh", Type::F16, {n});
+            part(".trellis", Type::I16, {k / 16, n / 16, bits * 16});
+            part(".mul1", Type::I32, {});
+        };
+        auto dense = [&](const std::string& stem, std::size_t rows, std::size_t cols, bool head = false) {
+            if (!c.exl3) return add(stem + ".weight", {rows, cols});
+            if (take(prefix + stem + ".weight") != Scheme::Bf16)
+                throw std::invalid_argument("wrong source format: " + stem);
+            exl(prefix + stem, head ? (rows + 127) / 128 * 128 : rows, cols, head ? 6 : 4);
+        };
         const auto d = c.hidden;
-        for (auto s : {"embed.weight", "unembed.weight"}) add(s, {c.vocab, d});
+        add("embed.weight", {c.vocab, d});
+        dense("unembed", c.vocab, d, true);
         for (auto s : {"embed_norm.weight", "norm.weight"}) add(s, {d});
         add("attn_res.output_query", {d}, Type::F32);
         for (auto s : {"middle_cycle_cross_pass_queries", "middle_cycle_cross_pass_kv_queries"})
@@ -110,10 +128,10 @@ Result<TextPlan> read_text_plan(const std::string& dir, const Config& c) {
             const auto q = h.query * h.dim, kv = h.kv * h.dim;
             add("attn.attn_sink_proj.weight", {h.query, d});
             add("attn.gate_attn.weight", {q, d});
-            add("attn.wq_du.weight", {q, d});
-            add("attn.wo_ud.weight", {d, q});
+            dense("attn.wq_du", q, d);
+            dense("attn.wo_ud", d, q);
             add("attn.wr_du.weight", {h.query * c.d_rel, d});
-            for (auto s : {"attn.wk_dv.weight", "attn.wv_dv.weight"}) add(s, {kv, d});
+            for (auto s : {"attn.wk_dv", "attn.wv_dv"}) dense(s, kv, d);
             add("attn.q_l2_clip.scale", {h.query, h.dim});
             add("attn.rel_l2_clip.scale", {h.query, c.d_rel});
             add("attn.rel_logits_proj.proj", {c.d_rel, c.local[i] ? c.window : c.extent});
@@ -146,6 +164,12 @@ Result<TextPlan> read_text_plan(const std::string& dir, const Config& c) {
                 const bool nv = id == Scheme::Nvfp4;
                 if ((!nv && id != Scheme::Mxfp8) || k % (nv ? 16 : 32))
                     throw std::invalid_argument("invalid expert format or block geometry: " + name);
+                if (c.exl3) {
+                    for (std::size_t e = 0; e < c.experts; ++e)
+                        exl(prefix + "mlp.experts." + std::to_string(e) + (gate_up ? ".w13" : ".w2"),
+                            rows, k, 4);
+                    continue;
+                }
                 plan.emplace(name, TensorPlan{nv ? Type::U8 : Type::F8_E4M3,
                                               {c.experts, rows, nv ? k / 2 : k}, id});
                 plan.emplace(name + "_scale", TensorPlan{nv ? Type::F8_E4M3 : Type::U8,
@@ -206,6 +230,14 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
                 if (!spec.ok()) return spec.status();
                 if (spec.value().dtype != it->second.dtype || spec.value().shape != it->second.shape)
                     return invalid("wrong dtype or shape: " + name);
+                if (name.ends_with(".mul1")) {
+                    std::size_t size;
+                    auto data = r.value().tensor_data(name, size);
+                    if (!data.ok() || size != 4) return invalid("invalid mul1 tensor: " + name);
+                    std::uint32_t marker;
+                    std::memcpy(&marker, data.value(), sizeof(marker));
+                    if (marker != 0x00dcd12d) return invalid("wrong mul24 marker: " + name);
+                }
                 if (!out.locations_.emplace(name, out.shards_.size()).second)
                     return invalid("duplicate tensor: " + name);
             }
