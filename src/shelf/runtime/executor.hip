@@ -4,6 +4,7 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
+#include <shelf/inference/execution/plamo3_megakernel.h>
 #include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/kernels/optimized/attention/rope.h>
 #include <cstdlib>
@@ -542,7 +543,14 @@ Status launch_program_run(
             executor.ep_barrier, executor.ep_rank);
         ctx.tp_segment_graphs = nullptr;
     } else {
-        run = runtime::execute_program_range(program, ctx, stream, 0u, dispatch_count);
+        bool launched = false;
+        if (!dump_layers && executor.model.config->declared_model_type == "plamo3") {
+            auto result = ::shelf::execution::try_plamo3_megakernel(program, ctx, stream);
+            if (!result.ok()) return result.status();
+            launched = result.value();
+        }
+        if (!launched)
+            run = runtime::execute_program_range(program, ctx, stream, 0u, dispatch_count);
     }
     if (dump_layers) ctx.value_trace = nullptr;
     return run;
@@ -1143,6 +1151,8 @@ Result<PendingBatch> submit_co_batch(
                 attention_plan_key))
             graph_active = false;
     }
+    const bool graph_plamo_megakernel =
+        plamo && ::shelf::execution::plamo3_megakernel_eligible(ctx);
     if (graph_active && prep.has_token_bitmask) {
         const size_t words = (static_cast<size_t>(executor.model.config->vocab_size) + 31u) / 32u;
         for (uint32_t i = 0; i < R; ++i) {
@@ -1293,6 +1303,7 @@ Result<PendingBatch> submit_co_batch(
                 gslot->num_stochastic == prep.num_stochastic_outputs &&
                 gslot->sampling_top_k == sampling_top_k &&
                 gslot->attention_plan_key == attention_plan_key &&
+                gslot->plamo_megakernel == graph_plamo_megakernel &&
                 gslot->exec_role == graph_exec_role &&
                 gslot->has_spec_history == graph_has_spec_history &&
                 gslot->has_token_bitmask == static_cast<uint8_t>(prep.has_token_bitmask) &&
@@ -1371,6 +1382,7 @@ Result<PendingBatch> submit_co_batch(
                             gslot->num_stochastic = prep.num_stochastic_outputs;
                             gslot->sampling_top_k = sampling_top_k;
                             gslot->attention_plan_key = attention_plan_key;
+                            gslot->plamo_megakernel = graph_plamo_megakernel;
                             gslot->exec_role = graph_exec_role;
                             gslot->has_spec_history = graph_has_spec_history;
                             gslot->has_token_bitmask = static_cast<uint8_t>(prep.has_token_bitmask);

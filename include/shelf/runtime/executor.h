@@ -308,6 +308,7 @@ struct GraphCacheSlot {
     uint32_t num_stochastic = 0;
     uint32_t sampling_top_k = 0;
     uint32_t attention_plan_key = 0;
+    bool plamo_megakernel = false;
     uint8_t exec_role = 0;
     uint8_t has_spec_history = 0;
     uint8_t has_token_bitmask = 0;
