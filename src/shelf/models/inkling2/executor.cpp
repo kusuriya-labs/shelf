@@ -287,6 +287,11 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
             return invalid("inkling2: invalid SHELF_INKLING2_EXL3_SPLITS");
         out.exl_splits_ = {a, b, c2, d2};
     }
+    if (const char* value = std::getenv("SHELF_INKLING2_GROUPED_MIN")) {
+        const int rows = std::atoi(value);
+        if (rows < 2 || rows > 2048) return invalid("inkling2: invalid SHELF_INKLING2_GROUPED_MIN");
+        out.grouped_min_ = rows;
+    }
     out.batch_ = std::min<std::size_t>(max_tokens, chunk_size);
     out.plan_ = visits(c);
     auto layout = [&](std::byte* memory) {
@@ -413,7 +418,7 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
     if (!status.ok()) return status;
     embed(weights_->embedding_.bf16.data<bf16_t>(), w.tokens, weights_->embed_norm_, row(0), d, c.norm_eps, s, b);
     int block = 0;
-    const bool grouped = b >= 16 && fast_experts_ && !c.exl3;
+    const bool grouped = b >= grouped_min_ && fast_experts_ && !c.exl3;
     for (const auto& v : plan_) {
         const int visit = static_cast<int>(&v - plan_.data());
         const auto& l = weights_->layers_[v.physical];

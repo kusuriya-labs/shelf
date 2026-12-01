@@ -136,7 +136,7 @@ private:
     std::array<Visit, 48> plan_{};
     std::size_t limit_ = 0, position_ = 0;
     std::size_t kv_bytes_ = 0;
-    int batch_ = 1, exl_experts_mode_ = 2;
+    int batch_ = 1, exl_experts_mode_ = 2, grouped_min_ = 16;
     std::array<int, 4> exl_splits_{3, 4, 2, 3};
     std::size_t exl_accum_ = 0, exl_xrot_bytes_ = 0, exl_acc_bytes_ = 0;
     bool fast_experts_ = false;
