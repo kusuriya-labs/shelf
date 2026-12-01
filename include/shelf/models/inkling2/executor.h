@@ -69,6 +69,7 @@ private:
         float *attn_out, *conv_out, *mlp_out, *router, *routes, *expert_out, *logits;
         float *kv_conv, *attention_partial;
         bf16_t *attn, *mlp, *pair, *attended, *active, *chunk_keys, *chunk_values;
+        bf16_t* expert_slots;
         int *experts, *expert_routes, *expert_counts, *expert_tiles;
         std::uint32_t* tokens;
     } work_{};

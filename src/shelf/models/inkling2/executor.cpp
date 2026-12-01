@@ -9,7 +9,7 @@
 namespace shelf::inkling2 {
 namespace {
 
-constexpr int chunk_size = 512;
+constexpr int chunk_size = 2048;
 constexpr int logits_tile = 8;
 
 Status invalid(const char* message) {
@@ -52,6 +52,8 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
     if (!device_status.ok()) return device_status;
     if (!std::string_view(props.gcnArchName).starts_with("gfx1201"))
         return Status::unsupported("inkling2: requires gfx1201", __FILE__, __LINE__);
+    auto kernels = hip_status(gpu_ops::prepare(), "inkling2 prepare kernels");
+    if (!kernels.ok()) return kernels;
     const std::string root = "model.llm.";
     std::map<std::string, gpu::DeviceAllocationView> allocations;
     for (const auto& [name, spec] : host.plan()) {
@@ -198,7 +200,10 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
         take(w.router, b * c.experts); take(w.experts, b * c.top_k); take(w.routes, b * c.top_k);
         take(w.expert_counts, c.experts); take(w.expert_routes, b * c.experts);
         take(w.expert_tiles, 1 + c.experts + b * c.top_k / gpu_ops::expert_tile);
-        take(w.expert_out, b * std::max(2 * c.intermediate, d) * c.top_k);
+        const bool wide = out.fast_experts_ && d % 64 == 0 && c.intermediate % 64 == 0;
+        if (wide && b >= 64) take(w.expert_slots, b * d * c.top_k);
+        take(w.expert_out, (wide ? std::min<std::size_t>(b, 63) : b)
+                           * std::max(2 * c.intermediate, d) * c.top_k);
         take(w.active, b * c.intermediate * c.top_k);
         take(w.logits, std::min<std::size_t>(b, logits_tile) * c.unpadded_vocab);
         out.kv_bytes_ = 0;
@@ -257,7 +262,7 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
     if (!status.ok()) return status;
     embed(weights_->embedding_.bf16.data<bf16_t>(), w.tokens, weights_->embed_norm_, row(0), d, c.norm_eps, s, b);
     int block = 0;
-    const bool grouped = b >= expert_tile / 2 && fast_experts_;
+    const bool grouped = b >= 16 && fast_experts_;
     for (const auto& v : plan_) {
         const auto& l = weights_->layers_[v.physical];
         auto& state = state_[v.cache_slot];
@@ -323,17 +328,26 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
         project(w.mlp, l.router, w.router, c.experts, d, false);
         if (launch != hipSuccess) return hip_status(launch, "inkling2 block projection");
         route(w.router, l.router_bias, w.experts, w.routes, c.experts, top, c.route_scale, s, b);
-        if (grouped) group_experts(w.experts, w.expert_routes, w.expert_counts, w.expert_tiles, c.experts, b, top, s);
-        auto experts = [&](const bf16_t* x, Packed weight, float* out, bool broadcast) {
-            if (grouped)
-                grouped_linear(x, weight, w.expert_routes, w.expert_counts, w.expert_tiles, out,
-                               c.experts, b, top, broadcast, s);
-            else packed_linear(x, weight, w.experts, out, top, broadcast, s, fast_experts_, b);
-        };
-        experts(w.mlp, l.gate_up, w.expert_out, true);
-        swiglu(w.expert_out, w.routes, w.active, mid, top, c.gate_softcap, c.up_softcap, s, b);
-        experts(w.active, l.down, w.expert_out, false);
-        combine(w.expert_out, w.mlp_out, d, top, s, b);
+        const bool wide = grouped && b >= 64 && w.expert_slots;
+        const int tile_rows = wide && b >= 1024 ? 128 : expert_tile;
+        if (grouped)
+            group_experts(w.experts, w.expert_routes, w.expert_counts, w.expert_tiles, c.experts, b, top, tile_rows, s);
+        if (wide) {
+            grouped_moe(w.mlp, l.gate_up, l.down, w.expert_routes, w.expert_counts, w.expert_tiles, w.routes,
+                        w.active, w.expert_slots, w.mlp_out, c.experts, b, top, tile_rows,
+                        c.gate_softcap, c.up_softcap, s);
+        } else {
+            auto experts = [&](const bf16_t* x, Packed weight, bool broadcast) {
+                if (grouped)
+                    grouped_linear(x, weight, w.expert_routes, w.expert_counts, w.expert_tiles, w.expert_out,
+                                   c.experts, b, top, tile_rows, broadcast, s);
+                else packed_linear(x, weight, w.experts, w.expert_out, top, broadcast, s, fast_experts_, b);
+            };
+            experts(w.mlp, l.gate_up, true);
+            swiglu(w.expert_out, w.routes, w.active, mid, top, c.gate_softcap, c.up_softcap, s, b);
+            experts(w.active, l.down, false);
+            combine(w.expert_out, w.mlp_out, d, top, s, b);
+        }
         conv(w.mlp_out, {l.mlp_conv, nullptr, state.mlp_conv, d, static_cast<int>(c.kernel), 0},
              pos, attn_conv, v.starts_block ? nullptr : row(block), row(block), s, b);
     }

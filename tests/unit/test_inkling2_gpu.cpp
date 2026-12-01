@@ -231,8 +231,9 @@ void match_bf16(const Row& actual, const std::vector<double>& expected, double f
 void linear_batches(gpu::GpuArena& arena) {
     struct Case { int rows, cols, batch; bool round; float cap; };
     for (const Case c : {Case{1024, 1024, 1, true, 0}, {400, 1024, 3, true, 0}, {200, 512, 15, true, 0},
-                         {256, 1024, 16, true, 0}, {1024, 1024, 130, true, 0}, {128, 1024, 40, false, 0},
-                         {128, 1024, 1, false, 0}, {64, 256, 1, true, 0}, {1024, 512, 8, false, 30.f}}) {
+                          {256, 1024, 16, true, 0}, {1024, 1024, 130, true, 0}, {128, 1024, 40, false, 0},
+                          {128, 1024, 1, false, 0}, {64, 256, 1, true, 0}, {24, 256, 131, true, 0},
+                          {1024, 512, 8, false, 30.f}}) {
         const auto x = encoded(noise(static_cast<std::size_t>(c.batch) * c.cols, 1, 1));
         const auto w = encoded(noise(static_cast<std::size_t>(c.rows) * c.cols, 2, .05f));
         auto* out = buffer<float>(arena, static_cast<std::size_t>(c.batch) * c.rows);
@@ -332,7 +333,7 @@ void grouped_experts(const HostCheckpoint& host, gpu::GpuArena& arena) {
             auto* routes = buffer<int>(arena, experts * batch);
             auto* counts = buffer<int>(arena, experts);
             auto* tiles = buffer<int>(arena, 1 + experts + batch * top_k / gpu_ops::expert_tile);
-            gpu_ops::group_experts(ids, routes, counts, tiles, experts, batch, top_k, nullptr);
+            gpu_ops::group_experts(ids, routes, counts, tiles, experts, batch, top_k, gpu_ops::expert_tile, nullptr);
             for (const bool broadcast : {true, false}) {
                 const std::string part = broadcast ? "w13_weight" : "w2_weight";
                 const auto packed = load_packed(host, arena, root + part);
@@ -343,7 +344,7 @@ void grouped_experts(const HostCheckpoint& host, gpu::GpuArena& arena) {
                 auto* grouped = buffer<float>(arena, n);
                 auto* single = buffer<float>(arena, n);
                 gpu_ops::grouped_linear(x_d, packed, routes, counts, tiles, grouped, experts, batch, top_k,
-                                        broadcast, nullptr);
+                                         gpu_ops::expert_tile, broadcast, nullptr);
                 gpu_ops::packed_linear(x_d, packed, ids, single, top_k, broadcast, nullptr, true, batch);
                 const auto actual = download(grouped, n);
                 const auto baseline = download(single, n);
@@ -367,17 +368,80 @@ void grouped_experts(const HostCheckpoint& host, gpu::GpuArena& arena) {
     }
 }
 
+void grouped_moe(gpu::GpuArena& arena) {
+    constexpr int d = 64, mid = 64, experts = 7, top_k = 4, batch = 139;
+    constexpr float gate_cap = 4, up_cap = 25;
+    std::vector<int> assigned(batch * top_k);
+    for (int i = 0; i < batch; ++i) {
+        assigned[i * top_k] = 0;
+        for (int j = 1; j < top_k; ++j) assigned[i * top_k + j] = (i * 3 + j) % (experts - 1) + 1;
+    }
+    const auto* ids = upload<int>(arena, assigned);
+    auto* routes = buffer<int>(arena, experts * batch);
+    auto* counts = buffer<int>(arena, experts);
+    auto* tiles = buffer<int>(arena, 1 + experts + batch * top_k / gpu_ops::expert_tile);
+    auto gains = noise(batch * top_k, 18, .5f);
+    for (auto& v : gains) v += .6f;
+    const auto* gains_d = upload<float>(arena, gains);
+    const auto* x = upload<bf16_t>(arena, encoded(noise(batch * d, 19, .3f)));
+    auto* active = buffer<bf16_t>(arena, batch * top_k * mid);
+    auto* slots = buffer<bf16_t>(arena, batch * top_k * d);
+    auto* scratch = buffer<float>(arena, batch * top_k * 2 * mid);
+    auto* out = buffer<float>(arena, batch * d);
+    for (bool nv : {false, true}) {
+        auto make = [&](int rows, int cols, unsigned shift) {
+            std::vector<std::uint8_t> codes(experts * rows * cols / (nv ? 2 : 1));
+            std::vector<std::uint8_t> scales(experts * rows * cols / (nv ? 16 : 32));
+            for (std::size_t i = 0; i < codes.size(); ++i)
+                codes[i] = (i * 59 + i / 11 + shift) % (nv ? 256 : 119);
+            for (std::size_t i = 0; i < scales.size(); ++i)
+                scales[i] = (nv ? 18 : 123) + (i + i / 7 + shift) % 7;
+            const std::array<float, experts> amax{1.f, .7f, .5f, 1.3f, .9f, 1.5f, .91f};
+            const float denom = 2.75f;
+            return gpu_ops::Packed{upload<std::uint8_t>(arena, codes), upload<std::uint8_t>(arena, scales),
+                                   nv ? upload<float>(arena, amax) : nullptr,
+                                   nv ? upload<float>(arena, std::span(&denom, 1)) : nullptr, rows, cols};
+        };
+        const auto w13 = make(2 * mid, d, 8), w2 = make(d, mid, 19);
+        gpu_ops::packed_linear(x, w13, ids, scratch, top_k, true, nullptr, true, batch);
+        gpu_ops::swiglu(scratch, gains_d, active, mid, top_k, gate_cap, up_cap, nullptr, batch);
+        gpu_ops::packed_linear(active, w2, ids, scratch, top_k, false, nullptr, true, batch);
+        gpu_ops::combine(scratch, out, d, top_k, nullptr, batch);
+        const auto expected = download(out, batch * d);
+        for (int t : {64, 128}) {
+            gpu_ops::group_experts(ids, routes, counts, tiles, experts, batch, top_k, t, nullptr);
+            const auto ordered = download(routes, experts * batch);
+            const auto sizes = download(counts, experts);
+            for (int e = 0; e < experts; ++e) {
+                std::vector<int> filtered;
+                for (int s = 0; s < batch * top_k; ++s)
+                    if (assigned[s] == e) filtered.push_back(s);
+                check(static_cast<int>(filtered.size()) == sizes[e] &&
+                      std::equal(filtered.begin(), filtered.end(), ordered.begin() + e * batch),
+                      "expert route order or count mismatch");
+            }
+            gpu_ops::grouped_moe(x, w13, w2, routes, counts, tiles, gains_d, active, slots, out,
+                                 experts, batch, top_k, t, gate_cap, up_cap, nullptr);
+            match_bf16(download(out, batch * d), std::vector<double>(expected.begin(), expected.end()),
+                       .03, "fused grouped MoE differs from individual expert GEMV");
+        }
+    }
+}
+
 void attention_batches(gpu::GpuArena& arena) {
     constexpr int heads = 24, kv_heads = 8, dim = 128, d_rel = 16, extent = 1024, kv_width = kv_heads * dim;
     struct Case { int window, position, batch; };
     for (const Case c : {Case{0, 0, 1}, {0, 5, 1}, {0, 63, 1}, {0, 64, 1}, {0, 65, 3}, {0, 700, 1}, {0, 300, 5},
-                         {0, 200, 15}, {0, 300, 16}, {0, 100, 40}, {200, 700, 1}, {200, 500, 7}, {200, 450, 40}}) {
+                         {0, 200, 15}, {0, 300, 16}, {0, 0, 32}, {0, 100, 40}, {0, 1041, 35},
+                         {200, 700, 1}, {200, 500, 7}, {200, 450, 40}, {32, 47, 77}}) {
         const int capacity = c.window ? c.window : 1100, total = c.position + c.batch;
         const auto keys = encoded(noise(static_cast<std::size_t>(total) * kv_width, 31, 1));
         const auto values = encoded(noise(static_cast<std::size_t>(total) * kv_width, 32, 1));
         const auto relative = encoded(noise(d_rel * extent, 33, .3f));
-        const auto q = noise(static_cast<std::size_t>(c.batch) * heads * dim, 34, 3.f);
-        const auto r = noise(static_cast<std::size_t>(c.batch) * heads * d_rel, 35, 1.f);
+        auto q = noise(static_cast<std::size_t>(c.batch) * heads * dim, 34, 3.f);
+        auto r = noise(static_cast<std::size_t>(c.batch) * heads * d_rel, 35, 1.f);
+        for (auto& v : q) v = rounded(v);
+        for (auto& v : r) v = rounded(v);
         const auto gate = noise(static_cast<std::size_t>(c.batch) * heads * dim, 36, 2.f);
         const auto sink = noise(static_cast<std::size_t>(c.batch) * heads, 37, 1.f);
         std::vector<bf16_t> ring_keys(static_cast<std::size_t>(capacity) * kv_width), ring_values(ring_keys.size());
@@ -437,6 +501,7 @@ void batched_kernels(const HostCheckpoint& host) {
     conv_batches(arena);
     route_batches(arena);
     grouped_experts(host, arena);
+    grouped_moe(arena);
     attention_batches(arena);
     check(arena.shutdown());
     std::puts("batched kernels: projections, short conv, routing, grouped experts and attention match references");
