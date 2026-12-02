@@ -49,7 +49,8 @@ inference共通層
       ↓
 kernel層
   kernels/optimized  (family per file; linear / attention / gdn / elementwise / ...)
-  kernels/fused      (複数処理を 1 launch に統合; moe / exl3 / octave / ...)
+  kernels/fused      (複数処理を 1 launch に統合; moe / exl3 / octave / looped_qwen / ...)
+  kernels/cpu        (ホスト AVX2 演算; shelf_cpu_moe)
   kernels/correctness (1 TU + detail/*.inc + standalone/)
       ↓
 shelf_weights
@@ -142,11 +143,13 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   `shelf_inference_execution` / `shelf_inference_prefix` は model 非依存の
   state / scheduling / execution / prefix cache 層
 - `shelf_kernels_optimized` / `shelf_kernels_fused` /
-  `shelf_kernels_correctness` は model 非依存の kernel 層
+  `shelf_kernels_correctness` / `shelf_cpu_moe` は model 非依存の kernel 層
+  （`shelf_cpu_moe` は `kernels/cpu/` の AVX2 ホスト MoE 演算を担う）
 - `shelf_qwen_hybrid` は Qwen hybrid backbone の共通部。FFN の形に依存しない config
   geometry（`QwenHybridConfig`）、layer / model-level weight 型
   （`HybridLayerWeights` / `HybridModelLevelWeights`）、FFN 非依存の checkpoint 読み取り
-  （`qwen_hybrid::weight_loader`）と共通 invariant 検証（`qwen_hybrid::weight_validation`）
+  （`qwen_hybrid::weight_loader`）・共通 Looped アダプタ I/O（`qwen_hybrid::looped_adapter_io`）
+  と共通 invariant 検証（`qwen_hybrid::weight_validation`）
   を持つ。具体的な family を参照しない。
   lowering の共有部品もここが持つ: 層の block emit（`emit_hybrid_block` = input norm →
   GDN / full attention → attention residual → post norm。FFN は各 family が自分の形を
@@ -164,9 +167,9 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   `shelf_qwen35` には依存しない
 - `shelf_qwen35qsa` は dense backbone + block-sparse indexer。`shelf_qwen35` と
   `shelf_qwen_hybrid` に依存する
-- `shelf_qwen4exp` は Qwen3.8-Flash-Next（EXL3 body・PLE n-gram table・
-  expert-axis の TP load path）。load contract のみを持ち、forward / executor の
-  経路は後続の family port に委ねる
+- `shelf_qwen4exp` は Qwen3.8-Flash-Next（config・EXL3/MXFP4 body・PLE n-gram table・
+  QSA・TP/EP load & lowering・`alesha_v3` 後付け中間層ループ・`--moe-cpu` ホスト併用配置）
+  を担う（詳細は [qwen4exp.md](qwen4exp.md)）
 - `shelf_qwen35_runtime` は family 固有の runtime 層だが、実行編成は共通層へ移した後、
   残る責務は dense model から共通 Executor を生成する処理
   （`executor_model.cpp`）、dense の `TpRankModel` / `PipelineStageModel` 実装である

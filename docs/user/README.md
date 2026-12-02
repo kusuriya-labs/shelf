@@ -23,8 +23,8 @@ Shelf は AMD RDNA4 GPU（`gfx1201`）向けの推論ランタイムである。
 
 ## 対応モデルと主な機能
 
-- **Qwen3.5 / Qwen3.8 Dense**（`qwen3_5`）: BF16 / HF FP8 / EXL3-INT8（mul24）。DFlash2 / MTP / Online N-gram 投機デコード（GDN `compact_log`・木検証・L2 共有キャッシュ対応）、chunked GDN prefill、EXL3 `8a8_rb32_gemmd` + プロデューサ融合、静的 YaRN、Prefix Cache に対応。
-- **Qwen3.5 / Qwen3.6 MoE・Qwen4Exp（Qwen3.8-Flash-Next）**（`qwen3_5_moe` / `qwen4_exp`）: Quark MXFP4 / EXL3-INT8。TP / EP / PP 並列、単一リクエスト AR decode 融合（Qwen3.5/3.6 MoE）、QSA・PLE（Qwen4Exp）、DFlash2 / MTP 投機に対応。
+- **Qwen3.5 / Qwen3.8 Dense**（`qwen3_5`）: BF16 / HF FP8 / EXL3-INT8（mul24）。DFlash2 / MTP / Online N-gram 投機デコード（GDN `compact_log`・木検証・L2 共有キャッシュ対応）、chunked GDN prefill、EXL3 `8a8_rb32_gemmd` + プロデューサ融合、後付け中間層ループ（`--loop-adapter`, `loopedqwen v3.1`・`<think>` ゲート付き `LoopCD-Hidden`・DFlash2 並列ツリー Verify）、静的 YaRN、Prefix Cache に対応。
+- **Qwen3.5 / Qwen3.6 MoE・Qwen4Exp（Qwen3.8-Flash-Next）**（`qwen3_5_moe` / `qwen4_exp`）: Quark MXFP4 / EXL3-INT8。TP / EP / PP 並列、単一リクエスト AR decode 融合（Qwen3.5/3.6 MoE）、外部 BF16 MTP（`--mtp-dir`）・DFlash2 8-tap 投機、QSA・PLE・`Looped-Qwen3.8-Flash-Next (alesha_v3)`（`--loop-adapter`）・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）（Qwen4Exp）に対応。
 - **PLaMo 3 Translate**（`plamo3`・実験的）: 0.8B / 2B / 8B BF16 および 2B EXL3-INT8（単一要求 decode の Persistent Megakernel 対応）。[compute.md](compute.md) / [server.md](server.md#plamo-3-translate)。
 - **Hy-MT3**（`hunyuan_v1_dense`）: 1.8B / 7B BF16 および EXL3-INT8（単一要求 decode の層内融合対応）。[../developer/hunyuan_dense.md](../developer/hunyuan_dense.md)。
 - **Hy4-flash**: 専用ローダ・MLA / sliding attention・EP 並列・FP8 Engram 対応。[hy4_flash.md](hy4_flash.md)。

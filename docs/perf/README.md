@@ -12,8 +12,12 @@
 - [prefill-chunk-reference.md](prefill-chunk-reference.md) — prefill chunk の参考測定
 - [exl3-prefill-selection-table.md](exl3-prefill-selection-table.md) — EXL3 dense prefill の kernel 別 share・実効帯域・occupancy・律速分類（`d4fae4a2` 時点の基準スナップショット、TP=1。`4c6effca` 以降の更新は下記参照）
 
-## 直近のマージ済み最適化・実測記録（2026-12-01〜02、R9700 / ROCm 10.2）
+## 直近のマージ済み最適化・実測記録（2026-12-01〜03、R9700 / ROCm 10.2）
 
+- **Qwen3.8-Flash-Next 4bpw AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）**（`bed1984c`、R9700 + 3995WX 32 スレッド）: Decode ctx0 64 tok `11.11 → 19.79 tok/s`（`1.78x`）、ctx2048 16 tok `13.19 → 20.26 tok/s`（`1.54x`）、pp2048 `131.33 → 159.18 tok/s`（`1.21x`）→ [current.md](current.md#qwen38-flash-next-4bpw-の-cpu-併用2026-12-02) / [cpu_moe_hybrid_impl.md](../research/20261202/cpu_moe_hybrid_impl.md)
+- **Looped-Qwen3.8-Flash-Next（`alesha_v3`）**（`67c21ead`、`qwen4exp` 後付け中間層ループ）: `T=1` F32 logits 完全一致、`T=2` 思考長短縮（`math_crt -98 tok`・`coding_parens -21.8%`・`logic_knights -8.7%`）→ [looped_qwen4exp_adapter_impl.md](../research/20261202/looped_qwen4exp_adapter_impl.md)
+- **Looped Qwen3.8-27B（`v3.1`）+ 無改造 DFlash2 並列ツリー Verify**（`ab3e9b3b`、`<think>` ゲート付き `LoopCD-Hidden`、`octave:c5v5`）: `T=2` `93.37 tok/s`（AR 23.96 比 `3.90x`、追加重み `+0.11 GiB`）、`T=3` `78.40 tok/s`（AR 19.42 比 `4.04x`、`τ=6.16`）→ [looped_qwen_adapter_impl.md](../research/20261202/looped_qwen_adapter_impl.md)
+- **Qwen3.6-35B-A3B EXL3 投機デコード基盤**（`6b07d33d`、外部 BF16 MTP・DFlash2 8-tap・B=8 verify・純粋 FP32 GDN）: DFlash2 EXL3-INT8-4bpw 平均 `170.13 tok/s`（`1.169x`、数学・JSON `342 tok/s` / `2.39x`）、Native MTP (BF16) 平均 `138.15 tok/s`（数学・JSON `258 tok/s` / `1.80x`）→ [qwen36_spec_clean_verify.md](../research/20261202/qwen36_spec_clean_verify.md)
 - **Qwen3.8-27B EXL3-INT8 Prefill 高速化**（`4c6effca`、`8a8_rb32_gemmd` + A3 融合 + chunked GDN recurrence）: `pp512 +32.2%`（2,595 tok/s）、`pp2048 +19.3%`（2,974 tok/s）、`pp4096 +20.1%`（3,005 tok/s）、`pp8192 +18.6%`（2,828 tok/s）→ [prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md)（個別内訳: [exl3_prefill_core_opt.md](../research/20261202/exl3_prefill_core_opt.md) / [qwen38_gdn_prefill_opt.md](../research/20261202/qwen38_gdn_prefill_opt.md)）
 - **Online N-gram 投機デコード v2**（`2f0649fc`、GDN `compact_log` −2.27 GiB VRAM・品質ゲート・動的 K・木検証・オプトイン L2 共有キャッシュ）→ [ngram_spec_v2_opt.md](../research/20261202/ngram_spec_v2_opt.md)
 - **`kv-tier` L3 NVMe 冷復元 E2E**（`bc49e3bb` / `ff5b44e9`、Qwen3.5-35B-A3B 8,192 token 復元・TTFT 6.07x 短縮・lossless）→ [kv_tier_shelf_adapter_e2e.md](../research/20261202/kv_tier_shelf_adapter_e2e.md)
