@@ -2647,6 +2647,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_moe_plan_scatter(program, b, ctx, stream);
         case KernelId::LINEAR_MXFP4_W4A8_GROUPED:
             return try_launch_moe_grouped_linear(program, b, ctx, stream);
+        case KernelId::LINEAR_BF16_GROUPED:
+            return try_launch_moe_grouped_bf16(program, b, ctx, stream);
         case KernelId::LINEAR_EXL3_INT8_GROUPED: {
             if (ctx.actual_rows == 1u) {
                 auto fused = try_launch_moe_gate_up_swiglu(program, dispatch_index, dispatch_end,

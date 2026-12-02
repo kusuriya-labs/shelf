@@ -37,6 +37,6 @@ Result<HfQuantMethod> detect_hf_quant_method(const std::string& model_dir);
 Result<HfQuantizedSource> synthesize_hf_quantized_source(
     const std::string& model_dir,
     const std::vector<std::string>& logical_names,
-    bool with_crc);
+    bool with_crc, bool allow_unquantized = false);
 
 }

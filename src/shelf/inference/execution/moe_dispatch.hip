@@ -675,6 +675,56 @@ Result<OptimizedLaunchResult> try_launch_moe_plan_scan_scatter(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 2u};
 }
 
+static __global__ void bf16_expert_gemv(const __hip_bfloat16* weight, const __hip_bfloat16* input,
+                               __hip_bfloat16* output, const int32_t* expert, const int32_t* slot_row,
+                               uint32_t n, uint32_t k, uint32_t sx, uint32_t sy,
+                               uint32_t top_k, bool token_rows) {
+    const uint32_t slot = blockIdx.y;
+    const int32_t row = slot_row[slot];
+    const uint32_t col = blockIdx.x * 8u + threadIdx.x / 32u;
+    if (row < 0 || col >= n) return;
+    const auto* w = weight + (static_cast<std::size_t>(expert[slot]) * n + col) * k;
+    const auto* x = input + static_cast<std::size_t>(token_rows ? slot / top_k : row) * sx;
+    const uint32_t lane = threadIdx.x % 32u;
+    float sum = 0;
+    for (uint32_t i = lane; i < k; i += 32u)
+        sum = fmaf(static_cast<float>(w[i]), static_cast<float>(x[i]), sum);
+    for (int delta = 16; delta; delta >>= 1) sum += __shfl_down(sum, delta, 32);
+    if (!lane) output[static_cast<std::size_t>(row) * sy + col] = __hip_bfloat16(sum);
+}
+
+Result<OptimizedLaunchResult> try_launch_moe_grouped_bf16(const Program& program,
+    const DispatchBinding& b, HostExecutionContext& ctx, hipStream_t stream) {
+    auto plan = resolve_moe_plan(program, b, ctx);
+    if (!plan.ok()) return plan.status();
+    if (b.input_count != 1u || b.output_count != 1u) return bad("BF16 expert io count");
+    auto in = resolve_host_value(program, ValueId{b.input_slots[0]}, ctx);
+    if (!in.ok()) return in.status();
+    auto out = resolve_host_value(program, ValueId{b.output_slots[0]}, ctx);
+    if (!out.ok()) return out.status();
+    if (!ctx.weights || b.weight_index >= ctx.weight_count) return bad("BF16 expert index");
+    const auto& w = ctx.weights[b.weight_index];
+    const auto& x = in.value();
+    const auto& y = out.value();
+    const auto& p = plan.value();
+    if (!w.device_ptr || !x.ptr || !y.ptr || w.encoding != 0 || w.preshuffled ||
+        w.k_padded != w.cols || w.experts != p.experts ||
+        x.dtype != ValueDType::BF16 || y.dtype != ValueDType::BF16 ||
+        (x.row_domain != ValueRowDomain::TOKEN_ROWS && x.row_domain != ValueRowDomain::GROUPED_ROWS) ||
+        y.row_domain != ValueRowDomain::GROUPED_ROWS ||
+        x.feature_count != w.cols || y.feature_count != w.rows ||
+        x.row_stride < x.feature_count || y.row_stride < y.feature_count)
+        return bad("BF16 expert geometry mismatch");
+    bf16_expert_gemv<<<dim3((w.rows + 7u) / 8u, p.tokens * p.top_k), 256, 0, stream>>>(
+        static_cast<const __hip_bfloat16*>(w.device_ptr), static_cast<const __hip_bfloat16*>(x.ptr),
+        static_cast<__hip_bfloat16*>(y.ptr), p.arrays.sel_expert, p.arrays.slot_row_of,
+        w.rows, w.cols, x.row_stride, y.row_stride, p.top_k, x.row_domain == ValueRowDomain::TOKEN_ROWS);
+    const auto err = hipGetLastError();
+    if (err != hipSuccess) return Status::hip_error("BF16 grouped linear", hipGetErrorString(err), __FILE__, __LINE__);
+    record_physical_launch(1u);
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 1u};
+}
+
 Result<OptimizedLaunchResult> try_launch_moe_grouped_linear(const Program& program,
                                                             const DispatchBinding& b,
                                                             HostExecutionContext& ctx,

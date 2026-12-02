@@ -23,14 +23,19 @@ Status validate_host_weight_slot(const ::shelf::runtime::WeightSlot& s, size_t i
             ("weight table slot has zero experts: index " + std::to_string(index)).c_str(),
             __FILE__, __LINE__);
     }
-    if (s.experts > 1u && enc != 3u && enc != 4u) {
+    if (s.experts > 1u && enc != 0u && enc != 3u && enc != 4u) {
         return Status::invalid_argument(
-            ("rank-3 weight table slot needs the mxfp4 or exl3 encoding: index " +
+            ("rank-3 weight table slot needs bf16, mxfp4 or exl3 encoding: index " +
              std::to_string(index))
                 .c_str(),
             __FILE__, __LINE__);
     }
     if (enc == 0u) {
+        if (s.experts > 1u && (s.preshuffled || s.k_padded != s.cols ||
+            s.codes_batch_stride_bytes || s.scales_batch_stride_bytes ||
+            s.bytes / sizeof(uint16_t) / s.rows / s.cols != s.experts ||
+            s.bytes != static_cast<uint64_t>(s.experts) * s.rows * s.cols * sizeof(uint16_t)))
+            return Status::invalid_argument("invalid contiguous BF16 expert plane", __FILE__, __LINE__);
         if (s.device_ptr == nullptr || s.codes != nullptr || s.scales != nullptr) {
             return Status::invalid_argument(
                 ("bf16 weight table slot needs device_ptr and no codes/scales: index " +

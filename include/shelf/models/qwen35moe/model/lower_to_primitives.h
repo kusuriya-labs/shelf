@@ -49,4 +49,8 @@ Result<shelf::qwen_hybrid::HybridLoweredPrimitives> lower_qwen35_moe_to_primitiv
     const Qwen35MoeModelWeights& weights,
     const Qwen35MoeLowerOptions& options = {});
 
+Result<shelf::qwen_hybrid::HybridLoweredPrimitives> lower_qwen35_moe_mtp_to_primitives(
+    const Qwen35MoeTextConfig&, const Qwen35MoeModelWeights&, float,
+    const shelf::weights::MatrixWeight*);
+
 }  // namespace shelf::qwen35moe

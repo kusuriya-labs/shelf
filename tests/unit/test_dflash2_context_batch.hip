@@ -67,7 +67,7 @@ int main() {
     }
     const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
     const uint32_t kv = static_cast<uint32_t>(config.attention_kv_rows());
-    const uint32_t taps = shelf::kernel::kDFlash2TargetTaps;
+    const uint32_t taps = config.num_target_layer_ids;
     const std::size_t elements = static_cast<std::size_t>(2u) * taps * hidden;
     auto tap_allocation = arena.allocate_aligned(elements * sizeof(shelf::bf16_t), 256u);
     if (!tap_allocation.ok()) return 1;

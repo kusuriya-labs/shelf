@@ -30,6 +30,7 @@ constexpr uint32_t kMtpMaxDrafts = 31u;
 constexpr uint32_t kMtpMaxPrefillRows = 512u;
 
 struct MtpDrafterConfig {
+    bool serial_verify = false;
     uint32_t num_drafts = 7;
     uint32_t max_seq_len = 0;
     uint32_t page_tokens = 16;

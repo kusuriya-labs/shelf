@@ -3,16 +3,13 @@
 checkpoint の MTP block（`mtp.*`）を drafter として使う compute / serve 経路である。
 DFlash2 とは排他的で、`--mtp` を指定したときだけ有効になる。
 
-MTP block は checkpoint が `mtp.*` として持つ tensor から作り、dense model と Qwen4Exp で
+MTP block は checkpoint が `mtp.*` として持つ tensor から作り、dense model、qwen35moe、Qwen4Exp で
 load / lower / 実行できる。MTP block を持たない checkpoint で `--mtp` を指定すると
 `LoadedModel::mtp_drafter_input` が `unsupported` を返す。dense model は
 `--tensor-parallel 2` と併用できる。`--pipeline-parallel 2` と `--dump-logits` との併用は
 起動時に拒否する。
 
-Qwen3.5 MoE の MTP block は routed expert を fused rank-3 の BF16 として保持し、以前は
-load 時に MXFP4 へ再量子化していた。この online quantization は現在無効であり、
-`load_mtp_layers` を指定した MoE load は `Status::unsupported` で拒否する
-（[qwen35moe.md](qwen35moe.md) の MTP block 節）。
+qwen35moe の重みの形式と外部 MTP の読み込みは [qwen35moe.md](qwen35moe.md#mtp-block) を参照。
 
 ## Tensor parallel
 
@@ -44,8 +41,7 @@ leader の fused verify が全 rank の local layout に 1 面ずつ確保する
 （`MtpDrafterConfig::allocate_target_snapshot = false`）。したがって leader と peer で
 drafter runtime の予約量は同じになる。
 
-Qwen3.5 MoE の MTP block は routed expert の online MXFP4 再量子化が無効なため
-load できない。qwen4exp は TP=2 を qualified とし、TP=4 は未計測である。
+qwen35moe の MTP は単一 GPU 用である。qwen4exp は TP=2 を qualified とし、TP=4 は未計測である。
 
 qwen4exp の `--serve-stdio --mtp` は、TP > 1 のとき MTP block を全 rank に load して
 TP 軸で分割する。`TpRankRuntimeConfig::mtp_split` が立つと MTP attention の Q/K/V/O は

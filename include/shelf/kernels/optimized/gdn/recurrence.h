@@ -93,6 +93,16 @@ launch_gdn_recurrence_f32_decode_vec(
     const GdnRecurrenceArgs& args,
     hipStream_t stream);
 
+hipError_t
+launch_gdn_recurrence_f32_decode_vec_verify(
+    const GdnRecurrenceArgs& args,
+    hipStream_t stream);
+
+hipError_t
+launch_gdn_recurrence_f32_decode_vec_commit(
+    const GdnRecurrenceArgs& args,
+    hipStream_t stream);
+
 // Experimental: all requests must contain exactly one row, and inputs must be finite.
 hipError_t
 launch_gdn_recurrence_f32_wmma_single_row_experimental(

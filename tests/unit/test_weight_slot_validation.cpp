@@ -213,7 +213,16 @@ int main() {
         s.device_ptr = g_ptr;
         s.codes = nullptr;
         s.scales = nullptr;
-        rejected(s, "rank-3 bf16 encoding rejected");
+        rejected(s, "rank-3 BF16 rejects MXFP4 layout");
+        RT::WeightSlot plain{};
+        plain.device_ptr = g_ptr;
+        plain.rows = rows;
+        plain.k_padded = plain.cols = cols;
+        plain.experts = experts;
+        plain.bytes = static_cast<uint64_t>(experts) * rows * cols * 2;
+        check(shelf::execution::validate_host_weight_slot(plain, 0).ok(), "contiguous BF16 experts");
+        plain.bytes -= 2;
+        rejected(plain, "truncated BF16 experts");
     }
 
     {

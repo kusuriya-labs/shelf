@@ -250,10 +250,10 @@ Status emit_moe_ffn(
 
 }  // namespace
 
-Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_to_primitives(
+static Result<QH::HybridLoweredPrimitives> lower_blocks(
     const Qwen35MoeTextConfig& config,
     const Qwen35MoeModelWeights& weights,
-    const Qwen35MoeLowerOptions& options) {
+    const Qwen35MoeLowerOptions& options, const Qwen35MoeMtpWeights* mtp) {
 
     if (options.tp_size == 0u || options.tp_rank >= options.tp_size) {
         return Status::invalid_argument("MoE lowering: tp_size / tp_rank out of range",
@@ -462,6 +462,28 @@ Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_to_primitives(
         pg.external_inputs.push_back(layer_input);
     }
 
+    if (mtp != nullptr) {
+        RT::ValueId previous = em.value(hidden_size);
+        pg.external_inputs.push_back(previous);
+        auto norm = [&](RT::ValueId v, const gpu::Tensor& weight) {
+            RT::RmsNormNode n;
+            n.shape = hidden_key;
+            n.eps = eps;
+            n.group_size = hidden_size;
+            n.parameter_index = reg_param(weight);
+            n.weight_mode = RT::RmsNormWeightMode::ONE_PLUS;
+            return em.unary(RT::PrimitiveNode{n}, v, hidden_size);
+        };
+        RT::ValueId e = norm(layer_input, mtp->embed_norm);
+        RT::ValueId h = norm(previous, mtp->hidden_norm);
+        RT::ValueId cat = em.value(2u * hidden_size);
+        RT::ConcatNode cn;
+        cn.shape = RT::RowwiseShapeKey{2u * hidden_size};
+        cn.input_shape_a = cn.input_shape_b = hidden_key;
+        em.emit(RT::PrimitiveNode{cn}, {e, h}, {cat});
+        layer_input = em.linear(mtp->fc, add_weight(mtp->fc), cat);
+    }
+
     std::vector<RT::ValueId> hidden_tap_values(options.hidden_taps.size());
     std::vector<uint8_t> hidden_tap_found(options.hidden_taps.size(), 0);
 
@@ -565,6 +587,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_to_primitives(
         head.lm_shape = RT::MatrixwiseShapeKey{lmw->rows, lmw->cols};
         head.lm_weight_index = lm_index;
         head.out_vocab = lmw->rows;
+        head.tail_output_is_normed_hidden = mtp != nullptr;
         QH::emit_hybrid_head(em, head, layer_input);
     }
 
@@ -597,6 +620,35 @@ Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_to_primitives(
     if (!status.ok()) return status;
 
     return lowered;
+}
+
+Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_to_primitives(
+    const Qwen35MoeTextConfig& config, const Qwen35MoeModelWeights& weights,
+    const Qwen35MoeLowerOptions& options) {
+    return lower_blocks(config, weights, options, nullptr);
+}
+
+Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_mtp_to_primitives(
+    const Qwen35MoeTextConfig& config, const Qwen35MoeModelWeights& weights,
+    float rope_factor, const MW* head) {
+    if (!weights.mtp) return Status::invalid_state("MoE MTP block missing", __FILE__, __LINE__);
+    const auto& m = *weights.mtp;
+    if (m.fc.rows != config.hidden_size || m.fc.cols != 2u * config.hidden_size ||
+        m.embed_norm.ndim() != 1 || m.embed_norm.dim(0) != config.hidden_size ||
+        m.hidden_norm.ndim() != 1 || m.hidden_norm.dim(0) != config.hidden_size)
+        return Status::invalid_argument("MoE MTP projection shape mismatch", __FILE__, __LINE__);
+    Qwen35MoeTextConfig draft = config;
+    draft.num_hidden_layers = draft.full_attention_interval = 1;
+    draft.layer_types = {1};
+    Qwen35MoeModelWeights block;
+    block.embed_tokens = weights.embed_tokens;
+    block.lm_head_tied = weights.lm_head_tied && head == nullptr;
+    block.lm_head = head ? *head : weights.lm_head;
+    block.final_norm_weight = m.final_norm;
+    block.layers = {m.layer};
+    Qwen35MoeLowerOptions options;
+    options.rope_attention_factor = rope_factor;
+    return lower_blocks(draft, block, options, &m);
 }
 
 }  // namespace shelf::qwen35moe

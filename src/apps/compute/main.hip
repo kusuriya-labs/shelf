@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
     config.dflash2_model_dir = shelf::app::compute_dflash_enabled(opt)
         ? opt.dflash2_model_dir : std::string();
     config.mtp = opt.mtp;
+    config.mtp_dir = opt.mtp_dir;
     config.mtp_serve = opt.serve_stdio;
     config.sampled_ids_only = opt.serve_stdio || (opt.tp > 1 && opt.dump_logits_path.empty());
     config.mtp_drafts = static_cast<uint32_t>(opt.mtp_drafts);

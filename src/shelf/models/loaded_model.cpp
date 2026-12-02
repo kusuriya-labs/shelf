@@ -62,10 +62,12 @@ Result<LoadedModel> LoadedModel::load(
     gpu::GpuArena& arena,
     hipStream_t stream,
     bool verify_payload_crc,
-    bool load_mtp) {
+    bool load_mtp, const std::string& mtp_dir) {
 
     auto family_result = probe_model_dir(model_dir);
     if (!family_result.ok()) return family_result.status();
+    if (!mtp_dir.empty() && (!load_mtp || family_result.value() != ModelFamily::Moe))
+        return Status::unsupported("--mtp-dir requires qwen35moe MTP", __FILE__, __LINE__);
     LoadedModel out;
     if (family_result.value() == ModelFamily::Inkling2) {
         shelf::qwen35::Qwen35LoadOptions options;
@@ -180,6 +182,7 @@ Result<LoadedModel> LoadedModel::load(
     }
     if (family_result.value() == ModelFamily::Moe) {
         shelf::qwen35moe::Qwen35MoeLoadOptions options;
+        options.mtp_dir = mtp_dir;
         options.verify_quantized_payload_crc = verify_payload_crc;
         options.load_mtp_layers = load_mtp;
         auto loaded = shelf::qwen35moe::Qwen35MoeModel::load_from_safetensors(
@@ -288,6 +291,7 @@ std::uint64_t LoadedModel::host_pinned_bytes() const noexcept {
 HostMemoryBytes LoadedModel::host_memory_bytes() const noexcept {
     HostMemoryBytes out;
     out.embedding = host_pinned_bytes();
+    if (moe_ != nullptr) out.offload_experts = moe_->weights().host_experts.used();
     if (qwen4exp_ != nullptr) {
         out.offload_experts = qwen4exp_->weights().host_expert_bytes();
         if (const auto& table = qwen4exp_->ple_table()) out.ple_table = table->host_bytes();
@@ -528,6 +532,7 @@ MtpExecutorTerms mtp_executor_terms(const LoadedModel& model, std::size_t rows,
 }  // namespace
 
 bool LoadedModel::has_mtp_block() const noexcept {
+    if (moe_ != nullptr) return moe_->weights().mtp.has_value();
     if (qwen4exp_ != nullptr) return qwen4exp_->weights().mtp.present;
     // Speculative decode is not wired for the sparse family yet: its state pool has to be
     // rolled back with the KV cache when drafts are rejected.
@@ -616,6 +621,14 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
         input.hidden_width = static_cast<std::uint32_t>(
             qwen4exp_->text_config().hc_count * qwen4exp_->text_config().hidden_size);
         input.wide_hidden = true;
+        return input;
+    }
+    if (moe_ != nullptr) {
+        auto lowered = shelf::qwen35moe::lower_qwen35_moe_mtp_to_primitives(
+            moe_->text_config(), moe_->weights(), options.rope_profile.attention_factor,
+            lm_head_override);
+        if (!lowered.ok()) return lowered.status();
+        input.lowered = lowered.release();
         return input;
     }
     auto lowered = shelf::qwen35::lower_qwen35_mtp_to_primitives(

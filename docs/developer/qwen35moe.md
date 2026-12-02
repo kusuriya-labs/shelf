@@ -327,18 +327,34 @@ down = `[hidden, intermediate]` を見る。MoE は `validate_qwen35moe_weights`
 
 ### MTP block
 
-Qwen3.5 MoE の MTP block は checkpoint では routed expert を fused rank-3 の BF16 として
-保持する。以前は load 時に MXFP4 へ再量子化して grouped path に載せていたが、この
-オンライン量子化は現在無効であり、`load_mtp_layers` を指定した MoE load は
-`Status::unsupported` で拒否する。dense model と Qwen4Exp の MTP はそれぞれの
-family の経路を使う。
+単一 GPU では `mtp.layers.0.mlp.experts.{gate_up_proj,down_proj}` を BF16 のまま
+VRAM に置く。`--mtp-dir` を指定するとそのディレクトリの `mtp.*` のみを読み、
+埋め込みと出力ヘッドはターゲットのものを共有する。ターゲット自体が BF16 の場合は、
+本体の routed expert に arena の半分までを割り当て、残りの層はページ固定した
+ホストメモリに置く。GPU は各トークンで選択された expert の重みだけを読む。
+
+### 投機 verify（MTP / DFlash2）
+
+- greedy の MTP / DFlash2 verify は既定で `[pending, draft0..draftK-1]` の `K+1` 行
+  （drafts 7 で 8 行）を 1 回の `SPEC_VERIFY` forward にまとめる。`declared_model_type` が
+  `qwen3_5_moe` / `qwen3_5_moe_text` でも verify HIP graph を使う。
+  `SHELF_MOE_SERIAL_VERIFY=1` で 1 行ずつの `DECODE` 直列 verify に戻せる。
+- 32 行以下の非ツリー verify と exact compact commit の GDN recurrence は、1 行 `DECODE` の
+  `decode_vec` と同じ VGPR 上の FP32 `__fmaf_rn` 逐次更新を行う
+  `launch_gdn_recurrence_f32_decode_vec_verify` / `_commit` を使う。WMMA 経路の F16 分割による
+  丸め差で near-tie の argmax が反転し、AR と生成列がずれることを防ぐ。
+  `SHELF_GDN_VERIFY_FP32=0` で WMMA 経路に戻せる。
+- DFlash2 drafter は `incoai` 8 tap 構成を受け付け、形式は BF16・EXL3-INT8 mul24・
+  block128 FP8 のみである（[dflash2.md](dflash2.md#weight)）。
+- 合成 MoE fixture で `SPEC_VERIFY` 8 行と 1 行 `DECODE` の logits / token 一致、
+  GDN compact rollback 後の次ステップ一致を `test_qwen35moe_spec_verify_rollback` が固定する。
 
 ### 受理条件
 
 | 条件 | 結果 |
 | --- | --- |
 | `options.weights.partition_plan != nullptr` | その rank の load。plan の `tp_size` / `tp_rank` が 2 未満なら `Status::invalid_argument`。backbone、shared expert、各 routed expert の matrix を plan の TP で分割する（§3-1） |
-| `options.load_mtp_layers == true` | `Status::unsupported`（MoE MTP の routed expert 再量子化は無効） |
+| `options.load_mtp_layers == true` | 単一 GPU で BF16 の MTP expert を読み込む |
 | Shelf quantized bundle（`shelf_quantization.json` がある dir） | `Status::unsupported`（MoE は HF real-quantized dir のみを読む） |
 | dense config（`num_experts == 0`） | `read_qwen35_moe_text_config` の `Status::invalid_argument` |
 | loaded 平面が plan の幾何 / stride / row_ref と不一致、router・shared expert が config の幅と不一致 | `moe_ffn_weights_match` の `Status::invalid_argument` |
@@ -690,6 +706,7 @@ Qwen3.5 / 3.6 MoE EXL3-INT8 の単一リクエスト・単一行 AR decode（`ac
 | `test_moe_grouped_linear` | `gpu1;required` | grouped w13 / w2 が GPU の使った operand の double 参照へ bf16 exact 1.0000、`group_rows[g]` 超の行を書かない、fold / unfold が bit 一致（厳密帯域内）、plan 由来の expert 選択（空 expert・複数 group・skew routing） |
 | `test_moe_combine` | `gpu1;required` | expert 昇順 f32 蓄積との bit 一致、shared expert の gate 値を最後に加算（gate 平面は padded row stride で置く case を含む。packed 前提だと 2 行目以降が壊れる）、順序を判別する工作例（ascending 0 / descending 2）、入力の不受理条件 |
 | `test_qwen35moe_model_load` | `gpu1;required` | model-level MoE load: 単一 layer 配列で backbone（layernorm / attention）と MoE FFN（router・rank-3 expert 平面・shared expert）が plan の幾何・stride・row_ref と一致、shared expert が routed expert と異なる `shared_expert_intermediate_size` を持つ checkpoint も受理し routed 幅へ偽装は拒否、layer topology 違反 / backbone tensor 欠落 / layer 数不一致の拒否、factory が dense weight を持たないこと、dense loader による MoE config 拒否と MoE loader による dense config 拒否、`moe_ffn_weights_match` の tamper 検知。TP rank load では全 expert を保持したまま gate/up の N と down の K が半幅になり、shared expert が半幅で partition を持ち、router は全 expert 数のまま、rank の weights が whole-model invariant を通らないことを固定。dense / MoE FFN フィールドの非共存と `HybridLoadOptions` の MTP フィールド不在、`Qwen35MoeLoadOptions` の MTP フィールド存在を `static_assert` で固定 |
+| `test_qwen35moe_spec_verify_rollback` | `gpu1;required` | 合成 MoE checkpoint で `SPEC_VERIFY` 8 行の logits / token が 1 行 `DECODE` の逐次実行と一致（相対誤差 5e-3 未満・token 完全一致）、部分受理後に conv 復元・GDN compact log commit・KV rollback した系列の次の `DECODE` が AR 系列と一致すること |
 | `test_qwen35moe_lowering` | `gpu1;required` | 合成 MoE checkpoint（GDN 層と full attention 層を含む）を load して lower し、graph 構造を固定: `grouped_row_shape`、層ごとの FFN node 列、fused 平面を 2 view で読むこと、group-row value の数と幅、expert 平面が rank-3 native stride で weight table へ入ること、router が f32 / experts 列の logits を読むこと、combine の行空間 crossing、head の外部出力 4 本の shape と順。bucket R16 の `build_program` で dispatch 数・plan scratch 1 本・group row 容量 96 行・view の slot / offset を固定。さらに hidden tap（inner 層は受理、最終層と range 外は拒否）、expert 数 1 化・shared expert 幅偽装・top_k > experts・batch stride 偽装の各拒否 |
 | `test_qwen35moe_tensor_parallel_plan` | `cpu;required` | rank の matrix axis partition plan: shared expert の gate / up が axis 0、down が axis 1 で分割されること、router と `shared_expert_gate` が plan に入らないこと（分割すると rank が別の expert 集合を選ぶため）、routed expert が plan に入らないこと、backbone entries が dense plan と byte 単位で一致すること、lm_head の vocab 分割と tied 時の不在、`num_experts` / `shared_expert_intermediate_size` / head 数が tp_size で割れない場合の拒否 |
 | `test_grouped_row_shape` | `cpu;required` | group row 容量の数値（rows=1 / experts=256 / top_k=8 → group 8・group row 128 など）と不変条件（group 数は slot 数を超えない・容量は slot 数を覆う・16 の倍数）、`GROUPED_ROWS` value の binding 行数が容量基準になること、`grouped_row_shape` 未宣言の graph を graph 検証と `build_program` の両方が拒否すること、dense graph に grouped 行空間が現れないこと |

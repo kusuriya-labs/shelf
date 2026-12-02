@@ -56,8 +56,7 @@ static void fill_taps(
     uint32_t rows,
     uint32_t features,
     uint32_t seed) {
-    taps.assign(shelf::kernel::kDFlash2TargetTaps, {});
-    for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
+    for (uint32_t t = 0; t < taps.size(); ++t) {
         taps[t].resize(static_cast<std::size_t>(rows) * features);
         for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t f = 0; f < features; ++f) {
@@ -75,13 +74,14 @@ static int run_case(
     hipStream_t stream,
     uint32_t rows,
     uint32_t features,
-    uint32_t output_row_stride) {
-    const uint32_t out_features = shelf::kernel::kDFlash2TargetTaps * features;
-    std::vector<std::vector<bf16_t>> host_taps;
+    uint32_t output_row_stride, uint32_t count = 5u) {
+    const uint32_t out_features = count * features;
+    std::vector<std::vector<bf16_t>> host_taps(count);
     fill_taps(host_taps, rows, features, rows * 17u + features);
 
-    shelf::gpu::Tensor dev_taps[shelf::kernel::kDFlash2TargetTaps];
-    for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
+    shelf::gpu::Tensor dev_taps[shelf::kernel::kDFlash2MaxTargetTaps];
+    const bf16_t* ptrs[shelf::kernel::kDFlash2MaxTargetTaps]{};
+    for (uint32_t t = 0; t < count; ++t) {
         if (!alloc_bf16(arena, {rows, features}, dev_taps[t])) {
             check(false, "tap alloc");
             return 1;
@@ -90,6 +90,7 @@ static int run_case(
                                        host_taps[t].size() * sizeof(bf16_t),
                                        hipMemcpyHostToDevice);
         check(e == hipSuccess, "tap upload");
+        ptrs[t] = dev_taps[t].data<bf16_t>();
     }
 
     shelf::gpu::Tensor out;
@@ -104,8 +105,7 @@ static int run_case(
           "out init");
 
     const hipError_t err = shelf::kernel::launch_dflash2_feature_concat(
-        dev_taps[0].data<bf16_t>(), dev_taps[1].data<bf16_t>(), dev_taps[2].data<bf16_t>(),
-        dev_taps[3].data<bf16_t>(), dev_taps[4].data<bf16_t>(), features, rows,
+        ptrs, count, features, rows,
         out.data<bf16_t>(), output_row_stride, stream);
     check(err == hipSuccess, "concat launch");
     if (err != hipSuccess) return 1;
@@ -117,7 +117,7 @@ static int run_case(
           "out readback");
 
     for (uint32_t r = 0; r < rows; ++r) {
-        for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
+        for (uint32_t t = 0; t < count; ++t) {
             for (uint32_t f = 0; f < features; ++f) {
                 const bf16_t got =
                     host_out[static_cast<std::size_t>(r) * output_row_stride +
@@ -164,6 +164,7 @@ int main() {
     run_case(arena, stream, 1u, 8u, 40u);
     run_case(arena, stream, 3u, 12u, 60u);
     run_case(arena, stream, 8u, 4u, 20u);
+    run_case(arena, stream, 8u, 2048u, 16387u, 8u);
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     const shelf::Status shutdown = arena.shutdown();

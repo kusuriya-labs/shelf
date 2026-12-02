@@ -146,6 +146,7 @@ void compute_usage(const char* prog) {
     printf("                            without speculation\n");
     printf("  --dflash2-stats 0|1    print speculative decode statistics (default 1)\n");
     printf("  --mtp                  enable the checkpoint's MTP block as the drafter\n");
+    printf("  --mtp-dir PATH         load the qwen35moe MTP tensors from this checkpoint\n");
     printf("  --mtp-window N         draft attention window in tokens (0 = full context)\n");
     printf("  --mtp-sink N           attention-sink tokens kept before the window\n");
     printf("  --mtp-drafts N         speculative draft tokens per round (default 7,\n");
@@ -410,6 +411,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
         } else if (std::strcmp(argv[i], "--mtp") == 0) {
             mtp = true;
+        } else if (std::strcmp(argv[i], "--mtp-dir") == 0 && i + 1 < argc) {
+            opt.mtp_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--mtp-drafts") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], mtp_drafts) || mtp_drafts == 0 ||
                 mtp_drafts > shelf::models::max_mtp_drafts()) {
@@ -734,6 +737,10 @@ int validate_compute_options(const ComputeOptions& opt) {
             fprintf(stderr, "dflash2 speculative decoding does not support --dump-logits\n");
             return kComputeParseError;
         }
+    }
+    if (!opt.mtp_dir.empty() && (!mtp || tp != 1u || expert_parallel != 1u || pipeline_parallel != 1u)) {
+        fprintf(stderr, "--mtp-dir requires --mtp on one device\n");
+        return kComputeParseError;
     }
     if (mtp) {
         if (dflash_enabled) {

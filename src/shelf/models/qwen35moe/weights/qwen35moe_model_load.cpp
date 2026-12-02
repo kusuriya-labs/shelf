@@ -1,10 +1,13 @@
 #include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
+#include <shelf/core/memory/types.h>
 
 #include <shelf/quantization/manifest/quantized_manifest.h>
+#include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/models/common/qwen_hybrid/weight_validation.h>
 #include <shelf/weights/weight_loader.h>
 
 #include <filesystem>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -25,12 +28,6 @@ constexpr const char* kMoeAuxSuffixes[] = {
     "shared_expert.up_proj.weight",
     "shared_expert.down_proj.weight",
 };
-
-constexpr std::size_t kRouter = 0;
-constexpr std::size_t kSharedGate = 1;
-constexpr std::size_t kSharedGateProj = 2;
-constexpr std::size_t kSharedUpProj = 3;
-constexpr std::size_t kSharedDownProj = 4;
 
 Status load_aux_matrix(const qqb::QuantizedModelReader& reader, const std::string& mlp,
                        std::size_t aux, gpu::GpuArena& arena, hipStream_t stream,
@@ -128,6 +125,81 @@ Status check_plane(const MatrixWeight& w, uint32_t experts, uint32_t rows, uint3
     return Status::make_ok();
 }
 
+Result<qqb::QuantizedModelReader> open_reader(const std::string& dir,
+    const std::vector<std::string>& names, bool crc) {
+    auto source = qqb::synthesize_hf_quantized_source(dir, names, crc, true);
+    if (!source.ok()) return source.status();
+    return qqb::QuantizedModelReader::open_hf_source(source.release(), crc);
+}
+
+Status load_bf16_plane(const qqb::QuantizedModelReader& reader, const std::string& name,
+    uint32_t experts, uint32_t rows, uint32_t cols, gpu::GpuArena& arena,
+    shelf::weights::PinnedHostArena* host, MatrixWeight& out) {
+    auto resolved = reader.resolve(name);
+    if (!resolved.ok()) return resolved.status();
+    const auto& v = resolved.value();
+    const std::size_t bytes = static_cast<std::size_t>(experts) * rows * cols * 2u;
+    if (v.encoding != qqm::QuantizedEncoding::Bf16 || v.logical_shape.size() != 3 ||
+        v.logical_shape[0] != experts || v.logical_shape[1] != rows || v.logical_shape[2] != cols ||
+        !v.data.data || v.data.size != bytes)
+        return Status::invalid_argument(("invalid BF16 expert plane: " + name).c_str(), __FILE__, __LINE__);
+    if (host) {
+        void* ptr = nullptr;
+        auto st = host->allocate(bytes, &ptr);
+        if (!st.ok()) return st;
+        std::memcpy(ptr, v.data.data, bytes);
+        out.host_resident = true;
+        out.host_payload = ptr;
+    } else {
+        auto alloc = arena.allocate_aligned(bytes, 256u);
+        if (!alloc.ok()) return alloc.status();
+        auto tensor = gpu::Tensor::create<bf16_t>(alloc.release(), {experts, rows, cols},
+            {static_cast<size_t>(rows) * cols, cols, 1u});
+        if (!tensor.ok()) return tensor.status();
+        out.bf16 = tensor.release();
+        const auto err = hipMemcpy(out.bf16.data<void>(), v.data.data, bytes, hipMemcpyHostToDevice);
+        if (err != hipSuccess) return Status::hip_error("BF16 expert upload", hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    out.experts = experts;
+    out.rows = rows;
+    out.cols = out.k_padded = cols;
+    return Status::make_ok();
+}
+
+Status load_ffn(const qqb::QuantizedModelReader& reader, const MoeExpertGroupPlan& plan,
+    bool fused_bf16, gpu::GpuArena& arena, hipStream_t stream,
+    const Qwen35MoeLoadOptions& options, shelf::weights::PinnedHostArena* host, MoeFfnWeights& f) {
+    const auto& mlp = plan.mlp_prefix;
+    if (fused_bf16) {
+        auto st = load_bf16_plane(reader, mlp + "experts.gate_up_proj", plan.experts,
+            plan.w13_rows, plan.w13_cols, arena, host, f.expert_w13);
+        if (!st.ok()) return st;
+        st = load_bf16_plane(reader, mlp + "experts.down_proj", plan.experts,
+            plan.w2_rows, plan.w2_cols, arena, host, f.expert_w2);
+        if (!st.ok()) return st;
+    } else {
+        auto group = load_moe_expert_group(reader, plan, arena, stream);
+        if (!group.ok()) return group.status();
+        f.expert_w13 = group.value().w13;
+        f.expert_gate = group.value().gate;
+        f.expert_up = group.value().up;
+        f.expert_w2 = group.value().w2;
+    }
+    MatrixWeight* aux[] = {&f.router, &f.shared_gate, &f.shared_gate_proj, &f.shared_up_proj, &f.shared_down_proj};
+    for (std::size_t i = 0; i < std::size(aux); ++i) {
+        auto st = load_aux_matrix(reader, mlp, i, arena, stream, options.weights, *aux[i]);
+        if (!st.ok()) return st;
+    }
+    return Status::make_ok();
+}
+
+std::vector<std::string> fused_names(const std::string& mlp) {
+    auto names = moe_aux_tensor_names(mlp);
+    names.push_back(mlp + "experts.gate_up_proj");
+    names.push_back(mlp + "experts.down_proj");
+    return names;
+}
+
 }  // namespace
 
 std::vector<std::string> moe_aux_tensor_names(const std::string& mlp) {
@@ -170,7 +242,17 @@ Status moe_ffn_weights_match(const MoeFfnWeights& w, const MoeExpertGroupPlan& p
             __LINE__);
 
     Status st = Status::make_ok();
-    if (ffn_uses_exl3_experts(w)) {
+    if (w.expert_w13.encoding == shelf::weights::MatrixEncoding::Bf16 &&
+        shelf::weights::matrix_payload(w.expert_w13)) {
+        auto valid = [&](const MatrixWeight& m, uint32_t rows, uint32_t cols) {
+            return m.encoding == shelf::weights::MatrixEncoding::Bf16 &&
+                m.experts == plan.experts && m.rows == rows && m.cols == cols &&
+                shelf::weights::matrix_payload(m) != nullptr;
+        };
+        if (!valid(w.expert_w13, plan.w13_rows, plan.w13_cols) ||
+            !valid(w.expert_w2, plan.w2_rows, plan.w2_cols))
+            return Status::invalid_argument("BF16 expert geometry mismatch", __FILE__, __LINE__);
+    } else if (ffn_uses_exl3_experts(w)) {
         if (w.expert_w13.encoding != shelf::weights::MatrixEncoding::Bf16 ||
             w.expert_w13.codes.ndim() != 0u)
             return Status::invalid_argument(
@@ -326,12 +408,12 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
     auto config_result = read_qwen35_moe_text_config(model_dir);
     if (!config_result.ok()) return config_result.status();
     const Qwen35MoeTextConfig& config = config_result.value();
-    if (options.load_mtp_layers) {
-        return Status::unsupported(
-            "Qwen3.5 MoE MTP routed experts require load-time MXFP4 requantization, "
-            "which is disabled",
-            __FILE__, __LINE__);
-    }
+    auto quantized = qqb::has_hf_quantization_config(model_dir);
+    if (!quantized.ok()) return quantized.status();
+    const bool bf16 = !quantized.value();
+    if ((bf16 || options.load_mtp_layers) &&
+        (partition || options.ep_size > 1u || options.stage.enabled))
+        return Status::unsupported("BF16 MoE experts and MoE MTP require a single device", __FILE__, __LINE__);
 
     const bool stage_load = options.stage.enabled;
     const std::size_t num_layers = config.num_hidden_layers;
@@ -368,13 +450,14 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
         auto plan = build_moe_expert_group_plan(config, l, ep_size, ep_rank, tp_size,
                                                 tp_rank);
         if (!plan.ok()) return plan.status();
-        const std::vector<std::string> layer_names = moe_layer_logical_names(plan.value());
+        const auto layer_names = bf16 ? fused_names(plan.value().mlp_prefix)
+                                      : moe_layer_logical_names(plan.value());
         names.insert(names.end(), layer_names.begin(), layer_names.end());
         plans[l] = plan.release();
     }
 
     auto reader_result =
-        qhy::open_quantized_model_reader(model_dir, names, options.verify_quantized_payload_crc);
+        open_reader(model_dir, names, options.verify_quantized_payload_crc);
     if (!reader_result.ok()) return reader_result.status();
     qqb::QuantizedModelReader reader = reader_result.release();
 
@@ -402,33 +485,73 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
         const MoeExpertGroupPlan& plan = plans[l];
         Qwen35MoeLayerWeights& layer = out.layers[l];
 
-        auto group = load_moe_expert_group(reader, plan, arena, stream);
-        if (!group.ok()) return group.status();
-        layer.ffn.expert_w13 = group.value().w13;
-        layer.ffn.expert_gate = group.value().gate;
-        layer.ffn.expert_up = group.value().up;
-        layer.ffn.expert_w2 = group.value().w2;
-
-        st = load_aux_matrix(reader, plan.mlp_prefix, kRouter, arena, stream, options.weights,
-                             layer.ffn.router);
-        if (!st.ok()) return st;
-        st = load_aux_matrix(reader, plan.mlp_prefix, kSharedGate, arena, stream, options.weights,
-                             layer.ffn.shared_gate);
-        if (!st.ok()) return st;
-        st = load_aux_matrix(reader, plan.mlp_prefix, kSharedGateProj, arena, stream,
-                             options.weights, layer.ffn.shared_gate_proj);
-        if (!st.ok()) return st;
-        st = load_aux_matrix(reader, plan.mlp_prefix, kSharedUpProj, arena, stream,
-                             options.weights, layer.ffn.shared_up_proj);
-        if (!st.ok()) return st;
-        st = load_aux_matrix(reader, plan.mlp_prefix, kSharedDownProj, arena, stream,
-                             options.weights, layer.ffn.shared_down_proj);
+        const uint64_t expert_bytes = static_cast<uint64_t>(plan.experts) *
+            (static_cast<uint64_t>(plan.w13_rows) * plan.w13_cols +
+             static_cast<uint64_t>(plan.w2_rows) * plan.w2_cols) * sizeof(bf16_t);
+        const bool keep_on_device = bf16 && expert_bytes <= arena.capacity() / 2u / (l + 1u);
+        st = load_ffn(reader, plan, bf16, arena, stream, options,
+                      keep_on_device ? nullptr : &out.host_experts, layer.ffn);
         if (!st.ok()) return st;
 
         st = moe_ffn_weights_match(layer.ffn, plan, config.ffn);
         if (!st.ok()) return st;
     }
 
+    if (options.load_mtp_layers) {
+        auto plan = build_moe_expert_group_plan(config, 0);
+        if (!plan.ok()) return plan.status();
+        plan.value().mlp_prefix = moe_mtp_mlp_prefix();
+        auto names = fused_names(plan.value().mlp_prefix);
+        auto body = qhy::hf_layer_body_names(moe_mtp_layer_prefix(), false);
+        names.insert(names.end(), body.begin(), body.end());
+        constexpr const char* norm_names[] = {"mtp.norm.weight", "mtp.pre_fc_norm_embedding.weight",
+                                               "mtp.pre_fc_norm_hidden.weight"};
+        names.push_back("mtp.fc.weight");
+        names.insert(names.end(), std::begin(norm_names), std::end(norm_names));
+        const auto& dir = options.mtp_dir.empty() ? model_dir : options.mtp_dir;
+        if (!options.mtp_dir.empty()) {
+            auto identity = qhy::check_config_identity(dir);
+            if (!identity.ok()) return identity;
+            auto mtp_cfg_res = read_qwen35_moe_text_config(dir);
+            if (!mtp_cfg_res.ok()) return mtp_cfg_res.status();
+            const auto& mc = mtp_cfg_res.value();
+            if (mc.hidden_size != config.hidden_size ||
+                mc.num_attention_heads != config.num_attention_heads ||
+                mc.num_key_value_heads != config.num_key_value_heads ||
+                mc.attention_head_dim != config.attention_head_dim ||
+                mc.ffn.num_experts != config.ffn.num_experts ||
+                mc.ffn.num_experts_per_tok != config.ffn.num_experts_per_tok ||
+                mc.ffn.moe_intermediate_size != config.ffn.moe_intermediate_size ||
+                mc.ffn.shared_expert_intermediate_size != config.ffn.shared_expert_intermediate_size) {
+                return Status::invalid_argument("external MTP checkpoint geometry differs from target",
+                                                __FILE__, __LINE__);
+            }
+        }
+        auto source = open_reader(dir, names, options.verify_quantized_payload_crc);
+        if (!source.ok()) return source.status();
+        auto& m = out.mtp.emplace();
+        auto fc = shelf::weights::load_quantized_matrix(source.value(), "mtp.fc.weight", arena, stream, options.weights);
+        if (!fc.ok()) return fc.status();
+        m.fc = fc.release();
+        if (m.fc.rows != config.hidden_size || m.fc.cols != 2u * config.hidden_size) {
+            return Status::invalid_argument("MTP fc projection shape mismatch", __FILE__, __LINE__);
+        }
+        gpu::Tensor* norms[] = {&m.final_norm, &m.embed_norm, &m.hidden_norm};
+        for (std::size_t i = 0; i < std::size(norms); ++i) {
+            auto n = shelf::weights::load_quantized_small(source.value(), norm_names[i], arena, stream);
+            if (!n.ok()) return n.status();
+            *norms[i] = n.release();
+        }
+        auto st = qhy::load_hybrid_layer_body_quantized_at(arena, stream, source.value(),
+            moe_mtp_layer_prefix(), false, options, m.layer);
+        if (!st.ok()) return st;
+        st = load_ffn(source.value(), plan.value(), true, arena, stream, options, nullptr, m.layer.ffn);
+        if (!st.ok()) return st;
+        st = moe_ffn_weights_match(m.layer.ffn, plan.value(), config.ffn);
+        if (!st.ok()) return st;
+        auto err = hipStreamSynchronize(stream);
+        if (err != hipSuccess) return Status::hip_error("MTP weight upload", hipGetErrorString(err), __FILE__, __LINE__);
+    }
     hipError_t sync_err = hipStreamSynchronize(stream);
     if (sync_err != hipSuccess) {
         return Status::hip_error("hipStreamSynchronize after qwen35moe weight load",

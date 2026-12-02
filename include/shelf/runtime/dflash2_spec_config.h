@@ -13,6 +13,7 @@ struct DFlash2SpecDecoderConfig {
     uint32_t tree_extra = 0u;
     uint32_t tree_budget = 0u;
     bool host_token_ids = false;
+    bool serial_verify = false;
     ::shelf::qwen_hybrid::StopTokens eos_tokens;
 };
 

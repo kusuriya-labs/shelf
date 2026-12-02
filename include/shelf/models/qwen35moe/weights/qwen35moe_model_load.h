@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,10 +27,18 @@ struct Qwen35MoeLayerWeights : shelf::qwen_hybrid::HybridLayerWeights {
     MoeFfnWeights ffn;
 };
 
+struct Qwen35MoeMtpWeights {
+    shelf::gpu::Tensor embed_norm, hidden_norm, final_norm;
+    shelf::weights::MatrixWeight fc;
+    Qwen35MoeLayerWeights layer;
+};
+
 // A loaded MoE model: the shared model-level weights and one MoE layer per transformer
 // layer.
 struct Qwen35MoeModelWeights : shelf::qwen_hybrid::HybridModelLevelWeights {
     std::vector<Qwen35MoeLayerWeights> layers;
+    std::optional<Qwen35MoeMtpWeights> mtp;
+    shelf::weights::PinnedHostArena host_experts;
 };
 
 // True when any linear of this weight set is carried in the rotated-domain trellis form,
@@ -59,6 +68,7 @@ inline shelf::weights::Exl3LinearShape exl3_linear_shape(
 
 struct Qwen35MoeLoadOptions : shelf::qwen_hybrid::HybridLoadOptions {
     bool load_mtp_layers = false;
+    std::string mtp_dir;
     // Routed expert IDs follow the expert-parallel rank. The backbone, shared expert and
     // each local expert's matrix follow the tensor-partition plan's tp_size / tp_rank.
     // ep_size == 0 means EP=1.

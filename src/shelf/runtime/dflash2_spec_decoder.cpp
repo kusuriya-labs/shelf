@@ -207,6 +207,11 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
     const shelf::qwen_hybrid::QwenHybridConfig& tc = *target.model.config;
     const shelf::weights::MatrixWeight& embed = *target.model.embed_tokens;
 
+    if (target.config.target_hidden_tap_count != dcfg.num_target_layer_ids ||
+        !std::equal(dcfg.target_layer_ids.begin(), dcfg.target_layer_ids.begin() + dcfg.num_target_layer_ids,
+                    target.config.target_hidden_taps.begin()))
+        return Status::invalid_argument("DFlash2 target hidden taps differ from checkpoint", __FILE__, __LINE__);
+
     if (embed.cols != dcfg.hidden_size) {
         return Status::invalid_argument(
             "create_dflash2_spec_decoder: target hidden_size mismatch", __FILE__, __LINE__);
@@ -723,6 +728,7 @@ std::vector<ExecuteBatchOptions> build_gdn_options(DFlash2SpecDecoder& decoder,
         options[r].gdn_compact.a_layer_stride = g.compact_a_layer_stride;
         options[r].qsa_spec_history = g.spec_state.qsa;
         options[r].ple_conv_history = g.spec_state.ple;
+        options[r].use_verify_graph = true;
     }
     return options;
 }
@@ -766,7 +772,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     }
     const uint32_t tap_count =
         static_cast<uint32_t>(decoder.draft->config->num_target_layer_ids);
-    if (tap_count == 0u || tap_count != shelf::kernel::kDFlash2TargetTaps) {
+    if (tap_count == 0u || tap_count != decoder.target->config.target_hidden_tap_count) {
         return Status::invalid_state("dflash2_spec_prefill: draft tap count mismatch", __FILE__,
                                      __LINE__);
     }
@@ -922,7 +928,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
         if (!executed.ok()) return executed.status();
         BatchExecutionOutput output = executed.release();
 
-        std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> taps{};
+        std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> taps{};
         for (uint32_t t = 0; t < tap_count; ++t) {
             taps[t] = decoder.target->dflash_target_hidden[t].data<bf16_t>();
         }
@@ -1056,8 +1062,8 @@ ScheduledBatch make_verify_batch(
 
 void collect_target_taps(
     const Executor& target,
-    std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps>& taps) {
-    for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
+    std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps>& taps) {
+    for (uint32_t t = 0; t < target.config.target_hidden_tap_count; ++t) {
         taps[t] = target.dflash_target_hidden[t].data<bf16_t>();
     }
 }
@@ -1066,10 +1072,10 @@ Status append_committed(
     DFlash2SpecDecoder& decoder,
     uint32_t position,
     uint32_t rows) {
-    std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> taps{};
+    std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> taps{};
     collect_target_taps(*decoder.target, taps);
     return dflash2::dflash2_append_target_taps(
-        *decoder.draft, *decoder.context, taps.data(), shelf::kernel::kDFlash2TargetTaps,
+        *decoder.draft, *decoder.context, taps.data(), decoder.target->config.target_hidden_tap_count,
         rows, position, decoder.stream);
 }
 
@@ -1147,7 +1153,7 @@ Status gather_tree_path(DFlash2SpecDecoder& decoder, uint32_t position,
     for (uint32_t dst_row = 0; dst_row < rows.size(); ++dst_row) {
         const uint32_t src_row = rows[dst_row];
         if (src_row == dst_row) continue;
-        for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
+        for (uint32_t t = 0; t < decoder.target->config.target_hidden_tap_count; ++t) {
             auto* tap = decoder.target->dflash_target_hidden[t].data<bf16_t>();
             const hipError_t err = hipMemcpyAsync(
                 tap + static_cast<std::size_t>(tap_row_begin + dst_row) * decoder.hidden_size,
@@ -1174,7 +1180,8 @@ Status run_single_target(
         *decoder.sequence, requests, &single, 1u, position, 1u, false,
         TokenIdsLocation::Host, &decoder.sampling, decoder.sample_index);
     requests[0].token_bitmask = token_bitmask;
-    std::vector<ExecuteBatchOptions> soptions = build_gdn_options(decoder, 1u);
+    std::vector<ExecuteBatchOptions> soptions = decoder.config.serial_verify
+        ? std::vector<ExecuteBatchOptions>(decoder.gdn_ranks.size()) : build_gdn_options(decoder, 1u);
     for (ExecuteBatchOptions& option : soptions) option.tp_graph_replay_only = true;
     auto executed = run_target_batch(decoder, batch, soptions);
     if (!executed.ok()) return executed.status();
@@ -1191,10 +1198,10 @@ Status run_single_target(
         return Status::invalid_state("sampled token is invalid", __FILE__, __LINE__);
     }
     decoder.sample_index += 1u;
-    std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> taps{};
+    std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> taps{};
     collect_target_taps(*decoder.target, taps);
     Status st = dflash2::dflash2_append_target_taps(
-        *decoder.draft, *decoder.context, taps.data(), shelf::kernel::kDFlash2TargetTaps, 1u,
+        *decoder.draft, *decoder.context, taps.data(), decoder.target->config.target_hidden_tap_count, 1u,
         position, decoder.stream);
     if (!st.ok()) return st;
     out.emitted[0] = forced_token >= 0 ? forced_token : sampled;
@@ -1259,7 +1266,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         return out;
     }
 
-    const bool bridge = !decoder.config.tree && decoder.device_token_bridge &&
+    const bool bridge = !decoder.config.serial_verify && !decoder.config.tree && decoder.device_token_bridge &&
                         decoder.verify_token_ids_device != nullptr &&
                         decoder.decision_staging_device != nullptr;
     const bool want_timing = tm != nullptr;
@@ -1356,6 +1363,38 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                                          __FILE__, __LINE__);
             }
         }
+    }
+
+    if (decoder.config.serial_verify) {
+        if (want_timing && draft_events_recorded) {
+            float elapsed = 0.0f;
+            if (hipEventElapsedTime(&elapsed, decoder.draft_start_event,
+                                    decoder.draft_stop_event) == hipSuccess) {
+                tm->draft_gpu_ms += static_cast<double>(elapsed);
+            }
+        }
+        ScopedTimer verify_timer(tm ? &tm->verify_ms : nullptr);
+        out.num_dflash_drafts = out.num_drafts = dflash_k;
+        for (uint32_t i = 0; i <= dflash_k; ++i) {
+            DFlash2SpecIterationOutput step;
+            auto st = run_single_target(decoder, pending_token, step);
+            if (!st.ok()) return st;
+            pending_token = step.pending_token;
+            out.emitted[out.emitted_count++] = out.pending_token = pending_token;
+            const bool accepted = i < dflash_k && pending_token == drafts[i];
+            out.num_accepted += accepted;
+            out.finished = qwen_hybrid::is_stop_token(decoder.config.eos_tokens, pending_token);
+            if (!accepted || out.finished) break;
+        }
+        if (tm) {
+            tm->accepted_drafts += out.num_accepted;
+            tm->verify_rows_total += out.emitted_count;
+            if (out.num_accepted == dflash_k) {
+                ++tm->full_accepts;
+                ++tm->dflash_prefix_full_accepts;
+            } else ++tm->partial_accepts;
+        }
+        return out;
     }
 
     DFlash2Tree tree;
@@ -1798,7 +1837,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                     compact.a_layer_stride = g.compact_a_layer_stride;
                     st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                         g.commit_request, static_cast<uint32_t>(replay_rows.size()),
-                        decoder.gdn_key_heads, g.stream, g.tree_selected, verify_rows);
+                        decoder.gdn_key_heads, g.stream, g.tree_selected, verify_rows, true);
                     if (!st.ok()) return st;
                 }
             }
@@ -1890,7 +1929,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 compact.k_layer_stride = g.compact_k_layer_stride;
                 compact.a_layer_stride = g.compact_a_layer_stride;
                 Status st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
-                    g.commit_request, total_k + 1u, decoder.gdn_key_heads, g.stream);
+                    g.commit_request, total_k + 1u, decoder.gdn_key_heads, g.stream,
+                    nullptr, 0u, true);
                 if (!st.ok()) return st;
             }
         }
@@ -1935,7 +1975,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 compact.a_layer_stride = g.compact_a_layer_stride;
                 Status st = commit_gdn_compact_log(
                     *g.pool, decoder.sequence->slot, compact, g.commit_request,
-                    accepted + 1u, decoder.gdn_key_heads, g.stream);
+                    accepted + 1u, decoder.gdn_key_heads, g.stream, nullptr, 0u, true);
                 if (!st.ok()) return st;
             }
         }
@@ -2012,25 +2052,17 @@ std::vector<ExecuteBatchOptions> build_batch_gdn_options(
         // Verify keeps the live recurrent state at the base; the batch commit below
         // replays the accepted prefix from the compact log.
         options[r].gdn_compact.defer_state_store = 1u;
+        options[r].use_verify_graph = true;
     }
     return options;
 }
 
-std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> collect_batch_target_taps(
-    const DFlash2SpecDecoder& decoder) {
-    std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> taps{};
-    for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
-        taps[t] = decoder.target->dflash_target_hidden[t].data<bf16_t>();
-    }
-    return taps;
-}
-
-std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> batch_target_taps(
+std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> batch_target_taps(
     const DFlash2SpecDecoder& decoder,
     uint32_t row_begin) {
-    std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> taps =
-        collect_batch_target_taps(decoder);
-    for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
+    std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> taps{};
+    collect_target_taps(*decoder.target, taps);
+    for (uint32_t t = 0; t < decoder.target->config.target_hidden_tap_count; ++t) {
         taps[t] += static_cast<std::size_t>(row_begin) * decoder.hidden_size;
     }
     return taps;
@@ -2836,7 +2868,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     st = commit_gdn_compact_log(
                         *state.pool, decoder.sequence->slot, compact, state.commit_request,
                         prefix, decoder.gdn_key_heads, state.stream, replay,
-                        prepared.tree_mode ? prepared.total_rows : 0u, prepared.tree_mode);
+                        prepared.tree_mode ? prepared.total_rows : 0u, true);
                     if (!st.ok()) return st;
                     const auto history_row = [&](uint32_t index) {
                         return plan.row_begin + (prepared.tree_mode ? walk.rows[index] : index);
@@ -2866,7 +2898,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             st = commit_gdn_compact_log(
                 *state.pool, decoder.sequence->slot, compact, state.commit_request,
                 rows, decoder.gdn_key_heads, state.stream, replay,
-                prepared.tree_mode ? prepared.total_rows : 0u, prepared.tree_mode);
+                prepared.tree_mode ? prepared.total_rows : 0u, true);
             if (!st.ok()) return st;
         }
 
@@ -2879,7 +2911,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             decoder.sequence->position = plan.position + accepted + 1u;
             const auto taps = batch_target_taps(decoder, plan.row_begin);
             st = dflash2::dflash2_append_target_taps(*decoder.draft, *decoder.context, taps.data(),
-                shelf::kernel::kDFlash2TargetTaps, accepted + 1u, plan.position, decoder.stream);
+                decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position, decoder.stream);
             if (!st.ok()) return st;
             st = rollback_sequence_append(*decoder.sequence,
                 ceil_div_u32(decoder.sequence->position, page_tokens), decoder.stream);
@@ -2888,7 +2920,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             const auto taps = batch_target_taps(decoder, plan.row_begin);
             Status st = dflash2::dflash2_append_target_taps(
                 *decoder.draft, *decoder.context, taps.data(),
-                shelf::kernel::kDFlash2TargetTaps, plan.total_rows, plan.position,
+                decoder.target->config.target_hidden_tap_count, plan.total_rows, plan.position,
                 decoder.stream);
             if (!st.ok()) return st;
             const uint32_t required =
@@ -2900,7 +2932,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             const auto taps = batch_target_taps(decoder, plan.row_begin);
             Status st = dflash2::dflash2_append_target_taps(
                 *decoder.draft, *decoder.context, taps.data(),
-                shelf::kernel::kDFlash2TargetTaps, accepted + 1u, plan.position,
+                decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position,
                 decoder.stream);
             if (!st.ok()) return st;
             const uint32_t required =

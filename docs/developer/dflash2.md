@@ -27,6 +27,8 @@ verify し、一致した prefix だけを commit する。
   1〜16 行には `ExactRows` 系、17〜128 行には `WmmaSmallM` がある。
   適用条件と例外は [kernels.md](kernels.md#optimized) を参照。
   GDN recurrence だけは execution role が Verify のとき serial 系 variant を固定選択する。
+  32 行以下の非ツリー verify と exact compact commit は既定で `decode_vec` 互換の
+  純粋 FP32 kernel を使う（`SHELF_GDN_VERIFY_FP32`、[qwen35moe.md](qwen35moe.md#投機-verifymtp--dflash2)）。
 - drafter は 1 round で anchor 1 row + draft `block_size - 1` row を陽に処理する
   block-parallel 構成である。提案 block 内は非 causal。
 - target 層数・tap 位置などは drafter の config が宣言し、target の層数と shape に
@@ -107,7 +109,7 @@ B>0 は異なる行配置による数値差と僅差での greedy 出力の不�
 
 `create_dflash2_executor()` は加えて次を要求する。
 
-- `num_target_layer_ids == kDFlash2TargetTaps`（5）
+- `1 <= num_target_layer_ids <= kDFlash2MaxTargetTaps`（上限 8）
 - `conv_kernel_size == kDFlash2ConvKernelSize`（2）
 
 ### weight
@@ -123,7 +125,9 @@ B>0 は異なる行配置による数値差と僅差での greedy 出力の不�
   mul24、FP8 は 128×128 block scale の E4M3 を要求する。
 - HF 形式の EXL3 では `.trellis`、`.suh`、`.svh`、`.mul1` を、FP8 では
   `.weight` と `.weight_scale_inv` を既存の HF adapter で読む。Shelf bundle の
-  `architecture` は `dflash2_draft` である。
+  `architecture` は `dflash2_draft` または `DFlash2DraftModel` である。
+  BF16 drafter から block128 FP8 の Shelf bundle を作るには
+  `tools/quantize/dflash2_quantize.py --format fp8` を使う。
 - 量子化 linear は共通の `shelf::drafter::quantized_linear` で実行し、出力を BF16 に
   戻す。EXL3-INT8 は group-scale fused GEMM、FP8 は activation を量子化して既存の
   block128 GEMM を使う。作業領域は executor が確保して再利用する。
@@ -1199,7 +1203,7 @@ target tap は層の完了出力を stream 方向に平均した `[rows, hidden=
 
 - `--dump-logits` との併用は非対応。
 - `--serve-stdio` と `--kv-cache-dtype fp8|octave:FORMAT` は serve mode と併用できる。
-- target 層数 > 最大 tap、`num_target_layer_ids == 5`、`conv_kernel_size == 2` を要求する。
+- target 層数 > 最大 tap、`conv_kernel_size == 2` を要求する。
 - attention の可視長は `sliding_window` である。radix 用 ring の追加容量は [prefix cache の DFlash2 経路](prefix_cache.md#dflash2-経路) に従う。
 - attention GQA kernel は `q_heads == 4 * kv_heads`、`head_dim == 128` を要求し、それ以外は
   ring 参照実装へフォールバックする（不成立自体はエラーではない）。

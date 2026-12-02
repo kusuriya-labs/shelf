@@ -305,7 +305,7 @@ Status dflash2_propose_batch(
 
 struct DFlash2TargetTapAppendRequest {
     DFlash2ContextState* context = nullptr;
-    std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> taps{};
+    std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> taps{};
     uint32_t position = 0u;
 };
 

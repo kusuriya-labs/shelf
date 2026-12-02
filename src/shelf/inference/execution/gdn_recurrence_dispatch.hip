@@ -333,8 +333,24 @@ Result<OptimizedLaunchResult> try_launch_gdn_recurrence(
         ::shelf::kernel::GdnRecurrenceArgs args = launch.kernel;
         args.execution_class_filter = execution_class_filter;
         switch (variant) {
-            case PhysicalGdnRecurrenceVariant::WmmaVerify:
+            case PhysicalGdnRecurrenceVariant::WmmaVerify: {
+                static const bool verify_fp32 = [] {
+                    const char* e = std::getenv("SHELF_GDN_VERIFY_FP32");
+                    return e == nullptr || e[0] == '\0' || e[0] != '0';
+                }();
+                const uint32_t eff_max_rows =
+                    args.max_request_rows != 0u ? args.max_request_rows : args.actual_rows;
+                const bool state_aligned =
+                    (reinterpret_cast<uintptr_t>(args.recurrent_state) & 15u) == 0u &&
+                    (args.recurrent_slot_stride & 3u) == 0u &&
+                    (args.recurrent_layer_stride & 3u) == 0u;
+                if (verify_fp32 && args.row_parent == nullptr && eff_max_rows <= 32u &&
+                    state_aligned && args.head_k == 128u && (args.head_v % 32u) == 0u) {
+                    return ::shelf::kernel::launch_gdn_recurrence_f32_decode_vec_verify(
+                        args, stream);
+                }
                 return ::shelf::kernel::launch_gdn_recurrence_f32_wmma_verify(args, stream);
+            }
             case PhysicalGdnRecurrenceVariant::Wmma:
                 return ::shelf::kernel::launch_gdn_recurrence_f32_wmma(
                     args, stream, ctx.exl3_dense, ctx.exl3_dense_bytes);

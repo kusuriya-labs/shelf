@@ -73,6 +73,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_MTP_FUSED_VERIFY` | `1` | compute / server / runtime | `0` で qwen4exp の MTP verify を K+1 行の融合 forward から 1 request 1 行の直列 verify に戻す |
 | `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
+| `SHELF_MOE_SERIAL_VERIFY` | `0` | compute | `1` で `qwen35moe` 投機デコード（MTP / DFlash2）の greedy verify を 1 行直列 `DECODE` に戻す |
 | `SHELF_PLAMO_HIP_GRAPH` | `1` | runtime | `0` で PLaMo 3 の c=1 decode HIP graph を無効にする |
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一要求・単一トークン decode を標準経路に戻す。BF16 KV キャッシュのみ対応 |
 | `SHELF_PLAMO3_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると PLaMo 3 persistent decode が適用されなかった理由を stderr へ出力する |
@@ -81,6 +82,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS` | `64` | runtime | chunked GDN prefill を適用する `max_request_rows` の下限 |
 | `SHELF_GDN_V32` | `1` | runtime | `0` で GDN lossy v32 経路を無効にする |
 | `SHELF_GDN_DECODE_VEC` | `1` | runtime | `0` で GDN decode ベクトル経路を無効にする |
+| `SHELF_GDN_VERIFY_FP32` | `1` | runtime | `1`（既定）で非ツリー verify（32行以下）と exact compact commit に `decode_vec` 互換の純粋 FP32 経路を使う（`0` で WMMA 経路へ戻す） |
 | `SHELF_GDN_VERIFY_CHUNKED` | `1` | compute / server / runtime | `0` で DFlash2 verify の chunked GDN を無効にし、serial verify に戻す |
 | `SHELF_GDN_VERIFY_CHUNKED_EXACT` | `0` | runtime | `1` で chunked GDN verify に exact 経路を使う |
 | `SHELF_GDN_TREE_CHUNKED` | `1` | runtime | `0` で DFlash2 tree verify の chunked GDN を無効にする |

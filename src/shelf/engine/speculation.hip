@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -44,6 +45,11 @@ void add_d(SpeculationResult& result, const char* key, double value, int precisi
 double elapsed_ms(std::chrono::steady_clock::time_point begin,
                   std::chrono::steady_clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - begin).count();
+}
+
+bool env_flag_enabled(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
 void append_ngram_metrics(SpeculationResult& result,
@@ -80,6 +86,8 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     shelf::state::PagedSequenceState sequence = sequence_result.release();
 
     shelf::runtime::mtp::MtpDrafterConfig drafter_config;
+    drafter_config.serial_verify = impl.model().moe_model() && sampling.temperature == 0.0f &&
+                                   env_flag_enabled("SHELF_MOE_SERIAL_VERIFY");
     drafter_config.num_drafts = mtp_drafts;
     drafter_config.window_tokens = static_cast<uint32_t>(impl.config_.mtp_window);
     drafter_config.sink_tokens = static_cast<uint32_t>(impl.config_.mtp_sink);
@@ -172,9 +180,11 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     };
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
+    const uint32_t mtp_boundary = impl.model().moe_model() && session.prefix_cache_active()
+        ? runtime::dflash2_prefill_tail_position(prompt_ids.size(), impl.config_.page_tokens) : 0u;
     auto prefill_result = shelf::runtime::mtp::mtp_spec_prefill(
         *drafter, executor, sequence, prompt_ids.data(),
-        static_cast<uint32_t>(prompt_ids.size()), sampling);
+        static_cast<uint32_t>(prompt_ids.size()), sampling, nullptr, nullptr, 0u, mtp_boundary);
     if (!prefill_result.ok()) {
         cleanup();
         return prefill_result.status();
@@ -459,6 +469,9 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     decoder_config.tree_budget = static_cast<uint32_t>(dflash2_tree_budget);
     decoder_config.eos_tokens = text_config.stop_tokens;
     decoder_config.host_token_ids = impl.config_.dflash2_host_token_ids;
+    decoder_config.serial_verify = model.moe_model() != nullptr && !dflash2_tree &&
+                                   sampling.temperature == 0.0f &&
+                                   env_flag_enabled("SHELF_MOE_SERIAL_VERIFY");
     auto decoder_result = runtime::create_dflash2_spec_decoder(
         executor, draft, context, sequence, gdn_pool, arena, decoder_config, stream,
         rank_bindings.empty() ? nullptr : &rank_bindings, tp_coord);
@@ -478,8 +491,10 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
     const uint32_t prompt_count = static_cast<uint32_t>(prompt_ids.size());
+    // qwen35moe は prefix cache 非使用時に末尾ページを残さず全量 prefill する。
     const uint32_t tail_position =
-        impl.config_.prefix_cache || !impl.config_.ngram.enabled
+        (model.moe_model() && !session.prefix_cache_active()) ? 0u
+        : (impl.config_.prefix_cache || !impl.config_.ngram.enabled)
             ? runtime::dflash2_prefill_tail_position(prompt_count, impl.config_.page_tokens) : 0u;
     auto prefill_result = runtime::dflash2_spec_prefill(
         decoder, prompt_ids.data(), prompt_count, 0u, 0u, {}, tail_position);

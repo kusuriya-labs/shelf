@@ -63,6 +63,7 @@ struct ComputeConfig {
     uint32_t dflash2_prefill_rows = 0;
     bool dflash2_host_token_ids = false;
     bool mtp = false;
+    std::string mtp_dir;
     bool mtp_serve = false;
     uint32_t mtp_drafts = 7;
     uint32_t mtp_window = 4096;

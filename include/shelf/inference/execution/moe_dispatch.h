@@ -151,6 +151,10 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_linear(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Result<OptimizedLaunchResult> try_launch_moe_grouped_bf16(
+    const ::shelf::runtime::Program&, const ::shelf::runtime::DispatchBinding&,
+    HostExecutionContext&, hipStream_t);
+
 Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(
     const ::shelf::runtime::Program& program,
     const ::shelf::runtime::DispatchBinding& b,

@@ -158,7 +158,8 @@ Status validate_quantized_contract(
     if (!model_st.ok()) return model_st;
 
     const auto& manifest = reader.manifest();
-    if (manifest.architecture != kDFlash2QuantizedArchitecture) {
+    if (manifest.architecture != kDFlash2QuantizedArchitecture &&
+        manifest.architecture != "DFlash2DraftModel") {
         return Status::invalid_argument(
             ("DFlash2 quantized manifest architecture is '" + manifest.architecture +
              "', expected 'dflash2_draft'").c_str(),

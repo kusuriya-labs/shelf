@@ -88,15 +88,17 @@ constexpr LinearShapeRule kLinearShapeRules[] = {
     // The routed experts themselves are grouped mxfp4 launches, which take their geometry
     // from the expert plane rather than from this table.
     { 256, 2048, kFamilyBf16 },
-    { 512, 2048, kFamilyBf16 },
-    { 2048, 512, kFamilyBf16 },
+    { 2048, 16384, kFamilyBf16 | kFamilyFp8Finegrained },
+    { 1024, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
+    { 512, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
+    { 2048, 512, kFamilyBf16 | kFamilyFp8Finegrained },
     { 1, 2048, kFamilyBf16 },
     // The hybrid backbone of the grouped-expert checkpoint at hidden 2048: GDN in/out
     // projections, attention q and o, and the lm_head row over the full vocabulary.
     { 8192, 2048, kFamilyBf16 },
-    { 4096, 2048, kFamilyBf16 },
+    { 4096, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
     { 32, 2048, kFamilyBf16 },
-    { 2048, 4096, kFamilyBf16 },
+    { 2048, 4096, kFamilyBf16 | kFamilyFp8Finegrained },
     { 248320, 2048, kFamilyBf16 },
     // Qwen3.6-35B-A3B MoE at tp_size 2. The expert plane splits along the expert axis, so the
     // grouped widths are unchanged; what halves is the backbone: in_proj_z / out_proj / o_proj
@@ -129,8 +131,8 @@ constexpr LinearShapeRule kLinearShapeRules[] = {
     { 2560, 7680, kFamilyBf16 },
     { 2560, 12800, kFamilyBf16 },
     { 512, 2560, kFamilyBf16 },
-    { 6144, 2048, kFamilyBf16 },
-    { 2048, 6144, kFamilyBf16 },
+    { 6144, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
+    { 2048, 6144, kFamilyBf16 | kFamilyFp8Finegrained },
     { 120818, 2048, kFamilyBf16 },
     { 14336, 4096, kFamilyBf16 },
     { 4096, 14336, kFamilyBf16 },

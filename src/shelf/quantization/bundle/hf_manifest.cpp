@@ -700,11 +700,16 @@ Result<HfQuantMethod> detect_hf_quant_method(const std::string& model_dir) {
 Result<HfQuantizedSource> synthesize_hf_quantized_source(
     const std::string& model_dir,
     const std::vector<std::string>& logical_names,
-    bool with_crc)
+    bool with_crc, bool allow_unquantized)
 {
     auto method_result = detect_hf_quant_method(model_dir);
-    if (!method_result.ok()) return method_result.status();
-    const HfQuantMethod method = method_result.value();
+    HfQuantMethod method = HfQuantMethod::None;
+    if (method_result.ok()) method = method_result.value();
+    else {
+        if (!allow_unquantized) return method_result.status();
+        auto declared = has_hf_quantization_config(model_dir);
+        if (!declared.ok() || declared.value()) return method_result.status();
+    }
 
     auto shard_set_result = open_shard_set(model_dir);
     if (!shard_set_result.ok()) return shard_set_result.status();

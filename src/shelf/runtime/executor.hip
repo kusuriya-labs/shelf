@@ -1081,7 +1081,11 @@ Result<PendingBatch> submit_co_batch(
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         options.gdn_spec_history.recurrent_history == nullptr && !compact_history;
     const char* verify_graph_env = std::getenv("SHELF_GRAPH_VERIFY");
-    const bool dflash_target = executor.model.config->declared_model_type == "qwen3_5" &&
+    const std::string& declared_type = executor.model.config->declared_model_type;
+    const bool dflash_target =
+        (declared_type == "qwen3_5" || declared_type == "qwen3_5_text" ||
+         declared_type == "qwen3_5_qsa" || declared_type == "qwen3_5_moe" ||
+         declared_type == "qwen3_5_moe_text") &&
         executor.config.target_hidden_tap_count != 0u;
     const bool use_verify_slot_cache = dflash_target || options.use_verify_graph;
     const bool verify_graph_enabled = verify_graph_env == nullptr

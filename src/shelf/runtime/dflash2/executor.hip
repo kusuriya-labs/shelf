@@ -307,7 +307,8 @@ Result<DFlash2Executor> create_dflash2_executor(
     if (weights.layers.size() != config.num_hidden_layers) {
         return Status::invalid_argument("dflash2 layer count mismatch", __FILE__, __LINE__);
     }
-    if (config.num_target_layer_ids != shelf::kernel::kDFlash2TargetTaps) {
+    if (!config.num_target_layer_ids ||
+        config.num_target_layer_ids > shelf::kernel::kDFlash2MaxTargetTaps) {
         return Status::invalid_argument("dflash2 target tap count mismatch", __FILE__, __LINE__);
     }
     if (config.conv_kernel_size != shelf::kernel::kDFlash2ConvKernelSize) {
@@ -630,7 +631,7 @@ Status dflash2_project_target_features(
     if (target_taps == nullptr) {
         return Status::invalid_argument("dflash2 target taps are null", __FILE__, __LINE__);
     }
-    if (tap_count != shelf::kernel::kDFlash2TargetTaps) {
+    if (!executor.config || tap_count != executor.config->num_target_layer_ids) {
         return Status::invalid_argument("dflash2 target tap count mismatch", __FILE__, __LINE__);
     }
     if (rows > executor.target_feature.dim(0)) {
@@ -649,7 +650,7 @@ Status dflash2_project_target_features(
     const uint32_t concat_stride = static_cast<uint32_t>(executor.target_concat.dim(1));
 
     hipError_t err = shelf::kernel::launch_dflash2_feature_concat(
-        target_taps[0], target_taps[1], target_taps[2], target_taps[3], target_taps[4],
+        target_taps, tap_count,
         hidden, rows, executor.target_concat.data<bf16_t>(), concat_stride, stream);
     if (err != hipSuccess) {
         return Status::hip_error("dflash2 feature concat launch", hipGetErrorString(err),
@@ -2362,8 +2363,8 @@ Status dflash2_append_target_taps_batch(
             request.context->kv_features != kv_features) {
             return Status::invalid_argument("dflash2 batch tap context mismatch", __FILE__, __LINE__);
         }
-        for (const bf16_t* tap : request.taps) {
-            if (tap == nullptr) return Status::invalid_argument("dflash2 batch tap is null", __FILE__, __LINE__);
+        for (uint32_t t = 0; t < config.num_target_layer_ids; ++t) {
+            if (!request.taps[t]) return Status::invalid_argument("dflash2 batch tap is null", __FILE__, __LINE__);
         }
         for (uint32_t j = 0; j < i; ++j) {
             if (requests[j].context == request.context) {
@@ -2373,13 +2374,13 @@ Status dflash2_append_target_taps_batch(
     }
     if (request_count == 1u) {
         return dflash2_append_target_taps(executor, *requests[0].context,
-                                         requests[0].taps.data(), shelf::kernel::kDFlash2TargetTaps,
+                                         requests[0].taps.data(), config.num_target_layer_ids,
                                          1u, requests[0].position, stream);
     }
     for (uint32_t i = 0; i < request_count; ++i) {
         const auto& taps = requests[i].taps;
         const hipError_t err = shelf::kernel::launch_dflash2_feature_concat(
-            taps[0], taps[1], taps[2], taps[3], taps[4], hidden, 1u,
+            taps.data(), config.num_target_layer_ids, hidden, 1u,
             executor.target_concat.data<bf16_t>() + static_cast<std::size_t>(i) * concat_stride,
             concat_stride, stream);
         if (err != hipSuccess) return Status::hip_error("dflash2 batch feature concat", hipGetErrorString(err), __FILE__, __LINE__);
@@ -2455,7 +2456,7 @@ Status dflash2_append_target_taps(
     if (target_taps == nullptr) {
         return Status::invalid_argument("dflash2 target taps are null", __FILE__, __LINE__);
     }
-    if (tap_count != shelf::kernel::kDFlash2TargetTaps) {
+    if (!executor.config || tap_count != executor.config->num_target_layer_ids) {
         return Status::invalid_argument("dflash2 target tap count mismatch", __FILE__, __LINE__);
     }
     if (rows == 0u) {
@@ -2469,7 +2470,7 @@ Status dflash2_append_target_taps(
         return Status::invalid_state("dflash2 executor has no config", __FILE__, __LINE__);
     }
     const uint32_t hidden = static_cast<uint32_t>(executor.config->hidden_size);
-    std::array<const bf16_t*, shelf::kernel::kDFlash2TargetTaps> ptrs{};
+    std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> ptrs{};
     uint32_t offset = 0u;
     while (offset < rows) {
         const uint32_t limit = prefill ? static_cast<uint32_t>(executor.target_feature.dim(0))

@@ -910,6 +910,22 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                 resolve_linear_quant_contract(w.encoding, w.compute_spec);
             if (!resolved.ok()) return resolved.status();
             const ResolvedLinearQuantContract& contract = resolved.value();
+            if (w.encoding == 0u && w.experts > 1u) {
+                if (!c.open_moe_scratch()) return fail("BF16 grouped linear needs routing scratch");
+                if (c.graph->value_dtype(node.outputs[0]) != ValueDType::BF16)
+                    return fail("BF16 grouped linear requires BF16 output");
+                DispatchBinding b = base_binding(KernelId::LINEAR_BF16_GROUPED);
+                b.weight_index = n.weight_index;
+                b.input_slots[0] = node.inputs[0].id;
+                b.input_count = 1;
+                c.use_moe_scratch(b);
+                auto po = c.produce(node.outputs[0]);
+                if (!po.ok()) return po;
+                b.output_slots[0] = node.outputs[0].id;
+                b.output_count = 1;
+                c.push(b);
+                return Status::make_ok();
+            }
             if (w.encoding == 4u) {
                 // mul24 experts run through the same grouped kernel (decode switched by the weight's compute spec),
                 // as an FP16 GEMM; neither format quantizes its activation here.

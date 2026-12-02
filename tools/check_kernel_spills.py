@@ -18,6 +18,8 @@ from pathlib import Path
 
 KERNELS = {
     "src/shelf/kernels/fused/hunyuan_dense/decode.hip": "hymt_",
+    "src/shelf/kernels/dflash2/feature_concat.hip": "feature_concat_kernel",
+    "src/shelf/inference/execution/moe_dispatch.hip": "bf16_expert_gemv",
     "src/shelf/models/hy4_flash/persistent.hip": "hy4_persistent_",
     "src/shelf/kernels/fused/moe/router.hip": "moe_decode_plan_kernel",
     "src/shelf/kernels/fused/plamo3/megakernel.hip": "plamo3_persistent_decode",
@@ -37,10 +39,13 @@ KERNELS = {
     "src/shelf/inference/execution/launch_final_rotate.hip": "final_gather_norm_rotate",
     "src/shelf/inference/state/cold_page_codec.hip": "cold_page_transfer_kernel",
     "src/shelf/kernels/optimized/gdn/recurrence_prefill.hip": "shelf_gdn_prefill_",
+    "src/shelf/kernels/optimized/gdn/recurrence_decode.hip": "shelf_gdn_recurrence_decode_vec_",
 }
 
 LIMITS = {
     "hymt_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "feature_concat_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "bf16_expert_gemv": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "hy4_persistent_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "moe_decode_plan_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "plamo3_persistent_decode": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
@@ -60,6 +65,7 @@ LIMITS = {
     "final_gather_norm_rotate": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "cold_page_transfer_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "shelf_gdn_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "shelf_gdn_recurrence_decode_vec_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {

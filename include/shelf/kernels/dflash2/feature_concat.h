@@ -6,14 +6,11 @@
 
 namespace shelf::kernel {
 
-constexpr uint32_t kDFlash2TargetTaps = 5u;
+constexpr uint32_t kDFlash2MaxTargetTaps = 8u;
 
 hipError_t launch_dflash2_feature_concat(
-    const bf16_t* tap0,
-    const bf16_t* tap1,
-    const bf16_t* tap2,
-    const bf16_t* tap3,
-    const bf16_t* tap4,
+    const bf16_t* const* taps,
+    uint32_t tap_count,
     uint32_t tap_features,
     uint32_t rows,
     bf16_t* output,

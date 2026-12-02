@@ -980,7 +980,7 @@ Result<StepResult> ContinuousBatcher::step() {
                 dflash2::DFlash2TargetTapAppendRequest tap_request;
                 tap_request.context = decoder.context;
                 tap_request.position = scheduled.prefix_tokens;
-                for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
+                for (uint32_t t = 0; t < executor_.config.target_hidden_tap_count; ++t) {
                     tap_request.taps[t] =
                         executor_.dflash_target_hidden[t].data<bf16_t>() +
                         static_cast<std::size_t>(scheduled.token_begin) * decoder.hidden_size;
@@ -2320,7 +2320,10 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
                 hipGetErrorString(err), __FILE__, __LINE__);
             replay = rank.tree->replay.data();
         }
+        const char* fp32_env = std::getenv("SHELF_GDN_VERIFY_FP32");
+        const bool verify_fp32 = fp32_env == nullptr || fp32_env[0] == '\0' || fp32_env[0] != '0';
         const bool exact_replay = replay != nullptr || !kernel::gdn_recurrence_lossy_enabled() ||
+            (verify_fp32 && k + 1u <= 32u) ||
             (env_flag_set("SHELF_GDN_VERIFY_CHUNKED_EXACT") &&
              (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr || env_flag_set("SHELF_GDN_VERIFY_CHUNKED")));
         st = commit_gdn_compact_log(*rank.pool, req.sequence.slot, rank.compact,

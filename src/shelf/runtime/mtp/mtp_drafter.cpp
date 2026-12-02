@@ -722,6 +722,7 @@ ExecuteBatchOptions verify_options_for(const MtpGdnRankState& state, uint32_t ro
     options.ple_conv_history.store = state.ple_conv_history;
     options.ple_conv_history.rows = state.ple_conv_history_rows;
     options.ple_conv_history.state_stride = state.ple_conv_state_stride;
+    options.use_verify_graph = true;
     return options;
 }
 
@@ -999,8 +1000,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
     drafter->target_pool = &target_gdn_pool;
     drafter->target_stream = stream;
     drafter->serial_verify =
-        (target->qsa_state_pool != nullptr || target->ple_conv_state_pool != nullptr) &&
-        !mtp_fused_verify_enabled();
+        options.serial_verify || ((target->qsa_state_pool != nullptr || target->ple_conv_state_pool != nullptr) &&
+        !mtp_fused_verify_enabled());
     const hipError_t device_err = hipGetDevice(&drafter->target_device);
     if (device_err != hipSuccess) {
         return Status::hip_error("hipGetDevice", hipGetErrorString(device_err), __FILE__,
@@ -1700,7 +1701,7 @@ Result<MtpIterationOutput> accept_verified(
             compact.a_layer_stride = log_ranks[ri].compact_a_layer_stride;
             Status st = commit_gdn_compact_log(
                 *state.pool, sequence.slot, compact, state.commit_request, committed,
-                state.gdn_key_heads, state.stream);
+                state.gdn_key_heads, state.stream, nullptr, 0u, true);
             if (!st.ok()) return st;
         }
         const auto compact_done = std::chrono::steady_clock::now();
@@ -2867,6 +2868,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             options[r].ple_conv_history.store = context.ranks[r].ple_conv_history;
             options[r].ple_conv_history.rows = context.ranks[r].ple_conv_history_rows;
             options[r].ple_conv_history.state_stride = context.ranks[r].ple_conv_state_stride;
+            options[r].use_verify_graph = true;
         }
         MtpDrafter& leader = *slots[chunk.front()].drafter;
         auto executed = leader.tp_hook != nullptr

@@ -51,7 +51,7 @@ public:
         gpu::GpuArena& arena,
         hipStream_t stream,
         bool verify_payload_crc = false,
-        bool load_mtp = false);
+        bool load_mtp = false, const std::string& mtp_dir = {});
 
     static LoadedModel borrow(const shelf::qwen35::Qwen35Model& model);
     static LoadedModel borrow(const shelf::qwen35moe::Qwen35MoeModel& model);

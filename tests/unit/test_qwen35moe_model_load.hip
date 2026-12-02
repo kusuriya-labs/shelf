@@ -188,6 +188,24 @@ int main() {
     shelf::gpu::GpuArena gpu_arena = arena.release();
     const std::uint64_t empty_used = gpu_arena.used();
 
+    {
+        Fixture external;
+        check(write_fixture(external, root / "draft", false, true, kTestInter, kTestInter, true),
+              "external MTP fixture");
+        moe::Qwen35MoeLoadOptions opts;
+        opts.load_mtp_layers = true;
+        opts.mtp_dir = (root / "draft").string();
+        auto mixed = moe::load_qwen35moe_weights(f.dir.string(), gpu_arena, stream, opts);
+        check(mixed.ok() && mixed.value().mtp.has_value(), "load external BF16 MTP");
+        if (mixed.ok() && mixed.value().mtp) {
+            const auto& ffn = mixed.value().mtp->layer.ffn;
+            const auto& ref = external.fused.at(moe::moe_mtp_mlp_prefix() + "experts.gate_up_proj");
+            std::vector<uint16_t> data(ref.size());
+            check(hipMemcpy(data.data(), ffn.expert_w13.bf16.data(), ref.size() * 2u,
+                            hipMemcpyDeviceToHost) == hipSuccess && data == ref, "BF16 routed expert bytes");
+        }
+    }
+
     auto loaded = moe::load_qwen35moe_weights((root / "moe").string(), gpu_arena, stream);
     check(loaded.ok(), "load_qwen35moe_weights");
     if (loaded.ok()) {

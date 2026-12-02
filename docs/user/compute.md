@@ -90,6 +90,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--dflash2-max-sessions N` | requests that may speculate at once (serve; default min(--max-concurrent-requests, 8)); the rest decode without speculation |
 | `--dflash2-stats 0\|1` | print speculative decode statistics (default 1) |
 | `--mtp` | enable the checkpoint's MTP block as the drafter |
+| `--mtp-dir PATH` | load the qwen35moe MTP tensors from this checkpoint |
 | `--mtp-window N` | draft attention window in tokens (0 = full context) |
 | `--mtp-sink N` | attention-sink tokens kept before the window |
 | `--mtp-drafts N` | speculative draft tokens per round (default 7, max 31) |
@@ -259,8 +260,12 @@ dense checkpoint を TP=2 で動かす場合:
   使う family では near-tie により target-only と一致しないことがある。実測値は
   [../perf/current.md](../perf/current.md)、
   経緯は [../research/20261121/mtp_multi_request_verify.md](../research/20261121/mtp_multi_request_verify.md)。
-- Qwen3.5 MoE checkpoint の MTP block は routed expert の online MXFP4 再量子化を
-  無効化したため load できない。`--mtp` を指定すると起動時に `unsupported` になる。
+- qwen35moe の単一 GPU 実行では、EXL3 本体に MTP がない場合に
+  `--mtp --mtp-dir <同じモデルのBF16原本>` でドラフターの重みを指定できる。
+- qwen35moe の greedy MTP / DFlash2 は `K+1` 行を 1 回の verify forward で確認し、
+  GDN は 1 行 decode と同じ FP32 計算を使うため、生成列は非投機 greedy と一致する。
+  `SHELF_MOE_SERIAL_VERIFY=1` で 1 行ずつの直列 verify に戻せる
+  （[env_vars.md](env_vars.md)）。
 
 詳細な round 契約は [../developer/mtp.md](../developer/mtp.md) を参照。
 

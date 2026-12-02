@@ -95,9 +95,12 @@ static void run_geometry(
     shelf::gpu::Tensor dev_weight;
     shelf::gpu::Tensor dev_input;
     shelf::gpu::Tensor dev_out;
-    check(alloc_bf16(arena, {out_features, k}, dev_weight), "weight alloc");
-    check(alloc_bf16(arena, {rows, k}, dev_input), "input alloc");
-    check(alloc_bf16(arena, {rows, out_features}, dev_out), "out alloc");
+    if (!alloc_bf16(arena, {out_features, k}, dev_weight) ||
+        !alloc_bf16(arena, {rows, k}, dev_input) ||
+        !alloc_bf16(arena, {rows, out_features}, dev_out)) {
+        check(false, "geometry allocations");
+        return;
+    }
     check(hipMemcpy(dev_weight.data<bf16_t>(), host_weight.data(),
                     host_weight.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess,
           "weight upload");
@@ -157,7 +160,7 @@ static void run_geometry(
 }
 
 int main() {
-    auto arena_result = shelf::gpu::GpuArena::create(0, 2ull * 1024ull * 1024ull * 1024ull);
+    auto arena_result = shelf::gpu::GpuArena::create(0, 2560ull << 20);
     if (!arena_result.ok()) {
         std::printf("SKIP: arena (%s)\n", arena_result.status().message().c_str());
         return 77;
@@ -185,6 +188,8 @@ int main() {
     run_geometry(arena, stream, 1024u, 5120u, 12u, 555u, false);
     run_geometry(arena, stream, 5120u, 25600u, 12u, 666u, false);
     run_geometry(arena, stream, 5120u, 25600u, 16u, 777u, false);
+    run_geometry(arena, stream, 2048u, 16384u, 8u, true, 778u);
+    run_geometry(arena, stream, 1024u, 2048u, 7u, true, 779u);
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     const shelf::Status shutdown = arena.shutdown();

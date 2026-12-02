@@ -11,26 +11,21 @@ constexpr uint32_t kConcatThreads = 256u;
 
 namespace {
 
+struct TapPointers {
+    const bf16* values[kDFlash2MaxTargetTaps];
+};
+
 __global__ void feature_concat_kernel(
-    const bf16* tap0,
-    const bf16* tap1,
-    const bf16* tap2,
-    const bf16* tap3,
-    const bf16* tap4,
+    TapPointers taps,
     uint32_t tap_features,
     uint32_t rows,
     bf16* output,
     uint32_t output_row_stride) {
-    const uint32_t pair = blockIdx.y;
-    const uint32_t row = pair / kDFlash2TargetTaps;
-    const uint32_t tap = pair % kDFlash2TargetTaps;
+    const uint32_t row = blockIdx.y;
+    const uint32_t tap = blockIdx.z;
     if (row >= rows) return;
 
-    const bf16* src = (tap == 0u) ? tap0
-                     : (tap == 1u) ? tap1
-                     : (tap == 2u) ? tap2
-                     : (tap == 3u) ? tap3
-                                   : tap4;
+    const bf16* src = taps.values[tap];
     const bf16* src_row = src + static_cast<std::size_t>(row) * tap_features;
     bf16* dst_row = output + static_cast<std::size_t>(row) * output_row_stride +
                     static_cast<std::size_t>(tap) * tap_features;
@@ -51,35 +46,33 @@ __global__ void feature_concat_kernel(
 }  // namespace
 
 hipError_t launch_dflash2_feature_concat(
-    const bf16_t* tap0,
-    const bf16_t* tap1,
-    const bf16_t* tap2,
-    const bf16_t* tap3,
-    const bf16_t* tap4,
+    const bf16_t* const* taps,
+    uint32_t tap_count,
     uint32_t tap_features,
     uint32_t rows,
     bf16_t* output,
     uint32_t output_row_stride,
     hipStream_t stream) {
-    if (tap0 == nullptr || tap1 == nullptr || tap2 == nullptr || tap3 == nullptr ||
-        tap4 == nullptr || output == nullptr) {
+    if (taps == nullptr || tap_count == 0 || tap_count > kDFlash2MaxTargetTaps ||
+        output == nullptr) {
         return hipErrorInvalidValue;
     }
     if (tap_features == 0u || rows == 0u) {
         return hipSuccess;
     }
-    if (output_row_stride < kDFlash2TargetTaps * tap_features) {
+    if (output_row_stride / tap_count < tap_features) {
         return hipErrorInvalidValue;
     }
     const uint32_t blocks_x =
         (tap_features + kConcatThreads * kVec - 1u) / (kConcatThreads * kVec);
-    dim3 grid(blocks_x, rows * kDFlash2TargetTaps);
+    TapPointers ptrs{};
+    for (uint32_t t = 0; t < tap_count; ++t) {
+        if (!taps[t]) return hipErrorInvalidValue;
+        ptrs.values[t] = reinterpret_cast<const bf16*>(taps[t]);
+    }
+    dim3 grid(blocks_x, rows, tap_count);
     feature_concat_kernel<<<grid, kConcatThreads, 0, stream>>>(
-        reinterpret_cast<const bf16*>(tap0),
-        reinterpret_cast<const bf16*>(tap1),
-        reinterpret_cast<const bf16*>(tap2),
-        reinterpret_cast<const bf16*>(tap3),
-        reinterpret_cast<const bf16*>(tap4),
+        ptrs,
         tap_features,
         rows,
         reinterpret_cast<bf16*>(output),

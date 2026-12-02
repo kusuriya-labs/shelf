@@ -50,6 +50,7 @@ enum class KernelId : uint32_t {
     LINEAR_FP8_PTPC,
     LINEAR_EXL3_INT8,
     LINEAR_INT8_W32,
+    LINEAR_BF16_GROUPED,
     COUNT,
 };
 
@@ -61,6 +62,7 @@ inline const char* kernel_to_name(KernelId id) noexcept {
     switch (id) {
         case KernelId::EMBEDDING_LOOKUP: return "EMBEDDING_LOOKUP";
         case KernelId::LINEAR_BF16: return "LINEAR_BF16";
+        case KernelId::LINEAR_BF16_GROUPED: return "LINEAR_BF16_GROUPED";
         case KernelId::RMS_NORM: return "RMS_NORM";
         case KernelId::RESIDUAL_ADD: return "RESIDUAL_ADD";
         case KernelId::SPLIT: return "SPLIT";
@@ -110,4 +112,3 @@ inline const char* kernel_to_name(KernelId id) noexcept {
 }
 
 }
-
