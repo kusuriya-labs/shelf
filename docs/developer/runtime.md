@@ -151,9 +151,11 @@ slot 1 個分（context ring と spec workspace）を `--max-concurrent-requests
 値で、`dflash2_footprint.h` が単一の計算式を持つ。KV pool は arena の残りを
 自動で使うため、drafter 分を先に引かないと serve 時の drafter load が
 arena 超過になる。TP=2 は rank ごとに同じ計算を行い、内訳を stderr に出す。
+target lm_head が shard されている TP では、`tp proposal` として `DFlash2TpProposal`
+の shard buffer と peer / leader buffer も同じ reserve に含める。
 
 ```text
-MEMORY_PLAN tp drafter: weights xx.xx GiB scratch xx.xx GiB session slot xx.xx GiB x N
+MEMORY_PLAN tp drafter: weights xx.xx GiB scratch xx.xx GiB spec batch xx.xx GiB session slot xx.xx GiB x N tp proposal xx.xx GiB
 DFLASH2_WEIGHT_ARENA_BYTES=<bytes>
 ```
 

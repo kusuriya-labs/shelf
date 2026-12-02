@@ -190,6 +190,20 @@ int main() {
     check(full_buffers_result.ok(), "full buffers");
     if (!full_buffers_result.ok()) return 1;
     ProposalShardBuffers full = full_buffers_result.release();
+    {
+        const std::size_t before = arena.used();
+        auto estimate_buffers = shelf::runtime::dflash2::create_proposal_shard_buffers(
+            arena, full_head, rows, vocab, top_k);
+        check(estimate_buffers.ok(), "estimate buffers");
+        if (estimate_buffers.ok()) {
+            const std::size_t actual = arena.used() - before;
+            const std::size_t estimate = shelf::runtime::dflash2::proposal_shard_bytes(
+                full_head, rows, vocab, top_k);
+            check(estimate >= actual, "proposal_shard_bytes covers the allocation");
+            check(actual - estimate <= 8u * 1024u,
+                  "proposal_shard_bytes is within one page of the allocation");
+        }
+    }
     check(shelf::runtime::dflash2::proposal_shard_compute(
               full_head, full, device_hidden.data<shelf::bf16_t>(), hidden, rows, 0u,
               stream).ok(),

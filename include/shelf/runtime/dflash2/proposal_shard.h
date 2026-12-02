@@ -42,6 +42,25 @@ Result<ProposalShardBuffers> create_proposal_shard_buffers(
     uint32_t local_vocab,
     uint32_t top_k);
 
+// Arena bytes one rank's shard buffers take, without allocating them. The TP
+// proposal reserves this before the KV pool claims the arena remainder.
+std::size_t proposal_shard_bytes(
+    const shelf::weights::MatrixWeight& head,
+    uint32_t max_rows,
+    uint32_t local_vocab,
+    uint32_t top_k) noexcept;
+
+// Arena bytes a peer rank's hidden staging buffer takes.
+std::size_t proposal_peer_bytes(
+    uint32_t max_rows,
+    uint32_t hidden_stride) noexcept;
+
+// Arena bytes the leader's merged candidate planes take.
+std::size_t proposal_leader_bytes(
+    uint32_t ranks,
+    uint32_t max_rows,
+    uint32_t top_k) noexcept;
+
 // Computes the shard logits and the local top-k. Ids are returned as global
 // vocabulary ids by adding `vocab_offset`.
 Status proposal_shard_compute(

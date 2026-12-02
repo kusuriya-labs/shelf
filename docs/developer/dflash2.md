@@ -1101,6 +1101,13 @@ INT8 linear workspace を計上しない。呼び出し側は target の `lm_hea
 を導く（TP では drafter が実際に借りる head、すなわち
 Qwen4Exp の `weights().lm_head` か rank 0 の `private_lm_head()`）。
 
+TP（`tp_size > 1`）で target lm_head が shard されているときは、`DFlash2TpProposal` の
+rank ごとの確保も reserve に含める。内訳は `proposal_shard_bytes()` の shard buffer
+（logits / top-k / top-k scratch / stats / EXL3 mul24 workspace）と、
+rank 0 は `proposal_leader_bytes()`、それ以外は `proposal_peer_bytes()` である。
+これは KV pool が arena 残量を取る前に必要で、計上しないと `session pool` の確保で
+arena 超過になる。
+
 ### env 一覧
 
 | env | 既定 | 意味 |

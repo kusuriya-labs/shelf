@@ -2,12 +2,12 @@
 
 #include <shelf/kernels/dflash2/proposal_stats.h>
 #include <shelf/kernels/dflash2/topk.h>
+#include <shelf/runtime/program/int8_activation_workspace.h>
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -120,6 +120,62 @@ Status proposal_shard_exl3(
 }
 
 }  // namespace
+
+namespace {
+
+constexpr std::size_t kProposalAlign = 128u;
+
+std::size_t align_proposal(std::size_t bytes) noexcept {
+    return ((bytes + kProposalAlign - 1u) / kProposalAlign) * kProposalAlign;
+}
+
+}  // namespace
+
+std::size_t proposal_shard_bytes(
+    const shelf::weights::MatrixWeight& head,
+    uint32_t max_rows,
+    uint32_t local_vocab,
+    uint32_t top_k) noexcept {
+    if (max_rows == 0u || local_vocab == 0u || top_k == 0u) return 0u;
+    const std::size_t rows = max_rows;
+    std::size_t bytes = align_proposal(rows * local_vocab * sizeof(float));
+    bytes += align_proposal(rows * top_k * sizeof(int32_t));
+    bytes += align_proposal(rows * top_k * sizeof(float));
+    bytes += align_proposal(
+        rows * shelf::kernel::kDflash2TopKScratchPerRow * sizeof(int32_t));
+    bytes += align_proposal(
+        rows * shelf::kernel::kDflash2TopKScratchPerRow * sizeof(float));
+    bytes += align_proposal(rows * 2u * sizeof(float));
+    if (head.encoding == shelf::weights::MatrixEncoding::Exl3 &&
+        head.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1) {
+        const auto layout = shelf::runtime::Int8ActivationWorkspaceLayout::make(
+            head.k_padded, max_rows);
+        bytes += align_proposal(static_cast<std::size_t>(layout.codes_bytes()));
+        bytes += align_proposal(static_cast<std::size_t>(layout.scales_bytes()));
+        bytes += align_proposal(rows * local_vocab * sizeof(float));
+    }
+    return bytes;
+}
+
+std::size_t proposal_peer_bytes(
+    uint32_t max_rows,
+    uint32_t hidden_stride) noexcept {
+    if (max_rows == 0u || hidden_stride == 0u) return 0u;
+    return align_proposal(static_cast<std::size_t>(max_rows) * hidden_stride *
+                          sizeof(bf16_t));
+}
+
+std::size_t proposal_leader_bytes(
+    uint32_t ranks,
+    uint32_t max_rows,
+    uint32_t top_k) noexcept {
+    if (ranks == 0u || max_rows == 0u || top_k == 0u) return 0u;
+    const std::size_t stride = static_cast<std::size_t>(max_rows) * top_k;
+    std::size_t bytes = align_proposal(ranks * stride * sizeof(int32_t));
+    bytes += align_proposal(ranks * stride * sizeof(float));
+    bytes += align_proposal(ranks * static_cast<std::size_t>(max_rows) * 2u * sizeof(float));
+    return bytes;
+}
 
 Result<ProposalShardBuffers> create_proposal_shard_buffers(
     gpu::GpuArena& arena,

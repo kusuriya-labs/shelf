@@ -8,6 +8,8 @@
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/dflash2_spec_config.h>
+#include <shelf/runtime/dflash2/proposal_shard.h>
+#include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/prefix_cache.h>
@@ -250,16 +252,46 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             config.drafter_sessions == 0u ? config.max_scheduled_requests
                                           : config.drafter_sessions,
             0u, exl3_mul24_head);
-        reserved += footprint.total();
-        plan.drafter_runtime = footprint.total() - footprint.draft_weights;
+        const auto* rank_head = rank->rank_model() != nullptr
+            ? rank->rank_model()->lm_head()
+            : nullptr;
+        std::size_t tp_proposal_bytes = 0u;
+        if (config.tp_size > 1u && rank_head != nullptr &&
+            rank_head->partition.has_value()) {
+            const std::size_t block_size =
+                config.drafter_config->block_size == 0u ? 1u
+                                                       : config.drafter_config->block_size;
+            const uint32_t batch_rows = dflash2_batch_max_rows(
+                block_size, spec_config.num_drafts,
+                config.drafter_sessions == 0u ? config.max_scheduled_requests
+                                              : config.drafter_sessions,
+                config.max_scheduled_requests, spec_config.tree_budget);
+            const uint32_t proposal_rows = std::max<uint32_t>(
+                static_cast<uint32_t>(block_size), batch_rows);
+            tp_proposal_bytes = dflash2::proposal_shard_bytes(
+                *rank_head, proposal_rows, static_cast<uint32_t>(rank_head->rows),
+                static_cast<uint32_t>(config.drafter_config->selector_top_k));
+            if (config.tp_rank != 0u) {
+                tp_proposal_bytes += dflash2::proposal_peer_bytes(
+                    proposal_rows, static_cast<uint32_t>(config.drafter_config->hidden_size));
+            } else {
+                tp_proposal_bytes += dflash2::proposal_leader_bytes(
+                    config.tp_size, proposal_rows,
+                    static_cast<uint32_t>(config.drafter_config->selector_top_k));
+            }
+        }
+        reserved += footprint.total() + tp_proposal_bytes;
+        plan.drafter_runtime = footprint.total() - footprint.draft_weights +
+            tp_proposal_bytes;
         std::fprintf(stderr,
                      "MEMORY_PLAN tp drafter: weights %s scratch %s spec batch %s "
-                     "session slot %s x %u\n",
+                     "session slot %s x %u tp proposal %s\n",
                      gpu::format_gib(footprint.draft_weights).c_str(),
                      gpu::format_gib(footprint.draft_scratch).c_str(),
                      gpu::format_gib(footprint.spec_batch).c_str(),
                      gpu::format_gib(footprint.session_slot).c_str(),
-                     static_cast<unsigned>(footprint.sessions));
+                     static_cast<unsigned>(footprint.sessions),
+                     gpu::format_gib(tp_proposal_bytes).c_str());
     }
     if (config.mtp_batch.enabled && config.mtp_batch.max_requests != 0u) {
         const std::size_t batch_bytes = config.mtp_reserve(
