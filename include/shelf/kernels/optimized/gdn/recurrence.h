@@ -80,8 +80,13 @@ launch_gdn_recurrence_f32(
 
 hipError_t
 launch_gdn_recurrence_f32_wmma(
-    const GdnRecurrenceArgs& args,
-    hipStream_t stream);
+    const GdnRecurrenceArgs& args, hipStream_t stream,
+    void* scratch = nullptr, size_t scratch_bytes = 0);
+
+hipError_t
+launch_gdn_recurrence_prefill_chunked(
+    const GdnRecurrenceArgs& args, hipStream_t stream,
+    void* scratch, size_t scratch_bytes, bool& launched);
 
 hipError_t
 launch_gdn_recurrence_f32_decode_vec(

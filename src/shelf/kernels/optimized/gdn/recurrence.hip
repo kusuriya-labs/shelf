@@ -910,7 +910,7 @@ bool gdn_recurrence_lossy_enabled() {
 extern "C" __global__ void shelf_gdn_recurrence_wmma_lossy_v32(GdnRecurrenceArgs a);
 
 hipError_t launch_gdn_recurrence_f32_wmma(
-    const GdnRecurrenceArgs& args, hipStream_t stream) {
+    const GdnRecurrenceArgs& args, hipStream_t stream, void* scratch, size_t scratch_bytes) {
     if (args.head_k != gdngfx12::kWk) return hipErrorInvalidValue;
     if (args.head_v == 0u || args.head_v % gdngfx12::kWv != 0u) return hipErrorInvalidValue;
     if (args.key_heads == 0u || args.num_v_heads == 0u) return hipErrorInvalidValue;
@@ -939,6 +939,11 @@ hipError_t launch_gdn_recurrence_f32_wmma(
     if (decode_vec && gdn_recurrence_lossy_enabled() && is_single_row_batch &&
         state_aligned && args.head_k == 128u && (args.head_v % 32u) == 0u) {
         return launch_gdn_recurrence_f32_decode_vec(a, stream);
+    }
+    if (gdn_recurrence_lossy_enabled()) {
+        bool launched = false;
+        const hipError_t pe = launch_gdn_recurrence_prefill_chunked(a, stream, scratch, scratch_bytes, launched);
+        if (pe != hipSuccess || launched) return pe;
     }
     static const bool v32 = [] {
         const char* v = std::getenv("SHELF_GDN_V32");

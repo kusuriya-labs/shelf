@@ -336,7 +336,8 @@ Result<OptimizedLaunchResult> try_launch_gdn_recurrence(
             case PhysicalGdnRecurrenceVariant::WmmaVerify:
                 return ::shelf::kernel::launch_gdn_recurrence_f32_wmma_verify(args, stream);
             case PhysicalGdnRecurrenceVariant::Wmma:
-                return ::shelf::kernel::launch_gdn_recurrence_f32_wmma(args, stream);
+                return ::shelf::kernel::launch_gdn_recurrence_f32_wmma(
+                    args, stream, ctx.exl3_dense, ctx.exl3_dense_bytes);
             default:
                 return ::shelf::kernel::launch_gdn_recurrence_f32(args, stream);
         }

@@ -109,25 +109,19 @@ double percentile(std::vector<double> v, double p) {
     return v[lo] * (1.0 - frac) + v[hi] * frac;
 }
 
+static_assert(sizeof(::shelf::state::GdnStateScalar) == sizeof(float), "f32 GDN state");
+
 bool upload_state(void* dst, const std::vector<float>& src, size_t n) {
-    std::vector<shelf::fp16_t> tmp(n);
-    for (size_t i = 0; i < n; ++i) tmp[i] = shelf::f32_to_fp16(src[i]);
-    return hipMemcpy(dst, tmp.data(), n * sizeof(shelf::fp16_t), hipMemcpyHostToDevice) == hipSuccess;
+    return hipMemcpy(dst, src.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
 }
 
 hipError_t upload_state_cleanup(void* dst, const std::vector<float>& src, size_t n) {
-    std::vector<shelf::fp16_t> tmp(n);
-    for (size_t i = 0; i < n; ++i) tmp[i] = shelf::f32_to_fp16(src[i]);
-    return hipMemcpy(dst, tmp.data(), n * sizeof(shelf::fp16_t), hipMemcpyHostToDevice);
+    return hipMemcpy(dst, src.data(), n * sizeof(float), hipMemcpyHostToDevice);
 }
 
 bool download_state(const void* src, std::vector<float>& dst, size_t n) {
-    std::vector<shelf::fp16_t> tmp(n);
-    if (hipMemcpy(tmp.data(), src, n * sizeof(shelf::fp16_t), hipMemcpyDeviceToHost) != hipSuccess)
-        return false;
     dst.resize(n);
-    for (size_t i = 0; i < n; ++i) dst[i] = shelf::fp16_to_f32(tmp[i]);
-    return true;
+    return hipMemcpy(dst.data(), src, n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
 }
 
 struct Env {

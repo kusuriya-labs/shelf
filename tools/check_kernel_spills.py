@@ -26,7 +26,8 @@ KERNELS = {
     "src/shelf/kernels/optimized/attention/paged_decode.hip": "fp8_impl",
     "src/shelf/kernels/optimized/attention/paged_prefill.hip": "attention_paged_prefill_fp8_impl",
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
-    "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip": "exl3_mul24_prefill_super64_kernel",
+    "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip": "exl3_mul24_prefill_",
+    "src/shelf/kernels/fused/exl3/rotate_quantize.hip": "exl3_mul24_",
     "src/shelf/kernels/optimized/linear/bf16.hip": "gemm_bf16_wmma_smallm_",
     "src/shelf/models/inkling2/gpu_ops.hip": "inkling2_",
     "src/shelf/models/inkling2/decode_ops.hip": "inkling2_dec_",
@@ -35,6 +36,7 @@ KERNELS = {
     "src/shelf/kernels/fused/moe/hybrid_decode.hip": "moe_hybrid_",
     "src/shelf/inference/execution/launch_final_rotate.hip": "final_gather_norm_rotate",
     "src/shelf/inference/state/cold_page_codec.hip": "cold_page_transfer_kernel",
+    "src/shelf/kernels/optimized/gdn/recurrence_prefill.hip": "shelf_gdn_prefill_",
 }
 
 LIMITS = {
@@ -47,7 +49,8 @@ LIMITS = {
     "fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "attention_paged_prefill_fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
-    "exl3_mul24_prefill_super64_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "exl3_mul24_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "exl3_mul24_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_bf16_wmma_smallm_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "inkling2_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "inkling2_dec_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
@@ -56,6 +59,7 @@ LIMITS = {
     "moe_hybrid_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "final_gather_norm_rotate": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "cold_page_transfer_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "shelf_gdn_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {
