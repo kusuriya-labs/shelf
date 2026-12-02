@@ -94,6 +94,9 @@ shelf_add_test(NAME test_arena_budget SOURCE unit/test_arena_budget.cpp LABELS "
 target_include_directories(test_arena_budget PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_jsonl_input SOURCE unit/test_jsonl_input.cpp LABELS "cpu;required" TIMEOUT 15)
 target_include_directories(test_jsonl_input PRIVATE "${CMAKE_SOURCE_DIR}/src")
+shelf_add_test(NAME test_stdio_request_parse SOURCE unit/test_stdio_request_parse.cpp LABELS "cpu;required" TIMEOUT 15 LIBRARIES shelf_inference_scheduling)
+target_include_directories(test_stdio_request_parse PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(test_stdio_request_parse SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 add_test(NAME test_server_arena_gib COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_arena_gib.py")
 set_tests_properties(test_server_arena_gib PROPERTIES LABELS "cpu;required")
 
@@ -424,6 +427,8 @@ add_custom_target(
     DEPENDS
         shelf-compute
         test_arena_budget
+        test_jsonl_input
+        test_stdio_request_parse
         test_serve_host_memory
         test_safetensors_writer
         test_safetensors_population

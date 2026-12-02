@@ -1,5 +1,6 @@
 #include "stdio_server.h"
 #include "jsonl_input.h"
+#include "stdio_request_parse.h"
 
 #include <shelf/engine/serve.h>
 #include <shelf/runtime/runtime_request.h>
@@ -162,8 +163,10 @@ bool mtp_prefill_should_stop(void* opaque) {
         if (!line.empty() && line.front() == '{') {
             try {
                 const nlohmann::json op = nlohmann::json::parse(line);
+                int64_t cancel_id = 0;
                 matches = op.value("op", std::string{}) == "cancel" &&
-                          op.value("request_id", int64_t{0}) == cancel->external_id;
+                          parse_stdio_request_id(op, cancel_id) &&
+                          cancel_id == cancel->external_id;
             } catch (const nlohmann::json::exception&) {
             }
         }
@@ -177,95 +180,15 @@ bool mtp_prefill_should_stop(void* opaque) {
     return false;
 }
 
-bool parse_sampling(const nlohmann::json& request, const nlohmann::json& request_id,
-                    shelf::runtime::SamplingConfig& sampling) {
-    if (request.contains("temperature")) {
-        if (!request["temperature"].is_number()) {
-            emit_error(request_id, "temperature must be a number");
-            return false;
-        }
-        sampling.temperature = request["temperature"].get<float>();
-    }
-    if (request.contains("top_p")) {
-        if (!request["top_p"].is_number()) {
-            emit_error(request_id, "top_p must be a number");
-            return false;
-        }
-        sampling.top_p = request["top_p"].get<float>();
-    }
-    if (request.contains("min_p")) {
-        if (!request["min_p"].is_number()) {
-            emit_error(request_id, "min_p must be a number");
-            return false;
-        }
-        sampling.min_p = request["min_p"].get<float>();
-    }
-    if (request.contains("top_k")) {
-        if (!request["top_k"].is_number_integer()) {
-            emit_error(request_id, "top_k must be an integer");
-            return false;
-        }
-        sampling.top_k = static_cast<uint32_t>(request["top_k"].get<long long>());
-    }
-    if (request.contains("seed")) {
-        if (!request["seed"].is_number_integer()) {
-            emit_error(request_id, "seed must be an integer");
-            return false;
-        }
-        sampling.seed = static_cast<uint64_t>(request["seed"].get<long long>());
-    }
-    const shelf::Status status = shelf::runtime::validate_sampling_config(sampling);
-    if (!status.ok()) {
-        emit_error(request_id, status.message());
-        return false;
-    }
-    return true;
-}
-
-bool parse_thinking(const nlohmann::json& request, const nlohmann::json& request_id,
-                    uint32_t max_new_tokens, shelf::runtime::ThinkingBudget& thinking) {
-    if (request.contains("reasoning_budget_tokens")) {
-        if (!request["reasoning_budget_tokens"].is_number_integer() ||
-            request["reasoning_budget_tokens"].get<long long>() < 0) {
-            emit_error_with_code(request_id, "invalid_argument",
-                                 "reasoning_budget_tokens must be a non-negative integer");
-            return false;
-        }
-        thinking.tokens =
-            static_cast<uint32_t>(request["reasoning_budget_tokens"].get<long long>());
-    }
-    if (request.contains("reasoning_close_token")) {
-        if (!request["reasoning_close_token"].is_number_integer()) {
-            emit_error_with_code(request_id, "invalid_argument",
-                                 "reasoning_close_token must be an integer");
-            return false;
-        }
-        thinking.close_token =
-            static_cast<int32_t>(request["reasoning_close_token"].get<long long>());
-    }
-    if (thinking.tokens > 0 && thinking.close_token < 0) {
-        emit_error_with_code(request_id, "invalid_argument",
-                             "reasoning_close_token is required with "
-                             "reasoning_budget_tokens");
-        return false;
-    }
-    if (thinking.tokens > max_new_tokens) {
-        emit_error_with_code(request_id, "invalid_argument",
-                             "reasoning_budget_tokens exceeds max_new_tokens");
-        return false;
-    }
-    return true;
-}
-
 bool parse_generate(shelf::engine::ServeController& serve,
                     shelf::engine::ComputeSession& runtime, JsonlInput& input,
                     const nlohmann::json& request) {
-    if (!request.contains("request_id") || !request["request_id"].is_number_integer()) {
+    int64_t external_request_id = 0;
+    if (!parse_stdio_request_id(request, external_request_id)) {
         emit_error(nullptr, "missing or invalid request_id");
         return false;
     }
-    const nlohmann::json request_id = request["request_id"];
-    const int64_t external_request_id = request_id.get<int64_t>();
+    const nlohmann::json request_id = external_request_id;
     const bool mtp_path = serve.mtp_enabled() && !request.contains("grammar");
     if (serve.has_request(external_request_id) ||
         serve.is_recent_terminal(external_request_id)) {
@@ -273,123 +196,28 @@ bool parse_generate(shelf::engine::ServeController& serve,
         return false;
     }
 
-    for (const auto& entry : request.items()) {
-        const std::string& key = entry.key();
-        if (mtp_path) {
-            if (key != "op" && key != "request_id" && key != "input_ids" &&
-                key != "max_new_tokens" && key != "temperature" && key != "top_p" &&
-                key != "min_p" && key != "top_k" && key != "seed" &&
-                key != "ignore_eos" &&
-                key != "reasoning_budget_tokens" && key != "reasoning_close_token" &&
-                key != "prefix_cache_checkpoint_position") {
-                emit_error_with_code(request_id, "invalid_argument",
-                                     "unknown request field: " + key);
-                return false;
-            }
-        } else if (key != "op" && key != "request_id" && key != "input_ids" &&
-                   key != "max_new_tokens" && key != "temperature" && key != "top_p" &&
-                   key != "min_p" && key != "top_k" && key != "seed" &&
-                   key != "ignore_eos" &&
-                   key != "reasoning_budget_tokens" && key != "reasoning_close_token" &&
-                   key != "prefix_cache_checkpoint_position" && key != "grammar" &&
-                   key != "bitmask" && key != "grammar_after_reasoning") {
-            emit_error_with_code(request_id, "invalid_argument",
-                                 "unknown request field: " + key);
-            return false;
-        }
-    }
-
-    if (!request.contains("input_ids") || !request["input_ids"].is_array() ||
-        request["input_ids"].empty()) {
-        emit_error(request_id, "input_ids must be a non-empty array");
-        return false;
-    }
-    std::vector<int32_t> input_ids;
-    input_ids.reserve(request["input_ids"].size());
-    bool ids_ok = true;
-    for (const auto& value : request["input_ids"]) {
-        if (!value.is_number_integer()) {
-            ids_ok = false;
-            break;
-        }
-        input_ids.push_back(value.get<int32_t>());
-    }
-    if (!ids_ok) {
-        emit_error(request_id, "input_ids must contain integers");
-        return false;
-    }
-
-    if (!request.contains("max_new_tokens") ||
-        !request["max_new_tokens"].is_number_integer() ||
-        request["max_new_tokens"].get<long long>() <= 0) {
-        emit_error(request_id, "max_new_tokens must be a positive integer");
-        return false;
-    }
-    const uint32_t max_new_tokens =
-        static_cast<uint32_t>(request["max_new_tokens"].get<long long>());
-
-    if (request.contains("ignore_eos") && !request["ignore_eos"].is_boolean()) {
-        emit_error_with_code(request_id, "invalid_argument",
-                             "ignore_eos must be a boolean");
-        return false;
-    }
-
-    if (request.contains("prefix_cache_checkpoint_position")) {
-        if (!request["prefix_cache_checkpoint_position"].is_number_integer()) {
-            emit_error_with_code(
-                request_id, "invalid_argument",
-                "prefix_cache_checkpoint_position must be an integer");
-            return false;
-        }
-        const long long checkpoint_value =
-            request["prefix_cache_checkpoint_position"].get<long long>();
-        if (checkpoint_value != 0) {
-            emit_error_with_code(
-                request_id, "invalid_argument",
-                "prefix_cache_checkpoint_position must be 0; prefix reuse is "
-                "resolved by the compute-side prefix cache");
-            return false;
-        }
-    }
-
-    if (static_cast<uint64_t>(input_ids.size()) + max_new_tokens >
-        static_cast<uint64_t>(runtime.config().max_seq_len)) {
-        emit_error(request_id, "input_ids + max_new_tokens exceeds max_seq_len");
+    StdioParsedGenerate parsed;
+    StdioParseError parse_error;
+    if (!parse_stdio_generate_fields(request, mtp_path,
+                                     static_cast<uint64_t>(runtime.config().max_seq_len),
+                                     runtime.model_info().vocab_size, parsed, parse_error)) {
+        emit_error_with_code(request_id, parse_error.code, parse_error.message);
         return false;
     }
 
     shelf::engine::ServeRequestSpec spec;
     spec.request_id = external_request_id;
-    spec.input_ids = std::move(input_ids);
-    spec.max_new_tokens = max_new_tokens;
-    spec.ignore_eos = request.value("ignore_eos", false);
-    if (!parse_sampling(request, request_id, spec.sampling)) return false;
-    if (!parse_thinking(request, request_id, max_new_tokens, spec.thinking)) return false;
+    spec.input_ids = std::move(parsed.input_ids);
+    spec.max_new_tokens = parsed.max_new_tokens;
+    spec.ignore_eos = parsed.ignore_eos;
+    spec.sampling = parsed.sampling;
+    spec.thinking.tokens = parsed.thinking.tokens;
+    spec.thinking.close_token = parsed.thinking.close_token;
 
     if (!mtp_path) {
-        if (request.contains("grammar") && !request["grammar"].is_boolean()) {
-            emit_error_with_code(request_id, "invalid_argument", "grammar must be a boolean");
-            return false;
-        }
-        spec.grammar = request.value("grammar", false);
-        if (request.contains("grammar_after_reasoning") &&
-            !request["grammar_after_reasoning"].is_boolean()) {
-            emit_error_with_code(request_id, "invalid_argument",
-                                 "grammar_after_reasoning must be a boolean");
-            return false;
-        }
-        spec.grammar_delayed = request.value("grammar_after_reasoning", false);
-        if (spec.grammar_delayed && (!spec.grammar || spec.thinking.close_token < 0)) {
-            emit_error_with_code(request_id, "invalid_argument",
-                                 "delayed grammar requires a close token");
-            return false;
-        }
-        if (spec.grammar && spec.thinking.tokens > 0 && !spec.grammar_delayed) {
-            emit_error_with_code(request_id, "invalid_argument",
-                                 "grammar with reasoning requires delayed grammar");
-            return false;
-        }
-        spec.grammar_close_token = spec.thinking.close_token;
+        spec.grammar = parsed.grammar;
+        spec.grammar_delayed = parsed.grammar_delayed;
+        spec.grammar_close_token = parsed.grammar_close_token;
         if (spec.grammar) {
             if (!request.contains("bitmask") || !request["bitmask"].is_string()) {
                 emit_error_with_code(request_id, "invalid_argument",
@@ -523,13 +351,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 break;
             }
             if (op == "cancel") {
-                if (!request.contains("request_id") ||
-                    !request["request_id"].is_number_integer()) {
+                int64_t id = 0;
+                if (!parse_stdio_request_id(request, id)) {
                     emit_error(nullptr, "missing or invalid request_id");
                     continue;
                 }
-                const nlohmann::json request_id = request["request_id"];
-                const int64_t id = request_id.get<int64_t>();
+                const nlohmann::json request_id = id;
                 std::vector<ServeEvent> events;
                 if (serve->cancel(id, events)) {
                     emit_events(events);
@@ -540,15 +367,15 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 continue;
             }
             if (op == "draft_masks") {
-                if (!request.contains("request_id") ||
-                    !request["request_id"].is_number_integer()) {
+                int64_t id = 0;
+                if (!parse_stdio_request_id(request, id)) {
                     emit_error(nullptr, "missing or invalid request_id");
                     continue;
                 }
-                const nlohmann::json request_id = request["request_id"];
-                const int64_t id = request_id.get<int64_t>();
+                const nlohmann::json request_id = id;
+                uint64_t round = 0;
                 if (!request.contains("round_id") ||
-                    !request["round_id"].is_number_unsigned()) {
+                    !parse_stdio_uint64(request["round_id"], round)) {
                     emit_error_with_code(request_id, "invalid_argument",
                                          "invalid draft round id");
                     std::vector<ServeEvent> events;
@@ -556,7 +383,6 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     emit_events(events);
                     continue;
                 }
-                const uint64_t round = request["round_id"].get<uint64_t>();
                 bool pending = false;
                 std::size_t count = 0;
                 std::size_t words = 0;
@@ -568,15 +394,11 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 if (!pending) continue;
-                bool valid = request.contains("valid_prefix") &&
-                             request["valid_prefix"].is_number_unsigned() &&
-                             request.contains("bitmasks") &&
-                             request["bitmasks"].is_array();
-                uint64_t prefix = valid ? request["valid_prefix"].get<uint64_t>() : 0;
-                valid = valid && prefix <= count && request["bitmasks"].size() == prefix + 1u;
+                uint32_t prefix = 0;
+                bool valid = parse_stdio_draft_masks_header(request, count, prefix);
                 std::vector<uint32_t> masks((count + 1u) * words, 0xffffffffu);
                 if (valid) {
-                    for (size_t row = 0; row <= prefix; ++row) {
+                    for (size_t row = 0; row <= static_cast<std::size_t>(prefix); ++row) {
                         std::vector<uint32_t> row_words;
                         const auto& encoded = request["bitmasks"][row];
                         if (!encoded.is_string() ||
@@ -598,7 +420,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 const shelf::Status applied = serve->apply_draft_masks(
-                    id, round, masks.data(), words, static_cast<uint32_t>(prefix));
+                    id, round, masks.data(), words, prefix);
                 if (!applied.ok()) {
                     emit_error_with_code(request_id, "invalid_argument",
                                          "invalid draft masks");
@@ -609,13 +431,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 continue;
             }
             if (op == "mask") {
-                if (!request.contains("request_id") ||
-                    !request["request_id"].is_number_integer()) {
+                int64_t id = 0;
+                if (!parse_stdio_request_id(request, id)) {
                     emit_error(nullptr, "missing or invalid request_id");
                     continue;
                 }
-                const nlohmann::json request_id = request["request_id"];
-                const int64_t id = request_id.get<int64_t>();
+                const nlohmann::json request_id = id;
                 if (!request.contains("bitmask") || !request["bitmask"].is_string()) {
                     emit_error_with_code(request_id, "invalid_argument",
                                          "unexpected or invalid bitmask");

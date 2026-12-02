@@ -440,7 +440,19 @@ request:
 ```
 
 未知の request field は `invalid_argument` で拒否する。
-`prefix_cache_checkpoint_position` は `0` のみ受理し、それ以外は
+整数 field は JSON の整数型・符号・対象型の範囲を検証してから変換し、範囲外・非整数は拒否する:
+
+| field | 受理範囲 | 備考 |
+| --- | --- | --- |
+| `request_id` | 符号付き 64bit 整数（`INT64_MIN` 〜 `INT64_MAX`） | `generate` / `cancel` / `mask` / `draft_masks` 共通 |
+| `input_ids` 各要素 | `0 <= id < vocab_size`（かつ 32bit 符号付き整数範囲内） | 空配列・非整数・語彙範囲外は `invalid_argument` |
+| `max_new_tokens` | `1 <= v <= UINT32_MAX` | `input_ids.size() + max_new_tokens <= max_seq_len` も満たす必要がある |
+| `top_k` | `0 <= v <= UINT32_MAX` | `0` は無効 |
+| `seed` | 64bit 整数（`INT64_MIN` 〜 `UINT64_MAX`） | 負の 64bit 整数は 2 の補数で `uint64_t` へ変換する |
+| `round_id`（`draft_masks`） | 符号なし 64bit 整数（`0` 〜 `UINT64_MAX`） | 不正時は `invalid_argument` |
+| `valid_prefix`（`draft_masks`） | `0 <= v <= draft_count`（`UINT32_MAX` 以下） | `bitmasks` 長は `valid_prefix + 1` |
+
+`prefix_cache_checkpoint_position` は整数 `0` のみ受理し、それ以外は
 `invalid_argument` で拒否する。prefix の再利用位置は compute 側の prefix cache が
 radix lookup で決め、checkpoint による指定は受け付けない。silent ignore はしない。
 
@@ -448,8 +460,8 @@ thinking を生成途中で閉じる field は省略できる。
 
 | field | 既定 | 意味 |
 | --- | --- | --- |
-| `reasoning_budget_tokens` | `0`（予算なし） | thinking に許す最大 token 数。thinking が未クローズでこの数に達した位置の token を close token へ置換する |
-| `reasoning_close_token` | `-1` | thinking を閉じる単一 token ID。`reasoning_budget_tokens > 0` のときに必須 |
+| `reasoning_budget_tokens` | `0`（予算なし） | thinking に許す最大 token 数（`0 <= v <= UINT32_MAX`）。thinking が未クローズでこの数に達した位置の token を close token へ置換する |
+| `reasoning_close_token` | `-1` | thinking を閉じる単一 token ID（`-1` または `0 <= id < vocab_size`、かつ 32bit 符号付き整数範囲内）。`reasoning_budget_tokens > 0` のときに必須 |
 
 `reasoning_close_token` が不正、または `reasoning_budget_tokens` が `max_new_tokens` を
 超える場合は `invalid_argument` で拒否する。置換は停止条件ではなく token value の

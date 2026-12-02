@@ -1,0 +1,313 @@
+#pragma once
+
+#include <shelf/inference/scheduling/sampling_params.h>
+
+#include <nlohmann/json.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace shelf::app {
+
+struct StdioParseError {
+    std::string code;
+    std::string message;
+};
+
+struct StdioParsedThinking {
+    uint32_t tokens = 0;
+    int32_t close_token = -1;
+};
+
+struct StdioParsedGenerate {
+    int64_t request_id = 0;
+    std::vector<int32_t> input_ids;
+    uint32_t max_new_tokens = 0;
+    bool ignore_eos = false;
+    shelf::scheduling::SamplingConfig sampling{};
+    StdioParsedThinking thinking{};
+    bool grammar = false;
+    bool grammar_delayed = false;
+    int32_t grammar_close_token = -1;
+};
+
+inline bool parse_stdio_int64(const nlohmann::json& value, int64_t& out) {
+    if (!value.is_number_integer()) return false;
+    if (value.is_number_unsigned()) {
+        const uint64_t u = value.get<uint64_t>();
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+        out = static_cast<int64_t>(u);
+        return true;
+    }
+    out = value.get<int64_t>();
+    return true;
+}
+
+inline bool parse_stdio_uint64(const nlohmann::json& value, uint64_t& out) {
+    if (!value.is_number_integer()) return false;
+    if (value.is_number_unsigned()) {
+        out = value.get<uint64_t>();
+        return true;
+    }
+    const int64_t s = value.get<int64_t>();
+    if (s < 0) return false;
+    out = static_cast<uint64_t>(s);
+    return true;
+}
+
+inline bool parse_stdio_uint32(const nlohmann::json& value, uint32_t& out) {
+    uint64_t u = 0;
+    if (!parse_stdio_uint64(value, u) || u > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    out = static_cast<uint32_t>(u);
+    return true;
+}
+
+inline bool parse_stdio_int32(const nlohmann::json& value, int32_t& out) {
+    int64_t s = 0;
+    if (!parse_stdio_int64(value, s) ||
+        s < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+        s > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    out = static_cast<int32_t>(s);
+    return true;
+}
+
+inline bool parse_stdio_seed(const nlohmann::json& value, uint64_t& out) {
+    if (!value.is_number_integer()) return false;
+    if (value.is_number_unsigned()) {
+        out = value.get<uint64_t>();
+        return true;
+    }
+    out = static_cast<uint64_t>(value.get<int64_t>());
+    return true;
+}
+
+inline bool parse_stdio_request_id(const nlohmann::json& request, int64_t& out) {
+    if (!request.contains("request_id")) return false;
+    return parse_stdio_int64(request["request_id"], out);
+}
+
+inline bool parse_stdio_sampling(const nlohmann::json& request,
+                                 shelf::scheduling::SamplingConfig& sampling,
+                                 StdioParseError& error) {
+    if (request.contains("temperature")) {
+        if (!request["temperature"].is_number()) {
+            error = {"invalid_argument", "temperature must be a number"};
+            return false;
+        }
+        sampling.temperature = request["temperature"].get<float>();
+    }
+    if (request.contains("top_p")) {
+        if (!request["top_p"].is_number()) {
+            error = {"invalid_argument", "top_p must be a number"};
+            return false;
+        }
+        sampling.top_p = request["top_p"].get<float>();
+    }
+    if (request.contains("min_p")) {
+        if (!request["min_p"].is_number()) {
+            error = {"invalid_argument", "min_p must be a number"};
+            return false;
+        }
+        sampling.min_p = request["min_p"].get<float>();
+    }
+    if (request.contains("top_k")) {
+        if (!request["top_k"].is_number_integer()) {
+            error = {"invalid_argument", "top_k must be an integer"};
+            return false;
+        }
+        if (!parse_stdio_uint32(request["top_k"], sampling.top_k)) {
+            error = {"invalid_argument", "top_k must be in range"};
+            return false;
+        }
+    }
+    if (request.contains("seed")) {
+        if (!parse_stdio_seed(request["seed"], sampling.seed)) {
+            error = {"invalid_argument", "seed must be an integer"};
+            return false;
+        }
+    }
+    const shelf::Status status = shelf::scheduling::validate_sampling_config(sampling);
+    if (!status.ok()) {
+        error = {"invalid_argument", status.message()};
+        return false;
+    }
+    return true;
+}
+
+inline bool parse_stdio_thinking(const nlohmann::json& request,
+                                 uint32_t max_new_tokens,
+                                 std::size_t vocab_size,
+                                 StdioParsedThinking& thinking,
+                                 StdioParseError& error) {
+    if (request.contains("reasoning_budget_tokens")) {
+        uint32_t budget = 0;
+        if (!parse_stdio_uint32(request["reasoning_budget_tokens"], budget)) {
+            error = {"invalid_argument",
+                     "reasoning_budget_tokens must be a non-negative integer"};
+            return false;
+        }
+        thinking.tokens = budget;
+    }
+    if (request.contains("reasoning_close_token")) {
+        int32_t close_token = -1;
+        if (!parse_stdio_int32(request["reasoning_close_token"], close_token)) {
+            error = {"invalid_argument", "reasoning_close_token must be an integer"};
+            return false;
+        }
+        if (close_token < -1 ||
+            (close_token >= 0 && vocab_size > 0 &&
+             static_cast<std::size_t>(close_token) >= vocab_size)) {
+            error = {"invalid_argument", "reasoning_close_token out of range"};
+            return false;
+        }
+        thinking.close_token = close_token;
+    }
+    if (thinking.tokens > 0 && thinking.close_token < 0) {
+        error = {"invalid_argument",
+                 "reasoning_close_token is required with reasoning_budget_tokens"};
+        return false;
+    }
+    if (thinking.tokens > max_new_tokens) {
+        error = {"invalid_argument", "reasoning_budget_tokens exceeds max_new_tokens"};
+        return false;
+    }
+    return true;
+}
+
+inline bool is_allowed_generate_field(const std::string& key, bool mtp_path) {
+    if (key == "op" || key == "request_id" || key == "input_ids" ||
+        key == "max_new_tokens" || key == "temperature" || key == "top_p" ||
+        key == "min_p" || key == "top_k" || key == "seed" ||
+        key == "ignore_eos" || key == "reasoning_budget_tokens" ||
+        key == "reasoning_close_token" ||
+        key == "prefix_cache_checkpoint_position") {
+        return true;
+    }
+    if (!mtp_path &&
+        (key == "grammar" || key == "bitmask" || key == "grammar_after_reasoning")) {
+        return true;
+    }
+    return false;
+}
+
+inline bool parse_stdio_generate_fields(const nlohmann::json& request,
+                                        bool mtp_path,
+                                        uint64_t max_seq_len,
+                                        std::size_t vocab_size,
+                                        StdioParsedGenerate& out,
+                                        StdioParseError& error) {
+    for (const auto& entry : request.items()) {
+        if (!is_allowed_generate_field(entry.key(), mtp_path)) {
+            error = {"invalid_argument", "unknown request field: " + entry.key()};
+            return false;
+        }
+    }
+
+    if (!request.contains("input_ids") || !request["input_ids"].is_array() ||
+        request["input_ids"].empty()) {
+        error = {"invalid_argument", "input_ids must be a non-empty array"};
+        return false;
+    }
+    out.input_ids.clear();
+    out.input_ids.reserve(request["input_ids"].size());
+    for (const auto& value : request["input_ids"]) {
+        int32_t token_id = 0;
+        if (!parse_stdio_int32(value, token_id)) {
+            error = {"invalid_argument", "input_ids must contain integers"};
+            return false;
+        }
+        if (token_id < 0 ||
+            (vocab_size > 0 && static_cast<std::size_t>(token_id) >= vocab_size)) {
+            error = {"invalid_argument", "input_ids token_id out of range"};
+            return false;
+        }
+        out.input_ids.push_back(token_id);
+    }
+
+    if (!request.contains("max_new_tokens") ||
+        !parse_stdio_uint32(request["max_new_tokens"], out.max_new_tokens) ||
+        out.max_new_tokens == 0) {
+        error = {"invalid_argument", "max_new_tokens must be a positive integer"};
+        return false;
+    }
+
+    if (request.contains("ignore_eos") && !request["ignore_eos"].is_boolean()) {
+        error = {"invalid_argument", "ignore_eos must be a boolean"};
+        return false;
+    }
+    out.ignore_eos = request.value("ignore_eos", false);
+
+    if (request.contains("prefix_cache_checkpoint_position")) {
+        const auto& cp = request["prefix_cache_checkpoint_position"];
+        if (!cp.is_number_integer()) {
+            error = {"invalid_argument",
+                     "prefix_cache_checkpoint_position must be an integer"};
+            return false;
+        }
+        const bool is_zero =
+            cp.is_number_unsigned() ? (cp.get<uint64_t>() == 0) : (cp.get<int64_t>() == 0);
+        if (!is_zero) {
+            error = {"invalid_argument",
+                     "prefix_cache_checkpoint_position must be 0; prefix reuse is "
+                     "resolved by the compute-side prefix cache"};
+            return false;
+        }
+    }
+
+    const uint64_t input_len = static_cast<uint64_t>(out.input_ids.size());
+    if (input_len > max_seq_len ||
+        static_cast<uint64_t>(out.max_new_tokens) > max_seq_len - input_len) {
+        error = {"invalid_argument", "input_ids + max_new_tokens exceeds max_seq_len"};
+        return false;
+    }
+
+    if (!parse_stdio_sampling(request, out.sampling, error)) return false;
+    if (!parse_stdio_thinking(request, out.max_new_tokens, vocab_size, out.thinking, error)) {
+        return false;
+    }
+
+    if (!mtp_path) {
+        if (request.contains("grammar") && !request["grammar"].is_boolean()) {
+            error = {"invalid_argument", "grammar must be a boolean"};
+            return false;
+        }
+        out.grammar = request.value("grammar", false);
+        if (request.contains("grammar_after_reasoning") &&
+            !request["grammar_after_reasoning"].is_boolean()) {
+            error = {"invalid_argument", "grammar_after_reasoning must be a boolean"};
+            return false;
+        }
+        out.grammar_delayed = request.value("grammar_after_reasoning", false);
+        if (out.grammar_delayed && (!out.grammar || out.thinking.close_token < 0)) {
+            error = {"invalid_argument", "delayed grammar requires a close token"};
+            return false;
+        }
+        if (out.grammar && out.thinking.tokens > 0 && !out.grammar_delayed) {
+            error = {"invalid_argument", "grammar with reasoning requires delayed grammar"};
+            return false;
+        }
+        out.grammar_close_token = out.thinking.close_token;
+    }
+    return true;
+}
+
+inline bool parse_stdio_draft_masks_header(const nlohmann::json& request,
+                                           std::size_t draft_count,
+                                           uint32_t& valid_prefix) {
+    if (!request.contains("valid_prefix") ||
+        !parse_stdio_uint32(request["valid_prefix"], valid_prefix) ||
+        !request.contains("bitmasks") || !request["bitmasks"].is_array()) {
+        return false;
+    }
+    const std::size_t prefix = static_cast<std::size_t>(valid_prefix);
+    return prefix <= draft_count && request["bitmasks"].size() == prefix + 1u;
+}
+
+}

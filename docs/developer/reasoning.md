@@ -96,11 +96,11 @@ compute の `generate` は次の 2 つの field を受理する。
 
 | field | 型 | 意味 |
 | --- | --- | --- |
-| `reasoning_budget_tokens` | int >= 0 | thinking に許す最大 Token 数。0 は予算なし |
-| `reasoning_close_token` | int | thinking を閉じる単一 Token ID。`reasoning_budget_tokens > 0` と同時に必須 |
+| `reasoning_budget_tokens` | uint32（`0 <= v <= UINT32_MAX`） | thinking に許す最大 Token 数。0 は予算なし |
+| `reasoning_close_token` | int32（`-1` または `0 <= id < vocab_size`） | thinking を閉じる単一 Token ID。`reasoning_budget_tokens > 0` と同時に必須 |
 
 server は thinking 有効の request に対し、有効な生成上限からこれを算出して送る。
-`reasoning_budget_tokens` が `max_new_tokens` を超える場合は compute が 400（`invalid_argument`）で拒否する。
+型・範囲不正、または `reasoning_budget_tokens` が `max_new_tokens` を超える場合は compute が `invalid_argument`（HTTP 400）で拒否する。
 
 強制終了の位置は commit 時点で決まる。
 
