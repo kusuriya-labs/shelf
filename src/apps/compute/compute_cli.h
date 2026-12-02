@@ -64,6 +64,9 @@ struct ComputeOptions {
     unsigned long prefix_cache_checkpoints = 16;
     int prefix_cache_strategy = 0;
     unsigned long prefix_cache_save_interval = 16384;
+    std::string kv_tier_dir;
+    unsigned long kv_tier_l2_mib = 1024;
+    unsigned long kv_tier_l3_mib = 8192;
     unsigned long working_set_reserve_gib = 0;
     std::string rope_factor = "auto";
 };

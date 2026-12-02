@@ -710,6 +710,33 @@ class FamilyPrefixState {
         return Status::make_ok();
     }
 
+    Status load_ring_from_slot(uint32_t check_slot, uint32_t ring_len,
+                               uint32_t ring_next_pos, SpecRingOut* ring,
+                               hipStream_t stream) {
+        if (check_slot >= checkpoints_) {
+            return Status::invalid_argument("prefix checkpoint slot out of range",
+                                            __FILE__, __LINE__);
+        }
+        ring_length_[check_slot] = ring_len;
+        ring_next_[check_slot] = ring_next_pos;
+        ring_saved_[check_slot] = (ring_len != 0u || ring_next_pos != 0u) ? 1u : 0u;
+        return load_ring(check_slot, ring, stream);
+    }
+
+    std::span<const std::byte> host_slot_bytes(uint32_t slot) const noexcept {
+        const std::byte* ptr = host_slot(slot);
+        if (ptr == nullptr) return {};
+        return std::span<const std::byte>(ptr, layout_.slot_bytes);
+    }
+
+    std::span<std::byte> host_slot_bytes_mut(uint32_t slot) noexcept {
+        std::byte* ptr = host_slot(slot);
+        if (ptr == nullptr) return {};
+        return std::span<std::byte>(ptr, layout_.slot_bytes);
+    }
+
+    std::size_t slot_bytes() const noexcept { return layout_.slot_bytes; }
+
     uint32_t capture_slots() const noexcept { return capture_slots_; }
 
     std::size_t host_bytes() const noexcept { return host_.bytes(); }
@@ -859,6 +886,36 @@ Result<PrefixCache> PrefixCache::create(
     cache.kv_ = std::make_unique<PrefixKVStore>(kv.release());
     cache.aux_ = std::make_shared<AuxTable>();
     cache.captures_.resize(config.capture_slots);
+    if (config.shared_kv_tier != nullptr || !config.kv_tier_dir.empty()) {
+        if (!extra_ranks.empty()) {
+            return Status::unsupported(
+                "kv-tier offload only supports single-rank PrefixCache",
+                __FILE__, __LINE__);
+        }
+        auto codec_res = ::shelf::state::ColdPageCodec::create(64u);
+        if (!codec_res.ok()) return codec_res.status();
+        cache.cold_codec_ = codec_res.release();
+        if (config.shared_kv_tier != nullptr) {
+            if (config.shared_kv_tier->page_tokens() != active_kv_pool.page_tokens()) {
+                return Status::invalid_argument(
+                    "shared kv-tier adapter page_tokens mismatch", __FILE__, __LINE__);
+            }
+            cache.kv_tier_ = config.shared_kv_tier;
+        } else {
+            KvTierAdapterConfig tier_cfg;
+            tier_cfg.l3_dir = config.kv_tier_dir;
+            tier_cfg.page_size_bytes = active_kv_pool.bytes_per_page();
+            tier_cfg.l2_capacity_bytes = config.kv_tier_l2_bytes;
+            tier_cfg.l3_capacity_bytes = config.kv_tier_l3_bytes;
+            tier_cfg.two_hit_admission = config.kv_tier_two_hit_admission;
+            tier_cfg.cleanup_l3_on_drop = config.kv_tier_cleanup_l3_on_drop;
+            auto tier_res = KvTierAdapter::create(tier_cfg, active_kv_pool.page_tokens());
+            if (!tier_res.ok()) return tier_res.status();
+            cache.kv_tier_ = std::shared_ptr<KvTierAdapter>(tier_res.release());
+        }
+        cache.kv_tier_state_tag_ =
+            compute_kv_tier_state_tag(active_kv_pool, cache.state_->slot_bytes());
+    }
     std::shared_ptr<SlotTable> slots;
     if (reuse_slots != 0u) {
         slots = std::make_shared<SlotTable>();
@@ -890,12 +947,19 @@ Status PrefixCache::shutdown() noexcept {
         kv_->set_evict_callback({});
         (void)kv_->shutdown();
     }
-    Status state_st = Status::make_ok();
-    if (state_) state_st = state_->shutdown();
+    Status first_error = Status::make_ok();
+    if (state_) {
+        const Status st = state_->shutdown();
+        if (!st.ok() && first_error.ok()) first_error = st;
+    }
+    const Status codec_st = cold_codec_.shutdown();
+    if (!codec_st.ok() && first_error.ok()) first_error = codec_st;
+    kv_tier_.reset();
+    tier_hits_.clear();
     kv_.reset();
     state_.reset();
     aux_.reset();
-    return state_st;
+    return first_error;
 }
 
 PrefixCache::CaptureState* PrefixCache::resolve_capture(
@@ -927,15 +991,50 @@ PrefixHit PrefixCache::lookup(const std::vector<uint32_t>& tokens,
     if (!kv_ || !state_ || !aux_) return out;
     const PrefixKVHit hit = kv_->lookup(tokens, max_position);
     out.match_tokens = hit.match_tokens;
-    if (!hit.hit()) return out;
-    const auto it = aux_->slots.find(hit.payload);
-    if (it == aux_->slots.end()) return out;
-    out.entry_id = hit.entry_id;
-    out.state_position = hit.position;
-    out.match_tokens = hit.match_tokens;
-    out.ring_length = state_->ring_length(it->second.check_slot);
-    out.ring_next_position = state_->ring_next(it->second.check_slot);
-    out.slot = it->second.reuse_slot;
+    if (hit.hit()) {
+        const auto it = aux_->slots.find(hit.payload);
+        if (it != aux_->slots.end()) {
+            out.entry_id = hit.entry_id;
+            out.state_position = hit.position;
+            out.match_tokens = hit.match_tokens;
+            out.ring_length = state_->ring_length(it->second.check_slot);
+            out.ring_next_position = state_->ring_next(it->second.check_slot);
+            out.slot = it->second.reuse_slot;
+        }
+    }
+    if (kv_tier_ != nullptr && tokens.size() >= page_tokens_) {
+        const KvTierTenantScope scope{
+            config_.kv_tier_tenant_id, config_.kv_tier_shared_namespace};
+        auto tier_res = kv_tier_->lookup_prefix(
+            scope, tokens, kv_tier_state_tag_, max_position);
+        if (tier_res.ok()) {
+            const KvTierPrefixHit& th = tier_res.value();
+            const uint32_t tier_pos =
+                static_cast<uint32_t>(th.matched_chunks * page_tokens_);
+            if (th.has_state_hit && th.matched_chunks > 0u &&
+                tier_pos >= config_.min_prefix_tokens &&
+                (!out.hit() || tier_pos > out.state_position)) {
+                constexpr uint64_t kTierEntryBit = 1ull << 63;
+                const uint64_t tier_id = kTierEntryBit | (next_tier_entry_id_++);
+                if (tier_hits_.size() >= 64u) {
+                    tier_hits_.erase(tier_hits_.begin());
+                }
+                TierHitRecord rec;
+                rec.entry_id = tier_id;
+                rec.tokens.assign(tokens.begin(), tokens.begin() + tier_pos);
+                rec.matched_pages = static_cast<uint32_t>(th.matched_chunks);
+                rec.state_position = tier_pos;
+                tier_hits_.push_back(std::move(rec));
+                out.entry_id = tier_id;
+                out.state_position = tier_pos;
+                out.match_tokens = std::max(out.match_tokens, tier_pos);
+                out.ring_length = 0u;
+                out.ring_next_position = 0u;
+                out.slot = kInvalidReuseSlot;
+                ++stats_.tier_hits;
+            }
+        }
+    }
     return out;
 }
 
@@ -1050,6 +1149,10 @@ Status PrefixCache::save_slot_boundary(uint64_t owner,
     if (old_entry != 0u && old_entry != saved.value()) {
         (void)kv_->erase(old_entry);
     }
+    if (kv_tier_ != nullptr) {
+        const Status tier_st = offload_to_tier(seq, tokens, input_len, check_slot, stream);
+        if (!tier_st.ok()) return tier_st;
+    }
     ++stats_.saves;
     ++stats_.input_boundary_saves;
     return Status::make_ok();
@@ -1100,6 +1203,10 @@ Status PrefixCache::save_input_boundary(
         return saved.status();
     }
     aux_->slots.emplace(payload, AuxSlot{check_slot});
+    if (kv_tier_ != nullptr) {
+        const Status tier_st = offload_to_tier(seq, tokens, input_len, check_slot, stream);
+        if (!tier_st.ok()) return tier_st;
+    }
     ++stats_.input_boundary_saves;
     ++stats_.saves;
     return Status::make_ok();
@@ -1223,10 +1330,139 @@ Status PrefixCache::save_output_tail(
         return saved.status();
     }
     aux_->slots.emplace(payload, AuxSlot{check_slot});
+    if (kv_tier_ != nullptr) {
+        const Status tier_st = offload_to_tier(seq, saved_tokens, boundary, check_slot, stream);
+        if (!tier_st.ok()) return tier_st;
+    }
     state_->release_capture_slot(state->state_slot);
     state->active = false;
     ++stats_.output_tail_saves;
     ++stats_.saves;
+    return Status::make_ok();
+}
+
+Status PrefixCache::offload_to_tier(
+    const PagedSequenceState& seq,
+    std::span<const uint32_t> tokens,
+    uint32_t position,
+    uint32_t check_slot,
+    hipStream_t stream) {
+    if (kv_tier_ == nullptr || !state_) return Status::make_ok();
+    const uint32_t num_pages = position / page_tokens_;
+    if (num_pages == 0u) return Status::make_ok();
+    const uint32_t boundary = num_pages * page_tokens_;
+    if (tokens.size() < boundary || seq.block_table.size() < num_pages ||
+        seq.kv_pool() == nullptr) {
+        return Status::invalid_argument("invalid sequence state for kv-tier offload",
+                                        __FILE__, __LINE__);
+    }
+    const hipError_t sync_err = hipStreamSynchronize(stream);
+    if (sync_err != hipSuccess) {
+        return Status::hip_error("kv-tier offload sync", hipGetErrorString(sync_err),
+                                 __FILE__, __LINE__);
+    }
+    const KvTierTenantScope scope{
+        config_.kv_tier_tenant_id, config_.kv_tier_shared_namespace};
+    const std::span<const uint32_t> tok_span(tokens.data(), boundary);
+    const std::span<const PageId> page_ids(seq.block_table.data(), num_pages);
+    const Status st = kv_tier_->offload_checkpoint(
+        scope, tok_span, kv_tier_state_tag_, *seq.kv_pool(), page_ids, cold_codec_,
+        state_->host_slot_bytes(check_slot), state_->ring_length(check_slot),
+        state_->ring_next(check_slot), stream);
+    if (!st.ok()) return st;
+    ++stats_.tier_offloads;
+    return Status::make_ok();
+}
+
+Status PrefixCache::restore_from_tier(
+    uint64_t entry_id,
+    PagedSequenceState& dst,
+    hipStream_t stream,
+    SpecRingOut* ring) {
+    if (kv_tier_ == nullptr || !state_ || !kv_) {
+        return Status::invalid_state("kv-tier restore unavailable", __FILE__, __LINE__);
+    }
+    auto hit_it = std::find_if(
+        tier_hits_.begin(), tier_hits_.end(),
+        [entry_id](const TierHitRecord& rec) { return rec.entry_id == entry_id; });
+    if (hit_it == tier_hits_.end()) {
+        return Status::invalid_argument("kv-tier entry not found", __FILE__, __LINE__);
+    }
+    const TierHitRecord rec = *hit_it;
+    PrefixSequenceSetAdapter seqs(dst, tp_hook_);
+    if (!seqs.valid() || seqs.rank_count() != 1u) {
+        return Status::invalid_state("kv-tier restore requires single-rank sequence",
+                                     __FILE__, __LINE__);
+    }
+    if (dst.position + rec.state_position > dst.max_seq_len) {
+        return Status::out_of_range("kv-tier restore exceeds sequence max_seq_len",
+                                    __FILE__, __LINE__);
+    }
+    PagedKVPool& kv_pool = seqs.rank(0u).kv_pool();
+    std::vector<PageId> dst_pages;
+    dst_pages.reserve(rec.matched_pages);
+    for (uint32_t i = 0u; i < rec.matched_pages; ++i) {
+        auto page_res = kv_pool.allocate();
+        if (!page_res.ok()) {
+            (void)kv_pool.release_many(dst_pages);
+            return page_res.status();
+        }
+        dst_pages.push_back(page_res.release());
+    }
+    auto checkpoint = acquire_state_slot(stream);
+    if (!checkpoint.ok()) {
+        (void)kv_pool.release_many(dst_pages);
+        return checkpoint.status();
+    }
+    const uint32_t check_slot = checkpoint.value();
+    const KvTierTenantScope scope{
+        config_.kv_tier_tenant_id, config_.kv_tier_shared_namespace};
+    uint32_t ring_len = 0u;
+    uint32_t ring_next = 0u;
+    Status st = kv_tier_->restore_checkpoint(
+        scope, rec.tokens, rec.matched_pages, kv_tier_state_tag_, kv_pool,
+        dst_pages, cold_codec_, state_->host_slot_bytes_mut(check_slot),
+        ring_len, ring_next, stream);
+    if (!st.ok()) {
+        state_->release_checkpoint_slot(check_slot);
+        (void)kv_pool.release_many(dst_pages);
+        return st;
+    }
+    st = state_->restore_active(check_slot, seqs, stream);
+    if (st.ok() && ring != nullptr && ring->valid()) {
+        st = state_->load_ring_from_slot(check_slot, ring_len, ring_next, ring, stream);
+    }
+    const hipError_t sync_err = hipStreamSynchronize(stream);
+    state_->release_checkpoint_slot(check_slot);
+    if (!st.ok()) {
+        (void)kv_pool.release_many(dst_pages);
+        return st;
+    }
+    if (sync_err != hipSuccess) {
+        (void)kv_pool.release_many(dst_pages);
+        return Status::hip_error("kv-tier state restore sync",
+                                 hipGetErrorString(sync_err), __FILE__, __LINE__);
+    }
+    const std::size_t old_blocks = dst.block_table.size();
+    std::vector<uint8_t> owned(dst_pages.size(), 1u);
+    st = seqs.rank(0u).append_pages(dst_pages, owned, stream);
+    if (!st.ok()) {
+        if (dst.block_table.size() == old_blocks) {
+            (void)kv_pool.release_many(dst_pages);
+        }
+        return st;
+    }
+    st = seqs.rank(0u).commit_prefix(rec.state_position);
+    if (!st.ok()) {
+        (void)seqs.rank(0u).rollback_pages(0u, stream);
+        return st;
+    }
+    tier_hits_.erase(std::remove_if(
+        tier_hits_.begin(), tier_hits_.end(),
+        [entry_id](const TierHitRecord& item) { return item.entry_id == entry_id; }),
+        tier_hits_.end());
+    ++stats_.restores;
+    ++stats_.tier_restores;
     return Status::make_ok();
 }
 
@@ -1237,6 +1473,10 @@ Status PrefixCache::restore(
     SpecRingOut* ring) {
     if (!kv_ || !state_ || !aux_) {
         return Status::invalid_state("prefix cache is not ready", __FILE__, __LINE__);
+    }
+    constexpr uint64_t kTierEntryBit = 1ull << 63;
+    if ((entry_id & kTierEntryBit) != 0u) {
+        return restore_from_tier(entry_id, dst, stream, ring);
     }
     auto payload = kv_->payload_for(entry_id);
     if (!payload.ok()) return payload.status();
@@ -1304,6 +1544,38 @@ PrefixCacheStats PrefixCache::stats() const noexcept {
 
 std::size_t PrefixCache::reserved_bytes() const noexcept {
     return state_ != nullptr ? state_->host_bytes() : 0u;
+}
+
+Result<std::size_t> PrefixCache::drain_tier_l2_to_l3() {
+    if (kv_tier_ == nullptr) {
+        return Status::unsupported("kv-tier is not active on this PrefixCache",
+                                   __FILE__, __LINE__);
+    }
+    return kv_tier_->drain_l2_to_l3();
+}
+
+Status PrefixCache::evict_all_hot(hipStream_t stream) {
+    if (!kv_) return Status::make_ok();
+    while (kv_->evict_lru().ok()) {
+    }
+    (void)kv_->reclaim_pages(0u, 0x7FFFFFFFu);
+    tier_hits_.clear();
+    if (stream != nullptr) {
+        const hipError_t err = hipStreamSynchronize(stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("evict_all_hot sync", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
+Result<KvTierStats> PrefixCache::kv_tier_stats() const {
+    if (kv_tier_ == nullptr) {
+        return Status::unsupported("kv-tier is not active on this PrefixCache",
+                                   __FILE__, __LINE__);
+    }
+    return kv_tier_->stats();
 }
 
 }  // namespace runtime

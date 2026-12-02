@@ -34,6 +34,7 @@ KERNELS = {
     "src/shelf/models/inkling2/dspark.hip": "dspark_",
     "src/shelf/kernels/fused/moe/hybrid_decode.hip": "moe_hybrid_",
     "src/shelf/inference/execution/launch_final_rotate.hip": "final_gather_norm_rotate",
+    "src/shelf/inference/state/cold_page_codec.hip": "cold_page_transfer_kernel",
 }
 
 LIMITS = {
@@ -54,6 +55,7 @@ LIMITS = {
     "dspark_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "moe_hybrid_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "final_gather_norm_rotate": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "cold_page_transfer_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {

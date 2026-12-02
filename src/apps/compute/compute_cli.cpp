@@ -170,6 +170,9 @@ void compute_usage(const char* prog) {
     printf("  --prefix-cache-strategy MODE   radix | slot (default radix)\n");
     printf("  --prefix-cache-save-interval N  periodic checkpoint spacing in tokens;\n");
     printf("                                 0 = disable periodic checkpoints (default 16384)\n");
+    printf("  --kv-tier-dir PATH     optional L2/L3 kv-tier NVMe cache directory (default disabled)\n");
+    printf("  --kv-tier-l2-mib N     kv-tier L2 host RAM capacity in MiB (default 1024)\n");
+    printf("  --kv-tier-l3-mib N     kv-tier L3 NVMe capacity in MiB (default 8192)\n");
     printf("  --serve-stdio          serve JSON Lines generation requests on stdin/stdout\n");
     printf("  --help                 show this help\n");
 }
@@ -492,6 +495,18 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             if (!parse_uint(argv[++i], prefix_cache_save_interval) ||
                 prefix_cache_save_interval > 65536u) {
                 fprintf(stderr, "bad --prefix-cache-save-interval (expected 0..65536)\n");
+                return kComputeParseError;
+            }
+        } else if (std::strcmp(argv[i], "--kv-tier-dir") == 0 && i + 1 < argc) {
+            opt.kv_tier_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--kv-tier-l2-mib") == 0 && i + 1 < argc) {
+            if (!parse_uint(argv[++i], opt.kv_tier_l2_mib) || opt.kv_tier_l2_mib == 0) {
+                fprintf(stderr, "bad --kv-tier-l2-mib\n");
+                return kComputeParseError;
+            }
+        } else if (std::strcmp(argv[i], "--kv-tier-l3-mib") == 0 && i + 1 < argc) {
+            if (!parse_uint(argv[++i], opt.kv_tier_l3_mib) || opt.kv_tier_l3_mib == 0) {
+                fprintf(stderr, "bad --kv-tier-l3-mib\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--serve-stdio") == 0) {
