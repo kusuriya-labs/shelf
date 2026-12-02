@@ -1073,11 +1073,13 @@ Status append_committed(
         rows, position, decoder.stream);
 }
 
-Status gather_tree_path(DFlash2SpecDecoder& decoder, uint32_t position,
-                        std::span<const uint32_t> rows, uint32_t tap_row_begin = 0u) {
-    auto& pool = *decoder.sequence->kv_pool();
+}  // namespace
+
+Status gather_spec_kv_path(PagedSequenceState& sequence, uint32_t position,
+                           std::span<const uint32_t> rows, hipStream_t stream) {
+    auto& pool = *sequence.kv_pool();
     const uint32_t page_tokens = pool.page_tokens();
-    const auto& pages = decoder.sequence->block_table;
+    const auto& pages = sequence.block_table;
     const std::size_t heads = pool.kv_heads();
     const std::size_t width = heads * pool.head_dim();
     for (uint32_t dst_row = 0; dst_row < rows.size(); ++dst_row) {
@@ -1093,7 +1095,7 @@ Status gather_tree_path(DFlash2SpecDecoder& decoder, uint32_t position,
         const std::size_t dst_slot = dst_page * page_tokens + dst_pos % page_tokens;
         const std::size_t slots = static_cast<std::size_t>(pool.num_pages()) * page_tokens;
         const auto copy = [&](void* dst, const void* src, std::size_t bytes) -> Status {
-            const hipError_t err = hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, decoder.stream);
+            const hipError_t err = hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream);
             if (err != hipSuccess) return Status::hip_error("dflash2 tree gather", hipGetErrorString(err), __FILE__, __LINE__);
             return Status::make_ok();
         };
@@ -1132,12 +1134,27 @@ Status gather_tree_path(DFlash2SpecDecoder& decoder, uint32_t position,
                 return Status::unsupported("dflash2 tree KV dtype", __FILE__, __LINE__);
             }
         }
+    }
+    return Status::make_ok();
+}
+
+namespace {
+
+Status gather_tree_path(DFlash2SpecDecoder& decoder, uint32_t position,
+                        std::span<const uint32_t> rows, uint32_t tap_row_begin = 0u) {
+    const Status st = gather_spec_kv_path(*decoder.sequence, position, rows, decoder.stream);
+    if (!st.ok()) return st;
+    for (uint32_t dst_row = 0; dst_row < rows.size(); ++dst_row) {
+        const uint32_t src_row = rows[dst_row];
+        if (src_row == dst_row) continue;
         for (uint32_t t = 0; t < shelf::kernel::kDFlash2TargetTaps; ++t) {
             auto* tap = decoder.target->dflash_target_hidden[t].data<bf16_t>();
-            Status st = copy(tap + static_cast<std::size_t>(tap_row_begin + dst_row) * decoder.hidden_size,
-                             tap + static_cast<std::size_t>(tap_row_begin + src_row) * decoder.hidden_size,
-                             decoder.hidden_size * sizeof(bf16_t));
-            if (!st.ok()) return st;
+            const hipError_t err = hipMemcpyAsync(
+                tap + static_cast<std::size_t>(tap_row_begin + dst_row) * decoder.hidden_size,
+                tap + static_cast<std::size_t>(tap_row_begin + src_row) * decoder.hidden_size,
+                decoder.hidden_size * sizeof(bf16_t), hipMemcpyDeviceToDevice, decoder.stream);
+            if (err != hipSuccess) return Status::hip_error("tree tap gather", hipGetErrorString(err),
+                                                           __FILE__, __LINE__);
         }
     }
     return Status::make_ok();
@@ -2114,7 +2131,8 @@ Status build_batch_plans(
         plan.anchor = slot.anchor_token;
         plan.drafts = drafts;
         plan.proposal_drafts = std::max(drafts, std::min(slot.proposal_drafts, room_max));
-        if (plan.proposal_drafts > decoder->config.num_drafts) {
+        if (plan.proposal_drafts > plan.draft_tokens.size() ||
+            (slot.precomputed_drafts == nullptr && plan.proposal_drafts > decoder->config.num_drafts)) {
             return Status::invalid_argument("batch proposal exceeds draft capacity", __FILE__,
                                             __LINE__);
         }
@@ -2151,14 +2169,10 @@ Status build_batch_plans(
     preview.tree_mode = preview.tree_budget != 0u &&
         preview.tree_budget > plans.front().decoder->config.num_drafts + 1u &&
         std::none_of(slots.begin(), slots.end(), [](const auto& slot) {
-            return slot.disable_tree || slot.token_bitmask != nullptr || slot.precomputed_drafts != nullptr;
+            return slot.disable_tree || slot.token_bitmask != nullptr || slot.decoder->sampling.temperature != 0.0f;
+        }) && std::any_of(plans.begin(), plans.end(), [](const auto& plan) {
+            return plan.batched && plan.drafts != 0u && plan.slot.precomputed_drafts == nullptr;
         });
-    if (preview.tree_mode) {
-        for (const DFlash2SpecBatchPreparedSlot& plan : plans) {
-            if (plan.batched && plan.decoder->sampling.temperature != 0.0f)
-                return Status::unsupported("batch tree verification requires greedy sampling", __FILE__, __LINE__);
-        }
-    }
     bool bridge = !preview.tree_mode && context.verify_token_ids_device != nullptr &&
                   context.decision_staging_device != nullptr;
     if (bridge) {
@@ -2408,6 +2422,11 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
             DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
             if (!plan.batched) continue;
+            if (plan.slot.precomputed_drafts != nullptr || plan.drafts == 0u) {
+                plan.tree = make_dflash2_tree(plan.anchor,
+                    std::span(plan.draft_tokens.data(), plan.drafts), {}, 0u, plan.position);
+                continue;
+            }
             const uint32_t row = propose_requests.size() == 1u ? 0u : proposal_row + 1u;
             Status st = select_budget_tree(*plan.decoder, plan.anchor, plan.position, plan.max_tree_rows,
                 prepared.tree_budget, plan.drafts, row,
@@ -2498,6 +2517,8 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         uint32_t ancestor_cursor = 0u;
         for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
             if (!plan.batched) continue;
+            if (plan.tree.ancestor_positions.size() > context.tree_ancestors_host.size() - ancestor_cursor)
+                return Status::invalid_argument("batch tree ancestors exceed capacity", __FILE__, __LINE__);
             for (uint32_t j = 0; j < plan.total_rows; ++j) {
                 const uint32_t row = plan.row_begin + j;
                 const int32_t parent = plan.tree.parent[j];

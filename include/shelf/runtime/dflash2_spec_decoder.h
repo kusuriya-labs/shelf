@@ -26,6 +26,9 @@
 
 namespace shelf::runtime {
 
+Status gather_spec_kv_path(PagedSequenceState& sequence, uint32_t position,
+                           std::span<const uint32_t> rows, hipStream_t stream);
+
 constexpr uint32_t kDFlash2SpecMaxVerifyRows = 512u;
 
 constexpr uint32_t dflash2_session_rows(std::size_t block_size, uint32_t drafts,

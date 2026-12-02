@@ -483,6 +483,9 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
         const shelf::runtime::OnlineNgramStats ng = runtime.ngram_stats();
         printf("NGRAM_ROUNDS=%llu\n", static_cast<unsigned long long>(ng.rounds));
         printf("NGRAM_HITS=%llu\n", static_cast<unsigned long long>(ng.hits));
+        printf("NGRAM_SHARED_HITS=%llu\n", static_cast<unsigned long long>(ng.shared_hits));
+        printf("NGRAM_FIRST_SHARED_HITS=%llu\n", static_cast<unsigned long long>(ng.first_shared_hits));
+        printf("NGRAM_TREE_ROUNDS=%llu\n", static_cast<unsigned long long>(ng.tree_rounds));
         printf("NGRAM_ACCEPTED_DRAFTS=%llu\n",
                static_cast<unsigned long long>(ng.accepted_drafts));
         printf("NGRAM_MEAN_ACCEPTED=%.3f\n", ng.mean_accepted());

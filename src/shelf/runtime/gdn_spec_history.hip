@@ -5,6 +5,26 @@
 
 namespace shelf::runtime {
 
+std::size_t gdn_compact_log_bytes(const GdnStatePoolDeviceView& pool, uint32_t rows) noexcept {
+    return static_cast<std::size_t>(pool.num_gdn_states) * rows * pool.num_v_heads *
+        (pool.head_v + pool.head_k + 1u) * sizeof(float);
+}
+
+Result<GdnCompactLogDeviceView> create_gdn_compact_log(
+    gpu::GpuArena& arena, const GdnStatePoolDeviceView& pool, uint32_t rows) {
+    auto allocation = arena.allocate_aligned(gdn_compact_log_bytes(pool, rows), 256u);
+    if (!allocation.ok()) return allocation.status();
+    GdnCompactLogDeviceView log{};
+    log.a_layer_stride = static_cast<uint64_t>(rows) * pool.num_v_heads;
+    log.delta_layer_stride = log.a_layer_stride * pool.head_v;
+    log.k_layer_stride = log.a_layer_stride * pool.head_k;
+    log.delta = static_cast<float*>(allocation.release().data());
+    log.k = log.delta + pool.num_gdn_states * log.delta_layer_stride;
+    log.a = log.k + pool.num_gdn_states * log.k_layer_stride;
+    log.defer_state_store = 1u;
+    return log;
+}
+
 Result<GdnSpecHistory> create_gdn_spec_history(
     gpu::GpuArena& arena,
     const GdnStatePool& pool,

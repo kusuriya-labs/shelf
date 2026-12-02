@@ -8,6 +8,7 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
+#include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/runtime/state_types.h>
 #include <algorithm>
 #include <array>
@@ -62,6 +63,8 @@ ContinuousBatcher::ContinuousBatcher(
       config_(config),
       stream_(stream),
       capacity_(kv_pool.num_pages()) {
+    if (config_.ngram.enabled && env_flag_set("SHELF_NGRAM_SHARED_CACHE"))
+        shared_ngram_cache_ = std::make_unique<SharedNgramCache>();
 }
 
 ContinuousBatcher::~ContinuousBatcher() noexcept {
@@ -143,6 +146,7 @@ Result<uint64_t> ContinuousBatcher::submit(
     request.speculative_decode = speculative_decode;
     request.thinking = thinking;
     if (config_.ngram.enabled) {
+        request.ngram.bind_shared_cache(shared_ngram_cache_.get(), request.id);
         request.ngram.configure(config_.ngram);
         request.ngram.ingest_span(request.input_tokens);
     }
@@ -1006,7 +1010,7 @@ Result<StepResult> ContinuousBatcher::step() {
                         "ngram verify output count mismatch", __FILE__, __LINE__);
                 }
                 const Status st = commit_ngram_verify(
-                    request, scheduled,
+                    request, scheduled, static_cast<uint32_t>(&scheduled - target_plan.scheduled_requests.data()),
                     target_plan.token_ids.data() + scheduled.token_begin + 1u,
                     target_sampled + row);
                 if (!st.ok()) {
@@ -1499,9 +1503,27 @@ Result<StepResult> ContinuousBatcher::step() {
             if (!init.ok()) return init;
             for (const auto& rank : ngram_verify_.ranks) {
                 ExecuteBatchOptions options;
+                options.gdn_compact = rank.compact;
                 options.gdn_spec_history = gdn_spec_history_view(rank.history, rows);
                 options.use_verify_graph = plan.batch.num_requests == 1u &&
-                    (rows == 4u || rows == 8u || rows == 16u);
+                    (rows == 4u || rows == 8u || rows == 10u || rows == 16u);
+                if (!ngram_tree_.tokens.empty()) {
+                    NgramTreeMetadata meta{};
+                    std::copy(ngram_tree_.parent.begin(), ngram_tree_.parent.end(), meta.parents.begin());
+                    std::copy(ngram_tree_.rope_positions.begin(), ngram_tree_.rope_positions.end(), meta.rope.begin());
+                    meta.committed.fill(plan.scheduled_requests.front().prefix_tokens);
+                    std::copy(ngram_tree_.ancestor_offsets.begin(), ngram_tree_.ancestor_offsets.end(), meta.offsets.begin());
+                    std::copy(ngram_tree_.ancestor_positions.begin(), ngram_tree_.ancestor_positions.end(), meta.ancestors.begin());
+                    const auto err = hipMemcpy(rank.tree, &meta, sizeof(meta), hipMemcpyHostToDevice);
+                    if (err != hipSuccess) return Status::hip_error("ngram tree upload",
+                        hipGetErrorString(err), __FILE__, __LINE__);
+                    options.gdn_compact.force_tree_chunk = 1u;
+                    options.tree_row_parent = rank.tree->parents.data();
+                    options.rope_positions = rank.tree->rope.data();
+                    options.tree_committed_end_rows = rank.tree->committed.data();
+                    options.tree_anc_offsets = rank.tree->offsets.data();
+                    options.tree_anc_positions = rank.tree->ancestors.data();
+                }
                 verify_options.push_back(options);
             }
         }
@@ -1720,7 +1742,12 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         }
         prefix_save_prefill(request);
     };
-    const uint32_t tail_position = dflash2_prefill_tail_position(prompt_count, page_tokens);
+    const bool keep_tail_boundary = prefix_cache_ != nullptr || !config_.ngram.enabled ||
+        std::any_of(requests_.begin(), requests_.end(), [&](const RuntimeRequest& other) {
+            return &other != &request && other.state != RequestState::Finished;
+        });
+    const uint32_t tail_position = keep_tail_boundary
+        ? dflash2_prefill_tail_position(prompt_count, page_tokens) : 0u;
     const uint32_t first_checkpoint = request.prefix_save_position;
     const uint32_t second_checkpoint =
         tail_position != first_checkpoint ? tail_position : 0u;
@@ -1778,6 +1805,15 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
     if (host_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &state.host_start);
     state.adaptive_batch_size = dflash_.adaptive
         ? select_dflash2_adaptive(active, dflash_, config_, adaptive_round_) : 0u;
+    const uint32_t active_count = std::max(1u, static_cast<uint32_t>(active.size()));
+    uint32_t verify_rows_per_slot = std::min({dflash_.batch->max_rows,
+        executor_.config.max_scheduled_output_rows, config_.max_num_batched_tokens}) / active_count;
+    if (dflash_.batch->tree_budget != 0u)
+        verify_rows_per_slot = std::min(verify_rows_per_slot, 2u * dflash_.batch->tree_budget - 1u);
+    const uint32_t independent_limit = std::min<uint32_t>(
+        kMaxBlockSize - 1u, verify_rows_per_slot > 0u ? verify_rows_per_slot - 1u : 0u);
+    const uint32_t ngram_limit = dflash_.adaptive || active_count == 1u
+        ? std::max(dflash_.num_drafts, independent_limit) : dflash_.num_drafts;
     state.slots.clear();
     state.slot_requests.clear();
     state.slot_used_ngram.clear();
@@ -1813,12 +1849,15 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             ? std::min(remaining - 1u, seq_room - 1u)
             : 0u;
         const bool stochastic = request->sampling.temperature != 0.0f;
+        const auto hybrid_proposal = [&](uint32_t limit, uint32_t dflash_k) {
+            return request->ngram.propose_hybrid(std::min(limit, draft_room), dflash_k,
+                request->dflash->adaptive.expected_rate(stochastic),
+                static_cast<uint32_t>(active.size()), stochastic);
+        };
         bool adaptive_ngram_rescue = false;
         if (dflash_.adaptive && !request->structured_dflash && request->dflash->adaptive_rows == 0u) {
             if (config_.ngram.enabled && draft_room > 0u) {
-                const uint32_t k = std::min(request->dflash->adaptive.ceiling(state.adaptive_batch_size),
-                                            draft_room);
-                const OnlineNgramProposal prop = request->ngram.propose(k, stochastic);
+                const auto prop = hybrid_proposal(ngram_limit, 0u);
                 if (prop.hit) {
                     request->pending_ngram_proposal = prop;
                     adaptive_ngram_rescue = true;
@@ -1863,7 +1902,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             if (request->grammar_delayed) {
                 slot.stop_after_token = request->grammar_close_token;
                 if (config_.ngram.enabled && draft_room > 0u) {
-                    const OnlineNgramProposal prop = request->ngram.propose(slot.num_drafts, stochastic);
+                    const OnlineNgramProposal prop = hybrid_proposal(slot.num_drafts, slot.num_drafts);
                     if (prop.hit) {
                         request->pending_ngram_proposal = prop;
                         slot.precomputed_drafts = request->pending_ngram_proposal.tokens.data();
@@ -1875,12 +1914,12 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
                 continue;
             } else if (request->draft_mask_state == DraftMaskState::Idle) {
                 if (config_.ngram.enabled && draft_room > 0u) {
-                    const OnlineNgramProposal prop = request->ngram.propose(slot.num_drafts, stochastic);
+                    const OnlineNgramProposal prop = hybrid_proposal(slot.num_drafts, slot.num_drafts);
                     if (prop.hit) {
                         request->ngram.note_drafter_skipped();
                         request->ngram_round_active = true;
                         request->pending_drafts.assign(prop.tokens.begin(),
-                                                       prop.tokens.begin() + slot.num_drafts);
+                                                       prop.tokens.begin() + prop.count);
                         ++request->draft_round_id;
                         request->draft_mask_state = DraftMaskState::PendingMask;
                         request->waiting_for_token_bitmask = true;
@@ -1907,11 +1946,11 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             }
         } else if (config_.ngram.enabled && draft_room > 0u) {
             if (!adaptive_ngram_rescue) {
-                request->pending_ngram_proposal = request->ngram.propose(slot.num_drafts, stochastic);
+                request->pending_ngram_proposal = hybrid_proposal(ngram_limit, slot.num_drafts);
             }
             if (request->pending_ngram_proposal.hit) {
                 slot.precomputed_drafts = request->pending_ngram_proposal.tokens.data();
-                slot.disable_tree = true;
+                slot.num_drafts = request->pending_ngram_proposal.count;
                 request->ngram.note_drafter_skipped();
                 use_ngram_for_slot = true;
             }
@@ -1995,6 +2034,8 @@ Status ContinuousBatcher::commit_dflash2_round_output(
         if (dflash_.adaptive && !request.structured_dflash) {
             request.dflash->adaptive.observe(step.num_accepted, step.num_drafts,
                                              state.slot_used_ngram[i], state.adaptive_batch_size);
+        } else if (config_.ngram.enabled && !state.slot_used_ngram[i]) {
+            request.dflash->adaptive.observe_fixed(step.num_accepted, step.num_drafts);
         }
         if (state.slot_used_ngram[i]) {
             request.ngram.record_outcome(step.num_accepted);
@@ -2096,7 +2137,7 @@ Status ContinuousBatcher::execute_dflash2_standalone(
 
 Status ContinuousBatcher::ensure_ngram_verify_initialized() {
     if (ngram_verify_.initialized) return Status::make_ok();
-    const uint32_t drafts = config_.ngram.num_drafts == 0u ? 7u : config_.ngram.num_drafts;
+    const uint32_t drafts = config_.ngram.num_drafts == 0u ? 15u : config_.ngram.num_drafts;
     const uint32_t needed_rows = standalone_ngram_max_rows(executor_.config.max_scheduled_requests, drafts);
     std::vector<NgramVerifyRankBinding> bindings = ngram_verify_.bindings;
     if (bindings.empty()) {
@@ -2110,6 +2151,8 @@ Status ContinuousBatcher::ensure_ngram_verify_initialized() {
         rank.arena = binding.arena != nullptr ? binding.arena : ngram_verify_.arena;
         rank.stream = binding.stream != nullptr ? binding.stream : stream_;
         rank.device = binding.device;
+        rank.descriptors = binding.descriptors != nullptr ? binding.descriptors :
+            executor_.batch_context_storage.requests.data<DeviceRequestDescriptor>();
         if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u &&
             rank.pool->device_view().recurrent_base != nullptr) {
             if (rank.arena == nullptr) {
@@ -2123,7 +2166,21 @@ Status ContinuousBatcher::ensure_ngram_verify_initialized() {
                 shutdown_ngram_verify();
                 return scope.status();
             }
-            auto hist = create_gdn_spec_history(*rank.arena, *rank.pool, needed_rows, true);
+            const auto view = rank.pool->device_view();
+            rank.key_heads = (view.conv_dim - view.num_v_heads * view.head_v) / (2u * view.head_k);
+            auto log = create_gdn_compact_log(*rank.arena, view, needed_rows);
+            if (!log.ok()) {
+                shutdown_ngram_verify();
+                return log.status();
+            }
+            rank.compact = log.release();
+            auto meta = rank.arena->allocate_aligned(sizeof(NgramTreeMetadata), 256u);
+            if (!meta.ok()) {
+                shutdown_ngram_verify();
+                return meta.status();
+            }
+            rank.tree = static_cast<NgramTreeMetadata*>(meta.release().data());
+            auto hist = create_gdn_spec_history(*rank.arena, *rank.pool, needed_rows, false);
             if (!hist.ok()) {
                 shutdown_ngram_verify();
                 return hist.status();
@@ -2150,15 +2207,18 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
                                          const std::vector<RuntimeRequest*>& active,
                                          KVBankerState& kv) {
     const uint32_t count = plan.batch.num_requests;
-    const uint32_t configured_k = config_.ngram.num_drafts != 0u ? config_.ngram.num_drafts : 7u;
+    ngram_tree_ = {};
+    const uint32_t configured_k = config_.ngram.num_drafts != 0u ? config_.ngram.num_drafts : 15u;
     if (count >= kNgramDecodeOnlyBatchSize || plan.batch.num_decode_requests != count ||
         active.size() != count ||
         executor_.config.external_hidden_input || executor_.uses_qsa_state ||
         executor_.uses_ple_conv_state || configured_k > OnlineNgramProposal::kMaxDraftTokens) {
         return Status::make_ok();
     }
+    const uint32_t history_capacity = standalone_ngram_max_rows(
+        executor_.config.max_scheduled_requests, configured_k);
     const uint32_t budget = std::min({standalone_ngram_max_rows(count, configured_k),
-        config_.max_num_batched_tokens, executor_.config.max_scheduled_output_rows});
+        history_capacity, config_.max_num_batched_tokens, executor_.config.max_scheduled_output_rows});
     if (budget <= count) return Status::make_ok();
 
     const auto least_generated = std::min_element(active.begin(), active.end(),
@@ -2173,16 +2233,24 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         const uint32_t room = std::min({req.sequence.max_seq_len - position,
             req.max_new_tokens - req.generated_tokens, thinking_allowance(req)});
         uint32_t k = room > 1u ? std::min({configured_k, extra, room - 1u}) : 0u;
-        if (count == 1u && k != configured_k) k = 0u;
         req.pending_ngram_proposal.hit = false;
         if (k == 0u || req.token_bitmask != nullptr || req.dflash != nullptr ||
             (count >= 3u && req.generated_tokens - minimum > configured_k)) continue;
         const auto blocks = kv.processes[i].allocated_pages;
         const auto requested = additional_kv_pages(position, blocks, k + 1u, config_.page_tokens);
         if (requested != 0u && !can_grant_pages(kv, i, requested)) continue;
-        auto prop = req.ngram.propose(k, req.sampling.temperature != 0.0f);
+        auto prop = req.ngram.propose_standalone(k, req.sampling.temperature != 0.0f);
         if (!prop.hit) continue;
-        if (count > 1u) prop.count = prop.valid_drafts;
+        // 12 トークン以上の一致は最新の鎖がほぼ当たるため、深さの浅い木で受理長を削らない。
+        if (count == 1u && k >= 9u && prop.match_len < 12u && req.sampling.temperature == 0.0f &&
+            tp_batch_hook_ == nullptr && gdn_pool_.device_view().recurrent_base != nullptr &&
+            executor_.model.config->declared_model_type == "qwen3_5" &&
+            (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr ||
+             env_flag_set("SHELF_GDN_VERIFY_CHUNKED"))) {
+            ngram_tree_ = req.ngram.build_tree(req.pending_decode_token, position, 10u, prop);
+            if (!ngram_tree_.tokens.empty())
+                prop.count = static_cast<uint32_t>(ngram_tree_.tokens.size() - 1u);
+        }
         extra -= prop.count;
         const auto pages = additional_kv_pages(position,
             kv.processes[i].allocated_pages, prop.count + 1u, config_.page_tokens);
@@ -2208,7 +2276,9 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         tokens[0] = req->pending_decode_token;
         std::copy_n(prop.tokens.begin(), prop.count, tokens.begin() + 1);
         const auto rows = prop.count + 1u;
-        auto st = mixed.append_verify(&req->sequence, std::span(tokens.data(), rows),
+        const std::span<const int32_t> verify_tokens = ngram_tree_.tokens.empty()
+            ? std::span<const int32_t>(tokens.data(), rows) : std::span<const int32_t>(ngram_tree_.tokens);
+        auto st = mixed.append_verify(&req->sequence, verify_tokens,
                                       req->sequence.position, rows, req->sampling,
                                       req->generated_tokens);
         if (!st.ok()) return st;
@@ -2219,22 +2289,55 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
 }
 
 Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const ScheduledRequest& scheduled,
-                                             const int32_t* drafts, const int32_t* sampled) {
+                                             uint32_t request_index, const int32_t* drafts, const int32_t* sampled) {
     const uint32_t k = scheduled.num_tokens - 1u;
     SpecVerifyResult verify;
-    auto st = spec_greedy_accept(drafts, k, sampled, true, verify);
-    if (!st.ok()) return st;
+    DFlash2TreeWalk walk;
+    Status st = Status::make_ok();
+    if (ngram_tree_.tokens.empty()) {
+        st = spec_greedy_accept(drafts, k, sampled, true, verify);
+        if (!st.ok()) return st;
+    } else {
+        if (!walk_dflash2_tree(ngram_tree_.tokens, ngram_tree_.parent, std::span(sampled, k + 1u), walk))
+            return Status::invalid_state("invalid ngram tree", __FILE__, __LINE__);
+        for (size_t i = 1u; i < walk.rows.size(); ++i)
+            verify.emitted_tokens.push_back(ngram_tree_.tokens[walk.rows[i]]);
+        verify.emitted_tokens.push_back(walk.correction);
+        verify.num_accepted_drafts = static_cast<uint32_t>(walk.rows.size() - 1u);
+        verify.num_committed_target_tokens = static_cast<uint32_t>(walk.rows.size());
+    }
     spec_bound_result(verify, req.max_new_tokens - req.generated_tokens, config_.eos_token_ids);
     const uint32_t accepted = verify.num_accepted_drafts;
-    if (accepted < k) {
-        for (const auto& rank : ngram_verify_.ranks) {
-            if (!rank.history.initialized) continue;
-            auto scope = shelf::gpu::ScopedDevice::create(rank.device);
-            if (!scope.ok()) return scope.status();
-            st = restore_gdn_spec_history(*rank.pool, req.sequence.slot, rank.history,
-                                          scheduled.token_begin + accepted, rank.stream);
+    for (const auto& rank : ngram_verify_.ranks) {
+        if (!rank.history.initialized) continue;
+        auto scope = shelf::gpu::ScopedDevice::create(rank.device);
+        if (!scope.ok()) return scope.status();
+        const int32_t* replay = nullptr;
+        if (!walk.rows.empty()) {
+            const auto err = hipMemcpy(rank.tree->replay.data(), walk.rows.data(),
+                (accepted + 1u) * sizeof(int32_t), hipMemcpyHostToDevice);
+            if (err != hipSuccess) return Status::hip_error("ngram tree replay",
+                hipGetErrorString(err), __FILE__, __LINE__);
+            replay = rank.tree->replay.data();
+        }
+        const bool exact_replay = replay != nullptr || !kernel::gdn_recurrence_lossy_enabled() ||
+            (env_flag_set("SHELF_GDN_VERIFY_CHUNKED_EXACT") &&
+             (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr || env_flag_set("SHELF_GDN_VERIFY_CHUNKED")));
+        st = commit_gdn_compact_log(*rank.pool, req.sequence.slot, rank.compact,
+            rank.descriptors + request_index, accepted + 1u, rank.key_heads, rank.stream, replay, k + 1u, exact_replay);
+        if (!st.ok()) return st;
+        if (accepted < k) {
+            st = restore_gdn_spec_conv(*rank.pool, req.sequence.slot, rank.history,
+                                          scheduled.token_begin + (replay ? walk.rows[accepted] : accepted), rank.stream);
             if (!st.ok()) return st;
         }
+    }
+    if (!walk.rows.empty()) {
+        st = gather_spec_kv_path(req.sequence, scheduled.prefix_tokens,
+                                 std::span(walk.rows.data(), accepted + 1u), stream_);
+        if (!st.ok()) return st;
+    }
+    if (accepted < k) {
         req.sequence.position = scheduled.prefix_tokens + verify.num_committed_target_tokens;
         const uint32_t pages = kv_pages_for_tokens(req.sequence.position, config_.page_tokens);
         st = rollback_sequence_append(req.sequence, pages, stream_);

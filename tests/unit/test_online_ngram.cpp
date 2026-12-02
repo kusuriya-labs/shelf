@@ -47,8 +47,8 @@ void test_boundaries_and_min_match() {
     CHECK(greedy_hit.tokens[2] == 20);
     CHECK(greedy_hit.tokens[3] == 30);
     CHECK(greedy_hit.tokens[4] == 40);
-    CHECK(greedy_hit.tokens[5] == 40);
-    CHECK(greedy_hit.tokens[6] == 40);
+    CHECK(greedy_hit.tokens[5] == 50);
+    CHECK(greedy_hit.tokens[6] == 10);
 
     const OnlineNgramProposal stochastic_miss = matcher.propose(7u, true);
     CHECK(!stochastic_miss.hit);
@@ -196,6 +196,47 @@ void test_adaptive_cooldown() {
     CHECK(matcher.stats().cooldown_skips == 16u);
 }
 
+void test_shared_and_tree() {
+    OnlineNgramConfig cfg{};
+    cfg.enabled = true;
+    shelf::runtime::SharedNgramCache shared;
+    OnlineNgramMatcher writer(cfg), reader(cfg), isolated(cfg);
+    writer.bind_shared_cache(&shared, 1u);
+    reader.bind_shared_cache(&shared, 2u);
+    std::vector<int32_t> document(128);
+    for (uint32_t i = 0; i < document.size(); ++i) document[i] = 1000 + i;
+    writer.ingest_span(document);
+    reader.ingest_span(std::span(document).subspan(10u, 8u));
+    isolated.ingest_span(std::span(document).subspan(10u, 8u));
+    const auto proposal = reader.propose_standalone(15u);
+    CHECK(proposal.hit && proposal.tokens[0] == 1018);
+    CHECK(reader.stats().first_shared_hits == 1u);
+    CHECK(!isolated.propose_standalone(15u).hit);
+    OnlineNgramMatcher branches(cfg);
+    branches.ingest_span(std::vector<int32_t>{1,2,3,4,5,6,7,8,20,21,22,23,24,25,26,
+        1,2,3,4,5,6,7,8,30,31,32,33,34,35,36,1,2,3,4,5,6,7,8});
+    const auto chain = branches.propose_standalone(15u);
+    CHECK(chain.hit);
+    const auto tree = branches.build_tree(8, 100u, 10u, chain);
+    CHECK(branches.stats().proposed_drafts == 9u);
+    CHECK(tree.tokens.size() == 10u);
+    if (tree.tokens.size() != 10u) return;
+    for (int32_t token : {20, 30}) {
+        std::vector<int32_t> target(tree.tokens.size(), -1);
+        target[0] = token;
+        shelf::runtime::DFlash2TreeWalk walk;
+        CHECK(shelf::runtime::walk_dflash2_tree(tree.tokens, tree.parent, target, walk));
+        CHECK(walk.rows.size() == 2u);
+        CHECK(tree.rope_positions[walk.rows.back()] == 101u);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    for (int32_t i = 0; i < 65536; ++i) writer.ingest(i * 11);
+    const auto us = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - start).count() / 65536.0;
+    std::printf("shared_ngram update_us=%.4f\n", us);
+    CHECK(us < 2.0);
+}
+
 void test_microbenchmark() {
     OnlineNgramConfig cfg{};
     cfg.enabled = true;
@@ -271,11 +312,42 @@ int main() {
     CHECK(standalone_ngram_max_rows(8u, 7u) == 8u);
     CHECK(standalone_ngram_max_rows(8u, 15u) == 16u);
     CHECK(standalone_ngram_max_rows(16u, 15u) == 16u);
+    OnlineNgramConfig cfg{};
+    cfg.enabled = true;
+    OnlineNgramMatcher hybrid(cfg);
+    hybrid.ingest_span(std::vector<int32_t>{1,2,3,4,5,6,7,8,9,1,2,3,4});
+    CHECK(!hybrid.propose_hybrid(7, 7, 0.95, 1, false).hit);
+    CHECK(hybrid.propose_hybrid(7, 7, 0.8, 4, false).hit);
+    CHECK(hybrid.propose(7).way_matches == 1u);
+    CHECK(!hybrid.propose_standalone(15).hit);
+    cfg.min_match = 4u;
+    hybrid.configure(cfg);
+    CHECK(hybrid.propose_standalone(15).count == 15u);
+    hybrid.record_outcome(3u);
+    CHECK(hybrid.propose_standalone(15).count == 3u);
+    hybrid.record_outcome(4u);
+    CHECK(hybrid.propose_standalone(15).count == 15u);
+    hybrid.record_outcome(3u);
+    hybrid.ingest_span(std::vector<int32_t>{5,6,7});
+    CHECK(hybrid.propose_standalone(15).count == 15u);
+    CHECK(hybrid.propose_standalone(10).count == 7u);
+    for (int i = 0; i < 18; ++i) hybrid.ingest(i % 2);
+    CHECK(hybrid.propose_standalone(15).count == 15u);
+    CHECK(hybrid.propose_standalone(5).count == 3u);
+    CHECK(hybrid.propose_hybrid(15, 4, 1.0, 1, false).count == 15u);
+    CHECK(hybrid.propose_hybrid(7, 7, 0.8, 4, true).hit);
+    hybrid.record_outcome(0);
+    hybrid.record_outcome(0);
+    CHECK(!hybrid.propose(7).hit);
+    hybrid.ingest(0);
+    hybrid.ingest(1);
+    CHECK(hybrid.propose(7).hit);
     test_boundaries_and_min_match();
     test_longest_and_newest_priority();
     test_max_match_and_window_wraparound();
     test_hash_collisions();
     test_adaptive_cooldown();
+    test_shared_and_tree();
     test_microbenchmark();
     test_reset_reuse_and_stats_merge();
     return g_failures == 0 ? 0 : 1;

@@ -479,7 +479,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     const auto t_prefill_start = std::chrono::steady_clock::now();
     const uint32_t prompt_count = static_cast<uint32_t>(prompt_ids.size());
     const uint32_t tail_position =
-        runtime::dflash2_prefill_tail_position(prompt_count, impl.config_.page_tokens);
+        impl.config_.prefix_cache || !impl.config_.ngram.enabled
+            ? runtime::dflash2_prefill_tail_position(prompt_count, impl.config_.page_tokens) : 0u;
     auto prefill_result = runtime::dflash2_spec_prefill(
         decoder, prompt_ids.data(), prompt_count, 0u, 0u, {}, tail_position);
     if (!prefill_result.ok()) {
@@ -513,16 +514,16 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         if (impl.config_.ngram.enabled && !dflash2_tree && remaining > 1u &&
             position < decoder.sequence->max_seq_len) {
             const uint32_t room = decoder.sequence->max_seq_len - position;
-            const uint32_t eff_k = std::min({k, remaining - 1u, room - 1u});
+            const uint32_t eff_k = std::min({decoder_config.num_drafts, remaining - 1u, room - 1u});
             if (eff_k > 0u) {
-                prop = ngram.propose(eff_k, stochastic);
+                prop = ngram.propose_hybrid(eff_k, k, controller.expected_rate(stochastic), 1u, stochastic);
                 if (prop.hit) ngram.note_drafter_skipped();
             }
         }
         auto step_result = dflash2_tree
             ? runtime::dflash2_spec_step_tree(decoder, pending, remaining, k)
             : runtime::dflash2_spec_step(decoder, pending, remaining, 0u,
-                                        prop.hit ? prop.tokens.data() : nullptr, k);
+                                        prop.hit ? prop.tokens.data() : nullptr, prop.hit ? prop.count : k);
         if (!step_result.ok()) {
             (void)runtime::dflash2_spec_decoder_shutdown(decoder);
             (void)runtime::dflash2::dflash2_context_shutdown(context);
@@ -538,6 +539,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
             ++adaptive_rounds;
             ++adaptive_counts[step.num_drafts];
             controller.observe(step.num_accepted, step.num_drafts, prop.hit, 1u);
+        } else if (impl.config_.ngram.enabled && !prop.hit) {
+            controller.observe_fixed(step.num_accepted, step.num_drafts);
         }
         for (uint32_t i = 0; i < step.emitted_count; ++i) {
             result.generated_ids.push_back(step.emitted[i]);

@@ -642,11 +642,11 @@ std::size_t ComputeSession::drafter_reserve_bytes(
             pool.device_view().recurrent_base != nullptr && runtime::supports_ngram_history(pool.device_view())) {
             const uint32_t max_reqs = std::max(1u, state.config_.max_concurrent_requests);
             const uint32_t ngram_k =
-                state.config_.ngram.num_drafts != 0u ? state.config_.ngram.num_drafts : 7u;
+                state.config_.ngram.num_drafts != 0u ? state.config_.ngram.num_drafts : 15u;
             const uint32_t rows = runtime::standalone_ngram_max_rows(max_reqs, ngram_k);
             return static_cast<std::size_t>(rows) *
-                (runtime::spec_gdn_conv_bytes(pool) +
-                 runtime::spec_gdn_recurrent_bytes(pool)) +
+                runtime::spec_gdn_conv_bytes(pool) +
+                runtime::gdn_compact_log_bytes(pool.device_view(), rows) +
                 4096u;
         }
         return 0u;
@@ -972,7 +972,8 @@ Status ComputeSession::initialize_tensor_parallel() {
         for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
             auto& rank = state.tp_coordinator_->rank(static_cast<std::size_t>(r));
             rank_bindings.push_back(runtime::NgramVerifyRankBinding{
-                &rank.gdn_pool(), &rank.arena(), rank.stream(), rank.device_id()});
+                &rank.gdn_pool(), &rank.arena(), rank.stream(), rank.device_id(),
+                rank.executor().batch_context_storage.requests.data<runtime::DeviceRequestDescriptor>()});
         }
         const Status ngram_bind = state.batcher_->set_ngram_verify(&state.arena(), &rank_bindings);
         if (!ngram_bind.ok()) return ngram_bind;

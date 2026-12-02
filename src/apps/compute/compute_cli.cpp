@@ -154,7 +154,7 @@ void compute_usage(const char* prog) {
     printf("  --ngram                enable online n-gram / suffix speculative decoding\n");
     printf("                         (standalone verify when no drafter, or pre-gate hybrid\n");
     printf("                         with --dflash2-model-dir / --mtp)\n");
-    printf("  --ngram-drafts N       n-gram draft tokens per round (default 7; standalone\n");
+    printf("  --ngram-drafts N       maximum n-gram draft tokens per round (default 15; standalone\n");
     printf("                         supports 3, 7, or 15 with HIP Graph verify)\n");
     printf("  --ngram-min-match N    minimum suffix match length (0 = auto: 4 greedy,\n");
     printf("                         6 stochastic; default 0)\n");

@@ -41,6 +41,17 @@ struct DFlash2AdaptiveController {
         return current_k;
     }
 
+    double expected_rate(bool stochastic) const noexcept {
+        return rounds == 0u ? (stochastic ? 0.78 : 0.90) : acc_ema;
+    }
+
+    void observe_fixed(uint32_t accepted, uint32_t verified) {
+        if (verified == 0u || accepted > verified) return;
+        const double rate = static_cast<double>(accepted) / verified;
+        acc_ema = rounds == 0u ? rate : acc_ema + ema_alpha * (rate - acc_ema);
+        ++rounds;
+    }
+
     void observe(uint32_t accepted, uint32_t verified, bool used_ngram, uint32_t batch_size) {
         if (used_ngram || verified == 0u || verified != current_k || accepted > verified ||
             batch_size == 0u) return;

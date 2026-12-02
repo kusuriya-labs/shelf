@@ -95,6 +95,43 @@ static int controller_tests() {
     return g_failures;
 }
 
+static void mixed_tree_preview() {
+    namespace runtime = shelf::runtime;
+    runtime::Executor target{};
+    runtime::dflash2::DFlash2Executor drafter{};
+    runtime::dflash2::DFlash2ContextState context{};
+    runtime::PagedSequenceState sequence{};
+    sequence.max_seq_len = 64u;
+    runtime::DFlash2SpecDecoder decoder{};
+    decoder.target = &target;
+    decoder.draft = &drafter;
+    decoder.context = &context;
+    decoder.sequence = &sequence;
+    decoder.gdn_ranks.resize(1u);
+    decoder.config.num_drafts = 7u;
+    decoder.initialized = true;
+    runtime::DFlash2SpecBatchContext batch{};
+    batch.initialized = true;
+    batch.max_rows = 32u;
+    batch.tree_budget = 10u;
+    std::array<int32_t, 15> tokens{};
+    std::array<runtime::DFlash2SpecBatchSlot, 2> slots{};
+    for (auto& slot : slots) {
+        slot.decoder = &decoder;
+        slot.num_drafts = 7u;
+        slot.remaining_tokens = 32u;
+        slot.anchor_token = 1;
+    }
+    slots.front().precomputed_drafts = tokens.data();
+    slots.front().num_drafts = 15u;
+    auto preview = runtime::dflash2_spec_preview_batch(batch, slots, 0u);
+    check(preview.ok() && preview.value().tree_mode && preview.value().verify_rows == 24u,
+          "事前計算した長い鎖と DFlash2 の木を同じバッチに載せる");
+    slots.back().precomputed_drafts = tokens.data();
+    auto chains = runtime::dflash2_spec_preview_batch(batch, slots, 0u);
+    check(chains.ok() && !chains.value().tree_mode, "全スロットが事前計算済みなら線形検証する");
+}
+
 static int batch_tests() {
     rt::DFlash2BatcherStats stats;
     rt::DFlash2BatcherBinding binding;
@@ -177,6 +214,7 @@ int main(int argc, char** argv) {
     unsetenv("SHELF_DFLASH2_POLICY_MAX_SESSIONS");
     check(shelf::runtime::dflash2_policy_max_sessions() == 32u, "default capacity is c=32");
     controller_tests();
+    mixed_tree_preview();
     batch_tests();
     return g_failures ? 1 : 0;
 }

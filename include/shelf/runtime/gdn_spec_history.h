@@ -31,6 +31,10 @@ struct GdnSpecHistory {
     bool initialized = false;
 };
 
+std::size_t gdn_compact_log_bytes(const GdnStatePoolDeviceView& pool, uint32_t rows) noexcept;
+Result<GdnCompactLogDeviceView> create_gdn_compact_log(
+    gpu::GpuArena& arena, const GdnStatePoolDeviceView& pool, uint32_t rows);
+
 Result<GdnSpecHistory> create_gdn_spec_history(
     gpu::GpuArena& arena,
     const GdnStatePool& pool,

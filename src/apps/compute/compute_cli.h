@@ -56,7 +56,7 @@ struct ComputeOptions {
     unsigned long mtp_sink = 64;
     int mtp_stats = 1;
     bool ngram = false;
-    unsigned long ngram_drafts = 7;
+    unsigned long ngram_drafts = 15;
     unsigned long ngram_min_match = 0;
     unsigned long ngram_max_match = 32;
     int ngram_stats = 1;

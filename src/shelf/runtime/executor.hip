@@ -1097,7 +1097,7 @@ Result<PendingBatch> submit_co_batch(
         options.tree_committed_end != 0u || options.rope_positions != nullptr ||
         options.tree_row_parent != nullptr || options.tree_committed_end_rows != nullptr;
     const bool graph_tree_supported = !tree_batch ||
-        (dflash_target && exec_role == ::shelf::runtime::ExecutionRole::Verify && R == 1u &&
+        (use_verify_slot_cache && exec_role == ::shelf::runtime::ExecutionRole::Verify && R == 1u &&
          options.tree_anc_offsets != nullptr && options.tree_anc_positions != nullptr &&
          options.tree_committed_end_rows != nullptr &&
          options.tree_row_parent != nullptr && options.rope_positions != nullptr);

@@ -43,6 +43,7 @@ struct NgramVerifyRankBinding {
     gpu::GpuArena* arena = nullptr;
     hipStream_t stream = nullptr;
     int device = 0;
+    const DeviceRequestDescriptor* descriptors = nullptr;
 };
 
 
@@ -226,7 +227,7 @@ class ContinuousBatcher {
     Status plan_ngram_round(SchedulePlan& plan, const std::vector<RuntimeRequest*>& active,
                             KVBankerState& kv);
     Status commit_ngram_verify(RuntimeRequest& request, const ScheduledRequest& scheduled,
-                               const int32_t* drafts, const int32_t* sampled);
+                               uint32_t request_index, const int32_t* drafts, const int32_t* sampled);
 
     KVBankerState build_kv_banker_state() const;
 
@@ -245,12 +246,25 @@ class ContinuousBatcher {
     uint64_t adaptive_round_ = 0;
     uint32_t prefill_chunks_since_decode_ = 0;
 
+    struct NgramTreeMetadata {
+        std::array<int32_t, 16> parents;
+        std::array<uint32_t, 16> rope;
+        std::array<uint32_t, 16> committed;
+        std::array<uint32_t, 17> offsets;
+        std::array<uint32_t, 136> ancestors;
+        std::array<int32_t, 16> replay;
+    };
+    DFlash2Tree ngram_tree_;
     struct NgramVerifyRankState {
         GdnStatePool* pool = nullptr;
         gpu::GpuArena* arena = nullptr;
         hipStream_t stream = nullptr;
         int device = 0;
         GdnSpecHistory history{};
+        GdnCompactLogDeviceView compact{};
+        NgramTreeMetadata* tree = nullptr;
+        const DeviceRequestDescriptor* descriptors = nullptr;
+        uint32_t key_heads = 0u;
     };
     struct NgramVerifyState {
         gpu::GpuArena* arena = nullptr;
@@ -258,6 +272,7 @@ class ContinuousBatcher {
         std::vector<NgramVerifyRankState> ranks{};
         bool initialized = false;
     } ngram_verify_{};
+    std::unique_ptr<SharedNgramCache> shared_ngram_cache_;
     OnlineNgramStats completed_ngram_stats_{};
 
     uint64_t next_id_ = 0;

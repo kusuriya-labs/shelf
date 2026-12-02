@@ -1,5 +1,6 @@
 #include <shelf/runtime/online_ngram.h>
 
+#include <shelf/runtime/dflash2/dflash2_tree_budget.h>
 #include <shelf/kernels/optimized/linear/config.h>
 
 #include <algorithm>
@@ -22,6 +23,24 @@ void push_bucket_entry(uint32_t* bucket, uint32_t pos_plus_one) noexcept {
     bucket[0] = pos_plus_one;
 }
 
+}
+
+SharedNgramCache::SharedNgramCache() : entries_(1u << 18u) {}
+
+uint32_t SharedNgramCache::index(const Prefix& prefix) noexcept {
+    uint64_t hash = 0u;
+    for (int32_t token : prefix) hash = hash * 1099511628211ull + static_cast<uint32_t>(token);
+    return static_cast<uint32_t>(splitmix64(hash)) & ((1u << 18u) - 1u);
+}
+
+void SharedNgramCache::insert(uint64_t owner, const Prefix& prefix, const Suffix& suffix) noexcept {
+    entries_[index(prefix)] = {owner, prefix, suffix};
+}
+
+const SharedNgramCache::Suffix* SharedNgramCache::find(uint64_t owner, const Prefix& prefix) const noexcept {
+    const auto& entry = entries_[index(prefix)];
+    return entry.owner != UINT64_MAX && entry.owner != owner && entry.prefix == prefix
+        ? &entry.suffix : nullptr;
 }
 
 uint32_t standalone_ngram_max_rows(uint32_t requests, uint32_t drafts) noexcept {
@@ -53,9 +72,14 @@ void OnlineNgramMatcher::reset() noexcept {
         std::fill(buckets2_.begin(), buckets2_.end(), 0u);
         std::fill(buckets4_.begin(), buckets4_.end(), 0u);
     }
+    matches_ = 0u;
     total_tokens_ = 0u;
     consecutive_zero_accepts_ = 0u;
     cooldown_remaining_ = 0u;
+    last_accepted_ = UINT32_MAX;
+    held_ = {};
+    held_matched_ = 0u;
+    shadow_rates_.fill(-1.0);
     stats_ = {};
 }
 
@@ -77,9 +101,29 @@ uint32_t OnlineNgramMatcher::bucket_index_4(int32_t a, int32_t b, int32_t c, int
 }
 
 void OnlineNgramMatcher::push_token_unlocked(int32_t token_id) noexcept {
+    if (held_.hit) {
+        const bool correct = held_.tokens[held_matched_] == token_id;
+        if (correct && ++held_matched_ >= std::min(2u, held_.count)) cooldown_remaining_ = 0u;
+        if (!correct || held_matched_ == held_.count) {
+            auto& rate = shadow_rates_[held_.match_len >= 8u];
+            const double observed = static_cast<double>(held_matched_) / held_.count;
+            rate = rate < 0.0 ? observed : rate + 0.25 * (observed - rate);
+            held_.hit = false;
+        }
+    }
     const uint64_t pos = total_tokens_;
     ring_[pos & kWindowMask] = token_id;
     total_tokens_ = pos + 1u;
+    constexpr auto span = SharedNgramCache::kPrefix + SharedNgramCache::kSuffix;
+    if (shared_ && total_tokens_ >= span) {
+        SharedNgramCache::Prefix prefix;
+        SharedNgramCache::Suffix suffix;
+        const uint64_t begin = total_tokens_ - span;
+        for (uint32_t i = 0; i < prefix.size(); ++i) prefix[i] = ring_[(begin + i) & kWindowMask];
+        for (uint32_t i = 0; i < suffix.size(); ++i)
+            suffix[i] = ring_[(begin + prefix.size() + i) & kWindowMask];
+        shared_->insert(owner_, prefix, suffix);
+    }
 
     const uint32_t encoded_pos = static_cast<uint32_t>(pos + 1u);
     if (pos >= 1u) {
@@ -145,6 +189,7 @@ uint32_t OnlineNgramMatcher::match_backward_len(uint64_t end_pos, uint64_t cand_
 }
 
 OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stochastic) {
+    matches_ = 0u;
     OnlineNgramProposal out{};
     if (!config_.enabled || num_drafts == 0u ||
         num_drafts > OnlineNgramProposal::kMaxDraftTokens) {
@@ -154,12 +199,10 @@ OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stocha
     const auto start_tp = std::chrono::steady_clock::now();
     ++stats_.rounds;
 
-    if (cooldown_remaining_ > 0u) {
+    const bool cooling = cooldown_remaining_ != 0u;
+    if (cooling) {
         --cooldown_remaining_;
         ++stats_.cooldown_skips;
-        const auto end_tp = std::chrono::steady_clock::now();
-        stats_.cpu_us_total += std::chrono::duration<double, std::micro>(end_tp - start_tp).count();
-        return out;
     }
 
     ensure_storage();
@@ -177,6 +220,8 @@ OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stocha
 
     uint32_t best_len = 0u;
     uint64_t best_cand = 0u;
+    auto& positions = positions_;
+    auto& matches = matches_;
 
     auto eval_bucket = [&](const uint32_t* bucket) {
         for (uint32_t w = 0u; w < kBucketWays; ++w) {
@@ -184,8 +229,12 @@ OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stocha
             if (encoded == 0u) break;
             const uint64_t cand_pos = static_cast<uint64_t>(encoded) - 1u;
             if (cand_pos >= end_pos || cand_pos < oldest_valid) continue;
+            if (std::find(positions.begin(), positions.begin() + matches, cand_pos) !=
+                positions.begin() + matches) continue;
             const uint32_t mlen = match_backward_len(end_pos, cand_pos, oldest_valid, max_match);
             if (mlen >= min_match) {
+                lengths_[matches] = mlen;
+                positions[matches++] = cand_pos;
                 if (mlen > best_len || (mlen == best_len && cand_pos > best_cand)) {
                     best_len = mlen;
                     best_cand = cand_pos;
@@ -212,17 +261,44 @@ OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stocha
         if (valid > 0u) {
             out.hit = true;
             out.match_len = best_len;
+            for (uint32_t i = 0u; i < matches; ++i) {
+                if (ring_[(positions[i] + 1u) & kWindowMask] ==
+                    ring_[(best_cand + 1u) & kWindowMask]) ++out.way_matches;
+            }
             out.valid_drafts = valid;
             out.count = num_drafts;
             for (uint32_t j = 0u; j < valid; ++j) {
                 out.tokens[j] = ring_[(best_cand + 1u + j) & kWindowMask];
             }
-            const int32_t pad_tok = out.tokens[valid - 1u];
             for (uint32_t j = valid; j < num_drafts; ++j) {
-                out.tokens[j] = pad_tok;
+                out.tokens[j] = out.tokens[j - valid];
             }
+        }
+    } else if (shared_ && total_tokens_ >= SharedNgramCache::kPrefix &&
+               min_match <= SharedNgramCache::kPrefix && max_match >= SharedNgramCache::kPrefix) {
+        SharedNgramCache::Prefix prefix;
+        for (uint32_t i = 0; i < prefix.size(); ++i)
+            prefix[i] = ring_[(total_tokens_ - prefix.size() + i) & kWindowMask];
+        if (const auto* suffix = shared_->find(owner_, prefix)) {
+            out.hit = true;
+            out.match_len = prefix.size();
+            out.way_matches = 1u;
+            out.count = std::min(num_drafts, SharedNgramCache::kSuffix);
+            out.valid_drafts = out.count;
+            std::copy_n(suffix->begin(), out.count, out.tokens.begin());
+            if (!cooling) {
+                ++stats_.shared_hits;
+                if (stats_.rounds == 1u) ++stats_.first_shared_hits;
+            }
+        }
+    }
+    if (out.hit) {
+        if (cooling) {
+            hold(out);
+            out.hit = false;
+        } else {
             ++stats_.hits;
-            stats_.proposed_drafts += num_drafts;
+            stats_.proposed_drafts += out.count;
         }
     }
 
@@ -231,8 +307,116 @@ OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stocha
     return out;
 }
 
+void OnlineNgramMatcher::hold(const OnlineNgramProposal& proposal) noexcept {
+    if (!held_.hit) {
+        held_ = proposal;
+        held_matched_ = 0u;
+    }
+}
+
+OnlineNgramProposal OnlineNgramMatcher::propose_standalone(uint32_t limit, bool stochastic) {
+    auto proposal = propose(limit, stochastic);
+    if (!proposal.hit) return proposal;
+    limit = proposal.count;
+    if (config_.min_match == 0u && proposal.match_len == 4u && proposal.way_matches == 1u &&
+        stats_.accepted_drafts == 0u && shadow_rates_[0] <= 0.0) {
+        hold(proposal);
+        --stats_.hits;
+        stats_.proposed_drafts -= limit;
+        return {};
+    }
+    const bool medium = proposal.match_len >= 6u || proposal.way_matches > 1u;
+    // 直前ラウンドが短一致の上限 3 を超えて受理した（または履歴がない）なら、反復区間とみて短一致も伸ばす。
+    const bool repeating = last_accepted_ > 3u;
+    const uint32_t available = std::min(limit, medium || repeating ? 15u : 3u);
+    proposal.count = available >= 15u ? 15u : (available >= 7u ? 7u : std::min(available, 3u));
+    proposal.valid_drafts = std::min(proposal.valid_drafts, proposal.count);
+    stats_.proposed_drafts -= limit - proposal.count;
+    return proposal;
+}
+
+OnlineNgramProposal OnlineNgramMatcher::propose_hybrid(uint32_t limit, uint32_t dflash_k,
+                                                       double dflash_rate, uint32_t batch_size,
+                                                       bool stochastic) {
+    auto proposal = propose(limit, stochastic);
+    if (!proposal.hit || dflash_k == 0u) return proposal;
+    limit = proposal.count;
+    const bool strong = proposal.match_len >= 12u;
+    const uint32_t count = strong ? limit : std::min(limit, dflash_k);
+    const double prior = std::min(0.98, 0.32 + 0.04 * proposal.match_len +
+                                        0.07 * (proposal.way_matches - 1u));
+    const double shadow = shadow_rates_[proposal.match_len >= 8u];
+    const double rate = shadow < 0.0 ? prior : 0.75 * prior + 0.25 * shadow;
+    const double expected = rate * count;
+    const double verify_share = batch_size >= 4u ? 0.66 : (stochastic ? 0.73 : 44.0 / 54.0);
+    if (1.0 + expected < verify_share * (1.0 + std::min(dflash_k, limit) * dflash_rate)) {
+        hold(proposal);
+        --stats_.hits;
+        stats_.proposed_drafts -= limit;
+        return {};
+    }
+    stats_.proposed_drafts -= limit - count;
+    proposal.count = count;
+    proposal.valid_drafts = std::min(proposal.valid_drafts, count);
+    return proposal;
+}
+
+DFlash2Tree OnlineNgramMatcher::build_tree(int32_t anchor, uint32_t position, uint32_t budget,
+                                           const OnlineNgramProposal& chain) {
+    DFlash2Tree tree;
+    if (!chain.hit || matches_ < 2u || budget != 10u) return tree;
+    const uint32_t depth = 7u;
+    const auto longest = *std::max_element(lengths_.begin(), lengths_.begin() + matches_);
+    const auto competitive = [this, longest](uint32_t way) {
+        return lengths_[way] + 2u >= longest;
+    };
+    const auto continuation = [&](uint32_t way, uint32_t offset) {
+        const auto period = total_tokens_ - 1u - positions_[way];
+        return ring_[(positions_[way] + 1u + offset % period) & kWindowMask];
+    };
+    bool diverges = false;
+    uint32_t best = 0u;
+    while (lengths_[best] != longest) ++best;
+    for (uint32_t way = 0u; way < matches_ && !diverges; ++way) {
+        if (way == best || !competitive(way)) continue;
+        for (uint32_t i = 0u; i < depth; ++i)
+            if (continuation(way, i) != continuation(best, i)) { diverges = true; break; }
+    }
+    if (!diverges) return tree;
+    const auto candidates = [&](uint32_t level, int32_t) {
+        std::vector<DFlash2TreeCandidate> options;
+        double sum = 0.0;
+        for (uint32_t w = 0; w < matches_; ++w) {
+            if (!competitive(w)) continue;
+            auto row = tree.tokens.size() - 1u;
+            bool prefix = true;
+            for (uint32_t j = level; j > 0u; --j) {
+                if (tree.tokens[row] != continuation(w, j - 1u)) { prefix = false; break; }
+                row = static_cast<size_t>(tree.parent[row]);
+            }
+            if (!prefix) continue;
+            const int32_t token = continuation(w, level);
+            const double weight = static_cast<double>(lengths_[w]) * lengths_[w];
+            auto it = std::find_if(options.begin(), options.end(),
+                [token](const auto& edge) { return edge.token == token; });
+            if (it == options.end()) options.push_back({token, weight});
+            else it->probability += weight;
+            sum += weight;
+        }
+        for (auto& edge : options) edge.probability /= sum;
+        return options;
+    };
+    if (!make_budgeted_dflash2_tree(anchor, budget, depth, position, candidates, tree) ||
+        tree.tokens.size() != budget || tree.tokens.size() <= depth + 1u) return {};
+    stats_.proposed_drafts -= chain.count;
+    stats_.proposed_drafts += tree.tokens.size() - 1u;
+    ++stats_.tree_rounds;
+    return tree;
+}
+
 void OnlineNgramMatcher::record_outcome(uint32_t accepted_drafts) noexcept {
     stats_.accepted_drafts += accepted_drafts;
+    last_accepted_ = accepted_drafts;
     if (accepted_drafts == 0u) {
         ++consecutive_zero_accepts_;
         if (config_.cooldown_threshold > 0u &&

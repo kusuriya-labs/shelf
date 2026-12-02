@@ -1761,6 +1761,9 @@ void ServeController::write_final_stats() {
         }
         fprintf(stderr, "NGRAM_ROUNDS=%llu\n", static_cast<unsigned long long>(ng.rounds));
         fprintf(stderr, "NGRAM_HITS=%llu\n", static_cast<unsigned long long>(ng.hits));
+        fprintf(stderr, "NGRAM_SHARED_HITS=%llu\n", static_cast<unsigned long long>(ng.shared_hits));
+        fprintf(stderr, "NGRAM_FIRST_SHARED_HITS=%llu\n", static_cast<unsigned long long>(ng.first_shared_hits));
+        fprintf(stderr, "NGRAM_TREE_ROUNDS=%llu\n", static_cast<unsigned long long>(ng.tree_rounds));
         fprintf(stderr, "NGRAM_ACCEPTED_DRAFTS=%llu\n",
                 static_cast<unsigned long long>(ng.accepted_drafts));
         fprintf(stderr, "NGRAM_MEAN_ACCEPTED=%.3f\n", ng.mean_accepted());

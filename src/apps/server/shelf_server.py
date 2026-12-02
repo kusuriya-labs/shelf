@@ -646,8 +646,8 @@ def parse_args(argv=None):
                         help="MTP の draft tokens per round（default 4）")
     parser.add_argument("--ngram", action="store_true",
                         help="online n-gram / suffix 投機的デコードを有効にする")
-    parser.add_argument("--ngram-drafts", type=int, default=7,
-                        help="n-gram の draft tokens per round（default 7、単独時は 3/7/15）")
+    parser.add_argument("--ngram-drafts", type=int, default=15,
+                        help="n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15）")
     parser.add_argument("--ngram-min-match", type=int, default=None,
                         help="最小一致長（未指定時は自動: greedy 4 / stochastic 6）")
     parser.add_argument("--ngram-max-match", type=int, default=None,

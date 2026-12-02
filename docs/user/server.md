@@ -111,7 +111,7 @@ Ready.
 | `--mtp` | checkpoint の MTP block を drafter として使う（複数 request を同時に処理する） |
 | `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 4） |
 | `--ngram` | online n-gram / suffix 投機的デコードを有効にする |
-| `--ngram-drafts NGRAM_DRAFTS` | n-gram の draft tokens per round（default 7、単独時は 3/7/15） |
+| `--ngram-drafts NGRAM_DRAFTS` | n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15） |
 | `--ngram-min-match NGRAM_MIN_MATCH` | 最小一致長（未指定時は自動: greedy 4 / stochastic 6） |
 | `--ngram-max-match NGRAM_MAX_MATCH` | 最大一致長（default 32） |
 | `--ngram-stats {0,1}` | online n-gram 統計出力の有効化 0\|1（default 1） |
@@ -852,6 +852,8 @@ strict tools の stream は完成した tool call をまとめて送る。生成
 フォールバックする。`--ngram` 併用時は非制約・制約付きいずれのリクエストでも N-gram ヒット時に DFlash2 / MTP の draft forward をスキップして同じ verify 経路へ合流する（[online_ngram.md](../developer/online_ngram.md)）。
 
 `--ngram` 単独でサーブすると、同時に処理している要求数に応じて検証する候補数を自動調整する。8 件以上の間は通常のバッチ decode を使い、要求が減ると投機を再開する。設定値と統計の意味は [compute の N-gram 設定](compute.md) を参照。
+
+同じサーバーの連続要求で過去の出力を再利用するには、起動時に `SHELF_NGRAM_SHARED_CACHE=1` を指定する。同じバッチャーの全要求が共有範囲となる。既定では履歴は要求単位で独立する。
 
 ## PLaMo 3 Translate
 

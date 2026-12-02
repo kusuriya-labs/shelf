@@ -1,5 +1,7 @@
 #pragma once
 
+#include <shelf/runtime/dflash2/dflash2_tree.h>
+
 #include <array>
 #include <cstdint>
 #include <span>
@@ -23,6 +25,9 @@ struct OnlineNgramStats {
     uint64_t accepted_drafts = 0u;
     uint64_t proposed_drafts = 0u;
     uint64_t dflash_skipped = 0u;
+    uint64_t shared_hits = 0u;
+    uint64_t first_shared_hits = 0u;
+    uint64_t tree_rounds = 0u;
     uint64_t cooldown_skips = 0u;
     double cpu_us_total = 0.0;
 
@@ -41,6 +46,9 @@ struct OnlineNgramStats {
         accepted_drafts += other.accepted_drafts;
         proposed_drafts += other.proposed_drafts;
         dflash_skipped += other.dflash_skipped;
+        shared_hits += other.shared_hits;
+        first_shared_hits += other.first_shared_hits;
+        tree_rounds += other.tree_rounds;
         cooldown_skips += other.cooldown_skips;
         cpu_us_total += other.cpu_us_total;
         return *this;
@@ -52,6 +60,7 @@ struct OnlineNgramProposal {
 
     bool hit = false;
     uint32_t match_len = 0u;
+    uint32_t way_matches = 0u;
     uint32_t valid_drafts = 0u;
     uint32_t count = 0u;
     std::array<int32_t, kMaxDraftTokens> tokens{};
@@ -61,9 +70,30 @@ inline constexpr uint32_t kNgramDecodeOnlyBatchSize = 8u;
 
 uint32_t standalone_ngram_max_rows(uint32_t requests, uint32_t drafts) noexcept;
 
+class SharedNgramCache {
+public:
+    static constexpr uint32_t kPrefix = 8u;
+    static constexpr uint32_t kSuffix = 15u;
+    using Prefix = std::array<int32_t, kPrefix>;
+    using Suffix = std::array<int32_t, kSuffix>;
+
+    SharedNgramCache();
+    void insert(uint64_t owner, const Prefix& prefix, const Suffix& suffix) noexcept;
+    const Suffix* find(uint64_t owner, const Prefix& prefix) const noexcept;
+
+private:
+    struct Entry {
+        uint64_t owner = UINT64_MAX;
+        Prefix prefix{};
+        Suffix suffix{};
+    };
+    static uint32_t index(const Prefix& prefix) noexcept;
+    std::vector<Entry> entries_;
+};
+
 class OnlineNgramMatcher {
 public:
-    static constexpr uint32_t kWindowCapacity = 32768u;
+    static constexpr uint32_t kWindowCapacity = 131072u;
     static constexpr uint32_t kWindowMask = kWindowCapacity - 1u;
     static constexpr uint32_t kBucketCount = 16384u;
     static constexpr uint32_t kBucketMask = kBucketCount - 1u;
@@ -72,6 +102,12 @@ public:
     OnlineNgramMatcher() = default;
     explicit OnlineNgramMatcher(const OnlineNgramConfig& config);
 
+    void bind_shared_cache(SharedNgramCache* cache, uint64_t owner) noexcept {
+        shared_ = cache;
+        owner_ = owner;
+    }
+    DFlash2Tree build_tree(int32_t anchor, uint32_t position, uint32_t budget,
+                           const OnlineNgramProposal& chain);
     void configure(const OnlineNgramConfig& config);
     void reset() noexcept;
 
@@ -82,6 +118,9 @@ public:
 
     OnlineNgramProposal propose(uint32_t num_drafts, bool stochastic = false);
 
+    OnlineNgramProposal propose_standalone(uint32_t limit, bool stochastic = false);
+    OnlineNgramProposal propose_hybrid(uint32_t limit, uint32_t dflash_k, double dflash_rate,
+                                       uint32_t batch_size, bool stochastic);
     void record_outcome(uint32_t accepted_drafts) noexcept;
     void note_drafter_skipped() noexcept { ++stats_.dflash_skipped; }
 
@@ -108,6 +147,16 @@ private:
     uint64_t total_tokens_ = 0u;
     uint32_t consecutive_zero_accepts_ = 0u;
     uint32_t cooldown_remaining_ = 0u;
+    uint32_t last_accepted_ = UINT32_MAX;
+    void hold(const OnlineNgramProposal& proposal) noexcept;
+    OnlineNgramProposal held_{};
+    uint32_t held_matched_ = 0u;
+    std::array<double, 2> shadow_rates_{-1.0, -1.0};
+    SharedNgramCache* shared_ = nullptr;
+    uint64_t owner_ = 0u;
+    std::array<uint64_t, 2u * kBucketWays> positions_{};
+    std::array<uint32_t, 2u * kBucketWays> lengths_{};
+    uint32_t matches_ = 0u;
     bool initialized_ = false;
 };
 
