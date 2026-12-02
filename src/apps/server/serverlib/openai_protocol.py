@@ -20,6 +20,7 @@ from shelf_chat.codec import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS
 
 CHAT_TEMPLATE_KWARGS = ("enable_thinking", "preserve_thinking")
 TRANSLATION_TEMPLATE_KWARGS = ("target_lang", "source_lang", "context", "glossary", "form")
+MESSAGE_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
 
 DEFAULT_MAX_NEW_TOKENS = 4096
 
@@ -215,7 +216,7 @@ def normalize_tools(raw_tools) -> list[dict] | None:
             )
 
         fn = tool.get("function")
-        if not isinstance(fn, dict) or not fn.get("name"):
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             raise OpenAIProtocolError(
                 "tool function name is required",
                 param=f"tools[{index}].function.name",
@@ -235,7 +236,7 @@ def normalize_tools(raw_tools) -> list[dict] | None:
         if fn.get("strict") is True:
             from .structured_output import validate_tool_schema
             name = fn["name"]
-            if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None:
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None:
                 raise OpenAIProtocolError("invalid function name", param=f"tools[{index}].function.name")
             validate_tool_schema(fn.get("parameters"), f"tools[{index}].function.parameters")
         else:
@@ -250,7 +251,7 @@ def normalize_tools(raw_tools) -> list[dict] | None:
 
     if any(t["function"].get("strict") for t in result):
         names = [t["function"]["name"] for t in result]
-        if (any(not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None for name in names)
+        if (any(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None for name in names)
                 or len(set(names)) != len(names)):
             raise OpenAIProtocolError("strict tools require unique valid function names", param="tools", code="unsupported_parameter")
     return result
@@ -392,6 +393,31 @@ def parse_stop(value) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _validate_message_tool_calls(message: dict) -> list[dict]:
+    calls = message.get("tool_calls") or []
+    if not calls:
+        return []
+    if not isinstance(calls, list):
+        raise OpenAIProtocolError(
+            "assistant tool_calls must be an array",
+            param="messages",
+        )
+    for call in calls:
+        if not isinstance(call, dict):
+            raise OpenAIProtocolError(
+                "assistant tool call must be an object",
+                param="messages",
+            )
+        fn = call.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if not isinstance(name, str) or not name:
+            raise OpenAIProtocolError(
+                "assistant tool call is missing function.name",
+                param="messages",
+            )
+    return calls
+
+
 def parse_chat_request(body: Any,
                        *,
                        inference_budget_tokens: int = DEFAULT_MAX_NEW_TOKENS) -> ChatRequest:
@@ -411,7 +437,15 @@ def parse_chat_request(body: Any,
         if not isinstance(message, dict):
             raise OpenAIProtocolError(
                 "message must be an object", param=f"messages[{index}]")
+        role = message.get("role")
+        if not isinstance(role, str) or role not in MESSAGE_ROLES:
+            raise OpenAIProtocolError(
+                f"unsupported message role: {role!r}",
+                param=f"messages[{index}].role",
+            )
         content_to_text(message.get("content"))
+        if role == "assistant":
+            _validate_message_tool_calls(message)
 
     stream = body.get("stream", False)
     if not isinstance(stream, bool):
@@ -566,13 +600,7 @@ def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
     for message in messages:
         role = message.get("role")
 
-        if role not in {
-            "system",
-            "developer",
-            "user",
-            "assistant",
-            "tool",
-        }:
+        if not isinstance(role, str) or role not in MESSAGE_ROLES:
             raise OpenAIProtocolError(
                 f"unsupported message role: {role!r}",
                 param="messages",
@@ -595,33 +623,16 @@ def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
             if reasoning_content is not None:
                 hf["reasoning_content"] = reasoning_content
 
-            calls = message.get("tool_calls") or []
+            calls = _validate_message_tool_calls(message)
 
             if calls:
-                if not isinstance(calls, list):
-                    raise OpenAIProtocolError(
-                        "assistant tool_calls must be an array",
-                        param="messages",
-                    )
                 converted = []
 
                 for call in calls:
-                    if not isinstance(call, dict):
-                        raise OpenAIProtocolError(
-                            "assistant tool call must be an object",
-                            param="messages",
-                        )
                     call_id = str(call.get("id") or "")
-                    fn = call.get("function") or {}
-                    name = fn.get("name") if isinstance(fn, dict) else None
-
-                    if not name:
-                        raise OpenAIProtocolError(
-                            "assistant tool call is missing function.name",
-                            param="messages",
-                        )
-
-                    args = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
+                    fn = call["function"]
+                    name = fn["name"]
+                    args = fn.get("arguments", "{}")
 
                     if isinstance(args, str):
                         try:

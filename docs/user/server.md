@@ -810,8 +810,9 @@ server / compute の責務境界は
 
 - 起動: 不正な option 値、model directory 不在、`shelf-compute` 不在は、
   stderr へ理由を表示して non-zero で終了する。
-- request: unsupported な parameter、不正な message role、不正な tool arguments、
-  未知の model name は HTTP 400（model は 404）であり、生成を開始しない。
+- request: unsupported な parameter、不正な message role（非文字列や未対応 role を含む）、
+  不正な function.name（空文字列や非文字列を含む）、不正な tool arguments、未知の model name は
+  HTTP 400（model は 404）であり、生成を開始しない。
 - context: prompt が `--max-seq-len` を超える場合は HTTP 400 となる。明示 `max_tokens` は
   残り context に丸められ、超過を理由とした 400 は無い。
 - cancel: stream client の切断などで cancel された generation は `finish_reason="cancelled"`

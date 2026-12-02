@@ -77,7 +77,7 @@ def input_messages(value):
         elif kind == "message":
             fields(item, {"type", "role", "content", "id", "status"}, p)
             role = item.get("role")
-            if role not in ("user", "assistant", "system", "developer"):
+            if not isinstance(role, str) or role not in ("user", "assistant", "system", "developer"):
                 reject(p + ".role")
             message = {"role": role, "content": text_content(item.get("content"), p + ".content")}
             if pending_reasoning is not None:
@@ -154,7 +154,7 @@ def parse_responses_request(body, *, inference_budget_tokens):
     choice = chat.get("tool_choice")
     if isinstance(choice, dict):
         fields(choice, {"type", "name"}, "tool_choice")
-        if choice.get("type") != "function" or not isinstance(choice.get("name"), str):
+        if choice.get("type") != "function" or not isinstance(choice.get("name"), str) or not choice["name"]:
             raise OpenAIProtocolError("invalid tool_choice", param="tool_choice")
         chat["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
     if body.get("reasoning") is not None:

@@ -15,9 +15,10 @@ OpenAI client
     ▼
 shelf-server
     ├── aiohttp
-    ├── openai_protocol.py   request validation / wire encoding
-    ├── chat_service.py      HF messages -> chat template -> compute -> response parser
-    └── compute_client.py    asyncio native JSONL client
+    ├── openai_protocol.py      request validation / wire encoding
+    ├── responses_protocol.py   Responses API validation / wire encoding
+    ├── chat_service.py         HF messages -> chat template -> compute -> response parser
+    └── compute_client.py       asyncio native JSONL client
     │ persistent JSONL stdio
     ▼
 shelf-compute --serve-stdio   (token IDs in / token IDs out)
@@ -69,6 +70,24 @@ compute の親プロセス死亡時の扱い:
 
 - 保存済み Responses の取得
 - `POST /v1/completions` など未登録 path → HTTP 404 `code=not_found`
+
+## Input validation
+
+`POST /v1/chat/completions` と `POST /v1/responses` の request は、生成開始前に
+`openai_protocol.py` と `responses_protocol.py` で型・必須構造を検査し、不正入力は
+HTTP 400（`OpenAIProtocolError`、`code=invalid_request` または `unsupported_parameter`）で
+拒否する。
+
+- **role**: Chat Completions の `messages[].role` は `parse_chat_request()` と
+  `openai_messages_to_hf()` の双方で `system` / `developer` / `user` / `assistant` / `tool` の
+  文字列のみ受理する。Responses の `input[].role` は `user` / `assistant` / `system` /
+  `developer` の文字列のみ受理する。
+- **function.name**: `tools[].function.name`（Responses の `tools[].name` を含み、非 strict
+  tool を除外しない）、`tool_choice` の関数名指定、履歴 `assistant.tool_calls[].function.name`、
+  Responses `function_call.name` はすべて非空文字列であることを要求する。strict tool では
+  これに加えて `[A-Za-z0-9_-]{1,64}` と重複不可を強制する。
+
+入力型検証の in-process 回帰は `tests/server/test_server_input_types.py` が固定する。
 
 ## Prefix cache
 

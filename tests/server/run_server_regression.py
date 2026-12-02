@@ -99,6 +99,7 @@ GROUPS = OrderedDict([
         "test_compute_prefix_contract.py",
         "test_feature_contract.py",
         "test_server_issue13_content_validation.py",
+        "test_server_input_types.py",
     ]),
     ("concurrency-cancel", [
         "test_compute_cancel.py",

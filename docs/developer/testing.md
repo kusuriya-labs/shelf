@@ -41,7 +41,9 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 ## test tree の区分
 
 - `tests/unit` / `tests/kernels` — current の contract / regression / kernel 単体。
-- `tests/server` — Python 経路の contract test。reasoning は
+- `tests/server` — Python 経路の contract test。protocol 層の入力検証と HTTP 400
+  回帰は `test_server_input_types.py`（両 HTTP API、GPU / model 不要）と
+  `test_server_issue13_content_validation.py`（GPU / model 不要）が固定し、reasoning は
   `tests/server/test_reasoning_parser.py`（GPU / model 不要）と
   `test_reasoning_request.py`（model のみ）、E2E が `test_server_reasoning*.py` である。
   推論予算と thinking 予算は `test_inference_budget.py`（protocol / model のみ）と
