@@ -134,7 +134,11 @@ shelf::Result<ComputeConfig> base_config(
     cfg.working_set_reserve_bytes = 0u;
     cfg.private_target_weights = resolved.private_target_weights;
     cfg.private_target_lm_head = resolved.private_target_lm_head;
-    cfg.kv_cache_dtype = shelf::kernel::KVCacheDType::BF16;
+    if (const char* dtype = std::getenv("SHELF_KV_TIER_TEST_DTYPE")) {
+        if (!shelf::kernel::parse_rotg4_kv_cache_format(dtype, cfg.rotg4_kv_format))
+            return shelf::Status::invalid_argument("invalid test KV format", __FILE__, __LINE__);
+        cfg.kv_cache_dtype = shelf::kernel::KVCacheDType::ROTG4;
+    }
     cfg.prefix_cache = prefix_cache;
     cfg.prefix_cache_checkpoints = 4u;
     cfg.prefix_cache_save_interval = 0u;
@@ -222,7 +226,7 @@ int main() {
             16u, static_cast<uint32_t>(info.attention_layers),
             static_cast<uint32_t>(info.num_key_value_heads),
             static_cast<uint32_t>(info.attention_head_dim),
-            shelf::kernel::KVCacheDType::BF16);
+            cfg0_res.value().kv_cache_dtype, cfg0_res.value().rotg4_kv_format);
         baseline = run_generation(*sess, prompt, kMaxNewTokens);
         check(baseline.ok && baseline.generated.size() == kMaxNewTokens &&
                   baseline.restored_tokens == 0u,

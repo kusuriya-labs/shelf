@@ -72,7 +72,7 @@ K128 一括セットを要求する量子化方式（例: EXL3 INT8 3.05bpw）�
 - PP > 1 は DFlash2、MTP、hidden taps、`--dump-logits` と併用できない。
 - PP stage 内の EP / TP 展開は配線済みである。routed expert の TP 分割は
   量子化形式の alignment 条件を満たす checkpoint だけが起動できる。
-- octave KV は PP と併用できる。PP と EP / TP を同時に使う構成の性能は未検証。
+- `rotg4` KV（`rotg4` / `rotg4:k4v4` / `rotg4:k5v4`）は PP / EP / TP と併用できる（TP=1 以外の実機性能は未検証。head_dim=256 の `rotg4` 形式は各ランクの local kv_heads に従って独立に量子化・attention する）。
 
 詳細は [compute.md](compute.md)、[server.md](server.md)、
 [developer/multi-gpu.md](../developer/multi-gpu.md)、

@@ -31,7 +31,7 @@ cmake --build build --parallel
     --dflash2-model-dir models/Qwen3.8-27B-DFlash2-FP8 \
     --prefix-cache-strategy radix \
     --max-seq-len 131072 \
-    --kv-cache-dtype octave:c5v5 \
+    --kv-cache-dtype rotg4:k5v4 \
     --port 8123
 ```
 

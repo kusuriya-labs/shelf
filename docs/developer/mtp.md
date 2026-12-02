@@ -204,8 +204,8 @@ external input index 0 を token buffer、index 1 以降を `input_hidden` に b
 MTP 層は target とは独立した KV pool を持つ。
 
 - pool は 1 attention layer、`num_key_value_heads`、`attention_head_dim` で作る。target が
-  BF16 / FP8 のときは target と同じ KV dtype、target が Octave のときは BF16 を使う。
-  Octave target pool と MTP pool は所有権も page table も共有しない。
+  BF16 / FP8 のときは target と同じ KV dtype、target が RotG4 のときは BF16 を使う。
+  RotG4 target pool と MTP pool は所有権も page table も共有しない。
 - `--mtp-window` が 0 でないときは ring を使う。ring page 数は
   `ceil((sink + window + num_drafts + 1) / page_tokens) + 1` を
   `ceil((max_seq_len + 1) / page_tokens) + 1` で頭打ちにした値である。
@@ -346,7 +346,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - MTP KV は target KV とは別 pool である。容量計画は
   `mtp_batch_rank_state_reserve_bytes`（verify 行分の共有 history / compact log）と
   `mtp_drafter_reserve_bytes`（split 時は全 rank、非 split 時は rank0 のみ）で行う。
-- Octave target と併用した MTP KV は BF16 であり、target の descriptor を MTP block へ
+- RotG4 target と併用した MTP KV は BF16 であり、target の descriptor を MTP block へ
   伝播しない。
 - qwen4exp の MTP block は serve の TP 分割では全 rank が持ち、単発生成では rank0 だけが
   持つ。drafter の入力は final norm ではなく pre-mixer の wide residual（`hc * hidden`）

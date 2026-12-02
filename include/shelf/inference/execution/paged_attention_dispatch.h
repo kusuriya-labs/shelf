@@ -1,7 +1,7 @@
 #pragma once
 #include <shelf/core/status.h>
 #include <shelf/runtime/program/program.h>
-#include <shelf/kernels/fused/attention/octave.h>
+#include <shelf/kernels/fused/attention/rotg4.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
@@ -23,11 +23,15 @@ struct PagedAttentionResolvedArgs {
     const ::shelf::kernel::fp8e4m3_storage_t* v_fp8_pool = nullptr;
     const float* k_scale_pool = nullptr;
     const float* v_scale_pool = nullptr;
-    const uint8_t* k_octave_pool = nullptr;
-    const uint8_t* v_octave_pool = nullptr;
-    const float* octave_levels = nullptr;
-    ::shelf::kernel::OctaveKVCacheFormat octave_format{};
-    uint32_t octave_source_layer = 0u;
+    const uint8_t* k_rotg4_pool = nullptr;
+    const uint8_t* v_rotg4_pool = nullptr;
+    const uint16_t* k_rotg4_sink_pool = nullptr;
+    const uint16_t* v_rotg4_sink_pool = nullptr;
+    const uint32_t* rotg4_page_sink_ids = nullptr;
+    uint32_t rotg4_sink_slots = 0u;
+    uint32_t rotg4_sink_slot_tokens = 0u;
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    uint32_t rotg4_source_layer = 0u;
     // Block budget of the QSA select that produced block_mask (0 when the mask has no
     // QSA producer). A batch whose visible blocks fit the budget selects every block, so
     // the dense attention path is used instead of the masked one.

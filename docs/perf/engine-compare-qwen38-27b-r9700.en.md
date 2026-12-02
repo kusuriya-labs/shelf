@@ -52,7 +52,7 @@ Comparison of each engine's primary speculative-decoding configuration (`DFlash2
 
 ### 3. KV Cache Compression (`octave:c5v5`)
 
-`shelf` implements **`octave:c5v5`**, an externally proposed KV cache compression scheme (unsupported by the other three engines tested), shrinking persistent 32k-context KV memory from **`2.00 GiB` to `~0.63 GiB`** (~68% reduction). This is useful for long-context sessions and higher concurrency within fixed VRAM (see [kv-octave.md](kv-octave.md)).
+`shelf` implements **`octave:c5v5`**, an externally proposed KV cache compression scheme (unsupported by the other three engines tested), shrinking persistent 32k-context KV memory from **`2.00 GiB` to `~0.63 GiB`** (~68% reduction). Note that the legacy `octave` format has since been retired and superseded by FP16 WMMA + `Sink-16` **`rotg4`** (`rotg4:k4v4` / `rotg4:k5v4`); see [kv-rotg4.md](kv-rotg4.md) for current numbers and side-by-side comparison.
 
 | `shelf` Configuration (KV Mode) | 32k KV Footprint | Quality (KL ↓ / top-1 ↑) | Baseline `pp2048` / `tg ctx2048` | DFlash2 `real-v1` Avg | DFlash2 `code` / `chat` |
 | --- | ---: | ---: | ---: | ---: | ---: |

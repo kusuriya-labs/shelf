@@ -1088,6 +1088,13 @@ Status gather_spec_kv_path(PagedSequenceState& sequence, uint32_t position,
     const auto& pages = sequence.block_table;
     const std::size_t heads = pool.kv_heads();
     const std::size_t width = heads * pool.head_dim();
+    if (pool.sink_slots() != 0u && position < pool.rotg4_format().sink_tokens) {
+        for (size_t row = 0; row < rows.size() && row < pool.rotg4_format().sink_tokens - position; ++row) {
+            if (rows[row] != row) {
+                return Status::unsupported("RotG4 sink commit requires a linear path", __FILE__, __LINE__);
+            }
+        }
+    }
     for (uint32_t dst_row = 0; dst_row < rows.size(); ++dst_row) {
         const uint32_t src_row = rows[dst_row];
         if (src_row == dst_row) continue;
@@ -1128,8 +1135,8 @@ Status gather_spec_kv_path(PagedSequenceState& sequence, uint32_t position,
                 if (!st.ok()) return st;
                 st = copy(vs + dst * heads, vs + src * heads, heads * sizeof(float));
                 if (!st.ok()) return st;
-            } else if (pool.dtype() == shelf::kernel::KVCacheDType::OCTAVE) {
-                const auto view = shelf::state::make_paged_kv_octave_view(pool);
+            } else if (pool.dtype() == shelf::kernel::KVCacheDType::ROTG4) {
+                const auto view = shelf::state::make_paged_kv_rotg4_view(pool);
                 const std::size_t kb = view.k_bytes_per_token;
                 const std::size_t vb = view.v_bytes_per_token;
                 Status st = copy(view.k_pool + dst * kb, view.k_pool + src * kb, kb);
@@ -1403,7 +1410,10 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         env_flag_enabled("SHELF_DFLASH2_TREE_COMPACT_BRANCH", false);
     if (decoder.config.tree) {
         ScopedTimer t(want_timing ? &tm->tree_select_ms : nullptr);
-        if (decoder.config.tree_budget != 0u) {
+        if (decoder.sequence->in_rotg4_sink()) {
+            tree = make_dflash2_tree(pending_token,
+                std::span<const int32_t>(drafts.data(), dflash_k), {}, 0u, position);
+        } else if (decoder.config.tree_budget != 0u) {
             Status st = select_budget_tree(decoder, pending_token, position, room,
                 decoder.config.tree_budget, dflash_k, 0u,
                 std::span<const int32_t>(drafts.data(), dflash_k),
@@ -2208,7 +2218,8 @@ Status build_batch_plans(
     preview.tree_mode = preview.tree_budget != 0u &&
         preview.tree_budget > plans.front().decoder->config.num_drafts + 1u &&
         std::none_of(slots.begin(), slots.end(), [](const auto& slot) {
-            return slot.disable_tree || slot.token_bitmask != nullptr || slot.decoder->sampling.temperature != 0.0f;
+            return slot.disable_tree || slot.decoder->sequence->in_rotg4_sink() ||
+                   slot.token_bitmask != nullptr || slot.decoder->sampling.temperature != 0.0f;
         }) && std::any_of(plans.begin(), plans.end(), [](const auto& plan) {
             return plan.batched && plan.drafts != 0u && plan.slot.precomputed_drafts == nullptr;
         });

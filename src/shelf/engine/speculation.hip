@@ -96,7 +96,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     drafter_config.max_batch_rows = std::min(
         executor.config.max_batch_rows, shelf::runtime::mtp::kMtpMaxPrefillRows);
     drafter_config.kv_dtype =
-        impl.config_.kv_cache_dtype == shelf::kernel::KVCacheDType::OCTAVE
+        impl.config_.kv_cache_dtype == shelf::kernel::KVCacheDType::ROTG4
             ? shelf::kernel::KVCacheDType::BF16 : impl.config_.kv_cache_dtype;
     if (impl.config_.rope_profile.has_value()) {
         drafter_config.rope_profile = *impl.config_.rope_profile;

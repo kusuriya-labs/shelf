@@ -409,10 +409,14 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
 | --- | --- | --- | --- |
 | `bf16` | bf16 | なし | 既定。全モデル・TP / PP 対応 |
 | `fp8` | fp8_e4m3 | per (token, kv_head) f32 | 長 context decode で split-KV（LDS LUT 経由 dequant） |
-| `octave:cKvV` / `octave:bRnNvV` | Lloyd-Max bit-plane packed | 回転空間正規化 + codebook | 単一 GPU のみ（TP / PP / MoE は起動時拒否）。容量・性能は [../perf/kv-octave.md](../perf/kv-octave.md) |
+| `rotg4` / `rotg4:k4v4` / `rotg4:k5v4` (`[:s0\|s16]`) | RHT-256 + `g=32` 6-bit 階層スケール + Adaptive 2-Mode (`Gauss4`/`MidRise16`) + `Sink-16` | FP16 `s_vec` + 8×6-bit sub-block + 1-bit mode + 既定先頭 16 token FP16 (`k_sink_pool`/`v_sink_pool`) | 16B アライン (`K=136/168 B, V=136 B`)。FP16 WMMA attention・TP/PP/QSA/DFlash2/MTP 対応。容量・性能は [../perf/kv-rotg4.md](../perf/kv-rotg4.md) |
+
+RotG4 は head_dim 256 で使う。KV 入力の NaN と無限大はゼロに置き換え、入力と RHT 後の成分を FP16 の有限範囲に収める。Sink スロットとページ対応表は固定予約量に含まれる。空き KV 容量は追加トークンに割り当てられるページ本体のバイト数で表す。
 
 - `bf16` / `fp8` とも長 context decode で KV split/reduce（flash-decoding 型
-  2 kernel、`max_visible >= 2048`）を使う。
+  2 kernel、`max_visible >= 2048`）を使う。`rotg4` は decode / tree verify の分割に
+  `rotg4_split_wmma`（FP16 WMMA）+ `rotg4_reduce`、prefill に 2048-tok ブロック展開
+  （`attention_paged_prefill_rotg4_unpack_block` → `attention_paged_prefill_bf16_impl`）を使う。
 - 未定義の `--kv-cache-dtype` 文字列は起動時に明示エラーで拒否する。
 
 ### fp8 KV の paged attention 数値契約

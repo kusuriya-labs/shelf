@@ -60,7 +60,7 @@ __device__ __forceinline__ void paged_build_page_bits(
 
 // Same as paged_build_page_bits, but the bits are indexed relative to page_begin and the
 // scan only covers the mask blocks that intersect [token_begin, token_end). The split-KV
-// octave prefill calls this once per KV block so the mask does not turn the loop into a
+// rotg4 prefill calls this once per KV block so the mask does not turn the loop into a
 // scan over the whole context.
 __device__ __forceinline__ void paged_build_page_bits_range(
     const uint8_t* mask, uint32_t stride, uint32_t mask_blocks, uint32_t block_shift,

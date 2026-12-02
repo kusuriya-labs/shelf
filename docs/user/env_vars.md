@@ -66,7 +66,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で Qwen3.5 MoE の B=1 最適化経路を無効にする |
 | `SHELF_QWEN35MOE_FAST_DECODE` | `1` | runtime | 対応形状の Qwen3.5/3.6 MoE EXL3-INT8 で、単一リクエストの AR decode 融合を有効にする。`0` で既存経路に戻す。Persistent-M1 の切り替えとは独立 |
 
-## 4. HIP Graph・GDN・Octave KV・PLaMo 3 制御
+## 4. HIP Graph・GDN・RotG4 KV・PLaMo 3 制御
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
@@ -87,8 +87,6 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_GDN_VERIFY_CHUNKED_EXACT` | `0` | runtime | `1` で chunked GDN verify に exact 経路を使う |
 | `SHELF_GDN_TREE_CHUNKED` | `1` | runtime | `0` で DFlash2 tree verify の chunked GDN を無効にする |
 | `SHELF_GDN_CONV1D_TILE` | 自動 | runtime | GDN causal conv1d の tile 選択を上書きする |
-| `SHELF_OCTAVE_PREFILL_LEGACY` | `0` | runtime | `1` で Octave KV prefill を旧 10-row 回転空間経路へ戻す |
-| `SHELF_OCTAVE_DECODE_LEGACY` | `0` | runtime | `1` で Octave KV decode を旧経路へ戻す |
 | `SHELF_PAGED_ATTENTION_SPLIT_REDUCE_QH` | 自動 | runtime | paged attention split-KV reduce の query head 処理経路を上書きする |
 | `SHELF_GEMM2D_GROUP` | 自動 | runtime | FP8 `Prefill2D` GEMM のグループ幅を上書きする |
 | `SHELF_PLAMO_EXL3_LINEAR` | `1` | runtime | `0` で PLaMo 3 の EXL3-INT8 専用線形・統合経路を無効にする |

@@ -1482,7 +1482,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             self.state.executor().config.max_batch_rows,
             shelf::runtime::mtp::kMtpMaxPrefillRows);
         mtp_config.kv_dtype =
-            self.state.config_.kv_cache_dtype == shelf::kernel::KVCacheDType::OCTAVE
+            self.state.config_.kv_cache_dtype == shelf::kernel::KVCacheDType::ROTG4
                 ? shelf::kernel::KVCacheDType::BF16 : self.state.config_.kv_cache_dtype;
         if (self.state.config_.rope_profile.has_value()) {
             mtp_config.rope_profile = *self.state.config_.rope_profile;

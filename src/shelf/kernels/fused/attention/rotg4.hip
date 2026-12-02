@@ -1,0 +1,573 @@
+#include <shelf/kernels/fused/attention/rotg4.h>
+#include <shelf/kernels/fused/detail/rotg4_common.h>
+#include <shelf/kernels/optimized/attention/paged_attention.h>
+#include <shelf/kernels/optimized/detail/attention_paged_common.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+
+#include <cfloat>
+
+namespace shelf::kernel {
+namespace {
+
+using namespace detail::rotg4;
+
+using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
+using f32x8_t = float __attribute__((ext_vector_type(8)));
+
+inline constexpr uint32_t kRotG4MaxSplits = 64u;
+inline constexpr uint32_t kRotG4PartialFloats = 258u;
+inline constexpr uint32_t kRotG4WmmaQueries = 16u;
+inline constexpr uint32_t kRotG4WmmaThreads = 128u;
+inline constexpr uint32_t kRotG4WmmaTileTokens = 16u;
+
+template <uint32_t kKBits, bool kQsa>
+__global__ __launch_bounds__(kRotG4WmmaThreads)
+void rotg4_split_wmma(
+    PagedAttentionCommonArgs args,
+    const uint8_t* __restrict__ k_pool,
+    const uint8_t* __restrict__ v_pool,
+    const uint16_t* __restrict__ k_sink_pool,
+    const uint16_t* __restrict__ v_sink_pool,
+    const uint32_t* __restrict__ page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
+    float* __restrict__ partials,
+    uint32_t splits,
+    uint32_t q_head_base,
+    uint32_t q_per_kv_total) {
+    __shared__ union {
+        _Float16 q_lds[16][256];
+        struct {
+            _Float16 k_tile[16][264];
+            _Float16 v_tile[16][264];
+            float scores_w[4][16][16];
+            _Float16 p_tile[16][16];
+        } kv;
+    } s;
+    __shared__ float k_svec[16];
+    __shared__ float v_svec[16];
+    __shared__ uint32_t tile_pos[16];
+    __shared__ uint32_t tile_vis[16];
+    __shared__ uint32_t tile_any_vis;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lo = lane & 15u;
+    const uint32_t hi = lane >> 4u;
+
+    const uint32_t split = static_cast<uint32_t>(blockIdx.x) % splits;
+    const uint32_t task = static_cast<uint32_t>(blockIdx.x) / splits;
+    const uint32_t kv_head = task % args.kv_heads;
+    const uint32_t row = task / args.kv_heads;
+    if (row >= args.rows) return;
+
+    const uint32_t group_heads =
+        (q_per_kv_total - q_head_base < kRotG4WmmaQueries)
+            ? (q_per_kv_total - q_head_base)
+            : kRotG4WmmaQueries;
+
+    const uint32_t slot = args.row_sequence_slots[row];
+    const bool row_valid = (slot < args.max_sequences);
+    uint32_t visible = 0u;
+    uint32_t committed_end = 0u;
+    uint32_t ancestor_begin = 0u;
+    const uint32_t* block_table = nullptr;
+    if (row_valid) {
+        block_table = args.block_tables +
+            static_cast<uint64_t>(slot) * args.block_table_stride;
+        if (args.tree_anc_offsets == nullptr) {
+            visible = args.row_positions[row] + 1u;
+        } else {
+            committed_end = (args.tree_committed_end_rows != nullptr)
+                ? args.tree_committed_end_rows[row]
+                : args.tree_committed_end;
+            ancestor_begin = args.tree_anc_offsets[row];
+            const uint32_t ancestor_count =
+                args.tree_anc_offsets[row + 1u] - ancestor_begin;
+            visible = committed_end + ancestor_count;
+        }
+    }
+
+    // 1. Q ベクトルを RHT-256 変換して LDS q_lds へ格納し、各 wave の Q fragment へ読込
+#pragma unroll
+    for (uint32_t qi = 0u; qi < 4u; ++qi) {
+        const uint32_t q_idx = qi * 4u + wave;
+        if (q_idx < group_heads && row_valid) {
+            const uint32_t global_qh =
+                kv_head * q_per_kv_total + q_head_base + q_idx;
+            const bf16_t* q_ptr = args.q +
+                static_cast<uint64_t>(row) * args.q_row_stride +
+                static_cast<uint64_t>(global_qh) * 256u + lane * 8u;
+            float qx[8];
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float v = __bfloat162float(__ushort_as_bfloat16(q_ptr[j].data));
+                qx[j] = v * sign_of(lane * 8u + j, kSaltKQ);
+            }
+            wht32_warp(qx, lane);
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                s.q_lds[q_idx][lane * 8u + j] = static_cast<_Float16>(qx[j]);
+            }
+        } else {
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                s.q_lds[q_idx][lane * 8u + j] = static_cast<_Float16>(0.0f);
+            }
+        }
+    }
+    __syncthreads();
+
+    f16x8_t q_frag[4];
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 4u; ++ks) {
+        const uint32_t d_base = (wave * 4u + ks) * 16u;
+#pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            q_frag[ks][e] = s.q_lds[lo][d_base + hi * 4u + e];
+            q_frag[ks][4u + e] = s.q_lds[lo][d_base + hi * 4u + 8u + e];
+        }
+    }
+    __syncthreads();
+
+    f32x8_t o_acc[4]{};
+    float m_run[8];
+    float l_run[8];
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        m_run[e] = -1e30f;
+        l_run[e] = 0.0f;
+    }
+
+    const uint32_t tokens_per_split =
+        ((visible + splits - 1u) / splits + (kRotG4WmmaTileTokens - 1u)) &
+        ~(kRotG4WmmaTileTokens - 1u);
+    const uint32_t kv_begin = split * tokens_per_split;
+    const uint32_t kv_end_raw = kv_begin + tokens_per_split;
+    const uint32_t kv_end = (kv_end_raw < visible) ? kv_end_raw : visible;
+
+    const uint8_t* mask_row = nullptr;
+    if constexpr (kQsa) {
+        if (args.block_mask != nullptr) {
+            mask_row = args.block_mask +
+                static_cast<uint64_t>(row) * args.mask_stride;
+        }
+    }
+
+    const uint64_t vecs_per_layer =
+        static_cast<uint64_t>(args.num_pages) * args.page_tokens * args.kv_heads;
+    const uint64_t layer_vec_base =
+        static_cast<uint64_t>(args.layer) * vecs_per_layer;
+    const uint64_t sink_elems_tok = static_cast<uint64_t>(args.kv_heads) * 256u;
+    const uint64_t sink_elems_slot =
+        static_cast<uint64_t>(sink_slot_tokens) * sink_elems_tok;
+    const uint64_t sink_elems_layer =
+        static_cast<uint64_t>(sink_slots) * sink_elems_slot;
+    const uint64_t sink_layer_base =
+        static_cast<uint64_t>(args.layer) * sink_elems_layer;
+
+    constexpr uint32_t kKSlotBytes = (kKBits == 5u) ? 168u : 136u;
+    constexpr uint32_t kVSlotBytes = 136u;
+
+    for (uint32_t tile0 = kv_begin; tile0 < kv_end; tile0 += kRotG4WmmaTileTokens) {
+        if (tid < kRotG4WmmaTileTokens) {
+            const uint32_t k_idx = tile0 + tid;
+            bool vis = (k_idx < kv_end) && row_valid;
+            uint32_t pos = 0u;
+            if (vis) {
+                pos = (args.tree_anc_offsets == nullptr || k_idx < committed_end)
+                    ? k_idx
+                    : args.tree_anc_positions[ancestor_begin + (k_idx - committed_end)];
+                if constexpr (kQsa) {
+                    if (mask_row != nullptr) {
+                        const uint32_t blk = pos >> args.mask_block_shift;
+                        vis = (blk < args.mask_blocks) &&
+                              (((mask_row[blk >> 3u] >> (blk & 7u)) & 1u) != 0u);
+                    }
+                }
+            }
+            tile_pos[tid] = pos;
+            tile_vis[tid] = vis ? 1u : 0u;
+        }
+        __syncthreads();
+
+        if constexpr (kQsa) {
+            if (tid == 0u) {
+                uint32_t any_v = 0u;
+#pragma unroll
+                for (uint32_t t = 0u; t < 16u; ++t) any_v |= tile_vis[t];
+                tile_any_vis = any_v;
+            }
+            __syncthreads();
+            if (tile_any_vis == 0u) continue;
+        }
+
+        const uint32_t g = lane >> 2u;
+        // 2. 4 waves で 16 トークンの K/V を並列デコード（Sink-16 は FP16 直接コピー）
+#pragma unroll
+        for (uint32_t iter = 0u; iter < 4u; ++iter) {
+            const uint32_t t = iter * 4u + wave;
+            const bool tvis = (tile_vis[t] != 0u);
+            uint16_t kh_out[8]{};
+            uint16_t vh_out[8]{};
+            if (tvis) {
+                const uint32_t pos = tile_pos[t];
+                const uint32_t pg_idx = pos / args.page_tokens;
+                const uint32_t tok_in_pg = pos % args.page_tokens;
+                const uint32_t phys = (pg_idx < args.block_table_stride)
+                    ? block_table[pg_idx]
+                    : args.num_pages;
+                uint32_t sid = 0xFFFFFFFFu;
+                if (format.sink_tokens > 0u && pos < format.sink_tokens &&
+                    page_sink_ids != nullptr && sink_slots > 0u &&
+                    phys < args.num_pages && tok_in_pg < sink_slot_tokens) {
+                    sid = page_sink_ids[phys];
+                }
+                if (sid < sink_slots && k_sink_pool != nullptr && v_sink_pool != nullptr) {
+                    const uint64_t soff = sink_layer_base +
+                        static_cast<uint64_t>(sid) * sink_elems_slot +
+                        static_cast<uint64_t>(tok_in_pg) * sink_elems_tok +
+                        static_cast<uint64_t>(kv_head) * 256u + lane * 8u;
+                    __builtin_memcpy(kh_out, k_sink_pool + soff, sizeof(kh_out));
+                    __builtin_memcpy(vh_out, v_sink_pool + soff, sizeof(vh_out));
+                    if (lane == 0u) {
+                        k_svec[t] = 1.0f;
+                        v_svec[t] = 1.0f;
+                    }
+                } else if (phys < args.num_pages) {
+                    const uint64_t global_vec = layer_vec_base +
+                        ((static_cast<uint64_t>(phys) * args.page_tokens + tok_in_pg) *
+                         args.kv_heads) +
+                        kv_head;
+                    const uint8_t* k_slot = k_pool + global_vec * kKSlotBytes;
+                    const uint8_t* v_slot = v_pool + global_vec * kVSlotBytes;
+
+                    // K 復号
+                    const uint64_t khdr = load_rotg4_hdr(k_slot, kKSlotBytes);
+                    const uint32_t kmode = unpack_rotg4_mode(khdr);
+                    if (lane == 0u) k_svec[t] = unpack_rotg4_eff_svec(khdr);
+                    const __half krg = make_rg_scale_f16(unpack_rotg4_rg(khdr, g), kmode);
+                    const uint32_t kw4 = reinterpret_cast<const uint32_t*>(k_slot)[lane];
+                    if constexpr (kKBits == 5u) {
+                        const uint32_t msb_w =
+                            reinterpret_cast<const uint32_t*>(k_slot + 128u)[g];
+                        const uint32_t msb8 = (msb_w >> ((lane & 3u) * 8u)) & 0xFFu;
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            const uint32_t c5 =
+                                ((kw4 >> (j * 4u)) & 0xFu) | (((msb8 >> j) & 1u) << 4u);
+                            kh_out[j] = __half_as_ushort(
+                                __hmul(__ushort_as_half(kG5F16[c5]), krg));
+                        }
+                    } else {
+                        const uint16_t* lut_k = (kmode != 0u) ? kM4OddF16 : kG4F16;
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            const uint32_t c4 = (kw4 >> (j * 4u)) & 0xFu;
+                            kh_out[j] = __half_as_ushort(
+                                __hmul(__ushort_as_half(lut_k[c4]), krg));
+                        }
+                    }
+
+                    // V 復号（4-bit Adaptive Gauss4/MidRise16）
+                    const uint64_t vhdr = load_rotg4_hdr(v_slot, kVSlotBytes);
+                    const uint32_t vmode = unpack_rotg4_mode(vhdr);
+                    if (lane == 0u) v_svec[t] = unpack_rotg4_eff_svec(vhdr);
+                    const __half vrg = make_rg_scale_f16(unpack_rotg4_rg(vhdr, g), vmode);
+                    const uint32_t vw4 = reinterpret_cast<const uint32_t*>(v_slot)[lane];
+                    const uint16_t* lut_v = (vmode != 0u) ? kM4OddF16 : kG4F16;
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        const uint32_t c4 = (vw4 >> (j * 4u)) & 0xFu;
+                        vh_out[j] = __half_as_ushort(
+                            __hmul(__ushort_as_half(lut_v[c4]), vrg));
+                    }
+                } else if (lane == 0u) {
+                    k_svec[t] = 0.0f;
+                    v_svec[t] = 0.0f;
+                }
+            } else if (lane == 0u) {
+                k_svec[t] = 0.0f;
+                v_svec[t] = 0.0f;
+            }
+            __builtin_memcpy(&s.kv.k_tile[t][lane * 8u], kh_out, sizeof(kh_out));
+            __builtin_memcpy(&s.kv.v_tile[t][lane * 8u], vh_out, sizeof(vh_out));
+        }
+        __syncthreads();
+
+        // 3. Q @ K^T（各 wave が 64 K-dim を担当し scores_w へ部分和出力）
+        f32x8_t s_acc{};
+#pragma unroll
+        for (uint32_t ks = 0u; ks < 4u; ++ks) {
+            const uint32_t d_base = (wave * 4u + ks) * 16u;
+            f16x8_t kf;
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                kf[e] = s.kv.k_tile[lo][d_base + hi * 4u + e];
+                kf[4u + e] = s.kv.k_tile[lo][d_base + hi * 4u + 8u + e];
+            }
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                q_frag[ks], kf, s_acc);
+        }
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            s.kv.scores_w[wave][hi * 8u + e][lo] = s_acc[e];
+        }
+        __syncthreads();
+
+        // 4. Online Softmax + V スケール折りたたみ（P へ v_svec を掛けて p_tile 格納）
+        const bool tok_ok = (tile_vis[lo] != 0u);
+        const float kscale = args.scale * k_svec[lo];
+        const float vscale = v_svec[lo];
+        f16x8_t p_local;
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t q_row = hi * 8u + e;
+            const float sc_raw =
+                s.kv.scores_w[0][q_row][lo] + s.kv.scores_w[1][q_row][lo] +
+                s.kv.scores_w[2][q_row][lo] + s.kv.scores_w[3][q_row][lo];
+            const float sc = tok_ok ? (sc_raw * kscale) : -1e30f;
+
+            float m_tile = sc;
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 1, 32));
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 2, 32));
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 4, 32));
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 8, 32));
+
+            const float m_new = fmaxf(m_run[e], m_tile);
+            const float alpha = (m_run[e] > -1e29f)
+                ? ((m_tile > -1e29f) ? expf(m_run[e] - m_new) : 1.0f)
+                : 0.0f;
+            const float p = tok_ok ? expf(sc - m_new) : 0.0f;
+
+            float l_tile = p;
+            l_tile += __shfl_xor(l_tile, 1, 32);
+            l_tile += __shfl_xor(l_tile, 2, 32);
+            l_tile += __shfl_xor(l_tile, 4, 32);
+            l_tile += __shfl_xor(l_tile, 8, 32);
+
+            l_run[e] = l_run[e] * alpha + l_tile;
+            m_run[e] = m_new;
+#pragma unroll
+            for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                o_acc[ns][e] *= alpha;
+            }
+            p_local[e] = static_cast<_Float16>(p * vscale);
+        }
+        if (wave == 0u) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                s.kv.p_tile[hi * 8u + e][lo] = p_local[e];
+            }
+        }
+        __syncthreads();
+
+        // 5. P @ V（各 wave が 64 output-dim を更新）
+        f16x8_t pf;
+#pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            pf[e] = s.kv.p_tile[lo][hi * 4u + e];
+            pf[4u + e] = s.kv.p_tile[lo][hi * 4u + 8u + e];
+        }
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 4u; ++ns) {
+            const uint32_t d_base = (wave * 4u + ns) * 16u;
+            f16x8_t vf;
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                vf[e] = s.kv.v_tile[hi * 4u + e][d_base + lo];
+                vf[4u + e] = s.kv.v_tile[hi * 4u + 8u + e][d_base + lo];
+            }
+            o_acc[ns] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                pf, vf, o_acc[ns]);
+        }
+        __syncthreads();
+    }
+
+    // 6. partials[row, global_qh, split] へ書出し（l==0 の split も安全にゼロ書出し）
+#pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t q_local = hi * 8u + e;
+        if (q_local < group_heads) {
+            const uint32_t global_qh =
+                kv_head * q_per_kv_total + q_head_base + q_local;
+            float* dst = partials +
+                ((static_cast<uint64_t>(row) * args.q_heads + global_qh) * splits +
+                 split) *
+                    kRotG4PartialFloats;
+            if (wave == 0u && lo == 0u) {
+                dst[0] = m_run[e];
+                dst[1] = l_run[e];
+            }
+#pragma unroll
+            for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                dst[2u + wave * 64u + ns * 16u + lo] = o_acc[ns][e];
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void rotg4_reduce(
+    PagedAttentionCommonArgs args,
+    const float* __restrict__ partials,
+    uint32_t splits) {
+    __shared__ float shared[256];
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t job = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t q_head = job % args.q_heads;
+    const uint32_t row = job / args.q_heads;
+    if (row >= args.rows) return;
+
+    const float* base = partials +
+        static_cast<uint64_t>(job) * splits * kRotG4PartialFloats;
+
+    float m_max = -1e30f;
+    float l_total = 0.0f;
+    float o_sum = 0.0f;
+    for (uint32_t sp = 0u; sp < splits; ++sp) {
+        const float* p = base + static_cast<uint64_t>(sp) * kRotG4PartialFloats;
+        const float m_sp = p[0];
+        const float l_sp = p[1];
+        if (l_sp <= 0.0f || m_sp <= -1e29f) continue;
+        const float o_sp = p[2u + tid];
+        if (l_total == 0.0f) {
+            m_max = m_sp;
+            l_total = l_sp;
+            o_sum = o_sp;
+        } else {
+            const float m_new = fmaxf(m_max, m_sp);
+            const float a_old = expf(m_max - m_new);
+            const float a_sp = expf(m_sp - m_new);
+            o_sum = o_sum * a_old + o_sp * a_sp;
+            l_total = l_total * a_old + l_sp * a_sp;
+            m_max = m_new;
+        }
+    }
+
+    float val = (l_total > 0.0f) ? (o_sum / l_total) : 0.0f;
+    for (uint32_t half = 1u; half < 256u; half <<= 1u) {
+        shared[tid] = val;
+        __syncthreads();
+        const float other = shared[tid ^ half];
+        __syncthreads();
+        val = ((tid & half) != 0u) ? (other - val) : (val + other);
+    }
+    val = (val * kInvSqrt256) * sign_of(tid, kSaltVO);
+
+    const uint64_t out_idx =
+        static_cast<uint64_t>(row) * args.output_row_stride +
+        static_cast<uint64_t>(q_head) * 256u + tid;
+    if (args.output_dtype == PagedAttentionOutputDType::F32) {
+        static_cast<float*>(args.output)[out_idx] = val;
+    } else {
+        static_cast<bf16_t*>(args.output)[out_idx] =
+            bf16_t{__bfloat16_as_ushort(__float2bfloat16(val))};
+    }
+}
+
+template <bool kQsa>
+hipError_t launch_rotg4_split_impl(
+    const PagedAttentionCommonArgs& common,
+    const uint8_t* k_pool,
+    const uint8_t* v_pool,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
+    float* partials,
+    uint32_t splits,
+    hipStream_t stream) {
+    if (common.rows == 0u) return hipSuccess;
+    if (common.head_dim != 256u || common.q_heads == 0u || common.kv_heads == 0u ||
+        common.q_heads % common.kv_heads != 0u || common.page_tokens == 0u ||
+        common.num_pages == 0u || common.block_table_stride == 0u ||
+        common.q == nullptr || common.row_sequence_slots == nullptr ||
+        common.row_positions == nullptr || common.block_tables == nullptr ||
+        k_pool == nullptr || v_pool == nullptr || partials == nullptr ||
+        splits == 0u || splits > kRotG4MaxSplits || !rotg4_format_valid(format)) {
+        return hipErrorInvalidValue;
+    }
+    const uint64_t grid = static_cast<uint64_t>(common.rows) * common.kv_heads * splits;
+    if (grid > UINT32_MAX) return hipErrorInvalidValue;
+    const uint32_t q_per_kv = common.q_heads / common.kv_heads;
+    for (uint32_t q_base = 0u; q_base < q_per_kv; q_base += kRotG4WmmaQueries) {
+        if (format.k_bits == 5u) {
+            rotg4_split_wmma<5u, kQsa>
+                <<<static_cast<uint32_t>(grid), kRotG4WmmaThreads, 0u, stream>>>(
+                    common, k_pool, v_pool, k_sink_pool, v_sink_pool,
+                    page_sink_ids, sink_slots, sink_slot_tokens, format,
+                    partials, splits, q_base, q_per_kv);
+        } else {
+            rotg4_split_wmma<4u, kQsa>
+                <<<static_cast<uint32_t>(grid), kRotG4WmmaThreads, 0u, stream>>>(
+                    common, k_pool, v_pool, k_sink_pool, v_sink_pool,
+                    page_sink_ids, sink_slots, sink_slot_tokens, format,
+                    partials, splits, q_base, q_per_kv);
+        }
+    }
+    return hipGetLastError();
+}
+
+}  // namespace
+
+hipError_t launch_attention_paged_rotg4_split(
+    const PagedAttentionCommonArgs& common,
+    const uint8_t* k_pool,
+    const uint8_t* v_pool,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
+    float* partials,
+    uint32_t splits,
+    hipStream_t stream) {
+    return launch_rotg4_split_impl<false>(
+        common, k_pool, v_pool, k_sink_pool, v_sink_pool, page_sink_ids,
+        sink_slots, sink_slot_tokens, format, partials, splits, stream);
+}
+
+hipError_t launch_attention_paged_rotg4_qsa_split(
+    const PagedAttentionCommonArgs& common,
+    const uint8_t* k_pool,
+    const uint8_t* v_pool,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
+    float* partials,
+    uint32_t splits,
+    hipStream_t stream) {
+    return launch_rotg4_split_impl<true>(
+        common, k_pool, v_pool, k_sink_pool, v_sink_pool, page_sink_ids,
+        sink_slots, sink_slot_tokens, format, partials, splits, stream);
+}
+
+hipError_t launch_attention_paged_rotg4_reduce(
+    const PagedAttentionCommonArgs& common,
+    const float* partials,
+    uint32_t splits,
+    hipStream_t stream) {
+    if (common.rows == 0u) return hipSuccess;
+    if (common.head_dim != 256u || common.q_heads == 0u || common.kv_heads == 0u ||
+        common.q_heads % common.kv_heads != 0u || common.output == nullptr ||
+        partials == nullptr || splits == 0u || splits > kRotG4MaxSplits) {
+        return hipErrorInvalidValue;
+    }
+    const uint64_t grid = static_cast<uint64_t>(common.rows) * common.q_heads;
+    if (grid > UINT32_MAX) return hipErrorInvalidValue;
+    rotg4_reduce<<<static_cast<uint32_t>(grid), 256u, 0u, stream>>>(
+        common, partials, splits);
+    return hipGetLastError();
+}
+
+}  // namespace shelf::kernel

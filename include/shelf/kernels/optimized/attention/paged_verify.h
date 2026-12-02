@@ -16,16 +16,20 @@ inline uint64_t paged_verify_workspace_bytes(uint32_t rows, uint32_t heads, uint
                                              KVCacheDType dtype) {
     const uint64_t jobs = uint64_t(rows) * heads;
     return jobs * splits * kPagedVerifyPartialFloats * sizeof(float) +
-           (dtype == KVCacheDType::OCTAVE ? jobs * 256u * sizeof(uint16_t) : 0u);
+           (dtype == KVCacheDType::ROTG4 ? jobs * 256u * sizeof(uint16_t) : 0u);
 }
 
 struct PagedVerifyCache {
-    const void* k;
-    const void* v;
-    const float* k_scale;
-    const float* v_scale;
-    const float* levels;
-    OctaveKVCacheFormat format;
+    const void* k = nullptr;
+    const void* v = nullptr;
+    const float* k_scale = nullptr;
+    const float* v_scale = nullptr;
+    const uint16_t* k_sink = nullptr;
+    const uint16_t* v_sink = nullptr;
+    const uint32_t* page_sink_ids = nullptr;
+    uint32_t sink_slots = 0;
+    uint32_t sink_slot_tokens = 0;
+    RotG4KVCacheFormat format{};
 };
 
 hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& args, KVCacheDType dtype,

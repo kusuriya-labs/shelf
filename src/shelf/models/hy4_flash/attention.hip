@@ -3,7 +3,6 @@
 #include <shelf/models/hy4_flash/attention.h>
 #include <shelf/models/hy4_flash/absorbed.h>
 #include <shelf/models/hy4_flash/mla_prefill.h>
-#include <shelf/kernels/fused/detail/octave_common.h>
 #include <shelf/kernels/fused/detail/radix_select.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <algorithm>
@@ -15,7 +14,17 @@ namespace shelf::hy4 {
 namespace {
 using namespace shelf::kernel::exl3_detail;
 using namespace shelf::kernel::exl3_detail::mul24;
-using shelf::kernel::detail::octave::sign_of;
+
+// RHT-256 用の決定的符号列（旧 octave_common.h から独立保持）
+__device__ __forceinline__ float sign_of(uint32_t index, uint32_t salt) {
+    uint32_t x = index * 2654435761u + salt * 40503u + 12345u;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return (x & 1u) != 0u ? -1.0f : 1.0f;
+}
 __device__ int step_at(int value, const Hy4StepParams *params) { return params ? params->position : value; }
 __device__ int kv_base(int first, int row_offset, bool sliding, const Hy4StepParams *params) {
     if (!params)

@@ -49,7 +49,7 @@ inference共通層
       ↓
 kernel層
   kernels/optimized  (family per file; linear / attention / gdn / elementwise / ...)
-  kernels/fused      (複数処理を 1 launch に統合; moe / exl3 / octave / looped_qwen / ...)
+  kernels/fused      (複数処理を 1 launch に統合; moe / exl3 / rotg4 / looped_qwen / ...)
   kernels/cpu        (ホスト AVX2 演算; shelf_cpu_moe)
   kernels/correctness (1 TU + detail/*.inc + standalone/)
       ↓

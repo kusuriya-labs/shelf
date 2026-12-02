@@ -128,7 +128,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
 
     const std::size_t kv_page_bytes = PagedKVPool::page_bytes(
         config.page_tokens, attention_layers, local_kv_heads, head_dim,
-        config.kv_cache_dtype, config.octave_kv_format);
+        config.kv_cache_dtype, config.rotg4_kv_format);
     if (kv_page_bytes == 0u) {
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
@@ -321,8 +321,12 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
                 "--working-set-reserve-gib)",
             __FILE__, __LINE__);
     }
-    const std::uint32_t pages_fit = static_cast<std::uint32_t>(
-        (arena_free_now - reserved) / kv_page_bytes);
+    const std::uint32_t pages_fit = PagedKVPool::pages_for_budget(
+        arena_free_now - reserved, config.page_tokens, attention_layers,
+        local_kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
+    if (config.kv_pool_pages > pages_fit) {
+        return Status::insufficient_memory("requested TP KV pool exceeds arena budget", __FILE__, __LINE__);
+    }
     if (pages_fit <= 1u) {
         return Status::insufficient_memory(
             "tp rank arena cannot hold any KV page after reserving the working set",
@@ -347,15 +351,15 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     }
     const std::uint32_t kv_pool_pages =
         config.kv_pool_pages != 0u ? config.kv_pool_pages : fit_pages + 1u;
-    plan.kv = static_cast<std::size_t>(kv_pool_pages) * kv_page_bytes;
     plan.kv_tokens = (kv_pool_pages - 1u) * config.page_tokens;
-    rank->plan_ = plan;
 
     auto kv_result = PagedKVPool::create(
         arena, kv_pool_pages, config.page_tokens, attention_layers,
-        local_kv_heads, head_dim, config.kv_cache_dtype, config.octave_kv_format);
+        local_kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
     if (!kv_result.ok()) return kv_result.status();
     rank->kv_pool_.emplace(kv_result.release());
+    plan.kv = rank->kv_pool_->reserved_bytes();
+    rank->plan_ = plan;
 
     const std::size_t executor_before = rank->arena_->used();
     auto exec_result = create_executor_from_plan(
@@ -387,23 +391,7 @@ std::uint64_t TpRankRuntime::weight_bytes() const {
 }
 
 std::uint64_t TpRankRuntime::kv_bytes() const {
-    if (!kv_pool_) return 0;
-    const PagedKVPool& pool = kv_pool_.value();
-    const std::uint64_t body =
-        static_cast<std::uint64_t>(pool.num_attention_layers()) * pool.num_pages() *
-        pool.page_tokens() * pool.kv_heads() * pool.head_dim();
-    switch (pool.dtype()) {
-        case KVCacheDType::BF16:
-            return body * 4u;
-        case KVCacheDType::FP8_E4M3:
-            return body * 2u + (body / pool.head_dim()) * 8u;
-        case KVCacheDType::OCTAVE:
-            return static_cast<std::uint64_t>(pool.num_attention_layers()) *
-                   pool.num_pages() * pool.page_tokens() * pool.kv_heads() *
-                   (::shelf::kernel::octave_k_slot_bytes(pool.octave_format()) +
-                    ::shelf::kernel::octave_v_slot_bytes(pool.octave_format()));
-    }
-    return 0;
+    return kv_pool_ ? kv_pool_->reserved_bytes() : 0u;
 }
 
 std::uint64_t TpRankRuntime::gdn_state_bytes() const {
@@ -504,7 +492,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.page_tokens = config.page_tokens;
         rank_config.pipeline_hidden_width = config.pipeline_hidden_width;
         rank_config.kv_cache_dtype = config.kv_cache_dtype;
-        rank_config.octave_kv_format = config.octave_kv_format;
+        rank_config.rotg4_kv_format = config.rotg4_kv_format;
         rank_config.arena = arenas[r];
         rank_config.stream = streams[r];
         rank_config.working_set_reserve_bytes = config.working_set_reserve_bytes;

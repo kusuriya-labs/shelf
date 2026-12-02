@@ -20,6 +20,10 @@ Result<PagedSequenceState> create_paged_sequence_state(
         return Status::invalid_argument("page_tokens must be > 0", __FILE__, __LINE__);
     }
 
+    if (ring_blocks != 0u && kv_pool.sink_slots() != 0u) {
+        return Status::unsupported("RotG4 Sink-16 requires non-ring KV pages", __FILE__, __LINE__);
+    }
+
     uint32_t required_blocks = (max_seq_len + page_tokens - 1) / page_tokens;
 
     uint32_t max_blocks_per_seq = seq_pool.max_blocks_per_sequence();
@@ -215,6 +219,23 @@ Status reserve_sequence_append(
         }
         seq.block_table.push_back(page_result.release());
     }
+    if (seq.kv_pool_->dtype() == KVCacheDType::ROTG4 &&
+        seq.kv_pool_->rotg4_format().sink_tokens > 0u) {
+        const uint32_t sink_tokens = seq.kv_pool_->rotg4_format().sink_tokens;
+        for (std::size_t idx = old_size; idx < seq.block_table.size(); ++idx) {
+            const auto page = seq.block_table[idx];
+            Status sink_st = idx * static_cast<std::size_t>(page_tokens) < sink_tokens
+                ? seq.kv_pool_->ensure_sink_page(page, stream)
+                : seq.kv_pool_->clear_sink_device_if_dirty(page, stream);
+            if (!sink_st.ok()) {
+                for (std::size_t j = old_size; j < seq.block_table.size(); ++j) {
+                    seq.kv_pool_->release(seq.block_table[j]);
+                }
+                seq.block_table.resize(old_size);
+                return sink_st;
+            }
+        }
+    }
     auto device_table = seq.seq_pool_->device_block_table(seq.slot);
     hipError_t err = hipMemcpyAsync(
         device_table.data<uint32_t>() + old_size,
@@ -319,6 +340,24 @@ Status import_sequence_block_table(
         }
         dst.block_table.push_back(src.block_table[i]);
     }
+    if (dst.kv_pool_->dtype() == KVCacheDType::ROTG4 &&
+        dst.kv_pool_->rotg4_format().sink_tokens > 0u) {
+        const uint32_t sink_tokens = dst.kv_pool_->rotg4_format().sink_tokens;
+        const uint32_t pt = dst.kv_pool_->page_tokens();
+        for (std::size_t i = old_size; i < dst.block_table.size(); ++i) {
+            const auto page = dst.block_table[i];
+            Status sink_st = i * static_cast<std::size_t>(pt) < sink_tokens
+                ? dst.kv_pool_->ensure_sink_page(page, stream)
+                : dst.kv_pool_->clear_sink_device_if_dirty(page, stream);
+            if (!sink_st.ok()) {
+                for (std::size_t j = old_size; j < dst.block_table.size(); ++j) {
+                    (void)dst.kv_pool_->release(dst.block_table[j]);
+                }
+                dst.block_table.resize(old_size);
+                return sink_st;
+            }
+        }
+    }
 
     auto device_table = dst.seq_pool_->device_block_table(dst.slot);
     hipError_t err = hipMemcpyAsync(
@@ -402,6 +441,15 @@ Status PagedSequenceState::append_pages(
                 }
                 block_table.resize(old_size);
                 return attach_st;
+            }
+        } else {
+            const Status clear_st = kv_pool_->clear_sink_device_if_dirty(page, stream);
+            if (!clear_st.ok()) {
+                for (std::size_t j = old_size; j < block_table.size(); ++j) {
+                    (void)kv_pool_->release(block_table[j]);
+                }
+                block_table.resize(old_size);
+                return clear_st;
             }
         }
         block_table.push_back(page);

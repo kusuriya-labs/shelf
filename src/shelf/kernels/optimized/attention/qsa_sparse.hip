@@ -1,6 +1,6 @@
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
-#include <shelf/kernels/fused/detail/octave_common.h>
+#include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
 
 #include <hip/hip_bf16.h>
@@ -15,7 +15,7 @@ namespace shelf::kernel {
 namespace {
 
 using bf16 = __hip_bfloat16;
-namespace oct = ::shelf::kernel::detail::octave;
+namespace rot = ::shelf::kernel::detail::rotg4;
 
 constexpr uint32_t kD = kQsaSparseHeadDim;
 constexpr uint32_t kR = kQsaSparseBlockTokens;
@@ -128,91 +128,32 @@ struct QsaKVReader<KVCacheDType::FP8_E4M3> {
 };
 
 template <>
-struct QsaKVReader<KVCacheDType::OCTAVE> {
-    struct Block {
-        float cell[kR][kDimsPerLane];
-    };
+struct QsaKVReader<KVCacheDType::ROTG4> {
+    struct Block {};
 
-    template <bool kFull>
-    __device__ __forceinline__ static void load_k(const uint8_t* base, uint32_t stride,
-                                                  uint32_t lane, uint32_t cells,
-                                                  OctaveKVCacheFormat format,
-                                                  const float* levels, Block& raw) {
-        const uint32_t slot_bytes = octave_k_slot_bytes(format);
-        const uint32_t segment =
-            format.k_mode == OctaveKMode::Compact ? 256u : 64u;
+    // オンデマンド復号＋K/V パス分離で SGPR spill を防ぐ。
+    template <uint32_t kSalt>
+    __device__ __forceinline__ static void decode_vec(
+        const uint8_t* slot_ptr,
+        const uint16_t* sink_ptr,
+        uint32_t lane,
+        uint32_t bits,
+        float (&x)[kDimsPerLane]) {
         const uint32_t dim = lane * kDimsPerLane;
-        const uint32_t plane = dim / segment;
-        const uint32_t local = dim & (segment - 1u);
-        const bool compact = format.k_mode == OctaveKMode::Compact;
-        const uint32_t bits = (compact || plane == 0u) ? format.k_nope_bits
-                                                       : format.k_rope_bits;
-        const uint32_t code_offset = (compact || plane == 0u)
-            ? 0u
-            : octave_plane_bytes(64u, format.k_rope_bits) +
-                  (plane - 1u) * octave_plane_bytes(64u, format.k_nope_bits);
-        const uint32_t scale_count = compact ? 1u : 4u;
+        float values[kDimsPerLane];
+        if (sink_ptr != nullptr) {
 #pragma unroll
-        for (uint32_t c = 0; c < kR; ++c) {
-            if constexpr (!kFull) {
-                if (c >= cells) {
-#pragma unroll
-                    for (uint32_t d = 0; d < kDimsPerLane; ++d) raw.cell[c][d] = 0.0f;
-                    continue;
-                }
+            for (uint32_t d = 0; d < kDimsPerLane; ++d) {
+                values[d] = __half2float(__ushort_as_half(sink_ptr[dim + d]));
             }
-            const uint8_t* token = base + static_cast<std::size_t>(c) * stride;
-            const float scale = oct::half_at(
-                token + slot_bytes - scale_count * 2u + plane * 2u);
-            uint32_t codes[kDimsPerLane];
-            oct::unpack8(token + code_offset, local, segment, bits, codes);
-            float values[kDimsPerLane];
-#pragma unroll
-            for (uint32_t d = 0; d < kDimsPerLane; ++d)
-                values[d] = levels[bits * 64u + codes[d]] * scale;
-            oct::inverse_wave(values, lane, compact);
-#pragma unroll
-            for (uint32_t d = 0; d < kDimsPerLane; ++d)
-                raw.cell[c][d] = values[d] * oct::sign_of(dim + d, 11u);
-
+        } else {
+            const uint32_t eff_bits = (kSalt == rot::kSaltKQ) ? bits : 4u;
+            rot::decode_rotg4_rot8(slot_ptr, eff_bits, lane, values);
         }
-    }
-
-    template <bool kFull>
-    __device__ __forceinline__ static void load_v(const uint8_t* base, uint32_t stride,
-                                                  uint32_t lane, uint32_t cells,
-                                                  OctaveKVCacheFormat format,
-                                                  const float* levels, Block& raw) {
-        const uint32_t slot_bytes = octave_v_slot_bytes(format);
-        const uint32_t dim = lane * kDimsPerLane;
+        rot::wht32_warp(values, lane);
 #pragma unroll
-        for (uint32_t c = 0; c < kR; ++c) {
-            if constexpr (!kFull) {
-                if (c >= cells) {
-#pragma unroll
-                    for (uint32_t d = 0; d < kDimsPerLane; ++d) raw.cell[c][d] = 0.0f;
-                    continue;
-                }
-            }
-            const uint8_t* token = base + static_cast<std::size_t>(c) * stride;
-            const float scale = oct::half_at(token + slot_bytes - 2u);
-            uint32_t codes[kDimsPerLane];
-            oct::unpack8(token, dim, 256u, format.v_bits, codes);
-            float values[kDimsPerLane];
-#pragma unroll
-            for (uint32_t d = 0; d < kDimsPerLane; ++d)
-                values[d] = levels[format.v_bits * 64u + codes[d]] * scale;
-            oct::inverse_wave(values, lane, true);
-#pragma unroll
-            for (uint32_t d = 0; d < kDimsPerLane; ++d)
-                raw.cell[c][d] = values[d] * oct::sign_of(dim + d, 29u);
-        }
-    }
-
-    __device__ __forceinline__ static void values(const Block& raw, uint32_t c,
-                                                  float (&x)[kDimsPerLane]) {
-#pragma unroll
-        for (uint32_t d = 0; d < kDimsPerLane; ++d) x[d] = raw.cell[c][d];
+        for (uint32_t d = 0; d < kDimsPerLane; ++d)
+            x[d] = values[d] * rot::sign_of(dim + d, kSalt);
     }
 };
 
@@ -229,10 +170,12 @@ template <KVCacheDType DType, bool kSplit, uint32_t QPerKv>
 __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
     const PagedAttentionCommonArgs a, const uint8_t* __restrict__ k_pool,
     const uint8_t* __restrict__ v_pool, const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales, const float* __restrict__ octave_levels,
-    OctaveKVCacheFormat octave_format, float* __restrict__ partials, uint32_t splits) {
+    const float* __restrict__ v_scales, const uint16_t* __restrict__ k_sink_pool,
+    const uint16_t* __restrict__ v_sink_pool, const uint32_t* __restrict__ page_sink_ids,
+    uint32_t sink_slots, uint32_t sink_slot_tokens, RotG4KVCacheFormat rotg4_format,
+    float* __restrict__ partials, uint32_t splits) {
     static_assert(DType == KVCacheDType::BF16 || DType == KVCacheDType::FP8_E4M3 ||
-                      DType == KVCacheDType::OCTAVE,
+                      DType == KVCacheDType::ROTG4,
                   "Unsupported QSA Sparse KV dtype");
     const uint32_t lane = threadIdx.x;
     const uint32_t warp = threadIdx.y;
@@ -284,26 +227,23 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
             a.block_tables + static_cast<std::size_t>(slot) * a.block_table_stride;
         const uint32_t* words = reinterpret_cast<const uint32_t*>(
             a.block_mask + static_cast<std::size_t>(row) * a.mask_stride);
-        const uint32_t k_slot_bytes = octave_k_slot_bytes(octave_format);
-        const uint32_t v_slot_bytes = octave_v_slot_bytes(octave_format);
         const uint32_t elem_bytes =
-            DType == KVCacheDType::FP8_E4M3
-                ? 1u
-                : (DType == KVCacheDType::OCTAVE ? k_slot_bytes
-                                                 : static_cast<uint32_t>(sizeof(bf16)));
-        const uint8_t* k_layer = DType == KVCacheDType::OCTAVE
-            ? k_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer /
-                           a.head_dim * k_slot_bytes
-            : k_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer * elem_bytes;
-        const uint8_t* v_layer = DType == KVCacheDType::OCTAVE
-            ? v_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer /
-                           a.head_dim * v_slot_bytes
-            : v_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer * elem_bytes;
-        const float* k_scale_layer = k_scales != nullptr
+            DType == KVCacheDType::FP8_E4M3 ? 1u : static_cast<uint32_t>(sizeof(bf16));
+        const std::size_t vecs_per_layer =
+            static_cast<std::size_t>(a.num_pages) * a.page_tokens * a.kv_heads;
+        const uint32_t k_slot_bytes =
+            DType == KVCacheDType::ROTG4 ? rotg4_k_slot_bytes(rotg4_format) : 0u;
+        const uint8_t* k_layer = (DType == KVCacheDType::ROTG4)
+            ? (k_pool + static_cast<std::size_t>(a.layer) * vecs_per_layer * k_slot_bytes)
+            : (k_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer * elem_bytes);
+        const uint8_t* v_layer = (DType == KVCacheDType::ROTG4)
+            ? (v_pool + static_cast<std::size_t>(a.layer) * vecs_per_layer * 136u)
+            : (v_pool + static_cast<std::size_t>(a.layer) * a.elems_per_layer * elem_bytes);
+        const float* k_scale_layer = (DType == KVCacheDType::FP8_E4M3 && k_scales != nullptr)
             ? k_scales + static_cast<std::size_t>(a.layer) * a.num_pages *
                              a.page_tokens * a.kv_heads
             : nullptr;
-        const float* v_scale_layer = v_scales != nullptr
+        const float* v_scale_layer = (DType == KVCacheDType::FP8_E4M3 && v_scales != nullptr)
             ? v_scales + static_cast<std::size_t>(a.layer) * a.num_pages *
                              a.page_tokens * a.kv_heads
             : nullptr;
@@ -326,24 +266,26 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                 const uint32_t off = token0 - page * a.page_tokens;
                 const uint32_t phys = block_table[page];
                 if (phys >= a.num_pages) continue;
-                const std::size_t elem = static_cast<std::size_t>(phys) * a.elems_per_page +
-                                         static_cast<std::size_t>(off) * a.elems_per_token +
-                                         static_cast<std::size_t>(h_kv) * kD;
-                const std::size_t scale_index =
-                    (static_cast<std::size_t>(phys) * a.page_tokens + off) *
-                        a.kv_heads + h_kv;
                 auto run_block = [&]<bool kFull>() {
                     typename QsaKVReader<DType>::Block kr;
                     typename QsaKVReader<DType>::Block vr;
-                    if constexpr (DType == KVCacheDType::OCTAVE) {
-                        const std::size_t token_head = elem / a.head_dim;
-                        QsaKVReader<DType>::template load_k<kFull>(
-                            k_layer + token_head * k_slot_bytes, k_slot_bytes, lane,
-                            cells, octave_format, octave_levels, kr);
-                        QsaKVReader<DType>::template load_v<kFull>(
-                            v_layer + token_head * v_slot_bytes, v_slot_bytes, lane,
-                            cells, octave_format, octave_levels, vr);
+                    uint32_t rotg4_token_head = 0u;
+                    uint32_t rotg4_sid = 0xFFFFFFFFu;
+                    if constexpr (DType == KVCacheDType::ROTG4) {
+                        rotg4_token_head =
+                            (phys * a.page_tokens + off) * a.kv_heads + h_kv;
+                        if (rotg4_format.sink_tokens > 0u && token0 < rotg4_format.sink_tokens &&
+                            page_sink_ids != nullptr && sink_slots > 0u && off < sink_slot_tokens &&
+                            k_sink_pool != nullptr && v_sink_pool != nullptr) [[unlikely]] {
+                            rotg4_sid = page_sink_ids[phys];
+                        }
                     } else if constexpr (DType == KVCacheDType::FP8_E4M3) {
+                        const std::size_t elem = static_cast<std::size_t>(phys) * a.elems_per_page +
+                                                 static_cast<std::size_t>(off) * a.elems_per_token +
+                                                 static_cast<std::size_t>(h_kv) * kD;
+                        const std::size_t scale_index =
+                            (static_cast<std::size_t>(phys) * a.page_tokens + off) *
+                                a.kv_heads + h_kv;
                         const uint32_t byte_stride = a.elems_per_token * elem_bytes;
                         const float* k_ptr = k_scale_layer + scale_index;
                         const float* v_ptr = v_scale_layer + scale_index;
@@ -354,6 +296,9 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                             v_layer + elem * elem_bytes, byte_stride, lane, cells,
                             a.kv_heads, v_ptr, vr);
                     } else {
+                        const std::size_t elem = static_cast<std::size_t>(phys) * a.elems_per_page +
+                                                 static_cast<std::size_t>(off) * a.elems_per_token +
+                                                 static_cast<std::size_t>(h_kv) * kD;
                         const uint32_t byte_stride = a.elems_per_token * elem_bytes;
                         QsaKVReader<DType>::template load_k<kFull>(
                             k_layer + elem * elem_bytes, byte_stride, lane, cells, kr);
@@ -361,26 +306,58 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                             v_layer + elem * elem_bytes, byte_stride, lane, cells, vr);
                     }
 
-                    float part[kHeadsPerWarp][kR];
+                    if constexpr (DType == KVCacheDType::ROTG4) {
+                        const uint32_t limit = kFull ? kR : cells;
+                        const uint32_t sink_tok_stride = a.kv_heads * kD;
+                        const std::size_t sink_base_off = (rotg4_sid < sink_slots)
+                            ? ((static_cast<std::size_t>(a.layer) * sink_slots + rotg4_sid) *
+                                   sink_slot_tokens + off) * sink_tok_stride +
+                              static_cast<std::size_t>(h_kv) * kD
+                            : 0u;
+#pragma nounroll
+                        for (uint32_t c = 0; c < limit; ++c) {
+                            const bool sink_c =
+                                (rotg4_sid < sink_slots) && (token0 + c) < rotg4_format.sink_tokens;
+                            const uint8_t* k_slot_ptr =
+                                k_layer + (static_cast<std::size_t>(rotg4_token_head) +
+                                           static_cast<std::size_t>(c) * a.kv_heads) * k_slot_bytes;
+                            const uint16_t* k_sink_ptr =
+                                sink_c ? (k_sink_pool + sink_base_off +
+                                          static_cast<std::size_t>(c) * sink_tok_stride)
+                                       : nullptr;
+                            float kx[kDimsPerLane];
+                            QsaKVReader<DType>::template decode_vec<rot::kSaltKQ>(
+                                k_slot_ptr, k_sink_ptr, lane, rotg4_format.k_bits, kx);
 #pragma unroll
-                    for (uint32_t c = 0; c < kR; ++c) {
-                        float kx[kDimsPerLane];
-                        QsaKVReader<DType>::values(kr, c, kx);
+                            for (uint32_t h = 0; h < kHeadsPerWarp; ++h) {
+                                float sum = 0.0f;
+#pragma unroll
+                                for (uint32_t d = 0; d < kDimsPerLane; ++d) sum += q[h][d] * kx[d];
+                                red[warp][lane][h * kR + c] = sum;
+                            }
+                        }
+                    } else {
+                        float part[kHeadsPerWarp][kR];
+#pragma unroll
+                        for (uint32_t c = 0; c < kR; ++c) {
+                            float kx[kDimsPerLane];
+                            QsaKVReader<DType>::values(kr, c, kx);
+#pragma unroll
+                            for (uint32_t h = 0; h < kHeadsPerWarp; ++h) {
+                                float sum = 0.0f;
+#pragma unroll
+                                for (uint32_t d = 0; d < kDimsPerLane; ++d) sum += q[h][d] * kx[d];
+                                if constexpr (DType == KVCacheDType::FP8_E4M3)
+                                    part[h][c] = sum * kr.scale[c];
+                                else
+                                    part[h][c] = sum;
+                            }
+                        }
 #pragma unroll
                         for (uint32_t h = 0; h < kHeadsPerWarp; ++h) {
-                            float sum = 0.0f;
 #pragma unroll
-                            for (uint32_t d = 0; d < kDimsPerLane; ++d) sum += q[h][d] * kx[d];
-                            if constexpr (DType == KVCacheDType::FP8_E4M3)
-                                part[h][c] = sum * kr.scale[c];
-                            else
-                                part[h][c] = sum;
+                            for (uint32_t c = 0; c < kR; ++c) red[warp][lane][h * kR + c] = part[h][c];
                         }
-                    }
-#pragma unroll
-                    for (uint32_t h = 0; h < kHeadsPerWarp; ++h) {
-#pragma unroll
-                        for (uint32_t c = 0; c < kR; ++c) red[warp][lane][h * kR + c] = part[h][c];
                     }
                     detail::lds_barrier();
                     float s = -INFINITY;
@@ -415,28 +392,63 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
 #pragma unroll
                         for (uint32_t d = 0; d < kDimsPerLane; ++d) acc[h][d] *= al;
                     }
+                    if constexpr (DType == KVCacheDType::ROTG4) {
+                        const uint32_t limit = kFull ? kR : cells;
+                        const uint32_t sink_tok_stride = a.kv_heads * kD;
+                        const std::size_t sink_base_off = (rotg4_sid < sink_slots)
+                            ? ((static_cast<std::size_t>(a.layer) * sink_slots + rotg4_sid) *
+                                   sink_slot_tokens + off) * sink_tok_stride +
+                              static_cast<std::size_t>(h_kv) * kD
+                            : 0u;
+#pragma nounroll
+                        for (uint32_t c = 0; c < limit; ++c) {
+                            const bool sink_c =
+                                (rotg4_sid < sink_slots) && (token0 + c) < rotg4_format.sink_tokens;
+                            const uint8_t* v_slot_ptr =
+                                v_layer + (static_cast<std::size_t>(rotg4_token_head) +
+                                           static_cast<std::size_t>(c) * a.kv_heads) * 136u;
+                            const uint16_t* v_sink_ptr =
+                                sink_c ? (v_sink_pool + sink_base_off +
+                                          static_cast<std::size_t>(c) * sink_tok_stride)
+                                       : nullptr;
+                            float vx[kDimsPerLane];
+                            QsaKVReader<DType>::template decode_vec<rot::kSaltVO>(
+                                v_slot_ptr, v_sink_ptr, lane, 4u, vx);
 #pragma unroll
-                    for (uint32_t c = 0; c < kR; ++c) {
-                        if constexpr (!kFull) {
-                            if (c >= cells) continue;
+                            for (uint32_t h = 0; h < kHeadsPerWarp; ++h) {
+                                const float pc = __shfl(p, h * kR + c);
+#pragma unroll
+                                for (uint32_t d = 0; d < kDimsPerLane; ++d) acc[h][d] += pc * vx[d];
+                            }
                         }
-                        float vx[kDimsPerLane];
-                        QsaKVReader<DType>::values(vr, c, vx);
+                    } else {
 #pragma unroll
-                        for (uint32_t h = 0; h < kHeadsPerWarp; ++h) {
-                            float pc = __shfl_sync(0xFFFFFFFFULL, p, h * kR + c);
-                            if constexpr (DType == KVCacheDType::FP8_E4M3)
-                                pc *= vr.scale[c];
+                        for (uint32_t c = 0; c < kR; ++c) {
+                            if constexpr (!kFull) {
+                                if (c >= cells) continue;
+                            }
+                            float vx[kDimsPerLane];
+                            QsaKVReader<DType>::values(vr, c, vx);
 #pragma unroll
-                            for (uint32_t d = 0; d < kDimsPerLane; ++d) acc[h][d] += pc * vx[d];
+                            for (uint32_t h = 0; h < kHeadsPerWarp; ++h) {
+                                float pc = __shfl_sync(0xFFFFFFFFULL, p, h * kR + c);
+                                if constexpr (DType == KVCacheDType::FP8_E4M3)
+                                    pc *= vr.scale[c];
+#pragma unroll
+                                for (uint32_t d = 0; d < kDimsPerLane; ++d) acc[h][d] += pc * vx[d];
+                            }
                         }
                     }
                 };
 
-                if (cells == kR)
-                    run_block.template operator()<true>();
-                else
+                if constexpr (DType == KVCacheDType::ROTG4) {
                     run_block.template operator()<false>();
+                } else {
+                    if (cells == kR)
+                        run_block.template operator()<true>();
+                    else
+                        run_block.template operator()<false>();
+                }
             }
         }
     }
@@ -560,7 +572,9 @@ hipError_t launch_qsa_sparse_attention_typed(
     const PagedAttentionCommonArgs& common,
     const uint8_t* k_pool, const uint8_t* v_pool,
     const float* k_scales, const float* v_scales,
-    const float* octave_levels, OctaveKVCacheFormat octave_format,
+    const uint16_t* k_sink_pool, const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids, uint32_t sink_slots,
+    uint32_t sink_slot_tokens, RotG4KVCacheFormat rotg4_format,
     float* partials, uint32_t splits, hipStream_t stream) {
     if (common.q == nullptr || common.output == nullptr || common.block_mask == nullptr ||
         common.row_positions == nullptr || common.row_sequence_slots == nullptr ||
@@ -569,8 +583,7 @@ hipError_t launch_qsa_sparse_attention_typed(
     if (DType == KVCacheDType::FP8_E4M3 &&
         (k_scales == nullptr || v_scales == nullptr))
         return hipErrorInvalidValue;
-    if (DType == KVCacheDType::OCTAVE &&
-        (octave_levels == nullptr || !octave_format_valid(octave_format)))
+    if (DType == KVCacheDType::ROTG4 && !rotg4_format_valid(rotg4_format))
         return hipErrorInvalidValue;
     if (common.rows == 0u || common.kv_heads == 0u || splits == 0u) return hipErrorInvalidValue;
     if (common.head_dim != kD || common.q_heads != common.kv_heads * QPerKv ||
@@ -588,12 +601,12 @@ hipError_t launch_qsa_sparse_attention_typed(
     const dim3 block(32u, kWarps<QPerKv>);
     if (splits > 1u) {
         qsa_sparse_attention_kernel<DType, true, QPerKv><<<grid, block, 0, stream>>>(
-            common, k_pool, v_pool, k_scales, v_scales, octave_levels,
-            octave_format, partials, splits);
+            common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
+            page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, partials, splits);
     } else {
         qsa_sparse_attention_kernel<DType, false, QPerKv><<<grid, block, 0, stream>>>(
-            common, k_pool, v_pool, k_scales, v_scales, octave_levels,
-            octave_format, partials, splits);
+            common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
+            page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format, partials, splits);
     }
     return hipGetLastError();
 }
@@ -603,14 +616,18 @@ hipError_t launch_qsa_sparse_attention_typed_q(
     const PagedAttentionCommonArgs& common,
     const uint8_t* k_pool, const uint8_t* v_pool,
     const float* k_scales, const float* v_scales,
-    const float* octave_levels, OctaveKVCacheFormat octave_format,
+    const uint16_t* k_sink_pool, const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids, uint32_t sink_slots,
+    uint32_t sink_slot_tokens, RotG4KVCacheFormat rotg4_format,
     float* partials, uint32_t splits, hipStream_t stream, uint32_t q_per_kv) {
     if (q_per_kv == kQsaSparseQPerKvWide)
         return launch_qsa_sparse_attention_typed<DType, kQsaSparseQPerKvWide>(
-            common, k_pool, v_pool, k_scales, v_scales, octave_levels, octave_format,
+            common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
+            page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format,
             partials, splits, stream);
     return launch_qsa_sparse_attention_typed<DType, kQsaSparseQPerKv>(
-        common, k_pool, v_pool, k_scales, v_scales, octave_levels, octave_format,
+        common, k_pool, v_pool, k_scales, v_scales, k_sink_pool, v_sink_pool,
+        page_sink_ids, sink_slots, sink_slot_tokens, rotg4_format,
         partials, splits, stream);
 }
 
@@ -620,8 +637,8 @@ hipError_t launch_qsa_sparse_attention(const PagedAttentionCommonArgs& common,
                                        hipStream_t stream, uint32_t q_per_kv) {
     return launch_qsa_sparse_attention_typed_q<KVCacheDType::BF16>(
         common, reinterpret_cast<const uint8_t*>(k_pool),
-        reinterpret_cast<const uint8_t*>(v_pool), nullptr, nullptr, nullptr,
-        OctaveKVCacheFormat{}, partials, splits, stream, q_per_kv);
+        reinterpret_cast<const uint8_t*>(v_pool), nullptr, nullptr, nullptr, nullptr,
+        nullptr, 0u, 0u, RotG4KVCacheFormat{}, partials, splits, stream, q_per_kv);
 }
 
 hipError_t launch_qsa_sparse_attention_fp8(
@@ -630,17 +647,20 @@ hipError_t launch_qsa_sparse_attention_fp8(
     const float* k_scales, const float* v_scales,
     float* partials, uint32_t splits, hipStream_t stream, uint32_t q_per_kv) {
     return launch_qsa_sparse_attention_typed_q<KVCacheDType::FP8_E4M3>(
-        common, k_pool, v_pool, k_scales, v_scales, nullptr,
-        OctaveKVCacheFormat{}, partials, splits, stream, q_per_kv);
+        common, k_pool, v_pool, k_scales, v_scales, nullptr, nullptr,
+        nullptr, 0u, 0u, RotG4KVCacheFormat{}, partials, splits, stream, q_per_kv);
 }
 
-hipError_t launch_qsa_sparse_attention_octave(
+hipError_t launch_qsa_sparse_attention_rotg4(
     const PagedAttentionCommonArgs& common,
     const uint8_t* k_pool, const uint8_t* v_pool,
-    const float* levels, OctaveKVCacheFormat format,
+    const uint16_t* k_sink_pool, const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids, uint32_t sink_slots,
+    uint32_t sink_slot_tokens, RotG4KVCacheFormat format,
     float* partials, uint32_t splits, hipStream_t stream, uint32_t q_per_kv) {
-    return launch_qsa_sparse_attention_typed_q<KVCacheDType::OCTAVE>(
-        common, k_pool, v_pool, nullptr, nullptr, levels, format,
+    return launch_qsa_sparse_attention_typed_q<KVCacheDType::ROTG4>(
+        common, k_pool, v_pool, nullptr, nullptr, k_sink_pool, v_sink_pool,
+        page_sink_ids, sink_slots, sink_slot_tokens, format,
         partials, splits, stream, q_per_kv);
 }
 

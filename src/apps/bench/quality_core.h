@@ -18,12 +18,12 @@ inline constexpr uint32_t kDumpVersion = 1u;
 enum class KvDtype : uint32_t {
     Bf16 = 0u,
     Fp8E4M3 = 1u,
-    Octave = 2u,
+    RotG4 = 2u,
 };
 
 inline const char* kv_dtype_name(KvDtype dtype) {
     if (dtype == KvDtype::Fp8E4M3) return "fp8";
-    if (dtype == KvDtype::Octave) return "octave";
+    if (dtype == KvDtype::RotG4) return "rotg4";
     return "bf16";
 }
 

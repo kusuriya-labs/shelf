@@ -150,6 +150,12 @@ def main() -> int:
     checker.check("hy4-meta-default",
                   shelf_server.speculative_meta(hy4) == {"method": "dfly2", "drafts": 4, "adaptive": False})
     checker.check("hy4-no-adaptive-argv", "--dfly-adaptive" not in shelf_server.build_compute_argv(hy4))
+    try:
+        shelf_server.parse_args(["--model-dir", "body", "--placement", "owners.json",
+                                 "--kv-cache-dtype", "rotg4"])
+        checker.check("hy4-reject-rotg4", False)
+    except SystemExit:
+        checker.check("hy4-reject-rotg4", True)
     hy4_adaptive = shelf_server.parse_args([
         "--model-dir", "body", "--placement", "owners.json", "--engram-dir", "fp8",
         "--dfly-dir", "draft", "--dfly-adaptive",
@@ -250,6 +256,16 @@ def main() -> int:
         checker.check("hy4-parallel", value_of(argv, "--expert-parallel") == str(ep))
         checker.check("hy4-tp", value_of(argv, "--tensor-parallel") == (str(tp) if tp > 1 else None))
         checker.check("hy4-slots", value_of(argv, "--max-concurrent-requests") == str(slots))
+    for good_kv in ("bf16", "fp8", "rotg4", "rotg4:k4v4", "rotg4:k5v4", "rotg4:s0", "rotg4:s16", "rotg4:k5v4:s16"):
+        kv_opts = shelf_server.parse_args(["--model-dir", "models/unused", "--kv-cache-dtype", good_kv])
+        checker.check(f"kv-accept-{good_kv}",
+                      value_of(shelf_server.build_compute_argv(kv_opts), "--kv-cache-dtype") == good_kv)
+    for bad_kv in ("octave:c4v4", "octave:c5v5", "rotg4:", "rotg4:k4v5", "rotg4:s8", "int4"):
+        try:
+            shelf_server.parse_args(["--model-dir", "models/unused", "--kv-cache-dtype", bad_kv])
+            checker.check(f"kv-reject-{bad_kv}", False, "accepted")
+        except SystemExit:
+            checker.check(f"kv-reject-{bad_kv}", True)
     return checker.done()
 
 

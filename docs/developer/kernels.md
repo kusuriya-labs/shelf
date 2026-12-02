@@ -280,13 +280,13 @@ gfx1201 では両側に `global_inv scope:SCOPE_SE` が emit される。これ�
 単一要求の直列 verify で、2〜16 行が同じページ表を共有し、可視位置が行順に増える場合、
 24 query head・4 KV head・head dimension 256・16 token/page・F32 出力の長文経路は
 `paged_verify.hip` を使う。対象は可視長 2048 以上で、tree と block mask はそれぞれの
-専用経路を使う。BF16・FP8・Octave のどの形式でも 1 workgroup が 1 KV head と 1 split を担当し、
+専用経路を使う。BF16・FP8・RotG4 のどの形式でも 1 workgroup が 1 KV head と 1 split を担当し、
 各 wave は query 行と GQA head の組み合わせを 16 個ずつ処理する。各ページの K/V は
 workgroup 内で共有する。各行が device 側の位置で causal mask を適用する。
 
 部分結果は `[行][query head][split]` ごとに最大値・指数和・256 次元の未正規化出力を持つ。
-Octave は同じ一時領域の末尾に回転済みの Q を置き、split 間で再利用する。縮約後に出力を
-逆回転する。planner は実際の行数で一時領域の容量を確認し、タイルの選択を Graph の
+RotG4 は同じ一時領域の末尾に回転済みの Q を置き、split 間で再利用して回転空間で直接計算し、
+縮約後に最終出力のみ逆回転する。planner は実際の行数で一時領域の容量を確認し、タイルの選択を Graph の
 再利用条件に含める。
 
 `paged_decode.hip` / `paged_prefill.hip` は次を満たす。
@@ -308,6 +308,7 @@ Octave は同じ一時領域の末尾に回転済みの Q を置き、split 間�
   それで、`tests/kernels/optimized/test_paged_attention.hip` の split16 比較（bf16 / fp8 双方）と
   `tests/unit/test_paged_attention_split_reduce_exact.hip` の q_per_kv 6 / 8 が対にする。
 
+- `rotg4` は `src/shelf/kernels/fused/attention/rotg4.hip` の `rotg4_split_wmma`（FP16 WMMA・`kKBits` 4/5・`kQsa` bool・`q_per_kv` 16 列タイル反復）＋ `rotg4_reduce`（256-dim 逆 WHT 統合）を用いるため、任意の `q_per_kv` に対して同一 split/reduce 経路で動作し、DFlash2 の tree / QSA マスクにも対応する。
 - QSA の block mask が付いた decode / prefill では、可視 block 数が indexer の
   select budget（`qsa_top_k`）以下なら全 block が選ばれる。このとき planner は
   `PagedAttentionPlan::mask_all_visible` を立て、dense kernel へ渡す mask を外す。

@@ -50,7 +50,7 @@ struct BenchOptions {
     std::string model_dir;
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
-    shelf::kernel::OctaveKVCacheFormat octave_format{};
+    shelf::kernel::RotG4KVCacheFormat rotg4_format{};
     std::string rope_factor = "auto";
     double arena_gib = 0.0;
     bool arena_auto = true;
@@ -84,7 +84,7 @@ void print_usage(FILE* out) {
         "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1)\n"
         "  --model-dir PATH             (required)\n"
         "  --page-tokens N              (default 16)\n"
-        "  --kv-cache-dtype bf16|fp8|octave:FORMAT (default bf16)\n"
+        "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT] (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --arena-gib N                (default auto = free VRAM minus 0.8 GiB)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
@@ -277,8 +277,8 @@ bool parse_args(int argc, char** argv, BenchOptions& opts) {
         } else if (key == "--kv-cache-dtype") {
             opts.kv_cache_dtype = need_value();
             if (opts.kv_cache_dtype != "bf16" && opts.kv_cache_dtype != "fp8" &&
-                !shelf::kernel::parse_octave_kv_cache_format(
-                    opts.kv_cache_dtype, opts.octave_format)) {
+                !shelf::kernel::parse_rotg4_kv_cache_format(
+                    opts.kv_cache_dtype, opts.rotg4_format)) {
                 fprintf(stderr, "invalid --kv-cache-dtype\n");
                 return false;
             }
@@ -687,14 +687,14 @@ int run_tg(int argc, char** argv) {
             std::make_unique<shelf::state::GdnStatePool>(rec_pool_result.release());
         rec_pool = tp1_rec_pool.get();
 
-        const bool octave = shelf::kernel::parse_octave_kv_cache_format(
-            opts.kv_cache_dtype, opts.octave_format);
-        const auto kv_dtype = octave ? shelf::kernel::KVCacheDType::OCTAVE
+        const bool rotg4 = shelf::kernel::parse_rotg4_kv_cache_format(
+            opts.kv_cache_dtype, opts.rotg4_format);
+        const auto kv_dtype = rotg4 ? shelf::kernel::KVCacheDType::ROTG4
             : opts.kv_cache_dtype == "fp8" ? shelf::kernel::KVCacheDType::FP8_E4M3
                                              : shelf::kernel::KVCacheDType::BF16;
         auto kv_pool_result = shelf::state::PagedKVPool::create(
             *tp1_arena, num_pages, static_cast<uint32_t>(opts.page_tokens),
-            num_attn_layers, kv_heads, head_dim, kv_dtype, opts.octave_format);
+            num_attn_layers, kv_heads, head_dim, kv_dtype, opts.rotg4_format);
         if (!kv_pool_result.ok()) {
             fprintf(stderr, "PagedKVPool::create failed: %s\n",
                 kv_pool_result.status().message().c_str());
@@ -725,13 +725,14 @@ int run_tg(int argc, char** argv) {
         tp_cfg.max_scheduled_output_rows = 1;
         tp_cfg.max_seq_len = required_seq_len;
         tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
-        const bool tp_octave = shelf::kernel::parse_octave_kv_cache_format(
-            opts.kv_cache_dtype, opts.octave_format);
-        tp_cfg.kv_cache_dtype = tp_octave
-                                    ? shelf::kernel::KVCacheDType::OCTAVE
+        const bool tp_rotg4 = shelf::kernel::parse_rotg4_kv_cache_format(
+            opts.kv_cache_dtype, opts.rotg4_format);
+        tp_cfg.kv_cache_dtype = tp_rotg4
+                                    ? shelf::kernel::KVCacheDType::ROTG4
                                     : opts.kv_cache_dtype == "fp8"
                                           ? shelf::kernel::KVCacheDType::FP8_E4M3
                                           : shelf::kernel::KVCacheDType::BF16;
+        tp_cfg.rotg4_kv_format = opts.rotg4_format;
         if (rope_profile.has_value()) tp_cfg.rope_profile = *rope_profile;
         auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
         if (!memory_result.ok()) {

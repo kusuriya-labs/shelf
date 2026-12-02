@@ -2555,9 +2555,9 @@ Result<Executor> create_executor_from_plan(
     const ExecutorConfig& config = plan.config;
     if (kv_pool.dtype() != KVCacheDType::BF16
         && kv_pool.dtype() != KVCacheDType::FP8_E4M3
-        && kv_pool.dtype() != KVCacheDType::OCTAVE) {
+        && kv_pool.dtype() != KVCacheDType::ROTG4) {
         return Status::unsupported(
-            "target executor supports BF16, FP8_E4M3 or Octave KV only",
+            "target executor supports BF16, FP8_E4M3 or RotG4 KV only",
             __FILE__, __LINE__);
     }
     if (kv_pool.dtype() == KVCacheDType::FP8_E4M3) {
@@ -2586,33 +2586,36 @@ Result<Executor> create_executor_from_plan(
                 __FILE__, __LINE__);
         }
     }
-    if (kv_pool.dtype() == KVCacheDType::OCTAVE) {
-        if (!::shelf::kernel::octave_format_valid(kv_pool.octave_format()) ||
-            kv_pool.head_dim() != 256u || kv_pool.octave_levels().dim(0) != 7u * 64u) {
+    if (kv_pool.dtype() == KVCacheDType::ROTG4) {
+        if (!::shelf::kernel::rotg4_format_valid(kv_pool.rotg4_format()) ||
+            kv_pool.head_dim() != 256u) {
             return Status::invalid_state(
-                "Octave KV pool format, head dimension or Lloyd-Max table is invalid",
+                "RotG4 KV pool format or head dimension is invalid",
                 __FILE__, __LINE__);
         }
         const int device = kv_pool.k_pool().physical_device();
         if (device != kv_pool.v_pool().physical_device() ||
-            device != kv_pool.octave_levels().physical_device() ||
             device != arena.device()) {
             return Status::invalid_state(
-                "Octave KV pools and Lloyd-Max table must share the executor arena device",
+                "RotG4 KV pools must share the executor arena device",
                 __FILE__, __LINE__);
+        }
+        if (kv_pool.sink_slots() > 0u) {
+            if (device != kv_pool.k_sink_pool().physical_device() ||
+                device != kv_pool.v_sink_pool().physical_device() ||
+                device != kv_pool.d_page_sink_id().physical_device()) {
+                return Status::invalid_state(
+                    "RotG4 Sink pools must share the executor arena device",
+                    __FILE__, __LINE__);
+            }
         }
     }
 
     const shelf::qwen_hybrid::QwenHybridConfig& tc = *plan.model.config;
-    if (kv_pool.dtype() == KVCacheDType::OCTAVE) {
-        const uint32_t rotary_dim = static_cast<uint32_t>(
-            static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
-        if (tc.attention_head_dim != 256u || rotary_dim != 64u ||
-            config.stage.enabled) {
-            return Status::unsupported(
-                "Octave KV cache requires head_dim 256, rotary_dim 64 and PP=1",
-                __FILE__, __LINE__);
-        }
+    if (kv_pool.dtype() == KVCacheDType::ROTG4 && tc.attention_head_dim != 256u) {
+        return Status::unsupported(
+            "RotG4 KV cache requires head_dim 256",
+            __FILE__, __LINE__);
     }
     if (config.validate_geometry) {
         Status status = config.validate_geometry(
@@ -2846,8 +2849,8 @@ Result<Executor> create_executor_from_plan(
         }
         if (kv_pool.dtype() == KVCacheDType::FP8_E4M3) {
             ms.kv_fp8 = make_paged_kv_fp8_view(kv_pool);
-        } else if (kv_pool.dtype() == KVCacheDType::OCTAVE) {
-            ms.kv_octave = make_paged_kv_octave_view(kv_pool);
+        } else if (kv_pool.dtype() == KVCacheDType::ROTG4) {
+            ms.kv_rotg4 = make_paged_kv_rotg4_view(kv_pool);
         } else {
             ms.kv_bf16 = make_paged_kv_bf16_view(kv_pool);
         }

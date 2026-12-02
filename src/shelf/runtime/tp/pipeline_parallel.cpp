@@ -108,7 +108,7 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
 
     const std::size_t kv_page_bytes = PagedKVPool::page_bytes(
         config.page_tokens, attention_layers, kv_heads, head_dim, config.kv_cache_dtype,
-        config.octave_kv_format);
+        config.rotg4_kv_format);
     if (kv_page_bytes == 0u) {
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
@@ -162,11 +162,12 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     std::uint32_t kv_pool_pages = config.kv_pool_pages;
     if (kv_pool_pages == 0u) {
         constexpr std::size_t kKvSafetyBytes = 2ull * 1024ull * 1024ull * 1024ull;
-        const std::size_t kv_budget = arena_free_now > reserved + kKvSafetyBytes
+        const std::size_t base_budget = arena_free_now > reserved + kKvSafetyBytes
             ? arena_free_now - reserved - kKvSafetyBytes
             : 0u;
-        const std::uint32_t pages_fit = static_cast<std::uint32_t>(
-            kv_budget / kv_page_bytes);
+        const std::uint32_t pages_fit = PagedKVPool::pages_for_budget(
+            base_budget, config.page_tokens, attention_layers, kv_heads,
+            head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
         if (pages_fit <= 1u) {
             return Status::insufficient_memory(
                 "pipeline stage arena cannot hold any KV page", __FILE__, __LINE__);
@@ -192,7 +193,7 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     }
     auto kv_result = PagedKVPool::create(
         *stage->arena_, kv_pool_pages, config.page_tokens, attention_layers,
-        kv_heads, head_dim, config.kv_cache_dtype, config.octave_kv_format);
+        kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
     if (!kv_result.ok()) return kv_result.status();
     stage->kv_pool_.emplace(kv_result.release());
 
@@ -299,7 +300,7 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         stage_config.max_seq_len = config.max_seq_len;
         stage_config.page_tokens = config.page_tokens;
         stage_config.kv_cache_dtype = config.kv_cache_dtype;
-        stage_config.octave_kv_format = config.octave_kv_format;
+        stage_config.rotg4_kv_format = config.rotg4_kv_format;
         stage_config.working_set_reserve_bytes = config.working_set_reserve_bytes;
         stage_config.kv_pool_pages = i == 0 ? 0u : kv_pages;
         if (!stage_config.tp.devices.empty() && i != 0 &&

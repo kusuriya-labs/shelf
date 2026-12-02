@@ -5,7 +5,7 @@
 計測日: 2026-11-23 / 環境: AMD Radeon AI PRO R9700（GPU 1 枚・TP=1・ROCm 10.2・同時実行数 1）
 
 > [!NOTE]
-> `4c6effca` 以降の最新 `shelf` Prefill 実測は [prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md) を参照してください。
+> `4c6effca` 以降の最新 `shelf` Prefill 実測は [prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md)、また旧 `octave` KV から現行 `rotg4` KV（FP16 WMMA + `Sink-16`）への置換・比較実測は [kv-rotg4.md](kv-rotg4.md) を参照してください。
 
 AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 エンジン（`shelf` / `saber-engine` / `hipfire` / `llama.cpp`）について、**生成速度・出力品質・モデルサイズとメモリ効率・ストリーミング安定性・再現性**を同一基準で比較した結果です。
 
@@ -55,7 +55,7 @@ AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 �
 
 ### 3. KV キャッシュ圧縮（`octave:c5v5`）
 
-外部考案の KV キャッシュ圧縮方式 **`octave:c5v5`** に対応しており（今回比較した他 3 エンジンは未対応）、32k トークン分の常駐 KV 容量を **`2.00 GiB → 約 0.63 GiB`**（約 68% 削減）に圧縮できます。長文コンテキストや複数セッションを同時保持する用途で有効です（詳細は [kv-octave.md](kv-octave.md) を参照）。
+外部考案の KV キャッシュ圧縮方式 **`octave:c5v5`** に対応しており（今回比較した他 3 エンジンは未対応）、32k トークン分の常駐 KV 容量を **`2.00 GiB → 約 0.63 GiB`**（約 68% 削減）に圧縮できます。なお現行版では旧 `octave` を廃止して FP16 WMMA + `Sink-16` の **`rotg4`**（`rotg4:k4v4` / `rotg4:k5v4`）へ統一しています（比較と現行性能は [kv-rotg4.md](kv-rotg4.md) を参照）。
 
 | `shelf` 構成（KV 方式） | 32k KV 容量 | 品質（KL ↓ / top-1 ↑） | 基礎速度 `pp2048` / `tg ctx2048` | DFlash2 `real-v1` 平均 | DFlash2 `code` / `chat` |
 | --- | ---: | ---: | ---: | ---: | ---: |

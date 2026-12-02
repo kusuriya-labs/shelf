@@ -533,14 +533,14 @@ def arena_gib_value(text: str):
 
 
 def kv_cache_dtype_value(text: str):
-    if text in ("bf16", "fp8", "octave_k3v3_compact", "octave_k3v3", "octave_k3v4"):
+    if text in ("bf16", "fp8", "rotg4"):
         return text
     import re
-    if re.fullmatch(r"octave:c[3-6]v[3-6]", text):
+    if re.fullmatch(r"rotg4:(?:k[45]v4(?::s(?:0|16))?|s(?:0|16))", text):
         return text
-    if re.fullmatch(r"octave:b[3-6]n[3-6]v[3-6]", text):
-        return text
-    raise argparse.ArgumentTypeError("expected bf16, fp8, or a valid octave format")
+    raise argparse.ArgumentTypeError(
+        "expected bf16, fp8, rotg4, or a valid rotg4[:k4v4|k5v4][:s0|s16] format"
+    )
 
 
 def tree_budget_value(text: str):
@@ -696,6 +696,8 @@ def parse_args(argv=None):
         opts.prefix_cache = 0
     if opts.prefill_chunk is None:
         opts.prefill_chunk = 1024 if opts.placement else 8192
+    if opts.placement and opts.kv_cache_dtype.startswith("rotg4"):
+        parser.error("Hy4-flash の MLA KV は RotG4 に対応していません")
     if opts.placement and not 1 <= opts.prefill_chunk <= 4096:
         parser.error("Hy4 の --prefill-chunk は 1〜4096 で指定してください")
 

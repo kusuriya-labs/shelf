@@ -371,8 +371,8 @@ struct Executor {
         auto ms = host_model_state;
         if (pool.dtype() == KVCacheDType::FP8_E4M3) {
             ms.kv_fp8 = make_paged_kv_fp8_view(pool);
-        } else if (pool.dtype() == KVCacheDType::OCTAVE) {
-            ms.kv_octave = make_paged_kv_octave_view(pool);
+        } else if (pool.dtype() == KVCacheDType::ROTG4) {
+            ms.kv_rotg4 = make_paged_kv_rotg4_view(pool);
         } else {
             ms.kv_bf16 = make_paged_kv_bf16_view(pool);
         }

@@ -108,9 +108,9 @@ int main(int argc, char** argv) {
     config.private_target_weights = resolved.private_target_weights;
     config.private_target_lm_head = resolved.private_target_lm_head;
     config.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);
-    if (shelf::kernel::parse_octave_kv_cache_format(
-            opt.kv_cache_dtype, config.octave_kv_format)) {
-        config.kv_cache_dtype = shelf::kernel::KVCacheDType::OCTAVE;
+    if (shelf::kernel::parse_rotg4_kv_cache_format(
+            opt.kv_cache_dtype, config.rotg4_kv_format)) {
+        config.kv_cache_dtype = shelf::kernel::KVCacheDType::ROTG4;
     } else {
         config.kv_cache_dtype = opt.kv_cache_dtype == "fp8"
             ? shelf::kernel::KVCacheDType::FP8_E4M3

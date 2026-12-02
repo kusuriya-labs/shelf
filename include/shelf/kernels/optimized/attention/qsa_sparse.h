@@ -32,10 +32,12 @@ hipError_t launch_qsa_sparse_attention_fp8(
     float* partials, uint32_t splits, hipStream_t stream,
     uint32_t q_per_kv = kQsaSparseQPerKv);
 
-hipError_t launch_qsa_sparse_attention_octave(
+hipError_t launch_qsa_sparse_attention_rotg4(
     const PagedAttentionCommonArgs& common,
     const uint8_t* k_pool, const uint8_t* v_pool,
-    const float* levels, OctaveKVCacheFormat format,
+    const uint16_t* k_sink_pool, const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids, uint32_t sink_slots,
+    uint32_t sink_slot_tokens, RotG4KVCacheFormat format,
     float* partials, uint32_t splits, hipStream_t stream,
     uint32_t q_per_kv = kQsaSparseQPerKv);
 

@@ -102,7 +102,7 @@ void compute_usage(const char* prog) {
     printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1)\n");
     printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
-    printf("  --kv-cache-dtype TYPE  bf16 | fp8 | octave:cKvV | octave:bRnNvV (default bf16)\n");
+    printf("  --kv-cache-dtype TYPE  bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default bf16)\n");
     printf("  --rope-factor MODE     auto | 1 | 2 | 4; static YaRN rope factor\n");
     printf("                         (default auto = model config: native unless the\n");
     printf("                         checkpoint requests yarn)\n");
@@ -323,9 +323,9 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
         } else if (std::strcmp(argv[i], "--kv-cache-dtype") == 0 && i + 1 < argc) {
             kv_cache_dtype = argv[++i];
-            shelf::kernel::OctaveKVCacheFormat octave_format{};
+            shelf::kernel::RotG4KVCacheFormat rotg4_format{};
             if (kv_cache_dtype != "bf16" && kv_cache_dtype != "fp8" &&
-                !shelf::kernel::parse_octave_kv_cache_format(kv_cache_dtype, octave_format)) {
+                !shelf::kernel::parse_rotg4_kv_cache_format(kv_cache_dtype, rotg4_format)) {
                 fprintf(stderr, "bad --kv-cache-dtype: %s\n", kv_cache_dtype.c_str());
                 return kComputeParseError;
             }
@@ -671,7 +671,6 @@ int validate_compute_options(const ComputeOptions& opt) {
     const auto& tp = opt.tp;
     const auto& expert_parallel = opt.expert_parallel;
     const auto& pipeline_parallel = opt.pipeline_parallel;
-    const auto& kv_cache_dtype = opt.kv_cache_dtype;
     const shelf::runtime::DecodeBackend& decode_backend = opt.decode_backend;
     const auto& verify_weights = opt.verify_weights;
     const auto& dump_logits_path = opt.dump_logits_path;
@@ -738,9 +737,6 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "auto tree budget requires 7 drafts\n");
         return kComputeParseError;
     }
-    shelf::kernel::OctaveKVCacheFormat octave_format{};
-    const bool octave = shelf::kernel::parse_octave_kv_cache_format(
-        kv_cache_dtype, octave_format);
     if (opt.dflash2_tree_budget != 0 && opt.dflash2_tree_budget < dflash2_drafts + 1) {
         fprintf(stderr, "tree budget must include anchor and all draft positions\n");
         return kComputeParseError;

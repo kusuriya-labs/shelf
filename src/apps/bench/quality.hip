@@ -40,7 +40,7 @@ struct QualityOptions {
     double arena_gib = 0.0;
     bool arena_auto = true;
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
-    shelf::kernel::OctaveKVCacheFormat octave_format{};
+    shelf::kernel::RotG4KVCacheFormat rotg4_format{};
     std::string rope_factor = "auto";
     bool dump_prefill = false;
     std::string dump_path;
@@ -58,7 +58,7 @@ void print_usage(FILE* out) {
         "  --positions N                scored positions (default 0 = to end, max 2048)\n"
         "  --prefill-chunk N            prefill chunk size (default 2048)\n"
         "  --batch-size N               identical teacher-forced sequences (default 1, max 64)\n"
-        "  --kv-cache-dtype bf16|fp8|octave:FORMAT (default bf16)\n"
+        "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT] (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --page-tokens N              (default 16)\n"
         "  --arena-gib N|auto           (default auto = free VRAM minus 0.8 GiB)\n"
@@ -168,9 +168,9 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
                 opts.kv_dtype = shelf::kernel::KVCacheDType::BF16;
             } else if (dtype == "fp8") {
                 opts.kv_dtype = shelf::kernel::KVCacheDType::FP8_E4M3;
-            } else if (shelf::kernel::parse_octave_kv_cache_format(
-                           dtype, opts.octave_format)) {
-                opts.kv_dtype = shelf::kernel::KVCacheDType::OCTAVE;
+            } else if (shelf::kernel::parse_rotg4_kv_cache_format(
+                           dtype, opts.rotg4_format)) {
+                opts.kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
             } else {
                 fprintf(stderr, "invalid --kv-cache-dtype: %s\n", dtype.c_str());
                 return false;
@@ -281,8 +281,8 @@ std::vector<int32_t> read_token_corpus(const std::string& path) {
 shelf::bench::quality::KvDtype to_quality_dtype(shelf::kernel::KVCacheDType dtype) {
     if (dtype == shelf::kernel::KVCacheDType::FP8_E4M3)
         return shelf::bench::quality::KvDtype::Fp8E4M3;
-    if (dtype == shelf::kernel::KVCacheDType::OCTAVE)
-        return shelf::bench::quality::KvDtype::Octave;
+    if (dtype == shelf::kernel::KVCacheDType::ROTG4)
+        return shelf::bench::quality::KvDtype::RotG4;
     return shelf::bench::quality::KvDtype::Bf16;
 }
 
@@ -460,6 +460,7 @@ int run_quality(int argc, char** argv) {
         tp_cfg.max_seq_len = required_seq_len;
         tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
         tp_cfg.kv_cache_dtype = opts.kv_dtype;
+        tp_cfg.rotg4_kv_format = opts.rotg4_format;
         if (rope_profile.has_value()) tp_cfg.rope_profile = *rope_profile;
         auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
         if (!memory_result.ok()) {
@@ -529,7 +530,7 @@ int run_quality(int argc, char** argv) {
 
         auto kv_pool_result = shelf::state::PagedKVPool::create(
             *tp1_arena, num_pages, static_cast<uint32_t>(opts.page_tokens), num_attn_layers,
-            kv_heads, head_dim, opts.kv_dtype, opts.octave_format);
+            kv_heads, head_dim, opts.kv_dtype, opts.rotg4_format);
         if (!kv_pool_result.ok()) {
             fprintf(stderr, "PagedKVPool::create failed: %s\n",
                     kv_pool_result.status().message().c_str());

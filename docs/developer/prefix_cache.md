@@ -205,6 +205,7 @@ Qwen runtime や GPU へこの値は渡さない。
 
 - KV page sharing は Tensor Parallel の rank shards に対応する。
 - 物理 page が枯渇したときは LRU entry を evict する。
+- RotG4 Sink-16 の保護枠が埋まると、新しい先頭ページは量子化本体で推論を継続する。この状態で計算した系列はチェックポイントへの保存を見送り、同じトークン列の FP16 保護ページと再帰状態が混在することを防ぐ。
 - checkpoint は pinned host memory を `--prefix-cache-checkpoints × 1 slot` 分だけ
   起動時に確保する。slot 1 個は GDN 48 layer の 27B で約 75 MiB（DFlash2 の ring を
   含めると約 115 MiB）。16 個で 1.2 GiB / 1.8 GiB、32 個で 2.3 GiB / 3.6 GiB。
@@ -273,7 +274,7 @@ drafter ring の保存先は `PrefixCacheConfig::spec_ring_bytes` で指定す�
 実装は `include/shelf/inference/state/cold_page_codec.h`・`src/shelf/inference/state/cold_page_codec.hip`（`shelf_inference_state`）。
 
 - `PagedKVPool` の Layer-Major 配置（`k_pool` / `v_pool`、FP8 時は `k_scale_pool` / `v_scale_pool` を含む）と、1 論理ページ単位の連続バイト列（Page-First）を相互変換する HIP カーネル `cold_page_transfer_kernel<kPack>` を提供する。
-- `BF16`・`FP8_E4M3`・`OCTAVE` 全形式に対応し、16 バイトアライン時は `uint4` ベクトル転送を使う。
+- `BF16`・`FP8_E4M3`・`ROTG4` の量子化本体を転送する。FP16 Sink スロットを持つページの転送は拒否する。RotG4 の L2/L3 連携には `:s0` を指定する。16 バイト境界に整列したデータは `uint4` で転送する。
 - `pack_pages_device` / `unpack_pages_device` / `pack_pages_to_host` / `unpack_pages_from_host` を提供し、内部ステージング領域は `shutdown()` で明示解放する。
 
 ### `KvTierAdapter` と `PrefixCache` 統合

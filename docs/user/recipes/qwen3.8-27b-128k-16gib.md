@@ -13,12 +13,12 @@
 
 ## 起動
 
-投機なし、KV は `octave:c5v5`。
+投機なし、KV は `rotg4:k5v4`。
 
 ```sh
 shelf-compute --model-dir <3.05bpw model dir> --input-ids-file <ids> \
   --max-seq-len 131072 --arena-gib 14 --prefill-chunk 512 \
-  --kv-cache-dtype octave:c5v5 --page-tokens 16 --device 0
+  --kv-cache-dtype rotg4:k5v4 --page-tokens 16 --device 0
 ```
 
 - `--arena-gib 14` では arena は 13.7 GiB になる。下記の測定は変更前の arena 14 GiB で行ったもので、この指定値での 128Ki context は未検証。`auto` は空き VRAM から 0.8 GiB を差し引いて使う。
@@ -27,7 +27,7 @@ shelf-compute --model-dir <3.05bpw model dir> --input-ids-file <ids> \
 
 ## 速度の目安
 
-2026-11-21、R9700 (arena 14 GiB 固定) での測定。16 GiB の実カードでの測定はまだない。
+2026-11-21、旧 KV 形式を使った R9700 (arena 14 GiB 固定) での参考値。16 GiB の実カードでの測定はまだない。
 
 | 項目 | 目安 |
 |---|---:|

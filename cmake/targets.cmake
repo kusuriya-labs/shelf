@@ -144,7 +144,7 @@ set(SHELF_OPTIMIZED_KERNEL_SOURCES
     src/shelf/kernels/optimized/attention/paged_verify.hip
     src/shelf/kernels/optimized/attention/paged_prefill.hip
     src/shelf/kernels/optimized/attention/qsa_sparse.hip
-    src/shelf/kernels/optimized/attention/octave.hip
+    src/shelf/kernels/optimized/attention/rotg4.hip
     src/shelf/kernels/optimized/attention/rope.hip
     src/shelf/kernels/optimized/embedding.hip
     src/shelf/kernels/optimized/elementwise.hip
@@ -170,7 +170,7 @@ set(SHELF_OPTIMIZED_KERNEL_SOURCES
 # Fused kernels: more than one logical operation in one launch, separate from the
 # single-operation optimized family.
 set(SHELF_FUSED_KERNEL_SOURCES
-    src/shelf/kernels/fused/attention/octave.hip
+    src/shelf/kernels/fused/attention/rotg4.hip
     src/shelf/kernels/fused/bf16_linear_pair.hip
     src/shelf/kernels/fused/exl3/decode.hip
     src/shelf/kernels/fused/exl3/group_gemm.hip
@@ -184,7 +184,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/exl3/row_prepare.hip
     src/shelf/kernels/fused/hyper_connection.hip
     src/shelf/kernels/fused/looped_qwen.hip
-    src/shelf/kernels/fused/kv_append_octave.hip
+    src/shelf/kernels/fused/kv_append_rotg4.hip
     src/shelf/kernels/fused/moe/combine.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/plamo3/megakernel.hip

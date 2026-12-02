@@ -62,6 +62,11 @@ struct PagedSequenceState {
     bool is_poisoned() const noexcept { return poisoned_; }
     bool is_ring() const noexcept { return ring_blocks_ != 0u; }
 
+    bool in_rotg4_sink() const noexcept {
+        return kv_pool_ != nullptr && kv_pool_->dtype() == KVCacheDType::ROTG4 &&
+               position < kv_pool_->rotg4_format().sink_tokens;
+    }
+
     void mark_poisoned() noexcept {
         poisoned_ = true;
     }

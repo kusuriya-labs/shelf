@@ -7,7 +7,7 @@
 - [methodology.md](methodology.md) — 今後も使う測定原則・4 トラック統一ベンチマーク仕様（A/B/C/D）・GPU 排他（`/tmp/*.lock`）・品質比較手順
 - [exl3-int8-prefill-quality.md](exl3-int8-prefill-quality.md) — EXL3-INT8 mul24 prefill の品質比較（A/B 経路削除前の記録）
 - [quality-bf16/README.md](quality-bf16/README.md) — Qwen3.8-27B の BF16 基準品質測定と [結果一覧](quality-bf16/results.md)
-- [kv-octave.md](kv-octave.md) — Octave KV cache の容量・decode / prefill 性能
+- [kv-rotg4.md](kv-rotg4.md) — RotG4 KV cache の容量・品質・decode / prefill / DFlash2 性能（旧 Octave KV 比較含む）
 - [qwen-embed-host.md](qwen-embed-host.md) — 16 GiB VRAM での Qwen3.8-27B 3.05bpw / 128Ki 実測
 - [prefill-chunk-reference.md](prefill-chunk-reference.md) — prefill chunk の参考測定
 - [exl3-prefill-selection-table.md](exl3-prefill-selection-table.md) — EXL3 dense prefill の kernel 別 share・実効帯域・occupancy・律速分類（`d4fae4a2` 時点の基準スナップショット、TP=1。`4c6effca` 以降の更新は下記参照）

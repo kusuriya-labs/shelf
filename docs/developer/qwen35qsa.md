@@ -95,7 +95,7 @@ q/k 分離 projection と pre-pool norm を選ぶ。
 bitmap の意味は上記のまま変わらない。実行形は 2 つある。
 
 - **block-sparse kernel**（`kernels/optimized/attention/qsa_sparse.hip`）。
-  条件は BF16 / FP8 / octave KV / F32 output / block mask あり / tree ancestor なし /
+  条件は BF16 / FP8 / rotg4 KV / F32 output / block mask あり / tree ancestor なし /
   `head_dim == 256` / `q_heads == 6 * kv_heads` または `12 * kv_heads` /
   `block_size == 4` / `page_tokens % 4 == 0`。1 CTA は `(split, kv_head, row)` で、
   3 query head ずつを warp に割り当て、`q_per_kv = 6` は 2 warp、`12` は 4 warp を持つ。

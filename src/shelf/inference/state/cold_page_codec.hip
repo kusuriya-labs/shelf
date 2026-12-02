@@ -95,6 +95,18 @@ __global__ void cold_page_transfer_kernel(
     }
 }
 
+Status validate_cold_pages(const PagedKVPool& pool, std::span<const PageId> page_ids) {
+    for (PageId page : page_ids) {
+        if (pool.page_sink_slot(page) != kInvalidSinkSlot) {
+            return Status::unsupported("cold KV pages cannot carry FP16 sink data", __FILE__, __LINE__);
+        }
+        if (page >= pool.num_pages()) {
+            return Status::invalid_argument("KV page id out of range", __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
 struct PoolByteLayout {
     uint8_t* k_pool = nullptr;
     uint8_t* v_pool = nullptr;
@@ -113,8 +125,8 @@ Result<PoolByteLayout> describe_pool_layout(const PagedKVPool& pool) {
         return Status::invalid_argument("invalid KV pool geometry", __FILE__, __LINE__);
     }
     PoolByteLayout layout;
-    if (pool.dtype() == KVCacheDType::OCTAVE) {
-        const PagedKVPoolOctaveView view = make_paged_kv_octave_view(pool);
+    if (pool.dtype() == KVCacheDType::ROTG4) {
+        const PagedKVPoolRotG4View view = make_paged_kv_rotg4_view(pool);
         layout.k_pool = view.k_pool;
         layout.v_pool = view.v_pool;
         layout.k_bytes_per_page = view.k_bytes_per_page;
@@ -281,11 +293,6 @@ Status ColdPageCodec::launch_transfer(
     if (!layout_res.ok()) return layout_res.status();
     const PoolByteLayout layout = layout_res.value();
 
-    for (PageId page : page_ids) {
-        if (page >= pool.num_pages()) {
-            return Status::invalid_argument("KV page id out of range", __FILE__, __LINE__);
-        }
-    }
 
     std::size_t offset = 0u;
     while (offset < page_ids.size()) {
@@ -342,6 +349,8 @@ Status ColdPageCodec::pack_pages_device(
     std::span<const PageId> page_ids,
     void* dst_device_packed,
     hipStream_t stream) {
+    const Status valid = validate_cold_pages(pool, page_ids);
+    if (!valid.ok()) return valid;
     return launch_transfer(pool, page_ids, dst_device_packed, true, stream);
 }
 
@@ -350,6 +359,14 @@ Status ColdPageCodec::unpack_pages_device(
     std::span<const PageId> page_ids,
     const void* src_device_packed,
     hipStream_t stream) {
+    const Status valid = validate_cold_pages(pool, page_ids);
+    if (!valid.ok()) return valid;
+    if (pool.sink_slots() != 0u) {
+        for (PageId page : page_ids) {
+            const Status clear = pool.clear_sink_device_if_dirty(page, stream);
+            if (!clear.ok()) return clear;
+        }
+    }
     return launch_transfer(pool, page_ids, const_cast<void*>(src_device_packed),
                            false, stream);
 }
@@ -361,6 +378,8 @@ Status ColdPageCodec::pack_pages_to_host(
     std::size_t dst_bytes,
     hipStream_t stream) {
     if (page_ids.empty()) return Status::make_ok();
+    const Status valid = validate_cold_pages(pool, page_ids);
+    if (!valid.ok()) return valid;
     if (dst_host_packed == nullptr) {
         return Status::invalid_argument("destination host buffer is null", __FILE__, __LINE__);
     }
@@ -405,6 +424,8 @@ Status ColdPageCodec::unpack_pages_from_host(
     std::size_t src_bytes,
     hipStream_t stream) {
     if (page_ids.empty()) return Status::make_ok();
+    const Status valid = validate_cold_pages(pool, page_ids);
+    if (!valid.ok()) return valid;
     if (src_host_packed == nullptr) {
         return Status::invalid_argument("source host buffer is null", __FILE__, __LINE__);
     }

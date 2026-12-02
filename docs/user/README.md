@@ -41,8 +41,8 @@ Shelf がビルド・実行対象とするのは **`gfx1201`（RDNA4）のみ**�
 
 | 構成の目安 | 想定 GPU | 推奨される使い方 |
 | --- | --- | --- |
-| **16 GiB VRAM**（表示共有時は実効約 15 GiB） | RX 9070 XT など | Qwen3.8-27B **EXL3-INT8 3.05bpw** + `--kv-cache-dtype octave:c5v5` + `--arena-gib 14` + `--prefill-chunk 512` で 128Ki コンテキストを目指す（投機なし、新仕様では未検証）。詳細は [recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md) |
-| **32 GiB VRAM** | Radeon AI PRO R9700 | Qwen3.8-27B **EXL3-INT8 4bpw** + DFlash2 投機 + `octave:c5v5` で 128Ki コンテキスト・4 並列。BF16 / FP8 KV も余裕をもって利用可能 |
+| **16 GiB VRAM**（表示共有時は実効約 15 GiB） | RX 9070 XT など | Qwen3.8-27B **EXL3-INT8 3.05bpw** + `--kv-cache-dtype rotg4:k5v4` + `--arena-gib 14` + `--prefill-chunk 512` で 128Ki コンテキストを目指す（投機なし、新仕様では未検証）。詳細は [recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md) |
+| **32 GiB VRAM** | Radeon AI PRO R9700 | Qwen3.8-27B **EXL3-INT8 4bpw** + DFlash2 投機 + `rotg4:k5v4`（または `rotg4`）で 128Ki コンテキスト・4 並列。BF16 / FP8 KV も余裕をもって利用可能 |
 | **マルチ GPU（2〜8 枚）** | R9700 × 2 / 4 / 8 | 27B FP8（単一 32 GiB に収まらないため TP=2）や Qwen3.8-Flash-Next（MoE、TP / EP / PP 併用）。詳細は [multi-gpu.md](multi-gpu.md) |
 
 > [!NOTE]
@@ -61,11 +61,10 @@ Shelf がビルド・実行対象とするのは **`gfx1201`（RDNA4）のみ**�
 | --- | ---: | ---: | ---: | --- |
 | `bf16` | 65,536 B | 2.00 GiB | 8.00 GiB | 既定。量子化なし |
 | `fp8` | 33,280 B | 1.02 GiB | 4.06 GiB | BF16 の約半分。decode 速度は BF16 と同等 |
-| `octave:c5v5` | 20,736 B | 0.63 GiB | 2.53 GiB | 16 GiB / 128Ki 構成の推奨（単一 GPU のみ。TP / PP / MoE は非対応） |
-| `octave:c4v4` | 16,640 B | 0.51 GiB | 2.03 GiB | さらに省メモリな Octave 形式 |
-| `octave:b4n3v3` | 13,568 B | 0.41 GiB | 1.66 GiB | 最小クラスの Octave 形式 |
+| `rotg4:k5v4` | 19,456 B | 0.59 GiB | 2.38 GiB | `g=32` 6-bit 階層スケール + FP16 WMMA + `Sink-16`（4.75 bpw）。高精度・16 GiB / 128Ki 推奨 |
+| `rotg4` (`rotg4:k4v4`) | 17,408 B | 0.53 GiB | 2.13 GiB | `g=32` 6-bit 階層スケール + Adaptive 2-Mode (`Gauss4`/`MidRise16`) + `Sink-16`（4.25 bpw）。既定の 4-bit RotG4 |
 
-詳細は [../perf/kv-octave.md](../perf/kv-octave.md) と [../perf/qwen-embed-host.md](../perf/qwen-embed-host.md) を参照する。
+詳細は [../perf/kv-rotg4.md](../perf/kv-rotg4.md) と [../perf/qwen-embed-host.md](../perf/qwen-embed-host.md) を参照する。
 
 ---
 

@@ -15,7 +15,7 @@ namespace state {
 
 using ::shelf::kernel::KVCacheDType;
 using ::shelf::kernel::fp8e4m3_storage_t;
-using ::shelf::kernel::OctaveKVCacheFormat;
+using ::shelf::kernel::RotG4KVCacheFormat;
 
 struct PagedKVBatchDeviceView {
     bf16_t* k_pool = nullptr;
@@ -89,10 +89,14 @@ struct PagedKVPoolFP8View {
     uint32_t elems_per_layer = 0;
 };
 
-struct PagedKVPoolOctaveView {
+inline constexpr uint32_t kInvalidSinkSlot = 0xFFFFFFFFu;
+
+struct PagedKVPoolRotG4View {
     uint8_t* k_pool = nullptr;
     uint8_t* v_pool = nullptr;
-    const float* levels = nullptr;
+    uint16_t* k_sink_pool = nullptr;
+    uint16_t* v_sink_pool = nullptr;
+    const uint32_t* page_sink_ids = nullptr;
     uint32_t page_tokens = 0;
     uint32_t num_pages = 0;
     uint32_t num_attention_layers = 0;
@@ -106,7 +110,11 @@ struct PagedKVPoolOctaveView {
     uint32_t v_bytes_per_page = 0;
     uint32_t k_bytes_per_layer = 0;
     uint32_t v_bytes_per_layer = 0;
-    OctaveKVCacheFormat format{};
+    uint32_t sink_slots = 0;
+    uint32_t sink_slot_tokens = 0;
+    uint32_t sink_elems_per_slot = 0;
+    uint32_t sink_elems_per_layer = 0;
+    RotG4KVCacheFormat format{};
 };
 
 class PagedKVPool {
@@ -134,7 +142,7 @@ class PagedKVPool {
         uint32_t kv_heads,
         uint32_t head_dim,
         KVCacheDType dtype,
-        OctaveKVCacheFormat octave_format = {});
+        RotG4KVCacheFormat rotg4_format = {});
 
     static std::size_t page_bytes(
         uint32_t page_tokens,
@@ -142,7 +150,34 @@ class PagedKVPool {
         uint32_t kv_heads,
         uint32_t head_dim,
         KVCacheDType dtype,
-        OctaveKVCacheFormat octave_format = {}) noexcept;
+        RotG4KVCacheFormat rotg4_format = {}) noexcept;
+
+    // RotG4 Sink-16 用の固定オーバーヘッド見積もり（最大同時プレフィックス数に応じた上界）
+    static uint32_t max_sink_slots(
+        uint32_t num_pages_hint,
+        uint32_t page_tokens,
+        RotG4KVCacheFormat rotg4_format) noexcept;
+
+    static uint32_t pages_for_budget(
+        std::size_t budget, uint32_t page_tokens, uint32_t layers, uint32_t heads,
+        uint32_t head_dim, KVCacheDType dtype, RotG4KVCacheFormat format) noexcept;
+
+    static std::size_t sink_overhead_bytes(
+        uint32_t num_pages_hint,
+        uint32_t page_tokens,
+        uint32_t num_attention_layers,
+        uint32_t kv_heads,
+        uint32_t head_dim,
+        KVCacheDType dtype,
+        RotG4KVCacheFormat rotg4_format = {}) noexcept;
+
+    // Sink 対象ページへ FP16 Sink スロットを割り当てる（既存割り当てがあれば維持）
+    Status ensure_sink_page(PageId page, hipStream_t stream);
+    // 解放後に再利用されたページのデバイス側 sink_id が古いままなら 0xFFFFFFFF へクリアする
+    Status clear_sink_device_if_dirty(PageId page, hipStream_t stream);
+    uint32_t page_sink_slot(PageId page) const noexcept {
+        return page < page_sink_id_.size() ? page_sink_id_[page] : kInvalidSinkSlot;
+    }
 
     Result<PageId> allocate();
 
@@ -174,9 +209,13 @@ class PagedKVPool {
     const gpu::Tensor& v_pool() const noexcept { return v_pool_; }
     const gpu::Tensor& k_scale_pool() const noexcept { return k_scale_pool_; }
     const gpu::Tensor& v_scale_pool() const noexcept { return v_scale_pool_; }
-    const gpu::Tensor& octave_levels() const noexcept { return octave_levels_; }
+    const gpu::Tensor& k_sink_pool() const noexcept { return k_sink_pool_; }
+    const gpu::Tensor& v_sink_pool() const noexcept { return v_sink_pool_; }
+    const gpu::Tensor& d_page_sink_id() const noexcept { return d_page_sink_id_; }
+    uint32_t sink_slots() const noexcept { return sink_slots_; }
+    uint32_t sink_slot_tokens() const noexcept { return sink_slot_tokens_; }
     KVCacheDType dtype() const noexcept { return dtype_; }
-    OctaveKVCacheFormat octave_format() const noexcept { return octave_format_; }
+    RotG4KVCacheFormat rotg4_format() const noexcept { return rotg4_format_; }
 
     uint32_t num_pages() const noexcept { return num_pages_; }
     uint32_t page_tokens() const noexcept { return page_tokens_; }
@@ -187,7 +226,8 @@ class PagedKVPool {
     std::size_t reserved_bytes() const noexcept { return reserved_bytes_; }
 
     std::size_t bytes_per_page() const noexcept {
-        return reserved_bytes_ / static_cast<std::size_t>(num_pages_);
+        return page_bytes(page_tokens_, num_attention_layers_, kv_heads_, head_dim_,
+                          dtype_, rotg4_format_);
     }
 
     uint32_t num_used_pages() const noexcept { return used_count_; }
@@ -205,11 +245,11 @@ class PagedKVPool {
     }
 
     std::size_t used_bytes() const noexcept {
-        return static_cast<std::size_t>(used_count_) * bytes_per_page();
+        return reserved_bytes_ - free_bytes();
     }
 
     std::size_t free_bytes() const noexcept {
-        return reserved_bytes_ - used_bytes();
+        return static_cast<std::size_t>(num_free_pages()) * bytes_per_page();
     }
 
  private:
@@ -217,9 +257,17 @@ class PagedKVPool {
     gpu::Tensor v_pool_;
     gpu::Tensor k_scale_pool_;
     gpu::Tensor v_scale_pool_;
-    gpu::Tensor octave_levels_;
+    gpu::Tensor k_sink_pool_;
+    gpu::Tensor v_sink_pool_;
+    gpu::Tensor d_page_sink_id_;
     KVCacheDType dtype_ = KVCacheDType::BF16;
-    OctaveKVCacheFormat octave_format_{};
+    RotG4KVCacheFormat rotg4_format_{};
+    uint32_t sink_slots_ = 0;
+    uint32_t sink_slot_tokens_ = 0;
+    std::vector<uint32_t> page_sink_id_;
+    std::vector<uint8_t> device_sink_dirty_;
+    std::vector<uint32_t> sink_free_list_;
+    void release_sink_page(PageId page);
 
     uint32_t num_pages_;
     uint32_t page_tokens_;
@@ -286,25 +334,33 @@ inline PagedKVPoolFP8View make_paged_kv_fp8_view(const PagedKVPool& pool) {
     return v;
 }
 
-inline PagedKVPoolOctaveView make_paged_kv_octave_view(const PagedKVPool& pool) {
-    PagedKVPoolOctaveView v{};
+inline PagedKVPoolRotG4View make_paged_kv_rotg4_view(const PagedKVPool& pool) {
+    PagedKVPoolRotG4View v{};
     v.k_pool = pool.k_pool().data<uint8_t>();
     v.v_pool = pool.v_pool().data<uint8_t>();
-    v.levels = pool.octave_levels().data<float>();
+    v.k_sink_pool = pool.k_sink_pool().ndim() > 0 ? pool.k_sink_pool().data<uint16_t>() : nullptr;
+    v.v_sink_pool = pool.v_sink_pool().ndim() > 0 ? pool.v_sink_pool().data<uint16_t>() : nullptr;
+    v.page_sink_ids =
+        pool.d_page_sink_id().ndim() > 0 ? pool.d_page_sink_id().data<uint32_t>() : nullptr;
     v.page_tokens = pool.page_tokens();
     v.num_pages = pool.num_pages();
     v.num_attention_layers = pool.num_attention_layers();
     v.kv_heads = pool.kv_heads();
     v.head_dim = pool.head_dim();
-    v.format = pool.octave_format();
-    v.k_slot_bytes = ::shelf::kernel::octave_k_slot_bytes(v.format);
-    v.v_slot_bytes = ::shelf::kernel::octave_v_slot_bytes(v.format);
+    v.format = pool.rotg4_format();
+    v.k_slot_bytes = ::shelf::kernel::rotg4_k_slot_bytes(v.format);
+    v.v_slot_bytes = ::shelf::kernel::rotg4_v_slot_bytes(v.format);
     v.k_bytes_per_token = v.kv_heads * v.k_slot_bytes;
     v.v_bytes_per_token = v.kv_heads * v.v_slot_bytes;
     v.k_bytes_per_page = v.page_tokens * v.k_bytes_per_token;
     v.v_bytes_per_page = v.page_tokens * v.v_bytes_per_token;
     v.k_bytes_per_layer = v.num_pages * v.k_bytes_per_page;
     v.v_bytes_per_layer = v.num_pages * v.v_bytes_per_page;
+    v.sink_slots = pool.sink_slots();
+    v.sink_slot_tokens = pool.sink_slot_tokens();
+    const uint32_t sink_elems_per_token = v.kv_heads * v.head_dim;
+    v.sink_elems_per_slot = v.sink_slot_tokens * sink_elems_per_token;
+    v.sink_elems_per_layer = v.sink_slots * v.sink_elems_per_slot;
     return v;
 }
 

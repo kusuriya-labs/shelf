@@ -4,7 +4,7 @@
 serve 経路で DFlash2 が動作すること、target-only greedy と完全一致すること、
 通常の stochastic sampling が成立すること、および constraint 相当の
 request field が fail-closed に拒否されることを確認する。
-bf16、fp8、Octave c4v4 の KV dtype で回す。
+bf16、fp8、RotG4 k4v4 の KV dtype で回す。
 """
 
 from __future__ import annotations
@@ -105,7 +105,8 @@ def run_suite(kv_cache_dtype: str, checker: Checker) -> None:
     serve_ids = None
     ext_ids = None
     extension = None
-    harness = ComputeHarness(max_seq_len=512, arena_gib=31, device=1,
+    device = int(os.environ.get("SHELF_TEST_DEVICE", "1"))
+    harness = ComputeHarness(max_seq_len=512, arena_gib=31, device=device,
                              kv_cache_dtype=kv_cache_dtype, batch_trace=True,
                              dflash2_model_dir=DFLASH2_MODEL_DIR)
     try:
@@ -314,7 +315,7 @@ def run_suite(kv_cache_dtype: str, checker: Checker) -> None:
 def main() -> int:
     os.environ["SHELF_GDN_VERIFY_CHUNKED"] = "0"
     checker = Checker("compute-dflash2")
-    for kv_cache_dtype in ("bf16", "fp8", "octave:c4v4"):
+    for kv_cache_dtype in ("bf16", "fp8", "rotg4:k4v4"):
         run_suite(kv_cache_dtype, checker)
     return checker.done()
 

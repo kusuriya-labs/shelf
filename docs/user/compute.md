@@ -67,7 +67,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
 | `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1) |
 | `--pipeline-parallel N` | pipeline-parallel stage count (default 1) |
-| `--kv-cache-dtype TYPE` | bf16 \| fp8 \| octave:cKvV \| octave:bRnNvV (default bf16) |
+| `--kv-cache-dtype TYPE` | bf16 \| fp8 \| rotg4 \| rotg4:k4v4 \| rotg4:k5v4[:s0\|s16] (default bf16) |
 | `--rope-factor MODE` | auto \| 1 \| 2 \| 4; static YaRN rope factor (default auto = model config: native unless the checkpoint requests yarn) |
 | `--decode-backend TYPE` | hip (default) |
 | `--verify-weights 0\|1` | verify quantized payload CRC32 on load (default 0) |
@@ -319,7 +319,7 @@ block size 16 の `DFlash2DraftModel` は `--dflash2-drafts 15` で最大幅を�
 - **L2 共有キャッシュ（オプトイン）**: `SHELF_NGRAM_SHARED_CACHE=1` を指定すると、同一バッチャー内のリクエスト横断で 8 トークン完全一致・後続 15 トークンを保持するホスト共有表（約 26 MiB）を利用できる（既定無効）。
 - 既定の最小一致長（`--ngram-min-match 0`）は greedy 時 `4`、stochastic（`--temperature > 0`）時 `6`、最大照合長は `--ngram-max-match 32`。`--ngram-stats 1` で `NGRAM_ROUNDS` / `NGRAM_HITS` / `NGRAM_ACCEPTED_DRAFTS` / `NGRAM_MEAN_ACCEPTED` / `NGRAM_DFLASH_SKIPPED` / `NGRAM_CPU_US_PER_ROUND` に加え、`NGRAM_TREE_ROUNDS` / `NGRAM_SHARED_HITS` / `NGRAM_FIRST_SHARED_HITS` を出力する。
 
-`--serve-stdio` と `--kv-cache-dtype fp8|octave:FORMAT` は併用できる。DFlash2 の
+`--serve-stdio` と `--kv-cache-dtype fp8|rotg4[:k4v4|k5v4][:s0|s16]` は併用できる。DFlash2 の
 drafter ring は target の KV dtype と独立して BF16 のままである。serve mode では
 `prefix_cache_checkpoint_position`（`0` のみ受理）と `temperature > 0` を
 DFlash2 経路でも受け付ける。
@@ -358,7 +358,7 @@ checkpoint は入力末尾の直前の page 境界、page 境界に一致する�
 entry が増えたときは LRU で evict するが、再利用された entry 1 個は pin する。
 同一プロンプトの再実行も page 1 個手前の checkpoint から restore する。
 DFlash2 経路でも prefix cache を使う。
-`-DSHELF_ENABLE_KV_TIER=ON` でビルドした場合は、`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` を指定することで、ホットキャッシュから退避した KV ページとハイブリッド状態を L2 RAM / L3 NVMe へオフロードし、VRAM 破棄後も冷復元できる。
+`-DSHELF_ENABLE_KV_TIER=ON` でビルドした場合は、`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` を指定することで、ホットキャッシュから退避した KV ページとハイブリッド状態を L2 RAM / L3 NVMe へオフロードし、VRAM 破棄後も冷復元できる。RotG4 と併用する場合は `:s0` を指定する。既定の `:s16` は FP16 保護領域を持つため、kv-tier との併用は起動時にエラーになる。
 詳細は [../developer/prefix_cache.md](../developer/prefix_cache.md) を参照。
 
 ### Looped Adapter（後付け中間層ループ + LoopCD-Hidden）
@@ -369,7 +369,7 @@ Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一
 - `--loop-depth` の範囲は 1〜32。省略時はアダプタ指定ありで 2、指定なしで 1 になる。複数パスと MTP の併用には対応していない。
 - `--loop-cd-alpha` は 2 以下の有限値を受け付ける。負の値を指定すると、`qwen35`（`version: 2`）では $T \ge 3$ で `0.15`・$T \le 2$ で `0.0` を、また `qwen4exp`（`version: 3` / `alesha_v3`）ではアダプタ JSON の `loop_config.loop_cd_omega`（公開 `ckpt_final.json` では `0.0`）を既定値として使う。
 - 各追加ループ（$e = 0 \dots T-2$）は slot clamping（$\hat{p} = \min(e, \min(\text{max\_passes}-2, T_{\max}-2))$, $\hat{q} = \min(T-2-e, \min(\text{max\_passes}-2, T_{\max}-2))$）で展開されるため、学習時上限を超える $T$ でも動作する。
-- KV キャッシュ（`BF16` / `FP8` / `OCTAVE`）、GDN 状態（投機 Verify 用の `compact_log` ロールバックを含む）、および `qwen4exp` の QSA key state は Core 内のパスごとに独立した論理スロットを保持する。
+- KV キャッシュ（`BF16` / `FP8` / `ROTG4`）、GDN 状態（投機 Verify 用の `compact_log` ロールバックを含む）、および `qwen4exp` の QSA key state は Core 内のパスごとに独立した論理スロットを保持する。
 - `qwen4exp`（`alesha_v3`）では、Prelude 側の PLE 注入層（`L1`）は 1 回のみ通過して追加 PLE 負荷を増やさず、4 本の HyperConnection stream に対して `mul_ref_rms` 方式の `WorkspaceEntry` と `core_exit` 方式の `CrossPassMixer`、さらに Core の追加パス全16層と Coda の先頭8層で Attention・GDN（`in_proj_z` 含む）・Shared Expert・MoE Router への rank-16 LoRA を適用する。
 - `--loop-gate think`（既定）では `<think>...</think>`（閉じトークン自身を除く）内のトークンにのみ LoopCD-Hidden（`--loop-cd-alpha`）を適用し、`think` 状態の遷移は DFlash2 のツリー Verify でも親子関係に従って厳密追跡される。`always` は全トークン適用、`off` は無効化する。
 
@@ -380,7 +380,7 @@ Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一
   --loop-depth 3 --loop-gate think \
   --dflash2-model-dir /path/to/Qwen3.8-27B-DFlash2 \
   --dflash2-drafts 7 --dflash2-tree-budget auto \
-  --kv-cache-dtype octave:c5v5 --max-new-tokens 512 --max-seq-len 2048
+  --kv-cache-dtype rotg4:k5v4 --max-new-tokens 512 --max-seq-len 2048
 
 # Qwen3.8-Flash-Next (qwen4exp) 単一 R9700 + --moe-host-experts 例
 ./build/shelf-compute \
@@ -545,7 +545,7 @@ stdoutは `KEY=VALUE` 行。推論結果は以下:
 ```text
 PROMPT_TOKENS=<prompt token数>
 GENERATED_TOKENS=<生成token数>
-KV_CACHE_DTYPE=bf16 | fp8 | octave:...
+KV_CACHE_DTYPE=bf16 | fp8 | rotg4...
 KV_POOL_RESERVED_BYTES=<KV pool予約バイト数>
 GENERATED_IDS=<id1>,<id2>,...
 ```

@@ -199,6 +199,15 @@ int main() {
     check(::shelf::kernel::paged_attention_fp8_split_supports(6u), "fp8 split q_per_kv 6");
     check(::shelf::kernel::paged_attention_fp8_split_supports(8u),
           "fp8 split q_per_kv 8 has an instantiation");
+    check(sel(KVCacheDType::ROTG4, ValueDType::F32, 24, 4, 256, 16, 1, 262144) ==
+              PagedAttentionImplementation::Optimized,
+          "rotg4 24/4/256 decode -> Optimized");
+    check(sel(KVCacheDType::ROTG4, ValueDType::F32, 12, 2, 256, 16, 16, 4096) ==
+              PagedAttentionImplementation::Optimized,
+          "rotg4 tp2 12/2/256 rows=16 -> Optimized");
+    check(sel(KVCacheDType::ROTG4, ValueDType::F32, 16, 4, 256, 16, 1, 32768) ==
+              PagedAttentionImplementation::Optimized,
+          "rotg4 16/4/256 vis=32768 -> Optimized");
 
     std::printf("\nResults: %d passed, %d failed\n", passed, failed);
     return failed > 0 ? 1 : 0;

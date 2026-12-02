@@ -289,7 +289,7 @@ hipError_t launch_rope_physical(const PhysicalRopeLaunch& d, hipStream_t stream)
 enum class PhysicalKvAppendVariant : uint8_t {
     Bf16 = 0,
     Fp8E4M3 = 1,
-    Octave = 2,
+    RotG4 = 2,
     Unsupported = 255,
 };
 
@@ -302,8 +302,11 @@ struct PhysicalKvAppendLaunch {
     uint64_t v_scale_pool = 0;
     uint64_t k_extra_pool = 0;
     uint64_t v_extra_pool = 0;
+    uint64_t page_sink_ids = 0;
+    uint32_t sink_slots = 0;
+    uint32_t sink_slot_tokens = 0;
     uint32_t blocks_per_head = 0;
-    ::shelf::kernel::OctaveKVCacheFormat octave_format{};
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
     uint32_t grid = 0;
     uint32_t workgroup = 0;
 };
@@ -331,13 +334,13 @@ enum class PhysicalPagedAttentionVariant : uint8_t {
     Fp8SplitOther = 10,
     Bf16Prefill = 14,
     Fp8E4M3Prefill = 15,
-    OctaveSplit = 17,
-    OctaveReduce = 18,
-    OctavePrefill = 19,
+    RotG4Split = 17,
+    RotG4Reduce = 18,
+    RotG4Prefill = 19,
     QsaSparse = 20,
     QsaReduce = 21,
     QsaSparseFp8 = 22,
-    QsaSparseOctave = 23,
+    QsaSparseRotG4 = 23,
     VerifySplit = 24,
     VerifyReduce = 25,
     Unsupported = 255,
@@ -352,7 +355,10 @@ struct PhysicalPagedAttentionKernel {
     uint64_t v_scale_pool = 0;
     uint64_t k_extra_pool = 0;
     uint64_t v_extra_pool = 0;
+    uint64_t page_sink_ids = 0;
     uint64_t partials = 0;
+    uint32_t sink_slots = 0;
+    uint32_t sink_slot_tokens = 0;
     uint32_t splits = 0;
     uint32_t q_per_kv = 0;
     uint32_t qh_per_wg = 0;
@@ -362,7 +368,7 @@ struct PhysicalPagedAttentionKernel {
     uint32_t row_begin = 0;
     uint32_t source_layer = 0;
     uint32_t max_visible_tokens = 0;
-    ::shelf::kernel::OctaveKVCacheFormat octave_format{};
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
 };
 
 inline constexpr uint32_t kPhysicalPagedAttentionMaxPrefillRegions = 64u;

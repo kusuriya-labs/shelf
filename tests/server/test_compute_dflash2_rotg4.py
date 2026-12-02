@@ -37,7 +37,7 @@ def collect(harness, request_ids):
 
 
 def main() -> int:
-    checker = Checker("compute-dflash2-octave")
+    checker = Checker("compute-dflash2-rotg4")
     draft = os.environ.get("SHELF_DFLASH2_MODEL_DIR")
     if not draft:
         print("SKIP: SHELF_DFLASH2_MODEL_DIR is not set")
@@ -46,20 +46,43 @@ def main() -> int:
         print(f"SKIP: model dir not found: {model_dir()}")
         return 77
     device = int(os.environ.get("SHELF_TEST_DEVICE", "0"))
+    lengths = (1, 5, 15, 16, 17, 32)
+    def boundary_outputs(harness):
+        outputs = []
+        for length in lengths:
+            prompt = ([77091, 198, 220, 77093] * 8)[:length]
+            harness.send({"op": "generate", "request_id": length, "input_ids": prompt,
+                          "max_new_tokens": 24, "temperature": 0.0})
+            _, done = collect(harness, [length])
+            outputs.append(done[length]["generated_ids"])
+        return outputs
+
+    target = ComputeHarness(max_seq_len=512, kv_cache_dtype="rotg4:k4v4", device=device,
+                            auto_arena=True, prefix_cache_enabled=False)
+    try:
+        target.start()
+        target.wait_ready()
+        expected = boundary_outputs(target)
+    finally:
+        target.close()
     harness = ComputeHarness(
         max_seq_len=512,
         max_concurrent_requests=4,
         batch_trace=True,
         device=device,
-        kv_cache_dtype="octave:c4v4",
+        kv_cache_dtype="rotg4:k4v4",
         dflash2_model_dir=draft,
         dflash2_drafts=7,
+        dflash2_tree_budget=12,
         auto_arena=True,
         prefix_cache_enabled=False,
     )
     try:
         harness.start()
         harness.wait_ready()
+        for length, actual, reference in zip(lengths, boundary_outputs(harness), expected):
+            checker.check(f"sink-boundary-{length}", bool(reference) and actual == reference,
+                          f"target={reference} tree={actual}")
         serial = []
         for index, prompt in enumerate(PROMPTS):
             request_id = 100 + index

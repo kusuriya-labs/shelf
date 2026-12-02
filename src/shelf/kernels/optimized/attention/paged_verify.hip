@@ -1,7 +1,8 @@
 #include <shelf/kernels/optimized/attention/paged_verify.h>
-#include <shelf/kernels/fused/detail/octave_common.h>
+#include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
 #include <cfloat>
 
 namespace shelf::kernel {
@@ -34,29 +35,7 @@ __device__ __forceinline__ Fragment fragment(const short* data, unsigned half) {
     return result;
 }
 
-__device__ __forceinline__ void unpack_c5(const uint8_t* source, unsigned dim, short (&values)[8]) {
-    const unsigned low = detail::octave::load_word(source + dim / 2);
-    const unsigned high = source[128 + dim / 8];
-    using HalfPair = _Float16 __attribute__((ext_vector_type(2)));
-#pragma unroll
-    for (unsigned i = 0; i < 2; ++i) {
-        unsigned nibbles = (low >> (16 * i)) & 0xffffu;
-        nibbles = (nibbles | (nibbles << 8)) & 0x00ff00ffu;
-        nibbles = (nibbles | (nibbles << 4)) & 0x0f0f0f0fu;
-        const unsigned bits = ((high >> (4 * i)) & 15u) * 0x204081u;
-        const unsigned bytes = detail::octave::octave_lut5x4_biased(nibbles | ((bits & 0x01010101u) << 4));
-#pragma unroll
-        for (unsigned j = 0; j < 2; ++j) {
-            const unsigned pair =
-                __builtin_amdgcn_perm(0x64646464u, bytes, j == 0 ? 0x04010400u : 0x04030402u);
-            const HalfPair decoded = __builtin_bit_cast(HalfPair, pair) - static_cast<_Float16>(1152);
-            __builtin_memcpy(values + 4 * i + 2 * j, &decoded, sizeof(decoded));
-        }
-    }
-}
-
-template <bool compact5>
-__global__ void rotate_queries(PagedAttentionCommonArgs a, short* rotated, bool compact) {
+__global__ void rotate_queries(PagedAttentionCommonArgs a, short* rotated) {
     const unsigned lane = threadIdx.x % 32;
     const unsigned job = blockIdx.x * 4 + threadIdx.x / 32;
     if (job >= a.q_heads * a.rows)
@@ -68,16 +47,18 @@ __global__ void rotate_queries(PagedAttentionCommonArgs a, short* rotated, bool 
     float x[8];
 #pragma unroll
     for (unsigned e = 0; e < 8; ++e)
-        x[e] = __uint_as_float(unsigned(src[e].data) << 16) * detail::octave::sign_of(lane * 8 + e, 11);
-    detail::octave::inverse_wave(x, lane, compact);
+        x[e] = __uint_as_float(unsigned(src[e].data) << 16) *
+               detail::rotg4::sign_of(lane * 8 + e, detail::rotg4::kSaltKQ);
+    detail::rotg4::wht32_warp(x, lane);
 #pragma unroll
     for (unsigned e = 0; e < 8; ++e)
-        dst[e] = compact5 ? half_bits(x[e]) : pack(x[e]);
+        dst[e] = half_bits(x[e]);
 }
 
-template <KVCacheDType dtype, unsigned waves, bool compact5 = false>
+template <KVCacheDType dtype, unsigned waves, unsigned kKBits = 4u>
 __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonArgs a, PagedVerifyCache cache,
                                                            float* partials, unsigned splits) {
+    constexpr bool use_fp16 = (dtype == KVCacheDType::ROTG4);
     __shared__ short keys[16][264];
     __shared__ short values[256][20];
     __shared__ float key_scale[16], value_scale[16];
@@ -97,7 +78,7 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
     const unsigned step = (pages + splits - 1) / splits;
     const unsigned begin = blockIdx.x * step, end = valid ? min(pages, begin + step) : 0u;
     const short* query = reinterpret_cast<const short*>(a.q) + size_t(row) * a.q_row_stride + qhead * 256;
-    if constexpr (dtype == KVCacheDType::OCTAVE)
+    if constexpr (dtype == KVCacheDType::ROTG4)
         query = reinterpret_cast<const short*>(partials +
                                                size_t(rows) * 24 * splits * kPagedVerifyPartialFloats) +
                 (size_t(row) * 24 + qhead) * 256;
@@ -106,7 +87,7 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
 #pragma unroll
     for (unsigned i = 0; i < 16; ++i) {
         q[i] = fragment(query + i * 16, half);
-        output[i] = {};
+        output[i] = Acc{};
     }
     float maximum = -FLT_MAX, sum = 0;
     for (unsigned pg = begin; pg < end; ++pg) {
@@ -118,80 +99,125 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
             const unsigned token = item / 32, dim = (item & 31) * 8;
             const unsigned source_token = min(token, last - pg * 16);
             const size_t vec = ((size_t(a.layer) * a.num_pages + phys) * 16 + source_token) * 4 + head;
-            short k[8], v[8];
-            if constexpr (compact5) {
-                constexpr unsigned bytes = octave_v_slot_bytes({OctaveKMode::Compact, 5, 5, 5});
-                const auto* ks = static_cast<const uint8_t*>(cache.k) + vec * bytes;
-                const auto* vs = static_cast<const uint8_t*>(cache.v) + vec * bytes;
-                unpack_c5(ks, dim, k);
-                unpack_c5(vs, dim, v);
-                if (dim == 0) {
-                    constexpr unsigned scale_offset = bytes - 2;
-                    key_scale[token] = static_cast<_Float16>(detail::octave::half_at(ks + scale_offset) *
-                                                             detail::octave::codebook_scale<5>());
-                    value_scale[token] = static_cast<_Float16>(detail::octave::half_at(vs + scale_offset) *
-                                                               detail::octave::codebook_scale<5>());
-                }
-            } else if constexpr (dtype == KVCacheDType::OCTAVE) {
-                const bool compact = cache.format.k_mode == OctaveKMode::Compact;
-                const unsigned block = compact ? 0 : dim / 64;
-                const unsigned bits = block == 0 ? cache.format.k_rope_bits : cache.format.k_nope_bits;
-                const unsigned kb = octave_k_slot_bytes(cache.format);
-                const unsigned vb = octave_v_slot_bytes(cache.format);
-                const auto* ks = static_cast<const uint8_t*>(cache.k) + vec * kb;
-                const auto* vs = static_cast<const uint8_t*>(cache.v) + vec * vb;
-                const unsigned offset =
-                    block ? 8 * (cache.format.k_rope_bits + (block - 1) * cache.format.k_nope_bits) : 0;
-                unsigned kc[8], vc[8];
-                detail::octave::unpack8(ks + offset, compact ? dim : dim % 64, compact ? 256 : 64, bits, kc);
-                detail::octave::unpack8(vs, dim, 256, cache.format.v_bits, vc);
-                const float kscale = detail::octave::half_at(ks + kb - (compact ? 2 : 8) + 2 * block);
-                const float vscale = detail::octave::half_at(vs + vb - 2);
+            if constexpr (dtype == KVCacheDType::ROTG4) {
+                const unsigned pos = pg * 16u + source_token;
+                const unsigned sid =
+                    (cache.format.sink_tokens > 0u && pos < cache.format.sink_tokens &&
+                     cache.page_sink_ids != nullptr && cache.sink_slots > 0u &&
+                     source_token < cache.sink_slot_tokens)
+                        ? cache.page_sink_ids[phys]
+                        : 0xFFFFFFFFu;
+                if (sid < cache.sink_slots && cache.k_sink != nullptr && cache.v_sink != nullptr) {
+                    const size_t soff =
+                        ((size_t(a.layer) * cache.sink_slots + sid) * cache.sink_slot_tokens + source_token) *
+                            (4u * 256u) +
+                        size_t(head) * 256u + dim;
+                    __builtin_memcpy(keys[token] + dim, cache.k_sink + soff, 16);
+                    short v[8];
+                    __builtin_memcpy(v, cache.v_sink + soff, 16);
 #pragma unroll
-                for (unsigned e = 0; e < 8; ++e) {
-                    k[e] = pack(cache.levels[bits * 64 + kc[e]] * kscale);
-                    v[e] = pack(cache.levels[cache.format.v_bits * 64 + vc[e]] * vscale);
-                }
-            } else if constexpr (dtype == KVCacheDType::FP8_E4M3) {
-                uint2 raw_k =
-                    *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(cache.k) + vec * 256 + dim);
-                uint2 raw_v =
-                    *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(cache.v) + vec * 256 + dim);
+                    for (unsigned e = 0; e < 8; ++e)
+                        values[dim + e][token] = v[e];
+                    if (dim == 0u) {
+                        key_scale[token] = 1.0f;
+                        value_scale[token] = 1.0f;
+                    }
+                } else {
+                    {
+                        constexpr unsigned kKBytes = (kKBits == 5u) ? 168u : 136u;
+                        const auto* ks = static_cast<const uint8_t*>(cache.k) + vec * kKBytes;
+                        const unsigned g = dim >> 5u;
+                        const uint64_t khdr = detail::rotg4::load_rotg4_hdr(ks, kKBytes);
+                        const uint32_t kmode = detail::rotg4::unpack_rotg4_mode(khdr);
+                        const __half krg = detail::rotg4::make_rg_scale_f16(
+                            detail::rotg4::unpack_rotg4_rg(khdr, g), kmode);
+                        const uint32_t kw4 = reinterpret_cast<const uint32_t*>(ks)[dim >> 3u];
+                        short k[8];
+                        if constexpr (kKBits == 5u) {
+                            const uint32_t msb_w = reinterpret_cast<const uint32_t*>(ks + 128u)[g];
+                            const uint32_t msb8 = (msb_w >> (dim & 31u)) & 0xFFu;
 #pragma unroll
-                for (unsigned i = 0; i < 4; ++i) {
-                    const auto kp = __builtin_amdgcn_cvt_pk_f32_fp8(
-                        int((i < 2 ? raw_k.x : raw_k.y) >> ((i % 2) * 16)), false);
-                    const auto vp = __builtin_amdgcn_cvt_pk_f32_fp8(
-                        int((i < 2 ? raw_v.x : raw_v.y) >> ((i % 2) * 16)), false);
-                    k[i * 2] = pack(kp[0]);
-                    k[i * 2 + 1] = pack(kp[1]);
-                    v[i * 2] = pack(vp[0]);
-                    v[i * 2 + 1] = pack(vp[1]);
-                }
-                if (dim == 0) {
-                    key_scale[token] = cache.k_scale[vec];
-                    value_scale[token] = cache.v_scale[vec];
+                            for (unsigned e = 0; e < 8; ++e) {
+                                const uint32_t c5 = ((kw4 >> (e * 4u)) & 0xFu) | (((msb8 >> e) & 1u) << 4u);
+                                k[e] = static_cast<short>(__half_as_ushort(__hmul(
+                                    __ushort_as_half(detail::rotg4::kG5F16[c5]), krg)));
+                            }
+                        } else {
+                            const uint16_t* lut_k =
+                                (kmode != 0u) ? detail::rotg4::kM4OddF16 : detail::rotg4::kG4F16;
+#pragma unroll
+                            for (unsigned e = 0; e < 8; ++e) {
+                                k[e] = static_cast<short>(__half_as_ushort(__hmul(
+                                    __ushort_as_half(lut_k[(kw4 >> (e * 4u)) & 0xFu]), krg)));
+                            }
+                        }
+                        __builtin_memcpy(keys[token] + dim, k, 16);
+                        if (dim == 0u)
+                            key_scale[token] = detail::rotg4::unpack_rotg4_eff_svec(khdr);
+                    }
+                    {
+                        constexpr unsigned kVBytes = 136u;
+                        const auto* vs = static_cast<const uint8_t*>(cache.v) + vec * kVBytes;
+                        const unsigned g = dim >> 5u;
+                        const uint64_t vhdr = detail::rotg4::load_rotg4_hdr(vs, kVBytes);
+                        const uint32_t vmode = detail::rotg4::unpack_rotg4_mode(vhdr);
+                        const __half vrg = detail::rotg4::make_rg_scale_f16(
+                            detail::rotg4::unpack_rotg4_rg(vhdr, g), vmode);
+                        const uint32_t vw4 = reinterpret_cast<const uint32_t*>(vs)[dim >> 3u];
+                        const uint16_t* lut_v =
+                            (vmode != 0u) ? detail::rotg4::kM4OddF16 : detail::rotg4::kG4F16;
+#pragma unroll
+                        for (unsigned e = 0; e < 8; ++e) {
+                            values[dim + e][token] = static_cast<short>(__half_as_ushort(__hmul(
+                                __ushort_as_half(lut_v[(vw4 >> (e * 4u)) & 0xFu]), vrg)));
+                        }
+                        if (dim == 0u)
+                            value_scale[token] = detail::rotg4::unpack_rotg4_eff_svec(vhdr);
+                    }
                 }
             } else {
-                __builtin_memcpy(k, static_cast<const short*>(cache.k) + vec * 256 + dim, 16);
-                __builtin_memcpy(v, static_cast<const short*>(cache.v) + vec * 256 + dim, 16);
-            }
-            __builtin_memcpy(keys[token] + dim, k, 16);
+                short k[8], v[8];
+                if constexpr (dtype == KVCacheDType::FP8_E4M3) {
+                    uint2 raw_k =
+                        *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(cache.k) + vec * 256 + dim);
+                    uint2 raw_v =
+                        *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(cache.v) + vec * 256 + dim);
 #pragma unroll
-            for (unsigned e = 0; e < 8; ++e)
-                values[dim + e][token] = v[e];
+                    for (unsigned i = 0; i < 4; ++i) {
+                        const auto kp = __builtin_amdgcn_cvt_pk_f32_fp8(
+                            int((i < 2 ? raw_k.x : raw_k.y) >> ((i % 2) * 16)), false);
+                        const auto vp = __builtin_amdgcn_cvt_pk_f32_fp8(
+                            int((i < 2 ? raw_v.x : raw_v.y) >> ((i % 2) * 16)), false);
+                        k[i * 2] = pack(kp[0]);
+                        k[i * 2 + 1] = pack(kp[1]);
+                        v[i * 2] = pack(vp[0]);
+                        v[i * 2 + 1] = pack(vp[1]);
+                    }
+                    if (dim == 0) {
+                        key_scale[token] = cache.k_scale[vec];
+                        value_scale[token] = cache.v_scale[vec];
+                    }
+                } else {
+                    __builtin_memcpy(k, static_cast<const short*>(cache.k) + vec * 256 + dim, 16);
+                    __builtin_memcpy(v, static_cast<const short*>(cache.v) + vec * 256 + dim, 16);
+                }
+                __builtin_memcpy(keys[token] + dim, k, 16);
+#pragma unroll
+                for (unsigned e = 0; e < 8; ++e)
+                    values[dim + e][token] = v[e];
+            }
         }
         detail::lds_barrier();
         Acc scores{};
 #pragma unroll
         for (unsigned i = 0; i < 16; ++i)
-            scores = multiply<compact5>(fragment(keys[col] + i * 16, half), q[i], scores);
+            scores = multiply<use_fp16>(fragment(keys[col] + i * 16, half), q[i], scores);
         float next = maximum;
 #pragma unroll
         for (unsigned e = 0; e < 8; ++e) {
             const unsigned t = half * 8 + e;
             scores[e] *= a.scale;
-            if constexpr (compact5 || dtype == KVCacheDType::FP8_E4M3)
+            if constexpr (use_fp16 || dtype == KVCacheDType::FP8_E4M3)
                 scores[e] *= key_scale[t];
             if (pg * 16 + t > visible)
                 scores[e] = -FLT_MAX;
@@ -206,9 +232,9 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
         for (unsigned e = 0; e < 8; ++e) {
             float p = scores[e] == -FLT_MAX ? 0.f : __expf(scores[e] - next);
             subtotal += p;
-            if constexpr (compact5 || dtype == KVCacheDType::FP8_E4M3)
+            if constexpr (use_fp16 || dtype == KVCacheDType::FP8_E4M3)
                 p *= value_scale[half * 8 + e];
-            hi[e] = compact5 ? half_bits(p) : pack(p);
+            hi[e] = use_fp16 ? half_bits(p) : pack(p);
             lo[e] = pack(p - __bfloat162float(__short_as_bfloat16(hi[e])));
         }
         sum = sum * alpha + (subtotal + __shfl_xor(subtotal, 16));
@@ -226,8 +252,8 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
         for (unsigned i = 0; i < 16; ++i) {
             const Fragment vf = fragment(values[i * 16 + col], half);
             output[i] *= alpha;
-            output[i] = multiply<compact5>(vf, ph, output[i]);
-            if constexpr (!compact5)
+            output[i] = multiply<use_fp16>(vf, ph, output[i]);
+            if constexpr (!use_fp16)
                 output[i] = multiply<false>(vf, pl, output[i]);
         }
     }
@@ -246,44 +272,48 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
 }
 
 template <bool rotate>
-__global__ void verify_reduce(PagedAttentionCommonArgs a, const float* partials, unsigned splits) {
-    __shared__ float weights[kPagedVerifySplits];
-    __shared__ bool has_values;
+__global__ __launch_bounds__(256) void verify_reduce(PagedAttentionCommonArgs a, const float* partials,
+                                                     unsigned splits) {
     __shared__ float scratch[256];
-    const unsigned tid = threadIdx.x, job = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned job = blockIdx.x;
+    const unsigned row = job / 24u;
+    const unsigned qhead = job % 24u;
     const float* src = partials + size_t(job) * splits * kPagedVerifyPartialFloats;
-    if (tid < 32) {
-        float m = -FLT_MAX;
-        for (unsigned s = tid; s < splits; s += 32)
-            m = fmaxf(m, src[s * kPagedVerifyPartialFloats]);
-        for (unsigned step = 16; step; step >>= 1)
-            m = fmaxf(m, __shfl_xor(m, step));
-        float sum = 0;
-        for (unsigned s = tid; s < splits; s += 32) {
-            weights[s] = __expf(src[s * kPagedVerifyPartialFloats] - m);
-            sum += src[s * kPagedVerifyPartialFloats + 1] * weights[s];
-        }
-        for (unsigned step = 16; step; step >>= 1)
-            sum += __shfl_xor(sum, step);
-        if (tid == 0)
-            has_values = sum > 0.f;
-        for (unsigned s = tid; s < splits; s += 32)
-            weights[s] *= sum > 0 ? 1.f / sum : 0.f;
+    float maximum = -FLT_MAX;
+    for (unsigned s = 0; s < splits; ++s) {
+        const float l = src[s * kPagedVerifyPartialFloats + 1];
+        if (l > 0)
+            maximum = fmaxf(maximum, src[s * kPagedVerifyPartialFloats]);
     }
-    detail::lds_barrier();
-    if (!has_values && !rotate)
-        return;
+    float total = 0;
     float value = 0;
-    for (unsigned s = 0; s < splits; ++s)
-        value += src[s * kPagedVerifyPartialFloats + 2 + tid] * weights[s];
-    if constexpr (rotate) {
-        detail::octave::wht(value, scratch, 256);
-        value *= detail::octave::sign_of(tid, 29);
+    for (unsigned s = 0; s < splits; ++s) {
+        const float* p = src + s * kPagedVerifyPartialFloats;
+        const float m = p[0];
+        const float l = p[1];
+        if (l > 0) {
+            const float w = __expf(m - maximum);
+            total += l * w;
+            value += p[2 + tid] * w;
+        }
     }
-    static_cast<float*>(a.output)[size_t(job / 24) * a.output_row_stride + (job % 24) * 256 + tid] = value;
+    value = total > 0 ? (value / total) : 0.0f;
+    if constexpr (rotate) {
+        for (unsigned half = 1; half < 256; half <<= 1) {
+            scratch[tid] = value;
+            detail::lds_barrier();
+            const float other = scratch[tid ^ half];
+            detail::lds_barrier();
+            value = (tid & half) != 0u ? (other - value) : (value + other);
+        }
+        value = (value * detail::rotg4::kInvSqrt256) *
+                detail::rotg4::sign_of(tid, detail::rotg4::kSaltVO);
+    }
+    static_cast<float*>(a.output)[size_t(row) * a.output_row_stride + qhead * 256 + tid] = value;
 }
 
-}
+}  // namespace
 
 hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheDType dtype,
                                      PagedVerifyCache cache, float* partials, unsigned splits,
@@ -291,30 +321,27 @@ hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheD
     if (!paged_verify_geometry(a) || !a.q || !a.block_tables || !a.row_positions || !a.row_sequence_slots ||
         !partials || !cache.k || !cache.v || splits == 0 || splits > kPagedVerifySplits ||
         (dtype == KVCacheDType::FP8_E4M3 && (!cache.k_scale || !cache.v_scale)) ||
-        (dtype == KVCacheDType::OCTAVE && (!cache.levels || !octave_format_valid(cache.format))))
+        (dtype == KVCacheDType::ROTG4 && !rotg4_format_valid(cache.format)))
         return hipErrorInvalidValue;
-    auto launch = [&]<KVCacheDType type, bool compact5 = false>() {
-        if constexpr (type == KVCacheDType::OCTAVE) {
+    auto launch = [&]<KVCacheDType type, unsigned kKBits = 4u>() {
+        if constexpr (type == KVCacheDType::ROTG4) {
             short* rotated = reinterpret_cast<short*>(partials + size_t(a.rows) * a.q_heads * splits *
                                                                      kPagedVerifyPartialFloats);
-            rotate_queries<compact5><<<(a.rows * a.q_heads + 3) / 4, 128, 0, stream>>>(
-                a, rotated, cache.format.k_mode == OctaveKMode::Compact);
+            rotate_queries<<<(a.rows * a.q_heads + 3) / 4, 128, 0, stream>>>(a, rotated);
             if (auto err = hipGetLastError(); err != hipSuccess)
                 return err;
         }
         if (a.rows > 8)
-            verify_pages<type, 6, compact5><<<dim3(splits, 4), 192, 0, stream>>>(a, cache, partials, splits);
+            verify_pages<type, 6, kKBits><<<dim3(splits, 4), 192, 0, stream>>>(a, cache, partials, splits);
         else
-            verify_pages<type, 3, compact5><<<dim3(splits, 4), 96, 0, stream>>>(a, cache, partials, splits);
+            verify_pages<type, 3, kKBits><<<dim3(splits, 4), 96, 0, stream>>>(a, cache, partials, splits);
         return hipGetLastError();
     };
     switch (dtype) {
-    case KVCacheDType::OCTAVE:
-        if (cache.format.k_mode == OctaveKMode::Compact && cache.format.k_nope_bits == 5 &&
-            cache.format.v_bits == 5)
-            return launch.template operator()<KVCacheDType::OCTAVE, true>();
-        else
-            return launch.template operator()<KVCacheDType::OCTAVE>();
+    case KVCacheDType::ROTG4:
+        if (cache.format.k_bits == 5u)
+            return launch.template operator()<KVCacheDType::ROTG4, 5u>();
+        return launch.template operator()<KVCacheDType::ROTG4, 4u>();
     case KVCacheDType::FP8_E4M3:
         return launch.template operator()<KVCacheDType::FP8_E4M3>();
     case KVCacheDType::BF16:
@@ -327,11 +354,11 @@ hipError_t launch_paged_verify_reduce(const PagedAttentionCommonArgs& a, KVCache
                                       const float* partials, unsigned splits, hipStream_t stream) {
     if (!paged_verify_geometry(a) || !a.output || !partials || splits == 0 || splits > kPagedVerifySplits)
         return hipErrorInvalidValue;
-    if (dtype == KVCacheDType::OCTAVE)
+    if (dtype == KVCacheDType::ROTG4)
         verify_reduce<true><<<a.rows * a.q_heads, 256, 0, stream>>>(a, partials, splits);
     else
         verify_reduce<false><<<a.rows * a.q_heads, 256, 0, stream>>>(a, partials, splits);
     return hipGetLastError();
 }
 
-}
+}  // namespace shelf::kernel

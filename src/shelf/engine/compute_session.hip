@@ -205,10 +205,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
             "pipeline_parallel must be positive", __FILE__, __LINE__);
     }
     if (state.config_.mtp &&
-        state.config_.kv_cache_dtype == kernel::KVCacheDType::OCTAVE)
+        state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4)
         std::fprintf(stderr,
-                     "MTP with octave KV: the drafter runs with BF16 KV "
-                     "(the target keeps octave)\n");
+                     "MTP with rotg4 KV: the drafter runs with BF16 KV "
+                     "(the target keeps rotg4)\n");
 
     int dev_count = 0;
     if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count == 0) {
@@ -337,6 +337,9 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     const std::size_t used_after_weights = state.arena_->used();
     const uint32_t kv_heads = static_cast<uint32_t>(text_config.num_key_value_heads);
     const uint32_t head_dim = static_cast<uint32_t>(text_config.attention_head_dim);
+    if (state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4 && head_dim != 256u) {
+        return Status::unsupported("RotG4 KV cache requires head_dim 256", __FILE__, __LINE__);
+    }
     const uint32_t num_attn_layers =
         state.model_->effective_attention_layers(effective_loop_depth);
     const auto gdn_layout = effective_loop_depth > 1u
@@ -441,12 +444,15 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
 
     const std::size_t kv_page_bytes = state::PagedKVPool::page_bytes(
         state.config_.page_tokens, num_attn_layers, kv_heads, head_dim,
-        state.config_.kv_cache_dtype, state.config_.octave_kv_format);
+        state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
     if (kv_page_bytes == 0u) {
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
     const uint32_t required_pages = ceil_div(max_seq + 1u, state.config_.page_tokens) + 1u;
-    const std::size_t kv_required_bytes = required_pages * kv_page_bytes;
+    const std::size_t kv_required_bytes = required_pages * kv_page_bytes +
+        state::PagedKVPool::sink_overhead_bytes(required_pages, state.config_.page_tokens,
+            num_attn_layers, kv_heads, head_dim, state.config_.kv_cache_dtype,
+            state.config_.rotg4_kv_format);
 
     const bool explicit_workspace = state.config_.working_set_reserve_bytes != 0u;
     if (!explicit_workspace) {
@@ -515,7 +521,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         auto result = state::PagedKVPool::create(
             *state.arena_, static_cast<std::uint32_t>(pages), state.config_.page_tokens,
             num_attn_layers, kv_heads, head_dim, state.config_.kv_cache_dtype,
-            state.config_.octave_kv_format);
+            state.config_.rotg4_kv_format);
         if (!result.ok()) return result.status();
         state.kv_pool_.emplace(result.release());
         return Status::make_ok();
@@ -545,8 +551,9 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
               "--arena-gib or lower --max-concurrent-requests)",
             __FILE__, __LINE__);
     }
-    const uint32_t pages_fit =
-        static_cast<uint32_t>((arena_free - reserved_bytes) / kv_page_bytes);
+    const uint32_t pages_fit = state::PagedKVPool::pages_for_budget(
+        arena_free - reserved_bytes, state.config_.page_tokens, num_attn_layers,
+        kv_heads, head_dim, state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
 
     if (pages_fit <= 1u) {
         print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
@@ -623,7 +630,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     }
 
     MemoryPlan final_plan = make_plan(
-        static_cast<std::size_t>(kv_pool_pages) * kv_page_bytes, physical_capacity_tokens);
+        state.kv_pool_->reserved_bytes(), physical_capacity_tokens);
     final_plan.measured_left = true;
     final_plan.left_bytes = state.arena_->capacity() - state.arena_->used();
     print_memory_plan(final_plan);
@@ -662,7 +669,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
         mtp_request.max_batch_rows = std::min(
             state.exec_max_tokens_, models::max_mtp_prefill_rows());
         mtp_request.kv_dtype =
-            state.config_.kv_cache_dtype == kernel::KVCacheDType::OCTAVE
+            state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
                 ? kernel::KVCacheDType::BF16 : state.config_.kv_cache_dtype;
         if (state.config_.rope_profile.has_value()) {
             mtp_request.rope_profile = *state.config_.rope_profile;
@@ -752,7 +759,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
     pp_config.pipeline_hidden_width = models::pipeline_hidden_width(
         state.config_.model_dir, state.config_.resolved.model_class);
     pp_config.kv_cache_dtype = state.config_.kv_cache_dtype;
-    pp_config.octave_kv_format = state.config_.octave_kv_format;
+    pp_config.rotg4_kv_format = state.config_.rotg4_kv_format;
     pp_config.memory = &*state.memory_;
     pp_config.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
     if (state.config_.rope_profile.has_value()) {
@@ -780,7 +787,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
             tp.max_seq_len = state.config_.max_seq_len;
             tp.page_tokens = state.config_.page_tokens;
             tp.kv_cache_dtype = state.config_.kv_cache_dtype;
-            tp.octave_kv_format = state.config_.octave_kv_format;
+            tp.rotg4_kv_format = state.config_.rotg4_kv_format;
             tp.memory = &*state.memory_;
             tp.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
             tp.prefix_cache = state.config_.prefix_cache;
@@ -871,7 +878,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.max_seq_len = state.config_.max_seq_len;
     tp_config.page_tokens = state.config_.page_tokens;
     tp_config.kv_cache_dtype = state.config_.kv_cache_dtype;
-    tp_config.octave_kv_format = state.config_.octave_kv_format;
+    tp_config.rotg4_kv_format = state.config_.rotg4_kv_format;
     tp_config.memory = &*state.memory_;
     tp_config.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
     tp_config.prefix_cache = state.config_.prefix_cache;
@@ -934,7 +941,7 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.mtp_batch.page_tokens = state.config_.page_tokens;
         tp_config.mtp_batch.max_batch_rows = max_batch_rows;
         tp_config.mtp_batch.kv_dtype =
-            state.config_.kv_cache_dtype == kernel::KVCacheDType::OCTAVE
+            state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
                 ? kernel::KVCacheDType::BF16 : state.config_.kv_cache_dtype;
         tp_config.mtp_batch.max_requests =
             state.config_.mtp_serve ? mtp_batch_requests(num_drafts) : 1u;

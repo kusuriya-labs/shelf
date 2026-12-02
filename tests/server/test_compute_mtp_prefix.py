@@ -53,7 +53,7 @@ def main() -> int:
         mtp_drafts=3,
         mtp_window=4096,
         mtp_sink=64,
-        kv_cache_dtype="octave:c5v5",
+        kv_cache_dtype="rotg4:k5v4",
     )
     try:
         harness.start()

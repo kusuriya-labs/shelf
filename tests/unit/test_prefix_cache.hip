@@ -61,7 +61,7 @@ struct Env {
     shelf::gpu::GpuArena* arena = nullptr;
     PagedKVPool* kv_bf16 = nullptr;
     PagedKVPool* kv_fp8 = nullptr;
-    PagedKVPool* kv_octave = nullptr;
+    PagedKVPool* kv_rotg4 = nullptr;
     GdnStatePool* gdn = nullptr;
     SequenceSlotPool* slots = nullptr;
     hipStream_t stream = nullptr;
@@ -109,9 +109,9 @@ std::vector<uint32_t> make_tokens(uint32_t count, uint32_t base) {
 }
 
 std::size_t kv_page_bytes(const PagedKVPool& pool) {
-    if (pool.dtype() == KVCacheDType::OCTAVE) {
+    if (pool.dtype() == KVCacheDType::ROTG4) {
         return static_cast<std::size_t>(pool.page_tokens()) * pool.kv_heads() *
-               shelf::kernel::octave_k_slot_bytes(pool.octave_format());
+               shelf::kernel::rotg4_k_slot_bytes(pool.rotg4_format());
     }
     const std::size_t elems = static_cast<std::size_t>(pool.page_tokens())
         * pool.kv_heads() * pool.head_dim();
@@ -749,10 +749,48 @@ void test_hit_rule(Env& env) {
     free_seq(seq_a, env.stream);
 }
 
+void test_rotg4_mirror_rollback(Env& env) {
+    auto pool = PagedKVPool::create(*env.arena, env.kv_rotg4->num_pages(), kPageTokens,
+                                    kAttnLayers, kKvHeads, 256, KVCacheDType::ROTG4);
+    check(pool.ok(), "create independent mirror pool");
+    if (!pool.ok()) return;
+    for (uint32_t length : {1u, 5u, 15u, 16u, 17u, 32u}) {
+        auto seq = make_seq(env, *env.kv_rotg4);
+        auto mirror = make_seq(env, pool.value());
+        if (!seq || !mirror || !append_tokens(*seq, length, env.stream)) {
+            check(false, "append mirror prompt");
+            return;
+        }
+        check(import_sequence_block_table(*mirror, *seq, env.stream).ok(), "import prompt pages");
+        const auto committed_pages = seq->block_table.size();
+        const auto first = pool.value().page_sink_slot(seq->block_table.front());
+        check(first != shelf::state::kInvalidSinkSlot, "mirror owns first sink");
+        check(reserve_sequence_append(*seq, 16, env.stream).ok() &&
+              import_sequence_block_table(*mirror, *seq, env.stream).ok(), "import verify reservation");
+        check(rollback_sequence_append(*seq, committed_pages, env.stream).ok() &&
+              import_sequence_block_table(*mirror, *seq, env.stream).ok(), "mirror verify rollback");
+        check(mirror->block_table == seq->block_table &&
+              pool.value().page_sink_slot(seq->block_table.front()) == first, "rollback retains committed sink");
+        free_seq(mirror, env.stream);
+        free_seq(seq, env.stream);
+        check(pool.value().num_truly_free_pages() == pool.value().num_pages(), "release mirror pages");
+    }
+}
+
 void test_roundtrip(Env& env, PagedKVPool& kv, uint32_t tag) {
     PrefixCacheConfig config;
     config.checkpoints = 2;
     config.min_prefix_tokens = 4;
+    if (kv.sink_slots() != 0u) {
+        PrefixStateBindings bindings{};
+        bindings.kv = &kv;
+        bindings.gdn = env.gdn;
+        auto tier_config = config;
+        tier_config.kv_tier_dir = "unused";
+        auto tier = PrefixCache::create(*env.arena, bindings, tier_config);
+        check(!tier.ok() && tier.status().code() == shelf::Status::Code::unsupported,
+              "sink16 tier rejected at startup");
+    }
     auto cache_opt = make_cache(env, kv, config);
     check(cache_opt.has_value(), "roundtrip cache create");
     if (!cache_opt.has_value()) return;
@@ -775,9 +813,34 @@ void test_roundtrip(Env& env, PagedKVPool& kv, uint32_t tag) {
     check(dst.has_value(), "roundtrip dst");
     if (!dst.has_value()) return;
     check(cache.restore(hit.entry_id, *dst, env.stream).ok(), "roundtrip restore");
+    if (kv.sink_slots() != 0u) {
+        const auto first = seq->block_table.front();
+        check(dst->block_table.front() == first && kv.page_sink_slot(first) != shelf::state::kInvalidSinkSlot,
+              "prefix restore shares the resident FP16 sink");
+    }
     if (hipStreamSynchronize(env.stream) != hipSuccess) {
         check(false, "roundtrip sync");
         return;
+    }
+    if (kv.sink_slots() != 0u) {
+        std::vector<shelf::state::PageId> held;
+        for (uint32_t n = seq->block_table.size(); n < kv.sink_slots(); ++n) {
+            auto page = kv.allocate();
+            if (!page.ok()) break;
+            held.push_back(page.value());
+            check(kv.ensure_sink_page(page.value(), env.stream).ok(), "occupy remaining sink slot");
+        }
+        auto fallback = make_seq(env, kv);
+        check(fallback && append_tokens(*fallback, 16u, env.stream), "append with all sink slots occupied");
+        if (fallback && fallback->position == 16u) {
+            const auto saves = cache.stats().saves;
+            check(kv.page_sink_slot(fallback->block_table.front()) == shelf::state::kInvalidSinkSlot &&
+                  cache.save_input_boundary(*fallback, tokens, 16u, env.stream).ok() &&
+                  cache.stats().saves == saves && cache.lookup(tokens).entry_id == hit.entry_id,
+                  "packed-only state cannot replace a protected prefix checkpoint");
+        }
+        free_seq(fallback, env.stream);
+        check(kv.release_many(held).ok(), "release occupied slots");
     }
     check(dst->position == 16, "roundtrip position page aligned");
     check(verify_kv(kv, *dst, tag, env.stream), "roundtrip kv bytes");
@@ -1371,15 +1434,15 @@ int main() {
     auto kv_fp8_result = PagedKVPool::create(
         arena, 64, kPageTokens, kAttnLayers, kKvHeads, kHeadDim,
         KVCacheDType::FP8_E4M3);
-    auto kv_octave_result = PagedKVPool::create(
-        arena, 64, kPageTokens, kAttnLayers, kKvHeads, 256,
-        KVCacheDType::OCTAVE,
-        {shelf::kernel::OctaveKMode::Compact, 4, 4, 4});
+    auto kv_rotg4_result = PagedKVPool::create(
+        arena, 72, kPageTokens, kAttnLayers, kKvHeads, 256,
+        KVCacheDType::ROTG4,
+        shelf::kernel::RotG4KVCacheFormat{4, 4, 16});
     auto gdn_result = GdnStatePool::create(
         arena, 12, GdnStatePoolLayout::make(2, 8, 3, 2, 4, 4));
     auto slots_result = SequenceSlotPool::create(arena, 12, 64);
 
-    if (!kv_bf16_result.ok() || !kv_fp8_result.ok() || !kv_octave_result.ok() || !gdn_result.ok() ||
+    if (!kv_bf16_result.ok() || !kv_fp8_result.ok() || !kv_rotg4_result.ok() || !gdn_result.ok() ||
         !slots_result.ok()) {
         std::printf("FAIL: pool create\n");
         (void)hipStreamDestroy(stream);
@@ -1388,7 +1451,7 @@ int main() {
 
     PagedKVPool kv_bf16 = kv_bf16_result.release();
     PagedKVPool kv_fp8 = kv_fp8_result.release();
-    PagedKVPool kv_octave = kv_octave_result.release();
+    PagedKVPool kv_rotg4 = kv_rotg4_result.release();
     GdnStatePool gdn = gdn_result.release();
     SequenceSlotPool slots = slots_result.release();
 
@@ -1396,7 +1459,7 @@ int main() {
     env.arena = &arena;
     env.kv_bf16 = &kv_bf16;
     env.kv_fp8 = &kv_fp8;
-    env.kv_octave = &kv_octave;
+    env.kv_rotg4 = &kv_rotg4;
     env.gdn = &gdn;
     env.slots = &slots;
     env.stream = stream;
@@ -1426,7 +1489,8 @@ int main() {
     run("rule", test_hit_rule);
     run("roundtrip-bf16", +[](Env& e) { test_roundtrip(e, *e.kv_bf16, 77); });
     run("roundtrip-fp8", +[](Env& e) { test_roundtrip(e, *e.kv_fp8, 78); });
-    run("roundtrip-octave", +[](Env& e) { test_roundtrip(e, *e.kv_octave, 79); });
+    run("rotg4-mirror-rollback", test_rotg4_mirror_rollback);
+    run("roundtrip-rotg4", +[](Env& e) { test_roundtrip(e, *e.kv_rotg4, 79); });
     run("capture", test_capture);
     run("eviction", test_eviction);
     run("pin", test_pin);

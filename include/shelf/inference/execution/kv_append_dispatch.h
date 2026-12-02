@@ -21,10 +21,14 @@ struct KvAppendResolvedArgs {
     ::shelf::kernel::fp8e4m3_storage_t* v_fp8_pool = nullptr;
     float* k_scale_pool = nullptr;
     float* v_scale_pool = nullptr;
-    uint8_t* k_octave_pool = nullptr;
-    uint8_t* v_octave_pool = nullptr;
-    const float* octave_levels = nullptr;
-    ::shelf::kernel::OctaveKVCacheFormat octave_format{};
+    uint8_t* k_rotg4_pool = nullptr;
+    uint8_t* v_rotg4_pool = nullptr;
+    uint16_t* k_rotg4_sink_pool = nullptr;
+    uint16_t* v_rotg4_sink_pool = nullptr;
+    const uint32_t* rotg4_page_sink_ids = nullptr;
+    uint32_t rotg4_sink_slots = 0u;
+    uint32_t rotg4_sink_slot_tokens = 0u;
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
 };
 
 Result<KvAppendResolvedArgs>

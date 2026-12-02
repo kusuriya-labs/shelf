@@ -400,6 +400,18 @@ class PrefixSequenceSetAdapter final : public PrefixSequenceSet {
 
     bool valid() const noexcept { return !ranks_.empty(); }
 
+    bool has_unprotected_sink_page(uint32_t boundary) const {
+        for (const auto* seq : ranks_) {
+            const auto& pool = *seq->kv_pool();
+            if (pool.sink_slots() == 0u) continue;
+            const uint32_t protected_tokens = std::min<uint32_t>(boundary, pool.rotg4_format().sink_tokens);
+            for (size_t i = 0; i < seq->block_table.size() && i * pool.page_tokens() < protected_tokens; ++i) {
+                if (pool.page_sink_slot(seq->block_table[i]) == state::kInvalidSinkSlot) return true;
+            }
+        }
+        return false;
+    }
+
     SequenceSlotId state_slot(uint32_t index) const {
         return ranks_.at(index)->slot;
     }
@@ -843,6 +855,9 @@ Result<PrefixCache> PrefixCache::create(
     Status valid = validate_prefix_state(bindings);
     if (!valid.ok()) return valid;
     PagedKVPool& active_kv_pool = *bindings.kv;
+    if ((config.shared_kv_tier || !config.kv_tier_dir.empty()) && active_kv_pool.sink_slots() != 0u) {
+        return Status::unsupported("kv-tier requires rotg4:s0 for RotG4 KV", __FILE__, __LINE__);
+    }
     GdnStatePool& active_state_pool = *bindings.gdn;
     ::shelf::state::QsaKeyStatePool* active_qsa_pool = bindings.qsa;
     ::shelf::state::PleConvStatePool* active_ple_conv_pool = bindings.ple;
@@ -1118,6 +1133,7 @@ Status PrefixCache::save_slot_boundary(uint64_t owner,
         return fail(Status::invalid_state("prefix cache rank sequence missing",
                                           __FILE__, __LINE__));
     }
+    if (seqs.has_unprotected_sink_page(seq.position)) return fail(Status::make_ok());
     auto checkpoint = acquire_state_slot(stream);
     if (!checkpoint.ok()) return fail(checkpoint.status());
     const uint32_t check_slot = checkpoint.value();
@@ -1182,6 +1198,7 @@ Status PrefixCache::save_input_boundary(
         return Status::invalid_state("prefix cache rank sequence missing", __FILE__,
                                      __LINE__);
     }
+    if (seqs.has_unprotected_sink_page(seq.position)) return Status::make_ok();
     auto checkpoint = acquire_state_slot(stream);
     if (!checkpoint.ok()) return checkpoint.status();
     const uint32_t check_slot = checkpoint.value();
@@ -1311,6 +1328,7 @@ Status PrefixCache::save_output_tail(
                                         __FILE__, __LINE__);
     }
     const std::span<const uint32_t> saved_tokens(tokens.data(), boundary);
+    if (seqs.has_unprotected_sink_page(boundary)) return cancel_capture(capture);
     auto checkpoint = acquire_state_slot(stream);
     if (!checkpoint.ok()) {
         return checkpoint.status();

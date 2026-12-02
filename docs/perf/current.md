@@ -25,6 +25,8 @@ BF16 GEMM / TP copy（Flash Next MXFP4 TP4）は reference run として下の�
 旧 expert-ID split の測定であり、新しい expert matrix split の性能を表さない。
 再計測するまでは reference としてのみ扱う。
 
+2026-12-03 に旧 `octave` KV キャッシュを廃止し、FP16 WMMA + `Sink-16` 保護の `rotg4`（`rotg4:k4v4` / `rotg4:k5v4`）へ統一した。下記に残っている `octave:c5v5` / `octave:c4v4` の記述・数値は廃止前リビジョンの参考値であり、現行 KV 圧縮の正本は [kv-rotg4.md](kv-rotg4.md) を参照。
+
 これまでに記録していた値は、計測の前提だった構成がソースから削除されたため、
 再現できなくなっている。該当する計測を削除した。
 
@@ -1792,6 +1794,33 @@ target `Qwen3.8-27B-EXL3-INT8-3.05bpw-issue52`、drafter `Qwen3.8-27B-DFlash2`�
 
 コマンドは research 記録の「再現」節にある。rows 128 以上の BF16 は hipBLASLt のままで、
 この節の値には含まない。
+
+## 2026-12-03 RotG4 KV cache（FP16 WMMA・g=32 階層スケール・Sink-16）
+
+旧 `octave` KV（`c4v4` / `c5v5` / `b4n3v3`）を廃止・削除し、FP16 WMMA + `g=32` 6-bit 階層スケール + exact-MSE 2-mode (`Gauss4` / `MidRise16`) + イミュータブル `Sink-16` 保護を備えた `rotg4`（`rotg4:k4v4` 4.25 bpw / `rotg4:k5v4` 4.75 bpw、および `:s0` / `:s16`）を正本化した実測記録（詳細・旧 `octave` 対比表は [kv-rotg4.md](kv-rotg4.md)・実装記録は [kv_rotg4_fp16_impl.md](../research/20261203/kv_rotg4_fp16_impl.md)）。
+
+- measurement branch / base: `exp/a15-kv-rotg4-fp16`（base `ab3e9b3b`、ROCm 10.2 / `llvm-23`）
+- GPU: Radeon AI PRO R9700 (`gfx1201`)
+- model: `qwen38-27b-exl3-4bpw-mul24`（DFlash2: `dflash2-drafter-exl3-4bpw-mul24`）
+- ISA spill: `288 / 288 OK`（`vgpr_spill=0, sgpr_spill=0, private=0`、`job-20261202T183808Z-883a889b`）
+- 実測ジョブ: `job-20261202T165929Z-7076fd43`（初回ベンチ）・`job-20261202T182322Z-9de7e639`（ABBA 交互再検証 `8K tg / 2K pp / 32K pp`）
+
+| 計測項目 | `bf16` | `fp8` | `rotg4:k4v4` | `rotg4:k5v4` |
+|---|---:|---:|---:|---:|
+| `quality` `code_4k` (KL / Top-1 / dPPL) | ref | `0.001427` / `96.88%` / `-0.95%` | `0.003056` / `97.66%` / `-1.09%` | `0.001676` / `97.66%` / `-0.60%` |
+| `quality` `coding_8k` (KL / Top-1) | ref | `0.001669` / `98.43%` | `0.001962` / `98.43%` | **`0.001820`** / **`99.61%`** |
+| `tg` `8192` ABBA (`gpu_tokens_per_sec_p50`) | `32.09` | `31.58` | **`31.55`** | **`31.48`** |
+| `tg` `32768` (`gpu_tokens_per_sec_p50`) | `27.97` | `27.17` | **`27.47`** | **`27.39`** |
+| `tg` `32768` KV 確保量 (`kv_reserved_bytes`) | `2,149,580,800 B` | `1,091,584,000 B` | **`638,099,464 B`** (`-70.3%`) | **`705,273,864 B`** (`-67.2%`) |
+| `pp` `2048` ABBA (`gpu_tps_median`) | `3047.80` | `3029.15` | **`3034.43`** | **`3031.23`** |
+| `pp` `8192` / `32768` (`gpu_tps_median`) | `2393.89` / `1943.06` | `2771.35` / `2110.05` | `2666.16` / `1915.51` | `2657.39` / `1910.45` |
+| DFlash2 (`drafts=7`, `code_1024`) | `143.57 tok/s` (`6.056` acc, `128/128`) | `142.55 tok/s` (`6.056` acc, `128/128`) | `141.32 tok/s` (`6.056` acc, `128/128`) | `141.05 tok/s` (`6.056` acc, `128/128`) |
+
+```text
+shelf-bench tg --model-dir <qwen38-27b-exl3-4bpw-mul24> --mode forward --context <2048|8192|32768> --tokens 64 --warmup 3 --kv-cache-dtype <bf16|fp8|rotg4:k4v4|rotg4:k5v4>
+shelf-bench pp --model-dir <qwen38-27b-exl3-4bpw-mul24> --mode forward --prompt-tokens <2048|8192|32768> --prefill-chunk 2048 --warmup 1 --runs 3 --kv-cache-dtype <bf16|fp8|rotg4:k4v4|rotg4:k5v4>
+shelf-compute --model-dir <qwen38-27b-exl3-4bpw-mul24> --dflash2-model-dir <dflash2-drafter-exl3-4bpw-mul24> --dflash2-drafts 7 --kv-cache-dtype <bf16|fp8|rotg4:k4v4|rotg4:k5v4> --temperature 0 --max-new-tokens 128
+```
 
 ## 記録規則
 

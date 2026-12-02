@@ -14,12 +14,12 @@ inline constexpr uint32_t kPagedAttentionBlock = 256u;
 inline constexpr uint32_t kPagedAttentionSplitBlock = 128u;
 inline constexpr uint32_t kPagedAttentionPrefillBlock = 256u;
 inline constexpr uint32_t kPagedAttentionPrefillTileRows = 32u;
-inline constexpr uint32_t kOctavePrefillKvBlockTokens = 2048u;
+inline constexpr uint32_t kRotG4PrefillKvBlockTokens = 2048u;
 
-inline constexpr uint64_t octave_prefill_splitkv_scratch_bytes(
+inline constexpr uint64_t rotg4_prefill_splitkv_scratch_bytes(
     uint32_t rows, uint32_t q_heads, uint32_t kv_heads,
     uint32_t head_dim) {
-    const uint64_t decoded = 2ull * kOctavePrefillKvBlockTokens *
+    const uint64_t decoded = 2ull * kRotG4PrefillKvBlockTokens *
         kv_heads * head_dim * sizeof(bf16_t);
     const uint64_t softmax = 2ull * rows * q_heads * sizeof(float);
     return decoded + softmax;
@@ -220,21 +220,29 @@ launch_attention_paged_prefill_bf16(
     hipStream_t stream);
 
 hipError_t
-launch_attention_paged_prefill_octave(
+launch_attention_paged_prefill_rotg4(
     const PagedAttentionCommonArgs& common,
     const uint8_t* k_pool,
     const uint8_t* v_pool,
-    const float* levels,
-    OctaveKVCacheFormat format,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
     hipStream_t stream);
 
 hipError_t
-launch_attention_paged_prefill_octave_splitkv(
+launch_attention_paged_prefill_rotg4_splitkv(
     const PagedAttentionCommonArgs& common,
     const uint8_t* k_pool,
     const uint8_t* v_pool,
-    const float* levels,
-    OctaveKVCacheFormat format,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
     void* scratch,
     uint64_t scratch_bytes,
     uint32_t max_visible_tokens,
@@ -301,13 +309,17 @@ launch_attention_paged_fp8_split(
 
     hipStream_t stream);
 
-hipError_t launch_octave_kv_dequant(
+hipError_t launch_rotg4_kv_dequant(
     const uint8_t* k_pool,
     const uint8_t* v_pool,
-    const float* levels,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
     bf16_t* k_scratch,
     bf16_t* v_scratch,
-    OctaveKVCacheFormat format,
+    RotG4KVCacheFormat format,
     uint32_t layer,
     uint32_t num_pages,
     uint32_t page_tokens,

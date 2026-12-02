@@ -2251,7 +2251,7 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         auto prop = req.ngram.propose_standalone(k, req.sampling.temperature != 0.0f);
         if (!prop.hit) continue;
         // 12 トークン以上の一致は最新の鎖がほぼ当たるため、深さの浅い木で受理長を削らない。
-        if (count == 1u && k >= 9u && prop.match_len < 12u && req.sampling.temperature == 0.0f &&
+        if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u && req.sampling.temperature == 0.0f &&
             tp_batch_hook_ == nullptr && gdn_pool_.device_view().recurrent_base != nullptr &&
             executor_.model.config->declared_model_type == "qwen3_5" &&
             (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr ||

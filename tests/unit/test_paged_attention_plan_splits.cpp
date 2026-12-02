@@ -58,7 +58,7 @@ PagedAttentionPlan masked_plan(bool prefill_intent, uint32_t rows = 1u,
     a.kv_dtype = dtype;
     a.output_dtype = ValueDType::F32;
     a.common.rows = rows;
-    a.common.q_heads = dtype == KVCacheDType::OCTAVE ? 24u : 16u;
+    a.common.q_heads = dtype == KVCacheDType::ROTG4 ? 24u : 16u;
     a.common.kv_heads = 4u;
     a.common.head_dim = 256u;
     a.common.page_tokens = 16u;
@@ -119,13 +119,39 @@ void test_previous_verify_descriptors() {
     check(status.ok() && status.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
           plan.physical_count == 1u && plan.kernels[0].common.rows == 1u,
           "直前の verify の行数を次の decode に持ち越さない");
+
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(KVCacheDType::ROTG4);
+    auto& pool = ctx.model_state.kv_rotg4;
+    pool.k_pool = pool.v_pool = kPartials;
+    pool.page_tokens = 16;
+    pool.num_pages = pool.num_attention_layers = 1;
+    pool.kv_heads = 4;
+    pool.head_dim = 256;
+    pool.k_slot_bytes = pool.v_slot_bytes = 136;
+    attention.input_count = 2;
+    attention.input_slots[1] = 2;
+    attention.rotary_dim = 4;
+    program.values.push_back({rt::ValueId{2}, rt::ValueStorage::WORKSPACE, ValueDType::U8,
+                              rt::ValueRowDomain::TOKEN_ROWS, 0u, 4u, 4u});
+    ctx.spec.tree_anc_offsets = ctx.spec.tree_anc_positions = kTreeAnc;
+    ctx.decode_attn_partials = kPartials;
+    ctx.decode_attn_partial_bytes = 16u * 258u * sizeof(float);
+    status = shelf::execution::resolve_paged_attention_physical(program, 0u, ctx, plan);
+    check(status.ok() && status.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+          plan.physical_count == 2 && plan.kernels[0].variant ==
+              shelf::execution::PhysicalPagedAttentionVariant::QsaSparseRotG4,
+          "masked tree verify uses RotG4 mask");
+    --ctx.decode_attn_partial_bytes;
+    status = shelf::execution::resolve_paged_attention_physical(program, 0u, ctx, plan);
+    check(status.ok() && status.value() == shelf::execution::PhysicalResolveStatus::NotApplicable,
+          "one split still requires a complete partial vector");
 }
 
 }  // namespace
 
 int main() {
     test_previous_verify_descriptors();
-    for (auto dtype : {KVCacheDType::BF16, KVCacheDType::FP8_E4M3, KVCacheDType::OCTAVE}) {
+    for (auto dtype : {KVCacheDType::BF16, KVCacheDType::FP8_E4M3, KVCacheDType::ROTG4}) {
         PagedAttentionResolvedArgs args{};
         args.kv_dtype = dtype;
         args.output_dtype = ValueDType::F32;
@@ -229,8 +255,8 @@ int main() {
           "bf16 block mask uses the tiled prefill at 256 rows");
     check(masked_plan(true, 256u, KVCacheDType::FP8_E4M3).use_prefill,
           "fp8 block mask uses the tiled prefill at 256 rows");
-    check(masked_plan(true, 256u, KVCacheDType::OCTAVE).use_prefill,
-          "octave block mask uses the tiled prefill at 256 rows");
+    check(masked_plan(true, 256u, KVCacheDType::ROTG4).use_prefill,
+          "rotg4 block mask uses the tiled prefill at 256 rows");
 
     check(::shelf::kernel::paged_attention_bf16_split_supports(4u) &&
               ::shelf::kernel::paged_attention_bf16_split_supports(6u) &&

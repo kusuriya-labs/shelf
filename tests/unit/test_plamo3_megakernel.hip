@@ -320,7 +320,7 @@ int main() {
     ++ctx.spec.max_visible_tokens;
     check(!execution::plamo3_megakernel_eligible(ctx), "beyond window fallback");
     --ctx.spec.max_visible_tokens;
-    for (auto dtype : {KVCacheDType::FP8_E4M3, KVCacheDType::OCTAVE}) {
+    for (auto dtype : {KVCacheDType::FP8_E4M3, KVCacheDType::ROTG4}) {
         ctx.model_state.kv_dtype = static_cast<uint32_t>(dtype);
         check(!execution::plamo3_megakernel_eligible(ctx), "quantized KV fallback");
     }

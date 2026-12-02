@@ -86,7 +86,7 @@ struct ComputeConfig {
     uint32_t expert_parallel = 1;
     uint32_t pipeline_parallel = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
-    kernel::OctaveKVCacheFormat octave_kv_format{};
+    kernel::RotG4KVCacheFormat rotg4_kv_format{};
     bool verify_weights = false;
     uint32_t max_scheduled_output_rows = 0;
     std::array<uint32_t, runtime::kMaxTargetHiddenTaps> target_hidden_taps{};

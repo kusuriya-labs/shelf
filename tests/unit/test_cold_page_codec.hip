@@ -14,8 +14,7 @@ namespace {
 
 using shelf::gpu::GpuArena;
 using shelf::kernel::KVCacheDType;
-using shelf::kernel::OctaveKMode;
-using shelf::kernel::OctaveKVCacheFormat;
+using shelf::kernel::RotG4KVCacheFormat;
 using shelf::state::ColdPageCodec;
 using shelf::state::PageId;
 using shelf::state::PagedKVPool;
@@ -47,7 +46,7 @@ bool test_roundtrip_dtype(
     GpuArena& arena,
     hipStream_t stream,
     KVCacheDType dtype,
-    OctaveKVCacheFormat fmt,
+    RotG4KVCacheFormat fmt,
     const char* label) {
     constexpr uint32_t kNumPages = 24u;
     constexpr uint32_t kPageTokens = 16u;
@@ -67,15 +66,15 @@ bool test_roundtrip_dtype(
     const std::vector<PageId> dst_pages = {1u, 14u, 6u, 22u, 4u, 17u, 10u, 23u, 2u, 11u};
 
     const std::size_t k_page_bytes =
-        dtype == KVCacheDType::OCTAVE
+        dtype == KVCacheDType::ROTG4
             ? static_cast<std::size_t>(kPageTokens) * kKvHeads *
-                  shelf::kernel::octave_k_slot_bytes(fmt)
+                  shelf::kernel::rotg4_k_slot_bytes(fmt)
             : static_cast<std::size_t>(kPageTokens) * kKvHeads * kHeadDim *
                   (dtype == KVCacheDType::BF16 ? 2u : 1u);
     const std::size_t v_page_bytes =
-        dtype == KVCacheDType::OCTAVE
+        dtype == KVCacheDType::ROTG4
             ? static_cast<std::size_t>(kPageTokens) * kKvHeads *
-                  shelf::kernel::octave_v_slot_bytes(fmt)
+                  shelf::kernel::rotg4_v_slot_bytes(fmt)
             : k_page_bytes;
     const std::size_t scale_page_bytes =
         dtype == KVCacheDType::FP8_E4M3
@@ -135,6 +134,16 @@ bool test_roundtrip_dtype(
                                       host_packed.size(), stream).ok()) {
         (void)codec.shutdown();
         return false;
+    }
+    if (dtype == KVCacheDType::ROTG4 && fmt.sink_tokens != 0u) {
+        if (!pool.adopt(src_pages.back()).ok() ||
+            !pool.ensure_sink_page(src_pages.back(), stream).ok()) return false;
+        const auto pack = codec.pack_pages_to_host(pool, src_pages, host_packed.data(),
+                                                   host_packed.size(), stream);
+        const auto unpack = codec.unpack_pages_from_host(pool, src_pages, host_packed.data(),
+                                                         host_packed.size(), stream);
+        if (pack.code() != shelf::Status::Code::unsupported ||
+            unpack.code() != shelf::Status::Code::unsupported) return false;
     }
     if (!codec.shutdown().ok()) return false;
 
@@ -207,13 +216,12 @@ int main() {
           "cold_page_codec_bf16");
     check(test_roundtrip_dtype(arena, stream, KVCacheDType::FP8_E4M3, {}, "fp8"),
           "cold_page_codec_fp8");
-    OctaveKVCacheFormat oct4{};
-    oct4.k_mode = OctaveKMode::Compact;
-    oct4.k_rope_bits = 4;
-    oct4.k_nope_bits = 4;
-    oct4.v_bits = 4;
-    check(test_roundtrip_dtype(arena, stream, KVCacheDType::OCTAVE, oct4, "octave_c4v4"),
-          "cold_page_codec_octave_c4v4");
+    RotG4KVCacheFormat rg4{4, 4, 16};
+    check(test_roundtrip_dtype(arena, stream, KVCacheDType::ROTG4, rg4, "rotg4_k4v4"),
+          "cold_page_codec_rotg4_k4v4");
+    RotG4KVCacheFormat rg5{5, 4, 16};
+    check(test_roundtrip_dtype(arena, stream, KVCacheDType::ROTG4, rg5, "rotg4_k5v4"),
+          "cold_page_codec_rotg4_k5v4");
 
     (void)arena.shutdown();
     (void)hipStreamDestroy(stream);

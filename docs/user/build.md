@@ -71,9 +71,9 @@ Shelfが対象とするのは `gfx1201`（AMD Radeon AI PRO R9700）のみであ
 cmake -S . -B build -DSHELF_HIP_GRAPH=OFF
 ```
 
-実行時に verify Graph を無効にするには `SHELF_GRAPH_VERIFY=0`、PLaMo 3 の Graph を無効にするには `SHELF_PLAMO_HIP_GRAPH=0` を指定する。[環境変数の一覧](env_vars.md#4-hip-graphgdnoctave-kvplamo-3-制御)
+実行時に verify Graph を無効にするには `SHELF_GRAPH_VERIFY=0`、PLaMo 3 の Graph を無効にするには `SHELF_PLAMO_HIP_GRAPH=0` を指定する。[環境変数の一覧](env_vars.md#4-hip-graphgdnrotg4-kvplamo-3-制御)
 
-Qwen3.5 系の DFlash2 target は条件を満たす単一要求で greedy・sampled の両方に verify Graph を使う。Octave KV の append と attention も capture の対象になる。[DFlash2 の Graph 再利用条件](../developer/dflash2.md#graph-cache)
+Qwen3.5 系の DFlash2 target は条件を満たす単一要求で greedy・sampled の両方に verify Graph を使う。RotG4 KV の append と attention も capture の対象になる。[DFlash2 の Graph 再利用条件](../developer/dflash2.md#graph-cache)
 
 ## ROCm バージョンごとの注意とトラブルシュート
 

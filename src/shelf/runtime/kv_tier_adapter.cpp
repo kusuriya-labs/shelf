@@ -87,13 +87,12 @@ uint64_t compute_kv_tier_state_tag(
     h = fnv1a_mix(h, pool.num_attention_layers());
     h = fnv1a_mix(h, pool.kv_heads());
     h = fnv1a_mix(h, pool.head_dim());
-    if (pool.dtype() == ::shelf::kernel::KVCacheDType::OCTAVE) {
-        const auto fmt = pool.octave_format();
+    if (pool.dtype() == ::shelf::kernel::KVCacheDType::ROTG4) {
+        const auto fmt = pool.rotg4_format();
         const uint64_t packed_fmt =
-            static_cast<uint64_t>(fmt.k_mode) |
-            (static_cast<uint64_t>(fmt.k_rope_bits) << 8) |
-            (static_cast<uint64_t>(fmt.k_nope_bits) << 16) |
-            (static_cast<uint64_t>(fmt.v_bits) << 24);
+            static_cast<uint64_t>(fmt.k_bits) |
+            (static_cast<uint64_t>(fmt.v_bits) << 8) |
+            (static_cast<uint64_t>(fmt.sink_tokens) << 16);
         h = fnv1a_mix(h, packed_fmt);
     }
     h = fnv1a_mix(h, static_cast<uint64_t>(state_bytes));

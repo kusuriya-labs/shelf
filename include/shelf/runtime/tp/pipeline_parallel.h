@@ -54,7 +54,7 @@ struct PipelineStageRuntimeConfig {
     std::uint32_t page_tokens = 16;
     std::uint32_t pipeline_hidden_width = 0;
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;
-    ::shelf::kernel::OctaveKVCacheFormat octave_kv_format{};
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     gpu::GpuArena* arena = nullptr;
     hipStream_t stream = nullptr;
     std::size_t working_set_reserve_bytes = 0;
@@ -123,7 +123,7 @@ struct PipelineParallelConfig {
     std::uint32_t page_tokens = 16;
     std::uint32_t pipeline_hidden_width = 0;
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;
-    ::shelf::kernel::OctaveKVCacheFormat octave_kv_format{};
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     gpu::GpuMemoryManager* memory = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;

@@ -26,7 +26,7 @@ KERNELS = {
     "src/shelf/kernels/optimized/linear/fp8.hip": "gemm_fp8_",
     "src/shelf/kernels/optimized/activation_quantize.hip": "activation_quantize_fp8_",
     "src/shelf/kernels/optimized/attention/paged_decode.hip": "fp8_impl",
-    "src/shelf/kernels/optimized/attention/paged_prefill.hip": "attention_paged_prefill_fp8_impl",
+    "src/shelf/kernels/optimized/attention/paged_prefill.hip": "attention_paged_prefill_",
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
     "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip": "exl3_mul24_prefill_",
     "src/shelf/kernels/fused/exl3/rotate_quantize.hip": "exl3_mul24_",
@@ -41,6 +41,11 @@ KERNELS = {
     "src/shelf/kernels/optimized/gdn/recurrence_prefill.hip": "shelf_gdn_prefill_",
     "src/shelf/kernels/optimized/gdn/recurrence_decode.hip": "shelf_gdn_recurrence_decode_vec_",
     "src/shelf/kernels/fused/looped_qwen.hip": "looped_",
+    "src/shelf/kernels/fused/kv_append_rotg4.hip": "kv_append_rotg4_kernel",
+    "src/shelf/kernels/fused/attention/rotg4.hip": "rotg4_",
+    "src/shelf/kernels/optimized/attention/rotg4.hip": "rotg4_dequant_kernel",
+    "src/shelf/kernels/optimized/attention/paged_verify.hip": "verify_pages",
+    "src/shelf/kernels/optimized/attention/qsa_sparse.hip": "qsa_sparse_",
 }
 
 LIMITS = {
@@ -53,7 +58,7 @@ LIMITS = {
     "gemm_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "activation_quantize_fp8_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
-    "attention_paged_prefill_fp8_impl": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "attention_paged_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "exl3_mul24_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "exl3_mul24_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
@@ -68,6 +73,11 @@ LIMITS = {
     "shelf_gdn_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "shelf_gdn_recurrence_decode_vec_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "looped_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "kv_append_rotg4_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "rotg4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "rotg4_dequant_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "verify_pages": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "qsa_sparse_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {

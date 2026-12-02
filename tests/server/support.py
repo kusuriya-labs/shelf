@@ -245,7 +245,7 @@ class ComputeHarness:
                  mtp_window: int | None = None,
                  mtp_sink: int | None = None,
                  ngram_min_match: int | None = None,
-                 adaptive_dflash: bool = False):
+                 adaptive_dflash: bool = False, dflash2_tree_budget: int = 0):
         self.log_path = log_path
         self.arena_gib = arena_gib
         self.auto_arena = auto_arena
@@ -258,6 +258,7 @@ class ComputeHarness:
         self.rope_factor = rope_factor
         self.ngram_min_match = ngram_min_match
         self.adaptive_dflash = adaptive_dflash
+        self.dflash2_tree_budget = dflash2_tree_budget
         self.mtp = mtp
         self.mtp_drafts = mtp_drafts
         self.mtp_window = (int(os.environ.get("SHELF_MTP_WINDOW", "0"))
@@ -339,7 +340,7 @@ class ComputeHarness:
         if self.dflash2_model_dir is not None:
             argv += ["--dflash2-model-dir", str(self.dflash2_model_dir),
                      "--dflash2-drafts", str(self.dflash2_drafts),
-                     "--dflash2-tree-budget", "0"]
+                     "--dflash2-tree-budget", str(self.dflash2_tree_budget)]
         if self.ngram_min_match is not None:
             argv += ["--ngram", "--ngram-min-match", str(self.ngram_min_match)]
         if self.adaptive_dflash:
