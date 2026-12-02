@@ -24,6 +24,9 @@ struct LoopedWorkspaceEntryArgs {
     uint32_t anchor_stride = 0;
     uint32_t output_stride = 0;
     uint32_t scratch_floats = 0;
+    uint32_t hc_count = 1;
+    uint32_t s_hat_mode = 0;
+    float eps = 1.0e-5f;
 };
 
 struct LoopedCrossPassMixerArgs {
@@ -43,6 +46,8 @@ struct LoopedCrossPassMixerArgs {
     uint32_t m_prev_stride = 0;
     uint32_t output_stride = 0;
     uint32_t scratch_floats = 0;
+    uint32_t hc_count = 1;
+    float eps = 1.0e-5f;
 };
 
 struct LoopedLoraAddArgs {
@@ -64,6 +69,8 @@ struct LoopedLoraAddArgs {
     uint32_t y_base_is_f32 = 0;
     uint32_t output_is_f32 = 0;
     uint32_t scratch_floats = 0;
+    bool f32_weights = false;
+    bool bf16_intermediates = false;
 };
 
 struct LoopedCdHiddenArgs {
@@ -85,6 +92,7 @@ struct LoopedCdHiddenArgs {
     uint32_t output_stride = 0;
     uint32_t think_state_capacity = 0;
     uint32_t think_mask_capacity = 0;
+    float rms_epsilon = 0.0f;
 };
 
 hipError_t launch_looped_workspace_entry(

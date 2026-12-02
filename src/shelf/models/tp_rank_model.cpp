@@ -11,6 +11,7 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
+#include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/runtime/executor_footprint.h>
 #include <shelf/models/qwen4exp/runtime/ple_input.h>
 #include <shelf/models/qwen4exp/runtime/moe_expert_cache.h>
@@ -162,9 +163,10 @@ struct Qwen4ExpStatePoolLayouts {
 
 Qwen4ExpStatePoolLayouts qwen4exp_state_pool_layouts(
     const qwen4exp::Qwen4ExpTextConfig& cfg, std::uint32_t max_context_tokens,
-    const qhy::PipelineStage& stage = {}) {
+    const qhy::PipelineStage& stage = {},
+    std::uint32_t extra_attention_layers = 0u) {
     const auto counts = qhy::count_layer_topology(cfg);
-    std::uint32_t attention_layers = counts.attention_layers;
+    std::uint32_t attention_layers = counts.attention_layers + extra_attention_layers;
     std::uint32_t ple_layers = static_cast<std::uint32_t>(cfg.ple.layer_ids.size());
     if (stage.enabled) {
         attention_layers = 0u;
@@ -481,15 +483,39 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
     options.expose_wide_hidden = config.emit_normed_token_hidden;
     options.stage = config.stage;
+    options.looped_adapter = model.looped_adapter();
+    options.loop_depth = config.loop_depth;
+    options.loop_gate = config.loop_gate;
+    options.loop_cd_alpha = config.loop_cd_alpha;
     auto lowered = qwen4exp::lower_qwen4exp_to_primitives(cfg, model.weights(), options);
     if (!lowered.ok()) return lowered.status();
+
+    q35::ExecutorConfig exec_config = config;
+    std::uint32_t extra_gdn = 0u;
+    std::uint32_t extra_attn = 0u;
+    if (model.looped_adapter() != nullptr && config.loop_depth > 1u) {
+        exec_config.loop_core_start = model.looped_adapter()->meta.core_start;
+        exec_config.loop_core_end = model.looped_adapter()->meta.core_end;
+        exec_config.loop_think_start_id = model.looped_adapter()->think_start_token_id;
+        exec_config.loop_think_end_id = model.looped_adapter()->think_end_token_id;
+        if (!config.stage.enabled &&
+            exec_config.loop_core_end > exec_config.loop_core_start &&
+            exec_config.loop_core_end <= cfg.num_hidden_layers) {
+            const std::uint32_t extra_passes = config.loop_depth - 1u;
+            for (std::uint32_t l = exec_config.loop_core_start;
+                 l < exec_config.loop_core_end; ++l) {
+                if (qhy::layer_is_gdn(cfg, l)) extra_gdn += extra_passes;
+                else extra_attn += extra_passes;
+            }
+        }
+    }
 
     q35::ExecutorModelInput input;
     input.model.config = &cfg;
     input.model.embed_tokens = &model.weights().embed_tokens;
     input.lowered = lowered.release();
-    const auto state_layouts =
-        qwen4exp_state_pool_layouts(cfg, options.max_context_tokens, options.stage);
+    const auto state_layouts = qwen4exp_state_pool_layouts(
+        cfg, options.max_context_tokens, options.stage, extra_attn);
     input.uses_qsa_state = state_layouts.uses_qsa;
     input.qsa_layers = state_layouts.qsa.num_qsa_states;
     input.qsa_head_dim = state_layouts.qsa.head_dim;
@@ -499,7 +525,53 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
     input.ple_conv_layers = state_layouts.ple_conv.num_ple_states;
     input.ple_conv_channels = state_layouts.ple_conv.channels;
 
-    auto plan_res = q35::plan_executor(std::move(input), max_sequences, config);
+    if (config.loop_depth > 1u) {
+        exec_config.validate_geometry = [extra_gdn, extra_attn](
+            const qhy::QwenHybridConfig& tc,
+            const ::shelf::runtime::TensorParallelContext* tp,
+            const qhy::PipelineStage& stage,
+            const ::shelf::state::GdnStatePoolLayout& actual_gdn,
+            const ::shelf::state::PagedKVPool& kv_pool) -> Status {
+            const std::uint32_t expected_gdn_layers =
+                ::shelf::runtime::stage_gdn_layers(tc, stage) + extra_gdn;
+            const auto expected_gdn = ::shelf::runtime::make_gdn_state_layout_local(
+                tc, expected_gdn_layers,
+                tp != nullptr ? tp->local_gdn_key_heads
+                              : static_cast<std::uint32_t>(tc.linear_num_key_heads),
+                tp != nullptr ? tp->local_gdn_value_heads
+                              : static_cast<std::uint32_t>(tc.linear_num_value_heads));
+            const bool empty_gdn =
+                actual_gdn.num_gdn_states == 0u && expected_gdn_layers == 0u;
+            if (!empty_gdn &&
+                (actual_gdn.num_gdn_states != expected_gdn.num_gdn_states ||
+                 actual_gdn.conv_dim != expected_gdn.conv_dim ||
+                 actual_gdn.conv_history != expected_gdn.conv_history ||
+                 actual_gdn.num_v_heads != expected_gdn.num_v_heads ||
+                 actual_gdn.head_k != expected_gdn.head_k ||
+                 actual_gdn.head_v != expected_gdn.head_v)) {
+                return Status::invalid_argument(
+                    "Qwen4Exp GDN state pool geometry does not match looped config",
+                    __FILE__, __LINE__);
+            }
+            const std::uint32_t expected_attn_layers =
+                ::shelf::runtime::stage_attention_layers(tc, stage) + extra_attn;
+            const std::uint32_t expected_kv_heads = (tp != nullptr && tp->tp_size > 1u)
+                ? tp->local_key_value_heads
+                : static_cast<std::uint32_t>(tc.num_key_value_heads);
+            const std::uint32_t expected_head_dim =
+                static_cast<std::uint32_t>(tc.attention_head_dim);
+            if (kv_pool.num_attention_layers() != expected_attn_layers ||
+                kv_pool.kv_heads() != expected_kv_heads ||
+                kv_pool.head_dim() != expected_head_dim) {
+                return Status::invalid_argument(
+                    "Qwen4Exp KV pool geometry does not match looped config",
+                    __FILE__, __LINE__);
+            }
+            return Status::make_ok();
+        };
+    }
+
+    auto plan_res = q35::plan_executor(std::move(input), max_sequences, exec_config);
     if (!plan_res.ok()) return plan_res.status();
     q35::ExecutorPlan plan = plan_res.release();
     if (state_layouts.uses_ple_conv) {

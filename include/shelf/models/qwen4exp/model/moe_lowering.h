@@ -48,6 +48,10 @@ struct Qwen4ExpMoeLoweringIndices {
     std::uint32_t w_down_experts_host = UINT32_MAX;
     std::uint32_t p_expert_slot_map = UINT32_MAX;
     std::uint32_t p_route_freq = UINT32_MAX;
+    ::shelf::qwen_hybrid::LoraLoweringBinding lora_router;
+    ::shelf::qwen_hybrid::LoraLoweringBinding lora_shared_gate_proj;
+    ::shelf::qwen_hybrid::LoraLoweringBinding lora_shared_up_proj;
+    ::shelf::qwen_hybrid::LoraLoweringBinding lora_shared_down_proj;
 };
 
 // Qwen4Exp MoE FFN: global top-k routing, separate gate/up/down EXL3 expert planes,

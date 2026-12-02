@@ -79,6 +79,9 @@ Result<OptimizedLaunchResult> try_launch_looped_workspace_entry(
     args.anchor_stride = an.value().row_stride;
     args.output_stride = out.value().row_stride;
     args.scratch_floats = ctx.scratch_floats;
+    args.hc_count = b.rotary_dim != 0u ? b.rotary_dim : 1u;
+    args.s_hat_mode = b.flags;
+    args.eps = b.scalar_a > 0.0f ? b.scalar_a : 1.0e-5f;
 
     const hipError_t err = ::shelf::kernel::launch_looped_workspace_entry(args, stream);
     if (err != hipSuccess) {
@@ -146,6 +149,8 @@ Result<OptimizedLaunchResult> try_launch_looped_cross_pass_mixer(
     args.m_prev_stride = mp.value().row_stride;
     args.output_stride = out.value().row_stride;
     args.scratch_floats = ctx.scratch_floats;
+    args.hc_count = b.rotary_dim != 0u ? b.rotary_dim : 1u;
+    args.eps = b.scalar_a > 0.0f ? b.scalar_a : 1.0e-5f;
 
     const hipError_t err = ::shelf::kernel::launch_looped_cross_pass_mixer(args, stream);
     if (err != hipSuccess) {
@@ -205,6 +210,9 @@ Result<OptimizedLaunchResult> try_launch_looped_lora_add(
     ::shelf::kernel::LoopedLoraAddArgs args;
     args.y_base = yb.value().ptr;
     args.x = xv.value().ptr;
+    if (w_a.payload_dtype != w_b.payload_dtype) return bad("looped lora: weight dtype mismatch");
+    args.bf16_intermediates = b.flags != 0u;
+    args.f32_weights = w_a.payload_dtype == ValueDType::F32;
     args.lora_a = w_a.device_ptr;
     args.lora_b = w_b.device_ptr;
     args.gate_eff = gate_ptr;
@@ -263,6 +271,7 @@ Result<OptimizedLaunchResult> try_launch_looped_cd_hidden(
     args.batch_ctx = ctx.batch_context;
     args.tree_row_parent = ctx.spec.tree_row_parent;
     args.alpha = b.scalar_a;
+    args.rms_epsilon = b.scalar_b;
     args.gate_mode = b.flags;
     args.think_start_id = static_cast<int32_t>(b.group_size);
     args.think_end_id = static_cast<int32_t>(b.rotary_dim);

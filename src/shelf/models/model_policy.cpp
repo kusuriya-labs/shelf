@@ -92,6 +92,8 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     out.private_target_weights = request.private_target_weights;
     out.private_target_lm_head = request.private_target_lm_head;
     out.dflash2_drafts = request.dflash2_drafts;
+    out.supports_looped_adapter =
+        out.model_class == ModelClass::Dense || out.model_class == ModelClass::Qwen4Exp;
 
     if (out.model_class == ModelClass::Plamo3) {
         const Status checked = resolve_plamo(request);

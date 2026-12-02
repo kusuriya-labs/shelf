@@ -173,8 +173,6 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     const uint32_t effective_loop_depth = state.config_.loop_depth != 0u
         ? state.config_.loop_depth
         : (state.config_.loop_adapter.empty() ? 1u : 2u);
-    const float effective_loop_cd_alpha = runtime::resolve_effective_loop_cd_alpha(
-        effective_loop_depth, state.config_.loop_gate, state.config_.loop_cd_alpha);
     if (effective_loop_depth > 1u && state.config_.loop_adapter.empty()) {
         return Status::invalid_argument(
             "--loop-depth > 1 requires --loop-adapter", __FILE__, __LINE__);
@@ -186,10 +184,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         return Status::invalid_argument("invalid loop depth, alpha or gate", __FILE__, __LINE__);
     }
     if (!config.loop_adapter.empty() &&
-        (state.config_.resolved.model_class != models::ModelClass::Dense ||
+        (!state.config_.resolved.supports_looped_adapter ||
          config.tp != 1u || config.pipeline_parallel != 1u || config.expert_parallel != 1u ||
          (effective_loop_depth > 1u && config.mtp))) {
-        return Status::unsupported("looped adapter requires single-GPU dense Qwen without MTP",
+        return Status::unsupported("looped adapter requires single-GPU dense Qwen or Qwen3.8-Flash-Next without MTP",
                                    __FILE__, __LINE__);
     }
     if (state.config_.max_seq_len == 0) {
@@ -413,7 +411,8 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     }
     exec_config.loop_depth = effective_loop_depth;
     exec_config.loop_gate = state.config_.loop_gate;
-    exec_config.loop_cd_alpha = effective_loop_cd_alpha;
+    exec_config.loop_cd_alpha = state.model_->resolve_loop_cd_alpha(
+        effective_loop_depth, state.config_.loop_gate, state.config_.loop_cd_alpha);
 
     auto exec_plan_res = state.model_->plan_executor(max_concurrent, exec_config);
     if (!exec_plan_res.ok()) return exec_plan_res.status();

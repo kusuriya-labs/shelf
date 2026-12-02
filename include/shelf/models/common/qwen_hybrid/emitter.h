@@ -19,6 +19,7 @@ struct LoraLoweringBinding {
     uint32_t gate_parameter = RT::kNoParameter;
     float scale = 1.0f;
     uint32_t rank = 0;
+    bool bf16_intermediates = false;
 
     bool active() const noexcept {
         return lora_a_weight != RT::kNoWeight && lora_b_weight != RT::kNoWeight && rank != 0u;
@@ -80,6 +81,7 @@ struct Emitter {
         ln.gate_parameter_index = lora.gate_parameter;
         ln.scale = lora.scale;
         ln.rank = lora.rank;
+        ln.bf16_intermediates = lora.bf16_intermediates;
         const RT::ValueId final_out = value(w.rows, out_dtype, pg.value_row_domain(x));
         emit(RT::PrimitiveNode{ln}, {base_out, x}, {final_out});
         pg.nodes.back().debug_name = debug_name + "_lora";

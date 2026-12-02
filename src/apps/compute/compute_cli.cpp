@@ -773,7 +773,7 @@ int validate_compute_options(const ComputeOptions& opt) {
     }
     if (!opt.loop_adapter.empty() && (tp != 1 || pipeline_parallel != 1 || expert_parallel != 1 ||
                                       (mtp && opt.loop_depth != 1u))) {
-        fprintf(stderr, "--loop-adapter requires single-GPU dense Qwen; MTP is unsupported at T > 1\n");
+        fprintf(stderr, "--loop-adapter requires single-GPU dense Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1\n");
         return kComputeParseError;
     }
     if (mtp) {

@@ -289,3 +289,29 @@ expert offload の E2E（TP=2）:
 
 期待する生成は ` Paris. The capital of Germany is Berlin` で始まる。
 同じ条件の 2 回実行で logits は bitwise 一致する。
+
+## 8. Looped Adapter（`alesha_v3` / `ckpt_final.safetensors`）
+
+`sliderforthewin/Looped-Qwen3.8-Flash-Next` などの `version: 3`（`alesha_v3`）アダプタは、`--loop-adapter`・`--loop-depth`・`--loop-gate`・`--loop-cd-alpha` を通じて単一 GPU（`TP=EP=PP=1`、MTP 併用時は `T=1` のみ）で動作する。
+
+- **層分割とゼロオーバーヘッド不変条件**:
+  - **Prelude** (`L0..15`): PLE 層（`L1`、`ple_layer_ids=[2]`）を含めて 1 回のみ通過し、PLE 参照コストや Conv 状態を増やさない（Core 区間に PLE 層が含まれる構成は拒否）。
+  - **Middle Core** (`L16..31`): 16 層（GDN 12 層 + QSA 4 層）を $T$ 回反復し、論理 GDN 層数 $36 + 12(T - 1)$・論理 KV / QSA 層数 $12 + 4(T - 1)$ を割り当てる。`LoadedModel::effective_attention_layers` と `qwen4exp_state_pool_layouts` が KV / QSA / `MEMORY_PLAN` の予約を整合させる。
+  - **Coda** (`L32..47`): `coda_lora_layers = 8` により先頭 8 層（`L32..39`）にのみ Coda LoRA を適用し、`L40..47` は凍結する。
+  - `--loop-adapter` 未指定時または `--loop-depth 1` 指定時は単一パスと完全に同一の graph lowering・VRAM 配置・HIP Graph・logits を保つ。
+- **4-stream HyperConnection 数式（`hc_count = 4`, `hidden_size = 2560`, 結合幅 `10240`）**:
+  - `WorkspaceEntry`（`entry_rank = 128`, `s_hat_mode = "mul_ref_rms"`, $\epsilon = 10^{-6}$）および `CrossPassMixer`（`mixer_source = "core_exit"`, `mixer_rank = 128`, $\epsilon = 10^{-6}$）はいずれも stream ごとに `2560` 要素単位の RMS 正規化を行い、`m_prev` に直前 Core パス末尾出力 $s_{p-1}$ を接続する。
+  - Entry と Mixer の投影行列は F32 で保持し、各サブ層の出力で BF16 に戻す。アダプタ側の RMSNorm はベースモデルの設定と独立した固定値 $\epsilon=10^{-6}$ を使う。
+  - チェックポイント内の RMSNorm 重み（`norm_s` / `norm_a` / `mixer.norm`）は既に約 `1.0` のスケールを持つため `+1.0` オフセットは加えない。Mixer の `gamma` と `delta_kappa` にはパス番号と残り回数に対応する差分を加える。公開チェックポイントには7スロットあり、範囲外の番号は末尾のスロット6を使う。
+- **Pass-Conditioned LoRA と MoE Router LoRA**:
+  - rank-16（`lora_alpha = 32.0`）の LoRA を GDN（`in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj`）、QSA（`q/k/v/o_proj`）、Shared Expert（`gate/up/down_proj`）、および **MoE Router (`mlp.gate`, F32 logits)** に `LINEAR -> LOOPED_LORA_ADD` で重畳する。Router は F32 の A・B と F32 のベース logits で差分を加算する。ほかの LoRA は推論時の BF16 演算順序に合わせ、A 投影の出力、パスゲートの積、B 投影の出力をそれぞれ BF16 に丸める。
+- **LoopCD-Hidden と `dflash_bridges.*`**:
+  - `--loop-cd-alpha < 0`（既定）の場合はアダプタ JSON の `loop_cd_omega`（`ckpt_final.json` は `0.0`）を採用する。明示的な正値指定時は `loop_wide`（幅 `10240`）に対して global RMS 正規化付き外挿を行う。最終状態を $m$、外挿後の状態を $h$ とすると、補正係数は $\sqrt{(\mathrm{mean}(m^2)+10^{-6})/(\mathrm{mean}(h^2)+10^{-6})}$ である。
+  - `ckpt_final.safetensors` に含まれる全 863 テンソル（`dflash_bridges.layer_{25,35,45}.{norm.weight,proj_a,proj_b}` 9 テンソルを含む）について、複数パスでは型・形状・有限値を検証する。各 bridge は同一層の norm・A・B を一組として検証し、通常推論には層番号だけを保持する。深さ 1 ではテンソル名、個数、パススロット数、bridge の型と形状を確認し、重みを GPU へ転送しない。
+
+検証コマンド:
+
+```bash
+./build/tests/test_looped_qwen4exp_contract
+./build/tests/test_looped_qwen4exp_kernels
+```

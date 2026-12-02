@@ -640,6 +640,9 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             b.parameter_index0 = n.norm_pair_parameter_index;
             b.parameter_index1 = n.gate_pair_parameter_index;
             b.group_size = n.rank;
+            b.rotary_dim = n.hc_count;
+            b.flags = n.s_hat_mode;
+            b.scalar_a = n.eps;
             b.input_slots[0] = node.inputs[0].id;
             b.input_slots[1] = node.inputs[1].id;
             b.input_count = 2;
@@ -662,6 +665,8 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             b.parameter_index0 = n.norm_parameter_index;
             b.parameter_index1 = n.gate_pair_parameter_index;
             b.group_size = n.rank;
+            b.rotary_dim = n.hc_count;
+            b.scalar_a = n.eps;
             b.input_slots[0] = node.inputs[0].id;
             b.input_slots[1] = node.inputs[1].id;
             b.input_count = 2;
@@ -683,6 +688,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             b.host_weight_index = n.lora_b_weight_index;
             b.parameter_index0 = n.gate_parameter_index;
             b.scalar_a = n.scale;
+            b.flags = n.bf16_intermediates;
             b.group_size = n.rank;
             b.input_slots[0] = node.inputs[0].id;
             b.input_slots[1] = node.inputs[1].id;
@@ -698,6 +704,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             const auto& n = node_as<LoopedCdHiddenNode>(node);
             DispatchBinding b = base_binding(KernelId::LOOPED_CD_HIDDEN);
             b.scalar_a = n.alpha;
+            b.scalar_b = n.epsilon_inside_rms ? 1.0e-6f : 0.0f;
             b.flags = n.gate_mode;
             b.group_size = static_cast<uint32_t>(n.think_start_id);
             b.rotary_dim = static_cast<uint32_t>(n.think_end_id);

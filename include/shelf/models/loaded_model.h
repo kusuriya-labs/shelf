@@ -11,6 +11,7 @@
 #include <shelf/models/qwen4exp/model/qwen4exp_model.h>
 #include <shelf/models/qwen4exp/runtime/moe_expert_cache.h>
 #include <shelf/models/qwen35qsa/model/qwen35qsa_model.h>
+#include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <hip/hip_runtime.h>
@@ -124,6 +125,22 @@ public:
     const shelf::qwen35::LoopedAdapterWeights* looped_adapter() const noexcept {
         return dense_ != nullptr ? dense_->looped_adapter() : nullptr;
     }
+
+    [[nodiscard]]
+    const shelf::qwen4exp::Qwen4ExpLoopedAdapterWeights* qwen4exp_looped_adapter() const noexcept {
+        return qwen4exp_ != nullptr ? qwen4exp_->looped_adapter() : nullptr;
+    }
+
+    [[nodiscard]]
+    bool has_looped_adapter() const noexcept {
+        return looped_adapter() != nullptr || qwen4exp_looped_adapter() != nullptr;
+    }
+
+    [[nodiscard]]
+    float resolve_loop_cd_alpha(
+        std::uint32_t loop_depth,
+        shelf::runtime::LoopGateMode gate,
+        float requested_alpha) const noexcept;
 
     [[nodiscard]]
     std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept;

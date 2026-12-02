@@ -381,6 +381,9 @@ struct LoopedWorkspaceEntryNode {
     uint32_t norm_pair_parameter_index = UINT32_MAX;
     uint32_t gate_pair_parameter_index = UINT32_MAX;
     uint32_t rank = 128;
+    uint32_t hc_count = 1;
+    uint32_t s_hat_mode = 0;
+    float eps = 1.0e-5f;
 };
 
 struct LoopedCrossPassMixerNode {
@@ -390,6 +393,8 @@ struct LoopedCrossPassMixerNode {
     uint32_t norm_parameter_index = UINT32_MAX;
     uint32_t gate_pair_parameter_index = UINT32_MAX;
     uint32_t rank = 128;
+    uint32_t hc_count = 1;
+    float eps = 1.0e-5f;
 };
 
 struct LoopedLoraAddNode {
@@ -400,6 +405,7 @@ struct LoopedLoraAddNode {
     uint32_t gate_parameter_index = UINT32_MAX;
     float scale = 1.0f;
     uint32_t rank = 16;
+    bool bf16_intermediates = false;
 };
 
 struct LoopedCdHiddenNode {
@@ -408,6 +414,7 @@ struct LoopedCdHiddenNode {
     uint32_t gate_mode = 0;
     int32_t think_start_id = 248068;
     int32_t think_end_id = 248069;
+    bool epsilon_inside_rms = false;
 };
 
 using PrimitiveNode = std::variant<

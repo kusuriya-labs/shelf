@@ -435,6 +435,7 @@ set(
     src/shelf/models/common/qwen_hybrid/weight_slot.cpp
     src/shelf/models/common/qwen_hybrid/tensor_partition.cpp
     src/shelf/models/common/qwen_hybrid/tensor_parallel_context.cpp
+    src/shelf/models/common/qwen_hybrid/looped_adapter_io.cpp
 )
 
 add_library(shelf_qwen_hybrid STATIC ${SHELF_QWEN_HYBRID_SOURCES})
@@ -499,6 +500,7 @@ set(
     SHELF_QWEN4EXP_SOURCES
     src/shelf/models/qwen4exp/model/qwen4exp_config.cpp
     src/shelf/models/qwen4exp/model/qwen4exp_model.cpp
+    src/shelf/models/qwen4exp/model/looped_adapter.cpp
     src/shelf/models/qwen4exp/model/lower_to_primitives.cpp
     src/shelf/models/qwen4exp/model/hyper_connection_lowering.cpp
     src/shelf/models/qwen4exp/model/moe_lowering.cpp

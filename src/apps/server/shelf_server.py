@@ -779,7 +779,7 @@ def parse_args(argv=None):
             not math.isfinite(opts.loop_cd_alpha) or opts.loop_cd_alpha > 2):
         parser.error("--loop-cd-alpha must be finite and <= 2 (negative selects auto)")
     if opts.loop_adapter and (opts.placement or (opts.mtp and opts.loop_depth != 1)):
-        parser.error("--loop-adapter requires dense Qwen; MTP is unsupported at T > 1")
+        parser.error("--loop-adapter requires single-GPU Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1")
     if opts.loop_depth is not None and not 1 <= opts.loop_depth <= 32:
         parser.error("--loop-depth must be between 1 and 32")
     if opts.loop_depth is not None and opts.loop_depth > 1 and not opts.loop_adapter:

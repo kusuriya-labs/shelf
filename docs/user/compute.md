@@ -350,14 +350,15 @@ DFlash2 経路でも prefix cache を使う。
 
 ### Looped Adapter（後付け中間層ループ + LoopCD-Hidden）
 
-Qwen3.5 / 3.8 系の Dense モデル（TP・PP・EP はすべて 1）に対し、`--loop-adapter` で `ckpt_*.safetensors`（または `ckpt_*.safetensors` と `ckpt_*.json` を含むディレクトリ）を指定すると、Prelude (`[0, core_start)`) → Middle Core (`[core_start, core_end)` を `T` 回反復) → Coda (`[core_end, L)`) 構成で中間層ループを実行する。
+Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一 GPU 構成で TP・PP・EP はすべて 1）に対し、`--loop-adapter` で `ckpt_*.safetensors`（または対応する `ckpt_*.safetensors` / `ckpt_*.json` を含むディレクトリ、`qwen4exp` は `ckpt_final.safetensors`）を指定すると、Prelude (`[0, core_start)`) → Middle Core (`[core_start, core_end)` を `T` 回反復) → Coda (`[core_end, L)`) 構成で中間層ループを実行する。
 
-- `--loop-adapter` 未指定時および `--loop-depth 1` 指定時は既存の単一パス lowering / HIP Graph / KV・GDN 構成を一切変更しない。
+- `--loop-adapter` 未指定時および `--loop-depth 1` 指定時は既存の単一パス lowering / HIP Graph / KV・GDN・QSA・PLE 配置を一切変更しない。
 - `--loop-depth` の範囲は 1〜32。省略時はアダプタ指定ありで 2、指定なしで 1 になる。複数パスと MTP の併用には対応していない。
-- `--loop-cd-alpha` は 2 以下の有限値を受け付ける。負の値を指定すると深さに応じた既定値を使う。
-- 各追加ループ（$e = 0 \dots T-2$）は Eq. (6) の slot clamping（$\hat{p} = \min(e, T_{\max}-2)$, $\hat{q} = \min(T-2-e, T_{\max}-2)$）で展開されるため、学習時最大深さ $T_{\max}$ を超える $T$ でも動作する。
-- KV キャッシュ（`BF16` / `FP8` / `OCTAVE`）および GDN 状態（投機 Verify 用の `compact_log` ロールバックを含む）はパスごとに独立した論理スロットを保持する。
-- `--loop-gate think`（既定）では `<think>...</think>`（閉じトークン自身を除く）内のトークンにのみ LoopCD-Hidden（`--loop-cd-alpha`、既定負値時は $T \ge 3$ で `0.15`、$T \le 2$ で `0.0`）を適用し、`think` 状態の遷移は DFlash2 のツリー Verify でも親子関係に従って厳密追跡される。`always` は全トークン適用、`off` は無効化する。
+- `--loop-cd-alpha` は 2 以下の有限値を受け付ける。負の値を指定すると、`qwen35`（`version: 2`）では $T \ge 3$ で `0.15`・$T \le 2$ で `0.0` を、また `qwen4exp`（`version: 3` / `alesha_v3`）ではアダプタ JSON の `loop_config.loop_cd_omega`（公開 `ckpt_final.json` では `0.0`）を既定値として使う。
+- 各追加ループ（$e = 0 \dots T-2$）は slot clamping（$\hat{p} = \min(e, \min(\text{max\_passes}-2, T_{\max}-2))$, $\hat{q} = \min(T-2-e, \min(\text{max\_passes}-2, T_{\max}-2))$）で展開されるため、学習時上限を超える $T$ でも動作する。
+- KV キャッシュ（`BF16` / `FP8` / `OCTAVE`）、GDN 状態（投機 Verify 用の `compact_log` ロールバックを含む）、および `qwen4exp` の QSA key state は Core 内のパスごとに独立した論理スロットを保持する。
+- `qwen4exp`（`alesha_v3`）では、Prelude 側の PLE 注入層（`L1`）は 1 回のみ通過して追加 PLE 負荷を増やさず、4 本の HyperConnection stream に対して `mul_ref_rms` 方式の `WorkspaceEntry` と `core_exit` 方式の `CrossPassMixer`、さらに Core の追加パス全16層と Coda の先頭8層で Attention・GDN（`in_proj_z` 含む）・Shared Expert・MoE Router への rank-16 LoRA を適用する。
+- `--loop-gate think`（既定）では `<think>...</think>`（閉じトークン自身を除く）内のトークンにのみ LoopCD-Hidden（`--loop-cd-alpha`）を適用し、`think` 状態の遷移は DFlash2 のツリー Verify でも親子関係に従って厳密追跡される。`always` は全トークン適用、`off` は無効化する。
 
 ```bash
 ./build/shelf-compute \
@@ -367,6 +368,13 @@ Qwen3.5 / 3.8 系の Dense モデル（TP・PP・EP はすべて 1）に対し�
   --dflash2-model-dir /path/to/Qwen3.8-27B-DFlash2 \
   --dflash2-drafts 7 --dflash2-tree-budget auto \
   --kv-cache-dtype octave:c5v5 --max-new-tokens 512 --max-seq-len 2048
+
+# Qwen3.8-Flash-Next (qwen4exp) 単一 R9700 + --moe-host-experts 例
+./build/shelf-compute \
+  --model-dir /path/to/Qwen3.8-Flash-Next-4bpw \
+  --loop-adapter /path/to/looped-qwen38-flash-next/ckpt_final.safetensors \
+  --loop-depth 2 --moe-host-experts 384 \
+  --kv-cache-dtype bf16 --max-new-tokens 512 --max-seq-len 2048
 ```
 
 ### tensor parallel

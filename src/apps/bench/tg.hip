@@ -501,7 +501,7 @@ int run_tg(int argc, char** argv) {
         return 1;
     }
     if (inkling.value() && !opts.loop_adapter.empty()) {
-        fprintf(stderr, "--loop-adapter requires a dense Qwen model\n");
+        fprintf(stderr, "--loop-adapter requires dense Qwen or Qwen3.8-Flash-Next\n");
         return 2;
     }
     if (inkling.value()) {
@@ -637,6 +637,9 @@ int run_tg(int argc, char** argv) {
                         loop_st.message().c_str());
                 return 1;
             }
+            exec_config.loop_cd_alpha = tp1_model->resolve_loop_cd_alpha(
+                exec_config.loop_depth, exec_config.loop_gate,
+                static_cast<float>(opts.loop_cd_alpha));
         }
 
         hip_err = hipStreamSynchronize(stream);

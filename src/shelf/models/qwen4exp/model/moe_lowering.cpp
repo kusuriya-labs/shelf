@@ -90,9 +90,9 @@ Result<RT::ValueId> emit_qwen4exp_moe(Emitter& em,
                          "down_experts");
     if (!st.ok()) return st;
 
-    const RT::ValueId logits = em.linear(weights.router, indices.w_router, post_norm,
-                                         RT::ValueDType::F32);
-    em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_router_logits";
+    const RT::ValueId logits = em.linear_with_lora(
+        weights.router, indices.w_router, post_norm, indices.lora_router,
+        std::string(debug_prefix) + "moe_router_logits", RT::ValueDType::F32);
     const RT::ValueId shared_logit =
         em.linear(weights.shared_gate, indices.w_shared_gate, post_norm,
                   RT::ValueDType::F32);
@@ -141,20 +141,21 @@ Result<RT::ValueId> emit_qwen4exp_moe(Emitter& em,
         em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_expert_out";
     }
 
-    const RT::ValueId shared_gate =
-        em.linear(weights.shared_gate_proj, indices.w_shared_gate_proj, post_norm);
-    em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_gate";
-    const RT::ValueId shared_up =
-        em.linear(weights.shared_up_proj, indices.w_shared_up_proj, post_norm);
-    em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_up";
+    const RT::ValueId shared_gate = em.linear_with_lora(
+        weights.shared_gate_proj, indices.w_shared_gate_proj, post_norm,
+        indices.lora_shared_gate_proj, std::string(debug_prefix) + "moe_shared_gate");
+    const RT::ValueId shared_up = em.linear_with_lora(
+        weights.shared_up_proj, indices.w_shared_up_proj, post_norm,
+        indices.lora_shared_up_proj, std::string(debug_prefix) + "moe_shared_up");
     const RT::ValueId shared_act = em.value(geometry.shared_intermediate);
     {
         RT::SwiGluNode n{RT::RowwiseShapeKey{geometry.shared_intermediate}};
         em.emit(RT::PrimitiveNode{n}, {shared_gate, shared_up}, {shared_act});
     }
     em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_shared_act";
-    RT::ValueId shared_out =
-        em.linear(weights.shared_down_proj, indices.w_shared_down_proj, shared_act);
+    RT::ValueId shared_out = em.linear_with_lora(
+        weights.shared_down_proj, indices.w_shared_down_proj, shared_act,
+        indices.lora_shared_down_proj, std::string(debug_prefix) + "moe_shared_out");
     if (geometry.shared_scale != 1.0f) {
         RT::ValueId scaled = em.value(geometry.hidden);
         em.emit(RT::PrimitiveNode{RT::ScaleNode{RT::RowwiseShapeKey{geometry.hidden},

@@ -61,6 +61,7 @@ struct WeightSlot {
     bool vocab_sharded = false;
     bool plamo_exl3_split4 = false;
     bool plamo_exl3_linear = false;
+    ValueDType payload_dtype = ValueDType::BF16;
 };
 
 struct WeightTableView {

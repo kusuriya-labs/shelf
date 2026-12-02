@@ -3,8 +3,10 @@
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
 #include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/models/qwen4exp/model/looped_adapter.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
 #include <shelf/models/qwen4exp/weights/qwen4exp_weights.h>
+#include <shelf/runtime/loop_gate.h>
 
 #include <cstdint>
 #include <span>
@@ -33,6 +35,10 @@ struct Qwen4ExpLowerOptions {
     // drafter consumes it; the Qwen4Exp trunk has no separate post-norm hidden.
     bool expose_wide_hidden = false;
     shelf::qwen_hybrid::PipelineStage stage;
+    const Qwen4ExpLoopedAdapterWeights* looped_adapter = nullptr;
+    std::uint32_t loop_depth = 1u;
+    ::shelf::runtime::LoopGateMode loop_gate = ::shelf::runtime::LoopGateMode::Think;
+    float loop_cd_alpha = 0.0f;
 };
 
 // Lowers one loaded rank: embedding repeated into the hc stream stack, every decoder layer

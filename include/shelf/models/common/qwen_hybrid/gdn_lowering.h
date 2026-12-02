@@ -45,6 +45,7 @@ struct GdnLoweringIndices {
     std::uint32_t p_gdn_norm = 0;
     std::uint32_t state_index = 0;
     LoraLoweringBinding lora_qkv;
+    LoraLoweringBinding lora_z;
     LoraLoweringBinding lora_b;
     LoraLoweringBinding lora_a;
     LoraLoweringBinding lora_out;
@@ -72,8 +73,8 @@ inline RT::ValueId emit_gdn(
 
     const RT::ValueId v_qkv = em.linear_with_lora(
         *w.qkv, idx.w_qkv, normed, idx.lora_qkv, debug_prefix + "gdn_qkv");
-    const RT::ValueId v_z = em.linear(*w.z, idx.w_z, normed);
-    name_last("gdn_z");
+    const RT::ValueId v_z = em.linear_with_lora(
+        *w.z, idx.w_z, normed, idx.lora_z, debug_prefix + "gdn_z");
     const RT::ValueId v_b = em.linear_with_lora(
         *w.b, idx.w_b, normed, idx.lora_b, debug_prefix + "gdn_b");
     const RT::ValueId v_a = em.linear_with_lora(

@@ -9,6 +9,10 @@
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
 #include <shelf/models/qwen35moe/runtime/executor_footprint.h>
+#include <shelf/inference/state/ple_conv_state_pool.h>
+#include <shelf/inference/state/qsa_state_pool.h>
+#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/models/qwen4exp/model/looped_adapter.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/runtime/executor_footprint.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
@@ -354,6 +358,31 @@ std::size_t LoadedModel::executor_reserve_bytes(std::size_t max_batch_rows,
         grouped.ffn.moe_intermediate_size = text.ffn.moe_intermediate_size;
         grouped.ffn.shared_expert_intermediate_size = text.ffn.shared_expert_intermediate_size;
         total += shelf::qwen35moe::moe_executor_grouped_bytes(grouped, max_batch_rows, tp_size);
+        const std::uint32_t seqs = static_cast<std::uint32_t>(
+            std::max<std::size_t>(1u, max_scheduled_requests));
+        const std::uint32_t ctx = static_cast<std::uint32_t>(
+            std::max<std::size_t>(1u, max_context_tokens));
+        const auto* la4 = qwen4exp_->looped_adapter();
+        const std::uint32_t attn_layers = (la4 != nullptr && la4->active())
+            ? effective_attention_layers(la4->loop_depth)
+            : static_cast<std::uint32_t>(
+                  shelf::qwen_hybrid::count_layer_topology(text).attention_layers);
+        if (attn_layers != 0u) {
+            const std::uint32_t ratio = text.indexer.compress_ratio != 0u
+                ? static_cast<std::uint32_t>(text.indexer.compress_ratio)
+                : 1u;
+            const std::uint32_t blocks = (ctx + ratio - 1u) / ratio;
+            const auto qsa_layout = ::shelf::state::QsaKeyStatePoolLayout::make(
+                attn_layers, ::shelf::kernel::kQsaHeadDim, ratio, blocks);
+            total += ::shelf::state::qsa_key_state_pool_bytes(seqs, qsa_layout).total();
+        }
+        const std::uint32_t ple_layers =
+            static_cast<std::uint32_t>(text.ple.layer_ids.size());
+        if (ple_layers != 0u) {
+            const auto ple_layout = ::shelf::state::PleConvStatePoolLayout::make(
+                ple_layers, static_cast<std::uint32_t>(text.hc_count * text.hidden_size));
+            total += ::shelf::state::ple_conv_state_pool_bytes(seqs, ple_layout);
+        }
     }
     return total;
 }
@@ -646,32 +675,64 @@ Status LoadedModel::load_looped_adapter(
     std::uint32_t loop_depth,
     gpu::GpuArena& arena,
     hipStream_t stream) {
-    if (owns_dense_ == nullptr || dense_ == nullptr) {
-        return Status::unsupported(
-            "looped adapter is supported only for dense Qwen3.5/3.8 models",
-            __FILE__, __LINE__);
+    if (owns_qwen4exp_ != nullptr && qwen4exp_ != nullptr) {
+        auto res = shelf::qwen4exp::load_looped_adapter_weights(
+            adapter_path, qwen4exp_->text_config(), model_dir, loop_depth, arena, stream);
+        if (!res.ok()) return res.status();
+        auto ptr = std::make_shared<shelf::qwen4exp::Qwen4ExpLoopedAdapterWeights>(res.release());
+        owns_qwen4exp_->set_looped_adapter(std::move(ptr));
+        return Status::make_ok();
     }
-    auto res = shelf::qwen35::load_looped_adapter_weights(
-        adapter_path, dense_->text_config(), model_dir, loop_depth, arena, stream);
-    if (!res.ok()) return res.status();
-    auto ptr = std::make_shared<shelf::qwen35::LoopedAdapterWeights>(res.release());
-    owns_dense_->set_looped_adapter(std::move(ptr));
-    return Status::make_ok();
+    if (owns_dense_ != nullptr && dense_ != nullptr) {
+        auto res = shelf::qwen35::load_looped_adapter_weights(
+            adapter_path, dense_->text_config(), model_dir, loop_depth, arena, stream);
+        if (!res.ok()) return res.status();
+        auto ptr = std::make_shared<shelf::qwen35::LoopedAdapterWeights>(res.release());
+        owns_dense_->set_looped_adapter(std::move(ptr));
+        return Status::make_ok();
+    }
+    return Status::unsupported(
+        "looped adapter is supported only for dense Qwen3.5 and Qwen3.8-Flash-Next (qwen4exp) models",
+        __FILE__, __LINE__);
 }
+
+float LoadedModel::resolve_loop_cd_alpha(
+    std::uint32_t loop_depth,
+    shelf::runtime::LoopGateMode gate,
+    float requested_alpha) const noexcept {
+    if (loop_depth < 2u || gate == shelf::runtime::LoopGateMode::Off) return 0.0f;
+    if (requested_alpha < 0.0f) {
+        if (const auto* la4 = qwen4exp_looped_adapter(); la4 != nullptr) {
+            return la4->meta.loop_cd_omega;
+        }
+    }
+    return shelf::runtime::resolve_effective_loop_cd_alpha(loop_depth, gate, requested_alpha);
+}
+
+namespace {
+
+std::pair<std::uint32_t, std::uint32_t> loop_core_bounds(
+    const shelf::qwen35::LoopedAdapterWeights* la35,
+    const shelf::qwen4exp::Qwen4ExpLoopedAdapterWeights* la4) noexcept {
+    if (la4 != nullptr) return {la4->meta.core_start, la4->meta.core_end};
+    if (la35 != nullptr) return {la35->meta.core_start, la35->meta.core_end};
+    return {0u, 0u};
+}
+
+}  // namespace
 
 std::uint32_t LoadedModel::effective_attention_layers(
     std::uint32_t loop_depth) const noexcept {
     const auto& tc = hybrid_config();
     std::uint32_t base = static_cast<std::uint32_t>(
         shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
-    const auto* la = looped_adapter();
-    if (la == nullptr || loop_depth <= 1u ||
-        la->meta.core_end <= la->meta.core_start ||
-        la->meta.core_end > tc.num_hidden_layers) {
+    const auto [core_start, core_end] =
+        loop_core_bounds(looped_adapter(), qwen4exp_looped_adapter());
+    if (loop_depth <= 1u || core_end <= core_start || core_end > tc.num_hidden_layers) {
         return base;
     }
     const std::uint32_t extra = loop_depth - 1u;
-    for (std::uint32_t l = la->meta.core_start; l < la->meta.core_end; ++l) {
+    for (std::uint32_t l = core_start; l < core_end; ++l) {
         if (!shelf::qwen_hybrid::layer_is_gdn(tc, l)) base += extra;
     }
     return base;
@@ -682,14 +743,13 @@ std::uint32_t LoadedModel::effective_gdn_layers(
     const auto& tc = hybrid_config();
     std::uint32_t base = static_cast<std::uint32_t>(
         shelf::qwen_hybrid::count_layer_topology(tc).gdn_layers);
-    const auto* la = looped_adapter();
-    if (la == nullptr || loop_depth <= 1u ||
-        la->meta.core_end <= la->meta.core_start ||
-        la->meta.core_end > tc.num_hidden_layers) {
+    const auto [core_start, core_end] =
+        loop_core_bounds(looped_adapter(), qwen4exp_looped_adapter());
+    if (loop_depth <= 1u || core_end <= core_start || core_end > tc.num_hidden_layers) {
         return base;
     }
     const std::uint32_t extra = loop_depth - 1u;
-    for (std::uint32_t l = la->meta.core_start; l < la->meta.core_end; ++l) {
+    for (std::uint32_t l = core_start; l < core_end; ++l) {
         if (shelf::qwen_hybrid::layer_is_gdn(tc, l)) base += extra;
     }
     return base;

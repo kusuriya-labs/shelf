@@ -3,6 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
+#include <shelf/models/common/qwen_hybrid/looped_adapter_io.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>
@@ -13,6 +14,8 @@
 #include <vector>
 
 namespace shelf::qwen35 {
+
+using LoopedLoraPair = shelf::qwen_hybrid::LoopedLoraPair;
 
 struct LoopedAdapterMetadata {
     std::uint32_t version = 2;
@@ -26,13 +29,6 @@ struct LoopedAdapterMetadata {
     std::uint32_t coda_lora_rank = 16;
     std::uint32_t coda_lora_layers = 12;
     bool per_pass_conditioning = true;
-};
-
-struct LoopedLoraPair {
-    shelf::weights::MatrixWeight lora_a;
-    shelf::weights::MatrixWeight lora_b;
-    std::vector<gpu::Tensor> pass_gates;
-    float coda_scale = 2.0f;
 };
 
 struct LoopedLayerLoraWeights {

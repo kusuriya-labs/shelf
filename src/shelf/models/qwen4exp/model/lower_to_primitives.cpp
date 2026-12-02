@@ -135,15 +135,51 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
         static_cast<std::uint32_t>(config.ffn.shared_expert_intermediate_size);
     const std::uint32_t compress =
         static_cast<std::uint32_t>(config.indexer.compress_ratio);
-    const std::uint32_t index_blocks =
-        (options.max_context_tokens + compress - 1u) / compress;
     if (hc == 0u || hidden == 0u || lowrank == 0u || global_experts == 0u ||
         top_k == 0u || compress == 0u) {
         return Status::invalid_argument("Qwen4Exp lowering geometry is empty", __FILE__,
                                         __LINE__);
     }
 
+    const std::uint32_t index_blocks = 1u + (options.max_context_tokens - 1u) / compress;
     const std::uint32_t tp_size = options.tp_size == 0u ? 1u : options.tp_size;
+    const Qwen4ExpLoopedAdapterWeights* adapter = options.looped_adapter;
+    const std::uint32_t loop_depth = options.loop_depth == 0u ? 1u : options.loop_depth;
+    const bool use_loop = loop_depth > 1u;
+    if (use_loop && (adapter == nullptr || !adapter->active() || adapter->loop_depth != loop_depth)) {
+        return Status::invalid_argument("Qwen4Exp requires adapter gates folded for the requested depth",
+                                        __FILE__, __LINE__);
+    }
+    if (use_loop) {
+        if (stage_load || tp_size > 1u || options.ep_enabled) {
+            return Status::unsupported(
+                "Qwen4Exp looped adapter requires single-GPU execution without pipeline stage",
+                __FILE__, __LINE__);
+        }
+        if (adapter->meta.core_end > weights.layers.size() ||
+            adapter->meta.coda_lora_layers > weights.layers.size() - adapter->meta.core_end ||
+            adapter->meta.hc_count != hc || adapter->meta.hidden_size != hidden) {
+            return Status::invalid_argument(
+                "Qwen4Exp looped adapter geometry mismatch", __FILE__, __LINE__);
+        }
+        if (adapter->meta.core_start >= adapter->meta.core_end ||
+            adapter->core_steps.size() != adapter->meta.core_end - adapter->meta.core_start ||
+            adapter->coda_layers.size() != adapter->meta.coda_lora_layers ||
+            adapter->entry_gates.size() < loop_depth - 1u) {
+            return Status::invalid_argument(
+                "Qwen4Exp looped adapter pass count mismatch", __FILE__, __LINE__);
+        }
+        for (std::uint32_t l = adapter->meta.core_start; l < adapter->meta.core_end; ++l) {
+            if (adapter->core_steps[l - adapter->meta.core_start].mix_gates.size() < loop_depth - 1u) {
+                return Status::invalid_argument("Qwen4Exp mixer gate count mismatch", __FILE__, __LINE__);
+            }
+            if (weights.layers[l].ple.present) {
+                return Status::unsupported(
+                    "Qwen4Exp looped adapter core cannot include PLE layers",
+                    __FILE__, __LINE__);
+            }
+        }
+    }
     const std::uint32_t expert_tp_size =
         options.expert_tp_size == 0u ? tp_size : options.expert_tp_size;
     const bool axes_overlap = options.ep_enabled && tp_size > expert_tp_size;
@@ -201,12 +237,10 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
     RT::PrimitiveGraph& pg = lowered.graph;
     pg.grouped_row_shape = RT::GroupedRowShape{local_experts, top_k};
 
-    std::vector<const MatrixWeight*> weight_pointers;
     auto add_weight = [&](const MatrixWeight& w) -> std::uint32_t {
-        weight_pointers.push_back(&w);
         lowered.weights.push_back(QH::make_weight_slot(w));
         pg.weight_table.push_back(RT::MatrixwiseShapeKey{w.rows, w.cols});
-        return static_cast<std::uint32_t>(weight_pointers.size() - 1);
+        return static_cast<std::uint32_t>(lowered.weights.size() - 1);
     };
     auto reg_param = [&](const gpu::Tensor& t) -> std::uint32_t {
         RT::StaticParameterSlot s{};
@@ -304,6 +338,137 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
     const std::uint32_t mixer_norm =
         last_stage ? reg_param(weights.mixer.hc_norm) : UINT32_MAX;
 
+    struct LoraPairReg {
+        std::uint32_t w_a = RT::kNoWeight;
+        std::uint32_t w_b = RT::kNoWeight;
+        std::vector<std::uint32_t> p_gates;
+        float coda_scale = 1.0f;
+        bool bf16_intermediates = true;
+        std::uint32_t rank = 0u;
+
+        QH::LoraLoweringBinding for_core_pass(std::uint32_t extra_e) const noexcept {
+            if (rank == 0u || w_a == RT::kNoWeight || w_b == RT::kNoWeight ||
+                extra_e >= p_gates.size()) {
+                return {};
+            }
+            return QH::LoraLoweringBinding{w_a, w_b, p_gates[extra_e], 1.0f, rank, bf16_intermediates};
+        }
+        QH::LoraLoweringBinding for_coda() const noexcept {
+            if (rank == 0u || w_a == RT::kNoWeight || w_b == RT::kNoWeight) return {};
+            return QH::LoraLoweringBinding{w_a, w_b, RT::kNoParameter, coda_scale, rank, bf16_intermediates};
+        }
+    };
+    struct LayerLoraReg {
+        bool is_gdn = false;
+        LoraPairReg attn_q;
+        LoraPairReg attn_k;
+        LoraPairReg attn_v;
+        LoraPairReg attn_o;
+        LoraPairReg gdn_qkv;
+        LoraPairReg gdn_z;
+        LoraPairReg gdn_b;
+        LoraPairReg gdn_a;
+        LoraPairReg gdn_out;
+        LoraPairReg shared_gate;
+        LoraPairReg shared_up;
+        LoraPairReg shared_down;
+        LoraPairReg moe_router;
+    };
+    struct CoreStepReg {
+        std::uint32_t mix_a = RT::kNoWeight;
+        std::uint32_t mix_b = RT::kNoWeight;
+        std::uint32_t mix_norm = RT::kNoParameter;
+        std::vector<std::uint32_t> mix_gates;
+        LayerLoraReg lora;
+    };
+
+    std::uint32_t entry_a_w = RT::kNoWeight;
+    std::uint32_t entry_b_w = RT::kNoWeight;
+    std::uint32_t entry_norms_p = RT::kNoParameter;
+    std::vector<std::uint32_t> entry_gates_p;
+    std::vector<CoreStepReg> core_regs;
+    std::vector<LayerLoraReg> coda_regs;
+
+    if (use_loop) {
+        auto add_f32_weight = [&](const LoopedF32Matrix& matrix) {
+            RT::WeightSlot slot{};
+            slot.rows = matrix.rows;
+            slot.cols = matrix.cols;
+            slot.k_padded = matrix.cols;
+            slot.bytes = static_cast<std::uint64_t>(matrix.rows) * matrix.cols * sizeof(float);
+            slot.device_ptr = matrix.values.data();
+            slot.payload_dtype = RT::ValueDType::F32;
+            lowered.weights.push_back(slot);
+            pg.weight_table.push_back(RT::MatrixwiseShapeKey{matrix.rows, matrix.cols});
+            return static_cast<std::uint32_t>(lowered.weights.size() - 1u);
+        };
+        auto reg_lora_pair = [&](const auto& p, std::uint32_t rank,
+                                 bool core_pass_gates, const auto& register_weight) -> LoraPairReg {
+            LoraPairReg r;
+            if (rank == 0u || p.lora_a.rows == 0u || p.lora_b.rows == 0u) return r;
+            r.w_a = register_weight(p.lora_a);
+            r.w_b = register_weight(p.lora_b);
+            r.coda_scale = p.coda_scale;
+            r.rank = rank;
+            if (core_pass_gates) {
+                r.p_gates.reserve(p.pass_gates.size());
+                for (const auto& g : p.pass_gates) r.p_gates.push_back(reg_param(g));
+            }
+            return r;
+        };
+        auto reg_layer_lora = [&](const Qwen4ExpLoopedLayerLoraWeights& src,
+                                  std::uint32_t rank,
+                                  std::uint32_t router_rank,
+                                  bool core_pass_gates) -> LayerLoraReg {
+            LayerLoraReg dst;
+            dst.is_gdn = src.is_gdn;
+            if (src.is_gdn) {
+                dst.gdn_qkv = reg_lora_pair(src.gdn_qkv, rank, core_pass_gates, add_weight);
+                dst.gdn_z = reg_lora_pair(src.gdn_z, rank, core_pass_gates, add_weight);
+                dst.gdn_b = reg_lora_pair(src.gdn_b, rank, core_pass_gates, add_weight);
+                dst.gdn_a = reg_lora_pair(src.gdn_a, rank, core_pass_gates, add_weight);
+                dst.gdn_out = reg_lora_pair(src.gdn_out, rank, core_pass_gates, add_weight);
+            } else {
+                dst.attn_q = reg_lora_pair(src.attn_q, rank, core_pass_gates, add_weight);
+                dst.attn_k = reg_lora_pair(src.attn_k, rank, core_pass_gates, add_weight);
+                dst.attn_v = reg_lora_pair(src.attn_v, rank, core_pass_gates, add_weight);
+                dst.attn_o = reg_lora_pair(src.attn_o, rank, core_pass_gates, add_weight);
+            }
+            dst.shared_gate = reg_lora_pair(src.shared_gate, rank, core_pass_gates, add_weight);
+            dst.shared_up = reg_lora_pair(src.shared_up, rank, core_pass_gates, add_weight);
+            dst.shared_down = reg_lora_pair(src.shared_down, rank, core_pass_gates, add_weight);
+            dst.moe_router = reg_lora_pair(src.moe_router, router_rank, core_pass_gates, add_f32_weight);
+            dst.moe_router.bf16_intermediates = false;
+            return dst;
+        };
+
+        entry_a_w = add_f32_weight(adapter->entry_a);
+        entry_b_w = add_f32_weight(adapter->entry_b);
+        entry_norms_p = reg_param(adapter->entry_norms);
+        entry_gates_p.reserve(adapter->entry_gates.size());
+        for (const auto& eg : adapter->entry_gates) {
+            entry_gates_p.push_back(reg_param(eg));
+        }
+        core_regs.resize(adapter->core_steps.size());
+        for (std::size_t i = 0; i < adapter->core_steps.size(); ++i) {
+            const auto& src = adapter->core_steps[i];
+            auto& dst = core_regs[i];
+            dst.mix_a = add_f32_weight(src.mix_a);
+            dst.mix_b = add_f32_weight(src.mix_b);
+            dst.mix_norm = reg_param(src.mix_norm);
+            dst.mix_gates.reserve(src.mix_gates.size());
+            for (const auto& mg : src.mix_gates) dst.mix_gates.push_back(reg_param(mg));
+            dst.lora = reg_layer_lora(src.lora, adapter->meta.lora_rank,
+                                      adapter->meta.router_lora_rank, true);
+        }
+        coda_regs.resize(adapter->coda_layers.size());
+        for (std::size_t j = 0; j < adapter->coda_layers.size(); ++j) {
+            coda_regs[j] = reg_layer_lora(adapter->coda_layers[j],
+                                          adapter->meta.coda_lora_rank,
+                                          adapter->meta.coda_router_lora_rank, false);
+        }
+    }
+
     QH::Emitter em{pg};
     RT::ValueId hyper;
     if (first_stage) {
@@ -356,11 +521,33 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
         }
     }
 
+    std::vector<LayerWeightIndices> layer_hyper_indices(weights.layers.size());
     for (std::size_t li = layer_lo; li < layer_hi; ++li) {
+        const auto& lw = weights.layers[li];
+        layer_hyper_indices[li].attn_q = add_weight(lw.attn_hyper_connection.input_mix_down);
+        layer_hyper_indices[li].attn_k = add_weight(lw.attn_hyper_connection.input_mix_up);
+        layer_hyper_indices[li].attn_v = add_weight(lw.attn_hyper_connection.block_inject);
+        layer_hyper_indices[li].gdn_qkv = add_weight(lw.mlp_hyper_connection.input_mix_down);
+        layer_hyper_indices[li].gdn_z = add_weight(lw.mlp_hyper_connection.input_mix_up);
+        layer_hyper_indices[li].gdn_b = add_weight(lw.mlp_hyper_connection.block_inject);
+    }
+
+    auto emit_one_layer = [&](std::size_t li,
+                              bool record_taps,
+                              const LayerLoraReg* lora_reg,
+                              std::uint32_t extra_e,
+                              bool is_coda_lora,
+                              const std::string& pass_prefix) -> Status {
         const auto& lw = weights.layers[li];
         const auto& idx = layer_weights[li];
         const auto& lp = layer_params[li];
-        const std::string prefix = "L" + std::to_string(li) + ".";
+        const auto& lhi = layer_hyper_indices[li];
+        const std::string prefix = pass_prefix + "L" + std::to_string(li) + ".";
+
+        const auto resolve_lora = [&](const LoraPairReg& p) -> QH::LoraLoweringBinding {
+            if (lora_reg == nullptr) return {};
+            return is_coda_lora ? p.for_coda() : p.for_core_pass(extra_e);
+        };
 
         Qwen4ExpLayerLowering layer;
         layer.is_gdn = lw.attention.is_gdn;
@@ -373,19 +560,11 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
         layer.attn_hyper_weights.down = &lw.attn_hyper_connection.input_mix_down;
         layer.attn_hyper_weights.up = &lw.attn_hyper_connection.input_mix_up;
         layer.attn_hyper_weights.inject = &lw.attn_hyper_connection.block_inject;
-        layer.attn_hyper_indices = {
-            add_weight(lw.attn_hyper_connection.input_mix_down),
-            add_weight(lw.attn_hyper_connection.input_mix_up),
-            add_weight(lw.attn_hyper_connection.block_inject),
-        };
+        layer.attn_hyper_indices = {lhi.attn_q, lhi.attn_k, lhi.attn_v};
         layer.mlp_hyper_weights.down = &lw.mlp_hyper_connection.input_mix_down;
         layer.mlp_hyper_weights.up = &lw.mlp_hyper_connection.input_mix_up;
         layer.mlp_hyper_weights.inject = &lw.mlp_hyper_connection.block_inject;
-        layer.mlp_hyper_indices = {
-            add_weight(lw.mlp_hyper_connection.input_mix_down),
-            add_weight(lw.mlp_hyper_connection.input_mix_up),
-            add_weight(lw.mlp_hyper_connection.block_inject),
-        };
+        layer.mlp_hyper_indices = {lhi.gdn_qkv, lhi.gdn_z, lhi.gdn_b};
         layer.hyper.norm_parameter_index = lp.attn_norm;
         layer.mlp_hyper_norm_parameter_index = lp.mlp_norm;
 
@@ -410,6 +589,13 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
                 idx.gdn_qkv, idx.gdn_z, idx.gdn_b, idx.gdn_a, idx.gdn_out,
                 lp.conv, lp.dt_bias, lp.a_log, lp.gdn_norm, next_gdn_state++,
             };
+            if (lora_reg != nullptr && lora_reg->is_gdn) {
+                layer.gdn_indices.lora_qkv = resolve_lora(lora_reg->gdn_qkv);
+                layer.gdn_indices.lora_z = resolve_lora(lora_reg->gdn_z);
+                layer.gdn_indices.lora_b = resolve_lora(lora_reg->gdn_b);
+                layer.gdn_indices.lora_a = resolve_lora(lora_reg->gdn_a);
+                layer.gdn_indices.lora_out = resolve_lora(lora_reg->gdn_out);
+            }
         } else {
             layer.qsa_geometry.attention.query_heads = local_query_heads.value();
             layer.qsa_geometry.attention.kv_heads = local_kv_heads.value();
@@ -439,6 +625,12 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
             layer.qsa_indices.indexer.w_qk_proj = idx.index_qk;
             layer.qsa_indices.indexer.p_q_norm = lp.index_q_norm;
             layer.qsa_indices.indexer.p_k_norm = lp.index_k_norm;
+            if (lora_reg != nullptr && !lora_reg->is_gdn) {
+                layer.qsa_indices.attention.lora_q = resolve_lora(lora_reg->attn_q);
+                layer.qsa_indices.attention.lora_k = resolve_lora(lora_reg->attn_k);
+                layer.qsa_indices.attention.lora_v = resolve_lora(lora_reg->attn_v);
+                layer.qsa_indices.attention.lora_o = resolve_lora(lora_reg->attn_o);
+            }
         }
 
         layer.moe_geometry = {
@@ -472,6 +664,12 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
             lp.expert_slot_map,
             lp.route_freq,
         };
+        if (lora_reg != nullptr) {
+            layer.moe_indices.lora_router = resolve_lora(lora_reg->moe_router);
+            layer.moe_indices.lora_shared_gate_proj = resolve_lora(lora_reg->shared_gate);
+            layer.moe_indices.lora_shared_up_proj = resolve_lora(lora_reg->shared_up);
+            layer.moe_indices.lora_shared_down_proj = resolve_lora(lora_reg->shared_down);
+        }
 
         if (lw.ple.present) {
             layer.has_ple = true;
@@ -495,20 +693,108 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
         auto out = emit_qwen4exp_layer(em, layer, hyper, prefix.c_str());
         if (!out.ok()) return out.status();
         hyper = out.value();
-        lowered.layer_output_values.emplace_back(
-            static_cast<std::uint32_t>(li), hyper);
-        for (std::size_t t = 0; t < options.hidden_taps.size(); ++t) {
-            if (options.hidden_taps[t] != li) continue;
-            RT::MeanStreamsNode mean;
-            mean.shape = RT::RowwiseShapeKey{hidden};
-            mean.hc = hc;
-            mean.hidden = hidden;
-            RT::ValueId tap = em.value(hidden);
-            em.emit(RT::PrimitiveNode{mean}, {hyper}, {tap});
-            em.pg.nodes.back().debug_name = prefix + "hidden_tap";
-            hidden_tap_values[t] = tap;
-            hidden_tap_found[t] = 1;
-            break;
+        if (record_taps) {
+            lowered.layer_output_values.emplace_back(
+                static_cast<std::uint32_t>(li), hyper);
+            for (std::size_t t = 0; t < options.hidden_taps.size(); ++t) {
+                if (options.hidden_taps[t] != li) continue;
+                RT::MeanStreamsNode mean;
+                mean.shape = RT::RowwiseShapeKey{hidden};
+                mean.hc = hc;
+                mean.hidden = hidden;
+                RT::ValueId tap = em.value(hidden);
+                em.emit(RT::PrimitiveNode{mean}, {hyper}, {tap});
+                em.pg.nodes.back().debug_name = prefix + "hidden_tap";
+                hidden_tap_values[t] = tap;
+                hidden_tap_found[t] = 1;
+                break;
+            }
+        }
+        return Status::make_ok();
+    };
+
+    if (!use_loop) {
+        for (std::size_t li = layer_lo; li < layer_hi; ++li) {
+            Status st = emit_one_layer(li, true, nullptr, 0u, false, "");
+            if (!st.ok()) return st;
+        }
+    } else {
+        const std::uint32_t core_start = adapter->meta.core_start;
+        const std::uint32_t core_end = adapter->meta.core_end;
+        for (std::uint32_t li = 0u; li < core_start; ++li) {
+            Status st = emit_one_layer(li, true, nullptr, 0u, false, "");
+            if (!st.ok()) return st;
+        }
+        const RT::ValueId anchor = hyper;
+        RT::ValueId s_0{};
+        RT::ValueId m_prev = anchor;
+        const RT::RowwiseShapeKey stream_key{stream_width};
+        for (std::uint32_t pass = 0u; pass < loop_depth; ++pass) {
+            const std::uint32_t extra_e = pass > 0u ? (pass - 1u) : 0u;
+            const std::string pfx = "P" + std::to_string(pass) + ".";
+            if (pass > 0u) {
+                m_prev = hyper;
+                RT::LoopedWorkspaceEntryNode ws;
+                ws.shape = stream_key;
+                ws.entry_a_weight_index = entry_a_w;
+                ws.entry_b_weight_index = entry_b_w;
+                ws.norm_pair_parameter_index = entry_norms_p;
+                ws.gate_pair_parameter_index = entry_gates_p[extra_e];
+                ws.rank = adapter->meta.entry_rank;
+                ws.hc_count = hc;
+                ws.s_hat_mode = 1u;
+                ws.eps = 1.0e-6f;
+                const RT::ValueId ws_out = em.value(stream_width);
+                em.emit(RT::PrimitiveNode{ws}, {m_prev, anchor}, {ws_out});
+                pg.nodes.back().debug_name = pfx + "workspace_entry";
+                hyper = ws_out;
+            }
+            const bool final_core_pass = (pass + 1u == loop_depth);
+            for (std::uint32_t i = 0u; i < core_end - core_start; ++i) {
+                const std::uint32_t li = core_start + i;
+                const LayerLoraReg* lora_ptr = nullptr;
+                if (pass > 0u) {
+                    const auto& cs = core_regs[i];
+                    RT::LoopedCrossPassMixerNode mx;
+                    mx.shape = stream_key;
+                    mx.mix_a_weight_index = cs.mix_a;
+                    mx.mix_b_weight_index = cs.mix_b;
+                    mx.norm_parameter_index = cs.mix_norm;
+                    mx.gate_pair_parameter_index = cs.mix_gates[extra_e];
+                    mx.rank = adapter->meta.mixer_rank;
+                    mx.hc_count = hc;
+                    mx.eps = 1.0e-6f;
+                    const RT::ValueId mx_out = em.value(stream_width);
+                    em.emit(RT::PrimitiveNode{mx}, {hyper, m_prev}, {mx_out});
+                    pg.nodes.back().debug_name = pfx + "L" + std::to_string(li) + ".mixer";
+                    hyper = mx_out;
+                    lora_ptr = &cs.lora;
+                }
+                Status st = emit_one_layer(li, final_core_pass, lora_ptr, extra_e, false, pfx);
+                if (!st.ok()) return st;
+            }
+            if (pass == 0u) s_0 = hyper;
+        }
+        if (options.loop_cd_alpha != 0.0f && options.loop_gate != RT::LoopGateMode::Off) {
+            const RT::ValueId cd_ref = (adapter->meta.loop_cd_ref == "first") ? s_0 : m_prev;
+            RT::LoopedCdHiddenNode cd;
+            cd.shape = stream_key;
+            cd.epsilon_inside_rms = true;
+            cd.alpha = options.loop_cd_alpha;
+            cd.gate_mode = static_cast<uint32_t>(options.loop_gate);
+            cd.think_start_id = adapter->think_start_token_id;
+            cd.think_end_id = adapter->think_end_token_id;
+            const RT::ValueId cd_out = em.value(stream_width);
+            em.emit(RT::PrimitiveNode{cd}, {hyper, cd_ref}, {cd_out});
+            pg.nodes.back().debug_name = "loop_cd_hidden";
+            hyper = cd_out;
+        }
+        for (std::size_t li = core_end; li < weights.layers.size(); ++li) {
+            const std::size_t coda_idx = li - core_end;
+            const LayerLoraReg* lora_ptr =
+                coda_idx < coda_regs.size() ? &coda_regs[coda_idx] : nullptr;
+            Status st = emit_one_layer(li, true, lora_ptr, 0u, true, "");
+            if (!st.ok()) return st;
         }
     }
 
