@@ -31,7 +31,7 @@ __global__ void __launch_bounds__(kCombineThreads) moe_combine_kernel(
     uint32_t shared_row_stride,
     uint32_t shared_gate_row_stride,
     bool include_experts,
-    bool gate_sigmoid) {
+    bool gate_sigmoid, const float* cold, const int32_t* ids, const int32_t* slots) {
     const uint32_t t = blockIdx.x;
     if (t >= rows)
         return;
@@ -42,7 +42,7 @@ __global__ void __launch_bounds__(kCombineThreads) moe_combine_kernel(
     __shared__ float s_weight[kCombineMaxTopK];
     if (tid < top_k) {
         const uint32_t at = static_cast<size_t>(t) * top_k + tid;
-        s_row[tid] = slot_row_of[at];
+        s_row[tid] = cold && slots[ids[at]] < 0 ? -1 : slot_row_of[at];
         s_weight[tid] = sel_weight[at];
     }
     __syncthreads();
@@ -84,6 +84,7 @@ __global__ void __launch_bounds__(kCombineThreads) moe_combine_kernel(
             acc = __fmaf_rn(s_weight[j], value, acc);
         }
     }
+    if (cold) acc += cold[out_base + f];
     if (shared_output != nullptr) {
         const float shared_value = bf16_f32(shared_output[shared_base + f]);
         acc = __fmaf_rn(gate, shared_value, acc);
@@ -108,7 +109,7 @@ hipError_t launch_moe_combine(
     uint32_t shared_gate_row_stride,
     bool include_experts,
     hipStream_t stream,
-    bool gate_sigmoid) {
+    bool gate_sigmoid, const float* cold, const int32_t* ids, const int32_t* slots) {
     if (output == nullptr || sel_weight == nullptr || slot_row_of == nullptr)
         return hipErrorInvalidValue;
     if (include_experts && expert_output == nullptr) return hipErrorInvalidValue;
@@ -128,7 +129,7 @@ hipError_t launch_moe_combine(
     moe_combine_kernel<<<grid, kCombineThreads, 0, stream>>>(
         output, expert_output, sel_weight, slot_row_of, shared_output, shared_gate_weight, rows, top_k,
         features, expert_row_stride, shared_row_stride, shared_gate_row_stride,
-        include_experts, gate_sigmoid);
+        include_experts, gate_sigmoid, cold, ids, slots);
     return hipGetLastError();
 }
 

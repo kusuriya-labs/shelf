@@ -25,7 +25,7 @@ public:
     PinnedHostArena(PinnedHostArena&&) noexcept = default;
     PinnedHostArena& operator=(PinnedHostArena&&) noexcept = default;
 
-    Status allocate(std::size_t bytes, void** out);
+    Status allocate(std::size_t bytes, void** out, bool small_pages = false);
 
     // Frees every buffer now, for every holder of this arena.
     void release() noexcept;

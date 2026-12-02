@@ -1,3 +1,4 @@
+#include <cpuid.h>
 #include <shelf/models/qwen4exp/weights/qwen4exp_weights.h>
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
@@ -1146,6 +1147,12 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
         return Status::insufficient_memory(
             "Qwen4Exp expert marker plane allocation failed", __FILE__, __LINE__);
     }
+    const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
+    const bool hybrid = host_experts && cpu_mode && std::strcmp(cpu_mode, "1") == 0;
+    if (hybrid && ((ka != 3 && ka != 4) || half))
+        return Status::unsupported("CPU MoE requires 3 or 4 bit mul24", __FILE__, __LINE__);
+    w.cpu_moe_nmajor = host_plane.cpu_moe_nmajor = hybrid;
+    std::vector<std::uint16_t> reordered(hybrid ? trellis_bytes / 2 : 0);
     host_plane.host_exl3_marker = w.exl3_marker.data<void>();
 
     std::uint8_t* host_trellis = nullptr;
@@ -1158,11 +1165,11 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
         void* suh_ptr = nullptr;
         void* svh_ptr = nullptr;
         Status st = host_arena.allocate(
-            static_cast<std::size_t>(trellis_bytes * host_experts), &trellis);
+            static_cast<std::size_t>(trellis_bytes * host_experts), &trellis, hybrid);
         if (!st.ok()) return st;
-        st = host_arena.allocate(static_cast<std::size_t>(suh_bytes * host_experts), &suh_ptr);
+        st = host_arena.allocate(static_cast<std::size_t>(suh_bytes * host_experts), &suh_ptr, hybrid);
         if (!st.ok()) return st;
-        st = host_arena.allocate(static_cast<std::size_t>(svh_bytes * host_experts), &svh_ptr);
+        st = host_arena.allocate(static_cast<std::size_t>(svh_bytes * host_experts), &svh_ptr, hybrid);
         if (!st.ok()) return st;
         host_trellis = static_cast<std::uint8_t*>(trellis);
         host_suh = static_cast<std::uint8_t*>(suh_ptr);
@@ -1205,8 +1212,16 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
                 ("Qwen4Exp expert payload size differs from the geometry: " + name).c_str(),
                 __FILE__, __LINE__);
         }
+        auto tiles = [&](void* dst) {
+            shelf::quantization::exl3::exl3_tiles_to_nmajor(
+                reinterpret_cast<const std::uint16_t*>(value.codes.data), k / 16,
+                n / 16, ka, static_cast<std::uint16_t*>(dst), 1);
+        };
         if (local < vram_experts) {
-            Status st = copy_async(w.codes.data<std::uint8_t>() + local * trellis_bytes,
+            if (hybrid) tiles(reordered.data());
+            Status st = hybrid ? copy_from_staging(w.codes.data<std::uint8_t>() + local * trellis_bytes,
+                                   reordered.data(), trellis_bytes, stream, "N-major expert upload")
+                               : copy_async(w.codes.data<std::uint8_t>() + local * trellis_bytes,
                                    value.codes.data, static_cast<std::size_t>(trellis_bytes),
                                    stream, "Qwen4Exp expert trellis upload");
             if (!st.ok()) return st;
@@ -1228,7 +1243,8 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
                 if (!st.ok()) return st;
             }
             const std::uint32_t slot = local - vram_experts;
-            std::memcpy(host_trellis + static_cast<std::size_t>(slot) * trellis_bytes,
+            if (hybrid) tiles(host_trellis + slot * trellis_bytes);
+            else std::memcpy(host_trellis + static_cast<std::size_t>(slot) * trellis_bytes,
                         value.codes.data, static_cast<std::size_t>(trellis_bytes));
             std::memcpy(host_suh + static_cast<std::size_t>(slot) * suh_bytes, value.suh.data,
                         static_cast<std::size_t>(suh_bytes));
@@ -1252,13 +1268,9 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
     return w;
 }
 
-Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
-                const Qwen4ExpTextConfig& config, std::uint32_t tp_size,
-                std::uint32_t tp_rank, std::uint32_t host_experts,
-                shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
-                hipStream_t stream, const WeightLoadOptions& options,
-                Qwen4ExpMoeWeights& out, std::uint32_t ep_size = 0u,
-                std::uint32_t ep_rank = 0u) {
+Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
+                       GpuArena& arena, hipStream_t stream, const WeightLoadOptions& options,
+                       Qwen4ExpMoeWeights& out) {
     Status st = load_matrix(reader, prefix + "mlp.gate.weight", arena, stream, options,
                             out.router);
     if (!st.ok()) return st;
@@ -1274,7 +1286,16 @@ Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& pref
     st = load_matrix(reader, prefix + "mlp.shared_expert.down_proj.weight", arena, stream,
                      options, out.shared_down_proj);
     if (!st.ok()) return st;
+    return Status::make_ok();
+}
 
+Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
+                const Qwen4ExpTextConfig& config, std::uint32_t tp_size,
+                std::uint32_t tp_rank, std::uint32_t host_experts,
+                shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
+                hipStream_t stream,
+                Qwen4ExpMoeWeights& out, std::uint32_t ep_size,
+                std::uint32_t ep_rank) {
     const std::uint32_t global_experts = static_cast<std::uint32_t>(config.ffn.num_experts);
     if (ep_size == 0u) ep_size = 1u;
     if (ep_rank >= ep_size) {
@@ -1319,6 +1340,19 @@ Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& pref
     if (!down.ok()) return down.status();
     out.down_experts = down.release();
     return Status::make_ok();
+}
+
+Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
+                const Qwen4ExpTextConfig& config, std::uint32_t tp_size,
+                std::uint32_t tp_rank, std::uint32_t host_experts,
+                shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
+                hipStream_t stream, const WeightLoadOptions& options,
+                Qwen4ExpMoeWeights& out, std::uint32_t ep_size = 0u,
+                std::uint32_t ep_rank = 0u) {
+    Status st = load_shared_moe(reader, prefix, arena, stream, options, out);
+    if (!st.ok()) return st;
+    return load_routed_moe(reader, prefix, config, tp_size, tp_rank, host_experts,
+                           host_arena, arena, stream, out, ep_size, ep_rank);
 }
 
 Status load_ple(const qqb::QuantizedModelReader& reader, const std::string& prefix,
@@ -1521,6 +1555,11 @@ std::vector<std::string> qwen4exp_rank_logical_names(
     return names;
 }
 
+static bool cpu_has_f16c() {
+    unsigned a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
+}
+
 Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
                                                GpuArena& arena,
                                                hipStream_t stream,
@@ -1538,6 +1577,14 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     const std::uint32_t ep_size =
         options.ep_size == 0u ? 1u : options.ep_size;
     const std::uint32_t ep_rank = options.ep_rank;
+    const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
+    const bool hybrid = cpu_mode && std::strcmp(cpu_mode, "1") == 0;
+    if (hybrid && (options.tp_size != 1 || ep_size != 1 || options.stage.enabled))
+        return Status::unsupported("CPU MoE requires single-device execution", __FILE__, __LINE__);
+    if (hybrid && (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")
+                   || !cpu_has_f16c()))
+        return Status::unsupported("CPU MoE requires AVX2, FMA and F16C", __FILE__, __LINE__);
+    unsigned host_experts = options.moe_host_experts;
     if (options.stage.enabled && options.tp_size > 1u) {
         return Status::unsupported(
             "a pipeline stage of a Qwen4Exp expert-axis rank is not wired", __FILE__, __LINE__);
@@ -1622,7 +1669,8 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
             st = load_attention(reader, prefix, qhy::layer_is_gdn(config, layer), arena,
                                 stream, weight_options, weights.attention);
             if (!st.ok()) return st;
-            st = load_moe(reader, prefix, config, options.tp_size, options.tp_rank,
+            st = hybrid ? load_shared_moe(reader, prefix, arena, stream, weight_options, weights.mlp)
+                        : load_moe(reader, prefix, config, options.tp_size, options.tp_rank,
                           options.moe_host_experts, out.expert_host, arena, stream,
                           weight_options, weights.mlp, ep_size, ep_rank);
             if (!st.ok()) return st;
@@ -1654,6 +1702,46 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         }
     }
 
+    if (hybrid && !options.mtp_only) {
+        std::uint64_t slot_bytes = 0;
+        for (std::size_t l = 0; l < config.num_hidden_layers; ++l) {
+            for (auto proj : {"gate_proj", "up_proj", "down_proj"}) {
+                auto sample = reader.resolve(layer_prefix(l) + "mlp.experts.0." + proj + ".weight");
+                if (!sample.ok()) return sample.status();
+                const auto& v = sample.value();
+                if (v.encoding != qqm::QuantizedEncoding::Exl3 || v.exl3_half ||
+                    (v.exl3_ka != 3 && v.exl3_ka != 4))
+                    return Status::unsupported("CPU MoE requires 3 or 4 bit EXL3 routed experts", __FILE__, __LINE__);
+                slot_bytes += v.codes.size + v.suh.size + v.svh.size + 4;
+            }
+        }
+        const unsigned total = config.ffn.num_experts;
+        if (host_experts == 0) {
+            const char* reserve_env = std::getenv("SHELF_MOE_CPU_RESERVE_MIB");
+            char* end = nullptr;
+            const auto mib = reserve_env ? std::strtoul(reserve_env, &end, 10) : 4096ul;
+            if (reserve_env && (!*reserve_env || *end))
+                return Status::invalid_argument("SHELF_MOE_CPU_RESERVE_MIB requires an integer", __FILE__, __LINE__);
+            const auto free = arena.capacity() - arena.used();
+            if (mib > (free >> 20) || !slot_bytes)
+                return Status::insufficient_memory("CPU MoE runtime reserve exceeds VRAM", __FILE__, __LINE__);
+            const auto hot = std::min<std::uint64_t>(total, (free - (mib << 20)) / slot_bytes);
+            if (hot < 2) return Status::insufficient_memory("CPU MoE hot expert budget", __FILE__, __LINE__);
+            host_experts = total - hot;
+            if (host_experts == 1) host_experts = 2;
+        }
+        if (host_experts && (host_experts < 2 || host_experts > total - 2))
+            return Status::invalid_argument("CPU MoE requires two slots per active tier", __FILE__, __LINE__);
+        std::fprintf(stderr, "CPU_MOE hot=%u cold=%u slot_bytes=%llu\n",
+                     total - host_experts, host_experts, static_cast<unsigned long long>(slot_bytes));
+        for (std::size_t l = 0; l < config.num_hidden_layers; ++l) {
+            st = load_routed_moe(reader, layer_prefix(l), config, 1, 0, host_experts,
+                                 out.expert_host, arena, stream, out.layers[l].mlp, 1, 0);
+            if (!st.ok()) return st;
+            const auto e = hipStreamSynchronize(stream);
+            if (e != hipSuccess) return Status::hip_error("CPU MoE expert load", hipGetErrorString(e), __FILE__, __LINE__);
+        }
+    }
     if (options.mtp_only) {
         return out;
     }
@@ -1666,7 +1754,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
             "Qwen4Exp moe_host_experts must leave at least one VRAM expert", __FILE__,
             __LINE__);
     }
-    out.host_experts = options.moe_host_experts;
+    out.host_experts = host_experts;
     out.vram_experts = local_experts - out.host_experts;
     if (out.host_experts != 0u) {
         std::vector<std::int32_t> map(

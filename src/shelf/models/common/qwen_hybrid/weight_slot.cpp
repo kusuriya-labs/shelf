@@ -59,6 +59,7 @@ RT::WeightSlot make_weight_slot(const W::MatrixWeight& w) {
         s.scale_row_stride_bytes = w.scale_row_stride_bytes;
         s.weight_scale_group = w.weight_scale_group;
         s.preshuffled = w.preshuffled;
+        s.cpu_moe_nmajor = w.cpu_moe_nmajor;
     }
     return s;
 }

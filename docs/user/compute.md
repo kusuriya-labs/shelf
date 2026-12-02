@@ -23,6 +23,18 @@ build/shelf-compute inkling2 /path/to/checkpoint input_ids.txt 4 ARENA_MIB
 
 `ARENA_MIB` には重みと推論状態を収める GPU メモリ容量を MiB 単位の整数で指定する。greedy で最大 `NEW_TOKENS` 個を生成し、`config.json` の EOS を生成した時点で打ち切る。出力の `GENERATED_IDS` には EOS も含む。入力 ID は配布の tokenizer と chat template で作成する。1 シーケンス・BF16 KV の経路で、`--serve-stdio`、prefix cache、複数 GPU、Vision、および DSpark には対応しない。測定方法は [shelf-bench](bench.md#inkling-2-mini) を参照。
 
+## Qwen3.8-Flash-Next の CPU 併用
+
+単一の R9700 で 3bit または 4bit の EXL3-INT8（mul24）を使う場合は、`--moe-cpu` でホスト側のエキスパートを AVX2・FMA・F16C 対応の CPU に割り当てられる。既定で 32 スレッドを使用する。モデルディレクトリには対応する PLE 表も必要になる。
+
+```bash
+ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55 build/shelf-compute \
+    --model-dir /path/to/Flash-Next-4bpw-with-Ngram4 \
+    --moe-cpu --input-ids-file prompt.ids --max-new-tokens 32
+```
+
+ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。長いコンテキストや同時要求数に応じて `SHELF_MOE_CPU_RESERVE_MIB` を増やせる。512 エキスパートの手動配置ではホスト側を 2〜510 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。スレッド数と計測設定は [環境変数](env_vars.md) を参照。
+
 ## EXL3-INT8 prefill
 
 gfx1201 の EXL3-INT8（mul24）は、256 行以上の 4 bit prefill を既定（`SHELF_EXL3_PREFILL_MODE=rb32`）で次の融合経路で計算する。
@@ -68,6 +80,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--min-p F` | min-p threshold in [0, 1] (default 0 = disabled) |
 | `--top-k N` | keep the N highest logits (default 0 = disabled) |
 | `--seed N` | sampling seed (default 0) |
+| `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
 | `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
 | `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |

@@ -42,6 +42,7 @@ struct WeightSlot {
     uint32_t scale_row_stride_bytes = 0;
     uint32_t weight_scale_group = 0;
     bool preshuffled = false;
+    bool cpu_moe_nmajor = false;
     // Rank-3 expert planes. experts == 1 is the 2D path; when experts > 1, rows / cols /
     // k_padded and the row strides describe ONE expert and the batch strides separate the
     // experts inside one arena allocation. row_ref is then a [experts][rows] byte plane

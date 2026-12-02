@@ -86,6 +86,7 @@ void print_usage(FILE* out) {
         "  --kv-cache-dtype bf16|fp8|octave:FORMAT (default bf16)\n"
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --arena-gib N                (default auto = free VRAM minus 0.8 GiB)\n"
+        "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
         "  --moe-host-experts N       routed experts per layer kept in host memory (default 0)\n"
         "  --moe-cache-swap-budget N  expert cache swap budget (default 96)\n"
         "  --moe-cache-min-gain N     minimum frequency gain to swap (default 150)\n"
@@ -287,6 +288,8 @@ bool parse_args(int argc, char** argv, BenchOptions& opts) {
             opts.output = need_value();
         } else if (key == "--perf-stats-output") {
             opts.perf_stats_output = need_value();
+        } else if (key == "--moe-cpu") {
+            if (!apply_env_u32("1", "SHELF_MOE_CPU")) return false;
         } else if (key == "--moe-host-experts") {
             if (!apply_env_u32(need_value(), "SHELF_MOE_HOST_EXPERTS")) return false;
         } else if (key == "--moe-cache-swap-budget") {

@@ -1,3 +1,4 @@
+#include <shelf/inference/execution/cpu_moe.h>
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/exl3/grouped.h>
 #include <shelf/inference/execution/moe_dispatch.h>
@@ -600,6 +601,7 @@ Result<OptimizedLaunchResult> try_launch_moe_plan_scan(const Program& program,
             ctx.host_parameters[b.parameter_index0].device_ptr);
         if (expert_slot == nullptr) return bad("moe plan scan: slot map is unbound");
     }
+    ctx.cpu_expert_slots = expert_slot;
     const hipError_t herr = ::shelf::kernel::launch_moe_slot_scan_split(
         a.tile_counts, a.expert_row_begin, a.tile_base, a.expert_group_begin, a.group_expert,
         a.group_rows, a.group_count, a.row_token, expert_slot, a.hit_slot, a.hit_rows,
@@ -659,6 +661,7 @@ Result<OptimizedLaunchResult> try_launch_moe_plan_scan_scatter(
     }
     const auto& s = scan_plan.value().arrays;
     const auto& o = scatter_plan.value().arrays;
+    ctx.cpu_expert_slots = expert_slot;
     const hipError_t herr = ::shelf::kernel::launch_moe_slot_scan_scatter_split(
         s.tile_counts, s.expert_row_begin, s.tile_base, s.expert_group_begin, s.group_expert,
         s.group_rows, s.group_count, s.row_token, expert_slot, s.hit_slot, s.hit_rows,
@@ -1052,6 +1055,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
                             const uint32_t* group_row_base,
                             const uint32_t* expert_group_begin) -> hipError_t {
         ::shelf::kernel::Exl3GroupedArgs a = args;
+        a.nmajor = plane.cpu_moe_nmajor;
         a.trellis = plane.codes;
         a.suh = plane.exl3_suh;
         a.svh = plane.exl3_svh;
@@ -1080,6 +1084,48 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         return ::shelf::kernel::launch_gemm_exl3_int8_grouped(a, stream);
     };
 
+    bool cpu = !ctx.cpu_stream_layer && e.cpu_moe_nmajor && ctx.cpu_moe && plan.value().tokens <= CpuMoe::max_rows &&
+                     !ctx.value_trace && !ctx.layer_override_count;
+    if (cpu) {
+        if (!ctx.cpu_expert_slots || b.host_weight_index >= ctx.weight_count || ctx.cpu_projection >= 3u)
+            return bad("CPU MoE projection plan");
+        const auto& host = ctx.weights[b.host_weight_index];
+        if (!host.cpu_moe_nmajor || !host.codes || !host.exl3_suh || !host.exl3_svh ||
+            (host.exl3_ka != 3u && host.exl3_ka != 4u) || token_rows != (ctx.cpu_projection < 2u))
+            return bad("CPU MoE host projection");
+        if (ctx.cpu_projection == 0u) {
+            const auto index = static_cast<size_t>(&b - program.dispatches.data());
+            if (index + 3 >= program.dispatches.size()) return bad("CPU MoE missing FFN projections");
+            const auto& up = program.dispatches[index+1];
+            const auto& act = program.dispatches[index+2];
+            const auto& down = program.dispatches[index+3];
+            // act.flags carries bf16_intermediate, which the CPU SwiGLU does not implement.
+            if (up.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED || act.kernel_id != KernelId::SWIGLU ||
+                act.flags != 0u ||
+                down.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED || up.input_slots[0] != b.input_slots[0] ||
+                act.input_slots[0] != b.output_slots[0] || act.input_slots[1] != up.output_slots[0] ||
+                down.input_slots[0] != act.output_slots[0] || up.host_weight_index >= ctx.weight_count ||
+                down.host_weight_index >= ctx.weight_count)
+                return bad("CPU MoE FFN wiring");
+            const auto& up_host = ctx.weights[up.host_weight_index];
+            const auto& down_host = ctx.weights[down.host_weight_index];
+            if (!up_host.cpu_moe_nmajor || !down_host.cpu_moe_nmajor ||
+                up_host.experts != host.experts || down_host.experts != host.experts)
+                return bad("CPU MoE FFN residency");
+            auto st = ctx.cpu_moe->begin(plan.value().tokens, plan.value().top_k, plan.value().experts,
+                e.cols, in.ptr, in.row_stride, plan.value().arrays.sel_expert,
+                plan.value().arrays.sel_weight, ctx.cpu_expert_slots, stream);
+            if (!st.ok()) return st;
+            if (plan.value().tokens > 8u) {
+                auto use_cpu = ctx.cpu_moe->prefer_cpu(host.experts, host.exl3_ka);
+                if (!use_cpu.ok()) return use_cpu.status();
+                cpu = use_cpu.value();
+                ctx.cpu_stream_layer = !cpu;
+            }
+            if (cpu) ctx.cpu_moe->submit(host, up_host, down_host);
+        }
+        if (cpu) ++ctx.cpu_projection;
+    }
     const uint32_t* hit_expert_group_begin =
         b.host_weight_index == ::shelf::runtime::kNoWeight
             ? plan.value().arrays.expert_group_begin
@@ -1093,7 +1139,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         return Status::hip_error("moe grouped exl3 launch", hipGetErrorString(herr),
                                  __FILE__, __LINE__);
 
-    if (b.host_weight_index != ::shelf::runtime::kNoWeight) {
+    if (!cpu && b.host_weight_index != ::shelf::runtime::kNoWeight) {
         if (b.host_weight_index >= ctx.weight_count)
             return bad("moe grouped exl3: host weight_index invalid");
         const WeightSlot host = ctx.weights[b.host_weight_index];
@@ -1195,6 +1241,15 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
             return bad("moe combine: group rows exceed the expert output plane");
     }
 
+    ctx.cpu_stream_layer = false;
+    const float* cold = nullptr;
+    if (ctx.cpu_projection) {
+        if (ctx.cpu_projection != 3 || !include_experts) return bad("CPU MoE combine plan");
+        auto st = ctx.cpu_moe->finish(stream);
+        if (!st.ok()) return st;
+        cold = ctx.cpu_moe->output();
+        ctx.cpu_projection = 0;
+    }
     const hipError_t herr = ::shelf::kernel::launch_moe_combine(
         static_cast<::shelf::bf16_t*>(out.ptr),
         include_experts ? static_cast<const ::shelf::bf16_t*>(expert.ptr) : nullptr,
@@ -1205,7 +1260,7 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
         include_experts ? expert.row_stride : out.feature_count,
         include_shared ? shared.row_stride : out.feature_count,
         include_shared ? gate.row_stride : 0u, include_experts, stream,
-        gate_logits != nullptr);
+        gate_logits != nullptr, cold, plan.value().arrays.sel_expert, ctx.cpu_expert_slots);
     if (herr != hipSuccess)
         return Status::hip_error("moe combine launch", hipGetErrorString(herr), __FILE__,
                                  __LINE__);

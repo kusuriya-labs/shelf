@@ -31,6 +31,7 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
 
     Exl3GemmArgs dense;
     dense.trellis = args.trellis;
+    dense.nmajor = args.nmajor;
     dense.suh = args.suh;
     dense.svh = args.svh;
     dense.input = args.input;

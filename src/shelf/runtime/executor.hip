@@ -1,3 +1,4 @@
+#include <shelf/inference/execution/cpu_moe.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/fused/looped_qwen.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
@@ -210,6 +211,7 @@ Status build_host_execution_context(
     ctx.spec.tree_row_parent = options.tree_row_parent;
     ctx.rope_positions = options.rope_positions;
     ctx.model_state = executor.host_model_state;
+    ctx.cpu_moe = executor.cpu_moe.get();
     ctx.weights = executor.host_weight_slots.data();
     ctx.device_weights = executor.host_weight_table;
     ctx.weight_count = program.weight_slot_count;
@@ -1128,7 +1130,7 @@ Result<PendingBatch> submit_co_batch(
         return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
     }();
     const bool graph_eligible =
-        !executor.graph_failed &&
+        !executor.graph_failed && !ctx.cpu_moe &&
         (qsa_graph_enabled || !program_needs_qsa_workspace(*program)) &&
         (plamo ? (plamo_graph_enabled && R == 1u && N == 1u &&
                   max_visible_tokens <= ::shelf::kernel::kPlamo3MaxVisible &&
@@ -1506,6 +1508,7 @@ Executor::Executor() = default;
 
 Executor::Executor(Executor&& other) noexcept
     : model(other.model),
+      cpu_moe(std::move(other.cpu_moe)),
       sequence_pool(other.sequence_pool),
       gdn_state_pool(other.gdn_state_pool),
       kv_pool(other.kv_pool),
@@ -1658,6 +1661,7 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         auto st = executor_shutdown(*this);
         (void)st;
         model = other.model;
+        cpu_moe = std::move(other.cpu_moe);
         sequence_pool = other.sequence_pool;
         gdn_state_pool = other.gdn_state_pool;
         kv_pool = other.kv_pool;
@@ -1836,7 +1840,8 @@ bool Executor::is_shutdown() const noexcept {
 }
 
 Status executor_shutdown(Executor& ex) noexcept {
-    Status first_error = Status::make_ok();
+    Status first_error = ex.cpu_moe ? ex.cpu_moe->shutdown() : Status::make_ok();
+    ex.cpu_moe.reset();
     if (ex.host_sampled_staging != nullptr) {
         hipError_t err = hipHostFree(ex.host_sampled_staging);
         if (first_error.ok() && err != hipSuccess) {
@@ -2860,6 +2865,18 @@ Result<Executor> create_executor_from_plan(
         }
     }
 
+    if (std::any_of(
+            plan.host_weight_slots.begin(), plan.host_weight_slots.end(),
+            [](const auto& w) { return w.cpu_moe_nmajor; })) {
+        const char* setting = std::getenv("SHELF_MOE_CPU_THREADS");
+        char* end = nullptr;
+        const auto threads = setting ? std::strtoul(setting, &end, 10) : 32ul;
+        if ((end && *end) || !threads || threads > 128u)
+            return Status::invalid_argument("SHELF_MOE_CPU_THREADS must be 1..128", __FILE__, __LINE__);
+        ex.cpu_moe = std::make_unique<::shelf::execution::CpuMoe>(threads);
+        st = ex.cpu_moe->initialize(H);
+        if (!st.ok()) return st;
+    }
     {
         hipStream_t upload_stream = nullptr;
         hipError_t herr2 = hipStreamCreate(&upload_stream);

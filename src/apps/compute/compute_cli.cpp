@@ -120,6 +120,7 @@ void compute_usage(const char* prog) {
     printf("  --min-p F              min-p threshold in [0, 1] (default 0 = disabled)\n");
     printf("  --top-k N              keep the N highest logits (default 0 = disabled)\n");
     printf("  --seed N               sampling seed (default 0)\n");
+    printf("  --moe-cpu               use AVX2 cold experts (single GPU, EXL3)\n");
     printf("  --moe-host-experts N    routed experts per layer kept in host memory (default 0)\n");
     printf("  --moe-cache-swap-budget N   expert cache swap budget (default 96)\n");
     printf("  --moe-cache-min-gain N  minimum frequency gain to swap (default 150)\n");
@@ -518,6 +519,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
         } else if (std::strcmp(argv[i], "--serve-stdio") == 0) {
             serve_stdio = true;
+        } else if (std::strcmp(argv[i], "--moe-cpu") == 0) {
+            apply_env_u32("SHELF_MOE_CPU", 1);
         } else if (std::strcmp(argv[i], "--moe-host-experts") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value)) {

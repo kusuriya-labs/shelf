@@ -5,23 +5,36 @@
 #include <hip/hip_runtime.h>
 
 #include <vector>
+#include <sys/mman.h>
+#include <cstring>
+#include <cerrno>
 
 namespace shelf::weights {
 
 struct PinnedHostArena::State {
-    std::vector<void*> blocks;
+    struct Block {
+        void* ptr;
+        std::size_t mapped;
+        void release() {
+            if (mapped) {
+                shelf::gpu::discard_cleanup_result(hipHostUnregister(ptr));
+                munmap(ptr, mapped);
+            } else {
+                shelf::gpu::discard_cleanup_result(hipHostFree(ptr));
+            }
+        }
+    };
+    std::vector<Block> blocks;
     std::size_t used = 0u;
 
     ~State() noexcept {
-        for (void* block : blocks) {
-            if (block != nullptr) shelf::gpu::discard_cleanup_result(hipHostFree(block));
-        }
+        for (auto& block : blocks) block.release();
     }
 };
 
 PinnedHostArena::PinnedHostArena() : state_(std::make_shared<State>()) {}
 
-Status PinnedHostArena::allocate(std::size_t bytes, void** out) {
+Status PinnedHostArena::allocate(std::size_t bytes, void** out, bool small_pages) {
     if (out == nullptr) {
         return Status::invalid_argument("pinned host allocate needs an out pointer", __FILE__,
                                         __LINE__);
@@ -32,23 +45,31 @@ Status PinnedHostArena::allocate(std::size_t bytes, void** out) {
                                         __LINE__);
     }
     void* ptr = nullptr;
-    const hipError_t err = hipHostMalloc(&ptr, bytes, hipHostMallocMapped);
+    hipError_t err;
+    if (small_pages) {
+        ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ptr == MAP_FAILED) return Status::insufficient_memory(std::strerror(errno), __FILE__, __LINE__);
+        if (madvise(ptr, bytes, MADV_NOHUGEPAGE) != 0) {
+            auto status = Status::invalid_state(std::strerror(errno), __FILE__, __LINE__);
+            munmap(ptr, bytes);
+            return status;
+        }
+        err = hipHostRegister(ptr, bytes, hipHostRegisterMapped);
+        if (err != hipSuccess) munmap(ptr, bytes);
+    } else {
+        err = hipHostMalloc(&ptr, bytes, hipHostMallocMapped);
+    }
     if (err != hipSuccess) {
         return Status::hip_error("hipHostMalloc", hipGetErrorString(err), __FILE__, __LINE__);
     }
-    state_->blocks.push_back(ptr);
+    state_->blocks.push_back({ptr, small_pages ? bytes : 0});
     state_->used += bytes;
     *out = ptr;
     return Status::make_ok();
 }
 
 void PinnedHostArena::release() noexcept {
-    for (void*& block : state_->blocks) {
-        if (block != nullptr) {
-            shelf::gpu::discard_cleanup_result(hipHostFree(block));
-            block = nullptr;
-        }
-    }
+    for (auto& block : state_->blocks) block.release();
     state_->blocks.clear();
     state_->used = 0u;
 }

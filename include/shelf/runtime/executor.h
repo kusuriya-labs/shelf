@@ -53,6 +53,8 @@
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/stream_bridge.h>
 
+namespace shelf::execution { class CpuMoe; }
+
 namespace shelf {
 namespace runtime {
 using ::shelf::execution::DecodePerfStats;
@@ -359,6 +361,7 @@ struct Executor {
     Executor& operator=(Executor&& other) noexcept;
     bool is_shutdown() const noexcept;
     RuntimeModelView model;
+    std::unique_ptr<::shelf::execution::CpuMoe> cpu_moe;
 
     SequenceSlotPool* sequence_pool = nullptr;
     GdnStatePool* gdn_state_pool = nullptr;

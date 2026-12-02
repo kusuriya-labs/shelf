@@ -67,6 +67,7 @@ struct MatrixWeight {
     uint32_t scale_row_stride_bytes = 0;
     uint32_t weight_scale_group = 0;
     bool preshuffled = false;
+    bool cpu_moe_nmajor = false;
     std::optional<TensorPartitionDesc> partition;
 };
 

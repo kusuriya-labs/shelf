@@ -53,6 +53,7 @@ struct Exl3ExecutionPolicy {
 };
 
 struct Exl3GemmArgs {
+    bool nmajor = false;
     const void* trellis = nullptr;
     const void* suh = nullptr;
     const void* svh = nullptr;
@@ -121,6 +122,7 @@ struct Exl3GemmArgs {
 // (g + 1) * kExl3W16A16RowTile), the same row contract as the MXFP4 grouped linear.
 // group_expert / group_rows / group_count are device pointers from the router plan.
 struct Exl3GroupedArgs {
+    bool nmajor = false;
     const void* trellis = nullptr;
     const void* suh = nullptr;
     const void* svh = nullptr;

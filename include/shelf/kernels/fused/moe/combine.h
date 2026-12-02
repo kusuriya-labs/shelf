@@ -37,7 +37,8 @@ hipError_t launch_moe_combine(
     uint32_t shared_gate_row_stride,
     bool include_experts,
     hipStream_t stream,
-    bool gate_sigmoid = false);
+    bool gate_sigmoid = false, const float* cold = nullptr,
+    const int32_t* ids = nullptr, const int32_t* slots = nullptr);
 
 inline hipError_t launch_moe_combine(
     shelf::bf16_t* output,

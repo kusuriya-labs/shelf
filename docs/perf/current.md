@@ -6,6 +6,10 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## Qwen3.8-Flash-Next 4bpw の CPU 併用（2026-12-02）
+
+R9700 1 枚、Threadripper PRO 3995WX の 32 スレッド、EXL3-INT8 mul24、各層で VRAM 192・ホスト 320 エキスパート。実行コミット `9f2cbe2b` の greedy decode は ctx0・64 トークンで従来の 11.11 tok/s から 19.79 tok/s、ctx2048・16 トークンで 13.19 tok/s から 20.26 tok/s になった。各値は全計測トークンの経過時間から算出した。短い試行の変動、prefill、VRAM、出力品質、再現コマンドは [CPU 併用 MoE の実測記録](../research/20261202/cpu_moe_hybrid_impl.md) にまとめた。
+
 ## 現在の状態
 
 **現在の build に対する qualified baseline は、2026-11-03 の long-context prefill、

@@ -156,6 +156,24 @@ bool run_case(const Case& c, uint32_t seed) {
     HIP_OK(hipDeviceSynchronize());
     HIP_OK(hipMemcpy(raw.data(), d_out.p, out_bytes, hipMemcpyDeviceToHost));
 
+    if (bits == 3 || bits == 4) {
+        std::vector<uint16_t> packed(trellis.size());
+        for (unsigned expert = 0; expert < c.experts; ++expert) {
+            const auto offset = expert * trellis_words;
+            if (!exl3::exl3_tiles_to_nmajor(trellis.data() + offset, kt, nt, bits,
+                                            packed.data() + offset, 1)) return false;
+        }
+        HIP_OK(hipMemcpy(d_trellis.p, packed.data(), packed.size() * 2, hipMemcpyHostToDevice));
+        HIP_OK(hipMemset(d_out.p, 0xFF, out_bytes));
+        args.nmajor = true;
+        HIP_OK(kernel::launch_gemm_exl3_int8_grouped(args, nullptr));
+        std::vector<uint8_t> reordered(out_bytes);
+        HIP_OK(hipMemcpy(reordered.data(), d_out.p, out_bytes, hipMemcpyDeviceToHost));
+        if (reordered != raw) return false;
+        args.nmajor = false;
+        HIP_OK(hipMemcpy(d_trellis.p, trellis.data(), trellis.size() * 2, hipMemcpyHostToDevice));
+    }
+
     // CPU reference per expert: q from the canonical trellis.
     std::vector<std::vector<int8_t>> q(c.experts);
     for (uint32_t e = 0; e < c.experts; ++e) {

@@ -9,6 +9,8 @@ OpenAI互換のchat servingアプリ。model directoryを指定して起動す�
     --port 8123
 ```
 
+Qwen3.8-Flash-Next EXL3-INT8 の単一 GPU 配信では `--moe-cpu` を指定できる。コールドエキスパートの個数と実行用 VRAM の設定は [shelf-compute](compute.md#qwen38-flash-next-の-cpu-併用) を参照。
+
 起動すると次のエンドポイントが利用できる。
 
 ```text
@@ -115,6 +117,7 @@ Ready.
 | `--ngram-min-match NGRAM_MIN_MATCH` | 最小一致長（未指定時は自動: greedy 4 / stochastic 6） |
 | `--ngram-max-match NGRAM_MAX_MATCH` | 最大一致長（default 32） |
 | `--ngram-stats {0,1}` | online n-gram 統計出力の有効化 0\|1（default 1） |
+| `--moe-cpu` | EXL3 のコールドエキスパートを CPU で実行する |
 | `--moe-host-experts MOE_HOST_EXPERTS` | 層あたり host に退避する routed expert 数（default 0） |
 | `--lm-head-int8 {0,1}` | lm head を load 時に INT8 W32 へ量子化する（default 1） |
 | `--pcie-frac PCIE_FRAC` | runtime が使ってよい PCIe の割合（default 0.25） |

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <span>
 #include <utility>
 #include <vector>
@@ -74,6 +75,9 @@ Result<LoadedModel> LoadedModel::load(
     if (!mtp_dir.empty() && (!load_mtp || family_result.value() != ModelFamily::Moe))
         return Status::unsupported("--mtp-dir requires qwen35moe MTP", __FILE__, __LINE__);
     LoadedModel out;
+    const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
+    if (cpu_mode && std::strcmp(cpu_mode, "1") == 0 && family_result.value() != ModelFamily::Qwen4Exp)
+        return Status::unsupported("CPU MoE requires a Qwen4Exp checkpoint", __FILE__, __LINE__);
     if (family_result.value() == ModelFamily::Inkling2) {
         shelf::qwen35::Qwen35LoadOptions options;
         options.verify_quantized_payload_crc = verify_payload_crc;

@@ -4,6 +4,8 @@ MoE 固有の contract をここに集約する。dense 側の配線・kernel・
 [qwen35.md](qwen35.md) を参照。層構造と checkpoint 内レイアウトの実測は
 [../research/20261103/qwen36_35b_a3b_moe_structure.md](../research/20261103/qwen36_35b_a3b_moe_structure.md) が正本。
 
+Qwen3.8-Flash-Next の PLE・HyperConnection を持つ checkpoint は [Qwen4Exp の CPU 併用経路](qwen4exp.md#cpu-併用の-routed-expert) を使う。
+
 ## 1. module 境界
 
 | 項目 | 値 |

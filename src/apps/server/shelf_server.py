@@ -157,6 +157,8 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--expert-parallel", str(opts.expert_parallel)]
     if opts.pipeline_parallel > 1:
         argv += ["--pipeline-parallel", str(opts.pipeline_parallel)]
+    if opts.moe_cpu:
+        argv.append("--moe-cpu")
     if opts.moe_host_experts is not None:
         argv += ["--moe-host-experts", str(opts.moe_host_experts)]
     if opts.lm_head_int8 is not None:
@@ -664,6 +666,7 @@ def parse_args(argv=None):
     parser.add_argument("--ngram-stats", type=int, default=None, choices=(0, 1),
                         help="online n-gram 統計出力の有効化 0|1（default 1）")
 
+    parser.add_argument("--moe-cpu", action="store_true", help="EXL3 のコールドエキスパートを CPU で実行する")
     parser.add_argument("--moe-host-experts", type=int, default=None,
                         help="層あたり host に退避する routed expert 数（default 0）")
     parser.add_argument("--lm-head-int8", type=int, default=None, choices=(0, 1),

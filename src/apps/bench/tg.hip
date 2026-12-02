@@ -87,6 +87,7 @@ void print_usage(FILE* out) {
         "  --kv-cache-dtype bf16|fp8|octave:FORMAT (default bf16)\n"
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --arena-gib N                (default auto = free VRAM minus 0.8 GiB)\n"
+        "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
         "  --moe-host-experts N       routed experts per layer kept in host memory (default 0)\n"
         "  --moe-cache-swap-budget N  expert cache swap budget (default 96)\n"
         "  --moe-cache-min-gain N     minimum frequency gain to swap (default 150)\n"
@@ -335,6 +336,8 @@ bool parse_args(int argc, char** argv, BenchOptions& opts) {
                 fprintf(stderr, "invalid --tokens-offset\n");
                 return false;
             }
+        } else if (key == "--moe-cpu") {
+            if (!apply_env_u32("1", "SHELF_MOE_CPU")) return false;
         } else if (key == "--moe-host-experts") {
             if (!apply_env_u32(need_value(), "SHELF_MOE_HOST_EXPERTS")) return false;
         } else if (key == "--moe-cache-swap-budget") {
@@ -1221,6 +1224,9 @@ int run_tg(int argc, char** argv) {
     printf("final_position=%d\n", final_position);
     printf("kv_used_pages=%u\n", kv_used_pages);
     printf("kv_reserved_bytes=%zu\n", kv_reserved_bytes);
+    const auto& rank0_arena = tp_coordinator ? tp_coordinator->rank(0).arena() : *tp1_arena;
+    printf("rank0_arena_used_bytes=%zu\n", rank0_arena.used());
+    printf("rank0_arena_committed_bytes=%zu\n", rank0_arena.committed());
     printf("roctx=%s\n", roctx_enabled ? "enabled" : "disabled");
 
     if (!opts.output.empty() && opts.mode == "greedy") {

@@ -12,6 +12,10 @@ target_include_directories(
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+add_library(shelf_cpu_moe STATIC src/shelf/kernels/cpu/moe.cpp)
+target_link_libraries(shelf_cpu_moe PUBLIC shelf_core)
+target_compile_options(shelf_cpu_moe PRIVATE -mavx2 -mfma -mf16c)
+
 # GPU abstraction.
 add_library(shelf_gpu STATIC
     src/shelf/core/memory/tensor.cpp
@@ -385,6 +389,7 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/kv_append_dispatch.hip
     src/shelf/inference/execution/kv_calib_dump.cpp
     src/shelf/inference/execution/linear_input_dump.cpp
+    src/shelf/inference/execution/cpu_moe.cpp
     src/shelf/inference/execution/moe_dispatch.hip
     src/shelf/inference/execution/hyper_connection_dispatch.hip
     src/shelf/inference/execution/looped_qwen_dispatch.hip
@@ -404,7 +409,7 @@ add_library(shelf_inference_execution STATIC
 target_compile_features(shelf_inference_execution PRIVATE cxx_std_20)
 target_include_directories(shelf_inference_execution PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 find_library(SHELF_HIPBLASLT_LIBRARY NAMES hipblaslt PATHS "${SHELF_ROCM_ROOT}/lib" NO_DEFAULT_PATH)
-target_link_libraries(shelf_inference_execution PUBLIC shelf_core shelf_gpu shelf_runtime shelf_inference_state shelf_inference_scheduling shelf_kernels_optimized shelf_kernels_correctness shelf_quant_reference)
+target_link_libraries(shelf_inference_execution PUBLIC shelf_core shelf_cpu_moe shelf_gpu shelf_runtime shelf_inference_state shelf_inference_scheduling shelf_kernels_optimized shelf_kernels_correctness shelf_quant_reference)
 if(SHELF_HIPBLASLT_LIBRARY)
     target_link_libraries(shelf_inference_execution PUBLIC "${SHELF_HIPBLASLT_LIBRARY}")
 else()

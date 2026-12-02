@@ -119,6 +119,10 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
+| `SHELF_MOE_CPU` | `0` | compute / server / bench | `1` で Qwen4Exp の CPU 併用を有効化する（`--moe-cpu`） |
+| `SHELF_MOE_CPU_THREADS` | `32` | runtime | CPU 併用時の呼び出し側を含むスレッド数（1〜128、利用可能な CPU 数が上限） |
+| `SHELF_MOE_CPU_RESERVE_MIB` | `4096` | loader | 自動配置時に KV・ワークスペース用に残す VRAM（MiB） |
+| `SHELF_MOE_CPU_PROFILE` | `0` | runtime | `1` で層内の CPU 処理時間と GPU ストリーム区間を集計し、終了時に標準エラーへ出力する。計測時はイベント同期が増える |
 | `SHELF_MOE_HOST_EXPERTS` | `0` | compute / server / bench / runtime | 層あたり host メモリに退避する routed expert 数（`--moe-host-experts`） |
 | `SHELF_MOE_CACHE_SWAP_BUDGET` | `96` | compute / bench / runtime | expert キャッシュの swap 予算（`--moe-cache-swap-budget`） |
 | `SHELF_MOE_CACHE_MIN_GAIN` | `150` | compute / bench / runtime | swap を発火する最小頻度利得（`--moe-cache-min-gain`） |

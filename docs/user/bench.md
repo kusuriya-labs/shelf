@@ -76,6 +76,7 @@ detail and is not a `--variant` value.
 | `--kv-cache-dtype bf16\|fp8\|octave:FORMAT (default bf16)` |  |
 | `--rope-factor auto \| 1 \| 2 \| 4 (default auto)` |  |
 | `--arena-gib N` | (default auto = free VRAM minus 0.8 GiB) |
+| `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
 | `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
 | `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |
@@ -143,6 +144,7 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--kv-cache-dtype bf16\|fp8\|octave:FORMAT (default bf16)` |  |
 | `--rope-factor auto \| 1 \| 2 \| 4 (default auto)` |  |
 | `--arena-gib N` | (default auto = free VRAM minus 0.8 GiB) |
+| `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
 | `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
 | `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |

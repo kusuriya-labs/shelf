@@ -65,7 +65,7 @@ __device__ __forceinline__ void decode_biased(const uint32_t* tile, uint32_t lan
     }
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK, bool kNMajor>
 __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
     constexpr uint32_t kOutBlock = kOutBlockBase * kNTiles;
     constexpr uint32_t kNTilesPerBlock = kOutBlock / 16u;
@@ -193,7 +193,8 @@ __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
 #pragma unroll
             for (uint32_t t = 0u; t < kNTiles; ++t) {
                 const uint32_t* tile =
-                    trellis + (static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * (8u * BITS);
+                    trellis + (kNMajor ? static_cast<uint64_t>(n_tile + t) * (args.k / 16u) + first_kc * 8u + ks
+                                         : static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * (8u * BITS);
                 decode_biased<BITS>(tile, lane, biased[t]);
             }
 #pragma unroll
@@ -299,29 +300,40 @@ __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
     }
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK, bool kNMajor>
 __global__ __launch_bounds__(kThreads)
 __attribute__((amdgpu_num_vgpr(184)))
 void gemm_mul24_grouped_kernel(Exl3GemmArgs args) {
-    gemm_mul24_grouped_body<kGroups, kNTiles, BITS, kPairK>(args);
+    gemm_mul24_grouped_body<kGroups, kNTiles, BITS, kPairK, kNMajor>(args);
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK, bool kNMajor>
 __global__ __launch_bounds__(kThreads)
 __attribute__((amdgpu_num_vgpr(120)))
 void gemm_mul24_grouped_kernel_gate(Exl3GemmArgs args) {
-    gemm_mul24_grouped_body<kGroups, kNTiles, BITS, kPairK>(args);
+    gemm_mul24_grouped_body<kGroups, kNTiles, BITS, kPairK, kNMajor>(args);
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK, bool kNMajor = false>
 hipError_t launch_one(const Exl3GemmArgs& args, dim3 grid, hipStream_t stream) {
     if constexpr (kNTiles == 1u)
-        gemm_mul24_grouped_kernel_gate<kGroups, kNTiles, BITS, kPairK>
+        gemm_mul24_grouped_kernel_gate<kGroups, kNTiles, BITS, kPairK, kNMajor>
             <<<grid, kThreads, 0, stream>>>(args);
     else
-        gemm_mul24_grouped_kernel<kGroups, kNTiles, BITS, kPairK>
+        gemm_mul24_grouped_kernel<kGroups, kNTiles, BITS, kPairK, kNMajor>
             <<<grid, kThreads, 0, stream>>>(args);
     return hipGetLastError();
+}
+
+// The N-major tile order exists only for the 3/4-bit planes the CPU MoE path shares. A
+// separate instantiation keeps the canonical kernels' code unchanged.
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS>
+hipError_t launch_nmajor(const Exl3GemmArgs& args, dim3 grid, hipStream_t stream, bool pair_k) {
+    if constexpr (BITS == 3u || BITS == 4u)
+        return pair_k ? launch_one<kGroups, kNTiles, BITS, true, true>(args, grid, stream)
+                      : launch_one<kGroups, kNTiles, BITS, false, true>(args, grid, stream);
+    else
+        return hipErrorInvalidValue;
 }
 
 template <uint32_t kGroups, uint32_t kNTiles>
@@ -331,6 +343,7 @@ hipError_t launch_bits(const Exl3GemmArgs& args, dim3 grid, hipStream_t stream) 
     const bool pair_k = (args.k / 128u) >= 8u;
 #define SHELF_MUL24_BITS(B) \
     case B: \
+        if (args.nmajor) return launch_nmajor<kGroups, kNTiles, B>(args, grid, stream, pair_k); \
         return pair_k ? launch_one<kGroups, kNTiles, B, true>(args, grid, stream) \
                       : launch_one<kGroups, kNTiles, B, false>(args, grid, stream);
     switch (args.ka) {
