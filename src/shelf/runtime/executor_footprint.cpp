@@ -113,6 +113,11 @@ std::size_t executor_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig& t
     total += align_up(sizeof(::shelf::runtime::DeviceBatchContext));
 
     total += align_up(sizeof(std::uint32_t));
+    if (config.loop_depth > 1u && config.loop_cd_alpha != 0.0f &&
+        config.loop_gate == LoopGateMode::Think) {
+        total += align_up(std::max<std::size_t>(requests, 64u) * sizeof(std::uint32_t));
+        total += align_up(rows * sizeof(std::uint32_t));
+    }
     const std::size_t rotary_dim = static_cast<std::size_t>(
         static_cast<double>(text_config.attention_head_dim) * text_config.partial_rotary_factor);
     total += align_up(std::max<std::size_t>(32u, rotary_dim / 2u) * sizeof(double));

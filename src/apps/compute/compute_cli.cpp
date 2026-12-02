@@ -174,6 +174,10 @@ void compute_usage(const char* prog) {
     printf("  --kv-tier-dir PATH     optional L2/L3 kv-tier NVMe cache directory (default disabled)\n");
     printf("  --kv-tier-l2-mib N     kv-tier L2 host RAM capacity in MiB (default 1024)\n");
     printf("  --kv-tier-l3-mib N     kv-tier L3 NVMe capacity in MiB (default 8192)\n");
+    printf("  --loop-adapter PATH    retrofitted looped Qwen adapter safetensors or directory\n");
+    printf("  --loop-depth T         recurrent middle-layer loop passes T >= 1 (default 2 with adapter)\n");
+    printf("  --loop-gate MODE       LoopCD-Hidden gate: think | always | off (default think)\n");
+    printf("  --loop-cd-alpha F      LoopCD-Hidden extrapolation alpha (< 0 = auto 0.15 for T >= 3)\n");
     printf("  --serve-stdio          serve JSON Lines generation requests on stdin/stdout\n");
     printf("  --help                 show this help\n");
 }
@@ -621,6 +625,27 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             apply_env_u32("SHELF_DFLASH2_RADIX_TOPN", value);
         } else if (std::strcmp(argv[i], "--tp-transport") == 0 && i + 1 < argc) {
             setenv("SHELF_TP_TRANSPORT", argv[++i], 1);
+        } else if (std::strcmp(argv[i], "--loop-adapter") == 0 && i + 1 < argc) {
+            opt.loop_adapter = argv[++i];
+        } else if (std::strcmp(argv[i], "--loop-depth") == 0 && i + 1 < argc) {
+            unsigned long value = 0;
+            if (!parse_uint(argv[++i], value) || value == 0u || value > 32u) {
+                fprintf(stderr, "bad --loop-depth (expected integer in 1..32)\n");
+                return kComputeParseError;
+            }
+            opt.loop_depth = value;
+        } else if (std::strcmp(argv[i], "--loop-gate") == 0 && i + 1 < argc) {
+            if (!shelf::runtime::parse_loop_gate_mode(argv[++i], opt.loop_gate)) {
+                fprintf(stderr, "bad --loop-gate (expected think|always|off)\n");
+                return kComputeParseError;
+            }
+        } else if (std::strcmp(argv[i], "--loop-cd-alpha") == 0 && i + 1 < argc) {
+            float value = 0.0f;
+            if (!parse_float(argv[++i], value) || !std::isfinite(value) || value > 2.0f) {
+                fprintf(stderr, "bad --loop-cd-alpha (expected finite alpha <= 2; negative selects auto)\n");
+                return kComputeParseError;
+            }
+            opt.loop_cd_alpha = value;
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
             compute_usage(argv[0]);
@@ -740,6 +765,15 @@ int validate_compute_options(const ComputeOptions& opt) {
     }
     if (!opt.mtp_dir.empty() && (!mtp || tp != 1u || expert_parallel != 1u || pipeline_parallel != 1u)) {
         fprintf(stderr, "--mtp-dir requires --mtp on one device\n");
+        return kComputeParseError;
+    }
+    if (opt.loop_depth > 1u && opt.loop_adapter.empty()) {
+        fprintf(stderr, "--loop-depth > 1 requires --loop-adapter\n");
+        return kComputeParseError;
+    }
+    if (!opt.loop_adapter.empty() && (tp != 1 || pipeline_parallel != 1 || expert_parallel != 1 ||
+                                      (mtp && opt.loop_depth != 1u))) {
+        fprintf(stderr, "--loop-adapter requires single-GPU dense Qwen; MTP is unsupported at T > 1\n");
         return kComputeParseError;
     }
     if (mtp) {

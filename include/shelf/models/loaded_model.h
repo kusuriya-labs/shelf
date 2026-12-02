@@ -113,6 +113,24 @@ public:
         return qsa_;
     }
 
+    Status load_looped_adapter(
+        const std::string& adapter_path,
+        const std::string& model_dir,
+        std::uint32_t loop_depth,
+        gpu::GpuArena& arena,
+        hipStream_t stream);
+
+    [[nodiscard]]
+    const shelf::qwen35::LoopedAdapterWeights* looped_adapter() const noexcept {
+        return dense_ != nullptr ? dense_->looped_adapter() : nullptr;
+    }
+
+    [[nodiscard]]
+    std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept;
+
+    [[nodiscard]]
+    std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept;
+
     // Largest rotated-domain linear this model runs, which sizes the EXL3 staging planes.
     [[nodiscard]]
     shelf::weights::Exl3LinearShape exl3_linear_shape() const;

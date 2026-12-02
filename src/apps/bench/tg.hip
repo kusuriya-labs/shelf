@@ -16,6 +16,7 @@
 #include <shelf/core/status.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/runtime/loop_gate.h>
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -62,6 +63,10 @@ struct BenchOptions {
     int tokens_offset = 0;
     shelf::runtime::DecodeBackend decode_backend =
         shelf::runtime::DecodeBackend::Hip;
+    std::string loop_adapter;
+    int loop_depth = 0;
+    std::string loop_gate = "think";
+    double loop_cd_alpha = -1.0;
 };
 
 void print_usage(FILE* out) {
@@ -103,6 +108,10 @@ void print_usage(FILE* out) {
         "  --tokens-file PATH           PSKLDTOK corpus file used as the context\n"
         "  --tokens-offset N            corpus position to start the context (default 0)\n"
         "  --decode-backend TYPE        hip (default)\n"
+        "  --loop-adapter PATH          retrofitted looped Qwen adapter safetensors or directory\n"
+        "  --loop-depth T               recurrent middle-layer loop passes T >= 1\n"
+        "  --loop-gate MODE             LoopCD-Hidden gate: think | always | off (default think)\n"
+        "  --loop-cd-alpha F            LoopCD-Hidden extrapolation alpha (< 0 = auto)\n"
         );
 }
 
@@ -295,6 +304,26 @@ bool parse_args(int argc, char** argv, BenchOptions& opts) {
                 fprintf(stderr, "invalid --decode-backend\n");
                 return false;
             }
+        } else if (key == "--loop-adapter") {
+            opts.loop_adapter = need_value();
+        } else if (key == "--loop-depth") {
+            if (!parse_int(need_value(), opts.loop_depth) || opts.loop_depth <= 0 || opts.loop_depth > 32) {
+                fprintf(stderr, "invalid --loop-depth (expected 1..32)\n");
+                return false;
+            }
+        } else if (key == "--loop-gate") {
+            opts.loop_gate = need_value();
+            shelf::runtime::LoopGateMode parsed_gate = shelf::runtime::LoopGateMode::Think;
+            if (!shelf::runtime::parse_loop_gate_mode(opts.loop_gate, parsed_gate)) {
+                fprintf(stderr, "invalid --loop-gate (expected think, always, or off)\n");
+                return false;
+            }
+        } else if (key == "--loop-cd-alpha") {
+            if (!parse_double(need_value(), opts.loop_cd_alpha) || !std::isfinite(opts.loop_cd_alpha) ||
+                opts.loop_cd_alpha > 2.0 || !std::isfinite(static_cast<float>(opts.loop_cd_alpha))) {
+                fprintf(stderr, "invalid --loop-cd-alpha\n");
+                return false;
+            }
         } else if (key == "--output") {
             opts.output = need_value();
         } else if (key == "--perf-stats-output") {
@@ -370,6 +399,17 @@ bool parse_args(int argc, char** argv, BenchOptions& opts) {
         sorted_devices.end()) {
         fprintf(stderr, "--device entries must be unique\n");
         return false;
+    }
+    if (opts.loop_depth > 1 && opts.loop_adapter.empty()) {
+        fprintf(stderr, "--loop-depth > 1 requires --loop-adapter\n");
+        return false;
+    }
+    if (!opts.loop_adapter.empty() && (opts.tp != 1 || opts.ep != 1)) {
+        fprintf(stderr, "--loop-adapter requires --tensor-parallel 1 and --expert-parallel 1\n");
+        return false;
+    }
+    if (opts.loop_depth == 0) {
+        opts.loop_depth = opts.loop_adapter.empty() ? 1 : 2;
     }
     return true;
 }
@@ -460,6 +500,10 @@ int run_tg(int argc, char** argv) {
         fprintf(stderr, "%s\n", inkling.status().message().c_str());
         return 1;
     }
+    if (inkling.value() && !opts.loop_adapter.empty()) {
+        fprintf(stderr, "--loop-adapter requires a dense Qwen model\n");
+        return 2;
+    }
     if (inkling.value()) {
         if (opts.tp != 1 || opts.ep != 1 || opts.kv_cache_dtype != "bf16" ||
             opts.rope_factor != "auto" || !opts.compute_logits || !opts.output.empty() ||
@@ -535,6 +579,15 @@ int run_tg(int argc, char** argv) {
     exec_config.max_context_tokens = required_seq_len;
     exec_config.backend = opts.decode_backend;
     if (rope_profile.has_value()) exec_config.rope_profile = *rope_profile;
+    {
+        shelf::runtime::LoopGateMode gate_mode = shelf::runtime::LoopGateMode::Think;
+        (void)shelf::runtime::parse_loop_gate_mode(opts.loop_gate, gate_mode);
+        const uint32_t eff_depth = static_cast<uint32_t>(opts.loop_depth);
+        exec_config.loop_depth = eff_depth;
+        exec_config.loop_gate = gate_mode;
+        exec_config.loop_cd_alpha = shelf::runtime::resolve_effective_loop_cd_alpha(
+            eff_depth, gate_mode, static_cast<float>(opts.loop_cd_alpha));
+    }
 
     hipStream_t stream = nullptr;
     shelf::qwen_hybrid::QwenHybridConfig tc;
@@ -575,6 +628,17 @@ int run_tg(int argc, char** argv) {
         }
         tp1_model = std::make_unique<shelf::models::LoadedModel>(model_result.release());
 
+        if (!opts.loop_adapter.empty()) {
+            const shelf::Status loop_st = tp1_model->load_looped_adapter(
+                opts.loop_adapter, opts.model_dir, static_cast<uint32_t>(opts.loop_depth),
+                *tp1_arena, stream);
+            if (!loop_st.ok()) {
+                fprintf(stderr, "load_looped_adapter failed: %s\n",
+                        loop_st.message().c_str());
+                return 1;
+            }
+        }
+
         hip_err = hipStreamSynchronize(stream);
         if (hip_err != hipSuccess) {
             fprintf(stderr, "weight sync failed: %s\n", hipGetErrorString(hip_err));
@@ -584,7 +648,10 @@ int run_tg(int argc, char** argv) {
         tc = tp1_model->hybrid_config();
         const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
         const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
-        const uint32_t num_attn_layers = count_attention_layers(tc);
+        const uint32_t eff_loop = static_cast<uint32_t>(opts.loop_depth);
+        const uint32_t num_attn_layers =
+            eff_loop > 1u ? tp1_model->effective_attention_layers(eff_loop)
+                          : count_attention_layers(tc);
 
         auto seq_pool_result =
             shelf::state::SequenceSlotPool::create(*tp1_arena, 1, num_pages);
@@ -597,8 +664,14 @@ int run_tg(int argc, char** argv) {
             std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
         seq_pool = tp1_seq_pool.get();
 
+        const auto gdn_layout = eff_loop > 1u
+            ? shelf::runtime::make_gdn_state_layout_local(
+                  tc, tp1_model->effective_gdn_layers(eff_loop),
+                  static_cast<uint32_t>(tc.linear_num_key_heads),
+                  static_cast<uint32_t>(tc.linear_num_value_heads))
+            : shelf::qwen35::make_qwen35_gdn_state_layout(tc);
         auto rec_pool_result = shelf::state::GdnStatePool::create(
-            *tp1_arena, 1, shelf::qwen35::make_qwen35_gdn_state_layout(tc));
+            *tp1_arena, 1, gdn_layout);
         if (!rec_pool_result.ok()) {
             fprintf(stderr, "GdnStatePool::create failed: %s\n",
                 rec_pool_result.status().message().c_str());

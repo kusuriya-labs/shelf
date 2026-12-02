@@ -201,6 +201,10 @@ struct HostExecutionContext {
     uint32_t layer_override_count = 0;
     LayerInputOverride layer_override_storage[8] = {};
     std::uint8_t layer_override_injected[8] = {};
+    uint32_t* loop_think_state = nullptr;
+    uint32_t* loop_think_mask = nullptr;
+    uint32_t loop_think_state_capacity = 0;
+    uint32_t loop_think_mask_capacity = 0;
     const ::shelf::runtime::WeightSlot* device_weights = nullptr;
 
     const ::shelf::runtime::WeightSlot* device_weight_table() const {

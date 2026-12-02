@@ -3,6 +3,7 @@
 #include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
 #include <shelf/models/common/qwen_hybrid/stage_range.h>
 #include <shelf/runtime/rope_profile.h>
+#include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
 #include <shelf/runtime/rope_profile.h>
@@ -240,6 +241,13 @@ struct ExecutorConfig {
     // Largest rotated-domain linear this rank runs, used to size the EXL3 staging planes.
     // An empty shape keeps the model-independent upper bound.
     shelf::weights::Exl3LinearShape exl3_linear_shape;
+    uint32_t loop_depth = 1;
+    LoopGateMode loop_gate = LoopGateMode::Think;
+    float loop_cd_alpha = 0.0f;
+    uint32_t loop_core_start = 0;
+    uint32_t loop_core_end = 0;
+    int32_t loop_think_start_id = 248068;
+    int32_t loop_think_end_id = 248069;
 };
 
 using ::shelf::runtime::DispatchStagingPool;
@@ -423,6 +431,8 @@ struct Executor {
     bool graph_failed = false;
 
     gpu::Tensor input_ids;
+    gpu::Tensor loop_think_state;
+    gpu::Tensor loop_think_mask;
     gpu::Tensor input_hidden;
     void* external_input_staging = nullptr;
     size_t external_input_staging_bytes = 0;
@@ -627,6 +637,18 @@ Result<BatchExecutionOutput> execute_batch(
     const ScheduledBatch& batch,
     hipStream_t stream,
     const ExecuteBatchOptions& options);
+
+Status set_loop_think_state(
+    Executor& executor,
+    SequenceSlotId slot,
+    uint32_t value,
+    hipStream_t stream);
+
+Status commit_loop_think_row(
+    Executor& executor,
+    SequenceSlotId slot,
+    uint32_t winning_row,
+    hipStream_t stream);
 
 }
 }

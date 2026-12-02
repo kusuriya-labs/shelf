@@ -3,6 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/io/token_ids.h>
 #include <shelf/runtime/decode_backend.h>
+#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/scheduling_types.h>
 
 #include <cstddef>
@@ -70,6 +71,10 @@ struct ComputeOptions {
     unsigned long kv_tier_l3_mib = 8192;
     unsigned long working_set_reserve_gib = 0;
     std::string rope_factor = "auto";
+    std::string loop_adapter;
+    unsigned long loop_depth = 0;
+    shelf::runtime::LoopGateMode loop_gate = shelf::runtime::LoopGateMode::Think;
+    float loop_cd_alpha = -1.0f;
 };
 
 inline constexpr int kComputeParseOk = 0;

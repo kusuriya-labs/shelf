@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,10 +40,6 @@ constexpr std::size_t kAutoWorkspaceMinimumBytes = 128ull * 1024ull * 1024ull;
 
 uint32_t ceil_div(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;
-}
-
-uint32_t count_attention_layers(const qwen_hybrid::QwenHybridConfig& tc) {
-    return static_cast<uint32_t>(qwen_hybrid::count_layer_topology(tc).attention_layers);
 }
 
 struct MemoryPlan {
@@ -173,6 +170,28 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         state.config_.requested, state.config_.resolved);
     if (!policy.ok()) return policy;
 
+    const uint32_t effective_loop_depth = state.config_.loop_depth != 0u
+        ? state.config_.loop_depth
+        : (state.config_.loop_adapter.empty() ? 1u : 2u);
+    const float effective_loop_cd_alpha = runtime::resolve_effective_loop_cd_alpha(
+        effective_loop_depth, state.config_.loop_gate, state.config_.loop_cd_alpha);
+    if (effective_loop_depth > 1u && state.config_.loop_adapter.empty()) {
+        return Status::invalid_argument(
+            "--loop-depth > 1 requires --loop-adapter", __FILE__, __LINE__);
+    }
+    if (effective_loop_depth > 32u || !std::isfinite(config.loop_cd_alpha) ||
+        config.loop_cd_alpha > 2.0f ||
+        (config.loop_gate != runtime::LoopGateMode::Off && config.loop_gate != runtime::LoopGateMode::Always &&
+         config.loop_gate != runtime::LoopGateMode::Think)) {
+        return Status::invalid_argument("invalid loop depth, alpha or gate", __FILE__, __LINE__);
+    }
+    if (!config.loop_adapter.empty() &&
+        (state.config_.resolved.model_class != models::ModelClass::Dense ||
+         config.tp != 1u || config.pipeline_parallel != 1u || config.expert_parallel != 1u ||
+         (effective_loop_depth > 1u && config.mtp))) {
+        return Status::unsupported("looped adapter requires single-GPU dense Qwen without MTP",
+                                   __FILE__, __LINE__);
+    }
     if (state.config_.max_seq_len == 0) {
         return Status::invalid_argument("max_seq_len must be positive", __FILE__, __LINE__);
     }
@@ -309,12 +328,26 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     state.model_load_ms_ =
         std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
 
+    if (!state.config_.loop_adapter.empty()) {
+        Status adapter_st = state.model_->load_looped_adapter(
+            state.config_.loop_adapter, state.config_.model_dir,
+            effective_loop_depth, *state.arena_, state.stream_);
+        if (!adapter_st.ok()) return adapter_st;
+    }
+
     const auto& text_config = state.model_->hybrid_config();
     const std::size_t used_after_weights = state.arena_->used();
     const uint32_t kv_heads = static_cast<uint32_t>(text_config.num_key_value_heads);
     const uint32_t head_dim = static_cast<uint32_t>(text_config.attention_head_dim);
-    const uint32_t num_attn_layers = count_attention_layers(text_config);
-    const auto gdn_layout = runtime::make_gdn_state_layout(text_config);
+    const uint32_t num_attn_layers =
+        state.model_->effective_attention_layers(effective_loop_depth);
+    const auto gdn_layout = effective_loop_depth > 1u
+        ? runtime::make_gdn_state_layout_local(
+              text_config,
+              state.model_->effective_gdn_layers(effective_loop_depth),
+              static_cast<uint32_t>(text_config.linear_num_key_heads),
+              static_cast<uint32_t>(text_config.linear_num_value_heads))
+        : runtime::make_gdn_state_layout(text_config);
 
     const uint32_t max_seq = state.config_.max_seq_len;
     const uint32_t max_blocks_per_sequence =
@@ -378,6 +411,9 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     if (state.config_.rope_profile.has_value()) {
         exec_config.rope_profile = *state.config_.rope_profile;
     }
+    exec_config.loop_depth = effective_loop_depth;
+    exec_config.loop_gate = state.config_.loop_gate;
+    exec_config.loop_cd_alpha = effective_loop_cd_alpha;
 
     auto exec_plan_res = state.model_->plan_executor(max_concurrent, exec_config);
     if (!exec_plan_res.ok()) return exec_plan_res.status();

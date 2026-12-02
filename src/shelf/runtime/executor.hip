@@ -1,4 +1,5 @@
 #include <shelf/runtime/executor.h>
+#include <shelf/kernels/fused/looped_qwen.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/kernels/fused/plamo3/megakernel.h>
 #include <shelf/runtime/stream_bridge.h>
@@ -223,6 +224,12 @@ Status build_host_execution_context(
     ctx.row_sequence_slots = executor.batch_context_storage.row_sequence_slots.data<uint32_t>();
     ctx.external_input_count = program.external_input_count;
     ctx.external_output_count = program.external_output_count;
+    ctx.loop_think_state = executor.loop_think_state.data<uint32_t>();
+    ctx.loop_think_mask = executor.loop_think_mask.data<uint32_t>();
+    ctx.loop_think_state_capacity =
+        executor.loop_think_state.ndim() > 0 ? static_cast<uint32_t>(executor.loop_think_state.dim(0)) : 0u;
+    ctx.loop_think_mask_capacity =
+        executor.loop_think_mask.ndim() > 0 ? static_cast<uint32_t>(executor.loop_think_mask.dim(0)) : 0u;
     ctx.workspace = ws_base;
     ctx.workspace_bytes = executor.execution_workspace.allocation_bytes();
     ctx.scratch = reinterpret_cast<float*>(ws_base + scratch_offset);
@@ -1550,6 +1557,8 @@ Executor::Executor(Executor&& other) noexcept
       host_ctx_graph_staging(other.host_ctx_graph_staging),
       graph_failed(other.graph_failed),
       input_ids(std::move(other.input_ids)),
+      loop_think_state(std::move(other.loop_think_state)),
+      loop_think_mask(std::move(other.loop_think_mask)),
       input_hidden(std::move(other.input_hidden)),
       external_input_staging(other.external_input_staging),
       external_input_staging_bytes(other.external_input_staging_bytes),
@@ -1621,6 +1630,8 @@ Executor::Executor(Executor&& other) noexcept
     other.kv_pool = nullptr;
     other.batch_context_storage = ::shelf::runtime::DeviceBatchContextStorage{};
     other.input_ids = gpu::Tensor{};
+    other.loop_think_state = gpu::Tensor{};
+    other.loop_think_mask = gpu::Tensor{};
     other.input_hidden = gpu::Tensor{};
     other.external_input_staging = nullptr;
     other.external_input_staging_bytes = 0;
@@ -1724,6 +1735,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         execution_status = std::move(other.execution_status);
         execution_workspace = std::move(other.execution_workspace);
         input_ids = std::move(other.input_ids);
+        loop_think_state = std::move(other.loop_think_state);
+        loop_think_mask = std::move(other.loop_think_mask);
         input_hidden = std::move(other.input_hidden);
         external_input_staging = other.external_input_staging;
         external_input_staging_bytes = other.external_input_staging_bytes;
@@ -1793,6 +1806,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.external_input_stateless = nullptr;
         other.batch_context_storage = ::shelf::runtime::DeviceBatchContextStorage{};
         other.input_ids = gpu::Tensor{};
+        other.loop_think_state = gpu::Tensor{};
+        other.loop_think_mask = gpu::Tensor{};
         other.input_hidden = gpu::Tensor{};
     other.input_mask = gpu::Tensor{};
         other.rope_inv_freq = gpu::Tensor{};
@@ -1998,6 +2013,8 @@ Status executor_shutdown(Executor& ex) noexcept {
     ex.pipeline_input_hidden = gpu::Tensor{};
     ex.pipeline_output_hidden = gpu::Tensor{};
     for (auto& tap : ex.dflash_target_hidden) tap = gpu::Tensor{};
+    ex.loop_think_state = gpu::Tensor{};
+    ex.loop_think_mask = gpu::Tensor{};
     ex.input_ids = gpu::Tensor{};
     ex.input_hidden = gpu::Tensor{};
     if (ex.external_input_staging != nullptr) {
@@ -2450,6 +2467,11 @@ Result<ExecutorPlan> plan_executor(
         add_arena_alloc(arena_bytes, static_cast<std::size_t>(MO) * sizeof(uint32_t), 128u);
     }
     add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * H * sizeof(bf16_t), 128u);
+    if (config.loop_depth > 1u && config.loop_cd_alpha != 0.0f &&
+        config.loop_gate == LoopGateMode::Think) {
+        add_arena_alloc(arena_bytes, static_cast<std::size_t>(max_sequences) * sizeof(uint32_t), 128u);
+        add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(uint32_t), 128u);
+    }
     if (plan.external_input_count > 1u) {
         add_arena_alloc(arena_bytes,
                         static_cast<std::size_t>(Npad) * plan.external_hidden_width * sizeof(bf16_t),
@@ -2592,7 +2614,9 @@ Result<Executor> create_executor_from_plan(
             tc, config.tp, config.stage, gdn_state_pool.layout(), kv_pool);
         if (!status.ok()) return status;
     }
-    if ((plan.uses_qsa_state || plan.uses_ple_conv_state) &&
+    const bool needs_think_state = config.loop_depth > 1u && config.loop_cd_alpha != 0.0f &&
+        config.loop_gate == LoopGateMode::Think;
+    if ((plan.uses_qsa_state || plan.uses_ple_conv_state || needs_think_state) &&
         sequence_pool.max_sequences() != plan.max_sequences) {
         return Status::invalid_argument(
             "sequence pool slot count does not match executor plan",
@@ -2657,6 +2681,18 @@ Result<Executor> create_executor_from_plan(
     }
     st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, H}, ex.token_hidden);
     if (!st.ok()) return st;
+    if (needs_think_state) {
+        st = allocate_contiguous_tensor<uint32_t>(arena, {sequence_pool.max_sequences()}, ex.loop_think_state);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<uint32_t>(arena, {Npad}, ex.loop_think_mask);
+        if (!st.ok()) return st;
+        if (hipMemset(ex.loop_think_state.data<uint32_t>(), 0,
+                      ex.loop_think_state.dim(0) * sizeof(uint32_t)) != hipSuccess ||
+            hipMemset(ex.loop_think_mask.data<uint32_t>(), 0,
+                      ex.loop_think_mask.dim(0) * sizeof(uint32_t)) != hipSuccess) {
+            return Status::hip_error("loop think buffers zero", "hipMemset", __FILE__, __LINE__);
+        }
+    }
     if (plan.external_input_count > 1u) {
         st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, plan.external_hidden_width},
                                                 ex.input_hidden);
@@ -3335,6 +3371,48 @@ DecodeStatus poll_decode(const Executor& executor, uint64_t generation) noexcept
                    static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE)
                ? DecodeStatus::Complete
                : DecodeStatus::Error;
+}
+
+Status set_loop_think_state(
+    Executor& executor,
+    SequenceSlotId slot,
+    uint32_t value,
+    hipStream_t stream) {
+    uint32_t* state = executor.loop_think_state.data<uint32_t>();
+    if (state == nullptr || executor.loop_think_state.ndim() == 0u ||
+        slot >= executor.loop_think_state.dim(0)) {
+        return Status::make_ok();
+    }
+    const hipError_t err =
+        ::shelf::kernel::launch_looped_think_state_set(state, slot, value, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("set_loop_think_state", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status commit_loop_think_row(
+    Executor& executor,
+    SequenceSlotId slot,
+    uint32_t winning_row,
+    hipStream_t stream) {
+    uint32_t* state = executor.loop_think_state.data<uint32_t>();
+    const uint32_t* mask = executor.loop_think_mask.data<uint32_t>();
+    if (state == nullptr || mask == nullptr ||
+        executor.loop_think_state.ndim() == 0u ||
+        executor.loop_think_mask.ndim() == 0u ||
+        slot >= executor.loop_think_state.dim(0) ||
+        winning_row >= executor.loop_think_mask.dim(0)) {
+        return Status::make_ok();
+    }
+    const hipError_t err = ::shelf::kernel::launch_looped_think_commit_from_mask(
+        state, slot, mask, winning_row, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("commit_loop_think_row", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    return Status::make_ok();
 }
 
 }  // namespace runtime

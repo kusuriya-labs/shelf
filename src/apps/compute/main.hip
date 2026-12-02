@@ -140,6 +140,10 @@ int main(int argc, char** argv) {
     config.kv_tier_l3_bytes = static_cast<uint64_t>(opt.kv_tier_l3_mib) * 1024ull * 1024ull;
     config.working_set_reserve_bytes =
         static_cast<std::size_t>(opt.working_set_reserve_gib) * 1024ull * 1024ull * 1024ull;
+    config.loop_adapter = opt.loop_adapter;
+    config.loop_depth = static_cast<uint32_t>(opt.loop_depth);
+    config.loop_gate = opt.loop_gate;
+    config.loop_cd_alpha = opt.loop_cd_alpha;
     if (resolved.has_rope_profile) config.rope_profile = resolved.rope_profile;
     if (resolved.has_rope_profile) {
         const auto& rope_profile = resolved.rope_profile;

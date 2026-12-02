@@ -123,7 +123,13 @@ Ready.
 | `--ple-hot-cache-gib PLE_HOT_CACHE_GIB` | PLE の pinned host ブロックキャッシュ容量 GiB（default 0 = 全量常駐） |
 | `--tp-transport TP_TRANSPORT` | tensor parallel transport の選択 |
 | `--verify-weights` | verify quantized payload CRC32 on load |
+| `--loop-adapter LOOP_ADAPTER` | retrofitted looped Qwen adapter safetensors path or directory |
+| `--loop-depth LOOP_DEPTH` | recurrent middle-layer loop passes T >= 1 |
+| `--loop-gate {think,always,off}` | LoopCD-Hidden gating mode (default think) |
+| `--loop-cd-alpha LOOP_CD_ALPHA` | LoopCD-Hidden extrapolation alpha |
 <!-- /cli:server -->
+
+中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。
 
 不正な値は起動時に拒否される。`--max-concurrent-requests` / `--max-seq-len` /
 `--inference-budget-tokens` / `--page-tokens` / `--dflash2-drafts` は 1 以上である。

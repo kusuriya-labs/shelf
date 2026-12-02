@@ -1,5 +1,6 @@
 #include <shelf/models/qwen35/runtime/executor.h>
 
+#include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
@@ -11,20 +12,39 @@ namespace qwen35 {
 namespace runtime {
 namespace {
 
+void count_loop_core_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                            const ExecutorConfig& cfg,
+                            uint32_t& extra_gdn,
+                            uint32_t& extra_attn) {
+    extra_gdn = 0u;
+    extra_attn = 0u;
+    if (cfg.loop_depth <= 1u || cfg.loop_core_end <= cfg.loop_core_start ||
+        cfg.loop_core_end > tc.num_hidden_layers) {
+        return;
+    }
+    const uint32_t extra_passes = cfg.loop_depth - 1u;
+    for (uint32_t l = cfg.loop_core_start; l < cfg.loop_core_end; ++l) {
+        if (shelf::qwen_hybrid::layer_is_gdn(tc, l)) extra_gdn += extra_passes;
+        else extra_attn += extra_passes;
+    }
+}
+
 Status validate_geometry(const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                         uint32_t extra_gdn, uint32_t extra_attn,
                          const ::shelf::runtime::TensorParallelContext* tp,
                          const ::shelf::qwen_hybrid::PipelineStage& stage,
                          const GdnStatePoolLayout& actual_gdn,
                          const PagedKVPool& kv_pool) {
+    const uint32_t expected_gdn_layers = qwen35_stage_gdn_layers(tc, stage) + extra_gdn;
     const GdnStatePoolLayout expected_storage = make_qwen35_gdn_state_layout_local(
-        tc, qwen35_stage_gdn_layers(tc, stage),
+        tc, expected_gdn_layers,
         tp != nullptr ? tp->local_gdn_key_heads
                       : static_cast<std::uint32_t>(tc.linear_num_key_heads),
         tp != nullptr ? tp->local_gdn_value_heads
                       : static_cast<std::uint32_t>(tc.linear_num_value_heads));
     const GdnStatePoolLayout& expected_gdn = expected_storage;
     const bool empty_gdn =
-        actual_gdn.num_gdn_states == 0u && qwen35_stage_gdn_layers(tc, stage) == 0u;
+        actual_gdn.num_gdn_states == 0u && expected_gdn_layers == 0u;
     if (!empty_gdn &&
         (actual_gdn.num_gdn_states != expected_gdn.num_gdn_states ||
          actual_gdn.conv_dim != expected_gdn.conv_dim ||
@@ -48,7 +68,7 @@ Status validate_geometry(const shelf::qwen_hybrid::QwenHybridConfig& tc,
             + std::to_string(expected_gdn.head_v) + ")";
         return Status::invalid_argument(msg.c_str(), __FILE__, __LINE__);
     }
-    const uint32_t expected_attn_layers = qwen35_stage_attention_layers(tc, stage);
+    const uint32_t expected_attn_layers = qwen35_stage_attention_layers(tc, stage) + extra_attn;
     const uint32_t expected_kv_heads = (tp != nullptr && tp->tp_size > 1)
         ? tp->local_key_value_heads
         : static_cast<uint32_t>(tc.num_key_value_heads);
@@ -92,6 +112,10 @@ Result<ExecutorPlan> plan_model_executor(
     lower_options.tp_combine_f32 = config.tp_combine_f32 != 0;
     lower_options.override_layers =
         std::span<const uint32_t>(override_layers.data(), override_layers.size());
+    lower_options.looped_adapter = model.looped_adapter();
+    lower_options.loop_depth = config.loop_depth;
+    lower_options.loop_gate = config.loop_gate;
+    lower_options.loop_cd_alpha = config.loop_cd_alpha;
 
     auto lower_res =
         lower_qwen35_to_primitives(model.text_config(), model.weights(), lower_options);
@@ -104,7 +128,25 @@ Result<ExecutorPlan> plan_model_executor(
     input.layer_overrides = std::move(overrides);
 
     ExecutorConfig exec_config = config;
-    exec_config.validate_geometry = validate_geometry;
+    if (model.looped_adapter() != nullptr && config.loop_depth > 1u) {
+        exec_config.loop_core_start = model.looped_adapter()->meta.core_start;
+        exec_config.loop_core_end = model.looped_adapter()->meta.core_end;
+        exec_config.loop_think_start_id = model.looped_adapter()->think_start_token_id;
+        exec_config.loop_think_end_id = model.looped_adapter()->think_end_token_id;
+    }
+    uint32_t extra_gdn = 0u;
+    uint32_t extra_attn = 0u;
+    if (!config.stage.enabled) {
+        count_loop_core_layers(model.text_config(), exec_config, extra_gdn, extra_attn);
+    }
+    exec_config.validate_geometry = [extra_gdn, extra_attn](
+        const shelf::qwen_hybrid::QwenHybridConfig& tc,
+        const ::shelf::runtime::TensorParallelContext* tp,
+        const ::shelf::qwen_hybrid::PipelineStage& stage,
+        const GdnStatePoolLayout& actual_gdn,
+        const PagedKVPool& kv_pool) {
+        return validate_geometry(tc, extra_gdn, extra_attn, tp, stage, actual_gdn, kv_pool);
+    };
     return plan_executor(std::move(input), max_sequences, exec_config);
 }
 

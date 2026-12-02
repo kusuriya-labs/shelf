@@ -179,6 +179,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/exl3/rotate_quantize.hip
     src/shelf/kernels/fused/exl3/row_prepare.hip
     src/shelf/kernels/fused/hyper_connection.hip
+    src/shelf/kernels/fused/looped_qwen.hip
     src/shelf/kernels/fused/kv_append_octave.hip
     src/shelf/kernels/fused/moe/combine.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
@@ -386,6 +387,7 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/linear_input_dump.cpp
     src/shelf/inference/execution/moe_dispatch.hip
     src/shelf/inference/execution/hyper_connection_dispatch.hip
+    src/shelf/inference/execution/looped_qwen_dispatch.hip
     src/shelf/inference/execution/ple_dispatch.hip
     src/shelf/inference/execution/qsa_dispatch.hip
     src/shelf/inference/execution/l2_normalize_dispatch.hip
@@ -419,6 +421,7 @@ set(
     src/shelf/models/qwen35/model/rope_profile.cpp
     src/shelf/models/qwen35/model/tensor_parallel_context.cpp
     src/shelf/models/qwen35/model/qwen35_model.cpp
+    src/shelf/models/qwen35/model/looped_adapter.cpp
     src/shelf/models/qwen35/model/lower_to_primitives.cpp
 )
 

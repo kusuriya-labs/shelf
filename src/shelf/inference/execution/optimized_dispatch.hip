@@ -26,6 +26,7 @@
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
+#include <shelf/inference/execution/looped_qwen_dispatch.h>
 #include <shelf/inference/execution/ple_dispatch.h>
 #include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/inference/execution/fp8_ptpc_dispatch.h>
@@ -3074,6 +3075,14 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_qsa_select(program, b, ctx, stream);
         case KernelId::QSA_ROPE:
             return try_launch_qsa_rope(program, b, ctx, stream);
+        case KernelId::LOOPED_WORKSPACE_ENTRY:
+            return try_launch_looped_workspace_entry(program, b, ctx, stream);
+        case KernelId::LOOPED_CROSS_PASS_MIXER:
+            return try_launch_looped_cross_pass_mixer(program, b, ctx, stream);
+        case KernelId::LOOPED_LORA_ADD:
+            return try_launch_looped_lora_add(program, b, ctx, stream);
+        case KernelId::LOOPED_CD_HIDDEN:
+            return try_launch_looped_cd_hidden(program, b, ctx, stream);
         default:
             return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     }

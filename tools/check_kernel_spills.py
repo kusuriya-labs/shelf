@@ -40,6 +40,7 @@ KERNELS = {
     "src/shelf/inference/state/cold_page_codec.hip": "cold_page_transfer_kernel",
     "src/shelf/kernels/optimized/gdn/recurrence_prefill.hip": "shelf_gdn_prefill_",
     "src/shelf/kernels/optimized/gdn/recurrence_decode.hip": "shelf_gdn_recurrence_decode_vec_",
+    "src/shelf/kernels/fused/looped_qwen.hip": "looped_",
 }
 
 LIMITS = {
@@ -66,6 +67,7 @@ LIMITS = {
     "cold_page_transfer_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "shelf_gdn_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "shelf_gdn_recurrence_decode_vec_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "looped_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {

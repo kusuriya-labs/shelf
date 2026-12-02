@@ -1,10 +1,12 @@
 #pragma once
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
+#include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/models/qwen35/model/tensor_parallel_context.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
+#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/program/program.h>
 
 #include <shelf/runtime/graph/primitive_graph.h>
@@ -26,6 +28,10 @@ struct Qwen35LowerOptions {
     EffectiveRopeProfile rope_profile;
     PipelineStage stage;
     bool emit_normed_token_hidden = false;
+    const LoopedAdapterWeights* looped_adapter = nullptr;
+    uint32_t loop_depth = 1;
+    shelf::runtime::LoopGateMode loop_gate = shelf::runtime::LoopGateMode::Think;
+    float loop_cd_alpha = 0.0f;
 };
 
 Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(

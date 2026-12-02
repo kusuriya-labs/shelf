@@ -51,6 +51,10 @@ enum class KernelId : uint32_t {
     LINEAR_EXL3_INT8,
     LINEAR_INT8_W32,
     LINEAR_BF16_GROUPED,
+    LOOPED_WORKSPACE_ENTRY,
+    LOOPED_CROSS_PASS_MIXER,
+    LOOPED_LORA_ADD,
+    LOOPED_CD_HIDDEN,
     COUNT,
 };
 
@@ -107,6 +111,10 @@ inline const char* kernel_to_name(KernelId id) noexcept {
         case KernelId::ACTIVATION_QUANTIZE_FP8_PERTOKEN: return "ACTIVATION_QUANTIZE_FP8_PERTOKEN";
         case KernelId::LINEAR_FP8_PTPC: return "LINEAR_FP8_PTPC";
         case KernelId::LINEAR_EXL3_INT8: return "LINEAR_EXL3_INT8";
+        case KernelId::LOOPED_WORKSPACE_ENTRY: return "LOOPED_WORKSPACE_ENTRY";
+        case KernelId::LOOPED_CROSS_PASS_MIXER: return "LOOPED_CROSS_PASS_MIXER";
+        case KernelId::LOOPED_LORA_ADD: return "LOOPED_LORA_ADD";
+        case KernelId::LOOPED_CD_HIDDEN: return "LOOPED_CD_HIDDEN";
         default: return "UNKNOWN";
     }
 }

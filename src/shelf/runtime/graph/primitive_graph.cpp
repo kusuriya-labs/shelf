@@ -49,6 +49,10 @@ constexpr Arity arity_of(PrimitiveKind k) noexcept {
         case PrimitiveKind::REPEAT_STREAMS: return {1, 1};
         case PrimitiveKind::HYPER_INJECT: return {1, 1};
         case PrimitiveKind::MEAN_STREAMS: return {1, 1};
+        case PrimitiveKind::LOOPED_WORKSPACE_ENTRY: return {2, 1};
+        case PrimitiveKind::LOOPED_CROSS_PASS_MIXER: return {2, 1};
+        case PrimitiveKind::LOOPED_LORA_ADD: return {2, 1};
+        case PrimitiveKind::LOOPED_CD_HIDDEN: return {2, 1};
     }
     return {0, 0};
 }

@@ -5,6 +5,7 @@
 #include <shelf/models/model_policy.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/decode_backend.h>
+#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/scheduling_types.h>
@@ -110,6 +111,10 @@ struct ComputeConfig {
     std::shared_ptr<runtime::KvTierAdapter> shared_kv_tier;
     std::size_t working_set_reserve_bytes = 4ull * 1024ull * 1024ull * 1024ull;
     std::optional<runtime::EffectiveRopeProfile> rope_profile;
+    std::string loop_adapter;
+    uint32_t loop_depth = 0;
+    runtime::LoopGateMode loop_gate = runtime::LoopGateMode::Think;
+    float loop_cd_alpha = -1.0f;
 };
 
 struct RequestView {

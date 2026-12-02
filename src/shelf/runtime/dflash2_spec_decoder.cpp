@@ -1991,6 +1991,13 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         if (tm != nullptr) ++tm->partial_accepts;
     }
 
+    if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
+        const uint32_t winning_row = decoder.config.tree ? walk.rows[accepted] : accepted;
+        Status st_think = commit_loop_think_row(
+            *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
+        if (!st_think.ok()) return st_think;
+    }
+
     if (tm != nullptr) {
         tm->accepted_drafts += accepted;
         tm->generated_tokens += out.emitted_count;
@@ -2900,6 +2907,13 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 rows, decoder.gdn_key_heads, state.stream, replay,
                 prepared.tree_mode ? prepared.total_rows : 0u, true);
             if (!st.ok()) return st;
+        }
+        if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
+            const uint32_t winning_row =
+                plan.row_begin + (prepared.tree_mode ? walk.rows[accepted] : accepted);
+            Status st_think = commit_loop_think_row(
+                *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
+            if (!st_think.ok()) return st_think;
         }
 
         mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,

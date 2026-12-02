@@ -162,7 +162,13 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--tokens-file PATH` | PSKLDTOK corpus file used as the context |
 | `--tokens-offset N` | corpus position to start the context (default 0) |
 | `--decode-backend TYPE` | hip (default) |
+| `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
+| `--loop-depth T` | recurrent middle-layer loop passes T >= 1 |
+| `--loop-gate MODE` | LoopCD-Hidden gate: think \| always \| off (default think) |
+| `--loop-cd-alpha F` | LoopCD-Hidden extrapolation alpha (< 0 = auto) |
 <!-- /cli:bench-tg -->
+
+中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。
 
 greedy mode は `--compute-logits 1` が必要。
 

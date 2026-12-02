@@ -165,7 +165,7 @@ Result<SafetensorsReader> SafetensorsReader::open(const std::string& path) {
     std::uint64_t header_len = 0;
     std::memcpy(&header_len, base, 8);
 
-    if (header_len == 0 || header_len + 8 > file_size) {
+    if (header_len == 0 || header_len > file_size - 8) {
         return Status::invalid_argument("invalid header length", __FILE__, __LINE__);
     }
 
@@ -186,15 +186,20 @@ Result<SafetensorsReader> SafetensorsReader::open(const std::string& path) {
     try {
         for (auto it = header.begin(); it != header.end(); ++it) {
             const nlohmann::json& spec_json = it.value();
-            if (!spec_json.is_object()) {
-                return Status::invalid_argument("bad tensor entry", __FILE__, __LINE__);
-            }
             if (it.key() == "__metadata__") {
-                for (auto mit = spec_json.begin(); mit != spec_json.end(); ++mit) {
-                    metadata[mit.key()] = mit.value().is_string()
-                        ? mit.value().get<std::string>() : mit.value().dump();
+                if (!spec_json.is_null() && !spec_json.is_object()) {
+                    return Status::invalid_argument("bad metadata entry", __FILE__, __LINE__);
+                }
+                if (spec_json.is_object()) {
+                    for (auto mit = spec_json.begin(); mit != spec_json.end(); ++mit) {
+                        metadata[mit.key()] = mit.value().is_string()
+                            ? mit.value().get<std::string>() : mit.value().dump();
+                    }
                 }
                 continue;
+            }
+            if (!spec_json.is_object()) {
+                return Status::invalid_argument("bad tensor entry", __FILE__, __LINE__);
             }
             StTensorSpec spec;
             spec.dtype = SType::F32;

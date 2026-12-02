@@ -628,6 +628,89 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             c.push(b);
             return Status::make_ok();
         }
+        case PrimitiveKind::LOOPED_WORKSPACE_ENTRY: {
+            const auto& n = node_as<LoopedWorkspaceEntryNode>(node);
+            if (n.entry_a_weight_index >= c.weights.count ||
+                n.entry_b_weight_index >= c.weights.count) {
+                return fail("looped workspace entry weight index exceeds view");
+            }
+            DispatchBinding b = base_binding(KernelId::LOOPED_WORKSPACE_ENTRY);
+            b.weight_index = n.entry_a_weight_index;
+            b.host_weight_index = n.entry_b_weight_index;
+            b.parameter_index0 = n.norm_pair_parameter_index;
+            b.parameter_index1 = n.gate_pair_parameter_index;
+            b.group_size = n.rank;
+            b.input_slots[0] = node.inputs[0].id;
+            b.input_slots[1] = node.inputs[1].id;
+            b.input_count = 2;
+            auto po = c.produce(node.outputs[0]);
+            if (!po.ok()) return po;
+            b.output_slots[0] = node.outputs[0].id;
+            b.output_count = 1;
+            c.push(b);
+            return Status::make_ok();
+        }
+        case PrimitiveKind::LOOPED_CROSS_PASS_MIXER: {
+            const auto& n = node_as<LoopedCrossPassMixerNode>(node);
+            if (n.mix_a_weight_index >= c.weights.count ||
+                n.mix_b_weight_index >= c.weights.count) {
+                return fail("looped cross pass mixer weight index exceeds view");
+            }
+            DispatchBinding b = base_binding(KernelId::LOOPED_CROSS_PASS_MIXER);
+            b.weight_index = n.mix_a_weight_index;
+            b.host_weight_index = n.mix_b_weight_index;
+            b.parameter_index0 = n.norm_parameter_index;
+            b.parameter_index1 = n.gate_pair_parameter_index;
+            b.group_size = n.rank;
+            b.input_slots[0] = node.inputs[0].id;
+            b.input_slots[1] = node.inputs[1].id;
+            b.input_count = 2;
+            auto po = c.produce(node.outputs[0]);
+            if (!po.ok()) return po;
+            b.output_slots[0] = node.outputs[0].id;
+            b.output_count = 1;
+            c.push(b);
+            return Status::make_ok();
+        }
+        case PrimitiveKind::LOOPED_LORA_ADD: {
+            const auto& n = node_as<LoopedLoraAddNode>(node);
+            if (n.lora_a_weight_index >= c.weights.count ||
+                n.lora_b_weight_index >= c.weights.count) {
+                return fail("looped lora weight index exceeds view");
+            }
+            DispatchBinding b = base_binding(KernelId::LOOPED_LORA_ADD);
+            b.weight_index = n.lora_a_weight_index;
+            b.host_weight_index = n.lora_b_weight_index;
+            b.parameter_index0 = n.gate_parameter_index;
+            b.scalar_a = n.scale;
+            b.group_size = n.rank;
+            b.input_slots[0] = node.inputs[0].id;
+            b.input_slots[1] = node.inputs[1].id;
+            b.input_count = 2;
+            auto po = c.produce(node.outputs[0]);
+            if (!po.ok()) return po;
+            b.output_slots[0] = node.outputs[0].id;
+            b.output_count = 1;
+            c.push(b);
+            return Status::make_ok();
+        }
+        case PrimitiveKind::LOOPED_CD_HIDDEN: {
+            const auto& n = node_as<LoopedCdHiddenNode>(node);
+            DispatchBinding b = base_binding(KernelId::LOOPED_CD_HIDDEN);
+            b.scalar_a = n.alpha;
+            b.flags = n.gate_mode;
+            b.group_size = static_cast<uint32_t>(n.think_start_id);
+            b.rotary_dim = static_cast<uint32_t>(n.think_end_id);
+            b.input_slots[0] = node.inputs[0].id;
+            b.input_slots[1] = node.inputs[1].id;
+            b.input_count = 2;
+            auto po = c.produce(node.outputs[0]);
+            if (!po.ok()) return po;
+            b.output_slots[0] = node.outputs[0].id;
+            b.output_count = 1;
+            c.push(b);
+            return Status::make_ok();
+        }
         case PrimitiveKind::HYPER_APPLY: {
             const auto& hn = node_as<HyperApplyNode>(node);
             DispatchBinding b = base_binding(KernelId::HYPER_APPLY);
@@ -1150,7 +1233,11 @@ Status finalize_layout(Ctx& c) {
             case KernelId::HYPER_APPLY:
             case KernelId::HYPER_INJECT:
             case KernelId::REPEAT_STREAMS:
-            case KernelId::MEAN_STREAMS: return "hyper";
+            case KernelId::MEAN_STREAMS:
+            case KernelId::LOOPED_WORKSPACE_ENTRY:
+            case KernelId::LOOPED_CROSS_PASS_MIXER:
+            case KernelId::LOOPED_LORA_ADD:
+            case KernelId::LOOPED_CD_HIDDEN: return "hyper";
             case KernelId::PAGED_ATTENTION:
             case KernelId::KV_APPEND:
             case KernelId::ROPE:

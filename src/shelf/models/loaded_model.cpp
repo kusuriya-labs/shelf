@@ -2,6 +2,7 @@
 #include <shelf/models/hunyuan_dense/model/lower_to_primitives.h>
 #include <shelf/models/plamo3/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/runtime/executor_footprint.h>
 #include <shelf/models/tp_rank_model.h>
@@ -637,6 +638,61 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
     if (!lowered.ok()) return lowered.status();
     input.lowered = lowered.release();
     return input;
+}
+
+Status LoadedModel::load_looped_adapter(
+    const std::string& adapter_path,
+    const std::string& model_dir,
+    std::uint32_t loop_depth,
+    gpu::GpuArena& arena,
+    hipStream_t stream) {
+    if (owns_dense_ == nullptr || dense_ == nullptr) {
+        return Status::unsupported(
+            "looped adapter is supported only for dense Qwen3.5/3.8 models",
+            __FILE__, __LINE__);
+    }
+    auto res = shelf::qwen35::load_looped_adapter_weights(
+        adapter_path, dense_->text_config(), model_dir, loop_depth, arena, stream);
+    if (!res.ok()) return res.status();
+    auto ptr = std::make_shared<shelf::qwen35::LoopedAdapterWeights>(res.release());
+    owns_dense_->set_looped_adapter(std::move(ptr));
+    return Status::make_ok();
+}
+
+std::uint32_t LoadedModel::effective_attention_layers(
+    std::uint32_t loop_depth) const noexcept {
+    const auto& tc = hybrid_config();
+    std::uint32_t base = static_cast<std::uint32_t>(
+        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
+    const auto* la = looped_adapter();
+    if (la == nullptr || loop_depth <= 1u ||
+        la->meta.core_end <= la->meta.core_start ||
+        la->meta.core_end > tc.num_hidden_layers) {
+        return base;
+    }
+    const std::uint32_t extra = loop_depth - 1u;
+    for (std::uint32_t l = la->meta.core_start; l < la->meta.core_end; ++l) {
+        if (!shelf::qwen_hybrid::layer_is_gdn(tc, l)) base += extra;
+    }
+    return base;
+}
+
+std::uint32_t LoadedModel::effective_gdn_layers(
+    std::uint32_t loop_depth) const noexcept {
+    const auto& tc = hybrid_config();
+    std::uint32_t base = static_cast<std::uint32_t>(
+        shelf::qwen_hybrid::count_layer_topology(tc).gdn_layers);
+    const auto* la = looped_adapter();
+    if (la == nullptr || loop_depth <= 1u ||
+        la->meta.core_end <= la->meta.core_start ||
+        la->meta.core_end > tc.num_hidden_layers) {
+        return base;
+    }
+    const std::uint32_t extra = loop_depth - 1u;
+    for (std::uint32_t l = la->meta.core_start; l < la->meta.core_end; ++l) {
+        if (shelf::qwen_hybrid::layer_is_gdn(tc, l)) base += extra;
+    }
+    return base;
 }
 
 }  // namespace shelf::models

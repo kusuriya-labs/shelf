@@ -44,6 +44,10 @@ struct GatedAttentionLoweringIndices {
     bool has_block_mask = false;
     RT::ValueId block_mask{};
     std::uint32_t block_size = 0;
+    LoraLoweringBinding lora_q;
+    LoraLoweringBinding lora_k;
+    LoraLoweringBinding lora_v;
+    LoraLoweringBinding lora_o;
 };
 
 inline RT::ValueId emit_gated_attention(
@@ -65,12 +69,12 @@ inline RT::ValueId emit_gated_attention(
     const RT::AttentionShapeKey attn_key{geo.query_heads, geo.kv_heads,
                                          geo.head_dim, geo.rotary_dim};
 
-    const RT::ValueId v_qproj = em.linear(*w.q, idx.w_q, normed);
-    name_last("q_proj");
-    const RT::ValueId v_k = em.linear(*w.k, idx.w_k, normed);
-    name_last("k_proj");
-    const RT::ValueId v_v = em.linear(*w.v, idx.w_v, normed);
-    name_last("v_proj");
+    const RT::ValueId v_qproj = em.linear_with_lora(
+        *w.q, idx.w_q, normed, idx.lora_q, debug_prefix + "q_proj");
+    const RT::ValueId v_k = em.linear_with_lora(
+        *w.k, idx.w_k, normed, idx.lora_k, debug_prefix + "k_proj");
+    const RT::ValueId v_v = em.linear_with_lora(
+        *w.v, idx.w_v, normed, idx.lora_v, debug_prefix + "v_proj");
 
     const RT::ValueId v_q = em.value(q_features);
     const RT::ValueId v_gate = em.value(q_features);
@@ -153,10 +157,9 @@ inline RT::ValueId emit_gated_attention(
         em.emit(RT::PrimitiveNode{mn}, {v_ctx, v_gs}, {v_att});
         name_last("attn_gated");
     }
-    const RT::ValueId block_out =
-        em.linear(*w.o, idx.w_o, v_att, geo.out_dtype);
-    name_last("o_proj");
-    if (geo.tp_combine) pg.nodes.back().tp_combine = 1;
+    const RT::ValueId block_out = em.linear_with_lora(
+        *w.o, idx.w_o, v_att, idx.lora_o, debug_prefix + "o_proj",
+        geo.out_dtype, geo.tp_combine);
     return block_out;
 }
 

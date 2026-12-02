@@ -789,6 +789,15 @@ Result<StepResult> ContinuousBatcher::step() {
                     continue;
                 }
                 prefix_begin_capture(request);
+                if (executor_.loop_think_state.data<uint32_t>() != nullptr) {
+                    const uint32_t think_init = scan_loop_think_state(
+                        restored_prefix, 0u,
+                        executor_.config.loop_think_start_id,
+                        executor_.config.loop_think_end_id);
+                    const Status think_st = set_loop_think_state(
+                        executor_, request.sequence.slot, think_init, stream_);
+                    if (!think_st.ok()) return think_st;
+                }
             }
             if (prefix_cache_->strategy() == PrefixCacheStrategy::Slot) {
                 const uint32_t input_len =
@@ -2344,6 +2353,11 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
         req.sequence.position = scheduled.prefix_tokens + verify.num_committed_target_tokens;
         const uint32_t pages = kv_pages_for_tokens(req.sequence.position, config_.page_tokens);
         st = rollback_sequence_append(req.sequence, pages, stream_);
+        if (!st.ok()) return st;
+    }
+    if (executor_.loop_think_state.data<uint32_t>() != nullptr) {
+        const uint32_t row = scheduled.token_begin + (walk.rows.empty() ? accepted : walk.rows[accepted]);
+        st = commit_loop_think_row(executor_, req.sequence.slot, row, stream_);
         if (!st.ok()) return st;
     }
     req.ngram.record_outcome(accepted);

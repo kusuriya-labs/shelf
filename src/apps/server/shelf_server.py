@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import signal
 import sys
@@ -172,6 +173,14 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--tp-transport", opts.tp_transport]
     if opts.verify_weights:
         argv += ["--verify-weights", "1"]
+    if opts.loop_adapter:
+        argv += ["--loop-adapter", opts.loop_adapter]
+    if opts.loop_depth is not None:
+        argv += ["--loop-depth", str(opts.loop_depth)]
+    if opts.loop_gate is not None:
+        argv += ["--loop-gate", opts.loop_gate]
+    if opts.loop_cd_alpha is not None:
+        argv += ["--loop-cd-alpha", str(opts.loop_cd_alpha)]
     return argv
 
 
@@ -671,6 +680,14 @@ def parse_args(argv=None):
                         help="tensor parallel transport の選択")
     parser.add_argument("--verify-weights", action="store_true",
                         help="verify quantized payload CRC32 on load")
+    parser.add_argument("--loop-adapter", default=None,
+                        help="retrofitted looped Qwen adapter safetensors path or directory")
+    parser.add_argument("--loop-depth", type=int, default=None,
+                        help="recurrent middle-layer loop passes T >= 1")
+    parser.add_argument("--loop-gate", default=None, choices=("think", "always", "off"),
+                        help="LoopCD-Hidden gating mode (default think)")
+    parser.add_argument("--loop-cd-alpha", type=float, default=None,
+                        help="LoopCD-Hidden extrapolation alpha")
     opts = parser.parse_args(argv)
     if opts.prefix_cache_strategy == "off":
         opts.prefix_cache = 0
@@ -758,6 +775,20 @@ def parse_args(argv=None):
         parser.error("--ngram-max-match must be >= --ngram-min-match")
     if opts.ngram and opts.pipeline_parallel > 1:
         parser.error("--ngram requires --pipeline-parallel 1")
+    if opts.loop_cd_alpha is not None and (
+            not math.isfinite(opts.loop_cd_alpha) or opts.loop_cd_alpha > 2):
+        parser.error("--loop-cd-alpha must be finite and <= 2 (negative selects auto)")
+    if opts.loop_adapter and (opts.placement or (opts.mtp and opts.loop_depth != 1)):
+        parser.error("--loop-adapter requires dense Qwen; MTP is unsupported at T > 1")
+    if opts.loop_depth is not None and not 1 <= opts.loop_depth <= 32:
+        parser.error("--loop-depth must be between 1 and 32")
+    if opts.loop_depth is not None and opts.loop_depth > 1 and not opts.loop_adapter:
+        parser.error("--loop-depth > 1 requires --loop-adapter")
+    if opts.loop_adapter and (
+            opts.tensor_parallel != 1 or opts.pipeline_parallel != 1 or opts.expert_parallel != 1):
+        parser.error(
+            "--loop-adapter requires --tensor-parallel 1, --pipeline-parallel 1, "
+            "and --expert-parallel 1")
     if opts.dfly_drafts is None:
         env_drafts = os.environ.get("SHELF_HY4_DFLY_DRAFTS")
         if env_drafts:
@@ -791,6 +822,12 @@ def _validate_model_dirs(opts) -> None:
         if not dflash2_dir.is_dir():
             raise SystemExit(f"dflash2 model directory not found: {dflash2_dir}")
         opts.dflash2_model_dir = str(dflash2_dir)
+
+    if opts.loop_adapter:
+        loop_path = Path(opts.loop_adapter).resolve()
+        if not loop_path.exists():
+            raise SystemExit(f"loop adapter path not found: {loop_path}")
+        opts.loop_adapter = str(loop_path)
 
 
 def speculative_meta(opts) -> dict | None:

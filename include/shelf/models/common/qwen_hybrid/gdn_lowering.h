@@ -44,6 +44,10 @@ struct GdnLoweringIndices {
     std::uint32_t p_a_log = 0;
     std::uint32_t p_gdn_norm = 0;
     std::uint32_t state_index = 0;
+    LoraLoweringBinding lora_qkv;
+    LoraLoweringBinding lora_b;
+    LoraLoweringBinding lora_a;
+    LoraLoweringBinding lora_out;
 };
 
 inline RT::ValueId emit_gdn(
@@ -66,14 +70,14 @@ inline RT::ValueId emit_gdn(
                                   geo.key_head_dim, geo.value_head_dim,
                                   geo.conv_kernel};
 
-    const RT::ValueId v_qkv = em.linear(*w.qkv, idx.w_qkv, normed);
-    name_last("gdn_qkv");
+    const RT::ValueId v_qkv = em.linear_with_lora(
+        *w.qkv, idx.w_qkv, normed, idx.lora_qkv, debug_prefix + "gdn_qkv");
     const RT::ValueId v_z = em.linear(*w.z, idx.w_z, normed);
     name_last("gdn_z");
-    const RT::ValueId v_b = em.linear(*w.b, idx.w_b, normed);
-    name_last("gdn_b");
-    const RT::ValueId v_a = em.linear(*w.a, idx.w_a, normed);
-    name_last("gdn_a");
+    const RT::ValueId v_b = em.linear_with_lora(
+        *w.b, idx.w_b, normed, idx.lora_b, debug_prefix + "gdn_b");
+    const RT::ValueId v_a = em.linear_with_lora(
+        *w.a, idx.w_a, normed, idx.lora_a, debug_prefix + "gdn_a");
 
     const RT::ValueId v_conv = em.value(conv_features, RT::ValueDType::F32);
     const RT::StateId conv_state =
@@ -159,10 +163,9 @@ inline RT::ValueId emit_gdn(
         }
         name_last("gdn_gated");
     }
-    const RT::ValueId block_out =
-        em.linear(*w.out, idx.w_out, v_gated, geo.out_dtype);
-    name_last("gdn_out");
-    if (geo.tp_combine) pg.nodes.back().tp_combine = 1;
+    const RT::ValueId block_out = em.linear_with_lora(
+        *w.out, idx.w_out, v_gated, idx.lora_out, debug_prefix + "gdn_out",
+        geo.out_dtype, geo.tp_combine);
     return block_out;
 }
 

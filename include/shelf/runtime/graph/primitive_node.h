@@ -43,6 +43,10 @@ enum class PrimitiveKind : uint16_t {
     REPEAT_STREAMS = 31,
     HYPER_INJECT = 32,
     MEAN_STREAMS = 33,
+    LOOPED_WORKSPACE_ENTRY = 34,
+    LOOPED_CROSS_PASS_MIXER = 35,
+    LOOPED_LORA_ADD = 36,
+    LOOPED_CD_HIDDEN = 37,
 };
 
 inline const char* to_string(PrimitiveKind k) noexcept {
@@ -81,6 +85,10 @@ inline const char* to_string(PrimitiveKind k) noexcept {
         case PrimitiveKind::REPEAT_STREAMS: return "REPEAT_STREAMS";
         case PrimitiveKind::HYPER_INJECT: return "HYPER_INJECT";
         case PrimitiveKind::MEAN_STREAMS: return "MEAN_STREAMS";
+        case PrimitiveKind::LOOPED_WORKSPACE_ENTRY: return "LOOPED_WORKSPACE_ENTRY";
+        case PrimitiveKind::LOOPED_CROSS_PASS_MIXER: return "LOOPED_CROSS_PASS_MIXER";
+        case PrimitiveKind::LOOPED_LORA_ADD: return "LOOPED_LORA_ADD";
+        case PrimitiveKind::LOOPED_CD_HIDDEN: return "LOOPED_CD_HIDDEN";
     }
     return "UNKNOWN";
 }
@@ -366,6 +374,42 @@ struct QsaSelectNode {
     float scale = 1.0f;
 };
 
+struct LoopedWorkspaceEntryNode {
+    RowwiseShapeKey shape;
+    uint32_t entry_a_weight_index = UINT32_MAX;
+    uint32_t entry_b_weight_index = UINT32_MAX;
+    uint32_t norm_pair_parameter_index = UINT32_MAX;
+    uint32_t gate_pair_parameter_index = UINT32_MAX;
+    uint32_t rank = 128;
+};
+
+struct LoopedCrossPassMixerNode {
+    RowwiseShapeKey shape;
+    uint32_t mix_a_weight_index = UINT32_MAX;
+    uint32_t mix_b_weight_index = UINT32_MAX;
+    uint32_t norm_parameter_index = UINT32_MAX;
+    uint32_t gate_pair_parameter_index = UINT32_MAX;
+    uint32_t rank = 128;
+};
+
+struct LoopedLoraAddNode {
+    RowwiseShapeKey output_shape;
+    RowwiseShapeKey input_shape;
+    uint32_t lora_a_weight_index = UINT32_MAX;
+    uint32_t lora_b_weight_index = UINT32_MAX;
+    uint32_t gate_parameter_index = UINT32_MAX;
+    float scale = 1.0f;
+    uint32_t rank = 16;
+};
+
+struct LoopedCdHiddenNode {
+    RowwiseShapeKey shape;
+    float alpha = 0.0f;
+    uint32_t gate_mode = 0;
+    int32_t think_start_id = 248068;
+    int32_t think_end_id = 248069;
+};
+
 using PrimitiveNode = std::variant<
     EmbeddingLookupNode,
     LinearNode,
@@ -400,7 +444,11 @@ using PrimitiveNode = std::variant<
     PleStreamDotNode,
     RepeatStreamsNode,
     HyperInjectNode,
-    MeanStreamsNode
+    MeanStreamsNode,
+    LoopedWorkspaceEntryNode,
+    LoopedCrossPassMixerNode,
+    LoopedLoraAddNode,
+    LoopedCdHiddenNode
 >;
 
 inline PrimitiveKind primitive_kind_of(const PrimitiveNode& n) noexcept {
@@ -440,6 +488,10 @@ inline PrimitiveKind primitive_kind_of(const PrimitiveNode& n) noexcept {
         else if constexpr (std::is_same_v<T, RepeatStreamsNode>) return PrimitiveKind::REPEAT_STREAMS;
         else if constexpr (std::is_same_v<T, HyperInjectNode>) return PrimitiveKind::HYPER_INJECT;
         else if constexpr (std::is_same_v<T, MeanStreamsNode>) return PrimitiveKind::MEAN_STREAMS;
+        else if constexpr (std::is_same_v<T, LoopedWorkspaceEntryNode>) return PrimitiveKind::LOOPED_WORKSPACE_ENTRY;
+        else if constexpr (std::is_same_v<T, LoopedCrossPassMixerNode>) return PrimitiveKind::LOOPED_CROSS_PASS_MIXER;
+        else if constexpr (std::is_same_v<T, LoopedLoraAddNode>) return PrimitiveKind::LOOPED_LORA_ADD;
+        else if constexpr (std::is_same_v<T, LoopedCdHiddenNode>) return PrimitiveKind::LOOPED_CD_HIDDEN;
         else return PrimitiveKind::LINEAR;
     }, n);
 }

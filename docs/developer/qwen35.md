@@ -605,6 +605,17 @@ dense model の weight は「共通 backbone + dense FFN」の合成で、FFN �
 - `include/shelf/runtime/program/kernel_id.h`
   - `KernelId` enum
 
+### Looped Adapter（後付け中間層ループ + `<think>` ゲート付き LoopCD-Hidden）
+
+- `include/shelf/runtime/loop_gate.h` / `include/shelf/models/qwen35/model/looped_adapter.h` / `src/shelf/models/qwen35/model/looped_adapter.cpp`
+  - `LoopedAdapterWeights` は `ckpt_*.json` と `ckpt_*.safetensors` を読み込み、slot clamping（$\hat{p} = \min(e, T_{\max}-2)$, $\hat{q} = \min(T-2-e, T_{\max}-2)$）をロード時に解決した上で、WorkspaceEntry ゲート（$\tanh(g_{\text{state}})$ / $g_{\text{mix}}$）・CrossPassMixer ゲート（$\gamma$ / $\delta\kappa$）・rank-16 LoRA pass ゲートを F32 静的パラメータ、低ランク射影行列を BF16 `MatrixWeight` として GPU arena へ配置する。
+- `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
+  - `loop_depth == 1`（およびアダプタ未指定時）は従来と同一の単一パス lowering を生成する。
+  - `loop_depth >= 2` では Prelude (`[0, core_start)`) の出力を `anchor` として保持し、Core (`[core_start, core_end)`) を $T$ 回反復する。各パスごとに独立した KV / GDN 状態スロット（`attention_layers + (T-1) * core_attn`、`gdn_layers + (T-1) * core_gdn`）を割り当て、追加パス先頭で `LoopedWorkspaceEntryNode`、各 Core 層前で `LoopedCrossPassMixerNode`、対象 linear 後へ `LoopedLoraAddNode` を挿入する。`DFlash2` の hidden tap が Core 内を指す場合は最終 Core パス（`pass == T - 1`）の出力を接続する。Core 終了後、`alpha != 0` かつ `loop_gate != Off` の場合は `LoopedCdHiddenNode` を経て Coda（先頭 `coda_lora_layers` に LoRA）へ進む。
+- `src/shelf/kernels/fused/looped_qwen.hip` / `src/shelf/inference/execution/looped_qwen_dispatch.hip`
+  - HIP Graph キャプチャ安全な `looped_think_mask_kernel` と `looped_cd_hidden_kernel` により、Decode / Prefill（`ExecutionClass != SPEC_VERIFY`）と投機 Verify（chain および `tree_row_parent` による木構造）の双方で `<think>...</think>`（`include_end_token = false`）の逐次等価マスク $\mu_m \in \{0, 1\}$ を評価し、Verify 完了後は `commit_loop_think_row` で勝ち残り行 $m^*$ の状態を `loop_think_state[slot]` へ確定する。
+  - ゲート用の状態と行マスクは `think` で外挿が有効なときだけ確保する。各要求の先頭行は保存済みスロットから開始し、接頭辞長 0 では初期値 0 に戻す。木の親番号はバッチ全体の行番号であり、検証要求の行範囲内で親から子の順に評価する。通常の prefill と decode は同じバッチ内でも要求ごとに逐次処理する。
+
 ### Selector
 
 - `include/shelf/inference/execution/selectors/elementwise_selector.h`
