@@ -174,7 +174,7 @@ class KvTierAdapter {
 
     KvTierAdapterConfig config_;
     uint32_t page_tokens_ = 16u;
-    kv_tier_handle* handle_ = nullptr;
+    [[maybe_unused]] kv_tier_handle* handle_ = nullptr;  // SHELF_ENABLE_KV_TIER=OFF では未使用
     mutable std::mutex io_mutex_;
     std::vector<uint8_t> page_staging_;
     std::vector<uint8_t> state_staging_;

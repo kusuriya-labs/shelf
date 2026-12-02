@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unistd.h>
@@ -168,7 +169,17 @@ int main() {
         : (std::string("/tmp/shelf_kv_tier_e2e_") +
            std::to_string(static_cast<long long>(::getpid())));
     std::error_code ec;
+    // 誤って既存ディレクトリを消さないよう、マーカーのある専用ディレクトリのみ再利用する。
+    const std::string marker = l3_dir + "/.shelf_kv_tier_e2e";
+    if (std::filesystem::exists(l3_dir, ec) && !std::filesystem::is_empty(l3_dir, ec) &&
+        !std::filesystem::exists(marker, ec)) {
+        std::fprintf(stderr, "ERROR: SHELF_KV_TIER_E2E_DIR is non-empty and not a test dir: %s\n",
+                     l3_dir.c_str());
+        return 1;
+    }
     std::filesystem::remove_all(l3_dir, ec);
+    std::filesystem::create_directories(l3_dir, ec);
+    { std::ofstream(marker) << "shelf kv-tier e2e scratch\n"; }
 
     uint32_t cached_prefix_tokens = 4096u;
     if (const char* tok_env = std::getenv("SHELF_KV_TIER_E2E_TOKENS")) {

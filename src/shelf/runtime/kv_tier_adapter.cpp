@@ -518,10 +518,11 @@ Status KvTierAdapter::offload_checkpoint(
         const Status pack_st = codec.pack_pages_to_host(
             kv_pool, page_ids, page_staging_.data(), total_kv_bytes, stream);
         if (!pack_st.ok()) return pack_st;
+        // put_pages_raw は io_mutex_ を取らないため、staging 読み出し中も保持して並行利用の競合を防ぐ。
+        const Status put_kv_st = put_pages_raw(
+            scope, tokens, page_staging_.data(), page_bytes, page_ids.size());
+        if (!put_kv_st.ok()) return put_kv_st;
     }
-    const Status put_kv_st = put_pages_raw(
-        scope, tokens, page_staging_.data(), page_bytes, page_ids.size());
-    if (!put_kv_st.ok()) return put_kv_st;
     return put_state_raw(
         scope, tokens.subspan(0u, page_ids.size() * page_tokens_), state_tag,
         state_bytes, ring_length, ring_next_position);

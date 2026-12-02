@@ -2,6 +2,7 @@
 #include <shelf/runtime/executor.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -1369,7 +1370,12 @@ Status PrefixCache::offload_to_tier(
         scope, tok_span, kv_tier_state_tag_, *seq.kv_pool(), page_ids, cold_codec_,
         state_->host_slot_bytes(check_slot), state_->ring_length(check_slot),
         state_->ring_next(check_slot), stream);
-    if (!st.ok()) return st;
+    if (!st.ok()) {
+        // fail-open: L3 側の障害でホット側の保存済み推論を失敗扱いにしない。
+        std::fprintf(stderr, "[prefix_cache] warning: kv-tier offload failed (continuing): %s\n",
+                     st.message().c_str());
+        return Status::make_ok();
+    }
     ++stats_.tier_offloads;
     return Status::make_ok();
 }
