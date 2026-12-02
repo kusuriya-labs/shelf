@@ -264,10 +264,32 @@ drafter ring の保存先は `PrefixCacheConfig::spec_ring_bytes` で指定す�
   `invalid_argument` で失敗し、ring を持たない entry になるため DFlash2 の restore は
   起きない。compute は DFlash2 有効時に必ず設定する。
 
+## kv-tier 連携（オプショナル L2 RAM / L3 NVMe オフロード）
+
+`-DSHELF_ENABLE_KV_TIER=ON -DSHELF_KV_TIER_DIR=<path>` 指定時のみ、外部 Rust クレート `kv-tier`（`target/release/libkv_tier.a` / `include/kv_tier.h`）を `shelf_runtime` へリンクし、`SHELF_HAS_KV_TIER=1` を定義する。既定の `OFF` では外部 Rust 依存をリンクせず、`KvTierAdapter::is_compiled_in()` は `false` を返す。
+
+### `ColdPageCodec`
+
+実装は `include/shelf/inference/state/cold_page_codec.h`・`src/shelf/inference/state/cold_page_codec.hip`（`shelf_inference_state`）。
+
+- `PagedKVPool` の Layer-Major 配置（`k_pool` / `v_pool`、FP8 時は `k_scale_pool` / `v_scale_pool` を含む）と、1 論理ページ単位の連続バイト列（Page-First）を相互変換する HIP カーネル `cold_page_transfer_kernel<kPack>` を提供する。
+- `BF16`・`FP8_E4M3`・`OCTAVE` 全形式に対応し、16 バイトアライン時は `uint4` ベクトル転送を使う。
+- `pack_pages_device` / `unpack_pages_device` / `pack_pages_to_host` / `unpack_pages_from_host` を提供し、内部ステージング領域は `shutdown()` で明示解放する。
+
+### `KvTierAdapter` と `PrefixCache` 統合
+
+実装は `include/shelf/runtime/kv_tier_adapter.h`・`src/shelf/runtime/kv_tier_adapter.cpp`・`src/shelf/runtime/prefix_cache.cpp`。
+
+- `KvTierAdapter` は `kv_tier_handle*`（L1/L2/L3 + 連鎖 SHA-256 Radix 索引、L3 は `O_DIRECT` + `io_uring`）とホスト側ステージング（`io_mutex_` で排他制御）のみを所有し、VRAM を保持しない。`PrefixCacheConfig::shared_kv_tier` として渡すことで、`ComputeSession` 破棄後も複数セッション間で L2/L3 ストアを共有できる。
+- テナント分離（`KvTierTenantScope {tenant_id, shared_namespace}`）、プール形状と状態サイズから算出するレイアウト識別 `state_tag`（`compute_kv_tier_state_tag`）、`SpecRing` メタデータ（`ring_length` / `ring_next_position`）を含む `StateBlob` ヘッダ直列化、および RAII ガードによるリース即時解放を備える。
+- `PrefixCacheConfig` の `kv_tier_dir` / `kv_tier_l2_bytes` / `kv_tier_l3_bytes`（CLI: `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`、既定無効）または `shared_kv_tier` が有効なとき、checkpoint 保存時に `offload_checkpoint` で L2/L3 へ退避し（失敗時はホットキャッシュを阻害しない fail-open）、ホットキャッシュミス時は `lookup_prefix` → `restore_from_tier` で KV ページとハイブリッド状態（GDN / DFlash2 ring 等）を VRAM へ復元する。
+- `PrefixCacheStats` に `tier_offloads` / `tier_hits` / `tier_restores` を記録し、`PrefixCache::drain_tier_l2_to_l3()` / `kv_tier_stats()` を公開する。実機 L3 復元 E2E 検証の詳細は [../research/20261202/kv_tier_shelf_adapter_e2e.md](../research/20261202/kv_tier_shelf_adapter_e2e.md) を参照。
+
 ## 検証
 
 `tests/unit/test_prefix_cache.hip` が radix tree、page 共有、checkpoint の save / restore、
 eviction、pin、slot、ring を GPU 上で固定する。
 `tests/unit/test_prefix_cache_batcher.hip` が 1 chunk に収まる prompt でも tail が
 保存され、次の request が restore することを固定する。
+`tests/unit/test_kv_tier_adapter.cpp`（`cpu;required`）、`tests/unit/test_cold_page_codec.hip`（`gpu1;required`）、および `tests/unit/test_kv_tier_e2e.hip`（`SHELF_ENABLE_KV_TIER=ON` 時 `gpu1;optional;external_files`）が `kv-tier` アダプタと `ColdPageCodec` の契約を固定する。
 `tests/server/test_compute_prefix_contract.py` が JSONL contract を固定する。

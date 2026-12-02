@@ -669,6 +669,15 @@ workspace range や workspace storage の value と重ならないことを検�
 - hidden tap は層の出力 value を外部出力へ足す。最終層の tap は head の末尾出力と同一 value
   になるため graph 検証が duplicate として拒否する（dense と同じ挙動）。
 
+## 6-3. EXL3-INT8 単一リクエスト AR decode 融合
+
+Qwen3.5 / 3.6 MoE EXL3-INT8 の単一リクエスト・単一行 AR decode（`actual_rows == 1`、`num_requests == 1`、TP 無効、prefill / verify なし）では、`src/shelf/inference/execution/moe_hybrid_decode.hip`（`moe_hybrid_decode_enabled` / `try_moe_hybrid_decode_fusion`）および `src/shelf/kernels/fused/moe/hybrid_decode.hip`（ヘッダ `include/shelf/kernels/fused/moe/hybrid_decode.h`）により、Persistent-M1（`SHELF_MOE_PERSISTENT`）と独立してバックボーンおよび最終段の演算を融合する。制御は `SHELF_QWEN35MOE_FAST_DECODE`（既定 `1`、`0` で既存経路へ戻す）。
+
+- **GDN 層**: pre-norm を QKV/Z グループ入力の回転・量子化に統合し、`in_proj_b` / `in_proj_a` 用の BF16 norm 出力を同時に保存する。`STATEFUL_CAUSAL_CONV1D` と `SILU` を単一起動（`launch_moe_hybrid_conv_silu`）にし、再帰更新後の RMSNorm・ゲート・乗算・出力射影入力回転も統合する。
+- **Full Attention 層**: pre-norm を QKV 入力回転・量子化へ統合し、Q/gate 分離・Q/K RMSNorm・RoPE・BF16 KV append の 6 論理 dispatch を単一起動（`launch_moe_hybrid_attn_prep`）で処理する。paged attention 本体は既存カーネルを使い、出力の sigmoid gate・乗算・出力射影入力回転を統合する。
+- **層間と最終段**: 出力射影直後の BF16 残差加算と pre-MoE RMSNorm を単一起動（`launch_moe_hybrid_residual_norm`）にし、Persistent-M1 のルーティング・共有 expert・最終加算は変更しない。最終段は 2048 幅の gather・final RMSNorm・6 bpw `lm_head` 入力回転を統合する（既存 GEMM の split-K と加算順は不変）。
+- **フォールバック条件**: 形状・dtype・BF16 KV・ワークスペース非重複の条件を満たさない場合、または prefill・投機 verify・複数行・TP・ダンプ / デバッグ指定時は既存経路へ戻る。計測・検証記録は [../research/20261201/issue65_qwen36_ar_fusion_fast.md](../research/20261201/issue65_qwen36_ar_fusion_fast.md) を参照。
+
 ## 7. test contract
 
 | test | label | 固定する内容 |

@@ -17,7 +17,19 @@ Shelf は AMD RDNA4 GPU（`gfx1201`）向けの推論ランタイムである。
 5. **品質確認とベンチマーク** — [quantize.md](quantize.md#品質確認) / [bench.md](bench.md)
    - 変換したモデルや KV 量子化設定の精度は `shelf_quantize.py quality`・`tools/quality/kld-vs-bf16.sh`・`shelf-bench quality` で BF16 基準との KLD / top-1 一致率を確認する。速度は `shelf-bench pp` / `tg` で測る。
 6. **環境変数とトラブルシュート** — [env_vars.md](env_vars.md) / [build.md](build.md#rocm-バージョンごとの注意とトラブルシュート)
-   - EXL3-INT8 の prefill 経路切替（A: hipBLASLt / B: 自前 WMMA）や診断フラグはすべて [env_vars.md](env_vars.md) に一元化している。
+   - EXL3-INT8 prefill 経路（既定 `8a8_rb32_gemmd` + プロデューサ融合）・chunked GDN prefill・Online N-gram L2 共有キャッシュや各種診断フラグはすべて [env_vars.md](env_vars.md) に一元化している。
+
+---
+
+## 対応モデルと主な機能
+
+- **Qwen3.5 / Qwen3.8 Dense**（`qwen3_5`）: BF16 / HF FP8 / EXL3-INT8（mul24）。DFlash2 / MTP / Online N-gram 投機デコード（GDN `compact_log`・木検証・L2 共有キャッシュ対応）、chunked GDN prefill、EXL3 `8a8_rb32_gemmd` + プロデューサ融合、静的 YaRN、Prefix Cache に対応。
+- **Qwen3.5 / Qwen3.6 MoE・Qwen4Exp（Qwen3.8-Flash-Next）**（`qwen3_5_moe` / `qwen4_exp`）: Quark MXFP4 / EXL3-INT8。TP / EP / PP 並列、単一リクエスト AR decode 融合（Qwen3.5/3.6 MoE）、QSA・PLE（Qwen4Exp）、DFlash2 / MTP 投機に対応。
+- **PLaMo 3 Translate**（`plamo3`・実験的）: 0.8B / 2B / 8B BF16 および 2B EXL3-INT8（単一要求 decode の Persistent Megakernel 対応）。[compute.md](compute.md) / [server.md](server.md#plamo-3-translate)。
+- **Hy-MT3**（`hunyuan_v1_dense`）: 1.8B / 7B BF16 および EXL3-INT8（単一要求 decode の層内融合対応）。[../developer/hunyuan_dense.md](../developer/hunyuan_dense.md)。
+- **Hy4-flash**: 専用ローダ・MLA / sliding attention・EP 並列・FP8 Engram 対応。[hy4_flash.md](hy4_flash.md)。
+- **Inkling-2-Mini**（`inkling2_loop`・実験的）: 単一 GPU・単一シーケンスの BF16 / NVFP4 / MXFP8 および EXL3-INT8 実行・decode 融合（`shelf-bench` で DSpark 投機評価対応）。[compute.md](compute.md#inkling-2-mini-テキスト実行実験的) / [bench.md](bench.md#inkling-2-mini)。
+- **Prefix Cache / オプショナル `kv-tier` L2・L3 オフロード**: Radix / Slot 方式の GPU-resident KV 共有とホスト checkpoint に加え、`-DSHELF_ENABLE_KV_TIER=ON` ビルドで L2 RAM / L3 NVMe（`--kv-tier-dir`）への退避・冷復元に対応。[build.md](build.md) / [compute.md](compute.md#prefix-cache)。
 
 ---
 
@@ -61,7 +73,7 @@ Shelf がビルド・実行対象とするのは **`gfx1201`（RDNA4）のみ**�
 
 - [build.md](build.md) — 要件・ビルド手順・CMake オプション・ROCm 10.2 / hipBLASLt ABI トラブルシュート
 - [quantize.md](quantize.md) — EXL3-INT8（mul24）・Ngram4 / Ngram5 の変換・形式検証・品質評価（BF16 基準 KLD / top-1）
-- [compute.md](compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・EXL3-INT8 prefill A/B・DFlash2 / MTP / YaRN / Prefix Cache）
+- [compute.md](compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・EXL3-INT8 prefill・DFlash2 / MTP / Online N-gram・YaRN・Prefix Cache / `kv-tier`・PLaMo 3 / Hy-MT3 / Inkling-2-Mini）
 - [hy4_flash.md](hy4_flash.md) — Hy4-flash の expert 並列
 - [server.md](server.md) — `shelf-server`（OpenAI Chat Completions / Responses API・エージェント接続・構造化出力）
 - [bench.md](bench.md) — `shelf-bench`（`pp` / `tg` / `quality` / microbench）

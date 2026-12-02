@@ -203,12 +203,11 @@ bf16 linear（非量子化）はアクティベーション量子化を挟まず
 
 `KV_APPEND` / `PAGED_ATTENTION` / `STATEFUL_CAUSAL_CONV1D` / `GDN_RECURRENCE` は `register_state` で state を Program に登録し、`descriptor_slot = slot + 1` として binding に入れる。
 
-GDN の conv state は bf16、recurrent state は fp16（`shelf::fp16_t`）で保持する。
+GDN の conv state は bf16、recurrent state は fp32（`GdnStateScalar = float`）で保持する。
 recurrence の matrix 演算は fp16 WMMA
-（`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`）で行い、`kLossy=true` は
-hi 項 1 回、`kLossy=false` は hi/lo の 4 項で積む。recurrent state の動的範囲は
-fp16 の表現域（|x| <= 65504）に限られ、recurrent state を複数行まとめて処理する
-kernel は行ごとに fp16 丸めを適用して 1 行ずつ書き戻す経路と bit 一致させる。
+（`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`）で行い、`kLossy=true`（既定、`SHELF_GDN_RECURRENCE_EXACT=0`）は
+hi 項 1 回、`kLossy=false`（`SHELF_GDN_RECURRENCE_EXACT=1`）は hi/lo の 4 項で積む。
+lossy 経路の prefill（`max_request_rows >= 64`、詳細条件は §7.4）では chunked prefill（並列 `prep` + 逐次 `scan`）を使用する。
 
 ### 3.4 workspace layout（`finalize_layout`）
 
@@ -414,6 +413,28 @@ Auto モードでは `execute_program` が単体 launcher を試す。
 `paged_attention_bf16_split_supports` / `paged_attention_fp8_split_supports` を正本とし、planner
 （`split_capability`）と kernel の両方がそれを読む。split kernel は capability の無い geometry で `hipErrorInvalidValue` を返す（`hipErrorNotSupported` ではない）。dispatch は `hipErrorNotSupported` だけを correctness fallback へ訳すため、planner が capability を見ずに split を選べば実行は失敗になる。
 
+### 7.4 EXL3-INT8 Prefill 融合（`8a8_rb32_gemmd` + A3）と chunked GDN Prefill
+
+EXL3-INT8（mul24）4 bit の 256 行以上 prefill と GDN 層の prefill では、次の最適化経路を既定で使用する。
+
+- **EXL3-INT8 融合 GEMM（`8a8_rb32_gemmd`）**
+  - 実装: `src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip`（`launch_exl3_mul24_prefill_8a8_rb32_gemmd`）、`src/shelf/inference/execution/optimized_dispatch.hip`。
+  - 既定モード（`SHELF_EXL3_PREFILL_MODE=rb32`）では、CTA 間 `ctl` 同期付きのオンデマンド重みデコード、128 要素ブロック単位の INT8 スケール `Sa` 直接適用、およびエピローグでの H128 出力回転・`svh` スケール・BF16 パックを単一カーネル `exl3_mul24_prefill_8a8_rb32_gemmd_kernel` に統合する。これにより従来の `rowprepare` / `recon_x4` / `flagged gemm` / `rotate_out_i32_fused` / `reset_slots` の分離起動を廃止している。
+  - `SHELF_EXL3_PREFILL_MODE=super64_gemmd` または `legacy` で従来経路へ切り替えられる。
+- **EXL3-INT8 A3 融合プロデューサ**
+  - 実装: `include/shelf/kernels/fused/exl3/rotate_quantize.h`、`src/shelf/kernels/fused/exl3/rotate_quantize.hip`、`src/shelf/inference/execution/optimized_dispatch.hip`。
+  - 既定有効（`SHELF_DISABLE_EXL3_PRODUCER` で無効化可能）。以下の前処理を回転・INT8 量子化（および先頭ブロックでの `ctl` ゼロ初期化）と 1 起動に統合する:
+    - `exl3_mul24_norm_rotate_multi_kernel`: Residual Add + `bf16_pf_oneplus` RMSNorm + 最大 3 平面（QKV・GDN `in_proj_qkv`/`in_proj_z`・MLP `gate`/`up`）の回転量子化。GDN の `input_layernorm` のように下流に BF16 消費者（`in_proj_b` / `in_proj_a`）がある場合は、オプショナル出力 `norm_out` へ正規化後 BF16 も同時に書き出す。
+    - `exl3_mul24_swiglu_rotate_f4_kernel`: SwiGLU + 回転量子化（`down_proj` 直前）。
+    - `exl3_mul24_gdn_norm_gate_rotate_f4_kernel`: GDN norm/gate + 回転量子化（`out_proj` 直前）。
+    - `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`: Full Attention `sigmoid * mul` + 回転量子化（`o_proj` 直前）。
+- **chunked GDN Prefill（`prep` + `scan` 分割）**
+  - 実装: `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`（`launch_gdn_recurrence_prefill_chunked`）。
+  - `launch_gdn_recurrence_f32_wmma` の lossy 経路（`SHELF_GDN_RECURRENCE_EXACT=0`）で、`SHELF_GDN_PREFILL_CHUNKED` が有効（既定 `1`）、`max_request_rows >= 64`（`SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS`）、`head_k == 128`、`head_v % 64 == 0`、`num_v_heads / key_heads <= 4`、および Q/K の 16 バイトアラインを満たすときに使用する。
+  - chunk サイズ `C=64` の WY 表現を、全 chunk 並列の `shelf_gdn_prefill_prep`（KKᵀ・QKᵀ・対角 16×16 前進代入・split-f16 WMMA で `T = (I+L)^-1` を f16 hi/lo 2 面へ保存）と、逐次の `shelf_gdn_prefill_scan`（状態 128×64 を f32 レジスタ保持、`D = T z` を T・z の hi/lo 3 項 WMMA）の 2 カーネルに分割する。
+  - 作業領域は 1 セグメント最大 1,024 行分（27B で 27,656,192 バイト）で、実行コンテキストの EXL3 一時領域を借用し、不足時は同ストリームの `hipMallocAsync` / `hipFreeAsync` で寿命管理する（graph capture 中の追加確保やメモリ不足時は従来 `v32` へフォールバック）。verify / tree / history 経路は従来経路を維持する。
+- 統合検証・品質・実測の詳細は [../research/20261202/prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md)・[../research/20261202/exl3_prefill_core_opt.md](../research/20261202/exl3_prefill_core_opt.md)・[../research/20261202/qwen38_gdn_prefill_opt.md](../research/20261202/qwen38_gdn_prefill_opt.md) を参照。
+
 ---
 
 ## 8. KernelId 一覧
@@ -503,7 +524,15 @@ Qwen35 の top-level load path は partition plan を
   - `try_launch_rmsnorm` / `try_launch_l2_normalize` / `try_launch_elementwise` / `try_launch_rope`
   - `try_launch_kv_append` / `try_launch_paged_attention` / `try_launch_gdn_conv1d` /
     `try_launch_gdn_recurrence` / `try_launch_output_gather`
+  - `try_launch_exl3_norm_prefill_multi` / `exl3_mul24_prefill_mode`
   - `read_kernel_mode`
+- `src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip`
+  - `launch_exl3_mul24_prefill_8a8_rb32_gemmd`
+- `src/shelf/kernels/fused/exl3/rotate_quantize.hip`
+  - `exl3_mul24_norm_rotate_multi_kernel` / `exl3_mul24_swiglu_rotate_f4_kernel` /
+    `exl3_mul24_gdn_norm_gate_rotate_f4_kernel` / `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`
+- `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`
+  - `launch_gdn_recurrence_prefill_chunked`（`shelf_gdn_prefill_prep` / `shelf_gdn_prefill_scan`）
 
 ### Correctness
 

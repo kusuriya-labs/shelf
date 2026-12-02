@@ -14,7 +14,7 @@ CLI オプションと環境変数の両方が用意されている項目（`--m
 | `HSA_USERPTR_FOR_PAGED_MEM` | 標準構成では `0` | compute (`--serve-stdio`) / server | ROCr が paged host allocation に USERPTR を使うかを指定する。`1` で有効 |
 | `HSA_USE_SVM` | 標準構成では `0` | compute (`--serve-stdio`) / server | ROCr が KFD の SVM API を使うかを指定する。`0` ではホストメモリの一時登録に従来の登録・解除経路を使う |
 
-CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LOAD_LIBSTDCXX_FIRST` / `SHELF_HIP_GRAPH` 等）は [build.md](build.md) を参照する。
+CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LOAD_LIBSTDCXX_FIRST` / `SHELF_HIP_GRAPH` / `SHELF_ENABLE_KV_TIER` / `SHELF_KV_TIER_DIR` 等）は [build.md](build.md) を参照する。
 
 `HSA_USERPTR_FOR_PAGED_MEM`、`HSA_USE_SVM`、`HSA_SVM_FOR_PAGED_MEM` のいずれかを
 起動環境で設定すると、compute はこの 3 変数を起動時のまま ROCr に渡す。標準構成では、ホストに常駐する
@@ -32,6 +32,12 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_ARENA_VMM` | `0` | runtime | `1` で GPU arena に VMM 割り当て経路を使用する |
 | `SHELF_INKLING2_EXPERTS` | `fast` | Inkling `compute` / `bench` | `fast` は RDNA4 の native 展開、`reference` はソフトウェア展開による比較用経路 |
 | `SHELF_INKLING2_GRAPH` | `1` | Inkling `compute` / `bench` | `1` は 1 トークン decode を HIP Graph で再生する。`0` は同じカーネルを eager で発行する（ビット一致の検証用）。`SHELF_INKLING2_EXPERTS=reference` では decode 融合経路を使わない |
+| `SHELF_INKLING2_EXL3_EXPERTS` | `rotated` | Inkling `compute` / `bench` | EXL3-INT8 複数行（32 行以上）の routed expert 経路を `plain`（素の grouped）/ `fused`（2 グループ融合）/ `rotated`（活性を 1 回だけ回転）から選ぶ |
+| `SHELF_INKLING2_EXL3_SPLITS` | `3,4,2,3` | Inkling `compute` / `bench` | EXL3-INT8 1 トークン decode の K 分割数を `qkv,o,w13,w2`（各 1〜4）で上書きする |
+| `SHELF_INKLING2_GROUPED_MIN` | `16` | Inkling `compute` / `bench` | grouped expert 経路を適用する最小行数（2〜2048） |
+| `SHELF_INKLING2_FEATURES` | 未設定 | Inkling `compute` / `bench` | `1` は DSpark 用 4 タップ特徴量をホストへ蓄積、`device` は最新チャンクをデバイスへ保持する |
+| `SHELF_INKLING2_SPEC` | `0` | Inkling `bench` (`tg --mode greedy`) | `1` で同梱 DSpark ドラフタによる 8 行 verify 投機デコードを実行する（`SHELF_INKLING2_FEATURES=device` 必須・BF16 語彙射影ターゲットのみ対応） |
+| `SHELF_INKLING2_TRACE_FILE` | 未設定 | Inkling `bench` (`tg --mode greedy`) | `SHELF_INKLING2_FEATURES=1` 時に特徴量軌跡（`PSFEAT01`）を書き出すファイルパス |
 | `SHELF_KV_POOL_PAGES` | 未設定（自動計算） | compute | 物理 KV pool のページ数を明示指定する（PP 等で全 stage のページ数を揃える用途） |
 | `SHELF_LM_HEAD_INT8` | `1` | compute / bench / runtime | `1` で BF16 の `lm_head` をロード時に INT8 W32 へ量子化する（`--lm-head-int8` と同等） |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式（`--tp-transport` と同等）。`host` は全方向でホスト転送、`auto` と `p2p` は検査を通った方向で peer 転送を使う |
@@ -48,12 +54,16 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
+| `SHELF_EXL3_PREFILL_MODE` | `rb32`（未設定時） | runtime | EXL3-INT8（mul24）4 bit prefill の GEMM 経路を選ぶ。既定はオンデマンド展開・出力回転融合の `8a8_rb32_gemmd`（A3 プロデューサ融合併用）。`super64_gemmd` は旧 `super64` GEMM、`legacy` は旧 `rowprepare` + `recon` + `super64` + `flagged` 経路へ切り替える |
 | `SHELF_EXL3_MUL24_FUSED_SMALL_BATCH` | `0` | runtime | `1` で16行以下の対応形状を単一カーネルで処理する。split-K と加算順が異なるため、形状別の比較計測に使う |
 | `SHELF_EXL3_INT8_DENSE` | `256` | runtime | EXL3-INT8（mul24）で dense prefill 経路を使う最小行数。`0` で無効化し全行を融合 decode 経路で実行する |
-| `SHELF_EXL3_INT8_FLAG` | `0.5` | runtime | dense prefill 経路で行再量子化を避けて group scale 融合経路へ退避する massive activation 行のエネルギー比しきい値 |
+| `SHELF_EXL3_INT8_FLAG` | `0.5` | runtime | `legacy` dense prefill 経路で行再量子化を避けて group scale 融合経路へ退避する massive activation 行のエネルギー比しきい値 |
+| `SHELF_EXL3_ROW_FUSE` | `1` | runtime | `legacy` dense prefill 経路で `rotate_quantize` と `rowprepare` を融合する（`0` または `SHELF_DISABLE_EXL3_ROW_FUSE` で分離） |
 | `SHELF_EXL3_INT8_ROTATE_F4` | 未設定 | runtime | EXL3-INT8 出力回転の f4 / 列分割経路の上書き制御（設定時は汎用 projection group 統合も無効化される） |
 | `SHELF_EXL3_GROUPED_FUSE` | `2` | runtime | grouped EXL3（MoE）の融合 group 数（1 または 2） |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を上書きする（出力幅を割り切れない値はエラー） |
+| `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で Qwen3.5 MoE の単一行 decode 用 Persistent-M1 経路を無効にする |
+| `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で Qwen3.5 MoE の B=1 最適化経路を無効にする |
 | `SHELF_QWEN35MOE_FAST_DECODE` | `1` | runtime | 対応形状の Qwen3.5/3.6 MoE EXL3-INT8 で、単一リクエストの AR decode 融合を有効にする。`0` で既存経路に戻す。Persistent-M1 の切り替えとは独立 |
 
 ## 4. HIP Graph・GDN・Octave KV・PLaMo 3 制御
@@ -62,9 +72,15 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | --- | --- | --- | --- |
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_MTP_FUSED_VERIFY` | `1` | compute / server / runtime | `0` で qwen4exp の MTP verify を K+1 行の融合 forward から 1 request 1 行の直列 verify に戻す |
+| `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
 | `SHELF_PLAMO_HIP_GRAPH` | `1` | runtime | `0` で PLaMo 3 の c=1 decode HIP graph を無効にする |
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一要求・単一トークン decode を標準経路に戻す。BF16 KV キャッシュのみ対応 |
+| `SHELF_PLAMO3_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると PLaMo 3 persistent decode が適用されなかった理由を stderr へ出力する |
 | `SHELF_GDN_RECURRENCE_EXACT` | `0` | runtime | `0`（既定）で lossy、`1` で exact な GDN recurrence 経路を使う |
+| `SHELF_GDN_PREFILL_CHUNKED` | `1` | runtime | `1`（既定）で lossy GDN prefill を並列 `prep` + 逐次 `scan` の chunked 経路で実行する。`0` で従来の v32 経路へ戻す |
+| `SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS` | `64` | runtime | chunked GDN prefill を適用する `max_request_rows` の下限 |
+| `SHELF_GDN_V32` | `1` | runtime | `0` で GDN lossy v32 経路を無効にする |
+| `SHELF_GDN_DECODE_VEC` | `1` | runtime | `0` で GDN decode ベクトル経路を無効にする |
 | `SHELF_GDN_VERIFY_CHUNKED` | `1` | compute / server / runtime | `0` で DFlash2 verify の chunked GDN を無効にし、serial verify に戻す |
 | `SHELF_GDN_VERIFY_CHUNKED_EXACT` | `0` | runtime | `1` で chunked GDN verify に exact 経路を使う |
 | `SHELF_GDN_TREE_CHUNKED` | `1` | runtime | `0` で DFlash2 tree verify の chunked GDN を無効にする |
@@ -93,6 +109,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_DFLASH2_TOPK_REFERENCE` | `0` | runtime | `1` で DFlash2 top-k に参照実装を使う |
 | `SHELF_DFLASH2_ATTENTION_REFERENCE` | `0` | runtime | `1` で DFlash2 ring attention に参照実装を使う |
 | `SHELF_DFLASH2_TOKEN_TIMESTAMPS` | 未設定 | server | 指定パスへ DFlash2 トークンごとの到着時刻を記録する |
+| `SHELF_NGRAM_SHARED_CACHE` | `0` | compute / server / runtime | `1` で `--ngram` 有効時に同一バッチャー内のリクエスト横断 L2 サフィックス共有表（8 トークン完全一致・後続 15 トークン保持・ホスト約 26 MiB）を有効にする |
 
 ## 6. MoE・PLE（Qwen4Exp）オフロード・キャッシュ
 
@@ -157,7 +174,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_DEBUG_HIDDEN` / `SHELF_DEBUG_HIDDEN_FILE` | 未設定 | compute | `--hidden-taps` で取得した中間 hidden の出力先制御 |
 | `SHELF_LAYER_DUMP_DIR` / `SHELF_LAYER_INPUT_DEBUG` / `SHELF_LAYER_INPUT_OVERRIDE` | 未設定 | runtime | 層単位の入出力ダンプ・上書き |
 | `SHELF_LINEAR_DEBUG` / `SHELF_TP_SUM_DEBUG` / `SHELF_PLE_TIMING` | 未設定 | runtime | linear selector・TP reduce・PLE 実行時間の詳細ログ |
-| `SHELF_DISABLE_*` | 未設定 | runtime | 個別の融合カーネルを無効化して切り分ける（`FP8_BOUNDARY`, `FP8_FINAL`, `FP8_SWIGLU`, `MXFP4_PRODUCER`, `ATTN_Q_FUSION`, `ATTN_KV_FUSION`, `ATTN_RQ`, `GDN_RQ`, `SWIGLU_RQ`, `FINAL_RQ`, `LUCEBOX_FUSION`, `BOUNDARY_I1`, `BOUNDARY_I8`, `BOUNDARY_I9`。また `SHELF_BOUNDARY_I9_SERIAL` で I9 を直列実行） |
+| `SHELF_DISABLE_*` | 未設定 | runtime | 個別の融合カーネルを無効化して切り分ける（`FP8_BOUNDARY`, `FP8_FINAL`, `FP8_SWIGLU`, `MXFP4_PRODUCER`, `EXL3_PRODUCER`, `EXL3_ROW_FUSE`, `EXL3_GROUPED_PREROTATE`, `ATTN_Q_FUSION`, `ATTN_KV_FUSION`, `ATTN_RQ`, `GDN_RQ`, `SWIGLU_RQ`, `FINAL_RQ`, `LUCEBOX_FUSION`, `MOE_COMBINE_SIGMOID`, `MOE_SCAN_SCATTER`, `SWIGLU_MOE_DOWN`, `BOUNDARY_I1`, `BOUNDARY_I8`, `BOUNDARY_I9`。また `SHELF_BOUNDARY_I9_SERIAL` で I9 を直列実行） |
 | `SHELF_DFLASH2_COST_TRACE` / `SHELF_DFLASH2_BATCH_PHASE_TRACE` / `SHELF_DFLASH2_BATCH_PHASE_SYNC` / `SHELF_DFLASH2_VERIFY_TIMING_CSV` / `SHELF_DFLASH_PREFILL_TIMING` / `SHELF_DFLASH2_MEASURE_VERIFY_DRAFTS` / `SHELF_DFLASH2_TREE_*` | 未設定 | runtime | DFlash2 のフェーズ別時間・tree verify 検証・詳細トレース出力 |
 
 > [!NOTE]

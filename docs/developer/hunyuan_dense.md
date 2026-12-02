@@ -33,6 +33,11 @@ Tencent **Hy-MT3-1.8B / Hy-MT3-7B**（`model_type: "hunyuan_v1_dense"`、`archit
 4. **EXL3-INT8 実行と最適化パス**
    - Layer 線形重み（`q_proj` / `k_proj` / `v_proj` / `o_proj` / `gate_proj` / `up_proj` / `down_proj`）は Qwen3.5 系の標準 EXL3-INT8 mul24 経路と融合 SwiGLU / decode GEMV / HIP Graph を使用する（`plamo_exl3_linear` は無効）。
    - GDN 状態を持たないため `make_gdn_state_layout` は `declared_model_type == "hunyuan_v1_dense"` に対して空レイアウトを返す。
+5. **B=1 decode 層内融合**
+   - Hy-MT3-1.8B（`hidden=2048, intermediate=6144`）および Hy-MT3-7B（`hidden=4096, intermediate=14336`）の EXL3-INT8（body 4 bit）・BF16 KV・単一要求 1 行 decode（`actual_rows == 1`、`num_requests == 1`）では、`src/shelf/models/hunyuan_dense/model/decode_dispatch.hip`（`try_hunyuan_decode`）および `src/shelf/kernels/fused/hunyuan_dense/decode.hip` の専用カーネル列（`hymt_norm_rotate` / `hymt_gemm` / `hymt_attention` / `hymt_residual` / `hymt_swiglu`）により、1 層（18 論理 dispatch）を 10 起動へ融合する。
+   - 層内の構成は「入力 RMSNorm + Q/K/V 入力回転量子化 → Q/K/V グループ GEMM → Q/K/V 出力回転 + BF16 RoPE + 128 次元 Post-RoPE Q/K-Norm + KV append + paged attention + `o_proj` 入力回転量子化（1 起動）→ `o_proj` GEMM → 出力回転 + 残差加算 → post-attention RMSNorm + gate/up 入力回転量子化 → gate/up グループ GEMM → 出力回転 + BF16 中間値 SwiGLU + `down_proj` 入力回転量子化 → `down_proj` GEMM → 出力回転 + 残差加算」である。
+   - `hymt_attention` では Q head ごとの CTA が現在位置の K/V を LDS から参照し、KV head を共有する 4 CTA のうち 1 CTA が現在位置をページ表へ追記する。position と sequence slot は実行時にデバイスから読むため HIP Graph と併用できる。追加の GPU アロケーションは行わず、executor の既存 scratch / EXL3 ワークスペースを再利用する。final gather・final norm・6 bit `lm_head`・sampling は標準経路を使う。
+   - prefill、複数行、FP8 KV、BF16 重み、値トレースやデバッグ指定時は標準経路を使う。`SHELF_HUNYUAN_DENSE_MEGAKERNEL=0` で無効化できる。計測・検証記録は [../research/20261201/issue54_hymt3_megakernel.md](../research/20261201/issue54_hymt3_megakernel.md) を参照。
 
 ## サーバー統合
 

@@ -10,7 +10,18 @@
 - [kv-octave.md](kv-octave.md) — Octave KV cache の容量・decode / prefill 性能
 - [qwen-embed-host.md](qwen-embed-host.md) — 16 GiB VRAM での Qwen3.8-27B 3.05bpw / 128Ki 実測
 - [prefill-chunk-reference.md](prefill-chunk-reference.md) — prefill chunk の参考測定
-- [exl3-prefill-selection-table.md](exl3-prefill-selection-table.md) — EXL3 dense prefill の kernel 別 share・実効帯域・occupancy・律速分類（`d4fae4a2`、TP=1）
+- [exl3-prefill-selection-table.md](exl3-prefill-selection-table.md) — EXL3 dense prefill の kernel 別 share・実効帯域・occupancy・律速分類（`d4fae4a2` 時点の基準スナップショット、TP=1。`4c6effca` 以降の更新は下記参照）
+
+## 直近のマージ済み最適化・実測記録（2026-12-01〜02、R9700 / ROCm 10.2）
+
+- **Qwen3.8-27B EXL3-INT8 Prefill 高速化**（`4c6effca`、`8a8_rb32_gemmd` + A3 融合 + chunked GDN recurrence）: `pp512 +32.2%`（2,595 tok/s）、`pp2048 +19.3%`（2,974 tok/s）、`pp4096 +20.1%`（3,005 tok/s）、`pp8192 +18.6%`（2,828 tok/s）→ [prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md)（個別内訳: [exl3_prefill_core_opt.md](../research/20261202/exl3_prefill_core_opt.md) / [qwen38_gdn_prefill_opt.md](../research/20261202/qwen38_gdn_prefill_opt.md)）
+- **Online N-gram 投機デコード v2**（`2f0649fc`、GDN `compact_log` −2.27 GiB VRAM・品質ゲート・動的 K・木検証・オプトイン L2 共有キャッシュ）→ [ngram_spec_v2_opt.md](../research/20261202/ngram_spec_v2_opt.md)
+- **`kv-tier` L3 NVMe 冷復元 E2E**（`bc49e3bb` / `ff5b44e9`、Qwen3.5-35B-A3B 8,192 token 復元・TTFT 6.07x 短縮・lossless）→ [kv_tier_shelf_adapter_e2e.md](../research/20261202/kv_tier_shelf_adapter_e2e.md)
+- **モデル別 decode / prefill 最適化**:
+  - PLaMo 3 Translate 2B Persistent Megakernel（`6df4d8bc`）→ [issue53_plamo3_megakernel.md](../research/20261201/issue53_plamo3_megakernel.md)
+  - Hy-MT3 1.8B / 7B B=1 層内融合（`f5ea0ad9`）→ [issue54_hymt3_megakernel.md](../research/20261201/issue54_hymt3_megakernel.md)
+  - Qwen3.5 / 3.6 MoE 単一リクエスト AR decode 融合（`4b72efb2`）→ [issue65_qwen36_ar_fusion_fast.md](../research/20261201/issue65_qwen36_ar_fusion_fast.md)
+  - Inkling-2-Mini EXL3-INT8 + DSpark 統合検証（`8832b715`）→ [issue66_inkling2_phase2_exl3_dspark.md](../research/20261201/issue66_inkling2_phase2_exl3_dspark.md)
 
 
 統一ベンチマークスイート（`tools/bench/shelf_bench_suite.py`）と凍結実タスクコーパス（`tools/bench/real_v1/`）の仕様・トラック別契約は [methodology.md](methodology.md#9-統一-4-トラック体系と-shelf_bench_suitepy) を正本とする。

@@ -13,12 +13,16 @@
 - [runtime.md](runtime.md) — execution path と state ownership
 - [multi-gpu.md](multi-gpu.md) — PP / EP / TP の座標、所有構造、collective、比較条件
 - [debug-ring.md](debug-ring.md) — GPU 側状態を同期なしで観測する診断 ring
-- [qwen35.md](qwen35.md) — Qwen3.5 runtime family の配線（source path / KernelId / execution order）
-- [qwen35moe.md](qwen35moe.md) — Qwen3.5 MoE の config と routed expert weight 集約 contract
+- [qwen35.md](qwen35.md) — Qwen3.5 runtime family の配線（source path / KernelId / execution order / EXL3 prefill・chunked GDN）
+- [qwen35moe.md](qwen35moe.md) — Qwen3.5 MoE の config / routed expert weight 集約 / AR decode 融合 contract
 - [qwen35qsa.md](qwen35qsa.md) — Qwen3.5 QSA（`qwen3_5_qsa`）の indexer / block mask contract
-- [hunyuan_dense.md](hunyuan_dense.md) — `hunyuan_v1_dense`（Hy-MT3-1.8B / 7B）の config gate / Post-RoPE QK norm / NTK-Alpha RoPE / EXL3 契約
+- [qwen4exp.md](qwen4exp.md) — Qwen4Exp（Qwen3.8-Flash-Next）の config / PLE / QSA / TP・EP contract
+- [plamo3.md](plamo3.md) — PLaMo 3 Translate（BF16 / EXL3-INT8 / B=1 Persistent Megakernel）の実行契約
+- [hunyuan_dense.md](hunyuan_dense.md) — `hunyuan_v1_dense`（Hy-MT3-1.8B / 7B）の config gate / Post-RoPE QK norm / NTK-Alpha RoPE / EXL3・B=1 層内融合契約
+- [hy4_flash.md](hy4_flash.md) — Hy4-flash の専用ローダ・MLA / sliding attention・EP 並列・FP8 Engram 契約
+- [inkling2.md](inkling2.md) — Inkling-2-Mini（`inkling2_loop`）のテキスト実行・EXL3-INT8・1 トークン decode 融合・DSpark 投機契約
 - [sampling.md](sampling.md) — target LM sampling（temperature / top-k / top-p / seed）
-- [prefix_cache.md](prefix_cache.md) — prefix cache の radix tree / KV page sharing / state store と JSONL protocol contract
+- [prefix_cache.md](prefix_cache.md) — prefix cache の radix tree / KV page sharing / state store / `kv-tier`・`ColdPageCodec` と JSONL protocol contract
 
 ## speculative decode
 
@@ -29,6 +33,8 @@
 ## server
 
 - [server_status.md](server_status.md) — Server の開発者向け入口（surface と詳細 contract へのリンク）
+- [reasoning.md](reasoning.md) — Reasoning（Thinking）の分離・予算制御契約
+- [stop_conditions.md](stop_conditions.md) — request 停止条件と zero-work の意味論契約
 
 ## quantization / formats
 
@@ -40,6 +46,7 @@
 ## kernels
 
 - [kernels.md](kernels.md) — active kernel 一覧と variant ルール
+- [kernel_optimization_and_fusion.md](kernel_optimization_and_fusion.md) — RDNA4 カーネル最適化・計測・融合の標準手順
 
 ## testing
 

@@ -25,13 +25,15 @@ build/shelf-compute inkling2 /path/to/checkpoint input_ids.txt 4 ARENA_MIB
 
 ## EXL3-INT8 prefill
 
-gfx1201 の EXL3-INT8（mul24）は、256 行以上の prefill を次の 1 経路で計算する。
+gfx1201 の EXL3-INT8（mul24）は、256 行以上の 4 bit prefill を既定（`SHELF_EXL3_PREFILL_MODE=rb32`）で次の融合経路で計算する。
 
-`rotate_quantize` → `rowscale`（行最大 scale へ再量子化し、エネルギー比が `SHELF_EXL3_INT8_FLAG` を超える massive activation 行だけ group scale のまま退避）→ `recon_super64`（trellis を 64-K supertile のフラグメント平面へ INT8 展開）→ 自前 gfx12 iu8 WMMA GEMM（出力回転・H128・`svh`・BF16 書き出しをエピローグに融合、退避行は別 fixup で書く）。
+- **プロデューサ融合（A3）**: Residual Add + RMSNorm（最大 3 平面同時）・SwiGLU・GDN norm/gate・Full Attention `sigmoid * mul` を、入力 Hadamard 回転および INT8 量子化（128 要素ブロック単位のスケール `Sa`）と 1 起動に融合する。
+- **融合 GEMM（`8a8_rb32_gemmd`）**: オンデマンド重みデコード＋128 要素ブロック INT8 スケール直接適用＋出力 H128 回転・`svh` スケール・BF16 書き出しを単一カーネルで実行し、従来の `rowprepare`・`recon_x4`・`flagged gemm`・`rotate_out_i32`・`reset_slots` の分離起動を省く。
+- **chunked GDN prefill**: Qwen3.5 / 3.8 系の GDN 層では、`max_request_rows >= 64` の lossy 経路において chunk サイズ 64 の並列 `prep` と逐次 `scan` の 2 カーネルへ分割して実行する（`SHELF_GDN_PREFILL_CHUNKED=0` で従来の v32 経路へ戻せる）。
 
-出力が BF16 でない場合と PLaMo 3 は、同じ GEMM の int32 出力と既存の `rotate_out_i32` を使う。decode と verify は 256 行未満として融合 decode 経路を使う。
+`SHELF_EXL3_PREFILL_MODE=super64_gemmd` または `legacy` で従来の `super64` / `rowscale` + `recon_super64` + `flagged` 経路へ切り替えられる。出力が BF16 でない場合と PLaMo 3 は専用・int32 出力経路を使う。decode と verify は 256 行未満として融合 decode 経路を使う。
 
-prefill の chunk 境界や prefix cache の有無によって、同じ入力の出力が bit 単位で変わる場合がある。通常生成と DFlash2 の出力不一致は以前の prefill 経路でも観測されている。BF16 比の精度と測定条件は [EXL3-INT8 prefill の品質](../perf/exl3-int8-prefill-quality.md)、関連する環境変数の一覧は [env_vars.md](env_vars.md#3-exl3--exl3-int8mul24経路制御) を参照。
+prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小数点丸め順の差によって、同じ入力の greedy 出力が bit 単位で変わる場合がある。BF16 比の品質と測定条件は [EXL3-INT8 prefill の品質](../perf/exl3-int8-prefill-quality.md) および [統合検証記録](../research/20261202/prefill_ab_merged_verify.md)、関連する環境変数の一覧は [env_vars.md](env_vars.md#3-exl3-int8mul24経路制御) を参照。
 
 ## options
 
@@ -288,11 +290,12 @@ block size 16 の `DFlash2DraftModel` は `--dflash2-drafts 15` で最大幅を�
 
 ### Online N-gram / Suffix 投機的デコード
 
-`--ngram` を指定すると、現在のリクエスト履歴（入力プロンプト + 生成済みトークン）から最長 suffix 一致を検出し、ドラフタの重みを読み込まずに draft トークンを提案する。詳細は [../developer/online_ngram.md](../developer/online_ngram.md) を参照。
+`--ngram` を指定すると、現在のリクエスト履歴（入力プロンプト + 生成済みトークン、直近最大 131,072 トークン）から最長 suffix 一致を検出し、ドラフタの重みを読み込まずに draft トークンを提案する。詳細は [../developer/online_ngram.md](../developer/online_ngram.md) を参照。
 
-- **単独実行（`--ngram`）**: ドラフタ重みを使わず既定 `K=15`（`--ngram-drafts` 3/7/15）を上限に候補を検証する。複数要求では候補のない要求も同じバッチで 1 トークン進む。実行中の要求が 8 件以上になると通常のバッチ decode に切り替わり、要求が減ると投機を再開する。GDN の途中状態を保存できないモデル形状では通常の decode を使う。
-- **ハイブリッド併用（`--dflash2-model-dir` + `--ngram` または `--mtp` + `--ngram`）**: 事前ゲートとして先に一致判定し、ヒット時は DFlash2 / MTP の draft forward をスキップして検証へ流す。
-- 既定の最小一致長（`--ngram-min-match 0`）は greedy 時 `4`、stochastic（`--temperature > 0`）時 `6`、最大照合長は `--ngram-max-match 32`。`--ngram-stats 1` で `NGRAM_ROUNDS` / `NGRAM_HITS` / `NGRAM_ACCEPTED_DRAFTS` / `NGRAM_MEAN_ACCEPTED` / `NGRAM_DFLASH_SKIPPED` / `NGRAM_CPU_US_PER_ROUND` を出力する。
+- **単独実行（`--ngram`）**: ドラフタ重みを使わず既定 `K=15`（`--ngram-drafts` 3/7/15）を上限に、一致長・複数候補の支持・前ラウンド受理数に応じて動的に提案長（3 / 7 / 15）を選択し、GDN 履歴には省メモリな `compact_log` を用いる。単一 GPU の Qwen GDN greedy では、一致長 12 未満で複数候補が分岐するとき予算 10 行の木検証を行う。複数要求では候補のない要求も同じバッチで 1 トークン進み、実行中の要求が 8 件以上になると通常のバッチ decode に切り替わって要求が減ると投機を再開する。GDN の途中状態を保存できないモデル形状では通常の decode を使う。
+- **ハイブリッド併用（`--dflash2-model-dir` + `--ngram` または `--mtp` + `--ngram`）**: 品質・コスト比ゲートで DFlash2 / MTP の期待受理と事前比較し、有利なヒット時のみ draft forward をスキップして検証へ流す。
+- **L2 共有キャッシュ（オプトイン）**: `SHELF_NGRAM_SHARED_CACHE=1` を指定すると、同一バッチャー内のリクエスト横断で 8 トークン完全一致・後続 15 トークンを保持するホスト共有表（約 26 MiB）を利用できる（既定無効）。
+- 既定の最小一致長（`--ngram-min-match 0`）は greedy 時 `4`、stochastic（`--temperature > 0`）時 `6`、最大照合長は `--ngram-max-match 32`。`--ngram-stats 1` で `NGRAM_ROUNDS` / `NGRAM_HITS` / `NGRAM_ACCEPTED_DRAFTS` / `NGRAM_MEAN_ACCEPTED` / `NGRAM_DFLASH_SKIPPED` / `NGRAM_CPU_US_PER_ROUND` に加え、`NGRAM_TREE_ROUNDS` / `NGRAM_SHARED_HITS` / `NGRAM_FIRST_SHARED_HITS` を出力する。
 
 `--serve-stdio` と `--kv-cache-dtype fp8|octave:FORMAT` は併用できる。DFlash2 の
 drafter ring は target の KV dtype と独立して BF16 のままである。serve mode では
@@ -333,6 +336,7 @@ checkpoint は入力末尾の直前の page 境界、page 境界に一致する�
 entry が増えたときは LRU で evict するが、再利用された entry 1 個は pin する。
 同一プロンプトの再実行も page 1 個手前の checkpoint から restore する。
 DFlash2 経路でも prefix cache を使う。
+`-DSHELF_ENABLE_KV_TIER=ON` でビルドした場合は、`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` を指定することで、ホットキャッシュから退避した KV ページとハイブリッド状態を L2 RAM / L3 NVMe へオフロードし、VRAM 破棄後も冷復元できる。
 詳細は [../developer/prefix_cache.md](../developer/prefix_cache.md) を参照。
 
 ### tensor parallel

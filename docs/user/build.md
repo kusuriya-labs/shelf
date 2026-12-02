@@ -54,9 +54,13 @@ Shelfが対象とするのは `gfx1201`（AMD Radeon AI PRO R9700）のみであ
 | `SHELF_BUILD_OPTIONAL_TESTS` | OFF | external model を要する optional / heavy test |
 | `SHELF_BUILD_BENCHMARKS` | ON | benchmark executables（bench + E2E前提） |
 | `SHELF_HIP_GRAPH` | ON | HIP graph execution mode |
+| `SHELF_ENABLE_KV_TIER` | OFF | 外部 Rust クレート `kv-tier` による L2 RAM / L3 NVMe KV・ハイブリッド状態オフロードを有効化する |
+| `SHELF_KV_TIER_DIR` | 空文字 | `SHELF_ENABLE_KV_TIER=ON` 時に必須。`kv-tier` リポジトリのルートパス（事前に同ディレクトリで `cargo build --release` を実行して `target/release/libkv_tier.a` を生成しておく） |
 | `SHELF_LIBCXX_LLVM_ROOT` | `/usr/lib/llvm-23` | host libc++ 23 root |
 | `SHELF_LOAD_LIBSTDCXX_FIRST` | ROCm 10 以上で ON、それ未満・不明時は OFF | ROCm C++ ライブラリ互換のため `libstdc++.so.6` を `libc++abi.so` より先にリンクする |
 | `CMAKE_HIP_ARCHITECTURES` | 必須 | 対象GPUアーキテクチャ（`gfx1201` のみ） |
+
+`SHELF_ENABLE_KV_TIER=OFF`（既定）では外部 Rust 依存を一切リンクしない。`ON` にすると `target/release/libkv_tier.a` と `include/kv_tier.h` が `shelf_runtime` へリンクされ、`SHELF_HAS_KV_TIER=1` が定義されて `shelf-compute` の `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` が有効になる（設計と検証は [../developer/prefix_cache.md](../developer/prefix_cache.md#kv-tier-連携オプショナル-l2-ram--l3-nvme-オフロード) を参照）。
 
 外部 model を要する optional / external test の model directory は CMake option ではなく環境変数（`SHELF_MODEL_DIR` 等）で指定する。環境変数の一覧は [env_vars.md](env_vars.md) を参照する。指定が無い test は exit 77 で skip する。
 
@@ -84,7 +88,7 @@ Shelf 本体は Clang + libc++ でビルドするが、ROCm の C++ ライブラ
   ```
   この場合は `-DSHELF_LOAD_LIBSTDCXX_FIRST=ON` を明示して再 configure・再ビルドする。
 - **一時的な回避策**: 再ビルド前に動作確認だけ行いたい場合は、起動時に `LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6` を指定して `libstdc++` を先行読み込みできる（パスはディストリビューションの配置に合わせる）。
-- **ROCm 10 未満 / バージョン不明環境**: `SHELF_LOAD_LIBSTDCXX_FIRST` の既定値は `OFF` である。hipBLASLt の INT8 heuristic が使えない場合や `HIPBLASLT_USE_ROCROLLER=1` が設定されている場合、EXL3-INT8 prefill は自動的に B 経路（自前 gfx12 iu8 WMMA）へフォールバックする。
+- **ROCm 10 未満 / バージョン不明環境**: `SHELF_LOAD_LIBSTDCXX_FIRST` の既定値は `OFF` である。EXL3-INT8 prefill 自体は hipBLASLt を使わず自前 gfx12 WMMA カーネルで実行する。
 
 ### 起動時のその他の注意点
 

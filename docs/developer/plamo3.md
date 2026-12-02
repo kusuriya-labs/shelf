@@ -142,3 +142,13 @@ row scale と行ごとの flag は未使用の accumulation workspace を一時�
 `SHELF_PLAMO_EXL3_LINEAR=0` と明示的な dense / prefill AB 指定は従来経路を使う。
 `SHELF_PLAMO_EXL3_PREFILL=0` は 65〜255 行の旧 grouped 経路と、256 行以上の
 dense / RowScale / flagged-row 経路を選択する。
+
+### B=1 decode Persistent Megakernel
+
+PLaMo 3 Translate 2B EXL3-INT8（4 / 5 bit）の単一要求・単一トークン decode（`actual_rows == 1`、`num_requests == 1`、BF16 KV、可視範囲 `<= 2048`）では、24 層本体（層あたり 20 論理 dispatch）を `64 CTA × 256 threads` の cooperative launch（`plamo3_persistent_decode`）1 起動に統合して実行する。実装は `src/shelf/inference/execution/plamo3_megakernel.hip` および `src/shelf/kernels/fused/plamo3/megakernel.hip`（ヘッダ `include/shelf/kernels/fused/plamo3/megakernel.h`）。
+
+- CTA 間同期は到着カウンタと世代番号を用い、各起動前にストリーム上で初期化する。
+- Q/K/V と Gate/Up は同一グリッド上で行列ごとにタイルを割り当て、EXL3 4 / 5 bit の標準経路と同一の split-K・BF16 中間丸めを維持する。Q/K の出力回転・head norm・RoPE・KV ページ書き込み、および Gate/Up の出力回転・SwiGLU・Down の入力回転を層内で統合する。
+- 一時領域は既存 executor の attention partial workspace を再利用し、position と sequence slot は実行時にデバイスから読むため HIP Graph で固定アドレスのまま再生できる。埋め込み、output gather、final norm、8 bit `lm_head`、sampling は標準経路を使う。
+- prefill、複数行、FP8 / Octave KV、可視範囲 2048 超、対象外レイアウト、およびダンプ・デバッグ系環境変数の指定時は標準経路へ戻る。可視範囲が 2048 を超える境界ステップは未準備の標準 dispatch を捕捉しないよう HIP Graph を経由しない。
+- `SHELF_PLAMO3_MEGAKERNEL=0` で標準経路へ切り替えられ、`SHELF_PLAMO3_MEGAKERNEL_DEBUG` を設定すると非適用理由を stderr へ出力する。計測・検証記録は [../research/20261201/issue53_plamo3_megakernel.md](../research/20261201/issue53_plamo3_megakernel.md) を参照。

@@ -4,6 +4,9 @@
 
 計測日: 2026-11-23 / 環境: AMD Radeon AI PRO R9700（GPU 1 枚・TP=1・ROCm 10.2・同時実行数 1）
 
+> [!NOTE]
+> `4c6effca` 以降の最新 `shelf` Prefill 実測は [prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md) を参照してください。
+
 AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 エンジン（`shelf` / `saber-engine` / `hipfire` / `llama.cpp`）について、**生成速度・出力品質・モデルサイズとメモリ効率・ストリーミング安定性・再現性**を同一基準で比較した結果です。
 
 ---

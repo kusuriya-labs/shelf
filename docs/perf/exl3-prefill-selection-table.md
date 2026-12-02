@@ -4,6 +4,9 @@
 [kernel_optimization_and_fusion.md](../developer/kernel_optimization_and_fusion.md) の
 ①（計測と ISA 収集）を実施した結果である。数値は 1 回の run あたりに換算している。
 
+> [!NOTE]
+> 本表は `d4fae4a2` 時点の基準スナップショットである。`4c6effca`（2026-12-02）以降、既定の EXL3 dense prefill 経路は `exl3_mul24_prefill_8a8_rb32_gemmd` + A3 融合プロデューサ（`recon_x4` / `rowprepare` / `flagged gemm` / `rotate_out_i32` / `reset_slots` を廃止）および chunked GDN prefill（`shelf_gdn_prefill_prep` + `shelf_gdn_prefill_scan`）へ更新され、`pp2048` は総起動数 3,465 → 1,273（−63.3%）・GDN 122.2 → 25.0 ms・`2,974 tok/s`（`pp4096` `3,005 tok/s`）となった。最新のカーネル内訳と品質・速度検証は [prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md)・[exl3_prefill_core_opt.md](../research/20261202/exl3_prefill_core_opt.md)・[qwen38_gdn_prefill_opt.md](../research/20261202/qwen38_gdn_prefill_opt.md) を参照する。
+
 ## 測定条件
 
 - GPU: R9700（gfx1201）× 1、TP=1、`--device 0`、`flock /tmp/r9700.lock` で排他
