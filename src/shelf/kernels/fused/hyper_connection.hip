@@ -1,6 +1,7 @@
 #include <shelf/kernels/fused/hyper_connection.h>
 
 #include <shelf/core/memory/types.h>
+#include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -239,6 +240,180 @@ __global__ __launch_bounds__(kBlock) void hyper_apply_vec_kernel(HyperApplyArgs 
     }
 }
 
+__device__ __forceinline__ detail::RmsF32x4 load_bf16_x4_scalar(const detail::bf16* p,
+                                                                 uint32_t count) {
+    detail::RmsF32x4 r;
+    r.x0 = count > 0u ? __bfloat162float(p[0]) : 0.0f;
+    r.x1 = count > 1u ? __bfloat162float(p[1]) : 0.0f;
+    r.x2 = count > 2u ? __bfloat162float(p[2]) : 0.0f;
+    r.x3 = count > 3u ? __bfloat162float(p[3]) : 0.0f;
+    return r;
+}
+
+template <uint32_t kBlockThreads>
+__global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
+    HyperApplyRmsNormArgs args) {
+    constexpr uint32_t kMaxCachedChunks = 4u;
+    const uint32_t work = blockIdx.x;
+    const uint32_t row = work / args.hc;
+    const uint32_t h = work - row * args.hc;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t num_waves = kBlockThreads >> 5u;
+    const uint32_t g0 = h * args.hidden;
+
+    const detail::bf16* raw_ptr = reinterpret_cast<const detail::bf16*>(args.raw) +
+                                  static_cast<size_t>(row) * args.raw_stride + g0;
+    const detail::bf16* y_ptr = reinterpret_cast<const detail::bf16*>(args.y) +
+                                static_cast<size_t>(row) * args.y_stride;
+    const detail::bf16* inj_ptr = reinterpret_cast<const detail::bf16*>(args.injection) +
+                                  static_cast<size_t>(row) * args.injection_stride + h;
+    detail::bf16* apply_ptr = reinterpret_cast<detail::bf16*>(args.apply_output) +
+                              static_cast<size_t>(row) * args.apply_output_stride + g0;
+    detail::bf16* norm_ptr = reinterpret_cast<detail::bf16*>(args.norm_output) +
+                             static_cast<size_t>(row) * args.norm_output_stride + g0;
+    const detail::bf16* weight_ptr = reinterpret_cast<const detail::bf16*>(args.weight) + g0;
+
+    const bool raw_aligned = (reinterpret_cast<uintptr_t>(raw_ptr) & 7u) == 0u;
+    const bool y_aligned = (reinterpret_cast<uintptr_t>(y_ptr) & 7u) == 0u;
+    const bool apply_aligned = (reinterpret_cast<uintptr_t>(apply_ptr) & 7u) == 0u;
+    const bool norm_aligned = (reinterpret_cast<uintptr_t>(norm_ptr) & 7u) == 0u;
+    const bool weight_aligned = (reinterpret_cast<uintptr_t>(weight_ptr) & 7u) == 0u;
+
+    const float gate = __bfloat162float(*inj_ptr);
+
+    __shared__ float wave_sums[8];
+    detail::RmsF32x4 cached[kMaxCachedChunks];
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    uint32_t chunk = 0u;
+
+    for (uint32_t base = tid * 4u; base < args.hidden; base += kBlockThreads * 4u, ++chunk) {
+        const bool full = (base + 4u <= args.hidden);
+        detail::RmsF32x4 r;
+        detail::RmsF32x4 yv;
+        if (full) {
+            r = raw_aligned ? detail::rms_load_bf16_x4(raw_ptr + base)
+                            : load_bf16_x4_scalar(raw_ptr + base, 4u);
+            yv = y_aligned ? detail::rms_load_bf16_x4(y_ptr + base)
+                           : load_bf16_x4_scalar(y_ptr + base, 4u);
+        } else {
+            const uint32_t rem = args.hidden - base;
+            r = load_bf16_x4_scalar(raw_ptr + base, rem);
+            yv = load_bf16_x4_scalar(y_ptr + base, rem);
+        }
+
+        detail::RmsF32x4 x;
+        if (full) {
+            alignas(8) detail::bf16 ab[4];
+            ab[0] = __float2bfloat16(r.x0 + gate * yv.x0);
+            ab[1] = __float2bfloat16(r.x1 + gate * yv.x1);
+            ab[2] = __float2bfloat16(r.x2 + gate * yv.x2);
+            ab[3] = __float2bfloat16(r.x3 + gate * yv.x3);
+            if (apply_aligned) {
+                *reinterpret_cast<uint64_t*>(apply_ptr + base) =
+                    *reinterpret_cast<const uint64_t*>(ab);
+            } else {
+                apply_ptr[base + 0u] = ab[0];
+                apply_ptr[base + 1u] = ab[1];
+                apply_ptr[base + 2u] = ab[2];
+                apply_ptr[base + 3u] = ab[3];
+            }
+            x.x0 = __bfloat162float(ab[0]);
+            x.x1 = __bfloat162float(ab[1]);
+            x.x2 = __bfloat162float(ab[2]);
+            x.x3 = __bfloat162float(ab[3]);
+        } else {
+            const detail::bf16 b0 =
+                base + 0u < args.hidden ? __float2bfloat16(r.x0 + gate * yv.x0) : detail::bf16{};
+            const detail::bf16 b1 =
+                base + 1u < args.hidden ? __float2bfloat16(r.x1 + gate * yv.x1) : detail::bf16{};
+            const detail::bf16 b2 =
+                base + 2u < args.hidden ? __float2bfloat16(r.x2 + gate * yv.x2) : detail::bf16{};
+            const detail::bf16 b3 =
+                base + 3u < args.hidden ? __float2bfloat16(r.x3 + gate * yv.x3) : detail::bf16{};
+            if (base + 0u < args.hidden) apply_ptr[base + 0u] = b0;
+            if (base + 1u < args.hidden) apply_ptr[base + 1u] = b1;
+            if (base + 2u < args.hidden) apply_ptr[base + 2u] = b2;
+            if (base + 3u < args.hidden) apply_ptr[base + 3u] = b3;
+            x.x0 = base + 0u < args.hidden ? __bfloat162float(b0) : 0.0f;
+            x.x1 = base + 1u < args.hidden ? __bfloat162float(b1) : 0.0f;
+            x.x2 = base + 2u < args.hidden ? __bfloat162float(b2) : 0.0f;
+            x.x3 = base + 3u < args.hidden ? __bfloat162float(b3) : 0.0f;
+        }
+        if (chunk < kMaxCachedChunks) cached[chunk] = x;
+        sum0 += x.x0 * x.x0;
+        sum1 += x.x1 * x.x1;
+        sum0 += x.x2 * x.x2;
+        sum1 += x.x3 * x.x3;
+    }
+
+    float total = detail::rms_wave_reduce_sum(sum0 + sum1);
+    if (lane == 0u) wave_sums[wave] = total;
+    __syncthreads();
+
+    if (wave == 0u) {
+        float block_sum = (lane < num_waves) ? wave_sums[lane] : 0.0f;
+        block_sum = detail::rms_wave_reduce_sum(block_sum);
+        if (lane == 0u) {
+            wave_sums[0] = rsqrtf(block_sum / static_cast<float>(args.hidden) + args.eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv = wave_sums[0];
+    chunk = 0u;
+
+    for (uint32_t base = tid * 4u; base < args.hidden; base += kBlockThreads * 4u, ++chunk) {
+        const bool full = (base + 4u <= args.hidden);
+        detail::RmsF32x4 x;
+        if (chunk < kMaxCachedChunks) {
+            x = cached[chunk];
+        } else if (full && apply_aligned) {
+            x = detail::rms_load_bf16_x4(apply_ptr + base);
+        } else {
+            x = load_bf16_x4_scalar(apply_ptr + base, full ? 4u : (args.hidden - base));
+        }
+
+        detail::RmsF32x4 w;
+        if (full && weight_aligned) {
+            w = detail::rms_load_bf16_x4(weight_ptr + base);
+        } else {
+            w = load_bf16_x4_scalar(weight_ptr + base, full ? 4u : (args.hidden - base));
+        }
+
+        if (full) {
+            detail::RmsF32x4 outv;
+            outv.x0 = (x.x0 * inv) * (1.0f + w.x0);
+            outv.x1 = (x.x1 * inv) * (1.0f + w.x1);
+            outv.x2 = (x.x2 * inv) * (1.0f + w.x2);
+            outv.x3 = (x.x3 * inv) * (1.0f + w.x3);
+            if (norm_aligned) {
+                detail::rms_store_bf16_x4(norm_ptr + base, outv);
+            } else {
+                norm_ptr[base + 0u] = __float2bfloat16(outv.x0);
+                norm_ptr[base + 1u] = __float2bfloat16(outv.x1);
+                norm_ptr[base + 2u] = __float2bfloat16(outv.x2);
+                norm_ptr[base + 3u] = __float2bfloat16(outv.x3);
+            }
+        } else {
+            if (base + 0u < args.hidden) {
+                norm_ptr[base + 0u] = __float2bfloat16((x.x0 * inv) * (1.0f + w.x0));
+            }
+            if (base + 1u < args.hidden) {
+                norm_ptr[base + 1u] = __float2bfloat16((x.x1 * inv) * (1.0f + w.x1));
+            }
+            if (base + 2u < args.hidden) {
+                norm_ptr[base + 2u] = __float2bfloat16((x.x2 * inv) * (1.0f + w.x2));
+            }
+            if (base + 3u < args.hidden) {
+                norm_ptr[base + 3u] = __float2bfloat16((x.x3 * inv) * (1.0f + w.x3));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
@@ -315,6 +490,35 @@ hipError_t launch_hyper_apply(const HyperApplyArgs& args, hipStream_t stream) {
         hyper_apply_vec_kernel<<<args.rows, kBlock, 0, stream>>>(args);
     } else {
         hyper_apply_kernel<<<args.rows, kBlock, 0, stream>>>(args);
+    }
+    return hipGetLastError();
+}
+
+hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStream_t stream) {
+    if (args.raw == nullptr || args.y == nullptr || args.injection == nullptr ||
+        args.weight == nullptr || args.apply_output == nullptr ||
+        args.norm_output == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (args.rows == 0u || args.hc == 0u || args.hidden == 0u) return hipErrorInvalidValue;
+    const uint64_t width = static_cast<uint64_t>(args.hc) * args.hidden;
+    if (args.raw_stride < width || args.y_stride < args.hidden ||
+        args.injection_stride < args.hc || args.apply_output_stride < width ||
+        args.norm_output_stride < width) {
+        return hipErrorInvalidValue;
+    }
+    const uint64_t grid64 = static_cast<uint64_t>(args.rows) * args.hc;
+    if (grid64 > UINT32_MAX) return hipErrorInvalidValue;
+    const uint32_t grid = static_cast<uint32_t>(grid64);
+    const uint32_t chunks = (args.hidden + 3u) / 4u;
+    if (chunks <= 32u) {
+        hyper_apply_rmsnorm_kernel<32u><<<grid, 32u, 0, stream>>>(args);
+    } else if (chunks <= 64u) {
+        hyper_apply_rmsnorm_kernel<64u><<<grid, 64u, 0, stream>>>(args);
+    } else if (chunks <= 128u) {
+        hyper_apply_rmsnorm_kernel<128u><<<grid, 128u, 0, stream>>>(args);
+    } else {
+        hyper_apply_rmsnorm_kernel<256u><<<grid, 256u, 0, stream>>>(args);
     }
     return hipGetLastError();
 }

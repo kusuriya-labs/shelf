@@ -3055,8 +3055,13 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_hyper_mix(program, b, ctx, stream);
         case KernelId::HYPER_INJECT:
             return try_launch_hyper_inject(program, b, ctx, stream);
-        case KernelId::HYPER_APPLY:
+        case KernelId::HYPER_APPLY: {
+            auto fused = try_launch_hyper_apply_rmsnorm(
+                program, dispatch_index, dispatch_end, ctx, stream);
+            if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched)
+                return fused;
             return try_launch_hyper_apply(program, b, ctx, stream);
+        }
         case KernelId::MEAN_STREAMS:
             return try_launch_mean_streams(program, b, ctx, stream);
         case KernelId::PLE_STREAM_DOT:

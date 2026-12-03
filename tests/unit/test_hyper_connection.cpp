@@ -1,6 +1,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/optimized/rmsnorm.h>
 
 #include <hip/hip_runtime.h>
 
@@ -328,6 +329,198 @@ int main() {
         (void)hipFree(d_by);
         (void)hipFree(d_bi);
         (void)hipFree(d_ba);
+    }
+
+    {
+        auto run_fused_case = [&](std::uint32_t rows, std::uint32_t hc, std::uint32_t hidden,
+                                  std::uint32_t pad, std::uint32_t ptr_offset,
+                                  bool in_place_raw, bool adversarial, const char* label) {
+            const std::uint32_t width = hc * hidden;
+            const std::uint32_t raw_stride = width + pad;
+            const std::uint32_t y_stride = hidden + pad;
+            const std::uint32_t inj_stride = hc + (pad > 0u ? 4u : 0u);
+            const std::uint32_t apply_stride = width + pad;
+            const std::uint32_t norm_stride = width + pad;
+
+            std::vector<shelf::bf16_t> h_raw = random_bf16(rows * raw_stride + ptr_offset, rng);
+            std::vector<shelf::bf16_t> h_y = random_bf16(rows * y_stride + ptr_offset, rng);
+            std::vector<shelf::bf16_t> h_inj = random_bf16(rows * inj_stride + ptr_offset, rng);
+            std::vector<shelf::bf16_t> h_w = random_bf16(width + ptr_offset, rng);
+
+            if (adversarial) {
+                const std::uint16_t adv_vals[] = {
+                    0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x007fu, 0x3c00u,
+                    0xbc00u, 0x5c00u, 0xdc00u, 0x7e00u, 0xfe00u, 0x3f80u,
+                };
+                const std::size_t n_adv = sizeof(adv_vals) / sizeof(adv_vals[0]);
+                for (std::uint32_t r = 0u; r < rows; ++r) {
+                    for (std::uint32_t i = 0u; i < width; ++i) {
+                        h_raw[ptr_offset + r * raw_stride + i].data =
+                            adv_vals[(r * 13u + i) % n_adv];
+                    }
+                    for (std::uint32_t i = 0u; i < hidden; ++i) {
+                        h_y[ptr_offset + r * y_stride + i].data =
+                            adv_vals[(r * 7u + i + 3u) % n_adv];
+                    }
+                    for (std::uint32_t h = 0u; h < hc; ++h) {
+                        h_inj[ptr_offset + r * inj_stride + h].data =
+                            adv_vals[(r * 5u + h + 1u) % n_adv];
+                    }
+                }
+                for (std::uint32_t i = 0u; i < width; ++i) {
+                    h_w[ptr_offset + i].data = adv_vals[(i * 3u) % n_adv];
+                }
+            }
+
+            shelf::bf16_t* d_raw = nullptr;
+            shelf::bf16_t* d_raw_fused = nullptr;
+            shelf::bf16_t* d_y = nullptr;
+            shelf::bf16_t* d_inj = nullptr;
+            shelf::bf16_t* d_w = nullptr;
+            shelf::bf16_t* d_ref_apply = nullptr;
+            shelf::bf16_t* d_ref_norm = nullptr;
+            shelf::bf16_t* d_fused_apply = nullptr;
+            shelf::bf16_t* d_fused_norm = nullptr;
+
+            const std::size_t raw_elems = rows * raw_stride + ptr_offset;
+            const std::size_t y_elems = rows * y_stride + ptr_offset;
+            const std::size_t inj_elems = rows * inj_stride + ptr_offset;
+            const std::size_t w_elems = width + ptr_offset;
+            const std::size_t apply_elems = rows * apply_stride + ptr_offset;
+            const std::size_t norm_elems = rows * norm_stride + ptr_offset;
+
+            bool ok = hipMalloc(&d_raw, raw_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_raw_fused, raw_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_y, y_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_inj, inj_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_w, w_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ref_apply, apply_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ref_norm, norm_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_fused_apply, apply_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_fused_norm, norm_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+
+            if (ok) {
+                ok = hipMemcpy(d_raw, h_raw.data(), raw_elems * sizeof(shelf::bf16_t),
+                               hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_raw_fused, h_raw.data(), raw_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_y, h_y.data(), y_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_inj, h_inj.data(), inj_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_w, h_w.data(), w_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemset(d_ref_apply, 0xa5, apply_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+                ok = ok && hipMemset(d_ref_norm, 0xa5, norm_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+                ok = ok && hipMemset(d_fused_apply, 0x5a, apply_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+                ok = ok && hipMemset(d_fused_norm, 0x5a, norm_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+
+                shelf::kernel::HyperApplyArgs ref_apply{};
+                ref_apply.raw = d_raw + ptr_offset;
+                ref_apply.y = d_y + ptr_offset;
+                ref_apply.injection = d_inj + ptr_offset;
+                ref_apply.output = in_place_raw ? (d_raw + ptr_offset) : (d_ref_apply + ptr_offset);
+                ref_apply.rows = rows;
+                ref_apply.hc = hc;
+                ref_apply.hidden = hidden;
+                ref_apply.raw_stride = raw_stride;
+                ref_apply.y_stride = y_stride;
+                ref_apply.injection_stride = inj_stride;
+                ref_apply.output_stride = in_place_raw ? raw_stride : apply_stride;
+
+                ok = ok && shelf::kernel::launch_hyper_apply(ref_apply, nullptr) == hipSuccess;
+                ok = ok && shelf::kernel::launch_rmsnorm(
+                               ref_apply.output, shelf::kernel::RmsNormDataType::BF16,
+                               d_w + ptr_offset, shelf::kernel::RmsNormDataType::BF16,
+                               shelf::kernel::RmsNormWeightLayout::PER_FEATURE,
+                               shelf::kernel::RmsNormWeightMode::ONE_PLUS,
+                               d_ref_norm + ptr_offset, shelf::kernel::RmsNormDataType::BF16,
+                               rows, width, hidden, ref_apply.output_stride, norm_stride,
+                               1e-6f, nullptr) == hipSuccess;
+
+                shelf::kernel::HyperApplyRmsNormArgs fused{};
+                fused.raw = d_raw_fused + ptr_offset;
+                fused.y = d_y + ptr_offset;
+                fused.injection = d_inj + ptr_offset;
+                fused.weight = d_w + ptr_offset;
+                fused.apply_output = in_place_raw ? (d_raw_fused + ptr_offset)
+                                                  : (d_fused_apply + ptr_offset);
+                fused.norm_output = d_fused_norm + ptr_offset;
+                fused.rows = rows;
+                fused.hc = hc;
+                fused.hidden = hidden;
+                fused.raw_stride = raw_stride;
+                fused.y_stride = y_stride;
+                fused.injection_stride = inj_stride;
+                fused.apply_output_stride = in_place_raw ? raw_stride : apply_stride;
+                fused.norm_output_stride = norm_stride;
+                fused.eps = 1e-6f;
+
+                ok = ok && shelf::kernel::launch_hyper_apply_rmsnorm(fused, nullptr) == hipSuccess;
+                ok = ok && hipDeviceSynchronize() == hipSuccess;
+
+                std::vector<shelf::bf16_t> got_ref_apply(apply_elems);
+                std::vector<shelf::bf16_t> got_fused_apply(apply_elems);
+                std::vector<shelf::bf16_t> got_ref_norm(norm_elems);
+                std::vector<shelf::bf16_t> got_fused_norm(norm_elems);
+                ok = ok && hipMemcpy(got_ref_apply.data(),
+                                     in_place_raw ? d_raw : d_ref_apply,
+                                     apply_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(got_fused_apply.data(),
+                                     in_place_raw ? d_raw_fused : d_fused_apply,
+                                     apply_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(got_ref_norm.data(), d_ref_norm,
+                                     norm_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(got_fused_norm.data(), d_fused_norm,
+                                     norm_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyDeviceToHost) == hipSuccess;
+
+                std::size_t apply_diff = 0u;
+                std::size_t norm_diff = 0u;
+                const std::uint32_t eff_apply_stride = in_place_raw ? raw_stride : apply_stride;
+                for (std::uint32_t r = 0u; ok && r < rows; ++r) {
+                    for (std::uint32_t c = 0u; c < width; ++c) {
+                        const std::size_t ai = ptr_offset + r * eff_apply_stride + c;
+                        const std::size_t ni = ptr_offset + r * norm_stride + c;
+                        if (got_ref_apply[ai].data != got_fused_apply[ai].data) ++apply_diff;
+                        if (got_ref_norm[ni].data != got_fused_norm[ni].data) ++norm_diff;
+                    }
+                }
+                if (apply_diff != 0u || norm_diff != 0u) {
+                    std::fprintf(stderr, "fused %s mismatch: apply_diff=%zu norm_diff=%zu\n",
+                                 label, apply_diff, norm_diff);
+                }
+                check(ok && apply_diff == 0u && norm_diff == 0u, label);
+            } else {
+                check(false, label);
+            }
+
+            (void)hipFree(d_raw);
+            (void)hipFree(d_raw_fused);
+            (void)hipFree(d_y);
+            (void)hipFree(d_inj);
+            (void)hipFree(d_w);
+            (void)hipFree(d_ref_apply);
+            (void)hipFree(d_ref_norm);
+            (void)hipFree(d_fused_apply);
+            (void)hipFree(d_fused_norm);
+        };
+
+        run_fused_case(1u, 4u, 2560u, 0u, 0u, false, false,
+                       "fused apply+rmsnorm qwen4exp r1 bit-exact");
+        run_fused_case(8u, 4u, 2560u, 0u, 0u, false, false,
+                       "fused apply+rmsnorm qwen4exp r8 bit-exact");
+        run_fused_case(33u, 4u, 2560u, 16u, 0u, false, false,
+                       "fused apply+rmsnorm qwen4exp r33 strided bit-exact");
+        run_fused_case(4u, 4u, 128u, 0u, 0u, true, true,
+                       "fused apply+rmsnorm inplace adversarial h128 bit-exact");
+        run_fused_case(3u, 4u, 255u, 5u, 1u, false, true,
+                       "fused apply+rmsnorm unaligned tail h255 bit-exact");
+        run_fused_case(2u, 4u, 5120u, 0u, 0u, false, false,
+                       "fused apply+rmsnorm large hidden h5120 reload bit-exact");
     }
 
     std::fprintf(stderr, failures == 0 ? "PASS\n" : "FAILURES=%d\n", failures);

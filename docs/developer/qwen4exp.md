@@ -195,6 +195,8 @@ RMS_NORM -> LINEAR(down) -> SILU(1/hc) -> LINEAR(up) -> HYPER_MIX
   -> LINEAR(inject) -> HYPER_INJECT -> HYPER_APPLY
 ```
 
+`HYPER_APPLY` の直後に `ONE_PLUS`（`Bf16PfOnePlus`）の `RMS_NORM` が連続し、`RMS_NORM` の入力スロットが `HYPER_APPLY` の出力スロットと一致する場合は、`try_launch_hyper_apply_rmsnorm` が `launch_hyper_apply_rmsnorm`（`hyper_apply_rmsnorm_kernel`）へ融合して 1 launch で `apply_output` と `norm_output` の双方を書く。融合カーネルは 1 block あたり 1 `(row, stream)`（`group_size = hidden`）を担当し、`hyper_apply` と `shelf_rmsnorm_bf16_pf_oneplus` に対して BF16 ビット一致を保ち、HIP Graph の capture / replay と互換である。`finalize_layout` はこの隣接ペアについて `HYPER_APPLY` の入力（`raw` / `y` / `injection`）の lifetime を直後の `RMS_NORM` まで延長し、`norm_output` が入力バッファへ alias しないようにする。`SHELF_DISABLE_HYPER_APPLY_RMSNORM` 設定時、トレース / layer override / dump 有効時、またはスパン非分離が成り立たない場合は融合を見送り、通常の 2 launch 経路へ戻る。
+
 ### PLE
 
 `PleTable::decode_row` は checkpoint の形式に応じて 2 経路を復号する。`Ngram4` / `Ngram5`
@@ -262,6 +264,8 @@ BF16/F32 の raw ファイルと `.meta` に書き出す。ファイル名は
 ./build/tests/test_qwen4exp_lower
 ./build/tests/test_qwen4exp_layer
 ./build/tests/test_qwen4exp_qsa_layer
+./build/tests/test_hyper_connection
+./build/tests/test_hyper_apply_rmsnorm_program
 ./build/tests/test_qsa_select
 ./build/tests/test_qsa_key_path
 ./build/tests/test_qsa_state_pool

@@ -1203,6 +1203,24 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
 
 Status finalize_layout(Ctx& c) {
     const auto& options = c.options;
+    for (size_t i = 0; i + 1 < c.plan->dispatches.size(); ++i) {
+        const auto& b0 = c.plan->dispatches[i];
+        const auto& b1 = c.plan->dispatches[i + 1];
+        if (b0.kernel_id != KernelId::HYPER_APPLY || b1.kernel_id != KernelId::RMS_NORM)
+            continue;
+        if (b0.input_count != 3u || b0.output_count != 1u ||
+            b1.input_count != 1u || b1.output_count != 1u)
+            continue;
+        if (b1.input_slots[0] != b0.output_slots[0]) continue;
+        if (b1.flags != static_cast<uint32_t>(RmsNormWeightMode::ONE_PLUS)) continue;
+        const uint32_t next_cmd = static_cast<uint32_t>(i + 1u);
+        for (uint32_t s = 0; s < 3u; ++s) {
+            auto it = c.lifetimes.find(b0.input_slots[s]);
+            if (it != c.lifetimes.end() && it->second.last_command < next_cmd) {
+                it->second.last_command = next_cmd;
+            }
+        }
+    }
     for (const auto& view : c.graph->views) {
         auto vit = c.lifetimes.find(view.value.id);
         if (vit == c.lifetimes.end()) continue;

@@ -33,4 +33,11 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
+    const ::shelf::runtime::Program& program,
+    std::size_t dispatch_index,
+    std::size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 }  // namespace shelf::execution

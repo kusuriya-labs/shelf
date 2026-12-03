@@ -69,9 +69,28 @@ struct HyperUpMixArgs {
     uint32_t sigmoid_gate = 1;
 };
 
+struct HyperApplyRmsNormArgs {
+    const void* raw = nullptr;
+    const void* y = nullptr;
+    const void* injection = nullptr;
+    const void* weight = nullptr;
+    void* apply_output = nullptr;
+    void* norm_output = nullptr;
+    uint32_t rows = 0;
+    uint32_t hc = 0;
+    uint32_t hidden = 0;
+    uint32_t raw_stride = 0;
+    uint32_t y_stride = 0;
+    uint32_t injection_stride = 0;
+    uint32_t apply_output_stride = 0;
+    uint32_t norm_output_stride = 0;
+    float eps = 1e-6f;
+};
+
 hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream);
 hipError_t launch_hyper_mix(const HyperMixArgs& args, hipStream_t stream);
 hipError_t launch_hyper_inject(const HyperInjectArgs& args, hipStream_t stream);
 hipError_t launch_hyper_apply(const HyperApplyArgs& args, hipStream_t stream);
+hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStream_t stream);
 
 }  // namespace shelf::kernel
