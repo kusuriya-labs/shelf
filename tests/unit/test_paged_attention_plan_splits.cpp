@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <cstdint>
+#include <tuple>
 
 namespace {
 
@@ -185,7 +186,21 @@ int main() {
         c.block_mask = kBlockMask;
         check(!plan().verify_tile, "ブロックマスクを維持する");
     }
-    for (uint32_t rows : {1u, 23u}) {
+    {
+        PagedAttentionResolvedArgs a;
+        a.kv_dtype = KVCacheDType::BF16;
+        a.output_dtype = ValueDType::F32;
+        a.common.rows = 64u;
+        a.common.q_heads = 24u;
+        a.common.kv_heads = 4u;
+        a.common.head_dim = 256u;
+        a.common.page_tokens = 16u;
+        HostExecutionContext ctx;
+        ctx.spec.max_visible_tokens = 2048u;
+        check(shelf::execution::plan_paged_attention(a, ctx, true).use_prefill,
+              "head_dim 256 の静的 prefill 指定では短い行バケットも受理する");
+    }
+    for (uint32_t rows : {1u, 23u, 64u, 127u}) {
         PagedAttentionResolvedArgs a;
         a.kv_dtype = KVCacheDType::BF16;
         a.output_dtype = ValueDType::BF16;
@@ -197,7 +212,90 @@ int main() {
         ctx.decode_attn_partial_bytes = kPlentyBytes;
         auto plan = shelf::execution::plan_paged_attention(a, ctx, true);
         check(plan.optimized && !plan.use_prefill && plan.splits == 1,
-              "PLaMo uses partial-head decode kernel for all rows");
+              "head_dim 128 uses decode kernel below prefill min rows");
+    }
+    for (const auto [qh, kvh, max_vis] : {
+             std::tuple{16u, 1u, 2048u},
+             std::tuple{16u, 4u, 262144u},
+             std::tuple{24u, 4u, 2048u},
+             std::tuple{32u, 4u, 2048u},
+             std::tuple{32u, 8u, 262144u}}) {
+        for (uint32_t rows : {128u, 255u, 256u, 2048u}) {
+            PagedAttentionResolvedArgs a;
+            a.kv_dtype = KVCacheDType::BF16;
+            a.output_dtype = ValueDType::BF16;
+            a.common.rows = rows; a.common.q_heads = qh; a.common.kv_heads = kvh;
+            a.common.head_dim = 128; a.common.page_tokens = 16;
+            HostExecutionContext ctx;
+            ctx.spec.max_visible_tokens = max_vis;
+            ctx.decode_attn_partials = kPartials;
+            ctx.decode_attn_partial_bytes = kPlentyBytes;
+            auto plan = shelf::execution::plan_paged_attention(a, ctx, true);
+            check(plan.optimized && plan.use_prefill && plan.splits == 1,
+                  "head_dim 128 selects tiled prefill at or above min rows");
+            a.common.tree_anc_offsets = kTreeAnc;
+            check(!shelf::execution::plan_paged_attention(a, ctx, true).use_prefill,
+                  "head_dim 128 tree visibility falls back to decode");
+            a.common.tree_anc_offsets = nullptr;
+            a.common.block_mask = kBlockMask;
+            auto masked = shelf::execution::plan_paged_attention(a, ctx, true);
+            check(masked.use_prefill == (rows >= 256u),
+                  "head_dim 128 masked prefill follows masked min rows");
+        }
+    }
+    {
+        namespace rt = shelf::runtime;
+        rt::Program program;
+        auto& attention = program.dispatches.emplace_back();
+        attention.kernel_id = rt::KernelId::PAGED_ATTENTION;
+        attention.descriptor_slot = 1u;
+        attention.group_size = 128u;
+        attention.input_count = attention.output_count = 1u;
+        attention.output_slots[0] = 1u;
+        program.states.emplace_back();
+        constexpr uint32_t width = 32u * 128u;
+        program.values = {
+            {rt::ValueId{0}, rt::ValueStorage::WORKSPACE, ValueDType::BF16,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, width, width},
+            {rt::ValueId{1}, rt::ValueStorage::WORKSPACE, ValueDType::BF16,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, width, width},
+        };
+        rt::DeviceRequestDescriptor reqs[3]{};
+        reqs[0].execution_class = rt::ExecutionClass::DECODE;
+        reqs[0].row_begin = 0u;
+        reqs[0].row_count = 1u;
+        reqs[1].execution_class = rt::ExecutionClass::PREFILL;
+        reqs[1].row_begin = 1u;
+        reqs[1].row_count = 128u;
+        reqs[2].execution_class = rt::ExecutionClass::PREFILL;
+        reqs[2].row_begin = 129u;
+        reqs[2].row_count = 32u;
+        HostExecutionContext ctx{};
+        ctx.staged_requests = reqs;
+        ctx.staged_request_count = ctx.num_requests = 3u;
+        ctx.num_decode_requests = 1u;
+        ctx.num_prefill_requests = 2u;
+        ctx.actual_rows = 161u;
+        ctx.spec.max_visible_tokens = 256u;
+        static uint8_t workspace[161u * width * 2u]{};
+        shelf::bf16_t kv{};
+        uint32_t positions[161]{};
+        ctx.workspace = workspace;
+        ctx.row_positions = ctx.row_sequence_slots = positions;
+        ctx.model_state.block_table = {positions, 1u, 16u};
+        ctx.model_state.kv_bf16 = {&kv, &kv, 16u, 1u, 1u, 8u, 128u, 1024u, 16384u, 16384u};
+        shelf::execution::PhysicalPagedAttentionPlan plan;
+        auto status = shelf::execution::resolve_paged_attention_physical(program, 0u, ctx, plan);
+        check(status.ok() && status.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+              plan.physical_count == 3u &&
+              plan.kernels[0].variant == shelf::execution::PhysicalPagedAttentionVariant::Bf16PartialHead &&
+              plan.kernels[1].variant == shelf::execution::PhysicalPagedAttentionVariant::Bf16Prefill &&
+              plan.kernels[1].row_begin == 1u &&
+              plan.kernels[1].common.rows == 128u &&
+              plan.kernels[2].variant == shelf::execution::PhysicalPagedAttentionVariant::Bf16PartialHead &&
+              plan.kernels[2].row_begin == 129u &&
+              plan.kernels[2].common.rows == 32u,
+              "mixed batch dispatches head_dim 128 prefill region to Bf16Prefill");
     }
     check(plan_for(16, 4, 4096, kPlentyBytes, false).splits == 16u,
           "q_per_kv 4 with long visible takes splits");

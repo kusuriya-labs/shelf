@@ -8,10 +8,10 @@ TP、pipeline parallel、投機 decoding は未対応。
 attention として計算しても局所窓と一致する。長文用 sliding window の実装ではない。
 
 局所層は theta 10000 の通常 RoPE、8 層ごとの全域層は theta 1000000・factor 256 の
-YaRN を使う。Q/K の正規化と RoPE は参照モデルの BF16 中間丸めを再現する。現在の
-0.8B の 16 query heads / 1 KV head / 128 head dimension を含む PLaMo の
-head 形状は、高速化済み paged attention の部分 head kernel を選択する。
-256 次元専用の tiled prefill は使えないため、prefill も各行をこの kernel で計算する。
+YaRN を使う。Q/K の正規化と RoPE は参照モデルの BF16 中間丸めを再現する。
+BF16 KV では、0.8B・2B・8B の各 head 形状で、短い要求の
+部分 head kernel と、長い prefill の WMMA タイルを行数に応じて選ぶ。
+選択条件は [paged attention の不変条件](kernels.md#paged-attention-の不変条件) を参照。
 offset RMSNorm、複数表の BF16 RoPE、非等幅 split、BF16 乗算を含む
 専用 kernel と、linear、embedding、残差、SiLU、KV append、logits 変換、sampling の
 形状を最適化経路に接続した。0.8B の短い decode 4 step の診断では fallback は 0 件。

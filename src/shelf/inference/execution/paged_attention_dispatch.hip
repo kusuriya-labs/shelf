@@ -74,6 +74,14 @@ bool qsa_sparse_supported(const PagedAttentionResolvedArgs& args,
            ctx.decode_attn_partials != nullptr;
 }
 
+bool tiled_prefill_supported(const ::shelf::kernel::PagedAttentionCommonArgs& c,
+                            ::shelf::kernel::KVCacheDType kv_dtype) {
+    return c.tree_anc_offsets == nullptr &&
+           (c.head_dim == 256u ||
+            (c.head_dim == 128u && c.rows >= kPrefillKernelMinRows &&
+             kv_dtype == ::shelf::kernel::KVCacheDType::BF16));
+}
+
 bool should_use_paged_attention_prefill(uint32_t rows, const HostExecutionContext& ctx) {
     if (rows < kPrefillKernelMinRows) return false;
     if (ctx.staged_request_count != 1u || ctx.num_prefill_requests != 1u) return false;
@@ -315,10 +323,7 @@ PagedAttentionPlan plan_paged_attention(
     if (select_paged_attention_implementation(si) != PagedAttentionImplementation::Optimized)
         return plan;
     plan.optimized = true;
-    // The tiled prefill implementation is specialized for head_dim 256.
-    // Use the optimized per-row decode kernel for shorter heads as well.
-    plan.use_prefill = use_prefill && args.common.head_dim == 256u &&
-                       args.common.tree_anc_offsets == nullptr;
+    plan.use_prefill = use_prefill && tiled_prefill_supported(args.common, args.kv_dtype);
     const uint32_t split_rows = ctx.attention_tuning_rows != 0u
         ? ctx.attention_tuning_rows
         : (ctx.splitk_tuning_rows != 0u ? ctx.splitk_tuning_rows
@@ -877,8 +882,7 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
                 PhysicalResolveStatus::Applicable)
                 return PhysicalResolveStatus::NotApplicable;
             out.use_prefill = true;
-        } else if (region.tree_anc_offsets == nullptr &&
-                   a.common.head_dim == 256u && d.row_count >= prefill_min_rows) {
+        } else if (tiled_prefill_supported(region, a.kv_dtype) && d.row_count >= prefill_min_rows) {
             const uint32_t max_visible =
                 d.execution_class == ::shelf::runtime::ExecutionClass::PREFILL
                     ? d.sequence_length : 0u;
