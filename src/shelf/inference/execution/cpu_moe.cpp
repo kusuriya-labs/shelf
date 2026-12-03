@@ -1,118 +1,138 @@
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <limits>
+#include <system_error>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <shelf/inference/execution/cpu_moe.h>
 #include <shelf/kernels/fused/moe/router.h>
 
 namespace shelf::execution {
 namespace {
+using Clock = std::chrono::steady_clock;
+
 Status checked(hipError_t e, const char* operation) {
     return e == hipSuccess ? Status::make_ok()
                            : Status::hip_error(operation, hipGetErrorString(e), __FILE__, __LINE__);
 }
+
+uint32_t load(const uint32_t& v) { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); }
+void store(uint32_t& v, uint32_t x) { __atomic_store_n(&v, x, __ATOMIC_RELEASE); }
+
+size_t align(size_t x) { return (x + 63) & ~size_t(63); }
+
+double env_double(const char* name, double fallback) {
+    const char* value = std::getenv(name);
+    if (!value || !*value) return fallback;
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    return *end == '\0' && std::isfinite(parsed) ? parsed : fallback;
 }
+}
+
 CpuMoe::CpuMoe(unsigned threads) : engine_(threads) {
     const char* setting = std::getenv("SHELF_MOE_CPU_PROFILE");
     profile_ = setting && std::strcmp(setting, "1") == 0;
+    set_split_policy(float(env_double("SHELF_MOE_CPU_GPU_SHARE", 0.25)),
+                     static_cast<unsigned>(std::clamp(env_double("SHELF_MOE_CPU_GPU_MIN_ROWS", 32),
+                                                      1., double(std::numeric_limits<unsigned>::max()))));
 }
 CpuMoe::~CpuMoe() { (void)shutdown(); }
 
-void CpuMoe::wait_for_job() {
-    while (job_.load(std::memory_order_acquire) == Job::Running)
-        job_.wait(Job::Running);
+void CpuMoe::set_split_policy(float gpu_share, unsigned gpu_min_rows) {
+    gpu_share_ = std::clamp(gpu_share, 0.f, 1.f);
+    gpu_min_rows_ = std::max(gpu_min_rows, 1u);
 }
 
 Status CpuMoe::shutdown() {
+    auto drained = Status::make_ok();
     if (coordinator_.joinable()) {
-        wait_for_job();
-        job_.store(Job::Stop, std::memory_order_release);
-        job_.notify_one();
+        // 再生中の Graph や一部だけ投入された層が mapped 領域を使い終えるまで応答を続ける。
+        drained = checked(hipDeviceSynchronize(), "CPU MoE shutdown synchronize");
+        stop_.store(true, std::memory_order_release);
         coordinator_.join();
-    }
-    auto st = checked(ready_ ? hipEventDestroy(ready_) : hipSuccess, "CPU MoE event release");
-    ready_ = nullptr;
-    if (gpu_done_) {
-        auto s = checked(hipEventDestroy(gpu_done_), "CPU MoE profile event release");
-        if (st.ok())
-            st = s;
-        gpu_done_ = nullptr;
     }
     if (calls_) {
         std::fprintf(stderr,
-                     "CPU_MOE_PROFILE layers=%llu cold_routes=%llu cpu_ms=%.3f gpu_window_ms=%.3f "
-                     "overlap_lower_ms=%.3f\n",
-                     calls_, cold_routes_, cpu_ms_, gpu_ms_, overlap_ms_);
-        calls_ = cold_routes_ = 0;
-        cpu_ms_ = gpu_ms_ = overlap_ms_ = 0;
+                     "CPU_MOE_PROFILE layers=%llu cold_routes=%llu cpu_ms=%.3f gap_ms=%.3f gpu_overlap_ms=%.3f "
+                     "gpu_wait_ms=%.3f gpu_serial_ms=%.3f cpu_experts=%llu gpu_experts=%llu gpu_share=%.3f\n",
+                     calls_, cold_routes_, cpu_ms_, gap_ms_, bell_ ? bell_->overlap_ticks * 1e-5 : 0.,
+                     bell_ ? bell_->wait_ticks * 1e-5 : 0., bell_ ? bell_->serial_ticks * 1e-5 : 0.,
+                     cpu_experts_, gpu_experts_, gpu_share_);
+        calls_ = cold_routes_ = cpu_experts_ = gpu_experts_ = 0;
+        cpu_ms_ = gap_ms_ = 0;
     }
-    auto released = checked(buffer_ ? hipHostFree(buffer_) : hipSuccess, "CPU MoE staging release");
+    auto st = checked(buffer_ ? hipHostFree(buffer_) : hipSuccess, "CPU MoE doorbell release");
     buffer_ = nullptr;
-    capacity_ = 0;
-    return st.ok() ? released : st;
+    bell_ = nullptr;
+    auto released = checked(counter_ ? hipFree(counter_) : hipSuccess, "CPU MoE device release");
+    counter_ = nullptr;
+    device_slots_ = nullptr;
+    if (!drained.ok()) return drained;
+    if (!st.ok()) return st;
+    return released.ok() ? status() : released;
 }
 
 Status CpuMoe::initialize(unsigned hidden) {
-    const size_t bytes = size_t(max_rows) * hidden * 6 + max_rows * kernel::kMoeRouterMaxTopK * 8 +
-                         kernel::kMoeRouterMaxExperts * 4;
-    auto st = checked(hipHostMalloc(&buffer_, bytes, hipHostMallocMapped), "CPU MoE staging");
+    if (!hidden || hidden % 128 || buffer_)
+        return Status::invalid_argument("CPU MoE initialization", __FILE__, __LINE__);
+    constexpr size_t experts = kernel::kMoeRouterMaxExperts;
+    const size_t elems = size_t(max_rows) * hidden, picks = size_t(max_rows) * kernel::kMoeRouterMaxTopK;
+    const size_t offsets[] = {align(sizeof(kernel::CpuMoeBell)), align(elems * 2), align(picks * 4),
+                              align(picks * 4), align(experts * 4), align(experts * 4), align(elems * 4)};
+    size_t bytes = 0;
+    for (size_t o : offsets)
+        bytes += o;
+    auto st = checked(hipHostMalloc(&buffer_, bytes, hipHostMallocMapped | hipHostMallocCoherent),
+                      "CPU MoE doorbell");
     if (!st.ok())
         return st;
-    st = checked(hipEventCreateWithFlags(&ready_, profile_ ? hipEventDefault : hipEventDisableTiming),
-                 "CPU MoE route event");
+    std::memset(buffer_, 0, bytes);
+    auto* p = static_cast<char*>(buffer_);
+    bell_ = reinterpret_cast<kernel::CpuMoeBell*>(p);
+    input_ = reinterpret_cast<uint16_t*>(p += offsets[0]);
+    ids_ = reinterpret_cast<int32_t*>(p += offsets[1]);
+    weights_ = reinterpret_cast<float*>(p += offsets[2]);
+    slots_ = reinterpret_cast<int32_t*>(p += offsets[3]);
+    take_ = reinterpret_cast<int32_t*>(p += offsets[4]);
+    output_ = reinterpret_cast<float*>(p += offsets[5]);
+    void* device = nullptr;
+    st = checked(hipMalloc(&device, 64 + experts * 4), "CPU MoE device state");
     if (!st.ok())
         return st;
-    if (profile_) {
-        st = checked(hipEventCreate(&gpu_done_), "CPU MoE profile event");
-        if (!st.ok())
-            return st;
+    counter_ = static_cast<uint32_t*>(device);
+    device_slots_ = reinterpret_cast<int32_t*>(static_cast<char*>(device) + 64);
+    st = checked(hipMemset(device, 0, 64 + experts * 4), "CPU MoE device state");
+    if (!st.ok())
+        return st;
+    hidden_ = hidden;
+    // ワーカーが確保失敗を通知する経路では、新たな文字列を確保しない。
+    error_ = Status::insufficient_memory("CPU MoE workspace", __FILE__, __LINE__);
+    failed_.store(false, std::memory_order_relaxed);
+    job_count_.store(0, std::memory_order_relaxed);
+    stop_.store(false, std::memory_order_relaxed);
+    try {
+        coordinator_ = std::thread([this] { worker_loop(); });
+    } catch (const std::system_error& error) {
+        return Status::invalid_state(error.what(), __FILE__, __LINE__);
     }
-    int device = 0;
-    st = checked(hipGetDevice(&device), "CPU MoE coordinator device");
-    if (!st.ok())
-        return st;
-    coordinator_ = std::thread([this, device] { worker_loop(device); });
-    capacity_ = bytes;
     return Status::make_ok();
 }
 
-Status CpuMoe::begin(unsigned tokens, unsigned top_k, unsigned experts, unsigned hidden, const void* input,
-                     unsigned stride, const int32_t* ids, const float* weights, const int32_t* slots,
-                     hipStream_t stream) {
-    wait_for_job();
-    collected_ = false;
-    tokens_ = tokens;
-    top_k_ = top_k;
-    experts_ = experts;
-    hidden_ = hidden;
-    const size_t elems = size_t(tokens) * hidden, picks = size_t(tokens) * top_k;
-    const size_t bytes = elems * 6 + picks * 8 + size_t(experts) * 4;
-    if (capacity_ < bytes)
-        return Status::invalid_state("CPU MoE staging capacity", __FILE__, __LINE__);
-    input_ = static_cast<uint16_t*>(buffer_);
-    ids_ = reinterpret_cast<int32_t*>(input_ + elems);
-    weights_ = reinterpret_cast<float*>(ids_ + picks);
-    slots_ = reinterpret_cast<int32_t*>(weights_ + picks);
-    output_ = reinterpret_cast<float*>(slots_ + experts);
-    hipError_t e = hipMemcpy2DAsync(input_, hidden * 2, input, stride * 2, hidden * 2, tokens,
-                                    hipMemcpyDeviceToHost, stream);
-    if (e == hipSuccess)
-        e = hipMemcpyAsync(ids_, ids, picks * 4, hipMemcpyDeviceToHost, stream);
-    if (e == hipSuccess)
-        e = hipMemcpyAsync(weights_, weights, picks * 4, hipMemcpyDeviceToHost, stream);
-    if (e == hipSuccess)
-        e = hipMemcpyAsync(slots_, slots, experts * 4, hipMemcpyDeviceToHost, stream);
-    if (profile_)
-        window_start_ = std::chrono::steady_clock::now();
-    if (e == hipSuccess)
-        e = hipEventRecord(ready_, stream);
-    if (profile_ && e == hipSuccess)
-        e = hipEventSynchronize(ready_);
-    return checked(e, "CPU MoE input transfer");
-}
-
-void CpuMoe::submit(const runtime::WeightSlot& gate, const runtime::WeightSlot& up,
-                    const runtime::WeightSlot& down) {
+Result<unsigned> CpuMoe::job(const runtime::WeightSlot& gate, const runtime::WeightSlot& up,
+                             const runtime::WeightSlot& down) {
+    if (gate.cols != hidden_ || !gate.experts || gate.experts > kernel::kMoeRouterMaxExperts ||
+        up.experts != gate.experts || down.experts != gate.experts)
+        return Status::invalid_argument("CPU MoE job geometry", __FILE__, __LINE__);
+    const unsigned count = job_count_.load(std::memory_order_acquire);
+    for (unsigned i = 0; i < count; ++i)
+        if (jobs_[i].planes.gate.tiles == gate.codes)
+            return i;
+    if (count == max_jobs)
+        return Status::invalid_state("CPU MoE job table is full", __FILE__, __LINE__);
     auto matrix = [](const runtime::WeightSlot& w) -> cpu_moe::Matrix {
         return {static_cast<const uint16_t*>(w.codes),
                 static_cast<const uint16_t*>(w.exl3_suh),
@@ -121,103 +141,165 @@ void CpuMoe::submit(const runtime::WeightSlot& gate, const runtime::WeightSlot& 
                 w.cols,
                 w.exl3_ka};
     };
-    planes_ = {matrix(gate), matrix(up), matrix(down)};
-    host_slots_ = gate.experts;
-    job_.store(Job::Running, std::memory_order_release);
-    job_.notify_one();
+    jobs_[count] = {{matrix(gate), matrix(up), matrix(down)}, gate.experts};
+    job_count_.store(count + 1, std::memory_order_release);
+    return count;
 }
 
-void CpuMoe::worker_loop(int device) {
-    const auto bound = checked(hipSetDevice(device), "CPU MoE coordinator device");
+Status CpuMoe::status() const {
+    return failed_.load(std::memory_order_acquire) ? error_ : Status::make_ok();
+}
+
+Status CpuMoe::publish(unsigned job, bool split, unsigned tokens, unsigned top_k, unsigned experts,
+                       unsigned hidden, const void* input, unsigned stride, const int32_t* ids,
+                       const float* weights, const int32_t* slots, hipStream_t stream) {
+    auto st = status();
+    if (!st.ok())
+        return st;
+    if (!bell_ || job >= job_count_.load(std::memory_order_acquire) || !tokens || tokens > max_rows ||
+        hidden != hidden_ || !top_k || top_k > kernel::kMoeRouterMaxTopK || !experts ||
+        experts > kernel::kMoeRouterMaxExperts)
+        return Status::invalid_state("CPU MoE publish shape", __FILE__, __LINE__);
+    kernel::CpuMoePublishArgs a{bell_,   counter_, input_, static_cast<const uint16_t*>(input),
+                                stride,  hidden,   tokens, ids_,
+                                ids,     weights_, weights, top_k,
+                                slots_,  slots,    experts, job,
+                                split ? 1u : 0u};
+    return checked(kernel::launch_cpu_moe_publish(a, stream), "CPU MoE publish");
+}
+
+Status CpuMoe::split(const uint32_t* miss_slot, uint32_t* miss_rows, const uint32_t* miss_count,
+                     const int32_t* slots, unsigned experts, hipStream_t stream) {
+    return checked(kernel::launch_cpu_moe_split(bell_, take_, miss_slot, miss_rows, miss_count, slots,
+                                                device_slots_, experts, stream),
+                   "CPU MoE split");
+}
+
+Status CpuMoe::wait(hipStream_t stream) {
+    return checked(kernel::launch_cpu_moe_wait(bell_, stream), "CPU MoE wait");
+}
+
+Status CpuMoe::drain(hipStream_t stream) {
+    // GPU の書き込みが終わった時点の request だけを待つ。GPU エラーなら新しい通知は待たない。
+    auto st = checked(hipStreamSynchronize(stream), "CPU MoE stream drain");
+    if (!st.ok()) return st;
+    const uint32_t ticket = load(bell_->request);
+    while (load(bell_->done) != ticket)
+        std::this_thread::yield();
+    return status();
+}
+
+void CpuMoe::worker_loop() {
+    uint32_t seen = 0;  // initialize が設定した初期値。起床時には最初の要求が届いている場合がある。
+    auto idle_since = Clock::now();
+    auto last_done = Clock::time_point{};
     for (;;) {
-        const auto state = job_.load(std::memory_order_acquire);
-        if (state == Job::Stop)
-            return;
-        if (state != Job::Running) {
-            job_.wait(state);
+        const uint32_t ticket = load(bell_->request);
+        if (ticket != seen) {
+            seen = ticket;
+            if (profile_ && last_done != Clock::time_point{}) {
+                const double gap = std::chrono::duration<double, std::milli>(Clock::now() - last_done).count();
+                if (gap < 50)
+                    gap_ms_ += gap;
+            }
+            if (!failed_.load(std::memory_order_relaxed)) {
+                try {
+                    auto st = serve(ticket);
+                    if (!st.ok()) {
+                        error_ = std::move(st);
+                        failed_.store(true, std::memory_order_release);
+                    }
+                } catch (const std::bad_alloc&) {
+                    failed_.store(true, std::memory_order_release);
+                }
+                if (failed_.load(std::memory_order_relaxed))
+                    std::fprintf(stderr, "CPU MoE: %s\n", error_.message().c_str());
+            }
+            // 再生中の後続層は止められない。故障したエンジンを再使用せず、待機中の GPU に応答する。
+            if (failed_.load(std::memory_order_relaxed)) {
+                std::memset(output_, 0, size_t(std::min(bell_->tokens, max_rows)) * hidden_ * 4);
+                store(bell_->split, ticket);
+            }
+            store(bell_->done, ticket);
+            idle_since = last_done = Clock::now();
             continue;
         }
-        try {
-            job_status_ = bound.ok() ? collect(host_slots_) : bound;
-            if (job_status_.ok()) {
-                const auto start =
-                    profile_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                job_status_ = engine_.run(planes_, host_slots_, routes_.data(), routes_.size(), input_,
-                                          tokens_, output_);
-                if (profile_)
-                    job_cpu_ms_ =
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-                            .count();
-            }
-        } catch (const std::bad_alloc&) {
-            job_status_ = Status::insufficient_memory("CPU MoE workspace", __FILE__, __LINE__);
+        if (stop_.load(std::memory_order_acquire) && load(bell_->request) == seen)
+            return;
+        // decode の層間・トークン間は数百 µs 以内なのでスピンで受け、無負荷が 5 ms 続いたら低頻度ポーリングへ落とす。
+        if (Clock::now() - idle_since < std::chrono::milliseconds(5)) {
+            for (int s = 0; s < 64; ++s)
+                _mm_pause();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
         }
-        job_.store(Job::Done, std::memory_order_release);
-        job_.notify_one();
     }
 }
 
-Status CpuMoe::collect(unsigned host_slots) {
-    if (collected_)
-        return Status::make_ok();
-    auto st = checked(hipEventSynchronize(ready_), "CPU MoE route completion");
-    if (!st.ok())
-        return st;
-    routes_.clear();
-    for (unsigned i = 0; i < tokens_ * top_k_; ++i) {
-        int32_t id = ids_[i];
-        if (id < 0 || static_cast<unsigned>(id) >= experts_)
-            return Status::invalid_state("CPU MoE router ID", __FILE__, __LINE__);
-        int32_t slot = slots_[id];
-        if (slot < 0) {
-            auto cold = static_cast<unsigned>(-1 - slot);
-            if (cold >= host_slots)
-                return Status::invalid_state("CPU MoE host slot", __FILE__, __LINE__);
-            routes_.push_back({cold, i / top_k_, weights_[i]});
-        }
-    }
-    std::sort(routes_.begin(), routes_.end(),
-              [](const auto& a, const auto& b) { return a.expert < b.expert; });
-    collected_ = true;
-    return Status::make_ok();
-}
-
-Result<bool> CpuMoe::prefer_cpu(unsigned host_slots, unsigned bits) {
-    auto st = collect(host_slots);
-    if (!st.ok())
-        return st;
+unsigned CpuMoe::plan_split(unsigned host_slots) {
+    rows_.assign(host_slots, 0);
+    for (const auto& r : routes_)
+        ++rows_[r.expert];
+    order_.clear();
     unsigned unique = 0;
-    for (size_t i = 0; i < routes_.size(); ++i)
-        unique += i == 0 || routes_[i - 1].expert != routes_[i].expert;
-    return unique && routes_.size() < unique * (bits == 4 ? 24u : 16u);
+    for (unsigned s = 0; s < host_slots; ++s) {
+        unique += rows_[s] != 0;
+        if (rows_[s] >= gpu_min_rows_)
+            order_.push_back(s);
+    }
+    std::sort(order_.begin(), order_.end(),
+              [&](unsigned a, unsigned b) { return rows_[a] != rows_[b] ? rows_[a] > rows_[b] : a < b; });
+    order_.resize(std::min<size_t>(order_.size(), size_t(gpu_share_ * float(unique))));
+    std::fill_n(take_, host_slots, 0);
+    for (unsigned s : order_)
+        take_[s] = 1;
+    cpu_routes_.clear();
+    for (const auto& r : routes_)
+        if (!take_[r.expert])
+            cpu_routes_.push_back(r);
+    return order_.size();
 }
 
-Status CpuMoe::finish(hipStream_t stream) {
-    using Clock = std::chrono::steady_clock;
-    if (profile_) {
-        auto st = checked(hipEventRecord(gpu_done_, stream), "CPU MoE GPU window");
-        if (!st.ok())
-            return st;
+Status CpuMoe::serve(uint32_t ticket) {
+    const auto start = profile_ ? Clock::now() : Clock::time_point{};
+    const unsigned job = bell_->job, tokens = bell_->tokens, top_k = bell_->top_k, experts = bell_->experts;
+    const bool split = bell_->split_mode != 0;
+    if (job >= job_count_.load(std::memory_order_acquire) || !tokens || tokens > max_rows || !top_k ||
+        top_k > kernel::kMoeRouterMaxTopK || !experts || experts > kernel::kMoeRouterMaxExperts)
+        return Status::invalid_state("CPU MoE doorbell request", __FILE__, __LINE__);
+    const Job& j = jobs_[job];
+    routes_.clear();
+    for (unsigned i = 0; i < tokens * top_k; ++i) {
+        const int32_t id = ids_[i];
+        if (id < 0 || unsigned(id) >= experts)
+            return Status::invalid_state("CPU MoE router ID", __FILE__, __LINE__);
+        const int32_t slot = slots_[id];
+        if (slot < 0) {
+            const auto cold = unsigned(-1 - slot);
+            if (cold >= j.host_slots)
+                return Status::invalid_state("CPU MoE host slot", __FILE__, __LINE__);
+            routes_.push_back({cold, i / top_k, weights_[i]});
+        }
     }
-    wait_for_job();
-    if (!job_status_.ok())
-        return job_status_;
-    if (profile_) {
-        const double cpu = job_cpu_ms_;
-        auto st = checked(hipEventSynchronize(gpu_done_), "CPU MoE profile completion");
-        if (!st.ok())
-            return st;
-        const double wall = std::chrono::duration<double, std::milli>(Clock::now() - window_start_).count();
-        float gpu = 0;
-        st = checked(hipEventElapsedTime(&gpu, ready_, gpu_done_), "CPU MoE profile elapsed");
-        if (!st.ok())
-            return st;
+    std::sort(routes_.begin(), routes_.end(), [](const auto& a, const auto& b) {
+        return a.expert != b.expert ? a.expert < b.expert : a.token < b.token;
+    });
+    unsigned gpu = 0;
+    const auto* routes = &routes_;
+    if (split) {
+        gpu = plan_split(j.host_slots);
+        routes = &cpu_routes_;
+    }
+    store(bell_->split, ticket);
+    auto st = engine_.run(j.planes, j.host_slots, routes->data(), routes->size(), input_, tokens, output_);
+    if (profile_ && st.ok()) {
         ++calls_;
-        cold_routes_ += routes_.size();
-        cpu_ms_ += cpu;
-        gpu_ms_ += gpu;
-        overlap_ms_ += std::clamp(cpu + gpu - wall, 0., std::min(cpu, double(gpu)));
+        cold_routes_ += routes->size();
+        gpu_experts_ += gpu;
+        for (size_t i = 0; i < routes->size(); ++i)
+            cpu_experts_ += i == 0 || (*routes)[i - 1].expert != (*routes)[i].expert;
+        cpu_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     }
-    return Status::make_ok();
+    return st;
 }
 }

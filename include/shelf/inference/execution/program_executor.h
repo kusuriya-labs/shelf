@@ -115,7 +115,7 @@ struct HostExecutionContext {
     CpuMoe* cpu_moe = nullptr;
     const int32_t* cpu_expert_slots = nullptr;
     unsigned cpu_projection = 0;
-    bool cpu_stream_layer = false;
+    bool cpu_split = false;
     ::shelf::runtime::DeviceBatchContext* batch_context = nullptr;    ::shelf::kernel::ModelDispatchStateView model_state{};
     const ::shelf::runtime::WeightSlot* weights = nullptr;
     uint32_t weight_count = 0;

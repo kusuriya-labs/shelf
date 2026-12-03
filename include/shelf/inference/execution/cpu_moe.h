@@ -1,59 +1,80 @@
 #pragma once
 
+#include <array>
 #include <atomic>
-#include <chrono>
 #include <hip/hip_runtime.h>
 #include <shelf/core/status.h>
 #include <shelf/kernels/cpu/moe.h>
+#include <shelf/kernels/fused/moe/cpu_doorbell.h>
 #include <shelf/runtime/program/program.h>
 #include <thread>
 #include <vector>
 
 namespace shelf::execution {
 
+// GPU と CPU の受け渡しは mapped-pinned の Doorbell だけで行う。層ごとのホスト同期・
+// hipMemcpy・hipEvent を持たないため、decode / verify の HIP Graph にそのまま入る。
+// コーディネータスレッドは request をスピン待ちして CPU 側コールド expert を計算し、done を書く。
+// split モード（prefill）では、ルート数の多いホスト expert を GPU のゼロコピー経路へ回し、
+// 残りを CPU が並行して処理する。
 class CpuMoe {
   public:
     explicit CpuMoe(unsigned threads);
     ~CpuMoe();
-    static constexpr unsigned max_rows = 32;
+    static constexpr unsigned max_rows = 4096;
+    static constexpr unsigned decode_rows = 8;
+    static constexpr unsigned max_jobs = 512;
     Status initialize(unsigned hidden);
     Status shutdown();
-    Status begin(unsigned tokens, unsigned top_k, unsigned experts, unsigned hidden, const void* input,
-                 unsigned stride, const int32_t* ids, const float* weights, const int32_t* slots,
-                 hipStream_t stream);
-    Result<bool> prefer_cpu(unsigned host_slots, unsigned bits);
-    void submit(const runtime::WeightSlot& gate, const runtime::WeightSlot& up,
-                const runtime::WeightSlot& down);
-    Status finish(hipStream_t stream);
+    Result<unsigned> job(const runtime::WeightSlot& gate, const runtime::WeightSlot& up,
+                         const runtime::WeightSlot& down);
+    Status publish(unsigned job, bool split, unsigned tokens, unsigned top_k, unsigned experts,
+                   unsigned hidden, const void* input, unsigned stride, const int32_t* ids,
+                   const float* weights, const int32_t* slots, hipStream_t stream);
+    Status split(const uint32_t* miss_slot, uint32_t* miss_rows, const uint32_t* miss_count,
+                 const int32_t* slots, unsigned experts, hipStream_t stream);
+    Status wait(hipStream_t stream);
+    Status drain(hipStream_t stream);
+    Status status() const;
     float* output() const { return output_; }
+    const int32_t* split_slots() const { return device_slots_; }
+    // GPU へ回すホスト expert の上限（コールド expert 数に対する比率）と、GPU へ回す最小ルート数。
+    void set_split_policy(float gpu_share, unsigned gpu_min_rows);
 
   private:
-    enum class Job { Idle, Running, Done, Stop };
-    void worker_loop(int device);
-    void wait_for_job();
-    Status collect(unsigned host_slots);
-    std::atomic<Job> job_{Job::Idle};
-    std::thread coordinator_;
-    unsigned host_slots_{};
-    Status job_status_ = Status::make_ok();
-    double job_cpu_ms_{};
+    struct Job {
+        cpu_moe::Expert planes{};
+        unsigned host_slots = 0;
+    };
+    void worker_loop();
+    Status serve(uint32_t ticket);
+    unsigned plan_split(unsigned host_slots);
+
     cpu_moe::Engine engine_;
-    bool collected_ = false;
-    cpu_moe::Expert planes_{};
-    std::vector<cpu_moe::Route> routes_;
-    hipEvent_t ready_{}, gpu_done_{};
+    std::thread coordinator_;
+    std::atomic<bool> stop_{false};
+    std::array<Job, max_jobs> jobs_{};
+    std::atomic<unsigned> job_count_{0};
+    mutable std::atomic<bool> failed_{false};
+    Status error_ = Status::make_ok();
+    std::vector<cpu_moe::Route> routes_, cpu_routes_;
+    std::vector<unsigned> rows_, order_;
+    float gpu_share_ = 0.25f;
+    unsigned gpu_min_rows_ = 32;
     bool profile_{};
-    unsigned long long calls_{}, cold_routes_{};
-    double cpu_ms_{}, gpu_ms_{}, overlap_ms_{};
-    std::chrono::steady_clock::time_point window_start_;
+    unsigned long long calls_{}, cold_routes_{}, gpu_experts_{}, cpu_experts_{};
+    double cpu_ms_{}, gap_ms_{};
 
     void* buffer_{};
-    size_t capacity_{};
-    unsigned tokens_{}, top_k_{}, experts_{}, hidden_{};
+    uint32_t* counter_{};
+    int32_t* device_slots_{};
+    unsigned hidden_{};
+    kernel::CpuMoeBell* bell_{};
     uint16_t* input_{};
     int32_t* ids_{};
     float* weights_{};
     int32_t* slots_{};
+    int32_t* take_{};
     float* output_{};
 };
 

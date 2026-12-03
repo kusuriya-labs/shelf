@@ -31,6 +31,8 @@ class Engine {
   public:
     explicit Engine(unsigned threads);
     ~Engine();
+    unsigned threads() const;
+    // routes は expert 昇順であること。同一 expert の全ルートを 1 バッチとして重みを 1 回だけ読む。
     Status run(const Expert& planes, unsigned expert_count, const Route* routes, unsigned count,
                const std::uint16_t* input, unsigned tokens, float* output);
 

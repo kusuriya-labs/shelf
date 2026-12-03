@@ -6,7 +6,11 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
-## Qwen3.8-Flash-Next 4bpw の CPU 併用（2026-12-02）
+## Qwen3.8-Flash-Next 4bpw の CPU 併用（2026-12-03）
+
+R9700 1 枚、Threadripper PRO 3995WX（64 スレッドのプール、decode 規模の層は 32 スレッド）、EXL3-INT8 mul24、各層で VRAM 192・ホスト 320 エキスパート、PLE 表は NVMe、実テキストの prompt。prefill は 2 回目以降の試行で pp512 799〜871 tok/s、pp2048 901〜1,124 tok/s、pp4096 1,343〜1,385 tok/s。greedy decode は ctx0・64 トークン（入れ替えなし、ウォームアップ 4）で平均 31.36 tok/s、1 トークン時間の中央値換算 34.86 tok/s、ctx2048 の prompt 後の 384 トークン（既定の適応キャッシュ）で 29.5〜30.6 tok/s。同じ条件の 2026-12-02 版はそれぞれ 672〜685・23.32・24.7〜26.0 tok/s。共有ホストで同時実行ジョブがあったため範囲で示す。条件・内訳・品質は [CPU 併用 MoE Phase 2 の記録](../research/20261203/cpu_moe_phase2_strata_opt.md) にまとめた。
+
+### 2026-12-02 版
 
 R9700 1 枚、Threadripper PRO 3995WX の 32 スレッド、EXL3-INT8 mul24、各層で VRAM 192・ホスト 320 エキスパート。実行コミット `9f2cbe2b` の greedy decode は ctx0・64 トークンで従来の 11.11 tok/s から 19.79 tok/s、ctx2048・16 トークンで 13.19 tok/s から 20.26 tok/s になった。各値は全計測トークンの経過時間から算出した。短い試行の変動、prefill、VRAM、出力品質、再現コマンドは [CPU 併用 MoE の実測記録](../research/20261202/cpu_moe_hybrid_impl.md) にまとめた。
 

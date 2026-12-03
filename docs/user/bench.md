@@ -108,6 +108,12 @@ Qwen3.8-27B の FP8 は単一 GPU に収まらないため `--tensor-parallel 2`
 `--tokens-file` を指定すると PSKLDTOK corpus の先頭（`--tokens-offset` 以降）を prompt に
 使う。省略時は token id 1 の繰り返しになる。
 
+`--moe-cpu` の prefill は token id の分布でホスト側エキスパートの発火数が大きく変わる。
+既定の token id 1 の繰り返しは少数のエキスパートに偏るため、CPU 併用の測定では実テキストの
+`--tokens-file` を使う。各試行は同じ prompt なので、初回の試行だけが PLE 表のページインなどの初回コストを含む。
+`quality` には MoE 配置のオプションが無いので、`SHELF_MOE_HOST_EXPERTS`・`SHELF_MOE_CPU`
+などの環境変数で指定する。
+
 `SHELF_QWEN35_PERF_STATS=1 --perf-stats-output PATH` で dispatch 統計を保存できる。
 さらに `SHELF_QWEN35_PERF_TIMING=1`（TP=1 と `--perf-stats-output` が必要、最大 65536 event ペア）で
 `semantic_timing.csv` に各 dispatch と EXL3-INT8 dense の各段階の GPU event 時間を保存できる。

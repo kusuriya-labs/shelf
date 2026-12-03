@@ -186,6 +186,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/looped_qwen.hip
     src/shelf/kernels/fused/kv_append_rotg4.hip
     src/shelf/kernels/fused/moe/combine.hip
+    src/shelf/kernels/fused/moe/cpu_doorbell.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/plamo3/megakernel.hip
     src/shelf/kernels/fused/hunyuan_dense/decode.hip

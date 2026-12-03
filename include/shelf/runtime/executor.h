@@ -322,6 +322,7 @@ struct GraphCacheSlot {
     uint8_t exec_role = 0;
     uint8_t has_spec_history = 0;
     uint8_t has_token_bitmask = 0;
+    bool has_external_input = false;
     uint32_t capture_rows = 0;
     const void* gdn_conv_history = nullptr;
     const void* gdn_recurrent_history = nullptr;

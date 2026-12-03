@@ -757,6 +757,11 @@ Result<PendingBatch> submit_co_batch(
             "executor already has an in-flight batch", __FILE__, __LINE__);
     }
 
+    if (executor.cpu_moe) {
+        auto st = executor.cpu_moe->status();
+        if (!st.ok()) return st;
+    }
+
     auto vst = validate_scheduled_batch(batch, executor.config.max_batch_rows, executor.config.max_scheduled_requests);
     if (!vst.ok()) return vst;
 
@@ -1130,7 +1135,7 @@ Result<PendingBatch> submit_co_batch(
         return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
     }();
     const bool graph_eligible =
-        !executor.graph_failed && !ctx.cpu_moe &&
+        !executor.graph_failed &&
         (qsa_graph_enabled || !program_needs_qsa_workspace(*program)) &&
         (plamo ? (plamo_graph_enabled && R == 1u && N == 1u &&
                   max_visible_tokens <= ::shelf::kernel::kPlamo3MaxVisible &&
@@ -1141,7 +1146,7 @@ Result<PendingBatch> submit_co_batch(
         N > 0 &&
         graph_slot_idx >= 0 &&
         executor.value_trace == nullptr &&
-        !executor.external_input_preparer &&
+        (!executor.external_input_preparer || ctx.cpu_moe) &&
         !spec_verify_without_history &&
         graph_tree_supported &&
         dflash_verify_rows_supported &&
@@ -1210,31 +1215,22 @@ Result<PendingBatch> submit_co_batch(
     const void* graph_gdn_conv_history = options.gdn_spec_history.conv_history;
     const void* graph_gdn_recurrent_history = options.gdn_spec_history.recurrent_history;
 #endif
-    auto enqueue_batch = [&](bool capturing_graph) -> Status {
-        ctx.capturing_graph = capturing_graph;
-        auto stq = upload_tokens(input_ids, token_src);
-        if (!stq.ok()) return stq;
-        stq = upload_tokens(bctx_token_ids, token_src);
-        if (!stq.ok()) return stq;
-        stq = upload(bctx_requests, staging, R * sizeof(::shelf::runtime::DeviceRequestDescriptor));
-        if (!stq.ok()) return stq;
-        if (ctx_src == &host_ctx) {
-            hipError_t ctx_err = hipMemcpyWithStream(
-                executor.batch_context, ctx_src, sizeof(host_ctx), hipMemcpyHostToDevice, stream);
-            if (ctx_err != hipSuccess) {
-                return Status::hip_error("execute_batch hipMemcpyWithStream batch_context",
-                                         hipGetErrorString(ctx_err), __FILE__, __LINE__);
-            }
-        } else {
-            stq = upload(executor.batch_context, ctx_src, sizeof(host_ctx));
-            if (!stq.ok()) return stq;
+    // ホストで例外が発生しても、キャプチャ終了・要求の取り消し・発行済みの層の合流を通す。
+    auto host_step = [](auto&& step) -> Status {
+        try {
+            return step();
+        } catch (const std::bad_alloc&) {
+            return Status::insufficient_memory("batch host workspace", __FILE__, __LINE__);
+        } catch (const std::exception& e) {
+            return Status::invalid_state(e.what(), __FILE__, __LINE__);
         }
-        stq = ::shelf::runtime::launch_prepare_batch_descriptor(
-            executor.batch_context, executor.config.max_scheduled_requests, stream);
-        if (!stq.ok()) return stq;
-
-        if (executor.external_input_preparer &&
-            executor.input_hidden.data<void>() != nullptr) {
+    };
+    // PLE 行の gather はホスト処理なので Graph の外で毎ステップ pinned staging へ書き、H2D コピーだけを Graph に入れる。
+    const bool has_external_input = executor.external_input_preparer && executor.input_hidden.data<void>();
+    auto stage_external_input = [&]() -> Status {
+        if (!has_external_input)
+            return Status::make_ok();
+        {
             const std::size_t expected =
                 static_cast<std::size_t>(N) * executor.model.config->hidden_size;
             const char* ple_timing_env = std::getenv("SHELF_PLE_TIMING");
@@ -1258,7 +1254,7 @@ Result<PendingBatch> submit_co_batch(
                 std::vector<bf16_t> host;
                 const std::chrono::steady_clock::time_point ple_t0 =
                     std::chrono::steady_clock::now();
-                stq = executor.external_input_preparer(batch, host);
+                Status stq = executor.external_input_preparer(batch, host);
                 if (ple_timing) {
                     const double ple_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - ple_t0).count();
@@ -1273,6 +1269,36 @@ Result<PendingBatch> submit_co_batch(
                 }
                 std::memcpy(staging, host.data(), expected * sizeof(bf16_t));
             }
+        }
+        return Status::make_ok();
+    };
+    auto enqueue_batch = [&](bool capturing_graph) -> Status {
+        ctx.capturing_graph = capturing_graph;
+        auto stq = upload_tokens(input_ids, token_src);
+        if (!stq.ok()) return stq;
+        stq = upload_tokens(bctx_token_ids, token_src);
+        if (!stq.ok()) return stq;
+        stq = upload(bctx_requests, staging, R * sizeof(::shelf::runtime::DeviceRequestDescriptor));
+        if (!stq.ok()) return stq;
+        if (ctx_src == &host_ctx) {
+            hipError_t ctx_err = hipMemcpyWithStream(
+                executor.batch_context, ctx_src, sizeof(host_ctx), hipMemcpyHostToDevice, stream);
+            if (ctx_err != hipSuccess) {
+                return Status::hip_error("execute_batch hipMemcpyWithStream batch_context",
+                                         hipGetErrorString(ctx_err), __FILE__, __LINE__);
+            }
+        } else {
+            stq = upload(executor.batch_context, ctx_src, sizeof(host_ctx));
+            if (!stq.ok()) return stq;
+        }
+        stq = ::shelf::runtime::launch_prepare_batch_descriptor(
+            executor.batch_context, executor.config.max_scheduled_requests, stream);
+        if (!stq.ok()) return stq;
+
+        if (has_external_input) {
+            const std::size_t expected =
+                static_cast<std::size_t>(N) * executor.model.config->hidden_size;
+            const bf16_t* staging = static_cast<const bf16_t*>(executor.external_input_staging);
             const bf16_t* src = staging;
             const hipError_t copy_error =
                 hipMemcpyAsync(executor.input_hidden.data<void>(), src,
@@ -1303,6 +1329,13 @@ Result<PendingBatch> submit_co_batch(
         return Status::make_ok();
     };
     bool enqueued = false;
+    {
+        const Status staged = host_step(stage_external_input);
+        if (!staged.ok()) {
+            shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
+            return on_error(staged);
+        }
+    }
 #ifdef SHELF_HIP_GRAPH
     if (graph_active) {
         const int gslot_idx = graph_slot_idx;
@@ -1323,6 +1356,7 @@ Result<PendingBatch> submit_co_batch(
                 gslot->exec_role == graph_exec_role &&
                 gslot->has_spec_history == graph_has_spec_history &&
                 gslot->has_token_bitmask == static_cast<uint8_t>(prep.has_token_bitmask) &&
+                gslot->has_external_input == has_external_input &&
                 gslot->capture_rows == graph_capture_rows &&
                 gslot->gdn_conv_history == graph_gdn_conv_history &&
                 gslot->gdn_recurrent_history == graph_gdn_recurrent_history &&
@@ -1376,7 +1410,7 @@ Result<PendingBatch> submit_co_batch(
                 stage_graph_inputs();
                 const auto capture_start = std::chrono::steady_clock::now();
                 if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess) {
-                    Status cap_st = enqueue_batch(true);
+                    Status cap_st = host_step([&] { return enqueue_batch(true); });
                     hipGraph_t graph = nullptr;
                     hipError_t ec = hipStreamEndCapture(stream, &graph);
                     if (!cap_st.ok() && graph_debug_enabled())
@@ -1402,6 +1436,7 @@ Result<PendingBatch> submit_co_batch(
                             gslot->exec_role = graph_exec_role;
                             gslot->has_spec_history = graph_has_spec_history;
                             gslot->has_token_bitmask = static_cast<uint8_t>(prep.has_token_bitmask);
+                            gslot->has_external_input = has_external_input;
                             gslot->capture_rows = graph_capture_rows;
                             gslot->gdn_conv_history = graph_gdn_conv_history;
                             gslot->gdn_recurrent_history = graph_gdn_recurrent_history;
@@ -1441,6 +1476,9 @@ Result<PendingBatch> submit_co_batch(
                             executor.graph_failed = true;
                         }
                     } else {
+                        if (graph) shelf::gpu::discard_cleanup_result(hipGraphDestroy(graph));
+                        ctx.cpu_projection = 0;
+                        ctx.cpu_split = false;
                         if (graph_debug_enabled())
                             std::fprintf(stderr,
                                          "[graph] end capture failed ec=%s cap_ok=%d graph=%p\n",
@@ -1458,9 +1496,15 @@ Result<PendingBatch> submit_co_batch(
     }
 #endif
     if (!enqueued) {
-        Status plain_st = enqueue_batch(false);
+        Status plain_st = host_step([&] { return enqueue_batch(false); });
         if (!plain_st.ok()) {
             shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
+            if (ctx.cpu_moe) {
+                // publish の後で投入が中断された場合も、次の要求が共有バッファを上書きする前に合流する。
+                gpu_started = true;
+                const auto drained = ctx.cpu_moe->drain(stream);
+                if (!drained.ok()) return on_error(drained);
+            }
             return on_error(plain_st);
         }
     }
@@ -2873,7 +2917,7 @@ Result<Executor> create_executor_from_plan(
             [](const auto& w) { return w.cpu_moe_nmajor; })) {
         const char* setting = std::getenv("SHELF_MOE_CPU_THREADS");
         char* end = nullptr;
-        const auto threads = setting ? std::strtoul(setting, &end, 10) : 32ul;
+        const auto threads = setting ? std::strtoul(setting, &end, 10) : 64ul;
         if ((end && *end) || !threads || threads > 128u)
             return Status::invalid_argument("SHELF_MOE_CPU_THREADS must be 1..128", __FILE__, __LINE__);
         ex.cpu_moe = std::make_unique<::shelf::execution::CpuMoe>(threads);
@@ -3214,10 +3258,11 @@ Result<BatchExecutionOutput> complete_batch(
     if (done == nullptr) {
         return Status::invalid_state("pending has no completion event", __FILE__, __LINE__);
     }
-    hipError_t se = hipStreamSynchronize(stream);
+    hipError_t se = executor.cpu_moe ? hipEventSynchronize(done) : hipStreamSynchronize(stream);
     if (se != hipSuccess) {
         poison_pending();
         executor.active_submission_id = 0u;
+        shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
         pending.done = nullptr;
         return Status::hip_error("hipEventSynchronize", hipGetErrorString(se), __FILE__, __LINE__);
     }
@@ -3229,6 +3274,14 @@ Result<BatchExecutionOutput> complete_batch(
         return Status::hip_error("hipEventDestroy", hipGetErrorString(de), __FILE__, __LINE__);
     }
 
+    if (executor.cpu_moe) {
+        auto st = executor.cpu_moe->status();
+        if (!st.ok()) {
+            poison_pending();
+            executor.active_submission_id = 0u;
+            return st;
+        }
+    }
     auto* host_status = static_cast<uint32_t*>(executor.host_status_staging);
     if (host_status == nullptr) {
         return Status::invalid_state("host status staging not allocated", __FILE__,

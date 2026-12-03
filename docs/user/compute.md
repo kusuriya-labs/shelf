@@ -25,7 +25,7 @@ build/shelf-compute inkling2 /path/to/checkpoint input_ids.txt 4 ARENA_MIB
 
 ## Qwen3.8-Flash-Next の CPU 併用
 
-単一の R9700 で 3bit または 4bit の EXL3-INT8（mul24）を使う場合は、`--moe-cpu` でホスト側のエキスパートを AVX2・FMA・F16C 対応の CPU に割り当てられる。既定で 32 スレッドを使用する。モデルディレクトリには対応する PLE 表も必要になる。
+単一の R9700 で 3bit または 4bit の EXL3-INT8（mul24）を使う場合は、`--moe-cpu` でホスト側のエキスパートを AVX2・FMA・F16C 対応の CPU に割り当てられる。既定で 64 スレッドのプールを作り、decode 規模の層では 32 スレッドを使う。prefill ではルート数の多いホスト側エキスパートを GPU が、残りを CPU が並行して計算するので、`--prefill-chunk` は大きいほど重みの読み直しが減る（4096 トークンまで CPU 経路を使う）。モデルディレクトリには対応する PLE 表も必要になる。PLE 表はトークンごとにランダムに読まれるため、HDD 上の配置では decode が大きく遅れる。NVMe などランダム読み出しの速い場所に置く。
 
 ```bash
 ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55 build/shelf-compute \

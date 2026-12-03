@@ -1084,8 +1084,8 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         return ::shelf::kernel::launch_gemm_exl3_int8_grouped(a, stream);
     };
 
-    bool cpu = !ctx.cpu_stream_layer && e.cpu_moe_nmajor && ctx.cpu_moe && plan.value().tokens <= CpuMoe::max_rows &&
-                     !ctx.value_trace && !ctx.layer_override_count;
+    bool cpu = e.cpu_moe_nmajor && ctx.cpu_moe && plan.value().tokens <= CpuMoe::max_rows &&
+               !ctx.value_trace && !ctx.layer_override_count;
     if (cpu) {
         if (!ctx.cpu_expert_slots || b.host_weight_index >= ctx.weight_count || ctx.cpu_projection >= 3u)
             return bad("CPU MoE projection plan");
@@ -1112,19 +1112,16 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
             if (!up_host.cpu_moe_nmajor || !down_host.cpu_moe_nmajor ||
                 up_host.experts != host.experts || down_host.experts != host.experts)
                 return bad("CPU MoE FFN residency");
-            auto st = ctx.cpu_moe->begin(plan.value().tokens, plan.value().top_k, plan.value().experts,
-                e.cols, in.ptr, in.row_stride, plan.value().arrays.sel_expert,
-                plan.value().arrays.sel_weight, ctx.cpu_expert_slots, stream);
+            auto job = ctx.cpu_moe->job(host, up_host, down_host);
+            if (!job.ok()) return job.status();
+            ctx.cpu_split = plan.value().tokens > CpuMoe::decode_rows;
+            auto st = ctx.cpu_moe->publish(job.value(), ctx.cpu_split, plan.value().tokens,
+                plan.value().top_k, plan.value().experts, e.cols, in.ptr, in.row_stride,
+                plan.value().arrays.sel_expert, plan.value().arrays.sel_weight, ctx.cpu_expert_slots,
+                stream);
             if (!st.ok()) return st;
-            if (plan.value().tokens > 8u) {
-                auto use_cpu = ctx.cpu_moe->prefer_cpu(host.experts, host.exl3_ka);
-                if (!use_cpu.ok()) return use_cpu.status();
-                cpu = use_cpu.value();
-                ctx.cpu_stream_layer = !cpu;
-            }
-            if (cpu) ctx.cpu_moe->submit(host, up_host, down_host);
         }
-        if (cpu) ++ctx.cpu_projection;
+        ++ctx.cpu_projection;
     }
     const uint32_t* hit_expert_group_begin =
         b.host_weight_index == ::shelf::runtime::kNoWeight
@@ -1139,7 +1136,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         return Status::hip_error("moe grouped exl3 launch", hipGetErrorString(herr),
                                  __FILE__, __LINE__);
 
-    if (!cpu && b.host_weight_index != ::shelf::runtime::kNoWeight) {
+    if ((!cpu || ctx.cpu_split) && b.host_weight_index != ::shelf::runtime::kNoWeight) {
         if (b.host_weight_index >= ctx.weight_count)
             return bad("moe grouped exl3: host weight_index invalid");
         const WeightSlot host = ctx.weights[b.host_weight_index];
@@ -1152,6 +1149,12 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
             host.exl3_suh_batch_stride_bytes != e.exl3_suh_batch_stride_bytes ||
             host.exl3_svh_batch_stride_bytes != e.exl3_svh_batch_stride_bytes)
             return bad("moe grouped exl3: host expert plane mismatch");
+        if (cpu && ctx.cpu_projection == 1u) {
+            auto st = ctx.cpu_moe->split(plan.value().arrays.miss_slot, plan.value().arrays.miss_rows,
+                                         plan.value().arrays.miss_count, ctx.cpu_expert_slots,
+                                         plan.value().experts, stream);
+            if (!st.ok()) return st;
+        }
         herr = launch_plane(host, plan.value().arrays.miss_slot,
                             plan.value().arrays.miss_rows,
                             plan.value().arrays.miss_count,
@@ -1241,14 +1244,16 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
             return bad("moe combine: group rows exceed the expert output plane");
     }
 
-    ctx.cpu_stream_layer = false;
     const float* cold = nullptr;
+    const int32_t* cold_slots = ctx.cpu_expert_slots;
     if (ctx.cpu_projection) {
         if (ctx.cpu_projection != 3 || !include_experts) return bad("CPU MoE combine plan");
-        auto st = ctx.cpu_moe->finish(stream);
+        auto st = ctx.cpu_moe->wait(stream);
         if (!st.ok()) return st;
         cold = ctx.cpu_moe->output();
+        if (ctx.cpu_split) cold_slots = ctx.cpu_moe->split_slots();
         ctx.cpu_projection = 0;
+        ctx.cpu_split = false;
     }
     const hipError_t herr = ::shelf::kernel::launch_moe_combine(
         static_cast<::shelf::bf16_t*>(out.ptr),
@@ -1260,7 +1265,7 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
         include_experts ? expert.row_stride : out.feature_count,
         include_shared ? shared.row_stride : out.feature_count,
         include_shared ? gate.row_stride : 0u, include_experts, stream,
-        gate_logits != nullptr, cold, plan.value().arrays.sel_expert, ctx.cpu_expert_slots);
+        gate_logits != nullptr, cold, plan.value().arrays.sel_expert, cold_slots);
     if (herr != hipSuccess)
         return Status::hip_error("moe combine launch", hipGetErrorString(herr), __FILE__,
                                  __LINE__);
