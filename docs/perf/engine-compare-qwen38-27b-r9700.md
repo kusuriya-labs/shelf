@@ -2,10 +2,10 @@
 
 **日本語** | [English](engine-compare-qwen38-27b-r9700.en.md)
 
-計測日: 2026-11-23 / 環境: AMD Radeon AI PRO R9700（GPU 1 枚・TP=1・ROCm 10.2・同時実行数 1）
+計測日: 2026-11-23（`shelf` `pp2048` のみ 2026-12-03 / `ac470d29` で再計測） / 環境: AMD Radeon AI PRO R9700（GPU 1 枚・TP=1・ROCm 10.2・同時実行数 1）
 
 > [!NOTE]
-> `4c6effca` 以降の最新 `shelf` Prefill 実測は [prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md)、また旧 `octave` KV から現行 `rotg4` KV（FP16 WMMA + `Sink-16`）への置換・比較実測は [kv-rotg4.md](kv-rotg4.md) を参照してください。
+> `shelf` の BF16 KV 構成における `pp2048`（Prefill）は 2026-12-03 に最新 `main`（`ac470d29`）で再計測した値へ更新しています（`tg`・DFlash2・品質・旧 `octave:c5v5`・他 3 エンジンは 2026-11-23 時点の計測値です）。`4c6effca` 以降の Prefill 最適化検証は [prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md)、旧 `octave` KV から現行 `rotg4` KV（FP16 WMMA + `Sink-16`）への置換・比較実測は [kv-rotg4.md](kv-rotg4.md) を参照してください。
 
 AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 エンジン（`shelf` / `saber-engine` / `hipfire` / `llama.cpp`）について、**生成速度・出力品質・モデルサイズとメモリ効率・ストリーミング安定性・再現性**を同一基準で比較した結果です。
 
@@ -26,8 +26,8 @@ AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 �
 
 | エンジン / 構成 | 位置づけ | 実質サイズ<br>(bpw ↓ / GiB ↓) | 品質<br>(KL ↓ / top-1 ↑) | 実タスク速度<br>(`real-v1` 平均) | 開発 / 対話速度<br>(`code` / `chat`) | 長文読込<br>(`pp2048`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **`shelf 4bpw`**<br>(EXL3-INT8 / BF16 KV + DFlash2) | 高品質重視 | 4.68 / 14.66 | **0.0212 / 94.76%** | 93.98 tok/s | 124.38 / 75.26 tok/s | 2,324.6 tok/s |
-| **`shelf 3.05bpw`**<br>(EXL3-INT8 / BF16 KV + DFlash2) | 標準バランス | **3.82 / 11.96** | 0.0597 / 91.11% | 104.66 tok/s | 145.37 / **87.33** tok/s | 2,350.8 tok/s |
+| **`shelf 4bpw`**<br>(EXL3-INT8 / BF16 KV + DFlash2) | 高品質重視 | 4.68 / 14.66 | **0.0212 / 94.76%** | 93.98 tok/s | 124.38 / 75.26 tok/s | 3,011.3 tok/s |
+| **`shelf 3.05bpw`**<br>(EXL3-INT8 / BF16 KV + DFlash2) | 標準バランス | **3.82 / 11.96** | 0.0597 / 91.11% | 104.66 tok/s | 145.37 / **87.33** tok/s | 2,874.7 tok/s |
 | **`saber W4A8`**<br>(MACaQ W4A8 / FP8 KV + DFlash2) | 高速・重み大 | 5.27 / 16.52 | 0.0595 / 90.62% | **106.56 tok/s** | 137.72 / 74.83 tok/s | 4,236.5 tok/s\* |
 | **`hipfire MQ4-XTS`**<br>(MQ4-XTS / FP8 KV + DFlash) | 高速・省 VRAM | 4.46 / 13.96 | 0.0851 / 88.53% | 103.88 tok/s | **152.29** / 80.51 tok/s | **5,480.9 tok/s** |
 | **`llama.cpp UD-Q4_K_S`**<br>(GGUF / FP16 KV + DFlash2) | 高精度・汎用 | 4.55 / 14.25 | 0.0407 / 93.39% | 34.46 tok/s | 53.41 / 42.19 tok/s | 1,438.5 tok/s |
@@ -35,7 +35,7 @@ AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 �
 - **実質サイズ（bpw / GiB）**: テキスト推論に使用する重み（未使用の `vision` / `MTP` テンソルを除外）を分母 `26,895,998,464` パラメータで割った 1 パラメータあたりの平均ビット数と合計容量。
 - **品質（KL / top-1）**: 元モデル（BF16）の出力分布を基準とした full KL ダイバージェンス（小さいほど近い）と top-1 一致率（高いほど一致）。
 - **`real-v1` / `code` / `chat`**: 英語・日本語のコード編集タスク 6 種（`2k` / `8k` / `16k`）の平均生成速度と、汎用ベンチマークの `code` / `chat` 中央値（`tok/s`）。
-- **`pp2048`**: 2,048 トークンのプロンプト初回読み込み速度（Prefill）。\*`saber` の `pp2048` は非投機 API の応答時間（TTFT）から算出した近似値（詳細は「トレードオフと留意点」を参照）。
+- **`pp2048`**: 2,048 トークンのプロンプト初回読み込み速度（Prefill）。`shelf` の値は `ac470d29`（2026-12-03）で往復 2 パス・計 10 回計測した中央値です。\*`saber` の `pp2048` は非投機 API の応答時間（TTFT）から算出した近似値（詳細は「トレードオフと留意点」を参照）。
 - **起動時 VRAM について**: `shelf` と `saber` は既定では空き VRAM の大半（32 GiB GPU で約 `31.5〜31.7 GiB`）を KV / Prefix キャッシュ用に一括予約するため、上表からは省いています。`shelf` では `--arena-gib` オプションにより、生成速度への影響をほとんど伴わずに起動時 VRAM を調節できます（詳細は「トレードオフと留意点」を参照）。
 
 ---
@@ -59,12 +59,14 @@ AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 �
 
 | `shelf` 構成（KV 方式） | 32k KV 容量 | 品質（KL ↓ / top-1 ↑） | 基礎速度 `pp2048` / `tg ctx2048` | DFlash2 `real-v1` 平均 | DFlash2 `code` / `chat` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `4bpw`（BF16） | 2.00 GiB | 0.0212 / 94.76% | 2,324.6 / 31.78 tok/s | 93.98 tok/s | 124.38 / 75.26 tok/s |
+| `4bpw`（BF16） | 2.00 GiB | 0.0212 / 94.76% | 3,011.3† / 31.78 tok/s | 93.98 tok/s | 124.38 / 75.26 tok/s |
 | `4bpw`（`octave:c5v5`） | **約 0.63 GiB** | 0.0239 / 94.19% | 2,305.6 / 31.57 tok/s | 96.65 tok/s | 134.24 / 86.27 tok/s |
-| `3.05bpw`（BF16） | 2.00 GiB | 0.0597 / 91.11% | 2,350.8 / 35.18 tok/s | 104.66 tok/s | 145.37 / 87.33 tok/s |
+| `3.05bpw`（BF16） | 2.00 GiB | 0.0597 / 91.11% | 2,874.7† / 35.18 tok/s | 104.66 tok/s | 145.37 / 87.33 tok/s |
 | `3.05bpw`（`octave:c5v5`） | **約 0.63 GiB** | 0.0636 / 90.43% | 2,316.9 / 34.93 tok/s | 98.53 tok/s | 145.70 / 76.08 tok/s |
 
-品質変化は小さく（`4bpw + octave:c5v5` でも `KL 0.0239` / `94.19%` と他エンジンより高精度）、非投機の基礎速度への影響も約 1% 前後にとどまります。DFlash2 有効時の `real-v1` 平均は BF16 KV に対して `4bpw` で +2.8%、`3.05bpw` で -5.9% となっており、生成内容や受理率によって変動します。
+品質変化は小さく（`4bpw + octave:c5v5` でも `KL 0.0239` / `94.19%` と他エンジンより高精度）、2026-11-23 の同一リビジョン（`dffb8851`）時点では BF16 KV に対する `octave:c5v5` の非投機基礎速度への影響も約 1% 前後にとどまっていました（当時の BF16 `pp2048` は `4bpw` `2,324.6 tok/s`、`3.05bpw` `2,350.8 tok/s`）。DFlash2 有効時の `real-v1` 平均は BF16 KV に対して `4bpw` で +2.8%、`3.05bpw` で -5.9% となっており、生成内容や受理率によって変動します。
+
+† 表中の BF16 行の `pp2048` は 2026-12-03（`ac470d29`）の再計測値です（`tg ctx2048` および旧 `octave:c5v5` 行は 2026-11-23 の `dffb8851` / `b9002443` 実測値を維持）。同一条件（`ac470d29`）での現行圧縮 KV `rotg4:k5v4` の `pp2048` は `4bpw` で **`2,947.0 tok/s`**（BF16 比 -2.1%）、`3.05bpw` で **`2,840.6 tok/s`**（BF16 比 -1.2%）です。
 
 ### 4. 量子化・検証・ベンチマークの再現性
 
@@ -90,7 +92,7 @@ AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 �
 
 ## トレードオフと留意点
 
-- **Prefill 速度（`pp2048`）の差**: `shelf` の `pp2048` は `2,305.6〜2,350.8 tok/s` であり、`saber`（`4,236.5 tok/s`）・`hipfire`（`5,480.9 tok/s`）の約半分です（`llama.cpp` `1,438.5 tok/s` の約 1.6 倍）。長文プロンプトを毎回新規入力するワークロードでは初回応答時間に差が出ます。
+- **Prefill 速度（`pp2048`）の差**: `ac470d29` での再計測において、`shelf` の `pp2048` は `2,874.7〜3,011.3 tok/s`（`rotg4:k5v4` 併用時 `2,840.6〜2,947.0 tok/s`）へ向上し、`llama.cpp`（`1,438.5 tok/s`）の約 2.0〜2.1 倍となりました。一方で `saber`（`4,236.5 tok/s`）の約 68〜71%、`hipfire`（`5,480.9 tok/s`）の約 52〜55% にとどまるため、長文プロンプトを毎回新規入力するワークロードでは初回応答時間に差が出ます。
 - **KV キャッシュ圧縮の出自**: `octave:c5v5` は外部で考案された KV キャッシュ圧縮方式を `shelf` に実装したものです。
 - **既定の起動時 VRAM 一括予約と調整**: `shelf` と `saber` は既定では起動時に空き VRAM の大半（32 GiB GPU で約 `31.5〜31.7 GiB`）を一括予約し、余剰領域をすべて KV / Prefix キャッシュへ割り当てます（一方、`hipfire` は 32k 起動時で約 `16.88 GiB`、`llama.cpp` は約 `19.00 GiB` と必要分のみ確保します）。他プロセスと GPU を共有する場合、`shelf` では `--arena-gib N`（使用上限の目安）または `--arena-gib -N`（他プロセス用に残す空き VRAM の目安）により、生成速度をほとんど変えずに起動時 VRAM を調整できます（減らした分は KV / Prefix キャッシュの余裕容量のみが縮小します）。
 - **エンジン間の量子化方式・KV 型の違い**: 各エンジンは異なる量子化形式と既定 KV キャッシュ型を採用しています（`shelf`: EXL3-INT8 + BF16 / `octave:c5v5` KV、`saber`: MACaQ W4A8 + FP8 KV、`hipfire`: MQ4-XTS + FP8 KV、`llama.cpp`: UD-Q4_K_S + FP16 KV）。本レポートは各エンジンの代表的な実用構成どうしの比較です。
@@ -105,7 +107,7 @@ AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 �
 
 | 項目 | 条件 |
 | --- | --- |
-| 計測日 | 2026-11-23 |
+| 計測日 | 2026-11-23（`shelf` `pp2048` のみ 2026-12-03 に再計測） |
 | GPU | AMD Radeon AI PRO R9700（単体・TP=1） |
 | ツールチェーン | ROCm 10.2（`gfx1201`・Release ビルド） |
 | 実行条件 | 同時実行数 1、最大コンテキスト長 32,768 |
@@ -115,7 +117,7 @@ AMD Radeon AI PRO R9700 単体環境で `Qwen3.8-27B` を実行する主要 4 �
 
 | エンジン | リポジトリ / リビジョン | 対象モデル（Target） | 投機ドラフター（Drafter） |
 | --- | --- | --- | --- |
-| `shelf` | 本リポジトリ<br>`9c7be540`（`3.05bpw BF16` DFlash2 速度）<br>`b9002443`（`4bpw BF16`・`4bpw octave:c5v5`・`3.05bpw octave:c5v5` 速度およびストリーミング安定性）<br>`dffb8851`（基礎速度 `pp2048` / `tg`） | `EXL3-INT8 (mul24)` 4bpw / 3.05bpw | `DFlash2 EXL3-INT8 (mul24)` 4bpw |
+| `shelf` | 本リポジトリ<br>`ac470d29`（2026-12-03 再計測: BF16 / `rotg4:k5v4` の `pp2048`）<br>`9c7be540`（2026-11-23: `3.05bpw BF16` DFlash2 速度）<br>`b9002443`（2026-11-23: `4bpw BF16`・`4bpw octave:c5v5`・`3.05bpw octave:c5v5` 速度およびストリーミング安定性）<br>`dffb8851`（2026-11-23: 基礎速度 `tg` および旧 `octave:c5v5` `pp2048`） | `EXL3-INT8 (mul24)` 4bpw / 3.05bpw | `DFlash2 EXL3-INT8 (mul24)` 4bpw |
 | `saber-engine` | `GGZ14/saber-engine` @ `e43b8877` | `Launch80/Qwen3.8-27B-MACaQ-W4A8-SABER` | `Launch80/Qwen3.8-27B-DFlash2-Drafter-W4A8-SABER` |
 | `hipfire` | `warpfront/hipfire` @ `d435a753` | `hipfire-models/qwen3.8-27b` (`qwen3.8-27b.mq4-xts`) | `hipfire-models/qwen3.8-27b` (`qwen38-27b-dflash-mq4.hfq`) |
 | `llama.cpp` | `ggml-org/llama.cpp` @ `8d60873d` | `unsloth/Qwen3.8-27B-GGUF` (`UD-Q4_K_S`) | `Akicou/Qwen3.8-27B-DFlash2-GGUF` (`Q4_K_M`) |
