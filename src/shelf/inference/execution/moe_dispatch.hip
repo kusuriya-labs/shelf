@@ -1016,6 +1016,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
     args.output_row_stride = out.row_stride;
     args.output_dtype = out.dtype == ValueDType::BF16 ? 0u : 1u;
     args.ka = e.exl3_ka;
+    args.expert_rates = e.exl3_rate_blocks();
     args.half = e.exl3_half;
     args.trellis_batch_stride = e.codes_batch_stride_bytes;
     args.suh_batch_stride = e.exl3_suh_batch_stride_bytes;

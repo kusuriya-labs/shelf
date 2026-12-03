@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/core/status.h>
 #include <shelf/runtime/program/kernel_id.h>
 #include <shelf/runtime/program/workspace_layout.h>
@@ -63,6 +64,10 @@ struct WeightSlot {
     bool plamo_exl3_split4 = false;
     bool plamo_exl3_linear = false;
     ValueDType payload_dtype = ValueDType::BF16;
+
+    const ::shelf::quantization::exl3::RateBlock* exl3_rate_blocks() const noexcept {
+        return static_cast<const ::shelf::quantization::exl3::RateBlock*>(compute_codes);
+    }
 };
 
 struct WeightTableView {

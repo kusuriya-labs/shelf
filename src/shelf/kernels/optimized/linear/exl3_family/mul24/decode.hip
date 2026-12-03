@@ -2,6 +2,7 @@
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_half.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/projection.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <hip/hip_runtime.h>
@@ -21,8 +22,8 @@ using namespace exl3_detail::mul24;
 // kHighOcc selects that cap. Measured per bit width (MT=4, 64 rows, gate/up shape): 4 bit 231 -> 185 us, but 3 bit
 // 180 -> 210, 5 bit 202 -> 276, 6 bit 207 -> 276 (the wider windows need more live registers and spill), so only the
 // 4 bit kernels use it. The 4 bit gain holds from n = 5120 up to the 248320-row lm_head.
-template <int BITS, int MT, bool kHighOcc, bool kPipe>
-__global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((MT >= 3 && kHighOcc) ? 8 : 1))) exl3_mul24_gemm_kernel(
+template <int BITS, int MT, bool kHighOcc, bool kPipe, bool Half = false>
+__global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(kHighOcc && MT == 4 && kPipe ? 7 : (MT >= 3 && kHighOcc ? 8 : 1)))) exl3_mul24_gemm_kernel(
     const int8_t* __restrict__ codes,
     const float* __restrict__ scales,
     const uint32_t code_row_stride,
@@ -34,18 +35,18 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((MT >=
     const uint32_t n,
     const uint32_t k,
     const uint32_t groups_per_split,
-    const uint32_t row_blocks) {
+    const uint32_t row_blocks, const ::shelf::quantization::exl3::RateBlock* rate_blocks) {
     // Row blocks of one n tile are adjacent in blockIdx.x, so they start together and the second one reads the weights from L2.
     const uint32_t rb = blockIdx.x % row_blocks;
     const uint32_t nb = blockIdx.x / row_blocks;
     // active_rows (device) lets a launch sized for an upper bound skip the row tiles that hold nothing.
     const uint32_t rows = active_rows != nullptr ? min(rows_cap, *active_rows) : rows_cap;
     if (rb * (16u * MT) >= rows) return;
-    constexpr uint32_t kWords = 8u * BITS;
-    constexpr uint32_t kBits = 256u * BITS;
-    constexpr bool kAlignedWindows = (BITS % 4) == 0;
-    // The third word is needed when a lane's windows reach past 64 bits of its stream.
-    constexpr bool kNeedW2 = kAlignedWindows ? ((((BITS + 16u) % 32u) + 7u * BITS + 16u) > 64u) : true;
+    const uint32_t rate_x2 = BITS ? 2u * BITS + Half : rate_blocks[nb / 2u].rate_x2;
+    const uint32_t kWords = 4u * rate_x2;
+    const uint32_t kBits = 128u * rate_x2;
+    constexpr bool kAlignedWindows = BITS && !Half && (BITS % 4) == 0;
+    constexpr bool kNeedW2 = kAlignedWindows ? ((((BITS + 16u) % 32u) + 7u * BITS + 16u) > 64u) : (Half ? (BITS >= 4) : true);
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5u;
@@ -56,7 +57,7 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((MT >=
     const uint32_t half = lane >> 4u;
 
     // The lane's decode window (constant over all tiles).
-    const uint32_t base_bit = (lane * 8u * BITS + BITS + kBits - 16u) % kBits;
+    const uint32_t base_bit = (lane * 4u * rate_x2 + rate_x2 / 2u + kBits - 16u) % kBits;
     const uint32_t off = base_bit & 31u;
     const uint32_t i0 = base_bit >> 5u;
     const uint32_t i1 = (i0 + 1u) % kWords;
@@ -82,18 +83,22 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((MT >=
     const uint32_t g1 = min(k >> 7u, g0 + groups_per_split);
     yprime += static_cast<size_t>(blockIdx.z) * rows * n;
     // The resident trellis is n-major ([nt][kt] tiles, see exl3_tiles_to_nmajor): one wave walks one contiguous stream.
-    const uint32_t* tile_base = trellis + static_cast<size_t>(nt) * (k >> 4u) * kWords;
-    constexpr size_t kt_stride = kWords;
+    if constexpr (BITS == 0) trellis += rate_blocks[nb / 2u].word_offset;
+    const uint32_t local_nt = BITS ? nt : nt % 8u;
+    const uint32_t* tile_base = trellis + static_cast<size_t>(local_nt) * (k >> 4u) * kWords;
+    const size_t kt_stride = kWords;
     const uint32_t* wp0 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i0;
     const uint32_t* wp1 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i1;
     const uint32_t* wp2 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i2;
     uint32_t cur[8][3];
     uint32_t nxt[8][3];
-    #pragma unroll
-    for (uint32_t s = 0u; s < 8u; ++s) {
-        cur[s][0] = wp0[s * kt_stride];
-        cur[s][1] = wp1[s * kt_stride];
-        cur[s][2] = kNeedW2 ? wp2[s * kt_stride] : 0u;
+    if constexpr (kPipe) {
+        #pragma unroll
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            cur[s][0] = wp0[s * kt_stride];
+            cur[s][1] = wp1[s * kt_stride];
+            cur[s][2] = kNeedW2 ? (BITS == 0 ? load_w2_dynamic(wp2, s * kt_stride, off, rate_x2) : wp2[s * kt_stride]) : 0u;
+        }
     }
     for (uint32_t g = g0; g < g1; ++g) {
         if constexpr (!kPipe) {
@@ -101,7 +106,7 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((MT >=
             for (uint32_t s = 0u; s < 8u; ++s) {
                 cur[s][0] = wp0[s * kt_stride];
                 cur[s][1] = wp1[s * kt_stride];
-                cur[s][2] = kNeedW2 ? wp2[s * kt_stride] : 0u;
+                cur[s][2] = kNeedW2 ? (BITS == 0 ? load_w2_dynamic(wp2, s * kt_stride, off, rate_x2) : wp2[s * kt_stride]) : 0u;
             }
         }
         if (kPipe && g + 1u < g1) {
@@ -109,7 +114,7 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((MT >=
             for (uint32_t s = 0u; s < 8u; ++s) {
                 nxt[s][0] = wp0[(8u + s) * kt_stride];
                 nxt[s][1] = wp1[(8u + s) * kt_stride];
-                nxt[s][2] = kNeedW2 ? wp2[(8u + s) * kt_stride] : 0u;
+                nxt[s][2] = kNeedW2 ? (BITS == 0 ? load_w2_dynamic(wp2, (8u + s) * kt_stride, off, rate_x2) : wp2[(8u + s) * kt_stride]) : 0u;
             }
         }
         // The group's activation fragments are loaded up front so their latency hides behind the decode.
@@ -132,33 +137,54 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((MT >=
             const uint32_t w1 = cur[s][1];
             const uint32_t w2 = cur[s][2];
             uint32_t packed[2] = {0u, 0u};
-            #pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                uint32_t state;
-                if constexpr (BITS == 3 && MT == 1) {
-                    state = trellis_state_3bit(w0, w1, off, i);
-                } else if constexpr (kAlignedWindows) {
-                    // BITS % 4 == 0: the window offset is the same for every lane, so the word pair and
-                    // the shift are compile-time constants (one funnel shift per weight).
-                    constexpr uint32_t off_c = (BITS + 32u - 16u) % 32u;
-                    const uint32_t pos = off_c + i * BITS;
-                    const uint32_t e = pos + 16u;
-                    const uint32_t wl = (e - 1u) >> 5u;
-                    const uint32_t r = 32u - (e - 32u * wl);
-                    const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
-                    const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
-                    state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
-                } else {
-                    const uint32_t pos = off + i * BITS;
-                    const uint32_t e = pos + 16u;
-                    const uint32_t wl = (e - 1u) >> 5u;
-                    const uint32_t r = 32u - (e - 32u * wl);
-                    const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
-                    const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
-                    state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
+            if constexpr (Half && (BITS == 2 || BITS == 3 || BITS == 4)) {
+                uint32_t half_ua = 0u;
+                uint32_t half_ub = 0u;
+                prepare_half_windows<static_cast<uint32_t>(2 * BITS + 1)>(w0, w1, w2, off, lane, half_ua, half_ub);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    uint32_t state;
+                    if constexpr (BITS == 2) state = trellis_state_half5(half_ua, half_ub, i);
+                    else if constexpr (BITS == 3) state = trellis_state_half7(half_ua, half_ub, i);
+                    else state = trellis_state_half9(half_ua, half_ub, i);
+                    const uint32_t b3 = __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
+                    packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
                 }
-                const uint32_t b3 = __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
-                packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
+            } else if constexpr (BITS == 0) {
+                const uint64_t dyn_u01 = prepare_dynamic_u01(w0, w1, w2, off);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    const uint32_t state = trellis_state_dynamic64(dyn_u01, w2, off, rate_x2, i);
+                    const uint32_t b3 = __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
+                    packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    uint32_t state;
+                    if constexpr (!Half && BITS == 3 && MT == 1) {
+                        state = trellis_state_3bit(w0, w1, off, i);
+                    } else if constexpr (kAlignedWindows) {
+                        constexpr uint32_t off_c = (BITS + 32u - 16u) % 32u;
+                        const uint32_t pos = off_c + i * BITS;
+                        const uint32_t e = pos + 16u;
+                        const uint32_t wl = (e - 1u) >> 5u;
+                        const uint32_t r = 32u - (e - 32u * wl);
+                        const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
+                        const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
+                        state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
+                    } else {
+                        const uint32_t pos = off + (i * rate_x2 + (rate_x2 & 1u)) / 2u;
+                        const uint32_t e = pos + 16u;
+                        const uint32_t wl = (e - 1u) >> 5u;
+                        const uint32_t r = 32u - (e - 32u * wl);
+                        const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
+                        const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
+                        state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
+                    }
+                    const uint32_t b3 = __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
+                    packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
+                }
             }
             int32x2_t b;
             b[0] = static_cast<int32_t>(packed[0] ^ 0x80808080u);
@@ -201,10 +227,10 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((MT >=
     }
 }
 
-template <int BITS>
+template <int BITS, bool Half = false>
 hipError_t launch_gemm_bits(
     const int8_t* codes, const float* scales, uint32_t code_stride, uint32_t sstride,
-    const uint32_t* trellis, float* yprime, uint32_t rows, const uint32_t* active_rows, uint32_t n, uint32_t k, uint32_t splits, hipStream_t stream) {
+    const uint32_t* trellis, float* yprime, uint32_t rows, const uint32_t* active_rows, uint32_t n, uint32_t k, uint32_t splits, hipStream_t stream, const ::shelf::quantization::exl3::RateBlock* rate_blocks = nullptr) {
     const dim3 block(128);
     // Every row-tile width splits K: the grid is only n / 64 x row blocks, which leaves most of the device idle for
     // the projection shapes of a 27B model. Wider launches (> 64 rows, the prefill fallback) pass splits == 1.
@@ -212,14 +238,14 @@ hipError_t launch_gemm_bits(
     const uint32_t gps = (k / kBlock + sp - 1u) / sp;
     // One K-split slice per blockIdx.z. The row-tile width follows the row count so a launch decodes the trellis once:
     // 16 rows per WMMA tile, MT tiles per wave.
-    constexpr bool high_occ = BITS == 4;
+    constexpr bool high_occ = !Half && BITS == 4;
     auto go = [&](auto mt_tag, auto pipe_tag) {
         constexpr int MT = decltype(mt_tag)::value;
         constexpr bool pipe = decltype(pipe_tag)::value;
         const uint32_t rb = (rows + 16u * MT - 1u) / (16u * MT);
         const dim3 grid((n / 64u) * rb, 1, sp);
-        exl3_mul24_gemm_kernel<BITS, MT, high_occ, pipe><<<grid, block, 0, stream>>>(
-            codes, scales, code_stride, sstride, trellis, yprime, rows, active_rows, n, k, gps, rb);
+        exl3_mul24_gemm_kernel<BITS, MT, high_occ, pipe, Half><<<grid, block, 0, stream>>>(
+            codes, scales, code_stride, sstride, trellis, yprime, rows, active_rows, n, k, gps, rb, rate_blocks);
     };
     using std::integral_constant;
     if constexpr (BITS == 5) {
@@ -230,7 +256,7 @@ hipError_t launch_gemm_bits(
             return hipGetLastError();
         }
     }
-    if constexpr (BITS == 4) {
+    if constexpr (!Half && BITS == 4) {
         if (rows > 48u && rows <= 64u && k >= 1024u && active_rows == nullptr &&
             ((n == 512u && k <= 17408u) ||
              (n == 1024u && (k <= 5120u || (rows >= 56u && k <= 8192u))))) {
@@ -238,7 +264,7 @@ hipError_t launch_gemm_bits(
             return hipGetLastError();
         }
     }
-    if (rows <= 16u) go(integral_constant<int, 1>{}, std::true_type{});
+    if (rows <= 16u) go(integral_constant<int, 1>{}, std::bool_constant<BITS != 0>{});
     else if (rows <= 32u) go(integral_constant<int, 2>{}, std::true_type{});
     else if (rows <= 48u) go(integral_constant<int, 3>{}, std::true_type{});
     else go(integral_constant<int, 4>{}, std::true_type{});
@@ -443,13 +469,25 @@ hipError_t launch_exl3_mul24_fused_linear(
 hipError_t launch_exl3_mul24_gemm(
     const int8_t* codes, const float* scales, uint32_t code_row_stride_bytes,
     uint32_t scale_row_stride_bytes, const uint16_t* trellis, uint32_t bits, float* yprime,
-    uint32_t rows, uint32_t n, uint32_t k, uint32_t splits, hipStream_t stream, const uint32_t* active_rows) {
+    uint32_t rows, uint32_t n, uint32_t k, uint32_t splits, hipStream_t stream, const uint32_t* active_rows, bool half, const ::shelf::quantization::exl3::RateBlock* rate_blocks) {
     if (rows == 0u) return hipSuccess;
     if (splits == 0u || splits > k / kBlock) return hipErrorInvalidValue;
     if ((n % 64u) != 0u || (k % kBlock) != 0u || (scale_row_stride_bytes % 4u) != 0u)
         return hipErrorInvalidValue;
     const uint32_t sstride = scale_row_stride_bytes / 4u;
     const uint32_t* t32 = reinterpret_cast<const uint32_t*>(trellis);
+    if (rate_blocks && (bits || half || n % 128u)) return hipErrorInvalidValue;
+    if (rate_blocks)
+        return launch_gemm_bits<0>(codes, scales, code_row_stride_bytes, sstride, t32, yprime, rows,
+                                   active_rows, n, k, splits, stream, rate_blocks);
+    if (half) {
+        switch (bits) {
+            case 2: return launch_gemm_bits<2, true>(codes, scales, code_row_stride_bytes, sstride, t32, yprime, rows, active_rows, n, k, splits, stream);
+            case 3: return launch_gemm_bits<3, true>(codes, scales, code_row_stride_bytes, sstride, t32, yprime, rows, active_rows, n, k, splits, stream);
+            case 4: return launch_gemm_bits<4, true>(codes, scales, code_row_stride_bytes, sstride, t32, yprime, rows, active_rows, n, k, splits, stream);
+            default: return hipErrorInvalidValue;
+        }
+    }
     switch (bits) {
         case 1: return launch_gemm_bits<1>(codes, scales, code_row_stride_bytes, sstride, t32, yprime, rows, active_rows, n, k, splits, stream);
         case 2: return launch_gemm_bits<2>(codes, scales, code_row_stride_bytes, sstride, t32, yprime, rows, active_rows, n, k, splits, stream);

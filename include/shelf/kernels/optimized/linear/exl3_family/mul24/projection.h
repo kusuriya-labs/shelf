@@ -30,10 +30,16 @@ struct PlamoExl3ProjectionGroup {
     uint32_t three_bit_mask = 0;
 };
 
+struct PlamoExl3ProjectionRates {
+    uint8_t rate_x2[3] = {0, 0, 0};
+    const void *rate_blocks[3] = {nullptr, nullptr, nullptr};
+};
+
 hipError_t launch_plamo_exl3_projection(const PlamoExl3ProjectionGroup &args, uint32_t bits,
                                         hipStream_t stream, uint32_t *launch_count = nullptr,
                                         bool allow_shape_fusion = true, bool input_rotated = false,
-                                        bf16_t *swiglu_out = nullptr, uint32_t swiglu_out_stride = 0u);
+                                        bf16_t *swiglu_out = nullptr, uint32_t swiglu_out_stride = 0u,
+                                        const PlamoExl3ProjectionRates *rates = nullptr);
 
 hipError_t launch_plamo_exl3_flagged_gemm(const int8_t *codes, const float *scales, uint32_t code_stride,
                                           uint32_t scale_stride_bytes, const uint16_t *trellis,

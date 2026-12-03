@@ -345,12 +345,12 @@ struct QuantizedModelReader::Impl {
                 const uint64_t n =
                     static_cast<uint64_t>(tensor.logical_shape[tensor.logical_shape.size() - 2]);
                 const uint32_t ka = tensor.exl3_ka;
-                if (ka < 1u || ka > 8u || (tensor.exl3_half && ka > 3u)) {
+                if (tensor.row_blocks.empty() && (ka < 1u || ka > 8u || (tensor.exl3_half && (ka < 2u || ka > 4u)))) {
                     return Status::invalid_argument("exl3 bit rate is invalid", __FILE__,
                                                     __LINE__);
                 }
                 const uint64_t words = 16u * ka + (tensor.exl3_half ? 8u : 0u);
-                const std::vector<std::size_t> trellis_shape = {
+                std::vector<std::size_t> trellis_shape = {
                     static_cast<std::size_t>(k / 16u),
                     static_cast<std::size_t>(n / 16u),
                     static_cast<std::size_t>(words)};
@@ -358,6 +358,10 @@ struct QuantizedModelReader::Impl {
                 Status bytes_status = checked_product(
                     (k / 16u) * (n / 16u) * words, uint64_t{2}, trellis_bytes);
                 if (!bytes_status.ok()) return bytes_status;
+                if (!tensor.row_blocks.empty()) {
+                    trellis_bytes = tensor.row_blocks.back().word_offset * 4u;
+                    trellis_shape = {trellis_bytes / 2u};
+                }
                 Status st = validate_ref_exact(*tensor.codes, shelf::io::SType::I16,
                                                trellis_shape, trellis_bytes);
                 if (!st.ok()) return st;
@@ -675,6 +679,7 @@ Result<QuantizedTensorView> QuantizedModelReader::resolve(const std::string& log
     view.scale_block_k = t.scale_block_k;
     view.exl3_ka = t.exl3_ka;
     view.exl3_half = t.exl3_half;
+    view.row_blocks = t.row_blocks;
 
     auto fetch = [&](const std::string& physical, std::size_t& out_bytes)
         -> Result<const void*> {

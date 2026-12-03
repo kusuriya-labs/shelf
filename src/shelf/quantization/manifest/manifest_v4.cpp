@@ -218,6 +218,22 @@ Result<QuantizedTensorDescriptor> descriptor_from_v4(const nlohmann::json& tj) {
                 desc.layout.physical_shape.push_back(d.get<uint64_t>());
             }
         }
+        if (lj.contains("rowblk_rates") || lj.contains("rowblk_word_offs")) {
+            if (desc.quant.encoding != QuantizedEncoding::Exl3 ||
+                !lj.contains("rowblk_rates") || !lj.contains("rowblk_word_offs"))
+                return Status::invalid_argument("invalid row block layout", __FILE__, __LINE__);
+            const auto& rates = lj.at("rowblk_rates");
+            const auto& offsets = lj.at("rowblk_word_offs");
+            if (!rates.is_array() || rates.empty() || !offsets.is_array() || offsets.size() != rates.size() + 1)
+                return Status::invalid_argument("invalid row block count", __FILE__, __LINE__);
+            for (size_t b = 0; b < offsets.size(); ++b) {
+                if (!offsets[b].is_number_unsigned() || (b < rates.size() &&
+                    (!rates[b].is_number_unsigned() || rates[b].get<uint64_t>() > 16u)))
+                    return Status::invalid_argument("invalid row block value", __FILE__, __LINE__);
+                desc.layout.row_blocks.push_back({offsets[b].get<uint64_t>(),
+                    b < rates.size() ? rates[b].get<uint32_t>() : 0u});
+            }
+        }
         desc.layout.k_padded = lj.value("k_padded", uint64_t{0});
     }
     if (desc.layout.k_padded == 0) {
@@ -282,6 +298,7 @@ Status normalize_descriptor(
         out.marker = QuantizedTensorRef{marker->tensor, "I32", marker->crc32};
         out.scale_block_n = 0;
         out.scale_block_k = 0;
+        out.row_blocks = desc.layout.row_blocks;
         if (trellis->shape.size() == 3) {
             const uint64_t words = trellis->shape[2];
             if ((words % 16u) == 8u) {
@@ -334,9 +351,17 @@ nlohmann::json tensor_to_v4(const QuantizedTensorMetadata& t) {
         const uint64_t n =
             static_cast<uint64_t>(t.logical_shape[t.logical_shape.size() - 2]);
         nlohmann::json physical = nlohmann::json::array();
-        physical.push_back(k / 16u);
-        physical.push_back(n / 16u);
-        physical.push_back(16u * t.exl3_ka + (t.exl3_half ? 8u : 0u));
+        if (!t.row_blocks.empty()) {
+            physical.push_back(t.row_blocks.back().word_offset * 2u);
+            for (size_t b = 0; b < t.row_blocks.size(); ++b) {
+                lj["rowblk_word_offs"].push_back(t.row_blocks[b].word_offset);
+                if (b + 1 < t.row_blocks.size()) lj["rowblk_rates"].push_back(t.row_blocks[b].rate_x2);
+            }
+        } else {
+            physical.push_back(k / 16u);
+            physical.push_back(n / 16u);
+            physical.push_back(16u * t.exl3_ka + (t.exl3_half ? 8u : 0u));
+        }
         lj["physical_shape"] = std::move(physical);
     } else {
         nlohmann::json physical = nlohmann::json::array();
@@ -366,12 +391,7 @@ nlohmann::json tensor_to_v4(const QuantizedTensorMetadata& t) {
         pj["dtype"] = "U8";
         nlohmann::json shape = nlohmann::json::array();
         if (enc == QuantizedEncoding::Exl3) {
-            const uint64_t k = static_cast<uint64_t>(t.logical_shape.back());
-            const uint64_t n =
-                static_cast<uint64_t>(t.logical_shape[t.logical_shape.size() - 2]);
-            shape.push_back(k / 16u);
-            shape.push_back(n / 16u);
-            shape.push_back(16u * t.exl3_ka + (t.exl3_half ? 8u : 0u));
+            shape = tj["layout"]["physical_shape"];
         } else {
             for (const uint64_t dim : codes_shape_of(t.logical_shape, t.k_padded, enc)) {
                 shape.push_back(dim);

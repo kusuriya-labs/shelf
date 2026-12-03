@@ -10,8 +10,8 @@ if TYPE_CHECKING:
 @dataclass
 class QTarget:
     numel: int
-    target_bpw: int
-    min_bpw: int
+    target_bpw: float
+    min_bpw: float
     priority: int
 
     def total_bits(self):
@@ -26,6 +26,35 @@ class QTarget:
 
     def clamp_min(self):
         self.target_bpw = max(self.target_bpw, self.min_bpw)
+        if self.target_bpw > 4.5:
+            self.target_bpw = math.ceil(self.target_bpw)
+
+
+def allocate_expert_rates(targets, expert_heat):
+    groups = {}
+    for key, target in targets.items():
+        match = re.fullmatch(r"(.+\.experts\.)(\d+)\.([^.]+)", key)
+        if not match:
+            continue
+        expert = match[1] + match[2]
+        if expert not in expert_heat:
+            raise ValueError(f"expert の頻度がありません: {expert}")
+        groups.setdefault((match[1], match[3]), []).append((expert_heat[expert], int(match[2]), target))
+    if not groups:
+        raise ValueError("頻度配分を適用できる expert がありません")
+    for group in groups.values():
+        ordered = sorted(group, key=lambda e: (e[0], e[1]))
+        if len({(e.numel, e.target_bpw) for _, _, e in group}) != 1:
+            raise ValueError("同じ射影の expert には共通の基準レートと形状が必要です")
+        if ordered[0][0] == ordered[-1][0]:
+            continue
+        base = ordered[0][2].target_bpw
+        delta = 0.5 if base in (2.5, 3, 3.5, 4, 4.5) else 1
+        if base - delta < 1 or base + delta > 8:
+            raise ValueError(f"expert の配分範囲が不正です: {base}")
+        for i in range(len(ordered) // 2):
+            ordered[i][2].target_bpw = base - delta
+            ordered[-1-i][2].target_bpw = base + delta
 
 
 def create_q_strategy(
@@ -38,6 +67,7 @@ def create_q_strategy(
     hq: bool,
     vision_model: Model = None,
     vision_bpw: int = None,
+    projection_bpw=None, expert_heat=None,
 ) -> (dict, float):
     """
     Build the per-module quantization bitrate strategy for a converted model.
@@ -52,7 +82,7 @@ def create_q_strategy(
     from ..modules.module import Module
     from ..modules.linear import Linear
 
-    base_bpw = int(math.floor(bpw))
+    base_bpw = bpw if bpw in (2.5, 3.5, 4.5) else int(math.floor(bpw))
     sum_numel = 0
     sum_bits = 0
     targets = {}
@@ -157,6 +187,18 @@ def create_q_strategy(
                 sum_bits += cost
         if not updates:
             break
+
+    projection_bpw = projection_bpw or {}
+    matched = set()
+    for key, target in targets.items():
+        projection = key.rsplit(".", 1)[-1].removesuffix("_proj")
+        if projection in projection_bpw:
+            target.target_bpw = projection_bpw[projection]
+            matched.add(projection)
+    if matched != set(projection_bpw):
+        raise ValueError(f"対象のない射影: {sorted(set(projection_bpw)-matched)}")
+    if expert_heat is not None:
+        allocate_expert_rates(targets, expert_heat)
 
     # Apply constraint from --hq:
     final_bits = 0

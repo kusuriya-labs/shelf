@@ -6,7 +6,7 @@ void pack_trellis
 (
     at::Tensor packed,
     at::Tensor unpacked,
-    int K
+    int K, bool half_bit = false
 );
 
 void unpack_trellis

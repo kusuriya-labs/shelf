@@ -20,14 +20,16 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
         args.k == 0u || (args.k % 128u) != 0u) {
         return hipErrorInvalidValue;
     }
-    if (args.ka < 1u || args.ka > 8u || (args.half != 0u && args.ka > 3u)) {
+    if (args.expert_rates) {
+        if (args.ka || args.half || args.trellis_batch_stride) return hipErrorInvalidValue;
+    } else if (args.ka > 8u || args.half > 1u ||
+               !quantization::exl3::exl3_valid_rate_x2(2u * args.ka + args.half)) {
         return hipErrorInvalidValue;
     }
     if (args.input_row_stride < args.k || args.output_row_stride < args.out_features ||
         args.group_capacity == 0u || args.group_capacity > 65535u) {
         return hipErrorInvalidValue;
     }
-    if (args.half != 0u) return hipErrorInvalidValue;
 
     Exl3GemmArgs dense;
     dense.trellis = args.trellis;
@@ -43,6 +45,7 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     dense.output_row_stride = args.output_row_stride;
     dense.output_dtype = args.output_dtype;
     dense.ka = args.ka;
+    dense.expert_rates = args.expert_rates;
     dense.half = args.half;
     static const uint32_t fuse_override = [] {
         const char* e = std::getenv("SHELF_EXL3_GROUPED_FUSE");

@@ -564,6 +564,16 @@ static bool build_exl3_dir(const fs::path& dir, bool legacy = false) {
     tensors.push_back({p1 + ".suh", io::SType::F16, {128}, suh});
     tensors.push_back({p1 + ".svh", io::SType::F16, {128}, svh});
     tensors.push_back({p1 + ".mul1", io::SType::I32, {}, marker});
+    const std::string mixed = "layers.2.mlp.down_proj";
+    tensors.push_back({mixed + ".trellis", io::SType::I16, {10752}, pattern_bytes(21504, 71)});
+    tensors.push_back({mixed + ".suh", io::SType::F16, {128}, suh});
+    tensors.push_back({mixed + ".svh", io::SType::F16, {384}, pattern_bytes(768, 73)});
+    tensors.push_back({mixed + ".mul1", io::SType::I32, {}, marker});
+    tensors.push_back({mixed + ".rowblk_rates", io::SType::U8, {3}, {6, 7, 8}});
+    const uint64_t offsets[] = {0, 1536, 3328, 5376};
+    const auto* begin = reinterpret_cast<const uint8_t*>(offsets);
+    tensors.push_back({mixed + ".rowblk_word_offs", io::SType::I64, {4},
+                       std::vector<uint8_t>(begin, begin + sizeof(offsets))});
     tensors.push_back(
         {"layers.0.linear_attn.in_proj_a.weight", io::SType::F16, {128, 128}, f16_matrix});
 
@@ -641,6 +651,19 @@ static void test_exl3_manifest() {
     check(view1.ok() && view1.value().exl3_half && view1.value().exl3_ka == 3,
           "exl3 resolved half rate");
 
+    auto mixed_source = quantization::bundle::synthesize_hf_quantized_source(
+        dir.string(), {"layers.2.mlp.down_proj.weight"}, true);
+    check(mixed_source.ok(), "行ブロック表の読み込み");
+    if (mixed_source.ok()) {
+        auto mixed_reader = quantization::bundle::QuantizedModelReader::open_hf_source(mixed_source.release(), true);
+        check(mixed_reader.ok(), "行ブロックの圧縮データ長");
+        if (mixed_reader.ok()) {
+            const auto v = mixed_reader.value().resolve("layers.2.mlp.down_proj.weight");
+            check(v.ok() && v.value().row_blocks.size() == 4 && v.value().row_blocks[1].rate_x2 == 7 &&
+                  v.value().row_blocks[1].word_offset == 1536 && v.value().codes.size == 21504,
+                  "行ブロックのレートと先頭位置");
+        }
+    }
     const auto& loaded = reader.manifest();
     const auto& f16 = loaded.tensors.at("layers.0.linear_attn.in_proj_a.weight");
     check(f16.encoding == quantization::manifest::QuantizedEncoding::Bf16,

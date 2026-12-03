@@ -451,7 +451,7 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
 
     const uint32_t ka = global.exl3_ka;
     const bool half = global.exl3_half;
-    if (ka < 1u || ka > 8u || (half && ka > 3u)) {
+    if (ka < 1u || ka > 8u || (half && (ka < 2u || ka > 4u))) {
         return Status::invalid_argument("exl3 bit rate is invalid", __FILE__, __LINE__);
     }
     const uint64_t words = 16u * ka + (half ? 8u : 0u);

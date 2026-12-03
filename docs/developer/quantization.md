@@ -103,8 +103,7 @@ real-quantized safetensors を manifest 非依存で直接ロードできる。
   これ以外（group ≠ 32、`scale_format` が e8m0 以外、fake quant export）は
   `Status::unsupported` で拒否する。
 - `quant_method == "exl3"` — `<prefix>.trellis` と `<prefix>.mul1`（値 `0x00DCD12D`）を
-  持つ linear を EXL3-INT8（mul24）として読む。`.mcg` や `0x00DCD12D` 以外の marker、
-  half bit rate は `Status::unsupported` で拒否する。
+  持つ linear を EXL3-INT8（mul24）として読む。`.mcg` や `0x00DCD12D` 以外の marker は `Status::unsupported` で拒否する。
 
 合成は `quantization/bundle/hf_manifest.{h,cpp}` が行う。HF の tensor naming
 （codes = `<name>.weight`、FP8 scales = `<name>.weight_scale_inv`（BF16）、
@@ -312,15 +311,17 @@ EXL3 は HF checkpoint の `quantization_config.quant_method == "exl3"` を検�
 INT8 の重み行列は常駐しない。
 
 - コードブックは mul24 のみ。marker（`<prefix>.mul1`、I32 scalar）の値が `0x00DCD12D` の
-  checkpoint のみ受理し、それ以外の multiplier、`.s0` tensor、および half bit rate
-  （1.5 / 2.5 / 3.5 bpw）はロード時に `Status::unsupported` で拒否する。
-- trellis は `<k/16, n/16, 16*ka>` の I16（`ka` は 1..8）、`suh` は `[k]`、`svh` は `[n]` の
+  checkpoint のみ受理し、それ以外の multiplier と `.s0` tensor はロード時に `Status::unsupported` で拒否する。
+- 均一レートの trellis は `<k/16, n/16, 8*rate_x2>` の I16、`suh` は `[k]`、`svh` は `[n]` の
   F16。`k` と `n` は 128 の倍数、`k_padded == k`。
+- 半ビット・行ブロック形式のビット順と表の単位は [canonical_soa_payload.md](canonical_soa_payload.md) に記載する。Qwen の単一 GPU 経路は交互幅の GEMM と RB32 prefill を使う。行ブロックごとの設定はワークグループ内で共通である。
+- Qwen3.5 MoE の GPU 上の expert 群には射影ごと、expert ごとのレートを指定できる。Qwen4Exp のホスト退避・TP 用 expert plane は、射影内で expert の格納長が一定の形式を使う。
+  GPU に渡す引数では可変幅の expert 表を末尾に置き、従来のポインターとストライドの順序・オフセットを保つ。
 - 計算式は `Y = (X diag(suh)) H128 W_hat H128 diag(svh)`（`H128` は 128 要素ブロックの
   正規化 Sylvester Hadamard）。入力回転・INT8 量子化・codebook 復号・出力回転はすべて
   GPU 側で行い、出力は `svh` を掛けてから BF16 / F32 で書く。
 - 出力行が 0 の linear（MTP の `compute_logits=false` 経路など）は launch せずに成功として扱う。
-- tensor partition（TP）は EXL3 の trellis / `suh` / `svh` / marker を 128 倍数境界で軸ごとに
+- tensor partition（TP）は均一レートの EXL3 の trellis / `suh` / `svh` / marker を 128 倍数境界で軸ごとに
   分割できる（`materialize_rank_local_canonical`）。各 rank が同じ経路を実行し、hipBLASLt の
   handle と algorithm cache は thread_local かつ device ごとに保持する。
 - DFlash2 drafter の量子化 bundle は対象 linear に EXL3-INT8（mul24）または FP8 を受理する。

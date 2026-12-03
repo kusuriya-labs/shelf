@@ -38,14 +38,16 @@ def tile_positions(mult=MUL1):
 def states(trellis: np.ndarray) -> np.ndarray:
     """trellis uint16[Kt, Nt, 16*K] -> uint16 states [Kt, Nt, 256]"""
     kt, nt, n16 = trellis.shape
-    k = n16 // 16
-    words = np.ascontiguousarray(trellis.astype(np.uint16)).view(np.uint32).reshape(kt, nt, 8 * k).astype(np.uint64)
-    nbits = 256 * k
+    rate_x2, rem = divmod(n16, 8)
+    if rem or rate_x2 not in (2, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16):
+        raise ValueError(f"不正なタイル長: {n16}")
+    words = np.ascontiguousarray(trellis.astype(np.uint16)).view(np.uint32).reshape(kt, nt, 4 * rate_x2).astype(np.uint64)
+    nbits = 128 * rate_x2
     t = np.arange(256)
-    p0 = (t * k + k - 16 + nbits) % nbits
+    p0 = ((t + 1) * rate_x2 // 2 - 16 + nbits) % nbits
     wi, off = p0 // 32, p0 % 32
     hi = words[:, :, wi]
-    lo = words[:, :, (wi + 1) % (8 * k)]
+    lo = words[:, :, (wi + 1) % (4 * rate_x2)]
     merged = (hi << np.uint64(32)) | lo
     shift = (64 - off - 16).astype(np.uint64)
     return ((merged >> shift) & np.uint64(0xFFFF)).astype(np.uint32)

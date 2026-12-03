@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/core/status.h>
 #include <shelf/quantization/quant_format.h>
 #include <cstdint>
@@ -51,6 +52,7 @@ struct QuantizedTensorMetadata {
     uint32_t scale_block_k = 0;
     uint32_t exl3_ka = 0;
     bool exl3_half = false;
+    std::vector<::shelf::quantization::exl3::RateBlock> row_blocks;
     std::optional<QuantizedTensorRef> codes;
     std::optional<QuantizedTensorRef> metadata1;
     std::optional<QuantizedTensorRef> metadata2;

@@ -1,0 +1,1387 @@
+diff --git a/exl3_int8/exllamav3/conversion/allocation.py b/exl3_int8/exllamav3/conversion/allocation.py
+index 8c77e23..06503b4 100644
+--- a/exl3_int8/exllamav3/conversion/allocation.py
++++ b/exl3_int8/exllamav3/conversion/allocation.py
+@@ -10,8 +10,8 @@ if TYPE_CHECKING:
+ @dataclass
+ class QTarget:
+     numel: int
+-    target_bpw: int
+-    min_bpw: int
++    target_bpw: float
++    min_bpw: float
+     priority: int
+
+     def total_bits(self):
+@@ -26,6 +26,35 @@ class QTarget:
+
+     def clamp_min(self):
+         self.target_bpw = max(self.target_bpw, self.min_bpw)
++        if self.target_bpw > 4.5:
++            self.target_bpw = math.ceil(self.target_bpw)
++
++
++def allocate_expert_rates(targets, expert_heat):
++    groups = {}
++    for key, target in targets.items():
++        match = re.fullmatch(r"(.+\.experts\.)(\d+)\.([^.]+)", key)
++        if not match:
++            continue
++        expert = match[1] + match[2]
++        if expert not in expert_heat:
++            raise ValueError(f"expert の頻度がありません: {expert}")
++        groups.setdefault((match[1], match[3]), []).append((expert_heat[expert], int(match[2]), target))
++    if not groups:
++        raise ValueError("頻度配分を適用できる expert がありません")
++    for group in groups.values():
++        ordered = sorted(group, key=lambda e: (e[0], e[1]))
++        if len({(e.numel, e.target_bpw) for _, _, e in group}) != 1:
++            raise ValueError("同じ射影の expert には共通の基準レートと形状が必要です")
++        if ordered[0][0] == ordered[-1][0]:
++            continue
++        base = ordered[0][2].target_bpw
++        delta = 0.5 if base in (2.5, 3, 3.5, 4, 4.5) else 1
++        if base - delta < 1 or base + delta > 8:
++            raise ValueError(f"expert の配分範囲が不正です: {base}")
++        for i in range(len(ordered) // 2):
++            ordered[i][2].target_bpw = base - delta
++            ordered[-1-i][2].target_bpw = base + delta
+
+
+ def create_q_strategy(
+@@ -38,6 +67,7 @@ def create_q_strategy(
+     hq: bool,
+     vision_model: Model = None,
+     vision_bpw: int = None,
++    projection_bpw=None, expert_heat=None,
+ ) -> (dict, float):
+     """
+     Build the per-module quantization bitrate strategy for a converted model.
+@@ -52,7 +82,7 @@ def create_q_strategy(
+     from ..modules.module import Module
+     from ..modules.linear import Linear
+
+-    base_bpw = int(math.floor(bpw))
++    base_bpw = bpw if bpw in (2.5, 3.5, 4.5) else int(math.floor(bpw))
+     sum_numel = 0
+     sum_bits = 0
+     targets = {}
+@@ -158,6 +188,18 @@ def create_q_strategy(
+         if not updates:
+             break
+
++    projection_bpw = projection_bpw or {}
++    matched = set()
++    for key, target in targets.items():
++        projection = key.rsplit(".", 1)[-1].removesuffix("_proj")
++        if projection in projection_bpw:
++            target.target_bpw = projection_bpw[projection]
++            matched.add(projection)
++    if matched != set(projection_bpw):
++        raise ValueError(f"対象のない射影: {sorted(set(projection_bpw)-matched)}")
++    if expert_heat is not None:
++        allocate_expert_rates(targets, expert_heat)
++
+     # Apply constraint from --hq:
+     final_bits = 0
+     for t in targets.values():
+diff --git a/exl3_int8/exllamav3/conversion/convert_model.py b/exl3_int8/exllamav3/conversion/convert_model.py
+index e0df7d8..fd87752 100644
+--- a/exl3_int8/exllamav3/conversion/convert_model.py
++++ b/exl3_int8/exllamav3/conversion/convert_model.py
+@@ -14,11 +14,12 @@ from ..util.tensor import save_tensor_image
+ from ..util.measures import cosine_error, sqnr
+ from .calibration_data import get_default_calibration, get_file_calibration
+ from .compile import compile_model, dsize
+-from .allocation import create_q_strategy, create_q_strategy_from_recipe, print_strategy
++from .allocation import QTarget, allocate_expert_rates, create_q_strategy, create_q_strategy_from_recipe, print_strategy
+ from ..loader.safetensors_alt import save_file, safe_open
+ import os, shutil
+ import json
+ import threading
++import tempfile
+ from pathlib import Path
+ from collections import deque
+ import re
+@@ -72,6 +73,10 @@ parser.add_argument("-w", "--work_dir", type = str, default = None, help = "Work
+ parser.add_argument("-o", "--out_dir", type = str, default = None, help = "Output directory")
+ parser.add_argument("-ss", "--shard_size", type = int, help = "Max shard size in MB, default: 8192")
+ parser.add_argument("-b", "--bits", type = float, help = "Bits per weight")
++parser.add_argument("--projection-bpw", default=None)
++parser.add_argument("--expert-heat", default=None)
++parser.add_argument("--heat-alloc", action="store_true", default=None)
++parser.add_argument("--rowblk-mixed", action="store_true", default=None)
+ parser.add_argument("-rcp", "--recipe", type = str, default = None, help = "Per-tensor bitrate recipe (YAML from sc_optimize.py), used in place of the budgeted allocation from --bits / --head_bits.")
+ parser.add_argument("-hb", "--head_bits", type = int, default = None, help = "Bits per weight, output (head) layer, default: 6")
+ parser.add_argument("-mb", "--mtp_bits", type = int, default = None, help = "Bits per weight, MTP layers, default: 4")
+@@ -272,6 +277,10 @@ def prepare(args) -> (dict, dict, bool, str):
+         ("out_dir", True, None),
+         ("shard_size", True, 8192),
+         ("bits", False, recipe_bits),
++        ("projection_bpw", False, "{}"),
++        ("expert_heat", False, ""),
++        ("heat_alloc", False, False),
++        ("rowblk_mixed", False, False),
+         ("recipe", False, ""),
+         ("head_bits", False, recipe_head_bits or 6),
+         ("mtp_bits", True, 4),
+@@ -466,6 +475,15 @@ def prepare_state(args, job_state, config, model, tokenizer):
+ def get_state_error(x, ref):
+      x = x.view(-1, x.shape[-1]).float()
+      ref = ref.view(-1, ref.shape[-1]).float()
++     if x.numel() > 64 * 1024**2:
++         err2 = ref2 = cos = sq = 0.0
++         for start in range(0, x.shape[0], 32):
++             a, b = x[start:start+32], ref[start:start+32]
++             err2 += (a-b).square().sum().item()
++             ref2 += b.square().sum().item()
++             cos += cosine_error(a, b) * a.shape[0]
++             sq += sqnr(a, b) * a.shape[0]
++         return (err2 / max(ref2, 1e-30))**0.5, cos / x.shape[0], sq / x.shape[0]
+      err = torch.linalg.norm(x - ref, 'fro') / torch.linalg.norm(ref, 'fro')
+      sq = sqnr(x, ref)
+      cos = cosine_error(x, ref)
+@@ -473,9 +491,14 @@ def get_state_error(x, ref):
+
+
+ def make_quant_args(args, idx, K, devices, device_ratios = None, key = None):
++    if K not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
++        raise ValueError(f"交互幅トレリスで表現できないレート: {K}")
+     quant_args = {
+         "seed": idx + int(os.environ.get("SHELF_QUANTIZE_SEED", "0")),
+-        "K": K,
++        "K": int(K),
++        "half_bit": K != int(K),
++        "mapped_quant_work": args.get("mapped_quant_work"),
++        "rowblk_mixed": bool(args.get("rowblk_mixed") and K != int(K) and key and ".experts." not in key),
+         "devices": devices,
+         "device_ratios": device_ratios,
+         "apply_out_scales": args["apply_out_scales"],
+@@ -523,7 +546,7 @@ def print_quantized_linear(config, linear, quant_args, proxy_err, time_str = "")
+     proxy_err_label = "proxy_err" if not quant_args["q_fallback"] else "rmse     "
+     print(
+         f" -- Quantized: {linear.key:{config.stc.max_key_len() + 8}}"
+-        f"  bpw: {quant_args['K']:5.2f}"
++        f"  bpw: {quant_args['K'] + 0.5 * quant_args.get('half_bit', False):5.2f}"
+         f"  {proxy_err_label}: {proxy_err_str}"
+         f"  {flags}"
+         f"  g_sc: {quant_args['g_scale']:.6f}"
+@@ -600,7 +623,7 @@ def _tile_split_devices(numel, devices, device_ratios):
+
+ def quantize_linears_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state):
+
+-    allow_grouping = state is not None and not args["image_dump"] and not args["verbose"]
++    allow_grouping = not args.get("rowblk_mixed") and state is not None and not args["image_dump"] and not args["verbose"]
+     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+
+     for group in groups:
+@@ -663,7 +686,7 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
+     assert not args["image_dump"], "Parallel mode is incompatible with --image_dump"
+     global curr_progress, max_progress
+
+-    allow_grouping = state is not None and not args["verbose"]
++    allow_grouping = not args.get("rowblk_mixed") and state is not None and not args["verbose"]
+     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+
+     # Split workload by group
+@@ -1200,6 +1223,23 @@ def main(args, job_state):
+         state = None
+         bad_rows = set()
+
++    mapped_state = None
++    if (state is not None and len(devices) == 1 and args.get("no_checkpoint") and
++        args.get("low_disk") and sys.platform == "linux" and
++        os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") < 20 * 1024**3):
++        mapped_state = tempfile.TemporaryDirectory(prefix="cal-state-", dir=args["work_dir"])
++        print(" -- 校正状態を元の精度で作業ディスクに配置します", flush=True)
++
++    def save_calibration_row(tensor, name):
++        if mapped_state is None:
++            return tensor.cpu()
++        path = os.path.join(mapped_state.name, name)
++        row = torch.from_file(path, shared=True, size=tensor.numel(), dtype=tensor.dtype).view(tensor.shape)
++        row.copy_(tensor.detach())
++        return row
++
++    args["mapped_quant_work"] = mapped_state.name if mapped_state is not None else None
++
+     def get_preserve(si, params_):
+         params_.update(quant_preserves[si])
+         params_["quant_preserve"] = quant_preserves[si]
+@@ -1220,6 +1260,8 @@ def main(args, job_state):
+         strategy, final_bpw = create_q_strategy(
+             model, mtp_model, config, args["bits"], args["head_bits"], args["mtp_bits"], hq,
+             vision_model = vision_model, vision_bpw = args.get("vision_bits", 16),
++            projection_bpw=json.loads(args["projection_bpw"]),
++            expert_heat=json.loads(args["expert_heat"]) if args["expert_heat"] else None,
+         )
+     args["final_bits"] = round(final_bpw, 2)
+     print(" -- Quantization strategy, summary:")
+@@ -1300,6 +1342,7 @@ def main(args, job_state):
+                     print(f"     - Cloned {m.key} from {m.alt_key}")
+             module.config.stc.close()
+
++            heat_counts = {}
+             # Skip modules without quant targets
+             qmaps = module.get_qmaps()
+             if len(qmaps) > 0:
+@@ -1312,7 +1355,7 @@ def main(args, job_state):
+                     fast_head = (args["fast_head_capture"] and isinstance(module, Linear)
+                                  and idx == len(model.modules) - 1)
+                     capture_replicas = None
+-                    if parallel_calib and not module.caps.get("prefer_cpu"):
++                    if parallel_calib and not args.get("heat_alloc") and not module.caps.get("prefer_cpu"):
+                         capture_replicas = load_parallel_calib_modules(
+                             replica_models, idx, devices, current_slice if slicing else None)
+                     if capture_replicas is not None:
+@@ -1348,6 +1391,8 @@ def main(args, job_state):
+                                     "activate_all_experts": model.calibration_all_experts,
+                                     "input_ids": original_input_ids[i],
+                                 }
++                                if args.get("heat_alloc"):
++                                    params["expert_heat_counts"] = heat_counts
+                                 if slicing:
+                                      params["q_mlp_slice"] = current_slice
+                                 if fast_head and i >= num_ref_states:
+@@ -1370,7 +1415,7 @@ def main(args, job_state):
+                                         rs = module.forward(rs, params)
+                                         put_preserve(i, params)
+                                     if torch.isfinite(rs).all().item():
+-                                        ref_states[i] = rs.cpu()
++                                        ref_states[i] = save_calibration_row(rs, f"reference-{idx % 2}-{i}")
+                                     else:
+                                         bad_rows.add(i)
+                                         print(f" !! Non-finite reference state in calibration row {i}, excluding row")
+@@ -1405,6 +1450,15 @@ def main(args, job_state):
+                     f" ## Logic error, no quantization strategy for module {linear.key}"
+             assert all(isinstance(linear.inner, LinearFP16) for linear in linears)
+
++            if heat_counts:
++                heat = {}
++                for expert_names, counts in heat_counts.items():
++                    heat.update(zip(expert_names, counts.cpu().tolist()))
++                targets = {l.key: QTarget(l.weights_numel(), strategy[l.key], 0, 0)
++                           for l in linears if ".experts." in l.key}
++                allocate_expert_rates(targets, heat)
++                strategy.update({key: t.target_bpw for key, t in targets.items()})
++
+             # Write images
+             image_dump(args, linears)
+
+@@ -1498,14 +1552,14 @@ def main(args, job_state):
+                             "attn_mode": "flash_attn_nc",
+                             "input_ids": original_input_ids[i],
+                         }
+-                        state[i] = module.prepare_for_device(state[i], params)
+                         if i < num_ref_states or idx < len(model.modules) - 1:
++                            state[i] = module.prepare_for_device(state[i], params)
+                             get_preserve(i, params)
+                             rs = module.forward(state[i], params)
+                             if not torch.isfinite(rs).all().item():
+                                 bad_rows.add(i)
+                                 print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
+-                            state[i] = rs.cpu()
++                            state[i] = save_calibration_row(rs, f"hidden-{idx % 2}-{i}")
+                             put_preserve(i, params)
+                         ref = ref_states.get(i) if i < num_ref_states else None
+                         if ref is not None and len(linears) and i not in bad_rows:
+@@ -1550,6 +1604,11 @@ def main(args, job_state):
+             save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor)
+             last_checkpoint_time = time.time()
+
++    if mapped_state is not None:
++        state = None
++        mapped_state.cleanup()
++        args["mapped_quant_work"] = None
++
+     # Quantize additional modules (uncalibrated side models: MTP head, vision tower)
+     side_offset = len(model.modules)
+     def quantize_side_model(side_model, title, offset):
+diff --git a/exl3_int8/exllamav3/exllamav3_ext/bindings.cpp b/exl3_int8/exllamav3/exllamav3_ext/bindings.cpp
+index 0ccab55..c255311 100644
+--- a/exl3_int8/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exl3_int8/exllamav3/exllamav3_ext/bindings.cpp
+@@ -139,20 +139,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+
+     m.def("quantize_tiles",
+             [](at::Tensor input_tiles, at::Tensor output_tiles, at::Tensor output_indices,
+-               at::Tensor temp_costs, at::Tensor temp_edges, int K, bool mcg, bool mul1, double s0)
++               at::Tensor temp_costs, at::Tensor temp_edges, int K, bool mcg, bool mul1, double s0, bool half_bit)
+             {
+                 quantize_tiles(input_tiles, output_tiles, output_indices, temp_costs,
+-                               temp_edges, K, mcg, mul1, s0);
++                               temp_edges, K, mcg, mul1, s0, half_bit);
+             },
+             py::arg("input_tiles"), py::arg("output_tiles"), py::arg("output_indices"),
+             py::arg("temp_costs"), py::arg("temp_edges"), py::arg("K"), py::arg("mcg"),
+-            py::arg("mul1"), py::arg("s0") = 0.0,
++            py::arg("mul1"), py::arg("s0") = 0.0, py::arg("half_bit") = false,
+             "quantize_tiles");
+     m.def("exl3_mul1_multiplier", &exl3_mul1_multiplier, "exl3_mul1_multiplier");
+-    m.def("quantize_tiles_scratch", &quantize_tiles_scratch, "quantize_tiles_scratch");
++    m.def("quantize_tiles_scratch", &quantize_tiles_scratch, py::arg("device"), py::arg("K"), py::arg("mcg"), py::arg("mul1"), py::arg("L"), py::arg("half_bit") = false);
+     m.def("test_distribution", &test_distribution, "test_distribution");
+     m.def("decode", &decode, "decode");
+-    m.def("pack_trellis", &pack_trellis, "pack_trellis");
++    m.def("pack_trellis", &pack_trellis, py::arg("packed"), py::arg("unpacked"), py::arg("K"), py::arg("half_bit") = false);
+     m.def("unpack_trellis", &unpack_trellis, "unpack_trellis");
+     m.def("pack_signs", &pack_signs, "pack_signs");
+     m.def("reconstruct", &reconstruct, "reconstruct");
+diff --git a/exl3_int8/exllamav3/exllamav3_ext/quant/pack.cu b/exl3_int8/exllamav3/exllamav3_ext/quant/pack.cu
+index b91edf2..0af4add 100644
+--- a/exl3_int8/exllamav3/exllamav3_ext/quant/pack.cu
++++ b/exl3_int8/exllamav3/exllamav3_ext/quant/pack.cu
+@@ -6,7 +6,7 @@
+ #include "../util.cuh"
+ #include "codebook.cuh"
+
+-template <int K>
++template <int K, bool HalfBit = false>
+ __global__ __launch_bounds__(128)
+ void pack_trellis_kernel
+ (
+@@ -14,7 +14,7 @@ void pack_trellis_kernel
+     const uint16_t* __restrict__ g_unpacked
+ )
+ {
+-    constexpr int packed_size = 256 * K / 16;
++    constexpr int packed_size = 16 * K + 8 * HalfBit;
+     __shared__ uint16_t s_unpacked[256];
+     __shared__ uint16_t s_packed[packed_size];
+
+@@ -26,19 +26,20 @@ void pack_trellis_kernel
+     __syncthreads();
+
+     // 16 spans of 16 weights to guarantee alignment for any K
+-    const int spans = 16;
++    constexpr int spans = HalfBit ? 8 : 16;
+     const int len = 256 / spans;
+     if (t < spans)
+     {
+         int i = len * t;
+-        int j = K * t;
++        int j = packed_size / spans * t;
+         int k = 32;
+         uint32_t buf = 0;
+         for (int n = 0; n < len; ++n)
+         {
+             uint32_t v = (uint32_t) s_unpacked[i];
+-            v &= ((1 << K) - 1);
+-            k -= K;
++            const int width = K + (HalfBit && (n & 1));
++            v &= ((1 << width) - 1);
++            k -= width;
+             buf |= (v << k);
+             if (k <= 16)
+             {
+@@ -67,7 +68,7 @@ void pack_trellis
+ (
+     at::Tensor packed,
+     at::Tensor unpacked,
+-    int K
++    int K, bool half_bit
+ )
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
+@@ -76,7 +77,12 @@ void pack_trellis
+     TORCH_CHECK_SHAPES(packed, 0, unpacked, 0, 1);
+     TORCH_CHECK_SHAPES(packed, 1, unpacked, 1, 1);
+     TORCH_CHECK_SIZE(unpacked, 2, 256);
+-    TORCH_CHECK_SIZE(packed, 2, 256 * K / 16);
++    TORCH_CHECK(K >= 1 && K <= 8 && (!half_bit || (K >= 2 && K <= 4)), "invalid pack rate");
++    TORCH_CHECK_DTYPE(packed, kShort);
++    TORCH_CHECK_DTYPE(unpacked, kShort);
++    TORCH_CHECK(packed.device() == unpacked.device() && packed.is_cuda() &&
++                packed.is_contiguous() && unpacked.is_contiguous(), "invalid pack buffers");
++    TORCH_CHECK_SIZE(packed, 2, 16 * K + 8 * half_bit);
+
+     int rows = packed.size(0);
+     int cols = packed.size(1);
+@@ -84,7 +90,9 @@ void pack_trellis
+     dim3 blockDim(128);
+     dim3 gridDim(rows, cols);
+
+-    pack_trellis_kernel_instances[K - 1]<<<gridDim, blockDim, 0, stream>>>
++    const auto alternating = std::array{pack_trellis_kernel<2, true>, pack_trellis_kernel<3, true>, pack_trellis_kernel<4, true>};
++    const auto kernel = half_bit ? alternating[K - 2] : pack_trellis_kernel_instances[K - 1];
++    kernel<<<gridDim, blockDim, 0, stream>>>
+     (
+         (uint16_t*) packed.data_ptr(),
+         (const uint16_t*) unpacked.data_ptr()
+diff --git a/exl3_int8/exllamav3/exllamav3_ext/quant/pack.cuh b/exl3_int8/exllamav3/exllamav3_ext/quant/pack.cuh
+index 0b32db2..d02e790 100644
+--- a/exl3_int8/exllamav3/exllamav3_ext/quant/pack.cuh
++++ b/exl3_int8/exllamav3/exllamav3_ext/quant/pack.cuh
+@@ -6,7 +6,7 @@ void pack_trellis
+ (
+     at::Tensor packed,
+     at::Tensor unpacked,
+-    int K
++    int K, bool half_bit = false
+ );
+
+ void unpack_trellis
+diff --git a/exl3_int8/exllamav3/exllamav3_ext/quant/quantize.cu b/exl3_int8/exllamav3/exllamav3_ext/quant/quantize.cu
+index 2107bc0..c1f65e6 100644
+--- a/exl3_int8/exllamav3/exllamav3_ext/quant/quantize.cu
++++ b/exl3_int8/exllamav3/exllamav3_ext/quant/quantize.cu
+@@ -105,16 +105,24 @@ struct QtLaunch
+     int blocks_per_sm;
+ };
+
+-static QtLaunch qt_launch(int device, int K, int cb, int L)
++static QtLaunch qt_launch(int device, int K, int cb, int L, bool half_bit)
+ {
+     const auto* props = at::cuda::getDeviceProperties(device);
+-    const bool optimized = quantize_tiles_use_optimized(props->major, props->minor, K, cb);
++    const bool optimized = !half_bit && quantize_tiles_use_optimized(props->major, props->minor, K, cb);
+     const int edges = 65536 >> K;
+     const int cost_arrays = props->major < 8 ? 0 : optimized && K == 1 ? 1 : (K >= 2 ? 2 : 0);
+     const int shmem = cost_arrays * edges * sizeof(half) + L * sizeof(half) + 64 + 128;
+     const auto& instances = optimized ? quantize_tiles_optimized_instances : quantize_tiles_kernel_instances;
+     const auto& instances_l160 = optimized ? quantize_tiles_optimized_instances_l160 : quantize_tiles_kernel_instances_l160;
+     auto kernel = L == 256 ? instances[K - 1 + 8 * cb] : instances_l160[K - 1];
++    if (half_bit) {
++        TORCH_CHECK(cb == 2 && L == 256 && EXL3_MUL1_MULT == 0xDCD12Du && K >= 2 && K <= 4,
++                    "invalid alternating mul24 trellis");
++        const fp_quantize_tiles_kernel alternating[] = {
++            quantize_tiles_kernel<2, 2, 256, true>, quantize_tiles_kernel<3, 2, 256, true>,
++            quantize_tiles_kernel<4, 2, 256, true>};
++        kernel = alternating[K - 2];
++    }
+     cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
+     cudaFuncAttributes attr;
+     cuda_check(cudaFuncGetAttributes(&attr, kernel));
+@@ -123,12 +131,12 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
+     return {optimized, kernel, attr.maxThreadsPerBlock, shmem, blocks_per_sm};
+ }
+
+-std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)
++std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L, bool half_bit)
+ {
+     const c10::cuda::CUDAGuard device_guard(device);
+     TORCH_CHECK(K >= 1 && K <= 8, "quantize_tiles_scratch: K must be 1..8");
+     TORCH_CHECK(L == 256 || (L == 160 && mul1), "quantize_tiles_scratch: length 160 requires the mul1 codebook");
+-    auto launch = qt_launch(device, K, mul1 ? 2 : mcg ? 1 : 0, L);
++    auto launch = qt_launch(device, K, mul1 ? 2 : mcg ? 1 : 0, L, half_bit);
+     return {launch.optimized, (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device)};
+ }
+
+@@ -142,7 +150,7 @@ void quantize_tiles
+     int K,
+     bool mcg,
+     bool mul1,
+-    double s0
++    double s0, bool half_bit
+ )
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(input_tiles.device());
+@@ -175,7 +183,7 @@ void quantize_tiles
+     if (mcg) cb = 1;
+     if (mul1) cb = 2;
+     TORCH_CHECK(L == 256 || cb == 2, "quantize_tiles length 160 requires the mul1 codebook");
+-    const auto launch = qt_launch(device, K, cb, L);
++    const auto launch = qt_launch(device, K, cb, L, half_bit);
+     const bool optimized = launch.optimized;
+     const auto kernel = launch.kernel;
+     const int num_threads = launch.num_threads;
+diff --git a/exl3_int8/exllamav3/exllamav3_ext/quant/quantize.cuh b/exl3_int8/exllamav3/exllamav3_ext/quant/quantize.cuh
+index f6eeb62..be3a715 100644
+--- a/exl3_int8/exllamav3/exllamav3_ext/quant/quantize.cuh
++++ b/exl3_int8/exllamav3/exllamav3_ext/quant/quantize.cuh
+@@ -5,7 +5,7 @@
+
+ int64_t exl3_mul1_multiplier();
+
+-std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L);
++std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L, bool half_bit = false);
+
+ // s0: INT8-exact codebook grid step (round 2 of the W8A8 prefill work). When
+ // > 0 the Viterbi search scores codebook values rounded to the int8 grid
+@@ -21,7 +21,7 @@ void quantize_tiles
+     int K,
+     bool mcg,
+     bool mul1,
+-    double s0
++    double s0, bool half_bit = false
+ );
+
+ void decode
+diff --git a/exl3_int8/exllamav3/exllamav3_ext/quant/quantize_tiles_kernel.cuh b/exl3_int8/exllamav3/exllamav3_ext/quant/quantize_tiles_kernel.cuh
+index 54ff090..392ac0c 100644
+--- a/exl3_int8/exllamav3/exllamav3_ext/quant/quantize_tiles_kernel.cuh
++++ b/exl3_int8/exllamav3/exllamav3_ext/quant/quantize_tiles_kernel.cuh
+@@ -53,7 +53,19 @@ __device__ __forceinline__ uint32_t qt_warp_min(uint32_t value)
+ #endif
+ }
+
+-template <int K, int cb, int L = 256>
++__device__ __forceinline__ half alternating_mul24_value(uint32_t product) {
++    const int sum = __dp4a(product, 0x01010101u, 0u);
++    return __float2half_rn(((sum - 509) >> 2) * (3548.0f / 131072.0f));
++}
++
++template <bool HalfBit>
++__device__ __forceinline__ half2 tile_mul1_values(uint32_t a, uint32_t b, float s0) {
++    if constexpr (HalfBit)
++        return __halves2half2(alternating_mul24_value(a), alternating_mul24_value(b));
++    return grid_round_3inst_2(decode_mul1_product_2(a, b), s0);
++}
++
++template <int K, int cb, int L = 256, bool HalfBit = false>
+ __global__ __launch_bounds__(qt_num_threads(K, QT_ARCH), qt_min_blocks(K, QT_ARCH))
+ void quantize_tiles_kernel
+ (
+@@ -70,8 +82,6 @@ void quantize_tiles_kernel
+
+     constexpr int NT = qt_num_threads(K, QT_ARCH);
+     constexpr int NW = NT / 32;
+-    constexpr int Kr = 16 - K;
+-    constexpr int max_q = 1 << K;
+     constexpr int edges = 65536 >> K;
+
+     const int tile_idx = blockIdx.x;
+@@ -111,10 +121,14 @@ void quantize_tiles_kernel
+         temp_costs = temp_costs_inc;
+         temp_costs_inc = t;
+
+-        for (int out_edge_idx = 2 * thread; out_edge_idx < edges; out_edge_idx += 2 * NT)
++        const int width = K + (HalfBit && (ri & 1));
++        const int next_width = K + (HalfBit && !(ri & 1));
++        const int Kr = 16 - next_width;
++        const int max_q = 1 << next_width;
++        for (int out_edge_idx = 2 * thread; out_edge_idx < (1 << Kr); out_edge_idx += 2 * NT)
+         {
+             const half2 w2 = __half2half2(sh_input_tile[ri]);
+-            int in_edge_idx = out_edge_idx >> K;
++            int in_edge_idx = out_edge_idx >> width;
+             uint32_t product0 = 0;
+             uint32_t product1 = 0;
+             half2 decoded2;
+@@ -128,7 +142,7 @@ void quantize_tiles_kernel
+             {
+                 product0 = out_edge_idx * EXL3_MUL1_MULT;
+                 product1 = product0 + EXL3_MUL1_MULT;
+-                decoded2 = grid_round_3inst_2(decode_mul1_product_2(product0, product1), s0);
++                decoded2 = tile_mul1_values<HalfBit>(product0, product1, s0);
+             }
+             else
+             {
+@@ -140,15 +154,15 @@ void quantize_tiles_kernel
+             int min_in_edge0 = in_edge_idx;
+             int min_in_edge1 = in_edge_idx;
+
+-            #pragma unroll
++            #pragma unroll 4
+             for (int k = 1; k < max_q; ++k)
+             {
+                 const int state0 = (k << Kr) | out_edge_idx;
+-                in_edge_idx = state0 >> K;
++                in_edge_idx = state0 >> width;
+                 if constexpr (cb == 1)
+                 {
+                     // MCG multiplication is linear modulo 2^32 across successive branch states.
+-                    constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
++                    const uint32_t product_step = 0xCBAC1FEDu << Kr;
+                     product0 += product_step;
+                     product1 += product_step;
+                     decoded2 = grid_round_3inst_2(decode_mcg_product_2(product0, product1), s0);
+@@ -156,10 +170,10 @@ void quantize_tiles_kernel
+                 else if constexpr (cb == 2)
+                 {
+                     // The mul1 multiplication is equally linear modulo 2^32.
+-                    constexpr uint32_t product_step = EXL3_MUL1_MULT << Kr;
++                    const uint32_t product_step = EXL3_MUL1_MULT << Kr;
+                     product0 += product_step;
+                     product1 += product_step;
+-                    decoded2 = grid_round_3inst_2(decode_mul1_product_2(product0, product1), s0);
++                    decoded2 = tile_mul1_values<HalfBit>(product0, product1, s0);
+                 }
+                 else
+                 {
+@@ -198,10 +212,14 @@ void quantize_tiles_kernel
+             temp_costs = temp_costs_inc;
+             temp_costs_inc = t;
+
+-            for (int out_edge_idx = 2 * thread; out_edge_idx < edges; out_edge_idx += 2 * NT)
++            const int width = K + (HalfBit && (ri & 1));
++            const int next_width = K + (HalfBit && !(ri & 1));
++            const int Kr = 16 - next_width;
++            const int max_q = 1 << next_width;
++            for (int out_edge_idx = 2 * thread; out_edge_idx < (1 << Kr); out_edge_idx += 2 * NT)
+             {
+                 const half2 w2 = __half2half2(sh_input_tile[ri]);
+-                int in_edge_idx = out_edge_idx >> K;
++                int in_edge_idx = out_edge_idx >> width;
+                 uint32_t product0 = 0;
+                 uint32_t product1 = 0;
+                 half2 decoded2;
+@@ -215,7 +233,7 @@ void quantize_tiles_kernel
+                 {
+                     product0 = out_edge_idx * EXL3_MUL1_MULT;
+                     product1 = product0 + EXL3_MUL1_MULT;
+-                    decoded2 = grid_round_3inst_2(decode_mul1_product_2(product0, product1), s0);
++                    decoded2 = tile_mul1_values<HalfBit>(product0, product1, s0);
+                 }
+                 else
+                 {
+@@ -226,15 +244,15 @@ void quantize_tiles_kernel
+                 int min_in_edge0 = in_edge_idx;
+                 int min_in_edge1 = in_edge_idx;
+
+-                #pragma unroll
++                #pragma unroll 4
+                 for (int k = 1; k < max_q; ++k)
+                 {
+                     const int state0 = (k << Kr) | out_edge_idx;
+-                    in_edge_idx = state0 >> K;
++                    in_edge_idx = state0 >> width;
+                     if constexpr (cb == 1)
+                     {
+                         // MCG multiplication is linear modulo 2^32 across successive branch states.
+-                        constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
++                        const uint32_t product_step = 0xCBAC1FEDu << Kr;
+                         product0 += product_step;
+                         product1 += product_step;
+                         decoded2 = grid_round_3inst_2(decode_mcg_product_2(product0, product1), s0);
+@@ -242,10 +260,10 @@ void quantize_tiles_kernel
+                     else if constexpr (cb == 2)
+                     {
+                         // The mul1 multiplication is equally linear modulo 2^32.
+-                        constexpr uint32_t product_step = EXL3_MUL1_MULT << Kr;
++                        const uint32_t product_step = EXL3_MUL1_MULT << Kr;
+                         product0 += product_step;
+                         product1 += product_step;
+-                        decoded2 = grid_round_3inst_2(decode_mul1_product_2(product0, product1), s0);
++                        decoded2 = tile_mul1_values<HalfBit>(product0, product1, s0);
+                     }
+                     else
+                     {
+@@ -315,12 +333,15 @@ void quantize_tiles_kernel
+             {
+                 const int ri = ring(i, roll);
+                 const int prev_edge = (int) temp_edges[edges * ri + edge];
+-                const int encoded = (prev_edge << K) | edge;
++                const int encoded = (prev_edge << (K + (HalfBit && (ri & 1)))) | edge;
+                 edge = prev_edge;
+                 if (write)
+                 {
+                     output_indices[ri] = (uint16_t) encoded;
+-                    output_tile[ri] = __half2float(grid_round_3inst(decode_3inst<cb>(encoded), s0));
++                    if constexpr (HalfBit)
++                        output_tile[ri] = ((int(__dp4a(uint32_t(encoded) * EXL3_MUL1_MULT, 0x01010101u, 0u)) - 509) >> 2) * (3548.0f / 131072.0f);
++                    else
++                        output_tile[ri] = __half2float(grid_round_3inst(decode_3inst<cb>(encoded), s0));
+                 }
+                 else if (ri == 0) break;
+             }
+diff --git a/exl3_int8/exllamav3/modules/attention_fn/dispatch.py b/exl3_int8/exllamav3/modules/attention_fn/dispatch.py
+index 77847d6..95ffc65 100644
+--- a/exl3_int8/exllamav3/modules/attention_fn/dispatch.py
++++ b/exl3_int8/exllamav3/modules/attention_fn/dispatch.py
+@@ -170,6 +170,8 @@ def attn_dispatch(
+     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
+     # and would accept them as cache-less)
+     candidates = _fns_qc if q_cache is not None else attn_fns
++    if q_cache is None and not args.has_kv_cache() and torch.version.cuda and torch.cuda.get_device_capability(q.device)[0] < 8:
++        candidates = [fn_torch_sdpa_fallback_nocache, *candidates]
+     hint_key = "fn_qc" if q_cache is not None else "fn"
+
+     # Round-2 cached path (CacheLayer_i8f8 + EXL3_ATTN_INT8FP8=1): prefill
+diff --git a/exl3_int8/exllamav3/modules/block_sparse_mlp.py b/exl3_int8/exllamav3/modules/block_sparse_mlp.py
+index c2793f8..a66fe74 100644
+--- a/exl3_int8/exllamav3/modules/block_sparse_mlp.py
++++ b/exl3_int8/exllamav3/modules/block_sparse_mlp.py
+@@ -496,7 +496,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+                 num_nonexl3_tensors += 1
+         if num_exl3_tensors and num_nonexl3_tensors:
+             print(f" !! Warning, partially quantized block-sparse MLP layer: {self.key}")
+-        self.is_quantized = (num_exl3_tensors > 0 and num_nonexl3_tensors == 0)
++        self.is_quantized = (num_exl3_tensors > 0 and num_nonexl3_tensors == 0 and
++                             all(len({l.inner.K for l in ls}) <= 1 for ls in (self.gates, self.ups, self.downs)))
+
+         # The quantized fast paths (mgemm/BC/fused kernels) don't yet support per-expert biases,
+         # activations other than silu/gelu (or gateless relu2), or trimmed (padded) down
+@@ -1484,7 +1485,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+             z = y
+
+         if self.routing_gate is not None:
++            counts = params.get("expert_heat_counts")
++            if counts is not None and params.get("activate_all_experts"):
++                probe = {k:v for k,v in params.items() if k not in ("capture", "activate_all_experts")}
++                selected, _ = self.routing_fn(bsz, self.routing_cfg, z, probe)
++                hits = torch.bincount(selected.reshape(-1), minlength=self.num_experts)
+             selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
++            if counts is not None:
++                if not params.get("activate_all_experts"):
++                    hits = torch.bincount(selected_experts.reshape(-1), minlength=self.num_experts)
++                names = tuple(l.key.rsplit(".", 1)[0] for l in self.downs)
++                if len(names) != hits.numel():
++                    raise ValueError("ルーティング頻度と expert 名の数が一致しません")
++                if names in counts:
++                    counts[names].add_(hits)
++                else:
++                    counts[names] = hits
+         elif bsz == 1:
+             # Stable broadcast targets rather than per-call allocations
+             if self.bcast_sel_bsz1 is None:
+diff --git a/exl3_int8/exllamav3/modules/linear.py b/exl3_int8/exllamav3/modules/linear.py
+index b2f956d..fae99b4 100644
+--- a/exl3_int8/exllamav3/modules/linear.py
++++ b/exl3_int8/exllamav3/modules/linear.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ from functools import cached_property
+ from typing_extensions import override
+ import torch
++import os
+ import numpy as np
+ from ..model.config import Config
+ from . import Module
+@@ -429,9 +430,11 @@ class Linear(Module):
+             bias,
+             self.out_dtype,
+             key = self.key,
+-            s0 = s0
++            s0 = s0,
++            rowblk_rates = opt(".rowblk_rates", "cpu", no_defer=True),
++            rowblk_word_offs = opt(".rowblk_word_offs", "cpu", no_defer=True)
+         )
+-        self.quant_type = "exl3"
++        self.quant_type = "exl3" if self.inner.bc is not None else "exl3_mixed"
+         return True
+
+
+@@ -519,7 +522,17 @@ class Linear(Module):
+         if swap_to_device is not None and override_swap_device is not None:
+             swap_to_device = override_swap_device
+
+-        orig_weight = self.inner.get_weight_tensor().float()
++        raw = self.inner.get_weight_tensor()
++        mapped_source = None
++        if quant_args.get("mapped_quant_work") and raw.device.type == "cpu" and raw.numel() > 5e8:
++            import tempfile
++            mapped_source = tempfile.TemporaryDirectory(dir=quant_args["mapped_quant_work"])
++            orig_weight = torch.from_file(os.path.join(mapped_source.name, "source"), shared=True,
++                                          size=raw.numel(), dtype=torch.float).view(raw.shape)
++            orig_weight.copy_(raw)
++        else:
++            orig_weight = raw.float()
++        del raw
+         orig_bias = self.inner.get_bias_tensor()
+         self.inner = None
+
+@@ -534,6 +547,10 @@ class Linear(Module):
+             save_reg = save_reg
+         )
+
++        if mapped_source:
++            del orig_weight
++            mapped_source.cleanup()
++
+         self.inner = LinearEXL3(
+             self.config,
+             self.in_features,
+@@ -549,6 +566,8 @@ class Linear(Module):
+             orig_bias,
+             self.out_dtype,
+             key = self.key,
++            rowblk_rates = out_tensors.get("rowblk_rates"),
++            rowblk_word_offs = out_tensors.get("rowblk_word_offs"),
+             s0 = out_tensors.get("s0")
+         )
+
+@@ -675,6 +694,8 @@ class Linear(Module):
+
+     def quant_format_id(self):
+         # alt_key is only used when loading unquantized model
++        if self.quant_type == "exl3_mixed":
++            return self.quant_type
+         if self.is_exl3_storage(self.key):
+             return "exl3"
+         else:
+@@ -892,6 +913,8 @@ def convert_exl3_group(
+             bias,
+             linear.out_dtype,
+             key = linear.key,
++            rowblk_rates = out_tensors.get("rowblk_rates"),
++            rowblk_word_offs = out_tensors.get("rowblk_word_offs"),
+             s0 = out_tensors.get("s0")
+         )
+         proxy_errs.append(proxy_err)
+diff --git a/exl3_int8/exllamav3/modules/quant/exl3.py b/exl3_int8/exllamav3/modules/quant/exl3.py
+index dcf57e4..152eb85 100644
+--- a/exl3_int8/exllamav3/modules/quant/exl3.py
++++ b/exl3_int8/exllamav3/modules/quant/exl3.py
+@@ -129,7 +129,8 @@ class LinearEXL3:
+         out_dtype: torch.dtype | None = None,
+         transformers_fix: bool = False,
+         key: str | None = None,
+-        s0: torch.Tensor | None = None
++        s0: torch.Tensor | None = None,
++        rowblk_rates=None, rowblk_word_offs=None
+     ):
+         assert scale is None, "scale is no longer used"
+         assert su is not None or suh is not None, "either su (packed) or suh (unpacked) is required"
+@@ -140,7 +141,20 @@ class LinearEXL3:
+         if suh is not None: assert suh.dtype == torch.half, "suh is wrong datatype"
+         if svh is not None: assert svh.dtype == torch.half, "svh is wrong datatype"
+         assert trellis.dtype == torch.int16, "trellis is wrong datatype"
+-        assert len(trellis.shape) == 3, "trellis must have dim = 3"
++        self.rowblk_rates = rowblk_rates
++        self.rowblk_word_offs = rowblk_word_offs
++        self.row_layout = None
++        if rowblk_rates is not None:
++            rates = rowblk_rates.tolist()
++            offsets = rowblk_word_offs.tolist()
++            if (trellis.ndim != 1 or len(rates) != out_features // 128 or
++                len(offsets) != len(rates) + 1 or offsets[0] != 0 or offsets[-1]*2 != trellis.numel() or
++                any(rate not in (2,4,5,6,7,8,9,10,12,14,16) or
++                    offsets[i+1]-offsets[i] != 2*in_features*rate for i,rate in enumerate(rates))):
++                raise ValueError(f"不正な行ブロック表: {key}")
++            self.row_layout = list(zip(rates, offsets))
++        elif trellis.ndim != 3 or rowblk_word_offs is not None:
++            raise ValueError(f"不正なトレリスの形状: {key}")
+
+         if bias is not None and bias.dtype == torch.float: bias = bias.to(torch.half)
+
+@@ -159,7 +173,10 @@ class LinearEXL3:
+         self.suh = suh if suh is not None else self.unpack_bf(su)
+         self.svh = svh if svh is not None else self.unpack_bf(sv)
+         self.trellis = trellis
+-        self.K = trellis.shape[-1] // 16
++        self.K, remainder = divmod(trellis.shape[-1], 16) if self.row_layout is None else (0, 0)
++        self.half_bit = remainder == 8
++        if remainder and (not self.half_bit or self.K not in (2, 3, 4) or mul1 is None):
++            raise ValueError(f"不正な交互幅のタイル: {key}")
+         self.in_features = in_features
+         self.out_features = out_features
+         self.bias = bias
+@@ -195,8 +212,9 @@ class LinearEXL3:
+         self.s0 = s0
+
+         self._fused_reconstruct = None
++        self._calibration_weight = None
+         self.bsz1_xh_args = (self.trellis.device, (1, self.in_features), self.out_dtype)
+-        self.bc = ext.BC_LinearEXL3(
++        self.bc = None if self.half_bit or self.row_layout else ext.BC_LinearEXL3(
+             self.trellis,
+             self.suh,
+             self.svh,
+@@ -209,6 +227,7 @@ class LinearEXL3:
+
+
+     def unload(self):
++        self._calibration_weight = None
+         # g_tensor_cache.drop(*self.bsz1_xh_args)
+         pass
+
+@@ -222,6 +241,8 @@ class LinearEXL3:
+                 ("suh", self.suh),
+                 ("svh", self.svh),
+                 ("trellis", self.trellis),
++                ("rowblk_rates", self.rowblk_rates),
++                ("rowblk_word_offs", self.rowblk_word_offs),
+                 ("bias", self.bias),
+                 ("mcg", self.mcg_tensor),
+                 ("mul1", self.mul1_tensor),
+@@ -242,6 +263,9 @@ class LinearEXL3:
+             if self.key in ovr and ovr[self.key].inner is not self:
+                 return ovr[self.key].forward(x, params, out_dtype)
+
++        if self.half_bit or self.row_layout:
++            return self.reconstruct_hgemm(x, out_dtype, params)
++
+         if EMU_W["on"] and self.mul1:
+             return self._emu_w(x, out_dtype)
+
+@@ -292,13 +316,25 @@ class LinearEXL3:
+
+         y_ = y.view(rows, self.out_features)
+
++        if ((self.half_bit or self.row_layout) and params is not None and "quant_preserve" in params
++                and ".experts." not in (self.key or "") and self.out_features <= MAX_RECONSTRUCT_SLICE_N):
++            if self._calibration_weight is None:
++                self._calibration_weight = self.get_inner_weight_tensor()
++            xh = torch.empty_like(x)
++            ext.had_r_128(x, xh, self.suh, None, 1.0)
++            ext.hgemm_recon(xh, self._calibration_weight, y_)
++            ext.had_r_128(y_, y_, None, self.svh, 1.0)
++            if self.bias is not None:
++                y += self.bias
++            return y
++
+         # INT8 W8A8 path: rotated basis with int8 inner weights and
+         # per-token int8 activations. Engaged at ALL row counts when the flag
+         # is on (the old rows<1024-only gate is removed); the fp16 fused
+         # original-basis path below stays the default when the flag is off.
+         # Returns None when the int8 route declines (ablation + sliced N),
+         # in which case execution falls through to the fp16 path.
+-        if (int8_prefill and self._int8_eligible()
++        if (not self.half_bit and not self.row_layout and int8_prefill and self._int8_eligible()
+                 and (params is None or "capture" not in params)):
+             r = self._reconstruct_hgemm_int8(x, y, y_, rows, out_dtype)
+             if r is not None:
+@@ -338,7 +374,7 @@ class LinearEXL3:
+         if self._fused_reconstruct is None:
+             self._fused_reconstruct = (
+                 self.in_features % 128 == 0 and self.out_features % 128 == 0
+-                and not no_fused_reconstruct
++                and not self.half_bit and not self.row_layout and not no_fused_reconstruct
+             )
+
+         # The fused kernel costs ~4x plain reconstruct (k*n-proportional) while the saved
+@@ -387,10 +423,38 @@ class LinearEXL3:
+
+
+     def _recon(self, w):
+-        ext.reconstruct(w, self.trellis, self.K, self.mcg, self.mul1)
++        if self.half_bit or self.row_layout:
++            self._recon_slice(w, 0)
++        else:
++            ext.reconstruct(w, self.trellis, self.K, self.mcg, self.mul1)
+
+     def _recon_slice(self, w, n_start):
+-        ext.reconstruct_slice(w, self.trellis, self.K, self.mcg, self.mul1, n_start)
++        if self.row_layout:
++            for col in range(0, w.shape[1], 128):
++                rate, offset = self.row_layout[(n_start + col) // 128]
++                size = self.in_features * 4 * rate
++                tiles = self.trellis.narrow(0, offset * 2, size).view(8, -1, 8 * rate).transpose(0, 1)
++                self._decode_tiles(tiles, w[:, col:col+128], rate)
++            return
++        if not self.half_bit:
++            ext.reconstruct_slice(w, self.trellis, self.K, self.mcg, self.mul1, n_start)
++            return
++        self._decode_tiles(self.trellis[:, n_start // 16:(n_start + w.shape[1]) // 16], w, 2*self.K+1)
++
++    @staticmethod
++    def _decode_tiles(trellis, w, rate):
++        t = torch.arange(256, device=w.device)
++        start = ((t + 1) * rate // 2 - 16) % (128 * rate)
++        for kt in range(0, trellis.shape[0], 8):
++            tiles = trellis[kt:kt + 8]
++            words = tiles.contiguous().view(torch.int32).long() & 0xffffffff
++            pair = (words[..., start // 32] << 32) | words[..., (start // 32 + 1) % (4 * rate)]
++            state = (pair >> (48 - start % 32)) & 0xffff
++            product = state * 0xdcd12d
++            total = sum((product >> shift) & 255 for shift in (0, 8, 16, 24))
++            value = ((total - 509) >> 2).float() * INT8_FIXED_S0
++            value = value.reshape(*tiles.shape[:2], 2, 16, 8).permute(0, 2, 4, 1, 3)
++            w[16 * kt:16 * (kt + tiles.shape[0])] = value.reshape(-1, w.shape[1])
+
+     def _emu_w(self, x, out_dtype):
+         shape = x.shape
+@@ -653,6 +717,7 @@ class LinearEXL3:
+
+     # Swap tensors to CPU (to free some space while quantizing)
+     def swap_cpu(self):
++        self._calibration_weight = None
+         if self.swap_device is not None:
+             return
+         self.swap_device = self.trellis.device
+diff --git a/exl3_int8/exllamav3/modules/quant/exl3_lib/quantize.py b/exl3_int8/exllamav3/modules/quant/exl3_lib/quantize.py
+index f60b005..247c6d3 100644
+--- a/exl3_int8/exllamav3/modules/quant/exl3_lib/quantize.py
++++ b/exl3_int8/exllamav3/modules/quant/exl3_lib/quantize.py
+@@ -2,6 +2,7 @@ import torch
+ import torch.nn.functional as F
+ import math
+ import os
++import tempfile
+ from ....ext import exllamav3_ext as ext
+ from ....util.progress import ProgressBar
+ from ....util.memory import free_mem, list_gpu_tensors
+@@ -64,14 +65,14 @@ def tensor_core_perm_i(device):
+
+
+ @lru_cache
+-def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0):
++def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0, half_bit: bool = False):
+     index = torch.device(device).index if not isinstance(device, int) else device
+     if index is None:
+         index = torch.cuda.current_device()
+     # The extension picks the kernel per architecture / K / codebook and reports the wave it can
+     # keep resident (blocks per SM x SMs); the dense specializations keep costs in shared memory
+     # and store one branch bit (K = 1) or byte (K >= 2) per state
+-    optimized, wave = ext.quantize_tiles_scratch(index, K, cb == 1, cb == 2, tile_len)
++    optimized, wave = ext.quantize_tiles_scratch(index, K, cb == 1, cb == 2, tile_len, half_bit)
+     if optimized:
+         history_cols = (65536 >> K) // (8 if K == 1 else 1)
+         temp_costs = torch.empty((1,), dtype = torch.half, device = device)
+@@ -110,7 +111,7 @@ def quantize_tiles(tiles, quant_args: dict):
+     cb = 2 if mul1 else 1 if mcg else 0
+     quantized_tiles = torch.zeros_like(tiles)
+     quantized_idx = torch.zeros_like(tiles, dtype = torch.short)
+-    temp_costs, temp_edges = get_temp_buffers(tiles.device, K, tiles.shape[1], cb)
++    temp_costs, temp_edges = get_temp_buffers(tiles.device, K, tiles.shape[1], cb, quant_args.get("half_bit", False))
+     ext.quantize_tiles(
+         tiles,
+         quantized_tiles,
+@@ -120,7 +121,7 @@ def quantize_tiles(tiles, quant_args: dict):
+         K,
+         mcg,
+         mul1,
+-        float(quant_args.get("int8_s0", 0.0)),
++        float(quant_args.get("int8_s0", 0.0)), quant_args.get("half_bit", False),
+     )
+     return quantized_tiles, quantized_idx
+
+@@ -295,7 +296,7 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
+                 K = quant_args["K"]
+                 mcg = "mcg" in quant_args
+                 mul1 = "mul1" in quant_args
+-                temp_costs, temp_edges = get_temp_buffers(device, K, 256, 2 if mul1 else 1 if mcg else 0)
++                temp_costs, temp_edges = get_temp_buffers(device, K, 256, 2 if mul1 else 1 if mcg else 0, quant_args.get("half_bit", False))
+
+                 ext.quantize_tiles(
+                     dev_tiles,
+@@ -306,7 +307,7 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
+                     K,
+                     mcg,
+                     mul1,
+-                    float(quant_args.get("int8_s0", 0.0))
++                    float(quant_args.get("int8_s0", 0.0)), quant_args.get("half_bit", False)
+                 )
+
+                 # Async copy back to pinned memory
+@@ -518,6 +519,13 @@ def block_ldl(H: torch.Tensor, b: int, quant_args: dict, verbose: bool, debug_in
+     return L, H  # , D.to(DL.device)
+
+
++def work_buffer(qa, name, shape, dtype, device):
++    if qa.get("mapped_buffers") and torch.device(device).type == "cpu":
++        path = os.path.join(qa["mapped_buffers"], name)
++        return torch.from_file(path, shared=True, size=math.prod(shape), dtype=dtype).view(shape)
++    return torch.zeros(shape, dtype=dtype, device=device)
++
++
+ def ldlq(
+     weight: torch.Tensor,
+     L: torch.Tensor,
+@@ -571,8 +579,8 @@ def ldlq(
+
+         # Work buffers
+         prod_cache = torch.zeros((size_k, size_n), dtype = torch.float, device = device)
+-        weight_q = torch.zeros((size_k, size_n), dtype = torch.float, device = buffer_device)
+-        encoded = torch.zeros((tiles_k, tiles_n, 256), dtype = torch.short, device = buffer_device)
++        weight_q = work_buffer(quant_args, "reconstruction", (size_k, size_n), torch.float, buffer_device)
++        encoded = work_buffer(quant_args, "indices", (tiles_k, tiles_n, 256), torch.short, buffer_device)
+
+         for j in range(size_k, 0, -buf_size_k):
+             i = j - buf_size_k
+@@ -962,15 +970,53 @@ def pack_trellis(encoded: torch.Tensor, quant_args: dict) -> torch.Tensor:
+     shape = encoded.shape
+     assert len(shape) == 3 and shape[2] == 256
+     assert encoded.dtype == torch.int16
+-    packed_shape = (shape[0], shape[1], 256 * K // 16)
++    half_bit = quant_args.get("half_bit", False)
++    packed_shape = (shape[0], shape[1], 16 * K + 8 * half_bit)
+     packed = torch.zeros(packed_shape, dtype = torch.int16, device = encoded.device)
+-    ext.pack_trellis(packed, encoded.contiguous(), K)
++    ext.pack_trellis(packed, encoded.contiguous(), K, half_bit)
+     # unpacked = torch.zeros_like(encoded)
+     # ext.unpack_trellis(unpacked, packed, K)
+     # assert torch.equal(unpacked, encoded)
+     return packed
+
+
++def quantize_row_blocks(weight, L, qa, device):
++    k, n = weight.shape
++    count = n // 128
++    target = 2 * qa["K"] + int(qa["half_bit"])
++    rates = torch.full((count,), target, dtype=torch.uint8)
++    sample = weight[::max(1, k // 16)][:16].to(device)
++    sample = sample.reshape(16, n // 16, 16).transpose(0, 1).reshape(-1, 256)
++    sample = sample[:, tensor_core_perm(device)]
++    errors = []
++    for rate in (target - 1, target + 1):
++        args = dict(qa, K=rate // 2, half_bit=bool(rate % 2))
++        values, _ = quantize_tiles(sample, args)
++        errors.append((values - sample).square().reshape(count, -1).mean(1))
++    priority = (errors[0] - errors[1]).argsort(stable=True).cpu()
++    pairs = count // 4
++    if pairs:
++        rates[priority[:pairs]] = target - 1
++        rates[priority[-pairs:]] = target + 1
++    output = torch.empty_like(weight)
++    packed = [None] * count
++    for rate in rates.unique().tolist():
++        blocks = torch.where(rates == rate)[0]
++        cols = (blocks[:, None] * 128 + torch.arange(128)).reshape(-1).to(weight.device)
++        w = weight.index_select(1, cols)
++        args = dict(qa, K=rate // 2, half_bit=bool(rate % 2))
++        if L is None:
++            q, states, _ = fallback_quant(w.to(device), device, args)
++        else:
++            q, states = ldlq(w, L, args)
++        output.index_copy_(1, cols, q.to(output.device))
++        tiles = pack_trellis(states.to(device), args).transpose(0, 1)
++        for index, block in enumerate(blocks.tolist()):
++            packed[block] = tiles[8*index:8*(index+1)].contiguous().view(-1)
++    offsets = torch.cat((torch.zeros(1, dtype=torch.int64), (rates.long() * (2*k)).cumsum(0)))
++    return output, torch.cat(packed), rates, offsets
++
++
+ def pack_signs(signs: torch.Tensor, quant_args: dict) -> torch.Tensor:
+     signs = signs.half().flatten().contiguous()
+     assert signs.shape[0] % 16 == 0
+@@ -1415,11 +1461,25 @@ def quantize_exl3(
+
+         # Select device for work buffers (CPU is slower for small tensors but saves a lot of VRAM on big ones)
+         # TODO: Use pynvml or mem_get_info to predict whether CPU buffer is needed
++        mapped = None
+         if weight_r.numel() > 5e8:
+-            weight_r = weight_r.cpu()
++            if quant_args.get("mapped_quant_work") and not q_fallback:
++                mapped = tempfile.TemporaryDirectory(dir=quant_args["mapped_quant_work"])
++                quant_args["mapped_buffers"] = mapped.name
++                staged = work_buffer(quant_args, "regularized", weight_r.shape, weight_r.dtype, "cpu")
++                staged.copy_(weight_r)
++                weight_r = staged
++            elif not q_fallback:
++                weight_r = weight_r.cpu()
+
+         # Quantize
+-        if not q_fallback:
++        row_meta = {}
++        if quant_args.get("rowblk_mixed") and n >= 512:
++            weight_q, trellis, rates, offsets = quantize_row_blocks(weight_r, L, quant_args, device)
++            row_meta = {"rowblk_rates": rates, "rowblk_word_offs": offsets}
++            if q_fallback:
++                mse_err = (weight_q - weight_r).square().mean().item()
++        elif not q_fallback:
+             weight_q, encoded_q = ldlq(weight_r, L, quant_args, pb)  #zxc
+             del L
+         else:
+@@ -1428,7 +1488,17 @@ def quantize_exl3(
+         pb.update(tiles_k)
+
+         # Metrics
+-        if not q_fallback:
++        if mapped is not None:
++            hd = H.to(device)
++            num = den = 0.0
++            for col in range(0, n, 1024):
++                original = weight_r[:, col:col+1024].to(device)
++                error = original - weight_q[:, col:col+1024].to(device)
++                num += block_trace(error, hd)
++                den += block_trace(original, hd)
++            proxy_err = num / max(den, 1e-8)
++            del original, error, hd
++        elif not q_fallback:
+             try:
+                 E = weight_r - weight_q  # may run on CPU
+                 W = weight_r
+@@ -1468,9 +1538,11 @@ def quantize_exl3(
+         # Compile packed tensor
+         suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
+         svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
+-        trellis = pack_trellis(encoded_q.to(device), quant_args)
++        if not row_meta:
++            trellis = pack_trellis(encoded_q.to(device), quant_args)
+
+         out_tensors = {
++            **row_meta,
+             # "scale": weight_scale.to(dtype = torch.float, copy = True),
+             # "su": pack_signs(su, quant_args),
+             "suh": suh,
+@@ -1505,6 +1577,10 @@ def quantize_exl3(
+             "q_fallback": q_fallback,
+         })
+
++    if mapped is not None:
++        quant_args.pop("mapped_buffers", None)
++        mapped.cleanup()
++
+     return weight_q, proxy_err, out_tensors
+
+
+diff --git a/exl3_int8/exllamav3/util/exl3_int8_ref.py b/exl3_int8/exllamav3/util/exl3_int8_ref.py
+index ca862ea..3589b27 100644
+--- a/exl3_int8/exllamav3/util/exl3_int8_ref.py
++++ b/exl3_int8/exllamav3/util/exl3_int8_ref.py
+@@ -38,14 +38,16 @@ def tile_positions(mult=MUL1):
+ def states(trellis: np.ndarray) -> np.ndarray:
+     """trellis uint16[Kt, Nt, 16*K] -> uint16 states [Kt, Nt, 256]"""
+     kt, nt, n16 = trellis.shape
+-    k = n16 // 16
+-    words = np.ascontiguousarray(trellis.astype(np.uint16)).view(np.uint32).reshape(kt, nt, 8 * k).astype(np.uint64)
+-    nbits = 256 * k
++    rate_x2, rem = divmod(n16, 8)
++    if rem or rate_x2 not in (2, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16):
++        raise ValueError(f"不正なタイル長: {n16}")
++    words = np.ascontiguousarray(trellis.astype(np.uint16)).view(np.uint32).reshape(kt, nt, 4 * rate_x2).astype(np.uint64)
++    nbits = 128 * rate_x2
+     t = np.arange(256)
+-    p0 = (t * k + k - 16 + nbits) % nbits
++    p0 = ((t + 1) * rate_x2 // 2 - 16 + nbits) % nbits
+     wi, off = p0 // 32, p0 % 32
+     hi = words[:, :, wi]
+-    lo = words[:, :, (wi + 1) % (8 * k)]
++    lo = words[:, :, (wi + 1) % (4 * rate_x2)]
+     merged = (hi << np.uint64(32)) | lo
+     shift = (64 - off - 16).astype(np.uint64)
+     return ((merged >> shift) & np.uint64(0xFFFF)).astype(np.uint32)
+diff --git a/exl3_int8/exllamav3/vendor/fla/utils.py b/exl3_int8/exllamav3/vendor/fla/utils.py
+index 1f45670..8f2eb52 100644
+--- a/exl3_int8/exllamav3/vendor/fla/utils.py
++++ b/exl3_int8/exllamav3/vendor/fla/utils.py
+@@ -127,6 +127,8 @@ def device_lacks_bf16_dot(device: torch.device) -> bool:
+     properties read is host-only (no launch, no sync, no CUDA-context work beyond lazy device
+     enumeration) and memoized per device index, so this costs a dict lookup per forward after
+     the first call"""
++    if torch.version.cuda and device.type == "cuda":
++        return torch.cuda.get_device_capability(device)[0] < 8
+     if not IS_AMD or device.type != "cuda":
+         return False
+     index = device.index
+diff --git a/quantize.py b/quantize.py
+index 40e0391..090b7e5 100644
+--- a/quantize.py
++++ b/quantize.py
+@@ -105,6 +105,14 @@ def convert(args):
+                           ('--checkpoint-dtype', args.checkpoint_dtype), ('--shard_size', args.shard_size)]:
+         if value is not None:
+             cmd.extend([option, value])
++    if args.rowblk_mixed:
++        cmd.append("--rowblk-mixed")
++    if args.heat_alloc:
++        cmd.append("--heat-alloc")
++    if args.projection_bpw:
++        cmd.extend(["--projection-bpw", json.dumps({name:float(value) for name,value in (rule.split("=",1) for rule in args.projection_bpw)})])
++    if args.expert_heat:
++        cmd.extend(["--expert-heat", args.expert_heat.read_text()])
+     if args.low_disk:
+         cmd.append('--low-disk')
+     if args.no_checkpoint:
+@@ -138,6 +146,10 @@ def main():
+     c.add_argument('--bpw', type=float, required=True)
+     c.add_argument('--threads', type=int, default=8)
+     c.add_argument('--seed', type=int, default=0)
++    c.add_argument('--rowblk-mixed', action='store_true')
++    c.add_argument('--heat-alloc', action='store_true')
++    c.add_argument('--expert-heat', type=Path)
++    c.add_argument('--projection-bpw', action='append', default=[])
+     c.add_argument('--calibration', type=Path)
+     c.add_argument('--cal-rows', type=int)
+     c.add_argument('--cal-cols', type=int)
+diff --git a/validate_exl3.py b/validate_exl3.py
+index 3d5be02..cc24b8f 100644
+--- a/validate_exl3.py
++++ b/validate_exl3.py
+@@ -3,6 +3,7 @@ import json
+ import math
+ from pathlib import Path
+ import struct
++import subprocess
+ import sys
+
+
+@@ -69,6 +70,24 @@ def shard_tensors(path):
+         return result
+
+
++def check_finite(name, spec):
++    import numpy as np
++    dtype, shape, path, pos = spec
++    masks = {'BF16': ('<u2', 0x7f80), 'F16': ('<u2', 0x7c00), 'F32': ('<u4', 0x7f800000)}
++    if dtype not in masks:
++        return
++    typ, mask = masks[dtype]
++    with path.open('rb') as f:
++        f.seek(pos)
++        remaining = math.prod(shape)
++        while remaining:
++            n = min(remaining, 1 << 20)
++            values = np.fromfile(f, dtype=typ, count=n)
++            if len(values) != n or ((values & mask) == mask).any():
++                raise ValueError(f'非有限値または短い tensor: {name}')
++            remaining -= n
++
++
+ def validate(root):
+     root = Path(root).resolve(strict=True)
+     config = read_json(safe_path(root, 'config.json'))
+@@ -92,8 +111,8 @@ def validate(root):
+         if not weight_map:
+             raise ValueError('tensor がありません')
+     for path in root.rglob('*.safetensors'):
+-        if any(name.endswith('.s0') for name in shard_tensors(safe_path(root, str(path.relative_to(root))))):
+-            raise ValueError(f'.s0 は使用できません: {path}')
++        if any(name.endswith(('.s0', '.mcg')) for name in shard_tensors(safe_path(root, str(path.relative_to(root))))):
++            raise ValueError(f'.s0 / .mcg は使用できません: {path}')
+     tensors = {}
+     for shard in set(weight_map.values()):
+         path = safe_path(root, shard)
+@@ -108,19 +127,46 @@ def validate(root):
+     if any(name.endswith('.s0') for name in tensors):
+         raise ValueError('.s0 は使用できません')
+     suffixes = ('.trellis', '.suh', '.svh', '.mul1')
+-    prefixes = {name[:-len(s)] for name in tensors for s in suffixes if name.endswith(s)}
++    tables = ('.rowblk_rates', '.rowblk_word_offs')
++    prefixes = {name[:-len(s)] for name in tensors for s in suffixes + tables if name.endswith(s)}
+     if not prefixes:
+         raise ValueError('EXL3 tensor がありません')
++    if config.get('model_type') == 'inkling2_loop':
++        for name, spec in tensors.items():
++            check_finite(name, spec)
+     for prefix in sorted(prefixes):
+         if any(prefix + s not in tensors for s in suffixes):
+             raise ValueError(f'EXL3 tensor が不足しています: {prefix}')
+         dtype, shape, _, _ = tensors[prefix + '.trellis']
+-        if dtype != 'I16' or len(shape) != 3:
+-            raise ValueError(f'trellis の dtype または shape が不正です: {prefix}')
+-        kt, nt, words = shape
+-        ka, rem = divmod(words, 16)
+-        if not kt or not nt or kt % 8 or nt % 8 or rem not in (0, 8) or not 1 <= ka <= 8 or (rem == 8 and ka > 3):
+-            raise ValueError(f'trellis のサイズまたは bit rate が不正です: {prefix}')
++        mixed = any(prefix + suffix in tensors for suffix in tables)
++        if mixed:
++            if dtype != 'I16' or len(shape) != 1 or any(prefix + suffix not in tensors for suffix in tables):
++                raise ValueError(f'行ブロックのトレリスまたはメタデータが不正です: {prefix}')
++            dims = [tensors[prefix + s][1] for s in ('.suh', '.svh')]
++            if any(len(d) != 1 or not d[0] or d[0] % 128 for d in dims):
++                raise ValueError(f'行ブロックの形状が不正です: {prefix}')
++            kt, nt = (d[0] // 16 for d in dims)
++            count = nt // 8
++            rates, offsets = (tensors[prefix + s] for s in tables)
++            if rates[:2] != ('U8', [count]) or offsets[:2] != ('I64', [count + 1]):
++                raise ValueError(f'行ブロック表の形状が不正です: {prefix}')
++            with rates[2].open('rb') as f, offsets[2].open('rb') as g:
++                f.seek(rates[3])
++                g.seek(offsets[3])
++                expected = 0
++                for rate in f.read(count):
++                    if rate not in (2, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16) or struct.unpack('<q', g.read(8))[0] != expected:
++                        raise ValueError(f'行ブロックのレートまたは位置が不正です: {prefix}')
++                    expected += kt * 32 * rate
++                if struct.unpack('<q', g.read(8))[0] != expected or shape != [2 * expected]:
++                    raise ValueError(f'行ブロック表とデータ長が一致しません: {prefix}')
++        else:
++            if dtype != 'I16' or len(shape) != 3:
++                raise ValueError(f'trellis の dtype または shape が不正です: {prefix}')
++            kt, nt, words = shape
++            ka, rem = divmod(words, 16)
++            if not kt or not nt or kt % 8 or nt % 8 or rem not in (0, 8) or not 1 <= ka <= 8 or (rem == 8 and ka not in (2, 3, 4)):
++                raise ValueError(f'trellis のサイズまたは bit rate が不正です: {prefix}')
+         for suffix, dim in (('.suh', kt * 16), ('.svh', nt * 16)):
+             if tensors[prefix + suffix][:2] != ('F16', [dim]):
+                 raise ValueError(f'{suffix} の dtype または shape が不正です: {prefix}')
+@@ -131,6 +177,8 @@ def validate(root):
+             f.seek(pos)
+             if struct.unpack('<I', f.read(4))[0] != MUL24:
+                 raise ValueError(f'mul1 multiplier が不正です: {prefix}')
++    if (root / 'ngram_manifest.json').exists():
++        subprocess.run([sys.executable, str(Path(__file__).with_name('ngram_quantize.py')), 'verify', str(root)], check=True)
+     return len(prefixes)
+
+
+@@ -140,7 +188,7 @@ def main():
+     args = parser.parse_args()
+     try:
+         count = validate(args.bundle)
+-    except (OSError, ValueError, TypeError, KeyError) as e:
++    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as e:
+         print(f'検証失敗: {e}', file=sys.stderr)
+         return 1
+     print(f'検証成功: {count} 個の EXL3 tensor')

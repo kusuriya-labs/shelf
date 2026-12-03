@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace shelf::quantization::exl3 {
@@ -14,6 +15,42 @@ constexpr float kExl3Int8GridStep = 4.0f * 887.0f / 131072.0f;
 constexpr uint32_t kExl3TileDim = 16;
 // The marker tensor of an EXL3 matrix holds the codebook multiplier, which names the format.
 constexpr uint32_t kExl3Mul24Multiplier = 0xDCD12Du;
+
+struct RateBlock {
+    uint64_t word_offset;
+    uint32_t rate_x2;
+    uint32_t reserved = 0;
+};
+
+constexpr bool exl3_valid_rate_x2(uint32_t rate_x2) {
+    return ((rate_x2 & 1u) == 0u && rate_x2 >= 2u && rate_x2 <= 16u) ||
+           rate_x2 == 5u || rate_x2 == 7u || rate_x2 == 9u;
+}
+
+inline bool exl3_valid_row_blocks(uint64_t k, uint64_t n, const RateBlock* blocks,
+                                   size_t count, uint64_t packed_words) {
+    if (!blocks || !k || !n || k > UINT32_MAX || n > UINT32_MAX || k % 128u || n % 128u ||
+        count != n / 128u + 1u || blocks[0].word_offset != 0 || packed_words > SIZE_MAX / 4u)
+        return false;
+    for (size_t b = 0; b + 1u < count; ++b) {
+        const uint64_t offset = blocks[b].word_offset;
+        const uint32_t rate = blocks[b].rate_x2;
+        if (!exl3_valid_rate_x2(rate) || offset > packed_words) return false;
+        const uint64_t words = 2u * k * rate;
+        if (words > packed_words - offset || blocks[b+1u].word_offset != offset + words) return false;
+    }
+    return blocks[count-1u].word_offset == packed_words;
+}
+
+bool exl3_decode_int8_row_blocks(const uint16_t* trellis, uint64_t k, uint64_t n,
+                                 const RateBlock* blocks, size_t count, uint64_t packed_words,
+                                 int8_t* out, unsigned threads);
+
+bool exl3_decode_int8_rate_x2(
+    const uint16_t* trellis, uint64_t kt, uint64_t nt, uint32_t rate_x2, int8_t* out, unsigned threads);
+
+bool exl3_tiles_to_nmajor_rate_x2(
+    const uint16_t* src, uint64_t kt, uint64_t nt, uint32_t rate_x2, uint16_t* dst, unsigned threads);
 
 // trellis: uint16[kt][nt][16 * bits], little endian, one 16x16 tile per [kt][nt].
 // out:     int8[nt * 16][kt * 16], row = output n, column = input k (K contiguous).

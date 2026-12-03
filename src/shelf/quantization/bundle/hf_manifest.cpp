@@ -496,54 +496,60 @@ Status synthesize_exl3_tensor(
     LoadedHfTensor trellis;
     Status st = load_hf_tensor(shards, trellis_name, trellis);
     if (!st.ok()) return st;
-    if (trellis.spec.dtype != shelf::io::SType::I16 || trellis.spec.shape.size() != 3) {
-        return Status::unsupported(
-            ("hf exl3 trellis must be a rank-3 I16 tensor: " + trellis_name).c_str(),
-            __FILE__, __LINE__);
-    }
-    const uint64_t kt = trellis.spec.shape[0];
-    const uint64_t nt = trellis.spec.shape[1];
-    const uint64_t words = trellis.spec.shape[2];
-    const uint64_t k = kt * 16u;
-    const uint64_t n = nt * 16u;
-    if (k == 0u || n == 0u || (k % 128u) != 0u || (n % 128u) != 0u) {
-        return Status::unsupported(
-            ("hf exl3 shape is not 128-aligned: " + canonical).c_str(), __FILE__, __LINE__);
-    }
-    uint32_t ka = 0;
-    bool half = false;
-    if ((words % 16u) == 0u) {
-        ka = static_cast<uint32_t>(words / 16u);
-    } else if ((words % 16u) == 8u) {
-        ka = static_cast<uint32_t>((words - 8u) / 16u);
-        half = true;
-    } else {
-        return Status::unsupported(
-            ("hf exl3 trellis word count is invalid: " + canonical).c_str(), __FILE__,
-            __LINE__);
-    }
-    if (ka < 1u || ka > 8u || (half && ka > 3u)) {
-        return Status::unsupported(
-            ("hf exl3 bit rate is invalid: " + canonical).c_str(), __FILE__, __LINE__);
-    }
-    uint64_t expected_trellis_bytes = kt * nt * words * 2u;
-    if (trellis.bytes != expected_trellis_bytes) {
-        return Status::invalid_argument(
-            ("hf exl3 trellis byte count mismatch: " + canonical).c_str(), __FILE__,
-            __LINE__);
-    }
-
-    LoadedHfTensor suh;
+    LoadedHfTensor suh, svh;
     st = load_hf_tensor(shards, suh_name, suh);
     if (!st.ok()) return st;
+    st = load_hf_tensor(shards, svh_name, svh);
+    if (!st.ok()) return st;
+    if (suh.spec.shape.size() != 1 || svh.spec.shape.size() != 1 ||
+        trellis.spec.dtype != shelf::io::SType::I16)
+        return Status::invalid_argument("invalid EXL3 tensor geometry", __FILE__, __LINE__);
+    const uint64_t k = suh.spec.shape[0], n = svh.spec.shape[0];
+    if (!k || !n || k > UINT32_MAX || n > UINT32_MAX || k % 128u || n % 128u)
+        return Status::invalid_argument("invalid EXL3 matrix dimensions", __FILE__, __LINE__);
+    const std::string rates_name = prefix + ".rowblk_rates";
+    const std::string offsets_name = prefix + ".rowblk_word_offs";
+    const bool mixed = shards.shard_for_tensor.count(rates_name);
+    if (mixed != bool(shards.shard_for_tensor.count(offsets_name)))
+        return Status::invalid_argument("incomplete EXL3 row block table", __FILE__, __LINE__);
+    uint32_t ka = 0;
+    bool half = false;
+    if (mixed) {
+        LoadedHfTensor rates, offsets;
+        st = load_hf_tensor(shards, rates_name, rates);
+        if (!st.ok()) return st;
+        st = load_hf_tensor(shards, offsets_name, offsets);
+        if (!st.ok()) return st;
+        const size_t count = n / 128u;
+        if (trellis.spec.shape.size() != 1 || rates.spec.dtype != shelf::io::SType::U8 ||
+            rates.spec.shape.size() != 1 || rates.spec.shape[0] != count ||
+            offsets.spec.dtype != shelf::io::SType::I64 || offsets.spec.shape.size() != 1 ||
+            offsets.spec.shape[0] != count + 1u)
+            return Status::invalid_argument("invalid EXL3 row block table shape", __FILE__, __LINE__);
+        for (size_t b = 0; b <= count; ++b) {
+            uint64_t offset;
+            std::memcpy(&offset, static_cast<const uint8_t*>(offsets.data) + b * 8u, 8u);
+            const uint32_t rate = b < count ? static_cast<const uint8_t*>(rates.data)[b] : 0u;
+            out.row_blocks.push_back({offset, rate});
+        }
+        if (trellis.bytes % 4u || !quantization::exl3::exl3_valid_row_blocks(
+                k, n, out.row_blocks.data(), out.row_blocks.size(), trellis.bytes / 4u))
+            return Status::invalid_argument("invalid EXL3 row block table", __FILE__, __LINE__);
+        source.manifest.payload_bytes += rates.bytes + offsets.bytes;
+    } else {
+        const auto& shape = trellis.spec.shape;
+        if (shape.size() != 3 || shape[0] != k / 16u || shape[1] != n / 16u ||
+            shape[2] > 128u || shape[2] % 8u ||
+            !quantization::exl3::exl3_valid_rate_x2(shape[2] / 8u))
+            return Status::invalid_argument("invalid EXL3 tile shape or rate", __FILE__, __LINE__);
+        ka = shape[2] / 16u;
+        half = (shape[2] % 16u) != 0;
+    }
     if (suh.spec.dtype != shelf::io::SType::F16 || suh.spec.shape.size() != 1 ||
         suh.spec.shape[0] != k || suh.bytes != k * 2u) {
         return Status::unsupported(
             ("hf exl3 suh shape or dtype mismatch: " + suh_name).c_str(), __FILE__, __LINE__);
     }
-    LoadedHfTensor svh;
-    st = load_hf_tensor(shards, svh_name, svh);
-    if (!st.ok()) return st;
     if (svh.spec.dtype != shelf::io::SType::F16 || svh.spec.shape.size() != 1 ||
         svh.spec.shape[0] != n || svh.bytes != n * 2u) {
         return Status::unsupported(

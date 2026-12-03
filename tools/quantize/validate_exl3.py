@@ -127,7 +127,8 @@ def validate(root):
     if any(name.endswith('.s0') for name in tensors):
         raise ValueError('.s0 は使用できません')
     suffixes = ('.trellis', '.suh', '.svh', '.mul1')
-    prefixes = {name[:-len(s)] for name in tensors for s in suffixes if name.endswith(s)}
+    tables = ('.rowblk_rates', '.rowblk_word_offs')
+    prefixes = {name[:-len(s)] for name in tensors for s in suffixes + tables if name.endswith(s)}
     if not prefixes:
         raise ValueError('EXL3 tensor がありません')
     if config.get('model_type') == 'inkling2_loop':
@@ -137,12 +138,35 @@ def validate(root):
         if any(prefix + s not in tensors for s in suffixes):
             raise ValueError(f'EXL3 tensor が不足しています: {prefix}')
         dtype, shape, _, _ = tensors[prefix + '.trellis']
-        if dtype != 'I16' or len(shape) != 3:
-            raise ValueError(f'trellis の dtype または shape が不正です: {prefix}')
-        kt, nt, words = shape
-        ka, rem = divmod(words, 16)
-        if not kt or not nt or kt % 8 or nt % 8 or rem not in (0, 8) or not 1 <= ka <= 8 or (rem == 8 and ka > 3):
-            raise ValueError(f'trellis のサイズまたは bit rate が不正です: {prefix}')
+        mixed = any(prefix + suffix in tensors for suffix in tables)
+        if mixed:
+            if dtype != 'I16' or len(shape) != 1 or any(prefix + suffix not in tensors for suffix in tables):
+                raise ValueError(f'行ブロックのトレリスまたはメタデータが不正です: {prefix}')
+            dims = [tensors[prefix + s][1] for s in ('.suh', '.svh')]
+            if any(len(d) != 1 or not d[0] or d[0] % 128 for d in dims):
+                raise ValueError(f'行ブロックの形状が不正です: {prefix}')
+            kt, nt = (d[0] // 16 for d in dims)
+            count = nt // 8
+            rates, offsets = (tensors[prefix + s] for s in tables)
+            if rates[:2] != ('U8', [count]) or offsets[:2] != ('I64', [count + 1]):
+                raise ValueError(f'行ブロック表の形状が不正です: {prefix}')
+            with rates[2].open('rb') as f, offsets[2].open('rb') as g:
+                f.seek(rates[3])
+                g.seek(offsets[3])
+                expected = 0
+                for rate in f.read(count):
+                    if rate not in (2, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16) or struct.unpack('<q', g.read(8))[0] != expected:
+                        raise ValueError(f'行ブロックのレートまたは位置が不正です: {prefix}')
+                    expected += kt * 32 * rate
+                if struct.unpack('<q', g.read(8))[0] != expected or shape != [2 * expected]:
+                    raise ValueError(f'行ブロック表とデータ長が一致しません: {prefix}')
+        else:
+            if dtype != 'I16' or len(shape) != 3:
+                raise ValueError(f'trellis の dtype または shape が不正です: {prefix}')
+            kt, nt, words = shape
+            ka, rem = divmod(words, 16)
+            if not kt or not nt or kt % 8 or nt % 8 or rem not in (0, 8) or not 1 <= ka <= 8 or (rem == 8 and ka not in (2, 3, 4)):
+                raise ValueError(f'trellis のサイズまたは bit rate が不正です: {prefix}')
         for suffix, dim in (('.suh', kt * 16), ('.svh', nt * 16)):
             if tensors[prefix + suffix][:2] != ('F16', [dim]):
                 raise ValueError(f'{suffix} の dtype または shape が不正です: {prefix}')

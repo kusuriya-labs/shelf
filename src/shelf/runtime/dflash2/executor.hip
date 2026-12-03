@@ -1153,8 +1153,8 @@ Status lm_head_validate(
         if (weight.preshuffled || weight.codes.ndim() == 0 ||
             weight.exl3_suh.ndim() == 0 || weight.exl3_svh.ndim() == 0 ||
             (weight.k_padded % 128u) != 0u || (weight.rows % 128u) != 0u ||
-            weight.exl3_ka < 1u || weight.exl3_ka > 8u ||
-            (weight.exl3_half && weight.exl3_ka > 3u)) {
+            (!weight.exl3_rate_blocks.ndim() && weight.exl3_ka < 1u) || weight.exl3_ka > 8u ||
+            (weight.exl3_half && (weight.exl3_ka < 2u || weight.exl3_ka > 4u))) {
             return Status::invalid_argument("dflash2 target lm_head exl3 layout invalid",
                                             __FILE__, __LINE__);
         }
@@ -1163,7 +1163,7 @@ Status lm_head_validate(
                                        __FILE__, __LINE__);
         }
         if (weight.quant_spec == quantization::QuantSpecId::EXL3_MUL24_INT8_V1 &&
-            (weight.exl3_half || weight.k_padded != weight.cols ||
+            (weight.k_padded != weight.cols ||
              executor.exl3_lm_head_accum.ndim() == 0)) {
             return Status::invalid_argument("dflash2 target lm_head exl3 int8 layout invalid",
                                             __FILE__, __LINE__);
@@ -1258,7 +1258,8 @@ Status lm_head_gemm(
                 err = shelf::kernel::launch_exl3_mul24_gemm(
                     codes, scales, layout.code_row_stride_bytes, layout.scale_row_stride_bytes,
                     weight.codes.data<uint16_t>(), weight.exl3_ka, accum, rows, weight.rows,
-                    weight.cols, 1u, stream);
+                    weight.cols, 1u, stream, nullptr, weight.exl3_half,
+                weight.exl3_rate_blocks.ndim() ? weight.exl3_rate_blocks.data<::shelf::quantization::exl3::RateBlock>() : nullptr);
             }
             if (err == hipSuccess) {
                 err = shelf::kernel::launch_exl3_mul24_rotate_out(

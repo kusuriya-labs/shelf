@@ -2,6 +2,7 @@
 
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/projection.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_half.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <algorithm>
@@ -10,24 +11,20 @@
 namespace shelf::kernel::exl3_detail::mul24 {
 
 template <int BITS, int MT, bool PIPE = true, int WAVES = 4, bool FUSED = false, bool K_MAJOR = false,
-          bool SHUFFLE_PREVIOUS = false>
+          bool SHUFFLE_PREVIOUS = false, bool Half = false>
 __device__ __forceinline__ void
 group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
            const uint32_t code_row_stride, const uint32_t scale_row_stride_floats,
            const uint32_t *__restrict__ trellis, float *__restrict__ yprime, const uint32_t rows_cap,
            const uint32_t *__restrict__ active_rows, const uint32_t n, const uint32_t k,
            const uint32_t groups_per_split, const uint32_t row_blocks, uint32_t tile_x, uint32_t tile_z,
-           const PlamoExl3Projection *ep = nullptr) {
+           const PlamoExl3Projection *ep = nullptr, uint32_t dynamic_rate_x2 = 0u,
+           const ::shelf::quantization::exl3::RateBlock *rate_blocks = nullptr) {
     const uint32_t rb = tile_x % row_blocks;
     const uint32_t nb = tile_x / row_blocks;
     const uint32_t rows = active_rows != nullptr ? min(rows_cap, *active_rows) : rows_cap;
     if (rb * (16u * MT) >= rows)
         return;
-    constexpr uint32_t kWords = 8u * BITS;
-    constexpr uint32_t kBits = 256u * BITS;
-    constexpr bool kPreloadActivations = !K_MAJOR || MT <= 3;
-    constexpr bool kAlignedWindows = (BITS % 4) == 0;
-    constexpr bool kNeedW2 = kAlignedWindows ? ((((BITS + 16u) % 32u) + 7u * BITS + 16u) > 64u) : true;
 
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5u;
@@ -37,7 +34,18 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
     const uint32_t col = lane & 15u;
     const uint32_t half = lane >> 4u;
 
-    const uint32_t base_bit = (lane * 8u * BITS + BITS + kBits - 16u) % kBits;
+    const ::shelf::quantization::exl3::RateBlock *rblock =
+        (BITS == 0 && rate_blocks != nullptr) ? &rate_blocks[nt >> 3u] : nullptr;
+    const uint32_t rate_x2 = BITS ? (2u * BITS + (Half ? 1u : 0u))
+                                  : (rblock != nullptr ? rblock->rate_x2 : dynamic_rate_x2);
+    const uint32_t kWords = 4u * rate_x2;
+    const uint32_t kBits = 128u * rate_x2;
+    constexpr bool kPreloadActivations = !K_MAJOR || MT <= 3;
+    constexpr bool kAlignedWindows = BITS && !Half && (BITS % 4) == 0;
+    constexpr bool kNeedW2 = kAlignedWindows ? ((((BITS + 16u) % 32u) + 7u * BITS + 16u) > 64u)
+                                             : (Half ? (BITS >= 4) : true);
+
+    const uint32_t base_bit = (lane * 4u * rate_x2 + rate_x2 / 2u + kBits - 16u) % kBits;
     const uint32_t off = base_bit & 31u;
     const uint32_t i0 = base_bit >> 5u;
     const uint32_t i1 = (i0 + 1u) % kWords;
@@ -63,7 +71,12 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
     const uint32_t g1 = min(k >> 7u, g0 + groups_per_split);
     if constexpr (!FUSED)
         yprime += static_cast<size_t>(tile_z) * rows * n;
-    const uint32_t *tile_base = trellis + static_cast<size_t>(nt) * (K_MAJOR ? 1u : (k >> 4u)) * kWords;
+    if constexpr (BITS == 0) {
+        if (rblock != nullptr)
+            trellis += rblock->word_offset;
+    }
+    const uint32_t local_nt = (BITS == 0 && rblock != nullptr) ? (nt & 7u) : nt;
+    const uint32_t *tile_base = trellis + static_cast<size_t>(local_nt) * (K_MAJOR ? 1u : (k >> 4u)) * kWords;
     const size_t kt_stride = K_MAJOR ? static_cast<size_t>(n >> 4u) * kWords : kWords;
     const uint32_t *wp0 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i0;
     const uint32_t *wp1 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i1;
@@ -75,7 +88,7 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
         for (uint32_t s = 0u; s < 8u; ++s) {
             cur[s][0] = wp0[s * kt_stride];
             cur[s][1] = wp1[s * kt_stride];
-            cur[s][2] = kNeedW2 ? wp2[s * kt_stride] : 0u;
+            cur[s][2] = kNeedW2 ? (BITS == 0 ? load_w2_dynamic(wp2, s * kt_stride, off, rate_x2) : wp2[s * kt_stride]) : 0u;
         }
     }
     for (uint32_t g = g0; g < g1; ++g) {
@@ -85,7 +98,7 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
                 for (uint32_t s = 0u; s < 8u; ++s) {
                     nxt[s][0] = wp0[(8u + s) * kt_stride];
                     nxt[s][1] = wp1[(8u + s) * kt_stride];
-                    nxt[s][2] = kNeedW2 ? wp2[(8u + s) * kt_stride] : 0u;
+                    nxt[s][2] = kNeedW2 ? (BITS == 0 ? load_w2_dynamic(wp2, (8u + s) * kt_stride, off, rate_x2) : wp2[(8u + s) * kt_stride]) : 0u;
                 }
             }
         int32x2_t afrag[kPreloadActivations ? MT : 1][kPreloadActivations ? 8 : 1];
@@ -129,7 +142,7 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
             } else {
                 w1 = wp1[s * kt_stride];
                 if constexpr (SHUFFLE_PREVIOUS) {
-                    static_assert(BITS == 4 && !PIPE);
+                    static_assert(BITS == 4 && !Half && !PIPE);
                     w0 = __shfl(w1, (lane + 31u) % 32u, 32);
                 } else {
                     w0 = wp0[s * kt_stride];
@@ -137,32 +150,57 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
                 w2 = kNeedW2 ? wp2[s * kt_stride] : 0u;
             }
             uint32_t packed[2] = {0u, 0u};
+            if constexpr (Half && (BITS == 2 || BITS == 3 || BITS == 4)) {
+                uint32_t half_ua = 0u;
+                uint32_t half_ub = 0u;
+                prepare_half_windows<static_cast<uint32_t>(2 * BITS + 1)>(w0, w1, w2, off, lane, half_ua, half_ub);
 #pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                uint32_t state;
-                if constexpr (BITS == 3 && MT == 1) {
-                    state = trellis_state_3bit(w0, w1, off, i);
-                } else if constexpr (kAlignedWindows) {
-                    constexpr uint32_t off_c = (BITS + 32u - 16u) % 32u;
-                    const uint32_t pos = off_c + i * BITS;
-                    const uint32_t e = pos + 16u;
-                    const uint32_t wl = (e - 1u) >> 5u;
-                    const uint32_t r = 32u - (e - 32u * wl);
-                    const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
-                    const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
-                    state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
-                } else {
-                    const uint32_t pos = off + i * BITS;
-                    const uint32_t e = pos + 16u;
-                    const uint32_t wl = (e - 1u) >> 5u;
-                    const uint32_t r = 32u - (e - 32u * wl);
-                    const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
-                    const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
-                    state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    uint32_t state;
+                    if constexpr (BITS == 2) state = trellis_state_half5(half_ua, half_ub, i);
+                    else if constexpr (BITS == 3) state = trellis_state_half7(half_ua, half_ub, i);
+                    else state = trellis_state_half9(half_ua, half_ub, i);
+                    const uint32_t b3 =
+                        __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
+                    packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
                 }
-                const uint32_t b3 =
-                    __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
-                packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
+            } else if constexpr (BITS == 0) {
+                const uint64_t dyn_u01 = prepare_dynamic_u01(w0, w1, w2, off);
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    const uint32_t state = trellis_state_dynamic64(dyn_u01, w2, off, rate_x2, i);
+                    const uint32_t b3 =
+                        __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
+                    packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
+                }
+            } else {
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    uint32_t state;
+                    if constexpr (!Half && BITS == 3 && MT == 1) {
+                        state = trellis_state_3bit(w0, w1, off, i);
+                    } else if constexpr (kAlignedWindows) {
+                        constexpr uint32_t off_c = (BITS + 32u - 16u) % 32u;
+                        const uint32_t pos = off_c + i * BITS;
+                        const uint32_t e = pos + 16u;
+                        const uint32_t wl = (e - 1u) >> 5u;
+                        const uint32_t r = 32u - (e - 32u * wl);
+                        const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
+                        const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
+                        state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
+                    } else {
+                        const uint32_t pos = off + i * BITS;
+                        const uint32_t e = pos + 16u;
+                        const uint32_t wl = (e - 1u) >> 5u;
+                        const uint32_t r = 32u - (e - 32u * wl);
+                        const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
+                        const uint32_t hi = wl == 0u ? 0u : (wl == 1u ? w0 : w1);
+                        state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
+                    }
+                    const uint32_t b3 =
+                        __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false);
+                    packed[i >> 2u] |= (b3 >> 2u) << ((i & 3u) * 8u);
+                }
             }
             b[0] = static_cast<int32_t>(packed[0] ^ 0x80808080u);
             b[1] = static_cast<int32_t>(packed[1] ^ 0x80808080u);

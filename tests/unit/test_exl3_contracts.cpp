@@ -66,7 +66,8 @@ int main() {
         expect("grouped cap 0", launch_gemm_exl3_int8_grouped(a, nullptr), hipErrorInvalidValue);
         a = grouped_args();
         a.half = 1u;
-        expect("grouped mul24 half", launch_gemm_exl3_int8_grouped(a, nullptr), hipErrorInvalidValue);
+        a.ka = 5u;
+        expect("grouped mul24 invalid 5.5 bpw", launch_gemm_exl3_int8_grouped(a, nullptr), hipErrorInvalidValue);
     }
 
     // mul24 gemm: split range, n/k alignment, scale stride.

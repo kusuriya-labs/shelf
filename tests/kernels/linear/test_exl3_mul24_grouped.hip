@@ -76,6 +76,8 @@ struct Case {
     bool fuse;                  // pass expert_group_begin (fused groups of one expert)
     bool token_rows;            // gather the input through row_token
     bool bf16_out;  // n >= 1024 and n % 256 == 0 selects the 2-tile kernel
+    bool half = false;
+    bool heat_alloc = false;
 };
 
 bool run_case(const Case& c, uint32_t seed) {
@@ -83,10 +85,15 @@ bool run_case(const Case& c, uint32_t seed) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     const uint32_t k = c.k, n = c.n, bits = c.bits;
     const uint64_t kt = k / 16u, nt = n / 16u;
-    const uint64_t trellis_words = kt * nt * 16u * bits;  // uint16 per expert
+    const uint64_t trellis_words = kt * nt * 8u * (2u * bits + c.half);  // uint16 per expert
     const uint32_t group_count = static_cast<uint32_t>(c.groups.size());
 
-    std::vector<uint16_t> trellis(trellis_words * c.experts), suh(static_cast<size_t>(c.experts) * k),
+    std::vector<exl3::RateBlock> table(c.experts + 1);
+    for (uint32_t e = 0; e < c.experts; ++e) {
+        table[e].rate_x2 = c.heat_alloc ? (e % 2u ? 8u : 6u) : 2u * bits + c.half;
+        table[e+1].word_offset = table[e].word_offset + kt * nt * 4u * table[e].rate_x2;
+    }
+    std::vector<uint16_t> trellis(2u * table.back().word_offset), suh(static_cast<size_t>(c.experts) * k),
         svh(static_cast<size_t>(c.experts) * n);
     for (auto& w : trellis) w = static_cast<uint16_t>(rng());
     for (auto& s : suh) s = f16_bits((rng() & 1u) ? 1.0f : -1.0f);
@@ -136,9 +143,14 @@ bool run_case(const Case& c, uint32_t seed) {
     args.output_dtype = c.bf16_out ? 0u : 1u;
     args.out_features = n;
     args.k = k;
-    args.ka = bits;
-    args.half = 0;
-    args.trellis_batch_stride = trellis_words * 2u;
+    Dev<exl3::RateBlock> d_table(table.size());
+    if (c.heat_alloc) {
+        HIP_OK(hipMemcpy(d_table.p, table.data(), table.size() * sizeof(table[0]), hipMemcpyHostToDevice));
+        args.expert_rates = d_table.p;
+    }
+    args.ka = c.heat_alloc ? 0u : bits;
+    args.half = c.half;
+    args.trellis_batch_stride = c.heat_alloc ? 0u : trellis_words * 2u;
     args.suh_batch_stride = static_cast<uint64_t>(k) * 2u;
     args.svh_batch_stride = static_cast<uint64_t>(n) * 2u;
     args.group_expert = d_ge.p;
@@ -156,7 +168,7 @@ bool run_case(const Case& c, uint32_t seed) {
     HIP_OK(hipDeviceSynchronize());
     HIP_OK(hipMemcpy(raw.data(), d_out.p, out_bytes, hipMemcpyDeviceToHost));
 
-    if (bits == 3 || bits == 4) {
+    if ((bits == 3 || bits == 4) && !c.half) {
         std::vector<uint16_t> packed(trellis.size());
         for (unsigned expert = 0; expert < c.experts; ++expert) {
             const auto offset = expert * trellis_words;
@@ -178,7 +190,7 @@ bool run_case(const Case& c, uint32_t seed) {
     std::vector<std::vector<int8_t>> q(c.experts);
     for (uint32_t e = 0; e < c.experts; ++e) {
         q[e].assign(static_cast<size_t>(n) * k, 0);
-        if (!exl3::exl3_decode_int8(trellis.data() + e * trellis_words, kt, nt, bits, q[e].data(), 2)) return false;
+        if (!exl3::exl3_decode_int8_rate_x2(trellis.data() + 2u * table[e].word_offset, kt, nt, table[e].rate_x2, q[e].data(), 2)) return false;
     }
     std::vector<float> refs(out_elems, 0.0f);
     std::vector<uint8_t> row_written(plane_rows, 0);
@@ -519,6 +531,10 @@ int main() {
     };
     // Experts: 0 has a full group, 1 has no token, 2 has 3 rows, 3 has three groups (16 / 16 / 5 rows, fused on request).
     const std::vector<Group> mixed = {{0, 16}, {2, 3}, {3, 16}, {3, 16}, {3, 5}};
+    run({"heat-alloc", 4, 256, 512, 0, mixed, true, true, false, false, true});
+    for (uint32_t rate : {5u, 7u, 9u}) {
+        run({"half", 4, 256, 512, rate / 2u, mixed, true, false, false, true});
+    }
     for (uint32_t bits : {1u, 2u, 3u, 4u, 5u, 6u, 8u}) {
         run({"nt1", 4, 256, 512, bits, mixed, false, false, false});
         run({"nt1-fuse", 4, 256, 512, bits, mixed, true, false, false});

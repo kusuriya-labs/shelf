@@ -496,7 +496,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 num_nonexl3_tensors += 1
         if num_exl3_tensors and num_nonexl3_tensors:
             print(f" !! Warning, partially quantized block-sparse MLP layer: {self.key}")
-        self.is_quantized = (num_exl3_tensors > 0 and num_nonexl3_tensors == 0)
+        self.is_quantized = (num_exl3_tensors > 0 and num_nonexl3_tensors == 0 and
+                             all(len({l.inner.K for l in ls}) <= 1 for ls in (self.gates, self.ups, self.downs)))
 
         # The quantized fast paths (mgemm/BC/fused kernels) don't yet support per-expert biases,
         # activations other than silu/gelu (or gateless relu2), or trimmed (padded) down
@@ -1484,7 +1485,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             z = y
 
         if self.routing_gate is not None:
+            counts = params.get("expert_heat_counts")
+            if counts is not None and params.get("activate_all_experts"):
+                probe = {k:v for k,v in params.items() if k not in ("capture", "activate_all_experts")}
+                selected, _ = self.routing_fn(bsz, self.routing_cfg, z, probe)
+                hits = torch.bincount(selected.reshape(-1), minlength=self.num_experts)
             selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
+            if counts is not None:
+                if not params.get("activate_all_experts"):
+                    hits = torch.bincount(selected_experts.reshape(-1), minlength=self.num_experts)
+                names = tuple(l.key.rsplit(".", 1)[0] for l in self.downs)
+                if len(names) != hits.numel():
+                    raise ValueError("ルーティング頻度と expert 名の数が一致しません")
+                if names in counts:
+                    counts[names].add_(hits)
+                else:
+                    counts[names] = hits
         elif bsz == 1:
             # Stable broadcast targets rather than per-call allocations
             if self.bcast_sel_bsz1 is None:

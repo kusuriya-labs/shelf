@@ -95,6 +95,10 @@ Result<MatrixWeight> load_bf16_matrix(
     hipStream_t stream,
     const WeightLoadOptions& options);
 
+Result<MatrixWeight> load_exl3_expert_plane(
+    const quantization::bundle::QuantizedModelReader& reader, const std::vector<std::string>& names,
+    uint32_t rows, uint32_t cols, gpu::GpuArena& arena, hipStream_t stream);
+
 Result<MatrixWeight> load_quantized_matrix(
     const quantization::bundle::QuantizedModelReader& reader,
     const std::string& name,

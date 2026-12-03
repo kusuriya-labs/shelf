@@ -9,10 +9,10 @@
 Shelf の EXL3-INT8 ランタイムおよび `tools/quantize/validate_exl3.py` が受理する形式は次のとおりである。
 
 - **`config.json`**: `quantization_config.quant_method == "exl3"`（または `text_config.quantization_config`）。
-- **線形層 tensor**: 各 `<prefix>` に `.trellis`（`I16 [k/16, n/16, 16*bits]`、K と N は 128 の倍数）、`.suh`（`F16 [k]`）、`.svh`（`F16 [n]`）、`.mul1`（`I32` scalar、値は **`0x00DCD12D`**）の 4 つを持つ。
+- **線形層 tensor**: 各 `<prefix>` に `.trellis`（`I16 [k/16, n/16, 8*rate_x2]`、K と N は 128 の倍数）、`.suh`（`F16 [k]`）、`.svh`（`F16 [n]`）、`.mul1`（`I32` scalar、値は **`0x00DCD12D`**）の 4 つを持つ。
 - **非対応・拒否される形式**:
   - `.s0` tensor を含む checkpoint は使用できない（検証・ロードとも拒否）。
-  - 旧 int8grid 形式、`.mcg` codebook、`0x00DCD12D`（mul24）以外の multiplier、および half bit rate（1.5 / 2.5 / 3.5 bpw）は拒否される。
+  - 旧 int8grid 形式、`.mcg` codebook、`0x00DCD12D`（mul24）以外の multiplierは拒否される。
 - **N-gram table（`Ngram4` / `Ngram5`）**: PLE / N-gram 埋め込みテーブルを持つ対応モデル（Qwen3.8-Flash-Next 等）では、bundle root に `ngram_manifest.json`（`format: "ngram-q"`, `profile: "ngram4" | "ngram5" | "mixed"`）と対応 safetensors shard を同梱できる。仕様の正本は [../developer/ngram_quantization.md](../developer/ngram_quantization.md)。
 
 ## 準備
@@ -44,7 +44,27 @@ python tools/quantize/shelf_quantize.py convert \
 python tools/quantize/shelf_quantize.py validate /path/to/output
 ```
 
+主な線形層を交互幅で量子化するには `--bpw 2.5`、`--bpw 3.5`、`--bpw 4.5` のいずれかを指定する。例えば 3.5 bpw のタイルには 3 ビットと 4 ビットのシンボルが各 128 個入る。出力ヘッドや量子化対象外の重みを含む配布ファイル全体の平均は異なる。
+
+- `--projection-bpw gate=3 --projection-bpw up=3 --projection-bpw down=4.5` は対応する射影のレートを上書きする。
+- `--rowblk-mixed` は半ビット指定の dense 射影を 128 出力行ずつに分ける。入力方向の標本で上下の整数レートの再構成誤差を比較し、改善量の大きい順に上位 4 分の 1 を高レート、同数の下位ブロックを低レートにする。残りは指定レートを使う。
+- `--expert-heat heat.json` は、例えば `model.layers.0.mlp.experts.3` のような各 expert の完全名をキー、観測回数を値とした JSON オブジェクトを読み込む。頻度ファイルを持たないときは `--heat-alloc` を指定すると、校正時にルーターが選んだ回数を使う。各層・射影で頻度順にビットを配分する。基準が 3.5 bpw のときは低頻度側を 3 bpw、高頻度側を 4 bpw とし、expert 数が奇数なら中央は 3.5 bpw とする。
+
 目安として、R9700 の `Qwen3.5-2B-BF16` を 4.0 bpw、既定 calibration、8 スレッドで変換した実測では、形式検査まで 16 分 40 秒、VRAM の観測最大約 9.6 GB、作業領域の観測最大約 15.6 GB、出力約 2.6 GB、ホストメモリの最大 RSS 約 33.4 GB だった。使用量は 2 秒間隔の観測値である。出力の整形時には出力先に一時的なコピーも作られるため、出力先にも余裕を持たせる。モデルや環境によって必要量と所要時間は変わる。
+
+### CUDA 環境での交互幅変換
+
+CUDA 用コンパイル単位を含む [EXL3-INT8_Quantizer の固定版](https://github.com/jyohukuchan/EXL3-INT8_Quantizer/tree/3f3c34137b7f7db01a6faeceeaa64fb377bcd906) に、Shelf の `tools/quantize/cuda_halfbit_mul24.patch` を適用する。CUDA 版 PyTorch と同じ環境でビルドし、拡張が表示する multiplier が `0x00dcd12d` であることを確認する。
+
+```bash
+git checkout 3f3c34137b7f7db01a6faeceeaa64fb377bcd906
+git apply /path/to/shelf/tools/quantize/cuda_halfbit_mul24.patch
+python quantize.py build-ext --backend cuda
+python quantize.py convert --backend cuda --bpw 3.5 \
+  --model /path/to/bf16 --work /path/to/work --output /path/to/output
+```
+
+Linux の単一 GPU 構成でホスト RAM が 20 GiB 未満の場合、CUDA 量子化器に `--low-disk --no-checkpoint` を指定すると、校正用の中間活性を作業ディスクにメモリマップする。保存精度と校正トークン数を維持するため、作業ディスクには連続する 2 層の中間活性と参照出力を置く空きが必要になる。
 
 ### Inkling-2-Mini のテキスト重み
 

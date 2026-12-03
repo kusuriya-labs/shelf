@@ -47,6 +47,7 @@ struct MatrixWeight {
     gpu::Tensor exl3_suh;
     gpu::Tensor exl3_svh;
     gpu::Tensor exl3_marker;
+    gpu::Tensor exl3_rate_blocks;
     uint32_t exl3_ka = 0;
     bool exl3_half = false;
     // Rank-3 expert groups. experts == 1 is the 2D path. When experts > 1, rows /

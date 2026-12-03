@@ -14,7 +14,7 @@ from ..util.tensor import save_tensor_image
 from ..util.measures import cosine_error, sqnr
 from .calibration_data import get_default_calibration, get_file_calibration
 from .compile import compile_model, dsize
-from .allocation import create_q_strategy, create_q_strategy_from_recipe, print_strategy
+from .allocation import QTarget, allocate_expert_rates, create_q_strategy, create_q_strategy_from_recipe, print_strategy
 from ..loader.safetensors_alt import save_file, safe_open
 import os, shutil
 import json
@@ -72,6 +72,10 @@ parser.add_argument("-w", "--work_dir", type = str, default = None, help = "Work
 parser.add_argument("-o", "--out_dir", type = str, default = None, help = "Output directory")
 parser.add_argument("-ss", "--shard_size", type = int, help = "Max shard size in MB, default: 8192")
 parser.add_argument("-b", "--bits", type = float, help = "Bits per weight")
+parser.add_argument("--projection-bpw", default=None)
+parser.add_argument("--expert-heat", default=None)
+parser.add_argument("--heat-alloc", action="store_true", default=None)
+parser.add_argument("--rowblk-mixed", action="store_true", default=None)
 parser.add_argument("-rcp", "--recipe", type = str, default = None, help = "Per-tensor bitrate recipe (YAML from sc_optimize.py), used in place of the budgeted allocation from --bits / --head_bits.")
 parser.add_argument("-hb", "--head_bits", type = int, default = None, help = "Bits per weight, output (head) layer, default: 6")
 parser.add_argument("-mb", "--mtp_bits", type = int, default = None, help = "Bits per weight, MTP layers, default: 4")
@@ -264,6 +268,10 @@ def prepare(args) -> (dict, dict, bool, str):
         ("out_dir", True, None),
         ("shard_size", True, 8192),
         ("bits", False, recipe_bits),
+        ("projection_bpw", False, "{}"),
+        ("expert_heat", False, ""),
+        ("heat_alloc", False, False),
+        ("rowblk_mixed", False, False),
         ("recipe", False, ""),
         ("head_bits", False, recipe_head_bits or 6),
         ("mtp_bits", True, 4),
@@ -420,9 +428,13 @@ def get_state_error(x, ref):
 
 
 def make_quant_args(args, idx, K, devices, device_ratios = None, key = None):
+    if K not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
+        raise ValueError(f"交互幅トレリスで表現できないレート: {K}")
     quant_args = {
         "seed": idx + int(os.environ.get("SHELF_QUANTIZE_SEED", "0")),
-        "K": K,
+        "K": int(K),
+        "half_bit": K != int(K),
+        "rowblk_mixed": bool(args.get("rowblk_mixed") and K != int(K) and key and ".experts." not in key),
         "devices": devices,
         "device_ratios": device_ratios,
         "apply_out_scales": args["apply_out_scales"],
@@ -470,7 +482,7 @@ def print_quantized_linear(config, linear, quant_args, proxy_err, time_str = "")
     proxy_err_label = "proxy_err" if not quant_args["q_fallback"] else "rmse     "
     print(
         f" -- Quantized: {linear.key:{config.stc.max_key_len() + 8}}"
-        f"  bpw: {quant_args['K']:5.2f}"
+        f"  bpw: {quant_args['K'] + 0.5 * quant_args.get('half_bit', False):5.2f}"
         f"  {proxy_err_label}: {proxy_err_str}"
         f"  {flags}"
         f"  g_sc: {quant_args['g_scale']:.6f}"
@@ -547,7 +559,7 @@ def _tile_split_devices(numel, devices, device_ratios):
 
 def quantize_linears_single(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state):
 
-    allow_grouping = state is not None and not args["image_dump"] and not args["verbose"]
+    allow_grouping = not args.get("rowblk_mixed") and state is not None and not args["image_dump"] and not args["verbose"]
     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
 
     for group in groups:
@@ -610,7 +622,7 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     assert not args["image_dump"], "Parallel mode is incompatible with --image_dump"
     global curr_progress, max_progress
 
-    allow_grouping = state is not None and not args["verbose"]
+    allow_grouping = not args.get("rowblk_mixed") and state is not None and not args["verbose"]
     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
 
     # Split workload by group
@@ -1167,6 +1179,8 @@ def main(args, job_state):
         strategy, final_bpw = create_q_strategy(
             model, mtp_model, config, args["bits"], args["head_bits"], args["mtp_bits"], hq,
             vision_model = vision_model, vision_bpw = args.get("vision_bits", 16),
+            projection_bpw=json.loads(args["projection_bpw"]),
+            expert_heat=json.loads(args["expert_heat"]) if args["expert_heat"] else None,
         )
     args["final_bits"] = round(final_bpw, 2)
     print(" -- Quantization strategy, summary:")
@@ -1234,6 +1248,7 @@ def main(args, job_state):
                     print(f"     - Cloned {m.key} from {m.alt_key}")
             module.config.stc.close()
 
+            heat_counts = {}
             # Skip modules without quant targets
             qmaps = module.get_qmaps()
             if len(qmaps) > 0:
@@ -1246,7 +1261,7 @@ def main(args, job_state):
                     fast_head = (args["fast_head_capture"] and isinstance(module, Linear)
                                  and idx == len(model.modules) - 1)
                     capture_replicas = None
-                    if parallel_calib and not module.caps.get("prefer_cpu"):
+                    if parallel_calib and not args.get("heat_alloc") and not module.caps.get("prefer_cpu"):
                         capture_replicas = load_parallel_calib_modules(
                             replica_models, idx, devices, current_slice if slicing else None)
                     if capture_replicas is not None:
@@ -1282,6 +1297,8 @@ def main(args, job_state):
                                     "activate_all_experts": model.calibration_all_experts,
                                     "input_ids": original_input_ids[i],
                                 }
+                                if args.get("heat_alloc"):
+                                    params["expert_heat_counts"] = heat_counts
                                 if slicing:
                                      params["q_mlp_slice"] = current_slice
                                 if fast_head and i >= num_ref_states:
@@ -1338,6 +1355,15 @@ def main(args, job_state):
                 assert linear.key in strategy, \
                     f" ## Logic error, no quantization strategy for module {linear.key}"
             assert all(isinstance(linear.inner, LinearFP16) for linear in linears)
+
+            if heat_counts:
+                heat = {}
+                for expert_names, counts in heat_counts.items():
+                    heat.update(zip(expert_names, counts.cpu().tolist()))
+                targets = {l.key: QTarget(l.weights_numel(), strategy[l.key], 0, 0)
+                           for l in linears if ".experts." in l.key}
+                allocate_expert_rates(targets, heat)
+                strategy.update({key: t.target_bpw for key, t in targets.items()})
 
             # Write images
             image_dump(args, linears)

@@ -203,7 +203,7 @@ Status validate_quantized_contract(
         }
         if (v.encoding == QuantizedEncoding::Exl3) {
             uint32_t multiplier = 0;
-            if (v.marker.size != sizeof(multiplier) || !v.marker.data || v.exl3_half)
+            if (v.marker.size != sizeof(multiplier) || !v.marker.data)
                 return Status::invalid_argument(
                     ("DFlash2 EXL3-INT8 marker or bit rate invalid: " + e.name).c_str(),
                     __FILE__, __LINE__);

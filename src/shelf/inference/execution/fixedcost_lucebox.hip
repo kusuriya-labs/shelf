@@ -141,9 +141,10 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
             rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
         if (linear_out.ok() && linear_out.value().row_domain == input.value().row_domain &&
             ((w.rows == 5120u && w.cols == 6144u) || (qwen_moe && w.rows == 2048u && w.cols == 4096u)) &&
-            w.k_padded == w.cols && w.exl3_ka == 4u &&
+            w.k_padded == w.cols && (w.exl3_rate_blocks() || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
             w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
-            w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled && !w.exl3_half &&
+            w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled &&
+            (!w.exl3_half || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
             !w.output_col_total && !w.output_col_offset && layout.chunk_rows == rows) {
             ::shelf::kernel::Exl3GdnProducer producer{
                 reinterpret_cast<const float*>(norm.input),

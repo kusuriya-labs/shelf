@@ -505,12 +505,13 @@ class HIPBuildExtension(build_ext):
         # Threads, not processes: each task is a subprocess.run that blocks on an
         # external compiler, so the GIL is released for essentially the whole task.
         jobs = _build_jobs()
+        hipcc = os.path.join(self._rocm_path, "bin", "hipcc")
         work = []
         for group, flags, label in ((cpp_sources, common, "cpp"), (gpu_sources, hip_flags, "hip")):
             for src in group:
                 obj = os.path.join(build_temp, src.replace(os.sep, "_") + ".o")
                 os.makedirs(os.path.dirname(obj), exist_ok=True)
-                work.append((label, src, obj, ["hipcc", "-c", src, "-o", obj] + flags + includes + defines))
+                work.append((label, src, obj, [hipcc, "-c", src, "-o", obj] + flags + includes + defines))
 
         # Object order is fixed here rather than by completion order, so the link
         # line is identical run to run regardless of how the pool interleaves.
@@ -563,7 +564,7 @@ class HIPBuildExtension(build_ext):
 
         # Device linking must see the same targets as compilation. Otherwise
         # hipcc links only the visible GPU's image out of multi-arch objects.
-        cmd = (["hipcc", "-shared", "-fgpu-rdc", "--hip-link", *arch_flags, "-o", ext_path]
+        cmd = ([hipcc, "-shared", "-fgpu-rdc", "--hip-link", *arch_flags, "-o", ext_path]
                + objs + lib_args + link_libs + ["-fPIC"])
         print(f"[link] {ext_path}", flush=True)
         if verbose:

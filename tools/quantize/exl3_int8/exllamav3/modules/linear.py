@@ -429,9 +429,11 @@ class Linear(Module):
             bias,
             self.out_dtype,
             key = self.key,
-            s0 = s0
+            s0 = s0,
+            rowblk_rates = opt(".rowblk_rates", "cpu", no_defer=True),
+            rowblk_word_offs = opt(".rowblk_word_offs", "cpu", no_defer=True)
         )
-        self.quant_type = "exl3"
+        self.quant_type = "exl3" if self.inner.bc is not None else "exl3_mixed"
         return True
 
 
@@ -549,6 +551,8 @@ class Linear(Module):
             orig_bias,
             self.out_dtype,
             key = self.key,
+            rowblk_rates = out_tensors.get("rowblk_rates"),
+            rowblk_word_offs = out_tensors.get("rowblk_word_offs"),
             s0 = out_tensors.get("s0")
         )
 
@@ -675,6 +679,8 @@ class Linear(Module):
 
     def quant_format_id(self):
         # alt_key is only used when loading unquantized model
+        if self.quant_type == "exl3_mixed":
+            return self.quant_type
         if self.is_exl3_storage(self.key):
             return "exl3"
         else:
@@ -892,6 +898,8 @@ def convert_exl3_group(
             bias,
             linear.out_dtype,
             key = linear.key,
+            rowblk_rates = out_tensors.get("rowblk_rates"),
+            rowblk_word_offs = out_tensors.get("rowblk_word_offs"),
             s0 = out_tensors.get("s0")
         )
         proxy_errs.append(proxy_err)

@@ -139,20 +139,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("quantize_tiles",
             [](at::Tensor input_tiles, at::Tensor output_tiles, at::Tensor output_indices,
-               at::Tensor temp_costs, at::Tensor temp_edges, int K, bool mcg, bool mul1, double s0)
+               at::Tensor temp_costs, at::Tensor temp_edges, int K, bool mcg, bool mul1, double s0, bool half_bit)
             {
                 quantize_tiles(input_tiles, output_tiles, output_indices, temp_costs,
-                               temp_edges, K, mcg, mul1, s0);
+                               temp_edges, K, mcg, mul1, s0, half_bit);
             },
             py::arg("input_tiles"), py::arg("output_tiles"), py::arg("output_indices"),
             py::arg("temp_costs"), py::arg("temp_edges"), py::arg("K"), py::arg("mcg"),
-            py::arg("mul1"), py::arg("s0") = 0.0,
+            py::arg("mul1"), py::arg("s0") = 0.0, py::arg("half_bit") = false,
             "quantize_tiles");
     m.def("exl3_mul1_multiplier", &exl3_mul1_multiplier, "exl3_mul1_multiplier");
-    m.def("quantize_tiles_scratch", &quantize_tiles_scratch, "quantize_tiles_scratch");
+    m.def("quantize_tiles_scratch", &quantize_tiles_scratch, py::arg("device"), py::arg("K"), py::arg("mcg"), py::arg("mul1"), py::arg("L"), py::arg("half_bit") = false);
     m.def("test_distribution", &test_distribution, "test_distribution");
     m.def("decode", &decode, "decode");
-    m.def("pack_trellis", &pack_trellis, "pack_trellis");
+    m.def("pack_trellis", &pack_trellis, py::arg("packed"), py::arg("unpacked"), py::arg("K"), py::arg("half_bit") = false);
     m.def("unpack_trellis", &unpack_trellis, "unpack_trellis");
     m.def("pack_signs", &pack_signs, "pack_signs");
     m.def("reconstruct", &reconstruct, "reconstruct");

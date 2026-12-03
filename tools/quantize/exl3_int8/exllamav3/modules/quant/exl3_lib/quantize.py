@@ -64,14 +64,14 @@ def tensor_core_perm_i(device):
 
 
 @lru_cache
-def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0):
+def get_temp_buffers(device, K: int, tile_len: int = 256, cb: int = 0, half_bit: bool = False):
     index = torch.device(device).index if not isinstance(device, int) else device
     if index is None:
         index = torch.cuda.current_device()
     # The extension picks the kernel per architecture / K / codebook and reports the wave it can
     # keep resident (blocks per SM x SMs); the dense specializations keep costs in shared memory
     # and store one branch bit (K = 1) or byte (K >= 2) per state
-    optimized, wave = ext.quantize_tiles_scratch(index, K, cb == 1, cb == 2, tile_len)
+    optimized, wave = ext.quantize_tiles_scratch(index, K, cb == 1, cb == 2, tile_len, half_bit)
     if optimized:
         history_cols = (65536 >> K) // (8 if K == 1 else 1)
         temp_costs = torch.empty((1,), dtype = torch.half, device = device)
@@ -110,7 +110,7 @@ def quantize_tiles(tiles, quant_args: dict):
     cb = 2 if mul1 else 1 if mcg else 0
     quantized_tiles = torch.zeros_like(tiles)
     quantized_idx = torch.zeros_like(tiles, dtype = torch.short)
-    temp_costs, temp_edges = get_temp_buffers(tiles.device, K, tiles.shape[1], cb)
+    temp_costs, temp_edges = get_temp_buffers(tiles.device, K, tiles.shape[1], cb, quant_args.get("half_bit", False))
     ext.quantize_tiles(
         tiles,
         quantized_tiles,
@@ -120,7 +120,7 @@ def quantize_tiles(tiles, quant_args: dict):
         K,
         mcg,
         mul1,
-        float(quant_args.get("int8_s0", 0.0)),
+        float(quant_args.get("int8_s0", 0.0)), quant_args.get("half_bit", False),
     )
     return quantized_tiles, quantized_idx
 
@@ -295,7 +295,7 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
                 K = quant_args["K"]
                 mcg = "mcg" in quant_args
                 mul1 = "mul1" in quant_args
-                temp_costs, temp_edges = get_temp_buffers(device, K, 256, 2 if mul1 else 1 if mcg else 0)
+                temp_costs, temp_edges = get_temp_buffers(device, K, 256, 2 if mul1 else 1 if mcg else 0, quant_args.get("half_bit", False))
 
                 ext.quantize_tiles(
                     dev_tiles,
@@ -306,7 +306,7 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
                     K,
                     mcg,
                     mul1,
-                    float(quant_args.get("int8_s0", 0.0))
+                    float(quant_args.get("int8_s0", 0.0)), quant_args.get("half_bit", False)
                 )
 
                 # Async copy back to pinned memory
@@ -962,13 +962,51 @@ def pack_trellis(encoded: torch.Tensor, quant_args: dict) -> torch.Tensor:
     shape = encoded.shape
     assert len(shape) == 3 and shape[2] == 256
     assert encoded.dtype == torch.int16
-    packed_shape = (shape[0], shape[1], 256 * K // 16)
+    half_bit = quant_args.get("half_bit", False)
+    packed_shape = (shape[0], shape[1], 16 * K + 8 * half_bit)
     packed = torch.zeros(packed_shape, dtype = torch.int16, device = encoded.device)
-    ext.pack_trellis(packed, encoded.contiguous(), K)
+    ext.pack_trellis(packed, encoded.contiguous(), K, half_bit)
     # unpacked = torch.zeros_like(encoded)
     # ext.unpack_trellis(unpacked, packed, K)
     # assert torch.equal(unpacked, encoded)
     return packed
+
+
+def quantize_row_blocks(weight, L, qa, device):
+    k, n = weight.shape
+    count = n // 128
+    target = 2 * qa["K"] + int(qa["half_bit"])
+    rates = torch.full((count,), target, dtype=torch.uint8)
+    sample = weight[::max(1, k // 16)][:16].to(device)
+    sample = sample.reshape(16, n // 16, 16).transpose(0, 1).reshape(-1, 256)
+    sample = sample[:, tensor_core_perm(device)]
+    errors = []
+    for rate in (target - 1, target + 1):
+        args = dict(qa, K=rate // 2, half_bit=bool(rate % 2))
+        values, _ = quantize_tiles(sample, args)
+        errors.append((values - sample).square().reshape(count, -1).mean(1))
+    priority = (errors[0] - errors[1]).argsort(stable=True).cpu()
+    pairs = count // 4
+    if pairs:
+        rates[priority[:pairs]] = target - 1
+        rates[priority[-pairs:]] = target + 1
+    output = torch.empty_like(weight)
+    packed = [None] * count
+    for rate in rates.unique().tolist():
+        blocks = torch.where(rates == rate)[0]
+        cols = (blocks[:, None] * 128 + torch.arange(128)).reshape(-1).to(weight.device)
+        w = weight.index_select(1, cols)
+        args = dict(qa, K=rate // 2, half_bit=bool(rate % 2))
+        if L is None:
+            q, states, _ = fallback_quant(w.to(device), device, args)
+        else:
+            q, states = ldlq(w, L, args)
+        output.index_copy_(1, cols, q.to(output.device))
+        tiles = pack_trellis(states.to(device), args).transpose(0, 1)
+        for index, block in enumerate(blocks.tolist()):
+            packed[block] = tiles[8*index:8*(index+1)].contiguous().view(-1)
+    offsets = torch.cat((torch.zeros(1, dtype=torch.int64), (rates.long() * (2*k)).cumsum(0)))
+    return output, torch.cat(packed), rates, offsets
 
 
 def pack_signs(signs: torch.Tensor, quant_args: dict) -> torch.Tensor:
@@ -1419,7 +1457,13 @@ def quantize_exl3(
             weight_r = weight_r.cpu()
 
         # Quantize
-        if not q_fallback:
+        row_meta = {}
+        if quant_args.get("rowblk_mixed") and n >= 512:
+            weight_q, trellis, rates, offsets = quantize_row_blocks(weight_r, L, quant_args, device)
+            row_meta = {"rowblk_rates": rates, "rowblk_word_offs": offsets}
+            if q_fallback:
+                mse_err = (weight_q - weight_r).square().mean().item()
+        elif not q_fallback:
             weight_q, encoded_q = ldlq(weight_r, L, quant_args, pb)  #zxc
             del L
         else:
@@ -1468,9 +1512,11 @@ def quantize_exl3(
         # Compile packed tensor
         suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
         svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
-        trellis = pack_trellis(encoded_q.to(device), quant_args)
+        if not row_meta:
+            trellis = pack_trellis(encoded_q.to(device), quant_args)
 
         out_tensors = {
+            **row_meta,
             # "scale": weight_scale.to(dtype = torch.float, copy = True),
             # "su": pack_signs(su, quant_args),
             "suh": suh,

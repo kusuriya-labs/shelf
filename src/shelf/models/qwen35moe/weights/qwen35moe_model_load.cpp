@@ -53,14 +53,15 @@ Status check_exl3_plane(const MatrixWeight& w, uint32_t experts, uint32_t rows, 
         return Status::invalid_argument(
             (std::string(tag) + ": per-expert geometry differs from the plan").c_str(),
             __FILE__, __LINE__);
-    if ((rows % 128u) != 0u || (cols % 128u) != 0u || w.exl3_half)
+    if ((rows % 128u) != 0u || (cols % 128u) != 0u || (w.exl3_half && (w.exl3_ka < 2u || w.exl3_ka > 4u)))
         return Status::invalid_argument(
             (std::string(tag) + ": EXL3 expert shape or bit rate is unsupported").c_str(),
             __FILE__, __LINE__);
-    const uint64_t words = 16u * w.exl3_ka;
+    const uint64_t words = 16u * w.exl3_ka + 8u * w.exl3_half;
     const uint64_t trellis_bytes = (static_cast<uint64_t>(cols) / 16u) *
                                    (static_cast<uint64_t>(rows) / 16u) * words * 2u;
-    if (w.exl3_ka < 1u || w.exl3_ka > 8u || w.preshuffled ||
+    const bool mixed = w.exl3_rate_blocks.ndim() != 0u;
+    if ((!mixed && w.exl3_ka < 1u) || w.exl3_ka > 8u || w.preshuffled ||
         w.codes_row_stride_bytes != (rows / 16u) * words * 2u ||
         w.codes_batch_stride_bytes != trellis_bytes ||
         w.exl3_suh_batch_stride_bytes != static_cast<uint64_t>(cols) * 2u ||
@@ -70,12 +71,12 @@ Status check_exl3_plane(const MatrixWeight& w, uint32_t experts, uint32_t rows, 
             (std::string(tag) + ": EXL3 expert strides or bit rate differ from the payload")
             .c_str(),
             __FILE__, __LINE__);
-    if (w.codes.ndim() != 2 || w.exl3_suh.ndim() != 2 || w.exl3_svh.ndim() != 2 ||
+    if ((mixed ? w.codes.ndim() != 1 : w.codes.ndim() != 2) || w.exl3_suh.ndim() != 2 || w.exl3_svh.ndim() != 2 ||
         w.exl3_marker.ndim() != 2 ||
-        w.codes.element_size() != 1u || w.codes.dim(1) != trellis_bytes ||
+        w.codes.element_size() != 1u || (!mixed && w.codes.dim(1) != trellis_bytes) ||
         w.exl3_suh.element_size() != sizeof(uint16_t) ||
         w.exl3_svh.element_size() != sizeof(uint16_t) || w.exl3_marker.element_size() != 1u ||
-        static_cast<uint32_t>(w.codes.dim(0)) != experts ||
+        (!mixed && static_cast<uint32_t>(w.codes.dim(0)) != experts) ||
         static_cast<uint32_t>(w.exl3_suh.dim(0)) != experts ||
         static_cast<uint32_t>(w.exl3_svh.dim(0)) != experts ||
         static_cast<uint32_t>(w.exl3_marker.dim(0)) != experts ||

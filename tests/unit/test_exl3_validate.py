@@ -68,6 +68,17 @@ class ValidateTest(unittest.TestCase):
                 self.items['retained'] = (dtype, [1], struct.pack('<I' if dtype == 'F32' else '<H', value))
                 self.rejected()
 
+    def test_mixed_offsets(self):
+        self.items['x.svh'] = ('F16', [384], bytes(768))
+        offsets = (0, 1536, 3328, 5376)
+        self.items['x.rowblk_rates'] = ('U8', [3], bytes((6, 7, 8)))
+        self.items['x.rowblk_word_offs'] = ('I64', [4], struct.pack('<4q', *offsets))
+        self.items['x.trellis'] = ('I16', [10752], bytes(21504))
+        self.write()
+        self.assertEqual(validator.validate(self.root), 1)
+        self.items['x.rowblk_word_offs'] = ('I64', [4], struct.pack('<4q', 0, 1537, 3328, 5376))
+        self.rejected()
+
     def test_unindexed_s0(self):
         self.write()
         header = json.dumps({'x.s0': {'dtype': 'F16', 'shape': [1], 'data_offsets': [0, 2]}}).encode()

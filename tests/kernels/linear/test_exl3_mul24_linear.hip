@@ -5,6 +5,8 @@
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/weights/matrix_weight.h>
+#include <shelf/weights/weight_loader.h>
+#include <shelf/quantization/bundle/hf_manifest.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -48,7 +50,35 @@ struct Dev {
     Dev(const Dev&) = delete;
 };
 
-bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t seed, uint32_t splits = 1u) {
+bool make_trellis(uint32_t k, uint32_t n, uint32_t rate_x2, bool mixed, std::mt19937& rng,
+                  std::vector<uint16_t>& resident, std::vector<int8_t>& q,
+                  std::vector<shelf::quantization::exl3::RateBlock>& table) {
+    const uint64_t kt = k / 16u;
+    q.resize(static_cast<size_t>(n) * k);
+    const uint32_t block_rows = mixed ? 128u : n;
+    for (uint32_t row = 0; row < n; row += block_rows) {
+        const uint32_t rate = mixed ? 6u + (row / 128u) % 3u : rate_x2;
+        table.push_back({resident.size() / 2u, rate});
+        const size_t offset = resident.size();
+        std::vector<uint16_t> trellis(kt * (block_rows / 16) * 8u * rate);
+        for (auto& word : trellis) word = static_cast<uint16_t>(rng());
+        resident.resize(offset + trellis.size());
+        if (!shelf::quantization::exl3::exl3_decode_int8_rate_x2(
+                trellis.data(), kt, block_rows / 16, rate, q.data() + size_t(row) * k, 4) ||
+            !shelf::quantization::exl3::exl3_tiles_to_nmajor_rate_x2(
+                trellis.data(), kt, block_rows / 16, rate, resident.data() + offset, 2)) return false;
+    }
+    table.push_back({resident.size() / 2u, 0});
+    if (mixed) {
+        std::vector<int8_t> decoded(q.size());
+        if (!shelf::quantization::exl3::exl3_decode_int8_row_blocks(resident.data(), k, n, table.data(),
+                table.size(), resident.size() / 2u, decoded.data(), 2) || decoded != q) return false;
+    }
+    return true;
+}
+
+bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t seed, uint32_t splits = 1u, bool half = false, bool mixed = false) {
+    const uint32_t rate_x2 = 2u * bits + half;
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::uniform_int_distribution<int> qd(-128, 127);
@@ -72,11 +102,12 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
     for (auto& s : svh) s = static_cast<float>(static_cast<_Float16>(0.5f + std::fabs(nd(rng))));  // fp16-exact, as stored
     // Random trellis words; the expected q comes from the CPU reference decoder (itself checked against
     // the real rocm_exl3 decoder in test_exl3_mul24_codec_decode).
-    const uint64_t kt = k / 16u, nt = n / 16u;
-    std::vector<uint16_t> trellis(kt * nt * 16u * bits);
-    for (auto& w : trellis) w = static_cast<uint16_t>(rng());
-    std::vector<int8_t> q(static_cast<size_t>(n) * k);
-    if (!shelf::quantization::exl3::exl3_decode_int8(trellis.data(), kt, nt, bits, q.data(), 4)) return false;
+    std::vector<uint16_t> resident;
+    std::vector<int8_t> q;
+    std::vector<shelf::quantization::exl3::RateBlock> table;
+    if (!make_trellis(k, n, rate_x2, mixed, rng, resident, q, table)) return false;
+    Dev<shelf::quantization::exl3::RateBlock> d_blocks(table.size());
+    if (mixed) HIP_OK(hipMemcpy(d_blocks.p, table.data(), table.size() * sizeof(table[0]), hipMemcpyHostToDevice));
     (void)qd;
 
     const uint32_t code_stride = (k + 15u) & ~15u;
@@ -85,7 +116,7 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
     const uint32_t rows_padded = (rows + 15u) & ~15u;
     Dev<uint16_t> d_x(x.size());
     Dev<uint16_t> d_suh(k), d_svh(n);
-    Dev<uint16_t> d_trellis(trellis.size());
+    Dev<uint16_t> d_trellis(resident.size());
     Dev<int8_t> d_codes(static_cast<size_t>(rows_padded) * code_stride);
     Dev<float> d_scales(static_cast<size_t>(rows) * scale_stride_bytes / 4u), d_y(static_cast<size_t>(rows) * n * splits), d_out(static_cast<size_t>(rows) * n);
     HIP_OK(hipMemcpy(d_x.p, x.data(), x.size() * 2, hipMemcpyHostToDevice));
@@ -100,8 +131,6 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
     const std::vector<uint16_t> suh_bits = f16_bits(suh), svh_bits = f16_bits(svh);
     HIP_OK(hipMemcpy(d_suh.p, suh_bits.data(), k * 2, hipMemcpyHostToDevice));
     HIP_OK(hipMemcpy(d_svh.p, svh_bits.data(), n * 2, hipMemcpyHostToDevice));
-    std::vector<uint16_t> resident(trellis.size());
-    if (!shelf::quantization::exl3::exl3_tiles_to_nmajor(trellis.data(), kt, nt, bits, resident.data(), 2)) return false;
     HIP_OK(hipMemcpy(d_trellis.p, resident.data(), resident.size() * 2, hipMemcpyHostToDevice));
     HIP_OK(hipMemset(d_codes.p, 0x55, static_cast<size_t>(rows_padded) * code_stride));
 
@@ -109,7 +138,7 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
         reinterpret_cast<const shelf::bf16_t*>(d_x.p), k, d_suh.p, d_codes.p, d_scales.p, rows, k,
         code_stride, scale_stride_bytes, nullptr));
     HIP_OK(shelf::kernel::launch_exl3_mul24_gemm(d_codes.p, d_scales.p, code_stride, scale_stride_bytes,
-                                               d_trellis.p, bits, d_y.p, rows, n, k, splits, nullptr));
+                                               d_trellis.p, bits, d_y.p, rows, n, k, splits, nullptr, nullptr, half, mixed ? d_blocks.p : nullptr));
     HIP_OK(shelf::kernel::launch_exl3_mul24_rotate_out(d_y.p, d_svh.p, d_out.p,
                                                      shelf::kernel::Exl3OutputDType::F32, rows, n, n, splits, nullptr));
     HIP_OK(hipDeviceSynchronize());
@@ -217,7 +246,7 @@ bool run_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, uint32_t see
     // per-group result above; rotate_out_i32 must match the float reference. The whole result is also compared with
     // the per-group path (the row scale costs a little precision).
     bool dense_pass = true;
-    {
+    if (!half && !mixed) {
         const uint32_t cap = static_cast<uint32_t>(shelf::kernel::exl3_mul24_flag_cap(rows));
         Dev<int8_t> d_dense(static_cast<size_t>(n) * k);
         Dev<int8_t> d_dense_s(static_cast<size_t>(n) * k);
@@ -817,7 +846,7 @@ bool bench_case(uint32_t rows, uint32_t n, uint32_t k, uint32_t bits) {
     return true;
 }
 
-bool test_8a8_rb32_and_super64_gemmd(uint32_t rows, uint32_t n, uint32_t k, uint32_t out_stride, uint32_t seed) {
+bool test_8a8_rb32_and_super64_gemmd(uint32_t rows, uint32_t n, uint32_t k, uint32_t out_stride, uint32_t seed, uint32_t rate_x2 = 8u, bool mixed = false) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<uint16_t> x(static_cast<size_t>(rows) * k);
@@ -838,13 +867,12 @@ bool test_8a8_rb32_and_super64_gemmd(uint32_t rows, uint32_t n, uint32_t k, uint
     std::vector<float> suh(k), svh(n);
     for (auto& s : suh) s = (rng() & 1u) ? 1.0f : -1.0f;
     for (auto& s : svh) s = static_cast<float>(static_cast<_Float16>(0.5f + std::fabs(nd(rng))));
-    const uint64_t kt = k / 16u, nt = n / 16u;
-    std::vector<uint16_t> trellis(kt * nt * 16u * 4u);
-    for (auto& w : trellis) w = static_cast<uint16_t>(rng());
-    std::vector<int8_t> q(static_cast<size_t>(n) * k);
-    if (!shelf::quantization::exl3::exl3_decode_int8(trellis.data(), kt, nt, 4u, q.data(), 4)) return false;
-    std::vector<uint16_t> resident(trellis.size());
-    if (!shelf::quantization::exl3::exl3_tiles_to_nmajor(trellis.data(), kt, nt, 4u, resident.data(), 2)) return false;
+    std::vector<uint16_t> resident;
+    std::vector<int8_t> q;
+    std::vector<shelf::quantization::exl3::RateBlock> table;
+    if (!make_trellis(k, n, rate_x2, mixed, rng, resident, q, table)) return false;
+    Dev<shelf::quantization::exl3::RateBlock> d_blocks(table.size());
+    if (mixed) HIP_OK(hipMemcpy(d_blocks.p, table.data(), table.size() * sizeof(table[0]), hipMemcpyHostToDevice));
     auto f16_bits = [](const std::vector<float>& v) {
         std::vector<uint16_t> out(v.size());
         for (size_t i = 0; i < v.size(); ++i) {
@@ -878,12 +906,12 @@ bool test_8a8_rb32_and_super64_gemmd(uint32_t rows, uint32_t n, uint32_t k, uint
     for (int iter = 0; iter < 2; ++iter) {
         HIP_OK(shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
             d_codes.p, d_scales.p, code_stride, scale_stride_bytes,
-            d_trellis.p, 4u, d_dense.p, d_ctl.p, d_svh.p, d_out.p, out_stride,
-            rows, n, k, nullptr, iter == 1));
+            d_trellis.p, rate_x2 / 2u, d_dense.p, d_ctl.p, d_svh.p, d_out.p, out_stride,
+            rows, n, k, nullptr, iter == 1, rate_x2 & 1u, mixed ? d_blocks.p : nullptr));
     }
     HIP_OK(shelf::kernel::launch_exl3_mul24_gemm(
         d_codes.p, d_scales.p, code_stride, scale_stride_bytes,
-        d_trellis.p, 4u, d_yref.p, rows, n, k, 1u, nullptr));
+        d_trellis.p, rate_x2 / 2u, d_yref.p, rows, n, k, 1u, nullptr, nullptr, rate_x2 & 1u, mixed ? d_blocks.p : nullptr));
     HIP_OK(shelf::kernel::launch_exl3_mul24_rotate_out(
         d_yref.p, d_svh.p, d_out_ref.p, shelf::kernel::Exl3OutputDType::BF16,
         rows, n, out_stride, 1u, nullptr));
@@ -925,7 +953,7 @@ bool test_8a8_rb32_and_super64_gemmd(uint32_t rows, uint32_t n, uint32_t k, uint
         return false;
     }
 
-    if ((n % 256u) == 0u && rows >= 128u) {
+    if (!mixed && rate_x2 == 8u && (n % 256u) == 0u && rows >= 128u) {
         Dev<float> d_rs(rows);
         Dev<int32_t> d_slots(rows);
         Dev<uint16_t> d_out_s(static_cast<size_t>(rows) * out_stride);
@@ -1158,9 +1186,53 @@ bool test_prefill_producers_exact() {
     return true;
 }
 
+bool checkpoint_gemm(const char* directory, const char* name) {
+    namespace bundle = shelf::quantization::bundle;
+    namespace codec = shelf::quantization::exl3;
+    auto source = bundle::synthesize_hf_quantized_source(directory, {name}, true);
+    if (!source.ok()) { std::fprintf(stderr, "%s\n", source.status().message().c_str()); return false; }
+    auto reader = bundle::QuantizedModelReader::open_hf_source(source.release(), true);
+    if (!reader.ok()) { std::fprintf(stderr, "%s\n", reader.status().message().c_str()); return false; }
+    auto view = reader.value().resolve(name);
+    if (!view.ok() || view.value().encoding != bundle::QuantizedEncoding::Exl3) return false;
+    const auto& v = view.value();
+    const uint32_t n = v.logical_shape[0], k = v.logical_shape[1];
+    auto arena = shelf::gpu::GpuArena::create(0, v.codes.size + (k+n)*2u + v.row_blocks.size()*16u + 65536u);
+    if (!arena.ok()) return false;
+    auto loaded = shelf::weights::load_quantized_matrix(reader.value(), name, arena.value(), nullptr, {});
+    if (!loaded.ok()) { std::fprintf(stderr, "%s\n", loaded.status().message().c_str()); return false; }
+    const auto& w = loaded.value();
+    const auto* data = static_cast<const uint16_t*>(v.codes.data);
+    std::vector<int8_t> q(size_t(k)*n);
+    const bool valid = v.row_blocks.empty() ?
+        codec::exl3_decode_int8_rate_x2(data, k/16u, n/16u, 2*w.exl3_ka+w.exl3_half, q.data(), 4) :
+        codec::exl3_decode_int8_row_blocks(data, k, n, v.row_blocks.data(), v.row_blocks.size(), v.codes.size/4u, q.data(), 4);
+    if (!valid) return false;
+    std::vector<int8_t> x(k);
+    for (uint32_t i = 0; i < k; ++i) x[i] = static_cast<int>(i * 37u % 15u) - 7;
+    std::vector<float> scale(k/128u, 1.0f), output(n);
+    Dev<int8_t> dx(k);
+    Dev<float> ds(scale.size()), dy(n);
+    HIP_OK(hipMemcpy(dx.p, x.data(), k, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(ds.p, scale.data(), scale.size()*sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(shelf::kernel::launch_exl3_mul24_gemm(dx.p, ds.p, k, scale.size()*sizeof(float),
+        w.codes.data<uint16_t>(), w.exl3_ka, dy.p, 1, n, k, 1, nullptr, nullptr, w.exl3_half,
+        w.exl3_rate_blocks.ndim() ? w.exl3_rate_blocks.data<codec::RateBlock>() : nullptr));
+    HIP_OK(hipMemcpy(output.data(), dy.p, n*sizeof(float), hipMemcpyDeviceToHost));
+    for (uint32_t r = 0; r < n; ++r) {
+        int64_t dot = 0;
+        for (uint32_t c = 0; c < k; ++c) dot += x[c] * q[size_t(r)*k+c];
+        if (output[r] != float(dot)*codec::kExl3Int8GridStep) return false;
+    }
+    return arena.value().shutdown().ok();
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--checkpoint") == 0)
+        return checkpoint_gemm(argv[2], argv[3]) ? 0 : 1;
+    if (argc != 1) return 1;
     bool ok = true;
     if (std::getenv("EXL3_BENCH")) {
         for (uint32_t rows : {1u, 4u, 16u, 64u, 256u, 600u}) { bench_case(rows, 17408, 5120, 4); }
@@ -1175,6 +1247,13 @@ int main() {
     ok &= row_parity(4u, 17408u, 5120u, 16u);
     ok &= head_row_parity();
     for (uint32_t rows : {1u, 5u, 16u, 17u, 33u, 70u}) ok &= run_case(rows, 256, 256, 4, 1234u + rows);
+    ok &= test_8a8_rb32_and_super64_gemmd(129, 384, 512, 400, 918, 0, true);
+    ok &= run_case(19, 384, 256, 0, 917u, 2, false, true);
+    for (uint32_t rate : {5u, 7u, 9u}) {
+        ok &= run_case(1, 128, 256, rate / 2u, rate, 2, true);
+        ok &= run_case(19, 128, 256, rate / 2u, rate, 1, true);
+        ok &= test_8a8_rb32_and_super64_gemmd(129, 256, 512, 272, rate, rate);
+    }
     for (uint32_t bits = 1; bits <= 8; ++bits) ok &= run_case(19, 128, 256, bits, 77u + bits);
     ok &= run_case(40, 384, 640, 6, 99u);
     // More flagged rows than slots (rows / 8 rounded up to 16): the surplus rows stay on the row-scale path.

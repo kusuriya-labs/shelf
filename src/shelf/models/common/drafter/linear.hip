@@ -26,8 +26,8 @@ Status quantized_linear(const weights::MatrixWeight& w, const bf16_t* input,
     hipError_t err = hipSuccess;
     if (w.encoding == weights::MatrixEncoding::Exl3 &&
         w.quant_spec == quantization::QuantSpecId::EXL3_MUL24_INT8_V1) {
-        if (w.exl3_half || w.k_padded != w.cols || w.rows % 128u || !w.exl3_suh.ndim() ||
-            !w.exl3_svh.ndim() || !workspace.accum.ndim() || w.exl3_ka < 1u || w.exl3_ka > 8u)
+        if (w.k_padded != w.cols || w.rows % 128u || !w.exl3_suh.ndim() ||
+            !w.exl3_svh.ndim() || !workspace.accum.ndim() || (!w.exl3_rate_blocks.ndim() && w.exl3_ka < 1u) || w.exl3_ka > 8u)
             return Status::invalid_argument("drafter linear: invalid EXL3-INT8 layout", __FILE__, __LINE__);
         const uint32_t scratch_rows = static_cast<uint32_t>(workspace.accum.dim(0) / w.rows);
         if (scratch_rows < rows)
@@ -37,7 +37,8 @@ Status quantized_linear(const weights::MatrixWeight& w, const bf16_t* input,
             codes, scales, rows, w.cols, layout.code_row_stride_bytes, layout.scale_row_stride_bytes, stream);
         if (err == hipSuccess) err = kernel::launch_exl3_mul24_gemm(codes, scales,
             layout.code_row_stride_bytes, layout.scale_row_stride_bytes, w.codes.data<uint16_t>(),
-            w.exl3_ka, workspace.accum.data<float>(), rows, w.rows, w.cols, splits, stream);
+            w.exl3_ka, workspace.accum.data<float>(), rows, w.rows, w.cols, splits, stream, nullptr, w.exl3_half,
+                w.exl3_rate_blocks.ndim() ? w.exl3_rate_blocks.data<::shelf::quantization::exl3::RateBlock>() : nullptr);
         if (err == hipSuccess) err = kernel::launch_exl3_mul24_rotate_out(workspace.accum.data<float>(),
             w.exl3_svh.data<uint16_t>(), output, kernel::Exl3OutputDType::BF16,
             rows, w.rows, output_stride, splits, stream);

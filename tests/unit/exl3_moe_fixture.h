@@ -53,7 +53,7 @@ inline std::string config_json(bool mcg) {
     return json;
 }
 
-inline bool write_fixture(Fixture& f, const fs::path& dir, bool mcg = false) {
+inline bool write_fixture(Fixture& f, const fs::path& dir, bool mcg = false, bool mixed = false) {
     f.dir = dir;
     f.mcg = mcg;
     f.config = moe_expert_fixture::text_config(128u, kRoutedIntermediate);
@@ -70,11 +70,11 @@ inline bool write_fixture(Fixture& f, const fs::path& dir, bool mcg = false) {
                        moe_expert_fixture::make_bf16(256u, 11u)});
 
     const auto push_exl3 = [&](const std::string& logical, std::uint32_t k, std::uint32_t n,
-                               std::uint32_t ka, std::uint32_t seed) {
+                               std::uint32_t ka, std::uint32_t seed, bool half = false) {
         const std::string prefix = logical.substr(0, logical.size() - 7u);
         const std::uint64_t kt = k / 16u;
         const std::uint64_t nt = n / 16u;
-        const std::uint32_t words = 16u * ka;
+        const std::uint32_t words = 16u * ka + 8u * half;
         std::vector<std::uint16_t> trellis(static_cast<std::size_t>(kt * nt * words));
         for (std::size_t i = 0; i < trellis.size(); ++i)
             trellis[i] = static_cast<std::uint16_t>((i * 37u + seed) & 0xFFFFu);
@@ -126,8 +126,8 @@ inline bool write_fixture(Fixture& f, const fs::path& dir, bool mcg = false) {
         for (std::uint32_t expert = 0; expert < 4u; ++expert) {
             const std::string base = mlp + "experts." + std::to_string(expert) + ".";
             push_exl3(base + "gate_proj.weight", 256u, kRoutedIntermediate, kGateKa, 200u + expert);
-            push_exl3(base + "up_proj.weight", 256u, kRoutedIntermediate, kUpKa, 300u + expert);
-            push_exl3(base + "down_proj.weight", kRoutedIntermediate, 256u, kDownKa, 100u + expert);
+            push_exl3(base + "up_proj.weight", 256u, kRoutedIntermediate, kUpKa, 300u + expert, mixed);
+            push_exl3(base + "down_proj.weight", kRoutedIntermediate, 256u, mixed ? 3u + expert % 2u : kDownKa, 100u + expert, mixed && expert == 2u);
         }
     }
 

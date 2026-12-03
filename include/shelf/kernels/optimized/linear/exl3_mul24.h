@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <shelf/kernels/optimized/linear/exl3_family/types.h>
 
@@ -34,7 +35,8 @@ hipError_t launch_exl3_mul24_gemm(
     uint32_t k,
     uint32_t splits,
     hipStream_t stream,
-    const uint32_t* active_rows = nullptr);
+    const uint32_t* active_rows = nullptr, bool half = false,
+    const ::shelf::quantization::exl3::RateBlock* row_blocks = nullptr);
 
 hipError_t launch_exl3_mul24_fused_linear(
     const uint16_t* input, uint32_t input_row_stride,
@@ -106,7 +108,8 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     const int8_t* codes, const float* scales, uint32_t code_stride, uint32_t scale_stride_bytes,
     const uint16_t* trellis, uint32_t bits, int8_t* weights_dense, uint32_t* ctl,
     const uint16_t* svh, void* out, uint32_t out_row_stride, uint32_t rows, uint32_t n,
-    uint32_t k, hipStream_t stream, bool split_cols = false);
+    uint32_t k, hipStream_t stream, bool split_cols = false, bool half = false,
+    const ::shelf::quantization::exl3::RateBlock* row_blocks = nullptr);
 
 
 // (128 output columns each).

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/quantization/quant_spec.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <cstdint>
 #include <string>
@@ -39,6 +40,7 @@ struct QuantizedTensorLayout {
     TensorStorageOrder storage_order = TensorStorageOrder::RowMajor;
     std::vector<uint64_t> physical_shape;
     uint64_t k_padded = 0;
+    std::vector<exl3::RateBlock> row_blocks;
 };
 
 struct QuantizedTensorDescriptor {

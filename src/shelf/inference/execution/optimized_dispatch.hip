@@ -659,7 +659,7 @@ bool exl3_prefill_producer_enabled() {
 bool exl3_prefill_rb32_weight_ok(const ::shelf::runtime::WeightSlot& w) {
     return w.encoding == 4u && w.device_ptr == nullptr && w.codes != nullptr &&
            w.exl3_suh != nullptr && w.exl3_svh != nullptr && !w.preshuffled &&
-           !w.exl3_half && !w.plamo_exl3_linear && w.exl3_ka == 4u &&
+           !w.plamo_exl3_linear && (w.exl3_rate_blocks() || w.exl3_half || w.exl3_ka == 4u) &&
            w.experts == 1u && w.output_col_total == 0u && w.output_col_offset == 0u &&
            w.rows != 0u && w.cols != 0u && w.k_padded == w.cols &&
            (w.rows % 128u) == 0u && (w.cols % 128u) == 0u;
@@ -687,7 +687,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
         return Status::invalid_state("exl3 int8 linear: weight_index invalid", __FILE__, __LINE__);
     const ::shelf::runtime::WeightSlot e = ctx.weights[b.weight_index];
     if (e.encoding != 4u || e.device_ptr != nullptr || e.codes == nullptr || e.exl3_suh == nullptr ||
-        e.exl3_svh == nullptr || e.preshuffled || e.exl3_half) {
+        e.exl3_svh == nullptr || e.preshuffled) {
         return Status::invalid_state("exl3 int8 linear: bad weight slot", __FILE__, __LINE__);
     }
     if (e.rows == 0 || e.cols == 0 || e.k_padded != e.cols || (e.cols % 128u) != 0u || (e.rows % 128u) != 0u)
@@ -773,7 +773,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
             (!gdn_producer || !gdn_producer->b1_hybrid);
         const bool super64_fused = super64 && out_bf16 && !plamo_prefill;
         const bool use_dense =
-            !producer && !gdn_producer && !attn_producer && !final_producer &&
+            !e.exl3_rate_blocks() && !e.exl3_half && !producer && !gdn_producer && !attn_producer && !final_producer &&
             super64 && exl3_mul24_use_dense(dense_ok, n_rows, dense_min_rows, ctx.exl3_rowsum_bytes);
         const ::shelf::bf16_t* x = reinterpret_cast<const ::shelf::bf16_t*>(in.ptr) + static_cast<size_t>(r0) * in.row_stride;
         const uint16_t* suh = static_cast<const uint16_t*>(e.exl3_suh);
@@ -782,7 +782,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
             (static_cast<uint64_t>(e.output_col_offset) + static_cast<uint64_t>(r0) * dst.row_stride) * out_elem_bytes;
         const auto out_dtype =
             out_bf16 ? ::shelf::kernel::Exl3OutputDType::BF16 : ::shelf::kernel::Exl3OutputDType::F32;
-        bool fused_linear_ok = fused_small_batch && !use_dense && r0 == 0u && n_rows == rows && out_bf16 && rows <= 16u &&
+        bool fused_linear_ok = !e.exl3_half && fused_small_batch && !use_dense && r0 == 0u && n_rows == rows && out_bf16 && rows <= 16u &&
             (e.exl3_ka == 3u || e.exl3_ka == 4u) && e.output_col_total == 0u && e.output_col_offset == 0u &&
             in.row_stride % 4u == 0u && dst.row_stride % 4u == 0u && producer == nullptr && gdn_producer == nullptr &&
             attn_producer == nullptr && final_producer == nullptr && deferred == nullptr;
@@ -843,7 +843,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
                     codes, scales, code_stride, scale_stride_bytes,
                     static_cast<const uint16_t*>(e.codes), e.exl3_ka,
                     static_cast<int8_t*>(ctx.exl3_dense), ctl, svh, out_ptr, dst.row_stride,
-                    n_rows, n, k, stream, false);
+                    n_rows, n, k, stream, false, e.exl3_half, e.exl3_rate_blocks());
                 if (herr == hipSuccess) {
                     ++launches;
                     done = true;
@@ -995,7 +995,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
             if (herr == hipSuccess)
                 herr = ::shelf::kernel::launch_exl3_mul24_gemm(
                     codes, scales, code_stride, scale_stride_bytes, static_cast<const uint16_t*>(e.codes), e.exl3_ka,
-                    yprime, n_rows, n, k, splits, stream);
+                    yprime, n_rows, n, k, splits, stream, nullptr, e.exl3_half, e.exl3_rate_blocks());
             const bool can_defer = deferred && r0 == 0u && n_rows == rows && n == 5120u &&
                 out_bf16 && e.output_col_total == 0u && !e.plamo_exl3_linear && rows <= 16u;
             if (herr == hipSuccess && can_defer) {
@@ -1245,8 +1245,14 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
     const bool is_plamo = weight.plamo_exl3_linear;
     static const bool generic_enabled = std::getenv("SHELF_EXL3_INT8_ROTATE_F4") == nullptr &&
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
-    const bool grouped_3bit = weight.exl3_ka == 3u;
-    if (!is_plamo && ((!grouped_3bit && weight.exl3_ka != 4u) ||
+    auto valid_proj_weight = [&](const ::shelf::runtime::WeightSlot& w, uint32_t r) {
+        if (r > 16u) return !w.exl3_rate_blocks() && !w.exl3_half && w.exl3_ka == 4u;
+        if (w.exl3_rate_blocks()) return w.exl3_ka == 0u && !w.exl3_half;
+        return w.exl3_half ? (w.exl3_ka >= 2u && w.exl3_ka <= 4u)
+                           : (w.exl3_ka == 3u || w.exl3_ka == 4u);
+    };
+    const bool small_batch_only = weight.exl3_rate_blocks() != nullptr || weight.exl3_half || weight.exl3_ka == 3u;
+    if (!is_plamo && (!valid_proj_weight(weight, 1u) ||
                       ctx.layer_override_count != 0u || !generic_enabled))
         return miss;
     static const bool enabled = [] {
@@ -1269,7 +1275,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
     }();
     const bool use_prefill = is_plamo && prefill_mode != 0u && rows >= prefill_rows &&
         (weight.exl3_ka == 4u || weight.exl3_ka == 5u);
-    if (rows == 0u || (!is_plamo && rows > (grouped_3bit ? 16u : 64u)) || (rows >= 256u && !use_prefill) || input.value().dtype != ValueDType::BF16 ||
+    if (rows == 0u || (!is_plamo && (!valid_proj_weight(weight, rows) || rows > (small_batch_only ? 16u : 64u))) || (rows >= 256u && !use_prefill) || input.value().dtype != ValueDType::BF16 ||
         output.value().dtype != ValueDType::BF16 ||
         ctx.exl3_xrot == nullptr || ctx.exl3_accum == nullptr)
         return miss;
@@ -1277,10 +1283,13 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
         (!is_plamo && rows > 16u && ctx.num_prefill_requests != 0u);
     if (custom_prefill)
         return miss;
-    auto bits_match = [&](uint32_t ka) {
-        return (producer == nullptr && !is_plamo && !use_prefill)
-            ? ::shelf::execution::exl3_grouped_projection_bits_match(weight.exl3_ka, ka, rows)
-            : weight.exl3_ka == ka;
+    const bool allow_mixed_group = !is_plamo && !use_prefill && rows <= 16u &&
+        (producer == nullptr || producer->kernel_id == KernelId::RESIDUAL_ADD);
+    auto bits_match = [&](const ::shelf::runtime::WeightSlot& w) {
+        if (allow_mixed_group)
+            return valid_proj_weight(w, rows);
+        return weight.exl3_ka == w.exl3_ka && weight.exl3_half == w.exl3_half &&
+               weight.exl3_rate_blocks() == w.exl3_rate_blocks();
     };
     uint32_t count = 0u;
     if (is_plamo) {
@@ -1295,14 +1304,15 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
                 b.weight_index >= ctx.weight_count) break;
             const auto& w = ctx.weights[b.weight_index];
             if (w.plamo_exl3_linear || w.encoding != 4u || w.device_ptr != nullptr ||
-                !bits_match(w.exl3_ka) || w.cols != weight.cols || w.k_padded != w.cols || w.experts != 1u ||
+                !bits_match(w) || w.cols != weight.cols || w.k_padded != w.cols || w.experts != 1u ||
                 w.rows == 0u || w.rows % 128u != 0u || w.output_col_total != 0u || w.output_col_offset != 0u ||
-                w.preshuffled || w.exl3_half || !w.codes || !w.exl3_suh || !w.exl3_svh) break;
+                w.preshuffled || !w.codes || !w.exl3_suh || !w.exl3_svh) break;
             ++count;
         }
         if (count < 2u) return miss;
     }
     ::shelf::kernel::PlamoExl3ProjectionGroup group{};
+    ::shelf::kernel::PlamoExl3ProjectionRates proj_rates{};
     group.input = static_cast<const ::shelf::bf16_t*>(input.value().ptr);
     group.rows = rows;
     group.k = weight.cols;
@@ -1317,11 +1327,18 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
             b.output_count != 1u || b.input_slots[0] != binding.input_slots[0] ||
             b.weight_index >= ctx.weight_count) return miss;
         const auto& w = ctx.weights[b.weight_index];
-        if (w.exl3_ka == 3u) group.three_bit_mask |= 1u << j;
+        if (w.exl3_ka == 3u && !w.exl3_half) group.three_bit_mask |= 1u << j;
+        if (!is_plamo) {
+            proj_rates.rate_x2[j] = w.exl3_rate_blocks()
+                ? 0u
+                : static_cast<uint8_t>(2u * w.exl3_ka + (w.exl3_half ? 1u : 0u));
+            proj_rates.rate_blocks[j] = w.exl3_rate_blocks();
+        }
         const uint32_t expected_n = count == 3u && j != 0u ? 512u : weight.rows;
         if (w.plamo_exl3_linear != is_plamo || w.encoding != 4u || w.device_ptr != nullptr ||
-            !bits_match(w.exl3_ka) || w.cols != group.k || (is_plamo && w.rows != expected_n) ||
-            w.output_col_total != 0u || w.preshuffled || w.exl3_half ||
+            !(is_plamo ? (w.exl3_ka == weight.exl3_ka && !w.exl3_half && !w.exl3_rate_blocks()) : bits_match(w)) ||
+            w.cols != group.k || (is_plamo && w.rows != expected_n) ||
+            w.output_col_total != 0u || w.preshuffled ||
             w.codes == nullptr || w.exl3_suh == nullptr || w.exl3_svh == nullptr)
             return miss;
         auto dst = resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
@@ -1374,7 +1391,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
     ::shelf::bf16_t* b1_act = nullptr;
     uint32_t b1_act_stride = 0u;
     if (producer == nullptr && deferred == nullptr && !is_plamo && !use_prefill &&
-        weight.exl3_ka == 4u)
+        rows <= 16u && count == 2u && group.p[0].splits == group.p[1].splits)
         b1_shared_out_swiglu_target(program, first, end, ctx, group, b1_act, b1_act_stride);
     uint32_t launch_count = 0u;
     hipError_t err = hipSuccess;
@@ -1498,7 +1515,8 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
     } else {
         err = ::shelf::kernel::launch_plamo_exl3_projection(group, weight.exl3_ka, stream, &launch_count,
                                                             is_plamo, producer != nullptr,
-                                                            b1_act, b1_act_stride);
+                                                            b1_act, b1_act_stride,
+                                                            is_plamo ? nullptr : &proj_rates);
         if (producer != nullptr) ++launch_count;
     }
     if (err != hipSuccess)
@@ -2430,7 +2448,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_norm_prefill_multi(
             planes[p].codes, planes[p].scales, code_stride, scale_stride_bytes,
             static_cast<const uint16_t*>(w.codes), w.exl3_ka,
             static_cast<int8_t*>(ctx.exl3_dense), ctl, static_cast<const uint16_t*>(w.exl3_svh),
-            targets[p].out_ptr, targets[p].out_stride, n.rows, w.rows, w.cols, stream, false);
+            targets[p].out_ptr, targets[p].out_stride, n.rows, w.rows, w.cols, stream, false, w.exl3_half, w.exl3_rate_blocks());
         if (err != hipSuccess)
             return Status::hip_error("exl3 rb32 multi linear launch", hipGetErrorString(err), __FILE__, __LINE__);
     }
@@ -2838,9 +2856,11 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                     if (resolved.value() == PhysicalResolveStatus::Applicable && elem.rows >= 1u && elem.rows <= 16u &&
                         gw.rows == 17408u && gw.cols == 5120u && uw.rows == 17408u && uw.cols == 5120u &&
                         gw.experts == 1u && uw.experts == 1u && !gw.plamo_exl3_linear && !uw.plamo_exl3_linear &&
-                        w.rows == 5120u && w.cols == 17408u && w.k_padded == w.cols && w.exl3_ka == 4u &&
+                        w.rows == 5120u && w.cols == 17408u && w.k_padded == w.cols &&
+                        (w.exl3_rate_blocks() || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
                         w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
-                        w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled && !w.exl3_half &&
+                        w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled &&
+                        (!w.exl3_half || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
                         !w.output_col_total && !w.output_col_offset && binding &&
                         binding->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                         linear_out.ok() && gate.ok() && linear_out.value().row_domain == gate.value().row_domain &&
@@ -2993,9 +3013,11 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                         sb && mb && sb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                         mb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                          ((w.rows == 5120u && w.cols == 6144u) || qwen_moe) &&
-                         w.k_padded == w.cols && w.exl3_ka == 4u &&
+                         w.k_padded == w.cols &&
+                         (w.exl3_rate_blocks() || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
                         w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
-                        w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled && !w.exl3_half &&
+                        w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled &&
+                        (!w.exl3_half || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
                         !w.output_col_total && !w.output_col_offset && layout.chunk_rows == product.rows) {
                         ::shelf::kernel::Exl3AttnProducer producer{reinterpret_cast<const float*>(product.in0),
                              reinterpret_cast<const ::shelf::bf16_t*>(sigmoid.in0), product.in0_stride,

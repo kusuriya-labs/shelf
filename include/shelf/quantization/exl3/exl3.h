@@ -18,7 +18,7 @@ constexpr uint32_t bits_per_tile(uint32_t ka, bool half) {
 
 constexpr bool layout_valid(uint32_t ka, bool half) {
     if (ka < 1u || ka > 8u) return false;
-    return !half || ka <= 3u;
+    return !half || (ka >= 2u && ka <= 4u);
 }
 
 uint16_t f16_bits_from_f32(float value);

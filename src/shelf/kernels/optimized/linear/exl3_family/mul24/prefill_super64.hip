@@ -298,15 +298,18 @@ __device__ __forceinline__ float x16_g(float v) {
         0x76543210, (int)0xFEDCBA98, false, false));
 }
 
-__device__ __forceinline__ void wdec_strip_4bit_g(
+template <uint32_t RateX2 = 8u>
+__device__ __forceinline__ void wdec_strip_g(
     const uint32_t* __restrict__ trellis, int8_t* __restrict__ dense,
-    uint32_t rt, uint32_t k, uint32_t wave, uint32_t lane) {
-    constexpr uint32_t kWords = 32u, kBits = 1024u;
+    uint32_t rt, uint32_t k, uint32_t wave, uint32_t lane, const ::shelf::quantization::exl3::RateBlock* blocks = nullptr) {
+    const uint32_t rate = RateX2 ? RateX2 : blocks[rt / 8u].rate_x2;
+    const uint32_t kWords = 4u * rate, kBits = 128u * rate;
     const uint32_t ksuper = k >> 6u;
-    const uint32_t base_bit = (lane * 32u + 4u + kBits - 16u) % kBits;
+    const uint32_t base_bit = (lane * 4u * rate + rate / 2u + kBits - 16u) % kBits;
     const uint32_t off = base_bit & 31u;
     const uint32_t i0 = base_bit >> 5u;
-    const uint32_t* const t_row = trellis + static_cast<size_t>(rt) * (k >> 4u) * kWords;
+    if constexpr (!RateX2) trellis += blocks[rt / 8u].word_offset;
+    const uint32_t* const t_row = trellis + static_cast<size_t>(RateX2 ? rt : rt % 8u) * (k >> 4u) * kWords;
     int8_t* const d_row = dense + static_cast<size_t>(rt) * ksuper * 1024u + static_cast<size_t>(lane) * 32u;
     for (uint32_t ks = wave; ks < ksuper; ks += 8u) {
         const uint32_t* const tile0 = t_row + static_cast<size_t>(ks * 4u) * kWords;
@@ -320,7 +323,7 @@ __device__ __forceinline__ void wdec_strip_4bit_g(
             uint32_t packed[2] = {0u, 0u};
             #pragma unroll
             for (uint32_t i = 0u; i < 8u; ++i) {
-                const uint32_t e = off + i * 4u + 16u;
+                const uint32_t e = off + (i * rate + (rate & 1u)) / 2u + 16u;
                 const uint32_t wl = (e - 1u) >> 5u;
                 const uint32_t r = 32u - (e - 32u * wl);
                 const uint32_t lo = wl == 0u ? w0 : (wl == 1u ? w1 : w2);
@@ -366,7 +369,7 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_gemmd_ker
             const uint32_t st = __builtin_amdgcn_readfirstlane(s_v);
             __syncthreads();
             if (st >= 16u) break;
-            wdec_strip_4bit_g(trellis, wshuf, (n0 / 16u) + st, k, wave, lane);
+            wdec_strip_g(trellis, wshuf, (n0 / 16u) + st, k, wave, lane);
             __threadfence();
             __syncthreads();
             if (tid == 0u) __hip_atomic_fetch_add(c + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -512,7 +515,7 @@ __device__ __forceinline__ f8v mma8(i2v a, i2v b, f8v c) {
         true, a, true, b, __builtin_bit_cast(i8v, c), false));
 }
 
-template <int WPE, int GROUP_M, uint32_t RB_FLUSH>
+template <int WPE, int GROUP_M, uint32_t RB_FLUSH, uint32_t RateX2>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE, WPE)))
 exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     const uint8_t* __restrict__ A, const float* __restrict__ Sa,
@@ -520,7 +523,7 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     const uint32_t* __restrict__ trellis, int8_t* __restrict__ W,
     const uint16_t* __restrict__ svh, uint16_t* __restrict__ y, uint32_t y_stride,
     uint32_t* __restrict__ ctl, uint32_t M, uint32_t N, uint32_t K,
-    uint32_t c0, float C) {
+    uint32_t c0, float C, const ::shelf::quantization::exl3::RateBlock* rate_blocks) {
     (void)N;
     uint32_t bm = blockIdx.x, bn = blockIdx.y;
     if (gridDim.x > GROUP_M) {
@@ -546,7 +549,7 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
             const uint32_t st = __builtin_amdgcn_readfirstlane(s_v);
             __syncthreads();
             if (st >= 8u) break;
-            wdec_strip_4bit_g(trellis, W, (n0 / 16u) + st, K, wave, lane);
+            wdec_strip_g<RateX2>(trellis, W, (n0 / 16u) + st, K, wave, lane, rate_blocks);
             __threadfence();
             __syncthreads();
             if (tid == 0u) __hip_atomic_fetch_add(c + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -749,11 +752,12 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     const int8_t* codes, const float* scales, uint32_t code_stride, uint32_t scale_stride_bytes,
     const uint16_t* trellis, uint32_t bits, int8_t* weights_dense, uint32_t* ctl,
     const uint16_t* svh, void* out, uint32_t out_row_stride, uint32_t rows, uint32_t n,
-    uint32_t k, hipStream_t stream, bool split_cols) {
+    uint32_t k, hipStream_t stream, bool split_cols, bool half, const ::shelf::quantization::exl3::RateBlock* rate_blocks) {
     if (rows == 0u) return hipSuccess;
     if (!codes || !scales || !trellis || !weights_dense || !ctl || !svh || !out)
         return hipErrorInvalidValue;
-    if (n == 0u || k == 0u || code_stride < k || out_row_stride < n || bits != 4u ||
+    if (n == 0u || k == 0u || code_stride < k || out_row_stride < n ||
+        (rate_blocks ? bits != 0u || half : (half ? bits < 2u || bits > 4u : bits != 4u)) ||
         (n % 128u) != 0u || (k % 128u) != 0u ||
         (code_stride % 16u) != 0u || (scale_stride_bytes % 4u) != 0u || scale_stride_bytes / 4u < k / 128u ||
         (out_row_stride % 2u) != 0u)
@@ -771,9 +775,18 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     const uint32_t nbp = (nb + parts - 1u) / parts;
     for (uint32_t b0 = 0u; b0 < nb; b0 += nbp) {
         const uint32_t nbc = nb - b0 < nbp ? nb - b0 : nbp;
-        prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u><<<dim3(gm, nbc), 256, 0, stream>>>(
-            reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
-            trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C);
+        auto launch = [&]<uint32_t RateX2>() {
+            prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2><<<dim3(gm, nbc), 256, 0, stream>>>(
+                reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
+                trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks);
+        };
+        switch (rate_blocks ? 0u : 2u * bits + half) {
+            case 0u: launch.template operator()<0u>(); break;
+            case 5u: launch.template operator()<5u>(); break;
+            case 7u: launch.template operator()<7u>(); break;
+            case 8u: launch.template operator()<8u>(); break;
+            case 9u: launch.template operator()<9u>(); break;
+        }
         const hipError_t err = hipGetLastError();
         if (err != hipSuccess) return err;
     }

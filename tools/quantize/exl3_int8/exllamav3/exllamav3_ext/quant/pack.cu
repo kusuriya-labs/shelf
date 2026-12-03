@@ -6,7 +6,7 @@
 #include "../util.cuh"
 #include "codebook.cuh"
 
-template <int K>
+template <int K, bool HalfBit = false>
 __global__ __launch_bounds__(128)
 void pack_trellis_kernel
 (
@@ -14,7 +14,7 @@ void pack_trellis_kernel
     const uint16_t* __restrict__ g_unpacked
 )
 {
-    constexpr int packed_size = 256 * K / 16;
+    constexpr int packed_size = 16 * K + 8 * HalfBit;
     __shared__ uint16_t s_unpacked[256];
     __shared__ uint16_t s_packed[packed_size];
 
@@ -26,19 +26,20 @@ void pack_trellis_kernel
     __syncthreads();
 
     // 16 spans of 16 weights to guarantee alignment for any K
-    const int spans = 16;
+    constexpr int spans = HalfBit ? 8 : 16;
     const int len = 256 / spans;
     if (t < spans)
     {
         int i = len * t;
-        int j = K * t;
+        int j = packed_size / spans * t;
         int k = 32;
         uint32_t buf = 0;
         for (int n = 0; n < len; ++n)
         {
             uint32_t v = (uint32_t) s_unpacked[i];
-            v &= ((1 << K) - 1);
-            k -= K;
+            const int width = K + (HalfBit && (n & 1));
+            v &= ((1 << width) - 1);
+            k -= width;
             buf |= (v << k);
             if (k <= 16)
             {
@@ -67,7 +68,7 @@ void pack_trellis
 (
     at::Tensor packed,
     at::Tensor unpacked,
-    int K
+    int K, bool half_bit
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
@@ -76,7 +77,12 @@ void pack_trellis
     TORCH_CHECK_SHAPES(packed, 0, unpacked, 0, 1);
     TORCH_CHECK_SHAPES(packed, 1, unpacked, 1, 1);
     TORCH_CHECK_SIZE(unpacked, 2, 256);
-    TORCH_CHECK_SIZE(packed, 2, 256 * K / 16);
+    TORCH_CHECK(K >= 1 && K <= 8 && (!half_bit || (K >= 2 && K <= 4)), "invalid pack rate");
+    TORCH_CHECK_DTYPE(packed, kShort);
+    TORCH_CHECK_DTYPE(unpacked, kShort);
+    TORCH_CHECK(packed.device() == unpacked.device() && packed.is_cuda() &&
+                packed.is_contiguous() && unpacked.is_contiguous(), "invalid pack buffers");
+    TORCH_CHECK_SIZE(packed, 2, 16 * K + 8 * half_bit);
 
     int rows = packed.size(0);
     int cols = packed.size(1);
@@ -84,7 +90,9 @@ void pack_trellis
     dim3 blockDim(128);
     dim3 gridDim(rows, cols);
 
-    pack_trellis_kernel_instances[K - 1]<<<gridDim, blockDim, 0, stream>>>
+    const auto alternating = std::array{pack_trellis_kernel<2, true>, pack_trellis_kernel<3, true>, pack_trellis_kernel<4, true>};
+    const auto kernel = half_bit ? alternating[K - 2] : pack_trellis_kernel_instances[K - 1];
+    kernel<<<gridDim, blockDim, 0, stream>>>
     (
         (uint16_t*) packed.data_ptr(),
         (const uint16_t*) unpacked.data_ptr()

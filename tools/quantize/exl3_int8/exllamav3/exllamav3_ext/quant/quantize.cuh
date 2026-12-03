@@ -5,7 +5,7 @@
 
 int64_t exl3_mul1_multiplier();
 
-std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L);
+std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L, bool half_bit = false);
 
 // s0: INT8-exact codebook grid step (round 2 of the W8A8 prefill work). When
 // > 0 the Viterbi search scores codebook values rounded to the int8 grid
@@ -21,7 +21,7 @@ void quantize_tiles
     int K,
     bool mcg,
     bool mul1,
-    double s0
+    double s0, bool half_bit = false
 );
 
 void decode

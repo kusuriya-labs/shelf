@@ -61,8 +61,8 @@ bool exl3_head_layout_valid(const shelf::weights::MatrixWeight& head) {
         (head.cols % 128u) != 0u) {
         return false;
     }
-    if (head.exl3_ka < 1u || head.exl3_ka > 8u ||
-        (head.exl3_half && head.exl3_ka > 3u)) {
+    if ((!head.exl3_rate_blocks.ndim() && head.exl3_ka < 1u) || head.exl3_ka > 8u ||
+        (head.exl3_half && (head.exl3_ka < 2u || head.exl3_ka > 4u))) {
         return false;
     }
     return head.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
@@ -80,7 +80,7 @@ Status proposal_shard_exl3(
                                         __FILE__, __LINE__);
     }
     if (head.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1) {
-        if (head.exl3_half || !buffers.exl3_mul24 || buffers.exl3_codes.ndim() == 0 ||
+        if (!buffers.exl3_mul24 || buffers.exl3_codes.ndim() == 0 ||
             buffers.exl3_scales.ndim() == 0 || buffers.exl3_accum.ndim() == 0) {
             return Status::invalid_argument("proposal shard exl3 int8 workspace is missing",
                                             __FILE__, __LINE__);
@@ -101,7 +101,8 @@ Status proposal_shard_exl3(
             err = shelf::kernel::launch_exl3_mul24_gemm(
                 codes, scales, layout.code_row_stride_bytes, layout.scale_row_stride_bytes,
                 head.codes.data<uint16_t>(), head.exl3_ka, accum, rows, head.rows,
-                head.cols, 1u, stream);
+                head.cols, 1u, stream, nullptr, head.exl3_half,
+                head.exl3_rate_blocks.ndim() ? head.exl3_rate_blocks.data<::shelf::quantization::exl3::RateBlock>() : nullptr);
         }
         if (err == hipSuccess) {
             err = shelf::kernel::launch_exl3_mul24_rotate_out(

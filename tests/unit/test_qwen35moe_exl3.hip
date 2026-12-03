@@ -110,7 +110,7 @@ int main() {
         fs::temp_directory_path(ec) / ("shelf_moe_exl3_" + std::to_string(::getpid()));
     fs::remove_all(root, ec);
     exl3_moe_fixture::Fixture f;
-    if (!exl3_moe_fixture::write_fixture(f, root / "exl3")) {
+    if (!exl3_moe_fixture::write_fixture(f, root / "exl3", false, true)) {
         std::printf("FAIL: fixture write\n");
         return 1;
     }
@@ -142,7 +142,7 @@ int main() {
                   ffn.expert_w2.rows == 256u && ffn.expert_w2.cols == exl3_moe_fixture::kRoutedIntermediate,
               "gate/up/down geometry follows the MoE config");
         check(ffn.expert_gate.exl3_ka == exl3_moe_fixture::kGateKa &&
-                  ffn.expert_up.exl3_ka == exl3_moe_fixture::kUpKa,
+                  ffn.expert_up.exl3_ka == exl3_moe_fixture::kUpKa && ffn.expert_up.exl3_half,
               "gate and up keep their own bit rates");
         check(ffn.expert_gate.codes.data<void>() != ffn.expert_up.codes.data<void>() &&
                   ffn.expert_gate.exl3_suh.data<void>() != ffn.expert_up.exl3_suh.data<void>() &&
@@ -163,6 +163,8 @@ int main() {
         }
         const auto gate_slot = shelf::qwen_hybrid::make_weight_slot(ffn.expert_gate);
         const auto up_slot = shelf::qwen_hybrid::make_weight_slot(ffn.expert_up);
+        check(ffn.expert_w2.exl3_rate_blocks.ndim() == 1u && ffn.expert_w2.codes_batch_stride_bytes == 0,
+              "expert ごとの可変長トレリスを保持する");
         const auto down_slot = shelf::qwen_hybrid::make_weight_slot(ffn.expert_w2);
         check(shelf::execution::validate_host_weight_slot(gate_slot, 0u).ok() &&
                   shelf::execution::validate_host_weight_slot(up_slot, 0u).ok() &&

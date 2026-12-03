@@ -31,14 +31,15 @@ __device__ __forceinline__ float bf16_value(const shelf::bf16_t* p) {
 // Lane l of a 16x16 tile holds stream positions 8l..8l+7: output column l % 16 and the consecutive k rows
 // 8 * (l / 16) .. +7, which is the lane's WMMA operand fragment as decoded. All offsets are compile time for a given
 // BITS (the same decode as the dense kernel). biased[j] = q + 128 in [0, 255].
-template <uint32_t BITS>
-__device__ __forceinline__ void decode_biased(const uint32_t* tile, uint32_t lane, uint32_t (&biased)[8]) {
-    constexpr uint32_t kWords = 8u * BITS;
-    constexpr uint32_t kBits = 256u * BITS;
-    constexpr bool kAlignedWindows = (BITS % 4) == 0;
+template <uint32_t RateX2>
+__device__ __forceinline__ void decode_biased(const uint32_t* tile, uint32_t lane, uint32_t (&biased)[8], uint32_t rate) {
+    constexpr uint32_t BITS = RateX2 / 2u;
+    const uint32_t kWords = 4u * rate;
+    const uint32_t kBits = 128u * rate;
+    constexpr bool kAlignedWindows = RateX2 && (RateX2 % 8u) == 0;
     // The third word is needed when a lane's windows reach past 64 bits of its stream.
     constexpr bool kNeedW2 = kAlignedWindows ? ((((BITS + 16u) % 32u) + 7u * BITS + 16u) > 64u) : true;
-    const uint32_t base_bit = (lane * 8u * BITS + BITS + kBits - 16u) % kBits;
+    const uint32_t base_bit = (lane * 4u * rate + rate / 2u + kBits - 16u) % kBits;
     const uint32_t off = base_bit & 31u;
     const uint32_t i0 = base_bit >> 5u;
     const uint32_t i1 = (i0 + 1u) % kWords;
@@ -53,7 +54,7 @@ __device__ __forceinline__ void decode_biased(const uint32_t* tile, uint32_t lan
             constexpr uint32_t off_c = (BITS + 32u - 16u) % 32u;
             pos = off_c + i * BITS;
         } else {
-            pos = off + i * BITS;
+            pos = off + (i * rate + (rate & 1u)) / 2u;
         }
         const uint32_t e = pos + 16u;
         const uint32_t wl = (e - 1u) >> 5u;
@@ -65,7 +66,7 @@ __device__ __forceinline__ void decode_biased(const uint32_t* tile, uint32_t lan
     }
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK, bool kNMajor>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2, bool kPairK, bool kNMajor>
 __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
     constexpr uint32_t kOutBlock = kOutBlockBase * kNTiles;
     constexpr uint32_t kNTilesPerBlock = kOutBlock / 16u;
@@ -101,6 +102,12 @@ __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
     const uint32_t n_tiles_total = args.out_features / 16u;
     const uint32_t* trellis = static_cast<const uint32_t*>(args.trellis);
 
+    uint32_t rate = RateX2;
+    if constexpr (RateX2 == 0u) {
+        const auto entry = args.expert_rates[args.group_expert[group_index]];
+        rate = entry.rate_x2;
+        trellis += entry.word_offset;
+    }
     const uint32_t k_chunks = args.k / 128u;
     const uint32_t n_tile = blockIdx.x * kNTilesPerBlock + warp * kNTiles;
 
@@ -187,15 +194,17 @@ __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
 #pragma unroll
                     for (uint32_t j = 0u; j < 8u; ++j) acci[g][t][j] = 0;
 
-#pragma unroll
+        // 整数 3 bpw の短い down 射影は 8 タイルを展開してもレジスターに収まる。
+        constexpr uint32_t kTileUnroll = RateX2 == 6u && kNTiles == 2u && !kPairK ? 8u : 2u;
+#pragma unroll (kTileUnroll)
         for (uint32_t ks = 0u; ks < 8u * kNc; ++ks) {
             uint32_t biased[kNTiles][8];
 #pragma unroll
             for (uint32_t t = 0u; t < kNTiles; ++t) {
                 const uint32_t* tile =
                     trellis + (kNMajor ? static_cast<uint64_t>(n_tile + t) * (args.k / 16u) + first_kc * 8u + ks
-                                         : static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * (8u * BITS);
-                decode_biased<BITS>(tile, lane, biased[t]);
+                                         : static_cast<uint64_t>(first_kc * 8u + ks) * n_tiles_total + n_tile + t) * (4u * rate);
+                decode_biased<RateX2>(tile, lane, biased[t], rate);
             }
 #pragma unroll
             for (uint32_t g = 0u; g < kGroups; ++g) {
@@ -300,38 +309,38 @@ __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
     }
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK, bool kNMajor>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2, bool kPairK, bool kNMajor>
 __global__ __launch_bounds__(kThreads)
-__attribute__((amdgpu_num_vgpr(184)))
+
 void gemm_mul24_grouped_kernel(Exl3GemmArgs args) {
-    gemm_mul24_grouped_body<kGroups, kNTiles, BITS, kPairK, kNMajor>(args);
+    gemm_mul24_grouped_body<kGroups, kNTiles, RateX2, kPairK, kNMajor>(args);
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK, bool kNMajor>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2, bool kPairK, bool kNMajor>
 __global__ __launch_bounds__(kThreads)
-__attribute__((amdgpu_num_vgpr(120)))
+
 void gemm_mul24_grouped_kernel_gate(Exl3GemmArgs args) {
-    gemm_mul24_grouped_body<kGroups, kNTiles, BITS, kPairK, kNMajor>(args);
+    gemm_mul24_grouped_body<kGroups, kNTiles, RateX2, kPairK, kNMajor>(args);
 }
 
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS, bool kPairK, bool kNMajor = false>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2, bool kPairK, bool kNMajor = false>
 hipError_t launch_one(const Exl3GemmArgs& args, dim3 grid, hipStream_t stream) {
     if constexpr (kNTiles == 1u)
-        gemm_mul24_grouped_kernel_gate<kGroups, kNTiles, BITS, kPairK, kNMajor>
+        gemm_mul24_grouped_kernel_gate<kGroups, kNTiles, RateX2, kPairK, kNMajor>
             <<<grid, kThreads, 0, stream>>>(args);
     else
-        gemm_mul24_grouped_kernel<kGroups, kNTiles, BITS, kPairK, kNMajor>
+        gemm_mul24_grouped_kernel<kGroups, kNTiles, RateX2, kPairK, kNMajor>
             <<<grid, kThreads, 0, stream>>>(args);
     return hipGetLastError();
 }
 
 // The N-major tile order exists only for the 3/4-bit planes the CPU MoE path shares. A
 // separate instantiation keeps the canonical kernels' code unchanged.
-template <uint32_t kGroups, uint32_t kNTiles, uint32_t BITS>
+template <uint32_t kGroups, uint32_t kNTiles, uint32_t RateX2>
 hipError_t launch_nmajor(const Exl3GemmArgs& args, dim3 grid, hipStream_t stream, bool pair_k) {
-    if constexpr (BITS == 3u || BITS == 4u)
-        return pair_k ? launch_one<kGroups, kNTiles, BITS, true, true>(args, grid, stream)
-                      : launch_one<kGroups, kNTiles, BITS, false, true>(args, grid, stream);
+    if constexpr (RateX2 == 6u || RateX2 == 8u)
+        return pair_k ? launch_one<kGroups, kNTiles, RateX2, true, true>(args, grid, stream)
+                      : launch_one<kGroups, kNTiles, RateX2, false, true>(args, grid, stream);
     else
         return hipErrorInvalidValue;
 }
@@ -346,15 +355,19 @@ hipError_t launch_bits(const Exl3GemmArgs& args, dim3 grid, hipStream_t stream) 
         if (args.nmajor) return launch_nmajor<kGroups, kNTiles, B>(args, grid, stream, pair_k); \
         return pair_k ? launch_one<kGroups, kNTiles, B, true>(args, grid, stream) \
                       : launch_one<kGroups, kNTiles, B, false>(args, grid, stream);
-    switch (args.ka) {
-        SHELF_MUL24_BITS(1u);
+    switch (args.expert_rates ? 0u : 2u * args.ka + args.half) {
+        SHELF_MUL24_BITS(0u);
         SHELF_MUL24_BITS(2u);
-        SHELF_MUL24_BITS(3u);
         SHELF_MUL24_BITS(4u);
         SHELF_MUL24_BITS(5u);
         SHELF_MUL24_BITS(6u);
         SHELF_MUL24_BITS(7u);
         SHELF_MUL24_BITS(8u);
+        SHELF_MUL24_BITS(9u);
+        SHELF_MUL24_BITS(10u);
+        SHELF_MUL24_BITS(12u);
+        SHELF_MUL24_BITS(14u);
+        SHELF_MUL24_BITS(16u);
         default: return hipErrorInvalidValue;
     }
 #undef SHELF_MUL24_BITS
@@ -531,7 +544,13 @@ hipError_t launch_exl3_grouped_swiglu_activate(
 
 hipError_t launch_exl3_mul24_grouped(const Exl3GemmArgs& args, uint32_t n_tiles, uint32_t grid_x,
                                      uint32_t grid_z, hipStream_t stream) {
-    if (args.half != 0u || args.group_expert == nullptr || (n_tiles != 1u && n_tiles != 2u)) return hipErrorInvalidValue;
+    if (args.group_expert == nullptr || (n_tiles != 1u && n_tiles != 2u)) return hipErrorInvalidValue;
+    if (args.expert_rates) {
+        if (args.ka || args.half || args.trellis_batch_stride) return hipErrorInvalidValue;
+    } else if (args.ka > 8u || args.half > 1u ||
+               !quantization::exl3::exl3_valid_rate_x2(2u * args.ka + args.half)) {
+        return hipErrorInvalidValue;
+    }
     const dim3 grid(grid_x, 1u, grid_z);
     return n_tiles == 2u ? launch_groups<2u>(args, grid, stream) : launch_groups<1u>(args, grid, stream);
 }

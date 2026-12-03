@@ -124,10 +124,10 @@ struct QtLaunch
     int blocks_per_sm;
 };
 
-static QtLaunch qt_launch(int device, int K, int cb, int L)
+static QtLaunch qt_launch(int device, int K, int cb, int L, bool half_bit)
 {
     const auto* props = at::cuda::getDeviceProperties(device);
-    const bool optimized = quantize_tiles_use_optimized(props->major, props->minor, K, cb);
+    const bool optimized = !half_bit && quantize_tiles_use_optimized(props->major, props->minor, K, cb);
     const int edges = 65536 >> K;
     // Q2's two 16,384-entry arrays alone consume 64 KiB. Keep them in the
     // existing global scratch so the tile state also fits in RDNA's LDS.
@@ -139,6 +139,14 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
     const auto& instances = optimized ? quantize_tiles_optimized_instances : quantize_tiles_kernel_instances;
     const auto& instances_l160 = optimized ? quantize_tiles_optimized_instances_l160 : quantize_tiles_kernel_instances_l160;
     auto kernel = L == 256 ? instances[K - 1 + 8 * cb] : instances_l160[K - 1];
+    if (half_bit) {
+        TORCH_CHECK(cb == 2 && L == 256 && EXL3_MUL1_MULT == 0xDCD12Du && K >= 2 && K <= 4,
+                    "invalid alternating mul24 trellis");
+        const fp_quantize_tiles_kernel alternating[] = {
+            quantize_tiles_kernel<2, 2, 256, true>, quantize_tiles_kernel<3, 2, 256, true>,
+            quantize_tiles_kernel<4, 2, 256, true>};
+        kernel = alternating[K - 2];
+    }
     cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
     cudaFuncAttributes attr;
     cuda_check(cudaFuncGetAttributes(&attr, kernel));
@@ -149,12 +157,12 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
 
 // For the Python scratch allocation: whether the dense specialization runs for this configuration
 // (byte / bit history layout) and the number of tiles one wave keeps resident
-std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L)
+std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bool mul1, int L, bool half_bit)
 {
     const c10::cuda::CUDAGuard device_guard(device);
     TORCH_CHECK(K >= 1 && K <= 8, "quantize_tiles_scratch: K must be 1..8");
     TORCH_CHECK(L == 256 || (L == 160 && mul1), "quantize_tiles_scratch: length 160 requires the mul1 codebook");
-    auto launch = qt_launch(device, K, mul1 ? 2 : mcg ? 1 : 0, L);
+    auto launch = qt_launch(device, K, mul1 ? 2 : mcg ? 1 : 0, L, half_bit);
     return {launch.optimized, (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device)};
 }
 
@@ -169,7 +177,7 @@ void quantize_tiles
     int K,
     bool mcg,
     bool mul1,
-    double s0
+    double s0, bool half_bit
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(input_tiles.device());
@@ -202,7 +210,7 @@ void quantize_tiles
     if (mcg) cb = 1;
     if (mul1) cb = 2;
     TORCH_CHECK(L == 256 || cb == 2, "quantize_tiles length 160 requires the mul1 codebook");
-    const auto launch = qt_launch(device, K, cb, L);
+    const auto launch = qt_launch(device, K, cb, L, half_bit);
     const bool optimized = launch.optimized;
     const auto kernel = launch.kernel;
     const int num_threads = launch.num_threads;

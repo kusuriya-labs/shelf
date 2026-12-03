@@ -30,6 +30,8 @@ KERNELS = {
     "src/shelf/kernels/optimized/attention/paged_prefill.hip": "attention_paged_prefill_",
     "src/shelf/kernels/optimized/linear/mxfp4.hip": "gemm_mxfp4_",
     "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip": "exl3_mul24_prefill_",
+    "src/shelf/kernels/optimized/linear/exl3_family/mul24/decode.hip": "exl3_mul24_gemm_kernel",
+    "src/shelf/kernels/fused/exl3/grouped.hip": "gemm_mul24_grouped_kernel",
     "src/shelf/kernels/fused/exl3/rotate_quantize.hip": "exl3_mul24_",
     "src/shelf/kernels/optimized/linear/bf16.hip": "gemm_bf16_wmma_smallm_",
     "src/shelf/models/inkling2/gpu_ops.hip": "inkling2_",
@@ -64,6 +66,8 @@ LIMITS = {
     "attention_paged_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_mxfp4_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "exl3_mul24_prefill_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "exl3_mul24_gemm_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "gemm_mul24_grouped_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "exl3_mul24_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "gemm_bf16_wmma_smallm_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "inkling2_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
@@ -146,6 +150,10 @@ def analyze(source, command, workdir, keep):
         Path(asm_path).unlink(missing_ok=True)
     else:
         print(f"  asm: {asm_path}")
+    return metadata_rows(text), None
+
+
+def metadata_rows(text):
     rows = []
     for block in re.findall(r"  - \.args:.*?\.wavefront_size: \d+", text, re.S):
         got = {}
@@ -159,12 +167,26 @@ def analyze(source, command, workdir, keep):
     for row, name in zip(rows, names):
         m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()", name)
         row["short"] = m.group(1) if m else name
-    return rows, None
+    return rows
+
+
+def quantizer_metadata(extension, compiler, build_dir):
+    bindir = Path(compiler).resolve().parent
+    with tempfile.TemporaryDirectory(dir=build_dir) as tmp:
+        fatbin, image = Path(tmp) / "device.bundle", Path(tmp) / "gfx1201.hsaco"
+        subprocess.run([bindir / "llvm-objcopy", "--dump-section", f".hip_fatbin={fatbin}",
+                        extension, Path(tmp) / "extension.so"], check=True)
+        subprocess.run([bindir / "clang-offload-bundler", "--unbundle", "--type=o",
+                        "--targets=hip-amdgcn-amd-amdhsa--gfx1201", f"--input={fatbin}", f"--output={image}"],
+                       check=True)
+        notes = subprocess.check_output([bindir / "llvm-readobj", "--notes", image], text=True)
+    return metadata_rows(notes)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", default="build")
+    ap.add_argument("--quantizer-extension", type=Path, help="gfx1201 用量子化拡張の ISA も検査")
     ap.add_argument("--list", action="store_true", help="全 kernel の資源値を表示")
     ap.add_argument("--keep-asm", action="store_true", help="assembly を残してパスを表示")
     args = ap.parse_args()
@@ -207,6 +229,23 @@ def main():
                   f"{'' if not bad else '  <-- ' + ','.join(bad)}")
             if bad:
                 failures.append(f"{source}: {row['short']} が契約超過 {bad}")
+
+    if args.quantizer_extension:
+        source = "src/shelf/kernels/optimized/linear/exl3_family/mul24/decode.hip"
+        command = build_command(compile_db, source, build_dir)
+        if not command:
+            failures.append("量子化拡張の検査に必要な ROCm コンパイラが見つかりません")
+        else:
+            rows = quantizer_metadata(args.quantizer_extension, command[0], build_dir)
+            for name in ("pack_trellis_kernel", "quantize_tiles_kernel"):
+                kernels = [row for row in rows if row["short"] == name]
+                if not kernels:
+                    failures.append(f"{name}: ISA メタデータがありません")
+                for row in kernels:
+                    fields = ("vgpr_spill", "sgpr_spill", "private")
+                    if any(row.get(k) != 0 for k in fields):
+                        failures.append(f"{row['name']}: {[(k, row.get(k)) for k in fields]}")
+                print(f"{name}: {len(kernels)} 個の特殊化を検査")
 
     if failures:
         print("", file=sys.stderr)

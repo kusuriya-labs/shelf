@@ -661,14 +661,15 @@ Result<MatrixWeight> load_quantized_view(
                 __LINE__);
         }
         const uint32_t ka = v.exl3_ka;
-        if (ka < 1u || ka > 8u || (v.exl3_half && ka > 3u)) {
+        const bool mixed = !v.row_blocks.empty();
+        if (!mixed && (ka < 1u || ka > 8u || (v.exl3_half && (ka < 2u || ka > 4u)))) {
             return Status::invalid_argument(
                 ("exl3 bit rate is invalid: " + name).c_str(), __FILE__, __LINE__);
         }
         const uint64_t words = 16u * ka + (v.exl3_half ? 8u : 0u);
         const uint64_t kt = kp / 16u;
         const uint64_t nt = m / 16u;
-        const uint64_t trellis_bytes = kt * nt * words * 2u;
+        const uint64_t trellis_bytes = mixed ? v.row_blocks.back().word_offset * 4u : kt * nt * words * 2u;
         auto st = expect_bytes(name + " trellis", v.codes, trellis_bytes);
         if (!st.ok()) return st;
         st = expect_bytes(name + " suh", v.suh, kp * 2u);
@@ -688,6 +689,16 @@ Result<MatrixWeight> load_quantized_view(
                                            static_cast<std::size_t>(words * 2u)};
         std::vector<std::size_t> cstrides = {static_cast<std::size_t>(codes_row_bytes),
                                              static_cast<std::size_t>(words * 2u), 1u};
+        if (mixed) {
+            cshape = {v.codes.size};
+            cstrides = {1u};
+            const size_t bytes = v.row_blocks.size() * sizeof(quantization::exl3::RateBlock);
+            w.exl3_rate_blocks = alloc_bytes(bytes, {bytes}, {1u}, arena);
+            if (!w.exl3_rate_blocks.ndim())
+                return Status::insufficient_memory("EXL3 row block table", __FILE__, __LINE__);
+            st = copy_to_device_blocking(w.exl3_rate_blocks.data<void>(), v.row_blocks.data(), bytes, stream);
+            if (!st.ok()) return st;
+        }
         w.codes = alloc_bytes(v.codes.size, cshape, cstrides, arena);
         if (w.codes.ndim() == 0) {
             return Status::insufficient_memory(
@@ -703,18 +714,19 @@ Result<MatrixWeight> load_quantized_view(
             return Status::unsupported(
                 ("exl3 codebook is not mul24: " + name).c_str(), __FILE__, __LINE__);
         }
-        if (v.exl3_half) {
-            return Status::unsupported(
-                ("exl3 mul24 supports integer bit rates only: " + name).c_str(), __FILE__, __LINE__);
+        std::vector<uint16_t> resident;
+        const void* payload = v.codes.data;
+        if (!mixed) {
+            resident.resize(trellis_bytes / 2u);
+            if (!quantization::exl3::exl3_tiles_to_nmajor_rate_x2(
+                    static_cast<const uint16_t*>(v.codes.data), kt, nt, 2u * ka + v.exl3_half, resident.data(),
+                    std::max(1u, std::thread::hardware_concurrency()))) {
+                return Status::invalid_argument(
+                    ("exl3 tile repack failed: " + name).c_str(), __FILE__, __LINE__);
+            }
+            payload = resident.data();
         }
-        std::vector<uint16_t> resident(trellis_bytes / 2u);
-        if (!quantization::exl3::exl3_tiles_to_nmajor(
-                static_cast<const uint16_t*>(v.codes.data), kt, nt, ka, resident.data(),
-                std::max(1u, std::thread::hardware_concurrency()))) {
-            return Status::invalid_argument(
-                ("exl3 tile repack failed: " + name).c_str(), __FILE__, __LINE__);
-        }
-        st = copy_to_device(w.codes.data<void>(), resident.data(), trellis_bytes, stream);
+        st = copy_to_device(w.codes.data<void>(), payload, trellis_bytes, stream);
         if (st.ok()) {
             const hipError_t synced = hipStreamSynchronize(stream);
             if (synced != hipSuccess)
@@ -1154,6 +1166,91 @@ Result<MatrixWeight> load_bf16_matrix(
         return Status::unsupported("partition axis for raw bf16 matrix must be 0 or 1",
                                    __FILE__, __LINE__);
     }
+    return w;
+}
+
+Result<MatrixWeight> load_exl3_expert_plane(
+    const QuantizedModelReader& reader, const std::vector<std::string>& names, uint32_t rows,
+    uint32_t cols, gpu::GpuArena& arena, hipStream_t stream) {
+    using quantization::exl3::RateBlock;
+    if (names.empty() || names.size() > UINT32_MAX || !rows || !cols || rows % 128u || cols % 128u)
+        return Status::invalid_argument("invalid EXL3 expert dimensions", __FILE__, __LINE__);
+    const size_t experts = names.size();
+    const size_t tiles = size_t(cols / 16u) * (rows / 16u);
+    if (tiles > SIZE_MAX / 256u || experts > SIZE_MAX / (2ull * std::max(rows, cols)))
+        return Status::overflow("EXL3 expert dimensions", __FILE__, __LINE__);
+    std::vector<QuantizedTensorView> views;
+    views.reserve(experts);
+    std::vector<RateBlock> table(experts + 1u);
+    bool mixed = false;
+    for (size_t e = 0; e < experts; ++e) {
+        auto resolved = reader.resolve(names[e]);
+        if (!resolved.ok()) return resolved.status();
+        views.push_back(resolved.release());
+        const auto& v = views.back();
+        const uint32_t rate = 2u * v.exl3_ka + v.exl3_half;
+        if (v.encoding != QuantizedEncoding::Exl3 || !v.row_blocks.empty() ||
+            v.logical_shape.size() != 2 || v.logical_shape[0] != rows || v.logical_shape[1] != cols ||
+            v.k_padded != cols || v.exl3_ka > 8u || !quantization::exl3::exl3_valid_rate_x2(rate) ||
+            !v.codes.data || v.codes.size != tiles * 16u * rate ||
+            !v.suh.data || v.suh.size != 2ull * cols || !v.svh.data || v.svh.size != 2ull * rows ||
+            !v.marker.data || v.marker.size != 4u)
+            return Status::invalid_argument(("invalid EXL3 expert: " + names[e]).c_str(), __FILE__, __LINE__);
+        uint32_t multiplier;
+        std::memcpy(&multiplier, v.marker.data, 4u);
+        if (multiplier != quantization::exl3::kExl3Mul24Multiplier)
+            return Status::unsupported(("EXL3 expert codebook is not mul24: " + names[e]).c_str(), __FILE__, __LINE__);
+        table[e].rate_x2 = rate;
+        mixed |= rate != table[0].rate_x2;
+        if (table[e].word_offset > SIZE_MAX / 4u - v.codes.size / 4u)
+            return Status::overflow("EXL3 expert payload size", __FILE__, __LINE__);
+        table[e+1].word_offset = table[e].word_offset + v.codes.size / 4u;
+    }
+
+    MatrixWeight w;
+    w.encoding = MatrixEncoding::Exl3;
+    w.experts = static_cast<uint32_t>(experts);
+    w.rows = rows;
+    w.cols = w.k_padded = cols;
+    w.exl3_suh_batch_stride_bytes = 2ull * cols;
+    w.exl3_svh_batch_stride_bytes = 2ull * rows;
+    w.exl3_marker_batch_stride_bytes = 4u;
+    const size_t bytes = table.back().word_offset * 4u;
+    if (mixed) {
+        w.codes = alloc_bytes(bytes, {bytes}, {1u}, arena);
+        const size_t meta = table.size() * sizeof(RateBlock);
+        w.exl3_rate_blocks = alloc_bytes(meta, {meta}, {1u}, arena);
+        if (!w.exl3_rate_blocks.ndim())
+            return Status::insufficient_memory("EXL3 expert rate table", __FILE__, __LINE__);
+        auto st = copy_to_device_blocking(w.exl3_rate_blocks.data<void>(), table.data(), meta, stream);
+        if (!st.ok()) return st;
+    } else {
+        w.exl3_ka = views[0].exl3_ka;
+        w.exl3_half = views[0].exl3_half;
+        const auto stride = views[0].codes.size;
+        w.codes_batch_stride_bytes = stride;
+        const uint64_t row_bytes = uint64_t(rows) * table[0].rate_x2;
+        if (row_bytes > UINT32_MAX) return Status::overflow("EXL3 expert row stride", __FILE__, __LINE__);
+        w.codes_row_stride_bytes = static_cast<uint32_t>(row_bytes);
+        w.codes = alloc_bytes(bytes, {experts, stride}, {stride, 1u}, arena);
+    }
+    w.exl3_suh = alloc_tensor({experts, cols}, {cols, 1u}, arena);
+    w.exl3_svh = alloc_tensor({experts, rows}, {rows, 1u}, arena);
+    w.exl3_marker = alloc_bytes(experts * 4u, {experts, 4u}, {4u, 1u}, arena);
+    if (!w.codes.ndim() || !w.exl3_suh.ndim() || !w.exl3_svh.ndim() || !w.exl3_marker.ndim())
+        return Status::insufficient_memory("EXL3 expert plane", __FILE__, __LINE__);
+    for (size_t e = 0; e < experts; ++e) {
+        const auto& v = views[e];
+        auto st = copy_to_device(w.codes.data<uint32_t>() + table[e].word_offset, v.codes.data, v.codes.size, stream);
+        if (!st.ok()) return st;
+        st = copy_to_device(w.exl3_suh.data<uint16_t>() + e * cols, v.suh.data, v.suh.size, stream);
+        if (!st.ok()) return st;
+        st = copy_to_device(w.exl3_svh.data<uint16_t>() + e * rows, v.svh.data, v.svh.size, stream);
+        if (!st.ok()) return st;
+        st = copy_to_device(w.exl3_marker.data<uint32_t>() + e, v.marker.data, v.marker.size, stream);
+        if (!st.ok()) return st;
+    }
+    apply_default_compute_spec(w);
     return w;
 }
 

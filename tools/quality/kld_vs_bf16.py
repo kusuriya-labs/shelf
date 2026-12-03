@@ -48,6 +48,7 @@ def run(args):
            'environment': {k: v for k, v in sorted(os.environ.items()) if k.startswith(('SHELF_', 'HIPBLASLT_', 'ROCR_', 'HIP_VISIBLE_', 'LD_'))},
            'cases': []}
     all_kl, matches = [], []
+    ref_nll, model_nll = [], []
     with tempfile.TemporaryDirectory(prefix='shelf-bf16-kld-', dir=args.tmpdir) as tmp:
         tmp = Path(tmp)
         for case in cases:
@@ -99,6 +100,12 @@ def run(args):
                     top = int(np.argmax(p) == np.argmax(q))
                     p -= p.max(); q -= q.max()
                     p -= np.log(np.exp(p).sum()); q -= np.log(np.exp(q).sum())
+                    if i + 1 < len(ids):
+                        token = np.searchsorted(vocab, target)
+                        if token == len(vocab) or vocab[token] != target:
+                            raise ValueError(f'{name}: 正解トークンが有効語彙にありません')
+                        ref_nll.append(-p[token])
+                        model_nll.append(-q[token])
                     kl = float(np.sum(np.exp(p) * (p - q)))
                     if kl < -1e-10 or not np.isfinite(kl):
                         raise ValueError(f'{name}: KLD 不正')
@@ -111,8 +118,13 @@ def run(args):
     if len(all_kl) != 2632 or len(out['cases']) != 8:
         raise ValueError('主 case の数または位置数が不正')
     out.update(positions=len(all_kl), mean_kld=float(np.mean(all_kl)), top1_agreement=float(np.mean(matches)), elapsed_seconds=time.monotonic()-start)
-    output = ROOT / 'docs/perf/quality-bf16' / (args.name + '.json')
+    out.update(ppl_positions=len(model_nll), reference_ppl=float(np.exp(np.mean(ref_nll))),
+               candidate_ppl=float(np.exp(np.mean(model_nll))))
+    output = args.output or ROOT / 'docs/perf/quality-bf16' / (args.name + '.json')
     output.write_text(json.dumps(out, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
+    if args.output:
+        print(json.dumps({k:out[k] for k in ("mean_kld", "top1_agreement", "candidate_ppl", "reference_ppl")}))
+        return
     reports = []
     for path in sorted(output.parent.glob('*.json')):
         obj = json.loads(path.read_text())
@@ -124,6 +136,7 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, epilog='R9700 の B 構成は約196秒（実測1回）。実測値を results.md に記録します。GPU lock はシェルラッパで取得します。')
     p.add_argument('name', help='結果ファイルに使う構成名（英数字、ハイフン、下線）')
+    p.add_argument('--output', type=Path, help='測定結果を指定ファイルに保存')
     p.add_argument('--bench', type=Path, default=ROOT/'build-bf16-kld/shelf-bench')
     p.add_argument('--model', type=Path, default=MODEL)
     p.add_argument('--data', type=Path, default=DATA)

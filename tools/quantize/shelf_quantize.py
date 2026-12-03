@@ -1,6 +1,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -60,6 +61,26 @@ def convert(args):
     env.update(SHELF_QUANTIZE_SEED=str(args.seed), OMP_NUM_THREADS=str(args.threads))
     cmd = [sys.executable, EXT / 'convert.py', '-i', args.model, '-o', args.output,
            '-w', args.work, '-b', args.bpw, '-cb', 'mul1']
+    projections = {}
+    for rule in args.projection_bpw:
+        name, value = rule.split("=", 1)
+        rate = float(value)
+        if name not in ("gate", "up", "down") or name in projections or rate not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
+            raise ValueError(f"射影レートの指定が不正です: {rule}")
+        projections[name] = rate
+    if projections:
+        cmd.extend(["--projection-bpw", json.dumps(projections)])
+    if args.heat_alloc:
+        cmd.append("--heat-alloc")
+    if args.expert_heat:
+        heat = json.loads(args.expert_heat.read_text())
+        if not isinstance(heat, dict) or not heat or any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in heat.values()):
+            raise ValueError("expert の頻度は非負の有限数で指定してください")
+        cmd.extend(["--expert-heat", json.dumps(heat)])
+    if args.rowblk_mixed:
+        if args.bpw not in (2.5, 3.5, 4.5) and not any(v in (2.5, 3.5, 4.5) for v in projections.values()):
+            raise ValueError("行ブロック配分には半ビットの目標レートを指定してください")
+        cmd.append("--rowblk-mixed")
     for option, value in [('-cd', args.calibration), ('-cr', args.cal_rows), ('-cc', args.cal_cols)]:
         if value is not None:
             cmd.extend([option, value])
@@ -78,6 +99,8 @@ def convert(args):
     run(sys.executable, QUANT / 'validate_exl3.py', args.output)
     report = {'model': str(args.model.resolve()), 'output': str(args.output.resolve()),
               'work': str(args.work.resolve()), 'bpw': args.bpw, 'ngram': args.ngram,
+              'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
+              'heat_alloc': args.heat_alloc, 'expert_heat': str(args.expert_heat) if args.expert_heat else None,
               'ngram_model_family': args.ngram_model_family, 'threads': args.threads,
               'seed': args.seed, 'calibration': str(args.calibration.resolve()) if args.calibration else 'bundled',
               'cal_rows': args.cal_rows or 250, 'cal_cols': args.cal_cols or 2048,
@@ -112,6 +135,12 @@ def main():
     for name in ('model', 'output', 'work'):
         c.add_argument('--' + name, type=Path, required=True)
     c.add_argument('--bpw', type=float, required=True)
+    c.add_argument('--projection-bpw', metavar='射影=bpw', action='append', default=[],
+                   help='gate、up、down のレートを個別に指定。繰り返し指定できます')
+    c.add_argument('--rowblk-mixed', action='store_true', help='128 出力行ごとに再構成誤差でビットを配分')
+    heat = c.add_mutually_exclusive_group()
+    heat.add_argument('--heat-alloc', action='store_true', help='校正コーパスのルーティング回数で expert に配分')
+    heat.add_argument('--expert-heat', type=Path, help='expert の完全名から頻度を引く JSON ファイル')
     c.add_argument('--ngram', choices=['none', 'ngram4', 'ngram5'], default='none')
     c.add_argument('--ngram-model-family', choices=['auto', 'hy4', 'qwen4exp'], default='auto')
     c.add_argument('--threads', type=int, default=8)

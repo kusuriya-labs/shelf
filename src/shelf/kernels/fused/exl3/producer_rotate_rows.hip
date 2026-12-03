@@ -38,7 +38,7 @@ __global__ void __launch_bounds__(128) attn_rotate_rows(
     __shared__ float wave_peak[4];
     const uint32_t t = threadIdx.x, row = blockIdx.x, g = blockIdx.y, col = g * 128u + t;
     const float gate = bf16_to_f32(p.gate[static_cast<size_t>(row) * p.gate_stride + col]);
-    const float sigmoid = 1.0f / (1.0f + expf(-gate));
+    const float sigmoid = 1.0f / (1.0f + __expf(-gate));
     const float product = __bfloat162float(__float2bfloat16(p.input[static_cast<size_t>(row) * p.input_stride + col] * sigmoid));
     float v = product * f16_bits_to_f32(suh[col]);
     v = fwht128_smem(v, smem, t) * kInvSqrt128;

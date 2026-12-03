@@ -141,6 +141,7 @@ private:
         add(w.scales);
         add(w.row_ref);
         add(w.compute_codes);
+        add(w.exl3_rate_blocks);
         add(w.compute_scales_bf16);
         add(w.exl3_suh);
         add(w.exl3_svh);
@@ -427,6 +428,7 @@ private:
         add(w.scales);
         add(w.row_ref);
         add(w.compute_codes);
+        add(w.exl3_rate_blocks);
         add(w.compute_scales_bf16);
         add(w.exl3_suh);
         add(w.exl3_svh);
@@ -947,6 +949,7 @@ private:
         add(w.scales);
         add(w.row_ref);
         add(w.compute_codes);
+        add(w.exl3_rate_blocks);
         add(w.compute_scales_bf16);
         add(w.exl3_suh);
         add(w.exl3_svh);

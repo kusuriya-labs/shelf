@@ -53,6 +53,8 @@ RT::WeightSlot make_weight_slot(const W::MatrixWeight& w) {
         s.compute_codes = w.compute_codes.ndim() != 0 ? w.compute_codes.data<void>() : nullptr;
         s.compute_scales_bf16 =
             w.compute_scales_bf16.ndim() != 0 ? w.compute_scales_bf16.data<void>() : nullptr;
+        if (w.exl3_rate_blocks.ndim())
+            s.compute_codes = w.exl3_rate_blocks.data<void>();
         s.exl3_ka = w.exl3_ka;
         s.exl3_half = w.exl3_half ? 1u : 0u;
         s.codes_row_stride_bytes = w.codes_row_stride_bytes;

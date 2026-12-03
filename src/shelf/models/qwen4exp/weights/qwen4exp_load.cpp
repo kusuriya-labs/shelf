@@ -817,7 +817,7 @@ Result<MatrixWeight> load_expert_matrix_tp(const qqb::QuantizedModelReader& read
         if (v->encoding == qqm::QuantizedEncoding::Exl3) {
             const std::uint32_t ka = v->exl3_ka;
             const bool half = v->exl3_half;
-            if (ka < 1u || ka > 8u || (half && ka > 3u)) {
+            if (ka < 1u || ka > 8u || (half && (ka < 2u || ka > 4u))) {
                 return Status::invalid_argument(
                     ("Qwen4Exp expert bit rate is invalid: " + name).c_str(), __FILE__,
                     __LINE__);
@@ -1076,9 +1076,16 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
             ("Qwen4Exp expert logical shape differs from the config: " + first_name).c_str(),
             __FILE__, __LINE__);
     }
+    if (host_experts == 0u) {
+        std::vector<std::string> names;
+        names.reserve(local_experts);
+        for (uint32_t e = 0; e < local_experts; ++e)
+            names.push_back(prefix + "mlp.experts." + std::to_string(expert_begin + e) + "." + projection + ".weight");
+        return shelf::weights::load_exl3_expert_plane(reader, names, n, k, arena, stream);
+    }
     const std::uint32_t ka = view.exl3_ka;
     const bool half = view.exl3_half;
-    if (ka < 1u || ka > 8u || (half && ka > 3u)) {
+    if (ka < 1u || ka > 8u || (half && (ka < 2u || ka > 4u))) {
         return Status::invalid_argument(
             ("Qwen4Exp expert bit rate is invalid: " + first_name).c_str(), __FILE__,
             __LINE__);
@@ -1255,11 +1262,6 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
     if (host_experts != 0u && !host_allocated) {
         Status st = allocate_host_planes();
         if (!st.ok()) return st;
-    }
-    if (half) {
-        return Status::unsupported(
-            ("Qwen4Exp mul24 expert supports integer bit rates only: " + first_name).c_str(),
-            __FILE__, __LINE__);
     }
     w.quant_spec = shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
     w.compute_spec = shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
@@ -1829,8 +1831,8 @@ Status expect_matrix(const MatrixWeight& weight, std::uint32_t rows, std::uint32
                 __FILE__, __LINE__);
         }
     } else if (weight.encoding == shelf::weights::MatrixEncoding::Exl3) {
-        if (weight.exl3_ka < 1u || weight.exl3_ka > 8u ||
-            (weight.exl3_half && weight.exl3_ka > 3u)) {
+        if ((!weight.exl3_rate_blocks.ndim() && weight.exl3_ka < 1u) || weight.exl3_ka > 8u ||
+            (weight.exl3_half && (weight.exl3_ka < 2u || weight.exl3_ka > 4u))) {
             return Status::invalid_argument(
                 (std::string("Qwen4Exp EXL3 rate is invalid: ") + what).c_str(), __FILE__,
                 __LINE__);
@@ -1937,7 +1939,8 @@ Status expect_experts(const MatrixWeight& w, const MatrixWeight& host,
                 .c_str(),
             __FILE__, __LINE__);
     }
-    if (w.exl3_ka < 1u || w.exl3_ka > 8u || (w.exl3_half && w.exl3_ka > 3u)) {
+    const bool mixed = w.exl3_rate_blocks.ndim() != 0u;
+    if ((!mixed && w.exl3_ka < 1u) || w.exl3_ka > 8u || (w.exl3_half && (w.exl3_ka < 2u || w.exl3_ka > 4u))) {
         return Status::invalid_argument(
             (std::string("Qwen4Exp EXL3 expert rate is invalid: ") + what).c_str(),
             __FILE__, __LINE__);
@@ -1952,8 +1955,8 @@ Status expect_experts(const MatrixWeight& w, const MatrixWeight& host,
             (std::string("Qwen4Exp expert plane stride mismatch: ") + what).c_str(),
             __FILE__, __LINE__);
     }
-    if (w.codes.ndim() != 2u || w.codes.dim(0) != w.experts ||
-        w.codes.dim(1) != expected_trellis ||
+    if ((mixed ? w.codes.ndim() != 1u : (w.codes.ndim() != 2u || w.codes.dim(0) != w.experts ||
+        w.codes.dim(1) != expected_trellis)) ||
         w.exl3_suh.ndim() != 2u || w.exl3_suh.dim(0) != w.experts ||
         w.exl3_suh.dim(1) != cols ||
         w.exl3_svh.ndim() != 2u || w.exl3_svh.dim(0) != w.experts ||

@@ -171,28 +171,18 @@ inline Status validate_payload_contract(const QuantizedTensorDescriptor& desc) {
         }
 
         const QuantPayloadRef* codes = find_payload(desc, QuantPayloadRole::Codes);
-        if (codes->dtype != QuantScalarType::U8 || codes->shape.size() != 3) {
-            return Status::invalid_argument("exl3 codes payload must be a rank-3 U8 trellis",
-                                            __FILE__, __LINE__);
-        }
-        if (codes->shape[0] != logical_k / exl3::kTileSide ||
-            codes->shape[1] != n / exl3::kTileSide) {
-            return Status::invalid_argument("exl3 trellis tile grid mismatch", __FILE__, __LINE__);
-        }
-        const uint64_t words = codes->shape[2];
-        uint32_t ka = 0;
-        bool half = false;
-        if ((words % 16u) == 0u) {
-            ka = static_cast<uint32_t>(words / 16u);
-        } else if ((words % 16u) == 8u) {
-            ka = static_cast<uint32_t>((words - 8u) / 16u);
-            half = true;
+        if (codes->dtype != QuantScalarType::U8)
+            return Status::invalid_argument("invalid EXL3 codes type", __FILE__, __LINE__);
+        const auto& blocks = desc.layout.row_blocks;
+        if (blocks.empty()) {
+            if (codes->shape.size() != 3 || codes->shape[0] != logical_k / exl3::kTileSide ||
+                codes->shape[1] != n / exl3::kTileSide || codes->shape[2] > 128u ||
+                codes->shape[2] % 8u || !exl3::exl3_valid_rate_x2(codes->shape[2] / 8u))
+                return Status::invalid_argument("invalid EXL3 tile geometry", __FILE__, __LINE__);
         } else {
-            return Status::invalid_argument("exl3 trellis word count is invalid", __FILE__,
-                                            __LINE__);
-        }
-        if (ka < 1u || ka > 8u || (half && ka > 3u)) {
-            return Status::invalid_argument("exl3 trellis bit rate is invalid", __FILE__, __LINE__);
+            if (codes->shape.size() != 1 || codes->shape[0] % 2u ||
+                !exl3::exl3_valid_row_blocks(logical_k, n, blocks.data(), blocks.size(), codes->shape[0] / 2u))
+                return Status::invalid_argument("invalid EXL3 row block layout", __FILE__, __LINE__);
         }
 
         const QuantPayloadRef* suh = find_payload(desc, QuantPayloadRole::Suh);

@@ -375,7 +375,6 @@ int main() {
     }
 
     for (const bool half : {false, true}) {
-        // mul24 experts run through the same grouped dispatch; only integer bit rates exist for them.
         auto m = build_moe_graph(true, true, true);
         for (const uint32_t i : {1u, 2u}) {
             m.slot_at(i).compute_spec = static_cast<uint8_t>(
@@ -391,9 +390,7 @@ int main() {
         const rt::WeightTableView view{weights.data(), weights.size()};
         auto built = rt::build_program(m.g, view, rt::RowBucket::R16, rt::ExecutionClass::DECODE,
                                        rt::ProgramBuildOptions{});
-        check(built.ok() == !half,
-              half ? "a mul24 expert plane with a half bit rate is rejected"
-                   : "a mul24 expert plane builds a grouped EXL3 program");
+        check(built.ok(), "整数幅と交互幅の expert 射影を grouped プログラムに変換する");
         if (built.ok()) {
             bool grouped = false;
             for (const auto& d : built.value().dispatches)

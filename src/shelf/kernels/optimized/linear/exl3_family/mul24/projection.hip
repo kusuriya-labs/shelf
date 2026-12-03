@@ -95,8 +95,8 @@ __global__ void __launch_bounds__(256) group_rotate_f4(PlamoExl3ProjectionGroup 
     }
 }
 
-template <int B, int MT, bool PIPE>
-__global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((B == 4 && MT >= 3) ? 8 : 1)))
+template <int B, int MT, bool PIPE, bool Half = false>
+__global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu((B == 4 && !Half && MT >= 3) ? 8 : 1)))
 group_gemm(PlamoExl3ProjectionGroup args) {
     uint32_t tile = blockIdx.x;
     const uint32_t rb = (args.rows + 16u * MT - 1u) / (16u * MT);
@@ -104,17 +104,32 @@ group_gemm(PlamoExl3ProjectionGroup args) {
         const auto p = args.p[i];
         const uint32_t blocks = p.n / 64u * rb, total = blocks * p.splits;
         if (tile < total) {
-            const auto run = [&]<int Bits>() {
-                group_body<Bits, MT, PIPE>(p.codes, p.scales, args.k, args.scale_stride_bytes / 4u,
-                    reinterpret_cast<const uint32_t *>(p.trellis), p.yprime, args.rows, nullptr,
-                    p.n, args.k, (args.k / 128u + p.splits - 1u) / p.splits, rb, tile % blocks, tile / blocks);
-            };
-            if constexpr (B == 0) {
-                if (args.three_bit_mask & (1u << i)) run.template operator()<3>();
-                else run.template operator()<4>();
-            } else {
-                run.template operator()<B>();
-            }
+            group_body<B, MT, PIPE, 4, false, false, false, Half>(
+                p.codes, p.scales, args.k, args.scale_stride_bytes / 4u,
+                reinterpret_cast<const uint32_t *>(p.trellis), p.yprime, args.rows, nullptr, p.n, args.k,
+                (args.k / 128u + p.splits - 1u) / p.splits, rb, tile % blocks, tile / blocks);
+            return;
+        }
+        tile -= total;
+    }
+}
+__global__ void __launch_bounds__(128)
+group_gemm_dyn(PlamoExl3ProjectionGroup args, PlamoExl3ProjectionRates rates) {
+    uint32_t tile = blockIdx.x;
+    const uint32_t rb = (args.rows + 15u) / 16u;
+    for (uint32_t i = 0; i < args.count; ++i) {
+        const auto p = args.p[i];
+        const uint32_t blocks = p.n / 64u * rb, total = blocks * p.splits;
+        if (tile < total) {
+            const uint32_t dyn_rate = rates.rate_x2[i] != 0u
+                                          ? rates.rate_x2[i]
+                                          : ((args.three_bit_mask & (1u << i)) ? 6u : 8u);
+            const auto *rblocks = static_cast<const ::shelf::quantization::exl3::RateBlock *>(rates.rate_blocks[i]);
+            group_body<0, 1, false, 4, false, false, false, false>(
+                p.codes, p.scales, args.k, args.scale_stride_bytes / 4u,
+                reinterpret_cast<const uint32_t *>(p.trellis), p.yprime, args.rows, nullptr, p.n, args.k,
+                (args.k / 128u + p.splits - 1u) / p.splits, rb, tile % blocks, tile / blocks, nullptr,
+                dyn_rate, rblocks);
             return;
         }
         tile -= total;
@@ -186,13 +201,22 @@ hipError_t launch_flag(const int8_t *codes, const float *scales, uint32_t code_s
         rows, active_rows, n, k, rb);
     return hipGetLastError();
 }
-template <int B, int MT, bool PIPE>
+template <int B, int MT, bool PIPE, bool Half = false>
 hipError_t launch_group_bits(const PlamoExl3ProjectionGroup &args, hipStream_t stream) {
     uint32_t blocks = 0;
     const uint32_t rb = (args.rows + 16u * MT - 1u) / (16u * MT);
     for (uint32_t i = 0; i < args.count; ++i)
         blocks += args.p[i].n / 64u * rb * args.p[i].splits;
-    group_gemm<B, MT, PIPE><<<blocks, 128, 0, stream>>>(args);
+    group_gemm<B, MT, PIPE, Half><<<blocks, 128, 0, stream>>>(args);
+    return hipGetLastError();
+}
+hipError_t launch_group_dyn(const PlamoExl3ProjectionGroup &args, const PlamoExl3ProjectionRates *rates,
+                            hipStream_t stream) {
+    uint32_t blocks = 0;
+    const uint32_t rb = (args.rows + 15u) / 16u;
+    for (uint32_t i = 0; i < args.count; ++i)
+        blocks += args.p[i].n / 64u * rb * args.p[i].splits;
+    group_gemm_dyn<<<blocks, 128, 0, stream>>>(args, rates ? *rates : PlamoExl3ProjectionRates{});
     return hipGetLastError();
 }
 }
@@ -214,18 +238,47 @@ hipError_t launch_plamo_exl3_projection_rotate(const PlamoExl3ProjectionGroup &a
 hipError_t launch_plamo_exl3_projection(const PlamoExl3ProjectionGroup &args, uint32_t bits,
                                         hipStream_t stream, uint32_t *launch_count,
                                         bool allow_shape_fusion, bool input_rotated,
-                                        bf16_t *swiglu_out, uint32_t swiglu_out_stride) {
+                                        bf16_t *swiglu_out, uint32_t swiglu_out_stride,
+                                        const PlamoExl3ProjectionRates *rates) {
     if (launch_count)
         *launch_count = 0u;
+    bool has_custom_rate = false;
+    uint32_t uniform_rate = 0u;
+    bool uniform = true;
+    for (uint32_t i = 0u; i < args.count && i < 3u; ++i) {
+        if (rates != nullptr && rates->rate_blocks[i] != nullptr) {
+            has_custom_rate = true;
+            uniform = false;
+            continue;
+        }
+        // A rate equal to the one implied by bits / three_bit_mask keeps the integer-width contract (rows <= 64 for 4 bpw).
+        const uint32_t implied = args.three_bit_mask != 0u ? ((args.three_bit_mask & (1u << i)) ? 6u : 8u) : 2u * bits;
+        uint32_t r = (rates != nullptr) ? rates->rate_x2[i] : 0u;
+        if (r != 0u && r != implied) {
+            has_custom_rate = true;
+            if (!::shelf::quantization::exl3::exl3_valid_rate_x2(r) || r > 13u)
+                return hipErrorInvalidValue;
+        } else {
+            r = implied;
+        }
+        if (i == 0u) uniform_rate = r;
+        else if (r != uniform_rate) uniform = false;
+    }
     const bool grouped_3bit = bits == 3u && args.rows <= 16u && !allow_shape_fusion;
     if (args.count == 0u || args.count > 3u || args.rows == 0u || args.rows >= 256u ||
         args.k % 128u != 0u || args.scale_stride_bytes % 4u != 0u || !args.input ||
-        args.input_stride < args.k || args.scale_stride_bytes < args.k / 128u * 4u ||
-        (!grouped_3bit && bits != 4u && bits != 5u && bits != 8u))
+        args.input_stride < args.k || args.scale_stride_bytes < args.k / 128u * 4u)
         return hipErrorInvalidValue;
-    if (args.three_bit_mask && (args.rows > 16u || allow_shape_fusion ||
-        args.three_bit_mask >= (1u << args.count) || (bits != 3u && bits != 4u)))
-        return hipErrorInvalidValue;
+    if (has_custom_rate) {
+        if (args.rows > 16u || allow_shape_fusion)
+            return hipErrorInvalidValue;
+    } else {
+        if (!grouped_3bit && bits != 4u && bits != 5u && bits != 8u)
+            return hipErrorInvalidValue;
+        if (args.three_bit_mask && (args.rows > 16u || allow_shape_fusion ||
+            args.three_bit_mask >= (1u << args.count) || (bits != 3u && bits != 4u)))
+            return hipErrorInvalidValue;
+    }
     uint32_t n = 0u;
     for (uint32_t i = 0; i < args.count; ++i) {
         const auto &p = args.p[i];
@@ -260,26 +313,34 @@ hipError_t launch_plamo_exl3_projection(const PlamoExl3ProjectionGroup &args, ui
     if (fused_output) {
         if (launch_count)
             *launch_count = input_rotated ? 1u : 2u;
-        return launch_fused_output(args, bits, stream);
+        return launch_fused_output(args, bits, stream, rates);
     }
-    if (args.three_bit_mask)
-        err = launch_group_bits<0, 1, true>(args, stream);
-    else if (bits == 3u)
-        err = launch_group_bits<3, 1, true>(args, stream);
-    else if (bits == 4u)
+    if (!uniform)
+        err = launch_group_dyn(args, rates, stream);
+    else if (uniform_rate == 5u)
+        err = launch_group_bits<2, 1, true, true>(args, stream);
+    else if (uniform_rate == 6u)
+        err = launch_group_bits<3, 1, true, false>(args, stream);
+    else if (uniform_rate == 7u)
+        err = launch_group_bits<3, 1, true, true>(args, stream);
+    else if (uniform_rate == 8u)
         err = args.rows <= 16u    ? launch_group_bits<4, 1, true>(args, stream)
               : args.rows <= 32u ? launch_group_bits<4, 2, true>(args, stream)
               : args.rows <= 48u ? launch_group_bits<4, 3, true>(args, stream)
               : args.rows <= 64u ? launch_group_bits<4, 4, true>(args, stream)
               : args.rows <= 128u ? launch_group_bits<4, 2, true>(args, stream)
                                   : launch_group_bits<4, 4, true>(args, stream);
-    else if (bits == 5u)
+    else if (uniform_rate == 9u)
+        err = launch_group_bits<4, 1, true, true>(args, stream);
+    else if (uniform_rate == 10u)
         err = args.rows <= 16u ? launch_group_bits<5, 1, true>(args, stream)
                                : launch_group_bits<5, 4, false>(args, stream);
-    else
+    else if (uniform_rate == 16u)
         err = args.rows <= 16u   ? launch_group_bits<8, 1, true>(args, stream)
               : args.rows <= 64u ? launch_group_bits<8, 2, true>(args, stream)
                                  : launch_group_bits<8, 4, true>(args, stream);
+    else
+        err = launch_group_dyn(args, rates, stream);
     if (err != hipSuccess)
         return err;
     if (swiglu_out != nullptr)

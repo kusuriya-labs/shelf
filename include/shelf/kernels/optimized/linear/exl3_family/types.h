@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <shelf/kernels/optimized/linear/exl3_family/config.h>
 
@@ -109,6 +110,8 @@ struct Exl3GemmArgs {
     uint64_t trellis_batch_stride = 0;
     uint64_t suh_batch_stride = 0;
     uint64_t svh_batch_stride = 0;
+    // 既存フィールドのカーネル引数オフセットを保つため、可変幅の expert 表は末尾に置く。
+    const ::shelf::quantization::exl3::RateBlock* expert_rates = nullptr;
 };
 
 // One routed-expert projection over a grouped row plan. The expert planes are the
@@ -153,6 +156,8 @@ struct Exl3GroupedArgs {
     // launch_exl3_grouped_activate.
     const void* pre_rotated_codes = nullptr;
     const float* pre_rotated_scales = nullptr;
+    // 既存フィールドのカーネル引数オフセットを保つため、可変幅の expert 表は末尾に置く。
+    const ::shelf::quantization::exl3::RateBlock* expert_rates = nullptr;
 };
 
 }  // namespace shelf::kernel

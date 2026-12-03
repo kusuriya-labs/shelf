@@ -261,22 +261,23 @@ round-half-to-even ではない）。0.25 / 1.25 / 2.5 / 5 の境界で code が
 
 ## 6ter. EXL3 trellis（HF 由来、load-only）
 
-Shelf は EXL3 の canonical artifact を生成しない。HF checkpoint の 4 tensor を
-そのまま payload plane として manifest に載せる。
+均一レートの射影には次の 4 つのテンソルを使う。
 
 | role | tensor | dtype | shape |
 | --- | --- | --- | --- |
-| `codes` | `<prefix>.trellis` | I16 | `[k/16, n/16, 16*ka]` |
+| `codes` | `<prefix>.trellis` | I16 | `[k/16, n/16, 8*rate_x2]` |
 | `suh` | `<prefix>.suh` | F16 | `[k]` |
 | `svh` | `<prefix>.svh` | F16 | `[n]` |
 | `marker` | `<prefix>.mul1` | I32 | scalar（`0x00DCD12D`） |
 
-- コードブックは mul24（EXL3-INT8、marker 値 `0x00DCD12D`）固定。`ka` は 1..8 の
-  整数 bit rate のみ受理する（half bit rate は不可）。
+- コードブックは mul24（EXL3-INT8、marker 値 `0x00DCD12D`）固定。`rate_x2` は bpw の 2 倍。整数幅 1〜8 に加え、交互幅 2.5、3.5、4.5 bpw を受理する。
 - `k_padded == k`、`k` と `n` は 128 の倍数。
 - `preshuffled == false`。dense 重みの trellis はロード時に 16×16 タイル単位で
   `[n/16, k/16]`（n-major）へ並べ替えて常駐し、MoE expert plane は `[k/16, n/16]` の
   まま常駐する。codebook 復号と Hadamard は kernel 内で行う。
+- タイルは 256 要素からなる循環ビット列で、長さは `4 * rate_x2` 個の 32 ビット語。各語はリトルエンディアンで保存し、上位ビットから読む。シンボルの幅は偶数位置で `floor(rate_x2 / 2)`、奇数位置で `ceil(rate_x2 / 2)`。位置 `t` の状態はビット境界 `floor((t + 1) * rate_x2 / 2)` の直前 16 ビットである。
+- 行ブロックを混在させる HF 射影では `.trellis` は 1 次元の I16。ブロック内のタイル順は `[8, k/16]`（出力方向が外側）。`.rowblk_rates` は U8 の `[n/128]`、`.rowblk_word_offs` は I64 の `[n/128 + 1]`。先頭は 0、隣接位置の差は `2 * k * rate_x2` 個の 32 ビット語で、末尾はデータ終端を指す。
+- MoE の各 expert は射影単位の HF テンソルを持つ。射影内でレートが異なる場合、ローダーが expert 順に圧縮データを連結し、各 expert のレートと開始位置を GPU に転送する。
 - marker の値（`0x00DCD12D`）はロード時に検証し、一致しない checkpoint は
   `Status::unsupported` で拒否する。kernel 自体は marker を参照しない。
 - EXL3 の unquantized tensor は BF16 entry とし、F16 で保存されている場合は load 時に
