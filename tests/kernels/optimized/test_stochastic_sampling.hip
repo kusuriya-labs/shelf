@@ -280,6 +280,15 @@ int main() {
     }
 
     {
+        std::vector<float> logits(248320u, -100.0f);
+        logits[17] = 0.0f;
+        for (uint64_t index : {145u, 216u}) {
+            check(sample_one(logits.size(), logits, 0.1f, 1.0f, 0u, 0u, index) == 17,
+                  "low logit cannot win from an infinite Gumbel score");
+        }
+    }
+
+    {
         std::printf("B. top_p collapses to the argmax\n");
         bool all_top = true;
         for (uint64_t seed = 0; seed < 256u; ++seed) {

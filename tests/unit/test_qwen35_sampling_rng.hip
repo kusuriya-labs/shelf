@@ -49,7 +49,7 @@ int main() {
     }
     if (hipSetDevice(0) != hipSuccess) return 1;
 
-    std::vector<RngKey> keys;
+    std::vector<RngKey> keys{{0u, 145u, 0u, 41957u}, {0u, 216u, 0u, 161932u}};
     for (uint64_t seed : {0ull, 1ull, 42ull, 0xDEADBEEFull}) {
         for (uint64_t index : {0ull, 1ull, 7ull, 1000000ull}) {
             for (uint64_t attempt : {0ull, 1ull, 5ull}) {

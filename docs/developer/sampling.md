@@ -70,8 +70,9 @@ counter-based hash（SplitMix64 系）で、key は
 したがって同じ `(seed, sample_index)` と同じ logits なら、batch のどこに置かれても
 同じ token を sample する。
 
-uniform は `(uint32_bits + 0.5) * 2^-32` で `(0, 1)` に入る。integer hash は host と
-device で bit-exact（`test_qwen35_sampling_rng`）。
+一様乱数は `(uint32_bits + 0.5) * 2^-32` で求め、FP32 の上限を 1 の直前の表現可能値
+（`1 - 2^-24`）とする。これにより Gumbel 変換の入力は常に開区間 `(0, 1)` に入る。
+整数ハッシュと一様乱数はホストとデバイスでビット単位で一致する（`test_qwen35_sampling_rng`）。
 
 ## Gumbel-Max
 

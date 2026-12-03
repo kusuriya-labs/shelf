@@ -42,7 +42,8 @@ __host__ __device__ __forceinline__ float sampling_uniform(
     uint64_t token_id) {
     const uint32_t bits =
         static_cast<uint32_t>(sampling_rng_bits(seed, sample_index, attempt, token_id));
-    return (static_cast<float>(bits) + 0.5f) * (1.0f / 4294967296.0f);
+    const float u = (static_cast<float>(bits) + 0.5f) * 0x1p-32f;
+    return ::fminf(u, 0x1.fffffep-1f);
 }
 
 __host__ __device__ __forceinline__ float sampling_gumbel(float u) {
