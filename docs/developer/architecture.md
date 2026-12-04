@@ -91,7 +91,9 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/models/qwen35/**` | `shelf::qwen35`（下位: `runtime` / `dflash2`） |
 | `shelf/models/qwen35moe/**` | `shelf::qwen35moe` |
 | `shelf/models/qwen35qsa/**` | `shelf::qwen35qsa` |
+| `shelf/models/common/qwen4_hybrid/**` | `shelf::qwen4_hybrid` |
 | `shelf/models/qwen4exp/**` | `shelf::qwen4exp` |
+| `shelf/models/qwen4moe/**` | `shelf::qwen4moe` |
 | `shelf/models/plamo3/**` | `shelf::plamo3` |
 | `shelf/models/hunyuan_dense/**` | `shelf::hunyuan_dense` |
 | `shelf/models/inkling2/**` | `shelf::inkling2`（[テキスト実行](inkling2.md)） |
@@ -167,9 +169,16 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   `shelf_qwen35` には依存しない
 - `shelf_qwen35qsa` は dense backbone + block-sparse indexer。`shelf_qwen35` と
   `shelf_qwen_hybrid` に依存する
-- `shelf_qwen4exp` は Qwen3.8-Flash-Next（config・EXL3/MXFP4 body・PLE n-gram table・
-  QSA・TP/EP load & lowering・`alesha_v3` 後付け中間層ループ・`--moe-cpu` ホスト併用配置）
-  を担う（詳細は [qwen4exp.md](qwen4exp.md)）
+- `shelf_qwen4_hybrid` は Qwen4 系（`qwen4_exp` と `qwen4_moe`）が共有する text
+  architecture を担う。config、PLE n-gram table（FP8 shard / n-gram codebook の両形式）、
+  PLE input、hyper-connection / PLE / QSA / MoE / decoder layer の lowering、rank weight
+  layout を置く。両 checkpoint はこの 1 実装を共有し、family 固有なのは routed expert
+  plane の形式だけ
+- `shelf_qwen4exp` は Qwen3.8-Flash-Next（`model_type=qwen4_exp`）固有の
+  EXL3/MXFP4 expert loader・`alesha_v3` 後付け中間層ループ・`--moe-cpu` ホスト併用配置を
+  担う（詳細は [qwen4exp.md](qwen4exp.md)）
+- `shelf_qwen4moe` は Qwen4-35B-A3B（`model_type=qwen4_moe`）固有の Block FP8 routed
+  expert loader を担う
 - `shelf_qwen35_runtime` は family 固有の runtime 層だが、実行編成は共通層へ移した後、
   残る責務は dense model から共通 Executor を生成する処理
   （`executor_model.cpp`）、dense の `TpRankModel` / `PipelineStageModel` 実装である
@@ -206,14 +215,19 @@ shelf_qwen_hybrid    -> shelf_weights + shelf_io + shelf_quant_bundle
 shelf_qwen35         -> shelf_qwen_hybrid + shelf_dflash2 (+ shelf_weights / shelf_io / shelf_quant_* / shelf_inference_state / shelf_runtime)
 shelf_qwen35moe      -> shelf_qwen_hybrid (+ shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu)
 shelf_qwen35qsa      -> shelf_qwen35 + shelf_qwen_hybrid
-shelf_qwen4exp       -> shelf_qwen_hybrid (+ shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu)
+shelf_qwen4_hybrid   -> shelf_qwen_hybrid (+ shelf_io / shelf_quant_format / shelf_quant_reference / shelf_runtime)
+shelf_qwen4exp       -> shelf_qwen4_hybrid (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu / shelf_quant_ngram)
+shelf_qwen4moe       -> shelf_qwen4_hybrid + shelf_qwen4exp (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_*)
 shelf_models         -> 全 family + shelf_qwen35_runtime
 ```
 
 ```text
-    qwen35 (dense FFN)   qwen35moe (MoE FFN)   qwen35qsa (QSA)   qwen4exp (loadのみ)
+    qwen35 (dense FFN)   qwen35moe (MoE FFN)   qwen35qsa (QSA)   qwen4moe (FP8 expert)
               \                 |                    /                  /
                v                v                   v                  v
+                    common/qwen4_hybrid (Qwen4 text config / PLE / Qwen4 lowering)
+                                      |
+                                      v
                     common/qwen_hybrid (backbone config / weights / loader / validation)
                                       |
                                       v

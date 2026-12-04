@@ -16,8 +16,8 @@ namespace qwen4_hybrid {
 struct MoeConfig {
     std::size_t num_experts = 0;
     std::size_t num_experts_per_tok = 0;
-    std::size_t intermediate_size = 0;
-    std::size_t shared_intermediate_size = 0;
+    std::size_t moe_intermediate_size = 0;
+    std::size_t shared_expert_intermediate_size = 0;
     // Qwen4 checkpoints normalize the selected top-k probabilities before they become
     // combine weights. A checkpoint that declares otherwise is not implemented.
     bool norm_topk_prob = true;
@@ -32,7 +32,7 @@ struct PleConfig {
     std::size_t ngram_size = 0;
     std::size_t heads_per_ngram = 0;
     std::size_t ngram_vocab_size_base = 0;
-    std::size_t make_ngram_vocab_size_divisible_by = 0;
+    std::size_t make_ngram_vocab_size_divisible_by = 128;
     std::size_t split_ngram_parts = 0;
     std::size_t conv_kernel_size = 4;
     std::size_t seed = 1234;

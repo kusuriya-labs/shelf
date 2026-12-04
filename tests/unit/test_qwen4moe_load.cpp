@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
     const auto& layer0 = w.layers[0];
     const std::uint32_t local_experts = static_cast<std::uint32_t>(config.ffn.num_experts / ep_size);
     const std::uint32_t local_inter =
-        static_cast<std::uint32_t>(config.ffn.intermediate_size / tp_size);
+        static_cast<std::uint32_t>(config.ffn.moe_intermediate_size / tp_size);
     check(layer0.mlp.gate_experts.experts == local_experts &&
               layer0.mlp.gate_experts.rows == local_inter &&
               layer0.mlp.gate_experts.cols == config.hidden_size &&

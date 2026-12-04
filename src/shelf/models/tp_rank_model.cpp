@@ -518,7 +518,7 @@ public:
     }
 
     std::size_t token_row_ffn_size() const override {
-        return model_.text_config().ffn.shared_intermediate_size;
+        return model_.text_config().ffn.shared_expert_intermediate_size;
     }
 
     std::size_t ffn_workspace_reserve_bytes(std::size_t max_batch_rows) const override {
@@ -621,7 +621,7 @@ public:
         input.embed_tokens = &model_.weights().embed_tokens;
         input.lowered = lowered.release();
         input.token_row_intermediate =
-            static_cast<std::size_t>(cfg.ffn.shared_intermediate_size);
+            static_cast<std::size_t>(cfg.ffn.shared_expert_intermediate_size);
         input.grouped_executor_bytes =
             qwen4moe::mtp_grouped_executor_bytes(
                 model_, shelf::runtime::mtp::mtp_drafter_rows(options));
@@ -1093,14 +1093,14 @@ Result<std::unique_ptr<TpRankModel>> build_qwen4moe_tp_rank_model(
         static_cast<std::uint32_t>(cfg.ffn.num_experts / config.ep_size);
     context.expert_begin = config.ep_rank * context.local_num_experts;
     context.local_shared_expert_intermediate_size =
-        static_cast<std::uint32_t>(cfg.ffn.shared_intermediate_size);
-    if ((cfg.ffn.intermediate_size % config.tp_size) != 0u) {
+        static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size);
+    if ((cfg.ffn.moe_intermediate_size % config.tp_size) != 0u) {
         return Status::unsupported(
             "qwen4_moe routed expert intermediate size must divide by tp_size",
             __FILE__, __LINE__);
     }
     context.local_moe_intermediate_size =
-        static_cast<std::uint32_t>(cfg.ffn.intermediate_size / config.tp_size);
+        static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size / config.tp_size);
 
     return std::unique_ptr<TpRankModel>(std::make_unique<Qwen4MoeTpRankModel>(
         model.release(), std::move(context), config.max_seq_len + 1u));

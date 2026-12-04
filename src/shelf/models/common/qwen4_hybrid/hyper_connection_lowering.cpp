@@ -1,9 +1,9 @@
-#include <shelf/models/qwen4exp/model/hyper_connection_lowering.h>
+#include <shelf/models/common/qwen4_hybrid/hyper_connection_lowering.h>
 
 #include <string>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4_hybrid {
 
 namespace RT = ::shelf::runtime;
 using ::shelf::qwen_hybrid::Emitter;
@@ -22,7 +22,7 @@ Status require_matrix(const MatrixWeight* weight, std::uint32_t rows, std::uint3
                       const char* what) {
     if (weight == nullptr || weight->rows != rows || weight->cols != cols) {
         return Status::invalid_argument(
-            (std::string("Qwen4Exp HyperConnection matrix mismatch: ") + what).c_str(),
+            (std::string("Qwen4 HyperConnection matrix mismatch: ") + what).c_str(),
             __FILE__, __LINE__);
     }
     return Status::make_ok();
@@ -40,13 +40,13 @@ Result<HyperConnectionMixOutput> emit_hyper_connection_mix(
     const char* debug_prefix) {
     (void)debug_prefix;
     if (geometry.hc == 0u || geometry.hidden == 0u || geometry.lowrank == 0u) {
-        return Status::invalid_argument("Qwen4Exp HyperConnection geometry is empty",
+        return Status::invalid_argument("Qwen4 HyperConnection geometry is empty",
                                         __FILE__, __LINE__);
     }
     const std::uint32_t width = geometry.hc * geometry.hidden;
     if (em.pg.value_features(hyper) != width ||
         em.pg.value_dtype(hyper) != RT::ValueDType::BF16) {
-        return Status::invalid_argument("Qwen4Exp HyperConnection input is not BF16 width",
+        return Status::invalid_argument("Qwen4 HyperConnection input is not BF16 width",
                                         __FILE__, __LINE__);
     }
     Status st = require_matrix(weights.down, geometry.lowrank, width, "down");
@@ -108,7 +108,7 @@ Result<RT::ValueId> emit_hyper_connection_apply(
         em.pg.value_features(sublayer) != geometry.hidden ||
         em.pg.value_features(injection) != geometry.hc) {
         return Status::invalid_argument(
-            "Qwen4Exp HyperConnection apply feature counts are invalid", __FILE__,
+            "Qwen4 HyperConnection apply feature counts are invalid", __FILE__,
             __LINE__);
     }
     RT::HyperApplyNode apply_node;
@@ -141,5 +141,5 @@ Result<HyperConnectionSiteOutput> emit_hyper_connection_site(
     return HyperConnectionSiteOutput{mix.value().mixed, applied.value()};
 }
 
-}  // namespace qwen4exp
+}  // namespace qwen4_hybrid
 }  // namespace shelf

@@ -2,9 +2,9 @@
 
 #include <shelf/models/common/qwen_hybrid/head_lowering.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
-#include <shelf/models/qwen4exp/model/hyper_connection_lowering.h>
-#include <shelf/models/qwen4exp/model/layer_lowering.h>
-#include <shelf/models/qwen4exp/model/qsa_lowering.h>
+#include <shelf/models/common/qwen4_hybrid/hyper_connection_lowering.h>
+#include <shelf/models/common/qwen4_hybrid/layer_lowering.h>
+#include <shelf/models/common/qwen4_hybrid/qsa_lowering.h>
 #include <shelf/runtime/graph/primitive_node.h>
 
 #include <algorithm>
@@ -17,7 +17,20 @@ namespace qwen4exp {
 
 namespace RT = ::shelf::runtime;
 namespace QH = ::shelf::qwen_hybrid;
+namespace Q4 = ::shelf::qwen4_hybrid;
 using ::shelf::weights::MatrixWeight;
+using Q4::HyperConnectionSiteGeometry;
+using Q4::HyperConnectionSiteIndices;
+using Q4::HyperConnectionSiteWeights;
+using Q4::Qwen4LayerLowering;
+using Q4::Qwen4PleLoweringGeometry;
+using Q4::Qwen4PleLoweringIndices;
+using Q4::Qwen4PleLoweringWeights;
+using Q4::Qwen4QsaLoweringGeometry;
+using Q4::Qwen4QsaLoweringIndices;
+using Q4::Qwen4QsaLoweringWeights;
+using Q4::Qwen4MoeLoweringGeometry;
+using Q4::Qwen4MoeLoweringIndices;
 
 namespace {
 
@@ -390,7 +403,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
     std::vector<LayerLoraReg> coda_regs;
 
     if (use_loop) {
-        auto add_f32_weight = [&](const LoopedF32Matrix& matrix) {
+        auto add_f32_weight = [&](const ::shelf::qwen4_hybrid::LoopedF32Matrix& matrix) {
             RT::WeightSlot slot{};
             slot.rows = matrix.rows;
             slot.cols = matrix.cols;
@@ -549,7 +562,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
             return is_coda_lora ? p.for_coda() : p.for_core_pass(extra_e);
         };
 
-        Qwen4ExpLayerLowering layer;
+        Qwen4LayerLowering layer;
         layer.is_gdn = lw.attention.is_gdn;
         layer.hyper.hc = hc;
         layer.hyper.hidden = hidden;
@@ -607,7 +620,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
                 options.rope_attention_factor;
             layer.qsa_geometry.attention.eps = eps;
             layer.qsa_geometry.attention.tp_combine = tp_size > 1u;
-            layer.qsa_geometry.indexer = make_qwen4exp_qsa_indexer_geometry(
+            layer.qsa_geometry.indexer = make_qwen4_qsa_indexer_geometry(
                 config, index_blocks, next_attention_state);
             layer.qsa_geometry.indexer.top_k =
                 std::min(layer.qsa_geometry.indexer.top_k, index_blocks);
@@ -692,7 +705,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
         }
 
         layer.trace = &lowered.trace_values;
-        auto out = emit_qwen4exp_layer(em, layer, hyper, prefix.c_str());
+        auto out = emit_qwen4_layer(em, layer, hyper, prefix.c_str());
         if (!out.ok()) return out.status();
         hyper = out.value();
         if (record_taps) {
@@ -1052,7 +1065,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_mtp_to_primitives(
         }
     }
 
-    Qwen4ExpLayerLowering layer;
+    Qwen4LayerLowering layer;
     layer.is_gdn = false;
     layer.dense_attention = true;
     layer.hyper.hc = hc;
@@ -1125,7 +1138,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_mtp_to_primitives(
     layer.qsa_indices.attention.block_mask = mtp_mask;
     layer.qsa_indices.attention.block_size = kMtpMaskBlockTokens;
 
-    auto block_output = emit_qwen4exp_layer(em, layer, hyper, "mtp.block.");
+    auto block_output = emit_qwen4_layer(em, layer, hyper, "mtp.block.");
     if (!block_output.ok()) return block_output.status();
 
     HyperConnectionSiteGeometry mixer_geometry;

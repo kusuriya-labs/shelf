@@ -14,6 +14,9 @@
 namespace shelf::qwen4exp {
 namespace {
 
+using shelf::qwen4_hybrid::LoopedF32Matrix;
+using shelf::qwen4_hybrid::LoopedRouterLora;
+
 using shelf::qwen_hybrid::load_looped_lora_pair;
 using shelf::qwen_hybrid::read_looped_f32_vector;
 using shelf::qwen_hybrid::upload_looped_f32_tensor;

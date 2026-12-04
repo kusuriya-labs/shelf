@@ -1420,82 +1420,9 @@ Status load_mtp(const qqb::QuantizedModelReader& reader, const Qwen4ExpTextConfi
 
 }  // namespace
 
-std::uint64_t Qwen4ExpRankWeights::resident_bytes() const noexcept {
-    std::uint64_t total = 0;
-    (void)add_matrix(total, embed_tokens);
-    (void)add_matrix(total, lm_head);
-    (void)add_hyper(total, mixer);
-    if (mtp.present) {
-        (void)add_matrix(total, mtp.fc_hidden);
-        (void)add_matrix(total, mtp.fc_embedding);
-        (void)add_tensor(total, mtp.pre_fc_norm_hidden);
-        (void)add_tensor(total, mtp.pre_fc_norm_embedding);
-        (void)add_hyper(total, mtp.mixer);
-        (void)add_hyper(total, mtp.layer.attn_hyper_connection);
-        (void)add_hyper(total, mtp.layer.mlp_hyper_connection);
-        (void)add_matrix(total, mtp.layer.attention.q_proj);
-        (void)add_matrix(total, mtp.layer.attention.k_proj);
-        (void)add_matrix(total, mtp.layer.attention.v_proj);
-        (void)add_matrix(total, mtp.layer.attention.o_proj);
-        (void)add_tensor(total, mtp.layer.attention.q_norm);
-        (void)add_tensor(total, mtp.layer.attention.k_norm);
-        (void)add_matrix(total, mtp.layer.attention.index_qk_proj);
-        (void)add_tensor(total, mtp.layer.attention.index_q_layernorm);
-        (void)add_tensor(total, mtp.layer.attention.index_k_layernorm);
-        (void)add_matrix(total, mtp.layer.mlp.router);
-        (void)add_matrix(total, mtp.layer.mlp.shared_gate);
-        (void)add_matrix(total, mtp.layer.mlp.shared_gate_proj);
-        (void)add_matrix(total, mtp.layer.mlp.shared_up_proj);
-        (void)add_matrix(total, mtp.layer.mlp.shared_down_proj);
-        (void)add_matrix(total, mtp.layer.mlp.gate_experts);
-        (void)add_matrix(total, mtp.layer.mlp.up_experts);
-        (void)add_matrix(total, mtp.layer.mlp.down_experts);
-    }
-    for (const Qwen4ExpLayerWeights& layer : layers) {
-        (void)add_hyper(total, layer.attn_hyper_connection);
-        (void)add_hyper(total, layer.mlp_hyper_connection);
-        (void)add_matrix(total, layer.attention.in_proj_qkv);
-        (void)add_matrix(total, layer.attention.in_proj_z);
-        (void)add_matrix(total, layer.attention.in_proj_a);
-        (void)add_matrix(total, layer.attention.in_proj_b);
-        (void)add_matrix(total, layer.attention.out_proj);
-        (void)add_tensor(total, layer.attention.conv1d);
-        (void)add_tensor(total, layer.attention.norm);
-        (void)add_tensor(total, layer.attention.a_log);
-        (void)add_tensor(total, layer.attention.dt_bias);
-        (void)add_matrix(total, layer.attention.q_proj);
-        (void)add_matrix(total, layer.attention.k_proj);
-        (void)add_matrix(total, layer.attention.v_proj);
-        (void)add_matrix(total, layer.attention.o_proj);
-        (void)add_tensor(total, layer.attention.q_norm);
-        (void)add_tensor(total, layer.attention.k_norm);
-        (void)add_matrix(total, layer.attention.index_qk_proj);
-        (void)add_tensor(total, layer.attention.index_q_layernorm);
-        (void)add_tensor(total, layer.attention.index_k_layernorm);
-        (void)add_matrix(total, layer.mlp.router);
-        (void)add_matrix(total, layer.mlp.shared_gate);
-        (void)add_matrix(total, layer.mlp.shared_gate_proj);
-        (void)add_matrix(total, layer.mlp.shared_up_proj);
-        (void)add_matrix(total, layer.mlp.shared_down_proj);
-        (void)add_matrix(total, layer.mlp.gate_experts);
-        (void)add_matrix(total, layer.mlp.up_experts);
-        (void)add_matrix(total, layer.mlp.down_experts);
-        (void)add_matrix(total, layer.ple.key_proj);
-        (void)add_matrix(total, layer.ple.value_proj);
-        (void)add_tensor(total, layer.ple.conv1d);
-        (void)add_tensor(total, layer.ple.norm_key);
-        (void)add_tensor(total, layer.ple.norm_query);
-        (void)add_tensor(total, layer.ple.norm_conv);
-    }
-    return total;
-}
-
-std::uint64_t Qwen4ExpRankWeights::host_expert_bytes() const noexcept {
-    return expert_host.used();
-}
-
-std::uint64_t Qwen4ExpRankWeights::host_pinned_bytes() const noexcept {
-    return pinned_host.used();
+static bool cpu_has_f16c() {
+    unsigned a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
 }
 
 std::vector<std::string> qwen4exp_rank_logical_names(
@@ -1555,11 +1482,6 @@ std::vector<std::string> qwen4exp_rank_logical_names(
         names.insert(names.end(), mtp.begin(), mtp.end());
     }
     return names;
-}
-
-static bool cpu_has_f16c() {
-    unsigned a, b, c, d;
-    return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_F16C);
 }
 
 Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
@@ -2230,6 +2152,7 @@ Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
     }
     return Status::make_ok();
 }
+
 
 }  // namespace qwen4exp
 }  // namespace shelf

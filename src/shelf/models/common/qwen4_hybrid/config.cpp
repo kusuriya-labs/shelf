@@ -158,9 +158,9 @@ Result<Qwen4TextConfig> read_qwen4_text_config(const std::string& model_dir) {
 
     read_size(text, "num_experts", cfg.ffn.num_experts);
     read_size(text, "num_experts_per_tok", cfg.ffn.num_experts_per_tok);
-    read_size(text, "moe_intermediate_size", cfg.ffn.intermediate_size);
+    read_size(text, "moe_intermediate_size", cfg.ffn.moe_intermediate_size);
     read_size(text, "shared_expert_intermediate_size",
-              cfg.ffn.shared_intermediate_size);
+              cfg.ffn.shared_expert_intermediate_size);
     read_bool(text, "norm_topk_prob", cfg.ffn.norm_topk_prob);
     read_size(text, "hc_count", cfg.hc_count);
     read_size(text, "hc_lowrank", cfg.hc_lowrank);
@@ -235,9 +235,9 @@ Result<Qwen4TextConfig> read_qwen4_text_config(const std::string& model_dir) {
             "read_qwen4_text_config: num_experts_per_tok exceeds num_experts", __FILE__,
             __LINE__);
     }
-    st = require_positive(cfg.ffn.intermediate_size, "moe_intermediate_size");
+    st = require_positive(cfg.ffn.moe_intermediate_size, "moe_intermediate_size");
     if (!st.ok()) return st;
-    st = require_positive(cfg.ffn.shared_intermediate_size,
+    st = require_positive(cfg.ffn.shared_expert_intermediate_size,
                           "shared_expert_intermediate_size");
     if (!st.ok()) return st;
     st = require_positive(cfg.hc_count, "hc_count");

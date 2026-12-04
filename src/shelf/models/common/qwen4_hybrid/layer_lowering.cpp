@@ -1,18 +1,18 @@
-#include <shelf/models/qwen4exp/model/layer_lowering.h>
+#include <shelf/models/common/qwen4_hybrid/layer_lowering.h>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4_hybrid {
 
 namespace RT = ::shelf::runtime;
 using ::shelf::qwen_hybrid::Emitter;
 
-Result<RT::ValueId> emit_qwen4exp_layer(Emitter& em,
-                                        const Qwen4ExpLayerLowering& layer,
+Result<RT::ValueId> emit_qwen4_layer(Emitter& em,
+                                        const Qwen4LayerLowering& layer,
                                         RT::ValueId hyper,
                                         const char* debug_prefix) {
     ::shelf::runtime::ValueId input_hyper = hyper;
     if (layer.has_ple) {
-        auto ple = emit_qwen4exp_ple(em, layer.ple_geometry, layer.ple_weights,
+        auto ple = emit_qwen4_ple(em, layer.ple_geometry, layer.ple_weights,
                                      layer.ple_indices, input_hyper,
                                      layer.ple_embeddings, debug_prefix);
         if (!ple.ok()) return ple.status();
@@ -42,7 +42,7 @@ Result<RT::ValueId> emit_qwen4exp_layer(Emitter& em,
             em, layer.qsa_geometry.attention, layer.qsa_weights.attention, dense_indices,
             attn_mix.value().mixed, debug_prefix);
     } else {
-        auto qsa = emit_qwen4exp_qsa(em, layer.qsa_geometry, layer.qsa_weights,
+        auto qsa = emit_qwen4_qsa(em, layer.qsa_geometry, layer.qsa_weights,
                                      layer.qsa_indices, attn_mix.value().mixed,
                                      debug_prefix);
         if (!qsa.ok()) return qsa.status();
@@ -75,7 +75,7 @@ Result<RT::ValueId> emit_qwen4exp_layer(Emitter& em,
         layer.trace->emplace_back(std::string(debug_prefix) + "mlp_inject",
                                   mlp_mix.value().injection);
     }
-    auto ffn = emit_qwen4exp_moe(em, layer.moe_geometry, layer.moe_weights,
+    auto ffn = emit_qwen4_moe(em, layer.moe_geometry, layer.moe_weights,
                                  layer.moe_indices, mlp_mix.value().mixed, debug_prefix);
     if (!ffn.ok()) return ffn.status();
     if (layer.trace != nullptr) {
@@ -86,5 +86,5 @@ Result<RT::ValueId> emit_qwen4exp_layer(Emitter& em,
                                        mlp_mix.value().injection, debug_prefix);
 }
 
-}  // namespace qwen4exp
+}  // namespace qwen4_hybrid
 }  // namespace shelf

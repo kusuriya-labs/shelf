@@ -485,7 +485,7 @@ Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::strin
     const std::uint32_t expert_begin = ep_rank * local_experts;
     const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
     const std::uint32_t intermediate =
-        static_cast<std::uint32_t>(config.ffn.intermediate_size);
+        static_cast<std::uint32_t>(config.ffn.moe_intermediate_size);
     out.experts.global_experts = global_experts;
     out.experts.local_experts = local_experts;
     out.experts.expert_begin = expert_begin;
@@ -625,8 +625,8 @@ qwen4exp::Qwen4ExpTextConfig lowering_config(
     out.video_token_id = config.video_token_id;
     out.ffn.num_experts = config.ffn.num_experts;
     out.ffn.num_experts_per_tok = config.ffn.num_experts_per_tok;
-    out.ffn.moe_intermediate_size = config.ffn.intermediate_size;
-    out.ffn.shared_expert_intermediate_size = config.ffn.shared_intermediate_size;
+    out.ffn.moe_intermediate_size = config.ffn.moe_intermediate_size;
+    out.ffn.shared_expert_intermediate_size = config.ffn.shared_expert_intermediate_size;
     out.ple.layer_ids = config.ple.layer_ids;
     out.ple.embed_dim = config.ple.embed_dim;
     out.ple.ngram_size = config.ple.ngram_size;
@@ -921,7 +921,7 @@ Status validate_rank(const RankWeights& weights,
                                         __FILE__, __LINE__);
     }
     if (expert_tp_size == 0u || expert_tp_size > 4u ||
-        (config.ffn.intermediate_size % expert_tp_size) != 0u) {
+        (config.ffn.moe_intermediate_size % expert_tp_size) != 0u) {
         return Status::unsupported("qwen4moe expert TP geometry is invalid", __FILE__,
                                    __LINE__);
     }
@@ -940,11 +940,11 @@ Status validate_rank(const RankWeights& weights,
     const std::uint32_t local_experts =
         static_cast<std::uint32_t>(config.ffn.num_experts) / ep_size;
     const std::uint32_t expert_intermediate =
-        static_cast<std::uint32_t>(config.ffn.intermediate_size);
+        static_cast<std::uint32_t>(config.ffn.moe_intermediate_size);
     const std::uint32_t local_expert_intermediate =
         expert_intermediate / expert_tp_size;
     const std::uint32_t shared_intermediate =
-        static_cast<std::uint32_t>(config.ffn.shared_intermediate_size);
+        static_cast<std::uint32_t>(config.ffn.shared_expert_intermediate_size);
     const std::uint32_t index_width =
         static_cast<std::uint32_t>((config.indexer.n_heads + config.indexer.kv_heads) *
                                    config.indexer.head_dim);

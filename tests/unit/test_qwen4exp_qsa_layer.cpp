@@ -1,3 +1,4 @@
+#include <shelf/models/qwen4exp/model/hyper_connection_lowering.h>
 #include <shelf/models/qwen4exp/model/layer_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 

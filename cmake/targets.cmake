@@ -507,6 +507,11 @@ set(
     src/shelf/models/common/qwen4_hybrid/config.cpp
     src/shelf/models/common/qwen4_hybrid/ple_table.cpp
     src/shelf/models/common/qwen4_hybrid/ple_input.cpp
+    src/shelf/models/common/qwen4_hybrid/hyper_connection_lowering.cpp
+    src/shelf/models/common/qwen4_hybrid/layer_lowering.cpp
+    src/shelf/models/common/qwen4_hybrid/moe_lowering.cpp
+    src/shelf/models/common/qwen4_hybrid/ple_lowering.cpp
+    src/shelf/models/common/qwen4_hybrid/qsa_lowering.cpp
 )
 
 add_library(shelf_qwen4_hybrid STATIC ${SHELF_QWEN4_HYBRID_SOURCES})
@@ -526,11 +531,6 @@ set(
     src/shelf/models/qwen4exp/model/qwen4exp_model.cpp
     src/shelf/models/qwen4exp/model/looped_adapter.cpp
     src/shelf/models/qwen4exp/model/lower_to_primitives.cpp
-    src/shelf/models/qwen4exp/model/hyper_connection_lowering.cpp
-    src/shelf/models/qwen4exp/model/moe_lowering.cpp
-    src/shelf/models/qwen4exp/model/layer_lowering.cpp
-    src/shelf/models/qwen4exp/model/ple_lowering.cpp
-    src/shelf/models/qwen4exp/model/qsa_lowering.cpp
     src/shelf/models/qwen4exp/weights/ple_table.cpp
     src/shelf/models/qwen4exp/runtime/ple_input.cpp
     src/shelf/models/qwen4exp/runtime/moe_expert_cache.cpp
@@ -544,7 +544,7 @@ target_compile_features(shelf_qwen4exp PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen4exp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen4exp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_qwen4exp SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen4exp PUBLIC shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_gpu shelf_quant_ngram)
+target_link_libraries(shelf_qwen4exp PUBLIC shelf_qwen4_hybrid shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_gpu shelf_quant_ngram)
 target_compile_options(shelf_qwen4exp PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Qwen4-35B-A3B (model_type qwen4_moe): BF16 backbone, FP8 block routed experts and the

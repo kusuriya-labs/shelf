@@ -1,4 +1,5 @@
 #include <shelf/io/safetensors_writer.h>
+#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
 #include <shelf/quantization/ngram/ngram.h>
 

@@ -1,20 +1,20 @@
-#include <shelf/models/qwen4exp/model/qsa_lowering.h>
+#include <shelf/models/common/qwen4_hybrid/qsa_lowering.h>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4_hybrid {
 
 namespace RT = ::shelf::runtime;
 using ::shelf::qwen_hybrid::Emitter;
 
-Qwen4ExpQsaIndexerGeometry make_qwen4exp_qsa_indexer_geometry(
-    const Qwen4ExpTextConfig& config, std::uint32_t blocks, std::uint32_t state_index) {
+Qwen4QsaIndexerGeometry make_qwen4_qsa_indexer_geometry(
+    const Qwen4TextConfig& config, std::uint32_t blocks, std::uint32_t state_index) {
     const std::uint32_t index_comp =
         static_cast<std::uint32_t>(config.indexer.compress_ratio);
     const std::uint32_t index_budget =
         static_cast<std::uint32_t>(config.indexer.budget);
     const std::uint32_t rotary_dim = static_cast<std::uint32_t>(
         static_cast<double>(config.attention_head_dim) * config.partial_rotary_factor);
-    Qwen4ExpQsaIndexerGeometry geometry;
+    Qwen4QsaIndexerGeometry geometry;
     geometry.hidden = static_cast<std::uint32_t>(config.hidden_size);
     geometry.heads = static_cast<std::uint32_t>(config.indexer.n_heads);
     geometry.head_dim = static_cast<std::uint32_t>(config.indexer.head_dim);
@@ -30,24 +30,24 @@ Qwen4ExpQsaIndexerGeometry make_qwen4exp_qsa_indexer_geometry(
     return geometry;
 }
 
-Result<Qwen4ExpQsaIndexerOutputs> emit_qwen4exp_qsa_indexer(
-    Emitter& em, const Qwen4ExpQsaIndexerGeometry& geometry,
-    const Qwen4ExpQsaIndexerWeights& weights, const Qwen4ExpQsaIndexerIndices& indices,
+Result<Qwen4QsaIndexerOutputs> emit_qwen4_qsa_indexer(
+    Emitter& em, const Qwen4QsaIndexerGeometry& geometry,
+    const Qwen4QsaIndexerWeights& weights, const Qwen4QsaIndexerIndices& indices,
     RT::ValueId normed, const char* debug_prefix) {
     return ::shelf::qwen_hybrid::emit_qsa_indexer(em, geometry, weights, indices, normed,
                                                   debug_prefix);
 }
 
-Result<RT::ValueId> emit_qwen4exp_qsa(
-    Emitter& em, const Qwen4ExpQsaLoweringGeometry& geometry,
-    const Qwen4ExpQsaLoweringWeights& weights, const Qwen4ExpQsaLoweringIndices& indices,
+Result<RT::ValueId> emit_qwen4_qsa(
+    Emitter& em, const Qwen4QsaLoweringGeometry& geometry,
+    const Qwen4QsaLoweringWeights& weights, const Qwen4QsaLoweringIndices& indices,
     RT::ValueId normed, const char* debug_prefix) {
     const std::uint32_t ratio = geometry.indexer.compress_ratio;
     if (ratio == 0u || (ratio & (ratio - 1u)) != 0u) {
         return Status::invalid_argument(
-            "Qwen4Exp QSA block size must be a power of two", __FILE__, __LINE__);
+            "Qwen4 QSA block size must be a power of two", __FILE__, __LINE__);
     }
-    auto indexer = emit_qwen4exp_qsa_indexer(em, geometry.indexer, weights.indexer,
+    auto indexer = emit_qwen4_qsa_indexer(em, geometry.indexer, weights.indexer,
                                              indices.indexer, normed, debug_prefix);
     if (!indexer.ok()) return indexer.status();
 

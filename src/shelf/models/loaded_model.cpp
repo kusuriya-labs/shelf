@@ -362,7 +362,7 @@ std::size_t LoadedModel::executor_reserve_bytes(std::size_t max_batch_rows,
     const std::size_t token_row_ffn =
         hunyuan_ != nullptr ? hunyuan_->config.intermediate_size
         : plamo_ != nullptr ? plamo_->config.intermediate_size
-        : qwen4moe_ != nullptr ? qwen4moe_->text_config().ffn.shared_intermediate_size
+        : qwen4moe_ != nullptr ? qwen4moe_->text_config().ffn.shared_expert_intermediate_size
         : qwen4exp_ != nullptr ? qwen4exp_->text_config().ffn.shared_expert_intermediate_size
         : qsa_ != nullptr ? qsa_->text_config().ffn.intermediate_size
         : moe_ != nullptr ? moe_->text_config().ffn.shared_expert_intermediate_size
@@ -430,8 +430,8 @@ std::size_t LoadedModel::executor_reserve_bytes(std::size_t max_batch_rows,
         static_cast<shelf::qwen_hybrid::QwenHybridConfig&>(grouped) = text;
         grouped.ffn.num_experts = text.ffn.num_experts;
         grouped.ffn.num_experts_per_tok = text.ffn.num_experts_per_tok;
-        grouped.ffn.moe_intermediate_size = text.ffn.intermediate_size;
-        grouped.ffn.shared_expert_intermediate_size = text.ffn.shared_intermediate_size;
+        grouped.ffn.moe_intermediate_size = text.ffn.moe_intermediate_size;
+        grouped.ffn.shared_expert_intermediate_size = text.ffn.shared_expert_intermediate_size;
         total += shelf::qwen35moe::moe_executor_grouped_bytes(grouped, max_batch_rows, tp_size);
         const std::uint32_t seqs = static_cast<std::uint32_t>(
             std::max<std::size_t>(1u, max_scheduled_requests));
@@ -611,7 +611,7 @@ MtpExecutorTerms mtp_executor_terms(const LoadedModel& model, std::size_t rows,
     if (model.qwen4moe_model() != nullptr) {
         const auto& q4m = *model.qwen4moe_model();
         terms.token_row_intermediate =
-            q4m.text_config().ffn.shared_intermediate_size;
+            q4m.text_config().ffn.shared_expert_intermediate_size;
         terms.grouped_executor_bytes =
             shelf::qwen4moe::mtp_grouped_executor_bytes(q4m, rows);
         terms.exl3_linear_workspace = false;
