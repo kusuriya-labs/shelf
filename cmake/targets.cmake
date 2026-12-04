@@ -477,7 +477,6 @@ set(
     src/shelf/models/common/qwen_hybrid/tensor_partition.cpp
     src/shelf/models/common/qwen_hybrid/tensor_parallel_context.cpp
     src/shelf/models/common/qwen_hybrid/looped_adapter_io.cpp
-    src/shelf/models/common/qwen_backbone/rope/profile.cpp
     src/shelf/models/common/qwen_hybrid/text_config.cpp
 )
 
@@ -489,12 +488,31 @@ target_include_directories(shelf_qwen_hybrid SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}
 target_link_libraries(shelf_qwen_hybrid PUBLIC shelf_weights shelf_io shelf_quant_bundle)
 target_compile_options(shelf_qwen_hybrid PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
+# Qwen backbone components: GDN / GatedAttention / RoPE / QSA indexer / PLE /
+# HyperConnection. The components are family-neutral; qwen35 and qwen4 combine them.
+find_package(Threads REQUIRED)
+add_library(shelf_qwen_backbone STATIC
+    src/shelf/models/common/qwen_backbone/rope/profile.cpp
+    src/shelf/models/common/qwen_backbone/hyper_connection/lowering.cpp
+    src/shelf/models/common/qwen_backbone/ple/lowering.cpp
+    src/shelf/models/common/qwen_backbone/ple/table.cpp
+    src/shelf/models/common/qwen_backbone/ple/input.cpp
+)
+target_compile_features(shelf_qwen_backbone PRIVATE cxx_std_20)
+target_include_directories(shelf_qwen_backbone PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_qwen_backbone SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+target_link_libraries(shelf_qwen_backbone PUBLIC
+    shelf_core shelf_weights shelf_io shelf_quant_reference shelf_quant_ngram
+    shelf_inference_scheduling shelf_runtime shelf_qwen_hybrid
+    Threads::Threads)
+target_compile_options(shelf_qwen_backbone PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 add_library(shelf_qwen35 STATIC ${SHELF_QWEN35_SOURCES})
 target_compile_features(shelf_qwen35 PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen35 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen35 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_qwen35 SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen35 PUBLIC shelf_dflash2 shelf_qwen_hybrid shelf_weights shelf_io shelf_inference_state shelf_quant_reference shelf_quant_format shelf_quant_bundle shelf_runtime)
+target_link_libraries(shelf_qwen35 PUBLIC shelf_dflash2 shelf_qwen_backbone shelf_qwen_hybrid shelf_weights shelf_io shelf_inference_state shelf_quant_reference shelf_quant_format shelf_quant_bundle shelf_runtime)
 target_compile_options(shelf_qwen35 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Qwen3.5 MoE (model_type qwen3_5_moe): routed expert weights and config.
@@ -519,7 +537,7 @@ target_compile_features(shelf_qwen35moe PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen35moe PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen35moe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_qwen35moe SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen35moe PUBLIC shelf_moe shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+target_link_libraries(shelf_qwen35moe PUBLIC shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 target_compile_options(shelf_qwen35moe PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Family-neutral routed-expert residency cache. A model family describes its expert planes
@@ -539,12 +557,8 @@ set(
     SHELF_QWEN4_HYBRID_SOURCES
     src/shelf/models/common/qwen4_hybrid/config.cpp
     src/shelf/models/common/qwen4_hybrid/ple_geometry.cpp
-    src/shelf/models/common/qwen_backbone/ple/table.cpp
-    src/shelf/models/common/qwen_backbone/ple/input.cpp
-    src/shelf/models/common/qwen_backbone/hyper_connection/lowering.cpp
     src/shelf/models/common/qwen4_hybrid/layer_lowering.cpp
     src/shelf/models/common/qwen4_hybrid/moe_lowering.cpp
-    src/shelf/models/common/qwen_backbone/ple/lowering.cpp
     src/shelf/models/common/qwen4_hybrid/qsa_lowering.cpp
     src/shelf/models/common/qwen4_hybrid/lower_to_primitives.cpp
     src/shelf/models/common/qwen4_hybrid/executor_footprint.cpp
@@ -556,7 +570,7 @@ target_compile_features(shelf_qwen4_hybrid PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen4_hybrid PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen4_hybrid PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_qwen4_hybrid SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen4_hybrid PUBLIC shelf_moe shelf_qwen_hybrid shelf_io shelf_quant_format shelf_quant_reference shelf_runtime)
+target_link_libraries(shelf_qwen4_hybrid PUBLIC shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_io shelf_quant_format shelf_quant_reference shelf_runtime)
 target_compile_options(shelf_qwen4_hybrid PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Qwen3.8-Flash-Next (model_type qwen4_exp): EXL3 body, PLE n-gram table and the

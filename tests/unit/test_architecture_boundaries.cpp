@@ -278,6 +278,19 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_moe", "shelf_qwen4_hybrid"},
         {"shelf_moe", "shelf_qwen4exp"},
         {"shelf_moe", "shelf_qwen4moe"},
+        {"shelf_qwen_backbone", "shelf_qwen35"},
+        {"shelf_qwen_backbone", "shelf_qwen35moe"},
+        {"shelf_qwen_backbone", "shelf_qwen35_runtime"},
+        {"shelf_qwen_backbone", "shelf_qwen4exp"},
+        {"shelf_qwen_backbone", "shelf_qwen4moe"},
+        {"shelf_qwen_backbone", "shelf_models"},
+        {"shelf_qwen_backbone", "shelf_engine"},
+        {"shelf_runtime", "shelf_qwen_backbone"},
+        {"shelf_inference_state", "shelf_qwen_backbone"},
+        {"shelf_inference_scheduling", "shelf_qwen_backbone"},
+        {"shelf_inference_execution", "shelf_qwen_backbone"},
+        {"shelf_weights", "shelf_qwen_backbone"},
+        {"shelf_io", "shelf_qwen_backbone"},
     };
     for (const auto& rule : forbidden_edges) {
         const std::vector<std::string> links = linked_targets(text, rule.target);
@@ -291,6 +304,27 @@ void check_cmake_target_edges(const fs::path& root) {
             }
         }
         ++passed;
+    }
+
+    for (const char* source : {
+             "src/shelf/models/common/qwen_backbone/rope/profile.cpp",
+             "src/shelf/models/common/qwen_backbone/hyper_connection/lowering.cpp",
+             "src/shelf/models/common/qwen_backbone/ple/lowering.cpp",
+             "src/shelf/models/common/qwen_backbone/ple/table.cpp",
+             "src/shelf/models/common/qwen_backbone/ple/input.cpp",
+         }) {
+        std::size_t occurrences = 0;
+        std::size_t pos = 0;
+        while ((pos = text.find(source, pos)) != std::string::npos) {
+            ++occurrences;
+            pos += 1;
+        }
+        if (occurrences != 1u) {
+            fail(std::string(source) + " is registered " + std::to_string(occurrences) +
+                 " times");
+        } else {
+            ++passed;
+        }
     }
 
     // Both families build on the shared hybrid target rather than on each other.
