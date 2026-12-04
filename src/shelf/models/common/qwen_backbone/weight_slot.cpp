@@ -1,7 +1,7 @@
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
 
 namespace shelf {
-namespace qwen_hybrid {
+namespace qwen_backbone {
 
 namespace RT = ::shelf::runtime;
 namespace W = ::shelf::weights;
@@ -68,5 +68,5 @@ RT::WeightSlot make_weight_slot(const W::MatrixWeight& w) {
     return s;
 }
 
-}
-}
+}  // namespace qwen_backbone
+}  // namespace shelf

@@ -155,7 +155,8 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   家族非依存 target。`Emitter` / `LoraLoweringBinding` / `checked_*` /
   `check_config_identity` の正本で、qwen35 / qwen4 / plamo3 / hunyuan_dense が使う。
 - `shelf_qwen_backbone` は `models/common/qwen_backbone` の GDN / GatedAttention /
-  RoPE / QSA indexer / PLE / HyperConnection の実装を持つ家族非依存 target。
+  RoPE / QSA indexer / PLE / HyperConnection の実装と、共有 block / head lowering、
+  `make_weight_slot` を持つ家族非依存 target。
   `shelf_qwen35` / `shelf_qwen35moe` / `shelf_qwen4_hybrid` から link され、
   family や `shelf_models`、`shelf_qwen_hybrid` へは link しない。
 - `shelf_qwen_hybrid` は Qwen hybrid backbone の共通部。FFN の形に依存しない config

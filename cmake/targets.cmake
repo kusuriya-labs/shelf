@@ -484,7 +484,6 @@ set(
     src/shelf/models/common/qwen_hybrid/config.cpp
     src/shelf/models/common/qwen_hybrid/weight_loader.cpp
     src/shelf/models/common/qwen_hybrid/weight_validation.cpp
-    src/shelf/models/common/qwen_hybrid/weight_slot.cpp
     src/shelf/models/common/qwen_hybrid/tensor_partition.cpp
     src/shelf/models/common/qwen_hybrid/tensor_parallel_context.cpp
     src/shelf/models/common/qwen_hybrid/looped_adapter_io.cpp
@@ -508,6 +507,7 @@ add_library(shelf_qwen_backbone STATIC
     src/shelf/models/common/qwen_backbone/ple/lowering.cpp
     src/shelf/models/common/qwen_backbone/ple/table.cpp
     src/shelf/models/common/qwen_backbone/ple/input.cpp
+    src/shelf/models/common/qwen_backbone/weight_slot.cpp
 )
 target_compile_features(shelf_qwen_backbone PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen_backbone PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

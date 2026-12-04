@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen_hybrid/emitter.h>
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
 #include <shelf/models/common/qwen_hybrid/block_lowering.h>
 #include <shelf/models/common/qwen_hybrid/head_lowering.h>

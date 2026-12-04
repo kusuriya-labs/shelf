@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen_hybrid/emitter.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/runtime/graph/primitive_node.h>
 #include <algorithm>
