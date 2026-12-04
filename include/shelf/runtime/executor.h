@@ -582,6 +582,9 @@ struct ExecutorPlan {
     std::uint64_t max_staging_bytes = 0;
     uint32_t stochastic_topk_partitions = 0;
     std::size_t stochastic_topk_scratch_bytes = 0;
+    // Exact arena bytes the create path consumes from the arena for this plan. Computed by
+    // plan_executor from the same shapes the allocation path reads, so it is the sole source
+    // of the executor's required capacity: nothing else may estimate it.
     std::size_t arena_bytes = 0;
     std::function<Status(Executor&)> post_create;
 };

@@ -1,3 +1,6 @@
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/models/qwen35/runtime/pipeline_parallel.h>
@@ -170,6 +173,53 @@ int main() {
     compare_plans(single_plan.value(), rank_plan.value(), "single-vs-rank");
     compare_plans(single_plan.value(), stage_plan.value(), "single-vs-stage");
     compare_plans(rank_plan.value(), stage_plan.value(), "rank-vs-stage");
+
+    // Gate 3-B: arena_bytes is the sole source of required executor capacity. Creating the
+    // executor from each path's plan must consume no more than the plan says, and the slack
+    // must stay inside the per-allocation alignment padding the plan accounts for.
+    const auto check_actual = [&](const rt::ExecutorPlan& plan, const char* tag) {
+        auto kv_result = shelf::state::PagedKVPool::create(
+            gpu_arena, 4u, 16u, 2u, 2u, 16u, shelf::kernel::KVCacheDType::BF16);
+        if (!kv_result.ok()) {
+            check(false, std::string(tag) + " kv pool: " + kv_result.status().message());
+            return;
+        }
+        auto gdn_result = shelf::state::GdnStatePool::create(
+            gpu_arena, 2u,
+            shelf::state::GdnStatePoolLayout::make(2u, 2048u, 3u, 8u, 128u, 128u));
+        if (!gdn_result.ok()) {
+            check(false, std::string(tag) + " gdn pool: " + gdn_result.status().message());
+            return;
+        }
+        auto seq_result = shelf::state::SequenceSlotPool::create(gpu_arena, 2u, 16u);
+        if (!seq_result.ok()) {
+            check(false, std::string(tag) + " seq pool: " + seq_result.status().message());
+            return;
+        }
+        shelf::state::PagedKVPool kv_pool = kv_result.release();
+        shelf::state::GdnStatePool gdn_pool = gdn_result.release();
+        shelf::state::SequenceSlotPool seq_pool = seq_result.release();
+        rt::ExecutorPlan plan_copy = plan;
+        const std::size_t before = gpu_arena.used();
+        auto created = rt::create_executor_from_plan(
+            std::move(plan_copy), seq_pool, gdn_pool, kv_pool, gpu_arena);
+        const std::size_t actual = gpu_arena.used() - before;
+        if (!created.ok()) {
+            check(false, std::string(tag) + " create: " + created.status().message());
+            return;
+        }
+        std::printf("PLAN_ACTUAL %s planned=%zu actual=%zu\n", tag, plan.arena_bytes,
+                    actual);
+        check(actual <= plan.arena_bytes, std::string(tag) + " plan covers actual allocation");
+        check(plan.arena_bytes - actual <= 4096u,
+              std::string(tag) + " plan stays within alignment slack");
+        auto shutdown = rt::executor_shutdown(created.value());
+        check(shutdown.ok(), std::string(tag) + " shutdown");
+    };
+
+    check_actual(single_plan.value(), "single");
+    check_actual(rank_plan.value(), "rank");
+    check_actual(stage_plan.value(), "stage");
 
     std::printf("test_entry_point_parity: %s\n", g_failed == 0 ? "PASS" : "FAIL");
     return g_failed == 0 ? 0 : 1;

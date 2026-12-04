@@ -90,9 +90,6 @@ public:
         return model_.text_config().ffn.shared_expert_intermediate_size;
     }
 
-    std::size_t ffn_workspace_reserve_bytes(std::size_t max_batch_rows) const override {
-        return moe_executor_grouped_bytes(model_.text_config(), max_batch_rows, 1u);
-    }
 
     bool uses_exl3_linear() const override { return qwen35moe::uses_exl3_linear(model_.weights()); }
 

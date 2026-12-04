@@ -159,16 +159,6 @@ public:
     [[nodiscard]]
     HostMemoryBytes host_memory_bytes() const noexcept;
 
-    // The arena bytes the executor needs: the shared part plus, for grouped experts, the
-    // group-row planes and the routing plan.
-    [[nodiscard]]
-    std::size_t executor_reserve_bytes(std::size_t max_batch_rows,
-                                       std::size_t max_scheduled_requests,
-                                       std::size_t max_scheduled_output_rows,
-                                       std::size_t target_hidden_tap_count,
-                                       std::size_t tp_size,
-                                       std::size_t max_context_tokens) const;
-
     // Arena bytes the prefix cache allocates for the state it captures, on top of what
     // prefix_cache_bytes() reports. The plan must include it before the KV pool is sized,
     // because the capture pool is allocated after the KV pool is fixed.

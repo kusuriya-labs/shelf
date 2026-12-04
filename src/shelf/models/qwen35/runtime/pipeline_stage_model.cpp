@@ -75,7 +75,6 @@ public:
     std::size_t token_row_ffn_size() const override {
         return model_.text_config().ffn.intermediate_size;
     }
-    std::size_t ffn_workspace_reserve_bytes(std::size_t) const override { return 0u; }
     bool uses_exl3_linear() const override {
         return ::shelf::qwen35::uses_exl3_linear(model_.weights());
     }

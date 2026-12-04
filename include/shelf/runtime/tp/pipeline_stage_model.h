@@ -33,7 +33,6 @@ public:
     virtual std::uint64_t weight_bytes() const = 0;
     virtual std::uint64_t host_pinned_bytes() const { return 0u; }
     virtual std::size_t token_row_ffn_size() const = 0;
-    virtual std::size_t ffn_workspace_reserve_bytes(std::size_t max_batch_rows) const = 0;
     virtual bool uses_exl3_linear() const = 0;
     virtual std::uint32_t pipeline_hidden_width() const { return 0u; }
 

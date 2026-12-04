@@ -796,7 +796,6 @@ decode は `shelf-compute` で通る。実行の経緯と計測値は `docs/rese
   `Qwen35MoeLowerOptions::stage` でその範囲だけ lower する。embed は first stage、lm_head と
   final norm は last stage。expert 平面は layer 軸で割られ、**TP と PP を同時に割る配線は
   無い**（stage + partition plan は loader で `unsupported`）。stage model は
-  `shelf::models::PipelineStageModel` 経由で注入され、executor footprint は
-  `token_row_ffn_size`（shared expert 幅）と `ffn_workspace_reserve_bytes`
-  （group 行平面 + plan scratch）の 2 項で組む。契約は
-  [multi-gpu.md](multi-gpu.md) の pipeline parallel 節が正本
+  `shelf::models::PipelineStageModel` 経由で注入され、step の必要容量は
+  `ExecutorPlan::arena_bytes` が正本である（group 行平面と plan scratch を含む）。
+  契約は [multi-gpu.md](multi-gpu.md) の pipeline parallel 節が正本

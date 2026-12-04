@@ -34,7 +34,6 @@ public:
     virtual std::uint64_t host_offload_expert_bytes() const { return 0u; }
     virtual std::uint64_t host_ple_table_bytes() const { return 0u; }
     virtual std::size_t token_row_ffn_size() const = 0;
-    virtual std::size_t ffn_workspace_reserve_bytes(std::size_t max_batch_rows) const = 0;
     virtual bool uses_exl3_linear() const = 0;
     virtual shelf::weights::Exl3LinearShape exl3_linear_shape() const { return {}; }
     virtual shelf::weights::Exl3LinearShape mtp_exl3_linear_shape() const { return {}; }

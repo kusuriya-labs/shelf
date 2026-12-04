@@ -184,8 +184,13 @@ TP（`TpRankRuntime::initialize`）・PP（`PipelineStageRuntime::initialize`）
 実行して実測値 `plan.arena_bytes` を得るため、auto 時の実行時見積もりにヒューリスティック
 係数は入らない（KV pool 確保後に `create_executor_from_plan` で GPU / arena を割る）。
 
-`--working-set-reserve-gib 0`（既定）かつ `plan_executor` を使わない fallback / テスト用には、
-`executor_footprint.h` の式を残している。
+`ExecutorPlan::arena_bytes` が executor の必要容量の唯一の正本である。`plan_executor` が
+同じ shape から算出し、`create_executor_from_plan` がその範囲で arena を消費する。
+Single / TP / PP の各経路はこの値だけを使い、family 別の概算式で必要量を計算しない。
+
+`executor_reserve_bytes`（`executor_footprint.h`）は MTP / DFlash2 の draft executor 予約に
+だけ残る概算である。`LoadedModel::executor_reserve_bytes` は production caller がなく、
+Gate 3-C で削除した。
 
 ```text
 reserve = align(values_per_row × Npad × hidden × 2)
@@ -207,17 +212,12 @@ values_per_row = 44 × (hidden + intermediate / tp) / (hidden + intermediate)
   `token_hidden {Npad, H}`、target hidden taps、sampling radix、
   `create_device_batch_context` の各 buffer、scratch 32 KiB、attention partials 32 MiB）
 
-grouped expert と QSA を持つ family（Qwen4Exp）は、上の式に加えて
-`TpRankModel::ffn_workspace_reserve_bytes()` と
-`TpRankModel::executor_state_reserve_bytes()` を reserve へ加える。
-
-- `ffn_workspace_reserve_bytes()` は grouped row 容量の activation、`MoePlanScratch`、
-  QSA の block bitmap（行あたり `ceil(blocks / 32) * 4` byte）
-- `executor_state_reserve_bytes()` は executor が plan 後に作る state pool
-  （`QsaKeyStatePool` の pooled / partial / counts、`PleConvStatePool`）で、
-  `max_scheduled_requests` 個の slot 分を確保する。byte 数は
-  `qsa_key_state_pool_bytes()` と `ple_conv_state_pool_bytes()` が決め、pool の `create`
-  と同じ関数を使う。`test_executor_state_reserve` が arena の実消費と一致することを検証する
+grouped expert を持つ family の実際の必要量は `ExecutorPlan` が決める。
+`TpRankModel::executor_state_reserve_bytes()` は prefix cache の capture slot 分の
+state pool（`QsaKeyStatePool` の pooled / partial / counts、`PleConvStatePool`）を
+prefix 予約にだけ加える。byte 数は `qsa_key_state_pool_bytes()` と
+`ple_conv_state_pool_bytes()` が決め、pool の `create` と同じ関数を使う。
+`test_executor_state_reserve` が arena の実消費と一致することを検証する。
 
 executor footprint の実測内訳（TP1 / bucket 4096 / requests 4）は program workspace が
 ほぼ全てである（合計 1.78 GiB のうち 1,780.66 MiB。うち max program 1,748.62 MiB）。

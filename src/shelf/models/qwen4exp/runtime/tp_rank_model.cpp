@@ -177,24 +177,6 @@ public:
         return model_.text_config().ffn.shared_expert_intermediate_size;
     }
 
-    std::size_t ffn_workspace_reserve_bytes(std::size_t max_batch_rows) const override {
-        const auto& cfg = model_.text_config();
-        const std::uint32_t local_experts = context_.local_num_experts;
-        const std::uint32_t top_k = static_cast<std::uint32_t>(cfg.ffn.num_experts_per_tok);
-        const std::uint32_t tokens = static_cast<std::uint32_t>(max_batch_rows);
-        const std::uint32_t hidden = static_cast<std::uint32_t>(cfg.hidden_size);
-        const std::uint32_t inter = context_.local_moe_intermediate_size;
-        const std::uint32_t group_rows = ::shelf::runtime::grouped_row_capacity(
-            tokens, ::shelf::runtime::GroupedRowShape{local_experts, top_k});
-        std::size_t total = static_cast<std::size_t>(group_rows) * inter * 2u * 2u;
-        total += static_cast<std::size_t>(group_rows) * hidden * 2u;
-        const std::size_t rows = q35::runtime::qwen35_padded_row_count(tokens);
-        const std::size_t blocks = qsa_blocks(cfg);
-        const std::size_t mask_bytes = ((blocks + 31u) / 32u) * 4u;
-        total += rows * ((mask_bytes + 15u) / 16u) * 16u;
-        total += ::shelf::runtime::MoePlanScratch::make(tokens, local_experts, top_k).bytes();
-        return total;
-    }
 
     std::size_t executor_state_reserve_bytes(
         std::size_t max_scheduled_requests) const override {
