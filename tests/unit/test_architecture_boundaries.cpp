@@ -265,6 +265,10 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_mtp", "shelf_plamo3"},
         {"shelf_mtp", "shelf_hunyuan_dense"},
         {"shelf_mtp", "shelf_qwen_hybrid"},
+        {"shelf_mtp", "shelf_qwen_backbone"},
+        // MTP is a family-neutral drafter: it shares the runtime, not the DFlash2
+        // decoder. The DFlash2 path reaches MTP through shelf_qwen35_runtime instead.
+        {"shelf_mtp", "shelf_dflash2"},
         {"shelf_runtime", "shelf_qwen_hybrid"},
         {"shelf_inference_execution", "shelf_qwen_hybrid"},
         {"shelf_inference_state", "shelf_qwen_hybrid"},
@@ -683,6 +687,38 @@ void check_family_include_graph(const fs::path& root) {
                            {"shelf/models/qwen35", "shelf/models/qwen4",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2"});
+    // The neutral runtime / inference / common-model layers must not include a concrete
+    // family header. They are what every family links; an include edge back to qwen35,
+    // qwen4 or the shared backbone would recreate the dependency Gate 6/7 removed.
+    check_include_prefixes({root / "include/shelf/runtime", root / "src/shelf/runtime",
+                            root / "include/shelf/inference", root / "src/shelf/inference"},
+                           {"shelf/models/qwen35", "shelf/models/qwen4",
+                            "shelf/models/common/qwen_backbone",
+                            "shelf/models/plamo3", "shelf/models/hunyuan_dense",
+                            "shelf/models/inkling2", "shelf/models/loaded_model.h",
+                            "shelf/models/tp_rank_model.h",
+                            "shelf/models/pipeline_stage_model.h"});
+    // The engine orchestrates models through the connection layer, so it may use
+    // loaded_model / tp_rank_model / pipeline_stage_model, but never a family header.
+    check_include_prefixes({root / "include/shelf/engine", root / "src/shelf/engine"},
+                           {"shelf/models/qwen35", "shelf/models/qwen4",
+                            "shelf/models/common/qwen_backbone",
+                            "shelf/models/plamo3", "shelf/models/hunyuan_dense",
+                            "shelf/models/inkling2"});
+    // The shared model layer may include the backbone, but not a concrete family.
+    check_include_prefixes({root / "include/shelf/models/common",
+                            root / "src/shelf/models/common"},
+                           {"shelf/models/qwen35", "shelf/models/qwen4",
+                            "shelf/models/plamo3", "shelf/models/hunyuan_dense",
+                            "shelf/models/inkling2"});
+    // The backbone is the lowest shared model layer: it includes no model layer at all.
+    check_include_prefixes({root / "include/shelf/models/common/qwen_backbone",
+                            root / "src/shelf/models/common/qwen_backbone"},
+                           {"shelf/models/qwen35", "shelf/models/qwen4",
+                            "shelf/models/common/qwen_hybrid",
+                            "shelf/models/plamo3", "shelf/models/hunyuan_dense",
+                            "shelf/models/inkling2"});
+
     // The Qwen4 body weight / layer wiring stays independent of the FFN module.
     for (const auto& file : {root / "include/shelf/models/qwen4/model/layer_lowering.h",
                              root / "src/shelf/models/qwen4/model/layer_lowering.cpp",

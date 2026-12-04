@@ -631,7 +631,6 @@ target_include_directories(shelf_mtp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include
 target_include_directories(shelf_mtp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(shelf_mtp PUBLIC
     shelf_runtime
-    shelf_dflash2
     shelf_inference_state
     shelf_inference_execution
     shelf_kernels_optimized
