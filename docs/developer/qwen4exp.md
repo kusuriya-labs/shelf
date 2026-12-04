@@ -11,7 +11,7 @@ BF16 shard は load-time INT6 量子化の廃止により未対応）。
 `config.json` の `text_config` が `ple_layer_ids`、`hc_count`、`ngram_size` を持つ
 checkpoint を Qwen4 系と判定する。`model_type` は allowlist gate であり、
 `qwen4_exp` / `qwen4_exp_text` / `qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision` を受理する。
-`qwen4_moe*` は checkpoint の量子化形式に応じて `probe_model_dir` が振り分け、Block FP8（`128x128`）は `ModelFamily::Qwen4Moe`（`shelf::qwen4moe`）、EXL3-INT8 / MXFP4 は `ModelFamily::Qwen4Exp`（`shelf::qwen4exp`）のローダを用いる。
+`qwen4_moe*` は checkpoint の量子化形式に応じて `probe_model_dir` が振り分け、Block FP8（`128x128`）は `ModelFamily::Qwen4Moe`（`shelf::qwen4::moe` / `models/qwen4/moe`）、EXL3-INT8 / MXFP4 は `ModelFamily::Qwen4Exp`（`shelf::qwen4::exp` / `models/qwen4/exp`）のローダを用いる。共通基盤は `shelf::qwen4`（`models/qwen4/model` / `models/qwen4/weights`）に置く。
 
 `shelf-compute` は `--tensor-parallel 2|4` で起動する。prefix cache は QSA key state と
 PLE conv state を shadow slot に保持し（[prefix_cache.md](prefix_cache.md)）、restore 時に
@@ -40,7 +40,7 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
 | attention / GDN | EXL3 / MXFP4 / FP8 | TP rank の local head / feature 幅に分割 |
 | PLE table（FP8 shard checkpoint） | FP8 E4M3 per-tensor + BF16 `[1]` | CPU RAM に 1 個を共有 |
 | PLE table（Ngram4 / Ngram5） | bundle root の `ngram_manifest.json`（`format: "ngram-q"`）と対応 safetensors shard | CPU RAM に 1 個を共有 |
-| embed | BF16 | rank ごとの語彙 shard を pinned host RAM に置く |
+| embed | BF16 / 事前量子化 `Int8W32`（`int8_w32_fp16_g32`） | rank ごとの語彙 shard を pinned host RAM に置く |
 | lm_head | EXL3 / BF16（load 時に INT8 W32 化あり） | 全 rank に複製、または語彙分割 |
 | hyper / router | BF16 | 全 rank に複製 |
 
@@ -67,9 +67,9 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   `hc_count * hidden_size` にする。Qwen4Exp の pre-mixer residual は hidden より広く、
   既定値のままにすると出力 buffer が不足する。
 - embed_tokens は VRAM ではなく pinned host RAM に置く。ローダは `PinnedHostArena`
-  （`hipHostMallocMapped`）に BF16 表を複製し、device テンソルを作らない。
-  `WeightSlot::device_ptr` には host ポインタが入り、embedding lookup は GPU から
-  直接読む。tied embedding は扱わないため、常にこの配置になる。量は
+  （`hipHostMallocMapped`）に BF16 または事前量子化 `Int8W32`（`int8_w32_fp16_g32`）表を配置し、
+  device テンソルを作らない。`WeightSlot::device_ptr` には host ポインタが入り、
+  embedding lookup は GPU から直接読む。tied embedding は扱わないため、常にこの配置になる。量は
   `MEMORY_PLAN host memory` の `embedding` に出る。
 - routed expert は既定で全 local expert を VRAM に置く。`--moe-host-experts N`
   （layer あたり）を設定すると、各 layer の N expert を pinned host の plane に置き、
@@ -343,16 +343,16 @@ expert offload の E2E（TP=2）:
 
 ## 9. Qwen4-35B-A3B（`qwen4_moe` EXL3-INT8 / MXFP4）および B=1 Decode Megakernel
 
-`Qwen/Qwen4-35B-A3B`（`architectures: ["Qwen4MoeForConditionalGeneration"]`、`model_type: "qwen4_moe"` / `"qwen4_moe_text"` / `"qwen4_moe_vision"`）のうち EXL3-INT8 / MXFP4 量子化チェックポイントは `common/qwen4_hybrid` を共通基盤としつつ `qwen4exp` 経路でロード・実行する（Block FP8 `128x128` チェックポイントは `qwen4moe` 経路を維持）。
+`Qwen/Qwen4-35B-A3B`（`architectures: ["Qwen4MoeForConditionalGeneration"]`、`model_type: "qwen4_moe"` / `"qwen4_moe_text"` / `"qwen4_moe_vision"`）のうち EXL3-INT8 / MXFP4 量子化チェックポイントは `src/shelf/models/qwen4/`（`shelf::qwen4`）を共通基盤としつつ `shelf::qwen4::exp`（`models/qwen4/exp`）経路でロード・実行する（Block FP8 `128x128` チェックポイントは `shelf::qwen4::moe` / `models/qwen4/moe` 経路を維持）。
 
 - **identity とジオメトリ**:
   - `num_hidden_layers=40`（3:1 GDN 30 層 + QSA 10 層）、`hidden_size=2048`、`num_experts=256`、`num_experts_per_tok=8`、`moe_intermediate_size=512`、`shared_expert_intermediate_size=512`、`num_attention_heads=16`、`num_key_value_heads=2`、`head_dim=256`、`linear_num_key_heads=16`、`linear_num_value_heads=32`、`linear_key_head_dim=128`、`linear_value_head_dim=128`、`hc_count=4`、`hc_lowrank=256`、`indexer_budget=2048`、`indexer_compress_ratio=4`、`indexer_head_dim=128`、`indexer_kv_heads=1`、`indexer_n_heads=4`、`vocab_size=248320`、`max_position_embeddings=1048576`、`output_gate_type="sigmoid"`、`mrope_section=[11,11,10]` を受理する。
 - **PLE `head_dim` の一般化（`128` / `160` 対応）**:
-  - `Qwen4-35B-A3B` は `ple_layer_ids=[2]`（`layers.1.ple.*`）、`ngram_size=3`、`heads_per_ngram=8`、`ple_embed_dim=2048`、`split_ngram_parts=128` を持ち、`ple.head_dim = 2048 / ((3 - 1) * 8) = 128` となる。共通層 `common/qwen4_hybrid/config.cpp` と `PleTable` が任意の `ple.head_dim`（`128` / `160` を含む）に対応する。
+  - `Qwen4-35B-A3B` は `ple_layer_ids=[2]`（`layers.1.ple.*`）、`ngram_size=3`、`heads_per_ngram=8`、`ple_embed_dim=2048`、`split_ngram_parts=128` を持ち、`ple.head_dim = 2048 / ((3 - 1) * 8) = 128` となる。共通層 `src/shelf/models/qwen4/model/config.cpp`（および `ple_geometry.cpp`）と `PleTable` が任意の `ple.head_dim`（`128` / `160` を含む）に対応する。
 - **ROTG4 1M コンテキスト契約**:
   - `PagedAttentionSelector` は ROTG4 KV（`F32` 出力、`head_dim=256`、`page_tokens=16`）について `(q_heads=16, kv_heads=2)` および `(q_heads=8, kv_heads=1)` の両方で `max_visible_tokens = 1048576` まで `Optimized` 実装を選択する。
 - **B=1 Decode Megakernel（`gfx1201`）**:
-  - 実装は `include/shelf/kernels/fused/qwen4_35b/megakernel.h`・`src/shelf/kernels/fused/qwen4_35b/megakernel.hip` および `include/shelf/inference/execution/qwen4_35b_megakernel.h`・`src/shelf/inference/execution/qwen4_35b_megakernel.hip` に置き、`src/shelf/runtime/executor.hip` の単一リクエスト decode 経路から呼ぶ。
+  - 実装は `include/shelf/kernels/fused/qwen4_35b/megakernel.h`・`src/shelf/kernels/fused/qwen4_35b/megakernel.hip` および `include/shelf/inference/execution/qwen4_35b_megakernel.h`・`src/shelf/inference/execution/qwen4_35b_megakernel.hip` に置き、適用可否は `src/shelf/models/qwen4/model/megakernel_eligibility.cpp` の構造判定で評価して `src/shelf/runtime/executor.hip` の単一リクエスト decode 経路から呼ぶ。
   - 単一リクエスト・`B=1` decode（`actual_rows == 1`、`num_requests == 1`、`num_decode_requests == 1`、`cpu_moe == nullptr`、`TP=1`）で、40 層（PLE 注入 + HyperConnection + GDN / QSA + MoE 256E top-8 + shared expert）および final mixer を `64 CTA × 256 threads` の単一 `hipLaunchCooperativeKernel` に統合し、EXL3-INT8（動的 `RateBlock`、`BF16` フォールバック）および `BF16` / `ROTG4`（`k4v4` / `k5v4` + `Sink-16`）KV をサポートする。
   - `qwen4_35b_decode_megakernel_kernel` は単一 GEMM エンジン・LDS ベース引数配置を採用し、`tools/check_kernel_spills.py` で `<BF16>` / `<ROTG4>` ともに `vgpr_spill=0` / `sgpr_spill=0` / `private=0` を契約とする（`LDS=23872 B`）。
   - 適用時は PLE 外部入力（`external_input_preparer`）を含む構成でもステップごとの H2D コピーと cooperative launch を HIP Graph にキャプチャして再利用できる。

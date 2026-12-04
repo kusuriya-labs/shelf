@@ -87,9 +87,9 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/inference/execution/**` | `shelf::execution` |
 | `shelf/inference/prefix/**` | `shelf::inference::prefix` |
 | `shelf/models/common/qwen_hybrid/**` | `shelf::qwen_hybrid` |
-| `shelf/models/common/drafter/**` | `shelf::drafter` |
+| `shelf/models/common/qwen_backbone/**` | `shelf::qwen_backbone` |
 | `shelf/models/common/moe/**` | `shelf::moe` |
-| `shelf/models/qwen35/**` | `shelf::qwen35`（下位: `runtime` / `dflash2`） |
+| `shelf/models/qwen35/**` | `shelf::qwen35`（下位: `dflash2`、`moe` は下記） |
 | `shelf/models/qwen35/moe/**` | `shelf::qwen35::moe` |
 | `shelf/models/qwen4/model/**` | `shelf::qwen4` |
 | `shelf/models/qwen4/weights/**` | `shelf::qwen4` |
@@ -217,9 +217,8 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   target Executor の compile / pool 生成 / 起動は `shelf_runtime` の `plan_executor` と
   `LocalRuntime` が担う
 - `shelf_mtp` は family 中立な MTP drafter runtime。drafter graph・reserve・
-  snapshot・batch step を `runtime/mtp/mtp_drafter` に置き、linear helper は
-  `models/common/drafter/linear` を共有する。family は MTP block を
-  `MtpDrafterInput` へ lowering するだけで、ここでは dense / QSA / Qwen4Exp の
+  snapshot・batch step を `runtime/mtp/mtp_drafter`（`shelf::runtime::mtp`）に置く。
+  family は MTP block を `MtpDrafterInput` へ lowering するだけで、ここでは dense / Qwen4Exp の
   どれも名指ししない
 - `shelf_models` は family 選択と model 接続の入口
   （`shelf::models::load_model_weights` / `LoadedModel` / `TpRankModel` /
@@ -334,7 +333,7 @@ drafter -> 具体 family                     : forbidden
 書くことはできるが、include と型参照は `test_architecture_boundaries` が落とす。
 
 `src/shelf/engine/**` は model-neutral な実行編成だけを持ち、`nlohmann/json` や
-serving schema を参照しない。MTP は `models/common/drafter`、DFlash2 は
+serving schema を参照しない。MTP は `shelf_mtp`（`shelf::runtime::mtp`）、DFlash2 は
 `shelf_runtime` の型を使うため、engine に family 固有の例外はない。
 新しい family 固有処理を engine に足さず、models または共通 runtime 側へ置く。
 
