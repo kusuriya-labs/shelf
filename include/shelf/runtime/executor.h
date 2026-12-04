@@ -297,6 +297,11 @@ struct ExecutorModelInput {
     std::uint32_t ple_conv_channels = 0;
 };
 
+struct ModelDefinition {
+    ExecutorModelInput input;
+    ExecutorConfig config;
+};
+
 // Prepares the extra external input (the PLE embedding rows) for one batch. The executor
 // owns no PLE policy: the family that has PLE supplies this hook.
 using ExternalInputPreparer =
@@ -586,6 +591,10 @@ Result<ExecutorPlan> plan_executor(
     ExecutorModelInput&& input,
     uint32_t max_sequences,
     const ExecutorConfig& config);
+
+Result<ExecutorPlan> plan_executor(
+    ModelDefinition&& definition,
+    uint32_t max_sequences);
 
 Result<Executor> create_executor_from_plan(
     ExecutorPlan&& plan,

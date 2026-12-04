@@ -42,6 +42,7 @@ using ::shelf::runtime::ExternalInputPreparer;
 using ::shelf::runtime::ExternalPrefixRestoreHandler;
 using ::shelf::runtime::GraphCacheSlot;
 using ::shelf::runtime::LayerOverrideSource;
+using ::shelf::runtime::ModelDefinition;
 using ::shelf::runtime::PendingBatch;
 using ::shelf::runtime::PendingRequestCommit;
 using ::shelf::runtime::QsaSpecReplayRequest;
@@ -197,6 +198,10 @@ using ::shelf::runtime::program_set_needs_qsa_workspace;
 using ::shelf::runtime::read_layer_override_sources;
 using ::shelf::runtime::replay_qsa_spec_state;
 using ::shelf::runtime::submit_batch;
+
+Result<ModelDefinition> build_model_definition(
+    const Qwen35Model& model,
+    const ExecutorConfig& config);
 
 Result<ExecutorPlan> plan_model_executor(
     const Qwen35Model& model,

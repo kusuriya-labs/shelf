@@ -79,9 +79,8 @@ Status compare_geometry(uint32_t expected_gdn_layers,
 
 }  // namespace
 
-Result<ExecutorPlan> plan_model_executor(
+Result<ModelDefinition> build_model_definition(
     const Qwen35Model& model,
-    uint32_t max_sequences,
     const ExecutorConfig& config) {
 
     std::vector<LayerOverrideSource> overrides =
@@ -167,7 +166,16 @@ Result<ExecutorPlan> plan_model_executor(
         return compare_geometry(expected_gdn_layers, expected_gdn, expected_attn_layers,
                                 expected_kv_heads, expected_head_dim, actual_gdn, kv_pool);
     };
-    return plan_executor(std::move(input), max_sequences, exec_config);
+    return ModelDefinition{std::move(input), std::move(exec_config)};
+}
+
+Result<ExecutorPlan> plan_model_executor(
+    const Qwen35Model& model,
+    uint32_t max_sequences,
+    const ExecutorConfig& config) {
+    auto definition = build_model_definition(model, config);
+    if (!definition.ok()) return definition.status();
+    return plan_executor(std::move(definition.release()), max_sequences);
 }
 
 Result<Executor> create_model_executor(

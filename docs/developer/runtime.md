@@ -165,6 +165,10 @@ executor の workspace は KV の容量を決める前に確保済みなので�
 prefix cache の capture slot に必要な GDN / QSA / PLE state は executor 生成後に確定するため、
 その時点で見積もりを更新してから KV の容量を決める。
 
+family は `ModelDefinition`（`ExecutorModelInput` と解決済み `ExecutorConfig`）を返し、
+共通 `plan_executor(ModelDefinition&&, max_sequences)` がその 1 つの定義から計画を作る。
+家族ごとに別のコンパイル経路を持たない。
+
 executor が arena から確保する量は起動時に 1 行で出す。
 
 ```text
