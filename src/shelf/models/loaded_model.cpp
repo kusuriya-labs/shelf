@@ -17,7 +17,8 @@
 #include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/models/qwen4/moe/expert_residency.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
-#include <shelf/models/qwen4/exp/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/weights.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
@@ -533,7 +534,7 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
     input.grouped_executor_bytes = terms.grouped_executor_bytes;
 
     if (qwen4moe_ != nullptr) {
-        shelf::qwen4::exp::Qwen4ExpLowerOptions lower_options;
+        shelf::qwen4::Qwen4LowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
         auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(
             qwen4moe_->text_config(), qwen4moe_->weights(), lower_options);
@@ -545,9 +546,9 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
         return input;
     }
     if (qwen4exp_ != nullptr) {
-        shelf::qwen4::exp::Qwen4ExpLowerOptions lower_options;
+        shelf::qwen4::Qwen4LowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
-        auto lowered = shelf::qwen4::exp::lower_qwen4exp_mtp_to_primitives(
+        auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(
             qwen4exp_->text_config(), qwen4exp_->weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         input.lowered = lowered.release();

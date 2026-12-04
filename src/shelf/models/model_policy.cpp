@@ -8,7 +8,8 @@
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/tp_rank_model.h>
 
 #include <algorithm>

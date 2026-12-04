@@ -1,4 +1,5 @@
-#include <shelf/models/qwen4/exp/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 
 #include <cstdio>
@@ -76,7 +77,7 @@ shelf::qwen4::exp::Qwen4ExpHyperConnectionWeights hyper() {
 }  // namespace
 
 int main() {
-    shelf::qwen4::exp::Qwen4ExpTextConfig config;
+    shelf::qwen4::Qwen4TextConfig config;
     config.vocab_size = kVocab;
     config.hidden_size = kHidden;
     config.num_hidden_layers = 2u;
@@ -156,9 +157,9 @@ int main() {
         }
     }
 
-    shelf::qwen4::exp::Qwen4ExpLowerOptions options;
+    shelf::qwen4::Qwen4LowerOptions options;
     options.max_context_tokens = 64u;
-    auto lowered = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, options);
+    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(config, weights, options);
     if (!lowered.ok()) {
         std::printf("FAIL lowering: %s\n", lowered.status().message().c_str());
         return 1;
@@ -213,9 +214,9 @@ int main() {
 
     {
         const std::uint32_t tap_layers[] = {0u};
-        shelf::qwen4::exp::Qwen4ExpLowerOptions tap_options = options;
+        shelf::qwen4::Qwen4LowerOptions tap_options = options;
         tap_options.hidden_taps = tap_layers;
-        auto tapped = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights,
+        auto tapped = shelf::qwen4::lower_qwen4_to_primitives(config, weights,
                                                                     tap_options);
         check(tapped.ok(), "a hidden tap lowers");
         if (tapped.ok()) {
@@ -233,7 +234,7 @@ int main() {
     }
 
     {
-        shelf::qwen4::exp::Qwen4ExpTextConfig tp_config = config;
+        shelf::qwen4::Qwen4TextConfig tp_config = config;
         tp_config.num_key_value_heads = 2u;
         const std::uint32_t tp = 2u;
         const std::uint32_t lq = kQHeads / tp;
@@ -296,11 +297,11 @@ int main() {
             }
         }
 
-        shelf::qwen4::exp::Qwen4ExpLowerOptions tp_options;
+        shelf::qwen4::Qwen4LowerOptions tp_options;
         tp_options.max_context_tokens = 64u;
         tp_options.tp_size = tp;
         tp_options.tp_rank = 0u;
-        auto tp_lowered = shelf::qwen4::exp::lower_qwen4exp_to_primitives(
+        auto tp_lowered = shelf::qwen4::lower_qwen4_to_primitives(
             tp_config, tw, tp_options);
         check(tp_lowered.ok(), "a TP=2 rank lowers");
         if (tp_lowered.ok()) {
@@ -323,7 +324,7 @@ int main() {
     }
 
     {
-        shelf::qwen4::exp::Qwen4ExpTextConfig overlap_config = config;
+        shelf::qwen4::Qwen4TextConfig overlap_config = config;
         overlap_config.num_key_value_heads = 2u;
         const std::uint32_t backbone_tp = 2u;
         const std::uint32_t ep = 2u;
@@ -381,7 +382,7 @@ int main() {
             ffn.down_experts_host = empty_host(kHidden, kIntermediate);
         }
 
-        shelf::qwen4::exp::Qwen4ExpLowerOptions oo;
+        shelf::qwen4::Qwen4LowerOptions oo;
         oo.max_context_tokens = 64u;
         oo.tp_size = backbone_tp;
         oo.tp_rank = 0u;
@@ -389,7 +390,7 @@ int main() {
         oo.ep_rank = 0u;
         oo.ep_enabled = true;
         oo.expert_tp_size = 1u;
-        auto overlap = shelf::qwen4::exp::lower_qwen4exp_to_primitives(
+        auto overlap = shelf::qwen4::lower_qwen4_to_primitives(
             overlap_config, ow, oo);
         check(overlap.ok(), "an EP/backbone-overlap rank lowers");
         if (overlap.ok()) {

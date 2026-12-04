@@ -136,7 +136,7 @@ bool quantized_lm_head_shardable(const QuantizedLmHeadSummary& head,
            head.k_padded == head.cols;
 }
 
-Result<TensorPartitionPlan> build_tp_plan(const Qwen4ExpTextConfig& config,
+Result<TensorPartitionPlan> build_tp_plan(const Qwen4TextConfig& config,
                                           std::uint32_t tp_size,
                                           std::uint32_t tp_rank,
                                           std::uint32_t backbone_tp_size,
@@ -983,7 +983,7 @@ Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::strin
 }
 
 Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
-                const Qwen4ExpTextConfig& config, std::uint32_t tp_size,
+                const Qwen4TextConfig& config, std::uint32_t tp_size,
                 std::uint32_t tp_rank, std::uint32_t host_experts,
                 shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
                 hipStream_t stream,
@@ -1002,7 +1002,7 @@ Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::strin
 }
 
 Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
-                const Qwen4ExpTextConfig& config, std::uint32_t tp_size,
+                const Qwen4TextConfig& config, std::uint32_t tp_size,
                 std::uint32_t tp_rank, std::uint32_t host_experts,
                 shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
                 hipStream_t stream, const WeightLoadOptions& options,
@@ -1022,7 +1022,7 @@ static bool cpu_has_f16c() {
 }
 
 std::vector<std::string> qwen4exp_rank_logical_names(
-    const Qwen4ExpTextConfig& config, std::uint32_t, std::uint32_t,
+    const Qwen4TextConfig& config, std::uint32_t, std::uint32_t,
     bool load_mtp, bool mtp_only, const ::shelf::runtime::PipelineStage& stage,
     std::uint32_t ep_size, std::uint32_t ep_rank, bool mtp_split) {
     return ::shelf::qwen4::rank_logical_names_for(
@@ -1040,9 +1040,9 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     if (options.tp_rank >= options.tp_size) {
         return Status::invalid_argument("Qwen4Exp tp_rank out of range", __FILE__, __LINE__);
     }
-    auto config_result = read_qwen4exp_text_config(model_dir);
+    auto config_result = moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) return config_result.status();
-    const Qwen4ExpTextConfig& config = config_result.value();
+    const Qwen4TextConfig& config = config_result.value();
     const std::uint32_t ep_size =
         options.ep_size == 0u ? 1u : options.ep_size;
     const std::uint32_t ep_rank = options.ep_rank;
@@ -1387,7 +1387,7 @@ Status expect_experts(const MatrixWeight& w, const MatrixWeight& host,
 }  // namespace
 
 Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
-                              const Qwen4ExpTextConfig& config,
+                              const Qwen4TextConfig& config,
                               std::uint32_t tp_size,
                               std::uint32_t tp_rank,
                               std::uint32_t ep_size,
@@ -1627,7 +1627,7 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
 }
 
 Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
-                               const Qwen4ExpTextConfig& config,
+                               const Qwen4TextConfig& config,
                                const ::shelf::runtime::PipelineStage& stage) {
     if (weights.layers.size() != config.num_hidden_layers)
         return Status::invalid_argument("Qwen4Exp stage layer count mismatch", __FILE__,

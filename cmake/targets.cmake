@@ -549,70 +549,42 @@ target_include_directories(shelf_moe PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include
 target_link_libraries(shelf_moe PUBLIC shelf_core shelf_weights shelf_gpu)
 target_compile_options(shelf_moe PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
-# Qwen4 hybrid family components shared by Qwen4 checkpoints: GDN plus QSA, the
-# hyper-connection geometry, and the hashed PLE table. The model folder stays named after
-# config.json's model_type; this target holds the parts every Qwen4 variant shares.
+# Qwen4 family: the shared text architecture (config, PLE, QSA, GDN, body and layer
+# lowering, rank load), the routed-expert module, and the two checkpoint contracts
+# (qwen4_exp, qwen4_moe). One target; the checkpoint identity only selects an adapter.
 set(
-    SHELF_QWEN4_HYBRID_SOURCES
+    SHELF_QWEN4_SOURCES
     src/shelf/models/qwen4/model/config.cpp
     src/shelf/models/qwen4/model/ple_geometry.cpp
     src/shelf/models/qwen4/model/layer_lowering.cpp
-    src/shelf/models/qwen4/moe/moe_lowering.cpp
     src/shelf/models/qwen4/model/qsa_lowering.cpp
     src/shelf/models/qwen4/model/lower_to_primitives.cpp
     src/shelf/models/qwen4/model/executor_footprint.cpp
     src/shelf/models/qwen4/moe/config.cpp
+    src/shelf/models/qwen4/moe/moe_lowering.cpp
     src/shelf/models/qwen4/moe/expert_residency.cpp
-)
-
-add_library(shelf_qwen4_hybrid STATIC ${SHELF_QWEN4_HYBRID_SOURCES})
-target_compile_features(shelf_qwen4_hybrid PRIVATE cxx_std_20)
-target_include_directories(shelf_qwen4_hybrid PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(shelf_qwen4_hybrid PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_include_directories(shelf_qwen4_hybrid SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen4_hybrid PUBLIC shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_io shelf_quant_format shelf_quant_reference shelf_runtime)
-target_compile_options(shelf_qwen4_hybrid PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
-
-# Qwen3.8-Flash-Next (model_type qwen4_exp): EXL3 body, PLE n-gram table and the
-# expert-axis tensor-parallel load path. This target owns the load contract only; the
-# forward/executor path is a later family port.
-set(
-    SHELF_QWEN4EXP_SOURCES
-    src/shelf/models/qwen4/exp/config.cpp
     src/shelf/models/qwen4/exp/model.cpp
     src/shelf/models/qwen4/exp/looped_adapter.cpp
     src/shelf/models/qwen4/exp/load.cpp
     src/shelf/models/qwen4/exp/executor_definition.cpp
     src/shelf/models/qwen4/exp/tp_rank_model.cpp
     src/shelf/models/qwen4/exp/pipeline_stage_model.cpp
-)
-
-add_library(shelf_qwen4exp STATIC ${SHELF_QWEN4EXP_SOURCES})
-target_compile_features(shelf_qwen4exp PRIVATE cxx_std_20)
-target_include_directories(shelf_qwen4exp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(shelf_qwen4exp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_include_directories(shelf_qwen4exp SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen4exp PUBLIC shelf_qwen4_hybrid shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_gpu shelf_quant_ngram)
-target_compile_options(shelf_qwen4exp PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
-
-# Qwen4-35B-A3B (model_type qwen4_moe): BF16 backbone, FP8 block routed experts and the
-# hashed PLE table. The folder name follows config.json; the shared GDN+QSA+PLE stack
-# comes from common/qwen4_hybrid, and the lowering structs are reused from qwen4exp.
-set(
-    SHELF_QWEN4MOE_SOURCES
     src/shelf/models/qwen4/moe/model.cpp
     src/shelf/models/qwen4/moe/executor_definition.cpp
     src/shelf/models/qwen4/moe/load.cpp
     src/shelf/models/qwen4/moe/tp_rank_model.cpp
 )
 
-add_library(shelf_qwen4moe STATIC ${SHELF_QWEN4MOE_SOURCES})
-target_compile_features(shelf_qwen4moe PRIVATE cxx_std_20)
-target_include_directories(shelf_qwen4moe PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(shelf_qwen4moe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_include_directories(shelf_qwen4moe SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen4moe PUBLIC shelf_qwen4_hybrid shelf_qwen4exp shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_quant_format shelf_gpu shelf_qwen35_runtime shelf_inference_state shelf_runtime)
-target_compile_options(shelf_qwen4moe PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+add_library(shelf_qwen4 STATIC ${SHELF_QWEN4_SOURCES})
+target_compile_features(shelf_qwen4 PRIVATE cxx_std_20)
+target_include_directories(shelf_qwen4 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_qwen4 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(shelf_qwen4 SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+target_link_libraries(shelf_qwen4 PUBLIC
+    shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_io shelf_quant_format
+    shelf_quant_reference shelf_runtime shelf_weights shelf_quant_bundle shelf_gpu
+    shelf_quant_ngram shelf_qwen35_runtime shelf_inference_state)
+target_compile_options(shelf_qwen4 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Model weight loading entry for the qwen35 family: the one place that links both the
 # dense and the MoE loaders and picks between them.
@@ -644,7 +616,7 @@ target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_models SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4exp shelf_qwen4moe shelf_gpu)
+target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_gpu)
 target_compile_options(shelf_models PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
 shelf_set_hip_archs(shelf_models)
 

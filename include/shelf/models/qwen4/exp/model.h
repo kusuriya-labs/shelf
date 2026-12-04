@@ -4,7 +4,8 @@
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/qwen4/exp/looped_adapter.h>
-#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/exp/weights.h>
 
 #include <hip/hip_runtime.h>
@@ -34,10 +35,10 @@ class Qwen4ExpModel final {
         std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u);
 
     static Result<Qwen4ExpModel> adopt(Qwen4ExpRankWeights&& weights,
-                                       Qwen4ExpTextConfig config,
+                                       Qwen4TextConfig config,
                                        const std::string& model_dir = {});
 
-    [[nodiscard]] const Qwen4ExpTextConfig& text_config() const noexcept { return config_; }
+    [[nodiscard]] const Qwen4TextConfig& text_config() const noexcept { return config_; }
     [[nodiscard]] const Qwen4ExpRankWeights& weights() const noexcept { return weights_; }
 
     [[nodiscard]] const std::shared_ptr<const PleTable>& ple_table() const noexcept { return ple_table_; }
@@ -51,10 +52,10 @@ class Qwen4ExpModel final {
     }
 
  private:
-    Qwen4ExpModel(Qwen4ExpRankWeights&& weights, Qwen4ExpTextConfig config);
+    Qwen4ExpModel(Qwen4ExpRankWeights&& weights, Qwen4TextConfig config);
 
     Qwen4ExpRankWeights weights_;
-    Qwen4ExpTextConfig config_;
+    Qwen4TextConfig config_;
     std::shared_ptr<const PleTable> ple_table_;
     std::shared_ptr<const Qwen4ExpLoopedAdapterWeights> looped_adapter_;
 };

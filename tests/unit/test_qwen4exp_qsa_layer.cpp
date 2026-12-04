@@ -1,6 +1,7 @@
+#include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/qwen4/exp/hyper_connection_lowering.h>
-#include <shelf/models/qwen4/exp/layer_lowering.h>
+#include <shelf/models/qwen4/moe/moe_lowering.h>
+#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 
 #include <cstdio>
@@ -60,7 +61,7 @@ shelf::weights::MatrixWeight empty_host(std::uint32_t rows, std::uint32_t cols) 
     return w;
 }
 
-void set_site(shelf::qwen4::exp::HyperConnectionSiteWeights& out,
+void set_site(::shelf::qwen_backbone::HyperConnectionSiteWeights& out,
               shelf::weights::MatrixWeight& down, shelf::weights::MatrixWeight& up,
               shelf::weights::MatrixWeight& inject) {
     out.down = &down;
@@ -136,7 +137,7 @@ int main() {
     graph.external_inputs = {hyper};
 
     shelf::models::Emitter em{graph};
-    shelf::qwen4::exp::Qwen4ExpLayerLowering layer;
+    shelf::qwen4::Qwen4MoeLayerLowering layer;
     layer.is_gdn = false;
     layer.hyper.hc = kHc;
     layer.hyper.hidden = kHidden;
@@ -184,7 +185,7 @@ int main() {
     layer.moe_weights = moe;
     layer.moe_indices = {15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u};
 
-    auto emitted = shelf::qwen4::exp::emit_qwen4exp_layer(em, layer, hyper, "qsa_layer.");
+    auto emitted = shelf::qwen4::emit_qwen4_moe_layer(em, layer, hyper, "qsa_layer.");
     if (!emitted.ok()) {
         std::printf("FAIL emit: %s\n", emitted.status().message().c_str());
         return 1;

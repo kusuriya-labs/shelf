@@ -253,12 +253,12 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_runtime", "shelf_qwen35"},
         {"shelf_engine", "shelf_qwen35"},
         {"shelf_engine", "shelf_qwen35_runtime"},
-        {"shelf_engine", "shelf_qwen4exp"},
+        {"shelf_engine", "shelf_qwen4"},
         {"shelf_engine", "shelf_plamo3"},
         {"shelf_engine", "shelf_hunyuan_dense"},
         {"shelf_mtp", "shelf_qwen35"},
         {"shelf_mtp", "shelf_qwen35_runtime"},
-        {"shelf_mtp", "shelf_qwen4exp"},
+        {"shelf_mtp", "shelf_qwen4"},
         {"shelf_mtp", "shelf_plamo3"},
         {"shelf_mtp", "shelf_hunyuan_dense"},
         {"shelf_mtp", "shelf_qwen_hybrid"},
@@ -266,24 +266,18 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_inference_execution", "shelf_qwen_hybrid"},
         {"shelf_inference_state", "shelf_qwen_hybrid"},
         {"shelf_moe", "shelf_qwen35"},
-        {"shelf_moe", "shelf_qwen4_hybrid"},
-        {"shelf_moe", "shelf_qwen4exp"},
-        {"shelf_moe", "shelf_qwen4moe"},
+        {"shelf_moe", "shelf_qwen4"},
         {"shelf_qwen_backbone", "shelf_qwen35"},
         {"shelf_qwen_backbone", "shelf_qwen35_runtime"},
-        {"shelf_qwen_backbone", "shelf_qwen4exp"},
-        {"shelf_qwen_backbone", "shelf_qwen4moe"},
+        {"shelf_qwen_backbone", "shelf_qwen4"},
         {"shelf_qwen_backbone", "shelf_qwen_hybrid"},
-        {"shelf_qwen_backbone", "shelf_qwen4_hybrid"},
         {"shelf_qwen_backbone", "shelf_models"},
         {"shelf_qwen_backbone", "shelf_engine"},
         {"shelf_model_common", "shelf_qwen35"},
         {"shelf_model_common", "shelf_qwen35_runtime"},
-        {"shelf_model_common", "shelf_qwen4exp"},
-        {"shelf_model_common", "shelf_qwen4moe"},
+        {"shelf_model_common", "shelf_qwen4"},
         {"shelf_model_common", "shelf_qwen_backbone"},
         {"shelf_model_common", "shelf_qwen_hybrid"},
-        {"shelf_model_common", "shelf_qwen4_hybrid"},
         {"shelf_model_common", "shelf_models"},
         {"shelf_model_common", "shelf_engine"},
         {"shelf_runtime", "shelf_qwen_backbone"},
@@ -353,7 +347,7 @@ void check_cmake_target_edges(const fs::path& root) {
     for (const auto& lib : app_links) {
         if (lib == "shelf_engine") engine_link = true;
         if (lib == "shelf" || lib == "shelf_models" || lib == "shelf_qwen35" ||
-            lib == "shelf_qwen4exp" || lib == "shelf_plamo3" ||
+            lib == "shelf_qwen4" || lib == "shelf_plamo3" ||
             lib == "shelf_hunyuan_dense") {
             fail("shelf-compute links " + lib + " directly");
         }

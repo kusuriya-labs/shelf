@@ -2,7 +2,8 @@
 
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/looped_adapter_types.h>
-#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 
 #include <cstdint>
 #include <string>
@@ -31,7 +32,7 @@ Result<Qwen4ExpLoopedAdapterMetadata> read_looped_adapter_metadata(
 
 Result<Qwen4ExpLoopedAdapterWeights> load_looped_adapter_weights(
     const std::string& adapter_path,
-    const Qwen4ExpTextConfig& model_config,
+    const Qwen4TextConfig& model_config,
     const std::string& model_dir,
     std::uint32_t loop_depth,
     gpu::GpuArena& arena,

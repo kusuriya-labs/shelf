@@ -209,10 +209,10 @@ target_include_directories(test_qwen35moe_tp_execution PRIVATE "${CMAKE_SOURCE_D
 shelf_add_test(NAME test_qwen35_tp_e2e SOURCE unit/test_qwen35_tp_e2e.cpp LABELS "gpu2;optional;external_files" TIMEOUT 2400 GPU_COUNT 2 GPU_COST_GB 20 LIBRARIES shelf_qwen35_runtime)
 
 # Qwen3.8-Flash-Next (qwen4_exp) EXL3 load: TP=2 expert-axis split, body + PLE table.
-shelf_add_test(NAME test_qwen4exp_load SOURCE unit/test_qwen4exp_load.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4exp shelf_qwen_hybrid shelf_inference_execution shelf_gpu shelf_io shelf_quant_bundle)
+shelf_add_test(NAME test_qwen4exp_load SOURCE unit/test_qwen4exp_load.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4 shelf_qwen_hybrid shelf_inference_execution shelf_gpu shelf_io shelf_quant_bundle)
 target_include_directories(test_qwen4exp_load SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 
-shelf_add_test(NAME test_qwen4moe_load SOURCE unit/test_qwen4moe_load.cpp LABELS "gpu1;optional;external_files" TIMEOUT 7200 GPU_COUNT 1 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4moe shelf_qwen4_hybrid shelf_qwen4exp shelf_qwen_hybrid shelf_weights shelf_gpu shelf_io shelf_quant_bundle)
+shelf_add_test(NAME test_qwen4moe_load SOURCE unit/test_qwen4moe_load.cpp LABELS "gpu1;optional;external_files" TIMEOUT 7200 GPU_COUNT 1 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4 shelf_qwen_hybrid shelf_weights shelf_gpu shelf_io shelf_quant_bundle)
 target_include_directories(test_qwen4moe_load SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 
 shelf_add_test(NAME test_qwen4moe_fp8_grouped SOURCE unit/test_qwen4moe_fp8_grouped.cpp LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_runtime shelf_quant_format shelf_quant_reference shelf_gpu)
@@ -244,7 +244,7 @@ shelf_add_test(NAME test_dflash2_exl3_head SOURCE unit/test_dflash2_exl3_head.hi
 shelf_add_test(NAME test_dflash2_executor_alloc SOURCE unit/test_dflash2_executor_alloc.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_executor_footprint SOURCE unit/test_executor_footprint.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_family_definition_contract SOURCE unit/test_family_definition_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime shelf_runtime shelf_weights shelf_gpu)
-shelf_add_test(NAME test_qwen4_definition_contract SOURCE unit/test_qwen4_definition_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_qwen4moe shelf_qwen4_hybrid shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_qwen4_definition_contract SOURCE unit/test_qwen4_definition_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 shelf_add_test(NAME test_quality_metrics SOURCE unit/test_quality_metrics.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 target_include_directories(test_quality_metrics PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
 shelf_add_test(NAME test_qwen35_config_tie SOURCE unit/test_qwen35_config_tie.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
@@ -271,8 +271,8 @@ shelf_add_test(NAME test_weight_slot_validation SOURCE unit/test_weight_slot_val
 shelf_add_test(NAME test_decode_perf_stats SOURCE unit/test_decode_perf_stats.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_execution shelf_runtime)
 shelf_add_test(NAME test_looped_qwen_contract SOURCE unit/test_looped_qwen_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_looped_qwen_kernels SOURCE unit/test_looped_qwen_kernels.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_runtime shelf_gpu)
-shelf_add_test(NAME test_looped_qwen4exp_contract SOURCE unit/test_looped_qwen4exp_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_runtime)
-shelf_add_test(NAME test_looped_qwen4exp_kernels SOURCE unit/test_looped_qwen4exp_kernels.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen4exp shelf_kernels_fused shelf_runtime shelf_gpu shelf_io)
+shelf_add_test(NAME test_looped_qwen4exp_contract SOURCE unit/test_looped_qwen4exp_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
+shelf_add_test(NAME test_looped_qwen4exp_kernels SOURCE unit/test_looped_qwen4exp_kernels.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen4 shelf_kernels_fused shelf_runtime shelf_gpu shelf_io)
 shelf_add_test(NAME test_moe_expert_load SOURCE unit/test_moe_expert_load.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35 shelf_gpu)
 shelf_add_test(NAME test_moe_router SOURCE unit/test_moe_router.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_moe_grouped_linear SOURCE unit/test_moe_grouped_linear.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_optimized shelf_qwen35 shelf_quant_bundle shelf_gpu)
@@ -343,16 +343,16 @@ shelf_add_test(NAME test_grouped_row_shape SOURCE unit/test_grouped_row_shape.cp
 shelf_add_test(NAME test_program_moe_plan SOURCE unit/test_program_moe_plan.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_program_activation_planes SOURCE unit/test_program_activation_planes.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_program_hyper_connection SOURCE unit/test_program_hyper_connection.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
-shelf_add_test(NAME test_qwen4exp_hyper_site SOURCE unit/test_qwen4exp_hyper_site.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_runtime)
-shelf_add_test(NAME test_qwen4exp_gdn_gate SOURCE unit/test_qwen4exp_gdn_gate.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_runtime)
-shelf_add_test(NAME test_qwen4exp_layer SOURCE unit/test_qwen4exp_layer.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_runtime)
-shelf_add_test(NAME test_qwen4exp_ple_site SOURCE unit/test_qwen4exp_ple_site.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_runtime)
-shelf_add_test(NAME test_qwen4exp_ple_prefetch SOURCE unit/test_qwen4exp_ple_prefetch.cpp LABELS "cpu;optional;external_files" TIMEOUT 900 LIBRARIES shelf_qwen4exp shelf_inference_state)
-shelf_add_test(NAME test_qwen4exp_qsa_site SOURCE unit/test_qwen4exp_qsa_site.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_runtime)
-shelf_add_test(NAME test_qwen4exp_qsa_layer SOURCE unit/test_qwen4exp_qsa_layer.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_runtime)
+shelf_add_test(NAME test_qwen4exp_hyper_site SOURCE unit/test_qwen4exp_hyper_site.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
+shelf_add_test(NAME test_qwen4exp_gdn_gate SOURCE unit/test_qwen4exp_gdn_gate.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
+shelf_add_test(NAME test_qwen4exp_layer SOURCE unit/test_qwen4exp_layer.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
+shelf_add_test(NAME test_qwen4exp_ple_site SOURCE unit/test_qwen4exp_ple_site.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
+shelf_add_test(NAME test_qwen4exp_ple_prefetch SOURCE unit/test_qwen4exp_ple_prefetch.cpp LABELS "cpu;optional;external_files" TIMEOUT 900 LIBRARIES shelf_qwen4 shelf_inference_state)
+shelf_add_test(NAME test_qwen4exp_qsa_site SOURCE unit/test_qwen4exp_qsa_site.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
+shelf_add_test(NAME test_qwen4exp_qsa_layer SOURCE unit/test_qwen4exp_qsa_layer.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
 shelf_add_test(NAME test_qsa_indexer_lowering SOURCE unit/test_qsa_indexer_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen_hybrid shelf_runtime)
-shelf_add_test(NAME test_qwen4exp_lower SOURCE unit/test_qwen4exp_lower.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4exp shelf_runtime)
-shelf_add_test(NAME test_qwen4_35b_config SOURCE unit/test_qwen4_35b_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen4exp shelf_qwen_hybrid shelf_inference_execution shelf_inference_state shelf_runtime shelf_quant_bundle shelf_io shelf_core)
+shelf_add_test(NAME test_qwen4exp_lower SOURCE unit/test_qwen4exp_lower.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
+shelf_add_test(NAME test_qwen4_35b_config SOURCE unit/test_qwen4_35b_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen4 shelf_qwen_hybrid shelf_inference_execution shelf_inference_state shelf_runtime shelf_quant_bundle shelf_io shelf_core)
 shelf_add_test(NAME test_ple_gate SOURCE unit/test_ple_gate.cpp LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_ple_conv SOURCE unit/test_ple_conv.cpp LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_qsa_key_path SOURCE unit/test_qsa_key_path.cpp LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
@@ -906,7 +906,7 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
 
     # Qwen4Exp MTP draft head against a real checkpoint. Model dir via
     # SHELF_MODEL_DIR_QWEN4EXP. Skips (exit 77) when unset.
-    shelf_add_test(NAME test_qwen4exp_mtp SOURCE unit/test_qwen4exp_mtp.cpp LABELS "gpu1;optional;external_files" TIMEOUT 900 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_qwen4exp shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+    shelf_add_test(NAME test_qwen4exp_mtp SOURCE unit/test_qwen4exp_mtp.cpp LABELS "gpu1;optional;external_files" TIMEOUT 900 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 
     add_test(NAME test_online_ngram_batch
              COMMAND $<TARGET_FILE:shelf-gpu-test-runner>
@@ -1013,8 +1013,8 @@ shelf_add_test(NAME test_prefill_decode_interval SOURCE unit/test_prefill_decode
 shelf_add_test(NAME test_token_mask_scheduler SOURCE unit/test_token_mask_scheduler.cpp LABELS "cpu;required" LIBRARIES shelf_qwen35_runtime shelf_qwen35)
 
 shelf_add_test(NAME test_ngram_quantization SOURCE unit/test_ngram_quantization.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_quant_ngram)
-shelf_add_test(NAME test_qwen4exp_ngram SOURCE unit/test_qwen4exp_ngram.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_qwen4exp shelf_quant_ngram)
-shelf_add_test(NAME test_ple_batch_gather SOURCE unit/test_ple_batch_gather.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_qwen4exp shelf_quant_ngram)
+shelf_add_test(NAME test_qwen4exp_ngram SOURCE unit/test_qwen4exp_ngram.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_qwen4 shelf_quant_ngram)
+shelf_add_test(NAME test_ple_batch_gather SOURCE unit/test_ple_batch_gather.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_qwen4 shelf_quant_ngram)
 shelf_add_test(NAME test_hy4_session SOURCE unit/test_hy4_session.cpp LABELS "cpu;required" LIBRARIES shelf_hy4_model)
 shelf_add_test(NAME test_hy4_routes SOURCE unit/test_hy4_routes.cpp LABELS "cpu;required" LIBRARIES shelf_core hip::host)
 shelf_add_test(NAME test_hy4_peer_transfer SOURCE unit/test_hy4_peer_transfer.cpp LABELS "gpu1;optional" GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_hy4_model)
@@ -1052,4 +1052,4 @@ target_link_libraries(test_hy4_prefix_cache PRIVATE shelf_hy4_model)
 shelf_set_rocm_rpath(test_hy4_prefix_cache)
 set_property(TARGET test_hy4_prefix_cache APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
 
-shelf_add_test(NAME test_qwen4moe_embedding SOURCE unit/test_qwen4moe_embedding.cpp LABELS "gpu1;optional;external_files" TIMEOUT 1200 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_qwen4moe shelf_qwen4_hybrid shelf_qwen35 shelf_kernels_optimized shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_qwen4moe_embedding SOURCE unit/test_qwen4moe_embedding.cpp LABELS "gpu1;optional;external_files" TIMEOUT 1200 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_kernels_optimized shelf_quant_bundle shelf_gpu)

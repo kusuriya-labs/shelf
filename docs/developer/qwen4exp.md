@@ -249,7 +249,7 @@ expert offload が有効な場合、`Executor::after_batch` が batch 完了後�
 
 ### DFlash2 target tap
 
-`Qwen4ExpLowerOptions::hidden_taps` に target 層を渡すと、各層の完了出力
+`Qwen4LowerOptions::hidden_taps` に target 層を渡すと、各層の完了出力
 （hyper stream 4 本）を平均した `[rows, hidden]` を external output の後ろへ追加する。
 DFlash2 はこの値を target feature として使う。tap は
 `ExecutorConfig::target_hidden_taps` から渡り、`run_dflash2_shot` と serve の

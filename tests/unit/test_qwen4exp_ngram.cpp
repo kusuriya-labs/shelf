@@ -15,19 +15,19 @@
 namespace fs = std::filesystem;
 namespace nq = shelf::quantization::ngram;
 using shelf::qwen_backbone::PleTable;
-using shelf::qwen4::exp::Qwen4ExpTextConfig;
+using shelf::qwen4::Qwen4TextConfig;
 
 int main() {
     int failures = 0;
     auto check = [&](bool ok, const char* name) { if (!ok) { std::printf("FAIL: %s\n", name); ++failures; } };
-    Qwen4ExpTextConfig config;
+    Qwen4TextConfig config;
     config.vocab_size = 128;
     config.ple.layer_ids = {2};
     config.ple.embed_dim = 2560;
     config.ple.ngram_size = 3;
     config.ple.heads_per_ngram = 8;
     config.ple.ngram_vocab_size_base = 2;
-    auto sizes = shelf::qwen4::exp::qwen4exp_ple_head_vocab_sizes(config).value();
+    auto sizes = shelf::qwen4::qwen4_ple_head_vocab_sizes(config).value();
     auto root = fs::temp_directory_path() / ("shelf-qwen-ngram-" + std::to_string(getpid()));
     fs::create_directories(root);
     std::ofstream(root / "ngram_embedding.safetensors") << "exl3";

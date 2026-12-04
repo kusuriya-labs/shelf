@@ -2,7 +2,8 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
-#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/qwen4/exp/weights.h>
@@ -162,7 +163,7 @@ void verify_expert_sample(const std::string& model_dir, const shelf::qwen4::exp:
 }
 
 void verify_ple(const shelf::qwen_backbone::PleTable& table,
-                const shelf::qwen4::exp::Qwen4ExpTextConfig& config) {
+                const shelf::qwen4::Qwen4TextConfig& config) {
     const auto expected_count = table.format() == shelf::qwen_backbone::PleTable::TableFormat::Ngram
         ? 320001446u : 320001536u;
     check(table.rows() == expected_count, "PLE row count matches the checkpoint layout");
@@ -249,12 +250,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    auto config_result = shelf::qwen4::exp::read_qwen4exp_text_config(model_dir);
+    auto config_result = shelf::qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) {
         std::fprintf(stderr, "config: %s\n", config_result.status().message().c_str());
         return 1;
     }
-    const shelf::qwen4::exp::Qwen4ExpTextConfig& config = config_result.value();
+    const shelf::qwen4::Qwen4TextConfig& config = config_result.value();
     std::fprintf(stderr,
                  "model: layers=%zu hidden=%zu experts=%zu topk=%zu hc=%zu PLE layers=%zu\n",
                  config.num_hidden_layers, config.hidden_size, config.ffn.num_experts,

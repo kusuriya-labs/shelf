@@ -2,7 +2,8 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/looped_qwen.h>
 #include <shelf/models/qwen4/exp/looped_adapter.h>
-#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 
 #include <hip/hip_runtime.h>
@@ -521,7 +522,7 @@ void test_corrupt_adapter_rejection_on_arena() {
     check(arena_res.ok(), "GpuArena::create");
     if (arena_res.ok()) {
         auto arena = arena_res.release();
-        shelf::qwen4::exp::Qwen4ExpTextConfig cfg;
+        shelf::qwen4::Qwen4TextConfig cfg;
         cfg.num_hidden_layers = 48u;
         cfg.hidden_size = 2560u;
         cfg.hc_count = 4u;

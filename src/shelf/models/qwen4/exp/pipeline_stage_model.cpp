@@ -1,10 +1,11 @@
+#include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/exp/pipeline_stage_model.h>
 
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/qwen4/exp/executor_definition.h>
 #include <shelf/models/qwen4/exp/model.h>
-#include <shelf/models/qwen4/exp/state_pool_layouts.h>
+#include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>

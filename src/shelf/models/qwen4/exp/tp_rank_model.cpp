@@ -9,9 +9,11 @@
 #include <shelf/models/common/moe/expert_cache.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/qwen4/exp/executor_definition.h>
-#include <shelf/models/qwen4/exp/lower_to_primitives.h>
-#include <shelf/models/qwen4/exp/config.h>
-#include <shelf/models/qwen4/exp/state_pool_layouts.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/weights.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
+#include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>
 #include <shelf/runtime/program/moe_plan_scratch.h>
@@ -139,7 +141,7 @@ public:
 
     std::size_t executor_state_reserve_bytes(
         std::size_t max_scheduled_requests) const override {
-        const auto layouts = qwen4exp_state_pool_layouts(model_.text_config(),
+        const auto layouts = qwen4::qwen4_state_pool_layouts(model_.text_config(),
                                                          max_context_tokens_);
         const std::uint32_t slots = static_cast<std::uint32_t>(max_scheduled_requests);
         std::size_t total = 0u;
@@ -151,11 +153,11 @@ public:
     }
 
     bool uses_qsa_state() const override {
-        return qwen4exp_state_pool_layouts(model_.text_config(), max_context_tokens_).uses_qsa;
+        return qwen4::qwen4_state_pool_layouts(model_.text_config(), max_context_tokens_).uses_qsa;
     }
 
 private:
-    std::size_t qsa_blocks(const Qwen4ExpTextConfig& cfg) const {
+    std::size_t qsa_blocks(const Qwen4TextConfig& cfg) const {
         const std::size_t ratio = cfg.indexer.compress_ratio != 0u
                                       ? cfg.indexer.compress_ratio
                                       : 1u;
@@ -182,7 +184,7 @@ public:
     shelf::Result<shelf::runtime::mtp::MtpDrafterInput> mtp_drafter_input(
         const shelf::runtime::mtp::MtpDrafterConfig& options) const override {
         const auto& cfg = model_.text_config();
-        Qwen4ExpLowerOptions lower_options;
+        Qwen4LowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
         lower_options.tp_size = context_.tp_size;
         lower_options.tp_rank = context_.tp_rank;
@@ -190,7 +192,7 @@ public:
         lower_options.ep_rank = context_.ep_rank;
         lower_options.ep_enabled = context_.ep_enabled;
         lower_options.rope_attention_factor = options.rope_profile.attention_factor;
-        auto lowered = lower_qwen4exp_mtp_to_primitives(
+        auto lowered = lower_qwen4_mtp_to_primitives(
             cfg, model_.weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         shelf::runtime::mtp::MtpDrafterInput input;
@@ -283,7 +285,7 @@ private:
 
 Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_model(
     const ::shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream) {
-    auto text_config = read_qwen4exp_text_config(config.model_dir);
+    auto text_config = moe::read_qwen4_moe_text_config(config.model_dir);
     if (!text_config.ok()) return text_config.status();
     const auto& cfg = text_config.value();
     const bool heads_divide_ep =
@@ -364,7 +366,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
 }
 
 void prefetch_ple_table(const std::string& model_dir) {
-    auto config_result = read_qwen4exp_text_config(model_dir);
+    auto config_result = moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) return;
     auto geometry = qwen4::make_qwen4_ple_geometry(config_result.value());
     if (!geometry.ok()) return;

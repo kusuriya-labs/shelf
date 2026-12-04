@@ -161,7 +161,7 @@ void record_lora_keys(
 
 void record_expected_keys(
     const Qwen4ExpLoopedAdapterMetadata& meta,
-    const Qwen4ExpTextConfig& model_config,
+    const Qwen4TextConfig& model_config,
     std::unordered_set<std::string>& consumed) {
     consumed.insert("workspace_entry.entry_a");
     consumed.insert("workspace_entry.entry_b");
@@ -365,7 +365,7 @@ Result<Qwen4ExpLoopedAdapterMetadata> read_looped_adapter_metadata(const std::st
 
 Result<Qwen4ExpLoopedAdapterWeights> load_looped_adapter_weights(
     const std::string& adapter_path,
-    const Qwen4ExpTextConfig& model_config,
+    const Qwen4TextConfig& model_config,
     const std::string& model_dir,
     std::uint32_t loop_depth,
     gpu::GpuArena& arena,

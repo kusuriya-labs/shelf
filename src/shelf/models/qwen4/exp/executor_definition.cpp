@@ -3,7 +3,7 @@
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
-#include <shelf/models/qwen4/exp/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/model/ple_hook.h>
 
@@ -26,7 +26,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     const Qwen4ExpModel& model,
     const ::shelf::runtime::ExecutorConfig& config) {
     const auto& cfg = model.text_config();
-    Qwen4ExpLowerOptions options;
+    Qwen4LowerOptions options;
     options.max_context_tokens =
         config.max_context_tokens != 0u ? config.max_context_tokens : 512u;
     options.tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
@@ -47,7 +47,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     options.loop_depth = config.loop_depth;
     options.loop_gate = config.loop_gate;
     options.loop_cd_alpha = config.loop_cd_alpha;
-    auto lowered = lower_qwen4exp_to_primitives(cfg, model.weights(), options);
+    auto lowered = lower_qwen4_to_primitives(cfg, model.weights(), options);
     if (!lowered.ok()) return lowered.status();
 
     ::shelf::runtime::ExecutorConfig exec_config = config;

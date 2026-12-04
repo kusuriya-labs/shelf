@@ -1,6 +1,7 @@
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/paged_sequence_state.h>
-#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
@@ -18,7 +19,7 @@ namespace {
 using shelf::bf16_t;
 using shelf::qwen_backbone::PleInputRuntime;
 using shelf::qwen_backbone::PleTable;
-using shelf::qwen4::exp::Qwen4ExpTextConfig;
+using shelf::qwen4::Qwen4TextConfig;
 using shelf::scheduling::ScheduledBatch;
 using shelf::scheduling::ScheduledRequest;
 using shelf::scheduling::TokenIdsLocation;
@@ -155,13 +156,13 @@ int main(int argc, char** argv) {
     }
     if (const char* env = std::getenv("SHELF_QWEN4EXP_MODEL_DIR")) model_dir = env;
 
-    auto config_result = shelf::qwen4::exp::read_qwen4exp_text_config(model_dir);
+    auto config_result = shelf::qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) {
         std::fprintf(stderr, "SKIP: config not readable at %s: %s\n", model_dir.c_str(),
                      config_result.status().message().c_str());
         return 77;
     }
-    const Qwen4ExpTextConfig& config = config_result.value();
+    const Qwen4TextConfig& config = config_result.value();
     const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
     const std::uint32_t ngram_size = static_cast<std::uint32_t>(config.ple.ngram_size);
     const int32_t eos = config.ple.eos_token_id;

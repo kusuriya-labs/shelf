@@ -7,8 +7,9 @@
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
-#include <shelf/models/qwen4/exp/lower_to_primitives.h>
-#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/exp/weights.h>
 
 #include <hip/hip_runtime.h>
@@ -21,7 +22,7 @@
 #include <vector>
 
 namespace q35 = shelf::qwen35;
-namespace q4 = shelf::qwen4exp;
+namespace q4 = shelf::qwen4::exp;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;
 
@@ -102,12 +103,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto config_result = q4::read_qwen4exp_text_config(model_dir);
+    auto config_result = shelf::qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) {
         std::fprintf(stderr, "config: %s\n", config_result.status().message().c_str());
         return 1;
     }
-    const q4::Qwen4ExpTextConfig config = config_result.value();
+    const shelf::qwen4::Qwen4TextConfig config = config_result.value();
     const std::uint32_t hc = static_cast<std::uint32_t>(config.hc_count);
     const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
     const std::uint32_t wide = hc * hidden;
@@ -133,14 +134,14 @@ int main(int argc, char** argv) {
     }
     q4::Qwen4ExpRankWeights weights = loaded.release();
     check(weights.mtp.present, "MTP block loaded");
-    check(weights.mtp.layer.mlp.experts.local_experts == config.ffn.num_experts,
+    check(weights.mtp_ffn.experts.local_experts == config.ffn.num_experts,
           "MTP block owns the unsharded expert range");
     check(weights.mtp.layer.attention.q_proj.rows == 2u * 24u * 256u,
           "MTP gated query width");
 
-    q4::Qwen4ExpLowerOptions lower_options;
+    shelf::qwen4::Qwen4LowerOptions lower_options;
     lower_options.max_context_tokens = 64u;
-    auto lowered = q4::lower_qwen4exp_mtp_to_primitives(config, weights, lower_options);
+    auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(config, weights, lower_options);
     if (!lowered.ok()) {
         std::fprintf(stderr, "mtp lower: %s\n", lowered.status().message().c_str());
         return 1;

@@ -1,6 +1,7 @@
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/qwen4/exp/looped_adapter.h>
-#include <shelf/models/qwen4/exp/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/loop_gate.h>
 
@@ -177,7 +178,7 @@ void test_looped_lowering_contracts() {
     constexpr std::uint32_t kRank = 8u;
     constexpr std::uint32_t kEntryRank = 16u;
 
-    shelf::qwen4::exp::Qwen4ExpTextConfig config;
+    shelf::qwen4::Qwen4TextConfig config;
     config.vocab_size = kVocab;
     config.hidden_size = kHidden;
     config.num_hidden_layers = 8u;
@@ -318,16 +319,16 @@ void test_looped_lowering_contracts() {
     adapter.coda_layers.push_back(make_layer_lora(6u, 0u));
 
     // 1) T=1 must stay bit-exact with no adapter.
-    shelf::qwen4::exp::Qwen4ExpLowerOptions base_opts;
+    shelf::qwen4::Qwen4LowerOptions base_opts;
     base_opts.max_context_tokens = 64u;
-    auto base_res = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, base_opts);
+    auto base_res = shelf::qwen4::lower_qwen4_to_primitives(config, weights, base_opts);
     if (!base_res.ok()) std::printf("base_res error: %s\n", base_res.status().message().c_str());
     check(base_res.ok(), "base lowering succeeds");
 
-    shelf::qwen4::exp::Qwen4ExpLowerOptions t1_opts = base_opts;
+    shelf::qwen4::Qwen4LowerOptions t1_opts = base_opts;
     t1_opts.looped_adapter = &adapter;
     t1_opts.loop_depth = 1u;
-    auto t1_res = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t1_opts);
+    auto t1_res = shelf::qwen4::lower_qwen4_to_primitives(config, weights, t1_opts);
     if (!t1_res.ok()) std::printf("t1_res error: %s\n", t1_res.status().message().c_str());
     check(t1_res.ok(), "T=1 lowering succeeds");
     if (base_res.ok() && t1_res.ok()) {
@@ -336,13 +337,13 @@ void test_looped_lowering_contracts() {
     }
 
     // 2) T=2 with loop_cd_alpha = 0.0 (ckpt_final.safetensors default).
-    shelf::qwen4::exp::Qwen4ExpLowerOptions t2_opts = base_opts;
+    shelf::qwen4::Qwen4LowerOptions t2_opts = base_opts;
     t2_opts.looped_adapter = &adapter;
     t2_opts.loop_depth = 2u;
     t2_opts.loop_gate = rt::LoopGateMode::Think;
     t2_opts.loop_cd_alpha = 0.0f;
     adapter.loop_depth = 2u;
-    auto t2_res = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t2_opts);
+    auto t2_res = shelf::qwen4::lower_qwen4_to_primitives(config, weights, t2_opts);
     if (!t2_res.ok()) std::printf("t2_res error: %s\n", t2_res.status().message().c_str());
     check(t2_res.ok(), "T=2 lowering succeeds");
     if (t2_res.ok()) {
@@ -400,13 +401,13 @@ void test_looped_lowering_contracts() {
     }
 
     // 3) T=3 with loop_cd_alpha = 0.15 emits LoopCD-Hidden and scales logical states.
-    shelf::qwen4::exp::Qwen4ExpLowerOptions t3_opts = t2_opts;
+    shelf::qwen4::Qwen4LowerOptions t3_opts = t2_opts;
     t3_opts.loop_depth = 3u;
     t3_opts.loop_cd_alpha = 0.15f;
-    check(!shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t3_opts).ok(),
+    check(!shelf::qwen4::lower_qwen4_to_primitives(config, weights, t3_opts).ok(),
           "reject gates folded for another depth");
     adapter.loop_depth = 3u;
-    auto t3_res = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t3_opts);
+    auto t3_res = shelf::qwen4::lower_qwen4_to_primitives(config, weights, t3_opts);
     check(t3_res.ok(), "T=3 lowering succeeds");
     if (t3_res.ok()) {
         const auto& g = t3_res.value().graph;
@@ -427,7 +428,7 @@ void test_looped_lowering_contracts() {
     // 4) Reject PLE inside Core.
     adapter.loop_depth = 2u;
     weights.layers[2].ple.present = true;
-    auto bad_ple = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t2_opts);
+    auto bad_ple = shelf::qwen4::lower_qwen4_to_primitives(config, weights, t2_opts);
     check(!bad_ple.ok(), "reject PLE layer inside Core");
 }
 

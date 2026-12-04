@@ -158,7 +158,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_qwen_backbone` は `models/common/qwen_backbone` の GDN / GatedAttention /
   RoPE / QSA indexer / PLE / HyperConnection の実装と、共有 block / head lowering、
   `make_weight_slot` を持つ家族非依存 target。
-  `shelf_qwen35` / `shelf_qwen4_hybrid` から link され、
+  `shelf_qwen35` / `shelf_qwen4` から link され、
   family や `shelf_models`、`shelf_qwen_hybrid` へは link しない。
 - `shelf_qwen_hybrid` は Qwen hybrid backbone の共通部。FFN の形に依存しない config
   geometry（`QwenHybridConfig`）、layer / model-level weight 型
@@ -192,22 +192,21 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   slot map / route freq を記述し、cache は checkpoint の種類を知らずに
   VRAM と host の間で expert を交換する。Qwen4 系では
   `qwen4::expert_residency` がこれを組み立てる
-- `shelf_qwen4_hybrid` は Qwen4 の text architecture を担う。`qwen4/model` の
+- `shelf_qwen4` は Qwen4 family の単一 target。`qwen4/model` の
   config・body weights・layer/model lowering（hyper-connection / PLE / QSA / GDN）、
-  `qwen4/weights` の rank load / TP plan / validation を置く。body の weight view
-  `Qwen4LayerWeights` は FFN を持たない。layer 配線は `emit_qwen4_layer_body` と
-  `emit_qwen4_layer_apply` に分かれる
-- `qwen4/moe` は routed-expert FFN の構造と validation、および Qwen4 MoE FFN の
-  lowering を持つ。`Qwen4MoeWeights` が FFN weight view、`Qwen4MoeRankWeights` が
-  body と per-layer FFN・expert residency の rank owner、`Qwen4MoeLayerLowering` が
-  body と MoE FFN を合成する。router / shared expert の読み込みと routed expert の
-  range・projection 順は `qwen4/moe/expert_load.h` に 1 実装、物理 encoding の
-  plane 読み込みだけを `exp`（EXL3/MXFP4）と `moe`（block FP8）が持つ
-- `shelf_qwen4exp` は Qwen3.8-Flash-Next（`model_type=qwen4_exp`）固有の
-  EXL3/MXFP4 expert loader・`alesha_v3` 後付け中間層ループ・`--moe-cpu` ホスト併用配置を
-  担う（詳細は [qwen4exp.md](qwen4exp.md)）
-- `shelf_qwen4moe` は Qwen4-35B-A3B（`model_type=qwen4_moe`）固有の Block FP8 routed
-  expert loader を担う
+  `qwen4/weights` の rank load / TP plan / validation、`qwen4/moe` の routed-expert
+  FFN・rank owner・expert residency を持つ。body の weight view `Qwen4LayerWeights`
+  は FFN を持たず、layer 配線は `emit_qwen4_layer_body` と
+  `emit_qwen4_layer_apply` に分かれる。`Qwen4MoeLayerLowering` が body と MoE FFN を
+  合成する
+- `qwen4/exp` と `qwen4/moe` の checkpoint adapter は、router / shared expert の
+  読み込みと routed expert の range・projection 順を `qwen4/moe/expert_load.h` で
+  共有し、物理 encoding の plane 読み込みだけを分ける。`qwen4/exp` は
+  Qwen3.8-Flash-Next（`model_type=qwen4_exp`）の EXL3/MXFP4 loader・`alesha_v3`
+  後付け中間層ループ・`--moe-cpu` ホスト併用配置を、`qwen4/moe` の adapter は
+  Qwen4-35B-A3B（`model_type=qwen4_moe`）の Block FP8 routed expert loader を持つ。
+  どちらも独立 target ではなく `shelf_qwen4` の source list に含まれる
+  （詳細は [qwen4exp.md](qwen4exp.md)）
 - `shelf_qwen35_runtime` は family 固有の model 接続層である。dense model から共通
   `ModelDefinition` を作る処理（`model/executor_definition.cpp`）、dense の
   `TpRankModel` / `PipelineStageModel` 実装（`weights/`）を持つ。target Executor の
@@ -244,16 +243,14 @@ shelf_weights        -> shelf_quant_format / shelf_quant_bundle / shelf_quant_re
 shelf_qwen_hybrid    -> shelf_weights + shelf_io + shelf_quant_bundle
 shelf_qwen35         -> shelf_qwen_hybrid + shelf_dflash2 (+ shelf_weights / shelf_io / shelf_quant_* / shelf_inference_state / shelf_runtime)
 shelf_moe            -> shelf_weights / shelf_gpu / shelf_core
-shelf_qwen4_hybrid   -> shelf_moe + shelf_qwen_hybrid (+ shelf_io / shelf_quant_format / shelf_quant_reference / shelf_runtime)
-shelf_qwen4exp       -> shelf_qwen4_hybrid (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu / shelf_quant_ngram)
-shelf_qwen4moe       -> shelf_qwen4_hybrid + shelf_qwen4exp (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_*)
+shelf_qwen4          -> shelf_moe + shelf_qwen_hybrid + shelf_qwen_backbone (+ shelf_quant_* / shelf_weights / shelf_io / shelf_gpu / shelf_qwen35_runtime / shelf_inference_state / shelf_runtime)
 shelf_models         -> 全 family + shelf_qwen35_runtime + shelf_moe
 shelf_qwen_backbone  -> shelf_runtime / shelf_model_common / shelf_weights / shelf_io / shelf_quant_*
 shelf_model_common   -> shelf_runtime / shelf_weights / shelf_core
 ```
 
 `models/common/qwen_backbone` の実装は `shelf_qwen_backbone` に 1 回だけ登録し、
-`shelf_qwen35` / `shelf_qwen4_hybrid` が link する。
+`shelf_qwen35` / `shelf_qwen4` が link する。
 `shelf_qwen_backbone` から具体 family への link は `test_architecture_boundaries` が
 拒否する。
 
