@@ -583,7 +583,7 @@ target_include_directories(shelf_qwen4 SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendo
 target_link_libraries(shelf_qwen4 PUBLIC
     shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_io shelf_quant_format
     shelf_quant_reference shelf_runtime shelf_weights shelf_quant_bundle shelf_gpu
-    shelf_quant_ngram shelf_qwen35_runtime shelf_inference_state)
+    shelf_quant_ngram shelf_inference_state)
 target_compile_options(shelf_qwen4 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Model weight loading entry for the qwen35 family: the one place that links both the

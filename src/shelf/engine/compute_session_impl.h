@@ -7,6 +7,7 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/tp_rank_model.h>
+#include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/local_runtime.h>

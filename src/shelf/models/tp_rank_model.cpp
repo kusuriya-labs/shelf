@@ -1,4 +1,5 @@
 #include <shelf/models/tp_rank_model.h>
+#include <shelf/models/tp_group.h>
 
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>

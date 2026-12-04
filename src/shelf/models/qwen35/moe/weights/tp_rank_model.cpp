@@ -27,7 +27,6 @@ namespace {
 
 namespace qhy = ::shelf::qwen_hybrid;
 
-using ::shelf::models::LoadedModel;
 using ::shelf::models::TpRankModel;
 using ::shelf::weights::add_matrix_bytes;
 

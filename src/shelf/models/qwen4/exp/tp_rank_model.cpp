@@ -30,7 +30,6 @@ namespace exp {
 
 namespace {
 
-namespace q35 = shelf::qwen35;
 namespace qhy = shelf::qwen_hybrid;
 
 std::mutex prefetched_ple_mutex;
@@ -63,7 +62,7 @@ public:
     }
 
     const ::shelf::runtime::ModelGeometry& geometry() const override { return geometry_; }
-    const q35::Qwen35TensorParallelContext& context() const override { return context_; }
+    const ::shelf::runtime::TensorParallelContext& context() const override { return context_; }
     const ::shelf::runtime::KvGeometry& kv_geometry() const override { return kv_geometry_; }
     const ::shelf::state::GdnStatePoolLayout& gdn_layout() const override {
         return gdn_layout_;
@@ -215,14 +214,14 @@ public:
                                           model_.text_config().hidden_size);
     }
 
-    Result<q35::ModelDefinition> build_model_definition(
-        const q35::ExecutorConfig& config) const override {
+    Result<::shelf::runtime::ModelDefinition> build_model_definition(
+        const ::shelf::runtime::ExecutorConfig& config) const override {
         auto definition = build_qwen4exp_model_definition(model_, config);
         if (!definition.ok() || cache_ == nullptr) return definition;
         auto prev = std::move(definition.value().post_create);
         auto cache = cache_;
         definition.value().post_create = [prev = std::move(prev),
-                                          cache](q35::Executor& ex) -> Status {
+                                          cache](::shelf::runtime::Executor& ex) -> Status {
             if (prev) {
                 Status st = prev(ex);
                 if (!st.ok()) return st;

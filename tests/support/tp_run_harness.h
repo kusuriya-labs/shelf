@@ -5,6 +5,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
+#include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>

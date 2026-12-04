@@ -1,6 +1,7 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
 #include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
 #include <shelf/models/tp_rank_model.h>

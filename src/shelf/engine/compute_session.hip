@@ -11,6 +11,7 @@
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/private_target_weights.h>
 #include <shelf/models/tp_rank_model.h>
+#include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 #include <shelf/runtime/local_runtime_prepare.h>

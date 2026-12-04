@@ -9,10 +9,9 @@
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
-#include <shelf/models/qwen35/model/qwen35_config.h>
-#include <shelf/models/qwen35/runtime/executor.h>
-#include <shelf/models/qwen35/runtime/executor_footprint.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/runtime/executor.h>
+#include <shelf/runtime/executor_footprint.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
@@ -33,14 +32,12 @@ namespace moe {
 
 namespace {
 
-namespace q35 = shelf::qwen35;
 namespace q35r = shelf::runtime;
 namespace qhy = shelf::qwen_hybrid;
 
 std::mutex prefetched_ple_mutex;
 std::unordered_map<std::string, std::shared_ptr<const qwen_backbone::PleTable>> prefetched_ple;
 
-using ::shelf::models::LoadedModel;
 using ::shelf::models::TpRankModel;
 
 class Qwen4MoeTpRankModel final : public TpRankModel {
@@ -63,7 +60,7 @@ public:
             context_.local_gdn_value_heads);}
 
     const ::shelf::runtime::ModelGeometry& geometry() const override { return geometry_; }
-    const q35::Qwen35TensorParallelContext& context() const override { return context_; }
+    const ::shelf::runtime::TensorParallelContext& context() const override { return context_; }
     const ::shelf::runtime::KvGeometry& kv_geometry() const override { return kv_geometry_; }
     const ::shelf::state::GdnStatePoolLayout& gdn_layout() const override {
         return gdn_layout_;
@@ -228,8 +225,8 @@ public:
                                           model_.text_config().hidden_size);
     }
 
-    Result<q35::ModelDefinition> build_model_definition(
-        const q35::ExecutorConfig& config) const override {
+    Result<::shelf::runtime::ModelDefinition> build_model_definition(
+        const ::shelf::runtime::ExecutorConfig& config) const override {
         return ::shelf::qwen4::moe::build_model_definition(model_, config);
     }
 
