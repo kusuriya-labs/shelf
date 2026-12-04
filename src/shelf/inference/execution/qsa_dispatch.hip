@@ -130,7 +130,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_key_cache(
         return bad("qsa key cache: value contract mismatch");
     }
     const auto* requests =
-        ctx.staged_requests != nullptr ? ctx.staged_requests : ctx.device_requests;
+        ctx.device_requests != nullptr ? ctx.device_requests : ctx.staged_requests;
     const uint32_t num_requests = ctx.staged_request_count != 0u ? ctx.staged_request_count
                                                                 : ctx.num_requests;
     if (requests == nullptr || num_requests == 0u || ctx.actual_rows == 0u ||

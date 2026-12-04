@@ -370,12 +370,12 @@ INT8 の重み行列は常駐しない。
   ビット幅で GEMM を実行する。producer を同時に融合する場合は全投影のビット幅をそろえる。
   入力回転、GEMM、出力回転で各1回起動する。ワークスペース不足、入出力の重複、出力列の部分書き込み、
   デバッグ設定や対象外の prefill では個別の経路を使う。
-- **単一カーネル投影**。明示指定時は16行以下の3・4ビット BF16 投影で入力回転から出力回転までをまとめる。
+- **単一カーネル投影**。明示指定時は32行以下（`rows <= 32`）の3・4ビット BF16 投影で入力回転から出力回転までをまとめる。
   適用条件と指定方法は [環境変数一覧](../user/env_vars.md) を参照。
-- **Decode 融合（`src/shelf/kernels/fused/exl3/`）**: `num_prefill_requests == 0` かつ `rows <= 16` の
-  条件を満たす箇所で、前段演算と入力回転・量子化（または後段の `rotate_out` と残差加算・正規化）を
-  1 launch にまとめる。対象は `SWIGLU` → `down_proj`、`SIGMOID + MUL` → `o_proj`、GDN gated norm →
-  `out_proj`、`OUTPUT_GATHER + RMS_NORM` → `lm_head`（`rows <= 16`）、および boundary I8/I9
+- **Decode 融合（`src/shelf/kernels/fused/exl3/`）**: `num_prefill_requests == 0` の Decode/Verify 条件を満たす箇所で、
+  前段演算と入力回転・量子化（または後段の `rotate_out` と残差加算・正規化）を 1 launch にまとめる。
+  対象は `SWIGLU` → `down_proj`（`rows <= 16`）、`SIGMOID + MUL` → `o_proj`（`rows <= 16`）、GDN gated norm →
+  `out_proj`（`rows <= 16`）、`OUTPUT_GATHER + RMS_NORM` → `lm_head`（`actual_rows <= 32` かつ `actual_outputs <= 32`、複数 request の `num_requests > 1` batch を含む）、および boundary I8/I9
   （`rotate_out + RESIDUAL_ADD + RMS_NORM + projection rotate`）。
   個別の無効化環境変数は [../user/env_vars.md](../user/env_vars.md#8-診断計測デバッグ開発者切り分け用) を参照。
 - **出力回転と小・中行数 GEMM タイル**: 整列した buffer / stride を満たす小・中行数の出力回転は 128 列単位の

@@ -785,7 +785,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
             (static_cast<uint64_t>(e.output_col_offset) + static_cast<uint64_t>(r0) * dst.row_stride) * out_elem_bytes;
         const auto out_dtype =
             out_bf16 ? ::shelf::kernel::Exl3OutputDType::BF16 : ::shelf::kernel::Exl3OutputDType::F32;
-        bool fused_linear_ok = !e.exl3_half && fused_small_batch && !use_dense && r0 == 0u && n_rows == rows && out_bf16 && rows <= 16u &&
+        bool fused_linear_ok = !e.exl3_half && fused_small_batch && !use_dense && r0 == 0u && n_rows == rows && out_bf16 && rows <= 32u &&
             (e.exl3_ka == 3u || e.exl3_ka == 4u) && e.output_col_total == 0u && e.output_col_offset == 0u &&
             in.row_stride % 4u == 0u && dst.row_stride % 4u == 0u && producer == nullptr && gdn_producer == nullptr &&
             attn_producer == nullptr && final_producer == nullptr && deferred == nullptr;
@@ -2204,9 +2204,9 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr &&
         std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr && std::getenv("SHELF_EXL3_INT8_DENSE") == nullptr;
     if (!enabled || ctx.value_trace || ctx.layer_override_count || ctx.tp_active ||
-        ctx.num_prefill_requests || ctx.num_requests > 1u || !ctx.batch_context ||
-        ctx.actual_rows == 0u || ctx.actual_rows > 16u || ctx.actual_outputs == 0u ||
-        ctx.actual_outputs > 16u || i + 2u >= end || !ctx.weights) return miss;
+        ctx.num_prefill_requests || !ctx.batch_context ||
+        ctx.actual_rows == 0u || ctx.actual_rows > 32u || ctx.actual_outputs == 0u ||
+        ctx.actual_outputs > 32u || i + 2u >= end || !ctx.weights) return miss;
     const auto& gather = program.dispatches[i];
     const auto& norm = program.dispatches[i + 1u];
     const auto& linear = program.dispatches[i + 2u];
@@ -2624,12 +2624,15 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_sigmoid(
             if (program.dispatches[j].input_slots[k] == sig.output_slots[0]) return miss;
     const auto logits =
         resolve_host_value(program, ::shelf::runtime::ValueId{sig.input_slots[0]}, ctx);
-    if (!logits.ok() || logits.value().dtype != ::shelf::runtime::ValueDType::F32 ||
+    if (!logits.ok() ||
+        (logits.value().dtype != ::shelf::runtime::ValueDType::F32 &&
+         logits.value().dtype != ::shelf::runtime::ValueDType::BF16) ||
         logits.value().feature_count != 1u || logits.value().row_stride == 0u ||
         logits.value().ptr == nullptr)
         return miss;
+    const bool gate_bf16 = logits.value().dtype == ::shelf::runtime::ValueDType::BF16;
     auto result = try_launch_moe_combine_gate(program, comb, ctx, stream, logits.value().ptr,
-                                              logits.value().row_stride);
+                                              logits.value().row_stride, gate_bf16);
     if (!result.ok()) return result;
     if (result.value().kind == OptimizedLaunchKind::Launched)
         return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 2u};

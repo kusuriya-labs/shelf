@@ -111,6 +111,10 @@ constexpr LinearShapeRule kLinearShapeRules[] = {
     { 320, 10240, kFamilyBf16 },
     { 10240, 320, kFamilyBf16 },
     { 4, 10240, kFamilyBf16 },
+    // Qwen4-35B-A3B: hyper-connection widths (four streams of 2048, low-rank 256).
+    { 256, 8192, kFamilyBf16 },
+    { 8192, 256, kFamilyBf16 },
+    { 4, 8192, kFamilyBf16 },
     { 10240, 2560, kFamilyBf16 },
     { 6144, 2560, kFamilyBf16 },
     // GDN in_proj_z at tp_size 2 (and q_proj of the full-attention layers): the

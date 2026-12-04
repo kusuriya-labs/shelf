@@ -75,19 +75,16 @@ __device__ __forceinline__ void rmsnorm_row_body(
     uint32_t row, uint32_t gi, uint32_t group_size,
     uint32_t input_row_stride, uint32_t output_row_stride, float eps) {
     const uint32_t tid = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5;
-    const uint32_t num_waves = blockDim.x >> 5;
 
     const uint32_t g0 = gi * group_size;
     const size_t in_off = static_cast<size_t>(row) * input_row_stride + g0;
     const size_t out_off = static_cast<size_t>(row) * output_row_stride + g0;
     const bool aligned = static_cast<uint32_t>(in_off & 3u) == 0u;
 
-    __shared__ float wave_sums[8];
+    __shared__ double block_sums[256];
 
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
+    double sum0 = 0.0;
+    double sum1 = 0.0;
 
     for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u) {
         const bool full = (base + 4u <= group_size);
@@ -112,26 +109,31 @@ __device__ __forceinline__ void rmsnorm_row_body(
                     ? __bfloat162float(reinterpret_cast<const bf16*>(input)[in_off + base + 3u])
                     : reinterpret_cast<const float*>(input)[in_off + base + 3u]) : 0.0f;
         }
-        sum0 += x.x0 * x.x0;
-        sum1 += x.x1 * x.x1;
-        sum0 += x.x2 * x.x2;
-        sum1 += x.x3 * x.x3;
+        const double d0 = static_cast<double>(x.x0);
+        const double d1 = static_cast<double>(x.x1);
+        const double d2 = static_cast<double>(x.x2);
+        const double d3 = static_cast<double>(x.x3);
+        sum0 += d0 * d0;
+        sum1 += d1 * d1;
+        sum0 += d2 * d2;
+        sum1 += d3 * d3;
     }
 
-    float total = rms_wave_reduce_sum(sum0 + sum1);
-    if (lane == 0u) wave_sums[wave] = total;
+    block_sums[tid] = sum0 + sum1;
     __syncthreads();
 
-    if (wave == 0u) {
-        float block_sum = (lane < num_waves) ? wave_sums[lane] : 0.0f;
-        block_sum = rms_wave_reduce_sum(block_sum);
-        if (lane == 0u) {
-            wave_sums[0] = rsqrtf(block_sum / static_cast<float>(group_size) + eps);
-        }
+    for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) block_sums[tid] += block_sums[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_sums[0] = static_cast<double>(
+            rsqrt(block_sums[0] / static_cast<double>(group_size) + static_cast<double>(eps)));
     }
     __syncthreads();
 
-    const float inv = wave_sums[0];
+    const float inv = static_cast<float>(block_sums[0]);
 
     for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u) {
         const bool full = (base + 4u <= group_size);

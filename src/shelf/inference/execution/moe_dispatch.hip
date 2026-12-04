@@ -1283,7 +1283,8 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
 
 static Result<OptimizedLaunchResult> moe_combine_launch(
     const Program& program, const DispatchBinding& b, HostExecutionContext& ctx,
-    hipStream_t stream, const void* gate_logits, uint32_t gate_logits_row_stride) {
+    hipStream_t stream, const void* gate_logits, uint32_t gate_logits_row_stride,
+    bool gate_bf16) {
     const Result<MoePlanView> plan = resolve_moe_plan(program, b, ctx);
     if (!plan.ok()) return plan.status();
     if (b.input_count != 3u || b.output_count != 1u)
@@ -1304,7 +1305,7 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
         gate.ptr = const_cast<void*>(gate_logits);
         gate.row_stride = gate_logits_row_stride;
         gate.feature_count = 1u;
-        gate.dtype = ValueDType::F32;
+        gate.dtype = gate_bf16 ? ValueDType::BF16 : ValueDType::F32;
         gate.row_domain = ValueRowDomain::TOKEN_ROWS;
     } else {
         const Result<HostResolvedValue> gate_res =
@@ -1321,8 +1322,10 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
         return bad("moe combine: output must be bf16");
     if (include_experts && expert.dtype != ValueDType::BF16)
         return bad("moe combine: expert output must be bf16");
-    if (include_shared && (shared.dtype != ValueDType::BF16 ||
-                           gate.dtype != ValueDType::F32))
+    const bool gate_dtype_ok =
+        gate.dtype == ValueDType::F32 ||
+        (gate_logits != nullptr && gate_bf16 && gate.dtype == ValueDType::BF16);
+    if (include_shared && (shared.dtype != ValueDType::BF16 || !gate_dtype_ok))
         return bad("moe combine: shared value / gate dtype");
     if (expert.row_domain != ValueRowDomain::GROUPED_ROWS)
         return bad("moe combine: expert output is not in group rows");
@@ -1377,7 +1380,8 @@ static Result<OptimizedLaunchResult> moe_combine_launch(
         include_experts ? expert.row_stride : out.feature_count,
         include_shared ? shared.row_stride : out.feature_count,
         include_shared ? gate.row_stride : 0u, include_experts, stream,
-        gate_logits != nullptr, cold, plan.value().arrays.sel_expert, cold_slots);
+        gate_logits != nullptr, cold, plan.value().arrays.sel_expert, cold_slots,
+        gate_logits != nullptr && gate_bf16);
     if (herr != hipSuccess)
         return Status::hip_error("moe combine launch", hipGetErrorString(herr), __FILE__,
                                  __LINE__);
@@ -1390,14 +1394,15 @@ Result<OptimizedLaunchResult> try_launch_moe_combine(const Program& program,
                                                      const DispatchBinding& b,
                                                      HostExecutionContext& ctx,
                                                      hipStream_t stream) {
-    return moe_combine_launch(program, b, ctx, stream, nullptr, 0u);
+    return moe_combine_launch(program, b, ctx, stream, nullptr, 0u, false);
 }
 
 Result<OptimizedLaunchResult> try_launch_moe_combine_gate(
     const Program& program, const DispatchBinding& b, HostExecutionContext& ctx,
-    hipStream_t stream, const void* gate_logits, uint32_t gate_logits_row_stride) {
+    hipStream_t stream, const void* gate_logits, uint32_t gate_logits_row_stride,
+    bool gate_bf16) {
     return moe_combine_launch(program, b, ctx, stream, gate_logits,
-                              gate_logits_row_stride);
+                              gate_logits_row_stride, gate_bf16);
 }
 
 Result<OptimizedLaunchResult> try_launch_moe_gate_up_swiglu(

@@ -355,6 +355,58 @@ void run_partial_feature_block_case(Device& d, hipStream_t stream) {
     check(touched == 0, "partial feature case: nothing outside the feature domain is written");
 }
 
+void run_bf16_sigmoid_gate_case(Device& d, hipStream_t stream, uint32_t feats) {
+    constexpr uint32_t rows = 4u;
+    constexpr uint32_t top_k = 2u;
+    constexpr uint32_t gate_stride = 4u;
+    const std::vector<int32_t> slot_row_of = {1, 0, 2, 3, 4, 5, 6, 7};
+    const std::vector<float> weight = {0.5f, 0.5f, 0.25f, 0.75f, 1.0f, 0.5f, 0.3f, 0.7f};
+    std::vector<shelf::bf16_t> expert_payload(static_cast<std::size_t>(kMaxPlaneRows) * feats);
+    std::vector<shelf::bf16_t> shared_payload(static_cast<std::size_t>(rows) * feats);
+    for (std::size_t i = 0; i < expert_payload.size(); ++i)
+        expert_payload[i] = shelf::bf16_t{shelf::f32_to_bf16_rne(0.01f * static_cast<float>((i % 31u) + 1u))};
+    for (std::size_t i = 0; i < shared_payload.size(); ++i)
+        shared_payload[i] = shelf::bf16_t{shelf::f32_to_bf16_rne(-0.02f * static_cast<float>((i % 29u) + 1u))};
+    std::vector<shelf::bf16_t> gate_bf16(rows * gate_stride, shelf::bf16_t{0});
+    const float raw_gates[rows] = {-1.25f, 0.0f, 0.75f, 2.5f};
+    for (uint32_t t = 0; t < rows; ++t)
+        gate_bf16[static_cast<std::size_t>(t) * gate_stride] =
+            shelf::bf16_t{shelf::f32_to_bf16_rne(raw_gates[t])};
+
+    shelf::bf16_t* d_gate_bf16 = alloc<shelf::bf16_t>(gate_bf16.size());
+    h2d(d.slot_row_of, slot_row_of);
+    h2d(d.sel_weight, weight);
+    h2d(d.expert_out, expert_payload);
+    h2d(d.shared_out, shared_payload);
+    h2d(d_gate_bf16, gate_bf16);
+
+    const hipError_t err = moe::launch_moe_combine(
+        d.out, d.expert_out, d.sel_weight, d.slot_row_of, d.shared_out,
+        reinterpret_cast<const float*>(d_gate_bf16), rows, top_k, feats, feats, feats,
+        gate_stride, true, stream, true, nullptr, nullptr, nullptr, true);
+    check(err == hipSuccess, "bf16 sigmoid gate case: launch_moe_combine");
+    const std::vector<shelf::bf16_t> got = d2h(d.out, static_cast<std::size_t>(rows) * feats);
+    uint32_t mismatches = 0;
+    for (uint32_t t = 0; t < rows; ++t) {
+        const float g_in = bf16_to_f32(gate_bf16[static_cast<std::size_t>(t) * gate_stride]);
+        const float gate = 1.0f / (1.0f + std::exp(-g_in));
+        for (uint32_t f = 0; f < feats; ++f) {
+            float acc = 0.0f;
+            for (uint32_t j = 0; j < top_k; ++j) {
+                const int32_t r = slot_row_of[static_cast<std::size_t>(t) * top_k + j];
+                acc = std::fmaf(weight[static_cast<std::size_t>(t) * top_k + j],
+                                bf16_to_f32(expert_payload[static_cast<std::size_t>(r) * feats + f]),
+                                acc);
+            }
+            acc = std::fmaf(gate, bf16_to_f32(shared_payload[static_cast<std::size_t>(t) * feats + f]), acc);
+            const float diff = std::fabs(bf16_to_f32(got[static_cast<std::size_t>(t) * feats + f]) - acc);
+            if (diff > 2e-2f) ++mismatches;
+        }
+    }
+    check(mismatches == 0u, "bf16 sigmoid gate case: matches reference");
+    shelf::gpu::discard_cleanup_result(hipFree(d_gate_bf16));
+}
+
 }  // namespace
 
 int main() {
@@ -400,6 +452,8 @@ int main() {
     run_case(make_case(8, 8, true, 4u), d, stream);
     run_order_discriminating_case(d, stream);
     run_partial_feature_block_case(d, stream);
+    run_bf16_sigmoid_gate_case(d, stream, kFeatures);
+    run_bf16_sigmoid_gate_case(d, stream, 200u);
 
     check(moe::launch_moe_combine(d.out, d.expert_out, d.sel_weight, d.slot_row_of, d.shared_out,
                                   nullptr, 1, 2, kFeatures, kFeatures, kFeatures, 1u,

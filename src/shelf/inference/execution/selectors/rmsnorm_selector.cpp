@@ -70,6 +70,10 @@ constexpr RmsNormRule kRmsNormRules[] = {
     { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::BF16,
       ::shelf::runtime::ValueDType::BF16, RmsNormSelectorWeightLayout::PerFeature,
       0, 10240, 2560, 1, kMeasuredMaxRows },
+    // Qwen4-35B-A3B hyper-connection and PLE norms: four streams of 2048, weight per feature.
+    { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::BF16,
+      ::shelf::runtime::ValueDType::BF16, RmsNormSelectorWeightLayout::PerFeature,
+      0, 8192, 2048, 1, kMeasuredMaxRows },
     { ::shelf::runtime::ValueDType::BF16, ::shelf::runtime::ValueDType::BF16,
       ::shelf::runtime::ValueDType::BF16, RmsNormSelectorWeightLayout::PerFeature,
       0, 128, 128, 1, kMeasuredMaxRows },

@@ -181,6 +181,20 @@ int main() {
     expect(select_elementwise_implementation(
                mk(ElementwiseProfile::SwigluBf16, 5120u, 128u, 0)),
            O, "moe group rows at width 128 -> Optimized");
+    for (uint32_t rows : {1u, 4u, 32u, 2048u}) {
+        expect(select_elementwise_implementation(
+                   mk(ElementwiseProfile::SiluBf16, rows, 256u, 0)),
+               O, "qwen4-35b hyper silu 256 -> Optimized");
+        expect(select_elementwise_implementation(
+                   mk(ElementwiseProfile::ResidualBf16, rows, 8192u, 0)),
+               O, "qwen4-35b hyper/ple residual 8192 -> Optimized");
+        expect(select_elementwise_implementation(
+                   mk(ElementwiseProfile::ScaleBf16, rows, 256u, 0)),
+               O, "qwen4-35b hyper scale 256 -> Optimized");
+        expect(select_elementwise_implementation(
+                   mk(ElementwiseProfile::ScaleBf16, rows, 8192u, 0)),
+               O, "qwen4-35b hyper scale 8192 -> Optimized");
+    }
 
     // The row domain is split across grid.y (hardware bound 65535) and grid.z. grid.y must
     // stay within the bound and the product must cover every row, at the split point and at

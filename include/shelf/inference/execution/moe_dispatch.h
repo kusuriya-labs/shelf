@@ -180,6 +180,7 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_gate(
     HostExecutionContext& ctx,
     hipStream_t stream,
     const void* gate_logits,
-    uint32_t gate_logits_row_stride);
+    uint32_t gate_logits_row_stride,
+    bool gate_bf16 = false);
 
 }

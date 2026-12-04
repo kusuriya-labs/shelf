@@ -619,8 +619,7 @@ Status allocate_contiguous_tensor(
 
 }
 
-#ifdef SHELF_HIP_GRAPH
-static int graph_slot_index(::shelf::runtime::RowBucket bucket) {
+static int row_bucket_index(::shelf::runtime::RowBucket bucket) {
     switch (bucket) {
         case ::shelf::runtime::RowBucket::R16: return 0;
         case ::shelf::runtime::RowBucket::R32: return 1;
@@ -634,6 +633,11 @@ static int graph_slot_index(::shelf::runtime::RowBucket bucket) {
         case ::shelf::runtime::RowBucket::R8192: return 9;
     }
     return -1;
+}
+
+#ifdef SHELF_HIP_GRAPH
+static int graph_slot_index(::shelf::runtime::RowBucket bucket) {
+    return row_bucket_index(bucket);
 }
 
 static bool graph_debug_enabled() {
@@ -679,8 +683,9 @@ static bool attention_plan_key_for(
     Executor& executor,
     const ::shelf::runtime::Program& program,
     uint32_t actual_rows,
+    uint32_t num_requests,
     uint32_t max_visible_tokens,
-    bool use_prefill, bool linear_verify,
+    bool use_prefill, uint32_t num_verify_requests,
     uint32_t& out_key) {
     size_t attention_index = program.dispatches.size();
     for (size_t i = 0; i < program.dispatches.size(); ++i) {
@@ -750,8 +755,8 @@ static bool attention_plan_key_for(
     ctx.decode_attn_partials = executor.execution_workspace.data<uint8_t>();
     ctx.decode_attn_partial_bytes = static_cast<uint32_t>(runtime::kDecodeAttnPartialBytes);
     ctx.actual_rows = actual_rows;
-    ctx.num_requests = 1u;
-    ctx.num_verify_requests = linear_verify ? 1u : 0u;
+    ctx.num_requests = num_requests;
+    ctx.num_verify_requests = num_verify_requests;
     ctx.spec.max_visible_tokens = max_visible_tokens;
     ctx.batch_context = executor.batch_context;
     auto sig = runtime::paged_attention_plan_signature(
@@ -1219,6 +1224,50 @@ Result<PendingBatch> submit_co_batch(
 
     const void* token_src = batch.token_ids;
     const void* ctx_src = &host_ctx;
+    const uint32_t live_ext_in_count =
+        std::min<uint32_t>(ctx.external_input_count, ::shelf::runtime::kHostExternalValueCapacity);
+    const uint32_t live_ext_out_count =
+        std::min<uint32_t>(ctx.external_output_count, ::shelf::runtime::kHostExternalValueCapacity);
+    std::array<const void*, ::shelf::runtime::kHostExternalValueCapacity> live_ext_in_ptrs{};
+    for (uint32_t i = 0u; i < live_ext_in_count; ++i) {
+        live_ext_in_ptrs[i] = ctx.external_input_storage[i];
+    }
+    std::array<const void*, ::shelf::runtime::kHostExternalValueCapacity> live_ext_out_ptrs{};
+    for (uint32_t i = 0u; i < live_ext_out_count; ++i) {
+        live_ext_out_ptrs[i] = ctx.external_output_storage[i];
+    }
+    {
+        const int ext_bidx = row_bucket_index(bucket);
+        if (executor.staging_pool.device != nullptr && executor.staging_pool.max_bindings > 0u &&
+            ext_bidx >= 0 &&
+            static_cast<size_t>(ext_bidx) < executor.staging_pool.bucket_ext_initialized.size()) {
+            const size_t bi = static_cast<size_t>(ext_bidx);
+            const bool changed =
+                executor.staging_pool.bucket_ext_initialized[bi] != 0u &&
+                (executor.staging_pool.bucket_ext_in_ptrs[bi] != live_ext_in_ptrs ||
+                 executor.staging_pool.bucket_ext_out_ptrs[bi] != live_ext_out_ptrs);
+            executor.staging_pool.bucket_ext_in_ptrs[bi] = live_ext_in_ptrs;
+            executor.staging_pool.bucket_ext_out_ptrs[bi] = live_ext_out_ptrs;
+            executor.staging_pool.bucket_ext_initialized[bi] = 1u;
+            if (changed) {
+                for (uint32_t d = 0u; d < static_cast<uint32_t>(program->dispatches.size()); ++d) {
+                    const uint64_t slot = executor.staging_pool.slot(static_cast<uint32_t>(ext_bidx), d);
+                    if (slot < executor.staging_pool.uploaded.size()) {
+                        executor.staging_pool.uploaded[slot] = 0u;
+                    }
+                }
+                if (bi < executor.staging_pool.bucket_ran.size() &&
+                    executor.staging_pool.bucket_ran[bi] != 0u) {
+                    const Status ref_st =
+                        ::shelf::execution::refresh_staging_pool_bucket(*program, ctx, stream);
+                    if (!ref_st.ok()) {
+                        shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
+                        return on_error(ref_st);
+                    }
+                }
+            }
+        }
+    }
 #ifdef SHELF_HIP_GRAPH
     // Graph 用 staging は capture / replay を実際に行う時だけ通す。
     const int graph_slot_idx = graph_slot_index(bucket);
@@ -1239,11 +1288,14 @@ Result<PendingBatch> submit_co_batch(
     const bool verify_graph_enabled = verify_graph_env == nullptr
         ? use_verify_slot_cache
         : verify_graph_env[0] != '\0' && verify_graph_env[0] != '0';
+    const bool single_verify_graph =
+        R == 1u && (dflash_target || N <= 64u);
+    const bool multi_verify_graph =
+        options.use_verify_graph && !dflash_target && R >= 1u && R <= 8u && N <= 64u;
     const bool verify_graph = verify_graph_enabled &&
-        exec_role == ::shelf::runtime::ExecutionRole::Verify && R == 1u &&
-        (use_verify_slot_cache || prep.num_stochastic_outputs == 0u) &&
-        options.qsa_spec_history.partial == nullptr && options.qsa_spec_history.counts == nullptr &&
-        options.ple_conv_history.store == nullptr;
+        exec_role == ::shelf::runtime::ExecutionRole::Verify &&
+        (single_verify_graph || multi_verify_graph) &&
+        (use_verify_slot_cache || prep.num_stochastic_outputs == 0u);
     const bool tree_batch =
         options.tree_anc_offsets != nullptr || options.tree_anc_positions != nullptr ||
         options.tree_committed_end != 0u || options.rope_positions != nullptr ||
@@ -1253,9 +1305,11 @@ Result<PendingBatch> submit_co_batch(
          options.tree_anc_offsets != nullptr && options.tree_anc_positions != nullptr &&
          options.tree_committed_end_rows != nullptr &&
          options.tree_row_parent != nullptr && options.rope_positions != nullptr);
-    const bool dflash_verify = use_verify_slot_cache && verify_graph;
+    const bool dflash_verify = dflash_target && verify_graph;
     const bool dflash_verify_rows_supported =
         !dflash_verify || N == 4u || N == 8u || N == 10u || N == 16u;
+    const bool use_batch_graph_cache =
+        !dflash_verify && (R > 1u || (verify_graph && options.use_verify_graph));
     const bool plamo = executor.model.config->declared_model_type == "plamo3";
     const char* plamo_graph_env = std::getenv("SHELF_PLAMO_HIP_GRAPH");
     const bool plamo_graph_enabled = plamo_graph_env == nullptr ||
@@ -1293,7 +1347,125 @@ Result<PendingBatch> submit_co_batch(
         live_plan_scratch_offset = r.offset;
         live_plan_scratch_bytes = r.bytes;
     }
-#ifdef SHELF_HIP_GRAPH
+    const bool has_external_input_cfg =
+        executor.external_input_preparer && executor.input_hidden.data<void>();
+    auto snapshot_kv_pool_ptr = [&]() -> const void* {
+        if (ctx.model_state.kv_dtype == static_cast<uint32_t>(::shelf::kernel::KVCacheDType::ROTG4)) {
+            return ctx.model_state.kv_rotg4.k_pool;
+        }
+        if (ctx.model_state.kv_dtype == static_cast<uint32_t>(::shelf::kernel::KVCacheDType::FP8_E4M3)) {
+            return ctx.model_state.kv_fp8.k_pool;
+        }
+        return ctx.model_state.kv_bf16.k_pool;
+    };
+    const void* const live_kv_pool_ptr = snapshot_kv_pool_ptr();
+    const void* const live_qsa_pooled_base = ctx.model_state.qsa.pooled_base;
+    const void* const live_qsa_partial_base = ctx.model_state.qsa.partial_base;
+    const void* const live_ple_conv_base = ctx.model_state.ple_conv.base;
+    const bool live_first_stage = !stage_enabled || executor.config.stage.first();
+    const bool live_last_stage = last_stage;
+    std::array<uint64_t, ::shelf::runtime::kHostExternalValueCapacity> live_ext_in_bytes{};
+    for (uint32_t i = 0u; i < live_ext_in_count; ++i) {
+        if (i == 0u) {
+            live_ext_in_bytes[i] = live_first_stage
+                ? static_cast<uint64_t>(executor.batch_context_storage.token_ids.allocation_bytes())
+                : static_cast<uint64_t>(executor.pipeline_input_hidden.allocation_bytes());
+        } else if (i == 1u) {
+            live_ext_in_bytes[i] = static_cast<uint64_t>(executor.input_hidden.allocation_bytes());
+        } else if (i == 2u) {
+            live_ext_in_bytes[i] = static_cast<uint64_t>(executor.input_mask.allocation_bytes());
+        }
+    }
+    std::array<uint64_t, ::shelf::runtime::kHostExternalValueCapacity> live_ext_out_bytes{};
+    for (uint32_t i = 0u; i < live_ext_out_count; ++i) {
+        if (!live_last_stage) {
+            if (i == 0u) {
+                live_ext_out_bytes[i] =
+                    static_cast<uint64_t>(executor.pipeline_output_hidden.allocation_bytes());
+            }
+        } else if (i == 0u) {
+            live_ext_out_bytes[i] = static_cast<uint64_t>(executor.output_hidden.allocation_bytes());
+        } else if (i == 1u) {
+            live_ext_out_bytes[i] = static_cast<uint64_t>(executor.logits.allocation_bytes());
+        } else if (i == 2u) {
+            live_ext_out_bytes[i] = static_cast<uint64_t>(executor.sampled_tokens.allocation_bytes());
+        } else if (i == 3u) {
+            live_ext_out_bytes[i] = static_cast<uint64_t>(executor.token_hidden.allocation_bytes());
+        } else if (executor.config.emit_normed_token_hidden &&
+                   i == 4u + executor.config.target_hidden_tap_count) {
+            live_ext_out_bytes[i] =
+                static_cast<uint64_t>(executor.normed_token_hidden.allocation_bytes());
+        } else {
+            const uint32_t tap = i - 4u;
+            if (tap < executor.config.target_hidden_tap_count) {
+                live_ext_out_bytes[i] =
+                    static_cast<uint64_t>(executor.dflash_target_hidden[tap].allocation_bytes());
+            }
+        }
+    }
+    const void* const live_input_ids_ptr = executor.input_ids.data<void>();
+    const uint64_t live_input_ids_bytes =
+        static_cast<uint64_t>(executor.input_ids.allocation_bytes());
+    const void* const live_input_hidden_ptr = executor.input_hidden.data<void>();
+    const uint64_t live_input_hidden_bytes =
+        static_cast<uint64_t>(executor.input_hidden.allocation_bytes());
+    const void* const live_input_mask_ptr = executor.input_mask.data<void>();
+    const uint64_t live_input_mask_bytes =
+        static_cast<uint64_t>(executor.input_mask.allocation_bytes());
+    const void* const live_ext_staging_ptr =
+        has_external_input_cfg ? executor.external_input_staging : nullptr;
+    const uint64_t live_ext_staging_bytes =
+        has_external_input_cfg ? static_cast<uint64_t>(executor.external_input_staging_bytes) : 0ull;
+    const uint64_t bitmask_words =
+        (static_cast<uint64_t>(executor.model.config->vocab_size) + 31ull) / 32ull;
+    const uint64_t bitmask_alloc_bytes =
+        bitmask_words * executor.config.max_scheduled_output_rows * sizeof(uint32_t);
+    auto slot_executor_buffers_match = [&](const GraphCacheSlot& s, bool same_program) -> bool {
+        if (s.input_ids_ptr != live_input_ids_ptr ||
+            s.input_ids_bytes != live_input_ids_bytes ||
+            s.input_hidden_ptr != live_input_hidden_ptr ||
+            s.input_hidden_bytes != live_input_hidden_bytes ||
+            s.input_mask_ptr != live_input_mask_ptr ||
+            s.input_mask_bytes != live_input_mask_bytes ||
+            s.batch_context_ptr != executor.batch_context ||
+            s.kv_pool_ptr != live_kv_pool_ptr ||
+            s.qsa_pooled_base != live_qsa_pooled_base ||
+            s.qsa_partial_base != live_qsa_partial_base ||
+            s.ple_conv_base != live_ple_conv_base) {
+            return false;
+        }
+        if (s.has_external_input &&
+            (s.external_input_staging_ptr != executor.external_input_staging ||
+             s.external_input_staging_bytes !=
+                 static_cast<uint64_t>(executor.external_input_staging_bytes))) {
+            return false;
+        }
+        if (s.has_token_bitmask != 0 &&
+            (s.graph_token_bitmask_staging_ptr != executor.graph_token_bitmask_staging ||
+             s.graph_token_bitmask_staging_bytes != bitmask_alloc_bytes)) {
+            return false;
+        }
+        if (same_program) {
+            if (s.external_input_count != live_ext_in_count ||
+                s.external_output_count != live_ext_out_count) {
+                return false;
+            }
+            for (uint32_t i = 0u; i < live_ext_in_count; ++i) {
+                if (s.external_input_ptrs[i] != live_ext_in_ptrs[i] ||
+                    s.external_input_bytes[i] != live_ext_in_bytes[i]) {
+                    return false;
+                }
+            }
+            for (uint32_t i = 0u; i < live_ext_out_count; ++i) {
+                if (s.external_output_ptrs[i] != live_ext_out_ptrs[i] ||
+                    s.external_output_bytes[i] != live_ext_out_bytes[i]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    bool mega_invalidated_to_standard = false;
     if (graph_slot_idx >= 0) {
         const uint32_t verify_shape = N == 4u ? 0u : N == 8u ? 1u : N == 10u ? 2u : 3u;
         const uint32_t verify_slot = 2u * verify_shape + (prep.num_stochastic_outputs != 0u);
@@ -1309,16 +1481,57 @@ Result<PendingBatch> submit_co_batch(
             gslot_check->workspace_bytes != ctx.workspace_bytes ||
             gslot_check->plan_scratch_range_offset != live_plan_scratch_offset ||
             gslot_check->plan_scratch_range_bytes != live_plan_scratch_bytes;
+        const bool ext_buffers_changed = !slot_executor_buffers_match(*gslot_check, true);
+        mega_invalidated_to_standard =
+            gslot_check->valid && gslot_check->qwen4_35b_megakernel &&
+            !graph_qwen4_35b_megakernel;
         if (gslot_check->valid &&
             (workspace_changed ||
+             ext_buffers_changed ||
              (gslot_check->qwen4_35b_megakernel &&
               (!graph_qwen4_35b_megakernel ||
                gslot_check->qwen4_35b_program_fingerprint != graph_qwen4_35b_fingerprint)))) {
             shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(gslot_check->exec));
             *gslot_check = GraphCacheSlot{};
         }
+        for (auto& bslot : executor.batch_graph_cache) {
+            if (!bslot.valid) continue;
+            const auto bslot_bucket = ::shelf::runtime::resolve_row_bucket(bslot.token_count);
+            const bool same_bucket = !bslot_bucket.ok() || bslot_bucket.value() == bucket;
+            const bool bslot_changed =
+                !live_plan_scratch_status.ok() ||
+                bslot.workspace_ptr != ctx.workspace ||
+                bslot.workspace_bytes != ctx.workspace_bytes ||
+                !slot_executor_buffers_match(bslot, same_bucket) ||
+                (same_bucket &&
+                 (bslot.plan_scratch_slot != program->plan_scratch_slot ||
+                  bslot.workspace_total_bytes != program->workspace.total_bytes ||
+                  bslot.workspace_range_count != program->workspace.ranges.size() ||
+                  bslot.plan_scratch_range_offset != live_plan_scratch_offset ||
+                  bslot.plan_scratch_range_bytes != live_plan_scratch_bytes));
+            if (bslot_changed) {
+                shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(bslot.exec));
+                bslot = GraphCacheSlot{};
+            }
+        }
     }
-#endif
+    uint64_t request_shape_sig = 14695981039346656037ull;
+    {
+        auto mix_u64 = [&](uint64_t v) {
+            request_shape_sig ^= v;
+            request_shape_sig *= 1099511628211ull;
+        };
+        mix_u64(R);
+        mix_u64(num_verify);
+        for (uint32_t i = 0; i < R; ++i) {
+            mix_u64(staging[i].row_count);
+            mix_u64(static_cast<uint64_t>(staging[i].execution_class));
+            mix_u64(staging[i].compute_logits);
+            mix_u64(staging[i].output_count);
+            mix_u64(staging[i].sampling.token_bitmask != nullptr ? 1ull : 0ull);
+            mix_u64(staging[i].sampling.token_bitmask_row_stride != 0u ? 1ull : 0ull);
+        }
+    }
     const bool graph_eligible =
         !executor.graph_failed &&
         capture_count == 0u &&
@@ -1326,13 +1539,13 @@ Result<PendingBatch> submit_co_batch(
         (plamo ? (plamo_graph_enabled && R == 1u && N == 1u &&
                   max_visible_tokens <= ::shelf::kernel::kPlamo3MaxVisible &&
                   exec_role == ::shelf::runtime::ExecutionRole::Decode)
-               : ((R == 1u && N == 1u && exec_role == ::shelf::runtime::ExecutionRole::Decode) ||
-                  verify_graph)) &&
+               : (((R >= 1u && R <= 8u && N == R &&
+                    exec_role == ::shelf::runtime::ExecutionRole::Decode) ||
+                   verify_graph))) &&
         executor.tp_schedules.empty() &&
         N > 0 &&
         graph_slot_idx >= 0 &&
         executor.value_trace == nullptr &&
-        (!executor.external_input_preparer || ctx.cpu_moe || graph_qwen4_35b_megakernel) &&
         !spec_verify_without_history &&
         graph_tree_supported &&
         dflash_verify_rows_supported &&
@@ -1353,8 +1566,8 @@ Result<PendingBatch> submit_co_batch(
             exec_role == ::shelf::runtime::ExecutionRole::Prefill && R == 1u &&
             N >= runtime::kPagedAttentionPrefillMinRows;
         if (!attention_plan_key_for(
-                executor, *program, N, max_visible_tokens, attn_use_prefill,
-                verify_graph && !tree_batch,
+                executor, *program, N, R, max_visible_tokens, attn_use_prefill,
+                (verify_graph && !tree_batch) ? num_verify : 0u,
                 attention_plan_key))
             graph_active = false;
     }
@@ -1541,9 +1754,100 @@ Result<PendingBatch> submit_co_batch(
             const uint32_t sampling_top_k = prep.stochastic_topk_eligible ? prep.stochastic_top_k : 0u;
             const uint32_t verify_shape = N == 4u ? 0u : N == 8u ? 1u : N == 10u ? 2u : 3u;
             const uint32_t verify_slot = 2u * verify_shape + (prep.num_stochastic_outputs != 0u);
-            GraphCacheSlot* gslot = dflash_verify
-                ? &executor.dflash_verify_graph_cache[verify_slot]
-                : &executor.graph_cache[gslot_idx];
+            const uint8_t graph_sampled_ids_only = static_cast<uint8_t>(batch.sampled_ids_only);
+            const void* const graph_token_dev =
+                token_ids_on_device ? batch.token_ids : nullptr;
+            const void* const live_bitmask_ptr =
+                prep.has_token_bitmask ? executor.graph_token_bitmask_staging : nullptr;
+            const uint64_t live_bitmask_bytes =
+                prep.has_token_bitmask ? bitmask_alloc_bytes : 0ull;
+            auto slot_matches = [&](const GraphCacheSlot& s) -> bool {
+                return s.valid && s.token_count == N &&
+                    s.request_count == R &&
+                    s.verify_request_count == num_verify &&
+                    s.request_shape_sig == request_shape_sig &&
+                    s.num_outputs == prep.num_outputs &&
+                    s.num_sampled == prep.num_sampled_outputs &&
+                    s.num_stochastic == prep.num_stochastic_outputs &&
+                    s.sampling_top_k == sampling_top_k &&
+                    s.attention_plan_key == attention_plan_key &&
+                    s.plamo_megakernel == graph_plamo_megakernel &&
+                    s.qwen4_35b_megakernel == graph_qwen4_35b_megakernel &&
+                    (!graph_qwen4_35b_megakernel ||
+                     s.qwen4_35b_program_fingerprint == graph_qwen4_35b_fingerprint) &&
+                    s.plan_scratch_slot == program->plan_scratch_slot &&
+                    s.workspace_total_bytes == program->workspace.total_bytes &&
+                    s.workspace_range_count == program->workspace.ranges.size() &&
+                    s.workspace_ptr == ctx.workspace &&
+                    s.workspace_bytes == ctx.workspace_bytes &&
+                    s.plan_scratch_range_offset == live_plan_scratch_offset &&
+                    s.plan_scratch_range_bytes == live_plan_scratch_bytes &&
+                    s.exec_role == graph_exec_role &&
+                    s.has_spec_history == graph_has_spec_history &&
+                    s.has_token_bitmask == static_cast<uint8_t>(prep.has_token_bitmask) &&
+                    s.sampled_ids_only == graph_sampled_ids_only &&
+                    s.has_external_input == has_external_input &&
+                    s.external_input_staging_ptr == live_ext_staging_ptr &&
+                    s.external_input_staging_bytes == live_ext_staging_bytes &&
+                    s.graph_token_bitmask_staging_ptr == live_bitmask_ptr &&
+                    s.graph_token_bitmask_staging_bytes == live_bitmask_bytes &&
+                    slot_executor_buffers_match(s, true) &&
+                    s.capture_rows == graph_capture_rows &&
+                    s.gdn_conv_history == graph_gdn_conv_history &&
+                    s.gdn_recurrent_history == graph_gdn_recurrent_history &&
+                    s.gdn_recurrent_capture_mask == options.gdn_spec_history.recurrent_capture_mask &&
+                    s.gdn_conv_row_stride == options.gdn_spec_history.conv_row_stride &&
+                    s.gdn_recurrent_row_stride == options.gdn_spec_history.recurrent_row_stride &&
+                    s.gdn_compact.delta == options.gdn_compact.delta &&
+                    s.gdn_compact.k == options.gdn_compact.k &&
+                    s.gdn_compact.a == options.gdn_compact.a &&
+                    s.gdn_compact.delta_layer_stride == options.gdn_compact.delta_layer_stride &&
+                    s.gdn_compact.k_layer_stride == options.gdn_compact.k_layer_stride &&
+                    s.gdn_compact.a_layer_stride == options.gdn_compact.a_layer_stride &&
+                    s.gdn_compact.defer_state_store == options.gdn_compact.defer_state_store &&
+                    s.gdn_compact.force_tree_chunk == options.gdn_compact.force_tree_chunk &&
+                    s.qsa_partial_history == options.qsa_spec_history.partial &&
+                    s.qsa_count_history == options.qsa_spec_history.counts &&
+                    s.qsa_key_journal == options.qsa_spec_history.key_journal &&
+                    s.qsa_history_rows == options.qsa_spec_history.rows &&
+                    s.qsa_partial_state_stride == options.qsa_spec_history.partial_state_stride &&
+                    s.qsa_count_state_stride == options.qsa_spec_history.count_state_stride &&
+                    s.qsa_journal_state_stride == options.qsa_spec_history.journal_state_stride &&
+                    s.ple_conv_history_store == options.ple_conv_history.store &&
+                    s.ple_conv_history_rows == options.ple_conv_history.rows &&
+                    s.ple_conv_state_stride == options.ple_conv_history.state_stride &&
+                    s.tree_anc_offsets == options.tree_anc_offsets &&
+                    s.tree_anc_positions == options.tree_anc_positions &&
+                    s.tree_committed_end_rows == options.tree_committed_end_rows &&
+                    s.tree_row_parent == options.tree_row_parent &&
+                    s.rope_positions == options.rope_positions &&
+                    s.token_device_src == graph_token_dev;
+            };
+            GraphCacheSlot* gslot = nullptr;
+            if (dflash_verify) {
+                gslot = &executor.dflash_verify_graph_cache[verify_slot];
+            } else if (use_batch_graph_cache) {
+                GraphCacheSlot* free_slot = nullptr;
+                for (auto& bslot : executor.batch_graph_cache) {
+                    if (slot_matches(bslot)) {
+                        gslot = &bslot;
+                        break;
+                    }
+                    if (!bslot.valid && free_slot == nullptr) free_slot = &bslot;
+                }
+                if (gslot == nullptr) {
+                    if (free_slot != nullptr) {
+                        gslot = free_slot;
+                    } else {
+                        gslot = &executor.batch_graph_cache[executor.batch_graph_cursor];
+                        executor.batch_graph_cursor =
+                            (executor.batch_graph_cursor + 1u) %
+                            static_cast<uint32_t>(executor.batch_graph_cache.size());
+                    }
+                }
+            } else {
+                gslot = &executor.graph_cache[gslot_idx];
+            }
             if (!live_plan_scratch_status.ok()) {
                 if (gslot->valid) {
                     shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(gslot->exec));
@@ -1552,61 +1856,21 @@ Result<PendingBatch> submit_co_batch(
                 shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
                 return on_error(live_plan_scratch_status);
             }
-            if (gslot->valid && gslot->token_count == N &&
-                gslot->num_outputs == prep.num_outputs &&
-                gslot->num_sampled == prep.num_sampled_outputs &&
-                gslot->num_stochastic == prep.num_stochastic_outputs &&
-                gslot->sampling_top_k == sampling_top_k &&
-                gslot->attention_plan_key == attention_plan_key &&
-                gslot->plamo_megakernel == graph_plamo_megakernel &&
-                gslot->qwen4_35b_megakernel == graph_qwen4_35b_megakernel &&
-                (!graph_qwen4_35b_megakernel ||
-                 gslot->qwen4_35b_program_fingerprint == graph_qwen4_35b_fingerprint) &&
-                gslot->plan_scratch_slot == program->plan_scratch_slot &&
-                gslot->workspace_total_bytes == program->workspace.total_bytes &&
-                gslot->workspace_range_count == program->workspace.ranges.size() &&
-                gslot->workspace_ptr == ctx.workspace &&
-                gslot->workspace_bytes == ctx.workspace_bytes &&
-                gslot->plan_scratch_range_offset == live_plan_scratch_offset &&
-                gslot->plan_scratch_range_bytes == live_plan_scratch_bytes &&
-                gslot->exec_role == graph_exec_role &&
-                gslot->has_spec_history == graph_has_spec_history &&
-                gslot->has_token_bitmask == static_cast<uint8_t>(prep.has_token_bitmask) &&
-                gslot->has_external_input == has_external_input &&
-                gslot->capture_rows == graph_capture_rows &&
-                gslot->gdn_conv_history == graph_gdn_conv_history &&
-                gslot->gdn_recurrent_history == graph_gdn_recurrent_history &&
-                gslot->gdn_recurrent_capture_mask == options.gdn_spec_history.recurrent_capture_mask &&
-                gslot->gdn_conv_row_stride == options.gdn_spec_history.conv_row_stride &&
-                gslot->gdn_recurrent_row_stride == options.gdn_spec_history.recurrent_row_stride &&
-                gslot->gdn_compact.delta == options.gdn_compact.delta &&
-                gslot->gdn_compact.k == options.gdn_compact.k &&
-                gslot->gdn_compact.a == options.gdn_compact.a &&
-                gslot->gdn_compact.delta_layer_stride == options.gdn_compact.delta_layer_stride &&
-                gslot->gdn_compact.k_layer_stride == options.gdn_compact.k_layer_stride &&
-                gslot->gdn_compact.a_layer_stride == options.gdn_compact.a_layer_stride &&
-                gslot->gdn_compact.defer_state_store == options.gdn_compact.defer_state_store &&
-                gslot->gdn_compact.force_tree_chunk == options.gdn_compact.force_tree_chunk &&
-                gslot->tree_anc_offsets == options.tree_anc_offsets &&
-                gslot->tree_anc_positions == options.tree_anc_positions &&
-                gslot->tree_committed_end_rows == options.tree_committed_end_rows &&
-                gslot->tree_row_parent == options.tree_row_parent &&
-                gslot->rope_positions == options.rope_positions &&
-                gslot->token_device_src ==
-                    (token_ids_on_device ? batch.token_ids : nullptr)) {
+            if (slot_matches(*gslot)) {
                 stage_graph_inputs();
                 if (hipGraphLaunch(gslot->exec, stream) == hipSuccess) {
                     enqueued = true;
                     if (graph_debug_enabled())
-                        std::fprintf(stderr, "[graph] replay bucket=%d N=%u\n", gslot_idx, N);
+                        std::fprintf(stderr, "[graph] replay bucket=%d N=%u R=%u\n", gslot_idx, N, R);
                 } else {
                     if (graph_debug_enabled())
-                        std::fprintf(stderr, "[graph] replay launch failed bucket=%d N=%u\n",
-                                     gslot_idx, N);
+                        std::fprintf(stderr, "[graph] replay launch failed bucket=%d N=%u R=%u\n",
+                                     gslot_idx, N, R);
                     executor.graph_failed = true;
                 }
             }
             const bool graph_warm = !enqueued && !executor.graph_failed &&
+                !mega_invalidated_to_standard &&
                 program_pool_warm(executor, *program, static_cast<uint32_t>(gslot_idx));
             if (!graph_warm && !enqueued && !executor.graph_failed &&
                 graph_debug_first(static_cast<uint32_t>(gslot_idx)))
@@ -1615,11 +1879,11 @@ Result<PendingBatch> submit_co_batch(
                              gslot_idx, N, program->dispatches.size());
             if (graph_warm) {
                 if (gslot->valid) {
-                    if (dflash_verify && graph_debug_enabled())
+                    if ((dflash_verify || use_batch_graph_cache) && graph_debug_enabled())
                         std::fprintf(stderr,
-                                     "[graph] replace bucket=%d N=%u old_N=%u attention=%u old_attention=%u\n",
-                                     gslot_idx, N, gslot->token_count, attention_plan_key,
-                                     gslot->attention_plan_key);
+                                     "[graph] replace bucket=%d N=%u old_N=%u R=%u old_R=%u attention=%u old_attention=%u\n",
+                                     gslot_idx, N, gslot->token_count, R, gslot->request_count,
+                                     attention_plan_key, gslot->attention_plan_key);
                     shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(gslot->exec));
                     *gslot = GraphCacheSlot{};
                 }
@@ -1643,6 +1907,9 @@ Result<PendingBatch> submit_co_batch(
                         if (ic == hipSuccess && ge != nullptr) {
                             gslot->exec = ge;
                             gslot->token_count = N;
+                            gslot->request_count = R;
+                            gslot->verify_request_count = num_verify;
+                            gslot->request_shape_sig = request_shape_sig;
                             gslot->num_outputs = prep.num_outputs;
                             gslot->num_sampled = prep.num_sampled_outputs;
                             gslot->num_stochastic = prep.num_stochastic_outputs;
@@ -1662,6 +1929,7 @@ Result<PendingBatch> submit_co_batch(
                             gslot->exec_role = graph_exec_role;
                             gslot->has_spec_history = graph_has_spec_history;
                             gslot->has_token_bitmask = static_cast<uint8_t>(prep.has_token_bitmask);
+                            gslot->sampled_ids_only = graph_sampled_ids_only;
                             gslot->has_external_input = has_external_input;
                             gslot->capture_rows = graph_capture_rows;
                             gslot->gdn_conv_history = graph_gdn_conv_history;
@@ -1670,20 +1938,50 @@ Result<PendingBatch> submit_co_batch(
                             gslot->gdn_conv_row_stride = options.gdn_spec_history.conv_row_stride;
                             gslot->gdn_recurrent_row_stride = options.gdn_spec_history.recurrent_row_stride;
                             gslot->gdn_compact = options.gdn_compact;
+                            gslot->qsa_partial_history = options.qsa_spec_history.partial;
+                            gslot->qsa_count_history = options.qsa_spec_history.counts;
+                            gslot->qsa_key_journal = options.qsa_spec_history.key_journal;
+                            gslot->qsa_history_rows = options.qsa_spec_history.rows;
+                            gslot->qsa_partial_state_stride = options.qsa_spec_history.partial_state_stride;
+                            gslot->qsa_count_state_stride = options.qsa_spec_history.count_state_stride;
+                            gslot->qsa_journal_state_stride = options.qsa_spec_history.journal_state_stride;
+                            gslot->ple_conv_history_store = options.ple_conv_history.store;
+                            gslot->ple_conv_history_rows = options.ple_conv_history.rows;
+                            gslot->ple_conv_state_stride = options.ple_conv_history.state_stride;
+                            gslot->external_input_count = live_ext_in_count;
+                            gslot->external_input_ptrs = live_ext_in_ptrs;
+                            gslot->external_input_bytes = live_ext_in_bytes;
+                            gslot->external_output_count = live_ext_out_count;
+                            gslot->external_output_ptrs = live_ext_out_ptrs;
+                            gslot->external_output_bytes = live_ext_out_bytes;
+                            gslot->input_ids_ptr = live_input_ids_ptr;
+                            gslot->input_ids_bytes = live_input_ids_bytes;
+                            gslot->input_hidden_ptr = live_input_hidden_ptr;
+                            gslot->input_hidden_bytes = live_input_hidden_bytes;
+                            gslot->input_mask_ptr = live_input_mask_ptr;
+                            gslot->input_mask_bytes = live_input_mask_bytes;
+                            gslot->external_input_staging_ptr = live_ext_staging_ptr;
+                            gslot->external_input_staging_bytes = live_ext_staging_bytes;
+                            gslot->graph_token_bitmask_staging_ptr = live_bitmask_ptr;
+                            gslot->graph_token_bitmask_staging_bytes = live_bitmask_bytes;
+                            gslot->batch_context_ptr = executor.batch_context;
+                            gslot->kv_pool_ptr = live_kv_pool_ptr;
+                            gslot->qsa_pooled_base = live_qsa_pooled_base;
+                            gslot->qsa_partial_base = live_qsa_partial_base;
+                            gslot->ple_conv_base = live_ple_conv_base;
                             gslot->tree_anc_offsets = options.tree_anc_offsets;
                             gslot->tree_anc_positions = options.tree_anc_positions;
                             gslot->tree_committed_end_rows = options.tree_committed_end_rows;
                             gslot->tree_row_parent = options.tree_row_parent;
                             gslot->rope_positions = options.rope_positions;
-                            gslot->token_device_src =
-                                token_ids_on_device ? batch.token_ids : nullptr;
+                            gslot->token_device_src = graph_token_dev;
                             gslot->valid = true;
                             if (hipGraphLaunch(ge, stream) == hipSuccess) {
                                 enqueued = true;
                                 if (graph_debug_enabled()) {
-                                    if (dflash_verify)
-                                        std::fprintf(stderr, "[graph] capture ok bucket=%d N=%u nodes=%zu host_ms=%.3f attention=%u\n",
-                                                     gslot_idx, N, node_count, capture_ms,
+                                    if (dflash_verify || use_batch_graph_cache)
+                                        std::fprintf(stderr, "[graph] capture ok bucket=%d N=%u R=%u nodes=%zu host_ms=%.3f attention=%u\n",
+                                                     gslot_idx, N, R, node_count, capture_ms,
                                                      attention_plan_key);
                                     else
                                         std::fprintf(stderr, "[graph] capture ok bucket=%d N=%u nodes=%zu host_ms=%.3f\n",
@@ -1824,6 +2122,8 @@ Executor::Executor(Executor&& other) noexcept
       program_staging_meta(std::move(other.program_staging_meta)),
       graph_cache(other.graph_cache),
       dflash_verify_graph_cache(other.dflash_verify_graph_cache),
+      batch_graph_cache(other.batch_graph_cache),
+      batch_graph_cursor(other.batch_graph_cursor),
       graph_token_bitmask_staging(other.graph_token_bitmask_staging),
       host_token_graph_staging(other.host_token_graph_staging),
       host_token_graph_staging_bytes(other.host_token_graph_staging_bytes),
@@ -1891,6 +2191,8 @@ Executor::Executor(Executor&& other) noexcept
     other.program_staging_meta.clear();
     other.graph_cache = {};
     other.dflash_verify_graph_cache = {};
+    other.batch_graph_cache = {};
+    other.batch_graph_cursor = 0;
     other.graph_token_bitmask_staging = nullptr;
     other.host_token_graph_staging = nullptr;
     other.host_token_graph_staging_bytes = 0;
@@ -2003,6 +2305,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.program_staging_meta.clear();
         graph_cache = other.graph_cache;
         dflash_verify_graph_cache = other.dflash_verify_graph_cache;
+        batch_graph_cache = other.batch_graph_cache;
+        batch_graph_cursor = other.batch_graph_cursor;
         graph_token_bitmask_staging = other.graph_token_bitmask_staging;
         host_token_graph_staging = other.host_token_graph_staging;
         host_token_graph_staging_bytes = other.host_token_graph_staging_bytes;
@@ -2063,6 +2367,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.host_dispatch_staging = nullptr;
         other.graph_cache = {};
         other.dflash_verify_graph_cache = {};
+        other.batch_graph_cache = {};
+        other.batch_graph_cursor = 0;
         other.graph_token_bitmask_staging = nullptr;
         other.host_token_graph_staging = nullptr;
         other.host_token_graph_staging_bytes = 0;
@@ -2205,6 +2511,17 @@ Status executor_shutdown(Executor& ex) noexcept {
             slot = GraphCacheSlot{};
         }
     }
+    for (auto& slot : ex.batch_graph_cache) {
+        if (slot.valid) {
+            hipError_t err = hipGraphExecDestroy(slot.exec);
+            if (first_error.ok() && err != hipSuccess) {
+                first_error = Status::hip_error("hipGraphExecDestroy batch_graph_cache",
+                                                 hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            slot = GraphCacheSlot{};
+        }
+    }
+    ex.batch_graph_cursor = 0;
     for (auto& cache : ex.tp_segment_graphs) {
         for (auto& slot : cache.slots) {
             if (!slot.valid) continue;
@@ -3403,6 +3720,9 @@ Result<Executor> create_executor_from_plan(
                 ex.staging_pool.uploaded.assign(nslots, 0);
                 ex.staging_pool.run_seen.assign(nslots, 0);
                 ex.staging_pool.bucket_ran.assign(kBucketCount, 0);
+                ex.staging_pool.bucket_ext_initialized.assign(kBucketCount, 0);
+                ex.staging_pool.bucket_ext_in_ptrs.assign(kBucketCount, {});
+                ex.staging_pool.bucket_ext_out_ptrs.assign(kBucketCount, {});
                 uint64_t cur = 0;
                 for (size_t b = 0; b < kBucketCount; ++b) {
                     auto& prog = built_set.programs[b];

@@ -119,7 +119,7 @@ GPU は coherent な mapped 領域へ system-scope release で通知し、CPU �
 
 grouped カーネルは N-major 順を 3bit・4bit 専用のテンプレート実体で読む。canonical 順の実体は CPU 併用の追加前と同じコードになる。combine の加算順序は従来経路と異なる。CPU 側の FFN は R9700 とビット単位で一致するが、ホット側の後にコールド側の FP32 合計を 1 回で足すため、logits は従来経路と一致しない。
 
-AVX2 スレッドプールと Doorbell 領域は executor ごとに保持する。CPU 併用時は decode（`R=1, N=1`）と verify の HIP Graph キャプチャを有効にする。PLE 行の gather はホスト処理なので、キャプチャ外で毎ステップ pinned staging へ書き、H2D コピーだけを Graph に入れる。CPU 併用でない PLE 付き executor は従来どおり Graph の対象外である。値のトレースと中間活性の差し替えでは、GPU が両平面を計算して各中間値を実体化する。
+AVX2 スレッドプールと Doorbell 領域は executor ごとに保持する。CPU 併用・非併用を問わず PLE 付き executor でも Decode（`1 <= R == N <= 8`）と Verify の HIP Graph キャプチャが有効であり、外部入力ポインタやバッファ切り替え時は `GraphCacheSlot` 無効化と `DispatchStagingPool` の外部ポインタ再同期を行う。PLE 行の gather はホスト処理なので、キャプチャ外で毎ステップ pinned staging へ書き、H2D コピーだけを Graph に入れる。値のトレースと中間活性の差し替えでは、GPU が両平面を計算して各中間値を実体化する。
 
 ## 3. TP の contract
 

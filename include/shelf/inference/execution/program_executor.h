@@ -256,6 +256,11 @@ Status prepare_program_run(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Status refresh_staging_pool_bucket(
+    const ::shelf::runtime::Program& program,
+    const HostExecutionContext& ctx,
+    hipStream_t stream);
+
 // Launches dispatches [begin, end) and the rank segments of a TP schedule. Neither prepares the
 // run: the caller that starts the program does.
 Status execute_program_range(

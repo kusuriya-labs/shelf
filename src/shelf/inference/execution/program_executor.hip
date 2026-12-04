@@ -223,6 +223,66 @@ static int bucket_to_index(::shelf::runtime::RowBucket bucket) {
     return -1;
 }
 
+static Status upload_staging_pool_slot(
+    const ::shelf::runtime::Program& program,
+    const ::shelf::runtime::DispatchBinding& binding,
+    const HostExecutionContext& ctx,
+    uint64_t slot,
+    uint8_t* dev_base,
+    hipStream_t stream) {
+    if (ctx.host_staging == nullptr || ctx.staging_bytes < ctx.staging_pool->bytes[slot])
+        return Status::invalid_state(
+            "dispatch staging not bound for pool upload", __FILE__, __LINE__);
+    const uint64_t nval = static_cast<uint64_t>(binding.input_count + binding.output_count);
+    const auto seco = staging_section_offsets(nval);
+    auto* host_base = static_cast<uint8_t*>(ctx.host_staging);
+    auto* binding_host = reinterpret_cast<::shelf::runtime::DispatchBinding*>(host_base);
+    auto* values_host = reinterpret_cast<::shelf::runtime::DeviceValueBinding*>(host_base + seco.values);
+    auto* refs_host = reinterpret_cast<StagingProgramRefs*>(host_base + seco.refs);
+    ::shelf::runtime::DeviceProgramView prog_host{};
+    Status fst = fill_staging_image(
+        program, binding, ctx, &prog_host, binding_host, values_host,
+        refs_host);
+    if (!fst.ok()) return fst;
+    hipError_t uherr = hipMemcpyAsync(dev_base, ctx.host_staging,
+                                      ctx.staging_pool->bytes[slot],
+                                      hipMemcpyHostToDevice, stream);
+    if (uherr != hipSuccess)
+        return Status::hip_error("hipMemcpyAsync staging pool",
+                                 hipGetErrorString(uherr), __FILE__, __LINE__);
+    uherr = hipStreamSynchronize(stream);
+    if (uherr != hipSuccess)
+        return Status::hip_error("staging pool upload sync",
+                                 hipGetErrorString(uherr), __FILE__, __LINE__);
+    ctx.staging_pool->uploaded[slot] = 1;
+    return Status::make_ok();
+}
+
+Status refresh_staging_pool_bucket(
+    const ::shelf::runtime::Program& program,
+    const HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (ctx.staging_pool == nullptr || ctx.staging_pool->device == nullptr)
+        return Status::make_ok();
+    const int bidx = bucket_to_index(program.row_bucket);
+    if (bidx < 0) return Status::make_ok();
+    for (uint32_t bindx = 0u; bindx < static_cast<uint32_t>(program.dispatches.size()); ++bindx) {
+        const uint64_t slot = ctx.staging_pool->slot(static_cast<uint32_t>(bidx), bindx);
+        if (slot >= ctx.staging_pool->bytes.size() || ctx.staging_pool->bytes[slot] == 0u)
+            continue;
+        if (slot >= ctx.staging_pool->run_seen.size() || ctx.staging_pool->run_seen[slot] == 0u)
+            continue;
+        if (ctx.staging_pool->uploaded[slot] != 0u)
+            continue;
+        uint8_t* dev_base =
+            static_cast<uint8_t*>(ctx.staging_pool->device) + ctx.staging_pool->offsets[slot];
+        Status st = upload_staging_pool_slot(
+            program, program.dispatches[bindx], ctx, slot, dev_base, stream);
+        if (!st.ok()) return st;
+    }
+    return Status::make_ok();
+}
+
 Status launch_host_binding(
     const ::shelf::runtime::DispatchBinding& binding,
     const ::shelf::runtime::Program& program,
@@ -265,29 +325,9 @@ Status launch_host_binding(
                         return Status::invalid_state(
                             "staging pool upload during capture", __FILE__, __LINE__);
 #endif
-                    if (ctx.host_staging == nullptr || ctx.staging_bytes < ctx.staging_pool->bytes[slot])
-                        return Status::invalid_state(
-                            "dispatch staging not bound for pool upload", __FILE__, __LINE__);
-                    auto* host_base = static_cast<uint8_t*>(ctx.host_staging);
-                    auto* binding_host = reinterpret_cast<::shelf::runtime::DispatchBinding*>(host_base);
-                    auto* values_host = reinterpret_cast<::shelf::runtime::DeviceValueBinding*>(host_base + seco.values);
-                    auto* refs_host = reinterpret_cast<StagingProgramRefs*>(host_base + seco.refs);
-                    ::shelf::runtime::DeviceProgramView prog_host{};
-                    Status fst = fill_staging_image(
-                        program, binding, ctx, &prog_host, binding_host, values_host,
-                        refs_host);
-                    if (!fst.ok()) return fst;
-                    hipError_t uherr = hipMemcpyAsync(dev_base, ctx.host_staging,
-                                                      ctx.staging_pool->bytes[slot],
-                                                      hipMemcpyHostToDevice, stream);
-                    if (uherr != hipSuccess)
-                        return Status::hip_error("hipMemcpyAsync staging pool",
-                                                 hipGetErrorString(uherr), __FILE__, __LINE__);
-                    uherr = hipStreamSynchronize(stream);
-                    if (uherr != hipSuccess)
-                        return Status::hip_error("staging pool upload sync",
-                                                 hipGetErrorString(uherr), __FILE__, __LINE__);
-                    ctx.staging_pool->uploaded[slot] = 1;
+                    Status ust = upload_staging_pool_slot(
+                        program, binding, ctx, slot, dev_base, stream);
+                    if (!ust.ok()) return ust;
                 }
             }
         }

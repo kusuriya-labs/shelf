@@ -450,7 +450,7 @@ hipError_t launch_exl3_mul24_fused_linear(
     const uint16_t* trellis, void* out, uint32_t out_row_stride,
     uint32_t rows, uint32_t n, uint32_t k, uint32_t bits, hipStream_t stream) {
     if (rows == 0u) return hipSuccess;
-    if (!input || !suh || !svh || !trellis || !out || rows > 16u || n == 0u ||
+    if (!input || !suh || !svh || !trellis || !out || rows > 32u || n == 0u ||
         (n % 128u) != 0u || k == 0u || (k % kBlock) != 0u ||
         out_row_stride < n || (reinterpret_cast<uintptr_t>(input) & 7u) != 0u ||
         (reinterpret_cast<uintptr_t>(suh) & 7u) != 0u || (reinterpret_cast<uintptr_t>(svh) & 7u) != 0u ||

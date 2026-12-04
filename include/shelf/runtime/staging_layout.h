@@ -1,6 +1,7 @@
 #pragma once
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/program/device_program.h>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -43,6 +44,9 @@ struct DispatchStagingPool {
     std::vector<uint8_t> uploaded;
     std::vector<uint8_t> run_seen;
     std::vector<uint8_t> bucket_ran;
+    std::vector<uint8_t> bucket_ext_initialized;
+    std::vector<std::array<const void*, 16>> bucket_ext_in_ptrs;
+    std::vector<std::array<const void*, 16>> bucket_ext_out_ptrs;
     uint64_t slot(uint32_t bucket_index, uint32_t binding_index) const {
         return static_cast<uint64_t>(bucket_index) * max_bindings + binding_index;
     }

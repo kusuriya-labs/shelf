@@ -272,10 +272,9 @@ HIP graph 対応:
   （`words * max_scheduled_output_rows` word）を遅延確保し、graph 実行前に
   `hipMemcpy2DAsync`（device-to-device）で各 request の bitmask を固定アドレスへ
   転送したうえで、graph 内の sampling へその固定アドレスと `words` ストライドを渡す。
-- `GraphCacheSlot::has_token_bitmask` で bitmask 有無をキャッシュキーとして分離する。
+- `GraphCacheSlot::has_token_bitmask` および `request_shape_sig` で bitmask 有無・形状をキャッシュキーとして分離する。
   非制約 batch は従来のマスクなし graph をそのまま再利用する。
-- これにより、単一行 Decode（`R == 1, N == 1`）および DFlash2 Verify（8 / 10 / 16 行）
-  の bitmask 付き batch で HIP graph capture / replay が有効になる。
+- これにより、`batch_graph_cache`（Decode `R == N <= 8`、非 DFlash Verify `R <= 8, N <= 64`）および単一行 Decode（`R == 1, N == 1`）・DFlash2 Verify（8 / 10 / 16 行）の bitmask 付き batch で HIP graph capture / replay が有効になる。
 
 ## 構造化出力の mask 待ち
 

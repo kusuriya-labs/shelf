@@ -55,7 +55,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
 | `SHELF_EXL3_PREFILL_MODE` | `rb32`（未設定時） | runtime | EXL3-INT8（mul24）4 bit prefill の GEMM 経路を選ぶ。既定はオンデマンド展開・出力回転融合の `8a8_rb32_gemmd`（A3 プロデューサ融合併用）。`super64_gemmd` は旧 `super64` GEMM、`legacy` は旧 `rowprepare` + `recon` + `super64` + `flagged` 経路へ切り替える |
-| `SHELF_EXL3_MUL24_FUSED_SMALL_BATCH` | `0` | runtime | `1` で16行以下の対応形状を単一カーネルで処理する。split-K と加算順が異なるため、形状別の比較計測に使う |
+| `SHELF_EXL3_MUL24_FUSED_SMALL_BATCH` | `0` | runtime | `1` で32行以下（`rows <= 32`）の対応形状を単一カーネルで処理する。split-K と加算順が異なるため、形状別の比較計測に使う |
 | `SHELF_EXL3_INT8_DENSE` | `256` | runtime | EXL3-INT8（mul24）で dense prefill 経路を使う最小行数。`0` で無効化し全行を融合 decode 経路で実行する |
 | `SHELF_EXL3_INT8_FLAG` | `0.5` | runtime | `legacy` dense prefill 経路で行再量子化を避けて group scale 融合経路へ退避する massive activation 行のエネルギー比しきい値 |
 | `SHELF_EXL3_ROW_FUSE` | `1` | runtime | `legacy` dense prefill 経路で `rotate_quantize` と `rowprepare` を融合する（`0` または `SHELF_DISABLE_EXL3_ROW_FUSE` で分離） |

@@ -428,6 +428,20 @@ void test_qwen4exp_tp2_shapes() {
           "qwen4exp bf16 3073x2560 stays unmeasured");
 }
 
+void test_qwen4_35b_hyper_shapes() {
+    using shelf::execution::linear_shape_supported;
+    using shelf::execution::LinearComputeFamily;
+    struct Shape { uint32_t out_f; uint32_t k; };
+    for (const auto [out_f, k] : {Shape{256u, 8192u}, Shape{8192u, 256u}, Shape{4u, 8192u}}) {
+        check(linear_shape_supported(LinearComputeFamily::Bf16, out_f, k),
+              "qwen4-35b hyper bf16 shape supported");
+        for (uint32_t rows : {1u, 4u, 8u, 32u, 512u, 2048u, 4096u}) {
+            check(sel_bf16(rows, out_f, k, k, true, true, true).has_value(),
+                  "qwen4-35b hyper bf16 config selected");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -439,6 +453,7 @@ int main() {
     test_qsa_indexer_shapes();
     test_moe_tp2_shapes();
     test_qwen4exp_tp2_shapes();
+    test_qwen4_35b_hyper_shapes();
 
     std::printf("\nResults: %d passed, %d failed\n", passed, failed);
     return failed > 0 ? 1 : 0;

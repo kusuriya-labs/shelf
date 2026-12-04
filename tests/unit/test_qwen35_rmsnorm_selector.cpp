@@ -146,6 +146,15 @@ int main() {
               0, 128, 128, 8193) == RmsNormImplementation::Correctness,
           "qsa indexer k_norm rows=8193 above measured -> Correctness");
     check(sel(DT::BF16, DT::BF16, DT::BF16, RmsNormSelectorWeightLayout::PerFeature,
+              0, 8192, 2048, 1) == RmsNormImplementation::Optimized,
+          "qwen4-35b hyper norm F=8192 G=2048 rows=1 -> Optimized");
+    check(sel(DT::BF16, DT::BF16, DT::BF16, RmsNormSelectorWeightLayout::PerFeature,
+              0, 8192, 2048, 4) == RmsNormImplementation::Optimized,
+          "qwen4-35b hyper norm F=8192 G=2048 rows=4 -> Optimized");
+    check(sel(DT::BF16, DT::BF16, DT::BF16, RmsNormSelectorWeightLayout::PerFeature,
+              0, 8192, 2048, 2048) == RmsNormImplementation::Optimized,
+          "qwen4-35b hyper norm F=8192 G=2048 rows=2048 -> Optimized");
+    check(sel(DT::BF16, DT::BF16, DT::BF16, RmsNormSelectorWeightLayout::PerFeature,
               0, 1536, 1536, 1) == RmsNormImplementation::Correctness,
           "unmeasured F=1536 -> Correctness");
 
