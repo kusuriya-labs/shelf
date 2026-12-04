@@ -254,6 +254,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/executor.hip
     src/shelf/runtime/executor_footprint.cpp
     src/shelf/runtime/memory_plan.cpp
+    src/shelf/runtime/local_runtime.cpp
     src/shelf/runtime/gdn_spec_history.hip
     src/shelf/runtime/spec_decode.cpp
     src/shelf/runtime/runtime_request.cpp

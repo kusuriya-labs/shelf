@@ -8,6 +8,7 @@
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/parallel/tensor_parallel_context.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/local_runtime.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
@@ -135,11 +136,11 @@ public:
     TpRankRuntime(const TpRankRuntime&) = delete;
     TpRankRuntime& operator=(const TpRankRuntime&) = delete;
 
-    int device_id() const noexcept { return device_id_; }
-    hipStream_t stream() const noexcept { return stream_; }
-    gpu::GpuArena& arena() { return *arena_; }
+    int device_id() const noexcept { return local_.device_id(); }
+    hipStream_t stream() const noexcept { return local_.stream(); }
+    gpu::GpuArena& arena() { return local_.arena(); }
     // The rank's model, which owns the weights and states the rank's local geometry.
-    const TpRankModel* rank_model() const;
+    const TpRankModel* rank_model() const { return local_.model(); }
     // The geometry the backbone, the state pools and the footprint are sized by. It is the
     // same whatever the FFN of a layer is.
     const ModelGeometry& geometry() const;
@@ -147,10 +148,13 @@ public:
     const state::GdnStatePoolLayout& gdn_layout() const;
     const scheduling::StopTokens& stop_tokens() const;
     const TensorParallelContext& context() const;
-    SequenceSlotPool& sequence_pool() { return seq_pool_.value(); }
-    GdnStatePool& gdn_pool() { return gdn_pool_.value(); }
-    PagedKVPool& kv_pool() { return kv_pool_.value(); }
-    Executor& executor() { return executor_; }
+    SequenceSlotPool& sequence_pool() { return local_.sequence_pool(); }
+    GdnStatePool& gdn_pool() { return local_.gdn_pool(); }
+    PagedKVPool& kv_pool() { return local_.kv_pool(); }
+    Executor& executor() { return local_.executor(); }
+    // The one local execution unit this rank owns.
+    LocalRuntime& local() noexcept { return local_; }
+    const LocalRuntime& local() const noexcept { return local_; }
 
     weights::MatrixWeight& private_lm_head() { return private_lm_head_; }
     weights::MatrixWeight& private_embed_tokens() { return private_embed_tokens_; }
@@ -158,23 +162,16 @@ public:
     std::uint64_t weight_bytes() const;
     std::uint64_t kv_bytes() const;
     std::uint64_t gdn_state_bytes() const;
-    const TpRankMemoryPlan& memory_plan() const noexcept { return plan_; }
+    const TpRankMemoryPlan& memory_plan() const noexcept { return local_.memory_plan(); }
     // Usable KV tokens this rank can address, excluding the sink page.
-    std::uint32_t kv_usable_tokens() const noexcept { return plan_.kv_tokens; }
+    std::uint32_t kv_usable_tokens() const noexcept {
+        return local_.memory_plan().kv_tokens;
+    }
 
 private:
     TpRankRuntime() = default;
 
-    int device_id_ = -1;
-    hipStream_t stream_ = nullptr;
-    gpu::GpuArena* arena_ = nullptr;
-    std::unique_ptr<TpRankModel> model_;
-    std::optional<SequenceSlotPool> seq_pool_;
-    std::optional<GdnStatePool> gdn_pool_;
-    std::optional<PagedKVPool> kv_pool_;
-    Executor executor_;
-    TpRankMemoryPlan plan_;
-    bool executor_ready_ = false;
+    LocalRuntime local_;
     weights::MatrixWeight private_lm_head_;
     weights::MatrixWeight private_embed_tokens_;
 };
