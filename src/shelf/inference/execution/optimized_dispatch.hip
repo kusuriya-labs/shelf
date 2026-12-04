@@ -175,7 +175,10 @@ Result<OptimizedLaunchResult> try_launch_activation_quantize(
                   reinterpret_cast<uint8_t*>(launch.codes),
                   reinterpret_cast<float*>(launch.scales), launch.rows, launch.k,
                   launch.k_padded, launch.input_row_stride, launch.code_row_stride,
-                  launch.scale_row_stride, stream, &specialized);
+                  launch.scale_row_stride, stream, &specialized,
+                  launch.row_index != 0u
+                      ? reinterpret_cast<const int32_t*>(launch.row_index)
+                      : nullptr);
     if (herr != hipSuccess)
         return Status::hip_error("act-quant optimized launch", hipGetErrorString(herr),
                                    __FILE__, __LINE__);
@@ -2645,6 +2648,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_activation_quantize_fp8_pertoken(program, b, ctx, stream);
         case KernelId::LINEAR_FP8_FINEGRAINED:
             return try_launch_linear_fp8(program, b, ctx, stream);
+        case KernelId::LINEAR_FP8_FINEGRAINED_GROUPED:
+            return try_launch_moe_grouped_fp8(program, b, ctx, stream);
         case KernelId::LINEAR_FP8_PTPC:
             return try_launch_linear_fp8_ptpc(program, b, ctx, stream);
         case KernelId::LINEAR_MXFP4_W4A8:

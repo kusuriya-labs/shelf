@@ -5,6 +5,7 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/physical_launch.h>
+#include <shelf/kernels/optimized/linear/fp8.h>
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/elementwise.h>
@@ -837,6 +838,116 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_linear(const Program& progr
         if (herr == hipErrorNotSupported) return kNone;
         if (herr != hipSuccess)
             return Status::hip_error("moe grouped host gemm launch",
+                                     hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1u);
+    record_optimized_op();
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+}
+
+Result<OptimizedLaunchResult> try_launch_moe_grouped_fp8(const Program& program,
+                                                         const DispatchBinding& b,
+                                                         HostExecutionContext& ctx,
+                                                         hipStream_t stream) {
+    const Result<MoePlanView> plan = resolve_moe_plan(program, b, ctx);
+    if (!plan.ok()) return plan.status();
+    if (b.output_count != 1u || b.input_count != 0u)
+        return bad("fp8 grouped linear: bad io count");
+    if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
+        return bad("fp8 grouped linear: weight_index invalid");
+    if (b.workspace_slot == ::shelf::runtime::kNoWorkspace)
+        return bad("fp8 grouped linear: no activation plane");
+    if (b.workspace_slot >= program.workspace.ranges.size())
+        return bad("fp8 grouped linear: workspace_slot invalid");
+
+    const WeightSlot e = ctx.weights[b.weight_index];
+    if (e.encoding != 1u) return bad("fp8 grouped linear: encoding != Fp8Finegrained");
+    if (e.codes == nullptr || e.scales == nullptr)
+        return bad("fp8 grouped linear: weight planes missing");
+    if (e.experts < 2u) return bad("fp8 grouped linear: weight is not a rank-3 expert plane");
+    if (!e.preshuffled) return bad("fp8 grouped linear: weight not preshuffled");
+    if (e.weight_scale_group != 128u)
+        return bad("fp8 grouped linear: weight_scale_group must be 128");
+    const uint32_t wkp = e.k_padded;
+    if (wkp == 0u || (wkp & 127u) != 0u) return bad("fp8 grouped linear: k_padded invalid");
+    if (e.rows == 0u || (e.rows & 127u) != 0u)
+        return bad("fp8 grouped linear: expert rows are not 128 aligned");
+    if (e.codes_row_stride_bytes != wkp * 16u ||
+        e.scale_row_stride_bytes != (wkp >> 7) * sizeof(float))
+        return bad("fp8 grouped linear: expert tile strides are not the native layout");
+    if (e.codes_batch_stride_bytes !=
+            static_cast<uint64_t>(e.rows) * wkp ||
+        e.scales_batch_stride_bytes !=
+            static_cast<uint64_t>(e.rows >> 7) * e.scale_row_stride_bytes)
+        return bad("fp8 grouped linear: expert batch strides are not the native layout");
+
+    const uint32_t akp = b.activation_kp;
+    if (akp != wkp) return bad("fp8 grouped linear: activation_kp != weight k_padded");
+    if (b.activation_max_rows == 0u) return bad("fp8 grouped linear: activation_max_rows == 0");
+    const Int8ActivationWorkspaceLayout layout =
+        Int8ActivationWorkspaceLayout::make(akp, b.activation_max_rows);
+    if (layout.k_padded != akp || layout.code_row_stride_bytes != b.activation_code_stride ||
+        layout.scale_row_stride_bytes != b.activation_scale_stride)
+        return bad("fp8 grouped linear: activation plane layout mismatch");
+    if (b.activation_max_rows < plan.value().row_capacity)
+        return bad("fp8 grouped linear: activation plane smaller than the group rows");
+
+    const Result<HostResolvedValue> out_res =
+        resolve_host_value(program, ValueId{b.output_slots[0]}, ctx);
+    if (!out_res.ok()) return out_res.status();
+    const HostResolvedValue out = out_res.value();
+    if (out.row_domain != ValueRowDomain::GROUPED_ROWS)
+        return bad("fp8 grouped linear: output is not in group rows");
+    if (out.feature_count != e.rows)
+        return bad("fp8 grouped linear: output features != expert rows");
+    if (out.row_stride < e.rows) return bad("fp8 grouped linear: output row stride too small");
+    if (out.dtype != ValueDType::BF16 && out.dtype != ValueDType::F32)
+        return bad("fp8 grouped linear: output dtype not BF16/F32");
+
+    uint8_t* range_base = ctx.workspace + program.workspace.ranges[b.workspace_slot].offset;
+    const uint8_t* acodes = reinterpret_cast<const uint8_t*>(range_base + layout.codes_offset);
+    const float* ascales = reinterpret_cast<const float*>(range_base + layout.scales_offset);
+
+    auto launch_plane = [&](const WeightSlot& plane, const uint32_t* slot,
+                            const uint32_t* rows, const uint32_t* base,
+                            const uint32_t* count) -> hipError_t {
+        return ::shelf::kernel::launch_gemm_fp8_finegrained_w8a8_grouped(
+            static_cast<const uint8_t*>(plane.codes),
+            static_cast<const float*>(plane.scales), acodes, ascales, out.ptr,
+            out.dtype == ValueDType::BF16
+                ? ::shelf::kernel::Fp8FinegrainedGemmOutputDType::BF16
+                : ::shelf::kernel::Fp8FinegrainedGemmOutputDType::F32,
+            plane.rows, wkp, plane.codes_batch_stride_bytes,
+            plane.scales_batch_stride_bytes, plane.scale_row_stride_bytes,
+            b.activation_code_stride, b.activation_scale_stride, out.row_stride, slot, rows,
+            base, count, plan.value().group_capacity, stream);
+    };
+
+    hipError_t herr = launch_plane(e, plan.value().arrays.hit_slot, plan.value().arrays.hit_rows,
+                                   plan.value().arrays.hit_base,
+                                   plan.value().arrays.hit_count);
+    if (herr == hipErrorNotSupported) return kNone;
+    if (herr != hipSuccess)
+        return Status::hip_error("fp8 grouped gemm launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+
+    if (b.host_weight_index != ::shelf::runtime::kNoWeight) {
+        if (b.host_weight_index >= ctx.weight_count)
+            return bad("fp8 grouped linear: host weight_index invalid");
+        const WeightSlot host = ctx.weights[b.host_weight_index];
+        if (host.encoding != 1u || host.codes == nullptr || host.scales == nullptr ||
+            host.experts < 2u || !host.preshuffled || host.weight_scale_group != 128u ||
+            host.rows != e.rows || host.k_padded != wkp ||
+            host.codes_batch_stride_bytes != e.codes_batch_stride_bytes ||
+            host.scales_batch_stride_bytes != e.scales_batch_stride_bytes ||
+            host.scale_row_stride_bytes != e.scale_row_stride_bytes)
+            return bad("fp8 grouped linear: host expert plane mismatch");
+        herr = launch_plane(host, plan.value().arrays.miss_slot,
+                            plan.value().arrays.miss_rows, plan.value().arrays.miss_base,
+                            plan.value().arrays.miss_count);
+        if (herr == hipErrorNotSupported) return kNone;
+        if (herr != hipSuccess)
+            return Status::hip_error("fp8 grouped host gemm launch",
                                      hipGetErrorString(herr), __FILE__, __LINE__);
     }
     record_physical_launch(1u);

@@ -7,6 +7,7 @@
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_config.h>
 #include <shelf/models/qwen35qsa/model/qwen35qsa_config.h>
+#include <shelf/models/common/qwen4_hybrid/config.h>
 
 namespace shelf::models {
 
@@ -47,7 +48,13 @@ Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
     if (!ple.ok()) return ple.status();
     auto hc = shelf::qwen_hybrid::has_text_config_key(model_dir, "hc_count");
     if (!hc.ok()) return hc.status();
-    if (ple.value() && hc.value()) return ModelFamily::Qwen4Exp;
+    if (ple.value() && hc.value()) {
+        auto qwen4 = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
+        if (!qwen4.ok()) return qwen4.status();
+        return qwen4.value().declared_model_type == "qwen4_moe"
+                   ? ModelFamily::Qwen4Moe
+                   : ModelFamily::Qwen4Exp;
+    }
     if (experts.value() > 0u) return ModelFamily::Moe;
     auto qsa = shelf::qwen_hybrid::has_config_key(model_dir, "qsa");
     if (!qsa.ok()) return qsa.status();
@@ -63,6 +70,10 @@ Result<LoadedModelWeights> load_model_weights(
     if (!family.ok()) return family.status();
 
     switch (family.value()) {
+        case ModelFamily::Qwen4Moe:
+            return Status::unsupported(
+                "qwen4_moe uses its own rank loader; load_model_weights is not its entry",
+                __FILE__, __LINE__);
         case ModelFamily::Inkling2: {
             if (options.stage.enabled || options.load_mtp_layers || options.weights.partition_plan ||
                 !options.load_embedding || !options.load_lm_head || !options.load_final_norm ||

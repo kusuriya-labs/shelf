@@ -11,7 +11,7 @@
 #include <shelf/models/qwen35moe/model/qwen35moe_model.h>
 #include <shelf/models/qwen35qsa/model/qwen35qsa_model.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_model.h>
-#include <shelf/models/qwen4exp/weights/ple_table.h>
+#include <shelf/models/qwen4moe/model/qwen4moe_model.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <hip/hip_runtime.h>
@@ -127,6 +127,8 @@ public:
     virtual const shelf::qwen35moe::Qwen35MoeModel* grouped_model() const { return nullptr; }
     // The Qwen4Exp model behind this rank. Null for the other families.
     virtual const shelf::qwen4exp::Qwen4ExpModel* qwen4exp_model() const { return nullptr; }
+    // The Qwen4 MoE model behind this rank. Null for the other families.
+    virtual const shelf::qwen4moe::Qwen4MoeModel* qwen4moe_model() const { return nullptr; }
     // The dense QSA model behind this rank. Null for the other families.
     virtual const shelf::qwen35qsa::Qwen35QsaModel* qsa_model() const { return nullptr; }
 
@@ -140,6 +142,10 @@ using TpRankModelBuilder = shelf::runtime::TpRankModelBuilder;
 
 // The grouped-expert family's builder. The dense family's is
 // shelf::qwen35::runtime::build_dense_tp_rank_model.
+shelf::Result<std::unique_ptr<TpRankModel>> build_qwen4moe_tp_rank_model(
+    const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
+    hipStream_t stream);
+
 shelf::Result<std::unique_ptr<TpRankModel>> build_qwen4exp_tp_rank_model(
     const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
     hipStream_t stream);

@@ -23,9 +23,9 @@ Status validate_host_weight_slot(const ::shelf::runtime::WeightSlot& s, size_t i
             ("weight table slot has zero experts: index " + std::to_string(index)).c_str(),
             __FILE__, __LINE__);
     }
-    if (s.experts > 1u && enc != 0u && enc != 3u && enc != 4u) {
+    if (s.experts > 1u && enc != 0u && enc != 1u && enc != 3u && enc != 4u) {
         return Status::invalid_argument(
-            ("rank-3 weight table slot needs bf16, mxfp4 or exl3 encoding: index " +
+            ("rank-3 weight table slot needs bf16, fp8, mxfp4 or exl3 encoding: index " +
              std::to_string(index))
                 .c_str(),
             __FILE__, __LINE__);

@@ -207,6 +207,12 @@ shelf_add_test(NAME test_qwen35_tp_e2e SOURCE unit/test_qwen35_tp_e2e.cpp LABELS
 # Qwen3.8-Flash-Next (qwen4_exp) EXL3 load: TP=2 expert-axis split, body + PLE table.
 shelf_add_test(NAME test_qwen4exp_load SOURCE unit/test_qwen4exp_load.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4exp shelf_qwen_hybrid shelf_inference_execution shelf_gpu shelf_io shelf_quant_bundle)
 target_include_directories(test_qwen4exp_load SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+
+shelf_add_test(NAME test_qwen4moe_load SOURCE unit/test_qwen4moe_load.cpp LABELS "gpu1;optional;external_files" TIMEOUT 7200 GPU_COUNT 1 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4moe shelf_qwen4_hybrid shelf_qwen4exp shelf_qwen_hybrid shelf_weights shelf_gpu shelf_io shelf_quant_bundle)
+target_include_directories(test_qwen4moe_load SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+
+shelf_add_test(NAME test_qwen4moe_fp8_grouped SOURCE unit/test_qwen4moe_fp8_grouped.cpp LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_runtime shelf_quant_format shelf_quant_reference shelf_gpu)
+target_include_directories(test_qwen4moe_fp8_grouped SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_qwen35_tp_weight_load SOURCE unit/test_qwen35_tp_weight_load.cpp LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35)
 target_include_directories(test_qwen35_tp_e2e PRIVATE "${CMAKE_SOURCE_DIR}/src")
 
@@ -1022,3 +1028,5 @@ add_executable(test_hy4_prefix_cache EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/
 target_link_libraries(test_hy4_prefix_cache PRIVATE shelf_hy4_model)
 shelf_set_rocm_rpath(test_hy4_prefix_cache)
 set_property(TARGET test_hy4_prefix_cache APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
+
+shelf_add_test(NAME test_qwen4moe_embedding SOURCE unit/test_qwen4moe_embedding.cpp LABELS "gpu1;optional;external_files" TIMEOUT 1200 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_qwen4moe shelf_qwen4_hybrid shelf_qwen35moe shelf_kernels_optimized shelf_quant_bundle shelf_gpu)
