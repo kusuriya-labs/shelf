@@ -797,7 +797,9 @@ void check_no_duplicate_sources(const fs::path& root) {
                 if (token.rfind("src/shelf/models/", 0) == 0) ++registrations[token];
             }
         };
-    for (const std::string marker : {std::string("add_library("), std::string("set(")}) {
+    // Only source lists count: `set_source_files_properties` names a file to add a
+    // compile definition, it does not register a second compilation unit.
+    for (const std::string marker : {std::string("add_library("), std::string("\nset(")}) {
         std::size_t pos = 0;
         while ((pos = text.find(marker, pos)) != std::string::npos) {
             const std::size_t end = text.find(')', pos);
