@@ -480,30 +480,6 @@ Result<q35::ModelDefinition> build_qwen4exp_model_definition(
     return definition;
 }
 
-Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
-    const Qwen4ExpModel& model,
-    std::uint32_t max_sequences,
-    const q35::ExecutorConfig& config) {
-    auto definition = build_qwen4exp_model_definition(model, config);
-    if (!definition.ok()) return definition.status();
-    return q35::plan_executor(std::move(definition.release()), max_sequences);
-}
-
-Result<q35::Executor> create_qwen4exp_model_executor(
-    const Qwen4ExpModel& model,
-    q35::SequenceSlotPool& sequence_pool,
-    q35::GdnStatePool& gdn_state_pool,
-    q35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
-    const q35::ExecutorConfig& config) {
-    auto plan_res = plan_qwen4exp_model_executor(
-        model, sequence_pool.max_sequences(), config);
-    if (!plan_res.ok()) return plan_res.status();
-    return q35::create_executor_from_plan(
-        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
-}
-
-
 Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_model(
     const q35r::TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream) {
     auto text_config = read_qwen4exp_text_config(config.model_dir);

@@ -1,3 +1,4 @@
+#include "executor_build.h"
 #include "bench_rope.h"
 #include "inkling2.h"
 #include "quality_core.h"
@@ -539,7 +540,7 @@ int run_quality(int argc, char** argv) {
         tp1_kv_pool = std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
         kv_pool = tp1_kv_pool.get();
 
-        auto exec_result = tp1_loaded->create_executor(
+        auto exec_result = shelf_bench::build_executor(*tp1_loaded, 
             *seq_pool, *gdn_pool, *kv_pool, *tp1_arena, exec_config);
         if (!exec_result.ok()) {
             fprintf(stderr, "create_model_executor failed: %s\n",

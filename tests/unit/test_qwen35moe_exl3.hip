@@ -1,3 +1,4 @@
+#include "support/model_executor.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
@@ -260,7 +261,7 @@ int main() {
     exec_config.max_batch_rows = 16u;
     exec_config.max_scheduled_requests = 1u;
     exec_config.max_scheduled_output_rows = 1u;
-    auto executor_result = model.create_executor(seqs, gdns, kvs, arena, exec_config);
+    auto executor_result = shelf_test::create_model_executor(model, seqs, gdns, kvs, arena, exec_config);
     if (!executor_result.ok()) {
         std::printf("FAIL: create_executor: %s\n", executor_result.status().message().c_str());
         return 1;

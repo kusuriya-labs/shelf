@@ -169,28 +169,6 @@ Result<ModelDefinition> build_model_definition(
     return ModelDefinition{std::move(input), std::move(exec_config)};
 }
 
-Result<ExecutorPlan> plan_model_executor(
-    const Qwen35Model& model,
-    uint32_t max_sequences,
-    const ExecutorConfig& config) {
-    auto definition = build_model_definition(model, config);
-    if (!definition.ok()) return definition.status();
-    return plan_executor(std::move(definition.release()), max_sequences);
-}
-
-Result<Executor> create_model_executor(
-    const Qwen35Model& model,
-    SequenceSlotPool& sequence_pool,
-    GdnStatePool& gdn_state_pool,
-    PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
-    const ExecutorConfig& config) {
-    auto plan_res = plan_model_executor(model, sequence_pool.max_sequences(), config);
-    if (!plan_res.ok()) return plan_res.status();
-    return create_executor_from_plan(
-        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
-}
-
 }  // namespace runtime
 }  // namespace qwen35
 }  // namespace shelf

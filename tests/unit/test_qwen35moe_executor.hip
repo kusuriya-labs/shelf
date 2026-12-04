@@ -1,3 +1,4 @@
+#include "support/model_executor.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -384,7 +385,7 @@ int main() {
                 }
                 auto graph_gdn = graph_gdn_result.release();
                 auto graph_kv = graph_kv_result.release();
-                auto graph_executor = graph_model.create_executor(seq_pool, graph_gdn, graph_kv, gpu_arena, config);
+                auto graph_executor = shelf_test::create_model_executor(graph_model, seq_pool, graph_gdn, graph_kv, gpu_arena, config);
                 if (!graph_executor.ok()) {
                     check(false, "graph executor create: " + graph_executor.status().message());
                 } else {
@@ -417,8 +418,12 @@ int main() {
             check(false, tag + ": loaded model exposes the grouped-expert model");
             continue;
         }
-        auto legacy_plan =
-            moe::plan_moe_model_executor(*moe_model, seq_pool.max_sequences(), parity_config);
+        auto legacy_definition =
+            moe::build_moe_model_definition(*moe_model, parity_config);
+        check(legacy_definition.ok(), tag + ": legacy producer definition");
+        if (!legacy_definition.ok()) continue;
+        auto legacy_plan = rt::plan_executor(std::move(legacy_definition.value()),
+                                             seq_pool.max_sequences());
         check(legacy_plan.ok(), tag + ": legacy producer plans");
         if (!legacy_plan.ok()) continue;
         auto definition =
@@ -439,7 +444,7 @@ int main() {
         ec2.max_batch_rows = rows;
         ec2.max_scheduled_requests = 1u;
         ec2.max_scheduled_output_rows = 1u;
-        auto plan_result = model.plan_executor(seq_pool.max_sequences(), ec2);
+        auto plan_result = shelf_test::plan_loaded_model(model, seq_pool.max_sequences(), ec2);
         if (!plan_result.ok()) {
             std::printf("FAIL: %s plan_executor: %s\n", tag.c_str(),
                         plan_result.status().message().c_str());
@@ -449,7 +454,7 @@ int main() {
         q35::ExecutorPlan exec_plan = plan_result.release();
         const std::size_t planned_arena_bytes = exec_plan.arena_bytes;
         const std::size_t arena_before = gpu_arena.used();
-        auto exec_result = model.create_executor_from_plan(
+        auto exec_result = shelf::runtime::create_executor_from_plan(
             std::move(exec_plan), seq_pool, gdn_pool, kv_pool, gpu_arena);
         const std::size_t actual_arena_bytes = gpu_arena.used() - arena_before;
         if (!exec_result.ok()) {
@@ -547,7 +552,7 @@ int main() {
                 ec3.max_batch_rows = 16u;
                 ec3.max_scheduled_requests = 1u;
                 ec3.max_scheduled_output_rows = 1u;
-                auto bad_exec = bad_model.create_executor(seq_pool, gdn_pool, kv_pool, gpu_arena, ec3);
+                auto bad_exec = shelf_test::create_model_executor(bad_model, seq_pool, gdn_pool, kv_pool, gpu_arena, ec3);
                 if (!bad_exec.ok()) {
                     std::printf("FAIL: unregistered create_executor: %s\n",
                                 bad_exec.status().message().c_str());
@@ -599,7 +604,7 @@ int main() {
             hc.max_scheduled_requests = 1u;
             hc.max_scheduled_output_rows = 1u;
             auto host_exec =
-                host_model.create_executor(seq_pool, gdn_pool, kv_pool, gpu_arena, hc);
+                shelf_test::create_model_executor(host_model, seq_pool, gdn_pool, kv_pool, gpu_arena, hc);
             if (!host_exec.ok()) {
                 std::printf("FAIL: host-offload executor: %s\n",
                             host_exec.status().message().c_str());

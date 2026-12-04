@@ -1,3 +1,4 @@
+#include "support/model_executor.h"
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
@@ -128,7 +129,7 @@ int main() {
     }
     shelf::models::LoadedModel model = loaded.release();
 
-    auto single_plan = model.plan_executor(1u, exec_config);
+    auto single_plan = shelf_test::plan_loaded_model(model, 1u, exec_config);
     check(single_plan.ok(), "single plan");
     auto single_definition = model.build_model_definition(exec_config);
     check(single_definition.ok(), "single definition");

@@ -1,3 +1,4 @@
+#include "executor_build.h"
 #include "bench_rope.h"
 #include "inkling2.h"
 
@@ -704,7 +705,7 @@ int run_tg(int argc, char** argv) {
             std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
         kv_pool = tp1_kv_pool.get();
 
-        auto exec_result = tp1_model->create_executor(
+        auto exec_result = shelf_bench::build_executor(*tp1_model, 
             *seq_pool, *rec_pool, *kv_pool, *tp1_arena, exec_config);
         if (!exec_result.ok()) {
             fprintf(stderr, "create_model_executor failed: %s\n",

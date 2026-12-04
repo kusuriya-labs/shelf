@@ -1,3 +1,4 @@
+#include "support/model_executor.h"
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/dflash2/context_state.h>
 #include <shelf/runtime/dflash2/executor.h>
@@ -285,7 +286,7 @@ int main() {
     ec.target_hidden_taps = taps;
     ec.target_hidden_tap_count = tap_count;
     auto exec_result =
-        shelf::qwen35::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
+        shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
     check(exec_result.ok(), "target executor create");
     if (!exec_result.ok()) return 1;
     shelf::qwen35::Executor ex = exec_result.release();

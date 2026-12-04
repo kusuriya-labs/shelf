@@ -285,23 +285,5 @@ Result<shelf::runtime::ModelDefinition> build_moe_model_definition(
     return build_definition_impl(model, config);
 }
 
-Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(
-    const Qwen35MoeModel& model, std::uint32_t max_sequences,
-    const shelf::runtime::ExecutorConfig& config) {
-    auto definition = build_definition_impl(model, config);
-    if (!definition.ok()) return definition.status();
-    return shelf::runtime::plan_executor(std::move(definition.release()), max_sequences);
-}
-
-Result<shelf::runtime::Executor> create_moe_model_executor(
-    const Qwen35MoeModel& model, shelf::state::SequenceSlotPool& sequence_pool,
-    shelf::state::GdnStatePool& gdn_state_pool, shelf::state::PagedKVPool& kv_pool, gpu::GpuArena& arena,
-    const shelf::runtime::ExecutorConfig& config) {
-    auto plan_res = plan_moe_model_executor(model, sequence_pool.max_sequences(), config);
-    if (!plan_res.ok()) return plan_res.status();
-    return shelf::runtime::create_executor_from_plan(
-        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
-}
-
 }  // namespace qwen35moe
 }  // namespace shelf

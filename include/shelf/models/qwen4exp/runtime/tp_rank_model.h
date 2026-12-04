@@ -24,18 +24,6 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
     hipStream_t stream);
 
-// Lowers this rank's checkpoint and hands the shared lowered form to the executor. LoadedModel
-// and a tensor parallel rank both reach the executor this way, so the lowering options are
-// stated once.
-Result<qwen35::ExecutorPlan> plan_qwen4exp_model_executor(
-    const Qwen4ExpModel& model, std::uint32_t max_sequences,
-    const qwen35::ExecutorConfig& config);
-
-Result<qwen35::Executor> create_qwen4exp_model_executor(
-    const Qwen4ExpModel& model, qwen35::SequenceSlotPool& sequence_pool,
-    qwen35::GdnStatePool& gdn_state_pool, qwen35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena, const qwen35::ExecutorConfig& config);
-
 // Loads the PLE table into the process-shared cache before the rank models are created.
 void prefetch_ple_table(const std::string& model_dir);
 void release_prefetched_ple_table();

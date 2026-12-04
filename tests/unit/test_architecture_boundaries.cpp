@@ -367,6 +367,34 @@ void check_single_local_construction(const fs::path& root) {
     }
 }
 
+void check_family_definition_only(const fs::path& root) {
+    const std::vector<const char*> forbidden = {
+        "plan_model_executor(", "create_model_executor(",
+        "plan_moe_model_executor(", "create_moe_model_executor(",
+        "plan_qwen4exp_model_executor(", "create_qwen4exp_model_executor(",
+        "create_executor_from_plan(", "SequenceSlotPool::create",
+        "GdnStatePool::create", "PagedKVPool::create",
+    };
+    for (const auto& dir : {root / "include/shelf/models/qwen35",
+                            root / "src/shelf/models/qwen35",
+                            root / "include/shelf/models/qwen35moe",
+                            root / "src/shelf/models/qwen35moe",
+                            root / "include/shelf/models/qwen4exp",
+                            root / "src/shelf/models/qwen4exp",
+                            root / "include/shelf/models/qwen4moe",
+                            root / "src/shelf/models/qwen4moe"}) {
+        for (const auto& file : scan(dir)) {
+            const std::string code = code_only(read_file(file));
+            for (const char* needle : forbidden) {
+                if (contains(code, needle)) {
+                    fail(file.string() + " defines or calls " + needle);
+                }
+            }
+            ++passed;
+        }
+    }
+}
+
 void check_compute_app_boundaries(const fs::path& root) {
     const std::vector<std::string> forbidden_headers = {
         "shelf/models/qwen35", "shelf/models/qwen35moe",
@@ -569,6 +597,7 @@ int main() {
     check_cmake_target_edges(root);
     check_no_orphan_model_sources(root);
     check_single_local_construction(root);
+    check_family_definition_only(root);
     check_compute_app_boundaries(root);
     check_engine_boundaries(root);
 

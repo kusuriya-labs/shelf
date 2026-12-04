@@ -368,7 +368,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     exec_config.loop_cd_alpha = state.model_->resolve_loop_cd_alpha(
         effective_loop_depth, state.config_.loop_gate, state.config_.loop_cd_alpha);
 
-    auto exec_plan_res = state.model_->plan_executor(max_concurrent, exec_config);
+    auto definition_res = state.model_->build_model_definition(exec_config);
+    if (!definition_res.ok()) return definition_res.status();
+    auto exec_plan_res = runtime::compile_local_plan(std::move(definition_res.value()),
+                                                     max_concurrent);
     if (!exec_plan_res.ok()) return exec_plan_res.status();
     runtime::ExecutorPlan exec_plan = exec_plan_res.release();
 

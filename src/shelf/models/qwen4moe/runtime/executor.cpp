@@ -155,24 +155,6 @@ Result<qwen35::ModelDefinition> build_model_definition(
     return definition;
 }
 
-Result<qwen35::ExecutorPlan> plan_model_executor(
-    const Qwen4MoeModel& model, std::uint32_t max_sequences,
-    const qwen35::ExecutorConfig& config) {
-    auto definition = build_model_definition(model, config);
-    if (!definition.ok()) return definition.status();
-    return q35::plan_executor(std::move(definition.release()), max_sequences);
-}
-
-Result<qwen35::Executor> create_model_executor(
-    const Qwen4MoeModel& model, qwen35::SequenceSlotPool& sequence_pool,
-    qwen35::GdnStatePool& gdn_state_pool, qwen35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena, const qwen35::ExecutorConfig& config) {
-    auto plan_res = plan_model_executor(model, sequence_pool.max_sequences(), config);
-    if (!plan_res.ok()) return plan_res.status();
-    return q35::create_executor_from_plan(
-        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
-}
-
 std::size_t mtp_grouped_executor_bytes(const Qwen4MoeModel& model,
                                        std::size_t rows) {
     return qwen4_hybrid::mtp_grouped_executor_bytes(

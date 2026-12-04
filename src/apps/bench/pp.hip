@@ -1,4 +1,5 @@
 
+#include "executor_build.h"
 #include "bench_rope.h"
 #include "inkling2.h"
 
@@ -587,7 +588,7 @@ int run_pp(int argc, char** argv) {
         exec_config.backend = opts.decode_backend;
         if (rope_profile.has_value()) exec_config.rope_profile = *rope_profile;
 
-        auto exec_result = tp1_loaded->create_executor(
+        auto exec_result = shelf_bench::build_executor(*tp1_loaded, 
             *tp1_seq_pool, *tp1_rec_pool, *tp1_kv_pool, *tp1_arena, exec_config);
         if (!exec_result.ok()) {
             fprintf(stderr, "create_executor failed: %s\n", exec_result.status().message().c_str());

@@ -1,3 +1,4 @@
+#include "executor_build.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/models/loaded_model.h>
@@ -313,7 +314,7 @@ int run_batch(int argc, char** argv) {
             std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
         kv_pool = tp1_kv_pool.get();
 
-        auto exec_result = tp1_model->create_executor(
+        auto exec_result = shelf_bench::build_executor(*tp1_model, 
             *seq_pool, *gdn_pool, *kv_pool, *tp1_arena, exec_config);
         if (!exec_result.ok()) {
             std::fprintf(stderr, "create_executor failed: %s\n",

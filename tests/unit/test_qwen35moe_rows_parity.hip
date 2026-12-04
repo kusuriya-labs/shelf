@@ -1,3 +1,4 @@
+#include "support/model_executor.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/state/paged_kv_pool.h>
@@ -211,7 +212,7 @@ void run_case_set(const shelf::models::LoadedModel& model, shelf::gpu::GpuArena&
     ec2.max_batch_rows = 16u;
     ec2.max_scheduled_requests = 1u;
     ec2.max_scheduled_output_rows = 16u;
-    auto exec_result = model.create_executor(seq_pool, gdn_pool, kv_pool, gpu_arena, ec2);
+    auto exec_result = shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, gpu_arena, ec2);
     if (!exec_result.ok()) {
         std::printf("FAIL: %s create_executor: %s\n", dir.filename().c_str(),
                     exec_result.status().message().c_str());

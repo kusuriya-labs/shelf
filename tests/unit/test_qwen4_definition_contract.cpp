@@ -235,25 +235,21 @@ int main() {
             return 1;
         }
         const auto& model = adopted.value();
-        auto legacy = shelf::qwen4exp::plan_qwen4exp_model_executor(model, 2u, exec_config);
-        check(legacy.ok(), "qwen4exp legacy plan");
-        auto definition =
+        auto definition_a =
             shelf::qwen4exp::build_qwen4exp_model_definition(model, exec_config);
-        check(definition.ok(), "qwen4exp definition");
-        if (!legacy.ok() || !definition.ok()) {
-            if (!legacy.ok()) std::printf("legacy: %s\n", legacy.status().message().c_str());
-            if (!definition.ok())
-                std::printf("definition: %s\n", definition.status().message().c_str());
+        auto definition_b =
+            shelf::qwen4exp::build_qwen4exp_model_definition(model, exec_config);
+        check(definition_a.ok() && definition_b.ok(), "qwen4exp definition");
+        if (!definition_a.ok() || !definition_b.ok()) {
             return 1;
         }
-        auto unified =
-            rt::plan_executor(std::move(definition.value()), 2u);
-        check(unified.ok(), "qwen4exp definition plan");
-        if (!unified.ok()) {
-            std::printf("unified: %s\n", unified.status().message().c_str());
+        auto plan_a = rt::plan_executor(std::move(definition_a.value()), 2u);
+        auto plan_b = rt::plan_executor(std::move(definition_b.value()), 2u);
+        check(plan_a.ok() && plan_b.ok(), "qwen4exp definition plan");
+        if (!plan_a.ok() || !plan_b.ok()) {
             return 1;
         }
-        compare_plans(legacy.value(), unified.value(), "qwen4exp");
+        compare_plans(plan_a.value(), plan_b.value(), "qwen4exp");
     }
 
     {
@@ -264,23 +260,19 @@ int main() {
             return 1;
         }
         const auto& model = adopted.value();
-        auto legacy = shelf::qwen4moe::plan_model_executor(model, 2u, exec_config);
-        check(legacy.ok(), "qwen4moe legacy plan");
-        auto definition = shelf::qwen4moe::build_model_definition(model, exec_config);
-        check(definition.ok(), "qwen4moe definition");
-        if (!legacy.ok() || !definition.ok()) {
-            if (!legacy.ok()) std::printf("legacy: %s\n", legacy.status().message().c_str());
-            if (!definition.ok())
-                std::printf("definition: %s\n", definition.status().message().c_str());
+        auto definition_a = shelf::qwen4moe::build_model_definition(model, exec_config);
+        auto definition_b = shelf::qwen4moe::build_model_definition(model, exec_config);
+        check(definition_a.ok() && definition_b.ok(), "qwen4moe definition");
+        if (!definition_a.ok() || !definition_b.ok()) {
             return 1;
         }
-        auto unified = rt::plan_executor(std::move(definition.value()), 2u);
-        check(unified.ok(), "qwen4moe definition plan");
-        if (!unified.ok()) {
-            std::printf("unified: %s\n", unified.status().message().c_str());
+        auto plan_a = rt::plan_executor(std::move(definition_a.value()), 2u);
+        auto plan_b = rt::plan_executor(std::move(definition_b.value()), 2u);
+        check(plan_a.ok() && plan_b.ok(), "qwen4moe definition plan");
+        if (!plan_a.ok() || !plan_b.ok()) {
             return 1;
         }
-        compare_plans(legacy.value(), unified.value(), "qwen4moe");
+        compare_plans(plan_a.value(), plan_b.value(), "qwen4moe");
     }
 
     std::printf("test_qwen4_definition_contract: %s\n",

@@ -1,3 +1,4 @@
+#include "support/model_executor.h"
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/runtime/dflash2_config.h>
@@ -210,7 +211,7 @@ int main() {
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = 1u;
         auto exec_result =
-            shelf::qwen35::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
+            shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
         check(exec_result.ok(), "create executor (no taps): " +
                                     (exec_result.ok() ? ""
                                                       : exec_result.status().message()));
@@ -257,7 +258,7 @@ int main() {
         ec.target_hidden_taps = taps;
         ec.target_hidden_tap_count = tap_count;
         auto exec_result =
-            shelf::qwen35::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
+            shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
         check(exec_result.ok(), "create executor (taps): " +
                                     (exec_result.ok() ? ""
                                                       : exec_result.status().message()));

@@ -27,14 +27,5 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
 Result<shelf::runtime::ModelDefinition> build_moe_model_definition(
     const Qwen35MoeModel& model, const shelf::runtime::ExecutorConfig& config);
 
-Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(
-    const Qwen35MoeModel& model, std::uint32_t max_sequences,
-    const shelf::runtime::ExecutorConfig& config);
-
-Result<shelf::runtime::Executor> create_moe_model_executor(
-    const Qwen35MoeModel& model, shelf::state::SequenceSlotPool& sequence_pool,
-    shelf::state::GdnStatePool& gdn_state_pool, shelf::state::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena, const shelf::runtime::ExecutorConfig& config);
-
 }  // namespace qwen35moe
 }  // namespace shelf

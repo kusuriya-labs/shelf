@@ -1,3 +1,4 @@
+#include "support/model_executor.h"
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/io/safetensors_writer.h>
@@ -43,7 +44,7 @@ using shelf::qwen35::Qwen35TextConfig;
 using shelf::state::SequenceSlotPool;
 using shelf::qwen35::Executor;
 using shelf::qwen35::ExecutorConfig;
-using shelf::qwen35::create_model_executor;
+using shelf_test::create_model_executor;
 using shelf::qwen35::executor_shutdown;
 using shelf::kernel::KVCacheDType;
 using shelf::runtime::ContinuousBatcher;

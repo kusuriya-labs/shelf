@@ -383,36 +383,6 @@ Result<shelf::runtime::ModelDefinition> LoadedModel::build_model_definition(
     return qwen35moe::build_moe_model_definition(*moe_, resolved);
 }
 
-Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
-    std::uint32_t max_sequences,
-    const shelf::qwen35::ExecutorConfig& config) const {
-    auto definition = build_model_definition(config);
-    if (!definition.ok()) return definition.status();
-    return shelf::qwen35::plan_executor(std::move(definition.release()), max_sequences);
-}
-
-Result<shelf::qwen35::Executor> LoadedModel::create_executor_from_plan(
-    shelf::qwen35::ExecutorPlan&& plan,
-    shelf::qwen35::SequenceSlotPool& sequence_pool,
-    shelf::qwen35::GdnStatePool& gdn_state_pool,
-    shelf::qwen35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena) const {
-    return shelf::qwen35::create_executor_from_plan(
-        std::move(plan), sequence_pool, gdn_state_pool, kv_pool, arena);
-}
-
-Result<shelf::qwen35::Executor> LoadedModel::create_executor(
-    shelf::qwen35::SequenceSlotPool& sequence_pool,
-    shelf::qwen35::GdnStatePool& gdn_state_pool,
-    shelf::qwen35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
-    const shelf::qwen35::ExecutorConfig& config) const {
-    auto definition = build_model_definition(config);
-    if (!definition.ok()) return definition.status();
-    return shelf::qwen35::create_executor(
-        std::move(definition.release()), sequence_pool, gdn_state_pool, kv_pool, arena);
-}
-
 Result<shelf::inkling2::Executor> LoadedModel::create_inkling2_executor(
     gpu::GpuArena& arena, std::size_t max_tokens, hipStream_t stream) const {
     if (inkling2_ == nullptr)

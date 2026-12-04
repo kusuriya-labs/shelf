@@ -1,3 +1,4 @@
+#include "support/model_executor.h"
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/spec_decode_context.h>
@@ -314,7 +315,7 @@ int main() {
     cfg.max_batch_rows = 16u;
     cfg.max_scheduled_requests = 1u;
     cfg.max_scheduled_output_rows = 8u;
-    auto exec_res = model.create_executor(seq_pool, gdn_pool, kv_pool, gpu_arena, cfg);
+    auto exec_res = shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, gpu_arena, cfg);
     check(exec_res.ok(), "create_executor");
     if (!exec_res.ok()) return 1;
     auto ex = exec_res.release();

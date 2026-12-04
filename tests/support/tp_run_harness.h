@@ -1,6 +1,7 @@
 #pragma once
 
 
+#include "model_executor.h"
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
@@ -39,7 +40,7 @@ using shelf::qwen35::Qwen35Model;
 using shelf::qwen35::Qwen35ModelWeights;
 using shelf::qwen35::Qwen35TextConfig;
 using shelf::state::SequenceSlotPool;
-using shelf::qwen35::create_model_executor;
+using shelf_test::create_model_executor;
 using shelf::qwen35::executor_shutdown;
 using shelf::runtime::ContinuousBatcher;
 using shelf::runtime::ContinuousBatcherConfig;

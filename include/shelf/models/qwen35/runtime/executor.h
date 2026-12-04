@@ -203,23 +203,7 @@ Result<ModelDefinition> build_model_definition(
     const Qwen35Model& model,
     const ExecutorConfig& config);
 
-Result<ExecutorPlan> plan_model_executor(
-    const Qwen35Model& model,
-    uint32_t max_sequences,
-    const ExecutorConfig& config);
-
-Result<Executor> create_model_executor(
-    const Qwen35Model& model,
-    SequenceSlotPool& sequence_pool,
-    GdnStatePool& gdn_state_pool,
-    PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
-    const ExecutorConfig& config);
-
 }  // namespace runtime
-
-using ::shelf::qwen35::runtime::create_model_executor;
-using ::shelf::qwen35::runtime::plan_model_executor;
 
 }  // namespace qwen35
 }  // namespace shelf
