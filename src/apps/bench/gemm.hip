@@ -15,7 +15,7 @@
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/models/qwen35/runtime/selector_types.h>
+#include <shelf/runtime/selector_types.h>
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>

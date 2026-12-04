@@ -9,7 +9,6 @@
 
 namespace shelf {
 namespace qwen35 {
-namespace runtime {
 
 namespace {
 
@@ -81,7 +80,7 @@ public:
 
     Result<ModelDefinition> build_model_definition(
         const ExecutorConfig& config) const override {
-        return ::shelf::qwen35::runtime::build_model_definition(model_, config);
+        return ::shelf::qwen35::build_model_definition(model_, config);
     }
 
     const Qwen35Model* dense_model() const override { return &model_; }
@@ -95,7 +94,7 @@ private:
 
 }  // namespace
 
-Result<std::unique_ptr<::shelf::runtime::PipelineStageModel>> build_dense_pipeline_stage_model(
+Result<std::unique_ptr<::shelf::runtime::PipelineStageModel>> build_pipeline_stage_model(
     const std::string& model_dir, const PipelineStage& stage, gpu::GpuArena& arena,
     hipStream_t stream, const shelf::weights::ModelLoadOptions& load_options) {
     Qwen35LoadOptions dense_options;
@@ -108,6 +107,5 @@ Result<std::unique_ptr<::shelf::runtime::PipelineStageModel>> build_dense_pipeli
         std::make_unique<Qwen35PipelineStageModel>(std::move(model_result.value()), stage));
 }
 
-}  // namespace runtime
 }  // namespace qwen35
 }  // namespace shelf

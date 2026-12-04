@@ -1,7 +1,8 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
 #include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
 #include <shelf/models/tp_rank_model.h>
@@ -27,7 +28,7 @@
 #include <vector>
 
 namespace q35 = shelf::qwen35;
-namespace q35r = shelf::qwen35::runtime;
+namespace q35r = shelf::runtime;
 namespace qhy = shelf::qwen_hybrid;
 namespace moe = shelf::qwen35::moe;
 namespace mods = shelf::models;
@@ -313,7 +314,7 @@ StateSnapshot snapshot_state(q35r::TpRankRuntime& rank, const st::PagedSequenceS
 
 // The decode-step value ids only mean something next to the op that wrote them, so the tool
 // prints the decode program's dispatch list: op index, kernel, and the values it writes.
-void dump_program_ops(const q35::Executor& ex, std::uint32_t limit) {
+void dump_program_ops(const ::shelf::runtime::Executor& ex, std::uint32_t limit) {
     for (const auto& program : ex.program_set.programs) {
         if (program.execution_class != rt::ExecutionClass::DECODE) continue;
         std::printf("=== program row_bucket=%d class=DECODE dispatches=%zu ===\n",
@@ -399,7 +400,7 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
     }
     std::unique_ptr<q35r::TpRankRuntime> rank = rank_result.release();
 
-    q35::Executor& ex = rank->executor();
+    ::shelf::runtime::Executor& ex = rank->executor();
     if (barrier != nullptr) ex.tp_barrier = barrier;
 
     if (dump_ops) dump_program_ops(ex, 60u);
@@ -441,13 +442,13 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
         batch.num_decode_requests = count == 1u ? 1u : 0u;
         batch.num_verify_requests = 0u;
         batch.num_prefill_requests = count == 1u ? 0u : 1u;
-        auto out = q35::execute_batch(ex, batch, stream);
+        auto out = ::shelf::runtime::execute_batch(ex, batch, stream);
         if (!out.ok()) {
             result.error = "execute_batch rows=" + std::to_string(count) + ": " +
                            out.status().message();
             return false;
         }
-        q35::BatchExecutionOutput exec = out.release();
+        ::shelf::runtime::BatchExecutionOutput exec = out.release();
         int32_t token = 0;
         if (exec.sampled_tokens.ndim() > 0 && exec.sampled_tokens.dim(0) > 0)
             (void)hipMemcpy(&token, exec.sampled_tokens.data<int32_t>(), sizeof(int32_t),

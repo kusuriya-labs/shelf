@@ -8,9 +8,10 @@
 #include <shelf/core/status.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/tp_rank_model.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -409,7 +410,7 @@ int run_quality(int argc, char** argv) {
         ceil_div(required_seq_len, static_cast<uint32_t>(opts.page_tokens)) + 1u;
     const uint32_t num_pages = pages_per_sequence * batch_size;
 
-    shelf::qwen35::ExecutorConfig exec_config;
+    ::shelf::runtime::ExecutorConfig exec_config;
     exec_config.max_batch_rows = static_cast<uint32_t>(
         std::max(opts.prefill_chunk, std::max(2, static_cast<int>(batch_size))));
     exec_config.max_scheduled_requests = batch_size;
@@ -417,17 +418,17 @@ int run_quality(int argc, char** argv) {
     if (rope_profile.has_value()) exec_config.rope_profile = *rope_profile;
 
     std::unique_ptr<shelf::gpu::GpuMemoryManager> tp_memory;
-    std::unique_ptr<shelf::qwen35::runtime::TpCoordinator> tp_coord;
+    std::unique_ptr<::shelf::runtime::TpCoordinator> tp_coord;
     std::unique_ptr<shelf::gpu::GpuArena> tp1_arena;
     std::unique_ptr<shelf::models::LoadedModel> tp1_loaded;
     std::unique_ptr<shelf::state::SequenceSlotPool> tp1_seq_pool;
     std::unique_ptr<shelf::state::GdnStatePool> tp1_gdn_pool;
     std::unique_ptr<shelf::state::PagedKVPool> tp1_kv_pool;
-    std::unique_ptr<shelf::qwen35::Executor> tp1_executor;
+    std::unique_ptr<::shelf::runtime::Executor> tp1_executor;
     shelf::state::SequenceSlotPool* seq_pool = nullptr;
     shelf::state::GdnStatePool* gdn_pool = nullptr;
     shelf::state::PagedKVPool* kv_pool = nullptr;
-    shelf::qwen35::Executor* executor = nullptr;
+    ::shelf::runtime::Executor* executor = nullptr;
 
     if (opts.tp == 1) {
         auto arena_result = shelf::gpu::GpuArena::create(opts.devices[0], arena_bytes);
@@ -452,7 +453,7 @@ int run_quality(int argc, char** argv) {
             return 1;
         }
     } else {
-        shelf::qwen35::runtime::TpCoordinatorConfig tp_cfg;
+        ::shelf::runtime::TpCoordinatorConfig tp_cfg;
         tp_cfg.model_dir = opts.model_dir;
         tp_cfg.devices = opts.devices;
         tp_cfg.max_batch_rows = exec_config.max_batch_rows;
@@ -477,7 +478,7 @@ int run_quality(int argc, char** argv) {
             fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
             return 1;
         }
-        auto coord_result = shelf::qwen35::runtime::TpCoordinator::create(tp_cfg);
+        auto coord_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
         if (!coord_result.ok()) {
             fprintf(stderr, "TpCoordinator::create failed: %s\n",
                     coord_result.status().message().c_str());
@@ -547,7 +548,7 @@ int run_quality(int argc, char** argv) {
                     exec_result.status().message().c_str());
             return 1;
         }
-        tp1_executor = std::make_unique<shelf::qwen35::Executor>(exec_result.release());
+        tp1_executor = std::make_unique<::shelf::runtime::Executor>(exec_result.release());
         executor = tp1_executor.get();
     }
 
@@ -606,12 +607,12 @@ int run_quality(int argc, char** argv) {
         batch.num_decode_requests = 0u;
         batch.num_verify_requests = 0u;
         batch.num_prefill_requests = batch_size;
-        shelf::Result<shelf::qwen35::BatchExecutionOutput> exec_out{shelf::Status::invalid_state(
+        shelf::Result<::shelf::runtime::BatchExecutionOutput> exec_out{shelf::Status::invalid_state(
             "unbound batch execution", __FILE__, __LINE__)};
         if (tp_coord != nullptr) {
             exec_out = tp_coord->on_execute(batch);
         } else {
-            exec_out = shelf::qwen35::execute_batch(*executor, batch, stream);
+            exec_out = ::shelf::runtime::execute_batch(*executor, batch, stream);
         }
         if (!exec_out.ok()) {
             fprintf(stderr, "context prefill failed at %u: %s\n", processed,
@@ -727,19 +728,19 @@ int run_quality(int argc, char** argv) {
         batch.num_decode_requests = batch_size;
         batch.num_verify_requests = 0u;
         batch.num_prefill_requests = 0u;
-        shelf::Result<shelf::qwen35::BatchExecutionOutput> result{shelf::Status::invalid_state(
+        shelf::Result<::shelf::runtime::BatchExecutionOutput> result{shelf::Status::invalid_state(
             "unbound batch execution", __FILE__, __LINE__)};
         if (tp_coord != nullptr) {
             result = tp_coord->on_execute(batch);
         } else {
-            result = shelf::qwen35::execute_batch(*executor, batch, stream);
+            result = ::shelf::runtime::execute_batch(*executor, batch, stream);
         }
         if (!result.ok()) {
             fprintf(stderr, "teacher-forced step %u failed: %s\n", feed_index,
                     result.status().message().c_str());
             return 1;
         }
-        shelf::qwen35::BatchExecutionOutput out = std::move(result.release());
+        ::shelf::runtime::BatchExecutionOutput out = std::move(result.release());
         if (out.num_outputs != batch_size) {
             fprintf(stderr, "teacher-forced step %u produced %u outputs\n", feed_index,
                     out.num_outputs);

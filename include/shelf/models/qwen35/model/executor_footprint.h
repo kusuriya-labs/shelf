@@ -1,25 +1,20 @@
 #pragma once
 
-#include <shelf/models/qwen35/model/qwen35_model.h>
+#include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/runtime/executor_footprint.h>
+
+#include <cstddef>
+#include <cstdint>
 
 namespace shelf::qwen35 {
 
-using ::shelf::runtime::ExecutorConfig;
-
-namespace runtime {
-
-inline std::size_t qwen35_padded_row_count(std::uint32_t max_batch_rows) noexcept {
-    return ::shelf::runtime::padded_row_count(max_batch_rows);
-}
-
+// The Qwen35 geometry the shared reserve estimate needs, resolved from the family's config.
+// This is the family adapter: the estimate itself is shelf::runtime::executor_reserve_bytes.
 inline std::size_t qwen35_executor_reserve_bytes(
     const shelf::qwen_hybrid::QwenHybridConfig& text_config,
     std::size_t ffn_intermediate_size,
-    const ::shelf::runtime::ExecutorConfig& config,
-    std::size_t tp_size,
-    bool exl3_linear_workspace,
-    bool qsa_workspace = false) noexcept {
+    const ::shelf::runtime::ExecutorConfig& config, std::size_t tp_size,
+    bool exl3_linear_workspace, bool qsa_workspace = false) noexcept {
     ::shelf::runtime::ModelGeometry geometry;
     geometry.hidden_size = text_config.hidden_size;
     geometry.vocab_size = text_config.vocab_size;
@@ -36,5 +31,4 @@ inline std::size_t qwen35_executor_reserve_bytes(
         qsa_workspace);
 }
 
-}  // namespace runtime
 }  // namespace shelf::qwen35

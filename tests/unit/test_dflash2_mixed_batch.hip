@@ -7,7 +7,7 @@
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -27,7 +27,7 @@ using ::shelf::runtime::dflash2::DFlash2ContextState;
 using ::shelf::runtime::dflash2::DFlash2Executor;
 using ::shelf::runtime::dflash2::DFlash2ExecutorConfig;
 using ::shelf::runtime::dflash2::DFlash2Weights;
-using shelf::qwen35::runtime::SchedulePlan;
+using ::shelf::runtime::SchedulePlan;
 using ::shelf::runtime::ScheduledBatch;
 using shelf::runtime::DFlash2SpecBatchContext;
 
@@ -58,7 +58,7 @@ struct Bundle {
 };
 
 static bool make_bundle(
-    shelf::qwen35::Executor& ex,
+    ::shelf::runtime::Executor& ex,
     DFlash2Executor& draft,
     const DFlash2Config& config,
     shelf::state::SequenceSlotPool& seq_pool,
@@ -117,18 +117,18 @@ static bool prefill_bundle(Bundle& b, const std::vector<int32_t>& prompt, uint32
     return true;
 }
 
-static bool run_plan(shelf::qwen35::Executor& ex, SchedulePlan& plan,
+static bool run_plan(::shelf::runtime::Executor& ex, SchedulePlan& plan,
                      const DFlash2SpecBatchContext& ctx, uint32_t capture_rows,
                      hipStream_t stream, std::vector<int32_t>& sampled,
                      uint32_t& num_outputs) {
     plan.finalize();
     const shelf::Status valid =
-        shelf::qwen35::runtime::validate_scheduled_batch(plan.batch, 0u, 0u);
+        ::shelf::runtime::validate_scheduled_batch(plan.batch, 0u, 0u);
     if (!valid.ok()) {
         std::printf("FAIL validate: %s\n", valid.message().c_str());
         return false;
     }
-    shelf::qwen35::ExecuteBatchOptions options;
+    ::shelf::runtime::ExecuteBatchOptions options;
     options.gdn_spec_history =
         shelf::runtime::gdn_spec_history_view(ctx.history[0], capture_rows);
     options.gdn_compact.delta = ctx.compact[0].delta;
@@ -137,12 +137,12 @@ static bool run_plan(shelf::qwen35::Executor& ex, SchedulePlan& plan,
     options.gdn_compact.delta_layer_stride = ctx.compact[0].delta_layer_stride;
     options.gdn_compact.k_layer_stride = ctx.compact[0].k_layer_stride;
     options.gdn_compact.a_layer_stride = ctx.compact[0].a_layer_stride;
-    auto executed = shelf::qwen35::execute_batch(ex, plan.batch, stream, options);
+    auto executed = ::shelf::runtime::execute_batch(ex, plan.batch, stream, options);
     if (!executed.ok()) {
         std::printf("FAIL execute: %s\n", executed.status().message().c_str());
         return false;
     }
-    shelf::qwen35::BatchExecutionOutput output = executed.release();
+    ::shelf::runtime::BatchExecutionOutput output = executed.release();
     num_outputs = output.num_outputs;
     sampled.assign(output.num_outputs, -1);
     if (output.num_outputs == 0u) return true;
@@ -222,12 +222,12 @@ int main() {
     shelf::state::GdnStatePool gdn_pool = gdn_pool_result.release();
     shelf::state::PagedKVPool kv_pool = kv_pool_result.release();
 
-    std::array<uint32_t, shelf::qwen35::kMaxTargetHiddenTaps> taps{};
+    std::array<uint32_t, ::shelf::runtime::kMaxTargetHiddenTaps> taps{};
     for (uint32_t t = 0; t < tap_count; ++t) {
         taps[t] = static_cast<uint32_t>(config.target_layer_ids[t]);
     }
 
-    shelf::qwen35::ExecutorConfig ec;
+    ::shelf::runtime::ExecutorConfig ec;
     ec.max_batch_rows = 2048u;
     ec.max_scheduled_requests = max_requests;
     ec.max_scheduled_output_rows = max_rows;
@@ -237,7 +237,7 @@ int main() {
         shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
     check(exec_result.ok(), "target executor create");
     if (!exec_result.ok()) return 1;
-    shelf::qwen35::Executor ex = exec_result.release();
+    ::shelf::runtime::Executor ex = exec_result.release();
 
     DFlash2ExecutorConfig draft_cfg;
     draft_cfg.max_rows = max_rows;

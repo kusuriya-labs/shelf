@@ -1,7 +1,8 @@
 #include <shelf/models/pipeline_stage_model.h>
 
 #include <shelf/models/model_weights_factory.h>
-#include <shelf/models/qwen35/runtime/pipeline_parallel.h>
+#include <shelf/models/qwen35/weights/pipeline_stage_model.h>
+#include <shelf/runtime/tp/pipeline_parallel.h>
 #include <shelf/models/qwen35/moe/weights/pipeline_stage_model.h>
 #include <shelf/models/qwen4/exp/pipeline_stage_model.h>
 
@@ -9,7 +10,7 @@ namespace shelf::models {
 
 namespace {
 
-namespace q35r = shelf::qwen35::runtime;
+namespace q35 = shelf::qwen35;
 
 }  // namespace
 
@@ -29,7 +30,7 @@ Result<shelf::runtime::PipelineStageModelBuilder> select_pipeline_stage_model(co
         return &shelf::qwen4::exp::build_pipeline_stage_model;
     if (classification.checkpoint == CheckpointContract::Qwen35Moe)
         return &shelf::qwen35::moe::build_pipeline_stage_model;
-    return &q35r::build_dense_pipeline_stage_model;
+    return &::shelf::qwen35::build_pipeline_stage_model;
 }
 
 }  // namespace shelf::models

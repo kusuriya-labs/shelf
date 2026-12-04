@@ -41,7 +41,7 @@ struct Qwen35MoeLowerOptions {
 };
 
 // Lowers a loaded MoE model to the shared lowered form: the hybrid backbone of every layer
-// (qwen_hybrid::emit_hybrid_block) and this family's FFN, which routes over rank-3 expert
+// (qwen_backbone::emit_hybrid_block) and this family's FFN, which routes over rank-3 expert
 // planes and adds a shared expert. The graph declares its grouped row shape once, so every
 // group-row value and every MoE node reads the expert count and selection width from there.
 Result<::shelf::runtime::LoweredPrimitives> lower_qwen35_moe_to_primitives(

@@ -1,7 +1,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/io/safetensors_reader.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/exp/model.h>
@@ -351,12 +351,12 @@ int main(int argc, char** argv) {
                                                       ep_size, rank, 1u)
             : shelf::qwen4::exp::validate_qwen4exp_rank(weights, config, 2, rank);
         check(validation.ok(), "rank weight invariants");
-        const auto expert_slot = shelf::qwen_hybrid::make_weight_slot(
+        const auto expert_slot = shelf::qwen_backbone::make_weight_slot(
             weights.ffn[0].gate_experts);
         check(shelf::execution::validate_host_weight_slot(expert_slot, 0u).ok(),
               "EXL3 expert plane forms a rank-3 weight slot");
         if (weights.ffn[0].gate_experts_host.experts != 0u) {
-            const auto host_expert_slot = shelf::qwen_hybrid::make_weight_slot(
+            const auto host_expert_slot = shelf::qwen_backbone::make_weight_slot(
                 weights.ffn[0].gate_experts_host);
             const auto host_validation =
                 shelf::execution::validate_host_weight_slot(host_expert_slot, 0u);

@@ -1,4 +1,4 @@
-#include <shelf/models/qwen35/runtime/dflash2_adaptive_batch.h>
+#include <shelf/runtime/dflash2/dflash2_adaptive_batch.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace rt = shelf::qwen35::runtime;
+namespace rt = shelf::runtime;
 
 static int g_failures = 0;
 

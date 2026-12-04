@@ -1,4 +1,4 @@
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/runtime/graph/primitive_node.h>
 #include <algorithm>
@@ -10,10 +10,10 @@
 #include <shelf/models/common/qwen_backbone/gated_attention/geometry.h>
 #include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 #include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
-#include <shelf/models/common/qwen_hybrid/geometry_check.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
-#include <shelf/models/common/qwen_hybrid/block_lowering.h>
-#include <shelf/models/common/qwen_hybrid/head_lowering.h>
+#include <shelf/models/common/geometry_check.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/common/qwen_backbone/block_lowering.h>
+#include <shelf/models/common/qwen_backbone/head_lowering.h>
 
 namespace shelf::qwen35 {
 
@@ -22,12 +22,12 @@ namespace {
 namespace RT = ::shelf::runtime;
 
 namespace QH = ::shelf::qwen_hybrid;
-using QH::checked_u32;
-using QH::checked_product;
-using QH::checked_double;
-using QH::validate_matrix;
-using QH::Emitter;
-using QH::make_weight_slot;
+using ::shelf::models::checked_u32;
+using ::shelf::models::checked_product;
+using ::shelf::models::checked_double;
+using ::shelf::models::validate_matrix;
+using ::shelf::models::Emitter;
+using ::shelf::qwen_backbone::make_weight_slot;
 using MW = ::shelf::weights::MatrixWeight;
 
 std::size_t tensor_element_count(const gpu::Tensor& t) {
@@ -552,19 +552,19 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         float coda_scale = 2.0f;
         uint32_t rank = 0;
 
-        QH::LoraLoweringBinding for_core_pass(uint32_t extra_e) const {
+        ::shelf::models::LoraLoweringBinding for_core_pass(uint32_t extra_e) const {
             if (a == RT::kNoWeight || b == RT::kNoWeight || rank == 0u ||
                 extra_e >= gates.size()) {
                 return {};
             }
-            return QH::LoraLoweringBinding{a, b, gates[extra_e], 1.0f, rank};
+            return ::shelf::models::LoraLoweringBinding{a, b, gates[extra_e], 1.0f, rank};
         }
 
-        QH::LoraLoweringBinding for_coda() const {
+        ::shelf::models::LoraLoweringBinding for_coda() const {
             if (a == RT::kNoWeight || b == RT::kNoWeight || rank == 0u) {
                 return {};
             }
-            return QH::LoraLoweringBinding{a, b, RT::kNoParameter, coda_scale, rank};
+            return ::shelf::models::LoraLoweringBinding{a, b, RT::kNoParameter, coda_scale, rank};
         }
     };
     struct LayerLoraReg {
@@ -706,13 +706,13 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
             }
         }
 
-        const auto resolve_lora = [&](const LoraPairReg& p) -> QH::LoraLoweringBinding {
+        const auto resolve_lora = [&](const LoraPairReg& p) -> ::shelf::models::LoraLoweringBinding {
             if (lora_reg == nullptr) return {};
             return is_coda_lora ? p.for_coda() : p.for_core_pass(extra_e);
         };
 
         const auto& lp = layer_params[li];
-        QH::HybridBlockLowering block;
+        ::shelf::qwen_backbone::HybridBlockLowering block;
         block.is_gdn = lw.is_gdn;
         block.eps = eps;
         block.weight_input_norm = lp.input_norm;
@@ -787,8 +787,8 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
                 block.attention_indices.lora_o = resolve_lora(lora_reg->attn_o);
             }
         }
-        const QH::HybridBlockOutput blk =
-            QH::emit_hybrid_block(em, hidden_key, block, layer_input, layer_prefix);
+        const ::shelf::qwen_backbone::HybridBlockOutput blk =
+            ::shelf::qwen_backbone::emit_hybrid_block(em, hidden_key, block, layer_input, layer_prefix);
         const RT::ValueId attn_residual = blk.attention_residual;
         const RT::ValueId post_norm = blk.post_norm;
 
@@ -800,7 +800,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         name_last("mlp_gate");
         RT::ValueId v_mlp_up = em.linear_with_lora(
             w_up, lw_idx.mlp_up, post_norm,
-            lora_reg != nullptr ? resolve_lora(lora_reg->mlp_up) : QH::LoraLoweringBinding{},
+            lora_reg != nullptr ? resolve_lora(lora_reg->mlp_up) : ::shelf::models::LoraLoweringBinding{},
             layer_prefix + "mlp_up");
         RT::ValueId v_swiglu = em.value(mlp_intermediate);
         {
@@ -812,7 +812,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
             ? RT::ValueDType::F32 : RT::ValueDType::BF16;
         RT::ValueId v_down = em.linear_with_lora(
             w_down, lw_idx.mlp_down, v_swiglu,
-            lora_reg != nullptr ? resolve_lora(lora_reg->mlp_down) : QH::LoraLoweringBinding{},
+            lora_reg != nullptr ? resolve_lora(lora_reg->mlp_down) : ::shelf::models::LoraLoweringBinding{},
             layer_prefix + "mlp_down", down_dtype, true);
 
         RT::ValueId layer_output{0};
@@ -936,14 +936,14 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         const uint32_t out_vocab =
             vocab_parallel ? static_cast<uint32_t>(global_vocab) : lmw->rows;
 
-        QH::HybridHeadLowering head;
+        ::shelf::qwen_backbone::HybridHeadLowering head;
         head.hidden_features = hidden_size;
         head.eps = eps;
         head.final_norm_param = final_norm_param;
         head.lm_shape = RT::MatrixwiseShapeKey{lmw->rows, lmw->cols};
         head.lm_weight_index = lm_index;
         head.out_vocab = out_vocab;
-        const QH::HybridHeadOutput hd = QH::emit_hybrid_head(em, head, layer_input);
+        const ::shelf::qwen_backbone::HybridHeadOutput hd = ::shelf::qwen_backbone::emit_hybrid_head(em, head, layer_input);
         if (vocab_parallel) {
             pg.nodes[hd.logits_node_index].tp_combine = 1;
             pg.nodes[hd.logits_node_index].tp_combine_local_cols = lmw->rows;
@@ -1206,7 +1206,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_mtp_to_primitives(
         return Status::unsupported(
             "mtp lowering requires an unsharded lm_head", __FILE__, __LINE__);
     }
-    QH::HybridHeadLowering head;
+    ::shelf::qwen_backbone::HybridHeadLowering head;
     head.hidden_features = hidden_size;
     head.eps = eps;
     head.final_norm_param = p_finalnorm;
@@ -1214,7 +1214,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_mtp_to_primitives(
     head.lm_weight_index = lm_index;
     head.out_vocab = lmw->rows;
     head.tail_output_is_normed_hidden = true;
-    QH::emit_hybrid_head(em, head, layer_output);
+    ::shelf::qwen_backbone::emit_hybrid_head(em, head, layer_output);
 
     auto st = RT::validate_primitive_graph(pg);
     if (!st.ok()) return st;

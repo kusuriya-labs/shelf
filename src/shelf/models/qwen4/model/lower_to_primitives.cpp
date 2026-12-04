@@ -1,8 +1,8 @@
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 
-#include <shelf/models/common/qwen_hybrid/head_lowering.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/common/qwen_backbone/head_lowering.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
 #include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 #include <shelf/models/qwen4/model/layer_lowering.h>
 #include <shelf/models/qwen4/moe/moe_lowering.h>
@@ -240,7 +240,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     pg.grouped_row_shape = RT::GroupedRowShape{local_experts, top_k};
 
     auto add_weight = [&](const MatrixWeight& w) -> std::uint32_t {
-        lowered.weights.push_back(QH::make_weight_slot(w));
+        lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(w));
         pg.weight_table.push_back(RT::MatrixwiseShapeKey{w.rows, w.cols});
         return static_cast<std::uint32_t>(lowered.weights.size() - 1);
     };
@@ -349,16 +349,16 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         bool bf16_intermediates = true;
         std::uint32_t rank = 0u;
 
-        QH::LoraLoweringBinding for_core_pass(std::uint32_t extra_e) const noexcept {
+        ::shelf::models::LoraLoweringBinding for_core_pass(std::uint32_t extra_e) const noexcept {
             if (rank == 0u || w_a == RT::kNoWeight || w_b == RT::kNoWeight ||
                 extra_e >= p_gates.size()) {
                 return {};
             }
-            return QH::LoraLoweringBinding{w_a, w_b, p_gates[extra_e], 1.0f, rank, bf16_intermediates};
+            return ::shelf::models::LoraLoweringBinding{w_a, w_b, p_gates[extra_e], 1.0f, rank, bf16_intermediates};
         }
-        QH::LoraLoweringBinding for_coda() const noexcept {
+        ::shelf::models::LoraLoweringBinding for_coda() const noexcept {
             if (rank == 0u || w_a == RT::kNoWeight || w_b == RT::kNoWeight) return {};
-            return QH::LoraLoweringBinding{w_a, w_b, RT::kNoParameter, coda_scale, rank, bf16_intermediates};
+            return ::shelf::models::LoraLoweringBinding{w_a, w_b, RT::kNoParameter, coda_scale, rank, bf16_intermediates};
         }
     };
     struct LayerLoraReg {
@@ -472,7 +472,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         }
     }
 
-    QH::Emitter em{pg};
+    ::shelf::models::Emitter em{pg};
     RT::ValueId hyper;
     if (first_stage) {
         RT::ValueId tokens = em.value(0, RT::ValueDType::I32);
@@ -548,7 +548,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         const auto& lhi = layer_hyper_indices[li];
         const std::string prefix = pass_prefix + "L" + std::to_string(li) + ".";
 
-        const auto resolve_lora = [&](const LoraPairReg& p) -> QH::LoraLoweringBinding {
+        const auto resolve_lora = [&](const LoraPairReg& p) -> ::shelf::models::LoraLoweringBinding {
             if (lora_reg == nullptr) return {};
             return is_coda_lora ? p.for_coda() : p.for_core_pass(extra_e);
         };
@@ -821,7 +821,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
 
         const VocabParallelHead lm_parallel =
             vocab_parallel_head(weights.lm_head, tp_size, options.tp_rank, vocab);
-        QH::HybridHeadLowering head;
+        ::shelf::qwen_backbone::HybridHeadLowering head;
         head.hidden_features = hidden;
         head.eps = eps;
         head.final_norm_param = UINT32_MAX;
@@ -829,8 +829,8 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         head.lm_shape = RT::MatrixwiseShapeKey{weights.lm_head.rows, weights.lm_head.cols};
         head.lm_weight_index = lm_index;
         head.out_vocab = vocab;
-        const QH::HybridHeadOutput head_out =
-            QH::emit_hybrid_head(em, head, mixed.value().mixed, "head.");
+        const ::shelf::qwen_backbone::HybridHeadOutput head_out =
+            ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "head.");
         if (lm_parallel.sharded) {
             pg.nodes[head_out.logits_node_index].tp_combine = 1;
             pg.nodes[head_out.logits_node_index].tp_combine_local_cols = weights.lm_head.rows;
@@ -929,7 +929,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     std::vector<const MatrixWeight*> weight_pointers;
     auto add_weight = [&](const MatrixWeight& w) -> std::uint32_t {
         weight_pointers.push_back(&w);
-        lowered.weights.push_back(QH::make_weight_slot(w));
+        lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(w));
         pg.weight_table.push_back(RT::MatrixwiseShapeKey{w.rows, w.cols});
         return static_cast<std::uint32_t>(weight_pointers.size() - 1);
     };
@@ -984,7 +984,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const std::uint32_t p_k_norm = reg_param(lw.attention.k_norm);
     const std::uint32_t p_mixer_norm = reg_param(mtp.mixer.hc_norm);
 
-    QH::Emitter em{pg};
+    ::shelf::models::Emitter em{pg};
     const RT::RowwiseShapeKey hidden_key{hidden};
     const RT::RowwiseShapeKey stream_key{stream_width};
 
@@ -1150,7 +1150,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
 
     const VocabParallelHead lm_parallel =
         vocab_parallel_head(weights.lm_head, tp_size, options.tp_rank, vocab);
-    QH::HybridHeadLowering head;
+    ::shelf::qwen_backbone::HybridHeadLowering head;
     head.hidden_features = hidden;
     head.eps = eps;
     head.final_norm_param = UINT32_MAX;
@@ -1158,8 +1158,8 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     head.lm_shape = RT::MatrixwiseShapeKey{weights.lm_head.rows, weights.lm_head.cols};
     head.lm_weight_index = lm_index;
     head.out_vocab = vocab;
-    const QH::HybridHeadOutput head_out =
-        QH::emit_hybrid_head(em, head, mixed.value().mixed, "mtp.head.");
+    const ::shelf::qwen_backbone::HybridHeadOutput head_out =
+        ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "mtp.head.");
     if (lm_parallel.sharded) {
         pg.nodes[head_out.logits_node_index].tp_combine = 1;
         pg.nodes[head_out.logits_node_index].tp_combine_local_cols = weights.lm_head.rows;

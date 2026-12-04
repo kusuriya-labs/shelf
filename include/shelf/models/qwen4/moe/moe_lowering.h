@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen4/model/layer_lowering.h>
 #include <shelf/models/qwen4/moe/weights.h>
 

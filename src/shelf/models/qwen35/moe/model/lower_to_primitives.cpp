@@ -1,10 +1,10 @@
 #include <shelf/models/common/qwen_backbone/block_geometry.h>
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
-#include <shelf/models/common/qwen_hybrid/block_lowering.h>
-#include <shelf/models/common/qwen_hybrid/head_lowering.h>
-#include <shelf/models/common/qwen_hybrid/geometry_check.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/common/qwen_backbone/block_lowering.h>
+#include <shelf/models/common/qwen_backbone/head_lowering.h>
+#include <shelf/models/common/geometry_check.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
 #include <shelf/models/qwen35/moe/weights/moe_ffn_weights.h>
 #include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/runtime/graph/primitive_node.h>
@@ -21,7 +21,7 @@ namespace {
 namespace RT = ::shelf::runtime;
 namespace QH = ::shelf::qwen_hybrid;
 
-using QH::make_weight_slot;
+using ::shelf::qwen_backbone::make_weight_slot;
 using MW = ::shelf::weights::MatrixWeight;
 
 struct LayerWeightIndices {
@@ -89,7 +89,7 @@ struct MoeFfnOutput {
 };
 
 Status emit_moe_ffn(
-    QH::Emitter& em,
+    ::shelf::models::Emitter& em,
     const MoeExpertGroupPlan& plan,
     const LayerWeightIndices& weights,
     const LayerParamIndices& params,
@@ -306,9 +306,9 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
     uint32_t moe_intermediate = 0;
     uint32_t shared_intermediate = 0;
     uint32_t hidden_size = 0;
-    status = QH::checked_u32(config.ffn.num_experts, "invalid expert count", experts);
+    status = ::shelf::models::checked_u32(config.ffn.num_experts, "invalid expert count", experts);
     if (!status.ok()) return status;
-    status = QH::checked_u32(config.ffn.num_experts_per_tok, "invalid expert selection width",
+    status = ::shelf::models::checked_u32(config.ffn.num_experts_per_tok, "invalid expert selection width",
                              top_k);
     if (!status.ok()) return status;
     if ((config.ffn.moe_intermediate_size % options.tp_size) != 0u) {
@@ -316,20 +316,20 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
             "MoE lowering: moe_intermediate_size must divide by tp_size", __FILE__,
             __LINE__);
     }
-    status = QH::checked_u32(config.ffn.moe_intermediate_size / options.tp_size,
+    status = ::shelf::models::checked_u32(config.ffn.moe_intermediate_size / options.tp_size,
                              "invalid routed expert width", moe_intermediate);
     if (!status.ok()) return status;
-    status = QH::checked_u32(config.ffn.shared_expert_intermediate_size,
+    status = ::shelf::models::checked_u32(config.ffn.shared_expert_intermediate_size,
                              "invalid shared expert width", shared_intermediate);
     if (!status.ok()) return status;
-    status = QH::checked_u32(config.hidden_size, "invalid hidden size", hidden_size);
+    status = ::shelf::models::checked_u32(config.hidden_size, "invalid hidden size", hidden_size);
     if (!status.ok()) return status;
     if (top_k > experts) {
         return Status::invalid_argument("more experts are selected than exist", __FILE__,
                                         __LINE__);
     }
     uint32_t fused_rows = 0;
-    status = QH::checked_double(moe_intermediate, "invalid fused expert width", fused_rows);
+    status = ::shelf::models::checked_double(moe_intermediate, "invalid fused expert width", fused_rows);
     if (!status.ok()) return status;
 
     // The rank's own widths. The routed experts keep their per-expert geometry and divide
@@ -490,7 +490,7 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
     const uint32_t final_norm_param =
         weights.final_norm_weight.ndim() > 0 ? reg_param(weights.final_norm_weight) : UINT32_MAX;
 
-    QH::Emitter em{pg};
+    ::shelf::models::Emitter em{pg};
     const RT::RowwiseShapeKey hidden_key{hidden_size};
 
     RT::ValueId layer_input = em.value(hidden_size);
@@ -543,7 +543,7 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
         const auto& lp = layer_params[li];
         const std::string layer_prefix = "L" + std::to_string(li) + ".";
 
-        QH::HybridBlockLowering block;
+        ::shelf::qwen_backbone::HybridBlockLowering block;
         block.weight_input_norm = lp.input_norm;
         block.weight_post_norm = lp.post_norm;
         ::shelf::qwen_backbone::LayerGeometryInputs geometry_inputs;
@@ -597,8 +597,8 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
                                                         layer_input);
         }
 
-        const QH::HybridBlockOutput blk =
-            QH::emit_hybrid_block(em, hidden_key, block, layer_input, layer_prefix);
+        const ::shelf::qwen_backbone::HybridBlockOutput blk =
+            ::shelf::qwen_backbone::emit_hybrid_block(em, hidden_key, block, layer_input, layer_prefix);
 
         MoeFfnOutput ffn_out;
         status = emit_moe_ffn(em, plans[li], lw_idx, lp, lw.ffn, blk.post_norm,
@@ -624,7 +624,7 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
             return Status::unsupported("MoE lowering requires an unsharded lm_head", __FILE__,
                                        __LINE__);
         }
-        QH::HybridHeadLowering head;
+        ::shelf::qwen_backbone::HybridHeadLowering head;
         head.hidden_features = hidden_size;
         head.eps = eps;
         head.final_norm_param = final_norm_param;
@@ -632,7 +632,7 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
         head.lm_weight_index = lm_index;
         head.out_vocab = lmw->rows;
         head.tail_output_is_normed_hidden = mtp != nullptr;
-        QH::emit_hybrid_head(em, head, layer_input);
+        ::shelf::qwen_backbone::emit_hybrid_head(em, head, layer_input);
     }
 
     for (std::size_t t = 0; t < hidden_tap_values.size(); ++t) {

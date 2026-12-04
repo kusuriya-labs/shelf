@@ -2,7 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/common/qwen_backbone/qsa/indexer_lowering.h>
 #include <shelf/models/qwen4/model/config.h>
 

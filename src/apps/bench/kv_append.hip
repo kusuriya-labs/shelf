@@ -9,7 +9,7 @@
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/program/device_program.h>
 #include <shelf/runtime/program/program.h>
-#include <shelf/models/qwen35/runtime/selector_types.h>
+#include <shelf/runtime/selector_types.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp8.h>
 #include <hip/hip_runtime.h>

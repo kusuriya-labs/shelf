@@ -1,6 +1,6 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
 #include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
 #include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/runtime/program/program.h>
@@ -227,7 +227,7 @@ int main() {
 
     {
         const MW::MatrixWeight w = mxfp4_matrix(rows, cols, kp, experts);
-        const RT::WeightSlot s = shelf::qwen_hybrid::make_weight_slot(w);
+        const RT::WeightSlot s = shelf::qwen_backbone::make_weight_slot(w);
         check(s.experts == experts, "make_weight_slot carries the expert count");
         check(s.codes_batch_stride_bytes == w.codes_batch_stride_bytes,
               "make_weight_slot carries the codes batch stride");
@@ -239,7 +239,7 @@ int main() {
     }
     {
         const MW::MatrixWeight w = mxfp4_matrix(5120, 2048, 2048, 1u);
-        const RT::WeightSlot s = shelf::qwen_hybrid::make_weight_slot(w);
+        const RT::WeightSlot s = shelf::qwen_backbone::make_weight_slot(w);
         check(s.experts == 1u, "a dense weight slot has one expert");
         check(s.codes_batch_stride_bytes == 0u && s.scales_batch_stride_bytes == 0u,
               "a dense weight slot has no batch stride");

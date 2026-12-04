@@ -9,7 +9,6 @@
 
 namespace shelf {
 namespace qwen35 {
-namespace runtime {
 namespace {
 
 void count_loop_core_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc,
@@ -169,6 +168,5 @@ Result<ModelDefinition> build_model_definition(
     return ModelDefinition{std::move(input), std::move(exec_config)};
 }
 
-}  // namespace runtime
 }  // namespace qwen35
 }  // namespace shelf

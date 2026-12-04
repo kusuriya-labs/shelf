@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 #include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 #include <shelf/models/common/qwen_backbone/ple/lowering.h>

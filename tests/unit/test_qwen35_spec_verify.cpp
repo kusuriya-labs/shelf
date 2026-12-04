@@ -1,6 +1,6 @@
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/models/qwen35/runtime/spec_decode.h>
+#include <shelf/runtime/spec_decode.h>
 #include <shelf/runtime/spec_verify_options.h>
 
 #include <algorithm>

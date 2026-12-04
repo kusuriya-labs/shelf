@@ -6,7 +6,7 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/runtime/execution/row_bucket.h>
@@ -83,7 +83,7 @@ inline float bf16_bits_to_f32(uint16_t v) {
 // One walk of the same prompt: chunks are the token counts of consecutive batches, and the
 // hidden of every token row is kept in row order. A walk with all chunks of 1 row is the
 // reference a multi-row walk has to reproduce row by row.
-std::vector<uint16_t> run_walk(q35::Executor& ex, st::SequenceSlotPool& seq_pool,
+std::vector<uint16_t> run_walk(::shelf::runtime::Executor& ex, st::SequenceSlotPool& seq_pool,
                                st::GdnStatePool& gdn_pool, st::PagedKVPool& kv_pool,
                                hipStream_t stream, const std::vector<int32_t>& prompt,
                                const std::vector<uint32_t>& chunks, uint32_t max_tokens) {
@@ -100,7 +100,7 @@ std::vector<uint16_t> run_walk(q35::Executor& ex, st::SequenceSlotPool& seq_pool
     uint32_t off = 0u;
     for (const uint32_t len : chunks) {
         const bool decode = off > 0u && len == 1u;
-        auto out = q35::execute_batch(
+        auto out = ::shelf::runtime::execute_batch(
             ex, make_batch(seq, requests, prompt.data() + off, len, len,
                            decode ? rt::ExecutionClass::DECODE : rt::ExecutionClass::PREFILL),
             stream);
@@ -111,7 +111,7 @@ std::vector<uint16_t> run_walk(q35::Executor& ex, st::SequenceSlotPool& seq_pool
             (void)st::release_paged_sequence_state(seq, stream);
             return rows;
         }
-        q35::BatchExecutionOutput o = out.release();
+        ::shelf::runtime::BatchExecutionOutput o = out.release();
         if (o.token_hidden.data() == nullptr || o.token_hidden.ndim() < 2) {
             std::printf("FAIL: walk chunk %u at %u has no hidden rows\n", len, off);
             ++failed;
@@ -208,7 +208,7 @@ void run_case_set(const shelf::models::LoadedModel& model, shelf::gpu::GpuArena&
     st::GdnStatePool gdn_pool = gdn_pool_result.release();
     st::PagedKVPool kv_pool = kv_pool_result.release();
 
-    q35::ExecutorConfig ec2;
+    ::shelf::runtime::ExecutorConfig ec2;
     ec2.max_batch_rows = 16u;
     ec2.max_scheduled_requests = 1u;
     ec2.max_scheduled_output_rows = 16u;
@@ -219,7 +219,7 @@ void run_case_set(const shelf::models::LoadedModel& model, shelf::gpu::GpuArena&
         ++failed;
         return;
     }
-    q35::Executor ex = exec_result.release();
+    ::shelf::runtime::Executor ex = exec_result.release();
 
     const uint32_t tokens = static_cast<uint32_t>(prompt.size());
     std::printf("-- %s (layers: %s, %zu attn of %zu) --\n", dir.filename().c_str(),
@@ -263,7 +263,7 @@ void run_case_set(const shelf::models::LoadedModel& model, shelf::gpu::GpuArena&
         const double r = rel_l2_last_row(reference, got, hidden);
         check(r >= 0.0 && r < 5e-2, std::string(c.tag) + ": the last row moves with batching");
     }
-    (void)q35::executor_shutdown(ex);
+    (void)::shelf::runtime::executor_shutdown(ex);
 }
 
 int main() {

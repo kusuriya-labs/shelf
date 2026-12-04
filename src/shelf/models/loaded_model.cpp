@@ -1,3 +1,4 @@
+#include <shelf/models/qwen35/model/executor_definition.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
@@ -5,7 +6,7 @@
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
-#include <shelf/models/qwen35/runtime/executor_footprint.h>
+#include <shelf/models/qwen35/model/executor_footprint.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
@@ -332,7 +333,7 @@ std::size_t LoadedModel::prefix_capture_state_bytes(std::size_t capture_slots,
 }
 
 Result<shelf::runtime::ModelDefinition> LoadedModel::build_model_definition(
-    const shelf::qwen35::ExecutorConfig& config) const {
+    const shelf::runtime::ExecutorConfig& config) const {
     if (inkling2_ != nullptr)
         return Status::unsupported("inkling2: use create_inkling2_executor", __FILE__, __LINE__);
     if (hunyuan_ != nullptr) {
@@ -360,7 +361,7 @@ Result<shelf::runtime::ModelDefinition> LoadedModel::build_model_definition(
         auto prev = std::move(definition.value().post_create);
         auto cache = moe_cache_;
         definition.value().post_create = [prev = std::move(prev),
-                                          cache](shelf::qwen35::Executor& ex) -> Status {
+                                          cache](shelf::runtime::Executor& ex) -> Status {
             if (prev) {
                 Status st = prev(ex);
                 if (!st.ok()) return st;
@@ -372,10 +373,10 @@ Result<shelf::runtime::ModelDefinition> LoadedModel::build_model_definition(
         };
         return definition;
     }
-    shelf::qwen35::ExecutorConfig resolved = config;
+    shelf::runtime::ExecutorConfig resolved = config;
     resolved.exl3_linear_shape = exl3_linear_shape();
     if (dense_ != nullptr) {
-        return shelf::qwen35::runtime::build_model_definition(*dense_, resolved);
+        return shelf::qwen35::build_model_definition(*dense_, resolved);
     }
 
     if (config.tp != nullptr && config.tp->tp_size > 1u && config.tp->global_num_experts == 0u) {

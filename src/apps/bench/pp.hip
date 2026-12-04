@@ -10,9 +10,10 @@
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/runtime/decode_backend.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/core/status.h>
@@ -430,7 +431,7 @@ int run_pp(int argc, char** argv) {
             .offset = static_cast<std::size_t>(opts.tokens_offset), .dump = {}, .compare = {}}, *inkling.value());
     }
 
-    if (shelf::qwen35::runtime::semantic_timing_enabled() &&
+    if (::shelf::runtime::semantic_timing_enabled() &&
         (opts.tp != 1 || opts.perf_stats_output.empty())) {
         fprintf(stderr, "pp semantic timing requires TP=1 and --perf-stats-output\n");
         return 2;
@@ -505,13 +506,13 @@ int run_pp(int argc, char** argv) {
 
     hipStream_t stream = nullptr;
     std::unique_ptr<shelf::gpu::GpuMemoryManager> tp_memory;
-    std::unique_ptr<shelf::qwen35::runtime::TpCoordinator> tp_coordinator;
+    std::unique_ptr<::shelf::runtime::TpCoordinator> tp_coordinator;
     std::optional<shelf::gpu::GpuArena> tp1_arena;
     std::optional<shelf::models::LoadedModel> tp1_loaded;
     std::optional<shelf::state::SequenceSlotPool> tp1_seq_pool;
     std::optional<shelf::state::GdnStatePool> tp1_rec_pool;
     std::optional<shelf::state::PagedKVPool> tp1_kv_pool;
-    std::optional<shelf::qwen35::Executor> tp1_executor;
+    std::optional<::shelf::runtime::Executor> tp1_executor;
 
     if (opts.tp == 1) {
         hip_err = hipStreamCreate(&stream);
@@ -581,7 +582,7 @@ int run_pp(int argc, char** argv) {
         }
         tp1_kv_pool.emplace(kv_pool_result.release());
 
-        shelf::qwen35::ExecutorConfig exec_config;
+        ::shelf::runtime::ExecutorConfig exec_config;
         exec_config.max_batch_rows = exec_max_tokens;
         exec_config.max_scheduled_requests = 1;
         exec_config.max_context_tokens = required_seq_len;
@@ -596,7 +597,7 @@ int run_pp(int argc, char** argv) {
         }
         tp1_executor.emplace(exec_result.release());
     } else {
-        shelf::qwen35::runtime::TpCoordinatorConfig tp_cfg;
+        ::shelf::runtime::TpCoordinatorConfig tp_cfg;
         tp_cfg.model_dir = opts.model_dir;
         tp_cfg.devices = opts.devices;
         tp_cfg.max_batch_rows = exec_max_tokens;
@@ -626,7 +627,7 @@ int run_pp(int argc, char** argv) {
             fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
             return 1;
         }
-        auto tp_result = shelf::qwen35::runtime::TpCoordinator::create(tp_cfg);
+        auto tp_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
         if (!tp_result.ok()) {
             fprintf(stderr, "TpCoordinator::create failed: %s\n",
                 tp_result.status().message().c_str());
@@ -861,8 +862,8 @@ int run_pp(int argc, char** argv) {
             batch.num_verify_requests = 0;
             batch.num_prefill_requests = 1;
             const auto submit_start = host_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            shelf::qwen35::ExecuteBatchOptions single_options;
-            std::vector<shelf::qwen35::ExecuteBatchOptions> per_rank_options;
+            ::shelf::runtime::ExecuteBatchOptions single_options;
+            std::vector<::shelf::runtime::ExecuteBatchOptions> per_rank_options;
             if (ple_worker.has_value()) {
                 single_options.prepared_external_input = ple_current.data();
                 single_options.prepared_external_input_rows = chunk_len;
@@ -872,12 +873,12 @@ int run_pp(int argc, char** argv) {
                         single_options);
                 }
             }
-            auto st = [&]() -> shelf::Result<shelf::qwen35::BatchExecutionOutput> {
+            auto st = [&]() -> shelf::Result<::shelf::runtime::BatchExecutionOutput> {
                 if (tp_coordinator != nullptr)
                     return tp_coordinator->on_execute(
                         batch, per_rank_options.empty() ? nullptr
                                                        : per_rank_options.data());
-                return shelf::qwen35::execute_batch(executor, batch, stream,
+                return ::shelf::runtime::execute_batch(executor, batch, stream,
                                                     single_options);
             }();
             if (host_timing && measured)
@@ -888,7 +889,7 @@ int run_pp(int argc, char** argv) {
                         st.status().message().c_str());
                 return 1;
             }
-            shelf::qwen35::BatchExecutionOutput out = std::move(st.release());
+            ::shelf::runtime::BatchExecutionOutput out = std::move(st.release());
             (void)out;
             processed += chunk_len;
         }
@@ -973,19 +974,19 @@ int run_pp(int argc, char** argv) {
         if (run_once(run, false) != 0) return 1;
     }
 
-    shelf::qwen35::runtime::perf_stats_reset();
-    if (shelf::qwen35::runtime::semantic_timing_enabled())
-        shelf::qwen35::runtime::semantic_timing_begin(stream, 65536);
+    ::shelf::runtime::perf_stats_reset();
+    if (::shelf::runtime::semantic_timing_enabled())
+        ::shelf::runtime::semantic_timing_begin(stream, 65536);
     for (int run = 0; run < opts.runs; ++run) {
         if (run_once(run, true) != 0) return 1;
     }
     if (!opts.perf_stats_output.empty()) {
-        shelf::qwen35::runtime::perf_stats_dump(opts.perf_stats_output.c_str(), 0u);
-        if (shelf::qwen35::runtime::semantic_timing_enabled()) {
+        ::shelf::runtime::perf_stats_dump(opts.perf_stats_output.c_str(), 0u);
+        if (::shelf::runtime::semantic_timing_enabled()) {
             const auto slash = opts.perf_stats_output.find_last_of('/');
             const std::string path = (slash == std::string::npos ? std::string() :
                 opts.perf_stats_output.substr(0, slash + 1)) + "semantic_timing.csv";
-            shelf::qwen35::runtime::semantic_timing_end(stream, path.c_str());
+            ::shelf::runtime::semantic_timing_end(stream, path.c_str());
         }
     }
 

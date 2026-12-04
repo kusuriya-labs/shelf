@@ -1,16 +1,16 @@
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/runtime/executor_footprint.h>
-#include <shelf/models/qwen35/runtime/exl3_dense_workspace.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/models/qwen35/model/executor_footprint.h>
+#include <shelf/runtime/exl3_dense_workspace.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/program/program.h>
 
 #include <cstdio>
 #include <string>
 
 using shelf::qwen35::Qwen35TextConfig;
-using shelf::qwen35::ExecutorConfig;
-using shelf::qwen35::runtime::qwen35_executor_reserve_bytes;
-using shelf::qwen35::runtime::qwen35_padded_row_count;
+using ::shelf::runtime::ExecutorConfig;
+using shelf::qwen35::qwen35_executor_reserve_bytes;
+using shelf::runtime::padded_row_count;
 
 static int g_fail = 0;
 
@@ -55,8 +55,8 @@ int main() {
               qwen35_executor_reserve_bytes(rope64, text.ffn.intermediate_size, rope_config, 1u, false) + 256u,
           "reserve covers the 128-dimensional rotary frequency table");
 
-    check(qwen35_padded_row_count(512u) >= 512u, "row padding keeps the requested rows");
-    check(qwen35_padded_row_count(8192u) >= 8192u, "row padding covers the largest bucket");
+    check(::shelf::runtime::padded_row_count(512u) >= 512u, "row padding keeps the requested rows");
+    check(::shelf::runtime::padded_row_count(8192u) >= 8192u, "row padding covers the largest bucket");
 
     const std::size_t rows512 = qwen35_executor_reserve_bytes(text, text.ffn.intermediate_size, exec_config(512u, 4u, 0u), 1u, false);
     const std::size_t rows2048 = qwen35_executor_reserve_bytes(text, text.ffn.intermediate_size, exec_config(2048u, 4u, 0u), 1u, false);
@@ -97,7 +97,7 @@ int main() {
         text, text.ffn.intermediate_size, exec_config(4096u, 4u, 0u), 1u, true);
     check(exl3_4096 - rows4096 ==
               shelf::runtime::exl3_workspace_bytes(
-                  qwen35_padded_row_count(4096u)).total(),
+                  ::shelf::runtime::padded_row_count(4096u)).total(),
           "reserve adds the trellis staging term only when the model uses it");
 
     shelf::weights::Exl3LinearShape exl3_shape;
@@ -123,9 +123,9 @@ int main() {
     check(exl3_shaped <= exl3_4096, "a model-sized trellis shape does not grow the reserve");
     check(exl3_4096 - exl3_shaped ==
               shelf::runtime::exl3_workspace_bytes(
-                  qwen35_padded_row_count(4096u)).total() -
+                  ::shelf::runtime::padded_row_count(4096u)).total() -
                   shelf::runtime::exl3_workspace_bytes(
-                      qwen35_padded_row_count(4096u), exl3_shape).total(),
+                      ::shelf::runtime::padded_row_count(4096u), exl3_shape).total(),
           "the trellis term follows the model shape");
 
     const auto binding = [](::shelf::runtime::KernelId id) {
@@ -138,7 +138,7 @@ int main() {
         p.dispatches.push_back(binding(::shelf::runtime::KernelId::LINEAR_BF16));
         return p;
     }();
-    check(!shelf::qwen35::program_needs_exl3_workspace(plain_program),
+    check(!::shelf::runtime::program_needs_exl3_workspace(plain_program),
           "no trellis workspace for a program that never runs one");
     const ::shelf::runtime::Program trellis_program = [&binding] {
         ::shelf::runtime::Program p;
@@ -146,16 +146,16 @@ int main() {
         p.dispatches.push_back(binding(::shelf::runtime::KernelId::LINEAR_EXL3_INT8));
         return p;
     }();
-    check(shelf::qwen35::program_needs_exl3_workspace(trellis_program),
+    check(::shelf::runtime::program_needs_exl3_workspace(trellis_program),
           "trellis workspace for a program that runs one");
     ::shelf::runtime::ProgramSet plain;
     plain.programs[0] = plain_program;
-    check(!shelf::qwen35::program_set_needs_exl3_workspace(plain),
+    check(!::shelf::runtime::program_set_needs_exl3_workspace(plain),
           "no trellis workspace for a program set without one");
     ::shelf::runtime::ProgramSet trellis;
     trellis.programs[3] = plain_program;
     trellis.programs[7] = trellis_program;
-    check(shelf::qwen35::program_set_needs_exl3_workspace(trellis),
+    check(::shelf::runtime::program_set_needs_exl3_workspace(trellis),
           "trellis workspace when any bucket runs such a linear");
 
     ExecutorConfig wide_hidden_cfg = exec_config(512u, 4u, 1u);

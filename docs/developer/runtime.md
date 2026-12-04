@@ -15,7 +15,7 @@ ProgramSet
         ↓
 Executor (create_model_executor)
         ↓
-program_executor (private: src/shelf/models/qwen35/runtime/)
+program_executor (src/shelf/inference/execution/program_executor.hip)
         ↓
 model_dispatch_correctness (shelf::kernel, single launcher)
 ```
@@ -534,7 +534,7 @@ host-side request objectは解放しない。
 ## Prefix cache
 
 prefix cache は compute アプリが所有する `PrefixCache`
-（`shelf/models/qwen35/runtime/prefix_cache.h`）である。radix tree 上の
+（`shelf/runtime/prefix_cache.h`）である。radix tree 上の
 page 単位 prefix KV は active KV pool の page を共有し、GDN state と ring を
 VRAM の shadow slot に保持する。
 `ContinuousBatcher` が request admission 時に lookup・restore、

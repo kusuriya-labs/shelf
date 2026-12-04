@@ -1,5 +1,5 @@
 #include <shelf/runtime/dflash2_config.h>
-#include <shelf/models/qwen35/runtime/dflash2_footprint.h>
+#include <shelf/runtime/dflash2/dflash2_footprint.h>
 
 #include <cstdio>
 #include <string>

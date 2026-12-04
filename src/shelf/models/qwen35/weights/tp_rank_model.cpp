@@ -9,7 +9,6 @@
 
 namespace shelf {
 namespace qwen35 {
-namespace runtime {
 
 using ::shelf::weights::add_matrix_bytes;
 
@@ -93,7 +92,7 @@ public:
 
     Result<ModelDefinition> build_model_definition(
         const ExecutorConfig& config) const override {
-        return ::shelf::qwen35::runtime::build_model_definition(model_, config);
+        return ::shelf::qwen35::build_model_definition(model_, config);
     }
 
     const Qwen35Model* dense_model() const override { return &model_; }
@@ -108,7 +107,7 @@ private:
 
 }  // namespace
 
-Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_dense_tp_rank_model(
+Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
     const TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream) {
     Qwen35LoadOptions load_options(config.load_options);
     load_options.stage = config.pipeline_stage;
@@ -125,6 +124,5 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_dense_tp_rank_model
         model_result.release(), context_result.release(), config.pipeline_stage));
 }
 
-}  // namespace runtime
 }  // namespace qwen35
 }  // namespace shelf

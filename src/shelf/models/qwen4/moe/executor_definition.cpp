@@ -47,7 +47,7 @@ Result<runtime::ModelDefinition> build_model_definition(
     const auto state_layouts = qwen4::qwen4_state_pool_layouts(
         model.text_config(), options.max_context_tokens, options.stage);
 
-    q35::ExecutorModelInput input;
+    ::shelf::runtime::ExecutorModelInput input;
     input.model.geometry.hidden_size = cfg.hidden_size;
     input.model.geometry.vocab_size = cfg.vocab_size;
     input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
@@ -62,7 +62,7 @@ Result<runtime::ModelDefinition> build_model_definition(
     input.ple_conv_layers = state_layouts.ple_conv.num_ple_states;
     input.ple_conv_channels = state_layouts.ple_conv.channels;
 
-    q35::ExecutorConfig exec_config = config;
+    ::shelf::runtime::ExecutorConfig exec_config = config;
     exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
         static_cast<double>(cfg.attention_head_dim) * cfg.partial_rotary_factor);
     exec_config.rope.legacy_theta = cfg.rope_theta;
@@ -76,7 +76,7 @@ Result<runtime::ModelDefinition> build_model_definition(
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
 
-    q35::ModelDefinition definition;
+    ::shelf::runtime::ModelDefinition definition;
     definition.input = std::move(input);
     definition.config = std::move(exec_config);
     if (state_layouts.uses_ple_conv) {

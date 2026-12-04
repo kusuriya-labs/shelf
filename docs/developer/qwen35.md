@@ -5,7 +5,7 @@ Qwen3.5 の推論を実際に走らせる、ホスト側ランタイムから GP
 
 コード:
 
-- `src/shelf/models/qwen35/runtime/executor.hip`
+- `src/shelf/runtime/executor.hip`
 - `src/shelf/inference/execution/program_executor.hip`
 - `src/shelf/inference/execution/optimized_dispatch.hip`
 - `src/shelf/kernels/correctness/model_dispatch_correctness.hip`
@@ -503,7 +503,7 @@ Qwen35 の top-level load path は partition plan を
 
 ### 初期化 / バッチ
 
-- `src/shelf/models/qwen35/runtime/executor.hip`
+- `src/shelf/runtime/executor.hip`
   - `create_model_executor`
   - `submit_co_batch`
   - `complete_batch`

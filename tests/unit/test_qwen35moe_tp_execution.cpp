@@ -2,7 +2,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
@@ -173,12 +173,12 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
     }
     moe::Qwen35MoeModel model = model_result.release();
 
-    q35::ExecutorConfig ec;
+    ::shelf::runtime::ExecutorConfig ec;
     ec.max_batch_rows = 64u;
     ec.max_scheduled_requests = 1u;
     ec.max_scheduled_output_rows = 1u;
 
-    q35::Qwen35TensorParallelContext ctx;
+    ::shelf::runtime::TensorParallelContext ctx;
     if (tp_size > 1u) {
         auto ctx_result = moe::make_qwen35moe_tensor_parallel_context(config, tp_size, tp_rank,
                                                                      false);
@@ -236,7 +236,7 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
         return result;
     }
 
-    q35::ExecutorModelInput input;
+    ::shelf::runtime::ExecutorModelInput input;
     input.model.geometry.hidden_size = hybrid.hidden_size;
     input.model.geometry.vocab_size = hybrid.vocab_size;
     input.model.geometry.num_layers = static_cast<std::uint32_t>(hybrid.num_hidden_layers);
@@ -250,13 +250,13 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
     ec.kv.num_attention_layers = attn_layers;
     ec.gdn_key_heads = hybrid.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(hybrid.linear_num_key_heads) : 16u;
-    auto exec_result = q35::create_executor(std::move(input), seq_pool, gdn_pool, kv_pool, arena,
+    auto exec_result = ::shelf::runtime::create_executor(std::move(input), seq_pool, gdn_pool, kv_pool, arena,
                                             ec);
     if (!exec_result.ok()) {
         result.error = "create_executor: " + exec_result.status().message();
         return result;
     }
-    q35::Executor ex = exec_result.release();
+    ::shelf::runtime::Executor ex = exec_result.release();
     if (barrier != nullptr) ex.tp_barrier = barrier;
 
     result.plane_experts = model.weights().layers[0].ffn.expert_w13.experts;
@@ -291,7 +291,7 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
         }
     }
     std::vector<::shelf::runtime::ScheduledRequest> requests;
-    auto prefill = q35::execute_batch(ex, make_batch(sequence, requests, prompt.data(),
+    auto prefill = ::shelf::runtime::execute_batch(ex, make_batch(sequence, requests, prompt.data(),
                                                      static_cast<std::uint32_t>(prompt.size())),
                                       stream);
     if (!prefill.ok()) {
@@ -300,7 +300,7 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
         return result;
     }
     {
-        q35::BatchExecutionOutput out = prefill.release();
+        ::shelf::runtime::BatchExecutionOutput out = prefill.release();
         int32_t token = 0;
         if (out.sampled_tokens.ndim() > 0 && out.sampled_tokens.dim(0) > 0)
             (void)hipMemcpy(&token, out.sampled_tokens.data<int32_t>(), sizeof(int32_t),
@@ -322,14 +322,14 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
             }
         }
         std::vector<int32_t> one{result.tokens.back()};
-        auto decode = q35::execute_batch(ex, make_batch(sequence, requests, one.data(), 1u),
+        auto decode = ::shelf::runtime::execute_batch(ex, make_batch(sequence, requests, one.data(), 1u),
                                          stream);
         if (!decode.ok()) {
             result.error = "decode: " + decode.status().message();
             (void)st::release_paged_sequence_state(sequence, stream);
             return result;
         }
-        q35::BatchExecutionOutput out = decode.release();
+        ::shelf::runtime::BatchExecutionOutput out = decode.release();
         int32_t token = 0;
         if (out.sampled_tokens.ndim() > 0 && out.sampled_tokens.dim(0) > 0)
             (void)hipMemcpy(&token, out.sampled_tokens.data<int32_t>(), sizeof(int32_t),
@@ -338,7 +338,7 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
         download_row0(ex.logits, device, result.logits_row0);
     }
     (void)st::release_paged_sequence_state(sequence, stream);
-    (void)q35::executor_shutdown(ex);
+    (void)::shelf::runtime::executor_shutdown(ex);
     (void)hipStreamSynchronize(stream);
     result.ok = true;
     return result;

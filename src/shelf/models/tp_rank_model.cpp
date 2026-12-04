@@ -2,7 +2,8 @@
 #include <shelf/models/tp_group.h>
 
 #include <shelf/models/model_weights_factory.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/moe/tp_rank_model.h>
@@ -66,7 +67,7 @@ Status select_tp_rank_model(q35r::TpCoordinatorConfig& config) {
     }
     config.build_rank_model = classification.ffn == FfnKind::Moe
         ? &shelf::qwen35::moe::build_tp_rank_model
-        : &shelf::qwen35::runtime::build_dense_tp_rank_model;
+        : &shelf::qwen35::build_tp_rank_model;
     return Status::make_ok();
 }
 

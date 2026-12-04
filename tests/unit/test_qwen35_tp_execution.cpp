@@ -3,9 +3,10 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/quantization/manifest/crc32.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -43,10 +44,10 @@ using shelf::qwen35::Qwen35Model;
 using shelf::qwen35::Qwen35ModelWeights;
 using shelf::qwen35::Qwen35TextConfig;
 using shelf::state::SequenceSlotPool;
-using shelf::qwen35::Executor;
-using shelf::qwen35::ExecutorConfig;
+using ::shelf::runtime::Executor;
+using ::shelf::runtime::ExecutorConfig;
 using shelf_test::create_model_executor;
-using shelf::qwen35::executor_shutdown;
+using ::shelf::runtime::executor_shutdown;
 using shelf::kernel::KVCacheDType;
 using shelf::runtime::ContinuousBatcher;
 using shelf::runtime::ContinuousBatcherConfig;

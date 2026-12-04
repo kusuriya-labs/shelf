@@ -109,23 +109,25 @@ tensor_parallel_context）と `models/tp_rank_model.h` / `models/pipeline_stage_
 の family 中立 interface を参照できる。ただし具体 family は参照できない。
 これを `tests/unit/test_architecture_boundaries.cpp` が静的に検証する。
 
-### 型 alias ヘッダ
+### 型 alias ヘッダの廃止
 
-実行編成が共通層へ移ったため、`models/qwen35/runtime/**` の一部は
-共通型を dense family の名前で再公開する alias ヘッダになっている。
+`models/qwen35/runtime/**` と `common/qwen_hybrid/` の forwarding 専用ヘッダは
+Gate 9 で削除した。呼び出し側は共通型の正本を直接 include する。
 
-| alias ヘッダ | 実体 |
+| 削除した facade | 正本 |
 | --- | --- |
-| `models/qwen35/runtime/executor.h` | `shelf::runtime::Executor` / `ExecutorConfig` / `RuntimeModelView` など |
-| `models/qwen35/runtime/tensor_parallel.h` | `shelf::runtime::TpCoordinator` / `TpRankRuntime` / `TpRankRuntimeConfig` など |
-| `models/qwen35/runtime/pipeline_parallel.h` | `shelf::runtime::PipelineStageRuntime` / `PipelineParallelCoordinator` など |
+| `models/qwen35/runtime/executor.h` | `shelf/runtime/executor.h` ほか |
+| `models/qwen35/runtime/tensor_parallel.h` | `shelf/runtime/tp/tensor_parallel.h` |
+| `models/qwen35/runtime/pipeline_parallel.h` | `shelf/runtime/tp/pipeline_parallel.h` |
+| `models/qwen35/runtime/{dflash2_*,gdn_spec_history,prefix_cache,selector_types,spec_decode,exl3_dense_workspace}.h` | `shelf/runtime/**` |
+| `models/common/qwen_hybrid/{block_lowering,emitter,geometry_check,head_lowering,weight_slot}.h` | `models/common/qwen_backbone/**` または `models/common/emitter.h` |
 
-参照だけを再公開する alias ヘッダ（`continuous_batcher.h`、`execution_types.h`、
-`runtime_request.h`、`scheduling_types.h`、`token_budget_scheduler.h`、
-`tp_batch_hook.h`、`dflash2_session_pool.h`、`common/qwen_hybrid/executor.h`）は削除し、
-呼び出し側は `shelf::runtime::*` / `shelf::state::*` を直接使う。
-
-apps と family 固有コードは alias 経由で共通型を扱う。
+`qwen35::runtime` namespace も廃止し、Dense の builder は `qwen35::build_tp_rank_model` /
+`qwen35::build_pipeline_stage_model` / `qwen35::build_model_definition` を持つ。
+MoE 側は `qwen35::moe::build_tp_rank_model` / `qwen35::moe::build_model_definition` で
+対称である。`qwen35::qwen35_executor_reserve_bytes` だけは config → geometry の
+family adapter として残す（正本は `shelf::runtime::executor_reserve_bytes`）。
+`tests/unit/test_architecture_boundaries.cpp` が facade の再出現を拒否する。
 実装そのものは `runtime/**` に置き、同じ型を 2 箇所で定義しない。
 
 ### ターゲットの対応

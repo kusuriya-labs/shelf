@@ -5,7 +5,7 @@
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
 #include <shelf/models/qwen4/exp/model.h>
@@ -169,7 +169,7 @@ public:
     // Resolves the family definition once. All Single GPU, rank and stage entry points share
     // this producer and hand the result to the shared plan_executor.
     Result<shelf::runtime::ModelDefinition> build_model_definition(
-        const shelf::qwen35::ExecutorConfig& config) const;
+        const shelf::runtime::ExecutorConfig& config) const;
 
     const shelf::inkling2::ModelWeights& inkling2_weights() const noexcept { return *inkling2_; }
     Result<shelf::inkling2::Executor> create_inkling2_executor(

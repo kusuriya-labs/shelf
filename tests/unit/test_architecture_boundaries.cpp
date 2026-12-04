@@ -719,6 +719,42 @@ void check_family_include_graph(const fs::path& root) {
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2"});
 
+    // The old qwen35::runtime facade carried ~200 re-exports of the neutral runtime types.
+    // Gate 9 removed it; the family now names shelf::runtime directly.
+    for (const auto& dir : {root / "include/shelf/models/qwen35",
+                            root / "src/shelf/models/qwen35"}) {
+        for (const auto& file : scan(dir)) {
+            const std::string code = code_only(read_file(file));
+            for (const char* needle : {"qwen35::runtime", "namespace runtime {"}) {
+                if (contains(code, needle)) {
+                    fail(file.string() + std::string(" uses the removed facade ") + needle);
+                }
+            }
+            ++passed;
+        }
+    }
+    if (fs::exists(root / "include/shelf/models/qwen35/runtime")) {
+        fail("include/shelf/models/qwen35/runtime is a removed facade directory");
+    } else {
+        ++passed;
+    }
+    if (fs::exists(root / "src/shelf/models/qwen35/runtime")) {
+        fail("src/shelf/models/qwen35/runtime is a removed facade directory");
+    } else {
+        ++passed;
+    }
+    // The forwarding-only qwen_hybrid headers are gone; callers name the canonical owner.
+    for (const char* gone : {"block_lowering", "emitter", "geometry_check", "head_lowering",
+                             "weight_slot"}) {
+        const std::string path =
+            std::string("include/shelf/models/common/qwen_hybrid/") + gone + ".h";
+        if (fs::exists(root / path)) {
+            fail(path + " is a forwarding-only alias header");
+        } else {
+            ++passed;
+        }
+    }
+
     // The Qwen4 body weight / layer wiring stays independent of the FFN module.
     for (const auto& file : {root / "include/shelf/models/qwen4/model/layer_lowering.h",
                              root / "src/shelf/models/qwen4/model/layer_lowering.cpp",

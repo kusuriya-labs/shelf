@@ -3,8 +3,10 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/loaded_model.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
-#include <shelf/models/qwen35/runtime/pipeline_parallel.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
+#include <shelf/models/qwen35/weights/pipeline_stage_model.h>
+#include <shelf/runtime/tp/pipeline_parallel.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/tp/tp_rank_model.h>
 #include <shelf/runtime/tp/pipeline_stage_model.h>
@@ -142,7 +144,7 @@ int main() {
     rank_config.tp_size = 1u;
     rank_config.tp_rank = 0u;
     rank_config.device_id = 0;
-    auto rank_model = shelf::qwen35::runtime::build_dense_tp_rank_model(
+    auto rank_model = shelf::qwen35::build_tp_rank_model(
         rank_config, gpu_arena, stream);
     check(rank_model.ok(), "dense rank model");
     if (!rank_model.ok()) {
@@ -157,7 +159,7 @@ int main() {
     check(rank_plan.ok(), "rank plan");
     if (!rank_plan.ok()) return 1;
 
-    auto stage_model = shelf::qwen35::runtime::build_dense_pipeline_stage_model(
+    auto stage_model = shelf::qwen35::build_pipeline_stage_model(
         root.string(), rt::PipelineStage{}, gpu_arena, stream, {});
     check(stage_model.ok(), "dense stage model");
     if (!stage_model.ok()) {

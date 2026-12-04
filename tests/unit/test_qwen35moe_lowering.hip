@@ -1,4 +1,4 @@
-#include <shelf/models/qwen35/runtime/executor_footprint.h>
+#include <shelf/models/qwen35/model/executor_footprint.h>
 #include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/moe/model/executor_footprint.h>
@@ -424,12 +424,12 @@ int main() {
     check(grouped_reserve >= grouped_actual,
           "the MoE grouped footprint term covers the group-row allocations");
 
-    q35::ExecutorConfig reserve_config;
+    ::shelf::runtime::ExecutorConfig reserve_config;
     reserve_config.max_batch_rows = kBucketTokens;
     reserve_config.max_scheduled_requests = 4u;
     reserve_config.target_hidden_tap_count = 0u;
     const std::size_t reserve =
-        q35::runtime::qwen35_executor_reserve_bytes(config,
+        shelf::qwen35::qwen35_executor_reserve_bytes(config,
             static_cast<std::size_t>(config.ffn.shared_expert_intermediate_size),
             reserve_config, 1u, false) + grouped_reserve;
     std::printf("fixture reserve %zu B vs program workspace %zu B\n", reserve,

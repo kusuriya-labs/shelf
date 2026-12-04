@@ -1,5 +1,5 @@
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
 #include <shelf/models/qwen4/model/qsa_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
@@ -121,7 +121,7 @@ int main() {
               graph.states[0].state_index == 2u,
           "QSA indexer registers one key state");
 
-    rt::WeightSlot slot = shelf::qwen_hybrid::make_weight_slot(qk);
+    rt::WeightSlot slot = shelf::qwen_backbone::make_weight_slot(qk);
     const rt::WeightSlot slots[1] = {slot};
     rt::WeightTableView weights_view{slots, 1u};
     rt::StaticParameterSlot parameters[3] = {};
@@ -258,11 +258,11 @@ int main() {
         check(mask_after_indexer, "QSA block mask is produced before the attention");
 
         const rt::WeightSlot qsa_slots[5] = {
-            shelf::qwen_hybrid::make_weight_slot(q_proj),
-            shelf::qwen_hybrid::make_weight_slot(k_proj),
-            shelf::qwen_hybrid::make_weight_slot(v_proj),
-            shelf::qwen_hybrid::make_weight_slot(o_proj),
-            shelf::qwen_hybrid::make_weight_slot(qk),
+            shelf::qwen_backbone::make_weight_slot(q_proj),
+            shelf::qwen_backbone::make_weight_slot(k_proj),
+            shelf::qwen_backbone::make_weight_slot(v_proj),
+            shelf::qwen_backbone::make_weight_slot(o_proj),
+            shelf::qwen_backbone::make_weight_slot(qk),
         };
         rt::WeightTableView qsa_weights_view{qsa_slots, 5u};
         rt::StaticParameterSlot qsa_parameters[4] = {};

@@ -8,8 +8,8 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/runtime/executor.h>
-#include <shelf/models/qwen35/runtime/gdn_spec_history.h>
+#include <shelf/runtime/executor.h>
+#include <shelf/runtime/gdn_spec_history.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
 #include <hip/hip_runtime.h>
@@ -229,7 +229,7 @@ double rel_l2_f32(const std::vector<float>& a, const std::vector<float>& b) {
 }
 
 bool read_logits_and_tokens(
-    const q35::BatchExecutionOutput& out,
+    const ::shelf::runtime::BatchExecutionOutput& out,
     uint32_t rows,
     uint32_t vocab,
     std::vector<float>& logits,
@@ -311,7 +311,7 @@ int main() {
     auto gdn_pool = gdn_pool_res.release();
     auto kv_pool = kv_pool_res.release();
 
-    q35::ExecutorConfig cfg;
+    ::shelf::runtime::ExecutorConfig cfg;
     cfg.max_batch_rows = 16u;
     cfg.max_scheduled_requests = 1u;
     cfg.max_scheduled_output_rows = 8u;
@@ -369,11 +369,11 @@ int main() {
         auto seq_sp = seq_sp_res.release();
 
         std::vector<rt::ScheduledRequest> reqs;
-        auto p_ar = q35::execute_batch(
+        auto p_ar = ::shelf::runtime::execute_batch(
             ex, make_batch(seq_ar, reqs, prompt.data(), static_cast<uint32_t>(prompt.size()), 1u,
                            rt::ExecutionClass::PREFILL),
             stream);
-        auto p_sp = q35::execute_batch(
+        auto p_sp = ::shelf::runtime::execute_batch(
             ex, make_batch(seq_sp, reqs, prompt.data(), static_cast<uint32_t>(prompt.size()), 1u,
                            rt::ExecutionClass::PREFILL),
             stream);
@@ -412,7 +412,7 @@ int main() {
                              stream) == hipSuccess,
               "snapshot gdn rec");
 
-        q35::ExecuteBatchOptions opts;
+        ::shelf::runtime::ExecuteBatchOptions opts;
         opts.gdn_spec_history = rt::gdn_spec_history_view(gdn_hist, kVerifyRows);
         opts.gdn_compact.delta = compact_delta;
         opts.gdn_compact.k = compact_k;
@@ -422,7 +422,7 @@ int main() {
         opts.gdn_compact.a_layer_stride = aper;
         opts.gdn_compact.defer_state_store = 1u;
 
-        auto sp_res = q35::execute_batch(
+        auto sp_res = ::shelf::runtime::execute_batch(
             ex, make_batch(seq_sp, reqs, batch_tokens.data(), kVerifyRows, kVerifyRows,
                            rt::ExecutionClass::SPEC_VERIFY),
             stream, opts);
@@ -440,7 +440,7 @@ int main() {
         std::vector<float> ar_logits_seq(kept * kVocab);
         std::vector<int32_t> ar_tokens_seq(kept);
         for (uint32_t step = 0u; step < kept; ++step) {
-            auto dec = q35::execute_batch(
+            auto dec = ::shelf::runtime::execute_batch(
                 ex, make_batch(seq_ar, reqs, &batch_tokens[step], 1u, 1u,
                                rt::ExecutionClass::DECODE),
                 stream);
@@ -497,9 +497,9 @@ int main() {
               "rollback_sequence_append");
 
         const int32_t next_tok = ar_tokens_seq.back();
-        auto n_ar = q35::execute_batch(
+        auto n_ar = ::shelf::runtime::execute_batch(
             ex, make_batch(seq_ar, reqs, &next_tok, 1u, 1u, rt::ExecutionClass::DECODE), stream);
-        auto n_sp = q35::execute_batch(
+        auto n_sp = ::shelf::runtime::execute_batch(
             ex, make_batch(seq_sp, reqs, &next_tok, 1u, 1u, rt::ExecutionClass::DECODE), stream);
         check(n_ar.ok() && n_sp.ok(), "post-rollback next DECODE step");
         if (n_ar.ok() && n_sp.ok()) {
@@ -519,7 +519,7 @@ int main() {
     }
 
     check(rt::shutdown_gdn_spec_history(gdn_hist).ok(), "shutdown_gdn_spec_history");
-    check(q35::executor_shutdown(ex).ok(), "executor_shutdown");
+    check(::shelf::runtime::executor_shutdown(ex).ok(), "executor_shutdown");
     check(gpu_arena.shutdown().ok(), "arena_shutdown");
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     fs::remove_all(root, ec);

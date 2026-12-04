@@ -5,7 +5,7 @@
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
@@ -53,7 +53,7 @@ struct Bundle {
 };
 
 static bool make_bundle(
-    shelf::qwen35::Executor& ex,
+    ::shelf::runtime::Executor& ex,
     DFlash2Executor& draft,
     const DFlash2Config& config,
     shelf::state::SequenceSlotPool& seq_pool,
@@ -226,12 +226,12 @@ int main() {
     shelf::state::GdnStatePool gdn_pool = gdn_pool_result.release();
     shelf::state::PagedKVPool kv_pool = kv_pool_result.release();
 
-    std::array<uint32_t, shelf::qwen35::kMaxTargetHiddenTaps> taps{};
+    std::array<uint32_t, ::shelf::runtime::kMaxTargetHiddenTaps> taps{};
     for (uint32_t t = 0; t < tap_count; ++t) {
         taps[t] = static_cast<uint32_t>(config.target_layer_ids[t]);
     }
 
-    shelf::qwen35::ExecutorConfig ec;
+    ::shelf::runtime::ExecutorConfig ec;
     ec.max_batch_rows = 2048u;
     ec.max_scheduled_requests = 2u;
     ec.max_scheduled_output_rows = 2u * block_rows;
@@ -241,7 +241,7 @@ int main() {
         shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
     check(exec_result.ok(), "target executor create");
     if (!exec_result.ok()) return 1;
-    shelf::qwen35::Executor ex = exec_result.release();
+    ::shelf::runtime::Executor ex = exec_result.release();
 
     DFlash2ExecutorConfig draft_cfg;
     draft_cfg.max_rows = block_rows;

@@ -6,7 +6,7 @@
 #include <shelf/models/qwen35/dflash2/context_state.h>
 #include <shelf/models/qwen35/dflash2/executor.h>
 #include <shelf/models/qwen35/dflash2/weights.h>
-#include <shelf/models/qwen35/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/tp_proposal.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -265,7 +265,7 @@ inline RunResult run_dflash2_tp2(const DFlash2Options& opts) {
         std::min<std::size_t>(o.taps.size(), static_cast<std::size_t>(kMaxTargetHiddenTaps)));
     config.load_options.verify_quantized_payload_crc = o.verify_crc;
 
-    config.build_rank_model = &build_dense_tp_rank_model;
+    config.build_rank_model = &build_tp_rank_model;
     auto memory_result = gpu::GpuMemoryManager::create(config.devices, o.arena_bytes);
     if (!memory_result.ok()) {
         result.error = "dflash2 memory manager: " + memory_result.status().message();

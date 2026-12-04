@@ -5,7 +5,7 @@
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/model/config.h>
@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    q35::ExecutorModelInput input;
+    ::shelf::runtime::ExecutorModelInput input;
     input.model.geometry.hidden_size = mtp_config.hidden_size;
     input.model.geometry.vocab_size = mtp_config.vocab_size;
     input.model.geometry.num_layers = static_cast<std::uint32_t>(
@@ -194,7 +194,7 @@ int main(int argc, char** argv) {
     input.model.embed_tokens = &weights.embed_tokens;
     input.lowered = lowered.release();
 
-    q35::ExecutorConfig exec_config;
+    ::shelf::runtime::ExecutorConfig exec_config;
     exec_config.max_batch_rows = 8u;
     exec_config.max_scheduled_requests = 1u;
     exec_config.max_scheduled_output_rows = 1u;
@@ -216,13 +216,13 @@ int main(int argc, char** argv) {
     exec_config.kv.num_attention_layers = 1u;
     exec_config.gdn_key_heads = mtp_config.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(mtp_config.linear_num_key_heads) : 16u;
-    auto executor = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+    auto executor = ::shelf::runtime::create_executor(std::move(input), slots.value(), gdn.value(),
                                          kv.value(), arena, exec_config);
     if (!executor.ok()) {
         std::fprintf(stderr, "executor: %s\n", executor.status().message().c_str());
         return 1;
     }
-    q35::Executor ex = executor.release();
+    ::shelf::runtime::Executor ex = executor.release();
     if (ex.input_mask.data() != nullptr) {
         std::size_t mask_bytes = 0u;
         if (ex.input_mask.required_span_bytes(mask_bytes).ok() && mask_bytes != 0u) {
@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
 
     std::vector<::shelf::runtime::ScheduledRequest> requests;
     const std::vector<int32_t> tokens{248041, 77091, 279, 2614};
-    auto out = q35::execute_batch(
+    auto out = ::shelf::runtime::execute_batch(
         ex, make_batch(sequence.value(), requests, tokens, 1u), stream);
     if (!out.ok()) {
         std::fprintf(stderr, "execute: %s\n", out.status().message().c_str());
@@ -285,7 +285,7 @@ int main(int argc, char** argv) {
     }
     check(wide_nonzero, "MTP wide residual is non-zero");
 
-    (void)q35::executor_shutdown(ex);
+    (void)::shelf::runtime::executor_shutdown(ex);
     (void)st::release_paged_sequence_state(sequence.value(), stream);
     (void)hipStreamSynchronize(stream);
     (void)hipStreamDestroy(stream);
