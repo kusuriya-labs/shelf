@@ -2,9 +2,9 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/model_weights_factory.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
-#include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/weights/matrix_weight.h>
@@ -24,7 +24,7 @@
 
 namespace fs = std::filesystem;
 namespace q35 = shelf::qwen35;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 namespace models = shelf::models;
 
 namespace {

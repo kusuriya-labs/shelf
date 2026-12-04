@@ -3,9 +3,9 @@
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
-#include <shelf/models/qwen35moe/weights/moe_tensor_parallel_plan.h>
-#include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/moe_tensor_parallel_plan.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 
 #include <hip/hip_runtime.h>
 
@@ -26,7 +26,7 @@
 namespace fs = std::filesystem;
 namespace q35 = shelf::qwen35;
 namespace qhy = shelf::qwen_hybrid;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 using namespace moe_expert_fixture;
 
 namespace {

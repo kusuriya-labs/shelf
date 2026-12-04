@@ -6,9 +6,9 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/runtime/executor.h>
-#include <shelf/models/qwen35moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35moe/weights/moe_ffn_weights.h>
-#include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
+#include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/moe/weights/moe_ffn_weights.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/scheduling_types.h>
@@ -27,7 +27,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 namespace q35 = shelf::qwen35;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;

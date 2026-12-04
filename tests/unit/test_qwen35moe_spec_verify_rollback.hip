@@ -87,7 +87,7 @@ bool write_spec_moe_fixture(const fs::path& dir) {
             const auto push = [&](const char* projection, std::size_t rows, std::size_t cols,
                                   std::uint32_t seed) {
                 const std::string base =
-                    shelf::qwen35moe::moe_expert_tensor_name(layer, e, projection, false);
+                    shelf::qwen35::moe::moe_expert_tensor_name(layer, e, projection, false);
                 planned.push_back({base, shelf::io::SType::U8, {rows, cols / 2u},
                                    make_codes(rows, cols / 2u, seed, true)});
                 planned.push_back({base + "_scale", shelf::io::SType::U8, {rows, cols / 32u},

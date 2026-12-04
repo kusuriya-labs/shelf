@@ -5,7 +5,7 @@
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -83,7 +83,7 @@ ModelFamily model_family(const LoadedModelWeights& loaded) noexcept {
     if (std::holds_alternative<shelf::hunyuan_dense::ModelWeights>(loaded))
         return ModelFamily::HunyuanDense;
     if (std::holds_alternative<shelf::plamo3::ModelWeights>(loaded)) return ModelFamily::Plamo3;
-    return std::holds_alternative<shelf::qwen35moe::Qwen35MoeModelWeights>(loaded)
+    return std::holds_alternative<shelf::qwen35::moe::Qwen35MoeModelWeights>(loaded)
         ? ModelFamily::Moe
         : ModelFamily::Dense;
 }
@@ -138,7 +138,7 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
         classification.ffn = FfnKind::Dense;
         return classification;
     }
-    auto experts = shelf::qwen35moe::read_declared_num_experts(model_dir);
+    auto experts = shelf::qwen35::moe::read_declared_num_experts(model_dir);
     if (!experts.ok()) return experts.status();
     auto ple = shelf::qwen_hybrid::has_text_config_key(model_dir, "ple_layer_ids");
     if (!ple.ok()) return ple.status();
@@ -225,16 +225,16 @@ Result<LoadedModelWeights> load_model_weights(
                     "a model with grouped experts has no pipeline stage weight load", __FILE__,
                     __LINE__);
             }
-            shelf::qwen35moe::Qwen35MoeLoadOptions moe_options;
+            shelf::qwen35::moe::Qwen35MoeLoadOptions moe_options;
             static_cast<shelf::weights::ModelLoadOptions&>(moe_options) =
                 static_cast<const shelf::weights::ModelLoadOptions&>(options);
             moe_options.load_mtp_layers = options.load_mtp_layers;
-            auto config = shelf::qwen35moe::read_qwen35_moe_text_config(model_dir);
+            auto config = shelf::qwen35::moe::read_qwen35_moe_text_config(model_dir);
             if (!config.ok()) return config.status();
-            auto weights = shelf::qwen35moe::load_qwen35moe_weights(model_dir, arena, stream,
+            auto weights = shelf::qwen35::moe::load_qwen35moe_weights(model_dir, arena, stream,
                                                                     moe_options);
             if (!weights.ok()) return weights.status();
-            Status valid = shelf::qwen35moe::validate_qwen35moe_weights(weights.value(),
+            Status valid = shelf::qwen35::moe::validate_qwen35moe_weights(weights.value(),
                                                                         config.value());
             if (!valid.ok()) return valid;
             return LoadedModelWeights{weights.release()};

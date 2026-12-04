@@ -1,6 +1,6 @@
 #include <shelf/models/qwen35/weights/tensor_parallel_plan.h>
-#include <shelf/models/qwen35moe/weights/moe_tensor_parallel_plan.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/moe_tensor_parallel_plan.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/weights/tensor_partition.h>
 
 #include <cstdint>
@@ -14,8 +14,8 @@ using shelf::weights::TensorPartitionRange;
 using shelf::weights::validate_tensor_partition_plan;
 using shelf::qwen35::Qwen35TextConfig;
 using shelf::qwen35::build_qwen35_tensor_partition_plan;
-using shelf::qwen35moe::Qwen35MoeTextConfig;
-using shelf::qwen35moe::build_qwen35moe_tensor_partition_plan;
+using shelf::qwen35::moe::Qwen35MoeTextConfig;
+using shelf::qwen35::moe::build_qwen35moe_tensor_partition_plan;
 
 namespace {
 

@@ -1,13 +1,13 @@
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 
 #include <cstdio>
 #include <string>
 
-using shelf::qwen35moe::build_moe_expert_group_plan;
-using shelf::qwen35moe::MoeExpertProjection;
-using shelf::qwen35moe::moe_expert_tensor_count;
-using shelf::qwen35moe::moe_expert_tensor_name;
-using shelf::qwen35moe::Qwen35MoeTextConfig;
+using shelf::qwen35::moe::build_moe_expert_group_plan;
+using shelf::qwen35::moe::MoeExpertProjection;
+using shelf::qwen35::moe::moe_expert_tensor_count;
+using shelf::qwen35::moe::moe_expert_tensor_name;
+using shelf::qwen35::moe::Qwen35MoeTextConfig;
 
 namespace {
 

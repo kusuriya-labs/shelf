@@ -210,7 +210,6 @@ void check_no_server_deps(const fs::path& root) {
 }
 
 // The libraries one CMake target links, as written in cmake/targets.cmake. The marker ends
-// in a space so shelf_qwen35 does not match the shelf_qwen35moe clause.
 std::vector<std::string> linked_targets(const std::string& text, const std::string& target) {
     std::vector<std::string> out;
     const std::string marker = "target_link_libraries(" + target + " ";
@@ -249,23 +248,16 @@ void check_cmake_target_edges(const fs::path& root) {
         const char* forbidden;
     };
     const std::vector<EdgeRule> forbidden_edges = {
-        {"shelf_qwen35", "shelf_qwen35moe"},
-        {"shelf_qwen35moe", "shelf_qwen35"},
         {"shelf_qwen_hybrid", "shelf_qwen35"},
-        {"shelf_qwen_hybrid", "shelf_qwen35moe"},
         {"shelf_weights", "shelf_qwen35"},
-        {"shelf_weights", "shelf_qwen35moe"},
         {"shelf_runtime", "shelf_qwen35"},
-        {"shelf_runtime", "shelf_qwen35moe"},
         {"shelf_engine", "shelf_qwen35"},
         {"shelf_engine", "shelf_qwen35_runtime"},
-        {"shelf_engine", "shelf_qwen35moe"},
         {"shelf_engine", "shelf_qwen4exp"},
         {"shelf_engine", "shelf_plamo3"},
         {"shelf_engine", "shelf_hunyuan_dense"},
         {"shelf_mtp", "shelf_qwen35"},
         {"shelf_mtp", "shelf_qwen35_runtime"},
-        {"shelf_mtp", "shelf_qwen35moe"},
         {"shelf_mtp", "shelf_qwen4exp"},
         {"shelf_mtp", "shelf_plamo3"},
         {"shelf_mtp", "shelf_hunyuan_dense"},
@@ -274,12 +266,10 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_inference_execution", "shelf_qwen_hybrid"},
         {"shelf_inference_state", "shelf_qwen_hybrid"},
         {"shelf_moe", "shelf_qwen35"},
-        {"shelf_moe", "shelf_qwen35moe"},
         {"shelf_moe", "shelf_qwen4_hybrid"},
         {"shelf_moe", "shelf_qwen4exp"},
         {"shelf_moe", "shelf_qwen4moe"},
         {"shelf_qwen_backbone", "shelf_qwen35"},
-        {"shelf_qwen_backbone", "shelf_qwen35moe"},
         {"shelf_qwen_backbone", "shelf_qwen35_runtime"},
         {"shelf_qwen_backbone", "shelf_qwen4exp"},
         {"shelf_qwen_backbone", "shelf_qwen4moe"},
@@ -288,7 +278,6 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_qwen_backbone", "shelf_models"},
         {"shelf_qwen_backbone", "shelf_engine"},
         {"shelf_model_common", "shelf_qwen35"},
-        {"shelf_model_common", "shelf_qwen35moe"},
         {"shelf_model_common", "shelf_qwen35_runtime"},
         {"shelf_model_common", "shelf_qwen4exp"},
         {"shelf_model_common", "shelf_qwen4moe"},
@@ -340,8 +329,9 @@ void check_cmake_target_edges(const fs::path& root) {
         }
     }
 
-    // Both families build on the shared hybrid target rather than on each other.
-    for (const char* family : {"shelf_qwen35", "shelf_qwen35moe"}) {
+    // The Qwen35 target builds on the shared hybrid target.
+    {
+        const char* family = "shelf_qwen35";
         bool hybrid = false;
         for (const auto& lib : linked_targets(text, family)) {
             if (lib == "shelf_qwen_hybrid") hybrid = true;
@@ -363,7 +353,6 @@ void check_cmake_target_edges(const fs::path& root) {
     for (const auto& lib : app_links) {
         if (lib == "shelf_engine") engine_link = true;
         if (lib == "shelf" || lib == "shelf_models" || lib == "shelf_qwen35" ||
-            lib == "shelf_qwen35_runtime" || lib == "shelf_qwen35moe" ||
             lib == "shelf_qwen4exp" || lib == "shelf_plamo3" ||
             lib == "shelf_hunyuan_dense") {
             fail("shelf-compute links " + lib + " directly");
@@ -424,8 +413,8 @@ void check_family_definition_only(const fs::path& root) {
     };
     for (const auto& dir : {root / "include/shelf/models/qwen35",
                             root / "src/shelf/models/qwen35",
-                            root / "include/shelf/models/qwen35moe",
-                            root / "src/shelf/models/qwen35moe",
+                            root / "include/shelf/models/qwen35/moe",
+                            root / "src/shelf/models/qwen35/moe",
                             root / "include/shelf/models/qwen4exp",
                             root / "src/shelf/models/qwen4exp",
                             root / "include/shelf/models/qwen4moe",
@@ -444,8 +433,8 @@ void check_family_definition_only(const fs::path& root) {
 
 void check_compute_app_boundaries(const fs::path& root) {
     const std::vector<std::string> forbidden_headers = {
-        "shelf/models/qwen35", "shelf/models/qwen35moe",
-        "shelf/models/qwen4exp", "shelf/models/plamo3", "shelf/models/hunyuan_dense",
+        "shelf/models/qwen35", "shelf/models/qwen4exp", "shelf/models/plamo3",
+        "shelf/models/hunyuan_dense",
         "shelf/models/loaded_model.h",
         "shelf/models/tp_rank_model.h", "shelf/models/pipeline_stage_model.h",
         "shelf/runtime/executor.h", "shelf/runtime/tp/tensor_parallel.h",
@@ -453,7 +442,7 @@ void check_compute_app_boundaries(const fs::path& root) {
     const std::vector<const char*> forbidden_code = {
         "qwen35::", "Qwen35", "qwen4exp::", "Qwen4Exp", "plamo3::", "Plamo3",
         "hunyuan_dense::", "HunyuanDense",
-        "qwen35moe", "runtime::Executor", "runtime::TpCoordinator",
+        "runtime::Executor", "runtime::TpCoordinator",
         "TpRankRuntime", "PipelineStageRuntime", "LoadedModel", "hipStream_t",
         "hipMalloc", "hipMemcpy",
     };
@@ -485,8 +474,8 @@ void check_engine_boundaries(const fs::path& root) {
         "xgrammar", "XGrammar",
     };
     const std::vector<const char*> forbidden_family = {
-        "shelf/models/qwen35", "shelf/models/qwen35moe",
-        "shelf/models/qwen4exp", "shelf/models/plamo3", "shelf/models/hunyuan_dense",
+        "shelf/models/qwen35", "shelf/models/qwen4exp", "shelf/models/plamo3",
+        "shelf/models/hunyuan_dense",
         "qwen35::", "Qwen35",
         "qwen4exp::", "Qwen4Exp", "plamo3::", "Plamo3",
         "hunyuan_dense::", "HunyuanDense",
@@ -620,25 +609,22 @@ int main() {
         root / "include/shelf/models/qwen35",
         root / "src/shelf/models/qwen35",
     };
-    for (const auto& dir : qwen35_dirs) {
-        scan_clean(dir, {"qwen35moe", "Qwen35Moe", "MoE", "moe"});
-    }
-    const std::vector<fs::path> qwen35moe_dirs = {
-        root / "include/shelf/models/qwen35moe",
-        root / "src/shelf/models/qwen35moe",
-    };
-    for (const auto& dir : qwen35moe_dirs) {
-        scan_clean(dir, {"models/qwen35/", "shelf::qwen35::", "qwen35::", "Qwen35TextConfig",
-                         "Qwen35MtpWeights", "DenseFfnConfig", "DenseFfnWeights",
-                         "quantized_model_body"});
+    // qwen35/moe is the MoE module of the same family: it may use qwen35's config and
+    // weight vocabulary, but it may not reach into the qwen35 model lowering or the dense
+    // FFN weights.
+    for (const auto& dir : {root / "include/shelf/models/qwen35/moe",
+                            root / "src/shelf/models/qwen35/moe"}) {
+        scan_clean(dir, {"Qwen35TextConfig", "Qwen35MtpWeights", "DenseFfnConfig",
+                         "DenseFfnWeights", "quantized_model_body",
+                         "models/qwen35/model/lower_to_primitives"});
     }
 
     // A family keeps no runtime/ directory: the Definition producer lives in model/ and the
     // rank / stage loaders in weights/. None of them owns an Executor or a state pool.
     for (const auto& dir : {root / "include/shelf/models/qwen4exp",
                             root / "src/shelf/models/qwen4exp",
-                            root / "include/shelf/models/qwen35moe",
-                            root / "src/shelf/models/qwen35moe",
+                            root / "include/shelf/models/qwen35/moe",
+                            root / "src/shelf/models/qwen35/moe",
                             root / "include/shelf/models/qwen4moe",
                             root / "src/shelf/models/qwen4moe"}) {
         for (const auto& file : scan(dir)) {

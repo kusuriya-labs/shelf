@@ -1,8 +1,8 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35moe/weights/tp_rank_model.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/state/gdn_state_pool.h>
@@ -28,7 +28,7 @@
 namespace q35 = shelf::qwen35;
 namespace q35r = shelf::qwen35::runtime;
 namespace qhy = shelf::qwen_hybrid;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 namespace mods = shelf::models;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;
@@ -368,7 +368,7 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
 
     q35r::TpRankRuntimeConfig config;
     config.model_dir = model_dir;
-    config.build_rank_model = &shelf::qwen35moe::build_tp_rank_model;
+    config.build_rank_model = &shelf::qwen35::moe::build_tp_rank_model;
     config.tp_size = tp_size;
     config.tp_rank = tp_rank;
     config.device_id = device;

@@ -24,7 +24,7 @@ shelf_models          shelf_runtime / shelf_inference
   family policy
       ↓
 family層
-  qwen35 (Dense)   qwen35moe (Moe)   qwen4exp (Qwen4Exp)   qwen4moe (Qwen4Moe)   plamo3   hunyuan_dense
+  qwen35 (Dense + moe/)   qwen4exp (Qwen4Exp)   qwen4moe (Qwen4Moe)   plamo3   hunyuan_dense
       ↓                                            ↓
 shelf_qwen35_runtime                          shelf_mtp
   dense の model adapter / Definition producer /  family中立の MTP drafter runtime
@@ -90,7 +90,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/models/common/drafter/**` | `shelf::drafter` |
 | `shelf/models/common/moe/**` | `shelf::moe` |
 | `shelf/models/qwen35/**` | `shelf::qwen35`（下位: `runtime` / `dflash2`） |
-| `shelf/models/qwen35moe/**` | `shelf::qwen35moe` |
+| `shelf/models/qwen35/moe/**` | `shelf::qwen35::moe` |
 | `shelf/models/common/qwen4_hybrid/**` | `shelf::qwen4_hybrid` |
 | `shelf/models/qwen4exp/**` | `shelf::qwen4exp` |
 | `shelf/models/qwen4moe/**` | `shelf::qwen4moe` |
@@ -182,9 +182,10 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   `count_layer_topology`。GDN state pool・KV pool・TP plan・apps は全部これを使う
 - `shelf_qwen35` は dense FFN を持つ Qwen35（config・weight・lowering・TP・MTP）。
   `shelf_qwen_hybrid` と `shelf_dflash2` に依存し、他の family には依存しない
-- `shelf_qwen35moe` は routed expert を持つ Qwen35 MoE（config 契約・expert plan・
+- `shelf_qwen35/moe` は routed expert を持つ Qwen35 MoE module（config 契約・expert plan・
   rank-3 expert loader・MoE FFN の weight 保持・routed expert の host offload）。
-  `shelf_qwen_hybrid` と `shelf_moe` に依存し、`shelf_qwen35` には依存しない
+  `shelf_qwen35` の source list に含まれ、namespace は `shelf::qwen35::moe`。
+  独立した CMake target を持たない
 - `shelf_moe` は family 中立な routed expert residency cache。model は
   `moe::ExpertResidency` で自分の expert plane（VRAM と pinned host の対）と
   slot map / route freq を記述し、cache は checkpoint の種類を知らずに
@@ -235,7 +236,6 @@ weights loader（`shelf_weights`）の依存は下方向のみ:
 shelf_weights        -> shelf_quant_format / shelf_quant_bundle / shelf_quant_reference / shelf_io / shelf_core / shelf_gpu
 shelf_qwen_hybrid    -> shelf_weights + shelf_io + shelf_quant_bundle
 shelf_qwen35         -> shelf_qwen_hybrid + shelf_dflash2 (+ shelf_weights / shelf_io / shelf_quant_* / shelf_inference_state / shelf_runtime)
-shelf_qwen35moe      -> shelf_moe + shelf_qwen_hybrid (+ shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu)
 shelf_moe            -> shelf_weights / shelf_gpu / shelf_core
 shelf_qwen4_hybrid   -> shelf_moe + shelf_qwen_hybrid (+ shelf_io / shelf_quant_format / shelf_quant_reference / shelf_runtime)
 shelf_qwen4exp       -> shelf_qwen4_hybrid (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu / shelf_quant_ngram)
@@ -246,12 +246,12 @@ shelf_model_common   -> shelf_runtime / shelf_weights / shelf_core
 ```
 
 `models/common/qwen_backbone` の実装は `shelf_qwen_backbone` に 1 回だけ登録し、
-`shelf_qwen35` / `shelf_qwen35moe` / `shelf_qwen4_hybrid` が link する。
+`shelf_qwen35` / `shelf_qwen4_hybrid` が link する。
 `shelf_qwen_backbone` から具体 family への link は `test_architecture_boundaries` が
 拒否する。
 
 ```text
-    qwen35 (dense FFN)   qwen35moe (MoE FFN)   qwen4exp (EXL3/MXFP4)   qwen4moe (FP8)
+    qwen35 (dense FFN)   qwen35/moe (MoE FFN)   qwen4exp (EXL3/MXFP4)   qwen4moe (FP8)
               \                 |                    /                  /
                v                v                   v                  v
                     common/qwen4_hybrid (Qwen4 text config / PLE / Qwen4 lowering)

@@ -5,11 +5,11 @@
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
-#include <shelf/models/qwen35moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_model.h>
-#include <shelf/models/qwen35moe/model/tensor_parallel_context.h>
-#include <shelf/models/qwen35moe/weights/moe_tensor_parallel_plan.h>
-#include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
+#include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
+#include <shelf/models/qwen35/moe/model/tensor_parallel_context.h>
+#include <shelf/models/qwen35/moe/weights/moe_tensor_parallel_plan.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 #include <shelf/runtime/tp/tp_barrier_group.h>
 #include <shelf/runtime/tp/tp_transports.h>
 
@@ -30,7 +30,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 namespace q35 = shelf::qwen35;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;

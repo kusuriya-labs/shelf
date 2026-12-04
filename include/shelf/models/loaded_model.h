@@ -7,7 +7,7 @@
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_model.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_model.h>
 #include <shelf/models/qwen4moe/model/qwen4moe_model.h>
 #include <shelf/models/common/moe/expert_cache.h>
@@ -55,7 +55,7 @@ public:
         bool load_mtp = false, const std::string& mtp_dir = {});
 
     static LoadedModel borrow(const shelf::qwen35::Qwen35Model& model);
-    static LoadedModel borrow(const shelf::qwen35moe::Qwen35MoeModel& model);
+    static LoadedModel borrow(const shelf::qwen35::moe::Qwen35MoeModel& model);
     static LoadedModel borrow(const shelf::qwen4exp::Qwen4ExpModel& model);
     static LoadedModel borrow(const shelf::qwen4moe::Qwen4MoeModel& model);
 
@@ -99,7 +99,7 @@ public:
 
     // Null unless the model's FFN runs on grouped expert rows.
     [[nodiscard]]
-    const shelf::qwen35moe::Qwen35MoeModel* moe_model() const noexcept {
+    const shelf::qwen35::moe::Qwen35MoeModel* moe_model() const noexcept {
         return moe_;
     }
 
@@ -223,12 +223,12 @@ private:
     };
     std::unique_ptr<PlamoModel> plamo_;
     std::unique_ptr<shelf::qwen35::Qwen35Model> owns_dense_;
-    std::unique_ptr<shelf::qwen35moe::Qwen35MoeModel> owns_moe_;
+    std::unique_ptr<shelf::qwen35::moe::Qwen35MoeModel> owns_moe_;
     std::unique_ptr<shelf::qwen4exp::Qwen4ExpModel> owns_qwen4exp_;
     std::unique_ptr<shelf::qwen4moe::Qwen4MoeModel> owns_qwen4moe_;
     std::shared_ptr<shelf::moe::ExpertCache> moe_cache_;
     const shelf::qwen35::Qwen35Model* dense_ = nullptr;
-    const shelf::qwen35moe::Qwen35MoeModel* moe_ = nullptr;
+    const shelf::qwen35::moe::Qwen35MoeModel* moe_ = nullptr;
     const shelf::qwen4exp::Qwen4ExpModel* qwen4exp_ = nullptr;
     const shelf::qwen4moe::Qwen4MoeModel* qwen4moe_ = nullptr;
 };

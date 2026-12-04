@@ -1,9 +1,9 @@
 #include <shelf/models/qwen35/runtime/executor_footprint.h>
 #include <shelf/runtime/parallel/stage_range.h>
-#include <shelf/models/qwen35moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35moe/model/executor_footprint.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
-#include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
+#include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/moe/model/executor_footprint.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
@@ -23,7 +23,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 namespace q35 = shelf::qwen35;
 namespace rt = shelf::runtime;
 namespace qmx = shelf::quantization::mxfp4;

@@ -12,16 +12,16 @@
 namespace shelf {
 namespace qwen35 {
 class Qwen35Model;
-}
-namespace qwen35moe {
+namespace moe {
 class Qwen35MoeModel;
-}
+}  // namespace moe
+}  // namespace qwen35
 namespace qwen4exp {
 class Qwen4ExpModel;
-}
+}  // namespace qwen4exp
 namespace qwen4moe {
 class Qwen4MoeModel;
-}
+}  // namespace qwen4moe
 }  // namespace shelf
 
 namespace shelf::models {
@@ -31,7 +31,7 @@ public:
     using shelf::runtime::TpRankModel::TpRankModel;
 
     virtual const shelf::qwen35::Qwen35Model* dense_model() const { return nullptr; }
-    virtual const shelf::qwen35moe::Qwen35MoeModel* grouped_model() const { return nullptr; }
+    virtual const shelf::qwen35::moe::Qwen35MoeModel* grouped_model() const { return nullptr; }
     virtual const shelf::qwen4exp::Qwen4ExpModel* qwen4exp_model() const { return nullptr; }
     virtual const shelf::qwen4moe::Qwen4MoeModel* qwen4moe_model() const { return nullptr; }
 };

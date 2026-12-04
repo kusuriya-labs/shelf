@@ -8,9 +8,9 @@
 #include <shelf/models/qwen35/runtime/executor_footprint.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/pipeline_stage_model.h>
-#include <shelf/models/qwen35moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35moe/model/executor_footprint.h>
-#include <shelf/models/qwen35moe/weights/tp_rank_model.h>
+#include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/moe/model/executor_footprint.h>
+#include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
@@ -203,7 +203,7 @@ Result<LoadedModel> LoadedModel::load(
         return out;
     }
     if (classification.checkpoint == CheckpointContract::Qwen35Moe) {
-        shelf::qwen35moe::Qwen35MoeLoadOptions options;
+        shelf::qwen35::moe::Qwen35MoeLoadOptions options;
         options.mtp_dir = mtp_dir;
         options.verify_quantized_payload_crc = verify_payload_crc;
         options.load_mtp_layers = load_mtp;
@@ -211,11 +211,11 @@ Result<LoadedModel> LoadedModel::load(
             options.moe_host_experts =
                 static_cast<std::uint32_t>(std::strtoul(host_experts, nullptr, 10));
         }
-        auto loaded = shelf::qwen35moe::Qwen35MoeModel::load_from_safetensors(
+        auto loaded = shelf::qwen35::moe::Qwen35MoeModel::load_from_safetensors(
             model_dir, arena, stream, options);
         if (!loaded.ok()) return loaded.status();
         out.owns_moe_ =
-            std::make_unique<shelf::qwen35moe::Qwen35MoeModel>(loaded.release());
+            std::make_unique<shelf::qwen35::moe::Qwen35MoeModel>(loaded.release());
         out.moe_ = out.owns_moe_.get();
         return out;
     }
@@ -237,7 +237,7 @@ LoadedModel LoadedModel::borrow(const shelf::qwen35::Qwen35Model& model) {
     return out;
 }
 
-LoadedModel LoadedModel::borrow(const shelf::qwen35moe::Qwen35MoeModel& model) {
+LoadedModel LoadedModel::borrow(const shelf::qwen35::moe::Qwen35MoeModel& model) {
     LoadedModel out;
     out.moe_ = &model;
     return out;
@@ -295,7 +295,7 @@ shelf::weights::Exl3LinearShape LoadedModel::exl3_linear_shape() const {
         return shelf::qwen4exp::exl3_linear_shape(qwen4exp_->weights());
     }
     if (moe_ != nullptr) {
-        return shelf::qwen35moe::exl3_linear_shape(moe_->weights());
+        return shelf::qwen35::moe::exl3_linear_shape(moe_->weights());
     }
     if (dense_ != nullptr) {
         return shelf::qwen35::exl3_linear_shape(dense_->weights());
@@ -383,7 +383,7 @@ Result<shelf::runtime::ModelDefinition> LoadedModel::build_model_definition(
             "expert range: the expert planes are not part of the matrix partition contract",
             __FILE__, __LINE__);
     }
-    return qwen35moe::build_moe_model_definition(*moe_, resolved);
+    return qwen35::moe::build_moe_model_definition(*moe_, resolved);
 }
 
 Result<shelf::inkling2::Executor> LoadedModel::create_inkling2_executor(
@@ -425,8 +425,8 @@ MtpExecutorTerms mtp_executor_terms(const LoadedModel& model, std::size_t rows,
         const auto& moe = *model.moe_model();
         terms.token_row_intermediate = moe.text_config().ffn.shared_expert_intermediate_size;
         terms.grouped_executor_bytes =
-            shelf::qwen35moe::moe_executor_grouped_bytes(moe.text_config(), rows);
-        terms.exl3_linear_workspace = shelf::qwen35moe::uses_exl3_linear(moe.weights());
+            shelf::qwen35::moe::moe_executor_grouped_bytes(moe.text_config(), rows);
+        terms.exl3_linear_workspace = shelf::qwen35::moe::uses_exl3_linear(moe.weights());
     } else {
         terms.token_row_intermediate = model.dense_model()->text_config().ffn.intermediate_size;
         terms.exl3_linear_workspace =
@@ -559,7 +559,7 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
         return input;
     }
     if (moe_ != nullptr) {
-        auto lowered = shelf::qwen35moe::lower_qwen35_moe_mtp_to_primitives(
+        auto lowered = shelf::qwen35::moe::lower_qwen35_moe_mtp_to_primitives(
             moe_->text_config(), moe_->weights(), options.rope_profile.attention_factor,
             lm_head_override);
         if (!lowered.ok()) return lowered.status();

@@ -1,6 +1,6 @@
 #include <shelf/io/safetensors_reader.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -20,10 +20,10 @@ namespace fs = std::filesystem;
 using namespace moe_expert_fixture;
 using shelf::io::SType;
 using shelf::io::StTensorSpec;
-using shelf::qwen35moe::build_moe_expert_group_plan;
-using shelf::qwen35moe::MoeExpertGroupPlan;
-using shelf::qwen35moe::MoeExpertProjection;
-using shelf::qwen35moe::MoeExpertTensorSource;
+using shelf::qwen35::moe::build_moe_expert_group_plan;
+using shelf::qwen35::moe::MoeExpertGroupPlan;
+using shelf::qwen35::moe::MoeExpertProjection;
+using shelf::qwen35::moe::MoeExpertTensorSource;
 
 namespace {
 
@@ -179,7 +179,7 @@ int main() {
     check(write_fixture(f, root / "mxfp4"), "fixture written");
 
     {
-        auto cfg = shelf::qwen35moe::read_qwen35_moe_text_config((root / "mxfp4").string());
+        auto cfg = shelf::qwen35::moe::read_qwen35_moe_text_config((root / "mxfp4").string());
         check(cfg.ok(),
               "the fixture config.json is accepted by the MoE reader: " +
                   (cfg.ok() ? "" : cfg.status().message()));

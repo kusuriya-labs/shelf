@@ -6,10 +6,10 @@
 // w13 inside the exact fold band while w2 falls outside it.
 #include <shelf/core/memory/types.h>
 #include <shelf/io/safetensors_writer.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35moe/weights/moe_expert_load.h>
-#include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35/moe/weights/moe_expert_load.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 
 #include <cstdint>
 #include <cstring>
@@ -62,7 +62,7 @@ inline constexpr std::uint32_t kPoisonBlock = 1u;
 
 struct Fixture {
     fs::path dir;
-    shelf::qwen35moe::Qwen35MoeTextConfig config;
+    shelf::qwen35::moe::Qwen35MoeTextConfig config;
     // Canonical on-disk payload per tensor name, exactly as written.
     std::map<std::string, std::vector<std::uint8_t>> codes;
     std::map<std::string, std::vector<std::uint8_t>> scales;
@@ -73,10 +73,10 @@ struct Fixture {
     bool mtp = false;
 };
 
-inline shelf::qwen35moe::Qwen35MoeTextConfig text_config(
+inline shelf::qwen35::moe::Qwen35MoeTextConfig text_config(
     std::uint32_t shared_inter = kInter, std::uint32_t inter = kInter,
     bool all_attention = false, std::size_t vocab = kVocab) {
-    shelf::qwen35moe::Qwen35MoeTextConfig c;
+    shelf::qwen35::moe::Qwen35MoeTextConfig c;
     c.vocab_size = vocab;
     c.hidden_size = kHidden;
     c.num_hidden_layers = kLayers;
@@ -275,8 +275,8 @@ inline void add_model_level_tensors(std::vector<PlannedTensor>& planned,
 // experts as one fused bf16 rank-3 tensor per plane (gate rows first).
 inline void add_mtp_tensors(std::vector<PlannedTensor>& planned, Fixture& f,
                             std::uint32_t shared_inter, std::uint32_t inter) {
-    const std::string layer = shelf::qwen35moe::moe_mtp_layer_prefix();
-    const std::string mlp = shelf::qwen35moe::moe_mtp_mlp_prefix();
+    const std::string layer = shelf::qwen35::moe::moe_mtp_layer_prefix();
+    const std::string mlp = shelf::qwen35::moe::moe_mtp_mlp_prefix();
 
     planned.push_back({"mtp.pre_fc_norm_embedding.weight", shelf::io::SType::BF16, {kHidden},
                        make_bf16(kHidden, 211u)});
@@ -350,7 +350,7 @@ inline bool write_fixture(Fixture& f, const fs::path& dir, bool with_nan_byte = 
             const auto push = [&](const char* projection, std::size_t rows, std::size_t cols,
                                   std::uint32_t seed, bool dead_first_row, bool with_high_byte) {
                 const std::string base =
-                    shelf::qwen35moe::moe_expert_tensor_name(layer, e, projection, false);
+                    shelf::qwen35::moe::moe_expert_tensor_name(layer, e, projection, false);
                 std::vector<std::uint8_t> codes = make_codes(rows, cols / 2u, seed, dead_first_row);
                 std::vector<std::uint8_t> scales =
                     make_scales(rows, cols / 32u, seed, dead_first_row, with_high_byte,
@@ -412,14 +412,14 @@ inline std::vector<std::string> expert_names(std::size_t layer) {
     std::vector<std::string> names;
     for (std::uint32_t e = 0; e < kExperts; ++e) {
         for (const char* projection : {"down_proj", "gate_proj", "up_proj"})
-            names.push_back(shelf::qwen35moe::moe_expert_tensor_name(layer, e, projection, false));
+            names.push_back(shelf::qwen35::moe::moe_expert_tensor_name(layer, e, projection, false));
     }
     return names;
 }
 
 // Logical names of one layer's non-expert mlp tensors.
 inline std::vector<std::string> mlp_aux_names(std::size_t layer) {
-    return shelf::qwen35moe::moe_aux_tensor_names(layer);
+    return shelf::qwen35::moe::moe_aux_tensor_names(layer);
 }
 
 }  // namespace moe_expert_fixture
