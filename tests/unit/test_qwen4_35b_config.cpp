@@ -8,12 +8,14 @@
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/model_weights_factory.h>
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_model.h>
-#include <shelf/models/qwen4exp/runtime/executor_footprint.h>
-#include <shelf/models/qwen4exp/runtime/ple_input.h>
-#include <shelf/models/qwen4exp/weights/ple_table.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/ple_geometry.h>
+#include <shelf/models/qwen4/model/megakernel_eligibility.h>
+#include <shelf/models/qwen4/exp/model.h>
+#include <shelf/models/qwen4/model/executor_footprint.h>
+#include <shelf/models/common/qwen_backbone/ple/input.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -159,10 +161,10 @@ shelf::weights::MatrixWeight make_empty_host(std::uint32_t rows, std::uint32_t c
     return w;
 }
 
-shelf::qwen4exp::Qwen4ExpHyperConnectionWeights make_hyper(std::uint32_t hc, std::uint32_t lowrank,
+shelf::qwen4::Qwen4HyperConnectionWeights make_hyper(std::uint32_t hc, std::uint32_t lowrank,
                                                             std::uint32_t hidden) {
     const std::uint32_t width = hc * hidden;
-    shelf::qwen4exp::Qwen4ExpHyperConnectionWeights w;
+    shelf::qwen4::Qwen4HyperConnectionWeights w;
     w.input_mix_down = make_matrix(lowrank, width);
     w.input_mix_up = make_matrix(width, lowrank);
     w.block_inject = make_matrix(hc, width);
@@ -181,7 +183,7 @@ void test_config_and_policy(const fs::path& root) {
     check(probed.ok() && probed.value() == shelf::models::ModelFamily::Qwen4Exp,
           "probe_model_dir classifies Qwen4-35B-A3B as Qwen4Exp");
 
-    auto parsed = shelf::qwen4exp::read_qwen4exp_text_config(model_dir.string());
+    auto parsed = shelf::qwen4::read_qwen4_text_config(model_dir.string());
     check(parsed.ok(), "read_qwen4exp_text_config parses Qwen4-35B-A3B");
     if (parsed.ok()) {
         const auto& c = parsed.value();
@@ -232,7 +234,7 @@ void test_config_and_policy(const fs::path& root) {
         auto bad_json = nlohmann::json::parse(make_qwen4_35b_config_json());
         bad_json["text_config"]["ple_embed_dim"] = 1281;
         std::ofstream(bad_ple_dir / "config.json") << bad_json.dump();
-        auto bad_cfg = shelf::qwen4exp::read_qwen4exp_text_config(bad_ple_dir.string());
+        auto bad_cfg = shelf::qwen4::read_qwen4_text_config(bad_ple_dir.string());
         check(!bad_cfg.ok() && bad_cfg.status().code() == shelf::Status::Code::invalid_argument,
               "non-divisible ple_embed_dim=1281 is rejected");
 
@@ -244,7 +246,7 @@ void test_config_and_policy(const fs::path& root) {
         q38_json["text_config"]["hidden_size"] = 2560;
         q38_json["text_config"]["ple_embed_dim"] = 2560;
         std::ofstream(q38_dir / "config.json") << q38_json.dump();
-        auto q38_cfg = shelf::qwen4exp::read_qwen4exp_text_config(q38_dir.string());
+        auto q38_cfg = shelf::qwen4::read_qwen4_text_config(q38_dir.string());
         check(q38_cfg.ok() && q38_cfg.value().ple.embed_dim == 2560u &&
                   q38_cfg.value().ple.head_dim == 160u,
               "Qwen3.8-Flash-Next 160-element PLE config has zero regression");
@@ -397,7 +399,7 @@ void test_config_and_policy(const fs::path& root) {
 }
 
 void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
-    shelf::qwen4exp::Qwen4ExpTextConfig config;
+    shelf::qwen4::Qwen4TextConfig config;
     config.vocab_size = 248320u;
     config.hidden_size = 2048u;
     config.ple.layer_ids = {2u};
@@ -409,7 +411,7 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
     config.ple.split_ngram_parts = 4u;
     config.ple.eos_token_id = 248044;
 
-    auto sizes = shelf::qwen4exp::qwen4exp_ple_head_vocab_sizes(config).value();
+    auto sizes = shelf::qwen4::qwen4_ple_head_vocab_sizes(config).value();
     check(sizes.size() == 16u, "16 ngram heads");
 
     // 1. Ngram4/5 table with row_width = 128 and PleInputRuntime(hidden = 2048)
@@ -462,13 +464,13 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
     std::ofstream(ngram_dir / "ngram_manifest.json") << nq::serialize_manifest(manifest).value();
 
     setenv("SHELF_PLE_HOT_CACHE_GIB", "0.001", 1);
-    auto model_res = shelf::qwen4exp::Qwen4ExpModel::adopt({}, config, ngram_dir.string());
+    auto model_res = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, ngram_dir.string());
     check(model_res.ok() && model_res.value().ple_table(), "adopt Ngram PLE head_dim=128");
     if (model_res.ok() && model_res.value().ple_table()) {
         const auto& table = *model_res.value().ple_table();
         check(table.row_width() == 128u && table.head_count() == 16u,
               "PleTable row_width == 128, head_count == 16");
-        auto rt_ple = shelf::qwen4exp::PleInputRuntime::create(model_res.value().ple_table(), 2048u);
+        auto rt_ple = shelf::qwen_backbone::PleInputRuntime::create(model_res.value().ple_table(), 2048u);
         const std::vector<std::int32_t> tokens = {10, 20};
         shelf::state::PagedSequenceState seq{};
         seq.slot = 0u;
@@ -499,7 +501,7 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
     // 2. FP8 E4M3 sharded index table with row_width = 128 (split_ngram_parts = 4)
     const fs::path fp8_dir = root / "ple_128_fp8";
     fs::create_directories(fp8_dir);
-    const std::size_t padded_rows = shelf::qwen4exp::qwen4exp_ple_padded_rows(config).value();
+    const std::size_t padded_rows = shelf::qwen4::qwen4_ple_padded_rows(config).value();
     const std::size_t shard_rows = padded_rows / 4u;
     check(shard_rows * 4u == padded_rows, "padded_rows divides split_ngram_parts");
     const std::string shard_file = "ple_fp8.safetensors";
@@ -531,7 +533,10 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
     std::ofstream(fp8_dir / "model.safetensors.index.json")
         << nlohmann::json{{"weight_map", weight_map}}.dump();
 
-    auto fp8_table = shelf::qwen4exp::PleTable::load(fp8_dir.string(), config);
+    const auto fp8_geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
+    check(fp8_geometry.ok(), "make_qwen4_ple_geometry");
+    auto fp8_table = shelf::qwen_backbone::PleTable::load(fp8_dir.string(),
+                                                          fp8_geometry.value());
     check(fp8_table.ok(), "PleTable::load loads row_width=128 FP8 shards");
     if (fp8_table.ok()) {
         check(fp8_table.value().row_width() == 128u, "FP8 table row_width == 128");
@@ -542,7 +547,7 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
 }
 
 void test_qwen4_35b_full_lowering_and_mtp() {
-    shelf::qwen4exp::Qwen4ExpTextConfig config;
+    shelf::qwen4::Qwen4TextConfig config;
     config.vocab_size = 248320u;
     config.hidden_size = 2048u;
     config.num_hidden_layers = 40u;
@@ -585,11 +590,12 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     const std::uint32_t q_feat = 16u * 256u;                // 4096
     const std::uint32_t kv_feat = 2u * 256u;                // 512
 
-    shelf::qwen4exp::Qwen4ExpRankWeights weights;
+    shelf::qwen4::exp::Qwen4ExpRankWeights weights;
     weights.embed_tokens = make_matrix(248320u, H);
     weights.lm_head = make_matrix(248320u, H);
     weights.mixer = make_hyper(4u, 256u, H);
     weights.layers.resize(40u);
+    weights.ffn.resize(40u);
     for (std::uint32_t li = 0; li < 40u; ++li) {
         auto& l = weights.layers[li];
         l.attn_hyper_connection = make_hyper(4u, 256u, H);
@@ -608,18 +614,19 @@ void test_qwen4_35b_full_lowering_and_mtp() {
             l.attention.o_proj = make_matrix(H, q_feat);
             l.attention.index_qk_proj = make_matrix(5u * 128u, H);
         }
-        l.mlp.router = make_matrix(256u, H);
-        l.mlp.shared_gate = make_matrix(1u, H);
-        l.mlp.shared_gate_proj = make_matrix(512u, H);
-        l.mlp.shared_up_proj = make_matrix(512u, H);
-        l.mlp.shared_down_proj = make_matrix(H, 512u);
-        l.mlp.gate_experts = make_experts(512u, H, 256u);
-        l.mlp.up_experts = make_experts(512u, H, 256u);
-        l.mlp.down_experts = make_experts(H, 512u, 256u);
-        l.mlp.experts = {256u, 256u, 0u};
-        l.mlp.gate_experts_host = make_empty_host(512u, H);
-        l.mlp.up_experts_host = make_empty_host(512u, H);
-        l.mlp.down_experts_host = make_empty_host(H, 512u);
+        auto& f = weights.ffn[li];
+        f.router = make_matrix(256u, H);
+        f.shared_gate = make_matrix(1u, H);
+        f.shared_gate_proj = make_matrix(512u, H);
+        f.shared_up_proj = make_matrix(512u, H);
+        f.shared_down_proj = make_matrix(H, 512u);
+        f.gate_experts = make_experts(512u, H, 256u);
+        f.up_experts = make_experts(512u, H, 256u);
+        f.down_experts = make_experts(H, 512u, 256u);
+        f.experts = {256u, 256u, 0u};
+        f.gate_experts_host = make_empty_host(512u, H);
+        f.up_experts_host = make_empty_host(512u, H);
+        f.down_experts_host = make_empty_host(H, 512u);
         if (config.layer_has_ple(li)) {
             l.ple.present = true;
             l.ple.key_proj = make_matrix(W, H);
@@ -640,11 +647,11 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     weights.mtp.layer.attention.v_proj = make_matrix(kv_feat, H);
     weights.mtp.layer.attention.o_proj = make_matrix(H, q_feat);
     weights.mtp.layer.attention.index_qk_proj = make_matrix(5u * 128u, H);
-    weights.mtp.layer.mlp = weights.layers[3].mlp;
+    weights.mtp_ffn = weights.ffn[3];
 
-    shelf::qwen4exp::Qwen4ExpLowerOptions opts;
+    shelf::qwen4::Qwen4LowerOptions opts;
     opts.max_context_tokens = 1048576u;
-    auto lowered = shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights, opts);
+    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(config, weights, opts);
     check(lowered.ok(), "lower 40-layer Qwen4-35B-A3B trunk at 1M context");
     if (lowered.ok()) {
         check(rt::validate_primitive_graph(lowered.value().graph).ok(),
@@ -653,7 +660,7 @@ void test_qwen4_35b_full_lowering_and_mtp() {
               "trunk has 2 external inputs (tokens + PLE rows)");
     }
 
-    auto mtp_lowered = shelf::qwen4exp::lower_qwen4exp_mtp_to_primitives(config, weights, opts);
+    auto mtp_lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(config, weights, opts);
     check(mtp_lowered.ok(), "lower Qwen4-35B-A3B MTP head");
     if (mtp_lowered.ok()) {
         check(rt::validate_primitive_graph(mtp_lowered.value().graph).ok(),
@@ -732,6 +739,31 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     check(sel_tp1 == shelf::execution::PagedAttentionImplementation::Optimized &&
               sel_tp2 == shelf::execution::PagedAttentionImplementation::Optimized,
           "PagedAttentionSelector picks Optimized for ROTG4 up to 1M context");
+
+    check(shelf::qwen4::qwen4_35b_megakernel_capable(config, weights),
+          "EXL3-INT8 Qwen4-35B-A3B weights are megakernel capable");
+    {
+        auto fp8_weights = weights;
+        for (auto& ffn : fp8_weights.ffn) {
+            ffn.gate_experts.encoding = shelf::weights::MatrixEncoding::Fp8Finegrained;
+        }
+        check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, fp8_weights),
+              "FP8 expert plane is not megakernel capable");
+    }
+    {
+        auto mxfp4_weights = weights;
+        for (auto& ffn : mxfp4_weights.ffn) {
+            ffn.up_experts.encoding = shelf::weights::MatrixEncoding::Mxfp4;
+        }
+        check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, mxfp4_weights),
+              "MXFP4 expert plane is not megakernel capable");
+    }
+    {
+        auto other_shape = config;
+        other_shape.hidden_size = 2560u;
+        check(!shelf::qwen4::qwen4_35b_megakernel_capable(other_shape, weights),
+              "a non-35B geometry is not megakernel capable");
+    }
 }
 
 }  // namespace

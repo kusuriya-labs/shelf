@@ -570,9 +570,9 @@ Status launch_program_run(
             auto result = ::shelf::execution::try_plamo3_megakernel(program, ctx, stream);
             if (!result.ok()) return result.status();
             launched = result.value();
-        } else if (!dump_layers) {
+        } else if (!dump_layers && executor.config.qwen4_35b_megakernel) {
             auto result = ::shelf::execution::try_qwen4_35b_megakernel(
-                executor.model.config->declared_model_type, program, ctx, stream);
+                program, ctx, stream);
             if (!result.ok()) return result.status();
             launched = result.value();
         }
@@ -1320,9 +1320,9 @@ Result<PendingBatch> submit_co_batch(
         return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
     }();
     const bool qwen4_35b_batch_eligible =
+        executor.config.qwen4_35b_megakernel &&
         executor.config.target_hidden_tap_count == 0u &&
-        ::shelf::execution::qwen4_35b_megakernel_eligible(
-            executor.model.config->declared_model_type, ctx);
+        ::shelf::execution::qwen4_35b_megakernel_eligible(ctx);
     uint64_t graph_qwen4_35b_fingerprint = 0u;
     bool graph_qwen4_35b_megakernel = false;
     if (qwen4_35b_batch_eligible && program != nullptr) {
@@ -1330,8 +1330,7 @@ Result<PendingBatch> submit_co_batch(
             ::shelf::execution::qwen4_35b_megakernel_program_fingerprint(*program, ctx);
         graph_qwen4_35b_megakernel =
             ::shelf::execution::qwen4_35b_megakernel_graph_compatible(
-                executor.model.config->declared_model_type, *program, ctx,
-                graph_qwen4_35b_fingerprint);
+                *program, ctx, graph_qwen4_35b_fingerprint);
     }
     const Status live_plan_scratch_status =
         ::shelf::execution::validate_program_plan_scratch(*program, ctx);

@@ -1504,7 +1504,7 @@ static void test_int8_w32_direct_load_vram_and_pinned(gpu::GpuArena& arena, hipS
         uint64_t bytes = 0;
         weights::add_matrix_bytes(bytes, w);
         check_eq_u64(bytes, 0u, "int8_w32 pinned host adds zero VRAM bytes");
-        const auto slot = qwen_hybrid::make_weight_slot(w);
+        const auto slot = qwen_backbone::make_weight_slot(w);
         check(slot.codes == w.host_codes && slot.scales == w.host_scales &&
                   slot.device_ptr == nullptr && slot.k_padded == cols,
               "int8_w32 pinned host WeightSlot populated");

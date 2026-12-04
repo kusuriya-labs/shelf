@@ -155,9 +155,15 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
         }
         classification.architecture = ModelArchitecture::Qwen4;
         classification.ffn = declared_experts != 0u ? FfnKind::Moe : FfnKind::Dense;
-        classification.checkpoint = qwen4.value().declared_model_type == "qwen4_moe"
-            ? CheckpointContract::Qwen4Moe
-            : CheckpointContract::Qwen4Exp;
+        if (is_qwen4_moe_identity(qwen4.value().declared_model_type)) {
+            auto family = probe_qwen4_moe_family(model_dir);
+            if (!family.ok()) return family.status();
+            classification.checkpoint = family.value() == ModelFamily::Qwen4Moe
+                ? CheckpointContract::Qwen4Moe
+                : CheckpointContract::Qwen4Exp;
+        } else {
+            classification.checkpoint = CheckpointContract::Qwen4Exp;
+        }
         return classification;
     }
     classification.architecture = ModelArchitecture::Qwen35;

@@ -252,6 +252,9 @@ struct ExecutorConfig {
     int32_t loop_think_end_id = 248069;
     bool hunyuan_decode_fusion = false;
     bool plamo_megakernel = false;
+    // The family producer sets this when its resolved program can use the Qwen4 35B
+    // decode megakernel. The runtime never derives it from a checkpoint identity string.
+    bool qwen4_35b_megakernel = false;
     bool plamo_hip_graph = false;
     bool default_verify_graph_cache = false;
     bool allow_chunked_recurrent_tree_verify = false;

@@ -560,6 +560,7 @@ set(
     src/shelf/models/qwen4/model/qsa_lowering.cpp
     src/shelf/models/qwen4/model/lower_to_primitives.cpp
     src/shelf/models/qwen4/model/executor_footprint.cpp
+    src/shelf/models/qwen4/model/megakernel_eligibility.cpp
     src/shelf/models/qwen4/moe/config.cpp
     src/shelf/models/qwen4/moe/moe_lowering.cpp
     src/shelf/models/qwen4/moe/expert_residency.cpp

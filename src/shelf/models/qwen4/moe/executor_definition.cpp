@@ -4,6 +4,7 @@
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/model/ple_hook.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
@@ -75,6 +76,8 @@ Result<runtime::ModelDefinition> build_model_definition(
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
+    exec_config.qwen4_35b_megakernel =
+        qwen4::qwen4_35b_megakernel_capable(cfg, model.weights());
 
     ::shelf::runtime::ModelDefinition definition;
     definition.input = std::move(input);

@@ -1,6 +1,7 @@
 #include <shelf/models/qwen4/exp/executor_definition.h>
 
 #include <shelf/models/qwen4/model/ple_geometry.h>
+#include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
@@ -88,6 +89,8 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
+    exec_config.qwen4_35b_megakernel =
+        qwen4::qwen4_35b_megakernel_capable(cfg, model.weights());
     const std::string& identity = cfg.declared_text_model_type.empty()
         ? cfg.declared_model_type : cfg.declared_text_model_type;
     exec_config.default_verify_graph_cache = identity == "qwen3_5_qsa";
