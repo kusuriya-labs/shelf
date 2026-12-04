@@ -1,15 +1,15 @@
 #pragma once
 
-#include <shelf/models/common/qwen4_hybrid/ple_lowering.h>
+#include <shelf/models/common/qwen_backbone/ple/lowering.h>
 
 namespace shelf {
 namespace qwen4exp {
 
-using Qwen4ExpPleLoweringGeometry = ::shelf::qwen4_hybrid::Qwen4PleLoweringGeometry;
-using Qwen4ExpPleLoweringWeights = ::shelf::qwen4_hybrid::Qwen4PleLoweringWeights;
-using Qwen4ExpPleLoweringIndices = ::shelf::qwen4_hybrid::Qwen4PleLoweringIndices;
+using Qwen4ExpPleLoweringGeometry = ::shelf::qwen_backbone::Qwen4PleLoweringGeometry;
+using Qwen4ExpPleLoweringWeights = ::shelf::qwen_backbone::Qwen4PleLoweringWeights;
+using Qwen4ExpPleLoweringIndices = ::shelf::qwen_backbone::Qwen4PleLoweringIndices;
 
-using ::shelf::qwen4_hybrid::emit_qwen4_ple;
+using ::shelf::qwen_backbone::emit_qwen4_ple;
 
 inline Result<::shelf::runtime::ValueId> emit_qwen4exp_ple(
     ::shelf::qwen_hybrid::Emitter& em,

@@ -1,10 +1,10 @@
-#include <shelf/models/common/qwen4_hybrid/ple_lowering.h>
+#include <shelf/models/common/qwen_backbone/ple/lowering.h>
 
 #include <cmath>
 #include <string>
 
 namespace shelf {
-namespace qwen4_hybrid {
+namespace qwen_backbone {
 
 namespace RT = ::shelf::runtime;
 using ::shelf::qwen_hybrid::Emitter;

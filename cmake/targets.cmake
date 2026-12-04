@@ -540,10 +540,10 @@ set(
     src/shelf/models/common/qwen4_hybrid/config.cpp
     src/shelf/models/common/qwen4_hybrid/ple_table.cpp
     src/shelf/models/common/qwen4_hybrid/ple_input.cpp
-    src/shelf/models/common/qwen4_hybrid/hyper_connection_lowering.cpp
+    src/shelf/models/common/qwen_backbone/hyper_connection/lowering.cpp
     src/shelf/models/common/qwen4_hybrid/layer_lowering.cpp
     src/shelf/models/common/qwen4_hybrid/moe_lowering.cpp
-    src/shelf/models/common/qwen4_hybrid/ple_lowering.cpp
+    src/shelf/models/common/qwen_backbone/ple/lowering.cpp
     src/shelf/models/common/qwen4_hybrid/qsa_lowering.cpp
     src/shelf/models/common/qwen4_hybrid/lower_to_primitives.cpp
     src/shelf/models/common/qwen4_hybrid/executor_footprint.cpp

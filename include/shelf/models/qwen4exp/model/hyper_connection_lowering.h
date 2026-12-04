@@ -1,21 +1,21 @@
 #pragma once
 
-#include <shelf/models/common/qwen4_hybrid/hyper_connection_lowering.h>
+#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 
 namespace shelf {
 namespace qwen4exp {
 
 // The gated-residual site is the same in every Qwen4 checkpoint. The Qwen4Exp names stay
 // as aliases so the existing call sites read the same as before.
-using HyperConnectionSiteGeometry = ::shelf::qwen4_hybrid::HyperConnectionSiteGeometry;
-using HyperConnectionSiteWeights = ::shelf::qwen4_hybrid::HyperConnectionSiteWeights;
-using HyperConnectionSiteIndices = ::shelf::qwen4_hybrid::HyperConnectionSiteIndices;
-using HyperConnectionMixOutput = ::shelf::qwen4_hybrid::HyperConnectionMixOutput;
-using HyperConnectionSiteOutput = ::shelf::qwen4_hybrid::HyperConnectionSiteOutput;
+using HyperConnectionSiteGeometry = ::shelf::qwen_backbone::HyperConnectionSiteGeometry;
+using HyperConnectionSiteWeights = ::shelf::qwen_backbone::HyperConnectionSiteWeights;
+using HyperConnectionSiteIndices = ::shelf::qwen_backbone::HyperConnectionSiteIndices;
+using HyperConnectionMixOutput = ::shelf::qwen_backbone::HyperConnectionMixOutput;
+using HyperConnectionSiteOutput = ::shelf::qwen_backbone::HyperConnectionSiteOutput;
 
-using ::shelf::qwen4_hybrid::emit_hyper_connection_apply;
-using ::shelf::qwen4_hybrid::emit_hyper_connection_mix;
-using ::shelf::qwen4_hybrid::emit_hyper_connection_site;
+using ::shelf::qwen_backbone::emit_hyper_connection_apply;
+using ::shelf::qwen_backbone::emit_hyper_connection_mix;
+using ::shelf::qwen_backbone::emit_hyper_connection_site;
 
 }  // namespace qwen4exp
 }  // namespace shelf

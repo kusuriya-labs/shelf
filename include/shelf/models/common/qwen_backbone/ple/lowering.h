@@ -7,7 +7,11 @@
 #include <cstdint>
 
 namespace shelf {
-namespace qwen4_hybrid {
+namespace qwen_backbone {
+
+namespace RT = ::shelf::runtime;
+using ::shelf::qwen_hybrid::Emitter;
+
 
 struct Qwen4PleLoweringGeometry {
     std::uint32_t hc = 0;

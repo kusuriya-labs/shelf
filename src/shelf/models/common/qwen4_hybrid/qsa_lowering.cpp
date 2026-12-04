@@ -34,7 +34,7 @@ Result<Qwen4QsaIndexerOutputs> emit_qwen4_qsa_indexer(
     Emitter& em, const Qwen4QsaIndexerGeometry& geometry,
     const Qwen4QsaIndexerWeights& weights, const Qwen4QsaIndexerIndices& indices,
     RT::ValueId normed, const char* debug_prefix) {
-    return ::shelf::qwen_hybrid::emit_qsa_indexer(em, geometry, weights, indices, normed,
+    return ::shelf::qwen_backbone::emit_qsa_indexer(em, geometry, weights, indices, normed,
                                                   debug_prefix);
 }
 

@@ -7,7 +7,7 @@
 #include <cstdint>
 
 namespace shelf {
-namespace qwen4_hybrid {
+namespace qwen_backbone {
 
 namespace RT = ::shelf::runtime;
 

@@ -3,15 +3,29 @@
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
 #include <shelf/models/common/qwen_backbone/gdn/lowering.h>
-#include <shelf/models/common/qwen4_hybrid/hyper_connection_lowering.h>
+#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 #include <shelf/models/common/qwen4_hybrid/moe_lowering.h>
-#include <shelf/models/common/qwen4_hybrid/ple_lowering.h>
+#include <shelf/models/common/qwen_backbone/ple/lowering.h>
 #include <shelf/models/common/qwen4_hybrid/qsa_lowering.h>
 
 #include <cstdint>
 
 namespace shelf {
 namespace qwen4_hybrid {
+
+using ::shelf::qwen_backbone::Qwen4PleLoweringGeometry;
+using ::shelf::qwen_backbone::Qwen4PleLoweringIndices;
+using ::shelf::qwen_backbone::Qwen4PleLoweringWeights;
+using ::shelf::qwen_backbone::emit_qwen4_ple;
+
+using ::shelf::qwen_backbone::HyperConnectionMixOutput;
+using ::shelf::qwen_backbone::HyperConnectionSiteGeometry;
+using ::shelf::qwen_backbone::HyperConnectionSiteIndices;
+using ::shelf::qwen_backbone::HyperConnectionSiteOutput;
+using ::shelf::qwen_backbone::HyperConnectionSiteWeights;
+using ::shelf::qwen_backbone::emit_hyper_connection_apply;
+using ::shelf::qwen_backbone::emit_hyper_connection_mix;
+using ::shelf::qwen_backbone::emit_hyper_connection_site;
 
 struct Qwen4LayerLowering {
     bool is_gdn = false;

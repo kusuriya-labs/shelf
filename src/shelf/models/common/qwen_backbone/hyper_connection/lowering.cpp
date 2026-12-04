@@ -1,9 +1,9 @@
-#include <shelf/models/common/qwen4_hybrid/hyper_connection_lowering.h>
+#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 
 #include <string>
 
 namespace shelf {
-namespace qwen4_hybrid {
+namespace qwen_backbone {
 
 namespace RT = ::shelf::runtime;
 using ::shelf::qwen_hybrid::Emitter;

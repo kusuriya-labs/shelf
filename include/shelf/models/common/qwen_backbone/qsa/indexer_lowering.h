@@ -10,7 +10,10 @@
 #include <string>
 
 namespace shelf {
-namespace qwen_hybrid {
+namespace qwen_backbone {
+
+namespace RT = ::shelf::runtime;
+using ::shelf::qwen_hybrid::Emitter;
 
 struct QsaIndexerGeometry {
     std::uint32_t hidden = 0;

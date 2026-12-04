@@ -3,7 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
-#include <shelf/models/common/qwen_hybrid/qsa_indexer_lowering.h>
+#include <shelf/models/common/qwen_backbone/qsa/indexer_lowering.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
 
 #include <cstdint>
@@ -11,10 +11,10 @@
 namespace shelf {
 namespace qwen4_hybrid {
 
-using Qwen4QsaIndexerGeometry = ::shelf::qwen_hybrid::QsaIndexerGeometry;
-using Qwen4QsaIndexerWeights = ::shelf::qwen_hybrid::QsaIndexerWeights;
-using Qwen4QsaIndexerIndices = ::shelf::qwen_hybrid::QsaIndexerIndices;
-using Qwen4QsaIndexerOutputs = ::shelf::qwen_hybrid::QsaIndexerOutputs;
+using Qwen4QsaIndexerGeometry = ::shelf::qwen_backbone::QsaIndexerGeometry;
+using Qwen4QsaIndexerWeights = ::shelf::qwen_backbone::QsaIndexerWeights;
+using Qwen4QsaIndexerIndices = ::shelf::qwen_backbone::QsaIndexerIndices;
+using Qwen4QsaIndexerOutputs = ::shelf::qwen_backbone::QsaIndexerOutputs;
 
 Qwen4QsaIndexerGeometry make_qwen4_qsa_indexer_geometry(
     const Qwen4TextConfig& config, std::uint32_t blocks, std::uint32_t state_index);

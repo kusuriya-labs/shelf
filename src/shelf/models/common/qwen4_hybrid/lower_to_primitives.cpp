@@ -2,7 +2,7 @@
 
 #include <shelf/models/common/qwen_hybrid/head_lowering.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
-#include <shelf/models/common/qwen4_hybrid/hyper_connection_lowering.h>
+#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 #include <shelf/models/common/qwen4_hybrid/layer_lowering.h>
 #include <shelf/models/common/qwen4_hybrid/qsa_lowering.h>
 #include <shelf/runtime/graph/primitive_node.h>
