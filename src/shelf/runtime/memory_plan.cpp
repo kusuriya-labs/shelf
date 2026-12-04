@@ -53,9 +53,25 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
                                             : topology_safety_margin(topology))
         : inputs.safety_margin_bytes;
 
-    decision.future_reserve_bytes = decision.executor_reserve_bytes + inputs.prefix_bytes +
-        inputs.draft_runtime_bytes + inputs.spec_bytes + inputs.transport_bytes +
-        inputs.optional_reserve_bytes + safety;
+    MemoryReserveTerms& terms = decision.reserve;
+    terms.executor = decision.executor_reserve_bytes;
+    // The capture state is a slice of the prefix input, not an extra term.
+    const std::size_t capture =
+        inputs.prefix_capture_bytes < inputs.prefix_bytes ? inputs.prefix_capture_bytes
+                                                          : inputs.prefix_bytes;
+    terms.prefix_capture = capture;
+    terms.prefix_state = inputs.prefix_bytes - capture;
+    terms.draft_runtime = inputs.draft_runtime_bytes;
+    // The MTP part is a slice of the draft runtime, not an extra term.
+    terms.mtp = inputs.mtp_reserve_bytes < inputs.draft_runtime_bytes
+        ? inputs.mtp_reserve_bytes
+        : inputs.draft_runtime_bytes;
+    terms.spec = inputs.spec_bytes;
+    terms.transport = inputs.transport_bytes;
+    terms.optional = inputs.optional_reserve_bytes;
+    terms.safety = safety;
+
+    decision.future_reserve_bytes = terms.total();
 
     if (free_bytes <= decision.future_reserve_bytes) {
         return Status::insufficient_memory(

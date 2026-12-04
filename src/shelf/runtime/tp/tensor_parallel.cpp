@@ -28,10 +28,6 @@ namespace {
 
 using ::shelf::weights::add_matrix_bytes;
 
-std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
-    return (a + b - 1u) / b;
-}
-
 std::size_t tp_inbox_bytes(const Executor& executor, uint32_t& argmax_rows) {
     std::size_t max_bytes = 0;
     const std::size_t count =
@@ -220,6 +216,8 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
                       prefix_config.capture_slots);
         reserved += capture_state;
         plan.prefix = prefix_bytes.total() + capture_state;
+        plan.prefix_state = prefix_bytes.total();
+        plan.prefix_capture = capture_state;
         std::fprintf(stderr, "MEMORY_PLAN tp rank %u weights: %s\n", config.tp_rank,
                      gpu::format_gib(plan.target_weights).c_str());
         std::fprintf(stderr, "MEMORY_PLAN tp prefix cache: %s (capture state %s)\n",
@@ -293,11 +291,21 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             gdn_layout, config.tp_rank);
         reserved += batch_bytes;
         plan.drafter_runtime += batch_bytes;
+        plan.mtp += batch_bytes;
         std::fprintf(stderr,
                      "MEMORY_PLAN tp mtp batch reserve: %s (%u slots)\n",
                      gpu::format_gib(batch_bytes).c_str(),
                      static_cast<unsigned>(config.mtp_batch.max_requests));
     }
+    std::fprintf(stderr,
+                 "MEMORY_PLAN tp rank %u reserve: workspace=%s prefix=%s (capture %s) "
+                 "draft=%s total=%s\n",
+                 static_cast<unsigned>(config.tp_rank),
+                 gpu::format_gib(plan.workspace).c_str(),
+                 gpu::format_gib(plan.prefix).c_str(),
+                 gpu::format_gib(plan.prefix_capture).c_str(),
+                 gpu::format_gib(plan.drafter_runtime).c_str(),
+                 gpu::format_gib(reserved).c_str());
     std::fprintf(stderr,
                  "MEMORY_PLAN tp rank %u kv budget: free_after_weights=%s reserve=%s "
                  "kv_budget=%s page=%s\n",
@@ -322,7 +330,9 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
     budget_inputs.explicit_workspace_reserve = config.working_set_reserve_bytes;
     budget_inputs.prefix_bytes = plan.prefix;
+    budget_inputs.prefix_capture_bytes = plan.prefix_capture;
     budget_inputs.draft_runtime_bytes = plan.drafter_runtime;
+    budget_inputs.mtp_reserve_bytes = plan.mtp;
     budget_inputs.page_tokens = config.page_tokens;
     budget_inputs.num_attention_layers = attention_layers;
     budget_inputs.kv_heads = local_kv_heads;

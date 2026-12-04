@@ -20,14 +20,6 @@
 namespace shelf {
 namespace runtime {
 
-namespace {
-
-std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
-    return (a + b - 1u) / b;
-}
-
-}  // namespace
-
 PipelineStageRuntime::~PipelineStageRuntime() noexcept {
     if (device_id_ >= 0) {
         auto scope = shelf::gpu::ScopedDevice::create(device_id_);

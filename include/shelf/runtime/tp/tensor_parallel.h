@@ -131,6 +131,11 @@ struct TpRankMemoryPlan {
     std::size_t kv = 0;
     std::uint32_t kv_tokens = 0;
     std::size_t prefix = 0;
+    // The prefix state split, so a log can show the checkpoint store and the capture state.
+    std::size_t prefix_state = 0;
+    std::size_t prefix_capture = 0;
+    // The MTP fused-verify batch state inside `drafter_runtime`, so a log can show it.
+    std::size_t mtp = 0;
 };
 
 class TpRankRuntime {

@@ -171,7 +171,6 @@ private:
     std::uint32_t max_outputs_ = 0;
     std::uint32_t page_tokens_ = 0;
     std::uint32_t usable_tokens_ = 0;
-    std::size_t kv_budget_bytes_ = 0;
 public:
     // The capacity every stage shares. It is the smallest usable capacity across the stages,
     // because all stages address the same sequence and page numbers.

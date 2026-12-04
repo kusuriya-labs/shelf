@@ -54,6 +54,8 @@ struct MemoryPlan {
     std::size_t workspace = 0;
     std::size_t kv = 0;
     std::size_t prefix = 0;
+    std::size_t prefix_state = 0;
+    std::size_t prefix_capture = 0;
     uint32_t kv_tokens = 0;
     bool prefix_enabled = false;
     bool measured_left = false;
@@ -74,7 +76,7 @@ void print_memory_plan(const MemoryPlan& plan, const char* scope = "") {
             "  drafter runtime   %s\n"
             "  runtime workspace %s\n"
             "  KV budget         %s (%u tokens)\n"
-            "  prefix cache      %s\n"
+            "  prefix cache      %s (state %s + capture %s)\n"
             "  ------------------------------\n"
             "  required          %s\n"
             "  available         %s\n"
@@ -88,6 +90,8 @@ void print_memory_plan(const MemoryPlan& plan, const char* scope = "") {
             gpu::format_gib(plan.workspace).c_str(),
             gpu::format_gib(plan.kv).c_str(), plan.kv_tokens,
             plan.prefix_enabled ? gpu::format_gib(plan.prefix).c_str() : "0.00 GiB",
+            plan.prefix_enabled ? gpu::format_gib(plan.prefix_state).c_str() : "0.00 GiB",
+            plan.prefix_enabled ? gpu::format_gib(plan.prefix_capture).c_str() : "0.00 GiB",
             gpu::format_gib(required).c_str(),
             gpu::format_gib(plan.available_bytes).c_str(),
             gpu::format_gib(plan.arena_capacity).c_str(),
@@ -519,6 +523,8 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         plan.kv = kv_bytes;
         plan.kv_tokens = kv_tokens;
         plan.prefix = prefix_bytes.total() + prefix_capture_bytes;
+        plan.prefix_state = prefix_bytes.total();
+        plan.prefix_capture = prefix_capture_bytes;
         plan.prefix_enabled = state.config_.prefix_cache;
         return plan;
     };
@@ -556,7 +562,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     budget_inputs.explicit_workspace_reserve =
         state.config_.working_set_reserve_bytes;
     budget_inputs.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
+    budget_inputs.prefix_capture_bytes = prefix_capture_bytes;
     budget_inputs.draft_runtime_bytes = drafter_total_bytes;
+    budget_inputs.mtp_reserve_bytes =
+        state.config_.mtp ? drafter_total_bytes : 0u;
     budget_inputs.optional_reserve_bytes = state.config_.dflash2_coarse_bytes;
     budget_inputs.page_tokens = state.config_.page_tokens;
     budget_inputs.num_attention_layers = num_attn_layers;
@@ -574,6 +583,22 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     const runtime::MemoryBudgetDecision& budget = budget_result.value();
     const uint32_t physical_capacity_tokens = budget.usable_tokens;
     const uint32_t kv_pool_pages = budget.physical_pages;
+    fprintf(stderr,
+            "MEMORY_PLAN reserve: executor=%s prefix=%s (state %s capture %s) draft=%s "
+            "(mtp %s) spec=%s transport=%s optional=%s safety=%s total=%s\n",
+            gpu::format_gib(budget.reserve.executor).c_str(),
+            gpu::format_gib(budget.reserve.prefix_state + budget.reserve.prefix_capture)
+                .c_str(),
+            gpu::format_gib(budget.reserve.prefix_state).c_str(),
+            gpu::format_gib(budget.reserve.prefix_capture).c_str(),
+            gpu::format_gib(budget.reserve.draft_runtime).c_str(),
+            gpu::format_gib(budget.reserve.mtp).c_str(),
+            gpu::format_gib(budget.reserve.spec).c_str(),
+            gpu::format_gib(budget.reserve.transport).c_str(),
+            gpu::format_gib(budget.reserve.optional).c_str(),
+            gpu::format_gib(budget.reserve.safety).c_str(),
+            gpu::format_gib(budget.future_reserve_bytes).c_str());
+    fflush(stderr);
 
     Status kv_status = create_kv_pool(kv_pool_pages);
     if (!kv_status.ok()) return kv_status;
@@ -995,6 +1020,8 @@ Status ComputeSession::initialize_tensor_parallel() {
         plan.kv = rank_plan.kv;
         plan.kv_tokens = rank_plan.kv_tokens;
         plan.prefix = rank_plan.prefix;
+        plan.prefix_state = rank_plan.prefix_state;
+        plan.prefix_capture = rank_plan.prefix_capture;
         plan.prefix_enabled = state.config_.prefix_cache;
         char scope[32];
         std::snprintf(scope, sizeof(scope), " tp=%d rank=%d", state.config_.tp, r);

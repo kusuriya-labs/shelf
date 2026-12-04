@@ -38,6 +38,14 @@ struct MemoryPlanInputs {
     std::size_t spec_bytes = 0;
     std::size_t transport_bytes = 0;
     std::size_t optional_reserve_bytes = 0;
+    // Splits `prefix_bytes` into the checkpoint state and the capture state the executor
+    // allocates for a capture slot. It is a display split, not extra bytes: the sum of the two
+    // terms is `prefix_bytes`. 0 keeps the whole amount on the state term.
+    std::size_t prefix_capture_bytes = 0;
+    // Splits `draft_runtime_bytes` into the model-level MTP drafter reserve and the rest
+    // (DFlash2 / N-gram). It is a display split, not extra bytes: the two together are
+    // `draft_runtime_bytes`. 0 keeps the whole amount on the DFlash2 side.
+    std::size_t mtp_reserve_bytes = 0;
     // Additional margin the topology owns. 0 uses the topology default.
     std::size_t safety_margin_bytes = 0;
     bool use_topology_safety_margin = true;
@@ -57,6 +65,46 @@ struct MemoryPlanInputs {
     std::uint64_t requested_context_tokens = 0;
 };
 
+// The itemized future reserve a decision used. `total()` is exactly the number the KV budget
+// was taken from, so a caller that prints these terms prints what was subtracted, and no term
+// may be added a second time elsewhere.
+struct MemoryReserveTerms {
+    // The compiled executor requirement (or the explicit override, per topology).
+    std::size_t executor = 0;
+    // Prefix cache: the checkpoint store, and the capture state the executor owns for a
+    // capture slot. They are distinct regions; together they equal the prefix input.
+    std::size_t prefix_state = 0;
+    std::size_t prefix_capture = 0;
+    // Draft runtime: DFlash2 scratch, spec batch, session slots and TP proposal. Draft weights
+    // that are already resident are not here.
+    std::size_t draft_runtime = 0;
+    // The model-level MTP drafter and its fused-verify batch state. A slice of the draft
+    // runtime above, printed separately; never added again.
+    std::size_t mtp = 0;
+    // Speculation buffers the caller tracks separately from the drafter reserve (the
+    // standalone N-gram history planes today).
+    std::size_t spec = 0;
+    std::size_t transport = 0;
+    std::size_t optional = 0;
+    std::size_t safety = 0;
+
+    [[nodiscard]] std::size_t total() const noexcept {
+        return executor + prefix_state + prefix_capture + draft_runtime + spec + transport +
+               optional + safety;
+    }
+};
+
+// The bytes already resident at the snapshot. They are reported next to the reserve so a log
+// can show both, but they are never added to `future_reserve_bytes` again.
+struct MemoryResidentTerms {
+    std::size_t target_weights = 0;
+    std::size_t draft_weights = 0;
+
+    [[nodiscard]] std::size_t total() const noexcept {
+        return target_weights + draft_weights;
+    }
+};
+
 // The decision. `physical_pages` covers the sink page; `usable_pages` and `usable_tokens`
 // exclude it.
 struct MemoryBudgetDecision {
@@ -69,6 +117,7 @@ struct MemoryBudgetDecision {
     std::uint32_t usable_pages = 0;
     std::uint32_t usable_tokens = 0;
     bool explicit_pages = false;
+    MemoryReserveTerms reserve;
 };
 
 // Bytes still free in the arena at the snapshot. Fails on an inconsistent snapshot where the

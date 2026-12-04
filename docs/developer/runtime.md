@@ -251,6 +251,24 @@ TP だけが budget を超える page 数を拒否する。
 auto decision = shelf::runtime::plan_memory_budget(inputs, topology);
 ```
 
+`MemoryBudgetDecision::reserve` は予約の内訳を項目別に持つ。`reserve.total()` は
+`future_reserve_bytes` と一致し、内訳の再計算と二重計上を防ぐ。
+
+| 項目 | 意味 |
+|---|---|
+| `executor` | compile 済み executor 要件、または topology policy による明示上書き |
+| `prefix_state` | prefix cache の checkpoint 格納領域 |
+| `prefix_capture` | capture slot 用に executor が持つ追加 state。`prefix_state` と合わせて prefix 入力になる |
+| `draft_runtime` | DFlash2 の scratch / spec batch / session slot / TP proposal |
+| `mtp` | `draft_runtime` のうち MTP drafter と fused verify state。表示用の内訳で再加算しない |
+| `spec` | 独立した投機バッファ（N-gram history） |
+| `transport` / `optional` / `safety` | 通信、coarse head 等の任意予約、topology の margin |
+
+起動時は `MEMORY_PLAN reserve:` の 1 行でこの内訳と total を出す。TP は rank ごとに
+`MEMORY_PLAN tp rank N reserve:` を出し、`workspace` / `prefix` / `draft` / `total` を
+示す。住居済みの `target weights` / `draft weights` は `arena_used` に含まれ、予約へ
+再加算しない。
+
 分散実行では `topology_capacity` が各 rank / stage の usable 容量を突き合わせ、共有できる
 容量を最小値として返す。usable tokens が物理 pages（sink page を除く）と一致しない member は
 `invalid_state` で拒否する。PP の後続 stage は stage 0 の page 数を引き継ぎ、

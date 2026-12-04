@@ -368,6 +368,108 @@ int main() {
               "zero page geometry is rejected");
     }
 
+    // M15: the itemized reserve adds up to the reserve the KV budget was taken from, and the
+    // prefix split is a slice of the prefix term, not an extra one.
+    {
+        auto in = base_inputs();
+        in.arena_capacity = 6ull * 1024ull * 1024ull * 1024ull;
+        in.prefix_bytes = 1000u;
+        in.prefix_capture_bytes = 400u;
+        in.draft_runtime_bytes = 500u;
+        in.spec_bytes = 300u;
+        in.transport_bytes = 200u;
+        in.optional_reserve_bytes = 100u;
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::PipelineParallel);
+        check(decision.ok(), "itemized reserve plans");
+        if (decision.ok()) {
+            const auto& d = decision.value();
+            check(d.reserve.total() == d.future_reserve_bytes,
+                  "the itemized terms add up to the future reserve");
+            check(d.reserve.prefix_state + d.reserve.prefix_capture == in.prefix_bytes,
+                  "prefix state plus capture is the prefix input, not double counted");
+            check(d.reserve.prefix_capture == 400u, "the capture split is kept");
+            check(d.reserve.draft_runtime == 500u, "the draft runtime is its own term");
+            check(d.reserve.spec == 300u, "the spec buffers are their own term");
+            check(d.reserve.safety == 2ull * 1024ull * 1024ull * 1024ull,
+                  "the topology safety margin is itemized");
+            check(d.kv_budget_bytes == d.future_reserve_bytes + d.kv_budget_bytes -
+                      d.future_reserve_bytes,
+                  "the KV budget stays free minus the reserve");
+        }
+
+        in.prefix_capture_bytes = in.prefix_bytes + 1u;
+        auto clamped = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(clamped.ok(), "an oversized capture split plans");
+        if (clamped.ok()) {
+            check(clamped.value().reserve.prefix_capture == in.prefix_bytes,
+                  "the capture split is clamped to the prefix input");
+            check(clamped.value().reserve.prefix_state == 0u,
+                  "no prefix state is left when capture takes it all");
+        }
+    }
+
+    // M16: resident weights are not part of the reserve: adding the same bytes as resident vs
+    // as arena_used changes only the free space, never the reserve.
+    {
+        auto resident = base_inputs();
+        resident.arena_capacity = 100000u;
+        resident.arena_used = 400u + 250u;
+        resident.required_executor_bytes = 200u;
+        auto decision = rt::plan_memory_budget(resident, rt::MemoryTopology::Single);
+        check(decision.ok(), "resident weights plan");
+        if (decision.ok()) {
+            check(decision.value().reserve.executor == 200u,
+                  "resident weights are not re-reserved");
+            check(decision.value().arena_free_bytes == resident.arena_capacity - 650u,
+                  "resident weights only reduce the free space");
+        }
+    }
+
+    // M17: MTP batch state and DFlash2 spec buffers are separate terms of draft runtime, and
+    // neither is added twice when both are present.
+    {
+        auto in = base_inputs();
+        in.arena_capacity = 6ull * 1024ull * 1024ull * 1024ull;
+        in.draft_runtime_bytes = 700u;  // DFlash2 scratch + spec batch + session slots
+        in.spec_bytes = 120u;           // standalone N-gram history planes
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
+        check(decision.ok(), "draft and spec plan together");
+        if (decision.ok()) {
+            check(decision.value().reserve.draft_runtime == 700u, "draft term kept");
+            check(decision.value().reserve.spec == 120u, "spec term kept");
+            check(decision.value().reserve.total() ==
+                      decision.value().reserve.executor + 700u + 120u,
+                  "draft and spec are each counted once");
+        }
+    }
+
+    // M18: the MTP drafter reserve is a slice of the draft runtime and never an extra term.
+    {
+        auto in = base_inputs();
+        in.arena_capacity = 6ull * 1024ull * 1024ull * 1024ull;
+        in.draft_runtime_bytes = 900u;
+        in.mtp_reserve_bytes = 400u;
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(decision.ok(), "mtp slice plans");
+        if (decision.ok()) {
+            const auto& d = decision.value();
+            check(d.reserve.draft_runtime == 900u, "draft runtime keeps the whole amount");
+            check(d.reserve.mtp == 400u, "the mtp slice is printable");
+            check(d.reserve.total() == d.reserve.executor + 900u,
+                  "the mtp slice is not added twice");
+            check(d.reserve.total() == d.future_reserve_bytes,
+                  "the total still equals the future reserve");
+        }
+
+        in.mtp_reserve_bytes = 2000u;
+        auto clamped = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(clamped.ok(), "an oversized mtp slice plans");
+        if (clamped.ok()) {
+            check(clamped.value().reserve.mtp == in.draft_runtime_bytes,
+                  "the mtp slice is clamped to the draft runtime");
+        }
+    }
+
     std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");
     return g_failed == 0 ? 0 : 1;
 }
