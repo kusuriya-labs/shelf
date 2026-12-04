@@ -46,7 +46,7 @@ compute の親プロセス死亡時の扱い:
 - stream の usage: `stream_options.include_usage` 指定時のみ `[DONE]` 直前に
   `choices: []` の usage チャンク（`prompt_tokens_details.cached_tokens` 付き）
 - sampling: `temperature` / `top_p` / `top_k` / `seed` / `max_tokens` /
-  `max_completion_tokens`
+  `max_completion_tokens`（`seed` 省略または `null` 時はリクエストごとに `1`〜`2^63 - 1` の暗号学的乱数を自動発行し、`seed=0` を含む明示整数はそのまま渡す）
 - tools: `tools`、`tool_choice="auto"` / `"none"` / `"required"` / 名前指定、`assistant.tool_calls`、
   `role=tool` の round-trip、OpenCode agent loop
 - best-effort tool calling（生成は Transformers の Qwen response parser で解析する。

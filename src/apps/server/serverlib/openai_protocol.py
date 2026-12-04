@@ -18,6 +18,8 @@ from typing import Any
 
 from shelf_chat.codec import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS
 
+from .compute_client import new_random_seed
+
 CHAT_TEMPLATE_KWARGS = ("enable_thinking", "preserve_thinking")
 TRANSLATION_TEMPLATE_KWARGS = ("target_lang", "source_lang", "context", "glossary", "form")
 MESSAGE_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
@@ -467,7 +469,9 @@ def parse_chat_request(body: Any,
         raise OpenAIProtocolError("top_p must be > 0", param="top_p")
     min_p = _number(body, "min_p", 0.0, low=0.0, high=1.0)
     top_k = _integer(body, "top_k", 0, low=0, high=(1 << 32) - 1)
-    seed = _integer(body, "seed", 0, low=-(1 << 63), high=(1 << 63) - 1)
+    seed = _integer(body, "seed", None, low=-(1 << 63), high=(1 << 63) - 1)
+    if seed is None:
+        seed = new_random_seed()
     include_usage = _stream_options_include_usage(body)
     ignore_eos = body.get("ignore_eos", False)
     if not isinstance(ignore_eos, bool):

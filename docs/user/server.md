@@ -455,7 +455,7 @@ n=1 / frequency_penalty=0 / presence_penalty=0
 Chat では `user`、`metadata`、`service_tier`、`parallel_tool_calls=true` を受理するが、使用しない。`store` は `false` のみ受理し、`true` は拒否する。`frequency_penalty` と `presence_penalty` は未指定または 0 のみ受理する。
 
 `top_k` / `min_p` は Shelf extension である。指定がない値の既定は
-`temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `top_k=0` / `seed=0` である。
+`temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `top_k=0` である。`seed` を省略または `null` にした場合はリクエストごとにランダムな 63-bit 正整数（`1`〜`2^63 - 1`）を自動発行する（`seed=0` を含む有効整数を明示指定した場合はその値をそのまま使用する）。
 
 ### reasoning（thinking）
 

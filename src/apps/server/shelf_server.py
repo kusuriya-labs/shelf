@@ -221,6 +221,7 @@ def _log_request(chat, result) -> None:
     summary = {
         "stream": chat.stream,
         "tool_choice": chat.tool_choice,
+        "seed": chat.seed,
         "enable_thinking": chat.enable_thinking,
         "reasoning_effort": chat.reasoning_effort,
         "preserve_thinking": chat.preserve_thinking,

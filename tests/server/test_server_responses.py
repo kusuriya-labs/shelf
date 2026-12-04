@@ -372,6 +372,44 @@ class ComputeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data['usage']['input_tokens_details']['cached_tokens'], 2)
         self.assertEqual(data['output'][0]['content'][0]['text'], 'ok')
 
+    async def test_seed_omitted_null_and_zero(self):
+        class FakeCompute:
+            def __init__(self):
+                self.seeds = []
+
+            async def generate(self, ids, maximum, **kwargs):
+                self.seeds.append(kwargs['seed'])
+                return {"generated_ids": [7, 8], "finish_reason": "stop", "restored_tokens": 0}
+
+            async def shutdown(self):
+                pass
+
+        compute = FakeCompute()
+        service = ChatService(object(), compute, "shelf", 128, inference_budget_tokens=32)
+        with patch('serverlib.chat_service.codec.prompt_ids', return_value=[1, 2, 3]), \
+             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="ok", reasoning="", reasoning_tokens=0)), \
+             patch('serverlib.chat_service.codec.parse_answer', return_value={"content": "ok", "tool_calls": []}):
+            async with TestClient(TestServer(create_app(service, compute))) as client:
+                for path, base in (
+                    ('/v1/chat/completions', {"model": "shelf", "messages": [{"role": "user", "content": "hello"}]}),
+                    ('/v1/responses', {"model": "shelf", "input": "hello"}),
+                ):
+                    for extra in ({}, {}, {"seed": None}, {"seed": 0}, {"seed": 42}):
+                        response = await client.post(path, json={**base, **extra})
+                        self.assertEqual(response.status, 200, await response.text())
+                        await response.read()
+        self.assertEqual(len(compute.seeds), 10)
+        for offset in (0, 5):
+            s1, s2, s3, s0, s42 = compute.seeds[offset:offset + 5]
+            for s in (s1, s2, s3):
+                self.assertIs(type(s), int)
+                self.assertGreaterEqual(s, 1)
+                self.assertLessEqual(s, (1 << 63) - 1)
+            self.assertNotEqual(s1, s2)
+            self.assertNotEqual(s2, s3)
+            self.assertEqual(s0, 0)
+            self.assertEqual(s42, 42)
+
 
 if __name__ == '__main__':
     unittest.main()

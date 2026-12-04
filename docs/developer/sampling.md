@@ -22,7 +22,7 @@ MTP の sampling とは別物で、target LM の logits から次 token を決�
 | `top_p` | `1.0f` | nucleus の累積 mass 閾値。`(0, 1]` |
 | `min_p` | `0.0f` | 最大確率に対する相対下限。`[0, 1]`、`0` は無効 |
 | `top_k` | `0` | 上位 k token だけを残す。`0` は無効 |
-| `seed` | `0` | RNG seed |
+| `seed` | `0` | RNG seed（C++ `SamplingConfig` 既定値は `0`。`shelf-server` 省略時は `1`〜`2^63 - 1` を自動発行） |
 
 validation:
 
@@ -30,6 +30,7 @@ validation:
 - `top_p` は finite かつ `> 0` かつ `<= 1`
 - `min_p` は finite かつ `>= 0` かつ `<= 1`
 - `top_k` は任意（`0` が無効。語彙数以上を指定しても `0` と同じ）
+- `seed` は 64bit 整数。`shelf-compute` 単体の `SamplingConfig` / CLI 既定値は `0` だが、`shelf-server`（`/v1/chat/completions`・`/v1/responses`）では省略または `null` 時にリクエストごとに暗号学的乱数（`1`〜`2^63 - 1`）を発行し、`seed=0` を含む明示指定時はその正確な値をそのまま渡す
 
 `temperature == 0` のとき `top_p` / `min_p` / `top_k` は結果に影響しない。
 

@@ -14,6 +14,7 @@ import ctypes
 from contextlib import aclosing
 import json
 import os
+import secrets
 import signal
 import sys
 import time
@@ -23,7 +24,12 @@ from typing import AsyncIterator, Optional
 
 _PR_SET_PDEATHSIG = 1
 _STDOUT_LIMIT_BYTES = 16 * 1024 * 1024
+_SEED_MAX = (1 << 63) - 1
 _libc = ctypes.CDLL(None, use_errno=True) if sys.platform.startswith("linux") else None
+
+
+def new_random_seed() -> int:
+    return secrets.randbelow(_SEED_MAX) + 1
 
 
 def _set_parent_death_signal() -> None:
@@ -360,13 +366,14 @@ class AsyncComputeClient:
         top_p: float,
         min_p: float,
         top_k: int,
-        seed: int,
+        seed: Optional[int],
         prefix_cache_checkpoint_position: int = 0,
         reasoning_budget_tokens: int = 0,
         reasoning_close_token: int = -1,
         grammar=None,
         ignore_eos: bool = False,
     ) -> None:
+        resolved_seed = new_random_seed() if seed is None else int(seed)
         payload = {
             "op": "generate",
             "request_id": request_id,
@@ -376,7 +383,7 @@ class AsyncComputeClient:
             "top_p": float(top_p),
             "min_p": float(min_p),
             "top_k": int(top_k),
-            "seed": int(seed),
+            "seed": resolved_seed,
             "prefix_cache_checkpoint_position": int(prefix_cache_checkpoint_position),
         }
         if ignore_eos:
@@ -423,7 +430,7 @@ class AsyncComputeClient:
         top_p: float = 1.0,
         min_p: float = 0.0,
         top_k: int = 0,
-        seed: int = 0,
+        seed: Optional[int] = None,
         prefix_cache_checkpoint_position: int = 0,
         reasoning_budget_tokens: int = 0,
         reasoning_close_token: int = -1,
@@ -450,7 +457,7 @@ class AsyncComputeClient:
         top_p: float = 1.0,
         min_p: float = 0.0,
         top_k: int = 0,
-        seed: int = 0,
+        seed: Optional[int] = None,
         prefix_cache_checkpoint_position: int = 0,
         reasoning_budget_tokens: int = 0,
         reasoning_close_token: int = -1,
