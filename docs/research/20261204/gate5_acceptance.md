@@ -5,7 +5,7 @@
 - branch: `refactor/gate1`
 - base commit: `2386dc92`
 - Gate 5 開始 commit: `21d105f4`（Gate 4 受入記録の直後）
-- 最終 commit: `ded82751`
+- 最終 commit: `b62d5732`
 - build: `build-gate1`（Release、gfx1201、`SHELF_BUILD_TESTS=ON`）
 - 比較 baseline: `2386dc92` の `/opt/zen/work/shelf/build/shelf-compute`
 
@@ -170,10 +170,10 @@ checkpoint: `/opt/zen/work/shelf/models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw
 - Gate 8: MTP / DFlash2 / N-gram の proposal、verify、commit / rollback、aux executor、
   state / owner、prefix / transport の契約。
 
-## 9. 変更規模（Gate 5 のみ、`21d105f4..ded82751`）
+## 9. 変更規模（Gate 5 のみ、`21d105f4..b62d5732`）
 
-- production (`src/` + `include/`): 21 files、+59 / -216
-- tests + cmake: 18 files、+155 / -50（`tests/support/model_executor.h` を含む）
+- production (`src/` + `include/`): 23 files、+86 / -243
+- tests + cmake: 18 files、+157 / -52（`tests/support/model_executor.h` を含む）
 - docs: 本記録と `docs/developer/architecture.md`
 
 ## 10. 判定
