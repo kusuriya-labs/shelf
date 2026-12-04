@@ -4,6 +4,7 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_verify_options.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/dflash2/dflash2_tree_budget.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
@@ -717,16 +718,17 @@ std::vector<ExecuteBatchOptions> build_gdn_options(DFlash2SpecDecoder& decoder,
     std::vector<ExecuteBatchOptions> options(decoder.gdn_ranks.size());
     for (std::size_t r = 0; r < decoder.gdn_ranks.size(); ++r) {
         const DFlash2GdnRankState& g = decoder.gdn_ranks[r];
-        options[r].gdn_spec_history = gdn_spec_history_view(g.history, capture_rows);
-        options[r].gdn_compact.delta = g.compact_delta;
-        options[r].gdn_compact.k = g.compact_k;
-        options[r].gdn_compact.a = g.compact_a;
-        options[r].gdn_compact.delta_layer_stride = g.compact_delta_layer_stride;
-        options[r].gdn_compact.k_layer_stride = g.compact_k_layer_stride;
-        options[r].gdn_compact.a_layer_stride = g.compact_a_layer_stride;
-        options[r].qsa_spec_history = g.spec_state.qsa;
-        options[r].ple_conv_history = g.spec_state.ple;
-        options[r].use_verify_graph = true;
+        SpecVerifyStateView view;
+        view.gdn_history = gdn_spec_history_view(g.history, capture_rows);
+        view.gdn_compact.delta = g.compact_delta;
+        view.gdn_compact.k = g.compact_k;
+        view.gdn_compact.a = g.compact_a;
+        view.gdn_compact.delta_layer_stride = g.compact_delta_layer_stride;
+        view.gdn_compact.k_layer_stride = g.compact_k_layer_stride;
+        view.gdn_compact.a_layer_stride = g.compact_a_layer_stride;
+        view.qsa_history = g.spec_state.qsa;
+        view.ple_history = g.spec_state.ple;
+        options[r] = make_verify_options(view, true);
     }
     return options;
 }
@@ -2090,19 +2092,20 @@ std::vector<ExecuteBatchOptions> build_batch_gdn_options(
     uint32_t capture_rows) {
     std::vector<ExecuteBatchOptions> options(ctx.history.size());
     for (std::size_t r = 0; r < options.size(); ++r) {
-        options[r].gdn_spec_history = gdn_spec_history_view(ctx.history[r], capture_rows);
-        options[r].gdn_compact.delta = ctx.compact[r].delta;
-        options[r].gdn_compact.k = ctx.compact[r].k;
-        options[r].gdn_compact.a = ctx.compact[r].a;
-        options[r].gdn_compact.delta_layer_stride = ctx.compact[r].delta_layer_stride;
-        options[r].gdn_compact.k_layer_stride = ctx.compact[r].k_layer_stride;
-        options[r].gdn_compact.a_layer_stride = ctx.compact[r].a_layer_stride;
-        options[r].qsa_spec_history = ctx.spec_state[r].qsa;
-        options[r].ple_conv_history = ctx.spec_state[r].ple;
+        SpecVerifyStateView view;
+        view.gdn_history = gdn_spec_history_view(ctx.history[r], capture_rows);
+        view.gdn_compact.delta = ctx.compact[r].delta;
+        view.gdn_compact.k = ctx.compact[r].k;
+        view.gdn_compact.a = ctx.compact[r].a;
+        view.gdn_compact.delta_layer_stride = ctx.compact[r].delta_layer_stride;
+        view.gdn_compact.k_layer_stride = ctx.compact[r].k_layer_stride;
+        view.gdn_compact.a_layer_stride = ctx.compact[r].a_layer_stride;
+        view.qsa_history = ctx.spec_state[r].qsa;
+        view.ple_history = ctx.spec_state[r].ple;
         // Verify keeps the live recurrent state at the base; the batch commit below
         // replays the accepted prefix from the compact log.
-        options[r].gdn_compact.defer_state_store = 1u;
-        options[r].use_verify_graph = true;
+        view.gdn_compact.defer_state_store = 1u;
+        options[r] = make_verify_options(view, true);
     }
     return options;
 }

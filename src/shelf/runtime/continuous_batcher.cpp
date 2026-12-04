@@ -5,6 +5,7 @@
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_verify_options.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
@@ -1639,11 +1640,12 @@ Result<StepResult> ContinuousBatcher::step() {
             const Status init = ensure_ngram_verify_initialized();
             if (!init.ok()) return init;
             for (const auto& rank : ngram_verify_.ranks) {
-                ExecuteBatchOptions options;
-                options.gdn_compact = rank.compact;
-                options.gdn_spec_history = gdn_spec_history_view(rank.history, rows);
-                options.use_verify_graph = plan.batch.num_requests == 1u &&
-                    (rows == 4u || rows == 8u || rows == 10u || rows == 16u);
+                SpecVerifyStateView view;
+                view.gdn_compact = rank.compact;
+                view.gdn_history = gdn_spec_history_view(rank.history, rows);
+                ExecuteBatchOptions options = make_verify_options(
+                    view, plan.batch.num_requests == 1u &&
+                              (rows == 4u || rows == 8u || rows == 10u || rows == 16u));
                 if (!ngram_tree_.tokens.empty()) {
                     NgramTreeMetadata meta{};
                     std::copy(ngram_tree_.parent.begin(), ngram_tree_.parent.end(), meta.parents.begin());

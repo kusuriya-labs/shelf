@@ -5,6 +5,7 @@
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_verify_options.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/runtime/kv_pages.h>
 
@@ -720,24 +721,23 @@ std::vector<MtpGdnRankState> all_rank_states(const MtpDrafter& drafter) {
 }
 
 ExecuteBatchOptions verify_options_for(const MtpGdnRankState& state, uint32_t rows) {
-    ExecuteBatchOptions options;
-    options.gdn_spec_history = gdn_spec_history_view(state.history, rows);
-    options.gdn_compact.delta = state.compact_delta;
-    options.gdn_compact.k = state.compact_k;
-    options.gdn_compact.a = state.compact_a;
-    options.gdn_compact.delta_layer_stride = state.compact_delta_layer_stride;
-    options.gdn_compact.k_layer_stride = state.compact_k_layer_stride;
-    options.gdn_compact.a_layer_stride = state.compact_a_layer_stride;
-    options.qsa_spec_history.partial = state.qsa_partial_history;
-    options.qsa_spec_history.counts = state.qsa_count_history;
-    options.qsa_spec_history.rows = state.qsa_history_rows;
-    options.qsa_spec_history.partial_state_stride = state.qsa_partial_state_stride;
-    options.qsa_spec_history.count_state_stride = state.qsa_count_state_stride;
-    options.ple_conv_history.store = state.ple_conv_history;
-    options.ple_conv_history.rows = state.ple_conv_history_rows;
-    options.ple_conv_history.state_stride = state.ple_conv_state_stride;
-    options.use_verify_graph = true;
-    return options;
+    SpecVerifyStateView view;
+    view.gdn_history = gdn_spec_history_view(state.history, rows);
+    view.gdn_compact.delta = state.compact_delta;
+    view.gdn_compact.k = state.compact_k;
+    view.gdn_compact.a = state.compact_a;
+    view.gdn_compact.delta_layer_stride = state.compact_delta_layer_stride;
+    view.gdn_compact.k_layer_stride = state.compact_k_layer_stride;
+    view.gdn_compact.a_layer_stride = state.compact_a_layer_stride;
+    view.qsa_history.partial = state.qsa_partial_history;
+    view.qsa_history.counts = state.qsa_count_history;
+    view.qsa_history.rows = state.qsa_history_rows;
+    view.qsa_history.partial_state_stride = state.qsa_partial_state_stride;
+    view.qsa_history.count_state_stride = state.qsa_count_state_stride;
+    view.ple_history.store = state.ple_conv_history;
+    view.ple_history.rows = state.ple_conv_history_rows;
+    view.ple_history.state_stride = state.ple_conv_state_stride;
+    return make_verify_options(view, true);
 }
 
 std::vector<ExecuteBatchOptions> build_verify_options(const MtpDrafter& drafter,
@@ -2901,26 +2901,24 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
 
         std::vector<ExecuteBatchOptions> options(context.ranks.size());
         for (std::size_t r = 0u; r < options.size(); ++r) {
-            options[r].gdn_spec_history =
-                gdn_spec_history_view(context.ranks[r].history, chunk_rows);
-            options[r].gdn_compact.delta = context.ranks[r].compact_delta;
-            options[r].gdn_compact.k = context.ranks[r].compact_k;
-            options[r].gdn_compact.a = context.ranks[r].compact_a;
-            options[r].gdn_compact.delta_layer_stride =
-                context.ranks[r].compact_delta_layer_stride;
-            options[r].gdn_compact.k_layer_stride = context.ranks[r].compact_k_layer_stride;
-            options[r].gdn_compact.a_layer_stride = context.ranks[r].compact_a_layer_stride;
-            options[r].qsa_spec_history.partial = context.ranks[r].qsa_partial_history;
-            options[r].qsa_spec_history.counts = context.ranks[r].qsa_count_history;
-            options[r].qsa_spec_history.rows = context.ranks[r].qsa_history_rows;
-            options[r].qsa_spec_history.partial_state_stride =
-                context.ranks[r].qsa_partial_state_stride;
-            options[r].qsa_spec_history.count_state_stride =
-                context.ranks[r].qsa_count_state_stride;
-            options[r].ple_conv_history.store = context.ranks[r].ple_conv_history;
-            options[r].ple_conv_history.rows = context.ranks[r].ple_conv_history_rows;
-            options[r].ple_conv_history.state_stride = context.ranks[r].ple_conv_state_stride;
-            options[r].use_verify_graph = true;
+            const MtpGdnRankState& rank = context.ranks[r];
+            SpecVerifyStateView view;
+            view.gdn_history = gdn_spec_history_view(rank.history, chunk_rows);
+            view.gdn_compact.delta = rank.compact_delta;
+            view.gdn_compact.k = rank.compact_k;
+            view.gdn_compact.a = rank.compact_a;
+            view.gdn_compact.delta_layer_stride = rank.compact_delta_layer_stride;
+            view.gdn_compact.k_layer_stride = rank.compact_k_layer_stride;
+            view.gdn_compact.a_layer_stride = rank.compact_a_layer_stride;
+            view.qsa_history.partial = rank.qsa_partial_history;
+            view.qsa_history.counts = rank.qsa_count_history;
+            view.qsa_history.rows = rank.qsa_history_rows;
+            view.qsa_history.partial_state_stride = rank.qsa_partial_state_stride;
+            view.qsa_history.count_state_stride = rank.qsa_count_state_stride;
+            view.ple_history.store = rank.ple_conv_history;
+            view.ple_history.rows = rank.ple_conv_history_rows;
+            view.ple_history.state_stride = rank.ple_conv_state_stride;
+            options[r] = make_verify_options(view, true);
         }
         MtpDrafter& leader = *slots[chunk.front()].drafter;
         auto executed = leader.tp_hook != nullptr
