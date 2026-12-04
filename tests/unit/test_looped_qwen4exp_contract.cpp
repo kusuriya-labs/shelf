@@ -1,6 +1,6 @@
 #include <shelf/io/safetensors_reader.h>
-#include <shelf/models/qwen4exp/model/looped_adapter.h>
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/looped_adapter.h>
+#include <shelf/models/qwen4/exp/lower_to_primitives.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/loop_gate.h>
 

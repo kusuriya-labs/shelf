@@ -1,8 +1,8 @@
-#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
+#include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/core/memory/arena.h>
-#include <shelf/models/common/qwen4_hybrid/config.h>
+#include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
-#include <shelf/models/qwen4moe/weights/qwen4moe_weights.h>
+#include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/fp8/fp8_native.h>
@@ -58,7 +58,7 @@ std::uint64_t splitmix_ref(std::uint64_t value) {
 }
 
 std::vector<std::uint64_t> expected_ple_rows(
-    const shelf::qwen4_hybrid::Qwen4TextConfig& config,
+    const shelf::qwen4::Qwen4TextConfig& config,
     const std::vector<std::int32_t>& history, std::size_t out_len) {
     const std::size_t heads = config.ple.ngram_heads();
     std::vector<std::int64_t> sizes;
@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--arena-gib") == 0 && i + 1 < argc) arena_gib = std::stoul(argv[++i]);
     }
 
-    auto config_result = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
+    auto config_result = shelf::qwen4::read_qwen4_text_config(model_dir);
     if (!config_result.ok()) {
         std::fprintf(stderr, "config: %s\n", config_result.status().message().c_str());
         return 1;
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
           "HF fp8 block quantization is detected");
 
     if (!skip_ple) {
-        auto geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+        auto geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
         check(geometry.ok(), "PLE geometry resolves");
         if (!geometry.ok()) return 1;
         auto table = shelf::qwen_backbone::PleTable::load(model_dir, geometry.value());
@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
         const auto& ple = table.value();
         check(ple.row_width() == 128u && ple.head_count() == 16u,
               "PLE table row width and head count");
-        check(ple.rows() == shelf::qwen4_hybrid::qwen4_ple_padded_rows(config).value(),
+        check(ple.rows() == shelf::qwen4::qwen4_ple_padded_rows(config).value(),
               "PLE table covers the padded row count");
         std::vector<std::int32_t> history = {
             config.ple.eos_token_id, config.ple.eos_token_id, 100, 200, 300};

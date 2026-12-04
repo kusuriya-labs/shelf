@@ -1,8 +1,8 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/looped_qwen.h>
-#include <shelf/models/qwen4exp/model/looped_adapter.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
+#include <shelf/models/qwen4/exp/looped_adapter.h>
+#include <shelf/models/qwen4/exp/config.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 
 #include <hip/hip_runtime.h>

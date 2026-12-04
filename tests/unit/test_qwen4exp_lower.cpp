@@ -1,4 +1,4 @@
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/lower_to_primitives.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 
 #include <cstdio>

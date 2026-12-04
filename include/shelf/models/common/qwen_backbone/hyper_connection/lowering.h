@@ -83,5 +83,5 @@ Result<HyperConnectionSiteOutput> emit_hyper_connection_site(
     bool with_inject,
     const char* debug_prefix);
 
-}  // namespace qwen4_hybrid
+}  // namespace qwen4
 }  // namespace shelf

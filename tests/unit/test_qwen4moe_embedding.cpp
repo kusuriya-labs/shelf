@@ -1,7 +1,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/kernels/optimized/embedding.h>
-#include <shelf/models/common/qwen4_hybrid/config.h>
-#include <shelf/models/qwen4moe/weights/qwen4moe_weights.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 
 #include <hip/hip_runtime.h>
@@ -44,7 +44,7 @@ int main(int argc, char** argv) {
     check(arena.ok(), "arena");
     if (!arena.ok()) return 1;
 
-    auto config = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
+    auto config = shelf::qwen4::read_qwen4_text_config(model_dir);
     check(config.ok(), "config");
     shelf::qwen4moe::LoadOptions options;
     options.tp_size = 2;

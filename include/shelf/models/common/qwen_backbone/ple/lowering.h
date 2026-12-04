@@ -47,5 +47,5 @@ Result<::shelf::runtime::ValueId> emit_qwen4_ple(
     ::shelf::runtime::ValueId embeddings,
     const char* debug_prefix);
 
-}  // namespace qwen4_hybrid
+}  // namespace qwen4
 }  // namespace shelf

@@ -1,5 +1,5 @@
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/qwen4exp/model/hyper_connection_lowering.h>
+#include <shelf/models/qwen4/exp/hyper_connection_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 

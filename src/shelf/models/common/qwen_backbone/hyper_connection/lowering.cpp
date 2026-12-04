@@ -141,5 +141,5 @@ Result<HyperConnectionSiteOutput> emit_hyper_connection_site(
     return HyperConnectionSiteOutput{mix.value().mixed, applied.value()};
 }
 
-}  // namespace qwen4_hybrid
+}  // namespace qwen4
 }  // namespace shelf

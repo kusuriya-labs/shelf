@@ -7,8 +7,8 @@
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/models/common/qwen4_hybrid/config.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/exp/config.h>
 #include <shelf/models/tp_rank_model.h>
 
 #include <algorithm>
@@ -187,7 +187,7 @@ Status validate_model_runtime_options(const ModelRuntimeRequest& request,
 
 std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass model_class) {
     if (model_class != ModelClass::Qwen4Exp && model_class != ModelClass::Qwen4Moe) return 0u;
-    auto config = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
+    auto config = shelf::qwen4::read_qwen4_text_config(model_dir);
     if (!config.ok()) return 0u;
     return static_cast<std::uint32_t>(config.value().hc_count * config.value().hidden_size);
 }

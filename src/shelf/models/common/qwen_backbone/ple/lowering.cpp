@@ -128,5 +128,5 @@ Result<RT::ValueId> emit_qwen4_ple(Emitter& em,
     return updated;
 }
 
-}  // namespace qwen4_hybrid
+}  // namespace qwen4
 }  // namespace shelf

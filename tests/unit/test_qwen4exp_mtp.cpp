@@ -7,9 +7,9 @@
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/qwen4exp/weights/qwen4exp_weights.h>
+#include <shelf/models/qwen4/exp/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/exp/weights.h>
 
 #include <hip/hip_runtime.h>
 

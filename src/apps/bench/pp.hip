@@ -683,7 +683,7 @@ int run_pp(int argc, char** argv) {
     }
 
     struct PlePrefetchWorker {
-        const shelf::qwen4exp::PleTable* table = nullptr;
+        const shelf::qwen_backbone::PleTable* table = nullptr;
         std::thread worker;
         std::mutex mutex;
         std::condition_variable cv;
@@ -695,7 +695,7 @@ int run_pp(int argc, char** argv) {
         std::optional<Job> job;
         bool stop = false;
 
-        explicit PlePrefetchWorker(const shelf::qwen4exp::PleTable* t) : table(t) {
+        explicit PlePrefetchWorker(const shelf::qwen_backbone::PleTable* t) : table(t) {
             worker = std::thread([this] {
                 while (true) {
                     Job local;

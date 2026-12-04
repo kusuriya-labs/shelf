@@ -1,7 +1,7 @@
-#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
+#include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/io/safetensors_writer.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/qwen4exp/weights/ple_table.h>
+#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/quantization/ngram/ngram.h>
 
 #include <bit>
@@ -27,7 +27,7 @@ void check(bool ok, const char* what) {
     }
 }
 
-std::vector<shelf::bf16_t> sequential(const shelf::qwen4exp::PleTable& table,
+std::vector<shelf::bf16_t> sequential(const shelf::qwen_backbone::PleTable& table,
                                       const std::vector<std::int32_t>& prefix,
                                       const std::vector<std::int32_t>& tokens) {
     std::vector<std::int32_t> history(prefix);
@@ -44,7 +44,7 @@ std::vector<shelf::bf16_t> sequential(const shelf::qwen4exp::PleTable& table,
 }
 
 int main() {
-    using shelf::qwen4exp::PleTable;
+    using shelf::qwen_backbone::PleTable;
     using shelf::qwen4exp::Qwen4ExpTextConfig;
 
     Qwen4ExpTextConfig config;
@@ -118,7 +118,7 @@ int main() {
     check(json.ok(), "manifest serialize");
     std::ofstream(root / "ngram_manifest.json") << json.value();
 
-    auto geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+    auto geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
     if (!geometry.ok()) {
         std::printf("geometry: %s\n", geometry.status().message().c_str());
         return 1;
@@ -167,7 +167,7 @@ int main() {
     fs::create_directories(fp8);
     config.ple.split_ngram_parts = 1u;
     const auto padded = shelf::qwen4exp::qwen4exp_ple_padded_rows(config, 0u);
-    auto fp8_geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+    auto fp8_geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
     check(fp8_geometry.ok(), "FP8 geometry resolves");
     const std::string prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
     const std::string weight = prefix + "shard_0.weight";

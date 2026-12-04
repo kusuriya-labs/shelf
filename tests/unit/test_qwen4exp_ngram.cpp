@@ -1,6 +1,6 @@
-#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_model.h>
-#include <shelf/models/qwen4exp/weights/ple_table.h>
+#include <shelf/models/qwen4/model/ple_geometry.h>
+#include <shelf/models/qwen4/exp/model.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/quantization/ngram/ngram.h>
 #include <shelf/io/safetensors_writer.h>
 #include <bit>
@@ -14,7 +14,7 @@
 
 namespace fs = std::filesystem;
 namespace nq = shelf::quantization::ngram;
-using shelf::qwen4exp::PleTable;
+using shelf::qwen_backbone::PleTable;
 using shelf::qwen4exp::Qwen4ExpTextConfig;
 
 int main() {
@@ -134,7 +134,7 @@ int main() {
         auto bad = manifest;
         bad.tables[0].head = 16;
         std::ofstream(root / "ngram_manifest.json") << nq::serialize_manifest(bad).value();
-        auto bad_geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+        auto bad_geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
         check(!bad_geometry.ok() ||
                   !PleTable::load(root.string(), bad_geometry.value()).ok(),
               "reject geometry");

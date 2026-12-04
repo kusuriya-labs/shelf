@@ -14,14 +14,14 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
-#include <shelf/models/qwen4exp/model/looped_adapter.h>
-#include <shelf/models/common/qwen4_hybrid/expert_residency.h>
-#include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
-#include <shelf/models/qwen4exp/weights/tp_rank_model.h>
-#include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
-#include <shelf/models/qwen4moe/model/executor_definition.h>
-#include <shelf/models/qwen4exp/weights/ple_table.h>
+#include <shelf/models/qwen4/exp/looped_adapter.h>
+#include <shelf/models/qwen4/moe/expert_residency.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/tp_rank_model.h>
+#include <shelf/models/qwen4/model/executor_footprint.h>
+#include <shelf/models/qwen4/moe/executor_definition.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -198,7 +198,7 @@ Result<LoadedModel> LoadedModel::load(
         if (out.qwen4exp_->weights().host_experts != 0u) {
             out.moe_cache_ =
                 shelf::moe::ExpertCache::create(
-                    shelf::qwen4_hybrid::expert_residency(out.qwen4exp_->weights()));
+                    shelf::qwen4::expert_residency(out.qwen4exp_->weights()));
         }
         return out;
     }
@@ -418,7 +418,7 @@ MtpExecutorTerms mtp_executor_terms(const LoadedModel& model, std::size_t rows,
         const auto& q4 = *model.qwen4exp_model();
         terms.token_row_intermediate =
             q4.text_config().ffn.shared_expert_intermediate_size;
-        terms.grouped_executor_bytes = shelf::qwen4_hybrid::mtp_grouped_executor_bytes(
+        terms.grouped_executor_bytes = shelf::qwen4::mtp_grouped_executor_bytes(
             q4.text_config(), rows, context_tokens);
         terms.exl3_linear_workspace = true;
     } else if (model.moe_model() != nullptr) {
@@ -535,7 +535,7 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
     if (qwen4moe_ != nullptr) {
         shelf::qwen4exp::Qwen4ExpLowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
-        auto lowered = shelf::qwen4_hybrid::lower_qwen4_mtp_to_primitives(
+        auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(
             qwen4moe_->text_config(), qwen4moe_->weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         input.lowered = lowered.release();

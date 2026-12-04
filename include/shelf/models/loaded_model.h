@@ -8,8 +8,8 @@
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_model.h>
-#include <shelf/models/qwen4moe/model/qwen4moe_model.h>
+#include <shelf/models/qwen4/exp/model.h>
+#include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/common/moe/expert_cache.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>

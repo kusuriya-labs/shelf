@@ -6,7 +6,8 @@
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
-#include <shelf/models/common/qwen4_hybrid/config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
 
@@ -145,7 +146,7 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
     auto hc = shelf::qwen_hybrid::has_text_config_key(model_dir, "hc_count");
     if (!hc.ok()) return hc.status();
     if (ple.value() && hc.value()) {
-        auto qwen4 = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
+        auto qwen4 = shelf::qwen4::read_qwen4_text_config(model_dir);
         if (!qwen4.ok()) return qwen4.status();
         classification.architecture = ModelArchitecture::Qwen4;
         classification.ffn =

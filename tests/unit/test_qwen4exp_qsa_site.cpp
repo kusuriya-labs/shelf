@@ -1,6 +1,6 @@
 #include <shelf/models/common/emitter.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
-#include <shelf/models/qwen4exp/model/qsa_lowering.h>
+#include <shelf/models/qwen4/exp/qsa_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 

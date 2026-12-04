@@ -2,10 +2,10 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_model.h>
-#include <shelf/models/qwen4exp/weights/ple_table.h>
-#include <shelf/models/qwen4exp/weights/qwen4exp_weights.h>
+#include <shelf/models/qwen4/exp/config.h>
+#include <shelf/models/qwen4/exp/model.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/exp/weights.h>
 
 #include <hip/hip_runtime.h>
 
@@ -161,9 +161,9 @@ void verify_expert_sample(const std::string& model_dir, const shelf::qwen4exp::Q
     }
 }
 
-void verify_ple(const shelf::qwen4exp::PleTable& table,
+void verify_ple(const shelf::qwen_backbone::PleTable& table,
                 const shelf::qwen4exp::Qwen4ExpTextConfig& config) {
-    const auto expected_count = table.format() == shelf::qwen4exp::PleTable::TableFormat::Ngram
+    const auto expected_count = table.format() == shelf::qwen_backbone::PleTable::TableFormat::Ngram
         ? 320001446u : 320001536u;
     check(table.rows() == expected_count, "PLE row count matches the checkpoint layout");
     check(table.row_width() == 160u, "PLE row width is 160");
@@ -260,7 +260,7 @@ int main(int argc, char** argv) {
                  config.num_hidden_layers, config.hidden_size, config.ffn.num_experts,
                  config.ffn.num_experts_per_tok, config.hc_count, config.ple.layer_ids.size());
 
-    std::shared_ptr<const shelf::qwen4exp::PleTable> ple;
+    std::shared_ptr<const shelf::qwen_backbone::PleTable> ple;
     if (!skip_ple) {
         auto ple_result = shelf::qwen4exp::Qwen4ExpModel::adopt({}, config, model_dir);
         if (!ple_result.ok()) {

@@ -1,15 +1,15 @@
-#include <shelf/models/common/qwen4_hybrid/weights.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_model.h>
-#include <shelf/models/qwen4exp/model/executor_definition.h>
-#include <shelf/models/qwen4moe/model/qwen4moe_model.h>
-#include <shelf/models/qwen4moe/model/executor_definition.h>
+#include <shelf/models/qwen4/model/weights.h>
+#include <shelf/models/qwen4/exp/model.h>
+#include <shelf/models/qwen4/exp/executor_definition.h>
+#include <shelf/models/qwen4/moe/model.h>
+#include <shelf/models/qwen4/moe/executor_definition.h>
 #include <shelf/runtime/executor.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <string>
 
-namespace q4 = shelf::qwen4_hybrid;
+namespace q4 = shelf::qwen4;
 namespace rt = shelf::runtime;
 
 namespace {

@@ -554,14 +554,14 @@ target_compile_options(shelf_moe PRIVATE -Wall -Wextra -Wpedantic -Werror=return
 # config.json's model_type; this target holds the parts every Qwen4 variant shares.
 set(
     SHELF_QWEN4_HYBRID_SOURCES
-    src/shelf/models/common/qwen4_hybrid/config.cpp
-    src/shelf/models/common/qwen4_hybrid/ple_geometry.cpp
-    src/shelf/models/common/qwen4_hybrid/layer_lowering.cpp
-    src/shelf/models/common/qwen4_hybrid/moe_lowering.cpp
-    src/shelf/models/common/qwen4_hybrid/qsa_lowering.cpp
-    src/shelf/models/common/qwen4_hybrid/lower_to_primitives.cpp
-    src/shelf/models/common/qwen4_hybrid/executor_footprint.cpp
-    src/shelf/models/common/qwen4_hybrid/expert_residency.cpp
+    src/shelf/models/qwen4/model/config.cpp
+    src/shelf/models/qwen4/model/ple_geometry.cpp
+    src/shelf/models/qwen4/model/layer_lowering.cpp
+    src/shelf/models/qwen4/moe/moe_lowering.cpp
+    src/shelf/models/qwen4/model/qsa_lowering.cpp
+    src/shelf/models/qwen4/model/lower_to_primitives.cpp
+    src/shelf/models/qwen4/model/executor_footprint.cpp
+    src/shelf/models/qwen4/moe/expert_residency.cpp
 )
 
 add_library(shelf_qwen4_hybrid STATIC ${SHELF_QWEN4_HYBRID_SOURCES})
@@ -577,13 +577,13 @@ target_compile_options(shelf_qwen4_hybrid PRIVATE -Wall -Wextra -Wpedantic -Werr
 # forward/executor path is a later family port.
 set(
     SHELF_QWEN4EXP_SOURCES
-    src/shelf/models/qwen4exp/model/qwen4exp_config.cpp
-    src/shelf/models/qwen4exp/model/qwen4exp_model.cpp
-    src/shelf/models/qwen4exp/model/looped_adapter.cpp
-    src/shelf/models/qwen4exp/weights/qwen4exp_load.cpp
-    src/shelf/models/qwen4exp/model/executor_definition.cpp
-    src/shelf/models/qwen4exp/weights/tp_rank_model.cpp
-    src/shelf/models/qwen4exp/weights/pipeline_stage_model.cpp
+    src/shelf/models/qwen4/exp/config.cpp
+    src/shelf/models/qwen4/exp/model.cpp
+    src/shelf/models/qwen4/exp/looped_adapter.cpp
+    src/shelf/models/qwen4/exp/load.cpp
+    src/shelf/models/qwen4/exp/executor_definition.cpp
+    src/shelf/models/qwen4/exp/tp_rank_model.cpp
+    src/shelf/models/qwen4/exp/pipeline_stage_model.cpp
 )
 
 add_library(shelf_qwen4exp STATIC ${SHELF_QWEN4EXP_SOURCES})
@@ -599,10 +599,10 @@ target_compile_options(shelf_qwen4exp PRIVATE -Wall -Wextra -Wpedantic -Werror=r
 # comes from common/qwen4_hybrid, and the lowering structs are reused from qwen4exp.
 set(
     SHELF_QWEN4MOE_SOURCES
-    src/shelf/models/qwen4moe/model/qwen4moe_model.cpp
-    src/shelf/models/qwen4moe/model/executor_definition.cpp
-    src/shelf/models/qwen4moe/weights/qwen4moe_load.cpp
-    src/shelf/models/qwen4moe/weights/tp_rank_model.cpp
+    src/shelf/models/qwen4/moe/model.cpp
+    src/shelf/models/qwen4/moe/executor_definition.cpp
+    src/shelf/models/qwen4/moe/load.cpp
+    src/shelf/models/qwen4/moe/tp_rank_model.cpp
 )
 
 add_library(shelf_qwen4moe STATIC ${SHELF_QWEN4MOE_SOURCES})
