@@ -88,24 +88,56 @@ ModelFamily model_family(const LoadedModelWeights& loaded) noexcept {
         : ModelFamily::Dense;
 }
 
-Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
+ModelFamily family_of(const ModelClassification& classification) noexcept {
+    switch (classification.checkpoint) {
+        case CheckpointContract::Qwen4Exp:
+            return ModelFamily::Qwen4Exp;
+        case CheckpointContract::Qwen4Moe:
+            return ModelFamily::Qwen4Moe;
+        case CheckpointContract::Qwen35Moe:
+            return ModelFamily::Moe;
+        case CheckpointContract::Plamo3:
+            return ModelFamily::Plamo3;
+        case CheckpointContract::HunyuanDense:
+            return ModelFamily::HunyuanDense;
+        case CheckpointContract::Inkling2:
+            return ModelFamily::Inkling2;
+        case CheckpointContract::Qwen35Dense:
+            break;
+    }
+    return ModelFamily::Dense;
+}
+
+Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
+    ModelClassification classification;
     auto hunyuan = shelf::hunyuan_dense::is_hunyuan_dense_config(model_dir);
     if (!hunyuan.ok()) return hunyuan.status();
     if (hunyuan.value()) {
         auto config = shelf::hunyuan_dense::read_config(model_dir);
         if (!config.ok()) return config.status();
-        return ModelFamily::HunyuanDense;
+        classification.architecture = ModelArchitecture::HunyuanDense;
+        classification.checkpoint = CheckpointContract::HunyuanDense;
+        classification.ffn = FfnKind::Dense;
+        return classification;
     }
     auto plamo = shelf::plamo3::is_plamo3_config(model_dir);
     if (!plamo.ok()) return plamo.status();
     if (plamo.value()) {
         auto config = shelf::plamo3::read_config(model_dir);
         if (!config.ok()) return config.status();
-        return ModelFamily::Plamo3;
+        classification.architecture = ModelArchitecture::Plamo3;
+        classification.checkpoint = CheckpointContract::Plamo3;
+        classification.ffn = FfnKind::Dense;
+        return classification;
     }
     auto inkling = shelf::inkling2::probe_config(model_dir);
     if (!inkling.ok()) return inkling.status();
-    if (inkling.value()) return ModelFamily::Inkling2;
+    if (inkling.value()) {
+        classification.architecture = ModelArchitecture::Inkling2;
+        classification.checkpoint = CheckpointContract::Inkling2;
+        classification.ffn = FfnKind::Dense;
+        return classification;
+    }
     auto experts = shelf::qwen35moe::read_declared_num_experts(model_dir);
     if (!experts.ok()) return experts.status();
     auto ple = shelf::qwen_hybrid::has_text_config_key(model_dir, "ple_layer_ids");
@@ -115,13 +147,25 @@ Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
     if (ple.value() && hc.value()) {
         auto qwen4 = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
         if (!qwen4.ok()) return qwen4.status();
-        if (is_qwen4_moe_identity(qwen4.value().declared_model_type)) {
-            return probe_qwen4_moe_family(model_dir);
-        }
-        return ModelFamily::Qwen4Exp;
+        classification.architecture = ModelArchitecture::Qwen4;
+        classification.ffn =
+            qwen4.value().ffn.num_experts != 0u ? FfnKind::Moe : FfnKind::Dense;
+        classification.checkpoint = qwen4.value().declared_model_type == "qwen4_moe"
+            ? CheckpointContract::Qwen4Moe
+            : CheckpointContract::Qwen4Exp;
+        return classification;
     }
-    if (experts.value() > 0u) return ModelFamily::Moe;
-    return ModelFamily::Dense;
+    classification.architecture = ModelArchitecture::Qwen35;
+    classification.ffn = experts.value() > 0u ? FfnKind::Moe : FfnKind::Dense;
+    classification.checkpoint = experts.value() > 0u ? CheckpointContract::Qwen35Moe
+                                                     : CheckpointContract::Qwen35Dense;
+    return classification;
+}
+
+Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
+    auto classification = classify_model_dir(model_dir);
+    if (!classification.ok()) return classification.status();
+    return family_of(classification.value());
 }
 
 Result<LoadedModelWeights> load_model_weights(

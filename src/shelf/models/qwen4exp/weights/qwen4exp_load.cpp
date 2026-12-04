@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/tensor_alloc.h>
 #include <shelf/models/common/qwen4_hybrid/rank_reader.h>
 #include <shelf/models/common/qwen4_hybrid/rank_load.h>
 #include <shelf/models/common/qwen4_hybrid/tp_plan.h>
@@ -49,6 +50,12 @@ using ::shelf::qwen4_hybrid::load_qwen4_mixer;
 using ::shelf::qwen4_hybrid::qwen4_layer_range;
 using ::shelf::qwen4_hybrid::Qwen4LayerRange;
 using ::shelf::qwen4_hybrid::open_qwen4_rank_reader;
+using ::shelf::qwen4_hybrid::qwen4_alloc_f32;
+using ::shelf::qwen4_hybrid::qwen4_alloc_i32;
+using ::shelf::qwen4_hybrid::qwen4_alloc_u8;
+using ::shelf::qwen4_hybrid::qwen4_alloc_u16;
+using ::shelf::qwen4_hybrid::qwen4_copy_async;
+using ::shelf::qwen4_hybrid::qwen4_copy_from_staging;
 using ::shelf::qwen4_hybrid::Qwen4RankReader;
 using ::shelf::qwen4_hybrid::Qwen4RankReaderRequest;
 using ::shelf::qwen4_hybrid::load_qwen4_rank_body;
@@ -69,56 +76,6 @@ using shelf::gpu::Tensor;
 using shelf::weights::MatrixWeight;
 using shelf::weights::TensorPartitionPlan;
 using shelf::weights::WeightLoadOptions;
-
-constexpr std::uint64_t kTensorAlignment = 256u;
-
-Tensor alloc_u8(std::uint64_t bytes, const std::vector<std::size_t>& shape,
-                const std::vector<std::size_t>& strides, GpuArena& arena) {
-    auto view = arena.allocate_aligned(static_cast<std::size_t>(bytes), kTensorAlignment);
-    if (!view.ok()) return {};
-    auto tensor = Tensor::create<std::uint8_t>(view.release(), shape, strides);
-    if (!tensor.ok()) return {};
-    return tensor.release();
-}
-
-Tensor alloc_u16(std::uint64_t bytes, const std::vector<std::size_t>& shape,
-                 const std::vector<std::size_t>& strides, GpuArena& arena) {
-    auto view = arena.allocate_aligned(static_cast<std::size_t>(bytes), kTensorAlignment);
-    if (!view.ok()) return {};
-    auto tensor = Tensor::create<std::uint16_t>(view.release(), shape, strides);
-    if (!tensor.ok()) return {};
-    return tensor.release();
-}
-
-Tensor alloc_i32(std::uint64_t count, const std::vector<std::size_t>& shape,
-                 const std::vector<std::size_t>& strides, GpuArena& arena) {
-    auto view = arena.allocate_aligned(static_cast<std::size_t>(count * sizeof(std::int32_t)),
-                                       kTensorAlignment);
-    if (!view.ok()) return {};
-    auto tensor = Tensor::create<std::int32_t>(view.release(), shape, strides);
-    if (!tensor.ok()) return {};
-    return tensor.release();
-}
-
-Status copy_async(void* dst, const void* src, std::size_t bytes, hipStream_t stream,
-                  const char* what) {
-    const hipError_t error = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
-    if (error != hipSuccess) {
-        return Status::hip_error(what, hipGetErrorString(error), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
-Status copy_from_staging(void* dst, const void* src, std::size_t bytes, hipStream_t stream,
-                         const char* what) {
-    Status st = copy_async(dst, src, bytes, stream, what);
-    if (!st.ok()) return st;
-    const hipError_t error = hipStreamSynchronize(stream);
-    if (error != hipSuccess) {
-        return Status::hip_error(what, hipGetErrorString(error), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
 
 struct QuantizedLmHeadSummary {
     qqm::QuantizedEncoding encoding = qqm::QuantizedEncoding::Bf16;
@@ -330,21 +287,21 @@ Result<MatrixWeight> load_mxfp4_expert_matrix(
             w.scales_batch_stride_bytes = scales_batch;
             const std::uint64_t tiles =
                 rows / shelf::quantization::mxfp4::mxfp4_native_output_tile;
-            w.codes = alloc_u8(
+            w.codes = qwen4_alloc_u8(
                 codes_batch * vram_experts,
                 {vram_experts, static_cast<std::size_t>(tiles),
                  static_cast<std::size_t>(w.codes_row_stride_bytes)},
                 {static_cast<std::size_t>(codes_batch),
                  static_cast<std::size_t>(w.codes_row_stride_bytes), 1u},
                 arena);
-            w.scales = alloc_u8(
+            w.scales = qwen4_alloc_u8(
                 scales_batch * vram_experts,
                 {vram_experts, static_cast<std::size_t>(rows),
                  static_cast<std::size_t>(w.scale_row_stride_bytes)},
                 {static_cast<std::size_t>(scales_batch),
                  static_cast<std::size_t>(w.scale_row_stride_bytes), 1u},
                 arena);
-            w.row_ref = alloc_u8(
+            w.row_ref = qwen4_alloc_u8(
                 static_cast<std::uint64_t>(rows) * vram_experts,
                 {vram_experts, static_cast<std::size_t>(rows)},
                 {static_cast<std::size_t>(rows), 1u}, arena);
@@ -369,15 +326,15 @@ Result<MatrixWeight> load_mxfp4_expert_matrix(
                 return Status::invalid_state("Qwen4Exp VRAM expert plane is not allocated",
                                              __FILE__, __LINE__);
             }
-            Status st = copy_async(w.codes.data<std::uint8_t>() + local * codes_batch,
+            Status st = qwen4_copy_async(w.codes.data<std::uint8_t>() + local * codes_batch,
                                    native.codes.data(), static_cast<std::size_t>(codes_batch),
                                    stream, "Qwen4Exp MXFP4 expert codes upload");
             if (!st.ok()) return st;
-            st = copy_async(w.scales.data<std::uint8_t>() + local * scales_batch,
+            st = qwen4_copy_async(w.scales.data<std::uint8_t>() + local * scales_batch,
                             native.scales.data(), static_cast<std::size_t>(scales_batch),
                             stream, "Qwen4Exp MXFP4 expert scales upload");
             if (!st.ok()) return st;
-            st = copy_from_staging(
+            st = qwen4_copy_from_staging(
                 w.row_ref.data<std::uint8_t>() + static_cast<std::uint64_t>(local) * rows,
                 native.row_ref.data(), static_cast<std::size_t>(rows), stream,
                 "Qwen4Exp MXFP4 expert row_ref upload");
@@ -603,14 +560,14 @@ Result<MatrixWeight> load_expert_matrix_tp(const qqb::QuantizedModelReader& read
                 w.exl3_suh_batch_stride_bytes = suh_bytes;
                 w.exl3_svh_batch_stride_bytes = svh_bytes;
                 w.exl3_marker_batch_stride_bytes = 4u;
-                w.codes = alloc_u8(trellis_bytes * vram_experts,
+                w.codes = qwen4_alloc_u8(trellis_bytes * vram_experts,
                                    {vram_experts, static_cast<std::size_t>(trellis_bytes)},
                                    {static_cast<std::size_t>(trellis_bytes), 1u}, arena);
-                w.exl3_suh = alloc_u16(suh_bytes * vram_experts,
+                w.exl3_suh = qwen4_alloc_u16(suh_bytes * vram_experts,
                                        {vram_experts, local_k}, {local_k, 1u}, arena);
-                w.exl3_svh = alloc_u16(svh_bytes * vram_experts,
+                w.exl3_svh = qwen4_alloc_u16(svh_bytes * vram_experts,
                                        {vram_experts, local_n}, {local_n, 1u}, arena);
-                w.exl3_marker = alloc_u8(4u * vram_experts, {vram_experts, 4u}, {4u, 1u},
+                w.exl3_marker = qwen4_alloc_u8(4u * vram_experts, {vram_experts, 4u}, {4u, 1u},
                                          arena);
                 if (w.codes.ndim() == 0 || w.exl3_suh.ndim() == 0 ||
                     w.exl3_svh.ndim() == 0 || w.exl3_marker.ndim() == 0) {
@@ -635,21 +592,21 @@ Result<MatrixWeight> load_expert_matrix_tp(const qqb::QuantizedModelReader& read
                     __FILE__, __LINE__);
             }
             if (local < vram_experts) {
-                Status st = copy_async(w.codes.data<std::uint8_t>() + local * trellis_bytes,
+                Status st = qwen4_copy_async(w.codes.data<std::uint8_t>() + local * trellis_bytes,
                                        v->codes.data, static_cast<std::size_t>(trellis_bytes),
                                        stream, "Qwen4Exp expert TP trellis upload");
                 if (!st.ok()) return st;
-                st = copy_async(w.exl3_suh.data<std::uint16_t>() +
+                st = qwen4_copy_async(w.exl3_suh.data<std::uint16_t>() +
                                     static_cast<std::size_t>(local) * local_k,
                                 v->suh.data, static_cast<std::size_t>(suh_bytes), stream,
                                 "Qwen4Exp expert TP suh upload");
                 if (!st.ok()) return st;
-                st = copy_async(w.exl3_svh.data<std::uint16_t>() +
+                st = qwen4_copy_async(w.exl3_svh.data<std::uint16_t>() +
                                     static_cast<std::size_t>(local) * local_n,
                                 v->svh.data, static_cast<std::size_t>(svh_bytes), stream,
                                 "Qwen4Exp expert TP svh upload");
                 if (!st.ok()) return st;
-                st = copy_async(w.exl3_marker.data<std::uint8_t>() +
+                st = qwen4_copy_async(w.exl3_marker.data<std::uint8_t>() +
                                     static_cast<std::size_t>(local) * 4u,
                                 v->marker.data, 4u, stream,
                                 "Qwen4Exp expert TP marker upload");
@@ -706,19 +663,19 @@ Result<MatrixWeight> load_expert_matrix_tp(const qqb::QuantizedModelReader& read
             w.storage_scale_stride_bytes = w.scale_row_stride_bytes;
             w.codes_batch_stride_bytes = tc;
             w.scales_batch_stride_bytes = ts;
-            w.codes = alloc_u8(tc * vram_experts,
+            w.codes = qwen4_alloc_u8(tc * vram_experts,
                                {vram_experts, static_cast<std::size_t>(local_n / 16u),
                                 static_cast<std::size_t>(w.codes_row_stride_bytes)},
                                {static_cast<std::size_t>(tc),
                                 static_cast<std::size_t>(w.codes_row_stride_bytes), 1u},
                                arena);
-            w.scales = alloc_u8(ts * vram_experts,
+            w.scales = qwen4_alloc_u8(ts * vram_experts,
                                 {vram_experts, static_cast<std::size_t>(local_n),
                                  static_cast<std::size_t>(w.scale_row_stride_bytes)},
                                 {static_cast<std::size_t>(ts),
                                  static_cast<std::size_t>(w.scale_row_stride_bytes), 1u},
                                 arena);
-            w.row_ref = alloc_u8(tr * vram_experts,
+            w.row_ref = qwen4_alloc_u8(tr * vram_experts,
                                  {vram_experts, static_cast<std::size_t>(local_n)},
                                  {static_cast<std::size_t>(tr), 1u}, arena);
             if (w.codes.ndim() == 0 || w.scales.ndim() == 0 || w.row_ref.ndim() == 0) {
@@ -740,15 +697,15 @@ Result<MatrixWeight> load_expert_matrix_tp(const qqb::QuantizedModelReader& read
                 __FILE__, __LINE__);
         }
         if (local < vram_experts) {
-            Status st = copy_async(w.codes.data<std::uint8_t>() + local * tc,
+            Status st = qwen4_copy_async(w.codes.data<std::uint8_t>() + local * tc,
                                    native.codes.data(), static_cast<std::size_t>(tc), stream,
                                    "Qwen4Exp MXFP4 expert TP codes upload");
             if (!st.ok()) return st;
-            st = copy_async(w.scales.data<std::uint8_t>() + local * ts,
+            st = qwen4_copy_async(w.scales.data<std::uint8_t>() + local * ts,
                             native.scales.data(), static_cast<std::size_t>(ts), stream,
                             "Qwen4Exp MXFP4 expert TP scales upload");
             if (!st.ok()) return st;
-            st = copy_from_staging(w.row_ref.data<std::uint8_t>() + local * tr,
+            st = qwen4_copy_from_staging(w.row_ref.data<std::uint8_t>() + local * tr,
                                    native.row_ref.data(), static_cast<std::size_t>(tr), stream,
                                    "Qwen4Exp MXFP4 expert TP row_ref upload");
             if (!st.ok()) return st;
@@ -878,24 +835,24 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
     host_plane.exl3_svh_batch_stride_bytes = svh_bytes;
     host_plane.exl3_marker_batch_stride_bytes = 4u;
 
-    w.codes = alloc_u8(trellis_bytes * vram_experts,
+    w.codes = qwen4_alloc_u8(trellis_bytes * vram_experts,
                        {vram_experts, static_cast<std::size_t>(trellis_bytes)},
                        {static_cast<std::size_t>(trellis_bytes), 1u}, arena);
     if (w.codes.ndim() == 0) {
         return Status::insufficient_memory(
             "Qwen4Exp expert trellis plane allocation failed", __FILE__, __LINE__);
     }
-    w.exl3_suh = alloc_u16(suh_bytes * vram_experts, {vram_experts, k}, {k, 1u}, arena);
+    w.exl3_suh = qwen4_alloc_u16(suh_bytes * vram_experts, {vram_experts, k}, {k, 1u}, arena);
     if (w.exl3_suh.ndim() == 0) {
         return Status::insufficient_memory(
             "Qwen4Exp expert suh plane allocation failed", __FILE__, __LINE__);
     }
-    w.exl3_svh = alloc_u16(svh_bytes * vram_experts, {vram_experts, n}, {n, 1u}, arena);
+    w.exl3_svh = qwen4_alloc_u16(svh_bytes * vram_experts, {vram_experts, n}, {n, 1u}, arena);
     if (w.exl3_svh.ndim() == 0) {
         return Status::insufficient_memory(
             "Qwen4Exp expert svh plane allocation failed", __FILE__, __LINE__);
     }
-    w.exl3_marker = alloc_u8(4u * vram_experts, {vram_experts, 4u}, {4u, 1u}, arena);
+    w.exl3_marker = qwen4_alloc_u8(4u * vram_experts, {vram_experts, 4u}, {4u, 1u}, arena);
     if (w.exl3_marker.ndim() == 0) {
         return Status::insufficient_memory(
             "Qwen4Exp expert marker plane allocation failed", __FILE__, __LINE__);
@@ -972,21 +929,21 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
         };
         if (local < vram_experts) {
             if (hybrid) tiles(reordered.data());
-            Status st = hybrid ? copy_from_staging(w.codes.data<std::uint8_t>() + local * trellis_bytes,
+            Status st = hybrid ? qwen4_copy_from_staging(w.codes.data<std::uint8_t>() + local * trellis_bytes,
                                    reordered.data(), trellis_bytes, stream, "N-major expert upload")
-                               : copy_async(w.codes.data<std::uint8_t>() + local * trellis_bytes,
+                               : qwen4_copy_async(w.codes.data<std::uint8_t>() + local * trellis_bytes,
                                    value.codes.data, static_cast<std::size_t>(trellis_bytes),
                                    stream, "Qwen4Exp expert trellis upload");
             if (!st.ok()) return st;
-            st = copy_async(w.exl3_suh.data<std::uint16_t>() + static_cast<std::size_t>(local) * k,
+            st = qwen4_copy_async(w.exl3_suh.data<std::uint16_t>() + static_cast<std::size_t>(local) * k,
                             value.suh.data, static_cast<std::size_t>(suh_bytes), stream,
                             "Qwen4Exp expert suh upload");
             if (!st.ok()) return st;
-            st = copy_async(w.exl3_svh.data<std::uint16_t>() + static_cast<std::size_t>(local) * n,
+            st = qwen4_copy_async(w.exl3_svh.data<std::uint16_t>() + static_cast<std::size_t>(local) * n,
                             value.svh.data, static_cast<std::size_t>(svh_bytes), stream,
                             "Qwen4Exp expert svh upload");
             if (!st.ok()) return st;
-            st = copy_async(w.exl3_marker.data<std::uint8_t>() +
+            st = qwen4_copy_async(w.exl3_marker.data<std::uint8_t>() +
                                 static_cast<std::size_t>(local) * 4u,
                             value.marker.data, 4u, stream, "Qwen4Exp expert marker upload");
             if (!st.ok()) return st;
@@ -1280,7 +1237,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
                         : -1 - static_cast<std::int32_t>(expert - out.vram_experts);
             }
         }
-        out.expert_slot_map = alloc_i32(
+        out.expert_slot_map = qwen4_alloc_i32(
             map.size(),
             {config.num_hidden_layers, static_cast<std::size_t>(local_experts)},
             {static_cast<std::size_t>(local_experts), 1u}, arena);
@@ -1288,12 +1245,12 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
             return Status::insufficient_memory(
                 "Qwen4Exp expert slot map allocation failed", __FILE__, __LINE__);
         }
-        Status upload = copy_from_staging(
+        Status upload = qwen4_copy_from_staging(
             out.expert_slot_map.data<std::int32_t>(), map.data(),
             map.size() * sizeof(std::int32_t), stream,
             "Qwen4Exp expert slot map upload");
         if (!upload.ok()) return upload;
-        out.expert_route_freq = alloc_i32(
+        out.expert_route_freq = qwen4_alloc_i32(
             map.size(),
             {config.num_hidden_layers, static_cast<std::size_t>(local_experts)},
             {static_cast<std::size_t>(local_experts), 1u}, arena);

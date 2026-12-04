@@ -674,7 +674,13 @@ int main() {
                                        "Status load_qwen4_embedding(",
                                        "Status load_qwen4_lm_head(",
                                        "Status load_qwen4_layer_body(",
-                                       "Result<Qwen4RankReader> open_qwen4_rank_reader("}) {
+                                       "Result<Qwen4RankReader> open_qwen4_rank_reader(",
+                                       "gpu::Tensor qwen4_alloc_u8(",
+                                       "gpu::Tensor qwen4_alloc_u16(",
+                                       "gpu::Tensor qwen4_alloc_i32(",
+                                       "gpu::Tensor qwen4_alloc_f32(",
+                                       "Status qwen4_copy_async(",
+                                       "Status qwen4_copy_from_staging("}) {
                 if (contains(code, needle)) {
                     fail(file.string() + " duplicates the logical schema: " + needle);
                 }

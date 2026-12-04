@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/tensor_alloc.h>
 #include <shelf/models/common/qwen4_hybrid/rank_reader.h>
 #include <shelf/models/common/qwen4_hybrid/rank_load.h>
 #include <shelf/models/common/qwen4_hybrid/tp_plan.h>
@@ -42,6 +43,12 @@ using ::shelf::qwen4_hybrid::load_qwen4_mixer;
 using ::shelf::qwen4_hybrid::qwen4_layer_range;
 using ::shelf::qwen4_hybrid::Qwen4LayerRange;
 using ::shelf::qwen4_hybrid::open_qwen4_rank_reader;
+using ::shelf::qwen4_hybrid::qwen4_alloc_f32;
+using ::shelf::qwen4_hybrid::qwen4_alloc_i32;
+using ::shelf::qwen4_hybrid::qwen4_alloc_u8;
+using ::shelf::qwen4_hybrid::qwen4_alloc_u16;
+using ::shelf::qwen4_hybrid::qwen4_copy_async;
+using ::shelf::qwen4_hybrid::qwen4_copy_from_staging;
 using ::shelf::qwen4_hybrid::Qwen4RankReader;
 using ::shelf::qwen4_hybrid::Qwen4RankReaderRequest;
 using ::shelf::qwen4_hybrid::load_qwen4_rank_body;
@@ -56,37 +63,6 @@ using ::shelf::qwen4_hybrid::expect_qwen4_conv;
 using ::shelf::qwen4_hybrid::expect_qwen4_hyper;
 using ::shelf::qwen4_hybrid::expect_qwen4_tensor_1d;
 namespace qqm = shelf::quantization::manifest;
-
-Status copy_async(void* dst, const void* src, std::size_t bytes, hipStream_t stream,
-                  const char* what) {
-    const hipError_t error = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
-    if (error != hipSuccess) {
-        return Status::hip_error(what, hipGetErrorString(error), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
-constexpr std::uint64_t kTensorAlignment = 256u;
-
-gpu::Tensor alloc_u8(std::size_t bytes, std::vector<std::size_t> shape,
-                     std::vector<std::size_t> strides, gpu::GpuArena& arena) {
-    auto view = arena.allocate_aligned(bytes, kTensorAlignment);
-    if (!view.ok()) return {};
-    auto tensor = gpu::Tensor::create<std::uint8_t>(view.release(), shape, strides);
-    if (!tensor.ok()) return {};
-    return tensor.release();
-}
-
-gpu::Tensor alloc_tensor_f32(std::vector<std::size_t> shape,
-                             std::vector<std::size_t> strides, gpu::GpuArena& arena) {
-    std::size_t count = 1;
-    for (const std::size_t d : shape) count *= d;
-    auto view = arena.allocate_aligned(count * sizeof(float), kTensorAlignment);
-    if (!view.ok()) return {};
-    auto tensor = gpu::Tensor::create<float>(view.release(), shape, strides);
-    if (!tensor.ok()) return {};
-    return tensor.release();
-}
 
 Status load_matrix(const qqb::QuantizedModelReader& reader, const std::string& name,
                    gpu::GpuArena& arena, hipStream_t stream,
@@ -245,14 +221,14 @@ Result<shelf::weights::MatrixWeight> load_fp8_expert_matrix(
             w.storage_scale_stride_bytes = w.scale_row_stride_bytes;
             w.codes_batch_stride_bytes = codes_per_expert;
             w.scales_batch_stride_bytes = scales_per_expert;
-            w.codes = alloc_u8(codes_per_expert * local_experts,
+            w.codes = qwen4_alloc_u8(codes_per_expert * local_experts,
                                {local_experts, static_cast<std::size_t>(codes_per_expert)},
                                {static_cast<std::size_t>(codes_per_expert), 1u}, arena);
             if (w.codes.ndim() == 0) {
                 return Status::insufficient_memory(
                     "qwen4moe FP8 expert codes allocation failed", __FILE__, __LINE__);
             }
-            w.scales = alloc_tensor_f32(
+            w.scales = qwen4_alloc_f32(
                 {local_experts, static_cast<std::size_t>(native.scale_count)},
                 {static_cast<std::size_t>(native.scale_count), 1u}, arena);
             if (w.scales.ndim() == 0) {
@@ -265,12 +241,12 @@ Result<shelf::weights::MatrixWeight> load_fp8_expert_matrix(
                 ("qwen4moe expert geometry differs inside one layer: " + name).c_str(),
                 __FILE__, __LINE__);
         }
-        Status st = copy_async(
+        Status st = qwen4_copy_async(
             w.codes.data<std::uint8_t>() +
                 static_cast<std::size_t>(local) * codes_per_expert,
             native.codes.get(), native.codes_bytes, stream, "qwen4moe expert codes upload");
         if (!st.ok()) return st;
-        st = copy_async(
+        st = qwen4_copy_async(
             w.scales.data<std::uint8_t>() + static_cast<std::size_t>(local) * scales_per_expert,
             native.scales.get(), scales_per_expert, stream, "qwen4moe expert scales upload");
         if (!st.ok()) return st;
