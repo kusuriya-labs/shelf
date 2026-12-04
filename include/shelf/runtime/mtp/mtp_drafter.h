@@ -46,9 +46,6 @@ struct MtpDrafterConfig {
     // A batched context shares one history / compact log per rank, so its per-request
     // drafters leave those planes to the context.
     bool allocate_spec_buffers = true;
-    // A batched context keeps one rollback snapshot per request in every rank's arena,
-    // so a peer rank's own draft slot does not need a second copy.
-    bool allocate_target_snapshot = true;
 };
 
 struct MtpPrefillOutput {
@@ -111,10 +108,6 @@ struct MtpGdnRankState {
     const state::GdnStatePool* pool = nullptr;
     hipStream_t stream = nullptr;
     int device = -1;
-    void* conv_snapshot = nullptr;
-    void* recurrent_snapshot = nullptr;
-    std::size_t conv_bytes = 0;
-    std::size_t recurrent_bytes = 0;
     GdnSpecHistory history;
     float* compact_delta = nullptr;
     float* compact_k = nullptr;
@@ -142,6 +135,9 @@ struct MtpDraftShared {
     std::unique_ptr<state::GdnStatePool> gdn_pool;
     std::unique_ptr<state::PagedKVPool> kv_pool;
     Executor executor;
+    int32_t* draft_proposals_device = nullptr;
+    int32_t* draft_step_tokens_device = nullptr;
+    uint32_t draft_proposals_stride = 0;
     bool initialized = false;
 };
 
@@ -167,11 +163,6 @@ struct MtpDrafter {
     std::unique_ptr<state::PagedSequenceState> sequence;
     Executor executor;
     MtpDraftShared* shared_draft = nullptr;
-
-    void* gdn_conv_snapshot = nullptr;
-    void* gdn_recurrent_snapshot = nullptr;
-    std::size_t gdn_conv_bytes = 0;
-    std::size_t gdn_recurrent_bytes = 0;
 
     GdnSpecHistory gdn_history;
     float* compact_delta = nullptr;
@@ -246,8 +237,8 @@ inline uint32_t mtp_drafter_rows(const MtpDrafterConfig& options) noexcept {
 }
 
 // Arena bytes the drafter reserves: its own KV cache and executor workspace, plus the
-// target's GDN state snapshots and speculative history it drives. The two executor terms
-// are what the model's family adds at `mtp_drafter_rows(options)` rows.
+// target's GDN speculative history it drives. The two executor terms are what the model's
+// family adds at `mtp_drafter_rows(options)` rows.
 std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
                                       const MtpDrafterConfig& options,
                                       std::size_t token_row_intermediate,
@@ -256,7 +247,10 @@ std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
                                       const shelf::weights::Exl3LinearShape&
                                           exl3_linear_shape = {},
                                       const state::GdnStatePoolLayout* target_gdn =
-                                          nullptr) noexcept;
+                                          nullptr,
+                                      std::uint32_t hidden_width = 0u,
+                                      bool wide_hidden = false,
+                                      std::size_t extra_spec_bytes = 0u) noexcept;
 
 std::size_t mtp_shared_draft_reserve_bytes(
     const MtpDraftGeometry& geometry,
@@ -411,10 +405,8 @@ inline uint32_t mtp_spec_rows(uint32_t max_requests, uint32_t num_drafts) noexce
 }
 
 // The arena bytes a rank reserves for one fused verify batch: the shared target GDN history
-// and compact log, plus one target GDN snapshot per drafter. Every rank allocates its own
-// snapshot for each drafter in the batch, so the caller passes the request count. The caller
-// adds the per-request drafters themselves, which only the drafter's rank allocates (see
-// mtp_drafter_reserve_bytes).
+// and compact log. The caller adds the per-request drafters themselves, which only the
+// drafter's rank allocates (see mtp_drafter_reserve_bytes).
 std::size_t mtp_batch_rank_state_reserve_bytes(
     const state::GdnStatePoolLayout& rank_gdn,
     std::uint32_t spec_rows,

@@ -57,19 +57,14 @@ int main() {
         static_cast<std::size_t>(gdn_full.num_v_heads) * gdn_full.head_k;
     const std::size_t compact = gdn_full.num_gdn_states * rows *
         (vdim + qkdim + gdn_full.num_v_heads) * sizeof(float);
-    const std::size_t snapshot = gdn_full.num_gdn_states *
-        (static_cast<std::size_t>(gdn_full.conv_history_stride) * gdn_full.conv_history *
-             sizeof(shelf::bf16_t) +
-         static_cast<std::size_t>(gdn_full.num_v_heads) * gdn_full.head_k *
-             gdn_full.head_v * sizeof(shelf::state::GdnStateScalar));
     check(mtp_batch_rank_state_reserve_bytes(gdn_full, static_cast<std::uint32_t>(rows),
                                              1u) ==
-              history + compact + snapshot,
-          "batch rank state covers the history, compact log and one snapshot");
+              history + compact,
+          "batch rank state covers the history and compact log without snapshot copy");
     check(mtp_batch_rank_state_reserve_bytes(gdn_full, static_cast<std::uint32_t>(rows),
                                              3u) ==
-              history + compact + 3u * snapshot,
-          "batch rank state covers one snapshot per drafter");
+              history + compact,
+          "batch rank state does not scale with unused target snapshots");
 
     const std::size_t small = mtp_batch_rank_state_reserve_bytes(gdn_full, 5u, 1u);
     const std::size_t prefill_rows = mtp_batch_rank_state_reserve_bytes(gdn_full, 512u, 1u);
@@ -231,6 +226,21 @@ int main() {
         check(policy_req.window_tokens == 4096u && policy_req.sink_tokens == 64u &&
                   tp_req.window_tokens == 4096u && tp_req.sink_tokens == 64u,
               "reserve request structs preserve window_tokens and sink_tokens");
+
+        shelf::runtime::mtp::MtpDrafterConfig single_opts;
+        single_opts.num_drafts = 2u;
+        single_opts.max_seq_len = 8192u;
+        single_opts.page_tokens = 16u;
+        single_opts.max_batch_rows = 512u;
+        single_opts.window_tokens = 4096u;
+        single_opts.sink_tokens = 64u;
+        const auto q4_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(q4);
+        const std::size_t base_reserve = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
+            q4_geometry, single_opts, 512u, 0u, true, {}, &q4_gdn);
+        const std::size_t wide_reserve = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
+            q4_geometry, single_opts, 512u, 0u, true, {}, &q4_gdn, 8192u, true, 4ull * kMiB);
+        check(wide_reserve > base_reserve + 4ull * kMiB,
+              "single drafter reserve accounts for wide external hidden, emit_normed and extra spec buffers");
     }
 
     if (g_fail != 0) {

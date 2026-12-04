@@ -143,7 +143,7 @@ decode 待ちの request があれば prefill を中断して decode ステッ�
 `--arena-gib -N` は VRAM の総容量から N + 0.3 GiB を引いた容量を使う。
 KV の物理容量は個別に指定できない。model weight、`--working-set-reserve-gib`、
 DFlash2 の drafter（weight と session pool 等の runtime 領域）、または MTP の drafter
-（専用 KV pool、executor、GDN snapshot）、prefix cache の capture slot を確保した後に
+（専用 KV pool、executor、GDN speculative history）、prefix cache の capture slot を確保した後に
 残る arena の領域をすべて KV に割り当てる。
 
 prefix cache の VRAM は rolling capture 用の slot だけで、その数は
@@ -176,7 +176,7 @@ MEMORY_PLAN mode=auto
 `target weights` は実際に arena へ load した後の使用量、`draft weights` は
 `--dflash2-model-dir` の safetensors サイズ、`drafter runtime` は drafter の
 scratch と session pool の領域（DFlash2 は `--max-concurrent-requests` 分、MTP は
-専用 KV pool・executor・GDN snapshot）、`runtime workspace` は
+専用 KV pool・executor・GDN speculative history）、`runtime workspace` は
 `--working-set-reserve-gib` の予約量である。`KV budget` は arena 残量から導出した
 physical KV capacity、`prefix cache` は capture slot の実サイズである
 （checkpoint 本体は pinned host memory に置くため arena を使わない）。`prefix cache` は

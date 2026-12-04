@@ -358,6 +358,9 @@ expert offload の E2E（TP=2）:
   - 適用時は PLE 外部入力（`external_input_preparer`）を含む構成でもステップごとの H2D コピーと cooperative launch を HIP Graph にキャプチャして再利用できる。
   - `SHELF_QWEN4_35B_MEGAKERNEL=0` で標準経路に戻り、`SHELF_QWEN4_35B_MEGAKERNEL_DEBUG=1` で非適用理由を stderr へ出力する。
 
+- **MTP（1 層、`mtp_num_hidden_layers=1`）**:
+  - `mean_acc ~ 1.14` のため、単発・`--serve-stdio` ともに明示的に `--mtp-drafts 2` の指定を推奨する（CLI 既定値は既存の `shelf-compute` 7 / `shelf-server` 4 を維持）。`defer_state_store=1u` + `gdn_history` conv 復元と device-side draft proposal 連鎖で動作する（[mtp.md](mtp.md)）。
+
 検証コマンド:
 
 ```bash

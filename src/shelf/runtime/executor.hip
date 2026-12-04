@@ -713,10 +713,16 @@ static bool attention_plan_key_for(
     for (uint32_t i = 0; i < program.external_input_count; ++i) {
         if (i == 0u) {
             inputs[i] = first_stage ? static_cast<const void*>(token_ids) : pipeline_in;
-        } else {
+        } else if (i == 1u) {
             const void* hidden_in = executor.input_hidden.data<void>();
             if (hidden_in == nullptr) return false;
             inputs[i] = hidden_in;
+        } else if (i == 2u) {
+            const void* mask_in = executor.input_mask.data<void>();
+            if (mask_in == nullptr) return false;
+            inputs[i] = mask_in;
+        } else {
+            return false;
         }
     }
     for (uint32_t i = 0; i < program.external_output_count; ++i) {

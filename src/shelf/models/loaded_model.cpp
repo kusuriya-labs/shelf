@@ -22,7 +22,9 @@
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
+#include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
+#include <shelf/runtime/executor_footprint.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 
 #include <algorithm>
@@ -459,7 +461,8 @@ std::uint32_t LoadedModel::mtp_token_hidden_width() const noexcept {
 std::size_t LoadedModel::mtp_drafter_reserve_bytes(
     const shelf::runtime::mtp::MtpDrafterConfig& options) const {
     if (!has_mtp_block()) return 0u;
-    const std::size_t rows = shelf::runtime::mtp::mtp_drafter_rows(options);
+    const std::size_t rows = shelf::runtime::padded_row_count(
+        shelf::runtime::mtp::mtp_drafter_rows(options));
     const MtpExecutorTerms terms = mtp_executor_terms(*this, rows, options.max_seq_len + 1u);
     shelf::weights::Exl3LinearShape shape;
     if (qwen4exp_ != nullptr) {
@@ -468,9 +471,37 @@ std::size_t LoadedModel::mtp_drafter_reserve_bytes(
     const auto draft_geometry =
         shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
     const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(hybrid_config());
+    const std::uint32_t hidden_width = mtp_token_hidden_width();
+    const bool wide_hidden = (qwen4moe_ != nullptr || qwen4exp_ != nullptr);
+    std::size_t extra_spec_bytes = 0u;
+    if (options.allocate_spec_buffers && !options.serial_verify) {
+        const shelf::qwen4::Qwen4TextConfig* q4_cfg =
+            qwen4moe_ != nullptr ? &qwen4moe_->text_config()
+                                 : (qwen4exp_ != nullptr ? &qwen4exp_->text_config() : nullptr);
+        if (q4_cfg != nullptr) {
+            const auto layouts = shelf::qwen4::qwen4_state_pool_layouts(
+                *q4_cfg, options.max_seq_len + 1u);
+            const std::size_t spec_rows = static_cast<std::size_t>(options.num_drafts) + 1u;
+            if (layouts.uses_qsa) {
+                extra_spec_bytes += static_cast<std::size_t>(layouts.qsa.num_qsa_states) *
+                    spec_rows * layouts.qsa.compress_ratio * layouts.qsa.head_dim *
+                    sizeof(bf16_t);
+                extra_spec_bytes += static_cast<std::size_t>(layouts.qsa.num_qsa_states) *
+                    spec_rows * 2u * sizeof(std::uint32_t);
+            }
+            if (layouts.uses_ple_conv) {
+                const std::size_t history_stride =
+                    (static_cast<std::size_t>(layouts.ple_conv.channels) + 7u) & ~std::size_t{7};
+                extra_spec_bytes += static_cast<std::size_t>(layouts.ple_conv.num_ple_states) *
+                    spec_rows * history_stride * ::shelf::kernel::kPleConvHistory *
+                    sizeof(bf16_t);
+            }
+        }
+    }
     return shelf::runtime::mtp::mtp_drafter_reserve_bytes(
         draft_geometry, options, terms.token_row_intermediate,
-        terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape, &target_gdn);
+        terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape, &target_gdn,
+        hidden_width, wide_hidden, extra_spec_bytes);
 }
 
 std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(

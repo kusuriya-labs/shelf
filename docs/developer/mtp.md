@@ -20,7 +20,7 @@ rank0 だけで動かす。qwen4exp の `--serve-stdio --mtp` は `mtp_split` �
 
 target の prefill / verify は `TpCoordinator::on_execute` で全 rank に同じ batch を流す。
 speculative verify は rank ごとの `ExecuteBatchOptions` を渡し、各 rank の
-`GdnSpecHistory` と compact log buffer を使う。snapshot / restore / compact replay は
+`GdnSpecHistory` と compact log buffer を使う。GDN history restore / compact replay は
 全 rank に対して実行する。受理数は rank0 の logits から決め、その値で全 rank の GDN を
 同じ prefix に戻す。
 
@@ -28,18 +28,16 @@ coordinator の mirror sequence は `on_sequence_created` / `on_sequence_release
 target sequence と対応付ける。MTP+TP のときは TP executor に
 `emit_normed_token_hidden` を立て、rank0 の normed hidden を drafter に渡す。
 
-MTP+TP では drafter と各 rank の GDN snapshot / compact 領域が KV pool の後ろに必要になる。
+MTP+TP では drafter と各 rank の GDN history / compact log 領域が KV pool の後ろに必要になる。
 `TpRankRuntime` は `MtpBatchReserveConfig` を受け取り、次の 2 項を working set reserve に加える。
-各 rank は verify 行分の共有 GDN history / compact log と、drafter 数分の target GDN
-snapshot を `mtp_batch_rank_state_reserve_bytes` で計上する。`--serve-stdio` の TP 分割
-では全 rank が request 数分の `mtp_drafter_reserve_bytes` を計上する。verify 行は
+各 rank は verify 行分の共有 GDN history / compact log を
+`mtp_batch_rank_state_reserve_bytes` で計上する。`--serve-stdio` の TP 分割では全 rank が
+request 数分の `mtp_drafter_reserve_bytes` を計上する。verify 行は
 `mtp_spec_rows(max_requests, num_drafts)` = `max_requests * (num_drafts + 1)` であり、
 drafter の prefill 行数（`max_batch_rows`）とは独立である。drafter の executor は
-MTP block 自身の `mtp_exl3_linear_shape` で staging plane を見積もる。target GDN snapshot は
-leader の fused verify が全 rank の local layout に 1 面ずつ確保するため、rank ごとに
-`max_requests` 面を計上する。peer rank の draft slot 自身は snapshot を確保しない
-（`MtpDrafterConfig::allocate_target_snapshot = false`）。したがって leader と peer で
-drafter runtime の予約量は同じになる。
+MTP block 自身の `mtp_exl3_linear_shape` で staging plane を見積もる。leader と peer で
+同じ drafter runtime 予算と共有 GDN history / compact log を計上するため、rank 間で
+予約量の整合が保たれる。
 
 qwen35moe の MTP は単一 GPU 用である。qwen4exp は TP=2 を qualified とし、TP=4 は未計測である。
 
@@ -60,7 +58,7 @@ MTP forward は最大 K 回であり、request 数 N に比例しない。
 既定の verify は draft 列 `[pending, draft0, ...]` を 1 回の target forward（`K+1` 行）で
 まとめて確認し、最初の不一致までを採用する。target の state は受理した prefix
 だけを進める。`SHELF_MTP_FUSED_VERIFY=0` を指定すると、request ごとに 1 row ずつ
-target の `DECODE` で流す安全側の直列 verify に戻る。直列 verify は GDN snapshot /
+target の `DECODE` で流す安全側の直列 verify に戻る。直列 verify は GDN history restore /
 compact log replay を必要としない。
 `SHELF_MTP_WAVEFRONT=1` では同じ深さの active な request を最大 4 request の
 Wavefront batch にまとめる。Wavefront は forward 数を減らすが、near-tie で
@@ -90,7 +88,7 @@ qwen4exp の融合 verify は GDN verify の上限 8 request / 64 行の範囲�
   shard を持ち、EP の axes overlap では EP グループが backbone の TP 軸になるため
   同じく全 rank が shard を持つ。分割しない構成では rank0 だけが block 全体を持つ。
 - 融合 verify の TP では `TpCoordinator` の per-rank options 経路を使い、rank ごとの
-  GDN / QSA / PLE history と snapshot で rollback する。qwen4exp の Wavefront 検証は
+  GDN / QSA / PLE history と compact log で rollback する。qwen4exp の Wavefront 検証は
   通常の TP decode 経路を使う。
 
 ## prefix cache
@@ -255,9 +253,13 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    について、入力 token を 1 つ shift し、末尾を pending token に置き換える。
    hidden は target の normed token hidden の同じ row を使う。positions は
    `last_position .. position-1`。これで MTP KV を committed prefix について更新し、
-   draft 0 を得る。
+   draft 0 を得る。batch draft では全スロットが 1 行のときのみ `DECODE`（HIP Graph）
+   を使い、複数行を含む場合は通常の `PREFILL` で実行する。
 2. **draft loop**: `i = 1..K-1` について、token は `draft[i-1]`、hidden は直前の
    MTP normed hidden、position は `position + i - 1`。greedy で `draft[i]` を得る。
+   同一 draft 長かつ単一 rank の batch draft では `draft_step_tokens_device` /
+   `draft_proposals_device`（`TokenIdsLocation::Device`）を使い、深さ途中の D2H 同期と
+   最終深さ後の不要な hidden copy を省いて verify 前に 1 回だけ D2H 転送する。
 3. **verify**: dense など QSA / PLE を持たない target は
    `[pending, draft0..draftK-1]` の `K+1` row を `SPEC_VERIFY` で 1 forward に流す。
    qwen4exp のように QSA / PLE を持つ target は同じ列を深さごとに `DECODE` し、
@@ -269,15 +271,13 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
 
 ## Partial reject
 
-融合 verify を使う target は GDN recurrence / conv を `K+1` row 分進めるため、
-DFlash2 と同じ GDN spec history（conv）と compact log を渡す。partial accept では次を
-順に行う。
+融合 verify を使う target は `defer_state_store = 1u` を有効にし、verify 中は
+`pool.recurrent_base` を直接書き換えずに GDN spec history（conv）と compact log のみを
+記録する。target GDN の snapshot コピーは行わず、次を順に行う。
 
-1. verify 前に `spec_gdn_snapshot` で GDN conv / recurrent を保存する。
-2. `spec_gdn_restore` で verify 前の state に戻す。
-3. `restore_gdn_spec_conv` で受理 prefix の conv を戻す。
-4. `commit_gdn_compact_log` で受理 `accepted + 1` row の recurrent を replay する。
-5. target sequence の `position` を `position + accepted + 1` にし、必要な page 数まで
+1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（`gdn_history` から受理 prefix の conv を復元）および QSA / PLE history の復元を実行する。
+2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`accept_verified` で `commit_gdn_compact_log` を実行して受理 `accepted + 1` row の recurrent state を確定する（batch path でも verify 前の不要な同期 `commit_request` H2D は行わない）。
+3. target sequence の `position` を `position + accepted + 1` にし、必要な page 数まで
    rollback する。
 
 target の再 forward は行わない。受理 row の target KV は verify が書いた値をそのまま
@@ -308,8 +308,10 @@ MTP 側の first pass は独立に `kMtpMaxPrefillRows`（512）行以下へ分�
 ## CLI
 
 - `--mtp`: MTP を drafter として有効化する。
-- `--mtp-drafts N`: 1 round の draft 数（default 7、1..31）。上限 31 は target verify の
-  `K+1 <= 32` を WmmaVerify の M32 row 契約に合わせるためである。
+- `--mtp-drafts N`: 1 round の draft 数（`shelf-compute` 単発・`--serve-stdio` 単独時
+  は default 7、`shelf-server` 経由時は default 4、1..31）。上限 31 は target verify の
+  `K+1 <= 32` を WmmaVerify の M32 row 契約に合わせるためである。なお `Qwen4-35B-A3B` 等
+  の 1 層 MTP（`mean_acc ~ 1.14`）では `--mtp-drafts 2` の明示指定を推奨する。
 - `--mtp-stats 0|1`: `MTP_*` 統計行の出力（default 1）。
 
 `--mtp` は `--dflash2-model-dir` と同時に指定できない。
@@ -340,12 +342,14 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - prefix cache は MTP 経路でも使う。target state に加えて、drafter の KV ring、
   hidden cache、last token / position を同じ checkpoint に保存し、復元後は suffix の
   prefill だけを実行する。
-- partial accept は GDN snapshot + compact log replay で復元する。target rerun は行わない。
+- partial accept は GDN spec history（`restore_gdn_spec_conv`）+ compact log replay（`commit_gdn_compact_log`）で復元する。target rerun や snapshot copy は行わない。
 - MTP の prefill first pass は 512 行以下へ分割する。target の prefill chunk は
   target-only と同じ値を使う。
 - MTP KV は target KV とは別 pool である。容量計画は
   `mtp_batch_rank_state_reserve_bytes`（verify 行分の共有 history / compact log）と
-  `mtp_drafter_reserve_bytes`（split 時は全 rank、非 split 時は rank0 のみ）で行う。`--mtp-window > 0` 時は予約見積もりも `--mtp-window` / `--mtp-sink` の ring ページ数（`max_seq_len` 論理ページ上限でクランプ、`mtp_shared_draft_reserve_bytes` は `max_requests + 1` 倍）を反映する。
+  `mtp_drafter_reserve_bytes`（split 時は全 rank、非 split 時は rank0 のみ。single-shot
+  では `padded_row_count` 後の grouped/executor 予算、wide `external_hidden_width` /
+  `emit_normed_token_hidden`、`gdn_pool`、`hidden_cache`、QSA/PLE history を含む）で行う。`--mtp-window > 0` 時は予約見積もりも `--mtp-window` / `--mtp-sink` の ring ページ数（`max_seq_len` 論理ページ上限でクランプ、`mtp_shared_draft_reserve_bytes` は `max_requests + 1` 倍）を反映する。
 - RotG4 target と併用した MTP KV は BF16 であり、target の descriptor を MTP block へ
   伝播しない。
 - qwen4exp の MTP block は serve の TP 分割では全 rank が持ち、単発生成では rank0 だけが
