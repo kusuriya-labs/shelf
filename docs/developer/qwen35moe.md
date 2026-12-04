@@ -10,16 +10,17 @@ Qwen3.8-Flash-Next の PLE・HyperConnection を持つ checkpoint は [Qwen4Exp 
 
 | 項目 | 値 |
 | --- | --- |
-| namespace | `shelf::qwen35moe` |
-| headers | `include/shelf/models/qwen35moe/` |
-| sources | `src/shelf/models/qwen35moe/` |
-| CMake target | `shelf_qwen35moe`（`shelf_qwen_hybrid` に依存。`shelf_qwen35` には依存しない） |
+| namespace | `shelf::qwen35::moe` |
+| headers | `include/shelf/models/qwen35/moe/` |
+| sources | `src/shelf/models/qwen35/moe/` |
+| CMake target | 独立 target を持たない（`shelf_qwen35` の source list に含まれる） |
 
 checkpoint の `model_type` は `qwen3_5_moe` だが、runtime family は `qwen35` のまま
 （rename しない）。MoE 固有の型・loader はこの module に置き、`shelf::qwen35` 側へ
-MoE の分岐を増やさない。逆に `shelf::qwen35moe` は `shelf::qwen35` を include しない。
-両家が共有するのは `shelf::qwen_hybrid`（`include/shelf/models/common/qwen_hybrid/`）だけ
-であり、dense / MoE の直接依存は `test_architecture_boundaries` が source と
+MoE の分岐を増やさない。`shelf::qwen35::moe` は `qwen35` の共通 config / weight 語彙を
+使えるが、dense の model lowering と dense FFN の weight は参照しない。
+両者が共有するのは `shelf::qwen_hybrid`（`include/shelf/models/common/qwen_hybrid/`）と
+`shelf::qwen_backbone` であり、境界は `test_architecture_boundaries` が source と
 `cmake/targets.cmake` の両方で拒否する。
 
 実装済みは config 契約、routed experts の weight 集約ロード、そして
@@ -31,7 +32,7 @@ lowering）は未実装**なので、`shelf-compute` は MoE checkpoint を prod
 
 ## 2. config 契約
 
-`shelf::qwen35moe::Qwen35MoeTextConfig` は FFN に依存しない geometry を持つ
+`shelf::qwen35::moe::Qwen35MoeTextConfig` は FFN に依存しない geometry を持つ
 `shelf::qwen_hybrid::QwenHybridConfig` を基底にし、expert 幾何は `MoeFfnConfig ffn` に
 まとめる。dense の `intermediate_size` はこの型に存在しない（`Qwen35TextConfig` は
 兄弟であり、基底でも MoE の特殊形でもない）。読み込みは
@@ -126,7 +127,7 @@ launch 時ではなく plan 時点で `Status::unsupported` にする。
 ### plan
 
 ```cpp
-// models/qwen35moe/weights/moe_weight_plan.h
+// models/qwen35/moe/weights/moe_weight_plan.h
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig&, std::size_t layer);
 std::size_t moe_expert_tensor_count(const Qwen35MoeTextConfig&);   // 物理 tensor 数（layers x experts x 3 x 2）
 std::string moe_expert_tensor_name(std::size_t layer, uint32_t expert, const char* projection, bool scale);
@@ -151,7 +152,7 @@ expert 毎の個別 H2D は使わない。ファイル順を native layout に�
 （codes / scale の interleave は canonical の AoS 禁止に反する）。
 
 ```cpp
-// models/qwen35moe/weights/moe_expert_load.h
+// models/qwen35/moe/weights/moe_expert_load.h
 Result<MoeExpertGroupWeights> load_moe_expert_group(
     const QuantizedModelReader&, const MoeExpertGroupPlan&,
     gpu::GpuArena&, hipStream_t);
@@ -177,7 +178,7 @@ routed expert 平面は expert ID の軸と、1 expert 内の matrix 軸を持�
 両方を保持する。
 
 ```cpp
-// models/qwen35moe/weights/moe_weight_plan.h
+// models/qwen35/moe/weights/moe_weight_plan.h
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(
     const Qwen35MoeTextConfig&, std::size_t layer, uint32_t ep_size, uint32_t ep_rank,
     uint32_t tp_size, uint32_t tp_rank);
@@ -200,7 +201,7 @@ Result<MoeExpertGroupPlan> build_moe_expert_group_plan(
 - local tile は `materialize_rank_local_canonical` で canonical から切り出し、MXFP4
   native preshuffle はその local tile に対して行う。1 expert の layout は TP で
   N / K が変わるため、rank 平面の byte 列を単一 GPU の平面と直接比較しない
-- qwen35moe の EP 単独構成は backbone を複製する。EP rank を backbone の TP 軸に
+- qwen35/moe の EP 単独構成は backbone を複製する。EP rank を backbone の TP 軸に
   使う axes overlap は現在 qwen4exp だけが実装している
 
 ## 4. 対象 checkpoint の幾何アンカー
@@ -231,7 +232,7 @@ factory に到達する前に拒否される。
 enum class ModelFamily { Dense, Moe };
 using LoadedModelWeights = std::variant<
     shelf::qwen35::Qwen35ModelWeights,          // family == Dense
-    shelf::qwen35moe::Qwen35MoeModelWeights>;   // family == Moe
+    shelf::qwen35::moe::Qwen35MoeModelWeights>;   // family == Moe
 ModelFamily model_family(const LoadedModelWeights&) noexcept;
 Result<ModelFamily> probe_model_dir(const std::string& model_dir);
 Result<LoadedModelWeights> load_model_weights(model_dir, arena, stream, options);
@@ -239,16 +240,16 @@ Result<LoadedModelWeights> load_model_weights(model_dir, arena, stream, options)
 
 - factory が保持するのは **有効な 1 family の weight だけ**。両 family を同時に持つ
   フィールドと、MoE から dense を取り出す `body()` は存在しない。具体型への access は
-  `std::get_if<shelf::qwen35moe::Qwen35MoeModelWeights>(...)` で明示する
+  `std::get_if<shelf::qwen35::moe::Qwen35MoeModelWeights>(...)` で明示する
   （null は「その family では無い」ことを意味する）。
-- `shelf_models` は `shelf_qwen35` と `shelf_qwen35moe` を link する唯一のターゲット。
+- `shelf_models` が `shelf_qwen35` を link する唯一のターゲット。
   両 family が互いを参照する必要はない（§1）。
 - factory はその family の validation を呼ぶ。GPU 実行方式は決めない。
 
 ### MoE 側の weight 保持
 
 ```cpp
-// shelf/models/qwen35moe/weights/moe_ffn_weights.h
+// shelf/models/qwen35/moe/weights/moe_ffn_weights.h
 struct MoeFfnWeights {          // 1 layer の MoE FFN
     MatrixWeight router;          // [experts, hidden]
     MatrixWeight expert_w13;      // rank-3 native SoA、gate 行が先（VRAM slot）
@@ -259,7 +260,7 @@ struct MoeFfnWeights {          // 1 layer の MoE FFN
     MatrixWeight shared_gate_proj, shared_up_proj, shared_down_proj;
 };
 
-// shelf/models/qwen35moe/weights/qwen35moe_model_load.h
+// shelf/models/qwen35/moe/weights/qwen35moe_model_load.h
 struct Qwen35MoeLayerWeights : shelf::qwen_hybrid::HybridLayerWeights {
     MoeFfnWeights ffn;
 };
@@ -284,7 +285,7 @@ MXFP4 / EXL3 の routed expert は `Qwen35MoeLoadOptions::moe_host_experts` で
 VRAM plane と host plane は同じ `MatrixWeight` 形状・batch stride を持ち、
 grouped GEMM は slot map で hit / miss を分けて同じ kernel を 2 回起動する。
 交換則は `shelf::moe::ExpertCache` が担い、family 側は
-`qwen35moe::expert_residency` で自分の plane を記述するだけで cache 自体は
+`qwen35::moe::expert_residency` で自分の plane を記述するだけで cache 自体は
 checkpoint を知らない。BF16 expert は従来どおりロード時に自動配置する。
 
 - **layer 配列は 1 つ**。dense FFN の空フィールドも、dense model の内包も無い。
@@ -668,7 +669,7 @@ workspace range や workspace storage の value と重ならないことを検�
   出力だけが各 operand と同一または非重複であることを要求する
   （`elementwise_dispatch.hip` の `output_alias_ok`）。
 
-## 6-2. lowering の契約（`shelf::qwen35moe`）
+## 6-2. lowering の契約（`shelf::qwen35::moe`）
 
 `lower_qwen35_moe_to_primitives(config, weights, options)` は `Qwen35MoeTextConfig` と
 `Qwen35MoeModelWeights` を受け取り、family 中立な `qwen_hybrid::HybridLoweredPrimitives` を
