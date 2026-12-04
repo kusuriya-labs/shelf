@@ -192,9 +192,9 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_qwen4moe` は Qwen4-35B-A3B（`model_type=qwen4_moe`）固有の Block FP8 routed
   expert loader を担う
 - `shelf_qwen35_runtime` は family 固有の model 接続層である。dense model から共通
-  `ModelDefinition` を作る処理（`executor_model.cpp`）、dense の `TpRankModel` /
-  `PipelineStageModel` 実装を持つ。target Executor の compile / pool 生成 / 起動は
-  `shelf_runtime` の `plan_executor` と `LocalRuntime` が担う
+  `ModelDefinition` を作る処理（`model/executor_definition.cpp`）、dense の
+  `TpRankModel` / `PipelineStageModel` 実装（`weights/`）を持つ。target Executor の
+  compile / pool 生成 / 起動は `shelf_runtime` の `plan_executor` と `LocalRuntime` が担う
 - `shelf_mtp` は family 中立な MTP drafter runtime。drafter graph・reserve・
   snapshot・batch step を `runtime/mtp/mtp_drafter` に置き、linear helper は
   `models/common/drafter/linear` を共有する。family は MTP block を
@@ -281,8 +281,8 @@ family 分岐はここに置き、apps は family を知らない。Executor の
 
 `TpRankModel` と `PipelineStageModel` は仮想 interface で、family をまたぐ唯一の層
 （`shelf::models`）が実装と選択を担う。dense の実装は
-`shelf_qwen35_runtime` の `tp_rank_model.cpp` / `pipeline_stage_model.cpp` に
-置き、grouped-expert の実装と選択は `models/tp_rank_model.cpp` /
+`shelf_qwen35_runtime` の `weights/tp_rank_model.cpp` / `weights/pipeline_stage_model.cpp`
+に置き、grouped-expert の実装と選択は `models/tp_rank_model.cpp` /
 `models/pipeline_stage_model.cpp` に置く。
 共通 runtime 自身は具体 family を名乗らず、この interface 経由で model を扱う。
 `select_pipeline_stage_model` / `select_tp_rank_model` が checkpoint から builder を選ぶ。
