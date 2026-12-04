@@ -173,6 +173,10 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
         plan_memory_budget(budget_inputs, MemoryTopology::PipelineParallel);
     if (!budget_result.ok()) return budget_result.status();
     const std::uint32_t kv_pool_pages = budget_result.value().physical_pages;
+    // The inherited page check uses the real ceiling, not the safety-margined decision.
+    stage->kv_budget_bytes_ =
+        budget_result.value().kv_budget_bytes +
+        topology_safety_margin(MemoryTopology::PipelineParallel);
     auto kv_result = PagedKVPool::create(
         *stage->arena_, kv_pool_pages, config.page_tokens, attention_layers,
         kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
@@ -198,6 +202,14 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
 std::uint32_t PipelineStageRuntime::kv_pool_pages() const {
     if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).kv_pool().num_pages();
     return kv_pool_ ? kv_pool_->num_pages() : 0u;
+}
+
+std::uint32_t PipelineStageRuntime::kv_usable_tokens() const {
+    auto* self = const_cast<PipelineStageRuntime*>(this);
+    const std::uint32_t pages = kv_pool_pages();
+    const std::uint32_t tokens_per_page = self->kv_pool().page_tokens();
+    if (pages == 0u || tokens_per_page == 0u) return 0u;
+    return (pages - 1u) * tokens_per_page;
 }
 
 const ModelGeometry& PipelineStageRuntime::geometry() const {
@@ -310,8 +322,38 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         auto stage_result = PipelineStageRuntime::create(stage_config);
         if (!stage_result.ok()) return stage_result.status();
         stages_.push_back(stage_result.release());
-        if (i == 0) kv_pages = stages_.back()->kv_pool_pages();
+        if (i == 0) {
+            kv_pages = stages_.back()->kv_pool_pages();
+        } else {
+            // Later stages inherit stage 0's page count so every stage holds the same pages.
+            // The inherited count must fit this stage's own pre-KV budget; the planning safety
+            // margin is not part of that check.
+            Status fits = check_inherited_pages(
+                stages_.back()->kv_budget_bytes(), kv_pages, config.page_tokens,
+                stages_.back()->kv_geometry().num_attention_layers,
+                stages_.back()->kv_geometry().kv_heads,
+                stages_.back()->kv_geometry().head_dim, config.kv_cache_dtype,
+                config.rotg4_kv_format);
+            if (!fits.ok()) return fits;
+        }
     }
+    page_tokens_ = config.page_tokens;
+    for (const auto& stage : stages_) {
+        const std::uint32_t tokens = stage->kv_usable_tokens();
+        if (usable_tokens_ == 0u || (tokens != 0u && tokens < usable_tokens_)) {
+            usable_tokens_ = tokens;
+        }
+    }
+    TopologyCapacityMember members[64];
+    const std::size_t member_count =
+        stages_.size() < 64u ? stages_.size() : 64u;
+    for (std::size_t i = 0; i < member_count; ++i) {
+        members[i].physical_pages = stages_[i]->kv_pool_pages();
+        members[i].usable_tokens = stages_[i]->kv_usable_tokens();
+    }
+    auto capacity = topology_capacity(members, member_count, page_tokens_);
+    if (!capacity.ok()) return capacity.status();
+    usable_tokens_ = capacity.value().usable_tokens;
 
     hidden_size_ = config.pipeline_hidden_width != 0u
         ? config.pipeline_hidden_width

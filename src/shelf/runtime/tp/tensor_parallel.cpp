@@ -607,6 +607,18 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         }
     }
 
+    // Every rank addresses the same sequence and page numbers, so the launch can only use the
+    // smallest usable capacity, and each rank must hold the physical pages for it.
+    std::vector<TopologyCapacityMember> members(ranks_.size());
+    for (std::size_t r = 0; r < ranks_.size(); ++r) {
+        members[r].physical_pages = ranks_[r]->kv_pool().num_pages();
+        members[r].usable_tokens = ranks_[r]->kv_usable_tokens();
+    }
+    auto capacity = topology_capacity(members.data(), members.size(), config.page_tokens);
+    if (!capacity.ok()) return capacity.status();
+    kv_usable_tokens_ = capacity.value().usable_tokens;
+    kv_usable_pages_ = capacity.value().physical_pages;
+
     std::size_t reserve_bytes = 0;
     uint32_t argmax_rows = 0u;
     for (auto& rank : ranks_) {

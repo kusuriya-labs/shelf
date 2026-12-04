@@ -312,6 +312,62 @@ int main() {
         }
     }
 
+    // M12b: topology-wide capacity is the smallest usable one, and a member that claims
+    // tokens its pages cannot hold is rejected.
+    {
+        rt::TopologyCapacityMember members[3];
+        members[0].physical_pages = 100u;
+        members[0].usable_tokens = 99u * 16u;
+        members[1].physical_pages = 40u;
+        members[1].usable_tokens = 39u * 16u;
+        members[2].physical_pages = 80u;
+        members[2].usable_tokens = 79u * 16u;
+        auto capacity = rt::topology_capacity(members, 3u, 16u);
+        check(capacity.ok(), "topology capacity plans");
+        if (capacity.ok()) {
+            check(capacity.value().usable_tokens == 39u * 16u,
+                  "the smallest usable capacity is the shared capacity");
+            check(capacity.value().physical_pages == 40u,
+                  "the shared physical page count is the smallest member's");
+            check(capacity.value().limiting_member == 1u,
+                  "the limiting member is reported");
+            check(capacity.value().consistent, "a matching topology is consistent");
+        }
+
+        members[2].usable_tokens = 100u * 16u;
+        check(!rt::topology_capacity(members, 3u, 16u).ok(),
+              "a member whose tokens exceed its pages is rejected");
+
+        check(!rt::topology_capacity(nullptr, 3u, 16u).ok(), "no members is rejected");
+        check(!rt::topology_capacity(members, 0u, 16u).ok(), "zero members is rejected");
+        check(!rt::topology_capacity(members, 3u, 0u).ok(), "zero page tokens is rejected");
+    }
+
+    // M12c: an inherited page count must fit the later member's own free budget, but the
+    // planning safety margin does not veto it.
+    {
+        const std::uint32_t pages = 4u;
+        const std::uint32_t page_tokens = 16u;
+        const std::uint32_t layers = 2u;
+        const std::uint32_t heads = 2u;
+        const std::uint32_t head_dim = 16u;
+        const std::size_t page = st::PagedKVPool::page_bytes(
+            page_tokens, layers, heads, head_dim, shelf::kernel::KVCacheDType::BF16);
+        const std::size_t exact = page * pages;
+        check(rt::check_inherited_pages(exact, pages, page_tokens, layers, heads, head_dim,
+                                        shelf::kernel::KVCacheDType::BF16, {})
+                  .ok(),
+              "an inherited count that fits exactly is accepted");
+        check(!rt::check_inherited_pages(exact - 1u, pages, page_tokens, layers, heads,
+                                         head_dim, shelf::kernel::KVCacheDType::BF16, {})
+                   .ok(),
+              "an inherited count one byte short is rejected");
+        check(!rt::check_inherited_pages(exact, pages, 0u, layers, heads, head_dim,
+                                         shelf::kernel::KVCacheDType::BF16, {})
+                   .ok(),
+              "zero page geometry is rejected");
+    }
+
     std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");
     return g_failed == 0 ? 0 : 1;
 }

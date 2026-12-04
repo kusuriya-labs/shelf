@@ -1000,6 +1000,9 @@ Status ComputeSession::initialize_tensor_parallel() {
         std::snprintf(scope, sizeof(scope), " tp=%d rank=%d", state.config_.tp, r);
         print_memory_plan(plan, scope);
     }
+    const std::uint32_t tp_usable_tokens = state.tp_coordinator_->usable_kv_tokens();
+    fprintf(stderr, "MEMORY_PLAN tp capacity: usable %u tokens on every rank\n",
+            tp_usable_tokens);
 
     runtime::ContinuousBatcherConfig batcher_config;
     batcher_config.max_num_batched_tokens = state.exec_max_tokens_;

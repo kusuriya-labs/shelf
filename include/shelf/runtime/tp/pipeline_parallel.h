@@ -79,6 +79,12 @@ public:
     const TpCoordinator* tp() const { return tp_.get(); }
     const PipelineStage& stage() const noexcept { return stage_; }
     std::uint32_t kv_pool_pages() const;
+    // The usable KV tokens this stage's pool can address, excluding the sink page.
+    std::uint32_t kv_usable_tokens() const;
+    // Arena bytes free for this stage's KV pool once the executor and other future reserves
+    // are subtracted. It excludes the topology's planning safety margin, so it is the real
+    // ceiling an inherited page count must fit.
+    std::size_t kv_budget_bytes() const noexcept { return kv_budget_bytes_; }
 
 private:
     PipelineStageRuntime() = default;
@@ -94,6 +100,7 @@ private:
     std::unique_ptr<TpCoordinator> tp_;
     bool executor_ready_ = false;
     PipelineStage stage_;
+    std::size_t kv_budget_bytes_ = 0;
 };
 
 struct PipelineParallelConfig {
@@ -162,6 +169,14 @@ private:
     std::uint32_t hidden_size_ = 0;
     std::uint32_t max_rows_ = 0;
     std::uint32_t max_outputs_ = 0;
+    std::uint32_t page_tokens_ = 0;
+    std::uint32_t usable_tokens_ = 0;
+    std::size_t kv_budget_bytes_ = 0;
+public:
+    // The capacity every stage shares. It is the smallest usable capacity across the stages,
+    // because all stages address the same sequence and page numbers.
+    std::uint32_t usable_tokens() const noexcept { return usable_tokens_; }
+    std::uint32_t page_tokens() const noexcept { return page_tokens_; }
 };
 
 }  // namespace runtime

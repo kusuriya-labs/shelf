@@ -251,6 +251,12 @@ TP だけが budget を超える page 数を拒否する。
 auto decision = shelf::runtime::plan_memory_budget(inputs, topology);
 ```
 
+分散実行では `topology_capacity` が各 rank / stage の usable 容量を突き合わせ、共有できる
+容量を最小値として返す。usable tokens が物理 pages（sink page を除く）と一致しない member は
+`invalid_state` で拒否する。PP の後続 stage は stage 0 の page 数を引き継ぎ、
+`check_inherited_pages` が自分の実 budget（safety margin を除く）に収まるか検証する。
+TP coordinator は `usable_kv_tokens()` で全 rank が共有できる容量を公開する。
+
 auto で `required` が `available` を超えるときは、`runtime workspace` を
 KV と drafter を引いた残りへ縮小する。128 MiB を下回る場合は model load 前に
 `insufficient_memory` で失敗する。prefix cache は KV を予約せず active KV pool の

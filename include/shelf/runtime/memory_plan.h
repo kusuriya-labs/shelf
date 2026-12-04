@@ -83,5 +83,35 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
 // The safety margin one topology adds to the auto KV budget.
 std::size_t topology_safety_margin(MemoryTopology topology) noexcept;
 
+// One rank's or stage's resolved KV capacity, as reported by plan_memory_budget.
+struct TopologyCapacityMember {
+    std::uint32_t physical_pages = 0;
+    std::uint32_t usable_tokens = 0;
+};
+
+// The capacity a distributed launch may actually use. Every rank or stage address the same
+// sequence and page numbers, so the shared capacity is the smallest usable one, and every
+// member must hold at least that many physical pages.
+struct TopologyCapacity {
+    std::uint32_t physical_pages = 0;
+    std::uint32_t usable_tokens = 0;
+    std::uint32_t limiting_member = 0;
+    bool consistent = true;
+};
+
+// Fails when a member's reported usable tokens do not follow its physical pages (minus the
+// sink page), which means the plan and the pool disagree.
+Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members,
+                                           std::size_t count, std::uint32_t page_tokens);
+
+// Verifies that an inherited page count (a later PP stage reusing stage 0's pages) fits the
+// stage's own allocation budget. The safety margin is a planning heuristic and does not veto
+// an inherited count; only a real budget shortfall does.
+Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_pages,
+                             std::uint32_t page_tokens, std::uint32_t num_attention_layers,
+                             std::uint32_t kv_heads, std::uint32_t head_dim,
+                             kernel::KVCacheDType dtype,
+                             kernel::RotG4KVCacheFormat rotg4_format);
+
 }  // namespace runtime
 }  // namespace shelf

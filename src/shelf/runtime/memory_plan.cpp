@@ -109,5 +109,60 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
     return decision;
 }
 
+Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members,
+                                           std::size_t count, std::uint32_t page_tokens) {
+    if (members == nullptr || count == 0u) {
+        return Status::invalid_argument("topology capacity needs at least one member",
+                                        __FILE__, __LINE__);
+    }
+    if (page_tokens == 0u) {
+        return Status::invalid_argument("page_tokens must be positive", __FILE__, __LINE__);
+    }
+    // A member whose usable tokens do not follow its physical pages would let the scheduler
+    // hand out pages the pool cannot hold.
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint32_t usable_pages =
+            members[i].physical_pages > 0u ? members[i].physical_pages - 1u : 0u;
+        if (members[i].usable_tokens != usable_pages * page_tokens) {
+            return Status::invalid_state(
+                "a rank's usable tokens do not match its physical pages", __FILE__,
+                __LINE__);
+        }
+    }
+    TopologyCapacity capacity;
+    capacity.physical_pages = members[0].physical_pages;
+    capacity.usable_tokens = members[0].usable_tokens;
+    for (std::size_t i = 1; i < count; ++i) {
+        if (members[i].usable_tokens < capacity.usable_tokens) {
+            capacity.usable_tokens = members[i].usable_tokens;
+            capacity.limiting_member = static_cast<std::uint32_t>(i);
+        }
+        if (members[i].physical_pages < capacity.physical_pages) {
+            capacity.physical_pages = members[i].physical_pages;
+        }
+    }
+    return capacity;
+}
+
+Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_pages,
+                             std::uint32_t page_tokens, std::uint32_t num_attention_layers,
+                             std::uint32_t kv_heads, std::uint32_t head_dim,
+                             kernel::KVCacheDType dtype,
+                             kernel::RotG4KVCacheFormat rotg4_format) {
+    const std::size_t page = state::PagedKVPool::page_bytes(
+        page_tokens, num_attention_layers, kv_heads, head_dim, dtype, rotg4_format);
+    if (page == 0u) {
+        return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
+    }
+    const std::uint64_t needed =
+        static_cast<std::uint64_t>(inherited_pages) * static_cast<std::uint64_t>(page);
+    if (needed > budget_bytes) {
+        return Status::insufficient_memory(
+            "an inherited KV page count does not fit this member's budget", __FILE__,
+            __LINE__);
+    }
+    return Status::make_ok();
+}
+
 }  // namespace runtime
 }  // namespace shelf

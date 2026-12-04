@@ -166,6 +166,8 @@ public:
     std::uint64_t kv_bytes() const;
     std::uint64_t gdn_state_bytes() const;
     const TpRankMemoryPlan& memory_plan() const noexcept { return plan_; }
+    // Usable KV tokens this rank can address, excluding the sink page.
+    std::uint32_t kv_usable_tokens() const noexcept { return plan_.kv_tokens; }
 
 private:
     TpRankRuntime() = default;
@@ -253,6 +255,9 @@ public:
     int tp_size() const noexcept { return static_cast<int>(ranks_.size()); }
     TpRankRuntime& rank(std::size_t index) { return *ranks_[index]; }
     const char* transport_name() const noexcept;
+    // The capacity all ranks share after the per-rank plans are reconciled.
+    std::uint32_t usable_kv_tokens() const noexcept { return kv_usable_tokens_; }
+    std::uint32_t usable_kv_pages() const noexcept { return kv_usable_pages_; }
 
     Status on_prefix_restored(const PagedSequenceState& source,
                               std::span<const int32_t> tokens) override;
@@ -324,6 +329,8 @@ private:
     bool axes_overlap_ = false;
     std::vector<std::unique_ptr<Worker>> workers_;
     std::unordered_map<std::uint64_t, MirrorSequences> mirrors_;
+    std::uint32_t kv_usable_tokens_ = 0;
+    std::uint32_t kv_usable_pages_ = 0;
 };
 
 }
