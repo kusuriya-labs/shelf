@@ -51,6 +51,9 @@ using ::shelf::qwen4_hybrid::Qwen4LayerRange;
 using ::shelf::qwen4_hybrid::open_qwen4_rank_reader;
 using ::shelf::qwen4_hybrid::Qwen4RankReader;
 using ::shelf::qwen4_hybrid::Qwen4RankReaderRequest;
+using ::shelf::qwen4_hybrid::load_qwen4_rank_body;
+using ::shelf::qwen4_hybrid::load_qwen4_mtp;
+using ::shelf::qwen4_hybrid::Qwen4RankLoadOptions;
 using ::shelf::qwen4_hybrid::build_qwen4_tp_plan;
 using ::shelf::qwen4_hybrid::Qwen4TpPlanRequest;
 using ::shelf::qwen4_hybrid::load_qwen4_matrix;
@@ -68,51 +71,6 @@ using shelf::weights::TensorPartitionPlan;
 using shelf::weights::WeightLoadOptions;
 
 constexpr std::uint64_t kTensorAlignment = 256u;
-constexpr const char* kLayerFormat = "model.language_model.layers.%zu.";
-
-std::uint64_t tensor_bytes(const Tensor& tensor) {
-    if (tensor.ndim() == 0) return 0;
-    std::size_t bytes = 0;
-    if (!tensor.required_span_bytes(bytes).ok()) return 0;
-    return bytes;
-}
-
-std::uint64_t matrix_bytes(const MatrixWeight& weight) {
-    const Tensor* tensors[] = {
-        &weight.bf16,          &weight.data,          &weight.codes,
-        &weight.scales,        &weight.row_ref,       &weight.compute_codes,
-        &weight.compute_scales_bf16, &weight.exl3_suh, &weight.exl3_svh,
-        &weight.exl3_marker};
-    std::uint64_t total = 0;
-    for (const Tensor* tensor : tensors) total += tensor_bytes(*tensor);
-    return total;
-}
-
-Status checked_add(std::uint64_t value, std::uint64_t& total) {
-    if (value > UINT64_MAX - total) {
-        return Status::overflow("Qwen4Exp resident byte count overflow", __FILE__, __LINE__);
-    }
-    total += value;
-    return Status::make_ok();
-}
-
-Status add_matrix(std::uint64_t& total, const MatrixWeight& weight) {
-    return checked_add(matrix_bytes(weight), total);
-}
-
-Status add_tensor(std::uint64_t& total, const Tensor& tensor) {
-    return checked_add(tensor_bytes(tensor), total);
-}
-
-Status add_hyper(std::uint64_t& total, const Qwen4ExpHyperConnectionWeights& hc) {
-    Status st = add_matrix(total, hc.input_mix_down);
-    if (!st.ok()) return st;
-    st = add_matrix(total, hc.input_mix_up);
-    if (!st.ok()) return st;
-    st = add_matrix(total, hc.block_inject);
-    if (!st.ok()) return st;
-    return add_tensor(total, hc.hc_norm);
-}
 
 Tensor alloc_u8(std::uint64_t bytes, const std::vector<std::size_t>& shape,
                 const std::vector<std::size_t>& strides, GpuArena& arena) {
@@ -247,46 +205,6 @@ Status load_matrix(const qqb::QuantizedModelReader& reader, const std::string& n
                    MatrixWeight& out) {
     return load_qwen4_matrix(reader, name, arena, stream, options, out, "Qwen4Exp");
 }
-
-Status load_small(const qqb::QuantizedModelReader& reader, const std::string& name,
-                  GpuArena& arena, hipStream_t stream, const WeightLoadOptions& options,
-                  Tensor& out) {
-    return load_qwen4_small(reader, name, arena, stream, options, out, "Qwen4Exp");
-}
-
-Status load_hyper(const qqb::QuantizedModelReader& reader, const std::string& prefix,
-                  GpuArena& arena, hipStream_t stream, const WeightLoadOptions& options,
-                  Qwen4ExpHyperConnectionWeights& out) {
-    return load_qwen4_hyper(reader, prefix, arena, stream, options, out, "Qwen4Exp");
-}
-
-Status load_mixer_prefix(const qqb::QuantizedModelReader& reader, const std::string& prefix,
-                         GpuArena& arena, hipStream_t stream,
-                         const WeightLoadOptions& options,
-                         Qwen4ExpHyperConnectionWeights& out) {
-    Status st = load_matrix(reader, prefix + "input_mix_weight_down.weight", arena, stream,
-                            options, out.input_mix_down);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "input_mix_weight_up.weight", arena, stream, options,
-                     out.input_mix_up);
-    if (!st.ok()) return st;
-    return load_small(reader, prefix + "hc_norm.weight", arena, stream, options, out.hc_norm);
-}
-
-Status load_mixer(const qqb::QuantizedModelReader& reader, GpuArena& arena,
-                  hipStream_t stream, const WeightLoadOptions& options,
-                  Qwen4ExpHyperConnectionWeights& out) {
-    return load_mixer_prefix(reader, "model.language_model.hyper_connection_mixer.", arena,
-                             stream, options, out);
-}
-
-Status load_attention(const qqb::QuantizedModelReader& reader, const std::string& prefix,
-                      bool is_gdn, GpuArena& arena, hipStream_t stream,
-                      const WeightLoadOptions& options, Qwen4ExpAttentionWeights& out) {
-    return load_qwen4_attention(reader, prefix, is_gdn, arena, stream, options, out,
-                                "Qwen4Exp");
-}
-
 
 Result<MatrixWeight> load_mxfp4_expert_matrix(
     const qqb::QuantizedModelReader& reader, const std::string& prefix,
@@ -1185,49 +1103,6 @@ Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& pref
                            host_arena, arena, stream, out, ep_size, ep_rank);
 }
 
-Status load_ple(const qqb::QuantizedModelReader& reader, const std::string& prefix,
-                GpuArena& arena, hipStream_t stream, const WeightLoadOptions& options,
-                Qwen4ExpPleWeights& out) {
-    return load_qwen4_ple(reader, prefix, arena, stream, options, out, "Qwen4Exp");
-}
-
-Status load_mtp(const qqb::QuantizedModelReader& reader, const Qwen4ExpTextConfig& config,
-                GpuArena& arena, hipStream_t stream, const WeightLoadOptions& options,
-                Qwen4ExpMtpWeights& out, std::uint32_t ep_size, std::uint32_t ep_rank) {
-    Status st = load_matrix(reader, "mtp.fc_hidden.weight", arena, stream, options,
-                            out.fc_hidden);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, "mtp.fc_embedding.weight", arena, stream, options,
-                     out.fc_embedding);
-    if (!st.ok()) return st;
-    st = load_small(reader, "mtp.pre_fc_norm_hidden.weight", arena, stream, options,
-                    out.pre_fc_norm_hidden);
-    if (!st.ok()) return st;
-    st = load_small(reader, "mtp.pre_fc_norm_embedding.weight", arena, stream, options,
-                    out.pre_fc_norm_embedding);
-    if (!st.ok()) return st;
-    st = load_mixer_prefix(reader, "mtp.hyper_connection_mixer.", arena, stream, options,
-                           out.mixer);
-    if (!st.ok()) return st;
-
-    const std::string layer_prefix = "mtp.layers.0.";
-    st = load_hyper(reader, layer_prefix + "attn_hyper_connection.", arena, stream, options,
-                    out.layer.attn_hyper_connection);
-    if (!st.ok()) return st;
-    st = load_hyper(reader, layer_prefix + "mlp_hyper_connection.", arena, stream, options,
-                    out.layer.mlp_hyper_connection);
-    if (!st.ok()) return st;
-    st = load_attention(reader, layer_prefix, false, arena, stream, options,
-                        out.layer.attention);
-    if (!st.ok()) return st;
-    shelf::weights::PinnedHostArena unused_host;
-    st = load_moe(reader, layer_prefix, config, 1u, 0u, 0u, unused_host, arena, stream,
-                  options, out.layer.mlp, ep_size, ep_rank);
-    if (!st.ok()) return st;
-    out.present = true;
-    return Status::make_ok();
-}
-
 }  // namespace
 
 static bool cpu_has_f16c() {
@@ -1314,66 +1189,31 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
 
     Qwen4ExpRankWeights out;
     out.layers.resize(config.num_hidden_layers);
-    const bool load_embed = !options.stage.enabled || options.stage.first();
-    const bool load_final =
-        !options.stage.enabled || options.stage.last(config.num_hidden_layers);
 
-    const Qwen4LayerRange range = qwen4_layer_range(config, options.stage);
+    const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
+                              const std::string& prefix,
+                              const WeightLoadOptions& layer_options,
+                              Qwen4ExpMoeWeights& ffn) {
+        return hybrid
+            ? load_shared_moe(layer_reader, prefix, arena, stream, layer_options, ffn)
+            : load_moe(layer_reader, prefix, config, options.tp_size, options.tp_rank,
+                       options.moe_host_experts, out.expert_host, arena, stream,
+                       layer_options, ffn, ep_size, ep_rank);
+    };
 
-    Status st = Status::make_ok();
-    if (load_embed) {
-        st = load_qwen4_embedding(reader, arena, stream, weight_options, out, "Qwen4Exp");
-        if (!st.ok()) return st;
-    }
-    if (load_final) {
-        st = load_qwen4_lm_head(reader, arena, stream, weight_options,
-                                options.quantize_lm_head_int8_w32, out, "Qwen4Exp");
-        if (!st.ok()) return st;
-    }
-    if (load_final && !options.mtp_only) {
-        st = load_qwen4_mixer(reader, "model.language_model.hyper_connection_mixer.", arena,
-                              stream, weight_options, out.mixer, "Qwen4Exp");
-        if (!st.ok()) return st;
-    }
-
-    if (!options.mtp_only) {
-        const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
-                                  const std::string& prefix,
-                                  const WeightLoadOptions& layer_options,
-                                  Qwen4ExpMoeWeights& ffn) {
-            return hybrid
-                ? load_shared_moe(layer_reader, prefix, arena, stream, layer_options, ffn)
-                : load_moe(layer_reader, prefix, config, options.tp_size, options.tp_rank,
-                           options.moe_host_experts, out.expert_host, arena, stream,
-                           layer_options, ffn, ep_size, ep_rank);
-        };
-        for (std::size_t layer = range.layer_lo; layer < range.layer_hi; ++layer) {
-            st = load_qwen4_layer_body(reader, config, layer, arena, stream, weight_options,
-                                       out.layers[layer], "Qwen4Exp", emit_ffn);
-            if (!st.ok()) return st;
-            const hipError_t sync_error = hipStreamSynchronize(stream);
-            if (sync_error != hipSuccess) {
-                return Status::hip_error("Qwen4Exp layer upload",
-                                         hipGetErrorString(sync_error), __FILE__,
-                                         __LINE__);
-            }
-        }
-    }
-
-    if (options.load_mtp && (options.mtp_split || options.tp_rank == 0u)) {
-        const std::uint32_t mtp_ep_size =
-            options.mtp_split ? ep_size : 1u;
-        const std::uint32_t mtp_ep_rank =
-            options.mtp_split ? ep_rank : 0u;
-        st = load_mtp(reader, config, arena, stream, weight_options, out.mtp,
-                      mtp_ep_size, mtp_ep_rank);
-        if (!st.ok()) return st;
-        const hipError_t sync_error = hipStreamSynchronize(stream);
-        if (sync_error != hipSuccess) {
-            return Status::hip_error("Qwen4Exp MTP upload", hipGetErrorString(sync_error),
-                                     __FILE__, __LINE__);
-        }
-    }
+    Qwen4RankLoadOptions rank_options;
+    rank_options.load_mtp = options.load_mtp;
+    rank_options.mtp_only = options.mtp_only;
+    rank_options.mtp_split = options.mtp_split;
+    rank_options.quantize_lm_head_int8_w32 = options.quantize_lm_head_int8_w32;
+    rank_options.tp_rank = options.tp_rank;
+    rank_options.ep_size = ep_size;
+    rank_options.ep_rank = ep_rank;
+    rank_options.stage = options.stage;
+    rank_options.tag = "Qwen4Exp";
+    Status st = load_qwen4_rank_body(reader, config, rank_options, weight_options, arena,
+                                     stream, out, emit_ffn);
+    if (!st.ok()) return st;
 
     if (hybrid && !options.mtp_only) {
         std::uint64_t slot_bytes = 0;

@@ -89,5 +89,115 @@ inline Qwen4LayerRange qwen4_layer_range(const Qwen4TextConfig& config,
     return range;
 }
 
+// The resolved fields of a rank-load option struct, independent of either family's option
+// type. `tag` is the diagnostic prefix ("Qwen4Exp" / "qwen4moe").
+struct Qwen4RankLoadOptions {
+    bool load_mtp = false;
+    bool mtp_only = false;
+    bool mtp_split = false;
+    bool quantize_lm_head_int8_w32 = true;
+    std::uint32_t tp_rank = 0;
+    std::uint32_t ep_size = 1;
+    std::uint32_t ep_rank = 0;
+    runtime::PipelineStage stage;
+    const char* tag = "qwen4";
+};
+
+inline Status qwen4_sync_upload(hipStream_t stream, const char* what) {
+    const hipError_t error = hipStreamSynchronize(stream);
+    if (error == hipSuccess) return Status::make_ok();
+    return Status::hip_error(what, hipGetErrorString(error), __FILE__, __LINE__);
+}
+
+// The MTP block: the same head/mixer/hyper/attention order for both contracts. The FFN is
+// the only difference and stays with the family.
+template <typename FfnLoader>
+Status load_qwen4_mtp(const quantization::bundle::QuantizedModelReader& reader,
+                      gpu::GpuArena& arena, hipStream_t stream,
+                      const weights::WeightLoadOptions& options, Qwen4MtpWeights& out,
+                      const char* who, FfnLoader emit_ffn) {
+    Status st = load_qwen4_matrix(reader, "mtp.fc_hidden.weight", arena, stream, options,
+                                  out.fc_hidden, who);
+    if (!st.ok()) return st;
+    st = load_qwen4_matrix(reader, "mtp.fc_embedding.weight", arena, stream, options,
+                           out.fc_embedding, who);
+    if (!st.ok()) return st;
+    st = load_qwen4_small(reader, "mtp.pre_fc_norm_hidden.weight", arena, stream, options,
+                          out.pre_fc_norm_hidden, who);
+    if (!st.ok()) return st;
+    st = load_qwen4_small(reader, "mtp.pre_fc_norm_embedding.weight", arena, stream,
+                          options, out.pre_fc_norm_embedding, who);
+    if (!st.ok()) return st;
+    st = load_qwen4_mixer(reader, "mtp.hyper_connection_mixer.", arena, stream, options,
+                          out.mixer, who);
+    if (!st.ok()) return st;
+
+    const std::string prefix = "mtp.layers.0.";
+    st = load_qwen4_hyper(reader, prefix + "attn_hyper_connection.", arena, stream, options,
+                          out.layer.attn_hyper_connection, who);
+    if (!st.ok()) return st;
+    st = load_qwen4_hyper(reader, prefix + "mlp_hyper_connection.", arena, stream, options,
+                          out.layer.mlp_hyper_connection, who);
+    if (!st.ok()) return st;
+    st = load_qwen4_attention(reader, prefix, false, arena, stream, options,
+                              out.layer.attention, who);
+    if (!st.ok()) return st;
+    st = emit_ffn(reader, prefix, options, out.layer.mlp);
+    if (!st.ok()) return st;
+    out.present = true;
+    return Status::make_ok();
+}
+
+// One rank's full body: embedding, head, mixer, the layer range and the MTP block, with the
+// same sync points for both contracts. `emit_ffn` loads the routed-expert plane.
+template <typename FfnLoader>
+Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& reader,
+                            const Qwen4TextConfig& config,
+                            const Qwen4RankLoadOptions& options,
+                            const weights::WeightLoadOptions& weight_options,
+                            gpu::GpuArena& arena, hipStream_t stream, Qwen4RankWeights& out,
+                            FfnLoader emit_ffn) {
+    const Qwen4LayerRange range = qwen4_layer_range(config, options.stage);
+
+    Status st = Status::make_ok();
+    if (range.load_embed) {
+        st = load_qwen4_embedding(reader, arena, stream, weight_options, out, options.tag);
+        if (!st.ok()) return st;
+    }
+    if (range.load_final) {
+        st = load_qwen4_lm_head(reader, arena, stream, weight_options,
+                                options.quantize_lm_head_int8_w32, out, options.tag);
+        if (!st.ok()) return st;
+    }
+    if (range.load_final && !options.mtp_only) {
+        st = load_qwen4_mixer(reader, "model.language_model.hyper_connection_mixer.", arena,
+                              stream, weight_options, out.mixer, options.tag);
+        if (!st.ok()) return st;
+    }
+
+    if (!options.mtp_only) {
+        for (std::size_t layer = range.layer_lo; layer < range.layer_hi; ++layer) {
+            st = load_qwen4_layer_body(reader, config, layer, arena, stream, weight_options,
+                                       out.layers[layer], options.tag, emit_ffn);
+            if (!st.ok()) return st;
+            st = qwen4_sync_upload(stream, "Qwen4 layer upload");
+            if (!st.ok()) return st;
+        }
+    }
+
+    if (options.load_mtp && (options.mtp_split || options.tp_rank == 0u)) {
+        const std::uint32_t mtp_ep_size = options.mtp_split ? options.ep_size : 1u;
+        const std::uint32_t mtp_ep_rank = options.mtp_split ? options.ep_rank : 0u;
+        (void)mtp_ep_size;
+        (void)mtp_ep_rank;
+        st = load_qwen4_mtp(reader, arena, stream, weight_options, out.mtp, options.tag,
+                            emit_ffn);
+        if (!st.ok()) return st;
+        st = qwen4_sync_upload(stream, "Qwen4 MTP upload");
+        if (!st.ok()) return st;
+    }
+    return Status::make_ok();
+}
+
 }  // namespace qwen4_hybrid
 }  // namespace shelf
