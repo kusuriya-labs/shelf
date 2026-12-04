@@ -101,7 +101,8 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     }
     auto model_result = config.build_rank_model(config, arena, config.stream);
     if (!model_result.ok()) return model_result.status();
-    rank->local_.bind(config.device_id, config.stream, arena, model_result.release());
+    rank->model_ = model_result.release();
+    rank->local_.bind(config.device_id, config.stream, arena);
 
     const std::uint32_t max_blocks_per_sequence =
         kv_pages_for_context(config.max_seq_len, config.page_tokens);
@@ -355,27 +356,27 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
 }
 
 const ModelGeometry& TpRankRuntime::geometry() const {
-    return local_.model()->geometry();
+    return model_->geometry();
 }
 
 const KvGeometry& TpRankRuntime::kv_geometry() const {
-    return local_.model()->kv_geometry();
+    return model_->kv_geometry();
 }
 
 const state::GdnStatePoolLayout& TpRankRuntime::gdn_layout() const {
-    return local_.model()->gdn_layout();
+    return model_->gdn_layout();
 }
 
 const scheduling::StopTokens& TpRankRuntime::stop_tokens() const {
-    return local_.model()->stop_tokens();
+    return model_->stop_tokens();
 }
 
 const TensorParallelContext& TpRankRuntime::context() const {
-    return local_.model()->context();
+    return model_->context();
 }
 
 std::uint64_t TpRankRuntime::weight_bytes() const {
-    return local_.model() != nullptr ? local_.model()->weight_bytes() : 0u;
+    return model_ != nullptr ? model_->weight_bytes() : 0u;
 }
 
 std::uint64_t TpRankRuntime::kv_bytes() const {

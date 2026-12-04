@@ -25,10 +25,7 @@ PipelineStageRuntime::~PipelineStageRuntime() noexcept {
         auto scope = shelf::gpu::ScopedDevice::create(device_id_);
         (void)scope;
     }
-    if (executor_ready_) {
-        executor_shutdown(executor_);
-        executor_ready_ = false;
-    }
+    (void)local_.shutdown();
 }
 
 Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
@@ -69,15 +66,15 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
         return Status::invalid_argument(
             "pipeline stage requires a borrowed arena and stream", __FILE__, __LINE__);
     }
-    stage->arena_ = config.arena;
     stage->stream_ = config.stream;
+    stage->local_.bind(config.device_id, config.stream, *config.arena);
 
     if (config.build_stage_model == nullptr) {
         return Status::invalid_argument("pipeline stage runtime needs a stage model builder",
                                         __FILE__, __LINE__);
     }
     auto model_result = config.build_stage_model(config.model_dir, config.stage,
-                                                 *stage->arena_, stage->stream_,
+                                                 stage->local_.arena(), stage->stream_,
                                                  config.load_options);
     if (!model_result.ok()) return model_result.status();
     stage->model_ = std::move(model_result.value());
@@ -102,19 +99,12 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
 
     const state::GdnStatePoolLayout gdn_layout = stage->model_->gdn_layout();
 
-    auto seq_result = SequenceSlotPool::create(
-        *stage->arena_, config.max_scheduled_requests, max_blocks_per_sequence);
-    if (!seq_result.ok()) return seq_result.status();
-    stage->seq_pool_.emplace(seq_result.release());
-
-    auto gdn_result = GdnStatePool::create(*stage->arena_,
-                                           config.max_scheduled_requests,
-                                           gdn_layout);
-    if (!gdn_result.ok()) return gdn_result.status();
-    stage->gdn_pool_.emplace(gdn_result.release());
+    Status pools = stage->local_.create_state_pools(
+        config.max_scheduled_requests, max_blocks_per_sequence, gdn_layout);
+    if (!pools.ok()) return pools;
 
     const std::size_t arena_free_now =
-        stage->arena_->capacity() - stage->arena_->used();
+        stage->local_.arena().capacity() - stage->local_.arena().used();
     std::size_t reserved = config.working_set_reserve_bytes;
     ExecutorConfig exec_config;
     exec_config.max_batch_rows = config.max_batch_rows;
@@ -148,8 +138,8 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     }
 
     MemoryPlanInputs budget_inputs;
-    budget_inputs.arena_capacity = stage->arena_->capacity();
-    budget_inputs.arena_used = stage->arena_->used();
+    budget_inputs.arena_capacity = stage->local_.arena().capacity();
+    budget_inputs.arena_used = stage->local_.arena().used();
     budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
     budget_inputs.explicit_workspace_reserve = config.working_set_reserve_bytes;
     budget_inputs.page_tokens = config.page_tokens;
@@ -169,31 +159,26 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     stage->kv_budget_bytes_ =
         budget_result.value().kv_budget_bytes +
         topology_safety_margin(MemoryTopology::PipelineParallel);
-    auto kv_result = PagedKVPool::create(
-        *stage->arena_, kv_pool_pages, config.page_tokens, attention_layers,
-        kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
-    if (!kv_result.ok()) return kv_result.status();
-    stage->kv_pool_.emplace(kv_result.release());
+    Status kv_created = stage->local_.create_kv_pool(
+        kv_pool_pages, config.page_tokens, attention_layers, kv_heads, head_dim,
+        config.kv_cache_dtype, config.rotg4_kv_format);
+    if (!kv_created.ok()) return kv_created;
 
-    const std::size_t executor_before = stage->arena_->used();
-    auto exec_result = create_executor_from_plan(
-        std::move(exec_plan), stage->seq_pool_.value(), stage->gdn_pool_.value(),
-        stage->kv_pool_.value(), *stage->arena_);
+    const std::size_t executor_before = stage->local_.arena().used();
+    Status exec_result = stage->local_.create_executor(std::move(exec_plan));
     std::fprintf(stderr,
                  "MEMORY_PLAN pipeline stage %u..%u device=%d executor footprint: %s\n",
                  config.stage.layers.layer_lo, config.stage.layers.layer_hi,
                  config.device_id,
-                 gpu::format_gib(stage->arena_->used() - executor_before).c_str());
-    if (!exec_result.ok()) return exec_result.status();
-    stage->executor_ = exec_result.release();
-    stage->executor_ready_ = true;
+                 gpu::format_gib(stage->local_.arena().used() - executor_before).c_str());
+    if (!exec_result.ok()) return exec_result;
 
     return stage;
 }
 
 std::uint32_t PipelineStageRuntime::kv_pool_pages() const {
     if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).kv_pool().num_pages();
-    return kv_pool_ ? kv_pool_->num_pages() : 0u;
+    return local_.kv_pool_ready() ? local_.kv_pool().num_pages() : 0u;
 }
 
 std::uint32_t PipelineStageRuntime::kv_usable_tokens() const {

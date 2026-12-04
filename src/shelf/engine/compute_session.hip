@@ -313,18 +313,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         ceil_div(max_seq + 1, state.config_.page_tokens) + 1;
     const uint32_t max_concurrent = state.config_.max_concurrent_requests;
 
-    auto slot_pool_result =
-        state::SequenceSlotPool::create(*state.arena_, max_concurrent, max_blocks_per_sequence);
-    if (!slot_pool_result.ok()) {
-        return slot_pool_result.status();
-    }
-    state.slot_pool_.emplace(slot_pool_result.release());
-
-    auto gdn_pool_result = state::GdnStatePool::create(*state.arena_, max_concurrent, gdn_layout);
-    if (!gdn_pool_result.ok()) {
-        return gdn_pool_result.status();
-    }
-    state.gdn_pool_.emplace(gdn_pool_result.release());
+    state.local_.bind(state.config_.devices[0], state.stream_, *state.arena_);
+    Status pools = state.local_.create_state_pools(max_concurrent, max_blocks_per_sequence,
+                                                   gdn_layout);
+    if (!pools.ok()) return pools;
     const std::size_t used_after_pools = state.arena_->used();
 
     runtime::PrefixCacheConfig prefix_config;
@@ -422,7 +414,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     } else if (exec_plan.arena_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = exec_plan.arena_bytes;
     }
-    const std::size_t drafter_total_bytes = drafter_reserve_bytes(*state.gdn_pool_);
+    const std::size_t drafter_total_bytes = drafter_reserve_bytes(state.local_.gdn_pool());
     std::size_t drafter_runtime_bytes = drafter_total_bytes > state.config_.draft_bytes
         ? drafter_total_bytes - state.config_.draft_bytes
         : 0u;
@@ -476,14 +468,9 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     };
 
     auto create_kv_pool = [&](std::size_t pages) -> Status {
-        state.kv_pool_ = std::nullopt;
-        auto result = state::PagedKVPool::create(
-            *state.arena_, static_cast<std::uint32_t>(pages), state.config_.page_tokens,
-            num_attn_layers, kv_heads, head_dim, state.config_.kv_cache_dtype,
-            state.config_.rotg4_kv_format);
-        if (!result.ok()) return result.status();
-        state.kv_pool_.emplace(result.release());
-        return Status::make_ok();
+        return state.local_.create_kv_pool(
+            static_cast<std::uint32_t>(pages), state.config_.page_tokens, num_attn_layers,
+            kv_heads, head_dim, state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
     };
 
     const std::size_t arena_free = state.arena_->capacity() - state.arena_->used();
@@ -551,11 +538,8 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     const std::size_t used_after_kv = state.arena_->used();
 
     const std::size_t executor_before = state.arena_->used();
-    auto exec_result = state.model_->create_executor_from_plan(
-        std::move(exec_plan), *state.slot_pool_, *state.gdn_pool_, *state.kv_pool_,
-        *state.arena_);
-    if (!exec_result.ok()) return exec_result.status();
-    state.executor_ = exec_result.release();
+    Status exec_result = state.local_.create_executor(std::move(exec_plan));
+    if (!exec_result.ok()) return exec_result;
     const std::size_t executor_bytes = state.arena_->used() - executor_before;
     if (executor_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = executor_bytes;
@@ -577,7 +561,8 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
-        state.executor_, *state.slot_pool_, *state.gdn_pool_, *state.kv_pool_, batcher_config,
+        state.local_.executor(), state.local_.sequence_pool(), state.local_.gdn_pool(),
+        state.local_.kv_pool(), batcher_config,
         state.stream_);
     if (state.config_.ngram.enabled && !state.config_.draft_config_ready && !state.config_.mtp) {
         const Status ngram_bind = state.batcher_->set_ngram_verify(state.arena_);
@@ -585,7 +570,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     }
 
     if (state.config_.prefix_cache) {
-        auto bindings_res = runtime::make_prefix_state_bindings(state.executor_);
+        auto bindings_res = runtime::make_prefix_state_bindings(state.local_.executor());
         if (!bindings_res.ok()) return bindings_res.status();
         auto prefix_result = runtime::PrefixCache::create(
             *state.arena_, bindings_res.value(), prefix_config);
@@ -596,7 +581,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     }
 
     MemoryPlan final_plan = make_plan(
-        state.kv_pool_->reserved_bytes(), physical_capacity_tokens);
+        state.local_.kv_pool().reserved_bytes(), physical_capacity_tokens);
     final_plan.measured_left = true;
     final_plan.left_bytes = state.arena_->capacity() - state.arena_->used();
     runtime::print_memory_plan(final_plan);
@@ -1226,7 +1211,7 @@ Status ComputeSession::shutdown() {
 
     auto exec_st = (state.tp_coordinator_ != nullptr || state.pp_coordinator_ != nullptr)
                        ? Status::make_ok()
-                       : runtime::executor_shutdown(state.executor_);
+                       : state.local_.shutdown();
     if (!exec_st.ok() && first_error.ok()) first_error = exec_st;
 
     if (state.batcher_ != nullptr) {

@@ -9,6 +9,7 @@
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/local_runtime.h>
 #include <shelf/runtime/parallel/parallel_topology.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/pipeline_parallel.h>
@@ -45,17 +46,16 @@ struct ComputeSession::Impl {
     hipStream_t stream_ = nullptr;
     gpu::GpuArena* arena_ = nullptr;
     std::unique_ptr<models::LoadedModel> model_;
-    std::optional<state::SequenceSlotPool> slot_pool_;
-    std::optional<state::GdnStatePool> gdn_pool_;
-    std::optional<state::PagedKVPool> kv_pool_;
-    runtime::Executor executor_;
+    // The single-GPU execution unit: pools, executor and memory plan in one owner. A TP or PP
+    // launch borrows its first rank's unit instead (see executor()/slot_pool() below).
+    runtime::LocalRuntime local_;
     std::unique_ptr<runtime::ContinuousBatcher> batcher_;
     std::optional<runtime::PrefixCache> prefix_cache_;
     std::string prefix_cache_error_;
 
     runtime::Executor& executor() {
         if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).executor();
-        return tp_executor_ != nullptr ? *tp_executor_ : executor_;
+        return tp_executor_ != nullptr ? *tp_executor_ : local_.executor();
     }
 
     const models::LoadedModel& model() const {
@@ -65,17 +65,17 @@ struct ComputeSession::Impl {
 
     state::SequenceSlotPool& slot_pool() {
         if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).sequence_pool();
-        return tp_slots_ != nullptr ? *tp_slots_ : *slot_pool_;
+        return tp_slots_ != nullptr ? *tp_slots_ : local_.sequence_pool();
     }
 
     state::GdnStatePool& gdn_pool() {
         if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).gdn_pool();
-        return tp_gdn_ != nullptr ? *tp_gdn_ : *gdn_pool_;
+        return tp_gdn_ != nullptr ? *tp_gdn_ : local_.gdn_pool();
     }
 
     state::PagedKVPool& kv_pool() {
         if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).kv_pool();
-        return tp_kv_ != nullptr ? *tp_kv_ : *kv_pool_;
+        return tp_kv_ != nullptr ? *tp_kv_ : local_.kv_pool();
     }
 
     gpu::GpuArena& arena() {

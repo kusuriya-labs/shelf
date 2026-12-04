@@ -7,6 +7,7 @@
 #include <shelf/runtime/tp/pipeline_stage_model.h>
 #include <shelf/weights/model_load_options.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/local_runtime.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 
@@ -62,7 +63,7 @@ public:
 
     int device_id() const noexcept { return device_id_; }
     hipStream_t stream() const noexcept { return stream_; }
-    gpu::GpuArena& arena() { return tp_ ? tp_->rank(0).arena() : *arena_; }
+    gpu::GpuArena& arena() { return tp_ ? tp_->rank(0).arena() : local_.arena(); }
     const PipelineStageModel& model() const { return *model_; }
     const ModelGeometry& geometry() const;
     const KvGeometry& kv_geometry() const;
@@ -70,11 +71,16 @@ public:
     const scheduling::StopTokens& stop_tokens() const;
     std::size_t host_pinned_bytes() const;
     SequenceSlotPool& sequence_pool() {
-        return tp_ ? tp_->rank(0).sequence_pool() : seq_pool_.value();
+        return tp_ ? tp_->rank(0).sequence_pool() : local_.sequence_pool();
     }
-    GdnStatePool& gdn_pool() { return tp_ ? tp_->rank(0).gdn_pool() : gdn_pool_.value(); }
-    PagedKVPool& kv_pool() { return tp_ ? tp_->rank(0).kv_pool() : kv_pool_.value(); }
-    Executor& executor() { return tp_ ? tp_->rank(0).executor() : executor_; }
+    GdnStatePool& gdn_pool() {
+        return tp_ ? tp_->rank(0).gdn_pool() : local_.gdn_pool();
+    }
+    PagedKVPool& kv_pool() { return tp_ ? tp_->rank(0).kv_pool() : local_.kv_pool(); }
+    Executor& executor() { return tp_ ? tp_->rank(0).executor() : local_.executor(); }
+    // The local execution unit this stage owns; null when the stage runs as a TP group.
+    LocalRuntime* local() noexcept { return tp_ ? nullptr : &local_; }
+    const LocalRuntime* local() const noexcept { return tp_ ? nullptr : &local_; }
     TpCoordinator* tp() { return tp_.get(); }
     const TpCoordinator* tp() const { return tp_.get(); }
     const PipelineStage& stage() const noexcept { return stage_; }
@@ -91,14 +97,9 @@ private:
 
     int device_id_ = -1;
     hipStream_t stream_ = nullptr;
-    gpu::GpuArena* arena_ = nullptr;
     std::unique_ptr<PipelineStageModel> model_;
-    std::optional<SequenceSlotPool> seq_pool_;
-    std::optional<GdnStatePool> gdn_pool_;
-    std::optional<PagedKVPool> kv_pool_;
-    Executor executor_;
+    LocalRuntime local_;
     std::unique_ptr<TpCoordinator> tp_;
-    bool executor_ready_ = false;
     PipelineStage stage_;
     std::size_t kv_budget_bytes_ = 0;
 };

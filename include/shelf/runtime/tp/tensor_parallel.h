@@ -140,7 +140,7 @@ public:
     hipStream_t stream() const noexcept { return local_.stream(); }
     gpu::GpuArena& arena() { return local_.arena(); }
     // The rank's model, which owns the weights and states the rank's local geometry.
-    const TpRankModel* rank_model() const { return local_.model(); }
+    const TpRankModel* rank_model() const { return model_.get(); }
     // The geometry the backbone, the state pools and the footprint are sized by. It is the
     // same whatever the FFN of a layer is.
     const ModelGeometry& geometry() const;
@@ -171,6 +171,7 @@ public:
 private:
     TpRankRuntime() = default;
 
+    std::unique_ptr<TpRankModel> model_;
     LocalRuntime local_;
     weights::MatrixWeight private_lm_head_;
     weights::MatrixWeight private_embed_tokens_;

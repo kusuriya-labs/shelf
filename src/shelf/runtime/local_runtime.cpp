@@ -11,12 +11,10 @@ LocalRuntime::~LocalRuntime() noexcept {
     (void)shutdown();
 }
 
-void LocalRuntime::bind(int device_id, hipStream_t stream, gpu::GpuArena& arena,
-                        std::unique_ptr<TpRankModel> model) {
+void LocalRuntime::bind(int device_id, hipStream_t stream, gpu::GpuArena& arena) {
     device_id_ = device_id;
     stream_ = stream;
     arena_ = &arena;
-    model_ = std::move(model);
 }
 
 Status LocalRuntime::create_state_pools(std::uint32_t max_sequences,
@@ -87,7 +85,6 @@ Status LocalRuntime::shutdown() noexcept {
     kv_pool_.reset();
     gdn_pool_.reset();
     sequence_pool_.reset();
-    model_.reset();
     plan_ = MemoryPlanReport{};
     return first;
 }
