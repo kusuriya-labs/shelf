@@ -76,20 +76,21 @@ shelf::qwen35::execute_batch(executor, batch, stream)
 | `ContinuousBatcher` | app | request queue / KV admission / Executor呼出。`submit` / `step` / `cancel_all` |
 | `KVCapacityManager` | ContinuousBatcher | requestごとのpage reservation state |
 | `KVBanker` | ContinuousBatcher | paged KVのadmission / release（pure algorithm、stateless） |
-| `PagedKVPool` | app | paged KV GPU buffer（attention層 × head × page） |
-| `GdnStatePool` | app | GDN linear attention state GPU buffer |
-| `SequenceSlotPool` | app | sequence slot GPU buffer |
-| `Executor` | app | ProgramSet / GPU scratch / submission state。RAII + 明示shutdown |
+| `PagedKVPool` | `LocalRuntime` | paged KV GPU buffer（attention層 × head × page） |
+| `GdnStatePool` | `LocalRuntime` | GDN linear attention state GPU buffer |
+| `SequenceSlotPool` | `LocalRuntime` | sequence slot GPU buffer |
+| `Executor` | `LocalRuntime` | ProgramSet / GPU scratch / submission state。RAII + 明示shutdown |
+| `LocalRuntime` | `ComputeSession` / `TpRankRuntime` / `PipelineStageRuntime` | 物理 GPU ごとの device / arena / stream 借用、3 つの pool、executor、resolved memory plan。copy / move 不可 |
 | `PrefixCache` | app | compute アプリが所有する radix prefix KV（active KV pool の page sharing）と GDN state / ring の shadow slot。`lookup` / `save_*` / `restore` / 明示 `shutdown` |
 | `DFlash2Executor` / `DFlash2SpecBatchContext` | app | DFlash2 drafter と共有 batch scratch。serve 終了時に明示 shutdown。`ContinuousBatcher` へは非所有ポインタで bind する |
 | `DFlash2ContextState` / `DFlash2SpecDecoder` | `RuntimeRequest`（`ContinuousBatcher`） | DFlash2 request の sequence state と decoder。admission で作成し `finish_request` で解放する |
 
 `ContinuousBatcher` は `Executor` / 各poolをreference保持し、
 `PrefixCache` は非所有ポインタ参照である（`set_prefix_cache` で渡し、
-所有権は compute アプリに残す）。
-destroy順序は app が決定的に管理（executor shutdown → `PrefixCache::shutdown` →
-coordinator/executor の破棄 → `GpuMemoryManager::shutdown`）。
-`PrefixCache::shutdown` は必ず arena より前に実行する。
+所有権は session に残す）。
+destroy順序は session が決定的に管理する。新規 request を止め、`PrefixCache::shutdown`、
+batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::shutdown` の順で
+解放する。`PrefixCache::shutdown` は必ず arena より前に実行する。
 
 ## GpuMemoryManager
 
@@ -102,7 +103,7 @@ coordinator/executor の破棄 → `GpuMemoryManager::shutdown`）。
   引いた auto。
 - `arena_for(device)` / `stream_for(device)` は所有権を移さないハンドルを返す。
 - `shutdown()` は stream → arena の順で全リソースを解放し、最初の失敗を返す。
-- `TpRankRuntime` / `TpCoordinator` / `PipelineStageRuntime` /
+- `LocalRuntime` / `TpRankRuntime` / `TpCoordinator` / `PipelineStageRuntime` /
   `PipelineParallelCoordinator` は config で受け取った arena / stream / manager だけを使う。
   `GpuArena::create()` と `hipStreamCreate()` は `GpuMemoryManager` だけが呼ぶ。
 - manager は coordinator と executor より長生きしなければならない。
@@ -178,7 +179,7 @@ MEMORY_PLAN tp rank N executor footprint: xx.xx GiB (reserve xx.xx GiB)
 
 内訳の支配項は program workspace（選択した row bucket の `program.workspace.total_bytes`
 + scratch + attention partials）である。単一 GPU（`ComputeSession::initialize`）・
-TP（`TpRankRuntime::initialize`）・PP（`PipelineStageRuntime::initialize`）の各経路では、
+TP（`TpRankRuntime::create`）・PP（`PipelineStageRuntime::create`）の各経路は、
 `plan_executor`（host 上の graph lowering + `build_program_set` +
 `build_tp_execution_schedule` + upper-bound `arena_bytes` 計算）を KV pool 確保前に
 実行して実測値 `plan.arena_bytes` を得るため、auto 時の実行時見積もりにヒューリスティック
@@ -187,6 +188,30 @@ TP（`TpRankRuntime::initialize`）・PP（`PipelineStageRuntime::initialize`）
 `ExecutorPlan::arena_bytes` が executor の必要容量の唯一の正本である。`plan_executor` が
 同じ shape から算出し、`create_executor_from_plan` がその範囲で arena を消費する。
 Single / TP / PP の各経路はこの値だけを使い、family 別の概算式で必要量を計算しない。
+
+### Local runtime lifecycle
+
+物理 GPU ごとの構築は `runtime/local_runtime_prepare.h` の 3 関数に集約する。
+
+1. `compile_local_plan(ModelDefinition&&, max_sequences)` は `plan_executor` を一度だけ呼ぶ。
+   prefix layout や drafter footprint を plan から読みたい経路も、compile を二度行わない。
+2. `prepare_local_runtime(LocalRuntimePrepareRequest&&)` は arena snapshot と未割当 reserve を
+   `plan_memory_budget` に渡し、`LocalRuntimePrepare`（compile 済み plan、budget、report）を返す。
+   `required_executor_bytes` は常に `plan.arena_bytes` で置き換え、呼び出し側の概算を受け付けない。
+3. `finalize_local_runtime(...)` は未作成の state pool、KV pool、executor の順に確保し、
+   executor が実際に消費した bytes を返す。途中失敗では作成済み resource を解放する。
+
+Single は GDN pool を drafter reserve の計算に先に必要とするため state pool を prepare 前に
+作成する。`finalize_local_runtime` は既存 pool を再利用し、二重所有しない。
+TP rank と PP stage も同じ 3 関数を使い、`TpCoordinator` / `PipelineParallelCoordinator` は
+rank / stage の実行順序と通信だけを管理する。
+
+```cpp
+auto prepared = runtime::prepare_local_runtime(std::move(request));
+if (!prepared.ok()) return prepared.status();
+auto finalized = runtime::finalize_local_runtime(local, std::move(prepared.value()), ...);
+if (!finalized.ok()) return finalized.status();
+```
 
 `executor_reserve_bytes`（`executor_footprint.h`）は MTP / DFlash2 の draft executor 予約に
 だけ残る概算である。`LoadedModel::executor_reserve_bytes` は production caller がなく、

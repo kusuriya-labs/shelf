@@ -65,6 +65,8 @@ TpRankRuntime::~TpRankRuntime() noexcept {
     if (local_.device_id() >= 0) {
         auto scope = shelf::gpu::ScopedDevice::create(local_.device_id());
         (void)scope;
+        (void)local_.shutdown();
+        return;
     }
     (void)local_.shutdown();
 }

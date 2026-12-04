@@ -928,12 +928,7 @@ Status ComputeSession::initialize_tensor_parallel() {
         std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
 
     runtime::TpRankRuntime& rank0 = state.tp_coordinator_->rank(0);
-    state.tp_executor_ = &rank0.executor();
-    state.tp_slots_ = &rank0.sequence_pool();
-    state.tp_gdn_ = &rank0.gdn_pool();
-    state.tp_kv_ = &rank0.kv_pool();
-    state.tp_arena_ = &rank0.arena();
-    state.tp_stream_ = rank0.stream();
+    state.borrowed_local_ = &rank0.local();
 
     for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
         runtime::TpRankRuntime& rank =
@@ -971,8 +966,8 @@ Status ComputeSession::initialize_tensor_parallel() {
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
-        *state.tp_executor_, *state.tp_slots_, *state.tp_gdn_, *state.tp_kv_, batcher_config,
-        state.tp_stream_);
+        state.executor(), state.slot_pool(), state.gdn_pool(), state.kv_pool(), batcher_config,
+        state.stream());
     state.batcher_->set_tp_batch_hook(state.tp_coordinator_);
     if (state.config_.ngram.enabled && !state.config_.draft_config_ready && !state.config_.mtp) {
         std::vector<runtime::NgramVerifyRankBinding> rank_bindings;
@@ -1008,7 +1003,7 @@ Status ComputeSession::initialize_tensor_parallel() {
                 rank.device_id(), rank.executor().qsa_state_pool.get(),
                 rank.executor().ple_conv_state_pool.get()});
         }
-        auto bindings_res = runtime::make_prefix_state_bindings(*state.tp_executor_);
+        auto bindings_res = runtime::make_prefix_state_bindings(state.executor());
         if (!bindings_res.ok()) return bindings_res.status();
         auto prefix_result = runtime::PrefixCache::create(
             state.arena(), bindings_res.value(), prefix_config, extra_ranks);
@@ -1206,43 +1201,37 @@ Status ComputeSession::shutdown() {
     if (state.batcher_ != nullptr) {
         Status st = state.batcher_->cancel_all();
         if (!st.ok() && first_error.ok()) first_error = st;
-    }
-
-    auto exec_st = (state.tp_coordinator_ != nullptr || state.pp_coordinator_ != nullptr)
-                       ? Status::make_ok()
-                       : state.local_.shutdown();
-    if (!exec_st.ok() && first_error.ok()) first_error = exec_st;
-
-    if (state.batcher_ != nullptr) {
         state.batcher_->set_prefix_cache(nullptr);
     }
+
     if (state.prefix_cache_.has_value()) {
         Status st = state.prefix_cache_->shutdown();
         if (!st.ok() && first_error.ok()) first_error = st;
         state.prefix_cache_.reset();
     }
-
     state.batcher_.reset();
-    state.tp_executor_ = nullptr;
-    state.tp_slots_ = nullptr;
-    state.tp_gdn_ = nullptr;
-    state.tp_kv_ = nullptr;
-    state.tp_arena_ = nullptr;
-    state.tp_stream_ = nullptr;
-    if (state.tp_coordinator_) {
-        auto st = state.tp_coordinator_->shutdown();
+
+    if (state.tp_coordinator_ != nullptr) {
+        Status st = state.tp_coordinator_->shutdown();
         if (!st.ok() && first_error.ok()) first_error = st;
+        state.tp_coordinator_ = nullptr;
+        state.borrowed_local_ = nullptr;
+        state.tp_group_.reset();
     }
-    state.tp_coordinator_ = nullptr;
-    state.tp_group_.reset();
-    state.pp_model_ = nullptr;
-    state.pp_coordinator_.reset();
+    if (state.pp_coordinator_ != nullptr) {
+        state.pp_model_ = nullptr;
+        state.pp_coordinator_.reset();
+    }
+    Status local_st = state.local_.shutdown();
+    if (!local_st.ok() && first_error.ok()) first_error = local_st;
+    state.model_.reset();
 
     if (state.memory_.has_value()) {
         Status st = state.memory_->shutdown();
         if (!st.ok() && first_error.ok()) first_error = st;
     }
     state.arena_ = nullptr;
+    state.stream_ = nullptr;
 
     state.shutdown_ = true;
     return first_error;

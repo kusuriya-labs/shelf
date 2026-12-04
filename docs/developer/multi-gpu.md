@@ -66,13 +66,13 @@ ContinuousBatcher (global, 1 個)
   ScheduledBatch
       |
   PipelineParallelCoordinator (PP>1)
-    ├── stage 0: StageRuntime / layers [0, l1) / embedding
+    ├── stage 0: StageRuntime / layers [0, l1) / LocalRuntime or TpCoordinator
     ├── stage 1: StageRuntime / layers [l1, l2)
     └── stage K-1: StageRuntime / layers [lK-1, L) / final norm + lm_head
           |
         TpCoordinator (stage 内 EP x TP)
-          ├── worker rank 0 ── TpRankRuntime (device-local Executor)
-          └── worker rank N ── TpRankRuntime (device-local Executor)
+          ├── worker rank 0 ── TpRankRuntime / LocalRuntime
+          └── worker rank N ── TpRankRuntime / LocalRuntime
 ```
 
 - 1 rank = 1 device-local runtime。巨大な multi-device Executor は作らない。
@@ -85,6 +85,11 @@ ContinuousBatcher (global, 1 個)
   すべて `build_model_definition` で `runtime::ModelDefinition` を作り、共通
   `runtime::plan_executor(ModelDefinition&&, max_sequences)` に渡す。経路ごとの plan
   生成実装を持たない。
+- 物理 GPU ごとの pool と Executor は `runtime::LocalRuntime` が一つだけ所有する。
+  Single は `ComputeSession`、TP は `TpRankRuntime`、PP は `PipelineStageRuntime` が
+  それぞれ一つ保持し、PP 内 TP の stage は先頭 rank の `LocalRuntime` を参照する。
+- 構築は `compile_local_plan` → `prepare_local_runtime` → `finalize_local_runtime` の
+  共通 3 関数を使う。topology 差は `MemoryTopology` と rank / stage 固有の入力だけである。
 - `GpuMemoryManager` が device ごとの `GpuArena` と `hipStream_t` を所有し、
   各 runtime は借りるだけである。runtime は arena / stream を生成・破棄しない
   （[runtime.md](runtime.md)）。
@@ -217,7 +222,10 @@ TP の inbox は `TpCoordinator::initialize` で確保する。推論中の `hip
   HyperConnection の stream 全体（`hc_count * hidden_size`）を渡す。
   `ExecutorConfig::pipeline_hidden_width` が transfer buffer の幅を決める。
 - 最終 stage の sampled token だけを stage 0 の device へ戻す。
-- `PipelineStageRuntime` は arena / stream を所有しない。`GpuMemoryManager` から借りる。
+- `PipelineStageRuntime` は arena / stream を所有しない。`GpuMemoryManager` から借り、
+  pool と Executor は `LocalRuntime` が一つだけ持つ。PP 内 TP の stage は
+  `TpCoordinator` が保持する先頭 rank の `LocalRuntime` を参照し、stage 専用の
+  追加 Executor / Pool を作らない。
 - KV page 数は stage 0 の auto-fit を全 stage で共有する。block table の page ID を
   stage 間で一致させるためである。stage 0 より容量の小さい stage が同じ page 数を
   保持できない場合、`SHELF_KV_POOL_PAGES` で全 stage の page 数を明示する。

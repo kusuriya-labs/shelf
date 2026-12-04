@@ -25,6 +25,8 @@ PipelineStageRuntime::~PipelineStageRuntime() noexcept {
     if (device_id_ >= 0) {
         auto scope = shelf::gpu::ScopedDevice::create(device_id_);
         (void)scope;
+        (void)local_.shutdown();
+        return;
     }
     (void)local_.shutdown();
 }

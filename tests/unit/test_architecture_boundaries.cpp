@@ -349,6 +349,24 @@ void check_no_orphan_model_sources(const fs::path& root) {
 
 // src/apps/compute is a token-in / token-out driver. It may print a model name in a help
 // string, but it may not include a family header or reach a concrete model / rank runtime.
+void check_single_local_construction(const fs::path& root) {
+    const std::vector<const char*> forbidden = {
+        "SequenceSlotPool::create", "GdnStatePool::create", "PagedKVPool::create",
+        "create_executor_from_plan(",
+    };
+    for (const auto& dir : {root / "src/shelf/engine", root / "src/shelf/runtime/tp"}) {
+        for (const auto& file : scan(dir)) {
+            const std::string code = code_only(read_file(file));
+            for (const char* needle : forbidden) {
+                if (contains(code, needle)) {
+                    fail(file.string() + " constructs " + needle);
+                }
+            }
+            ++passed;
+        }
+    }
+}
+
 void check_compute_app_boundaries(const fs::path& root) {
     const std::vector<std::string> forbidden_headers = {
         "shelf/models/qwen35", "shelf/models/qwen35moe",
@@ -550,6 +568,7 @@ int main() {
 
     check_cmake_target_edges(root);
     check_no_orphan_model_sources(root);
+    check_single_local_construction(root);
     check_compute_app_boundaries(root);
     check_engine_boundaries(root);
 

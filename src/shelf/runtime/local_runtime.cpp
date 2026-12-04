@@ -7,6 +7,8 @@ LocalRuntime::~LocalRuntime() noexcept {
     if (device_id_ >= 0) {
         auto scope = gpu::ScopedDevice::create(device_id_);
         (void)scope;
+        (void)shutdown();
+        return;
     }
     (void)shutdown();
 }
