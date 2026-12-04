@@ -670,7 +670,10 @@ int main() {
                                        "Status load_qwen4_small(",
                                        "Status load_qwen4_hyper(",
                                        "Status load_qwen4_attention(",
-                                       "Status load_qwen4_ple("}) {
+                                       "Status load_qwen4_ple(",
+                                       "Status load_qwen4_embedding(",
+                                       "Status load_qwen4_lm_head(",
+                                       "Status load_qwen4_layer_body("}) {
                 if (contains(code, needle)) {
                     fail(file.string() + " duplicates the logical schema: " + needle);
                 }

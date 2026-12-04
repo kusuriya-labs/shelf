@@ -1,3 +1,5 @@
+#include <shelf/models/common/qwen4_hybrid/rank_load.h>
+#include <shelf/models/common/qwen4_hybrid/tp_plan.h>
 #include <shelf/models/common/qwen4_hybrid/weight_validation.h>
 #include <shelf/models/common/qwen4_hybrid/weight_load_helpers.h>
 #include <shelf/models/common/qwen4_hybrid/logical_names.h>
@@ -32,6 +34,14 @@ using ::shelf::qwen4_hybrid::mtp_names;
 using ::shelf::qwen4_hybrid::ple_names;
 using ::shelf::qwen4_hybrid::load_qwen4_attention;
 using ::shelf::qwen4_hybrid::load_qwen4_hyper;
+using ::shelf::qwen4_hybrid::load_qwen4_embedding;
+using ::shelf::qwen4_hybrid::load_qwen4_layer_body;
+using ::shelf::qwen4_hybrid::load_qwen4_lm_head;
+using ::shelf::qwen4_hybrid::load_qwen4_mixer;
+using ::shelf::qwen4_hybrid::qwen4_layer_range;
+using ::shelf::qwen4_hybrid::Qwen4LayerRange;
+using ::shelf::qwen4_hybrid::build_qwen4_tp_plan;
+using ::shelf::qwen4_hybrid::Qwen4TpPlanRequest;
 using ::shelf::qwen4_hybrid::load_qwen4_matrix;
 using ::shelf::qwen4_hybrid::load_qwen4_ple;
 using ::shelf::qwen4_hybrid::load_qwen4_small;
@@ -411,39 +421,14 @@ Result<shelf::weights::TensorPartitionPlan> build_tp_plan(
     const qwen4_hybrid::Qwen4TextConfig& config, std::uint32_t tp_size,
     std::uint32_t tp_rank, std::uint32_t backbone_tp_size,
     std::uint32_t backbone_tp_rank, bool shard_lm_head, std::uint32_t shard_mtp) {
-    if (backbone_tp_size == 0u) {
-        backbone_tp_size = tp_size;
-        backbone_tp_rank = tp_rank;
-    }
-    shelf::weights::TensorPartitionPlan plan;
-    plan.tp_size = backbone_tp_size;
-    plan.tp_rank = backbone_tp_rank;
-    if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
-        return Status::unsupported("qwen4moe routed expert TP supports 1, 2 or 4",
-                                   __FILE__, __LINE__);
-    }
-    if (backbone_tp_size != 1u && backbone_tp_size != 2u && backbone_tp_size != 4u) {
-        return Status::unsupported("qwen4moe backbone TP supports 1, 2 or 4", __FILE__,
-                                   __LINE__);
-    }
-    if (backbone_tp_size == 1u) return plan;
-    auto body_result = qhy::build_hybrid_partition(config, backbone_tp_size, backbone_tp_rank);
-    if (!body_result.ok()) return body_result.status();
-    const qhy::HybridPartition& body = body_result.value();
-    for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
-        Status st = qhy::add_hybrid_layer_partitions(
-            plan, body, layer_prefix(layer), qhy::layer_is_gdn(config, layer));
-        if (!st.ok()) return st;
-    }
-    if (shard_mtp) {
-        Status st = qhy::add_hybrid_layer_partitions(plan, body, "mtp.layers.0.", false);
-        if (!st.ok()) return st;
-    }
-    if (shard_lm_head) {
-        Status st = qhy::add_lm_head_partitions(plan, config, body);
-        if (!st.ok()) return st;
-    }
-    return plan;
+    Qwen4TpPlanRequest request;
+    request.tp_size = tp_size;
+    request.tp_rank = tp_rank;
+    request.backbone_tp_size = backbone_tp_size;
+    request.backbone_tp_rank = backbone_tp_rank;
+    request.shard_lm_head = shard_lm_head;
+    request.shard_mtp = shard_mtp != 0u;
+    return build_qwen4_tp_plan(config, request);
 }
 
 }  // namespace
@@ -506,51 +491,36 @@ Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena
     const bool load_final =
         !options.stage.enabled || options.stage.last(config.num_hidden_layers);
 
-    shelf::weights::WeightLoadOptions embed_options = weight_options;
-    embed_options.pinned_host = &out.pinned_host;
+    const Qwen4LayerRange range = qwen4_layer_range(config, options.stage);
 
     Status st = Status::make_ok();
     if (load_embed) {
-        st = load_matrix(reader, "model.language_model.embed_tokens.weight", arena, stream,
-                         embed_options, out.embed_tokens);
+        st = load_qwen4_embedding(reader, arena, stream, weight_options, out, "qwen4moe");
         if (!st.ok()) return st;
     }
     if (load_final) {
-        shelf::weights::WeightLoadOptions head_options = weight_options;
-        head_options.quantize_int8_w32 = options.quantize_lm_head_int8_w32;
-        st = load_matrix(reader, "model.language_model.lm_head.weight", arena, stream,
-                         head_options, out.lm_head);
+        st = load_qwen4_lm_head(reader, arena, stream, weight_options,
+                                options.quantize_lm_head_int8_w32, out, "qwen4moe");
         if (!st.ok()) return st;
     }
     if (load_final && !options.mtp_only) {
-        st = load_mixer(reader, "model.language_model.hyper_connection_mixer.", arena,
-                        stream, weight_options, out.mixer);
+        st = load_qwen4_mixer(reader, "model.language_model.hyper_connection_mixer.", arena,
+                              stream, weight_options, out.mixer, "qwen4moe");
         if (!st.ok()) return st;
     }
 
     if (!options.mtp_only) {
-        const std::size_t layer_lo = options.stage.enabled ? options.stage.layer_lo() : 0u;
-        const std::size_t layer_hi =
-            options.stage.enabled ? options.stage.layer_hi() : config.num_hidden_layers;
-        for (std::size_t layer = layer_lo; layer < layer_hi; ++layer) {
-            const std::string prefix = layer_prefix(layer);
-            LayerWeights& weights = out.layers[layer];
-            st = load_hyper(reader, prefix + "attn_hyper_connection.", arena, stream,
-                            weight_options, weights.attn_hyper_connection);
+        const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
+                                  const std::string& prefix,
+                                  const shelf::weights::WeightLoadOptions& layer_options,
+                                  MoeWeights& ffn) {
+            return load_moe(layer_reader, prefix, config, options.tp_size, options.tp_rank,
+                            arena, stream, layer_options, ffn, ep_size, options.ep_rank);
+        };
+        for (std::size_t layer = range.layer_lo; layer < range.layer_hi; ++layer) {
+            st = load_qwen4_layer_body(reader, config, layer, arena, stream, weight_options,
+                                       out.layers[layer], "qwen4moe", emit_ffn);
             if (!st.ok()) return st;
-            st = load_hyper(reader, prefix + "mlp_hyper_connection.", arena, stream,
-                            weight_options, weights.mlp_hyper_connection);
-            if (!st.ok()) return st;
-            st = load_attention(reader, prefix, qhy::layer_is_gdn(config, layer), arena,
-                                stream, weight_options, weights.attention);
-            if (!st.ok()) return st;
-            st = load_moe(reader, prefix, config, options.tp_size, options.tp_rank, arena,
-                          stream, weight_options, weights.mlp, ep_size, options.ep_rank);
-            if (!st.ok()) return st;
-            if (config.layer_has_ple(layer)) {
-                st = load_ple(reader, prefix, arena, stream, weight_options, weights.ple);
-                if (!st.ok()) return st;
-            }
             const hipError_t sync_error = hipStreamSynchronize(stream);
             if (sync_error != hipSuccess) {
                 return Status::hip_error("qwen4moe layer upload",
