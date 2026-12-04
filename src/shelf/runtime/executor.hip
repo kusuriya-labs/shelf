@@ -1413,7 +1413,7 @@ Result<PendingBatch> submit_co_batch(
     const uint64_t live_ext_staging_bytes =
         has_external_input_cfg ? static_cast<uint64_t>(executor.external_input_staging_bytes) : 0ull;
     const uint64_t bitmask_words =
-        (static_cast<uint64_t>(executor.model.config->vocab_size) + 31ull) / 32ull;
+        (static_cast<uint64_t>(executor.model.geometry.vocab_size) + 31ull) / 32ull;
     const uint64_t bitmask_alloc_bytes =
         bitmask_words * executor.config.max_scheduled_output_rows * sizeof(uint32_t);
     auto slot_executor_buffers_match = [&](const GraphCacheSlot& s, bool same_program) -> bool {
