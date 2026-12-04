@@ -2,7 +2,7 @@
 
 #include <cstdio>
 
-using shelf::qwen_hybrid::StopTokens;
+using shelf::scheduling::StopTokens;
 using shelf::runtime::CommitAction;
 using shelf::runtime::FinishReason;
 using shelf::runtime::RuntimeRequest;

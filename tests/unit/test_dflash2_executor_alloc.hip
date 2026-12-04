@@ -2,7 +2,7 @@
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/dflash2/executor.h>
 #include <shelf/runtime/dflash2/weights.h>
-#include <shelf/models/qwen35/runtime/dflash2_footprint.h>
+#include <shelf/runtime/dflash2/dflash2_footprint.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/weights/matrix_weight.h>
 #include <hip/hip_runtime.h>

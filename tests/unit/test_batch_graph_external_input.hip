@@ -7,12 +7,12 @@
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/emitter.h>
-#include <shelf/models/common/qwen_hybrid/head_lowering.h>
-#include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
+#include <shelf/models/common/emitter.h>
+#include <shelf/models/common/qwen_backbone/head_lowering.h>
+#include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/runtime/executor.h>
-#include <shelf/models/qwen35/runtime/gdn_spec_history.h>
+#include <shelf/runtime/executor.h>
+#include <shelf/runtime/gdn_spec_history.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/graph/primitive_node.h>
@@ -29,8 +29,8 @@
 #include <vector>
 
 namespace gpu = shelf::gpu;
-namespace q35 = shelf::qwen35;
-namespace qh = shelf::qwen_hybrid;
+namespace q35 = shelf::runtime;
+namespace qh = shelf::qwen_backbone;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;
 
@@ -123,7 +123,7 @@ int main() {
     constexpr uint32_t kPageTokens = 16u;
     constexpr uint32_t kPages = kMaxSeqLen / kPageTokens * 4u;
 
-    qh::QwenHybridConfig cfg{};
+    shelf::qwen_hybrid::QwenHybridConfig cfg{};
     cfg.declared_model_type = "qwen4_moe";
     cfg.hidden_size = kHidden;
     cfg.vocab_size = kVocab;
@@ -149,7 +149,7 @@ int main() {
     }
     gpu::GpuArena arena = arena_res.release();
 
-    const auto gdn_layout = q35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
     auto slots = st::SequenceSlotPool::create(arena, 6u, kPages);
     auto gdn = st::GdnStatePool::create(arena, 6u, gdn_layout);
     auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 1u, 2u, 128u,
@@ -170,18 +170,18 @@ int main() {
         en.hidden_size = kHidden;
         en.weight_shape = rt::MatrixwiseShapeKey{kVocab, kHidden};
         en.weight_index = w_embed_idx;
-        qh::Emitter em{graph};
+        shelf::models::Emitter em{graph};
         em.emit(rt::PrimitiveNode{en}, {tokens_id}, {emb_id});
     }
     const rt::ValueId sum_id = graph.alloc_value(kHidden, rt::ValueDType::BF16);
     {
         rt::ResidualAddNode rn{};
         rn.shape = rt::RowwiseShapeKey{kHidden};
-        qh::Emitter em{graph};
+        shelf::models::Emitter em{graph};
         em.emit(rt::PrimitiveNode{rn}, {emb_id, ple_id}, {sum_id});
     }
     {
-        qh::Emitter em{graph};
+        shelf::models::Emitter em{graph};
         qh::HybridHeadLowering head{};
         head.hidden_features = kHidden;
         head.apply_final_norm = false;
@@ -194,7 +194,9 @@ int main() {
 
     const auto embed_desc = make_matrix_desc(kVocab, kHidden);
     q35::ExecutorModelInput input{};
-    input.model.config = &cfg;
+    input.model.geometry.hidden_size = cfg.hidden_size;
+    input.model.geometry.vocab_size = cfg.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &embed_desc;
     input.lowered.graph = std::move(graph);
     input.lowered.weights.push_back(make_bf16_weight_slot(arena, kVocab, kHidden, 0.25f));
@@ -207,6 +209,13 @@ int main() {
     ec.max_context_tokens = kMaxSeqLen;
     ec.external_hidden_input = true;
     ec.external_hidden_width = kHidden;
+    ec.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(cfg.attention_head_dim) * cfg.partial_rotary_factor);
+    ec.rope.legacy_theta = cfg.rope_theta;
+    ec.kv.head_dim = static_cast<std::uint32_t>(cfg.attention_head_dim);
+    ec.kv.kv_heads = static_cast<std::uint32_t>(cfg.num_key_value_heads);
+    ec.kv.num_attention_layers =
+        shelf::qwen35::qwen35_stage_attention_layers(cfg, {});
 
     auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
                                        kv.value(), arena, ec);

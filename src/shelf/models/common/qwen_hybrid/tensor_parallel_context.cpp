@@ -14,7 +14,7 @@ Status require_divisible(std::uint64_t value, std::uint32_t tp_size, const char*
 
 }  // namespace
 
-Result<TensorParallelContext> make_qwen_hybrid_tensor_parallel_context(
+Result<::shelf::runtime::TensorParallelContext> make_qwen_hybrid_tensor_parallel_context(
     const QwenHybridConfig& config, std::uint32_t tp_size, std::uint32_t tp_rank,
     bool vocab_parallel_lm_head) {
     if (tp_size == 0) {
@@ -24,7 +24,7 @@ Result<TensorParallelContext> make_qwen_hybrid_tensor_parallel_context(
         return Status::invalid_argument("tp_rank out of range", __FILE__, __LINE__);
     }
 
-    TensorParallelContext ctx;
+    ::shelf::runtime::TensorParallelContext ctx;
     ctx.tp_size = tp_size;
     ctx.tp_rank = tp_rank;
     ctx.ep_size = 1u;

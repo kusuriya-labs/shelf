@@ -1,0 +1,238 @@
+#include <shelf/runtime/memory_plan.h>
+
+#include <shelf/core/memory/size_format.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <string>
+
+namespace shelf {
+namespace runtime {
+
+namespace {
+
+constexpr std::size_t kPipelineKvSafetyBytes = 2ull * 1024ull * 1024ull * 1024ull;
+
+std::uint64_t ceil_div_u64(std::uint64_t value, std::uint64_t divisor) {
+    return divisor == 0u ? 0u : (value + divisor - 1u) / divisor;
+}
+
+}  // namespace
+
+std::size_t topology_safety_margin(MemoryTopology topology) noexcept {
+    return topology == MemoryTopology::PipelineParallel ? kPipelineKvSafetyBytes : 0u;
+}
+
+Result<std::size_t> arena_free_bytes(std::size_t capacity, std::size_t used) noexcept {
+    if (used > capacity) {
+        return Status::invalid_argument("arena used exceeds capacity", __FILE__, __LINE__);
+    }
+    return capacity - used;
+}
+
+Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
+                                                MemoryTopology topology) {
+    auto free_result = arena_free_bytes(inputs.arena_capacity, inputs.arena_used);
+    if (!free_result.ok()) return free_result.status();
+    const std::size_t free_bytes = free_result.value();
+
+    MemoryBudgetDecision decision;
+    decision.arena_free_bytes = free_bytes;
+
+    // The executor requirement is the compiled plan. TP/PP let an explicit reserve override
+    // it; Single keeps the larger of the two. That difference exists today and is preserved.
+    if (inputs.explicit_workspace_reserve != 0u) {
+        decision.executor_reserve_bytes =
+            topology == MemoryTopology::Single
+                ? std::max(inputs.required_executor_bytes,
+                           inputs.explicit_workspace_reserve)
+                : inputs.explicit_workspace_reserve;
+    } else {
+        decision.executor_reserve_bytes = inputs.required_executor_bytes;
+    }
+
+    const std::size_t safety = inputs.use_topology_safety_margin
+        ? (inputs.safety_margin_bytes != 0u ? inputs.safety_margin_bytes
+                                            : topology_safety_margin(topology))
+        : inputs.safety_margin_bytes;
+
+    MemoryReserveTerms& terms = decision.reserve;
+    terms.executor = decision.executor_reserve_bytes;
+    // The capture state is a slice of the prefix input, not an extra term.
+    const std::size_t capture =
+        inputs.prefix_capture_bytes < inputs.prefix_bytes ? inputs.prefix_capture_bytes
+                                                          : inputs.prefix_bytes;
+    terms.prefix_capture = capture;
+    terms.prefix_state = inputs.prefix_bytes - capture;
+    terms.draft_runtime = inputs.draft_runtime_bytes;
+    // The MTP part is a slice of the draft runtime, not an extra term.
+    terms.mtp = inputs.mtp_reserve_bytes < inputs.draft_runtime_bytes
+        ? inputs.mtp_reserve_bytes
+        : inputs.draft_runtime_bytes;
+    terms.spec = inputs.spec_bytes;
+    terms.transport = inputs.transport_bytes;
+    terms.optional = inputs.optional_reserve_bytes;
+    terms.safety = safety;
+
+    decision.future_reserve_bytes = terms.total();
+
+    if (free_bytes <= decision.future_reserve_bytes) {
+        return Status::insufficient_memory(
+            "arena has less free space than the runtime reserves", __FILE__, __LINE__);
+    }
+    decision.kv_budget_bytes = free_bytes - decision.future_reserve_bytes;
+
+    decision.page_bytes = state::PagedKVPool::page_bytes(
+        inputs.page_tokens, inputs.num_attention_layers, inputs.kv_heads, inputs.head_dim,
+        inputs.dtype, inputs.rotg4_format);
+    if (decision.page_bytes == 0u) {
+        return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
+    }
+
+    const std::uint32_t pages_fit = state::PagedKVPool::pages_for_budget(
+        decision.kv_budget_bytes, inputs.page_tokens, inputs.num_attention_layers,
+        inputs.kv_heads, inputs.head_dim, inputs.dtype, inputs.rotg4_format);
+    if (pages_fit <= 1u) {
+        return Status::insufficient_memory("arena budget cannot hold any KV page", __FILE__,
+                                           __LINE__);
+    }
+
+    // The sink page is not usable KV. `pages_fit` counts physical pages, so one is taken out.
+    const std::uint32_t fit_usable = pages_fit - 1u;
+    const std::uint64_t requested = inputs.requested_context_tokens;
+    const std::uint64_t required_pages = ceil_div_u64(requested, inputs.page_tokens);
+    if (static_cast<std::uint64_t>(fit_usable) < required_pages) {
+        return Status::insufficient_memory(
+            "the arena budget fits " +
+                std::to_string(static_cast<std::uint64_t>(fit_usable) * inputs.page_tokens) +
+                " KV tokens but the request needs " + std::to_string(requested),
+            __FILE__, __LINE__);
+    }
+
+    if (inputs.explicit_pages != 0u) {
+        // Only the tensor-parallel launch path validated a requested page count against the
+        // budget. Single and pipeline-parallel kept the caller's count as-is, so a count the
+        // budget cannot hold is left to the pool allocation to reject.
+        if (topology == MemoryTopology::TensorParallel && inputs.explicit_pages > pages_fit) {
+            return Status::insufficient_memory("requested KV page count exceeds the budget",
+                                               __FILE__, __LINE__);
+        }
+        decision.explicit_pages = true;
+        decision.physical_pages = inputs.explicit_pages;
+    } else {
+        decision.physical_pages = pages_fit;
+    }
+    decision.usable_pages =
+        decision.physical_pages > 0u ? decision.physical_pages - 1u : 0u;
+    decision.usable_tokens = decision.usable_pages * inputs.page_tokens;
+    return decision;
+}
+
+Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members,
+                                           std::size_t count, std::uint32_t page_tokens) {
+    if (members == nullptr || count == 0u) {
+        return Status::invalid_argument("topology capacity needs at least one member",
+                                        __FILE__, __LINE__);
+    }
+    if (page_tokens == 0u) {
+        return Status::invalid_argument("page_tokens must be positive", __FILE__, __LINE__);
+    }
+    // A member whose usable tokens do not follow its physical pages would let the scheduler
+    // hand out pages the pool cannot hold.
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint32_t usable_pages =
+            members[i].physical_pages > 0u ? members[i].physical_pages - 1u : 0u;
+        if (members[i].usable_tokens != usable_pages * page_tokens) {
+            return Status::invalid_state(
+                "a rank's usable tokens do not match its physical pages", __FILE__,
+                __LINE__);
+        }
+    }
+    TopologyCapacity capacity;
+    capacity.physical_pages = members[0].physical_pages;
+    capacity.usable_tokens = members[0].usable_tokens;
+    for (std::size_t i = 1; i < count; ++i) {
+        if (members[i].usable_tokens < capacity.usable_tokens) {
+            capacity.usable_tokens = members[i].usable_tokens;
+            capacity.limiting_member = static_cast<std::uint32_t>(i);
+        }
+        if (members[i].physical_pages < capacity.physical_pages) {
+            capacity.physical_pages = members[i].physical_pages;
+        }
+    }
+    return capacity;
+}
+
+Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_pages,
+                             std::uint32_t page_tokens, std::uint32_t num_attention_layers,
+                             std::uint32_t kv_heads, std::uint32_t head_dim,
+                             kernel::KVCacheDType dtype,
+                             kernel::RotG4KVCacheFormat rotg4_format) {
+    const std::size_t page = state::PagedKVPool::page_bytes(
+        page_tokens, num_attention_layers, kv_heads, head_dim, dtype, rotg4_format);
+    if (page == 0u) {
+        return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
+    }
+    const std::uint64_t needed =
+        static_cast<std::uint64_t>(inherited_pages) * static_cast<std::uint64_t>(page);
+    if (needed > budget_bytes) {
+        return Status::insufficient_memory(
+            "an inherited KV page count does not fit this member's budget", __FILE__,
+            __LINE__);
+    }
+    return Status::make_ok();
+}
+
+MemoryPlanReport make_memory_plan_report(const MemoryPlanReport& rank_report,
+                                         std::size_t arena_capacity,
+                                         std::size_t available_bytes,
+                                         bool auto_mode) {
+    MemoryPlanReport report = rank_report;
+    report.arena_capacity = arena_capacity;
+    report.available_bytes = available_bytes;
+    report.auto_mode = auto_mode;
+    report.measured_left = true;
+    report.left_bytes = arena_capacity > report.required_bytes()
+        ? arena_capacity - report.required_bytes()
+        : 0u;
+    return report;
+}
+
+void print_memory_plan(const MemoryPlanReport& report, const char* scope) {
+    const std::size_t required = report.required_bytes();
+    const std::size_t derived_left = report.arena_capacity > required
+        ? report.arena_capacity - required
+        : 0;
+    const std::size_t left = report.measured_left ? report.left_bytes : derived_left;
+    const char* zero = "0.00 GiB";
+    std::fprintf(stderr,
+                 "MEMORY_PLAN mode=%s%s\n"
+                 "  target weights    %s\n"
+                 "  draft weights     %s\n"
+                 "  drafter runtime   %s\n"
+                 "  runtime workspace %s\n"
+                 "  KV budget         %s (%u tokens)\n"
+                 "  prefix cache      %s (state %s + capture %s)\n"
+                 "  ------------------------------\n"
+                 "  required          %s\n"
+                 "  available         %s\n"
+                 "  arena capacity    %s\n"
+                 "  left              %s\n",
+                 report.auto_mode ? "auto" : "fixed", scope,
+                 gpu::format_gib(report.target_weights).c_str(),
+                 gpu::format_gib(report.draft_weights).c_str(),
+                 gpu::format_gib(report.draft_runtime).c_str(),
+                 gpu::format_gib(report.workspace).c_str(),
+                 gpu::format_gib(report.kv).c_str(), report.kv_tokens,
+                 report.prefix_enabled ? gpu::format_gib(report.prefix_bytes()).c_str() : zero,
+                 report.prefix_enabled ? gpu::format_gib(report.prefix_state).c_str() : zero,
+                 report.prefix_enabled ? gpu::format_gib(report.prefix_capture).c_str() : zero,
+                 gpu::format_gib(required).c_str(),
+                 gpu::format_gib(report.available_bytes).c_str(),
+                 gpu::format_gib(report.arena_capacity).c_str(),
+                 gpu::format_gib(left).c_str());
+    std::fflush(stderr);
+}
+
+}  // namespace runtime
+}  // namespace shelf

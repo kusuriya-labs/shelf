@@ -5,11 +5,11 @@
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_model.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_model.h>
-#include <shelf/models/qwen4moe/model/qwen4moe_model.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
+#include <shelf/models/qwen4/exp/model.h>
+#include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/common/moe/expert_cache.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>
@@ -55,9 +55,9 @@ public:
         bool load_mtp = false, const std::string& mtp_dir = {});
 
     static LoadedModel borrow(const shelf::qwen35::Qwen35Model& model);
-    static LoadedModel borrow(const shelf::qwen35moe::Qwen35MoeModel& model);
-    static LoadedModel borrow(const shelf::qwen4exp::Qwen4ExpModel& model);
-    static LoadedModel borrow(const shelf::qwen4moe::Qwen4MoeModel& model);
+    static LoadedModel borrow(const shelf::qwen35::moe::Qwen35MoeModel& model);
+    static LoadedModel borrow(const shelf::qwen4::exp::Qwen4ExpModel& model);
+    static LoadedModel borrow(const shelf::qwen4::moe::Qwen4MoeModel& model);
 
     // Family selection for a rank / stage model stays here; callers outside this layer
     // receive a borrowed handle and never branch on the family.
@@ -99,17 +99,17 @@ public:
 
     // Null unless the model's FFN runs on grouped expert rows.
     [[nodiscard]]
-    const shelf::qwen35moe::Qwen35MoeModel* moe_model() const noexcept {
+    const shelf::qwen35::moe::Qwen35MoeModel* moe_model() const noexcept {
         return moe_;
     }
 
     [[nodiscard]]
-    const shelf::qwen4exp::Qwen4ExpModel* qwen4exp_model() const noexcept {
+    const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept {
         return qwen4exp_;
     }
 
     [[nodiscard]]
-    const shelf::qwen4moe::Qwen4MoeModel* qwen4moe_model() const noexcept {
+    const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_model() const noexcept {
         return qwen4moe_;
     }
 
@@ -126,7 +126,7 @@ public:
     }
 
     [[nodiscard]]
-    const shelf::qwen4exp::Qwen4ExpLoopedAdapterWeights* qwen4exp_looped_adapter() const noexcept {
+    const shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights* qwen4exp_looped_adapter() const noexcept {
         return qwen4exp_ != nullptr ? qwen4exp_->looped_adapter() : nullptr;
     }
 
@@ -159,16 +159,6 @@ public:
     [[nodiscard]]
     HostMemoryBytes host_memory_bytes() const noexcept;
 
-    // The arena bytes the executor needs: the shared part plus, for grouped experts, the
-    // group-row planes and the routing plan.
-    [[nodiscard]]
-    std::size_t executor_reserve_bytes(std::size_t max_batch_rows,
-                                       std::size_t max_scheduled_requests,
-                                       std::size_t max_scheduled_output_rows,
-                                       std::size_t target_hidden_tap_count,
-                                       std::size_t tp_size,
-                                       std::size_t max_context_tokens) const;
-
     // Arena bytes the prefix cache allocates for the state it captures, on top of what
     // prefix_cache_bytes() reports. The plan must include it before the KV pool is sized,
     // because the capture pool is allocated after the KV pool is fixed.
@@ -176,23 +166,10 @@ public:
     std::size_t prefix_capture_state_bytes(std::size_t capture_slots,
                                            std::size_t max_context_tokens) const;
 
-    Result<shelf::qwen35::ExecutorPlan> plan_executor(
-        std::uint32_t max_sequences,
-        const shelf::qwen35::ExecutorConfig& config) const;
-
-    Result<shelf::qwen35::Executor> create_executor_from_plan(
-        shelf::qwen35::ExecutorPlan&& plan,
-        shelf::qwen35::SequenceSlotPool& sequence_pool,
-        shelf::qwen35::GdnStatePool& gdn_state_pool,
-        shelf::qwen35::PagedKVPool& kv_pool,
-        gpu::GpuArena& arena) const;
-
-    Result<shelf::qwen35::Executor> create_executor(
-        shelf::qwen35::SequenceSlotPool& sequence_pool,
-        shelf::qwen35::GdnStatePool& gdn_state_pool,
-        shelf::qwen35::PagedKVPool& kv_pool,
-        gpu::GpuArena& arena,
-        const shelf::qwen35::ExecutorConfig& config) const;
+    // Resolves the family definition once. All Single GPU, rank and stage entry points share
+    // this producer and hand the result to the shared plan_executor.
+    Result<shelf::runtime::ModelDefinition> build_model_definition(
+        const shelf::runtime::ExecutorConfig& config) const;
 
     const shelf::inkling2::ModelWeights& inkling2_weights() const noexcept { return *inkling2_; }
     Result<shelf::inkling2::Executor> create_inkling2_executor(
@@ -246,14 +223,14 @@ private:
     };
     std::unique_ptr<PlamoModel> plamo_;
     std::unique_ptr<shelf::qwen35::Qwen35Model> owns_dense_;
-    std::unique_ptr<shelf::qwen35moe::Qwen35MoeModel> owns_moe_;
-    std::unique_ptr<shelf::qwen4exp::Qwen4ExpModel> owns_qwen4exp_;
-    std::unique_ptr<shelf::qwen4moe::Qwen4MoeModel> owns_qwen4moe_;
+    std::unique_ptr<shelf::qwen35::moe::Qwen35MoeModel> owns_moe_;
+    std::unique_ptr<shelf::qwen4::exp::Qwen4ExpModel> owns_qwen4exp_;
+    std::unique_ptr<shelf::qwen4::moe::Qwen4MoeModel> owns_qwen4moe_;
     std::shared_ptr<shelf::moe::ExpertCache> moe_cache_;
     const shelf::qwen35::Qwen35Model* dense_ = nullptr;
-    const shelf::qwen35moe::Qwen35MoeModel* moe_ = nullptr;
-    const shelf::qwen4exp::Qwen4ExpModel* qwen4exp_ = nullptr;
-    const shelf::qwen4moe::Qwen4MoeModel* qwen4moe_ = nullptr;
+    const shelf::qwen35::moe::Qwen35MoeModel* moe_ = nullptr;
+    const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_ = nullptr;
+    const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_ = nullptr;
 };
 
 }  // namespace shelf::models

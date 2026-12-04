@@ -1,13 +1,14 @@
+#include "support/model_executor.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/runtime/executor.h>
-#include <shelf/models/qwen35moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35moe/weights/moe_ffn_weights.h>
-#include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
+#include <shelf/runtime/executor.h>
+#include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/moe/weights/moe_ffn_weights.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/scheduling_types.h>
@@ -26,7 +27,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 namespace q35 = shelf::qwen35;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;
@@ -75,7 +76,7 @@ rt::ScheduledBatch make_batch(st::PagedSequenceState& sequence,
     return batch;
 }
 
-bool hidden_finite(const q35::BatchExecutionOutput& out) {
+bool hidden_finite(const ::shelf::runtime::BatchExecutionOutput& out) {
     if (out.num_token_rows == 0u || out.token_hidden.ndim() < 2) return false;
     const std::size_t cols = static_cast<std::size_t>(out.token_hidden.dim(1));
     const std::size_t count = static_cast<std::size_t>(out.num_token_rows) * cols;
@@ -161,11 +162,11 @@ int main() {
                       up == exl3_moe_fixture::f16_bits(0.5f + ((300u + expert) % 7u) * 0.125f),
                   "gate and up retain their source scale at each expert offset");
         }
-        const auto gate_slot = shelf::qwen_hybrid::make_weight_slot(ffn.expert_gate);
-        const auto up_slot = shelf::qwen_hybrid::make_weight_slot(ffn.expert_up);
+        const auto gate_slot = shelf::qwen_backbone::make_weight_slot(ffn.expert_gate);
+        const auto up_slot = shelf::qwen_backbone::make_weight_slot(ffn.expert_up);
         check(ffn.expert_w2.exl3_rate_blocks.ndim() == 1u && ffn.expert_w2.codes_batch_stride_bytes == 0,
               "expert ごとの可変長トレリスを保持する");
-        const auto down_slot = shelf::qwen_hybrid::make_weight_slot(ffn.expert_w2);
+        const auto down_slot = shelf::qwen_backbone::make_weight_slot(ffn.expert_w2);
         check(shelf::execution::validate_host_weight_slot(gate_slot, 0u).ok() &&
                   shelf::execution::validate_host_weight_slot(up_slot, 0u).ok() &&
                   shelf::execution::validate_host_weight_slot(down_slot, 0u).ok(),
@@ -256,16 +257,16 @@ int main() {
     auto seqs = seq_pool.release();
     auto gdns = gdn_pool.release();
     auto kvs = kv_pool.release();
-    q35::ExecutorConfig exec_config;
+    ::shelf::runtime::ExecutorConfig exec_config;
     exec_config.max_batch_rows = 16u;
     exec_config.max_scheduled_requests = 1u;
     exec_config.max_scheduled_output_rows = 1u;
-    auto executor_result = model.create_executor(seqs, gdns, kvs, arena, exec_config);
+    auto executor_result = shelf_test::create_model_executor(model, seqs, gdns, kvs, arena, exec_config);
     if (!executor_result.ok()) {
         std::printf("FAIL: create_executor: %s\n", executor_result.status().message().c_str());
         return 1;
     }
-    q35::Executor executor = executor_result.release();
+    ::shelf::runtime::Executor executor = executor_result.release();
     auto sequence_result = st::create_paged_sequence_state(seqs, gdns, kvs, max_tokens, stream);
     if (!sequence_result.ok()) {
         std::printf("FAIL: sequence create\n");
@@ -274,7 +275,7 @@ int main() {
     auto sequence = sequence_result.release();
     std::vector<rt::ScheduledRequest> requests;
     const std::vector<int32_t> prompt{3, 17, 41};
-    auto prefill = q35::execute_batch(executor, make_batch(sequence, requests, prompt.data(),
+    auto prefill = ::shelf::runtime::execute_batch(executor, make_batch(sequence, requests, prompt.data(),
                                                            static_cast<uint32_t>(prompt.size())),
                                       stream);
     if (!prefill.ok()) {
@@ -288,7 +289,7 @@ int main() {
         (void)hipMemcpy(&next, pre.sampled_tokens.data<int32_t>(), sizeof(next),
                         hipMemcpyDeviceToHost);
     const int32_t decode_token = next;
-    auto decode = q35::execute_batch(executor, make_batch(sequence, requests, &decode_token, 1u),
+    auto decode = ::shelf::runtime::execute_batch(executor, make_batch(sequence, requests, &decode_token, 1u),
                                      stream);
     if (!decode.ok()) {
         std::printf("FAIL: decode: %s\n", decode.status().message().c_str());
@@ -297,7 +298,7 @@ int main() {
     auto dec = decode.release();
     check(hidden_finite(dec), "a real EXL3 decode step produces finite nonzero hidden rows");
     (void)st::release_paged_sequence_state(sequence, stream);
-    check(q35::executor_shutdown(executor).ok(), "executor shutdown");
+    check(::shelf::runtime::executor_shutdown(executor).ok(), "executor shutdown");
 
     fs::remove_all(root, ec);
     std::printf("%s: %d failures\n", failed == 0 ? "PASS" : "FAIL", failed);

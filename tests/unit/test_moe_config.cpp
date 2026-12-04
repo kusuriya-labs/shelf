@@ -1,5 +1,5 @@
 #include <shelf/models/qwen35/model/qwen35_config.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -9,8 +9,8 @@
 namespace fs = std::filesystem;
 using shelf::qwen35::Qwen35TextConfig;
 using shelf::qwen35::read_qwen35_text_config;
-using shelf::qwen35moe::Qwen35MoeTextConfig;
-using shelf::qwen35moe::read_qwen35_moe_text_config;
+using shelf::qwen35::moe::Qwen35MoeTextConfig;
+using shelf::qwen35::moe::read_qwen35_moe_text_config;
 
 namespace {
 

@@ -165,7 +165,7 @@ MEMORY_PLAN mode=auto
   drafter runtime   xx.xx GiB
   runtime workspace xx.xx GiB
   KV budget         xx.xx GiB (NNNN tokens)
-  prefix cache      xx.xx GiB
+  prefix cache      xx.xx GiB (state xx.xx GiB + capture xx.xx GiB)
   ------------------------------
   required          xx.xx GiB
   available         xx.xx GiB
@@ -179,7 +179,9 @@ scratch と session pool の領域（DFlash2 は `--max-concurrent-requests` 分
 専用 KV pool・executor・GDN snapshot）、`runtime workspace` は
 `--working-set-reserve-gib` の予約量である。`KV budget` は arena 残量から導出した
 physical KV capacity、`prefix cache` は capture slot の実サイズである
-（checkpoint 本体は pinned host memory に置くため arena を使わない）。
+（checkpoint 本体は pinned host memory に置くため arena を使わない）。`prefix cache` は
+`state`（checkpoint store）と `capture`（executor が capture slot 用に持つ state）の
+内訳付きで出る。
 `left` は prefix cache の確保後に測定した arena の未使用容量である。
 テンソル並列では rank ごとに同じ表を `MEMORY_PLAN mode=auto tp=N rank=R` の見出しで
 出す。`target weights` はその rank が private weight（target の embed / lm_head など）を

@@ -1,9 +1,10 @@
+#include "support/model_executor.h"
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
@@ -90,7 +91,7 @@ int main() {
         return 77;
     }
 
-    std::array<uint32_t, shelf::qwen35::kMaxTargetHiddenTaps> taps{};
+    std::array<uint32_t, ::shelf::runtime::kMaxTargetHiddenTaps> taps{};
     uint32_t tap_count = 0;
     {
         const char* dflash_dir = std::getenv("SHELF_MODEL_DIR_DFLASH2");
@@ -205,17 +206,17 @@ int main() {
 
     std::vector<int32_t> off_tokens;
     {
-        shelf::qwen35::ExecutorConfig ec;
+        ::shelf::runtime::ExecutorConfig ec;
         ec.max_batch_rows = max_tokens;
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = 1u;
         auto exec_result =
-            shelf::qwen35::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
+            shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
         check(exec_result.ok(), "create executor (no taps): " +
                                     (exec_result.ok() ? ""
                                                       : exec_result.status().message()));
         if (exec_result.ok()) {
-            shelf::qwen35::Executor ex = exec_result.release();
+            ::shelf::runtime::Executor ex = exec_result.release();
             for (const auto& tap : ex.dflash_target_hidden) {
                 check(tap.ndim() == 0u, "no tap buffers without taps");
             }
@@ -227,12 +228,12 @@ int main() {
                 std::vector<::shelf::runtime::ScheduledRequest> requests;
                 ::shelf::runtime::ScheduledBatch batch = make_batch(
                     seq, requests, prompt.data(), max_tokens, 0u, 1u);
-                auto executed = shelf::qwen35::execute_batch(ex, batch, stream);
+                auto executed = ::shelf::runtime::execute_batch(ex, batch, stream);
                 check(executed.ok(), "execute (no taps): " +
                                          (executed.ok() ? ""
                                                         : executed.status().message()));
                 if (executed.ok()) {
-                    shelf::qwen35::BatchExecutionOutput out = executed.release();
+                    ::shelf::runtime::BatchExecutionOutput out = executed.release();
                     off_tokens.resize(out.sampled_tokens.dim(0));
                     if (!off_tokens.empty()) {
                         check(hipMemcpy(off_tokens.data(),
@@ -244,20 +245,20 @@ int main() {
                 }
                 (void)shelf::state::release_paged_sequence_state(seq, stream);
             }
-            const shelf::Status st = shelf::qwen35::executor_shutdown(ex);
+            const shelf::Status st = ::shelf::runtime::executor_shutdown(ex);
             check(st.ok(), "executor shutdown (no taps): " + st.message());
         }
     }
 
     {
-        shelf::qwen35::ExecutorConfig ec;
+        ::shelf::runtime::ExecutorConfig ec;
         ec.max_batch_rows = max_tokens;
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = 1u;
         ec.target_hidden_taps = taps;
         ec.target_hidden_tap_count = tap_count;
         auto exec_result =
-            shelf::qwen35::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
+            shelf_test::create_model_executor(model, seq_pool, gdn_pool, kv_pool, arena, ec);
         check(exec_result.ok(), "create executor (taps): " +
                                     (exec_result.ok() ? ""
                                                       : exec_result.status().message()));
@@ -265,7 +266,7 @@ int main() {
             std::printf("test_dflash2_target_taps: failed=%d\n", g_fail);
             return 1;
         }
-        shelf::qwen35::Executor ex = exec_result.release();
+        ::shelf::runtime::Executor ex = exec_result.release();
 
         const uint32_t hidden = static_cast<uint32_t>(tc.hidden_size);
         for (uint32_t t = 0; t < tap_count; ++t) {
@@ -316,12 +317,12 @@ int main() {
             std::vector<::shelf::runtime::ScheduledRequest> requests;
             ::shelf::runtime::ScheduledBatch batch =
                 make_batch(seq, requests, prompt.data(), n, 0u, 1u);
-            auto executed = shelf::qwen35::execute_batch(ex, batch, stream);
+            auto executed = ::shelf::runtime::execute_batch(ex, batch, stream);
             check(executed.ok(), "execute (taps, n=" + std::to_string(n) +
                                      "): " +
                                      (executed.ok() ? "" : executed.status().message()));
             if (executed.ok()) {
-                shelf::qwen35::BatchExecutionOutput out = executed.release();
+                ::shelf::runtime::BatchExecutionOutput out = executed.release();
                 if (n == 32u) {
                     std::vector<int32_t> on_tokens(out.sampled_tokens.dim(0));
                     if (!on_tokens.empty()) {
@@ -376,7 +377,7 @@ int main() {
             (void)shelf::state::release_paged_sequence_state(seq, stream);
         }
 
-        const shelf::Status st = shelf::qwen35::executor_shutdown(ex);
+        const shelf::Status st = ::shelf::runtime::executor_shutdown(ex);
         check(st.ok(), "executor shutdown (taps): " + st.message());
     }
 

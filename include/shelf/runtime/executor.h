@@ -1,11 +1,12 @@
 #pragma once
-#include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
+#include <shelf/runtime/graph/lowered_primitives.h>
+#include <shelf/runtime/parallel/stage_range.h>
+#include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>
-#include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
+#include <shelf/runtime/parallel/tensor_parallel_context.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/elementwise_dispatch.h>
@@ -181,7 +182,6 @@ using ::shelf::scheduling::KVCapacityManager;
 using ::shelf::scheduling::compute_max_kv_tokens;
 using ::shelf::scheduling::kv_pages_for_tokens;
 using ::shelf::scheduling::additional_kv_pages;
-using TensorParallelContext = ::shelf::qwen_hybrid::TensorParallelContext;
 
 using ::shelf::execution::HostExecutionContext;
 using ::shelf::execution::kHostExternalValueCapacity;
@@ -204,9 +204,6 @@ enum class DecodeStatus : uint8_t {
 };
 
 using GeometryValidator = std::function<Status(
-    const shelf::qwen_hybrid::QwenHybridConfig&,
-    const TensorParallelContext*,
-    const ::shelf::qwen_hybrid::PipelineStage&,
     const GdnStatePoolLayout&,
     const PagedKVPool&)>;
 
@@ -223,10 +220,13 @@ struct ExecutorConfig {
     uint32_t max_context_tokens = 0;
     ::shelf::runtime::DecodeBackend backend = ::shelf::runtime::DecodeBackend::Hip;
     const TensorParallelContext* tp = nullptr;
+    ResolvedRopeGeometry rope;
+    KvGeometry kv;
+    std::uint32_t gdn_key_heads = 0;
     EffectiveRopeProfile rope_profile;
     // Empty retains the legacy single-table profile and theta.
     std::vector<EffectiveRopeProfile> rope_profiles;
-    ::shelf::qwen_hybrid::PipelineStage stage;
+    ::shelf::runtime::PipelineStage stage;
     // Width of the hidden a pipeline stage receives and emits. 0 uses the model's own
     // hidden size. A family whose stage boundary carries a wider stream (Qwen4Exp's
     // hyper-connection stack) states it here so the transfer buffers are sized for it.
@@ -250,6 +250,15 @@ struct ExecutorConfig {
     uint32_t loop_core_end = 0;
     int32_t loop_think_start_id = 248068;
     int32_t loop_think_end_id = 248069;
+    bool hunyuan_decode_fusion = false;
+    bool plamo_megakernel = false;
+    // The family producer sets this when its resolved program can use the Qwen4 35B
+    // decode megakernel. The runtime never derives it from a checkpoint identity string.
+    bool qwen4_35b_megakernel = false;
+    bool plamo_hip_graph = false;
+    bool default_verify_graph_cache = false;
+    bool allow_chunked_recurrent_tree_verify = false;
+    shelf::scheduling::StopTokens stop_tokens;
 };
 
 using ::shelf::runtime::DispatchStagingPool;
@@ -259,7 +268,7 @@ using ::shelf::runtime::ProgramStagingMeta;
 // embedding table the drafter looks tokens up in. Both are the same whatever a layer's FFN
 // is, so the executor needs nothing else from the model's weights after lowering.
 struct RuntimeModelView {
-    const shelf::qwen_hybrid::QwenHybridConfig* config = nullptr;
+    ModelGeometry geometry;
     const shelf::weights::MatrixWeight* embed_tokens = nullptr;
 };
 
@@ -277,7 +286,7 @@ struct LayerOverrideSource {
 // lowers its own weights and hands the result here, so the executor names no family.
 struct ExecutorModelInput {
     RuntimeModelView model;
-    shelf::qwen_hybrid::HybridLoweredPrimitives lowered;
+    shelf::runtime::LoweredPrimitives lowered;
     std::vector<LayerOverrideSource> layer_overrides;
 
     // Qwen4Exp model-level state that is not part of the GDN / KV pools.
@@ -289,6 +298,14 @@ struct ExecutorModelInput {
     bool uses_ple_conv_state = false;
     std::uint32_t ple_conv_layers = 0;
     std::uint32_t ple_conv_channels = 0;
+};
+
+struct ModelDefinition {
+    ExecutorModelInput input;
+    ExecutorConfig config;
+    // Runs once when the executor is built. A family that owns model-level state (the PLE
+    // input runtime today) installs it here instead of setting it on a finished plan.
+    std::function<Status(struct Executor&)> post_create;
 };
 
 // Prepares the extra external input (the PLE embedding rows) for one batch. The executor
@@ -568,6 +585,9 @@ struct ExecutorPlan {
     std::uint64_t max_staging_bytes = 0;
     uint32_t stochastic_topk_partitions = 0;
     std::size_t stochastic_topk_scratch_bytes = 0;
+    // Exact arena bytes the create path consumes from the arena for this plan. Computed by
+    // plan_executor from the same shapes the allocation path reads, so it is the sole source
+    // of the executor's required capacity: nothing else may estimate it.
     std::size_t arena_bytes = 0;
     std::function<Status(Executor&)> post_create;
 };
@@ -580,6 +600,10 @@ Result<ExecutorPlan> plan_executor(
     ExecutorModelInput&& input,
     uint32_t max_sequences,
     const ExecutorConfig& config);
+
+Result<ExecutorPlan> plan_executor(
+    ModelDefinition&& definition,
+    uint32_t max_sequences);
 
 Result<Executor> create_executor_from_plan(
     ExecutorPlan&& plan,
@@ -595,6 +619,13 @@ Result<Executor> create_executor(
     PagedKVPool& kv_pool,
     gpu::GpuArena& arena,
     const ExecutorConfig& config);
+
+Result<Executor> create_executor(
+    ModelDefinition&& definition,
+    SequenceSlotPool& sequence_pool,
+    GdnStatePool& gdn_state_pool,
+    PagedKVPool& kv_pool,
+    gpu::GpuArena& arena);
 
 DecodeStatus poll_decode(const Executor& executor, uint64_t generation) noexcept;
 

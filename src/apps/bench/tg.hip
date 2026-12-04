@@ -1,3 +1,4 @@
+#include "executor_build.h"
 #include "bench_rope.h"
 #include "inkling2.h"
 
@@ -7,9 +8,10 @@
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/decode_backend.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/runtime/state_types.h>
@@ -451,13 +453,13 @@ void roctx_range_pop() {
 
 void dump_decode_stats(const std::string& out, hipStream_t stream, uint32_t tokens) {
     if (out.empty()) return;
-    shelf::qwen35::runtime::perf_stats_dump(out.c_str(), tokens);
-    if (shelf::qwen35::runtime::semantic_timing_enabled()) {
+    ::shelf::runtime::perf_stats_dump(out.c_str(), tokens);
+    if (::shelf::runtime::semantic_timing_enabled()) {
         std::string sem_path = out;
         const std::string::size_type slash = sem_path.find_last_of('/');
         sem_path = (slash != std::string::npos) ? sem_path.substr(0, slash + 1) + "semantic_timing.csv"
                                                 : "semantic_timing.csv";
-        shelf::qwen35::runtime::semantic_timing_end(stream, sem_path.c_str());
+        ::shelf::runtime::semantic_timing_end(stream, sem_path.c_str());
     }
 }
 
@@ -575,7 +577,7 @@ int run_tg(int argc, char** argv) {
         }
     }
 
-    shelf::qwen35::ExecutorConfig exec_config;
+    ::shelf::runtime::ExecutorConfig exec_config;
     exec_config.max_batch_rows =
         std::max(opts.prefill_chunk, opts.tokens + opts.warmup + 16);
     exec_config.max_scheduled_requests = 1;
@@ -599,13 +601,13 @@ int run_tg(int argc, char** argv) {
     std::unique_ptr<shelf::state::SequenceSlotPool> tp1_seq_pool;
     std::unique_ptr<shelf::state::GdnStatePool> tp1_rec_pool;
     std::unique_ptr<shelf::state::PagedKVPool> tp1_kv_pool;
-    std::unique_ptr<shelf::qwen35::Executor> tp1_executor;
+    std::unique_ptr<::shelf::runtime::Executor> tp1_executor;
     std::unique_ptr<shelf::gpu::GpuMemoryManager> tp_memory;
-    std::unique_ptr<shelf::qwen35::runtime::TpCoordinator> tp_coordinator;
+    std::unique_ptr<::shelf::runtime::TpCoordinator> tp_coordinator;
     shelf::state::SequenceSlotPool* seq_pool = nullptr;
     shelf::state::GdnStatePool* rec_pool = nullptr;
     shelf::state::PagedKVPool* kv_pool = nullptr;
-    shelf::qwen35::Executor* executor = nullptr;
+    ::shelf::runtime::Executor* executor = nullptr;
 
     if (opts.tp == 1 && opts.ep == 1) {
         hip_err = hipStreamCreate(&stream);
@@ -671,7 +673,7 @@ int run_tg(int argc, char** argv) {
         seq_pool = tp1_seq_pool.get();
 
         const auto gdn_layout = eff_loop > 1u
-            ? shelf::runtime::make_gdn_state_layout_local(
+            ? shelf::qwen_hybrid::make_gdn_state_layout_local(
                   tc, tp1_model->effective_gdn_layers(eff_loop),
                   static_cast<uint32_t>(tc.linear_num_key_heads),
                   static_cast<uint32_t>(tc.linear_num_value_heads))
@@ -704,7 +706,7 @@ int run_tg(int argc, char** argv) {
             std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
         kv_pool = tp1_kv_pool.get();
 
-        auto exec_result = tp1_model->create_executor(
+        auto exec_result = shelf_bench::build_executor(*tp1_model, 
             *seq_pool, *rec_pool, *kv_pool, *tp1_arena, exec_config);
         if (!exec_result.ok()) {
             fprintf(stderr, "create_model_executor failed: %s\n",
@@ -712,10 +714,10 @@ int run_tg(int argc, char** argv) {
             return 1;
         }
         tp1_executor =
-            std::make_unique<shelf::qwen35::Executor>(exec_result.release());
+            std::make_unique<::shelf::runtime::Executor>(exec_result.release());
         executor = tp1_executor.get();
     } else {
-        shelf::qwen35::runtime::TpCoordinatorConfig tp_cfg;
+        ::shelf::runtime::TpCoordinatorConfig tp_cfg;
         tp_cfg.model_dir = opts.model_dir;
         tp_cfg.devices = opts.devices;
         tp_cfg.tensor_parallel = static_cast<std::uint32_t>(opts.tp);
@@ -748,7 +750,7 @@ int run_tg(int argc, char** argv) {
             fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
             return 1;
         }
-        auto tp_result = shelf::qwen35::runtime::TpCoordinator::create(tp_cfg);
+        auto tp_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
         if (!tp_result.ok()) {
             fprintf(stderr, "TpCoordinator::create failed: %s\n",
                 tp_result.status().message().c_str());
@@ -756,7 +758,7 @@ int run_tg(int argc, char** argv) {
         }
         tp_coordinator = tp_result.release();
         stream = tp_coordinator->rank(0).stream();
-        tc = tp_coordinator->rank(0).hybrid_config();
+        tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
         seq_pool = &tp_coordinator->rank(0).sequence_pool();
         rec_pool = &tp_coordinator->rank(0).gdn_pool();
         kv_pool = &tp_coordinator->rank(0).kv_pool();
@@ -796,9 +798,9 @@ int run_tg(int argc, char** argv) {
     }
 
     auto run_batch = [&](const ::shelf::runtime::ScheduledBatch& batch)
-        -> shelf::Result<shelf::qwen35::BatchExecutionOutput> {
+        -> shelf::Result<::shelf::runtime::BatchExecutionOutput> {
         if (tp_coordinator != nullptr) return tp_coordinator->on_execute(batch);
-        return shelf::qwen35::execute_batch(*executor, batch, stream);
+        return ::shelf::runtime::execute_batch(*executor, batch, stream);
     };
 
     int32_t token_id = 1;
@@ -930,9 +932,9 @@ int run_tg(int argc, char** argv) {
 
     roctx_resume();
 
-    shelf::qwen35::runtime::perf_stats_reset();
-    if (shelf::qwen35::runtime::semantic_timing_enabled())
-        shelf::qwen35::runtime::semantic_timing_begin(stream, 8192);
+    ::shelf::runtime::perf_stats_reset();
+    if (::shelf::runtime::semantic_timing_enabled())
+        ::shelf::runtime::semantic_timing_begin(stream, 8192);
     roctx_range_push("SHELF_TG_MEASURED_DECODE");
 
     std::atomic<bool> keepalive_stop{false};
@@ -979,7 +981,7 @@ int run_tg(int argc, char** argv) {
     }
 
     if (opts.mode == "forward") {
-        shelf::qwen35::BatchExecutionOutput last_out;
+        ::shelf::runtime::BatchExecutionOutput last_out;
         for (int i = 0; i < opts.tokens; ++i) {
             hip_err = hipEventRecord(token_start_events[static_cast<std::size_t>(i)], stream);
             if (hip_err != hipSuccess) {
@@ -1085,7 +1087,7 @@ int run_tg(int argc, char** argv) {
                 fprintf(stderr, "greedy forward failed at %d: %s\n", i, res.status().message().c_str());
                 return 1;
             }
-            shelf::qwen35::BatchExecutionOutput out = std::move(res.release());
+            ::shelf::runtime::BatchExecutionOutput out = std::move(res.release());
             if (out.num_outputs != 1) {
                 fprintf(stderr, "greedy: expected 1 output, got %u\n", out.num_outputs);
                 return 1;

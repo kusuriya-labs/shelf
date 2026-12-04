@@ -4,6 +4,7 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_verify_options.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/dflash2/dflash2_tree_budget.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
@@ -186,7 +187,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
     const std::vector<DFlash2GdnRankBinding>* tp_ranks,
     TpBatchHook* tp_hook,
     DFlash2SpecWorkspace* workspace) {
-    if (target.model.config == nullptr || target.model.embed_tokens == nullptr) {
+    if (target.model.geometry.hidden_size == 0u || target.model.embed_tokens == nullptr) {
         return Status::invalid_state("create_dflash2_spec_decoder: target model is null",
                                      __FILE__, __LINE__);
     }
@@ -204,7 +205,6 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
     }
 
     const ::shelf::runtime::DFlash2Config& dcfg = *draft.config;
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = *target.model.config;
     const shelf::weights::MatrixWeight& embed = *target.model.embed_tokens;
 
     if (target.config.target_hidden_tap_count != dcfg.num_target_layer_ids ||
@@ -241,7 +241,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
         return Status::invalid_argument(
             "create_dflash2_spec_decoder: target vocab_size mismatch", __FILE__, __LINE__);
     }
-    if (tc.num_hidden_layers <= max_target_tap(dcfg)) {
+    if (target.model.geometry.num_layers <= max_target_tap(dcfg)) {
         return Status::invalid_argument(
             "create_dflash2_spec_decoder: target layer count too small for taps", __FILE__,
             __LINE__);
@@ -286,7 +286,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
         env_flag_enabled("SHELF_DFLASH2_HOST_PROPOSAL_D2H", false);
     if (tp_hook != nullptr) decoder.device_token_bridge = false;
     decoder.gdn_key_heads =
-        static_cast<uint32_t>(tc.linear_num_key_heads != 0 ? tc.linear_num_key_heads : 16u);
+        target.config.gdn_key_heads;
 
     DFlash2SpecWorkspace local_workspace;
     DFlash2SpecWorkspace* bound = workspace;
@@ -322,7 +322,7 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
     const std::vector<DFlash2GdnRankBinding>* tp_ranks,
     bool step_buffers,
     const std::vector<void*>* shared_rec_snapshots) {
-    if (target.model.config == nullptr || target.model.embed_tokens == nullptr) {
+    if (target.model.geometry.hidden_size == 0u || target.model.embed_tokens == nullptr) {
         return Status::invalid_state("create_dflash2_spec_workspace: target model is null",
                                      __FILE__, __LINE__);
     }
@@ -390,9 +390,8 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
     }
 
     const uint32_t history_rows = config.num_drafts + (config.tree ? 1u + config.tree_extra : 0u);
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = *target.model.config;
     workspace.gdn_key_heads =
-        static_cast<uint32_t>(tc.linear_num_key_heads != 0 ? tc.linear_num_key_heads : 16u);
+        target.config.gdn_key_heads;
 
     for (std::size_t r = 0; r < bindings.size(); ++r) {
         DFlash2GdnRankState& g = workspace.gdn_ranks[r];
@@ -719,16 +718,14 @@ std::vector<ExecuteBatchOptions> build_gdn_options(DFlash2SpecDecoder& decoder,
     std::vector<ExecuteBatchOptions> options(decoder.gdn_ranks.size());
     for (std::size_t r = 0; r < decoder.gdn_ranks.size(); ++r) {
         const DFlash2GdnRankState& g = decoder.gdn_ranks[r];
-        options[r].gdn_spec_history = gdn_spec_history_view(g.history, capture_rows);
-        options[r].gdn_compact.delta = g.compact_delta;
-        options[r].gdn_compact.k = g.compact_k;
-        options[r].gdn_compact.a = g.compact_a;
-        options[r].gdn_compact.delta_layer_stride = g.compact_delta_layer_stride;
-        options[r].gdn_compact.k_layer_stride = g.compact_k_layer_stride;
-        options[r].gdn_compact.a_layer_stride = g.compact_a_layer_stride;
-        options[r].qsa_spec_history = g.spec_state.qsa;
-        options[r].ple_conv_history = g.spec_state.ple;
-        options[r].use_verify_graph = true;
+        SpecVerifyStateView view;
+        view.gdn_history = gdn_spec_history_view(g.history, capture_rows);
+        view.gdn_compact = make_gdn_compact_view(
+            g.compact_delta, g.compact_k, g.compact_a, g.compact_delta_layer_stride,
+            g.compact_k_layer_stride, g.compact_a_layer_stride);
+        view.qsa_history = g.spec_state.qsa;
+        view.ple_history = g.spec_state.ple;
+        options[r] = make_verify_options(view, true);
     }
     return options;
 }
@@ -1047,10 +1044,6 @@ struct ScopedTimer {
     }
 };
 
-uint32_t ceil_div_u32(uint32_t value, uint32_t divisor) {
-    return (value + divisor - 1u) / divisor;
-}
-
 void commit_history_tokens(DFlash2SpecDecoder& decoder, const int32_t* tokens,
                            uint32_t count) {
     for (uint32_t i = 0u; i < count; ++i) {
@@ -1283,7 +1276,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         return Status::invalid_argument("dflash2_spec_step: remaining_tokens is zero", __FILE__,
                                         __LINE__);
     }
-    if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, pending_token)) {
+    if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, pending_token)) {
         // The stop token was already emitted by the caller; do not draft past it.
         DFlash2SpecIterationOutput stopped;
         stopped.pending_token = pending_token;
@@ -1318,7 +1311,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     if (dflash_k == 0u) {
         Status st = run_single_target(decoder, pending_token, out);
         if (!st.ok()) return st;
-        if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, out.pending_token)) out.finished = true;
+        if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, out.pending_token)) out.finished = true;
         return out;
     }
 
@@ -1439,7 +1432,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             out.emitted[out.emitted_count++] = out.pending_token = pending_token;
             const bool accepted = i < dflash_k && pending_token == drafts[i];
             out.num_accepted += accepted;
-            out.finished = qwen_hybrid::is_stop_token(decoder.config.eos_tokens, pending_token);
+            out.finished = shelf::scheduling::is_stop_token(decoder.config.eos_tokens, pending_token);
             if (!accepted || out.finished) break;
         }
         if (tm) {
@@ -1777,22 +1770,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 return Status::invalid_state("dflash2 tree walk failed", __FILE__, __LINE__);
             }
         }
-        const uint32_t accepted = static_cast<uint32_t>(walk.rows.size() - 1u);
-        result.num_drafts = total_k;
-        result.num_accepted_drafts = accepted;
-        for (uint32_t i = 1u; i < walk.rows.size(); ++i)
-            result.emitted_tokens.push_back(tree.tokens[walk.rows[i]]);
-        if (accepted == total_k) {
-            result.bonus_token_valid = true;
-            result.bonus_token = walk.correction;
-        } else {
-            result.first_reject_index = accepted;
-            result.correction_valid = true;
-            result.correction_token = walk.correction;
-        }
-        result.emitted_tokens.push_back(walk.correction);
-        result.num_emitted_tokens = static_cast<uint32_t>(result.emitted_tokens.size());
-        result.num_committed_target_tokens = accepted + 1u;
+        Status tree_decision = spec_tree_decision(tree.tokens, walk, total_k, result);
+        if (!tree_decision.ok()) return tree_decision;
     } else {
         Status accept = spec_greedy_accept(drafts.data(), total_k, sampled.data(), true, result);
         if (!accept.ok()) return accept;
@@ -1841,13 +1820,10 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                         replay_rows.size() * sizeof(int32_t), hipMemcpyHostToDevice);
                     if (err != hipSuccess)
                         return Status::hip_error("dflash2 tree replay rows upload", hipGetErrorString(err), __FILE__, __LINE__);
-                    GdnCompactLogDeviceView compact{};
-                    compact.delta = g.compact_delta;
-                    compact.k = g.compact_k;
-                    compact.a = g.compact_a;
-                    compact.delta_layer_stride = g.compact_delta_layer_stride;
-                    compact.k_layer_stride = g.compact_k_layer_stride;
-                    compact.a_layer_stride = g.compact_a_layer_stride;
+                    GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                        g.compact_delta, g.compact_k, g.compact_a,
+                        g.compact_delta_layer_stride, g.compact_k_layer_stride,
+                        g.compact_a_layer_stride);
                     st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                         g.commit_request, static_cast<uint32_t>(replay_rows.size()),
                         decoder.gdn_key_heads, g.stream, g.tree_selected, verify_rows, true);
@@ -1887,13 +1863,10 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                         replay_rows.size() * sizeof(int32_t), hipMemcpyHostToDevice);
                     if (err != hipSuccess)
                         return Status::hip_error("dflash2 tree replay rows upload", hipGetErrorString(err), __FILE__, __LINE__);
-                    GdnCompactLogDeviceView compact{};
-                    compact.delta = g.compact_delta;
-                    compact.k = g.compact_k;
-                    compact.a = g.compact_a;
-                    compact.delta_layer_stride = g.compact_delta_layer_stride;
-                    compact.k_layer_stride = g.compact_k_layer_stride;
-                    compact.a_layer_stride = g.compact_a_layer_stride;
+                    GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                        g.compact_delta, g.compact_k, g.compact_a,
+                        g.compact_delta_layer_stride, g.compact_k_layer_stride,
+                        g.compact_a_layer_stride);
                     st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                         g.commit_request, static_cast<uint32_t>(replay_rows.size()),
                         decoder.gdn_key_heads, g.stream, g.tree_selected, verify_rows, true);
@@ -1967,8 +1940,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         decoder.sequence->position = position + accepted + 1u;
         Status st = append_committed(decoder, position, accepted + 1u);
         if (!st.ok()) return st;
-        st = rollback_sequence_append(*decoder.sequence,
-            ceil_div_u32(decoder.sequence->position, page_tokens), decoder.stream);
+        st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
         if (!st.ok()) return st;
         if (tm != nullptr) {
             if (accepted == total_k) ++tm->full_accepts;
@@ -1980,13 +1952,9 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             for (DFlash2GdnRankState& g : decoder.gdn_ranks) {
                 auto scope = shelf::gpu::ScopedDevice::create(g.device);
                 if (!scope.ok()) return scope.status();
-                GdnCompactLogDeviceView compact{};
-                compact.delta = g.compact_delta;
-                compact.k = g.compact_k;
-                compact.a = g.compact_a;
-                compact.delta_layer_stride = g.compact_delta_layer_stride;
-                compact.k_layer_stride = g.compact_k_layer_stride;
-                compact.a_layer_stride = g.compact_a_layer_stride;
+                GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                    g.compact_delta, g.compact_k, g.compact_a, g.compact_delta_layer_stride,
+                    g.compact_k_layer_stride, g.compact_a_layer_stride);
                 Status st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                     g.commit_request, total_k + 1u, decoder.gdn_key_heads, g.stream,
                     nullptr, 0u, true);
@@ -1995,8 +1963,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         }
         Status st = append_committed(decoder, position, total_k + 1u);
         if (!st.ok()) return st;
-        const uint32_t required = ceil_div_u32(decoder.sequence->position, page_tokens);
-        st = rollback_sequence_append(*decoder.sequence, required, decoder.stream);
+        st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
         if (!st.ok()) return st;
         if (tm != nullptr) ++tm->full_accepts;
     } else {
@@ -2025,13 +1992,9 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             for (DFlash2GdnRankState& g : decoder.gdn_ranks) {
                 auto scope = shelf::gpu::ScopedDevice::create(g.device);
                 if (!scope.ok()) return scope.status();
-                GdnCompactLogDeviceView compact{};
-                compact.delta = g.compact_delta;
-                compact.k = g.compact_k;
-                compact.a = g.compact_a;
-                compact.delta_layer_stride = g.compact_delta_layer_stride;
-                compact.k_layer_stride = g.compact_k_layer_stride;
-                compact.a_layer_stride = g.compact_a_layer_stride;
+                GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                    g.compact_delta, g.compact_k, g.compact_a, g.compact_delta_layer_stride,
+                    g.compact_k_layer_stride, g.compact_a_layer_stride);
                 Status st = commit_gdn_compact_log(
                     *g.pool, decoder.sequence->slot, compact, g.commit_request,
                     accepted + 1u, decoder.gdn_key_heads, g.stream, nullptr, 0u, true);
@@ -2043,15 +2006,15 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             ScopedTimer t(tm != nullptr ? &tm->dflash_commit_ms : nullptr);
             Status st = append_committed(decoder, position, accepted + 1u);
             if (!st.ok()) return st;
-            const uint32_t required = ceil_div_u32(decoder.sequence->position, page_tokens);
-            st = rollback_sequence_append(*decoder.sequence, required, decoder.stream);
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
             if (!st.ok()) return st;
         }
         if (tm != nullptr) ++tm->partial_accepts;
     }
 
     if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
-        const uint32_t winning_row = decoder.config.tree ? walk.rows[accepted] : accepted;
+        const uint32_t winning_row =
+            spec_loop_think_row(walk, accepted, decoder.config.tree);
         Status st_think = commit_loop_think_row(
             *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
         if (!st_think.ok()) return st_think;
@@ -2073,13 +2036,13 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     }
 
     for (uint32_t i = 0; i < out.emitted_count; ++i) {
-        if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, out.emitted[i])) {
+        if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, out.emitted[i])) {
             out.emitted_count = i + 1u;
             out.finished = true;
             break;
         }
     }
-    if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, out.pending_token)) out.finished = true;
+    if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, out.pending_token)) out.finished = true;
     commit_history_tokens(decoder, out.emitted.data(), out.emitted_count);
     return out;
 }
@@ -2106,19 +2069,17 @@ std::vector<ExecuteBatchOptions> build_batch_gdn_options(
     uint32_t capture_rows) {
     std::vector<ExecuteBatchOptions> options(ctx.history.size());
     for (std::size_t r = 0; r < options.size(); ++r) {
-        options[r].gdn_spec_history = gdn_spec_history_view(ctx.history[r], capture_rows);
-        options[r].gdn_compact.delta = ctx.compact[r].delta;
-        options[r].gdn_compact.k = ctx.compact[r].k;
-        options[r].gdn_compact.a = ctx.compact[r].a;
-        options[r].gdn_compact.delta_layer_stride = ctx.compact[r].delta_layer_stride;
-        options[r].gdn_compact.k_layer_stride = ctx.compact[r].k_layer_stride;
-        options[r].gdn_compact.a_layer_stride = ctx.compact[r].a_layer_stride;
-        options[r].qsa_spec_history = ctx.spec_state[r].qsa;
-        options[r].ple_conv_history = ctx.spec_state[r].ple;
+        SpecVerifyStateView view;
+        view.gdn_history = gdn_spec_history_view(ctx.history[r], capture_rows);
         // Verify keeps the live recurrent state at the base; the batch commit below
         // replays the accepted prefix from the compact log.
-        options[r].gdn_compact.defer_state_store = 1u;
-        options[r].use_verify_graph = true;
+        view.gdn_compact = make_gdn_compact_view(
+            ctx.compact[r].delta, ctx.compact[r].k, ctx.compact[r].a,
+            ctx.compact[r].delta_layer_stride, ctx.compact[r].k_layer_stride,
+            ctx.compact[r].a_layer_stride, 1u);
+        view.qsa_history = ctx.spec_state[r].qsa;
+        view.ple_history = ctx.spec_state[r].ple;
+        options[r] = make_verify_options(view, true);
     }
     return options;
 }
@@ -2243,7 +2204,7 @@ Status build_batch_plans(
         plan.thinking_allowance = slot.thinking_allowance;
         plan.thinking_close_token = slot.thinking_close_token;
         plan.batched = drafts > 0u || (slot.batch_anchor_only && room != 0u && slot.remaining_tokens != 0u);
-        if (qwen_hybrid::is_stop_token(decoder->config.eos_tokens, slot.anchor_token)) {
+        if (shelf::scheduling::is_stop_token(decoder->config.eos_tokens, slot.anchor_token)) {
             plan.stopped = true;
             plan.batched = false;
             plan.drafts = 0u;
@@ -2754,22 +2715,9 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             if (!walk_dflash2_tree(plan.tree.tokens, plan.tree.parent,
                     std::span<const int32_t>(slot_sampled, plan.total_rows), walk))
                 return Status::invalid_state("batch tree walk failed", __FILE__, __LINE__);
-            const uint32_t accepted = static_cast<uint32_t>(walk.rows.size() - 1u);
-            verify.num_drafts = plan.drafts;
-            verify.num_accepted_drafts = accepted;
-            for (uint32_t j = 1u; j < walk.rows.size(); ++j)
-                verify.emitted_tokens.push_back(plan.tree.tokens[walk.rows[j]]);
-            if (accepted == plan.drafts) {
-                verify.bonus_token_valid = true;
-                verify.bonus_token = walk.correction;
-            } else {
-                verify.first_reject_index = accepted;
-                verify.correction_valid = true;
-                verify.correction_token = walk.correction;
-            }
-            verify.emitted_tokens.push_back(walk.correction);
-            verify.num_emitted_tokens = static_cast<uint32_t>(verify.emitted_tokens.size());
-            verify.num_committed_target_tokens = accepted + 1u;
+            Status tree_decision =
+                spec_tree_decision(plan.tree.tokens, walk, plan.drafts, verify);
+            if (!tree_decision.ok()) return tree_decision;
         } else {
             const uint32_t limit = std::min(plan.drafts, plan.slot.max_accept_drafts);
             if (limit == 0u) {
@@ -2810,7 +2758,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             static_cast<uint32_t>(verify.emitted_tokens.size()), plan.remaining);
         for (uint32_t j = 0; j < result_out.emitted_count; ++j) {
             const int32_t token = verify.emitted_tokens[j];
-            if (token < 0 || static_cast<uint32_t>(token) >= decoder.target->model.config->vocab_size) {
+            if (token < 0 || static_cast<uint32_t>(token) >= decoder.target->model.geometry.vocab_size) {
                 char reason[160];
                 std::snprintf(reason, sizeof(reason), "invalid verify token %d at position %u, slot %u, row %u of %u",
                               token, plan.position + j, decoder.sequence->slot, plan.row_begin + j, prepared.total_rows);
@@ -2909,13 +2857,10 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     if (!st.ok()) return st;
                 }
             }
-            GdnCompactLogDeviceView compact{};
-            compact.delta = context.compact[r].delta;
-            compact.k = context.compact[r].k;
-            compact.a = context.compact[r].a;
-            compact.delta_layer_stride = context.compact[r].delta_layer_stride;
-            compact.k_layer_stride = context.compact[r].k_layer_stride;
-            compact.a_layer_stride = context.compact[r].a_layer_stride;
+            GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                context.compact[r].delta, context.compact[r].k, context.compact[r].a,
+                context.compact[r].delta_layer_stride, context.compact[r].k_layer_stride,
+                context.compact[r].a_layer_stride);
             const int32_t* replay = nullptr;
             if (prepared.tree_mode) {
                 for (uint32_t j = 0u; j <= accepted; ++j)
@@ -2970,7 +2915,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         }
         if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
             const uint32_t winning_row =
-                plan.row_begin + (prepared.tree_mode ? walk.rows[accepted] : accepted);
+                spec_loop_think_row(walk, accepted, prepared.tree_mode, plan.row_begin);
             Status st_think = commit_loop_think_row(
                 *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
             if (!st_think.ok()) return st_think;
@@ -2987,8 +2932,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             st = dflash2::dflash2_append_target_taps(*decoder.draft, *decoder.context, taps.data(),
                 decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position, decoder.stream);
             if (!st.ok()) return st;
-            st = rollback_sequence_append(*decoder.sequence,
-                ceil_div_u32(decoder.sequence->position, page_tokens), decoder.stream);
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
             if (!st.ok()) return st;
         } else if (accepted == plan.drafts) {
             const auto taps = batch_target_taps(decoder, plan.row_begin);
@@ -2997,9 +2941,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 decoder.target->config.target_hidden_tap_count, plan.total_rows, plan.position,
                 decoder.stream);
             if (!st.ok()) return st;
-            const uint32_t required =
-                ceil_div_u32(decoder.sequence->position, page_tokens);
-            st = rollback_sequence_append(*decoder.sequence, required, decoder.stream);
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
             if (!st.ok()) return st;
         } else {
             decoder.sequence->position = plan.position + accepted + 1u;
@@ -3009,9 +2951,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position,
                 decoder.stream);
             if (!st.ok()) return st;
-            const uint32_t required =
-                ceil_div_u32(decoder.sequence->position, page_tokens);
-            st = rollback_sequence_append(*decoder.sequence, required, decoder.stream);
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
             if (!st.ok()) return st;
         }
 
@@ -3038,13 +2978,13 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         }
 
         for (uint32_t j = 0; j < result_out.emitted_count; ++j) {
-            if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, result_out.emitted[j])) {
+            if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, result_out.emitted[j])) {
                 result_out.emitted_count = j + 1u;
                 result_out.finished = true;
                 break;
             }
         }
-        if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, result_out.pending_token)) {
+        if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, result_out.pending_token)) {
             result_out.finished = true;
         }
         commit_history_tokens(decoder, result_out.emitted.data(), result_out.emitted_count);
@@ -3063,7 +3003,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         if (!st.ok()) return st;
         mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
                          prepared.explicit_sync_ms, prepared.sync_errors, single_ms);
-        result_out.finished = qwen_hybrid::is_stop_token(decoder.config.eos_tokens, result_out.pending_token);
+        result_out.finished = shelf::scheduling::is_stop_token(decoder.config.eos_tokens, result_out.pending_token);
     }
 
     if (profile) {

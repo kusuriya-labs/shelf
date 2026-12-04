@@ -6,7 +6,7 @@
 #include <shelf/models/qwen35/dflash2/context_state.h>
 #include <shelf/models/qwen35/dflash2/executor.h>
 #include <shelf/models/qwen35/dflash2/weights.h>
-#include <shelf/models/qwen35/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/tp_proposal.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -42,7 +42,7 @@ inline bool dflash2_step_loop(::shelf::runtime::DFlash2SpecDecoder& decoder,
     const double prefill_tokens = static_cast<double>(opts.prompt.size());
     std::int32_t pending = prefill.value().pending_token;
     result.tokens.push_back(pending);
-    bool finished = ::shelf::qwen_hybrid::is_stop_token(text_config.stop_tokens, pending);
+    bool finished = ::shelf::scheduling::is_stop_token(text_config.stop_tokens, pending);
     while (!finished && result.tokens.size() < opts.max_new_tokens) {
         const std::uint32_t remaining =
             static_cast<std::uint32_t>(opts.max_new_tokens - result.tokens.size());
@@ -265,7 +265,7 @@ inline RunResult run_dflash2_tp2(const DFlash2Options& opts) {
         std::min<std::size_t>(o.taps.size(), static_cast<std::size_t>(kMaxTargetHiddenTaps)));
     config.load_options.verify_quantized_payload_crc = o.verify_crc;
 
-    config.build_rank_model = &build_dense_tp_rank_model;
+    config.build_rank_model = &build_tp_rank_model;
     auto memory_result = gpu::GpuMemoryManager::create(config.devices, o.arena_bytes);
     if (!memory_result.ok()) {
         result.error = "dflash2 memory manager: " + memory_result.status().message();
@@ -281,7 +281,7 @@ inline RunResult run_dflash2_tp2(const DFlash2Options& opts) {
     std::unique_ptr<TpCoordinator> coordinator = coordinator_result.release();
     TpRankRuntime& rank0 = coordinator->rank(0);
 
-    const auto& model = *rank0.rank_model()->dense_model();
+    const auto& model = *shelf::models::as_model_tp_rank(rank0.rank_model())->dense_model();
     const hipStream_t stream = rank0.stream();
     gpu::GpuArena& arena = rank0.arena();
 

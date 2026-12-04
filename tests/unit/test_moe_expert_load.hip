@@ -1,7 +1,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
-#include <shelf/models/qwen35moe/weights/moe_expert_load.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/moe_expert_load.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -23,9 +23,9 @@
 namespace fs = std::filesystem;
 using namespace moe_expert_fixture;
 using shelf::gpu::GpuArena;
-using shelf::qwen35moe::build_moe_expert_group_plan;
-using shelf::qwen35moe::MoeExpertGroupPlan;
-using shelf::qwen35moe::MoeExpertGroupWeights;
+using shelf::qwen35::moe::build_moe_expert_group_plan;
+using shelf::qwen35::moe::MoeExpertGroupPlan;
+using shelf::qwen35::moe::MoeExpertGroupWeights;
 using shelf::quantization::bundle::QuantizedModelReader;
 using shelf::quantization::mxfp4::Mxfp4CanonicalView;
 using shelf::quantization::mxfp4::Mxfp4NativeHost;
@@ -84,7 +84,7 @@ CanonicalPlane build_w13(const Fixture& f, const MoeExpertGroupPlan& plan) {
     for (std::uint32_t e = 0; e < plan.experts; ++e) {
         for (std::uint32_t r = 0; r < p.rows; ++r) {
             const bool gate = r < inter;
-            const std::string base = shelf::qwen35moe::moe_expert_tensor_name(
+            const std::string base = shelf::qwen35::moe::moe_expert_tensor_name(
                 plan.layer, e, gate ? "gate_proj" : "up_proj", false);
             const std::uint32_t local = gate ? r : r - inter;
             const auto& codes = f.codes.at(base);
@@ -108,7 +108,7 @@ CanonicalPlane build_w2(const Fixture& f, const MoeExpertGroupPlan& plan) {
     p.scales.assign(static_cast<std::size_t>(plan.experts) * p.rows * (p.k_padded / 32u), 0u);
     for (std::uint32_t e = 0; e < plan.experts; ++e) {
         const std::string base =
-            shelf::qwen35moe::moe_expert_tensor_name(plan.layer, e, "down_proj", false);
+            shelf::qwen35::moe::moe_expert_tensor_name(plan.layer, e, "down_proj", false);
         const std::size_t packed_k = static_cast<std::size_t>(p.k_padded / 2u);
         const std::size_t blocks = static_cast<std::size_t>(p.k_padded / 32u);
         for (std::uint32_t r = 0; r < p.rows; ++r) {
@@ -271,22 +271,22 @@ void test_rejections(const QuantizedModelReader& reader, const MoeExpertGroupPla
                      GpuArena& arena, hipStream_t stream) {
     auto bad = plan;
     bad.sources[0].name = "model.language_model.layers.0.mlp.experts.9.down_proj.weight";
-    check(!shelf::qwen35moe::load_moe_expert_group(reader, bad, arena, stream).ok(),
+    check(!shelf::qwen35::moe::load_moe_expert_group(reader, bad, arena, stream).ok(),
           "a missing expert tensor is rejected");
 
     bad = plan;
     bad.sources[0].rows = plan.w2_rows + 16u;
-    check(!shelf::qwen35moe::load_moe_expert_group(reader, bad, arena, stream).ok(),
+    check(!shelf::qwen35::moe::load_moe_expert_group(reader, bad, arena, stream).ok(),
           "expert rows that do not fit the plane are rejected");
 
     bad = plan;
     bad.sources[0].row_offset = 16u;
-    check(!shelf::qwen35moe::load_moe_expert_group(reader, bad, arena, stream).ok(),
+    check(!shelf::qwen35::moe::load_moe_expert_group(reader, bad, arena, stream).ok(),
           "a source row range that runs past the plane is rejected");
 
     bad = plan;
     bad.experts = plan.experts + 1u;
-    check(!shelf::qwen35moe::load_moe_expert_group(reader, bad, arena, stream).ok(),
+    check(!shelf::qwen35::moe::load_moe_expert_group(reader, bad, arena, stream).ok(),
           "a plan whose expert count disagrees with its sources is rejected");
 }
 
@@ -351,7 +351,7 @@ int main() {
     const MoeExpertGroupPlan& p = plan.value();
 
     const std::size_t used_before = arena.used();
-    auto loaded = shelf::qwen35moe::load_moe_expert_group(reader.value(), p, arena, stream);
+    auto loaded = shelf::qwen35::moe::load_moe_expert_group(reader.value(), p, arena, stream);
     if (!loaded.ok()) {
         std::printf("FAIL load: %s\n", loaded.status().message().c_str());
         return 1;
@@ -388,7 +388,7 @@ int main() {
             auto poison_reader = QuantizedModelReader::open_hf_source(poison_source.release(), false);
             check(poison_reader.ok(), "poisoned fixture reader opens");
             if (poison_reader.ok()) {
-                auto st = shelf::qwen35moe::load_moe_expert_group(poison_reader.value(), p, arena, stream);
+                auto st = shelf::qwen35::moe::load_moe_expert_group(poison_reader.value(), p, arena, stream);
                 check(!st.ok(), "an E8M0 NaN byte in an expert scale is rejected");
                 if (!st.ok())
                     check(st.status().code() == shelf::Status::Code::invalid_argument,

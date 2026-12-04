@@ -1,6 +1,6 @@
 #pragma once
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
+#include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
@@ -18,7 +18,7 @@ namespace shelf::qwen35 {
 
 // The lowered form is family neutral: whatever FFN a model emits, the graph, its weight
 // table and its parameter table have the same shape, and the executor consumes one type.
-using Qwen35LoweredPrimitives = shelf::qwen_hybrid::HybridLoweredPrimitives;
+using Qwen35LoweredPrimitives = shelf::runtime::LoweredPrimitives;
 
 struct Qwen35LowerOptions {
     std::span<const uint32_t> hidden_taps;

@@ -3,9 +3,11 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/rope_profile.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
+#include <shelf/runtime/parallel/stage_range.h>
+#include <shelf/runtime/tp/pipeline_stage_model.h>
+#include <shelf/weights/model_load_options.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/local_runtime.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 
@@ -19,28 +21,11 @@
 #include <unordered_map>
 #include <vector>
 
-namespace shelf::models {
-class PipelineStageModel;
-}  // namespace shelf::models
-
 namespace shelf {
 namespace runtime {
 
-using ::shelf::qwen_hybrid::PipelineStage;
-using ::shelf::qwen_hybrid::StageRange;
-
-// Loads one stage's weights and hands back the family-specific model behind them. The stage
-// runtime does not know which family a checkpoint is, so the caller supplies the builder;
-// shelf::models chooses between the families (shelf::models::select_pipeline_stage_model).
-using PipelineStageModelBuilder =
-    ::shelf::Result<std::unique_ptr<shelf::models::PipelineStageModel>> (*)(
-        const std::string& model_dir,
-        const PipelineStage& stage,
-        gpu::GpuArena& arena,
-        hipStream_t stream,
-        const ::shelf::qwen_hybrid::HybridLoadOptions& load_options);
-
-// The dense family's builder.
+using ::shelf::runtime::PipelineStage;
+using ::shelf::runtime::StageRange;
 
 
 struct PipelineStageRuntimeConfig {
@@ -60,7 +45,7 @@ struct PipelineStageRuntimeConfig {
     std::size_t working_set_reserve_bytes = 0;
     std::uint32_t kv_pool_pages = 0;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
-    ::shelf::qwen_hybrid::HybridLoadOptions load_options;
+    ::shelf::weights::ModelLoadOptions load_options;
     PipelineStageModelBuilder build_stage_model = nullptr;
     // Empty devices keeps the stage on a single executor. A populated config runs the stage
     // as a tensor-parallel group; the group width is tp.devices.size().
@@ -78,35 +63,45 @@ public:
 
     int device_id() const noexcept { return device_id_; }
     hipStream_t stream() const noexcept { return stream_; }
-    gpu::GpuArena& arena() { return tp_ ? tp_->rank(0).arena() : *arena_; }
-    const shelf::models::PipelineStageModel& model() const { return *model_; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const;
+    gpu::GpuArena& arena() { return tp_ ? tp_->rank(0).arena() : local_.arena(); }
+    const PipelineStageModel& model() const { return *model_; }
+    const ModelGeometry& geometry() const;
+    const KvGeometry& kv_geometry() const;
+    const state::GdnStatePoolLayout& gdn_layout() const;
+    const scheduling::StopTokens& stop_tokens() const;
     std::size_t host_pinned_bytes() const;
     SequenceSlotPool& sequence_pool() {
-        return tp_ ? tp_->rank(0).sequence_pool() : seq_pool_.value();
+        return tp_ ? tp_->rank(0).sequence_pool() : local_.sequence_pool();
     }
-    GdnStatePool& gdn_pool() { return tp_ ? tp_->rank(0).gdn_pool() : gdn_pool_.value(); }
-    PagedKVPool& kv_pool() { return tp_ ? tp_->rank(0).kv_pool() : kv_pool_.value(); }
-    Executor& executor() { return tp_ ? tp_->rank(0).executor() : executor_; }
+    GdnStatePool& gdn_pool() {
+        return tp_ ? tp_->rank(0).gdn_pool() : local_.gdn_pool();
+    }
+    PagedKVPool& kv_pool() { return tp_ ? tp_->rank(0).kv_pool() : local_.kv_pool(); }
+    Executor& executor() { return tp_ ? tp_->rank(0).executor() : local_.executor(); }
+    // The local execution unit this stage owns; null when the stage runs as a TP group.
+    LocalRuntime* local() noexcept { return tp_ ? nullptr : &local_; }
+    const LocalRuntime* local() const noexcept { return tp_ ? nullptr : &local_; }
     TpCoordinator* tp() { return tp_.get(); }
     const TpCoordinator* tp() const { return tp_.get(); }
     const PipelineStage& stage() const noexcept { return stage_; }
     std::uint32_t kv_pool_pages() const;
+    // The usable KV tokens this stage's pool can address, excluding the sink page.
+    std::uint32_t kv_usable_tokens() const;
+    // Arena bytes free for this stage's KV pool once the executor and other future reserves
+    // are subtracted. It excludes the topology's planning safety margin, so it is the real
+    // ceiling an inherited page count must fit.
+    std::size_t kv_budget_bytes() const noexcept { return kv_budget_bytes_; }
 
 private:
     PipelineStageRuntime() = default;
 
     int device_id_ = -1;
     hipStream_t stream_ = nullptr;
-    gpu::GpuArena* arena_ = nullptr;
-    std::unique_ptr<shelf::models::PipelineStageModel> model_;
-    std::optional<SequenceSlotPool> seq_pool_;
-    std::optional<GdnStatePool> gdn_pool_;
-    std::optional<PagedKVPool> kv_pool_;
-    Executor executor_;
+    std::unique_ptr<PipelineStageModel> model_;
+    LocalRuntime local_;
     std::unique_ptr<TpCoordinator> tp_;
-    bool executor_ready_ = false;
     PipelineStage stage_;
+    std::size_t kv_budget_bytes_ = 0;
 };
 
 struct PipelineParallelConfig {
@@ -127,7 +122,7 @@ struct PipelineParallelConfig {
     gpu::GpuMemoryManager* memory = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
-    ::shelf::qwen_hybrid::HybridLoadOptions load_options;
+    ::shelf::weights::ModelLoadOptions load_options;
     PipelineStageModelBuilder build_stage_model = nullptr;
 };
 
@@ -175,6 +170,13 @@ private:
     std::uint32_t hidden_size_ = 0;
     std::uint32_t max_rows_ = 0;
     std::uint32_t max_outputs_ = 0;
+    std::uint32_t page_tokens_ = 0;
+    std::uint32_t usable_tokens_ = 0;
+public:
+    // The capacity every stage shares. It is the smallest usable capacity across the stages,
+    // because all stages address the same sequence and page numbers.
+    std::uint32_t usable_tokens() const noexcept { return usable_tokens_; }
+    std::uint32_t page_tokens() const noexcept { return page_tokens_; }
 };
 
 }  // namespace runtime

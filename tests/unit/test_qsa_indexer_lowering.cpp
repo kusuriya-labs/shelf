@@ -1,11 +1,11 @@
-#include <shelf/models/common/qwen_hybrid/qsa_indexer_lowering.h>
+#include <shelf/models/common/qwen_backbone/qsa/indexer_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 
 #include <cstdio>
 #include <string>
 
 namespace rt = shelf::runtime;
-namespace qh = shelf::qwen_hybrid;
+namespace qh = shelf::qwen_backbone;
 
 namespace {
 

@@ -1,5 +1,7 @@
-#include <shelf/models/qwen4exp/model/hyper_connection_lowering.h>
-#include <shelf/models/qwen4exp/model/layer_lowering.h>
+#include <shelf/models/qwen4/exp/weights.h>
+#include <shelf/models/common/emitter.h>
+#include <shelf/models/qwen4/moe/moe_lowering.h>
+#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 
 #include <cstdio>
@@ -55,7 +57,7 @@ shelf::weights::MatrixWeight empty_host(std::uint32_t rows, std::uint32_t cols) 
     return w;
 }
 
-void set_site(shelf::qwen4exp::HyperConnectionSiteWeights& out,
+void set_site(::shelf::qwen_backbone::HyperConnectionSiteWeights& out,
               shelf::weights::MatrixWeight& down, shelf::weights::MatrixWeight& up,
               shelf::weights::MatrixWeight& inject) {
     out.down = &down;
@@ -84,7 +86,7 @@ int main() {
     shelf::weights::MatrixWeight ple_key = matrix(kWidth, kEmbed);
     shelf::weights::MatrixWeight ple_value = matrix(kHidden, kEmbed);
 
-    shelf::qwen4exp::Qwen4ExpMoeWeights moe;
+    shelf::qwen4::exp::Qwen4ExpMoeWeights moe;
     moe.router = matrix(kExperts, kHidden);
     moe.shared_gate = matrix(1u, kHidden);
     moe.shared_gate_proj = matrix(kShared, kHidden);
@@ -133,8 +135,8 @@ int main() {
     const rt::ValueId embeddings = graph.alloc_value(kEmbed);
     graph.external_inputs = {hyper, embeddings};
 
-    shelf::qwen_hybrid::Emitter em{graph};
-    shelf::qwen4exp::Qwen4ExpLayerLowering layer;
+    shelf::models::Emitter em{graph};
+    shelf::qwen4::Qwen4MoeLayerLowering layer;
     layer.is_gdn = true;
     layer.hyper.hc = kHc;
     layer.hyper.hidden = kHidden;
@@ -179,7 +181,7 @@ int main() {
     layer.ple_indices = {23u, 24u};
     layer.ple_embeddings = embeddings;
 
-    auto emitted = shelf::qwen4exp::emit_qwen4exp_layer(em, layer, hyper, "test.");
+    auto emitted = shelf::qwen4::emit_qwen4_moe_layer(em, layer, hyper, "test.");
     if (!emitted.ok()) {
         std::printf("FAIL emit: %s\n", emitted.status().message().c_str());
         return 1;

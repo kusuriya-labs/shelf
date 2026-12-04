@@ -1,8 +1,9 @@
+#include "support/model_executor.h"
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/models/qwen35/runtime/executor.h>
-#include <shelf/models/qwen35/runtime/prefix_cache.h>
+#include <shelf/runtime/executor.h>
+#include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 
@@ -20,8 +21,8 @@
 namespace fs = std::filesystem;
 using namespace shelf;
 
-using shelf::qwen35::Executor;
-using shelf::qwen35::ExecutorConfig;
+using ::shelf::runtime::Executor;
+using ::shelf::runtime::ExecutorConfig;
 using shelf::state::GdnStatePool;
 using shelf::state::GdnStatePoolLayout;
 using shelf::kernel::KVCacheDType;
@@ -30,8 +31,8 @@ using shelf::qwen35::Qwen35LoadOptions;
 using shelf::qwen35::Qwen35Model;
 using shelf::qwen35::Qwen35TextConfig;
 using shelf::state::SequenceSlotPool;
-using shelf::qwen35::create_model_executor;
-using shelf::qwen35::executor_shutdown;
+using shelf_test::create_model_executor;
+using ::shelf::runtime::executor_shutdown;
 using shelf::runtime::ContinuousBatcher;
 using shelf::runtime::ContinuousBatcherConfig;
 using shelf::runtime::PrefixCache;

@@ -1,6 +1,7 @@
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/models/qwen35/runtime/spec_decode.h>
+#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_verify_options.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -71,6 +72,43 @@ void expect_result(
     check(out.num_committed_target_tokens == expected_committed, std::string(name) + ": committed");
 }
 
+
+// The tree decision is the same contract as the linear accept: an accepted path emits its
+// tokens in order, a full-depth walk is a bonus token, and a shorter walk is a correction.
+void expect_tree_decision(const char* name, const std::vector<int32_t>& tokens,
+                          const std::vector<int32_t>& parents,
+                          const std::vector<int32_t>& target, uint32_t drafts,
+                          uint32_t expected_accepted, bool expected_bonus,
+                          int32_t expected_correction,
+                          const std::vector<int32_t>& expected_emitted) {
+    shelf::runtime::DFlash2TreeWalk walk;
+    check(shelf::runtime::walk_dflash2_tree(tokens, parents, target, walk),
+          std::string(name) + ": walk ok");
+    SpecVerifyResult out;
+    auto st = shelf::runtime::spec_tree_decision(tokens, walk, drafts, out);
+    check(st.ok(), std::string(name) + ": decision ok");
+    check(out.num_drafts == drafts, std::string(name) + ": num_drafts");
+    check(out.num_accepted_drafts == expected_accepted, std::string(name) + ": accepted");
+    check(out.bonus_token_valid == expected_bonus, std::string(name) + ": bonus_valid");
+    check(out.correction_valid == !expected_bonus, std::string(name) + ": correction_valid");
+    if (!expected_bonus) {
+        check(out.correction_token == expected_correction, std::string(name) + ": correction");
+    } else {
+        check(out.bonus_token == expected_correction, std::string(name) + ": bonus");
+    }
+    check(tokens_equal(out.emitted_tokens, expected_emitted), std::string(name) + ": emitted");
+    check(out.num_emitted_tokens == expected_emitted.size(), std::string(name) + ": emitted_count");
+    check(out.num_committed_target_tokens == expected_accepted + 1u,
+          std::string(name) + ": committed");
+}
+
+// The KV trim primitive keeps the ceil-div and rollback together. A zero page size is a
+// configuration error, and the page count never rounds down.
+void expect_pages_for_tokens(const char* name, uint32_t tokens, uint32_t page_tokens,
+                             uint32_t expected) {
+    check(shelf::runtime::spec_pages_for_tokens(tokens, page_tokens) == expected,
+          std::string(name) + ": pages");
+}
 }  // namespace
 
 int main() {
@@ -255,6 +293,48 @@ int main() {
         auto not_stop = shelf::runtime::dflash2_spec_step(decoder, 3, 5u);
         check(!not_stop.ok(), "non-stop pending: null state is rejected");
     }
+
+
+    // Linear chain encoded as a tree: full depth is a bonus, a short walk a correction.
+    expect_tree_decision("tree_linear_full", {10, 11, 12}, {-1, 0, 1}, {11, 12, 99},
+                         2u, 2u, true, 99, {11, 12, 99});
+    expect_tree_decision("tree_linear_partial", {10, 11, 12}, {-1, 0, 1}, {11, 7, 99},
+                         2u, 1u, false, 7, {11, 7});
+    // Branching tree: the accepted path follows the sampled child, not the row order.
+    expect_tree_decision("tree_branch", {10, 11, 12, 13}, {-1, 0, 0, 2}, {12, 13, 13, 99},
+                         2u, 2u, true, 99, {12, 13, 99});
+    expect_tree_decision("tree_branch_reject", {10, 11, 12, 13}, {-1, 0, 0, 2}, {8, 13, 99, 77},
+                         2u, 0u, false, 8, {8});
+    // A draft depth of zero keeps only the anchor and its correction.
+    expect_tree_decision("tree_zero_depth", {10}, {-1}, {99}, 0u, 0u, true, 99, {99});
+    {
+        SpecVerifyResult out;
+        shelf::runtime::DFlash2TreeWalk empty;
+        auto st = shelf::runtime::spec_tree_decision({10}, empty, 0u, out);
+        check(!st.ok(), "tree decision rejects an empty walk");
+    }
+    // The stop/limit trimming after a tree decision matches the linear contract.
+    {
+        shelf::runtime::DFlash2TreeWalk walk;
+        const std::vector<int32_t> tree_tokens = {10, 11, 12};
+        const std::vector<int32_t> tree_parents = {-1, 0, 1};
+        const std::vector<int32_t> tree_target = {11, 12, 99};
+        check(shelf::runtime::walk_dflash2_tree(tree_tokens, tree_parents, tree_target, walk),
+              "tree bound walk");
+        SpecVerifyResult out;
+        auto st = shelf::runtime::spec_tree_decision({10, 11, 12}, walk, 2u, out);
+        const bool stopped = shelf::runtime::spec_bound_result(out, 8u, {12});
+        check(st.ok() && stopped, "tree bound stop detected");
+        check(out.emitted_tokens.size() == 2u, "tree bound emitted trimmed");
+        check(out.num_committed_target_tokens == 2u, "tree bound commit trimmed");
+    }
+
+
+    expect_pages_for_tokens("pages_zero_tokens", 0u, 16u, 0u);
+    expect_pages_for_tokens("pages_one", 1u, 16u, 1u);
+    expect_pages_for_tokens("pages_exact", 32u, 16u, 2u);
+    expect_pages_for_tokens("pages_ceil", 33u, 16u, 3u);
+    expect_pages_for_tokens("pages_zero_page_tokens", 33u, 0u, 0u);
 
     std::printf("test_qwen35_spec_verify: passed=%d failed=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -6,8 +6,8 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
+#include <shelf/runtime/mtp/draft_geometry.h>
+#include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/gdn_spec_history.h>
@@ -137,7 +137,7 @@ struct MtpGdnRankState {
 };
 
 struct MtpDraftShared {
-    shelf::qwen_hybrid::QwenHybridConfig config;
+    MtpDraftGeometry geometry;
     std::unique_ptr<state::SequenceSlotPool> slot_pool;
     std::unique_ptr<state::GdnStatePool> gdn_pool;
     std::unique_ptr<state::PagedKVPool> kv_pool;
@@ -160,7 +160,7 @@ struct MtpDrafter {
     uint32_t sink_tokens = 0u;
     uint32_t mask_bytes = 0u;
     uint32_t ring_pages = 0u;
-    shelf::qwen_hybrid::QwenHybridConfig config;
+    MtpDraftGeometry geometry;
     std::unique_ptr<state::SequenceSlotPool> slot_pool;
     std::unique_ptr<state::GdnStatePool> gdn_pool;
     std::unique_ptr<state::PagedKVPool> kv_pool;
@@ -224,9 +224,9 @@ struct MtpDrafter {
 // runs on grouped expert rows also names the workspace term those rows add, because the
 // shared executor estimate cannot take it from a dense intermediate width.
 struct MtpDrafterInput {
-    const shelf::qwen_hybrid::QwenHybridConfig* config = nullptr;
+    MtpDraftGeometry geometry;
     const shelf::weights::MatrixWeight* embed_tokens = nullptr;
-    shelf::qwen_hybrid::HybridLoweredPrimitives lowered;
+    shelf::runtime::LoweredPrimitives lowered;
     std::size_t token_row_intermediate = 0;
     std::size_t grouped_executor_bytes = 0;
     // Largest rotated-domain linear the draft block runs. An empty shape keeps the
@@ -248,7 +248,7 @@ inline uint32_t mtp_drafter_rows(const MtpDrafterConfig& options) noexcept {
 // Arena bytes the drafter reserves: its own KV cache and executor workspace, plus the
 // target's GDN state snapshots and speculative history it drives. The two executor terms
 // are what the model's family adds at `mtp_drafter_rows(options)` rows.
-std::size_t mtp_drafter_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig& config,
+std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
                                       const MtpDrafterConfig& options,
                                       std::size_t token_row_intermediate,
                                       std::size_t grouped_executor_bytes,
@@ -259,7 +259,7 @@ std::size_t mtp_drafter_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig
                                           nullptr) noexcept;
 
 std::size_t mtp_shared_draft_reserve_bytes(
-    const shelf::qwen_hybrid::QwenHybridConfig& config,
+    const MtpDraftGeometry& geometry,
     const MtpDrafterConfig& options,
     std::size_t token_row_intermediate,
     std::size_t grouped_executor_bytes,

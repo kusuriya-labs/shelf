@@ -7,8 +7,10 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/tp_rank_model.h>
+#include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/local_runtime.h>
 #include <shelf/runtime/parallel/parallel_topology.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/pipeline_parallel.h>
@@ -35,57 +37,42 @@ struct ComputeSession::Impl {
     runtime::TpCoordinator* tp_coordinator_ = nullptr;
     std::unique_ptr<runtime::PipelineParallelCoordinator> pp_coordinator_;
     std::unique_ptr<models::LoadedModel> pp_model_;
-    runtime::Executor* tp_executor_ = nullptr;
-    state::SequenceSlotPool* tp_slots_ = nullptr;
-    state::GdnStatePool* tp_gdn_ = nullptr;
-    state::PagedKVPool* tp_kv_ = nullptr;
-    gpu::GpuArena* tp_arena_ = nullptr;
-    hipStream_t tp_stream_ = nullptr;
+    runtime::LocalRuntime* borrowed_local_ = nullptr;
 
     hipStream_t stream_ = nullptr;
     gpu::GpuArena* arena_ = nullptr;
     std::unique_ptr<models::LoadedModel> model_;
-    std::optional<state::SequenceSlotPool> slot_pool_;
-    std::optional<state::GdnStatePool> gdn_pool_;
-    std::optional<state::PagedKVPool> kv_pool_;
-    runtime::Executor executor_;
+    runtime::LocalRuntime local_;
     std::unique_ptr<runtime::ContinuousBatcher> batcher_;
     std::optional<runtime::PrefixCache> prefix_cache_;
     std::string prefix_cache_error_;
 
-    runtime::Executor& executor() {
-        if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).executor();
-        return tp_executor_ != nullptr ? *tp_executor_ : executor_;
+    runtime::LocalRuntime& local_runtime() {
+        if (pp_coordinator_ != nullptr) {
+            runtime::PipelineStageRuntime& stage = pp_coordinator_->stage(0);
+            if (stage.local() != nullptr) return *stage.local();
+            return stage.tp()->rank(0).local();
+        }
+        return borrowed_local_ != nullptr ? *borrowed_local_ : local_;
     }
+
+    runtime::Executor& executor() { return local_runtime().executor(); }
 
     const models::LoadedModel& model() const {
         if (pp_model_ != nullptr) return *pp_model_;
         return tp_group_ != nullptr ? tp_group_->model() : *model_;
     }
 
-    state::SequenceSlotPool& slot_pool() {
-        if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).sequence_pool();
-        return tp_slots_ != nullptr ? *tp_slots_ : *slot_pool_;
-    }
+    state::SequenceSlotPool& slot_pool() { return local_runtime().sequence_pool(); }
 
-    state::GdnStatePool& gdn_pool() {
-        if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).gdn_pool();
-        return tp_gdn_ != nullptr ? *tp_gdn_ : *gdn_pool_;
-    }
+    state::GdnStatePool& gdn_pool() { return local_runtime().gdn_pool(); }
 
-    state::PagedKVPool& kv_pool() {
-        if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).kv_pool();
-        return tp_kv_ != nullptr ? *tp_kv_ : *kv_pool_;
-    }
+    state::PagedKVPool& kv_pool() { return local_runtime().kv_pool(); }
 
-    gpu::GpuArena& arena() {
-        if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).arena();
-        return tp_arena_ != nullptr ? *tp_arena_ : *arena_;
-    }
+    gpu::GpuArena& arena() { return local_runtime().arena(); }
 
     hipStream_t stream() const noexcept {
-        if (pp_coordinator_ != nullptr) return pp_coordinator_->stage(0).stream();
-        return tp_stream_ != nullptr ? tp_stream_ : stream_;
+        return const_cast<Impl*>(this)->local_runtime().stream();
     }
 
     state::SequenceSlotPool& slot_pool() const {

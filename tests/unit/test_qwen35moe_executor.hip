@@ -1,7 +1,9 @@
+#include "support/model_executor.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
+#include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/inference/execution/program_executor.h>
@@ -22,7 +24,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 namespace q35 = shelf::qwen35;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;
@@ -73,7 +75,7 @@ uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 // A MoE path that loses its plan shows up as a non-finite hidden row, and a backbone that
 // produced nothing shows up as an all-zero hidden. Both leave the sampler answering one fixed
 // token, so a round is checked on its own before it is compared with another round.
-bool hidden_finite(const q35::BatchExecutionOutput& out, const std::string& tag) {
+bool hidden_finite(const ::shelf::runtime::BatchExecutionOutput& out, const std::string& tag) {
     if (out.num_token_rows == 0u || out.token_hidden.data() == nullptr ||
         out.token_hidden.ndim() < 2)
         return true;
@@ -110,12 +112,12 @@ bool hidden_finite(const q35::BatchExecutionOutput& out, const std::string& tag)
 // Runs one prefill and one decode step at a given row budget and returns the sampled
 // tokens. `max_batch_rows` selects the row bucket, which is what sets the group row
 // capacity of the plan, so the bucket is part of the case, not a detail.
-bool run_rounds(q35::Executor& ex, st::PagedSequenceState& seq, hipStream_t stream,
+bool run_rounds(::shelf::runtime::Executor& ex, st::PagedSequenceState& seq, hipStream_t stream,
                 const std::vector<int32_t>& prompt, std::vector<int32_t>& sampled,
                 const std::string& tag) {
     std::vector<::shelf::runtime::ScheduledRequest> requests;
 
-    auto prefill = q35::execute_batch(ex, make_batch(seq, requests, prompt.data(),
+    auto prefill = ::shelf::runtime::execute_batch(ex, make_batch(seq, requests, prompt.data(),
                                                      static_cast<uint32_t>(prompt.size()), 1u),
                                       stream);
     if (!prefill.ok()) {
@@ -123,7 +125,7 @@ bool run_rounds(q35::Executor& ex, st::PagedSequenceState& seq, hipStream_t stre
         ++failed;
         return false;
     }
-    q35::BatchExecutionOutput pre = prefill.release();
+    ::shelf::runtime::BatchExecutionOutput pre = prefill.release();
     if (!hidden_finite(pre, tag + " prefill")) return false;
     std::vector<int32_t> first(1, 0);
     if (pre.sampled_tokens.ndim() > 0 && pre.sampled_tokens.dim(0) > 0) {
@@ -138,7 +140,7 @@ bool run_rounds(q35::Executor& ex, st::PagedSequenceState& seq, hipStream_t stre
 
     for (int step = 0; step < 2; ++step) {
         std::vector<int32_t> one{sampled.back()};
-        auto decode = q35::execute_batch(ex, make_batch(seq, requests, one.data(), 1u, 1u),
+        auto decode = ::shelf::runtime::execute_batch(ex, make_batch(seq, requests, one.data(), 1u, 1u),
                                          stream);
         if (!decode.ok()) {
             std::printf("FAIL: %s decode %d: %s\n", tag.c_str(), step,
@@ -146,7 +148,7 @@ bool run_rounds(q35::Executor& ex, st::PagedSequenceState& seq, hipStream_t stre
             ++failed;
             return false;
         }
-        q35::BatchExecutionOutput out = decode.release();
+        ::shelf::runtime::BatchExecutionOutput out = decode.release();
         if (!hidden_finite(out, tag + " decode " + std::to_string(step))) return false;
         int32_t next = 0;
         if (out.sampled_tokens.ndim() > 0 && out.sampled_tokens.dim(0) > 0) {
@@ -162,7 +164,7 @@ bool run_rounds(q35::Executor& ex, st::PagedSequenceState& seq, hipStream_t stre
     return true;
 }
 
-void test_graph_masks(q35::Executor& ex, st::SequenceSlotPool& seq_pool,
+void test_graph_masks(::shelf::runtime::Executor& ex, st::SequenceSlotPool& seq_pool,
                       st::GdnStatePool& gdn_pool, st::PagedKVPool& kv_pool,
                       shelf::gpu::GpuArena&, hipStream_t stream) {
     constexpr uint32_t words = (107520u + 31u) / 32u;
@@ -204,12 +206,12 @@ void test_graph_masks(q35::Executor& ex, st::SequenceSlotPool& seq_pool,
                 requests[0].token_bitmask = masks[step % 2u];
                 requests[0].token_bitmask_row_stride = rows == 1u ? 0u : stride;
             }
-            q35::ExecuteBatchOptions options;
+            ::shelf::runtime::ExecuteBatchOptions options;
             if (rows > 1u) {
                 options.gdn_spec_history.recurrent_history = reinterpret_cast<st::GdnStateScalar*>(masks[0]);
                 options.gdn_spec_history.capture_rows = rows;
             }
-            auto result = q35::execute_batch(ex, batch, stream, options);
+            auto result = ::shelf::runtime::execute_batch(ex, batch, stream, options);
             if (!result.ok()) {
                 check(false, "graph execute: " + result.status().message());
                 (void)st::release_paged_sequence_state(seq, stream);
@@ -237,6 +239,60 @@ void test_graph_masks(q35::Executor& ex, st::SequenceSlotPool& seq_pool,
     }
     check(hipFree(masks[0]) == hipSuccess, "graph mask free 0");
     check(hipFree(masks[1]) == hipSuccess, "graph mask free 1");
+}
+
+bool same_program(const rt::Program& a, const rt::Program& b) {
+    if (a.dispatches.size() != b.dispatches.size()) return false;
+    for (std::size_t i = 0; i < a.dispatches.size(); ++i) {
+        if (a.dispatches[i].kernel_id != b.dispatches[i].kernel_id) return false;
+        if (a.dispatches[i].workspace_slot != b.dispatches[i].workspace_slot) return false;
+    }
+    if (a.values.size() != b.values.size()) return false;
+    for (std::size_t i = 0; i < a.values.size(); ++i) {
+        if (a.values[i].storage != b.values[i].storage) return false;
+        if (a.values[i].bytes != b.values[i].bytes) return false;
+    }
+    return true;
+}
+
+bool same_plan(const rt::ExecutorPlan& a, const rt::ExecutorPlan& b, const std::string& tag) {
+    bool same = true;
+    const auto want = [&](bool cond, const char* what) {
+        if (!cond) {
+            std::printf("FAIL: %s %s\n", tag.c_str(), what);
+            ++failed;
+            same = false;
+        }
+    };
+    want(a.max_batch_rows == b.max_batch_rows, "max_batch_rows");
+    want(a.max_batch_rows_padded == b.max_batch_rows_padded, "max_batch_rows_padded");
+    want(a.max_scheduled_requests == b.max_scheduled_requests, "max_scheduled_requests");
+    want(a.max_scheduled_output_rows == b.max_scheduled_output_rows,
+         "max_scheduled_output_rows");
+    want(a.logits_width == b.logits_width, "logits_width");
+    want(a.external_input_count == b.external_input_count, "external_input_count");
+    want(a.external_output_count == b.external_output_count, "external_output_count");
+    want(a.rope_half == b.rope_half, "rope_half");
+    want(a.rope_table_count == b.rope_table_count, "rope_table_count");
+    want(a.first_stage == b.first_stage, "first_stage");
+    want(a.last_stage == b.last_stage, "last_stage");
+    want(a.max_program_workspace_bytes == b.max_program_workspace_bytes,
+         "max_program_workspace_bytes");
+    want(a.exec_workspace_bytes == b.exec_workspace_bytes, "exec_workspace_bytes");
+    want(a.max_staging_bytes == b.max_staging_bytes, "max_staging_bytes");
+    want(a.arena_bytes == b.arena_bytes, "arena_bytes");
+    want(a.host_weight_slots.size() == b.host_weight_slots.size(), "weight slot count");
+    want(a.host_parameter_slots.size() == b.host_parameter_slots.size(),
+         "parameter slot count");
+    want(a.model.geometry.hidden_size == b.model.geometry.hidden_size, "geometry hidden");
+    want(a.model.geometry.vocab_size == b.model.geometry.vocab_size, "geometry vocab");
+    want(a.model.geometry.num_layers == b.model.geometry.num_layers, "geometry layers");
+    for (std::size_t i = 0; i < rt::ProgramSet::kRowBucketCount; ++i) {
+        const std::string what = "program bucket " + std::to_string(i);
+        want(same_program(a.program_set.programs[i], b.program_set.programs[i]),
+             what.c_str());
+    }
+    return same;
 }
 
 }  // namespace
@@ -314,7 +370,7 @@ int main() {
                 check(false, "graph fixture load: " + graph_model_result.status().message());
             } else {
                 auto graph_model = graph_model_result.release();
-                q35::ExecutorConfig config;
+                ::shelf::runtime::ExecutorConfig config;
                 config.max_batch_rows = 16u;
                 config.max_scheduled_requests = 1u;
                 config.max_scheduled_output_rows = 10u;
@@ -329,13 +385,13 @@ int main() {
                 }
                 auto graph_gdn = graph_gdn_result.release();
                 auto graph_kv = graph_kv_result.release();
-                auto graph_executor = graph_model.create_executor(seq_pool, graph_gdn, graph_kv, gpu_arena, config);
+                auto graph_executor = shelf_test::create_model_executor(graph_model, seq_pool, graph_gdn, graph_kv, gpu_arena, config);
                 if (!graph_executor.ok()) {
                     check(false, "graph executor create: " + graph_executor.status().message());
                 } else {
                     auto ex = graph_executor.release();
                     test_graph_masks(ex, seq_pool, graph_gdn, graph_kv, gpu_arena, stream);
-                    check(q35::executor_shutdown(ex).ok(), "graph executor shutdown");
+                    check(::shelf::runtime::executor_shutdown(ex).ok(), "graph executor shutdown");
                 }
             }
         }
@@ -349,24 +405,56 @@ int main() {
 
     // The plan capacity grows with tokens * top_k, so the bucket decides how many group
     // rows the program allocates. Both a small and a larger bucket have to run.
+    // The MoE definition path and the legacy producer must produce the same plan and the
+    // same program set: the definition only moves lowering and config resolution out.
+    for (uint32_t rows : {16u, 64u, 128u}) {
+        ::shelf::runtime::ExecutorConfig parity_config;
+        parity_config.max_batch_rows = rows;
+        parity_config.max_scheduled_requests = 1u;
+        parity_config.max_scheduled_output_rows = 1u;
+        const std::string tag = "parity bucket " + std::to_string(rows);
+        const auto* moe_model = model.moe_model();
+        if (moe_model == nullptr) {
+            check(false, tag + ": loaded model exposes the grouped-expert model");
+            continue;
+        }
+        auto legacy_definition =
+            moe::build_moe_model_definition(*moe_model, parity_config);
+        check(legacy_definition.ok(), tag + ": legacy producer definition");
+        if (!legacy_definition.ok()) continue;
+        auto legacy_plan = rt::plan_executor(std::move(legacy_definition.value()),
+                                             seq_pool.max_sequences());
+        check(legacy_plan.ok(), tag + ": legacy producer plans");
+        if (!legacy_plan.ok()) continue;
+        auto definition =
+            moe::build_moe_model_definition(*moe_model, parity_config);
+        check(definition.ok(), tag + ": definition builds");
+        if (!definition.ok()) continue;
+        auto unified_plan = rt::plan_executor(std::move(definition.value()),
+                                              seq_pool.max_sequences());
+        check(unified_plan.ok(), tag + ": definition plans");
+        if (!unified_plan.ok()) continue;
+        check(same_plan(legacy_plan.value(), unified_plan.value(), tag), tag + ": plans agree");
+    }
+
     const uint32_t buckets[] = {16u, 64u, 128u};
     for (uint32_t rows : buckets) {
         const std::string tag = "bucket " + std::to_string(rows);
-        q35::ExecutorConfig ec2;
+        ::shelf::runtime::ExecutorConfig ec2;
         ec2.max_batch_rows = rows;
         ec2.max_scheduled_requests = 1u;
         ec2.max_scheduled_output_rows = 1u;
-        auto plan_result = model.plan_executor(seq_pool.max_sequences(), ec2);
+        auto plan_result = shelf_test::plan_loaded_model(model, seq_pool.max_sequences(), ec2);
         if (!plan_result.ok()) {
             std::printf("FAIL: %s plan_executor: %s\n", tag.c_str(),
                         plan_result.status().message().c_str());
             ++failed;
             continue;
         }
-        q35::ExecutorPlan exec_plan = plan_result.release();
+        ::shelf::runtime::ExecutorPlan exec_plan = plan_result.release();
         const std::size_t planned_arena_bytes = exec_plan.arena_bytes;
         const std::size_t arena_before = gpu_arena.used();
-        auto exec_result = model.create_executor_from_plan(
+        auto exec_result = shelf::runtime::create_executor_from_plan(
             std::move(exec_plan), seq_pool, gdn_pool, kv_pool, gpu_arena);
         const std::size_t actual_arena_bytes = gpu_arena.used() - arena_before;
         if (!exec_result.ok()) {
@@ -379,7 +467,9 @@ int main() {
               tag + ": executor plan arena_bytes covers actual arena allocation");
         check(planned_arena_bytes - actual_arena_bytes <= 8192u,
               tag + ": executor plan arena_bytes stays within alignment bound");
-        q35::Executor ex = exec_result.release();
+        std::printf("PLAN_ACTUAL %s planned=%zu actual=%zu\n", tag.c_str(),
+                    planned_arena_bytes, actual_arena_bytes);
+        ::shelf::runtime::Executor ex = exec_result.release();
         const auto bucket = rt::resolve_row_bucket(rows);
         const rt::Program* program = nullptr;
         for (const auto& p : ex.program_set.programs)
@@ -458,17 +548,17 @@ int main() {
                 ++failed;
             } else {
                 shelf::models::LoadedModel bad_model = bad_loaded.release();
-                q35::ExecutorConfig ec3;
+                ::shelf::runtime::ExecutorConfig ec3;
                 ec3.max_batch_rows = 16u;
                 ec3.max_scheduled_requests = 1u;
                 ec3.max_scheduled_output_rows = 1u;
-                auto bad_exec = bad_model.create_executor(seq_pool, gdn_pool, kv_pool, gpu_arena, ec3);
+                auto bad_exec = shelf_test::create_model_executor(bad_model, seq_pool, gdn_pool, kv_pool, gpu_arena, ec3);
                 if (!bad_exec.ok()) {
                     std::printf("FAIL: unregistered create_executor: %s\n",
                                 bad_exec.status().message().c_str());
                     ++failed;
                 } else {
-                    q35::Executor bad_ex = bad_exec.release();
+                    ::shelf::runtime::Executor bad_ex = bad_exec.release();
                     auto bad_seq = st::create_paged_sequence_state(
                         seq_pool, gdn_pool, kv_pool, max_tokens + 16u, stream);
                     if (!bad_seq.ok()) {
@@ -478,7 +568,7 @@ int main() {
                         st::PagedSequenceState bseq = bad_seq.release();
                         const std::vector<int32_t> prompt = make_prompt(16u);
                         std::vector<::shelf::runtime::ScheduledRequest> requests;
-                        auto prefill = q35::execute_batch(
+                        auto prefill = ::shelf::runtime::execute_batch(
                             bad_ex, make_batch(bseq, requests, prompt.data(), 16u, 1u), stream);
                         check(!prefill.ok(),
                               "a group geometry outside the envelope is refused, not run");
@@ -509,18 +599,18 @@ int main() {
         } else {
             shelf::models::LoadedModel host_model = host_loaded.release();
             check(host_model.runs_grouped_experts(), "the host-offloaded fixture is grouped");
-            q35::ExecutorConfig hc;
+            ::shelf::runtime::ExecutorConfig hc;
             hc.max_batch_rows = 16u;
             hc.max_scheduled_requests = 1u;
             hc.max_scheduled_output_rows = 1u;
             auto host_exec =
-                host_model.create_executor(seq_pool, gdn_pool, kv_pool, gpu_arena, hc);
+                shelf_test::create_model_executor(host_model, seq_pool, gdn_pool, kv_pool, gpu_arena, hc);
             if (!host_exec.ok()) {
                 std::printf("FAIL: host-offload executor: %s\n",
                             host_exec.status().message().c_str());
                 ++failed;
             } else {
-                q35::Executor hex = host_exec.release();
+                ::shelf::runtime::Executor hex = host_exec.release();
                 auto seq_result = st::create_paged_sequence_state(seq_pool, gdn_pool, kv_pool,
                                                                 max_tokens + 16u, stream);
                 if (!seq_result.ok()) {
@@ -535,7 +625,7 @@ int main() {
                                     sampled[1], sampled[2]);
                     (void)st::release_paged_sequence_state(hseq, stream);
                 }
-                check(q35::executor_shutdown(hex).ok(), "host-offload executor shutdown");
+                check(::shelf::runtime::executor_shutdown(hex).ok(), "host-offload executor shutdown");
             }
         }
         if (previous != nullptr) ::setenv("SHELF_MOE_HOST_EXPERTS", saved.c_str(), 1);

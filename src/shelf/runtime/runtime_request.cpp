@@ -74,11 +74,11 @@ int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept
 CommitAction commit_sampled_token(
     RuntimeRequest& request,
     int32_t token,
-    const qwen_hybrid::StopTokens& stop_tokens) {
+    const shelf::scheduling::StopTokens& stop_tokens) {
     token = enforce_thinking_budget(request, token);
     ++request.generated_tokens;
     request.generated.push_back(token);
-    if (!request.ignore_eos && qwen_hybrid::is_stop_token(stop_tokens, token)) {
+    if (!request.ignore_eos && shelf::scheduling::is_stop_token(stop_tokens, token)) {
         mark_finished(request, FinishReason::Eos);
         return CommitAction::Finished;
     }
@@ -90,21 +90,22 @@ CommitAction commit_sampled_token(
     return CommitAction::Continue;
 }
 
+void publish_emitted_tokens(RuntimeRequest& request, const int32_t* tokens,
+                            uint32_t count) noexcept {
+    if (tokens == nullptr) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        request.generated.push_back(tokens[i]);
+        ++request.generated_tokens;
+        note_generated_token(request, tokens[i]);
+    }
+}
+
 CommitAction commit_final_prefill_without_sample(RuntimeRequest& request) {
     if (request.generated_tokens >= request.max_new_tokens) {
         mark_finished(request, FinishReason::MaxNewTokens);
         return CommitAction::Finished;
     }
     return CommitAction::Continue;
-}
-
-Status record_sampled_token(RuntimeRequest& request, int32_t token) {
-    if (token < 0) {
-        return Status::invalid_argument("invalid sampled token", __FILE__, __LINE__);
-    }
-    ++request.generated_tokens;
-    request.generated.push_back(token);
-    return Status::make_ok();
 }
 
 }

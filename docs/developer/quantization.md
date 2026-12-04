@@ -171,7 +171,7 @@ Result<MatrixWeight> load_fp8_matrix_axis_slice(
 この経路は generic weights layer の API としてのみ存在し、model 側からの呼び出し元は無い。
 
 MoE routed experts を layer あたり rank-3 の MXFP4 native SoA へ集約するロード経路
-（`shelf::qwen35moe`、`MatrixWeight` の `experts` / batch stride フィールドを含む）は
+（`shelf::qwen35::moe`、`MatrixWeight` の `experts` / batch stride フィールドを含む）は
 [qwen35moe.md](qwen35moe.md) を参照。
 
 ## Runtime contract

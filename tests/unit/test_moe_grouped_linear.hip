@@ -4,8 +4,8 @@
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/fused/moe/router.h>
-#include <shelf/models/qwen35moe/weights/moe_expert_load.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/moe_expert_load.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/quantization/codec/e4m3.h>
@@ -33,7 +33,7 @@ namespace quant = shelf::quantization;
 namespace rt = shelf::runtime;
 namespace moe = shelf::kernel;
 using namespace moe_expert_fixture;
-using shelf::qwen35moe::MoeExpertGroupPlan;
+using shelf::qwen35::moe::MoeExpertGroupPlan;
 
 namespace {
 
@@ -157,7 +157,7 @@ ExpertWeights fused_w13_expert(const Fixture& f, uint32_t layer, uint32_t expert
     w.scales.assign(static_cast<std::size_t>(w.rows) * (w.k_padded / 32u), 0u);
     const uint32_t inter = plan.w13_gate_rows;
     for (uint32_t half = 0; half < 2u; ++half) {
-        const std::string name = shelf::qwen35moe::moe_expert_tensor_name(
+        const std::string name = shelf::qwen35::moe::moe_expert_tensor_name(
             layer, expert, half == 0u ? "gate_proj" : "up_proj", false);
         const std::vector<uint8_t>& src_codes = f.codes.at(name);
         const std::vector<uint8_t>& src_scales = f.scales.at(name + "_scale");
@@ -174,9 +174,9 @@ ExpertWeights w2_expert(const Fixture& f, uint32_t layer, uint32_t expert,
     ExpertWeights w;
     w.rows = plan.w2_rows;
     w.k_padded = plan.w2_k_padded;
-    w.codes = f.codes.at(shelf::qwen35moe::moe_expert_tensor_name(layer, expert, "down_proj",
+    w.codes = f.codes.at(shelf::qwen35::moe::moe_expert_tensor_name(layer, expert, "down_proj",
                                                                   false));
-    w.scales = f.scales.at(shelf::qwen35moe::moe_expert_tensor_name(layer, expert, "down_proj",
+    w.scales = f.scales.at(shelf::qwen35::moe::moe_expert_tensor_name(layer, expert, "down_proj",
                                                                     true));
     return w;
 }
@@ -477,7 +477,7 @@ int main() {
         std::printf("FAIL reader: %s\n", reader.status().message().c_str());
         return 1;
     }
-    auto plan = shelf::qwen35moe::build_moe_expert_group_plan(f.config, 0);
+    auto plan = shelf::qwen35::moe::build_moe_expert_group_plan(f.config, 0);
     if (!plan.ok()) {
         std::printf("FAIL plan: %s\n", plan.status().message().c_str());
         return 1;
@@ -490,7 +490,7 @@ int main() {
         return 1;
     }
     shelf::gpu::GpuArena gpu_arena = arena.release();
-    auto loaded = shelf::qwen35moe::load_moe_expert_group(reader.value(), p, gpu_arena, stream);
+    auto loaded = shelf::qwen35::moe::load_moe_expert_group(reader.value(), p, gpu_arena, stream);
     if (!loaded.ok()) {
         std::printf("FAIL load: %s\n", loaded.status().message().c_str());
         return 1;

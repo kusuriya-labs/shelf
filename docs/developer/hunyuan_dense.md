@@ -39,6 +39,12 @@ Tencent **Hy-MT3-1.8B / Hy-MT3-7B**（`model_type: "hunyuan_v1_dense"`、`archit
    - `hymt_attention` では Q head ごとの CTA が現在位置の K/V を LDS から参照し、KV head を共有する 4 CTA のうち 1 CTA が現在位置をページ表へ追記する。position と sequence slot は実行時にデバイスから読むため HIP Graph と併用できる。追加の GPU アロケーションは行わず、executor の既存 scratch / EXL3 ワークスペースを再利用する。final gather・final norm・6 bit `lm_head`・sampling は標準経路を使う。
    - prefill、複数行、FP8 KV、BF16 重み、値トレースやデバッグ指定時は標準経路を使う。`SHELF_HUNYUAN_DENSE_MEGAKERNEL=0` で無効化できる。計測・検証記録は [../research/20261201/issue54_hymt3_megakernel.md](../research/20261201/issue54_hymt3_megakernel.md) を参照。
 
+## executor 定義
+
+`shelf::hunyuan_dense::build_model_definition` が lowering、`resolve_rope_profile` の
+NTK-Alpha profile、KV geometry、stop token、decode 融合ポリシーを解決する。コンパイルは共通
+`shelf::runtime::plan_executor(ModelDefinition&&, max_sequences)` が行う。
+
 ## サーバー統合
 
 `src/apps/server/shelf_server.py` は `model_type == "hunyuan_v1_dense"` を非 reasoning 翻訳モデルとして扱い、起動時の reasoning template 検査をスキップして `supports_reasoning=False` で `ChatService` を初期化する。これにより `/v1/chat/completions`（通常応答および SSE ストリーミング）の出力が `reasoning_content` へ誤分離されず `content` として返される。

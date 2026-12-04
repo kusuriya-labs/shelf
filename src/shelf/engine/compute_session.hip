@@ -11,10 +11,14 @@
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/private_target_weights.h>
 #include <shelf/models/tp_rank_model.h>
+#include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
+#include <shelf/runtime/local_runtime_prepare.h>
+#include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/spec_decode.h>
@@ -42,56 +46,7 @@ uint32_t ceil_div(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;
 }
 
-struct MemoryPlan {
-    bool auto_mode = false;
-    std::size_t available_bytes = 0;
-    std::size_t arena_capacity = 0;
-    std::size_t target_weights = 0;
-    std::size_t draft_weights = 0;
-    std::size_t drafter_runtime = 0;
-    std::size_t workspace = 0;
-    std::size_t kv = 0;
-    std::size_t prefix = 0;
-    uint32_t kv_tokens = 0;
-    bool prefix_enabled = false;
-    bool measured_left = false;
-    std::size_t left_bytes = 0;
-};
-
-void print_memory_plan(const MemoryPlan& plan, const char* scope = "") {
-    const std::size_t required = plan.target_weights + plan.draft_weights +
-        plan.drafter_runtime + plan.workspace + plan.kv + plan.prefix;
-    const std::size_t derived_left = plan.arena_capacity > required
-        ? plan.arena_capacity - required
-        : 0;
-    const std::size_t left = plan.measured_left ? plan.left_bytes : derived_left;
-    fprintf(stderr,
-            "MEMORY_PLAN mode=%s%s\n"
-            "  target weights    %s\n"
-            "  draft weights     %s\n"
-            "  drafter runtime   %s\n"
-            "  runtime workspace %s\n"
-            "  KV budget         %s (%u tokens)\n"
-            "  prefix cache      %s\n"
-            "  ------------------------------\n"
-            "  required          %s\n"
-            "  available         %s\n"
-            "  arena capacity    %s\n"
-            "  left              %s\n",
-            plan.auto_mode ? "auto" : "fixed",
-            scope,
-            gpu::format_gib(plan.target_weights).c_str(),
-            gpu::format_gib(plan.draft_weights).c_str(),
-            gpu::format_gib(plan.drafter_runtime).c_str(),
-            gpu::format_gib(plan.workspace).c_str(),
-            gpu::format_gib(plan.kv).c_str(), plan.kv_tokens,
-            plan.prefix_enabled ? gpu::format_gib(plan.prefix).c_str() : "0.00 GiB",
-            gpu::format_gib(required).c_str(),
-            gpu::format_gib(plan.available_bytes).c_str(),
-            gpu::format_gib(plan.arena_capacity).c_str(),
-            gpu::format_gib(left).c_str());
-    fflush(stderr);
-}
+using MemoryPlan = runtime::MemoryPlanReport;
 
 void print_host_memory(const std::vector<std::size_t>& embeddings,
                        std::size_t ple_bytes, std::size_t offload_bytes,
@@ -342,31 +297,28 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     }
     const uint32_t num_attn_layers =
         state.model_->effective_attention_layers(effective_loop_depth);
-    const auto gdn_layout = effective_loop_depth > 1u
-        ? runtime::make_gdn_state_layout_local(
-              text_config,
-              state.model_->effective_gdn_layers(effective_loop_depth),
-              static_cast<uint32_t>(text_config.linear_num_key_heads),
-              static_cast<uint32_t>(text_config.linear_num_value_heads))
-        : runtime::make_gdn_state_layout(text_config);
+    const bool no_gdn_state =
+        text_config.declared_model_type == "plamo3" ||
+        text_config.declared_model_type == "hunyuan_v1_dense";
+    const auto gdn_layout = no_gdn_state
+        ? shelf::state::GdnStatePoolLayout{}
+        : (effective_loop_depth > 1u
+               ? shelf::qwen_hybrid::make_gdn_state_layout_local(
+                     text_config,
+                     state.model_->effective_gdn_layers(effective_loop_depth),
+                     static_cast<uint32_t>(text_config.linear_num_key_heads),
+                     static_cast<uint32_t>(text_config.linear_num_value_heads))
+               : shelf::qwen_hybrid::make_gdn_state_layout(text_config));
 
     const uint32_t max_seq = state.config_.max_seq_len;
     const uint32_t max_blocks_per_sequence =
         ceil_div(max_seq + 1, state.config_.page_tokens) + 1;
     const uint32_t max_concurrent = state.config_.max_concurrent_requests;
 
-    auto slot_pool_result =
-        state::SequenceSlotPool::create(*state.arena_, max_concurrent, max_blocks_per_sequence);
-    if (!slot_pool_result.ok()) {
-        return slot_pool_result.status();
-    }
-    state.slot_pool_.emplace(slot_pool_result.release());
-
-    auto gdn_pool_result = state::GdnStatePool::create(*state.arena_, max_concurrent, gdn_layout);
-    if (!gdn_pool_result.ok()) {
-        return gdn_pool_result.status();
-    }
-    state.gdn_pool_.emplace(gdn_pool_result.release());
+    state.local_.bind(state.config_.devices[0], state.stream_, *state.arena_);
+    Status pools = state.local_.create_state_pools(max_concurrent, max_blocks_per_sequence,
+                                                   gdn_layout);
+    if (!pools.ok()) return pools;
     const std::size_t used_after_pools = state.arena_->used();
 
     runtime::PrefixCacheConfig prefix_config;
@@ -417,7 +369,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     exec_config.loop_cd_alpha = state.model_->resolve_loop_cd_alpha(
         effective_loop_depth, state.config_.loop_gate, state.config_.loop_cd_alpha);
 
-    auto exec_plan_res = state.model_->plan_executor(max_concurrent, exec_config);
+    auto definition_res = state.model_->build_model_definition(exec_config);
+    if (!definition_res.ok()) return definition_res.status();
+    auto exec_plan_res = runtime::compile_local_plan(std::move(definition_res.value()),
+                                                     max_concurrent);
     if (!exec_plan_res.ok()) return exec_plan_res.status();
     runtime::ExecutorPlan exec_plan = exec_plan_res.release();
 
@@ -464,7 +419,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     } else if (exec_plan.arena_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = exec_plan.arena_bytes;
     }
-    const std::size_t drafter_total_bytes = drafter_reserve_bytes(*state.gdn_pool_);
+    const std::size_t drafter_total_bytes = drafter_reserve_bytes(state.local_.gdn_pool());
     std::size_t drafter_runtime_bytes = drafter_total_bytes > state.config_.draft_bytes
         ? drafter_total_bytes - state.config_.draft_bytes
         : 0u;
@@ -488,7 +443,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
                 fflush(stderr);
                 return Status::insufficient_memory(
                     "free VRAM after weights cannot hold the required KV and workspace "
-                    "(lower --max-seq-len or --max-concurrent-requests, or disable "
+                    "(lower --max-seq-len or lower --max-concurrent-requests, or disable "
                     "--dflash2-model-dir)",
                     __FILE__, __LINE__);
             }
@@ -507,24 +462,14 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         plan.arena_capacity = state.arena_->capacity();
         plan.target_weights = used_after_weights;
         plan.draft_weights = state.config_.draft_bytes;
-        plan.drafter_runtime = drafter_runtime_bytes;
+        plan.draft_runtime = drafter_runtime_bytes;
         plan.workspace = state.config_.working_set_reserve_bytes;
         plan.kv = kv_bytes;
         plan.kv_tokens = kv_tokens;
-        plan.prefix = prefix_bytes.total() + prefix_capture_bytes;
+        plan.prefix_state = prefix_bytes.total();
+        plan.prefix_capture = prefix_capture_bytes;
         plan.prefix_enabled = state.config_.prefix_cache;
         return plan;
-    };
-
-    auto create_kv_pool = [&](std::size_t pages) -> Status {
-        state.kv_pool_ = std::nullopt;
-        auto result = state::PagedKVPool::create(
-            *state.arena_, static_cast<std::uint32_t>(pages), state.config_.page_tokens,
-            num_attn_layers, kv_heads, head_dim, state.config_.kv_cache_dtype,
-            state.config_.rotg4_kv_format);
-        if (!result.ok()) return result.status();
-        state.kv_pool_.emplace(result.release());
-        return Status::make_ok();
     };
 
     const std::size_t arena_free = state.arena_->capacity() - state.arena_->used();
@@ -541,56 +486,64 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
             drafter_runtime_bytes += bytes;
         }
     }
-    const std::size_t reserved_bytes = base_reserve + state.config_.dflash2_coarse_bytes;
-    if (arena_free <= reserved_bytes) {
-        print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
-        return Status::insufficient_memory(
-            "arena has " + gpu::format_gib(arena_free) + " free after weights but the runtime "
-            "reserves " + gpu::format_gib(reserved_bytes)
-            + " for the prefix state and the drafter weights (raise "
-              "--arena-gib or lower --max-concurrent-requests)",
-            __FILE__, __LINE__);
-    }
-    const uint32_t pages_fit = state::PagedKVPool::pages_for_budget(
-        arena_free - reserved_bytes, state.config_.page_tokens, num_attn_layers,
-        kv_heads, head_dim, state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
 
-    if (pages_fit <= 1u) {
-        print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
-        return Status::insufficient_memory(
-            "arena budget cannot hold any KV page", __FILE__, __LINE__);
-    }
-    const uint32_t fit_pages = pages_fit - 1u;
-    const uint64_t single_request_tokens = static_cast<uint64_t>(max_seq) + 1u;
-    const uint32_t min_context_pages =
-        ceil_div(static_cast<uint32_t>(single_request_tokens), state.config_.page_tokens);
-    if (fit_pages < min_context_pages) {
-        const uint32_t max_supportable = fit_pages * state.config_.page_tokens - 1u;
-        print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
-        return Status::insufficient_memory(
-            "the arena budget fits " + std::to_string(fit_pages * state.config_.page_tokens)
-            + " KV tokens but max_seq_len " + std::to_string(max_seq)
-            + " needs " + std::to_string(single_request_tokens)
-            + " (max supportable max_seq_len " + std::to_string(max_supportable)
-            + " with --arena-gib "
-            + std::to_string(state.startup_available_bytes_ / (1024ull * 1024ull * 1024ull))
-            + ")",
-            __FILE__, __LINE__);
-    }
-    const uint32_t physical_capacity_tokens = fit_pages * state.config_.page_tokens;
-    const uint32_t kv_pool_pages = fit_pages + 1u;
+    runtime::LocalRuntimePrepareRequest prepare_request;
+    prepare_request.plan = std::move(exec_plan);
+    prepare_request.topology = runtime::MemoryTopology::Single;
+    prepare_request.auto_mode = auto_arena;
+    prepare_request.resident_target_weights = used_after_weights;
+    prepare_request.resident_draft_weights = state.config_.draft_bytes;
+    prepare_request.prefix_enabled = state.config_.prefix_cache;
+    prepare_request.draft_runtime_mtp =
+        state.config_.mtp ? drafter_total_bytes : 0u;
+    prepare_request.budget.arena_capacity = state.arena_->capacity();
+    prepare_request.budget.arena_used = state.arena_->used();
+    prepare_request.budget.explicit_workspace_reserve =
+        state.config_.working_set_reserve_bytes;
+    prepare_request.budget.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
+    prepare_request.budget.prefix_capture_bytes = prefix_capture_bytes;
+    prepare_request.budget.draft_runtime_bytes = drafter_total_bytes;
+    prepare_request.budget.optional_reserve_bytes = state.config_.dflash2_coarse_bytes;
+    prepare_request.budget.page_tokens = state.config_.page_tokens;
+    prepare_request.budget.num_attention_layers = num_attn_layers;
+    prepare_request.budget.kv_heads = kv_heads;
+    prepare_request.budget.head_dim = head_dim;
+    prepare_request.budget.dtype = state.config_.kv_cache_dtype;
+    prepare_request.budget.rotg4_format = state.config_.rotg4_kv_format;
+    prepare_request.budget.requested_context_tokens =
+        static_cast<std::uint64_t>(max_seq) + 1u;
 
-    Status kv_status = create_kv_pool(kv_pool_pages);
-    if (!kv_status.ok()) return kv_status;
-    const std::size_t used_after_kv = state.arena_->used();
+    auto prepared = runtime::prepare_local_runtime(std::move(prepare_request));
+    if (!prepared.ok()) {
+        runtime::print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
+        return prepared.status();
+    }
+    const runtime::MemoryBudgetDecision& budget = prepared.value().budget;
+    const uint32_t physical_capacity_tokens = budget.usable_tokens;
+    fprintf(stderr,
+            "MEMORY_PLAN reserve: executor=%s prefix=%s (state %s capture %s) draft=%s "
+            "(mtp %s) spec=%s transport=%s optional=%s safety=%s total=%s\n",
+            gpu::format_gib(budget.reserve.executor).c_str(),
+            gpu::format_gib(budget.reserve.prefix_state + budget.reserve.prefix_capture)
+                .c_str(),
+            gpu::format_gib(budget.reserve.prefix_state).c_str(),
+            gpu::format_gib(budget.reserve.prefix_capture).c_str(),
+            gpu::format_gib(budget.reserve.draft_runtime).c_str(),
+            gpu::format_gib(budget.reserve.mtp).c_str(),
+            gpu::format_gib(budget.reserve.spec).c_str(),
+            gpu::format_gib(budget.reserve.transport).c_str(),
+            gpu::format_gib(budget.reserve.optional).c_str(),
+            gpu::format_gib(budget.reserve.safety).c_str(),
+            gpu::format_gib(budget.future_reserve_bytes).c_str());
+    fflush(stderr);
 
-    const std::size_t executor_before = state.arena_->used();
-    auto exec_result = state.model_->create_executor_from_plan(
-        std::move(exec_plan), *state.slot_pool_, *state.gdn_pool_, *state.kv_pool_,
-        *state.arena_);
-    if (!exec_result.ok()) return exec_result.status();
-    state.executor_ = exec_result.release();
-    const std::size_t executor_bytes = state.arena_->used() - executor_before;
+    auto finalized = runtime::finalize_local_runtime(
+        state.local_, std::move(prepared.value()), max_concurrent, max_blocks_per_sequence,
+        gdn_layout, state.config_.page_tokens, num_attn_layers, kv_heads, head_dim,
+        state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
+    if (!finalized.ok()) return finalized.status();
+    const std::size_t executor_bytes = finalized.value();
+    const std::size_t used_after_kv = state.arena_->used() - executor_bytes;
     if (executor_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = executor_bytes;
     }
@@ -611,7 +564,8 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
-        state.executor_, *state.slot_pool_, *state.gdn_pool_, *state.kv_pool_, batcher_config,
+        state.local_.executor(), state.local_.sequence_pool(), state.local_.gdn_pool(),
+        state.local_.kv_pool(), batcher_config,
         state.stream_);
     if (state.config_.ngram.enabled && !state.config_.draft_config_ready && !state.config_.mtp) {
         const Status ngram_bind = state.batcher_->set_ngram_verify(state.arena_);
@@ -619,7 +573,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     }
 
     if (state.config_.prefix_cache) {
-        auto bindings_res = runtime::make_prefix_state_bindings(state.executor_);
+        auto bindings_res = runtime::make_prefix_state_bindings(state.local_.executor());
         if (!bindings_res.ok()) return bindings_res.status();
         auto prefix_result = runtime::PrefixCache::create(
             *state.arena_, bindings_res.value(), prefix_config);
@@ -630,10 +584,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     }
 
     MemoryPlan final_plan = make_plan(
-        state.kv_pool_->reserved_bytes(), physical_capacity_tokens);
+        state.local_.kv_pool().reserved_bytes(), physical_capacity_tokens);
     final_plan.measured_left = true;
     final_plan.left_bytes = state.arena_->capacity() - state.arena_->used();
-    print_memory_plan(final_plan);
+    runtime::print_memory_plan(final_plan);
 
     const models::HostMemoryBytes host_bytes = state.model_->host_memory_bytes();
     print_host_memory({static_cast<std::size_t>(host_bytes.embedding)},
@@ -734,7 +688,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
     const qwen_hybrid::QwenHybridConfig& text_config = config_result.value();
     auto builder_result = models::select_pipeline_stage_model(state.config_.model_dir);
     if (!builder_result.ok()) return builder_result.status();
-    const auto ranges = qwen_hybrid::even_stage_ranges(
+    const auto ranges = runtime::even_stage_ranges(
         static_cast<std::uint32_t>(text_config.num_hidden_layers),
         static_cast<std::uint32_t>(state.config_.pipeline_parallel));
     if (ranges.size() != state.config_.pipeline_parallel) {
@@ -824,12 +778,20 @@ Status ComputeSession::initialize_pipeline_parallel() {
         std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
 
     runtime::PipelineStageRuntime& stage0 = state.pp_coordinator_->stage(0);
-    const shelf::models::TpRankModel* tp_rank_model =
+    const shelf::runtime::TpRankModel* tp_rank_model =
         stage0.tp() != nullptr ? stage0.tp()->rank(0).rank_model() : nullptr;
+    const shelf::models::TpRankModel* concrete_rank =
+        shelf::models::as_model_tp_rank(tp_rank_model);
+    const auto* concrete_stage =
+        dynamic_cast<const shelf::models::PipelineStageModel*>(&stage0.model());
+    if (concrete_rank == nullptr && concrete_stage == nullptr) {
+        return Status::invalid_state("pipeline stage 0 model is unavailable", __FILE__,
+                                     __LINE__);
+    }
     state.pp_model_ = std::make_unique<models::LoadedModel>(
-        tp_rank_model != nullptr
-            ? models::LoadedModel::borrow_rank_model(*tp_rank_model)
-            : models::LoadedModel::borrow_stage_model(stage0.model()));
+        concrete_rank != nullptr
+            ? models::LoadedModel::borrow_rank_model(*concrete_rank)
+            : models::LoadedModel::borrow_stage_model(*concrete_stage));
     fprintf(stderr,
             "MEMORY_PLAN mode=%s pipeline=%u arena=%s used=%s available=%s\n",
             state.auto_arena_ ? "auto" : "fixed",
@@ -857,7 +819,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
     batcher_config.page_tokens = state.config_.page_tokens;
     batcher_config.sampled_ids_only = state.config_.sampled_ids_only;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
-    batcher_config.eos_token_ids = stage0.hybrid_config().stop_tokens;
+    batcher_config.eos_token_ids = stage0.stop_tokens();
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
@@ -949,12 +911,12 @@ Status ComputeSession::initialize_tensor_parallel() {
                 ? kernel::KVCacheDType::BF16 : state.config_.kv_cache_dtype;
         tp_config.mtp_batch.max_requests =
             state.config_.mtp_serve ? mtp_batch_requests(num_drafts) : 1u;
-        tp_config.mtp_reserve = [](const shelf::models::TpRankModel& model,
-                                   const shelf::qwen_hybrid::QwenHybridConfig& tc,
+        tp_config.mtp_reserve = [](const shelf::runtime::TpRankModel& model,
+                                   const shelf::runtime::mtp::MtpDraftGeometry& geometry,
                                    const runtime::MtpBatchReserveConfig& cfg,
                                    const shelf::state::GdnStatePoolLayout& layout,
                                    uint32_t tp_rank) {
-            return models::mtp_batch_reserve_bytes(model, tc, cfg, layout, tp_rank);
+            return models::mtp_batch_reserve_bytes(model, geometry, cfg, layout, tp_rank);
         };
     }
 
@@ -970,33 +932,32 @@ Status ComputeSession::initialize_tensor_parallel() {
         std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
 
     runtime::TpRankRuntime& rank0 = state.tp_coordinator_->rank(0);
-    state.tp_executor_ = &rank0.executor();
-    state.tp_slots_ = &rank0.sequence_pool();
-    state.tp_gdn_ = &rank0.gdn_pool();
-    state.tp_kv_ = &rank0.kv_pool();
-    state.tp_arena_ = &rank0.arena();
-    state.tp_stream_ = rank0.stream();
+    state.borrowed_local_ = &rank0.local();
 
     for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
         runtime::TpRankRuntime& rank =
             state.tp_coordinator_->rank(static_cast<std::size_t>(r));
         const runtime::TpRankMemoryPlan& rank_plan = rank.memory_plan();
-        MemoryPlan plan;
-        plan.auto_mode = state.auto_arena_;
-        plan.available_bytes = state.startup_available_bytes_;
-        plan.arena_capacity = rank.arena().capacity();
+        MemoryPlan plan = runtime::make_memory_plan_report(
+            rank_plan, rank.arena().capacity(), state.startup_available_bytes_,
+            state.auto_arena_);
         plan.target_weights = rank_plan.target_weights;
         plan.draft_weights = rank_plan.draft_weights;
-        plan.drafter_runtime = rank_plan.drafter_runtime;
+        plan.draft_runtime = rank_plan.draft_runtime;
+        plan.draft_runtime_mtp = rank_plan.draft_runtime_mtp;
         plan.workspace = rank_plan.workspace;
         plan.kv = rank_plan.kv;
         plan.kv_tokens = rank_plan.kv_tokens;
-        plan.prefix = rank_plan.prefix;
+        plan.prefix_state = rank_plan.prefix_state;
+        plan.prefix_capture = rank_plan.prefix_capture;
         plan.prefix_enabled = state.config_.prefix_cache;
         char scope[32];
         std::snprintf(scope, sizeof(scope), " tp=%d rank=%d", state.config_.tp, r);
-        print_memory_plan(plan, scope);
+        runtime::print_memory_plan(plan, scope);
     }
+    const std::uint32_t tp_usable_tokens = state.tp_coordinator_->usable_kv_tokens();
+    fprintf(stderr, "MEMORY_PLAN tp capacity: usable %u tokens on every rank\n",
+            tp_usable_tokens);
 
     runtime::ContinuousBatcherConfig batcher_config;
     batcher_config.max_num_batched_tokens = state.exec_max_tokens_;
@@ -1005,12 +966,12 @@ Status ComputeSession::initialize_tensor_parallel() {
     batcher_config.page_tokens = state.config_.page_tokens;
     batcher_config.sampled_ids_only = state.config_.sampled_ids_only;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
-    batcher_config.eos_token_ids = rank0.hybrid_config().stop_tokens;
+    batcher_config.eos_token_ids = rank0.stop_tokens();
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
-        *state.tp_executor_, *state.tp_slots_, *state.tp_gdn_, *state.tp_kv_, batcher_config,
-        state.tp_stream_);
+        state.executor(), state.slot_pool(), state.gdn_pool(), state.kv_pool(), batcher_config,
+        state.stream());
     state.batcher_->set_tp_batch_hook(state.tp_coordinator_);
     if (state.config_.ngram.enabled && !state.config_.draft_config_ready && !state.config_.mtp) {
         std::vector<runtime::NgramVerifyRankBinding> rank_bindings;
@@ -1046,7 +1007,7 @@ Status ComputeSession::initialize_tensor_parallel() {
                 rank.device_id(), rank.executor().qsa_state_pool.get(),
                 rank.executor().ple_conv_state_pool.get()});
         }
-        auto bindings_res = runtime::make_prefix_state_bindings(*state.tp_executor_);
+        auto bindings_res = runtime::make_prefix_state_bindings(state.executor());
         if (!bindings_res.ok()) return bindings_res.status();
         auto prefix_result = runtime::PrefixCache::create(
             state.arena(), bindings_res.value(), prefix_config, extra_ranks);
@@ -1062,7 +1023,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     std::uint64_t host_ple = 0u;
     std::uint64_t host_offload = 0u;
     for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
-        const shelf::models::TpRankModel* rank_model =
+        const shelf::runtime::TpRankModel* rank_model =
             state.tp_coordinator_->rank(static_cast<std::size_t>(r)).rank_model();
         host_embeddings.push_back(rank_model != nullptr ? rank_model->host_pinned_bytes() : 0u);
         if (rank_model == nullptr) continue;
@@ -1244,43 +1205,37 @@ Status ComputeSession::shutdown() {
     if (state.batcher_ != nullptr) {
         Status st = state.batcher_->cancel_all();
         if (!st.ok() && first_error.ok()) first_error = st;
-    }
-
-    auto exec_st = (state.tp_coordinator_ != nullptr || state.pp_coordinator_ != nullptr)
-                       ? Status::make_ok()
-                       : runtime::executor_shutdown(state.executor_);
-    if (!exec_st.ok() && first_error.ok()) first_error = exec_st;
-
-    if (state.batcher_ != nullptr) {
         state.batcher_->set_prefix_cache(nullptr);
     }
+
     if (state.prefix_cache_.has_value()) {
         Status st = state.prefix_cache_->shutdown();
         if (!st.ok() && first_error.ok()) first_error = st;
         state.prefix_cache_.reset();
     }
-
     state.batcher_.reset();
-    state.tp_executor_ = nullptr;
-    state.tp_slots_ = nullptr;
-    state.tp_gdn_ = nullptr;
-    state.tp_kv_ = nullptr;
-    state.tp_arena_ = nullptr;
-    state.tp_stream_ = nullptr;
-    if (state.tp_coordinator_) {
-        auto st = state.tp_coordinator_->shutdown();
+
+    if (state.tp_coordinator_ != nullptr) {
+        Status st = state.tp_coordinator_->shutdown();
         if (!st.ok() && first_error.ok()) first_error = st;
+        state.tp_coordinator_ = nullptr;
+        state.borrowed_local_ = nullptr;
+        state.tp_group_.reset();
     }
-    state.tp_coordinator_ = nullptr;
-    state.tp_group_.reset();
-    state.pp_model_ = nullptr;
-    state.pp_coordinator_.reset();
+    if (state.pp_coordinator_ != nullptr) {
+        state.pp_model_ = nullptr;
+        state.pp_coordinator_.reset();
+    }
+    Status local_st = state.local_.shutdown();
+    if (!local_st.ok() && first_error.ok()) first_error = local_st;
+    state.model_.reset();
 
     if (state.memory_.has_value()) {
         Status st = state.memory_->shutdown();
         if (!st.ok() && first_error.ok()) first_error = st;
     }
     state.arena_ = nullptr;
+    state.stream_ = nullptr;
 
     state.shutdown_ = true;
     return first_error;

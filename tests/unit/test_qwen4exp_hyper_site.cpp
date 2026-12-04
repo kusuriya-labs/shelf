@@ -1,4 +1,5 @@
-#include <shelf/models/qwen4exp/model/hyper_connection_lowering.h>
+#include <shelf/models/common/emitter.h>
+#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 
@@ -7,10 +8,10 @@
 #include <vector>
 
 namespace rt = shelf::runtime;
-using shelf::qwen4exp::HyperConnectionSiteGeometry;
-using shelf::qwen4exp::HyperConnectionSiteIndices;
-using shelf::qwen4exp::HyperConnectionSiteWeights;
-using shelf::qwen_hybrid::Emitter;
+using ::shelf::qwen_backbone::HyperConnectionSiteGeometry;
+using ::shelf::qwen_backbone::HyperConnectionSiteIndices;
+using ::shelf::qwen_backbone::HyperConnectionSiteWeights;
+using shelf::models::Emitter;
 
 namespace {
 
@@ -96,7 +97,7 @@ Site make_site(bool with_inject) {
     weights.up = &site.up;
     weights.inject = with_inject ? &site.inject : nullptr;
     HyperConnectionSiteIndices indices{w_down, w_up, w_inject};
-    auto emitted = shelf::qwen4exp::emit_hyper_connection_site(
+    auto emitted = ::shelf::qwen_backbone::emit_hyper_connection_site(
         em, geometry, weights, indices, hyper, sublayer, with_inject, "test.");
     if (!emitted.ok()) {
         std::printf("FAIL emit: %s\n", emitted.status().message().c_str());

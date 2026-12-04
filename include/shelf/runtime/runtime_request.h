@@ -5,7 +5,7 @@
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
 #include <shelf/runtime/online_ngram.h>
-#include <shelf/models/common/qwen_hybrid/stop_tokens.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/core/status.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
@@ -144,7 +144,15 @@ enum class CommitAction : uint8_t {
 CommitAction commit_sampled_token(
     RuntimeRequest& request,
     int32_t token,
-    const qwen_hybrid::StopTokens& stop_tokens);
+    const shelf::scheduling::StopTokens& stop_tokens);
+
+// Publishes speculative output tokens that the family decoder already sampled. These
+// tokens are not re-sampled and their stop/max checks were decided by the decoder, so this
+// only records them: it appends to `generated`, advances `generated_tokens`, and tracks the
+// thinking-close token. Kept as one function so MTP, DFlash2 and N-gram callers cannot
+// diverge on whether `generated_tokens` is a counter or `generated.size()`.
+void publish_emitted_tokens(RuntimeRequest& request, const int32_t* tokens,
+                            uint32_t count) noexcept;
 
 bool thinking_budget_enabled(const RuntimeRequest& request) noexcept;
 
@@ -155,8 +163,6 @@ void note_generated_token(RuntimeRequest& request, int32_t token) noexcept;
 int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept;
 
 CommitAction commit_final_prefill_without_sample(RuntimeRequest& request);
-
-Status record_sampled_token(RuntimeRequest& request, int32_t token);
 
 }
 }

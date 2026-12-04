@@ -121,7 +121,7 @@ Status build_host_execution_context(
     const bool first_stage = !stage_enabled || executor.config.stage.first();
     const bool last_stage = !stage_enabled ||
         executor.config.stage.last(static_cast<std::uint32_t>(
-            executor.model.config->num_hidden_layers));
+            executor.model.geometry.num_layers));
     auto* pipeline_in = executor.pipeline_input_hidden.data<void>();
     for (uint32_t i = 0; i < program.external_input_count; ++i) {
         if (i == 0u) {
@@ -199,7 +199,7 @@ Status build_host_execution_context(
     ctx.batch_context = executor.batch_context;
     ctx.value_trace = executor.value_trace;
     ctx.role = role;
-    ctx.hunyuan_dense = executor.model.config->declared_model_type == "hunyuan_v1_dense";
+    ctx.hunyuan_dense = executor.config.hunyuan_decode_fusion;
     ctx.tp_graph_replay_only = options.tp_graph_replay_only;
     ctx.spec.gdn_spec_history = options.gdn_spec_history;
     ctx.spec.gdn_compact = options.gdn_compact;
@@ -566,13 +566,13 @@ Status launch_program_run(
         ctx.tp_segment_graphs = nullptr;
     } else {
         bool launched = false;
-        if (!dump_layers && executor.model.config->declared_model_type == "plamo3") {
+        if (!dump_layers && executor.config.plamo_megakernel) {
             auto result = ::shelf::execution::try_plamo3_megakernel(program, ctx, stream);
             if (!result.ok()) return result.status();
             launched = result.value();
-        } else if (!dump_layers) {
+        } else if (!dump_layers && executor.config.qwen4_35b_megakernel) {
             auto result = ::shelf::execution::try_qwen4_35b_megakernel(
-                executor.model.config->declared_model_type, program, ctx, stream);
+                program, ctx, stream);
             if (!result.ok()) return result.status();
             launched = result.value();
         }
@@ -708,7 +708,7 @@ static bool attention_plan_key_for(
     const bool first_stage = !stage_enabled || executor.config.stage.first();
     const bool last_stage = !stage_enabled ||
         executor.config.stage.last(static_cast<std::uint32_t>(
-            executor.model.config->num_hidden_layers));
+            executor.model.geometry.num_layers));
     auto* pipeline_in = executor.pipeline_input_hidden.data<void>();
     for (uint32_t i = 0; i < program.external_input_count; ++i) {
         if (i == 0u) {
@@ -1178,7 +1178,7 @@ Result<PendingBatch> submit_co_batch(
     const bool stage_enabled = executor.config.stage.enabled;
     const bool last_stage = !stage_enabled ||
         executor.config.stage.last(static_cast<std::uint32_t>(
-            executor.model.config->num_hidden_layers));
+            executor.model.geometry.num_layers));
     if (!last_stage) {
         if (N > 0) {
             auto hidden_slice = executor.pipeline_output_hidden.slice(0, 0, N);
@@ -1278,11 +1278,8 @@ Result<PendingBatch> submit_co_batch(
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         options.gdn_spec_history.recurrent_history == nullptr && !compact_history;
     const char* verify_graph_env = std::getenv("SHELF_GRAPH_VERIFY");
-    const std::string& declared_type = executor.model.config->declared_model_type;
     const bool dflash_target =
-        (declared_type == "qwen3_5" || declared_type == "qwen3_5_text" ||
-         declared_type == "qwen3_5_qsa" || declared_type == "qwen3_5_moe" ||
-         declared_type == "qwen3_5_moe_text") &&
+        executor.config.default_verify_graph_cache &&
         executor.config.target_hidden_tap_count != 0u;
     const bool use_verify_slot_cache = dflash_target || options.use_verify_graph;
     const bool verify_graph_enabled = verify_graph_env == nullptr
@@ -1310,7 +1307,7 @@ Result<PendingBatch> submit_co_batch(
         !dflash_verify || N == 4u || N == 8u || N == 10u || N == 16u;
     const bool use_batch_graph_cache =
         !dflash_verify && (R > 1u || (verify_graph && options.use_verify_graph));
-    const bool plamo = executor.model.config->declared_model_type == "plamo3";
+    const bool plamo = executor.config.plamo_hip_graph;
     const char* plamo_graph_env = std::getenv("SHELF_PLAMO_HIP_GRAPH");
     const bool plamo_graph_enabled = plamo_graph_env == nullptr ||
         (plamo_graph_env[0] != '\0' && std::strcmp(plamo_graph_env, "0") != 0);
@@ -1323,9 +1320,9 @@ Result<PendingBatch> submit_co_batch(
         return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
     }();
     const bool qwen4_35b_batch_eligible =
+        executor.config.qwen4_35b_megakernel &&
         executor.config.target_hidden_tap_count == 0u &&
-        ::shelf::execution::qwen4_35b_megakernel_eligible(
-            executor.model.config->declared_model_type, ctx);
+        ::shelf::execution::qwen4_35b_megakernel_eligible(ctx);
     uint64_t graph_qwen4_35b_fingerprint = 0u;
     bool graph_qwen4_35b_megakernel = false;
     if (qwen4_35b_batch_eligible && program != nullptr) {
@@ -1333,8 +1330,7 @@ Result<PendingBatch> submit_co_batch(
             ::shelf::execution::qwen4_35b_megakernel_program_fingerprint(*program, ctx);
         graph_qwen4_35b_megakernel =
             ::shelf::execution::qwen4_35b_megakernel_graph_compatible(
-                executor.model.config->declared_model_type, *program, ctx,
-                graph_qwen4_35b_fingerprint);
+                *program, ctx, graph_qwen4_35b_fingerprint);
     }
     const Status live_plan_scratch_status =
         ::shelf::execution::validate_program_plan_scratch(*program, ctx);
@@ -1417,7 +1413,7 @@ Result<PendingBatch> submit_co_batch(
     const uint64_t live_ext_staging_bytes =
         has_external_input_cfg ? static_cast<uint64_t>(executor.external_input_staging_bytes) : 0ull;
     const uint64_t bitmask_words =
-        (static_cast<uint64_t>(executor.model.config->vocab_size) + 31ull) / 32ull;
+        (static_cast<uint64_t>(executor.model.geometry.vocab_size) + 31ull) / 32ull;
     const uint64_t bitmask_alloc_bytes =
         bitmask_words * executor.config.max_scheduled_output_rows * sizeof(uint32_t);
     auto slot_executor_buffers_match = [&](const GraphCacheSlot& s, bool same_program) -> bool {
@@ -1574,7 +1570,7 @@ Result<PendingBatch> submit_co_batch(
     const bool graph_plamo_megakernel =
         plamo && ::shelf::execution::plamo3_megakernel_eligible(ctx);
     if (graph_active && prep.has_token_bitmask) {
-        const size_t words = (static_cast<size_t>(executor.model.config->vocab_size) + 31u) / 32u;
+        const size_t words = (static_cast<size_t>(executor.model.geometry.vocab_size) + 31u) / 32u;
         for (uint32_t i = 0; i < R; ++i) {
             const auto& sampling = staging[i].sampling;
             if (sampling.token_bitmask != nullptr && sampling.token_bitmask_row_stride != 0u &&
@@ -1631,7 +1627,7 @@ Result<PendingBatch> submit_co_batch(
             return Status::make_ok();
         {
             const std::size_t expected =
-                static_cast<std::size_t>(N) * executor.model.config->hidden_size;
+                static_cast<std::size_t>(N) * executor.model.geometry.hidden_size;
             const char* ple_timing_env = std::getenv("SHELF_PLE_TIMING");
             const bool ple_timing =
                 ple_timing_env != nullptr && ple_timing_env[0] != '0';
@@ -1708,7 +1704,7 @@ Result<PendingBatch> submit_co_batch(
 
         if (has_external_input) {
             const std::size_t expected =
-                static_cast<std::size_t>(N) * executor.model.config->hidden_size;
+                static_cast<std::size_t>(N) * executor.model.geometry.hidden_size;
             const bf16_t* staging = static_cast<const bf16_t*>(executor.external_input_staging);
             const bf16_t* src = staging;
             const hipError_t copy_error =
@@ -2821,8 +2817,9 @@ Result<ExecutorPlan> plan_executor(
             "max_batch_rows and max_scheduled_requests must be > 0",
             __FILE__, __LINE__);
     }
-    if (input.model.config == nullptr) {
-        return Status::invalid_argument("model config must be non-null", __FILE__, __LINE__);
+    if (input.model.geometry.hidden_size == 0u || input.model.geometry.vocab_size == 0u ||
+        input.model.geometry.num_layers == 0u) {
+        return Status::invalid_argument("model geometry must be resolved", __FILE__, __LINE__);
     }
     if (config.target_hidden_tap_count > kMaxTargetHiddenTaps) {
         return Status::invalid_argument(
@@ -2833,9 +2830,7 @@ Result<ExecutorPlan> plan_executor(
             "third external input needs external_mask_bytes", __FILE__, __LINE__);
     }
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = *input.model.config;
-    const uint32_t rope_dim = static_cast<uint32_t>(
-        static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
+    const uint32_t rope_dim = config.rope.rotary_dim;
     if (rope_dim < 2u || rope_dim > 256u || (rope_dim & 1u) != 0u) {
         return Status::invalid_argument("unsupported RoPE dimension", __FILE__, __LINE__);
     }
@@ -2859,10 +2854,10 @@ Result<ExecutorPlan> plan_executor(
         }
     }
 
-    const std::size_t H = tc.hidden_size;
+    const std::size_t H = input.model.geometry.hidden_size;
     const std::size_t H_pipeline =
         config.pipeline_hidden_width != 0u ? config.pipeline_hidden_width : H;
-    const std::size_t V = tc.vocab_size;
+    const std::size_t V = input.model.geometry.vocab_size;
     std::size_t logits_width = V;
     if (input.lowered.graph.external_outputs.size() >= 2u) {
         const std::uint32_t eo_width =
@@ -2885,8 +2880,7 @@ Result<ExecutorPlan> plan_executor(
     if (MO > N) MO = N;
 
     const bool stage_enabled = config.stage.enabled;
-    const std::uint32_t num_layers =
-        static_cast<std::uint32_t>(tc.num_hidden_layers);
+    const std::uint32_t num_layers = input.model.geometry.num_layers;
     const bool first_stage = !stage_enabled || config.stage.first();
     const bool last_stage = !stage_enabled || config.stage.last(num_layers);
 
@@ -3144,6 +3138,15 @@ Result<ExecutorPlan> plan_executor(
     return plan;
 }
 
+Result<ExecutorPlan> plan_executor(ModelDefinition&& definition, uint32_t max_sequences) {
+    ExecutorConfig config = std::move(definition.config);
+    auto post_create = std::move(definition.post_create);
+    auto plan_res = plan_executor(std::move(definition.input), max_sequences, config);
+    if (!plan_res.ok()) return plan_res.status();
+    plan_res.value().post_create = std::move(post_create);
+    return plan_res;
+}
+
 Result<Executor> create_executor_from_plan(
     ExecutorPlan&& plan,
     SequenceSlotPool& sequence_pool,
@@ -3210,15 +3213,14 @@ Result<Executor> create_executor_from_plan(
         }
     }
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = *plan.model.config;
-    if (kv_pool.dtype() == KVCacheDType::ROTG4 && tc.attention_head_dim != 256u) {
+    const std::uint32_t kv_head_dim = plan.config.kv.head_dim;
+    if (kv_pool.dtype() == KVCacheDType::ROTG4 && kv_head_dim != 256u) {
         return Status::unsupported(
             "RotG4 KV cache requires head_dim 256",
             __FILE__, __LINE__);
     }
     if (config.validate_geometry) {
-        Status status = config.validate_geometry(
-            tc, config.tp, config.stage, gdn_state_pool.layout(), kv_pool);
+        Status status = config.validate_geometry(gdn_state_pool.layout(), kv_pool);
         if (!status.ok()) return status;
     }
     const bool needs_think_state = config.loop_depth > 1u && config.loop_cd_alpha != 0.0f &&
@@ -3230,7 +3232,7 @@ Result<Executor> create_executor_from_plan(
             __FILE__, __LINE__);
     }
 
-    const std::size_t H = tc.hidden_size;
+    const std::size_t H = plan.model.geometry.hidden_size;
     const std::size_t H_pipeline = plan.pipeline_hidden_width;
     const std::size_t logits_width = plan.logits_width;
     const uint32_t N = plan.max_batch_rows;
@@ -3543,7 +3545,7 @@ Result<Executor> create_executor_from_plan(
             const auto& profile = config.rope_profiles.empty()
                 ? config.rope_profile : config.rope_profiles[i];
             float rope_theta = config.rope_profiles.empty()
-                ? tc.rope_theta : static_cast<float>(profile.theta);
+                ? config.rope.legacy_theta : static_cast<float>(profile.theta);
             if (rope_theta <= 0.0f) rope_theta = 10000000.0f;
             if (profile.type == EffectiveRopeProfile::Type::NtkAlpha) {
                 const double ntk_exp =
@@ -3788,6 +3790,18 @@ Result<Executor> create_executor(
     gpu::GpuArena& arena,
     const ExecutorConfig& config) {
     auto plan_res = plan_executor(std::move(input), sequence_pool.max_sequences(), config);
+    if (!plan_res.ok()) return plan_res.status();
+    return create_executor_from_plan(
+        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
+}
+
+Result<Executor> create_executor(
+    ModelDefinition&& definition,
+    SequenceSlotPool& sequence_pool,
+    GdnStatePool& gdn_state_pool,
+    PagedKVPool& kv_pool,
+    gpu::GpuArena& arena) {
+    auto plan_res = plan_executor(std::move(definition), sequence_pool.max_sequences());
     if (!plan_res.ok()) return plan_res.status();
     return create_executor_from_plan(
         plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);

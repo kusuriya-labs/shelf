@@ -71,14 +71,48 @@ Status spec_greedy_accept(
     return Status::make_ok();
 }
 
+Status spec_tree_decision(const std::vector<int32_t>& tokens, const DFlash2TreeWalk& walk,
+                          uint32_t drafts, SpecVerifyResult& out) {
+    if (walk.rows.empty()) {
+        return Status::invalid_argument("spec_tree_decision walk has no anchor", __FILE__,
+                                        __LINE__);
+    }
+    for (const uint32_t row : walk.rows) {
+        if (row >= tokens.size()) {
+            return Status::invalid_argument("spec_tree_decision row out of range", __FILE__,
+                                            __LINE__);
+        }
+    }
+    out = SpecVerifyResult{};
+    out.num_drafts = drafts;
+    const uint32_t accepted = static_cast<uint32_t>(walk.rows.size() - 1u);
+    out.num_accepted_drafts = accepted;
+    out.emitted_tokens.reserve(static_cast<std::size_t>(accepted) + 1u);
+    for (std::size_t i = 1u; i < walk.rows.size(); ++i) {
+        out.emitted_tokens.push_back(tokens[walk.rows[i]]);
+    }
+    out.emitted_tokens.push_back(walk.correction);
+    if (accepted == drafts) {
+        out.bonus_token_valid = true;
+        out.bonus_token = walk.correction;
+    } else {
+        out.first_reject_index = accepted;
+        out.correction_valid = true;
+        out.correction_token = walk.correction;
+    }
+    out.num_emitted_tokens = static_cast<uint32_t>(out.emitted_tokens.size());
+    out.num_committed_target_tokens = accepted + 1u;
+    return Status::make_ok();
+}
+
 bool spec_bound_result(SpecVerifyResult& result, uint32_t remaining_tokens,
-                       const qwen_hybrid::StopTokens& stop_tokens) {
+                       const shelf::scheduling::StopTokens& stop_tokens) {
     const uint32_t limit = std::min(remaining_tokens,
         static_cast<uint32_t>(result.emitted_tokens.size()));
     uint32_t count = limit;
     bool stopped = false;
     for (uint32_t i = 0u; i < limit; ++i) {
-        if (qwen_hybrid::is_stop_token(stop_tokens, result.emitted_tokens[i])) {
+        if (shelf::scheduling::is_stop_token(stop_tokens, result.emitted_tokens[i])) {
             count = i + 1u;
             stopped = true;
             break;

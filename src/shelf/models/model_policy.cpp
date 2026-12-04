@@ -1,4 +1,5 @@
 #include <shelf/models/model_policy.h>
+#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/loaded_model.h>
@@ -6,8 +7,9 @@
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/models/common/qwen4_hybrid/config.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/tp_rank_model.h>
 
 #include <algorithm>
@@ -186,14 +188,14 @@ Status validate_model_runtime_options(const ModelRuntimeRequest& request,
 
 std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass model_class) {
     if (model_class != ModelClass::Qwen4Exp && model_class != ModelClass::Qwen4Moe) return 0u;
-    auto config = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
+    auto config = shelf::qwen4::read_qwen4_text_config(model_dir);
     if (!config.ok()) return 0u;
     return static_cast<std::uint32_t>(config.value().hc_count * config.value().hidden_size);
 }
 
 std::size_t mtp_batch_reserve_bytes(
-    const TpRankModel& model,
-    const qwen_hybrid::QwenHybridConfig& text_config,
+    const runtime::TpRankModel& model,
+    const runtime::mtp::MtpDraftGeometry& draft_geometry,
     const runtime::MtpBatchReserveConfig& config,
     const state::GdnStatePoolLayout& layout,
     std::uint32_t tp_rank) {
@@ -205,7 +207,9 @@ std::size_t mtp_batch_reserve_bytes(
     options.window_tokens = config.window_tokens;
     options.sink_tokens = config.sink_tokens;
     options.kv_dtype = config.kv_dtype;
-    if (model.qwen4exp_model() != nullptr && !model.qwen4exp_model()->weights().mtp.present) {
+    const auto* concrete = as_model_tp_rank(&model);
+    if (concrete != nullptr && concrete->qwen4exp_model() != nullptr &&
+        !concrete->qwen4exp_model()->weights().mtp.present) {
         return std::size_t{0};
     }
     std::size_t drafter_bytes = 0u;
@@ -221,7 +225,7 @@ std::size_t mtp_batch_reserve_bytes(
         const std::uint32_t batch_rows = std::max(
             options.max_batch_rows, config.max_requests * (options.num_drafts + 1u));
         drafter_bytes = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-            text_config, options, model.token_row_ffn_size(),
+            draft_geometry, options, model.token_row_ffn_size(),
             model.mtp_grouped_reserve_bytes(batch_rows, options.max_seq_len + 1u),
             model.uses_exl3_linear(), model.mtp_exl3_linear_shape(),
             config.max_requests);
@@ -234,7 +238,7 @@ std::size_t mtp_batch_reserve_bytes(
         }
     } else if (tp_rank == 0u) {
         drafter_bytes = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-            text_config, options, model.token_row_ffn_size(),
+            draft_geometry, options, model.token_row_ffn_size(),
             model.mtp_grouped_reserve_bytes(
                 shelf::runtime::mtp::mtp_drafter_rows(options),
                 options.max_seq_len + 1u),

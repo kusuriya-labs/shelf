@@ -1,4 +1,4 @@
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/stream_bridge.h>
 #include <hip/hip_runtime.h>
 
@@ -17,17 +17,17 @@ void check(bool cond, const char* name) {
     }
 }
 
-void seed_host_state(::shelf::qwen35::Executor& ex) {
+void seed_host_state(::shelf::runtime::Executor& ex) {
     ex.stochastic_topk_partitions = 5u;
     ex.stochastic_topk_scratch_bytes = 4096u;
 }
 
-void check_moved_host_state(const ::shelf::qwen35::Executor& ex, const char* tag) {
+void check_moved_host_state(const ::shelf::runtime::Executor& ex, const char* tag) {
     check(ex.stochastic_topk_partitions == 5u, tag);
     check(ex.stochastic_topk_scratch_bytes == 4096u, tag);
 }
 
-void check_cleared_host_state(const ::shelf::qwen35::Executor& ex, const char* tag) {
+void check_cleared_host_state(const ::shelf::runtime::Executor& ex, const char* tag) {
     check(ex.stochastic_topk_partitions == 0u, tag);
     check(ex.stochastic_topk_scratch_bytes == 0u, tag);
 }
@@ -47,10 +47,10 @@ int main() {
     }
 
     {
-        ::shelf::qwen35::Executor src;
+        ::shelf::runtime::Executor src;
         src.completion_signal = signal.release();
         seed_host_state(src);
-        ::shelf::qwen35::Executor dst;
+        ::shelf::runtime::Executor dst;
         dst = std::move(src);
 
         check(dst.completion_signal.device_ptr != nullptr,
@@ -64,9 +64,9 @@ int main() {
         check_moved_host_state(dst, "move assignment carries host state");
         check_cleared_host_state(src, "move assignment clears source host state");
 
-        const ::shelf::Status dst_st = ::shelf::qwen35::executor_shutdown(dst);
+        const ::shelf::Status dst_st = ::shelf::runtime::executor_shutdown(dst);
         check(dst_st.ok(), "destination shutdown");
-        const ::shelf::Status src_st = ::shelf::qwen35::executor_shutdown(src);
+        const ::shelf::Status src_st = ::shelf::runtime::executor_shutdown(src);
         check(src_st.ok(), "source shutdown");
     }
 
@@ -76,19 +76,19 @@ int main() {
             std::printf("signal2 alloc failed: %s\n", signal2.status().message().c_str());
             return 1;
         }
-        ::shelf::qwen35::Executor src;
+        ::shelf::runtime::Executor src;
         src.completion_signal = signal2.release();
         seed_host_state(src);
-        ::shelf::qwen35::Executor dst(std::move(src));
+        ::shelf::runtime::Executor dst(std::move(src));
 
         check(dst.completion_signal.bytes == 64u,
               "move constructor keeps signal bytes");
         check_moved_host_state(dst, "move constructor carries host state");
         check_cleared_host_state(src, "move constructor clears source host state");
 
-        const ::shelf::Status dst_st = ::shelf::qwen35::executor_shutdown(dst);
+        const ::shelf::Status dst_st = ::shelf::runtime::executor_shutdown(dst);
         check(dst_st.ok(), "ctor destination shutdown");
-        const ::shelf::Status src_st = ::shelf::qwen35::executor_shutdown(src);
+        const ::shelf::Status src_st = ::shelf::runtime::executor_shutdown(src);
         check(src_st.ok(), "ctor source shutdown");
     }
 

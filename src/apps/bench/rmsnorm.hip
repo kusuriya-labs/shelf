@@ -9,7 +9,7 @@
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/graph/primitive_node.h>
-#include <shelf/models/qwen35/runtime/selector_types.h>
+#include <shelf/runtime/selector_types.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <cstdio>

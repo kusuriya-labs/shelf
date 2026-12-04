@@ -5,7 +5,7 @@ Qwen3.5 の推論を実際に走らせる、ホスト側ランタイムから GP
 
 コード:
 
-- `src/shelf/models/qwen35/runtime/executor.hip`
+- `src/shelf/runtime/executor.hip`
 - `src/shelf/inference/execution/program_executor.hip`
 - `src/shelf/inference/execution/optimized_dispatch.hip`
 - `src/shelf/kernels/correctness/model_dispatch_correctness.hip`
@@ -84,10 +84,13 @@ graph に Sigmoid が現れないこと）を固定する。
 
 ---
 
-## 2. 初期化経路（`plan_model_executor` / `create_executor_from_plan` / `create_model_executor`）
+## 2. 初期化経路（`build_model_definition` / `plan_model_executor` / `create_executor_from_plan` / `create_model_executor`）
 
-- `Result<ExecutorPlan> plan_model_executor(const Qwen35Model&, const ExecutorConfig&)`
-  （host 上の graph lowering と `build_program_set` のみを行い、`arena_bytes` を確定する）
+- `Result<ModelDefinition> build_model_definition(const Qwen35Model&, const ExecutorConfig&)`
+  （family の graph lowering と、解決済み `ExecutorConfig` の確定だけを行う）
+- `Result<ExecutorPlan> plan_model_executor(const Qwen35Model&, uint32_t, const ExecutorConfig&)`
+  （`build_model_definition` の結果を共通 `plan_executor(ModelDefinition&&, uint32_t)` に渡し、
+  host 上の `build_program_set` と `arena_bytes` の確定を行う）
 - `Result<Executor> create_executor_from_plan(const ExecutorPlan&, const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&)`
   （KV pool 確定後に GPU / arena を確保する）
 - `Result<Executor> create_model_executor(const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&, const ExecutorConfig&)`
@@ -500,7 +503,7 @@ Qwen35 の top-level load path は partition plan を
 
 ### 初期化 / バッチ
 
-- `src/shelf/models/qwen35/runtime/executor.hip`
+- `src/shelf/runtime/executor.hip`
   - `create_model_executor`
   - `submit_co_batch`
   - `complete_batch`

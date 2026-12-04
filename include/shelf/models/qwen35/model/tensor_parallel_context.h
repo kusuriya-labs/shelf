@@ -11,7 +11,7 @@ namespace qwen35 {
 
 // The rank geometry a dense model runs with. The shared fields come from the hybrid
 // backbone context; the dense FFN width is the one extra term.
-using Qwen35TensorParallelContext = shelf::qwen_hybrid::TensorParallelContext;
+using Qwen35TensorParallelContext = shelf::runtime::TensorParallelContext;
 
 Result<Qwen35TensorParallelContext> make_qwen35_tensor_parallel_context(
     const Qwen35TextConfig& config,

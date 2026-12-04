@@ -69,6 +69,12 @@ greedy token 列は M2 と一致した。218 token の英語段落では 246 tok
 prefill 1187.7 ms、decode 226.94 token/s。演算別内訳、テストと精度の条件は
 [調査記録](../research/20261111/plamo3_translate.md)を参照。
 
+## executor 定義
+
+`shelf::plamo3::build_model_definition` が lowering、local / full の RoPE profile、KV geometry、
+stop token、megakernel と HIP graph の実行ポリシーを解決する。コンパイルは共通
+`shelf::runtime::plan_executor(ModelDefinition&&, max_sequences)` が行う。
+
 ## EXL3-INT8 の実行経路
 
 HF EXL3 checkpoint では、変換器が結合 QKV と gate/up を個別の

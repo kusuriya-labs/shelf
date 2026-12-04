@@ -1,8 +1,10 @@
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/paged_sequence_state.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/qwen4exp/runtime/ple_input.h>
-#include <shelf/models/qwen4exp/weights/ple_table.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
+#include <shelf/models/qwen4/model/ple_geometry.h>
+#include <shelf/models/common/qwen_backbone/ple/input.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -15,9 +17,9 @@
 namespace {
 
 using shelf::bf16_t;
-using shelf::qwen4exp::PleInputRuntime;
-using shelf::qwen4exp::PleTable;
-using shelf::qwen4exp::Qwen4ExpTextConfig;
+using shelf::qwen_backbone::PleInputRuntime;
+using shelf::qwen_backbone::PleTable;
+using shelf::qwen4::Qwen4TextConfig;
 using shelf::scheduling::ScheduledBatch;
 using shelf::scheduling::ScheduledRequest;
 using shelf::scheduling::TokenIdsLocation;
@@ -154,19 +156,24 @@ int main(int argc, char** argv) {
     }
     if (const char* env = std::getenv("SHELF_QWEN4EXP_MODEL_DIR")) model_dir = env;
 
-    auto config_result = shelf::qwen4exp::read_qwen4exp_text_config(model_dir);
+    auto config_result = shelf::qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) {
         std::fprintf(stderr, "SKIP: config not readable at %s: %s\n", model_dir.c_str(),
                      config_result.status().message().c_str());
         return 77;
     }
-    const Qwen4ExpTextConfig& config = config_result.value();
+    const Qwen4TextConfig& config = config_result.value();
     const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
     const std::uint32_t ngram_size = static_cast<std::uint32_t>(config.ple.ngram_size);
     const int32_t eos = config.ple.eos_token_id;
     const int32_t vocab = static_cast<int32_t>(config.vocab_size);
 
-    auto ple_result = PleTable::load(model_dir, config);
+    auto geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
+    if (!geometry.ok()) {
+        std::printf("geometry: %s\n", geometry.status().message().c_str());
+        return 1;
+    }
+    auto ple_result = PleTable::load(model_dir, geometry.value());
     if (!ple_result.ok()) {
         std::fprintf(stderr, "SKIP: PLE table not loadable at %s: %s\n", model_dir.c_str(),
                      ple_result.status().message().c_str());

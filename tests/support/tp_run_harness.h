@@ -1,12 +1,15 @@
 #pragma once
 
 
+#include "model_executor.h"
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/inference/execution/program_executor.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -28,8 +31,8 @@ namespace tp_harness {
 
 namespace gpu = shelf::gpu;
 
-using shelf::qwen35::Executor;
-using shelf::qwen35::ExecutorConfig;
+using ::shelf::runtime::Executor;
+using ::shelf::runtime::ExecutorConfig;
 using shelf::state::GdnStatePool;
 using shelf::state::GdnStatePoolLayout;
 using shelf::kernel::KVCacheDType;
@@ -39,16 +42,16 @@ using shelf::qwen35::Qwen35Model;
 using shelf::qwen35::Qwen35ModelWeights;
 using shelf::qwen35::Qwen35TextConfig;
 using shelf::state::SequenceSlotPool;
-using shelf::qwen35::create_model_executor;
-using shelf::qwen35::executor_shutdown;
+using shelf_test::create_model_executor;
+using ::shelf::runtime::executor_shutdown;
 using shelf::runtime::ContinuousBatcher;
 using shelf::runtime::ContinuousBatcherConfig;
 using shelf::runtime::RuntimeRequest;
 using shelf::runtime::TpCoordinator;
-using shelf::qwen35::runtime::build_dense_tp_rank_model;
+using shelf::qwen35::build_tp_rank_model;
 using shelf::runtime::TpCoordinatorConfig;
 using shelf::runtime::TpRankRuntime;
-using shelf::qwen35::kMaxTargetHiddenTaps;
+using ::shelf::runtime::kMaxTargetHiddenTaps;
 using shelf::runtime::ValueTraceSink;
 
 inline std::vector<int> tp_devices_from_env() {
@@ -425,7 +428,7 @@ inline RunResult run_tp2(const RunOptions& opts) {
         std::min<std::size_t>(opts.taps.size(), static_cast<std::size_t>(kMaxTargetHiddenTaps)));
     config.load_options.verify_quantized_payload_crc = opts.verify_crc;
 
-    config.build_rank_model = &build_dense_tp_rank_model;
+    config.build_rank_model = &build_tp_rank_model;
     auto memory_result = gpu::GpuMemoryManager::create(config.devices, opts.arena_bytes);
     if (!memory_result.ok()) {
         result.error = "tp2 memory manager: " + memory_result.status().message();
@@ -445,7 +448,7 @@ inline RunResult run_tp2(const RunOptions& opts) {
     TpRankRuntime& rank1 = coordinator->rank(1);
 
     {
-        const Qwen35ModelWeights& weights = rank0.rank_model()->dense_model()->weights();
+        const Qwen35ModelWeights& weights = shelf::models::as_model_tp_rank(rank0.rank_model())->dense_model()->weights();
         if (!weights.layers.empty()) {
             result.gate_rows = weights.layers[0].ffn.gate.rows;
             result.down_cols = weights.layers[0].ffn.down.cols;
@@ -462,7 +465,7 @@ inline RunResult run_tp2(const RunOptions& opts) {
 
     ContinuousBatcher batcher(rank0.executor(), rank0.sequence_pool(), rank0.gdn_pool(),
                               rank0.kv_pool(),
-                              batcher_config(rank0.rank_model()->dense_model()->text_config(), opts),
+                              batcher_config(shelf::models::as_model_tp_rank(rank0.rank_model())->dense_model()->text_config(), opts),
                               rank0.stream());
     batcher.set_tp_batch_hook(coordinator.get());
 

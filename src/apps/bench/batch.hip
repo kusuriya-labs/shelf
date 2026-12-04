@@ -1,11 +1,13 @@
+#include "executor_build.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/tp_rank_model.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
+#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
@@ -140,7 +142,7 @@ struct RunResult {
     bool ok = false;
 };
 
-RunResult run_pass(shelf::qwen35::Executor& executor,
+RunResult run_pass(::shelf::runtime::Executor& executor,
                    shelf::state::SequenceSlotPool& seq_pool,
                    shelf::state::GdnStatePool& gdn_pool,
                    shelf::state::PagedKVPool& kv_pool,
@@ -246,7 +248,7 @@ int run_batch(int argc, char** argv) {
         ? static_cast<uint32_t>(opts.max_sched_tokens)
         : static_cast<uint32_t>(opts.prefix_tokens);
 
-    shelf::qwen35::ExecutorConfig exec_config;
+    ::shelf::runtime::ExecutorConfig exec_config;
     exec_config.max_batch_rows = sched_tokens;
     exec_config.max_scheduled_requests = 1;
 
@@ -257,13 +259,13 @@ int run_batch(int argc, char** argv) {
     std::unique_ptr<shelf::state::SequenceSlotPool> tp1_seq_pool;
     std::unique_ptr<shelf::state::GdnStatePool> tp1_gdn_pool;
     std::unique_ptr<shelf::state::PagedKVPool> tp1_kv_pool;
-    std::unique_ptr<shelf::qwen35::Executor> tp1_executor;
+    std::unique_ptr<::shelf::runtime::Executor> tp1_executor;
     std::unique_ptr<shelf::gpu::GpuMemoryManager> tp_memory;
-    std::unique_ptr<shelf::qwen35::runtime::TpCoordinator> tp_coordinator;
+    std::unique_ptr<::shelf::runtime::TpCoordinator> tp_coordinator;
     shelf::state::SequenceSlotPool* seq_pool = nullptr;
     shelf::state::GdnStatePool* gdn_pool = nullptr;
     shelf::state::PagedKVPool* kv_pool = nullptr;
-    shelf::qwen35::Executor* executor = nullptr;
+    ::shelf::runtime::Executor* executor = nullptr;
 
     if (opts.tp == 1) {
         if (hipStreamCreate(&stream) != hipSuccess) return 1;
@@ -313,7 +315,7 @@ int run_batch(int argc, char** argv) {
             std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
         kv_pool = tp1_kv_pool.get();
 
-        auto exec_result = tp1_model->create_executor(
+        auto exec_result = shelf_bench::build_executor(*tp1_model, 
             *seq_pool, *gdn_pool, *kv_pool, *tp1_arena, exec_config);
         if (!exec_result.ok()) {
             std::fprintf(stderr, "create_executor failed: %s\n",
@@ -321,10 +323,10 @@ int run_batch(int argc, char** argv) {
             return 1;
         }
         tp1_executor =
-            std::make_unique<shelf::qwen35::Executor>(exec_result.release());
+            std::make_unique<::shelf::runtime::Executor>(exec_result.release());
         executor = tp1_executor.get();
     } else {
-        shelf::qwen35::runtime::TpCoordinatorConfig tp_cfg;
+        ::shelf::runtime::TpCoordinatorConfig tp_cfg;
         tp_cfg.model_dir = opts.model_dir;
         tp_cfg.devices = opts.devices;
         tp_cfg.max_batch_rows = sched_tokens;
@@ -347,7 +349,7 @@ int run_batch(int argc, char** argv) {
             std::fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
             return 1;
         }
-        auto tp_result = shelf::qwen35::runtime::TpCoordinator::create(tp_cfg);
+        auto tp_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
         if (!tp_result.ok()) {
             std::fprintf(stderr, "TpCoordinator::create failed: %s\n",
                          tp_result.status().message().c_str());
@@ -355,7 +357,7 @@ int run_batch(int argc, char** argv) {
         }
         tp_coordinator = tp_result.release();
         stream = tp_coordinator->rank(0).stream();
-        tc = tp_coordinator->rank(0).hybrid_config();
+        tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
         seq_pool = &tp_coordinator->rank(0).sequence_pool();
         gdn_pool = &tp_coordinator->rank(0).gdn_pool();
         kv_pool = &tp_coordinator->rank(0).kv_pool();

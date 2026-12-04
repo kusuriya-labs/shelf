@@ -1,9 +1,9 @@
-#include <shelf/models/qwen35/runtime/executor_footprint.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
-#include <shelf/models/qwen35moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35moe/runtime/executor_footprint.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
-#include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
+#include <shelf/models/qwen35/model/executor_footprint.h>
+#include <shelf/runtime/parallel/stage_range.h>
+#include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/moe/model/executor_footprint.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
@@ -23,7 +23,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace moe = shelf::qwen35moe;
+namespace moe = shelf::qwen35::moe;
 namespace q35 = shelf::qwen35;
 namespace rt = shelf::runtime;
 namespace qmx = shelf::quantization::mxfp4;
@@ -424,12 +424,12 @@ int main() {
     check(grouped_reserve >= grouped_actual,
           "the MoE grouped footprint term covers the group-row allocations");
 
-    q35::ExecutorConfig reserve_config;
+    ::shelf::runtime::ExecutorConfig reserve_config;
     reserve_config.max_batch_rows = kBucketTokens;
     reserve_config.max_scheduled_requests = 4u;
     reserve_config.target_hidden_tap_count = 0u;
     const std::size_t reserve =
-        q35::runtime::qwen35_executor_reserve_bytes(config,
+        shelf::qwen35::qwen35_executor_reserve_bytes(config,
             static_cast<std::size_t>(config.ffn.shared_expert_intermediate_size),
             reserve_config, 1u, false) + grouped_reserve;
     std::printf("fixture reserve %zu B vs program workspace %zu B\n", reserve,
@@ -503,7 +503,7 @@ int main() {
 
         moe::Qwen35MoeLowerOptions first;
         first.stage.enabled = true;
-        first.stage.layers = shelf::qwen_hybrid::StageRange{0u, 1u};
+        first.stage.layers = shelf::runtime::StageRange{0u, 1u};
         auto s0 = moe::lower_qwen35_moe_to_primitives(config, weights, first);
         if (!s0.ok())
             std::printf("FAIL stage 0 lowering: %s\n", s0.status().message().c_str());
@@ -539,7 +539,7 @@ int main() {
 
         moe::Qwen35MoeLowerOptions last;
         last.stage.enabled = true;
-        last.stage.layers = shelf::qwen_hybrid::StageRange{1u, 2u};
+        last.stage.layers = shelf::runtime::StageRange{1u, 2u};
         auto s1 = moe::lower_qwen35_moe_to_primitives(config, weights, last);
         if (!s1.ok())
             std::printf("FAIL stage 1 lowering: %s\n", s1.status().message().c_str());

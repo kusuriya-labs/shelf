@@ -1049,7 +1049,7 @@ struct ServeController::Impl {
         admitted->ignore_eos = request.ignore_eos;
         timing_first_token(admitted->timing);
         push_token(events, external_request_id, prefill.value().pending_token);
-        const bool stop = !admitted->ignore_eos && shelf::qwen_hybrid::is_stop_token(
+        const bool stop = !admitted->ignore_eos && shelf::scheduling::is_stop_token(
             state.model().hybrid_config().stop_tokens, prefill.value().pending_token);
         if (stop || admitted->generated >= admitted->max_new_tokens) {
             mtp_emit_done(events, *admitted, stop ? "stop" : "length");

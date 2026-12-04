@@ -1,4 +1,5 @@
 #include <shelf/inference/state/gdn_state.h>
+#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/kv_pages.h>
@@ -42,6 +43,7 @@ int main() {
     check(mtp_spec_rows(0u, 4u) == 0u, "no slots reserve nothing");
 
     const auto full = reference_config();
+    const auto draft_geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(full);
     const auto gdn_full = shelf::qwen35::make_qwen35_gdn_state_layout(full);
     const auto gdn_local = shelf::qwen35::make_qwen35_gdn_state_layout_local(
         full, 36u, 8u, 24u);
@@ -88,9 +90,9 @@ int main() {
     options.kv_dtype = shelf::kernel::KVCacheDType::FP8_E4M3;
 
     const std::size_t drafter_full = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-        full, options, 640u, 0u, true);
+        draft_geometry, options, 640u, 0u, true, {}, &gdn_full);
     const std::size_t drafter_local = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-        full, options, 640u, 0u, true, {}, &gdn_local);
+        draft_geometry, options, 640u, 0u, true, {}, &gdn_local);
     check(drafter_local < drafter_full,
           "a tp rank reserves its local target gdn snapshot");
 
@@ -99,7 +101,7 @@ int main() {
     mtp_shape.max_out_features = 6144u;
     mtp_shape.max_dense_bytes = 2560u * 6144u * 2u;
     const std::size_t drafter_shaped = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-        full, options, 640u, 0u, true, mtp_shape, &gdn_local);
+        draft_geometry, options, 640u, 0u, true, mtp_shape, &gdn_local);
     check(drafter_shaped < drafter_local,
           "the drafter reserves its own exl3 staging planes, not the generic bound");
 
@@ -117,6 +119,7 @@ int main() {
         q4.num_attention_heads = 16;
         q4.num_key_value_heads = 2;
         q4.attention_head_dim = 256;
+        const auto q4_geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(q4);
 
         shelf::runtime::mtp::MtpDrafterConfig shared_opts;
         shared_opts.num_drafts = 4u;
@@ -133,14 +136,14 @@ int main() {
 
         const std::size_t shared_full =
             shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true, {}, kRequests);
+                q4_geometry, shared_opts, 512u, 0u, true, {}, kRequests);
         check(shared_full > 4ull * kGiB,
               "window=0 reserves full max_seq_len KV across all concurrent slots (>4 GiB)");
 
         shared_opts.window_tokens = 4096u;
         const std::size_t shared_windowed =
             shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true, {}, kRequests);
+                q4_geometry, shared_opts, 512u, 0u, true, {}, kRequests);
         check(shared_windowed < shared_full,
               "window=4096 reduces shared drafter reserve below full max_seq_len");
         check(shared_full - shared_windowed > 3ull * kGiB,
@@ -161,11 +164,11 @@ int main() {
         shared_opts.window_tokens = 0u;
         const std::size_t single_full =
             shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true);
+                q4_geometry, shared_opts, 512u, 0u, true);
         shared_opts.window_tokens = 4096u;
         const std::size_t single_windowed =
             shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true);
+                q4_geometry, shared_opts, 512u, 0u, true);
         check(single_full - single_windowed ==
                   page_bytes * (static_cast<std::size_t>(full_pages) - ring_pages),
               "single drafter reserve matches exact full vs ring KV page delta");
@@ -177,32 +180,32 @@ int main() {
             shelf::runtime::kv_pages_for_context(2048u, 16u);
         const std::size_t clamped_single =
             shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true);
+                q4_geometry, shared_opts, 512u, 0u, true);
         shared_opts.window_tokens = 0u;
         const std::size_t unwindowed_small =
             shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true);
+                q4_geometry, shared_opts, 512u, 0u, true);
         check(clamped_single == unwindowed_small,
               "single drafter clamps ring_pages to logical pages when window+sink > max_seq_len");
 
         shared_opts.window_tokens = 4096u;
         const std::size_t clamped_shared =
             shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true, {}, kRequests);
+                q4_geometry, shared_opts, 512u, 0u, true, {}, kRequests);
         shared_opts.window_tokens = 0u;
         const std::size_t unwindowed_shared_small =
             shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true, {}, kRequests);
+                q4_geometry, shared_opts, 512u, 0u, true, {}, kRequests);
         check(clamped_shared == unwindowed_shared_small + page_bytes * small_logical,
               "shared drafter clamps ring_pages to logical pages with ring_scale=c+1");
 
         shelf::runtime::mtp::MtpDrafterConfig zero_opts = shared_opts;
         zero_opts.max_seq_len = 0u;
         check(shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-                  q4, zero_opts, 512u, 0u, true, {}, kRequests) == 0u,
+                  q4_geometry, zero_opts, 512u, 0u, true, {}, kRequests) == 0u,
               "max_seq_len=0 returns 0");
         check(shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-                  q4, shared_opts, 512u, 0u, true, {}, 0u) == 0u,
+                  q4_geometry, shared_opts, 512u, 0u, true, {}, 0u) == 0u,
               "max_requests=0 returns 0");
 
         shared_opts.max_seq_len = 524288u;
@@ -210,11 +213,11 @@ int main() {
         shared_opts.kv_dtype = shelf::kernel::KVCacheDType::BF16;
         const std::size_t bf16_windowed =
             shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true, {}, kRequests);
+                q4_geometry, shared_opts, 512u, 0u, true, {}, kRequests);
         shared_opts.kv_dtype = shelf::kernel::KVCacheDType::FP8_E4M3;
         const std::size_t fp8_windowed =
             shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-                q4, shared_opts, 512u, 0u, true, {}, kRequests);
+                q4_geometry, shared_opts, 512u, 0u, true, {}, kRequests);
         check(fp8_windowed < bf16_windowed &&
                   bf16_windowed - fp8_windowed > 10ull * kMiB,
               "kv_dtype=FP8_E4M3 reduces windowed drafter KV footprint");

@@ -5,6 +5,7 @@
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_verify_options.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/runtime/kv_pages.h>
 
@@ -37,17 +38,28 @@ bool mtp_fused_verify_enabled() {
 }
 
 
-uint32_t ceil_div_u32(uint32_t value, uint32_t divisor) noexcept {
-    return (value + divisor - 1u) / divisor;
+state::GdnStatePoolLayout mtp_draft_gdn_layout(const MtpDraftGeometry& geometry) {
+    const uint32_t kh = geometry.linear_num_key_heads != 0u
+        ? geometry.linear_num_key_heads : 16u;
+    const uint32_t vh = geometry.linear_num_value_heads != 0u
+        ? geometry.linear_num_value_heads : 16u;
+    const uint32_t khd = geometry.linear_key_head_dim != 0u
+        ? geometry.linear_key_head_dim : 128u;
+    const uint32_t vhd = geometry.linear_value_head_dim != 0u
+        ? geometry.linear_value_head_dim : 128u;
+    uint32_t kern = geometry.linear_conv_kernel_dim != 0u
+        ? geometry.linear_conv_kernel_dim : 4u;
+    if (kern == 0u) kern = 4u;
+    return state::GdnStatePoolLayout::make(
+        1u, 2u * kh * khd + vh * vhd, kern - 1u, vh, khd, vhd);
 }
 
-shelf::qwen_hybrid::QwenHybridConfig mtp_executor_config(
-    const shelf::qwen_hybrid::QwenHybridConfig& source) {
-    shelf::qwen_hybrid::QwenHybridConfig config = source;
-    config.num_hidden_layers = 1;
-    config.layer_types = {1};
-    config.full_attention_interval = 1;
-    return config;
+runtime::ModelGeometry mtp_executor_geometry(const MtpDraftGeometry& geometry) {
+    runtime::ModelGeometry out;
+    out.hidden_size = geometry.hidden_size;
+    out.vocab_size = geometry.vocab_size;
+    out.num_layers = geometry.num_hidden_layers;
+    return out;
 }
 
 ScheduledBatch make_batch(state::PagedSequenceState& sequence,
@@ -539,7 +551,8 @@ uint32_t draft_ring_pages(const MtpDrafterConfig& options) noexcept {
     if (options.window_tokens == 0u || options.page_tokens == 0u) return 0u;
     const uint64_t tokens = static_cast<uint64_t>(options.sink_tokens) +
                             options.window_tokens + options.num_drafts + 1u;
-    const uint64_t ring64 = (tokens + options.page_tokens - 1u) / options.page_tokens + 1u;
+    const uint64_t ring64 = static_cast<uint64_t>(spec_pages_for_tokens(
+                                static_cast<uint32_t>(tokens), options.page_tokens)) + 1u;
     const uint32_t logical =
         ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
     return ring64 < logical ? static_cast<uint32_t>(ring64) : logical;
@@ -705,24 +718,21 @@ std::vector<MtpGdnRankState> all_rank_states(const MtpDrafter& drafter) {
 }
 
 ExecuteBatchOptions verify_options_for(const MtpGdnRankState& state, uint32_t rows) {
-    ExecuteBatchOptions options;
-    options.gdn_spec_history = gdn_spec_history_view(state.history, rows);
-    options.gdn_compact.delta = state.compact_delta;
-    options.gdn_compact.k = state.compact_k;
-    options.gdn_compact.a = state.compact_a;
-    options.gdn_compact.delta_layer_stride = state.compact_delta_layer_stride;
-    options.gdn_compact.k_layer_stride = state.compact_k_layer_stride;
-    options.gdn_compact.a_layer_stride = state.compact_a_layer_stride;
-    options.qsa_spec_history.partial = state.qsa_partial_history;
-    options.qsa_spec_history.counts = state.qsa_count_history;
-    options.qsa_spec_history.rows = state.qsa_history_rows;
-    options.qsa_spec_history.partial_state_stride = state.qsa_partial_state_stride;
-    options.qsa_spec_history.count_state_stride = state.qsa_count_state_stride;
-    options.ple_conv_history.store = state.ple_conv_history;
-    options.ple_conv_history.rows = state.ple_conv_history_rows;
-    options.ple_conv_history.state_stride = state.ple_conv_state_stride;
-    options.use_verify_graph = true;
-    return options;
+    SpecVerifyStateView view;
+    view.gdn_history = gdn_spec_history_view(state.history, rows);
+    view.gdn_compact = make_gdn_compact_view(
+        state.compact_delta, state.compact_k, state.compact_a,
+        state.compact_delta_layer_stride, state.compact_k_layer_stride,
+        state.compact_a_layer_stride);
+    view.qsa_history.partial = state.qsa_partial_history;
+    view.qsa_history.counts = state.qsa_count_history;
+    view.qsa_history.rows = state.qsa_history_rows;
+    view.qsa_history.partial_state_stride = state.qsa_partial_state_stride;
+    view.qsa_history.count_state_stride = state.qsa_count_state_stride;
+    view.ple_history.store = state.ple_conv_history;
+    view.ple_history.rows = state.ple_conv_history_rows;
+    view.ple_history.state_stride = state.ple_conv_state_stride;
+    return make_verify_options(view, true);
 }
 
 std::vector<ExecuteBatchOptions> build_verify_options(const MtpDrafter& drafter,
@@ -853,7 +863,7 @@ Status restore_rank_ple(const MtpGdnRankState& state, SequenceSlotId slot, uint3
 
 }  // namespace
 
-std::size_t mtp_drafter_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig& config,
+std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
                                       const MtpDrafterConfig& options,
                                       std::size_t token_row_intermediate,
                                       std::size_t grouped_executor_bytes,
@@ -864,17 +874,15 @@ std::size_t mtp_drafter_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig
     if (options.max_seq_len == 0u || options.page_tokens == 0u) {
         return 0u;
     }
-    shelf::qwen_hybrid::QwenHybridConfig mtp = mtp_executor_config(config);
-    if (options.local_kv_heads != 0u) mtp.num_key_value_heads = options.local_kv_heads;
+    const uint32_t kv_heads = options.local_kv_heads != 0u
+        ? options.local_kv_heads : geometry.num_key_value_heads;
     const uint32_t full_pages =
         ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
     const uint32_t ring = draft_ring_pages(options);
     const uint32_t pages = ring != 0u ? ring : full_pages;
     const std::size_t kv = state::PagedKVPool::page_bytes(
-        options.page_tokens, kMtpKvLayers,
-        static_cast<uint32_t>(mtp.num_key_value_heads),
-        static_cast<uint32_t>(mtp.attention_head_dim), options.kv_dtype) *
-        static_cast<std::size_t>(pages);
+        options.page_tokens, kMtpKvLayers, kv_heads, geometry.attention_head_dim,
+        options.kv_dtype) * static_cast<std::size_t>(pages);
     const std::size_t slot_pool =
         ((static_cast<std::size_t>(full_pages) * sizeof(std::uint32_t) + 255u) / 256u) * 256u;
 
@@ -885,12 +893,14 @@ std::size_t mtp_drafter_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig
     executor_config.external_hidden_input = true;
     executor_config.external_mask_bytes = draft_mask_bytes(options.max_seq_len);
     executor_config.exl3_linear_shape = exl3_linear_shape;
+    executor_config.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(geometry.attention_head_dim) * geometry.partial_rotary_factor);
     const std::size_t executor = executor_reserve_bytes(
-        mtp, token_row_intermediate, executor_config, 1u, exl3_linear_workspace) +
-        grouped_executor_bytes;
+        mtp_executor_geometry(geometry), token_row_intermediate, executor_config, 1u,
+        exl3_linear_workspace) + grouped_executor_bytes;
 
     const state::GdnStatePoolLayout gdn =
-        target_gdn != nullptr ? *target_gdn : make_gdn_state_layout(config);
+        target_gdn != nullptr ? *target_gdn : mtp_draft_gdn_layout(geometry);
     std::size_t history = 0u;
     std::size_t compact = 0u;
     if (options.allocate_spec_buffers) {
@@ -909,7 +919,7 @@ std::size_t mtp_drafter_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig
 }
 
 std::size_t mtp_shared_draft_reserve_bytes(
-    const shelf::qwen_hybrid::QwenHybridConfig& config,
+    const MtpDraftGeometry& geometry,
     const MtpDrafterConfig& options,
     std::size_t token_row_intermediate,
     std::size_t grouped_executor_bytes,
@@ -920,18 +930,17 @@ std::size_t mtp_shared_draft_reserve_bytes(
         max_requests == 0u) {
         return 0u;
     }
-    shelf::qwen_hybrid::QwenHybridConfig mtp = mtp_executor_config(config);
-    if (options.local_kv_heads != 0u) mtp.num_key_value_heads = options.local_kv_heads;
+    const uint32_t kv_heads = options.local_kv_heads != 0u
+        ? options.local_kv_heads : geometry.num_key_value_heads;
     const uint32_t full_pages =
         ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
     const uint32_t ring = draft_ring_pages(options);
     const uint32_t pages = ring != 0u ? ring : full_pages;
     const uint32_t ring_scale = ring != 0u ? max_requests + 1u : max_requests;
     const std::size_t kv = state::PagedKVPool::page_bytes(
-        options.page_tokens, kMtpKvLayers,
-        static_cast<uint32_t>(mtp.num_key_value_heads),
-        static_cast<uint32_t>(mtp.attention_head_dim), options.kv_dtype) *
-        static_cast<std::size_t>(pages) * static_cast<std::size_t>(ring_scale);
+        options.page_tokens, kMtpKvLayers, kv_heads, geometry.attention_head_dim,
+        options.kv_dtype) * static_cast<std::size_t>(pages) *
+        static_cast<std::size_t>(ring_scale);
     const std::size_t slot_pool =
         ((static_cast<std::size_t>(max_requests) * full_pages * sizeof(std::uint32_t) +
           255u) /
@@ -947,9 +956,11 @@ std::size_t mtp_shared_draft_reserve_bytes(
     executor_config.external_hidden_input = true;
     executor_config.external_mask_bytes = draft_mask_bytes(options.max_seq_len);
     executor_config.exl3_linear_shape = exl3_linear_shape;
+    executor_config.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(geometry.attention_head_dim) * geometry.partial_rotary_factor);
     const std::size_t executor = executor_reserve_bytes(
-        mtp, token_row_intermediate, executor_config, 1u, exl3_linear_workspace) +
-        grouped_executor_bytes;
+        mtp_executor_geometry(geometry), token_row_intermediate, executor_config, 1u,
+        exl3_linear_workspace) + grouped_executor_bytes;
 
     constexpr std::size_t kMargin = 64ull * 1024ull * 1024ull;
     return kv + slot_pool + executor + kMargin;
@@ -966,7 +977,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
     TpBatchHook* tp_hook,
     MtpDraftShared* shared_draft) {
 
-    if (input.config == nullptr || input.embed_tokens == nullptr) {
+    if (input.geometry.hidden_size == 0u || input.embed_tokens == nullptr) {
         return Status::invalid_argument("mtp drafter input is incomplete", __FILE__,
                                         __LINE__);
     }
@@ -996,14 +1007,14 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
 
     std::unique_ptr<MtpDrafter> drafter(new MtpDrafter());
     drafter->target_executor = target;
-    drafter->config = mtp_executor_config(*input.config);
+    drafter->geometry = input.geometry;
     if (options.local_kv_heads != 0u)
-        drafter->config.num_key_value_heads = options.local_kv_heads;
+        drafter->geometry.num_key_value_heads = options.local_kv_heads;
     drafter->max_seq_len = options.max_seq_len;
     drafter->num_drafts = options.num_drafts;
     drafter->hidden_width = input.hidden_width != 0u
         ? input.hidden_width
-        : static_cast<std::uint32_t>(input.config->hidden_size);
+        : static_cast<std::uint32_t>(input.geometry.hidden_size);
     drafter->wide_hidden = input.wide_hidden;
     drafter->target_pool = &target_gdn_pool;
     drafter->target_stream = stream;
@@ -1032,15 +1043,15 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
             std::make_unique<state::SequenceSlotPool>(slot_pool.release());
 
         const state::GdnStatePoolLayout gdn_layout =
-            make_gdn_state_layout(drafter->config);
+            mtp_draft_gdn_layout(drafter->geometry);
         auto gdn_pool = state::GdnStatePool::create(arena, 1u, gdn_layout);
         if (!gdn_pool.ok()) return gdn_pool.status();
         drafter->gdn_pool = std::make_unique<state::GdnStatePool>(gdn_pool.release());
 
         auto kv_pool = state::PagedKVPool::create(
             arena, ring_pages != 0u ? ring_pages : pages, options.page_tokens,
-            kMtpKvLayers, static_cast<uint32_t>(drafter->config.num_key_value_heads),
-            static_cast<uint32_t>(drafter->config.attention_head_dim), options.kv_dtype);
+            kMtpKvLayers, static_cast<uint32_t>(drafter->geometry.num_key_value_heads),
+            static_cast<uint32_t>(drafter->geometry.attention_head_dim), options.kv_dtype);
         if (!kv_pool.ok()) return kv_pool.status();
         drafter->kv_pool = std::make_unique<state::PagedKVPool>(kv_pool.release());
     }
@@ -1053,12 +1064,16 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
         std::make_unique<state::PagedSequenceState>(sequence.release());
 
     if (shared_draft == nullptr) {
-        ExecutorModelInput model_input;
-        model_input.model.config = &drafter->config;
+        ModelDefinition definition;
+        auto& model_input = definition.input;
+        model_input.model.geometry.hidden_size = drafter->geometry.hidden_size;
+        model_input.model.geometry.vocab_size = drafter->geometry.vocab_size;
+        model_input.model.geometry.num_layers = static_cast<std::uint32_t>(
+            drafter->geometry.num_hidden_layers);
         model_input.model.embed_tokens = input.embed_tokens;
         model_input.lowered = input.lowered;
 
-        ExecutorConfig executor_config;
+        ExecutorConfig& executor_config = definition.config;
         executor_config.max_batch_rows = mtp_drafter_rows(options);
         executor_config.max_scheduled_requests = 1u;
         executor_config.max_scheduled_output_rows = 1u;
@@ -1069,11 +1084,21 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
         executor_config.emit_normed_token_hidden = drafter->wide_hidden;
         executor_config.normed_token_hidden_width = drafter->hidden_width;
         executor_config.rope_profile = options.rope_profile;
+        executor_config.rope.rotary_dim = static_cast<std::uint32_t>(
+            static_cast<double>(drafter->geometry.attention_head_dim) *
+            drafter->geometry.partial_rotary_factor);
+        executor_config.rope.legacy_theta = drafter->geometry.rope_theta;
+        executor_config.kv.head_dim = static_cast<std::uint32_t>(
+            drafter->geometry.attention_head_dim);
+        executor_config.kv.kv_heads = static_cast<std::uint32_t>(
+            drafter->geometry.num_key_value_heads);
+        executor_config.kv.num_attention_layers = kMtpKvLayers;
+        executor_config.gdn_key_heads = drafter->geometry.linear_num_key_heads != 0u
+            ? static_cast<std::uint32_t>(drafter->geometry.linear_num_key_heads) : 16u;
         executor_config.backend = ::shelf::runtime::DecodeBackend::Hip;
 
-        auto executor = create_executor(std::move(model_input), *drafter->slot_pool,
-                                        *drafter->gdn_pool, *drafter->kv_pool, arena,
-                                        executor_config);
+        auto executor = create_executor(std::move(definition), *drafter->slot_pool,
+                                        *drafter->gdn_pool, *drafter->kv_pool, arena);
         if (!executor.ok()) {
             Status st = state::release_paged_sequence_state(*drafter->sequence, stream);
             (void)st;
@@ -1184,7 +1209,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
     drafter->commit_request_host.row_begin = 0u;
     drafter->commit_request_host.row_count = 0u;
     drafter->gdn_key_heads = static_cast<std::uint32_t>(
-        input.config->linear_num_key_heads != 0u ? input.config->linear_num_key_heads : 16u);
+        input.geometry.linear_num_key_heads != 0u ? input.geometry.linear_num_key_heads : 16u);
 
     if (extra_ranks != nullptr && !drafter->serial_verify) {
         for (const MtpGdnRankBinding& binding : *extra_ranks) {
@@ -1544,7 +1569,7 @@ Result<MtpIterationOutput> mtp_decode_only(
     output.emitted[0] = sampled.value();
     output.emitted_count = 1u;
     output.pending_token = sampled.value();
-    output.finished = !ignore_eos && qwen_hybrid::is_stop_token(target.model.config->stop_tokens,
+    output.finished = !ignore_eos && shelf::scheduling::is_stop_token(target.config.stop_tokens,
                                                  sampled.value());
     return output;
 }
@@ -1596,7 +1621,7 @@ Result<MtpIterationOutput> mtp_verify_serial(
             output.emitted[emitted++] = sampled.value();
             pending = sampled.value();
         }
-        finished = qwen_hybrid::is_stop_token(target.model.config->stop_tokens,
+        finished = shelf::scheduling::is_stop_token(target.config.stop_tokens,
                                               output.emitted[emitted - 1u]);
         if (!keep_verifying || finished || emitted >= remaining_tokens) break;
     }
@@ -1626,7 +1651,7 @@ Result<MtpIterationOutput> accept_verified(
     const std::vector<MtpGdnRankState>& log_ranks,
     uint32_t row_base,
     hipStream_t stream, bool ignore_eos = false) {
-    const auto stop_tokens = ignore_eos ? qwen_hybrid::StopTokens{} : target.model.config->stop_tokens;
+    const auto stop_tokens = ignore_eos ? shelf::scheduling::StopTokens{} : target.config.stop_tokens;
     SpecVerifyResult accepted_result;
     Status accepted = spec_greedy_accept(proposals, drafts, sampled, true, accepted_result);
     if (!accepted.ok()) return accepted;
@@ -1657,8 +1682,7 @@ Result<MtpIterationOutput> accept_verified(
         drafter.last_tokens = verify_tokens;
         drafter.last_position = position;
         drafter.last_hidden_offset = 0u;
-        const uint32_t required = ceil_div_u32(sequence.position, page_tokens);
-        Status rollback = rollback_sequence_append(sequence, required, stream);
+        Status rollback = spec_trim_kv_to_position(sequence, page_tokens, stream);
         if (!rollback.ok()) return rollback;
         drafter.timing.full_accepts += 1u;
     } else {
@@ -1700,13 +1724,10 @@ Result<MtpIterationOutput> accept_verified(
                 return Status::hip_error("mtp commit request upload",
                                          hipGetErrorString(upload), __FILE__, __LINE__);
             }
-            GdnCompactLogDeviceView compact{};
-            compact.delta = log_ranks[ri].compact_delta;
-            compact.k = log_ranks[ri].compact_k;
-            compact.a = log_ranks[ri].compact_a;
-            compact.delta_layer_stride = log_ranks[ri].compact_delta_layer_stride;
-            compact.k_layer_stride = log_ranks[ri].compact_k_layer_stride;
-            compact.a_layer_stride = log_ranks[ri].compact_a_layer_stride;
+            GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                log_ranks[ri].compact_delta, log_ranks[ri].compact_k,
+                log_ranks[ri].compact_a, log_ranks[ri].compact_delta_layer_stride,
+                log_ranks[ri].compact_k_layer_stride, log_ranks[ri].compact_a_layer_stride);
             Status st = commit_gdn_compact_log(
                 *state.pool, sequence.slot, compact, state.commit_request, committed,
                 state.gdn_key_heads, state.stream, nullptr, 0u, true);
@@ -1716,8 +1737,7 @@ Result<MtpIterationOutput> accept_verified(
         Status cache = cache_target_hidden(drafter, target, row_base, committed, 0u, stream);
         if (!cache.ok()) return cache;
         sequence.position = position + committed;
-        const uint32_t required = ceil_div_u32(sequence.position, page_tokens);
-        Status rollback = rollback_sequence_append(sequence, required, stream);
+        Status rollback = spec_trim_kv_to_position(sequence, page_tokens, stream);
         if (!rollback.ok()) return rollback;
         drafter.last_tokens.assign(verify_tokens.begin(),
                                    verify_tokens.begin() + committed);
@@ -1732,14 +1752,14 @@ Result<MtpIterationOutput> accept_verified(
     }
 
     for (uint32_t i = 0u; i < output.emitted_count; ++i) {
-        if (qwen_hybrid::is_stop_token(stop_tokens,
+        if (shelf::scheduling::is_stop_token(stop_tokens,
                                        output.emitted[i])) {
             output.emitted_count = i + 1u;
             output.finished = true;
             break;
         }
     }
-    if (qwen_hybrid::is_stop_token(stop_tokens,
+    if (shelf::scheduling::is_stop_token(stop_tokens,
                                    output.pending_token)) {
         output.finished = true;
     }
@@ -1801,7 +1821,7 @@ Result<MtpDraftResult> mtp_draft(
         return Status::invalid_state("mtp_draft: invalid target prefix", __FILE__,
                                      __LINE__);
     }
-    const uint32_t required_rewind = ceil_div_u32(drafter.last_position,
+    const uint32_t required_rewind = spec_pages_for_tokens(drafter.last_position,
                                                   drafter.sequence->kv_pool()->page_tokens());
     Status rewind = rewind_sequences(drafter, drafter.last_position,
                                      required_rewind, stream);
@@ -1867,7 +1887,7 @@ Result<MtpIterationOutput> mtp_spec_step(
     int32_t pending_token,
     uint32_t remaining_tokens,
     const int32_t* precomputed_drafts) {
-    if (qwen_hybrid::is_stop_token(target.model.config->stop_tokens, pending_token)) {
+    if (shelf::scheduling::is_stop_token(target.config.stop_tokens, pending_token)) {
         MtpIterationOutput stopped;
         stopped.pending_token = pending_token;
         stopped.finished = true;
@@ -2019,9 +2039,9 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
                            uint32_t local_kv_heads,
                            uint32_t tp_rank) -> Result<std::unique_ptr<MtpDraftShared>> {
         auto shared = std::make_unique<MtpDraftShared>();
-        shared->config = mtp_executor_config(*rank_input.config);
+        shared->geometry = rank_input.geometry;
         if (local_kv_heads != 0u)
-            shared->config.num_key_value_heads = local_kv_heads;
+            shared->geometry.num_key_value_heads = local_kv_heads;
         const uint32_t pages =
             ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
         const uint32_t ring_pages = draft_ring_pages(options);
@@ -2031,7 +2051,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         shared->slot_pool =
             std::make_unique<state::SequenceSlotPool>(slot_pool.release());
         const state::GdnStatePoolLayout gdn_layout =
-            make_gdn_state_layout(shared->config);
+            mtp_draft_gdn_layout(shared->geometry);
         auto gdn_pool = state::GdnStatePool::create(rank_arena, max_requests, gdn_layout);
         if (!gdn_pool.ok()) return gdn_pool.status();
         shared->gdn_pool = std::make_unique<state::GdnStatePool>(gdn_pool.release());
@@ -2039,16 +2059,20 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         auto kv_pool = state::PagedKVPool::create(
             rank_arena, (ring_pages != 0u ? ring_pages : pages) * ring_scale,
             options.page_tokens, kMtpKvLayers,
-            static_cast<uint32_t>(shared->config.num_key_value_heads),
-            static_cast<uint32_t>(shared->config.attention_head_dim), options.kv_dtype);
+            static_cast<uint32_t>(shared->geometry.num_key_value_heads),
+            static_cast<uint32_t>(shared->geometry.attention_head_dim), options.kv_dtype);
         if (!kv_pool.ok()) return kv_pool.status();
         shared->kv_pool = std::make_unique<state::PagedKVPool>(kv_pool.release());
 
-        ExecutorModelInput model_input;
-        model_input.model.config = &shared->config;
+        ModelDefinition definition;
+        auto& model_input = definition.input;
+        model_input.model.geometry.hidden_size = shared->geometry.hidden_size;
+        model_input.model.geometry.vocab_size = shared->geometry.vocab_size;
+        model_input.model.geometry.num_layers = static_cast<std::uint32_t>(
+            shared->geometry.num_hidden_layers);
         model_input.model.embed_tokens = rank_input.embed_tokens;
         model_input.lowered = rank_input.lowered;
-        ExecutorConfig executor_config;
+        ExecutorConfig& executor_config = definition.config;
         const uint32_t batch_rows = max_requests * (options.num_drafts + 1u);
         executor_config.max_batch_rows =
             options.max_batch_rows > batch_rows ? options.max_batch_rows : batch_rows;
@@ -2058,16 +2082,26 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         executor_config.external_hidden_width =
             rank_input.hidden_width != 0u
                 ? rank_input.hidden_width
-                : static_cast<std::uint32_t>(rank_input.config->hidden_size);
+                : static_cast<std::uint32_t>(rank_input.geometry.hidden_size);
         executor_config.external_mask_bytes = draft_mask_bytes(options.max_seq_len);
         executor_config.exl3_linear_shape = rank_input.exl3_linear_shape;
         executor_config.emit_normed_token_hidden = rank_input.wide_hidden;
         executor_config.normed_token_hidden_width = executor_config.external_hidden_width;
         executor_config.rope_profile = options.rope_profile;
+        executor_config.rope.rotary_dim = static_cast<std::uint32_t>(
+            static_cast<double>(shared->geometry.attention_head_dim) *
+            shared->geometry.partial_rotary_factor);
+        executor_config.rope.legacy_theta = shared->geometry.rope_theta;
+        executor_config.kv.head_dim = static_cast<std::uint32_t>(
+            shared->geometry.attention_head_dim);
+        executor_config.kv.kv_heads = static_cast<std::uint32_t>(
+            shared->geometry.num_key_value_heads);
+        executor_config.kv.num_attention_layers = kMtpKvLayers;
+        executor_config.gdn_key_heads = shared->geometry.linear_num_key_heads != 0u
+            ? static_cast<std::uint32_t>(shared->geometry.linear_num_key_heads) : 16u;
         executor_config.backend = ::shelf::runtime::DecodeBackend::Hip;
-        auto executor = create_executor(std::move(model_input), *shared->slot_pool,
-                                        *shared->gdn_pool, *shared->kv_pool, rank_arena,
-                                        executor_config);
+        auto executor = create_executor(std::move(definition), *shared->slot_pool,
+                                        *shared->gdn_pool, *shared->kv_pool, rank_arena);
         if (!executor.ok()) return executor.status();
         shared->executor = executor.release();
         if (tp_hook != nullptr) {
@@ -2290,8 +2324,8 @@ Status mtp_draft_batch(
     for (std::size_t i = 0u; i < count; ++i) {
         const MtpSpecBatchSlot& slot = slots[i];
         MtpDrafter& drafter = *slot.drafter;
-        if (!slot.ignore_eos && qwen_hybrid::is_stop_token(
-                                   context.target->model.config->stop_tokens,
+        if (!slot.ignore_eos && shelf::scheduling::is_stop_token(
+                                   context.target->config.stop_tokens,
                                    slot.pending_token)) {
             stopped[i] = 1;
             plans[i].decode_only = true;
@@ -2324,7 +2358,7 @@ Status mtp_draft_batch(
             return Status::invalid_state("mtp draft: invalid target prefix", __FILE__,
                                          __LINE__);
         }
-        const uint32_t required_rewind = ceil_div_u32(
+        const uint32_t required_rewind = spec_pages_for_tokens(
             drafter.last_position, drafter.sequence->kv_pool()->page_tokens());
         Status rewind = rewind_sequences(drafter, drafter.last_position,
                                          required_rewind, stream);
@@ -2653,8 +2687,8 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
                     results[i].emitted[results[i].emitted_count++] = sampled[b];
                     results[i].pending_token = sampled[b];
                 }
-                results[i].finished = !slots[i].ignore_eos && qwen_hybrid::is_stop_token(
-                    context.target->model.config->stop_tokens,
+                results[i].finished = !slots[i].ignore_eos && shelf::scheduling::is_stop_token(
+                    context.target->config.stop_tokens,
                     results[i].emitted[results[i].emitted_count - 1u]);
                 if (!keep_verifying || results[i].finished ||
                     results[i].emitted_count >= slots[i].remaining_tokens) {
@@ -2742,7 +2776,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                                                 __FILE__, __LINE__);
             }
             row_begin[i] = total_rows;
-            if (!slot.ignore_eos && qwen_hybrid::is_stop_token(context.target->model.config->stop_tokens,
+            if (!slot.ignore_eos && shelf::scheduling::is_stop_token(context.target->config.stop_tokens,
                                            slot.pending_token)) {
                 stopped_slot[i] = 1;
                 drafts[i].decode_only = true;
@@ -2857,26 +2891,22 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
 
         std::vector<ExecuteBatchOptions> options(context.ranks.size());
         for (std::size_t r = 0u; r < options.size(); ++r) {
-            options[r].gdn_spec_history =
-                gdn_spec_history_view(context.ranks[r].history, chunk_rows);
-            options[r].gdn_compact.delta = context.ranks[r].compact_delta;
-            options[r].gdn_compact.k = context.ranks[r].compact_k;
-            options[r].gdn_compact.a = context.ranks[r].compact_a;
-            options[r].gdn_compact.delta_layer_stride =
-                context.ranks[r].compact_delta_layer_stride;
-            options[r].gdn_compact.k_layer_stride = context.ranks[r].compact_k_layer_stride;
-            options[r].gdn_compact.a_layer_stride = context.ranks[r].compact_a_layer_stride;
-            options[r].qsa_spec_history.partial = context.ranks[r].qsa_partial_history;
-            options[r].qsa_spec_history.counts = context.ranks[r].qsa_count_history;
-            options[r].qsa_spec_history.rows = context.ranks[r].qsa_history_rows;
-            options[r].qsa_spec_history.partial_state_stride =
-                context.ranks[r].qsa_partial_state_stride;
-            options[r].qsa_spec_history.count_state_stride =
-                context.ranks[r].qsa_count_state_stride;
-            options[r].ple_conv_history.store = context.ranks[r].ple_conv_history;
-            options[r].ple_conv_history.rows = context.ranks[r].ple_conv_history_rows;
-            options[r].ple_conv_history.state_stride = context.ranks[r].ple_conv_state_stride;
-            options[r].use_verify_graph = true;
+            const MtpGdnRankState& rank = context.ranks[r];
+            SpecVerifyStateView view;
+            view.gdn_history = gdn_spec_history_view(rank.history, chunk_rows);
+            view.gdn_compact = make_gdn_compact_view(
+                rank.compact_delta, rank.compact_k, rank.compact_a,
+                rank.compact_delta_layer_stride, rank.compact_k_layer_stride,
+                rank.compact_a_layer_stride);
+            view.qsa_history.partial = rank.qsa_partial_history;
+            view.qsa_history.counts = rank.qsa_count_history;
+            view.qsa_history.rows = rank.qsa_history_rows;
+            view.qsa_history.partial_state_stride = rank.qsa_partial_state_stride;
+            view.qsa_history.count_state_stride = rank.qsa_count_state_stride;
+            view.ple_history.store = rank.ple_conv_history;
+            view.ple_history.rows = rank.ple_conv_history_rows;
+            view.ple_history.state_stride = rank.ple_conv_state_stride;
+            options[r] = make_verify_options(view, true);
         }
         MtpDrafter& leader = *slots[chunk.front()].drafter;
         auto executed = leader.tp_hook != nullptr

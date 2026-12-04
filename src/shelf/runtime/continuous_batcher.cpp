@@ -5,6 +5,7 @@
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec_verify_options.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
@@ -332,7 +333,7 @@ Status ContinuousBatcher::set_ignore_eos(uint64_t id, bool ignore_eos) {
     auto& request = *it->second;
     request.ignore_eos = ignore_eos;
     if (request.dflash && request.dflash->decoder)
-        request.dflash->decoder->config.eos_tokens = ignore_eos ? qwen_hybrid::StopTokens{} : config_.eos_token_ids;
+        request.dflash->decoder->config.eos_tokens = ignore_eos ? shelf::scheduling::StopTokens{} : config_.eos_token_ids;
     return Status::make_ok();
 }
 
@@ -1639,11 +1640,12 @@ Result<StepResult> ContinuousBatcher::step() {
             const Status init = ensure_ngram_verify_initialized();
             if (!init.ok()) return init;
             for (const auto& rank : ngram_verify_.ranks) {
-                ExecuteBatchOptions options;
-                options.gdn_compact = rank.compact;
-                options.gdn_spec_history = gdn_spec_history_view(rank.history, rows);
-                options.use_verify_graph = plan.batch.num_requests == 1u &&
-                    (rows == 4u || rows == 8u || rows == 10u || rows == 16u);
+                SpecVerifyStateView view;
+                view.gdn_compact = rank.compact;
+                view.gdn_history = gdn_spec_history_view(rank.history, rows);
+                ExecuteBatchOptions options = make_verify_options(
+                    view, plan.batch.num_requests == 1u &&
+                              (rows == 4u || rows == 8u || rows == 10u || rows == 16u));
                 if (!ngram_tree_.tokens.empty()) {
                     NgramTreeMetadata meta{};
                     std::copy(ngram_tree_.parent.begin(), ngram_tree_.parent.end(), meta.parents.begin());
@@ -1934,7 +1936,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
     decoder_config.num_drafts = dflash_.num_drafts;
     decoder_config.tree_budget = dflash_.tree_budget;
     decoder_config.eos_tokens =
-        request.ignore_eos ? qwen_hybrid::StopTokens{} : config_.eos_token_ids;
+        request.ignore_eos ? shelf::scheduling::StopTokens{} : config_.eos_token_ids;
     decoder_config.host_token_ids = dflash_.host_token_ids;
     DFlash2SpecWorkspace* workspace = nullptr;
     if (dflash_.sessions != nullptr) {
@@ -2112,7 +2114,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         stats.gdn_compact_bytes = session.decoder->gdn_compact_bytes;
     }
     if (!request.ignore_eos &&
-        qwen_hybrid::is_stop_token(config_.eos_token_ids, session.pending_token)) {
+        shelf::scheduling::is_stop_token(config_.eos_token_ids, session.pending_token)) {
         request.finish_reason = FinishReason::Eos;
     }
     return Status::make_ok();
@@ -2366,14 +2368,12 @@ Status ContinuousBatcher::commit_dflash2_round_output(
             request.ngram.record_outcome(step.num_accepted);
             request.ngram_round_active = false;
         }
-        for (uint32_t j = 0; j < step.emitted_count; ++j) {
-            request.generated.push_back(step.emitted[j]);
-            note_generated_token(request, step.emitted[j]);
-            if (config_.ngram.enabled) {
+        publish_emitted_tokens(request, step.emitted.data(), step.emitted_count);
+        if (config_.ngram.enabled) {
+            for (uint32_t j = 0; j < step.emitted_count; ++j) {
                 request.ngram.ingest_timed(step.emitted[j]);
             }
         }
-        request.generated_tokens = static_cast<uint32_t>(request.generated.size());
         request.dflash->pending_token = step.pending_token;
         if (dflash_.stats != nullptr) {
             DFlash2BatcherStats& stats = *dflash_.stats;
@@ -2569,7 +2569,7 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         // 12 トークン以上の一致は最新の鎖がほぼ当たるため、深さの浅い木で受理長を削らない。
         if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u && req.sampling.temperature == 0.0f &&
             tp_batch_hook_ == nullptr && gdn_pool_.device_view().recurrent_base != nullptr &&
-            executor_.model.config->declared_model_type == "qwen3_5" &&
+            executor_.config.allow_chunked_recurrent_tree_verify &&
             (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr ||
              env_flag_set("SHELF_GDN_VERIFY_CHUNKED"))) {
             ngram_tree_ = req.ngram.build_tree(req.pending_decode_token, position, 10u, prop);
@@ -2625,11 +2625,8 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
     } else {
         if (!walk_dflash2_tree(ngram_tree_.tokens, ngram_tree_.parent, std::span(sampled, k + 1u), walk))
             return Status::invalid_state("invalid ngram tree", __FILE__, __LINE__);
-        for (size_t i = 1u; i < walk.rows.size(); ++i)
-            verify.emitted_tokens.push_back(ngram_tree_.tokens[walk.rows[i]]);
-        verify.emitted_tokens.push_back(walk.correction);
-        verify.num_accepted_drafts = static_cast<uint32_t>(walk.rows.size() - 1u);
-        verify.num_committed_target_tokens = static_cast<uint32_t>(walk.rows.size());
+        st = spec_tree_decision(ngram_tree_.tokens, walk, k, verify);
+        if (!st.ok()) return st;
     }
     spec_bound_result(verify, req.max_new_tokens - req.generated_tokens, config_.eos_token_ids);
     const uint32_t accepted = verify.num_accepted_drafts;
@@ -2667,12 +2664,13 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
     }
     if (accepted < k) {
         req.sequence.position = scheduled.prefix_tokens + verify.num_committed_target_tokens;
-        const uint32_t pages = kv_pages_for_tokens(req.sequence.position, config_.page_tokens);
-        st = rollback_sequence_append(req.sequence, pages, stream_);
+        st = spec_trim_kv_to_position(req.sequence, config_.page_tokens, stream_);
         if (!st.ok()) return st;
     }
     if (executor_.loop_think_state.data<uint32_t>() != nullptr) {
-        const uint32_t row = scheduled.token_begin + (walk.rows.empty() ? accepted : walk.rows[accepted]);
+        const uint32_t row = walk.rows.empty()
+            ? scheduled.token_begin + accepted
+            : spec_loop_think_row(walk, accepted, true, scheduled.token_begin);
         st = commit_loop_think_row(executor_, req.sequence.slot, row, stream_);
         if (!st.ok()) return st;
     }

@@ -8,7 +8,7 @@
 #include <shelf/runtime/token_budget_scheduler.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
-#include <shelf/models/common/qwen_hybrid/stop_tokens.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/core/status.h>
 #include <hip/hip_runtime.h>
@@ -31,7 +31,7 @@ struct ContinuousBatcherConfig {
     uint32_t page_tokens = 0;
     uint32_t prefill_decode_interval = 0;
     bool sampled_ids_only = false;
-    qwen_hybrid::StopTokens eos_token_ids;
+    shelf::scheduling::StopTokens eos_token_ids;
     KVAdmissionPolicy admission_policy = KVAdmissionPolicy::BankerSafe;
     OnlineNgramConfig ngram{};
 };

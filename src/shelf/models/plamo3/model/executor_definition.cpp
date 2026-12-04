@@ -1,0 +1,56 @@
+#include <shelf/models/plamo3/model/executor_definition.h>
+#include <shelf/models/plamo3/model/lower_to_primitives.h>
+
+namespace shelf::plamo3 {
+
+Result<shelf::runtime::ModelDefinition> build_model_definition(
+    const Config& config, const ModelWeights& weights,
+    const shelf::runtime::ExecutorConfig& executor_config,
+    const shelf::weights::Exl3LinearShape& exl3_linear_shape) {
+    auto lowered = lower_to_primitives(config, weights);
+    if (!lowered.ok()) return lowered.status();
+
+    shelf::runtime::ModelDefinition definition;
+    auto& input = definition.input;
+    input.model.geometry.hidden_size = config.hidden_size;
+    input.model.geometry.vocab_size = config.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
+    input.model.embed_tokens = &weights.embed_tokens;
+    input.lowered = lowered.release();
+
+    auto& resolved = definition.config;
+    resolved = executor_config;
+    resolved.exl3_linear_shape = exl3_linear_shape;
+
+    shelf::runtime::EffectiveRopeProfile local;
+    local.theta = config.local_rope.theta;
+    local.rotary_dim = static_cast<std::uint32_t>(config.head_dim);
+    local.float32_frequencies = true;
+    shelf::runtime::EffectiveRopeProfile full;
+    full.type = config.full_rope.factor > 1.0
+        ? shelf::runtime::EffectiveRopeProfile::Type::Yarn
+        : shelf::runtime::EffectiveRopeProfile::Type::Default;
+    full.theta = config.full_rope.theta;
+    full.rotary_dim = static_cast<std::uint32_t>(config.head_dim);
+    full.factor = config.full_rope.factor;
+    full.original_max_position_embeddings =
+        static_cast<std::uint32_t>(config.full_rope.original_max_position_embeddings);
+    full.beta_fast = config.full_rope.beta_fast;
+    full.beta_slow = config.full_rope.beta_slow;
+    full.truncate = config.full_rope.truncate;
+    full.float32_frequencies = true;
+    resolved.rope_profiles = {local, full};
+
+    resolved.rope.rotary_dim = static_cast<std::uint32_t>(config.head_dim);
+    resolved.rope.legacy_theta = static_cast<float>(config.local_rope.theta);
+    resolved.kv.head_dim = static_cast<std::uint32_t>(config.head_dim);
+    resolved.kv.kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
+    resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
+    resolved.gdn_key_heads = 16u;
+    resolved.stop_tokens = {1, 16};
+    resolved.plamo_megakernel = true;
+    resolved.plamo_hip_graph = true;
+    return definition;
+}
+
+}  // namespace shelf::plamo3

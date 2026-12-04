@@ -1,4 +1,5 @@
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 
 #include <cstdio>
@@ -65,8 +66,8 @@ shelf::weights::MatrixWeight empty_host(std::uint32_t rows, std::uint32_t cols) 
     return w;
 }
 
-shelf::qwen4exp::Qwen4ExpHyperConnectionWeights hyper() {
-    shelf::qwen4exp::Qwen4ExpHyperConnectionWeights w;
+shelf::qwen4::exp::Qwen4ExpHyperConnectionWeights hyper() {
+    shelf::qwen4::exp::Qwen4ExpHyperConnectionWeights w;
     w.input_mix_down = matrix(kLowrank, kWidth);
     w.input_mix_up = matrix(kWidth, kLowrank);
     w.block_inject = matrix(kHc, kWidth);
@@ -76,7 +77,7 @@ shelf::qwen4exp::Qwen4ExpHyperConnectionWeights hyper() {
 }  // namespace
 
 int main() {
-    shelf::qwen4exp::Qwen4ExpTextConfig config;
+    shelf::qwen4::Qwen4TextConfig config;
     config.vocab_size = kVocab;
     config.hidden_size = kHidden;
     config.num_hidden_layers = 2u;
@@ -110,14 +111,16 @@ int main() {
     config.indexer.budget = 16u;
     config.indexer.compress_ratio = 4u;
 
-    shelf::qwen4exp::Qwen4ExpRankWeights weights;
+    shelf::qwen4::exp::Qwen4ExpRankWeights weights;
     weights.embed_tokens = matrix(kVocab, kHidden);
     weights.lm_head = matrix(kVocab, kHidden);
     weights.mixer = hyper();
     weights.layers.resize(config.num_hidden_layers);
+    weights.ffn.resize(config.num_hidden_layers);
 
     for (std::uint32_t li = 0; li < config.num_hidden_layers; ++li) {
         auto& layer = weights.layers[li];
+        auto& ffn = weights.ffn[li];
         layer.attn_hyper_connection = hyper();
         layer.mlp_hyper_connection = hyper();
         layer.attention.is_gdn = li == 0u;
@@ -135,18 +138,18 @@ int main() {
             layer.attention.index_qk_proj =
                 matrix((kIndexHeads + 1u) * kIndexDim, kHidden);
         }
-        layer.mlp.router = matrix(kExperts, kHidden);
-        layer.mlp.shared_gate = matrix(1u, kHidden);
-        layer.mlp.shared_gate_proj = matrix(kShared, kHidden);
-        layer.mlp.shared_up_proj = matrix(kShared, kHidden);
-        layer.mlp.shared_down_proj = matrix(kHidden, kShared);
-        layer.mlp.gate_experts = experts(kIntermediate, kHidden);
-        layer.mlp.up_experts = experts(kIntermediate, kHidden);
-        layer.mlp.down_experts = experts(kHidden, kIntermediate);
-        layer.mlp.experts = {kExperts, kExperts, 0u};
-        layer.mlp.gate_experts_host = empty_host(kIntermediate, kHidden);
-        layer.mlp.up_experts_host = empty_host(kIntermediate, kHidden);
-        layer.mlp.down_experts_host = empty_host(kHidden, kIntermediate);
+        ffn.router = matrix(kExperts, kHidden);
+        ffn.shared_gate = matrix(1u, kHidden);
+        ffn.shared_gate_proj = matrix(kShared, kHidden);
+        ffn.shared_up_proj = matrix(kShared, kHidden);
+        ffn.shared_down_proj = matrix(kHidden, kShared);
+        ffn.gate_experts = experts(kIntermediate, kHidden);
+        ffn.up_experts = experts(kIntermediate, kHidden);
+        ffn.down_experts = experts(kHidden, kIntermediate);
+        ffn.experts = {kExperts, kExperts, 0u};
+        ffn.gate_experts_host = empty_host(kIntermediate, kHidden);
+        ffn.up_experts_host = empty_host(kIntermediate, kHidden);
+        ffn.down_experts_host = empty_host(kHidden, kIntermediate);
         if (config.layer_has_ple(li)) {
             layer.ple.present = true;
             layer.ple.key_proj = matrix(kWidth, kHidden);
@@ -154,9 +157,9 @@ int main() {
         }
     }
 
-    shelf::qwen4exp::Qwen4ExpLowerOptions options;
+    shelf::qwen4::Qwen4LowerOptions options;
     options.max_context_tokens = 64u;
-    auto lowered = shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights, options);
+    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(config, weights, options);
     if (!lowered.ok()) {
         std::printf("FAIL lowering: %s\n", lowered.status().message().c_str());
         return 1;
@@ -211,9 +214,9 @@ int main() {
 
     {
         const std::uint32_t tap_layers[] = {0u};
-        shelf::qwen4exp::Qwen4ExpLowerOptions tap_options = options;
+        shelf::qwen4::Qwen4LowerOptions tap_options = options;
         tap_options.hidden_taps = tap_layers;
-        auto tapped = shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights,
+        auto tapped = shelf::qwen4::lower_qwen4_to_primitives(config, weights,
                                                                     tap_options);
         check(tapped.ok(), "a hidden tap lowers");
         if (tapped.ok()) {
@@ -231,7 +234,7 @@ int main() {
     }
 
     {
-        shelf::qwen4exp::Qwen4ExpTextConfig tp_config = config;
+        shelf::qwen4::Qwen4TextConfig tp_config = config;
         tp_config.num_key_value_heads = 2u;
         const std::uint32_t tp = 2u;
         const std::uint32_t lq = kQHeads / tp;
@@ -246,13 +249,15 @@ int main() {
         const std::uint32_t lexperts = kExperts;
         const std::uint32_t lintermediate = kIntermediate / tp;
 
-        shelf::qwen4exp::Qwen4ExpRankWeights tw;
+        shelf::qwen4::exp::Qwen4ExpRankWeights tw;
         tw.embed_tokens = matrix(kVocab, kHidden);
         tw.lm_head = matrix(kVocab, kHidden);
         tw.mixer = hyper();
         tw.layers.resize(tp_config.num_hidden_layers);
+        tw.ffn.resize(tp_config.num_hidden_layers);
         for (std::uint32_t li = 0; li < tp_config.num_hidden_layers; ++li) {
             auto& layer = tw.layers[li];
+            auto& ffn = tw.ffn[li];
             layer.attn_hyper_connection = hyper();
             layer.mlp_hyper_connection = hyper();
             layer.attention.is_gdn = li == 0u;
@@ -270,21 +275,21 @@ int main() {
                 layer.attention.index_qk_proj =
                     matrix((kIndexHeads + 1u) * kIndexDim, kHidden);
             }
-            layer.mlp.router = matrix(kExperts, kHidden);
-            layer.mlp.shared_gate = matrix(1u, kHidden);
-            layer.mlp.shared_gate_proj = matrix(kShared, kHidden);
-            layer.mlp.shared_up_proj = matrix(kShared, kHidden);
-            layer.mlp.shared_down_proj = matrix(kHidden, kShared);
-            layer.mlp.gate_experts = experts(lintermediate, kHidden);
-            layer.mlp.gate_experts.experts = lexperts;
-            layer.mlp.up_experts = experts(lintermediate, kHidden);
-            layer.mlp.up_experts.experts = lexperts;
-            layer.mlp.down_experts = experts(kHidden, lintermediate);
-            layer.mlp.down_experts.experts = lexperts;
-            layer.mlp.experts = {kExperts, lexperts, 0u};
-            layer.mlp.gate_experts_host = empty_host(lintermediate, kHidden);
-            layer.mlp.up_experts_host = empty_host(lintermediate, kHidden);
-            layer.mlp.down_experts_host = empty_host(kHidden, lintermediate);
+            ffn.router = matrix(kExperts, kHidden);
+            ffn.shared_gate = matrix(1u, kHidden);
+            ffn.shared_gate_proj = matrix(kShared, kHidden);
+            ffn.shared_up_proj = matrix(kShared, kHidden);
+            ffn.shared_down_proj = matrix(kHidden, kShared);
+            ffn.gate_experts = experts(lintermediate, kHidden);
+            ffn.gate_experts.experts = lexperts;
+            ffn.up_experts = experts(lintermediate, kHidden);
+            ffn.up_experts.experts = lexperts;
+            ffn.down_experts = experts(kHidden, lintermediate);
+            ffn.down_experts.experts = lexperts;
+            ffn.experts = {kExperts, lexperts, 0u};
+            ffn.gate_experts_host = empty_host(lintermediate, kHidden);
+            ffn.up_experts_host = empty_host(lintermediate, kHidden);
+            ffn.down_experts_host = empty_host(kHidden, lintermediate);
             if (tp_config.layer_has_ple(li)) {
                 layer.ple.present = true;
                 layer.ple.key_proj = matrix(kWidth, kHidden);
@@ -292,11 +297,11 @@ int main() {
             }
         }
 
-        shelf::qwen4exp::Qwen4ExpLowerOptions tp_options;
+        shelf::qwen4::Qwen4LowerOptions tp_options;
         tp_options.max_context_tokens = 64u;
         tp_options.tp_size = tp;
         tp_options.tp_rank = 0u;
-        auto tp_lowered = shelf::qwen4exp::lower_qwen4exp_to_primitives(
+        auto tp_lowered = shelf::qwen4::lower_qwen4_to_primitives(
             tp_config, tw, tp_options);
         check(tp_lowered.ok(), "a TP=2 rank lowers");
         if (tp_lowered.ok()) {
@@ -319,7 +324,7 @@ int main() {
     }
 
     {
-        shelf::qwen4exp::Qwen4ExpTextConfig overlap_config = config;
+        shelf::qwen4::Qwen4TextConfig overlap_config = config;
         overlap_config.num_key_value_heads = 2u;
         const std::uint32_t backbone_tp = 2u;
         const std::uint32_t ep = 2u;
@@ -334,13 +339,15 @@ int main() {
         const std::uint32_t lconv = 2u * lgkf + lgvf;
         const std::uint32_t local_experts = kExperts / ep;
 
-        shelf::qwen4exp::Qwen4ExpRankWeights ow;
+        shelf::qwen4::exp::Qwen4ExpRankWeights ow;
         ow.embed_tokens = matrix(kVocab, kHidden);
         ow.lm_head = matrix(kVocab, kHidden);
         ow.mixer = hyper();
         ow.layers.resize(overlap_config.num_hidden_layers);
+        ow.ffn.resize(overlap_config.num_hidden_layers);
         for (std::uint32_t li = 0; li < overlap_config.num_hidden_layers; ++li) {
             auto& layer = ow.layers[li];
+            auto& ffn = ow.ffn[li];
             layer.attn_hyper_connection = hyper();
             layer.mlp_hyper_connection = hyper();
             layer.attention.is_gdn = li == 0u;
@@ -358,24 +365,24 @@ int main() {
                 layer.attention.index_qk_proj =
                     matrix((kIndexHeads + 1u) * kIndexDim, kHidden);
             }
-            layer.mlp.router = matrix(kExperts, kHidden);
-            layer.mlp.shared_gate = matrix(1u, kHidden);
-            layer.mlp.shared_gate_proj = matrix(kShared, kHidden);
-            layer.mlp.shared_up_proj = matrix(kShared, kHidden);
-            layer.mlp.shared_down_proj = matrix(kHidden, kShared);
-            layer.mlp.gate_experts = experts(kIntermediate, kHidden);
-            layer.mlp.gate_experts.experts = local_experts;
-            layer.mlp.up_experts = experts(kIntermediate, kHidden);
-            layer.mlp.up_experts.experts = local_experts;
-            layer.mlp.down_experts = experts(kHidden, kIntermediate);
-            layer.mlp.down_experts.experts = local_experts;
-            layer.mlp.experts = {kExperts, local_experts, 0u};
-            layer.mlp.gate_experts_host = empty_host(kIntermediate, kHidden);
-            layer.mlp.up_experts_host = empty_host(kIntermediate, kHidden);
-            layer.mlp.down_experts_host = empty_host(kHidden, kIntermediate);
+            ffn.router = matrix(kExperts, kHidden);
+            ffn.shared_gate = matrix(1u, kHidden);
+            ffn.shared_gate_proj = matrix(kShared, kHidden);
+            ffn.shared_up_proj = matrix(kShared, kHidden);
+            ffn.shared_down_proj = matrix(kHidden, kShared);
+            ffn.gate_experts = experts(kIntermediate, kHidden);
+            ffn.gate_experts.experts = local_experts;
+            ffn.up_experts = experts(kIntermediate, kHidden);
+            ffn.up_experts.experts = local_experts;
+            ffn.down_experts = experts(kHidden, kIntermediate);
+            ffn.down_experts.experts = local_experts;
+            ffn.experts = {kExperts, local_experts, 0u};
+            ffn.gate_experts_host = empty_host(kIntermediate, kHidden);
+            ffn.up_experts_host = empty_host(kIntermediate, kHidden);
+            ffn.down_experts_host = empty_host(kHidden, kIntermediate);
         }
 
-        shelf::qwen4exp::Qwen4ExpLowerOptions oo;
+        shelf::qwen4::Qwen4LowerOptions oo;
         oo.max_context_tokens = 64u;
         oo.tp_size = backbone_tp;
         oo.tp_rank = 0u;
@@ -383,7 +390,7 @@ int main() {
         oo.ep_rank = 0u;
         oo.ep_enabled = true;
         oo.expert_tp_size = 1u;
-        auto overlap = shelf::qwen4exp::lower_qwen4exp_to_primitives(
+        auto overlap = shelf::qwen4::lower_qwen4_to_primitives(
             overlap_config, ow, oo);
         check(overlap.ok(), "an EP/backbone-overlap rank lowers");
         if (overlap.ok()) {

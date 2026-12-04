@@ -1,10 +1,10 @@
-#include <shelf/models/qwen35/runtime/dflash2_tree.h>
-#include <shelf/models/qwen35/runtime/dflash2_tree_budget.h>
+#include <shelf/runtime/dflash2/dflash2_tree.h>
+#include <shelf/runtime/dflash2/dflash2_tree_budget.h>
 
 #include <cstdio>
 #include <vector>
 
-using namespace shelf::qwen35::runtime;
+using namespace shelf::runtime;
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "check failed at line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 

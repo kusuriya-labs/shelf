@@ -5,11 +5,12 @@
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/qwen4exp/weights/qwen4exp_weights.h>
+#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
+#include <shelf/models/qwen4/exp/weights.h>
 
 #include <hip/hip_runtime.h>
 
@@ -21,7 +22,7 @@
 #include <vector>
 
 namespace q35 = shelf::qwen35;
-namespace q4 = shelf::qwen4exp;
+namespace q4 = shelf::qwen4::exp;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;
 
@@ -102,12 +103,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto config_result = q4::read_qwen4exp_text_config(model_dir);
+    auto config_result = shelf::qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) {
         std::fprintf(stderr, "config: %s\n", config_result.status().message().c_str());
         return 1;
     }
-    const q4::Qwen4ExpTextConfig config = config_result.value();
+    const shelf::qwen4::Qwen4TextConfig config = config_result.value();
     const std::uint32_t hc = static_cast<std::uint32_t>(config.hc_count);
     const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
     const std::uint32_t wide = hc * hidden;
@@ -133,14 +134,14 @@ int main(int argc, char** argv) {
     }
     q4::Qwen4ExpRankWeights weights = loaded.release();
     check(weights.mtp.present, "MTP block loaded");
-    check(weights.mtp.layer.mlp.experts.local_experts == config.ffn.num_experts,
+    check(weights.mtp_ffn.experts.local_experts == config.ffn.num_experts,
           "MTP block owns the unsharded expert range");
     check(weights.mtp.layer.attention.q_proj.rows == 2u * 24u * 256u,
           "MTP gated query width");
 
-    q4::Qwen4ExpLowerOptions lower_options;
+    shelf::qwen4::Qwen4LowerOptions lower_options;
     lower_options.max_context_tokens = 64u;
-    auto lowered = q4::lower_qwen4exp_mtp_to_primitives(config, weights, lower_options);
+    auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(config, weights, lower_options);
     if (!lowered.ok()) {
         std::fprintf(stderr, "mtp lower: %s\n", lowered.status().message().c_str());
         return 1;
@@ -185,12 +186,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    q35::ExecutorModelInput input;
-    input.model.config = &mtp_config;
+    ::shelf::runtime::ExecutorModelInput input;
+    input.model.geometry.hidden_size = mtp_config.hidden_size;
+    input.model.geometry.vocab_size = mtp_config.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(
+        mtp_config.num_hidden_layers);
     input.model.embed_tokens = &weights.embed_tokens;
     input.lowered = lowered.release();
 
-    q35::ExecutorConfig exec_config;
+    ::shelf::runtime::ExecutorConfig exec_config;
     exec_config.max_batch_rows = 8u;
     exec_config.max_scheduled_requests = 1u;
     exec_config.max_scheduled_output_rows = 1u;
@@ -203,13 +207,22 @@ int main(int argc, char** argv) {
     exec_config.external_mask_bytes = ((mask_blocks + 7u) / 8u + 3u) & ~3u;
     exec_config.emit_normed_token_hidden = true;
     exec_config.normed_token_hidden_width = wide;
-    auto executor = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+    exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(mtp_config.attention_head_dim) *
+        mtp_config.partial_rotary_factor);
+    exec_config.rope.legacy_theta = mtp_config.rope_theta;
+    exec_config.kv.head_dim = static_cast<std::uint32_t>(mtp_config.attention_head_dim);
+    exec_config.kv.kv_heads = static_cast<std::uint32_t>(mtp_config.num_key_value_heads);
+    exec_config.kv.num_attention_layers = 1u;
+    exec_config.gdn_key_heads = mtp_config.linear_num_key_heads != 0u
+        ? static_cast<std::uint32_t>(mtp_config.linear_num_key_heads) : 16u;
+    auto executor = ::shelf::runtime::create_executor(std::move(input), slots.value(), gdn.value(),
                                          kv.value(), arena, exec_config);
     if (!executor.ok()) {
         std::fprintf(stderr, "executor: %s\n", executor.status().message().c_str());
         return 1;
     }
-    q35::Executor ex = executor.release();
+    ::shelf::runtime::Executor ex = executor.release();
     if (ex.input_mask.data() != nullptr) {
         std::size_t mask_bytes = 0u;
         if (ex.input_mask.required_span_bytes(mask_bytes).ok() && mask_bytes != 0u) {
@@ -234,7 +247,7 @@ int main(int argc, char** argv) {
 
     std::vector<::shelf::runtime::ScheduledRequest> requests;
     const std::vector<int32_t> tokens{248041, 77091, 279, 2614};
-    auto out = q35::execute_batch(
+    auto out = ::shelf::runtime::execute_batch(
         ex, make_batch(sequence.value(), requests, tokens, 1u), stream);
     if (!out.ok()) {
         std::fprintf(stderr, "execute: %s\n", out.status().message().c_str());
@@ -272,7 +285,7 @@ int main(int argc, char** argv) {
     }
     check(wide_nonzero, "MTP wide residual is non-zero");
 
-    (void)q35::executor_shutdown(ex);
+    (void)::shelf::runtime::executor_shutdown(ex);
     (void)st::release_paged_sequence_state(sequence.value(), stream);
     (void)hipStreamSynchronize(stream);
     (void)hipStreamDestroy(stream);

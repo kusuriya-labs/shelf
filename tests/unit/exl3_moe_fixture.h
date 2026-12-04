@@ -1,7 +1,7 @@
 #pragma once
 #include <shelf/core/memory/types.h>
 #include <shelf/io/safetensors_writer.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
 #include "moe_expert_fixture.h"
@@ -24,7 +24,7 @@ inline constexpr std::uint32_t kDownKa = 1u;
 
 struct Fixture {
     fs::path dir;
-    shelf::qwen35moe::Qwen35MoeTextConfig config;
+    shelf::qwen35::moe::Qwen35MoeTextConfig config;
     bool mcg = false;
 };
 

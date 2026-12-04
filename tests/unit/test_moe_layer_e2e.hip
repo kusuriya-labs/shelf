@@ -7,9 +7,9 @@
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/router.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35moe/weights/moe_expert_load.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35/moe/weights/moe_expert_load.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/quantization/codec/e4m3.h>
@@ -213,12 +213,12 @@ int main() {
     if (hipStreamCreate(&stream) != hipSuccess)
         return 1;
 
-    auto cfg = shelf::qwen35moe::read_qwen35_moe_text_config(kFixtureDir);
+    auto cfg = shelf::qwen35::moe::read_qwen35_moe_text_config(kFixtureDir);
     if (!cfg.ok()) {
         std::printf("FAIL fixture config: %s\n", cfg.status().message().c_str());
         return 1;
     }
-    const shelf::qwen35moe::Qwen35MoeTextConfig& config = cfg.value();
+    const shelf::qwen35::moe::Qwen35MoeTextConfig& config = cfg.value();
 
     auto oracle_open = shelf::io::SafetensorsReader::open(kFixtureDir + "/oracle.safetensors");
     if (!oracle_open.ok()) {
@@ -257,7 +257,7 @@ int main() {
     const std::string mlp = "model.language_model.layers.0.mlp.";
     for (uint32_t e = 0; e < experts; ++e)
         for (const char* proj : {"down_proj", "gate_proj", "up_proj"})
-            names.push_back(shelf::qwen35moe::moe_expert_tensor_name(0, e, proj, false));
+            names.push_back(shelf::qwen35::moe::moe_expert_tensor_name(0, e, proj, false));
     names.push_back(mlp + "gate.weight");
     names.push_back(mlp + "shared_expert_gate.weight");
     for (const char* proj : {"gate_proj", "up_proj", "down_proj"})
@@ -273,12 +273,12 @@ int main() {
         std::printf("FAIL reader: %s\n", reader.status().message().c_str());
         return 1;
     }
-    auto plan = shelf::qwen35moe::build_moe_expert_group_plan(config, 0);
+    auto plan = shelf::qwen35::moe::build_moe_expert_group_plan(config, 0);
     if (!plan.ok()) {
         std::printf("FAIL plan: %s\n", plan.status().message().c_str());
         return 1;
     }
-    const shelf::qwen35moe::MoeExpertGroupPlan& p = plan.value();
+    const shelf::qwen35::moe::MoeExpertGroupPlan& p = plan.value();
     check(p.w13_rows == 2u * inter && p.w13_cols == hidden && p.w2_rows == hidden &&
               p.w2_cols == inter,
           "fixture plan geometry");
@@ -289,7 +289,7 @@ int main() {
         return 1;
     }
     shelf::gpu::GpuArena gpu_arena = arena.release();
-    auto loaded = shelf::qwen35moe::load_moe_expert_group(reader.value(), p, gpu_arena, stream);
+    auto loaded = shelf::qwen35::moe::load_moe_expert_group(reader.value(), p, gpu_arena, stream);
     if (!loaded.ok()) {
         std::printf("FAIL expert load: %s\n", loaded.status().message().c_str());
         return 1;

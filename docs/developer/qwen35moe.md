@@ -10,16 +10,17 @@ Qwen3.8-Flash-Next の PLE・HyperConnection を持つ checkpoint は [Qwen4Exp 
 
 | 項目 | 値 |
 | --- | --- |
-| namespace | `shelf::qwen35moe` |
-| headers | `include/shelf/models/qwen35moe/` |
-| sources | `src/shelf/models/qwen35moe/` |
-| CMake target | `shelf_qwen35moe`（`shelf_qwen_hybrid` に依存。`shelf_qwen35` には依存しない） |
+| namespace | `shelf::qwen35::moe` |
+| headers | `include/shelf/models/qwen35/moe/` |
+| sources | `src/shelf/models/qwen35/moe/` |
+| CMake target | 独立 target を持たない（`shelf_qwen35` の source list に含まれる） |
 
 checkpoint の `model_type` は `qwen3_5_moe` だが、runtime family は `qwen35` のまま
 （rename しない）。MoE 固有の型・loader はこの module に置き、`shelf::qwen35` 側へ
-MoE の分岐を増やさない。逆に `shelf::qwen35moe` は `shelf::qwen35` を include しない。
-両家が共有するのは `shelf::qwen_hybrid`（`include/shelf/models/common/qwen_hybrid/`）だけ
-であり、dense / MoE の直接依存は `test_architecture_boundaries` が source と
+MoE の分岐を増やさない。`shelf::qwen35::moe` は `qwen35` の共通 config / weight 語彙を
+使えるが、dense の model lowering と dense FFN の weight は参照しない。
+両者が共有するのは `shelf::qwen_hybrid`（`include/shelf/models/common/qwen_hybrid/`）と
+`shelf::qwen_backbone` であり、境界は `test_architecture_boundaries` が source と
 `cmake/targets.cmake` の両方で拒否する。
 
 実装済みは config 契約、routed experts の weight 集約ロード、そして
@@ -31,7 +32,7 @@ lowering）は未実装**なので、`shelf-compute` は MoE checkpoint を prod
 
 ## 2. config 契約
 
-`shelf::qwen35moe::Qwen35MoeTextConfig` は FFN に依存しない geometry を持つ
+`shelf::qwen35::moe::Qwen35MoeTextConfig` は FFN に依存しない geometry を持つ
 `shelf::qwen_hybrid::QwenHybridConfig` を基底にし、expert 幾何は `MoeFfnConfig ffn` に
 まとめる。dense の `intermediate_size` はこの型に存在しない（`Qwen35TextConfig` は
 兄弟であり、基底でも MoE の特殊形でもない）。読み込みは
@@ -126,7 +127,7 @@ launch 時ではなく plan 時点で `Status::unsupported` にする。
 ### plan
 
 ```cpp
-// models/qwen35moe/weights/moe_weight_plan.h
+// models/qwen35/moe/weights/moe_weight_plan.h
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig&, std::size_t layer);
 std::size_t moe_expert_tensor_count(const Qwen35MoeTextConfig&);   // 物理 tensor 数（layers x experts x 3 x 2）
 std::string moe_expert_tensor_name(std::size_t layer, uint32_t expert, const char* projection, bool scale);
@@ -151,7 +152,7 @@ expert 毎の個別 H2D は使わない。ファイル順を native layout に�
 （codes / scale の interleave は canonical の AoS 禁止に反する）。
 
 ```cpp
-// models/qwen35moe/weights/moe_expert_load.h
+// models/qwen35/moe/weights/moe_expert_load.h
 Result<MoeExpertGroupWeights> load_moe_expert_group(
     const QuantizedModelReader&, const MoeExpertGroupPlan&,
     gpu::GpuArena&, hipStream_t);
@@ -177,7 +178,7 @@ routed expert 平面は expert ID の軸と、1 expert 内の matrix 軸を持�
 両方を保持する。
 
 ```cpp
-// models/qwen35moe/weights/moe_weight_plan.h
+// models/qwen35/moe/weights/moe_weight_plan.h
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(
     const Qwen35MoeTextConfig&, std::size_t layer, uint32_t ep_size, uint32_t ep_rank,
     uint32_t tp_size, uint32_t tp_rank);
@@ -200,7 +201,7 @@ Result<MoeExpertGroupPlan> build_moe_expert_group_plan(
 - local tile は `materialize_rank_local_canonical` で canonical から切り出し、MXFP4
   native preshuffle はその local tile に対して行う。1 expert の layout は TP で
   N / K が変わるため、rank 平面の byte 列を単一 GPU の平面と直接比較しない
-- qwen35moe の EP 単独構成は backbone を複製する。EP rank を backbone の TP 軸に
+- qwen35/moe の EP 単独構成は backbone を複製する。EP rank を backbone の TP 軸に
   使う axes overlap は現在 qwen4exp だけが実装している
 
 ## 4. 対象 checkpoint の幾何アンカー
@@ -231,7 +232,7 @@ factory に到達する前に拒否される。
 enum class ModelFamily { Dense, Moe };
 using LoadedModelWeights = std::variant<
     shelf::qwen35::Qwen35ModelWeights,          // family == Dense
-    shelf::qwen35moe::Qwen35MoeModelWeights>;   // family == Moe
+    shelf::qwen35::moe::Qwen35MoeModelWeights>;   // family == Moe
 ModelFamily model_family(const LoadedModelWeights&) noexcept;
 Result<ModelFamily> probe_model_dir(const std::string& model_dir);
 Result<LoadedModelWeights> load_model_weights(model_dir, arena, stream, options);
@@ -239,16 +240,16 @@ Result<LoadedModelWeights> load_model_weights(model_dir, arena, stream, options)
 
 - factory が保持するのは **有効な 1 family の weight だけ**。両 family を同時に持つ
   フィールドと、MoE から dense を取り出す `body()` は存在しない。具体型への access は
-  `std::get_if<shelf::qwen35moe::Qwen35MoeModelWeights>(...)` で明示する
+  `std::get_if<shelf::qwen35::moe::Qwen35MoeModelWeights>(...)` で明示する
   （null は「その family では無い」ことを意味する）。
-- `shelf_models` は `shelf_qwen35` と `shelf_qwen35moe` を link する唯一のターゲット。
+- `shelf_models` が `shelf_qwen35` を link する唯一のターゲット。
   両 family が互いを参照する必要はない（§1）。
 - factory はその family の validation を呼ぶ。GPU 実行方式は決めない。
 
 ### MoE 側の weight 保持
 
 ```cpp
-// shelf/models/qwen35moe/weights/moe_ffn_weights.h
+// shelf/models/qwen35/moe/weights/moe_ffn_weights.h
 struct MoeFfnWeights {          // 1 layer の MoE FFN
     MatrixWeight router;          // [experts, hidden]
     MatrixWeight expert_w13;      // rank-3 native SoA、gate 行が先（VRAM slot）
@@ -259,7 +260,7 @@ struct MoeFfnWeights {          // 1 layer の MoE FFN
     MatrixWeight shared_gate_proj, shared_up_proj, shared_down_proj;
 };
 
-// shelf/models/qwen35moe/weights/qwen35moe_model_load.h
+// shelf/models/qwen35/moe/weights/qwen35moe_model_load.h
 struct Qwen35MoeLayerWeights : shelf::qwen_hybrid::HybridLayerWeights {
     MoeFfnWeights ffn;
 };
@@ -284,7 +285,7 @@ MXFP4 / EXL3 の routed expert は `Qwen35MoeLoadOptions::moe_host_experts` で
 VRAM plane と host plane は同じ `MatrixWeight` 形状・batch stride を持ち、
 grouped GEMM は slot map で hit / miss を分けて同じ kernel を 2 回起動する。
 交換則は `shelf::moe::ExpertCache` が担い、family 側は
-`qwen35moe::expert_residency` で自分の plane を記述するだけで cache 自体は
+`qwen35::moe::expert_residency` で自分の plane を記述するだけで cache 自体は
 checkpoint を知らない。BF16 expert は従来どおりロード時に自動配置する。
 
 - **layer 配列は 1 つ**。dense FFN の空フィールドも、dense model の内包も無い。
@@ -668,7 +669,7 @@ workspace range や workspace storage の value と重ならないことを検�
   出力だけが各 operand と同一または非重複であることを要求する
   （`elementwise_dispatch.hip` の `output_alias_ok`）。
 
-## 6-2. lowering の契約（`shelf::qwen35moe`）
+## 6-2. lowering の契約（`shelf::qwen35::moe`）
 
 `lower_qwen35_moe_to_primitives(config, weights, options)` は `Qwen35MoeTextConfig` と
 `Qwen35MoeModelWeights` を受け取り、family 中立な `qwen_hybrid::HybridLoweredPrimitives` を
@@ -729,7 +730,7 @@ Qwen3.5 / 3.6 MoE EXL3-INT8 の単一リクエスト・単一行 AR decode（`ac
 | `test_grouped_row_shape` | `cpu;required` | group row 容量の数値（rows=1 / experts=256 / top_k=8 → group 8・group row 128 など）と不変条件（group 数は slot 数を超えない・容量は slot 数を覆う・16 の倍数）、`GROUPED_ROWS` value の binding 行数が容量基準になること、`grouped_row_shape` 未宣言の graph を graph 検証と `build_program` の両方が拒否すること、dense graph に grouped 行空間が現れないこと |
 | `test_program_moe_plan` | `cpu;required` | 1 MoE FFN の graph / program 配線: `MOE_ROUTER` 1 node から 3 dispatch・grouped linear 1 node から量子化+grouped の 2 dispatch・combine まで dispatch 列で固定、plan scratch が workspace に 1 本だけ確保され scratch を読む 7 dispatch すべてが同じ range を指すこと、fused 出力と activation 平面が group row 容量で確保されること、router が shape と不一致・combine が TOKEN_ROWS を読む・weight が rank-2・`k_padded` が平面 padding と不一致、いずれも拒否 |
 | `test_moe_program_execute` | `gpu1;required` | 実測 geometry（experts 256・top_k 8・hidden 2048・moe_inter 512）の 1 MoE FFN を program 経由で実行し、同じ kernel を直接呼んだ参照路径と combine 出力が bit 一致。9 dispatch すべて optimized path を通り、同一 workspace での 2 回目の実行が 1 回目と一致（plan scratch の zeroing が効いていることの固定）。logits の 1 entry が NaN の run が fault せず error word が `NUMERIC_ERROR` になり、clean な run では word が COMPLETE のままなこと |
-| `test_qwen35moe_executor` | `gpu1;required` | 合成 MoE checkpoint を `LoadedModel` 経由で load し、`create_executor` の実行経路で prefill + decode を回す。row bucket 16 / 64 / 128（group 行数容量と plan scratch 容量が変わる）で、program が `plan_scratch_slot` を持つこと、hidden 行が finite かつゼロででないこと、同一 rounds を別 sequence で実行すると同一 token になること（run 跨ぎ・層跨ぎで plan scratch が漏れないことの固定） |
+| `test_qwen35moe_executor` | `gpu1;required` | 合成 MoE checkpoint を `LoadedModel` 経由で load し、`create_executor` の実行経路で prefill + decode を回す。row bucket 16 / 64 / 128（group 行数容量と plan scratch 容量が変わる）で、`build_moe_model_definition` 経由の `ExecutorPlan` が `plan_moe_model_executor` と一致すること、program が `plan_scratch_slot` を持つこと、hidden 行が finite かつゼロででないこと、同一 rounds を別 sequence で実行すると同一 token になること（run 跨ぎ・層跨ぎで plan scratch が漏れないことの固定） |
 | `test_moe_layer_e2e` | `gpu1;required` | 1 MoE layer 全体（router → plan → 量子化 → grouped w13 → swiglu → 量子化 → grouped w2 → combine）が HF `Qwen3_5MoeSparseMoeBlock` の f64 参照と、段ごと / routed / 層合計の各 gate で一致。device router の選択は HF と完全一致、Shelf の codec が fixture payload を再現 |
 | `test_qwen35moe_tp_execution` | `gpu2;optional` | 合成 MoE checkpoint を 2 device で TP=2 実行し、TP=1 と同じ greedy token になること（rank 双方）、全 expert を保持したまま各 expert の gate/up rows と down cols が半幅・shared expert が半幅・KV pool が半分の kv heads・router は全 expert 数を持つこと、hidden / logits 行が TP=1 と 5 % 以内、barrier 後の logits が rank 間で bit 一致すること |
 | `test_qwen35moe_rows_parity` | `gpu1;required` | 同じ prompt を executor で違う batch 行数の walk（1 行ずつ / 4+4 / 2x4 / 8 / 3+5 / 1+7 / 2+6 / 5+3 / 3+3+2 / 1+1+6 / 4+1x4 / 1x4+4）で forward し、token 行ごとの hidden が 1 行 walk と一致すること（forward の batch 行数非依存）。GDN 層を含む fixture と全 layer full attention の fixture の両方で行う。combine が shared gate 平面の row stride を仮定すると 2 行目以降の shared expert が落ちてこの一致が壊れる |
@@ -796,7 +797,6 @@ decode は `shelf-compute` で通る。実行の経緯と計測値は `docs/rese
   `Qwen35MoeLowerOptions::stage` でその範囲だけ lower する。embed は first stage、lm_head と
   final norm は last stage。expert 平面は layer 軸で割られ、**TP と PP を同時に割る配線は
   無い**（stage + partition plan は loader で `unsupported`）。stage model は
-  `shelf::models::PipelineStageModel` 経由で注入され、executor footprint は
-  `token_row_ffn_size`（shared expert 幅）と `ffn_workspace_reserve_bytes`
-  （group 行平面 + plan scratch）の 2 項で組む。契約は
-  [multi-gpu.md](multi-gpu.md) の pipeline parallel 節が正本
+  `shelf::models::PipelineStageModel` 経由で注入され、step の必要容量は
+  `ExecutorPlan::arena_bytes` が正本である（group 行平面と plan scratch を含む）。
+  契約は [multi-gpu.md](multi-gpu.md) の pipeline parallel 節が正本

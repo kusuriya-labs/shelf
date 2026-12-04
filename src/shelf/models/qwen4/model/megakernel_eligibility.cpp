@@ -1,0 +1,47 @@
+#include <shelf/models/qwen4/model/megakernel_eligibility.h>
+
+#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+
+namespace shelf {
+namespace qwen4 {
+namespace {
+
+bool exl3_or_bf16(const shelf::weights::MatrixWeight& w) noexcept {
+    return w.encoding == shelf::weights::MatrixEncoding::Bf16 ||
+           w.encoding == shelf::weights::MatrixEncoding::Exl3;
+}
+
+}  // namespace
+
+bool qwen4_35b_megakernel_capable(const Qwen4TextConfig& config,
+                                  const moe::Qwen4MoeRankWeights& weights) noexcept {
+    using namespace shelf::kernel;
+    if (config.hidden_size != kQwen4_35bHidden ||
+        config.num_hidden_layers != kQwen4_35bLayers ||
+        config.hc_count != kQwen4_35bHc || config.hc_lowrank != kQwen4_35bLowrank ||
+        config.ffn.num_experts != kQwen4_35bExperts ||
+        config.ffn.num_experts_per_tok != kQwen4_35bTopK ||
+        config.ffn.moe_intermediate_size != kQwen4_35bMoeInter ||
+        config.ffn.shared_expert_intermediate_size != kQwen4_35bSharedInter) {
+        return false;
+    }
+    if (weights.layers.size() != kQwen4_35bLayers ||
+        weights.ffn.size() != kQwen4_35bLayers) {
+        return false;
+    }
+    if (!exl3_or_bf16(weights.embed_tokens) || !exl3_or_bf16(weights.lm_head)) {
+        return false;
+    }
+    for (std::size_t layer = 0; layer < weights.ffn.size(); ++layer) {
+        const auto& ffn = weights.ffn[layer];
+        if (ffn.experts.global_experts != kQwen4_35bExperts) return false;
+        if (!exl3_or_bf16(ffn.router) || !exl3_or_bf16(ffn.gate_experts) ||
+            !exl3_or_bf16(ffn.up_experts) || !exl3_or_bf16(ffn.down_experts)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace qwen4
+}  // namespace shelf

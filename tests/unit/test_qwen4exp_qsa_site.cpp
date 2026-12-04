@@ -1,5 +1,6 @@
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
-#include <shelf/models/qwen4exp/model/qsa_lowering.h>
+#include <shelf/models/common/emitter.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/qwen4/model/qsa_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 
@@ -43,7 +44,7 @@ int main() {
     constexpr std::uint32_t kTopK = 3u;
     constexpr std::uint32_t kMaskBytes = 4u;
 
-    shelf::qwen4exp::Qwen4ExpTextConfig config;
+    shelf::qwen4::Qwen4TextConfig config;
     config.hidden_size = kHidden;
     config.attention_head_dim = 256u;
     config.partial_rotary_factor = 0.25f;
@@ -54,7 +55,7 @@ int main() {
     config.indexer.head_dim = kIndexDim;
     config.indexer.budget = 8u;
     config.indexer.compress_ratio = 4u;
-    const auto from_config = shelf::qwen4exp::make_qwen4exp_qsa_indexer_geometry(
+    const auto from_config = shelf::qwen4::make_qwen4_qsa_indexer_geometry(
         config, kBlocks, 2u);
     check(from_config.hidden == kHidden && from_config.heads == kIndexHeads &&
               from_config.head_dim == kIndexDim &&
@@ -76,8 +77,8 @@ int main() {
     const std::uint32_t weight_index = static_cast<std::uint32_t>(graph.weight_table.size());
     graph.weight_table.push_back(rt::MatrixwiseShapeKey{qk.rows, qk.cols});
 
-    shelf::qwen_hybrid::Emitter em{graph};
-    shelf::qwen4exp::Qwen4ExpQsaIndexerGeometry geometry;
+    shelf::models::Emitter em{graph};
+    shelf::qwen4::Qwen4QsaIndexerGeometry geometry;
     geometry.hidden = kHidden;
     geometry.heads = kIndexHeads;
     geometry.head_dim = kIndexDim;
@@ -90,14 +91,14 @@ int main() {
     geometry.theta = 10000000.0f;
     geometry.position_scale = 1.0f;
 
-    shelf::qwen4exp::Qwen4ExpQsaIndexerWeights weights;
+    shelf::qwen4::Qwen4QsaIndexerWeights weights;
     weights.qk_proj = &qk;
-    shelf::qwen4exp::Qwen4ExpQsaIndexerIndices indices;
+    shelf::qwen4::Qwen4QsaIndexerIndices indices;
     indices.w_qk_proj = weight_index;
     indices.p_q_norm = 0u;
     indices.p_k_norm = 1u;
 
-    auto emitted = shelf::qwen4exp::emit_qwen4exp_qsa_indexer(
+    auto emitted = shelf::qwen4::emit_qwen4_qsa_indexer(
         em, geometry, weights, indices, normed, "qsa_test.");
     if (!emitted.ok()) {
         std::printf("FAIL emit: %s\n", emitted.status().message().c_str());
@@ -120,7 +121,7 @@ int main() {
               graph.states[0].state_index == 2u,
           "QSA indexer registers one key state");
 
-    rt::WeightSlot slot = shelf::qwen_hybrid::make_weight_slot(qk);
+    rt::WeightSlot slot = shelf::qwen_backbone::make_weight_slot(qk);
     const rt::WeightSlot slots[1] = {slot};
     rt::WeightTableView weights_view{slots, 1u};
     rt::StaticParameterSlot parameters[3] = {};
@@ -195,8 +196,8 @@ int main() {
             qsa_graph.weight_table.push_back(rt::MatrixwiseShapeKey{w->rows, w->cols});
         }
 
-        shelf::qwen_hybrid::Emitter qsa_em{qsa_graph};
-        shelf::qwen4exp::Qwen4ExpQsaLoweringGeometry qsa_geometry;
+        shelf::models::Emitter qsa_em{qsa_graph};
+        shelf::qwen4::Qwen4QsaLoweringGeometry qsa_geometry;
         qsa_geometry.attention.query_heads = kQHeads;
         qsa_geometry.attention.kv_heads = kKvHeads;
         qsa_geometry.attention.head_dim = kAttnHeadDim;
@@ -205,14 +206,14 @@ int main() {
         qsa_geometry.attention.eps = 1e-6f;
         qsa_geometry.indexer = geometry;
 
-        shelf::qwen4exp::Qwen4ExpQsaLoweringWeights qsa_weights;
+        shelf::qwen4::Qwen4QsaLoweringWeights qsa_weights;
         qsa_weights.attention.q = &q_proj;
         qsa_weights.attention.k = &k_proj;
         qsa_weights.attention.v = &v_proj;
         qsa_weights.attention.o = &o_proj;
         qsa_weights.indexer.qk_proj = &qk;
 
-        shelf::qwen4exp::Qwen4ExpQsaLoweringIndices qsa_indices;
+        shelf::qwen4::Qwen4QsaLoweringIndices qsa_indices;
         qsa_indices.attention.w_q = base_weight;
         qsa_indices.attention.w_k = base_weight + 1u;
         qsa_indices.attention.w_v = base_weight + 2u;
@@ -224,7 +225,7 @@ int main() {
         qsa_indices.indexer.p_q_norm = 2u;
         qsa_indices.indexer.p_k_norm = 3u;
 
-        auto qsa_out = shelf::qwen4exp::emit_qwen4exp_qsa(
+        auto qsa_out = shelf::qwen4::emit_qwen4_qsa(
             qsa_em, qsa_geometry, qsa_weights, qsa_indices, qsa_normed, "qsa_layer.");
         if (!qsa_out.ok()) {
             std::printf("FAIL qsa site emit: %s\n",
@@ -257,11 +258,11 @@ int main() {
         check(mask_after_indexer, "QSA block mask is produced before the attention");
 
         const rt::WeightSlot qsa_slots[5] = {
-            shelf::qwen_hybrid::make_weight_slot(q_proj),
-            shelf::qwen_hybrid::make_weight_slot(k_proj),
-            shelf::qwen_hybrid::make_weight_slot(v_proj),
-            shelf::qwen_hybrid::make_weight_slot(o_proj),
-            shelf::qwen_hybrid::make_weight_slot(qk),
+            shelf::qwen_backbone::make_weight_slot(q_proj),
+            shelf::qwen_backbone::make_weight_slot(k_proj),
+            shelf::qwen_backbone::make_weight_slot(v_proj),
+            shelf::qwen_backbone::make_weight_slot(o_proj),
+            shelf::qwen_backbone::make_weight_slot(qk),
         };
         rt::WeightTableView qsa_weights_view{qsa_slots, 5u};
         rt::StaticParameterSlot qsa_parameters[4] = {};

@@ -111,7 +111,7 @@ Status load_hybrid_model_level_quantized(
     const QwenHybridConfig& config,
     gpu::GpuArena& arena,
     hipStream_t stream,
-    const HybridLoadOptions& options,
+    const ::shelf::weights::ModelLoadOptions& options,
     HybridModelLevelWeights& weights)
 {
     const bool need_embedding =
@@ -163,7 +163,7 @@ Status load_hybrid_layer_body_quantized(
     const qqb::QuantizedModelReader& reader,
     const QwenHybridConfig& config,
     std::size_t layer,
-    const HybridLoadOptions& options,
+    const ::shelf::weights::ModelLoadOptions& options,
     HybridLayerWeights& w)
 {
     return load_hybrid_layer_body_quantized_at(arena, stream, reader,
@@ -177,7 +177,7 @@ Status load_hybrid_layer_body_quantized_at(
     const qqb::QuantizedModelReader& reader,
     const std::string& prefix,
     bool is_gdn,
-    const HybridLoadOptions& options,
+    const ::shelf::weights::ModelLoadOptions& options,
     HybridLayerWeights& w)
 {
     w.is_gdn = is_gdn;

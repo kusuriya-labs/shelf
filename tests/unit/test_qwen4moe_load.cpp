@@ -1,7 +1,8 @@
+#include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/core/memory/arena.h>
-#include <shelf/models/common/qwen4_hybrid/config.h>
-#include <shelf/models/common/qwen4_hybrid/ple_table.h>
-#include <shelf/models/qwen4moe/weights/qwen4moe_weights.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/fp8/fp8_native.h>
@@ -57,7 +58,7 @@ std::uint64_t splitmix_ref(std::uint64_t value) {
 }
 
 std::vector<std::uint64_t> expected_ple_rows(
-    const shelf::qwen4_hybrid::Qwen4TextConfig& config,
+    const shelf::qwen4::Qwen4TextConfig& config,
     const std::vector<std::int32_t>& history, std::size_t out_len) {
     const std::size_t heads = config.ple.ngram_heads();
     std::vector<std::int64_t> sizes;
@@ -139,7 +140,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--arena-gib") == 0 && i + 1 < argc) arena_gib = std::stoul(argv[++i]);
     }
 
-    auto config_result = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
+    auto config_result = shelf::qwen4::read_qwen4_text_config(model_dir);
     if (!config_result.ok()) {
         std::fprintf(stderr, "config: %s\n", config_result.status().message().c_str());
         return 1;
@@ -163,7 +164,10 @@ int main(int argc, char** argv) {
           "HF fp8 block quantization is detected");
 
     if (!skip_ple) {
-        auto table = shelf::qwen4_hybrid::PleTable::load(model_dir, config);
+        auto geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
+        check(geometry.ok(), "PLE geometry resolves");
+        if (!geometry.ok()) return 1;
+        auto table = shelf::qwen_backbone::PleTable::load(model_dir, geometry.value());
         if (!table.ok()) {
             std::fprintf(stderr, "PLE: %s\n", table.status().message().c_str());
             return 1;
@@ -171,7 +175,7 @@ int main(int argc, char** argv) {
         const auto& ple = table.value();
         check(ple.row_width() == 128u && ple.head_count() == 16u,
               "PLE table row width and head count");
-        check(ple.rows() == shelf::qwen4_hybrid::qwen4_ple_padded_rows(config).value(),
+        check(ple.rows() == shelf::qwen4::qwen4_ple_padded_rows(config).value(),
               "PLE table covers the padded row count");
         std::vector<std::int32_t> history = {
             config.ple.eos_token_id, config.ple.eos_token_id, 100, 200, 300};
@@ -203,18 +207,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "stream create failed\n");
         return 1;
     }
-    shelf::qwen4moe::LoadOptions options;
+    shelf::qwen4::moe::LoadOptions options;
     options.tp_size = tp_size;
     options.tp_rank = tp_rank;
     options.ep_size = ep_size;
     options.ep_rank = ep_rank;
     options.load_mtp = true;
-    auto weights = shelf::qwen4moe::load_rank(model_dir, arena.value(), stream, options);
+    auto weights = shelf::qwen4::moe::load_rank(model_dir, arena.value(), stream, options);
     if (!weights.ok()) {
         std::fprintf(stderr, "load: %s\n", weights.status().message().c_str());
         return 1;
     }
-    auto valid = shelf::qwen4moe::validate_rank(
+    auto valid = shelf::qwen4::moe::validate_rank(
         weights.value(), config, tp_size, tp_rank, ep_size, ep_rank, tp_size);
     check(valid.ok(), "loaded rank validates");
     if (!valid.ok()) std::fprintf(stderr, "validate: %s\n", valid.message().c_str());
@@ -224,21 +228,21 @@ int main(int argc, char** argv) {
               w.lm_head.encoding == shelf::weights::MatrixEncoding::Bf16,
           "lm_head is INT8 W32 or BF16");
     check(w.layers.size() == config.num_hidden_layers, "layer count");
-    const auto& layer0 = w.layers[0];
+    const auto& ffn0 = w.ffn[0];
     const std::uint32_t local_experts = static_cast<std::uint32_t>(config.ffn.num_experts / ep_size);
     const std::uint32_t local_inter =
         static_cast<std::uint32_t>(config.ffn.moe_intermediate_size / tp_size);
-    check(layer0.mlp.gate_experts.experts == local_experts &&
-              layer0.mlp.gate_experts.rows == local_inter &&
-              layer0.mlp.gate_experts.cols == config.hidden_size &&
-              layer0.mlp.gate_experts.encoding ==
+    check(ffn0.gate_experts.experts == local_experts &&
+              ffn0.gate_experts.rows == local_inter &&
+              ffn0.gate_experts.cols == config.hidden_size &&
+              ffn0.gate_experts.encoding ==
                   shelf::weights::MatrixEncoding::Fp8Finegrained &&
-              layer0.mlp.gate_experts.preshuffled,
+              ffn0.gate_experts.preshuffled,
           "routed gate experts are native block FP8");
-    check(layer0.mlp.down_experts.rows == config.hidden_size &&
-              layer0.mlp.down_experts.cols == local_inter,
+    check(ffn0.down_experts.rows == config.hidden_size &&
+              ffn0.down_experts.cols == local_inter,
           "routed down experts split K on TP");
-    check(w.mtp.present && w.mtp.layer.mlp.gate_experts.encoding ==
+    check(w.mtp.present && w.mtp_ffn.gate_experts.encoding ==
                                shelf::weights::MatrixEncoding::Fp8Finegrained,
           "MTP routed experts are native block FP8");
     std::fprintf(stderr, "resident weights: %.3f GiB, host pinned: %.3f GiB\n",
@@ -290,11 +294,11 @@ int main(int argc, char** argv) {
                 std::vector<std::uint8_t> codes(native.codes_bytes);
                 std::vector<float> scales_out(native.scale_count);
                 check(hipMemcpy(codes.data(),
-                                w.layers[0].mlp.gate_experts.codes.data<void>(),
+                                w.ffn[0].gate_experts.codes.data<void>(),
                                 codes.size(), hipMemcpyDeviceToHost) == hipSuccess,
                       "expert codes readback");
                 check(hipMemcpy(scales_out.data(),
-                                w.layers[0].mlp.gate_experts.scales.data<void>(),
+                                w.ffn[0].gate_experts.scales.data<void>(),
                                 scales_out.size() * sizeof(float),
                                 hipMemcpyDeviceToHost) == hipSuccess,
                       "expert scales readback");

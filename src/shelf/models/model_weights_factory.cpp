@@ -5,8 +5,9 @@
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
-#include <shelf/models/common/qwen4_hybrid/config.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
 
@@ -83,45 +84,99 @@ ModelFamily model_family(const LoadedModelWeights& loaded) noexcept {
     if (std::holds_alternative<shelf::hunyuan_dense::ModelWeights>(loaded))
         return ModelFamily::HunyuanDense;
     if (std::holds_alternative<shelf::plamo3::ModelWeights>(loaded)) return ModelFamily::Plamo3;
-    return std::holds_alternative<shelf::qwen35moe::Qwen35MoeModelWeights>(loaded)
+    return std::holds_alternative<shelf::qwen35::moe::Qwen35MoeModelWeights>(loaded)
         ? ModelFamily::Moe
         : ModelFamily::Dense;
 }
 
-Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
+ModelFamily family_of(const ModelClassification& classification) noexcept {
+    switch (classification.checkpoint) {
+        case CheckpointContract::Qwen4Exp:
+            return ModelFamily::Qwen4Exp;
+        case CheckpointContract::Qwen4Moe:
+            return ModelFamily::Qwen4Moe;
+        case CheckpointContract::Qwen35Moe:
+            return ModelFamily::Moe;
+        case CheckpointContract::Plamo3:
+            return ModelFamily::Plamo3;
+        case CheckpointContract::HunyuanDense:
+            return ModelFamily::HunyuanDense;
+        case CheckpointContract::Inkling2:
+            return ModelFamily::Inkling2;
+        case CheckpointContract::Qwen35Dense:
+            break;
+    }
+    return ModelFamily::Dense;
+}
+
+Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
+    ModelClassification classification;
     auto hunyuan = shelf::hunyuan_dense::is_hunyuan_dense_config(model_dir);
     if (!hunyuan.ok()) return hunyuan.status();
     if (hunyuan.value()) {
         auto config = shelf::hunyuan_dense::read_config(model_dir);
         if (!config.ok()) return config.status();
-        return ModelFamily::HunyuanDense;
+        classification.architecture = ModelArchitecture::HunyuanDense;
+        classification.checkpoint = CheckpointContract::HunyuanDense;
+        classification.ffn = FfnKind::Dense;
+        return classification;
     }
     auto plamo = shelf::plamo3::is_plamo3_config(model_dir);
     if (!plamo.ok()) return plamo.status();
     if (plamo.value()) {
         auto config = shelf::plamo3::read_config(model_dir);
         if (!config.ok()) return config.status();
-        return ModelFamily::Plamo3;
+        classification.architecture = ModelArchitecture::Plamo3;
+        classification.checkpoint = CheckpointContract::Plamo3;
+        classification.ffn = FfnKind::Dense;
+        return classification;
     }
     auto inkling = shelf::inkling2::probe_config(model_dir);
     if (!inkling.ok()) return inkling.status();
-    if (inkling.value()) return ModelFamily::Inkling2;
-    auto experts = shelf::qwen35moe::read_declared_num_experts(model_dir);
+    if (inkling.value()) {
+        classification.architecture = ModelArchitecture::Inkling2;
+        classification.checkpoint = CheckpointContract::Inkling2;
+        classification.ffn = FfnKind::Dense;
+        return classification;
+    }
+    auto experts = shelf::qwen35::moe::read_declared_num_experts(model_dir);
     if (!experts.ok()) return experts.status();
     auto ple = shelf::qwen_hybrid::has_text_config_key(model_dir, "ple_layer_ids");
     if (!ple.ok()) return ple.status();
     auto hc = shelf::qwen_hybrid::has_text_config_key(model_dir, "hc_count");
     if (!hc.ok()) return hc.status();
     if (ple.value() && hc.value()) {
-        auto qwen4 = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
+        auto qwen4 = shelf::qwen4::read_qwen4_text_config(model_dir);
         if (!qwen4.ok()) return qwen4.status();
-        if (is_qwen4_moe_identity(qwen4.value().declared_model_type)) {
-            return probe_qwen4_moe_family(model_dir);
+        const auto declared_experts = qwen4.value().ffn.num_experts;
+        if (declared_experts != 0u) {
+            auto moe_config = shelf::qwen4::moe::read_qwen4_moe_text_config(model_dir);
+            if (!moe_config.ok()) return moe_config.status();
         }
-        return ModelFamily::Qwen4Exp;
+        classification.architecture = ModelArchitecture::Qwen4;
+        classification.ffn = declared_experts != 0u ? FfnKind::Moe : FfnKind::Dense;
+        if (is_qwen4_moe_identity(qwen4.value().declared_model_type)) {
+            auto family = probe_qwen4_moe_family(model_dir);
+            if (!family.ok()) return family.status();
+            classification.checkpoint = family.value() == ModelFamily::Qwen4Moe
+                ? CheckpointContract::Qwen4Moe
+                : CheckpointContract::Qwen4Exp;
+        } else {
+            classification.checkpoint = CheckpointContract::Qwen4Exp;
+        }
+        return classification;
     }
-    if (experts.value() > 0u) return ModelFamily::Moe;
-    return ModelFamily::Dense;
+    classification.architecture = ModelArchitecture::Qwen35;
+    classification.ffn = experts.value() > 0u ? FfnKind::Moe : FfnKind::Dense;
+    classification.checkpoint = experts.value() > 0u ? CheckpointContract::Qwen35Moe
+                                                     : CheckpointContract::Qwen35Dense;
+    return classification;
+}
+
+Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
+    auto classification = classify_model_dir(model_dir);
+    if (!classification.ok()) return classification.status();
+    return family_of(classification.value());
 }
 
 Result<LoadedModelWeights> load_model_weights(
@@ -181,16 +236,16 @@ Result<LoadedModelWeights> load_model_weights(
                     "a model with grouped experts has no pipeline stage weight load", __FILE__,
                     __LINE__);
             }
-            shelf::qwen35moe::Qwen35MoeLoadOptions moe_options;
-            static_cast<shelf::qwen_hybrid::HybridLoadOptions&>(moe_options) =
-                static_cast<const shelf::qwen_hybrid::HybridLoadOptions&>(options);
+            shelf::qwen35::moe::Qwen35MoeLoadOptions moe_options;
+            static_cast<shelf::weights::ModelLoadOptions&>(moe_options) =
+                static_cast<const shelf::weights::ModelLoadOptions&>(options);
             moe_options.load_mtp_layers = options.load_mtp_layers;
-            auto config = shelf::qwen35moe::read_qwen35_moe_text_config(model_dir);
+            auto config = shelf::qwen35::moe::read_qwen35_moe_text_config(model_dir);
             if (!config.ok()) return config.status();
-            auto weights = shelf::qwen35moe::load_qwen35moe_weights(model_dir, arena, stream,
+            auto weights = shelf::qwen35::moe::load_qwen35moe_weights(model_dir, arena, stream,
                                                                     moe_options);
             if (!weights.ok()) return weights.status();
-            Status valid = shelf::qwen35moe::validate_qwen35moe_weights(weights.value(),
+            Status valid = shelf::qwen35::moe::validate_qwen35moe_weights(weights.value(),
                                                                         config.value());
             if (!valid.ok()) return valid;
             return LoadedModelWeights{weights.release()};

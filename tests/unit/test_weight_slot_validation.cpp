@@ -1,8 +1,8 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
-#include <shelf/models/qwen35moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/weights/matrix_weight.h>
 
@@ -29,8 +29,8 @@ alignas(64) unsigned char g_backing[64];
 const void* g_ptr = g_backing;
 
 // Measured text_config of models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4.
-shelf::qwen35moe::Qwen35MoeTextConfig moe_config() {
-    shelf::qwen35moe::Qwen35MoeTextConfig c;
+shelf::qwen35::moe::Qwen35MoeTextConfig moe_config() {
+    shelf::qwen35::moe::Qwen35MoeTextConfig c;
     c.vocab_size = 248320;
     c.hidden_size = 2048;
     c.num_hidden_layers = 40;
@@ -106,8 +106,8 @@ MW::MatrixWeight mxfp4_matrix(uint32_t rows, uint32_t cols, uint32_t k_padded,
 }  // namespace
 
 int main() {
-    const shelf::qwen35moe::Qwen35MoeTextConfig cfg = moe_config();
-    auto plan = shelf::qwen35moe::build_moe_expert_group_plan(cfg, 0);
+    const shelf::qwen35::moe::Qwen35MoeTextConfig cfg = moe_config();
+    auto plan = shelf::qwen35::moe::build_moe_expert_group_plan(cfg, 0);
     if (!plan.ok()) {
         std::printf("FAIL build_moe_expert_group_plan: %s\n", plan.status().message().c_str());
         return 1;
@@ -227,7 +227,7 @@ int main() {
 
     {
         const MW::MatrixWeight w = mxfp4_matrix(rows, cols, kp, experts);
-        const RT::WeightSlot s = shelf::qwen_hybrid::make_weight_slot(w);
+        const RT::WeightSlot s = shelf::qwen_backbone::make_weight_slot(w);
         check(s.experts == experts, "make_weight_slot carries the expert count");
         check(s.codes_batch_stride_bytes == w.codes_batch_stride_bytes,
               "make_weight_slot carries the codes batch stride");
@@ -239,16 +239,16 @@ int main() {
     }
     {
         const MW::MatrixWeight w = mxfp4_matrix(5120, 2048, 2048, 1u);
-        const RT::WeightSlot s = shelf::qwen_hybrid::make_weight_slot(w);
+        const RT::WeightSlot s = shelf::qwen_backbone::make_weight_slot(w);
         check(s.experts == 1u, "a dense weight slot has one expert");
         check(s.codes_batch_stride_bytes == 0u && s.scales_batch_stride_bytes == 0u,
               "a dense weight slot has no batch stride");
     }
 
     {
-        shelf::qwen35moe::Qwen35MoeTextConfig bad = cfg;
+        shelf::qwen35::moe::Qwen35MoeTextConfig bad = cfg;
         bad.hidden_size = 1984;
-        check(!shelf::qwen35moe::build_moe_expert_group_plan(bad, 0).ok(),
+        check(!shelf::qwen35::moe::build_moe_expert_group_plan(bad, 0).ok(),
               "a k_padded that the grouped layout cannot read has no expert group plan");
     }
 

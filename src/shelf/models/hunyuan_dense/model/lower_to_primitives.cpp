@@ -1,7 +1,7 @@
 #include <shelf/models/hunyuan_dense/model/lower_to_primitives.h>
 
-#include <shelf/models/common/qwen_hybrid/emitter.h>
-#include <shelf/models/common/qwen_hybrid/weight_slot.h>
+#include <shelf/models/common/emitter.h>
+#include <shelf/models/common/qwen_backbone/weight_slot.h>
 
 #include <cmath>
 #include <cstdint>
@@ -10,9 +10,8 @@
 
 namespace shelf::hunyuan_dense {
 namespace RT = shelf::runtime;
-namespace QH = shelf::qwen_hybrid;
 
-Result<QH::HybridLoweredPrimitives> lower_to_primitives(const Config& c, const ModelWeights& w) {
+Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(const Config& c, const ModelWeights& w) {
     if (w.layers.size() != c.num_hidden_layers || c.head_dim == 0 ||
         c.num_key_value_heads == 0 || c.num_attention_heads == 0 ||
         c.num_attention_heads % c.num_key_value_heads != 0 ||
@@ -31,12 +30,12 @@ Result<QH::HybridLoweredPrimitives> lower_to_primitives(const Config& c, const M
     const std::uint32_t kv = static_cast<std::uint32_t>(c.num_key_value_heads * c.head_dim);
     const std::uint32_t f = static_cast<std::uint32_t>(c.intermediate_size);
 
-    QH::HybridLoweredPrimitives lowered;
+    ::shelf::runtime::LoweredPrimitives lowered;
     auto& pg = lowered.graph;
-    QH::Emitter em{pg};
+    ::shelf::models::Emitter em{pg};
 
     auto weight = [&](const shelf::weights::MatrixWeight& m) {
-        lowered.weights.push_back(QH::make_weight_slot(m));
+        lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(m));
         return static_cast<std::uint32_t>(lowered.weights.size() - 1);
     };
     auto param = [&](const gpu::Tensor& t) {

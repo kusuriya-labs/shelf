@@ -34,11 +34,6 @@ bool env_flag_set(const char* name) {
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
-bool is_qwen4_35b_model_type(std::string_view t) noexcept {
-    return t == "qwen4_moe" || t == "qwen4_moe_text" || t == "qwen4_moe_vision" ||
-           t == "qwen4_exp" || t == "qwen4_exp_text" || t == "qwen4_exp_vision";
-}
-
 bool is_dense_linear_kernel(KernelId k) noexcept {
     return k == KernelId::LINEAR_BF16 || k == KernelId::LINEAR_EXL3_INT8;
 }
@@ -1337,11 +1332,10 @@ uint64_t qwen4_35b_megakernel_program_fingerprint(
 }
 
 bool qwen4_35b_megakernel_graph_compatible(
-    std::string_view declared_model_type,
     const Program& program,
     const HostExecutionContext& ctx,
     uint64_t program_fingerprint) {
-    if (!qwen4_35b_megakernel_eligible(declared_model_type, ctx)) {
+    if (!qwen4_35b_megakernel_eligible(ctx)) {
         return false;
     }
     if (program.weight_slot_count > ctx.weight_count ||
@@ -1398,8 +1392,7 @@ Status copy_qwen4_35b_megakernel_last_block_mask(
     return Status::make_ok();
 }
 
-bool qwen4_35b_megakernel_eligible(std::string_view declared_model_type,
-                                   const HostExecutionContext& ctx) {
+bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
     static const bool debug_block =
         std::getenv("SHELF_OP_DUMP") || std::getenv("SHELF_OP_SYNC") ||
         std::getenv("SHELF_LAYER_DUMP_DIR") || std::getenv("SHELF_KV_CALIB_DUMP") ||
@@ -1434,7 +1427,6 @@ bool qwen4_35b_megakernel_eligible(std::string_view declared_model_type,
            kernel_mode_auto &&
            !has_spec_history &&
            env_default_on("SHELF_QWEN4_35B_MEGAKERNEL") &&
-           is_qwen4_35b_model_type(declared_model_type) &&
            ctx.role == ExecutionRole::Decode &&
            ctx.actual_rows == 1u &&
            ctx.num_requests == 1u &&
@@ -1460,9 +1452,7 @@ bool qwen4_35b_megakernel_eligible(std::string_view declared_model_type,
            qwen4_35b_megakernel_supported();
 }
 
-Result<bool> try_qwen4_35b_megakernel(std::string_view declared_model_type,
-                                      const Program& program,
-                                      HostExecutionContext& ctx,
+Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionContext& ctx,
                                       hipStream_t stream) {
     const auto miss = [](const char* reason, size_t offset = 0u) -> Result<bool> {
         if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
@@ -1471,7 +1461,7 @@ Result<bool> try_qwen4_35b_megakernel(std::string_view declared_model_type,
         return false;
     };
 
-    if (!qwen4_35b_megakernel_eligible(declared_model_type, ctx)) {
+    if (!qwen4_35b_megakernel_eligible(ctx)) {
         return miss("ineligible batch/env/kv");
     }
     if (ctx.qwen4_35b_cache == nullptr) {

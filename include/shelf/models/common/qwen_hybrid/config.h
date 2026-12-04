@@ -1,6 +1,7 @@
 #pragma once
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/stop_tokens.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
+#include <shelf/models/common/model_identity.h>
 
 #include <cstddef>
 #include <string>
@@ -30,7 +31,7 @@ struct QwenHybridConfig {
     std::size_t num_key_value_heads = 0;
     std::size_t attention_head_dim = 0;
 
-    StopTokens stop_tokens;
+    shelf::scheduling::StopTokens stop_tokens;
 
     float rms_norm_eps = 1.0e-6f;
     float rope_theta = 10000000.0f;
@@ -60,13 +61,8 @@ struct QwenHybridConfig {
 // cannot reach tensor lookup.
 Result<QwenHybridConfig> read_qwen_hybrid_config(const std::string& model_dir);
 
-// The identities this build implements, for diagnostics and tests.
-const std::vector<std::string>& supported_model_identities();
-
-// Gates config.json on the identity it declares, without reading any other field.
-// Every config entry point gates on this first, so an unimplemented architecture is
-// named as such instead of failing later on a tensor name.
-Status check_config_identity(const std::string& model_dir);
+using ::shelf::models::check_config_identity;
+using ::shelf::models::supported_model_identities;
 
 Result<bool> read_tie_word_embeddings(const std::string& model_dir);
 

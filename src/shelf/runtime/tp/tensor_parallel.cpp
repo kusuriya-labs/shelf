@@ -11,9 +11,10 @@
 #include <shelf/runtime/dflash2/proposal_shard.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor_footprint.h>
+#include <shelf/runtime/memory_plan.h>
+#include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/models/tp_rank_model.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -27,10 +28,6 @@ namespace runtime {
 namespace {
 
 using ::shelf::weights::add_matrix_bytes;
-
-std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
-    return (a + b - 1u) / b;
-}
 
 std::size_t tp_inbox_bytes(const Executor& executor, uint32_t& argmax_rows) {
     std::size_t max_bytes = 0;
@@ -65,14 +62,13 @@ std::size_t tp_inbox_bytes(const Executor& executor, uint32_t& argmax_rows) {
 }
 
 TpRankRuntime::~TpRankRuntime() noexcept {
-    if (device_id_ >= 0) {
-        auto scope = shelf::gpu::ScopedDevice::create(device_id_);
+    if (local_.device_id() >= 0) {
+        auto scope = shelf::gpu::ScopedDevice::create(local_.device_id());
         (void)scope;
-        if (executor_ready_) {
-            (void)executor_shutdown(executor_);
-            executor_ready_ = false;
-        }
+        (void)local_.shutdown();
+        return;
     }
+    (void)local_.shutdown();
 }
 
 Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
@@ -96,11 +92,8 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     if (!scope.ok()) return scope.status();
 
     std::unique_ptr<TpRankRuntime> rank(new TpRankRuntime());
-    rank->device_id_ = config.device_id;
-    rank->stream_ = config.stream;
 
     gpu::GpuArena& arena = *config.arena;
-    rank->arena_ = config.arena;
 
     // The rank's model is the caller's choice: which family the checkpoint is, and therefore
     // which weights this rank loads and which local geometry it runs with, is not something
@@ -109,17 +102,17 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
         return Status::invalid_argument(
             "tp rank runtime requires a rank model builder", __FILE__, __LINE__);
     }
-    auto model_result = config.build_rank_model(config, arena, rank->stream_);
+    auto model_result = config.build_rank_model(config, arena, config.stream);
     if (!model_result.ok()) return model_result.status();
     rank->model_ = model_result.release();
+    rank->local_.bind(config.device_id, config.stream, arena);
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = rank->hybrid_config();
     const std::uint32_t max_blocks_per_sequence =
         kv_pages_for_context(config.max_seq_len, config.page_tokens);
-    const std::uint32_t attention_layers =
-        stage_attention_layers(tc, config.pipeline_stage);
-    const std::uint32_t local_kv_heads = rank->context().local_key_value_heads;
-    const std::uint32_t head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+    const KvGeometry kv_geometry = rank->kv_geometry();
+    const std::uint32_t attention_layers = kv_geometry.num_attention_layers;
+    const std::uint32_t local_kv_heads = kv_geometry.kv_heads;
+    const std::uint32_t head_dim = kv_geometry.head_dim;
 
     const std::size_t kv_page_bytes = PagedKVPool::page_bytes(
         config.page_tokens, attention_layers, local_kv_heads, head_dim,
@@ -128,35 +121,25 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
 
-    const auto& rank_context = rank->context();
-    const auto gdn_layout_result = make_gdn_state_layout_local(
-        tc, stage_gdn_layers(tc, config.pipeline_stage), rank_context.local_gdn_key_heads,
-        rank_context.local_gdn_value_heads);
+    const state::GdnStatePoolLayout gdn_layout = rank->gdn_layout();
 
     if (config.load_private_weights && config.tp_rank == 0u) {
         Status private_status = config.load_private_weights(
-            arena, rank->stream_, rank->private_lm_head_,
+            arena, config.stream, rank->private_lm_head_,
             rank->private_embed_tokens_);
         if (!private_status.ok()) return private_status;
     }
-    const std::size_t used_after_weights = rank->arena_->used();
+    const std::size_t used_after_weights = rank->arena().used();
     TpRankMemoryPlan plan;
     plan.target_weights = used_after_weights;
     plan.draft_weights = config.drafter_weights_bytes;
 
-    auto seq_result = SequenceSlotPool::create(
-        arena, config.max_scheduled_requests, max_blocks_per_sequence);
-    if (!seq_result.ok()) return seq_result.status();
-    rank->seq_pool_.emplace(seq_result.release());
-
-    auto gdn_result = GdnStatePool::create(arena,
-                                           config.max_scheduled_requests,
-                                           gdn_layout_result);
-    if (!gdn_result.ok()) return gdn_result.status();
-    rank->gdn_pool_.emplace(gdn_result.release());
+    Status pools = rank->local_.create_state_pools(
+        config.max_scheduled_requests, max_blocks_per_sequence, gdn_layout);
+    if (!pools.ok()) return pools;
 
     const shelf::weights::Exl3LinearShape exl3_linear_shape =
-        rank->model_->exl3_linear_shape();
+        rank->rank_model()->exl3_linear_shape();
     std::uint32_t exec_tokens = config.max_batch_rows;
     if (exec_tokens == 0) exec_tokens = config.max_seq_len;
     const std::uint32_t row_bucket_max =
@@ -173,7 +156,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     exec_config.tp_combine_f32 = config.tp_combine_f32;
     exec_config.emit_normed_token_hidden = config.emit_normed_token_hidden;
     if (config.emit_normed_token_hidden) {
-        const std::uint32_t width = rank->model_->normed_token_hidden_width();
+        const std::uint32_t width = rank->rank_model()->normed_token_hidden_width();
         if (width != 0u) exec_config.normed_token_hidden_width = width;
     }
     exec_config.max_context_tokens = config.max_seq_len + 1u;
@@ -183,12 +166,15 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     exec_config.tp = &rank->context();
     exec_config.exl3_linear_shape = exl3_linear_shape;
 
-    auto exec_plan_res = rank->model_->plan_executor(config.max_scheduled_requests, exec_config);
+    auto definition_res = rank->rank_model()->build_model_definition(exec_config);
+    if (!definition_res.ok()) return definition_res.status();
+    auto exec_plan_res =
+        plan_executor(std::move(definition_res.value()), config.max_scheduled_requests);
     if (!exec_plan_res.ok()) return exec_plan_res.status();
     ExecutorPlan exec_plan = exec_plan_res.release();
 
     const std::size_t arena_free_now =
-        rank->arena_->capacity() - rank->arena_->used();
+        rank->arena().capacity() - rank->arena().used();
     std::size_t reserved = config.working_set_reserve_bytes;
     if (reserved == 0u) {
         reserved = exec_plan.arena_bytes;
@@ -212,15 +198,16 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             prefix_config.capture_slots = 0u;
         }
         const PrefixCacheBytes prefix_bytes =
-            prefix_cache_bytes(prefix_config, gdn_layout_result);
+            prefix_cache_bytes(prefix_config, gdn_layout);
         reserved += prefix_bytes.total();
         const std::size_t capture_state =
             prefix_config.capture_slots == 0u
                 ? 0u
-                : rank->model_->executor_state_reserve_bytes(
+                : rank->rank_model()->executor_state_reserve_bytes(
                       prefix_config.capture_slots);
         reserved += capture_state;
-        plan.prefix = prefix_bytes.total() + capture_state;
+        plan.prefix_state = prefix_bytes.total();
+        plan.prefix_capture = capture_state;
         std::fprintf(stderr, "MEMORY_PLAN tp rank %u weights: %s\n", config.tp_rank,
                      gpu::format_gib(plan.target_weights).c_str());
         std::fprintf(stderr, "MEMORY_PLAN tp prefix cache: %s (capture state %s)\n",
@@ -230,11 +217,11 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     if (config.drafter_config != nullptr) {
         DFlash2SpecDecoderConfig spec_config;
         spec_config.num_drafts = config.drafter_drafts == 0u ? 7u : config.drafter_drafts;
-        const auto* q4 = rank->rank_model() != nullptr
-            ? rank->rank_model()->qwen4exp_model()
+        const weights::MatrixWeight* family_head = rank->rank_model() != nullptr
+            ? rank->rank_model()->dflash_target_head()
             : nullptr;
-        const weights::MatrixWeight* drafter_head = q4 != nullptr
-            ? &q4->weights().lm_head
+        const weights::MatrixWeight* drafter_head = family_head != nullptr
+            ? family_head
             : &rank->private_lm_head();
         const std::size_t lm_head_k = config.drafter_lm_head_k != 0u
             ? config.drafter_lm_head_k
@@ -242,7 +229,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
         const bool exl3_mul24_head = drafter_head->quant_spec ==
             quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
         const DFlash2Footprint footprint = config.drafter_footprint(
-            *config.drafter_config, spec_config, *rank->gdn_pool_,
+            *config.drafter_config, spec_config, rank->gdn_pool(),
             config.drafter_weights_bytes, lm_head_k,
             config.drafter_sessions == 0u ? config.max_scheduled_requests
                                           : config.drafter_sessions,
@@ -276,7 +263,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             }
         }
         reserved += footprint.total() + tp_proposal_bytes;
-        plan.drafter_runtime = footprint.total() - footprint.draft_weights +
+        plan.draft_runtime = footprint.total() - footprint.draft_weights +
             tp_proposal_bytes;
         std::fprintf(stderr,
                      "MEMORY_PLAN tp drafter: weights %s scratch %s spec batch %s "
@@ -290,14 +277,25 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     }
     if (config.mtp_batch.enabled && config.mtp_batch.max_requests != 0u) {
         const std::size_t batch_bytes = config.mtp_reserve(
-            *rank->model_, tc, config.mtp_batch, gdn_layout_result, config.tp_rank);
+            *rank->rank_model(), rank->rank_model()->mtp_draft_geometry(), config.mtp_batch,
+            gdn_layout, config.tp_rank);
         reserved += batch_bytes;
-        plan.drafter_runtime += batch_bytes;
+        plan.draft_runtime += batch_bytes;
+        plan.draft_runtime_mtp += batch_bytes;
         std::fprintf(stderr,
                      "MEMORY_PLAN tp mtp batch reserve: %s (%u slots)\n",
                      gpu::format_gib(batch_bytes).c_str(),
                      static_cast<unsigned>(config.mtp_batch.max_requests));
     }
+    std::fprintf(stderr,
+                 "MEMORY_PLAN tp rank %u reserve: workspace=%s prefix=%s (capture %s) "
+                 "draft=%s total=%s\n",
+                 static_cast<unsigned>(config.tp_rank),
+                 gpu::format_gib(plan.workspace).c_str(),
+                 gpu::format_gib(plan.prefix_bytes()).c_str(),
+                 gpu::format_gib(plan.prefix_capture).c_str(),
+                 gpu::format_gib(plan.draft_runtime).c_str(),
+                 gpu::format_gib(reserved).c_str());
     std::fprintf(stderr,
                  "MEMORY_PLAN tp rank %u kv budget: free_after_weights=%s reserve=%s "
                  "kv_budget=%s page=%s\n",
@@ -316,83 +314,85 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
                 "--working-set-reserve-gib)",
             __FILE__, __LINE__);
     }
-    const std::uint32_t pages_fit = PagedKVPool::pages_for_budget(
-        arena_free_now - reserved, config.page_tokens, attention_layers,
-        local_kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
-    if (config.kv_pool_pages > pages_fit) {
-        return Status::insufficient_memory("requested TP KV pool exceeds arena budget", __FILE__, __LINE__);
-    }
-    if (pages_fit <= 1u) {
-        return Status::insufficient_memory(
-            "tp rank arena cannot hold any KV page after reserving the working set",
-            __FILE__, __LINE__);
-    }
-    const std::uint32_t fit_pages = pages_fit - 1u;
-    const std::uint64_t single_request_tokens =
+    MemoryPlanInputs budget_inputs;
+    budget_inputs.arena_capacity = rank->arena().capacity();
+    budget_inputs.arena_used = rank->arena().used();
+    budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
+    budget_inputs.explicit_workspace_reserve = config.working_set_reserve_bytes;
+    budget_inputs.prefix_bytes = plan.prefix_bytes();
+    budget_inputs.prefix_capture_bytes = plan.prefix_capture;
+    budget_inputs.draft_runtime_bytes = plan.draft_runtime;
+    budget_inputs.mtp_reserve_bytes = plan.draft_runtime_mtp;
+    budget_inputs.page_tokens = config.page_tokens;
+    budget_inputs.num_attention_layers = attention_layers;
+    budget_inputs.kv_heads = local_kv_heads;
+    budget_inputs.head_dim = head_dim;
+    budget_inputs.dtype = config.kv_cache_dtype;
+    budget_inputs.rotg4_format = config.rotg4_kv_format;
+    budget_inputs.explicit_pages = config.kv_pool_pages;
+    budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
-    const std::uint32_t required_pages =
-        ceil_div(static_cast<std::uint32_t>(single_request_tokens), config.page_tokens);
-    if (fit_pages < required_pages) {
-        const std::uint32_t max_supportable =
-            fit_pages * config.page_tokens - 1u;
-        return Status::insufficient_memory(
-            "tp rank arena fits " +
-                std::to_string(fit_pages * config.page_tokens) +
-                " KV tokens but max_seq_len " + std::to_string(config.max_seq_len) +
-                " needs " + std::to_string(single_request_tokens) +
-                " (max supportable max_seq_len " + std::to_string(max_supportable) +
-                ")",
-            __FILE__, __LINE__);
-    }
-    const std::uint32_t kv_pool_pages =
-        config.kv_pool_pages != 0u ? config.kv_pool_pages : fit_pages + 1u;
-    plan.kv_tokens = (kv_pool_pages - 1u) * config.page_tokens;
+    runtime::LocalRuntimePrepareRequest prepare_request;
+    prepare_request.plan = std::move(exec_plan);
+    prepare_request.budget = std::move(budget_inputs);
+    prepare_request.topology = MemoryTopology::TensorParallel;
+    prepare_request.resident_target_weights = plan.target_weights;
+    prepare_request.resident_draft_weights = plan.draft_weights;
+    prepare_request.draft_runtime_mtp = plan.draft_runtime_mtp;
+    prepare_request.prefix_enabled = config.prefix_cache;
+    auto prepared = prepare_local_runtime(std::move(prepare_request));
+    if (!prepared.ok()) return prepared.status();
+    plan.kv_tokens = prepared.value().budget.usable_tokens;
 
-    auto kv_result = PagedKVPool::create(
-        arena, kv_pool_pages, config.page_tokens, attention_layers,
+    auto finalized = finalize_local_runtime(
+        rank->local_, std::move(prepared.value()), config.max_scheduled_requests,
+        max_blocks_per_sequence, gdn_layout, config.page_tokens, attention_layers,
         local_kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
-    if (!kv_result.ok()) return kv_result.status();
-    rank->kv_pool_.emplace(kv_result.release());
-    plan.kv = rank->kv_pool_->reserved_bytes();
-    rank->plan_ = plan;
+    if (!finalized.ok()) return finalized.status();
+    plan.kv = rank->kv_pool().reserved_bytes();
+    rank->local_.set_memory_plan(plan);
 
-    const std::size_t executor_before = rank->arena_->used();
-    auto exec_result = create_executor_from_plan(
-        std::move(exec_plan), rank->seq_pool_.value(), rank->gdn_pool_.value(),
-        rank->kv_pool_.value(), arena);
     std::fprintf(stderr,
                  "MEMORY_PLAN tp rank %u executor footprint: %s (reserve %s)\n",
                  static_cast<unsigned>(config.tp_rank),
-                 gpu::format_gib(rank->arena_->used() - executor_before).c_str(),
+                 gpu::format_gib(finalized.value()).c_str(),
                  gpu::format_gib(reserved).c_str());
-    if (!exec_result.ok()) return exec_result.status();
-    rank->executor_ = exec_result.release();
-    rank->executor_ready_ = true;
 
     return rank;
 }
 
-
-const shelf::models::TpRankModel* TpRankRuntime::rank_model() const { return model_.get(); }
-
-const shelf::qwen_hybrid::QwenHybridConfig& TpRankRuntime::hybrid_config() const {
-    return model_->hybrid_config();
+const ModelGeometry& TpRankRuntime::geometry() const {
+    return model_->geometry();
 }
 
-const TensorParallelContext& TpRankRuntime::context() const { return model_->context(); }
+const KvGeometry& TpRankRuntime::kv_geometry() const {
+    return model_->kv_geometry();
+}
+
+const state::GdnStatePoolLayout& TpRankRuntime::gdn_layout() const {
+    return model_->gdn_layout();
+}
+
+const scheduling::StopTokens& TpRankRuntime::stop_tokens() const {
+    return model_->stop_tokens();
+}
+
+const TensorParallelContext& TpRankRuntime::context() const {
+    return model_->context();
+}
 
 std::uint64_t TpRankRuntime::weight_bytes() const {
-    return model_ ? model_->weight_bytes() : 0u;
+    return model_ != nullptr ? model_->weight_bytes() : 0u;
 }
 
 std::uint64_t TpRankRuntime::kv_bytes() const {
-    return kv_pool_ ? kv_pool_->reserved_bytes() : 0u;
+    return local_.executor_ready() ? local_.kv_pool().reserved_bytes() : 0u;
 }
 
 std::uint64_t TpRankRuntime::gdn_state_bytes() const {
-    if (!gdn_pool_) return 0;
-    const GdnStatePoolLayout& layout = gdn_pool_->layout();
-    const std::uint64_t sequences = gdn_pool_->max_sequences();
+    if (!local_.executor_ready()) return 0;
+    const GdnStatePoolLayout& layout = local_.gdn_pool().layout();
+    const std::uint64_t sequences = local_.gdn_pool().max_sequences();
     const std::uint64_t conv =
         sequences * layout.num_gdn_states * layout.conv_history *
         layout.conv_history_stride * 2u;
@@ -607,6 +607,18 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
             executor.tp_rank = static_cast<int>(coord.tp);
         }
     }
+
+    // Every rank addresses the same sequence and page numbers, so the launch can only use the
+    // smallest usable capacity, and each rank must hold the physical pages for it.
+    std::vector<TopologyCapacityMember> members(ranks_.size());
+    for (std::size_t r = 0; r < ranks_.size(); ++r) {
+        members[r].physical_pages = ranks_[r]->kv_pool().num_pages();
+        members[r].usable_tokens = ranks_[r]->kv_usable_tokens();
+    }
+    auto capacity = topology_capacity(members.data(), members.size(), config.page_tokens);
+    if (!capacity.ok()) return capacity.status();
+    kv_usable_tokens_ = capacity.value().usable_tokens;
+    kv_usable_pages_ = capacity.value().physical_pages;
 
     std::size_t reserve_bytes = 0;
     uint32_t argmax_rows = 0u;

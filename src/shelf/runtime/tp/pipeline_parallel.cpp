@@ -4,9 +4,9 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/size_format.h>
 #include <shelf/runtime/gdn_state_layout.h>
-#include <shelf/models/pipeline_stage_model.h>
-#include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/executor_footprint.h>
+#include <shelf/runtime/memory_plan.h>
+#include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/weights/weight_bytes.h>
 #include <shelf/runtime/execution/row_bucket.h>
@@ -21,28 +21,14 @@
 namespace shelf {
 namespace runtime {
 
-namespace {
-
-std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
-    return (a + b - 1u) / b;
-}
-
-std::uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc,
-                                     const PipelineStage& stage) {
-    return stage_attention_layers(tc, stage);
-}
-
-}  // namespace
-
 PipelineStageRuntime::~PipelineStageRuntime() noexcept {
     if (device_id_ >= 0) {
         auto scope = shelf::gpu::ScopedDevice::create(device_id_);
         (void)scope;
+        (void)local_.shutdown();
+        return;
     }
-    if (executor_ready_) {
-        executor_shutdown(executor_);
-        executor_ready_ = false;
-    }
+    (void)local_.shutdown();
 }
 
 Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
@@ -67,8 +53,9 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
         TpCoordinatorConfig tp_config = config.tp;
         tp_config.pipeline_stage = config.stage;
         if (tp_config.build_rank_model == nullptr) {
-            Status selected = shelf::models::select_tp_rank_model(tp_config);
-            if (!selected.ok()) return selected;
+            return Status::invalid_argument(
+                "pipeline stage tensor parallel requires a rank model builder",
+                __FILE__, __LINE__);
         }
         auto tp_result = TpCoordinator::create(tp_config);
         if (!tp_result.ok()) return tp_result.status();
@@ -82,29 +69,29 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
         return Status::invalid_argument(
             "pipeline stage requires a borrowed arena and stream", __FILE__, __LINE__);
     }
-    stage->arena_ = config.arena;
     stage->stream_ = config.stream;
+    stage->local_.bind(config.device_id, config.stream, *config.arena);
 
     if (config.build_stage_model == nullptr) {
         return Status::invalid_argument("pipeline stage runtime needs a stage model builder",
                                         __FILE__, __LINE__);
     }
     auto model_result = config.build_stage_model(config.model_dir, config.stage,
-                                                 *stage->arena_, stage->stream_,
+                                                 stage->local_.arena(), stage->stream_,
                                                  config.load_options);
     if (!model_result.ok()) return model_result.status();
     stage->model_ = std::move(model_result.value());
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = stage->model_->hybrid_config();
     const std::uint32_t max_blocks_per_sequence =
         kv_pages_for_context(config.max_seq_len, config.page_tokens);
-    const std::uint32_t attention_layers = count_attention_layers(tc, config.stage);
+    const KvGeometry kv_geometry = stage->model_->kv_geometry();
+    const std::uint32_t attention_layers = kv_geometry.num_attention_layers;
     if (attention_layers == 0) {
         return Status::unsupported(
             "pipeline stage has no full-attention layer", __FILE__, __LINE__);
     }
-    const std::uint32_t kv_heads = static_cast<std::uint32_t>(tc.num_key_value_heads);
-    const std::uint32_t head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+    const std::uint32_t kv_heads = kv_geometry.kv_heads;
+    const std::uint32_t head_dim = kv_geometry.head_dim;
 
     const std::size_t kv_page_bytes = PagedKVPool::page_bytes(
         config.page_tokens, attention_layers, kv_heads, head_dim, config.kv_cache_dtype,
@@ -113,23 +100,14 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
 
-    auto gdn_layout_result =
-        make_gdn_state_layout_stage(tc, config.stage, 1u);
-    if (!gdn_layout_result.ok()) return gdn_layout_result.status();
+    const state::GdnStatePoolLayout gdn_layout = stage->model_->gdn_layout();
 
-    auto seq_result = SequenceSlotPool::create(
-        *stage->arena_, config.max_scheduled_requests, max_blocks_per_sequence);
-    if (!seq_result.ok()) return seq_result.status();
-    stage->seq_pool_.emplace(seq_result.release());
-
-    auto gdn_result = GdnStatePool::create(*stage->arena_,
-                                           config.max_scheduled_requests,
-                                           gdn_layout_result.value());
-    if (!gdn_result.ok()) return gdn_result.status();
-    stage->gdn_pool_.emplace(gdn_result.release());
+    Status pools = stage->local_.create_state_pools(
+        config.max_scheduled_requests, max_blocks_per_sequence, gdn_layout);
+    if (!pools.ok()) return pools;
 
     const std::size_t arena_free_now =
-        stage->arena_->capacity() - stage->arena_->used();
+        stage->local_.arena().capacity() - stage->local_.arena().used();
     std::size_t reserved = config.working_set_reserve_bytes;
     ExecutorConfig exec_config;
     exec_config.max_batch_rows = config.max_batch_rows;
@@ -139,7 +117,10 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     exec_config.stage = config.stage;
     exec_config.max_context_tokens = config.max_seq_len + 1u;
     exec_config.pipeline_hidden_width = config.pipeline_hidden_width;
-    auto exec_plan_res = stage->model_->plan_executor(config.max_scheduled_requests, exec_config);
+    auto definition_res = stage->model_->build_model_definition(exec_config);
+    if (!definition_res.ok()) return definition_res.status();
+    auto exec_plan_res =
+        plan_executor(std::move(definition_res.value()), config.max_scheduled_requests);
     if (!exec_plan_res.ok()) return exec_plan_res.status();
     ExecutorPlan exec_plan = exec_plan_res.release();
     if (reserved == 0u) {
@@ -159,68 +140,77 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
             __FILE__, __LINE__);
     }
 
-    std::uint32_t kv_pool_pages = config.kv_pool_pages;
-    if (kv_pool_pages == 0u) {
-        constexpr std::size_t kKvSafetyBytes = 2ull * 1024ull * 1024ull * 1024ull;
-        const std::size_t base_budget = arena_free_now > reserved + kKvSafetyBytes
-            ? arena_free_now - reserved - kKvSafetyBytes
-            : 0u;
-        const std::uint32_t pages_fit = PagedKVPool::pages_for_budget(
-            base_budget, config.page_tokens, attention_layers, kv_heads,
-            head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
-        if (pages_fit <= 1u) {
-            return Status::insufficient_memory(
-                "pipeline stage arena cannot hold any KV page", __FILE__, __LINE__);
-        }
-        const std::uint32_t fit_pages = pages_fit - 1u;
-        const std::uint64_t single_request_tokens =
-            static_cast<std::uint64_t>(config.max_seq_len) + 1u;
-        const std::uint32_t required_pages =
-            ceil_div(static_cast<std::uint32_t>(single_request_tokens), config.page_tokens);
-        if (fit_pages < required_pages) {
-            const std::uint32_t max_supportable =
-                fit_pages * config.page_tokens - 1u;
-            return Status::insufficient_memory(
-                "pipeline stage arena fits " +
-                    std::to_string(fit_pages * config.page_tokens) +
-                    " KV tokens but max_seq_len " + std::to_string(config.max_seq_len) +
-                    " needs " + std::to_string(single_request_tokens) +
-                    " (max supportable max_seq_len " +
-                    std::to_string(max_supportable) + ")",
-                __FILE__, __LINE__);
-        }
-        kv_pool_pages = fit_pages + 1u;
-    }
-    auto kv_result = PagedKVPool::create(
-        *stage->arena_, kv_pool_pages, config.page_tokens, attention_layers,
-        kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
-    if (!kv_result.ok()) return kv_result.status();
-    stage->kv_pool_.emplace(kv_result.release());
+    MemoryPlanInputs budget_inputs;
+    budget_inputs.arena_capacity = stage->local_.arena().capacity();
+    budget_inputs.arena_used = stage->local_.arena().used();
+    budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
+    budget_inputs.explicit_workspace_reserve = config.working_set_reserve_bytes;
+    budget_inputs.page_tokens = config.page_tokens;
+    budget_inputs.num_attention_layers = attention_layers;
+    budget_inputs.kv_heads = kv_heads;
+    budget_inputs.head_dim = head_dim;
+    budget_inputs.dtype = config.kv_cache_dtype;
+    budget_inputs.rotg4_format = config.rotg4_kv_format;
+    budget_inputs.explicit_pages = config.kv_pool_pages;
+    budget_inputs.requested_context_tokens =
+        static_cast<std::uint64_t>(config.max_seq_len) + 1u;
 
-    const std::size_t executor_before = stage->arena_->used();
-    auto exec_result = create_executor_from_plan(
-        std::move(exec_plan), stage->seq_pool_.value(), stage->gdn_pool_.value(),
-        stage->kv_pool_.value(), *stage->arena_);
+    runtime::LocalRuntimePrepareRequest prepare_request;
+    prepare_request.plan = std::move(exec_plan);
+    prepare_request.budget = std::move(budget_inputs);
+    prepare_request.topology = MemoryTopology::PipelineParallel;
+    prepare_request.resident_target_weights = stage->local_.arena().used();
+    auto prepared = prepare_local_runtime(std::move(prepare_request));
+    if (!prepared.ok()) return prepared.status();
+    // The inherited page check uses the real ceiling, not the safety-margined decision.
+    stage->kv_budget_bytes_ = prepared.value().budget.kv_budget_bytes +
+        topology_safety_margin(MemoryTopology::PipelineParallel);
+
+    auto finalized = finalize_local_runtime(
+        stage->local_, std::move(prepared.value()), config.max_scheduled_requests,
+        max_blocks_per_sequence, gdn_layout, config.page_tokens, attention_layers, kv_heads,
+        head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
+    if (!finalized.ok()) return finalized.status();
+
     std::fprintf(stderr,
                  "MEMORY_PLAN pipeline stage %u..%u device=%d executor footprint: %s\n",
                  config.stage.layers.layer_lo, config.stage.layers.layer_hi,
-                 config.device_id,
-                 gpu::format_gib(stage->arena_->used() - executor_before).c_str());
-    if (!exec_result.ok()) return exec_result.status();
-    stage->executor_ = exec_result.release();
-    stage->executor_ready_ = true;
+                 config.device_id, gpu::format_gib(finalized.value()).c_str());
 
     return stage;
 }
 
 std::uint32_t PipelineStageRuntime::kv_pool_pages() const {
     if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).kv_pool().num_pages();
-    return kv_pool_ ? kv_pool_->num_pages() : 0u;
+    return local_.kv_pool_ready() ? local_.kv_pool().num_pages() : 0u;
 }
 
-const shelf::qwen_hybrid::QwenHybridConfig& PipelineStageRuntime::hybrid_config() const {
-    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).hybrid_config();
-    return model_->hybrid_config();
+std::uint32_t PipelineStageRuntime::kv_usable_tokens() const {
+    auto* self = const_cast<PipelineStageRuntime*>(this);
+    const std::uint32_t pages = kv_pool_pages();
+    const std::uint32_t tokens_per_page = self->kv_pool().page_tokens();
+    if (pages == 0u || tokens_per_page == 0u) return 0u;
+    return (pages - 1u) * tokens_per_page;
+}
+
+const ModelGeometry& PipelineStageRuntime::geometry() const {
+    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).geometry();
+    return model_->geometry();
+}
+
+const KvGeometry& PipelineStageRuntime::kv_geometry() const {
+    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).kv_geometry();
+    return model_->kv_geometry();
+}
+
+const state::GdnStatePoolLayout& PipelineStageRuntime::gdn_layout() const {
+    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).gdn_layout();
+    return model_->gdn_layout();
+}
+
+const scheduling::StopTokens& PipelineStageRuntime::stop_tokens() const {
+    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).stop_tokens();
+    return model_->stop_tokens();
 }
 
 std::size_t PipelineStageRuntime::host_pinned_bytes() const {
@@ -313,14 +303,42 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         auto stage_result = PipelineStageRuntime::create(stage_config);
         if (!stage_result.ok()) return stage_result.status();
         stages_.push_back(stage_result.release());
-        if (i == 0) kv_pages = stages_.back()->kv_pool_pages();
+        if (i == 0) {
+            kv_pages = stages_.back()->kv_pool_pages();
+        } else {
+            // Later stages inherit stage 0's page count so every stage holds the same pages.
+            // The inherited count must fit this stage's own pre-KV budget; the planning safety
+            // margin is not part of that check.
+            Status fits = check_inherited_pages(
+                stages_.back()->kv_budget_bytes(), kv_pages, config.page_tokens,
+                stages_.back()->kv_geometry().num_attention_layers,
+                stages_.back()->kv_geometry().kv_heads,
+                stages_.back()->kv_geometry().head_dim, config.kv_cache_dtype,
+                config.rotg4_kv_format);
+            if (!fits.ok()) return fits;
+        }
     }
+    page_tokens_ = config.page_tokens;
+    for (const auto& stage : stages_) {
+        const std::uint32_t tokens = stage->kv_usable_tokens();
+        if (usable_tokens_ == 0u || (tokens != 0u && tokens < usable_tokens_)) {
+            usable_tokens_ = tokens;
+        }
+    }
+    TopologyCapacityMember members[64];
+    const std::size_t member_count =
+        stages_.size() < 64u ? stages_.size() : 64u;
+    for (std::size_t i = 0; i < member_count; ++i) {
+        members[i].physical_pages = stages_[i]->kv_pool_pages();
+        members[i].usable_tokens = stages_[i]->kv_usable_tokens();
+    }
+    auto capacity = topology_capacity(members, member_count, page_tokens_);
+    if (!capacity.ok()) return capacity.status();
+    usable_tokens_ = capacity.value().usable_tokens;
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc =
-        stages_.front()->hybrid_config();
     hidden_size_ = config.pipeline_hidden_width != 0u
         ? config.pipeline_hidden_width
-        : static_cast<std::uint32_t>(tc.hidden_size);
+        : static_cast<std::uint32_t>(stages_.front()->geometry().hidden_size);
     max_rows_ = config.max_batch_rows;
     max_outputs_ = config.max_scheduled_output_rows > config.max_scheduled_requests
         ? config.max_scheduled_output_rows
