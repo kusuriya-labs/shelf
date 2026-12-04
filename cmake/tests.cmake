@@ -337,6 +337,7 @@ shelf_add_test(NAME test_correctness_primitives SOURCE kernels/common/test_corre
 shelf_add_test(NAME test_architecture_boundaries SOURCE unit/test_architecture_boundaries.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_core DEFS SHELF_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 shelf_add_test(NAME test_program_workspace_lifetime SOURCE unit/test_program_workspace_lifetime.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_memory_plan SOURCE unit/test_memory_plan.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime shelf_inference_state)
+shelf_add_test(NAME test_local_runtime_lifecycle SOURCE unit/test_local_runtime_lifecycle.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_model_definition_contract SOURCE unit/test_model_definition_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_grouped_row_shape SOURCE unit/test_grouped_row_shape.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_program_moe_plan SOURCE unit/test_program_moe_plan.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
@@ -597,6 +598,7 @@ add_custom_target(
         test_argmax_f32_top2
         test_program_workspace_lifetime
         test_memory_plan
+        test_local_runtime_lifecycle
         test_model_definition_contract
         test_grouped_row_shape
         test_program_moe_plan

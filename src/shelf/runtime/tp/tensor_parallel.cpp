@@ -12,6 +12,7 @@
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/memory_plan.h>
+#include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/prefix_cache.h>
 
@@ -329,28 +330,31 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     budget_inputs.explicit_pages = config.kv_pool_pages;
     budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
-    auto budget_result =
-        plan_memory_budget(budget_inputs, MemoryTopology::TensorParallel);
-    if (!budget_result.ok()) return budget_result.status();
-    const MemoryBudgetDecision& budget = budget_result.value();
-    const std::uint32_t kv_pool_pages = budget.physical_pages;
-    plan.kv_tokens = budget.usable_tokens;
+    runtime::LocalRuntimePrepareRequest prepare_request;
+    prepare_request.plan = std::move(exec_plan);
+    prepare_request.budget = std::move(budget_inputs);
+    prepare_request.topology = MemoryTopology::TensorParallel;
+    prepare_request.resident_target_weights = plan.target_weights;
+    prepare_request.resident_draft_weights = plan.draft_weights;
+    prepare_request.draft_runtime_mtp = plan.draft_runtime_mtp;
+    prepare_request.prefix_enabled = config.prefix_cache;
+    auto prepared = prepare_local_runtime(std::move(prepare_request));
+    if (!prepared.ok()) return prepared.status();
+    plan.kv_tokens = prepared.value().budget.usable_tokens;
 
-    Status kv_created = rank->local_.create_kv_pool(
-        kv_pool_pages, config.page_tokens, attention_layers, local_kv_heads, head_dim,
-        config.kv_cache_dtype, config.rotg4_kv_format);
-    if (!kv_created.ok()) return kv_created;
+    auto finalized = finalize_local_runtime(
+        rank->local_, std::move(prepared.value()), config.max_scheduled_requests,
+        max_blocks_per_sequence, gdn_layout, config.page_tokens, attention_layers,
+        local_kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
+    if (!finalized.ok()) return finalized.status();
     plan.kv = rank->kv_pool().reserved_bytes();
     rank->local_.set_memory_plan(plan);
 
-    const std::size_t executor_before = rank->arena().used();
-    Status exec_result = rank->local_.create_executor(std::move(exec_plan));
     std::fprintf(stderr,
                  "MEMORY_PLAN tp rank %u executor footprint: %s (reserve %s)\n",
                  static_cast<unsigned>(config.tp_rank),
-                 gpu::format_gib(rank->arena().used() - executor_before).c_str(),
+                 gpu::format_gib(finalized.value()).c_str(),
                  gpu::format_gib(reserved).c_str());
-    if (!exec_result.ok()) return exec_result;
 
     return rank;
 }

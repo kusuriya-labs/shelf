@@ -13,6 +13,7 @@
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
+#include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/executor.h>
@@ -438,7 +439,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
                 fflush(stderr);
                 return Status::insufficient_memory(
                     "free VRAM after weights cannot hold the required KV and workspace "
-                    "(lower --max-seq-len or --max-concurrent-requests, or disable "
+                    "(lower --max-seq-len or lower --max-concurrent-requests, or disable "
                     "--dflash2-model-dir)",
                     __FILE__, __LINE__);
             }
@@ -467,12 +468,6 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         return plan;
     };
 
-    auto create_kv_pool = [&](std::size_t pages) -> Status {
-        return state.local_.create_kv_pool(
-            static_cast<std::uint32_t>(pages), state.config_.page_tokens, num_attn_layers,
-            kv_heads, head_dim, state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
-    };
-
     const std::size_t arena_free = state.arena_->capacity() - state.arena_->used();
     const std::size_t executor_reserve =
         std::max(exec_plan.arena_bytes, state.config_.working_set_reserve_bytes);
@@ -488,34 +483,39 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         }
     }
 
-    runtime::MemoryPlanInputs budget_inputs;
-    budget_inputs.arena_capacity = state.arena_->capacity();
-    budget_inputs.arena_used = state.arena_->used();
-    budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
-    budget_inputs.explicit_workspace_reserve =
-        state.config_.working_set_reserve_bytes;
-    budget_inputs.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
-    budget_inputs.prefix_capture_bytes = prefix_capture_bytes;
-    budget_inputs.draft_runtime_bytes = drafter_total_bytes;
-    budget_inputs.mtp_reserve_bytes =
+    runtime::LocalRuntimePrepareRequest prepare_request;
+    prepare_request.plan = std::move(exec_plan);
+    prepare_request.topology = runtime::MemoryTopology::Single;
+    prepare_request.auto_mode = auto_arena;
+    prepare_request.resident_target_weights = used_after_weights;
+    prepare_request.resident_draft_weights = state.config_.draft_bytes;
+    prepare_request.prefix_enabled = state.config_.prefix_cache;
+    prepare_request.draft_runtime_mtp =
         state.config_.mtp ? drafter_total_bytes : 0u;
-    budget_inputs.optional_reserve_bytes = state.config_.dflash2_coarse_bytes;
-    budget_inputs.page_tokens = state.config_.page_tokens;
-    budget_inputs.num_attention_layers = num_attn_layers;
-    budget_inputs.kv_heads = kv_heads;
-    budget_inputs.head_dim = head_dim;
-    budget_inputs.dtype = state.config_.kv_cache_dtype;
-    budget_inputs.rotg4_format = state.config_.rotg4_kv_format;
-    budget_inputs.requested_context_tokens = static_cast<uint64_t>(max_seq) + 1u;
-    auto budget_result =
-        runtime::plan_memory_budget(budget_inputs, runtime::MemoryTopology::Single);
-    if (!budget_result.ok()) {
+    prepare_request.budget.arena_capacity = state.arena_->capacity();
+    prepare_request.budget.arena_used = state.arena_->used();
+    prepare_request.budget.explicit_workspace_reserve =
+        state.config_.working_set_reserve_bytes;
+    prepare_request.budget.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
+    prepare_request.budget.prefix_capture_bytes = prefix_capture_bytes;
+    prepare_request.budget.draft_runtime_bytes = drafter_total_bytes;
+    prepare_request.budget.optional_reserve_bytes = state.config_.dflash2_coarse_bytes;
+    prepare_request.budget.page_tokens = state.config_.page_tokens;
+    prepare_request.budget.num_attention_layers = num_attn_layers;
+    prepare_request.budget.kv_heads = kv_heads;
+    prepare_request.budget.head_dim = head_dim;
+    prepare_request.budget.dtype = state.config_.kv_cache_dtype;
+    prepare_request.budget.rotg4_format = state.config_.rotg4_kv_format;
+    prepare_request.budget.requested_context_tokens =
+        static_cast<std::uint64_t>(max_seq) + 1u;
+
+    auto prepared = runtime::prepare_local_runtime(std::move(prepare_request));
+    if (!prepared.ok()) {
         runtime::print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
-        return budget_result.status();
+        return prepared.status();
     }
-    const runtime::MemoryBudgetDecision& budget = budget_result.value();
+    const runtime::MemoryBudgetDecision& budget = prepared.value().budget;
     const uint32_t physical_capacity_tokens = budget.usable_tokens;
-    const uint32_t kv_pool_pages = budget.physical_pages;
     fprintf(stderr,
             "MEMORY_PLAN reserve: executor=%s prefix=%s (state %s capture %s) draft=%s "
             "(mtp %s) spec=%s transport=%s optional=%s safety=%s total=%s\n",
@@ -533,14 +533,13 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
             gpu::format_gib(budget.future_reserve_bytes).c_str());
     fflush(stderr);
 
-    Status kv_status = create_kv_pool(kv_pool_pages);
-    if (!kv_status.ok()) return kv_status;
-    const std::size_t used_after_kv = state.arena_->used();
-
-    const std::size_t executor_before = state.arena_->used();
-    Status exec_result = state.local_.create_executor(std::move(exec_plan));
-    if (!exec_result.ok()) return exec_result;
-    const std::size_t executor_bytes = state.arena_->used() - executor_before;
+    auto finalized = runtime::finalize_local_runtime(
+        state.local_, std::move(prepared.value()), max_concurrent, max_blocks_per_sequence,
+        gdn_layout, state.config_.page_tokens, num_attn_layers, kv_heads, head_dim,
+        state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
+    if (!finalized.ok()) return finalized.status();
+    const std::size_t executor_bytes = finalized.value();
+    const std::size_t used_after_kv = state.arena_->used() - executor_bytes;
     if (executor_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = executor_bytes;
     }

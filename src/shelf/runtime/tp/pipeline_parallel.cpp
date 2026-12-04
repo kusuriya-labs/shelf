@@ -6,6 +6,7 @@
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/memory_plan.h>
+#include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/weights/weight_bytes.h>
 #include <shelf/runtime/execution/row_bucket.h>
@@ -151,27 +152,28 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     budget_inputs.explicit_pages = config.kv_pool_pages;
     budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
-    auto budget_result =
-        plan_memory_budget(budget_inputs, MemoryTopology::PipelineParallel);
-    if (!budget_result.ok()) return budget_result.status();
-    const std::uint32_t kv_pool_pages = budget_result.value().physical_pages;
-    // The inherited page check uses the real ceiling, not the safety-margined decision.
-    stage->kv_budget_bytes_ =
-        budget_result.value().kv_budget_bytes +
-        topology_safety_margin(MemoryTopology::PipelineParallel);
-    Status kv_created = stage->local_.create_kv_pool(
-        kv_pool_pages, config.page_tokens, attention_layers, kv_heads, head_dim,
-        config.kv_cache_dtype, config.rotg4_kv_format);
-    if (!kv_created.ok()) return kv_created;
 
-    const std::size_t executor_before = stage->local_.arena().used();
-    Status exec_result = stage->local_.create_executor(std::move(exec_plan));
+    runtime::LocalRuntimePrepareRequest prepare_request;
+    prepare_request.plan = std::move(exec_plan);
+    prepare_request.budget = std::move(budget_inputs);
+    prepare_request.topology = MemoryTopology::PipelineParallel;
+    prepare_request.resident_target_weights = stage->local_.arena().used();
+    auto prepared = prepare_local_runtime(std::move(prepare_request));
+    if (!prepared.ok()) return prepared.status();
+    // The inherited page check uses the real ceiling, not the safety-margined decision.
+    stage->kv_budget_bytes_ = prepared.value().budget.kv_budget_bytes +
+        topology_safety_margin(MemoryTopology::PipelineParallel);
+
+    auto finalized = finalize_local_runtime(
+        stage->local_, std::move(prepared.value()), config.max_scheduled_requests,
+        max_blocks_per_sequence, gdn_layout, config.page_tokens, attention_layers, kv_heads,
+        head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
+    if (!finalized.ok()) return finalized.status();
+
     std::fprintf(stderr,
                  "MEMORY_PLAN pipeline stage %u..%u device=%d executor footprint: %s\n",
                  config.stage.layers.layer_lo, config.stage.layers.layer_hi,
-                 config.device_id,
-                 gpu::format_gib(stage->local_.arena().used() - executor_before).c_str());
-    if (!exec_result.ok()) return exec_result;
+                 config.device_id, gpu::format_gib(finalized.value()).c_str());
 
     return stage;
 }
