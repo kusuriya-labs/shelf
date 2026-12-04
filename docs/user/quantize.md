@@ -17,18 +17,18 @@ Shelf の EXL3-INT8 ランタイムおよび `tools/quantize/validate_exl3.py` �
 
 ## 準備
 
-Linux、gfx1201 の R9700、ROCm、ROCm 対応 PyTorch を用意する。Python 3.10.11 以降と、`tools/quantize/exl3_int8/pyproject.toml` に記載された Python 依存パッケージが必要である。品質確認には `transformers` も必要である。[build.md](build.md) の手順で `shelf-bench` をビルドする。
+Linux 環境で、R9700（gfx1201 / ROCm + ROCm 対応 PyTorch）または NVIDIA CUDA GPU（Turing `sm_75` 以降 + CUDA 対応 PyTorch）を用意する。Python 3.10.11 以降と、`tools/quantize/exl3_int8/pyproject.toml` に記載された Python 依存パッケージが必要である。品質確認には `transformers` も必要である。[build.md](build.md) の手順で `shelf-bench` をビルドする。
 
-使用する GPU を `rocm-smi --showproductname --showuniqueid` と `rocminfo` で確認し、他の GPU を除外する。以下の UUID は使用する R9700 の値に置き換える。ROCr と `rocm-smi` の番号は同じとは限らない。
+ROCm 環境では使用する GPU を `rocm-smi --showproductname --showuniqueid` と `rocminfo` で確認し、他の GPU を除外する。以下の UUID は使用する R9700 の値に置き換える。ROCr と `rocm-smi` の番号は同じとは限らない。
 
 ```bash
 export ROCR_VISIBLE_DEVICES=GPU-<R9700のUUID>
 export HIP_VISIBLE_DEVICES=0
 export OMP_NUM_THREADS=8
-python tools/quantize/shelf_quantize.py build-ext
+python tools/quantize/shelf_quantize.py build-ext --backend auto
 ```
 
-`build-ext` は gfx1201 用 HIP 拡張をビルドし、mul24 の multiplier（`0x00DCD12D`）を検査する。変換時も同じ検査を行う。
+CUDA 環境（NVIDIA T4 `sm_75` 等を含む）でも同じコマンドで `TORCH_CUDA_ARCH_LIST` を自動検出し、ネイティブ `exllamav3_ext` 拡張（`--backend cuda` 明示も可、Triton フォールバックなし）をビルドして mul24 multiplier（`0x00DCD12D`）を検査する。変換時も同じ検査を行う。
 
 ## 変換と検査
 
@@ -52,9 +52,17 @@ python tools/quantize/shelf_quantize.py validate /path/to/output
 
 目安として、R9700 の `Qwen3.5-2B-BF16` を 4.0 bpw、既定 calibration、8 スレッドで変換した実測では、形式検査まで 16 分 40 秒、VRAM の観測最大約 9.6 GB、作業領域の観測最大約 15.6 GB、出力約 2.6 GB、ホストメモリの最大 RSS 約 33.4 GB だった。使用量は 2 秒間隔の観測値である。出力の整形時には出力先に一時的なコピーも作られるため、出力先にも余裕を持たせる。モデルや環境によって必要量と所要時間は変わる。
 
-### CUDA 環境での交互幅変換
+### CUDA 環境での変換と交互幅変換
 
-CUDA 用コンパイル単位を含む [EXL3-INT8_Quantizer の固定版](https://github.com/jyohukuchan/EXL3-INT8_Quantizer/tree/3f3c34137b7f7db01a6faeceeaa64fb377bcd906) に、Shelf の `tools/quantize/cuda_halfbit_mul24.patch` を適用する。CUDA 版 PyTorch と同じ環境でビルドし、拡張が表示する multiplier が `0x00dcd12d` であることを確認する。
+`tools/quantize/shelf_quantize.py` 同梱の `tools/quantize/exl3_int8` は、`sm_75`（T4）を含む NVIDIA CUDA GPU でも `turing_fallback.cuh`、Turing 向け Viterbi / Attention / GDN (`fla`) 互換経路によりネイティブ CUDA C++（`exllamav3_ext`）で整数幅・交互半ビット幅とも直接ビルド・変換できる。
+
+```bash
+python tools/quantize/shelf_quantize.py build-ext --backend cuda
+python tools/quantize/shelf_quantize.py convert --backend cuda --bpw 3.5 \
+  --model /path/to/bf16 --work /path/to/work --output /path/to/output
+```
+
+独立リポジトリ [EXL3-INT8_Quantizer](https://github.com/jyohukuchan/EXL3-INT8_Quantizer/tree/3f3c34137b7f7db01a6faeceeaa64fb377bcd906) を単体利用して半ビット交互幅を使う場合は、Shelf の `tools/quantize/cuda_halfbit_mul24.patch` を適用できる。CUDA 版 PyTorch と同じ環境でビルドし、拡張が表示する multiplier が `0x00dcd12d` であることを確認する。
 
 ```bash
 git checkout 3f3c34137b7f7db01a6faeceeaa64fb377bcd906

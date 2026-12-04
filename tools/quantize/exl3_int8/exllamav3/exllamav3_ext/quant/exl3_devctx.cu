@@ -29,6 +29,92 @@ int DevCtx::get_num_sms(int device)
     return num_sms[device];
 }
 
+#if !defined(USE_ROCM)
+__global__ void exl3_ampere_probe_kernel(int* ok)
+{
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    *ok = 1;
+#else
+    (void) ok;
+#endif
+}
+
+static bool probe_ampere_kernels(int device)
+{
+    const c10::cuda::CUDAGuard guard(device);
+    cudaFuncAttributes attr{};
+    cudaError_t attr_err = cudaFuncGetAttributes(&attr, exl3_ampere_probe_kernel);
+    TORCH_CHECK(
+        attr_err == cudaSuccess,
+        "exl3_ampere_probe_kernel: cudaFuncGetAttributes failed on device ",
+        device,
+        ": ",
+        cudaGetErrorString(attr_err)
+    );
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    cudaError_t cap_err = cudaThreadExchangeStreamCaptureMode(&mode);
+    cudaError_t err = cap_err;
+    cudaStream_t stream = nullptr;
+    int* dev_flag = nullptr;
+    int ok = 0;
+    if (err == cudaSuccess) err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (err == cudaSuccess) err = cudaMalloc(&dev_flag, sizeof(int));
+    if (err == cudaSuccess) err = cudaMemsetAsync(dev_flag, 0, sizeof(int), stream);
+    if (err == cudaSuccess)
+    {
+        exl3_ampere_probe_kernel<<<1, 1, 0, stream>>>(dev_flag);
+        err = cudaGetLastError();
+    }
+    if (err == cudaSuccess) err = cudaMemcpyAsync(&ok, dev_flag, sizeof(int), cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (dev_flag)
+    {
+        cudaError_t free_err = cudaFree(dev_flag);
+        if (err == cudaSuccess) err = free_err;
+    }
+    if (stream)
+    {
+        cudaError_t destroy_err = cudaStreamDestroy(stream);
+        if (err == cudaSuccess) err = destroy_err;
+    }
+    if (cap_err == cudaSuccess)
+    {
+        cudaError_t restore_err = cudaThreadExchangeStreamCaptureMode(&mode);
+        if (err == cudaSuccess) err = restore_err;
+    }
+    TORCH_CHECK(
+        err == cudaSuccess,
+        "exl3_ampere_probe_kernel failed on device ",
+        device,
+        ": ",
+        cudaGetErrorString(err)
+    );
+    return ok == 1;
+}
+#endif
+
+bool DevCtx::has_ampere_kernels_locked(int device)
+{
+#if defined(USE_ROCM)
+    (void) device;
+    return true;
+#else
+    if (!ampere_ok[device])
+    {
+        cudaDeviceProp prop;
+        cuda_check(cudaGetDeviceProperties(&prop, device));
+        ampere_ok[device] = (prop.major >= 8 && probe_ampere_kernels(device)) ? 2 : 1;
+    }
+    return ampere_ok[device] == 2;
+#endif
+}
+
+bool DevCtx::has_ampere_kernels(int device)
+{
+    std::lock_guard<std::mutex> lock(mtx);
+    return has_ampere_kernels_locked(device);
+}
+
 int DevCtx::get_cc(int device)
 {
     std::lock_guard<std::mutex> lock(mtx);
@@ -36,6 +122,10 @@ int DevCtx::get_cc(int device)
     {
         cudaDeviceProp prop;
         cuda_check(cudaGetDeviceProperties(&prop, device));
+#if !defined(USE_ROCM)
+        if (prop.major < 8 || !has_ampere_kernels_locked(device)) cc[device] = CC_OLD;
+        else
+#endif
         if (prop.major >= 10) cc[device] = CC_BLACKWELL;
         else if (prop.major >= 9) cc[device] = CC_HOPPER;
         else if (prop.major >= 8 && prop.minor >= 9) cc[device] = CC_ADA;

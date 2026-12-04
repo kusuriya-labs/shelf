@@ -53,7 +53,21 @@ __device__ __forceinline__ uint32_t qt_warp_min(uint32_t value)
 #endif
 }
 
-template <int K, int cb, int L = 256>
+__device__ __forceinline__ half alternating_mul24_value(uint32_t product)
+{
+    const int sum = __dp4a(product, 0x01010101u, 0u);
+    return __float2half_rn(((sum - 509) >> 2) * (3548.0f / 131072.0f));
+}
+
+template <bool HalfBit>
+__device__ __forceinline__ half2 tile_mul1_values(uint32_t a, uint32_t b, float s0)
+{
+    if constexpr (HalfBit)
+        return __halves2half2(alternating_mul24_value(a), alternating_mul24_value(b));
+    return grid_round_3inst_2(decode_mul1_product_2(a, b), s0);
+}
+
+template <int K, int cb, int L = 256, bool HalfBit = false>
 __global__ __launch_bounds__(qt_num_threads(K, QT_ARCH), qt_min_blocks(K, QT_ARCH))
 void quantize_tiles_kernel
 (
@@ -70,8 +84,6 @@ void quantize_tiles_kernel
 
     constexpr int NT = qt_num_threads(K, QT_ARCH);
     constexpr int NW = NT / 32;
-    constexpr int Kr = 16 - K;
-    constexpr int max_q = 1 << K;
     constexpr int edges = 65536 >> K;
 
     const int tile_idx = blockIdx.x;
@@ -86,7 +98,11 @@ void quantize_tiles_kernel
     int* sh_idx = (int*) sh; sh += 32 * sizeof(int);
 
     half* sh_temp_costs = (half*) sh;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    half* temp_costs = temp_costs_ptr + 2 * edges * tile_idx;
+#else
     half* temp_costs = K >= 2 ? sh_temp_costs : temp_costs_ptr + 2 * edges * tile_idx;
+#endif
     half* temp_costs_inc = temp_costs + edges;
 
     for (int i = thread; i < L; i += NT) sh_input_tile[i] = __float2half_rn(input_tile[i]);
@@ -107,10 +123,14 @@ void quantize_tiles_kernel
         temp_costs = temp_costs_inc;
         temp_costs_inc = t;
 
-        for (int out_edge_idx = 2 * thread; out_edge_idx < edges; out_edge_idx += 2 * NT)
+        const int width = K + (HalfBit && (ri & 1));
+        const int next_width = K + (HalfBit && !(ri & 1));
+        const int Kr = 16 - next_width;
+        const int max_q = 1 << next_width;
+        for (int out_edge_idx = 2 * thread; out_edge_idx < (1 << Kr); out_edge_idx += 2 * NT)
         {
             const half2 w2 = __half2half2(sh_input_tile[ri]);
-            int in_edge_idx = out_edge_idx >> K;
+            int in_edge_idx = out_edge_idx >> width;
             uint32_t product0 = 0;
             uint32_t product1 = 0;
             half2 decoded2;
@@ -122,9 +142,9 @@ void quantize_tiles_kernel
             }
             else if constexpr (cb == 2)
             {
-                product0 = out_edge_idx * 0x83DCD12Du;
-                product1 = product0 + 0x83DCD12Du;
-                decoded2 = grid_round_3inst_2(decode_mul1_product_2(product0, product1), s0);
+                product0 = out_edge_idx * EXL3_MUL1_MULT;
+                product1 = product0 + EXL3_MUL1_MULT;
+                decoded2 = tile_mul1_values<HalfBit>(product0, product1, s0);
             }
             else
             {
@@ -136,15 +156,15 @@ void quantize_tiles_kernel
             int min_in_edge0 = in_edge_idx;
             int min_in_edge1 = in_edge_idx;
 
-            #pragma unroll
+            #pragma unroll 4
             for (int k = 1; k < max_q; ++k)
             {
                 const int state0 = (k << Kr) | out_edge_idx;
-                in_edge_idx = state0 >> K;
+                in_edge_idx = state0 >> width;
                 if constexpr (cb == 1)
                 {
                     // MCG multiplication is linear modulo 2^32 across successive branch states.
-                    constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
+                    const uint32_t product_step = 0xCBAC1FEDu << Kr;
                     product0 += product_step;
                     product1 += product_step;
                     decoded2 = grid_round_3inst_2(decode_mcg_product_2(product0, product1), s0);
@@ -152,10 +172,10 @@ void quantize_tiles_kernel
                 else if constexpr (cb == 2)
                 {
                     // The mul1 multiplication is equally linear modulo 2^32.
-                    constexpr uint32_t product_step = 0x83DCD12Du << Kr;
+                    const uint32_t product_step = EXL3_MUL1_MULT << Kr;
                     product0 += product_step;
                     product1 += product_step;
-                    decoded2 = grid_round_3inst_2(decode_mul1_product_2(product0, product1), s0);
+                    decoded2 = tile_mul1_values<HalfBit>(product0, product1, s0);
                 }
                 else
                 {
@@ -194,10 +214,14 @@ void quantize_tiles_kernel
             temp_costs = temp_costs_inc;
             temp_costs_inc = t;
 
-            for (int out_edge_idx = 2 * thread; out_edge_idx < edges; out_edge_idx += 2 * NT)
+            const int width = K + (HalfBit && (ri & 1));
+            const int next_width = K + (HalfBit && !(ri & 1));
+            const int Kr = 16 - next_width;
+            const int max_q = 1 << next_width;
+            for (int out_edge_idx = 2 * thread; out_edge_idx < (1 << Kr); out_edge_idx += 2 * NT)
             {
                 const half2 w2 = __half2half2(sh_input_tile[ri]);
-                int in_edge_idx = out_edge_idx >> K;
+                int in_edge_idx = out_edge_idx >> width;
                 uint32_t product0 = 0;
                 uint32_t product1 = 0;
                 half2 decoded2;
@@ -209,9 +233,9 @@ void quantize_tiles_kernel
                 }
                 else if constexpr (cb == 2)
                 {
-                    product0 = out_edge_idx * 0x83DCD12Du;
-                    product1 = product0 + 0x83DCD12Du;
-                    decoded2 = grid_round_3inst_2(decode_mul1_product_2(product0, product1), s0);
+                    product0 = out_edge_idx * EXL3_MUL1_MULT;
+                    product1 = product0 + EXL3_MUL1_MULT;
+                    decoded2 = tile_mul1_values<HalfBit>(product0, product1, s0);
                 }
                 else
                 {
@@ -222,15 +246,15 @@ void quantize_tiles_kernel
                 int min_in_edge0 = in_edge_idx;
                 int min_in_edge1 = in_edge_idx;
 
-                #pragma unroll
+                #pragma unroll 4
                 for (int k = 1; k < max_q; ++k)
                 {
                     const int state0 = (k << Kr) | out_edge_idx;
-                    in_edge_idx = state0 >> K;
+                    in_edge_idx = state0 >> width;
                     if constexpr (cb == 1)
                     {
                         // MCG multiplication is linear modulo 2^32 across successive branch states.
-                        constexpr uint32_t product_step = 0xCBAC1FEDu << Kr;
+                        const uint32_t product_step = 0xCBAC1FEDu << Kr;
                         product0 += product_step;
                         product1 += product_step;
                         decoded2 = grid_round_3inst_2(decode_mcg_product_2(product0, product1), s0);
@@ -238,10 +262,10 @@ void quantize_tiles_kernel
                     else if constexpr (cb == 2)
                     {
                         // The mul1 multiplication is equally linear modulo 2^32.
-                        constexpr uint32_t product_step = 0x83DCD12Du << Kr;
+                        const uint32_t product_step = EXL3_MUL1_MULT << Kr;
                         product0 += product_step;
                         product1 += product_step;
-                        decoded2 = grid_round_3inst_2(decode_mul1_product_2(product0, product1), s0);
+                        decoded2 = tile_mul1_values<HalfBit>(product0, product1, s0);
                     }
                     else
                     {
@@ -311,12 +335,15 @@ void quantize_tiles_kernel
             {
                 const int ri = ring(i, roll);
                 const int prev_edge = (int) temp_edges[edges * ri + edge];
-                const int encoded = (prev_edge << K) | edge;
+                const int encoded = (prev_edge << (K + (HalfBit && (ri & 1)))) | edge;
                 edge = prev_edge;
                 if (write)
                 {
                     output_indices[ri] = (uint16_t) encoded;
-                    output_tile[ri] = __half2float(grid_round_3inst(decode_3inst<cb>(encoded), s0));
+                    if constexpr (HalfBit)
+                        output_tile[ri] = ((int(__dp4a(uint32_t(encoded) * EXL3_MUL1_MULT, 0x01010101u, 0u)) - 509) >> 2) * (3548.0f / 131072.0f);
+                    else
+                        output_tile[ri] = __half2float(grid_round_3inst(decode_3inst<cb>(encoded), s0));
                 }
                 else if (ri == 0) break;
             }

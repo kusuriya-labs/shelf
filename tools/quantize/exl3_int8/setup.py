@@ -8,8 +8,12 @@ import sys
 import sysconfig
 import threading
 
-if os.environ.get("EXL3_BACKEND") != "rocm" or os.environ.get("EXL3_MUL1_MULT") != "0x00DCD12D" or os.environ.get("PYTORCH_ROCM_ARCH") != "gfx1201" or os.environ.get("MAX_JOBS") != "8":
-    raise SystemExit("build_ext.py を使用して gfx1201 向け mul24 拡張をビルドしてください")
+try:
+    multiplier = int(os.environ.get("EXL3_MUL1_MULT", ""), 0)
+except ValueError:
+    multiplier = None
+if multiplier != 0x00DCD12D:
+    raise SystemExit("EXL3_MUL1_MULT は 0x00DCD12D に設定してください")
 
 if torch := importlib.util.find_spec("torch") is not None:
     from torch.utils import cpp_extension
@@ -75,15 +79,23 @@ windows = os.name == "nt"
 
 def _resolve_backend():
     explicit = os.environ.get("EXL3_BACKEND", "").strip().lower()
-    if explicit:
-        if explicit not in ("cuda", "rocm"):
-            raise SystemExit(f"EXL3_BACKEND must be 'cuda' or 'rocm', got {explicit!r}")
-        return explicit
+    if explicit and explicit not in ("cuda", "rocm", "auto"):
+        raise SystemExit(f"EXL3_BACKEND must be 'cuda', 'rocm', or 'auto', got {explicit!r}")
     if not torch:
+        return "cuda" if explicit in ("", "auto") else explicit
+    is_hip = bool(getattr(torch_version, "hip", None))
+    is_cuda = bool(getattr(torch_version, "cuda", None)) and not is_hip
+    if explicit == "cuda":
+        if not is_cuda:
+            raise SystemExit("EXL3_BACKEND=cuda does not match the installed PyTorch build")
         return "cuda"
-    if getattr(torch_version, "hip", None):
+    if explicit == "rocm":
+        if not is_hip:
+            raise SystemExit("EXL3_BACKEND=rocm does not match the installed PyTorch build")
         return "rocm"
-    if getattr(torch_version, "cuda", None):
+    if is_hip:
+        return "rocm"
+    if is_cuda:
         return "cuda"
     raise SystemExit(
         "Could not determine a GPU backend: the installed torch reports neither "
@@ -98,6 +110,17 @@ def _resolve_backend():
 # which is the only case it could have been guarding.
 BACKEND = _resolve_backend()
 IS_ROCM = BACKEND == "rocm"
+if BACKEND == "cuda" and precompile and torch and not os.environ.get("TORCH_CUDA_ARCH_LIST"):
+    if _torch_mod.cuda.is_available() and _torch_mod.cuda.device_count() > 0:
+        _caps = sorted({
+            f"{m}.{n}"
+            for m, n in (
+                _torch_mod.cuda.get_device_capability(i)
+                for i in range(_torch_mod.cuda.device_count())
+            )
+        })
+        if _caps:
+            os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(_caps)
 print(f"exllamav3: building for backend = {BACKEND}")
 
 library_dir = "exllamav3"
@@ -576,8 +599,9 @@ class HIPBuildExtension(build_ext):
 # CUDA build (unchanged from upstream)
 # ---------------------------------------------------------------------------
 
-extra_cflags = []
+extra_cflags = ["-DEXL3_MUL1_MULT=0x00DCD12Du"]
 extra_cuda_cflags = [
+    "-DEXL3_MUL1_MULT=0x00DCD12Du",
     "-lineinfo", "-O3", "--use_fast_math",
     "-Xcudafe", "--diag_suppress=177",
     "-Xcudafe", "--diag_suppress=20012",

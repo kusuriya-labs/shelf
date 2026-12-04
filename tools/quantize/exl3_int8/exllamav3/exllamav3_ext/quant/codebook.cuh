@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef EXL3_MUL1_MULT
+#define EXL3_MUL1_MULT 0x83DCD12Du
+#endif
+
 // This used to force integer MAD on sm_86 via inline asm, which outperformed the IMUL emitted by older
 // nvcc versions on the RTX 3090. As of CUDA 13.2 the workaround has inverted: the plain multiply is ~4%
 // faster end-to-end at m=1. Kept as a hook in case it regresses again.
@@ -75,7 +79,7 @@ __device__ inline half decode_3inst(uint32_t x)
     }
     if constexpr (cb == 2)
     {
-        x *= 0x83DCD12Du;
+        x *= EXL3_MUL1_MULT;
         const uint32_t acc = 0x6400u;  // 0x6400 -> 1024.0 ..  0x67FF -> 2047.0
         // Byte sum via dp4a, bit-identical to the previous vabsdiff4(x, 0, acc) but native on Blackwell
         // where vabsdiff4 is emulated. dp4a also wins om Ampere now, possibly after compiler changes, and ties on Ada
@@ -116,8 +120,8 @@ __device__ inline half2 decode_3inst_2(uint32_t x0, uint32_t x1)
     }
     if constexpr (cb == 2)
     {
-        x0 *= 0x83DCD12Du;
-        x1 *= 0x83DCD12Du;
+        x0 *= EXL3_MUL1_MULT;
+        x1 *= EXL3_MUL1_MULT;
         return decode_mul1_product_2(x0, x1);
     }
 }

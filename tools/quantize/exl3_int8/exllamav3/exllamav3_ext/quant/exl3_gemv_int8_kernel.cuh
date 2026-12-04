@@ -360,10 +360,10 @@ __device__ __forceinline__ void gemv_int8_unit_wide
         uint32_t v0, v1, v2, v3, v4, v5, v6, v7;
         extract8_4bits_words(prev, r0.x, w0, w1, w2, w3, w4, w5, w6, w7);   // run t = 8*(2m)
         extract8_4bits_words(r0.x, r0.y, v0, v1, v2, v3, v4, v5, v6, v7);   // run t = 8*(2m+1)
-        w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
-        w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
-        v0 *= 0x83DCD12Du; v1 *= 0x83DCD12Du; v2 *= 0x83DCD12Du; v3 *= 0x83DCD12Du;
-        v4 *= 0x83DCD12Du; v5 *= 0x83DCD12Du; v6 *= 0x83DCD12Du; v7 *= 0x83DCD12Du;
+        w0 *= EXL3_MUL1_MULT; w1 *= EXL3_MUL1_MULT; w2 *= EXL3_MUL1_MULT; w3 *= EXL3_MUL1_MULT;
+        w4 *= EXL3_MUL1_MULT; w5 *= EXL3_MUL1_MULT; w6 *= EXL3_MUL1_MULT; w7 *= EXL3_MUL1_MULT;
+        v0 *= EXL3_MUL1_MULT; v1 *= EXL3_MUL1_MULT; v2 *= EXL3_MUL1_MULT; v3 *= EXL3_MUL1_MULT;
+        v4 *= EXL3_MUL1_MULT; v5 *= EXL3_MUL1_MULT; v6 *= EXL3_MUL1_MULT; v7 *= EXL3_MUL1_MULT;
 
         #pragma unroll
         for (int r = 0; r < M; ++r)
@@ -473,8 +473,8 @@ __device__ __forceinline__ void gemv_int8_pair_row
 {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
     ext8w<bits>(blockA, t0, w0, w1, w2, w3, w4, w5, w6, w7);
-    w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
-    w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
+    w0 *= EXL3_MUL1_MULT; w1 *= EXL3_MUL1_MULT; w2 *= EXL3_MUL1_MULT; w3 *= EXL3_MUL1_MULT;
+    w4 *= EXL3_MUL1_MULT; w5 *= EXL3_MUL1_MULT; w6 *= EXL3_MUL1_MULT; w7 *= EXL3_MUL1_MULT;
     #pragma unroll
     for (int r = 0; r < M; ++r)
     {
@@ -506,8 +506,8 @@ __device__ __forceinline__ void gemv_int8_pair_row
     }
 
     ext8w<bits>(blockB, t0, w0, w1, w2, w3, w4, w5, w6, w7);
-    w0 *= 0x83DCD12Du; w1 *= 0x83DCD12Du; w2 *= 0x83DCD12Du; w3 *= 0x83DCD12Du;
-    w4 *= 0x83DCD12Du; w5 *= 0x83DCD12Du; w6 *= 0x83DCD12Du; w7 *= 0x83DCD12Du;
+    w0 *= EXL3_MUL1_MULT; w1 *= EXL3_MUL1_MULT; w2 *= EXL3_MUL1_MULT; w3 *= EXL3_MUL1_MULT;
+    w4 *= EXL3_MUL1_MULT; w5 *= EXL3_MUL1_MULT; w6 *= EXL3_MUL1_MULT; w7 *= EXL3_MUL1_MULT;
     #pragma unroll
     for (int r = 0; r < M; ++r)
     {
@@ -971,6 +971,7 @@ void exl3_gemv_int8_sq_kernel
     const half* __restrict__ svh
 )
 {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     extern __shared__ uint32_t shmem[];
 
     // Work decomposition: rows_per multiple of 8 (whole 128-spans for the local Hadamard); the host
@@ -1037,6 +1038,7 @@ void exl3_gemv_int8_sq_kernel
             if (t == 0) counters[nb256] = 0;
         }
     }
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1058,6 +1060,7 @@ void exl3_gemv_int8_coop_kernel
     const half* __restrict__ svh
 )
 {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     auto grid = cg_gemv::this_grid();
     extern __shared__ uint32_t shmem[];
 
@@ -1220,4 +1223,5 @@ void exl3_gemv_int8_coop_kernel
 
         if (row + 1 < size_m) grid.sync();
     }
+#endif
 }

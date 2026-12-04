@@ -127,18 +127,29 @@ def device_lacks_bf16_dot(device: torch.device) -> bool:
     properties read is host-only (no launch, no sync, no CUDA-context work beyond lazy device
     enumeration) and memoized per device index, so this costs a dict lookup per forward after
     the first call"""
-    if not IS_AMD or device.type != "cuda":
+    if device.type != "cuda":
         return False
     index = device.index
     if index is None:
         index = torch.cuda.current_device()
-    return _arch_lacks_bf16_dot(index)
+    if IS_AMD:
+        return _arch_lacks_bf16_dot(index)
+    return _cuda_lacks_bf16_dot(index)
 
 
 @functools.lru_cache(maxsize = 32)
 def _arch_lacks_bf16_dot(device_index: int) -> bool:
     try:
         return is_amd_rdna2_arch(torch.cuda.get_device_properties(device_index).gcnArchName)
+    except Exception:
+        return False
+
+
+@functools.lru_cache(maxsize = 32)
+def _cuda_lacks_bf16_dot(device_index: int) -> bool:
+    try:
+        props = torch.cuda.get_device_properties(device_index)
+        return (props.major, props.minor) < (8, 0)
     except Exception:
         return False
 

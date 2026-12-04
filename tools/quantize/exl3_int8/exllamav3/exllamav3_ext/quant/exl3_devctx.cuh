@@ -30,6 +30,7 @@ class DevCtx
 private:
     int num_sms[MAX_DEVICES] = {};
     int cc[MAX_DEVICES] = {};
+    int ampere_ok[MAX_DEVICES] = {};
     void* locks[MAX_DEVICES] = {};
     void* ws[MAX_DEVICES] = {};
     std::mutex mtx;
@@ -38,10 +39,12 @@ public:
     static DevCtx& instance();
     int get_num_sms(int device);
     int get_cc(int device);
+    bool has_ampere_kernels(int device);
     void* get_ws(int device);
     int* get_locks(int device);
 
 private:
+    bool has_ampere_kernels_locked(int device);
     DevCtx() = default;
     DevCtx(const DevCtx&) = delete;
     DevCtx& operator=(const DevCtx&) = delete;

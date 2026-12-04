@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 QUANT = Path(__file__).resolve().parent
 EXT = QUANT / 'exl3_int8'
 sys.path.insert(0, str(EXT))
-from build_ext import verify_extension
+from build_ext import resolve_backend, verify_extension
 
 
 def run(*args, env=None):
@@ -53,12 +53,20 @@ def normalize_gdn_weights(output):
         config_path.write_text(json.dumps(config, indent=4) + '\n')
 
 
+def _effective_backend(cli_backend):
+    if cli_backend is not None:
+        return cli_backend
+    env_val = os.environ.get('EXL3_BACKEND')
+    return env_val.strip().lower() if env_val and env_val.strip() else 'auto'
+
+
 def convert(args):
     import torch
-    info = verify_extension()
+    backend = resolve_backend(_effective_backend(args.backend))
+    info = verify_extension(backend)
     started = datetime.now(timezone.utc).isoformat()
     env = os.environ.copy()
-    env.update(SHELF_QUANTIZE_SEED=str(args.seed), OMP_NUM_THREADS=str(args.threads))
+    env.update(SHELF_QUANTIZE_SEED=str(args.seed), OMP_NUM_THREADS=str(args.threads), EXL3_BACKEND=backend)
     cmd = [sys.executable, EXT / 'convert.py', '-i', args.model, '-o', args.output,
            '-w', args.work, '-b', args.bpw, '-cb', 'mul1']
     projections = {}
@@ -106,7 +114,8 @@ def convert(args):
               'cal_rows': args.cal_rows or 250, 'cal_cols': args.cal_cols or 2048,
               'shelf_commit': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
               'source_commit': 'b922ccbd558237b13cc2e3bb25b87bc7cb2cbfe3',
-              'pytorch': torch.__version__, 'rocm': torch.version.hip, 'extension': info,
+              'pytorch': torch.__version__, 'backend': backend, 'cuda': torch.version.cuda,
+              'rocm': torch.version.hip, 'extension': info,
               'started_at': started, 'finished_at': datetime.now(timezone.utc).isoformat()}
     (args.output / 'quantize_report.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
 
@@ -130,8 +139,10 @@ def quality(args):
 def main():
     p = argparse.ArgumentParser(description='EXL3-INT8 mul24 量子化ツール')
     sub = p.add_subparsers(dest='command', required=True)
-    sub.add_parser('build-ext', help='HIP 拡張をビルドして検証')
+    build = sub.add_parser('build-ext', help='ROCm / CUDA 拡張をビルドして検証')
+    build.add_argument('--backend', choices=['auto', 'rocm', 'cuda'], default=None)
     c = sub.add_parser('convert', help='モデルを量子化して検証')
+    c.add_argument('--backend', choices=['auto', 'rocm', 'cuda'], default=None)
     for name in ('model', 'output', 'work'):
         c.add_argument('--' + name, type=Path, required=True)
     c.add_argument('--bpw', type=float, required=True)
@@ -160,7 +171,10 @@ def main():
     q.add_argument('--bench', type=Path, default=ROOT / 'build/shelf-bench')
     args = p.parse_args()
     if args.command == 'build-ext':
-        run(sys.executable, EXT / 'build_ext.py')
+        requested_backend = _effective_backend(args.backend)
+        if requested_backend not in ('auto', 'rocm', 'cuda'):
+            p.error('EXL3_BACKEND は auto、rocm、cuda のいずれかにしてください')
+        run(sys.executable, EXT / 'build_ext.py', '--backend', requested_backend)
     elif args.command == 'validate':
         run(sys.executable, QUANT / 'validate_exl3.py', args.bundle)
     elif args.command == 'convert':

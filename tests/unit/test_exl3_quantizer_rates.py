@@ -29,10 +29,18 @@ class ExpertAllocationTest(unittest.TestCase):
 
 class TileRoundtripTest(unittest.TestCase):
     def test_mul24_states_and_values(self):
-        import numpy as np
-        import torch
+        try:
+            import numpy as np
+            import torch
+        except ImportError as exc:
+            self.skipTest(f"numpy/torch unavailable: {exc}")
+        if not torch.cuda.is_available():
+            self.skipTest("GPU runtime unavailable")
         sys.path.insert(0, str(EXT))
-        from exllamav3.modules.quant.exl3_lib.quantize import pack_trellis, quantize_tiles
+        try:
+            from exllamav3.modules.quant.exl3_lib.quantize import pack_trellis, quantize_tiles
+        except ImportError as exc:
+            self.skipTest(f"exllamav3_ext unavailable: {exc}")
         from exllamav3.util.exl3_int8_ref import MUL24, S_FIX, byte_sum, states
         torch.manual_seed(291)
         tiles = torch.randn(13, 256, device="cuda")

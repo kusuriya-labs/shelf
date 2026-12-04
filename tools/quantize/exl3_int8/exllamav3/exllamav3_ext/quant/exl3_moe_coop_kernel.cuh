@@ -51,7 +51,10 @@ static_assert(THREADS == MOE_COOP_THREADS, "block size mismatch");
 
 // Register-dequant widths (shuffle extraction, no staging). 3 bpw stays on the staged generic
 // path on Ampere where its register form loses to the block-pipelined kernel)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if EXL3_MUL1_MULT == 0xDCD12Du
+template <int bits>
+constexpr bool tile_reg() { return false; }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
 template <int bits>
 constexpr bool tile_reg() { return bits == 2 || bits == 4; }
 #else
@@ -61,7 +64,7 @@ constexpr bool tile_reg() { return bits == 2 || bits == 3 || bits == 4; }
 // Shared-memory layout is sized on the host, which doesn't know the device arch: reserve the
 // staging area for every width some arch stages (unused on the others)
 template <int bits>
-constexpr bool tile_may_stage() { return !(bits == 2 || bits == 4); }
+constexpr bool tile_may_stage() { return EXL3_MUL1_MULT == 0xDCD12Du || !(bits == 2 || bits == 4); }
 
 // Dynamic shared memory layout (bytes)
 template <int bits>
@@ -634,6 +637,7 @@ __device__ __forceinline__ void rotate_chunk(const MoeCoopParams& p, int row, co
 __global__ __launch_bounds__(THREADS)
 void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
 {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     __shared__ int16_t sh_order[MAX_SLOTS];
     __shared__ int16_t sh_local[MAX_SLOTS];
     __shared__ int sh_scan[WK];
@@ -663,6 +667,7 @@ void exl3_moe_coop_rot_kernel(const MoeCoopParams p)
     const half* suh = (const half*) (is_gate ? p.g_suh : p.u_suh)[si.local];
     half* dst = (is_gate ? p.had_g : p.had_u) + (size_t) s * p.Hi;
     rotate_chunk(p, si.row, suh, c, dst, lane);
+#endif
 }
 #else
 __global__ void exl3_moe_coop_rot_kernel(const MoeCoopParams p);
@@ -676,6 +681,7 @@ template <int bits, int cb, bool WIDE>
 __global__ __launch_bounds__(THREADS)
 void exl3_moe_coop_a_kernel(const MoeCoopParams p)
 {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     constexpr int TCOLS = tile_cols<WIDE>();
     constexpr int GPC = tile_gpc<WIDE>();
     constexpr int CPB = tile_cpb<WIDE>();
@@ -801,6 +807,7 @@ void exl3_moe_coop_a_kernel(const MoeCoopParams p)
         }
         __syncthreads();
     }
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -812,6 +819,7 @@ template <int bits, int cb, bool WIDE>
 __global__ __launch_bounds__(THREADS)
 void exl3_moe_coop_b_kernel(const MoeCoopParams p)
 {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     constexpr int TCOLS = tile_cols<WIDE>();
     constexpr int GPC = tile_gpc<WIDE>();
     constexpr int CPB = tile_cpb<WIDE>();
@@ -955,6 +963,7 @@ void exl3_moe_coop_b_kernel(const MoeCoopParams p)
         }
         __syncthreads();
     }
+#endif
 }
 
 }  // namespace exl3_moe_coop_ns

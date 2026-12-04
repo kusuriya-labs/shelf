@@ -252,8 +252,31 @@ __device__ __forceinline__ void dq8_aligned_4bits_bfe64(const uint32_t* ptr, int
 }
 
 template <int bits, int cb>
+__device__ __forceinline__ half2 dq_pair_mul24(const uint32_t* ptr, int tp)
+{
+    int b0 = (tp + 257) * bits - 16;
+    int b2 = b0 + bits + 16;
+    int i0 = b0 / 32;
+    int i2 = (b2 - 1) / 32;
+    int s2 = (i2 + 1) * 32 - b2;
+    uint32_t a = ptr[i0 % (bits * 256 / 32)];
+    uint32_t b = ptr[i2 % (bits * 256 / 32)];
+    uint32_t w1 = fshift(b, a, s2) & 0xffff;
+    uint32_t w0 = fshift(b, a, s2 + bits) & 0xffff;
+    return decode_3inst_2<cb>(w0, w1);
+}
+
+template <int bits, int cb>
 __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB& frag0, FragB& frag1)
 {
+#if EXL3_MUL1_MULT == 0xDCD12Du
+    const int lane = idx >> 3;
+    const int base = 8 * (lane >> 2) + 2 * (lane & 3);
+    frag0[0] = dq_pair_mul24<bits, cb>(ptr, base);
+    frag0[1] = dq_pair_mul24<bits, cb>(ptr, base + 128);
+    frag1[0] = dq_pair_mul24<bits, cb>(ptr, base + 64);
+    frag1[1] = dq_pair_mul24<bits, cb>(ptr, base + 192);
+#else
     if constexpr (bits == 1)
     {
         dq8_aligned_1bit<cb>(ptr, idx, frag0, frag1);
@@ -290,4 +313,5 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
         dq4<bits, cb>(ptr, idx, frag0);
         dq4<bits, cb>(ptr, idx + 4, frag1);
     }
+#endif
 }

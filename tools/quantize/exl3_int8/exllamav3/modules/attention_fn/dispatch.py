@@ -1,3 +1,4 @@
+import functools
 import torch
 from ...cache import CacheLayer, Cache, CacheLayer_quant, CacheLayer_i8f8
 from .common import AttnArgs, AttnFn
@@ -49,6 +50,25 @@ attn_fns: list[AttnFn] = _fns_triton_fast + [
     fn_torch_sdpa_fallback_cache,
     fn_torch_sdpa_fallback_nocache
 ]
+
+@functools.lru_cache(maxsize = 32)
+def _is_pre_ampere_cuda_index(device_index: int) -> bool:
+    if getattr(torch.version, "hip", None) is not None:
+        return False
+    try:
+        return torch.cuda.get_device_properties(device_index).major < 8
+    except Exception:
+        return False
+
+
+def _is_pre_ampere_cuda(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    index = device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    return _is_pre_ampere_cuda_index(index)
+
 
 def _tensor_desc(t: torch.Tensor | None) -> str:
     if t is None:
@@ -170,6 +190,8 @@ def attn_dispatch(
     # won a cache-less or fp16-cache call from being retried on quant-direct arguments (it cannot see q_cache
     # and would accept them as cache-less)
     candidates = _fns_qc if q_cache is not None else attn_fns
+    if q_cache is None and not args.has_kv_cache() and _is_pre_ampere_cuda(q.device):
+        candidates = [fn_torch_sdpa_fallback_nocache] + [f for f in candidates if f is not fn_torch_sdpa_fallback_nocache]
     hint_key = "fn_qc" if q_cache is not None else "fn"
 
     # Round-2 cached path (CacheLayer_i8f8 + EXL3_ATTN_INT8FP8=1): prefill
