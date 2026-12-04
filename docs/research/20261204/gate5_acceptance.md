@@ -98,6 +98,7 @@ Definition 契約の型を許可し、旧 `qwen35/runtime` alias の include、`
 | 項目 | 結果 |
 |---|---|
 | full build (`cmake --build build-gate1`) | PASS（error なし） |
+| clean build (`build-gate5-clean`) | PASS（`shelf-compute` / tests まで） |
 | `test_entry_point_parity` | PASS |
 | `test_qwen4_definition_contract` | PASS（Definition を 2 回生成し plan を比較） |
 | `test_qwen35moe_executor` | PASS（failed=0） |
@@ -151,6 +152,9 @@ checkpoint: `/opt/zen/work/shelf/models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw
   ために残る。空 alias target ではない。
 - family header の `using ::shelf::runtime::create_executor;` などの共通型 alias は
   Gate 9 の整理対象として残る。
+- 移動した qwen35 の producer / rank / stage loader は、呼び出し側の互換のため
+  namespace `shelf::qwen35::runtime` を維持している。旧 `qwen35/runtime/*.h` は新しい
+  declaration header を include する alias として残り、削除は Gate 9 で行う。
 - qwen4exp / qwen4moe の rank / stage loader はまだ `runtime/` 配下にある。
   これらは Definition producer / loader / owner であり、Executor lifecycle を持たない
   ことを確認済みである。
