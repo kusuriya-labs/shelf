@@ -61,7 +61,8 @@
 
 | test | 結果 |
 |---|---|
-| full build | PASS |
+| full build（incremental） | PASS |
+| clean build (`build-gate6-clean`) | PASS（`shelf-bench` / `shelf-compute` まで） |
 | `test_architecture_boundaries` | passed=1752, failed=0 |
 | `test_qwen35_lowering_contract` | PASS |
 | `test_qwen35moe_lowering` | PASS（69 passed） |
@@ -102,7 +103,8 @@
 - `test_architecture_boundaries` に qwen_backbone が具体 family、
   `QwenHybridConfig`、`Qwen4TextConfig`、`Executor`、`LocalRuntime` を参照しない
   検査を追加した。
-- clean build。
+- `shelf_qwen_backbone` target 分離後の clean build（今回は `build-gate6-clean` で
+  source 移動後の clean build を確認済み）。
 
 ## 6. 判定
 
