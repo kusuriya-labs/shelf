@@ -2,6 +2,7 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/inference/execution/program_executor.h>
@@ -239,6 +240,60 @@ void test_graph_masks(q35::Executor& ex, st::SequenceSlotPool& seq_pool,
     check(hipFree(masks[1]) == hipSuccess, "graph mask free 1");
 }
 
+bool same_program(const rt::Program& a, const rt::Program& b) {
+    if (a.dispatches.size() != b.dispatches.size()) return false;
+    for (std::size_t i = 0; i < a.dispatches.size(); ++i) {
+        if (a.dispatches[i].kernel_id != b.dispatches[i].kernel_id) return false;
+        if (a.dispatches[i].workspace_slot != b.dispatches[i].workspace_slot) return false;
+    }
+    if (a.values.size() != b.values.size()) return false;
+    for (std::size_t i = 0; i < a.values.size(); ++i) {
+        if (a.values[i].storage != b.values[i].storage) return false;
+        if (a.values[i].bytes != b.values[i].bytes) return false;
+    }
+    return true;
+}
+
+bool same_plan(const rt::ExecutorPlan& a, const rt::ExecutorPlan& b, const std::string& tag) {
+    bool same = true;
+    const auto want = [&](bool cond, const char* what) {
+        if (!cond) {
+            std::printf("FAIL: %s %s\n", tag.c_str(), what);
+            ++failed;
+            same = false;
+        }
+    };
+    want(a.max_batch_rows == b.max_batch_rows, "max_batch_rows");
+    want(a.max_batch_rows_padded == b.max_batch_rows_padded, "max_batch_rows_padded");
+    want(a.max_scheduled_requests == b.max_scheduled_requests, "max_scheduled_requests");
+    want(a.max_scheduled_output_rows == b.max_scheduled_output_rows,
+         "max_scheduled_output_rows");
+    want(a.logits_width == b.logits_width, "logits_width");
+    want(a.external_input_count == b.external_input_count, "external_input_count");
+    want(a.external_output_count == b.external_output_count, "external_output_count");
+    want(a.rope_half == b.rope_half, "rope_half");
+    want(a.rope_table_count == b.rope_table_count, "rope_table_count");
+    want(a.first_stage == b.first_stage, "first_stage");
+    want(a.last_stage == b.last_stage, "last_stage");
+    want(a.max_program_workspace_bytes == b.max_program_workspace_bytes,
+         "max_program_workspace_bytes");
+    want(a.exec_workspace_bytes == b.exec_workspace_bytes, "exec_workspace_bytes");
+    want(a.max_staging_bytes == b.max_staging_bytes, "max_staging_bytes");
+    want(a.arena_bytes == b.arena_bytes, "arena_bytes");
+    want(a.host_weight_slots.size() == b.host_weight_slots.size(), "weight slot count");
+    want(a.host_parameter_slots.size() == b.host_parameter_slots.size(),
+         "parameter slot count");
+    want(a.model.geometry.hidden_size == b.model.geometry.hidden_size, "geometry hidden");
+    want(a.model.geometry.vocab_size == b.model.geometry.vocab_size, "geometry vocab");
+    want(a.model.geometry.num_layers == b.model.geometry.num_layers, "geometry layers");
+    for (std::size_t i = 0; i < rt::ProgramSet::kRowBucketCount; ++i) {
+        const std::string what = "program bucket " + std::to_string(i);
+        want(same_program(a.program_set.programs[i], b.program_set.programs[i]),
+             what.c_str());
+    }
+    return same;
+}
+
 }  // namespace
 
 int main() {
@@ -349,6 +404,34 @@ int main() {
 
     // The plan capacity grows with tokens * top_k, so the bucket decides how many group
     // rows the program allocates. Both a small and a larger bucket have to run.
+    // The MoE definition path and the legacy producer must produce the same plan and the
+    // same program set: the definition only moves lowering and config resolution out.
+    for (uint32_t rows : {16u, 64u, 128u}) {
+        q35::ExecutorConfig parity_config;
+        parity_config.max_batch_rows = rows;
+        parity_config.max_scheduled_requests = 1u;
+        parity_config.max_scheduled_output_rows = 1u;
+        const std::string tag = "parity bucket " + std::to_string(rows);
+        const auto* moe_model = model.moe_model();
+        if (moe_model == nullptr) {
+            check(false, tag + ": loaded model exposes the grouped-expert model");
+            continue;
+        }
+        auto legacy_plan =
+            moe::plan_moe_model_executor(*moe_model, seq_pool.max_sequences(), parity_config);
+        check(legacy_plan.ok(), tag + ": legacy producer plans");
+        if (!legacy_plan.ok()) continue;
+        auto definition = moe::build_moe_model_definition(
+            *moe_model, seq_pool.max_sequences(), parity_config);
+        check(definition.ok(), tag + ": definition builds");
+        if (!definition.ok()) continue;
+        auto unified_plan = rt::plan_executor(std::move(definition.value()),
+                                              seq_pool.max_sequences());
+        check(unified_plan.ok(), tag + ": definition plans");
+        if (!unified_plan.ok()) continue;
+        check(same_plan(legacy_plan.value(), unified_plan.value(), tag), tag + ": plans agree");
+    }
+
     const uint32_t buckets[] = {16u, 64u, 128u};
     for (uint32_t rows : buckets) {
         const std::string tag = "bucket " + std::to_string(rows);

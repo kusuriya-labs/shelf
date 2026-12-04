@@ -172,7 +172,7 @@ private:
     std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
 
-Result<shelf::runtime::ExecutorPlan> plan_executor_impl(
+Result<shelf::runtime::ModelDefinition> plan_executor_impl(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
     const shelf::runtime::ExecutorConfig& config) {
     std::uint32_t tp_size = 1u;
@@ -246,7 +246,8 @@ Result<shelf::runtime::ExecutorPlan> plan_executor_impl(
         ? tc.declared_model_type : tc.declared_text_model_type;
     exec_config.default_verify_graph_cache =
         identity == "qwen3_5_moe" || identity == "qwen3_5_moe_text";
-    return shelf::runtime::plan_executor(std::move(input), max_sequences, exec_config);
+    (void)max_sequences;
+    return shelf::runtime::ModelDefinition{std::move(input), std::move(exec_config)};
 }
 
 }  // namespace
@@ -303,17 +304,25 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
                                          config.pipeline_stage));
 }
 
-Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(
+Result<shelf::runtime::ModelDefinition> build_moe_model_definition(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
     const shelf::runtime::ExecutorConfig& config) {
     return plan_executor_impl(model, max_sequences, config);
+}
+
+Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(
+    const Qwen35MoeModel& model, std::uint32_t max_sequences,
+    const shelf::runtime::ExecutorConfig& config) {
+    auto definition = plan_executor_impl(model, max_sequences, config);
+    if (!definition.ok()) return definition.status();
+    return shelf::runtime::plan_executor(std::move(definition.release()), max_sequences);
 }
 
 Result<shelf::runtime::Executor> create_moe_model_executor(
     const Qwen35MoeModel& model, shelf::state::SequenceSlotPool& sequence_pool,
     shelf::state::GdnStatePool& gdn_state_pool, shelf::state::PagedKVPool& kv_pool, gpu::GpuArena& arena,
     const shelf::runtime::ExecutorConfig& config) {
-    auto plan_res = plan_executor_impl(model, sequence_pool.max_sequences(), config);
+    auto plan_res = plan_moe_model_executor(model, sequence_pool.max_sequences(), config);
     if (!plan_res.ok()) return plan_res.status();
     return shelf::runtime::create_executor_from_plan(
         plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);

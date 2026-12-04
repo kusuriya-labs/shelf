@@ -21,8 +21,13 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
     const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
     hipStream_t stream);
 
-// Lowers this rank's MoE model and hands the shared lowered form to the executor. LoadedModel
-// and a tensor parallel rank both reach the executor this way.
+// Lowers this rank's MoE model and resolves the execution config, leaving compilation to the
+// shared plan_executor. LoadedModel, a tensor parallel rank and a pipeline stage all reach the
+// executor through this definition.
+Result<shelf::runtime::ModelDefinition> build_moe_model_definition(
+    const Qwen35MoeModel& model, std::uint32_t max_sequences,
+    const shelf::runtime::ExecutorConfig& config);
+
 Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
     const shelf::runtime::ExecutorConfig& config);
