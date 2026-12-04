@@ -2670,7 +2670,9 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
         if (!st.ok()) return st;
     }
     if (executor_.loop_think_state.data<uint32_t>() != nullptr) {
-        const uint32_t row = scheduled.token_begin + (walk.rows.empty() ? accepted : walk.rows[accepted]);
+        const uint32_t row = walk.rows.empty()
+            ? scheduled.token_begin + accepted
+            : spec_loop_think_row(walk, accepted, true, scheduled.token_begin);
         st = commit_loop_think_row(executor_, req.sequence.slot, row, stream_);
         if (!st.ok()) return st;
     }

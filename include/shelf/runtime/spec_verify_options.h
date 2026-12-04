@@ -30,6 +30,14 @@ inline std::uint32_t spec_pages_for_tokens(std::uint32_t tokens,
 // Trims the KV append of a sequence back to the pages its committed position needs. Every
 // speculative path calls this after advancing (or not advancing) `position`; keeping the
 // ceil-div and the rollback together stops the callers from disagreeing on the page count.
+// The Looped / think state is committed at the winning verify row: the accepted tree row
+// when the verify ran as a tree, otherwise the linear accepted index, offset by the
+// batch's first row on a batched verify.
+inline std::uint32_t spec_loop_think_row(const DFlash2TreeWalk& walk, std::uint32_t accepted,
+                                         bool tree, std::uint32_t row_begin = 0u) noexcept {
+    return row_begin + (tree ? walk.rows[accepted] : accepted);
+}
+
 inline Status spec_trim_kv_to_position(::shelf::state::PagedSequenceState& sequence,
                                        std::uint32_t page_tokens,
                                        hipStream_t stream) {
