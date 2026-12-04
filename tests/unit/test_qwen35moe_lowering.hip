@@ -164,6 +164,47 @@ int main() {
     }
     check(ffn_sequences_match, "both layers lower their FFN to the planned node sequence");
 
+    {
+        moe::Qwen35MoeLoadOptions host_options;
+        host_options.moe_host_experts = 2u;
+        auto host_weights = moe::load_qwen35moe_weights((root / "moe").string(), gpu_arena,
+                                                        stream, host_options);
+        check(host_weights.ok(), "a host-offloaded model loads for lowering");
+        if (host_weights.ok()) {
+            auto host_lowered =
+                moe::lower_qwen35_moe_to_primitives(config, host_weights.value());
+            check(host_lowered.ok(), "a host-offloaded model lowers");
+            if (host_lowered.ok()) {
+                const rt::PrimitiveGraph& hg = host_lowered.value().graph;
+                const std::vector<std::size_t> host_grouped =
+                    positions_of(hg, rt::PrimitiveKind::MOE_GROUPED_LINEAR);
+                const std::vector<std::size_t> host_routers =
+                    positions_of(hg, rt::PrimitiveKind::MOE_ROUTER);
+                check(host_grouped.size() == 2u * kLayers && host_routers.size() == kLayers,
+                      "the host-split graph keeps the same node counts");
+                bool host_bound = host_grouped.size() == 2u * kLayers;
+                for (std::size_t i = 0; i < host_grouped.size(); ++i) {
+                    const auto& node = hg.nodes[host_grouped[i]].node;
+                    const auto* grouped_node = std::get_if<rt::MoeGroupedLinearNode>(&node);
+                    if (grouped_node == nullptr ||
+                        grouped_node->host_weight_index == UINT32_MAX)
+                        host_bound = false;
+                }
+                check(host_bound, "every grouped projection binds a host plane");
+                bool route_bound = host_routers.size() == kLayers;
+                for (std::size_t i = 0; i < host_routers.size(); ++i) {
+                    const auto& node = hg.nodes[host_routers[i]].node;
+                    const auto* router_node = std::get_if<rt::MoeRouterNode>(&node);
+                    if (router_node == nullptr ||
+                        router_node->slot_map_parameter_index == UINT32_MAX ||
+                        router_node->route_freq_parameter_index == UINT32_MAX)
+                        route_bound = false;
+                }
+                check(route_bound, "the router binds the slot map and the route table");
+            }
+        }
+    }
+
     const std::vector<std::size_t> gathers = positions_of(g, rt::PrimitiveKind::OUTPUT_GATHER);
     const std::vector<std::size_t> samplings = positions_of(g, rt::PrimitiveKind::SAMPLING);
     check(gathers.size() == 1u && samplings.size() == 1u &&

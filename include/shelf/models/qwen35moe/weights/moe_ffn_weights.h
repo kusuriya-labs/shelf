@@ -17,6 +17,13 @@ struct MoeFfnWeights {
     shelf::weights::MatrixWeight expert_gate;
     shelf::weights::MatrixWeight expert_up;
     shelf::weights::MatrixWeight expert_w2;
+    // Cold experts of the same layer in pinned host memory. Empty when the rank keeps every
+    // expert in VRAM. A host plane's expert index is the local expert index minus the VRAM
+    // plane's expert count.
+    shelf::weights::MatrixWeight expert_w13_host;
+    shelf::weights::MatrixWeight expert_gate_host;
+    shelf::weights::MatrixWeight expert_up_host;
+    shelf::weights::MatrixWeight expert_w2_host;
     shelf::weights::MatrixWeight shared_gate;
     shelf::weights::MatrixWeight shared_gate_proj;
     shelf::weights::MatrixWeight shared_up_proj;
@@ -48,6 +55,5 @@ inline void note_ffn_exl3_linear(const MoeFfnWeights& ffn,
         shelf::weights::note_exl3_linear(*w, shape);
     }
 }
-
 }  // namespace qwen35moe
 }  // namespace shelf

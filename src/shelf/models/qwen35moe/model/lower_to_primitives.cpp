@@ -38,6 +38,10 @@ struct LayerWeightIndices {
     uint32_t expert_gate = UINT32_MAX;
     uint32_t expert_up = UINT32_MAX;
     uint32_t expert_w2 = 0;
+    uint32_t expert_w13_host = UINT32_MAX;
+    uint32_t expert_gate_host = UINT32_MAX;
+    uint32_t expert_up_host = UINT32_MAX;
+    uint32_t expert_w2_host = UINT32_MAX;
     uint32_t shared_gate = 0;
     uint32_t shared_up = 0;
     uint32_t shared_down = 0;
@@ -53,6 +57,8 @@ struct LayerParamIndices {
     uint32_t gdn_norm = UINT32_MAX;
     uint32_t dt_bias = UINT32_MAX;
     uint32_t a_log = UINT32_MAX;
+    uint32_t expert_slot_map = UINT32_MAX;
+    uint32_t route_freq = UINT32_MAX;
 };
 
 Status validate_hidden_taps(const Qwen35MoeLowerOptions& options, std::size_t layers) {
@@ -84,6 +90,7 @@ Status emit_moe_ffn(
     QH::Emitter& em,
     const MoeExpertGroupPlan& plan,
     const LayerWeightIndices& weights,
+    const LayerParamIndices& params,
     const MoeFfnWeights& ffn,
     RT::ValueId post_norm,
     RT::ValueId attention_residual,
@@ -113,6 +120,8 @@ Status emit_moe_ffn(
         route.top_k = top_k;
         route.local_experts = experts;
         route.expert_begin = plan.expert_begin;
+        route.slot_map_parameter_index = params.expert_slot_map;
+        route.route_freq_parameter_index = params.route_freq;
         em.emit(RT::PrimitiveNode{route}, {logits}, {});
         name_last("route");
     }
@@ -126,6 +135,7 @@ Status emit_moe_ffn(
             RT::MoeGroupedLinearNode n;
             n.shape = RT::MatrixwiseShapeKey{moe_intermediate, plan.w13_cols};
             n.weight_index = weights.expert_gate;
+            n.host_weight_index = weights.expert_gate_host;
             n.out_dtype = RT::ValueDType::BF16;
             em.emit(RT::PrimitiveNode{n}, {post_norm}, {gate_rows});
             name_last("expert_gate");
@@ -136,6 +146,7 @@ Status emit_moe_ffn(
             RT::MoeGroupedLinearNode n;
             n.shape = RT::MatrixwiseShapeKey{moe_intermediate, plan.w13_cols};
             n.weight_index = weights.expert_up;
+            n.host_weight_index = weights.expert_up_host;
             n.out_dtype = RT::ValueDType::BF16;
             em.emit(RT::PrimitiveNode{n}, {post_norm}, {up_rows});
             name_last("expert_up");
@@ -147,6 +158,7 @@ Status emit_moe_ffn(
             RT::MoeGroupedLinearNode n;
             n.shape = RT::MatrixwiseShapeKey{plan.w13_rows, plan.w13_cols};
             n.weight_index = weights.expert_w13;
+            n.host_weight_index = weights.expert_w13_host;
             n.out_dtype = RT::ValueDType::BF16;
             em.emit(RT::PrimitiveNode{n}, {post_norm}, {y13});
             name_last("expert_gate_up");
@@ -174,6 +186,7 @@ Status emit_moe_ffn(
         RT::MoeGroupedLinearNode n;
         n.shape = RT::MatrixwiseShapeKey{plan.w2_rows, plan.w2_cols};
         n.weight_index = weights.expert_w2;
+        n.host_weight_index = weights.expert_w2_host;
         n.out_dtype = RT::ValueDType::BF16;
         em.emit(RT::PrimitiveNode{n}, {expert_act}, {expert_out});
         name_last("expert_down");
@@ -390,10 +403,20 @@ static Result<QH::HybridLoweredPrimitives> lower_blocks(
         if (ffn_uses_exl3_experts(lw.ffn)) {
             idx.expert_gate = add_weight(lw.ffn.expert_gate);
             idx.expert_up = add_weight(lw.ffn.expert_up);
+            if (lw.ffn.expert_gate_host.host_codes != nullptr) {
+                idx.expert_gate_host = add_weight(lw.ffn.expert_gate_host);
+                idx.expert_up_host = add_weight(lw.ffn.expert_up_host);
+            }
         } else {
             idx.expert_w13 = add_weight(lw.ffn.expert_w13);
+            if (lw.ffn.expert_w13_host.host_codes != nullptr) {
+                idx.expert_w13_host = add_weight(lw.ffn.expert_w13_host);
+            }
         }
         idx.expert_w2 = add_weight(lw.ffn.expert_w2);
+        if (lw.ffn.expert_w2_host.host_codes != nullptr) {
+            idx.expert_w2_host = add_weight(lw.ffn.expert_w2_host);
+        }
         idx.shared_gate = add_weight(lw.ffn.shared_gate_proj);
         idx.shared_up = add_weight(lw.ffn.shared_up_proj);
         idx.shared_down = add_weight(lw.ffn.shared_down_proj);
@@ -422,10 +445,32 @@ static Result<QH::HybridLoweredPrimitives> lower_blocks(
         lowered.parameters.push_back(s);
         return static_cast<uint32_t>(lowered.parameters.size() - 1);
     };
+    auto reg_raw_param = [&](const void* ptr, std::uint32_t elements,
+                             RT::ValueDType dtype) -> std::uint32_t {
+        RT::StaticParameterSlot s{};
+        s.device_ptr = ptr;
+        s.elements = elements;
+        s.dtype = dtype;
+        lowered.parameters.push_back(s);
+        return static_cast<std::uint32_t>(lowered.parameters.size() - 1);
+    };
     std::vector<LayerParamIndices> layer_params(weights.layers.size());
     for (std::size_t li = layer_lo; li < layer_hi; ++li) {
         const auto& lw = weights.layers[li];
         auto& lp = layer_params[li];
+        if (weights.host_experts_per_layer != 0u &&
+            weights.expert_slot_map.ndim() != 0u && weights.expert_route_freq.ndim() != 0u) {
+            const auto local_experts = static_cast<std::uint32_t>(
+                weights.vram_experts_per_layer + weights.host_experts_per_layer);
+            lp.expert_slot_map = reg_raw_param(
+                weights.expert_slot_map.data<std::int32_t>() +
+                    static_cast<std::size_t>(li) * local_experts,
+                local_experts, RT::ValueDType::I32);
+            lp.route_freq = reg_raw_param(
+                weights.expert_route_freq.data<std::int32_t>() +
+                    static_cast<std::size_t>(li) * local_experts,
+                local_experts, RT::ValueDType::I32);
+        }
         if (lw.input_layernorm_weight.ndim() > 0)
             lp.input_norm = reg_param(lw.input_layernorm_weight);
         if (lw.post_attention_layernorm_weight.ndim() > 0)
@@ -557,7 +602,7 @@ static Result<QH::HybridLoweredPrimitives> lower_blocks(
             QH::emit_hybrid_block(em, hidden_key, block, layer_input, layer_prefix);
 
         MoeFfnOutput ffn_out;
-        status = emit_moe_ffn(em, plans[li], lw_idx, lw.ffn, blk.post_norm,
+        status = emit_moe_ffn(em, plans[li], lw_idx, lp, lw.ffn, blk.post_norm,
                               blk.attention_residual, hidden_key, moe_intermediate,
                               local_shared_intermediate, local_experts, experts, top_k,
                               layer_prefix, ep_enabled, ffn_out);

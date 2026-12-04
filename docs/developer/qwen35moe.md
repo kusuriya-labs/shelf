@@ -249,10 +249,12 @@ Result<LoadedModelWeights> load_model_weights(model_dir, arena, stream, options)
 
 ```cpp
 // shelf/models/qwen35moe/weights/moe_ffn_weights.h
-struct MoeFfnWeights {          // 1 layer の MoE FFN（GPU 常駐）
+struct MoeFfnWeights {          // 1 layer の MoE FFN
     MatrixWeight router;          // [experts, hidden]
-    MatrixWeight expert_w13;      // rank-3 native SoA、gate 行が先
-    MatrixWeight expert_w2;       // rank-3 native SoA
+    MatrixWeight expert_w13;      // rank-3 native SoA、gate 行が先（VRAM slot）
+    MatrixWeight expert_w2;       // rank-3 native SoA（VRAM slot）
+    MatrixWeight expert_w13_host; // 同じ plane の pinned host ミラー
+    MatrixWeight expert_w2_host;
     MatrixWeight shared_gate;     // [1, hidden]
     MatrixWeight shared_gate_proj, shared_up_proj, shared_down_proj;
 };
@@ -263,6 +265,10 @@ struct Qwen35MoeLayerWeights : shelf::qwen_hybrid::HybridLayerWeights {
 };
 struct Qwen35MoeModelWeights : shelf::qwen_hybrid::HybridModelLevelWeights {
     std::vector<Qwen35MoeLayerWeights> layers;
+    std::uint32_t host_experts_per_layer;  // 層あたり host 常駐 expert 数
+    std::uint32_t vram_experts_per_layer;
+    gpu::Tensor expert_slot_map;           // device int32 [layers][local_experts]
+    gpu::Tensor expert_route_freq;
 };
 std::vector<std::string> moe_aux_tensor_names(layer);   // router / shared 5 本
 std::vector<std::string> moe_layer_logical_names(plan); // aux + experts（plan 順）
@@ -271,6 +277,15 @@ Status moe_ffn_weights_match(ffn, plan, ffn_config);
 Status validate_qwen35moe_weights(weights, config);
 Result<Qwen35MoeModelWeights> load_qwen35moe_weights(model_dir, arena, stream, options);
 ```
+
+MXFP4 / EXL3 の routed expert は `Qwen35MoeLoadOptions::moe_host_experts` で
+層あたり `N` 個を pinned host に置ける。残りの `local_experts - N` は VRAM slot に入り、
+`expert_slot_map`（`>= 0` は VRAM slot、`-1 - slot` は host slot）が両者を区別する。
+VRAM plane と host plane は同じ `MatrixWeight` 形状・batch stride を持ち、
+grouped GEMM は slot map で hit / miss を分けて同じ kernel を 2 回起動する。
+交換則は `shelf::moe::ExpertCache` が担い、family 側は
+`qwen35moe::expert_residency` で自分の plane を記述するだけで cache 自体は
+checkpoint を知らない。BF16 expert は従来どおりロード時に自動配置する。
 
 - **layer 配列は 1 つ**。dense FFN の空フィールドも、dense model の内包も無い。
   backbone（layernorm 2 本 + GDN / full attention）は `HybridLayerWeights` のフィールドで、

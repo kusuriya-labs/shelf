@@ -147,10 +147,109 @@ Status gather_plane(const QuantizedModelReader& reader, const MoeExpertGroupPlan
     return Status::make_ok();
 }
 
-Result<MatrixWeight> materialize_plane(const MoeExpertGroupPlan& plan, PlaneDraft& draft,
-                                       GpuArena& arena, hipStream_t stream,
-                                       const char* plane_name) {
-    MatrixWeight w;
+struct Mxfp4PlaneGeometry {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    uint32_t k_padded = 0;
+    uint32_t tiles = 0;
+    uint32_t codes_row_stride_bytes = 0;
+    uint32_t scale_row_stride_bytes = 0;
+    uint64_t codes_batch_stride_bytes = 0;
+    uint64_t scales_batch_stride_bytes = 0;
+    bool row_ref_exact = true;
+};
+
+Status allocate_vram_mxfp4(const Mxfp4PlaneGeometry& geo, uint32_t experts,
+                           GpuArena& arena, const char* plane_name, MatrixWeight& w) {
+    const std::size_t tiles = geo.tiles;
+    const std::size_t codes_row = geo.codes_row_stride_bytes;
+    const std::size_t scale_row = geo.scale_row_stride_bytes;
+    w.codes = allocate_plane<uint8_t>(
+        static_cast<std::size_t>(geo.codes_batch_stride_bytes) * experts,
+        {experts, tiles, codes_row},
+        {static_cast<std::size_t>(geo.codes_batch_stride_bytes), codes_row, 1u}, arena);
+    if (w.codes.ndim() == 0) {
+        return Status::insufficient_memory(
+            (std::string("moe expert codes allocation failed: ") + plane_name).c_str(),
+            __FILE__, __LINE__);
+    }
+    w.scales = allocate_plane<uint8_t>(
+        static_cast<std::size_t>(geo.scales_batch_stride_bytes) * experts,
+        {experts, static_cast<std::size_t>(geo.rows), scale_row},
+        {static_cast<std::size_t>(geo.scales_batch_stride_bytes), scale_row, 1u}, arena);
+    if (w.scales.ndim() == 0) {
+        return Status::insufficient_memory(
+            (std::string("moe expert scales allocation failed: ") + plane_name).c_str(),
+            __FILE__, __LINE__);
+    }
+    w.row_ref = allocate_plane<uint8_t>(
+        static_cast<std::size_t>(geo.rows) * experts,
+        {experts, static_cast<std::size_t>(geo.rows)},
+        {static_cast<std::size_t>(geo.rows), 1u}, arena);
+    if (w.row_ref.ndim() == 0) {
+        return Status::insufficient_memory(
+            (std::string("moe expert row reference allocation failed: ") + plane_name).c_str(),
+            __FILE__, __LINE__);
+    }
+    w.experts = experts;
+    w.rows = geo.rows;
+    w.cols = geo.cols;
+    w.k_padded = geo.k_padded;
+    w.codes_row_stride_bytes = geo.codes_row_stride_bytes;
+    w.scale_row_stride_bytes = geo.scale_row_stride_bytes;
+    w.storage_scale_stride_bytes = geo.scale_row_stride_bytes;
+    w.codes_batch_stride_bytes = geo.codes_batch_stride_bytes;
+    w.scales_batch_stride_bytes = geo.scales_batch_stride_bytes;
+    w.weight_scale_group = kScaleBlockK;
+    w.encoding = MatrixEncoding::Mxfp4;
+    w.preshuffled = true;
+    w.row_ref_exact = geo.row_ref_exact;
+    shelf::weights::apply_default_compute_spec(w);
+    return Status::make_ok();
+}
+
+Status allocate_host_mxfp4(const Mxfp4PlaneGeometry& geo, uint32_t experts,
+                           shelf::weights::PinnedHostArena& arena, MatrixWeight& w) {
+    if (experts == 0u) return Status::make_ok();
+    void* codes = nullptr;
+    void* scales = nullptr;
+    void* row_ref = nullptr;
+    Status st = arena.allocate(
+        static_cast<std::size_t>(geo.codes_batch_stride_bytes) * experts, &codes);
+    if (!st.ok()) return st;
+    st = arena.allocate(static_cast<std::size_t>(geo.scales_batch_stride_bytes) * experts,
+                        &scales);
+    if (!st.ok()) return st;
+    st = arena.allocate(static_cast<std::size_t>(geo.rows) * experts, &row_ref);
+    if (!st.ok()) return st;
+    w = MatrixWeight{};
+    w.host_resident = true;
+    w.host_codes = codes;
+    w.host_scales = scales;
+    w.host_row_ref = row_ref;
+    w.experts = experts;
+    w.rows = geo.rows;
+    w.cols = geo.cols;
+    w.k_padded = geo.k_padded;
+    w.codes_row_stride_bytes = geo.codes_row_stride_bytes;
+    w.scale_row_stride_bytes = geo.scale_row_stride_bytes;
+    w.storage_scale_stride_bytes = geo.scale_row_stride_bytes;
+    w.codes_batch_stride_bytes = geo.codes_batch_stride_bytes;
+    w.scales_batch_stride_bytes = geo.scales_batch_stride_bytes;
+    w.weight_scale_group = kScaleBlockK;
+    w.encoding = MatrixEncoding::Mxfp4;
+    w.preshuffled = true;
+    w.row_ref_exact = geo.row_ref_exact;
+    shelf::weights::apply_default_compute_spec(w);
+    return Status::make_ok();
+}
+
+Status materialize_mxfp4_plane(const MoeExpertGroupPlan& plan, const PlaneDraft& draft,
+                               std::uint32_t host_experts,
+                               shelf::weights::PinnedHostArena* host_arena,
+                               GpuArena& arena, hipStream_t stream,
+                               const char* plane_name, MatrixWeight& vram,
+                               MatrixWeight& host) {
     for (const uint8_t byte : draft.scales) {
         if (byte == shelf::quantization::mxfp4::kE8m0NanByte) {
             return Status::invalid_argument(
@@ -181,73 +280,90 @@ Result<MatrixWeight> materialize_plane(const MoeExpertGroupPlan& plan, PlaneDraf
             __LINE__);
     }
 
-    const uint64_t tiles = draft.rows / kNativeOutputTile;
-    const uint64_t codes_batch =
+    Mxfp4PlaneGeometry geo;
+    geo.rows = draft.rows;
+    geo.cols = draft.cols;
+    geo.k_padded = draft.k_padded;
+    geo.tiles = draft.rows / kNativeOutputTile;
+    geo.codes_row_stride_bytes =
+        static_cast<uint32_t>(native.codes_row_stride_bytes);
+    geo.scale_row_stride_bytes =
+        static_cast<uint32_t>(native.scale_row_stride_bytes);
+    geo.codes_batch_stride_bytes =
         shelf::quantization::mxfp4::mxfp4_native_codes_batch_stride_bytes(draft.rows,
                                                                           draft.k_padded);
-    const uint64_t scales_batch =
+    geo.scales_batch_stride_bytes =
         shelf::quantization::mxfp4::mxfp4_native_scale_batch_stride_bytes(draft.rows,
                                                                           draft.k_padded);
-
-    w.codes = allocate_plane<uint8_t>(native.codes.size(),
-                       {plan.experts, static_cast<std::size_t>(tiles),
-                        static_cast<std::size_t>(native.codes_row_stride_bytes)},
-                       {static_cast<std::size_t>(codes_batch),
-                        static_cast<std::size_t>(native.codes_row_stride_bytes), 1u},
-                       arena);
-    if (w.codes.ndim() == 0) {
-        return Status::insufficient_memory(
-            (std::string("moe expert codes allocation failed: ") + plane_name).c_str(),
-            __FILE__, __LINE__);
-    }
-    w.scales = allocate_plane<uint8_t>(native.scales.size(),
-                        {plan.experts, static_cast<std::size_t>(draft.rows),
-                         static_cast<std::size_t>(native.scale_row_stride_bytes)},
-                        {static_cast<std::size_t>(scales_batch),
-                         static_cast<std::size_t>(native.scale_row_stride_bytes), 1u},
-                        arena);
-    if (w.scales.ndim() == 0) {
-        return Status::insufficient_memory(
-            (std::string("moe expert scales allocation failed: ") + plane_name).c_str(),
-            __FILE__, __LINE__);
-    }
-    w.row_ref = allocate_plane<uint8_t>(native.row_ref.size(),
-                         {plan.experts, static_cast<std::size_t>(draft.rows)},
-                         {static_cast<std::size_t>(draft.rows), 1u}, arena);
-    if (w.row_ref.ndim() == 0) {
-        return Status::insufficient_memory(
-            (std::string("moe expert row reference allocation failed: ") + plane_name).c_str(),
+    geo.row_ref_exact = native.row_ref_exact;
+    if (geo.tiles == 0u || geo.codes_batch_stride_bytes == 0u ||
+        geo.scales_batch_stride_bytes == 0u) {
+        return Status::invalid_argument(
+            (std::string("mxfp4 expert plane geometry is degenerate: ") + plane_name).c_str(),
             __FILE__, __LINE__);
     }
 
-    Status st = upload(w.codes, native.codes.data(), native.codes.size(), stream,
-                       std::string(plane_name) + " codes");
-    if (!st.ok())
-        return st;
-    st = upload(w.scales, native.scales.data(), native.scales.size(), stream,
+    const uint32_t vram_experts = plan.experts - host_experts;
+    Status st = allocate_vram_mxfp4(geo, vram_experts, arena, plane_name, vram);
+    if (!st.ok()) return st;
+
+    const std::size_t codes_batch = static_cast<std::size_t>(geo.codes_batch_stride_bytes);
+    const std::size_t scales_batch = static_cast<std::size_t>(geo.scales_batch_stride_bytes);
+    const std::size_t row_ref_bytes = static_cast<std::size_t>(geo.rows);
+    st = upload(vram.codes, native.codes.data(), codes_batch * vram_experts, stream,
+                std::string(plane_name) + " codes");
+    if (!st.ok()) return st;
+    st = upload(vram.scales, native.scales.data(), scales_batch * vram_experts, stream,
                 std::string(plane_name) + " scales");
-    if (!st.ok())
-        return st;
-    st = upload(w.row_ref, native.row_ref.data(), native.row_ref.size(), stream,
+    if (!st.ok()) return st;
+    st = upload(vram.row_ref, native.row_ref.data(), row_ref_bytes * vram_experts, stream,
                 std::string(plane_name) + " row_ref");
-    if (!st.ok())
-        return st;
+    if (!st.ok()) return st;
 
-    w.experts = plan.experts;
-    w.rows = draft.rows;
-    w.cols = draft.cols;
-    w.k_padded = draft.k_padded;
-    w.codes_row_stride_bytes = static_cast<uint32_t>(native.codes_row_stride_bytes);
-    w.scale_row_stride_bytes = static_cast<uint32_t>(native.scale_row_stride_bytes);
-    w.storage_scale_stride_bytes = static_cast<uint32_t>(native.scale_row_stride_bytes);
-    w.codes_batch_stride_bytes = codes_batch;
-    w.scales_batch_stride_bytes = scales_batch;
-    w.weight_scale_group = kScaleBlockK;
-    w.encoding = MatrixEncoding::Mxfp4;
-    w.preshuffled = true;
-    w.row_ref_exact = native.row_ref_exact;
-    shelf::weights::apply_default_compute_spec(w);
+    if (host_experts == 0u) return Status::make_ok();
+    if (host_arena == nullptr) {
+        return Status::invalid_argument("moe expert host arena is required", __FILE__,
+                                        __LINE__);
+    }
+    st = allocate_host_mxfp4(geo, host_experts, *host_arena, host);
+    if (!st.ok()) return st;
+
+    const std::size_t codes_offset = codes_batch * vram_experts;
+    const std::size_t scales_offset = scales_batch * vram_experts;
+    const std::size_t row_ref_offset = row_ref_bytes * vram_experts;
+    std::memcpy(const_cast<void*>(host.host_codes), native.codes.data() + codes_offset,
+                codes_batch * host_experts);
+    std::memcpy(const_cast<void*>(host.host_scales), native.scales.data() + scales_offset,
+                scales_batch * host_experts);
+    std::memcpy(const_cast<void*>(host.host_row_ref),
+                native.row_ref.data() + row_ref_offset, row_ref_bytes * host_experts);
+    return Status::make_ok();
+}
+
+Result<MatrixWeight> materialize_plane(const MoeExpertGroupPlan& plan, PlaneDraft& draft,
+                                       GpuArena& arena, hipStream_t stream,
+                                       const char* plane_name) {
+    MatrixWeight w;
+    MatrixWeight host;
+    Status st = materialize_mxfp4_plane(plan, draft, 0u, nullptr, arena, stream, plane_name,
+                                        w, host);
+    if (!st.ok()) return st;
     return w;
+}
+
+std::vector<std::string> exl3_plane_names(const MoeExpertGroupPlan& plan,
+                                          MoeExpertProjection projection) {
+    std::vector<std::string> names(plan.experts);
+    for (const auto& src : plan.sources) {
+        if (src.projection != projection) continue;
+        const std::size_t index = src.expert - plan.expert_begin;
+        if (index >= names.size()) return {};
+        if (!names[index].empty()) return {};
+        names[index] = src.name;
+    }
+    for (const auto& name : names)
+        if (name.empty()) return {};
+    return names;
 }
 
 Result<MatrixWeight> load_exl3_plane(const QuantizedModelReader& reader,
@@ -255,25 +371,100 @@ Result<MatrixWeight> load_exl3_plane(const QuantizedModelReader& reader,
                                      MoeExpertProjection projection, uint32_t rows,
                                      uint32_t cols, GpuArena& arena, hipStream_t stream,
                                      const char* plane_name) {
-    std::vector<std::string> names(plan.experts);
-    for (const auto& src : plan.sources) {
-        if (src.projection != projection) continue;
-        if (src.expert < plan.expert_begin || src.expert - plan.expert_begin >= names.size())
-            return Status::invalid_argument("invalid EXL3 expert index", __FILE__, __LINE__);
-        auto& name = names[src.expert - plan.expert_begin];
-        if (!name.empty()) return Status::invalid_argument("duplicate EXL3 expert", __FILE__, __LINE__);
-        name = src.name;
+    std::vector<std::string> names = exl3_plane_names(plan, projection);
+    if (names.size() != plan.experts) {
+        return Status::invalid_argument(
+            (std::string("invalid EXL3 expert plane: ") + plane_name).c_str(), __FILE__,
+            __LINE__);
     }
-    for (const auto& name : names)
-        if (name.empty()) return Status::invalid_argument((std::string("missing EXL3 expert: ") + plane_name).c_str(), __FILE__, __LINE__);
     return weights::load_exl3_expert_plane(reader, names, rows, cols, arena, stream);
 }
 
-}  // namespace
+Status load_exl3_split_plane(const QuantizedModelReader& reader,
+                             const MoeExpertGroupPlan& plan,
+                             MoeExpertProjection projection, uint32_t rows, uint32_t cols,
+                             std::uint32_t host_experts,
+                             shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
+                             hipStream_t stream, const char* plane_name, MatrixWeight& vram,
+                             MatrixWeight& host) {
+    const std::uint32_t vram_experts = plan.experts - host_experts;
+    if (vram_experts == 0u) {
+        return Status::invalid_argument(
+            (std::string("EXL3 expert split leaves no VRAM expert: ") + plane_name).c_str(),
+            __FILE__, __LINE__);
+    }
+    std::vector<std::string> all = exl3_plane_names(plan, projection);
+    if (all.size() != plan.experts) {
+        return Status::invalid_argument(
+            (std::string("invalid EXL3 expert plane: ") + plane_name).c_str(), __FILE__,
+            __LINE__);
+    }
+    std::vector<std::string> vram_names(all.begin(), all.begin() + vram_experts);
+    auto loaded = weights::load_exl3_expert_plane(reader, vram_names, rows, cols, arena,
+                                                 stream);
+    if (!loaded.ok()) return loaded.status();
+    vram = loaded.release();
 
-Result<MoeExpertGroupWeights> load_moe_expert_group(const QuantizedModelReader& reader,
-                                                    const MoeExpertGroupPlan& plan,
-                                                    GpuArena& arena, hipStream_t stream) {
+    host = MatrixWeight{};
+    host.experts = host_experts;
+    host.rows = vram.rows;
+    host.cols = vram.cols;
+    host.k_padded = vram.k_padded;
+    host.encoding = MatrixEncoding::Exl3;
+    host.exl3_ka = vram.exl3_ka;
+    host.exl3_half = vram.exl3_half;
+    host.preshuffled = false;
+    host.codes_row_stride_bytes = vram.codes_row_stride_bytes;
+    host.codes_batch_stride_bytes = vram.codes_batch_stride_bytes;
+    host.exl3_suh_batch_stride_bytes = vram.exl3_suh_batch_stride_bytes;
+    host.exl3_svh_batch_stride_bytes = vram.exl3_svh_batch_stride_bytes;
+    host.exl3_marker_batch_stride_bytes = 4u;
+    host.host_resident = true;
+    host.host_exl3_marker = vram.exl3_marker.data<void>();
+    shelf::weights::apply_default_compute_spec(host);
+
+    void* codes = nullptr;
+    void* suh = nullptr;
+    void* svh = nullptr;
+    Status st = host_arena.allocate(
+        static_cast<std::size_t>(host.codes_batch_stride_bytes) * host_experts, &codes);
+    if (!st.ok()) return st;
+    st = host_arena.allocate(
+        static_cast<std::size_t>(host.exl3_suh_batch_stride_bytes) * host_experts, &suh);
+    if (!st.ok()) return st;
+    st = host_arena.allocate(
+        static_cast<std::size_t>(host.exl3_svh_batch_stride_bytes) * host_experts, &svh);
+    if (!st.ok()) return st;
+    host.host_codes = codes;
+    host.host_scales = suh;
+    host.host_row_ref = svh;
+
+    for (std::uint32_t slot = 0; slot < host_experts; ++slot) {
+        auto resolved = reader.resolve(all[vram_experts + slot]);
+        if (!resolved.ok()) return resolved.status();
+        const QuantizedTensorView& v = resolved.value();
+        if (v.encoding != QuantizedEncoding::Exl3) {
+            return Status::invalid_argument(
+                (std::string("EXL3 host expert encoding mismatch: ") + plane_name).c_str(),
+                __FILE__, __LINE__);
+        }
+        std::memcpy(static_cast<std::uint8_t*>(codes) +
+                        static_cast<std::size_t>(slot) * host.codes_batch_stride_bytes,
+                    v.codes.data, static_cast<std::size_t>(host.codes_batch_stride_bytes));
+        std::memcpy(static_cast<std::uint8_t*>(suh) +
+                        static_cast<std::size_t>(slot) * host.exl3_suh_batch_stride_bytes,
+                    v.suh.data, static_cast<std::size_t>(host.exl3_suh_batch_stride_bytes));
+        std::memcpy(static_cast<std::uint8_t*>(svh) +
+                        static_cast<std::size_t>(slot) * host.exl3_svh_batch_stride_bytes,
+                    v.svh.data, static_cast<std::size_t>(host.exl3_svh_batch_stride_bytes));
+    }
+    return Status::make_ok();
+}
+
+Result<MoeExpertGroupWeights> load_moe_expert_group_impl(
+    const QuantizedModelReader& reader, const MoeExpertGroupPlan& plan,
+    shelf::weights::PinnedHostArena* host_arena, std::uint32_t host_experts,
+    MoeExpertHostPlanes* host_out, GpuArena& arena, hipStream_t stream) {
     if (plan.experts == 0u)
         return Status::invalid_argument("load_moe_expert_group: plan has no experts",
                                         __FILE__, __LINE__);
@@ -281,25 +472,62 @@ Result<MoeExpertGroupWeights> load_moe_expert_group(const QuantizedModelReader& 
         return Status::invalid_argument("load_moe_expert_group: plan source count mismatch",
                                         __FILE__, __LINE__);
     }
+    if (host_experts != 0u) {
+        if (host_arena == nullptr || host_out == nullptr) {
+            return Status::invalid_argument(
+                "load_moe_expert_group: host planes require an arena and an output",
+                __FILE__, __LINE__);
+        }
+        if (host_experts >= plan.experts) {
+            return Status::invalid_argument(
+                "load_moe_expert_group: host expert count leaves no VRAM expert", __FILE__,
+                __LINE__);
+        }
+        if (host_experts < 2u || plan.experts - host_experts < 2u) {
+            return Status::invalid_argument(
+                "load_moe_expert_group: both expert planes need at least two experts: the "
+                "grouped dispatch treats a plane with fewer as a non-expert matrix",
+                __FILE__, __LINE__);
+        }
+    }
 
     auto head = reader.resolve(plan.sources.front().name);
     if (!head.ok()) return head.status();
+
+    MoeExpertGroupWeights out;
     if (head.value().encoding == QuantizedEncoding::Exl3) {
         if (plan.tp_size != 1u)
             return Status::unsupported("moe EXL3 routed experts require TP=1", __FILE__, __LINE__);
-        MoeExpertGroupWeights out;
-        auto gate = load_exl3_plane(reader, plan, MoeExpertProjection::Gate,
-                                    plan.w13_gate_rows, plan.w13_cols, arena, stream, "gate");
-        if (!gate.ok()) return gate.status();
-        out.gate = gate.release();
-        auto up = load_exl3_plane(reader, plan, MoeExpertProjection::Up,
-                                  plan.w13_up_rows, plan.w13_cols, arena, stream, "up");
-        if (!up.ok()) return up.status();
-        out.up = up.release();
-        auto down = load_exl3_plane(reader, plan, MoeExpertProjection::Down,
-                                    plan.w2_rows, plan.w2_cols, arena, stream, "down");
-        if (!down.ok()) return down.status();
-        out.w2 = down.release();
+        if (host_experts == 0u) {
+            auto gate = load_exl3_plane(reader, plan, MoeExpertProjection::Gate,
+                                        plan.w13_gate_rows, plan.w13_cols, arena, stream,
+                                        "gate");
+            if (!gate.ok()) return gate.status();
+            out.gate = gate.release();
+            auto up = load_exl3_plane(reader, plan, MoeExpertProjection::Up,
+                                      plan.w13_up_rows, plan.w13_cols, arena, stream, "up");
+            if (!up.ok()) return up.status();
+            out.up = up.release();
+            auto down = load_exl3_plane(reader, plan, MoeExpertProjection::Down,
+                                        plan.w2_rows, plan.w2_cols, arena, stream, "down");
+            if (!down.ok()) return down.status();
+            out.w2 = down.release();
+        } else {
+            Status st = load_exl3_split_plane(reader, plan, MoeExpertProjection::Gate,
+                                              plan.w13_gate_rows, plan.w13_cols,
+                                              host_experts, *host_arena, arena, stream,
+                                              "gate", out.gate, host_out->gate);
+            if (!st.ok()) return st;
+            st = load_exl3_split_plane(reader, plan, MoeExpertProjection::Up,
+                                       plan.w13_up_rows, plan.w13_cols, host_experts,
+                                       *host_arena, arena, stream, "up", out.up,
+                                       host_out->up);
+            if (!st.ok()) return st;
+            st = load_exl3_split_plane(reader, plan, MoeExpertProjection::Down, plan.w2_rows,
+                                       plan.w2_cols, host_experts, *host_arena, arena,
+                                       stream, "down", out.w2, host_out->w2);
+            if (!st.ok()) return st;
+        }
         const hipError_t err = hipStreamSynchronize(stream);
         if (err != hipSuccess)
             return Status::hip_error("moe exl3 expert group upload", hipGetErrorString(err),
@@ -319,24 +547,39 @@ Result<MoeExpertGroupWeights> load_moe_expert_group(const QuantizedModelReader& 
     if (!st.ok())
         return st;
 
-    MoeExpertGroupWeights out;
-    {
-        auto w13 = materialize_plane(plan, w13_draft, arena, stream, "w13");
-        if (!w13.ok())
-            return w13.status();
-        out.w13 = w13.release();
-    }
-    {
-        auto w2 = materialize_plane(plan, w2_draft, arena, stream, "w2");
-        if (!w2.ok())
-            return w2.status();
-        out.w2 = w2.release();
+    MatrixWeight host_w13;
+    MatrixWeight host_w2;
+    st = materialize_mxfp4_plane(plan, w13_draft, host_experts, host_arena, arena, stream,
+                                "w13", out.w13, host_w13);
+    if (!st.ok()) return st;
+    st = materialize_mxfp4_plane(plan, w2_draft, host_experts, host_arena, arena, stream,
+                                "w2", out.w2, host_w2);
+    if (!st.ok()) return st;
+    if (host_experts != 0u) {
+        host_out->w13 = host_w13;
+        host_out->w2 = host_w2;
     }
     const hipError_t err = hipStreamSynchronize(stream);
     if (err != hipSuccess)
         return Status::hip_error("moe expert group upload", hipGetErrorString(err), __FILE__,
                                  __LINE__);
     return out;
+}
+
+}  // namespace
+
+Result<MoeExpertGroupWeights> load_moe_expert_group(
+    const QuantizedModelReader& reader, const MoeExpertGroupPlan& plan, GpuArena& arena,
+    hipStream_t stream) {
+    return load_moe_expert_group_impl(reader, plan, nullptr, 0u, nullptr, arena, stream);
+}
+
+Result<MoeExpertGroupWeights> load_moe_expert_group(
+    const QuantizedModelReader& reader, const MoeExpertGroupPlan& plan, GpuArena& arena,
+    hipStream_t stream, shelf::weights::PinnedHostArena& host_arena,
+    std::uint32_t host_experts, MoeExpertHostPlanes& host) {
+    return load_moe_expert_group_impl(reader, plan, &host_arena, host_experts, &host, arena,
+                                      stream);
 }
 
 }  // namespace shelf::qwen35moe

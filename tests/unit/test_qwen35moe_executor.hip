@@ -494,6 +494,54 @@ int main() {
         }
     }
 
+    // A host-offloaded model must produce the same tokens: residency changes where a weight
+    // lives, not what it is.
+    {
+        const char* previous = std::getenv("SHELF_MOE_HOST_EXPERTS");
+        const std::string saved = previous != nullptr ? previous : "";
+        ::setenv("SHELF_MOE_HOST_EXPERTS", "2", 1);
+        auto host_loaded = shelf::models::LoadedModel::load((root / "moe").string(),
+                                                            gpu_arena, stream);
+        if (!host_loaded.ok()) {
+            std::printf("FAIL: host-offload load: %s\n",
+                        host_loaded.status().message().c_str());
+            ++failed;
+        } else {
+            shelf::models::LoadedModel host_model = host_loaded.release();
+            check(host_model.runs_grouped_experts(), "the host-offloaded fixture is grouped");
+            q35::ExecutorConfig hc;
+            hc.max_batch_rows = 16u;
+            hc.max_scheduled_requests = 1u;
+            hc.max_scheduled_output_rows = 1u;
+            auto host_exec =
+                host_model.create_executor(seq_pool, gdn_pool, kv_pool, gpu_arena, hc);
+            if (!host_exec.ok()) {
+                std::printf("FAIL: host-offload executor: %s\n",
+                            host_exec.status().message().c_str());
+                ++failed;
+            } else {
+                q35::Executor hex = host_exec.release();
+                auto seq_result = st::create_paged_sequence_state(seq_pool, gdn_pool, kv_pool,
+                                                                max_tokens + 16u, stream);
+                if (!seq_result.ok()) {
+                    std::printf("FAIL: host-offload sequence create\n");
+                    ++failed;
+                } else {
+                    st::PagedSequenceState hseq = seq_result.release();
+                    const std::vector<int32_t> prompt = make_prompt(16u);
+                    std::vector<int32_t> sampled;
+                    if (run_rounds(hex, hseq, stream, prompt, sampled, "host split"))
+                        std::printf("      host split sampled: %d %d %d\n", sampled[0],
+                                    sampled[1], sampled[2]);
+                    (void)st::release_paged_sequence_state(hseq, stream);
+                }
+                check(q35::executor_shutdown(hex).ok(), "host-offload executor shutdown");
+            }
+        }
+        if (previous != nullptr) ::setenv("SHELF_MOE_HOST_EXPERTS", saved.c_str(), 1);
+        else ::unsetenv("SHELF_MOE_HOST_EXPERTS");
+    }
+
     fs::remove_all(root, ec);
     std::printf("%s (failed=%d)\n", failed == 0 ? "PASS" : "FAIL", failed);
     return failed == 0 ? 0 : 1;

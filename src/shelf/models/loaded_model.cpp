@@ -203,6 +203,10 @@ Result<LoadedModel> LoadedModel::load(
         options.mtp_dir = mtp_dir;
         options.verify_quantized_payload_crc = verify_payload_crc;
         options.load_mtp_layers = load_mtp;
+        if (const char* host_experts = std::getenv("SHELF_MOE_HOST_EXPERTS")) {
+            options.moe_host_experts =
+                static_cast<std::uint32_t>(std::strtoul(host_experts, nullptr, 10));
+        }
         auto loaded = shelf::qwen35moe::Qwen35MoeModel::load_from_safetensors(
             model_dir, arena, stream, options);
         if (!loaded.ok()) return loaded.status();

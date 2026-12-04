@@ -474,6 +474,7 @@ set(
     src/shelf/models/qwen35moe/weights/qwen35moe_model_load.cpp
     src/shelf/models/qwen35moe/runtime/tp_rank_model.cpp
     src/shelf/models/qwen35moe/runtime/pipeline_stage_model.cpp
+    src/shelf/models/qwen35moe/runtime/expert_residency.cpp
 )
 
 add_library(shelf_qwen35moe STATIC ${SHELF_QWEN35MOE_SOURCES})
@@ -481,7 +482,7 @@ target_compile_features(shelf_qwen35moe PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen35moe PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen35moe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_qwen35moe SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen35moe PUBLIC shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+target_link_libraries(shelf_qwen35moe PUBLIC shelf_moe shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 target_compile_options(shelf_qwen35moe PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Family-neutral routed-expert residency cache. A model family describes its expert planes

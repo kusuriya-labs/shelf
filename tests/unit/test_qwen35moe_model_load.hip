@@ -437,6 +437,83 @@ int main() {
         }
     }
 
+    {
+        moe::Qwen35MoeLoadOptions options;
+        options.moe_host_experts = 2u;
+        auto split = moe::load_qwen35moe_weights((root / "moe").string(), gpu_arena, stream,
+                                                  options);
+        check(split.ok(), "a host-offloaded model loads: " +
+                               std::string(split.ok() ? "" : split.status().message()));
+        if (split.ok()) {
+            const moe::Qwen35MoeModelWeights& s = split.value();
+            check(s.host_experts_per_layer == 2u && s.vram_experts_per_layer == kExperts - 2u,
+                  "the host split is recorded on the model");
+            check(s.expert_slot_map.ndim() == 2 && s.expert_route_freq.ndim() == 2,
+                  "the host split owns a slot map and a route table");
+            for (std::size_t l = 0; l < s.layers.size(); ++l) {
+                const moe::MoeFfnWeights& ffn = s.layers[l].ffn;
+                check(ffn.expert_w13.experts == kExperts - 2u &&
+                          ffn.expert_w13_host.host_codes != nullptr &&
+                          ffn.expert_w13_host.experts == 2u,
+                      "layer host split keeps two experts in host memory");
+                check(ffn.expert_w2.experts == kExperts - 2u &&
+                          ffn.expert_w2_host.host_codes != nullptr,
+                      "the down plane is split the same way");
+            }
+            auto plan = moe::build_moe_expert_group_plan(f.config, 0);
+            check(plan.ok() && moe::moe_ffn_weights_match(s.layers[0].ffn, plan.value(),
+                                                          f.config.ffn)
+                                     .ok(),
+                  "a host-split layer matches its plan");
+            check(moe::validate_qwen35moe_weights(s, f.config).ok(),
+                  "a host-split model passes the model invariants");
+
+            // The host plane must carry the same native payload as the unsplit load's expert
+            // of the same local index. Comparing against the full-VRAM plane catches a split
+            // that dropped, reordered or reshaped an expert.
+            bool bytes_ok = loaded.ok() && loaded.value().layers.size() == s.layers.size();
+            for (std::size_t l = 0; bytes_ok && l < s.layers.size(); ++l) {
+                const moe::MoeFfnWeights& host_ffn = s.layers[l].ffn;
+                const moe::MoeFfnWeights& full_ffn = loaded.value().layers[l].ffn;
+                const std::uint32_t vram = host_ffn.expert_w13.experts;
+                for (std::uint32_t slot = 0; slot < host_ffn.expert_w13_host.experts; ++slot) {
+                    const std::uint32_t expert = vram + slot;
+                    const std::size_t codes_batch =
+                        host_ffn.expert_w13.codes_batch_stride_bytes;
+                    const std::size_t scales_batch =
+                        host_ffn.expert_w13.scales_batch_stride_bytes;
+                    const std::size_t rows = host_ffn.expert_w13.rows;
+                    const auto* host_codes = static_cast<const std::uint8_t*>(
+                        host_ffn.expert_w13_host.host_codes) + slot * codes_batch;
+                    const auto* host_scales = static_cast<const std::uint8_t*>(
+                        host_ffn.expert_w13_host.host_scales) + slot * scales_batch;
+                    const auto* host_row_ref = static_cast<const std::uint8_t*>(
+                        host_ffn.expert_w13_host.host_row_ref) + slot * rows;
+                    const auto* full_codes = full_ffn.expert_w13.codes.data<std::uint8_t>();
+                    const auto* full_scales = full_ffn.expert_w13.scales.data<std::uint8_t>();
+                    const auto* full_row_ref = full_ffn.expert_w13.row_ref.data<std::uint8_t>();
+                    if (std::memcmp(host_codes, full_codes + expert * codes_batch,
+                                    codes_batch * 1u) != 0 ||
+                        std::memcmp(host_scales, full_scales + expert * scales_batch,
+                                    scales_batch * 1u) != 0 ||
+                        std::memcmp(host_row_ref, full_row_ref + expert * rows,
+                                    rows * 1u) != 0) {
+                        bytes_ok = false;
+                        break;
+                    }
+                }
+            }
+            check(bytes_ok, "the host plane matches the full-VRAM plane for its experts");
+
+            moe::Qwen35MoeLoadOptions too_many;
+            too_many.moe_host_experts = kExperts;
+            check(!moe::load_qwen35moe_weights((root / "moe").string(), gpu_arena, stream,
+                                               too_many)
+                       .ok(),
+                  "a host count that leaves no VRAM expert is rejected");
+        }
+    }
+
     if (loaded.ok()) {
         auto plan = moe::build_moe_expert_group_plan(f.config, 0);
         moe::MoeFfnWeights tampered = loaded.value().layers[0].ffn;

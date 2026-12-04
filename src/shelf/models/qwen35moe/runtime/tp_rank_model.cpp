@@ -2,9 +2,11 @@
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/common/qwen_hybrid/executor.h>
+#include <shelf/models/common/moe/expert_cache.h>
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_config.h>
 #include <shelf/models/qwen35moe/model/tensor_parallel_context.h>
+#include <shelf/models/qwen35moe/runtime/expert_residency.h>
 #include <shelf/models/qwen35moe/runtime/executor_footprint.h>
 #include <shelf/models/qwen35moe/weights/moe_tensor_parallel_plan.h>
 #include <shelf/models/tp_rank_model.h>
@@ -30,7 +32,11 @@ using ::shelf::weights::add_matrix_bytes;
 class MoeTpRankModel final : public TpRankModel {
 public:
     MoeTpRankModel(Qwen35MoeModel&& model, qhy::TensorParallelContext&& context)
-        : model_(std::move(model)), context_(context) {}
+        : model_(std::move(model)), context_(context) {
+        if (model_.weights().host_experts_per_layer != 0u) {
+            cache_ = shelf::moe::ExpertCache::create(expert_residency(model_.weights()));
+        }
+    }
 
     const qhy::QwenHybridConfig& hybrid_config() const override { return model_.text_config(); }
     const qhy::TensorParallelContext& context() const override { return context_; }
@@ -101,15 +107,39 @@ public:
     shelf::Result<qhy::ExecutorPlan> plan_executor(
         std::uint32_t max_sequences,
         const qhy::ExecutorConfig& config) const override {
-        return plan_moe_model_executor(model_, max_sequences, config);
+        auto plan_res = plan_moe_model_executor(model_, max_sequences, config);
+        if (!plan_res.ok()) return plan_res.status();
+        qhy::ExecutorPlan plan = plan_res.release();
+        if (cache_ != nullptr) {
+            auto prev = std::move(plan.post_create);
+            auto cache = cache_;
+            plan.post_create = [prev = std::move(prev), cache](qhy::Executor& ex) -> Status {
+                if (prev) {
+                    Status st = prev(ex);
+                    if (!st.ok()) return st;
+                }
+                ex.after_batch = [cache](hipStream_t stream) {
+                    return cache->step(stream);
+                };
+                return Status::make_ok();
+            };
+        }
+        return plan;
     }
 
     shelf::Result<qhy::Executor> create_executor(
         qhy::SequenceSlotPool& sequence_pool, qhy::GdnStatePool& gdn_state_pool,
         qhy::PagedKVPool& kv_pool, gpu::GpuArena& arena,
         const qhy::ExecutorConfig& config) const override {
-        return create_moe_model_executor(model_, sequence_pool, gdn_state_pool, kv_pool, arena,
-                                         config);
+        auto created = create_moe_model_executor(model_, sequence_pool, gdn_state_pool,
+                                                 kv_pool, arena, config);
+        if (created.ok() && cache_ != nullptr) {
+            auto cache = cache_;
+            created.value().after_batch = [cache](hipStream_t stream) {
+                return cache->step(stream);
+            };
+        }
+        return created;
     }
 
     const Qwen35MoeModel* grouped_model() const override { return &model_; }
@@ -117,6 +147,7 @@ public:
 private:
     Qwen35MoeModel model_;
     qhy::TensorParallelContext context_;
+    std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
 
 Result<qhy::ExecutorPlan> plan_executor_impl(

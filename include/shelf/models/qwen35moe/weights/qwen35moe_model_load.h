@@ -39,6 +39,16 @@ struct Qwen35MoeModelWeights : shelf::qwen_hybrid::HybridModelLevelWeights {
     std::vector<Qwen35MoeLayerWeights> layers;
     std::optional<Qwen35MoeMtpWeights> mtp;
     shelf::weights::PinnedHostArena host_experts;
+    // Routed experts this rank keeps in pinned host memory, per layer. Zero keeps every
+    // expert in VRAM.
+    std::uint32_t host_experts_per_layer = 0;
+    std::uint32_t vram_experts_per_layer = 0;
+    // Device int32 [layers][local_experts]: >= 0 is a VRAM slot, -1 - slot is a host
+    // slot. Empty when no expert is offloaded.
+    shelf::gpu::Tensor expert_slot_map;
+    // Device int32 [layers][local_experts]: routes observed in the current batch. The
+    // expert cache reads and clears it between steps.
+    shelf::gpu::Tensor expert_route_freq;
 };
 
 // True when any linear of this weight set is carried in the rotated-domain trellis form,
@@ -81,6 +91,10 @@ struct Qwen35MoeLoadOptions : shelf::qwen_hybrid::HybridLoadOptions {
     // only by the stage that consumes them. A stage combined with an expert-axis rank is not
     // wired: the expert planes of a stage would need both a layer range and an expert range.
     shelf::qwen_hybrid::PipelineStage stage;
+
+    // Routed experts kept in pinned host memory per layer. 0 keeps every expert in VRAM.
+    // The remaining local experts stay in VRAM and are addressed by the slot map.
+    std::uint32_t moe_host_experts = 0;
 };
 
 // Router and shared-expert checkpoint names of one layer, in the order a request list
