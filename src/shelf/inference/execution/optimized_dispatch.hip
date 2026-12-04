@@ -1207,7 +1207,6 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
     // A zero-row context still walks the head dispatch; there is nothing to compute,
     // and the device interpreter has no int8 w32 opcode to fall back to.
     if (rows == 0u) return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
-    if (rows > 16u) return miss;
     if (inv.ptr == nullptr || outv.ptr == nullptr) return miss;
     if (inv.dtype != ::shelf::runtime::ValueDType::BF16 ||
         outv.dtype != ::shelf::runtime::ValueDType::F32)
@@ -1215,16 +1214,26 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
     if (inv.feature_count != e.cols || outv.feature_count < e.rows) return miss;
     if (inv.row_stride < e.cols || outv.row_stride < outv.feature_count) return miss;
     if (static_cast<uint64_t>(e.output_col_offset) + e.rows > outv.feature_count) return miss;
-    auto* logits = static_cast<float*>(outv.ptr) + e.output_col_offset;
-    const hipError_t herr = ::shelf::kernel::launch_lm_head_int8_w32(
-        static_cast<const ::shelf::bf16_t*>(inv.ptr), inv.row_stride,
-        static_cast<const uint8_t*>(e.codes),
-        static_cast<const ::shelf::fp16_t*>(e.scales), logits, outv.row_stride, rows,
-        e.rows, e.cols, stream);
-    if (herr != hipSuccess)
-        return Status::hip_error("int8 w32 lm_head launch", hipGetErrorString(herr),
-                                 __FILE__, __LINE__);
-    record_physical_launch(1);
+    uint32_t launches = 0u;
+    for (uint32_t row_offset = 0u; row_offset < rows; row_offset += 16u) {
+        const uint32_t chunk = (rows - row_offset) < 16u ? (rows - row_offset) : 16u;
+        const auto* xin =
+            static_cast<const ::shelf::bf16_t*>(inv.ptr) +
+            static_cast<size_t>(row_offset) * inv.row_stride;
+        float* logits =
+            static_cast<float*>(outv.ptr) +
+            static_cast<size_t>(row_offset) * outv.row_stride + e.output_col_offset;
+        const hipError_t herr = ::shelf::kernel::launch_lm_head_int8_w32(
+            xin, inv.row_stride,
+            static_cast<const uint8_t*>(e.codes),
+            static_cast<const ::shelf::fp16_t*>(e.scales), logits, outv.row_stride, chunk,
+            e.rows, e.cols, stream);
+        if (herr != hipSuccess)
+            return Status::hip_error("int8 w32 lm_head launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        ++launches;
+    }
+    record_physical_launch(launches);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }

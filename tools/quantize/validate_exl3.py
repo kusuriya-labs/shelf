@@ -88,16 +88,90 @@ def check_finite(name, spec):
             remaining -= n
 
 
-def validate(root):
+def check_int8_w32_scales(name, spec):
+    import numpy as np
+    dtype, shape, path, pos = spec
+    if dtype != 'F16':
+        raise ValueError(f'int8_w32_scales の dtype が F16 ではありません: {name}')
+    with path.open('rb') as f:
+        f.seek(pos)
+        remaining = math.prod(shape)
+        while remaining:
+            n = min(remaining, 1 << 20)
+            values = np.fromfile(f, dtype='<u2', count=n)
+            if len(values) != n:
+                raise ValueError(f'短い int8_w32_scales tensor: {name}')
+            if ((values & 0x7c00) == 0x7c00).any():
+                raise ValueError(f'非有限の int8_w32_scales 値: {name}')
+            if (((values & 0x8000) != 0) & ((values & 0x7fff) != 0)).any():
+                raise ValueError(f'負の int8_w32_scales 値: {name}')
+            remaining -= n
+
+
+def _is_embed_prefix(prefix):
+    return (
+        prefix in ('model.language_model.embed_tokens', 'model.embed_tokens', 'model.llm.embed')
+        or prefix.endswith('.embed_tokens')
+        or (prefix.endswith('.embed') and not prefix.endswith(('.patch_embed', '.pos_embed')))
+    )
+
+
+def _is_lm_head_prefix(prefix):
+    return prefix == 'lm_head' or prefix.endswith('.lm_head')
+
+
+def _config_embed_dims(config):
+    text = config.get('text_config') if isinstance(config.get('text_config'), dict) else {}
+
+    def _pick(key):
+        for source in (text, config):
+            val = source.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        return None
+
+    return _pick('vocab_size'), _pick('hidden_size')
+
+
+_TORCH_TO_ST_DTYPE = {
+    'torch.bool': 'BOOL',
+    'torch.uint8': 'U8',
+    'torch.int8': 'I8',
+    'torch.int16': 'I16',
+    'torch.uint16': 'U16',
+    'torch.float16': 'F16',
+    'torch.bfloat16': 'BF16',
+    'torch.int32': 'I32',
+    'torch.uint32': 'U32',
+    'torch.float32': 'F32',
+    'torch.int64': 'I64',
+    'torch.uint64': 'U64',
+    'torch.float64': 'F64',
+    'torch.float8_e4m3fn': 'F8_E4M3',
+    'torch.float8_e5m2': 'F8_E5M2',
+}
+
+
+def validate(root, *, require_exl3=True):
     root = Path(root).resolve(strict=True)
     config = read_json(safe_path(root, 'config.json'))
     if not isinstance(config, dict):
         raise ValueError('config.json が object ではありません')
+    vocab_size, hidden_size = _config_embed_dims(config)
     qc = config.get('quantization_config')
     if not isinstance(qc, dict):
         text = config.get('text_config', {})
         qc = text.get('quantization_config') if isinstance(text, dict) else None
-    if not isinstance(qc, dict) or qc.get('quant_method') != 'exl3':
+    qc_json_path = root / 'quantization_config.json'
+    qc_file = None
+    if qc_json_path.exists() or qc_json_path.is_symlink():
+        qc_file = read_json(safe_path(root, 'quantization_config.json'))
+        if not isinstance(qc_file, dict):
+            raise ValueError('quantization_config.json が object ではありません')
+        if not isinstance(qc, dict):
+            qc = qc_file
+    is_exl3_declared = isinstance(qc, dict) and qc.get('quant_method') in ('exl3', 'exl3_int8')
+    if require_exl3 and not is_exl3_declared:
         raise ValueError('config.json の quant_method が exl3 ではありません')
     if (root / 'ngram_embedding.safetensors').exists() or (root / 'ngram_embedding.safetensors').is_symlink():
         raise ValueError('ngram_embedding.safetensors (exl3_ngram_trellis) は非対応です。ngram-q 形式を使用してください')
@@ -131,8 +205,99 @@ def validate(root):
     suffixes = ('.trellis', '.suh', '.svh', '.mul1')
     tables = ('.rowblk_rates', '.rowblk_word_offs')
     prefixes = {name[:-len(s)] for name in tensors for s in suffixes + tables if name.endswith(s)}
-    if not prefixes:
+    int8_suffixes = ('.int8_w32', '.int8_w32_scales')
+    int8_prefixes = {name[:-len(s)] for name in tensors for s in int8_suffixes if name.endswith(s)}
+    if require_exl3 and not prefixes:
         raise ValueError('EXL3 tensor がありません')
+    for name, spec in sorted(tensors.items()):
+        if not name.endswith('.weight'):
+            continue
+        prefix = name[:-len('.weight')]
+        if not _is_embed_prefix(prefix):
+            continue
+        e_dtype, e_shape, _, _ = spec
+        if e_dtype not in ('BF16', 'F16', 'F32') or len(e_shape) != 2 or e_shape[0] <= 0 or e_shape[1] <= 0:
+            raise ValueError(f'embedding weight の dtype または shape が不正です: {name}')
+        if vocab_size is not None and e_shape[0] != vocab_size:
+            raise ValueError(f'embedding 行数が config.vocab_size と一致しません: {name} ({e_shape[0]} != {vocab_size})')
+        if hidden_size is not None and e_shape[1] != hidden_size:
+            raise ValueError(f'embedding 列数が config.hidden_size と一致しません: {name} ({e_shape[1]} != {hidden_size})')
+    for int8_prefix in sorted(int8_prefixes):
+        if any(int8_prefix + s not in tensors for s in int8_suffixes):
+            raise ValueError(f'int8_w32 tensor が不足しています: {int8_prefix}')
+        if int8_prefix + '.weight' in tensors or int8_prefix + '.trellis' in tensors:
+            raise ValueError(f'int8_w32 と BF16/EXL3 が混在しています: {int8_prefix}')
+        c_dtype, c_shape, _, _ = tensors[int8_prefix + '.int8_w32']
+        s_dtype, s_shape, _, _ = tensors[int8_prefix + '.int8_w32_scales']
+        if c_dtype != 'I8' or len(c_shape) != 2 or c_shape[0] <= 0 or c_shape[1] <= 0 or c_shape[1] % 32 != 0:
+            raise ValueError(f'int8_w32 codes の dtype または shape が不正です: {int8_prefix}')
+        if s_dtype != 'F16' or s_shape != [c_shape[0], c_shape[1] // 32]:
+            raise ValueError(f'int8_w32_scales の dtype または shape が不正です: {int8_prefix}')
+        if _is_embed_prefix(int8_prefix):
+            if vocab_size is not None and c_shape[0] != vocab_size:
+                raise ValueError(
+                    f'int8_w32 embedding 行数が config.vocab_size と一致しません: {int8_prefix} ({c_shape[0]} != {vocab_size})'
+                )
+            if hidden_size is not None and c_shape[1] != hidden_size:
+                raise ValueError(
+                    f'int8_w32 embedding 列数が config.hidden_size と一致しません: {int8_prefix} ({c_shape[1]} != {hidden_size})'
+                )
+        elif _is_lm_head_prefix(int8_prefix):
+            if vocab_size is not None and c_shape[0] < vocab_size:
+                raise ValueError(
+                    f'int8_w32 lm_head 行数が config.vocab_size 未満です: {int8_prefix} ({c_shape[0]} < {vocab_size})'
+                )
+            if hidden_size is not None and c_shape[1] != hidden_size:
+                raise ValueError(
+                    f'int8_w32 lm_head 列数が config.hidden_size と一致しません: {int8_prefix} ({c_shape[1]} != {hidden_size})'
+                )
+        check_int8_w32_scales(int8_prefix + '.int8_w32_scales', tensors[int8_prefix + '.int8_w32_scales'])
+    if (require_exl3 or is_exl3_declared) and int8_prefixes and qc_file is None:
+        raise ValueError('EXL3 モデルに int8_w32 テンソルが存在しますが quantization_config.json がありません')
+    if qc_file is not None:
+        if (require_exl3 or prefixes or is_exl3_declared) and 'tensor_storage' not in qc_file:
+            raise ValueError('EXL3 モデルの quantization_config.json に tensor_storage キーがありません')
+        if 'tensor_storage' in qc_file:
+            ts = qc_file.get('tensor_storage')
+            if not isinstance(ts, dict):
+                raise ValueError('quantization_config.json の tensor_storage が object ではありません')
+            for mod_key, mod_entry in ts.items():
+                if not isinstance(mod_entry, dict) or not isinstance(mod_entry.get('stored_tensors'), dict):
+                    raise ValueError(f'quantization_config.json の tensor_storage[{mod_key}] が不正です')
+                for tname, tmeta in mod_entry['stored_tensors'].items():
+                    if tname not in tensors:
+                        raise ValueError(
+                            f'quantization_config.json の stored_tensors に実ファイルに存在しないテンソルが含まれています: {tname}'
+                        )
+                    if not isinstance(tmeta, dict):
+                        raise ValueError(f'quantization_config.json の stored_tensors[{tname}] が object ではありません')
+                    t_dtype, t_shape, _, _ = tensors[tname]
+                    exp_bytes = math.prod(t_shape) * SIZES[t_dtype]
+                    if tmeta.get('shape') != t_shape or tmeta.get('n_bytes') != exp_bytes:
+                        raise ValueError(f'quantization_config.json の tensor_storage が実テンソルと一致しません: {tname}')
+                    mapped_dtype = _TORCH_TO_ST_DTYPE.get(tmeta.get('dtype'))
+                    if mapped_dtype is not None and mapped_dtype != t_dtype:
+                        raise ValueError(f'quantization_config.json の dtype が実テンソルと一致しません: {tname}')
+            for int8_prefix in sorted(int8_prefixes):
+                entry = ts.get(int8_prefix)
+                if not isinstance(entry, dict) or not isinstance(entry.get('stored_tensors'), dict):
+                    raise ValueError(f'quantization_config.json に {int8_prefix} の tensor_storage 登録がありません')
+                stored = entry['stored_tensors']
+                if int8_prefix + '.weight' in stored:
+                    raise ValueError(f'quantization_config.json に削除済み {int8_prefix}.weight が残っています')
+                c_shape = tensors[int8_prefix + '.int8_w32'][1]
+                s_shape = tensors[int8_prefix + '.int8_w32_scales'][1]
+                expected_entries = {
+                    int8_prefix + '.int8_w32': {'shape': c_shape, 'n_bytes': math.prod(c_shape), 'dtype': 'torch.int8'},
+                    int8_prefix + '.int8_w32_scales': {'shape': s_shape, 'n_bytes': math.prod(s_shape) * 2, 'dtype': 'torch.float16'},
+                }
+                if set(stored.keys()) != set(expected_entries.keys()):
+                    raise ValueError(
+                        f'quantization_config.json の {int8_prefix}.stored_tensors のテンソル集合が実ファイルと一致しません'
+                    )
+                for key_name, expected_val in expected_entries.items():
+                    if stored.get(key_name) != expected_val:
+                        raise ValueError(f'quantization_config.json の tensor_storage が実テンソルと一致しません: {key_name}')
     if config.get('model_type') == 'inkling2_loop':
         for name, spec in tensors.items():
             check_finite(name, spec)
@@ -181,7 +346,7 @@ def validate(root):
                 raise ValueError(f'mul1 multiplier が不正です: {prefix}')
     if (root / 'ngram_manifest.json').exists():
         subprocess.run([sys.executable, str(Path(__file__).with_name('ngram_quantize.py')), 'verify', str(root)], check=True)
-    return len(prefixes)
+    return len(prefixes) if require_exl3 else len(prefixes) + len(int8_prefixes)
 
 
 def main():

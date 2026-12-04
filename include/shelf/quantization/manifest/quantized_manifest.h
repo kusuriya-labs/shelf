@@ -22,6 +22,8 @@ constexpr const char* kMxfp4EncodingName = "mxfp4_e2m1_e8m0_g32";
 constexpr const char* kMxfp4LayoutName = "mxfp4_e2m1_row_major_block32_v1";
 constexpr const char* kExl3EncodingName = "exl3_trellis_mul24_int8";
 constexpr const char* kExl3LayoutName = "exl3_trellis_v1";
+constexpr const char* kInt8W32EncodingName = "int8_w32_fp16_g32";
+constexpr const char* kInt8W32LayoutName = "int8_w32_row_major_block32_v1";
 constexpr const char* kCodesSuffix = ".__shelf_codes";
 constexpr const char* kMetadata1Suffix = ".__shelf_metadata1";
 constexpr const char* kMetadata2Suffix = ".__shelf_metadata2";
@@ -34,6 +36,7 @@ enum class QuantizedEncoding : uint8_t {
     Mxfp4 = 7,
     Exl3 = 9,
     Fp8PerChannel = 10,
+    Int8W32 = 11,
 };
 
 struct QuantizedTensorRef {

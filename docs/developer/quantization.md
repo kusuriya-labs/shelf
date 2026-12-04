@@ -12,8 +12,8 @@ N-gram / Engram / PLE table 向けの別形式の契約は
 [ngram_quantization.md](ngram_quantization.md) を参照。Qwen3.8-Flash-Next の PLE は
 同形式（`ngram-q`）を直接ロードする。
 
-実行時ランタイムは量子化 artifact の読込専用であり、HF の FP8 / Quark MXFP4 / EXL3 checkpoint および
-self-contained quantized safetensors を直接ロードする（load 時の `lm_head` の INT8 W32 変換を除く）。
+実行時ランタイムは量子化 artifact の読込専用であり、HF の FP8 / Quark MXFP4 / EXL3 / 事前量子化 INT8 W32（`<prefix>.int8_w32` + `<prefix>.int8_w32_scales`）および
+self-contained quantized safetensors を直接ロードする（on-the-fly 変換はオプション指定時の `lm_head` のみであり、`embed_tokens` のロード時量子化は行わない）。
 EXL3-INT8（mul24）および Ngram4 / Ngram5 のオフライン変換・検査ツールは
 `tools/quantize/shelf_quantize.py`・`tools/quantize/ngram_quantize.py` として提供する
 （利用手順は [../user/quantize.md](../user/quantize.md) を参照）。
@@ -25,7 +25,7 @@ EXL3-INT8（mul24）および Ngram4 / Ngram5 のオフライン変換・検査�
   numeric valueはin-memory専用で、file / manifestには保存しない。
   on-diskのencodingは `shelf_quantization.json` の文字列名で管理する。
 - 対応 encoding: BF16 / FP8 K128N128 / MXFP4 E2M1 + E8M0 group 32 /
-  EXL3-INT8 trellis（mul24）。
+  EXL3-INT8 trellis（mul24）/ INT8 W32（group-32 対称 INT8 + FP16 scale、`1.0625 B/elem`）。
   `manifest/quantized_manifest.h` の `QuantizedEncoding` が唯一の on-disk encoding enum である。
   各formatの canonical stream、metadata、preshuffle は
   [canonical_soa_payload.md](canonical_soa_payload.md) を参照。

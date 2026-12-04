@@ -327,13 +327,16 @@ format は固定数の Meta stream を持たない。
 
 ```cpp
 enum class QuantFormatId : uint8_t {
-    None = 0, Bf16 = 1, Fp8Finegrained = 2, Mxfp4Finegrained = 3,
+    None = 0, Bf16 = 1, Fp8Finegrained = 2, Mxfp4Finegrained = 3, Exl3Trellis = 4, Fp8PerChannel = 5, Int8W32 = 6,
 };
 
 static_assert(static_cast<uint8_t>(QuantFormatId::None) == 0);
 static_assert(static_cast<uint8_t>(QuantFormatId::Bf16) == 1);
 static_assert(static_cast<uint8_t>(QuantFormatId::Fp8Finegrained) == 2);
 static_assert(static_cast<uint8_t>(QuantFormatId::Mxfp4Finegrained) == 3);
+static_assert(static_cast<uint8_t>(QuantFormatId::Exl3Trellis) == 4);
+static_assert(static_cast<uint8_t>(QuantFormatId::Fp8PerChannel) == 5);
+static_assert(static_cast<uint8_t>(QuantFormatId::Int8W32) == 6);
 
 enum class MetaCountMode : uint8_t {
     None = 0, PerBlock = 1, PerSuperBlock = 2, MatrixBlock = 3,
@@ -367,6 +370,10 @@ FP8
 MXFP4
   block_elements = 32, code_bytes_per_block = 16
   metadata1 : element_bytes = 1, PerBlock, U8 (E8M0)
+
+INT8 W32
+  block_elements = 32, code_bytes_per_block = 32 (I8)
+  metadata1 : element_bytes = 2, PerBlock, F16
 ```
 
 numeric value は in-memory の identifier のみで、file / manifest には保存しない。
@@ -376,10 +383,12 @@ on-disk の encoding は `shelf_quantization.json` の文字列名で管理さ�
 bf16                    / Bf16
 fp8_e4m3_block128_f32   / Fp8
 mxfp4_e2m1_e8m0_g32     / Mxfp4
+exl3_trellis_mul24_int8 / Exl3
+int8_w32_fp16_g32       / Int8W32
 ```
 
 `QuantizedEncoding`（`manifest/quantized_manifest.h`）が唯一の on-disk encoding enum である。
-その番号体系（BF16 = 0, FP8 = 5, MXFP4 = 7）は既存 artifact と対応する。
+その番号体系（BF16 = 0, FP8 = 5, MXFP4 = 7, EXL3 = 9, FP8PerChannel = 10, Int8W32 = 11）は既存 artifact と対応する。
 
 既存 manifest / tensor reference を拡張する場合も、`scales` という 1 本の opaque stream に
 複数の意味を埋め込む設計には戻さない。

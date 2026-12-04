@@ -77,6 +77,9 @@ hipError_t linear(const bf16_t* x, const bf16_t* w, float* out, int rows, int co
                    float softcap, hipStream_t stream, int batch);
 void embed(const bf16_t* table, const std::uint32_t* tokens, const bf16_t* norm, float* out,
            int width, float eps, hipStream_t stream, int batch);
+void embed_int8_w32(const std::int8_t* codes, const fp16_t* scales, const std::uint32_t* tokens,
+                    const bf16_t* norm, float* out, int width, float eps, hipStream_t stream,
+                    int batch);
 void conv(const float* x, Conv weights, int position, const float* addend, const float* residual,
            float* out, hipStream_t stream, int batch);
 void clip(float* x, const bf16_t* scale, int heads, int width, float threshold,

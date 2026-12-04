@@ -99,6 +99,163 @@ class ValidateTest(unittest.TestCase):
                 self.rejected()
                 self.items[name] = item
 
+    def test_int8_w32_embed_valid(self):
+        self.items['model.embed_tokens.int8_w32'] = ('I8', [8, 64], bytes(8 * 64))
+        self.items['model.embed_tokens.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<16e', *([1.0] * 16)))
+        # EXL3-declared model with int8_w32 embed must fail if quantization_config.json is missing.
+        self.rejected()
+
+        (self.root / 'quantization_config.json').write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                'model.embed_tokens': {
+                    'stored_tensors': {
+                        'model.embed_tokens.int8_w32': {'shape': [8, 64], 'n_bytes': 512, 'dtype': 'torch.int8'},
+                        'model.embed_tokens.int8_w32_scales': {'shape': [8, 2], 'n_bytes': 32, 'dtype': 'torch.float16'},
+                    }
+                }
+            },
+        }))
+        self.assertEqual(validator.validate(self.root), 1)
+
+    def test_int8_w32_embed_rejections(self):
+        self.items['model.embed_tokens.int8_w32'] = ('I8', [8, 64], bytes(8 * 64))
+        self.rejected()
+        self.items['model.embed_tokens.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<15eH', *([1.0] * 15), 0x7e00))
+        self.rejected()
+        self.items['model.embed_tokens.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<15eH', *([1.0] * 15), 0xbc00))
+        self.rejected()
+        self.items['model.embed_tokens.int8_w32'] = ('I8', [8, 48], bytes(8 * 48))
+        self.items['model.embed_tokens.int8_w32_scales'] = ('F16', [8, 1], struct.pack('<8e', *([1.0] * 8)))
+        self.rejected()
+        self.items['model.embed_tokens.int8_w32'] = ('I8', [8, 64], bytes(8 * 64))
+        self.items['model.embed_tokens.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<16e', *([1.0] * 16)))
+        self.items['model.embed_tokens.weight'] = ('BF16', [8, 64], bytes(8 * 64 * 2))
+        self.rejected()
+
+    def test_embed_dtype_shape_and_quantization_config_sync(self):
+        (self.root / 'config.json').write_text(json.dumps({
+            'vocab_size': 8,
+            'hidden_size': 64,
+            'quantization_config': {'quant_method': 'exl3'},
+        }))
+        # Blocker 7: 1D I16 embed_tokens.weight must be rejected even with valid EXL3 layers.
+        self.items['model.embed_tokens.weight'] = ('I16', [64], bytes(128))
+        self.rejected()
+
+        # BF16 embed with wrong dimensions relative to config.json must be rejected.
+        self.items['model.embed_tokens.weight'] = ('BF16', [16, 64], bytes(16 * 64 * 2))
+        self.rejected()
+
+        self.items['model.embed_tokens.weight'] = ('BF16', [8, 64], bytes(8 * 64 * 2))
+        self.write()
+        self.assertEqual(validator.validate(self.root), 1)
+        self.items.pop('model.embed_tokens.weight')
+
+        # int8_w32 embed with mismatched config dims must be rejected.
+        self.items['model.embed_tokens.int8_w32'] = ('I8', [16, 64], bytes(16 * 64))
+        self.items['model.embed_tokens.int8_w32_scales'] = ('F16', [16, 2], struct.pack('<32e', *([1.0] * 32)))
+        self.rejected()
+
+        # Valid int8_w32 embed + stale quantization_config.json must be rejected.
+        self.items['model.embed_tokens.int8_w32'] = ('I8', [8, 64], bytes(8 * 64))
+        self.items['model.embed_tokens.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<16e', *([1.0] * 16)))
+        qc_path = self.root / 'quantization_config.json'
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                'model.embed_tokens': {
+                    'stored_tensors': {
+                        'model.embed_tokens.weight': {'shape': [8, 64], 'n_bytes': 1024, 'dtype': 'torch.bfloat16'}
+                    }
+                }
+            },
+        }))
+        self.rejected()
+
+        # Missing top-level tensor_storage key in EXL3 quantization_config.json must be rejected.
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+        }))
+        self.rejected()
+
+        # Missing target module registration in tensor_storage must be rejected.
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {},
+        }))
+        self.rejected()
+
+        # Extra nonexistent tensor in target module stored_tensors must be rejected.
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                'model.embed_tokens': {
+                    'stored_tensors': {
+                        'model.embed_tokens.int8_w32': {'shape': [8, 64], 'n_bytes': 512, 'dtype': 'torch.int8'},
+                        'model.embed_tokens.int8_w32_scales': {'shape': [8, 2], 'n_bytes': 32, 'dtype': 'torch.float16'},
+                        'model.embed_tokens.bogus': {'shape': [8, 64], 'n_bytes': 1024, 'dtype': 'torch.bfloat16'},
+                    }
+                }
+            },
+        }))
+        self.rejected()
+
+        # Updated quantization_config.json passes.
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                'model.embed_tokens': {
+                    'stored_tensors': {
+                        'model.embed_tokens.int8_w32': {'shape': [8, 64], 'n_bytes': 512, 'dtype': 'torch.int8'},
+                        'model.embed_tokens.int8_w32_scales': {'shape': [8, 2], 'n_bytes': 32, 'dtype': 'torch.float16'},
+                    }
+                }
+            },
+        }))
+        self.assertEqual(validator.validate(self.root), 1)
+
+    def test_text_config_dims_take_precedence_over_root_config(self):
+        (self.root / 'config.json').write_text(json.dumps({
+            'vocab_size': 4,
+            'hidden_size': 32,
+            'text_config': {'vocab_size': 7, 'hidden_size': 64},
+            'quantization_config': {'quant_method': 'exl3'},
+        }))
+        # Root 4x32 dims must be rejected when text_config specifies 7x64.
+        self.items['model.language_model.embed_tokens.weight'] = ('BF16', [4, 32], bytes(4 * 32 * 2))
+        self.rejected()
+
+        self.items.pop('model.language_model.embed_tokens.weight')
+        self.items['model.language_model.embed_tokens.int8_w32'] = ('I8', [4, 32], bytes(4 * 32))
+        self.items['model.language_model.embed_tokens.int8_w32_scales'] = ('F16', [4, 1], struct.pack('<4e', *([1.0] * 4)))
+        self.rejected()
+
+        # Matching text_config 7x64 passes once quantization_config.json registers it.
+        self.items['model.language_model.embed_tokens.int8_w32'] = ('I8', [7, 64], bytes(7 * 64))
+        self.items['model.language_model.embed_tokens.int8_w32_scales'] = ('F16', [7, 2], struct.pack('<14e', *([1.0] * 14)))
+        self.write()
+        (self.root / 'quantization_config.json').write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                'model.language_model.embed_tokens': {
+                    'stored_tensors': {
+                        'model.language_model.embed_tokens.int8_w32': {
+                            'shape': [7, 64],
+                            'n_bytes': 7 * 64,
+                            'dtype': 'torch.int8',
+                        },
+                        'model.language_model.embed_tokens.int8_w32_scales': {
+                            'shape': [7, 2],
+                            'n_bytes': 7 * 4,
+                            'dtype': 'torch.float16',
+                        },
+                    }
+                }
+            },
+        }))
+        self.assertEqual(validator.validate(self.root), 1)
+
     def test_shape_dtype_alignment_bitrate(self):
         original = self.items['x.trellis']
         for item in [('F16', [8, 8, 16], bytes(2048)), ('I16', [8, 8, 16, 1], bytes(2048)),

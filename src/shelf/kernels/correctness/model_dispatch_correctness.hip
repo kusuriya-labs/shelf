@@ -21,6 +21,7 @@ __device__ ProgramStatus host_execute_binding(
     switch (b.kernel_id) {
         case KernelId::EMBEDDING_LOOKUP: return detail::exec_embedding(env, b);
         case KernelId::LINEAR_BF16: return detail::exec_linear_weight(env, b);
+        case KernelId::LINEAR_INT8_W32: return detail::exec_linear_int8_w32(env, b);
         case KernelId::LINEAR_FP8_FINEGRAINED: return detail::exec_linear_block_scaled(env, b);
         case KernelId::LINEAR_MXFP4_W4A8: return detail::exec_linear_mxfp4(env, b);
         case KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED: return detail::exec_activation_quantize_fp8(env, b);

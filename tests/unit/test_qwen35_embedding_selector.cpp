@@ -35,6 +35,14 @@ int main() {
            "bf16 hidden 2048 rows=8193 above measured");
     expect(select_embedding_implementation(mk(BF, 0, 5120u)), C, "bf16 rows=0");
     expect(select_embedding_implementation(mk(BF, 4, 123456789u)), C, "bf16 unknown hidden");
+    const EmbeddingStorage I8 = EmbeddingStorage::Int8W32;
+    expect(select_embedding_implementation(mk(I8, 1, 2048u)), O, "int8_w32 2048 rows=1");
+    expect(select_embedding_implementation(mk(I8, 8, 5120u)), O, "int8_w32 5120 rows=8");
+    expect(select_embedding_implementation(mk(I8, 4, 96u)), O, "int8_w32 96 rows=4");
+    expect(select_embedding_implementation(mk(I8, 8192, 3072u)), O, "int8_w32 3072 rows=8192");
+    expect(select_embedding_implementation(mk(I8, 8193, 3072u)), C, "int8_w32 rows=8193 above measured");
+    expect(select_embedding_implementation(mk(I8, 4, 100u)), C, "int8_w32 unaligned hidden");
+    expect(select_embedding_implementation(mk(I8, 0, 2048u)), C, "int8_w32 rows=0");
     std::printf("%s: %d failures\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

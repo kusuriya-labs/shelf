@@ -252,6 +252,31 @@ int main() {
               "a k_padded that the grouped layout cannot read has no expert group plan");
     }
 
+    {
+        auto int8_slot = [&](uint32_t c) {
+            RT::WeightSlot s{};
+            s.rows = 64;
+            s.cols = c;
+            s.k_padded = c;
+            s.encoding = static_cast<uint8_t>(MW::MatrixEncoding::Int8W32);
+            s.codes = g_ptr;
+            s.scales = g_ptr;
+            s.codes_row_stride_bytes = c;
+            s.scale_row_stride_bytes = (c / 32u) * 2u;
+            return s;
+        };
+        ok_slot(int8_slot(96u), "int8_w32 slot with 32-aligned cols != 128 accepted");
+        ok_slot(int8_slot(2048u), "int8_w32 slot with 2048 cols accepted");
+        RT::WeightSlot bad = int8_slot(95u);
+        rejected(bad, "int8_w32 slot with non-32-aligned cols rejected");
+        bad = int8_slot(96u);
+        bad.scales = nullptr;
+        rejected(bad, "int8_w32 slot without scales rejected");
+        bad = int8_slot(96u);
+        bad.scale_row_stride_bytes = 2u;
+        rejected(bad, "int8_w32 slot with bad scale stride rejected");
+    }
+
     if (g_fail != 0) {
         std::printf("FAILED %d checks\n", g_fail);
         return 1;

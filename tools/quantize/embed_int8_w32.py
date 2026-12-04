@@ -1,0 +1,903 @@
+from collections.abc import Callable
+import contextlib
+import errno
+import fcntl
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+import warnings
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+INT8_W32_BLOCK = 32
+INT8_W32_MAX = 127.0
+INT8_W32_MIN_SCALE = 2.0 ** -24
+EMBED_TENSOR_CANDIDATES = (
+    'model.language_model.embed_tokens.weight',
+    'model.embed_tokens.weight',
+    'model.llm.embed.weight',
+)
+_TORCH_DTYPE_NAMES = {
+    torch.bool: 'torch.bool',
+    torch.uint8: 'torch.uint8',
+    torch.int8: 'torch.int8',
+    torch.int16: 'torch.int16',
+    torch.float16: 'torch.float16',
+    torch.bfloat16: 'torch.bfloat16',
+    torch.int32: 'torch.int32',
+    torch.float32: 'torch.float32',
+    torch.int64: 'torch.int64',
+    torch.float64: 'torch.float64',
+}
+
+
+def strip_weight_suffix(name: str) -> str:
+    if name.endswith('.weight'):
+        return name[:-len('.weight')]
+    return name
+
+
+def is_embed_prefix(prefix: str) -> bool:
+    return (
+        prefix in ('model.language_model.embed_tokens', 'model.embed_tokens', 'model.llm.embed')
+        or prefix.endswith('.embed_tokens')
+        or (prefix.endswith('.embed') and not prefix.endswith(('.patch_embed', '.pos_embed')))
+    )
+
+
+def find_embed_prefixes_in_names(names) -> list[str]:
+    found = []
+    seen = set()
+    for name in names:
+        prefix = None
+        if name in EMBED_TENSOR_CANDIDATES:
+            prefix = strip_weight_suffix(name)
+        elif name.endswith('.embed_tokens.weight'):
+            prefix = strip_weight_suffix(name)
+        elif name.endswith('.embed.weight') and not name.endswith(('.patch_embed.weight', '.pos_embed.weight')):
+            prefix = strip_weight_suffix(name)
+        elif name.endswith('.embed_tokens.int8_w32') or name.endswith('.embed_tokens.int8_w32_scales'):
+            prefix = name.rsplit('.', 1)[0]
+        elif name.endswith('.embed.int8_w32') or name.endswith('.embed.int8_w32_scales'):
+            cand = name.rsplit('.', 1)[0]
+            if not cand.endswith(('.patch_embed', '.pos_embed')):
+                prefix = cand
+        if prefix is not None and prefix not in seen:
+            seen.add(prefix)
+            found.append(prefix)
+    return found
+
+
+def quantize_bf16_to_int8_w32_host(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if weight.ndim != 2:
+        raise ValueError(f'int8_w32 量子化対象は 2 次元テンソルのみです: shape={tuple(weight.shape)}')
+    rows, cols = int(weight.shape[0]), int(weight.shape[1])
+    if rows <= 0 or cols <= 0 or (cols % INT8_W32_BLOCK) != 0:
+        raise ValueError(
+            f'int8_w32 の形状が不正です (rows > 0 かつ cols % 32 == 0 必須): shape={tuple(weight.shape)}'
+        )
+    if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f'int8_w32 量子化は BF16/F16/F32 のみ対応です: dtype={weight.dtype}')
+
+    blocks_per_row = cols // INT8_W32_BLOCK
+    codes_out = torch.empty((rows, cols), dtype=torch.int8, device='cpu')
+    scales_out = torch.empty((rows, blocks_per_row), dtype=torch.float16, device='cpu')
+
+    chunk_rows = 4096
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        chunk = weight[start:end].detach().cpu().to(torch.float32).contiguous()
+        if not torch.isfinite(chunk).all():
+            raise ValueError('embed_tokens 重みに NaN/Inf が含まれています')
+        grouped = chunk.view(end - start, blocks_per_row, INT8_W32_BLOCK)
+        amax = grouped.abs().amax(dim=-1)
+        raw = amax / INT8_W32_MAX
+        scale_f32 = torch.where(
+            amax > 0.0,
+            torch.clamp(raw, min=INT8_W32_MIN_SCALE),
+            torch.ones_like(raw),
+        )
+        stored_scales = scale_f32.to(torch.float16)
+        stored_f32 = stored_scales.to(torch.float32)
+        if not torch.isfinite(stored_f32).all() or (stored_f32 <= 0.0).any():
+            raise ValueError('int8_w32 scale が FP16 の範囲を超過しました (scale overflow)')
+        inv = 1.0 / stored_f32
+        q = torch.clamp(torch.round(grouped * inv.unsqueeze(-1)), -INT8_W32_MAX, INT8_W32_MAX).to(torch.int8)
+        codes_out[start:end] = q.view(end - start, cols)
+        scales_out[start:end] = stored_scales
+
+    return codes_out.contiguous(), scales_out.contiguous()
+
+
+def validate_int8_w32_pair(codes: torch.Tensor, scales: torch.Tensor, prefix: str) -> None:
+    if codes.dtype != torch.int8:
+        raise ValueError(f'{prefix}.int8_w32 の dtype が int8 ではありません: {codes.dtype}')
+    if scales.dtype != torch.float16:
+        raise ValueError(f'{prefix}.int8_w32_scales の dtype が float16 ではありません: {scales.dtype}')
+    if codes.ndim != 2 or scales.ndim != 2:
+        raise ValueError(f'{prefix} の int8_w32 ランクが 2 ではありません')
+    rows, cols = int(codes.shape[0]), int(codes.shape[1])
+    if rows <= 0 or cols <= 0 or (cols % INT8_W32_BLOCK) != 0:
+        raise ValueError(f'{prefix}.int8_w32 の形状が不正です: {tuple(codes.shape)}')
+    expected_scales = (rows, cols // INT8_W32_BLOCK)
+    if tuple(scales.shape) != expected_scales:
+        raise ValueError(
+            f'{prefix}.int8_w32_scales の形状不一致: actual={tuple(scales.shape)} expected={expected_scales}'
+        )
+    scales_f = scales.to(torch.float32)
+    if not torch.isfinite(scales_f).all() or (scales_f < 0.0).any():
+        raise ValueError(f'{prefix}.int8_w32_scales に非有限値または負値が含まれています')
+
+
+def _current_umask() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+def _new_file_mode() -> int:
+    return 0o666 & ~_current_umask()
+
+
+def _new_dir_mode() -> int:
+    return 0o777 & ~_current_umask()
+
+
+def _ensure_safe_path(path: Path, root: Path, *, allow_missing: bool = False) -> Path:
+    if path.is_symlink():
+        raise ValueError(f'シンボリックリンクは許可されていません: {path}')
+    if not allow_missing and not path.exists():
+        raise FileNotFoundError(f'ファイルが見つかりません: {path}')
+    resolved_root = root.resolve(strict=True)
+    candidate = path.resolve(strict=not allow_missing)
+    try:
+        candidate.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError(f'ルート外のパスは許可されていません: {path}') from exc
+    return path
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _reject_symlinks_recursive(root: Path) -> None:
+    if root.is_symlink():
+        raise ValueError(f'モデルディレクトリにシンボリックリンクは使用できません: {root}')
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
+        base = Path(dirpath)
+        for d in dirnames:
+            p = base / d
+            if p.is_symlink():
+                raise ValueError(f'モデルディレクトリ配下にシンボリックリンクが存在します: {p}')
+        for fn in filenames:
+            p = base / fn
+            if p.is_symlink():
+                raise ValueError(f'モデルディレクトリ配下にシンボリックリンクが存在します: {p}')
+
+
+def _reject_existing_symlink_prefixes(path: Path) -> None:
+    cur = Path(os.path.abspath(os.fspath(path)))
+    while True:
+        if cur.is_symlink():
+            raise ValueError(f'出力パスにシンボリックリンクは使用できません: {cur}')
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _resolve_output_candidate(dst_dir: Path) -> tuple[Path, Path]:
+    _reject_existing_symlink_prefixes(dst_dir)
+    norm_dst = Path(os.path.normpath(os.path.abspath(os.fspath(dst_dir))))
+    _reject_existing_symlink_prefixes(norm_dst)
+    if dst_dir.is_symlink() or dst_dir.exists() or norm_dst.is_symlink() or norm_dst.exists():
+        raise ValueError(
+            f'出力ディレクトリは既に存在するかシンボリックリンクです (新規ディレクトリを指定してください): {dst_dir}'
+        )
+    cur = norm_dst
+    tail: list[str] = []
+    while True:
+        if cur.is_symlink():
+            raise ValueError(f'出力パスにシンボリックリンクは使用できません: {cur}')
+        if cur.exists():
+            resolved = Path(os.path.realpath(cur))
+            if tail:
+                resolved = Path(os.path.normpath(os.path.join(resolved, *reversed(tail))))
+            return norm_dst, resolved
+        parent = cur.parent
+        if parent == cur:
+            return norm_dst, norm_dst
+        tail.append(cur.name)
+        cur = parent
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _validate_rel_shard(shard: str) -> None:
+    p = Path(shard)
+    if p.is_absolute() or p.name != shard or shard in ('', '.', '..') or not shard.endswith('.safetensors'):
+        raise ValueError(f'不正な shard 名です: {shard}')
+
+
+def _fresh_int8_shard_name(old_shard: str, reserved: set[str]) -> str:
+    stem = old_shard[:-len('.safetensors')] if old_shard.endswith('.safetensors') else old_shard
+    candidate = f'{stem}.int8_w32.safetensors'
+    if candidate not in reserved:
+        return candidate
+    idx = 2
+    while True:
+        candidate = f'{stem}.int8_w32_{idx}.safetensors'
+        if candidate not in reserved:
+            return candidate
+        idx += 1
+
+
+def _stage_bytes_file(target: Path, data: bytes, *, mode: int | None = None) -> Path:
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.tmp.', dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, _new_file_mode() if mode is None else mode)
+        return tmp_path
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _stage_safetensors_file(
+    target: Path,
+    tensors: dict[str, torch.Tensor],
+    metadata: dict | None,
+    *,
+    mode: int | None = None,
+) -> Path:
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.tmp.', dir=str(target.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        save_file(tensors, str(tmp_path), metadata=metadata or None)
+        with open(tmp_path, 'rb') as f:
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, _new_file_mode() if mode is None else mode)
+        return tmp_path
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _create_backup_file(target: Path) -> Path:
+    mode = stat.S_IMODE(target.stat().st_mode)
+    fd, bak_name = tempfile.mkstemp(prefix=f'.{target.name}.bak.', dir=str(target.parent))
+    os.close(fd)
+    bak_path = Path(bak_name)
+    bak_path.unlink(missing_ok=True)
+    try:
+        try:
+            os.link(target, bak_path)
+            return bak_path
+        except OSError:
+            shutil.copy2(target, bak_path)
+            os.chmod(bak_path, mode)
+            return bak_path
+    except BaseException:
+        bak_path.unlink(missing_ok=True)
+        raise
+
+
+@contextlib.contextmanager
+def _acquire_dir_lock(src_dir: Path):
+    fd = os.open(str(src_dir), os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise BlockingIOError(
+                errno.EWOULDBLOCK,
+                f'別の --in-place 変換が既にこのディレクトリで実行中です: {src_dir}',
+            ) from exc
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _copy_or_link_file(src: Path, dst: Path, *, allow_hardlink: bool, umask: int | None = None) -> None:
+    if dst.exists():
+        dst.unlink()
+    mask = _current_umask() if umask is None else umask
+    src_mode = stat.S_IMODE(src.stat().st_mode)
+    if allow_hardlink and (src_mode & mask) == 0:
+        try:
+            os.link(src, dst)
+            return
+        except OSError:
+            pass
+    shutil.copyfile(src, dst)
+    os.chmod(dst, (src_mode & 0o666) & ~mask)
+
+
+def _copy_tree_respecting_umask(src_tree: Path, dst_tree: Path, *, umask: int | None = None) -> None:
+    mask = _current_umask() if umask is None else umask
+    pending_dir_modes: list[tuple[Path, int]] = []
+    dst_tree.mkdir(mode=0o700)
+    os.chmod(dst_tree, 0o700)
+    pending_dir_modes.append((dst_tree, (stat.S_IMODE(src_tree.stat().st_mode) & 0o777) & ~mask))
+    for dirpath, dirnames, filenames in os.walk(
+        src_tree, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
+        rel = Path(dirpath).relative_to(src_tree)
+        dirnames[:] = [d for d in dirnames if d != '__pycache__']
+        for d in dirnames:
+            d_src = Path(dirpath) / d
+            d_dst = dst_tree / rel / d
+            d_dst.mkdir(mode=0o700)
+            os.chmod(d_dst, 0o700)
+            pending_dir_modes.append((d_dst, (stat.S_IMODE(d_src.stat().st_mode) & 0o777) & ~mask))
+        for fn in filenames:
+            f_src = Path(dirpath) / fn
+            f_dst = dst_tree / rel / fn
+            shutil.copyfile(f_src, f_dst)
+            os.chmod(f_dst, (stat.S_IMODE(f_src.stat().st_mode) & 0o666) & ~mask)
+    for d_dst, final_mode in reversed(pending_dir_modes):
+        os.chmod(d_dst, final_mode)
+
+
+def _rmtree_force(root: Path) -> None:
+    def _make_writable_and_retry(func, path):
+        parent = Path(path).parent
+        if parent.exists():
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        if os.path.isdir(path):
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+        func(path)
+
+    if root.exists():
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(root, onexc=lambda func, path, _exc: _make_writable_and_retry(func, path))
+        else:
+            shutil.rmtree(root, onerror=lambda func, path, _exc_info: _make_writable_and_retry(func, path))
+        if root.exists():
+            raise OSError(errno.ENOTEMPTY, f'一時ディレクトリを削除できませんでした: {root}')
+
+
+def _reconcile_qc_backup(
+    qc_src: Path,
+    qc_bak: Path | None,
+    *,
+    has_qc_json: bool,
+    already_committed: bool,
+) -> None:
+    if not already_committed:
+        if qc_bak is not None and qc_bak.exists():
+            os.replace(qc_bak, qc_src)
+            qc_bak.unlink(missing_ok=True)
+        elif not has_qc_json:
+            qc_src.unlink(missing_ok=True)
+    elif qc_bak is not None:
+        qc_bak.unlink(missing_ok=True)
+
+
+def _read_exl3_config_declaration(src_dir: Path) -> dict | None:
+    cfg_path = src_dir / 'config.json'
+    if not cfg_path.exists() or cfg_path.is_symlink() or not cfg_path.is_file():
+        return None
+    try:
+        cfg_obj = json.loads(cfg_path.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    if not isinstance(cfg_obj, dict):
+        return None
+    text = cfg_obj.get('text_config') if isinstance(cfg_obj.get('text_config'), dict) else {}
+    for cand in (cfg_obj.get('quantization_config'), text.get('quantization_config')):
+        if isinstance(cand, dict) and str(cand.get('quant_method', '')).lower() in ('exl3', 'exl3_int8'):
+            return dict(cand)
+    return None
+
+
+def _link_or_copy_for_validation(src: Path, dst: Path) -> None:
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _tensor_byte_size(t: torch.Tensor) -> int:
+    return int(t.numel()) * int(t.element_size())
+
+
+def _torch_dtype_str(t: torch.Tensor) -> str:
+    return _TORCH_DTYPE_NAMES.get(t.dtype, str(t.dtype))
+
+
+def _update_quantization_config_json(
+    qc_path: Path | None,
+    converted_summary: list[dict],
+    prepared_shards: list[tuple[str, dict[str, torch.Tensor], dict | None]],
+    *,
+    seed_obj: dict | None = None,
+) -> bytes:
+    if qc_path is not None:
+        qc_obj = json.loads(qc_path.read_text(encoding='utf-8'))
+        if not isinstance(qc_obj, dict):
+            raise ValueError('quantization_config.json が object ではありません')
+    else:
+        qc_obj = dict(seed_obj or {'quant_method': 'exl3'})
+    shard_tensors_by_name = {shard: tensors for shard, tensors, _ in prepared_shards}
+    ts = qc_obj.get('tensor_storage')
+    if ts is None:
+        ts = {}
+        qc_obj['tensor_storage'] = ts
+    elif not isinstance(ts, dict):
+        raise ValueError('quantization_config.json の tensor_storage が object ではありません')
+    for item in converted_summary:
+        prefix = item['prefix']
+        shard = item['shard']
+        shard_tensors = shard_tensors_by_name[shard]
+        entry = ts.get(prefix)
+        if entry is None:
+            entry = {}
+            ts[prefix] = entry
+        if not isinstance(entry, dict):
+            raise ValueError(f'quantization_config.json の tensor_storage[{prefix}] が不正です')
+        rebuilt_stored: dict[str, dict] = {}
+        dot_prefix = f'{prefix}.'
+        for tname in sorted(shard_tensors):
+            if not tname.startswith(dot_prefix):
+                continue
+            leaf = tname[len(dot_prefix):]
+            if '.' in leaf:
+                continue
+            t = shard_tensors[tname]
+            rebuilt_stored[tname] = {
+                'shape': [int(d) for d in t.shape],
+                'n_bytes': _tensor_byte_size(t),
+                'dtype': _torch_dtype_str(t),
+            }
+        entry['stored_tensors'] = rebuilt_stored
+    return (json.dumps(qc_obj, indent=4, ensure_ascii=False) + '\n').encode('utf-8')
+
+
+def _copy_validation_tree(src_tree: Path, dst_tree: Path) -> None:
+    dst_tree.mkdir(mode=0o700)
+    os.chmod(dst_tree, 0o700)
+    for dirpath, dirnames, filenames in os.walk(
+        src_tree, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
+        rel = Path(dirpath).relative_to(src_tree)
+        dirnames[:] = [d for d in dirnames if d != '__pycache__']
+        for d in dirnames:
+            d_dst = dst_tree / rel / d
+            d_dst.mkdir(mode=0o700)
+            os.chmod(d_dst, 0o700)
+        for fn in filenames:
+            _link_or_copy_for_validation(Path(dirpath) / fn, dst_tree / rel / fn)
+
+
+def _populate_validation_view(
+    src_dir: Path,
+    val_dir: Path,
+    *,
+    excluded_files: set[str],
+    staged_overrides: list[tuple[Path, str]],
+) -> None:
+    for entry in src_dir.iterdir():
+        if entry.name.startswith('.') and ('.tmp.' in entry.name or '.bak.' in entry.name):
+            continue
+        if entry.name in excluded_files:
+            continue
+        if entry.is_dir():
+            if entry.name == '__pycache__':
+                continue
+            _copy_validation_tree(entry, val_dir / entry.name)
+            continue
+        _link_or_copy_for_validation(entry, val_dir / entry.name)
+    for src_file, target_name in staged_overrides:
+        _link_or_copy_for_validation(src_file, val_dir / target_name)
+
+
+def quantize_embed_dir(
+    model_dir: Path | str,
+    *,
+    out_dir: Path | str | None = None,
+    in_place: bool = False,
+    embed_keys: list[str] | None = None,
+    validator: Callable[[Path], object] | None = None,
+) -> dict:
+    src_dir = Path(model_dir)
+    if src_dir.is_symlink():
+        raise ValueError(f'モデルディレクトリにシンボリックリンクは使用できません: {src_dir}')
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f'モデルディレクトリが存在しません: {src_dir}')
+    if bool(out_dir is not None) == bool(in_place):
+        raise ValueError('--out-dir と --in-place はどちらか一方のみ指定してください')
+    _reject_symlinks_recursive(src_dir)
+    resolved_src = Path(os.path.realpath(src_dir))
+
+    dst_dir: Path
+    if in_place:
+        dst_dir = src_dir
+    else:
+        dst_dir, resolved_dst = _resolve_output_candidate(Path(out_dir))
+        if _paths_overlap(resolved_src, resolved_dst):
+            raise ValueError(
+                f'入力ディレクトリと出力ディレクトリを重複または親子包含させることはできません: {src_dir} vs {out_dir}'
+            )
+
+    stale_old_shards: list[str] = []
+    with contextlib.ExitStack() as lock_stack:
+        if in_place:
+            lock_stack.enter_context(_acquire_dir_lock(resolved_src))
+
+        index_path = src_dir / 'model.safetensors.index.json'
+        has_index = index_path.exists()
+        if has_index:
+            _ensure_safe_path(index_path, src_dir)
+            index_obj = json.loads(index_path.read_text(encoding='utf-8'))
+            weight_map = index_obj.get('weight_map')
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError('model.safetensors.index.json の weight_map が不正です')
+            for shard in set(weight_map.values()):
+                _validate_rel_shard(shard)
+                _ensure_safe_path(src_dir / shard, src_dir)
+        else:
+            single = src_dir / 'model.safetensors'
+            _ensure_safe_path(single, src_dir)
+            with safe_open(str(single), framework='pt', device='cpu') as f:
+                weight_map = {k: 'model.safetensors' for k in f.keys()}
+            index_obj = None
+
+        if embed_keys:
+            target_keys = list(embed_keys)
+        else:
+            prefixes = find_embed_prefixes_in_names(weight_map.keys())
+            if not prefixes:
+                raise ValueError('変換対象の embed_tokens / embed.weight テンソルが見つかりません')
+            target_keys = [f'{p}.weight' for p in prefixes]
+
+        shards_to_rewrite: dict[str, list[str]] = {}
+        for key in target_keys:
+            prefix = strip_weight_suffix(key)
+            i8_name = f'{prefix}.int8_w32'
+            scale_name = f'{prefix}.int8_w32_scales'
+            if key not in weight_map:
+                if i8_name in weight_map or scale_name in weight_map:
+                    raise ValueError(f'{prefix} は既に int8_w32 形式です')
+                raise KeyError(f'チェックポイントに {key} が存在しません')
+            if i8_name in weight_map or scale_name in weight_map:
+                raise ValueError(f'{key} と既存の int8_w32 テンソルが競合しています')
+            shard = weight_map[key]
+            shards_to_rewrite.setdefault(shard, []).append(key)
+
+        qc_src = src_dir / 'quantization_config.json'
+        has_qc_json = qc_src.exists()
+        if has_qc_json:
+            _ensure_safe_path(qc_src, src_dir)
+        exl3_seed = None if has_qc_json else _read_exl3_config_declaration(src_dir)
+        write_qc_json = has_qc_json or exl3_seed is not None
+
+        shard_rename: dict[str, str] = {}
+        if in_place and has_index:
+            reserved = {p.name for p in src_dir.iterdir()}
+            for old_shard in shards_to_rewrite:
+                new_shard = _fresh_int8_shard_name(old_shard, reserved)
+                reserved.add(new_shard)
+                shard_rename[old_shard] = new_shard
+
+        before_bytes = 0
+        after_bytes = 0
+        converted_summary: list[dict] = []
+        prepared_shards: list[tuple[str, dict[str, torch.Tensor], dict | None]] = []
+
+        for old_shard, keys in shards_to_rewrite.items():
+            src_shard = _ensure_safe_path(src_dir / old_shard, src_dir)
+            out_shard = shard_rename.get(old_shard, old_shard)
+            tensors: dict[str, torch.Tensor] = {}
+            with safe_open(str(src_shard), framework='pt', device='cpu') as f:
+                metadata = f.metadata()
+                for k in f.keys():
+                    tensors[k] = f.get_tensor(k)
+
+            for key in keys:
+                w = tensors.pop(key)
+                prefix = strip_weight_suffix(key)
+                codes, scales = quantize_bf16_to_int8_w32_host(w)
+                validate_int8_w32_pair(codes, scales, prefix)
+                before_bytes += _tensor_byte_size(w)
+                after_bytes += _tensor_byte_size(codes) + _tensor_byte_size(scales)
+                tensors[f'{prefix}.int8_w32'] = codes
+                tensors[f'{prefix}.int8_w32_scales'] = scales
+                del weight_map[key]
+                weight_map[f'{prefix}.int8_w32'] = old_shard
+                weight_map[f'{prefix}.int8_w32_scales'] = old_shard
+                converted_summary.append({
+                    'prefix': prefix,
+                    'shard': out_shard,
+                    'shape': [int(w.shape[0]), int(w.shape[1])],
+                    'codes_bytes': _tensor_byte_size(codes),
+                    'scales_bytes': _tensor_byte_size(scales),
+                    'before_bytes': _tensor_byte_size(w),
+                })
+
+            prepared_shards.append((old_shard, tensors, metadata))
+
+        if shard_rename and weight_map is not None:
+            for tname, mapped in list(weight_map.items()):
+                if mapped in shard_rename:
+                    weight_map[tname] = shard_rename[mapped]
+
+        prepared_for_qc = [
+            (shard_rename.get(old_shard, old_shard), tensors, metadata)
+            for old_shard, tensors, metadata in prepared_shards
+        ]
+
+        index_bytes: bytes | None = None
+        if has_index:
+            meta = index_obj.get('metadata')
+            if isinstance(meta, dict) and isinstance(meta.get('total_size'), int):
+                meta['total_size'] = max(0, meta['total_size'] - before_bytes + after_bytes)
+            index_bytes = (json.dumps(index_obj, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+
+        qc_bytes: bytes | None = None
+        if write_qc_json:
+            qc_bytes = _update_quantization_config_json(
+                qc_src if has_qc_json else None,
+                converted_summary,
+                prepared_for_qc,
+                seed_obj=exl3_seed,
+            )
+
+        if in_place:
+            if has_index:
+                created_new_shards: list[Path] = []
+                tmp_files: list[Path] = []
+                val_dir: Path | None = None
+                qc_bak: Path | None = None
+                committed = False
+                try:
+                    for old_shard, tensors, metadata in prepared_shards:
+                        old_shard_path = _ensure_safe_path(src_dir / old_shard, src_dir)
+                        old_mode = stat.S_IMODE(old_shard_path.stat().st_mode)
+                        new_shard_path = src_dir / shard_rename[old_shard]
+                        tmp_shard = _stage_safetensors_file(new_shard_path, tensors, metadata, mode=old_mode)
+                        tmp_files.append(tmp_shard)
+                        created_new_shards.append(new_shard_path)
+                        os.replace(tmp_shard, new_shard_path)
+                        tmp_files.remove(tmp_shard)
+
+                    tmp_qc: Path | None = None
+                    if qc_bytes is not None:
+                        qc_mode = stat.S_IMODE(qc_src.stat().st_mode) if has_qc_json else None
+                        tmp_qc = _stage_bytes_file(qc_src, qc_bytes, mode=qc_mode)
+                        tmp_files.append(tmp_qc)
+
+                    idx_mode = stat.S_IMODE(index_path.stat().st_mode)
+                    assert index_bytes is not None
+                    tmp_idx = _stage_bytes_file(index_path, index_bytes, mode=idx_mode)
+                    tmp_files.append(tmp_idx)
+
+                    if validator is not None:
+                        val_dir = Path(tempfile.mkdtemp(prefix='.validate.tmp.', dir=str(src_dir)))
+                        excluded = set(shards_to_rewrite.keys()) | {'model.safetensors.index.json', 'quantization_config.json'}
+                        overrides: list[tuple[Path, str]] = [(tmp_idx, 'model.safetensors.index.json')]
+                        if tmp_qc is not None:
+                            overrides.append((tmp_qc, 'quantization_config.json'))
+                        _populate_validation_view(
+                            src_dir,
+                            val_dir,
+                            excluded_files=excluded,
+                            staged_overrides=overrides,
+                        )
+                        validator(val_dir)
+                        try:
+                            _rmtree_force(val_dir)
+                        finally:
+                            val_dir = None
+
+                    if tmp_qc is not None:
+                        if has_qc_json:
+                            qc_bak = _create_backup_file(qc_src)
+                        os.replace(tmp_qc, qc_src)
+                        tmp_files.remove(tmp_qc)
+                    os.replace(tmp_idx, index_path)
+                    committed = True
+                    tmp_files.remove(tmp_idx)
+                except BaseException:
+                    if val_dir is not None:
+                        try:
+                            _rmtree_force(val_dir)
+                        except BaseException:
+                            pass
+                    for p in tmp_files:
+                        p.unlink(missing_ok=True)
+                    disk_referenced_shards: set[str] = set()
+                    if index_path.exists():
+                        try:
+                            disk_idx = json.loads(index_path.read_text(encoding='utf-8'))
+                            disk_wm = disk_idx.get('weight_map') if isinstance(disk_idx, dict) else None
+                            if isinstance(disk_wm, dict):
+                                disk_referenced_shards = {v for v in disk_wm.values() if isinstance(v, str)}
+                        except Exception:
+                            disk_referenced_shards = {p.name for p in created_new_shards}
+                    already_committed = committed or any(
+                        new_p.name in disk_referenced_shards for new_p in created_new_shards
+                    )
+                    _reconcile_qc_backup(
+                        qc_src,
+                        qc_bak,
+                        has_qc_json=has_qc_json,
+                        already_committed=already_committed,
+                    )
+                    if not already_committed:
+                        for new_p in created_new_shards:
+                            if new_p.name not in disk_referenced_shards:
+                                new_p.unlink(missing_ok=True)
+                    raise
+
+                if qc_bak is not None:
+                    try:
+                        qc_bak.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                for old_shard in shards_to_rewrite:
+                    try:
+                        (src_dir / old_shard).unlink()
+                    except OSError as exc:
+                        stale_old_shards.append(old_shard)
+                        warnings.warn(
+                            f'切替完了後に不要な旧シャード {old_shard} を削除できませんでした: {exc}',
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+            else:
+                old_shard, tensors, metadata = prepared_shards[0]
+                src_shard = _ensure_safe_path(src_dir / old_shard, src_dir)
+                shard_mode = stat.S_IMODE(src_shard.stat().st_mode)
+                tmp_files = []
+                val_dir = None
+                backup_shard: Path | None = None
+                qc_bak = None
+                committed = False
+                try:
+                    tmp_shard = _stage_safetensors_file(src_shard, tensors, metadata, mode=shard_mode)
+                    tmp_files.append(tmp_shard)
+                    tmp_qc = None
+                    if qc_bytes is not None:
+                        qc_mode = stat.S_IMODE(qc_src.stat().st_mode) if has_qc_json else None
+                        tmp_qc = _stage_bytes_file(qc_src, qc_bytes, mode=qc_mode)
+                        tmp_files.append(tmp_qc)
+
+                    if validator is not None:
+                        val_dir = Path(tempfile.mkdtemp(prefix='.validate.tmp.', dir=str(src_dir)))
+                        excluded = {old_shard, 'quantization_config.json'}
+                        overrides = [(tmp_shard, old_shard)]
+                        if tmp_qc is not None:
+                            overrides.append((tmp_qc, 'quantization_config.json'))
+                        _populate_validation_view(
+                            src_dir,
+                            val_dir,
+                            excluded_files=excluded,
+                            staged_overrides=overrides,
+                        )
+                        validator(val_dir)
+                        try:
+                            _rmtree_force(val_dir)
+                        finally:
+                            val_dir = None
+
+                    backup_shard = _create_backup_file(src_shard)
+                    if tmp_qc is not None:
+                        if has_qc_json:
+                            qc_bak = _create_backup_file(qc_src)
+                        os.replace(tmp_qc, qc_src)
+                        tmp_files.remove(tmp_qc)
+                    os.replace(tmp_shard, src_shard)
+                    committed = True
+                    tmp_files.remove(tmp_shard)
+                except BaseException:
+                    if val_dir is not None:
+                        try:
+                            _rmtree_force(val_dir)
+                        except BaseException:
+                            pass
+                    for p in tmp_files:
+                        p.unlink(missing_ok=True)
+                    shard_switched_on_disk = False
+                    if src_shard.exists():
+                        try:
+                            with safe_open(str(src_shard), framework='pt', device='cpu') as f_disk:
+                                disk_keys = set(f_disk.keys())
+                            shard_switched_on_disk = any(
+                                f'{strip_weight_suffix(k)}.int8_w32' in disk_keys
+                                for k in target_keys
+                            )
+                        except Exception:
+                            shard_switched_on_disk = committed
+                    already_committed = committed or shard_switched_on_disk
+                    _reconcile_qc_backup(
+                        qc_src,
+                        qc_bak,
+                        has_qc_json=has_qc_json,
+                        already_committed=already_committed,
+                    )
+                    if backup_shard is not None:
+                        backup_shard.unlink(missing_ok=True)
+                    raise
+
+                for bak in (qc_bak, backup_shard):
+                    if bak is not None:
+                        try:
+                            bak.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+        else:
+            proc_umask = _current_umask()
+            dst_dir.parent.mkdir(parents=True, exist_ok=True)
+            stage_dir = Path(tempfile.mkdtemp(prefix=f'.{dst_dir.name}.tmp.', dir=str(dst_dir.parent)))
+            try:
+                os.chmod(stage_dir, _new_dir_mode())
+                for entry in src_dir.iterdir():
+                    if entry.is_dir():
+                        if entry.name == '__pycache__':
+                            continue
+                        _copy_tree_respecting_umask(entry, stage_dir / entry.name, umask=proc_umask)
+                        continue
+                    if entry.name in ('model.safetensors.index.json', 'quantization_config.json'):
+                        continue
+                    if entry.name in shards_to_rewrite:
+                        continue
+                    _copy_or_link_file(
+                        entry,
+                        stage_dir / entry.name,
+                        allow_hardlink=entry.suffix == '.safetensors',
+                        umask=proc_umask,
+                    )
+                for shard, tensors, metadata in prepared_shards:
+                    tmp_shard = _stage_safetensors_file(stage_dir / shard, tensors, metadata)
+                    os.replace(tmp_shard, stage_dir / shard)
+                if qc_bytes is not None:
+                    tmp_qc = _stage_bytes_file(stage_dir / 'quantization_config.json', qc_bytes)
+                    os.replace(tmp_qc, stage_dir / 'quantization_config.json')
+                if index_bytes is not None:
+                    tmp_idx = _stage_bytes_file(stage_dir / 'model.safetensors.index.json', index_bytes)
+                    os.replace(tmp_idx, stage_dir / 'model.safetensors.index.json')
+                if validator is not None:
+                    validator(stage_dir)
+                if dst_dir.is_symlink() or dst_dir.exists():
+                    raise ValueError(f'出力ディレクトリが既に存在します: {dst_dir}')
+                stage_dir.rename(dst_dir)
+            except BaseException:
+                _rmtree_force(stage_dir)
+                raise
+
+    return {
+        'model_dir': str(dst_dir),
+        'before_bytes': before_bytes,
+        'after_bytes': after_bytes,
+        'tensors': converted_summary,
+        'stale_old_shards': stale_old_shards,
+    }

@@ -25,6 +25,8 @@ enum class QuantLayout : uint8_t {
     MXFP4_E2M1_BLOCK32_V1,
     MXFP4_SCALE_E8M0_PER_ROW_BLOCK32_V1,
     EXL3_TRELLIS_V1,
+    INT8_W32_ROW_MAJOR_V1,
+    INT8_W32_SCALE_FP16_PER_ROW_BLOCK32_V1,
 };
 
 struct QuantDescriptor {

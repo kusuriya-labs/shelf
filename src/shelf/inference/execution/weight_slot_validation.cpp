@@ -53,7 +53,7 @@ Status validate_host_weight_slot(const ::shelf::runtime::WeightSlot& s, size_t i
                     .c_str(),
                 __FILE__, __LINE__);
         }
-        if (s.k_padded != s.cols || (s.cols & 127u) != 0u) {
+        if (s.k_padded != s.cols || (s.cols & 31u) != 0u) {
             return Status::invalid_argument(
                 ("int8 w32 weight table slot k_padded invalid: index " + std::to_string(index))
                     .c_str(),

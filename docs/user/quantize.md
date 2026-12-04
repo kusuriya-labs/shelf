@@ -40,11 +40,23 @@ python tools/quantize/shelf_quantize.py convert \
   --work /path/to/work --bpw 4.0 --threads 8
 ```
 
-既定の calibration データと seed 0 を使用する。必要に応じて `--calibration`、`--cal-rows`、`--cal-cols`、`--seed` を指定できる。指定した `--bpw` は主な重みの目標であり、すべての tensor が同じ bit 幅になるわけではない。変換後に形式検査（`validate_exl3.py`）が実行され、成功すると出力先に `quantize_report.json` が作られる。後から形式だけを検査するには次を実行する。
+既定の calibration データと seed 0 を使用する。必要に応じて `--calibration`、`--cal-rows`、`--cal-cols`、`--seed` を指定できる。指定した `--bpw` は主な重みの目標であり、すべての tensor が同じ bit 幅になるわけではない。`--embed-quant int8_w32`（既定）では `embed_tokens` を事前量子化 INT8 W32（`.int8_w32` + `.int8_w32_scales`、約 1.0625 B/elem）として保存し、`--embed-quant bf16` を指定すると従来の BF16 形式で保存する。変換後に形式検査（`validate_exl3.py`）が実行され、成功すると出力先に `quantize_report.json` が作られる。後から形式だけを検査するには次を実行する。
 
 ```bash
 python tools/quantize/shelf_quantize.py validate /path/to/output
 ```
+
+### 既存モデルの `embed_tokens` 高速 INT8 W32 変換（`shelf_quantize.py quantize-embed`）
+
+既存の BF16 `embed_tokens` / `embed.weight` を持つチェックポイント（EXL3-INT8 / FP8 / BF16）に対して、再量子化なしで対象シャードと `model.safetensors.index.json` のみを高速に変換・原子的置換する。
+
+```bash
+python tools/quantize/shelf_quantize.py quantize-embed --model /path/to/model --out-dir /path/to/out
+python tools/quantize/shelf_quantize.py quantize-embed --model /path/to/model --in-place
+```
+
+- `--out-dir`: 未変更シャードをハードリンク（ファイルシステムを跨ぐ場合はコピー）で再利用し、対象シャードのみ書き換えて新規ディレクトリへ出力する。
+- `--in-place`: 対象シャードおよび `model.safetensors.index.json` のみを一時ファイル経由で原子的置換する。
 
 主な線形層を交互幅で量子化するには `--bpw 2.5`、`--bpw 3.5`、`--bpw 4.5` のいずれかを指定する。例えば 3.5 bpw のタイルには 3 ビットと 4 ビットのシンボルが各 128 個入る。出力ヘッドや量子化対象外の重みを含む配布ファイル全体の平均は異なる。
 

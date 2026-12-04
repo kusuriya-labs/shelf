@@ -602,6 +602,10 @@ Status materialize_rank_local_canonical(
             st = materialize_quant(QuantFormatId::Mxfp4Finegrained, partition, global,
                                    local_shape, k_axis, owned);
             break;
+        case QuantizedEncoding::Int8W32:
+            st = materialize_quant(QuantFormatId::Int8W32, partition, global,
+                                   local_shape, k_axis, owned);
+            break;
         case QuantizedEncoding::Exl3:
             st = materialize_exl3(partition, global, local_shape, k_axis, owned);
             break;

@@ -5,6 +5,7 @@ import torch
 import numpy as np
 from ..model.config import Config
 from . import Module
+from .embedding import dequantize_int8_w32_tensor
 from .quant import LinearFP16, LinearEXL3
 from .quant.exl3_lib import quantize_exl3, quantize_exl3_batch
 from ..ext import exllamav3_ext as ext
@@ -220,6 +221,61 @@ class Linear(Module):
                     if bias is not None:
                         bias = (bias.float() * self.weight_scale).to(bias.dtype)
 
+            self.inner = LinearFP16(
+                self.in_features,
+                self.out_features,
+                weight,
+                bias,
+                self.full_in_features,
+                self.full_out_features,
+                self.first_in_feature,
+                self.first_out_feature,
+                self.out_dtype,
+                key = self.key
+            )
+            if self.is_sliced:
+                self.inner.swap_device = self.device
+                self.inner.unswap_cpu()
+            self.quant_type = "fp16"
+            return True
+
+        elif (
+            isinstance(key, str)
+            and (
+                self.config.stc.has_tensor(key + ".int8_w32")
+                or self.config.stc.has_tensor(key + ".int8_w32_scales")
+            )
+        ):
+            self.used_alt_key = key == self.alt_key
+            dev = "cpu" if self.is_sliced else self.device
+            pad1 = (self.out_features,) if not self.is_sliced else None
+            expected = (
+                (self.out_features_unpadded, self.in_features_unpadded)
+                if not self.is_sliced
+                else None
+            )
+            weight = dequantize_int8_w32_tensor(
+                self.config.stc,
+                key,
+                dev,
+                out_dtype = torch.half,
+                expected_shape = expected,
+            )
+            if self.transposed_load:
+                weight = weight.T
+            weight = weight.contiguous() if self.is_sliced else self.pad_out(weight.contiguous())
+            bias = self.config.stc.get_tensor(
+                key + ".bias",
+                dev,
+                float2half = True,
+                optional = True,
+                pad_to = pad1,
+                no_defer = True,
+            )
+            if self.weight_scale != 1.0:
+                weight = (weight.float() * self.weight_scale).to(weight.dtype)
+                if bias is not None:
+                    bias = (bias.float() * self.weight_scale).to(bias.dtype)
             self.inner = LinearFP16(
                 self.in_features,
                 self.out_features,

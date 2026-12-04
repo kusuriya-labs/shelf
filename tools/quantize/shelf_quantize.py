@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 QUANT = Path(__file__).resolve().parent
@@ -15,6 +16,7 @@ EXT = QUANT / 'exl3_int8'
 sys.path.insert(0, str(QUANT))
 sys.path.insert(0, str(EXT))
 from build_ext import resolve_backend, verify_extension
+from embed_int8_w32 import quantize_embed_dir
 
 
 def run(*args, env=None):
@@ -59,6 +61,28 @@ def _effective_backend(cli_backend):
         return cli_backend
     env_val = os.environ.get('EXL3_BACKEND')
     return env_val.strip().lower() if env_val and env_val.strip() else 'auto'
+
+
+def _has_exl3_declaration(model_dir: Path) -> bool:
+    for fname in ('config.json', 'quantization_config.json'):
+        p = model_dir / fname
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            obj = json.loads(p.read_text(encoding='utf-8'))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        candidates = [obj] if fname == 'quantization_config.json' else [
+            obj.get('quantization_config'),
+            (obj.get('text_config') or {}).get('quantization_config')
+            if isinstance(obj.get('text_config'), dict) else None,
+        ]
+        for cand in candidates:
+            if isinstance(cand, dict) and str(cand.get('quant_method', '')).lower() in ('exl3', 'exl3_int8'):
+                return True
+    return False
 
 
 def _validate_conversion_dirs(model_dir, work_dir, out_dir):
@@ -115,6 +139,8 @@ def convert(args):
         cmd.append('--no-checkpoint')
     run(*cmd, env=env)
     normalize_gdn_weights(args.output)
+    if args.embed_quant == 'int8_w32':
+        quantize_embed_dir(args.output, in_place=True)
     if args.ngram != 'none':
         with tempfile.TemporaryDirectory(prefix='shelf-ngram-', dir=args.work) as temp:
             target = Path(temp) / 'bundle'
@@ -128,6 +154,7 @@ def convert(args):
     run(sys.executable, QUANT / 'validate_exl3.py', args.output)
     report = {'model': str(args.model.resolve()), 'output': str(args.output.resolve()),
               'work': str(args.work.resolve()), 'bpw': args.bpw, 'ngram': args.ngram,
+              'embed_quant': args.embed_quant,
               'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
               'heat_alloc': args.heat_alloc, 'expert_heat': str(args.expert_heat) if args.expert_heat else None,
               'ngram_model_family': args.ngram_model_family, 'threads': args.threads,
@@ -166,11 +193,13 @@ def main():
     sub = p.add_subparsers(dest='command', required=True)
     build = sub.add_parser('build-ext', help='ROCm / CUDA 拡張をビルドして検証')
     build.add_argument('--backend', choices=['auto', 'rocm', 'cuda'], default=None)
-    c = sub.add_parser('convert', help='モデルを量子化して検証')
+    c = sub.add_parser('convert', aliases=['quantize'], help='モデルを量子化して検証')
     c.add_argument('--backend', choices=['auto', 'rocm', 'cuda'], default=None)
     for name in ('model', 'output', 'work'):
         c.add_argument('--' + name, type=Path, required=True)
     c.add_argument('--bpw', type=float, required=True)
+    c.add_argument('--embed-quant', choices=('int8_w32', 'bf16'), default='int8_w32',
+                   help='embed_tokens の保存形式 (既定: int8_w32)')
     c.add_argument('--projection-bpw', metavar='射影=bpw', action='append', default=[],
                    help='gate、up、down のレートを個別に指定。繰り返し指定できます')
     c.add_argument('--rowblk-mixed', action='store_true', help='128 出力行ごとに再構成誤差でビットを配分')
@@ -208,6 +237,13 @@ def main():
     q.add_argument('--context', type=int, default=256)
     q.add_argument('--device', type=int, default=0)
     q.add_argument('--bench', type=Path, default=ROOT / 'build/shelf-bench')
+    qe = sub.add_parser('quantize-embed', help='既存モデルの embed_tokens を int8_w32 へ事前量子化')
+    qe.add_argument('model_pos', nargs='?', type=Path, help='モデルディレクトリ')
+    qe.add_argument('--model', dest='model', type=Path, help='モデルディレクトリ')
+    qe_dst = qe.add_mutually_exclusive_group(required=True)
+    qe_dst.add_argument('--out-dir', type=Path, help='出力ディレクトリ (他シャードはハードリンクで再利用)')
+    qe_dst.add_argument('--in-place', action='store_true', help='対象シャードを原子的置換で直接更新')
+    qe.add_argument('--no-validate', action='store_true', help='変換後の検証を省略')
     args = p.parse_args()
     if args.command == 'build-ext':
         requested_backend = _effective_backend(args.backend)
@@ -219,10 +255,38 @@ def main():
         distill(args)
     elif args.command == 'validate':
         run(sys.executable, QUANT / 'validate_exl3.py', args.bundle)
-    elif args.command == 'convert':
+    elif args.command in ('convert', 'quantize'):
         if args.threads < 1 or args.seed < 0 or (args.shard_size is not None and args.shard_size < 1):
             p.error('threads と shard-size は正数、seed は 0 以上にしてください')
         convert(args)
+    elif args.command == 'quantize-embed':
+        model_arg = args.model or args.model_pos
+        if not model_arg:
+            p.error('quantize-embed には --model または位置引数でモデルディレクトリを指定してください')
+        validator_fn = None
+        if not args.no_validate:
+            from validate_exl3 import validate
+            require_exl3 = _has_exl3_declaration(Path(model_arg))
+            validator_fn = lambda d: validate(d, require_exl3=require_exl3)
+        t0 = time.monotonic()
+        res = quantize_embed_dir(
+            model_arg,
+            out_dir=args.out_dir,
+            in_place=args.in_place,
+            validator=validator_fn,
+        )
+        elapsed = time.monotonic() - t0
+        if res.get('stale_old_shards'):
+            print(
+                f"警告: 切替完了後に不要な旧シャードの削除に失敗しました: {res['stale_old_shards']}",
+                file=sys.stderr,
+            )
+        before_mb = res['before_bytes'] / (1024 * 1024)
+        after_mb = res['after_bytes'] / (1024 * 1024)
+        print(
+            f"quantize-embed 完了: {res['model_dir']} "
+            f"({before_mb:.1f} MiB -> {after_mb:.1f} MiB, {elapsed:.2f}s)"
+        )
     else:
         quality(args)
 

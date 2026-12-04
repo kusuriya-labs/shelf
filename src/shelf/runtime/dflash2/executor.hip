@@ -1773,6 +1773,56 @@ Status dflash2_forward_and_select_cached(
                                        block_rows, anchor_token, output_draft_tokens, stream);
 }
 
+namespace {
+
+Status launch_target_noise_embedding(
+    const DFlash2Executor& executor,
+    const shelf::weights::MatrixWeight& embed,
+    const int32_t* token_ids,
+    bf16_t* output,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t hidden,
+    hipStream_t stream,
+    const char* context_tag) {
+    hipError_t err = hipSuccess;
+    if (embed.encoding == shelf::weights::MatrixEncoding::Bf16) {
+        if (executor.target_embed_shards.count != 0u) {
+            err = shelf::kernel::launch_embedding_shards_bf16(
+                executor.target_embed_shards, token_ids, output, rows, hidden, hidden, stream);
+        } else {
+            err = shelf::kernel::launch_embedding_bf16(
+                static_cast<const bf16_t*>(shelf::weights::matrix_payload(embed)), token_ids,
+                output, rows, vocab, hidden, hidden, nullptr, stream);
+        }
+    } else if (embed.encoding == shelf::weights::MatrixEncoding::Int8W32) {
+        if (executor.target_embed_shards.count != 0u) {
+            err = shelf::kernel::launch_embedding_shards_int8_w32(
+                executor.target_embed_shards, token_ids, output, rows, hidden, hidden, stream);
+        } else {
+            const void* codes = embed.host_resident
+                ? embed.host_codes
+                : (embed.codes.ndim() != 0u ? embed.codes.data<void>() : nullptr);
+            const void* scales = embed.host_resident
+                ? embed.host_scales
+                : (embed.scales.ndim() != 0u ? embed.scales.data<void>() : nullptr);
+            err = shelf::kernel::launch_embedding_int8_w32(
+                static_cast<const int8_t*>(codes),
+                static_cast<const shelf::fp16_t*>(scales),
+                token_ids, output, rows, vocab, hidden, hidden, nullptr, stream);
+        }
+    } else {
+        return Status::unsupported("dflash2 target embed_tokens encoding is not supported",
+                                   __FILE__, __LINE__);
+    }
+    if (err != hipSuccess) {
+        return Status::hip_error(context_tag, hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+}  // namespace
+
 Status dflash2_prepare_noise_embedding(
     DFlash2Executor& executor,
     int32_t anchor_token,
@@ -1809,25 +1859,9 @@ Status dflash2_prepare_noise_embedding(
 
     const int32_t* token_ids = executor.noise_token_ids.data<int32_t>();
     bf16_t* output = executor.noise_embedding.data<bf16_t>();
-    if (embed.encoding == shelf::weights::MatrixEncoding::Bf16) {
-        if (executor.target_embed_shards.count != 0u) {
-        err = shelf::kernel::launch_embedding_shards_bf16(
-            executor.target_embed_shards, token_ids, output, block_rows, hidden, hidden,
-            stream);
-    } else {
-        err = shelf::kernel::launch_embedding_bf16(
-            static_cast<const bf16_t*>(shelf::weights::matrix_payload(embed)), token_ids,
-            output, block_rows, vocab, hidden, hidden, nullptr, stream);
-    }
-    } else {
-        return Status::unsupported("dflash2 target embed_tokens encoding is not supported",
-                                   __FILE__, __LINE__);
-    }
-    if (err != hipSuccess) {
-        return Status::hip_error("dflash2 noise embedding launch", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    return launch_target_noise_embedding(
+        executor, embed, token_ids, output, block_rows, vocab, hidden, stream,
+        "dflash2 noise embedding launch");
 }
 
 namespace {
@@ -2074,26 +2108,11 @@ Status enqueue_proposal(
     }
 
     const shelf::weights::MatrixWeight& embed = *executor.target_embed_tokens;
-    if (embed.encoding != shelf::weights::MatrixEncoding::Bf16) {
-        return Status::unsupported("dflash2 target embed_tokens encoding is not supported",
-                                   __FILE__, __LINE__);
-    }
-    if (executor.target_embed_shards.count != 0u) {
-        err = shelf::kernel::launch_embedding_shards_bf16(
-            executor.target_embed_shards, executor.noise_token_ids.data<int32_t>(),
-            executor.noise_embedding.data<bf16_t>(), stage.total_rows, hidden, hidden,
-            stream);
-    } else {
-        err = shelf::kernel::launch_embedding_bf16(
-            static_cast<const bf16_t*>(shelf::weights::matrix_payload(embed)),
-            executor.noise_token_ids.data<int32_t>(),
-            executor.noise_embedding.data<bf16_t>(), stage.total_rows, vocab, hidden, hidden,
-            nullptr, stream);
-    }
-    if (err != hipSuccess) {
-        return Status::hip_error("dflash2 batch noise embedding launch", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
-    }
+    Status embed_status = launch_target_noise_embedding(
+        executor, embed, executor.noise_token_ids.data<int32_t>(),
+        executor.noise_embedding.data<bf16_t>(), stage.total_rows, vocab, hidden, stream,
+        "dflash2 batch noise embedding launch");
+    if (!embed_status.ok()) return embed_status;
 
     Status st = dflash2_forward_backbone_cached_batch(
         executor, descriptor_ptr, stage, executor.noise_embedding.data<bf16_t>(),

@@ -61,6 +61,26 @@ __global__ void dspark_embed(const bf16_t* embedding, const bf16_t* embed_norm, 
     for (int i = threadIdx.x; i < hidden; i += threads) x[i] = encode(value(embedding[i]) * scale * value(embed_norm[i]));
 }
 
+__global__ void dspark_embed_int8_w32(const std::int8_t* codes, const fp16_t* scales,
+                                      const bf16_t* embed_norm, const bf16_t* mask, bf16_t* x) {
+    __shared__ float scratch[threads / 32];
+    const int row = blockIdx.x;
+    if (row) {
+        for (int i = threadIdx.x; i < hidden; i += threads) x[row * hidden + i] = mask[i];
+        return;
+    }
+    float squares = 0.f;
+    for (int i = threadIdx.x; i < hidden; i += threads) {
+        const float v = static_cast<float>(codes[i]) * static_cast<float>(scales[i >> 5].value);
+        squares += v * v;
+    }
+    const float scale = rsqrtf(block_sum(squares, scratch) / hidden + eps);
+    for (int i = threadIdx.x; i < hidden; i += threads) {
+        const float v = static_cast<float>(codes[i]) * static_cast<float>(scales[i >> 5].value);
+        x[i] = encode(v * scale * value(embed_norm[i]));
+    }
+}
+
 // First layer: residual = x, h = rms(x). Later layers: s = x + residual, residual = bf16(s), h = rms(s).
 template <bool first>
 __global__ void dspark_add_rms(const float* x_f, const bf16_t* x_b, bf16_t* residual, const float* weight, bf16_t* h) {
@@ -587,8 +607,16 @@ Status DSpark::propose(std::uint32_t anchor, int c, const bf16_t* previous, std:
     if (!device.ok()) return device.status();
     auto& w = work_;
     const int T = positions_;
-    dspark_embed<<<block, threads, 0, stream_>>>(target_->embedding().bf16.data<bf16_t>() + static_cast<std::size_t>(anchor) * hidden,
-                                                 target_->embed_norm(), mask_embed_, w.x);
+    if (target_->embedding().encoding == weights::MatrixEncoding::Int8W32) {
+        const std::size_t blocks = static_cast<std::size_t>(hidden >> 5);
+        dspark_embed_int8_w32<<<block, threads, 0, stream_>>>(
+            target_->embedding().codes.data<std::int8_t>() + static_cast<std::size_t>(anchor) * hidden,
+            target_->embedding().scales.data<fp16_t>() + static_cast<std::size_t>(anchor) * blocks,
+            target_->embed_norm(), mask_embed_, w.x);
+    } else {
+        dspark_embed<<<block, threads, 0, stream_>>>(target_->embedding().bf16.data<bf16_t>() + static_cast<std::size_t>(anchor) * hidden,
+                                                     target_->embed_norm(), mask_embed_, w.x);
+    }
     dspark_mix<<<1, threads, 0, stream_>>>(previous, alpha_ + layers * taps, m_norm_, w.feature);
     for (int l = 0; l < layers; ++l) {
         const auto& layer = layer_[l];

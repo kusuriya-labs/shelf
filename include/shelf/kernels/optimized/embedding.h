@@ -9,6 +9,8 @@ namespace shelf::kernel {
 
 inline constexpr const char* kEmbeddingBf16Symbol =
     "shelf_embedding_bf16";
+inline constexpr const char* kEmbeddingInt8W32Symbol =
+    "shelf_embedding_int8_w32";
 
 inline constexpr uint32_t kEmbeddingThreads = 256u;
 
@@ -24,6 +26,23 @@ struct EmbeddingBf16Args {
     uint32_t vocab_offset = 0;
     uint32_t partial_vocab = 0;
 };
+
+struct EmbeddingInt8W32Args {
+    const int8_t* codes = nullptr;
+    const fp16_t* scales = nullptr;
+    const int32_t* token_ids = nullptr;
+    bf16_t* output = nullptr;
+    uint32_t* error_word = nullptr;
+    uint32_t rows = 0;
+    uint32_t vocab_size = 0;
+    uint32_t hidden_size = 0;
+    uint32_t output_row_stride = 0;
+    uint32_t vocab_offset = 0;
+    uint32_t partial_vocab = 0;
+};
+
+static_assert(sizeof(EmbeddingInt8W32Args) == 64);
+static_assert(alignof(EmbeddingInt8W32Args) == 8);
 
 static_assert(sizeof(EmbeddingBf16Args) == 56);
 static_assert(alignof(EmbeddingBf16Args) == 8);
@@ -50,10 +69,25 @@ hipError_t launch_embedding_bf16(
     hipStream_t stream,
     uint32_t vocab_offset = 0u,
     uint32_t partial_vocab = 0u);
-// One vocabulary shard of a lookup table. The tables are page-locked host
-// buffers, so the kernel reads them over the bus.
+
+hipError_t launch_embedding_int8_w32(
+    const int8_t* codes,
+    const fp16_t* scales,
+    const int32_t* token_ids,
+    bf16_t* output,
+    uint32_t rows,
+    uint32_t vocab_size,
+    uint32_t hidden_size,
+    uint32_t output_row_stride,
+    uint32_t* error_word,
+    hipStream_t stream,
+    uint32_t vocab_offset = 0u,
+    uint32_t partial_vocab = 0u);
+
 struct EmbeddingShardRef {
     const bf16_t* table = nullptr;
+    const int8_t* int8_codes = nullptr;
+    const fp16_t* int8_scales = nullptr;
     uint32_t vocab_offset = 0;
     uint32_t rows = 0;
 };
@@ -65,10 +99,16 @@ struct EmbeddingShardTable {
     uint32_t count = 0;
 };
 
-// Looks rows up across every shard. A token outside all shards writes zeros.
-// Used where one consumer needs the whole vocabulary while each rank keeps
-// only its shard.
 hipError_t launch_embedding_shards_bf16(
+    const EmbeddingShardTable& shards,
+    const int32_t* token_ids,
+    bf16_t* output,
+    uint32_t rows,
+    uint32_t hidden_size,
+    uint32_t output_row_stride,
+    hipStream_t stream);
+
+hipError_t launch_embedding_shards_int8_w32(
     const EmbeddingShardTable& shards,
     const int32_t* token_ids,
     bf16_t* output,

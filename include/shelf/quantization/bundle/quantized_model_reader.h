@@ -63,6 +63,8 @@ class QuantizedModelReader {
     // Resolves a logical tensor (after alias resolution) to its physical bytes.
     Result<QuantizedTensorView> resolve(const std::string& logical_name) const;
 
+    bool has_tensor(const std::string& logical_name) const;
+
     // Enumerates all logical tensor names in stable (lexical) order.
     Result<std::vector<std::string>> list_logical_tensors() const;
 

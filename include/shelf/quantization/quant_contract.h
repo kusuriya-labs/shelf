@@ -37,6 +37,8 @@ inline const char* canonical_layout_name(manifest::QuantizedEncoding enc) {
         case manifest::QuantizedEncoding::Exl3: return manifest::kExl3LayoutName;
         case manifest::QuantizedEncoding::Fp8PerChannel:
             return manifest::kFp8PerChannelLayoutName;
+        case manifest::QuantizedEncoding::Int8W32:
+            return manifest::kInt8W32LayoutName;
     }
     return "";
 }
@@ -227,8 +229,12 @@ inline Status validate_payload_contract(const QuantizedTensorDescriptor& desc) {
     }
 
     const QuantPayloadRef* codes = find_payload(desc, QuantPayloadRole::Codes);
-    if (codes->dtype != QuantScalarType::U8) {
-        return Status::invalid_argument("codes payload dtype is not U8", __FILE__, __LINE__);
+    const QuantScalarType expected_codes_dtype =
+        (desc.quant.encoding == manifest::QuantizedEncoding::Int8W32)
+            ? QuantScalarType::I8
+            : QuantScalarType::U8;
+    if (codes->dtype != expected_codes_dtype) {
+        return Status::invalid_argument("codes payload dtype mismatch", __FILE__, __LINE__);
     }
     std::vector<uint64_t> expected_codes_shape(
         desc.logical_shape.begin(), desc.logical_shape.end());
@@ -290,6 +296,8 @@ inline bool weight_block_supported(
             return block.k == kFp8ScaleBlockK || block.k == kFp8ScaleBlockK / 2u;
         case manifest::QuantizedEncoding::Mxfp4:
             return block.k == kMxfp4ScaleBlockK;
+        case manifest::QuantizedEncoding::Int8W32:
+            return block.k == kInt8W32ScaleBlockK;
         case manifest::QuantizedEncoding::Exl3:
             return false;
         case manifest::QuantizedEncoding::Fp8PerChannel:

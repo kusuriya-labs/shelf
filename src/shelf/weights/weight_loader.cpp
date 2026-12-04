@@ -40,8 +40,9 @@ float bf16_bits_to_f32(std::uint16_t bits) {
 
 // Host-side conversion for the lm_head. The source is the mmap'd checkpoint row, so
 // quantizing here keeps the BF16 payload off the device entirely.
-void quantize_bf16_to_int8_w32_host(const void* src, std::uint64_t rows, std::uint64_t k,
-                                   std::uint8_t* codes, shelf::fp16_t* scales) {
+Status quantize_bf16_to_int8_w32_host(const std::string& name, const void* src, std::uint64_t rows,
+                                     std::uint64_t k, std::uint8_t* codes,
+                                     shelf::fp16_t* scales) {
     const auto* in = static_cast<const shelf::bf16_t*>(src);
     const std::uint64_t blocks = k / kInt8W32Block;
     for (std::uint64_t r = 0; r < rows; ++r) {
@@ -50,13 +51,28 @@ void quantize_bf16_to_int8_w32_host(const void* src, std::uint64_t rows, std::ui
             float values[kInt8W32Block];
             float amax = 0.0f;
             for (std::uint32_t i = 0; i < kInt8W32Block; ++i) {
-                values[i] = bf16_bits_to_f32(row[b * kInt8W32Block + i].data);
-                amax = std::max(amax, std::fabs(values[i]));
+                const float val = bf16_bits_to_f32(row[b * kInt8W32Block + i].data);
+                if (!std::isfinite(val)) {
+                    return Status::invalid_argument(
+                        ("int8_w32 quantization encountered non-finite input: " + name).c_str(),
+                        __FILE__, __LINE__);
+                }
+                values[i] = val;
+                amax = std::max(amax, std::fabs(val));
             }
             const float raw = amax > 0.0f ? amax / kInt8W32Max : 1.0f;
             const shelf::fp16_t stored =
                 shelf::f32_to_fp16(amax > 0.0f ? std::max(raw, kInt8W32MinScale) : 1.0f);
-            const float inv = 1.0f / shelf::fp16_to_f32(stored);
+            const float stored_f32 = shelf::fp16_to_f32(stored);
+            std::uint16_t stored_bits = 0u;
+            std::memcpy(&stored_bits, &stored.value, sizeof(stored_bits));
+            if ((stored_bits & 0x7C00u) == 0x7C00u || !std::isfinite(stored_f32) ||
+                stored_f32 <= 0.0f) {
+                return Status::invalid_argument(
+                    ("int8_w32 quantization scale overflowed FP16: " + name).c_str(),
+                    __FILE__, __LINE__);
+            }
+            const float inv = 1.0f / stored_f32;
             scales[r * blocks + b] = stored;
             std::uint8_t* out = codes + r * k + b * kInt8W32Block;
             for (std::uint32_t i = 0; i < kInt8W32Block; ++i) {
@@ -67,6 +83,7 @@ void quantize_bf16_to_int8_w32_host(const void* src, std::uint64_t rows, std::ui
             }
         }
     }
+    return Status::make_ok();
 }
 
 }  // namespace
@@ -302,7 +319,9 @@ Result<MatrixWeight> load_quantized_view(
             const std::uint64_t blocks = k / kInt8W32Block;
             std::vector<std::uint8_t> codes(static_cast<std::size_t>(m * k));
             std::vector<shelf::fp16_t> scales(static_cast<std::size_t>(m * blocks));
-            quantize_bf16_to_int8_w32_host(v.data.data, m, k, codes.data(), scales.data());
+            st = quantize_bf16_to_int8_w32_host(name, v.data.data, m, k, codes.data(),
+                                                scales.data());
+            if (!st.ok()) return st;
             w.encoding = MatrixEncoding::Int8W32;
             w.k_padded = static_cast<uint32_t>(k);
             std::vector<std::size_t> code_shape = {m, k};
@@ -768,6 +787,80 @@ Result<MatrixWeight> load_quantized_view(
 
         w.codes_row_stride_bytes = static_cast<uint32_t>(codes_row_bytes);
         w.preshuffled = false;
+        return w;
+    }
+
+    if (v.encoding == QuantizedEncoding::Int8W32) {
+        if ((k % kInt8W32Block) != 0u || kp != k) {
+            return Status::invalid_argument(
+                ("int8_w32 matrix k must be nonzero multiple of 32 and k_padded == k: " + name)
+                    .c_str(),
+                __FILE__, __LINE__);
+        }
+        if (v.data.data != nullptr) {
+            return Status::invalid_argument(
+                ("int8_w32 matrix must not carry bf16 data: " + name).c_str(), __FILE__, __LINE__);
+        }
+        const std::uint64_t blocks = k / kInt8W32Block;
+        auto st = expect_bytes(name + " int8_w32 codes", v.codes, m * k);
+        if (!st.ok()) return st;
+        st = expect_bytes(name + " int8_w32 scales", v.metadata1, m * blocks * sizeof(shelf::fp16_t));
+        if (!st.ok()) return st;
+        const auto* scale_words = reinterpret_cast<const std::uint16_t*>(v.metadata1.data);
+        const std::uint64_t scale_count = m * blocks;
+        for (std::uint64_t i = 0; i < scale_count; ++i) {
+            const std::uint16_t bits = scale_words[i];
+            if ((bits & 0x7C00u) == 0x7C00u ||
+                ((bits & 0x8000u) != 0u && (bits & 0x7FFFu) != 0u)) {
+                return Status::invalid_argument(
+                    ("int8_w32 scale is non-finite or negative: " + name).c_str(),
+                    __FILE__, __LINE__);
+            }
+        }
+        w.encoding = MatrixEncoding::Int8W32;
+        w.k_padded = static_cast<uint32_t>(k);
+        w.codes_row_stride_bytes = static_cast<uint32_t>(k);
+        w.scale_row_stride_bytes = static_cast<uint32_t>(blocks * sizeof(shelf::fp16_t));
+        w.storage_scale_stride_bytes = w.scale_row_stride_bytes;
+        if (options.pinned_host != nullptr) {
+            void* host_codes = nullptr;
+            void* host_scales = nullptr;
+            st = options.pinned_host->allocate(static_cast<std::size_t>(m * k), &host_codes);
+            if (!st.ok()) return st;
+            st = options.pinned_host->allocate(
+                static_cast<std::size_t>(scale_count * sizeof(shelf::fp16_t)), &host_scales);
+            if (!st.ok()) return st;
+            std::memcpy(host_codes, v.codes.data, static_cast<std::size_t>(m * k));
+            std::memcpy(host_scales, v.metadata1.data,
+                        static_cast<std::size_t>(scale_count * sizeof(shelf::fp16_t)));
+            w.host_resident = true;
+            w.host_codes = host_codes;
+            w.host_scales = host_scales;
+            apply_default_compute_spec(w);
+            return w;
+        }
+        std::vector<std::size_t> code_shape = {m, k};
+        std::vector<std::size_t> code_strides = {k, 1};
+        w.codes = alloc_bytes(m * k, code_shape, code_strides, arena);
+        if (w.codes.ndim() == 0) {
+            return Status::insufficient_memory(
+                ("int8_w32 codes allocation failed: " + name).c_str(), __FILE__, __LINE__);
+        }
+        st = copy_to_device(w.codes.data<void>(), v.codes.data, static_cast<std::size_t>(m * k),
+                            stream);
+        if (!st.ok()) return st;
+        std::vector<std::size_t> scale_shape = {m, blocks};
+        std::vector<std::size_t> scale_strides = {blocks, 1};
+        w.scales = alloc_bytes16(scale_count * sizeof(shelf::fp16_t), scale_shape,
+                                 scale_strides, arena);
+        if (w.scales.ndim() == 0) {
+            return Status::insufficient_memory(
+                ("int8_w32 scales allocation failed: " + name).c_str(), __FILE__, __LINE__);
+        }
+        st = copy_to_device(w.scales.data<void>(), v.metadata1.data,
+                            static_cast<std::size_t>(scale_count * sizeof(shelf::fp16_t)), stream);
+        if (!st.ok()) return st;
+        apply_default_compute_spec(w);
         return w;
     }
 

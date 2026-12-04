@@ -210,6 +210,49 @@ int run() {
   }
 })";
     check(!parse_quantized_manifest(kv_domain).ok(), "v4 rejects non-weight domain tensors");
+
+    const char* fp8_pc_v4 = R"({
+  "format": "shelf-fpx-safetensors",
+  "format_version": 4,
+  "tensors": {
+    "w": {
+      "domain": "weight",
+      "logical_shape": [256, 256],
+      "quant": {"encoding": "fp8_e4m3_per_channel_f32"},
+      "layout": {"layout_id": "fp8_e4m3_per_channel_row_major_v1", "storage_order": "row_major", "physical_shape": [256, 256], "k_padded": 256},
+      "payloads": [
+        {"role": "codes", "tensor": "w.__shelf_codes", "dtype": "U8", "shape": [256, 256], "crc32": "0x00000000"},
+        {"role": "scale", "tensor": "w.__shelf_scale", "dtype": "F32", "shape": [256], "crc32": "0x00000000"}
+      ]
+    }
+  }
+})";
+    check(!parse_quantized_manifest(fp8_pc_v4).ok(),
+          "v4 rejects unsupported fp8_e4m3_per_channel_f32 encoding");
+
+    QuantizedManifest m_i8;
+    m_i8.architecture = "qwen35_dense";
+    m_i8.source_dtype = "BF16";
+    QuantizedTensorMetadata t_i8;
+    t_i8.role = "weight";
+    t_i8.encoding = QuantizedEncoding::Int8W32;
+    t_i8.layout = kInt8W32LayoutName;
+    t_i8.logical_shape = {64, 96};
+    t_i8.k_padded = 96;
+    t_i8.scale_block_n = 1;
+    t_i8.scale_block_k = 32;
+    t_i8.codes = QuantizedTensorRef{"w.__shelf_codes", "I8", "0x11111111"};
+    t_i8.metadata1 = QuantizedTensorRef{"w.__shelf_metadata1", "FP16", "0x22222222"};
+    m_i8.tensors["w"] = t_i8;
+    Result<std::string> i8_json = serialize_quantized_manifest(m_i8);
+    check(i8_json.ok(), "v4 serialize int8_w32 succeeds");
+    if (i8_json.ok()) {
+        Result<QuantizedManifest> p_i8 = parse_quantized_manifest(i8_json.value());
+        check(p_i8.ok() && p_i8.value().tensors.at("w").encoding == QuantizedEncoding::Int8W32 &&
+                  p_i8.value().tensors.at("w").codes->dtype == "I8" &&
+                  p_i8.value().tensors.at("w").metadata1->dtype == "FP16",
+              "v4 roundtrip int8_w32 preserves I8/FP16 descriptors");
+    }
     return 0;
 }
 }  // namespace

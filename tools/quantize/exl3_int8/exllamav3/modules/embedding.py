@@ -8,6 +8,37 @@ from . import Module
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from ..model.model_tp_alloc import TPAllocation
 
+def dequantize_int8_w32_tensor(
+    stc,
+    key: str,
+    device: torch.device | str,
+    *,
+    out_dtype: torch.dtype | None = None,
+    expected_shape: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    codes = stc.get_tensor(key + ".int8_w32", device, no_defer = True)
+    scales = stc.get_tensor(key + ".int8_w32_scales", device, no_defer = True)
+    if codes.dtype != torch.int8 or scales.dtype != torch.float16:
+        raise ValueError(f"Invalid int8_w32 dtypes for {key}: {codes.dtype}, {scales.dtype}")
+    if codes.ndim != 2 or scales.ndim != 2 or codes.shape[0] <= 0 or codes.shape[1] <= 0 or codes.shape[1] % 32 != 0:
+        raise ValueError(f"Invalid int8_w32 shapes for {key}: {codes.shape}, {scales.shape}")
+    rows, cols = codes.shape
+    if expected_shape is not None and (int(rows), int(cols)) != tuple(expected_shape):
+        raise ValueError(
+            f"Mismatched int8_w32 shape for {key}: {(int(rows), int(cols))} vs {tuple(expected_shape)}"
+        )
+    if tuple(scales.shape) != (rows, cols // 32):
+        raise ValueError(f"Mismatched int8_w32 scales shape for {key}: {scales.shape} vs {(rows, cols // 32)}")
+    scales_f32 = scales.to(torch.float32)
+    if not torch.isfinite(scales_f32).all() or (scales_f32 < 0.0).any():
+        raise ValueError(f"Non-finite or negative int8_w32 scale for {key}")
+    target_dtype = out_dtype if out_dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    return (
+        codes.view(rows, cols // 32, 32).to(torch.float32)
+        * scales_f32.unsqueeze(-1)
+    ).reshape(rows, cols).to(target_dtype).contiguous()
+
+
 class Embedding(Module):
 
     def __init__(
@@ -45,7 +76,22 @@ class Embedding(Module):
     @override
     def load(self, device: torch.device, **kwargs):
         self.device = device
-        weight = self.config.stc.get_tensor(self.key + ".weight", self.device, float2half = True, allow_bf16 = True)
+        stc = self.config.stc
+        if stc.has_tensor(self.key + ".weight"):
+            weight = stc.get_tensor(self.key + ".weight", self.device, float2half = True, allow_bf16 = True)
+        elif (
+            stc.has_tensor(self.key + ".int8_w32")
+            or stc.has_tensor(self.key + ".int8_w32_scales")
+        ):
+            weight = dequantize_int8_w32_tensor(
+                stc,
+                self.key,
+                self.device,
+                out_dtype = self.out_dtype,
+                expected_shape = (self.vocab_size, self.hidden_size),
+            )
+        else:
+            weight = stc.get_tensor(self.key + ".weight", self.device, float2half = True, allow_bf16 = True)
         self._numel = weight.numel()
         self.embedding = nn.Embedding(
             self.vocab_size,

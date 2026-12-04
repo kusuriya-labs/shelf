@@ -18,6 +18,11 @@ const std::array<EmbeddingRule, 5> kRules = {{
 
 EmbeddingImplementation select_embedding_implementation(const EmbeddingSelectorInput& in) {
     if (in.rows == 0u || in.hidden_size == 0u) return EmbeddingImplementation::Correctness;
+    if (in.storage == EmbeddingStorage::Int8W32) {
+        return ((in.hidden_size & 31u) == 0u && in.rows <= kOptimizedMaxRows)
+                   ? EmbeddingImplementation::Optimized
+                   : EmbeddingImplementation::Correctness;
+    }
     for (const auto& r : kRules) {
         if (r.storage == in.storage && r.hidden_size == in.hidden_size &&
             in.rows >= r.min_rows && in.rows <= r.max_rows)

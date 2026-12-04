@@ -16,6 +16,9 @@ void add_matrix(const shelf::weights::MatrixWeight& matrix, DenseWeightBytes& ou
         out.fp8_code_bytes += rows * matrix.k_padded;
         out.fp8_scale_bytes +=
             ((rows + 127u) / 128u) * (matrix.k_padded / 128u) * 4u;
+    } else if (matrix.encoding == Encoding::Int8W32 && !matrix.host_resident) {
+        out.w8_code_bytes += rows * matrix.k_padded;
+        out.w8_storage_scale_bytes += rows * (matrix.k_padded / 32u) * 2u;
     }
 }
 

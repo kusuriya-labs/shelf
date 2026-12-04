@@ -675,6 +675,9 @@ bool quantized_lm_head_shardable(const QuantizedLmHeadSummary& head,
     namespace fqm = quantization::manifest;
     if (tp_size < 2u) return false;
     if (head.encoding == fqm::QuantizedEncoding::Bf16) return true;
+    if (head.encoding == fqm::QuantizedEncoding::Int8W32) {
+        return (head.cols % 128u) == 0u && head.k_padded == head.cols;
+    }
     if (head.encoding != fqm::QuantizedEncoding::Exl3) return false;
     if ((head.rows % tp_size) != 0u) return false;
     const std::uint64_t local_vocab = head.rows / tp_size;

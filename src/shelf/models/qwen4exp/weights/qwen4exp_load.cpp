@@ -183,6 +183,9 @@ bool quantized_lm_head_shardable(const QuantizedLmHeadSummary& head,
                                  std::uint32_t tp_size) {
     if (tp_size < 2u) return false;
     if (head.encoding == qqm::QuantizedEncoding::Bf16) return true;
+    if (head.encoding == qqm::QuantizedEncoding::Int8W32) {
+        return (head.cols % 128u) == 0u && head.k_padded == head.cols;
+    }
     if (head.encoding != qqm::QuantizedEncoding::Exl3) return false;
     if ((head.rows % tp_size) != 0u) return false;
     const std::uint64_t local_vocab = head.rows / tp_size;
@@ -1765,8 +1768,11 @@ Status expect_matrix(const MatrixWeight& weight, std::uint32_t rows, std::uint32
                 __FILE__, __LINE__);
         }
     } else if (weight.encoding == shelf::weights::MatrixEncoding::Int8W32) {
-        if (weight.k_padded != cols || weight.codes.ndim() == 0 ||
-            weight.scales.ndim() == 0 || weight.scales.dim(0) != rows) {
+        const bool has_vram =
+            weight.codes.ndim() != 0 && weight.scales.ndim() != 0 && weight.scales.dim(0) == rows;
+        const bool has_host =
+            weight.host_resident && weight.host_codes != nullptr && weight.host_scales != nullptr;
+        if (weight.k_padded != cols || (cols % 32u) != 0u || (!has_vram && !has_host)) {
             return Status::invalid_argument(
                 (std::string("Qwen4Exp INT8 W32 weight is invalid: ") + what).c_str(),
                 __FILE__, __LINE__);
@@ -1975,8 +1981,9 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
 
     Status st = expect_matrix(weights.embed_tokens, vocab, hidden, "embed_tokens");
     if (!st.ok()) return st;
-    if (weights.embed_tokens.encoding != shelf::weights::MatrixEncoding::Bf16) {
-        return Status::invalid_argument("Qwen4Exp embed_tokens is not BF16", __FILE__,
+    if (weights.embed_tokens.encoding != shelf::weights::MatrixEncoding::Bf16 &&
+        weights.embed_tokens.encoding != shelf::weights::MatrixEncoding::Int8W32) {
+        return Status::invalid_argument("Qwen4Exp embed_tokens is not BF16 or INT8 W32", __FILE__,
                                         __LINE__);
     }
     const bool lm_head_sharded = weights.lm_head.partition.has_value();

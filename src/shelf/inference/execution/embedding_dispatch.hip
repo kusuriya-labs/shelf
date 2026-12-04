@@ -84,7 +84,24 @@ Result<PhysicalResolveStatus> resolve_embedding_physical(
             return PhysicalResolveStatus::NotApplicable;
         storage = EmbeddingStorage::Bf16;
         bf16_table = static_cast<const ::shelf::bf16_t*>(we.device_ptr);
-    } else {        return PhysicalResolveStatus::NotApplicable;
+    } else if (we.encoding == 6u) {
+        if (we.device_ptr != nullptr || we.codes == nullptr || we.scales == nullptr ||
+            we.k_padded != hidden || (hidden & 31u) != 0u)
+            return PhysicalResolveStatus::NotApplicable;
+        if (we.codes_row_stride_bytes != 0u && we.codes_row_stride_bytes != hidden)
+            return PhysicalResolveStatus::NotApplicable;
+        const uint32_t expected_scale_stride = (hidden >> 5) * 2u;
+        if (we.scale_row_stride_bytes != 0u &&
+            we.scale_row_stride_bytes != expected_scale_stride)
+            return PhysicalResolveStatus::NotApplicable;
+        storage = EmbeddingStorage::Int8W32;
+        codes = static_cast<const uint8_t*>(we.codes);
+        scales = static_cast<const uint8_t*>(we.scales);
+        k_padded = we.k_padded;
+        code_stride = we.codes_row_stride_bytes;
+        scale_stride = we.scale_row_stride_bytes;
+    } else {
+        return PhysicalResolveStatus::NotApplicable;
     }
 
     EmbeddingSelectorInput si;
@@ -133,6 +150,17 @@ Result<OptimizedLaunchResult> try_launch_embedding(
             ctx.error_word, stream, phys.vocab_offset, phys.partial_vocab);
         if (herr != hipSuccess)
             return Status::hip_error("embedding optimized launch",
+                                     hipGetErrorString(herr), __FILE__, __LINE__);
+    } else {
+        const hipError_t herr = ::shelf::kernel::launch_embedding_int8_w32(
+            reinterpret_cast<const int8_t*>(phys.codes),
+            reinterpret_cast<const ::shelf::fp16_t*>(phys.scales),
+            reinterpret_cast<const int32_t*>(phys.token_ids),
+            reinterpret_cast<::shelf::bf16_t*>(phys.output), phys.rows,
+            phys.vocab_size, phys.hidden_size, phys.output_row_stride,
+            ctx.error_word, stream, phys.vocab_offset, phys.partial_vocab);
+        if (herr != hipSuccess)
+            return Status::hip_error("embedding int8_w32 optimized launch",
                                      hipGetErrorString(herr), __FILE__, __LINE__);
     }
     record_physical_launch(1);

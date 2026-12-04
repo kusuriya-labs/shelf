@@ -708,6 +708,95 @@ static void test_exl3_mcg_rejected() {
           "exl3 mcg rejection names the codebook");
 }
 
+static void test_int8_w32_embed_manifest_and_rejections() {
+    auto f16_bits_bytes = [](std::size_t n, uint16_t word) {
+        std::vector<uint8_t> out(n * 2u);
+        for (std::size_t i = 0; i < n; ++i) {
+            std::memcpy(out.data() + i * 2u, &word, 2u);
+        }
+        return out;
+    };
+
+    {
+        const fs::path dir = make_case_dir("int8_w32_valid");
+        const std::vector<uint8_t> codes = pattern_bytes(16u * 96u, 11u);
+        const std::vector<uint8_t> scales = f16_bits_bytes(16u * 3u, 0x3C00u);
+        const std::vector<uint8_t> lm_codes = pattern_bytes(16u * 128u, 17u);
+        const std::vector<uint8_t> lm_scales = f16_bits_bytes(16u * 4u, 0x3800u);
+        std::vector<Planned> tensors = {
+            {"model.language_model.embed_tokens.int8_w32", io::SType::I8, {16, 96}, codes},
+            {"model.language_model.embed_tokens.int8_w32_scales", io::SType::F16, {16, 3}, scales},
+            {"lm_head.int8_w32", io::SType::I8, {16, 128}, lm_codes},
+            {"lm_head.int8_w32_scales", io::SType::F16, {16, 4}, lm_scales}};
+        if (!write_shard((dir / "model.safetensors").string(), tensors)) return;
+        std::vector<std::pair<std::string, std::string>> map;
+        for (const Planned& t : tensors) map.push_back({t.name, "model.safetensors"});
+        write_index(dir.string(), map);
+        write_text((dir / "config.json").string(),
+                   "{\"model_type\":\"qwen3_5\"}");
+
+        check(quantization::bundle::is_hf_quantized_model_dir(dir.string()),
+              "is_hf_quantized_model_dir accepts unquantized model with int8_w32 embed");
+        auto source = quantization::bundle::synthesize_hf_quantized_source(
+            dir.string(),
+            {"model.language_model.embed_tokens.weight", "model.language_model.lm_head.weight"},
+            true);
+        check(source.ok(), "unquantized model with int8_w32 embed synthesizes");
+        if (source.ok()) {
+            auto reader = quantization::bundle::QuantizedModelReader::open_hf_source(
+                source.release(), true);
+            check(reader.ok(), "int8_w32 embed opens in QuantizedModelReader");
+            if (reader.ok()) {
+                auto ev = reader.value().resolve("model.language_model.embed_tokens.weight");
+                check(ev.ok() &&
+                          ev.value().encoding == quantization::manifest::QuantizedEncoding::Int8W32 &&
+                          ev.value().codes.size == codes.size() &&
+                          ev.value().metadata1.size == scales.size(),
+                      "embed int8_w32 resolves cleanly");
+                auto lv = reader.value().resolve("model.language_model.lm_head.weight");
+                check(lv.ok() &&
+                          lv.value().encoding == quantization::manifest::QuantizedEncoding::Int8W32 &&
+                          lv.value().codes.size == lm_codes.size(),
+                      "lm_head.int8_w32 alias resolves cleanly");
+            }
+        }
+    }
+
+    auto expect_invalid = [&](const std::string& label, std::vector<Planned> tensors) {
+        const fs::path dir = make_case_dir("int8_w32_bad_" + label);
+        if (!write_shard((dir / "model.safetensors").string(), tensors)) return;
+        std::vector<std::pair<std::string, std::string>> map;
+        for (const Planned& t : tensors) map.push_back({t.name, "model.safetensors"});
+        write_index(dir.string(), map);
+        write_text((dir / "config.json").string(), "{\"model_type\":\"qwen3_5\"}");
+        auto source = quantization::bundle::synthesize_hf_quantized_source(
+            dir.string(), {"model.embed_tokens.weight"}, false);
+        check(!source.ok(), "int8_w32 rejection: " + label);
+    };
+
+    expect_invalid("missing_scales",
+                   {{"model.embed_tokens.int8_w32", io::SType::I8, {8, 64}, pattern_bytes(8u * 64u, 1u)}});
+    expect_invalid("conflict_bf16",
+                   {{"model.embed_tokens.weight", io::SType::BF16, {8, 64}, pattern_bytes(8u * 64u * 2u, 1u)},
+                    {"model.embed_tokens.int8_w32", io::SType::I8, {8, 64}, pattern_bytes(8u * 64u, 2u)},
+                    {"model.embed_tokens.int8_w32_scales", io::SType::F16, {8, 2}, f16_bits_bytes(16u, 0x3C00u)}});
+    expect_invalid("non32_cols",
+                   {{"model.embed_tokens.int8_w32", io::SType::I8, {8, 48}, pattern_bytes(8u * 48u, 3u)},
+                    {"model.embed_tokens.int8_w32_scales", io::SType::F16, {8, 1}, f16_bits_bytes(8u, 0x3C00u)}});
+    expect_invalid("bad_codes_dtype",
+                   {{"model.embed_tokens.int8_w32", io::SType::U8, {8, 64}, pattern_bytes(8u * 64u, 4u)},
+                    {"model.embed_tokens.int8_w32_scales", io::SType::F16, {8, 2}, f16_bits_bytes(16u, 0x3C00u)}});
+    expect_invalid("bad_scales_shape",
+                   {{"model.embed_tokens.int8_w32", io::SType::I8, {8, 64}, pattern_bytes(8u * 64u, 5u)},
+                    {"model.embed_tokens.int8_w32_scales", io::SType::F16, {8, 4}, f16_bits_bytes(32u, 0x3C00u)}});
+    expect_invalid("nan_scale",
+                   {{"model.embed_tokens.int8_w32", io::SType::I8, {8, 64}, pattern_bytes(8u * 64u, 6u)},
+                    {"model.embed_tokens.int8_w32_scales", io::SType::F16, {8, 2}, f16_bits_bytes(16u, 0x7E00u)}});
+    expect_invalid("neg_scale",
+                   {{"model.embed_tokens.int8_w32", io::SType::I8, {8, 64}, pattern_bytes(8u * 64u, 7u)},
+                    {"model.embed_tokens.int8_w32_scales", io::SType::F16, {8, 2}, f16_bits_bytes(16u, 0xBC00u)}});
+}
+
 int main() {
     std::error_code ec;
     g_root = fs::temp_directory_path(ec) /
@@ -720,6 +809,7 @@ int main() {
     test_mxfp4_rejections();
     test_exl3_manifest();
     test_exl3_mcg_rejected();
+    test_int8_w32_embed_manifest_and_rejections();
     test_unsupported_configs();
 
     fs::remove_all(g_root, ec);

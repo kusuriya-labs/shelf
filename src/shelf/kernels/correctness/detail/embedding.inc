@@ -30,6 +30,37 @@ __device__ __forceinline__ ProgramStatus exec_embedding(
         }
         return ProgramStatus::COMPLETE;
     }
+    if (we.encoding == 6u) {
+        if (we.codes == nullptr || we.scales == nullptr || (hidden & 31u) != 0u ||
+            we.cols != hidden || we.rows == 0u)
+            return ProgramStatus::INVALID_BINDING;
+        const int8_t* codes = static_cast<const int8_t*>(we.codes);
+        const fp16_t* scales = static_cast<const fp16_t*>(we.scales);
+        const uint32_t blocks = hidden >> 5;
+        const uint32_t first = we.vocab_offset;
+        const uint32_t last = first + we.rows;
+        for (size_t idx = global_tid(env); idx < static_cast<size_t>(rows) * hidden;
+             idx += global_stride(env)) {
+            const uint32_t m = static_cast<uint32_t>(idx / hidden);
+            const uint32_t h = static_cast<uint32_t>(idx % hidden);
+            const int32_t raw_tok =
+                env.context->token_ids ? env.context->token_ids[m] : 0;
+            bf16& dst = static_cast<bf16*>(out.ptr)[static_cast<size_t>(m) * out.row_stride + h];
+            if (raw_tok < 0 || static_cast<uint32_t>(raw_tok) < first ||
+                static_cast<uint32_t>(raw_tok) >= last) {
+                if (we.vocab_sharded) {
+                    dst = __float2bfloat16(0.f);
+                    continue;
+                }
+                return ProgramStatus::INVALID_BINDING;
+            }
+            const size_t local_tok = static_cast<size_t>(static_cast<uint32_t>(raw_tok) - first);
+            const float scale = static_cast<float>(scales[local_tok * blocks + (h >> 5)].value);
+            const int8_t q = codes[local_tok * hidden + h];
+            dst = __float2bfloat16(static_cast<float>(q) * scale);
+        }
+        return ProgramStatus::COMPLETE;
+    }
     return ProgramStatus::INVALID_PROGRAM;
 }
 

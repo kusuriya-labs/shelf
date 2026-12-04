@@ -170,6 +170,39 @@ inline Result<shelf::quantization::ResolvedQuantSpec> resolve_quant_spec(
         return resolved;
     }
 
+    if (tensor.encoding == QuantizedEncoding::Int8W32) {
+        if (!tensor.codes) {
+            return Status::invalid_argument("int8_w32 quantized tensor missing codes ref", __FILE__, __LINE__);
+        }
+        if (!tensor.metadata1) {
+            return Status::invalid_argument("int8_w32 quantized tensor missing scale ref", __FILE__, __LINE__);
+        }
+        if (tensor.data) {
+            return Status::invalid_argument("int8_w32 quantized tensor must not carry data ref", __FILE__, __LINE__);
+        }
+        if (!tensor.layout.empty() && tensor.layout != kInt8W32LayoutName) {
+            return Status::invalid_argument("int8_w32 layout mismatch", __FILE__, __LINE__);
+        }
+        if (tensor.codes->dtype != "I8") {
+            return Status::invalid_argument("int8_w32 quantized tensor codes dtype mismatch", __FILE__, __LINE__);
+        }
+        if (tensor.metadata1->dtype != "FP16") {
+            return Status::invalid_argument("int8_w32 quantized tensor scales dtype is not FP16", __FILE__, __LINE__);
+        }
+        if (tensor.k_padded != logical_k ||
+            (logical_k % shelf::quantization::kInt8W32ScaleBlockK) != 0) {
+            return Status::invalid_argument("int8_w32 quantized tensor k_padded invalid", __FILE__, __LINE__);
+        }
+        d.group_size = shelf::quantization::kInt8W32ScaleBlockK;
+        d.block_size = shelf::quantization::kInt8W32ScaleBlockK;
+        d.storage_type = StorageDType::I8;
+        d.scale_type = StorageDType::FP16;
+        d.weight_layout = QuantLayout::INT8_W32_ROW_MAJOR_V1;
+        d.scale_layout = QuantLayout::INT8_W32_SCALE_FP16_PER_ROW_BLOCK32_V1;
+        resolved.spec_id = QuantSpecId::BF16_V1;
+        return resolved;
+    }
+
     if (tensor.encoding == QuantizedEncoding::Exl3) {
         if (!tensor.codes || !tensor.suh || !tensor.svh || !tensor.marker) {
             return Status::invalid_argument(

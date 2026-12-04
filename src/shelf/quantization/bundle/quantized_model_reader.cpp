@@ -386,7 +386,14 @@ struct QuantizedModelReader::Impl {
             if (kp < k || (kp % desc->block_elements) != 0) {
                 return Status::invalid_argument("quantized tensor k_padded invalid", __FILE__, __LINE__);
             }
-            const Status code_status = validate_ref(*tensor.codes, shelf::io::SType::U8,
+            if (tensor.encoding == QuantizedEncoding::Int8W32 && kp != k) {
+                return Status::invalid_argument("int8_w32 k_padded must equal k", __FILE__, __LINE__);
+            }
+            const shelf::io::SType code_dtype =
+                (tensor.encoding == QuantizedEncoding::Int8W32)
+                    ? shelf::io::SType::I8
+                    : shelf::io::SType::U8;
+            const Status code_status = validate_ref(*tensor.codes, code_dtype,
                 shelf::quantization::quant_codes_bytes(1, kp, *desc), 1);
             if (!code_status.ok()) return code_status;
 
@@ -398,10 +405,12 @@ struct QuantizedModelReader::Impl {
                     continue;
                 if (!(*meta_ref[s]))
                     return Status::invalid_argument("quantized tensor is missing a required metadata stream", __FILE__, __LINE__);
-                const shelf::io::SType scale_dtype =
-                    meta_desc.storage == shelf::quantization::MetaStorage::F32
-                        ? shelf::io::SType::F32
-                        : shelf::io::SType::U8;
+                shelf::io::SType scale_dtype = shelf::io::SType::U8;
+                if (meta_desc.storage == shelf::quantization::MetaStorage::F32) {
+                    scale_dtype = shelf::io::SType::F32;
+                } else if (meta_desc.storage == shelf::quantization::MetaStorage::F16) {
+                    scale_dtype = shelf::io::SType::F16;
+                }
                 if (meta_desc.count_mode == shelf::quantization::MetaCountMode::MatrixBlock) {
                     std::vector<std::size_t> logical;
                     logical.reserve(tensor.logical_shape.size());
@@ -469,7 +478,8 @@ struct QuantizedModelReader::Impl {
                     if (!st.ok()) return st;
                 } else {
                     const Status st = validate_ref(**meta_ref[s], scale_dtype,
-                        shelf::quantization::quant_metadata_bytes(1, kp, *desc, s), 1);
+                        shelf::quantization::quant_metadata_count(1, 1, kp, *desc, s),
+                        meta_desc.element_bytes);
                     if (!st.ok()) return st;
                 }
             }
@@ -647,6 +657,12 @@ Result<std::string> QuantizedModelReader::resolve_alias(const std::string& name)
         cur = it->second;
     }
     return cur;
+}
+
+bool QuantizedModelReader::has_tensor(const std::string& logical_name) const {
+    auto alias_res = resolve_alias(logical_name);
+    if (!alias_res.ok()) return false;
+    return pimpl_->manifest.tensors.find(alias_res.value()) != pimpl_->manifest.tensors.end();
 }
 
 Result<std::vector<std::string>> QuantizedModelReader::list_logical_tensors() const {

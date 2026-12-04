@@ -50,6 +50,7 @@ KERNELS = {
     "src/shelf/kernels/optimized/attention/rotg4.hip": "rotg4_dequant_kernel",
     "src/shelf/kernels/optimized/attention/paged_verify.hip": "verify_pages",
     "src/shelf/kernels/optimized/attention/qsa_sparse.hip": "qsa_sparse_",
+    "src/shelf/kernels/optimized/embedding.hip": "shelf_embedding_",
 }
 
 LIMITS = {
@@ -86,6 +87,7 @@ LIMITS = {
     "rotg4_dequant_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "verify_pages": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "qsa_sparse_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "shelf_embedding_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
 }
 
 META = {

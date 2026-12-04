@@ -11,6 +11,7 @@ std::string quantized_encoding_name(QuantizedEncoding enc) {
         case QuantizedEncoding::Mxfp4: return kMxfp4EncodingName;
         case QuantizedEncoding::Exl3: return kExl3EncodingName;
         case QuantizedEncoding::Fp8PerChannel: return kFp8PerChannelEncodingName;
+        case QuantizedEncoding::Int8W32: return kInt8W32EncodingName;
     }
     return "unknown";
 }
@@ -21,6 +22,7 @@ Result<QuantizedEncoding> parse_quantized_encoding(const std::string& name) {
     if (name == kMxfp4EncodingName) return QuantizedEncoding::Mxfp4;
     if (name == kExl3EncodingName) return QuantizedEncoding::Exl3;
     if (name == kFp8PerChannelEncodingName) return QuantizedEncoding::Fp8PerChannel;
+    if (name == kInt8W32EncodingName) return QuantizedEncoding::Int8W32;
     return Status::invalid_argument("unsupported quantized tensor encoding", __FILE__, __LINE__);
 }
 
@@ -31,6 +33,7 @@ shelf::quantization::QuantFormatId quant_format_id(QuantizedEncoding enc) {
         case QuantizedEncoding::Mxfp4: return shelf::quantization::QuantFormatId::Mxfp4Finegrained;
         case QuantizedEncoding::Exl3: return shelf::quantization::QuantFormatId::Exl3Trellis;
         case QuantizedEncoding::Fp8PerChannel: return shelf::quantization::QuantFormatId::Fp8PerChannel;
+        case QuantizedEncoding::Int8W32: return shelf::quantization::QuantFormatId::Int8W32;
     }
     return shelf::quantization::QuantFormatId::None;
 }

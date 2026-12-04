@@ -414,37 +414,49 @@ class SafetensorsCollection:
         self.disk_handles = []
 
         self.tensor_files = []
-        self.add_tensor_files(directory)
         index_path = os.path.join(directory, "model.safetensors.index.json")
-        if shard_fetcher and os.path.isfile(index_path):
+        if os.path.isfile(index_path):
             with open(index_path, encoding = "utf8") as f:
                 index = json.load(f)["weight_map"]
+            referenced_shards = []
+            seen_shards = set()
             for key, basename in index.items():
                 if os.path.basename(basename) != basename or not basename.endswith(".safetensors"):
                     raise ValueError(f"Invalid shard name: {basename}")
+                if basename not in seen_shards:
+                    seen_shards.add(basename)
+                    referenced_shards.append(basename)
                 filename = os.path.realpath(os.path.join(directory, basename))
                 for old, new in self.tensor_name_fixes.items():
                     if key.endswith(old):
                         key = key[:-len(old)] + new
                 self.tensor_file_map[key] = filename
                 self.handles.setdefault(filename, None)
-        elif shard_fetcher:
-            manager = getattr(shard_fetcher, "__self__", None)
-            fetcher = getattr(manager, "fetcher", None)
-            remote_shards = getattr(fetcher, "remote_shards", None)
-            basenames = remote_shards if remote_shards is not None else (["model.safetensors"] if not self.tensor_file_map else [])
-            for basename in basenames:
-                if os.path.basename(basename) != basename or not basename.endswith(".safetensors"):
-                    raise ValueError(f"Invalid shard name: {basename}")
-                filename = os.path.realpath(os.path.join(directory, basename))
-                if filename in self.file_headers:
-                    continue
-                header = self._header(filename)
-                self.handles.setdefault(filename, None)
-                for key in header.keys():
-                    if key in ("__metadata__", "_header_offset"):
+            if not shard_fetcher:
+                for basename in referenced_shards:
+                    filename = os.path.realpath(os.path.join(directory, basename))
+                    header = read_header(filename, self.tensor_name_fixes)
+                    self.file_headers[filename] = header
+                    self.tensor_files.append(filename)
+        else:
+            self.add_tensor_files(directory)
+            if shard_fetcher:
+                manager = getattr(shard_fetcher, "__self__", None)
+                fetcher = getattr(manager, "fetcher", None)
+                remote_shards = getattr(fetcher, "remote_shards", None)
+                basenames = remote_shards if remote_shards is not None else (["model.safetensors"] if not self.tensor_file_map else [])
+                for basename in basenames:
+                    if os.path.basename(basename) != basename or not basename.endswith(".safetensors"):
+                        raise ValueError(f"Invalid shard name: {basename}")
+                    filename = os.path.realpath(os.path.join(directory, basename))
+                    if filename in self.file_headers:
                         continue
-                    self.tensor_file_map[key] = filename
+                    header = self._header(filename)
+                    self.handles.setdefault(filename, None)
+                    for key in header.keys():
+                        if key in ("__metadata__", "_header_offset"):
+                            continue
+                        self.tensor_file_map[key] = filename
 
         self.new_tensors = None
         self.deferred_mode = False

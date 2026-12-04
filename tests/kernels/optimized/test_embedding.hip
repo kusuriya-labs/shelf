@@ -288,6 +288,197 @@ bool run_case(const Case& c, size_t* mm_out) {
     return true;
 }
 
+static size_t test_int8_w32_embedding(bool use_pinned_host, uint32_t vocab, uint32_t hidden,
+                                      uint32_t rows, uint32_t os,
+                                      const std::vector<int32_t>& tokens,
+                                      uint32_t vocab_offset, bool partial_vocab, bool expect_invalid) {
+    const size_t blocks = hidden / 32u;
+    std::vector<int8_t> codes_host(size_t(vocab) * hidden);
+    std::vector<shelf::fp16_t> scales_host(size_t(vocab) * blocks);
+    for (size_t r = 0; r < vocab; ++r) {
+        for (size_t b = 0; b < blocks; ++b) {
+            const float s = 0.01f * float(1u + ((r * 13u + b * 7u) % 53u));
+            scales_host[r * blocks + b] = shelf::f32_to_fp16(s);
+            for (size_t i = 0; i < 32u; ++i) {
+                const int val = static_cast<int>(((r * 17u + b * 31u + i * 5u) % 255u)) - 127;
+                codes_host[r * hidden + b * 32u + i] = static_cast<int8_t>(val);
+            }
+        }
+    }
+
+    int8_t* d_codes = nullptr;
+    shelf::fp16_t* d_scales = nullptr;
+    int32_t* d_tokens = nullptr;
+    uint16_t* d_out = nullptr;
+    uint32_t* d_ew = nullptr;
+
+    auto cleanup = [&]() {
+        if (use_pinned_host) {
+            if (d_codes) shelf::gpu::discard_cleanup_result(hipHostFree(d_codes));
+            if (d_scales) shelf::gpu::discard_cleanup_result(hipHostFree(d_scales));
+        } else {
+            if (d_codes) shelf::gpu::discard_cleanup_result(hipFree(d_codes));
+            if (d_scales) shelf::gpu::discard_cleanup_result(hipFree(d_scales));
+        }
+        if (d_tokens) shelf::gpu::discard_cleanup_result(hipFree(d_tokens));
+        if (d_out) shelf::gpu::discard_cleanup_result(hipFree(d_out));
+        if (d_ew) shelf::gpu::discard_cleanup_result(hipFree(d_ew));
+    };
+
+    if (use_pinned_host) {
+        if (hipHostMalloc(&d_codes, codes_host.size(), hipHostMallocMapped) != hipSuccess ||
+            hipHostMalloc(&d_scales, scales_host.size() * sizeof(shelf::fp16_t),
+                          hipHostMallocMapped) != hipSuccess) {
+            cleanup();
+            return 1;
+        }
+        std::memcpy(d_codes, codes_host.data(), codes_host.size());
+        std::memcpy(d_scales, scales_host.data(), scales_host.size() * sizeof(shelf::fp16_t));
+    } else {
+        if (hipMalloc(&d_codes, codes_host.size()) != hipSuccess ||
+            hipMalloc(&d_scales, scales_host.size() * sizeof(shelf::fp16_t)) != hipSuccess ||
+            hipMemcpy(d_codes, codes_host.data(), codes_host.size(), hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(d_scales, scales_host.data(), scales_host.size() * sizeof(shelf::fp16_t),
+                      hipMemcpyHostToDevice) != hipSuccess) {
+            cleanup();
+            return 1;
+        }
+    }
+    if (hipMalloc(&d_tokens, tokens.size() * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_out, size_t(rows) * os * sizeof(uint16_t)) != hipSuccess ||
+        hipMalloc(&d_ew, sizeof(uint32_t)) != hipSuccess ||
+        hipMemcpy(d_tokens, tokens.data(), tokens.size() * sizeof(int32_t), hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemset(d_out, 0xAB, size_t(rows) * os * sizeof(uint16_t)) != hipSuccess ||
+        hipMemset(d_ew, 0, sizeof(uint32_t)) != hipSuccess) {
+        cleanup();
+        return 1;
+    }
+
+    const hipError_t herr = shelf::kernel::launch_embedding_int8_w32(
+        d_codes, d_scales, d_tokens, reinterpret_cast<shelf::bf16_t*>(d_out),
+        rows, vocab, hidden, os, d_ew, nullptr, vocab_offset, partial_vocab ? 1u : 0u);
+    size_t mm = (herr == hipSuccess) ? 0 : 1;
+    if (hipDeviceSynchronize() != hipSuccess) ++mm;
+
+    uint32_t ew = 0;
+    std::vector<uint8_t> got_bytes(size_t(rows) * os * 2u);
+    if (hipMemcpy(&ew, d_ew, sizeof(uint32_t), hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(got_bytes.data(), d_out, got_bytes.size(), hipMemcpyDeviceToHost) != hipSuccess) {
+        cleanup();
+        return 1;
+    }
+
+    if (expect_invalid) {
+        if (ew != 3u) mm += 1000;
+    } else {
+        if (ew != 0u) mm += 1000;
+        for (uint32_t m = 0; m < rows; ++m) {
+            const int32_t tk = tokens[m];
+            const bool valid = tk >= 0 && uint32_t(tk) >= vocab_offset &&
+                               uint32_t(tk) < vocab_offset + vocab;
+            for (uint32_t h = 0; h < hidden; ++h) {
+                uint16_t want = 0u;
+                if (valid) {
+                    const size_t local = size_t(uint32_t(tk) - vocab_offset);
+                    const float sc = shelf::fp16_to_f32(scales_host[local * blocks + (h >> 5)]);
+                    const int8_t q = codes_host[local * hidden + h];
+                    want = shelf::f32_to_bf16_rne(float(q) * sc);
+                }
+                uint16_t got = 0u;
+                std::memcpy(&got, got_bytes.data() + (size_t(m) * os + h) * 2u, 2u);
+                if (got != want) ++mm;
+            }
+        }
+    }
+    cleanup();
+    std::printf("  [int8_w32-%s] v=%u h=%u rows=%u | mm=%zu %s\n",
+                use_pinned_host ? "pinned" : "vram", vocab, hidden, rows, mm,
+                mm == 0 ? "PASS" : "FAIL");
+    return mm;
+}
+
+static size_t test_int8_w32_shards() {
+    constexpr uint32_t hidden = 2048u;
+    constexpr uint32_t rows_per_shard = 16u;
+    constexpr uint32_t blocks = hidden / 32u;
+    std::vector<int8_t> c0(rows_per_shard * hidden), c1(rows_per_shard * hidden);
+    std::vector<shelf::fp16_t> s0(rows_per_shard * blocks), s1(rows_per_shard * blocks);
+    for (uint32_t r = 0; r < rows_per_shard; ++r) {
+        for (uint32_t b = 0; b < blocks; ++b) {
+            s0[r * blocks + b] = shelf::f32_to_fp16(0.05f);
+            s1[r * blocks + b] = shelf::f32_to_fp16(0.10f);
+            for (uint32_t i = 0; i < 32u; ++i) {
+                c0[r * hidden + b * 32u + i] = static_cast<int8_t>((r + i) % 60 + 1);
+                c1[r * hidden + b * 32u + i] = static_cast<int8_t>(-static_cast<int>((r + i) % 60 + 1));
+            }
+        }
+    }
+    int8_t *hc0 = nullptr, *hc1 = nullptr;
+    shelf::fp16_t *hs0 = nullptr, *hs1 = nullptr;
+    int32_t* d_tok = nullptr;
+    uint16_t* d_out = nullptr;
+    auto cleanup = [&]() {
+        if (hc0) shelf::gpu::discard_cleanup_result(hipHostFree(hc0));
+        if (hc1) shelf::gpu::discard_cleanup_result(hipHostFree(hc1));
+        if (hs0) shelf::gpu::discard_cleanup_result(hipHostFree(hs0));
+        if (hs1) shelf::gpu::discard_cleanup_result(hipHostFree(hs1));
+        if (d_tok) shelf::gpu::discard_cleanup_result(hipFree(d_tok));
+        if (d_out) shelf::gpu::discard_cleanup_result(hipFree(d_out));
+    };
+    if (hipHostMalloc(&hc0, c0.size(), hipHostMallocMapped) != hipSuccess ||
+        hipHostMalloc(&hc1, c1.size(), hipHostMallocMapped) != hipSuccess ||
+        hipHostMalloc(&hs0, s0.size() * 2u, hipHostMallocMapped) != hipSuccess ||
+        hipHostMalloc(&hs1, s1.size() * 2u, hipHostMallocMapped) != hipSuccess) {
+        cleanup();
+        return 1;
+    }
+    std::memcpy(hc0, c0.data(), c0.size());
+    std::memcpy(hc1, c1.data(), c1.size());
+    std::memcpy(hs0, s0.data(), s0.size() * 2u);
+    std::memcpy(hs1, s1.data(), s1.size() * 2u);
+    const std::vector<int32_t> tokens = {3, 18, 99, 16};
+    if (hipMalloc(&d_tok, tokens.size() * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&d_out, tokens.size() * hidden * 2u) != hipSuccess ||
+        hipMemcpy(d_tok, tokens.data(), tokens.size() * sizeof(int32_t), hipMemcpyHostToDevice) != hipSuccess) {
+        cleanup();
+        return 1;
+    }
+    shelf::kernel::EmbeddingShardTable table{};
+    table.count = 2u;
+    table.refs[0] = {nullptr, hc0, hs0, 0u, rows_per_shard};
+    table.refs[1] = {nullptr, hc1, hs1, rows_per_shard, rows_per_shard};
+    size_t mm = (shelf::kernel::launch_embedding_shards_int8_w32(
+                     table, d_tok, reinterpret_cast<shelf::bf16_t*>(d_out),
+                     static_cast<uint32_t>(tokens.size()), hidden, hidden, nullptr) == hipSuccess)
+                    ? 0
+                    : 1;
+    if (hipDeviceSynchronize() != hipSuccess) ++mm;
+    std::vector<uint16_t> got(tokens.size() * hidden);
+    if (hipMemcpy(got.data(), d_out, got.size() * 2u, hipMemcpyDeviceToHost) != hipSuccess) {
+        cleanup();
+        return 1;
+    }
+    for (size_t m = 0; m < tokens.size(); ++m) {
+        const int32_t tk = tokens[m];
+        for (uint32_t h = 0; h < hidden; ++h) {
+            uint16_t want = 0u;
+            if (tk >= 0 && uint32_t(tk) < rows_per_shard) {
+                want = shelf::f32_to_bf16_rne(float(c0[size_t(tk) * hidden + h]) *
+                                              shelf::fp16_to_f32(s0[size_t(tk) * blocks + (h >> 5)]));
+            } else if (tk >= static_cast<int32_t>(rows_per_shard) &&
+                       uint32_t(tk) < 2u * rows_per_shard) {
+                const size_t loc = size_t(tk) - rows_per_shard;
+                want = shelf::f32_to_bf16_rne(float(c1[loc * hidden + h]) *
+                                              shelf::fp16_to_f32(s1[loc * blocks + (h >> 5)]));
+            }
+            if (got[m * hidden + h] != want) ++mm;
+        }
+    }
+    cleanup();
+    std::printf("  [int8_w32-shards] mm=%zu %s\n", mm, mm == 0 ? "PASS" : "FAIL");
+    return mm;
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +506,12 @@ int main() {
         run_case(c, &mm);
         if (mm != 0) ++fail;
     }
+    if (test_int8_w32_embedding(false, 64, 96, 4, 96, {0, 3, 63, 17}, 0u, false, false) != 0) ++fail;
+    if (test_int8_w32_embedding(false, 64, 5120, 8, 5136, {0, 11, 63, 7, 5, 22, 1, 9}, 0u, false, false) != 0) ++fail;
+    if (test_int8_w32_embedding(true, 64, 2048, 6, 2048, {4, 15, 62, 0, 19, 3}, 0u, false, false) != 0) ++fail;
+    if (test_int8_w32_embedding(true, 32, 2048, 4, 2048, {32, 0, 45, 70}, 32u, true, false) != 0) ++fail;
+    if (test_int8_w32_embedding(false, 32, 128, 4, 128, {0, -1, 2, 3}, 0u, false, true) != 0) ++fail;
+    if (test_int8_w32_shards() != 0) ++fail;
     std::printf("%s: %d failures\n", fail == 0 ? "PASS" : "FAIL", fail);
     return fail == 0 ? 0 : 1;
 }

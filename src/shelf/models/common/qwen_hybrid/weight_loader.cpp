@@ -101,11 +101,6 @@ Result<qqb::QuantizedModelReader> open_quantized_model_reader(
     if (fs::exists(dir / qqm::kQuantizedMetadataFile)) {
         return qqb::QuantizedModelReader::open(model_dir, verify_payload_crc);
     }
-    if (!qqb::is_hf_quantized_model_dir(model_dir)) {
-        return Status::invalid_argument(
-            "model dir is neither a Shelf quantized model dir nor an HF real-quantized dir",
-            __FILE__, __LINE__);
-    }
     auto source = qqb::synthesize_hf_quantized_source(model_dir, logical_names, verify_payload_crc);
     if (!source.ok()) return source.status();
     return qqb::QuantizedModelReader::open_hf_source(source.release(), verify_payload_crc);

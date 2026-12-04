@@ -197,15 +197,34 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
     if (!plan.ok()) return plan.status();
     out.plan_ = plan.release();
     try {
+        const auto& c = out.config_;
         const auto index = fs::path(dir) / "model.safetensors.index.json";
         std::set<std::string> shards;
         std::map<std::string, std::string> indexed;
+        auto maybe_upgrade_embed = [&](const std::string& name) {
+            if (name != "model.llm.embed.int8_w32" && name != "model.llm.embed.int8_w32_scales")
+                return;
+            if (c.hidden == 0u || (c.hidden % 32u) != 0u)
+                throw std::invalid_argument("int8_w32 embedding hidden size not divisible by 32");
+            if (out.plan_.contains("model.llm.embed.weight")) {
+                if (indexed.contains("model.llm.embed.weight") ||
+                    out.locations_.contains("model.llm.embed.weight")) {
+                    throw std::invalid_argument("conflicting embed.weight and embed.int8_w32");
+                }
+                out.plan_.erase("model.llm.embed.weight");
+                out.plan_.emplace("model.llm.embed.int8_w32",
+                                  TensorPlan{io::SType::I8, {c.vocab, c.hidden}, Scheme::Int8W32});
+                out.plan_.emplace("model.llm.embed.int8_w32_scales",
+                                  TensorPlan{io::SType::F16, {c.vocab, c.hidden / 32}, Scheme::Int8W32});
+            }
+        };
         const bool use_index = fs::exists(index);
         if (use_index) {
             std::ifstream file(index);
             const auto map = Json::parse(file).at("weight_map").get<std::map<std::string, std::string>>();
             for (const auto& [name, shard] : map) {
                 if (skip(name)) continue;
+                maybe_upgrade_embed(name);
                 if (!out.plan_.contains(name)) return invalid("unexpected index tensor: " + name);
                 if (fs::path(shard).filename() != shard || !shard.ends_with(".safetensors") ||
                     shard == "mtp.safetensors") return invalid("invalid text shard: " + shard);
@@ -222,6 +241,7 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
             if (!names.ok()) return names.status();
             for (const auto& name : names.value()) {
                 if (skip(name)) continue;
+                maybe_upgrade_embed(name);
                 auto it = out.plan_.find(name);
                 if (it == out.plan_.end()) return invalid("unexpected tensor: " + name);
                 if (use_index && (!indexed.contains(name) || indexed.at(name) != shard))

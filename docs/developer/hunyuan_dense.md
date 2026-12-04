@@ -26,9 +26,9 @@ Tencent **Hy-MT3-1.8B / Hy-MT3-7B**（`model_type: "hunyuan_v1_dense"`、`archit
    - Executor 初期化時に $\theta_{\text{eff}} = \theta \cdot \alpha^{d / (d - 2)}$（$d = \text{head\_dim}$）を計算し、float32 周波数テーブル（`float32_frequencies = true`）を生成する。
    - `dynamic` で `alpha` が無い設定や他の未対応 `rope_scaling.type` は `Status::unsupported` で拒否する。
 3. **128 境界パディング済み EXL3 `lm_head` と `tie_word_embeddings`**
-   - 原本 BF16 チェックポイントは `tie_word_embeddings: true` で `lm_head.weight` を持たず、`model.embed_tokens.weight` を共有する。
+   - 原本 BF16 チェックポイントは `tie_word_embeddings: true` で `lm_head.weight` を持たず、`model.embed_tokens.weight`（または事前量子化 `.int8_w32` + `.int8_w32_scales`）を共有する。
    - EXL3-INT8 チェックポイントは `config.json` に `tie_word_embeddings: true` を残したまま独立した 6 bpw の `lm_head.{trellis,suh,svh,mul1}` を持ち、EXL3 制約のため出力次元が 128 の倍数へパディングされている。
-   - Loader は `lm_head.trellis` または `lm_head.weight` が存在する場合は独立した重みとして優先ロードし（無い場合のみ `tie_word_embeddings` に従い `model.embed_tokens.weight` を共有）、行数が `vocab_size` または `[vocab_size, vocab_size + 128)` の 128 倍数であることを検証する。
+   - Loader は `lm_head.trellis`・`lm_head.int8_w32`・`lm_head.weight` が存在する場合は独立した重みとして優先ロードし（無い場合のみ `tie_word_embeddings` に従い `model.embed_tokens` を共有し、既に `Int8W32` なら再量子化なしで直接共有する）、行数が `vocab_size` または `[vocab_size, vocab_size + 128)` の 128 倍数であることを検証する。
    - Graph lowering は `LinearNode` 出力幅を `w.lm_head.rows`（パディング済み次元）で確保しつつ、`SamplingNode` の有効語彙幅に `c.vocab_size` を渡す。`Executor::logits` の行ストライドは `program.cpp` と同じ 16 バイト境界に揃え、`ComputeSession::copy_logits` および `shelf-bench quality` は先頭 `vocab_size` 列だけをホストへコピーする。これにより argmax / stochastic sampling / KLD 評価でパディング領域 `[vocab_size, padded_vocab)` は一切参照されない。
 4. **EXL3-INT8 実行と最適化パス**
    - Layer 線形重み（`q_proj` / `k_proj` / `v_proj` / `o_proj` / `gate_proj` / `up_proj` / `down_proj`）は Qwen3.5 系の標準 EXL3-INT8 mul24 経路と融合 SwiGLU / decode GEMV / HIP Graph を使用する（`plamo_exl3_linear` は無効）。

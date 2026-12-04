@@ -203,8 +203,7 @@ weight を掛ける。
 - `launch_dflash2_noise_token_ids()` が row0=anchor、row1 以降に `mask_token_id` を書く。
   anchor は kernel argument で渡す（H2D memcpy を毎回しない）。
 - `dflash2_prepare_noise_embedding()` が token id 生成と embedding lookup を行う。
-  BF16 encoding を既存 `launch_embedding_bf16` で処理する。新しい embedding kernel は
-  作らない。BF16 以外の encoding は error。
+  `BF16` encoding は `launch_embedding_bf16` / `launch_embedding_shards_bf16`、`Int8W32` encoding は `launch_embedding_int8_w32` / `launch_embedding_shards_int8_w32` で処理し、その他の encoding は `Status::unsupported` を返す。
 
 ### target lm_head 共有
 

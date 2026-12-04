@@ -78,7 +78,9 @@ Result<bool> detect_standalone_quantized_lm_head(const std::string& dir) {
     auto coll = SafetensorsCollection::open(dir);
     if (!coll.ok()) return coll.status();
     const auto& c = coll.value();
-    return c.tensor_spec("lm_head.trellis").ok() || c.tensor_spec("lm_head.weight").ok();
+    return c.tensor_spec("lm_head.trellis").ok() || c.tensor_spec("lm_head.weight").ok() ||
+           c.tensor_spec("lm_head.int8_w32").ok() ||
+           c.tensor_spec("lm_head.int8_w32_scales").ok();
 }
 
 Result<ModelWeights> load_quantized_weights(const std::string& dir, const Config& cfg,
@@ -131,7 +133,8 @@ Result<ModelWeights> load_quantized_weights(const std::string& dir, const Config
     }
 
     auto check = [&](const std::string& name, std::initializer_list<int64_t> shape,
-                     bool linear, bool allow_padded_vocab = false) -> Status {
+                     bool linear, bool allow_padded_vocab = false,
+                     bool allow_int8_w32 = false) -> Status {
         auto result = reader.resolve(name);
         if (!result.ok()) return result.status();
         const auto& v = result.value();
@@ -144,9 +147,11 @@ Result<ModelWeights> load_quantized_weights(const std::string& dir, const Config
                 static_cast<std::size_t>(v.logical_shape[0]),
                 static_cast<std::size_t>(expected[0]));
         }
-        if (!shape_ok ||
-            (v.encoding != QuantizedEncoding::Bf16 &&
-             (!linear || v.encoding != QuantizedEncoding::Exl3))) {
+        const bool encoding_ok =
+            v.encoding == QuantizedEncoding::Bf16 ||
+            (linear && v.encoding == QuantizedEncoding::Exl3) ||
+            (allow_int8_w32 && v.encoding == QuantizedEncoding::Int8W32);
+        if (!shape_ok || !encoding_ok) {
             return Status::invalid_argument(
                 ("hunyuan_v1_dense: invalid quantized tensor shape or encoding: " + name).c_str(),
                 __FILE__, __LINE__);
@@ -175,10 +180,10 @@ Result<ModelWeights> load_quantized_weights(const std::string& dir, const Config
     const auto d = static_cast<int64_t>(cfg.head_dim);
     const auto vocab = static_cast<int64_t>(cfg.vocab_size);
 
-    st = check("model.embed_tokens.weight", {vocab, h}, false);
+    st = check("model.embed_tokens.weight", {vocab, h}, false, false, true);
     if (!st.ok()) return st;
     if (resolve_head) {
-        st = check("lm_head.weight", {vocab, h}, true, true);
+        st = check("lm_head.weight", {vocab, h}, true, true, true);
         if (!st.ok()) return st;
     }
     st = check("model.norm.weight", {h}, false);
@@ -234,11 +239,16 @@ Result<ModelWeights> load_quantized_weights(const std::string& dir, const Config
         if (!st.ok()) return st;
         w.lm_head_tied = false;
     } else if (options.quantize_lm_head_int8_w32) {
-        shelf::weights::WeightLoadOptions head_opts;
-        head_opts.quantize_int8_w32 = true;
-        st = matrix("model.embed_tokens.weight", head_opts, w.lm_head);
-        if (!st.ok()) return st;
-        w.lm_head_tied = false;
+        if (w.embed_tokens.encoding == shelf::weights::MatrixEncoding::Int8W32) {
+            w.lm_head = w.embed_tokens;
+            w.lm_head_tied = true;
+        } else {
+            shelf::weights::WeightLoadOptions head_opts;
+            head_opts.quantize_int8_w32 = true;
+            st = matrix("model.embed_tokens.weight", head_opts, w.lm_head);
+            if (!st.ok()) return st;
+            w.lm_head_tied = false;
+        }
     } else {
         w.lm_head = w.embed_tokens;
         w.lm_head_tied = true;

@@ -1365,11 +1365,19 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                         embed_sharded = false;
                         break;
                     }
-                    embed_shards.refs[static_cast<std::size_t>(r)] =
-                        shelf::kernel::EmbeddingShardRef{
-                            static_cast<const shelf::bf16_t*>(embed->host_payload),
-                            static_cast<uint32_t>(embed->partition->index) * embed->rows,
-                            embed->rows};
+                    shelf::kernel::EmbeddingShardRef ref{};
+                    ref.vocab_offset = static_cast<uint32_t>(embed->partition->index) * embed->rows;
+                    ref.rows = embed->rows;
+                    if (embed->encoding == shelf::weights::MatrixEncoding::Bf16) {
+                        ref.table = static_cast<const shelf::bf16_t*>(embed->host_payload);
+                    } else if (embed->encoding == shelf::weights::MatrixEncoding::Int8W32) {
+                        ref.int8_codes = static_cast<const int8_t*>(embed->host_codes);
+                        ref.int8_scales = static_cast<const shelf::fp16_t*>(embed->host_scales);
+                    } else {
+                        embed_sharded = false;
+                        break;
+                    }
+                    embed_shards.refs[static_cast<std::size_t>(r)] = ref;
                 }
                 if (embed_sharded && tp->tp_size() > 1) {
                     embed_shards.count = static_cast<uint32_t>(tp->tp_size());

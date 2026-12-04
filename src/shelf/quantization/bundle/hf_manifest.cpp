@@ -609,6 +609,77 @@ Status synthesize_exl3_tensor(
     return Status::make_ok();
 }
 
+bool valid_fp16_nonnegative_finite(uint16_t bits) noexcept {
+    if ((bits & 0x7C00u) == 0x7C00u) return false;
+    if ((bits & 0x8000u) != 0u && (bits & 0x7FFFu) != 0u) return false;
+    return true;
+}
+
+Status synthesize_int8_w32_tensor(
+    HfShardSet& shards,
+    HfQuantizedSource& source,
+    const std::string& canonical,
+    const std::string& prefix,
+    bool with_crc,
+    QuantizedTensorMetadata& out) {
+    const std::string codes_name = prefix + ".int8_w32";
+    const std::string scales_name = prefix + ".int8_w32_scales";
+
+    LoadedHfTensor codes;
+    Status st = load_hf_tensor(shards, codes_name, codes);
+    if (!st.ok()) return st;
+    LoadedHfTensor scales;
+    st = load_hf_tensor(shards, scales_name, scales);
+    if (!st.ok()) return st;
+
+    if (codes.spec.dtype != shelf::io::SType::I8 || codes.spec.shape.size() != 2) {
+        return Status::invalid_argument(
+            ("invalid int8_w32 codes dtype or rank: " + codes_name).c_str(), __FILE__, __LINE__);
+    }
+    if (scales.spec.dtype != shelf::io::SType::F16 || scales.spec.shape.size() != 2) {
+        return Status::invalid_argument(
+            ("invalid int8_w32 scales dtype or rank: " + scales_name).c_str(), __FILE__, __LINE__);
+    }
+    const uint64_t rows = codes.spec.shape[0];
+    const uint64_t cols = codes.spec.shape[1];
+    if (rows == 0 || cols == 0 || (cols % shelf::quantization::kInt8W32ScaleBlockK) != 0u) {
+        return Status::invalid_argument(
+            ("invalid int8_w32 dimensions: " + codes_name).c_str(), __FILE__, __LINE__);
+    }
+    const uint64_t blocks = cols / shelf::quantization::kInt8W32ScaleBlockK;
+    if (scales.spec.shape[0] != rows || scales.spec.shape[1] != blocks) {
+        return Status::invalid_argument(
+            ("int8_w32 scales shape mismatch: " + scales_name).c_str(), __FILE__, __LINE__);
+    }
+    if (codes.bytes != rows * cols || scales.bytes != rows * blocks * 2u) {
+        return Status::invalid_argument(
+            ("int8_w32 payload byte count mismatch: " + canonical).c_str(), __FILE__, __LINE__);
+    }
+    const auto* scale_words = static_cast<const uint16_t*>(scales.data);
+    const std::size_t scale_count = scales.bytes / 2u;
+    for (std::size_t i = 0; i < scale_count; ++i) {
+        if (!valid_fp16_nonnegative_finite(scale_words[i])) {
+            return Status::invalid_argument(
+                ("int8_w32 scale is non-finite or negative: " + scales_name).c_str(),
+                __FILE__, __LINE__);
+        }
+    }
+
+    out.role = "weight";
+    out.encoding = QuantizedEncoding::Int8W32;
+    out.layout = shelf::quantization::manifest::kInt8W32LayoutName;
+    out.logical_shape = {static_cast<int64_t>(rows), static_cast<int64_t>(cols)};
+    out.k_padded = cols;
+    out.scale_block_n = 1;
+    out.scale_block_k = shelf::quantization::kInt8W32ScaleBlockK;
+    out.codes = make_ref(codes_name, "I8", codes.data, codes.bytes, with_crc);
+    out.metadata1 = make_ref(scales_name, "FP16", scales.data, scales.bytes, with_crc);
+
+    source.shard_for_physical[codes_name] = shards.shard_for_tensor.at(codes_name);
+    source.shard_for_physical[scales_name] = shards.shard_for_tensor.at(scales_name);
+    return Status::make_ok();
+}
+
 Status synthesize_bf16_tensor(
     const shelf::io::SafetensorsReader* reader,
     HfQuantizedSource& source,
@@ -619,9 +690,10 @@ Status synthesize_bf16_tensor(
     auto spec_result = reader->tensor_spec(canonical);
     if (!spec_result.ok()) return spec_result.status();
     const shelf::io::StTensorSpec& spec = spec_result.value();
-    if (spec.dtype != shelf::io::SType::BF16 && spec.dtype != shelf::io::SType::F16) {
+    if (spec.dtype != shelf::io::SType::BF16 && spec.dtype != shelf::io::SType::F16 &&
+        spec.dtype != shelf::io::SType::F32) {
         return Status::unsupported(
-            ("hf unquantized tensor has a non-16-bit dtype: " + canonical).c_str(),
+            ("hf unquantized tensor has unsupported dtype: " + canonical).c_str(),
             __FILE__, __LINE__);
     }
     if (spec.shape.empty()) {
@@ -629,8 +701,9 @@ Status synthesize_bf16_tensor(
             ("hf bf16 tensor has an empty shape: " + canonical).c_str(),
             __FILE__, __LINE__);
     }
+    const std::size_t elem_size = (spec.dtype == shelf::io::SType::F32) ? 4u : 2u;
     uint64_t data_bytes = 0;
-    Status bytes_status = spec_bytes(spec, 2, data_bytes);
+    Status bytes_status = spec_bytes(spec, elem_size, data_bytes);
     if (!bytes_status.ok()) return bytes_status;
     std::size_t src_bytes = 0;
     auto data_result = reader->tensor_data(canonical, src_bytes);
@@ -641,7 +714,16 @@ Status synthesize_bf16_tensor(
         out.logical_shape.push_back(static_cast<int64_t>(d));
     }
     out.k_padded = quant_padded_k(spec.shape.back(), quantization::QuantFormatId::Bf16);
-    if (spec.dtype == shelf::io::SType::F16) {
+    if (spec.dtype == shelf::io::SType::F32) {
+        const std::size_t count = src_bytes / 4u;
+        std::vector<uint16_t>& staging = source.bf16_staging[canonical];
+        staging.resize(count);
+        const auto* src = static_cast<const float*>(data_result.value());
+        for (std::size_t i = 0; i < count; ++i) {
+            staging[i] = shelf::f32_to_bf16_rne(src[i]);
+        }
+        out.data = make_ref(canonical, "BF16", staging.data(), staging.size() * 2u, with_crc);
+    } else if (spec.dtype == shelf::io::SType::F16) {
         const std::size_t count = src_bytes / 2u;
         std::vector<uint16_t>& staging = source.bf16_staging[canonical];
         staging.resize(count);
@@ -659,12 +741,30 @@ Status synthesize_bf16_tensor(
     return Status::make_ok();
 }
 
+bool has_int8_w32_tensors(const HfShardSet& shard_set) {
+    auto has_suffix = [](const std::string& s, const char* suffix) {
+        const std::size_t n = std::strlen(suffix);
+        return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+    };
+    for (const auto& kv : shard_set.shard_for_tensor) {
+        if (has_suffix(kv.first, ".int8_w32") || has_suffix(kv.first, ".int8_w32_scales")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }
 
 bool is_hf_quantized_model_dir(const std::string& model_dir) {
     auto config = read_config_json(model_dir);
     if (!config.ok()) return false;
-    return supported_hf_quant_method_name(find_quantization_config(config.value()));
+    const nlohmann::json* qc = find_quantization_config(config.value());
+    if (qc != nullptr) {
+        return supported_hf_quant_method_name(qc);
+    }
+    auto shard_set = open_shard_set(model_dir);
+    return shard_set.ok() && has_int8_w32_tensors(*shard_set.value());
 }
 
 Result<bool> has_hf_quantization_config(const std::string& model_dir) {
@@ -721,16 +821,22 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
 {
     auto method_result = detect_hf_quant_method(model_dir);
     HfQuantMethod method = HfQuantMethod::None;
-    if (method_result.ok()) method = method_result.value();
-    else {
-        if (!allow_unquantized) return method_result.status();
+    bool need_int8_w32_probe = false;
+    if (method_result.ok()) {
+        method = method_result.value();
+    } else {
         auto declared = has_hf_quantization_config(model_dir);
         if (!declared.ok() || declared.value()) return method_result.status();
+        if (!allow_unquantized) need_int8_w32_probe = true;
     }
 
     auto shard_set_result = open_shard_set(model_dir);
     if (!shard_set_result.ok()) return shard_set_result.status();
     std::unique_ptr<HfShardSet> shard_set = shard_set_result.release();
+
+    if (need_int8_w32_probe && !has_int8_w32_tensors(*shard_set)) {
+        return method_result.status();
+    }
 
     HfQuantizedSource source;
     source.model_dir = model_dir;
@@ -748,18 +854,41 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
 
         std::string canonical = logical;
         if (find_shard(canonical) == nullptr &&
+            find_shard("model.language_model.lm_head.trellis") == nullptr &&
+            find_shard("model.language_model.lm_head.int8_w32") == nullptr &&
+            find_shard("model.language_model.lm_head.int8_w32_scales") == nullptr &&
             canonical == "model.language_model.lm_head.weight" &&
             (find_shard("lm_head.weight") != nullptr ||
-             find_shard("lm_head.trellis") != nullptr)) {
+             find_shard("lm_head.trellis") != nullptr ||
+             find_shard("lm_head.int8_w32") != nullptr ||
+             find_shard("lm_head.int8_w32_scales") != nullptr)) {
             canonical = "lm_head.weight";
             source.manifest.aliases[logical] = canonical;
         }
 
         const std::string prefix = strip_weight_suffix(canonical);
         const std::string* trellis_shard = find_shard(prefix + ".trellis");
+        const std::string* int8_codes_shard = find_shard(prefix + ".int8_w32");
+        const std::string* int8_scales_shard = find_shard(prefix + ".int8_w32_scales");
+
+        if ((int8_codes_shard != nullptr) != (int8_scales_shard != nullptr)) {
+            return Status::invalid_argument(
+                ("incomplete int8_w32 tensor pair: " + canonical).c_str(), __FILE__, __LINE__);
+        }
 
         QuantizedTensorMetadata meta;
-        if (method == HfQuantMethod::Exl3) {
+        if (int8_codes_shard != nullptr && int8_scales_shard != nullptr) {
+            if (find_shard(canonical) != nullptr || trellis_shard != nullptr ||
+                find_shard(canonical + "_scale_inv") != nullptr ||
+                find_shard(canonical + "_scale") != nullptr) {
+                return Status::invalid_argument(
+                    ("conflicting weight representations for: " + canonical).c_str(),
+                    __FILE__, __LINE__);
+            }
+            Status adapter = synthesize_int8_w32_tensor(
+                *shard_set, source, canonical, prefix, with_crc, meta);
+            if (!adapter.ok()) return adapter;
+        } else if (method == HfQuantMethod::Exl3) {
             if (trellis_shard != nullptr) {
                 Status adapter = synthesize_exl3_tensor(
                     *shard_set, source, canonical, prefix, with_crc, meta);

@@ -34,7 +34,8 @@ template <class T> T take(Result<T> value) {
 }
 enum class Split { None, N, K };
 std::string base_name(const std::string &key) {
-    for (std::string_view suffix : {".suh", ".svh", ".trellis", ".mul1"})
+    for (std::string_view suffix :
+         {".suh", ".svh", ".trellis", ".mul1", ".int8_w32", ".int8_w32_scales"})
         if (key.ends_with(suffix))
             return key.substr(0, key.size() - suffix.size());
     return key;
@@ -386,7 +387,24 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
         norm(p + "learnable_sink_param", heads);
         norm(p + "post_proj_norm.weight", 3072);
     };
-    raw("model.embed_tokens.weight", io::SType::BF16, {120832, 3072});
+    const bool has_embed_i8 = source.contains("model.embed_tokens.int8_w32") ||
+                              source.contains("model.embed_tokens.int8_w32_scales");
+    if (has_embed_i8) {
+        require(!source.contains("model.embed_tokens.weight"),
+                "embed_tokens に BF16 と int8_w32 が混在しています");
+        raw("model.embed_tokens.int8_w32", io::SType::I8, {120832, 3072});
+        raw("model.embed_tokens.int8_w32_scales", io::SType::F16, {120832, 96});
+        const auto &scales = source.at("model.embed_tokens.int8_w32_scales");
+        const auto *scale_words = static_cast<const uint16_t *>(scales.host);
+        for (size_t i = 0; i < scales.bytes / 2u; ++i) {
+            const uint16_t bits = scale_words[i];
+            require((bits & 0x7C00u) != 0x7C00u &&
+                        !((bits & 0x8000u) != 0u && (bits & 0x7FFFu) != 0u),
+                    "embed_tokens int8_w32 scale が不正です");
+        }
+    } else {
+        raw("model.embed_tokens.weight", io::SType::BF16, {120832, 3072});
+    }
     raw("model.hc_head.hc_head_fn", io::SType::F32, {4, 12288});
     raw("model.hc_head.hc_head_base", io::SType::F32, {4});
     norm("model.norm.weight", 3072);

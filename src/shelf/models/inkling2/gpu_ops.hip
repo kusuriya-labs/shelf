@@ -161,6 +161,26 @@ __global__ void inkling2_embed(const bf16_t* table, const std::uint32_t* tokens,
     for (int i = threadIdx.x; i < d; i += threads) out[i] = bf(value(table[i]) * inv * value(norm[i]));
 }
 
+__global__ void inkling2_embed_int8_w32(const std::int8_t* codes, const fp16_t* scales,
+                                        const std::uint32_t* tokens, const bf16_t* norm,
+                                        float* out, int d, float eps) {
+    __shared__ float scratch[threads];
+    const std::size_t tok = static_cast<std::size_t>(tokens[blockIdx.x]);
+    codes += tok * d;
+    scales += tok * (d >> 5);
+    out += static_cast<std::size_t>(blockIdx.x) * d;
+    float squares = 0;
+    for (int i = threadIdx.x; i < d; i += threads) {
+        const float x = static_cast<float>(codes[i]) * static_cast<float>(scales[i >> 5].value);
+        squares += x * x;
+    }
+    const float inv = rsqrtf(sum(squares, scratch) / d + eps);
+    for (int i = threadIdx.x; i < d; i += threads) {
+        const float x = static_cast<float>(codes[i]) * static_cast<float>(scales[i >> 5].value);
+        out[i] = bf(x * inv * value(norm[i]));
+    }
+}
+
 __global__ void inkling2_conv(const float* x, Conv w, int pos, const float* addend,
                              const float* residual, float* out) {
     const int i = blockIdx.x * threads + threadIdx.x;
@@ -1267,6 +1287,11 @@ hipError_t linear(const bf16_t* x, const bf16_t* w, float* out, int rows, int co
 void embed(const bf16_t* table, const std::uint32_t* tokens, const bf16_t* norm, float* out,
            int d, float eps, hipStream_t s, int batch) {
     inkling2_embed<<<batch, threads, 0, s>>>(table, tokens, norm, out, d, eps);
+}
+
+void embed_int8_w32(const std::int8_t* codes, const fp16_t* scales, const std::uint32_t* tokens,
+                    const bf16_t* norm, float* out, int d, float eps, hipStream_t s, int batch) {
+    inkling2_embed_int8_w32<<<batch, threads, 0, s>>>(codes, scales, tokens, norm, out, d, eps);
 }
 
 void conv(const float* x, Conv w, int pos, const float* addend, const float* residual,

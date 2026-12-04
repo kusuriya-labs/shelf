@@ -49,6 +49,61 @@ __device__ __forceinline__ ProgramStatus exec_linear_weight(
     return ProgramStatus::INVALID_PROGRAM;
 }
 
+__device__ __forceinline__ ProgramStatus exec_linear_int8_w32(
+    ModelDispatchEnv& env, const DispatchBinding& b) {
+    ResolvedValue in{};
+    ResolvedValue out{};
+    if (!resolve_value(env, b.input_slots[0], in))
+        return ProgramStatus::INVALID_BINDING;
+    if (!resolve_value(env, b.output_slots[0], out))
+        return ProgramStatus::INVALID_BINDING;
+    if (b.weight_index >= env.program->weight_slot_count ||
+        env.program->weight_table == nullptr)
+        return ProgramStatus::INVALID_BINDING;
+    const auto* wtable = static_cast<const WeightSlot*>(env.program->weight_table);
+    const WeightSlot e = wtable[b.weight_index];
+    if (e.encoding != 6u || e.codes == nullptr || e.scales == nullptr ||
+        (e.cols & 31u) != 0u || e.k_padded != e.cols)
+        return ProgramStatus::INVALID_PROGRAM;
+    const uint32_t out_features = e.rows;
+    const uint32_t col_offset = e.output_col_offset;
+    const uint32_t expected_out =
+        e.output_col_total != 0u ? e.output_col_total : e.rows;
+    const uint32_t kdim = e.cols;
+    if (out.features != expected_out || kdim != in.features)
+        return ProgramStatus::INVALID_BINDING;
+    if (e.output_col_total != 0u && col_offset + out_features > e.output_col_total)
+        return ProgramStatus::INVALID_BINDING;
+    if (out.dtype != ValueDType::BF16 && out.dtype != ValueDType::F32)
+        return ProgramStatus::INVALID_BINDING;
+    const int8_t* codes = static_cast<const int8_t*>(e.codes);
+    const fp16_t* scales = static_cast<const fp16_t*>(e.scales);
+    const uint32_t blocks = kdim >> 5;
+    const uint32_t rows = value_rows(env, out);
+    const size_t total = static_cast<size_t>(rows) * out_features;
+    const uint32_t stride = global_stride(env);
+    for (size_t idx = global_tid(env); idx < total; idx += stride) {
+        const uint32_t m = static_cast<uint32_t>(idx / out_features);
+        const uint32_t o = static_cast<uint32_t>(idx % out_features);
+        const int8_t* wrow = codes + static_cast<size_t>(o) * kdim;
+        const fp16_t* srow = scales + static_cast<size_t>(o) * blocks;
+        const size_t xin_base = static_cast<size_t>(m) * in.row_stride;
+        float acc = 0.f;
+        for (uint32_t bidx = 0; bidx < blocks; ++bidx) {
+            const float scale = static_cast<float>(srow[bidx].value);
+            const uint32_t kk0 = bidx << 5;
+            float block_acc = 0.f;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                block_acc += static_cast<float>(wrow[kk0 + i]) *
+                             load_elem(in, xin_base + kk0 + i);
+            }
+            acc += block_acc * scale;
+        }
+        store_elem(out, static_cast<size_t>(m) * out.row_stride + col_offset + o, acc);
+    }
+    return ProgramStatus::COMPLETE;
+}
+
 __device__ __forceinline__ ProgramStatus exec_linear_block_scaled(
     ModelDispatchEnv& env, const DispatchBinding& b) {
     ResolvedValue out{};

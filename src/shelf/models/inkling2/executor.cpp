@@ -96,6 +96,16 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
                     return invalid("inkling2: invalid NVFP4 outer scale").with_context(name);
             }
         }
+        if (spec.scheme == Scheme::Int8W32 && name.ends_with(".int8_w32_scales")) {
+            for (std::size_t i = 0; i < bytes.value().size(); i += sizeof(std::uint16_t)) {
+                std::uint16_t bits;
+                std::memcpy(&bits, bytes.value().data() + i, sizeof(bits));
+                if ((bits & 0x7C00u) == 0x7C00u ||
+                    ((bits & 0x8000u) != 0u && (bits & 0x7FFFu) != 0u)) {
+                    return invalid("inkling2: invalid int8_w32 scale").with_context(name);
+                }
+            }
+        }
         auto view = arena.allocate_aligned(bytes.value().size(), 16);
         if (!view.ok()) return view.status().with_context(name);
         allocations.emplace(name, view.value());
@@ -120,8 +130,28 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
         w.cols = w.k_padded = c.hidden;
         return Status::make_ok();
     };
-    auto status = matrix("embed.weight", out.embedding_);
-    if (!status.ok()) return status;
+    Status status = Status::make_ok();
+    if (host.plan().contains(root + "embed.int8_w32")) {
+        auto codes = gpu::Tensor::create<std::int8_t>(
+            allocations.at(root + "embed.int8_w32"), {c.vocab, c.hidden}, {c.hidden, 1});
+        if (!codes.ok()) return codes.status();
+        auto scales = gpu::Tensor::create<std::uint16_t>(
+            allocations.at(root + "embed.int8_w32_scales"), {c.vocab, c.hidden / 32},
+            {c.hidden / 32, 1});
+        if (!scales.ok()) return scales.status();
+        out.embedding_.encoding = weights::MatrixEncoding::Int8W32;
+        out.embedding_.codes = codes.release();
+        out.embedding_.scales = scales.release();
+        out.embedding_.rows = c.vocab;
+        out.embedding_.cols = out.embedding_.k_padded = c.hidden;
+        out.embedding_.codes_row_stride_bytes = c.hidden;
+        out.embedding_.scale_row_stride_bytes = static_cast<std::uint32_t>((c.hidden / 32) * 2u);
+        out.embedding_.storage_scale_stride_bytes = out.embedding_.scale_row_stride_bytes;
+        weights::apply_default_compute_spec(out.embedding_);
+    } else {
+        status = matrix("embed.weight", out.embedding_);
+        if (!status.ok()) return status;
+    }
     auto exl_matrix = [&](const std::string& stem, weights::MatrixWeight& w) -> Status {
         auto load = [&](const char* suffix, gpu::Tensor& dst) -> Status {
             const auto name = root + stem + suffix;
@@ -416,7 +446,13 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
     auto status = hip_status(hipMemcpyAsync(w.tokens, tokens.data(), tokens.size_bytes(),
                                            hipMemcpyHostToDevice, s), "inkling2 upload token IDs");
     if (!status.ok()) return status;
-    embed(weights_->embedding_.bf16.data<bf16_t>(), w.tokens, weights_->embed_norm_, row(0), d, c.norm_eps, s, b);
+    if (weights_->embedding_.encoding == weights::MatrixEncoding::Int8W32) {
+        embed_int8_w32(weights_->embedding_.codes.data<std::int8_t>(),
+                       weights_->embedding_.scales.data<fp16_t>(),
+                       w.tokens, weights_->embed_norm_, row(0), d, c.norm_eps, s, b);
+    } else {
+        embed(weights_->embedding_.bf16.data<bf16_t>(), w.tokens, weights_->embed_norm_, row(0), d, c.norm_eps, s, b);
+    }
     int block = 0;
     const bool grouped = b >= grouped_min_ && fast_experts_ && !c.exl3;
     for (const auto& v : plan_) {
@@ -684,8 +720,14 @@ Status Executor::record(hipStream_t s) {
                                  static_cast<std::uint64_t>(plane.k) * plane.n / 8, plane.k, plane.n, partial, nullptr,
                                  static_cast<int>(plane.n), static_cast<int>(plane.k), splits, 0.f};
     };
-    gpu_ops::embed(weights_->embedding_.bf16.data<bf16_t>(), w.control, weights_->embed_norm_, row(0), d,
-                   c.norm_eps, s, 1);
+    if (weights_->embedding_.encoding == weights::MatrixEncoding::Int8W32) {
+        gpu_ops::embed_int8_w32(weights_->embedding_.codes.data<std::int8_t>(),
+                                weights_->embedding_.scales.data<fp16_t>(),
+                                w.control, weights_->embed_norm_, row(0), d, c.norm_eps, s, 1);
+    } else {
+        gpu_ops::embed(weights_->embedding_.bf16.data<bf16_t>(), w.control, weights_->embed_norm_, row(0), d,
+                       c.norm_eps, s, 1);
+    }
     int block = 0;
     for (const auto& v : plan_) {
         const int visit = static_cast<int>(&v - plan_.data());

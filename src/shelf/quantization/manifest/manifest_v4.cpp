@@ -132,6 +132,7 @@ std::string internal_scale_tag(QuantScalarType dtype) {
     switch (dtype) {
         case QuantScalarType::F32: return "F32";
         case QuantScalarType::E8M0: return "E8M0";
+        case QuantScalarType::FP16: return "FP16";
         default: break;
     }
     return "U8";
@@ -313,7 +314,8 @@ Status normalize_descriptor(
     }
     const QuantPayloadRef* codes = shelf::quantization::find_payload(desc, QuantPayloadRole::Codes);
     const QuantPayloadRef* scale = shelf::quantization::find_payload(desc, QuantPayloadRole::Scale);
-    out.codes = QuantizedTensorRef{codes->tensor, "U8", codes->crc32};
+    out.codes = QuantizedTensorRef{
+        codes->tensor, desc.quant.encoding == QuantizedEncoding::Int8W32 ? "I8" : "U8", codes->crc32};
     out.metadata1 = QuantizedTensorRef{
         scale->tensor, internal_scale_tag(scale_semantic_dtype(desc.quant.encoding)), scale->crc32};
     return Status::make_ok();
@@ -388,7 +390,7 @@ nlohmann::json tensor_to_v4(const QuantizedTensorMetadata& t) {
         nlohmann::json pj;
         pj["role"] = role_name(QuantPayloadRole::Codes);
         pj["tensor"] = t.codes->tensor;
-        pj["dtype"] = "U8";
+        pj["dtype"] = enc == QuantizedEncoding::Int8W32 ? "I8" : "U8";
         nlohmann::json shape = nlohmann::json::array();
         if (enc == QuantizedEncoding::Exl3) {
             shape = tj["layout"]["physical_shape"];
@@ -458,6 +460,7 @@ const char* v4_encoding_name(QuantizedEncoding enc) {
         case QuantizedEncoding::Mxfp4: return kMxfp4V4EncodingName;
         case QuantizedEncoding::Exl3: return "exl3_trellis";
         case QuantizedEncoding::Fp8PerChannel: return kFp8PerChannelEncodingName;
+        case QuantizedEncoding::Int8W32: return kInt8W32EncodingName;
     }
     return "unknown";
 }
@@ -467,6 +470,7 @@ Result<QuantizedEncoding> parse_v4_encoding(const std::string& name) {
     if (name == kFp8V4EncodingName) return QuantizedEncoding::Fp8;
     if (name == kMxfp4V4EncodingName) return QuantizedEncoding::Mxfp4;
     if (name == "exl3_trellis") return QuantizedEncoding::Exl3;
+    if (name == kInt8W32EncodingName) return QuantizedEncoding::Int8W32;
     return Status::invalid_argument("unsupported quantized tensor encoding", __FILE__, __LINE__);
 }
 

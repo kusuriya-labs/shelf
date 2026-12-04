@@ -35,7 +35,7 @@ struct Visit {
 Result<std::optional<Config>> probe_config(const std::string& dir);
 std::array<Visit, 48> visits(const Config& config);
 
-enum class Scheme { Bf16, F32, Nvfp4, Mxfp8, Exl3 };
+enum class Scheme { Bf16, F32, Nvfp4, Mxfp8, Exl3, Int8W32 };
 
 struct TensorPlan {
     io::SType dtype;

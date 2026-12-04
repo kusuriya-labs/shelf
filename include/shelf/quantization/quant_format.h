@@ -11,6 +11,7 @@ constexpr uint32_t kFp8ScaleBlockN = 128;
 constexpr uint32_t kFp8ScaleBlockK = 128;
 constexpr uint32_t kMxfp4ScaleBlockK = 32;
 constexpr uint32_t kMxfp4WeightsPerCode = 2;
+constexpr uint32_t kInt8W32ScaleBlockK = 32;
 
 // Metadata placement relative to the codes matrix.
 //
@@ -30,6 +31,7 @@ enum class MetaCountMode : uint8_t {
 enum class MetaStorage : uint8_t {
     U8 = 0,
     F32 = 1,
+    F16 = 2,
 };
 
 struct QuantMetaDesc {
@@ -54,6 +56,7 @@ enum class QuantFormatId : uint8_t {
     Mxfp4Finegrained = 3,
     Exl3Trellis = 4,
     Fp8PerChannel = 5,
+    Int8W32 = 6,
 };
 
 static_assert(static_cast<uint8_t>(QuantFormatId::None) == 0);
@@ -62,6 +65,7 @@ static_assert(static_cast<uint8_t>(QuantFormatId::Fp8Finegrained) == 2);
 static_assert(static_cast<uint8_t>(QuantFormatId::Mxfp4Finegrained) == 3);
 static_assert(static_cast<uint8_t>(QuantFormatId::Exl3Trellis) == 4);
 static_assert(static_cast<uint8_t>(QuantFormatId::Fp8PerChannel) == 5);
+static_assert(static_cast<uint8_t>(QuantFormatId::Int8W32) == 6);
 
 inline constexpr QuantFormatDesc kBf16FormatDesc = {
     16, 1, 32,
@@ -121,6 +125,16 @@ inline constexpr QuantFormatDesc kExl3TrellisFormatDesc = {
     },
 };
 
+inline constexpr QuantFormatDesc kInt8W32FormatDesc = {
+    kInt8W32ScaleBlockK, 1, kInt8W32ScaleBlockK,
+    {
+        {2, MetaCountMode::PerBlock, MetaStorage::F16, 1, kInt8W32ScaleBlockK},
+        {0, MetaCountMode::None, MetaStorage::U8},
+        {0, MetaCountMode::None, MetaStorage::U8},
+        {0, MetaCountMode::None, MetaStorage::U8},
+    },
+};
+
 inline constexpr const QuantFormatDesc* quant_format_desc(QuantFormatId id) {
     switch (id) {
         case QuantFormatId::Bf16: return &kBf16FormatDesc;
@@ -128,6 +142,7 @@ inline constexpr const QuantFormatDesc* quant_format_desc(QuantFormatId id) {
         case QuantFormatId::Mxfp4Finegrained: return &kMxfp4FinegrainedFormatDesc;
         case QuantFormatId::Exl3Trellis: return &kExl3TrellisFormatDesc;
         case QuantFormatId::Fp8PerChannel: return &kFp8PerChannelFormatDesc;
+        case QuantFormatId::Int8W32: return &kInt8W32FormatDesc;
         default: return nullptr;
     }
 }

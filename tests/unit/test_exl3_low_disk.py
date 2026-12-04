@@ -360,6 +360,7 @@ class LowDiskTest(unittest.TestCase):
             with mock.patch.object(q_mod, 'resolve_backend', return_value='cuda'), \
                  mock.patch.object(q_mod, 'verify_extension', return_value={'multiplier': 0x00DCD12D, 'path': 'ext', 'sha256': '0'}), \
                  mock.patch.object(q_mod, 'normalize_gdn_weights'), \
+                 mock.patch.object(q_mod, 'quantize_embed_dir') as mock_qe, \
                  mock.patch.object(q_mod, 'run', side_effect=fake_run), \
                  mock.patch.object(sys, 'argv', [
                      'shelf_quantize.py', 'convert',
@@ -369,6 +370,7 @@ class LowDiskTest(unittest.TestCase):
                      '--checkpoint-dtype', 'bf16', '--no-checkpoint', '--shard-size', '2048',
                  ]):
                 q_mod.main()
+            mock_qe.assert_called_once_with(out, in_place=True)
             convert_cmd = calls[0]
             for flag in ('--low-disk', '--no-checkpoint', '--hf-repo', 'org/repo', '--hf-revision', 'rev1',
                          '--adapter', 'org/lora', '--adapter-revision', 'rev2', '--checkpoint-dtype', 'bf16', '--shard_size', '2048'):
@@ -378,6 +380,7 @@ class LowDiskTest(unittest.TestCase):
             self.assertTrue(report['no_checkpoint'])
             self.assertEqual(report['hf_repo'], 'org/repo')
             self.assertEqual(report['shard_size'], 2048)
+            self.assertEqual(report['embed_quant'], 'int8_w32')
 
     def test_rejects_overlapping_model_and_work_or_output_dirs(self):
         spec = importlib.util.spec_from_file_location('shelf_quantize_overlap_cli', ROOT / 'tools/quantize/shelf_quantize.py')

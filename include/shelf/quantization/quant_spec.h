@@ -78,6 +78,8 @@ constexpr WeightBlockShape default_weight_block(manifest::QuantizedEncoding enc)
             return WeightBlockShape{kFp8ScaleBlockN, kFp8ScaleBlockK};
         case manifest::QuantizedEncoding::Mxfp4:
             return WeightBlockShape{1u, kMxfp4ScaleBlockK};
+        case manifest::QuantizedEncoding::Int8W32:
+            return WeightBlockShape{1u, kInt8W32ScaleBlockK};
         case manifest::QuantizedEncoding::Exl3:
             return WeightBlockShape{1u, 1u};
         case manifest::QuantizedEncoding::Fp8PerChannel:
@@ -116,6 +118,12 @@ inline std::optional<WeightScaleSpec> default_weight_scale_spec(
                 ScaleGranularity::MatrixBlock,
                 default_weight_block(enc),
                 QuantScalarType::E8M0,
+                ScaleApplication::Multiply};
+        case manifest::QuantizedEncoding::Int8W32:
+            return WeightScaleSpec{
+                ScaleGranularity::MatrixBlock,
+                default_weight_block(enc),
+                QuantScalarType::FP16,
                 ScaleApplication::Multiply};
     }
     return std::nullopt;
@@ -190,6 +198,8 @@ inline KVQuantSpec kv_quant_spec(manifest::QuantizedEncoding enc, uint32_t head_
             break;
         case manifest::QuantizedEncoding::Fp8PerChannel:
             break;
+        case manifest::QuantizedEncoding::Int8W32:
+            break;
         case manifest::QuantizedEncoding::Bf16:
             break;
     }
@@ -224,6 +234,8 @@ inline Status validate_kv_quant_spec(const KVQuantSpec& spec) {
             }
             return Status::make_ok();
         case manifest::QuantizedEncoding::Mxfp4:
+            break;
+        case manifest::QuantizedEncoding::Int8W32:
             break;
         case manifest::QuantizedEncoding::Exl3:
             break;

@@ -5,6 +5,7 @@ namespace shelf::execution {
 
 enum class EmbeddingStorage : uint8_t {
     Bf16 = 0,
+    Int8W32 = 1,
 };
 
 enum class EmbeddingImplementation : uint8_t {

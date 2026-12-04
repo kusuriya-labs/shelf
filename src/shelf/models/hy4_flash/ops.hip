@@ -224,6 +224,24 @@ __global__ void gather_rows(Mat x, const int *ids, Mat y, int repeat) {
         y.p[i] = id >= 0 && id < x.rows ? x.p[size_t(id) * x.cols + i % x.cols] : 0;
     }
 }
+__global__ void gather_rows_int8_w32(const int8_t *codes, const uint16_t *scales, int rows, int cols,
+                                     const int *ids, Mat y, int repeat) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < size_t(y.rows) * y.cols) {
+        const size_t step = size_t(repeat) * size_t(cols);
+        const int id = ids[i / step];
+        const size_t col = i % size_t(cols);
+        if (id >= 0 && id < rows) {
+            const size_t blocks = size_t(cols >> 5);
+            const uint16_t sb = scales[size_t(id) * blocks + (col >> 5)];
+            const float scale = static_cast<float>(*reinterpret_cast<const _Float16 *>(&sb));
+            const int8_t q = codes[size_t(id) * size_t(cols) + col];
+            y.p[i] = f32_to_bf16_rne_device(static_cast<float>(q) * scale);
+        } else {
+            y.p[i] = 0;
+        }
+    }
+}
 template <int Rows>
 __global__ void hc_mix_multi(Mat x, Param fn, Param scale, Param base, float *gates, int count) {
     __shared__ float s_dot[Rows][8][8], s_norm[Rows][8];
@@ -752,12 +770,23 @@ Mat Ops::embed(const std::vector<int> &ids, bool expand) {
     return embed_device(indices(ids), ids.size(), expand);
 }
 Mat Ops::embed_device(const int *list, int rows, bool expand) {
-    const auto &w = gpu.model.at("model.embed_tokens.weight", rank);
-    if (w.spec.shape != std::vector<size_t>{120832, 3072} || w.spec.dtype != io::SType::BF16)
-        throw std::runtime_error("embedding の形状・型が異なります");
-    Mat x{static_cast<uint16_t *>(const_cast<void *>(gpu.device(w))), 120832, 3072};
     Mat y = mat(rows, expand ? 12288 : 3072);
-    gather_rows<<<grid(y), 256, 0, stream>>>(x, list, y, expand ? 4 : 1);
+    if (const auto *w = gpu.model.find("model.embed_tokens.weight", rank)) {
+        if (w->spec.shape != std::vector<size_t>{120832, 3072} || w->spec.dtype != io::SType::BF16)
+            throw std::runtime_error("embedding の形状・型が異なります");
+        Mat x{static_cast<uint16_t *>(const_cast<void *>(gpu.device(*w))), 120832, 3072};
+        gather_rows<<<grid(y), 256, 0, stream>>>(x, list, y, expand ? 4 : 1);
+    } else {
+        const auto &wc = gpu.model.at("model.embed_tokens.int8_w32", rank);
+        const auto &ws = gpu.model.at("model.embed_tokens.int8_w32_scales", rank);
+        if (wc.spec.shape != std::vector<size_t>{120832, 3072} || wc.spec.dtype != io::SType::I8 ||
+            ws.spec.shape != std::vector<size_t>{120832, 96} || ws.spec.dtype != io::SType::F16)
+            throw std::runtime_error("embedding int8_w32 の形状・型が異なります");
+        gather_rows_int8_w32<<<grid(y), 256, 0, stream>>>(
+            static_cast<const int8_t *>(gpu.device(wc)),
+            static_cast<const uint16_t *>(gpu.device(ws)),
+            120832, 3072, list, y, expand ? 4 : 1);
+    }
     checked(hipGetLastError());
     return y;
 }

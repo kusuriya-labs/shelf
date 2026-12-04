@@ -24,6 +24,10 @@ def _install_stubs():
         sys.path.insert(0, str(PKG))
     old_backend = os.environ.get('EXL3_BACKEND')
     os.environ['EXL3_BACKEND'] = 'auto'
+    try:
+        importlib.import_module('exllamav3_ext')
+    except Exception:
+        pass
     if not hasattr(sys.modules.get('exllamav3_ext'), 'silu_mul'):
         old_ext = sys.modules.get('exllamav3_ext')
 
@@ -578,5 +582,64 @@ def test_quantize_and_validate_hunyuan_dense(tmp_path, low_disk):
         )
         assert logits_cached.shape == (1, 4, 384)
         assert torch.isfinite(logits_cached[..., :300]).all()
+    finally:
+        q_model.unload()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='GPU が必要です')
+def test_hunyuan_dense_tied_embed_int8_w32_load_and_forward(tmp_path):
+    """tied lm_head (alt_key=model.embed_tokens) が int8_w32 埋め込み経由で GPU ロード・推論できる。"""
+    import subprocess
+    import sys
+    from pathlib import Path
+    import torch.nn.functional as F
+
+    src_dir = tmp_path / 'bf16_tied'
+    out_dir = tmp_path / 'int8_embed_tied'
+    _build_synthetic_dir(
+        src_dir,
+        num_layers=1,
+        hidden_size=256,
+        intermediate_size=512,
+        num_q_heads=2,
+        num_kv_heads=2,
+        head_dim=128,
+        vocab_size=300,
+        seed=77,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    quant_cli = root / 'tools/quantize/shelf_quantize.py'
+    subprocess.run(
+        [sys.executable, str(quant_cli), 'quantize-embed', '--model', str(src_dir), '--out-dir', str(out_dir)],
+        cwd=str(root),
+        check=True,
+    )
+
+    input_ids = torch.tensor([[1, 10, 20, 30]], dtype=torch.long)
+
+    ref_cfg = Config.from_directory(str(src_dir))
+    ref_model = Model.from_config(ref_cfg)
+    ref_model.load(device='cuda:0')
+    try:
+        ref_logits = ref_model.forward(input_ids, {'attn_mode': 'flash_attn_nc'}).float()
+    finally:
+        ref_model.unload()
+
+    q_cfg = Config.from_directory(str(out_dir))
+    q_model = Model.from_config(q_cfg)
+    q_model.load(device='cuda:0')
+    try:
+        lm_head = q_model.modules[-1]
+        assert lm_head.used_alt_key is True
+        q_logits = q_model.forward(input_ids, {'attn_mode': 'flash_attn_nc'}).float()
+        assert q_logits.shape == (1, 4, 384)
+        assert torch.isfinite(q_logits[..., :300]).all()
+        cos = F.cosine_similarity(
+            ref_logits[..., :300].reshape(-1, 300),
+            q_logits[..., :300].reshape(-1, 300),
+            dim=-1,
+        ).min().item()
+        assert cos > 0.99, f'tied lm_head int8_w32 logits cosine similarity too low: {cos}'
     finally:
         q_model.unload()
