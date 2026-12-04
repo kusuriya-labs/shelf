@@ -1,6 +1,6 @@
 #include <shelf/models/qwen35moe/runtime/pipeline_stage_model.h>
 
-#include <shelf/models/common/qwen_hybrid/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_model.h>
 #include <shelf/models/qwen35moe/runtime/executor_footprint.h>
@@ -75,15 +75,15 @@ public:
 
     bool uses_exl3_linear() const override { return qwen35moe::uses_exl3_linear(model_.weights()); }
 
-    Result<qhy::ExecutorPlan> plan_executor(
-        std::uint32_t max_sequences, const qhy::ExecutorConfig& config) const override {
+    Result<shelf::runtime::ExecutorPlan> plan_executor(
+        std::uint32_t max_sequences, const shelf::runtime::ExecutorConfig& config) const override {
         return plan_moe_model_executor(model_, max_sequences, config);
     }
 
-    Result<qhy::Executor> create_executor(
-        qhy::SequenceSlotPool& sequence_pool, qhy::GdnStatePool& gdn_state_pool,
-        qhy::PagedKVPool& kv_pool, gpu::GpuArena& arena,
-        const qhy::ExecutorConfig& config) const override {
+    Result<shelf::runtime::Executor> create_executor(
+        shelf::state::SequenceSlotPool& sequence_pool, shelf::state::GdnStatePool& gdn_state_pool,
+        shelf::state::PagedKVPool& kv_pool, gpu::GpuArena& arena,
+        const shelf::runtime::ExecutorConfig& config) const override {
         return create_moe_model_executor(model_, sequence_pool, gdn_state_pool, kv_pool, arena,
                                          config);
     }

@@ -118,7 +118,11 @@ tensor_parallel_context）と `models/tp_rank_model.h` / `models/pipeline_stage_
 | `models/qwen35/runtime/executor.h` | `shelf::runtime::Executor` / `ExecutorConfig` / `RuntimeModelView` など |
 | `models/qwen35/runtime/tensor_parallel.h` | `shelf::runtime::TpCoordinator` / `TpRankRuntime` / `TpRankRuntimeConfig` など |
 | `models/qwen35/runtime/pipeline_parallel.h` | `shelf::runtime::PipelineStageRuntime` / `PipelineParallelCoordinator` など |
-| `models/qwen35/runtime/continuous_batcher.h` など | `shelf::runtime::ContinuousBatcher` など |
+
+参照だけを再公開する alias ヘッダ（`continuous_batcher.h`、`execution_types.h`、
+`runtime_request.h`、`scheduling_types.h`、`token_budget_scheduler.h`、
+`tp_batch_hook.h`、`dflash2_session_pool.h`、`common/qwen_hybrid/executor.h`）は削除し、
+呼び出し側は `shelf::runtime::*` / `shelf::state::*` を直接使う。
 
 apps と family 固有コードは alias 経由で共通型を扱う。
 実装そのものは `runtime/**` に置き、同じ型を 2 箇所で定義しない。

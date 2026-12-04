@@ -1,7 +1,7 @@
 #include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
-#include <shelf/models/common/qwen_hybrid/executor.h>
+#include <shelf/runtime/executor.h>
 #include <shelf/models/common/moe/expert_cache.h>
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_config.h>
@@ -104,16 +104,16 @@ public:
         return qwen35moe::exl3_linear_shape(model_.weights());
     }
 
-    shelf::Result<qhy::ExecutorPlan> plan_executor(
+    shelf::Result<shelf::runtime::ExecutorPlan> plan_executor(
         std::uint32_t max_sequences,
-        const qhy::ExecutorConfig& config) const override {
+        const shelf::runtime::ExecutorConfig& config) const override {
         auto plan_res = plan_moe_model_executor(model_, max_sequences, config);
         if (!plan_res.ok()) return plan_res.status();
-        qhy::ExecutorPlan plan = plan_res.release();
+        shelf::runtime::ExecutorPlan plan = plan_res.release();
         if (cache_ != nullptr) {
             auto prev = std::move(plan.post_create);
             auto cache = cache_;
-            plan.post_create = [prev = std::move(prev), cache](qhy::Executor& ex) -> Status {
+            plan.post_create = [prev = std::move(prev), cache](shelf::runtime::Executor& ex) -> Status {
                 if (prev) {
                     Status st = prev(ex);
                     if (!st.ok()) return st;
@@ -127,10 +127,10 @@ public:
         return plan;
     }
 
-    shelf::Result<qhy::Executor> create_executor(
-        qhy::SequenceSlotPool& sequence_pool, qhy::GdnStatePool& gdn_state_pool,
-        qhy::PagedKVPool& kv_pool, gpu::GpuArena& arena,
-        const qhy::ExecutorConfig& config) const override {
+    shelf::Result<shelf::runtime::Executor> create_executor(
+        shelf::state::SequenceSlotPool& sequence_pool, shelf::state::GdnStatePool& gdn_state_pool,
+        shelf::state::PagedKVPool& kv_pool, gpu::GpuArena& arena,
+        const shelf::runtime::ExecutorConfig& config) const override {
         auto created = create_moe_model_executor(model_, sequence_pool, gdn_state_pool,
                                                  kv_pool, arena, config);
         if (created.ok() && cache_ != nullptr) {
@@ -150,9 +150,9 @@ private:
     std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
 
-Result<qhy::ExecutorPlan> plan_executor_impl(
+Result<shelf::runtime::ExecutorPlan> plan_executor_impl(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
-    const qhy::ExecutorConfig& config) {
+    const shelf::runtime::ExecutorConfig& config) {
     std::uint32_t tp_size = 1u;
     std::uint32_t tp_rank = 0u;
     std::uint32_t ep_size = 1u;
@@ -173,8 +173,8 @@ Result<qhy::ExecutorPlan> plan_executor_impl(
             __FILE__, __LINE__);
     }
 
-    std::vector<qhy::LayerOverrideSource> overrides =
-        qhy::read_layer_override_sources(static_cast<std::uint32_t>(model.text_config().hidden_size));
+    std::vector<shelf::runtime::LayerOverrideSource> overrides =
+        shelf::runtime::read_layer_override_sources(static_cast<std::uint32_t>(model.text_config().hidden_size));
     std::vector<std::uint32_t> override_layers;
     override_layers.reserve(overrides.size());
     for (const auto& ov : overrides) override_layers.push_back(ov.layer);
@@ -198,12 +198,12 @@ Result<qhy::ExecutorPlan> plan_executor_impl(
                                                   lower_options);
     if (!lowered.ok()) return lowered.status();
 
-    qhy::ExecutorModelInput input;
+    shelf::runtime::ExecutorModelInput input;
     input.model.config = &model.text_config();
     input.model.embed_tokens = &model.weights().embed_tokens;
     input.lowered = lowered.release();
     input.layer_overrides = std::move(overrides);
-    return qhy::plan_executor(std::move(input), max_sequences, config);
+    return shelf::runtime::plan_executor(std::move(input), max_sequences, config);
 }
 
 }  // namespace
@@ -259,19 +259,19 @@ Result<std::unique_ptr<TpRankModel>> build_tp_rank_model(
         std::make_unique<MoeTpRankModel>(model_result.release(), context_result.release()));
 }
 
-Result<qhy::ExecutorPlan> plan_moe_model_executor(
+Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
-    const qhy::ExecutorConfig& config) {
+    const shelf::runtime::ExecutorConfig& config) {
     return plan_executor_impl(model, max_sequences, config);
 }
 
-Result<qhy::Executor> create_moe_model_executor(
-    const Qwen35MoeModel& model, qhy::SequenceSlotPool& sequence_pool,
-    qhy::GdnStatePool& gdn_state_pool, qhy::PagedKVPool& kv_pool, gpu::GpuArena& arena,
-    const qhy::ExecutorConfig& config) {
+Result<shelf::runtime::Executor> create_moe_model_executor(
+    const Qwen35MoeModel& model, shelf::state::SequenceSlotPool& sequence_pool,
+    shelf::state::GdnStatePool& gdn_state_pool, shelf::state::PagedKVPool& kv_pool, gpu::GpuArena& arena,
+    const shelf::runtime::ExecutorConfig& config) {
     auto plan_res = plan_executor_impl(model, sequence_pool.max_sequences(), config);
     if (!plan_res.ok()) return plan_res.status();
-    return qhy::create_executor_from_plan(
+    return shelf::runtime::create_executor_from_plan(
         plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
 }
 
