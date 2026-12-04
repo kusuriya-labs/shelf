@@ -40,7 +40,7 @@ Status require_experts(const MatrixWeight& weight, const MatrixWeight& host,
 
 Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
                                      const Qwen4MoeLoweringGeometry& geometry,
-                                     const Qwen4MoeWeights& weights,
+                                     const moe::Qwen4MoeWeights& weights,
                                      const Qwen4MoeLoweringIndices& indices,
                                      RT::ValueId post_norm,
                                      const char* debug_prefix) {

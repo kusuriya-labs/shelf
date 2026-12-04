@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/models/qwen4/model/weights.h>
+#include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/models/qwen4/exp/config.h>
 #include <vector>
 
@@ -13,11 +14,11 @@ namespace exp {
 using Qwen4ExpHyperConnectionWeights = ::shelf::qwen4::Qwen4HyperConnectionWeights;
 using Qwen4ExpAttentionWeights = ::shelf::qwen4::Qwen4AttentionWeights;
 using Qwen4ExpPleWeights = ::shelf::qwen4::Qwen4PleWeights;
-using Qwen4ExpExpertRange = ::shelf::qwen4::Qwen4ExpertRange;
-using Qwen4ExpMoeWeights = ::shelf::qwen4::Qwen4MoeWeights;
+using Qwen4ExpExpertRange = ::shelf::qwen4::moe::Qwen4ExpertRange;
+using Qwen4ExpMoeWeights = ::shelf::qwen4::moe::Qwen4MoeWeights;
 using Qwen4ExpLayerWeights = ::shelf::qwen4::Qwen4LayerWeights;
 using Qwen4ExpMtpWeights = ::shelf::qwen4::Qwen4MtpWeights;
-using Qwen4ExpRankWeights = ::shelf::qwen4::Qwen4RankWeights;
+using Qwen4ExpRankWeights = ::shelf::qwen4::moe::Qwen4MoeRankWeights;
 using Qwen4ExpLoadOptions = ::shelf::qwen4::Qwen4LoadOptions;
 
 std::vector<std::string> qwen4exp_rank_logical_names(
@@ -26,8 +27,8 @@ std::vector<std::string> qwen4exp_rank_logical_names(
     const shelf::runtime::PipelineStage& stage = {},
     std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u, bool mtp_split = false);
 
-using ::shelf::qwen4::exl3_linear_shape;
-using ::shelf::qwen4::mtp_exl3_linear_shape;
+using ::shelf::qwen4::moe::exl3_linear_shape;
+using ::shelf::qwen4::moe::mtp_exl3_linear_shape;
 
 // Loads one tensor-parallel rank of a Qwen4Exp checkpoint. The routed expert plane is
 // EXL3 or MXFP4; a Qwen4-MoE checkpoint with FP8 E4M3 experts has its own loader.

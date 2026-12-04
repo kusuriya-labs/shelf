@@ -194,11 +194,13 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   `qwen4::expert_residency` がこれを組み立てる
 - `shelf_qwen4_hybrid` は Qwen4 の text architecture を担う。`qwen4/model` の
   config・body weights・layer/model lowering（hyper-connection / PLE / QSA / GDN）、
-  `qwen4/weights` の rank load / TP plan / validation を置く。Qwen4 の FFN は
-  producer として分離してあり、layer 配線は `emit_qwen4_layer_body` と
+  `qwen4/weights` の rank load / TP plan / validation を置く。body の weight view
+  `Qwen4LayerWeights` は FFN を持たない。layer 配線は `emit_qwen4_layer_body` と
   `emit_qwen4_layer_apply` に分かれる
 - `qwen4/moe` は routed-expert FFN の構造と validation、および Qwen4 MoE FFN の
-  lowering を持つ。`Qwen4MoeLayerLowering` が body と MoE FFN を合成する
+  lowering を持つ。`Qwen4MoeWeights` が FFN weight view、`Qwen4MoeRankWeights` が
+  body と per-layer FFN・expert residency の rank owner、`Qwen4MoeLayerLowering` が
+  body と MoE FFN を合成する
 - `shelf_qwen4exp` は Qwen3.8-Flash-Next（`model_type=qwen4_exp`）固有の
   EXL3/MXFP4 expert loader・`alesha_v3` 後付け中間層ループ・`--moe-cpu` ホスト併用配置を
   担う（詳細は [qwen4exp.md](qwen4exp.md)）

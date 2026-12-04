@@ -92,7 +92,7 @@ std::size_t mtp_grouped_executor_bytes(const Qwen4MoeModel& model,
         model.text_config(), rows, 0u,
         static_cast<std::uint32_t>(model.weights().layers.empty()
                                        ? 0u
-                                       : model.weights().layers.front().mlp.experts.local_experts));
+                                       : model.weights().ffn.front().experts.local_experts));
 }
 
 }  // namespace moe

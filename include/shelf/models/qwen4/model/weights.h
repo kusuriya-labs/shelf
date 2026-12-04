@@ -62,38 +62,13 @@ struct Qwen4PleWeights {
     shelf::gpu::Tensor norm_conv;
 };
 
-// One routed-expert projection of one rank is the shared rank-3 MatrixWeight form:
-// experts are contiguous global indices [expert_begin, expert_begin + experts), and the
-// encoding-specific plane (EXL3 trellis / MXFP4 native) is described by MatrixWeight.
-struct Qwen4ExpertRange {
-    std::uint32_t global_experts = 0;
-    std::uint32_t local_experts = 0;
-    std::uint32_t expert_begin = 0;
-};
-
-struct Qwen4MoeWeights {
-    shelf::weights::MatrixWeight router;       // [global experts, hidden] replicated
-    shelf::weights::MatrixWeight shared_gate;  // [1, hidden] replicated
-    shelf::weights::MatrixWeight shared_gate_proj;
-    shelf::weights::MatrixWeight shared_up_proj;
-    shelf::weights::MatrixWeight shared_down_proj;
-
-    shelf::weights::MatrixWeight gate_experts;
-    shelf::weights::MatrixWeight up_experts;
-    shelf::weights::MatrixWeight down_experts;
-    // Cold experts of the same layer. Empty when the rank keeps every expert in VRAM.
-    // A host plane's expert index is the local expert index minus `vram_experts`.
-    shelf::weights::MatrixWeight gate_experts_host;
-    shelf::weights::MatrixWeight up_experts_host;
-    shelf::weights::MatrixWeight down_experts_host;
-    Qwen4ExpertRange experts;
-};
-
+// One decoder layer's non-FFN weights. The FFN view is owned by the FFN module: a
+// routed-expert layer adds it to Qwen4MoeRankWeights, so this structure never requires an
+// expert plane to exist.
 struct Qwen4LayerWeights {
     Qwen4HyperConnectionWeights attn_hyper_connection;
     Qwen4HyperConnectionWeights mlp_hyper_connection;
     Qwen4AttentionWeights attention;
-    Qwen4MoeWeights mlp;
     Qwen4PleWeights ple;
 };
 
@@ -116,23 +91,10 @@ struct Qwen4RankWeights {
     Qwen4MtpWeights mtp;
     // Backs the embedding table. Pinned host memory, device-readable.
     shelf::weights::PinnedHostArena pinned_host;
-    // Cold routed experts of every layer. Pinned host memory, device-readable.
-    shelf::weights::PinnedHostArena expert_host;
-    // Device int32 [layers][local_experts]: >= 0 is a VRAM slot, -1 - slot is a host
-    // slot. Empty when no expert is offloaded.
-    shelf::gpu::Tensor expert_slot_map;
-    // Device uint32 [layers][local_experts]: routes observed in the current batch.
-    // The expert cache reads and clears it between steps.
-    shelf::gpu::Tensor expert_route_freq;
-    std::uint32_t vram_experts = 0;
-    std::uint32_t host_experts = 0;
 
     [[nodiscard]] std::uint64_t resident_bytes() const noexcept;
     [[nodiscard]] std::uint64_t host_pinned_bytes() const noexcept {
         return pinned_host.used();
-    }
-    [[nodiscard]] std::uint64_t host_expert_bytes() const noexcept {
-        return expert_host.used();
     }
 };
 
@@ -195,14 +157,6 @@ inline std::uint64_t Qwen4RankWeights::resident_bytes() const noexcept {
         detail::add_matrix(total, mtp.layer.attention.index_qk_proj);
         detail::add_tensor(total, mtp.layer.attention.index_q_layernorm);
         detail::add_tensor(total, mtp.layer.attention.index_k_layernorm);
-        detail::add_matrix(total, mtp.layer.mlp.router);
-        detail::add_matrix(total, mtp.layer.mlp.shared_gate);
-        detail::add_matrix(total, mtp.layer.mlp.shared_gate_proj);
-        detail::add_matrix(total, mtp.layer.mlp.shared_up_proj);
-        detail::add_matrix(total, mtp.layer.mlp.shared_down_proj);
-        detail::add_matrix(total, mtp.layer.mlp.gate_experts);
-        detail::add_matrix(total, mtp.layer.mlp.up_experts);
-        detail::add_matrix(total, mtp.layer.mlp.down_experts);
         detail::add_matrix(total, mtp.layer.ple.key_proj);
         detail::add_matrix(total, mtp.layer.ple.value_proj);
         detail::add_tensor(total, mtp.layer.ple.conv1d);
@@ -231,14 +185,6 @@ inline std::uint64_t Qwen4RankWeights::resident_bytes() const noexcept {
         detail::add_matrix(total, layer.attention.index_qk_proj);
         detail::add_tensor(total, layer.attention.index_q_layernorm);
         detail::add_tensor(total, layer.attention.index_k_layernorm);
-        detail::add_matrix(total, layer.mlp.router);
-        detail::add_matrix(total, layer.mlp.shared_gate);
-        detail::add_matrix(total, layer.mlp.shared_gate_proj);
-        detail::add_matrix(total, layer.mlp.shared_up_proj);
-        detail::add_matrix(total, layer.mlp.shared_down_proj);
-        detail::add_matrix(total, layer.mlp.gate_experts);
-        detail::add_matrix(total, layer.mlp.up_experts);
-        detail::add_matrix(total, layer.mlp.down_experts);
         detail::add_matrix(total, layer.ple.key_proj);
         detail::add_matrix(total, layer.ple.value_proj);
         detail::add_tensor(total, layer.ple.conv1d);
@@ -267,18 +213,6 @@ inline void note_exl3_linear(const Qwen4AttentionWeights& w,
     }
 }
 
-inline void note_exl3_linear(const Qwen4MoeWeights& w,
-                             shelf::weights::Exl3LinearShape& shape) noexcept {
-    shelf::weights::note_exl3_linear(w.router, shape);
-    shelf::weights::note_exl3_linear(w.shared_gate, shape);
-    shelf::weights::note_exl3_linear(w.shared_gate_proj, shape);
-    shelf::weights::note_exl3_linear(w.shared_up_proj, shape);
-    shelf::weights::note_exl3_linear(w.shared_down_proj, shape);
-    shelf::weights::note_exl3_linear(w.gate_experts, shape);
-    shelf::weights::note_exl3_linear(w.up_experts, shape);
-    shelf::weights::note_exl3_linear(w.down_experts, shape);
-}
-
 inline void note_exl3_linear(const Qwen4PleWeights& w,
                              shelf::weights::Exl3LinearShape& shape) noexcept {
     shelf::weights::note_exl3_linear(w.key_proj, shape);
@@ -295,7 +229,6 @@ inline shelf::weights::Exl3LinearShape exl3_linear_shape(
         note_exl3_linear(layer.attn_hyper_connection, shape);
         note_exl3_linear(layer.mlp_hyper_connection, shape);
         note_exl3_linear(layer.attention, shape);
-        note_exl3_linear(layer.mlp, shape);
         note_exl3_linear(layer.ple, shape);
     }
     return shape;
@@ -314,7 +247,6 @@ inline shelf::weights::Exl3LinearShape mtp_exl3_linear_shape(
     note_exl3_linear(mtp.layer.attn_hyper_connection, shape);
     note_exl3_linear(mtp.layer.mlp_hyper_connection, shape);
     note_exl3_linear(mtp.layer.attention, shape);
-    note_exl3_linear(mtp.layer.mlp, shape);
     note_exl3_linear(mtp.layer.ple, shape);
     const shelf::weights::MatrixWeight& head = weights.lm_head;
     if (head.encoding == shelf::weights::MatrixEncoding::Exl3) {

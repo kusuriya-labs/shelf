@@ -3,7 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
 #include <shelf/models/qwen4/model/layer_lowering.h>
-#include <shelf/models/qwen4/model/weights.h>
+#include <shelf/models/qwen4/moe/weights.h>
 
 #include <cstdint>
 #include <string>
@@ -65,7 +65,7 @@ struct Qwen4MoeLoweringIndices {
 Result<::shelf::runtime::ValueId> emit_qwen4_moe(
     ::shelf::models::Emitter& em,
     const Qwen4MoeLoweringGeometry& geometry,
-    const Qwen4MoeWeights& weights,
+    const moe::Qwen4MoeWeights& weights,
     const Qwen4MoeLoweringIndices& indices,
     ::shelf::runtime::ValueId post_norm,
     const char* debug_prefix);
@@ -75,7 +75,7 @@ Result<::shelf::runtime::ValueId> emit_qwen4_moe(
 // own layer type instead of changing this one.
 struct Qwen4MoeLayerLowering : Qwen4LayerLowering {
     Qwen4MoeLoweringGeometry moe_geometry;
-    Qwen4MoeWeights moe_weights;
+    moe::Qwen4MoeWeights moe_weights;
     Qwen4MoeLoweringIndices moe_indices;
 };
 

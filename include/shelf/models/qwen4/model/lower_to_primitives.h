@@ -5,7 +5,7 @@
 #include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen4/model/looped_adapter_types.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/models/qwen4/model/weights.h>
+#include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/runtime/loop_gate.h>
 
 #include <cstdint>
@@ -46,7 +46,7 @@ struct Qwen4LowerOptions {
 // embedding rows are the second external input when the model has PLE.
 Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     const Qwen4TextConfig& config,
-    const Qwen4RankWeights& weights,
+    const moe::Qwen4MoeRankWeights& weights,
     const Qwen4LowerOptions& options = {});
 
 // Lowers the rank-local MTP draft head. The graph reads the target token id and the wide
@@ -55,7 +55,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
 // key-state pool.
 Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const Qwen4TextConfig& config,
-    const Qwen4RankWeights& weights,
+    const moe::Qwen4MoeRankWeights& weights,
     const Qwen4LowerOptions& options = {});
 
 }  // namespace qwen4

@@ -76,7 +76,7 @@ Status load_matrix(const qqb::QuantizedModelReader& reader, const std::string& n
 Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                        gpu::GpuArena& arena, hipStream_t stream,
                        const shelf::weights::WeightLoadOptions& options,
-                       qwen4::Qwen4MoeWeights& out) {
+                       qwen4::moe::Qwen4MoeWeights& out) {
     Status st = load_matrix(reader, prefix + "mlp.gate.weight", arena, stream, options,
                             out.router);
     if (!st.ok()) return st;
@@ -397,6 +397,7 @@ Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena
 
     RankWeights out;
     out.layers.resize(config.num_hidden_layers);
+    out.ffn.resize(config.num_hidden_layers);
 
     const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
                               const std::string& prefix,
@@ -553,6 +554,7 @@ Status validate_rank(const RankWeights& weights,
 
     for (std::size_t layer = 0; layer < weights.layers.size(); ++layer) {
         const qwen4::Qwen4LayerWeights& w = weights.layers[layer];
+        const qwen4::moe::Qwen4MoeWeights& ffn = weights.ffn[layer];
         st = expect_hyper(w.attn_hyper_connection, hidden, static_cast<std::uint32_t>(config.hc_count),
                           lowrank, "attn hyper");
         if (!st.ok()) return st;
@@ -631,28 +633,28 @@ Status validate_rank(const RankWeights& weights,
             if (!st.ok()) return st;
         }
 
-        st = expect_matrix(w.mlp.router,
+        st = expect_matrix(ffn.router,
                            static_cast<std::uint32_t>(config.ffn.num_experts), hidden,
                            "router");
         if (!st.ok()) return st;
-        st = expect_matrix(w.mlp.shared_gate, 1u, hidden, "shared gate");
+        st = expect_matrix(ffn.shared_gate, 1u, hidden, "shared gate");
         if (!st.ok()) return st;
-        st = expect_matrix(w.mlp.shared_gate_proj, shared_intermediate, hidden,
+        st = expect_matrix(ffn.shared_gate_proj, shared_intermediate, hidden,
                            "shared gate_proj");
         if (!st.ok()) return st;
-        st = expect_matrix(w.mlp.shared_up_proj, shared_intermediate, hidden,
+        st = expect_matrix(ffn.shared_up_proj, shared_intermediate, hidden,
                            "shared up_proj");
         if (!st.ok()) return st;
-        st = expect_matrix(w.mlp.shared_down_proj, hidden, shared_intermediate,
+        st = expect_matrix(ffn.shared_down_proj, hidden, shared_intermediate,
                            "shared down_proj");
         if (!st.ok()) return st;
-        st = expect_experts(w.mlp.gate_experts, local_experts, local_expert_intermediate,
+        st = expect_experts(ffn.gate_experts, local_experts, local_expert_intermediate,
                             hidden, "gate experts");
         if (!st.ok()) return st;
-        st = expect_experts(w.mlp.up_experts, local_experts, local_expert_intermediate,
+        st = expect_experts(ffn.up_experts, local_experts, local_expert_intermediate,
                             hidden, "up experts");
         if (!st.ok()) return st;
-        st = expect_experts(w.mlp.down_experts, local_experts, hidden,
+        st = expect_experts(ffn.down_experts, local_experts, hidden,
                             local_expert_intermediate, "down experts");
         if (!st.ok()) return st;
 

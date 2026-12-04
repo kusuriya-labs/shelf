@@ -1147,6 +1147,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
 
     Qwen4ExpRankWeights out;
     out.layers.resize(config.num_hidden_layers);
+    out.ffn.resize(config.num_hidden_layers);
 
     const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
                               const std::string& prefix,
@@ -1207,7 +1208,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
                      total - host_experts, host_experts, static_cast<unsigned long long>(slot_bytes));
         for (std::size_t l = 0; l < config.num_hidden_layers; ++l) {
             st = load_routed_moe(reader, layer_prefix(l), config, 1, 0, host_experts,
-                                 out.expert_host, arena, stream, out.layers[l].mlp, 1, 0);
+                                 out.expert_host, arena, stream, out.ffn[l], 1, 0);
             if (!st.ok()) return st;
             const auto e = hipStreamSynchronize(stream);
             if (e != hipSuccess) return Status::hip_error("CPU MoE expert load", hipGetErrorString(e), __FILE__, __LINE__);
@@ -1543,6 +1544,7 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
 
     for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
         const Qwen4ExpLayerWeights& w = weights.layers[layer];
+        const Qwen4ExpMoeWeights& ffn = weights.ffn[layer];
         st = expect_hyper(w.attn_hyper_connection, hidden, hc_count, lowrank,
                           "attn_hyper_connection");
         if (!st.ok()) return st;
@@ -1616,33 +1618,33 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
             if (!st.ok()) return st;
         }
 
-        st = expect_matrix(w.mlp.router, global_experts, hidden, "mlp.gate");
+        st = expect_matrix(ffn.router, global_experts, hidden, "mlp.gate");
         if (!st.ok()) return st;
-        st = expect_matrix(w.mlp.shared_gate, 1u, hidden, "mlp.shared_expert_gate");
+        st = expect_matrix(ffn.shared_gate, 1u, hidden, "mlp.shared_expert_gate");
         if (!st.ok()) return st;
-        st = expect_matrix(w.mlp.shared_gate_proj, local_shared, hidden,
+        st = expect_matrix(ffn.shared_gate_proj, local_shared, hidden,
                            "shared_expert.gate_proj");
         if (!st.ok()) return st;
-        st = expect_matrix(w.mlp.shared_up_proj, local_shared, hidden,
+        st = expect_matrix(ffn.shared_up_proj, local_shared, hidden,
                            "shared_expert.up_proj");
         if (!st.ok()) return st;
-        st = expect_matrix(w.mlp.shared_down_proj, hidden, local_shared,
+        st = expect_matrix(ffn.shared_down_proj, hidden, local_shared,
                            "shared_expert.down_proj");
         if (!st.ok()) return st;
 
-        if (w.mlp.experts.global_experts != global_experts ||
-            w.mlp.experts.local_experts != local_experts ||
-            w.mlp.experts.expert_begin != expert_begin) {
+        if (ffn.experts.global_experts != global_experts ||
+            ffn.experts.local_experts != local_experts ||
+            ffn.experts.expert_begin != expert_begin) {
             return Status::invalid_argument("Qwen4Exp expert range mismatch", __FILE__,
                                             __LINE__);
         }
-        st = expect_experts(w.mlp.gate_experts, w.mlp.gate_experts_host, local_experts,
+        st = expect_experts(ffn.gate_experts, ffn.gate_experts_host, local_experts,
                             local_intermediate, hidden, "gate_experts");
         if (!st.ok()) return st;
-        st = expect_experts(w.mlp.up_experts, w.mlp.up_experts_host, local_experts,
+        st = expect_experts(ffn.up_experts, ffn.up_experts_host, local_experts,
                             local_intermediate, hidden, "up_experts");
         if (!st.ok()) return st;
-        st = expect_experts(w.mlp.down_experts, w.mlp.down_experts_host, local_experts,
+        st = expect_experts(ffn.down_experts, ffn.down_experts_host, local_experts,
                             hidden, local_intermediate, "down_experts");
         if (!st.ok()) return st;
         const bool has_ple = config.layer_has_ple(layer);
@@ -1686,7 +1688,7 @@ Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
     const std::size_t lo = stage.layer_lo();
     const std::size_t hi = stage.layer_hi();
     for (std::size_t layer = 0; layer < weights.layers.size(); ++layer) {
-        const bool present = weights.layers[layer].mlp.router.rows != 0u;
+        const bool present = weights.ffn[layer].router.rows != 0u;
         if (present != (layer >= lo && layer < hi))
             return Status::invalid_argument("Qwen4Exp stage layer presence mismatch", __FILE__,
                                             __LINE__);

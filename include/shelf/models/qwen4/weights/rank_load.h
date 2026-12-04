@@ -5,7 +5,7 @@
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/logical_names.h>
 #include <shelf/models/qwen4/weights/weight_load_helpers.h>
-#include <shelf/models/qwen4/model/weights.h>
+#include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/weights/weight_loader.h>
 
@@ -22,7 +22,7 @@ namespace qwen4 {
 inline Status load_qwen4_embedding(const quantization::bundle::QuantizedModelReader& reader,
                                    gpu::GpuArena& arena, hipStream_t stream,
                                    const weights::WeightLoadOptions& options,
-                                   Qwen4RankWeights& out, const char* who) {
+                                   moe::Qwen4MoeRankWeights& out, const char* who) {
     weights::WeightLoadOptions embed_options = options;
     embed_options.pinned_host = &out.pinned_host;
     return load_qwen4_matrix(reader, "model.language_model.embed_tokens.weight", arena,
@@ -32,7 +32,7 @@ inline Status load_qwen4_embedding(const quantization::bundle::QuantizedModelRea
 inline Status load_qwen4_lm_head(const quantization::bundle::QuantizedModelReader& reader,
                                  gpu::GpuArena& arena, hipStream_t stream,
                                  const weights::WeightLoadOptions& options,
-                                 bool quantize_int8_w32, Qwen4RankWeights& out,
+                                 bool quantize_int8_w32, moe::Qwen4MoeRankWeights& out,
                                  const char* who) {
     weights::WeightLoadOptions head_options = options;
     head_options.quantize_int8_w32 = quantize_int8_w32;
@@ -48,7 +48,8 @@ Status load_qwen4_layer_body(const quantization::bundle::QuantizedModelReader& r
                              const Qwen4TextConfig& config, std::size_t layer,
                              gpu::GpuArena& arena, hipStream_t stream,
                              const weights::WeightLoadOptions& options,
-                             Qwen4LayerWeights& out, const char* who, FfnLoader emit_ffn) {
+                             Qwen4LayerWeights& out, moe::Qwen4MoeWeights& ffn_out,
+                             const char* who, FfnLoader emit_ffn) {
     const std::string prefix = layer_prefix(layer);
     Status st = load_qwen4_hyper(reader, prefix + "attn_hyper_connection.", arena, stream,
                                  options, out.attn_hyper_connection, who);
@@ -59,7 +60,7 @@ Status load_qwen4_layer_body(const quantization::bundle::QuantizedModelReader& r
     st = load_qwen4_attention(reader, prefix, qwen_hybrid::layer_is_gdn(config, layer),
                               arena, stream, options, out.attention, who);
     if (!st.ok()) return st;
-    st = emit_ffn(reader, prefix, options, out.mlp);
+    st = emit_ffn(reader, prefix, options, ffn_out);
     if (!st.ok()) return st;
     if (config.layer_has_ple(layer)) {
         st = load_qwen4_ple(reader, prefix, arena, stream, options, out.ple, who);
@@ -115,7 +116,7 @@ template <typename FfnLoader>
 Status load_qwen4_mtp(const quantization::bundle::QuantizedModelReader& reader,
                       gpu::GpuArena& arena, hipStream_t stream,
                       const weights::WeightLoadOptions& options, Qwen4MtpWeights& out,
-                      const char* who, FfnLoader emit_ffn) {
+                      moe::Qwen4MoeWeights& ffn_out, const char* who, FfnLoader emit_ffn) {
     Status st = load_qwen4_matrix(reader, "mtp.fc_hidden.weight", arena, stream, options,
                                   out.fc_hidden, who);
     if (!st.ok()) return st;
@@ -142,7 +143,7 @@ Status load_qwen4_mtp(const quantization::bundle::QuantizedModelReader& reader,
     st = load_qwen4_attention(reader, prefix, false, arena, stream, options,
                               out.layer.attention, who);
     if (!st.ok()) return st;
-    st = emit_ffn(reader, prefix, options, out.layer.mlp);
+    st = emit_ffn(reader, prefix, options, ffn_out);
     if (!st.ok()) return st;
     out.present = true;
     return Status::make_ok();
@@ -155,7 +156,7 @@ Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& re
                             const Qwen4TextConfig& config,
                             const Qwen4RankLoadOptions& options,
                             const weights::WeightLoadOptions& weight_options,
-                            gpu::GpuArena& arena, hipStream_t stream, Qwen4RankWeights& out,
+                            gpu::GpuArena& arena, hipStream_t stream, moe::Qwen4MoeRankWeights& out,
                             FfnLoader emit_ffn) {
     const Qwen4LayerRange range = qwen4_layer_range(config, options.stage);
 
@@ -178,7 +179,8 @@ Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& re
     if (!options.mtp_only) {
         for (std::size_t layer = range.layer_lo; layer < range.layer_hi; ++layer) {
             st = load_qwen4_layer_body(reader, config, layer, arena, stream, weight_options,
-                                       out.layers[layer], options.tag, emit_ffn);
+                                       out.layers[layer], out.ffn[layer], options.tag,
+                                       emit_ffn);
             if (!st.ok()) return st;
             st = qwen4_sync_upload(stream, "Qwen4 layer upload");
             if (!st.ok()) return st;
@@ -190,8 +192,8 @@ Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& re
         const std::uint32_t mtp_ep_rank = options.mtp_split ? options.ep_rank : 0u;
         (void)mtp_ep_size;
         (void)mtp_ep_rank;
-        st = load_qwen4_mtp(reader, arena, stream, weight_options, out.mtp, options.tag,
-                            emit_ffn);
+        st = load_qwen4_mtp(reader, arena, stream, weight_options, out.mtp, out.mtp_ffn,
+                            options.tag, emit_ffn);
         if (!st.ok()) return st;
         st = qwen4_sync_upload(stream, "Qwen4 MTP upload");
         if (!st.ok()) return st;

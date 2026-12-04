@@ -94,10 +94,10 @@ bool compare_host_plane_prefix(const std::string& model_dir, const std::string& 
 
 void verify_expert_sample(const std::string& model_dir, const shelf::qwen4::exp::Qwen4ExpRankWeights& w,
                           std::uint32_t rank, hipStream_t stream) {
-    const auto& layer0 = w.layers[0];
-    const auto& gate = layer0.mlp.gate_experts;
-    const auto& gate_host = layer0.mlp.gate_experts_host;
-    const auto& range = layer0.mlp.experts;
+    const auto& ffn0 = w.ffn[0];
+    const auto& gate = ffn0.gate_experts;
+    const auto& gate_host = ffn0.gate_experts_host;
+    const auto& range = ffn0.experts;
     check(gate.experts + gate_host.experts == range.local_experts,
           "MOE expert split covers the local expert range");
     if (w.expert_slot_map.ndim() != 0u) {
@@ -351,12 +351,12 @@ int main(int argc, char** argv) {
             : shelf::qwen4::exp::validate_qwen4exp_rank(weights, config, 2, rank);
         check(validation.ok(), "rank weight invariants");
         const auto expert_slot = shelf::qwen_hybrid::make_weight_slot(
-            weights.layers[0].mlp.gate_experts);
+            weights.ffn[0].gate_experts);
         check(shelf::execution::validate_host_weight_slot(expert_slot, 0u).ok(),
               "EXL3 expert plane forms a rank-3 weight slot");
-        if (weights.layers[0].mlp.gate_experts_host.experts != 0u) {
+        if (weights.ffn[0].gate_experts_host.experts != 0u) {
             const auto host_expert_slot = shelf::qwen_hybrid::make_weight_slot(
-                weights.layers[0].mlp.gate_experts_host);
+                weights.ffn[0].gate_experts_host);
             const auto host_validation =
                 shelf::execution::validate_host_weight_slot(host_expert_slot, 0u);
             if (!host_validation.ok())

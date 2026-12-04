@@ -99,7 +99,7 @@ VocabParallelHead vocab_parallel_head(const MatrixWeight& lm_head, std::uint32_t
 }  // namespace
 
 Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
-    const Qwen4TextConfig& config, const Qwen4RankWeights& weights,
+    const Qwen4TextConfig& config, const moe::Qwen4MoeRankWeights& weights,
     const Qwen4LowerOptions& options) {
     if (options.max_context_tokens == 0u) {
         return Status::invalid_argument("Qwen4Exp lowering needs a non-zero context",
@@ -213,13 +213,12 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     if (!local_gdn_value_heads.ok()) return local_gdn_value_heads.status();
 
     const std::uint32_t local_experts = static_cast<std::uint32_t>(
-        weights.layers[layer_lo].mlp.experts.local_experts);
+        weights.ffn[layer_lo].experts.local_experts);
     const std::uint32_t expert_begin = static_cast<std::uint32_t>(
-        weights.layers[layer_lo].mlp.experts.expert_begin);
+        weights.ffn[layer_lo].experts.expert_begin);
     for (std::size_t li = layer_lo; li < layer_hi; ++li) {
-        const auto& layer = weights.layers[li];
-        if (layer.mlp.experts.local_experts != local_experts ||
-            layer.mlp.experts.expert_begin != expert_begin) {
+        if (weights.ffn[li].experts.local_experts != local_experts ||
+            weights.ffn[li].experts.expert_begin != expert_begin) {
             return Status::invalid_argument(
                 "Qwen4Exp lowering expert range differs between layers", __FILE__,
                 __LINE__);
@@ -270,6 +269,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     std::vector<LayerParamIndices> layer_params(weights.layers.size());
     for (std::size_t li = layer_lo; li < layer_hi; ++li) {
         const auto& lw = weights.layers[li];
+        const auto& ffn = weights.ffn[li];
         auto& idx = layer_weights[li];
         if (lw.attention.is_gdn) {
             idx.gdn_qkv = add_weight(lw.attention.in_proj_qkv);
@@ -284,18 +284,18 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             idx.attn_o = add_weight(lw.attention.o_proj);
             idx.index_qk = add_weight(lw.attention.index_qk_proj);
         }
-        idx.router = add_weight(lw.mlp.router);
-        idx.shared_gate = add_weight(lw.mlp.shared_gate);
-        idx.shared_gate_proj = add_weight(lw.mlp.shared_gate_proj);
-        idx.shared_up_proj = add_weight(lw.mlp.shared_up_proj);
-        idx.shared_down_proj = add_weight(lw.mlp.shared_down_proj);
-        idx.gate_experts = add_weight(lw.mlp.gate_experts);
-        idx.up_experts = add_weight(lw.mlp.up_experts);
-        idx.down_experts = add_weight(lw.mlp.down_experts);
+        idx.router = add_weight(ffn.router);
+        idx.shared_gate = add_weight(ffn.shared_gate);
+        idx.shared_gate_proj = add_weight(ffn.shared_gate_proj);
+        idx.shared_up_proj = add_weight(ffn.shared_up_proj);
+        idx.shared_down_proj = add_weight(ffn.shared_down_proj);
+        idx.gate_experts = add_weight(ffn.gate_experts);
+        idx.up_experts = add_weight(ffn.up_experts);
+        idx.down_experts = add_weight(ffn.down_experts);
         if (weights.host_experts != 0u) {
-            idx.gate_experts_host = add_weight(lw.mlp.gate_experts_host);
-            idx.up_experts_host = add_weight(lw.mlp.up_experts_host);
-            idx.down_experts_host = add_weight(lw.mlp.down_experts_host);
+            idx.gate_experts_host = add_weight(ffn.gate_experts_host);
+            idx.up_experts_host = add_weight(ffn.up_experts_host);
+            idx.down_experts_host = add_weight(ffn.down_experts_host);
         }
         if (lw.ple.present) {
             idx.ple_key = add_weight(lw.ple.key_proj);
@@ -542,6 +542,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
                               bool is_coda_lora,
                               const std::string& pass_prefix) -> Status {
         const auto& lw = weights.layers[li];
+        const auto& ffn = weights.ffn[li];
         const auto& idx = layer_weights[li];
         const auto& lp = layer_params[li];
         const auto& lhi = layer_hyper_indices[li];
@@ -652,7 +653,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             expert_tp_size,
             expert_tp_size,
         };
-        layer.moe_weights = lw.mlp;
+        layer.moe_weights = ffn;
         layer.moe_indices = {
             idx.router,
             idx.shared_gate,
@@ -862,7 +863,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
 }
 
 Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
-    const Qwen4TextConfig& config, const Qwen4RankWeights& weights,
+    const Qwen4TextConfig& config, const moe::Qwen4MoeRankWeights& weights,
     const Qwen4LowerOptions& options) {
     if (!weights.mtp.present) {
         return Status::unsupported("the Qwen4Exp checkpoint has no MTP block", __FILE__,
@@ -876,9 +877,9 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const std::uint32_t global_experts =
         static_cast<std::uint32_t>(config.ffn.num_experts);
     const std::uint32_t local_experts =
-        static_cast<std::uint32_t>(mtp.layer.mlp.experts.local_experts);
+        static_cast<std::uint32_t>(weights.mtp_ffn.experts.local_experts);
     const std::uint32_t expert_begin =
-        static_cast<std::uint32_t>(mtp.layer.mlp.experts.expert_begin);
+        static_cast<std::uint32_t>(weights.mtp_ffn.experts.expert_begin);
     const std::uint32_t top_k =
         static_cast<std::uint32_t>(config.ffn.num_experts_per_tok);
     const std::uint32_t intermediate =
@@ -947,18 +948,19 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const std::uint32_t fc_embedding_index = add_weight(mtp.fc_embedding);
 
     const auto& lw = mtp.layer;
+    const auto& ffn = weights.mtp_ffn;
     const std::uint32_t attn_q = add_weight(lw.attention.q_proj);
     const std::uint32_t attn_k = add_weight(lw.attention.k_proj);
     const std::uint32_t attn_v = add_weight(lw.attention.v_proj);
     const std::uint32_t attn_o = add_weight(lw.attention.o_proj);
-    const std::uint32_t router = add_weight(lw.mlp.router);
-    const std::uint32_t shared_gate = add_weight(lw.mlp.shared_gate);
-    const std::uint32_t shared_gate_proj = add_weight(lw.mlp.shared_gate_proj);
-    const std::uint32_t shared_up_proj = add_weight(lw.mlp.shared_up_proj);
-    const std::uint32_t shared_down_proj = add_weight(lw.mlp.shared_down_proj);
-    const std::uint32_t gate_experts = add_weight(lw.mlp.gate_experts);
-    const std::uint32_t up_experts = add_weight(lw.mlp.up_experts);
-    const std::uint32_t down_experts = add_weight(lw.mlp.down_experts);
+    const std::uint32_t router = add_weight(ffn.router);
+    const std::uint32_t shared_gate = add_weight(ffn.shared_gate);
+    const std::uint32_t shared_gate_proj = add_weight(ffn.shared_gate_proj);
+    const std::uint32_t shared_up_proj = add_weight(ffn.shared_up_proj);
+    const std::uint32_t shared_down_proj = add_weight(ffn.shared_down_proj);
+    const std::uint32_t gate_experts = add_weight(ffn.gate_experts);
+    const std::uint32_t up_experts = add_weight(ffn.up_experts);
+    const std::uint32_t down_experts = add_weight(ffn.down_experts);
 
     const std::uint32_t attn_hyper_down =
         add_weight(lw.attn_hyper_connection.input_mix_down);
@@ -1109,7 +1111,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
         tp_size,
         1u,
     };
-    layer.moe_weights = lw.mlp;
+    layer.moe_weights = weights.mtp_ffn;
     layer.moe_indices = {router, shared_gate, shared_gate_proj, shared_up_proj,
                          shared_down_proj, gate_experts, up_experts, down_experts,
                          UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,

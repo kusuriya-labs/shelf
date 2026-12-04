@@ -220,9 +220,11 @@ void test_looped_lowering_contracts() {
     weights.mixer.input_mix_up = make_matrix(kWidth, kLowrank);
     weights.mixer.block_inject = make_matrix(kHc, kWidth);
     weights.layers.resize(config.num_hidden_layers);
+    weights.ffn.resize(config.num_hidden_layers);
 
     for (std::uint32_t li = 0; li < config.num_hidden_layers; ++li) {
         auto& layer = weights.layers[li];
+        auto& ffn = weights.ffn[li];
         layer.attn_hyper_connection.input_mix_down = make_matrix(kLowrank, kWidth);
         layer.attn_hyper_connection.input_mix_up = make_matrix(kWidth, kLowrank);
         layer.attn_hyper_connection.block_inject = make_matrix(kHc, kWidth);
@@ -241,18 +243,18 @@ void test_looped_lowering_contracts() {
             layer.attention.o_proj = make_matrix(kHidden, kQFeat);
             layer.attention.index_qk_proj = make_matrix((kIdxHeads + 1u) * kIdxDim, kHidden);
         }
-        layer.mlp.router = make_matrix(kExperts, kHidden);
-        layer.mlp.shared_gate = make_matrix(1u, kHidden);
-        layer.mlp.shared_gate_proj = make_matrix(kShared, kHidden);
-        layer.mlp.shared_up_proj = make_matrix(kShared, kHidden);
-        layer.mlp.shared_down_proj = make_matrix(kHidden, kShared);
-        layer.mlp.gate_experts = make_experts(kInter, kHidden, kExperts);
-        layer.mlp.up_experts = make_experts(kInter, kHidden, kExperts);
-        layer.mlp.down_experts = make_experts(kHidden, kInter, kExperts);
-        layer.mlp.experts = {kExperts, kExperts, 0u};
-        layer.mlp.gate_experts_host = make_empty_host(kInter, kHidden);
-        layer.mlp.up_experts_host = make_empty_host(kInter, kHidden);
-        layer.mlp.down_experts_host = make_empty_host(kHidden, kInter);
+        ffn.router = make_matrix(kExperts, kHidden);
+        ffn.shared_gate = make_matrix(1u, kHidden);
+        ffn.shared_gate_proj = make_matrix(kShared, kHidden);
+        ffn.shared_up_proj = make_matrix(kShared, kHidden);
+        ffn.shared_down_proj = make_matrix(kHidden, kShared);
+        ffn.gate_experts = make_experts(kInter, kHidden, kExperts);
+        ffn.up_experts = make_experts(kInter, kHidden, kExperts);
+        ffn.down_experts = make_experts(kHidden, kInter, kExperts);
+        ffn.experts = {kExperts, kExperts, 0u};
+        ffn.gate_experts_host = make_empty_host(kInter, kHidden);
+        ffn.up_experts_host = make_empty_host(kInter, kHidden);
+        ffn.down_experts_host = make_empty_host(kHidden, kInter);
         if (config.layer_has_ple(li)) {
             layer.ple.present = true;
             layer.ple.key_proj = make_matrix(kWidth, kHidden);

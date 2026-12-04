@@ -115,9 +115,11 @@ int main() {
     weights.lm_head = matrix(kVocab, kHidden);
     weights.mixer = hyper();
     weights.layers.resize(config.num_hidden_layers);
+    weights.ffn.resize(config.num_hidden_layers);
 
     for (std::uint32_t li = 0; li < config.num_hidden_layers; ++li) {
         auto& layer = weights.layers[li];
+        auto& ffn = weights.ffn[li];
         layer.attn_hyper_connection = hyper();
         layer.mlp_hyper_connection = hyper();
         layer.attention.is_gdn = li == 0u;
@@ -135,18 +137,18 @@ int main() {
             layer.attention.index_qk_proj =
                 matrix((kIndexHeads + 1u) * kIndexDim, kHidden);
         }
-        layer.mlp.router = matrix(kExperts, kHidden);
-        layer.mlp.shared_gate = matrix(1u, kHidden);
-        layer.mlp.shared_gate_proj = matrix(kShared, kHidden);
-        layer.mlp.shared_up_proj = matrix(kShared, kHidden);
-        layer.mlp.shared_down_proj = matrix(kHidden, kShared);
-        layer.mlp.gate_experts = experts(kIntermediate, kHidden);
-        layer.mlp.up_experts = experts(kIntermediate, kHidden);
-        layer.mlp.down_experts = experts(kHidden, kIntermediate);
-        layer.mlp.experts = {kExperts, kExperts, 0u};
-        layer.mlp.gate_experts_host = empty_host(kIntermediate, kHidden);
-        layer.mlp.up_experts_host = empty_host(kIntermediate, kHidden);
-        layer.mlp.down_experts_host = empty_host(kHidden, kIntermediate);
+        ffn.router = matrix(kExperts, kHidden);
+        ffn.shared_gate = matrix(1u, kHidden);
+        ffn.shared_gate_proj = matrix(kShared, kHidden);
+        ffn.shared_up_proj = matrix(kShared, kHidden);
+        ffn.shared_down_proj = matrix(kHidden, kShared);
+        ffn.gate_experts = experts(kIntermediate, kHidden);
+        ffn.up_experts = experts(kIntermediate, kHidden);
+        ffn.down_experts = experts(kHidden, kIntermediate);
+        ffn.experts = {kExperts, kExperts, 0u};
+        ffn.gate_experts_host = empty_host(kIntermediate, kHidden);
+        ffn.up_experts_host = empty_host(kIntermediate, kHidden);
+        ffn.down_experts_host = empty_host(kHidden, kIntermediate);
         if (config.layer_has_ple(li)) {
             layer.ple.present = true;
             layer.ple.key_proj = matrix(kWidth, kHidden);
@@ -251,8 +253,10 @@ int main() {
         tw.lm_head = matrix(kVocab, kHidden);
         tw.mixer = hyper();
         tw.layers.resize(tp_config.num_hidden_layers);
+        tw.ffn.resize(tp_config.num_hidden_layers);
         for (std::uint32_t li = 0; li < tp_config.num_hidden_layers; ++li) {
             auto& layer = tw.layers[li];
+            auto& ffn = tw.ffn[li];
             layer.attn_hyper_connection = hyper();
             layer.mlp_hyper_connection = hyper();
             layer.attention.is_gdn = li == 0u;
@@ -270,21 +274,21 @@ int main() {
                 layer.attention.index_qk_proj =
                     matrix((kIndexHeads + 1u) * kIndexDim, kHidden);
             }
-            layer.mlp.router = matrix(kExperts, kHidden);
-            layer.mlp.shared_gate = matrix(1u, kHidden);
-            layer.mlp.shared_gate_proj = matrix(kShared, kHidden);
-            layer.mlp.shared_up_proj = matrix(kShared, kHidden);
-            layer.mlp.shared_down_proj = matrix(kHidden, kShared);
-            layer.mlp.gate_experts = experts(lintermediate, kHidden);
-            layer.mlp.gate_experts.experts = lexperts;
-            layer.mlp.up_experts = experts(lintermediate, kHidden);
-            layer.mlp.up_experts.experts = lexperts;
-            layer.mlp.down_experts = experts(kHidden, lintermediate);
-            layer.mlp.down_experts.experts = lexperts;
-            layer.mlp.experts = {kExperts, lexperts, 0u};
-            layer.mlp.gate_experts_host = empty_host(lintermediate, kHidden);
-            layer.mlp.up_experts_host = empty_host(lintermediate, kHidden);
-            layer.mlp.down_experts_host = empty_host(kHidden, lintermediate);
+            ffn.router = matrix(kExperts, kHidden);
+            ffn.shared_gate = matrix(1u, kHidden);
+            ffn.shared_gate_proj = matrix(kShared, kHidden);
+            ffn.shared_up_proj = matrix(kShared, kHidden);
+            ffn.shared_down_proj = matrix(kHidden, kShared);
+            ffn.gate_experts = experts(lintermediate, kHidden);
+            ffn.gate_experts.experts = lexperts;
+            ffn.up_experts = experts(lintermediate, kHidden);
+            ffn.up_experts.experts = lexperts;
+            ffn.down_experts = experts(kHidden, lintermediate);
+            ffn.down_experts.experts = lexperts;
+            ffn.experts = {kExperts, lexperts, 0u};
+            ffn.gate_experts_host = empty_host(lintermediate, kHidden);
+            ffn.up_experts_host = empty_host(lintermediate, kHidden);
+            ffn.down_experts_host = empty_host(kHidden, lintermediate);
             if (tp_config.layer_has_ple(li)) {
                 layer.ple.present = true;
                 layer.ple.key_proj = matrix(kWidth, kHidden);
@@ -339,8 +343,10 @@ int main() {
         ow.lm_head = matrix(kVocab, kHidden);
         ow.mixer = hyper();
         ow.layers.resize(overlap_config.num_hidden_layers);
+        ow.ffn.resize(overlap_config.num_hidden_layers);
         for (std::uint32_t li = 0; li < overlap_config.num_hidden_layers; ++li) {
             auto& layer = ow.layers[li];
+            auto& ffn = ow.ffn[li];
             layer.attn_hyper_connection = hyper();
             layer.mlp_hyper_connection = hyper();
             layer.attention.is_gdn = li == 0u;
@@ -358,21 +364,21 @@ int main() {
                 layer.attention.index_qk_proj =
                     matrix((kIndexHeads + 1u) * kIndexDim, kHidden);
             }
-            layer.mlp.router = matrix(kExperts, kHidden);
-            layer.mlp.shared_gate = matrix(1u, kHidden);
-            layer.mlp.shared_gate_proj = matrix(kShared, kHidden);
-            layer.mlp.shared_up_proj = matrix(kShared, kHidden);
-            layer.mlp.shared_down_proj = matrix(kHidden, kShared);
-            layer.mlp.gate_experts = experts(kIntermediate, kHidden);
-            layer.mlp.gate_experts.experts = local_experts;
-            layer.mlp.up_experts = experts(kIntermediate, kHidden);
-            layer.mlp.up_experts.experts = local_experts;
-            layer.mlp.down_experts = experts(kHidden, kIntermediate);
-            layer.mlp.down_experts.experts = local_experts;
-            layer.mlp.experts = {kExperts, local_experts, 0u};
-            layer.mlp.gate_experts_host = empty_host(kIntermediate, kHidden);
-            layer.mlp.up_experts_host = empty_host(kIntermediate, kHidden);
-            layer.mlp.down_experts_host = empty_host(kHidden, kIntermediate);
+            ffn.router = matrix(kExperts, kHidden);
+            ffn.shared_gate = matrix(1u, kHidden);
+            ffn.shared_gate_proj = matrix(kShared, kHidden);
+            ffn.shared_up_proj = matrix(kShared, kHidden);
+            ffn.shared_down_proj = matrix(kHidden, kShared);
+            ffn.gate_experts = experts(kIntermediate, kHidden);
+            ffn.gate_experts.experts = local_experts;
+            ffn.up_experts = experts(kIntermediate, kHidden);
+            ffn.up_experts.experts = local_experts;
+            ffn.down_experts = experts(kHidden, kIntermediate);
+            ffn.down_experts.experts = local_experts;
+            ffn.experts = {kExperts, local_experts, 0u};
+            ffn.gate_experts_host = empty_host(kIntermediate, kHidden);
+            ffn.up_experts_host = empty_host(kIntermediate, kHidden);
+            ffn.down_experts_host = empty_host(kHidden, kIntermediate);
         }
 
         shelf::qwen4::exp::Qwen4ExpLowerOptions oo;

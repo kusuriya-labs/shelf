@@ -112,15 +112,17 @@ q4::Qwen4TextConfig make_config() {
     return config;
 }
 
-q4::Qwen4RankWeights make_weights(const q4::Qwen4TextConfig& config) {
-    q4::Qwen4RankWeights weights;
+q4::moe::Qwen4MoeRankWeights make_weights(const q4::Qwen4TextConfig& config) {
+    q4::moe::Qwen4MoeRankWeights weights;
     weights.embed_tokens = matrix(kVocab, kHidden);
     weights.lm_head = matrix(kVocab, kHidden);
     weights.mixer = hyper();
     weights.layers.resize(config.num_hidden_layers);
+    weights.ffn.resize(config.num_hidden_layers);
 
     for (std::uint32_t li = 0; li < config.num_hidden_layers; ++li) {
         auto& layer = weights.layers[li];
+        auto& ffn = weights.ffn[li];
         layer.attn_hyper_connection = hyper();
         layer.mlp_hyper_connection = hyper();
         layer.attention.is_gdn = li == 0u;
@@ -138,18 +140,18 @@ q4::Qwen4RankWeights make_weights(const q4::Qwen4TextConfig& config) {
             layer.attention.index_qk_proj =
                 matrix((kIndexHeads + 1u) * kIndexDim, kHidden);
         }
-        layer.mlp.router = matrix(kExperts, kHidden);
-        layer.mlp.shared_gate = matrix(1u, kHidden);
-        layer.mlp.shared_gate_proj = matrix(kShared, kHidden);
-        layer.mlp.shared_up_proj = matrix(kShared, kHidden);
-        layer.mlp.shared_down_proj = matrix(kHidden, kShared);
-        layer.mlp.gate_experts = experts(kIntermediate, kHidden);
-        layer.mlp.up_experts = experts(kIntermediate, kHidden);
-        layer.mlp.down_experts = experts(kHidden, kIntermediate);
-        layer.mlp.experts = {kExperts, kExperts, 0u};
-        layer.mlp.gate_experts_host = empty_host(kIntermediate, kHidden);
-        layer.mlp.up_experts_host = empty_host(kIntermediate, kHidden);
-        layer.mlp.down_experts_host = empty_host(kHidden, kIntermediate);
+        ffn.router = matrix(kExperts, kHidden);
+        ffn.shared_gate = matrix(1u, kHidden);
+        ffn.shared_gate_proj = matrix(kShared, kHidden);
+        ffn.shared_up_proj = matrix(kShared, kHidden);
+        ffn.shared_down_proj = matrix(kHidden, kShared);
+        ffn.gate_experts = experts(kIntermediate, kHidden);
+        ffn.up_experts = experts(kIntermediate, kHidden);
+        ffn.down_experts = experts(kHidden, kIntermediate);
+        ffn.experts = {kExperts, kExperts, 0u};
+        ffn.gate_experts_host = empty_host(kIntermediate, kHidden);
+        ffn.up_experts_host = empty_host(kIntermediate, kHidden);
+        ffn.down_experts_host = empty_host(kHidden, kIntermediate);
     }
     return weights;
 }

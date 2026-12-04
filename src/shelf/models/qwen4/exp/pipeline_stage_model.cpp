@@ -62,7 +62,9 @@ public:
         if (!w.embed_tokens.host_resident) add_matrix_bytes(total, w.embed_tokens);
         add_matrix_bytes(total, w.lm_head);
         add_hyper(w.mixer);
-        for (const auto& layer : w.layers) {
+        for (std::size_t li = 0; li < w.layers.size(); ++li) {
+            const auto& layer = w.layers[li];
+            const auto& ffn = w.ffn[li];
             add_hyper(layer.attn_hyper_connection);
             add_hyper(layer.mlp_hyper_connection);
             if (layer.attention.is_gdn) {
@@ -78,14 +80,14 @@ public:
                 add_matrix_bytes(total, layer.attention.o_proj);
                 add_matrix_bytes(total, layer.attention.index_qk_proj);
             }
-            add_matrix_bytes(total, layer.mlp.router);
-            add_matrix_bytes(total, layer.mlp.shared_gate);
-            add_matrix_bytes(total, layer.mlp.shared_gate_proj);
-            add_matrix_bytes(total, layer.mlp.shared_up_proj);
-            add_matrix_bytes(total, layer.mlp.shared_down_proj);
-            add_matrix_bytes(total, layer.mlp.gate_experts);
-            add_matrix_bytes(total, layer.mlp.up_experts);
-            add_matrix_bytes(total, layer.mlp.down_experts);
+            add_matrix_bytes(total, ffn.router);
+            add_matrix_bytes(total, ffn.shared_gate);
+            add_matrix_bytes(total, ffn.shared_gate_proj);
+            add_matrix_bytes(total, ffn.shared_up_proj);
+            add_matrix_bytes(total, ffn.shared_down_proj);
+            add_matrix_bytes(total, ffn.gate_experts);
+            add_matrix_bytes(total, ffn.up_experts);
+            add_matrix_bytes(total, ffn.down_experts);
             if (layer.ple.present) {
                 add_matrix_bytes(total, layer.ple.key_proj);
                 add_matrix_bytes(total, layer.ple.value_proj);
