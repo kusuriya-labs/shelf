@@ -593,8 +593,9 @@ set(
     src/shelf/models/qwen4exp/model/qwen4exp_model.cpp
     src/shelf/models/qwen4exp/model/looped_adapter.cpp
     src/shelf/models/qwen4exp/weights/qwen4exp_load.cpp
-    src/shelf/models/qwen4exp/runtime/tp_rank_model.cpp
-    src/shelf/models/qwen4exp/runtime/pipeline_stage_model.cpp
+    src/shelf/models/qwen4exp/model/executor_definition.cpp
+    src/shelf/models/qwen4exp/weights/tp_rank_model.cpp
+    src/shelf/models/qwen4exp/weights/pipeline_stage_model.cpp
 )
 
 add_library(shelf_qwen4exp STATIC ${SHELF_QWEN4EXP_SOURCES})

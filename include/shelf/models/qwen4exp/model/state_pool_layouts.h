@@ -1,0 +1,54 @@
+#pragma once
+
+#include <shelf/inference/state/ple_conv_state_pool.h>
+#include <shelf/inference/state/qsa_state_pool.h>
+#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
+#include <shelf/runtime/parallel/stage_range.h>
+
+#include <cstdint>
+
+namespace shelf {
+namespace qwen4exp {
+
+struct Qwen4ExpStatePoolLayouts {
+    bool uses_qsa = false;
+    bool uses_ple_conv = false;
+    ::shelf::state::QsaKeyStatePoolLayout qsa{};
+    ::shelf::state::PleConvStatePoolLayout ple_conv{};
+};
+
+inline Qwen4ExpStatePoolLayouts qwen4exp_state_pool_layouts(
+    const Qwen4ExpTextConfig& cfg, std::uint32_t max_context_tokens,
+    const ::shelf::runtime::PipelineStage& stage = {},
+    std::uint32_t extra_attention_layers = 0u) {
+    const auto counts = ::shelf::qwen_hybrid::count_layer_topology(cfg);
+    std::uint32_t attention_layers = counts.attention_layers + extra_attention_layers;
+    std::uint32_t ple_layers = static_cast<std::uint32_t>(cfg.ple.layer_ids.size());
+    if (stage.enabled) {
+        attention_layers = 0u;
+        ple_layers = 0u;
+        for (std::uint32_t layer = stage.layer_lo(); layer < stage.layer_hi(); ++layer) {
+            if (!::shelf::qwen_hybrid::layer_is_gdn(cfg, layer)) ++attention_layers;
+            if (cfg.layer_has_ple(layer)) ++ple_layers;
+        }
+    }
+    Qwen4ExpStatePoolLayouts layouts;
+    layouts.uses_qsa = attention_layers != 0u;
+    if (layouts.uses_qsa) {
+        const std::uint32_t ratio = static_cast<std::uint32_t>(cfg.indexer.compress_ratio);
+        const std::uint32_t blocks = (max_context_tokens + ratio - 1u) / ratio;
+        layouts.qsa = ::shelf::state::QsaKeyStatePoolLayout::make(
+            attention_layers, ::shelf::kernel::kQsaHeadDim, ratio, blocks);
+    }
+    layouts.uses_ple_conv = ple_layers != 0u;
+    if (layouts.uses_ple_conv) {
+        layouts.ple_conv = ::shelf::state::PleConvStatePoolLayout::make(
+            ple_layers, static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size));
+    }
+    return layouts;
+}
+
+}  // namespace qwen4exp
+}  // namespace shelf

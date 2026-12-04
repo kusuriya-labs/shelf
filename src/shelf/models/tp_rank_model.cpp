@@ -3,7 +3,7 @@
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
-#include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
+#include <shelf/models/qwen4exp/weights/tp_rank_model.h>
 #include <shelf/models/qwen4moe/runtime/tp_rank_model.h>
 
 #include <cstdio>

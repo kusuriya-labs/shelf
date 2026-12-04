@@ -18,7 +18,7 @@
 #include <shelf/models/common/qwen4_hybrid/expert_residency.h>
 #include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
-#include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
+#include <shelf/models/qwen4exp/weights/tp_rank_model.h>
 #include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
 #include <shelf/models/qwen4moe/model/executor_definition.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>

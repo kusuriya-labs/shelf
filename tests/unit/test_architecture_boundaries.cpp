@@ -633,6 +633,23 @@ int main() {
                          "quantized_model_body"});
     }
 
+    // qwen4exp keeps no runtime/ directory: the Definition producer lives in model/ and the
+    // rank / stage loaders in weights/. Neither owns an Executor or a state pool.
+    for (const auto& dir : {root / "include/shelf/models/qwen4exp",
+                            root / "src/shelf/models/qwen4exp"}) {
+        for (const auto& file : scan(dir)) {
+            const std::string code = code_only(read_file(file));
+            for (const char* needle : {"qwen4exp/runtime/", "SequenceSlotPool::create",
+                                       "GdnStatePool::create", "PagedKVPool::create",
+                                       "create_executor_from_plan(", "LocalRuntime"}) {
+                if (contains(code, needle)) {
+                    fail(file.string() + " uses " + needle);
+                }
+            }
+            ++passed;
+        }
+    }
+
     // The hybrid module is the shared part, so it may not reach down into either family.
     scan_clean(root / "include/shelf/models/common/qwen_hybrid",
                {"Qwen35Moe", "qwen35moe", "Qwen35Text", "Qwen35Layer", "Qwen35Model",
