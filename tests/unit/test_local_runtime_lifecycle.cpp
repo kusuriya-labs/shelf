@@ -12,11 +12,14 @@ namespace rt = shelf::runtime;
 namespace {
 
 int g_failed = 0;
+int g_passed = 0;
 
 void check(bool cond, const std::string& what) {
     if (!cond) {
         std::printf("FAIL: %s\n", what.c_str());
         ++g_failed;
+    } else {
+        ++g_passed;
     }
 }
 
@@ -181,6 +184,60 @@ int main() {
         }
     }
 
-    std::printf("test_local_runtime_lifecycle: %s\n", g_failed == 0 ? "PASS" : "FAIL");
+
+    // Failure injection for the owner contract (Gate 5 §9.3): a rejected request must not
+    // leave a half-built runtime ready, and every failure must be recoverable by shutdown.
+    {
+        // A consumed plan cannot be prepared twice.
+        auto plan = rt::compile_local_plan(make_definition(), 4u);
+        check(plan.ok(), "failure: plan compiles");
+        if (plan.ok()) {
+            auto first = budget_request(64ull * 1024ull * 1024ull);
+            first.plan = plan.release();
+            auto prepared = rt::prepare_local_runtime(std::move(first));
+            check(prepared.ok(), "failure: first prepare consumes the plan");
+            auto again = budget_request(64ull * 1024ull * 1024ull);
+            check(!rt::prepare_local_runtime(std::move(again)).ok(),
+                  "failure: a request without a plan is rejected");
+        }
+
+        // Before bind, the pools and executor reject creation and stay absent.
+        rt::LocalRuntime unbound;
+        const shelf::state::GdnStatePoolLayout empty_layout{};
+        check(!unbound.create_state_pools(1u, 1u, empty_layout).ok(),
+              "failure: pools require a bound arena");
+        check(!unbound.state_pools_ready(), "failure: no sequence pool after rejection");
+        check(!unbound.kv_pool_ready(), "failure: no KV pool after rejection");
+        check(!unbound.executor_ready(), "failure: no executor after rejection");
+
+        // A KV pool that cannot be allocated leaves the runtime without one.
+        auto arena_result = shelf::gpu::GpuArena::create(0, 64ull * 1024ull * 1024ull);
+        if (arena_result.ok()) {
+            auto arena = arena_result.release();
+            hipStream_t stream = nullptr;
+            check(hipStreamCreate(&stream) == hipSuccess, "failure: stream creates");
+            rt::LocalRuntime local;
+            local.bind(0, stream, arena);
+            check(!local.create_kv_pool(1u << 30u, 16u, 1u, 1u, 16u,
+                                        shelf::kernel::KVCacheDType::BF16, {})
+                       .ok(),
+                  "failure: an oversized KV pool is rejected");
+            check(!local.kv_pool_ready(), "failure: no KV pool after an allocation failure");
+            check(!local.executor_ready(),
+                  "failure: no executor without a KV pool");
+            check(local.shutdown().ok(), "failure: shutdown after a failed allocation");
+            check(local.shutdown().ok(), "failure: shutdown stays idempotent");
+            check(hipStreamDestroy(stream) == hipSuccess, "failure: stream destroys");
+        }
+
+        // A runtime that never bound still shuts down cleanly after a rejected prepare.
+        rt::LocalRuntime untouched;
+        auto tiny = compile_and_prepare(1024u);
+        check(!tiny.ok(), "failure: tiny budget is rejected");
+        check(untouched.shutdown().ok(), "failure: shutdown after a rejected prepare");
+    }
+
+    std::printf("test_local_runtime_lifecycle: %s (%d passed, %d failed)\n",
+                g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
