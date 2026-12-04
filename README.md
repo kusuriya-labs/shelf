@@ -28,7 +28,7 @@ cmake --build build --parallel
 ```bash
 ./build/shelf-server \
     --model-dir models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw \
-    --dflash2-model-dir models/Qwen3.8-27B-DFlash2-FP8 \
+    --dflash2-model-dir models/Qwen3.8-27B-DFlash2-EXL3-INT8-4bpw \
     --prefix-cache-strategy radix \
     --max-seq-len 131072 \
     --kv-cache-dtype rotg4:k5v4 \
