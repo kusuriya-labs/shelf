@@ -33,36 +33,37 @@ Status select_tp_rank_model(q35r::TpCoordinatorConfig& config) {
         return Status::invalid_argument("tp coordinator already has a rank model builder",
                                         __FILE__, __LINE__);
     }
-    auto family = probe_model_dir(config.model_dir);
-    if (!family.ok()) return family.status();
-    if (family.value() == ModelFamily::Inkling2)
+    auto classification_result = classify_model_dir(config.model_dir);
+    if (!classification_result.ok()) return classification_result.status();
+    const ModelClassification classification = classification_result.value();
+    if (classification.architecture == ModelArchitecture::Inkling2)
         return Status::unsupported("inkling2: tensor/expert parallel is not supported", __FILE__, __LINE__);
     config.combine_backend =
-        (family.value() == ModelFamily::Dense ||
-         family.value() == ModelFamily::Qwen4Exp)
+        (classification.checkpoint == CheckpointContract::Qwen35Dense ||
+         classification.checkpoint == CheckpointContract::Qwen4Exp)
             ? ::shelf::runtime::TpCombineBackend::StreamSignal
             : ::shelf::runtime::TpCombineBackend::Event;
     std::fprintf(stderr, "TP_COMBINE_BACKEND=%s\n",
                  config.combine_backend == ::shelf::runtime::TpCombineBackend::StreamSignal
                      ? "stream-signal"
                      : "event");
-    if (family.value() == ModelFamily::HunyuanDense)
+    if (classification.architecture == ModelArchitecture::HunyuanDense)
         return Status::unsupported("hunyuan_v1_dense: runtime path is not connected", __FILE__, __LINE__);
-    if (family.value() == ModelFamily::Plamo3)
+    if (classification.architecture == ModelArchitecture::Plamo3)
         return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
-    if (family.value() == ModelFamily::Qwen4Exp) {
+    if (classification.checkpoint == CheckpointContract::Qwen4Exp) {
         config.build_rank_model = &shelf::qwen4exp::build_qwen4exp_tp_rank_model;
         config.prefetch_rank_model = &shelf::qwen4exp::prefetch_ple_table;
         config.release_rank_model = &shelf::qwen4exp::release_prefetched_ple_table;
         return Status::make_ok();
     }
-    if (family.value() == ModelFamily::Qwen4Moe) {
+    if (classification.checkpoint == CheckpointContract::Qwen4Moe) {
         config.build_rank_model = &shelf::qwen4moe::build_qwen4moe_tp_rank_model;
         config.prefetch_rank_model = &shelf::qwen4moe::prefetch_ple_table;
         config.release_rank_model = &shelf::qwen4moe::release_prefetched_ple_table;
         return Status::make_ok();
     }
-    config.build_rank_model = family.value() == ModelFamily::Moe
+    config.build_rank_model = classification.ffn == FfnKind::Moe
         ? &shelf::qwen35moe::build_tp_rank_model
         : &shelf::qwen35::runtime::build_dense_tp_rank_model;
     return Status::make_ok();

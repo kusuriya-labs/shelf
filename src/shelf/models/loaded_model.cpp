@@ -76,15 +76,18 @@ Result<LoadedModel> LoadedModel::load(
     bool verify_payload_crc,
     bool load_mtp, const std::string& mtp_dir) {
 
-    auto family_result = probe_model_dir(model_dir);
-    if (!family_result.ok()) return family_result.status();
-    if (!mtp_dir.empty() && (!load_mtp || family_result.value() != ModelFamily::Moe))
+    auto classification_result = classify_model_dir(model_dir);
+    if (!classification_result.ok()) return classification_result.status();
+    const ModelClassification classification = classification_result.value();
+    if (!mtp_dir.empty() &&
+        (!load_mtp || classification.checkpoint != CheckpointContract::Qwen35Moe))
         return Status::unsupported("--mtp-dir requires qwen35moe MTP", __FILE__, __LINE__);
     LoadedModel out;
     const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
-    if (cpu_mode && std::strcmp(cpu_mode, "1") == 0 && family_result.value() != ModelFamily::Qwen4Exp)
+    if (cpu_mode && std::strcmp(cpu_mode, "1") == 0 &&
+        classification.checkpoint != CheckpointContract::Qwen4Exp)
         return Status::unsupported("CPU MoE requires a Qwen4Exp checkpoint", __FILE__, __LINE__);
-    if (family_result.value() == ModelFamily::Inkling2) {
+    if (classification.architecture == ModelArchitecture::Inkling2) {
         shelf::qwen35::Qwen35LoadOptions options;
         options.verify_quantized_payload_crc = verify_payload_crc;
         options.load_mtp_layers = load_mtp;
@@ -105,7 +108,7 @@ Result<LoadedModel> LoadedModel::load(
         h.declared_model_type = "inkling2_loop";
         return out;
     }
-    if (family_result.value() == ModelFamily::HunyuanDense) {
+    if (classification.architecture == ModelArchitecture::HunyuanDense) {
         if (load_mtp) {
             return Status::unsupported("hunyuan_v1_dense has no MTP block", __FILE__, __LINE__);
         }
@@ -140,7 +143,7 @@ Result<LoadedModel> LoadedModel::load(
         h.declared_model_type = "hunyuan_v1_dense";
         return out;
     }
-    if (family_result.value() == ModelFamily::Plamo3) {
+    if (classification.architecture == ModelArchitecture::Plamo3) {
         if (load_mtp) return Status::unsupported("plamo3 has no MTP block", __FILE__, __LINE__);
         auto cfg = shelf::plamo3::read_config(model_dir);
         if (!cfg.ok()) return cfg.status();
@@ -160,7 +163,7 @@ Result<LoadedModel> LoadedModel::load(
         h.declared_model_type = "plamo3";
         return out;
     }
-    if (family_result.value() == ModelFamily::Qwen4Moe) {
+    if (classification.checkpoint == CheckpointContract::Qwen4Moe) {
         shelf::qwen4moe::LoadOptions load_options;
         load_options.load_mtp = load_mtp;
         if (const char* lm_head_int8 = std::getenv("SHELF_LM_HEAD_INT8")) {
@@ -175,7 +178,7 @@ Result<LoadedModel> LoadedModel::load(
         out.qwen4moe_ = out.owns_qwen4moe_.get();
         return out;
     }
-    if (family_result.value() == ModelFamily::Qwen4Exp) {
+    if (classification.checkpoint == CheckpointContract::Qwen4Exp) {
         shelf::qwen4exp::Qwen4ExpLoadOptions load_options;
         load_options.load_mtp = load_mtp;
         if (const char* host_experts = std::getenv("SHELF_MOE_HOST_EXPERTS")) {
@@ -199,7 +202,7 @@ Result<LoadedModel> LoadedModel::load(
         }
         return out;
     }
-    if (family_result.value() == ModelFamily::Moe) {
+    if (classification.checkpoint == CheckpointContract::Qwen35Moe) {
         shelf::qwen35moe::Qwen35MoeLoadOptions options;
         options.mtp_dir = mtp_dir;
         options.verify_quantized_payload_crc = verify_payload_crc;
