@@ -79,7 +79,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_PLAMO3_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると PLaMo 3 persistent decode が適用されなかった理由を stderr へ出力する |
 | `SHELF_GDN_RECURRENCE_EXACT` | `0` | runtime | `0`（既定）で lossy、`1` で exact な GDN recurrence 経路を使う |
 | `SHELF_GDN_PREFILL_CHUNKED` | `1` | runtime | `1`（既定）で lossy GDN prefill を並列 `prep` + 逐次 `scan` の chunked 経路で実行する。`0` で従来の v32 経路へ戻す |
-| `SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS` | `64` | runtime | chunked GDN prefill を適用する `max_request_rows` の下限 |
+| `SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS` | `2` | runtime | chunked GDN prefill を適用する `max_request_rows` の下限 |
 | `SHELF_GDN_V32` | `1` | runtime | `0` で GDN lossy v32 経路を無効にする |
 | `SHELF_GDN_DECODE_VEC` | `1` | runtime | `0` で GDN decode ベクトル経路を無効にする |
 | `SHELF_GDN_VERIFY_FP32` | `1` | runtime | `1`（既定）で非ツリー verify（32行以下）と exact compact commit に `decode_vec` 互換の純粋 FP32 経路を使う（`0` で WMMA 経路へ戻す） |

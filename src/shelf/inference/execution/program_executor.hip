@@ -427,6 +427,260 @@ bool greedy_argmax_allowed(const HostExecutionContext& ctx) {
 
 }
 
+static bool is_prefix_capture_stateful_op(::shelf::runtime::KernelId kind) noexcept {
+    switch (kind) {
+        case ::shelf::runtime::KernelId::STATEFUL_CAUSAL_CONV1D:
+        case ::shelf::runtime::KernelId::GDN_RECURRENCE:
+        case ::shelf::runtime::KernelId::QSA_KEY_CACHE:
+        case ::shelf::runtime::KernelId::PLE_CONV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static uint32_t find_prefix_capture_state_index(
+    const ::shelf::runtime::Program& program,
+    uint32_t descriptor_slot,
+    ::shelf::runtime::PrimitiveStateKind expected_kind) noexcept {
+    if (descriptor_slot == 0u) return UINT32_MAX;
+    for (const auto& s : program.states) {
+        if (s.slot + 1u == descriptor_slot && s.kind == expected_kind) return s.state_index;
+    }
+    return UINT32_MAX;
+}
+
+static Status copy_device_slice(void* dst, const void* src, std::size_t bytes,
+                                hipStream_t stream, const char* tag) {
+    if (bytes == 0u) return Status::make_ok();
+    const hipError_t err =
+        hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error(tag, hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+static Status capture_stateful_op_layer(
+    const ::shelf::runtime::Program& program,
+    const ::shelf::runtime::DispatchBinding& binding,
+    const HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (ctx.prefix_capture_count == 0u || ctx.prefix_capture_targets == nullptr) {
+        return Status::make_ok();
+    }
+    for (uint32_t k = 0u; k < ctx.prefix_capture_count; ++k) {
+        const uint32_t src_slot = ctx.prefix_capture_targets[k].source_slot;
+        const uint32_t dst_slot = ctx.prefix_capture_targets[k].destination_slot;
+        if (binding.kernel_id == ::shelf::runtime::KernelId::STATEFUL_CAUSAL_CONV1D) {
+            const uint32_t state_index = find_prefix_capture_state_index(
+                program, binding.descriptor_slot,
+                ::shelf::runtime::PrimitiveStateKind::GDN_CONV_STATE);
+            const auto& src_gdn = ctx.model_state.gdn;
+            const auto& dst_gdn = ctx.prefix_capture_gdn;
+            if (state_index == UINT32_MAX || src_gdn.conv_base == nullptr ||
+                dst_gdn.conv_base == nullptr || src_slot >= src_gdn.max_sequences ||
+                dst_slot >= dst_gdn.max_sequences || state_index >= src_gdn.num_gdn_states) {
+                return Status::invalid_state("prefix capture conv state unavailable",
+                                             __FILE__, __LINE__);
+            }
+            const std::size_t bytes =
+                static_cast<std::size_t>(src_gdn.conv_history) *
+                src_gdn.conv_history_stride * sizeof(shelf::bf16_t);
+            const auto* src = src_gdn.conv_base +
+                static_cast<uint64_t>(src_slot) * src_gdn.conv_slot_stride +
+                static_cast<uint64_t>(state_index) * src_gdn.conv_layer_stride;
+            auto* dst = dst_gdn.conv_base +
+                static_cast<uint64_t>(dst_slot) * dst_gdn.conv_slot_stride +
+                static_cast<uint64_t>(state_index) * dst_gdn.conv_layer_stride;
+            Status st = copy_device_slice(dst, src, bytes, stream, "prefix capture gdn conv");
+            if (!st.ok()) return st;
+        } else if (binding.kernel_id == ::shelf::runtime::KernelId::GDN_RECURRENCE) {
+            const uint32_t state_index = find_prefix_capture_state_index(
+                program, binding.descriptor_slot,
+                ::shelf::runtime::PrimitiveStateKind::GDN_RECURRENCE_STATE);
+            const auto& src_gdn = ctx.model_state.gdn;
+            const auto& dst_gdn = ctx.prefix_capture_gdn;
+            if (state_index == UINT32_MAX || src_gdn.recurrent_base == nullptr ||
+                dst_gdn.recurrent_base == nullptr || src_slot >= src_gdn.max_sequences ||
+                dst_slot >= dst_gdn.max_sequences || state_index >= src_gdn.num_gdn_states) {
+                return Status::invalid_state("prefix capture gdn recurrent state unavailable",
+                                             __FILE__, __LINE__);
+            }
+            const std::size_t bytes =
+                static_cast<std::size_t>(src_gdn.num_v_heads) * src_gdn.head_k *
+                src_gdn.head_v * sizeof(::shelf::state::GdnStateScalar);
+            const auto* src = src_gdn.recurrent_base +
+                static_cast<uint64_t>(src_slot) * src_gdn.recurrent_slot_stride +
+                static_cast<uint64_t>(state_index) * src_gdn.recurrent_layer_stride;
+            auto* dst = dst_gdn.recurrent_base +
+                static_cast<uint64_t>(dst_slot) * dst_gdn.recurrent_slot_stride +
+                static_cast<uint64_t>(state_index) * dst_gdn.recurrent_layer_stride;
+            Status st = copy_device_slice(dst, src, bytes, stream,
+                                          "prefix capture gdn recurrent");
+            if (!st.ok()) return st;
+        } else if (binding.kernel_id == ::shelf::runtime::KernelId::QSA_KEY_CACHE) {
+            const uint32_t state_index = find_prefix_capture_state_index(
+                program, binding.descriptor_slot,
+                ::shelf::runtime::PrimitiveStateKind::QSA_KEY_STATE);
+            const auto& src_qsa = ctx.model_state.qsa;
+            const auto& dst_qsa = ctx.prefix_capture_qsa;
+            if (state_index == UINT32_MAX || src_qsa.pooled_base == nullptr ||
+                dst_qsa.pooled_base == nullptr || src_slot >= src_qsa.max_sequences ||
+                dst_slot >= dst_qsa.max_sequences || state_index >= src_qsa.num_qsa_states) {
+                return Status::invalid_state("prefix capture qsa state unavailable",
+                                             __FILE__, __LINE__);
+            }
+            const std::size_t pooled_bytes =
+                static_cast<std::size_t>(src_qsa.max_blocks) * src_qsa.head_dim *
+                sizeof(shelf::bf16_t);
+            const auto* pooled_src = src_qsa.pooled_base +
+                static_cast<uint64_t>(src_slot) * src_qsa.pooled_slot_stride +
+                static_cast<uint64_t>(state_index) * src_qsa.pooled_layer_stride;
+            auto* pooled_dst = dst_qsa.pooled_base +
+                static_cast<uint64_t>(dst_slot) * dst_qsa.pooled_slot_stride +
+                static_cast<uint64_t>(state_index) * dst_qsa.pooled_layer_stride;
+            Status st = copy_device_slice(pooled_dst, pooled_src, pooled_bytes, stream,
+                                          "prefix capture qsa pooled");
+            if (!st.ok()) return st;
+            const std::size_t partial_bytes =
+                static_cast<std::size_t>(src_qsa.compress_ratio) * src_qsa.head_dim *
+                sizeof(shelf::bf16_t);
+            const auto* partial_src = src_qsa.partial_base +
+                static_cast<uint64_t>(src_slot) * src_qsa.partial_slot_stride +
+                static_cast<uint64_t>(state_index) * src_qsa.partial_layer_stride;
+            auto* partial_dst = dst_qsa.partial_base +
+                static_cast<uint64_t>(dst_slot) * dst_qsa.partial_slot_stride +
+                static_cast<uint64_t>(state_index) * dst_qsa.partial_layer_stride;
+            st = copy_device_slice(partial_dst, partial_src, partial_bytes, stream,
+                                   "prefix capture qsa partial");
+            if (!st.ok()) return st;
+            const std::size_t count_bytes = 2u * sizeof(uint32_t);
+            const auto* count_src = src_qsa.pool_count_base +
+                static_cast<uint64_t>(src_slot) * src_qsa.count_slot_stride +
+                static_cast<uint64_t>(state_index) * src_qsa.count_layer_stride;
+            auto* count_dst = dst_qsa.pool_count_base +
+                static_cast<uint64_t>(dst_slot) * dst_qsa.count_slot_stride +
+                static_cast<uint64_t>(state_index) * dst_qsa.count_layer_stride;
+            st = copy_device_slice(count_dst, count_src, count_bytes, stream,
+                                   "prefix capture qsa counts");
+            if (!st.ok()) return st;
+        } else if (binding.kernel_id == ::shelf::runtime::KernelId::PLE_CONV) {
+            const uint32_t state_index = find_prefix_capture_state_index(
+                program, binding.descriptor_slot,
+                ::shelf::runtime::PrimitiveStateKind::PLE_CONV_STATE);
+            const auto& src_ple = ctx.model_state.ple_conv;
+            const auto& dst_ple = ctx.prefix_capture_ple_conv;
+            if (state_index == UINT32_MAX || src_ple.base == nullptr ||
+                dst_ple.base == nullptr || src_slot >= src_ple.max_sequences ||
+                dst_slot >= dst_ple.max_sequences || src_ple.layer_stride == 0u ||
+                dst_ple.layer_stride != src_ple.layer_stride) {
+                return Status::invalid_state("prefix capture ple state unavailable",
+                                             __FILE__, __LINE__);
+            }
+            const std::size_t bytes =
+                static_cast<std::size_t>(src_ple.layer_stride) * sizeof(shelf::bf16_t);
+            const auto* src = src_ple.base +
+                static_cast<uint64_t>(src_slot) * src_ple.slot_stride +
+                static_cast<uint64_t>(state_index) * src_ple.layer_stride;
+            auto* dst = dst_ple.base +
+                static_cast<uint64_t>(dst_slot) * dst_ple.slot_stride +
+                static_cast<uint64_t>(state_index) * dst_ple.layer_stride;
+            Status st = copy_device_slice(dst, src, bytes, stream, "prefix capture ple conv");
+            if (!st.ok()) return st;
+        }
+    }
+    return Status::make_ok();
+}
+
+struct DispatchStepResult {
+    bool handled = false;
+    uint32_t advance = 1;
+    SemPath sem_path = SemPath::Correctness;
+    uint32_t sem_count = 1;
+};
+
+static Result<DispatchStepResult> launch_single_dispatch(
+    const ::shelf::runtime::Program& program,
+    size_t i,
+    const ::shelf::runtime::DispatchBinding& binding,
+    KernelMode mode,
+    bool sync_each_op,
+    HostExecutionContext& ctx,
+    hipStream_t stream,
+    size_t end) {
+    if (mode == KernelMode::Auto) {
+        const Result<OptimizedLaunchResult> optimized =
+            try_launch_optimized(program, i, ctx, stream, end);
+        if (!optimized.ok()) return optimized.status();
+        if (optimized.value().kind == OptimizedLaunchKind::Launched) {
+            const uint32_t count = optimized.value().dispatch_count;
+            if (count == 0u || count > end - i)
+                return Status::invalid_state("optimized dispatch range", __FILE__, __LINE__);
+            if (sync_each_op) {
+                const hipError_t herr = hipStreamSynchronize(stream);
+                if (herr != hipSuccess) {
+                    char detail[160];
+                    std::snprintf(detail, sizeof(detail),
+                                  "optimized dispatch sync (op %zu %s rows=%u)", i,
+                                  ::shelf::runtime::kernel_to_name(binding.kernel_id),
+                                  ctx.actual_rows);
+                    return Status::hip_error(detail, hipGetErrorString(herr), __FILE__, __LINE__);
+                }
+            }
+            record_optimized_dispatch(binding.kernel_id);
+            for (uint32_t j = 1; j < count; ++j) {
+                record_logical_dispatch(program.dispatches[i + j].kernel_id);
+                record_optimized_dispatch(program.dispatches[i + j].kernel_id);
+            }
+            return DispatchStepResult{true, count, SemPath::Optimized, count};
+        }
+        if (optimized.value().kind == OptimizedLaunchKind::Skipped) {
+            return DispatchStepResult{false, optimized.value().dispatch_count, SemPath::Optimized, 0};
+        }
+    }
+    const FallbackDomain domain = fallback_domain(program, binding, ctx);
+    if (domain.grouped) {
+        char detail[200];
+        std::snprintf(detail, sizeof(detail),
+                      "grouped-row dispatch has no correctness path (op %zu %s rows=%u; "
+                      "raise the elementwise allowlist or lower the row budget)",
+                      i, ::shelf::runtime::kernel_to_name(binding.kernel_id), domain.rows);
+        return Status::unsupported(detail, __FILE__, __LINE__);
+    }
+    if (binding.kernel_id == ::shelf::runtime::KernelId::LINEAR_EXL3_INT8) {
+        return Status::unsupported(
+            "exl3 linear has no correctness-path kernel", __FILE__, __LINE__);
+    }
+    if (g_op_fallback_debug_enabled) {
+        std::fprintf(stderr, "FALLBACK op %zu %s rows=%u io=", i,
+                     ::shelf::runtime::kernel_to_name(binding.kernel_id), domain.rows);
+        const uint32_t slots = binding.input_count + binding.output_count;
+        for (uint32_t o = 0u; o < slots; ++o) {
+            const uint32_t slot = o < binding.input_count
+                                      ? binding.input_slots[o]
+                                      : binding.output_slots[o - binding.input_count];
+            const Result<HostResolvedValue> v =
+                resolve_host_value(program, ::shelf::runtime::ValueId{slot}, ctx);
+            if (!v.ok()) {
+                std::fprintf(stderr, " v%u(?)", slot);
+                continue;
+            }
+            std::fprintf(stderr, " v%u(f%u,dt%u,dom%u,s%u)", slot,
+                         v.value().feature_count, static_cast<unsigned>(v.value().dtype),
+                         static_cast<unsigned>(v.value().row_domain), v.value().row_stride);
+        }
+        if (binding.weight_index != ::shelf::runtime::kNoWeight)
+            std::fprintf(stderr, "  w=%u", binding.weight_index);
+        std::fprintf(stderr, "\n");
+    }
+    Status st = launch_host_binding(binding, program, ctx, stream);
+    if (!st.ok()) return st;
+    record_fallback_dispatch(binding.kernel_id, domain.rows);
+    record_physical_launch(1);
+    return DispatchStepResult{true, 1u, SemPath::Correctness, 1u};
+}
+
 Status execute_program_range(
     const ::shelf::runtime::Program& program,
     HostExecutionContext& ctx,
@@ -509,93 +763,78 @@ Status execute_program_range(
         const uint32_t sem_seq = sem_on ? semantic_timing_start(stream) : 0xFFFFFFFFu;
         const uint32_t binding_as_kid = static_cast<uint32_t>(binding.kernel_id);
         record_logical_dispatch(binding.kernel_id);
-        if (mode == KernelMode::Auto) {
-            const Result<OptimizedLaunchResult> optimized =
-                try_launch_optimized(program, i, ctx, stream, end);
-            if (!optimized.ok()) return optimized.status();
-            if (optimized.value().kind == OptimizedLaunchKind::Launched) {
-                const uint32_t count = optimized.value().dispatch_count;
-                if (count == 0u || count > end - i)
-                    return Status::invalid_state("optimized dispatch range", __FILE__, __LINE__);
-                if (sync_each_op) {
-                    const hipError_t herr = hipStreamSynchronize(stream);
-                    if (herr != hipSuccess) {
-                        char detail[160];
-                        std::snprintf(detail, sizeof(detail),
-                                      "optimized dispatch sync (op %zu %s rows=%u)", i,
-                                      ::shelf::runtime::kernel_to_name(binding.kernel_id),
-                                      ctx.actual_rows);
-                        return Status::hip_error(detail, hipGetErrorString(herr), __FILE__,
-                                                 __LINE__);
-                    }
+        if (ctx.prefix_capture_count != 0u &&
+            is_prefix_capture_stateful_op(binding.kernel_id)) {
+            struct CaptureContextGuard {
+                HostExecutionContext& c;
+                const ::shelf::runtime::DeviceRequestDescriptor* dev_req;
+                const ::shelf::runtime::DeviceRequestDescriptor* stg_req;
+                ::shelf::runtime::DeviceBatchContext* bctx;
+                uint32_t num_req;
+                uint32_t stg_count;
+                uint32_t stg_verify;
+                ~CaptureContextGuard() {
+                    c.device_requests = dev_req;
+                    c.staged_requests = stg_req;
+                    c.batch_context = bctx;
+                    c.num_requests = num_req;
+                    c.staged_request_count = stg_count;
+                    c.staged_verify_request_count = stg_verify;
                 }
-                record_optimized_dispatch(binding.kernel_id);
-                for (uint32_t j = 1; j < count; ++j) {
-                    record_logical_dispatch(program.dispatches[i + j].kernel_id);
-                    record_optimized_dispatch(program.dispatches[i + j].kernel_id);
-                }
-                if (sem_on)
-                    semantic_timing_finish(stream, sem_seq, binding_as_kid,
-                                           static_cast<uint32_t>(SemPath::Optimized), count);
-                {
-                    Status tst = record_value_trace(program, i, count, ctx, stream);
-                    if (!tst.ok()) return tst;
-                }
-                i += count;
-                continue;
+            } guard{ctx, ctx.device_requests, ctx.staged_requests, ctx.batch_context,
+                    ctx.num_requests, ctx.staged_request_count,
+                    ctx.staged_verify_request_count};
+            ctx.device_requests = ctx.prefix_capture_phase1_device_requests;
+            ctx.staged_requests = ctx.prefix_capture_phase1_staged_requests;
+            ctx.batch_context = ctx.prefix_capture_phase1_batch_context;
+            auto phase1 = launch_single_dispatch(program, i, binding, mode, sync_each_op,
+                                                 ctx, stream, end);
+            if (!phase1.ok()) return phase1.status();
+            if (!phase1.value().handled || phase1.value().advance != 1u) {
+                return Status::invalid_state(
+                    "prefix capture stateful op phase1 unexpected advance",
+                    __FILE__, __LINE__);
             }
-            if (optimized.value().kind == OptimizedLaunchKind::Skipped) {
-                i += optimized.value().dispatch_count;
-                continue;
+            Status cap_st = capture_stateful_op_layer(program, binding, ctx, stream);
+            if (!cap_st.ok()) return cap_st;
+            ctx.device_requests = ctx.prefix_capture_phase2_device_requests;
+            ctx.staged_requests = ctx.prefix_capture_phase2_staged_requests;
+            ctx.batch_context = ctx.prefix_capture_phase2_batch_context;
+            ctx.num_requests = ctx.prefix_capture_count;
+            ctx.staged_request_count = ctx.prefix_capture_count;
+            ctx.staged_verify_request_count = ctx.prefix_capture_phase2_verify_count;
+            auto phase2 = launch_single_dispatch(program, i, binding, mode, sync_each_op,
+                                                 ctx, stream, end);
+            if (!phase2.ok()) return phase2.status();
+            if (!phase2.value().handled || phase2.value().advance != 1u) {
+                return Status::invalid_state(
+                    "prefix capture stateful op phase2 unexpected advance",
+                    __FILE__, __LINE__);
             }
+            if (sem_on)
+                semantic_timing_finish(stream, sem_seq, binding_as_kid,
+                                       static_cast<uint32_t>(phase2.value().sem_path), 1u);
+            Status tst = record_value_trace(program, i, 1u, ctx, stream);
+            if (!tst.ok()) return tst;
+            ++i;
+            continue;
         }
-        const FallbackDomain domain = fallback_domain(program, binding, ctx);
-        if (domain.grouped) {
-            char detail[200];
-            std::snprintf(detail, sizeof(detail),
-                          "grouped-row dispatch has no correctness path (op %zu %s rows=%u; "
-                          "raise the elementwise allowlist or lower the row budget)",
-                          i, ::shelf::runtime::kernel_to_name(binding.kernel_id), domain.rows);
-            return Status::unsupported(detail, __FILE__, __LINE__);
+        auto step_res =
+            launch_single_dispatch(program, i, binding, mode, sync_each_op, ctx, stream, end);
+        if (!step_res.ok()) return step_res.status();
+        const DispatchStepResult step = step_res.value();
+        if (!step.handled) {
+            i += step.advance;
+            continue;
         }
-        if (binding.kernel_id == ::shelf::runtime::KernelId::LINEAR_EXL3_INT8) {
-            return Status::unsupported(
-                "exl3 linear has no correctness-path kernel", __FILE__, __LINE__);
-        }
-        if (g_op_fallback_debug_enabled) {
-            std::fprintf(stderr, "FALLBACK op %zu %s rows=%u io=", i,
-                         ::shelf::runtime::kernel_to_name(binding.kernel_id), domain.rows);
-            const uint32_t slots = binding.input_count + binding.output_count;
-            for (uint32_t o = 0u; o < slots; ++o) {
-                const uint32_t slot = o < binding.input_count
-                                          ? binding.input_slots[o]
-                                          : binding.output_slots[o - binding.input_count];
-                const Result<HostResolvedValue> v =
-                    resolve_host_value(program, ::shelf::runtime::ValueId{slot}, ctx);
-                if (!v.ok()) {
-                    std::fprintf(stderr, " v%u(?)", slot);
-                    continue;
-                }
-                std::fprintf(stderr, " v%u(f%u,dt%u,dom%u,s%u)", slot,
-                             v.value().feature_count, static_cast<unsigned>(v.value().dtype),
-                             static_cast<unsigned>(v.value().row_domain), v.value().row_stride);
-            }
-            if (binding.weight_index != ::shelf::runtime::kNoWeight)
-                std::fprintf(stderr, "  w=%u", binding.weight_index);
-            std::fprintf(stderr, "\n");
-        }
-        Status st = launch_host_binding(binding, program, ctx, stream);
-        if (!st.ok()) return st;
-        record_fallback_dispatch(binding.kernel_id, domain.rows);
-        record_physical_launch(1);
         if (sem_on)
             semantic_timing_finish(stream, sem_seq, binding_as_kid,
-                                   static_cast<uint32_t>(SemPath::Correctness), 1);
+                                   static_cast<uint32_t>(step.sem_path), step.sem_count);
         {
-            Status tst = record_value_trace(program, i, 1, ctx, stream);
+            Status tst = record_value_trace(program, i, step.sem_count, ctx, stream);
             if (!tst.ok()) return tst;
         }
-        ++i;
+        i += step.advance;
     }
 #ifdef SHELF_HIP_GRAPH
     if (ctx.staging_pool != nullptr) {

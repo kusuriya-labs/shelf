@@ -6,6 +6,27 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## 2026-12-04 `--serve-stdio` Prefix Cache インライン境界キャプチャ（Qwen3.8-27B EXL3-INT8 4 bpw）
+
+R9700 1 枚、ROCm 10.2、Release、BF16 KV、`shelf-compute --serve-stdio`（`--max-seq-len 8192 --max-num-batched-tokens 8192 --prefill-chunk 8192 --prefix-cache 1`、1 試行目はウォームアップとし 2・3 試行目の中央値、A/B/B/A 交互測定の中央値）。従来の `tail` 境界（`align_down(N - 1, 16)`）による prefill 2 分割を、インライン境界キャプチャで 1 チャンク化した前後の実測比較である。
+
+| 条件 | 基準版（tok/s） | インラインキャプチャ（tok/s） | 変化率 | TTFT 中央値（ms） |
+| --- | ---: | ---: | ---: | ---: |
+| `pp2048`（`--prefix-cache 1`） | 2,715.0 | 2,849.6 | +4.96% | 755 → 719 |
+| `pp2048` + DFlash2 4 bpw（`--prefix-cache 1`） | 2,643.6 | 2,775.0 | +4.97% | 774 → 738 |
+| `pp2047`（非境界、`--prefix-cache 1`） | 2,718.0 | 2,861.4 | +5.28% | 753 → 715 |
+| `pp2050`（非境界、`--prefix-cache 1`） | 2,771.1 | 2,751.9 | -0.69% | 744 → 745 |
+
+同一ビルドにおける `--prefix-cache 0` との比較では、`pp2048` は 2,913.5 vs 2,825.9 tok/s（-3.01%、2 境界分 150 MiB の D2H コピーを含む）、`pp2048 + DFlash2` は 2,677.0 vs 2,772.5 tok/s（+3.57%）、`pp2050` は 2,807.0 vs 2,757.4 tok/s（-1.77%）だった。
+
+再現例（`MODEL`・`DRAFT` は各モデルディレクトリ）：
+
+```bash
+build/shelf-compute --serve-stdio --model-dir "$MODEL" --device 0 \
+  --max-seq-len 8192 --max-num-batched-tokens 8192 --prefill-chunk 8192 \
+  --prefix-cache 1 --dflash2-model-dir "$DRAFT"
+```
+
 ## 2026-12-03 Qwen3.8-27B EXL3-INT8
 
 R9700 1 枚、ROCm 10.2、BF16 KV での実測。pp は 1 チャンクで処理した 3 試行の中央値、tg は文脈 128、greedy 64 トークン。DFlash2 は草稿長 7 のチェーンで、通常デコードと同じ位置の生成 ID は 3.05 / 4.0 bpw が 64/64、3.5 bpw が 7/64（先頭 6 トークンが連続一致）。品質は `cases-v1` の BF16 基準に対する平均 KLD と top-1 一致率である。

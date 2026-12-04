@@ -444,34 +444,9 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
         return;
     }
     const uint32_t position = request.sequence.position;
-    if (position == 0 || position % config_.page_tokens != 0) {
+    if (position == 0 || position > request.input_tokens.size()) {
         return;
     }
-    if (position > request.input_tokens.size()) {
-        return;
-    }
-    if (slot_mode) {
-        if (position != request.prefix_save_position) return;
-    } else {
-        const bool split_point = position == request.prefix_save_position;
-        const bool junction = position == request.prefix_junction_position;
-        const bool input_end = position == request.input_tokens.size();
-        const uint32_t interval = prefix_cache_->save_interval();
-        const bool periodic = interval != 0u &&
-            position >= request.prefix_last_save_position + interval;
-        if (!split_point && !junction && !input_end && !periodic) return;
-        if (split_point) {
-            const uint32_t input_len =
-                static_cast<uint32_t>(request.input_tokens.size());
-            const uint32_t tail = input_len > config_.page_tokens
-                ? ((input_len - 1u) / config_.page_tokens) * config_.page_tokens
-                : 0u;
-            request.prefix_save_position = tail > position ? tail : 0u;
-        }
-    }
-    const std::vector<uint32_t> tokens(
-        request.input_tokens.begin(),
-        request.input_tokens.begin() + static_cast<std::ptrdiff_t>(position));
     SpecRingRef ring;
     const SpecRingRef* ring_ptr = nullptr;
     if (request.dflash != nullptr &&
@@ -483,6 +458,68 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
         ring.next_position = request.dflash->context->next_position;
         ring_ptr = &ring;
     }
+    if (!slot_mode && request.prefix_tail_captured_pos != 0u) {
+        const uint32_t captured = request.prefix_tail_captured_pos;
+        request.prefix_tail_captured_pos = 0u;
+        if (request.prefix_tail_position == captured) {
+            request.prefix_tail_position = 0u;
+        }
+        if (captured % config_.page_tokens == 0u && captured <= position) {
+            const std::vector<uint32_t> tail_tokens(
+                request.input_tokens.begin(),
+                request.input_tokens.begin() + static_cast<std::ptrdiff_t>(captured));
+            const Status cap_st = prefix_cache_->save_captured_boundary(
+                request.prefix_capture, request.sequence, tail_tokens, captured,
+                stream_, ring_ptr);
+            if (cap_st.ok()) {
+                request.prefix_last_save_position =
+                    std::max(request.prefix_last_save_position, captured);
+            }
+            if (getenv("SHELF_PFXDBG") != nullptr) {
+                if (!cap_st.ok()) {
+                    std::fprintf(stderr, "PFXSAVE_CAP_FAIL pos=%u %s\n", captured,
+                                 cap_st.message().c_str());
+                } else {
+                    const PrefixCacheStats st2 = prefix_cache_->stats();
+                    std::fprintf(stderr,
+                                 "PFXSAVE_CAP_OK pos=%u saves=%llu short=%llu\n",
+                                 captured,
+                                 (unsigned long long)st2.saves,
+                                 (unsigned long long)st2.skipped_too_short);
+                }
+            }
+        }
+    }
+    if (position % config_.page_tokens != 0) {
+        return;
+    }
+    if (slot_mode) {
+        if (position != request.prefix_save_position) return;
+    } else {
+        const bool split_point = position == request.prefix_save_position;
+        const bool tail_boundary = position == request.prefix_tail_position;
+        const bool junction = position == request.prefix_junction_position;
+        const bool input_end = position == request.input_tokens.size();
+        const uint32_t interval = prefix_cache_->save_interval();
+        const bool periodic = interval != 0u &&
+            position >= request.prefix_last_save_position + interval;
+        if (!split_point && !tail_boundary && !junction && !input_end && !periodic) return;
+        if (tail_boundary) {
+            request.prefix_tail_position = 0u;
+        }
+        if (split_point) {
+            const uint32_t input_len =
+                static_cast<uint32_t>(request.input_tokens.size());
+            const uint32_t tail = input_len > config_.page_tokens
+                ? ((input_len - 1u) / config_.page_tokens) * config_.page_tokens
+                : 0u;
+            request.prefix_save_position =
+                prefix_cache_->capture_slots() > 0u ? 0u : (tail > position ? tail : 0u);
+        }
+    }
+    const std::vector<uint32_t> tokens(
+        request.input_tokens.begin(),
+        request.input_tokens.begin() + static_cast<std::ptrdiff_t>(position));
     const Status save_st = slot_mode
         ? prefix_cache_->save_slot_boundary(request.id, request.sequence, tokens,
                                             position, stream_, ring_ptr)
@@ -504,18 +541,30 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
 }
 
 void ContinuousBatcher::prefix_begin_capture(RuntimeRequest& request) {
-    if (prefix_cache_ == nullptr || request.prefix_capture != 0 ||
+    if (prefix_cache_ == nullptr ||
         (request.dflash == nullptr && request.max_new_tokens <= 1u)) {
         return;
     }
     if (prefix_cache_->strategy() == PrefixCacheStrategy::Slot) {
         return;
     }
-    auto capture = prefix_cache_->begin_capture(request.sequence, stream_);
-    if (!capture.ok()) {
-        return;
+    if (request.prefix_capture == 0) {
+        auto capture = prefix_cache_->begin_capture(request.sequence, stream_);
+        if (!capture.ok()) {
+            return;
+        }
+        request.prefix_capture = capture.value();
+    } else if (request.sequence.position != 0u &&
+               request.sequence.position % config_.page_tokens == 0u) {
+        prefix_cache_->reset_capture_boundary(request.prefix_capture, request.sequence);
+        if (!prefix_cache_->capture_boundary(request.prefix_capture, request.sequence,
+                                             stream_).ok()) {
+            (void)prefix_cache_->cancel_capture(request.prefix_capture);
+            request.prefix_capture = 0;
+            request.prefix_boundary_pos = 0;
+            return;
+        }
     }
-    request.prefix_capture = capture.value();
     const uint32_t position = request.sequence.position;
     request.prefix_boundary_pos = position % config_.page_tokens == 0u ? position : 0u;
 }
@@ -540,6 +589,8 @@ void ContinuousBatcher::prefix_capture_after_step(RuntimeRequest& request) {
 
 void ContinuousBatcher::prefix_finish_capture(RuntimeRequest& request, FinishReason reason,
                                               hipStream_t stream) {
+    request.prefix_tail_position = 0u;
+    request.prefix_tail_captured_pos = 0u;
     if (prefix_cache_ == nullptr || request.prefix_capture == 0) {
         return;
     }
@@ -821,18 +872,24 @@ Result<StepResult> ContinuousBatcher::step() {
                         ? matched
                         : 0u;
                 request.prefix_junction_position = junction;
-                request.prefix_save_position =
-                    junction != 0u ? junction : tail;
-                if (request.dflash == nullptr && request.max_new_tokens <= 1u &&
-                    request.restored_tokens != 0u && junction == 0u &&
-                    matched < tail && input_len % config_.page_tokens != 0u) {
-                    uint64_t branch = hit.entry_id;
-                    for (uint32_t i = matched; i < matched + config_.page_tokens; ++i) {
-                        branch = (branch ^ prefix_tokens[i]) * 1099511628211ull;
+                if (prefix_cache_->capture_slots() > 0u) {
+                    request.prefix_tail_position =
+                        tail > request.restored_tokens ? tail : 0u;
+                    request.prefix_save_position = junction;
+                } else {
+                    request.prefix_save_position =
+                        junction != 0u ? junction : tail;
+                    if (request.dflash == nullptr && request.max_new_tokens <= 1u &&
+                        request.restored_tokens != 0u && junction == 0u &&
+                        matched < tail && input_len % config_.page_tokens != 0u) {
+                        uint64_t branch = hit.entry_id;
+                        for (uint32_t i = matched; i < matched + config_.page_tokens; ++i) {
+                            branch = (branch ^ prefix_tokens[i]) * 1099511628211ull;
+                        }
+                        auto& recent = recent_prefill_branches_[branch % recent_prefill_branches_.size()];
+                        if (recent != branch) request.prefix_save_position = 0u;
+                        recent = branch;
                     }
-                    auto& recent = recent_prefill_branches_[branch % recent_prefill_branches_.size()];
-                    if (recent != branch) request.prefix_save_position = 0u;
-                    recent = branch;
                 }
             }
         }
@@ -969,6 +1026,77 @@ Result<StepResult> ContinuousBatcher::step() {
         }
         return request;
     };
+
+    if (prefix_cache_ != nullptr &&
+        prefix_cache_->strategy() == PrefixCacheStrategy::Radix &&
+        prefix_cache_->capture_slots() > 0u) {
+        for (std::size_t attempt = 0u; attempt <= plan.scheduled_requests.size(); ++attempt) {
+            std::vector<RuntimeRequest*> probe_acquired;
+            auto release_probe_acquired = [&]() {
+                for (RuntimeRequest* r : probe_acquired) {
+                    if (r->prefix_capture != 0u) {
+                        (void)prefix_cache_->cancel_capture(r->prefix_capture);
+                        r->prefix_capture = 0u;
+                    }
+                }
+                probe_acquired.clear();
+            };
+            bool rescheduled = false;
+            for (const ScheduledRequest& scheduled : plan.scheduled_requests) {
+                if (scheduled.execution_class != ::shelf::runtime::ExecutionClass::PREFILL) {
+                    continue;
+                }
+                RuntimeRequest* request = resolve(scheduled);
+                if (request == nullptr || request->prefix_tail_position == 0u) {
+                    continue;
+                }
+                const uint32_t tail = request->prefix_tail_position;
+                const uint32_t chunk_end = scheduled.prefix_tokens + scheduled.num_tokens;
+                if (tail <= scheduled.prefix_tokens || tail >= chunk_end) {
+                    continue;
+                }
+                bool acquired_here = false;
+                if (request->prefix_capture == 0) {
+                    auto cap = prefix_cache_->acquire_prefill_capture(request->sequence);
+                    if (cap.ok()) {
+                        request->prefix_capture = cap.value();
+                        acquired_here = true;
+                    }
+                }
+                if (request->prefix_capture != 0) {
+                    auto slot_res =
+                        prefix_cache_->capture_slot_for(request->prefix_capture, request->sequence);
+                    if (slot_res.ok()) {
+                        if (acquired_here) {
+                            probe_acquired.push_back(request);
+                        }
+                        continue;
+                    }
+                    if (acquired_here) {
+                        (void)prefix_cache_->cancel_capture(request->prefix_capture);
+                        request->prefix_capture = 0u;
+                    }
+                }
+                release_probe_acquired();
+                request->prefix_save_position = tail;
+                kv_state = build_kv_banker_state();
+                auto retry_plan = schedule_requests(
+                    active, config_.max_num_batched_tokens,
+                    config_.max_scheduled_requests, config_.page_tokens,
+                    &kv_state, decode_interrupt);
+                if (!retry_plan.ok()) {
+                    return retry_plan.status();
+                }
+                plan = retry_plan.release();
+                rescheduled = true;
+                break;
+            }
+            release_probe_acquired();
+            if (!rescheduled) {
+                break;
+            }
+        }
+    }
 
     auto commit_plan_outputs = [&](const SchedulePlan& target_plan,
                                    const int32_t* target_sampled,
@@ -1548,6 +1676,98 @@ Result<StepResult> ContinuousBatcher::step() {
         }
     }
 
+    struct PendingTailCapture {
+        uint32_t request_index = 0u;
+        uint32_t tail = 0u;
+        bool acquired_here = false;
+    };
+    std::vector<PrefixBoundaryCaptureRequest> prefix_capture_requests;
+    std::vector<PendingTailCapture> pending_tail_captures;
+    auto rollback_pending_captures = [&]() {
+        if (prefix_cache_ == nullptr) return;
+        for (const auto& pending : pending_tail_captures) {
+            if (pending.request_index >= plan.scheduled_requests.size()) continue;
+            RuntimeRequest* request = resolve(plan.scheduled_requests[pending.request_index]);
+            if (request == nullptr) continue;
+            request->prefix_tail_captured_pos = 0u;
+            if (pending.acquired_here && request->prefix_capture != 0u) {
+                (void)prefix_cache_->cancel_capture(request->prefix_capture);
+                request->prefix_capture = 0u;
+            }
+        }
+    };
+    if (prefix_cache_ != nullptr &&
+        prefix_cache_->strategy() == PrefixCacheStrategy::Radix &&
+        prefix_cache_->capture_slots() > 0u) {
+        prefix_capture_requests.reserve(plan.scheduled_requests.size());
+        pending_tail_captures.reserve(plan.scheduled_requests.size());
+        for (uint32_t req_idx = 0u;
+             req_idx < static_cast<uint32_t>(plan.scheduled_requests.size());
+             ++req_idx) {
+            const ScheduledRequest& scheduled = plan.scheduled_requests[req_idx];
+            if (scheduled.execution_class != ::shelf::runtime::ExecutionClass::PREFILL) {
+                continue;
+            }
+            RuntimeRequest* request = resolve(scheduled);
+            if (request == nullptr || request->prefix_tail_position == 0u) {
+                continue;
+            }
+            const uint32_t tail = request->prefix_tail_position;
+            const uint32_t chunk_end = scheduled.prefix_tokens + scheduled.num_tokens;
+            if (tail <= scheduled.prefix_tokens || tail >= chunk_end) {
+                continue;
+            }
+            bool acquired_here = false;
+            if (request->prefix_capture == 0) {
+                auto cap = prefix_cache_->acquire_prefill_capture(request->sequence);
+                if (!cap.ok()) {
+                    continue;
+                }
+                request->prefix_capture = cap.value();
+                acquired_here = true;
+            }
+            auto slot_res =
+                prefix_cache_->capture_slot_for(request->prefix_capture, request->sequence);
+            if (!slot_res.ok()) {
+                if (acquired_here) {
+                    (void)prefix_cache_->cancel_capture(request->prefix_capture);
+                    request->prefix_capture = 0u;
+                }
+                continue;
+            }
+            pending_tail_captures.push_back(PendingTailCapture{
+                req_idx, tail, acquired_here});
+            prefix_capture_requests.push_back(PrefixBoundaryCaptureRequest{
+                req_idx, tail - scheduled.prefix_tokens, slot_res.value()});
+        }
+        if (!prefix_capture_requests.empty()) {
+            const uint32_t rank_count = tp_batch_hook_ != nullptr
+                ? tp_batch_hook_->on_prefix_rank_count()
+                : 1u;
+            if (verify_options.empty()) {
+                verify_options.resize(rank_count);
+            }
+            for (std::size_t r = 0; r < verify_options.size(); ++r) {
+                GdnStatePool* cap_gdn = nullptr;
+                ::shelf::state::QsaKeyStatePool* cap_qsa = nullptr;
+                ::shelf::state::PleConvStatePool* cap_ple = nullptr;
+                const Status pool_st = prefix_cache_->capture_pools(
+                    static_cast<uint32_t>(r), cap_gdn, cap_qsa, cap_ple);
+                if (!pool_st.ok()) {
+                    rollback_pending_captures();
+                    return pool_st;
+                }
+                verify_options[r].prefix_capture = PrefixBoundaryCapturePlan{
+                    prefix_capture_requests.data(),
+                    static_cast<uint32_t>(prefix_capture_requests.size()),
+                    cap_gdn,
+                    cap_qsa,
+                    cap_ple,
+                };
+            }
+        }
+    }
+
     const auto exec_started = std::chrono::steady_clock::now();
     const bool bt_decode = plan.batch.num_tokens == plan.batch.num_requests;
     plan.batch.sampled_ids_only = config_.sampled_ids_only;
@@ -1595,6 +1815,7 @@ Result<StepResult> ContinuousBatcher::step() {
         }
     }
     if (!exec_result.ok()) {
+        rollback_pending_captures();
         Status first_error = Status::make_ok();
         for (auto& scheduled : plan.scheduled_requests) {
             if (!scheduled.sequence->is_poisoned()) {
@@ -1618,6 +1839,7 @@ Result<StepResult> ContinuousBatcher::step() {
 
     auto* host_sampled = static_cast<int32_t*>(executor_.host_sampled_staging);
     if (output.num_outputs > executor_.host_sampled_staging_bytes / sizeof(int32_t)) {
+        rollback_pending_captures();
         return Status::invalid_state("sample output exceeds host staging", __FILE__, __LINE__);
     }
     if (output.num_outputs > 0) {
@@ -1627,9 +1849,17 @@ Result<StepResult> ContinuousBatcher::step() {
             output.num_outputs * sizeof(int32_t),
             hipMemcpyDeviceToHost);
         if (copy_err != hipSuccess) {
+            rollback_pending_captures();
             return Status::hip_error(
                 "step hipMemcpy sampled tokens",
                 hipGetErrorString(copy_err), __FILE__, __LINE__);
+        }
+    }
+
+    for (const auto& pending : pending_tail_captures) {
+        RuntimeRequest* request = resolve(plan.scheduled_requests[pending.request_index]);
+        if (request != nullptr) {
+            request->prefix_tail_captured_pos = pending.tail;
         }
     }
 
@@ -1751,20 +1981,106 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         }
         prefix_save_prefill(request);
     };
-    const bool keep_tail_boundary = prefix_cache_ != nullptr || !config_.ngram.enabled ||
-        std::any_of(requests_.begin(), requests_.end(), [&](const RuntimeRequest& other) {
-            return &other != &request && other.state != RequestState::Finished;
-        });
+    const bool inline_tail_supported =
+        prefix_cache_ != nullptr &&
+        prefix_cache_->strategy() == PrefixCacheStrategy::Radix &&
+        prefix_cache_->capture_slots() > 0u;
+    const bool keep_tail_boundary = prefix_cache_ != nullptr;
     const uint32_t tail_position = keep_tail_boundary
         ? dflash2_prefill_tail_position(prompt_count, page_tokens) : 0u;
     const uint32_t first_checkpoint = request.prefix_save_position;
-    const uint32_t second_checkpoint =
+    uint32_t second_checkpoint =
         tail_position != first_checkpoint ? tail_position : 0u;
+    std::vector<PrefixBoundaryCapturePlan> inline_rank_plans;
+    DFlash2InlineTailCapture inline_tail_capture;
+    const DFlash2InlineTailCapture* inline_tail_ptr = nullptr;
+    if (inline_tail_supported && tail_position != 0u &&
+        tail_position > request.restored_tokens) {
+        bool acquired_here = false;
+        if (request.prefix_capture == 0) {
+            auto cap = prefix_cache_->acquire_prefill_capture(request.sequence);
+            if (cap.ok()) {
+                request.prefix_capture = cap.value();
+                acquired_here = true;
+            }
+        }
+        if (request.prefix_capture != 0) {
+            auto slot_res =
+                prefix_cache_->capture_slot_for(request.prefix_capture, request.sequence);
+            if (slot_res.ok()) {
+                const uint32_t rank_count = tp_batch_hook_ != nullptr
+                    ? tp_batch_hook_->on_prefix_rank_count()
+                    : 1u;
+                inline_rank_plans.resize(rank_count);
+                bool pools_ok = true;
+                for (uint32_t r = 0u; r < rank_count; ++r) {
+                    GdnStatePool* cap_gdn = nullptr;
+                    ::shelf::state::QsaKeyStatePool* cap_qsa = nullptr;
+                    ::shelf::state::PleConvStatePool* cap_ple = nullptr;
+                    if (!prefix_cache_->capture_pools(r, cap_gdn, cap_qsa, cap_ple).ok()) {
+                        pools_ok = false;
+                        break;
+                    }
+                    inline_rank_plans[r].gdn_pool = cap_gdn;
+                    inline_rank_plans[r].qsa_pool = cap_qsa;
+                    inline_rank_plans[r].ple_pool = cap_ple;
+                }
+                if (pools_ok) {
+                    inline_tail_capture.tail_position = tail_position;
+                    inline_tail_capture.destination_slot = slot_res.value();
+                    inline_tail_capture.per_rank = inline_rank_plans;
+                    inline_tail_capture.on_tail_captured =
+                        [&](uint32_t captured_pos) -> Status {
+                            if (request.sequence.position < captured_pos ||
+                                captured_pos > request.input_tokens.size() ||
+                                captured_pos == 0u ||
+                                captured_pos % page_tokens != 0u) {
+                                return Status::make_ok();
+                            }
+                            const std::vector<uint32_t> tail_tokens(
+                                request.input_tokens.begin(),
+                                request.input_tokens.begin() +
+                                    static_cast<std::ptrdiff_t>(captured_pos));
+                            SpecRingRef ring;
+                            const SpecRingRef* ring_ptr = nullptr;
+                            if (request.dflash != nullptr &&
+                                request.dflash->context != nullptr &&
+                                request.dflash->context->initialized) {
+                                ring.k = request.dflash->context->k_ring.data<bf16_t>();
+                                ring.v = request.dflash->context->v_ring.data<bf16_t>();
+                                ring.length = request.dflash->context->length;
+                                ring.next_position = request.dflash->context->next_position;
+                                ring_ptr = &ring;
+                            }
+                            Status cap_st = prefix_cache_->save_captured_boundary(
+                                request.prefix_capture, request.sequence, tail_tokens,
+                                captured_pos, stream_, ring_ptr);
+                            if (cap_st.ok()) {
+                                request.prefix_last_save_position =
+                                    std::max(request.prefix_last_save_position,
+                                             captured_pos);
+                                if (request.prefix_tail_position == captured_pos) {
+                                    request.prefix_tail_position = 0u;
+                                }
+                            }
+                            return cap_st;
+                        };
+                    inline_tail_ptr = &inline_tail_capture;
+                    second_checkpoint = 0u;
+                }
+            }
+            if (inline_tail_ptr == nullptr && acquired_here) {
+                (void)prefix_cache_->cancel_capture(request.prefix_capture);
+                request.prefix_capture = 0u;
+            }
+        }
+    }
     auto prefill_result = dflash2_spec_prefill(
         *session.decoder, request.input_tokens.data(), prompt_count,
         request.restored_tokens, 0u, save_input_boundary,
         first_checkpoint, second_checkpoint,
-        request.grammar_delayed ? nullptr : request.token_bitmask);
+        request.grammar_delayed ? nullptr : request.token_bitmask,
+        inline_tail_ptr);
     request.prefill_ms += std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - prefill_started)
                               .count();

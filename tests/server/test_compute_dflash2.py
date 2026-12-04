@@ -69,7 +69,7 @@ def arena_used_values(stderr_lines) -> list[int]:
 
 
 def run_single_shot(input_ids, max_new_tokens, *, device, kv_cache_dtype,
-                    dflash2=False):
+                    dflash2=False, prefix_cache=None):
     argv = [
         str(compute_binary()),
         "--model-dir", str(model_dir()),
@@ -84,6 +84,8 @@ def run_single_shot(input_ids, max_new_tokens, *, device, kv_cache_dtype,
         "--seed", "0",
         "--kv-cache-dtype", kv_cache_dtype,
     ]
+    if prefix_cache is not None:
+        argv += ["--prefix-cache", "1" if prefix_cache else "0"]
     if dflash2:
         argv += ["--dflash2-model-dir", DFLASH2_MODEL_DIR, "--dflash2-drafts", "7",
                  "--dflash2-tree-budget", "0"]

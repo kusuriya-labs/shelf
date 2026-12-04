@@ -179,6 +179,16 @@ class PrefixCache {
 
     uint32_t save_interval() const noexcept { return config_.save_interval; }
 
+    uint32_t page_tokens() const noexcept { return page_tokens_; }
+
+    uint32_t capture_slots() const noexcept;
+
+    Status capture_pools(
+        uint32_t rank,
+        GdnStatePool*& gdn,
+        ::shelf::state::QsaKeyStatePool*& qsa,
+        ::shelf::state::PleConvStatePool*& ple) noexcept;
+
     uint32_t reuse_slot_count() const noexcept {
         return slots_ ? static_cast<uint32_t>(slots_->slots.size()) : 0u;
     }
@@ -203,12 +213,26 @@ class PrefixCache {
 
     Result<CaptureId> begin_capture(const PagedSequenceState& seq, hipStream_t stream = nullptr);
 
+    Result<CaptureId> acquire_prefill_capture(const PagedSequenceState& seq);
+
+    Result<uint32_t> capture_slot_for(CaptureId capture, const PagedSequenceState& seq) noexcept;
+
+    void reset_capture_boundary(CaptureId capture, const PagedSequenceState& seq) noexcept;
+
     Status capture_boundary(
         CaptureId capture,
         const PagedSequenceState& seq,
         hipStream_t stream);
 
     Status cancel_capture(CaptureId capture);
+
+    Status save_captured_boundary(
+        CaptureId capture,
+        const PagedSequenceState& seq,
+        const std::vector<uint32_t>& tokens,
+        uint32_t boundary,
+        hipStream_t stream,
+        const SpecRingRef* ring = nullptr);
 
     Status save_output_tail(
         CaptureId capture,
@@ -259,6 +283,15 @@ class PrefixCache {
 
     CaptureState* resolve_capture(CaptureId capture,
                                   const PagedSequenceState* seq);
+
+    Result<bool> commit_captured_checkpoint(
+        CaptureState& state,
+        const PagedSequenceState& seq,
+        std::span<const uint32_t> saved_tokens,
+        uint32_t boundary,
+        hipStream_t stream,
+        const SpecRingRef* ring,
+        bool ignore_short_prefix);
 
     Result<uint32_t> acquire_state_slot(hipStream_t stream);
 

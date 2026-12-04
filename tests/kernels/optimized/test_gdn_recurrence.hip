@@ -72,6 +72,7 @@ struct Case {
     bool verify = false;
     // Verify with skip_state_store: outputs match the reference, the state is untouched.
     bool skip_store = false;
+    float finite_final_v = 0.0f;
 };
 
 struct Bufs {
@@ -139,6 +140,9 @@ bool run_case(const Case& c) {
     for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = rng1k(c.seed * 5u + i) / 1000.0f;
     for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = bf16_bits(rng1k(c.seed * 7u + i) / 1000.0f);
     if (c.poison_v) h_v[(size_t)(rows - 1u) * vdim + 5 * c.head_v + 7] = 0x7F80u;
+    if (c.finite_final_v != 0.0f) {
+        h_v[(size_t)(rows - 1u) * vdim + 5 * c.head_v + 7] = bf16_bits(c.finite_final_v);
+    }
     for (size_t i = 0; i < h_a.size(); ++i) h_a[i] = bf16_bits(rng1k(c.seed * 11u + i) / 1000.0f);
     for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = bf16_bits(rng1k(c.seed * 13u + i) / 1000.0f);
     for (size_t i = 0; i < h_dt.size(); ++i) h_dt[i] = bf16_bits(rng1k(c.seed * 17u + i) / 1000.0f);
@@ -489,6 +493,169 @@ bool run_case(const Case& c) {
     return pass;
 }
 
+bool run_split_prefill_case(const char* name, uint32_t rows_p1, uint32_t rows_p2, uint32_t seed) {
+    const uint32_t kh = 16u;
+    const uint32_t nvh = 48u;
+    const uint32_t hk = 128u;
+    const uint32_t hv = 128u;
+    const uint32_t rows = rows_p1 + rows_p2;
+    const uint32_t qk = kh * hk;
+    const uint32_t vdim = nvh * hv;
+    const uint64_t layer_stride = (uint64_t)nvh * hk * hv;
+    const uint64_t slot_stride = 2u * layer_stride;
+
+    Bufs buf;
+    auto m = [&](void** dst, size_t bytes) { return hipMalloc(dst, bytes) == hipSuccess; };
+    if (!m(&buf.q, (size_t)rows * qk * 4u) || !m(&buf.k, (size_t)rows * qk * 4u) ||
+        !m(&buf.v, (size_t)rows * vdim * 2u) || !m(&buf.a, (size_t)rows * nvh * 2u) ||
+        !m(&buf.b, (size_t)rows * nvh * 2u) || !m(&buf.dt_bias, (size_t)nvh * 2u) ||
+        !m(&buf.a_log, (size_t)nvh * 2u) || !m(&buf.state_correct, slot_stride * sizeof(fp16t)) ||
+        !m(&buf.state_opt, slot_stride * sizeof(fp16t)) ||
+        !m(&buf.out_correct, (size_t)rows * vdim * 4u) ||
+        !m(&buf.out_opt, (size_t)rows * vdim * 4u) ||
+        !m(&buf.requests, 2u * sizeof(::shelf::runtime::DeviceRequestDescriptor)) ||
+        !m(&buf.scratch, (size_t)1024u * 4096u * sizeof(float)))
+        return false;
+
+    std::vector<float> h_q((size_t)rows * qk), h_k((size_t)rows * qk), h_state(slot_stride);
+    std::vector<uint16_t> h_v((size_t)rows * vdim), h_a((size_t)rows * nvh), h_b((size_t)rows * nvh);
+    std::vector<uint16_t> h_dt(nvh), h_al(nvh);
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = rng1k(seed * 3u + i) / 1000.0f;
+    for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = rng1k(seed * 5u + i) / 1000.0f;
+    for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = bf16_bits(rng1k(seed * 7u + i) / 1000.0f);
+    for (size_t i = 0; i < h_a.size(); ++i) h_a[i] = bf16_bits(rng1k(seed * 11u + i) / 1000.0f);
+    for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = bf16_bits(rng1k(seed * 13u + i) / 1000.0f);
+    for (size_t i = 0; i < h_dt.size(); ++i) h_dt[i] = bf16_bits(rng1k(seed * 17u + i) / 1000.0f);
+    for (size_t i = 0; i < h_al.size(); ++i) h_al[i] = bf16_bits(rng1k(seed * 19u + i) / 1000.0f);
+    for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = rng1k(seed * 23u + i) / 512.0f;
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t k = 0; k < kh; ++k) {
+            const size_t off = (size_t)r * qk + (size_t)k * hk;
+            double sq = 0.0, sk = 0.0;
+            for (uint32_t d = 0; d < hk; ++d) {
+                sq += (double)h_q[off + d] * (double)h_q[off + d];
+                sk += (double)h_k[off + d] * (double)h_k[off + d];
+            }
+            const float nq = sq > 0.0 ? (float)(1.0 / std::sqrt(sq)) : 0.0f;
+            const float nk = sk > 0.0 ? (float)(1.0 / std::sqrt(sk)) : 0.0f;
+            for (uint32_t d = 0; d < hk; ++d) {
+                h_q[off + d] *= nq;
+                h_k[off + d] *= nk;
+            }
+        }
+    }
+
+    if (hipMemcpy(buf.q, h_q.data(), h_q.size() * 4u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(buf.k, h_k.data(), h_k.size() * 4u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(buf.v, h_v.data(), h_v.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(buf.a, h_a.data(), h_a.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(buf.b, h_b.data(), h_b.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(buf.dt_bias, h_dt.data(), h_dt.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(buf.a_log, h_al.data(), h_al.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(buf.state_correct, h_state.data(), h_state.size() * sizeof(fp16t), hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(buf.state_opt, h_state.data(), h_state.size() * sizeof(fp16t), hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemset(buf.out_correct, 0, (size_t)rows * vdim * 4u) != hipSuccess ||
+        hipMemset(buf.out_opt, 0, (size_t)rows * vdim * 4u) != hipSuccess)
+        return false;
+
+    ::shelf::runtime::DeviceRequestDescriptor h_req[2]{};
+    h_req[0].request_handle.slot = 0u;
+    h_req[0].row_begin = 0u;
+    h_req[0].row_count = rows_p1;
+    h_req[1].request_handle.slot = 0u;
+    h_req[1].row_begin = 0u;
+    h_req[1].row_count = rows_p2;
+    ::shelf::runtime::DeviceRequestDescriptor full_req{};
+    full_req.request_handle.slot = 0u;
+    full_req.row_begin = 0u;
+    full_req.row_count = rows;
+    if (hipMemcpy(buf.requests, h_req, sizeof(h_req), hipMemcpyHostToDevice) != hipSuccess) return false;
+
+    void* req_full = nullptr;
+    if (hipMalloc(&req_full, sizeof(full_req)) != hipSuccess) return false;
+    if (hipMemcpy(req_full, &full_req, sizeof(full_req), hipMemcpyHostToDevice) != hipSuccess) {
+        shelf::gpu::discard_cleanup_result(hipFree(req_full));
+        return false;
+    }
+
+    auto make_args = [&](void* state_ptr, void* out_ptr, const void* req_ptr,
+                         uint32_t row_off, uint32_t n) {
+        ::shelf::kernel::GdnRecurrenceArgs ka{};
+        ka.q = (const float*)buf.q + (size_t)row_off * qk;
+        ka.k = (const float*)buf.k + (size_t)row_off * qk;
+        ka.v = (const bf16t*)buf.v + (size_t)row_off * vdim;
+        ka.a = (const bf16t*)buf.a + (size_t)row_off * nvh;
+        ka.b = (const bf16t*)buf.b + (size_t)row_off * nvh;
+        ka.dt_bias = (const bf16t*)buf.dt_bias;
+        ka.a_log = (const bf16t*)buf.a_log;
+        ka.recurrent_state = (fp16t*)state_ptr;
+        ka.output = (float*)out_ptr + (size_t)row_off * vdim;
+        ka.requests = (const ::shelf::runtime::DeviceRequestDescriptor*)req_ptr;
+        ka.num_requests = 1u;
+        ka.actual_rows = n;
+        ka.max_request_rows = n;
+        ka.q_row_stride = qk;
+        ka.k_row_stride = qk;
+        ka.v_row_stride = vdim;
+        ka.a_row_stride = nvh;
+        ka.b_row_stride = nvh;
+        ka.output_row_stride = vdim;
+        ka.state_index = 1u;
+        ka.max_sequences = 1u;
+        ka.num_gdn_states = 2u;
+        ka.key_heads = kh;
+        ka.num_v_heads = nvh;
+        ka.head_k = hk;
+        ka.head_v = hv;
+        ka.recurrent_slot_stride = slot_stride;
+        ka.recurrent_layer_stride = layer_stride;
+        return ka;
+    };
+
+    const auto* d_reqs = (const ::shelf::runtime::DeviceRequestDescriptor*)buf.requests;
+    hipError_t he = ::shelf::kernel::launch_gdn_recurrence_f32(
+        make_args(buf.state_correct, buf.out_correct, req_full, 0u, rows), nullptr);
+    if (he == hipSuccess) {
+        he = ::shelf::kernel::launch_gdn_recurrence_f32_wmma(
+            make_args(buf.state_opt, buf.out_opt, d_reqs, 0u, rows_p1), nullptr,
+            buf.scratch, (size_t)1024u * 4096u * sizeof(float));
+    }
+    if (he == hipSuccess) {
+        he = ::shelf::kernel::launch_gdn_recurrence_f32_wmma(
+            make_args(buf.state_opt, buf.out_opt, d_reqs + 1, rows_p1, rows_p2), nullptr,
+            buf.scratch, (size_t)1024u * 4096u * sizeof(float));
+    }
+    shelf::gpu::discard_cleanup_result(hipFree(req_full));
+    if (he != hipSuccess) {
+        std::printf("  [%s] launch failed: %s\n", name, hipGetErrorString(he));
+        return false;
+    }
+
+    std::vector<float> oc((size_t)rows * vdim), oo((size_t)rows * vdim);
+    std::vector<fp16t> sc(slot_stride), so(slot_stride);
+    if (hipMemcpy(oc.data(), buf.out_correct, oc.size() * 4u, hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(oo.data(), buf.out_opt, oo.size() * 4u, hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(sc.data(), buf.state_correct, sc.size() * sizeof(fp16t), hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(so.data(), buf.state_opt, so.size() * sizeof(fp16t), hipMemcpyDeviceToHost) != hipSuccess)
+        return false;
+
+    double out_max_rel = 0.0, state_max_rel = 0.0;
+    for (size_t i = 0; i < oc.size(); ++i) {
+        const double den = std::fmax(1.0, std::fabs((double)oc[i]));
+        const double rel = std::fabs((double)oo[i] - (double)oc[i]) / den;
+        if (rel > out_max_rel) out_max_rel = rel;
+    }
+    for (size_t i = 0; i < sc.size(); ++i) {
+        const double den = std::fmax(1.0, std::fabs((double)sc[i]));
+        const double rel = std::fabs((double)so[i] - (double)sc[i]) / den;
+        if (rel > state_max_rel) state_max_rel = rel;
+    }
+    const bool pass = out_max_rel < 5e-4 && state_max_rel < 5e-4;
+    std::printf("  [%s] split=%u+%u out_rel=%.3e state_rel=%.3e %s\n",
+                name, rows_p1, rows_p2, out_max_rel, state_max_rel, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -536,6 +703,8 @@ int main() {
     run({"27b-prefill-1100-seg", 16, 48, 128, 128, 0, 1, 1, {{0, 0, 1100}}, 1100, 2032});
     run({"27b-prefill-mixed-nr3", 16, 48, 128, 128, 1, 2, 3,
          {{2, 0, 300}, {0, 300, 70}, {1, 370, 1}}, 371, 2033});
+    run({"27b-prefill-q4-83-101-9", 16, 48, 128, 128, 1, 2, 3,
+         {{0, 0, 83}, {1, 83, 101}, {2, 184, 9}}, 193, 2034});
     run({"27b-decode-multi", 16, 48, 128, 128, 0, 1, 4,
          {{0, 0, 1}, {1, 1, 1}, {2, 2, 1}, {3, 3, 1}}, 4, 2031});
     run({"wmma-verify-m32", 16, 32, 128, 128, 0, 1, 4,
@@ -551,6 +720,11 @@ int main() {
         run({"wmma-verify-skip-store", 8, 24, 128, 128, 0, 1, 8, eight, 64, 3034, false, true, true});
     }
     run({"nan-input", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 33}}, 33, 1119, true});
+    run({"finite-final-V-33", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 33}}, 33, 1119, false, false, false, 262144.0f});
+    run({"finite-final-V-65", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 65}}, 65, 1121, false, false, false, 262144.0f});
+    run({"finite-final-V-257", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 257}}, 257, 1123, false, false, false, 262144.0f});
+    if (!run_split_prefill_case("27b-prefill-split-96-8", 96u, 8u, 4040u)) ++failures;
+    if (!run_split_prefill_case("27b-prefill-split-64-19", 64u, 19u, 4041u)) ++failures;
     std::printf("%s: %d failures\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
 }

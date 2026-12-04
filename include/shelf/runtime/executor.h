@@ -587,6 +587,20 @@ struct PendingBatch {
     }
 };
 
+struct PrefixBoundaryCaptureRequest {
+    uint32_t request_index = 0;
+    uint32_t capture_rows = 0;
+    uint32_t destination_slot = 0;
+};
+
+struct PrefixBoundaryCapturePlan {
+    const PrefixBoundaryCaptureRequest* requests = nullptr;
+    uint32_t request_count = 0;
+    ::shelf::state::GdnStatePool* gdn_pool = nullptr;
+    ::shelf::state::QsaKeyStatePool* qsa_pool = nullptr;
+    ::shelf::state::PleConvStatePool* ple_pool = nullptr;
+};
+
 struct ExecuteBatchOptions {
     ::shelf::execution::GdnSpecHistoryDeviceView gdn_spec_history{};
     ::shelf::execution::GdnCompactLogDeviceView gdn_compact{};
@@ -602,6 +616,7 @@ struct ExecuteBatchOptions {
     uint32_t prepared_external_input_rows = 0u;
     bool tp_graph_replay_only = false;
     bool use_verify_graph = false;
+    PrefixBoundaryCapturePlan prefix_capture{};
 };
 
 struct QsaSpecReplayRequest {

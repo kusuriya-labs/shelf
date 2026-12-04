@@ -207,7 +207,7 @@ GDN の conv state は bf16、recurrent state は fp32（`GdnStateScalar = float
 recurrence の matrix 演算は fp16 WMMA
 （`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`）で行い、`kLossy=true`（既定、`SHELF_GDN_RECURRENCE_EXACT=0`）は
 hi 項 1 回、`kLossy=false`（`SHELF_GDN_RECURRENCE_EXACT=1`）は hi/lo の 4 項で積む。
-lossy 経路の prefill（`max_request_rows >= 64`、詳細条件は §7.4）では chunked prefill（並列 `prep` + 逐次 `scan`）を使用する。
+lossy 経路の prefill（`max_request_rows >= 2`、詳細条件は §7.4）では chunked prefill（並列 `prep` + 逐次 `scan`）を使用する。
 
 ### 3.4 workspace layout（`finalize_layout`）
 
@@ -430,9 +430,9 @@ EXL3-INT8（mul24）4 bit の 256 行以上 prefill と GDN 層の prefill で�
     - `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`: Full Attention `sigmoid * mul` + 回転量子化（`o_proj` 直前）。
 - **chunked GDN Prefill（`prep` + `scan` 分割）**
   - 実装: `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`（`launch_gdn_recurrence_prefill_chunked`）。
-  - `launch_gdn_recurrence_f32_wmma` の lossy 経路（`SHELF_GDN_RECURRENCE_EXACT=0`）で、`SHELF_GDN_PREFILL_CHUNKED` が有効（既定 `1`）、`max_request_rows >= 64`（`SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS`）、`head_k == 128`、`head_v % 64 == 0`、`num_v_heads / key_heads <= 4`、および Q/K の 16 バイトアラインを満たすときに使用する。
-  - chunk サイズ `C=64` の WY 表現を、全 chunk 並列の `shelf_gdn_prefill_prep`（KKᵀ・QKᵀ・対角 16×16 前進代入・split-f16 WMMA で `T = (I+L)^-1` を f16 hi/lo 2 面へ保存）と、逐次の `shelf_gdn_prefill_scan`（状態 128×64 を f32 レジスタ保持、`D = T z` を T・z の hi/lo 3 項 WMMA）の 2 カーネルに分割する。
-  - 作業領域は 1 セグメント最大 1,024 行分（27B で 27,656,192 バイト）で、実行コンテキストの EXL3 一時領域を借用し、不足時は同ストリームの `hipMallocAsync` / `hipFreeAsync` で寿命管理する（graph capture 中の追加確保やメモリ不足時は従来 `v32` へフォールバック）。verify / tree / history 経路は従来経路を維持する。
+  - `launch_gdn_recurrence_f32_wmma` の lossy 経路（`SHELF_GDN_RECURRENCE_EXACT=0`）で、`SHELF_GDN_PREFILL_CHUNKED` が有効（既定 `1`）、`max_request_rows >= 2`（`SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS`）、`head_k == 128`、`head_v % 64 == 0`、`num_v_heads / key_heads <= 4`、Q/K の 16 バイトアライン、および作業領域 1 セグメント内のリクエスト当たりの割当（`seg_rows >= 64`）を満たすときに使用する。
+  - chunk サイズ `C=64` の WY 表現を、全 chunk 並列の `shelf_gdn_prefill_prep[_hp]`（KKᵀ・QKᵀ・f32 対角前進代入・T・sc 保存）と、逐次の `shelf_gdn_prefill_scan[_hp]`（状態 128×64 保持および状態・出力・T/z/sc 積）に分割する。`max_request_rows >= 256` は `T`/`z` 積のみ split-f16 hi/lo 3 項 WMMA としその他を高速単一 f16 WMMA で実行する高速版（LDS 36.6 KB）、`max_request_rows <= 255` は分割境界誤差 `< 5e-4` を満たすため `k`/`q`/`S`/`sc`/`D` も split-f16 3 項 WMMA とする高精度版（`_hp`）を選択する。なお、bf16 の有限大値（`V > 65504` 等）を含む chunk で f16 オーバーフローや非有限値を検出した場合は、出力・状態確定前に当該 chunk 以降のみを causal FP32 ループ（`shelf_gdn_prefill_fallback`）へフォールバックして先行行への波及を防止する。
+  - 作業領域は 1 セグメント最大 1,024 行・使用リクエスト行分を動的計算（高速版 27B 1,024 行時で約 27.66 MB + 非有限通知ヘッダ）で確保し、実行コンテキストの EXL3 一時領域を借用し、不足時は同ストリームの `hipMallocAsync` / `hipFreeAsync` で寿命管理する（graph capture 中の追加確保やメモリ不足時は従来 `v32` へフォールバック）。verify / tree / history 経路は従来経路を維持する。
 - 統合検証・品質・実測の詳細は [../research/20261202/prefill_ab_merged_verify.md](../research/20261202/prefill_ab_merged_verify.md)・[../research/20261202/exl3_prefill_core_opt.md](../research/20261202/exl3_prefill_core_opt.md)・[../research/20261202/qwen38_gdn_prefill_opt.md](../research/20261202/qwen38_gdn_prefill_opt.md) を参照。
 
 ---
@@ -532,7 +532,7 @@ Qwen35 の top-level load path は partition plan を
   - `exl3_mul24_norm_rotate_multi_kernel` / `exl3_mul24_swiglu_rotate_f4_kernel` /
     `exl3_mul24_gdn_norm_gate_rotate_f4_kernel` / `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`
 - `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`
-  - `launch_gdn_recurrence_prefill_chunked`（`shelf_gdn_prefill_prep` / `shelf_gdn_prefill_scan`）
+  - `launch_gdn_recurrence_prefill_chunked`（`shelf_gdn_prefill_prep[_hp]` / `shelf_gdn_prefill_scan[_hp]` / `shelf_gdn_prefill_fallback`）
 
 ### Correctness
 

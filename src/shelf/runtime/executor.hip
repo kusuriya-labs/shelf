@@ -524,9 +524,10 @@ Status launch_program_run(
                 __FILE__, __LINE__);
         }
         const bool tp_graph_role =
-            ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
-            (ctx.role == ::shelf::runtime::ExecutionRole::Verify &&
-             tp_segment_graph_verify_enabled());
+            ctx.prefix_capture_count == 0u &&
+            (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
+             (ctx.role == ::shelf::runtime::ExecutionRole::Verify &&
+              tp_segment_graph_verify_enabled()));
         const bool tp_graph_ready =
             tp_segment_graph_enabled() && !executor.graph_failed && tp_graph_role &&
             ctx.value_trace == nullptr &&
@@ -985,6 +986,94 @@ Result<PendingBatch> submit_co_batch(
     host_ctx.rope_table_count = executor.rope_table_count;
     host_ctx.device_ptr = executor.batch_context;
 
+    const uint32_t capture_count = options.prefix_capture.request_count;
+    if (capture_count > 0u && options.prefix_capture.requests == nullptr) {
+        return rollback_with_original_array(
+            reservation_count, stream,
+            Status::invalid_argument("prefix capture requests missing", __FILE__, __LINE__));
+    }
+    if (capture_count > R) {
+        return rollback_with_original_array(
+            reservation_count, stream,
+            Status::invalid_argument("prefix capture request count out of range", __FILE__, __LINE__));
+    }
+    ::shelf::runtime::DeviceRequestDescriptor* staging_p1 =
+        staging + executor.config.max_scheduled_requests;
+    ::shelf::runtime::DeviceRequestDescriptor* staging_p2 =
+        staging + 2u * executor.config.max_scheduled_requests;
+    std::vector<::shelf::execution::PrefixBoundaryCaptureTarget> capture_targets;
+    uint32_t capture_phase2_verify_count = 0u;
+    ::shelf::runtime::DeviceBatchContext phase1_ctx = host_ctx;
+    ::shelf::runtime::DeviceBatchContext phase2_ctx = host_ctx;
+    if (capture_count > 0u) {
+        std::memcpy(staging_p1, staging,
+                    static_cast<std::size_t>(R) * sizeof(::shelf::runtime::DeviceRequestDescriptor));
+        capture_targets.resize(capture_count);
+        for (uint32_t k = 0u; k < capture_count; ++k) {
+            const PrefixBoundaryCaptureRequest& cap = options.prefix_capture.requests[k];
+            if (cap.request_index >= R) {
+                return rollback_with_original_array(
+                    reservation_count, stream,
+                    Status::invalid_argument("prefix capture request index out of range",
+                                             __FILE__, __LINE__));
+            }
+            const auto& orig = staging[cap.request_index];
+            if (staging_p1[cap.request_index].row_count != orig.row_count) {
+                return rollback_with_original_array(
+                    reservation_count, stream,
+                    Status::invalid_argument("duplicate prefix capture request index",
+                                             __FILE__, __LINE__));
+            }
+            if (cap.capture_rows == 0u || cap.capture_rows >= orig.row_count) {
+                return rollback_with_original_array(
+                    reservation_count, stream,
+                    Status::invalid_argument("prefix capture rows must split the request",
+                                             __FILE__, __LINE__));
+            }
+            if (options.prefix_capture.gdn_pool != nullptr &&
+                cap.destination_slot >= options.prefix_capture.gdn_pool->max_sequences()) {
+                return rollback_with_original_array(
+                    reservation_count, stream,
+                    Status::out_of_range("prefix capture gdn slot out of range",
+                                         __FILE__, __LINE__));
+            }
+            if (options.prefix_capture.qsa_pool != nullptr &&
+                cap.destination_slot >= options.prefix_capture.qsa_pool->max_sequences()) {
+                return rollback_with_original_array(
+                    reservation_count, stream,
+                    Status::out_of_range("prefix capture qsa slot out of range",
+                                         __FILE__, __LINE__));
+            }
+            if (options.prefix_capture.ple_pool != nullptr &&
+                cap.destination_slot >= options.prefix_capture.ple_pool->max_sequences()) {
+                return rollback_with_original_array(
+                    reservation_count, stream,
+                    Status::out_of_range("prefix capture ple slot out of range",
+                                         __FILE__, __LINE__));
+            }
+            staging_p1[cap.request_index].row_count = cap.capture_rows;
+            staging_p1[cap.request_index].sequence_length =
+                staging_p1[cap.request_index].prefix_length + cap.capture_rows;
+            ::shelf::runtime::DeviceRequestDescriptor d2 = orig;
+            d2.row_begin += cap.capture_rows;
+            d2.row_count -= cap.capture_rows;
+            d2.prefix_length += cap.capture_rows;
+            staging_p2[k] = d2;
+            if (d2.execution_class == ::shelf::runtime::ExecutionClass::SPEC_VERIFY) {
+                ++capture_phase2_verify_count;
+            }
+            capture_targets[k] = ::shelf::execution::PrefixBoundaryCaptureTarget{
+                batch.requests[cap.request_index].sequence->slot,
+                cap.destination_slot,
+            };
+        }
+        phase1_ctx.requests = bctx_requests + executor.config.max_scheduled_requests;
+        phase1_ctx.device_ptr = executor.batch_context + 1;
+        phase2_ctx.num_requests = capture_count;
+        phase2_ctx.requests = bctx_requests + 2u * executor.config.max_scheduled_requests;
+        phase2_ctx.device_ptr = executor.batch_context + 2;
+    }
+
     bool gpu_started = false;
     const ::shelf::runtime::ExecutionRole exec_role =
         (batch.speculative_verify || num_verify != 0u)
@@ -1033,6 +1122,36 @@ Result<PendingBatch> submit_co_batch(
         static_cast<uint32_t>(program->dispatches.size());
 
     ctx.sampled_ids_only = batch.sampled_ids_only;
+    if (capture_count > 0u) {
+        ctx.prefix_capture_phase1_device_requests =
+            bctx_requests + executor.config.max_scheduled_requests;
+        ctx.prefix_capture_phase1_staged_requests = staging_p1;
+        ctx.prefix_capture_phase1_batch_context = executor.batch_context + 1;
+        ctx.prefix_capture_phase2_device_requests =
+            bctx_requests + 2u * executor.config.max_scheduled_requests;
+        ctx.prefix_capture_phase2_staged_requests = staging_p2;
+        ctx.prefix_capture_phase2_batch_context = executor.batch_context + 2;
+        ctx.prefix_capture_targets = capture_targets.data();
+        ctx.prefix_capture_count = capture_count;
+        ctx.prefix_capture_phase2_verify_count = capture_phase2_verify_count;
+        if (options.prefix_capture.gdn_pool != nullptr) {
+            ctx.prefix_capture_gdn = options.prefix_capture.gdn_pool->device_view();
+        }
+        if (options.prefix_capture.qsa_pool != nullptr) {
+            ctx.prefix_capture_qsa = options.prefix_capture.qsa_pool->device_view();
+        }
+        if (options.prefix_capture.ple_pool != nullptr) {
+            const auto ple_view = options.prefix_capture.ple_pool->device_view();
+            ctx.prefix_capture_ple_conv = ::shelf::kernel::PleConvStateView{
+                .base = ple_view.base,
+                .max_sequences = ple_view.max_sequences,
+                .channels = ple_view.channels,
+                .slot_stride = ple_view.slot_stride,
+                .layer_stride = ple_view.layer_stride,
+                .history_stride = ple_view.history_stride,
+            };
+        }
+    }
     BatchExecutionOutput output;
     output.num_outputs = prep.num_outputs;
     output.num_token_rows = N;
@@ -1136,6 +1255,7 @@ Result<PendingBatch> submit_co_batch(
     }();
     const bool graph_eligible =
         !executor.graph_failed &&
+        capture_count == 0u &&
         (qsa_graph_enabled || !program_needs_qsa_workspace(*program)) &&
         (plamo ? (plamo_graph_enabled && R == 1u && N == 1u &&
                   max_visible_tokens <= ::shelf::kernel::kPlamo3MaxVisible &&
@@ -1280,6 +1400,18 @@ Result<PendingBatch> submit_co_batch(
         if (!stq.ok()) return stq;
         stq = upload(bctx_requests, staging, R * sizeof(::shelf::runtime::DeviceRequestDescriptor));
         if (!stq.ok()) return stq;
+        if (capture_count > 0u) {
+            stq = upload(bctx_requests + executor.config.max_scheduled_requests, staging_p1,
+                         R * sizeof(::shelf::runtime::DeviceRequestDescriptor));
+            if (!stq.ok()) return stq;
+            stq = upload(bctx_requests + 2u * executor.config.max_scheduled_requests, staging_p2,
+                         capture_count * sizeof(::shelf::runtime::DeviceRequestDescriptor));
+            if (!stq.ok()) return stq;
+            stq = upload(executor.batch_context + 1, &phase1_ctx, sizeof(phase1_ctx));
+            if (!stq.ok()) return stq;
+            stq = upload(executor.batch_context + 2, &phase2_ctx, sizeof(phase2_ctx));
+            if (!stq.ok()) return stq;
+        }
         if (ctx_src == &host_ctx) {
             hipError_t ctx_err = hipMemcpyWithStream(
                 executor.batch_context, ctx_src, sizeof(host_ctx), hipMemcpyHostToDevice, stream);
@@ -2781,7 +2913,7 @@ Result<Executor> create_executor_from_plan(
     ex.batch_context_storage = bctx_res.release();
     ex.batch_context = ex.batch_context_storage.device_struct.data<::shelf::runtime::DeviceBatchContext>();
 
-    std::size_t staging_bytes = static_cast<std::size_t>(R) * sizeof(::shelf::runtime::DeviceRequestDescriptor);
+    std::size_t staging_bytes = static_cast<std::size_t>(R) * 3u * sizeof(::shelf::runtime::DeviceRequestDescriptor);
     void* host_ptr = nullptr;
     hipError_t herr = hipHostMalloc(&host_ptr, staging_bytes);
     if (herr != hipSuccess) {

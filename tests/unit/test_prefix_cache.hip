@@ -1040,6 +1040,81 @@ void test_capture(Env& env) {
     free_seq(seq, env.stream);
 }
 
+void test_captured_boundary(Env& env) {
+    PrefixCacheConfig config;
+    config.checkpoints = 4;
+    config.capture_slots = 2;
+    config.min_prefix_tokens = 8;
+    auto cache_opt = make_cache(env, *env.kv_bf16, config);
+    check(cache_opt.has_value(), "captured boundary cache create");
+    if (!cache_opt.has_value()) return;
+    PrefixCache& cache = *cache_opt;
+    check(cache.capture_slots() == 2u, "capture_slots reports configured count");
+
+    auto seq = make_seq(env, *env.kv_bf16);
+    check(seq.has_value(), "captured boundary seq");
+    if (!seq.has_value()) return;
+
+    check(append_tokens(*seq, 12, env.stream), "captured boundary append");
+    const std::vector<uint32_t> tokens = make_tokens(12, 17000);
+    check(seed_kv(*env.kv_bf16, *seq, 71, env.stream), "captured boundary seed kv");
+    check(seed_state(*env.gdn, seq->slot, 33, env.stream),
+          "captured boundary seed state mid-prefill");
+
+    auto cap_res = cache.acquire_prefill_capture(*seq);
+    check(cap_res.ok(), "acquire_prefill_capture succeeds");
+    if (!cap_res.ok()) {
+        free_seq(seq, env.stream);
+        return;
+    }
+    const auto cap_id = cap_res.value();
+    auto slot_res = cache.capture_slot_for(cap_id, *seq);
+    check(slot_res.ok(), "capture_slot_for resolves slot");
+    if (!slot_res.ok()) {
+        (void)cache.cancel_capture(cap_id);
+        free_seq(seq, env.stream);
+        return;
+    }
+
+    shelf::state::GdnStatePool* cap_gdn = nullptr;
+    shelf::state::QsaKeyStatePool* cap_qsa = nullptr;
+    shelf::state::PleConvStatePool* cap_ple = nullptr;
+    check(cache.capture_pools(0, cap_gdn, cap_qsa, cap_ple).ok() && cap_gdn != nullptr,
+          "capture_pools exposes gdn capture pool");
+    check(cap_gdn->copy_slot_from(slot_res.value(), *env.gdn, seq->slot, env.stream).ok(),
+          "copy state snapshot to capture slot");
+    check(seed_state(*env.gdn, seq->slot, 99, env.stream),
+          "advance active state past tail boundary");
+
+    check(cache.save_captured_boundary(cap_id, *seq, tokens, 8u, env.stream).ok(),
+          "save_captured_boundary saves tail checkpoint");
+    check(cache.stats().input_boundary_saves == 1u && cache.stats().captures_active == 1u,
+          "save_captured_boundary counts input save and retains active capture");
+
+    const PrefixHit hit = cache.lookup(tokens);
+    check(hit.hit() && hit.state_position == 8u,
+          "captured boundary lookup hits aligned tail");
+
+    auto dst = make_seq(env, *env.kv_bf16);
+    check(dst.has_value(), "captured boundary dst");
+    if (dst.has_value()) {
+        check(cache.restore(hit.entry_id, *dst, env.stream).ok(),
+              "captured boundary restore");
+        check(hipStreamSynchronize(env.stream) == hipSuccess,
+              "captured boundary sync");
+        check(dst->position == 8u, "captured boundary restored position");
+        check(verify_state(*env.gdn, dst->slot, 33, env.stream),
+              "captured boundary restored exact pre-tail gdn state");
+        check(verify_kv(*env.kv_bf16, *dst, 71, env.stream),
+              "captured boundary restored kv pages");
+        free_seq(dst, env.stream);
+    }
+
+    check(cache.cancel_capture(cap_id).ok() && cache.stats().captures_active == 0u,
+          "captured boundary cancel frees capture slot");
+    free_seq(seq, env.stream);
+}
+
 void test_eviction(Env& env) {
     PrefixCacheConfig config;
     config.checkpoints = 1;
@@ -1492,6 +1567,7 @@ int main() {
     run("rotg4-mirror-rollback", test_rotg4_mirror_rollback);
     run("roundtrip-rotg4", +[](Env& e) { test_roundtrip(e, *e.kv_rotg4, 79); });
     run("capture", test_capture);
+    run("captured-boundary", test_captured_boundary);
     run("eviction", test_eviction);
     run("pin", test_pin);
     run("qsa-ple", test_qsa_ple);

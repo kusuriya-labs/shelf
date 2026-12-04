@@ -751,7 +751,8 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     const std::function<void(uint32_t)>& on_chunk_complete,
     uint32_t checkpoint_position,
     uint32_t second_checkpoint_position,
-    const uint32_t* token_bitmask) {
+    const uint32_t* token_bitmask,
+    const DFlash2InlineTailCapture* inline_tail_capture) {
     if (!decoder.initialized) {
         return Status::invalid_state("dflash2_spec_prefill: not initialized", __FILE__,
                                      __LINE__);
@@ -900,6 +901,28 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             final_chunk ? &decoder.sampling : nullptr, decoder.sample_index);
         if (final_chunk) requests[0].token_bitmask = token_bitmask;
         std::vector<ExecuteBatchOptions> poptions = build_gdn_options(decoder, 1u);
+        const bool capture_inline_tail =
+            inline_tail_capture != nullptr &&
+            inline_tail_capture->tail_position > offset &&
+            inline_tail_capture->tail_position < offset + n;
+        PrefixBoundaryCaptureRequest inline_capture_req{};
+        if (capture_inline_tail) {
+            if (inline_tail_capture->per_rank.size() < poptions.size()) {
+                return Status::invalid_argument(
+                    "dflash2_spec_prefill: inline tail capture missing rank plans",
+                    __FILE__, __LINE__);
+            }
+            inline_capture_req = PrefixBoundaryCaptureRequest{
+                0u,
+                inline_tail_capture->tail_position - offset,
+                inline_tail_capture->destination_slot,
+            };
+            for (std::size_t r = 0; r < poptions.size(); ++r) {
+                poptions[r].prefix_capture = inline_tail_capture->per_rank[r];
+                poptions[r].prefix_capture.requests = &inline_capture_req;
+                poptions[r].prefix_capture.request_count = 1u;
+            }
+        }
         if (ple_worker.has_value()) {
             for (auto& opt : poptions) {
                 opt.prepared_external_input = ple_buffers.back().data();
@@ -932,10 +955,36 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
         for (uint32_t t = 0; t < tap_count; ++t) {
             taps[t] = decoder.target->dflash_target_hidden[t].data<bf16_t>();
         }
-        Status appended = dflash2::dflash2_append_target_taps(
-            *decoder.draft, *decoder.context, taps.data(), tap_count, n, offset,
-            decoder.stream, true);
-        if (!appended.ok()) return appended;
+        if (capture_inline_tail) {
+            const uint32_t prefix_rows = inline_tail_capture->tail_position - offset;
+            Status appended = dflash2::dflash2_append_target_taps(
+                *decoder.draft, *decoder.context, taps.data(), tap_count, prefix_rows,
+                offset, decoder.stream, true);
+            if (!appended.ok()) return appended;
+            if (inline_tail_capture->on_tail_captured) {
+                Status cap_st = inline_tail_capture->on_tail_captured(
+                    inline_tail_capture->tail_position);
+                if (!cap_st.ok()) return cap_st;
+            }
+            const std::size_t hidden =
+                static_cast<std::size_t>(decoder.draft->config->hidden_size);
+            const std::size_t tap_stride =
+                static_cast<std::size_t>(prefix_rows) * hidden;
+            std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> tail_taps{};
+            for (uint32_t t = 0; t < tap_count; ++t) {
+                tail_taps[t] = taps[t] + tap_stride;
+            }
+            appended = dflash2::dflash2_append_target_taps(
+                *decoder.draft, *decoder.context, tail_taps.data(), tap_count,
+                n - prefix_rows, inline_tail_capture->tail_position, decoder.stream,
+                true);
+            if (!appended.ok()) return appended;
+        } else {
+            Status appended = dflash2::dflash2_append_target_taps(
+                *decoder.draft, *decoder.context, taps.data(), tap_count, n, offset,
+                decoder.stream, true);
+            if (!appended.ok()) return appended;
+        }
         if (timing_on) {
             float target_ms = 0.0f, append_ms = 0.0f;
             if (hipEventRecord(timing.append_end, decoder.stream) != hipSuccess ||

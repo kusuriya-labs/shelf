@@ -208,6 +208,13 @@ struct DFlash2PrefillOutput {
     int32_t pending_token = -1;
 };
 
+struct DFlash2InlineTailCapture {
+    uint32_t tail_position = 0u;
+    uint32_t destination_slot = 0u;
+    std::span<const PrefixBoundaryCapturePlan> per_rank{};
+    std::function<Status(uint32_t)> on_tail_captured{};
+};
+
 Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     DFlash2SpecDecoder& decoder,
     const int32_t* prompt_tokens,
@@ -217,7 +224,8 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     const std::function<void(uint32_t)>& on_chunk_complete = {},
     uint32_t checkpoint_position = 0u,
     uint32_t second_checkpoint_position = 0u,
-    const uint32_t* token_bitmask = nullptr);
+    const uint32_t* token_bitmask = nullptr,
+    const DFlash2InlineTailCapture* inline_tail_capture = nullptr);
 
 struct DFlash2TargetSnapshot {
     uint32_t position = 0u;

@@ -77,13 +77,21 @@ def main():
         print("PASS: 15 draft の全受理と出力ページからの復元")
         return 0
     os.environ["SHELF_GDN_VERIFY_CHUNKED"] = "0"
-    baseline = run_single_shot(PROMPT, 256, device=device,
-                               kv_cache_dtype="bf16", dflash2=False)
+    baselines = {
+        False: run_single_shot(PROMPT, 256, device=device,
+                               kv_cache_dtype="bf16", dflash2=False,
+                               prefix_cache=False),
+        True: run_single_shot(PROMPT, 256, device=device,
+                              kv_cache_dtype="bf16", dflash2=False,
+                              prefix_cache=True),
+    }
     extension = PROMPT[:96] + PROMPT[10:18]
     baseline_extension = run_single_shot(extension, 256, device=device,
-                                         kv_cache_dtype="bf16", dflash2=False)
+                                         kv_cache_dtype="bf16", dflash2=False,
+                                         prefix_cache=True)
     page_outputs = {}
     for cache_enabled in (False, True):
+        baseline = baselines[cache_enabled]
         harness = ComputeHarness(max_seq_len=512, device=device, auto_arena=True,
                                  dflash2_model_dir=draft,
                                  prefix_cache_enabled=cache_enabled)
@@ -111,6 +119,7 @@ def main():
                     checker.check("prefix 再利用も非投機 greedy と完全一致",
                                   generated_ids(ext_done) == baseline_extension,
                                   f"baseline={baseline_extension} actual={generated_ids(ext_done)}")
+            recorded: list[tuple[int, int, str, list[int]]] = []
             for length in (95, 96, 97):
                 prompt = [1000 + length, *PROMPT[1:length]]
                 for repeat in range(2):
@@ -126,9 +135,30 @@ def main():
                     checker.check(f"{case} の復元位置", done["restored_tokens"] == expected,
                                   str(done["restored_tokens"]))
                     ids = generated_ids(done)
-                    if not cache_enabled and repeat == 0:
-                        page_outputs[length] = ids
-                    checker.check(f"{case} の生成 ID が一致", page_outputs.get(length) == ids)
+                    page_outputs[(cache_enabled, length, repeat)] = ids
+                    recorded.append((length, repeat, case, ids))
+            harness.close()
+            with ComputeHarness(
+                max_seq_len=harness.max_seq_len,
+                arena_gib=harness.arena_gib,
+                auto_arena=harness.auto_arena,
+                device=harness.device,
+                dflash2_model_dir=None,
+                prefix_cache_enabled=cache_enabled,
+            ) as ref:
+                ref.wait_ready()
+                for length, repeat, case, ids in recorded:
+                    prompt = [1000 + length, *PROMPT[1:length]]
+                    request_id = 1000 + length * 10 + repeat
+                    ref.send({"op": "generate", "request_id": request_id, "input_ids": prompt,
+                              "max_new_tokens": 24, "temperature": 0.0})
+                    _, ref_done, ref_errors = collect(ref, request_id)
+                    checker.check(
+                        f"{case} の生成 ID が一致",
+                        ref_done is not None and not ref_errors
+                        and generated_ids(ref_done) == ids,
+                        str(ref_errors),
+                    )
         finally:
             harness.close()
     return checker.done()

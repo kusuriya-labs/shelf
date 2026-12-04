@@ -107,10 +107,10 @@ std::size_t executor_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig& t
 
     const std::size_t out_cap = std::max(requests, rows);
     total += align_up(3u * rows * sizeof(std::uint32_t));
-    total += align_up(requests * sizeof(::shelf::runtime::DeviceRequestDescriptor));
+    total += align_up(requests * 3u * sizeof(::shelf::runtime::DeviceRequestDescriptor));
     total += align_up(out_cap * sizeof(std::uint32_t));
     total += align_up(out_cap * sizeof(::shelf::runtime::DeviceSamplingParams));
-    total += align_up(sizeof(::shelf::runtime::DeviceBatchContext));
+    total += align_up(3u * sizeof(::shelf::runtime::DeviceBatchContext));
 
     total += align_up(sizeof(std::uint32_t));
     if (config.loop_depth > 1u && config.loop_cd_alpha != 0.0f &&

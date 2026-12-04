@@ -41,6 +41,11 @@ struct LayerInputOverride {
     std::uint32_t hidden = 0;
 };
 
+struct PrefixBoundaryCaptureTarget {
+    uint32_t source_slot = 0;
+    uint32_t destination_slot = 0;
+};
+
 struct TpSegmentGraphKey {
     uint32_t role = 0;
     uint32_t actual_rows = 0;
@@ -212,6 +217,18 @@ struct HostExecutionContext {
     uint32_t loop_think_state_capacity = 0;
     uint32_t loop_think_mask_capacity = 0;
     const ::shelf::runtime::WeightSlot* device_weights = nullptr;
+    const ::shelf::runtime::DeviceRequestDescriptor* prefix_capture_phase1_device_requests = nullptr;
+    const ::shelf::runtime::DeviceRequestDescriptor* prefix_capture_phase1_staged_requests = nullptr;
+    ::shelf::runtime::DeviceBatchContext* prefix_capture_phase1_batch_context = nullptr;
+    const ::shelf::runtime::DeviceRequestDescriptor* prefix_capture_phase2_device_requests = nullptr;
+    const ::shelf::runtime::DeviceRequestDescriptor* prefix_capture_phase2_staged_requests = nullptr;
+    ::shelf::runtime::DeviceBatchContext* prefix_capture_phase2_batch_context = nullptr;
+    const PrefixBoundaryCaptureTarget* prefix_capture_targets = nullptr;
+    uint32_t prefix_capture_count = 0;
+    uint32_t prefix_capture_phase2_verify_count = 0;
+    ::shelf::state::GdnStatePoolDeviceView prefix_capture_gdn{};
+    ::shelf::state::QsaKeyStatePoolDeviceView prefix_capture_qsa{};
+    ::shelf::kernel::PleConvStateView prefix_capture_ple_conv{};
 
     const ::shelf::runtime::WeightSlot* device_weight_table() const {
         return device_weights != nullptr ? device_weights : weights;

@@ -752,6 +752,20 @@ class FamilyPrefixState {
 
     uint32_t capture_slots() const noexcept { return capture_slots_; }
 
+    Status capture_pools(uint32_t rank, GdnStatePool*& gdn,
+                         ::shelf::state::QsaKeyStatePool*& qsa,
+                         ::shelf::state::PleConvStatePool*& ple) noexcept {
+        if (rank >= ranks_.size()) {
+            return Status::out_of_range("prefix rank index out of range", __FILE__,
+                                        __LINE__);
+        }
+        PrefixRank& r = ranks_[rank];
+        gdn = r.capture.has_value() ? &r.capture.value() : nullptr;
+        qsa = r.capture_qsa.has_value() ? &r.capture_qsa.value() : nullptr;
+        ple = r.capture_ple_conv.has_value() ? &r.capture_ple_conv.value() : nullptr;
+        return Status::make_ok();
+    }
+
     std::size_t host_bytes() const noexcept { return host_.bytes(); }
 
  private:
@@ -1230,7 +1244,22 @@ Status PrefixCache::save_input_boundary(
     return Status::make_ok();
 }
 
-Result<CaptureId> PrefixCache::begin_capture(const PagedSequenceState& seq, hipStream_t stream) {
+uint32_t PrefixCache::capture_slots() const noexcept {
+    return state_ != nullptr ? state_->capture_slots() : 0u;
+}
+
+Status PrefixCache::capture_pools(
+    uint32_t rank,
+    GdnStatePool*& gdn,
+    ::shelf::state::QsaKeyStatePool*& qsa,
+    ::shelf::state::PleConvStatePool*& ple) noexcept {
+    if (!state_) {
+        return Status::invalid_state("prefix cache is not ready", __FILE__, __LINE__);
+    }
+    return state_->capture_pools(rank, gdn, qsa, ple);
+}
+
+Result<CaptureId> PrefixCache::acquire_prefill_capture(const PagedSequenceState& seq) {
     if (!state_) {
         return Status::invalid_state("prefix cache is not ready", __FILE__, __LINE__);
     }
@@ -1256,7 +1285,31 @@ Result<CaptureId> PrefixCache::begin_capture(const PagedSequenceState& seq, hipS
     state.state_slot = slot.value();
     state.last_boundary = 0;
     ++stats_.captures_started;
-    const CaptureId id = static_cast<CaptureId>((state.generation << 16) | index);
+    return static_cast<CaptureId>((state.generation << 16) | index);
+}
+
+Result<uint32_t> PrefixCache::capture_slot_for(CaptureId capture,
+                                               const PagedSequenceState& seq) noexcept {
+    CaptureState* state = resolve_capture(capture, &seq);
+    if (state == nullptr) {
+        return Status::invalid_argument("capture handle mismatch", __FILE__,
+                                        __LINE__);
+    }
+    return state->state_slot;
+}
+
+void PrefixCache::reset_capture_boundary(CaptureId capture,
+                                         const PagedSequenceState& seq) noexcept {
+    CaptureState* state = resolve_capture(capture, &seq);
+    if (state != nullptr) {
+        state->last_boundary = 0u;
+    }
+}
+
+Result<CaptureId> PrefixCache::begin_capture(const PagedSequenceState& seq, hipStream_t stream) {
+    auto id_res = acquire_prefill_capture(seq);
+    if (!id_res.ok()) return id_res.status();
+    const CaptureId id = id_res.value();
     if (seq.position != 0u && seq.position % page_tokens_ == 0u) {
         auto st = capture_boundary(id, seq, stream);
         if (!st.ok()) {
@@ -1301,6 +1354,91 @@ Status PrefixCache::cancel_capture(CaptureId capture) {
     return Status::make_ok();
 }
 
+Result<bool> PrefixCache::commit_captured_checkpoint(
+    CaptureState& state,
+    const PagedSequenceState& seq,
+    std::span<const uint32_t> saved_tokens,
+    uint32_t boundary,
+    hipStream_t stream,
+    const SpecRingRef* ring,
+    bool ignore_short_prefix) {
+    if (!kv_ || !state_ || !aux_) {
+        return Status::invalid_state("prefix cache is not ready", __FILE__,
+                                     __LINE__);
+    }
+    PrefixSequenceSetAdapter seqs(seq, tp_hook_);
+    if (!seqs.valid()) {
+        return Status::invalid_state("prefix cache rank sequence missing", __FILE__,
+                                     __LINE__);
+    }
+    if (seqs.has_unprotected_sink_page(boundary)) {
+        if (!ignore_short_prefix) {
+            state_->release_capture_slot(state.state_slot);
+            state.active = false;
+            ++stats_.captures_cancelled;
+        }
+        return false;
+    }
+    auto checkpoint = acquire_state_slot(stream);
+    if (!checkpoint.ok()) {
+        return checkpoint.status();
+    }
+    const uint32_t check_slot = checkpoint.value();
+    Status st = state_->copy_capture(check_slot, state.state_slot, stream);
+    if (st.ok() && ring != nullptr && ring->valid()) {
+        (void)state_->save_ring(check_slot, *ring, boundary, stream);
+    }
+    if (!st.ok()) {
+        state_->release_checkpoint_slot(check_slot);
+        return st;
+    }
+    const uint64_t payload = aux_->next++;
+    auto saved = kv_->save(seqs, saved_tokens, boundary, payload, stream);
+    if (!saved.ok()) {
+        state_->release_checkpoint_slot(check_slot);
+        if (ignore_short_prefix && saved.status().code() == Status::Code::out_of_range) {
+            ++stats_.skipped_too_short;
+            return false;
+        }
+        return saved.status();
+    }
+    aux_->slots.emplace(payload, AuxSlot{check_slot});
+    if (kv_tier_ != nullptr) {
+        const Status tier_st = offload_to_tier(seq, saved_tokens, boundary, check_slot, stream);
+        if (!tier_st.ok()) return tier_st;
+    }
+    return true;
+}
+
+Status PrefixCache::save_captured_boundary(
+    CaptureId capture,
+    const PagedSequenceState& seq,
+    const std::vector<uint32_t>& tokens,
+    uint32_t boundary,
+    hipStream_t stream,
+    const SpecRingRef* ring) {
+    CaptureState* state = resolve_capture(capture, &seq);
+    if (state == nullptr) {
+        return Status::invalid_argument("capture handle mismatch", __FILE__,
+                                        __LINE__);
+    }
+    if (boundary == 0u || boundary % page_tokens_ != 0u ||
+        tokens.size() < boundary || seq.position < boundary) {
+        return Status::invalid_argument("invalid captured boundary position",
+                                        __FILE__, __LINE__);
+    }
+    const std::span<const uint32_t> saved_tokens(tokens.data(), boundary);
+    auto committed = commit_captured_checkpoint(*state, seq, saved_tokens, boundary,
+                                                stream, ring, true);
+    if (!committed.ok()) return committed.status();
+    state->last_boundary = 0u;
+    if (committed.value()) {
+        ++stats_.input_boundary_saves;
+        ++stats_.saves;
+    }
+    return Status::make_ok();
+}
+
 Status PrefixCache::save_output_tail(
     CaptureId capture,
     const PagedSequenceState& seq,
@@ -1317,42 +1455,16 @@ Status PrefixCache::save_output_tail(
         return Status::invalid_argument("save position must equal token count",
                                         __FILE__, __LINE__);
     }
-    PrefixSequenceSetAdapter seqs(seq, tp_hook_);
-    if (!seqs.valid()) {
-        return Status::invalid_state("prefix cache rank sequence missing", __FILE__,
-                                     __LINE__);
-    }
     const uint32_t boundary = position - (position % page_tokens_);
     if (state->last_boundary != boundary) {
         return Status::invalid_argument("save position does not match capture boundary",
                                         __FILE__, __LINE__);
     }
     const std::span<const uint32_t> saved_tokens(tokens.data(), boundary);
-    if (seqs.has_unprotected_sink_page(boundary)) return cancel_capture(capture);
-    auto checkpoint = acquire_state_slot(stream);
-    if (!checkpoint.ok()) {
-        return checkpoint.status();
-    }
-    const uint32_t check_slot = checkpoint.value();
-    Status st = state_->copy_capture(check_slot, state->state_slot, stream);
-    if (st.ok() && ring != nullptr && ring->valid()) {
-        (void)state_->save_ring(check_slot, *ring, boundary, stream);
-    }
-    if (!st.ok()) {
-        state_->release_checkpoint_slot(check_slot);
-        return st;
-    }
-    const uint64_t payload = aux_->next++;
-    auto saved = kv_->save(seqs, saved_tokens, boundary, payload, stream);
-    if (!saved.ok()) {
-        state_->release_checkpoint_slot(check_slot);
-        return saved.status();
-    }
-    aux_->slots.emplace(payload, AuxSlot{check_slot});
-    if (kv_tier_ != nullptr) {
-        const Status tier_st = offload_to_tier(seq, saved_tokens, boundary, check_slot, stream);
-        if (!tier_st.ok()) return tier_st;
-    }
+    auto committed = commit_captured_checkpoint(*state, seq, saved_tokens, boundary,
+                                                stream, ring, false);
+    if (!committed.ok()) return committed.status();
+    if (!committed.value()) return Status::make_ok();
     state_->release_capture_slot(state->state_slot);
     state->active = false;
     ++stats_.output_tail_saves;

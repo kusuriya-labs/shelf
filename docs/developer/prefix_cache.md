@@ -119,9 +119,16 @@ restore 後の token 数は `done.restored_tokens` に入る。
 save は page 揃え位置でのみ発生する。radix では次の 3 種類である。
 
 - 入力末尾の直前の page 境界（tail）: `align_down(input_len - 1, page_tokens)`。
-  scheduler は原則として prefill をこの位置で区切り、`save_input_boundary` が input prefix を
-  保存する。同一入力の再実行を restore できるようにするための点である。
-  slot ではこの点だけを保存する。
+  同一入力の再実行を restore できるようにするための点である。
+  radix かつ capture slot がある場合（`capture_slots > 0`）、scheduler はこの位置で
+  prefill チャンクを分割せず一括実行し、`Executor` の `ExecuteBatchOptions::prefix_capture`
+  （`PrefixBoundaryCapturePlan`）を用いて状態更新オペレーション
+  （`STATEFUL_CAUSAL_CONV1D`・`GDN_RECURRENCE`・`QSA_KEY_CACHE`・`PLE_CONV`）のみ
+  境界前後の 2 相で実行し、中間で層ごとに capture slot へ D2D コピーして
+  `save_captured_boundary` で保存する。射影・正規化・RoPE・KV 書込み・Attention は
+  1 チャンク分のバッチ全体で 1 回のみ実行される。
+  `capture_slots == 0` または slot 方式では、scheduler がこの位置でチャンクを区切り
+  `save_input_boundary` / `save_slot_boundary` で保存する。
 - 入力末尾（input end）: sequence position が入力長と一致し、page 揃えである場合。
   同じ prompt を延長する request の restore 点になる。
 - 定期 checkpoint: 直前の save から `--prefix-cache-save-interval`（既定 16384）以上
@@ -129,11 +136,10 @@ save は page 揃え位置でのみ発生する。radix では次の 3 種類で
   prefill chunk 末端でしか作らないため、間隔は下限として働く。restore 位置が
   間隔の倍数でなくても発火する。`0` を指定すると定期 checkpoint を作らない。
 
-通常の radix で出力上限が 1 token 以下の場合、既存の entry から復元し、そこから
-新しい枝に進む要求では、ページに揃わない入力の tail 分割を見送る。初回の全長
-prefill、途中の分岐点を新規保存する要求、slot、DFlash2 はこれまで通り tail を保存する。
-枝の再利用は「復元した entry と次の 1 ページ」の指紋を直近の 64 枠で判定する。
-同じ枝が再び現れた場合は tail を保存し、次からより深い位置を復元できる。
+`capture_slots == 0` かつ通常の radix で出力上限が 1 token 以下の場合、既存の entry から
+復元して新しい枝に進む要求では、ページに揃わない入力の tail 分割を見送る。
+枝の再利用は「復元した entry と次の 1 ページ」の指紋を直近の 64 枠で判定し、
+同じ枝が再び現れた場合に tail を保存する。
 指紋は保存の要否だけに使い、復元時の token 照合や state の位置判定には使わない。
 
 decode では最終 prefill の完了時に capture を開始し、各 step 後に position が
@@ -238,9 +244,12 @@ restore / save の入力は次のとおりである。
   `length` / `next_position` は **entry position へ clamp して** 保存する
   radix 用の物理 ring は、境界後に最大 `page_tokens - 1` 行巻き戻せる容量を持つ。
   追加行数は系列長が sliding window を超える分までとし、attention の可視長は sliding window に保つ。
-- DFlash2 の prefill は `--max-num-batched-tokens` の chunk で進み、
-  `prefix_save_position`（tail）でもう 1 回区切る。chunk 末端の callback が
-  `save_input_boundary` を呼ぶため、prompt が 1 chunk に収まる場合も tail が保存される。
+- DFlash2 の prefill は `--max-num-batched-tokens` の chunk で進む。radix かつ
+  `capture_slots > 0` の場合、`dflash2_spec_prefill` は target 本体の prefill を
+  `tail` 境界で分割せず一括実行し（`prefix_capture` で family state を境界保存）、
+  `dflash2_append_target_taps` のみを `tail` 前後で分けて実行して
+  `on_tail_captured` により `tail` 時点の drafter ring を `save_captured_boundary` へ
+  渡す。chunk 末端の callback も `input_end` 等を保存する。
 - 入力境界の entry は assistant の再レンダリングに依存しないため、強制 close や
   trim で出力末尾の token 列が変わる場合でも restore できる。
 - DFlash2 request は **ring を持つ entry だけ** を restore する。`lookup` は entry の

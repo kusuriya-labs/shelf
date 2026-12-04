@@ -46,7 +46,7 @@ gfx1201 の EXL3-INT8（mul24）は、256 行以上の 4 bit prefill を既定�
 
 - **プロデューサ融合（A3）**: Residual Add + RMSNorm（最大 3 平面同時）・SwiGLU・GDN norm/gate・Full Attention `sigmoid * mul` を、入力 Hadamard 回転および INT8 量子化（128 要素ブロック単位のスケール `Sa`）と 1 起動に融合する。
 - **融合 GEMM（`8a8_rb32_gemmd`）**: オンデマンド重みデコード＋128 要素ブロック INT8 スケール直接適用＋出力 H128 回転・`svh` スケール・BF16 書き出しを単一カーネルで実行し、従来の `rowprepare`・`recon_x4`・`flagged gemm`・`rotate_out_i32`・`reset_slots` の分離起動を省く。
-- **chunked GDN prefill**: Qwen3.5 / 3.8 系の GDN 層では、`max_request_rows >= 64` の lossy 経路において chunk サイズ 64 の並列 `prep` と逐次 `scan` の 2 カーネルへ分割して実行する（`SHELF_GDN_PREFILL_CHUNKED=0` で従来の v32 経路へ戻せる）。
+- **chunked GDN prefill**: Qwen3.5 / 3.8 系の GDN 層では、`max_request_rows >= 2` の lossy 経路において chunk サイズ 64 の並列 `prep` と逐次 `scan` の 2 カーネルへ分割して実行する（`SHELF_GDN_PREFILL_CHUNKED=0` で従来の v32 経路へ戻せる）。
 
 `SHELF_EXL3_PREFILL_MODE=super64_gemmd` または `legacy` で従来の `super64` / `rowscale` + `recon_super64` + `flagged` 経路へ切り替えられる。出力が BF16 でない場合と PLaMo 3 は専用・int32 出力経路を使う。decode と verify は 256 行未満として融合 decode 経路を使う。
 
