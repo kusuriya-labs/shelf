@@ -239,6 +239,8 @@ block tile 単位で書き、選択は tile ごとの radix select で上位 k �
 
 ## 5. executor
 
+`build_qwen4exp_model_definition` が lowering、QSA/PLE state layout、実行 config、
+PLE hook を解決し、共通 `plan_executor(ModelDefinition&&, max_sequences)` が計画を作る。
 `create_qwen4exp_model_executor` が QSA key state、PLE conv state、PLE input runtime を
 作る。新しい sequence の最初の step（`position == 0`）で QSA / PLE state を zero に
 する。prefix cache は無効である。
