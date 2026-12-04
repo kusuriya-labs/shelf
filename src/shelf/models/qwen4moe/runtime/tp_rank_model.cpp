@@ -241,18 +241,9 @@ public:
                                           model_.text_config().hidden_size);
     }
 
-    Result<q35::ExecutorPlan> plan_executor(
-        std::uint32_t max_sequences,
+    Result<q35::ModelDefinition> build_model_definition(
         const q35::ExecutorConfig& config) const override {
-        return plan_model_executor(model_, max_sequences, config);
-    }
-
-    Result<q35::Executor> create_executor(
-        q35::SequenceSlotPool& sequence_pool, q35::GdnStatePool& gdn_state_pool,
-        q35::PagedKVPool& kv_pool, gpu::GpuArena& arena,
-        const q35::ExecutorConfig& config) const override {
-        return create_model_executor(model_, sequence_pool, gdn_state_pool,
-                                               kv_pool, arena, config);
+        return ::shelf::qwen4moe::build_model_definition(model_, config);
     }
 
     const Qwen4MoeModel* qwen4moe_model() const override { return &model_; }

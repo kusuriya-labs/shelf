@@ -421,8 +421,8 @@ int main() {
             moe::plan_moe_model_executor(*moe_model, seq_pool.max_sequences(), parity_config);
         check(legacy_plan.ok(), tag + ": legacy producer plans");
         if (!legacy_plan.ok()) continue;
-        auto definition = moe::build_moe_model_definition(
-            *moe_model, seq_pool.max_sequences(), parity_config);
+        auto definition =
+            moe::build_moe_model_definition(*moe_model, parity_config);
         check(definition.ok(), tag + ": definition builds");
         if (!definition.ok()) continue;
         auto unified_plan = rt::plan_executor(std::move(definition.value()),

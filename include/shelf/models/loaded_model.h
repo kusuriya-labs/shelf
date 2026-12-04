@@ -176,6 +176,11 @@ public:
     std::size_t prefix_capture_state_bytes(std::size_t capture_slots,
                                            std::size_t max_context_tokens) const;
 
+    // Resolves the family definition once. All Single GPU, rank and stage entry points share
+    // this producer and hand the result to the shared plan_executor.
+    Result<shelf::runtime::ModelDefinition> build_model_definition(
+        const shelf::qwen35::ExecutorConfig& config) const;
+
     Result<shelf::qwen35::ExecutorPlan> plan_executor(
         std::uint32_t max_sequences,
         const shelf::qwen35::ExecutorConfig& config) const;

@@ -272,42 +272,24 @@ public:
                                           model_.text_config().hidden_size);
     }
 
-    Result<q35::ExecutorPlan> plan_executor(
-        std::uint32_t max_sequences,
+    Result<q35::ModelDefinition> build_model_definition(
         const q35::ExecutorConfig& config) const override {
-        auto plan_res = plan_qwen4exp_model_executor(model_, max_sequences, config);
-        if (!plan_res.ok()) return plan_res.status();
-        q35::ExecutorPlan plan = plan_res.release();
-        if (cache_ != nullptr) {
-            auto prev = std::move(plan.post_create);
-            auto cache = cache_;
-            plan.post_create = [prev = std::move(prev), cache](q35::Executor& ex) -> Status {
-                if (prev) {
-                    Status st = prev(ex);
-                    if (!st.ok()) return st;
-                }
-                ex.after_batch = [cache](hipStream_t stream) {
-                    return cache->step(stream);
-                };
-                return Status::make_ok();
-            };
-        }
-        return plan;
-    }
-
-    Result<q35::Executor> create_executor(
-        q35::SequenceSlotPool& sequence_pool, q35::GdnStatePool& gdn_state_pool,
-        q35::PagedKVPool& kv_pool, gpu::GpuArena& arena,
-        const q35::ExecutorConfig& config) const override {
-        auto created = create_qwen4exp_model_executor(
-            model_, sequence_pool, gdn_state_pool, kv_pool, arena, config);
-        if (created.ok() && cache_ != nullptr) {
-            auto cache = cache_;
-            created.value().after_batch = [cache](hipStream_t stream) {
+        auto definition = build_qwen4exp_model_definition(model_, config);
+        if (!definition.ok() || cache_ == nullptr) return definition;
+        auto prev = std::move(definition.value().post_create);
+        auto cache = cache_;
+        definition.value().post_create = [prev = std::move(prev),
+                                          cache](q35::Executor& ex) -> Status {
+            if (prev) {
+                Status st = prev(ex);
+                if (!st.ok()) return st;
+            }
+            ex.after_batch = [cache](hipStream_t stream) {
                 return cache->step(stream);
             };
-        }
-        return created;
+            return Status::make_ok();
+        };
+        return definition;
     }
 
     const Qwen4ExpModel* qwen4exp_model() const override { return &model_; }

@@ -131,7 +131,10 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     exec_config.stage = config.stage;
     exec_config.max_context_tokens = config.max_seq_len + 1u;
     exec_config.pipeline_hidden_width = config.pipeline_hidden_width;
-    auto exec_plan_res = stage->model_->plan_executor(config.max_scheduled_requests, exec_config);
+    auto definition_res = stage->model_->build_model_definition(exec_config);
+    if (!definition_res.ok()) return definition_res.status();
+    auto exec_plan_res =
+        plan_executor(std::move(definition_res.value()), config.max_scheduled_requests);
     if (!exec_plan_res.ok()) return exec_plan_res.status();
     ExecutorPlan exec_plan = exec_plan_res.release();
     if (reserved == 0u) {

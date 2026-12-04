@@ -123,42 +123,24 @@ public:
         return qwen35moe::exl3_linear_shape(model_.weights());
     }
 
-    shelf::Result<shelf::runtime::ExecutorPlan> plan_executor(
-        std::uint32_t max_sequences,
+    shelf::Result<shelf::runtime::ModelDefinition> build_model_definition(
         const shelf::runtime::ExecutorConfig& config) const override {
-        auto plan_res = plan_moe_model_executor(model_, max_sequences, config);
-        if (!plan_res.ok()) return plan_res.status();
-        shelf::runtime::ExecutorPlan plan = plan_res.release();
-        if (cache_ != nullptr) {
-            auto prev = std::move(plan.post_create);
-            auto cache = cache_;
-            plan.post_create = [prev = std::move(prev), cache](shelf::runtime::Executor& ex) -> Status {
-                if (prev) {
-                    Status st = prev(ex);
-                    if (!st.ok()) return st;
-                }
-                ex.after_batch = [cache](hipStream_t stream) {
-                    return cache->step(stream);
-                };
-                return Status::make_ok();
-            };
-        }
-        return plan;
-    }
-
-    shelf::Result<shelf::runtime::Executor> create_executor(
-        shelf::state::SequenceSlotPool& sequence_pool, shelf::state::GdnStatePool& gdn_state_pool,
-        shelf::state::PagedKVPool& kv_pool, gpu::GpuArena& arena,
-        const shelf::runtime::ExecutorConfig& config) const override {
-        auto created = create_moe_model_executor(model_, sequence_pool, gdn_state_pool,
-                                                 kv_pool, arena, config);
-        if (created.ok() && cache_ != nullptr) {
-            auto cache = cache_;
-            created.value().after_batch = [cache](hipStream_t stream) {
+        auto definition = build_moe_model_definition(model_, config);
+        if (!definition.ok() || cache_ == nullptr) return definition;
+        auto prev = std::move(definition.value().post_create);
+        auto cache = cache_;
+        definition.value().post_create = [prev = std::move(prev),
+                                          cache](shelf::runtime::Executor& ex) -> Status {
+            if (prev) {
+                Status st = prev(ex);
+                if (!st.ok()) return st;
+            }
+            ex.after_batch = [cache](hipStream_t stream) {
                 return cache->step(stream);
             };
-        }
-        return created;
+            return Status::make_ok();
+        };
+        return definition;
     }
 
     const Qwen35MoeModel* grouped_model() const override { return &model_; }
@@ -173,8 +155,7 @@ private:
 };
 
 Result<shelf::runtime::ModelDefinition> build_definition_impl(
-    const Qwen35MoeModel& model, std::uint32_t max_sequences,
-    const shelf::runtime::ExecutorConfig& config) {
+    const Qwen35MoeModel& model, const shelf::runtime::ExecutorConfig& config) {
     std::uint32_t tp_size = 1u;
     std::uint32_t tp_rank = 0u;
     std::uint32_t ep_size = 1u;
@@ -246,7 +227,6 @@ Result<shelf::runtime::ModelDefinition> build_definition_impl(
         ? tc.declared_model_type : tc.declared_text_model_type;
     exec_config.default_verify_graph_cache =
         identity == "qwen3_5_moe" || identity == "qwen3_5_moe_text";
-    (void)max_sequences;
     return shelf::runtime::ModelDefinition{std::move(input), std::move(exec_config)};
 }
 
@@ -305,15 +285,14 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
 }
 
 Result<shelf::runtime::ModelDefinition> build_moe_model_definition(
-    const Qwen35MoeModel& model, std::uint32_t max_sequences,
-    const shelf::runtime::ExecutorConfig& config) {
-    return build_definition_impl(model, max_sequences, config);
+    const Qwen35MoeModel& model, const shelf::runtime::ExecutorConfig& config) {
+    return build_definition_impl(model, config);
 }
 
 Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
     const shelf::runtime::ExecutorConfig& config) {
-    auto definition = build_definition_impl(model, max_sequences, config);
+    auto definition = build_definition_impl(model, config);
     if (!definition.ok()) return definition.status();
     return shelf::runtime::plan_executor(std::move(definition.release()), max_sequences);
 }

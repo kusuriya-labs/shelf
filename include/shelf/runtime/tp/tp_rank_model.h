@@ -49,15 +49,9 @@ public:
     virtual std::size_t mtp_grouped_reserve_bytes(std::size_t, std::uint32_t) const { return 0u; }
     virtual std::uint32_t normed_token_hidden_width() const { return 0u; }
 
-    virtual shelf::Result<ExecutorPlan> plan_executor(
-        std::uint32_t max_sequences,
-        const ExecutorConfig& config) const = 0;
-
-    virtual shelf::Result<Executor> create_executor(
-        SequenceSlotPool& sequence_pool,
-        GdnStatePool& gdn_state_pool,
-        PagedKVPool& kv_pool,
-        gpu::GpuArena& arena,
+    // The neutral definition this rank compiles. One family producer feeds it, so the rank
+    // runtime only forwards it to the shared compiler.
+    virtual shelf::Result<ModelDefinition> build_model_definition(
         const ExecutorConfig& config) const = 0;
 
     virtual const shelf::weights::MatrixWeight* lm_head() const { return nullptr; }

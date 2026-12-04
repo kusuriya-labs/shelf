@@ -178,7 +178,10 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     exec_config.tp = &rank->context();
     exec_config.exl3_linear_shape = exl3_linear_shape;
 
-    auto exec_plan_res = rank->model_->plan_executor(config.max_scheduled_requests, exec_config);
+    auto definition_res = rank->model_->build_model_definition(exec_config);
+    if (!definition_res.ok()) return definition_res.status();
+    auto exec_plan_res =
+        plan_executor(std::move(definition_res.value()), config.max_scheduled_requests);
     if (!exec_plan_res.ok()) return exec_plan_res.status();
     ExecutorPlan exec_plan = exec_plan_res.release();
 

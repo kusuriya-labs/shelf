@@ -96,17 +96,9 @@ public:
 
     bool uses_exl3_linear() const override { return qwen35moe::uses_exl3_linear(model_.weights()); }
 
-    Result<shelf::runtime::ExecutorPlan> plan_executor(
-        std::uint32_t max_sequences, const shelf::runtime::ExecutorConfig& config) const override {
-        return plan_moe_model_executor(model_, max_sequences, config);
-    }
-
-    Result<shelf::runtime::Executor> create_executor(
-        shelf::state::SequenceSlotPool& sequence_pool, shelf::state::GdnStatePool& gdn_state_pool,
-        shelf::state::PagedKVPool& kv_pool, gpu::GpuArena& arena,
+    Result<shelf::runtime::ModelDefinition> build_model_definition(
         const shelf::runtime::ExecutorConfig& config) const override {
-        return create_moe_model_executor(model_, sequence_pool, gdn_state_pool, kv_pool, arena,
-                                         config);
+        return build_moe_model_definition(model_, config);
     }
 
     const Qwen35MoeModel* grouped_model() const override { return &model_; }

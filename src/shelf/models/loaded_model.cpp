@@ -442,10 +442,8 @@ std::size_t LoadedModel::prefix_capture_state_bytes(std::size_t capture_slots,
     return 0u;
 }
 
-Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
-    std::uint32_t max_sequences,
+Result<shelf::runtime::ModelDefinition> LoadedModel::build_model_definition(
     const shelf::qwen35::ExecutorConfig& config) const {
-
     if (inkling2_ != nullptr)
         return Status::unsupported("inkling2: use create_inkling2_executor", __FILE__, __LINE__);
     if (hunyuan_ != nullptr) {
@@ -454,47 +452,41 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
             return Status::unsupported(
                 "hunyuan_v1_dense: requested executor mode is not supported", __FILE__, __LINE__);
         }
-        auto definition = shelf::hunyuan_dense::build_model_definition(
+        return shelf::hunyuan_dense::build_model_definition(
             hunyuan_->config, hunyuan_->weights, config, exl3_linear_shape());
-        if (!definition.ok()) return definition.status();
-        return shelf::qwen35::plan_executor(std::move(definition.release()), max_sequences);
     }
     if (plamo_ != nullptr) {
         if (config.tp != nullptr || config.stage.enabled || config.target_hidden_tap_count != 0 ||
             config.emit_normed_token_hidden || config.external_hidden_input)
             return Status::unsupported("plamo3: requested executor mode is not supported", __FILE__, __LINE__);
-        auto definition = shelf::plamo3::build_model_definition(
+        return shelf::plamo3::build_model_definition(
             plamo_->config, plamo_->weights, config, exl3_linear_shape());
-        if (!definition.ok()) return definition.status();
-        return shelf::qwen35::plan_executor(std::move(definition.release()), max_sequences);
     }
     if (qwen4moe_ != nullptr) {
-        return shelf::qwen4moe::plan_model_executor(*qwen4moe_, max_sequences, config);
+        return shelf::qwen4moe::build_model_definition(*qwen4moe_, config);
     }
     if (qwen4exp_ != nullptr) {
-        auto plan_res = shelf::qwen4exp::plan_qwen4exp_model_executor(*qwen4exp_, max_sequences, config);
-        if (!plan_res.ok()) return plan_res.status();
-        shelf::qwen35::ExecutorPlan plan = plan_res.release();
-        if (moe_cache_ != nullptr) {
-            auto prev = std::move(plan.post_create);
-            auto cache = moe_cache_;
-            plan.post_create = [prev = std::move(prev), cache](shelf::qwen35::Executor& ex) -> Status {
-                if (prev) {
-                    Status st = prev(ex);
-                    if (!st.ok()) return st;
-                }
-                ex.after_batch = [cache](hipStream_t stream) {
-                    return cache->step(stream);
-                };
-                return Status::make_ok();
+        auto definition = shelf::qwen4exp::build_qwen4exp_model_definition(*qwen4exp_, config);
+        if (!definition.ok() || moe_cache_ == nullptr) return definition;
+        auto prev = std::move(definition.value().post_create);
+        auto cache = moe_cache_;
+        definition.value().post_create = [prev = std::move(prev),
+                                          cache](shelf::qwen35::Executor& ex) -> Status {
+            if (prev) {
+                Status st = prev(ex);
+                if (!st.ok()) return st;
+            }
+            ex.after_batch = [cache](hipStream_t stream) {
+                return cache->step(stream);
             };
-        }
-        return plan;
+            return Status::make_ok();
+        };
+        return definition;
     }
     shelf::qwen35::ExecutorConfig resolved = config;
     resolved.exl3_linear_shape = exl3_linear_shape();
     if (dense_ != nullptr) {
-        return shelf::qwen35::plan_model_executor(*dense_, max_sequences, resolved);
+        return shelf::qwen35::runtime::build_model_definition(*dense_, resolved);
     }
 
     if (config.tp != nullptr && config.tp->tp_size > 1u && config.tp->global_num_experts == 0u) {
@@ -503,7 +495,15 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
             "expert range: the expert planes are not part of the matrix partition contract",
             __FILE__, __LINE__);
     }
-    return qwen35moe::plan_moe_model_executor(*moe_, max_sequences, resolved);
+    return qwen35moe::build_moe_model_definition(*moe_, resolved);
+}
+
+Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
+    std::uint32_t max_sequences,
+    const shelf::qwen35::ExecutorConfig& config) const {
+    auto definition = build_model_definition(config);
+    if (!definition.ok()) return definition.status();
+    return shelf::qwen35::plan_executor(std::move(definition.release()), max_sequences);
 }
 
 Result<shelf::qwen35::Executor> LoadedModel::create_executor_from_plan(
@@ -522,10 +522,10 @@ Result<shelf::qwen35::Executor> LoadedModel::create_executor(
     shelf::qwen35::PagedKVPool& kv_pool,
     gpu::GpuArena& arena,
     const shelf::qwen35::ExecutorConfig& config) const {
-    auto plan_res = plan_executor(sequence_pool.max_sequences(), config);
-    if (!plan_res.ok()) return plan_res.status();
-    return create_executor_from_plan(
-        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
+    auto definition = build_model_definition(config);
+    if (!definition.ok()) return definition.status();
+    return shelf::qwen35::create_executor(
+        std::move(definition.release()), sequence_pool, gdn_state_pool, kv_pool, arena);
 }
 
 Result<shelf::inkling2::Executor> LoadedModel::create_inkling2_executor(
