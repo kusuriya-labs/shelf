@@ -2,7 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/kernels/optimized/qsa.h>
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <cmath>
@@ -13,7 +13,7 @@ namespace shelf {
 namespace qwen_backbone {
 
 namespace RT = ::shelf::runtime;
-using ::shelf::qwen_hybrid::Emitter;
+using ::shelf::models::Emitter;
 
 struct QsaIndexerGeometry {
     std::uint32_t hidden = 0;

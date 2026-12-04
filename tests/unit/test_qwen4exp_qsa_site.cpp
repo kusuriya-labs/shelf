@@ -1,3 +1,4 @@
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
 #include <shelf/models/qwen4exp/model/qsa_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
@@ -76,7 +77,7 @@ int main() {
     const std::uint32_t weight_index = static_cast<std::uint32_t>(graph.weight_table.size());
     graph.weight_table.push_back(rt::MatrixwiseShapeKey{qk.rows, qk.cols});
 
-    shelf::qwen_hybrid::Emitter em{graph};
+    shelf::models::Emitter em{graph};
     shelf::qwen4exp::Qwen4ExpQsaIndexerGeometry geometry;
     geometry.hidden = kHidden;
     geometry.heads = kIndexHeads;
@@ -195,7 +196,7 @@ int main() {
             qsa_graph.weight_table.push_back(rt::MatrixwiseShapeKey{w->rows, w->cols});
         }
 
-        shelf::qwen_hybrid::Emitter qsa_em{qsa_graph};
+        shelf::models::Emitter qsa_em{qsa_graph};
         shelf::qwen4exp::Qwen4ExpQsaLoweringGeometry qsa_geometry;
         qsa_geometry.attention.query_heads = kQHeads;
         qsa_geometry.attention.kv_heads = kKvHeads;

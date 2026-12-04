@@ -6,7 +6,7 @@ namespace shelf {
 namespace qwen_backbone {
 
 namespace RT = ::shelf::runtime;
-using ::shelf::qwen_hybrid::Emitter;
+using ::shelf::models::Emitter;
 using ::shelf::weights::MatrixWeight;
 
 namespace {

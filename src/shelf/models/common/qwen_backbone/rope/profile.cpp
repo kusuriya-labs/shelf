@@ -1,5 +1,6 @@
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/common/model_identity.h>
 #include <shelf/models/common/qwen_backbone/rope/profile.h>
+
 #include <cmath>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -18,7 +19,7 @@ bool finite_positive(double v) {
 }
 
 Result<QwenRopeParameters> read_qwen_rope_parameters(const std::string& model_dir) {
-    Status identity = shelf::qwen_hybrid::check_config_identity(model_dir);
+    Status identity = shelf::models::check_config_identity(model_dir);
     if (!identity.ok()) return identity;
     std::ifstream f(model_dir + "/config.json");
     if (!f.is_open()) {

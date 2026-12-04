@@ -151,10 +151,13 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_kernels_optimized` / `shelf_kernels_fused` /
   `shelf_kernels_correctness` / `shelf_cpu_moe` は model 非依存の kernel 層
   （`shelf_cpu_moe` は `kernels/cpu/` の AVX2 ホスト MoE 演算を担う）
+- `shelf_model_common` は checkpoint identity gate と Graph emitter / shape check を持つ
+  家族非依存 target。`Emitter` / `LoraLoweringBinding` / `checked_*` /
+  `check_config_identity` の正本で、qwen35 / qwen4 / plamo3 / hunyuan_dense が使う。
 - `shelf_qwen_backbone` は `models/common/qwen_backbone` の GDN / GatedAttention /
   RoPE / QSA indexer / PLE / HyperConnection の実装を持つ家族非依存 target。
   `shelf_qwen35` / `shelf_qwen35moe` / `shelf_qwen4_hybrid` から link され、
-  family や `shelf_models` へは link しない。
+  family や `shelf_models`、`shelf_qwen_hybrid` へは link しない。
 - `shelf_qwen_hybrid` は Qwen hybrid backbone の共通部。FFN の形に依存しない config
   geometry（`QwenHybridConfig`）、layer / model-level weight 型
   （`HybridLayerWeights` / `HybridModelLevelWeights`）、FFN 非依存の checkpoint 読み取り
@@ -237,7 +240,8 @@ shelf_qwen4_hybrid   -> shelf_moe + shelf_qwen_hybrid (+ shelf_io / shelf_quant_
 shelf_qwen4exp       -> shelf_qwen4_hybrid (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu / shelf_quant_ngram)
 shelf_qwen4moe       -> shelf_qwen4_hybrid + shelf_qwen4exp (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_*)
 shelf_models         -> 全 family + shelf_qwen35_runtime + shelf_moe
-shelf_qwen_backbone  -> shelf_runtime / shelf_weights / shelf_io / shelf_quant_* / shelf_qwen_hybrid
+shelf_qwen_backbone  -> shelf_runtime / shelf_model_common / shelf_weights / shelf_io / shelf_quant_*
+shelf_model_common   -> shelf_runtime / shelf_weights / shelf_core
 ```
 
 `models/common/qwen_backbone` の実装は `shelf_qwen_backbone` に 1 回だけ登録し、

@@ -1,3 +1,4 @@
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen4exp/model/hyper_connection_lowering.h>
 #include <shelf/models/qwen4exp/model/layer_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
@@ -133,7 +134,7 @@ int main() {
     const rt::ValueId embeddings = graph.alloc_value(kEmbed);
     graph.external_inputs = {hyper, embeddings};
 
-    shelf::qwen_hybrid::Emitter em{graph};
+    shelf::models::Emitter em{graph};
     shelf::qwen4exp::Qwen4ExpLayerLowering layer;
     layer.is_gdn = true;
     layer.hyper.hc = kHc;

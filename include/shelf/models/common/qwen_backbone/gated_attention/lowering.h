@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <cmath>
@@ -11,8 +11,8 @@ namespace shelf {
 namespace qwen_backbone {
 
 namespace RT = ::shelf::runtime;
-using ::shelf::qwen_hybrid::Emitter;
-using ::shelf::qwen_hybrid::LoraLoweringBinding;
+using ::shelf::models::Emitter;
+using ::shelf::models::LoraLoweringBinding;
 
 struct GatedAttentionLoweringGeometry {
     std::uint32_t query_heads = 0;

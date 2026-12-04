@@ -11,7 +11,7 @@ using Qwen4ExpLayerLowering = ::shelf::qwen4_hybrid::Qwen4LayerLowering;
 using ::shelf::qwen4_hybrid::emit_qwen4_layer;
 
 inline Result<::shelf::runtime::ValueId> emit_qwen4exp_layer(
-    ::shelf::qwen_hybrid::Emitter& em, const Qwen4ExpLayerLowering& layer,
+    ::shelf::models::Emitter& em, const Qwen4ExpLayerLowering& layer,
     ::shelf::runtime::ValueId hyper, const char* debug_prefix) {
     return emit_qwen4_layer(em, layer, hyper, debug_prefix);
 }

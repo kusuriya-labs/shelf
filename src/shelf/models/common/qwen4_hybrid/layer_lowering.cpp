@@ -4,7 +4,7 @@ namespace shelf {
 namespace qwen4_hybrid {
 
 namespace RT = ::shelf::runtime;
-using ::shelf::qwen_hybrid::Emitter;
+using ::shelf::models::Emitter;
 
 Result<RT::ValueId> emit_qwen4_layer(Emitter& em,
                                         const Qwen4LayerLowering& layer,

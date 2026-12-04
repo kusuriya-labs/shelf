@@ -71,7 +71,7 @@ struct Qwen4LayerLowering {
 // `hyper` is the [rows, hc * hidden] BF16 stream stack. A QSA layer runs the indexer and
 // feeds its block bitmap to the gated attention.
 Result<::shelf::runtime::ValueId> emit_qwen4_layer(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const Qwen4LayerLowering& layer,
     ::shelf::runtime::ValueId hyper,
     const char* debug_prefix);

@@ -4,7 +4,7 @@ namespace shelf {
 namespace qwen4_hybrid {
 
 namespace RT = ::shelf::runtime;
-using ::shelf::qwen_hybrid::Emitter;
+using ::shelf::models::Emitter;
 
 Qwen4QsaIndexerGeometry make_qwen4_qsa_indexer_geometry(
     const Qwen4TextConfig& config, std::uint32_t blocks, std::uint32_t state_index) {

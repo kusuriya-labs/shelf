@@ -9,6 +9,7 @@
 #include <shelf/models/common/qwen_backbone/gated_attention/geometry.h>
 #include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 #include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
+#include <shelf/models/common/qwen_hybrid/geometry_check.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
 #include <shelf/models/common/qwen_hybrid/block_lowering.h>
 #include <shelf/models/common/qwen_hybrid/head_lowering.h>

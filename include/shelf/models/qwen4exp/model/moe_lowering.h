@@ -12,7 +12,7 @@ using Qwen4ExpMoeLoweringIndices = ::shelf::qwen4_hybrid::Qwen4MoeLoweringIndice
 using ::shelf::qwen4_hybrid::emit_qwen4_moe;
 
 inline Result<::shelf::runtime::ValueId> emit_qwen4exp_moe(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const Qwen4ExpMoeLoweringGeometry& geometry,
     const Qwen4ExpMoeWeights& weights,
     const Qwen4ExpMoeLoweringIndices& indices,

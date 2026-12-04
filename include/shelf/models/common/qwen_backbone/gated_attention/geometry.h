@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/models/common/qwen_hybrid/geometry_check.h>
+#include <shelf/models/common/geometry_check.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <cstdint>
@@ -8,11 +8,11 @@
 namespace shelf {
 namespace qwen_backbone {
 
-using ::shelf::qwen_hybrid::checked_double;
-using ::shelf::qwen_hybrid::checked_product;
-using ::shelf::qwen_hybrid::checked_u32;
-using ::shelf::qwen_hybrid::MatrixwiseShapeKey;
-using ::shelf::qwen_hybrid::validate_matrix;
+using ::shelf::models::checked_double;
+using ::shelf::models::checked_product;
+using ::shelf::models::checked_u32;
+using ::shelf::models::MatrixwiseShapeKey;
+using ::shelf::models::validate_matrix;
 
 struct GatedAttentionGeometry {
     std::uint32_t query_heads = 0;

@@ -20,7 +20,7 @@ Qwen4QsaIndexerGeometry make_qwen4_qsa_indexer_geometry(
     const Qwen4TextConfig& config, std::uint32_t blocks, std::uint32_t state_index);
 
 Result<Qwen4QsaIndexerOutputs> emit_qwen4_qsa_indexer(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const Qwen4QsaIndexerGeometry& geometry,
     const Qwen4QsaIndexerWeights& weights,
     const Qwen4QsaIndexerIndices& indices,
@@ -43,7 +43,7 @@ struct Qwen4QsaLoweringIndices {
 };
 
 Result<::shelf::runtime::ValueId> emit_qwen4_qsa(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const Qwen4QsaLoweringGeometry& geometry,
     const Qwen4QsaLoweringWeights& weights,
     const Qwen4QsaLoweringIndices& indices,

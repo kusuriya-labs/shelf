@@ -466,6 +466,17 @@ set(
     src/shelf/models/qwen35/model/lower_to_primitives.cpp
 )
 
+# Family-neutral model connection layer: the checkpoint identity gate and the Graph
+# emitter / shape checks that every family lowering uses. It names no family.
+add_library(shelf_model_common STATIC
+    src/shelf/models/common/model_identity.cpp
+)
+target_compile_features(shelf_model_common PRIVATE cxx_std_20)
+target_include_directories(shelf_model_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_model_common SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+target_link_libraries(shelf_model_common PUBLIC shelf_core shelf_weights shelf_runtime)
+target_compile_options(shelf_model_common PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 # Qwen hybrid backbone: the model geometry and weight loading that a dense model and an
 # MoE model share. It knows nothing about either FFN.
 set(
@@ -485,7 +496,7 @@ target_compile_features(shelf_qwen_hybrid PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen_hybrid PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen_hybrid PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_qwen_hybrid SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen_hybrid PUBLIC shelf_weights shelf_io shelf_quant_bundle)
+target_link_libraries(shelf_qwen_hybrid PUBLIC shelf_model_common shelf_weights shelf_io shelf_quant_bundle)
 target_compile_options(shelf_qwen_hybrid PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Qwen backbone components: GDN / GatedAttention / RoPE / QSA indexer / PLE /
@@ -502,8 +513,8 @@ target_compile_features(shelf_qwen_backbone PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen_backbone PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen_backbone SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 target_link_libraries(shelf_qwen_backbone PUBLIC
-    shelf_core shelf_weights shelf_io shelf_quant_reference shelf_quant_ngram
-    shelf_inference_scheduling shelf_runtime shelf_qwen_hybrid
+    shelf_core shelf_model_common shelf_weights shelf_io shelf_quant_reference
+    shelf_quant_ngram shelf_inference_scheduling shelf_runtime
     Threads::Threads)
 target_compile_options(shelf_qwen_backbone PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 

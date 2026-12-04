@@ -48,10 +48,10 @@ struct Qwen4MoeLoweringIndices {
     std::uint32_t w_down_experts_host = UINT32_MAX;
     std::uint32_t p_expert_slot_map = UINT32_MAX;
     std::uint32_t p_route_freq = UINT32_MAX;
-    ::shelf::qwen_hybrid::LoraLoweringBinding lora_router;
-    ::shelf::qwen_hybrid::LoraLoweringBinding lora_shared_gate_proj;
-    ::shelf::qwen_hybrid::LoraLoweringBinding lora_shared_up_proj;
-    ::shelf::qwen_hybrid::LoraLoweringBinding lora_shared_down_proj;
+    ::shelf::models::LoraLoweringBinding lora_router;
+    ::shelf::models::LoraLoweringBinding lora_shared_gate_proj;
+    ::shelf::models::LoraLoweringBinding lora_shared_up_proj;
+    ::shelf::models::LoraLoweringBinding lora_shared_down_proj;
 };
 
 // Qwen4 MoE FFN: global top-k routing, separate gate/up/down EXL3 expert planes,
@@ -59,7 +59,7 @@ struct Qwen4MoeLoweringIndices {
 // expert back to one row per token. The caller sets graph.grouped_row_shape to the
 // rank's local expert count and top_k.
 Result<::shelf::runtime::ValueId> emit_qwen4_moe(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const Qwen4MoeLoweringGeometry& geometry,
     const Qwen4MoeWeights& weights,
     const Qwen4MoeLoweringIndices& indices,

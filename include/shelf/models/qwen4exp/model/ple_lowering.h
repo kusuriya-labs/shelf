@@ -12,7 +12,7 @@ using Qwen4ExpPleLoweringIndices = ::shelf::qwen_backbone::Qwen4PleLoweringIndic
 using ::shelf::qwen_backbone::emit_qwen4_ple;
 
 inline Result<::shelf::runtime::ValueId> emit_qwen4exp_ple(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const Qwen4ExpPleLoweringGeometry& geometry,
     const Qwen4ExpPleLoweringWeights& weights,
     const Qwen4ExpPleLoweringIndices& indices,

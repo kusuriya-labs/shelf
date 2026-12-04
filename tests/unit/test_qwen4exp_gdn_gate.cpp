@@ -1,3 +1,4 @@
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
@@ -7,7 +8,7 @@
 #include <vector>
 
 namespace rt = shelf::runtime;
-using shelf::qwen_hybrid::Emitter;
+using shelf::models::Emitter;
 using shelf::qwen_backbone::GdnLoweringGeometry;
 using shelf::qwen_backbone::GdnLoweringIndices;
 using shelf::qwen_backbone::GdnLoweringWeights;

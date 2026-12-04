@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <cstdint>
@@ -47,7 +47,7 @@ struct HyperConnectionSiteOutput {
 // The mix half of a site: grouped RMSNorm, low-rank gate, HYPER_MIX, and (optionally) the
 // injection weights. The caller runs the sublayer between mix and apply.
 Result<HyperConnectionMixOutput> emit_hyper_connection_mix(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const HyperConnectionSiteGeometry& geometry,
     const HyperConnectionSiteWeights& weights,
     const HyperConnectionSiteIndices& indices,
@@ -57,7 +57,7 @@ Result<HyperConnectionMixOutput> emit_hyper_connection_mix(
 
 // The apply half: hyper + sublayer * injection over hc streams.
 Result<RT::ValueId> emit_hyper_connection_apply(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const HyperConnectionSiteGeometry& geometry,
     RT::ValueId hyper,
     RT::ValueId sublayer,
@@ -74,7 +74,7 @@ Result<RT::ValueId> emit_hyper_connection_apply(
 //
 // `with_inject=false` is the model-level hyper_connection_mixer: it returns only mixed.
 Result<HyperConnectionSiteOutput> emit_hyper_connection_site(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const HyperConnectionSiteGeometry& geometry,
     const HyperConnectionSiteWeights& weights,
     const HyperConnectionSiteIndices& indices,

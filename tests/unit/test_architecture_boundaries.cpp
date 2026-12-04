@@ -283,8 +283,20 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_qwen_backbone", "shelf_qwen35_runtime"},
         {"shelf_qwen_backbone", "shelf_qwen4exp"},
         {"shelf_qwen_backbone", "shelf_qwen4moe"},
+        {"shelf_qwen_backbone", "shelf_qwen_hybrid"},
+        {"shelf_qwen_backbone", "shelf_qwen4_hybrid"},
         {"shelf_qwen_backbone", "shelf_models"},
         {"shelf_qwen_backbone", "shelf_engine"},
+        {"shelf_model_common", "shelf_qwen35"},
+        {"shelf_model_common", "shelf_qwen35moe"},
+        {"shelf_model_common", "shelf_qwen35_runtime"},
+        {"shelf_model_common", "shelf_qwen4exp"},
+        {"shelf_model_common", "shelf_qwen4moe"},
+        {"shelf_model_common", "shelf_qwen_backbone"},
+        {"shelf_model_common", "shelf_qwen_hybrid"},
+        {"shelf_model_common", "shelf_qwen4_hybrid"},
+        {"shelf_model_common", "shelf_models"},
+        {"shelf_model_common", "shelf_engine"},
         {"shelf_runtime", "shelf_qwen_backbone"},
         {"shelf_inference_state", "shelf_qwen_backbone"},
         {"shelf_inference_scheduling", "shelf_qwen_backbone"},
@@ -307,6 +319,7 @@ void check_cmake_target_edges(const fs::path& root) {
     }
 
     for (const char* source : {
+             "src/shelf/models/common/model_identity.cpp",
              "src/shelf/models/common/qwen_backbone/rope/profile.cpp",
              "src/shelf/models/common/qwen_backbone/hyper_connection/lowering.cpp",
              "src/shelf/models/common/qwen_backbone/ple/lowering.cpp",
@@ -630,6 +643,22 @@ int main() {
 
     scan_clean(root / "include/shelf/models/common/moe", {"qwen", "Qwen"});
     scan_clean(root / "src/shelf/models/common/moe", {"qwen", "Qwen"});
+
+    const std::vector<fs::path> common_dirs = {
+        root / "include/shelf/models/common",
+        root / "src/shelf/models/common",
+    };
+    for (const auto& dir : common_dirs) {
+        for (const auto& file : scan(dir)) {
+            const std::string code = code_only(read_file(file));
+            for (const char* needle : {"qwen4exp", "qwen4moe"}) {
+                if (contains(code, needle)) {
+                    fail(file.string() + " uses " + needle);
+                }
+            }
+            ++passed;
+        }
+    }
 
     const std::vector<fs::path> backbone_dirs = {
         root / "include/shelf/models/common/qwen_backbone",

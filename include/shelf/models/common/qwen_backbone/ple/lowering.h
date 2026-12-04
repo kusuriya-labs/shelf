@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/common/emitter.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <cstdint>
@@ -10,7 +10,7 @@ namespace shelf {
 namespace qwen_backbone {
 
 namespace RT = ::shelf::runtime;
-using ::shelf::qwen_hybrid::Emitter;
+using ::shelf::models::Emitter;
 
 
 struct Qwen4PleLoweringGeometry {
@@ -39,7 +39,7 @@ struct Qwen4PleLoweringIndices {
 // One PLE injection. `hyper` is the [rows, hc * hidden] stream stack and `embeddings` is
 // the [rows, ple_embed_dim] n-gram embedding gathered on the host.
 Result<::shelf::runtime::ValueId> emit_qwen4_ple(
-    ::shelf::qwen_hybrid::Emitter& em,
+    ::shelf::models::Emitter& em,
     const Qwen4PleLoweringGeometry& geometry,
     const Qwen4PleLoweringWeights& weights,
     const Qwen4PleLoweringIndices& indices,

@@ -24,14 +24,14 @@ inline Qwen4ExpQsaIndexerGeometry make_qwen4exp_qsa_indexer_geometry(
 }
 
 inline Result<Qwen4ExpQsaIndexerOutputs> emit_qwen4exp_qsa_indexer(
-    ::shelf::qwen_hybrid::Emitter& em, const Qwen4ExpQsaIndexerGeometry& geometry,
+    ::shelf::models::Emitter& em, const Qwen4ExpQsaIndexerGeometry& geometry,
     const Qwen4ExpQsaIndexerWeights& weights, const Qwen4ExpQsaIndexerIndices& indices,
     ::shelf::runtime::ValueId normed, const char* debug_prefix) {
     return emit_qwen4_qsa_indexer(em, geometry, weights, indices, normed, debug_prefix);
 }
 
 inline Result<::shelf::runtime::ValueId> emit_qwen4exp_qsa(
-    ::shelf::qwen_hybrid::Emitter& em, const Qwen4ExpQsaLoweringGeometry& geometry,
+    ::shelf::models::Emitter& em, const Qwen4ExpQsaLoweringGeometry& geometry,
     const Qwen4ExpQsaLoweringWeights& weights, const Qwen4ExpQsaLoweringIndices& indices,
     ::shelf::runtime::ValueId normed, const char* debug_prefix) {
     return emit_qwen4_qsa(em, geometry, weights, indices, normed, debug_prefix);

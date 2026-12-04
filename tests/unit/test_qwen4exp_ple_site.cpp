@@ -1,3 +1,4 @@
+#include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen4exp/model/ple_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
@@ -63,7 +64,7 @@ int main() {
     const rt::ValueId embeddings = graph.alloc_value(kEmbed);
     graph.external_inputs = {hyper, embeddings};
 
-    shelf::qwen_hybrid::Emitter em{graph};
+    shelf::models::Emitter em{graph};
     shelf::qwen4exp::Qwen4ExpPleLoweringGeometry geometry;
     geometry.hc = kHc;
     geometry.hidden = kHidden;
