@@ -3141,7 +3141,11 @@ Result<ExecutorPlan> plan_executor(
 
 Result<ExecutorPlan> plan_executor(ModelDefinition&& definition, uint32_t max_sequences) {
     ExecutorConfig config = std::move(definition.config);
-    return plan_executor(std::move(definition.input), max_sequences, config);
+    auto post_create = std::move(definition.post_create);
+    auto plan_res = plan_executor(std::move(definition.input), max_sequences, config);
+    if (!plan_res.ok()) return plan_res.status();
+    plan_res.value().post_create = std::move(post_create);
+    return plan_res;
 }
 
 Result<Executor> create_executor_from_plan(

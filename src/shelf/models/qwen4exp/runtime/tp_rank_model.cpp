@@ -358,9 +358,8 @@ private:
 
 }  // namespace
 
-Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
+Result<q35::ModelDefinition> build_qwen4exp_model_definition(
     const Qwen4ExpModel& model,
-    std::uint32_t max_sequences,
     const q35::ExecutorConfig& config) {
     const auto& cfg = model.text_config();
     Qwen4ExpLowerOptions options;
@@ -480,13 +479,13 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
         };
     }
 
-    auto plan_res = q35::plan_executor(std::move(input), max_sequences, exec_config);
-    if (!plan_res.ok()) return plan_res.status();
-    q35::ExecutorPlan plan = plan_res.release();
+    q35::ModelDefinition definition;
+    definition.input = std::move(input);
+    definition.config = std::move(exec_config);
     if (state_layouts.uses_ple_conv) {
         const auto& ple_table = model.ple_table();
         const std::uint32_t hidden = static_cast<std::uint32_t>(cfg.hidden_size);
-        plan.post_create = [ple_table, hidden](q35::Executor& ex) -> Status {
+        definition.post_create = [ple_table, hidden](q35::Executor& ex) -> Status {
             auto runtime = PleInputRuntime::create(ple_table, hidden);
             if (runtime == nullptr) {
                 return Status::invalid_state("PLE input runtime is empty", __FILE__, __LINE__);
@@ -514,7 +513,16 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
             return Status::make_ok();
         };
     }
-    return plan;
+    return definition;
+}
+
+Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
+    const Qwen4ExpModel& model,
+    std::uint32_t max_sequences,
+    const q35::ExecutorConfig& config) {
+    auto definition = build_qwen4exp_model_definition(model, config);
+    if (!definition.ok()) return definition.status();
+    return q35::plan_executor(std::move(definition.release()), max_sequences);
 }
 
 Result<q35::Executor> create_qwen4exp_model_executor(

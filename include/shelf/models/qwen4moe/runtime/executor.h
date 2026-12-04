@@ -10,6 +10,11 @@
 namespace shelf {
 namespace qwen4moe {
 
+// Lowers the model and resolves QSA/PLE state layouts, the execution config and the PLE
+// hook, leaving compilation to the shared plan_executor.
+Result<qwen35::ModelDefinition> build_model_definition(
+    const Qwen4MoeModel& model, const qwen35::ExecutorConfig& config);
+
 Result<qwen35::ExecutorPlan> plan_model_executor(
     const Qwen4MoeModel& model, std::uint32_t max_sequences,
     const qwen35::ExecutorConfig& config);

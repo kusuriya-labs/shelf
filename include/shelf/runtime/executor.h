@@ -300,6 +300,9 @@ struct ExecutorModelInput {
 struct ModelDefinition {
     ExecutorModelInput input;
     ExecutorConfig config;
+    // Runs once when the executor is built. A family that owns model-level state (the PLE
+    // input runtime today) installs it here instead of setting it on a finished plan.
+    std::function<Status(struct Executor&)> post_create;
 };
 
 // Prepares the extra external input (the PLE embedding rows) for one batch. The executor
