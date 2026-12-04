@@ -462,6 +462,8 @@ int main() {
               tag + ": executor plan arena_bytes covers actual arena allocation");
         check(planned_arena_bytes - actual_arena_bytes <= 8192u,
               tag + ": executor plan arena_bytes stays within alignment bound");
+        std::printf("PLAN_ACTUAL %s planned=%zu actual=%zu\n", tag.c_str(),
+                    planned_arena_bytes, actual_arena_bytes);
         q35::Executor ex = exec_result.release();
         const auto bucket = rt::resolve_row_bucket(rows);
         const rt::Program* program = nullptr;
