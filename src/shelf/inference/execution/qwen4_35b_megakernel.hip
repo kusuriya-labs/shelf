@@ -72,6 +72,54 @@ bool weight_supported_bf16_only(const WeightSlot& w, uint32_t expected_rows, uin
            w.output_col_offset == 0u && w.output_col_total == 0u;
 }
 
+bool device_buffer_has_bytes(const void* ptr, uint64_t required_bytes) noexcept {
+    if (ptr == nullptr || required_bytes == 0u) return false;
+    hipDeviceptr_t base = nullptr;
+    size_t alloc_size = 0u;
+    if (hipMemGetAddressRange(&base, &alloc_size, const_cast<void*>(ptr)) != hipSuccess ||
+        base == nullptr || alloc_size == 0u) {
+        (void)hipGetLastError();
+        return false;
+    }
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+    if (p < b) return false;
+    const uint64_t offset = static_cast<uint64_t>(p - b);
+    return offset <= alloc_size && (alloc_size - offset) >= required_bytes;
+}
+
+bool weight_supported_embed(const WeightSlot& w, uint32_t expected_cols) noexcept {
+    if (w.rows == 0u || w.cols != expected_cols || w.experts != 1u ||
+        w.vocab_sharded || w.vocab_offset != 0u ||
+        w.output_col_offset != 0u || w.output_col_total != 0u || w.preshuffled) {
+        return false;
+    }
+    const auto enc = static_cast<weights::MatrixEncoding>(w.encoding);
+    if (enc == weights::MatrixEncoding::Bf16) {
+        const uint64_t required_bytes =
+            static_cast<uint64_t>(w.rows) * expected_cols * sizeof(uint16_t);
+        return w.payload_dtype == ValueDType::BF16 && w.device_ptr != nullptr &&
+               w.codes == nullptr && w.scales == nullptr &&
+               (w.bytes == 0u || w.bytes >= required_bytes) &&
+               device_buffer_has_bytes(w.device_ptr, required_bytes);
+    }
+    if (enc == weights::MatrixEncoding::Int8W32) {
+        const uint64_t expected_scale_stride = static_cast<uint64_t>(expected_cols >> 5u) * 2u;
+        if (w.device_ptr != nullptr || w.codes == nullptr || w.scales == nullptr ||
+            w.k_padded != expected_cols ||
+            (w.weight_scale_group != 0u && w.weight_scale_group != 32u) ||
+            (w.codes_row_stride_bytes != 0u && w.codes_row_stride_bytes != expected_cols) ||
+            (w.scale_row_stride_bytes != 0u && w.scale_row_stride_bytes != expected_scale_stride)) {
+            return false;
+        }
+        const uint64_t codes_bytes = static_cast<uint64_t>(w.rows) * expected_cols;
+        const uint64_t scales_bytes = static_cast<uint64_t>(w.rows) * expected_scale_stride;
+        return device_buffer_has_bytes(w.codes, codes_bytes) &&
+               device_buffer_has_bytes(w.scales, scales_bytes);
+    }
+    return false;
+}
+
 bool weight_supported_grouped(const WeightSlot& w, uint32_t expected_experts,
                               uint32_t expected_rows, uint32_t expected_cols) noexcept {
     if (w.experts != expected_experts || w.rows != expected_rows || w.cols != expected_cols) return false;
@@ -331,12 +379,7 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
     if (ops[0].kernel_id != KernelId::EMBEDDING_LOOKUP || ops[0].input_count != 1u ||
         ops[0].output_count != 1u || !default_op_flags_scalars(ops[0]) ||
         ops[0].weight_index >= ctx.weight_count ||
-        static_cast<weights::MatrixEncoding>(ctx.weights[ops[0].weight_index].encoding) !=
-            weights::MatrixEncoding::Bf16 ||
-        ctx.weights[ops[0].weight_index].vocab_sharded ||
-        ctx.weights[ops[0].weight_index].vocab_offset != 0u ||
-        !weight_supported_bf16_only(ctx.weights[ops[0].weight_index],
-                                    ctx.weights[ops[0].weight_index].rows, kQwen4_35bHidden))
+        !weight_supported_embed(ctx.weights[ops[0].weight_index], kQwen4_35bHidden))
         return fail("bad embed op", 0);
     {
         const ValueBinding* tok_vb = program.find_value(ValueId{ops[0].input_slots[0]});

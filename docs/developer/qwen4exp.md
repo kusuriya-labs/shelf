@@ -352,9 +352,9 @@ expert offload の E2E（TP=2）:
 - **ROTG4 1M コンテキスト契約**:
   - `PagedAttentionSelector` は ROTG4 KV（`F32` 出力、`head_dim=256`、`page_tokens=16`）について `(q_heads=16, kv_heads=2)` および `(q_heads=8, kv_heads=1)` の両方で `max_visible_tokens = 1048576` まで `Optimized` 実装を選択する。
 - **B=1 Decode Megakernel（`gfx1201`）**:
-  - 実装は `include/shelf/kernels/fused/qwen4_35b/megakernel.h`・`src/shelf/kernels/fused/qwen4_35b/megakernel.hip` および `include/shelf/inference/execution/qwen4_35b_megakernel.h`・`src/shelf/inference/execution/qwen4_35b_megakernel.hip` に置き、適用可否は `src/shelf/models/qwen4/model/megakernel_eligibility.cpp` の構造判定で評価して `src/shelf/runtime/executor.hip` の単一リクエスト decode 経路から呼ぶ。
-  - 単一リクエスト・`B=1` decode（`actual_rows == 1`、`num_requests == 1`、`num_decode_requests == 1`、`cpu_moe == nullptr`、`TP=1`）で、40 層（PLE 注入 + HyperConnection + GDN / QSA + MoE 256E top-8 + shared expert）および final mixer を `64 CTA × 256 threads` の単一 `hipLaunchCooperativeKernel` に統合し、EXL3-INT8（動的 `RateBlock`、`BF16` フォールバック）および `BF16` / `ROTG4`（`k4v4` / `k5v4` + `Sink-16`）KV をサポートする。
-  - `qwen4_35b_decode_megakernel_kernel` は単一 GEMM エンジン・LDS ベース引数配置を採用し、`tools/check_kernel_spills.py` で `<BF16>` / `<ROTG4>` ともに `vgpr_spill=0` / `sgpr_spill=0` / `private=0` を契約とする（`LDS=23872 B`）。
+  - 実装は `include/shelf/kernels/fused/qwen4_35b/megakernel.h`・`src/shelf/kernels/fused/qwen4_35b/megakernel.hip` および `include/shelf/inference/execution/qwen4_35b_megakernel.h`・`src/shelf/inference/execution/qwen4_35b_megakernel.hip` に置き、`src/shelf/models/qwen4/model/megakernel_eligibility.cpp`（`qwen4_35b_megakernel_capable` が `ExecutorConfig::qwen4_35b_megakernel` を設定）を経て `src/shelf/runtime/executor.hip` の単一リクエスト decode 経路から呼ぶ。
+  - 単一リクエスト・`B=1` decode（`actual_rows == 1`、`num_requests == 1`、`num_decode_requests == 1`、`cpu_moe == nullptr`、`TP=1`）で、`embed_tokens`（`BF16` または `Int8W32` / `int8_w32_fp16_g32` 直接 gather/dequantize）、40 層（PLE 注入 + HyperConnection + GDN / QSA + MoE 256E top-8 + shared expert）および final mixer を `128 CTA × 256 threads` の単一 `hipLaunchCooperativeKernel` に統合し、EXL3-INT8（動的 `RateBlock`、`BF16` フォールバック）および `BF16` / `ROTG4`（`k4v4` / `k5v4` + `Sink-16`）KV をサポートする。
+  - `qwen4_35b_decode_megakernel_kernel` は事前量子化 + split-K 並列の単一 GEMM エンジン・LDS ベース引数配置を採用し、`tools/check_kernel_spills.py` で `<BF16>` / `<ROTG4>` ともに `vgpr_spill=0` / `sgpr_spill=0` / `private=0` を契約とする（`LDS=24128 B`）。
   - 適用時は PLE 外部入力（`external_input_preparer`）を含む構成でもステップごとの H2D コピーと cooperative launch を HIP Graph にキャプチャして再利用できる。
   - `SHELF_QWEN4_35B_MEGAKERNEL=0` で標準経路に戻り、`SHELF_QWEN4_35B_MEGAKERNEL_DEBUG=1` で非適用理由を stderr へ出力する。
 

@@ -1386,16 +1386,72 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
             }
         }
 
-        // [A-35] Int8W32 embed_tokens must be rejected cleanly by megakernel eligibility.
+        // Int8W32 embed_tokens is supported in megakernel with strict slot validation.
         {
             auto int8_weights = ex.host_weight_slots;
             int8_weights[0].encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Int8W32);
             int8_weights[0].codes = int8_weights[0].device_ptr;
             int8_weights[0].scales = int8_weights[0].device_ptr;
             int8_weights[0].device_ptr = nullptr;
+            int8_weights[0].k_padded = shelf::kernel::kQwen4_35bHidden;
+            int8_weights[0].codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden;
+            int8_weights[0].scale_row_stride_bytes = (shelf::kernel::kQwen4_35bHidden >> 5u) * 2u;
+            int8_weights[0].weight_scale_group = 32u;
             dctx.weights = int8_weights.data();
+            const uint64_t fp_valid = shelf::execution::qwen4_35b_megakernel_program_fingerprint(*base_prog, dctx);
+            check(shelf::execution::qwen4_35b_megakernel_graph_compatible(*base_prog, dctx, fp_valid),
+                  "Int8W32 embed_tokens accepted by graph_compatible");
             auto r_i8 = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
-            check(r_i8.ok() && !r_i8.value(), "Int8W32 embed_tokens falls back cleanly");
+            check(r_i8.ok() && r_i8.value(), "Int8W32 embed_tokens runs in megakernel");
+            check(hipStreamSynchronize(stream) == hipSuccess, "sync after Int8W32 embed eligibility test");
+
+            auto expect_i8_reject = [&](auto mutator, const char* msg) {
+                auto bad_weights = int8_weights;
+                mutator(bad_weights[0]);
+                dctx.weights = bad_weights.data();
+                const uint64_t bad_fp =
+                    shelf::execution::qwen4_35b_megakernel_program_fingerprint(*base_prog, dctx);
+                check(!shelf::execution::qwen4_35b_megakernel_graph_compatible(
+                          *base_prog, dctx, bad_fp),
+                      msg);
+                auto bad_r = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+                check(bad_r.ok() && !bad_r.value(), msg);
+            };
+            expect_i8_reject([](auto& s) { s.codes = nullptr; }, "Int8W32 null codes rejected");
+            expect_i8_reject([](auto& s) { s.scales = nullptr; }, "Int8W32 null scales rejected");
+            expect_i8_reject([](auto& s) { s.device_ptr = s.codes; }, "Int8W32 non-null device_ptr rejected");
+            expect_i8_reject([](auto& s) { s.k_padded = 1024u; }, "Int8W32 bad k_padded rejected");
+            expect_i8_reject([](auto& s) { s.codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden * 2u; },
+                             "Int8W32 bad codes_row_stride_bytes rejected");
+            expect_i8_reject([](auto& s) { s.scale_row_stride_bytes = 64u; },
+                             "Int8W32 bad scale_row_stride_bytes rejected");
+            expect_i8_reject([](auto& s) { s.weight_scale_group = 64u; },
+                             "Int8W32 bad weight_scale_group rejected");
+            expect_i8_reject([](auto& s) { s.vocab_sharded = true; },
+                             "Int8W32 vocab_sharded rejected");
+            expect_i8_reject([](auto& s) { s.vocab_offset = 128u; },
+                             "Int8W32 vocab_offset rejected");
+            expect_i8_reject([](auto& s) { s.preshuffled = true; },
+                             "Int8W32 preshuffled rejected");
+            expect_i8_reject(
+                [](auto& s) {
+                    s.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Fp8PerChannel);
+                },
+                "unsupported Fp8PerChannel embed_tokens rejected");
+            void* short_codes = nullptr;
+            void* short_scales = nullptr;
+            check(hipMalloc(&short_codes, 1u) == hipSuccess, "alloc short Int8W32 codes");
+            check(hipMalloc(&short_scales, 2u) == hipSuccess, "alloc short Int8W32 scales");
+            if (short_codes != nullptr) {
+                expect_i8_reject([&](auto& s) { s.codes = short_codes; },
+                                 "Int8W32 short codes buffer (1B) rejected");
+                check(hipFree(short_codes) == hipSuccess, "free short Int8W32 codes");
+            }
+            if (short_scales != nullptr) {
+                expect_i8_reject([&](auto& s) { s.scales = short_scales; },
+                                 "Int8W32 short scales buffer (2B) rejected");
+                check(hipFree(short_scales) == hipSuccess, "free short Int8W32 scales");
+            }
             dctx.weights = ex.host_weight_slots.data();
         }
     }
@@ -1696,112 +1752,127 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
     q4::Qwen4ExpRankWeights weights;
     std::mt19937 rng(901u);
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
-
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    lopts.expose_wide_hidden = true;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
-    check(lowered.ok(), "wide hidden lower");
-    if (!lowered.ok()) return;
-
     const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
 
-    auto run_wide = [&](bool enable_mega, std::vector<uint16_t>& wide_out,
-                        std::vector<float>& logits_out) {
-        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
-        auto run_arena_res = shelf::gpu::GpuArena::create(0, 1024ull * 1024ull * 1024ull);
-        check(run_arena_res.ok(), "wide hidden run arena");
-        if (!run_arena_res.ok()) return;
-        shelf::gpu::GpuArena run_arena = run_arena_res.release();
-        auto slots = st::SequenceSlotPool::create(run_arena, 2u, kPages);
-        auto gdn = st::GdnStatePool::create(run_arena, 2u, gdn_layout);
-        auto kv = st::PagedKVPool::create(run_arena, kPages, kPageTokens, 10u, 2u, 256u,
-                                          shelf::kernel::KVCacheDType::BF16, {});
-        auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
-        check(seq.ok(), "wide hidden seq");
+    auto check_wide_for_weights = [&](uint32_t seed, q4::Qwen4ExpRankWeights& w) {
+        shelf::qwen4::Qwen4LowerOptions lopts;
+        lopts.max_context_tokens = kMaxSeq;
+        lopts.expose_wide_hidden = true;
+        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, lopts);
+        check(lowered.ok(), "wide hidden lower");
+        if (!lowered.ok()) return;
 
-        q35::ExecutorModelInput input;
-        input.model.geometry.hidden_size = cfg.hidden_size;
-        input.model.geometry.vocab_size = cfg.vocab_size;
-        input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
-        input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
-        input.uses_qsa_state = true;
-        input.qsa_layers = 10u;
-        input.qsa_head_dim = 128u;
-        input.qsa_max_blocks = kMaxSeq / 4u;
-        input.qsa_compress_ratio = 4u;
-        input.uses_ple_conv_state = true;
-        input.ple_conv_layers = 1u;
-        input.ple_conv_channels = 4u * 2048u;
+        auto run_wide = [&](bool enable_mega, std::vector<uint16_t>& wide_out,
+                            std::vector<float>& logits_out) {
+            setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+            auto run_arena_res = shelf::gpu::GpuArena::create(0, 1024ull * 1024ull * 1024ull);
+            check(run_arena_res.ok(), "wide hidden run arena");
+            if (!run_arena_res.ok()) return;
+            shelf::gpu::GpuArena run_arena = run_arena_res.release();
+            auto slots = st::SequenceSlotPool::create(run_arena, 2u, kPages);
+            auto gdn = st::GdnStatePool::create(run_arena, 2u, gdn_layout);
+            auto kv = st::PagedKVPool::create(run_arena, kPages, kPageTokens, 10u, 2u, 256u,
+                                              shelf::kernel::KVCacheDType::BF16, {});
+            auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+            check(seq.ok(), "wide hidden seq");
 
-        q35::ExecutorConfig ec;
-        apply_qwen4_config(ec, cfg, weights);
-        ec.max_batch_rows = 8u;
-        ec.max_scheduled_requests = 1u;
-        ec.max_scheduled_output_rows = 1u;
-        ec.max_context_tokens = kMaxSeq;
-        ec.external_hidden_input = true;
-        ec.external_hidden_width = 2048u;
-        ec.emit_normed_token_hidden = true;
-        ec.normed_token_hidden_width = 8192u;
+            q35::ExecutorModelInput input;
+            input.model.geometry.hidden_size = cfg.hidden_size;
+            input.model.geometry.vocab_size = cfg.vocab_size;
+            input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
+            input.model.embed_tokens = &w.embed_tokens;
+            input.lowered = lowered.value();
+            input.uses_qsa_state = true;
+            input.qsa_layers = 10u;
+            input.qsa_head_dim = 128u;
+            input.qsa_max_blocks = kMaxSeq / 4u;
+            input.qsa_compress_ratio = 4u;
+            input.uses_ple_conv_state = true;
+            input.ple_conv_layers = 1u;
+            input.ple_conv_channels = 4u * 2048u;
 
-        auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
-                                           kv.value(), run_arena, ec);
-        if (!ex_res.ok()) {
-            std::fprintf(stderr, "wide hidden create_executor failed: %s\n",
-                         ex_res.status().message().c_str());
-        }
-        check(ex_res.ok(), "wide hidden create_executor");
-        if (!ex_res.ok()) return;
-        q35::Executor ex = ex_res.release();
-        ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
-            out.assign(static_cast<size_t>(b.num_tokens) * 2048u, shelf::bf16_t{0});
-            return shelf::Status::make_ok();
+            q35::ExecutorConfig ec;
+            apply_qwen4_config(ec, cfg, w);
+            ec.max_batch_rows = 8u;
+            ec.max_scheduled_requests = 1u;
+            ec.max_scheduled_output_rows = 1u;
+            ec.max_context_tokens = kMaxSeq;
+            ec.external_hidden_input = true;
+            ec.external_hidden_width = 2048u;
+            ec.emit_normed_token_hidden = true;
+            ec.normed_token_hidden_width = 8192u;
+
+            auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                               kv.value(), run_arena, ec);
+            if (!ex_res.ok()) {
+                std::fprintf(stderr, "wide hidden create_executor failed: %s\n",
+                             ex_res.status().message().c_str());
+            }
+            check(ex_res.ok(), "wide hidden create_executor");
+            if (!ex_res.ok()) return;
+            q35::Executor ex = ex_res.release();
+            ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
+                out.assign(static_cast<size_t>(b.num_tokens) * 2048u, shelf::bf16_t{0});
+                return shelf::Status::make_ok();
+            };
+
+            std::vector<rt::ScheduledRequest> reqs;
+            const std::vector<int32_t> prompt{5, 19, 33, 47};
+            check(q35::execute_batch(ex, make_batch(seq.value(), reqs, prompt), stream).ok(),
+                  "wide hidden prefill");
+            const std::vector<int32_t> tok1{61};
+            auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok1), stream);
+            check(dr.ok(), "wide hidden decode");
+            if (dr.ok()) {
+                wide_out.resize(8192u);
+                check(hipMemcpy(wide_out.data(), ex.normed_token_hidden.data<uint16_t>(),
+                                8192u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                      "copy normed_token_hidden");
+                logits_out.resize(kVocab);
+                check(hipMemcpy(logits_out.data(), dr.value().logits.data(),
+                                kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                      "copy wide hidden decode logits");
+            }
+            (void)st::release_paged_sequence_state(seq.value(), stream);
+            check(q35::executor_shutdown(ex).ok(), "wide hidden executor_shutdown");
+            unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
         };
 
-        std::vector<rt::ScheduledRequest> reqs;
-        const std::vector<int32_t> prompt{5, 19, 33, 47};
-        check(q35::execute_batch(ex, make_batch(seq.value(), reqs, prompt), stream).ok(),
-              "wide hidden prefill");
-        const std::vector<int32_t> tok1{61};
-        auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok1), stream);
-        check(dr.ok(), "wide hidden decode");
-        if (dr.ok()) {
-            wide_out.resize(8192u);
-            check(hipMemcpy(wide_out.data(), ex.normed_token_hidden.data<uint16_t>(),
-                            8192u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
-                  "copy normed_token_hidden");
-            logits_out.resize(kVocab);
-            check(hipMemcpy(logits_out.data(), dr.value().logits.data(),
-                            kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
-                  "copy wide hidden decode logits");
+        std::vector<uint16_t> ref_wide, mega_wide;
+        std::vector<float> ref_logits, mega_logits;
+        run_wide(false, ref_wide, ref_logits);
+        run_wide(true, mega_wide, mega_logits);
+
+        check(ref_wide.size() == 8192u && mega_wide.size() == 8192u, "wide_hidden size == 8192");
+        if (ref_wide.size() == 8192u && mega_wide.size() == 8192u) {
+            double max_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0u; i < 8192u; ++i) {
+                const float a = __bfloat162float(__ushort_as_bfloat16(ref_wide[i]));
+                const float b = __bfloat162float(__ushort_as_bfloat16(mega_wide[i]));
+                max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+                dot += double(a) * double(b);
+                na += double(a) * double(a);
+                nb += double(b) * double(b);
+            }
+            const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+            std::printf("[wide_hidden 8192 seed=%u] cos=%.7f max_abs_diff=%.6f\n",
+                        seed, cos_sim, max_abs);
+            check(cos_sim >= 0.9999 && max_abs <= 0.05 && na > 0.0,
+                  "wide_hidden 8192 elements match reference and are non-zero");
         }
-        (void)st::release_paged_sequence_state(seq.value(), stream);
-        check(q35::executor_shutdown(ex).ok(), "wide hidden executor_shutdown");
-        unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
     };
 
-    std::vector<uint16_t> ref_wide, mega_wide;
-    std::vector<float> ref_logits, mega_logits;
-    run_wide(false, ref_wide, ref_logits);
-    run_wide(true, mega_wide, mega_logits);
-
-    check(ref_wide.size() == 8192u && mega_wide.size() == 8192u, "wide_hidden size == 8192");
-    if (ref_wide.size() == 8192u && mega_wide.size() == 8192u) {
-        double max_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
-        for (size_t i = 0u; i < 8192u; ++i) {
-            const float a = __bfloat162float(__ushort_as_bfloat16(ref_wide[i]));
-            const float b = __bfloat162float(__ushort_as_bfloat16(mega_wide[i]));
-            max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
-            dot += double(a) * double(b);
-            na += double(a) * double(a);
-            nb += double(b) * double(b);
+    check_wide_for_weights(901u, weights);
+    {
+        auto arena904_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+        check(arena904_res.ok(), "wide hidden 904 arena");
+        if (arena904_res.ok()) {
+            shelf::gpu::GpuArena arena904 = arena904_res.release();
+            q4::Qwen4ExpRankWeights w904;
+            std::mt19937 rng904(904u);
+            build_synthetic_weights(arena904, cfg, 4u, false, w904, rng904);
+            check_wide_for_weights(904u, w904);
         }
-        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
-        std::printf("[wide_hidden 8192] cos=%.7f max_abs_diff=%.6f\n", cos_sim, max_abs);
-        check(cos_sim >= 0.9999 && max_abs <= 0.05 && na > 0.0,
-              "wide_hidden 8192 elements match reference and are non-zero");
     }
 
     // DFlash2 target_hidden_taps (`external_output_count == 5`, non-hyper slot 4) must fall back cleanly.
@@ -2500,7 +2571,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     }
 }
 
-void test_int8_w32_embed_tokens_fallback(hipStream_t stream) {
+void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 128u;
     constexpr uint32_t kPageTokens = 16u;
@@ -2593,18 +2664,29 @@ void test_int8_w32_embed_tokens_fallback(hipStream_t stream) {
     uint64_t ref_launches = 0u, mega_launches = 0u;
     run_once(false, ref_l, ref_launches);
     run_once(true, mega_l, mega_launches);
-    check(mega_launches > 500u && ref_launches > 500u,
-          "Int8W32 embed_tokens falls back to standard path (>500 launches) even when megakernel enabled");
+    check(ref_launches > 500u, "Int8W32 standard path uses >500 launches");
+    check(mega_launches <= 8u && mega_launches > 0u,
+          "Int8W32 embed_tokens executes inside megakernel (launches <= 8)");
     check(ref_l.size() == kVocab && mega_l.size() == kVocab, "Int8W32 logits size");
     if (ref_l.size() == kVocab && mega_l.size() == kVocab) {
-        double max_abs = 0.0;
+        double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+        uint32_t arg_ref = 0u, arg_mega = 0u;
         bool finite = true;
         for (size_t i = 0u; i < kVocab; ++i) {
             if (!std::isfinite(ref_l[i]) || !std::isfinite(mega_l[i])) finite = false;
+            dot += double(ref_l[i]) * double(mega_l[i]);
+            na += double(ref_l[i]) * double(ref_l[i]);
+            nb += double(mega_l[i]) * double(mega_l[i]);
             max_abs = std::max(max_abs, std::abs(double(ref_l[i]) - double(mega_l[i])));
+            if (ref_l[i] > ref_l[arg_ref]) arg_ref = static_cast<uint32_t>(i);
+            if (mega_l[i] > mega_l[arg_mega]) arg_mega = static_cast<uint32_t>(i);
         }
-        check(finite && max_abs == 0.0,
-              "Int8W32 embed_tokens fallback output matches standard path bit-for-bit");
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+        std::printf("[Int8W32 embed] ref_launches=%llu mega_launches=%llu cos=%.8f max_abs=%.6f top1=(%u,%u)\n",
+                    static_cast<unsigned long long>(ref_launches),
+                    static_cast<unsigned long long>(mega_launches), cos_sim, max_abs, arg_ref, arg_mega);
+        check(finite && cos_sim >= 0.9998 && max_abs <= 0.02 && arg_ref == arg_mega,
+              "Int8W32 embed_tokens megakernel matches standard path (cos >= 0.9998, top1 match)");
     }
     unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
     unsetenv("SHELF_QWEN35_PERF_STATS");
@@ -2632,7 +2714,7 @@ int main() {
     test_contract_fallbacks_result_and_vram_cleanup(stream);
     test_wide_hidden_and_tap_rejection(stream);
     test_invalid_token_id_bounds(stream);
-    test_int8_w32_embed_tokens_fallback(stream);
+    test_int8_w32_embed_tokens_megakernel(stream);
     test_qsa_long_context_rope_and_over_512_blocks(stream);
 
     run_parity_suite("EXL3-4.0bpw + BF16-KV", 4u, false,

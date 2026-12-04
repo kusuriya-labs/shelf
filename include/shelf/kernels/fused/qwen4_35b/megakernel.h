@@ -15,7 +15,7 @@
 
 namespace shelf::kernel {
 
-inline constexpr uint32_t kQwen4_35bGrid = 64u;
+inline constexpr uint32_t kQwen4_35bGrid = 128u;
 inline constexpr uint32_t kQwen4_35bThreads = 256u;
 inline constexpr uint32_t kQwen4_35bLayers = 40u;
 inline constexpr uint32_t kQwen4_35bHidden = 2048u;
@@ -71,9 +71,11 @@ struct alignas(64) Qwen4_35bCtrl {
 //   0..32 KiB:      hyper[2][8192] bf16
 //   32..48 KiB:     normed[8192] bf16
 //   48..76 KiB:     hc_low[256], hc_up[8192], inject[256], mixed[2048], sublayer_out[2048] bf16
-//   76..108 KiB:    yprime_split[8192] f32 (used for split-K EXL3 reductions)
-//   108..268 KiB:   sublayer union workspace (GDN / QSA / PLE / MoE transients)
-//   268..796 KiB:   attn_partials[16 * 32 * 258] f32
+//   76..140 KiB:   yprime_split[16384] f32 (used for split-K EXL3 reductions)
+//   140..180 KiB:  q_codes (up to 320 * 128-byte pre-quantized int8 chunks)
+//   180..184 KiB:  q_scales (up to 1024 f32 chunk scales)
+//   184..344 KiB:  sublayer union workspace (GDN / QSA / PLE / MoE transients)
+//   344..872 KiB:  attn_partials[16 * 32 * 258] f32
 inline constexpr size_t kQwen4_35bScratchOffHyperA = 0u;
 inline constexpr size_t kQwen4_35bScratchOffHyperB = 16u * 1024u;
 inline constexpr size_t kQwen4_35bScratchOffNormed = 32u * 1024u;
@@ -83,8 +85,10 @@ inline constexpr size_t kQwen4_35bScratchOffInject = 65u * 1024u;
 inline constexpr size_t kQwen4_35bScratchOffMixed = 66u * 1024u;
 inline constexpr size_t kQwen4_35bScratchOffSublayer = 70u * 1024u;
 inline constexpr size_t kQwen4_35bScratchOffYprime = 76u * 1024u;
-// Union slots starting at 108 KiB (256-byte aligned):
-inline constexpr size_t kQwen4_35bScratchOffUnion = 108u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffQCodes = 140u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffQScales = 180u * 1024u;
+// Union slots starting at 184 KiB (256-byte aligned):
+inline constexpr size_t kQwen4_35bScratchOffUnion = 184u * 1024u;
 // GDN: qkv[8192] bf16 (16K), z[4096] bf16 (8K), a[32] bf16 + b[32] bf16 (256B),
 //      conv_act[8192] bf16 (16K), nq[2048] f32 (8K), nk[2048] f32 (8K),
 //      rec[4096] f32 (16K), gated[4096] bf16 (8K)
@@ -134,9 +138,9 @@ inline constexpr size_t kQwen4_35bOffMoeRoutedGate = kQwen4_35bOffMoeSharedOut +
 inline constexpr size_t kQwen4_35bOffMoeRoutedUp = kQwen4_35bOffMoeRoutedGate + 8u * 1024u;
 inline constexpr size_t kQwen4_35bOffMoeRoutedOut = kQwen4_35bOffMoeRoutedUp + 8u * 1024u;
 
-inline constexpr size_t kQwen4_35bOffAttnPartials = 268u * 1024u;
+inline constexpr size_t kQwen4_35bOffAttnPartials = 344u * 1024u;
 inline constexpr size_t kQwen4_35bTotalFixedScratchBytes =
-    kQwen4_35bOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);  // ~796 KiB
+    kQwen4_35bOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);  // ~872 KiB
 
 struct Qwen4_35bLayerDesc {
     uint8_t is_gdn = 0;

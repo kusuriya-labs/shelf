@@ -11,6 +11,11 @@ bool exl3_or_bf16(const shelf::weights::MatrixWeight& w) noexcept {
            w.encoding == shelf::weights::MatrixEncoding::Exl3;
 }
 
+bool embed_bf16_or_int8w32(const shelf::weights::MatrixWeight& w) noexcept {
+    return w.encoding == shelf::weights::MatrixEncoding::Bf16 ||
+           w.encoding == shelf::weights::MatrixEncoding::Int8W32;
+}
+
 }  // namespace
 
 bool qwen4_35b_megakernel_capable(const Qwen4TextConfig& config,
@@ -29,7 +34,7 @@ bool qwen4_35b_megakernel_capable(const Qwen4TextConfig& config,
         weights.ffn.size() != kQwen4_35bLayers) {
         return false;
     }
-    if (!exl3_or_bf16(weights.embed_tokens) || !exl3_or_bf16(weights.lm_head)) {
+    if (!embed_bf16_or_int8w32(weights.embed_tokens) || !exl3_or_bf16(weights.lm_head)) {
         return false;
     }
     for (std::size_t layer = 0; layer < weights.ffn.size(); ++layer) {

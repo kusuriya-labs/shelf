@@ -743,6 +743,18 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     check(shelf::qwen4::qwen4_35b_megakernel_capable(config, weights),
           "EXL3-INT8 Qwen4-35B-A3B weights are megakernel capable");
     {
+        auto i8_embed_weights = weights;
+        i8_embed_weights.embed_tokens.encoding = shelf::weights::MatrixEncoding::Int8W32;
+        check(shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_embed_weights),
+              "Int8W32 embed_tokens is megakernel capable");
+    }
+    {
+        auto i8_lm_head_weights = weights;
+        i8_lm_head_weights.lm_head.encoding = shelf::weights::MatrixEncoding::Int8W32;
+        check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_lm_head_weights),
+              "Int8W32 lm_head is not megakernel capable");
+    }
+    {
         auto fp8_weights = weights;
         for (auto& ffn : fp8_weights.ffn) {
             ffn.gate_experts.encoding = shelf::weights::MatrixEncoding::Fp8Finegrained;
