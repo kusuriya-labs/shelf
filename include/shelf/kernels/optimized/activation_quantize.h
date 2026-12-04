@@ -59,7 +59,8 @@ hipError_t launch_activation_quantize_fp8_finegrained(
     uint32_t code_row_stride_bytes,
     uint32_t scale_row_stride_bytes,
     hipStream_t stream,
-    bool* specialized = nullptr);
+    bool* specialized = nullptr,
+    const int32_t* row_index = nullptr);
 
 // Per-token FP8 E4M3 activation quantization. One f32 scale per row; codes use
 // the gfx1201 FP8 WMMA fragment order (16 rows x 64 K per block). Rows in
@@ -107,6 +108,7 @@ hipError_t launch_activation_quantize_fp8_finegrained_generic(
     uint32_t input_row_stride,
     uint32_t code_row_stride_bytes,
     uint32_t scale_row_stride_bytes,
-    hipStream_t stream);
+    hipStream_t stream,
+    const int32_t* row_index = nullptr);
 
 }

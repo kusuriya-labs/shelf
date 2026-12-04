@@ -96,17 +96,31 @@ static void test_fp8_manifest_contract(const fs::path& dir) {
               "rank-3 fp8 expert rejection is unsupported");
     }
 
-    fs::path bad_dir = dir.parent_path() / "fp8_bad_config";
+    fs::path missing_fmt_dir = dir.parent_path() / "fp8_missing_fmt";
     std::error_code ec;
-    fs::create_directories(bad_dir, ec);
+    fs::create_directories(missing_fmt_dir, ec);
     {
-        std::ofstream config((bad_dir / "config.json").string(),
+        std::ofstream config((missing_fmt_dir / "config.json").string(),
                              std::ios::binary | std::ios::trunc);
         config << "{\"quantization_config\":{\"quant_method\":\"fp8\","
                   "\"weight_block_size\":[128,128]}}";
     }
-    check(!shelf::quantization::bundle::detect_hf_quant_method(bad_dir.string()).ok(),
-          "fp8 config without fmt e4m3 rejected");
+    auto missing_fmt =
+        shelf::quantization::bundle::detect_hf_quant_method(missing_fmt_dir.string());
+    check(missing_fmt.ok() &&
+              missing_fmt.value() == shelf::quantization::bundle::HfQuantMethod::Fp8,
+          "fp8 config without fmt defaults to e4m3");
+
+    fs::path bad_fmt_dir = dir.parent_path() / "fp8_bad_fmt";
+    fs::create_directories(bad_fmt_dir, ec);
+    {
+        std::ofstream config((bad_fmt_dir / "config.json").string(),
+                             std::ios::binary | std::ios::trunc);
+        config << "{\"quantization_config\":{\"quant_method\":\"fp8\",\"fmt\":\"e5m2\","
+                  "\"weight_block_size\":[128,128]}}";
+    }
+    check(!shelf::quantization::bundle::detect_hf_quant_method(bad_fmt_dir.string()).ok(),
+          "fp8 config with non-e4m3 fmt rejected");
 }
 
 static void test_fp8_spans(const shelf::weights::SafetensorsCollection& col) {

@@ -1080,6 +1080,101 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                 aw.last_command = binding_idx;
                 return Status::make_ok();
             }
+            if (w.encoding == 1u) {
+                if (!contract.requires_activation_quant ||
+                    contract.activation_kernel != KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED) {
+                    return fail("fp8 grouped linear needs the fp8 finegrained activation form");
+                }
+                if (!w.preshuffled || w.weight_scale_group != 128u)
+                    return fail("fp8 grouped linear weight is not a preshuffled block128 plane");
+                if (w.k_padded != w.cols || (w.cols & 127u) != 0u ||
+                    (w.rows & 127u) != 0u)
+                    return fail("fp8 grouped linear shape is not 128-aligned");
+                if (!c.open_moe_scratch()) return fail("moe plan scratch has no capacity");
+                const uint32_t rows_cap = c.rows_for(ValueRowDomain::GROUPED_ROWS);
+                if (rows_cap == 0) return fail("grouped row capacity is empty");
+
+                // Group rows are a different activation plane from token rows of the same
+                // value; bit 61 keeps the fp8 group plane apart from the other families.
+                const uint64_t act_ws_key = static_cast<uint64_t>(node.inputs[0].id) |
+                                            (std::uint64_t{1} << 61);
+                const uint32_t cmd_idx = static_cast<uint32_t>(c.plan->dispatches.size());
+
+                auto it = c.activation_ws_by_input.find(act_ws_key);
+                if (it == c.activation_ws_by_input.end()) {
+                    const uint32_t ws_idx =
+                        static_cast<uint32_t>(c.activation_workspaces.size());
+                    ActivationWorkspace aw{};
+                    aw.input_value = node.inputs[0].id;
+                    aw.k = w.cols;
+                    aw.k_padded = w.k_padded;
+                    aw.max_rows = rows_cap;
+                    aw.activation = contract.activation;
+                    aw.activation_kernel = contract.activation_kernel;
+                    Int8ActivationWorkspaceLayout a8l;
+                    const Status layout_status = make_activation_workspace_layout(
+                        contract.activation, w.k_padded, rows_cap, a8l);
+                    if (!layout_status.ok()) return layout_status;
+                    aw.total_bytes = a8l.total_bytes;
+                    aw.first_command = cmd_idx;
+                    aw.last_command = cmd_idx;
+                    c.activation_workspaces.push_back(aw);
+                    c.activation_ws_by_input[act_ws_key] = ws_idx;
+
+                    DispatchBinding qb = base_binding(contract.activation_kernel);
+                    qb.group_size = 32u;
+                    qb.activation_kp = w.k_padded;
+                    qb.activation_max_rows = rows_cap;
+                    qb.activation_code_stride = a8l.code_row_stride_bytes;
+                    qb.activation_scale_stride = a8l.scale_row_stride_bytes;
+                    qb.input_slots[0] = node.inputs[0].id;
+                    qb.input_count = 1;
+                    c.use_moe_scratch(qb);
+                    c.push(qb);
+                    c.activation_workspaces[ws_idx].binding_refs.push_back(
+                        static_cast<uint32_t>(c.plan->dispatches.size()) - 1u);
+                    c.activation_workspaces[ws_idx].last_command =
+                        static_cast<uint32_t>(c.plan->dispatches.size()) - 1u;
+                } else {
+                    auto& aw = c.activation_workspaces[it->second];
+                    if (aw.k != w.cols || aw.k_padded != w.k_padded ||
+                        aw.max_rows != rows_cap ||
+                        !activation_quant_matches(aw.activation, contract.activation) ||
+                        aw.activation_kernel != contract.activation_kernel) {
+                        return fail("fp8 grouped activation workspace mismatch");
+                    }
+                    aw.last_command = cmd_idx;
+                }
+
+                DispatchBinding b = base_binding(KernelId::LINEAR_FP8_FINEGRAINED_GROUPED);
+                b.weight_index = n.weight_index;
+                b.host_weight_index = n.host_weight_index;
+                b.compute_spec = w.compute_spec;
+                b.flags = c.graph->value_dtype(node.outputs[0]) == ValueDType::F32 ? 1u : 0u;
+                auto& aw = c.activation_workspaces[c.activation_ws_by_input[act_ws_key]];
+                b.activation_kp = aw.k_padded;
+                b.activation_max_rows = aw.max_rows;
+                {
+                    Int8ActivationWorkspaceLayout a8l;
+                    const Status layout_status = make_activation_workspace_layout(
+                        aw.activation, aw.k_padded, aw.max_rows, a8l);
+                    if (!layout_status.ok()) return layout_status;
+                    b.activation_code_stride = a8l.code_row_stride_bytes;
+                    b.activation_scale_stride = a8l.scale_row_stride_bytes;
+                }
+                b.input_count = 0;
+                c.use_moe_scratch(b);
+                auto po = c.produce(node.outputs[0]);
+                if (!po.ok()) return po;
+                b.output_slots[0] = node.outputs[0].id;
+                b.output_count = 1;
+                const uint32_t binding_idx = static_cast<uint32_t>(c.plan->dispatches.size());
+                c.push(b);
+                auto& persisted = c.activation_workspaces[c.activation_ws_by_input[act_ws_key]];
+                persisted.binding_refs.push_back(binding_idx);
+                persisted.last_command = binding_idx;
+                return Status::make_ok();
+            }
             if (contract.activation_kernel != KernelId::ACTIVATION_QUANTIZE_MXFP4_ROWREF)
                 return fail("moe grouped linear needs the mxfp4 rowref activation form");
             const uint32_t kdim = w.cols;

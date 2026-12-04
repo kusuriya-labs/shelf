@@ -484,6 +484,82 @@ bool check_fallback_shape(uint32_t rows, uint32_t k, shelf::gpu::GpuArena& arena
     return codes_ok && scales_ok;
 }
 
+bool check_row_index_gather(uint32_t k, shelf::gpu::GpuArena& arena, hipStream_t stream) {
+    const uint32_t rows = 40u;
+    const uint32_t kp = (k + 63u) & ~63u;
+    const auto layout = ::shelf::runtime::Int8ActivationWorkspaceLayout::make(k, rows);
+    const auto h_in = make_input(rows, k, kMixedAll);
+    auto ws_res = arena.allocate_aligned(layout.total_bytes, 256);
+    auto in_res = arena.allocate_aligned((size_t)rows * k * sizeof(shelf::bf16_t), 256);
+    std::vector<int32_t> host_index(rows);
+    for (uint32_t m = 0; m < rows; ++m) {
+        host_index[m] = (m % 3u == 0u) ? -1 : static_cast<int32_t>((m * 7u + 5u) % rows);
+    }
+    auto index_res = arena.allocate_aligned(rows * sizeof(int32_t), 256);
+    std::string err;
+    if (!ws_res.ok() || !in_res.ok() || !index_res.ok()) {
+        err = "alloc";
+        std::printf("FAIL: row-index gather k=%u %s\n", k, err.c_str());
+        failed++;
+        return false;
+    }
+    uint8_t* ws = static_cast<uint8_t*>(ws_res.release().data());
+    shelf::bf16_t* in = static_cast<shelf::bf16_t*>(in_res.release().data());
+    int32_t* row_index = static_cast<int32_t*>(index_res.release().data());
+    const bool uploaded =
+        hipMemcpy(in, h_in.data(), h_in.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(row_index, host_index.data(), host_index.size() * 4,
+                  hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemset(ws, 0xAB, layout.total_bytes) == hipSuccess;
+    if (!uploaded) {
+        std::printf("FAIL: row-index gather k=%u upload\n", k);
+        failed++;
+        return false;
+    }
+    uint8_t* codes = ws + layout.codes_offset;
+    float* scales = reinterpret_cast<float*>(ws + layout.scales_offset);
+    bool specialized = true;
+    const hipError_t herr = shelf::kernel::launch_activation_quantize_fp8_finegrained(
+        in, codes, scales, rows, k, kp, k, layout.code_row_stride_bytes,
+        layout.scale_row_stride_bytes, stream, &specialized, row_index);
+    if (herr != hipSuccess || hipStreamSynchronize(stream) != hipSuccess) {
+        std::printf("FAIL: row-index gather k=%u launch\n", k);
+        failed++;
+        return false;
+    }
+    Result got;
+    const uint32_t rows_padded = (rows + 15u) & ~15u;
+    got.codes.assign((size_t)rows_padded * layout.code_row_stride_bytes, 0u);
+    got.scales.assign((size_t)rows * (layout.scale_row_stride_bytes / 4u), 0.f);
+    if (hipMemcpy(got.codes.data(), codes, got.codes.size(), hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(got.scales.data(), scales, got.scales.size() * 4,
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+        std::printf("FAIL: row-index gather k=%u readback\n", k);
+        failed++;
+        return false;
+    }
+    std::vector<uint16_t> gathered((size_t)rows * k, 0u);
+    for (uint32_t m = 0; m < rows; ++m) {
+        if (host_index[m] < 0) continue;
+        const size_t dst = static_cast<size_t>(m) * k;
+        const size_t src = static_cast<size_t>(host_index[m]) * k;
+        std::memcpy(&gathered[dst], &h_in[src], k * sizeof(uint16_t));
+    }
+    std::vector<uint8_t> ref_codes;
+    std::vector<float> ref_scales;
+    cpu_reference(gathered, rows, k, kp, layout.code_row_stride_bytes,
+                  layout.scale_row_stride_bytes, ref_codes, ref_scales);
+    const bool codes_ok = (got.codes == ref_codes);
+    const bool scales_ok =
+        std::memcmp(got.scales.data(), ref_scales.data(), got.scales.size() * 4) == 0;
+    const bool not_specialized = !specialized;
+    char label[192];
+    std::snprintf(label, sizeof(label),
+                  "row-index-gather k=%-5u codes=%d scales=%d fallback=%d", k,
+                  codes_ok ? 1 : 0, scales_ok ? 1 : 0, not_specialized ? 1 : 0);
+    check(codes_ok && scales_ok && not_specialized, label);
+    return codes_ok && scales_ok && not_specialized;
+}
 
 }  // namespace
 
@@ -534,6 +610,11 @@ int main() {
                 check_fallback_shape(rows, k, arena, stream);
             }
         }
+    }
+
+    std::printf("\n-- row-index gather: grouped plane reads through the plan row map --\n");
+    {
+        for (uint32_t k : production_k) check_row_index_gather(k, arena, stream);
     }
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));

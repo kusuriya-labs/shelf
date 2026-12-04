@@ -6,6 +6,7 @@
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
+#include <shelf/models/common/qwen4_hybrid/config.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
 #include <shelf/models/tp_rank_model.h>
 
@@ -22,8 +23,8 @@ Result<ModelClass> to_model_class(ModelFamily family) {
             return Status::unsupported("inkling2: the shared batch scheduler is not supported", __FILE__, __LINE__);
         case ModelFamily::Dense: return ModelClass::Dense;
         case ModelFamily::Moe: return ModelClass::Moe;
-        case ModelFamily::Qsa: return ModelClass::Qsa;
         case ModelFamily::Qwen4Exp: return ModelClass::Qwen4Exp;
+        case ModelFamily::Qwen4Moe: return ModelClass::Qwen4Moe;
         case ModelFamily::Plamo3: return ModelClass::Plamo3;
         case ModelFamily::HunyuanDense: return ModelClass::HunyuanDense;
     }
@@ -34,8 +35,8 @@ const char* display_family(ModelClass model_class) noexcept {
     switch (model_class) {
         case ModelClass::Dense: return "dense";
         case ModelClass::Moe: return "moe";
-        case ModelClass::Qsa: return "qsa";
         case ModelClass::Qwen4Exp: return "moe";
+        case ModelClass::Qwen4Moe: return "moe";
         case ModelClass::Plamo3: return "plamo3";
         case ModelClass::HunyuanDense: return "hunyuan_v1_dense";
     }
@@ -139,7 +140,8 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
         return Status::invalid_argument(message, __FILE__, __LINE__);
     }
 
-    if (out.model_class == ModelClass::Qwen4Exp) {
+    if (out.model_class == ModelClass::Qwen4Exp ||
+        out.model_class == ModelClass::Qwen4Moe) {
         out.dflash2_host_token_ids = true;
         // The Qwen4Exp rank already holds a complete replicated lm_head / embedding, so
         // the drafter borrows those instead of loading a second private copy.
@@ -183,8 +185,8 @@ Status validate_model_runtime_options(const ModelRuntimeRequest& request,
 }
 
 std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass model_class) {
-    if (model_class != ModelClass::Qwen4Exp) return 0u;
-    auto config = shelf::qwen4exp::read_qwen4exp_text_config(model_dir);
+    if (model_class != ModelClass::Qwen4Exp && model_class != ModelClass::Qwen4Moe) return 0u;
+    auto config = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
     if (!config.ok()) return 0u;
     return static_cast<std::uint32_t>(config.value().hc_count * config.value().hidden_size);
 }

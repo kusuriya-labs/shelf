@@ -266,7 +266,9 @@ Status synthesize_fp8_tensor(
     auto scale_spec_result = reader->tensor_spec(scale_inv_name);
     if (!scale_spec_result.ok()) return scale_spec_result.status();
     const shelf::io::StTensorSpec& scale_spec = scale_spec_result.value();
-    if (scale_spec.dtype != shelf::io::SType::BF16 || scale_spec.shape.size() != 2 ||
+    const bool scale_bf16 = scale_spec.dtype == shelf::io::SType::BF16;
+    const bool scale_f32 = scale_spec.dtype == shelf::io::SType::F32;
+    if ((!scale_bf16 && !scale_f32) || scale_spec.shape.size() != 2 ||
         scale_spec.shape[0] !=
             (n + quantization::kFp8ScaleBlockN - 1u) / quantization::kFp8ScaleBlockN ||
         scale_spec.shape[1] != k / quantization::kFp8ScaleBlockK) {
@@ -277,17 +279,23 @@ Status synthesize_fp8_tensor(
     std::size_t scale_src_bytes = 0;
     auto scale_data_result = reader->tensor_data(scale_inv_name, scale_src_bytes);
     if (!scale_data_result.ok()) return scale_data_result.status();
-    if (scale_src_bytes != scale_spec.shape[0] * scale_spec.shape[1] * 2u) {
+    const std::size_t scale_count = scale_spec.shape[0] * scale_spec.shape[1];
+    const std::size_t scale_element_bytes = scale_bf16 ? 2u : 4u;
+    if (scale_src_bytes != scale_count * scale_element_bytes) {
         return Status::invalid_argument(
             ("hf fp8 scale tensor byte count mismatch: " + scale_inv_name).c_str(),
             __FILE__, __LINE__);
     }
-    const auto* scale_src = static_cast<const uint16_t*>(scale_data_result.value());
-    const std::size_t scale_count = scale_spec.shape[0] * scale_spec.shape[1];
     std::vector<float>& staging = source.fp32_scale_staging[scale_inv_name];
     staging.resize(scale_count);
-    for (std::size_t i = 0; i < scale_count; ++i) {
-        staging[i] = bf16_bits_to_f32(scale_src[i]);
+    if (scale_f32) {
+        std::memcpy(staging.data(), scale_data_result.value(),
+                    scale_count * sizeof(float));
+    } else {
+        const auto* scale_src = static_cast<const uint16_t*>(scale_data_result.value());
+        for (std::size_t i = 0; i < scale_count; ++i) {
+            staging[i] = bf16_bits_to_f32(scale_src[i]);
+        }
     }
 
     std::size_t codes_src_bytes = 0;
@@ -679,8 +687,11 @@ Result<HfQuantMethod> detect_hf_quant_method(const std::string& model_dir) {
     const std::string method = method_it->get<std::string>();
 
     if (method == "fp8") {
+        // The official Qwen4 FP8 checkpoint omits `fmt`; its payload is E4M3 and the
+        // per-tensor reader checks that dtype. An explicit non-E4M3 format is rejected.
         auto fmt = qc->find("fmt");
-        if (fmt == qc->end() || !fmt->is_string() || fmt->get<std::string>() != "e4m3") {
+        if (fmt != qc->end() &&
+            (!fmt->is_string() || fmt->get<std::string>() != "e4m3")) {
             return Status::unsupported("HF fp8 quantization requires fmt e4m3", __FILE__, __LINE__);
         }
         auto block = qc->find("weight_block_size");

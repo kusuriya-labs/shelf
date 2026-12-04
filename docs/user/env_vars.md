@@ -123,7 +123,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_MOE_CPU_GPU_MIN_ROWS` | `32` | runtime | GPU へ回すホスト側エキスパートの最小ルート数 |
 | `SHELF_MOE_CPU_RESERVE_MIB` | `4096` | loader | 自動配置時に KV・ワークスペース用に残す VRAM（MiB） |
 | `SHELF_MOE_CPU_PROFILE` | `0` | runtime | `1` で CPU 処理時間、GPU の並列区間・待ち時間・直列区間（Doorbell の GPU 時計）、CPU と GPU の担当エキスパート数を集計し、終了時に標準エラーへ出力する |
-| `SHELF_MOE_HOST_EXPERTS` | `0` | compute / server / bench / runtime | 層あたり host メモリに退避する routed expert 数（`--moe-host-experts`） |
+| `SHELF_MOE_HOST_EXPERTS` | `0` | compute / server / bench / runtime | 層あたり host メモリに退避する routed expert 数（`--moe-host-experts`、Qwen4Exp / Qwen4Moe / qwen35moe） |
 | `SHELF_MOE_CACHE_SWAP_BUDGET` | `96` | compute / bench / runtime | expert キャッシュの swap 予算（`--moe-cache-swap-budget`） |
 | `SHELF_MOE_CACHE_MIN_GAIN` | `150` | compute / bench / runtime | swap を発火する最小頻度利得（`--moe-cache-min-gain`） |
 | `SHELF_MOE_CACHE_REBALANCE_STEPS` | `4` | compute / bench / runtime | 再配置の間隔 step 数（`--moe-cache-rebalance-steps`） |

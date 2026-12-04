@@ -25,20 +25,36 @@ __global__ void __launch_bounds__(kThreadsPerRow) activation_quantize_fp8_finegr
     const uint32_t k_padded,
     const uint32_t input_row_stride,
     const uint32_t code_row_stride,
-    const uint32_t scale_row_stride) {
+    const uint32_t scale_row_stride,
+    const int32_t* __restrict__ row_index) {
     constexpr uint32_t kGroup = 128u;
     constexpr uint32_t kElemsPerLane = kGroup / 32u;
     const uint32_t kWaves = blockDim.x >> 5u;
     const uint32_t m = blockIdx.x;
     const uint32_t wave = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
+    const int32_t src = row_index != nullptr ? row_index[m] : static_cast<int32_t>(m);
     const __hip_bfloat16* xb = reinterpret_cast<const __hip_bfloat16*>(input) +
-        static_cast<size_t>(m) * input_row_stride;
+        static_cast<size_t>(src > 0 ? src : 0) * input_row_stride;
     uint8_t* crow = codes +
         static_cast<size_t>(m >> 4u) * (static_cast<size_t>(code_row_stride) * 16u);
     const uint32_t m_tile = m & 15u;
     float* row_scales = scales + static_cast<size_t>(m) * (scale_row_stride / 4u);
     const uint32_t groups = (k_padded + kGroup - 1u) / kGroup;
+
+    if (src < 0) {
+        for (uint32_t g = wave; g < groups; g += kWaves) {
+            const uint32_t i0 = g * kGroup + lane * kElemsPerLane;
+            if (i0 + kElemsPerLane <= k_padded) {
+                const uint32_t off = (i0 >> 6u) * ::shelf::quantization::fp8::kFragBlockBytes +
+                                     ::shelf::quantization::fp8::fp8_frag_offset(m_tile,
+                                                                                i0 & 63u);
+                *reinterpret_cast<uint32_t*>(crow + off) = 0u;
+            }
+            if (lane == 0u) row_scales[g] = 0.0f;
+        }
+        return;
+    }
 
     for (uint32_t g = wave; g < groups; g += kWaves) {
         const uint32_t base = g * kGroup;
@@ -372,7 +388,8 @@ hipError_t launch_activation_quantize_fp8_finegrained_generic(
     uint32_t input_row_stride,
     uint32_t code_row_stride_bytes,
     uint32_t scale_row_stride_bytes,
-    hipStream_t stream) {
+    hipStream_t stream,
+    const int32_t* row_index) {
     if (rows == 0 || k_padded == 0)
         return hipSuccess;
     if ((k_padded % ::shelf::quantization::fp8::kFragBlockK) != 0u ||
@@ -380,7 +397,7 @@ hipError_t launch_activation_quantize_fp8_finegrained_generic(
         return hipErrorNotSupported;
     activation_quantize_fp8_finegrained_kernel<<<rows, kThreadsPerRow, 0, stream>>>(
         input, codes, scales, k, k_padded,
-        input_row_stride, code_row_stride_bytes, scale_row_stride_bytes);
+        input_row_stride, code_row_stride_bytes, scale_row_stride_bytes, row_index);
     return hipGetLastError();
 }
 
@@ -424,14 +441,16 @@ hipError_t launch_activation_quantize_fp8_finegrained(
     uint32_t code_row_stride_bytes,
     uint32_t scale_row_stride_bytes,
     hipStream_t stream,
-    bool* specialized) {
+    bool* specialized,
+    const int32_t* row_index) {
     if (specialized != nullptr) *specialized = false;
     if (rows == 0 || k_padded == 0)
         return hipSuccess;
     if ((k_padded % ::shelf::quantization::fp8::kFragBlockK) != 0u ||
         (code_row_stride_bytes % ::shelf::quantization::fp8::kFragBlockK) != 0u)
         return hipErrorNotSupported;
-    if (activation_quantize_fp8_finegrained_vec_supported(input, codes, k, k_padded, input_row_stride)) {
+    if (row_index == nullptr &&
+        activation_quantize_fp8_finegrained_vec_supported(input, codes, k, k_padded, input_row_stride)) {
         switch (k) {
             case 5120u: {
                 ActivationQuantizeFp8FinegrainedK5120Args k5120{};
@@ -480,7 +499,8 @@ hipError_t launch_activation_quantize_fp8_finegrained(
     }
     return launch_activation_quantize_fp8_finegrained_generic(
         input, codes, scales, rows, k, k_padded,
-        input_row_stride, code_row_stride_bytes, scale_row_stride_bytes, stream);
+        input_row_stride, code_row_stride_bytes, scale_row_stride_bytes, stream,
+        row_index);
 }
 
 extern "C" __global__ __launch_bounds__(256)

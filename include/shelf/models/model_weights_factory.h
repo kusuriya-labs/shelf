@@ -6,7 +6,6 @@
 #include <shelf/models/plamo3/weights/model_weights.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
-#include <shelf/models/qwen35qsa/weights/model_weights.h>
 
 #include <hip/hip_runtime.h>
 
@@ -20,8 +19,8 @@ namespace shelf::models {
 enum class ModelFamily : std::uint8_t {
     Dense,
     Moe,
-    Qsa,
     Qwen4Exp,
+    Qwen4Moe,
     Plamo3,
     HunyuanDense,
     Inkling2,
@@ -30,7 +29,6 @@ enum class ModelFamily : std::uint8_t {
 using LoadedModelWeights = std::variant<
     shelf::qwen35::Qwen35ModelWeights,
     shelf::qwen35moe::Qwen35MoeModelWeights,
-    shelf::qwen35qsa::Qwen35QsaModelWeights,
     shelf::plamo3::ModelWeights,
     shelf::hunyuan_dense::ModelWeights,
     shelf::inkling2::ModelWeights>;

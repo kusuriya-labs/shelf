@@ -98,6 +98,29 @@ struct QuantVecRow {
             }
         }
     }
+
+    __device__ __forceinline__ static void zero(uint8_t* __restrict__ codes,
+                                                float* __restrict__ scales, uint32_t m,
+                                                uint32_t code_row_stride,
+                                                uint32_t scale_row_stride) {
+        const uint32_t wave = threadIdx.x >> 5u;
+        const uint32_t lane = threadIdx.x & 31u;
+        uint8_t* crow = codes +
+            static_cast<size_t>(m >> 4u) * (static_cast<size_t>(code_row_stride) * 16u);
+        const uint32_t m_tile = m & 15u;
+        float* row_scales = scales + static_cast<size_t>(m) * (scale_row_stride / 4u);
+        for (uint32_t g = wave; g < kGroups; g += kWaves) {
+            const uint32_t base = g * kQuantActGroup;
+            const uint32_t i0 = base + lane * kElemsPerLane;
+            if (i0 + kElemsPerLane <= KP) {
+                const uint32_t off = (i0 >> 6u) * ::shelf::quantization::fp8::kFragBlockBytes +
+                                     ::shelf::quantization::fp8::fp8_frag_offset(m_tile,
+                                                                                i0 & 63u);
+                *reinterpret_cast<uint32_t*>(crow + off) = 0u;
+            }
+            if (lane == 0u) row_scales[g] = 0.0f;
+        }
+    }
 };
 
 template <uint32_t K, uint32_t KP, uint32_t Threads = kQuantThreadsPerRow>
@@ -108,9 +131,18 @@ __device__ __forceinline__ void activation_quantize_fp8_finegrained_vec_row_body
     uint32_t m,
     uint32_t input_row_stride,
     uint32_t code_row_stride,
-    uint32_t scale_row_stride) {
-    QuantVecRow<K, KP, Threads>::run(input + static_cast<size_t>(m) * input_row_stride,
-                                     codes, scales, m, code_row_stride, scale_row_stride);
+    uint32_t scale_row_stride,
+    const int32_t* __restrict__ row_index = nullptr) {
+    const int32_t src =
+        row_index != nullptr ? row_index[m] : static_cast<int32_t>(m);
+    if (src < 0) {
+        QuantVecRow<K, KP, Threads>::zero(codes, scales, m, code_row_stride,
+                                          scale_row_stride);
+        return;
+    }
+    QuantVecRow<K, KP, Threads>::run(
+        input + static_cast<size_t>(src) * input_row_stride, codes, scales, m,
+        code_row_stride, scale_row_stride);
 }
 
 }  // namespace shelf::kernel::detail

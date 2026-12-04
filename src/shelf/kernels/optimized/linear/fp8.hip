@@ -175,6 +175,114 @@ __global__ void __launch_bounds__(kThreadsPerBlock) gemm_fp8_finegrained_w8a8_wm
     }
 }
 
+// MoE grouped W8A8 linear over rank-3 expert planes. The layout follows the dense
+// 16-row kernel: one warp owns a 16-output column tile and one 16-row group tile, and
+// the group table names the expert, the row count and the output row base. The
+// activation plane is the per-token per-128-K FP8 group form produced by
+// ACTIVATION_QUANTIZE_FP8_FINEGRAINED. Weight scales are the checkpoint's 128x128
+// block scales; the FP8 codes are preshuffled into the gfx1201 fragment order.
+__global__ void __launch_bounds__(kThreadsPerBlock)
+gemm_fp8_finegrained_w8a8_grouped_kernel(
+    const uint8_t* __restrict__ weight_codes,
+    const float* __restrict__ weight_scales,
+    const uint8_t* __restrict__ activation_codes,
+    const float* __restrict__ activation_scales,
+    void* __restrict__ output,
+    const uint32_t output_dtype,
+    const uint32_t out_features,
+    const uint32_t k_padded,
+    const uint64_t codes_batch_stride,
+    const uint64_t scales_batch_stride,
+    const uint32_t weight_scale_stride,
+    const uint32_t activation_code_stride,
+    const uint32_t activation_scale_stride,
+    const uint32_t output_row_stride,
+    const uint32_t* __restrict__ group_expert,
+    const uint32_t* __restrict__ group_rows,
+    const uint32_t* __restrict__ group_row_base,
+    const uint32_t* __restrict__ group_count) {
+    const uint32_t g = blockIdx.y;
+    if (g >= group_count[0]) return;
+    const uint32_t base = group_row_base != nullptr ? group_row_base[g] : g;
+    const uint32_t expert = group_expert[g];
+    const uint32_t rows_here = group_rows[g];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t m_lane = tid & 15u;
+    const uint32_t k_group = tid >> 4u;
+    const uint32_t out_start = blockIdx.x * kTileOut;
+    if (out_start >= out_features) return;
+    const bool out_valid = out_start + m_lane < out_features;
+    const uint32_t o_self = out_start + m_lane;
+
+    const uint8_t* wrow = weight_codes +
+        static_cast<size_t>(expert) * static_cast<size_t>(codes_batch_stride) +
+        static_cast<size_t>(out_start >> 4) * (static_cast<size_t>(k_padded) * 16u) +
+        static_cast<size_t>(tid) * kFragLaneBytes;
+    const float* wsrow = weight_scales +
+        static_cast<size_t>(expert) * (static_cast<size_t>(scales_batch_stride) / sizeof(float)) +
+        static_cast<size_t>(o_self >> 7) * (weight_scale_stride / 4u);
+    const uint8_t* arow = activation_codes +
+        static_cast<size_t>(base) * (static_cast<size_t>(activation_code_stride) * 16u) +
+        static_cast<size_t>(tid) * kFragLaneBytes;
+
+    __shared__ float smem[16];
+    float8_t acc = float8_t FP8_ZERO8;
+    const uint32_t groups = k_padded >> 7;
+    const uint32_t as_row_floats = activation_scale_stride >> 2u;
+    for (uint32_t ag = 0; ag < groups; ++ag) {
+        for (uint32_t s = tid; s < 16u; s += kThreadsPerBlock) {
+            const uint32_t inside = 8u * (s >> 3u) + (s & 7u);
+            const uint32_t r = base * kTileRow + inside;
+            smem[s] = inside < rows_here
+                          ? activation_scales[static_cast<size_t>(r) * as_row_floats + ag]
+                          : 0.0f;
+        }
+        detail::lds_barrier();
+        const uint32_t blk0 = ag * 2u;
+        #pragma unroll
+        for (uint32_t bj = 0; bj < 2u; ++bj) {
+            const uint32_t blk = blk0 + bj;
+            const uint8_t* wp = wrow + static_cast<size_t>(blk) * kFragBlockBytes;
+            int32x4_t wl = {0, 0, 0, 0};
+            int32x4_t wh = {0, 0, 0, 0};
+            float ws = 0.0f;
+            if (out_valid) {
+                FP8_LOAD4(wp, wl, wh);
+                ws = wsrow[(blk >> 1u)];
+            }
+            int32x4_t al = {0, 0, 0, 0};
+            int32x4_t ah = {0, 0, 0, 0};
+            const uint8_t* ap = arow + static_cast<size_t>(blk) * kFragBlockBytes;
+            FP8_LOAD4(ap, al, ah);
+            float8_t c = float8_t FP8_ZERO8;
+            FP8_WMM4(c, al, ah, wl, wh);
+            const uint32_t as_slot = k_group * 8u;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                acc[j] = __builtin_fmaf(c[j], ws * smem[as_slot + static_cast<uint32_t>(j)],
+                                        acc[j]);
+        }
+        detail::lds_barrier();
+    }
+
+    if (!out_valid) return;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t inside = 8u * k_group + static_cast<uint32_t>(j);
+        if (inside >= rows_here) continue;
+        const uint32_t r = base * kTileRow + inside;
+        const float v = acc[j];
+        const size_t out_idx = static_cast<size_t>(r) * output_row_stride + o_self;
+        if (output_dtype == static_cast<uint32_t>(Fp8FinegrainedGemmOutputDType::BF16)) {
+            static_cast<::shelf::bf16_t*>(output)[out_idx] =
+                ::shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(v))};
+        } else {
+            static_cast<float*>(output)[out_idx] = v;
+        }
+    }
+}
+
 constexpr uint32_t k2dThreads = 256u;
 constexpr uint32_t k2dOutBlock = kFp8FinegrainedGemmPrefill2dOutBlock;
 
@@ -899,6 +1007,65 @@ hipError_t launch_gemm_fp8_finegrained_w8a8_wmma_auto(
         output_dtype, rows, out_features, k_padded, weight_scale_stride_bytes,
         activation_code_stride_bytes, activation_scale_stride_bytes, output_row_stride,
         stream, weight_scale_group);
+}
+
+hipError_t launch_gemm_fp8_finegrained_w8a8_grouped(
+    const uint8_t* weight_codes,
+    const float* weight_scales,
+    const uint8_t* activation_codes,
+    const float* activation_scales,
+    void* output,
+    Fp8FinegrainedGemmOutputDType output_dtype,
+    uint32_t out_features,
+    uint32_t k_padded,
+    uint64_t codes_batch_stride_bytes,
+    uint64_t scales_batch_stride_bytes,
+    uint32_t weight_scale_stride_bytes,
+    uint32_t activation_code_stride_bytes,
+    uint32_t activation_scale_stride_bytes,
+    uint32_t output_row_stride,
+    const uint32_t* group_expert,
+    const uint32_t* group_rows,
+    const uint32_t* group_row_base,
+    const uint32_t* group_count,
+    uint32_t group_capacity,
+    hipStream_t stream) {
+    if (weight_codes == nullptr || weight_scales == nullptr ||
+        activation_codes == nullptr || activation_scales == nullptr || output == nullptr ||
+        group_expert == nullptr || group_rows == nullptr || group_count == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (out_features == 0u || (out_features & 15u) != 0u) return hipErrorInvalidValue;
+    if (k_padded == 0u || (k_padded & 127u) != 0u) return hipErrorInvalidValue;
+    if (codes_batch_stride_bytes <
+        static_cast<uint64_t>(out_features) * k_padded) {
+        return hipErrorInvalidValue;
+    }
+    if (weight_scale_stride_bytes != (k_padded >> 7) * sizeof(float))
+        return hipErrorInvalidValue;
+    if (scales_batch_stride_bytes <
+        static_cast<uint64_t>(out_features >> 7) * weight_scale_stride_bytes) {
+        return hipErrorInvalidValue;
+    }
+    if (activation_code_stride_bytes < k_padded ||
+        (activation_code_stride_bytes & 15u) != 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (activation_scale_stride_bytes < 4u ||
+        (activation_scale_stride_bytes & 15u) != 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (output_row_stride < out_features) return hipErrorInvalidValue;
+    if (group_capacity == 0u || group_capacity > 65535u) return hipErrorInvalidValue;
+
+    const dim3 grid(out_features / kTileOut, group_capacity, 1);
+    gemm_fp8_finegrained_w8a8_grouped_kernel<<<grid, kThreadsPerBlock, 0, stream>>>(
+        weight_codes, weight_scales, activation_codes, activation_scales, output,
+        static_cast<uint32_t>(output_dtype), out_features, k_padded,
+        codes_batch_stride_bytes, scales_batch_stride_bytes, weight_scale_stride_bytes,
+        activation_code_stride_bytes, activation_scale_stride_bytes, output_row_stride,
+        group_expert, group_rows, group_row_base, group_count);
+    return hipGetLastError();
 }
 
 }  // namespace shelf::kernel

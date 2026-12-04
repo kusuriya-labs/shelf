@@ -20,6 +20,27 @@ namespace qqb = shelf::quantization::bundle;
 namespace qqm = shelf::quantization::manifest;
 using shelf::weights::MatrixWeight;
 
+shelf::gpu::Tensor alloc_i32(std::uint64_t count, const std::vector<std::size_t>& shape,
+                             const std::vector<std::size_t>& strides, gpu::GpuArena& arena) {
+    auto view = arena.allocate_aligned(static_cast<std::size_t>(count * sizeof(std::int32_t)),
+                                       256u);
+    if (!view.ok()) return {};
+    auto tensor = shelf::gpu::Tensor::create<std::int32_t>(view.release(), shape, strides);
+    if (!tensor.ok()) return {};
+    return tensor.release();
+}
+
+Status copy_to_device_sync(void* dst, const void* src, std::size_t bytes, hipStream_t stream,
+                           const char* what) {
+    const hipError_t error = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
+    if (error != hipSuccess)
+        return Status::hip_error(what, hipGetErrorString(error), __FILE__, __LINE__);
+    const hipError_t sync_error = hipStreamSynchronize(stream);
+    if (sync_error != hipSuccess)
+        return Status::hip_error(what, hipGetErrorString(sync_error), __FILE__, __LINE__);
+    return Status::make_ok();
+}
+
 // Router and shared expert, in the order a request list carries them.
 constexpr const char* kMoeAuxSuffixes[] = {
     "gate.weight",
@@ -87,6 +108,10 @@ Status check_exl3_plane(const MatrixWeight& w, uint32_t experts, uint32_t rows, 
             (std::string(tag) + ": EXL3 expert planes are not [experts][geometry]").c_str(),
             __FILE__, __LINE__);
     return Status::make_ok();
+}
+
+std::uint32_t host_expert_count(const MatrixWeight& w) noexcept {
+    return w.host_codes != nullptr ? w.experts : 0u;
 }
 
 Status check_plane(const MatrixWeight& w, uint32_t experts, uint32_t rows, uint32_t cols,
@@ -169,7 +194,8 @@ Status load_bf16_plane(const qqb::QuantizedModelReader& reader, const std::strin
 
 Status load_ffn(const qqb::QuantizedModelReader& reader, const MoeExpertGroupPlan& plan,
     bool fused_bf16, gpu::GpuArena& arena, hipStream_t stream,
-    const Qwen35MoeLoadOptions& options, shelf::weights::PinnedHostArena* host, MoeFfnWeights& f) {
+    const Qwen35MoeLoadOptions& options, shelf::weights::PinnedHostArena* host,
+    std::uint32_t host_experts, MoeFfnWeights& f) {
     const auto& mlp = plan.mlp_prefix;
     if (fused_bf16) {
         auto st = load_bf16_plane(reader, mlp + "experts.gate_up_proj", plan.experts,
@@ -178,6 +204,19 @@ Status load_ffn(const qqb::QuantizedModelReader& reader, const MoeExpertGroupPla
         st = load_bf16_plane(reader, mlp + "experts.down_proj", plan.experts,
             plan.w2_rows, plan.w2_cols, arena, host, f.expert_w2);
         if (!st.ok()) return st;
+    } else if (host_experts != 0u) {
+        MoeExpertHostPlanes host_planes;
+        auto group = load_moe_expert_group(reader, plan, arena, stream, *host, host_experts,
+                                           host_planes);
+        if (!group.ok()) return group.status();
+        f.expert_w13 = group.value().w13;
+        f.expert_gate = group.value().gate;
+        f.expert_up = group.value().up;
+        f.expert_w2 = group.value().w2;
+        f.expert_w13_host = host_planes.w13;
+        f.expert_gate_host = host_planes.gate;
+        f.expert_up_host = host_planes.up;
+        f.expert_w2_host = host_planes.w2;
     } else {
         auto group = load_moe_expert_group(reader, plan, arena, stream);
         if (!group.ok()) return group.status();
@@ -254,15 +293,21 @@ Status moe_ffn_weights_match(const MoeFfnWeights& w, const MoeExpertGroupPlan& p
             !valid(w.expert_w2, plan.w2_rows, plan.w2_cols))
             return Status::invalid_argument("BF16 expert geometry mismatch", __FILE__, __LINE__);
     } else if (ffn_uses_exl3_experts(w)) {
+        const std::uint32_t vram_experts = w.expert_gate.experts;
+        if (vram_experts + host_expert_count(w.expert_gate_host) != plan.experts ||
+            w.expert_up.experts != vram_experts || w.expert_w2.experts != vram_experts) {
+            return Status::invalid_argument(
+                "moe exl3: expert residency does not add up to the plan", __FILE__, __LINE__);
+        }
         if (w.expert_w13.encoding != shelf::weights::MatrixEncoding::Bf16 ||
             w.expert_w13.codes.ndim() != 0u)
             return Status::invalid_argument(
                 "moe exl3: a fused gate / up plane must not coexist with separate experts",
                 __FILE__, __LINE__);
-        st = check_exl3_plane(w.expert_gate, plan.experts, plan.w13_gate_rows, plan.w13_cols,
-                              "moe gate");
+        st = check_exl3_plane(w.expert_gate, vram_experts, plan.w13_gate_rows,
+                              plan.w13_cols, "moe gate");
         if (!st.ok()) return st;
-        st = check_exl3_plane(w.expert_up, plan.experts, plan.w13_up_rows, plan.w13_cols,
+        st = check_exl3_plane(w.expert_up, vram_experts, plan.w13_up_rows, plan.w13_cols,
                               "moe up");
         if (!st.ok()) return st;
         if (w.expert_gate.codes.data<void>() == w.expert_up.codes.data<void>() ||
@@ -270,10 +315,15 @@ Status moe_ffn_weights_match(const MoeFfnWeights& w, const MoeExpertGroupPlan& p
             w.expert_gate.exl3_svh.data<void>() == w.expert_up.exl3_svh.data<void>())
             return Status::invalid_argument(
                 "moe exl3: gate and up must own separate expert planes", __FILE__, __LINE__);
-        st = check_exl3_plane(w.expert_w2, plan.experts, plan.w2_rows, plan.w2_cols, "moe w2");
+        st = check_exl3_plane(w.expert_w2, vram_experts, plan.w2_rows, plan.w2_cols, "moe w2");
         if (!st.ok()) return st;
     } else {
-        st = check_plane(w.expert_w13, plan.experts, plan.w13_rows, plan.w13_cols,
+        const std::uint32_t vram_experts = w.expert_w13.experts;
+        if (vram_experts + host_expert_count(w.expert_w13_host) != plan.experts) {
+            return Status::invalid_argument(
+                "moe mxfp4: expert residency does not add up to the plan", __FILE__, __LINE__);
+        }
+        st = check_plane(w.expert_w13, vram_experts, plan.w13_rows, plan.w13_cols,
                          plan.w13_k_padded, plan.w13_codes_row_stride_bytes,
                          plan.w13_scales_row_stride_bytes, plan.w13_codes_batch_stride_bytes,
                          plan.w13_scales_batch_stride_bytes, "moe w13");
@@ -283,7 +333,7 @@ Status moe_ffn_weights_match(const MoeFfnWeights& w, const MoeExpertGroupPlan& p
             return Status::invalid_argument(
                 "moe mxfp4: separate gate / up planes must not coexist with a fused plane",
                 __FILE__, __LINE__);
-        st = check_plane(w.expert_w2, plan.experts, plan.w2_rows, plan.w2_cols, plan.w2_k_padded,
+        st = check_plane(w.expert_w2, vram_experts, plan.w2_rows, plan.w2_cols, plan.w2_k_padded,
                          plan.w2_codes_row_stride_bytes, plan.w2_scales_row_stride_bytes,
                          plan.w2_codes_batch_stride_bytes, plan.w2_scales_batch_stride_bytes,
                          "moe w2");
@@ -468,6 +518,20 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
     Qwen35MoeModelWeights out;
     out.layers.resize(num_layers);
 
+    // Routed expert placement. An expert-axis rank or a pipeline stage cannot describe a
+    // host split that every layer would share, and BF16 experts have their own automatic
+    // placement, so only the quantized single-rank path takes an explicit host count.
+    std::uint32_t host_experts_target =
+        (bf16 || options.ep_size > 1u || options.stage.enabled) ? 0u : options.moe_host_experts;
+    if (host_experts_target != 0u) {
+        const auto local_experts = static_cast<std::uint32_t>(config.ffn.num_experts);
+        if (host_experts_target >= local_experts) {
+            return Status::invalid_argument(
+                "qwen35moe moe_host_experts must leave at least one VRAM expert", __FILE__,
+                __LINE__);
+        }
+    }
+
     qhy::HybridLoadOptions hybrid_options = options;
     hybrid_options.embedding_host_pinned = true;
     hybrid_options.load_embedding = load_embedding;
@@ -490,12 +554,68 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
             (static_cast<uint64_t>(plan.w13_rows) * plan.w13_cols +
              static_cast<uint64_t>(plan.w2_rows) * plan.w2_cols) * sizeof(bf16_t);
         const bool keep_on_device = bf16 && expert_bytes <= arena.capacity() / 2u / (l + 1u);
-        st = load_ffn(reader, plan, bf16, arena, stream, options,
-                      keep_on_device ? nullptr : &out.host_experts, layer.ffn);
+        std::uint32_t layer_host_experts = 0u;
+        shelf::weights::PinnedHostArena* layer_host_arena = nullptr;
+        if (bf16 && !keep_on_device) {
+            layer_host_arena = &out.host_experts;
+        } else if (!bf16) {
+            layer_host_experts = host_experts_target;
+            if (layer_host_experts != 0u) layer_host_arena = &out.host_experts;
+        }
+        st = load_ffn(reader, plan, bf16, arena, stream, options, layer_host_arena,
+                      layer_host_experts, layer.ffn);
         if (!st.ok()) return st;
+        if (layer_host_experts != 0u) {
+            if (out.host_experts_per_layer == 0u) {
+                out.host_experts_per_layer = layer_host_experts;
+                out.vram_experts_per_layer = plan.experts - layer_host_experts;
+            } else if (out.host_experts_per_layer != layer_host_experts ||
+                       out.vram_experts_per_layer != plan.experts - layer_host_experts) {
+                return Status::invalid_argument(
+                    "qwen35moe expert residency differs between layers", __FILE__, __LINE__);
+            }
+        }
 
         st = moe_ffn_weights_match(layer.ffn, plan, config.ffn);
         if (!st.ok()) return st;
+    }
+
+    if (out.host_experts_per_layer != 0u) {
+        const std::uint32_t local_experts =
+            static_cast<std::uint32_t>(out.vram_experts_per_layer + out.host_experts_per_layer);
+        std::vector<std::int32_t> map(static_cast<std::size_t>(num_layers) * local_experts);
+        for (std::size_t layer = 0; layer < num_layers; ++layer) {
+            for (std::uint32_t expert = 0; expert < local_experts; ++expert) {
+                map[layer * local_experts + expert] =
+                    expert < out.vram_experts_per_layer
+                        ? static_cast<std::int32_t>(expert)
+                        : -1 - static_cast<std::int32_t>(expert - out.vram_experts_per_layer);
+            }
+        }
+        out.expert_slot_map = alloc_i32(
+            map.size(), {num_layers, static_cast<std::size_t>(local_experts)},
+            {static_cast<std::size_t>(local_experts), 1u}, arena);
+        if (out.expert_slot_map.ndim() == 0) {
+            return Status::insufficient_memory("qwen35moe expert slot map allocation failed",
+                                               __FILE__, __LINE__);
+        }
+        Status upload = copy_to_device_sync(
+            out.expert_slot_map.data<std::int32_t>(), map.data(),
+            map.size() * sizeof(std::int32_t), stream, "qwen35moe expert slot map upload");
+        if (!upload.ok()) return upload;
+        out.expert_route_freq = alloc_i32(
+            map.size(), {num_layers, static_cast<std::size_t>(local_experts)},
+            {static_cast<std::size_t>(local_experts), 1u}, arena);
+        if (out.expert_route_freq.ndim() == 0) {
+            return Status::insufficient_memory(
+                "qwen35moe expert route frequency allocation failed", __FILE__, __LINE__);
+        }
+        const hipError_t zero_error = hipMemset(
+            out.expert_route_freq.data<std::int32_t>(), 0, map.size() * sizeof(std::int32_t));
+        if (zero_error != hipSuccess) {
+            return Status::hip_error("qwen35moe expert route frequency zero",
+                                     hipGetErrorString(zero_error), __FILE__, __LINE__);
+        }
     }
 
     if (options.load_mtp_layers) {
@@ -546,7 +666,8 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
         auto st = qhy::load_hybrid_layer_body_quantized_at(arena, stream, source.value(),
             moe_mtp_layer_prefix(), false, options, m.layer);
         if (!st.ok()) return st;
-        st = load_ffn(source.value(), plan.value(), true, arena, stream, options, nullptr, m.layer.ffn);
+        st = load_ffn(source.value(), plan.value(), true, arena, stream, options, nullptr, 0u,
+                      m.layer.ffn);
         if (!st.ok()) return st;
         st = moe_ffn_weights_match(m.layer.ffn, plan.value(), config.ffn);
         if (!st.ok()) return st;

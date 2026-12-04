@@ -242,7 +242,7 @@ block tile 単位で書き、選択は tile ごとの radix select で上位 k �
 作る。新しい sequence の最初の step（`position == 0`）で QSA / PLE state を zero に
 する。prefix cache は無効である。
 expert offload が有効な場合、`Executor::after_batch` が batch 完了後に
-`MoeExpertCache::step` を呼び、routing の収集と slot 交換を行う。
+`shelf::moe::ExpertCache::step` を呼び、routing の収集と slot 交換を行う。
 
 ### DFlash2 target tap
 

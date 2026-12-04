@@ -79,4 +79,32 @@ hipError_t launch_gemm_fp8_finegrained_w8a8_wmma_auto(
     hipStream_t stream,
     uint32_t weight_scale_group = 128);
 
+// MoE grouped W8A8 linear over rank-3 FP8 expert planes. Group g owns activation and
+// output rows [base * 16, base * 16 + 16) where `base` is `group_row_base[g]` (or g when
+// the table is compact), `group_rows[g]` bounds the live rows, and `group_expert[g]`
+// selects the expert slice. The activation plane is the per-token per-128-K FP8 group
+// form produced by ACTIVATION_QUANTIZE_FP8_FINEGRAINED. Weight scales stay the canonical
+// 128x128 block grid; the codes are preshuffled into the gfx1201 FP8 fragment order.
+hipError_t launch_gemm_fp8_finegrained_w8a8_grouped(
+    const uint8_t* weight_codes,
+    const float* weight_scales,
+    const uint8_t* activation_codes,
+    const float* activation_scales,
+    void* output,
+    Fp8FinegrainedGemmOutputDType output_dtype,
+    uint32_t out_features,
+    uint32_t k_padded,
+    uint64_t codes_batch_stride_bytes,
+    uint64_t scales_batch_stride_bytes,
+    uint32_t weight_scale_stride_bytes,
+    uint32_t activation_code_stride_bytes,
+    uint32_t activation_scale_stride_bytes,
+    uint32_t output_row_stride,
+    const uint32_t* group_expert,
+    const uint32_t* group_rows,
+    const uint32_t* group_row_base,
+    const uint32_t* group_count,
+    uint32_t group_capacity,
+    hipStream_t stream);
+
 }  // namespace shelf::kernel

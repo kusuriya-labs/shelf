@@ -495,6 +495,42 @@ bool test_scale_bf16_f32() {
     return true;
 }
 
+bool test_silu_scale_correctness() {
+    constexpr uint32_t rows = 3u, features = 256u, stride = 256u;
+    Buf in, out;
+    const size_t count = static_cast<size_t>(rows) * stride;
+    if (!in.alloc(count * 2) || !out.alloc(count * 2)) return false;
+    std::vector<uint16_t> values(count);
+    for (size_t i = 0; i < count; ++i)
+        values[i] = bf16_bits((static_cast<int>(i % 61) - 30) / 4.f);
+    if (!in.fill_u16(values) || !out.poison()) return false;
+    const float inverse_hc = 0.25f;
+    Ctx ctx;
+    if (!ctx.init(rows)) return false;
+    V vals[2];
+    set_val(vals[0], 0, features, stride, in.dev, DT::BF16);
+    set_val(vals[1], 1, features, stride, out.dev, DT::BF16);
+    B binding{};
+    binding.kernel_id = ::shelf::runtime::KernelId::SILU;
+    binding.input_slots[0] = 0;
+    binding.output_slots[0] = 1;
+    binding.input_count = 1;
+    binding.output_count = 1;
+    binding.scalar_a = inverse_hc;
+    if (!ctx.run(vals, 2, binding)) return false;
+    std::vector<uint16_t> got;
+    if (!out.read_u16(got)) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t bits = static_cast<uint32_t>(values[i]) << 16;
+        float x;
+        std::memcpy(&x, &bits, 4);
+        const float s = x * inverse_hc;
+        const float want = s / (1.0f + std::exp(-s));
+        if (got[i] != bf16_bits(want)) return false;
+    }
+    return true;
+}
+
 bool test_mul_bf16() {
     constexpr uint32_t rows = 3, features = 257, stride = 273;
     Buf a, b, out;
@@ -615,6 +651,10 @@ int main(int argc, char** argv) {
     }
     if (!test_scale_bf16_f32()) {
         std::printf("FAIL: bf16 to f32 scale\n");
+        return 1;
+    }
+    if (!test_silu_scale_correctness()) {
+        std::printf("FAIL: silu with inverse-hc scale on the correctness path\n");
         return 1;
     }
     if (!test_mul_bf16()) {

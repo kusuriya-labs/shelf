@@ -36,6 +36,8 @@ constexpr ModelIdentity kModelIdentities[] = {
     {"qwen3_5_moe_text", true},
     {"qwen4_exp", true},
     {"qwen4_exp_text", true},
+    {"qwen4_moe", true},
+    {"qwen4_moe_text", true},
 };
 
 const ModelIdentity* find_model_identity(const std::string& model_type) {

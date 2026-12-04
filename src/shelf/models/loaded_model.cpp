@@ -9,12 +9,17 @@
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
 #include <shelf/models/qwen35moe/runtime/executor_footprint.h>
+#include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/models/qwen4exp/model/looped_adapter.h>
+#include <shelf/models/common/qwen4_hybrid/expert_residency.h>
+#include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
+#include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
 #include <shelf/models/qwen4exp/runtime/executor_footprint.h>
+#include <shelf/models/qwen4moe/runtime/executor.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
 
 #include <algorithm>
@@ -31,13 +36,13 @@ const shelf::qwen_hybrid::QwenHybridConfig& LoadedModel::hybrid_config() const n
     if (inkling2_ != nullptr) return inkling2_geometry_;
     if (hunyuan_ != nullptr) return hunyuan_->hybrid;
     if (plamo_ != nullptr) return plamo_->hybrid;
+    if (qwen4moe_ != nullptr) {
+        return static_cast<const shelf::qwen_hybrid::QwenHybridConfig&>(
+            qwen4moe_->text_config());
+    }
     if (qwen4exp_ != nullptr) {
         return static_cast<const shelf::qwen_hybrid::QwenHybridConfig&>(
             qwen4exp_->text_config());
-    }
-    if (qsa_ != nullptr) {
-        return static_cast<const shelf::qwen_hybrid::QwenHybridConfig&>(
-            qsa_->text_config());
     }
     return moe_ != nullptr ? static_cast<const shelf::qwen_hybrid::QwenHybridConfig&>(
                                  moe_->text_config())
@@ -49,8 +54,8 @@ const shelf::weights::MatrixWeight& LoadedModel::embed_tokens() const noexcept {
     if (inkling2_ != nullptr) return inkling2_->embedding();
     if (hunyuan_ != nullptr) return hunyuan_->weights.embed_tokens;
     if (plamo_ != nullptr) return plamo_->weights.embed_tokens;
+    if (qwen4moe_ != nullptr) return qwen4moe_->weights().embed_tokens;
     if (qwen4exp_ != nullptr) return qwen4exp_->weights().embed_tokens;
-    if (qsa_ != nullptr) return qsa_->weights().backbone.embed_tokens;
     return moe_ != nullptr ? moe_->weights().embed_tokens : dense_->weights().embed_tokens;
 }
 
@@ -58,8 +63,8 @@ const shelf::weights::MatrixWeight& LoadedModel::lm_head() const noexcept {
     if (inkling2_ != nullptr) return inkling2_->lm_head();
     if (hunyuan_ != nullptr) return hunyuan_->weights.lm_head;
     if (plamo_ != nullptr) return plamo_->weights.lm_head;
+    if (qwen4moe_ != nullptr) return qwen4moe_->weights().lm_head;
     if (qwen4exp_ != nullptr) return qwen4exp_->weights().lm_head;
-    if (qsa_ != nullptr) return qsa_->weights().backbone.lm_head;
     return moe_ != nullptr ? moe_->weights().lm_head : dense_->weights().lm_head;
 }
 
@@ -154,6 +159,21 @@ Result<LoadedModel> LoadedModel::load(
         h.declared_model_type = "plamo3";
         return out;
     }
+    if (family_result.value() == ModelFamily::Qwen4Moe) {
+        shelf::qwen4moe::LoadOptions load_options;
+        load_options.load_mtp = load_mtp;
+        if (const char* lm_head_int8 = std::getenv("SHELF_LM_HEAD_INT8")) {
+            load_options.quantize_lm_head_int8_w32 =
+                std::strtoul(lm_head_int8, nullptr, 10) != 0u;
+        }
+        auto loaded = shelf::qwen4moe::Qwen4MoeModel::load_from_safetensors(
+            model_dir, 1u, 0u, arena, stream, load_options);
+        if (!loaded.ok()) return loaded.status();
+        out.owns_qwen4moe_ =
+            std::make_unique<shelf::qwen4moe::Qwen4MoeModel>(loaded.release());
+        out.qwen4moe_ = out.owns_qwen4moe_.get();
+        return out;
+    }
     if (family_result.value() == ModelFamily::Qwen4Exp) {
         shelf::qwen4exp::Qwen4ExpLoadOptions load_options;
         load_options.load_mtp = load_mtp;
@@ -173,20 +193,9 @@ Result<LoadedModel> LoadedModel::load(
         out.qwen4exp_ = out.owns_qwen4exp_.get();
         if (out.qwen4exp_->weights().host_experts != 0u) {
             out.moe_cache_ =
-                shelf::qwen4exp::MoeExpertCache::create(out.qwen4exp_->weights());
+                shelf::moe::ExpertCache::create(
+                    shelf::qwen4_hybrid::expert_residency(out.qwen4exp_->weights()));
         }
-        return out;
-    }
-    if (family_result.value() == ModelFamily::Qsa) {
-        shelf::qwen35qsa::Qwen35QsaLoadOptions options;
-        options.verify_quantized_payload_crc = verify_payload_crc;
-        options.load_mtp_layers = load_mtp;
-        auto loaded = shelf::qwen35qsa::Qwen35QsaModel::load_from_safetensors(
-            model_dir, arena, stream, options);
-        if (!loaded.ok()) return loaded.status();
-        out.owns_qsa_ =
-            std::make_unique<shelf::qwen35qsa::Qwen35QsaModel>(loaded.release());
-        out.qsa_ = out.owns_qsa_.get();
         return out;
     }
     if (family_result.value() == ModelFamily::Moe) {
@@ -194,6 +203,10 @@ Result<LoadedModel> LoadedModel::load(
         options.mtp_dir = mtp_dir;
         options.verify_quantized_payload_crc = verify_payload_crc;
         options.load_mtp_layers = load_mtp;
+        if (const char* host_experts = std::getenv("SHELF_MOE_HOST_EXPERTS")) {
+            options.moe_host_experts =
+                static_cast<std::uint32_t>(std::strtoul(host_experts, nullptr, 10));
+        }
         auto loaded = shelf::qwen35moe::Qwen35MoeModel::load_from_safetensors(
             model_dir, arena, stream, options);
         if (!loaded.ok()) return loaded.status();
@@ -232,22 +245,21 @@ LoadedModel LoadedModel::borrow(const shelf::qwen4exp::Qwen4ExpModel& model) {
     return out;
 }
 
-LoadedModel LoadedModel::borrow(const shelf::qwen35qsa::Qwen35QsaModel& model) {
+LoadedModel LoadedModel::borrow(const shelf::qwen4moe::Qwen4MoeModel& model) {
     LoadedModel out;
-    out.qsa_ = &model;
+    out.qwen4moe_ = &model;
     return out;
 }
 
 LoadedModel LoadedModel::borrow_rank_model(const TpRankModel& model) {
+    if (const auto* q4m = model.qwen4moe_model()) return borrow(*q4m);
     if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
-    if (const auto* qsa = model.qsa_model()) return borrow(*qsa);
     if (const auto* grouped = model.grouped_model()) return borrow(*grouped);
     return borrow(*model.dense_model());
 }
 
 LoadedModel LoadedModel::borrow_stage_model(const PipelineStageModel& model) {
     if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
-    if (const auto* qsa = model.qsa_model()) return borrow(*qsa);
     if (const auto* grouped = model.grouped_model()) return borrow(*grouped);
     return borrow(*model.dense_model());
 }
@@ -274,11 +286,9 @@ shelf::weights::Exl3LinearShape LoadedModel::exl3_linear_shape() const {
         }
         return shape;
     }
+    if (qwen4moe_ != nullptr) return {};
     if (qwen4exp_ != nullptr) {
         return shelf::qwen4exp::exl3_linear_shape(qwen4exp_->weights());
-    }
-    if (qsa_ != nullptr) {
-        return shelf::qwen35::exl3_linear_shape(qsa_->weights().backbone);
     }
     if (moe_ != nullptr) {
         return shelf::qwen35moe::exl3_linear_shape(moe_->weights());
@@ -290,8 +300,8 @@ shelf::weights::Exl3LinearShape LoadedModel::exl3_linear_shape() const {
 }
 
 std::uint64_t LoadedModel::host_pinned_bytes() const noexcept {
+    if (qwen4moe_ != nullptr) return qwen4moe_->weights().host_pinned_bytes();
     if (qwen4exp_ != nullptr) return qwen4exp_->weights().host_pinned_bytes();
-    if (qsa_ != nullptr) return qsa_->weights().backbone.pinned_host.used();
     if (moe_ != nullptr) return moe_->weights().pinned_host.used();
     if (dense_ != nullptr) return dense_->weights().pinned_host.used();
     return 0u;
@@ -301,6 +311,9 @@ HostMemoryBytes LoadedModel::host_memory_bytes() const noexcept {
     HostMemoryBytes out;
     out.embedding = host_pinned_bytes();
     if (moe_ != nullptr) out.offload_experts = moe_->weights().host_experts.used();
+    if (qwen4moe_ != nullptr) {
+        if (const auto& table = qwen4moe_->ple_table()) out.ple_table = table->host_bytes();
+    }
     if (qwen4exp_ != nullptr) {
         out.offload_experts = qwen4exp_->weights().host_expert_bytes();
         if (const auto& table = qwen4exp_->ple_table()) out.ple_table = table->host_bytes();
@@ -328,25 +341,20 @@ std::size_t LoadedModel::executor_reserve_bytes(std::size_t max_batch_rows,
     const std::size_t token_row_ffn =
         hunyuan_ != nullptr ? hunyuan_->config.intermediate_size
         : plamo_ != nullptr ? plamo_->config.intermediate_size
+        : qwen4moe_ != nullptr ? qwen4moe_->text_config().ffn.shared_expert_intermediate_size
         : qwen4exp_ != nullptr ? qwen4exp_->text_config().ffn.shared_expert_intermediate_size
-        : qsa_ != nullptr ? qsa_->text_config().ffn.intermediate_size
         : moe_ != nullptr ? moe_->text_config().ffn.shared_expert_intermediate_size
                           : dense_->text_config().ffn.intermediate_size;
-    if (qsa_ != nullptr) {
-        reserve_config.max_context_tokens = static_cast<std::uint32_t>(max_context_tokens);
-        return shelf::qwen35qsa::qwen35qsa_executor_reserve_bytes(
-            qsa_->text_config(), token_row_ffn, reserve_config, tp_size,
-            reserve_config.exl3_linear_shape.present(), max_scheduled_requests);
-    }
     const bool exl3 =
         hunyuan_ != nullptr ? reserve_config.exl3_linear_shape.present()
         : plamo_ != nullptr ? reserve_config.exl3_linear_shape.present()
+        : qwen4moe_ != nullptr ? false
         : qwen4exp_ != nullptr ? true
         : moe_ != nullptr ? shelf::qwen35moe::uses_exl3_linear(moe_->weights())
                           : shelf::qwen35::uses_exl3_linear(dense_->weights());
     std::size_t total = shelf::qwen35::runtime::qwen35_executor_reserve_bytes(
         hybrid_config(), token_row_ffn, reserve_config, tp_size, exl3,
-        qwen4exp_ != nullptr);
+        qwen4exp_ != nullptr || qwen4moe_ != nullptr);
     // PLaMo's combined projections and BF16 intermediate values need more scratch
     // than the Qwen estimate at small row buckets. Keep room after the KV plan.
     if (plamo_ != nullptr) total = std::max<std::size_t>(total, 1ull << 30);
@@ -388,14 +396,44 @@ std::size_t LoadedModel::executor_reserve_bytes(std::size_t max_batch_rows,
             total += ::shelf::state::ple_conv_state_pool_bytes(seqs, ple_layout);
         }
     }
+    if (qwen4moe_ != nullptr) {
+        const auto& text = qwen4moe_->text_config();
+        shelf::qwen35moe::Qwen35MoeTextConfig grouped;
+        static_cast<shelf::qwen_hybrid::QwenHybridConfig&>(grouped) = text;
+        grouped.ffn.num_experts = text.ffn.num_experts;
+        grouped.ffn.num_experts_per_tok = text.ffn.num_experts_per_tok;
+        grouped.ffn.moe_intermediate_size = text.ffn.moe_intermediate_size;
+        grouped.ffn.shared_expert_intermediate_size = text.ffn.shared_expert_intermediate_size;
+        total += shelf::qwen35moe::moe_executor_grouped_bytes(grouped, max_batch_rows, tp_size);
+        const std::uint32_t seqs = static_cast<std::uint32_t>(
+            std::max<std::size_t>(1u, max_scheduled_requests));
+        const std::uint32_t ctx = static_cast<std::uint32_t>(
+            std::max<std::size_t>(1u, max_context_tokens));
+        const std::uint32_t attn_layers = static_cast<std::uint32_t>(
+            shelf::qwen_hybrid::count_layer_topology(text).attention_layers);
+        if (attn_layers != 0u) {
+            const std::uint32_t ratio = text.indexer.compress_ratio != 0u
+                ? static_cast<std::uint32_t>(text.indexer.compress_ratio)
+                : 1u;
+            const std::uint32_t blocks = (ctx + ratio - 1u) / ratio;
+            const auto qsa_layout = ::shelf::state::QsaKeyStatePoolLayout::make(
+                attn_layers, static_cast<std::uint32_t>(text.indexer.head_dim), ratio, blocks);
+            total += ::shelf::state::qsa_key_state_pool_bytes(seqs, qsa_layout).total();
+        }
+        const std::uint32_t ple_layers =
+            static_cast<std::uint32_t>(text.ple.layer_ids.size());
+        if (ple_layers != 0u) {
+            const auto ple_layout = ::shelf::state::PleConvStatePoolLayout::make(
+                ple_layers, static_cast<std::uint32_t>(text.hc_count * text.hidden_size));
+            total += ::shelf::state::ple_conv_state_pool_bytes(seqs, ple_layout);
+        }
+    }
     return total;
 }
 
 std::size_t LoadedModel::prefix_capture_state_bytes(std::size_t capture_slots,
                                                     std::size_t max_context_tokens) const {
-    if (qsa_ == nullptr) return 0u;
-    return shelf::qwen35qsa::qwen35qsa_prefix_capture_bytes(
-        qsa_->text_config(), static_cast<std::uint32_t>(max_context_tokens), capture_slots);
+    return 0u;
 }
 
 Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
@@ -452,8 +490,11 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
         resolved.rope_profiles = {local, full};
         return shelf::qwen35::plan_executor(std::move(input), max_sequences, resolved);
     }
+    if (qwen4moe_ != nullptr) {
+        return shelf::qwen4moe::plan_model_executor(*qwen4moe_, max_sequences, config);
+    }
     if (qwen4exp_ != nullptr) {
-        auto plan_res = plan_qwen4exp_model_executor(*qwen4exp_, max_sequences, config);
+        auto plan_res = shelf::qwen4exp::plan_qwen4exp_model_executor(*qwen4exp_, max_sequences, config);
         if (!plan_res.ok()) return plan_res.status();
         shelf::qwen35::ExecutorPlan plan = plan_res.release();
         if (moe_cache_ != nullptr) {
@@ -472,13 +513,6 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
         }
         return plan;
     }
-    if (qsa_ != nullptr) {
-        if (config.tp != nullptr && config.tp->tp_size > 1u) {
-            return Status::unsupported(
-                "qwen35qsa: tensor parallel is not implemented", __FILE__, __LINE__);
-        }
-        return shelf::qwen35qsa::plan_qwen35qsa_model_executor(*qsa_, max_sequences, config);
-    }
     shelf::qwen35::ExecutorConfig resolved = config;
     resolved.exl3_linear_shape = exl3_linear_shape();
     if (dense_ != nullptr) {
@@ -491,7 +525,7 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
             "expert range: the expert planes are not part of the matrix partition contract",
             __FILE__, __LINE__);
     }
-    return plan_moe_model_executor(*moe_, max_sequences, resolved);
+    return qwen35moe::plan_moe_model_executor(*moe_, max_sequences, resolved);
 }
 
 Result<shelf::qwen35::Executor> LoadedModel::create_executor_from_plan(
@@ -537,18 +571,20 @@ struct MtpExecutorTerms {
 MtpExecutorTerms mtp_executor_terms(const LoadedModel& model, std::size_t rows,
                                     std::uint32_t context_tokens) {
     MtpExecutorTerms terms;
-    if (model.qwen4exp_model() != nullptr) {
+    if (model.qwen4moe_model() != nullptr) {
+        const auto& q4m = *model.qwen4moe_model();
+        terms.token_row_intermediate =
+            q4m.text_config().ffn.shared_expert_intermediate_size;
+        terms.grouped_executor_bytes =
+            shelf::qwen4moe::mtp_grouped_executor_bytes(q4m, rows);
+        terms.exl3_linear_workspace = false;
+    } else if (model.qwen4exp_model() != nullptr) {
         const auto& q4 = *model.qwen4exp_model();
         terms.token_row_intermediate =
             q4.text_config().ffn.shared_expert_intermediate_size;
         terms.grouped_executor_bytes = shelf::qwen4exp::mtp_grouped_executor_bytes(
             q4.text_config(), rows, context_tokens);
         terms.exl3_linear_workspace = true;
-    } else if (model.qsa_model() != nullptr) {
-        terms.token_row_intermediate =
-            model.qsa_model()->text_config().ffn.intermediate_size;
-        terms.exl3_linear_workspace =
-            shelf::qwen35::uses_exl3_linear(model.qsa_model()->weights().backbone);
     } else if (model.moe_model() != nullptr) {
         const auto& moe = *model.moe_model();
         terms.token_row_intermediate = moe.text_config().ffn.shared_expert_intermediate_size;
@@ -567,14 +603,16 @@ MtpExecutorTerms mtp_executor_terms(const LoadedModel& model, std::size_t rows,
 
 bool LoadedModel::has_mtp_block() const noexcept {
     if (moe_ != nullptr) return moe_->weights().mtp.has_value();
+    if (qwen4moe_ != nullptr) return qwen4moe_->weights().mtp.present;
     if (qwen4exp_ != nullptr) return qwen4exp_->weights().mtp.present;
-    // Speculative decode is not wired for the sparse family yet: its state pool has to be
-    // rolled back with the KV cache when drafts are rejected.
-    if (qsa_ != nullptr) return false;
     return dense_ != nullptr && dense_->weights().mtp.present;
 }
 
 std::uint32_t LoadedModel::mtp_token_hidden_width() const noexcept {
+    if (qwen4moe_ != nullptr) {
+        const auto& text = qwen4moe_->text_config();
+        return static_cast<std::uint32_t>(text.hc_count * text.hidden_size);
+    }
     if (qwen4exp_ == nullptr) return 0u;
     const auto& text = qwen4exp_->text_config();
     return static_cast<std::uint32_t>(text.hc_count * text.hidden_size);
@@ -600,13 +638,23 @@ std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(
     if (!has_mtp_block()) return 0u;
     const auto requests = static_cast<std::uint32_t>(max_requests);
     const auto spec_rows = shelf::runtime::mtp::mtp_spec_rows(requests, options.num_drafts);
-    const std::size_t rows = qwen4exp_ != nullptr
+    const std::size_t rows = (qwen4exp_ != nullptr || qwen4moe_ != nullptr)
         ? std::max(options.max_batch_rows, spec_rows)
         : shelf::runtime::mtp::mtp_drafter_rows(options);
     const MtpExecutorTerms terms = mtp_executor_terms(*this, rows, options.max_seq_len + 1u);
     shelf::runtime::mtp::MtpDrafterConfig per_request = options;
     per_request.allocate_spec_buffers = false;
     shelf::weights::Exl3LinearShape shape;
+    if (qwen4moe_ != nullptr) {
+        const auto shared = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
+            hybrid_config(), per_request, terms.token_row_intermediate,
+            terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape,
+            requests);
+        const char* fused = std::getenv("SHELF_MTP_FUSED_VERIFY");
+        if (fused != nullptr && (*fused == '0' || *fused == '\0')) return shared;
+        return shared + shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
+            shelf::qwen35::make_qwen35_gdn_state_layout(hybrid_config()), spec_rows, requests);
+    }
     if (qwen4exp_ != nullptr) {
         shape = shelf::qwen4exp::mtp_exl3_linear_shape(qwen4exp_->weights());
         const auto shared = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
@@ -643,6 +691,18 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
     input.token_row_intermediate = terms.token_row_intermediate;
     input.grouped_executor_bytes = terms.grouped_executor_bytes;
 
+    if (qwen4moe_ != nullptr) {
+        shelf::qwen4exp::Qwen4ExpLowerOptions lower_options;
+        lower_options.max_context_tokens = options.max_seq_len + 1u;
+        auto lowered = shelf::qwen4_hybrid::lower_qwen4_mtp_to_primitives(
+            qwen4moe_->text_config(), qwen4moe_->weights(), lower_options);
+        if (!lowered.ok()) return lowered.status();
+        input.lowered = lowered.release();
+        input.hidden_width = static_cast<std::uint32_t>(
+            qwen4moe_->text_config().hc_count * qwen4moe_->text_config().hidden_size);
+        input.wide_hidden = true;
+        return input;
+    }
     if (qwen4exp_ != nullptr) {
         shelf::qwen4exp::Qwen4ExpLowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
