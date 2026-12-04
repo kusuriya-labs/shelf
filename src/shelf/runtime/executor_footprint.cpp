@@ -96,10 +96,14 @@ std::size_t executor_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig& t
     const std::size_t taps = config.target_hidden_tap_count;
     total += align_up((1u + taps) * rows * hidden * sizeof(bf16_t));
     if (config.emit_normed_token_hidden) {
-        total += align_up(rows * hidden * sizeof(bf16_t));
+        const std::size_t normed_width =
+            config.normed_token_hidden_width != 0u ? config.normed_token_hidden_width : hidden;
+        total += align_up(rows * normed_width * sizeof(bf16_t));
     }
     if (config.external_hidden_input) {
-        total += align_up(rows * hidden * sizeof(bf16_t));
+        const std::size_t ext_width =
+            config.external_hidden_width != 0u ? config.external_hidden_width : hidden;
+        total += align_up(rows * ext_width * sizeof(bf16_t));
     }
     if (config.external_mask_bytes != 0u) {
         total += align_up(rows * config.external_mask_bytes);

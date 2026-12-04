@@ -158,6 +158,20 @@ int main() {
     check(shelf::qwen35::program_set_needs_exl3_workspace(trellis),
           "trellis workspace when any bucket runs such a linear");
 
+    ExecutorConfig wide_hidden_cfg = exec_config(512u, 4u, 1u);
+    wide_hidden_cfg.external_hidden_input = true;
+    wide_hidden_cfg.emit_normed_token_hidden = true;
+    const std::size_t narrow_ext = qwen35_executor_reserve_bytes(
+        text, text.ffn.intermediate_size, wide_hidden_cfg, 1u, false);
+    wide_hidden_cfg.external_hidden_width = text.hidden_size * 4u;
+    wide_hidden_cfg.normed_token_hidden_width = text.hidden_size * 4u;
+    const std::size_t wide_ext = qwen35_executor_reserve_bytes(
+        text, text.ffn.intermediate_size, wide_hidden_cfg, 1u, false);
+    const std::size_t wide_delta =
+        2ull * 512ull * (text.hidden_size * 3u) * sizeof(shelf::bf16_t);
+    check(wide_ext == narrow_ext + wide_delta,
+          "external_hidden_width and normed_token_hidden_width scale wide residual buffers");
+
     if (g_fail != 0) {
         std::printf("executor footprint: failed=%d\n", g_fail);
         return 1;

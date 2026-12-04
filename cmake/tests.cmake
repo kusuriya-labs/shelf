@@ -99,6 +99,8 @@ target_include_directories(test_stdio_request_parse PRIVATE "${CMAKE_SOURCE_DIR}
 target_include_directories(test_stdio_request_parse SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 add_test(NAME test_server_arena_gib COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_arena_gib.py")
 set_tests_properties(test_server_arena_gib PROPERTIES LABELS "cpu;required")
+add_test(NAME test_qwen4_reasoning_codec COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_qwen4_reasoning_codec.py")
+set_tests_properties(test_qwen4_reasoning_codec PROPERTIES LABELS "cpu;required")
 
 shelf_add_test(NAME test_safetensors_writer SOURCE unit/test_safetensors_writer.cpp LABELS "cpu;required" LIBRARIES shelf_io)
 add_executable(test_inkling2_checkpoint "${_SHELF_TESTS_ROOT}/unit/test_inkling2_checkpoint.cpp")

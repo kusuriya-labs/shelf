@@ -114,7 +114,8 @@ def input_messages(value):
     return messages
 
 
-def parse_responses_request(body, *, inference_budget_tokens):
+def parse_responses_request(body, *, inference_budget_tokens,
+                            supported_efforts=None):
     allowed = {"model", "input", "instructions", "tools", "tool_choice", "max_output_tokens", "temperature", "top_p", "seed", "reasoning", "store", "metadata", "user", "parallel_tool_calls", "truncation", "include", "stream", "previous_response_id", "conversation", "text", "prompt_cache_key", "client_metadata", "ignore_eos"}
     if not isinstance(body, dict):
         raise OpenAIProtocolError("request body must be a JSON object")
@@ -209,7 +210,10 @@ def parse_responses_request(body, *, inference_budget_tokens):
     if body.get("user") is not None and not isinstance(body["user"], str):
         raise OpenAIProtocolError("user must be a string", param="user")
     try:
-        return parse_chat_request(chat, inference_budget_tokens=inference_budget_tokens)
+        kwargs = {"inference_budget_tokens": inference_budget_tokens}
+        if supported_efforts is not None:
+            kwargs["supported_efforts"] = supported_efforts
+        return parse_chat_request(chat, **kwargs)
     except OpenAIProtocolError as exc:
         if exc.param and exc.param.startswith("response_format"):
             exc.param = exc.param.replace("response_format.json_schema.schema", "text.format.schema", 1).replace("response_format", "text.format", 1)

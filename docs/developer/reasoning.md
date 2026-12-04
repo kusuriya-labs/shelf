@@ -21,13 +21,12 @@ HTTP request
 | 入力 | 既定 | 意味 |
 | --- | --- | --- |
 | `reserve_answer_tokens` | `true` | Shelf の Chat Completions 拡張。回答用の生成予算を予約するか |
-| `reasoning_effort` | `"xhigh"` | `low` / `medium` / `xhigh` のみ受理 |
-| `chat_template_kwargs.enable_thinking` | `true` | `false` で thinking 無効 |
+| `reasoning_effort` | `"xhigh"` | 既定は `low` / `medium` / `xhigh`。template が `low` / `high` / `xhigh` を持つ場合（Qwen4 等）は `"high"` も受理し `"medium"` は `"high"` へ写像する |
+| `chat_template_kwargs.enable_thinking` | `true` | `false` で thinking 無効（非 thinking 時は template に不要な `reasoning_effort` を渡さない） |
 | `chat_template_kwargs.preserve_thinking` | `true` | 履歴の reasoning を chat template へ渡すか |
 
 - `reserve_answer_tokens` は真偽値を受け付ける。他の型を指定すると HTTP 400 を返す。
-- `reasoning_effort` は受けた値をそのまま chat template へ渡す。`high` などを `xhigh` へ
-  読み替えない。
+- `reasoning_effort` は原則受けた値をそのまま chat template へ渡す。ただし loaded chat template の probe で `"high"` を受理し `"medium"` を受理しない場合（Qwen4）に限り、API 上 `"medium"` を受け付けて template へは `"high"` として渡す。Qwen3.8 のように `"high"` を受理しない template では `"high"` は HTTP 400 とし、`xhigh` へ読み替えない。
 - `reasoning_effort` の型不正、未対応値は HTTP 400（`param=reasoning_effort`、
   `code=unsupported_parameter`）。`null` は省略と同じである。
 - `chat_template_kwargs` は allow-list である。`enable_thinking` / `preserve_thinking` 以外の
@@ -55,8 +54,8 @@ HTTP request
 server は起動時に `codec.reasoning_capability()` で実ロード chat template を検査する。
 
 - thinking 有効の Prompt が `<think>` を含み close tag を含まないこと
-- thinking 無効の Prompt が close tag を含むこと
-- `low` / `medium` / `xhigh` の描画結果が同一でないこと
+- thinking 無効の Prompt（`enable_thinking=False`、非 thinking 用 effort 指定を含む）が close tag を含むこと
+- 候補 effort（`low` / `medium` / `high` / `xhigh`）のうち受理される effort の描画結果が 2 種類以上あり、同一でないこと
 
 満たさない場合は、reasoning 設定を無視して起動するのではなく、理由を stderr へ出して
 終了 code 2 で停止する。

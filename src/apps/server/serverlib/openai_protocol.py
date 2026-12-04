@@ -293,25 +293,28 @@ def _integer(body: dict, key: str, default: int | None, *, low: int | None = Non
     return value
 
 
-def parse_reasoning_effort(body: dict) -> tuple[str, bool]:
+def parse_reasoning_effort(
+    body: dict,
+    supported_efforts: tuple[str, ...] = REASONING_EFFORTS,
+) -> tuple[str, bool]:
     """Return ``(effort, explicitly_requested)``.
 
-    Only the three effort levels the Qwen3.8 chat template defines are accepted.
     An unsupported value is an error, never a silent fallback to the default.
     """
     value = body.get("reasoning_effort")
     if value is None:
         return DEFAULT_REASONING_EFFORT, False
+    expected = ", ".join(supported_efforts)
     if isinstance(value, bool) or not isinstance(value, str):
         raise OpenAIProtocolError(
-            "reasoning_effort must be one of low, medium, xhigh",
+            f"reasoning_effort must be one of {expected}",
             param="reasoning_effort",
             code="unsupported_parameter",
         )
-    if value not in REASONING_EFFORTS:
+    if value not in supported_efforts:
         raise OpenAIProtocolError(
             f"reasoning_effort={value!r} is not supported; "
-            "expected one of low, medium, xhigh",
+            f"expected one of {expected}",
             param="reasoning_effort",
             code="unsupported_parameter",
         )
@@ -422,7 +425,8 @@ def _validate_message_tool_calls(message: dict) -> list[dict]:
 
 def parse_chat_request(body: Any,
                        *,
-                       inference_budget_tokens: int = DEFAULT_MAX_NEW_TOKENS) -> ChatRequest:
+                       inference_budget_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+                       supported_efforts: tuple[str, ...] = REASONING_EFFORTS) -> ChatRequest:
     if not isinstance(body, dict):
         raise OpenAIProtocolError("request body must be a JSON object")
 
@@ -507,7 +511,8 @@ def parse_chat_request(body: Any,
     reserve_answer_tokens = body.get("reserve_answer_tokens", True)
     if not isinstance(reserve_answer_tokens, bool):
         raise OpenAIProtocolError("reserve_answer_tokens must be a boolean", param="reserve_answer_tokens")
-    reasoning_effort, effort_given = parse_reasoning_effort(body)
+    reasoning_effort, effort_given = parse_reasoning_effort(
+        body, supported_efforts=supported_efforts)
     if effort_given and not enable_thinking:
         raise OpenAIProtocolError(
             "reasoning_effort cannot be combined with "

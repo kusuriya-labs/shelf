@@ -19,9 +19,12 @@ from .codec import (
     reasoning_available,
     reasoning_capability,
     reasoning_close_ids,
+    resolve_reasoning_effort,
     split_generation,
     streaming_tool_calling_available,
     strip_tool_markup,
+    supported_reasoning_efforts,
+    accepted_reasoning_efforts,
     tool_calling_available,
 )
 from .reasoning import GenerationRegionParser, RegionDelta, RegionText
@@ -37,6 +40,7 @@ __all__ = [
     "RegionText",
     "ToolCallingUnavailable",
     "ToolParseError",
+    "accepted_reasoning_efforts",
     "decode_generated",
     "load_processor",
     "new_region_parser",
@@ -48,8 +52,10 @@ __all__ = [
     "reasoning_available",
     "reasoning_capability",
     "reasoning_close_ids",
+    "resolve_reasoning_effort",
     "split_generation",
     "streaming_tool_calling_available",
     "strip_tool_markup",
+    "supported_reasoning_efforts",
     "tool_calling_available",
 ]

@@ -345,7 +345,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
   target-only と同じ値を使う。
 - MTP KV は target KV とは別 pool である。容量計画は
   `mtp_batch_rank_state_reserve_bytes`（verify 行分の共有 history / compact log）と
-  `mtp_drafter_reserve_bytes`（split 時は全 rank、非 split 時は rank0 のみ）で行う。
+  `mtp_drafter_reserve_bytes`（split 時は全 rank、非 split 時は rank0 のみ）で行う。`--mtp-window > 0` 時は予約見積もりも `--mtp-window` / `--mtp-sink` の ring ページ数（`max_seq_len` 論理ページ上限でクランプ、`mtp_shared_draft_reserve_bytes` は `max_requests + 1` 倍）を反映する。
 - RotG4 target と併用した MTP KV は BF16 であり、target の descriptor を MTP block へ
   伝播しない。
 - qwen4exp の MTP block は serve の TP 分割では全 rank が持ち、単発生成では rank0 だけが

@@ -79,6 +79,8 @@ struct MtpReserveRequest {
     std::uint32_t max_seq_len = 0;
     std::uint32_t page_tokens = 16;
     std::uint32_t max_batch_rows = 0;
+    std::uint32_t window_tokens = 0;
+    std::uint32_t sink_tokens = 0;
     kernel::KVCacheDType kv_dtype = kernel::KVCacheDType::BF16;
     runtime::EffectiveRopeProfile rope_profile{};
 };

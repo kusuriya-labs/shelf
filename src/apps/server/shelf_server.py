@@ -279,7 +279,9 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
     try:
         body = await _read_json(request)
         chat = parse_chat_request(
-            body, inference_budget_tokens=service.inference_budget_ceiling)
+            body, inference_budget_tokens=service.inference_budget_ceiling,
+            supported_efforts=getattr(
+                service, "supported_reasoning_efforts", codec.REASONING_EFFORTS))
 
         if chat.model != service.model_name:
             raise OpenAIProtocolError(
@@ -325,7 +327,9 @@ async def handle_responses(request: web.Request) -> web.Response:
     try:
         body = await _read_json(request)
         chat = responses_protocol.parse_responses_request(
-            body, inference_budget_tokens=service.inference_budget_ceiling)
+            body, inference_budget_tokens=service.inference_budget_ceiling,
+            supported_efforts=getattr(
+                service, "supported_reasoning_efforts", codec.REASONING_EFFORTS))
         if chat.model != service.model_name:
             raise OpenAIProtocolError(
                 f"model not found: {chat.model}", param="model",
@@ -962,6 +966,9 @@ async def _serve(opts) -> int:
         supports_reasoning=not non_reasoning,
         vocab_size=(lambda config: config.get("text_config", config).get("vocab_size", 0))(
             json.loads((Path(opts.model_dir) / "config.json").read_text())),
+        supported_reasoning_efforts=(
+            codec.accepted_reasoning_efforts(processor)
+            if not non_reasoning and not is_hy4 else codec.REASONING_EFFORTS),
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:
@@ -1013,11 +1020,13 @@ async def _serve(opts) -> int:
         "reasoning": {
             "enabled": bool(reasoning_capability["thinking"]),
             "default_enable_thinking": bool(reasoning_capability["thinking"]),
-            "default_reasoning_effort": (codec.DEFAULT_REASONING_EFFORT
-                                         if reasoning_capability["thinking"] else None),
+            "default_reasoning_effort": (
+                reasoning_capability.get("default_effort", codec.DEFAULT_REASONING_EFFORT)
+                if reasoning_capability["thinking"] else None),
             "default_preserve_thinking": bool(reasoning_capability["thinking"]),
-            "reasoning_efforts": (list(codec.REASONING_EFFORTS)
-                                  if reasoning_capability["thinking"] else []),
+            "reasoning_efforts": (
+                list(reasoning_capability.get("efforts") or codec.REASONING_EFFORTS)
+                if reasoning_capability["thinking"] else []),
         },
     }
 
@@ -1068,7 +1077,7 @@ async def _serve(opts) -> int:
         _log(_banner("Reasoning:",
                      f"enabled (thinking on, effort "
                      f"{server_meta['reasoning']['default_reasoning_effort']}, preserve_thinking on)"))
-        _log(_banner("Efforts:", ", ".join(codec.REASONING_EFFORTS)))
+        _log(_banner("Efforts:", ", ".join(server_meta["reasoning"]["reasoning_efforts"])))
     else:
         _log(_banner("Reasoning:", "disabled"))
     _log("")

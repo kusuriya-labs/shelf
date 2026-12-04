@@ -140,7 +140,8 @@ class ChatService:
                  large_context_tokens: int = 0,
                  large_context_inference_budget_tokens: int = 0,
                  reasoning_close_token: int = -1, vocab_size: int = 0,
-                 supports_reasoning: bool = True, prompt_processor=None):
+                 supports_reasoning: bool = True, prompt_processor=None,
+                 supported_reasoning_efforts: Optional[tuple[str, ...]] = None):
         self._processor = processor
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
         self._prepare_lock = threading.Lock()
@@ -153,6 +154,11 @@ class ChatService:
             large_context_inference_budget_tokens)
         self._reasoning_close_token = reasoning_close_token
         self._supports_reasoning = bool(supports_reasoning)
+        self._supported_reasoning_efforts = (
+            tuple(supported_reasoning_efforts)
+            if supported_reasoning_efforts is not None
+            else codec.REASONING_EFFORTS
+        )
         from .structured_output import GrammarFactory
         self._grammar_factory = GrammarFactory(self._prompt_processor, vocab_size)
 
@@ -180,6 +186,10 @@ class ChatService:
     @property
     def reasoning_close_token(self) -> int:
         return self._reasoning_close_token
+
+    @property
+    def supported_reasoning_efforts(self) -> tuple[str, ...]:
+        return self._supported_reasoning_efforts
 
     def inference_budget_for(self, prompt_tokens: int) -> int:
         if (self._large_context_inference_budget_tokens > 0 and
@@ -236,7 +246,8 @@ class ChatService:
                 messages,
                 tools=tools,
                 enable_thinking=request.enable_thinking,
-                reasoning_effort=request.reasoning_effort,
+                reasoning_effort=(request.reasoning_effort
+                                  if request.enable_thinking else None),
                 preserve_thinking=request.preserve_thinking,
                 template_kwargs=template_kwargs,
             )

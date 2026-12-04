@@ -202,6 +202,8 @@ std::size_t mtp_batch_reserve_bytes(
     options.max_seq_len = config.max_seq_len;
     options.page_tokens = config.page_tokens;
     options.max_batch_rows = config.max_batch_rows;
+    options.window_tokens = config.window_tokens;
+    options.sink_tokens = config.sink_tokens;
     options.kv_dtype = config.kv_dtype;
     if (model.qwen4exp_model() != nullptr && !model.qwen4exp_model()->weights().mtp.present) {
         return std::size_t{0};
@@ -262,6 +264,8 @@ std::size_t mtp_drafter_reserve_bytes(const LoadedModel& model,
     options.max_seq_len = request.max_seq_len;
     options.page_tokens = request.page_tokens;
     options.max_batch_rows = request.max_batch_rows;
+    options.window_tokens = request.window_tokens;
+    options.sink_tokens = request.sink_tokens;
     options.kv_dtype = request.kv_dtype;
     options.rope_profile = request.rope_profile;
     if (batched) {

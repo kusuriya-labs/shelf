@@ -668,6 +668,8 @@ std::size_t ComputeSession::drafter_reserve_bytes(
         mtp_request.page_tokens = state.config_.page_tokens;
         mtp_request.max_batch_rows = std::min(
             state.exec_max_tokens_, models::max_mtp_prefill_rows());
+        mtp_request.window_tokens = state.config_.mtp_window;
+        mtp_request.sink_tokens = state.config_.mtp_sink;
         mtp_request.kv_dtype =
             state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
                 ? kernel::KVCacheDType::BF16 : state.config_.kv_cache_dtype;
@@ -940,6 +942,8 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.mtp_batch.max_seq_len = state.config_.max_seq_len;
         tp_config.mtp_batch.page_tokens = state.config_.page_tokens;
         tp_config.mtp_batch.max_batch_rows = max_batch_rows;
+        tp_config.mtp_batch.window_tokens = state.config_.mtp_window;
+        tp_config.mtp_batch.sink_tokens = state.config_.mtp_sink;
         tp_config.mtp_batch.kv_dtype =
             state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
                 ? kernel::KVCacheDType::BF16 : state.config_.kv_cache_dtype;

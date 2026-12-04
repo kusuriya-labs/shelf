@@ -539,11 +539,10 @@ uint32_t draft_ring_pages(const MtpDrafterConfig& options) noexcept {
     if (options.window_tokens == 0u || options.page_tokens == 0u) return 0u;
     const uint64_t tokens = static_cast<uint64_t>(options.sink_tokens) +
                             options.window_tokens + options.num_drafts + 1u;
-    const uint32_t ring = static_cast<uint32_t>(ceil_div_u32(
-                              static_cast<uint32_t>(tokens), options.page_tokens)) + 1u;
+    const uint64_t ring64 = (tokens + options.page_tokens - 1u) / options.page_tokens + 1u;
     const uint32_t logical =
         ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
-    return ring < logical ? ring : logical;
+    return ring64 < logical ? static_cast<uint32_t>(ring64) : logical;
 }
 
 uint32_t draft_mask_bytes(uint32_t max_seq_len) noexcept {
@@ -876,6 +875,8 @@ std::size_t mtp_drafter_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig
         static_cast<uint32_t>(mtp.num_key_value_heads),
         static_cast<uint32_t>(mtp.attention_head_dim), options.kv_dtype) *
         static_cast<std::size_t>(pages);
+    const std::size_t slot_pool =
+        ((static_cast<std::size_t>(full_pages) * sizeof(std::uint32_t) + 255u) / 256u) * 256u;
 
     ExecutorConfig executor_config;
     executor_config.max_batch_rows = mtp_drafter_rows(options);
@@ -904,7 +905,7 @@ std::size_t mtp_drafter_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig
             (vdim + qkdim + gdn.num_v_heads) * sizeof(float);
     }
     constexpr std::size_t kMargin = 64ull * 1024ull * 1024ull;
-    return kv + executor + history + compact + kMargin;
+    return kv + slot_pool + executor + history + compact + kMargin;
 }
 
 std::size_t mtp_shared_draft_reserve_bytes(
@@ -925,11 +926,17 @@ std::size_t mtp_shared_draft_reserve_bytes(
         ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
     const uint32_t ring = draft_ring_pages(options);
     const uint32_t pages = ring != 0u ? ring : full_pages;
+    const uint32_t ring_scale = ring != 0u ? max_requests + 1u : max_requests;
     const std::size_t kv = state::PagedKVPool::page_bytes(
         options.page_tokens, kMtpKvLayers,
         static_cast<uint32_t>(mtp.num_key_value_heads),
         static_cast<uint32_t>(mtp.attention_head_dim), options.kv_dtype) *
-        static_cast<std::size_t>(pages) * static_cast<std::size_t>(max_requests);
+        static_cast<std::size_t>(pages) * static_cast<std::size_t>(ring_scale);
+    const std::size_t slot_pool =
+        ((static_cast<std::size_t>(max_requests) * full_pages * sizeof(std::uint32_t) +
+          255u) /
+         256u) *
+        256u;
 
     ExecutorConfig executor_config;
     const uint32_t batch_rows = max_requests * (options.num_drafts + 1u);
@@ -938,13 +945,14 @@ std::size_t mtp_shared_draft_reserve_bytes(
     executor_config.max_scheduled_requests = max_requests;
     executor_config.max_scheduled_output_rows = max_requests;
     executor_config.external_hidden_input = true;
+    executor_config.external_mask_bytes = draft_mask_bytes(options.max_seq_len);
     executor_config.exl3_linear_shape = exl3_linear_shape;
     const std::size_t executor = executor_reserve_bytes(
         mtp, token_row_intermediate, executor_config, 1u, exl3_linear_workspace) +
         grouped_executor_bytes;
 
     constexpr std::size_t kMargin = 64ull * 1024ull * 1024ull;
-    return kv + executor + kMargin;
+    return kv + slot_pool + executor + kMargin;
 }
 
 Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(

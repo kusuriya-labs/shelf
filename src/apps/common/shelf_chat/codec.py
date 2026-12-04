@@ -39,6 +39,9 @@ __all__ = [
     "probe_reasoning",
     "reasoning_available",
     "reasoning_capability",
+    "supported_reasoning_efforts",
+    "accepted_reasoning_efforts",
+    "resolve_reasoning_effort",
     "reasoning_close_ids",
     "new_region_parser",
     "split_generation",
@@ -52,6 +55,7 @@ REASONING = reasoning.REASONING
 
 REASONING_EFFORTS = ("low", "medium", "xhigh")
 DEFAULT_REASONING_EFFORT = "xhigh"
+_CANDIDATE_REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
 
 
 class ToolParseError(RuntimeError):
@@ -140,7 +144,7 @@ def prompt_ids(
     messages: list[dict],
     tools: Optional[list[dict]] = None,
     enable_thinking: bool = True,
-    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     preserve_thinking: bool = True,
     template_kwargs: Optional[dict[str, Any]] = None,
 ) -> list[int]:
@@ -158,19 +162,38 @@ def prompt_ids(
 
 
 def _render(processor, messages, tools, enable_thinking, add_generation_prompt,
-            reasoning_effort, preserve_thinking, template_kwargs=None):
+            reasoning_effort, preserve_thinking, template_kwargs=None,
+            *, map_effort: bool = True):
     kwargs: dict[str, Any] = {
         "tokenize": True,
         "add_generation_prompt": add_generation_prompt,
         "enable_thinking": enable_thinking,
-        "reasoning_effort": reasoning_effort,
         "preserve_thinking": preserve_thinking,
     }
+    explicit_effort = bool(template_kwargs and "reasoning_effort" in template_kwargs)
+    if not explicit_effort:
+        if enable_thinking:
+            effective_effort = (
+                resolve_reasoning_effort(
+                    processor, reasoning_effort, enable_thinking=True)
+                if map_effort else reasoning_effort
+            )
+            if effective_effort is not None:
+                kwargs["reasoning_effort"] = effective_effort
+        elif reasoning_effort == "off":
+            kwargs["reasoning_effort"] = "off"
     if tools is not None:
         kwargs["tools"] = tools
     if template_kwargs:
         kwargs.update(template_kwargs)
-    ids = processor.apply_chat_template(messages, **kwargs)
+    try:
+        ids = processor.apply_chat_template(messages, **kwargs)
+    except Exception:
+        if not enable_thinking and not explicit_effort and "reasoning_effort" not in kwargs:
+            kwargs["reasoning_effort"] = "off"
+            ids = processor.apply_chat_template(messages, **kwargs)
+        else:
+            raise
     return _flatten_ids(ids)
 
 
@@ -179,21 +202,46 @@ def decode_generated(processor, generated_ids: Iterable[int]) -> str:
     return processor.decode(list(generated_ids), skip_special_tokens=True)
 
 
+def _decode_raw(processor, generated_ids: Iterable[int]) -> str:
+    try:
+        return processor.decode(list(generated_ids), skip_special_tokens=False)
+    except TypeError:
+        return processor.decode(list(generated_ids))
+
+
 def _tokenizer(processor):
     return getattr(processor, "tokenizer", processor)
 
 
+def _render_probe_thinking(processor, messages: list[dict]) -> list[int]:
+    for candidate in (DEFAULT_REASONING_EFFORT, None, *_CANDIDATE_REASONING_EFFORTS):
+        try:
+            return _render(
+                processor, messages, None, True, True,
+                candidate, True, map_effort=False)
+        except Exception:  # noqa: BLE001 - try next candidate effort
+            continue
+    return _render(
+        processor, messages, None, True, True,
+        DEFAULT_REASONING_EFFORT, True, map_effort=False)
+
+
 def _tag_ids_from_prompt(processor, text: str, *, thinking: bool) -> tuple[int, ...]:
     """Find the token span the chat template itself uses for ``text``."""
-    ids = prompt_ids(
-        processor, [{"role": "user", "content": "probe"}],
-        enable_thinking=thinking)
+    probe_messages = [{"role": "user", "content": "probe"}]
+    if thinking:
+        ids = _render_probe_thinking(processor, probe_messages)
+    else:
+        ids = _render(
+            processor, probe_messages, None, False, True,
+            None, True, map_effort=False)
     for width in range(1, 5):
         if width > len(ids):
             break
         for start in range(len(ids) - width + 1):
             window = ids[start:start + width]
-            if decode_generated(processor, window) == text:
+            if (decode_generated(processor, window) == text
+                    or _decode_raw(processor, window) == text):
                 return tuple(int(token) for token in window)
     return ()
 
@@ -213,7 +261,10 @@ def reasoning_close_ids(processor) -> tuple[int, ...]:
     if isinstance(ids, list) and ids and isinstance(ids[0], list):
         ids = ids[0]
     close = tuple(int(token) for token in ids) if ids else ()
-    if not close or decode_generated(processor, close) != _THINK_CLOSE:
+    if not close or (
+        decode_generated(processor, close) != _THINK_CLOSE
+        and _decode_raw(processor, close) != _THINK_CLOSE
+    ):
         close = _tag_ids_from_prompt(processor, _THINK_CLOSE, thinking=False)
     if not close:
         raise ToolCallingUnavailable(
@@ -450,7 +501,7 @@ def parse_answer(
 
 
 def probe_reasoning(processor) -> dict[str, Any]:
-    """Probe the loaded chat template for Qwen3.8 reasoning support.
+    """Probe the loaded chat template for reasoning support.
 
     A template that honours ``enable_thinking`` leaves the assistant turn inside
     ``<think>`` when thinking is enabled, and closes the block in the Prompt when
@@ -461,6 +512,8 @@ def probe_reasoning(processor) -> dict[str, Any]:
         "thinking": False,
         "effort": False,
         "close_token": -1,
+        "efforts": (),
+        "default_effort": DEFAULT_REASONING_EFFORT,
         "detail": "",
     }
 
@@ -473,8 +526,10 @@ def probe_reasoning(processor) -> dict[str, Any]:
         close_ids = reasoning_close_ids(processor)
         open_ids = _tag_ids_from_prompt(processor, _THINK_OPEN, thinking=True)
 
-        thinking_ids = prompt_ids(processor, messages, enable_thinking=True)
-        answer_ids = prompt_ids(processor, messages, enable_thinking=False)
+        thinking_ids = _render_probe_thinking(processor, messages)
+        answer_ids = _render(
+            processor, messages, None, False, True,
+            None, True, map_effort=False)
 
         def contains(ids, pattern) -> bool:
             width = len(pattern)
@@ -499,14 +554,30 @@ def probe_reasoning(processor) -> dict[str, Any]:
             note(f"reasoning close tag is {len(close_ids)} tokens; "
                  "the thinking budget cannot be enforced")
 
-        rendered = {}
-        for effort in REASONING_EFFORTS:
-            rendered[effort] = prompt_ids(
-                processor, messages, enable_thinking=True,
-                reasoning_effort=effort)
+        rendered: dict[str, list[int]] = {}
+        effort_errors: dict[str, str] = {}
+        for effort in _CANDIDATE_REASONING_EFFORTS:
+            try:
+                rendered[effort] = _render(
+                    processor, messages, None, True, True,
+                    effort, True, map_effort=False)
+            except Exception as exc:  # noqa: BLE001
+                effort_errors[effort] = str(exc)
+
+        accepted = tuple(rendered.keys())
         capability["effort"] = len({tuple(ids) for ids in rendered.values()}) > 1
-        if not capability["effort"]:
-            note("chat template ignores reasoning_effort")
+        if capability["effort"]:
+            capability["efforts"] = accepted
+            if DEFAULT_REASONING_EFFORT in accepted:
+                capability["default_effort"] = DEFAULT_REASONING_EFFORT
+            elif accepted:
+                capability["default_effort"] = accepted[-1]
+        else:
+            capability["efforts"] = ()
+            if not rendered and effort_errors:
+                note("; ".join(f"{k}: {v}" for k, v in effort_errors.items()))
+            else:
+                note("chat template ignores reasoning_effort")
     except Exception as exc:  # noqa: BLE001 - capability probe reports, never raises
         note(str(exc))
 
@@ -514,13 +585,7 @@ def probe_reasoning(processor) -> dict[str, Any]:
 
 
 def reasoning_available(processor) -> bool:
-    cached = getattr(processor, "_shelf_reasoning_capability", None)
-    if cached is None:
-        cached = probe_reasoning(processor)
-        try:
-            processor._shelf_reasoning_capability = cached
-        except Exception:  # noqa: BLE001 - best-effort cache only
-            pass
+    cached = reasoning_capability(processor)
     return bool(cached["thinking"] and cached["effort"])
 
 
@@ -533,3 +598,47 @@ def reasoning_capability(processor) -> dict[str, Any]:
         except Exception:  # noqa: BLE001 - best-effort cache only
             pass
     return cached
+
+
+def supported_reasoning_efforts(processor) -> tuple[str, ...]:
+    """Return the native thinking efforts accepted by ``processor``."""
+    return tuple(reasoning_capability(processor).get("efforts") or ())
+
+
+def accepted_reasoning_efforts(processor) -> tuple[str, ...]:
+    """Return OpenAI-API ``reasoning_effort`` values accepted for ``processor``.
+
+    Models such as Qwen4 accept ``("low", "high", "xhigh")`` natively and map
+    ``"medium"`` to ``"high"``, whereas Qwen3.8 accepts ``("low", "medium",
+    "xhigh")`` and rejects ``"high"``.
+    """
+    efforts = supported_reasoning_efforts(processor)
+    if not efforts:
+        return REASONING_EFFORTS
+    if "high" in efforts and "medium" not in efforts:
+        return tuple(
+            effort for effort in _CANDIDATE_REASONING_EFFORTS
+            if effort in efforts or effort == "medium"
+        )
+    return efforts
+
+
+def resolve_reasoning_effort(
+    processor,
+    reasoning_effort: Optional[str],
+    *,
+    enable_thinking: bool = True,
+) -> Optional[str]:
+    """Resolve one request effort value to the processor's native effort."""
+    if not enable_thinking:
+        return "off" if reasoning_effort == "off" else None
+    efforts = supported_reasoning_efforts(processor)
+    if reasoning_effort is None:
+        cap = reasoning_capability(processor)
+        return str(cap.get("default_effort") or DEFAULT_REASONING_EFFORT)
+    if efforts:
+        if reasoning_effort in efforts:
+            return reasoning_effort
+        if reasoning_effort == "medium" and "high" in efforts:
+            return "high"
+    return reasoning_effort

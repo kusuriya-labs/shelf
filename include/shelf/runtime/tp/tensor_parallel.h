@@ -79,6 +79,8 @@ struct MtpBatchReserveConfig {
     std::uint32_t max_seq_len = 0;
     std::uint32_t page_tokens = 0;
     std::uint32_t max_batch_rows = 0;
+    std::uint32_t window_tokens = 0;
+    std::uint32_t sink_tokens = 0;
     KVCacheDType kv_dtype = KVCacheDType::BF16;
     std::uint32_t max_requests = 0;
 };
