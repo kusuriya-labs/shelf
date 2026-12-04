@@ -1,7 +1,9 @@
 #include <shelf/runtime/memory_plan.h>
+#include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <cstdint>
 #include <cstdio>
+#include <type_traits>
 #include <string>
 
 namespace rt = shelf::runtime;
@@ -468,6 +470,40 @@ int main() {
             check(clamped.value().reserve.mtp == in.draft_runtime_bytes,
                   "the mtp slice is clamped to the draft runtime");
         }
+    }
+
+    // M19: one report type for Single and TP. The TP rank plan is the same contract, and a
+    // per-rank report keeps the per-rank arena capacity while carrying the shared terms.
+    {
+        static_assert(std::is_same_v<rt::TpRankMemoryPlan, rt::MemoryPlanReport>,
+                      "TP rank plan is the same report type as the single-GPU plan");
+
+        rt::MemoryPlanReport rank;
+        rank.target_weights = 1000u;
+        rank.draft_weights = 200u;
+        rank.draft_runtime = 300u;
+        rank.draft_runtime_mtp = 120u;
+        rank.workspace = 400u;
+        rank.kv = 500u;
+        rank.kv_tokens = 32u;
+        rank.prefix_state = 600u;
+        rank.prefix_capture = 60u;
+        rank.prefix_enabled = true;
+
+        check(rank.prefix_bytes() == 660u, "prefix bytes is the state plus capture");
+        check(rank.required_bytes() == 1000u + 200u + 300u + 400u + 500u + 660u,
+              "required bytes sums the report terms once each");
+        check(rank.draft_runtime_mtp <= rank.draft_runtime,
+              "the mtp slice never exceeds the draft runtime");
+
+        const auto shared = rt::make_memory_plan_report(rank, 100000u, 99000u, true);
+        check(shared.arena_capacity == 100000u, "the shared report takes the rank arena");
+        check(shared.available_bytes == 99000u, "the shared report takes the available bytes");
+        check(shared.auto_mode, "the shared report takes the mode");
+        check(shared.left_bytes == 100000u - rank.required_bytes(),
+              "the derived left matches capacity minus required");
+        check(shared.required_bytes() == rank.required_bytes(),
+              "the shared report keeps the same required bytes");
     }
 
     std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");

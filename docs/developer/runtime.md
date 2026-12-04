@@ -269,6 +269,11 @@ auto decision = shelf::runtime::plan_memory_budget(inputs, topology);
 示す。住居済みの `target weights` / `draft weights` は `arena_used` に含まれ、予約へ
 再加算しない。
 
+`MEMORY_PLAN mode=...` の表は `runtime::MemoryPlanReport` と
+`runtime::print_memory_plan` が唯一の実装である。Single のエンジン内型と TP の
+`TpRankMemoryPlan` はこの型の別名であり、`required` / `left` / `prefix cache` の
+計算式を経路ごとに持たない。
+
 分散実行では `topology_capacity` が各 rank / stage の usable 容量を突き合わせ、共有できる
 容量を最小値として返す。usable tokens が物理 pages（sink page を除く）と一致しない member は
 `invalid_state` で拒否する。PP の後続 stage は stage 0 の page 数を引き継ぎ、

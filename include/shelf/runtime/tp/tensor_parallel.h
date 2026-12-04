@@ -8,6 +8,7 @@
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/parallel/tensor_parallel_context.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/runtime/dflash2_reserve.h>
@@ -121,22 +122,9 @@ struct TpRankRuntimeConfig {
     MtpBatchReserveConfig mtp_batch;
 };
 
-// What one rank's arena held when the rank sized its KV pool. The single-device runtime
-// reports the same breakdown, so a tensor-parallel launch can account for every rank.
-struct TpRankMemoryPlan {
-    std::size_t target_weights = 0;
-    std::size_t draft_weights = 0;
-    std::size_t drafter_runtime = 0;
-    std::size_t workspace = 0;
-    std::size_t kv = 0;
-    std::uint32_t kv_tokens = 0;
-    std::size_t prefix = 0;
-    // The prefix state split, so a log can show the checkpoint store and the capture state.
-    std::size_t prefix_state = 0;
-    std::size_t prefix_capture = 0;
-    // The MTP fused-verify batch state inside `drafter_runtime`, so a log can show it.
-    std::size_t mtp = 0;
-};
+// One rank's memory plan. It is the same report the single-device runtime prints, so a
+// tensor-parallel launch accounts for every rank through one contract.
+using TpRankMemoryPlan = MemoryPlanReport;
 
 class TpRankRuntime {
 public:

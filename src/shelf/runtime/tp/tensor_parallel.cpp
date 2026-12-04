@@ -215,7 +215,6 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
                 : rank->model_->executor_state_reserve_bytes(
                       prefix_config.capture_slots);
         reserved += capture_state;
-        plan.prefix = prefix_bytes.total() + capture_state;
         plan.prefix_state = prefix_bytes.total();
         plan.prefix_capture = capture_state;
         std::fprintf(stderr, "MEMORY_PLAN tp rank %u weights: %s\n", config.tp_rank,
@@ -273,7 +272,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             }
         }
         reserved += footprint.total() + tp_proposal_bytes;
-        plan.drafter_runtime = footprint.total() - footprint.draft_weights +
+        plan.draft_runtime = footprint.total() - footprint.draft_weights +
             tp_proposal_bytes;
         std::fprintf(stderr,
                      "MEMORY_PLAN tp drafter: weights %s scratch %s spec batch %s "
@@ -290,8 +289,8 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             *rank->model_, rank->model_->mtp_draft_geometry(), config.mtp_batch,
             gdn_layout, config.tp_rank);
         reserved += batch_bytes;
-        plan.drafter_runtime += batch_bytes;
-        plan.mtp += batch_bytes;
+        plan.draft_runtime += batch_bytes;
+        plan.draft_runtime_mtp += batch_bytes;
         std::fprintf(stderr,
                      "MEMORY_PLAN tp mtp batch reserve: %s (%u slots)\n",
                      gpu::format_gib(batch_bytes).c_str(),
@@ -302,9 +301,9 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
                  "draft=%s total=%s\n",
                  static_cast<unsigned>(config.tp_rank),
                  gpu::format_gib(plan.workspace).c_str(),
-                 gpu::format_gib(plan.prefix).c_str(),
+                 gpu::format_gib(plan.prefix_bytes()).c_str(),
                  gpu::format_gib(plan.prefix_capture).c_str(),
-                 gpu::format_gib(plan.drafter_runtime).c_str(),
+                 gpu::format_gib(plan.draft_runtime).c_str(),
                  gpu::format_gib(reserved).c_str());
     std::fprintf(stderr,
                  "MEMORY_PLAN tp rank %u kv budget: free_after_weights=%s reserve=%s "
@@ -329,10 +328,10 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     budget_inputs.arena_used = rank->arena_->used();
     budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
     budget_inputs.explicit_workspace_reserve = config.working_set_reserve_bytes;
-    budget_inputs.prefix_bytes = plan.prefix;
+    budget_inputs.prefix_bytes = plan.prefix_bytes();
     budget_inputs.prefix_capture_bytes = plan.prefix_capture;
-    budget_inputs.draft_runtime_bytes = plan.drafter_runtime;
-    budget_inputs.mtp_reserve_bytes = plan.mtp;
+    budget_inputs.draft_runtime_bytes = plan.draft_runtime;
+    budget_inputs.mtp_reserve_bytes = plan.draft_runtime_mtp;
     budget_inputs.page_tokens = config.page_tokens;
     budget_inputs.num_attention_layers = attention_layers;
     budget_inputs.kv_heads = local_kv_heads;

@@ -162,5 +162,45 @@ Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_p
                              kernel::KVCacheDType dtype,
                              kernel::RotG4KVCacheFormat rotg4_format);
 
+// The one memory-plan report Single, TP and PP print. It is the only type that carries the
+// log breakdown: the previous engine-local struct and the TP rank struct duplicated it.
+struct MemoryPlanReport {
+    bool auto_mode = false;
+    std::size_t available_bytes = 0;
+    std::size_t arena_capacity = 0;
+    // Bytes already resident when the snapshot was taken.
+    std::size_t target_weights = 0;
+    std::size_t draft_weights = 0;
+    // Bytes reserved after the snapshot.
+    std::size_t draft_runtime = 0;
+    // The MTP slice of `draft_runtime`; a display split, never added again.
+    std::size_t draft_runtime_mtp = 0;
+    std::size_t workspace = 0;
+    std::size_t kv = 0;
+    std::uint32_t kv_tokens = 0;
+    std::size_t prefix_state = 0;
+    std::size_t prefix_capture = 0;
+    bool prefix_enabled = false;
+    bool measured_left = false;
+    std::size_t left_bytes = 0;
+
+    [[nodiscard]] std::size_t prefix_bytes() const noexcept {
+        return prefix_state + prefix_capture;
+    }
+    [[nodiscard]] std::size_t required_bytes() const noexcept {
+        return target_weights + draft_weights + draft_runtime + workspace + kv + prefix_bytes();
+    }
+};
+
+// Moves a rank's resolved report into a shared one, keeping the per-rank free space measured
+// at that rank's arena.
+MemoryPlanReport make_memory_plan_report(const MemoryPlanReport& rank_report,
+                                         std::size_t arena_capacity,
+                                         std::size_t available_bytes,
+                                         bool auto_mode);
+
+// Prints the breakdown to stderr. `scope` is the suffix of the heading (" tp=2 rank=0").
+void print_memory_plan(const MemoryPlanReport& report, const char* scope = "");
+
 }  // namespace runtime
 }  // namespace shelf

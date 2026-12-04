@@ -1,6 +1,9 @@
 #include <shelf/runtime/memory_plan.h>
 
+#include <shelf/core/memory/size_format.h>
+
 #include <algorithm>
+#include <cstdio>
 #include <string>
 
 namespace shelf {
@@ -178,6 +181,57 @@ Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_p
             __LINE__);
     }
     return Status::make_ok();
+}
+
+MemoryPlanReport make_memory_plan_report(const MemoryPlanReport& rank_report,
+                                         std::size_t arena_capacity,
+                                         std::size_t available_bytes,
+                                         bool auto_mode) {
+    MemoryPlanReport report = rank_report;
+    report.arena_capacity = arena_capacity;
+    report.available_bytes = available_bytes;
+    report.auto_mode = auto_mode;
+    report.measured_left = true;
+    report.left_bytes = arena_capacity > report.required_bytes()
+        ? arena_capacity - report.required_bytes()
+        : 0u;
+    return report;
+}
+
+void print_memory_plan(const MemoryPlanReport& report, const char* scope) {
+    const std::size_t required = report.required_bytes();
+    const std::size_t derived_left = report.arena_capacity > required
+        ? report.arena_capacity - required
+        : 0;
+    const std::size_t left = report.measured_left ? report.left_bytes : derived_left;
+    const char* zero = "0.00 GiB";
+    std::fprintf(stderr,
+                 "MEMORY_PLAN mode=%s%s\n"
+                 "  target weights    %s\n"
+                 "  draft weights     %s\n"
+                 "  drafter runtime   %s\n"
+                 "  runtime workspace %s\n"
+                 "  KV budget         %s (%u tokens)\n"
+                 "  prefix cache      %s (state %s + capture %s)\n"
+                 "  ------------------------------\n"
+                 "  required          %s\n"
+                 "  available         %s\n"
+                 "  arena capacity    %s\n"
+                 "  left              %s\n",
+                 report.auto_mode ? "auto" : "fixed", scope,
+                 gpu::format_gib(report.target_weights).c_str(),
+                 gpu::format_gib(report.draft_weights).c_str(),
+                 gpu::format_gib(report.draft_runtime).c_str(),
+                 gpu::format_gib(report.workspace).c_str(),
+                 gpu::format_gib(report.kv).c_str(), report.kv_tokens,
+                 report.prefix_enabled ? gpu::format_gib(report.prefix_bytes()).c_str() : zero,
+                 report.prefix_enabled ? gpu::format_gib(report.prefix_state).c_str() : zero,
+                 report.prefix_enabled ? gpu::format_gib(report.prefix_capture).c_str() : zero,
+                 gpu::format_gib(required).c_str(),
+                 gpu::format_gib(report.available_bytes).c_str(),
+                 gpu::format_gib(report.arena_capacity).c_str(),
+                 gpu::format_gib(left).c_str());
+    std::fflush(stderr);
 }
 
 }  // namespace runtime

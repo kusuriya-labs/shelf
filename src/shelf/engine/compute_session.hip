@@ -44,60 +44,7 @@ uint32_t ceil_div(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;
 }
 
-struct MemoryPlan {
-    bool auto_mode = false;
-    std::size_t available_bytes = 0;
-    std::size_t arena_capacity = 0;
-    std::size_t target_weights = 0;
-    std::size_t draft_weights = 0;
-    std::size_t drafter_runtime = 0;
-    std::size_t workspace = 0;
-    std::size_t kv = 0;
-    std::size_t prefix = 0;
-    std::size_t prefix_state = 0;
-    std::size_t prefix_capture = 0;
-    uint32_t kv_tokens = 0;
-    bool prefix_enabled = false;
-    bool measured_left = false;
-    std::size_t left_bytes = 0;
-};
-
-void print_memory_plan(const MemoryPlan& plan, const char* scope = "") {
-    const std::size_t required = plan.target_weights + plan.draft_weights +
-        plan.drafter_runtime + plan.workspace + plan.kv + plan.prefix;
-    const std::size_t derived_left = plan.arena_capacity > required
-        ? plan.arena_capacity - required
-        : 0;
-    const std::size_t left = plan.measured_left ? plan.left_bytes : derived_left;
-    fprintf(stderr,
-            "MEMORY_PLAN mode=%s%s\n"
-            "  target weights    %s\n"
-            "  draft weights     %s\n"
-            "  drafter runtime   %s\n"
-            "  runtime workspace %s\n"
-            "  KV budget         %s (%u tokens)\n"
-            "  prefix cache      %s (state %s + capture %s)\n"
-            "  ------------------------------\n"
-            "  required          %s\n"
-            "  available         %s\n"
-            "  arena capacity    %s\n"
-            "  left              %s\n",
-            plan.auto_mode ? "auto" : "fixed",
-            scope,
-            gpu::format_gib(plan.target_weights).c_str(),
-            gpu::format_gib(plan.draft_weights).c_str(),
-            gpu::format_gib(plan.drafter_runtime).c_str(),
-            gpu::format_gib(plan.workspace).c_str(),
-            gpu::format_gib(plan.kv).c_str(), plan.kv_tokens,
-            plan.prefix_enabled ? gpu::format_gib(plan.prefix).c_str() : "0.00 GiB",
-            plan.prefix_enabled ? gpu::format_gib(plan.prefix_state).c_str() : "0.00 GiB",
-            plan.prefix_enabled ? gpu::format_gib(plan.prefix_capture).c_str() : "0.00 GiB",
-            gpu::format_gib(required).c_str(),
-            gpu::format_gib(plan.available_bytes).c_str(),
-            gpu::format_gib(plan.arena_capacity).c_str(),
-            gpu::format_gib(left).c_str());
-    fflush(stderr);
-}
+using MemoryPlan = runtime::MemoryPlanReport;
 
 void print_host_memory(const std::vector<std::size_t>& embeddings,
                        std::size_t ple_bytes, std::size_t offload_bytes,
@@ -518,11 +465,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         plan.arena_capacity = state.arena_->capacity();
         plan.target_weights = used_after_weights;
         plan.draft_weights = state.config_.draft_bytes;
-        plan.drafter_runtime = drafter_runtime_bytes;
+        plan.draft_runtime = drafter_runtime_bytes;
         plan.workspace = state.config_.working_set_reserve_bytes;
         plan.kv = kv_bytes;
         plan.kv_tokens = kv_tokens;
-        plan.prefix = prefix_bytes.total() + prefix_capture_bytes;
         plan.prefix_state = prefix_bytes.total();
         plan.prefix_capture = prefix_capture_bytes;
         plan.prefix_enabled = state.config_.prefix_cache;
@@ -577,7 +523,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     auto budget_result =
         runtime::plan_memory_budget(budget_inputs, runtime::MemoryTopology::Single);
     if (!budget_result.ok()) {
-        print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
+        runtime::print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
         return budget_result.status();
     }
     const runtime::MemoryBudgetDecision& budget = budget_result.value();
@@ -653,7 +599,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         state.kv_pool_->reserved_bytes(), physical_capacity_tokens);
     final_plan.measured_left = true;
     final_plan.left_bytes = state.arena_->capacity() - state.arena_->used();
-    print_memory_plan(final_plan);
+    runtime::print_memory_plan(final_plan);
 
     const models::HostMemoryBytes host_bytes = state.model_->host_memory_bytes();
     print_host_memory({static_cast<std::size_t>(host_bytes.embedding)},
@@ -1009,23 +955,22 @@ Status ComputeSession::initialize_tensor_parallel() {
         runtime::TpRankRuntime& rank =
             state.tp_coordinator_->rank(static_cast<std::size_t>(r));
         const runtime::TpRankMemoryPlan& rank_plan = rank.memory_plan();
-        MemoryPlan plan;
-        plan.auto_mode = state.auto_arena_;
-        plan.available_bytes = state.startup_available_bytes_;
-        plan.arena_capacity = rank.arena().capacity();
+        MemoryPlan plan = runtime::make_memory_plan_report(
+            rank_plan, rank.arena().capacity(), state.startup_available_bytes_,
+            state.auto_arena_);
         plan.target_weights = rank_plan.target_weights;
         plan.draft_weights = rank_plan.draft_weights;
-        plan.drafter_runtime = rank_plan.drafter_runtime;
+        plan.draft_runtime = rank_plan.draft_runtime;
+        plan.draft_runtime_mtp = rank_plan.draft_runtime_mtp;
         plan.workspace = rank_plan.workspace;
         plan.kv = rank_plan.kv;
         plan.kv_tokens = rank_plan.kv_tokens;
-        plan.prefix = rank_plan.prefix;
         plan.prefix_state = rank_plan.prefix_state;
         plan.prefix_capture = rank_plan.prefix_capture;
         plan.prefix_enabled = state.config_.prefix_cache;
         char scope[32];
         std::snprintf(scope, sizeof(scope), " tp=%d rank=%d", state.config_.tp, r);
-        print_memory_plan(plan, scope);
+        runtime::print_memory_plan(plan, scope);
     }
     const std::uint32_t tp_usable_tokens = state.tp_coordinator_->usable_kv_tokens();
     fprintf(stderr, "MEMORY_PLAN tp capacity: usable %u tokens on every rank\n",
