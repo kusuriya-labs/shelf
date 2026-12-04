@@ -3796,6 +3796,18 @@ Result<Executor> create_executor(
         plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
 }
 
+Result<Executor> create_executor(
+    ModelDefinition&& definition,
+    SequenceSlotPool& sequence_pool,
+    GdnStatePool& gdn_state_pool,
+    PagedKVPool& kv_pool,
+    gpu::GpuArena& arena) {
+    auto plan_res = plan_executor(std::move(definition), sequence_pool.max_sequences());
+    if (!plan_res.ok()) return plan_res.status();
+    return create_executor_from_plan(
+        plan_res.release(), sequence_pool, gdn_state_pool, kv_pool, arena);
+}
+
 Result<BatchExecutionOutput> complete_batch(
     Executor& executor,
     PendingBatch&& pending,

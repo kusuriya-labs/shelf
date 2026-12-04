@@ -1069,7 +1069,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
         std::make_unique<state::PagedSequenceState>(sequence.release());
 
     if (shared_draft == nullptr) {
-        ExecutorModelInput model_input;
+        ModelDefinition definition;
+        auto& model_input = definition.input;
         model_input.model.geometry.hidden_size = drafter->geometry.hidden_size;
         model_input.model.geometry.vocab_size = drafter->geometry.vocab_size;
         model_input.model.geometry.num_layers = static_cast<std::uint32_t>(
@@ -1077,7 +1078,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
         model_input.model.embed_tokens = input.embed_tokens;
         model_input.lowered = input.lowered;
 
-        ExecutorConfig executor_config;
+        ExecutorConfig& executor_config = definition.config;
         executor_config.max_batch_rows = mtp_drafter_rows(options);
         executor_config.max_scheduled_requests = 1u;
         executor_config.max_scheduled_output_rows = 1u;
@@ -1101,9 +1102,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
             ? static_cast<std::uint32_t>(drafter->geometry.linear_num_key_heads) : 16u;
         executor_config.backend = ::shelf::runtime::DecodeBackend::Hip;
 
-        auto executor = create_executor(std::move(model_input), *drafter->slot_pool,
-                                        *drafter->gdn_pool, *drafter->kv_pool, arena,
-                                        executor_config);
+        auto executor = create_executor(std::move(definition), *drafter->slot_pool,
+                                        *drafter->gdn_pool, *drafter->kv_pool, arena);
         if (!executor.ok()) {
             Status st = state::release_paged_sequence_state(*drafter->sequence, stream);
             (void)st;
@@ -2074,14 +2074,15 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         if (!kv_pool.ok()) return kv_pool.status();
         shared->kv_pool = std::make_unique<state::PagedKVPool>(kv_pool.release());
 
-        ExecutorModelInput model_input;
+        ModelDefinition definition;
+        auto& model_input = definition.input;
         model_input.model.geometry.hidden_size = shared->geometry.hidden_size;
         model_input.model.geometry.vocab_size = shared->geometry.vocab_size;
         model_input.model.geometry.num_layers = static_cast<std::uint32_t>(
             shared->geometry.num_hidden_layers);
         model_input.model.embed_tokens = rank_input.embed_tokens;
         model_input.lowered = rank_input.lowered;
-        ExecutorConfig executor_config;
+        ExecutorConfig& executor_config = definition.config;
         const uint32_t batch_rows = max_requests * (options.num_drafts + 1u);
         executor_config.max_batch_rows =
             options.max_batch_rows > batch_rows ? options.max_batch_rows : batch_rows;
@@ -2109,9 +2110,8 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         executor_config.gdn_key_heads = shared->geometry.linear_num_key_heads != 0u
             ? static_cast<std::uint32_t>(shared->geometry.linear_num_key_heads) : 16u;
         executor_config.backend = ::shelf::runtime::DecodeBackend::Hip;
-        auto executor = create_executor(std::move(model_input), *shared->slot_pool,
-                                        *shared->gdn_pool, *shared->kv_pool, rank_arena,
-                                        executor_config);
+        auto executor = create_executor(std::move(definition), *shared->slot_pool,
+                                        *shared->gdn_pool, *shared->kv_pool, rank_arena);
         if (!executor.ok()) return executor.status();
         shared->executor = executor.release();
         if (tp_hook != nullptr) {

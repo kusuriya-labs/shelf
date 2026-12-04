@@ -610,9 +610,11 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/executor.cpp
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
+    src/shelf/models/hunyuan_dense/model/executor_definition.cpp
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
     src/shelf/models/plamo3/model/config.cpp
     src/shelf/models/plamo3/model/lower_to_primitives.cpp
+    src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
     src/shelf/models/model_weights_factory.cpp
     src/shelf/models/loaded_model.cpp

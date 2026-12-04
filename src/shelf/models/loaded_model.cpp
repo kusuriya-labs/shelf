@@ -1,7 +1,7 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
-#include <shelf/models/hunyuan_dense/model/lower_to_primitives.h>
-#include <shelf/models/plamo3/model/lower_to_primitives.h>
+#include <shelf/models/hunyuan_dense/model/executor_definition.h>
+#include <shelf/models/plamo3/model/executor_definition.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
@@ -454,71 +454,19 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
             return Status::unsupported(
                 "hunyuan_v1_dense: requested executor mode is not supported", __FILE__, __LINE__);
         }
-        auto profile = shelf::hunyuan_dense::resolve_rope_profile(hunyuan_->config);
-        if (!profile.ok()) return profile.status();
-        auto lowered = shelf::hunyuan_dense::lower_to_primitives(
-            hunyuan_->config, hunyuan_->weights);
-        if (!lowered.ok()) return lowered.status();
-        shelf::qwen35::ExecutorModelInput input;
-        input.model.geometry.hidden_size = hunyuan_->hybrid.hidden_size;
-        input.model.geometry.vocab_size = hunyuan_->hybrid.vocab_size;
-        input.model.geometry.num_layers = static_cast<std::uint32_t>(
-            hunyuan_->hybrid.num_hidden_layers);
-        input.model.embed_tokens = &hunyuan_->weights.embed_tokens;
-        input.lowered = lowered.release();
-        shelf::qwen35::ExecutorConfig resolved = config;
-        resolved.exl3_linear_shape = exl3_linear_shape();
-        resolved.rope_profiles = {profile.value()};
-        resolved.rope.rotary_dim = static_cast<std::uint32_t>(hunyuan_->hybrid.attention_head_dim);
-        resolved.rope.legacy_theta = hunyuan_->hybrid.rope_theta;
-        resolved.kv.head_dim = static_cast<std::uint32_t>(hunyuan_->hybrid.attention_head_dim);
-        resolved.kv.kv_heads = static_cast<std::uint32_t>(hunyuan_->hybrid.num_key_value_heads);
-        resolved.kv.num_attention_layers = static_cast<std::uint32_t>(
-            hunyuan_->hybrid.num_hidden_layers);
-        resolved.gdn_key_heads = 16u;
-        resolved.stop_tokens = hunyuan_->hybrid.stop_tokens;
-        resolved.hunyuan_decode_fusion = true;
-        return shelf::qwen35::plan_executor(std::move(input), max_sequences, resolved);
+        auto definition = shelf::hunyuan_dense::build_model_definition(
+            hunyuan_->config, hunyuan_->weights, config, exl3_linear_shape());
+        if (!definition.ok()) return definition.status();
+        return shelf::qwen35::plan_executor(std::move(definition.release()), max_sequences);
     }
     if (plamo_ != nullptr) {
         if (config.tp != nullptr || config.stage.enabled || config.target_hidden_tap_count != 0 ||
             config.emit_normed_token_hidden || config.external_hidden_input)
             return Status::unsupported("plamo3: requested executor mode is not supported", __FILE__, __LINE__);
-        auto lowered = shelf::plamo3::lower_to_primitives(plamo_->config, plamo_->weights);
-        if (!lowered.ok()) return lowered.status();
-        shelf::qwen35::ExecutorModelInput input;
-        input.model.geometry.hidden_size = plamo_->hybrid.hidden_size;
-        input.model.geometry.vocab_size = plamo_->hybrid.vocab_size;
-        input.model.geometry.num_layers = static_cast<std::uint32_t>(
-            plamo_->hybrid.num_hidden_layers);
-        input.model.embed_tokens = &plamo_->weights.embed_tokens;
-        input.lowered = lowered.release();
-        shelf::qwen35::ExecutorConfig resolved = config;
-        resolved.exl3_linear_shape = exl3_linear_shape();
-        const auto& c = plamo_->config;
-        shelf::qwen35::EffectiveRopeProfile local;
-        local.theta = c.local_rope.theta; local.rotary_dim = static_cast<uint32_t>(c.head_dim);
-        local.float32_frequencies = true;
-        shelf::qwen35::EffectiveRopeProfile full;
-        full.type = c.full_rope.factor > 1.0
-            ? shelf::qwen35::EffectiveRopeProfile::Type::Yarn
-            : shelf::qwen35::EffectiveRopeProfile::Type::Default;
-        full.theta = c.full_rope.theta; full.rotary_dim = static_cast<uint32_t>(c.head_dim);
-        full.factor = c.full_rope.factor;
-        full.original_max_position_embeddings = static_cast<uint32_t>(c.full_rope.original_max_position_embeddings);
-        full.beta_fast = c.full_rope.beta_fast; full.beta_slow = c.full_rope.beta_slow;
-        full.truncate = c.full_rope.truncate; full.float32_frequencies = true;
-        resolved.rope_profiles = {local, full};
-        resolved.rope.rotary_dim = static_cast<std::uint32_t>(c.head_dim);
-        resolved.rope.legacy_theta = static_cast<float>(c.local_rope.theta);
-        resolved.kv.head_dim = static_cast<std::uint32_t>(c.head_dim);
-        resolved.kv.kv_heads = static_cast<std::uint32_t>(c.num_key_value_heads);
-        resolved.kv.num_attention_layers = static_cast<std::uint32_t>(c.num_hidden_layers);
-        resolved.gdn_key_heads = 16u;
-        resolved.stop_tokens = plamo_->hybrid.stop_tokens;
-        resolved.plamo_megakernel = true;
-        resolved.plamo_hip_graph = true;
-        return shelf::qwen35::plan_executor(std::move(input), max_sequences, resolved);
+        auto definition = shelf::plamo3::build_model_definition(
+            plamo_->config, plamo_->weights, config, exl3_linear_shape());
+        if (!definition.ok()) return definition.status();
+        return shelf::qwen35::plan_executor(std::move(definition.release()), max_sequences);
     }
     if (qwen4moe_ != nullptr) {
         return shelf::qwen4moe::plan_model_executor(*qwen4moe_, max_sequences, config);

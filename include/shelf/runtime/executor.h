@@ -614,6 +614,13 @@ Result<Executor> create_executor(
     gpu::GpuArena& arena,
     const ExecutorConfig& config);
 
+Result<Executor> create_executor(
+    ModelDefinition&& definition,
+    SequenceSlotPool& sequence_pool,
+    GdnStatePool& gdn_state_pool,
+    PagedKVPool& kv_pool,
+    gpu::GpuArena& arena);
+
 DecodeStatus poll_decode(const Executor& executor, uint64_t generation) noexcept;
 
 Status executor_shutdown(Executor& ex) noexcept;
