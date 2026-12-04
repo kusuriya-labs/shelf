@@ -567,7 +567,7 @@ Result<Qwen35ModelWeights> load_qwen35_weights_quantized_impl(
     Qwen35ModelWeights weights;
     weights.layers.resize(config.num_hidden_layers);
 
-    shelf::qwen_hybrid::HybridLoadOptions hybrid_options = options;
+    shelf::weights::ModelLoadOptions hybrid_options = options;
     hybrid_options.load_embedding = load_embedding;
     hybrid_options.load_lm_head = load_final;
     hybrid_options.load_final_norm = load_final;

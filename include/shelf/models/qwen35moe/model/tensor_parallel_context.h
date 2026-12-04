@@ -12,7 +12,7 @@ namespace shelf::qwen35moe {
 // global_num_experts is also the width of the router logits on this rank.
 // local_intermediate_size carries the shared expert's local width, which is the only
 // token-row FFN width this family has.
-Result<shelf::qwen_hybrid::TensorParallelContext> make_qwen35moe_tensor_parallel_context(
+Result<shelf::runtime::TensorParallelContext> make_qwen35moe_tensor_parallel_context(
     const Qwen35MoeTextConfig& config,
     std::uint32_t tp_size,
     std::uint32_t tp_rank,
@@ -20,7 +20,7 @@ Result<shelf::qwen_hybrid::TensorParallelContext> make_qwen35moe_tensor_parallel
 
 // The routed experts follow (ep_rank, ep_size). The shared expert and the backbone still
 // follow (tp_rank, tp_size). The collective is over the whole EP x TP rank group.
-Result<shelf::qwen_hybrid::TensorParallelContext> make_qwen35moe_tensor_parallel_context(
+Result<shelf::runtime::TensorParallelContext> make_qwen35moe_tensor_parallel_context(
     const Qwen35MoeTextConfig& config,
     std::uint32_t tp_size,
     std::uint32_t tp_rank,

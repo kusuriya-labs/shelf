@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/pinned_host_arena.h>
@@ -357,7 +357,7 @@ struct Qwen4LoadOptions {
     bool quantize_lm_head_int8_w32 = true;
     // A pipeline stage loads only its own layer range. Embedding and final mixer / LM head
     // follow the first / last rule. A stage combined with an expert-axis rank is not wired.
-    shelf::qwen_hybrid::PipelineStage stage;
+    shelf::runtime::PipelineStage stage;
 };
 
 

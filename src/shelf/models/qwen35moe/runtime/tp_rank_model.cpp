@@ -9,6 +9,7 @@
 #include <shelf/models/qwen35moe/runtime/expert_residency.h>
 #include <shelf/models/qwen35moe/runtime/executor_footprint.h>
 #include <shelf/models/qwen35moe/weights/moe_tensor_parallel_plan.h>
+#include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/weights/weight_bytes.h>
 
@@ -31,7 +32,7 @@ using ::shelf::weights::add_matrix_bytes;
 
 class MoeTpRankModel final : public TpRankModel {
 public:
-    MoeTpRankModel(Qwen35MoeModel&& model, qhy::TensorParallelContext&& context)
+    MoeTpRankModel(Qwen35MoeModel&& model, ::shelf::runtime::TensorParallelContext&& context)
         : model_(std::move(model)), context_(context) {
         if (model_.weights().host_experts_per_layer != 0u) {
             cache_ = shelf::moe::ExpertCache::create(expert_residency(model_.weights()));
@@ -39,7 +40,7 @@ public:
     }
 
     const qhy::QwenHybridConfig& hybrid_config() const override { return model_.text_config(); }
-    const qhy::TensorParallelContext& context() const override { return context_; }
+    const ::shelf::runtime::TensorParallelContext& context() const override { return context_; }
     const shelf::weights::MatrixWeight* lm_head() const override {
         return &model_.weights().lm_head;
     }
@@ -146,7 +147,7 @@ public:
 
 private:
     Qwen35MoeModel model_;
-    qhy::TensorParallelContext context_;
+    ::shelf::runtime::TensorParallelContext context_;
     std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
 
@@ -199,11 +200,32 @@ Result<shelf::runtime::ExecutorPlan> plan_executor_impl(
     if (!lowered.ok()) return lowered.status();
 
     shelf::runtime::ExecutorModelInput input;
-    input.model.config = &model.text_config();
+    const auto& tc = model.text_config();
+    input.model.geometry.hidden_size = tc.hidden_size;
+    input.model.geometry.vocab_size = tc.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
     input.model.embed_tokens = &model.weights().embed_tokens;
     input.lowered = lowered.release();
     input.layer_overrides = std::move(overrides);
-    return shelf::runtime::plan_executor(std::move(input), max_sequences, config);
+
+    shelf::runtime::ExecutorConfig exec_config = config;
+    exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
+    exec_config.rope.legacy_theta = tc.rope_theta;
+    exec_config.kv.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+    exec_config.kv.kv_heads = (config.tp != nullptr && config.tp->tp_size > 1)
+        ? config.tp->local_key_value_heads
+        : static_cast<std::uint32_t>(tc.num_key_value_heads);
+    exec_config.kv.num_attention_layers =
+        ::shelf::runtime::stage_attention_layers(tc, config.stage);
+    exec_config.gdn_key_heads = tc.linear_num_key_heads != 0u
+        ? static_cast<std::uint32_t>(tc.linear_num_key_heads) : 16u;
+    exec_config.stop_tokens = tc.stop_tokens;
+    const std::string& identity = tc.declared_text_model_type.empty()
+        ? tc.declared_model_type : tc.declared_text_model_type;
+    exec_config.default_verify_graph_cache =
+        identity == "qwen3_5_moe" || identity == "qwen3_5_moe_text";
+    return shelf::runtime::plan_executor(std::move(input), max_sequences, exec_config);
 }
 
 }  // namespace
@@ -229,8 +251,8 @@ Result<std::unique_ptr<TpRankModel>> build_tp_rank_model(
     // state, so the plan carries the backbone and the shared expert only. The MoE lm_head
     // stays replicated: the vocab-parallel head is implemented for the dense family.
     Qwen35MoeLoadOptions load_options;
-    static_cast<qhy::HybridLoadOptions&>(load_options) =
-        static_cast<const qhy::HybridLoadOptions&>(config.load_options);
+    static_cast<shelf::weights::ModelLoadOptions&>(load_options) =
+        static_cast<const shelf::weights::ModelLoadOptions&>(config.load_options);
     load_options.load_mtp_layers = config.load_mtp_layers;
     load_options.ep_size = config.ep_size;
     load_options.ep_rank = config.ep_rank;

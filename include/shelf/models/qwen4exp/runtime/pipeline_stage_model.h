@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 
 #include <memory>
@@ -18,9 +18,9 @@ namespace qwen4exp {
 // Loads one pipeline stage of a Qwen4Exp checkpoint and exposes it through the shared
 // shelf::models::PipelineStageModel interface.
 Result<std::unique_ptr<::shelf::models::PipelineStageModel>> build_pipeline_stage_model(
-    const std::string& model_dir, const qwen_hybrid::PipelineStage& stage,
+    const std::string& model_dir, const shelf::runtime::PipelineStage& stage,
     gpu::GpuArena& arena, hipStream_t stream,
-    const qwen_hybrid::HybridLoadOptions& load_options);
+    const shelf::weights::ModelLoadOptions& load_options);
 
 }  // namespace qwen4exp
 }  // namespace shelf

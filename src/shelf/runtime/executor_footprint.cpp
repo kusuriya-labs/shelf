@@ -39,7 +39,7 @@ std::size_t padded_row_count(std::uint32_t max_batch_rows) noexcept {
     return rows;
 }
 
-std::size_t executor_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig& text_config,
+std::size_t executor_reserve_bytes(const ModelGeometry& geometry,
                                           std::size_t ffn_intermediate_size,
                                           const ExecutorConfig& config,
                                           std::size_t tp_size,
@@ -48,8 +48,8 @@ std::size_t executor_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig& t
     if (tp_size == 0u) {
         tp_size = 1u;
     }
-    const std::size_t hidden = text_config.hidden_size != 0u ? text_config.hidden_size : 1u;
-    const std::size_t vocab = text_config.vocab_size != 0u ? text_config.vocab_size : 1u;
+    const std::size_t hidden = geometry.hidden_size != 0u ? geometry.hidden_size : 1u;
+    const std::size_t vocab = geometry.vocab_size != 0u ? geometry.vocab_size : 1u;
     const std::size_t padded_vocab = ((vocab + 127u) / 128u) * 128u;
     const std::size_t logits_width = ((padded_vocab + 3u) / 4u) * 4u;
     const std::size_t rows = padded_row_count(config.max_batch_rows);
@@ -122,8 +122,7 @@ std::size_t executor_reserve_bytes(const shelf::qwen_hybrid::QwenHybridConfig& t
         total += align_up(std::max<std::size_t>(requests, 64u) * sizeof(std::uint32_t));
         total += align_up(rows * sizeof(std::uint32_t));
     }
-    const std::size_t rotary_dim = static_cast<std::size_t>(
-        static_cast<double>(text_config.attention_head_dim) * text_config.partial_rotary_factor);
+    const std::size_t rotary_dim = config.rope.rotary_dim;
     total += align_up(std::max<std::size_t>(32u, rotary_dim / 2u) * sizeof(double));
     return total;
 }

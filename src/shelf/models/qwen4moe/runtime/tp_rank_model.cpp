@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/qwen4moe/runtime/tp_rank_model.h>
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
@@ -41,7 +42,7 @@ using ::shelf::models::TpRankModel;
 class Qwen4MoeTpRankModel final : public TpRankModel {
 public:
     Qwen4MoeTpRankModel(Qwen4MoeModel&& model,
-                        qhy::TensorParallelContext&& context,
+                        ::shelf::runtime::TensorParallelContext&& context,
                         std::uint32_t max_context_tokens)
         : model_(std::move(model)), context_(context),
           max_context_tokens_(max_context_tokens) {}
@@ -204,7 +205,7 @@ public:
             model_.text_config(), model_.weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         shelf::runtime::mtp::MtpDrafterInput input;
-        input.config = &hybrid_config();
+        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
         input.embed_tokens = &model_.weights().embed_tokens;
         input.lowered = lowered.release();
         input.token_row_intermediate =
@@ -273,7 +274,7 @@ private:
     }
 
     Qwen4MoeModel model_;
-    qhy::TensorParallelContext context_;
+    ::shelf::runtime::TensorParallelContext context_;
     std::uint32_t max_context_tokens_ = 512u;
 };
 
@@ -313,7 +314,7 @@ Result<std::unique_ptr<TpRankModel>> build_qwen4moe_tp_rank_model(
         config.ep_size, config.ep_rank);
     if (!model.ok()) return model.status();
 
-    qhy::TensorParallelContext context;
+    ::shelf::runtime::TensorParallelContext context;
     context.tp_size = backbone_tp_size;
     context.tp_rank = backbone_tp_rank;
     context.local_attention_heads =

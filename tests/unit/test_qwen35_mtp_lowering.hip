@@ -1,5 +1,6 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
+#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
@@ -348,16 +349,17 @@ int main() {
         options.max_seq_len = 128u;
         options.page_tokens = 16u;
         options.max_batch_rows = 16u;
+        const auto draft_geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(cfg);
         const std::size_t short_bytes = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-            cfg, options, cfg.ffn.intermediate_size, 0u, false);
+            draft_geometry, options, cfg.ffn.intermediate_size, 0u, false);
         options.max_seq_len = 512u;
         const std::size_t long_bytes = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-            cfg, options, cfg.ffn.intermediate_size, 0u, false);
+            draft_geometry, options, cfg.ffn.intermediate_size, 0u, false);
         check(short_bytes > 0u, "mtp reserve: positive");
         check(long_bytes > short_bytes, "mtp reserve: grows with sequence length");
         const std::size_t grouped_bytes =
             shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-                cfg, options, cfg.ffn.intermediate_size, 1u << 20, false);
+                draft_geometry, options, cfg.ffn.intermediate_size, 1u << 20, false);
         check(grouped_bytes == long_bytes + (1u << 20),
               "mtp reserve: adds the grouped expert workspace term");
         check(shelf::runtime::mtp::mtp_drafter_rows(options) == 16u,

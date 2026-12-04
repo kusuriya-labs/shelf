@@ -1,5 +1,5 @@
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
-#include <shelf/models/common/drafter/linear.h>
+#include <shelf/inference/execution/drafter_linear.h>
 #include <shelf/inference/execution/selectors/linear_selector.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
@@ -7,7 +7,7 @@
 #include <shelf/runtime/program/int8_activation_workspace.h>
 #include <algorithm>
 
-namespace shelf::drafter {
+namespace shelf::execution {
 
 Status quantized_linear(const weights::MatrixWeight& w, const bf16_t* input,
                         uint32_t input_stride, bf16_t* output, uint32_t output_stride,

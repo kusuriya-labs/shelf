@@ -4,7 +4,7 @@
 #include <shelf/models/common/qwen_hybrid/layer_weights.h>
 #include <shelf/models/common/qwen_hybrid/model_weights.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_config.h>
 #include <shelf/models/qwen35moe/weights/moe_expert_load.h>
 #include <shelf/models/qwen35moe/weights/moe_ffn_weights.h>
@@ -76,7 +76,7 @@ inline shelf::weights::Exl3LinearShape exl3_linear_shape(
     return shape;
 }
 
-struct Qwen35MoeLoadOptions : shelf::qwen_hybrid::HybridLoadOptions {
+struct Qwen35MoeLoadOptions : shelf::weights::ModelLoadOptions {
     bool load_mtp_layers = false;
     std::string mtp_dir;
     // Routed expert IDs follow the expert-parallel rank. The backbone, shared expert and
@@ -90,7 +90,7 @@ struct Qwen35MoeLoadOptions : shelf::qwen_hybrid::HybridLoadOptions {
     // the vector and hold no tensors, and the embedding / LM head / final norm are loaded
     // only by the stage that consumes them. A stage combined with an expert-axis rank is not
     // wired: the expert planes of a stage would need both a layer range and an expert range.
-    shelf::qwen_hybrid::PipelineStage stage;
+    shelf::runtime::PipelineStage stage;
 
     // Routed experts kept in pinned host memory per layer. 0 keeps every expert in VRAM.
     // The remaining local experts stay in VRAM and are addressed by the slot map.
@@ -133,7 +133,7 @@ Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                   const Qwen35MoeTextConfig& config,
                                   std::uint32_t tp_size,
                                   std::uint32_t tp_rank,
-                                  const shelf::qwen_hybrid::PipelineStage& stage);
+                                  const shelf::runtime::PipelineStage& stage);
 
 // The same invariants for one rank of an expert-axis split: the routed expert planes carry
 // config.ffn.num_experts / tp_size experts, the shared expert is tp_size times narrower, and
@@ -151,7 +151,7 @@ Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                  std::uint32_t ep_rank,
                                  std::uint32_t tp_size,
                                  std::uint32_t tp_rank,
-                                 const shelf::qwen_hybrid::PipelineStage& stage = {});
+                                 const shelf::runtime::PipelineStage& stage = {});
 
 // Loads a MoE checkpoint: the hybrid backbone through the shared loader, then each
 // layer's routed experts as rank-3 native SoA planes plus its router and shared expert.

@@ -74,11 +74,11 @@ int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept
 CommitAction commit_sampled_token(
     RuntimeRequest& request,
     int32_t token,
-    const qwen_hybrid::StopTokens& stop_tokens) {
+    const shelf::scheduling::StopTokens& stop_tokens) {
     token = enforce_thinking_budget(request, token);
     ++request.generated_tokens;
     request.generated.push_back(token);
-    if (!request.ignore_eos && qwen_hybrid::is_stop_token(stop_tokens, token)) {
+    if (!request.ignore_eos && shelf::scheduling::is_stop_token(stop_tokens, token)) {
         mark_finished(request, FinishReason::Eos);
         return CommitAction::Finished;
     }

@@ -22,7 +22,7 @@ using Qwen4ExpLoadOptions = ::shelf::qwen4_hybrid::Qwen4LoadOptions;
 std::vector<std::string> qwen4exp_rank_logical_names(
     const Qwen4ExpTextConfig& config, std::uint32_t tp_size, std::uint32_t tp_rank,
     bool load_mtp = false, bool mtp_only = false,
-    const shelf::qwen_hybrid::PipelineStage& stage = {},
+    const shelf::runtime::PipelineStage& stage = {},
     std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u, bool mtp_split = false);
 
 using ::shelf::qwen4_hybrid::exl3_linear_shape;
@@ -43,7 +43,7 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
 
 Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
                                const Qwen4ExpTextConfig& config,
-                               const shelf::qwen_hybrid::PipelineStage& stage);
+                               const shelf::runtime::PipelineStage& stage);
 
 }  // namespace qwen4exp
 }  // namespace shelf

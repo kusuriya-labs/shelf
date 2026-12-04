@@ -10,7 +10,7 @@ using shelf::runtime::FinishReason;
 using shelf::runtime::RuntimeRequest;
 using shelf::runtime::thinking_allowance;
 using shelf::runtime::thinking_budget_enabled;
-using shelf::qwen_hybrid::StopTokens;
+using shelf::scheduling::StopTokens;
 
 static int g_fail = 0;
 

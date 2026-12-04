@@ -7,7 +7,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
-namespace shelf::drafter {
+namespace shelf::execution {
 
 struct LinearWorkspace {
     gpu::Tensor codes;

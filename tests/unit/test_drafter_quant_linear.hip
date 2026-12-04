@@ -2,7 +2,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/selectors/linear_selector.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
-#include <shelf/models/common/drafter/linear.h>
+#include <shelf/inference/execution/drafter_linear.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
@@ -56,7 +56,7 @@ int main() {
     constexpr uint32_t max_rows = 16u;
     const uint32_t k = w.cols, n = w.rows;
     const auto layout = shelf::runtime::Int8ActivationWorkspaceLayout::make(k, max_rows);
-    shelf::drafter::LinearWorkspace ws;
+    shelf::execution::LinearWorkspace ws;
     shelf::gpu::Tensor x, y, expected;
     if (!alloc<int8_t>(arena, layout.codes_bytes(), ws.codes) ||
         !alloc<float>(arena, layout.scales_bytes() / sizeof(float), ws.scales) ||
@@ -72,7 +72,7 @@ int main() {
     }
     if (hipMemcpy(x.data<void>(), input.data(), input.size() * sizeof(input[0]), hipMemcpyHostToDevice) != hipSuccess) return 1;
     for (uint32_t rows : {1u, 8u, 16u}) {
-        auto st = shelf::drafter::quantized_linear(w, x.data<shelf::bf16_t>(), k,
+        auto st = shelf::execution::quantized_linear(w, x.data<shelf::bf16_t>(), k,
             y.data<shelf::bf16_t>(), n, rows, ws, nullptr);
         if (!st.ok()) { std::printf("quantized linear: %s\n", st.message().c_str()); return 1; }
         shelf::execution::Bf16GemmSelectorInput args{rows, n, k, k, true, true, true, true};

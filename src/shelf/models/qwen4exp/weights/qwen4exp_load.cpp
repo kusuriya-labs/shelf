@@ -1430,7 +1430,7 @@ static bool cpu_has_f16c() {
 
 std::vector<std::string> qwen4exp_rank_logical_names(
     const Qwen4ExpTextConfig& config, std::uint32_t, std::uint32_t,
-    bool load_mtp, bool mtp_only, const qhy::PipelineStage& stage,
+    bool load_mtp, bool mtp_only, const ::shelf::runtime::PipelineStage& stage,
     std::uint32_t ep_size, std::uint32_t ep_rank, bool mtp_split) {
     const bool stage_load = stage.enabled;
     const bool load_embed = !stage_load || stage.first();
@@ -2141,7 +2141,7 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
 
 Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
                                const Qwen4ExpTextConfig& config,
-                               const qhy::PipelineStage& stage) {
+                               const ::shelf::runtime::PipelineStage& stage) {
     if (weights.layers.size() != config.num_hidden_layers)
         return Status::invalid_argument("Qwen4Exp stage layer count mismatch", __FILE__,
                                         __LINE__);

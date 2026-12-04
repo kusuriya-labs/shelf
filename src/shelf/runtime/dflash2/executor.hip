@@ -265,7 +265,7 @@ Status executor_linear(DFlash2Executor& executor, const shelf::weights::MatrixWe
     if (weight.encoding == shelf::weights::MatrixEncoding::Bf16)
         return layer_gemm_bf16(weight, input, input_row_stride, output, output_row_stride,
                                rows, tag, stream, allow_exact_rows);
-    return shelf::drafter::quantized_linear(weight, input, input_row_stride, output,
+    return shelf::execution::quantized_linear(weight, input, input_row_stride, output,
                                             output_row_stride, rows, executor.linear_workspace, stream);
 }
 
@@ -602,7 +602,7 @@ Status dflash2_executor_shutdown(DFlash2Executor& executor) noexcept {
     executor.proposal_tokens = gpu::Tensor{};
     executor.topk_scratch_ids = gpu::Tensor{};
     executor.topk_scratch_logits = gpu::Tensor{};
-    executor.linear_workspace = shelf::drafter::LinearWorkspace{};
+    executor.linear_workspace = shelf::execution::LinearWorkspace{};
     executor.activation_codes = gpu::Tensor{};
     executor.activation_scales = gpu::Tensor{};
     executor.exl3_lm_head_accum = gpu::Tensor{};

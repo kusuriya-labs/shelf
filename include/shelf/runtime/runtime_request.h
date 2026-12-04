@@ -5,7 +5,7 @@
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
 #include <shelf/runtime/online_ngram.h>
-#include <shelf/models/common/qwen_hybrid/stop_tokens.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/core/status.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
@@ -144,7 +144,7 @@ enum class CommitAction : uint8_t {
 CommitAction commit_sampled_token(
     RuntimeRequest& request,
     int32_t token,
-    const qwen_hybrid::StopTokens& stop_tokens);
+    const shelf::scheduling::StopTokens& stop_tokens);
 
 bool thinking_budget_enabled(const RuntimeRequest& request) noexcept;
 

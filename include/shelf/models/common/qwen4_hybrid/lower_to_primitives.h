@@ -1,8 +1,8 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/runtime/graph/lowered_primitives.h>
+#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/common/qwen4_hybrid/looped_adapter_types.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
 #include <shelf/models/common/qwen4_hybrid/weights.h>
@@ -34,7 +34,7 @@ struct Qwen4LowerOptions {
     // Expose the pre-mixer wide residual (hc * hidden) after the hidden taps. The MTP
     // drafter consumes it; the Qwen4Exp trunk has no separate post-norm hidden.
     bool expose_wide_hidden = false;
-    shelf::qwen_hybrid::PipelineStage stage;
+    shelf::runtime::PipelineStage stage;
     const Qwen4LoopedAdapterWeights* looped_adapter = nullptr;
     std::uint32_t loop_depth = 1u;
     ::shelf::runtime::LoopGateMode loop_gate = ::shelf::runtime::LoopGateMode::Think;
@@ -44,7 +44,7 @@ struct Qwen4LowerOptions {
 // Lowers one loaded rank: embedding repeated into the hc stream stack, every decoder layer
 // (HyperConnection, GDN or QSA, PLE, MoE), the final mixer, and the LM head. The PLE
 // embedding rows are the second external input when the model has PLE.
-Result<::shelf::qwen_hybrid::HybridLoweredPrimitives> lower_qwen4_to_primitives(
+Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     const Qwen4TextConfig& config,
     const Qwen4RankWeights& weights,
     const Qwen4LowerOptions& options = {});
@@ -53,7 +53,7 @@ Result<::shelf::qwen_hybrid::HybridLoweredPrimitives> lower_qwen4_to_primitives(
 // hyper-connection residual (hc * hidden) and writes the next-token logits. The block
 // attends densely: the target verify remains exact, and the draft head does not own a QSA
 // key-state pool.
-Result<::shelf::qwen_hybrid::HybridLoweredPrimitives> lower_qwen4_mtp_to_primitives(
+Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const Qwen4TextConfig& config,
     const Qwen4RankWeights& weights,
     const Qwen4LowerOptions& options = {});

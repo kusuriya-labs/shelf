@@ -346,7 +346,7 @@ add_library(shelf_dflash2 STATIC
 target_compile_features(shelf_dflash2 PRIVATE cxx_std_20)
 target_include_directories(shelf_dflash2 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_dflash2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(shelf_dflash2 PUBLIC shelf_runtime shelf_kernels_dflash2 shelf_inference_state shelf_gpu)
+target_link_libraries(shelf_dflash2 PUBLIC shelf_runtime shelf_kernels_dflash2 shelf_inference_state shelf_inference_execution shelf_gpu)
 target_compile_options(shelf_dflash2 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_dflash2)
 
@@ -407,6 +407,7 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/selectors/embedding_selector.cpp
     src/shelf/inference/execution/selectors/sampling_selector.cpp
     src/shelf/inference/execution/decode_perf_stats.cpp
+    src/shelf/inference/execution/drafter_linear.hip
     src/shelf/inference/execution/fixedcost_lucebox.hip
     src/shelf/inference/execution/plamo3_megakernel.hip
     src/shelf/inference/execution/qwen4_35b_megakernel.hip
@@ -633,7 +634,6 @@ shelf_set_hip_archs(shelf_models)
 # shared by dense, QSA and Qwen4Exp.
 add_library(shelf_mtp STATIC
     src/shelf/runtime/mtp/mtp_drafter.cpp
-    src/shelf/models/common/drafter/linear.hip
 )
 target_compile_features(shelf_mtp PRIVATE cxx_std_20)
 target_include_directories(shelf_mtp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

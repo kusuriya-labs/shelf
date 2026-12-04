@@ -202,7 +202,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
 
     const auto t_decode_start = std::chrono::steady_clock::now();
     const bool stochastic = sampling.temperature != 0.0f;
-    bool finished = shelf::qwen_hybrid::is_stop_token(text_config.stop_tokens, pending);
+    bool finished = shelf::scheduling::is_stop_token(text_config.stop_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
@@ -528,7 +528,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     runtime::DFlash2AdaptiveController controller(decoder_config.num_drafts);
     std::vector<uint64_t> adaptive_counts(decoder_config.num_drafts + 1u);
     uint64_t adaptive_rounds = 0;
-    bool finished = shelf::qwen_hybrid::is_stop_token(decoder_config.eos_tokens, pending);
+    bool finished = shelf::scheduling::is_stop_token(decoder_config.eos_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());

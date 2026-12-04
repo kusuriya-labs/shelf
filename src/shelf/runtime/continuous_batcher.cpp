@@ -332,7 +332,7 @@ Status ContinuousBatcher::set_ignore_eos(uint64_t id, bool ignore_eos) {
     auto& request = *it->second;
     request.ignore_eos = ignore_eos;
     if (request.dflash && request.dflash->decoder)
-        request.dflash->decoder->config.eos_tokens = ignore_eos ? qwen_hybrid::StopTokens{} : config_.eos_token_ids;
+        request.dflash->decoder->config.eos_tokens = ignore_eos ? shelf::scheduling::StopTokens{} : config_.eos_token_ids;
     return Status::make_ok();
 }
 
@@ -1934,7 +1934,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
     decoder_config.num_drafts = dflash_.num_drafts;
     decoder_config.tree_budget = dflash_.tree_budget;
     decoder_config.eos_tokens =
-        request.ignore_eos ? qwen_hybrid::StopTokens{} : config_.eos_token_ids;
+        request.ignore_eos ? shelf::scheduling::StopTokens{} : config_.eos_token_ids;
     decoder_config.host_token_ids = dflash_.host_token_ids;
     DFlash2SpecWorkspace* workspace = nullptr;
     if (dflash_.sessions != nullptr) {
@@ -2112,7 +2112,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         stats.gdn_compact_bytes = session.decoder->gdn_compact_bytes;
     }
     if (!request.ignore_eos &&
-        qwen_hybrid::is_stop_token(config_.eos_token_ids, session.pending_token)) {
+        shelf::scheduling::is_stop_token(config_.eos_token_ids, session.pending_token)) {
         request.finish_reason = FinishReason::Eos;
     }
     return Status::make_ok();
@@ -2569,7 +2569,7 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         // 12 トークン以上の一致は最新の鎖がほぼ当たるため、深さの浅い木で受理長を削らない。
         if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u && req.sampling.temperature == 0.0f &&
             tp_batch_hook_ == nullptr && gdn_pool_.device_view().recurrent_base != nullptr &&
-            executor_.model.config->declared_model_type == "qwen3_5" &&
+            executor_.config.allow_chunked_recurrent_tree_verify &&
             (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr ||
              env_flag_set("SHELF_GDN_VERIFY_CHUNKED"))) {
             ngram_tree_ = req.ngram.build_tree(req.pending_decode_token, position, 10u, prop);

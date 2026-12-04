@@ -186,7 +186,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
     const std::vector<DFlash2GdnRankBinding>* tp_ranks,
     TpBatchHook* tp_hook,
     DFlash2SpecWorkspace* workspace) {
-    if (target.model.config == nullptr || target.model.embed_tokens == nullptr) {
+    if (target.model.geometry.hidden_size == 0u || target.model.embed_tokens == nullptr) {
         return Status::invalid_state("create_dflash2_spec_decoder: target model is null",
                                      __FILE__, __LINE__);
     }
@@ -204,7 +204,6 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
     }
 
     const ::shelf::runtime::DFlash2Config& dcfg = *draft.config;
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = *target.model.config;
     const shelf::weights::MatrixWeight& embed = *target.model.embed_tokens;
 
     if (target.config.target_hidden_tap_count != dcfg.num_target_layer_ids ||
@@ -241,7 +240,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
         return Status::invalid_argument(
             "create_dflash2_spec_decoder: target vocab_size mismatch", __FILE__, __LINE__);
     }
-    if (tc.num_hidden_layers <= max_target_tap(dcfg)) {
+    if (target.model.geometry.num_layers <= max_target_tap(dcfg)) {
         return Status::invalid_argument(
             "create_dflash2_spec_decoder: target layer count too small for taps", __FILE__,
             __LINE__);
@@ -286,7 +285,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
         env_flag_enabled("SHELF_DFLASH2_HOST_PROPOSAL_D2H", false);
     if (tp_hook != nullptr) decoder.device_token_bridge = false;
     decoder.gdn_key_heads =
-        static_cast<uint32_t>(tc.linear_num_key_heads != 0 ? tc.linear_num_key_heads : 16u);
+        target.config.gdn_key_heads;
 
     DFlash2SpecWorkspace local_workspace;
     DFlash2SpecWorkspace* bound = workspace;
@@ -322,7 +321,7 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
     const std::vector<DFlash2GdnRankBinding>* tp_ranks,
     bool step_buffers,
     const std::vector<void*>* shared_rec_snapshots) {
-    if (target.model.config == nullptr || target.model.embed_tokens == nullptr) {
+    if (target.model.geometry.hidden_size == 0u || target.model.embed_tokens == nullptr) {
         return Status::invalid_state("create_dflash2_spec_workspace: target model is null",
                                      __FILE__, __LINE__);
     }
@@ -390,9 +389,8 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
     }
 
     const uint32_t history_rows = config.num_drafts + (config.tree ? 1u + config.tree_extra : 0u);
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = *target.model.config;
     workspace.gdn_key_heads =
-        static_cast<uint32_t>(tc.linear_num_key_heads != 0 ? tc.linear_num_key_heads : 16u);
+        target.config.gdn_key_heads;
 
     for (std::size_t r = 0; r < bindings.size(); ++r) {
         DFlash2GdnRankState& g = workspace.gdn_ranks[r];
@@ -1283,7 +1281,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         return Status::invalid_argument("dflash2_spec_step: remaining_tokens is zero", __FILE__,
                                         __LINE__);
     }
-    if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, pending_token)) {
+    if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, pending_token)) {
         // The stop token was already emitted by the caller; do not draft past it.
         DFlash2SpecIterationOutput stopped;
         stopped.pending_token = pending_token;
@@ -1318,7 +1316,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     if (dflash_k == 0u) {
         Status st = run_single_target(decoder, pending_token, out);
         if (!st.ok()) return st;
-        if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, out.pending_token)) out.finished = true;
+        if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, out.pending_token)) out.finished = true;
         return out;
     }
 
@@ -1439,7 +1437,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             out.emitted[out.emitted_count++] = out.pending_token = pending_token;
             const bool accepted = i < dflash_k && pending_token == drafts[i];
             out.num_accepted += accepted;
-            out.finished = qwen_hybrid::is_stop_token(decoder.config.eos_tokens, pending_token);
+            out.finished = shelf::scheduling::is_stop_token(decoder.config.eos_tokens, pending_token);
             if (!accepted || out.finished) break;
         }
         if (tm) {
@@ -2073,13 +2071,13 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     }
 
     for (uint32_t i = 0; i < out.emitted_count; ++i) {
-        if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, out.emitted[i])) {
+        if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, out.emitted[i])) {
             out.emitted_count = i + 1u;
             out.finished = true;
             break;
         }
     }
-    if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, out.pending_token)) out.finished = true;
+    if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, out.pending_token)) out.finished = true;
     commit_history_tokens(decoder, out.emitted.data(), out.emitted_count);
     return out;
 }
@@ -2243,7 +2241,7 @@ Status build_batch_plans(
         plan.thinking_allowance = slot.thinking_allowance;
         plan.thinking_close_token = slot.thinking_close_token;
         plan.batched = drafts > 0u || (slot.batch_anchor_only && room != 0u && slot.remaining_tokens != 0u);
-        if (qwen_hybrid::is_stop_token(decoder->config.eos_tokens, slot.anchor_token)) {
+        if (shelf::scheduling::is_stop_token(decoder->config.eos_tokens, slot.anchor_token)) {
             plan.stopped = true;
             plan.batched = false;
             plan.drafts = 0u;
@@ -2810,7 +2808,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             static_cast<uint32_t>(verify.emitted_tokens.size()), plan.remaining);
         for (uint32_t j = 0; j < result_out.emitted_count; ++j) {
             const int32_t token = verify.emitted_tokens[j];
-            if (token < 0 || static_cast<uint32_t>(token) >= decoder.target->model.config->vocab_size) {
+            if (token < 0 || static_cast<uint32_t>(token) >= decoder.target->model.geometry.vocab_size) {
                 char reason[160];
                 std::snprintf(reason, sizeof(reason), "invalid verify token %d at position %u, slot %u, row %u of %u",
                               token, plan.position + j, decoder.sequence->slot, plan.row_begin + j, prepared.total_rows);
@@ -3038,13 +3036,13 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         }
 
         for (uint32_t j = 0; j < result_out.emitted_count; ++j) {
-            if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, result_out.emitted[j])) {
+            if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, result_out.emitted[j])) {
                 result_out.emitted_count = j + 1u;
                 result_out.finished = true;
                 break;
             }
         }
-        if (qwen_hybrid::is_stop_token(decoder.config.eos_tokens, result_out.pending_token)) {
+        if (shelf::scheduling::is_stop_token(decoder.config.eos_tokens, result_out.pending_token)) {
             result_out.finished = true;
         }
         commit_history_tokens(decoder, result_out.emitted.data(), result_out.emitted_count);
@@ -3063,7 +3061,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         if (!st.ok()) return st;
         mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
                          prepared.explicit_sync_ms, prepared.sync_errors, single_ms);
-        result_out.finished = qwen_hybrid::is_stop_token(decoder.config.eos_tokens, result_out.pending_token);
+        result_out.finished = shelf::scheduling::is_stop_token(decoder.config.eos_tokens, result_out.pending_token);
     }
 
     if (profile) {

@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/rope_profile.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
@@ -26,8 +26,8 @@ class PipelineStageModel;
 namespace shelf {
 namespace runtime {
 
-using ::shelf::qwen_hybrid::PipelineStage;
-using ::shelf::qwen_hybrid::StageRange;
+using ::shelf::runtime::PipelineStage;
+using ::shelf::runtime::StageRange;
 
 // Loads one stage's weights and hands back the family-specific model behind them. The stage
 // runtime does not know which family a checkpoint is, so the caller supplies the builder;
@@ -38,7 +38,7 @@ using PipelineStageModelBuilder =
         const PipelineStage& stage,
         gpu::GpuArena& arena,
         hipStream_t stream,
-        const ::shelf::qwen_hybrid::HybridLoadOptions& load_options);
+        const ::shelf::weights::ModelLoadOptions& load_options);
 
 // The dense family's builder.
 
@@ -60,7 +60,7 @@ struct PipelineStageRuntimeConfig {
     std::size_t working_set_reserve_bytes = 0;
     std::uint32_t kv_pool_pages = 0;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
-    ::shelf::qwen_hybrid::HybridLoadOptions load_options;
+    ::shelf::weights::ModelLoadOptions load_options;
     PipelineStageModelBuilder build_stage_model = nullptr;
     // Empty devices keeps the stage on a single executor. A populated config runs the stage
     // as a tensor-parallel group; the group width is tp.devices.size().
@@ -127,7 +127,7 @@ struct PipelineParallelConfig {
     gpu::GpuMemoryManager* memory = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
-    ::shelf::qwen_hybrid::HybridLoadOptions load_options;
+    ::shelf::weights::ModelLoadOptions load_options;
     PipelineStageModelBuilder build_stage_model = nullptr;
 };
 

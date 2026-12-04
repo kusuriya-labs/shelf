@@ -182,8 +182,8 @@ Result<LoadedModelWeights> load_model_weights(
                     __LINE__);
             }
             shelf::qwen35moe::Qwen35MoeLoadOptions moe_options;
-            static_cast<shelf::qwen_hybrid::HybridLoadOptions&>(moe_options) =
-                static_cast<const shelf::qwen_hybrid::HybridLoadOptions&>(options);
+            static_cast<shelf::weights::ModelLoadOptions&>(moe_options) =
+                static_cast<const shelf::weights::ModelLoadOptions&>(options);
             moe_options.load_mtp_layers = options.load_mtp_layers;
             auto config = shelf::qwen35moe::read_qwen35_moe_text_config(model_dir);
             if (!config.ok()) return config.status();

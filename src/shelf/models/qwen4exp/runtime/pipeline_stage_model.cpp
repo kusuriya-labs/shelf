@@ -126,8 +126,8 @@ private:
 }  // namespace
 
 Result<std::unique_ptr<::shelf::models::PipelineStageModel>> build_pipeline_stage_model(
-    const std::string& model_dir, const qhy::PipelineStage& stage, gpu::GpuArena& arena,
-    hipStream_t stream, const qhy::HybridLoadOptions& load_options) {
+    const std::string& model_dir, const ::shelf::runtime::PipelineStage& stage, gpu::GpuArena& arena,
+    hipStream_t stream, const shelf::weights::ModelLoadOptions& load_options) {
     Qwen4ExpLoadOptions options;
     options.stage = stage;
     options.verify_quantized_payload_crc = load_options.verify_quantized_payload_crc;

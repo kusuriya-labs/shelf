@@ -222,7 +222,7 @@ StateSnapshot snapshot_state(q35r::TpRankRuntime& rank, const st::PagedSequenceS
     snap.v_heads = gview.num_v_heads;
     snap.head_k = gview.head_k;
     snap.head_v = gview.head_v;
-    const qhy::TensorParallelContext& geometry = rank.context();
+    const ::shelf::runtime::TensorParallelContext& geometry = rank.context();
     snap.tp_rank = geometry.tp_rank;
     snap.tp_size = geometry.tp_size;
     snap.conv_qk_local = geometry.local_gdn_key_heads * snap.head_k;

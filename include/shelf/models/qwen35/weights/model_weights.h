@@ -3,7 +3,7 @@
 #include <shelf/models/common/qwen_hybrid/layer_weights.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/common/qwen_hybrid/model_weights.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen35/weights/dense_ffn_weights.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
@@ -14,7 +14,7 @@
 namespace shelf {
 namespace qwen35 {
 
-using ::shelf::qwen_hybrid::PipelineStage;
+using ::shelf::runtime::PipelineStage;
 
 // A dense qwen35 layer: the shared hybrid backbone (layernorms and whichever attention
 // the layer carries) plus the dense FFN. The FFN is a member, so a layer of this type
@@ -76,10 +76,10 @@ inline shelf::weights::Exl3LinearShape exl3_linear_shape(
 
 // Dense-only load options on top of the shared hybrid options: an MTP block and a
 // vocabulary-sharded LM head exist for the dense model only.
-struct Qwen35LoadOptions : shelf::qwen_hybrid::HybridLoadOptions {
+struct Qwen35LoadOptions : shelf::weights::ModelLoadOptions {
     Qwen35LoadOptions() = default;
-    Qwen35LoadOptions(const shelf::qwen_hybrid::HybridLoadOptions& base)
-        : shelf::qwen_hybrid::HybridLoadOptions(base) {}
+    Qwen35LoadOptions(const shelf::weights::ModelLoadOptions& base)
+        : shelf::weights::ModelLoadOptions(base) {}
 
     bool load_mtp_layers = false;
     bool vocab_parallel_lm_head = true;

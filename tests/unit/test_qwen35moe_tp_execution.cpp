@@ -237,9 +237,19 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
     }
 
     q35::ExecutorModelInput input;
-    input.model.config = &model.text_config();
+    input.model.geometry.hidden_size = hybrid.hidden_size;
+    input.model.geometry.vocab_size = hybrid.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(hybrid.num_hidden_layers);
     input.model.embed_tokens = &model.weights().embed_tokens;
     input.lowered = lowered.release();
+    ec.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(head_dim) * hybrid.partial_rotary_factor);
+    ec.rope.legacy_theta = hybrid.rope_theta;
+    ec.kv.head_dim = head_dim;
+    ec.kv.kv_heads = local_kv_heads;
+    ec.kv.num_attention_layers = attn_layers;
+    ec.gdn_key_heads = hybrid.linear_num_key_heads != 0u
+        ? static_cast<std::uint32_t>(hybrid.linear_num_key_heads) : 16u;
     auto exec_result = q35::create_executor(std::move(input), seq_pool, gdn_pool, kv_pool, arena,
                                             ec);
     if (!exec_result.ok()) {

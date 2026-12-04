@@ -13,7 +13,7 @@ Status require_divisible(std::uint64_t value, std::uint32_t divisor, const char*
 
 }  // namespace
 
-Result<shelf::qwen_hybrid::TensorParallelContext> make_qwen35moe_tensor_parallel_context(
+Result<shelf::runtime::TensorParallelContext> make_qwen35moe_tensor_parallel_context(
     const Qwen35MoeTextConfig& config, std::uint32_t tp_size, std::uint32_t tp_rank,
     std::uint32_t ep_size, std::uint32_t ep_rank, bool ep_enabled,
     bool vocab_parallel_lm_head) {
@@ -49,7 +49,7 @@ Result<shelf::qwen_hybrid::TensorParallelContext> make_qwen35moe_tensor_parallel
         if (!st.ok()) return st;
     }
 
-    shelf::qwen_hybrid::TensorParallelContext& out = ctx.value();
+    shelf::runtime::TensorParallelContext& out = ctx.value();
     out.ep_size = ep_size;
     out.ep_rank = ep_rank;
     out.ep_enabled = ep_enabled;
@@ -64,7 +64,7 @@ Result<shelf::qwen_hybrid::TensorParallelContext> make_qwen35moe_tensor_parallel
     return ctx;
 }
 
-Result<shelf::qwen_hybrid::TensorParallelContext> make_qwen35moe_tensor_parallel_context(
+Result<shelf::runtime::TensorParallelContext> make_qwen35moe_tensor_parallel_context(
     const Qwen35MoeTextConfig& config, std::uint32_t tp_size, std::uint32_t tp_rank,
     bool vocab_parallel_lm_head) {
     return make_qwen35moe_tensor_parallel_context(

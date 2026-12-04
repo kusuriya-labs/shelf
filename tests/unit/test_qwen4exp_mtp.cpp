@@ -186,7 +186,10 @@ int main(int argc, char** argv) {
     }
 
     q35::ExecutorModelInput input;
-    input.model.config = &mtp_config;
+    input.model.geometry.hidden_size = mtp_config.hidden_size;
+    input.model.geometry.vocab_size = mtp_config.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(
+        mtp_config.num_hidden_layers);
     input.model.embed_tokens = &weights.embed_tokens;
     input.lowered = lowered.release();
 
@@ -203,6 +206,15 @@ int main(int argc, char** argv) {
     exec_config.external_mask_bytes = ((mask_blocks + 7u) / 8u + 3u) & ~3u;
     exec_config.emit_normed_token_hidden = true;
     exec_config.normed_token_hidden_width = wide;
+    exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(mtp_config.attention_head_dim) *
+        mtp_config.partial_rotary_factor);
+    exec_config.rope.legacy_theta = mtp_config.rope_theta;
+    exec_config.kv.head_dim = static_cast<std::uint32_t>(mtp_config.attention_head_dim);
+    exec_config.kv.kv_heads = static_cast<std::uint32_t>(mtp_config.num_key_value_heads);
+    exec_config.kv.num_attention_layers = 1u;
+    exec_config.gdn_key_heads = mtp_config.linear_num_key_heads != 0u
+        ? static_cast<std::uint32_t>(mtp_config.linear_num_key_heads) : 16u;
     auto executor = q35::create_executor(std::move(input), slots.value(), gdn.value(),
                                          kv.value(), arena, exec_config);
     if (!executor.ok()) {

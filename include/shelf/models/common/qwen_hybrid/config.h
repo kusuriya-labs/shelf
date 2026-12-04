@@ -1,6 +1,6 @@
 #pragma once
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/stop_tokens.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
 
 #include <cstddef>
 #include <string>
@@ -30,7 +30,7 @@ struct QwenHybridConfig {
     std::size_t num_key_value_heads = 0;
     std::size_t attention_head_dim = 0;
 
-    StopTokens stop_tokens;
+    shelf::scheduling::StopTokens stop_tokens;
 
     float rms_norm_eps = 1.0e-6f;
     float rope_theta = 10000000.0f;

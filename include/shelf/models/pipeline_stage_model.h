@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/qwen35/runtime/executor.h>
 
@@ -83,10 +83,10 @@ protected:
 using PipelineStageModelBuilder =
     shelf::Result<std::unique_ptr<PipelineStageModel>> (*)(
         const std::string& model_dir,
-        const shelf::qwen_hybrid::PipelineStage& stage,
+        const shelf::runtime::PipelineStage& stage,
         gpu::GpuArena& arena,
         hipStream_t stream,
-        const shelf::qwen_hybrid::HybridLoadOptions& load_options);
+        const shelf::weights::ModelLoadOptions& load_options);
 
 // The builder for the checkpoint in `model_dir`, chosen by its declared architecture. The
 // stage runtime takes it as a value: the choice between the families lives in this layer.

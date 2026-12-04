@@ -72,13 +72,13 @@ Status spec_greedy_accept(
 }
 
 bool spec_bound_result(SpecVerifyResult& result, uint32_t remaining_tokens,
-                       const qwen_hybrid::StopTokens& stop_tokens) {
+                       const shelf::scheduling::StopTokens& stop_tokens) {
     const uint32_t limit = std::min(remaining_tokens,
         static_cast<uint32_t>(result.emitted_tokens.size()));
     uint32_t count = limit;
     bool stopped = false;
     for (uint32_t i = 0u; i < limit; ++i) {
-        if (qwen_hybrid::is_stop_token(stop_tokens, result.emitted_tokens[i])) {
+        if (shelf::scheduling::is_stop_token(stop_tokens, result.emitted_tokens[i])) {
             count = i + 1u;
             stopped = true;
             break;

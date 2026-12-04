@@ -97,10 +97,10 @@ private:
 }  // namespace
 
 Result<std::unique_ptr<::shelf::models::PipelineStageModel>> build_pipeline_stage_model(
-    const std::string& model_dir, const qhy::PipelineStage& stage, gpu::GpuArena& arena,
-    hipStream_t stream, const qhy::HybridLoadOptions& load_options) {
+    const std::string& model_dir, const ::shelf::runtime::PipelineStage& stage, gpu::GpuArena& arena,
+    hipStream_t stream, const shelf::weights::ModelLoadOptions& load_options) {
     Qwen35MoeLoadOptions moe_options;
-    static_cast<qhy::HybridLoadOptions&>(moe_options) = load_options;
+    static_cast<shelf::weights::ModelLoadOptions&>(moe_options) = load_options;
     moe_options.stage = stage;
     auto model_result = Qwen35MoeModel::load_from_safetensors(model_dir, arena, stream,
                                                                moe_options);

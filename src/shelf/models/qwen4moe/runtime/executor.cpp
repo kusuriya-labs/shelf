@@ -5,6 +5,7 @@
 #include <shelf/models/common/qwen4_hybrid/ple_input.h>
 #include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
+#include <shelf/runtime/gdn_state_layout.h>
 
 #include <algorithm>
 #include <span>
@@ -26,7 +27,7 @@ struct StatePoolLayouts {
 
 StatePoolLayouts state_pool_layouts(const qwen4_hybrid::Qwen4TextConfig& cfg,
                                     std::uint32_t max_context_tokens,
-                                    const qhy::PipelineStage& stage = {},
+                                    const ::shelf::runtime::PipelineStage& stage = {},
                                     std::uint32_t extra_attention_layers = 0u) {
     const auto counts = qhy::count_layer_topology(cfg);
     std::uint32_t attention_layers = counts.attention_layers + extra_attention_layers;
@@ -87,7 +88,9 @@ Result<qwen35::ExecutorPlan> plan_model_executor(
         model.text_config(), options.max_context_tokens, options.stage);
 
     q35::ExecutorModelInput input;
-    input.model.config = &cfg;
+    input.model.geometry.hidden_size = cfg.hidden_size;
+    input.model.geometry.vocab_size = cfg.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &model.weights().embed_tokens;
     input.lowered = lowered.release();
     input.uses_qsa_state = state_layouts.uses_qsa;
@@ -99,7 +102,21 @@ Result<qwen35::ExecutorPlan> plan_model_executor(
     input.ple_conv_layers = state_layouts.ple_conv.num_ple_states;
     input.ple_conv_channels = state_layouts.ple_conv.channels;
 
-    auto plan_res = q35::plan_executor(std::move(input), max_sequences, config);
+    q35::ExecutorConfig exec_config = config;
+    exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(cfg.attention_head_dim) * cfg.partial_rotary_factor);
+    exec_config.rope.legacy_theta = cfg.rope_theta;
+    exec_config.kv.head_dim = static_cast<std::uint32_t>(cfg.attention_head_dim);
+    exec_config.kv.kv_heads = (config.tp != nullptr && config.tp->tp_size > 1)
+        ? config.tp->local_key_value_heads
+        : static_cast<std::uint32_t>(cfg.num_key_value_heads);
+    exec_config.kv.num_attention_layers =
+        ::shelf::runtime::stage_attention_layers(cfg, config.stage);
+    exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
+        ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
+    exec_config.stop_tokens = cfg.stop_tokens;
+
+    auto plan_res = q35::plan_executor(std::move(input), max_sequences, exec_config);
     if (!plan_res.ok()) return plan_res.status();
     q35::ExecutorPlan plan = plan_res.release();
     if (state_layouts.uses_ple_conv) {

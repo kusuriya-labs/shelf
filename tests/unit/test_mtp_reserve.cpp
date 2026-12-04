@@ -1,4 +1,5 @@
 #include <shelf/inference/state/gdn_state.h>
+#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/kv_pages.h>
@@ -42,6 +43,7 @@ int main() {
     check(mtp_spec_rows(0u, 4u) == 0u, "no slots reserve nothing");
 
     const auto full = reference_config();
+    const auto draft_geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(full);
     const auto gdn_full = shelf::qwen35::make_qwen35_gdn_state_layout(full);
     const auto gdn_local = shelf::qwen35::make_qwen35_gdn_state_layout_local(
         full, 36u, 8u, 24u);
@@ -88,9 +90,9 @@ int main() {
     options.kv_dtype = shelf::kernel::KVCacheDType::FP8_E4M3;
 
     const std::size_t drafter_full = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-        full, options, 640u, 0u, true);
+        draft_geometry, options, 640u, 0u, true, {}, &gdn_full);
     const std::size_t drafter_local = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-        full, options, 640u, 0u, true, {}, &gdn_local);
+        draft_geometry, options, 640u, 0u, true, {}, &gdn_local);
     check(drafter_local < drafter_full,
           "a tp rank reserves its local target gdn snapshot");
 
@@ -99,7 +101,7 @@ int main() {
     mtp_shape.max_out_features = 6144u;
     mtp_shape.max_dense_bytes = 2560u * 6144u * 2u;
     const std::size_t drafter_shaped = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-        full, options, 640u, 0u, true, mtp_shape, &gdn_local);
+        draft_geometry, options, 640u, 0u, true, mtp_shape, &gdn_local);
     check(drafter_shaped < drafter_local,
           "the drafter reserves its own exl3 staging planes, not the generic bound");
 

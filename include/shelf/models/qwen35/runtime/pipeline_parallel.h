@@ -12,9 +12,9 @@ using ::shelf::runtime::PipelineStageRuntimeConfig;
 ::shelf::Result<std::unique_ptr<shelf::models::PipelineStageModel>>
 build_dense_pipeline_stage_model(
     const std::string& model_dir,
-    const ::shelf::qwen_hybrid::PipelineStage& stage,
+    const ::shelf::runtime::PipelineStage& stage,
     gpu::GpuArena& arena,
     hipStream_t stream,
-    const ::shelf::qwen_hybrid::HybridLoadOptions& load_options);
+    const ::shelf::weights::ModelLoadOptions& load_options);
 
 }  // namespace shelf::qwen35::runtime

@@ -11,7 +11,7 @@ namespace shelf::plamo3 {
 namespace RT = shelf::runtime;
 namespace QH = shelf::qwen_hybrid;
 
-Result<QH::HybridLoweredPrimitives> lower_to_primitives(const Config& c, const ModelWeights& w) {
+Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(const Config& c, const ModelWeights& w) {
     if (w.layers.size() != c.num_hidden_layers || c.sliding_window_pattern == 0 ||
         c.head_dim == 0 || c.num_key_value_heads == 0 ||
         c.num_attention_heads % c.num_key_value_heads != 0 ||
@@ -31,7 +31,7 @@ Result<QH::HybridLoweredPrimitives> lower_to_primitives(const Config& c, const M
         w.layers[0].q.exl3_ka == 5 && w.layers[0].down.exl3_ka == 4 &&
         w.lm_head.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1 &&
         w.lm_head.exl3_ka == 8;
-    QH::HybridLoweredPrimitives lowered;
+    ::shelf::runtime::LoweredPrimitives lowered;
     auto& pg = lowered.graph;
     QH::Emitter em{pg};
     auto weight = [&](const shelf::weights::MatrixWeight& m) {

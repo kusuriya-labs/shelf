@@ -96,7 +96,7 @@ VocabParallelHead vocab_parallel_head(const MatrixWeight& lm_head, std::uint32_t
 
 }  // namespace
 
-Result<QH::HybridLoweredPrimitives> lower_qwen4_to_primitives(
+Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     const Qwen4TextConfig& config, const Qwen4RankWeights& weights,
     const Qwen4LowerOptions& options) {
     if (options.max_context_tokens == 0u) {
@@ -234,7 +234,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4_to_primitives(
     const std::uint32_t rotary_dim =
         static_cast<std::uint32_t>(static_cast<double>(head_dim) * partial);
 
-    QH::HybridLoweredPrimitives lowered;
+    ::shelf::runtime::LoweredPrimitives lowered;
     RT::PrimitiveGraph& pg = lowered.graph;
     pg.grouped_row_shape = RT::GroupedRowShape{local_experts, top_k};
 
@@ -859,7 +859,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4_to_primitives(
     return lowered;
 }
 
-Result<QH::HybridLoweredPrimitives> lower_qwen4_mtp_to_primitives(
+Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const Qwen4TextConfig& config, const Qwen4RankWeights& weights,
     const Qwen4LowerOptions& options) {
     if (!weights.mtp.present) {
@@ -919,7 +919,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const std::uint32_t rotary_dim =
         static_cast<std::uint32_t>(static_cast<double>(head_dim) * partial);
 
-    QH::HybridLoweredPrimitives lowered;
+    ::shelf::runtime::LoweredPrimitives lowered;
     RT::PrimitiveGraph& pg = lowered.graph;
     pg.grouped_row_shape = RT::GroupedRowShape{local_experts, top_k};
 

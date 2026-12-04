@@ -3,12 +3,12 @@
 #include <shelf/core/status.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/runtime/parallel/stage_range.h>
 
 namespace shelf {
 namespace runtime {
 
-using ::shelf::qwen_hybrid::PipelineStage;
+using ::shelf::runtime::PipelineStage;
 
 inline std::uint32_t stage_layer_count(const shelf::qwen_hybrid::QwenHybridConfig& tc,
                                        const PipelineStage& stage) {

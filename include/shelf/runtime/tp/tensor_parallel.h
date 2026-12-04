@@ -126,10 +126,10 @@ struct TpRankRuntimeConfig {
     std::uint32_t tp_combine_f32 = 0;
     bool emit_normed_token_hidden = false;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
-    ::shelf::qwen_hybrid::HybridLoadOptions load_options;
+    ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;
     bool mtp_split = false;
-    ::shelf::qwen_hybrid::PipelineStage pipeline_stage;
+    ::shelf::runtime::PipelineStage pipeline_stage;
     MtpBatchReserveConfig mtp_batch;
 };
 
@@ -243,10 +243,10 @@ struct TpCoordinatorConfig {
     TpCombineBackend combine_backend = TpCombineBackend::Event;
     bool emit_normed_token_hidden = false;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
-    ::shelf::qwen_hybrid::HybridLoadOptions load_options;
+    ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;
     bool mtp_split = false;
-    ::shelf::qwen_hybrid::PipelineStage pipeline_stage;
+    ::shelf::runtime::PipelineStage pipeline_stage;
     MtpBatchReserveConfig mtp_batch;
 };
 

@@ -82,9 +82,9 @@ private:
 
 Result<std::unique_ptr<shelf::models::PipelineStageModel>> build_dense_pipeline_stage_model(
     const std::string& model_dir, const PipelineStage& stage, gpu::GpuArena& arena,
-    hipStream_t stream, const shelf::qwen_hybrid::HybridLoadOptions& load_options) {
+    hipStream_t stream, const shelf::weights::ModelLoadOptions& load_options) {
     Qwen35LoadOptions dense_options;
-    static_cast<shelf::qwen_hybrid::HybridLoadOptions&>(dense_options) = load_options;
+    static_cast<shelf::weights::ModelLoadOptions&>(dense_options) = load_options;
     dense_options.stage = stage;
     auto model_result =
         Qwen35Model::load_from_safetensors(model_dir, arena, stream, dense_options);

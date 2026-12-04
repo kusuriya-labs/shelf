@@ -263,7 +263,7 @@ Status emit_moe_ffn(
 
 }  // namespace
 
-static Result<QH::HybridLoweredPrimitives> lower_blocks(
+static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
     const Qwen35MoeTextConfig& config,
     const Qwen35MoeModelWeights& weights,
     const Qwen35MoeLowerOptions& options, const Qwen35MoeMtpWeights* mtp) {
@@ -363,7 +363,7 @@ static Result<QH::HybridLoweredPrimitives> lower_blocks(
                                           "MoE lowering: linear_num_value_heads must divide by tp_size");
     if (!local_value_heads.ok()) return local_value_heads.status();
 
-    QH::HybridLoweredPrimitives lowered;
+    ::shelf::runtime::LoweredPrimitives lowered;
     RT::PrimitiveGraph& pg = lowered.graph;
     pg.grouped_row_shape = RT::GroupedRowShape{local_experts, top_k};
 
@@ -667,13 +667,13 @@ static Result<QH::HybridLoweredPrimitives> lower_blocks(
     return lowered;
 }
 
-Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_to_primitives(
+Result<::shelf::runtime::LoweredPrimitives> lower_qwen35_moe_to_primitives(
     const Qwen35MoeTextConfig& config, const Qwen35MoeModelWeights& weights,
     const Qwen35MoeLowerOptions& options) {
     return lower_blocks(config, weights, options, nullptr);
 }
 
-Result<QH::HybridLoweredPrimitives> lower_qwen35_moe_mtp_to_primitives(
+Result<::shelf::runtime::LoweredPrimitives> lower_qwen35_moe_mtp_to_primitives(
     const Qwen35MoeTextConfig& config, const Qwen35MoeModelWeights& weights,
     float rope_factor, const MW* head) {
     if (!weights.mtp) return Status::invalid_state("MoE MTP block missing", __FILE__, __LINE__);

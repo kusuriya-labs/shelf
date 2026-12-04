@@ -1,4 +1,5 @@
 #include <shelf/models/model_policy.h>
+#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/loaded_model.h>
@@ -205,6 +206,8 @@ std::size_t mtp_batch_reserve_bytes(
     options.window_tokens = config.window_tokens;
     options.sink_tokens = config.sink_tokens;
     options.kv_dtype = config.kv_dtype;
+    const auto draft_geometry =
+        shelf::qwen_hybrid::make_mtp_draft_geometry(text_config);
     if (model.qwen4exp_model() != nullptr && !model.qwen4exp_model()->weights().mtp.present) {
         return std::size_t{0};
     }
@@ -221,7 +224,7 @@ std::size_t mtp_batch_reserve_bytes(
         const std::uint32_t batch_rows = std::max(
             options.max_batch_rows, config.max_requests * (options.num_drafts + 1u));
         drafter_bytes = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-            text_config, options, model.token_row_ffn_size(),
+            draft_geometry, options, model.token_row_ffn_size(),
             model.mtp_grouped_reserve_bytes(batch_rows, options.max_seq_len + 1u),
             model.uses_exl3_linear(), model.mtp_exl3_linear_shape(),
             config.max_requests);
@@ -234,7 +237,7 @@ std::size_t mtp_batch_reserve_bytes(
         }
     } else if (tp_rank == 0u) {
         drafter_bytes = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-            text_config, options, model.token_row_ffn_size(),
+            draft_geometry, options, model.token_row_ffn_size(),
             model.mtp_grouped_reserve_bytes(
                 shelf::runtime::mtp::mtp_drafter_rows(options),
                 options.max_seq_len + 1u),

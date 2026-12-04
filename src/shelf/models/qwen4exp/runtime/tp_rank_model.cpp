@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
@@ -49,7 +50,7 @@ struct Qwen4ExpStatePoolLayouts {
 
 Qwen4ExpStatePoolLayouts qwen4exp_state_pool_layouts(
     const Qwen4ExpTextConfig& cfg, std::uint32_t max_context_tokens,
-    const qhy::PipelineStage& stage = {},
+    const ::shelf::runtime::PipelineStage& stage = {},
     std::uint32_t extra_attention_layers = 0u) {
     const auto counts = qhy::count_layer_topology(cfg);
     std::uint32_t attention_layers = counts.attention_layers + extra_attention_layers;
@@ -81,7 +82,7 @@ Qwen4ExpStatePoolLayouts qwen4exp_state_pool_layouts(
 class Qwen4ExpTpRankModel final : public TpRankModel {
 public:
     Qwen4ExpTpRankModel(Qwen4ExpModel&& model,
-                        qhy::TensorParallelContext&& context,
+                        ::shelf::runtime::TensorParallelContext&& context,
                         std::uint32_t max_context_tokens)
         : model_(std::move(model)), context_(context),
           max_context_tokens_(max_context_tokens) {
@@ -233,7 +234,7 @@ public:
             cfg, model_.weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         shelf::runtime::mtp::MtpDrafterInput input;
-        input.config = &hybrid_config();
+        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
         input.embed_tokens = &model_.weights().embed_tokens;
         input.lowered = lowered.release();
         input.token_row_intermediate =
@@ -328,7 +329,7 @@ private:
         total += h.hc_norm.ndim() == 0u ? 0u : h.hc_norm.dim(0) * 2u;
     }
     Qwen4ExpModel model_;
-    qhy::TensorParallelContext context_;
+    ::shelf::runtime::TensorParallelContext context_;
     std::uint32_t max_context_tokens_ = 512u;
     std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
@@ -385,9 +386,26 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
     }
 
     q35::ExecutorModelInput input;
-    input.model.config = &cfg;
+    input.model.geometry.hidden_size = cfg.hidden_size;
+    input.model.geometry.vocab_size = cfg.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &model.weights().embed_tokens;
     input.lowered = lowered.release();
+    exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(cfg.attention_head_dim) * cfg.partial_rotary_factor);
+    exec_config.rope.legacy_theta = cfg.rope_theta;
+    exec_config.kv.head_dim = static_cast<std::uint32_t>(cfg.attention_head_dim);
+    exec_config.kv.kv_heads = (config.tp != nullptr && config.tp->tp_size > 1)
+        ? config.tp->local_key_value_heads
+        : static_cast<std::uint32_t>(cfg.num_key_value_heads);
+    exec_config.kv.num_attention_layers =
+        ::shelf::runtime::stage_attention_layers(cfg, config.stage) + extra_attn;
+    exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
+        ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
+    exec_config.stop_tokens = cfg.stop_tokens;
+    const std::string& identity = cfg.declared_text_model_type.empty()
+        ? cfg.declared_model_type : cfg.declared_text_model_type;
+    exec_config.default_verify_graph_cache = identity == "qwen3_5_qsa";
     const auto state_layouts = qwen4exp_state_pool_layouts(
         cfg, options.max_context_tokens, options.stage, extra_attn);
     input.uses_qsa_state = state_layouts.uses_qsa;
@@ -400,20 +418,22 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
     input.ple_conv_channels = state_layouts.ple_conv.channels;
 
     if (config.loop_depth > 1u) {
-        exec_config.validate_geometry = [extra_gdn, extra_attn](
-            const qhy::QwenHybridConfig& tc,
-            const ::shelf::runtime::TensorParallelContext* tp,
-            const qhy::PipelineStage& stage,
+        const std::uint32_t expected_gdn_layers =
+            ::shelf::runtime::stage_gdn_layers(cfg, config.stage) + extra_gdn;
+        const auto expected_gdn = ::shelf::runtime::make_gdn_state_layout_local(
+            cfg, expected_gdn_layers,
+            config.tp != nullptr ? config.tp->local_gdn_key_heads
+                                 : static_cast<std::uint32_t>(cfg.linear_num_key_heads),
+            config.tp != nullptr ? config.tp->local_gdn_value_heads
+                                 : static_cast<std::uint32_t>(cfg.linear_num_value_heads));
+        const std::uint32_t expected_attn_layers = exec_config.kv.num_attention_layers;
+        const std::uint32_t expected_kv_heads = exec_config.kv.kv_heads;
+        const std::uint32_t expected_head_dim = exec_config.kv.head_dim;
+        exec_config.validate_geometry = [expected_gdn_layers, expected_gdn,
+                                         expected_attn_layers, expected_kv_heads,
+                                         expected_head_dim](
             const ::shelf::state::GdnStatePoolLayout& actual_gdn,
             const ::shelf::state::PagedKVPool& kv_pool) -> Status {
-            const std::uint32_t expected_gdn_layers =
-                ::shelf::runtime::stage_gdn_layers(tc, stage) + extra_gdn;
-            const auto expected_gdn = ::shelf::runtime::make_gdn_state_layout_local(
-                tc, expected_gdn_layers,
-                tp != nullptr ? tp->local_gdn_key_heads
-                              : static_cast<std::uint32_t>(tc.linear_num_key_heads),
-                tp != nullptr ? tp->local_gdn_value_heads
-                              : static_cast<std::uint32_t>(tc.linear_num_value_heads));
             const bool empty_gdn =
                 actual_gdn.num_gdn_states == 0u && expected_gdn_layers == 0u;
             if (!empty_gdn &&
@@ -427,13 +447,6 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
                     "Qwen4Exp GDN state pool geometry does not match looped config",
                     __FILE__, __LINE__);
             }
-            const std::uint32_t expected_attn_layers =
-                ::shelf::runtime::stage_attention_layers(tc, stage) + extra_attn;
-            const std::uint32_t expected_kv_heads = (tp != nullptr && tp->tp_size > 1u)
-                ? tp->local_key_value_heads
-                : static_cast<std::uint32_t>(tc.num_key_value_heads);
-            const std::uint32_t expected_head_dim =
-                static_cast<std::uint32_t>(tc.attention_head_dim);
             if (kv_pool.num_attention_layers() != expected_attn_layers ||
                 kv_pool.kv_heads() != expected_kv_heads ||
                 kv_pool.head_dim() != expected_head_dim) {
@@ -535,7 +548,7 @@ Result<std::unique_ptr<TpRankModel>> build_qwen4exp_tp_rank_model(
         load_options, config.ep_size, config.ep_rank);
     if (!model.ok()) return model.status();
 
-    qhy::TensorParallelContext context;
+    ::shelf::runtime::TensorParallelContext context;
     context.tp_size = backbone_tp_size;
     context.tp_rank = backbone_tp_rank;
     context.local_attention_heads =

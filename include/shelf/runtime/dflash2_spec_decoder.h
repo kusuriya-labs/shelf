@@ -9,7 +9,7 @@
 #include <shelf/runtime/gdn_spec_history.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/runtime/state_types.h>
-#include <shelf/models/common/qwen_hybrid/stop_tokens.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/runtime/dflash2_spec_config.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/execution_types.h>

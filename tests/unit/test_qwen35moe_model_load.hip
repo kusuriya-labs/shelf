@@ -82,7 +82,7 @@ static_assert(std::is_base_of_v<qhy::HybridModelLevelWeights, moe::Qwen35MoeMode
 static_assert(has_dense_ffn<q35::Qwen35LayerWeights> && !has_moe_ffn<q35::Qwen35LayerWeights>);
 static_assert(has_moe_ffn<moe::Qwen35MoeLayerWeights> && !has_dense_ffn<moe::Qwen35MoeLayerWeights>);
 static_assert(!has_nested_body<moe::Qwen35MoeModelWeights>);
-static_assert(!has_mtp_option<qhy::HybridLoadOptions>);
+static_assert(!has_mtp_option<shelf::weights::ModelLoadOptions>);
 static_assert(has_mtp_option<q35::Qwen35LoadOptions>);
 static_assert(has_mtp_option<moe::Qwen35MoeLoadOptions>);
 
@@ -246,7 +246,7 @@ int main() {
         // first / last rule, and the planes of the other stage are not resident at all.
         moe::Qwen35MoeLoadOptions first_opts;
         first_opts.stage.enabled = true;
-        first_opts.stage.layers = qhy::StageRange{0u, 1u};
+        first_opts.stage.layers = ::shelf::runtime::StageRange{0u, 1u};
         auto first =
             moe::load_qwen35moe_weights((root / "moe").string(), gpu_arena, stream, first_opts);
         check(first.ok(), "stage 0 of a two layer MoE loads");
@@ -274,7 +274,7 @@ int main() {
 
         moe::Qwen35MoeLoadOptions last_opts;
         last_opts.stage.enabled = true;
-        last_opts.stage.layers = qhy::StageRange{1u, 2u};
+        last_opts.stage.layers = ::shelf::runtime::StageRange{1u, 2u};
         auto last =
             moe::load_qwen35moe_weights((root / "moe").string(), gpu_arena, stream, last_opts);
         check(last.ok(), "stage 1 of a two layer MoE loads");
@@ -307,7 +307,7 @@ int main() {
                   "a stage of an expert-axis rank is rejected before reading tensors");
         }
 
-        for (const qhy::StageRange bad : {qhy::StageRange{1u, 1u}, qhy::StageRange{0u, 3u}}) {
+        for (const ::shelf::runtime::StageRange bad : {::shelf::runtime::StageRange{1u, 1u}, ::shelf::runtime::StageRange{0u, 3u}}) {
             moe::Qwen35MoeLoadOptions bad_opts;
             bad_opts.stage.enabled = true;
             bad_opts.stage.layers = bad;

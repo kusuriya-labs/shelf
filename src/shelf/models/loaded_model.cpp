@@ -1,4 +1,5 @@
 #include <shelf/models/loaded_model.h>
+#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/hunyuan_dense/model/lower_to_primitives.h>
 #include <shelf/models/plamo3/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -335,6 +336,11 @@ std::size_t LoadedModel::executor_reserve_bytes(std::size_t max_batch_rows,
         static_cast<std::uint32_t>(max_scheduled_output_rows);
     reserve_config.target_hidden_tap_count = static_cast<std::uint32_t>(target_hidden_tap_count);
     reserve_config.exl3_linear_shape = exl3_linear_shape();
+    {
+        const auto& hc = hybrid_config();
+        reserve_config.rope.rotary_dim = static_cast<std::uint32_t>(
+            static_cast<double>(hc.attention_head_dim) * hc.partial_rotary_factor);
+    }
 
     // The dense FFN term of the shared estimate stands in for the FFN activations that
     // still sit at token rows: for a model with grouped experts those are its shared expert.
@@ -454,12 +460,24 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
             hunyuan_->config, hunyuan_->weights);
         if (!lowered.ok()) return lowered.status();
         shelf::qwen35::ExecutorModelInput input;
-        input.model.config = &hunyuan_->hybrid;
+        input.model.geometry.hidden_size = hunyuan_->hybrid.hidden_size;
+        input.model.geometry.vocab_size = hunyuan_->hybrid.vocab_size;
+        input.model.geometry.num_layers = static_cast<std::uint32_t>(
+            hunyuan_->hybrid.num_hidden_layers);
         input.model.embed_tokens = &hunyuan_->weights.embed_tokens;
         input.lowered = lowered.release();
         shelf::qwen35::ExecutorConfig resolved = config;
         resolved.exl3_linear_shape = exl3_linear_shape();
         resolved.rope_profiles = {profile.value()};
+        resolved.rope.rotary_dim = static_cast<std::uint32_t>(hunyuan_->hybrid.attention_head_dim);
+        resolved.rope.legacy_theta = hunyuan_->hybrid.rope_theta;
+        resolved.kv.head_dim = static_cast<std::uint32_t>(hunyuan_->hybrid.attention_head_dim);
+        resolved.kv.kv_heads = static_cast<std::uint32_t>(hunyuan_->hybrid.num_key_value_heads);
+        resolved.kv.num_attention_layers = static_cast<std::uint32_t>(
+            hunyuan_->hybrid.num_hidden_layers);
+        resolved.gdn_key_heads = 16u;
+        resolved.stop_tokens = hunyuan_->hybrid.stop_tokens;
+        resolved.hunyuan_decode_fusion = true;
         return shelf::qwen35::plan_executor(std::move(input), max_sequences, resolved);
     }
     if (plamo_ != nullptr) {
@@ -469,7 +487,10 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
         auto lowered = shelf::plamo3::lower_to_primitives(plamo_->config, plamo_->weights);
         if (!lowered.ok()) return lowered.status();
         shelf::qwen35::ExecutorModelInput input;
-        input.model.config = &plamo_->hybrid;
+        input.model.geometry.hidden_size = plamo_->hybrid.hidden_size;
+        input.model.geometry.vocab_size = plamo_->hybrid.vocab_size;
+        input.model.geometry.num_layers = static_cast<std::uint32_t>(
+            plamo_->hybrid.num_hidden_layers);
         input.model.embed_tokens = &plamo_->weights.embed_tokens;
         input.lowered = lowered.release();
         shelf::qwen35::ExecutorConfig resolved = config;
@@ -488,6 +509,15 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
         full.beta_fast = c.full_rope.beta_fast; full.beta_slow = c.full_rope.beta_slow;
         full.truncate = c.full_rope.truncate; full.float32_frequencies = true;
         resolved.rope_profiles = {local, full};
+        resolved.rope.rotary_dim = static_cast<std::uint32_t>(c.head_dim);
+        resolved.rope.legacy_theta = static_cast<float>(c.local_rope.theta);
+        resolved.kv.head_dim = static_cast<std::uint32_t>(c.head_dim);
+        resolved.kv.kv_heads = static_cast<std::uint32_t>(c.num_key_value_heads);
+        resolved.kv.num_attention_layers = static_cast<std::uint32_t>(c.num_hidden_layers);
+        resolved.gdn_key_heads = 16u;
+        resolved.stop_tokens = plamo_->hybrid.stop_tokens;
+        resolved.plamo_megakernel = true;
+        resolved.plamo_hip_graph = true;
         return shelf::qwen35::plan_executor(std::move(input), max_sequences, resolved);
     }
     if (qwen4moe_ != nullptr) {
@@ -627,9 +657,12 @@ std::size_t LoadedModel::mtp_drafter_reserve_bytes(
     if (qwen4exp_ != nullptr) {
         shape = shelf::qwen4exp::mtp_exl3_linear_shape(qwen4exp_->weights());
     }
+    const auto draft_geometry =
+        shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
+    const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(hybrid_config());
     return shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-        hybrid_config(), options, terms.token_row_intermediate,
-        terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape);
+        draft_geometry, options, terms.token_row_intermediate,
+        terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape, &target_gdn);
 }
 
 std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(
@@ -644,34 +677,36 @@ std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(
     const MtpExecutorTerms terms = mtp_executor_terms(*this, rows, options.max_seq_len + 1u);
     shelf::runtime::mtp::MtpDrafterConfig per_request = options;
     per_request.allocate_spec_buffers = false;
+    const auto draft_geometry =
+        shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
+    const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(hybrid_config());
     shelf::weights::Exl3LinearShape shape;
     if (qwen4moe_ != nullptr) {
         const auto shared = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-            hybrid_config(), per_request, terms.token_row_intermediate,
+            draft_geometry, per_request, terms.token_row_intermediate,
             terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape,
             requests);
         const char* fused = std::getenv("SHELF_MTP_FUSED_VERIFY");
         if (fused != nullptr && (*fused == '0' || *fused == '\0')) return shared;
         return shared + shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
-            shelf::qwen35::make_qwen35_gdn_state_layout(hybrid_config()), spec_rows, requests);
+            target_gdn, spec_rows, requests);
     }
     if (qwen4exp_ != nullptr) {
         shape = shelf::qwen4exp::mtp_exl3_linear_shape(qwen4exp_->weights());
         const auto shared = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-            hybrid_config(), per_request, terms.token_row_intermediate,
+            draft_geometry, per_request, terms.token_row_intermediate,
             terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape,
             requests);
         const char* fused = std::getenv("SHELF_MTP_FUSED_VERIFY");
         if (fused != nullptr && (*fused == '0' || *fused == '\0')) return shared;
         return shared + shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
-            shelf::qwen35::make_qwen35_gdn_state_layout(hybrid_config()), spec_rows, requests);
+            target_gdn, spec_rows, requests);
     }
     const std::size_t drafter = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
-        hybrid_config(), per_request, terms.token_row_intermediate,
-        terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape);
+        draft_geometry, per_request, terms.token_row_intermediate,
+        terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape, &target_gdn);
     const std::size_t state = shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
-        shelf::qwen35::make_qwen35_gdn_state_layout(hybrid_config()),
-        spec_rows, requests);
+        target_gdn, spec_rows, requests);
     return drafter * max_requests + state;
 }
 
@@ -684,7 +719,7 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
             __LINE__);
     }
     shelf::runtime::mtp::MtpDrafterInput input;
-    input.config = &hybrid_config();
+    input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
     input.embed_tokens = &embed_tokens();
     const std::size_t rows = shelf::runtime::mtp::mtp_drafter_rows(options);
     const MtpExecutorTerms terms = mtp_executor_terms(*this, rows, options.max_seq_len + 1u);

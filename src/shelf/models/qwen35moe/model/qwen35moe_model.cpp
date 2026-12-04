@@ -35,7 +35,7 @@ Result<Qwen35MoeModel> Qwen35MoeModel::load_from_safetensors(
 Result<Qwen35MoeModel> Qwen35MoeModel::adopt(
     Qwen35MoeModelWeights&& weights,
     Qwen35MoeTextConfig text_config,
-    const shelf::qwen_hybrid::PipelineStage& stage) {
+    const shelf::runtime::PipelineStage& stage) {
     Status validation = validate_qwen35moe_weights(weights, text_config, 1u, 0u, stage);
     if (!validation.ok()) return validation;
     return Qwen35MoeModel(std::move(weights), std::move(text_config), stage);

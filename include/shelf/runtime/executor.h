@@ -1,11 +1,12 @@
 #pragma once
-#include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/lowered_primitives.h>
-#include <shelf/models/common/qwen_hybrid/stage_range.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
+#include <shelf/runtime/graph/lowered_primitives.h>
+#include <shelf/runtime/parallel/stage_range.h>
+#include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>
-#include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
+#include <shelf/runtime/parallel/tensor_parallel_context.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/elementwise_dispatch.h>
@@ -181,7 +182,6 @@ using ::shelf::scheduling::KVCapacityManager;
 using ::shelf::scheduling::compute_max_kv_tokens;
 using ::shelf::scheduling::kv_pages_for_tokens;
 using ::shelf::scheduling::additional_kv_pages;
-using TensorParallelContext = ::shelf::qwen_hybrid::TensorParallelContext;
 
 using ::shelf::execution::HostExecutionContext;
 using ::shelf::execution::kHostExternalValueCapacity;
@@ -204,9 +204,6 @@ enum class DecodeStatus : uint8_t {
 };
 
 using GeometryValidator = std::function<Status(
-    const shelf::qwen_hybrid::QwenHybridConfig&,
-    const TensorParallelContext*,
-    const ::shelf::qwen_hybrid::PipelineStage&,
     const GdnStatePoolLayout&,
     const PagedKVPool&)>;
 
@@ -223,10 +220,13 @@ struct ExecutorConfig {
     uint32_t max_context_tokens = 0;
     ::shelf::runtime::DecodeBackend backend = ::shelf::runtime::DecodeBackend::Hip;
     const TensorParallelContext* tp = nullptr;
+    ResolvedRopeGeometry rope;
+    KvGeometry kv;
+    std::uint32_t gdn_key_heads = 0;
     EffectiveRopeProfile rope_profile;
     // Empty retains the legacy single-table profile and theta.
     std::vector<EffectiveRopeProfile> rope_profiles;
-    ::shelf::qwen_hybrid::PipelineStage stage;
+    ::shelf::runtime::PipelineStage stage;
     // Width of the hidden a pipeline stage receives and emits. 0 uses the model's own
     // hidden size. A family whose stage boundary carries a wider stream (Qwen4Exp's
     // hyper-connection stack) states it here so the transfer buffers are sized for it.
@@ -250,6 +250,12 @@ struct ExecutorConfig {
     uint32_t loop_core_end = 0;
     int32_t loop_think_start_id = 248068;
     int32_t loop_think_end_id = 248069;
+    bool hunyuan_decode_fusion = false;
+    bool plamo_megakernel = false;
+    bool plamo_hip_graph = false;
+    bool default_verify_graph_cache = false;
+    bool allow_chunked_recurrent_tree_verify = false;
+    shelf::scheduling::StopTokens stop_tokens;
 };
 
 using ::shelf::runtime::DispatchStagingPool;
@@ -259,7 +265,7 @@ using ::shelf::runtime::ProgramStagingMeta;
 // embedding table the drafter looks tokens up in. Both are the same whatever a layer's FFN
 // is, so the executor needs nothing else from the model's weights after lowering.
 struct RuntimeModelView {
-    const shelf::qwen_hybrid::QwenHybridConfig* config = nullptr;
+    ModelGeometry geometry;
     const shelf::weights::MatrixWeight* embed_tokens = nullptr;
 };
 
@@ -277,7 +283,7 @@ struct LayerOverrideSource {
 // lowers its own weights and hands the result here, so the executor names no family.
 struct ExecutorModelInput {
     RuntimeModelView model;
-    shelf::qwen_hybrid::HybridLoweredPrimitives lowered;
+    shelf::runtime::LoweredPrimitives lowered;
     std::vector<LayerOverrideSource> layer_overrides;
 
     // Qwen4Exp model-level state that is not part of the GDN / KV pools.

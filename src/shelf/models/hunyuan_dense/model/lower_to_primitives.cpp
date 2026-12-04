@@ -12,7 +12,7 @@ namespace shelf::hunyuan_dense {
 namespace RT = shelf::runtime;
 namespace QH = shelf::qwen_hybrid;
 
-Result<QH::HybridLoweredPrimitives> lower_to_primitives(const Config& c, const ModelWeights& w) {
+Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(const Config& c, const ModelWeights& w) {
     if (w.layers.size() != c.num_hidden_layers || c.head_dim == 0 ||
         c.num_key_value_heads == 0 || c.num_attention_heads == 0 ||
         c.num_attention_heads % c.num_key_value_heads != 0 ||
@@ -31,7 +31,7 @@ Result<QH::HybridLoweredPrimitives> lower_to_primitives(const Config& c, const M
     const std::uint32_t kv = static_cast<std::uint32_t>(c.num_key_value_heads * c.head_dim);
     const std::uint32_t f = static_cast<std::uint32_t>(c.intermediate_size);
 
-    QH::HybridLoweredPrimitives lowered;
+    ::shelf::runtime::LoweredPrimitives lowered;
     auto& pg = lowered.graph;
     QH::Emitter em{pg};
 

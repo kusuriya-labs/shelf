@@ -734,7 +734,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
     const qwen_hybrid::QwenHybridConfig& text_config = config_result.value();
     auto builder_result = models::select_pipeline_stage_model(state.config_.model_dir);
     if (!builder_result.ok()) return builder_result.status();
-    const auto ranges = qwen_hybrid::even_stage_ranges(
+    const auto ranges = runtime::even_stage_ranges(
         static_cast<std::uint32_t>(text_config.num_hidden_layers),
         static_cast<std::uint32_t>(state.config_.pipeline_parallel));
     if (ranges.size() != state.config_.pipeline_parallel) {

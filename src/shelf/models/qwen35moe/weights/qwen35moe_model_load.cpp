@@ -374,7 +374,7 @@ Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                   const Qwen35MoeTextConfig& config, std::uint32_t ep_size,
                                   std::uint32_t ep_rank, std::uint32_t tp_size,
                                   std::uint32_t tp_rank,
-                                  const shelf::qwen_hybrid::PipelineStage& stage) {
+                                  const shelf::runtime::PipelineStage& stage) {
     if (ep_size == 0u) {
         ep_size = 1u;
         ep_rank = 0u;
@@ -409,7 +409,7 @@ Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
 Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                   const Qwen35MoeTextConfig& config, std::uint32_t tp_size,
                                   std::uint32_t tp_rank,
-                                  const shelf::qwen_hybrid::PipelineStage& stage) {
+                                  const shelf::runtime::PipelineStage& stage) {
     return validate_qwen35moe_weights(weights, config, 1u, 0u, tp_size, tp_rank, stage);
 }
 
@@ -417,13 +417,13 @@ Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                   const Qwen35MoeTextConfig& config, std::uint32_t tp_size,
                                   std::uint32_t tp_rank) {
     return validate_qwen35moe_weights(weights, config, 1u, 0u, tp_size, tp_rank,
-                                      shelf::qwen_hybrid::PipelineStage{});
+                                      shelf::runtime::PipelineStage{});
 }
 
 Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                   const Qwen35MoeTextConfig& config) {
     return validate_qwen35moe_weights(weights, config, 1u, 0u,
-                                      shelf::qwen_hybrid::PipelineStage{});
+                                      shelf::runtime::PipelineStage{});
 }
 
 Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
@@ -532,7 +532,7 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
         }
     }
 
-    qhy::HybridLoadOptions hybrid_options = options;
+    shelf::weights::ModelLoadOptions hybrid_options = options;
     hybrid_options.embedding_host_pinned = true;
     hybrid_options.load_embedding = load_embedding;
     hybrid_options.load_lm_head = load_final;

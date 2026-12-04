@@ -14,13 +14,13 @@ using Qwen4ExpLowerOptions = ::shelf::qwen4_hybrid::Qwen4LowerOptions;
 using ::shelf::qwen4_hybrid::lower_qwen4_mtp_to_primitives;
 using ::shelf::qwen4_hybrid::lower_qwen4_to_primitives;
 
-inline Result<::shelf::qwen_hybrid::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
+inline Result<::shelf::runtime::LoweredPrimitives> lower_qwen4exp_to_primitives(
     const Qwen4ExpTextConfig& config, const Qwen4ExpRankWeights& weights,
     const Qwen4ExpLowerOptions& options = {}) {
     return lower_qwen4_to_primitives(config, weights, options);
 }
 
-inline Result<::shelf::qwen_hybrid::HybridLoweredPrimitives>
+inline Result<::shelf::runtime::LoweredPrimitives>
 lower_qwen4exp_mtp_to_primitives(const Qwen4ExpTextConfig& config,
                                  const Qwen4ExpRankWeights& weights,
                                  const Qwen4ExpLowerOptions& options = {}) {

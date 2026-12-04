@@ -29,20 +29,13 @@ void count_loop_core_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc,
     }
 }
 
-Status validate_geometry(const shelf::qwen_hybrid::QwenHybridConfig& tc,
-                         uint32_t extra_gdn, uint32_t extra_attn,
-                         const ::shelf::runtime::TensorParallelContext* tp,
-                         const ::shelf::qwen_hybrid::PipelineStage& stage,
-                         const GdnStatePoolLayout& actual_gdn,
-                         const PagedKVPool& kv_pool) {
-    const uint32_t expected_gdn_layers = qwen35_stage_gdn_layers(tc, stage) + extra_gdn;
-    const GdnStatePoolLayout expected_storage = make_qwen35_gdn_state_layout_local(
-        tc, expected_gdn_layers,
-        tp != nullptr ? tp->local_gdn_key_heads
-                      : static_cast<std::uint32_t>(tc.linear_num_key_heads),
-        tp != nullptr ? tp->local_gdn_value_heads
-                      : static_cast<std::uint32_t>(tc.linear_num_value_heads));
-    const GdnStatePoolLayout& expected_gdn = expected_storage;
+Status compare_geometry(uint32_t expected_gdn_layers,
+                        const GdnStatePoolLayout& expected_gdn,
+                        uint32_t expected_attn_layers,
+                        uint32_t expected_kv_heads,
+                        uint32_t expected_head_dim,
+                        const GdnStatePoolLayout& actual_gdn,
+                        const PagedKVPool& kv_pool) {
     const bool empty_gdn =
         actual_gdn.num_gdn_states == 0u && expected_gdn_layers == 0u;
     if (!empty_gdn &&
@@ -68,11 +61,6 @@ Status validate_geometry(const shelf::qwen_hybrid::QwenHybridConfig& tc,
             + std::to_string(expected_gdn.head_v) + ")";
         return Status::invalid_argument(msg.c_str(), __FILE__, __LINE__);
     }
-    const uint32_t expected_attn_layers = qwen35_stage_attention_layers(tc, stage) + extra_attn;
-    const uint32_t expected_kv_heads = (tp != nullptr && tp->tp_size > 1)
-        ? tp->local_key_value_heads
-        : static_cast<uint32_t>(tc.num_key_value_heads);
-    const uint32_t expected_head_dim = static_cast<uint32_t>(tc.attention_head_dim);
     if (kv_pool.num_attention_layers() != expected_attn_layers ||
         kv_pool.kv_heads() != expected_kv_heads ||
         kv_pool.head_dim() != expected_head_dim) {
@@ -122,7 +110,10 @@ Result<ExecutorPlan> plan_model_executor(
     if (!lower_res.ok()) return lower_res.status();
 
     ExecutorModelInput input;
-    input.model.config = &model.text_config();
+    const auto& tc = model.text_config();
+    input.model.geometry.hidden_size = tc.hidden_size;
+    input.model.geometry.vocab_size = tc.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
     input.model.embed_tokens = &model.weights().embed_tokens;
     input.lowered = lower_res.release();
     input.layer_overrides = std::move(overrides);
@@ -137,15 +128,44 @@ Result<ExecutorPlan> plan_model_executor(
     uint32_t extra_gdn = 0u;
     uint32_t extra_attn = 0u;
     if (!config.stage.enabled) {
-        count_loop_core_layers(model.text_config(), exec_config, extra_gdn, extra_attn);
+        count_loop_core_layers(tc, exec_config, extra_gdn, extra_attn);
     }
-    exec_config.validate_geometry = [extra_gdn, extra_attn](
-        const shelf::qwen_hybrid::QwenHybridConfig& tc,
-        const ::shelf::runtime::TensorParallelContext* tp,
-        const ::shelf::qwen_hybrid::PipelineStage& stage,
+
+    exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
+    exec_config.rope.legacy_theta = tc.rope_theta;
+    exec_config.kv.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+    exec_config.kv.kv_heads = (config.tp != nullptr && config.tp->tp_size > 1)
+        ? config.tp->local_key_value_heads
+        : static_cast<std::uint32_t>(tc.num_key_value_heads);
+    exec_config.kv.num_attention_layers =
+        qwen35_stage_attention_layers(tc, config.stage) + extra_attn;
+    exec_config.gdn_key_heads = tc.linear_num_key_heads != 0u
+        ? static_cast<std::uint32_t>(tc.linear_num_key_heads) : 16u;
+    exec_config.stop_tokens = tc.stop_tokens;
+    const std::string& identity = tc.declared_text_model_type.empty()
+        ? tc.declared_model_type : tc.declared_text_model_type;
+    exec_config.allow_chunked_recurrent_tree_verify = identity == "qwen3_5";
+    exec_config.default_verify_graph_cache =
+        identity == "qwen3_5" || identity == "qwen3_5_text";
+
+    const uint32_t expected_gdn_layers =
+        qwen35_stage_gdn_layers(tc, config.stage) + extra_gdn;
+    const GdnStatePoolLayout expected_gdn = make_qwen35_gdn_state_layout_local(
+        tc, expected_gdn_layers,
+        config.tp != nullptr ? config.tp->local_gdn_key_heads
+                             : static_cast<std::uint32_t>(tc.linear_num_key_heads),
+        config.tp != nullptr ? config.tp->local_gdn_value_heads
+                             : static_cast<std::uint32_t>(tc.linear_num_value_heads));
+    const uint32_t expected_attn_layers = exec_config.kv.num_attention_layers;
+    const uint32_t expected_kv_heads = exec_config.kv.kv_heads;
+    const uint32_t expected_head_dim = exec_config.kv.head_dim;
+    exec_config.validate_geometry = [expected_gdn_layers, expected_gdn, expected_attn_layers,
+                                     expected_kv_heads, expected_head_dim](
         const GdnStatePoolLayout& actual_gdn,
         const PagedKVPool& kv_pool) {
-        return validate_geometry(tc, extra_gdn, extra_attn, tp, stage, actual_gdn, kv_pool);
+        return compare_geometry(expected_gdn_layers, expected_gdn, expected_attn_layers,
+                                expected_kv_heads, expected_head_dim, actual_gdn, kv_pool);
     };
     return plan_executor(std::move(input), max_sequences, exec_config);
 }

@@ -615,7 +615,7 @@ Result<shelf::weights::TensorPartitionPlan> build_tp_plan(
 
 std::vector<std::string> rank_logical_names(
     const qwen4_hybrid::Qwen4TextConfig& config, std::uint32_t, std::uint32_t,
-    bool load_mtp, bool mtp_only, const qwen_hybrid::PipelineStage& stage,
+    bool load_mtp, bool mtp_only, const shelf::runtime::PipelineStage& stage,
     std::uint32_t ep_size, std::uint32_t ep_rank, bool mtp_split) {
     const bool stage_load = stage.enabled;
     const bool load_embed = !stage_load || stage.first();
