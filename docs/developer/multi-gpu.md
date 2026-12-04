@@ -81,6 +81,10 @@ ContinuousBatcher (global, 1 個)
   rank failure の集約、rank 0 の結果返却を持つ。
 - rank の model は `TpRankModel` interface 経由で注入する。runtime は checkpoint の
   family を知らない。builder の選択は `shelf::models::select_tp_rank_model` が行う。
+- Single GPU（`LoadedModel`）、TP rank（`TpRankModel`）、PP stage（`PipelineStageModel`）は
+  すべて `build_model_definition` で `runtime::ModelDefinition` を作り、共通
+  `runtime::plan_executor(ModelDefinition&&, max_sequences)` に渡す。経路ごとの plan
+  生成実装を持たない。
 - `GpuMemoryManager` が device ごとの `GpuArena` と `hipStream_t` を所有し、
   各 runtime は借りるだけである。runtime は arena / stream を生成・破棄しない
   （[runtime.md](runtime.md)）。
