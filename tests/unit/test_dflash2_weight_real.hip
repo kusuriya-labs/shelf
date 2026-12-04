@@ -118,11 +118,11 @@ int main() {
             check(w.selector.hidden_projection.rows == 256u &&
                       w.selector.hidden_projection.cols == 5120u,
                   "selector hidden_projection rows/cols");
-            check(w.selector.predecessor_codebook.dim(0) == 248320u &&
-                      w.selector.predecessor_codebook.dim(1) == 256u,
+            check(w.selector.predecessor_codebook.rows == 248320u &&
+                      w.selector.predecessor_codebook.cols == 256u,
                   "predecessor_codebook shape");
-            check(w.selector.successor_codebook.dim(0) == 248320u &&
-                      w.selector.successor_codebook.dim(1) == 256u,
+            check(w.selector.successor_codebook.rows == 248320u &&
+                      w.selector.successor_codebook.cols == 256u,
                   "successor_codebook shape");
             for (std::size_t i = 0; i < w.layers.size(); ++i) {
                 const auto& lw = w.layers[i];

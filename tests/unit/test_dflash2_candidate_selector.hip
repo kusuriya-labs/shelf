@@ -4,6 +4,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
 #include <shelf/runtime/dflash2/dflash2_tree_budget.h>
+#include <shelf/runtime/program/device_program.h>
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -431,6 +432,368 @@ int main() {
         for (auto& v : fx.predecessor) v = bf16_from_f32(static_cast<float>((next() % 200u)) * 0.01f - 1.0f);
         for (auto& v : fx.successor) v = bf16_from_f32(static_cast<float>((next() % 200u)) * 0.01f - 1.0f);
         run_case(arena, stream, "full_rank256_topk16", fx);
+    }
+
+    {
+        auto alloc_i8 = [&](const std::vector<std::size_t>& shape, shelf::gpu::Tensor& out) -> bool {
+            std::size_t count = 1;
+            for (std::size_t d : shape) count *= d;
+            auto view = arena.allocate_aligned(count * sizeof(int8_t), 128);
+            if (!view.ok()) return false;
+            std::vector<std::size_t> strides(shape.size());
+            std::size_t stride = 1;
+            for (std::size_t i = shape.size(); i-- > 0;) {
+                strides[i] = stride;
+                stride *= shape[i];
+            }
+            auto t = shelf::gpu::Tensor::create<int8_t>(view.release(), shape, strides);
+            if (!t.ok()) return false;
+            out = t.release();
+            return true;
+        };
+        auto alloc_fp16 = [&](const std::vector<std::size_t>& shape, shelf::gpu::Tensor& out) -> bool {
+            std::size_t count = 1;
+            for (std::size_t d : shape) count *= d;
+            auto view = arena.allocate_aligned(count * sizeof(shelf::fp16_t), 128);
+            if (!view.ok()) return false;
+            std::vector<std::size_t> strides(shape.size());
+            std::size_t stride = 1;
+            for (std::size_t i = shape.size(); i-- > 0;) {
+                strides[i] = stride;
+                stride *= shape[i];
+            }
+            auto t = shelf::gpu::Tensor::create<shelf::fp16_t>(view.release(), shape, strides);
+            if (!t.ok()) return false;
+            out = t.release();
+            return true;
+        };
+
+        constexpr uint32_t rows = 7u, rank = 256u, top_k = 16u, vocab = 128u;
+        constexpr uint32_t blocks = rank / 32u;
+        std::vector<bf16_t> hidden_h(rows * rank);
+        std::vector<int32_t> ids_h(rows * top_k);
+        std::vector<float> logits_h(rows * top_k);
+        std::vector<int8_t> pred_codes_h(vocab * rank);
+        std::vector<shelf::fp16_t> pred_scales_h(vocab * blocks);
+        std::vector<int8_t> succ_codes_h(vocab * rank);
+        std::vector<shelf::fp16_t> succ_scales_h(vocab * blocks);
+        std::vector<bf16_t> pred_bf16_h(vocab * rank);
+        std::vector<bf16_t> succ_bf16_h(vocab * rank);
+
+        uint32_t state = 7777u;
+        const auto next = [&state]() {
+            state = state * 1664525u + 1013904223u;
+            return state >> 8;
+        };
+        for (auto& v : ids_h) v = static_cast<int32_t>(next() % vocab);
+        for (auto& v : logits_h) v = static_cast<float>(next() % 500u) * 0.002f - 0.5f;
+        for (auto& v : hidden_h) v = bf16_from_f32(static_cast<float>(next() % 200u) * 0.01f - 1.0f);
+        for (std::size_t i = 0; i < vocab * rank; ++i) {
+            pred_codes_h[i] = static_cast<int8_t>(static_cast<int32_t>(next() % 255u) - 127);
+            succ_codes_h[i] = static_cast<int8_t>(static_cast<int32_t>(next() % 255u) - 127);
+        }
+        for (std::size_t i = 0; i < vocab * blocks; ++i) {
+            const float ps = 0.005f + static_cast<float>(next() % 100u) * 0.0005f;
+            const float ss = 0.005f + static_cast<float>(next() % 100u) * 0.0005f;
+            pred_scales_h[i] = shelf::f32_to_fp16(ps);
+            succ_scales_h[i] = shelf::f32_to_fp16(ss);
+        }
+        for (std::size_t r = 0; r < vocab; ++r) {
+            for (std::size_t d = 0; d < rank; ++d) {
+                const float pv = static_cast<float>(pred_codes_h[r * rank + d]) *
+                    shelf::fp16_to_f32(pred_scales_h[r * blocks + (d >> 5)]);
+                const float sv = static_cast<float>(succ_codes_h[r * rank + d]) *
+                    shelf::fp16_to_f32(succ_scales_h[r * blocks + (d >> 5)]);
+                pred_bf16_h[r * rank + d] = bf16_from_f32(pv);
+                succ_bf16_h[r * rank + d] = bf16_from_f32(sv);
+            }
+        }
+
+        shelf::gpu::Tensor d_hidden, d_ids, d_logits, d_pred_c, d_pred_s, d_succ_c, d_succ_s;
+        shelf::gpu::Tensor d_pred_bf16, d_succ_bf16, d_out, d_scores;
+        check(alloc_bf16(arena, {rows, rank}, d_hidden) &&
+                  alloc_i32(arena, {rows, top_k}, d_ids) &&
+                  alloc_f32(arena, {rows, top_k}, d_logits) &&
+                  alloc_i8({vocab, rank}, d_pred_c) &&
+                  alloc_fp16({vocab, blocks}, d_pred_s) &&
+                  alloc_i8({vocab, rank}, d_succ_c) &&
+                  alloc_fp16({vocab, blocks}, d_succ_s) &&
+                  alloc_bf16(arena, {vocab, rank}, d_pred_bf16) &&
+                  alloc_bf16(arena, {vocab, rank}, d_succ_bf16) &&
+                  alloc_i32(arena, {rows}, d_out) &&
+                  alloc_f32(arena, {rows, top_k}, d_scores),
+              "int8_w32 selector alloc");
+
+        auto up = [&](void* dst, const auto& vec) {
+            return hipMemcpy(dst, vec.data(),
+                             vec.size() * sizeof(typename std::decay_t<decltype(vec)>::value_type),
+                             hipMemcpyHostToDevice) == hipSuccess;
+        };
+        check(up(d_hidden.data<void>(), hidden_h) &&
+                  up(d_ids.data<void>(), ids_h) &&
+                  up(d_logits.data<void>(), logits_h) &&
+                  up(d_pred_c.data<void>(), pred_codes_h) &&
+                  up(d_pred_s.data<void>(), pred_scales_h) &&
+                  up(d_succ_c.data<void>(), succ_codes_h) &&
+                  up(d_succ_s.data<void>(), succ_scales_h) &&
+                  up(d_pred_bf16.data<void>(), pred_bf16_h) &&
+                  up(d_succ_bf16.data<void>(), succ_bf16_h),
+              "int8_w32 selector upload");
+
+        uint32_t* d_error_word = nullptr;
+        check(hipMalloc(&d_error_word, sizeof(uint32_t)) == hipSuccess, "error_word alloc");
+
+        auto run_int8_mode = [&](const std::string& label, bool pred_int8, bool succ_int8) {
+            check(hipMemset(d_error_word, 0, sizeof(uint32_t)) == hipSuccess,
+                  label + " error reset");
+            shelf::kernel::DFlash2CandidateSelectorArgs args;
+            args.hidden_proj = d_hidden.data<bf16_t>();
+            args.topk_ids = d_ids.data<int32_t>();
+            args.topk_logits = d_logits.data<float>();
+            if (pred_int8) {
+                args.predecessor_codes = d_pred_c.data<int8_t>();
+                args.predecessor_scales = d_pred_s.data<shelf::fp16_t>();
+            } else {
+                args.predecessor_codebook = d_pred_bf16.data<bf16_t>();
+            }
+            if (succ_int8) {
+                args.successor_codes = d_succ_c.data<int8_t>();
+                args.successor_scales = d_succ_s.data<shelf::fp16_t>();
+            } else {
+                args.successor_codebook = d_succ_bf16.data<bf16_t>();
+            }
+            args.anchor_token = 5;
+            args.output_tokens = d_out.data<int32_t>();
+            args.output_scores = d_scores.data<float>();
+            args.draft_rows = rows;
+            args.rank = rank;
+            args.top_k = top_k;
+            args.vocab_size = vocab;
+            args.error_word = d_error_word;
+            const hipError_t err = shelf::kernel::launch_dflash2_candidate_selector(args, stream);
+            check(err == hipSuccess, label + " launch");
+            if (err != hipSuccess) return;
+            check(hipStreamSynchronize(stream) == hipSuccess, label + " sync");
+
+            uint32_t host_err = 99u;
+            check(hipMemcpy(&host_err, d_error_word, sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+                      hipSuccess,
+                  label + " error read");
+            check(host_err == 0u, label + " error_word == COMPLETE");
+
+            std::vector<int32_t> got_tokens(rows);
+            std::vector<float> got_scores(rows * top_k);
+            check(hipMemcpy(got_tokens.data(), d_out.data<int32_t>(),
+                            got_tokens.size() * sizeof(int32_t),
+                            hipMemcpyDeviceToHost) == hipSuccess &&
+                      hipMemcpy(got_scores.data(), d_scores.data<float>(),
+                                got_scores.size() * sizeof(float),
+                                hipMemcpyDeviceToHost) == hipSuccess,
+                  label + " download");
+
+            int32_t pred = 5;
+            for (uint32_t r = 0; r < rows; ++r) {
+                int32_t best_tok = -1;
+                float best_sc = -std::numeric_limits<float>::infinity();
+                bool have = false;
+                for (uint32_t j = 0; j < top_k; ++j) {
+                    const uint32_t idx = r * top_k + j;
+                    const int32_t tok = ids_h[idx];
+                    double acc = 0.0;
+                    for (uint32_t d = 0; d < rank; ++d) {
+                        const float pv = pred_int8
+                            ? static_cast<float>(pred_codes_h[pred * rank + d]) *
+                                  shelf::fp16_to_f32(pred_scales_h[pred * blocks + (d >> 5)])
+                            : f32_from_bf16(pred_bf16_h[pred * rank + d]);
+                        const float sv = succ_int8
+                            ? static_cast<float>(succ_codes_h[tok * rank + d]) *
+                                  shelf::fp16_to_f32(succ_scales_h[tok * blocks + (d >> 5)])
+                            : f32_from_bf16(succ_bf16_h[tok * rank + d]);
+                        acc += static_cast<double>(pv) *
+                               static_cast<double>(f32_from_bf16(hidden_h[r * rank + d])) *
+                               static_cast<double>(sv);
+                    }
+                    const float expected = logits_h[idx] + static_cast<float>(acc);
+                    check(std::fabs(got_scores[idx] - expected) <=
+                              1e-4f * (1.0f + std::fabs(expected)),
+                          label + " score match");
+                    if (!have || expected > best_sc || (expected == best_sc && tok < best_tok)) {
+                        best_sc = expected;
+                        best_tok = tok;
+                        have = true;
+                    }
+                }
+                check(got_tokens[r] == best_tok, label + " token match");
+                pred = best_tok;
+            }
+        };
+
+        run_int8_mode("both_int8_w32", true, true);
+        run_int8_mode("pred_int8_succ_bf16", true, false);
+        run_int8_mode("pred_bf16_succ_int8", false, true);
+
+        // Requests path with Int8W32
+        {
+            check(hipMemset(d_error_word, 0, sizeof(uint32_t)) == hipSuccess,
+                  "requests int8_w32 error reset");
+            shelf::kernel::DFlash2RequestDescriptor req{};
+            req.output_drafts = d_out.data<int32_t>();
+            req.num_drafts = rows;
+            req.anchor_token = 5;
+            req.row_begin = 0;
+            shelf::kernel::DFlash2RequestDescriptor* d_req = nullptr;
+            check(hipMalloc(&d_req, sizeof(req)) == hipSuccess, "req alloc");
+            check(hipMemcpy(d_req, &req, sizeof(req), hipMemcpyHostToDevice) == hipSuccess,
+                  "req upload");
+            shelf::kernel::DFlash2CandidateSelectorArgs args;
+            args.hidden_proj = d_hidden.data<bf16_t>();
+            args.topk_ids = d_ids.data<int32_t>();
+            args.topk_logits = d_logits.data<float>();
+            args.predecessor_codes = d_pred_c.data<int8_t>();
+            args.predecessor_scales = d_pred_s.data<shelf::fp16_t>();
+            args.successor_codes = d_succ_c.data<int8_t>();
+            args.successor_scales = d_succ_s.data<shelf::fp16_t>();
+            args.output_scores = d_scores.data<float>();
+            args.rank = rank;
+            args.top_k = top_k;
+            args.vocab_size = vocab;
+            args.requests = d_req;
+            args.request_count = 1u;
+            args.first_draft_row = 0u;
+            args.error_word = d_error_word;
+            check(shelf::kernel::launch_dflash2_candidate_selector(args, stream) == hipSuccess &&
+                      hipStreamSynchronize(stream) == hipSuccess,
+                  "requests int8_w32 launch");
+            uint32_t host_err = 99u;
+            check(hipMemcpy(&host_err, d_error_word, sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+                          hipSuccess &&
+                      host_err == 0u,
+                  "requests int8_w32 clean error_word");
+            if (d_req) shelf::gpu::discard_cleanup_result(hipFree(d_req));
+        }
+
+        // Strict argument rejections
+        {
+            shelf::kernel::DFlash2CandidateSelectorArgs bad;
+            bad.hidden_proj = d_hidden.data<bf16_t>();
+            bad.topk_ids = d_ids.data<int32_t>();
+            bad.topk_logits = d_logits.data<float>();
+            bad.predecessor_codes = d_pred_c.data<int8_t>();
+            bad.predecessor_scales = d_pred_s.data<shelf::fp16_t>();
+            bad.successor_codes = d_succ_c.data<int8_t>();
+            bad.successor_scales = d_succ_s.data<shelf::fp16_t>();
+            bad.anchor_token = 5;
+            bad.output_tokens = d_out.data<int32_t>();
+            bad.draft_rows = rows;
+            bad.rank = 24u;
+            bad.top_k = top_k;
+            bad.vocab_size = vocab;
+            check(shelf::kernel::launch_dflash2_candidate_selector(bad, stream) ==
+                      hipErrorInvalidValue,
+                  "reject rank % 32 != 0");
+
+            bad.rank = rank;
+            bad.predecessor_scales = nullptr;
+            check(shelf::kernel::launch_dflash2_candidate_selector(bad, stream) ==
+                      hipErrorInvalidValue,
+                  "reject partial predecessor pair");
+
+            bad.predecessor_scales = d_pred_s.data<shelf::fp16_t>();
+            bad.successor_codes = nullptr;
+            check(shelf::kernel::launch_dflash2_candidate_selector(bad, stream) ==
+                      hipErrorInvalidValue,
+                  "reject partial successor pair");
+
+            bad.successor_codes = d_succ_c.data<int8_t>();
+            bad.predecessor_codebook = d_pred_bf16.data<bf16_t>();
+            check(shelf::kernel::launch_dflash2_candidate_selector(bad, stream) ==
+                      hipErrorInvalidValue,
+                  "reject conflicting bf16 + int8_w32");
+
+            bad.predecessor_codebook = nullptr;
+            bad.vocab_size = 0u;
+            check(shelf::kernel::launch_dflash2_candidate_selector(bad, stream) ==
+                      hipErrorInvalidValue,
+                  "reject zero vocab_size");
+
+            bad.vocab_size = vocab;
+            bad.anchor_token = static_cast<int32_t>(vocab);
+            check(shelf::kernel::launch_dflash2_candidate_selector(bad, stream) ==
+                      hipErrorInvalidValue,
+                  "reject out-of-range anchor_token == vocab_size");
+
+            bad.anchor_token = -1;
+            check(shelf::kernel::launch_dflash2_candidate_selector(bad, stream) ==
+                      hipErrorInvalidValue,
+                  "reject negative anchor_token");
+        }
+
+        // Device-side out-of-range token IDs (topk_ids and row_predecessors)
+        {
+            std::vector<int32_t> bad_ids = ids_h;
+            bad_ids[0] = static_cast<int32_t>(vocab);
+            bad_ids[1] = -1;
+            check(up(d_ids.data<void>(), bad_ids), "bad topk_ids upload");
+            check(hipMemset(d_error_word, 0, sizeof(uint32_t)) == hipSuccess,
+                  "oob topk reset");
+            shelf::kernel::DFlash2CandidateSelectorArgs args;
+            args.hidden_proj = d_hidden.data<bf16_t>();
+            args.topk_ids = d_ids.data<int32_t>();
+            args.topk_logits = d_logits.data<float>();
+            args.predecessor_codes = d_pred_c.data<int8_t>();
+            args.predecessor_scales = d_pred_s.data<shelf::fp16_t>();
+            args.successor_codes = d_succ_c.data<int8_t>();
+            args.successor_scales = d_succ_s.data<shelf::fp16_t>();
+            args.anchor_token = 5;
+            args.output_tokens = d_out.data<int32_t>();
+            args.output_scores = d_scores.data<float>();
+            args.draft_rows = 1u;
+            args.rank = rank;
+            args.top_k = top_k;
+            args.vocab_size = vocab;
+            args.error_word = d_error_word;
+            check(shelf::kernel::launch_dflash2_candidate_selector(args, stream) == hipSuccess &&
+                      hipStreamSynchronize(stream) == hipSuccess,
+                  "oob topk sync");
+            uint32_t host_err = 0u;
+            int32_t got_tok = 0;
+            check(hipMemcpy(&host_err, d_error_word, sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+                          hipSuccess &&
+                      host_err ==
+                          static_cast<uint32_t>(shelf::runtime::ProgramStatus::INVALID_BINDING),
+                  "oob topk sets INVALID_BINDING");
+            check(hipMemcpy(&got_tok, d_out.data<int32_t>(), sizeof(int32_t),
+                            hipMemcpyDeviceToHost) == hipSuccess &&
+                      got_tok == -1,
+                  "oob topk outputs -1");
+
+            check(up(d_ids.data<void>(), ids_h), "restore valid topk_ids");
+            shelf::gpu::Tensor d_row_preds;
+            check(alloc_i32(arena, {1u}, d_row_preds), "row_preds alloc");
+            int32_t bad_pred = static_cast<int32_t>(vocab);
+            check(hipMemcpy(d_row_preds.data<void>(), &bad_pred, sizeof(int32_t),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "bad row_pred upload");
+            check(hipMemset(d_error_word, 0, sizeof(uint32_t)) == hipSuccess,
+                  "oob row_pred reset");
+            args.row_predecessors = d_row_preds.data<int32_t>();
+            check(shelf::kernel::launch_dflash2_candidate_selector(args, stream) == hipSuccess &&
+                      hipStreamSynchronize(stream) == hipSuccess,
+                  "oob row_pred sync");
+            host_err = 0u;
+            got_tok = 0;
+            check(hipMemcpy(&host_err, d_error_word, sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+                          hipSuccess &&
+                      host_err ==
+                          static_cast<uint32_t>(shelf::runtime::ProgramStatus::INVALID_BINDING),
+                  "oob row_pred sets INVALID_BINDING");
+            check(hipMemcpy(&got_tok, d_out.data<int32_t>(), sizeof(int32_t),
+                            hipMemcpyDeviceToHost) == hipSuccess &&
+                      got_tok == -1,
+                  "oob row_pred outputs -1");
+        }
+
+        if (d_error_word) shelf::gpu::discard_cleanup_result(hipFree(d_error_word));
     }
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));

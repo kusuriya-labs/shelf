@@ -97,6 +97,45 @@ Status source_load_vector(const WeightSource& src, const std::string& name, gpu:
     return load_vector(*src.collection, name, *src.arena, src.stream, dst);
 }
 
+bool is_codebook_tensor(const std::string& name) {
+    return name == "candidate_selector.predecessor_codebook" ||
+           name == "candidate_selector.successor_codebook";
+}
+
+bool valid_fp16_nonnegative_finite_bits(uint16_t bits) noexcept {
+    if ((bits & 0x7C00u) == 0x7C00u) return false;
+    if ((bits & 0x8000u) != 0u && (bits & 0x7FFFu) != 0u) return false;
+    return true;
+}
+
+Status source_load_codebook(
+    const WeightSource& src, const std::string& name, shelf::weights::MatrixWeight& dst) {
+    shelf::weights::WeightLoadOptions opts = src.options;
+    opts.quantize_int8_w32 = false;
+    opts.pinned_host = nullptr;
+    if (src.quantized) {
+        auto m = shelf::weights::load_quantized_matrix(
+            *src.reader, name, *src.arena, src.stream, opts);
+        if (!m.ok()) return m.status();
+        dst = m.release();
+    } else {
+        Status st = load_matrix(*src.collection, name, *src.arena, src.stream, opts, dst);
+        if (!st.ok()) return st;
+    }
+    if (dst.encoding != shelf::weights::MatrixEncoding::Bf16 &&
+        dst.encoding != shelf::weights::MatrixEncoding::Int8W32) {
+        return Status::unsupported(
+            ("DFlash2 codebook encoding unsupported: " + name).c_str(), __FILE__, __LINE__);
+    }
+    if (dst.encoding == shelf::weights::MatrixEncoding::Int8W32 &&
+        (dst.cols == 0u || (dst.cols % 32u) != 0u ||
+         dst.codes.ndim() != 2u || dst.scales.ndim() != 2u)) {
+        return Status::invalid_argument(
+            ("DFlash2 int8_w32 codebook payload invalid: " + name).c_str(), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
 bool quantizable_linear(const std::string& name) {
     if (name == "fc.weight") return true;
     static const char* suffixes[] = {
@@ -127,6 +166,10 @@ Result<shelf::quantization::bundle::QuantizedModelReader> open_draft_reader(
             for (const char* suffix : {".trellis", ".suh", ".svh", ".mul1"})
                 allowed.insert(prefix + suffix);
             allowed.insert(e.name + "_scale_inv");
+        }
+        if (is_codebook_tensor(e.name)) {
+            allowed.insert(e.name + ".int8_w32");
+            allowed.insert(e.name + ".int8_w32_scales");
         }
     }
     auto collection = shelf::weights::SafetensorsCollection::open(model_dir);
@@ -194,12 +237,42 @@ Status validate_quantized_contract(
                 __FILE__, __LINE__);
         }
         const auto& v = view_result.value();
-        if (v.encoding != QuantizedEncoding::Bf16 &&
-            !(quantizable_linear(e.name) && (v.encoding == QuantizedEncoding::Exl3 ||
-                                             v.encoding == QuantizedEncoding::Fp8))) {
+        const bool allowed_linear =
+            quantizable_linear(e.name) && (v.encoding == QuantizedEncoding::Exl3 ||
+                                           v.encoding == QuantizedEncoding::Fp8);
+        const bool allowed_codebook =
+            is_codebook_tensor(e.name) && v.encoding == QuantizedEncoding::Int8W32;
+        if (v.encoding != QuantizedEncoding::Bf16 && !allowed_linear && !allowed_codebook) {
             return Status::invalid_argument(
                 ("DFlash2 quantized tensor '" + e.name + "' has unsupported encoding").c_str(),
                 __FILE__, __LINE__);
+        }
+        if (v.encoding == QuantizedEncoding::Int8W32) {
+            if (e.shape.size() != 2u || e.shape[0] == 0u || e.shape[1] == 0u ||
+                (e.shape[1] % 32u) != 0u ||
+                v.k_padded != static_cast<int64_t>(e.shape[1])) {
+                return Status::invalid_argument(
+                    ("DFlash2 int8_w32 codebook shape or alignment invalid: " + e.name).c_str(),
+                    __FILE__, __LINE__);
+            }
+            const std::size_t expected_codes_bytes = e.shape[0] * e.shape[1];
+            const std::size_t expected_scale_count = e.shape[0] * (e.shape[1] / 32u);
+            const std::size_t expected_scales_bytes = expected_scale_count * sizeof(shelf::fp16_t);
+            if (v.data.data != nullptr || v.codes.data == nullptr || v.metadata1.data == nullptr ||
+                v.codes.size != expected_codes_bytes || v.metadata1.size != expected_scales_bytes) {
+                return Status::invalid_argument(
+                    ("DFlash2 int8_w32 codebook payload invalid: " + e.name).c_str(),
+                    __FILE__, __LINE__);
+            }
+            const auto* scale_words = static_cast<const uint16_t*>(v.metadata1.data);
+            for (std::size_t i = 0; i < expected_scale_count; ++i) {
+                if (!valid_fp16_nonnegative_finite_bits(scale_words[i])) {
+                    return Status::invalid_argument(
+                        ("DFlash2 int8_w32 codebook scale is non-finite or negative: " + e.name)
+                            .c_str(),
+                        __FILE__, __LINE__);
+                }
+            }
         }
         if (v.encoding == QuantizedEncoding::Exl3) {
             uint32_t multiplier = 0;
@@ -243,11 +316,11 @@ Status load_dflash2_weights_from(
     st = source_load_matrix(src, "candidate_selector.hidden_projection.weight",
                             weights.selector.hidden_projection);
     if (!st.ok()) return st;
-    st = source_load_vector(src, "candidate_selector.predecessor_codebook",
-                            weights.selector.predecessor_codebook);
+    st = source_load_codebook(src, "candidate_selector.predecessor_codebook",
+                              weights.selector.predecessor_codebook);
     if (!st.ok()) return st;
-    st = source_load_vector(src, "candidate_selector.successor_codebook",
-                            weights.selector.successor_codebook);
+    st = source_load_codebook(src, "candidate_selector.successor_codebook",
+                              weights.selector.successor_codebook);
     if (!st.ok()) return st;
 
     for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {

@@ -16,7 +16,7 @@ EXT = QUANT / 'exl3_int8'
 sys.path.insert(0, str(QUANT))
 sys.path.insert(0, str(EXT))
 from build_ext import resolve_backend, verify_extension
-from embed_int8_w32 import quantize_embed_dir
+from embed_int8_w32 import quantize_dflash2_codebooks_dir, quantize_embed_dir
 
 
 def run(*args, env=None):
@@ -188,6 +188,36 @@ def quality(args):
         run(args.bench, *common, '--model-dir', args.model, '--dump', candidate, '--compare', baseline)
 
 
+def _run_int8_w32_subcommand(args, parser, fn, label):
+    model_arg = args.model or args.model_pos
+    if not model_arg:
+        parser.error(f'{label} には --model または位置引数でモデルディレクトリを指定してください')
+    validator_fn = None
+    if not args.no_validate:
+        from validate_exl3 import validate
+        require_exl3 = _has_exl3_declaration(Path(model_arg))
+        validator_fn = lambda d: validate(d, require_exl3=require_exl3)
+    t0 = time.monotonic()
+    res = fn(
+        model_arg,
+        out_dir=args.out_dir,
+        in_place=args.in_place,
+        validator=validator_fn,
+    )
+    elapsed = time.monotonic() - t0
+    if res.get('stale_old_shards'):
+        print(
+            f"警告: 切替完了後に不要な旧シャードの削除に失敗しました: {res['stale_old_shards']}",
+            file=sys.stderr,
+        )
+    before_mb = res['before_bytes'] / (1024 * 1024)
+    after_mb = res['after_bytes'] / (1024 * 1024)
+    print(
+        f"{label} 完了: {res['model_dir']} "
+        f"({before_mb:.1f} MiB -> {after_mb:.1f} MiB, {elapsed:.2f}s)"
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description='EXL3-INT8 mul24 量子化ツール')
     sub = p.add_subparsers(dest='command', required=True)
@@ -229,6 +259,7 @@ def main():
     d.add_argument('--gpu-linear-gib', type=float, help='GPU に常駐させる主幹の線形重みの上限（GiB）')
     v = sub.add_parser('validate', help='bundle を検証')
     v.add_argument('bundle', type=Path)
+    v.add_argument('--allow-non-exl3', action='store_true', help='EXL3 テンソルを含まない int8_w32 モデルも検査')
     q = sub.add_parser('quality', help='BF16 と KLD / top-1 を比較')
     q.add_argument('--model', type=Path, required=True)
     q.add_argument('--reference', type=Path, required=True)
@@ -244,6 +275,17 @@ def main():
     qe_dst.add_argument('--out-dir', type=Path, help='出力ディレクトリ (他シャードはハードリンクで再利用)')
     qe_dst.add_argument('--in-place', action='store_true', help='対象シャードを原子的置換で直接更新')
     qe.add_argument('--no-validate', action='store_true', help='変換後の検証を省略')
+    qc = sub.add_parser(
+        'quantize-dflash2-codebooks',
+        aliases=['quantize-codebooks'],
+        help='DFlash2 の candidate_selector codebook を int8_w32 へ事前量子化',
+    )
+    qc.add_argument('model_pos', nargs='?', type=Path, help='DFlash2 モデルディレクトリ')
+    qc.add_argument('--model', dest='model', type=Path, help='DFlash2 モデルディレクトリ')
+    qc_dst = qc.add_mutually_exclusive_group(required=True)
+    qc_dst.add_argument('--out-dir', type=Path, help='出力ディレクトリ (他シャードはハードリンクで再利用)')
+    qc_dst.add_argument('--in-place', action='store_true', help='対象シャードを原子的置換で直接更新')
+    qc.add_argument('--no-validate', action='store_true', help='変換後の検証を省略')
     args = p.parse_args()
     if args.command == 'build-ext':
         requested_backend = _effective_backend(args.backend)
@@ -254,38 +296,19 @@ def main():
         from distillation import distill
         distill(args)
     elif args.command == 'validate':
-        run(sys.executable, QUANT / 'validate_exl3.py', args.bundle)
+        val_cmd = [sys.executable, QUANT / 'validate_exl3.py', args.bundle]
+        if args.allow_non_exl3:
+            val_cmd.append('--allow-non-exl3')
+        run(*val_cmd)
     elif args.command in ('convert', 'quantize'):
         if args.threads < 1 or args.seed < 0 or (args.shard_size is not None and args.shard_size < 1):
             p.error('threads と shard-size は正数、seed は 0 以上にしてください')
         convert(args)
     elif args.command == 'quantize-embed':
-        model_arg = args.model or args.model_pos
-        if not model_arg:
-            p.error('quantize-embed には --model または位置引数でモデルディレクトリを指定してください')
-        validator_fn = None
-        if not args.no_validate:
-            from validate_exl3 import validate
-            require_exl3 = _has_exl3_declaration(Path(model_arg))
-            validator_fn = lambda d: validate(d, require_exl3=require_exl3)
-        t0 = time.monotonic()
-        res = quantize_embed_dir(
-            model_arg,
-            out_dir=args.out_dir,
-            in_place=args.in_place,
-            validator=validator_fn,
-        )
-        elapsed = time.monotonic() - t0
-        if res.get('stale_old_shards'):
-            print(
-                f"警告: 切替完了後に不要な旧シャードの削除に失敗しました: {res['stale_old_shards']}",
-                file=sys.stderr,
-            )
-        before_mb = res['before_bytes'] / (1024 * 1024)
-        after_mb = res['after_bytes'] / (1024 * 1024)
-        print(
-            f"quantize-embed 完了: {res['model_dir']} "
-            f"({before_mb:.1f} MiB -> {after_mb:.1f} MiB, {elapsed:.2f}s)"
+        _run_int8_w32_subcommand(args, p, quantize_embed_dir, 'quantize-embed')
+    elif args.command in ('quantize-dflash2-codebooks', 'quantize-codebooks'):
+        _run_int8_w32_subcommand(
+            args, p, quantize_dflash2_codebooks_dir, 'quantize-dflash2-codebooks'
         )
     else:
         quality(args)

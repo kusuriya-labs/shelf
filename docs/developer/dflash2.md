@@ -115,19 +115,18 @@ B>0 は異なる行配置による数値差と僅差での greedy 出力の不�
 ### weight
 
 - BF16 safetensors、Shelf 量子化 bundle、HF 形式の EXL3-INT8 mul24 または
-  block128 FP8 を受け付ける。`--dflash2-model-dir` の metadata または
-  `quantization_config` により形式を判定する。
+  block128 FP8、および事前量子化 `Int8W32`（`int8_w32_fp16_g32`）codebook を受け付ける。`--dflash2-model-dir` の metadata、`quantization_config`、または `.int8_w32` / `.int8_w32_scales` テンソル有無により形式を判定する（起動時のオンザフライ量子化は行わない）。
 - `fc.weight` と各層の Q/K/V/O・gate/up/down projection は BF16、EXL3-INT8、
-  FP8 を層ごとに混在できる。dynamic convolution、candidate selector、norm は
-  BF16 を要求する。
+  FP8 を層ごとに混在できる。`candidate_selector.predecessor_codebook` と
+  `candidate_selector.successor_codebook` は `BF16` または事前量子化 `Int8W32`（group-32 symmetric `I8` + `F16` scale、`selector_rank % 32 == 0` 必須、`<base>.int8_w32` + `<base>.int8_w32_scales`）を受け付ける。`candidate_selector.hidden_projection.weight`、dynamic convolution、norm は BF16 を要求する。
 - tensor 名と shape は `dflash2_expected_tensors(config)` が定義する。欠落、余分な
-  tensor、shape または dtype の不一致はロード時に拒否する。EXL3 は整数 bit rate の
+  tensor、shape または dtype の不一致、`Int8W32` の片側欠損・`selector_rank % 32 != 0`・非有限/負 FP16 scale・BF16 との重複はロード時に拒否する。EXL3 は整数 bit rate の
   mul24、FP8 は 128×128 block scale の E4M3 を要求する。
 - HF 形式の EXL3 では `.trellis`、`.suh`、`.svh`、`.mul1` を、FP8 では
-  `.weight` と `.weight_scale_inv` を既存の HF adapter で読む。Shelf bundle の
+  `.weight` と `.weight_scale_inv` を、`Int8W32` codebook では `.int8_w32` と `.int8_w32_scales` を既存の HF adapter で読む。Shelf bundle の
   `architecture` は `dflash2_draft` または `DFlash2DraftModel` である。
   BF16 drafter から block128 FP8 の Shelf bundle を作るには
-  `tools/quantize/dflash2_quantize.py --format fp8` を使う。
+  `tools/quantize/dflash2_quantize.py --format fp8`（既定で codebook を `int8_w32` 化、`--codebook-quant bf16` で BF16 維持）を使い、既存チェックポイントの codebook のみを高速変換するには `tools/quantize/shelf_quantize.py quantize-dflash2-codebooks` を使う。
 - 量子化 linear は共通の `shelf::drafter::quantized_linear` で実行し、出力を BF16 に
   戻す。EXL3-INT8 は group-scale fused GEMM、FP8 は activation を量子化して既存の
   block128 GEMM を使う。作業領域は executor が確保して再利用する。
@@ -580,8 +579,7 @@ for r in 0..draft_rows-1:
 `hidden_proj[r] = hidden_projection(final_hidden[r + 1])` は selector の前に draft row 分を
 一括で計算する（position loop 内で再計算しない）。
 
-累算は F32。codebook と hidden_proj は bf16 load で、積は `pred * hidden * successor` を
-F32 で足し込む。
+累算は F32。`hidden_proj` は bf16 load、codebook は BF16 load または `Int8W32`（group-32 `int8 * fp16_scale` を F32 復元）で読み出し、積 `pred * hidden * successor` を F32 で足し込む。`anchor_token`・`row_predecessors`・`topk_ids` は境界チェックを行い、範囲外トークン ID は host 側引数検査（`hipErrorInvalidValue`）および device 側 `ProgramStatus::INVALID_BINDING` 報告・`-1` 出力で拒否する。
 
 selector は **1 workgroup で draft 列全体を確定する**。position ごとに kernel を分けたり、
 token を host へ戻して次の position を決めたりしない。`draft_rows` は引数で受け、

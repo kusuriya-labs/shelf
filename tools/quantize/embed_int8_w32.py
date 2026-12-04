@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 import warnings
+import zlib
 from pathlib import Path
 
 import torch
@@ -22,6 +23,10 @@ EMBED_TENSOR_CANDIDATES = (
     'model.language_model.embed_tokens.weight',
     'model.embed_tokens.weight',
     'model.llm.embed.weight',
+)
+DFLASH2_CODEBOOK_KEYS = (
+    'candidate_selector.predecessor_codebook',
+    'candidate_selector.successor_codebook',
 )
 _TORCH_DTYPE_NAMES = {
     torch.bool: 'torch.bool',
@@ -74,6 +79,24 @@ def find_embed_prefixes_in_names(names) -> list[str]:
     return found
 
 
+def find_dflash2_codebook_prefixes_in_names(names) -> list[str]:
+    found = []
+    seen = set()
+    for name in names:
+        prefix = None
+        if name in DFLASH2_CODEBOOK_KEYS:
+            prefix = name
+        else:
+            for cb in DFLASH2_CODEBOOK_KEYS:
+                if name in (f'{cb}.int8_w32', f'{cb}.int8_w32_scales'):
+                    prefix = cb
+                    break
+        if prefix is not None and prefix not in seen:
+            seen.add(prefix)
+            found.append(prefix)
+    return found
+
+
 def quantize_bf16_to_int8_w32_host(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if weight.ndim != 2:
         raise ValueError(f'int8_w32 量子化対象は 2 次元テンソルのみです: shape={tuple(weight.shape)}')
@@ -94,7 +117,7 @@ def quantize_bf16_to_int8_w32_host(weight: torch.Tensor) -> tuple[torch.Tensor, 
         end = min(start + chunk_rows, rows)
         chunk = weight[start:end].detach().cpu().to(torch.float32).contiguous()
         if not torch.isfinite(chunk).all():
-            raise ValueError('embed_tokens 重みに NaN/Inf が含まれています')
+            raise ValueError('int8_w32 量子化対象テンソルに NaN/Inf が含まれています')
         grouped = chunk.view(end - start, blocks_per_row, INT8_W32_BLOCK)
         amax = grouped.abs().amax(dim=-1)
         raw = amax / INT8_W32_MAX
@@ -482,6 +505,76 @@ def _update_quantization_config_json(
     return (json.dumps(qc_obj, indent=4, ensure_ascii=False) + '\n').encode('utf-8')
 
 
+def _crc32_hex(tensor: torch.Tensor) -> str:
+    raw = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+    return f'0x{zlib.crc32(raw) & 0xFFFFFFFF:08x}'
+
+
+def _update_shelf_quantization_json(
+    sq_path: Path,
+    converted_summary: list[dict],
+    prepared_shards: list[tuple[str, dict[str, torch.Tensor], dict | None]],
+    before_bytes: int,
+    after_bytes: int,
+) -> bytes:
+    sq_obj = json.loads(sq_path.read_text(encoding='utf-8'))
+    if not isinstance(sq_obj, dict) or not isinstance(sq_obj.get('tensors'), dict):
+        raise ValueError('shelf_quantization.json の tensors が不正です')
+    shard_tensors_by_name = {shard: tensors for shard, tensors, _ in prepared_shards}
+    tensors_meta = sq_obj['tensors']
+    for item in converted_summary:
+        prefix = item['prefix']
+        shard = item['shard']
+        shard_tensors = shard_tensors_by_name[shard]
+        codes_name = f'{prefix}.int8_w32'
+        scales_name = f'{prefix}.int8_w32_scales'
+        codes = shard_tensors[codes_name]
+        scales = shard_tensors[scales_name]
+        rows, cols = item['shape']
+        tensors_meta[prefix] = {
+            'domain': 'weight',
+            'logical_shape': [rows, cols],
+            'quant': {
+                'encoding': 'int8_w32_fp16_g32',
+                'scale': {
+                    'granularity': 'matrix_block',
+                    'block_shape': {'n': 1, 'k': INT8_W32_BLOCK},
+                    'dtype': 'FP16',
+                    'application': 'multiply',
+                },
+            },
+            'layout': {
+                'layout_id': 'int8_w32_row_major_block32_v1',
+                'storage_order': 'row_major',
+                'physical_shape': [int(codes.shape[0]), int(codes.shape[1])],
+                'k_padded': cols,
+            },
+            'payloads': [
+                {
+                    'role': 'codes',
+                    'tensor': codes_name,
+                    'dtype': 'I8',
+                    'shape': [int(codes.shape[0]), int(codes.shape[1])],
+                    'crc32': _crc32_hex(codes),
+                },
+                {
+                    'role': 'scale',
+                    'tensor': scales_name,
+                    'dtype': 'FP16',
+                    'shape': [int(scales.shape[0]), int(scales.shape[1])],
+                    'crc32': _crc32_hex(scales),
+                },
+            ],
+        }
+    if isinstance(sq_obj.get('payload_bytes'), int):
+        new_payload = max(0, sq_obj['payload_bytes'] - before_bytes + after_bytes)
+        sq_obj['payload_bytes'] = new_payload
+        total_params = sq_obj.get('logical_parameter_count')
+        if isinstance(total_params, int) and total_params > 0:
+            sq_obj['effective_payload_bpw'] = 8.0 * new_payload / total_params
+    return (json.dumps(sq_obj, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+
+
 def _copy_validation_tree(src_tree: Path, dst_tree: Path) -> None:
     dst_tree.mkdir(mode=0o700)
     os.chmod(dst_tree, 0o700)
@@ -520,12 +613,13 @@ def _populate_validation_view(
         _link_or_copy_for_validation(src_file, val_dir / target_name)
 
 
-def quantize_embed_dir(
+def _quantize_int8_w32_dir(
     model_dir: Path | str,
     *,
     out_dir: Path | str | None = None,
     in_place: bool = False,
-    embed_keys: list[str] | None = None,
+    target_keys_arg: list[str] | None = None,
+    target_kind: str = 'embed',
     validator: Callable[[Path], object] | None = None,
 ) -> dict:
     src_dir = Path(model_dir)
@@ -571,8 +665,16 @@ def quantize_embed_dir(
                 weight_map = {k: 'model.safetensors' for k in f.keys()}
             index_obj = None
 
-        if embed_keys:
-            target_keys = list(embed_keys)
+        if target_keys_arg:
+            target_keys = list(target_keys_arg)
+        elif target_kind == 'dflash2_codebooks':
+            prefixes = find_dflash2_codebook_prefixes_in_names(weight_map.keys())
+            if not prefixes:
+                raise ValueError(
+                    '変換対象の DFlash2 codebook テンソル '
+                    '(candidate_selector.predecessor_codebook / successor_codebook) が見つかりません'
+                )
+            target_keys = prefixes
         else:
             prefixes = find_embed_prefixes_in_names(weight_map.keys())
             if not prefixes:
@@ -599,6 +701,11 @@ def quantize_embed_dir(
             _ensure_safe_path(qc_src, src_dir)
         exl3_seed = None if has_qc_json else _read_exl3_config_declaration(src_dir)
         write_qc_json = has_qc_json or exl3_seed is not None
+
+        sq_src = src_dir / 'shelf_quantization.json'
+        has_sq_json = target_kind == 'dflash2_codebooks' and sq_src.exists()
+        if has_sq_json:
+            _ensure_safe_path(sq_src, src_dir)
 
         shard_rename: dict[str, str] = {}
         if in_place and has_index:
@@ -662,7 +769,7 @@ def quantize_embed_dir(
                 meta['total_size'] = max(0, meta['total_size'] - before_bytes + after_bytes)
             index_bytes = (json.dumps(index_obj, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
 
-        qc_bytes: bytes | None = None
+        meta_updates: list[tuple[Path, str, bool, bytes]] = []
         if write_qc_json:
             qc_bytes = _update_quantization_config_json(
                 qc_src if has_qc_json else None,
@@ -670,13 +777,23 @@ def quantize_embed_dir(
                 prepared_for_qc,
                 seed_obj=exl3_seed,
             )
+            meta_updates.append((qc_src, 'quantization_config.json', has_qc_json, qc_bytes))
+        if has_sq_json:
+            sq_bytes = _update_shelf_quantization_json(
+                sq_src,
+                converted_summary,
+                prepared_for_qc,
+                before_bytes,
+                after_bytes,
+            )
+            meta_updates.append((sq_src, 'shelf_quantization.json', True, sq_bytes))
 
         if in_place:
             if has_index:
                 created_new_shards: list[Path] = []
                 tmp_files: list[Path] = []
                 val_dir: Path | None = None
-                qc_bak: Path | None = None
+                meta_backups: list[tuple[Path, Path | None, bool]] = []
                 committed = False
                 try:
                     for old_shard, tensors, metadata in prepared_shards:
@@ -689,11 +806,12 @@ def quantize_embed_dir(
                         os.replace(tmp_shard, new_shard_path)
                         tmp_files.remove(tmp_shard)
 
-                    tmp_qc: Path | None = None
-                    if qc_bytes is not None:
-                        qc_mode = stat.S_IMODE(qc_src.stat().st_mode) if has_qc_json else None
-                        tmp_qc = _stage_bytes_file(qc_src, qc_bytes, mode=qc_mode)
-                        tmp_files.append(tmp_qc)
+                    staged_metas: list[tuple[Path, str, bool, Path]] = []
+                    for m_src, m_name, m_existed, m_bytes in meta_updates:
+                        m_mode = stat.S_IMODE(m_src.stat().st_mode) if m_existed else None
+                        tmp_m = _stage_bytes_file(m_src, m_bytes, mode=m_mode)
+                        tmp_files.append(tmp_m)
+                        staged_metas.append((m_src, m_name, m_existed, tmp_m))
 
                     idx_mode = stat.S_IMODE(index_path.stat().st_mode)
                     assert index_bytes is not None
@@ -702,10 +820,12 @@ def quantize_embed_dir(
 
                     if validator is not None:
                         val_dir = Path(tempfile.mkdtemp(prefix='.validate.tmp.', dir=str(src_dir)))
-                        excluded = set(shards_to_rewrite.keys()) | {'model.safetensors.index.json', 'quantization_config.json'}
+                        excluded = set(shards_to_rewrite.keys()) | {'model.safetensors.index.json'} | {
+                            m_name for _, m_name, _, _ in meta_updates
+                        }
                         overrides: list[tuple[Path, str]] = [(tmp_idx, 'model.safetensors.index.json')]
-                        if tmp_qc is not None:
-                            overrides.append((tmp_qc, 'quantization_config.json'))
+                        for _, m_name, _, tmp_m in staged_metas:
+                            overrides.append((tmp_m, m_name))
                         _populate_validation_view(
                             src_dir,
                             val_dir,
@@ -718,11 +838,11 @@ def quantize_embed_dir(
                         finally:
                             val_dir = None
 
-                    if tmp_qc is not None:
-                        if has_qc_json:
-                            qc_bak = _create_backup_file(qc_src)
-                        os.replace(tmp_qc, qc_src)
-                        tmp_files.remove(tmp_qc)
+                    for m_src, _, m_existed, tmp_m in staged_metas:
+                        m_bak = _create_backup_file(m_src) if m_existed else None
+                        meta_backups.append((m_src, m_bak, m_existed))
+                        os.replace(tmp_m, m_src)
+                        tmp_files.remove(tmp_m)
                     os.replace(tmp_idx, index_path)
                     committed = True
                     tmp_files.remove(tmp_idx)
@@ -746,23 +866,25 @@ def quantize_embed_dir(
                     already_committed = committed or any(
                         new_p.name in disk_referenced_shards for new_p in created_new_shards
                     )
-                    _reconcile_qc_backup(
-                        qc_src,
-                        qc_bak,
-                        has_qc_json=has_qc_json,
-                        already_committed=already_committed,
-                    )
+                    for m_src, m_bak, m_existed in meta_backups:
+                        _reconcile_qc_backup(
+                            m_src,
+                            m_bak,
+                            has_qc_json=m_existed,
+                            already_committed=already_committed,
+                        )
                     if not already_committed:
                         for new_p in created_new_shards:
                             if new_p.name not in disk_referenced_shards:
                                 new_p.unlink(missing_ok=True)
                     raise
 
-                if qc_bak is not None:
-                    try:
-                        qc_bak.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                for _, m_bak, _ in meta_backups:
+                    if m_bak is not None:
+                        try:
+                            m_bak.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 for old_shard in shards_to_rewrite:
                     try:
                         (src_dir / old_shard).unlink()
@@ -780,23 +902,24 @@ def quantize_embed_dir(
                 tmp_files = []
                 val_dir = None
                 backup_shard: Path | None = None
-                qc_bak = None
+                meta_backups = []
                 committed = False
                 try:
                     tmp_shard = _stage_safetensors_file(src_shard, tensors, metadata, mode=shard_mode)
                     tmp_files.append(tmp_shard)
-                    tmp_qc = None
-                    if qc_bytes is not None:
-                        qc_mode = stat.S_IMODE(qc_src.stat().st_mode) if has_qc_json else None
-                        tmp_qc = _stage_bytes_file(qc_src, qc_bytes, mode=qc_mode)
-                        tmp_files.append(tmp_qc)
+                    staged_metas = []
+                    for m_src, m_name, m_existed, m_bytes in meta_updates:
+                        m_mode = stat.S_IMODE(m_src.stat().st_mode) if m_existed else None
+                        tmp_m = _stage_bytes_file(m_src, m_bytes, mode=m_mode)
+                        tmp_files.append(tmp_m)
+                        staged_metas.append((m_src, m_name, m_existed, tmp_m))
 
                     if validator is not None:
                         val_dir = Path(tempfile.mkdtemp(prefix='.validate.tmp.', dir=str(src_dir)))
-                        excluded = {old_shard, 'quantization_config.json'}
+                        excluded = {old_shard} | {m_name for _, m_name, _, _ in meta_updates}
                         overrides = [(tmp_shard, old_shard)]
-                        if tmp_qc is not None:
-                            overrides.append((tmp_qc, 'quantization_config.json'))
+                        for _, m_name, _, tmp_m in staged_metas:
+                            overrides.append((tmp_m, m_name))
                         _populate_validation_view(
                             src_dir,
                             val_dir,
@@ -810,11 +933,11 @@ def quantize_embed_dir(
                             val_dir = None
 
                     backup_shard = _create_backup_file(src_shard)
-                    if tmp_qc is not None:
-                        if has_qc_json:
-                            qc_bak = _create_backup_file(qc_src)
-                        os.replace(tmp_qc, qc_src)
-                        tmp_files.remove(tmp_qc)
+                    for m_src, _, m_existed, tmp_m in staged_metas:
+                        m_bak = _create_backup_file(m_src) if m_existed else None
+                        meta_backups.append((m_src, m_bak, m_existed))
+                        os.replace(tmp_m, m_src)
+                        tmp_files.remove(tmp_m)
                     os.replace(tmp_shard, src_shard)
                     committed = True
                     tmp_files.remove(tmp_shard)
@@ -838,20 +961,21 @@ def quantize_embed_dir(
                         except Exception:
                             shard_switched_on_disk = committed
                     already_committed = committed or shard_switched_on_disk
-                    _reconcile_qc_backup(
-                        qc_src,
-                        qc_bak,
-                        has_qc_json=has_qc_json,
-                        already_committed=already_committed,
-                    )
+                    for m_src, m_bak, m_existed in meta_backups:
+                        _reconcile_qc_backup(
+                            m_src,
+                            m_bak,
+                            has_qc_json=m_existed,
+                            already_committed=already_committed,
+                        )
                     if backup_shard is not None:
                         backup_shard.unlink(missing_ok=True)
                     raise
 
-                for bak in (qc_bak, backup_shard):
-                    if bak is not None:
+                for m_bak in [b for _, b, _ in meta_backups] + [backup_shard]:
+                    if m_bak is not None:
                         try:
-                            bak.unlink(missing_ok=True)
+                            m_bak.unlink(missing_ok=True)
                         except OSError:
                             pass
         else:
@@ -860,13 +984,16 @@ def quantize_embed_dir(
             stage_dir = Path(tempfile.mkdtemp(prefix=f'.{dst_dir.name}.tmp.', dir=str(dst_dir.parent)))
             try:
                 os.chmod(stage_dir, _new_dir_mode())
+                excluded_names = {'model.safetensors.index.json'} | {
+                    m_name for _, m_name, _, _ in meta_updates
+                }
                 for entry in src_dir.iterdir():
                     if entry.is_dir():
                         if entry.name == '__pycache__':
                             continue
                         _copy_tree_respecting_umask(entry, stage_dir / entry.name, umask=proc_umask)
                         continue
-                    if entry.name in ('model.safetensors.index.json', 'quantization_config.json'):
+                    if entry.name in excluded_names:
                         continue
                     if entry.name in shards_to_rewrite:
                         continue
@@ -879,9 +1006,9 @@ def quantize_embed_dir(
                 for shard, tensors, metadata in prepared_shards:
                     tmp_shard = _stage_safetensors_file(stage_dir / shard, tensors, metadata)
                     os.replace(tmp_shard, stage_dir / shard)
-                if qc_bytes is not None:
-                    tmp_qc = _stage_bytes_file(stage_dir / 'quantization_config.json', qc_bytes)
-                    os.replace(tmp_qc, stage_dir / 'quantization_config.json')
+                for _, m_name, _, m_bytes in meta_updates:
+                    tmp_m = _stage_bytes_file(stage_dir / m_name, m_bytes)
+                    os.replace(tmp_m, stage_dir / m_name)
                 if index_bytes is not None:
                     tmp_idx = _stage_bytes_file(stage_dir / 'model.safetensors.index.json', index_bytes)
                     os.replace(tmp_idx, stage_dir / 'model.safetensors.index.json')
@@ -901,3 +1028,39 @@ def quantize_embed_dir(
         'tensors': converted_summary,
         'stale_old_shards': stale_old_shards,
     }
+
+
+def quantize_embed_dir(
+    model_dir: Path | str,
+    *,
+    out_dir: Path | str | None = None,
+    in_place: bool = False,
+    embed_keys: list[str] | None = None,
+    validator: Callable[[Path], object] | None = None,
+) -> dict:
+    return _quantize_int8_w32_dir(
+        model_dir,
+        out_dir=out_dir,
+        in_place=in_place,
+        target_keys_arg=embed_keys,
+        target_kind='embed',
+        validator=validator,
+    )
+
+
+def quantize_dflash2_codebooks_dir(
+    model_dir: Path | str,
+    *,
+    out_dir: Path | str | None = None,
+    in_place: bool = False,
+    codebook_keys: list[str] | None = None,
+    validator: Callable[[Path], object] | None = None,
+) -> dict:
+    return _quantize_int8_w32_dir(
+        model_dir,
+        out_dir=out_dir,
+        in_place=in_place,
+        target_keys_arg=codebook_keys,
+        target_kind='dflash2_codebooks',
+        validator=validator,
+    )

@@ -43,6 +43,17 @@ std::size_t dflash2_coarse_head_bytes(const weights::MatrixWeight& head) noexcep
     return size_t(head.rows) * head.cols * 3 / 8;
 }
 
+std::size_t dflash2_codebook_bytes(const ::shelf::runtime::DFlash2Config& config,
+                                   bool int8_w32) noexcept {
+    if (config.vocab_size == 0u || config.selector_rank == 0u) return 0u;
+    if (int8_w32) {
+        if ((config.selector_rank % 32u) != 0u) return 0u;
+        const std::size_t per_row = config.selector_rank + (config.selector_rank / 32u) * sizeof(fp16_t);
+        return 2u * config.vocab_size * per_row;
+    }
+    return 2u * config.vocab_size * config.selector_rank * sizeof(bf16_t);
+}
+
 bool dflash2_prefill_rows(const ::shelf::runtime::DFlash2Config& config, uint32_t tp,
                           const char* value, uint32_t& rows) noexcept {
     if (value != nullptr && std::strcmp(value, "8") != 0 &&

@@ -58,6 +58,17 @@ python tools/quantize/shelf_quantize.py quantize-embed --model /path/to/model --
 - `--out-dir`: 未変更シャードをハードリンク（ファイルシステムを跨ぐ場合はコピー）で再利用し、対象シャードのみ書き換えて新規ディレクトリへ出力する。
 - `--in-place`: 対象シャードおよび `model.safetensors.index.json` のみを一時ファイル経由で原子的置換する。
 
+### 既存 DFlash2 モデルの `candidate_selector` codebook 高速 INT8 W32 変換（`shelf_quantize.py quantize-dflash2-codebooks`）
+
+既存の BF16 `candidate_selector.predecessor_codebook` / `candidate_selector.successor_codebook` を持つ DFlash2 チェックポイント（BF16 / EXL3-INT8 / FP8 / `shelf_quantization.json` bundle）に対して、codebook のみを事前量子化 INT8 W32（`<base>.int8_w32` (`I8`) + `<base>.int8_w32_scales` (`F16`)、`int8_w32_fp16_g32`）へ高速変換する。`--in-place` / `--out-dir` の原子的置換・ハードリンク・ロールバック保証は `quantize-embed` と同一である。
+
+```bash
+python tools/quantize/shelf_quantize.py quantize-dflash2-codebooks --model /path/to/dflash2 --out-dir /path/to/out
+python tools/quantize/shelf_quantize.py quantize-dflash2-codebooks --model /path/to/dflash2 --in-place
+```
+
+また、BF16 DFlash2 モデルから block128 FP8 の Shelf bundle を生成する `tools/quantize/dflash2_quantize.py --format fp8` は既定で `--codebook-quant int8_w32` を適用する（従来の BF16 codebook を維持する場合は `--codebook-quant bf16` を指定する）。非 EXL3 の `int8_w32` チェックポイントを単独検査する場合は `python tools/quantize/shelf_quantize.py validate --allow-non-exl3 /path/to/out` を使用する。
+
 主な線形層を交互幅で量子化するには `--bpw 2.5`、`--bpw 3.5`、`--bpw 4.5` のいずれかを指定する。例えば 3.5 bpw のタイルには 3 ビットと 4 ビットのシンボルが各 128 個入る。出力ヘッドや量子化対象外の重みを含む配布ファイル全体の平均は異なる。
 
 - `--projection-bpw gate=3 --projection-bpw up=3 --projection-bpw down=4.5` は対応する射影のレートを上書きする。

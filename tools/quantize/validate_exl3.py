@@ -120,6 +120,22 @@ def _is_lm_head_prefix(prefix):
     return prefix == 'lm_head' or prefix.endswith('.lm_head')
 
 
+def _is_dflash2_codebook_prefix(prefix):
+    return prefix in (
+        'candidate_selector.predecessor_codebook',
+        'candidate_selector.successor_codebook',
+    )
+
+
+def _config_dflash2_dims(config):
+    vocab = config.get('vocab_size')
+    vocab_size = vocab if isinstance(vocab, int) and not isinstance(vocab, bool) and vocab > 0 else None
+    dc = config.get('dflash_config') if isinstance(config.get('dflash_config'), dict) else {}
+    rank = dc.get('selector_rank')
+    selector_rank = rank if isinstance(rank, int) and not isinstance(rank, bool) and rank > 0 else None
+    return vocab_size, selector_rank
+
+
 def _config_embed_dims(config):
     text = config.get('text_config') if isinstance(config.get('text_config'), dict) else {}
 
@@ -158,6 +174,7 @@ def validate(root, *, require_exl3=True):
     if not isinstance(config, dict):
         raise ValueError('config.json が object ではありません')
     vocab_size, hidden_size = _config_embed_dims(config)
+    df_vocab, df_rank = _config_dflash2_dims(config)
     qc = config.get('quantization_config')
     if not isinstance(qc, dict):
         text = config.get('text_config', {})
@@ -210,6 +227,15 @@ def validate(root, *, require_exl3=True):
     if require_exl3 and not prefixes:
         raise ValueError('EXL3 tensor がありません')
     for name, spec in sorted(tensors.items()):
+        if _is_dflash2_codebook_prefix(name):
+            cb_dtype, cb_shape, _, _ = spec
+            if cb_dtype not in ('BF16', 'F16', 'F32') or len(cb_shape) != 2 or cb_shape[0] <= 0 or cb_shape[1] <= 0:
+                raise ValueError(f'DFlash2 codebook の dtype または shape が不正です: {name}')
+            if df_vocab is not None and cb_shape[0] != df_vocab:
+                raise ValueError(f'DFlash2 codebook 行数が config.vocab_size と一致しません: {name} ({cb_shape[0]} != {df_vocab})')
+            if df_rank is not None and cb_shape[1] != df_rank:
+                raise ValueError(f'DFlash2 codebook 列数が dflash_config.selector_rank と一致しません: {name} ({cb_shape[1]} != {df_rank})')
+            continue
         if not name.endswith('.weight'):
             continue
         prefix = name[:-len('.weight')]
@@ -225,7 +251,7 @@ def validate(root, *, require_exl3=True):
     for int8_prefix in sorted(int8_prefixes):
         if any(int8_prefix + s not in tensors for s in int8_suffixes):
             raise ValueError(f'int8_w32 tensor が不足しています: {int8_prefix}')
-        if int8_prefix + '.weight' in tensors or int8_prefix + '.trellis' in tensors:
+        if int8_prefix in tensors or int8_prefix + '.weight' in tensors or int8_prefix + '.trellis' in tensors:
             raise ValueError(f'int8_w32 と BF16/EXL3 が混在しています: {int8_prefix}')
         c_dtype, c_shape, _, _ = tensors[int8_prefix + '.int8_w32']
         s_dtype, s_shape, _, _ = tensors[int8_prefix + '.int8_w32_scales']
@@ -250,6 +276,15 @@ def validate(root, *, require_exl3=True):
             if hidden_size is not None and c_shape[1] != hidden_size:
                 raise ValueError(
                     f'int8_w32 lm_head 列数が config.hidden_size と一致しません: {int8_prefix} ({c_shape[1]} != {hidden_size})'
+                )
+        elif _is_dflash2_codebook_prefix(int8_prefix):
+            if df_vocab is not None and c_shape[0] != df_vocab:
+                raise ValueError(
+                    f'int8_w32 DFlash2 codebook 行数が config.vocab_size と一致しません: {int8_prefix} ({c_shape[0]} != {df_vocab})'
+                )
+            if df_rank is not None and c_shape[1] != df_rank:
+                raise ValueError(
+                    f'int8_w32 DFlash2 codebook 列数が dflash_config.selector_rank と一致しません: {int8_prefix} ({c_shape[1]} != {df_rank})'
                 )
         check_int8_w32_scales(int8_prefix + '.int8_w32_scales', tensors[int8_prefix + '.int8_w32_scales'])
     if (require_exl3 or is_exl3_declared) and int8_prefixes and qc_file is None:
@@ -283,8 +318,8 @@ def validate(root, *, require_exl3=True):
                 if not isinstance(entry, dict) or not isinstance(entry.get('stored_tensors'), dict):
                     raise ValueError(f'quantization_config.json に {int8_prefix} の tensor_storage 登録がありません')
                 stored = entry['stored_tensors']
-                if int8_prefix + '.weight' in stored:
-                    raise ValueError(f'quantization_config.json に削除済み {int8_prefix}.weight が残っています')
+                if int8_prefix in stored or int8_prefix + '.weight' in stored:
+                    raise ValueError(f'quantization_config.json に削除済み {int8_prefix} が残っています')
                 c_shape = tensors[int8_prefix + '.int8_w32'][1]
                 s_shape = tensors[int8_prefix + '.int8_w32_scales'][1]
                 expected_entries = {
@@ -352,13 +387,15 @@ def validate(root, *, require_exl3=True):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('bundle', type=Path)
+    parser.add_argument('--allow-non-exl3', action='store_true')
     args = parser.parse_args()
     try:
-        count = validate(args.bundle)
+        count = validate(args.bundle, require_exl3=not args.allow_non_exl3)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as e:
         print(f'検証失敗: {e}', file=sys.stderr)
         return 1
-    print(f'検証成功: {count} 個の EXL3 tensor')
+    kind = 'EXL3' if not args.allow_non_exl3 else '量子化'
+    print(f'検証成功: {count} 個の {kind} tensor')
     return 0
 
 

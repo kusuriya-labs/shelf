@@ -1,6 +1,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/io/safetensors_writer.h>
+#include <shelf/quantization/manifest/crc32.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/weights/weight_loader.h>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -95,13 +97,22 @@ static std::vector<TensorPlan> expected_checkpoint(const DFlash2Config& config) 
     return out;
 }
 
-static bool write_shard(const fs::path& path, std::vector<TensorPlan>& tensors) {
+static bool write_shard(
+    const fs::path& path,
+    std::vector<TensorPlan>& tensors,
+    const std::vector<std::pair<std::string, std::string>>& metadata = {}) {
     auto w = shelf::io::SafetensorsWriter::create(path.string());
     if (!w.ok()) {
         check(false, "writer create: " + w.status().message());
         return false;
     }
     shelf::io::SafetensorsWriter writer = w.release();
+    for (const auto& [k, v] : metadata) {
+        if (!writer.set_metadata(k, v).ok()) {
+            check(false, "set_metadata " + k);
+            return false;
+        }
+    }
     for (TensorPlan& t : tensors) {
         if (!writer.plan_tensor(t.name, t.dtype, t.shape).ok()) {
             check(false, "plan " + t.name);
@@ -129,14 +140,15 @@ static bool write_shard(const fs::path& path, std::vector<TensorPlan>& tensors) 
 static bool write_model(
     const std::string& name,
     const std::string& config_text,
-    std::vector<TensorPlan>& tensors) {
+    std::vector<TensorPlan>& tensors,
+    const std::vector<std::pair<std::string, std::string>>& metadata = {}) {
     const fs::path dir = g_root / name;
     fs::create_directories(dir);
     {
         std::ofstream f(dir / "config.json", std::ios::binary | std::ios::trunc);
         f << config_text;
     }
-    return write_shard(dir / "model.safetensors", tensors);
+    return write_shard(dir / "model.safetensors", tensors, metadata);
 }
 
 static DFlash2Config small_config() {
@@ -242,13 +254,21 @@ int main() {
             check(w.selector.hidden_projection.rows == 4u &&
                       w.selector.hidden_projection.cols == 8u,
                   "selector hidden_projection rows/cols");
-            check(w.selector.predecessor_codebook.ndim() == 2u &&
-                      w.selector.predecessor_codebook.dim(0) == 32u &&
-                      w.selector.predecessor_codebook.dim(1) == 4u,
+            check(w.selector.predecessor_codebook.encoding ==
+                          shelf::weights::MatrixEncoding::Bf16 &&
+                      w.selector.predecessor_codebook.rows == 32u &&
+                      w.selector.predecessor_codebook.cols == 4u &&
+                      w.selector.predecessor_codebook.bf16.ndim() == 2u &&
+                      w.selector.predecessor_codebook.bf16.dim(0) == 32u &&
+                      w.selector.predecessor_codebook.bf16.dim(1) == 4u,
                   "predecessor_codebook shape");
-            check(w.selector.successor_codebook.ndim() == 2u &&
-                      w.selector.successor_codebook.dim(0) == 32u &&
-                      w.selector.successor_codebook.dim(1) == 4u,
+            check(w.selector.successor_codebook.encoding ==
+                          shelf::weights::MatrixEncoding::Bf16 &&
+                      w.selector.successor_codebook.rows == 32u &&
+                      w.selector.successor_codebook.cols == 4u &&
+                      w.selector.successor_codebook.bf16.ndim() == 2u &&
+                      w.selector.successor_codebook.bf16.dim(0) == 32u &&
+                      w.selector.successor_codebook.bf16.dim(1) == 4u,
                   "successor_codebook shape");
             check(w.hidden_norm_weight.ndim() == 1u && w.hidden_norm_weight.dim(0) == 8u,
                   "hidden_norm shape");
@@ -378,6 +398,378 @@ int main() {
         f << bad;
         auto r = read_dflash2_config(d.string());
         check(!r.ok(), "config missing hidden_size must fail");
+    }
+
+    // No on-the-fly quantization when loading BF16 checkpoint even if quantize_int8_w32=true.
+    {
+        shelf::weights::WeightLoadOptions opts;
+        opts.quantize_int8_w32 = true;
+        auto loaded = load_dflash2_weights((g_root / "valid").string(), config, arena, stream, opts);
+        check(loaded.ok(), "bf16 load with quantize_int8_w32=true succeeds");
+        if (loaded.ok()) {
+            DFlash2Weights w = loaded.release();
+            check(w.selector.predecessor_codebook.encoding ==
+                      shelf::weights::MatrixEncoding::Bf16,
+                  "predecessor_codebook stays BF16 (no on-the-fly quantization)");
+            check(w.selector.successor_codebook.encoding ==
+                      shelf::weights::MatrixEncoding::Bf16,
+                  "successor_codebook stays BF16 (no on-the-fly quantization)");
+        }
+    }
+
+    // Int8W32 codebook tests with selector_rank = 32
+    {
+        const std::string kRank32Config = R"json({
+  "architectures": ["DFlash2DraftModel"],
+  "is_causal": false,
+  "dflash_config": {
+    "block_size": 4,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "mask_token_id": 7,
+    "selector_rank": 32,
+    "selector_top_k": 2,
+    "target_layer_ids": [1, 2]
+  },
+  "head_dim": 16,
+  "hidden_size": 32,
+  "intermediate_size": 64,
+  "layer_types": ["sliding_attention"],
+  "num_attention_heads": 2,
+  "num_hidden_layers": 1,
+  "num_key_value_heads": 1,
+  "num_target_layers": 4,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+  "sliding_window": 8,
+  "tie_word_embeddings": false,
+  "vocab_size": 32
+})json";
+        {
+            const fs::path d = g_root / "rank32_cfg";
+            fs::create_directories(d);
+            std::ofstream f(d / "config.json", std::ios::binary | std::ios::trunc);
+            f << kRank32Config;
+        }
+        auto cfg32_r = read_dflash2_config((g_root / "rank32_cfg").string());
+        check(cfg32_r.ok(), "rank32 config parse");
+        const DFlash2Config cfg32 = cfg32_r.value();
+
+        auto make_int8_codebook_checkpoint = [&](bool pred_int8, bool succ_int8) {
+            std::vector<TensorPlan> out;
+            for (const auto& e : dflash2_expected_tensors(cfg32)) {
+                const bool is_pred = e.name == "candidate_selector.predecessor_codebook";
+                const bool is_succ = e.name == "candidate_selector.successor_codebook";
+                if ((is_pred && pred_int8) || (is_succ && succ_int8)) {
+                    TensorPlan codes;
+                    codes.name = e.name + ".int8_w32";
+                    codes.dtype = SType::I8;
+                    codes.shape = e.shape;
+                    const std::size_t n = numel(e.shape);
+                    codes.bytes.resize(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        codes.bytes[i] = static_cast<uint8_t>(static_cast<int8_t>((i % 25u) - 12));
+                    }
+                    out.push_back(std::move(codes));
+
+                    TensorPlan scales;
+                    scales.name = e.name + ".int8_w32_scales";
+                    scales.dtype = SType::F16;
+                    scales.shape = {e.shape[0], e.shape[1] / 32u};
+                    const std::size_t sn = numel(scales.shape);
+                    scales.bytes.resize(sn * 2u);
+                    auto* sw = reinterpret_cast<uint16_t*>(scales.bytes.data());
+                    for (std::size_t i = 0; i < sn; ++i) {
+                        const shelf::fp16_t s = shelf::f32_to_fp16(0.01f * static_cast<float>((i % 7u) + 1u));
+                        std::memcpy(&sw[i], &s.value, sizeof(uint16_t));
+                    }
+                    out.push_back(std::move(scales));
+                } else {
+                    TensorPlan t;
+                    t.name = e.name;
+                    t.shape = e.shape;
+                    t.dtype = SType::BF16;
+                    const std::size_t n = numel(e.shape);
+                    t.bytes.resize(n * 2u);
+                    auto* u = reinterpret_cast<uint16_t*>(t.bytes.data());
+                    for (std::size_t i = 0; i < n; ++i) {
+                        u[i] = static_cast<uint16_t>(0x3C00u + static_cast<uint16_t>(i % 64u));
+                    }
+                    out.push_back(std::move(t));
+                }
+            }
+            return out;
+        };
+
+        // Valid Int8W32 codebooks in HF-style BF16 + int8_w32 checkpoint
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, true);
+            check(write_model("int8_valid", kRank32Config, tensors), "write int8_valid");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_valid").string(), cfg32);
+            check(st.ok(), "int8_valid contract: " + (st.ok() ? "" : st.message()));
+            auto loaded = load_dflash2_weights((g_root / "int8_valid").string(), cfg32, arena, stream);
+            check(loaded.ok(), "int8_valid load: " + (loaded.ok() ? "" : loaded.status().message()));
+            if (loaded.ok()) {
+                DFlash2Weights w = loaded.release();
+                check(w.selector.predecessor_codebook.encoding ==
+                          shelf::weights::MatrixEncoding::Int8W32 &&
+                      w.selector.predecessor_codebook.rows == 32u &&
+                      w.selector.predecessor_codebook.cols == 32u &&
+                      w.selector.predecessor_codebook.codes.ndim() == 2u &&
+                      w.selector.predecessor_codebook.codes.dim(0) == 32u &&
+                      w.selector.predecessor_codebook.codes.dim(1) == 32u &&
+                      w.selector.predecessor_codebook.scales.ndim() == 2u &&
+                      w.selector.predecessor_codebook.scales.dim(0) == 32u &&
+                      w.selector.predecessor_codebook.scales.dim(1) == 1u,
+                      "int8_valid predecessor shape & encoding");
+                check(w.selector.successor_codebook.encoding ==
+                          shelf::weights::MatrixEncoding::Int8W32 &&
+                      w.selector.successor_codebook.codes.dim(0) == 32u &&
+                      w.selector.successor_codebook.codes.dim(1) == 32u &&
+                      w.selector.successor_codebook.scales.dim(0) == 32u &&
+                      w.selector.successor_codebook.scales.dim(1) == 1u,
+                      "int8_valid successor shape & encoding");
+                std::vector<uint8_t> want_codes;
+                for (const auto& t : tensors) {
+                    if (t.name == "candidate_selector.predecessor_codebook.int8_w32") {
+                        want_codes = t.bytes;
+                    }
+                }
+                const auto got_codes =
+                    d2h(w.selector.predecessor_codebook.codes.data<void>(), want_codes.size());
+                check(got_codes == want_codes, "int8_valid codes payload round-trip");
+            }
+        }
+
+        // Valid Shelf v4 bundle (shelf_quantization.json) with Int8W32 codebooks
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, true);
+            const std::vector<std::pair<std::string, std::string>> shelf_md = {
+                {"shelf.format", "shelf-fpx-safetensors"},
+                {"shelf.format_version", "4"},
+                {"shelf.quantization_metadata", "shelf_quantization.json"},
+            };
+            check(write_model("int8_shelf_v4", kRank32Config, tensors, shelf_md), "write int8_shelf_v4");
+            auto crc_hex = [](const std::vector<uint8_t>& bytes) {
+                char buf[16];
+                std::snprintf(buf, sizeof(buf), "0x%08x",
+                              shelf::quantization::manifest::crc32_iso_hdlc(bytes.data(), bytes.size()));
+                return std::string(buf);
+            };
+            std::string json = "{\n"
+                               "  \"format\": \"shelf-fpx-safetensors\",\n"
+                               "  \"format_version\": 4,\n"
+                               "  \"architecture\": \"dflash2_draft\",\n"
+                               "  \"preset\": \"bf16\",\n"
+                               "  \"scope\": \"dflash2_linears\",\n"
+                               "  \"source_dtype\": \"bf16\",\n"
+                               "  \"logical_parameter_count\": 1,\n"
+                               "  \"payload_bytes\": 1,\n"
+                               "  \"padding_bytes\": 0,\n"
+                               "  \"tensors\": {\n";
+            bool first_entry = true;
+            for (const auto& e : dflash2_expected_tensors(cfg32)) {
+                if (!first_entry) json += ",\n";
+                first_entry = false;
+                if (e.name == "candidate_selector.predecessor_codebook" ||
+                    e.name == "candidate_selector.successor_codebook") {
+                    const TensorPlan* cp = nullptr;
+                    const TensorPlan* sp = nullptr;
+                    for (const auto& t : tensors) {
+                        if (t.name == e.name + ".int8_w32") cp = &t;
+                        if (t.name == e.name + ".int8_w32_scales") sp = &t;
+                    }
+                    json += "    \"" + e.name + "\": {\n"
+                            "      \"domain\": \"weight\",\n"
+                            "      \"logical_shape\": [32, 32],\n"
+                            "      \"quant\": {\"encoding\": \"int8_w32_fp16_g32\", \"scale\": {\"granularity\": \"matrix_block\", \"block_shape\": {\"n\": 1, \"k\": 32}, \"dtype\": \"FP16\", \"application\": \"multiply\"}},\n"
+                            "      \"layout\": {\"layout_id\": \"int8_w32_row_major_block32_v1\", \"storage_order\": \"row_major\", \"physical_shape\": [32, 32], \"k_padded\": 32},\n"
+                            "      \"payloads\": [\n"
+                            "        {\"role\": \"codes\", \"tensor\": \"" + cp->name + "\", \"dtype\": \"I8\", \"shape\": [32, 32], \"crc32\": \"" + crc_hex(cp->bytes) + "\"},\n"
+                            "        {\"role\": \"scale\", \"tensor\": \"" + sp->name + "\", \"dtype\": \"FP16\", \"shape\": [32, 1], \"crc32\": \"" + crc_hex(sp->bytes) + "\"}\n"
+                            "      ]\n"
+                            "    }";
+                } else {
+                    const TensorPlan* tp = nullptr;
+                    for (const auto& t : tensors) {
+                        if (t.name == e.name) tp = &t;
+                    }
+                    std::string shape_str = "[";
+                    for (std::size_t i = 0; i < tp->shape.size(); ++i) {
+                        if (i) shape_str += ", ";
+                        shape_str += std::to_string(tp->shape[i]);
+                    }
+                    shape_str += "]";
+                    json += "    \"" + e.name + "\": {\n"
+                            "      \"domain\": \"weight\",\n"
+                            "      \"logical_shape\": " + shape_str + ",\n"
+                            "      \"quant\": {\"encoding\": \"bf16\"},\n"
+                            "      \"layout\": {\"layout_id\": \"\", \"storage_order\": \"row_major\", \"physical_shape\": " + shape_str + ", \"k_padded\": " + std::to_string(tp->shape.back()) + "},\n"
+                            "      \"payloads\": [{\"role\": \"data\", \"tensor\": \"" + tp->name + "\", \"dtype\": \"BF16\", \"shape\": " + shape_str + ", \"crc32\": \"" + crc_hex(tp->bytes) + "\"}]\n"
+                            "    }";
+                }
+            }
+            json += "\n  }\n}\n";
+            {
+                std::ofstream f(g_root / "int8_shelf_v4" / "shelf_quantization.json",
+                                std::ios::binary | std::ios::trunc);
+                f << json;
+            }
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_shelf_v4").string(), cfg32);
+            check(st.ok(), "int8_shelf_v4 contract: " + (st.ok() ? "" : st.message()));
+            auto loaded = load_dflash2_weights((g_root / "int8_shelf_v4").string(), cfg32, arena, stream);
+            check(loaded.ok(), "int8_shelf_v4 load: " + (loaded.ok() ? "" : loaded.status().message()));
+        }
+
+        // Negative cases:
+        // 1. cols % 32 != 0 (rank 4 with int8_w32)
+        {
+            std::vector<TensorPlan> bad;
+            for (const auto& e : dflash2_expected_tensors(config)) {
+                if (e.name == "candidate_selector.predecessor_codebook") {
+                    TensorPlan c{e.name + ".int8_w32", SType::I8, {32u, 4u}, std::vector<uint8_t>(32u * 4u, 1u)};
+                    TensorPlan s{e.name + ".int8_w32_scales", SType::F16, {32u, 1u}, std::vector<uint8_t>(32u * 2u, 0x3cu)};
+                    bad.push_back(std::move(c));
+                    bad.push_back(std::move(s));
+                } else {
+                    TensorPlan t{e.name, SType::BF16, e.shape, std::vector<uint8_t>(numel(e.shape) * 2u, 0x3cu)};
+                    bad.push_back(std::move(t));
+                }
+            }
+            check(write_model("int8_bad_mod32", kSmallConfig, bad), "write int8_bad_mod32");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_bad_mod32").string(), config);
+            check(!st.ok(), "int8_w32 cols % 32 != 0 must fail");
+        }
+
+        // 2. Partial pair (missing scales)
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, false);
+            std::vector<TensorPlan> partial;
+            for (auto& t : tensors) {
+                if (t.name != "candidate_selector.predecessor_codebook.int8_w32_scales") {
+                    partial.push_back(std::move(t));
+                }
+            }
+            check(write_model("int8_missing_scales", kRank32Config, partial), "write int8_missing_scales");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_missing_scales").string(), cfg32);
+            check(!st.ok(), "int8_w32 missing scales must fail");
+        }
+
+        // 3. Partial pair (missing codes)
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, false);
+            std::vector<TensorPlan> partial;
+            for (auto& t : tensors) {
+                if (t.name != "candidate_selector.predecessor_codebook.int8_w32") {
+                    partial.push_back(std::move(t));
+                }
+            }
+            check(write_model("int8_missing_codes", kRank32Config, partial), "write int8_missing_codes");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_missing_codes").string(), cfg32);
+            check(!st.ok(), "int8_w32 missing codes must fail");
+        }
+
+        // 4. Conflicting BF16 + int8_w32
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, false);
+            tensors.push_back(TensorPlan{"candidate_selector.predecessor_codebook", SType::BF16,
+                                         {32u, 32u}, std::vector<uint8_t>(32u * 32u * 2u, 0)});
+            check(write_model("int8_conflict_bf16", kRank32Config, tensors), "write int8_conflict_bf16");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_conflict_bf16").string(), cfg32);
+            check(!st.ok(), "conflicting BF16 + int8_w32 must fail");
+        }
+
+        // 5. Codes dtype mismatch (U8 instead of I8)
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, true);
+            for (auto& t : tensors) {
+                if (t.name == "candidate_selector.predecessor_codebook.int8_w32") {
+                    t.dtype = SType::U8;
+                }
+            }
+            check(write_model("int8_bad_codes_dtype", kRank32Config, tensors), "write int8_bad_codes_dtype");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_bad_codes_dtype").string(), cfg32);
+            check(!st.ok(), "int8_w32 U8 codes dtype must fail");
+        }
+
+        // 6. Scales dtype mismatch (BF16 instead of F16)
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, true);
+            for (auto& t : tensors) {
+                if (t.name == "candidate_selector.predecessor_codebook.int8_w32_scales") {
+                    t.dtype = SType::BF16;
+                }
+            }
+            check(write_model("int8_bad_scales_dtype", kRank32Config, tensors), "write int8_bad_scales_dtype");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_bad_scales_dtype").string(), cfg32);
+            check(!st.ok(), "int8_w32 BF16 scales dtype must fail");
+        }
+
+        // 7. Scales shape mismatch ([32, 2] instead of [32, 1])
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, true);
+            for (auto& t : tensors) {
+                if (t.name == "candidate_selector.predecessor_codebook.int8_w32_scales") {
+                    t.shape = {32u, 2u};
+                    t.bytes.assign(32u * 2u * 2u, 0u);
+                }
+            }
+            check(write_model("int8_bad_scales_shape", kRank32Config, tensors), "write int8_bad_scales_shape");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_bad_scales_shape").string(), cfg32);
+            check(!st.ok(), "int8_w32 scales shape mismatch must fail");
+        }
+
+        // 8. Codes shape mismatch ([31, 32] instead of [32, 32])
+        {
+            auto tensors = make_int8_codebook_checkpoint(true, true);
+            for (auto& t : tensors) {
+                if (t.name == "candidate_selector.predecessor_codebook.int8_w32") {
+                    t.shape = {31u, 32u};
+                    t.bytes.resize(31u * 32u);
+                }
+                if (t.name == "candidate_selector.predecessor_codebook.int8_w32_scales") {
+                    t.shape = {31u, 1u};
+                    t.bytes.resize(31u * 2u);
+                }
+            }
+            check(write_model("int8_bad_codes_shape", kRank32Config, tensors), "write int8_bad_codes_shape");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_bad_codes_shape").string(), cfg32);
+            check(!st.ok(), "int8_w32 codes shape mismatch must fail");
+        }
+
+        // 9. Non-finite and negative FP16 scales
+        for (const auto& [label, bits] : std::vector<std::pair<std::string, uint16_t>>{
+                 {"nan_scale", 0x7E00u}, {"neg_scale", 0xBC00u}}) {
+            auto tensors = make_int8_codebook_checkpoint(true, true);
+            for (auto& t : tensors) {
+                if (t.name == "candidate_selector.successor_codebook.int8_w32_scales") {
+                    std::memcpy(t.bytes.data(), &bits, sizeof(bits));
+                }
+            }
+            check(write_model("int8_" + label, kRank32Config, tensors), "write int8_" + label);
+            auto st = validate_dflash2_tensor_contract((g_root / ("int8_" + label)).string(), cfg32);
+            check(!st.ok(), "int8_w32 " + label + " must fail");
+        }
+
+        // 10. Int8W32 on non-codebook tensor (e.g. fc.weight) must fail
+        {
+            std::vector<TensorPlan> bad;
+            for (const auto& e : dflash2_expected_tensors(cfg32)) {
+                if (e.name == "fc.weight") {
+                    bad.push_back(TensorPlan{"fc.int8_w32", SType::I8, e.shape,
+                                             std::vector<uint8_t>(numel(e.shape), 1u)});
+                    bad.push_back(TensorPlan{"fc.int8_w32_scales", SType::F16,
+                                             {e.shape[0], e.shape[1] / 32u},
+                                             std::vector<uint8_t>(e.shape[0] * (e.shape[1] / 32u) * 2u, 0x3cu)});
+                } else {
+                    bad.push_back(TensorPlan{e.name, SType::BF16, e.shape,
+                                             std::vector<uint8_t>(numel(e.shape) * 2u, 0x3cu)});
+                }
+            }
+            check(write_model("int8_non_codebook", kRank32Config, bad), "write int8_non_codebook");
+            auto st = validate_dflash2_tensor_contract((g_root / "int8_non_codebook").string(), cfg32);
+            check(!st.ok(), "int8_w32 on non-codebook tensor must fail");
+        }
     }
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));

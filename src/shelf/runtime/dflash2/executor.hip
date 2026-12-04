@@ -314,6 +314,15 @@ Result<DFlash2Executor> create_dflash2_executor(
     if (config.conv_kernel_size != shelf::kernel::kDFlash2ConvKernelSize) {
         return Status::invalid_argument("dflash2 conv kernel size mismatch", __FILE__, __LINE__);
     }
+    for (const auto* cb : {&weights.selector.predecessor_codebook,
+                           &weights.selector.successor_codebook}) {
+        if (cb->encoding == shelf::weights::MatrixEncoding::Int8W32 &&
+            (cb->cols == 0u || (cb->cols % 32u) != 0u ||
+             cb->codes.ndim() != 2u || cb->scales.ndim() != 2u)) {
+            return Status::invalid_argument("dflash2 int8_w32 codebook invalid", __FILE__,
+                                            __LINE__);
+        }
+    }
 
     DFlash2Executor ex;
     ex.config = &config;
@@ -1425,14 +1434,15 @@ Status dflash2_run_candidate_selector(
         return Status::invalid_argument("dflash2 selector draft rows out of range", __FILE__,
                                         __LINE__);
     }
+    if (anchor_token < 0 || static_cast<uint32_t>(anchor_token) >= executor.config->vocab_size) {
+        return Status::invalid_argument("dflash2 selector anchor token out of range", __FILE__,
+                                        __LINE__);
+    }
     shelf::kernel::DFlash2CandidateSelectorArgs args;
     args.hidden_proj = hidden_proj;
     args.topk_ids = topk_ids;
     args.topk_logits = topk_logits;
-    args.predecessor_codebook =
-        executor.weights->selector.predecessor_codebook.data<bf16_t>();
-    args.successor_codebook =
-        executor.weights->selector.successor_codebook.data<bf16_t>();
+    bind_dflash2_selector_codebooks(executor.weights->selector, args);
     args.anchor_token = anchor_token;
     args.output_tokens = output_draft_tokens;
     args.draft_rows = draft_rows;
@@ -2072,9 +2082,7 @@ Status dflash2_select_draft_tokens_batch(
     args.hidden_proj = executor.selector_hidden_proj.data<bf16_t>();
     args.topk_ids = executor.proposal_topk_ids.data<int32_t>();
     args.topk_logits = executor.proposal_topk_logits.data<float>();
-    args.predecessor_codebook =
-        executor.weights->selector.predecessor_codebook.data<bf16_t>();
-    args.successor_codebook = executor.weights->selector.successor_codebook.data<bf16_t>();
+    bind_dflash2_selector_codebooks(executor.weights->selector, args);
     args.rank = rank;
     args.top_k = top_k;
     args.vocab_size = vocab;
@@ -2297,6 +2305,11 @@ Status dflash2_propose_batch(
         }
         if (requests[i].num_drafts == 0u || requests[i].num_drafts > executor.draft_rows) {
             return Status::invalid_argument("dflash2 batch proposal num_drafts out of range",
+                                            __FILE__, __LINE__);
+        }
+        if (requests[i].anchor_token < 0 ||
+            static_cast<uint32_t>(requests[i].anchor_token) >= config.vocab_size) {
+            return Status::invalid_argument("dflash2 batch proposal anchor token out of range",
                                             __FILE__, __LINE__);
         }
         const uint32_t block_rows = requests[i].num_drafts + 1u;

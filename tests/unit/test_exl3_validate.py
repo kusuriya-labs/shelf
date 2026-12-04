@@ -282,6 +282,111 @@ class ValidateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validator.validate(self.root)
 
+    def test_int8_w32_dflash2_codebooks_valid_and_rejections(self):
+        (self.root / 'config.json').write_text(json.dumps({
+            'architectures': ['DFlash2DraftModel'],
+            'vocab_size': 8,
+            'dflash_config': {'selector_rank': 64, 'selector_top_k': 4},
+            'quantization_config': {'quant_method': 'exl3'},
+        }))
+        pred_key = 'candidate_selector.predecessor_codebook'
+        succ_key = 'candidate_selector.successor_codebook'
+        self.items[f'{pred_key}.int8_w32'] = ('I8', [8, 64], bytes(8 * 64))
+        self.items[f'{pred_key}.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<16e', *([1.0] * 16)))
+        self.items[f'{succ_key}.int8_w32'] = ('I8', [8, 64], bytes(8 * 64))
+        self.items[f'{succ_key}.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<16e', *([1.0] * 16)))
+        qc_path = self.root / 'quantization_config.json'
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                pred_key: {
+                    'stored_tensors': {
+                        f'{pred_key}.int8_w32': {'shape': [8, 64], 'n_bytes': 512, 'dtype': 'torch.int8'},
+                        f'{pred_key}.int8_w32_scales': {'shape': [8, 2], 'n_bytes': 32, 'dtype': 'torch.float16'},
+                    }
+                },
+                succ_key: {
+                    'stored_tensors': {
+                        f'{succ_key}.int8_w32': {'shape': [8, 64], 'n_bytes': 512, 'dtype': 'torch.int8'},
+                        f'{succ_key}.int8_w32_scales': {'shape': [8, 2], 'n_bytes': 32, 'dtype': 'torch.float16'},
+                    }
+                },
+            },
+        }))
+        self.write()
+        self.assertEqual(validator.validate(self.root), 1)
+
+        # Stale BF16 codebook entry in quantization_config.json must fail.
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                pred_key: {
+                    'stored_tensors': {
+                        pred_key: {'shape': [8, 64], 'n_bytes': 1024, 'dtype': 'torch.bfloat16'},
+                    }
+                },
+            },
+        }))
+        self.rejected()
+
+        # Restore valid qc_path for remaining checks.
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                pred_key: {
+                    'stored_tensors': {
+                        f'{pred_key}.int8_w32': {'shape': [8, 64], 'n_bytes': 512, 'dtype': 'torch.int8'},
+                        f'{pred_key}.int8_w32_scales': {'shape': [8, 2], 'n_bytes': 32, 'dtype': 'torch.float16'},
+                    }
+                },
+                succ_key: {
+                    'stored_tensors': {
+                        f'{succ_key}.int8_w32': {'shape': [8, 64], 'n_bytes': 512, 'dtype': 'torch.int8'},
+                        f'{succ_key}.int8_w32_scales': {'shape': [8, 2], 'n_bytes': 32, 'dtype': 'torch.float16'},
+                    }
+                },
+            },
+        }))
+
+        # Conflicting BF16 codebook + int8_w32 must fail.
+        self.items[pred_key] = ('BF16', [8, 64], bytes(8 * 64 * 2))
+        self.rejected()
+        self.items.pop(pred_key)
+
+        # Missing scales must fail.
+        saved_scales = self.items.pop(f'{pred_key}.int8_w32_scales')
+        self.rejected()
+        self.items[f'{pred_key}.int8_w32_scales'] = saved_scales
+
+        # cols % 32 != 0 must fail.
+        self.items[f'{pred_key}.int8_w32'] = ('I8', [8, 48], bytes(8 * 48))
+        self.items[f'{pred_key}.int8_w32_scales'] = ('F16', [8, 1], struct.pack('<8e', *([1.0] * 8)))
+        self.rejected()
+
+        # Vocab/rank mismatch relative to config.json must fail.
+        self.items[f'{pred_key}.int8_w32'] = ('I8', [8, 32], bytes(8 * 32))
+        self.items[f'{pred_key}.int8_w32_scales'] = ('F16', [8, 1], struct.pack('<8e', *([1.0] * 8)))
+        self.rejected()
+
+        # Negative FP16 scale must fail.
+        self.items[f'{pred_key}.int8_w32'] = ('I8', [8, 64], bytes(8 * 64))
+        self.items[f'{pred_key}.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<15eH', *([1.0] * 15), 0xbc00))
+        self.rejected()
+
+        # Non-EXL3 DFlash2 with valid int8_w32 codebooks passes with require_exl3=False.
+        self.items[f'{pred_key}.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<16e', *([1.0] * 16)))
+        for k in list(self.items):
+            if k.startswith('x.'):
+                self.items.pop(k)
+        qc_path.unlink()
+        (self.root / 'config.json').write_text(json.dumps({
+            'architectures': ['DFlash2DraftModel'],
+            'vocab_size': 8,
+            'dflash_config': {'selector_rank': 64, 'selector_top_k': 4},
+        }))
+        self.write()
+        self.assertEqual(validator.validate(self.root, require_exl3=False), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

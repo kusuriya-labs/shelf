@@ -168,6 +168,19 @@ int main() {
     check(footprint.total() == 1024u + 2048u + 512u * 3u,
           "footprint total sums weights, scratch and slots");
 
+    const std::size_t bf16_cb = shelf::runtime::dflash2_codebook_bytes(config, false);
+    const std::size_t int8_cb = shelf::runtime::dflash2_codebook_bytes(config, true);
+    check(bf16_cb == 254279680ull, "bf16 codebook bytes match 242.5 MiB");
+    check(int8_cb == 135086080ull, "int8_w32 codebook bytes match 128.8 MiB");
+    check(bf16_cb - int8_cb == 119193600ull, "codebook savings match 113.7 MiB");
+    DFlash2Config unaligned_cb = config;
+    unaligned_cb.selector_rank = 4u;
+    check(shelf::runtime::dflash2_codebook_bytes(unaligned_cb, false) ==
+              2ull * config.vocab_size * 4u * 2u,
+          "bf16 codebook supports rank 4");
+    check(shelf::runtime::dflash2_codebook_bytes(unaligned_cb, true) == 0u,
+          "int8_w32 codebook rejects rank not divisible by 32");
+
     if (g_fail != 0) {
         std::printf("dflash2 footprint: failed=%d\n", g_fail);
         return 1;

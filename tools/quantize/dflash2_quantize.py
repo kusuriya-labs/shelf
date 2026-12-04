@@ -3,6 +3,7 @@ import argparse
 import json
 import re
 import shutil
+import sys
 import time
 import zlib
 from pathlib import Path
@@ -10,6 +11,16 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+
+QUANT = Path(__file__).resolve().parent
+if str(QUANT) not in sys.path:
+    sys.path.insert(0, str(QUANT))
+from embed_int8_w32 import (
+    DFLASH2_CODEBOOK_KEYS,
+    INT8_W32_BLOCK,
+    quantize_bf16_to_int8_w32_host,
+    validate_int8_w32_pair,
+)
 
 QUANT_PATTERN = re.compile(
     r"^(?:fc\.weight|layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)\.weight)$"
@@ -51,7 +62,7 @@ def quantize_fp8_e4m3(w: torch.Tensor):
     return kp, codes, scales, rel_l2
 
 
-def convert(src_dir: Path, dst_dir: Path, fmt: str) -> None:
+def convert(src_dir: Path, dst_dir: Path, fmt: str, codebook_quant: str = "int8_w32") -> None:
     t0 = time.time()
     dst_dir.mkdir(parents=True, exist_ok=True)
     for item in src_dir.iterdir():
@@ -69,6 +80,60 @@ def convert(src_dir: Path, dst_dir: Path, fmt: str) -> None:
         for name in f.keys():
             t = f.get_tensor(name)
             total_params += int(t.numel())
+            if name in DFLASH2_CODEBOOK_KEYS and codebook_quant == "int8_w32":
+                rows, cols = map(int, t.shape)
+                codes, scales = quantize_bf16_to_int8_w32_host(t)
+                validate_int8_w32_pair(codes, scales, name)
+                codes_name = f"{name}.int8_w32"
+                scale_name = f"{name}.int8_w32_scales"
+                out_tensors[codes_name] = codes
+                out_tensors[scale_name] = scales
+                total_payload_bytes += int(codes.numel() * codes.element_size())
+                total_payload_bytes += int(scales.numel() * scales.element_size())
+                dq = (
+                    codes.float().view(rows, cols // INT8_W32_BLOCK, INT8_W32_BLOCK)
+                    * scales.float().unsqueeze(-1)
+                ).reshape(rows, cols)
+                tf = t.float()
+                denom = torch.linalg.norm(tf).item()
+                rel = (torch.linalg.norm(dq - tf).item() / denom) if denom > 0.0 else 0.0
+                rel_errors.append((name, rel))
+                manifest_tensors[name] = {
+                    "domain": "weight",
+                    "logical_shape": [rows, cols],
+                    "quant": {
+                        "encoding": "int8_w32_fp16_g32",
+                        "scale": {
+                            "granularity": "matrix_block",
+                            "block_shape": {"n": 1, "k": INT8_W32_BLOCK},
+                            "dtype": "FP16",
+                            "application": "multiply",
+                        },
+                    },
+                    "layout": {
+                        "layout_id": "int8_w32_row_major_block32_v1",
+                        "storage_order": "row_major",
+                        "physical_shape": [int(codes.shape[0]), int(codes.shape[1])],
+                        "k_padded": cols,
+                    },
+                    "payloads": [
+                        {
+                            "role": "codes",
+                            "tensor": codes_name,
+                            "dtype": "I8",
+                            "shape": [int(codes.shape[0]), int(codes.shape[1])],
+                            "crc32": crc32_hex(codes),
+                        },
+                        {
+                            "role": "scale",
+                            "tensor": scale_name,
+                            "dtype": "FP16",
+                            "shape": [int(scales.shape[0]), int(scales.shape[1])],
+                            "crc32": crc32_hex(scales),
+                        },
+                    ],
+                }
+                continue
             if not QUANT_PATTERN.match(name):
                 if t.dtype != torch.bfloat16:
                     t = t.to(torch.bfloat16)
@@ -187,8 +252,9 @@ def main():
     p.add_argument("--src", type=Path, required=True)
     p.add_argument("--dst", type=Path, required=True)
     p.add_argument("--format", choices=["fp8"], required=True)
+    p.add_argument("--codebook-quant", choices=["int8_w32", "bf16"], default="int8_w32")
     args = p.parse_args()
-    convert(args.src, args.dst, args.format)
+    convert(args.src, args.dst, args.format, args.codebook_quant)
 
 
 if __name__ == "__main__":

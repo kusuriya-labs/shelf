@@ -1,6 +1,7 @@
 #pragma once
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
+#include <shelf/kernels/dflash2/candidate_selector.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/weight_loader.h>
@@ -36,9 +37,32 @@ struct DFlash2LayerWeights {
 
 struct DFlash2SelectorWeights {
     shelf::weights::MatrixWeight hidden_projection;
-    gpu::Tensor predecessor_codebook;
-    gpu::Tensor successor_codebook;
+    shelf::weights::MatrixWeight predecessor_codebook;
+    shelf::weights::MatrixWeight successor_codebook;
 };
+
+inline void bind_dflash2_selector_codebooks(
+    const DFlash2SelectorWeights& selector,
+    shelf::kernel::DFlash2CandidateSelectorArgs& args) noexcept {
+    if (selector.predecessor_codebook.encoding == shelf::weights::MatrixEncoding::Int8W32) {
+        args.predecessor_codebook = nullptr;
+        args.predecessor_codes = selector.predecessor_codebook.codes.data<int8_t>();
+        args.predecessor_scales = selector.predecessor_codebook.scales.data<fp16_t>();
+    } else {
+        args.predecessor_codebook = selector.predecessor_codebook.bf16.data<bf16_t>();
+        args.predecessor_codes = nullptr;
+        args.predecessor_scales = nullptr;
+    }
+    if (selector.successor_codebook.encoding == shelf::weights::MatrixEncoding::Int8W32) {
+        args.successor_codebook = nullptr;
+        args.successor_codes = selector.successor_codebook.codes.data<int8_t>();
+        args.successor_scales = selector.successor_codebook.scales.data<fp16_t>();
+    } else {
+        args.successor_codebook = selector.successor_codebook.bf16.data<bf16_t>();
+        args.successor_codes = nullptr;
+        args.successor_scales = nullptr;
+    }
+}
 
 struct DFlash2Weights {
     bool present = false;

@@ -51,6 +51,11 @@ struct DFlash2CandidateSelectorArgs {
     const DFlash2RequestDescriptor* requests = nullptr;
     uint32_t request_count = 0;
     uint32_t first_draft_row = 1u;
+    const int8_t* predecessor_codes = nullptr;
+    const fp16_t* predecessor_scales = nullptr;
+    const int8_t* successor_codes = nullptr;
+    const fp16_t* successor_scales = nullptr;
+    uint32_t* error_word = nullptr;
 };
 
 hipError_t launch_dflash2_candidate_selector(

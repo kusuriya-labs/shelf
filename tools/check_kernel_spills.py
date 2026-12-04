@@ -19,6 +19,7 @@ from pathlib import Path
 KERNELS = {
     "src/shelf/kernels/fused/hunyuan_dense/decode.hip": "hymt_",
     "src/shelf/kernels/dflash2/feature_concat.hip": "feature_concat_kernel",
+    "src/shelf/kernels/dflash2/candidate_selector.hip": "dflash2_candidate_selector_",
     "src/shelf/inference/execution/moe_dispatch.hip": "bf16_expert_gemv",
     "src/shelf/models/hy4_flash/persistent.hip": "hy4_persistent_",
     "src/shelf/kernels/fused/moe/router.hip": "moe_decode_plan_kernel",
@@ -57,6 +58,7 @@ KERNELS = {
 LIMITS = {
     "hymt_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "feature_concat_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
+    "dflash2_candidate_selector_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "bf16_expert_gemv": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "hy4_persistent_": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},
     "moe_decode_plan_kernel": {"vgpr_spill": 0, "sgpr_spill": 0, "private": 0},

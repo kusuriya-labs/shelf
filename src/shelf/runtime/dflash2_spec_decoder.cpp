@@ -1471,9 +1471,18 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 const uint32_t top_k = static_cast<uint32_t>(decoder.draft->config->selector_top_k);
                 if (top_k < 2u || top_k > shelf::kernel::kDflash2SelectorMaxTopK)
                     return Status::unsupported("dflash2 tree requires selector top-k between 2 and 16", __FILE__, __LINE__);
+                const uint32_t vocab_size =
+                    static_cast<uint32_t>(decoder.draft->config->vocab_size);
                 std::vector<int32_t> predecessors(dflash_k);
                 predecessors[0] = pending_token;
                 for (uint32_t i = 1; i < dflash_k; ++i) predecessors[i] = drafts[i - 1u];
+                for (uint32_t i = 0; i < dflash_k; ++i) {
+                    if (predecessors[i] < 0 ||
+                        static_cast<uint32_t>(predecessors[i]) >= vocab_size) {
+                        return Status::invalid_argument(
+                            "dflash2 tree predecessor token out of range", __FILE__, __LINE__);
+                    }
+                }
                 hipError_t err = hipMemcpyAsync(g.tree_predecessors, predecessors.data(),
                     dflash_k * sizeof(int32_t), hipMemcpyHostToDevice, decoder.stream);
                 if (err != hipSuccess) return Status::hip_error("dflash2 tree predecessor upload", hipGetErrorString(err), __FILE__, __LINE__);
@@ -1481,15 +1490,15 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 args.hidden_proj = decoder.draft->selector_hidden_proj.data<bf16_t>();
                 args.topk_ids = decoder.draft->proposal_topk_ids.data<int32_t>();
                 args.topk_logits = decoder.draft->proposal_topk_logits.data<float>();
-                args.predecessor_codebook = decoder.draft->weights->selector.predecessor_codebook.data<bf16_t>();
-                args.successor_codebook = decoder.draft->weights->selector.successor_codebook.data<bf16_t>();
+                ::shelf::runtime::dflash2::bind_dflash2_selector_codebooks(
+                    decoder.draft->weights->selector, args);
                 args.row_predecessors = g.tree_predecessors;
                 args.output_tokens = g.tree_selected;
                 args.output_scores = g.tree_scores;
                 args.draft_rows = dflash_k;
                 args.rank = static_cast<uint32_t>(decoder.draft->config->selector_rank);
                 args.top_k = top_k;
-                args.vocab_size = static_cast<uint32_t>(decoder.draft->config->vocab_size);
+                args.vocab_size = vocab_size;
                 err = shelf::kernel::launch_dflash2_candidate_selector(args, decoder.stream);
                 if (err != hipSuccess) return Status::hip_error("dflash2 tree selector", hipGetErrorString(err), __FILE__, __LINE__);
                 std::vector<int32_t> ids(dflash_k * top_k);
