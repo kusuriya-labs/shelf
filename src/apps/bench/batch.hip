@@ -355,7 +355,7 @@ int run_batch(int argc, char** argv) {
         }
         tp_coordinator = tp_result.release();
         stream = tp_coordinator->rank(0).stream();
-        tc = tp_coordinator->rank(0).hybrid_config();
+        tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
         seq_pool = &tp_coordinator->rank(0).sequence_pool();
         gdn_pool = &tp_coordinator->rank(0).gdn_pool();
         kv_pool = &tp_coordinator->rank(0).kv_pool();

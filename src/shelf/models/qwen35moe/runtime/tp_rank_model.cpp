@@ -9,7 +9,7 @@
 #include <shelf/models/qwen35moe/runtime/expert_residency.h>
 #include <shelf/models/qwen35moe/runtime/executor_footprint.h>
 #include <shelf/models/qwen35moe/weights/moe_tensor_parallel_plan.h>
-#include <shelf/runtime/gdn_state_layout.h>
+#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/weights/weight_bytes.h>
 
@@ -32,15 +32,33 @@ using ::shelf::weights::add_matrix_bytes;
 
 class MoeTpRankModel final : public TpRankModel {
 public:
-    MoeTpRankModel(Qwen35MoeModel&& model, ::shelf::runtime::TensorParallelContext&& context)
+    MoeTpRankModel(Qwen35MoeModel&& model, ::shelf::runtime::TensorParallelContext&& context,
+                   const ::shelf::runtime::PipelineStage& stage)
         : model_(std::move(model)), context_(context) {
+        const auto& tc = model_.text_config();
+        geometry_.hidden_size = tc.hidden_size;
+        geometry_.vocab_size = tc.vocab_size;
+        geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        kv_geometry_.num_attention_layers = qhy::stage_attention_layers(tc, stage);
+        kv_geometry_.kv_heads = context_.local_key_value_heads;
+        kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+        gdn_layout_ = qhy::make_gdn_state_layout_local(
+            tc, qhy::stage_gdn_layers(tc, stage), context_.local_gdn_key_heads,
+            context_.local_gdn_value_heads);
         if (model_.weights().host_experts_per_layer != 0u) {
             cache_ = shelf::moe::ExpertCache::create(expert_residency(model_.weights()));
         }
     }
 
-    const qhy::QwenHybridConfig& hybrid_config() const override { return model_.text_config(); }
+    const ::shelf::runtime::ModelGeometry& geometry() const override { return geometry_; }
     const ::shelf::runtime::TensorParallelContext& context() const override { return context_; }
+    const ::shelf::runtime::KvGeometry& kv_geometry() const override { return kv_geometry_; }
+    const ::shelf::state::GdnStatePoolLayout& gdn_layout() const override {
+        return gdn_layout_;
+    }
+    const shelf::scheduling::StopTokens& stop_tokens() const override {
+        return model_.text_config().stop_tokens;
+    }
     const shelf::weights::MatrixWeight* lm_head() const override {
         return &model_.weights().lm_head;
     }
@@ -148,6 +166,9 @@ public:
 private:
     Qwen35MoeModel model_;
     ::shelf::runtime::TensorParallelContext context_;
+    ::shelf::runtime::ModelGeometry geometry_;
+    ::shelf::runtime::KvGeometry kv_geometry_;
+    ::shelf::state::GdnStatePoolLayout gdn_layout_;
     std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
 
@@ -217,7 +238,7 @@ Result<shelf::runtime::ExecutorPlan> plan_executor_impl(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(tc.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        ::shelf::runtime::stage_attention_layers(tc, config.stage);
+        ::shelf::qwen_hybrid::stage_attention_layers(tc, config.stage);
     exec_config.gdn_key_heads = tc.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(tc.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = tc.stop_tokens;
@@ -230,7 +251,7 @@ Result<shelf::runtime::ExecutorPlan> plan_executor_impl(
 
 }  // namespace
 
-Result<std::unique_ptr<TpRankModel>> build_tp_rank_model(
+Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
     const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
     hipStream_t stream) {
     if (config.pipeline_stage.enabled) {
@@ -277,8 +298,9 @@ Result<std::unique_ptr<TpRankModel>> build_tp_rank_model(
         config.ep_enabled, false);
     if (!context_result.ok()) return context_result.status();
 
-    return std::unique_ptr<TpRankModel>(
-        std::make_unique<MoeTpRankModel>(model_result.release(), context_result.release()));
+    return std::unique_ptr<::shelf::runtime::TpRankModel>(
+        std::make_unique<MoeTpRankModel>(model_result.release(), context_result.release(),
+                                         config.pipeline_stage));
 }
 
 Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(

@@ -15,6 +15,7 @@
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/spec_decode.h>
@@ -342,13 +343,18 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     }
     const uint32_t num_attn_layers =
         state.model_->effective_attention_layers(effective_loop_depth);
-    const auto gdn_layout = effective_loop_depth > 1u
-        ? runtime::make_gdn_state_layout_local(
-              text_config,
-              state.model_->effective_gdn_layers(effective_loop_depth),
-              static_cast<uint32_t>(text_config.linear_num_key_heads),
-              static_cast<uint32_t>(text_config.linear_num_value_heads))
-        : runtime::make_gdn_state_layout(text_config);
+    const bool no_gdn_state =
+        text_config.declared_model_type == "plamo3" ||
+        text_config.declared_model_type == "hunyuan_v1_dense";
+    const auto gdn_layout = no_gdn_state
+        ? shelf::state::GdnStatePoolLayout{}
+        : (effective_loop_depth > 1u
+               ? shelf::qwen_hybrid::make_gdn_state_layout_local(
+                     text_config,
+                     state.model_->effective_gdn_layers(effective_loop_depth),
+                     static_cast<uint32_t>(text_config.linear_num_key_heads),
+                     static_cast<uint32_t>(text_config.linear_num_value_heads))
+               : shelf::qwen_hybrid::make_gdn_state_layout(text_config));
 
     const uint32_t max_seq = state.config_.max_seq_len;
     const uint32_t max_blocks_per_sequence =
@@ -824,12 +830,20 @@ Status ComputeSession::initialize_pipeline_parallel() {
         std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
 
     runtime::PipelineStageRuntime& stage0 = state.pp_coordinator_->stage(0);
-    const shelf::models::TpRankModel* tp_rank_model =
+    const shelf::runtime::TpRankModel* tp_rank_model =
         stage0.tp() != nullptr ? stage0.tp()->rank(0).rank_model() : nullptr;
+    const shelf::models::TpRankModel* concrete_rank =
+        shelf::models::as_model_tp_rank(tp_rank_model);
+    const auto* concrete_stage =
+        dynamic_cast<const shelf::models::PipelineStageModel*>(&stage0.model());
+    if (concrete_rank == nullptr && concrete_stage == nullptr) {
+        return Status::invalid_state("pipeline stage 0 model is unavailable", __FILE__,
+                                     __LINE__);
+    }
     state.pp_model_ = std::make_unique<models::LoadedModel>(
-        tp_rank_model != nullptr
-            ? models::LoadedModel::borrow_rank_model(*tp_rank_model)
-            : models::LoadedModel::borrow_stage_model(stage0.model()));
+        concrete_rank != nullptr
+            ? models::LoadedModel::borrow_rank_model(*concrete_rank)
+            : models::LoadedModel::borrow_stage_model(*concrete_stage));
     fprintf(stderr,
             "MEMORY_PLAN mode=%s pipeline=%u arena=%s used=%s available=%s\n",
             state.auto_arena_ ? "auto" : "fixed",
@@ -857,7 +871,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
     batcher_config.page_tokens = state.config_.page_tokens;
     batcher_config.sampled_ids_only = state.config_.sampled_ids_only;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
-    batcher_config.eos_token_ids = stage0.hybrid_config().stop_tokens;
+    batcher_config.eos_token_ids = stage0.stop_tokens();
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
@@ -949,12 +963,12 @@ Status ComputeSession::initialize_tensor_parallel() {
                 ? kernel::KVCacheDType::BF16 : state.config_.kv_cache_dtype;
         tp_config.mtp_batch.max_requests =
             state.config_.mtp_serve ? mtp_batch_requests(num_drafts) : 1u;
-        tp_config.mtp_reserve = [](const shelf::models::TpRankModel& model,
-                                   const shelf::qwen_hybrid::QwenHybridConfig& tc,
+        tp_config.mtp_reserve = [](const shelf::runtime::TpRankModel& model,
+                                   const shelf::runtime::mtp::MtpDraftGeometry& geometry,
                                    const runtime::MtpBatchReserveConfig& cfg,
                                    const shelf::state::GdnStatePoolLayout& layout,
                                    uint32_t tp_rank) {
-            return models::mtp_batch_reserve_bytes(model, tc, cfg, layout, tp_rank);
+            return models::mtp_batch_reserve_bytes(model, geometry, cfg, layout, tp_rank);
         };
     }
 
@@ -1005,7 +1019,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     batcher_config.page_tokens = state.config_.page_tokens;
     batcher_config.sampled_ids_only = state.config_.sampled_ids_only;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
-    batcher_config.eos_token_ids = rank0.hybrid_config().stop_tokens;
+    batcher_config.eos_token_ids = rank0.stop_tokens();
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
@@ -1062,7 +1076,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     std::uint64_t host_ple = 0u;
     std::uint64_t host_offload = 0u;
     for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
-        const shelf::models::TpRankModel* rank_model =
+        const shelf::runtime::TpRankModel* rank_model =
             state.tp_coordinator_->rank(static_cast<std::size_t>(r)).rank_model();
         host_embeddings.push_back(rank_model != nullptr ? rank_model->host_pinned_bytes() : 0u);
         if (rank_model == nullptr) continue;

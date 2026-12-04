@@ -17,6 +17,17 @@ namespace q35r = shelf::runtime;
 
 }  // namespace
 
+const shelf::qwen_hybrid::QwenHybridConfig* rank_hybrid_config(
+    const shelf::runtime::TpRankModel* model) {
+    const TpRankModel* concrete = as_model_tp_rank(model);
+    if (concrete == nullptr) return nullptr;
+    if (concrete->qwen4moe_model() != nullptr) return &concrete->qwen4moe_model()->text_config();
+    if (concrete->qwen4exp_model() != nullptr) return &concrete->qwen4exp_model()->text_config();
+    if (concrete->grouped_model() != nullptr) return &concrete->grouped_model()->text_config();
+    if (concrete->dense_model() != nullptr) return &concrete->dense_model()->text_config();
+    return nullptr;
+}
+
 Status select_tp_rank_model(q35r::TpCoordinatorConfig& config) {
     if (config.build_rank_model != nullptr) {
         return Status::invalid_argument("tp coordinator already has a rank model builder",
@@ -68,7 +79,7 @@ Result<TpGroup> TpGroup::create(const q35r::TpCoordinatorConfig& config_in) {
     TpGroup group;
     group.coordinator_ = coordinator_result.release();
     const q35r::TpRankRuntime& rank0 = group.coordinator_->rank(0);
-    const TpRankModel* model = rank0.rank_model();
+    const TpRankModel* model = as_model_tp_rank(rank0.rank_model());
     if (model == nullptr) {
         return Status::invalid_state("tp rank 0 built no model", __FILE__, __LINE__);
     }

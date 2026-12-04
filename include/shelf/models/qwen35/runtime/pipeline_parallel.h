@@ -9,7 +9,7 @@ using ::shelf::runtime::PipelineStageModelBuilder;
 using ::shelf::runtime::PipelineStageRuntime;
 using ::shelf::runtime::PipelineStageRuntimeConfig;
 
-::shelf::Result<std::unique_ptr<shelf::models::PipelineStageModel>>
+::shelf::Result<std::unique_ptr<::shelf::runtime::PipelineStageModel>>
 build_dense_pipeline_stage_model(
     const std::string& model_dir,
     const ::shelf::runtime::PipelineStage& stage,

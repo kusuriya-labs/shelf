@@ -4,7 +4,8 @@
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/parallel/stage_range.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
+#include <shelf/runtime/tp/pipeline_stage_model.h>
+#include <shelf/weights/model_load_options.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
@@ -19,28 +20,11 @@
 #include <unordered_map>
 #include <vector>
 
-namespace shelf::models {
-class PipelineStageModel;
-}  // namespace shelf::models
-
 namespace shelf {
 namespace runtime {
 
 using ::shelf::runtime::PipelineStage;
 using ::shelf::runtime::StageRange;
-
-// Loads one stage's weights and hands back the family-specific model behind them. The stage
-// runtime does not know which family a checkpoint is, so the caller supplies the builder;
-// shelf::models chooses between the families (shelf::models::select_pipeline_stage_model).
-using PipelineStageModelBuilder =
-    ::shelf::Result<std::unique_ptr<shelf::models::PipelineStageModel>> (*)(
-        const std::string& model_dir,
-        const PipelineStage& stage,
-        gpu::GpuArena& arena,
-        hipStream_t stream,
-        const ::shelf::weights::ModelLoadOptions& load_options);
-
-// The dense family's builder.
 
 
 struct PipelineStageRuntimeConfig {
@@ -79,8 +63,11 @@ public:
     int device_id() const noexcept { return device_id_; }
     hipStream_t stream() const noexcept { return stream_; }
     gpu::GpuArena& arena() { return tp_ ? tp_->rank(0).arena() : *arena_; }
-    const shelf::models::PipelineStageModel& model() const { return *model_; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const;
+    const PipelineStageModel& model() const { return *model_; }
+    const ModelGeometry& geometry() const;
+    const KvGeometry& kv_geometry() const;
+    const state::GdnStatePoolLayout& gdn_layout() const;
+    const scheduling::StopTokens& stop_tokens() const;
     std::size_t host_pinned_bytes() const;
     SequenceSlotPool& sequence_pool() {
         return tp_ ? tp_->rank(0).sequence_pool() : seq_pool_.value();
@@ -99,7 +86,7 @@ private:
     int device_id_ = -1;
     hipStream_t stream_ = nullptr;
     gpu::GpuArena* arena_ = nullptr;
-    std::unique_ptr<shelf::models::PipelineStageModel> model_;
+    std::unique_ptr<PipelineStageModel> model_;
     std::optional<SequenceSlotPool> seq_pool_;
     std::optional<GdnStatePool> gdn_pool_;
     std::optional<PagedKVPool> kv_pool_;

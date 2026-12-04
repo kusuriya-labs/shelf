@@ -5,6 +5,7 @@
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
+#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/runtime/executor.h>
@@ -43,14 +44,30 @@ class Qwen4MoeTpRankModel final : public TpRankModel {
 public:
     Qwen4MoeTpRankModel(Qwen4MoeModel&& model,
                         ::shelf::runtime::TensorParallelContext&& context,
-                        std::uint32_t max_context_tokens)
+                        std::uint32_t max_context_tokens,
+                        const ::shelf::runtime::PipelineStage& stage)
         : model_(std::move(model)), context_(context),
-          max_context_tokens_(max_context_tokens) {}
+          max_context_tokens_(max_context_tokens) {
+        const auto& tc = model_.text_config();
+        geometry_.hidden_size = tc.hidden_size;
+        geometry_.vocab_size = tc.vocab_size;
+        geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        kv_geometry_.num_attention_layers = qhy::stage_attention_layers(tc, stage);
+        kv_geometry_.kv_heads = context_.local_key_value_heads;
+        kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+        gdn_layout_ = qhy::make_gdn_state_layout_local(
+            tc, qhy::stage_gdn_layers(tc, stage), context_.local_gdn_key_heads,
+            context_.local_gdn_value_heads);}
 
-    const qhy::QwenHybridConfig& hybrid_config() const override {
-        return model_.text_config();
-    }
+    const ::shelf::runtime::ModelGeometry& geometry() const override { return geometry_; }
     const q35::Qwen35TensorParallelContext& context() const override { return context_; }
+    const ::shelf::runtime::KvGeometry& kv_geometry() const override { return kv_geometry_; }
+    const ::shelf::state::GdnStatePoolLayout& gdn_layout() const override {
+        return gdn_layout_;
+    }
+    const shelf::scheduling::StopTokens& stop_tokens() const override {
+        return model_.text_config().stop_tokens;
+    }
     const shelf::weights::MatrixWeight* lm_head() const override {
         return &model_.weights().lm_head;
     }
@@ -205,7 +222,7 @@ public:
             model_.text_config(), model_.weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         shelf::runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
+        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_.text_config());
         input.embed_tokens = &model_.weights().embed_tokens;
         input.lowered = lowered.release();
         input.token_row_intermediate =
@@ -275,12 +292,15 @@ private:
 
     Qwen4MoeModel model_;
     ::shelf::runtime::TensorParallelContext context_;
+    ::shelf::runtime::ModelGeometry geometry_;
+    ::shelf::runtime::KvGeometry kv_geometry_;
+    ::shelf::state::GdnStatePoolLayout gdn_layout_;
     std::uint32_t max_context_tokens_ = 512u;
 };
 
 }  // namespace
 
-Result<std::unique_ptr<TpRankModel>> build_qwen4moe_tp_rank_model(
+Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_model(
     const q35r::TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream) {
     auto text_config = qwen4_hybrid::read_qwen4_text_config(config.model_dir);
     if (!text_config.ok()) return text_config.status();
@@ -352,8 +372,10 @@ Result<std::unique_ptr<TpRankModel>> build_qwen4moe_tp_rank_model(
     context.local_moe_intermediate_size =
         static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size / config.tp_size);
 
-    return std::unique_ptr<TpRankModel>(std::make_unique<Qwen4MoeTpRankModel>(
-        model.release(), std::move(context), config.max_seq_len + 1u));
+    return std::unique_ptr<::shelf::runtime::TpRankModel>(
+        std::make_unique<Qwen4MoeTpRankModel>(model.release(), std::move(context),
+                                             config.max_seq_len + 1u,
+                                             config.pipeline_stage));
 }
 
 

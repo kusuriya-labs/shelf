@@ -193,8 +193,8 @@ std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass mod
 }
 
 std::size_t mtp_batch_reserve_bytes(
-    const TpRankModel& model,
-    const qwen_hybrid::QwenHybridConfig& text_config,
+    const runtime::TpRankModel& model,
+    const runtime::mtp::MtpDraftGeometry& draft_geometry,
     const runtime::MtpBatchReserveConfig& config,
     const state::GdnStatePoolLayout& layout,
     std::uint32_t tp_rank) {
@@ -206,9 +206,9 @@ std::size_t mtp_batch_reserve_bytes(
     options.window_tokens = config.window_tokens;
     options.sink_tokens = config.sink_tokens;
     options.kv_dtype = config.kv_dtype;
-    const auto draft_geometry =
-        shelf::qwen_hybrid::make_mtp_draft_geometry(text_config);
-    if (model.qwen4exp_model() != nullptr && !model.qwen4exp_model()->weights().mtp.present) {
+    const auto* concrete = as_model_tp_rank(&model);
+    if (concrete != nullptr && concrete->qwen4exp_model() != nullptr &&
+        !concrete->qwen4exp_model()->weights().mtp.present) {
         return std::size_t{0};
     }
     std::size_t drafter_bytes = 0u;

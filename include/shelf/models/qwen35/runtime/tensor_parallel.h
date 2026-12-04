@@ -14,7 +14,7 @@ using ::shelf::runtime::TpRankMemoryPlan;
 using ::shelf::runtime::TpRankRuntime;
 using ::shelf::runtime::TpRankRuntimeConfig;
 
-Result<std::unique_ptr<shelf::models::TpRankModel>> build_dense_tp_rank_model(
+Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_dense_tp_rank_model(
     const TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream);
 
 }  // namespace shelf::qwen35::runtime

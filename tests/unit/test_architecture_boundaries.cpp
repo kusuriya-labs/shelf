@@ -269,6 +269,10 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_mtp", "shelf_qwen4exp"},
         {"shelf_mtp", "shelf_plamo3"},
         {"shelf_mtp", "shelf_hunyuan_dense"},
+        {"shelf_mtp", "shelf_qwen_hybrid"},
+        {"shelf_runtime", "shelf_qwen_hybrid"},
+        {"shelf_inference_execution", "shelf_qwen_hybrid"},
+        {"shelf_inference_state", "shelf_qwen_hybrid"},
         {"shelf_moe", "shelf_qwen35"},
         {"shelf_moe", "shelf_qwen35moe"},
         {"shelf_moe", "shelf_qwen4_hybrid"},
@@ -443,7 +447,9 @@ int main() {
     };
     for (const auto& dir : core_dirs) {
         scan_clean(dir, {"qwen35", "Qwen35", "shelf/models/qwen35", "shelf/models/qwen",
-                         "hy4_flash", "shelf_hy4_", "Hy4Expert", "Hy4Route"});
+                         "qwen_hybrid", "QwenHybrid", "declared_model_type",
+                         "declared_text_model_type", "hy4_flash", "shelf_hy4_",
+                         "Hy4Expert", "Hy4Route"});
     }
 
     const std::vector<fs::path> generic_dirs = {
@@ -457,6 +463,11 @@ int main() {
     for (const auto& dir : generic_dirs) {
         scan_clean(dir, {"qwen35", "Qwen35", "shelf/models/qwen",
                          "hy4_flash", "shelf_hy4_", "Hy4Expert", "Hy4Route"});
+    }
+    for (const auto& dir : {root / "include/shelf/inference",
+                            root / "src/shelf/inference"}) {
+        scan_clean(dir, {"shelf/models/", "qwen_hybrid", "QwenHybrid",
+                         "declared_model_type", "declared_text_model_type"});
     }
 
     for (const auto& dir : {root / "src/shelf/kernels/hy4_flash", root / "include/shelf/kernels/hy4_flash"}) {

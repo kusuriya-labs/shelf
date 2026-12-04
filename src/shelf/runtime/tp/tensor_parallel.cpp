@@ -13,7 +13,6 @@
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/models/tp_rank_model.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -113,13 +112,12 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     if (!model_result.ok()) return model_result.status();
     rank->model_ = model_result.release();
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = rank->hybrid_config();
     const std::uint32_t max_blocks_per_sequence =
         kv_pages_for_context(config.max_seq_len, config.page_tokens);
-    const std::uint32_t attention_layers =
-        stage_attention_layers(tc, config.pipeline_stage);
-    const std::uint32_t local_kv_heads = rank->context().local_key_value_heads;
-    const std::uint32_t head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+    const KvGeometry kv_geometry = rank->kv_geometry();
+    const std::uint32_t attention_layers = kv_geometry.num_attention_layers;
+    const std::uint32_t local_kv_heads = kv_geometry.kv_heads;
+    const std::uint32_t head_dim = kv_geometry.head_dim;
 
     const std::size_t kv_page_bytes = PagedKVPool::page_bytes(
         config.page_tokens, attention_layers, local_kv_heads, head_dim,
@@ -128,10 +126,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
 
-    const auto& rank_context = rank->context();
-    const auto gdn_layout_result = make_gdn_state_layout_local(
-        tc, stage_gdn_layers(tc, config.pipeline_stage), rank_context.local_gdn_key_heads,
-        rank_context.local_gdn_value_heads);
+    const state::GdnStatePoolLayout gdn_layout = rank->gdn_layout();
 
     if (config.load_private_weights && config.tp_rank == 0u) {
         Status private_status = config.load_private_weights(
@@ -151,7 +146,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
 
     auto gdn_result = GdnStatePool::create(arena,
                                            config.max_scheduled_requests,
-                                           gdn_layout_result);
+                                           gdn_layout);
     if (!gdn_result.ok()) return gdn_result.status();
     rank->gdn_pool_.emplace(gdn_result.release());
 
@@ -212,7 +207,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             prefix_config.capture_slots = 0u;
         }
         const PrefixCacheBytes prefix_bytes =
-            prefix_cache_bytes(prefix_config, gdn_layout_result);
+            prefix_cache_bytes(prefix_config, gdn_layout);
         reserved += prefix_bytes.total();
         const std::size_t capture_state =
             prefix_config.capture_slots == 0u
@@ -230,11 +225,11 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     if (config.drafter_config != nullptr) {
         DFlash2SpecDecoderConfig spec_config;
         spec_config.num_drafts = config.drafter_drafts == 0u ? 7u : config.drafter_drafts;
-        const auto* q4 = rank->rank_model() != nullptr
-            ? rank->rank_model()->qwen4exp_model()
+        const weights::MatrixWeight* family_head = rank->rank_model() != nullptr
+            ? rank->rank_model()->dflash_target_head()
             : nullptr;
-        const weights::MatrixWeight* drafter_head = q4 != nullptr
-            ? &q4->weights().lm_head
+        const weights::MatrixWeight* drafter_head = family_head != nullptr
+            ? family_head
             : &rank->private_lm_head();
         const std::size_t lm_head_k = config.drafter_lm_head_k != 0u
             ? config.drafter_lm_head_k
@@ -290,7 +285,8 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     }
     if (config.mtp_batch.enabled && config.mtp_batch.max_requests != 0u) {
         const std::size_t batch_bytes = config.mtp_reserve(
-            *rank->model_, tc, config.mtp_batch, gdn_layout_result, config.tp_rank);
+            *rank->model_, rank->model_->mtp_draft_geometry(), config.mtp_batch,
+            gdn_layout, config.tp_rank);
         reserved += batch_bytes;
         plan.drafter_runtime += batch_bytes;
         std::fprintf(stderr,
@@ -373,10 +369,18 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
 }
 
 
-const shelf::models::TpRankModel* TpRankRuntime::rank_model() const { return model_.get(); }
+const TpRankModel* TpRankRuntime::rank_model() const { return model_.get(); }
 
-const shelf::qwen_hybrid::QwenHybridConfig& TpRankRuntime::hybrid_config() const {
-    return model_->hybrid_config();
+const ModelGeometry& TpRankRuntime::geometry() const { return model_->geometry(); }
+
+const KvGeometry& TpRankRuntime::kv_geometry() const { return model_->kv_geometry(); }
+
+const state::GdnStatePoolLayout& TpRankRuntime::gdn_layout() const {
+    return model_->gdn_layout();
+}
+
+const scheduling::StopTokens& TpRankRuntime::stop_tokens() const {
+    return model_->stop_tokens();
 }
 
 const TensorParallelContext& TpRankRuntime::context() const { return model_->context(); }

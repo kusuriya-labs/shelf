@@ -65,8 +65,8 @@ Status validate_model_runtime_options(const ModelRuntimeRequest& request,
 std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass model_class);
 
 std::size_t mtp_batch_reserve_bytes(
-    const TpRankModel& model,
-    const qwen_hybrid::QwenHybridConfig& text_config,
+    const runtime::TpRankModel& model,
+    const runtime::mtp::MtpDraftGeometry& draft_geometry,
     const runtime::MtpBatchReserveConfig& config,
     const state::GdnStatePoolLayout& layout,
     std::uint32_t tp_rank);

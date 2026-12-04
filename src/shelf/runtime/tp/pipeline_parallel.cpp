@@ -4,8 +4,6 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/size_format.h>
 #include <shelf/runtime/gdn_state_layout.h>
-#include <shelf/models/pipeline_stage_model.h>
-#include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/weights/weight_bytes.h>
@@ -25,11 +23,6 @@ namespace {
 
 std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
     return (a + b - 1u) / b;
-}
-
-std::uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc,
-                                     const PipelineStage& stage) {
-    return stage_attention_layers(tc, stage);
 }
 
 }  // namespace
@@ -67,8 +60,9 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
         TpCoordinatorConfig tp_config = config.tp;
         tp_config.pipeline_stage = config.stage;
         if (tp_config.build_rank_model == nullptr) {
-            Status selected = shelf::models::select_tp_rank_model(tp_config);
-            if (!selected.ok()) return selected;
+            return Status::invalid_argument(
+                "pipeline stage tensor parallel requires a rank model builder",
+                __FILE__, __LINE__);
         }
         auto tp_result = TpCoordinator::create(tp_config);
         if (!tp_result.ok()) return tp_result.status();
@@ -95,16 +89,16 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
     if (!model_result.ok()) return model_result.status();
     stage->model_ = std::move(model_result.value());
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc = stage->model_->hybrid_config();
     const std::uint32_t max_blocks_per_sequence =
         kv_pages_for_context(config.max_seq_len, config.page_tokens);
-    const std::uint32_t attention_layers = count_attention_layers(tc, config.stage);
+    const KvGeometry kv_geometry = stage->model_->kv_geometry();
+    const std::uint32_t attention_layers = kv_geometry.num_attention_layers;
     if (attention_layers == 0) {
         return Status::unsupported(
             "pipeline stage has no full-attention layer", __FILE__, __LINE__);
     }
-    const std::uint32_t kv_heads = static_cast<std::uint32_t>(tc.num_key_value_heads);
-    const std::uint32_t head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+    const std::uint32_t kv_heads = kv_geometry.kv_heads;
+    const std::uint32_t head_dim = kv_geometry.head_dim;
 
     const std::size_t kv_page_bytes = PagedKVPool::page_bytes(
         config.page_tokens, attention_layers, kv_heads, head_dim, config.kv_cache_dtype,
@@ -113,9 +107,7 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
 
-    auto gdn_layout_result =
-        make_gdn_state_layout_stage(tc, config.stage, 1u);
-    if (!gdn_layout_result.ok()) return gdn_layout_result.status();
+    const state::GdnStatePoolLayout gdn_layout = stage->model_->gdn_layout();
 
     auto seq_result = SequenceSlotPool::create(
         *stage->arena_, config.max_scheduled_requests, max_blocks_per_sequence);
@@ -124,7 +116,7 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
 
     auto gdn_result = GdnStatePool::create(*stage->arena_,
                                            config.max_scheduled_requests,
-                                           gdn_layout_result.value());
+                                           gdn_layout);
     if (!gdn_result.ok()) return gdn_result.status();
     stage->gdn_pool_.emplace(gdn_result.release());
 
@@ -218,9 +210,24 @@ std::uint32_t PipelineStageRuntime::kv_pool_pages() const {
     return kv_pool_ ? kv_pool_->num_pages() : 0u;
 }
 
-const shelf::qwen_hybrid::QwenHybridConfig& PipelineStageRuntime::hybrid_config() const {
-    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).hybrid_config();
-    return model_->hybrid_config();
+const ModelGeometry& PipelineStageRuntime::geometry() const {
+    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).geometry();
+    return model_->geometry();
+}
+
+const KvGeometry& PipelineStageRuntime::kv_geometry() const {
+    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).kv_geometry();
+    return model_->kv_geometry();
+}
+
+const state::GdnStatePoolLayout& PipelineStageRuntime::gdn_layout() const {
+    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).gdn_layout();
+    return model_->gdn_layout();
+}
+
+const scheduling::StopTokens& PipelineStageRuntime::stop_tokens() const {
+    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).stop_tokens();
+    return model_->stop_tokens();
 }
 
 std::size_t PipelineStageRuntime::host_pinned_bytes() const {
@@ -316,11 +323,9 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
         if (i == 0) kv_pages = stages_.back()->kv_pool_pages();
     }
 
-    const shelf::qwen_hybrid::QwenHybridConfig& tc =
-        stages_.front()->hybrid_config();
     hidden_size_ = config.pipeline_hidden_width != 0u
         ? config.pipeline_hidden_width
-        : static_cast<std::uint32_t>(tc.hidden_size);
+        : static_cast<std::uint32_t>(stages_.front()->geometry().hidden_size);
     max_rows_ = config.max_batch_rows;
     max_outputs_ = config.max_scheduled_output_rows > config.max_scheduled_requests
         ? config.max_scheduled_output_rows

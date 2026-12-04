@@ -638,7 +638,7 @@ int run_pp(int argc, char** argv) {
     const std::size_t vocab_size =
         tp1_loaded
             ? tp1_loaded->hybrid_config().vocab_size
-            : tp_coordinator->rank(0).hybrid_config().vocab_size;
+            : shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model())->vocab_size;
     auto& seq_pool = tp_coordinator ? tp_coordinator->rank(0).sequence_pool() : *tp1_seq_pool;
     auto& rec_pool = tp_coordinator ? tp_coordinator->rank(0).gdn_pool() : *tp1_rec_pool;
     auto& kv_pool = tp_coordinator ? tp_coordinator->rank(0).kv_pool() : *tp1_kv_pool;
@@ -743,7 +743,7 @@ int run_pp(int argc, char** argv) {
     std::optional<PlePrefetchWorker> ple_worker;
     if (ple_prefetch_on) {
         const auto* model = tp1_loaded ? tp1_loaded->qwen4exp_model()
-                                       : tp_coordinator->rank(0).rank_model()->qwen4exp_model();
+                                       : shelf::models::as_model_tp_rank(tp_coordinator->rank(0).rank_model())->qwen4exp_model();
         if (model != nullptr && model->ple_table() != nullptr) {
             ple_worker.emplace(model->ple_table().get());
             fprintf(stderr, "PLE_PREFETCH enabled (one-chunk-ahead worker)\n");

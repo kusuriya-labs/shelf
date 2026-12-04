@@ -5,7 +5,7 @@
 #include <shelf/models/common/qwen4_hybrid/ple_input.h>
 #include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
-#include <shelf/runtime/gdn_state_layout.h>
+#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 
 #include <algorithm>
 #include <span>
@@ -111,7 +111,7 @@ Result<qwen35::ExecutorPlan> plan_model_executor(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(cfg.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        ::shelf::runtime::stage_attention_layers(cfg, config.stage);
+        ::shelf::qwen_hybrid::stage_attention_layers(cfg, config.stage);
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;

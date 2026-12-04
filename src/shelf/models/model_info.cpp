@@ -1,7 +1,7 @@
 #include <shelf/models/model_info.h>
 
 #include <shelf/models/loaded_model.h>
-#include <shelf/runtime/gdn_state_layout.h>
+#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 
 namespace shelf::models {
 namespace {
@@ -27,7 +27,7 @@ void add_matrix(const shelf::weights::MatrixWeight& matrix, DenseWeightBytes& ou
 ModelInfo make_model_info(const LoadedModel& model) {
     ModelInfo info;
     const auto& text_config = model.hybrid_config();
-    const auto gdn_layout = shelf::runtime::make_gdn_state_layout(text_config);
+    const auto gdn_layout = shelf::qwen_hybrid::make_gdn_state_layout(text_config);
     const auto topology = shelf::qwen_hybrid::count_layer_topology(text_config);
     const ModelFamily family = model.family();
 

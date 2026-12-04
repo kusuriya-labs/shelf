@@ -9,7 +9,7 @@
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/models/qwen35/runtime/executor_footprint.h>
 #include <shelf/models/qwen4exp/runtime/executor_footprint.h>
-#include <shelf/runtime/gdn_state_layout.h>
+#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
@@ -83,20 +83,39 @@ class Qwen4ExpTpRankModel final : public TpRankModel {
 public:
     Qwen4ExpTpRankModel(Qwen4ExpModel&& model,
                         ::shelf::runtime::TensorParallelContext&& context,
-                        std::uint32_t max_context_tokens)
+                        std::uint32_t max_context_tokens,
+                        const ::shelf::runtime::PipelineStage& stage)
         : model_(std::move(model)), context_(context),
           max_context_tokens_(max_context_tokens) {
+        const auto& tc = model_.text_config();
+        geometry_.hidden_size = tc.hidden_size;
+        geometry_.vocab_size = tc.vocab_size;
+        geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        kv_geometry_.num_attention_layers = qhy::stage_attention_layers(tc, stage);
+        kv_geometry_.kv_heads = context_.local_key_value_heads;
+        kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+        gdn_layout_ = qhy::make_gdn_state_layout_local(
+            tc, qhy::stage_gdn_layers(tc, stage), context_.local_gdn_key_heads,
+            context_.local_gdn_value_heads);
         if (model_.weights().host_experts != 0u) {
             cache_ = shelf::moe::ExpertCache::create(
                 shelf::qwen4_hybrid::expert_residency(model_.weights()));
         }
     }
 
-    const qhy::QwenHybridConfig& hybrid_config() const override {
-        return model_.text_config();
-    }
+    const ::shelf::runtime::ModelGeometry& geometry() const override { return geometry_; }
     const q35::Qwen35TensorParallelContext& context() const override { return context_; }
+    const ::shelf::runtime::KvGeometry& kv_geometry() const override { return kv_geometry_; }
+    const ::shelf::state::GdnStatePoolLayout& gdn_layout() const override {
+        return gdn_layout_;
+    }
+    const shelf::scheduling::StopTokens& stop_tokens() const override {
+        return model_.text_config().stop_tokens;
+    }
     const shelf::weights::MatrixWeight* lm_head() const override {
+        return &model_.weights().lm_head;
+    }
+    const shelf::weights::MatrixWeight* dflash_target_head() const override {
         return &model_.weights().lm_head;
     }
     const shelf::weights::MatrixWeight* embed_tokens() const override {
@@ -234,7 +253,7 @@ public:
             cfg, model_.weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         shelf::runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
+        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_.text_config());
         input.embed_tokens = &model_.weights().embed_tokens;
         input.lowered = lowered.release();
         input.token_row_intermediate =
@@ -330,6 +349,9 @@ private:
     }
     Qwen4ExpModel model_;
     ::shelf::runtime::TensorParallelContext context_;
+    ::shelf::runtime::ModelGeometry geometry_;
+    ::shelf::runtime::KvGeometry kv_geometry_;
+    ::shelf::state::GdnStatePoolLayout gdn_layout_;
     std::uint32_t max_context_tokens_ = 512u;
     std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
@@ -399,7 +421,7 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(cfg.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        ::shelf::runtime::stage_attention_layers(cfg, config.stage) + extra_attn;
+        ::shelf::qwen_hybrid::stage_attention_layers(cfg, config.stage) + extra_attn;
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
@@ -419,8 +441,8 @@ Result<q35::ExecutorPlan> plan_qwen4exp_model_executor(
 
     if (config.loop_depth > 1u) {
         const std::uint32_t expected_gdn_layers =
-            ::shelf::runtime::stage_gdn_layers(cfg, config.stage) + extra_gdn;
-        const auto expected_gdn = ::shelf::runtime::make_gdn_state_layout_local(
+            ::shelf::qwen_hybrid::stage_gdn_layers(cfg, config.stage) + extra_gdn;
+        const auto expected_gdn = ::shelf::qwen_hybrid::make_gdn_state_layout_local(
             cfg, expected_gdn_layers,
             config.tp != nullptr ? config.tp->local_gdn_key_heads
                                  : static_cast<std::uint32_t>(cfg.linear_num_key_heads),
@@ -510,7 +532,7 @@ Result<q35::Executor> create_qwen4exp_model_executor(
 }
 
 
-Result<std::unique_ptr<TpRankModel>> build_qwen4exp_tp_rank_model(
+Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_model(
     const q35r::TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream) {
     auto text_config = read_qwen4exp_text_config(config.model_dir);
     if (!text_config.ok()) return text_config.status();
@@ -586,8 +608,10 @@ Result<std::unique_ptr<TpRankModel>> build_qwen4exp_tp_rank_model(
     context.local_moe_intermediate_size =
         static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size / config.tp_size);
 
-    return std::unique_ptr<TpRankModel>(std::make_unique<Qwen4ExpTpRankModel>(
-        model.release(), std::move(context), config.max_seq_len + 1u));
+    return std::unique_ptr<::shelf::runtime::TpRankModel>(
+        std::make_unique<Qwen4ExpTpRankModel>(model.release(), std::move(context),
+                                             config.max_seq_len + 1u,
+                                             config.pipeline_stage));
 }
 
 

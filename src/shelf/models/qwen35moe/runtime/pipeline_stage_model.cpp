@@ -1,5 +1,6 @@
 #include <shelf/models/qwen35moe/runtime/pipeline_stage_model.h>
 
+#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_model.h>
@@ -24,9 +25,29 @@ using ::shelf::weights::add_matrix_bytes;
 
 class Qwen35MoePipelineStageModel final : public PipelineStageModel {
 public:
-    explicit Qwen35MoePipelineStageModel(Qwen35MoeModel&& model) : model_(std::move(model)) {}
+    explicit Qwen35MoePipelineStageModel(Qwen35MoeModel&& model,
+        const ::shelf::runtime::PipelineStage& stage) : model_(std::move(model)) {
+        const auto& tc = model_.text_config();
+        geometry_.hidden_size = tc.hidden_size;
+        geometry_.vocab_size = tc.vocab_size;
+        geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        kv_geometry_.num_attention_layers = qhy::stage_attention_layers(tc, stage);
+        kv_geometry_.kv_heads = static_cast<std::uint32_t>(tc.num_key_value_heads);
+        kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+        gdn_layout_ = qhy::make_gdn_state_layout_local(
+            tc, qhy::stage_gdn_layers(tc, stage),
+            static_cast<std::uint32_t>(tc.linear_num_key_heads),
+            static_cast<std::uint32_t>(tc.linear_num_value_heads));
+    }
 
-    const qhy::QwenHybridConfig& hybrid_config() const override { return model_.text_config(); }
+    const ::shelf::runtime::ModelGeometry& geometry() const override { return geometry_; }
+    const ::shelf::runtime::KvGeometry& kv_geometry() const override { return kv_geometry_; }
+    const ::shelf::state::GdnStatePoolLayout& gdn_layout() const override {
+        return gdn_layout_;
+    }
+    const shelf::scheduling::StopTokens& stop_tokens() const override {
+        return model_.text_config().stop_tokens;
+    }
 
     std::uint64_t weight_bytes() const override {
         const Qwen35MoeModelWeights& w = model_.weights();
@@ -92,11 +113,14 @@ public:
 
 private:
     Qwen35MoeModel model_;
+    ::shelf::runtime::ModelGeometry geometry_;
+    ::shelf::runtime::KvGeometry kv_geometry_;
+    ::shelf::state::GdnStatePoolLayout gdn_layout_;
 };
 
 }  // namespace
 
-Result<std::unique_ptr<::shelf::models::PipelineStageModel>> build_pipeline_stage_model(
+Result<std::unique_ptr<::shelf::runtime::PipelineStageModel>> build_pipeline_stage_model(
     const std::string& model_dir, const ::shelf::runtime::PipelineStage& stage, gpu::GpuArena& arena,
     hipStream_t stream, const shelf::weights::ModelLoadOptions& load_options) {
     Qwen35MoeLoadOptions moe_options;
@@ -105,8 +129,8 @@ Result<std::unique_ptr<::shelf::models::PipelineStageModel>> build_pipeline_stag
     auto model_result = Qwen35MoeModel::load_from_safetensors(model_dir, arena, stream,
                                                                moe_options);
     if (!model_result.ok()) return model_result.status();
-    return std::unique_ptr<::shelf::models::PipelineStageModel>(
-        std::make_unique<Qwen35MoePipelineStageModel>(std::move(model_result.value())));
+    return std::unique_ptr<::shelf::runtime::PipelineStageModel>(
+        std::make_unique<Qwen35MoePipelineStageModel>(std::move(model_result.value()), stage));
 }
 
 }  // namespace qwen35moe

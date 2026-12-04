@@ -14,7 +14,7 @@ namespace qwen4moe {
 
 // The Qwen4-MoE family's tensor parallel rank model. The rank runtime reaches it only
 // through the shelf::models::TpRankModel interface and this builder.
-Result<std::unique_ptr<::shelf::models::TpRankModel>> build_qwen4moe_tp_rank_model(
+Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_model(
     const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
     hipStream_t stream);
 

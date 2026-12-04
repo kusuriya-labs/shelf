@@ -445,7 +445,7 @@ inline RunResult run_tp2(const RunOptions& opts) {
     TpRankRuntime& rank1 = coordinator->rank(1);
 
     {
-        const Qwen35ModelWeights& weights = rank0.rank_model()->dense_model()->weights();
+        const Qwen35ModelWeights& weights = shelf::models::as_model_tp_rank(rank0.rank_model())->dense_model()->weights();
         if (!weights.layers.empty()) {
             result.gate_rows = weights.layers[0].ffn.gate.rows;
             result.down_cols = weights.layers[0].ffn.down.cols;
@@ -462,7 +462,7 @@ inline RunResult run_tp2(const RunOptions& opts) {
 
     ContinuousBatcher batcher(rank0.executor(), rank0.sequence_pool(), rank0.gdn_pool(),
                               rank0.kv_pool(),
-                              batcher_config(rank0.rank_model()->dense_model()->text_config(), opts),
+                              batcher_config(shelf::models::as_model_tp_rank(rank0.rank_model())->dense_model()->text_config(), opts),
                               rank0.stream());
     batcher.set_tp_batch_hook(coordinator.get());
 

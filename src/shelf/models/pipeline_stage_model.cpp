@@ -13,7 +13,7 @@ namespace q35r = shelf::qwen35::runtime;
 
 }  // namespace
 
-Result<PipelineStageModelBuilder> select_pipeline_stage_model(const std::string& model_dir) {
+Result<shelf::runtime::PipelineStageModelBuilder> select_pipeline_stage_model(const std::string& model_dir) {
     const auto family = probe_model_dir(model_dir);
     if (!family.ok()) return family.status();
     if (family.value() == ModelFamily::Inkling2)

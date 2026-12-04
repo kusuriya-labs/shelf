@@ -495,7 +495,7 @@ int run_quality(int argc, char** argv) {
     if (tp1_loaded != nullptr)
         tc = tp1_loaded->hybrid_config();
     else
-        tc = tp_coord->rank(0).hybrid_config();
+        tc = *shelf::models::rank_hybrid_config(tp_coord->rank(0).rank_model());
     const uint32_t vocab = static_cast<uint32_t>(tc.vocab_size);
     const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
     const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);

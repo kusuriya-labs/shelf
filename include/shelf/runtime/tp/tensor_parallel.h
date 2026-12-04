@@ -3,14 +3,13 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/parallel/parallel_topology.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
+#include <shelf/runtime/tp/tp_rank_model.h>
+#include <shelf/weights/model_load_options.h>
 #include <shelf/runtime/dflash2_config.h>
-#include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
+#include <shelf/runtime/parallel/tensor_parallel_context.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
-#include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/dflash2_reserve.h>
 #include <shelf/runtime/dflash2_spec_config.h>
 #include <shelf/runtime/rope_profile.h>
@@ -33,12 +32,6 @@
 #include <vector>
 
 namespace shelf {
-namespace models {
-class TpRankModel;
-}
-}
-
-namespace shelf {
 namespace runtime {
 
 using PrivateWeightLoader = std::function<Status(
@@ -55,19 +48,14 @@ using DrafterFootprintFn = std::function<::shelf::runtime::DFlash2Footprint(
     bool)>;
 
 using MtpBatchReserveFn = std::function<std::size_t(
-    const shelf::models::TpRankModel&,
-    const shelf::qwen_hybrid::QwenHybridConfig&,
+    const TpRankModel&,
+    const ::shelf::runtime::mtp::MtpDraftGeometry&,
     const struct MtpBatchReserveConfig&,
     const ::shelf::state::GdnStatePoolLayout&,
     uint32_t)>;
 
-// Builds one rank's model: its weights, the local geometry of the split, and the path from
-// that model to the executor. The rank runtime does not know which model family a checkpoint
-// is, so a caller supplies this. shelf::models implements it for both model families and picks
-// one (shelf::models::select_tp_rank_model); build_dense_tp_rank_model below is the dense
-// family's, usable by a caller that already knows its checkpoint is dense.
 using TpRankModelBuilder =
-    ::shelf::Result<std::unique_ptr<shelf::models::TpRankModel>> (*)(
+    ::shelf::Result<std::unique_ptr<TpRankModel>> (*)(
         const struct TpRankRuntimeConfig&, gpu::GpuArena&, hipStream_t);
 
 // The batched MTP serve's arena, added to the rank's working-set reserve after the target
@@ -158,11 +146,13 @@ public:
     hipStream_t stream() const noexcept { return stream_; }
     gpu::GpuArena& arena() { return *arena_; }
     // The rank's model, which owns the weights and states the rank's local geometry.
-    const shelf::models::TpRankModel* rank_model() const;
-    // The dense family's model. Null for a model whose FFN runs on grouped expert rows.
+    const TpRankModel* rank_model() const;
     // The geometry the backbone, the state pools and the footprint are sized by. It is the
     // same whatever the FFN of a layer is.
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const;
+    const ModelGeometry& geometry() const;
+    const KvGeometry& kv_geometry() const;
+    const state::GdnStatePoolLayout& gdn_layout() const;
+    const scheduling::StopTokens& stop_tokens() const;
     const TensorParallelContext& context() const;
     SequenceSlotPool& sequence_pool() { return seq_pool_.value(); }
     GdnStatePool& gdn_pool() { return gdn_pool_.value(); }
@@ -183,7 +173,7 @@ private:
     int device_id_ = -1;
     hipStream_t stream_ = nullptr;
     gpu::GpuArena* arena_ = nullptr;
-    std::unique_ptr<shelf::models::TpRankModel> model_;
+    std::unique_ptr<TpRankModel> model_;
     std::optional<SequenceSlotPool> seq_pool_;
     std::optional<GdnStatePool> gdn_pool_;
     std::optional<PagedKVPool> kv_pool_;

@@ -671,7 +671,7 @@ int run_tg(int argc, char** argv) {
         seq_pool = tp1_seq_pool.get();
 
         const auto gdn_layout = eff_loop > 1u
-            ? shelf::runtime::make_gdn_state_layout_local(
+            ? shelf::qwen_hybrid::make_gdn_state_layout_local(
                   tc, tp1_model->effective_gdn_layers(eff_loop),
                   static_cast<uint32_t>(tc.linear_num_key_heads),
                   static_cast<uint32_t>(tc.linear_num_value_heads))
@@ -756,7 +756,7 @@ int run_tg(int argc, char** argv) {
         }
         tp_coordinator = tp_result.release();
         stream = tp_coordinator->rank(0).stream();
-        tc = tp_coordinator->rank(0).hybrid_config();
+        tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
         seq_pool = &tp_coordinator->rank(0).sequence_pool();
         rec_pool = &tp_coordinator->rank(0).gdn_pool();
         kv_pool = &tp_coordinator->rank(0).kv_pool();

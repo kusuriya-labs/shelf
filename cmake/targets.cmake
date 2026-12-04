@@ -644,7 +644,6 @@ target_link_libraries(shelf_mtp PUBLIC
     shelf_inference_state
     shelf_inference_execution
     shelf_kernels_optimized
-    shelf_qwen_hybrid
     shelf_gpu
 )
 target_compile_options(shelf_mtp PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
