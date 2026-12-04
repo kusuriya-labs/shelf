@@ -511,7 +511,7 @@ set(
     src/shelf/models/qwen35moe/weights/qwen35moe_model_load.cpp
     src/shelf/models/qwen35moe/runtime/tp_rank_model.cpp
     src/shelf/models/qwen35moe/runtime/pipeline_stage_model.cpp
-    src/shelf/models/qwen35moe/runtime/expert_residency.cpp
+    src/shelf/models/qwen35moe/weights/expert_residency.cpp
 )
 
 add_library(shelf_qwen35moe STATIC ${SHELF_QWEN35MOE_SOURCES})
@@ -567,7 +567,6 @@ set(
     src/shelf/models/qwen4exp/model/qwen4exp_model.cpp
     src/shelf/models/qwen4exp/model/looped_adapter.cpp
     src/shelf/models/qwen4exp/weights/ple_table.cpp
-    src/shelf/models/qwen4exp/runtime/ple_input.cpp
     src/shelf/models/qwen4exp/weights/qwen4exp_load.cpp
     src/shelf/models/qwen4exp/runtime/tp_rank_model.cpp
     src/shelf/models/qwen4exp/runtime/pipeline_stage_model.cpp

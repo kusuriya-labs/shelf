@@ -19,7 +19,7 @@
 #include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
-#include <shelf/models/qwen4exp/runtime/executor_footprint.h>
+#include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
 #include <shelf/models/qwen4moe/runtime/executor.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
 
@@ -415,7 +415,7 @@ MtpExecutorTerms mtp_executor_terms(const LoadedModel& model, std::size_t rows,
         const auto& q4 = *model.qwen4exp_model();
         terms.token_row_intermediate =
             q4.text_config().ffn.shared_expert_intermediate_size;
-        terms.grouped_executor_bytes = shelf::qwen4exp::mtp_grouped_executor_bytes(
+        terms.grouped_executor_bytes = shelf::qwen4_hybrid::mtp_grouped_executor_bytes(
             q4.text_config(), rows, context_tokens);
         terms.exl3_linear_workspace = true;
     } else if (model.moe_model() != nullptr) {

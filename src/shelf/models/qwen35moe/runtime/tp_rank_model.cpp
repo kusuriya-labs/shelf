@@ -6,7 +6,7 @@
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_config.h>
 #include <shelf/models/qwen35moe/model/tensor_parallel_context.h>
-#include <shelf/models/qwen35moe/runtime/expert_residency.h>
+#include <shelf/models/qwen35moe/weights/expert_residency.h>
 #include <shelf/models/qwen35moe/runtime/executor_footprint.h>
 #include <shelf/models/qwen35moe/weights/moe_tensor_parallel_plan.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>

@@ -26,7 +26,10 @@ Gate 5 では第二の compile 経路や確保経路を作っていない。
 | `qwen35moe/runtime/pipeline_stage_model.cpp` | MoE stage の load / geometry | target executor の plan/create |
 | `qwen35moe/runtime/executor_footprint.cpp` | MTP / drafter の予約見積もり（reserve 用途） | target executor の必要量算出 |
 | `qwen4exp/runtime/tp_rank_model.cpp` | `build_qwen4exp_model_definition`、EXL3 / QSA / PLE / MTP hook、rank loader | `plan_qwen4exp_model_executor` / `create_qwen4exp_model_executor` |
-| `qwen4exp/runtime/pipeline_stage_model.cpp` / `ple_input.*` | Qwen4Exp stage と PLE 入力補助 | target executor の plan/create |
+| `qwen4exp/runtime/pipeline_stage_model.cpp` | Qwen4Exp stage と PLE 入力補助 | target executor の plan/create |
+| `qwen4exp/runtime/ple_input.*` | 削除（`qwen4_hybrid/ple_input.h` を直接参照） | family 別 forwarding |
+| `qwen4exp/runtime/executor_footprint.h` | 削除（`qwen4_hybrid/executor_footprint.h` を直接参照） | family 別 forwarding |
+| `qwen35moe/weights/expert_residency.*` | routed expert residency の記述（`runtime/` から移動） | target executor の plan/create |
 | `qwen4moe/runtime/executor.cpp` | `build_model_definition`、FP8 grouped producer | `plan_model_executor` / `create_model_executor` |
 | `qwen4moe/runtime/tp_rank_model.cpp` | FP8 rank loader、local context、owner | target executor の plan/create |
 | `models/loaded_model.*` | checkpoint 選択、`build_model_definition`、family 情報 | `plan_executor` / `create_executor_from_plan` / `create_executor` の単純委譲 |
@@ -52,6 +55,17 @@ production の呼び出し側は次の共通経路へ移行した。
   `runtime::create_executor(ModelDefinition&&, ...)`
 - tests: `tests/support/model_executor.h` の `create_model_executor` /
   `plan_loaded_model` → 共通 `runtime::create_executor` / `runtime::plan_executor`
+
+### 物理配置
+
+- `qwen35moe/runtime/expert_residency.{h,cpp}` を
+  `qwen35moe/weights/expert_residency.{h,cpp}` へ移動した。expert plane と
+  slot map / route freq の記述であり、weight 側の責務である。
+- `qwen4exp/runtime/ple_input.{h,cpp}` を削除し、`qwen4_hybrid/ple_input.h` を
+  直接参照するよう変更した。
+- `qwen4exp/runtime/executor_footprint.h` を削除し、
+  `qwen4_hybrid/executor_footprint.h` を直接参照するよう変更した。
+- `cmake/targets.cmake` の source 登録を移動先へ更新した。
 
 ## 4. 境界検査
 
@@ -97,28 +111,50 @@ checkpoint: `/opt/zen/work/shelf/models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw
 
 3 構成とも base commit `2386dc92` の値と一致した。
 
+追加の topology 実測:
+
+| 構成 | ARENA_USED_GB | KV_POOL_RESERVED_BYTES | GENERATED_IDS | Decode tok/s |
+|---|---|---|---|---|
+| TP=4、`--max-seq-len 128` | 30.984 | 29545201664 | 16362,32392,48,32392 | 4.31 |
+| PP=4、`--max-seq-len 128`、`--prefix-cache 0` | 28.984 | 27574140928 | 16362,32392,48,32392 | 28.46 |
+| EP=2 Qwen4Exp、`--max-seq-len 128` | 30.984 | 7021854720 | 487,198,262,328 | 14.20-16.15 |
+
+- TP=4 と PP=4 は base commit の同じコマンドと arena / KV / token / Decode tok/s が
+  一致した（TP=4 は 4.31、PP=4 は 28.46-28.50）。
+- EP=2 は `Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw`（74 GiB）を 2 GPU に分割して起動できた。
+  arena、KV、token、Decode tok/s は base と一致した。
+- Qwen4Exp の TP=2 は
+  `EXL3 expert TP requires N/128 and K/128 to be divisible by tp_size`
+  で拒否される。base と同じ既存の alignment 制約であり、Gate 5 の変更に起因しない。
+
 ## 6. 残存するもの
 
 - family の `runtime/` ディレクトリ自体は残る。中身は model 接続、weight load、
-  Definition producer、PLE / MTP / loop adapter の補助であり、Executor / Pool の
+  Definition producer、MTP / loop adapter の補助であり、Executor / Pool の
   lifecycle は持たない。
 - `shelf_qwen35_runtime` target は dense の model adapter と Definition producer の
   ために残る。空 alias target ではない。
 - family header の `using ::shelf::runtime::create_executor;` などの共通型 alias は
   Gate 9 の整理対象として残る。
-- `models/qwen35/runtime` から `model/` / `weights/` へのファイル移動（G5-F の
-  物理再配置）は未実施である。
+- `qwen35/runtime/executor_model.cpp`、`tp_rank_model.cpp`、
+  `pipeline_stage_model.cpp` と、qwen4exp / qwen4moe の rank / stage / producer は
+  まだ `runtime/` 配下にある。これらは Definition producer / loader / owner であり、
+  Executor lifecycle を持たないことを確認済みである。
+- `qwen35moe/runtime/pipeline_stage_model.cpp` と `executor_footprint.*` は
+  `runtime/` に残る。前者は stage adapter、後者は MTP reserve 用のモデル固有見積もりで
+  ある。
 
 ## 7. 未検証
 
-- EP、TP=4、PP>2、PP 内 TP の実 checkpoint 起動。
-- Qwen4Exp / Qwen4MoE の実 checkpoint（VRAM 不足）。
 - MTP 実 checkpoint（base でも `arena capacity exceeded`）。
 - loop adapter 実 checkpoint。
 - 新しい build directory からの clean build。今回は既存 `build-gate1` の incremental build。
-- 性能（Prefill / Decode tok/s、TTFT、startup、peak VRAM）の再測定。
 - failure injection（load / plan / pool / hook / transport / worker の途中失敗）。
+  `prepare_local_runtime` の予算不足・不正入力と、未 bind の `LocalRuntime` の
+  二重 shutdown だけを CPU test で確認した。
 - 新しい family を追加したときの境界テスト（実装追加を伴う検証）。
+- Qwen4Exp/Qwen4MoE の PP、PP 内 TP、TP=4。
+- 長い context / 長時間 decode の性能比較。
 
 ## 8. Gate 6/7/8 への引継ぎ
 
@@ -140,6 +176,11 @@ checkpoint: `/opt/zen/work/shelf/models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw
 
 - family 別の target executor 生成 API は production から削除され、Single / TP / PP /
   bench は共通 Definition と共通 Runtime を使う。この範囲は PASS。
-- family の `runtime/` 物理再配置（G5-F）と性能・failure injection・EP / TP=4 等は
-  未検証である。
-- Gate 5 全体の判定: **未検証**（API 除去と等価性は PASS、物理再配置と未測定項目が残る）。
+- EP=2（Qwen4Exp 実 checkpoint）、TP=4、PP=4 の起動、arena / KV / token / 短時間の
+  Decode tok/s は base commit と一致した。この範囲は PASS。
+- forwarding alias 2 件の削除と expert residency の weights/ 移動を実施した。
+- family の model producer / loader / owner の `runtime/` から `model/` / `weights/` への
+  全面移動、clean build、failure injection、MTP / loop 実 checkpoint、Qwen4 の
+  PP / TP=4 は未検証または未実施である。
+- Gate 5 全体の判定: **未検証**（API 除去・主要 topology の等価性は PASS、
+  物理再配置の残りと未測定項目が残る）。

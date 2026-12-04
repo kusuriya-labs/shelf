@@ -1,7 +1,7 @@
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/qwen4exp/runtime/ple_input.h>
+#include <shelf/models/common/qwen4_hybrid/ple_input.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
 
 #include <cstdio>
@@ -15,7 +15,7 @@
 namespace {
 
 using shelf::bf16_t;
-using shelf::qwen4exp::PleInputRuntime;
+using shelf::qwen4_hybrid::PleInputRuntime;
 using shelf::qwen4exp::PleTable;
 using shelf::qwen4exp::Qwen4ExpTextConfig;
 using shelf::scheduling::ScheduledBatch;

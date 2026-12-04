@@ -8,14 +8,14 @@
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/models/qwen35/runtime/executor_footprint.h>
-#include <shelf/models/qwen4exp/runtime/executor_footprint.h>
+#include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
 #include <shelf/models/common/qwen4_hybrid/expert_residency.h>
 #include <shelf/models/common/moe/expert_cache.h>
-#include <shelf/models/qwen4exp/runtime/ple_input.h>
+#include <shelf/models/common/qwen4_hybrid/ple_input.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>
 #include <shelf/runtime/program/moe_plan_scratch.h>
@@ -208,7 +208,7 @@ public:
 
     std::size_t mtp_grouped_reserve_bytes(std::size_t rows,
                                           std::uint32_t max_context_tokens) const override {
-        return mtp_grouped_executor_bytes(
+        return ::shelf::qwen4_hybrid::mtp_grouped_executor_bytes(
             model_.text_config(), rows, max_context_tokens, context_.local_num_experts);
     }
 
@@ -240,7 +240,7 @@ public:
         input.lowered = lowered.release();
         input.token_row_intermediate =
             static_cast<std::size_t>(cfg.ffn.shared_expert_intermediate_size);
-        input.grouped_executor_bytes = mtp_grouped_executor_bytes(
+        input.grouped_executor_bytes = ::shelf::qwen4_hybrid::mtp_grouped_executor_bytes(
             cfg, shelf::runtime::mtp::mtp_drafter_rows(options), 0u, context_.local_num_experts);
         input.exl3_linear_shape = mtp_exl3_linear_shape();
         input.hidden_width =
@@ -450,7 +450,7 @@ Result<q35::ModelDefinition> build_qwen4exp_model_definition(
         const auto& ple_table = model.ple_table();
         const std::uint32_t hidden = static_cast<std::uint32_t>(cfg.hidden_size);
         definition.post_create = [ple_table, hidden](q35::Executor& ex) -> Status {
-            auto runtime = PleInputRuntime::create(ple_table, hidden);
+            auto runtime = ::shelf::qwen4_hybrid::PleInputRuntime::create(ple_table, hidden);
             if (runtime == nullptr) {
                 return Status::invalid_state("PLE input runtime is empty", __FILE__, __LINE__);
             }

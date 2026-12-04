@@ -1,4 +1,4 @@
-#include <shelf/models/qwen35moe/runtime/expert_residency.h>
+#include <shelf/models/qwen35moe/weights/expert_residency.h>
 
 #include <utility>
 

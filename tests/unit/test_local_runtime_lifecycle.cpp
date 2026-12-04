@@ -159,6 +159,28 @@ int main() {
                       "a local runtime stays at a stable address");
     }
 
+    {
+        rt::LocalRuntime local;
+        check(local.shutdown().ok(), "an unbound runtime shuts down");
+        check(local.shutdown().ok(), "shutdown is idempotent");
+        check(!local.state_pools_ready(), "no state pool is left");
+        check(!local.kv_pool_ready(), "no KV pool is left");
+        check(!local.executor_ready(), "no executor is left");
+    }
+
+    {
+        auto plan = rt::compile_local_plan(make_definition(), 4u);
+        check(plan.ok(), "compile for explicit pages");
+        if (plan.ok()) {
+            auto request = budget_request(64ull * 1024ull * 1024ull);
+            request.plan = plan.release();
+            request.topology = rt::MemoryTopology::TensorParallel;
+            request.budget.explicit_pages = 1u << 30u;
+            check(!rt::prepare_local_runtime(std::move(request)).ok(),
+                  "tp rejects an explicit page count that does not fit");
+        }
+    }
+
     std::printf("test_local_runtime_lifecycle: %s\n", g_failed == 0 ? "PASS" : "FAIL");
     return g_failed == 0 ? 0 : 1;
 }
