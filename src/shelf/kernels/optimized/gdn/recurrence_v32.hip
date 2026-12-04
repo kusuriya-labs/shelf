@@ -13,10 +13,6 @@ namespace gdn_v32_impl {
 
 namespace {
 
-__device__ __forceinline__ float bf16f(const bf16_t* p) {
-    return __bfloat162float(*reinterpret_cast<const __hip_bfloat16*>(p));
-}
-
 __device__ __forceinline__ bool gdn_request_selected(
     const GdnRecurrenceArgs& a, const ::shelf::runtime::DeviceRequestDescriptor& req) {
     if (a.execution_class_filter == 1u)
@@ -32,90 +28,6 @@ __device__ __forceinline__ float ld_state(const ::shelf::state::GdnStateScalar* 
 
 __device__ __forceinline__ void st_state(::shelf::state::GdnStateScalar* p, float v) {
     *p = v;
-}
-
-__device__ __forceinline__ float gdn_softplus_exact(float x) {
-    return __logf(1.0f + __expf(x));
-}
-
-__global__ void gdn_recurrence_f32_impl(const GdnRecurrenceArgs a) {
-    const uint32_t head_k = a.head_k;
-    const uint32_t head_v = a.head_v;
-    const uint32_t v_tiles = (head_v + 31u) >> 5;
-
-    const uint32_t task = blockIdx.x;
-    const uint32_t tile = task % v_tiles;
-    const uint32_t tmp = task / v_tiles;
-    const uint32_t v_head = tmp % a.num_v_heads;
-    const uint32_t request_index = tmp / a.num_v_heads;
-
-    const uint32_t lane = threadIdx.x;
-    const uint32_t vcol = tile * 32u + lane;
-    const bool vcol_valid = vcol < head_v;
-
-    if (request_index >= a.num_requests) return;
-    const ::shelf::runtime::DeviceRequestDescriptor req = a.requests[request_index];
-    if (!gdn_request_selected(a, req)) return;
-    const uint32_t slot = req.request_handle.slot;
-    if (slot >= a.max_sequences) return;
-    const uint32_t row_begin = req.row_begin;
-    const uint32_t row_count = req.row_count;
-
-    const uint32_t repeat = a.num_v_heads / a.key_heads;
-    const uint32_t qk_head = v_head / repeat;
-
-    ::shelf::state::GdnStateScalar* state_head = a.recurrent_state
-        + static_cast<uint64_t>(slot) * a.recurrent_slot_stride
-        + static_cast<uint64_t>(a.state_index) * a.recurrent_layer_stride
-        + static_cast<uint64_t>(v_head) * head_k * head_v;
-    ::shelf::state::GdnStateScalar* state_col = state_head + vcol;
-
-    const float dt_bias = bf16f(a.dt_bias + v_head);
-    const float neg_exp_a_log = -__expf(bf16f(a.a_log + v_head));
-
-    const float* k_head = a.k + static_cast<size_t>(qk_head) * head_k;
-    const float* q_head = a.q + static_cast<size_t>(qk_head) * head_k;
-
-    for (uint32_t t = 0u; t < row_count; ++t) {
-        const uint32_t row = row_begin + t;
-        if (row >= a.actual_rows) continue;
-
-        const float b_val = bf16f(a.b + static_cast<size_t>(row) * a.b_row_stride + v_head);
-        const float a_val = bf16f(a.a + static_cast<size_t>(row) * a.a_row_stride + v_head);
-        const float beta = 1.0f / (1.0f + __expf(-b_val));
-        const float dt = a_val + dt_bias;
-        const float g = neg_exp_a_log * gdn_softplus_exact(dt);
-        const float d_t = __expf(g);
-
-        const float* k_row = k_head + static_cast<size_t>(row) * a.k_row_stride;
-        const float* q_row = q_head + static_cast<size_t>(row) * a.q_row_stride;
-
-        const float v_val = vcol_valid
-            ? bf16f(a.v + static_cast<size_t>(row) * a.v_row_stride + static_cast<size_t>(v_head) * head_v + vcol)
-            : 0.0f;
-
-        if (!vcol_valid) continue;
-
-        float kv_mem = 0.0f;
-        for (uint32_t kk = 0u; kk < head_k; ++kk) {
-            const float s = ld_state(state_col + static_cast<uint64_t>(kk) * head_v);
-            kv_mem += s * d_t * k_row[kk];
-        }
-
-        const float delta = (v_val - kv_mem) * beta;
-
-        for (uint32_t kk = 0u; kk < head_k; ++kk) {
-            ::shelf::state::GdnStateScalar* sc = state_col + static_cast<uint64_t>(kk) * head_v;
-            st_state(sc, ld_state(sc) * d_t + k_row[kk] * delta);
-        }
-
-        float acc = 0.0f;
-        for (uint32_t kk = 0u; kk < head_k; ++kk) {
-            acc += ld_state(state_col + static_cast<uint64_t>(kk) * head_v) * q_row[kk];
-        }
-
-        a.output[static_cast<size_t>(row) * a.output_row_stride + static_cast<size_t>(v_head) * head_v + vcol] = acc;
-    }
 }
 
 }  // namespace

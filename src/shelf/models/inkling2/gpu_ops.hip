@@ -562,15 +562,15 @@ __global__ void inkling2_group_expert_tiles(const int* counts, int* tiles, int e
 using Frag = short __attribute__((ext_vector_type(8)));
 using Acc = float __attribute__((ext_vector_type(8)));
 
-__device__ Frag fragment(const bf16_t* x, int k) {
+[[maybe_unused]] __device__ Frag fragment([[maybe_unused]] const bf16_t* x, [[maybe_unused]] int k) {
     const auto lo = *reinterpret_cast<const uint2*>(x + k), hi = *reinterpret_cast<const uint2*>(x + k + 8);
     const uint4 v{lo.x, lo.y, hi.x, hi.y};
     return __builtin_bit_cast(Frag, v);
 }
 
 template <bool wide>
-__global__ void inkling2_prefill_projection(const bf16_t* x, const bf16_t* w, float* out,
-                                           int n, int k, int batch, bool round) {
+__global__ void inkling2_prefill_projection([[maybe_unused]] const bf16_t* x, [[maybe_unused]] const bf16_t* w, [[maybe_unused]] float* out,
+                                           [[maybe_unused]] int n, [[maybe_unused]] int k, [[maybe_unused]] int batch, [[maybe_unused]] bool round) {
 #if defined(__gfx1201__)
     constexpr int panel = 32, pitch = panel + 8, width = wide ? 64 : 16, height = wide ? 64 : 16;
     constexpr int nthreads = wide ? 128 : 32, wavecols = wide ? 2 : 1, subtiles = wide ? 2 : 1;
@@ -628,8 +628,8 @@ __global__ void inkling2_prefill_projection(const bf16_t* x, const bf16_t* w, fl
 #endif
 }
 
-__global__ void inkling2_prefill_controller(float* dest, const float* message, Controller w,
-                                           const float* rank, int d, int batch) {
+__global__ void inkling2_prefill_controller([[maybe_unused]] float* dest, [[maybe_unused]] const float* message, [[maybe_unused]] Controller w,
+                                           [[maybe_unused]] const float* rank, [[maybe_unused]] int d, [[maybe_unused]] int batch) {
 #if defined(__gfx1201__)
     constexpr int tokens = 32, width = 64, k = Config::gate_rank, pitch = k + 8;
     static_assert(k == 64);
@@ -715,9 +715,9 @@ __device__ Frag weight_fragment(const std::uint8_t* codes, const std::uint8_t* s
 }
 
 template <bool nv>
-__global__ void inkling2_grouped_linear(const bf16_t* x, Packed w, const int* routes,
-                                       const int* counts, const int* tiles, float* out, int batch,
-                                       int top_k, bool broadcast) {
+__global__ void inkling2_grouped_linear([[maybe_unused]] const bf16_t* x, [[maybe_unused]] Packed w, [[maybe_unused]] const int* routes,
+                                       [[maybe_unused]] const int* counts, [[maybe_unused]] const int* tiles, [[maybe_unused]] float* out, [[maybe_unused]] int batch,
+                                       [[maybe_unused]] int top_k, [[maybe_unused]] bool broadcast) {
 #if defined(__gfx1201__)
     if (static_cast<int>(blockIdx.y) >= tiles[0]) return;
     const int tile = tiles[blockIdx.y + 1], expert = tile / batch;
@@ -770,7 +770,7 @@ __global__ void inkling2_grouped_linear(const bf16_t* x, Packed w, const int* ro
 #endif
 }
 
-__device__ float fp4(unsigned code) {
+[[maybe_unused]] __device__ float fp4([[maybe_unused]] unsigned code) {
     const unsigned mag = code & 7u;
     const unsigned bits = mag >= 2 ? (252u + mag) << 22 : mag * 0x3f000000u;
     return __uint_as_float(bits | ((code & 8u) << 28));
@@ -811,9 +811,9 @@ __device__ uint4 expand_nvfp4(unsigned codes, uint4 table, unsigned scale) {
 #endif
 
 template <bool nv, bool gate, int rows, int features>
-__global__ void inkling2_grouped_wmma(const bf16_t* x, Packed w, const int* routes,
-                                     const int* counts, const int* tiles, const float* gains,
-                                     bf16_t* out, int batch, int top_k, float gate_cap, float up_cap) {
+__global__ void inkling2_grouped_wmma([[maybe_unused]] const bf16_t* x, [[maybe_unused]] Packed w, [[maybe_unused]] const int* routes,
+                                     [[maybe_unused]] const int* counts, [[maybe_unused]] const int* tiles, [[maybe_unused]] const float* gains,
+                                     [[maybe_unused]] bf16_t* out, [[maybe_unused]] int batch, [[maybe_unused]] int top_k, [[maybe_unused]] float gate_cap, [[maybe_unused]] float up_cap) {
 #if defined(__gfx1201__)
     constexpr int panel = 64, pitch = panel + 8, col_waves = features / 32, row_waves = threads / 32 / col_waves;
     constexpr int wave_rows = rows / row_waves / 16;
@@ -926,7 +926,7 @@ __global__ void inkling2_grouped_wmma(const bf16_t* x, Packed w, const int* rout
 #endif
 }
 
-__global__ void inkling2_flash_prefill(Attention a, bf16_t* out, int batch) {
+__global__ void inkling2_flash_prefill([[maybe_unused]] Attention a, [[maybe_unused]] bf16_t* out, [[maybe_unused]] int batch) {
 #if defined(__gfx1201__)
     constexpr int heads = 3, qtile = 16, ktile = 32, dim = 128, lags = 48;
     __shared__ __align__(16) bf16_t keys[ktile][dim + 8], values[dim][ktile + 8];

@@ -485,7 +485,7 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_gemmd_ker
     }
 }
 
-constexpr uint32_t kPTW = 2u, kPTA = 4u, kPWW = 4u, kPWA = 2u;
+constexpr uint32_t kPTW = 2u, kPTA = 4u, kPWW = 4u;
 constexpr uint32_t kPBN = 128u, kPBM = 128u, kPFK = 64u, kP = 72u;
 constexpr int kRbBias = 0x4B400000;
 constexpr float kRbBiasF = 12582912.0f;

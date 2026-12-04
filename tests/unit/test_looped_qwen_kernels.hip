@@ -45,7 +45,7 @@ T* dev_upload(const std::vector<T>& h) {
     T* d = nullptr;
     if (!hip_ok(hipMalloc(&d, h.size() * sizeof(T)), "hipMalloc")) return nullptr;
     if (!hip_ok(hipMemcpy(d, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice), "upload")) {
-        hipFree(d);
+        (void)hipFree(d);
         return nullptr;
     }
     return d;
@@ -139,8 +139,8 @@ void test_workspace_entry_and_mixer() {
     check(hip_ok(hipDeviceSynchronize(), "sync ws/mx"), "sync ws/mx");
 
     std::vector<shelf::bf16_t> got_ws(kRows * kH), got_mx(kRows * kH);
-    hipMemcpy(got_ws.data(), d_out_ws, got_ws.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
-    hipMemcpy(got_mx.data(), d_out_mx, got_mx.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_ws.data(), d_out_ws, got_ws.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_mx.data(), d_out_mx, got_mx.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
 
     float max_ws_err = 0.0f;
     float max_mx_err = 0.0f;
@@ -190,11 +190,11 @@ void test_workspace_entry_and_mixer() {
     check(max_ws_err < 0.02f, "workspace entry numerical match");
     check(max_mx_err < 0.02f, "cross pass mixer numerical match");
 
-    hipFree(d_mp); hipFree(d_an); hipFree(d_x);
-    hipFree(d_ns); hipFree(d_na); hipFree(d_gs); hipFree(d_gm);
-    hipFree(d_mn); hipFree(d_ge); hipFree(d_dk);
-    hipFree(d_ea); hipFree(d_eb); hipFree(d_ma); hipFree(d_mb);
-    hipFree(d_scratch); hipFree(d_out_ws); hipFree(d_out_mx);
+    (void)hipFree(d_mp); (void)hipFree(d_an); (void)hipFree(d_x);
+    (void)hipFree(d_ns); (void)hipFree(d_na); (void)hipFree(d_gs); (void)hipFree(d_gm);
+    (void)hipFree(d_mn); (void)hipFree(d_ge); (void)hipFree(d_dk);
+    (void)hipFree(d_ea); (void)hipFree(d_eb); (void)hipFree(d_ma); (void)hipFree(d_mb);
+    (void)hipFree(d_scratch); (void)hipFree(d_out_ws); (void)hipFree(d_out_mx);
 }
 
 void test_lora_and_tree_cd_hidden_with_hip_graph() {
@@ -282,7 +282,7 @@ void test_lora_and_tree_cd_hidden_with_hip_graph() {
     largs.y_base_stride = kH;
     largs.output_stride = kH;
     largs.scratch_floats = 16384u;
-    shelf::kernel::launch_looped_lora_add(largs, stream);
+    (void)shelf::kernel::launch_looped_lora_add(largs, stream);
 
     shelf::kernel::LoopedCdHiddenArgs cargs{};
     cargs.m_last = d_ml;
@@ -303,7 +303,7 @@ void test_lora_and_tree_cd_hidden_with_hip_graph() {
     cargs.output_stride = kH;
     cargs.think_state_capacity = 4u;
     cargs.think_mask_capacity = 16u;
-    shelf::kernel::launch_looped_cd_hidden(cargs, stream);
+    (void)shelf::kernel::launch_looped_cd_hidden(cargs, stream);
 
     check(hip_ok(hipStreamEndCapture(stream, &graph), "end capture"), "end capture");
     check(hip_ok(hipGraphInstantiate(&gexec, graph, nullptr, nullptr, 0), "instantiate graph"), "instantiate");
@@ -311,8 +311,8 @@ void test_lora_and_tree_cd_hidden_with_hip_graph() {
     check(hip_ok(hipStreamSynchronize(stream), "sync graph"), "sync graph");
 
     std::vector<uint32_t> mask_got(kRows), state_got(1);
-    hipMemcpy(mask_got.data(), d_mask, kRows * sizeof(uint32_t), hipMemcpyDeviceToHost);
-    hipMemcpy(state_got.data(), d_state, sizeof(uint32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(mask_got.data(), d_mask, kRows * sizeof(uint32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(state_got.data(), d_state, sizeof(uint32_t), hipMemcpyDeviceToHost);
 
     const std::vector<uint32_t> expected_mask = {0u, 1u, 1u, 0u, 1u, 0u, 1u, 0u, 0u, 1u};
     for (uint32_t m = 0; m < kRows; ++m) {
@@ -321,20 +321,20 @@ void test_lora_and_tree_cd_hidden_with_hip_graph() {
     check(state_got[0] == 0u, "verify does not mutate persistent think_state");
 
     check(hip_ok(shelf::kernel::launch_looped_think_commit_from_mask(d_state, 0u, d_mask, 4u, stream), "commit row 4"), "commit row 4");
-    hipStreamSynchronize(stream);
-    hipMemcpy(state_got.data(), d_state, sizeof(uint32_t), hipMemcpyDeviceToHost);
+    (void)hipStreamSynchronize(stream);
+    (void)hipMemcpy(state_got.data(), d_state, sizeof(uint32_t), hipMemcpyDeviceToHost);
     check(state_got[0] == 1u, "commit from row 4 sets think_state=1");
 
     std::vector<shelf::bf16_t> lora_got(kRows * kH), cd_got(kRows * kH);
-    hipMemcpy(lora_got.data(), d_lora_out, lora_got.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
-    hipMemcpy(cd_got.data(), d_cd_out, cd_got.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(lora_got.data(), d_lora_out, lora_got.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(cd_got.data(), d_cd_out, cd_got.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
 
     largs.gate_eff = nullptr;
     largs.uniform_scale = 2.0f;
     check(hip_ok(shelf::kernel::launch_looped_lora_add(largs, stream), "coda LoRA"), "coda LoRA");
-    hipStreamSynchronize(stream);
+    (void)hipStreamSynchronize(stream);
     std::vector<shelf::bf16_t> coda_got(kRows * kH);
-    hipMemcpy(coda_got.data(), d_lora_out, coda_got.size() * sizeof(coda_got[0]), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(coda_got.data(), d_lora_out, coda_got.size() * sizeof(coda_got[0]), hipMemcpyDeviceToHost);
     float max_lora_err = 0.0f;
     for (uint32_t row = 0; row < kRows; ++row) {
         std::vector<double> lat(kR, 0.0);
@@ -379,28 +379,28 @@ void test_lora_and_tree_cd_hidden_with_hip_graph() {
     reqs_h[0].prefix_length = 0u;
     reqs_h[1].execution_class = shelf::runtime::ExecutionClass::PREFILL;
     tokens_h = {10, kStart, 11, kEnd, 12, kStart, 14, 15, kEnd, 16};
-    hipMemcpy(d_reqs, reqs_h.data(), reqs_h.size() * sizeof(reqs_h[0]), hipMemcpyHostToDevice);
-    hipMemcpy(d_toks, tokens_h.data(), tokens_h.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_reqs, reqs_h.data(), reqs_h.size() * sizeof(reqs_h[0]), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_toks, tokens_h.data(), tokens_h.size() * sizeof(int32_t), hipMemcpyHostToDevice);
     check(hip_ok(hipGraphLaunch(gexec, stream), "prefill replay"), "prefill replay");
-    hipStreamSynchronize(stream);
-    hipMemcpy(mask_got.data(), d_mask, kRows * sizeof(uint32_t), hipMemcpyDeviceToHost);
+    (void)hipStreamSynchronize(stream);
+    (void)hipMemcpy(mask_got.data(), d_mask, kRows * sizeof(uint32_t), hipMemcpyDeviceToHost);
     check(mask_got == std::vector<uint32_t>({0,1,1,0,0,1,1,1,0,0}), "mixed prefill spans and reused slot");
     reqs_h[0].prefix_length = 6u;
     reqs_h[1].prefix_length += 4u;
-    hipMemcpy(d_reqs, reqs_h.data(), reqs_h.size() * sizeof(reqs_h[0]), hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_reqs, reqs_h.data(), reqs_h.size() * sizeof(reqs_h[0]), hipMemcpyHostToDevice);
     check(hip_ok(hipGraphLaunch(gexec, stream), "next chunk"), "next chunk");
-    hipStreamSynchronize(stream);
-    hipMemcpy(mask_got.data(), d_mask, kRows * sizeof(uint32_t), hipMemcpyDeviceToHost);
+    (void)hipStreamSynchronize(stream);
+    (void)hipMemcpy(mask_got.data(), d_mask, kRows * sizeof(uint32_t), hipMemcpyDeviceToHost);
     check(mask_got == std::vector<uint32_t>({1,1,1,0,0,1,0,0,0,0}), "next chunk inherits each slot");
 
-    hipGraphExecDestroy(gexec);
-    hipGraphDestroy(graph);
-    hipStreamDestroy(stream);
-    hipFree(d_yb); hipFree(d_x); hipFree(d_la); hipFree(d_lb);
-    hipFree(d_gate); hipFree(d_scratch); hipFree(d_lora_out);
-    hipFree(d_ml); hipFree(d_mp); hipFree(d_cd_out);
-    hipFree(d_state); hipFree(d_mask); hipFree(d_toks);
-    hipFree(d_par); hipFree(d_reqs); hipFree(d_bctx);
+    (void)hipGraphExecDestroy(gexec);
+    (void)hipGraphDestroy(graph);
+    (void)hipStreamDestroy(stream);
+    (void)hipFree(d_yb); (void)hipFree(d_x); (void)hipFree(d_la); (void)hipFree(d_lb);
+    (void)hipFree(d_gate); (void)hipFree(d_scratch); (void)hipFree(d_lora_out);
+    (void)hipFree(d_ml); (void)hipFree(d_mp); (void)hipFree(d_cd_out);
+    (void)hipFree(d_state); (void)hipFree(d_mask); (void)hipFree(d_toks);
+    (void)hipFree(d_par); (void)hipFree(d_reqs); (void)hipFree(d_bctx);
 }
 
 }

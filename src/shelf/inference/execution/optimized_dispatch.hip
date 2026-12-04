@@ -2565,7 +2565,7 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_with_boundary(
 
 Result<OptimizedLaunchResult> try_launch_swiglu_moe_down(
     const ::shelf::runtime::Program& program, size_t i, size_t end,
-    HostExecutionContext& ctx, hipStream_t stream) {
+    HostExecutionContext& ctx, hipStream_t) {
     const OptimizedLaunchResult miss{OptimizedLaunchKind::NotApplicable};
     static const bool enabled = std::getenv("SHELF_DISABLE_SWIGLU_MOE_DOWN") == nullptr &&
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr &&

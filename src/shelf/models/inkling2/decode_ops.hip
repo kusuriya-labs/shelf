@@ -512,7 +512,7 @@ __global__ __launch_bounds__(256) void inkling2_dec_router(Router r) {
     *r.counter = 0;
 }
 
-__device__ float2 fast_e4m3_pair(unsigned code) {
+__device__ float2 fast_e4m3_pair([[maybe_unused]] unsigned code) {
 #if defined(__gfx1201__)
     const auto pair = __builtin_amdgcn_cvt_pk_f32_fp8(code, false);
     return make_float2(pair[0], pair[1]);
@@ -587,7 +587,7 @@ __device__ float nvfp4_row(const std::uint8_t* codes, const std::uint8_t* scales
 }
 
 template <bool upper>
-__device__ unsigned bf16_pair(unsigned code) {
+__device__ unsigned bf16_pair([[maybe_unused]] unsigned code) {
 #if defined(__gfx1201__)
     const auto pair = __builtin_amdgcn_cvt_pk_f32_fp8(code, upper);
     return (__float_as_uint(pair[0]) >> 16) | (__float_as_uint(pair[1]) & 0xffff0000u);

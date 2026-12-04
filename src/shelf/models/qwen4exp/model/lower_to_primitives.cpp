@@ -588,6 +588,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
             layer.gdn_indices = {
                 idx.gdn_qkv, idx.gdn_z, idx.gdn_b, idx.gdn_a, idx.gdn_out,
                 lp.conv, lp.dt_bias, lp.a_log, lp.gdn_norm, next_gdn_state++,
+                {}, {}, {}, {}, {},
             };
             if (lora_reg != nullptr && lora_reg->is_gdn) {
                 layer.gdn_indices.lora_qkv = resolve_lora(lora_reg->gdn_qkv);
@@ -663,6 +664,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
             idx.down_experts_host,
             lp.expert_slot_map,
             lp.route_freq,
+            {}, {}, {}, {},
         };
         if (lora_reg != nullptr) {
             layer.moe_indices.lora_router = resolve_lora(lora_reg->moe_router);
@@ -1106,7 +1108,9 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_mtp_to_primitives(
     };
     layer.moe_weights = lw.mlp;
     layer.moe_indices = {router, shared_gate, shared_gate_proj, shared_up_proj,
-                         shared_down_proj, gate_experts, up_experts, down_experts};
+                         shared_down_proj, gate_experts, up_experts, down_experts,
+                         UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                         {}, {}, {}, {}};
 
     // The drafter attention reads a sliding window of the draft KV: the mask marks the
     // attention sink and the recent window, and the drafter rewrites it every step. The

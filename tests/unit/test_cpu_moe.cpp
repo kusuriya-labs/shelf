@@ -90,7 +90,7 @@ struct GpuBuffers {
     }
     ~GpuBuffers() {
         for (auto p : buffers)
-            hipFree(p);
+            (void)hipFree(p);
     }
 };
 

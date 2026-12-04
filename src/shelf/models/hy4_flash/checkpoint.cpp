@@ -442,7 +442,7 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
         mlp(p + "hidden_correction", 6144, 3072, 3072);
     }
     for (const auto &[name, dims] : shape)
-        source.at(name + ".trellis");
+        (void)source.at(name + ".trellis");
     for (int i = 1; i < 42; ++i)
         for (int e = 0; e < 512; ++e) {
             auto stem = "model.layers." + std::to_string(i) + ".mlp.experts." + std::to_string(e) + ".";

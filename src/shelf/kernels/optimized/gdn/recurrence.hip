@@ -153,7 +153,6 @@ static_assert(kWv == kGdnRecurrenceWmmaVGroup);
 constexpr uint32_t kSp = 68u;
 constexpr uint32_t kWp = 68u;
 constexpr uint32_t kAp = 34u;
-constexpr uint32_t kDp = 34u;
 
 __device__ __forceinline__ float wbf2f(const bf16_t* p) {
     return __bfloat162float(*reinterpret_cast<const __hip_bfloat16*>(p));

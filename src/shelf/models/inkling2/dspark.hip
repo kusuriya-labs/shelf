@@ -43,7 +43,7 @@ __device__ float block_sum(float x, float* scratch) {
     if (!(threadIdx.x & 31)) scratch[threadIdx.x / 32] = x;
     __syncthreads();
     float total = 0.f;
-    for (int w = 0; w < blockDim.x / 32; ++w) total += scratch[w];
+    for (int w = 0; w < static_cast<int>(blockDim.x / 32); ++w) total += scratch[w];
     return total;
 }
 

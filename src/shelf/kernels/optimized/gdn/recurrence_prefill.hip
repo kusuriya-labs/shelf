@@ -145,16 +145,20 @@ __device__ __forceinline__ bool request_rows(const GdnRecurrenceArgs& a, uint32_
     return row_count != 0u;
 }
 
+struct PrepIn {
+    _Float16 k[kC][kKP];
+    _Float16 q[kC][kKP];
+};
+
+struct PrepMid {
+    float L[kC][kLP];
+    _Float16 sc[kC][kCP];
+};
+
 struct alignas(16) PrepLds {
     union {
-        struct {
-            _Float16 k[kC][kKP];
-            _Float16 q[kC][kKP];
-        } in;
-        struct {
-            float L[kC][kLP];
-            _Float16 sc[kC][kCP];
-        } mid;
+        PrepIn in;
+        PrepMid mid;
     };
     float G[kC];
     float B[kC];
@@ -355,14 +359,16 @@ void shelf_gdn_prefill_prep(const GdnRecurrenceArgs a, const Ws wsa) {
     }
 }
 
+struct ScanZd {
+    _Float16 zh[kSV][kCP];
+    _Float16 zl[kSV][kCP];
+};
+
 struct alignas(16) ScanLds {
     _Float16 k[kC][kKP];
     union {
         _Float16 st[kSV][kKP];
-        struct {
-            _Float16 zh[kSV][kCP];
-            _Float16 zl[kSV][kCP];
-        } zd;
+        ScanZd zd;
     };
     float eG[kC];
     float B[kC];

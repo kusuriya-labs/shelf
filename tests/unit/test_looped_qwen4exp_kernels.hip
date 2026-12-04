@@ -52,7 +52,7 @@ T* dev_upload(const std::vector<T>& h) {
     T* d = nullptr;
     if (!hip_ok(hipMalloc(&d, h.size() * sizeof(T)), "hipMalloc")) return nullptr;
     if (!hip_ok(hipMemcpy(d, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice), "upload")) {
-        hipFree(d);
+        (void)hipFree(d);
         return nullptr;
     }
     return d;
@@ -167,8 +167,8 @@ void run_grouped_ws_entry_and_mixer_case(uint32_t rows) {
     check(hip_ok(hipDeviceSynchronize(), "sync grouped"), "sync grouped");
 
     std::vector<shelf::bf16_t> got_ws(rows * kHidden), got_mx(rows * kHidden);
-    hipMemcpy(got_ws.data(), d_out_ws, got_ws.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
-    hipMemcpy(got_mx.data(), d_out_mx, got_mx.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_ws.data(), d_out_ws, got_ws.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_mx.data(), d_out_mx, got_mx.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
 
     const auto finite = [](shelf::bf16_t v) { return std::isfinite(bf16_to_f32(v)); };
     check(std::all_of(got_ws.begin(), got_ws.end(), finite) &&
@@ -226,11 +226,11 @@ void run_grouped_ws_entry_and_mixer_case(uint32_t rows) {
     check(max_ws_err < 0.02f, "grouped 4-stream mul_ref_rms workspace entry parity");
     check(max_mx_err < 0.02f, "grouped 4-stream cross-pass mixer parity");
 
-    hipFree(d_mp); hipFree(d_an); hipFree(d_x);
-    hipFree(d_ns); hipFree(d_na); hipFree(d_gs); hipFree(d_gm);
-    hipFree(d_mn); hipFree(d_ge); hipFree(d_dk);
-    hipFree(d_ea); hipFree(d_eb); hipFree(d_ma); hipFree(d_mb);
-    hipFree(d_scratch); hipFree(d_out_ws); hipFree(d_out_mx);
+    (void)hipFree(d_mp); (void)hipFree(d_an); (void)hipFree(d_x);
+    (void)hipFree(d_ns); (void)hipFree(d_na); (void)hipFree(d_gs); (void)hipFree(d_gm);
+    (void)hipFree(d_mn); (void)hipFree(d_ge); (void)hipFree(d_dk);
+    (void)hipFree(d_ea); (void)hipFree(d_eb); (void)hipFree(d_ma); (void)hipFree(d_mb);
+    (void)hipFree(d_scratch); (void)hipFree(d_out_ws); (void)hipFree(d_out_mx);
 }
 
 void test_lora_f32_router_and_z_and_global_cd_hip_graph() {
@@ -380,10 +380,10 @@ void test_lora_f32_router_and_z_and_global_cd_hip_graph() {
     std::vector<shelf::bf16_t> got_z(kRows * kOutZ);
     std::vector<shelf::bf16_t> got_cd(kRows * kWideHidden);
     std::vector<uint32_t> got_mask(kRows);
-    hipMemcpy(got_r.data(), d_out_r, got_r.size() * sizeof(float), hipMemcpyDeviceToHost);
-    hipMemcpy(got_z.data(), d_out_z, got_z.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
-    hipMemcpy(got_cd.data(), d_cd_out, got_cd.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
-    hipMemcpy(got_mask.data(), d_mask, got_mask.size() * sizeof(uint32_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_r.data(), d_out_r, got_r.size() * sizeof(float), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_z.data(), d_out_z, got_z.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_cd.data(), d_cd_out, got_cd.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_mask.data(), d_mask, got_mask.size() * sizeof(uint32_t), hipMemcpyDeviceToHost);
 
     check(bf16_to_f32(got_cd[kWideHidden]) < -0.0004f, "LoopCD retains small extrapolations");
 
@@ -462,13 +462,13 @@ void test_lora_f32_router_and_z_and_global_cd_hip_graph() {
     check(max_z_err < 0.02f, "in_proj_z LoRA numerical parity");
     check(max_cd_err < 0.02f, "global 10240-wide LoopCD-Hidden parity");
 
-    hipGraphExecDestroy(exec);
-    hipGraphDestroy(graph);
-    hipStreamDestroy(stream);
-    hipFree(d_x); hipFree(d_yb_r); hipFree(d_out_r); hipFree(d_la_r); hipFree(d_lb_r);
-    hipFree(d_gate); hipFree(d_yb_z); hipFree(d_out_z); hipFree(d_la_z); hipFree(d_lb_z);
-    hipFree(d_ml); hipFree(d_mp); hipFree(d_cd_out); hipFree(d_scratch);
-    hipFree(d_state); hipFree(d_mask); hipFree(d_tok); hipFree(d_reqs); hipFree(d_ctx);
+    (void)hipGraphExecDestroy(exec);
+    (void)hipGraphDestroy(graph);
+    (void)hipStreamDestroy(stream);
+    (void)hipFree(d_x); (void)hipFree(d_yb_r); (void)hipFree(d_out_r); (void)hipFree(d_la_r); (void)hipFree(d_lb_r);
+    (void)hipFree(d_gate); (void)hipFree(d_yb_z); (void)hipFree(d_out_z); (void)hipFree(d_la_z); (void)hipFree(d_lb_z);
+    (void)hipFree(d_ml); (void)hipFree(d_mp); (void)hipFree(d_cd_out); (void)hipFree(d_scratch);
+    (void)hipFree(d_state); (void)hipFree(d_mask); (void)hipFree(d_tok); (void)hipFree(d_reqs); (void)hipFree(d_ctx);
 }
 
 void test_corrupt_adapter_rejection_on_arena() {

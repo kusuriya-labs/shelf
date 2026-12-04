@@ -196,7 +196,7 @@ __device__ __forceinline__ void gemm_mul24_grouped_body(Exl3GemmArgs args) {
 
         // 整数 3 bpw の短い down 射影は 8 タイルを展開してもレジスターに収まる。
         constexpr uint32_t kTileUnroll = RateX2 == 6u && kNTiles == 2u && !kPairK ? 8u : 2u;
-#pragma unroll (kTileUnroll)
+#pragma unroll kTileUnroll
         for (uint32_t ks = 0u; ks < 8u * kNc; ++ks) {
             uint32_t biased[kNTiles][8];
 #pragma unroll

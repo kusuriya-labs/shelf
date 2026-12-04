@@ -41,9 +41,9 @@ Status sync(hipStream_t stream, const char* what) {
 
 MoeExpertCache::~MoeExpertCache() {
     for (auto& plane : stage_) {
-        if (plane.codes != nullptr) hipHostFree(plane.codes);
-        if (plane.scales != nullptr) hipHostFree(plane.scales);
-        if (plane.ref != nullptr) hipHostFree(plane.ref);
+        if (plane.codes != nullptr) (void)hipHostFree(plane.codes);
+        if (plane.scales != nullptr) (void)hipHostFree(plane.scales);
+        if (plane.ref != nullptr) (void)hipHostFree(plane.ref);
     }
 }
 
@@ -343,14 +343,14 @@ Status MoeExpertCache::prepare_stage(std::size_t count) {
             const hipError_t error = hipHostMalloc(&next[part], size, hipHostMallocDefault);
             if (error != hipSuccess) {
                 for (std::uint32_t done = 0; done < part; ++done) {
-                    if (next[done] != nullptr) hipHostFree(next[done]);
+                    if (next[done] != nullptr) (void)hipHostFree(next[done]);
                 }
                 return Status::hip_error("moe cache stage allocate",
                                          hipGetErrorString(error), __FILE__, __LINE__);
             }
         }
         for (std::uint32_t part = 0; part < 3u; ++part) {
-            if (*slots[part] != nullptr) hipHostFree(*slots[part]);
+            if (*slots[part] != nullptr) (void)hipHostFree(*slots[part]);
             *slots[part] = next[part];
         }
     }

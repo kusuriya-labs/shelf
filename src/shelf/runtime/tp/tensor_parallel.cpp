@@ -32,11 +32,6 @@ std::uint32_t ceil_div(std::uint32_t a, std::uint32_t b) {
     return (a + b - 1u) / b;
 }
 
-std::uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc) {
-    return static_cast<std::uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
-}
-
 std::size_t tp_inbox_bytes(const Executor& executor, uint32_t& argmax_rows) {
     std::size_t max_bytes = 0;
     const std::size_t count =

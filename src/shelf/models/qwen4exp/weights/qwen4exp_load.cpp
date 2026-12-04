@@ -311,7 +311,7 @@ std::vector<std::string> ple_names(const std::string& prefix) {
     };
 }
 
-std::vector<std::string> mtp_names(const Qwen4ExpTextConfig& config,
+std::vector<std::string> mtp_names(const Qwen4ExpTextConfig&,
                                    std::uint32_t expert_begin,
                                    std::uint32_t local_experts) {
     std::vector<std::string> names = {
@@ -1499,7 +1499,7 @@ std::uint64_t Qwen4ExpRankWeights::host_pinned_bytes() const noexcept {
 }
 
 std::vector<std::string> qwen4exp_rank_logical_names(
-    const Qwen4ExpTextConfig& config, std::uint32_t tp_size, std::uint32_t tp_rank,
+    const Qwen4ExpTextConfig& config, std::uint32_t, std::uint32_t,
     bool load_mtp, bool mtp_only, const qhy::PipelineStage& stage,
     std::uint32_t ep_size, std::uint32_t ep_rank, bool mtp_split) {
     const bool stage_load = stage.enabled;
