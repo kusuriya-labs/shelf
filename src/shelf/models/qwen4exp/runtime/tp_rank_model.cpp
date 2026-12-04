@@ -12,7 +12,8 @@
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/qwen4exp/runtime/moe_expert_cache.h>
+#include <shelf/models/common/qwen4_hybrid/expert_residency.h>
+#include <shelf/models/common/moe/expert_cache.h>
 #include <shelf/models/qwen4exp/runtime/ple_input.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>
@@ -85,7 +86,8 @@ public:
         : model_(std::move(model)), context_(context),
           max_context_tokens_(max_context_tokens) {
         if (model_.weights().host_experts != 0u) {
-            cache_ = MoeExpertCache::create(model_.weights());
+            cache_ = shelf::moe::ExpertCache::create(
+                shelf::qwen4_hybrid::expert_residency(model_.weights()));
         }
     }
 
@@ -328,7 +330,7 @@ private:
     Qwen4ExpModel model_;
     qhy::TensorParallelContext context_;
     std::uint32_t max_context_tokens_ = 512u;
-    std::shared_ptr<MoeExpertCache> cache_;
+    std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
 
 }  // namespace

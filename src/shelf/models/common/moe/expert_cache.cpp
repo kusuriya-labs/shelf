@@ -1,4 +1,4 @@
-#include <shelf/models/qwen4exp/runtime/moe_expert_cache.h>
+#include <shelf/models/common/moe/expert_cache.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -6,9 +6,10 @@
 #include <cstring>
 
 namespace shelf {
-namespace qwen4exp {
+namespace moe {
 
 using shelf::weights::MatrixWeight;
+using shelf::weights::MatrixEncoding;
 
 namespace {
 
@@ -37,20 +38,27 @@ Status sync(hipStream_t stream, const char* what) {
     return Status::make_ok();
 }
 
+std::size_t max_plane_count(const ExpertResidency& residency) {
+    std::size_t count = 0;
+    for (const ExpertLayer& layer : residency.layers)
+        count = std::max(count, layer.planes.size());
+    return count;
+}
+
 }  // namespace
 
-MoeExpertCache::~MoeExpertCache() {
-    for (auto& plane : stage_) {
+ExpertCache::~ExpertCache() {
+    for (StagePlane& plane : stage_) {
         if (plane.codes != nullptr) (void)hipHostFree(plane.codes);
         if (plane.scales != nullptr) (void)hipHostFree(plane.scales);
         if (plane.ref != nullptr) (void)hipHostFree(plane.ref);
     }
 }
 
-MoeExpertCache::MoeExpertCache(const Qwen4ExpRankWeights& weights) : weights_(&weights) {
-    layers_ = static_cast<std::uint32_t>(weights.layers.size());
-    vram_experts_ = weights.vram_experts;
-    host_experts_ = weights.host_experts;
+ExpertCache::ExpertCache(const ExpertResidency& residency) : residency_(residency) {
+    layers_ = static_cast<std::uint32_t>(residency_.layers.size());
+    vram_experts_ = residency_.vram_experts;
+    host_experts_ = residency_.host_experts;
     experts_ = vram_experts_ + host_experts_;
     budget_ = env_u32("SHELF_MOE_CACHE_SWAP_BUDGET", 96u);
     min_gain_ = std::max<std::uint32_t>(env_u32("SHELF_MOE_CACHE_MIN_GAIN", 150u), 100u);
@@ -62,6 +70,9 @@ MoeExpertCache::MoeExpertCache(const Qwen4ExpRankWeights& weights) : weights_(&w
         env_u32("SHELF_MOE_CACHE_LOG_INTERVAL", 64u), 1u);
     oracle_ = env_u32("SHELF_MOE_CACHE_ORACLE", 0u) != 0u;
     pcie_ = shelf::PcieBudget::from_env();
+
+    stage_.resize(max_plane_count(residency_));
+    stage_bytes_.resize(stage_.size());
 
     const std::size_t route_slots =
         static_cast<std::size_t>(layers_) * experts_;
@@ -93,26 +104,26 @@ MoeExpertCache::MoeExpertCache(const Qwen4ExpRankWeights& weights) : weights_(&w
     }
 }
 
-std::unique_ptr<MoeExpertCache> MoeExpertCache::create(
-    const Qwen4ExpRankWeights& weights) {
-    if (weights.host_experts == 0u || weights.vram_experts == 0u ||
-        weights.expert_slot_map.ndim() == 0u || weights.expert_route_freq.ndim() == 0u) {
+std::unique_ptr<ExpertCache> ExpertCache::create(const ExpertResidency& residency) {
+    if (residency.host_experts == 0u || residency.vram_experts == 0u ||
+        residency.slot_map == nullptr || residency.route_freq == nullptr ||
+        residency.slot_map->ndim() == 0u || residency.route_freq->ndim() == 0u) {
         return nullptr;
     }
-    return std::unique_ptr<MoeExpertCache>(new MoeExpertCache(weights));
+    return std::unique_ptr<ExpertCache>(new ExpertCache(residency));
 }
 
-Status MoeExpertCache::step(hipStream_t stream) {
-    if (weights_ == nullptr || layers_ == 0u || experts_ == 0u) return Status::make_ok();
+Status ExpertCache::step(hipStream_t stream) {
+    if (layers_ == 0u || experts_ == 0u) return Status::make_ok();
     const std::size_t route_slots = static_cast<std::size_t>(layers_) * experts_;
     const std::size_t bytes = route_slots * sizeof(std::uint32_t);
-    Status st = copy_async(step_freq_.data(), weights_->expert_route_freq.data<std::int32_t>(),
+    Status st = copy_async(step_freq_.data(), residency_.route_freq->data<std::int32_t>(),
                            bytes, hipMemcpyDeviceToHost, stream, "moe cache freq read");
     if (!st.ok()) return st;
     st = sync(stream, "moe cache freq read");
     if (!st.ok()) return st;
     const hipError_t zero_error = hipMemsetAsync(
-        weights_->expert_route_freq.data<std::int32_t>(), 0, bytes, stream);
+        residency_.route_freq->data<std::int32_t>(), 0, bytes, stream);
     if (zero_error != hipSuccess) {
         return Status::hip_error("moe cache freq zero", hipGetErrorString(zero_error),
                                  __FILE__, __LINE__);
@@ -185,24 +196,22 @@ Status MoeExpertCache::step(hipStream_t stream) {
     return Status::make_ok();
 }
 
-std::uint64_t MoeExpertCache::swap_bytes() const {
-    if (weights_ == nullptr || weights_->layers.empty()) return 0u;
-    const Qwen4ExpMoeWeights& mlp = weights_->layers[0].mlp;
-    const MatrixWeight* planes[] = {&mlp.gate_experts, &mlp.up_experts, &mlp.down_experts};
-    const MatrixWeight* hosts[] = {&mlp.gate_experts_host, &mlp.up_experts_host,
-                                   &mlp.down_experts_host};
+std::uint64_t ExpertCache::swap_bytes() const {
+    if (residency_.layers.empty()) return 0u;
+    const ExpertLayer& layer = residency_.layers[0];
     std::uint64_t bytes = 0u;
-    for (std::uint32_t index = 0; index < 3u; ++index) {
-        const bool exl3 = planes[index]->encoding == weights::MatrixEncoding::Exl3;
-        bytes += planes[index]->codes_batch_stride_bytes;
-        bytes += exl3 ? planes[index]->exl3_suh_batch_stride_bytes
-                      : planes[index]->scales_batch_stride_bytes;
-        bytes += exl3 ? planes[index]->exl3_svh_batch_stride_bytes : hosts[index]->rows;
+    for (const ExpertPlane& plane : layer.planes) {
+        const MatrixWeight& vram = *plane.vram;
+        const MatrixWeight& host = *plane.host;
+        const bool exl3 = vram.encoding == MatrixEncoding::Exl3;
+        bytes += vram.codes_batch_stride_bytes;
+        bytes += exl3 ? vram.exl3_suh_batch_stride_bytes : vram.scales_batch_stride_bytes;
+        bytes += exl3 ? vram.exl3_svh_batch_stride_bytes : host.rows;
     }
     return 2u * bytes;
 }
 
-void MoeExpertCache::plan() {
+void ExpertCache::plan() {
     pending_.clear();
     pending_head_ = 0;
 
@@ -254,7 +263,7 @@ void MoeExpertCache::plan() {
         routes_ + std::max<std::uint64_t>(rebalance_routes_, routes_ / 4u);
 }
 
-void MoeExpertCache::log_oracle() const {
+void ExpertCache::log_oracle() const {
     std::uint64_t total = 0;
     for (const std::uint32_t count : freq_acc_) total += count;
     if (total == 0u) return;
@@ -308,16 +317,15 @@ void MoeExpertCache::log_oracle() const {
     std::fflush(stderr);
 }
 
-Status MoeExpertCache::prepare_stage(std::size_t count) {
-    if (weights_ == nullptr || weights_->layers.empty()) return Status::make_ok();
+Status ExpertCache::prepare_stage(std::size_t count) {
+    if (residency_.layers.empty()) return Status::make_ok();
     if (stage_count_ >= count) return Status::make_ok();
-    std::size_t bytes[3][3] = {};
-    for (const auto& layer : weights_->layers) {
-        const MatrixWeight* planes[] = {&layer.mlp.gate_experts, &layer.mlp.up_experts,
-                                        &layer.mlp.down_experts};
-        for (std::uint32_t index = 0; index < 3u; ++index) {
-            const MatrixWeight& vram = *planes[index];
-            const bool exl3 = vram.encoding == weights::MatrixEncoding::Exl3;
+    std::vector<std::vector<std::size_t>> bytes(stage_.size());
+    for (std::vector<std::size_t>& plane_bytes : bytes) plane_bytes.assign(3u, 0u);
+    for (const ExpertLayer& layer : residency_.layers) {
+        for (std::size_t index = 0; index < layer.planes.size(); ++index) {
+            const MatrixWeight& vram = *layer.planes[index].vram;
+            const bool exl3 = vram.encoding == MatrixEncoding::Exl3;
             bytes[index][0] = std::max<std::size_t>(
                 bytes[index][0], vram.codes_batch_stride_bytes);
             bytes[index][1] = std::max<std::size_t>(
@@ -330,10 +338,8 @@ Status MoeExpertCache::prepare_stage(std::size_t count) {
                                           : static_cast<std::uint64_t>(vram.rows)));
         }
     }
-    for (std::uint32_t index = 0; index < 3u; ++index) {
-        stage_bytes_[index][0] = bytes[index][0];
-        stage_bytes_[index][1] = bytes[index][1];
-        stage_bytes_[index][2] = bytes[index][2];
+    for (std::size_t index = 0; index < stage_.size(); ++index) {
+        stage_bytes_[index] = bytes[index];
         void* next[3] = {nullptr, nullptr, nullptr};
         void** slots[3] = {&stage_[index].codes, &stage_[index].scales,
                            &stage_[index].ref};
@@ -358,19 +364,17 @@ Status MoeExpertCache::prepare_stage(std::size_t count) {
     return Status::make_ok();
 }
 
-Status MoeExpertCache::swap_batch(const Move* moves, std::size_t count,
-                                  hipStream_t stream) {
+Status ExpertCache::swap_batch(const Move* moves, std::size_t count,
+                               hipStream_t stream) {
     if (count == 0u) return Status::make_ok();
     Status st = prepare_stage(count);
     if (!st.ok()) return st;
 
     for (std::size_t i = 0; i < count; ++i) {
-        const Qwen4ExpMoeWeights& mlp = weights_->layers[moves[i].layer].mlp;
-        const MatrixWeight* vram_planes[] = {&mlp.gate_experts, &mlp.up_experts,
-                                             &mlp.down_experts};
-        for (std::uint32_t index = 0; index < 3u; ++index) {
-            const MatrixWeight& vram = *vram_planes[index];
-            const bool exl3 = vram.encoding == weights::MatrixEncoding::Exl3;
+        const ExpertLayer& layer = residency_.layers[moves[i].layer];
+        for (std::size_t index = 0; index < layer.planes.size(); ++index) {
+            const MatrixWeight& vram = *layer.planes[index].vram;
+            const bool exl3 = vram.encoding == MatrixEncoding::Exl3;
             const gpu::Tensor& scales_plane = exl3 ? vram.exl3_suh : vram.scales;
             const gpu::Tensor& ref_plane = exl3 ? vram.exl3_svh : vram.row_ref;
             const std::uint64_t vram_scales_stride =
@@ -415,16 +419,11 @@ Status MoeExpertCache::swap_batch(const Move* moves, std::size_t count,
     if (!st.ok()) return st;
 
     for (std::size_t i = 0; i < count; ++i) {
-        const Qwen4ExpMoeWeights& mlp = weights_->layers[moves[i].layer].mlp;
-        const MatrixWeight* vram_planes[] = {&mlp.gate_experts, &mlp.up_experts,
-                                             &mlp.down_experts};
-        const MatrixWeight* host_planes[] = {&mlp.gate_experts_host,
-                                             &mlp.up_experts_host,
-                                             &mlp.down_experts_host};
-        for (std::uint32_t index = 0; index < 3u; ++index) {
-            const MatrixWeight& vram = *vram_planes[index];
-            const MatrixWeight& host = *host_planes[index];
-            const bool exl3 = vram.encoding == weights::MatrixEncoding::Exl3;
+        const ExpertLayer& layer = residency_.layers[moves[i].layer];
+        for (std::size_t index = 0; index < layer.planes.size(); ++index) {
+            const MatrixWeight& vram = *layer.planes[index].vram;
+            const MatrixWeight& host = *layer.planes[index].host;
+            const bool exl3 = vram.encoding == MatrixEncoding::Exl3;
             const gpu::Tensor& scales_plane = exl3 ? vram.exl3_suh : vram.scales;
             const gpu::Tensor& ref_plane = exl3 ? vram.exl3_svh : vram.row_ref;
             const std::uint64_t vram_scales_stride =
@@ -478,16 +477,11 @@ Status MoeExpertCache::swap_batch(const Move* moves, std::size_t count,
     if (!st.ok()) return st;
 
     for (std::size_t i = 0; i < count; ++i) {
-        const Qwen4ExpMoeWeights& mlp = weights_->layers[moves[i].layer].mlp;
-        const MatrixWeight* vram_planes[] = {&mlp.gate_experts, &mlp.up_experts,
-                                             &mlp.down_experts};
-        const MatrixWeight* host_planes[] = {&mlp.gate_experts_host,
-                                             &mlp.up_experts_host,
-                                             &mlp.down_experts_host};
-        for (std::uint32_t index = 0; index < 3u; ++index) {
-            const MatrixWeight& vram = *vram_planes[index];
-            const MatrixWeight& host = *host_planes[index];
-            const bool exl3 = vram.encoding == weights::MatrixEncoding::Exl3;
+        const ExpertLayer& layer = residency_.layers[moves[i].layer];
+        for (std::size_t index = 0; index < layer.planes.size(); ++index) {
+            const MatrixWeight& vram = *layer.planes[index].vram;
+            const MatrixWeight& host = *layer.planes[index].host;
+            const bool exl3 = vram.encoding == MatrixEncoding::Exl3;
             const std::uint64_t host_scales_stride =
                 exl3 ? host.exl3_suh_batch_stride_bytes : host.scales_batch_stride_bytes;
             const std::uint64_t ref_stride =
@@ -548,7 +542,7 @@ Status MoeExpertCache::swap_batch(const Move* moves, std::size_t count,
         if (seen) continue;
         const std::size_t map_base =
             static_cast<std::size_t>(moves[i].layer) * experts_;
-        st = copy_async(weights_->expert_slot_map.data<std::int32_t>() + map_base,
+        st = copy_async(residency_.slot_map->data<std::int32_t>() + map_base,
                         map_host_.data() + map_base,
                         static_cast<std::size_t>(experts_) * sizeof(std::int32_t),
                         hipMemcpyHostToDevice, stream, "moe cache map upload");
@@ -557,5 +551,5 @@ Status MoeExpertCache::swap_batch(const Move* moves, std::size_t count,
     return Status::make_ok();
 }
 
-}  // namespace qwen4exp
+}  // namespace moe
 }  // namespace shelf

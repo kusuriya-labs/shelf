@@ -1,24 +1,19 @@
 #pragma once
-#include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
-
-#include <cstddef>
-#include <string>
+#include <shelf/models/common/qwen_hybrid/text_config.h>
 
 namespace shelf {
 namespace qwen35 {
 
-// The dense FFN of one layer: one intermediate width shared by gate_proj, up_proj and
-// down_proj.
-struct DenseFfnConfig {
-    std::size_t intermediate_size = 0;
-};
+// The dense hybrid config and its reader are shared by every dense Qwen hybrid checkpoint.
+// The Qwen35 names stay as aliases for the existing call sites.
+using DenseFfnConfig = ::shelf::qwen_hybrid::DenseFfnConfig;
+using Qwen35TextConfig = ::shelf::qwen_hybrid::QwenHybridTextConfig;
 
-struct Qwen35TextConfig : shelf::qwen_hybrid::QwenHybridConfig {
-    DenseFfnConfig ffn;
-};
+using ::shelf::qwen_hybrid::read_qwen_hybrid_text_config;
 
-Result<Qwen35TextConfig> read_qwen35_text_config(const std::string& model_dir);
-
+inline Result<Qwen35TextConfig> read_qwen35_text_config(const std::string& model_dir) {
+    return read_qwen_hybrid_text_config(model_dir);
 }
-}
+
+}  // namespace qwen35
+}  // namespace shelf

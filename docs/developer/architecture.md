@@ -88,6 +88,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/inference/prefix/**` | `shelf::inference::prefix` |
 | `shelf/models/common/qwen_hybrid/**` | `shelf::qwen_hybrid` |
 | `shelf/models/common/drafter/**` | `shelf::drafter` |
+| `shelf/models/common/moe/**` | `shelf::moe` |
 | `shelf/models/qwen35/**` | `shelf::qwen35`（下位: `runtime` / `dflash2`） |
 | `shelf/models/qwen35moe/**` | `shelf::qwen35moe` |
 | `shelf/models/common/qwen4_hybrid/**` | `shelf::qwen4_hybrid` |
@@ -166,6 +167,11 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_qwen35moe` は routed expert を持つ Qwen35 MoE（config 契約・expert plan・
   rank-3 expert loader・MoE FFN の weight 保持）。`shelf_qwen_hybrid` に依存し、
   `shelf_qwen35` には依存しない
+- `shelf_moe` は family 中立な routed expert residency cache。model は
+  `moe::ExpertResidency` で自分の expert plane（VRAM と pinned host の対）と
+  slot map / route freq を記述し、cache は checkpoint の種類を知らずに
+  VRAM と host の間で expert を交換する。Qwen4 系では
+  `qwen4_hybrid::expert_residency` がこれを組み立てる
 - `shelf_qwen4_hybrid` は Qwen4 系（`qwen4_exp` と `qwen4_moe`）が共有する text
   architecture を担う。config、PLE n-gram table（FP8 shard / n-gram codebook の両形式）、
   PLE input、hyper-connection / PLE / QSA / MoE / decoder layer の lowering、rank weight
@@ -211,10 +217,11 @@ shelf_weights        -> shelf_quant_format / shelf_quant_bundle / shelf_quant_re
 shelf_qwen_hybrid    -> shelf_weights + shelf_io + shelf_quant_bundle
 shelf_qwen35         -> shelf_qwen_hybrid + shelf_dflash2 (+ shelf_weights / shelf_io / shelf_quant_* / shelf_inference_state / shelf_runtime)
 shelf_qwen35moe      -> shelf_qwen_hybrid (+ shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu)
-shelf_qwen4_hybrid   -> shelf_qwen_hybrid (+ shelf_io / shelf_quant_format / shelf_quant_reference / shelf_runtime)
+shelf_moe            -> shelf_weights / shelf_gpu / shelf_core
+shelf_qwen4_hybrid   -> shelf_moe + shelf_qwen_hybrid (+ shelf_io / shelf_quant_format / shelf_quant_reference / shelf_runtime)
 shelf_qwen4exp       -> shelf_qwen4_hybrid (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_bundle / shelf_gpu / shelf_quant_ngram)
 shelf_qwen4moe       -> shelf_qwen4_hybrid + shelf_qwen4exp (+ shelf_qwen_hybrid / shelf_weights / shelf_io / shelf_quant_*)
-shelf_models         -> 全 family + shelf_qwen35_runtime
+shelf_models         -> 全 family + shelf_qwen35_runtime + shelf_moe
 ```
 
 ```text

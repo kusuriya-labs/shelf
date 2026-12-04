@@ -423,7 +423,6 @@ set(
     SHELF_QWEN35_SOURCES
     src/shelf/models/qwen35/weights/model_weights.cpp
     src/shelf/models/qwen35/weights/tensor_parallel_plan.cpp
-    src/shelf/models/qwen35/model/qwen35_config.cpp
     src/shelf/models/qwen35/model/tensor_parallel_context.cpp
     src/shelf/models/qwen35/model/qwen35_model.cpp
     src/shelf/models/qwen35/model/looped_adapter.cpp
@@ -442,6 +441,7 @@ set(
     src/shelf/models/common/qwen_hybrid/tensor_parallel_context.cpp
     src/shelf/models/common/qwen_hybrid/looped_adapter_io.cpp
     src/shelf/models/common/qwen_hybrid/rope_profile.cpp
+    src/shelf/models/common/qwen_hybrid/text_config.cpp
 )
 
 add_library(shelf_qwen_hybrid STATIC ${SHELF_QWEN_HYBRID_SOURCES})
@@ -484,6 +484,16 @@ target_include_directories(shelf_qwen35moe SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/v
 target_link_libraries(shelf_qwen35moe PUBLIC shelf_qwen_hybrid shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 target_compile_options(shelf_qwen35moe PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
+# Family-neutral routed-expert residency cache. A model family describes its expert planes
+# with moe::ExpertResidency; the cache itself knows nothing about the checkpoint.
+add_library(shelf_moe STATIC
+    src/shelf/models/common/moe/expert_cache.cpp
+)
+target_compile_features(shelf_moe PRIVATE cxx_std_20)
+target_include_directories(shelf_moe PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_moe PUBLIC shelf_core shelf_weights shelf_gpu)
+target_compile_options(shelf_moe PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 # Qwen4 hybrid family components shared by Qwen4 checkpoints: GDN plus QSA, the
 # hyper-connection geometry, and the hashed PLE table. The model folder stays named after
 # config.json's model_type; this target holds the parts every Qwen4 variant shares.
@@ -498,6 +508,8 @@ set(
     src/shelf/models/common/qwen4_hybrid/ple_lowering.cpp
     src/shelf/models/common/qwen4_hybrid/qsa_lowering.cpp
     src/shelf/models/common/qwen4_hybrid/lower_to_primitives.cpp
+    src/shelf/models/common/qwen4_hybrid/executor_footprint.cpp
+    src/shelf/models/common/qwen4_hybrid/expert_residency.cpp
 )
 
 add_library(shelf_qwen4_hybrid STATIC ${SHELF_QWEN4_HYBRID_SOURCES})
@@ -505,7 +517,7 @@ target_compile_features(shelf_qwen4_hybrid PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen4_hybrid PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen4_hybrid PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_qwen4_hybrid SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen4_hybrid PUBLIC shelf_qwen_hybrid shelf_io shelf_quant_format shelf_quant_reference shelf_runtime)
+target_link_libraries(shelf_qwen4_hybrid PUBLIC shelf_moe shelf_qwen_hybrid shelf_io shelf_quant_format shelf_quant_reference shelf_runtime)
 target_compile_options(shelf_qwen4_hybrid PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Qwen3.8-Flash-Next (model_type qwen4_exp): EXL3 body, PLE n-gram table and the
@@ -517,9 +529,6 @@ set(
     src/shelf/models/qwen4exp/model/qwen4exp_model.cpp
     src/shelf/models/qwen4exp/model/looped_adapter.cpp
     src/shelf/models/qwen4exp/weights/ple_table.cpp
-    src/shelf/models/qwen4exp/runtime/ple_input.cpp
-    src/shelf/models/qwen4exp/runtime/moe_expert_cache.cpp
-    src/shelf/models/common/qwen4_hybrid/executor_footprint.cpp
     src/shelf/models/qwen4exp/runtime/ple_input.cpp
     src/shelf/models/qwen4exp/weights/qwen4exp_load.cpp
     src/shelf/models/qwen4exp/runtime/tp_rank_model.cpp
@@ -581,7 +590,7 @@ target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_models SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_models PUBLIC shelf_qwen35 shelf_qwen35_runtime shelf_qwen35moe shelf_qwen4exp shelf_qwen4moe shelf_gpu)
+target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen35moe shelf_qwen4exp shelf_qwen4moe shelf_gpu)
 target_compile_options(shelf_models PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
 shelf_set_hip_archs(shelf_models)
 

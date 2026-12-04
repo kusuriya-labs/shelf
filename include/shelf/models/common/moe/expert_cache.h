@@ -1,8 +1,9 @@
 #pragma once
 
+#include <shelf/core/memory/tensor.h>
 #include <shelf/core/pcie_budget.h>
 #include <shelf/core/status.h>
-#include <shelf/models/qwen4exp/weights/qwen4exp_weights.h>
+#include <shelf/weights/matrix_weight.h>
 
 #include <hip/hip_runtime.h>
 
@@ -11,7 +12,30 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4exp {
+namespace moe {
+
+// One routed-expert weight plane: a contiguous per-expert batch in VRAM plus an optional
+// pinned-host mirror for the experts kept off device.
+struct ExpertPlane {
+    const weights::MatrixWeight* vram = nullptr;
+    const weights::MatrixWeight* host = nullptr;
+};
+
+struct ExpertLayer {
+    std::vector<ExpertPlane> planes;
+};
+
+// What an expert cache needs from a model, independent of which family loaded it. A family
+// fills this from its own weight structs; the cache addresses every plane as a batch of
+// per-expert payloads. `host` stays null and `host_experts` stays zero when the model keeps
+// every expert in VRAM.
+struct ExpertResidency {
+    std::vector<ExpertLayer> layers;
+    std::uint32_t vram_experts = 0;
+    std::uint32_t host_experts = 0;
+    const gpu::Tensor* slot_map = nullptr;
+    const gpu::Tensor* route_freq = nullptr;
+};
 
 // Frequency-driven residency for routed experts.
 //
@@ -24,26 +48,23 @@ namespace qwen4exp {
 // that step, so a re-placement finishes while prefill-class work still amortizes the
 // PCIe traffic. Smaller steps drain the plan at `budget_` moves and within the PCIe
 // share, which keeps swap latency off the decode critical path once the plan is empty.
-class MoeExpertCache {
+class ExpertCache {
 public:
-    static std::unique_ptr<MoeExpertCache> create(const Qwen4ExpRankWeights& weights);
+    static std::unique_ptr<ExpertCache> create(const ExpertResidency& residency);
 
-    MoeExpertCache(const MoeExpertCache&) = delete;
-    MoeExpertCache& operator=(const MoeExpertCache&) = delete;
-    ~MoeExpertCache();
+    ExpertCache(const ExpertCache&) = delete;
+    ExpertCache& operator=(const ExpertCache&) = delete;
+    ~ExpertCache();
 
-    bool enabled() const noexcept { return weights_ != nullptr; }
+    bool enabled() const noexcept { return residency_.host_experts != 0u; }
 
-    // Reads the routing observed in the last batch, updates the frequency table, and
-    // executes the next slice of VRAM<->host moves. Runs after the batch completed and
-    // before the next one is submitted.
     Status step(hipStream_t stream);
 
     std::uint64_t routes() const noexcept { return routes_; }
     std::uint64_t hits() const noexcept { return hits_; }
 
 private:
-    explicit MoeExpertCache(const Qwen4ExpRankWeights& weights);
+    explicit ExpertCache(const ExpertResidency& residency);
 
     struct Move {
         std::uint32_t layer = 0;
@@ -58,7 +79,7 @@ private:
     void plan();
     void log_oracle() const;
 
-    const Qwen4ExpRankWeights* weights_ = nullptr;
+    ExpertResidency residency_;
     std::uint32_t layers_ = 0;
     std::uint32_t vram_experts_ = 0;
     std::uint32_t host_experts_ = 0;
@@ -82,15 +103,15 @@ private:
         void* scales = nullptr;
         void* ref = nullptr;
     };
-    StagePlane stage_[3];
+    std::vector<StagePlane> stage_;
+    std::vector<std::vector<std::size_t>> stage_bytes_;
     std::size_t stage_count_ = 0;
-    std::size_t stage_bytes_[3][3] = {};
 
-    std::vector<std::uint32_t> freq_acc_;    // [layers][experts]
-    std::vector<std::uint32_t> step_freq_;   // [layers][experts]
-    std::vector<std::int32_t> map_host_;     // [layers][experts]
-    std::vector<std::int32_t> vram_expert_;  // [layers][vram_experts]
-    std::vector<std::int32_t> host_expert_;  // [layers][host_experts]
+    std::vector<std::uint32_t> freq_acc_;
+    std::vector<std::uint32_t> step_freq_;
+    std::vector<std::int32_t> map_host_;
+    std::vector<std::int32_t> vram_expert_;
+    std::vector<std::int32_t> host_expert_;
 
     std::uint64_t step_ = 0;
     std::uint64_t routes_ = 0;
@@ -98,5 +119,5 @@ private:
     std::uint64_t swaps_ = 0;
 };
 
-}  // namespace qwen4exp
+}  // namespace moe
 }  // namespace shelf

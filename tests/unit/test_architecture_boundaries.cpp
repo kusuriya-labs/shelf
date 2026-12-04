@@ -269,6 +269,11 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_mtp", "shelf_qwen4exp"},
         {"shelf_mtp", "shelf_plamo3"},
         {"shelf_mtp", "shelf_hunyuan_dense"},
+        {"shelf_moe", "shelf_qwen35"},
+        {"shelf_moe", "shelf_qwen35moe"},
+        {"shelf_moe", "shelf_qwen4_hybrid"},
+        {"shelf_moe", "shelf_qwen4exp"},
+        {"shelf_moe", "shelf_qwen4moe"},
     };
     for (const auto& rule : forbidden_edges) {
         const std::vector<std::string> links = linked_targets(text, rule.target);
@@ -524,10 +529,13 @@ int main() {
     // The hybrid module is the shared part, so it may not reach down into either family.
     scan_clean(root / "include/shelf/models/common/qwen_hybrid",
                {"Qwen35Moe", "qwen35moe", "Qwen35Text", "Qwen35Layer", "Qwen35Model",
-                "MoeExpert", "MoeFfn", "DenseFfn", "load_qwen35"});
+                "MoeExpert", "MoeFfn", "load_qwen35"});
     scan_clean(root / "src/shelf/models/common/qwen_hybrid",
                {"Qwen35Moe", "qwen35moe", "Qwen35Text", "Qwen35Layer", "Qwen35Model",
-                "MoeExpert", "MoeFfn", "DenseFfn", "load_qwen35"});
+                "MoeExpert", "MoeFfn", "load_qwen35"});
+
+    scan_clean(root / "include/shelf/models/common/moe", {"qwen", "Qwen"});
+    scan_clean(root / "src/shelf/models/common/moe", {"qwen", "Qwen"});
 
     check_cmake_target_edges(root);
     check_no_orphan_model_sources(root);

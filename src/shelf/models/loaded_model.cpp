@@ -14,6 +14,7 @@
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/models/qwen4exp/model/looped_adapter.h>
+#include <shelf/models/common/qwen4_hybrid/expert_residency.h>
 #include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
@@ -192,7 +193,8 @@ Result<LoadedModel> LoadedModel::load(
         out.qwen4exp_ = out.owns_qwen4exp_.get();
         if (out.qwen4exp_->weights().host_experts != 0u) {
             out.moe_cache_ =
-                shelf::qwen4exp::MoeExpertCache::create(out.qwen4exp_->weights());
+                shelf::moe::ExpertCache::create(
+                    shelf::qwen4_hybrid::expert_residency(out.qwen4exp_->weights()));
         }
         return out;
     }
