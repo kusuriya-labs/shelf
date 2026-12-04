@@ -2,7 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
-#include <shelf/models/common/qwen_hybrid/gdn_lowering.h>
+#include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 #include <shelf/models/common/qwen4_hybrid/hyper_connection_lowering.h>
 #include <shelf/models/common/qwen4_hybrid/moe_lowering.h>
 #include <shelf/models/common/qwen4_hybrid/ple_lowering.h>
@@ -27,9 +27,9 @@ struct Qwen4LayerLowering {
     HyperConnectionSiteWeights mlp_hyper_weights;
     HyperConnectionSiteIndices mlp_hyper_indices;
 
-    ::shelf::qwen_hybrid::GdnLoweringGeometry gdn_geometry;
-    ::shelf::qwen_hybrid::GdnLoweringWeights gdn_weights;
-    ::shelf::qwen_hybrid::GdnLoweringIndices gdn_indices;
+    ::shelf::qwen_backbone::GdnLoweringGeometry gdn_geometry;
+    ::shelf::qwen_backbone::GdnLoweringWeights gdn_weights;
+    ::shelf::qwen_backbone::GdnLoweringIndices gdn_indices;
 
     Qwen4QsaLoweringGeometry qsa_geometry;
     Qwen4QsaLoweringWeights qsa_weights;

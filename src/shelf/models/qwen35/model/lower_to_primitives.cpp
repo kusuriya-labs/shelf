@@ -5,9 +5,9 @@
 #include <cstdint>
 #include <limits>
 
-#include <shelf/models/common/qwen_hybrid/gdn_geometry.h>
+#include <shelf/models/common/qwen_backbone/gdn/geometry.h>
 #include <shelf/models/common/qwen_hybrid/attention_geometry.h>
-#include <shelf/models/common/qwen_hybrid/gdn_lowering.h>
+#include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 #include <shelf/models/common/qwen_hybrid/attention_lowering.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
 #include <shelf/models/common/qwen_hybrid/block_lowering.h>
@@ -229,21 +229,21 @@ Status validate_gdn_shapes(
                          "invalid GDN convolution kernel", conv_kernel);
     if (!status.ok()) return status;
 
-    const QH::GdnGeometry geometry{
+    const ::shelf::qwen_backbone::GdnGeometry geometry{
         .key_heads = local_key_heads,
         .value_heads = local_value_heads,
         .key_head_dim = key_head_dim,
         .value_head_dim = value_head_dim,
         .conv_kernel = conv_kernel,
     };
-    const QH::GdnWeightView view{
+    const ::shelf::qwen_backbone::GdnWeightView view{
         .qkv = &weights.attn_in_proj_qkv,
         .z = &weights.attn_in_proj_z,
         .b = &weights.attn_in_proj_b,
         .a = &weights.attn_in_proj_a,
         .out = &weights.attn_out_proj,
     };
-    return QH::validate_gdn_geometry(geometry, hidden_size, view);
+    return ::shelf::qwen_backbone::validate_gdn_geometry(geometry, hidden_size, view);
 }
 
 Status validate_geometry(

@@ -157,6 +157,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   （`qwen_hybrid::weight_loader`）・共通 Looped アダプタ I/O（`qwen_hybrid::looped_adapter_io`）
   と共通 invariant 検証（`qwen_hybrid::weight_validation`）
   を持つ。具体的な family を参照しない。
+  GDN の geometry / lowering は `models/common/qwen_backbone/gdn/` が正本である。
   lowering の共有部品もここが持つ: 層の block emit（`emit_hybrid_block` = input norm →
   GDN / full attention → attention residual → post norm。FFN は各 family が自分の形を
   emit する）、model head の emit（`emit_hybrid_head` = output gather → final norm →

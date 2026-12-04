@@ -2,13 +2,18 @@
 
 #include <shelf/models/common/qwen_hybrid/attention_lowering.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
-#include <shelf/models/common/qwen_hybrid/gdn_lowering.h>
+#include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 
 #include <cstdint>
 #include <string>
 
 namespace shelf {
 namespace qwen_hybrid {
+
+using ::shelf::qwen_backbone::GdnLoweringGeometry;
+using ::shelf::qwen_backbone::GdnLoweringIndices;
+using ::shelf::qwen_backbone::GdnLoweringWeights;
+using ::shelf::qwen_backbone::emit_gdn;
 
 // One transformer block without its FFN: input layernorm, whichever attention the layer
 // carries (GDN or full attention), the attention residual, and the post-attention
