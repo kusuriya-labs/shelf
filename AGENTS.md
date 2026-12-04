@@ -10,7 +10,7 @@
 
 # worktree
 
-`<repo>/.worktrees/`
+`<repo>/worktrees/`
 
 に作成すること。
 

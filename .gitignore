@@ -11,7 +11,7 @@
 # Build Artifacts
 /build*/
 /Testing/
-/.worktrees/
+/worktrees/
 
 # Models (bare names also cover worktree symlinks)
 /models*
