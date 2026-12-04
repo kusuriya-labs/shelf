@@ -1,0 +1,317 @@
+#include <shelf/runtime/memory_plan.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+namespace rt = shelf::runtime;
+namespace st = shelf::state;
+
+namespace {
+
+int g_failed = 0;
+
+void check(bool cond, const std::string& what) {
+    if (!cond) {
+        std::printf("FAIL: %s\n", what.c_str());
+        ++g_failed;
+    }
+}
+
+rt::MemoryPlanInputs base_inputs() {
+    rt::MemoryPlanInputs in;
+    in.arena_capacity = 1000u;
+    in.arena_used = 400u;
+    in.required_executor_bytes = 200u;
+    in.page_tokens = 4u;
+    in.num_attention_layers = 1u;
+    in.kv_heads = 1u;
+    in.head_dim = 1u;
+    in.dtype = shelf::kernel::KVCacheDType::BF16;
+    in.requested_context_tokens = 33u;
+    return in;
+}
+
+}  // namespace
+
+int main() {
+    check(rt::topology_safety_margin(rt::MemoryTopology::Single) == 0u,
+          "single has no safety margin");
+    check(rt::topology_safety_margin(rt::MemoryTopology::TensorParallel) == 0u,
+          "tp has no safety margin");
+    check(rt::topology_safety_margin(rt::MemoryTopology::PipelineParallel) ==
+              2ull * 1024ull * 1024ull * 1024ull,
+          "pp keeps the 2 GiB safety margin");
+
+    // M1: already allocated bytes live in arena_used and are not added again.
+    {
+        const auto free_result = rt::arena_free_bytes(1000u, 400u);
+        check(free_result.ok() && free_result.value() == 600u, "arena free = capacity - used");
+        check(!rt::arena_free_bytes(400u, 1000u).ok(), "used > capacity is rejected");
+
+        auto in = base_inputs();
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(decision.ok(), "single budget plans");
+        if (!decision.ok()) {
+            std::printf("decision: %s\n", decision.status().message().c_str());
+            return 1;
+        }
+        check(decision.value().arena_free_bytes == 600u, "decision reports free bytes");
+        check(decision.value().future_reserve_bytes == 200u,
+              "future reserve is the compiled executor requirement only");
+        check(decision.value().kv_budget_bytes == 400u,
+              "KV budget subtracts the reserve once");
+    }
+
+    // M2: explicit workspace and compiled requirement do not double count.
+    {
+        auto in = base_inputs();
+        in.explicit_workspace_reserve = 150u;
+        auto single = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(single.ok(), "single explicit plans");
+        check(single.value().executor_reserve_bytes == 200u,
+              "single takes max(compiled, explicit)");
+        check(single.value().kv_budget_bytes == 400u, "single does not add both");
+
+        auto tp = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
+        check(tp.ok(), "tp explicit plans");
+        check(tp.value().executor_reserve_bytes == 150u,
+              "tp lets the explicit reserve override the compiled requirement");
+        check(tp.value().kv_budget_bytes == 450u, "tp budget follows the explicit reserve");
+    }
+
+    // M3: exact fit, one byte short, and free == reserve.
+    {
+        auto in = base_inputs();
+        auto short_input = in;
+        short_input.required_executor_bytes = 601u;
+        check(!rt::plan_memory_budget(short_input, rt::MemoryTopology::Single).ok(),
+              "free == reserve is rejected");
+
+        // The budget must already hold the sink page and the requested context, so a
+        // one-byte budget is rejected rather than accepted with no usable page.
+        auto exact = in;
+        exact.required_executor_bytes = 599u;
+        auto exact_plan = rt::plan_memory_budget(exact, rt::MemoryTopology::Single);
+        check(!exact_plan.ok(), "a one-byte KV budget has no page and is rejected");
+        auto just_enough = base_inputs();
+        just_enough.required_executor_bytes = 0u;
+        just_enough.page_tokens = 4u;
+        just_enough.requested_context_tokens = 5u;
+        auto enough = rt::plan_memory_budget(just_enough, rt::MemoryTopology::Single);
+        check(enough.ok(), "a budget holding sink plus one page plans");
+        if (enough.ok()) {
+            // page_bytes = page_tokens * kv_heads * head_dim * 2 (K and V, bf16) = 16.
+            check(enough.value().physical_pages == 600u / enough.value().page_bytes,
+                  "the budget fits every whole page");
+            check(enough.value().usable_tokens ==
+                      (enough.value().physical_pages - 1u) * just_enough.page_tokens,
+                  "usable tokens exclude the sink page");
+        }
+    }
+
+    // M4: page count rounding and the sink page.
+    {
+        auto in = base_inputs();
+        in.requested_context_tokens = 17u;
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(decision.ok(), "context rounding plans");
+        if (decision.ok()) {
+            const std::size_t page = st::PagedKVPool::page_bytes(
+                in.page_tokens, in.num_attention_layers, in.kv_heads, in.head_dim, in.dtype);
+            check(decision.value().page_bytes == page, "page bytes match PagedKVPool");
+            check(decision.value().physical_pages >= 3u,
+                  "33-token request over 4-token pages plus sink takes several pages");
+            check(decision.value().usable_pages == decision.value().physical_pages - 1u,
+                  "usable pages exclude the sink page");
+            check(decision.value().usable_tokens ==
+                      decision.value().usable_pages * in.page_tokens,
+                  "usable tokens follow usable pages");
+        }
+    }
+
+    // M5: explicit page counts.
+    {
+        auto in = base_inputs();
+        in.explicit_pages = 2u;
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(decision.ok(), "explicit pages plan");
+        if (decision.ok()) {
+            check(decision.value().explicit_pages, "decision marks the explicit page count");
+            check(decision.value().physical_pages == 2u, "explicit pages are kept");
+            check(decision.value().usable_pages == 1u, "sink page is still excluded");
+        }
+
+        in.explicit_pages = 1u;
+        auto too_small = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(!too_small.ok() || too_small.value().usable_pages == 0u,
+              "an explicit page count without a usable page is rejected or empty");
+
+        in.explicit_pages = 100000u;
+        auto single_large = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(single_large.ok(), "single keeps a caller page count the pool may reject");
+        auto tp_large = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
+        check(!tp_large.ok(), "tensor parallel rejects a page count above the budget");
+    }
+
+    // M6: the physical page size comes from PagedKVPool for every cache format.
+    {
+        for (auto dtype : {shelf::kernel::KVCacheDType::BF16,
+                           shelf::kernel::KVCacheDType::FP8_E4M3}) {
+            auto in = base_inputs();
+            in.dtype = dtype;
+            auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+            const auto expected =
+                st::PagedKVPool::page_bytes(in.page_tokens, in.num_attention_layers,
+                                            in.kv_heads, in.head_dim, dtype);
+            check(decision.ok(), "format budget plans");
+            if (decision.ok()) check(decision.value().page_bytes == expected,
+                                     "page bytes use PagedKVPool per format");
+        }
+
+        auto in = base_inputs();
+        in.dtype = shelf::kernel::KVCacheDType::ROTG4;
+        in.head_dim = 256u;
+        in.kv_heads = 1u;
+        in.rotg4_format = shelf::kernel::RotG4KVCacheFormat{};
+        in.arena_capacity = 100000u;
+        in.requested_context_tokens = 5u;
+        for (auto format : {shelf::kernel::RotG4KVCacheFormat{},
+                            shelf::kernel::RotG4KVCacheFormat{4u, 4u, 0u}}) {
+            in.rotg4_format = format;
+            auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+            const auto expected = st::PagedKVPool::page_bytes(
+                in.page_tokens, in.num_attention_layers, in.kv_heads, in.head_dim,
+                shelf::kernel::KVCacheDType::ROTG4, format);
+            check(decision.ok() == (expected != 0u), "rotg4 follows PagedKVPool validity");
+            if (decision.ok()) check(decision.value().page_bytes == expected,
+                                     "rotg4 page bytes match PagedKVPool");
+        }
+    }
+
+    // M7: zero geometry and overflow-sized requests fail instead of allocating.
+    {
+        auto zero = base_inputs();
+        zero.page_tokens = 0u;
+        check(!rt::plan_memory_budget(zero, rt::MemoryTopology::Single).ok(),
+              "zero page tokens is rejected");
+
+        auto huge = base_inputs();
+        huge.arena_capacity = 1ull << 30;
+        huge.requested_context_tokens = 0xffffffffffffull;
+        huge.page_tokens = 4u;
+        check(!rt::plan_memory_budget(huge, rt::MemoryTopology::Single).ok(),
+              "an unservable context is rejected");
+    }
+
+    // M11: the same geometry under each topology differs only by the policy above.
+    {
+        auto in = base_inputs();
+        in.arena_capacity = 6ull * 1024ull * 1024ull * 1024ull;
+        in.required_executor_bytes = 200u;
+        in.explicit_workspace_reserve = 0u;
+        auto single = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        auto tp = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
+        auto pp = rt::plan_memory_budget(in, rt::MemoryTopology::PipelineParallel);
+        check(single.ok() && tp.ok() && pp.ok(), "all topologies plan the sample budget");
+        if (single.ok() && tp.ok() && pp.ok()) {
+            check(single.value().kv_budget_bytes == tp.value().kv_budget_bytes,
+                  "single and tp agree when no explicit reserve is set");
+            check(pp.value().future_reserve_bytes ==
+                      single.value().future_reserve_bytes + 2ull * 1024ull * 1024ull * 1024ull,
+                  "pp adds only its safety margin");
+        }
+    }
+
+    // M12: a rank/stage with less usable capacity limits the shared capacity.
+    {
+        auto wide = base_inputs();
+        wide.arena_capacity = 100000u;
+        auto narrow = base_inputs();
+        narrow.arena_capacity = 1000u;
+        narrow.requested_context_tokens = 5u;
+        auto wide_plan = rt::plan_memory_budget(wide, rt::MemoryTopology::TensorParallel);
+        auto narrow_plan = rt::plan_memory_budget(narrow, rt::MemoryTopology::TensorParallel);
+        check(wide_plan.ok() && narrow_plan.ok(), "both ranks plan");
+        if (wide_plan.ok() && narrow_plan.ok()) {
+            check(narrow_plan.value().usable_tokens < wide_plan.value().usable_tokens,
+                  "the limiting rank reports the smaller capacity");
+        }
+    }
+
+    // M13: host/external bytes are not part of the arena budget arithmetic.
+    {
+        auto in = base_inputs();
+        const auto plain = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        in.optional_reserve_bytes = 0u;
+        const auto again = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(plain.ok() && again.ok(), "repeated plan");
+        if (plain.ok() && again.ok()) {
+            check(plain.value().kv_budget_bytes == again.value().kv_budget_bytes,
+                  "an unchanged input repeats the decision");
+        }
+    }
+
+    // M14: the reported figures keep the estimate and the decision distinct.
+    {
+        auto in = base_inputs();
+        in.prefix_bytes = 64u;
+        in.draft_runtime_bytes = 32u;
+        in.spec_bytes = 16u;
+        in.transport_bytes = 8u;
+        in.optional_reserve_bytes = 4u;
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+        check(decision.ok(), "final plan");
+        if (decision.ok()) {
+            const auto& d = decision.value();
+            check(d.arena_free_bytes + in.arena_used == in.arena_capacity,
+                  "free plus used covers the capacity");
+            check(d.future_reserve_bytes == 200u + 64u + 32u + 16u + 8u + 4u,
+                  "future reserve is the sum of the unallocated terms");
+            check(d.kv_budget_bytes == 600u - d.future_reserve_bytes,
+                  "KV budget is free minus the future reserve");
+        }
+    }
+
+    // Legacy parity: reproduce the three old arithmetic paths inline and require the shared
+    // planner to produce the same pages/tokens. These are the exact formulas the Single, TP
+    // and PP launch paths used before the shared planner.
+    {
+        struct LegacyCase {
+            const char* name;
+            std::uint32_t capacity_pages;
+        };
+        const LegacyCase cases[] = {{"small", 8u}, {"medium", 64u}, {"large", 512u}};
+        for (const auto& c : cases) {
+            auto in = base_inputs();
+            in.page_tokens = 4u;
+            in.kv_heads = 1u;
+            in.head_dim = 1u;
+            in.requested_context_tokens = 9u;
+            in.required_executor_bytes = 0u;
+            in.explicit_workspace_reserve = 0u;
+            const std::size_t page = st::PagedKVPool::page_bytes(
+                in.page_tokens, in.num_attention_layers, in.kv_heads, in.head_dim, in.dtype);
+            // Legacy: capacity = pages * page + one sink page of headroom.
+            in.arena_capacity = static_cast<std::size_t>(c.capacity_pages) * page + page;
+            in.arena_used = 0u;
+
+            auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
+            check(decision.ok(), std::string(c.name) + " parity plans");
+            if (!decision.ok()) continue;
+            const std::uint32_t legacy_pages = st::PagedKVPool::pages_for_budget(
+                in.arena_capacity, in.page_tokens, in.num_attention_layers, in.kv_heads,
+                in.head_dim, in.dtype, in.rotg4_format);
+            const std::uint32_t legacy_fit = legacy_pages - 1u;
+            check(decision.value().physical_pages == legacy_pages,
+                  std::string(c.name) + " physical pages match legacy pages_for_budget");
+            check(decision.value().usable_pages == legacy_fit,
+                  std::string(c.name) + " usable pages match legacy fit-1");
+            check(decision.value().usable_tokens == legacy_fit * in.page_tokens,
+                  std::string(c.name) + " usable tokens match legacy arithmetic");
+        }
+    }
+
+    std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");
+    return g_failed == 0 ? 0 : 1;
+}

@@ -13,6 +13,7 @@
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
+#include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
@@ -547,44 +548,32 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
             drafter_runtime_bytes += bytes;
         }
     }
-    const std::size_t reserved_bytes = base_reserve + state.config_.dflash2_coarse_bytes;
-    if (arena_free <= reserved_bytes) {
-        print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
-        return Status::insufficient_memory(
-            "arena has " + gpu::format_gib(arena_free) + " free after weights but the runtime "
-            "reserves " + gpu::format_gib(reserved_bytes)
-            + " for the prefix state and the drafter weights (raise "
-              "--arena-gib or lower --max-concurrent-requests)",
-            __FILE__, __LINE__);
-    }
-    const uint32_t pages_fit = state::PagedKVPool::pages_for_budget(
-        arena_free - reserved_bytes, state.config_.page_tokens, num_attn_layers,
-        kv_heads, head_dim, state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
 
-    if (pages_fit <= 1u) {
+    runtime::MemoryPlanInputs budget_inputs;
+    budget_inputs.arena_capacity = state.arena_->capacity();
+    budget_inputs.arena_used = state.arena_->used();
+    budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
+    budget_inputs.explicit_workspace_reserve =
+        state.config_.working_set_reserve_bytes;
+    budget_inputs.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
+    budget_inputs.draft_runtime_bytes = drafter_total_bytes;
+    budget_inputs.optional_reserve_bytes = state.config_.dflash2_coarse_bytes;
+    budget_inputs.page_tokens = state.config_.page_tokens;
+    budget_inputs.num_attention_layers = num_attn_layers;
+    budget_inputs.kv_heads = kv_heads;
+    budget_inputs.head_dim = head_dim;
+    budget_inputs.dtype = state.config_.kv_cache_dtype;
+    budget_inputs.rotg4_format = state.config_.rotg4_kv_format;
+    budget_inputs.requested_context_tokens = static_cast<uint64_t>(max_seq) + 1u;
+    auto budget_result =
+        runtime::plan_memory_budget(budget_inputs, runtime::MemoryTopology::Single);
+    if (!budget_result.ok()) {
         print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
-        return Status::insufficient_memory(
-            "arena budget cannot hold any KV page", __FILE__, __LINE__);
+        return budget_result.status();
     }
-    const uint32_t fit_pages = pages_fit - 1u;
-    const uint64_t single_request_tokens = static_cast<uint64_t>(max_seq) + 1u;
-    const uint32_t min_context_pages =
-        ceil_div(static_cast<uint32_t>(single_request_tokens), state.config_.page_tokens);
-    if (fit_pages < min_context_pages) {
-        const uint32_t max_supportable = fit_pages * state.config_.page_tokens - 1u;
-        print_memory_plan(make_plan(kv_required_bytes, max_seq + 1u));
-        return Status::insufficient_memory(
-            "the arena budget fits " + std::to_string(fit_pages * state.config_.page_tokens)
-            + " KV tokens but max_seq_len " + std::to_string(max_seq)
-            + " needs " + std::to_string(single_request_tokens)
-            + " (max supportable max_seq_len " + std::to_string(max_supportable)
-            + " with --arena-gib "
-            + std::to_string(state.startup_available_bytes_ / (1024ull * 1024ull * 1024ull))
-            + ")",
-            __FILE__, __LINE__);
-    }
-    const uint32_t physical_capacity_tokens = fit_pages * state.config_.page_tokens;
-    const uint32_t kv_pool_pages = fit_pages + 1u;
+    const runtime::MemoryBudgetDecision& budget = budget_result.value();
+    const uint32_t physical_capacity_tokens = budget.usable_tokens;
+    const uint32_t kv_pool_pages = budget.physical_pages;
 
     Status kv_status = create_kv_pool(kv_pool_pages);
     if (!kv_status.ok()) return kv_status;

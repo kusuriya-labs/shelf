@@ -11,6 +11,7 @@
 #include <shelf/runtime/dflash2/proposal_shard.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor_footprint.h>
+#include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/prefix_cache.h>
 
@@ -315,37 +316,28 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
                 "--working-set-reserve-gib)",
             __FILE__, __LINE__);
     }
-    const std::uint32_t pages_fit = PagedKVPool::pages_for_budget(
-        arena_free_now - reserved, config.page_tokens, attention_layers,
-        local_kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
-    if (config.kv_pool_pages > pages_fit) {
-        return Status::insufficient_memory("requested TP KV pool exceeds arena budget", __FILE__, __LINE__);
-    }
-    if (pages_fit <= 1u) {
-        return Status::insufficient_memory(
-            "tp rank arena cannot hold any KV page after reserving the working set",
-            __FILE__, __LINE__);
-    }
-    const std::uint32_t fit_pages = pages_fit - 1u;
-    const std::uint64_t single_request_tokens =
+    MemoryPlanInputs budget_inputs;
+    budget_inputs.arena_capacity = rank->arena_->capacity();
+    budget_inputs.arena_used = rank->arena_->used();
+    budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
+    budget_inputs.explicit_workspace_reserve = config.working_set_reserve_bytes;
+    budget_inputs.prefix_bytes = plan.prefix;
+    budget_inputs.draft_runtime_bytes = plan.drafter_runtime;
+    budget_inputs.page_tokens = config.page_tokens;
+    budget_inputs.num_attention_layers = attention_layers;
+    budget_inputs.kv_heads = local_kv_heads;
+    budget_inputs.head_dim = head_dim;
+    budget_inputs.dtype = config.kv_cache_dtype;
+    budget_inputs.rotg4_format = config.rotg4_kv_format;
+    budget_inputs.explicit_pages = config.kv_pool_pages;
+    budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
-    const std::uint32_t required_pages =
-        ceil_div(static_cast<std::uint32_t>(single_request_tokens), config.page_tokens);
-    if (fit_pages < required_pages) {
-        const std::uint32_t max_supportable =
-            fit_pages * config.page_tokens - 1u;
-        return Status::insufficient_memory(
-            "tp rank arena fits " +
-                std::to_string(fit_pages * config.page_tokens) +
-                " KV tokens but max_seq_len " + std::to_string(config.max_seq_len) +
-                " needs " + std::to_string(single_request_tokens) +
-                " (max supportable max_seq_len " + std::to_string(max_supportable) +
-                ")",
-            __FILE__, __LINE__);
-    }
-    const std::uint32_t kv_pool_pages =
-        config.kv_pool_pages != 0u ? config.kv_pool_pages : fit_pages + 1u;
-    plan.kv_tokens = (kv_pool_pages - 1u) * config.page_tokens;
+    auto budget_result =
+        plan_memory_budget(budget_inputs, MemoryTopology::TensorParallel);
+    if (!budget_result.ok()) return budget_result.status();
+    const MemoryBudgetDecision& budget = budget_result.value();
+    const std::uint32_t kv_pool_pages = budget.physical_pages;
+    plan.kv_tokens = budget.usable_tokens;
 
     auto kv_result = PagedKVPool::create(
         arena, kv_pool_pages, config.page_tokens, attention_layers,

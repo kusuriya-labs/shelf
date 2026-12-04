@@ -5,6 +5,7 @@
 #include <shelf/core/memory/size_format.h>
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/executor_footprint.h>
+#include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/weights/weight_bytes.h>
 #include <shelf/runtime/execution/row_bucket.h>
@@ -154,38 +155,24 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
             __FILE__, __LINE__);
     }
 
-    std::uint32_t kv_pool_pages = config.kv_pool_pages;
-    if (kv_pool_pages == 0u) {
-        constexpr std::size_t kKvSafetyBytes = 2ull * 1024ull * 1024ull * 1024ull;
-        const std::size_t base_budget = arena_free_now > reserved + kKvSafetyBytes
-            ? arena_free_now - reserved - kKvSafetyBytes
-            : 0u;
-        const std::uint32_t pages_fit = PagedKVPool::pages_for_budget(
-            base_budget, config.page_tokens, attention_layers, kv_heads,
-            head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
-        if (pages_fit <= 1u) {
-            return Status::insufficient_memory(
-                "pipeline stage arena cannot hold any KV page", __FILE__, __LINE__);
-        }
-        const std::uint32_t fit_pages = pages_fit - 1u;
-        const std::uint64_t single_request_tokens =
-            static_cast<std::uint64_t>(config.max_seq_len) + 1u;
-        const std::uint32_t required_pages =
-            ceil_div(static_cast<std::uint32_t>(single_request_tokens), config.page_tokens);
-        if (fit_pages < required_pages) {
-            const std::uint32_t max_supportable =
-                fit_pages * config.page_tokens - 1u;
-            return Status::insufficient_memory(
-                "pipeline stage arena fits " +
-                    std::to_string(fit_pages * config.page_tokens) +
-                    " KV tokens but max_seq_len " + std::to_string(config.max_seq_len) +
-                    " needs " + std::to_string(single_request_tokens) +
-                    " (max supportable max_seq_len " +
-                    std::to_string(max_supportable) + ")",
-                __FILE__, __LINE__);
-        }
-        kv_pool_pages = fit_pages + 1u;
-    }
+    MemoryPlanInputs budget_inputs;
+    budget_inputs.arena_capacity = stage->arena_->capacity();
+    budget_inputs.arena_used = stage->arena_->used();
+    budget_inputs.required_executor_bytes = exec_plan.arena_bytes;
+    budget_inputs.explicit_workspace_reserve = config.working_set_reserve_bytes;
+    budget_inputs.page_tokens = config.page_tokens;
+    budget_inputs.num_attention_layers = attention_layers;
+    budget_inputs.kv_heads = kv_heads;
+    budget_inputs.head_dim = head_dim;
+    budget_inputs.dtype = config.kv_cache_dtype;
+    budget_inputs.rotg4_format = config.rotg4_kv_format;
+    budget_inputs.explicit_pages = config.kv_pool_pages;
+    budget_inputs.requested_context_tokens =
+        static_cast<std::uint64_t>(config.max_seq_len) + 1u;
+    auto budget_result =
+        plan_memory_budget(budget_inputs, MemoryTopology::PipelineParallel);
+    if (!budget_result.ok()) return budget_result.status();
+    const std::uint32_t kv_pool_pages = budget_result.value().physical_pages;
     auto kv_result = PagedKVPool::create(
         *stage->arena_, kv_pool_pages, config.page_tokens, attention_layers,
         kv_heads, head_dim, config.kv_cache_dtype, config.rotg4_kv_format);

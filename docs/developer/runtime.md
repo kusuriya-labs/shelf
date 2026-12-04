@@ -235,6 +235,22 @@ MEMORY_PLAN tp rank 0 executor footprint: 1.16 GiB (reserve 2.06 GiB)
 `DFLASH2_WEIGHT_ARENA_BYTES` は serve 時に drafter 重みが入った実測増分であり、
 `draft weights` の見積（safetensors 合計）と対応させる。
 
+KV の予算決定は `runtime/memory_plan.h` の純粋関数 `plan_memory_budget` が行う。
+`MemoryPlanInputs` は snapshot 時点の `arena_capacity` / `arena_used`、compile 済みの
+`required_executor_bytes`、未割当の prefix / draft / spec / transport / optional reserve、
+KV geometry、明示 pages、要求 context を持つ。`MemoryBudgetDecision` は free、将来予約、
+KV budget、page 数、usable pages / tokens を返す。すでに `arena_used` に含まれる領域を
+再度 reserve に足さない。
+
+トポロジ差は `MemoryTopology` の policy だけで表現する。single は明示 workspace と
+compile 済み必要量の大きい方を使い、TP/PP は明示値を優先する。PP だけが
+2 GiB の KV safety margin を持つ。single と PP は明示 page 数をそのまま使い、
+TP だけが budget を超える page 数を拒否する。
+
+```cpp
+auto decision = shelf::runtime::plan_memory_budget(inputs, topology);
+```
+
 auto で `required` が `available` を超えるときは、`runtime workspace` を
 KV と drafter を引いた残りへ縮小する。128 MiB を下回る場合は model load 前に
 `insufficient_memory` で失敗する。prefix cache は KV を予約せず active KV pool の

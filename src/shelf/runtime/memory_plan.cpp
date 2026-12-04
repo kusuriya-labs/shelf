@@ -1,0 +1,113 @@
+#include <shelf/runtime/memory_plan.h>
+
+#include <algorithm>
+#include <string>
+
+namespace shelf {
+namespace runtime {
+
+namespace {
+
+constexpr std::size_t kPipelineKvSafetyBytes = 2ull * 1024ull * 1024ull * 1024ull;
+
+std::uint64_t ceil_div_u64(std::uint64_t value, std::uint64_t divisor) {
+    return divisor == 0u ? 0u : (value + divisor - 1u) / divisor;
+}
+
+}  // namespace
+
+std::size_t topology_safety_margin(MemoryTopology topology) noexcept {
+    return topology == MemoryTopology::PipelineParallel ? kPipelineKvSafetyBytes : 0u;
+}
+
+Result<std::size_t> arena_free_bytes(std::size_t capacity, std::size_t used) noexcept {
+    if (used > capacity) {
+        return Status::invalid_argument("arena used exceeds capacity", __FILE__, __LINE__);
+    }
+    return capacity - used;
+}
+
+Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
+                                                MemoryTopology topology) {
+    auto free_result = arena_free_bytes(inputs.arena_capacity, inputs.arena_used);
+    if (!free_result.ok()) return free_result.status();
+    const std::size_t free_bytes = free_result.value();
+
+    MemoryBudgetDecision decision;
+    decision.arena_free_bytes = free_bytes;
+
+    // The executor requirement is the compiled plan. TP/PP let an explicit reserve override
+    // it; Single keeps the larger of the two. That difference exists today and is preserved.
+    if (inputs.explicit_workspace_reserve != 0u) {
+        decision.executor_reserve_bytes =
+            topology == MemoryTopology::Single
+                ? std::max(inputs.required_executor_bytes,
+                           inputs.explicit_workspace_reserve)
+                : inputs.explicit_workspace_reserve;
+    } else {
+        decision.executor_reserve_bytes = inputs.required_executor_bytes;
+    }
+
+    const std::size_t safety = inputs.use_topology_safety_margin
+        ? (inputs.safety_margin_bytes != 0u ? inputs.safety_margin_bytes
+                                            : topology_safety_margin(topology))
+        : inputs.safety_margin_bytes;
+
+    decision.future_reserve_bytes = decision.executor_reserve_bytes + inputs.prefix_bytes +
+        inputs.draft_runtime_bytes + inputs.spec_bytes + inputs.transport_bytes +
+        inputs.optional_reserve_bytes + safety;
+
+    if (free_bytes <= decision.future_reserve_bytes) {
+        return Status::insufficient_memory(
+            "arena has less free space than the runtime reserves", __FILE__, __LINE__);
+    }
+    decision.kv_budget_bytes = free_bytes - decision.future_reserve_bytes;
+
+    decision.page_bytes = state::PagedKVPool::page_bytes(
+        inputs.page_tokens, inputs.num_attention_layers, inputs.kv_heads, inputs.head_dim,
+        inputs.dtype, inputs.rotg4_format);
+    if (decision.page_bytes == 0u) {
+        return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
+    }
+
+    const std::uint32_t pages_fit = state::PagedKVPool::pages_for_budget(
+        decision.kv_budget_bytes, inputs.page_tokens, inputs.num_attention_layers,
+        inputs.kv_heads, inputs.head_dim, inputs.dtype, inputs.rotg4_format);
+    if (pages_fit <= 1u) {
+        return Status::insufficient_memory("arena budget cannot hold any KV page", __FILE__,
+                                           __LINE__);
+    }
+
+    // The sink page is not usable KV. `pages_fit` counts physical pages, so one is taken out.
+    const std::uint32_t fit_usable = pages_fit - 1u;
+    const std::uint64_t requested = inputs.requested_context_tokens;
+    const std::uint64_t required_pages = ceil_div_u64(requested, inputs.page_tokens);
+    if (static_cast<std::uint64_t>(fit_usable) < required_pages) {
+        return Status::insufficient_memory(
+            "the arena budget fits " +
+                std::to_string(static_cast<std::uint64_t>(fit_usable) * inputs.page_tokens) +
+                " KV tokens but the request needs " + std::to_string(requested),
+            __FILE__, __LINE__);
+    }
+
+    if (inputs.explicit_pages != 0u) {
+        // Only the tensor-parallel launch path validated a requested page count against the
+        // budget. Single and pipeline-parallel kept the caller's count as-is, so a count the
+        // budget cannot hold is left to the pool allocation to reject.
+        if (topology == MemoryTopology::TensorParallel && inputs.explicit_pages > pages_fit) {
+            return Status::insufficient_memory("requested KV page count exceeds the budget",
+                                               __FILE__, __LINE__);
+        }
+        decision.explicit_pages = true;
+        decision.physical_pages = inputs.explicit_pages;
+    } else {
+        decision.physical_pages = pages_fit;
+    }
+    decision.usable_pages =
+        decision.physical_pages > 0u ? decision.physical_pages - 1u : 0u;
+    decision.usable_tokens = decision.usable_pages * inputs.page_tokens;
+    return decision;
+}
+
+}  // namespace runtime
+}  // namespace shelf
