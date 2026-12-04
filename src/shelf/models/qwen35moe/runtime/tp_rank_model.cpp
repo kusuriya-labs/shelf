@@ -172,7 +172,7 @@ private:
     std::shared_ptr<shelf::moe::ExpertCache> cache_;
 };
 
-Result<shelf::runtime::ModelDefinition> plan_executor_impl(
+Result<shelf::runtime::ModelDefinition> build_definition_impl(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
     const shelf::runtime::ExecutorConfig& config) {
     std::uint32_t tp_size = 1u;
@@ -307,13 +307,13 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
 Result<shelf::runtime::ModelDefinition> build_moe_model_definition(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
     const shelf::runtime::ExecutorConfig& config) {
-    return plan_executor_impl(model, max_sequences, config);
+    return build_definition_impl(model, max_sequences, config);
 }
 
 Result<shelf::runtime::ExecutorPlan> plan_moe_model_executor(
     const Qwen35MoeModel& model, std::uint32_t max_sequences,
     const shelf::runtime::ExecutorConfig& config) {
-    auto definition = plan_executor_impl(model, max_sequences, config);
+    auto definition = build_definition_impl(model, max_sequences, config);
     if (!definition.ok()) return definition.status();
     return shelf::runtime::plan_executor(std::move(definition.release()), max_sequences);
 }
