@@ -85,7 +85,7 @@ struct Activation {
         scales.resize(k / 128);
     }
 
-    void prepare(Matrix m, const float* input) {
+    void prepare(Matrix m, const float* input, bool hy4) {
         const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
         for (unsigned k = 0; k < m.k; k += 128) {
             alignas(32) float values[128];
@@ -104,8 +104,10 @@ struct Activation {
             const float scale = _mm_cvtss_f32(peak4) / 127.f;
             scales[k / 128] = scale;
             const auto inv = _mm_set1_ps(scale > 0 ? 1.f / scale : 0.f);
+            const auto divisor = _mm_set1_ps(scale > 0 ? scale : 1.f);
             for (int j = 0; j < 128; j += 4) {
-                auto q = _mm_cvtps_epi32(_mm_mul_ps(_mm_load_ps(values + j), inv));
+                const auto v = _mm_load_ps(values + j);
+                auto q = _mm_cvtps_epi32(hy4 ? _mm_div_ps(v, divisor) : _mm_mul_ps(v, inv));
                 auto q16 = _mm_packs_epi32(q, q);
                 packed[(k + j) / 4] = _mm_cvtsi128_si32(_mm_packs_epi16(q16, q16));
             }
@@ -190,9 +192,24 @@ inline void prefetch_weights(const uint32_t* tile, const uint32_t* end) {
         _mm_prefetch(ahead + offset, _MM_HINT_T0);
 }
 
+void finish_projection(Matrix m, unsigned rows, float* out, unsigned n, float* y, bool hy4) {
+    const __m256 step = _mm256_set1_ps(hy4 ? kInvSqrt128 : kInvSqrt128 * kExl3Int8GridStep);
+    for (unsigned r = 0; r < rows; ++r) {
+        float* yr = y + size_t(r) * 128;
+        if (hy4) {
+            for (unsigned j = 0; j < 128; j += 8)
+                _mm256_storeu_ps(yr + j, _mm256_mul_ps(_mm256_loadu_ps(yr + j), _mm256_set1_ps(kExl3Int8GridStep)));
+        }
+        hadamard_128_avx2(yr);
+        for (int j = 0; j < 128; j += 8)
+            _mm256_storeu_ps(out + size_t(r) * m.n + n + j,
+                             bf16(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(yr + j), step), half8(m.svh + n + j))));
+    }
+}
+
 // 1 タスク = 1 エキスパート × 出力 128 列。16 列タイル（4bit で 20 KiB）を L1 に置いたまま全行グループへ再利用する。
 template <int bits, bool single>
-void project_block(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y) {
+void project_block(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y, bool hy4) {
     const auto* end = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(m.n) * m.k * bits / 32;
     for (unsigned nt = n / 16; nt < (n + 128) / 16; ++nt) {
         const auto* base = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(nt) * (m.k / 16) * 8 * bits;
@@ -221,19 +238,12 @@ void project_block(Matrix m, const Activation* x, unsigned rows, float* out, uns
                     _mm256_storeu_ps(y + size_t(r0 + r) * 128 + nt * 16 - n + h * 8, sum[r][h]);
         }
     }
-    const __m256 step = _mm256_set1_ps(kInvSqrt128 * kExl3Int8GridStep);
-    for (unsigned r = 0; r < (single ? 1 : rows); ++r) {
-        float* yr = y + size_t(r) * 128;
-        hadamard_128_avx2(yr);
-        for (int j = 0; j < 128; j += 8)
-            _mm256_storeu_ps(out + size_t(r) * m.n + n + j,
-                             bf16(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(yr + j), step), half8(m.svh + n + j))));
-    }
+    finish_projection(m, rows, out, n, y, hy4);
 }
 
 // 9 行以上のバッチは 16 列 × 128 K の重みを 1 回だけ復号して L1 に置き、全行グループで再利用する。
 template <int bits>
-void project_wide(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y) {
+void project_wide(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y, bool hy4) {
     __m256i q[8][4][2], a[8][4][2];
     const auto* end = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(m.n) * m.k * bits / 32;
     for (unsigned nt = n / 16; nt < (n + 128) / 16; ++nt) {
@@ -272,31 +282,24 @@ void project_wide(Matrix m, const Activation* x, unsigned rows, float* out, unsi
             }
         }
     }
-    const __m256 step = _mm256_set1_ps(kInvSqrt128 * kExl3Int8GridStep);
-    for (unsigned r = 0; r < rows; ++r) {
-        float* yr = y + size_t(r) * 128;
-        hadamard_128_avx2(yr);
-        for (int j = 0; j < 128; j += 8)
-            _mm256_storeu_ps(out + size_t(r) * m.n + n + j,
-                             bf16(_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(yr + j), step), half8(m.svh + n + j))));
-    }
+    finish_projection(m, rows, out, n, y, hy4);
 }
 
-void project(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y) {
+void project(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y, bool hy4) {
     if (m.bits == 4) {
         if (rows == 1)
-            project_block<4, true>(m, x, rows, out, n, y);
+            project_block<4, true>(m, x, rows, out, n, y, hy4);
         else if (rows <= kRowGroup)
-            project_block<4, false>(m, x, rows, out, n, y);
+            project_block<4, false>(m, x, rows, out, n, y, hy4);
         else
-            project_wide<4>(m, x, rows, out, n, y);
+            project_wide<4>(m, x, rows, out, n, y, hy4);
     } else {
         if (rows == 1)
-            project_block<3, true>(m, x, rows, out, n, y);
+            project_block<3, true>(m, x, rows, out, n, y, hy4);
         else if (rows <= kRowGroup)
-            project_block<3, false>(m, x, rows, out, n, y);
+            project_block<3, false>(m, x, rows, out, n, y, hy4);
         else
-            project_wide<3>(m, x, rows, out, n, y);
+            project_wide<3>(m, x, rows, out, n, y, hy4);
     }
 }
 
@@ -339,6 +342,9 @@ struct Engine::Impl {
     const Route* routes = nullptr;
     const uint16_t* input = nullptr;
     float* output = nullptr;
+    uint16_t* weighted_picks = nullptr;
+    unsigned top_k = 0;
+    float swiglu_limit = 0.f;
     unsigned count = 0, tokens = 0, h = 0, f = 0, hb = 0, fb = 0;
     unsigned end_prep = 0, end_gate_up = 0, end_swiglu = 0, end_down = 0, end_reduce = 0, reduce_units = 0;
     std::vector<Batch> batches;
@@ -437,8 +443,8 @@ struct Engine::Impl {
                                                   _mm256_cvtepu16_epi32(_mm_loadu_si128(
                                                       reinterpret_cast<const __m128i*>(src + j))),
                                                   16)));
-                x_gate[i].prepare(b.expert.gate, row);
-                x_up[i].prepare(b.expert.up, row);
+                x_gate[i].prepare(b.expert.gate, row, swiglu_limit > 0.f);
+                x_up[i].prepare(b.expert.up, row, swiglu_limit > 0.f);
                 prepared[route_batch[i]].fetch_add(1, std::memory_order_release);
             } else if (t < end_gate_up) {
                 const unsigned j = t - end_prep, bi = j / (2 * fb), r = j % (2 * fb);
@@ -447,7 +453,7 @@ struct Engine::Impl {
                 const bool is_gate = r < fb;
                 project(is_gate ? b.expert.gate : b.expert.up, (is_gate ? x_gate : x_up).data() + b.begin,
                         b.count, (is_gate ? gate : up).data() + size_t(b.begin) * f, r % fb * 128,
-                        scratch[worker].data());
+                        scratch[worker].data(), swiglu_limit > 0.f);
                 projected[bi].fetch_add(1, std::memory_order_release);
             } else if (t < end_swiglu) {
                 const unsigned i = t - end_gate_up, bi = route_batch[i];
@@ -455,16 +461,24 @@ struct Engine::Impl {
                 float* row = scratch[worker].data();
                 const float* g = gate.data() + size_t(i) * f;
                 const float* u = up.data() + size_t(i) * f;
-                for (unsigned j = 0; j < f; ++j)
-                    row[j] = bf16((g[j] / (1.f + std::exp(-g[j]))) * u[j]);
-                x_down[i].prepare(batches[bi].expert.down, row);
+                if (swiglu_limit > 0.f) {
+                    for (unsigned j = 0; j < f; ++j) {
+                        const float gc = std::min(bf16(g[j]), swiglu_limit);
+                        const float uc = std::clamp(bf16(u[j]), -swiglu_limit, swiglu_limit);
+                        row[j] = bf16(bf16(gc / (1.f + std::exp(-gc))) * uc);
+                    }
+                } else {
+                    for (unsigned j = 0; j < f; ++j)
+                        row[j] = bf16((g[j] / (1.f + std::exp(-g[j]))) * u[j]);
+                }
+                x_down[i].prepare(batches[bi].expert.down, row, swiglu_limit > 0.f);
                 activated[bi].fetch_add(1, std::memory_order_release);
             } else if (t < end_down) {
                 const unsigned j = t - end_swiglu, bi = j / hb;
                 const auto& b = batches[bi];
                 wait_for(activated[bi], b.count);
                 project(b.expert.down, x_down.data() + b.begin, b.count, down.data() + size_t(b.begin) * h,
-                        j % hb * 128, scratch[worker].data());
+                        j % hb * 128, scratch[worker].data(), swiglu_limit > 0.f);
                 down_done.fetch_add(1, std::memory_order_release);
             } else {
                 wait_for(down_done, end_down - end_swiglu);
@@ -474,6 +488,17 @@ struct Engine::Impl {
                 for (unsigned u = first; u < last; ++u) {
                     const unsigned token = u / hb, col = u % hb * 128;
                     float* y = output + size_t(token) * h + col;
+                    if (weighted_picks) {
+                        for (unsigned p = token_begin[token]; p < token_begin[token + 1]; ++p) {
+                            const unsigned i = token_routes[p];
+                            const Route& route = routes[i];
+                            auto* dest = weighted_picks + (size_t(token) * top_k + route.pick) * h + col;
+                            const float* d = down.data() + size_t(i) * h + col;
+                            for (unsigned j = 0; j < 128; ++j)
+                                dest[j] = std::bit_cast<uint32_t>(bf16(route.weight * d[j])) >> 16;
+                        }
+                        continue;
+                    }
                     __m256 acc[16];
                     for (auto& a : acc)
                         a = _mm256_setzero_ps();
@@ -497,7 +522,8 @@ Engine::~Engine() = default;
 unsigned Engine::threads() const { return impl_->threads; }
 
 Status Engine::run(const Expert& planes, unsigned expert_count, const Route* routes, unsigned count,
-                   const uint16_t* input, unsigned tokens, float* output) {
+                   const uint16_t* input, unsigned tokens, float* output, float swiglu_limit,
+                   uint16_t* weighted_picks, unsigned top_k) {
     auto& w = *impl_;
     unsigned h = planes.gate.k, f = planes.gate.n;
     const auto valid = [](const Matrix& m) {
@@ -509,7 +535,7 @@ Status Engine::run(const Expert& planes, unsigned expert_count, const Route* rou
         planes.down.n != h)
         return Status::invalid_argument("CPU MoE expert geometry or buffer", __FILE__, __LINE__);
     for (unsigned i = 0; i < count; ++i)
-        if (routes[i].expert >= expert_count || routes[i].token >= tokens ||
+        if (routes[i].expert >= expert_count || routes[i].token >= tokens || (weighted_picks && routes[i].pick >= top_k) ||
             (i && routes[i].expert < routes[i - 1].expert))
             return Status::out_of_range("CPU MoE route", __FILE__, __LINE__);
     if (!count) {
@@ -561,6 +587,9 @@ Status Engine::run(const Expert& planes, unsigned expert_count, const Route* rou
     w.routes = routes;
     w.input = input;
     w.output = output;
+    w.weighted_picks = weighted_picks;
+    w.top_k = top_k;
+    w.swiglu_limit = swiglu_limit;
     w.count = count;
     w.tokens = tokens;
     w.h = h;

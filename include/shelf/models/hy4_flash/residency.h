@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/inference/execution/cpu_moe.h>
 #include <shelf/models/hy4_flash/moe_graph_plan.h>
 #include <shelf/models/hy4_flash/checkpoint.h>
 #include <shelf/models/hy4_flash/sync.h>
@@ -87,6 +88,17 @@ struct Residency {
     bool adaptive_draft = false;
     bool index_wmma = true;
     bool persistent_moe = false;
+    bool nmajor = false;
+    std::unique_ptr<execution::CpuMoe> cpu_moe;
+    struct HostExpertLayer {
+        void *host = nullptr;
+        void *device = nullptr;
+        size_t bytes = 0;
+        bool registered = false;
+        std::array<cpu_moe::Matrix, 3> planes{};
+        std::array<std::array<Hy4ExpertProjection, 3>, 512> gpu_entries{};
+    };
+    std::vector<HostExpertLayer> host_expert_layers;
     std::array<std::vector<std::array<int, 42>>, 4> sparse_last;
     size_t prefill_rows() const { return std::min(tokens, size_t(tp_size > 1 ? tp_prefill_rows : max_prefill_chunk)); }
     int moe_group(int rank) const { return tp_size == 4 ? rank : rank / tp_size; }

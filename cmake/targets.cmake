@@ -16,6 +16,26 @@ add_library(shelf_cpu_moe STATIC src/shelf/kernels/cpu/moe.cpp)
 target_link_libraries(shelf_cpu_moe PUBLIC shelf_core)
 target_compile_options(shelf_cpu_moe PRIVATE -mavx2 -mfma -mf16c)
 
+# Reference quantizers (pure CPU math; independent of model_format).
+add_library(shelf_quant_reference STATIC
+    src/shelf/quantization/codec/e4m3.cpp
+    src/shelf/quantization/codec/ue4m3.cpp
+    src/shelf/quantization/fp8/fp8.cpp
+    src/shelf/quantization/fp8/fp8_native.cpp
+    src/shelf/quantization/mxfp4/mxfp4.cpp
+    src/shelf/quantization/mxfp4/mxfp4_native.cpp
+    src/shelf/quantization/exl3/exl3.cpp
+    src/shelf/quantization/exl3/exl3_int8.cpp
+)
+set_source_files_properties(
+    src/shelf/quantization/fp8/fp8.cpp
+    src/shelf/quantization/fp8/fp8_native.cpp
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+target_compile_features(shelf_quant_reference PRIVATE cxx_std_20)
+target_include_directories(shelf_quant_reference PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_quant_reference PUBLIC shelf_core)
+target_compile_options(shelf_quant_reference PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 # GPU abstraction.
 add_library(shelf_gpu STATIC
     src/shelf/core/memory/tensor.cpp
@@ -59,6 +79,19 @@ set_target_properties(shelf_hy4_flash PROPERTIES HIP_ARCHITECTURES gfx1201)
 shelf_set_rocm_rpath(shelf_hy4_flash)
 set_property(TARGET shelf_hy4_flash APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
 
+add_library(shelf_cpu_moe_doorbell STATIC src/shelf/kernels/fused/moe/cpu_doorbell.hip)
+target_compile_features(shelf_cpu_moe_doorbell PRIVATE cxx_std_20)
+target_include_directories(shelf_cpu_moe_doorbell PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_cpu_moe_doorbell PUBLIC shelf_core shelf_gpu)
+target_compile_options(shelf_cpu_moe_doorbell PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+shelf_set_hip_archs(shelf_cpu_moe_doorbell)
+
+add_library(shelf_cpu_moe_runtime STATIC src/shelf/inference/execution/cpu_moe.cpp)
+target_compile_features(shelf_cpu_moe_runtime PRIVATE cxx_std_20)
+target_include_directories(shelf_cpu_moe_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_cpu_moe_runtime PUBLIC shelf_core shelf_cpu_moe shelf_cpu_moe_doorbell shelf_gpu)
+target_compile_options(shelf_cpu_moe_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/checkpoint.cpp
     src/shelf/models/hy4_flash/graph.cpp
@@ -72,7 +105,7 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash)
+target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_cpu_moe_runtime shelf_quant_reference)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES gfx1201)
 
 if(SHELF_HY4_ONLY)
@@ -186,7 +219,6 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/looped_qwen.hip
     src/shelf/kernels/fused/kv_append_rotg4.hip
     src/shelf/kernels/fused/moe/combine.hip
-    src/shelf/kernels/fused/moe/cpu_doorbell.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/plamo3/megakernel.hip
     src/shelf/kernels/fused/hunyuan_dense/decode.hip
@@ -202,7 +234,7 @@ add_library(shelf_kernels_fused STATIC ${SHELF_FUSED_KERNEL_SOURCES})
 target_compile_features(shelf_kernels_fused PRIVATE cxx_std_20)
 target_include_directories(shelf_kernels_fused PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(shelf_kernels_fused PUBLIC shelf_core shelf_gpu)
+target_link_libraries(shelf_kernels_fused PUBLIC shelf_core shelf_gpu shelf_cpu_moe_doorbell)
 target_compile_options(shelf_kernels_fused PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_kernels_fused)
 
@@ -390,7 +422,6 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/kv_append_dispatch.hip
     src/shelf/inference/execution/kv_calib_dump.cpp
     src/shelf/inference/execution/linear_input_dump.cpp
-    src/shelf/inference/execution/cpu_moe.cpp
     src/shelf/inference/execution/moe_dispatch.hip
     src/shelf/inference/execution/hyper_connection_dispatch.hip
     src/shelf/inference/execution/looped_qwen_dispatch.hip
@@ -410,7 +441,7 @@ add_library(shelf_inference_execution STATIC
 target_compile_features(shelf_inference_execution PRIVATE cxx_std_20)
 target_include_directories(shelf_inference_execution PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 find_library(SHELF_HIPBLASLT_LIBRARY NAMES hipblaslt PATHS "${SHELF_ROCM_ROOT}/lib" NO_DEFAULT_PATH)
-target_link_libraries(shelf_inference_execution PUBLIC shelf_core shelf_cpu_moe shelf_gpu shelf_runtime shelf_inference_state shelf_inference_scheduling shelf_kernels_optimized shelf_kernels_correctness shelf_quant_reference)
+target_link_libraries(shelf_inference_execution PUBLIC shelf_core shelf_cpu_moe shelf_cpu_moe_runtime shelf_gpu shelf_runtime shelf_inference_state shelf_inference_scheduling shelf_kernels_optimized shelf_kernels_correctness shelf_quant_reference)
 if(SHELF_HIPBLASLT_LIBRARY)
     target_link_libraries(shelf_inference_execution PUBLIC "${SHELF_HIPBLASLT_LIBRARY}")
 else()
@@ -673,27 +704,6 @@ target_include_directories(shelf_quant_bundle PRIVATE "${CMAKE_CURRENT_SOURCE_DI
 target_include_directories(shelf_quant_bundle SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
 target_link_libraries(shelf_quant_bundle PUBLIC shelf_quant_format shelf_io)
 target_compile_options(shelf_quant_bundle PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
-
-# Reference quantizers (pure CPU math; independent of model_format).
-add_library(shelf_quant_reference STATIC
-    src/shelf/quantization/codec/e4m3.cpp
-    src/shelf/quantization/codec/ue4m3.cpp
-    src/shelf/quantization/fp8/fp8.cpp
-    src/shelf/quantization/fp8/fp8_native.cpp
-    src/shelf/quantization/mxfp4/mxfp4.cpp
-    src/shelf/quantization/mxfp4/mxfp4_native.cpp
-    src/shelf/quantization/exl3/exl3.cpp
-    src/shelf/quantization/exl3/exl3_int8.cpp
-)
-set_source_files_properties(
-    src/shelf/quantization/fp8/fp8.cpp
-    src/shelf/quantization/fp8/fp8_native.cpp
-    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-target_compile_features(shelf_quant_reference PRIVATE cxx_std_20)
-target_include_directories(shelf_quant_reference PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(shelf_quant_reference PUBLIC shelf_core)
-target_compile_options(shelf_quant_reference PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
-
 
 add_library(shelf_quant_ngram STATIC src/shelf/quantization/ngram/ngram.cpp)
 target_compile_features(shelf_quant_ngram PRIVATE cxx_std_20)

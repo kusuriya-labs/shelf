@@ -1,16 +1,20 @@
 #include <shelf/models/hy4_flash/residency.h>
 #include <shelf/models/hy4_flash/absorbed.h>
 #include <shelf/models/hy4_flash/routes.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
+#include <sys/mman.h>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
+#include <future>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 namespace shelf::hy4 {
 namespace {
@@ -74,7 +78,8 @@ Residency::Residency(Checkpoint &model, size_t tokens, int slots, size_t kv_pool
     const char *wmma = std::getenv("SHELF_HY4_INDEX_WMMA");
     index_wmma = !wmma || std::string_view(wmma) != "0";
     const char *persistent = std::getenv("SHELF_HY4_MOE_PERSISTENT");
-    persistent_moe = persistent && std::string_view(persistent) == "1";
+    persistent_moe = !model.moe_cpu && !model.host_experts && persistent && std::string_view(persistent) == "1";
+    nmajor = model.moe_cpu;
     const char *draft = std::getenv("SHELF_HY4_BATCH_DFLY");
     batch_draft = slots > 1 && model.has_draft && (!draft || std::string_view(draft) != "0");
     if (batch_draft)
@@ -138,7 +143,12 @@ Status Residency::reserve() {
     const int mg = model.moe_groups();
     for (const auto &row : model.owners)
         for (int r : row) {
-            if (r < 0 || r >= mg)
+            if (r < 0) {
+                if (!model.moe_cpu || mg != 1 || (-1 - r) >= model.host_experts)
+                    throw std::runtime_error("配置表の host expert スロットが不正です");
+                continue;
+            }
+            if (r >= mg)
                 throw std::runtime_error("配置表の group が EP 数を超えています");
             ++used[r];
         }
@@ -285,6 +295,20 @@ Status Residency::reserve() {
     for (size_t i = 0; i < kv_pages_total; ++i)
         kv_free_pages[i] = int32_t(kv_pages_total - 1 - i);
     slot_page_tables.assign(max_slots, {});
+    if (model.moe_cpu && model.host_experts > 0) {
+        unsigned cpu_threads = 64;
+        if (const char *env = std::getenv("SHELF_MOE_CPU_THREADS"); env && *env) {
+            unsigned long parsed = 0;
+            auto [p, err] = std::from_chars(env, env + std::strlen(env), parsed);
+            if (err != std::errc{} || p != env + std::strlen(env) || parsed < 1 || parsed > 128)
+                return Status::invalid_argument("SHELF_MOE_CPU_THREADS は 1〜128 で指定してください", __FILE__, __LINE__);
+            cpu_threads = static_cast<unsigned>(parsed);
+        }
+        cpu_moe = std::make_unique<execution::CpuMoe>(cpu_threads);
+        auto st = cpu_moe->initialize(1536, expert_tile_rows, 16);
+        if (!st.ok())
+            return st;
+    }
     return Status::make_ok();
 }
 void Residency::sync_slot_page_table(int slot) {
@@ -398,7 +422,15 @@ void Residency::collect_route_counts(int rank) {
 void Residency::upload_experts(int r, int layer) {
     std::vector<Hy4ExpertProjection> table(512 * 3);
     const int group = moe_group(r);
-    for (int e = 0; e < 512; ++e)
+    const int hot = 512 - model.host_experts;
+    for (int e = 0; e < 512; ++e) {
+        if (model.host_experts > 0 && e >= hot) {
+            if (r == 0) {
+                for (int kind = 0; kind < 3; ++kind)
+                    table[e * 3 + kind] = host_expert_layers[layer - 1].gpu_entries[e][kind];
+            }
+            continue;
+        }
         if (model.owners[layer - 1][e] == group) {
             std::string key =
                 "model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(e) + ".";
@@ -413,6 +445,7 @@ void Residency::upload_experts(int r, int layer) {
                                          shape ? shape->at(0) : 1536, shape ? shape->at(1) : 1536};
             }
         }
+    }
     if (moe_owners[r])
         check(hipMemcpy(moe_owners[r] + (layer - 1) * 512, model.owners[layer - 1].data(),
                         512 * sizeof(int), hipMemcpyHostToDevice));
@@ -539,6 +572,7 @@ void Residency::upload() {
     constexpr size_t chunk = 16ull << 20;
     void *buffer = nullptr;
     check(hipHostMalloc(&buffer, ranks * chunk, hipHostMallocPortable));
+    std::vector<uint16_t> nmajor_tmp;
     try {
         for (int r = 0; r < ranks; ++r) {
             check(hipSetDevice(physical[r]));
@@ -551,6 +585,15 @@ void Residency::upload() {
                 }
             };
             for (const auto *w : model.upload_order[r]) {
+                const uint8_t *src_bytes = static_cast<const uint8_t *>(w->host);
+                if (nmajor && w->expert_trellis) {
+                    nmajor_tmp.resize(w->bytes / sizeof(uint16_t));
+                    if (!quantization::exl3::exl3_tiles_to_nmajor(
+                            static_cast<const uint16_t *>(w->host), w->spec.shape[0], w->spec.shape[1],
+                            w->spec.shape[2] / 16, nmajor_tmp.data(), 1))
+                        throw std::runtime_error("N-major 変換に失敗しました");
+                    src_bytes = reinterpret_cast<const uint8_t *>(nmajor_tmp.data());
+                }
                 for (size_t n = 0; n < w->bytes;) {
                     size_t pos = w->offset + n, first = pos / chunk * chunk;
                     if (first != base) {
@@ -558,8 +601,7 @@ void Residency::upload() {
                         base = first;
                     }
                     size_t local = pos - first, bytes = std::min(chunk - local, w->bytes - n);
-                    std::memcpy(static_cast<uint8_t *>(buffer) + local,
-                                static_cast<const uint8_t *>(w->host) + n, bytes);
+                    std::memcpy(static_cast<uint8_t *>(buffer) + local, src_bytes + n, bytes);
                     used = local + bytes;
                     n += bytes;
                 }
@@ -571,6 +613,107 @@ void Residency::upload() {
         throw;
     }
     check(hipHostFree(buffer));
+    if (model.host_experts > 0) {
+        check(hipSetDevice(physical[0]));
+        const int hot = 512 - model.host_experts;
+        const int cold = model.host_experts;
+        static constexpr std::array<const char *, 3> kProj = {"gate_proj", "up_proj", "down_proj"};
+        host_expert_layers.resize(41);
+        std::vector<std::array<std::array<size_t, 3>, 3>> offs(41);
+        for (int li = 0; li < 41; ++li) {
+            auto &layer = host_expert_layers[li];
+            size_t total = 0;
+            for (int kind = 0; kind < 3; ++kind) {
+                size_t t_bytes = 0;
+                for (int e = hot; e < 512; ++e) {
+                    const std::string key = "model.layers." + std::to_string(li + 1) + ".mlp.experts." +
+                                            std::to_string(e) + "." + kProj[kind] + ".trellis";
+                    t_bytes += model.at(key, -1).bytes;
+                }
+                offs[li][kind][0] = total;
+                total = align(total + t_bytes);
+                offs[li][kind][1] = total;
+                total = align(total + size_t(cold) * 1536 * 2);
+                offs[li][kind][2] = total;
+                total = align(total + size_t(cold) * 1536 * 2);
+            }
+            total = (total + 4095) & ~size_t(4095);
+            void *p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED)
+                throw std::runtime_error("ホスト常駐 expert のメモリ確保に失敗しました");
+            layer.host = p;
+            layer.bytes = total;
+            madvise(p, total, MADV_NOHUGEPAGE);
+            check(hipHostRegister(p, total, hipHostRegisterMapped));
+            layer.registered = true;
+            check(hipHostGetDevicePointer(&layer.device, p, 0));
+            uint8_t *hp = static_cast<uint8_t *>(layer.host);
+            for (int kind = 0; kind < 3; ++kind) {
+                layer.planes[kind] = {reinterpret_cast<const uint16_t *>(hp + offs[li][kind][0]),
+                                      reinterpret_cast<const uint16_t *>(hp + offs[li][kind][1]),
+                                      reinterpret_cast<const uint16_t *>(hp + offs[li][kind][2]), 1536, 1536,
+                                      uint32_t(model.expert_bits[li][hot])};
+            }
+        }
+        const unsigned workers =
+            std::min<unsigned>(41, std::min<unsigned>(32, std::max(1u, std::thread::hardware_concurrency() / 2)));
+        std::atomic<int> next_layer{0};
+        auto populate_worker = [&] {
+            for (;;) {
+                const int li = next_layer.fetch_add(1, std::memory_order_relaxed);
+                if (li >= 41)
+                    break;
+                auto &layer = host_expert_layers[li];
+                uint8_t *hp = static_cast<uint8_t *>(layer.host);
+                uint8_t *dp = static_cast<uint8_t *>(layer.device);
+                for (int kind = 0; kind < 3; ++kind) {
+                    size_t t_cur = offs[li][kind][0];
+                    size_t suh_cur = offs[li][kind][1];
+                    size_t svh_cur = offs[li][kind][2];
+                    for (int e = hot; e < 512; ++e) {
+                        const std::string stem = "model.layers." + std::to_string(li + 1) + ".mlp.experts." +
+                                                 std::to_string(e) + "." + kProj[kind];
+                        const auto &tw = model.at(stem + ".trellis", -1);
+                        const auto &suhw = model.at(stem + ".suh", -1);
+                        const auto &svhw = model.at(stem + ".svh", -1);
+                        const uint32_t bits = uint32_t(tw.spec.shape[2] / 16);
+                        if (nmajor) {
+                            if (!quantization::exl3::exl3_tiles_to_nmajor(
+                                static_cast<const uint16_t *>(tw.host), tw.spec.shape[0], tw.spec.shape[1], bits,
+                                reinterpret_cast<uint16_t *>(hp + t_cur), 1))
+                                throw std::runtime_error("N-major 変換に失敗しました");
+                        } else {
+                            std::memcpy(hp + t_cur, tw.host, tw.bytes);
+                        }
+                        std::memcpy(hp + suh_cur, suhw.host, suhw.bytes);
+                        std::memcpy(hp + svh_cur, svhw.host, svhw.bytes);
+                        layer.gpu_entries[e][kind] = {
+                            reinterpret_cast<const uint16_t *>(dp + suh_cur),
+                            reinterpret_cast<const uint16_t *>(dp + svh_cur),
+                            reinterpret_cast<const uint32_t *>(dp + t_cur), bits, 1536, 1536};
+                        t_cur += tw.bytes;
+                        suh_cur += suhw.bytes;
+                        svh_cur += svhw.bytes;
+                    }
+                }
+            }
+        };
+        std::vector<std::future<void>> pool;
+        pool.reserve(workers);
+        for (unsigned i = 0; i < workers; ++i)
+            pool.push_back(std::async(std::launch::async, populate_worker));
+        for (auto &t : pool)
+            t.get();
+        if (cpu_moe) {
+            for (int li = 0; li < 41; ++li) {
+                const auto &p = host_expert_layers[li].planes;
+                auto job_id = cpu_moe->job({p[0], p[1], p[2]}, model.host_experts, 10.0f);
+                if (!job_id.ok() || job_id.value() != unsigned(li))
+                    throw std::runtime_error(job_id.ok() ? "CPU MoE job ID の不整合です"
+                                                         : job_id.status().message());
+            }
+        }
+    }
     fprintf(stderr, "weight_upload_s=%.3f\n",
             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
     for (int r = 0; r < ranks; ++r) {
@@ -1431,6 +1574,22 @@ void Residency::shutdown() {
             compute[r] = nullptr;
         }
     }
+    if (cpu_moe) {
+        auto st = cpu_moe->shutdown();
+        if (!st.ok())
+            errors += st.message() + "\n";
+        cpu_moe.reset();
+    }
+    for (auto &layer : host_expert_layers) {
+        if (layer.host) {
+            if (layer.registered)
+                collect(hipHostUnregister(layer.host));
+            if (munmap(layer.host, layer.bytes) != 0)
+                errors += "munmap failed\n";
+            layer = {};
+        }
+    }
+    host_expert_layers.clear();
     for (auto it = arenas.rbegin(); it != arenas.rend(); ++it) {
         auto status = it->shutdown();
         if (!status.ok())

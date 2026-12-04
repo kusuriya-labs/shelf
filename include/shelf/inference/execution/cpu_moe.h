@@ -24,19 +24,22 @@ class CpuMoe {
     static constexpr unsigned max_rows = 4096;
     static constexpr unsigned decode_rows = 8;
     static constexpr unsigned max_jobs = 512;
-    Status initialize(unsigned hidden);
+    Status initialize(unsigned hidden, unsigned pick_rows = 0, unsigned pick_count = 0);
     Status shutdown();
     Result<unsigned> job(const runtime::WeightSlot& gate, const runtime::WeightSlot& up,
                          const runtime::WeightSlot& down);
+    Result<unsigned> job(const cpu_moe::Expert& planes, unsigned host_slots, float swiglu_limit = 0.f);
     Status publish(unsigned job, bool split, unsigned tokens, unsigned top_k, unsigned experts,
                    unsigned hidden, const void* input, unsigned stride, const int32_t* ids,
                    const float* weights, const int32_t* slots, hipStream_t stream);
     Status split(const uint32_t* miss_slot, uint32_t* miss_rows, const uint32_t* miss_count,
                  const int32_t* slots, unsigned experts, hipStream_t stream);
+    Status split(const int32_t* slots, unsigned experts, hipStream_t stream);
     Status wait(hipStream_t stream);
     Status drain(hipStream_t stream);
     Status status() const;
     float* output() const { return output_; }
+    const uint16_t* weighted_picks() const { return weighted_picks_; }
     const int32_t* split_slots() const { return device_slots_; }
     // GPU へ回すホスト expert の上限（コールド expert 数に対する比率）と、GPU へ回す最小ルート数。
     void set_split_policy(float gpu_share, unsigned gpu_min_rows);
@@ -45,6 +48,7 @@ class CpuMoe {
     struct Job {
         cpu_moe::Expert planes{};
         unsigned host_slots = 0;
+        float swiglu_limit = 0.f;
     };
     void worker_loop();
     Status serve(uint32_t ticket);
@@ -76,6 +80,8 @@ class CpuMoe {
     int32_t* slots_{};
     int32_t* take_{};
     float* output_{};
+    uint16_t* weighted_picks_{};
+    unsigned pick_rows_{}, pick_count_{};
 };
 
 }

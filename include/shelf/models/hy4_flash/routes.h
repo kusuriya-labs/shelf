@@ -54,7 +54,7 @@ inline void validate_expert_table(const std::vector<Hy4ExpertProjection> &table,
     if (table.size() != 512 * 3)
         throw std::runtime_error("expert 射影表の長さが不正です");
     for (int e = 0; e < 512; ++e) {
-        bool owned = owners[e] == rank;
+        bool owned = owners[e] < 0 ? rank == 0 : owners[e] == rank;
         for (int kind = 0; kind < 3; ++kind) {
             const auto &entry = table[size_t(e) * 3 + kind];
             if (owned != (entry.suh && entry.svh && entry.trellis))

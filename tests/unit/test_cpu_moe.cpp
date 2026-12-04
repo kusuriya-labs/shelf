@@ -9,6 +9,7 @@
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/optimized/elementwise.h>
+#include <shelf/models/hy4_flash/linear.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <vector>
 
@@ -42,7 +43,7 @@ struct Plane {
         exl3::exl3_tiles_to_nmajor(canonical.data(), k / 16, n / 16, bits, tiles.data(), 1);
     }
     Matrix view() const { return {tiles.data(), suh.data(), svh.data(), n, k, bits}; }
-    U16 reference(const U16& input, unsigned rows) const {
+    U16 reference(const U16& input, unsigned rows, bool hy4 = false) const {
         std::vector<int8_t> q(n * k);
         exl3::exl3_decode_int8(canonical.data(), k / 16, n / 16, bits, q.data(), 1);
         U16 output(rows * n);
@@ -59,7 +60,7 @@ struct Plane {
                 }
                 float scale = peak / 127.f, inv = peak ? 1.f / scale : 0.f;
                 for (float& v : a)
-                    v = std::nearbyint(v * inv);
+                    v = std::nearbyint(hy4 && scale ? v / scale : v * inv);
                 for (unsigned i = 0; i < n; ++i) {
                     int dot = 0;
                     for (unsigned t = 0; t < 128; ++t)
@@ -67,11 +68,14 @@ struct Plane {
                     y[i] = std::fma(float(dot), scale, y[i]);
                 }
             }
+            if (hy4)
+                for (float& v : y)
+                    v *= exl3::kExl3Int8GridStep;
             for (unsigned i = 0; i < n; i += 128)
                 rotate(y.data() + i);
             for (unsigned i = 0; i < n; ++i)
                 output[r * n + i] = shelf::f32_to_bf16_rne(
-                    y[i] * (exl3::kExl3Int8GridStep * 0.08838834764831845f) * half(svh[i]));
+                    y[i] * (hy4 ? 0.08838834764831845f : exl3::kExl3Int8GridStep * 0.08838834764831845f) * half(svh[i]));
         }
         return output;
     }
@@ -355,6 +359,129 @@ bool check_combine_rounds(const Plane& gate, const Plane& up, const Plane& down,
     return ok && diff == 0;
 }
 
+bool check_hy4_swiglu(bool gpu, unsigned bits, unsigned rows) {
+    std::mt19937 rng(4042 + bits + rows);
+    Plane gate(1536, 1536, bits, rng), up(1536, 1536, bits, rng), down(1536, 1536, bits, rng);
+    for (auto& s : gate.svh)
+        s = std::bit_cast<uint16_t>(_Float16(half(s) * 16.f));
+    for (auto& s : up.svh)
+        s = std::bit_cast<uint16_t>(_Float16(half(s) * 16.f));
+    U16 x(rows * 1536), g, u, y;
+    for (auto& a : x)
+        a = shelf::f32_to_bf16_rne((int(rng() % 513) - 256) / 64.f);
+    if (gpu) {
+        GpuBuffers mem;
+        std::vector<Hy4ExpertProjection> planes;
+        for (const Plane* p : {&gate, &up, &down})
+            planes.push_back({mem.copy(p->suh), mem.copy(p->svh),
+                              reinterpret_cast<const uint32_t*>(mem.copy(p->canonical)), bits, 1536, 1536});
+        std::vector<Hy4Route> picks(rows);
+        std::vector<Hy4ExpertBatch> batches;
+        for (unsigned r = 0; r < rows; ++r) {
+            picks[r] = {int(r), 0, 1.f};
+            if (r % 16 == 0)
+                batches.push_back({int(r), int(std::min(16u, rows - r))});
+        }
+        y.resize(x.size());
+        auto* dev_y = mem.copy(y);
+        auto* codes = mem.copy(std::vector<int8_t>(x.size() * 2));
+        auto* scales = mem.copy(std::vector<float>(size_t(rows) * 24));
+        auto* partial = mem.copy(std::vector<float>(x.size() * 2));
+        if (shelf_hy4_expert_decode(mem.copy(x), mem.copy(planes), mem.copy(picks),
+                                    mem.copy(std::vector<int>{int(rows)}), rows, 1536, codes, scales,
+                                    partial, dev_y, nullptr, mem.copy(batches),
+                                    mem.copy(std::vector<int>{int(batches.size())}), rows > 6, false) != hipSuccess ||
+            hipMemcpy(y.data(), dev_y, y.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess)
+            return false;
+    } else {
+        g = gate.reference(x, rows, true);
+        u = up.reference(x, rows, true);
+        bool hit_limit = false;
+        for (size_t j = 0; j < g.size(); ++j) {
+            const float gf = unpack(g[j]);
+            const float uf = unpack(u[j]);
+            hit_limit |= gf > 10.f || std::abs(uf) > 10.f;
+            const float gc = std::min(gf, 10.f);
+            const float uc = std::clamp(uf, -10.f, 10.f);
+            const float silu = unpack(shelf::f32_to_bf16_rne(gc / (1.f + std::exp(-gc))));
+            g[j] = shelf::f32_to_bf16_rne(silu * uc);
+        }
+        if (!hit_limit)
+            return false;
+        y = down.reference(g, rows, true);
+    }
+    std::vector<Route> routes;
+    for (unsigned i = 0; i < rows; ++i)
+        routes.push_back({0, i, 3.998f / 16.f});
+    std::vector<float> output(x.size());
+    Engine engine(4);
+    if (!engine
+             .run({gate.view(), up.view(), down.view()}, 1, routes.data(), rows, x.data(), rows,
+                  output.data(), 10.f)
+             .ok())
+        return false;
+    unsigned diff = 0;
+    for (size_t i = 0; i < y.size(); ++i)
+        if (output[i] != (3.998f / 16.f) * unpack(y[i]))
+            ++diff;
+    std::printf("Hy4 %s %ubit B=%u mismatches=%u/%zu\n", gpu ? "GPU" : "scalar", bits, rows, diff,
+                y.size());
+    if (diff != 0)
+        return false;
+    if (!gpu || rows > 37)
+        return true;
+    GpuBuffers mem;
+    const unsigned top_k = 16;
+    const unsigned experts = 512;
+    const unsigned hot = 511;
+    const unsigned cold = 1;
+    std::vector<int32_t> owners(experts, 0);
+    owners[hot] = -1;
+    std::vector<int32_t> ids(rows * top_k);
+    std::vector<float> weights(rows * top_k, 3.998f / 16.f);
+    for (unsigned r = 0; r < rows; ++r)
+        for (unsigned k = 0; k < top_k; ++k)
+            ids[r * top_k + k] = k == top_k - 1 ? int32_t(hot) : int32_t(k);
+    auto* dev_in = mem.copy(x);
+    auto* dev_ids = mem.copy(ids);
+    auto* dev_w = mem.copy(weights);
+    auto* dev_owners = mem.copy(owners);
+    shelf::execution::CpuMoe runtime(4);
+    runtime.set_split_policy(1.f, 32);
+    if (!runtime.initialize(1536, rows, top_k).ok())
+        return false;
+    auto job = runtime.job({gate.view(), up.view(), down.view()}, cold, 10.f);
+    if (!job.ok())
+        return false;
+    const bool split_mode = rows > shelf::execution::CpuMoe::decode_rows;
+    if (!dev_in || !dev_ids || !dev_w || !dev_owners ||
+        !runtime.publish(job.value(), split_mode, rows, top_k, experts, 1536, dev_in, 1536, dev_ids,
+                         dev_w, dev_owners, nullptr)
+             .ok())
+        return false;
+    if (split_mode) {
+        if (!runtime.split(dev_owners, experts, nullptr).ok())
+            return false;
+        std::vector<int32_t> split_host(experts);
+        if (hipMemcpyDtoH(split_host.data(),
+                          const_cast<int32_t*>(runtime.split_slots()),
+                          experts * sizeof(int32_t)) != hipSuccess)
+            return false;
+        if (split_host[hot] != 0 || split_host[0] != 0)
+            return false;
+    }
+    if (!runtime.wait(nullptr).ok() || hipStreamSynchronize(nullptr) != hipSuccess ||
+        !runtime.drain(nullptr).ok() || !runtime.status().ok())
+        return false;
+    unsigned bell_diff = 0;
+    if (!split_mode) {
+        for (size_t i = 0; i < y.size(); ++i)
+            bell_diff += runtime.weighted_picks()[((i / 1536) * top_k + top_k - 1) * 1536 + i % 1536] !=
+                         shelf::f32_to_bf16_rne((3.998f / 16.f) * unpack(y[i]));
+    }
+    return runtime.shutdown().ok() && bell_diff == 0;
+}
+
 bool run(bool gpu, unsigned bits, unsigned rows) {
     std::mt19937 rng(1984 + bits + rows);
     Plane gate(128, 256, bits, rng), up(128, 256, bits, rng), down(256, 128, bits, rng);
@@ -393,10 +520,317 @@ bool run(bool gpu, unsigned bits, unsigned rows) {
                                   check_combine_rounds(gate, up, down, x, y, rows)));
 }
 }
+bool check_hy4_prefill_nmajor() {
+    std::mt19937 rng(777);
+    const unsigned rows = 64, experts = 4, capacity = rows * 2, width = 1536;
+    std::vector<Plane> gs, us, ds;
+    for (unsigned e = 0; e < experts; ++e) {
+        gs.emplace_back(width, width, 4u, rng);
+        us.emplace_back(width, width, 4u, rng);
+        ds.emplace_back(width, width, 4u, rng);
+    }
+    U16 latent(rows * width);
+    for (auto& v : latent) v = shelf::f32_to_bf16_rne((int(rng() % 257) - 128) / 128.f);
+    std::vector<Hy4Route> routes;
+    std::vector<Hy4ExpertBatch> batches;
+    for (unsigned e = 0; e < experts; ++e) {
+        int first = int(routes.size());
+        int cnt = rows / 2;
+        for (int i = 0; i < cnt; ++i) routes.push_back({(int(e) * 7 + i) % int(rows), int(e), 1.0f});
+        batches.push_back({first, cnt});
+    }
+    const int total = int(routes.size()), nb = int(batches.size());
+    GpuBuffers mem;
+    auto upload_mats = [&](bool nm) {
+        std::vector<Hy4ExpertProjection> host_m(experts * 3);
+        for (unsigned e = 0; e < experts; ++e) {
+            const Plane* ps[3] = {&gs[e], &us[e], &ds[e]};
+            for (int k = 0; k < 3; ++k) {
+                host_m[e * 3 + k] = {mem.copy(ps[k]->suh), mem.copy(ps[k]->svh),
+                                     reinterpret_cast<const uint32_t*>(mem.copy(nm ? ps[k]->tiles : ps[k]->canonical)),
+                                     4u, int(width), int(width)};
+            }
+        }
+        return mem.copy(host_m);
+    };
+    auto* dev_lat = mem.copy(latent);
+    auto* dev_r = mem.copy(routes);
+    auto* dev_b = mem.copy(batches);
+    auto* dev_cnt = mem.copy(std::vector<int>{total});
+    auto* dev_nb = mem.copy(std::vector<int>{nb});
+    auto* dev_mk = upload_mats(false);
+    auto* dev_mn = upload_mats(true);
+    int8_t* codes = nullptr;
+    float* scales = nullptr;
+    float* partial = nullptr;
+    uint16_t *out_k = nullptr, *out_n = nullptr;
+    if (hipMalloc(&codes, size_t(capacity) * 2 * width) != hipSuccess ||
+        hipMalloc(&scales, size_t(capacity) * 2 * 12 * sizeof(float)) != hipSuccess ||
+        hipMalloc(&partial, size_t(capacity) * 2 * width * sizeof(float)) != hipSuccess ||
+        hipMalloc(&out_k, size_t(capacity) * width * 2) != hipSuccess ||
+        hipMalloc(&out_n, size_t(capacity) * width * 2) != hipSuccess)
+        return false;
+    bool ok = shelf_hy4_expert_decode(dev_lat, dev_mk, dev_r, dev_cnt, capacity, width, codes, scales, partial,
+                                      out_k, nullptr, dev_b, dev_nb, true, false) == hipSuccess &&
+              shelf_hy4_expert_decode(dev_lat, dev_mn, dev_r, dev_cnt, capacity, width, codes, scales, partial,
+                                      out_n, nullptr, dev_b, dev_nb, true, true) == hipSuccess &&
+              hipStreamSynchronize(nullptr) == hipSuccess;
+    U16 hk(total * width), hn(total * width);
+    ok = ok && hipMemcpy(hk.data(), out_k, hk.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(hn.data(), out_n, hn.size() * 2, hipMemcpyDeviceToHost) == hipSuccess;
+    unsigned diff = 0;
+    for (size_t i = 0; ok && i < hk.size(); ++i)
+        diff += (hk[i] != hn[i]);
+    std::printf("Hy4 prefill kmajor vs nmajor mismatches=%u/%zu\n", diff, hk.size());
+    (void)hipFree(codes);
+    (void)hipFree(scales);
+    (void)hipFree(partial);
+    (void)hipFree(out_k);
+    (void)hipFree(out_n);
+    return ok && diff == 0;
+}
+
+bool check_hy4_combine() {
+    constexpr int rows = 3, width = 1536, top_k = 16;
+    std::vector<int> ids(rows * top_k), owners(rows * top_k), offsets{0}, inverse(rows * top_k, -1);
+    std::vector<Hy4Route> routes;
+    U16 cold(rows * top_k * width, 0x7fc0), hot, expected(rows * width);
+    for (int row = 0; row < rows; ++row) {
+        for (int k = 0; k < top_k; ++k) {
+            int pick = row * top_k + k;
+            ids[pick] = pick;
+            const bool on_cpu = row == 0 || (row == 2 && k % 3 == 1);
+            owners[pick] = on_cpu ? -1 : 0;
+            const float weight = (k + 1) / 34.f;
+            if (!on_cpu) {
+                inverse[pick] = int(routes.size());
+                routes.push_back({row, pick, weight});
+            }
+            for (int c = 0; c < width; ++c) {
+                const auto value = shelf::f32_to_bf16_rne(((c + 17 * k) % 43 - 21) / 3.f);
+                const auto term = shelf::f32_to_bf16_rne(weight * unpack(value));
+                if (on_cpu)
+                    cold[pick * width + c] = term;
+                else
+                    hot.push_back(value);
+                auto& sum = expected[row * width + c];
+                sum = shelf::f32_to_bf16_rne(unpack(sum) + unpack(term));
+            }
+        }
+        offsets.push_back(int(routes.size()));
+    }
+    GpuBuffers mem;
+    auto* values = mem.copy(hot);
+    auto* terms = mem.copy(cold);
+    auto* out = mem.copy(U16(expected.size()));
+    auto* dev_routes = mem.copy(routes);
+    auto* dev_offsets = mem.copy(offsets);
+    auto* dev_ids = mem.copy(ids);
+    auto* dev_owners = mem.copy(owners);
+    auto check = [&](const int* starts, const int* indices) {
+        U16 actual(expected.size());
+        return shelf_hy4_combine_cpu(values, dev_routes, terms, starts, indices, dev_ids, dev_owners,
+                                     out, rows, nullptr) == hipSuccess &&
+               hipMemcpy(actual.data(), out, actual.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess &&
+               actual == expected;
+    };
+    if (!check(dev_offsets, nullptr))
+        return false;
+    std::reverse(routes.begin(), routes.end());
+    U16 grouped(hot.size());
+    std::vector<int> undo(routes.size());
+    for (size_t j = 0; j < routes.size(); ++j) {
+        undo[j] = int(routes.size() - 1 - j);
+        std::copy_n(hot.data() + j * width, width, grouped.data() + undo[j] * width);
+    }
+    for (int& j : inverse)
+        if (j >= 0) j = undo[j];
+    values = mem.copy(grouped);
+    dev_routes = mem.copy(routes);
+    return check(dev_offsets, mem.copy(undo)) && check(nullptr, mem.copy(inverse));
+}
+
+bool check_hy4_multi_expert_split() {
+    std::mt19937 rng(9001);
+    const unsigned rows = 512, experts = 12, top_k = 4, width = 1536;
+    const unsigned hot = 4, cold = experts - hot;
+    std::vector<Plane> gs, us, ds;
+    for (unsigned e = 0; e < experts; ++e) {
+        gs.emplace_back(width, width, 4u, rng);
+        us.emplace_back(width, width, 4u, rng);
+        ds.emplace_back(width, width, 4u, rng);
+        for (auto& s : gs.back().svh)
+            s = std::bit_cast<uint16_t>(_Float16(half(s) * 4.f));
+        for (auto& s : us.back().svh)
+            s = std::bit_cast<uint16_t>(_Float16(half(s) * 4.f));
+    }
+    U16 latent(rows * width);
+    for (auto& v : latent)
+        v = shelf::f32_to_bf16_rne((int(rng() % 257) - 128) / 128.f);
+
+    // 非一様なルート分布（1 行・少数行・32 行超のバッチが混在する状態）を作る。
+    std::vector<Hy4Route> picks;
+    std::vector<Route> all_routes, cpu_only_routes;
+    for (unsigned r = 0; r < rows; ++r) {
+        int chosen[top_k];
+        for (unsigned k = 0; k < top_k; ++k) {
+            int e = int((r % 3 == 0 && k == 0) ? 4 : (r * 5 + k * 3 + (rng() % 3)) % experts);
+            while (std::find(chosen, chosen + k, e) != chosen + k)
+                e = (e + 1) % int(experts);
+            chosen[k] = e;
+            float w = (k + 1) * (3.998f / 10.f);
+            picks.push_back({int(r), e, w});
+            all_routes.push_back({unsigned(e), r, w});
+            if (e >= int(hot))
+                cpu_only_routes.push_back({unsigned(e - hot), r, w});
+        }
+    }
+    auto sort_routes = [](std::vector<Route>& vec) {
+        std::sort(vec.begin(), vec.end(), [](const Route& a, const Route& b) {
+            return a.expert != b.expert ? a.expert < b.expert : a.token < b.token;
+        });
+    };
+    sort_routes(all_routes);
+    sort_routes(cpu_only_routes);
+
+    // 1) CPU Engine で全 12 expert を実行した基準出力（exact Hy4 SwiGLU limit 10.f）
+    std::vector<U16> all_tiles(3), all_suh(3), all_svh(3);
+    for (unsigned e = 0; e < experts; ++e) {
+        const Plane* ps[3] = {&gs[e], &us[e], &ds[e]};
+        for (int k = 0; k < 3; ++k) {
+            all_tiles[k].insert(all_tiles[k].end(), ps[k]->tiles.begin(), ps[k]->tiles.end());
+            all_suh[k].insert(all_suh[k].end(), ps[k]->suh.begin(), ps[k]->suh.end());
+            all_svh[k].insert(all_svh[k].end(), ps[k]->svh.begin(), ps[k]->svh.end());
+        }
+    }
+    auto make_mat = [&](int k, unsigned offset_experts) -> Matrix {
+        return {all_tiles[k].data() + size_t(offset_experts) * width * width * 4 / 16,
+                all_suh[k].data() + size_t(offset_experts) * width,
+                all_svh[k].data() + size_t(offset_experts) * width, width, width, 4u};
+    };
+    Engine engine(64);
+    std::vector<float> ref_f32(rows * width);
+    if (!engine.run({make_mat(0, 0), make_mat(1, 0), make_mat(2, 0)}, experts, all_routes.data(),
+                    all_routes.size(), latent.data(), rows, ref_f32.data(), 10.f)
+             .ok())
+        return false;
+
+    // 2) cold のみ CPU、hot のみ GPU で合成した場合と一致するか検証する。
+    std::vector<float> cold_f32(rows * width), hot_cpu_f32(rows * width);
+    std::vector<Route> hot_only_routes;
+    for (const auto& ar : all_routes)
+        if (ar.expert < hot)
+            hot_only_routes.push_back(ar);
+    if (!engine.run({make_mat(0, hot), make_mat(1, hot), make_mat(2, hot)}, cold, cpu_only_routes.data(),
+                    cpu_only_routes.size(), latent.data(), rows, cold_f32.data(), 10.f)
+             .ok() ||
+        !engine.run({make_mat(0, 0), make_mat(1, 0), make_mat(2, 0)}, hot, hot_only_routes.data(),
+                    hot_only_routes.size(), latent.data(), rows, hot_cpu_f32.data(), 10.f)
+             .ok())
+        return false;
+    std::vector<Hy4Route> gpu_routes;
+    std::vector<Hy4ExpertBatch> gpu_batches, gpu_batches_dec;
+    for (unsigned e = 0; e < hot; ++e) {
+        int first = int(gpu_routes.size());
+        for (const auto& ar : all_routes)
+            if (ar.expert == e)
+                gpu_routes.push_back({int(ar.token), int(e), ar.weight});
+        int cnt = int(gpu_routes.size()) - first;
+        for (int i = 0; i < cnt; i += 32)
+            gpu_batches.push_back({first + i, std::min(32, cnt - i)});
+        for (int i = 0; i < cnt; i += 16)
+            gpu_batches_dec.push_back({first + i, std::min(16, cnt - i)});
+    }
+    GpuBuffers mem;
+    auto upload = [&](bool nm) {
+        std::vector<Hy4ExpertProjection> host_m(hot * 3);
+        for (unsigned e = 0; e < hot; ++e) {
+            const Plane* ps[3] = {&gs[e], &us[e], &ds[e]};
+            for (int k = 0; k < 3; ++k)
+                host_m[e * 3 + k] = {mem.copy(ps[k]->suh), mem.copy(ps[k]->svh),
+                                     reinterpret_cast<const uint32_t*>(mem.copy(nm ? ps[k]->tiles : ps[k]->canonical)),
+                                     4u, int(width), int(width)};
+        }
+        return mem.copy(host_m);
+    };
+    const int cap = rows * top_k;
+    int8_t* codes = nullptr;
+    float* scales = nullptr;
+    float* partial = nullptr;
+    uint16_t* gpu_vals = nullptr;
+    uint16_t* gpu_vals_km = nullptr;
+    uint16_t* gpu_vals_dec = nullptr;
+    if (hipMalloc(&codes, size_t(cap) * 2 * width) != hipSuccess ||
+        hipMalloc(&scales, size_t(cap) * 2 * 12 * sizeof(float)) != hipSuccess ||
+        hipMalloc(&partial, size_t(cap) * 2 * width * sizeof(float)) != hipSuccess ||
+        hipMalloc(&gpu_vals, size_t(cap) * width * 2) != hipSuccess ||
+        hipMalloc(&gpu_vals_km, size_t(cap) * width * 2) != hipSuccess ||
+        hipMalloc(&gpu_vals_dec, size_t(cap) * width * 2) != hipSuccess)
+        return false;
+    auto* dev_lat = mem.copy(latent);
+    auto* dev_mn = upload(true);
+    auto* dev_mk = upload(false);
+    auto* dev_r = mem.copy(gpu_routes);
+    auto* dev_b = mem.copy(gpu_batches);
+    auto* dev_b_dec = mem.copy(gpu_batches_dec);
+    auto* dev_cnt = mem.copy(std::vector<int>{int(gpu_routes.size())});
+    auto* dev_nb = mem.copy(std::vector<int>{int(gpu_batches.size())});
+    auto* dev_nb_dec = mem.copy(std::vector<int>{int(gpu_batches_dec.size())});
+    bool ok = shelf_hy4_expert_decode(dev_lat, dev_mn, dev_r, dev_cnt, cap, width, codes, scales, partial,
+                                      gpu_vals, nullptr, dev_b, dev_nb, true, true) == hipSuccess &&
+              shelf_hy4_expert_decode(dev_lat, dev_mk, dev_r, dev_cnt, cap, width, codes, scales, partial,
+                                      gpu_vals_km, nullptr, dev_b, dev_nb, true, false) == hipSuccess &&
+              shelf_hy4_expert_decode(dev_lat, dev_mk, dev_r, dev_cnt, cap, width, codes, scales, partial,
+                                      gpu_vals_dec, nullptr, dev_b_dec, dev_nb_dec, false, false) == hipSuccess &&
+              hipStreamSynchronize(nullptr) == hipSuccess;
+    U16 h_vals(gpu_routes.size() * width), h_km(gpu_routes.size() * width), h_dec(gpu_routes.size() * width);
+    ok = ok && hipMemcpy(h_vals.data(), gpu_vals, h_vals.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_km.data(), gpu_vals_km, h_km.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_dec.data(), gpu_vals_dec, h_dec.size() * 2, hipMemcpyDeviceToHost) == hipSuccess;
+    (void)hipFree(codes);
+    (void)hipFree(scales);
+    (void)hipFree(partial);
+    (void)hipFree(gpu_vals);
+    (void)hipFree(gpu_vals_km);
+    (void)hipFree(gpu_vals_dec);
+    if (!ok)
+        return false;
+    size_t nm_vs_km = 0, km_vs_dec = 0;
+    for (size_t i = 0; i < h_vals.size(); ++i) {
+        nm_vs_km += (h_vals[i] != h_km[i]);
+        km_vs_dec += (h_km[i] != h_dec[i]);
+    }
+    std::vector<float> comb_f32(rows * width, 0.f);
+    for (size_t idx = 0; idx < gpu_routes.size(); ++idx) {
+        const unsigned r = gpu_routes[idx].row;
+        const float w = gpu_routes[idx].weight;
+        for (unsigned c = 0; c < width; ++c)
+            comb_f32[size_t(r) * width + c] += w * unpack(h_vals[idx * width + c]);
+    }
+    double max_err = 0.0, ss_ref = 0.0, ss_err = 0.0, cpu_split_err = 0.0;
+    for (size_t i = 0; i < ref_f32.size(); ++i) {
+        cpu_split_err = std::max(cpu_split_err, std::abs(double(hot_cpu_f32[i] + cold_f32[i]) - double(ref_f32[i])));
+        const float combined = comb_f32[i] + cold_f32[i];
+        const double d = std::abs(double(combined) - double(ref_f32[i]));
+        max_err = std::max(max_err, d);
+        ss_ref += double(ref_f32[i]) * ref_f32[i];
+        ss_err += d * d;
+    }
+    const double rel_l2 = std::sqrt(ss_err / std::max(ss_ref, 1e-12));
+    std::printf("Hy4 multi-expert split B=%u E=%u nm_vs_km=%zu km_vs_dec=%zu cpu_split_err=%.6g max_err=%.6g rel_l2=%.6g\n",
+                rows, experts, nm_vs_km, km_vs_dec, cpu_split_err, max_err, rel_l2);
+    return nm_vs_km == 0 && km_vs_dec == 0 && cpu_split_err < 1e-3 && rel_l2 < 5e-3;
+}
+
 int main(int argc, char**) {
     bool ok = true;
+    const bool gpu = argc > 1;
     for (unsigned bits : {3u, 4u})
         for (unsigned rows : {1u, 2u, 3u, 7u, 8u, 16u, 37u, 127u, 128u, 129u, 512u, 2048u})
-            ok = run(argc > 1, bits, rows) && ok;
+            ok = run(gpu, bits, rows) && ok;
+    for (unsigned rows : {1u, 6u, 8u, 37u, 512u})
+        ok = check_hy4_swiglu(gpu, 4u, rows) && ok;
+    if (gpu)
+        ok = check_hy4_combine() && check_hy4_prefill_nmajor() && check_hy4_multi_expert_split() && ok;
     return ok ? 0 : 1;
 }

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <unistd.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -26,6 +27,17 @@ int main() {
     pid_t child = fork();
     if (child < 0) return 7;
     if (child == 0) {
+        rlimit descriptors{32, 32};
+        if (setrlimit(RLIMIT_NOFILE, &descriptors) != 0) _exit(11);
+        std::vector<shelf::io::SafetensorsReader> readers;
+        for (unsigned i = 0; i < 64; ++i) {
+            auto next = shelf::io::SafetensorsReader::open(path);
+            if (!next.ok()) _exit(12);
+            readers.push_back(next.release());
+        }
+        size_t bytes = 0;
+        auto data = readers.front().tensor_data("x", bytes);
+        if (!data.ok() || bytes != expected.size() || std::memcmp(data.value(), expected.data(), bytes)) _exit(13);
         rlimit limit{0, 0};
         if (setrlimit(RLIMIT_MEMLOCK, &limit) != 0) _exit(8);
         _exit(reader.lock_pages().ok() ? 9 : 0);

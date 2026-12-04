@@ -117,7 +117,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
-| `SHELF_MOE_CPU` | `0` | compute / server / bench | `1` で Qwen4Exp の CPU 併用を有効化する（`--moe-cpu`） |
+| `SHELF_MOE_CPU` | `0` | compute / server / bench | `1` で Qwen4Exp / Hy4-flash の CPU 併用を有効化する（`--moe-cpu`） |
 | `SHELF_MOE_CPU_THREADS` | `64` | runtime | CPU 併用時の制御スレッドを含むプールのスレッド数（1〜128、利用可能な CPU 数が上限）。ルート数 128 以下の層はこのうち最大 32 スレッドを使う |
 | `SHELF_MOE_CPU_GPU_SHARE` | `0.25` | runtime | 9 トークン以上のバッチで GPU のゼロコピー経路へ回すホスト側エキスパートの上限（その層で発火したコールドエキスパート数に対する比、0〜1） |
 | `SHELF_MOE_CPU_GPU_MIN_ROWS` | `32` | runtime | GPU へ回すホスト側エキスパートの最小ルート数 |

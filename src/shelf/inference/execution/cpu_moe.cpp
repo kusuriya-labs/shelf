@@ -68,6 +68,7 @@ Status CpuMoe::shutdown() {
     auto st = checked(buffer_ ? hipHostFree(buffer_) : hipSuccess, "CPU MoE doorbell release");
     buffer_ = nullptr;
     bell_ = nullptr;
+    weighted_picks_ = nullptr;
     auto released = checked(counter_ ? hipFree(counter_) : hipSuccess, "CPU MoE device release");
     counter_ = nullptr;
     device_slots_ = nullptr;
@@ -76,14 +77,15 @@ Status CpuMoe::shutdown() {
     return released.ok() ? status() : released;
 }
 
-Status CpuMoe::initialize(unsigned hidden) {
-    if (!hidden || hidden % 128 || buffer_)
+Status CpuMoe::initialize(unsigned hidden, unsigned pick_rows, unsigned pick_count) {
+    if (!hidden || hidden % 128 || buffer_ || pick_rows > max_rows ||
+        pick_count > kernel::kMoeRouterMaxTopK || bool(pick_rows) != bool(pick_count))
         return Status::invalid_argument("CPU MoE initialization", __FILE__, __LINE__);
     constexpr size_t experts = kernel::kMoeRouterMaxExperts;
     const size_t elems = size_t(max_rows) * hidden, picks = size_t(max_rows) * kernel::kMoeRouterMaxTopK;
     const size_t offsets[] = {align(sizeof(kernel::CpuMoeBell)), align(elems * 2), align(picks * 4),
                               align(picks * 4), align(experts * 4), align(experts * 4), align(elems * 4)};
-    size_t bytes = 0;
+    size_t bytes = size_t(pick_rows) * pick_count * hidden * sizeof(uint16_t);
     for (size_t o : offsets)
         bytes += o;
     auto st = checked(hipHostMalloc(&buffer_, bytes, hipHostMallocMapped | hipHostMallocCoherent),
@@ -99,6 +101,10 @@ Status CpuMoe::initialize(unsigned hidden) {
     slots_ = reinterpret_cast<int32_t*>(p += offsets[3]);
     take_ = reinterpret_cast<int32_t*>(p += offsets[4]);
     output_ = reinterpret_cast<float*>(p += offsets[5]);
+    pick_rows_ = pick_rows;
+    pick_count_ = pick_count;
+    if (pick_rows)
+        weighted_picks_ = reinterpret_cast<uint16_t*>(p + offsets[6]);
     void* device = nullptr;
     st = checked(hipMalloc(&device, 64 + experts * 4), "CPU MoE device state");
     if (!st.ok())
@@ -141,7 +147,22 @@ Result<unsigned> CpuMoe::job(const runtime::WeightSlot& gate, const runtime::Wei
                 w.cols,
                 w.exl3_ka};
     };
-    jobs_[count] = {{matrix(gate), matrix(up), matrix(down)}, gate.experts};
+    jobs_[count] = {{matrix(gate), matrix(up), matrix(down)}, gate.experts, 0.f};
+    job_count_.store(count + 1, std::memory_order_release);
+    return count;
+}
+
+Result<unsigned> CpuMoe::job(const cpu_moe::Expert& planes, unsigned host_slots, float swiglu_limit) {
+    if (planes.gate.k != hidden_ || !host_slots || host_slots > kernel::kMoeRouterMaxExperts ||
+        !planes.gate.tiles || !planes.up.tiles || !planes.down.tiles)
+        return Status::invalid_argument("CPU MoE job geometry", __FILE__, __LINE__);
+    const unsigned count = job_count_.load(std::memory_order_acquire);
+    for (unsigned i = 0; i < count; ++i)
+        if (jobs_[i].planes.gate.tiles == planes.gate.tiles)
+            return i;
+    if (count == max_jobs)
+        return Status::invalid_state("CPU MoE job table is full", __FILE__, __LINE__);
+    jobs_[count] = {planes, host_slots, swiglu_limit};
     job_count_.store(count + 1, std::memory_order_release);
     return count;
 }
@@ -157,6 +178,7 @@ Status CpuMoe::publish(unsigned job, bool split, unsigned tokens, unsigned top_k
     if (!st.ok())
         return st;
     if (!bell_ || job >= job_count_.load(std::memory_order_acquire) || !tokens || tokens > max_rows ||
+        (weighted_picks_ && (tokens > pick_rows_ || top_k != pick_count_)) ||
         hidden != hidden_ || !top_k || top_k > kernel::kMoeRouterMaxTopK || !experts ||
         experts > kernel::kMoeRouterMaxExperts)
         return Status::invalid_state("CPU MoE publish shape", __FILE__, __LINE__);
@@ -171,6 +193,13 @@ Status CpuMoe::publish(unsigned job, bool split, unsigned tokens, unsigned top_k
 Status CpuMoe::split(const uint32_t* miss_slot, uint32_t* miss_rows, const uint32_t* miss_count,
                      const int32_t* slots, unsigned experts, hipStream_t stream) {
     return checked(kernel::launch_cpu_moe_split(bell_, take_, miss_slot, miss_rows, miss_count, slots,
+                                                device_slots_, experts, stream),
+                   "CPU MoE split");
+}
+
+Status CpuMoe::split(const int32_t* slots, unsigned experts, hipStream_t stream) {
+    uint32_t* zero = counter_ + 1;
+    return checked(kernel::launch_cpu_moe_split(bell_, take_, zero, zero, zero, slots,
                                                 device_slots_, experts, stream),
                    "CPU MoE split");
 }
@@ -217,8 +246,14 @@ void CpuMoe::worker_loop() {
             }
             // 再生中の後続層は止められない。故障したエンジンを再使用せず、待機中の GPU に応答する。
             if (failed_.load(std::memory_order_relaxed)) {
-                std::memset(output_, 0, size_t(std::min(bell_->tokens, max_rows)) * hidden_ * 4);
-                store(bell_->split, ticket);
+                const unsigned tokens = std::min(bell_->tokens, max_rows);
+                std::fill_n(output_, size_t(tokens) * hidden_, 0.f);
+                if (weighted_picks_)
+                    std::fill_n(weighted_picks_, size_t(std::min(tokens, pick_rows_)) * pick_count_ * hidden_, 0);
+                if (load(bell_->split) != ticket) {
+                    std::fill_n(take_, kernel::kMoeRouterMaxExperts, 0);
+                    store(bell_->split, ticket);
+                }
             }
             store(bell_->done, ticket);
             idle_since = last_done = Clock::now();
@@ -278,7 +313,7 @@ Status CpuMoe::serve(uint32_t ticket) {
             const auto cold = unsigned(-1 - slot);
             if (cold >= j.host_slots)
                 return Status::invalid_state("CPU MoE host slot", __FILE__, __LINE__);
-            routes_.push_back({cold, i / top_k, weights_[i]});
+            routes_.push_back({cold, i / top_k, weights_[i], i % top_k});
         }
     }
     std::sort(routes_.begin(), routes_.end(), [](const auto& a, const auto& b) {
@@ -291,7 +326,8 @@ Status CpuMoe::serve(uint32_t ticket) {
         routes = &cpu_routes_;
     }
     store(bell_->split, ticket);
-    auto st = engine_.run(j.planes, j.host_slots, routes->data(), routes->size(), input_, tokens, output_);
+    auto st = engine_.run(j.planes, j.host_slots, routes->data(), routes->size(), input_, tokens, output_,
+                          j.swiglu_limit, weighted_picks_, top_k);
     if (profile_ && st.ok()) {
         ++calls_;
         cold_routes_ += routes->size();

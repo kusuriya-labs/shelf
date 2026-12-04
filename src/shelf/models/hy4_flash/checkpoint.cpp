@@ -1,9 +1,12 @@
 #include <shelf/models/hy4_flash/checkpoint.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <hip/hip_runtime.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <unistd.h>
 #include <sys/resource.h>
 #include <cmath>
@@ -230,8 +233,29 @@ void Checkpoint::report_engram_residency(const char *phase) const {
             phase, resident, total, page);
 }
 Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &layout,
-                       int ep_size, int tp_size)
-    : owners(layout), has_draft(!draft.empty()), ep(ep_size), tp(tp_size), ranks(ep_size * tp_size) {
+                       int ep_size, int tp_size, int requested_host_experts, bool requested_moe_cpu)
+    : owners(layout), has_draft(!draft.empty()), ep(ep_size), tp(tp_size), ranks(ep_size * tp_size),
+      host_experts(requested_host_experts), moe_cpu(requested_moe_cpu) {
+    if (!moe_cpu) {
+        const char *env = std::getenv("SHELF_MOE_CPU");
+        if (env && *env) {
+            require(std::string_view(env) == "0" || std::string_view(env) == "1",
+                    "SHELF_MOE_CPU は 0 または 1 で指定してください");
+            moe_cpu = std::string_view(env) == "1";
+        }
+    }
+    if (host_experts == 0) {
+        const char *env = std::getenv("SHELF_MOE_HOST_EXPERTS");
+        if (env && *env) {
+            auto [p, err] = std::from_chars(env, env + std::strlen(env), host_experts);
+            require(err == std::errc{} && p == env + std::strlen(env) && host_experts >= 0 && host_experts <= 511,
+                    "SHELF_MOE_HOST_EXPERTS が不正です");
+        }
+    } else {
+        require(host_experts > 0 && host_experts <= 511, "ホスト常駐 expert 数は 1〜511 で指定してください");
+    }
+    require(!(moe_cpu || host_experts > 0) || (ep == 1 && tp == 1),
+            "CPU MoE / ホスト常駐 expert は EP=1, TP=1 の単一 GPU のみ対応します");
     require(ep >= 1 && tp >= 1 && ranks <= 4, "EP / TP の構成が不正です");
     require(tp == 1 || tp == 2 || (tp == 4 && ep == 1), "TP は 1、2 または EP 1 × TP 4 に対応します");
     split_lm_head = lm_head_tp_enabled(ranks);
@@ -475,6 +499,88 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
                     std::abs(bpw - report.at("decoder_code_bpw").get<double>()) < 1e-8,
                 "実重みに基づく平均 bpw が一致しません");
     }
+    require(!moe_cpu || !mixed, "Hy4 の --moe-cpu は混合ビット幅モデル（mixed_plan）に未対応です");
+    auto slot_bytes_of = [&] {
+        size_t total_slot = 0;
+        for (int layer = 1; layer <= 41; ++layer) {
+            std::string stem = "model.layers." + std::to_string(layer) + ".mlp.experts.0.";
+            for (const char *proj : {"gate_proj", "up_proj", "down_proj"})
+                for (const char *ext : {".suh", ".svh", ".trellis"})
+                    total_slot += (source.at(stem + proj + ext).bytes + 15) & ~size_t(15);
+        }
+        return total_slot;
+    };
+    size_t slot_bytes = 0;
+    if (moe_cpu && host_experts == 0) {
+        slot_bytes = slot_bytes_of();
+        const char *reserve_env = std::getenv("SHELF_MOE_CPU_RESERVE_MIB");
+        unsigned long reserve_mib = 4096ul;
+        if (reserve_env && *reserve_env) {
+            auto [p, err] = std::from_chars(reserve_env, reserve_env + std::strlen(reserve_env), reserve_mib);
+            require(err == std::errc{} && p == reserve_env + std::strlen(reserve_env),
+                    "SHELF_MOE_CPU_RESERVE_MIB が不正です");
+        }
+        size_t free_vram = 0, total_vram = 0;
+        require(hipSetDevice(0) == hipSuccess && hipMemGetInfo(&free_vram, &total_vram) == hipSuccess,
+                "GPU 空き容量の取得に失敗しました");
+        const size_t body = (bytes[0] + 15) & ~size_t(15);
+        require(body < free_vram && reserve_mib <= ((free_vram - body - 1) >> 20),
+                "VRAM の空き容量が CPU MoE の予約要件に不足しています");
+        const size_t reserve_bytes = size_t(reserve_mib) << 20;
+        const size_t hot = std::min<size_t>(512, (free_vram - body - reserve_bytes) / slot_bytes);
+        require(hot >= 2, "VRAM に常駐可能な expert 数が不足しています");
+        host_experts = int(512 - hot);
+    }
+    if (host_experts > 0) {
+        if (!slot_bytes) slot_bytes = slot_bytes_of();
+        const int hot = 512 - host_experts;
+        require(hot >= 1 && host_experts <= 511, "ホスト常駐 expert 数が範囲外です");
+        for (int layer = 0; layer < 41; ++layer)
+            for (int e = 0; e < 512; ++e)
+                owners[layer][e] = e < hot ? 0 : (moe_cpu ? (-1 - (e - hot)) : 0);
+        fprintf(stderr, "CPU_MOE hot=%d cold=%d slot_bytes=%zu\n", hot, host_experts, slot_bytes);
+    }
+    const int hot = 512 - host_experts;
+    for (const auto &key : deferred_expert_keys) {
+        const auto &src = source.at(key);
+        const auto base = base_name(key);
+        int layer = 0, e = 0;
+        require(sscanf(key.c_str(), "model.layers.%d.mlp.experts.%d.", &layer, &e) == 2 && layer >= 1 &&
+                    layer <= 41 && e >= 0 && e < 512,
+                "expert 名が不正です");
+        if (host_experts > 0 && e >= hot)
+            continue;
+        int group = owners[layer - 1][e];
+        require(group >= 0 && group < mg, "expert の所有 group が不正です");
+        std::vector<int> targets;
+        if (tp == 4) {
+            targets.push_back(group);
+        } else {
+            for (int t = 0; t < tp; ++t)
+                targets.push_back(group * tp + t);
+        }
+        const Split split = split_name(base, tp, split_lm_head);
+        for (int r : targets) {
+            const int slice_rank = r % tp;
+            Weight view = make_view(*this, key, src, split, slice_rank, tp);
+            view.rank = r;
+            view.offset = (bytes[r] + 15) & ~size_t(15);
+            view.expert_trellis = key.ends_with(".trellis");
+            bytes[r] = view.offset + view.bytes;
+            auto [it, ok] = local[r].emplace(key, std::move(view));
+            require(ok, "tensor 名の重複: " + key);
+            upload_order[r].push_back(&it->second);
+            auto &logical = local_shape[r][base];
+            logical = {1536, 1536};
+            if (split == Split::N)
+                logical[1] /= tp;
+            else if (split == Split::K)
+                logical[0] /= tp;
+            if (tp > 1 && split == Split::K)
+                row_split[r].insert(base);
+        }
+    }
+    deferred_expert_keys.clear();
 }
 void Checkpoint::load(const Path &directory, bool draft) {
     auto index = read_json(directory / "model.safetensors.index.json").at("weight_map");
@@ -498,6 +604,10 @@ void Checkpoint::load(const Path &directory, bool draft) {
             if (key.ends_with(".mul1") || key.ends_with(".lookup_table"))
                 continue;
             const auto base = base_name(key);
+            if (expert_name(base)) {
+                deferred_expert_keys.push_back(key);
+                continue;
+            }
             const bool lm_head_slice = split_lm_head && base == "lm_head";
             std::vector<int> targets;
             const int mg = moe_groups();

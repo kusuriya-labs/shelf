@@ -23,17 +23,22 @@ build/shelf-compute inkling2 /path/to/checkpoint input_ids.txt 4 ARENA_MIB
 
 `ARENA_MIB` には重みと推論状態を収める GPU メモリ容量を MiB 単位の整数で指定する。greedy で最大 `NEW_TOKENS` 個を生成し、`config.json` の EOS を生成した時点で打ち切る。出力の `GENERATED_IDS` には EOS も含む。入力 ID は配布の tokenizer と chat template で作成する。1 シーケンス・BF16 KV の経路で、`--serve-stdio`、prefix cache、複数 GPU、Vision、および DSpark には対応しない。測定方法は [shelf-bench](bench.md#inkling-2-mini) を参照。
 
-## Qwen3.8-Flash-Next の CPU 併用
+## Qwen3.8-Flash-Next / Hy4-flash の CPU 併用
 
-単一の R9700 で 3bit または 4bit の EXL3-INT8（mul24）を使う場合は、`--moe-cpu` でホスト側のエキスパートを AVX2・FMA・F16C 対応の CPU に割り当てられる。既定で 64 スレッドのプールを作り、decode 規模の層では 32 スレッドを使う。prefill ではルート数の多いホスト側エキスパートを GPU が、残りを CPU が並行して計算するので、`--prefill-chunk` は大きいほど重みの読み直しが減る（4096 トークンまで CPU 経路を使う）。モデルディレクトリには対応する PLE 表も必要になる。PLE 表はトークンごとにランダムに読まれるため、HDD 上の配置では decode が大きく遅れる。NVMe などランダム読み出しの速い場所に置く。
+単一の R9700 で 3bit または 4bit の EXL3-INT8（mul24）を使う場合は、`--moe-cpu` でホスト側のエキスパートを AVX2・FMA・F16C 対応の CPU に割り当てられる。既定で 64 スレッドのプールを作り、decode 規模の層では 32 スレッドを使う。prefill ではルート数の多いホスト側エキスパートを GPU が、残りを CPU が並行して計算するので、チャンク長は大きいほど重みの読み直しが減る（Qwen3.8-Flash-Next は 4096 トークンまで、Hy4-flash は 1024 行タイル単位で 1 回の prefill を CPU 経路で処理する）。Qwen3.8-Flash-Next では PLE 表を、Hy4-flash では Engram ディレクトリを使用する。PLE 表はトークンごとにランダムに読まれるため、HDD 上の配置では decode が大きく遅れる。NVMe などランダム読み出しの速い場所に置く。
 
 ```bash
-ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55 build/shelf-compute \
+ROCR_VISIBLE_DEVICES=GPU-0 build/shelf-compute \
     --model-dir /path/to/Flash-Next-4bpw-with-Ngram4 \
     --moe-cpu --input-ids-file prompt.ids --max-new-tokens 32
+
+ROCR_VISIBLE_DEVICES=GPU-0 build/shelf-compute hy4 generate \
+    --model-dir /path/to/Hy4-flash-4bpw --engram-dir /path/to/engram \
+    --moe-cpu --moe-host-experts 352 --max-seq-len 4096 --chunk 2048 \
+    --input-ids-file prompt.ids --max-new-tokens 32
 ```
 
-ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。長いコンテキストや同時要求数に応じて `SHELF_MOE_CPU_RESERVE_MIB` を増やせる。512 エキスパートの手動配置ではホスト側を 2〜510 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。スレッド数と計測設定は [環境変数](env_vars.md) を参照。
+ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。長いコンテキストや同時要求数に応じて `SHELF_MOE_CPU_RESERVE_MIB` を増やせる。512 エキスパートの手動配置は Qwen3.8-Flash-Next では 2〜510、Hy4-flash では 1〜511 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。Hy4-flash の単一 GPU 構成（`--expert-parallel 1 --tensor-parallel 1`）では `--moe-cpu` または `--moe-host-experts` 指定時に `--placement` を省略できる。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。Hy4-flash 固有の詳細は [Hy4-flash の実行](hy4_flash.md)、スレッド数と計測設定は [環境変数](env_vars.md) を参照。
 
 ## EXL3-INT8 prefill
 

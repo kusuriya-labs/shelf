@@ -83,11 +83,18 @@ def _resolve_compute_binary(explicit: str | None) -> str:
 
 
 def build_compute_argv(opts) -> list[str]:
-    if getattr(opts, "placement", None):
+    if (getattr(opts, "placement", None) or getattr(opts, "is_hy4", False) or
+            getattr(opts, "engram_dir", None) or getattr(opts, "dfly_dir", None)):
         argv = [opts.compute, "hy4", "serve", "--model-dir", opts.model_dir,
-                "--engram-dir", opts.engram_dir or opts.model_dir, "--placement", opts.placement,
-                "--max-seq-len", str(opts.max_seq_len), "--chunk", str(opts.prefill_chunk),
-                "--max-concurrent-requests", str(opts.max_concurrent_requests)]
+                "--engram-dir", opts.engram_dir or opts.model_dir]
+        if getattr(opts, "placement", None):
+            argv += ["--placement", opts.placement]
+        argv += ["--max-seq-len", str(opts.max_seq_len), "--chunk", str(opts.prefill_chunk),
+                 "--max-concurrent-requests", str(opts.max_concurrent_requests)]
+        if getattr(opts, "moe_cpu", False):
+            argv.append("--moe-cpu")
+        if getattr(opts, "moe_host_experts", None) is not None:
+            argv += ["--moe-host-experts", str(opts.moe_host_experts)]
         if opts.expert_parallel > 1 or opts.tensor_parallel > 1:
             argv += ["--expert-parallel", str(opts.expert_parallel)]
         if opts.tensor_parallel > 1:
@@ -694,11 +701,13 @@ def parse_args(argv=None):
     opts = parser.parse_args(argv)
     if opts.prefix_cache_strategy == "off":
         opts.prefix_cache = 0
+    is_hy4_hint = bool(opts.placement or opts.engram_dir or opts.dfly_dir)
+    opts._prefill_chunk_explicit = opts.prefill_chunk is not None
     if opts.prefill_chunk is None:
-        opts.prefill_chunk = 1024 if opts.placement else 8192
-    if opts.placement and opts.kv_cache_dtype.startswith("rotg4"):
+        opts.prefill_chunk = 1024 if is_hy4_hint else 8192
+    if is_hy4_hint and opts.kv_cache_dtype.startswith("rotg4"):
         parser.error("Hy4-flash の MLA KV は RotG4 に対応していません")
-    if opts.placement and not 1 <= opts.prefill_chunk <= 4096:
+    if is_hy4_hint and not 1 <= opts.prefill_chunk <= 4096:
         parser.error("Hy4 の --prefill-chunk は 1〜4096 で指定してください")
 
     devices = [part.strip() for part in opts.device.split(",") if part.strip()]
@@ -853,8 +862,18 @@ async def _serve(opts) -> int:
     is_hunyuan_dense = model_type == "hunyuan_v1_dense"
     non_reasoning = is_plamo or is_hunyuan_dense
     is_hy4 = model_type == "hy_v4_flash"
-    if is_hy4 != bool(opts.placement) or (not is_hy4 and (opts.dfly_dir or opts.engram_dir)):
-        raise SystemExit("Hy4-flash には --placement と FP8 Engram が必要です")
+    if is_hy4:
+        if (opts.expert_parallel > 1 or opts.tensor_parallel > 1) and not opts.placement:
+            raise SystemExit("Hy4-flash の複数 GPU 構成には --placement が必要です")
+        opts.is_hy4 = True
+        if not getattr(opts, "_prefill_chunk_explicit", False):
+            opts.prefill_chunk = 1024
+        if not 1 <= opts.prefill_chunk <= 4096:
+            raise SystemExit("Hy4 の --prefill-chunk は 1〜4096 で指定してください")
+        if opts.kv_cache_dtype.startswith("rotg4"):
+            raise SystemExit("Hy4-flash の MLA KV は RotG4 に対応していません")
+    elif opts.placement or opts.dfly_dir or opts.engram_dir:
+        raise SystemExit("Hy4-flash 以外では --placement / --dfly-dir / --engram-dir を指定できません")
     if is_hy4:
         if opts.ngram or opts.mtp or opts.dflash2_model_dir or opts.pipeline_parallel != 1:
             raise SystemExit("Hy4-flash は --dfly-dir に対応します")

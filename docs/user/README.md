@@ -27,7 +27,7 @@ Shelf は AMD RDNA4 GPU（`gfx1201`）向けの推論ランタイムである。
 - **Qwen3.5 / Qwen3.6 MoE・Qwen4Exp（Qwen3.8-Flash-Next）**（`qwen3_5_moe` / `qwen4_exp`）: Quark MXFP4 / EXL3-INT8。TP / EP / PP 並列、単一リクエスト AR decode 融合（Qwen3.5/3.6 MoE）、外部 BF16 MTP（`--mtp-dir`）・DFlash2 8-tap 投機、QSA・PLE・`Looped-Qwen3.8-Flash-Next (alesha_v3)`（`--loop-adapter`）・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）（Qwen4Exp）に対応。
 - **PLaMo 3 Translate**（`plamo3`・実験的）: 0.8B / 2B / 8B BF16 および 2B EXL3-INT8（単一要求 decode の Persistent Megakernel 対応）。[compute.md](compute.md) / [server.md](server.md#plamo-3-translate)。
 - **Hy-MT3**（`hunyuan_v1_dense`）: 1.8B / 7B BF16 および EXL3-INT8（単一要求 decode の層内融合対応）。[../developer/hunyuan_dense.md](../developer/hunyuan_dense.md)。
-- **Hy4-flash**: 専用ローダ・MLA / sliding attention・EP 並列・FP8 Engram 対応。[hy4_flash.md](hy4_flash.md)。
+- **Hy4-flash**: 専用ローダ・MLA / sliding attention・EP / TP 並列・FP8 Engram・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu` / `--moe-host-experts`）対応。[hy4_flash.md](hy4_flash.md)。
 - **Inkling-2-Mini**（`inkling2_loop`・実験的）: 単一 GPU・単一シーケンスの BF16 / NVFP4 / MXFP8 および EXL3-INT8 実行・decode 融合（`shelf-bench` で DSpark 投機評価対応）。[compute.md](compute.md#inkling-2-mini-テキスト実行実験的) / [bench.md](bench.md#inkling-2-mini)。
 - **Prefix Cache / オプショナル `kv-tier` L2・L3 オフロード**: Radix / Slot 方式の GPU-resident KV 共有とホスト checkpoint に加え、`-DSHELF_ENABLE_KV_TIER=ON` ビルドで L2 RAM / L3 NVMe（`--kv-tier-dir`）への退避・冷復元に対応。[build.md](build.md) / [compute.md](compute.md#prefix-cache)。
 

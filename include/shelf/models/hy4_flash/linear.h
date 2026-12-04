@@ -41,6 +41,10 @@ extern "C" hipError_t shelf_hy4_expert_linear(const uint16_t *x, const Hy4Expert
                                               const Hy4ExpertBatch *batches, int num_batches, int mixed, int k,
                                               int n, hipStream_t stream = nullptr);
 
+hipError_t shelf_hy4_combine_cpu(const uint16_t *values, const Hy4Route *routes, const uint16_t *cold,
+                                 const int *offsets, const int *inverse, const int32_t *ids, const int *owners,
+                                 uint16_t *output, int rows, hipStream_t stream);
+
 hipError_t shelf_hy4_shared_gate_up(const uint16_t *input, Hy4ExpertProjection gate, Hy4ExpertProjection up,
                                     float *partial, uint16_t *output, int rows, hipStream_t stream);
 
@@ -64,7 +68,7 @@ hipError_t shelf_hy4_expert_decode(const uint16_t *latent, const Hy4ExpertProjec
                                    const Hy4Route *routes, const int *count, int capacity, int intermediate,
                                    int8_t *codes, float *scales, float *partial, uint16_t *output,
                                    hipStream_t stream, const Hy4ExpertBatch *batches,
-                                   const int *num_batches, bool prefill);
+                                   const int *num_batches, bool prefill, bool nmajor = false);
 
 hipError_t shelf_hy4_prefill_wmma(const int8_t* codes, const float* scales, uint32_t code_stride,
                                  uint32_t scale_stride_bytes, const int8_t* dense_weights, float* yprime,

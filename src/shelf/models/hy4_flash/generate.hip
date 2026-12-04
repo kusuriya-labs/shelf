@@ -687,13 +687,24 @@ Mat Target::layers(const std::vector<int> &ids, bool verify, bool need_head) {
     checked(hipMemcpyAsync(state.row(op.gpu.batch_draft ? max_verify_rows * op.slot : 0).p, h.p, h.bytes(), hipMemcpyDeviceToDevice, op.stream));
     return h;
 }
-std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool need_head, const Path &dump) {
+static void drain_cpu_moe(Ops &op) {
+    if (op.gpu.cpu_moe) {
+        (void)hipStreamSynchronize(op.gpu.local_expert[op.rank]);
+        (void)op.gpu.cpu_moe->drain(op.stream);
+    }
+}
+std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool need_head, const Path &dump) try {
     const int rows = int(ids.size()), start = int(history.size());
     if (ids.empty() || history.size() + ids.size() > op.gpu.tokens || (verify && rows > max_verify_rows))
         throw std::runtime_error("入力列が KV の範囲外です");
     if (std::any_of(ids.begin(), ids.end(), [](int id) { return id < 0 || id >= 120832; }))
         throw std::runtime_error("token ID が範囲外です");
     auto &gpu = op.gpu;
+    if (gpu.cpu_moe) {
+        auto st = gpu.cpu_moe->status();
+        if (!st.ok())
+            throw std::runtime_error(st.message());
+    }
     if (gpu.kv_pages_total > 0) {
         if (op.rank == 0 && !gpu.allocate_slot_pages(op.slot, size_t(start) + size_t(rows)))
             throw std::runtime_error("KV ページが不足しています");
@@ -749,6 +760,7 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
             }
             checked(hipMemcpyAsync(gpu.graph_input[op.rank]->engram, input.engram, sizeof(input.engram),
                                    hipMemcpyHostToDevice, op.stream));
+            std::vector<int> tokens_out;
             if (gpu.tp_size > 1) {
                 gpu.all_barrier->arrive_and_wait();
                 if (op.rank == 0) {
@@ -770,9 +782,15 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
             }
             history.insert(history.end(), ids.begin(), ids.end());
             op.arena.cursor = gpu.tp_size > 1 ? plan->tp_cursor[op.rank] : plan->cursor;
-            return predict(state.row(0, rows), start + 1, false, dump, verify ? target_probs : nullptr,
-                           gpu.tp_size > 1 ? plan->tp_logits[op.rank] : plan->logits,
-                           gpu.tp_size > 1 ? plan->tp_tokens[op.rank] : plan->tokens, true);
+            tokens_out = predict(state.row(0, rows), start + 1, false, dump, verify ? target_probs : nullptr,
+                                 gpu.tp_size > 1 ? plan->tp_logits[op.rank] : plan->logits,
+                                 gpu.tp_size > 1 ? plan->tp_tokens[op.rank] : plan->tokens, true);
+            if (gpu.cpu_moe) {
+                auto st = gpu.cpu_moe->status();
+                if (!st.ok())
+                    throw std::runtime_error(st.message());
+            }
+            return tokens_out;
         }
         op.arena.cursor = base;
     }
@@ -784,10 +802,20 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
     auto prefetch = std::getenv("SHELF_HY4_ENGRAM_PREFETCH");
     if (!prefetch || prefetch[0] != '0')
         op.prefetch_engram(ids, prior);
+    std::vector<int> tokens_out;
     Mat h = layers(ids, verify, need_head);
     history.insert(history.end(), ids.begin(), ids.end());
-    return need_head ? predict(h, history.size() - h.rows + 1, false, dump, verify ? target_probs : nullptr)
-                     : std::vector<int>{};
+    if (need_head)
+        tokens_out = predict(h, history.size() - h.rows + 1, false, dump, verify ? target_probs : nullptr);
+    if (gpu.cpu_moe) {
+        auto st = gpu.cpu_moe->status();
+        if (!st.ok())
+            throw std::runtime_error(st.message());
+    }
+    return tokens_out;
+} catch (...) {
+    drain_cpu_moe(op);
+    throw;
 }
 std::vector<int> Target::draft_steps(int anchor, int *device_ids) {
     op.arena.cursor = base;
@@ -1608,7 +1636,7 @@ struct BatchSync {
     std::array<int, 32> keep{};
 };
 void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &stats, bool adaptive,
-                  const std::function<void(int, int)> &emit, BatchSync *sync = nullptr) {
+                  const std::function<void(int, int)> &emit, BatchSync *sync = nullptr) try {
     Ops &op = target.op;
     auto &gpu = op.gpu;
     op.batch_decode = true;
@@ -1672,6 +1700,12 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     float *logits = nullptr;
     int *tokens = nullptr;
     bool replayed = false;
+    if (gpu.cpu_moe) {
+        auto st = gpu.cpu_moe->status();
+        if (!st.ok())
+            throw std::runtime_error(st.message());
+    }
+    std::vector<int> next(ids.size());
     if (layout.row_offsets.empty() && gpu.batch_input[op.rank] && target.target_graph && !gpu.target_capture_failed) {
         auto key = batch_graph_key(target, lanes, rows, false);
         auto plan = capture_cached(op, gpu.target_graphs, gpu.target_victim, gpu.target_capture_failed, key,
@@ -1757,8 +1791,12 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
         if (gpu.tp_size > 1 && gpu.lm_head_tp)
             gpu.tp_broadcast_ids(device, op.rank, int(ids.size()));
     }
-    std::vector<int> next(ids.size());
     op.copy(next.data(), device, next.size() * sizeof(int), hipMemcpyDeviceToHost);
+    if (gpu.cpu_moe) {
+        auto st = gpu.cpu_moe->status();
+        if (!st.ok())
+            throw std::runtime_error(st.message());
+    }
     if (std::find(next.begin(), next.end(), -1) != next.end())
         throw std::runtime_error("有効な出力 logit がありません");
     std::vector<std::vector<int>> lane_actual(lanes.size());
@@ -1820,6 +1858,9 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
         if (emit && op.rank == 0)
             for (int i = 0; i < keep; ++i) emit(lane.id, actual[i]);
     }
+} catch (...) {
+    drain_cpu_moe(target.op);
+    throw;
 }
 }
 std::vector<std::vector<int>> generate_batch(Residency &gpu, const std::vector<std::vector<int>> &prompts,

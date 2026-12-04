@@ -52,7 +52,6 @@ const char* stype_name(SType dtype) noexcept {
 namespace {
 
 struct MappedFile {
-    int fd = -1;
     void* data = MAP_FAILED;
     std::size_t size = 0;
 
@@ -66,8 +65,7 @@ struct MappedFile {
     MappedFile& operator=(const MappedFile&) = delete;
 
     MappedFile(MappedFile&& other) noexcept
-        : fd(other.fd), data(other.data), size(other.size) {
-        other.fd = -1;
+        : data(other.data), size(other.size) {
         other.data = MAP_FAILED;
         other.size = 0;
     }
@@ -75,10 +73,8 @@ struct MappedFile {
     MappedFile& operator=(MappedFile&& other) noexcept {
         if (this != &other) {
             close();
-            fd = other.fd;
             data = other.data;
             size = other.size;
-            other.fd = -1;
             other.data = MAP_FAILED;
             other.size = 0;
         }
@@ -90,43 +86,36 @@ struct MappedFile {
             munmap(data, size);
             data = MAP_FAILED;
         }
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
     }
 
     bool ok() const {
-        return data != MAP_FAILED && fd >= 0 && size > 0;
+        return data != MAP_FAILED && size > 0;
     }
 };
 
 Result<MappedFile> mmap_file(const std::string& path) {
     MappedFile mf;
-    mf.fd = ::open(path.c_str(), O_RDONLY);
-    if (mf.fd < 0) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         return Status::invalid_argument("cannot open file", __FILE__, __LINE__);
     }
 
     struct stat st{};
-    if (fstat(mf.fd, &st) < 0) {
-        ::close(mf.fd);
-        mf.fd = -1;
+    if (fstat(fd, &st) < 0) {
+        ::close(fd);
         return Status::invalid_argument("cannot stat file", __FILE__, __LINE__);
     }
 
     if (st.st_size == 0) {
-        ::close(mf.fd);
-        mf.fd = -1;
+        ::close(fd);
         return Status::invalid_argument("file is empty", __FILE__, __LINE__);
     }
 
     mf.size = static_cast<std::size_t>(st.st_size);
 
-    mf.data = mmap(nullptr, mf.size, PROT_READ, MAP_PRIVATE, mf.fd, 0);
+    mf.data = mmap(nullptr, mf.size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
     if (mf.data == MAP_FAILED) {
-        ::close(mf.fd);
-        mf.fd = -1;
         return Status::invalid_argument("mmap failed", __FILE__, __LINE__);
     }
 

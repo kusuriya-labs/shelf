@@ -11,7 +11,7 @@ hipError_t shelf_hy4_wmma_experts(const int8_t *, const float *, const Hy4Expert
 hipError_t shelf_hy4_wmma_decode(const int8_t *codes, const float *scales, const Hy4ExpertProjection *matrices,
                                  const Hy4Route *routes, const int *count, float *partial, int capacity,
                                  int k, int n, int projections, hipStream_t stream, const Hy4ExpertBatch *batches,
-                                 const int *num_batches, bool prefill);
+                                 const int *num_batches, bool prefill, bool nmajor = false);
 namespace {
 using namespace shelf::kernel::exl3_detail;
 using namespace shelf::kernel::exl3_detail::mul24;
@@ -438,10 +438,48 @@ hipError_t shelf_hy4_head_argmax(const uint16_t *x, const uint16_t *suh, const u
     return hipGetLastError();
 }
 
+namespace {
+template<bool Decode>
+__global__ void combine_cpu(const uint16_t *values, const Hy4Route *routes, const uint16_t *cold,
+                            const int *offsets, const int *inverse, const int32_t *ids, const int *owners,
+                            uint16_t *output) {
+    const int row = blockIdx.y, col = blockIdx.x * 256 + threadIdx.x;
+    int hot = Decode ? offsets[row] : 0;
+    float sum = 0;
+    for (int i = row * 16; i < (row + 1) * 16; ++i) {
+        int j = -1;
+        if constexpr (Decode) {
+            if (owners[ids[i]] == 0) {
+                j = inverse ? inverse[hot] : hot;
+                ++hot;
+            }
+        } else {
+            j = inverse[i];
+        }
+        const float term = j < 0 ? bf16_bits_to_f32(cold[i * 1536 + col])
+                                 : round_bf16(routes[j].weight * bf16_bits_to_f32(values[j * 1536 + col]));
+        sum = round_bf16(sum + term);
+    }
+    output[row * 1536 + col] = f32_to_bf16_rne_device(sum);
+}
+}
+hipError_t shelf_hy4_combine_cpu(const uint16_t *values, const Hy4Route *routes, const uint16_t *cold,
+                                 const int *offsets, const int *inverse, const int32_t *ids, const int *owners,
+                                 uint16_t *output, int rows, hipStream_t stream) {
+    if (!values || !routes || !cold || !output || rows < 1 || (offsets ? (!ids || !owners) : !inverse))
+        return hipErrorInvalidValue;
+    if (offsets)
+        combine_cpu<true><<<dim3(6, rows), 256, 0, stream>>>(values, routes, cold, offsets, inverse, ids, owners, output);
+    else
+        combine_cpu<false><<<dim3(6, rows), 256, 0, stream>>>(values, routes, cold, nullptr, inverse, nullptr, nullptr, output);
+    return hipGetLastError();
+}
+
 hipError_t shelf_hy4_expert_decode(const uint16_t *latent, const Hy4ExpertProjection *matrices,
                                    const Hy4Route *routes, const int *count, int capacity, int intermediate,
                                    int8_t *codes, float *scales, float *partial, uint16_t *output,
-                                   hipStream_t stream, const Hy4ExpertBatch *batches, const int *num_batches, bool prefill) {
+                                   hipStream_t stream, const Hy4ExpertBatch *batches, const int *num_batches,
+                                   bool prefill, bool nmajor) {
     if (!latent || !matrices || !routes || !count || !codes || !scales || !partial || !output ||
         (prefill && !batches) || bool(batches) != bool(num_batches) ||
         capacity < 1 || capacity > 16 * (prefill ? shelf::hy4::expert_tile_rows : shelf::hy4::Hy4GroupedPlan::max_rows) ||
@@ -457,7 +495,7 @@ hipError_t shelf_hy4_expert_decode(const uint16_t *latent, const Hy4ExpertProjec
     if (status != hipSuccess)
         return status;
     status = shelf_hy4_wmma_decode(codes, scales, matrices, routes, count, partial, capacity,
-                                   width, intermediate, 2, stream, batches, num_batches, prefill);
+                                   width, intermediate, 2, stream, batches, num_batches, prefill, nmajor);
     if (status != hipSuccess)
         return status;
     rotate_output_swiglu_quant<<<dim3(intermediate / 128, capacity), 32, 0, stream>>>(
@@ -466,7 +504,7 @@ hipError_t shelf_hy4_expert_decode(const uint16_t *latent, const Hy4ExpertProjec
     if (status != hipSuccess)
         return status;
     status = shelf_hy4_wmma_decode(codes, scales, matrices + 2, routes, count, partial, capacity,
-                                   intermediate, width, 1, stream, batches, num_batches, prefill);
+                                   intermediate, width, 1, stream, batches, num_batches, prefill, nmajor);
     if (status != hipSuccess)
         return status;
     if (capacity >= 4)

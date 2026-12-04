@@ -125,3 +125,25 @@ build/shelf-server "${common[@]}" --device "$devices" --expert-parallel "${#capa
 ```
 
 各スロットの `GENERATED_IDS[i]` を同じ転送方式の B=1 の `GENERATED_IDS` と比較する。異なるプロンプトを一括生成するには `--batch-input-files a.ids,b.ids` を、個別の生成上限を指定するには `--batch-max-new-tokens 16,32` を使う。サーバーの検証スクリプトは JSONL 経由で同時投入、待機、個別キャンセル、スロット再利用を検査する。
+
+## 単一 R9700 での CPU 併用 MoE（`--moe-cpu`）
+
+単一の R9700（`EP=1, TP=1`）では `--placement` を用意せずに `--moe-cpu` と `--moe-host-experts N` で routed expert の一部をホストメモリへ退避し、AVX2 対応 CPU と GPU を併用できる（全層の expert ビット幅が一様な EXL3-INT8 モデルのみ対応）。
+
+```bash
+ROCR_VISIBLE_DEVICES=GPU-UUID0 build/shelf-compute hy4 generate \
+  --model-dir /path/to/model --engram-dir /path/to/engram \
+  --moe-cpu --moe-host-experts 352 --max-seq-len 4096 --chunk 2048 \
+  --input-ids-file prompt.ids --max-new-tokens 64 --temperature 0
+
+ROCR_VISIBLE_DEVICES=GPU-UUID0 build/shelf-compute hy4 serve \
+  --model-dir /path/to/model --engram-dir /path/to/engram \
+  --moe-cpu --moe-host-experts 352 --max-seq-len 4096 --chunk 2048
+
+build/shelf-server --model-dir /path/to/model --engram-dir /path/to/engram \
+  --moe-cpu --moe-host-experts 352 --max-seq-len 4096 --prefill-chunk 2048
+```
+
+- **手動指定と自動配置**: `--moe-host-experts` は `1〜511` の範囲で指定できる。`--moe-cpu` のみを指定し `--moe-host-experts` を省略すると、`SHELF_MOE_CPU_RESERVE_MIB`（既定 `4096` MiB）の空き VRAM を残せるように層あたりホスト側 expert 数を自動計算する。
+- **ホストメモリ・GTT・ファイル記述子の上限**: Hy4 4bpw モデルではコールド expert 1 個あたり 41 層合計で約 139 MiB の pinned/mapped（GTT）ホストメモリを使用する。32 GiB VRAM の R9700 でホスト RAM 128 GiB・GTT 約 55 GiB 構成を使う場合は `--moe-host-experts 352` 前後（VRAM 側 160 / ホスト側 352、GTT 約 47.8 GiB）を推奨する。`host_experts > 0` 時の server は既定で Engram を遅延 mmap する。`SHELF_HY4_ENGRAM_MLOCK=1` を明示すると、起動時に全表を読み込んで固定する。シャードを mmap した直後にファイル記述子を閉じるため、同時に必要な記述子数はシャード数に比例しない。
+- **関連環境変数**: `SHELF_MOE_CPU_THREADS`、`SHELF_MOE_CPU_GPU_SHARE`、`SHELF_MOE_CPU_GPU_MIN_ROWS`、`SHELF_MOE_CPU_RESERVE_MIB`、`SHELF_MOE_CPU_PROFILE` は [環境変数](env_vars.md) を参照。

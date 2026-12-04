@@ -273,8 +273,9 @@ int compute(int argc, char **argv) {
     try {
         if (argc == 1 || std::string_view(argv[1]) == "--help") {
             puts(
-                "shelf-compute [hy4] [inspect|reserve|generate|serve] --model-dir PATH --engram-dir PATH --placement "
-                "PATH [--dfly-dir PATH] [--dfly-drafts N] [--dfly-adaptive] [--max-seq-len N] [--kv-pool-tokens N] [--input-ids-file PATH] "
+                "shelf-compute [hy4] [inspect|reserve|generate|serve] --model-dir PATH --engram-dir PATH [--placement "
+                "PATH] [--dfly-dir PATH] [--dfly-drafts N] [--dfly-adaptive] [--moe-cpu] [--moe-host-experts N] "
+                "[--max-seq-len N] [--kv-pool-tokens N] [--input-ids-file PATH] "
                 "[--max-new-tokens N] [--chunk N] [--prefill-decode-interval N] [--temperature T] [--seed N] "
                 "[--dump-logits PATH] [--repeats N] [--expert-parallel N] [--tensor-parallel N] "
                 "[--max-concurrent-requests N] [--batch-size N] [--batch-input-files PATH1,PATH2,...] "
@@ -288,8 +289,8 @@ int compute(int argc, char **argv) {
         size_t kv_pool_tokens = 0;
         Path input, logits_file;
         int count = 32, chunk = 64, repeats = 1, ep = 0, tp = 1, batch_size = 1, max_concurrent = 1,
-            dfly_drafts = 0, prefix_cache = 1, prefill_decode_interval = -1;
-        bool dfly_adaptive = false;
+            dfly_drafts = 0, prefix_cache = 1, prefill_decode_interval = -1, moe_host_experts = 0;
+        bool dfly_adaptive = false, moe_cpu = false;
         std::string batch_files, batch_counts;
         float temperature = 0;
         uint64_t seed = 0;
@@ -297,6 +298,11 @@ int compute(int argc, char **argv) {
             std::string_view key = argv[i];
             if (key == "--dfly-adaptive") {
                 dfly_adaptive = true;
+                ++i;
+                continue;
+            }
+            if (key == "--moe-cpu") {
+                moe_cpu = true;
                 ++i;
                 continue;
             }
@@ -353,6 +359,11 @@ int compute(int argc, char **argv) {
                 auto [p, err] = std::from_chars(value.data(), end, kv_pool_tokens);
                 if (p != end || err != std::errc{} || !kv_pool_tokens)
                     throw std::runtime_error("kv-pool-tokens の値が不正です");
+            } else if (key == "--moe-host-experts") {
+                auto [p, err] = std::from_chars(value.data(), value.data() + value.size(), moe_host_experts);
+                if (p != value.data() + value.size() || err != std::errc{} || moe_host_experts < 0 ||
+                    moe_host_experts > 511)
+                    throw std::runtime_error("moe-host-experts の値が不正です");
             } else if (key == "--placement")
                 placement = value;
             else if (key == "--max-seq-len") {
@@ -365,8 +376,8 @@ int compute(int argc, char **argv) {
         }
         if (mode != "inspect" && mode != "reserve" && mode != "generate" && mode != "serve")
             throw std::runtime_error("未知の動作です");
-        if (model.empty() || engram.empty() || placement.empty())
-            throw std::runtime_error("重みと配置表が必要です");
+        if (model.empty() || engram.empty())
+            throw std::runtime_error("重みと Engram が必要です");
         if (batch_size > 32 || max_concurrent > 32 || (max_concurrent != 1 && mode != "serve" && mode != "reserve"))
             throw std::invalid_argument("スロット数または動作の指定が不正です");
         dfly_drafts = Residency::resolve_draft_tokens(dfly_drafts);
@@ -382,7 +393,12 @@ int compute(int argc, char **argv) {
             ep = visible / tp;
         if (ep * tp != visible)
             throw std::runtime_error("EP × TP と GPU 数が一致しません");
-        Checkpoint checkpoint(model, engram, draft, read_owners(placement), ep, tp);
+        if (placement.empty() && (ep != 1 || tp != 1))
+            throw std::runtime_error("複数 GPU 構成では配置表が必要です");
+        Owners owners{};
+        if (!placement.empty())
+            owners = read_owners(placement);
+        Checkpoint checkpoint(model, engram, draft, owners, ep, tp, moe_host_experts, moe_cpu);
         if (mode == "serve" && (tokens > 2097152 || chunk > max_prefill_chunk))
             throw std::invalid_argument("サーバーの予約長または chunk が範囲外です");
         fprintf(mode == "serve" ? stderr : stdout, "DFly=%d weight_bytes=%zu,%zu,%zu,%zu\n", checkpoint.has_draft, checkpoint.bytes[0],
@@ -450,7 +466,7 @@ int compute(int argc, char **argv) {
                     bool lock = locked && std::string_view(locked) == "1";
                     if (lock && populate && std::string_view(populate) == "0")
                         throw std::invalid_argument("Engram の読み込みを無効にしたまま固定できません");
-                    if (!populate || std::string_view(populate) != "0")
+                    if (populate ? std::string_view(populate) != "0" : (lock || checkpoint.host_experts == 0))
                         checkpoint.populate_engram(lock);
                     if (auto profile = std::getenv("SHELF_HY4_PROFILE_EP");
                         profile && std::string_view(profile) == "1")

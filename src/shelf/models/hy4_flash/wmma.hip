@@ -334,7 +334,7 @@ hipError_t shelf_hy4_wmma(const int8_t *codes, const float *scales, const uint32
 }
 
 namespace {
-template <bool Mixed, bool Decode = false, bool Prefill = false>
+template <bool Mixed, bool Decode = false, bool Prefill = false, bool KMajor = true>
 __global__ void expert_batch(const int8_t *codes, const float *scales, const Hy4ExpertProjection *matrices,
                              const Hy4Route *routes, const Hy4ExpertBatch *batches, float *partial, int k,
                              int n, const int *count = nullptr, int capacity = 0) {
@@ -356,11 +356,11 @@ __global__ void expert_batch(const int8_t *codes, const float *scales, const Hy4
     auto weight = matrix.trellis;
     if constexpr (Prefill) {
         if (matrix.bits == 4) {
-            shelf::kernel::exl3_detail::mul24::group_body<4, 2, false, 4, false, true, true>(
+            shelf::kernel::exl3_detail::mul24::group_body<4, 2, false, 4, false, KMajor, true>(
                 codes + first * k, scales + first * (k / 128), k, k / 128, weight, partial + first * n, batch.count,
                 nullptr, n, k, k / 128, 1, blockIdx.x, 0);
         } else {
-            shelf::kernel::exl3_detail::mul24::group_body<3, 2, false, 4, false, true>(
+            shelf::kernel::exl3_detail::mul24::group_body<3, 2, false, 4, false, KMajor>(
                 codes + first * k, scales + first * (k / 128), k, k / 128, weight, partial + first * n, batch.count,
                 nullptr, n, k, k / 128, 1, blockIdx.x, 0);
         }
@@ -369,22 +369,22 @@ __global__ void expert_batch(const int8_t *codes, const float *scales, const Hy4
     if constexpr (Decode) {
         if (k == 1536 && n == 1536 && matrix.bits == 4) {
             if (batch.count == 1)
-                shelf::kernel::exl3_detail::mul24::group_body<4, 1, false, 4, false, true>(
+                shelf::kernel::exl3_detail::mul24::group_body<4, 1, false, 4, false, KMajor>(
                     codes + first * 1536, scales + first * 12, 1536, 12, weight, partial + first * 1536, 1,
                     nullptr, 1536, 1536, 12, 1, blockIdx.x, 0);
             else
-                shelf::kernel::exl3_detail::mul24::group_body<4, 1, false, 4, false, true, true>(
+                shelf::kernel::exl3_detail::mul24::group_body<4, 1, false, 4, false, KMajor, true>(
                     codes + first * 1536, scales + first * 12, 1536, 12, weight, partial + first * 1536, batch.count,
                     nullptr, 1536, 1536, 12, 1, blockIdx.x, 0);
             return;
         }
     }
     if (Mixed && matrix.bits == 3)
-        shelf::kernel::exl3_detail::mul24::group_body<3, 1, false, 4, false, true>(
+        shelf::kernel::exl3_detail::mul24::group_body<3, 1, false, 4, false, KMajor>(
             codes + first * k, scales + first * (k / 128), k, k / 128, weight, partial + first * n, batch.count,
             nullptr, n, k, k / 128, 1, blockIdx.x, 0);
     else
-        shelf::kernel::exl3_detail::mul24::group_body<4, 1, false, 4, false, true>(
+        shelf::kernel::exl3_detail::mul24::group_body<4, 1, false, 4, false, KMajor>(
             codes + first * k, scales + first * (k / 128), k, k / 128, weight, partial + first * n, batch.count,
             nullptr, n, k, k / 128, 1, blockIdx.x, 0);
 }
@@ -404,14 +404,22 @@ hipError_t shelf_hy4_wmma_experts(const int8_t *codes, const float *scales, cons
 hipError_t shelf_hy4_wmma_decode(const int8_t *codes, const float *scales, const Hy4ExpertProjection *matrices,
                                  const Hy4Route *routes, const int *count, float *partial, int capacity,
                                  int k, int n, int projections, hipStream_t stream, const Hy4ExpertBatch *batches,
-                                 const int *num_batches, bool prefill) {
+                                 const int *num_batches, bool prefill, bool nmajor = false) {
     if (prefill) {
-        expert_batch<true, true, true><<<dim3(n / 64, std::min(capacity, 512 + capacity / 32), projections), 128, 0, stream>>>(
-            codes, scales, matrices, routes, batches, partial, k, n, num_batches, capacity);
+        if (nmajor)
+            expert_batch<true, true, true, false><<<dim3(n / 64, std::min(capacity, 512 + capacity / 32), projections), 128, 0, stream>>>(
+                codes, scales, matrices, routes, batches, partial, k, n, num_batches, capacity);
+        else
+            expert_batch<true, true, true, true><<<dim3(n / 64, std::min(capacity, 512 + capacity / 32), projections), 128, 0, stream>>>(
+                codes, scales, matrices, routes, batches, partial, k, n, num_batches, capacity);
         return hipGetLastError();
     }
     const int groups = batches ? std::min(capacity, 512 + capacity / 16) : capacity;
-    expert_batch<true, true><<<dim3(n / 64, groups, projections), 128, 0, stream>>>(
-        codes, scales, matrices, routes, batches, partial, k, n, batches ? num_batches : count, capacity);
+    if (nmajor)
+        expert_batch<true, true, false, false><<<dim3(n / 64, groups, projections), 128, 0, stream>>>(
+            codes, scales, matrices, routes, batches, partial, k, n, batches ? num_batches : count, capacity);
+    else
+        expert_batch<true, true, false, true><<<dim3(n / 64, groups, projections), 128, 0, stream>>>(
+            codes, scales, matrices, routes, batches, partial, k, n, batches ? num_batches : count, capacity);
     return hipGetLastError();
 }
