@@ -15,7 +15,8 @@
 #include <utility>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 namespace {
 
@@ -138,5 +139,6 @@ Result<std::unique_ptr<::shelf::runtime::PipelineStageModel>> build_pipeline_sta
         std::make_unique<Qwen4ExpPipelineStageModel>(model.release(), stage));
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

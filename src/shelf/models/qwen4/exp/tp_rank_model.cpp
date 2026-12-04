@@ -23,7 +23,8 @@
 #include <utility>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 namespace {
 
@@ -376,5 +377,6 @@ void release_prefetched_ple_table() {
     prefetched_ple.clear();
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

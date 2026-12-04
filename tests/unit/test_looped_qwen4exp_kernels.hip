@@ -521,7 +521,7 @@ void test_corrupt_adapter_rejection_on_arena() {
     check(arena_res.ok(), "GpuArena::create");
     if (arena_res.ok()) {
         auto arena = arena_res.release();
-        shelf::qwen4exp::Qwen4ExpTextConfig cfg;
+        shelf::qwen4::exp::Qwen4ExpTextConfig cfg;
         cfg.num_hidden_layers = 48u;
         cfg.hidden_size = 2560u;
         cfg.hc_count = 4u;
@@ -538,11 +538,11 @@ void test_corrupt_adapter_rejection_on_arena() {
         cfg.num_key_value_heads = 4u;
         cfg.attention_head_dim = 128u;
 
-        auto bad_res = shelf::qwen4exp::load_looped_adapter_weights(
+        auto bad_res = shelf::qwen4::exp::load_looped_adapter_weights(
             tmp.string(), cfg, tmp.string(), 2u, arena, nullptr);
         check(!bad_res.ok(), "reject adapter with unexpected/missing tensors");
         write_tensor("dflash_bridges.layer_999999999999999999999999.norm.weight");
-        auto bad_bridge = shelf::qwen4exp::load_looped_adapter_weights(
+        auto bad_bridge = shelf::qwen4::exp::load_looped_adapter_weights(
             tmp.string(), cfg, tmp.string(), 2u, arena, nullptr);
         check(!bad_bridge.ok() && bad_bridge.status().message().find("layer id") != std::string::npos,
               "reject excessive bridge layer id");

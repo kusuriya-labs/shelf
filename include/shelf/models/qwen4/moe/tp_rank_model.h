@@ -10,7 +10,8 @@
 #include <string>
 
 namespace shelf {
-namespace qwen4moe {
+namespace qwen4 {
+namespace moe {
 
 // The Qwen4-MoE family's tensor parallel rank model. The rank runtime reaches it only
 // through the shelf::models::TpRankModel interface and this builder.
@@ -22,5 +23,6 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
 void prefetch_ple_table(const std::string& model_dir);
 void release_prefetched_ple_table();
 
-}  // namespace qwen4moe
+}  // namespace moe
+}  // namespace qwen4
 }  // namespace shelf

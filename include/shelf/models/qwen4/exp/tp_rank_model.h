@@ -10,7 +10,8 @@
 #include <string>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_model(
     const ::shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
@@ -19,5 +20,6 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
 void prefetch_ple_table(const std::string& model_dir);
 void release_prefetched_ple_table();
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

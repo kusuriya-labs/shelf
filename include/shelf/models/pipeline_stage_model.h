@@ -14,9 +14,11 @@ namespace moe {
 class Qwen35MoeModel;
 }  // namespace moe
 }  // namespace qwen35
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 class Qwen4ExpModel;
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf
 
 namespace shelf::models {
@@ -27,7 +29,7 @@ public:
 
     virtual const shelf::qwen35::Qwen35Model* dense_model() const { return nullptr; }
     virtual const shelf::qwen35::moe::Qwen35MoeModel* grouped_model() const { return nullptr; }
-    virtual const shelf::qwen4exp::Qwen4ExpModel* qwen4exp_model() const { return nullptr; }
+    virtual const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const { return nullptr; }
 };
 
 Result<shelf::runtime::PipelineStageModelBuilder> select_pipeline_stage_model(const std::string& model_dir);

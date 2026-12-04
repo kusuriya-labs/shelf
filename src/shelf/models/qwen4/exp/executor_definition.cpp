@@ -4,7 +4,8 @@
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/qwen4/exp/lower_to_primitives.h>
-#include <shelf/models/qwen4/exp/state_pool_layouts.h>
+#include <shelf/models/qwen4/model/state_pool_layouts.h>
+#include <shelf/models/qwen4/model/ple_hook.h>
 
 #include <memory>
 #include <span>
@@ -12,7 +13,8 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 namespace {
 
@@ -89,7 +91,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     const std::string& identity = cfg.declared_text_model_type.empty()
         ? cfg.declared_model_type : cfg.declared_text_model_type;
     exec_config.default_verify_graph_cache = identity == "qwen3_5_qsa";
-    const auto state_layouts = qwen4exp_state_pool_layouts(
+    const auto state_layouts = qwen4::qwen4_state_pool_layouts(
         cfg, options.max_context_tokens, options.stage, extra_attn);
     input.uses_qsa_state = state_layouts.uses_qsa;
     input.qsa_layers = state_layouts.qsa.num_qsa_states;
@@ -145,38 +147,12 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     definition.input = std::move(input);
     definition.config = std::move(exec_config);
     if (state_layouts.uses_ple_conv) {
-        const auto& ple_table = model.ple_table();
-        const std::uint32_t hidden = static_cast<std::uint32_t>(cfg.hidden_size);
-        definition.post_create = [ple_table, hidden](::shelf::runtime::Executor& ex) -> Status {
-            auto runtime = ::shelf::qwen_backbone::PleInputRuntime::create(ple_table, hidden);
-            if (runtime == nullptr) {
-                return Status::invalid_state("PLE input runtime is empty", __FILE__, __LINE__);
-            }
-            ex.external_input_preparer =
-                [runtime](const ::shelf::scheduling::ScheduledBatch& batch,
-                          std::vector<bf16_t>& out) {
-                    return runtime->prepare(batch, out);
-                };
-            ex.external_prefix_restore =
-                [runtime](::shelf::state::SequenceSlotId slot,
-                          std::span<const int32_t> tokens) {
-                    return runtime->seed(slot, tokens);
-                };
-            ex.external_input_stateless =
-                [ple_table](std::span<const std::int32_t> prefix_tail,
-                            std::span<const std::int32_t> tokens,
-                            std::vector<bf16_t>& out) {
-                    std::vector<std::int32_t> tail(prefix_tail.begin(), prefix_tail.end());
-                    auto rows = ple_table->gather_bf16_stateless(tail, tokens);
-                    if (!rows.ok()) return rows.status();
-                    out = std::move(rows.value());
-                    return Status::make_ok();
-                };
-            return Status::make_ok();
-        };
+        qwen4::install_ple_input_hook(definition, model.ple_table(),
+                                      static_cast<std::uint32_t>(cfg.hidden_size));
     }
     return definition;
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

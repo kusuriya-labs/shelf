@@ -5,7 +5,8 @@
 #include <shelf/models/qwen4/exp/weights.h>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 // The Qwen4 lowering is shared by Qwen4Exp and Qwen4-MoE. The Qwen4Exp names stay as aliases
 // for the existing call sites.
@@ -27,5 +28,6 @@ lower_qwen4exp_mtp_to_primitives(const Qwen4ExpTextConfig& config,
     return lower_qwen4_mtp_to_primitives(config, weights, options);
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

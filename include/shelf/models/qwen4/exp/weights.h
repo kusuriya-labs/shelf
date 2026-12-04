@@ -5,7 +5,8 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 // Qwen3.8-Flash-Next and Qwen4-35B-A3B hold the same rank weight layout; only the routed
 // expert plane encoding differs. The historical Qwen4Exp names stay as aliases.
@@ -45,5 +46,6 @@ Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
                                const Qwen4ExpTextConfig& config,
                                const shelf::runtime::PipelineStage& stage);
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

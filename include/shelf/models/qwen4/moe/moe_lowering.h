@@ -2,9 +2,13 @@
 
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
+#include <shelf/models/qwen4/model/layer_lowering.h>
 #include <shelf/models/qwen4/model/weights.h>
 
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace shelf {
 namespace qwen4 {
@@ -64,6 +68,21 @@ Result<::shelf::runtime::ValueId> emit_qwen4_moe(
     const Qwen4MoeWeights& weights,
     const Qwen4MoeLoweringIndices& indices,
     ::shelf::runtime::ValueId post_norm,
+    const char* debug_prefix);
+
+// A routed-expert layer: the shared Qwen4 body plus the MoE FFN that closes it. The
+// architecture body and the FFN are separate producers, so a future dense FFN adds its
+// own layer type instead of changing this one.
+struct Qwen4MoeLayerLowering : Qwen4LayerLowering {
+    Qwen4MoeLoweringGeometry moe_geometry;
+    Qwen4MoeWeights moe_weights;
+    Qwen4MoeLoweringIndices moe_indices;
+};
+
+Result<::shelf::runtime::ValueId> emit_qwen4_moe_layer(
+    ::shelf::models::Emitter& em,
+    const Qwen4MoeLayerLowering& layer,
+    ::shelf::runtime::ValueId hyper,
     const char* debug_prefix);
 
 }  // namespace qwen4

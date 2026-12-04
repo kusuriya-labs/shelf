@@ -26,7 +26,7 @@ Result<shelf::runtime::PipelineStageModelBuilder> select_pipeline_stage_model(co
     if (classification.checkpoint == CheckpointContract::Qwen4Moe)
         return Status::unsupported("qwen4_moe FP8: pipeline parallel is not connected", __FILE__, __LINE__);
     if (classification.checkpoint == CheckpointContract::Qwen4Exp)
-        return &shelf::qwen4exp::build_pipeline_stage_model;
+        return &shelf::qwen4::exp::build_pipeline_stage_model;
     if (classification.checkpoint == CheckpointContract::Qwen35Moe)
         return &shelf::qwen35::moe::build_pipeline_stage_model;
     return &q35r::build_dense_pipeline_stage_model;

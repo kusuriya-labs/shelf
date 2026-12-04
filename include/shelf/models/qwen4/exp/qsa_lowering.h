@@ -4,7 +4,8 @@
 #include <shelf/models/qwen4/exp/config.h>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 using Qwen4ExpQsaIndexerGeometry = ::shelf::qwen4::Qwen4QsaIndexerGeometry;
 using Qwen4ExpQsaIndexerWeights = ::shelf::qwen4::Qwen4QsaIndexerWeights;
@@ -37,5 +38,6 @@ inline Result<::shelf::runtime::ValueId> emit_qwen4exp_qsa(
     return emit_qwen4_qsa(em, geometry, weights, indices, normed, debug_prefix);
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

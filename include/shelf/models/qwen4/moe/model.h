@@ -13,7 +13,8 @@
 #include <string>
 
 namespace shelf {
-namespace qwen4moe {
+namespace qwen4 {
+namespace moe {
 
 // One tensor-parallel rank of a Qwen4-35B-A3B checkpoint. The config and weights are the
 // shared Qwen4 ones, so the family shares the GDN+QSA+PLE layer stack; only the PLE table
@@ -51,5 +52,6 @@ class Qwen4MoeModel final {
     std::shared_ptr<const qwen_backbone::PleTable> ple_table_;
 };
 
-}  // namespace qwen4moe
+}  // namespace moe
+}  // namespace qwen4
 }  // namespace shelf

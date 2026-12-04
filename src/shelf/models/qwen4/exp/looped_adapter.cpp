@@ -11,7 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace shelf::qwen4exp {
+namespace shelf::qwen4::exp {
 namespace {
 
 using shelf::qwen4::LoopedF32Matrix;
@@ -733,4 +733,4 @@ Result<Qwen4ExpLoopedAdapterWeights> load_looped_adapter_weights(
     return out;
 }
 
-}
+}  // namespace shelf::qwen4::exp

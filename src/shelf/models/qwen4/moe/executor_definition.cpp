@@ -4,6 +4,8 @@
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/state_pool_layouts.h>
+#include <shelf/models/qwen4/model/ple_hook.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 
@@ -11,53 +13,11 @@
 #include <span>
 
 namespace shelf {
-namespace qwen4moe {
-namespace {
-
-namespace qhy = shelf::qwen_hybrid;
+namespace qwen4 {
+namespace moe {
 namespace q35 = ::shelf::runtime;
 namespace RT = ::shelf::runtime;
 
-struct StatePoolLayouts {
-    bool uses_qsa = false;
-    bool uses_ple_conv = false;
-    ::shelf::state::QsaKeyStatePoolLayout qsa{};
-    ::shelf::state::PleConvStatePoolLayout ple_conv{};
-};
-
-StatePoolLayouts state_pool_layouts(const qwen4::Qwen4TextConfig& cfg,
-                                    std::uint32_t max_context_tokens,
-                                    const ::shelf::runtime::PipelineStage& stage = {},
-                                    std::uint32_t extra_attention_layers = 0u) {
-    const auto counts = qhy::count_layer_topology(cfg);
-    std::uint32_t attention_layers = counts.attention_layers + extra_attention_layers;
-    std::uint32_t ple_layers = static_cast<std::uint32_t>(cfg.ple.layer_ids.size());
-    if (stage.enabled) {
-        attention_layers = 0u;
-        ple_layers = 0u;
-        for (std::uint32_t layer = stage.layer_lo(); layer < stage.layer_hi(); ++layer) {
-            if (!qhy::layer_is_gdn(cfg, layer)) ++attention_layers;
-            if (cfg.layer_has_ple(layer)) ++ple_layers;
-        }
-    }
-    StatePoolLayouts layouts;
-    layouts.uses_qsa = attention_layers != 0u;
-    if (layouts.uses_qsa) {
-        const std::uint32_t ratio =
-            static_cast<std::uint32_t>(cfg.indexer.compress_ratio);
-        const std::uint32_t blocks = (max_context_tokens + ratio - 1u) / ratio;
-        layouts.qsa = ::shelf::state::QsaKeyStatePoolLayout::make(
-            attention_layers, static_cast<std::uint32_t>(cfg.indexer.head_dim), ratio, blocks);
-    }
-    layouts.uses_ple_conv = ple_layers != 0u;
-    if (layouts.uses_ple_conv) {
-        layouts.ple_conv = ::shelf::state::PleConvStatePoolLayout::make(
-            ple_layers, static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size));
-    }
-    return layouts;
-}
-
-}  // namespace
 
 Result<runtime::ModelDefinition> build_model_definition(
     const Qwen4MoeModel& model,
@@ -84,7 +44,7 @@ Result<runtime::ModelDefinition> build_model_definition(
     auto lowered = qwen4::lower_qwen4_to_primitives(cfg, model.weights(), options);
     if (!lowered.ok()) return lowered.status();
 
-    const auto state_layouts = state_pool_layouts(
+    const auto state_layouts = qwen4::qwen4_state_pool_layouts(
         model.text_config(), options.max_context_tokens, options.stage);
 
     q35::ExecutorModelInput input;
@@ -120,37 +80,8 @@ Result<runtime::ModelDefinition> build_model_definition(
     definition.input = std::move(input);
     definition.config = std::move(exec_config);
     if (state_layouts.uses_ple_conv) {
-        const auto& ple_table = model.ple_table();
-        const std::uint32_t hidden =
-            static_cast<std::uint32_t>(model.text_config().hidden_size);
-        definition.post_create = [ple_table, hidden](q35::Executor& ex) -> Status {
-            auto runtime = qwen_backbone::PleInputRuntime::create(ple_table, hidden);
-            if (runtime == nullptr) {
-                return Status::invalid_state("PLE input runtime is empty", __FILE__,
-                                             __LINE__);
-            }
-            ex.external_input_preparer =
-                [runtime](const ::shelf::scheduling::ScheduledBatch& batch,
-                          std::vector<bf16_t>& out) {
-                    return runtime->prepare(batch, out);
-                };
-            ex.external_prefix_restore =
-                [runtime](::shelf::state::SequenceSlotId slot,
-                          std::span<const int32_t> tokens) {
-                    return runtime->seed(slot, tokens);
-                };
-            ex.external_input_stateless =
-                [ple_table](std::span<const std::int32_t> prefix_tail,
-                            std::span<const std::int32_t> tokens,
-                            std::vector<bf16_t>& out) {
-                    std::vector<std::int32_t> tail(prefix_tail.begin(), prefix_tail.end());
-                    auto rows = ple_table->gather_bf16_stateless(tail, tokens);
-                    if (!rows.ok()) return rows.status();
-                    out = std::move(rows.value());
-                    return Status::make_ok();
-                };
-            return Status::make_ok();
-        };
+        qwen4::install_ple_input_hook(definition, model.ple_table(),
+                                      static_cast<std::uint32_t>(cfg.hidden_size));
     }
     return definition;
 }
@@ -164,5 +95,6 @@ std::size_t mtp_grouped_executor_bytes(const Qwen4MoeModel& model,
                                        : model.weights().layers.front().mlp.experts.local_experts));
 }
 
-}  // namespace qwen4moe
+}  // namespace moe
+}  // namespace qwen4
 }  // namespace shelf

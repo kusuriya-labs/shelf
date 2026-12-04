@@ -65,7 +65,7 @@ int main() {
     graph.external_inputs = {hyper, embeddings};
 
     shelf::models::Emitter em{graph};
-    shelf::qwen4exp::Qwen4ExpPleLoweringGeometry geometry;
+    shelf::qwen4::exp::Qwen4ExpPleLoweringGeometry geometry;
     geometry.hc = kHc;
     geometry.hidden = kHidden;
     geometry.embed_dim = kEmbed;
@@ -75,12 +75,12 @@ int main() {
     geometry.norm_conv_parameter_index = 2u;
     geometry.conv_weight_parameter_index = 3u;
     geometry.state_index = 0u;
-    shelf::qwen4exp::Qwen4ExpPleLoweringWeights weights_in;
+    shelf::qwen4::exp::Qwen4ExpPleLoweringWeights weights_in;
     weights_in.key_proj = &key;
     weights_in.value_proj = &value;
-    shelf::qwen4exp::Qwen4ExpPleLoweringIndices indices{0u, 1u};
+    shelf::qwen4::exp::Qwen4ExpPleLoweringIndices indices{0u, 1u};
 
-    auto emitted = shelf::qwen4exp::emit_qwen4exp_ple(
+    auto emitted = shelf::qwen4::exp::emit_qwen4exp_ple(
         em, geometry, weights_in, indices, hyper, embeddings, "test.");
     if (!emitted.ok()) {
         std::printf("FAIL emit: %s\n", emitted.status().message().c_str());

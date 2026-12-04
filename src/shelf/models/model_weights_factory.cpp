@@ -148,9 +148,13 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
     if (ple.value() && hc.value()) {
         auto qwen4 = shelf::qwen4::read_qwen4_text_config(model_dir);
         if (!qwen4.ok()) return qwen4.status();
+        const auto declared_experts = qwen4.value().ffn.num_experts;
+        if (declared_experts != 0u) {
+            auto moe_config = shelf::qwen4::moe::read_qwen4_moe_text_config(model_dir);
+            if (!moe_config.ok()) return moe_config.status();
+        }
         classification.architecture = ModelArchitecture::Qwen4;
-        classification.ffn =
-            qwen4.value().ffn.num_experts != 0u ? FfnKind::Moe : FfnKind::Dense;
+        classification.ffn = declared_experts != 0u ? FfnKind::Moe : FfnKind::Dense;
         classification.checkpoint = qwen4.value().declared_model_type == "qwen4_moe"
             ? CheckpointContract::Qwen4Moe
             : CheckpointContract::Qwen4Exp;

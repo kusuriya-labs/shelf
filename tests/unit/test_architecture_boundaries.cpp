@@ -415,10 +415,8 @@ void check_family_definition_only(const fs::path& root) {
                             root / "src/shelf/models/qwen35",
                             root / "include/shelf/models/qwen35/moe",
                             root / "src/shelf/models/qwen35/moe",
-                            root / "include/shelf/models/qwen4exp",
-                            root / "src/shelf/models/qwen4exp",
-                            root / "include/shelf/models/qwen4moe",
-                            root / "src/shelf/models/qwen4moe"}) {
+                            root / "include/shelf/models/qwen4",
+                            root / "src/shelf/models/qwen4"}) {
         for (const auto& file : scan(dir)) {
             const std::string code = code_only(read_file(file));
             for (const char* needle : forbidden) {
@@ -433,14 +431,14 @@ void check_family_definition_only(const fs::path& root) {
 
 void check_compute_app_boundaries(const fs::path& root) {
     const std::vector<std::string> forbidden_headers = {
-        "shelf/models/qwen35", "shelf/models/qwen4exp", "shelf/models/plamo3",
+        "shelf/models/qwen35", "shelf/models/qwen4", "shelf/models/plamo3",
         "shelf/models/hunyuan_dense",
         "shelf/models/loaded_model.h",
         "shelf/models/tp_rank_model.h", "shelf/models/pipeline_stage_model.h",
         "shelf/runtime/executor.h", "shelf/runtime/tp/tensor_parallel.h",
     };
     const std::vector<const char*> forbidden_code = {
-        "qwen35::", "Qwen35", "qwen4exp::", "Qwen4Exp", "plamo3::", "Plamo3",
+        "qwen35::", "Qwen35", "qwen4::exp::", "Qwen4Exp", "plamo3::", "Plamo3",
         "hunyuan_dense::", "HunyuanDense",
         "runtime::Executor", "runtime::TpCoordinator",
         "TpRankRuntime", "PipelineStageRuntime", "LoadedModel", "hipStream_t",
@@ -474,10 +472,10 @@ void check_engine_boundaries(const fs::path& root) {
         "xgrammar", "XGrammar",
     };
     const std::vector<const char*> forbidden_family = {
-        "shelf/models/qwen35", "shelf/models/qwen4exp", "shelf/models/plamo3",
+        "shelf/models/qwen35", "shelf/models/qwen4", "shelf/models/plamo3",
         "shelf/models/hunyuan_dense",
         "qwen35::", "Qwen35",
-        "qwen4exp::", "Qwen4Exp", "plamo3::", "Plamo3",
+        "qwen4::exp::", "Qwen4Exp", "plamo3::", "Plamo3",
         "hunyuan_dense::", "HunyuanDense",
     };
 
@@ -621,15 +619,13 @@ int main() {
 
     // A family keeps no runtime/ directory: the Definition producer lives in model/ and the
     // rank / stage loaders in weights/. None of them owns an Executor or a state pool.
-    for (const auto& dir : {root / "include/shelf/models/qwen4exp",
-                            root / "src/shelf/models/qwen4exp",
+    for (const auto& dir : {root / "include/shelf/models/qwen4",
+                            root / "src/shelf/models/qwen4",
                             root / "include/shelf/models/qwen35/moe",
-                            root / "src/shelf/models/qwen35/moe",
-                            root / "include/shelf/models/qwen4moe",
-                            root / "src/shelf/models/qwen4moe"}) {
+                            root / "src/shelf/models/qwen35/moe"}) {
         for (const auto& file : scan(dir)) {
             const std::string code = code_only(read_file(file));
-            for (const char* needle : {"qwen4exp/runtime/", "qwen35moe/runtime/",
+            for (const char* needle : {"qwen4/runtime/", "qwen35moe/runtime/",
                                        "qwen4moe/runtime/", "SequenceSlotPool::create",
                                        "GdnStatePool::create", "PagedKVPool::create",
                                        "create_executor_from_plan(", "LocalRuntime"}) {
@@ -641,9 +637,10 @@ int main() {
         }
     }
 
-    // The Qwen4 logical checkpoint schema has a single source in common/qwen4_hybrid.
-    for (const auto& dir : {root / "src/shelf/models/qwen4exp/weights",
-                            root / "src/shelf/models/qwen4moe/weights"}) {
+    // The Qwen4 logical checkpoint schema has a single source in qwen4/weights. Each
+    // checkpoint adapter keeps only its encoding-specific plane.
+    for (const auto& dir : {root / "src/shelf/models/qwen4/exp",
+                            root / "src/shelf/models/qwen4/moe"}) {
         for (const auto& file : scan(dir)) {
             const std::string code = code_only(read_file(file));
             for (const char* needle : {"std::string layer_prefix(",

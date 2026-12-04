@@ -5,6 +5,7 @@
 #include <shelf/models/qwen4/weights/weight_validation.h>
 #include <shelf/models/qwen4/weights/weight_load_helpers.h>
 #include <shelf/models/qwen4/model/logical_names.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/weights.h>
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
@@ -22,7 +23,8 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4moe {
+namespace qwen4 {
+namespace moe {
 namespace {
 
 namespace qhy = shelf::qwen_hybrid;
@@ -347,7 +349,7 @@ std::vector<std::string> rank_logical_names(
 
 Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena,
                               hipStream_t stream, const LoadOptions& options) {
-    auto config_result = qwen4::read_qwen4_text_config(model_dir);
+    auto config_result = qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) return config_result.status();
     const qwen4::Qwen4TextConfig& config = config_result.value();
 
@@ -691,5 +693,6 @@ Status validate_rank(const RankWeights& weights,
     return Status::make_ok();
 }
 
-}  // namespace qwen4moe
+}  // namespace moe
+}  // namespace qwen4
 }  // namespace shelf

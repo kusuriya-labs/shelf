@@ -5,7 +5,8 @@
 #include <utility>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 Qwen4ExpModel::Qwen4ExpModel(Qwen4ExpRankWeights&& weights, Qwen4ExpTextConfig config)
     : weights_(std::move(weights)), config_(std::move(config)) {}
@@ -55,5 +56,6 @@ Result<Qwen4ExpModel> Qwen4ExpModel::adopt(Qwen4ExpRankWeights&& weights,
     return model;
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

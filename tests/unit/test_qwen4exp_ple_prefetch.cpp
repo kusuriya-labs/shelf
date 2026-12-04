@@ -18,7 +18,7 @@ namespace {
 using shelf::bf16_t;
 using shelf::qwen_backbone::PleInputRuntime;
 using shelf::qwen_backbone::PleTable;
-using shelf::qwen4exp::Qwen4ExpTextConfig;
+using shelf::qwen4::exp::Qwen4ExpTextConfig;
 using shelf::scheduling::ScheduledBatch;
 using shelf::scheduling::ScheduledRequest;
 using shelf::scheduling::TokenIdsLocation;
@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
     }
     if (const char* env = std::getenv("SHELF_QWEN4EXP_MODEL_DIR")) model_dir = env;
 
-    auto config_result = shelf::qwen4exp::read_qwen4exp_text_config(model_dir);
+    auto config_result = shelf::qwen4::exp::read_qwen4exp_text_config(model_dir);
     if (!config_result.ok()) {
         std::fprintf(stderr, "SKIP: config not readable at %s: %s\n", model_dir.c_str(),
                      config_result.status().message().c_str());

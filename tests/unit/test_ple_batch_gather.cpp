@@ -45,7 +45,7 @@ std::vector<shelf::bf16_t> sequential(const shelf::qwen_backbone::PleTable& tabl
 
 int main() {
     using shelf::qwen_backbone::PleTable;
-    using shelf::qwen4exp::Qwen4ExpTextConfig;
+    using shelf::qwen4::exp::Qwen4ExpTextConfig;
 
     Qwen4ExpTextConfig config;
     config.vocab_size = 96;
@@ -55,7 +55,7 @@ int main() {
     config.ple.heads_per_ngram = 8;
     config.ple.ngram_vocab_size_base = 2;
 
-    auto sizes = shelf::qwen4exp::qwen4exp_ple_head_vocab_sizes(config).value();
+    auto sizes = shelf::qwen4::exp::qwen4exp_ple_head_vocab_sizes(config).value();
     const fs::path root = fs::temp_directory_path() /
                           ("shelf-ple-batch-" + std::to_string(getpid()));
     fs::create_directories(root);
@@ -166,7 +166,7 @@ int main() {
     const auto fp8 = root / "fp8";
     fs::create_directories(fp8);
     config.ple.split_ngram_parts = 1u;
-    const auto padded = shelf::qwen4exp::qwen4exp_ple_padded_rows(config, 0u);
+    const auto padded = shelf::qwen4::exp::qwen4exp_ple_padded_rows(config, 0u);
     auto fp8_geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
     check(fp8_geometry.ok(), "FP8 geometry resolves");
     const std::string prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";

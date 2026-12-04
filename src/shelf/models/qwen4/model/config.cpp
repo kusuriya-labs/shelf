@@ -212,11 +212,6 @@ Result<Qwen4TextConfig> read_qwen4_text_config(const std::string& model_dir) {
             "read_qwen4_text_config: attention bias is not implemented", __FILE__,
             __LINE__);
     }
-    if (!cfg.ffn.norm_topk_prob) {
-        return Status::unsupported(
-            "read_qwen4_text_config: unnormalized top-k routing is not implemented",
-            __FILE__, __LINE__);
-    }
     if (!cfg.output_gate_type.empty() && cfg.output_gate_type != "sigmoid" &&
         cfg.output_gate_type != "silu") {
         return Status::unsupported(
@@ -226,21 +221,7 @@ Result<Qwen4TextConfig> read_qwen4_text_config(const std::string& model_dir) {
             __FILE__, __LINE__);
     }
 
-    Status st = require_positive(cfg.ffn.num_experts, "num_experts");
-    if (!st.ok()) return st;
-    st = require_positive(cfg.ffn.num_experts_per_tok, "num_experts_per_tok");
-    if (!st.ok()) return st;
-    if (cfg.ffn.num_experts_per_tok > cfg.ffn.num_experts) {
-        return Status::invalid_argument(
-            "read_qwen4_text_config: num_experts_per_tok exceeds num_experts", __FILE__,
-            __LINE__);
-    }
-    st = require_positive(cfg.ffn.moe_intermediate_size, "moe_intermediate_size");
-    if (!st.ok()) return st;
-    st = require_positive(cfg.ffn.shared_expert_intermediate_size,
-                          "shared_expert_intermediate_size");
-    if (!st.ok()) return st;
-    st = require_positive(cfg.hc_count, "hc_count");
+    Status st = require_positive(cfg.hc_count, "hc_count");
     if (!st.ok()) return st;
     st = require_positive(cfg.hc_lowrank, "hc_lowrank");
     if (!st.ok()) return st;

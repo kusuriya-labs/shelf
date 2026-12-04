@@ -9,12 +9,14 @@
 #include <string>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 Result<std::unique_ptr<::shelf::runtime::PipelineStageModel>> build_pipeline_stage_model(
     const std::string& model_dir, const ::shelf::runtime::PipelineStage& stage,
     gpu::GpuArena& arena, hipStream_t stream,
     const ::shelf::weights::ModelLoadOptions& load_options);
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

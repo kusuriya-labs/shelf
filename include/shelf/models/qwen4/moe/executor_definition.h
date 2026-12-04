@@ -8,7 +8,8 @@
 #include <cstdint>
 
 namespace shelf {
-namespace qwen4moe {
+namespace qwen4 {
+namespace moe {
 
 // Lowers the model and resolves QSA/PLE state layouts, the execution config and the PLE
 // hook, leaving compilation to the shared plan_executor.
@@ -17,5 +18,6 @@ Result<runtime::ModelDefinition> build_model_definition(
 
 std::size_t mtp_grouped_executor_bytes(const Qwen4MoeModel& model, std::size_t rows);
 
-}  // namespace qwen4moe
+}  // namespace moe
+}  // namespace qwen4
 }  // namespace shelf

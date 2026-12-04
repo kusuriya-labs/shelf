@@ -5,6 +5,7 @@
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
 #include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
 #include <shelf/models/qwen4/model/layer_lowering.h>
+#include <shelf/models/qwen4/moe/moe_lowering.h>
 #include <shelf/models/qwen4/model/qsa_lowering.h>
 #include <shelf/runtime/graph/primitive_node.h>
 
@@ -551,7 +552,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             return is_coda_lora ? p.for_coda() : p.for_core_pass(extra_e);
         };
 
-        Qwen4LayerLowering layer;
+        Qwen4MoeLayerLowering layer;
         layer.is_gdn = lw.attention.is_gdn;
         layer.hyper.hc = hc;
         layer.hyper.hidden = hidden;
@@ -694,7 +695,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         }
 
         layer.trace = &lowered.trace_values;
-        auto out = emit_qwen4_layer(em, layer, hyper, prefix.c_str());
+        auto out = emit_qwen4_moe_layer(em, layer, hyper, prefix.c_str());
         if (!out.ok()) return out.status();
         hyper = out.value();
         if (record_taps) {
@@ -1054,7 +1055,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
         }
     }
 
-    Qwen4LayerLowering layer;
+    Qwen4MoeLayerLowering layer;
     layer.is_gdn = false;
     layer.dense_attention = true;
     layer.hyper.hc = hc;
@@ -1127,7 +1128,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     layer.qsa_indices.attention.block_mask = mtp_mask;
     layer.qsa_indices.attention.block_size = kMtpMaskBlockTokens;
 
-    auto block_output = emit_qwen4_layer(em, layer, hyper, "mtp.block.");
+    auto block_output = emit_qwen4_moe_layer(em, layer, hyper, "mtp.block.");
     if (!block_output.ok()) return block_output.status();
 
     HyperConnectionSiteGeometry mixer_geometry;

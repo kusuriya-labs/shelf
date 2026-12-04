@@ -1,10 +1,12 @@
 #include <shelf/models/qwen4/model/ple_geometry.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/model.h>
 
 #include <utility>
 
 namespace shelf {
-namespace qwen4moe {
+namespace qwen4 {
+namespace moe {
 
 Qwen4MoeModel::Qwen4MoeModel(RankWeights&& weights,
                              qwen4::Qwen4TextConfig config)
@@ -14,7 +16,7 @@ Result<Qwen4MoeModel> Qwen4MoeModel::load_from_safetensors(
     const std::string& model_dir, std::uint32_t tp_size, std::uint32_t tp_rank,
     gpu::GpuArena& arena, hipStream_t stream, const LoadOptions& options_in,
     std::uint32_t ep_size, std::uint32_t ep_rank) {
-    auto config = qwen4::read_qwen4_text_config(model_dir);
+    auto config = qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config.ok()) return config.status();
 
     LoadOptions options = options_in;
@@ -54,5 +56,6 @@ Result<Qwen4MoeModel> Qwen4MoeModel::adopt(RankWeights&& weights,
     return model;
 }
 
-}  // namespace qwen4moe
+}  // namespace moe
+}  // namespace qwen4
 }  // namespace shelf

@@ -29,7 +29,8 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 namespace {
 
 namespace qhy = shelf::qwen_hybrid;
@@ -1694,5 +1695,6 @@ Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
 }
 
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

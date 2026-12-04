@@ -9,7 +9,8 @@
 #include <utility>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 // The looped adapter (alesha_v3 mid-layer loop) is a Qwen4Exp checkpoint feature. Its
 // value types are shared with the Qwen4 layer lowering; only the checkpoint loader is
@@ -36,5 +37,6 @@ Result<Qwen4ExpLoopedAdapterWeights> load_looped_adapter_weights(
     gpu::GpuArena& arena,
     hipStream_t stream);
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

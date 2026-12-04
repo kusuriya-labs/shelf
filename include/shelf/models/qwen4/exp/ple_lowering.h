@@ -3,7 +3,8 @@
 #include <shelf/models/common/qwen_backbone/ple/lowering.h>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 using Qwen4ExpPleLoweringGeometry = ::shelf::qwen_backbone::Qwen4PleLoweringGeometry;
 using Qwen4ExpPleLoweringWeights = ::shelf::qwen_backbone::Qwen4PleLoweringWeights;
@@ -22,5 +23,6 @@ inline Result<::shelf::runtime::ValueId> emit_qwen4exp_ple(
     return emit_qwen4_ple(em, geometry, weights, indices, hyper, embeddings, debug_prefix);
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

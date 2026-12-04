@@ -371,13 +371,13 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - `include/shelf/models/qwen35/model/lower_to_primitives.h`（`emit_normed_token_hidden`）
 - `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
 - `include/shelf/models/loaded_model.h`（`has_mtp_block` / `mtp_drafter_input` / `mtp_drafter_reserve_bytes`）
-- `include/shelf/models/qwen4exp/weights/qwen4exp_weights.h`（`mtp_exl3_linear_shape`）
+- `include/shelf/models/qwen4/exp/weights.h`（`mtp_exl3_linear_shape`）
 - `src/shelf/runtime/tp/tensor_parallel.cpp`（`load_mtp_layers` / `mtp_split` の rank 伝播、`on_execute_aux`）
 - `include/shelf/runtime/tp/tp_batch_hook.h`（`TpAuxRank` / `on_execute_aux` / `attach_aux_executor`）
 - `src/shelf/runtime/executor.hip`（hidden external input / normed output）
 - `src/apps/compute/single_request.hip`（`run_mtp_shot`）
 - `src/apps/compute/stdio_server.hip`（`serve_mtp_admit` / `serve_mtp_step`）
-- `include/shelf/models/common/qwen4_hybrid/executor_footprint.h`（`mtp_grouped_executor_bytes`）
+- `include/shelf/models/qwen4/model/executor_footprint.h`（`mtp_grouped_executor_bytes`）
 - `include/shelf/inference/state/qsa_state_pool.h`（`restore_qsa_spec_state`）
 - `include/shelf/inference/state/ple_conv_state_pool.h`（`restore_ple_conv_spec_state`）
 - `src/apps/compute/compute_cli.cpp`（`--mtp*`）

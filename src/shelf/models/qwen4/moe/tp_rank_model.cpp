@@ -1,5 +1,6 @@
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/tp_rank_model.h>
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
@@ -27,7 +28,8 @@
 #include <utility>
 
 namespace shelf {
-namespace qwen4moe {
+namespace qwen4 {
+namespace moe {
 
 namespace {
 
@@ -226,7 +228,7 @@ public:
 
     Result<q35::ModelDefinition> build_model_definition(
         const q35::ExecutorConfig& config) const override {
-        return ::shelf::qwen4moe::build_model_definition(model_, config);
+        return ::shelf::qwen4::moe::build_model_definition(model_, config);
     }
 
     const Qwen4MoeModel* qwen4moe_model() const override { return &model_; }
@@ -276,7 +278,7 @@ private:
 
 Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_model(
     const q35r::TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream) {
-    auto text_config = qwen4::read_qwen4_text_config(config.model_dir);
+    auto text_config = qwen4::moe::read_qwen4_moe_text_config(config.model_dir);
     if (!text_config.ok()) return text_config.status();
     const auto& cfg = text_config.value();
     const bool heads_divide_ep =
@@ -354,7 +356,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
 
 
 void prefetch_ple_table(const std::string& model_dir) {
-    auto config_result = qwen4::read_qwen4_text_config(model_dir);
+    auto config_result = qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) return;
     auto geometry = qwen4::make_qwen4_ple_geometry(config_result.value());
     if (!geometry.ok()) return;
@@ -369,5 +371,6 @@ void release_prefetched_ple_table() {
     prefetched_ple.clear();
 }
 
-}  // namespace qwen4moe
+}  // namespace moe
+}  // namespace qwen4
 }  // namespace shelf

@@ -4,11 +4,13 @@
 #include <shelf/models/common/qwen_hybrid/emitter.h>
 #include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 #include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
-#include <shelf/models/qwen4/moe/moe_lowering.h>
 #include <shelf/models/common/qwen_backbone/ple/lowering.h>
 #include <shelf/models/qwen4/model/qsa_lowering.h>
 
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace shelf {
 namespace qwen4 {
@@ -27,6 +29,10 @@ using ::shelf::qwen_backbone::emit_hyper_connection_apply;
 using ::shelf::qwen_backbone::emit_hyper_connection_mix;
 using ::shelf::qwen_backbone::emit_hyper_connection_site;
 
+// The Qwen4 decoder layer below the FFN: PLE injection, attention HyperConnection mix, GDN
+// or QSA, apply, then the MLP HyperConnection mix. The FFN itself is not part of it, so a
+// dense and a routed-expert FFN share this composition and only the emit between the mix
+// and the apply differs.
 struct Qwen4LayerLowering {
     bool is_gdn = false;
     // The MTP draft head attends densely: its QSA indexer is not part of the first draft
@@ -49,10 +55,6 @@ struct Qwen4LayerLowering {
     Qwen4QsaLoweringWeights qsa_weights;
     Qwen4QsaLoweringIndices qsa_indices;
 
-    Qwen4MoeLoweringGeometry moe_geometry;
-    Qwen4MoeWeights moe_weights;
-    Qwen4MoeLoweringIndices moe_indices;
-
     // Layer 1 (zero-based) carries the PLE injection before the attention site.
     bool has_ple = false;
     Qwen4PleLoweringGeometry ple_geometry;
@@ -64,16 +66,29 @@ struct Qwen4LayerLowering {
     std::vector<std::pair<std::string, ::shelf::runtime::ValueId>>* trace = nullptr;
 };
 
-// One Qwen4 decoder layer:
-//   attn HyperConnection mix -> GDN or QSA -> apply
-//   mlp  HyperConnection mix -> MoE FFN -> apply
-//
-// `hyper` is the [rows, hc * hidden] BF16 stream stack. A QSA layer runs the indexer and
-// feeds its block bitmap to the gated attention.
-Result<::shelf::runtime::ValueId> emit_qwen4_layer(
+// What the caller needs to feed the FFN and fold its result back:
+//   residual_after_attn  the stream the FFN addition applies to
+//   ffn_input            the normed MLP input
+//   ffn_injection        the residual the FFN output is gated against
+struct Qwen4LayerBodyOutput {
+    ::shelf::runtime::ValueId residual_after_attn{0};
+    ::shelf::runtime::ValueId ffn_input{0};
+    ::shelf::runtime::ValueId ffn_injection{0};
+};
+
+// Emits the layer up to and including the MLP HyperConnection mix.
+Result<Qwen4LayerBodyOutput> emit_qwen4_layer_body(
     ::shelf::models::Emitter& em,
     const Qwen4LayerLowering& layer,
     ::shelf::runtime::ValueId hyper,
+    const char* debug_prefix);
+
+// Folds one FFN output back into the residual stream and closes the layer.
+Result<::shelf::runtime::ValueId> emit_qwen4_layer_apply(
+    ::shelf::models::Emitter& em,
+    const Qwen4LayerLowering& layer,
+    const Qwen4LayerBodyOutput& body,
+    ::shelf::runtime::ValueId ffn_output,
     const char* debug_prefix);
 
 }  // namespace qwen4

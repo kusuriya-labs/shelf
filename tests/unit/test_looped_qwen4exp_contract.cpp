@@ -69,12 +69,12 @@ void test_metadata_and_slot_clamping() {
         })";
     }
 
-    auto resolved = shelf::qwen4exp::resolve_looped_adapter_files(tmp.string());
+    auto resolved = shelf::qwen4::exp::resolve_looped_adapter_files(tmp.string());
     check(resolved.ok(), "resolve ckpt_final directory");
     check(resolved.value().first == st.string(), "resolved safetensors path");
     check(resolved.value().second == js.string(), "resolved json path");
 
-    auto meta_res = shelf::qwen4exp::read_looped_adapter_metadata(js.string());
+    auto meta_res = shelf::qwen4::exp::read_looped_adapter_metadata(js.string());
     check(meta_res.ok(), "read alesha_v3 metadata");
     if (meta_res.ok()) {
         const auto& m = meta_res.value();
@@ -100,20 +100,20 @@ void test_metadata_and_slot_clamping() {
         std::ofstream f(js);
         f << R"({"version":2,"T_max":9,"loop_config":{"core_start":16,"core_end":32,"mixer_rank":128,"lora_rank":16,"lora_alpha":32.0,"per_pass_conditioning":true}})";
     }
-    check(!shelf::qwen4exp::read_looped_adapter_metadata(js.string()).ok(), "reject version 2");
+    check(!shelf::qwen4::exp::read_looped_adapter_metadata(js.string()).ok(), "reject version 2");
 
     {
         std::ofstream f(js);
         f << R"({"version":3,"T_max":9,"loop_config":{"core_start":16,"core_end":32,"mixer_rank":128,"lora_rank":16,"lora_alpha":32.0,"per_pass_conditioning":true,"s_hat_mode":"match_anchor_rms"}})";
     }
-    check(!shelf::qwen4exp::read_looped_adapter_metadata(js.string()).ok(),
+    check(!shelf::qwen4::exp::read_looped_adapter_metadata(js.string()).ok(),
           "reject wrong s_hat_mode");
 
     {
         std::ofstream f(js);
         f << R"({"version":"bad")";
     }
-    check(!shelf::qwen4exp::read_looped_adapter_metadata(js.string()).ok(), "reject malformed json");
+    check(!shelf::qwen4::exp::read_looped_adapter_metadata(js.string()).ok(), "reject malformed json");
     fs::remove_all(tmp, ec);
 }
 
@@ -139,12 +139,12 @@ shelf::weights::MatrixWeight make_empty_host(std::uint32_t rows, std::uint32_t c
     return w;
 }
 
-shelf::qwen4exp::LoopedLoraPair make_lora_pair(
+shelf::qwen4::exp::LoopedLoraPair make_lora_pair(
     std::uint32_t in_dim,
     std::uint32_t out_dim,
     std::uint32_t rank,
     std::uint32_t num_slots) {
-    shelf::qwen4exp::LoopedLoraPair p;
+    shelf::qwen4::exp::LoopedLoraPair p;
     p.lora_a = make_matrix(rank, in_dim);
     p.lora_b = make_matrix(out_dim, rank);
     p.coda_scale = 2.0f;
@@ -177,7 +177,7 @@ void test_looped_lowering_contracts() {
     constexpr std::uint32_t kRank = 8u;
     constexpr std::uint32_t kEntryRank = 16u;
 
-    shelf::qwen4exp::Qwen4ExpTextConfig config;
+    shelf::qwen4::exp::Qwen4ExpTextConfig config;
     config.vocab_size = kVocab;
     config.hidden_size = kHidden;
     config.num_hidden_layers = 8u;
@@ -213,7 +213,7 @@ void test_looped_lowering_contracts() {
     config.indexer.budget = 16u;
     config.indexer.compress_ratio = 4u;
 
-    shelf::qwen4exp::Qwen4ExpRankWeights weights;
+    shelf::qwen4::exp::Qwen4ExpRankWeights weights;
     weights.embed_tokens = make_matrix(kVocab, kHidden);
     weights.lm_head = make_matrix(kVocab, kHidden);
     weights.mixer.input_mix_down = make_matrix(kLowrank, kWidth);
@@ -260,7 +260,7 @@ void test_looped_lowering_contracts() {
         }
     }
 
-    shelf::qwen4exp::Qwen4ExpLoopedAdapterWeights adapter;
+    shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights adapter;
     adapter.meta.version = 3u;
     adapter.meta.core_start = 2u;
     adapter.meta.core_end = 6u;
@@ -282,7 +282,7 @@ void test_looped_lowering_contracts() {
     adapter.entry_gates.resize(2u);
 
     auto make_layer_lora = [&](std::uint32_t li, std::uint32_t slots) {
-        shelf::qwen4exp::Qwen4ExpLoopedLayerLoraWeights l;
+        shelf::qwen4::exp::Qwen4ExpLoopedLayerLoraWeights l;
         l.is_gdn = config.layer_types[li] == 0;
         if (l.is_gdn) {
             l.gdn_qkv = make_lora_pair(kHidden, kGdnConv, kRank, slots);
@@ -306,7 +306,7 @@ void test_looped_lowering_contracts() {
     };
 
     for (std::uint32_t li = adapter.meta.core_start; li < adapter.meta.core_end; ++li) {
-        shelf::qwen4exp::Qwen4ExpLoopedCoreStepWeights step;
+        shelf::qwen4::exp::Qwen4ExpLoopedCoreStepWeights step;
         step.mix_a = {{}, kEntryRank, kWidth};
         step.mix_b = {{}, kWidth, kEntryRank};
         step.mix_gates.resize(2u);
@@ -316,16 +316,16 @@ void test_looped_lowering_contracts() {
     adapter.coda_layers.push_back(make_layer_lora(6u, 0u));
 
     // 1) T=1 must stay bit-exact with no adapter.
-    shelf::qwen4exp::Qwen4ExpLowerOptions base_opts;
+    shelf::qwen4::exp::Qwen4ExpLowerOptions base_opts;
     base_opts.max_context_tokens = 64u;
-    auto base_res = shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights, base_opts);
+    auto base_res = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, base_opts);
     if (!base_res.ok()) std::printf("base_res error: %s\n", base_res.status().message().c_str());
     check(base_res.ok(), "base lowering succeeds");
 
-    shelf::qwen4exp::Qwen4ExpLowerOptions t1_opts = base_opts;
+    shelf::qwen4::exp::Qwen4ExpLowerOptions t1_opts = base_opts;
     t1_opts.looped_adapter = &adapter;
     t1_opts.loop_depth = 1u;
-    auto t1_res = shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights, t1_opts);
+    auto t1_res = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t1_opts);
     if (!t1_res.ok()) std::printf("t1_res error: %s\n", t1_res.status().message().c_str());
     check(t1_res.ok(), "T=1 lowering succeeds");
     if (base_res.ok() && t1_res.ok()) {
@@ -334,13 +334,13 @@ void test_looped_lowering_contracts() {
     }
 
     // 2) T=2 with loop_cd_alpha = 0.0 (ckpt_final.safetensors default).
-    shelf::qwen4exp::Qwen4ExpLowerOptions t2_opts = base_opts;
+    shelf::qwen4::exp::Qwen4ExpLowerOptions t2_opts = base_opts;
     t2_opts.looped_adapter = &adapter;
     t2_opts.loop_depth = 2u;
     t2_opts.loop_gate = rt::LoopGateMode::Think;
     t2_opts.loop_cd_alpha = 0.0f;
     adapter.loop_depth = 2u;
-    auto t2_res = shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights, t2_opts);
+    auto t2_res = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t2_opts);
     if (!t2_res.ok()) std::printf("t2_res error: %s\n", t2_res.status().message().c_str());
     check(t2_res.ok(), "T=2 lowering succeeds");
     if (t2_res.ok()) {
@@ -398,13 +398,13 @@ void test_looped_lowering_contracts() {
     }
 
     // 3) T=3 with loop_cd_alpha = 0.15 emits LoopCD-Hidden and scales logical states.
-    shelf::qwen4exp::Qwen4ExpLowerOptions t3_opts = t2_opts;
+    shelf::qwen4::exp::Qwen4ExpLowerOptions t3_opts = t2_opts;
     t3_opts.loop_depth = 3u;
     t3_opts.loop_cd_alpha = 0.15f;
-    check(!shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights, t3_opts).ok(),
+    check(!shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t3_opts).ok(),
           "reject gates folded for another depth");
     adapter.loop_depth = 3u;
-    auto t3_res = shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights, t3_opts);
+    auto t3_res = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t3_opts);
     check(t3_res.ok(), "T=3 lowering succeeds");
     if (t3_res.ok()) {
         const auto& g = t3_res.value().graph;
@@ -425,7 +425,7 @@ void test_looped_lowering_contracts() {
     // 4) Reject PLE inside Core.
     adapter.loop_depth = 2u;
     weights.layers[2].ple.present = true;
-    auto bad_ple = shelf::qwen4exp::lower_qwen4exp_to_primitives(config, weights, t2_opts);
+    auto bad_ple = shelf::qwen4::exp::lower_qwen4exp_to_primitives(config, weights, t2_opts);
     check(!bad_ple.ok(), "reject PLE layer inside Core");
 }
 

@@ -228,7 +228,7 @@ int main() {
     const rt::ExecutorConfig exec_config = make_exec_config();
 
     {
-        auto adopted = shelf::qwen4exp::Qwen4ExpModel::adopt(make_weights(config), config);
+        auto adopted = shelf::qwen4::exp::Qwen4ExpModel::adopt(make_weights(config), config);
         check(adopted.ok(), "qwen4exp model adopt");
         if (!adopted.ok()) {
             std::printf("qwen4exp adopt: %s\n", adopted.status().message().c_str());
@@ -236,9 +236,9 @@ int main() {
         }
         const auto& model = adopted.value();
         auto definition_a =
-            shelf::qwen4exp::build_qwen4exp_model_definition(model, exec_config);
+            shelf::qwen4::exp::build_qwen4exp_model_definition(model, exec_config);
         auto definition_b =
-            shelf::qwen4exp::build_qwen4exp_model_definition(model, exec_config);
+            shelf::qwen4::exp::build_qwen4exp_model_definition(model, exec_config);
         check(definition_a.ok() && definition_b.ok(), "qwen4exp definition");
         if (!definition_a.ok() || !definition_b.ok()) {
             return 1;
@@ -253,15 +253,15 @@ int main() {
     }
 
     {
-        auto adopted = shelf::qwen4moe::Qwen4MoeModel::adopt(make_weights(config), config);
+        auto adopted = shelf::qwen4::moe::Qwen4MoeModel::adopt(make_weights(config), config);
         check(adopted.ok(), "qwen4moe model adopt");
         if (!adopted.ok()) {
             std::printf("qwen4moe adopt: %s\n", adopted.status().message().c_str());
             return 1;
         }
         const auto& model = adopted.value();
-        auto definition_a = shelf::qwen4moe::build_model_definition(model, exec_config);
-        auto definition_b = shelf::qwen4moe::build_model_definition(model, exec_config);
+        auto definition_a = shelf::qwen4::moe::build_model_definition(model, exec_config);
+        auto definition_b = shelf::qwen4::moe::build_model_definition(model, exec_config);
         check(definition_a.ok() && definition_b.ok(), "qwen4moe definition");
         if (!definition_a.ok() || !definition_b.ok()) {
             return 1;

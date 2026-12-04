@@ -231,5 +231,20 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
     return output;
 }
 
+Result<::shelf::runtime::ValueId> emit_qwen4_moe_layer(Emitter& em,
+                                                       const Qwen4MoeLayerLowering& layer,
+                                                       RT::ValueId hyper,
+                                                       const char* debug_prefix) {
+    auto body = emit_qwen4_layer_body(em, layer, hyper, debug_prefix);
+    if (!body.ok()) return body.status();
+    auto ffn = emit_qwen4_moe(em, layer.moe_geometry, layer.moe_weights, layer.moe_indices,
+                              body.value().ffn_input, debug_prefix);
+    if (!ffn.ok()) return ffn.status();
+    if (layer.trace != nullptr) {
+        layer.trace->emplace_back(std::string(debug_prefix) + "moe_out", ffn.value());
+    }
+    return emit_qwen4_layer_apply(em, layer, body.value(), ffn.value(), debug_prefix);
+}
+
 }  // namespace qwen4
 }  // namespace shelf

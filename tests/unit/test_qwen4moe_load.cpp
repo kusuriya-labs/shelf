@@ -207,18 +207,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "stream create failed\n");
         return 1;
     }
-    shelf::qwen4moe::LoadOptions options;
+    shelf::qwen4::moe::LoadOptions options;
     options.tp_size = tp_size;
     options.tp_rank = tp_rank;
     options.ep_size = ep_size;
     options.ep_rank = ep_rank;
     options.load_mtp = true;
-    auto weights = shelf::qwen4moe::load_rank(model_dir, arena.value(), stream, options);
+    auto weights = shelf::qwen4::moe::load_rank(model_dir, arena.value(), stream, options);
     if (!weights.ok()) {
         std::fprintf(stderr, "load: %s\n", weights.status().message().c_str());
         return 1;
     }
-    auto valid = shelf::qwen4moe::validate_rank(
+    auto valid = shelf::qwen4::moe::validate_rank(
         weights.value(), config, tp_size, tp_rank, ep_size, ep_rank, tp_size);
     check(valid.ok(), "loaded rank validates");
     if (!valid.ok()) std::fprintf(stderr, "validate: %s\n", valid.message().c_str());

@@ -164,22 +164,22 @@ Result<LoadedModel> LoadedModel::load(
         return out;
     }
     if (classification.checkpoint == CheckpointContract::Qwen4Moe) {
-        shelf::qwen4moe::LoadOptions load_options;
+        shelf::qwen4::moe::LoadOptions load_options;
         load_options.load_mtp = load_mtp;
         if (const char* lm_head_int8 = std::getenv("SHELF_LM_HEAD_INT8")) {
             load_options.quantize_lm_head_int8_w32 =
                 std::strtoul(lm_head_int8, nullptr, 10) != 0u;
         }
-        auto loaded = shelf::qwen4moe::Qwen4MoeModel::load_from_safetensors(
+        auto loaded = shelf::qwen4::moe::Qwen4MoeModel::load_from_safetensors(
             model_dir, 1u, 0u, arena, stream, load_options);
         if (!loaded.ok()) return loaded.status();
         out.owns_qwen4moe_ =
-            std::make_unique<shelf::qwen4moe::Qwen4MoeModel>(loaded.release());
+            std::make_unique<shelf::qwen4::moe::Qwen4MoeModel>(loaded.release());
         out.qwen4moe_ = out.owns_qwen4moe_.get();
         return out;
     }
     if (classification.checkpoint == CheckpointContract::Qwen4Exp) {
-        shelf::qwen4exp::Qwen4ExpLoadOptions load_options;
+        shelf::qwen4::exp::Qwen4ExpLoadOptions load_options;
         load_options.load_mtp = load_mtp;
         if (const char* host_experts = std::getenv("SHELF_MOE_HOST_EXPERTS")) {
             load_options.moe_host_experts =
@@ -189,11 +189,11 @@ Result<LoadedModel> LoadedModel::load(
             load_options.quantize_lm_head_int8_w32 =
                 std::strtoul(lm_head_int8, nullptr, 10) != 0u;
         }
-        auto loaded = shelf::qwen4exp::Qwen4ExpModel::load_from_safetensors(
+        auto loaded = shelf::qwen4::exp::Qwen4ExpModel::load_from_safetensors(
             model_dir, 1u, 0u, arena, stream, load_options);
         if (!loaded.ok()) return loaded.status();
         out.owns_qwen4exp_ =
-            std::make_unique<shelf::qwen4exp::Qwen4ExpModel>(loaded.release());
+            std::make_unique<shelf::qwen4::exp::Qwen4ExpModel>(loaded.release());
         out.qwen4exp_ = out.owns_qwen4exp_.get();
         if (out.qwen4exp_->weights().host_experts != 0u) {
             out.moe_cache_ =
@@ -243,13 +243,13 @@ LoadedModel LoadedModel::borrow(const shelf::qwen35::moe::Qwen35MoeModel& model)
     return out;
 }
 
-LoadedModel LoadedModel::borrow(const shelf::qwen4exp::Qwen4ExpModel& model) {
+LoadedModel LoadedModel::borrow(const shelf::qwen4::exp::Qwen4ExpModel& model) {
     LoadedModel out;
     out.qwen4exp_ = &model;
     return out;
 }
 
-LoadedModel LoadedModel::borrow(const shelf::qwen4moe::Qwen4MoeModel& model) {
+LoadedModel LoadedModel::borrow(const shelf::qwen4::moe::Qwen4MoeModel& model) {
     LoadedModel out;
     out.qwen4moe_ = &model;
     return out;
@@ -292,7 +292,7 @@ shelf::weights::Exl3LinearShape LoadedModel::exl3_linear_shape() const {
     }
     if (qwen4moe_ != nullptr) return {};
     if (qwen4exp_ != nullptr) {
-        return shelf::qwen4exp::exl3_linear_shape(qwen4exp_->weights());
+        return shelf::qwen4::exp::exl3_linear_shape(qwen4exp_->weights());
     }
     if (moe_ != nullptr) {
         return shelf::qwen35::moe::exl3_linear_shape(moe_->weights());
@@ -351,10 +351,10 @@ Result<shelf::runtime::ModelDefinition> LoadedModel::build_model_definition(
             plamo_->config, plamo_->weights, config, exl3_linear_shape());
     }
     if (qwen4moe_ != nullptr) {
-        return shelf::qwen4moe::build_model_definition(*qwen4moe_, config);
+        return shelf::qwen4::moe::build_model_definition(*qwen4moe_, config);
     }
     if (qwen4exp_ != nullptr) {
-        auto definition = shelf::qwen4exp::build_qwen4exp_model_definition(*qwen4exp_, config);
+        auto definition = shelf::qwen4::exp::build_qwen4exp_model_definition(*qwen4exp_, config);
         if (!definition.ok() || moe_cache_ == nullptr) return definition;
         auto prev = std::move(definition.value().post_create);
         auto cache = moe_cache_;
@@ -412,7 +412,7 @@ MtpExecutorTerms mtp_executor_terms(const LoadedModel& model, std::size_t rows,
         terms.token_row_intermediate =
             q4m.text_config().ffn.shared_expert_intermediate_size;
         terms.grouped_executor_bytes =
-            shelf::qwen4moe::mtp_grouped_executor_bytes(q4m, rows);
+            shelf::qwen4::moe::mtp_grouped_executor_bytes(q4m, rows);
         terms.exl3_linear_workspace = false;
     } else if (model.qwen4exp_model() != nullptr) {
         const auto& q4 = *model.qwen4exp_model();
@@ -461,7 +461,7 @@ std::size_t LoadedModel::mtp_drafter_reserve_bytes(
     const MtpExecutorTerms terms = mtp_executor_terms(*this, rows, options.max_seq_len + 1u);
     shelf::weights::Exl3LinearShape shape;
     if (qwen4exp_ != nullptr) {
-        shape = shelf::qwen4exp::mtp_exl3_linear_shape(qwen4exp_->weights());
+        shape = shelf::qwen4::exp::mtp_exl3_linear_shape(qwen4exp_->weights());
     }
     const auto draft_geometry =
         shelf::qwen_hybrid::make_mtp_draft_geometry(hybrid_config());
@@ -498,7 +498,7 @@ std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(
             target_gdn, spec_rows, requests);
     }
     if (qwen4exp_ != nullptr) {
-        shape = shelf::qwen4exp::mtp_exl3_linear_shape(qwen4exp_->weights());
+        shape = shelf::qwen4::exp::mtp_exl3_linear_shape(qwen4exp_->weights());
         const auto shared = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, terms.token_row_intermediate,
             terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape,
@@ -533,7 +533,7 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
     input.grouped_executor_bytes = terms.grouped_executor_bytes;
 
     if (qwen4moe_ != nullptr) {
-        shelf::qwen4exp::Qwen4ExpLowerOptions lower_options;
+        shelf::qwen4::exp::Qwen4ExpLowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
         auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(
             qwen4moe_->text_config(), qwen4moe_->weights(), lower_options);
@@ -545,14 +545,14 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
         return input;
     }
     if (qwen4exp_ != nullptr) {
-        shelf::qwen4exp::Qwen4ExpLowerOptions lower_options;
+        shelf::qwen4::exp::Qwen4ExpLowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
-        auto lowered = shelf::qwen4exp::lower_qwen4exp_mtp_to_primitives(
+        auto lowered = shelf::qwen4::exp::lower_qwen4exp_mtp_to_primitives(
             qwen4exp_->text_config(), qwen4exp_->weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         input.lowered = lowered.release();
         input.exl3_linear_shape =
-            shelf::qwen4exp::mtp_exl3_linear_shape(qwen4exp_->weights());
+            shelf::qwen4::exp::mtp_exl3_linear_shape(qwen4exp_->weights());
         input.hidden_width = static_cast<std::uint32_t>(
             qwen4exp_->text_config().hc_count * qwen4exp_->text_config().hidden_size);
         input.wide_hidden = true;
@@ -581,10 +581,10 @@ Status LoadedModel::load_looped_adapter(
     gpu::GpuArena& arena,
     hipStream_t stream) {
     if (owns_qwen4exp_ != nullptr && qwen4exp_ != nullptr) {
-        auto res = shelf::qwen4exp::load_looped_adapter_weights(
+        auto res = shelf::qwen4::exp::load_looped_adapter_weights(
             adapter_path, qwen4exp_->text_config(), model_dir, loop_depth, arena, stream);
         if (!res.ok()) return res.status();
-        auto ptr = std::make_shared<shelf::qwen4exp::Qwen4ExpLoopedAdapterWeights>(res.release());
+        auto ptr = std::make_shared<shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights>(res.release());
         owns_qwen4exp_->set_looped_adapter(std::move(ptr));
         return Status::make_ok();
     }
@@ -618,7 +618,7 @@ namespace {
 
 std::pair<std::uint32_t, std::uint32_t> loop_core_bounds(
     const shelf::qwen35::LoopedAdapterWeights* la35,
-    const shelf::qwen4exp::Qwen4ExpLoopedAdapterWeights* la4) noexcept {
+    const shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights* la4) noexcept {
     if (la4 != nullptr) return {la4->meta.core_start, la4->meta.core_end};
     if (la35 != nullptr) return {la35->meta.core_start, la35->meta.core_end};
     return {0u, 0u};

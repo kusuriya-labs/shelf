@@ -1,9 +1,11 @@
 #pragma once
 
 #include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/moe/config.h>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 // Qwen3.8-Flash-Next and Qwen4-35B-A3B share one text architecture. The checkpoint's
 // `model_type` is the identity gate only; the geometry struct, the PLE hash functions and
@@ -21,9 +23,10 @@ using ::shelf::qwen4::qwen4_ple_layer_multipliers;
 using ::shelf::qwen4::qwen4_ple_padded_rows;
 using ::shelf::qwen4::read_qwen4_text_config;
 
-// The Qwen4Exp reader name is kept for the existing call sites.
+// The Qwen4Exp checkpoint is a routed-expert one, so its reader runs the MoE FFN
+// validation after the shared geometry read.
 inline Result<Qwen4ExpTextConfig> read_qwen4exp_text_config(const std::string& model_dir) {
-    return read_qwen4_text_config(model_dir);
+    return ::shelf::qwen4::moe::read_qwen4_moe_text_config(model_dir);
 }
 inline Result<bool> declares_qwen4exp_structure(const std::string& model_dir) {
     return declares_qwen4_structure(model_dir);
@@ -47,5 +50,6 @@ inline Result<std::vector<std::int64_t>> qwen4exp_ple_layer_multipliers(
     return qwen4_ple_layer_multipliers(config, ple_layer_index);
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

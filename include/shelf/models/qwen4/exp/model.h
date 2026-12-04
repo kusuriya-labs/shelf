@@ -14,7 +14,8 @@
 #include <string>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 using PleTable = ::shelf::qwen_backbone::PleTable;
 
@@ -58,5 +59,6 @@ class Qwen4ExpModel final {
     std::shared_ptr<const Qwen4ExpLoopedAdapterWeights> looped_adapter_;
 };
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

@@ -46,11 +46,11 @@ int main(int argc, char** argv) {
 
     auto config = shelf::qwen4::read_qwen4_text_config(model_dir);
     check(config.ok(), "config");
-    shelf::qwen4moe::LoadOptions options;
+    shelf::qwen4::moe::LoadOptions options;
     options.tp_size = 2;
     options.tp_rank = 0;
     options.mtp_only = true;
-    auto weights = shelf::qwen4moe::load_rank(model_dir, arena.value(), stream, options);
+    auto weights = shelf::qwen4::moe::load_rank(model_dir, arena.value(), stream, options);
     check(weights.ok(), "load rank");
     if (!weights.ok()) return 1;
     const auto& emb = weights.value().embed_tokens;

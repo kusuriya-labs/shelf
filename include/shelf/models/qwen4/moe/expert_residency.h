@@ -6,7 +6,7 @@
 namespace shelf {
 namespace qwen4 {
 
-moe::ExpertResidency expert_residency(const Qwen4RankWeights& weights);
+::shelf::moe::ExpertResidency expert_residency(const Qwen4RankWeights& weights);
 
 }  // namespace qwen4
 }  // namespace shelf

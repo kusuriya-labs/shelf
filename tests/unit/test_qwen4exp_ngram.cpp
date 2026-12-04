@@ -15,7 +15,7 @@
 namespace fs = std::filesystem;
 namespace nq = shelf::quantization::ngram;
 using shelf::qwen_backbone::PleTable;
-using shelf::qwen4exp::Qwen4ExpTextConfig;
+using shelf::qwen4::exp::Qwen4ExpTextConfig;
 
 int main() {
     int failures = 0;
@@ -27,11 +27,11 @@ int main() {
     config.ple.ngram_size = 3;
     config.ple.heads_per_ngram = 8;
     config.ple.ngram_vocab_size_base = 2;
-    auto sizes = shelf::qwen4exp::qwen4exp_ple_head_vocab_sizes(config).value();
+    auto sizes = shelf::qwen4::exp::qwen4exp_ple_head_vocab_sizes(config).value();
     auto root = fs::temp_directory_path() / ("shelf-qwen-ngram-" + std::to_string(getpid()));
     fs::create_directories(root);
     std::ofstream(root / "ngram_embedding.safetensors") << "exl3";
-    auto legacy = shelf::qwen4exp::Qwen4ExpModel::adopt({}, config, root.string());
+    auto legacy = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, root.string());
     const auto& status = legacy.status();
     check(!legacy.ok() && status.code() == shelf::Status::Code::unsupported &&
               status.message().find((root / "ngram_embedding.safetensors").string()) != std::string::npos &&
@@ -42,7 +42,7 @@ int main() {
           "TP=1 model rejects EXL3 PLE with the table path and Ngram installation details");
     auto no_ple_config = config;
     no_ple_config.ple.layer_ids.clear();
-    auto no_ple = shelf::qwen4exp::Qwen4ExpModel::adopt({}, no_ple_config, root.string());
+    auto no_ple = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, no_ple_config, root.string());
     check(no_ple.ok() && !no_ple.value().ple_table(), "model without PLE needs no table");
     for (int profile = 0; profile < 3; ++profile) {
         nq::Manifest manifest;
@@ -92,7 +92,7 @@ int main() {
         std::ofstream(root / "ngram_manifest.json") << json.value();
         for (const char* cache : {"0", "0.001"}) {
             setenv("SHELF_PLE_HOT_CACHE_GIB", cache, 1);
-            auto model = shelf::qwen4exp::Qwen4ExpModel::adopt({}, config, root.string());
+            auto model = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, root.string());
             check(model.ok() && model.value().ple_table(), "TP=1 model loads Ngram PLE");
             if (!model.ok() || !model.value().ple_table()) continue;
             const auto& table = *model.value().ple_table();
@@ -149,7 +149,7 @@ int main() {
             const char invalid_scale[2] = {0, static_cast<char>(0xfc)};
             file.write(invalid_scale, sizeof(invalid_scale));
         }
-        auto corrupt = shelf::qwen4exp::Qwen4ExpModel::adopt({}, config, root.string());
+        auto corrupt = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, root.string());
         check(!corrupt.ok() && corrupt.status().code() == shelf::Status::Code::invalid_argument &&
                   corrupt.status().message().find((root / manifest.tables[0].shard).string()) != std::string::npos &&
                   corrupt.status().message().find("invalid scale") != std::string::npos,

@@ -52,15 +52,15 @@ Status select_tp_rank_model(q35r::TpCoordinatorConfig& config) {
     if (classification.architecture == ModelArchitecture::Plamo3)
         return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
     if (classification.checkpoint == CheckpointContract::Qwen4Exp) {
-        config.build_rank_model = &shelf::qwen4exp::build_qwen4exp_tp_rank_model;
-        config.prefetch_rank_model = &shelf::qwen4exp::prefetch_ple_table;
-        config.release_rank_model = &shelf::qwen4exp::release_prefetched_ple_table;
+        config.build_rank_model = &shelf::qwen4::exp::build_qwen4exp_tp_rank_model;
+        config.prefetch_rank_model = &shelf::qwen4::exp::prefetch_ple_table;
+        config.release_rank_model = &shelf::qwen4::exp::release_prefetched_ple_table;
         return Status::make_ok();
     }
     if (classification.checkpoint == CheckpointContract::Qwen4Moe) {
-        config.build_rank_model = &shelf::qwen4moe::build_qwen4moe_tp_rank_model;
-        config.prefetch_rank_model = &shelf::qwen4moe::prefetch_ple_table;
-        config.release_rank_model = &shelf::qwen4moe::release_prefetched_ple_table;
+        config.build_rank_model = &shelf::qwen4::moe::build_qwen4moe_tp_rank_model;
+        config.prefetch_rank_model = &shelf::qwen4::moe::prefetch_ple_table;
+        config.release_rank_model = &shelf::qwen4::moe::release_prefetched_ple_table;
         return Status::make_ok();
     }
     config.build_rank_model = classification.ffn == FfnKind::Moe

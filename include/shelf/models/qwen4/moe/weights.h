@@ -13,7 +13,8 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4moe {
+namespace qwen4 {
+namespace moe {
 
 // The Qwen4 weight layout is shared: the backbone and hyper-connections are format-neutral
 // MatrixWeight/Tensor values, so only the routed-expert loader differs (FP8 E4M3 with
@@ -55,5 +56,6 @@ Status validate_rank(const RankWeights& weights,
                      std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u,
                      std::uint32_t expert_tp_size = 0u);
 
-}  // namespace qwen4moe
+}  // namespace moe
+}  // namespace qwen4
 }  // namespace shelf

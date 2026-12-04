@@ -4,7 +4,8 @@
 #include <shelf/models/qwen4/exp/weights.h>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4 {
+namespace exp {
 
 using Qwen4ExpMoeLoweringGeometry = ::shelf::qwen4::Qwen4MoeLoweringGeometry;
 using Qwen4ExpMoeLoweringIndices = ::shelf::qwen4::Qwen4MoeLoweringIndices;
@@ -21,5 +22,6 @@ inline Result<::shelf::runtime::ValueId> emit_qwen4exp_moe(
     return emit_qwen4_moe(em, geometry, weights, indices, hidden_states, debug_prefix);
 }
 
-}  // namespace qwen4exp
+}  // namespace exp
+}  // namespace qwen4
 }  // namespace shelf

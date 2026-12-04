@@ -56,8 +56,8 @@ public:
 
     static LoadedModel borrow(const shelf::qwen35::Qwen35Model& model);
     static LoadedModel borrow(const shelf::qwen35::moe::Qwen35MoeModel& model);
-    static LoadedModel borrow(const shelf::qwen4exp::Qwen4ExpModel& model);
-    static LoadedModel borrow(const shelf::qwen4moe::Qwen4MoeModel& model);
+    static LoadedModel borrow(const shelf::qwen4::exp::Qwen4ExpModel& model);
+    static LoadedModel borrow(const shelf::qwen4::moe::Qwen4MoeModel& model);
 
     // Family selection for a rank / stage model stays here; callers outside this layer
     // receive a borrowed handle and never branch on the family.
@@ -104,12 +104,12 @@ public:
     }
 
     [[nodiscard]]
-    const shelf::qwen4exp::Qwen4ExpModel* qwen4exp_model() const noexcept {
+    const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept {
         return qwen4exp_;
     }
 
     [[nodiscard]]
-    const shelf::qwen4moe::Qwen4MoeModel* qwen4moe_model() const noexcept {
+    const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_model() const noexcept {
         return qwen4moe_;
     }
 
@@ -126,7 +126,7 @@ public:
     }
 
     [[nodiscard]]
-    const shelf::qwen4exp::Qwen4ExpLoopedAdapterWeights* qwen4exp_looped_adapter() const noexcept {
+    const shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights* qwen4exp_looped_adapter() const noexcept {
         return qwen4exp_ != nullptr ? qwen4exp_->looped_adapter() : nullptr;
     }
 
@@ -224,13 +224,13 @@ private:
     std::unique_ptr<PlamoModel> plamo_;
     std::unique_ptr<shelf::qwen35::Qwen35Model> owns_dense_;
     std::unique_ptr<shelf::qwen35::moe::Qwen35MoeModel> owns_moe_;
-    std::unique_ptr<shelf::qwen4exp::Qwen4ExpModel> owns_qwen4exp_;
-    std::unique_ptr<shelf::qwen4moe::Qwen4MoeModel> owns_qwen4moe_;
+    std::unique_ptr<shelf::qwen4::exp::Qwen4ExpModel> owns_qwen4exp_;
+    std::unique_ptr<shelf::qwen4::moe::Qwen4MoeModel> owns_qwen4moe_;
     std::shared_ptr<shelf::moe::ExpertCache> moe_cache_;
     const shelf::qwen35::Qwen35Model* dense_ = nullptr;
     const shelf::qwen35::moe::Qwen35MoeModel* moe_ = nullptr;
-    const shelf::qwen4exp::Qwen4ExpModel* qwen4exp_ = nullptr;
-    const shelf::qwen4moe::Qwen4MoeModel* qwen4moe_ = nullptr;
+    const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_ = nullptr;
+    const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_ = nullptr;
 };
 
 }  // namespace shelf::models
