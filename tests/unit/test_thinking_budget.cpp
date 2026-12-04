@@ -8,6 +8,7 @@ using shelf::runtime::commit_sampled_token;
 using shelf::runtime::CommitAction;
 using shelf::runtime::FinishReason;
 using shelf::runtime::RuntimeRequest;
+using shelf::runtime::publish_emitted_tokens;
 using shelf::runtime::thinking_allowance;
 using shelf::runtime::thinking_budget_enabled;
 using shelf::scheduling::StopTokens;
@@ -125,7 +126,42 @@ static void eos_still_wins_over_the_budget_boundary() {
           "the stop token is committed");
 }
 
+static void publish_keeps_the_counter_and_the_vector_in_step() {
+    RuntimeRequest request = make_request(8, 0, -1);
+    const int32_t emitted[] = {10, 11, 12};
+    publish_emitted_tokens(request, emitted, 3u);
+    check(request.generated == std::vector<int32_t>{10, 11, 12},
+          "publish appends every emitted token");
+    check(request.generated_tokens == 3u,
+          "publish advances generated_tokens");
+    publish_emitted_tokens(request, emitted + 1, 1u);
+    check(request.generated == std::vector<int32_t>{10, 11, 12, 11},
+          "publish appends a second span");
+    check(request.generated_tokens == static_cast<uint32_t>(request.generated.size()),
+          "generated_tokens always equals generated.size() after publish");
+}
+
+static void publish_marks_the_thinking_close_token() {
+    RuntimeRequest request = make_request(8, 4, 99);
+    const int32_t emitted[] = {10, 99};
+    publish_emitted_tokens(request, emitted, 2u);
+    check(request.thinking_closed, "publish sees the thinking-close token");
+    check(shelf::runtime::thinking_allowance(request) ==
+              shelf::runtime::kDFlash2NoThinkingAllowance,
+          "a closed budget stops consuming allowance");
+}
+
+static void publish_with_no_tokens_is_a_no_op() {
+    RuntimeRequest request = make_request(8, 0, -1);
+    publish_emitted_tokens(request, nullptr, 0u);
+    check(request.generated.empty(), "null tokens publish nothing");
+    check(request.generated_tokens == 0u, "null tokens keep the counter");
+}
+
 int main() {
+    publish_keeps_the_counter_and_the_vector_in_step();
+    publish_marks_the_thinking_close_token();
+    publish_with_no_tokens_is_a_no_op();
     injection_at_the_budget();
     natural_close_token_is_not_injected();
     budget_zero_means_no_budget();

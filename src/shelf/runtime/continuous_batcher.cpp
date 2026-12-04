@@ -2368,14 +2368,12 @@ Status ContinuousBatcher::commit_dflash2_round_output(
             request.ngram.record_outcome(step.num_accepted);
             request.ngram_round_active = false;
         }
-        for (uint32_t j = 0; j < step.emitted_count; ++j) {
-            request.generated.push_back(step.emitted[j]);
-            note_generated_token(request, step.emitted[j]);
-            if (config_.ngram.enabled) {
+        publish_emitted_tokens(request, step.emitted.data(), step.emitted_count);
+        if (config_.ngram.enabled) {
+            for (uint32_t j = 0; j < step.emitted_count; ++j) {
                 request.ngram.ingest_timed(step.emitted[j]);
             }
         }
-        request.generated_tokens = static_cast<uint32_t>(request.generated.size());
         request.dflash->pending_token = step.pending_token;
         if (dflash_.stats != nullptr) {
             DFlash2BatcherStats& stats = *dflash_.stats;

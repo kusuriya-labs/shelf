@@ -90,21 +90,22 @@ CommitAction commit_sampled_token(
     return CommitAction::Continue;
 }
 
+void publish_emitted_tokens(RuntimeRequest& request, const int32_t* tokens,
+                            uint32_t count) noexcept {
+    if (tokens == nullptr) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        request.generated.push_back(tokens[i]);
+        ++request.generated_tokens;
+        note_generated_token(request, tokens[i]);
+    }
+}
+
 CommitAction commit_final_prefill_without_sample(RuntimeRequest& request) {
     if (request.generated_tokens >= request.max_new_tokens) {
         mark_finished(request, FinishReason::MaxNewTokens);
         return CommitAction::Finished;
     }
     return CommitAction::Continue;
-}
-
-Status record_sampled_token(RuntimeRequest& request, int32_t token) {
-    if (token < 0) {
-        return Status::invalid_argument("invalid sampled token", __FILE__, __LINE__);
-    }
-    ++request.generated_tokens;
-    request.generated.push_back(token);
-    return Status::make_ok();
 }
 
 }
