@@ -66,7 +66,8 @@ src/shelf/models/qwen4exp/
 | `test_entry_point_parity` | PASS |
 | `test_qwen4exp_ple_prefetch` | PASS |
 | `test_qwen4exp_ngram` | PASS |
-| `test_qwen4exp_load` | SKIP（checkpoint 未指定） |
+| `test_qwen4exp_load` | SKIP（checkpoint 未指定。ctest でも optional として未実行） |
+| `test_qwen35_rope_profile` / `test_model_identity` / `test_ple_batch_gather` | PASS |
 
 実 checkpoint（`Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw`、EP=2）:
 
