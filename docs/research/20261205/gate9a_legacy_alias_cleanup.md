@@ -169,20 +169,41 @@ production (src/shelf + include/shelf)   added=103 deleted=559 net=-456
 | `models/qwen35/dflash2/**` | 実体のある DFlash2 family 型 |
 | `virtual dense_model()` 等 | Gate 7 の owner 契約 |
 
-## 7. 未検証
+## 7. clean build / 全 test（`build-gate9`）
 
-- 新規 `build-gate9` directory での clean build（本記録は incremental build と
-  Gate 8-H の clean build に基づく）。
-- GPU test の全 suite（G8-H で実行済みの結果を継承）。
+新規 directory で configure / build した。
+
+| 結果 | warning | error |
+|---|---|---|
+| 856/856 成功（rc=0） | 6（既存のみ） | 0 |
+
+| suite | passed | skipped | failed |
+|---|---:|---:|---:|
+| CPU | 172 | 1 | 1（`test_fp8_kernel_spill_contract`、base でも失敗） |
+| GPU1 | 117 | 10 | 4（G8-H と同一の既知 4 件） |
+| 境界 | 3541 | — | 0 |
+
+`test_qwen4exp_load` / `test_qwen4moe_load` は環境変数で checkpoint を渡すと rc=0。
+実 checkpoint の smoke は G8-H と一致した。
+
+| 指標 | 値 |
+|---|---|
+| ARENA_USED_GB | 30.983 |
+| KV_POOL_RESERVED_BYTES | 18541969408 |
+| GENERATED_IDS | G8-H と同一 |
+
+## 8. 未検証
+
+- GPU2 / GPU4 suite の再実行（G8-H の結果を継承）。
 - MTP 実 checkpoint（VRAM 不足で BLOCKED）。
 - multi-request / mixed batch、cancel / 部分失敗。
 - Gate 5 failure injection、Gate 6-H 未検証項目。
 - Gate 9-G の tools / README 全体の再確認（主要 docs は更新済み）。
 
-## 8. 判定
+## 9. 判定
 
 旧 `qwen35::runtime` facade（14 header、186 using）、`qwen_hybrid` の forwarding header
 5 個、`dense` 接頭辞付き builder 2 個を廃止し、呼び出し元を正本へ移行した。
-境界テストは facade の再出現を拒否する。build、境界テスト、lowering / loader 回帰、
-実 checkpoint は PASS。clean build と GPU 全 suite は G8-H の結果を継承しており、
-Gate 9 単独の clean build が未実施のため Gate 9 全体は **未検証**。
+境界テストは facade の再出現を拒否する。新規 `build-gate9` の clean build（error 0・新規 warning 0）、CPU / GPU1 suite、
+境界テスト、lowering / loader 回帰、実 checkpoint は PASS。GPU2 / GPU4 と
+MTP 実 checkpoint が未検証のため Gate 9 全体は **未検証**。
