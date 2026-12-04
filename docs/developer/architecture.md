@@ -181,11 +181,8 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   PLE input、hyper-connection / PLE / QSA / MoE / decoder layer の lowering、rank weight
   layout を置く。両 checkpoint はこの 1 実装を共有し、family 固有なのは routed expert
   plane の形式だけ
-- `shelf_qwen4exp` は Qwen3.8-Flash-Next（`model_type=qwen4_exp`）固有の
-  EXL3/MXFP4 expert loader・`alesha_v3` 後付け中間層ループ・`--moe-cpu` ホスト併用配置を
-  担う（詳細は [qwen4exp.md](qwen4exp.md)）
-- `shelf_qwen4moe` は Qwen4-35B-A3B（`model_type=qwen4_moe`）固有の Block FP8 routed
-  expert loader を担う
+- `shelf_qwen4exp` は Qwen3.8-Flash-Next（`model_type=qwen4_exp`）および非 FP8（EXL3 / MXFP4）の Qwen4-35B-A3B（`model_type=qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision`）固有の EXL3/MXFP4 expert loader・`alesha_v3` 後付け中間層ループ・`--moe-cpu` ホスト併用配置を担う（詳細は [qwen4exp.md](qwen4exp.md)）
+- `shelf_qwen4moe` は Qwen4-35B-A3B（`model_type=qwen4_moe`）固有の Block FP8 (`128x128`) routed expert loader を担う。`probe_model_dir` は `qwen4_moe*` の routed expert 量子化形式に応じて Block FP8 を `ModelFamily::Qwen4Moe`、EXL3 / MXFP4 を `ModelFamily::Qwen4Exp` へ振り分ける
 - `shelf_qwen35_runtime` は family 固有の runtime 層だが、実行編成は共通層へ移した後、
   残る責務は dense model から共通 Executor を生成する処理
   （`executor_model.cpp`）、dense の `TpRankModel` / `PipelineStageModel` 実装である

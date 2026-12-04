@@ -154,8 +154,37 @@ int main() {
         check(supported == std::vector<std::string>{"qwen3_5", "qwen3_5_text", "qwen3_5_qsa",
                                                     "qwen3_5_moe", "qwen3_5_moe_text",
                                                     "qwen4_exp", "qwen4_exp_text",
-                                                    "qwen4_moe", "qwen4_moe_text"},
+                                                    "qwen4_moe", "qwen4_moe_text",
+                                                    "qwen4_moe_vision"},
               "the supported identity set includes the Qwen3.5 and Qwen4 families");
+    }
+
+    {
+        write_config("qwen4_moe_text",
+                     R"json({"model_type":"qwen4_moe_text","text_config":{)json" +
+                         std::string(kMoeBody) + R"json(}})json");
+        auto st = shelf::qwen_hybrid::check_config_identity((g_root / "qwen4_moe_text").string());
+        check(st.ok(), "standalone qwen4_moe_text identity is accepted");
+        auto moe = read_qwen35_moe_text_config((g_root / "qwen4_moe_text").string());
+        check(moe.ok(), "qwen4_moe_text parses through MoE text config");
+    }
+    {
+        write_config("qwen4_moe_vision_wrap",
+                     R"json({"model_type":"qwen4_moe","vision_config":{"model_type":"qwen4_moe_vision"},"text_config":{"model_type":"qwen4_moe_text",)json" +
+                         std::string(kMoeBody) + R"json(}})json");
+        auto st =
+            shelf::qwen_hybrid::check_config_identity((g_root / "qwen4_moe_vision_wrap").string());
+        check(st.ok(), "qwen4_moe wrapper with qwen4_moe_text is accepted");
+        auto moe = read_qwen35_moe_text_config((g_root / "qwen4_moe_vision_wrap").string());
+        check(moe.ok(), "qwen4_moe wrapper parses through MoE text config");
+    }
+    {
+        write_config("qwen4_moe_vision_direct",
+                     R"json({"model_type":"qwen4_moe_vision","text_config":{"model_type":"qwen4_moe_text",)json" +
+                         std::string(kMoeBody) + R"json(}})json");
+        auto st = shelf::qwen_hybrid::check_config_identity(
+            (g_root / "qwen4_moe_vision_direct").string());
+        check(st.ok(), "qwen4_moe_vision root identity is accepted");
     }
 
     fs::remove_all(g_root);

@@ -1,0 +1,2621 @@
+#include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/tensor.h>
+#include <shelf/core/memory/types.h>
+#include <shelf/inference/execution/decode_perf_stats.h>
+#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/qwen4_35b_megakernel.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/fused/moe/persistent_m1.h>
+#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
+#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
+#include <shelf/models/qwen4exp/weights/qwen4exp_weights.h>
+#include <shelf/quantization/exl3/exl3.h>
+#include <shelf/quantization/quantization_types.h>
+#include <shelf/runtime/exl3_dense_workspace.h>
+#include <shelf/runtime/scheduling_types.h>
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace q35 = shelf::qwen35;
+namespace q4 = shelf::qwen4exp;
+namespace rt = shelf::runtime;
+namespace st = shelf::state;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_failures;
+    }
+}
+
+shelf::qwen4exp::Qwen4ExpTextConfig make_qwen4_35b_synthetic_config(uint32_t vocab_size) {
+    shelf::qwen4exp::Qwen4ExpTextConfig config;
+    config.declared_model_type = "qwen4_moe";
+    config.vocab_size = vocab_size;
+    config.hidden_size = 2048u;
+    config.num_hidden_layers = 40u;
+    config.full_attention_interval = 4u;
+    config.linear_num_key_heads = 16u;
+    config.linear_num_value_heads = 32u;
+    config.linear_key_head_dim = 128u;
+    config.linear_value_head_dim = 128u;
+    config.linear_conv_kernel_dim = 4u;
+    config.num_attention_heads = 16u;
+    config.num_key_value_heads = 2u;
+    config.attention_head_dim = 256u;
+    config.rms_norm_eps = 1e-6f;
+    config.rope_theta = 10000000.0f;
+    config.partial_rotary_factor = 0.25f;
+    config.layer_types.resize(40u);
+    for (size_t i = 0; i < 40u; ++i) config.layer_types[i] = (i % 4u == 3u) ? 1 : 0;
+    config.hc_count = 4u;
+    config.hc_lowrank = 256u;
+    config.ffn.num_experts = 256u;
+    config.ffn.num_experts_per_tok = 8u;
+    config.ffn.moe_intermediate_size = 512u;
+    config.ffn.shared_expert_intermediate_size = 512u;
+    config.ple.layer_ids = {2u};
+    config.ple.embed_dim = 2048u;
+    config.ple.ngram_size = 3u;
+    config.ple.heads_per_ngram = 8u;
+    config.ple.conv_kernel_size = 4u;
+    config.indexer.n_heads = 4u;
+    config.indexer.kv_heads = 1u;
+    config.indexer.head_dim = 128u;
+    config.indexer.budget = 2048u;
+    config.indexer.compress_ratio = 4u;
+    config.output_gate_type = "sigmoid";
+    return config;
+}
+
+template <typename T>
+shelf::Result<shelf::gpu::Tensor> upload_tensor(shelf::gpu::GpuArena& arena,
+                                                const std::vector<size_t>& shape,
+                                                const std::vector<T>& host) {
+    size_t elems = 1u;
+    for (size_t d : shape) elems *= d;
+    if (host.size() != elems) {
+        return shelf::Status::invalid_argument("host size mismatch", __FILE__, __LINE__);
+    }
+    std::vector<size_t> strides(shape.size(), 1u);
+    for (size_t i = shape.size(); i > 1u; --i) {
+        strides[i - 2u] = strides[i - 1u] * shape[i - 1u];
+    }
+    auto view = arena.allocate_aligned(elems * sizeof(T), 256u);
+    if (!view.ok()) return view.status();
+    auto t = shelf::gpu::Tensor::create<T>(view.value(), shape, strides);
+    if (!t.ok()) return t.status();
+    if (hipMemcpy(t.value().template data<void>(), host.data(), elems * sizeof(T), hipMemcpyHostToDevice) !=
+        hipSuccess) {
+        return shelf::Status::hip_error("upload_tensor hipMemcpy", "copy failed", __FILE__, __LINE__);
+    }
+    return t;
+}
+
+shelf::gpu::Tensor make_bf16_gpu(shelf::gpu::GpuArena& arena,
+                                 const std::vector<size_t>& shape,
+                                 std::mt19937& rng, float scale, float offset = 0.0f) {
+    size_t n = 1u;
+    for (size_t d : shape) n *= d;
+    std::vector<uint16_t> host(n);
+    for (size_t i = 0; i < n; ++i) {
+        const float v = offset + (float(int32_t(rng() % 2001u) - 1000) * scale);
+        host[i] = shelf::f32_to_bf16_rne(v);
+    }
+    return upload_tensor<uint16_t>(arena, shape, host).release();
+}
+
+shelf::weights::MatrixWeight make_bf16_matrix_gpu(shelf::gpu::GpuArena& arena,
+                                                   uint32_t rows, uint32_t cols,
+                                                   std::mt19937& rng, float scale) {
+    shelf::weights::MatrixWeight w;
+    w.quant_spec = shelf::quantization::QuantSpecId::BF16_V1;
+    w.compute_spec = shelf::quantization::ComputeSpecId::BF16_F32_BF16;
+    w.encoding = shelf::weights::MatrixEncoding::Bf16;
+    w.rows = rows;
+    w.cols = cols;
+    w.k_padded = cols;
+    w.experts = 1u;
+    w.bf16 = make_bf16_gpu(arena, {rows, cols}, rng, scale);
+    return w;
+}
+
+shelf::weights::MatrixWeight make_int8_w32_matrix_gpu(shelf::gpu::GpuArena& arena,
+                                                       uint32_t rows, uint32_t cols,
+                                                       std::mt19937& rng) {
+    shelf::weights::MatrixWeight w;
+    w.quant_spec = shelf::quantization::QuantSpecId::BF16_V1;
+    w.compute_spec = shelf::quantization::ComputeSpecId::BF16_F32_BF16;
+    w.encoding = shelf::weights::MatrixEncoding::Int8W32;
+    w.rows = rows;
+    w.cols = cols;
+    w.k_padded = cols;
+    w.experts = 1u;
+    w.codes_row_stride_bytes = cols;
+    w.scale_row_stride_bytes = (cols / 32u) * 2u;
+    std::vector<uint8_t> codes_host(static_cast<size_t>(rows) * cols);
+    std::vector<uint16_t> scales_host(static_cast<size_t>(rows) * (cols / 32u));
+    constexpr uint16_t kPow2Fp16[3] = {0x1400u, 0x1800u, 0x1C00u};  // 2^-10, 2^-9, 2^-8
+    for (size_t i = 0; i < codes_host.size(); ++i) {
+        const int8_t q = static_cast<int8_t>(int32_t(rng() % 201u) - 100);
+        codes_host[i] = static_cast<uint8_t>(q);
+    }
+    for (size_t i = 0; i < scales_host.size(); ++i) {
+        scales_host[i] = kPow2Fp16[rng() % 3u];
+    }
+    w.codes = upload_tensor<uint8_t>(arena, {rows, cols}, codes_host).release();
+    w.scales = upload_tensor<uint16_t>(arena, {rows, cols / 32u}, scales_host).release();
+    return w;
+}
+
+shelf::weights::MatrixWeight make_exl3_matrix_gpu(shelf::gpu::GpuArena& arena,
+                                                   uint32_t rows, uint32_t cols,
+                                                   uint32_t experts, uint32_t ka, bool half,
+                                                   std::mt19937& rng, float svh_scale) {
+    shelf::weights::MatrixWeight w;
+    w.quant_spec = shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
+    w.compute_spec = shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
+    w.encoding = shelf::weights::MatrixEncoding::Exl3;
+    w.preshuffled = false;
+    w.rows = rows;
+    w.cols = cols;
+    w.k_padded = cols;
+    w.experts = experts;
+    w.exl3_ka = ka;
+    w.exl3_half = half;
+    const uint32_t rate_x2 = 2u * ka + (half ? 1u : 0u);
+    const size_t words_per_exp = static_cast<size_t>(rows) * cols * rate_x2 / 64u;
+    const size_t total_words = static_cast<size_t>(experts) * words_per_exp;
+    // Populate deterministic trellis words fast by filling a small seed chunk and repeating across experts.
+    std::vector<uint32_t> pattern(std::min<size_t>(words_per_exp, 65536u));
+    for (auto& x : pattern) x = rng();
+    auto codes_view = arena.allocate_aligned(total_words * sizeof(uint32_t), 256u).release();
+    auto codes_t = shelf::gpu::Tensor::create<uint32_t>(
+        codes_view, {experts, cols / 16u, rows / 16u, 4u * rate_x2},
+        {(words_per_exp), (rows / 16u) * 4u * rate_x2, 4u * rate_x2, 1u}).release();
+    std::vector<uint32_t> one_expert(words_per_exp);
+    for (size_t i = 0; i < words_per_exp; ++i) one_expert[i] = pattern[i % pattern.size()];
+    uint32_t* dst_codes = codes_t.data<uint32_t>();
+    check(hipMemcpy(dst_codes, one_expert.data(), words_per_exp * sizeof(uint32_t),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "upload expert trellis seed");
+    for (uint32_t e = 1u; e < experts; ++e) {
+        check(hipMemcpyDtoD(dst_codes + static_cast<size_t>(e) * words_per_exp,
+                            dst_codes, words_per_exp * sizeof(uint32_t)) == hipSuccess,
+              "clone expert trellis");
+    }
+
+    std::vector<uint16_t> suh(static_cast<size_t>(experts) * cols);
+    std::vector<uint16_t> svh(static_cast<size_t>(experts) * rows);
+    for (auto& s : suh) s = (rng() & 1u) ? 0x3c00u : 0xbc00u;
+    for (auto& s : svh) {
+        const float mag = svh_scale * (0.5f + static_cast<float>(rng() % 1001u) * 0.001f);
+        const float val = (rng() & 1u) ? mag : -mag;
+        s = static_cast<uint16_t>(__half_as_ushort(__float2half(val)));
+    }
+    std::vector<uint32_t> marker(experts, 0u);
+    w.codes = codes_t;
+    w.codes_row_stride_bytes = static_cast<uint32_t>((rows / 16u) * 4u * rate_x2 * sizeof(uint32_t));
+    w.exl3_suh = upload_tensor<uint16_t>(arena, {experts, cols}, suh).release();
+    w.exl3_svh = upload_tensor<uint16_t>(arena, {experts, rows}, svh).release();
+    w.exl3_marker = upload_tensor<uint32_t>(arena, {experts, 1u}, marker).release();
+    if (experts > 1u) {
+        w.codes_batch_stride_bytes = words_per_exp * sizeof(uint32_t);
+        w.exl3_suh_batch_stride_bytes = static_cast<uint64_t>(cols) * sizeof(uint16_t);
+        w.exl3_svh_batch_stride_bytes = static_cast<uint64_t>(rows) * sizeof(uint16_t);
+        w.exl3_marker_batch_stride_bytes = sizeof(uint32_t);
+    }
+    return w;
+}
+
+shelf::weights::MatrixWeight make_mixed_exl3_grouped_gpu(shelf::gpu::GpuArena& arena,
+                                                         uint32_t rows, uint32_t cols,
+                                                         uint32_t experts,
+                                                         std::mt19937& rng, float svh_scale) {
+    shelf::weights::MatrixWeight w;
+    w.quant_spec = shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
+    w.compute_spec = shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
+    w.encoding = shelf::weights::MatrixEncoding::Exl3;
+    w.preshuffled = false;
+    w.rows = rows;
+    w.cols = cols;
+    w.k_padded = cols;
+    w.experts = experts;
+    w.exl3_ka = 0u;
+    w.exl3_half = false;
+
+    const size_t tiles_per_exp = static_cast<size_t>(cols / 16u) * (rows / 16u);
+    std::vector<shelf::quantization::exl3::RateBlock> table(experts + 1u);
+    uint64_t total_words = 0u;
+    for (uint32_t e = 0u; e < experts; ++e) {
+        const uint32_t rate_x2 = (e & 1u) == 0u ? 8u : 6u;
+        table[e].word_offset = total_words;
+        table[e].rate_x2 = rate_x2;
+        total_words += tiles_per_exp * 4u * rate_x2;
+    }
+    table[experts].word_offset = total_words;
+    table[experts].rate_x2 = 0u;
+
+    const size_t bytes = static_cast<size_t>(total_words) * sizeof(uint32_t);
+    auto codes_view = arena.allocate_aligned(bytes, 256u).release();
+    auto codes_t = shelf::gpu::Tensor::create<uint8_t>(codes_view, {bytes}, {1u}).release();
+
+    const size_t words_r8 = tiles_per_exp * 4u * 8u;
+    const size_t words_r6 = tiles_per_exp * 4u * 6u;
+    std::vector<uint32_t> seed_r8(words_r8), seed_r6(words_r6);
+    for (size_t i = 0u; i < 4096u && i < words_r8; ++i) seed_r8[i] = rng();
+    for (size_t i = 4096u; i < words_r8; ++i) seed_r8[i] = seed_r8[i % 4096u];
+    for (size_t i = 0u; i < 4096u && i < words_r6; ++i) seed_r6[i] = rng();
+    for (size_t i = 4096u; i < words_r6; ++i) seed_r6[i] = seed_r6[i % 4096u];
+
+    auto d_seed_r8 = upload_tensor<uint32_t>(arena, {words_r8}, seed_r8).release();
+    auto d_seed_r6 = upload_tensor<uint32_t>(arena, {words_r6}, seed_r6).release();
+    uint32_t* dst = reinterpret_cast<uint32_t*>(codes_t.data<uint8_t>());
+    for (uint32_t e = 0u; e < experts; ++e) {
+        const uint32_t* src = (table[e].rate_x2 == 8u) ? d_seed_r8.data<uint32_t>() : d_seed_r6.data<uint32_t>();
+        const size_t wcount = tiles_per_exp * 4u * table[e].rate_x2;
+        check(hipMemcpy(dst + table[e].word_offset, src, wcount * sizeof(uint32_t),
+                        hipMemcpyDeviceToDevice) == hipSuccess,
+              "copy mixed grouped expert trellis");
+    }
+
+    const size_t meta_bytes = table.size() * sizeof(shelf::quantization::exl3::RateBlock);
+    auto meta_view = arena.allocate_aligned(meta_bytes, 256u).release();
+    auto meta_t = shelf::gpu::Tensor::create<uint8_t>(meta_view, {meta_bytes}, {1u}).release();
+    check(hipMemcpy(meta_t.data<void>(), table.data(), meta_bytes, hipMemcpyHostToDevice) == hipSuccess,
+          "upload mixed rate_blocks");
+
+    std::vector<uint16_t> suh(static_cast<size_t>(experts) * cols);
+    std::vector<uint16_t> svh(static_cast<size_t>(experts) * rows);
+    for (auto& s : suh) s = (rng() & 1u) ? 0x3c00u : 0xbc00u;
+    for (auto& s : svh) {
+        const float mag = svh_scale * (0.5f + static_cast<float>(rng() % 1001u) * 0.001f);
+        const float val = (rng() & 1u) ? mag : -mag;
+        s = static_cast<uint16_t>(__half_as_ushort(__float2half(val)));
+    }
+    std::vector<uint32_t> marker(experts, shelf::quantization::exl3::kExl3Mul24Multiplier);
+    w.codes = codes_t;
+    w.exl3_rate_blocks = meta_t;
+    w.exl3_suh = upload_tensor<uint16_t>(arena, {experts, cols}, suh).release();
+    w.exl3_svh = upload_tensor<uint16_t>(arena, {experts, rows}, svh).release();
+    w.exl3_marker = upload_tensor<uint32_t>(arena, {experts, 1u}, marker).release();
+    w.codes_batch_stride_bytes = 0u;
+    w.codes_row_stride_bytes = 0u;
+    w.exl3_suh_batch_stride_bytes = static_cast<uint64_t>(cols) * sizeof(uint16_t);
+    w.exl3_svh_batch_stride_bytes = static_cast<uint64_t>(rows) * sizeof(uint16_t);
+    w.exl3_marker_batch_stride_bytes = sizeof(uint32_t);
+    return w;
+}
+
+shelf::weights::MatrixWeight make_empty_host(uint32_t rows, uint32_t cols) {
+    shelf::weights::MatrixWeight w;
+    w.rows = rows;
+    w.cols = cols;
+    w.k_padded = cols;
+    w.experts = 0u;
+    return w;
+}
+
+rt::ScheduledBatch make_batch(st::PagedSequenceState& seq,
+                              std::vector<rt::ScheduledRequest>& requests,
+                              const std::vector<int32_t>& tokens) {
+    rt::ScheduledRequest req;
+    req.sequence = &seq;
+    req.handle = seq.request_handle();
+    req.execution_class = tokens.size() == 1u ? rt::ExecutionClass::DECODE
+                                              : rt::ExecutionClass::PREFILL;
+    req.token_begin = 0u;
+    req.num_tokens = static_cast<uint32_t>(tokens.size());
+    req.prefix_tokens = seq.position;
+    req.compute_logits = true;
+    req.sample = false;
+    req.num_output_rows = 1u;
+    requests.clear();
+    requests.push_back(req);
+
+    rt::ScheduledBatch batch;
+    batch.token_ids = tokens.data();
+    batch.token_ids_location = rt::TokenIdsLocation::Host;
+    batch.requests = requests;
+    batch.num_tokens = static_cast<uint32_t>(tokens.size());
+    batch.num_requests = 1u;
+    batch.num_decode_requests = tokens.size() == 1u ? 1u : 0u;
+    batch.num_verify_requests = 0u;
+    batch.num_prefill_requests = tokens.size() == 1u ? 0u : 1u;
+    return batch;
+}
+
+void build_synthetic_weights(shelf::gpu::GpuArena& arena,
+                             const shelf::qwen4exp::Qwen4ExpTextConfig& cfg,
+                             uint32_t exl3_ka, bool exl3_half,
+                             q4::Qwen4ExpRankWeights& weights,
+                             std::mt19937& rng,
+                             bool mixed_grouped_exl3 = false) {
+    const uint32_t H = cfg.hidden_size;      // 2048
+    const uint32_t W = cfg.hc_count * H;     // 8192
+    const uint32_t L = cfg.hc_lowrank;       // 256
+    const uint32_t gdn_key = 16u * 128u;
+    const uint32_t gdn_val = 32u * 128u;
+    const uint32_t gdn_conv = 2u * gdn_key + gdn_val;  // 8192
+    const uint32_t q_feat = 16u * 256u;                // 4096
+    const uint32_t kv_feat = 2u * 256u;                // 512
+
+    weights.embed_tokens = make_bf16_matrix_gpu(arena, cfg.vocab_size, H, rng, 0.0005f);
+    weights.lm_head = make_exl3_matrix_gpu(arena, cfg.vocab_size, H, 1u, exl3_ka, exl3_half, rng, 0.005f);
+
+    auto make_hc = [&]() {
+        q4::Qwen4ExpHyperConnectionWeights hc;
+        hc.hc_norm = make_bf16_gpu(arena, {W}, rng, 0.0001f);
+        hc.input_mix_down = make_exl3_matrix_gpu(arena, L, W, 1u, exl3_ka, exl3_half, rng, 0.004f);
+        hc.input_mix_up = make_exl3_matrix_gpu(arena, W, L, 1u, exl3_ka, exl3_half, rng, 0.004f);
+        hc.block_inject = make_bf16_matrix_gpu(arena, cfg.hc_count, W, rng, 0.0002f);
+        return hc;
+    };
+
+    weights.mixer.hc_norm = make_bf16_gpu(arena, {W}, rng, 0.0001f);
+    weights.mixer.input_mix_down = make_exl3_matrix_gpu(arena, L, W, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    weights.mixer.input_mix_up = make_exl3_matrix_gpu(arena, W, L, 1u, exl3_ka, exl3_half, rng, 0.004f);
+
+    // Share one 256-expert bank + one GDN bank + one QSA bank across all 40 layers so full 40L fits in < 1.5 GiB!
+    const auto shared_gate_exp = mixed_grouped_exl3
+        ? make_mixed_exl3_grouped_gpu(arena, 512u, H, 256u, rng, 0.003f)
+        : make_exl3_matrix_gpu(arena, 512u, H, 256u, exl3_ka, exl3_half, rng, 0.003f);
+    const auto shared_up_exp = mixed_grouped_exl3
+        ? make_mixed_exl3_grouped_gpu(arena, 512u, H, 256u, rng, 0.003f)
+        : make_exl3_matrix_gpu(arena, 512u, H, 256u, exl3_ka, exl3_half, rng, 0.003f);
+    const auto shared_down_exp = mixed_grouped_exl3
+        ? make_mixed_exl3_grouped_gpu(arena, H, 512u, 256u, rng, 0.003f)
+        : make_exl3_matrix_gpu(arena, H, 512u, 256u, exl3_ka, exl3_half, rng, 0.003f);
+    const auto sh_gate_proj = make_exl3_matrix_gpu(arena, 512u, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto sh_up_proj = make_exl3_matrix_gpu(arena, 512u, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto sh_down_proj = make_exl3_matrix_gpu(arena, H, 512u, 1u, exl3_ka, exl3_half, rng, 0.004f);
+
+    const auto gdn_qkv = make_exl3_matrix_gpu(arena, gdn_conv, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto gdn_z = make_exl3_matrix_gpu(arena, gdn_val, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto gdn_b = make_bf16_matrix_gpu(arena, 32u, H, rng, 0.0004f);
+    const auto gdn_a = make_bf16_matrix_gpu(arena, 32u, H, rng, 0.0004f);
+    const auto gdn_out = make_exl3_matrix_gpu(arena, H, gdn_val, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto gdn_conv1d = make_bf16_gpu(arena, {gdn_conv, 4u}, rng, 0.0005f);
+    const auto gdn_norm = make_bf16_gpu(arena, {128u}, rng, 0.0001f, 1.0f);
+    const auto gdn_dt = make_bf16_gpu(arena, {32u}, rng, 0.0005f);
+    const auto gdn_alog = make_bf16_gpu(arena, {32u}, rng, 0.0005f, -1.0f);
+
+    const auto qsa_q = make_exl3_matrix_gpu(arena, 2u * q_feat, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto qsa_k = make_exl3_matrix_gpu(arena, kv_feat, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto qsa_v = make_exl3_matrix_gpu(arena, kv_feat, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto qsa_o = make_exl3_matrix_gpu(arena, H, q_feat, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto qsa_idx_qk = make_exl3_matrix_gpu(arena, 5u * 128u, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+    const auto qsa_q_norm = make_bf16_gpu(arena, {256u}, rng, 0.0001f);
+    const auto qsa_k_norm = make_bf16_gpu(arena, {256u}, rng, 0.0001f);
+    const auto qsa_iq_norm = make_bf16_gpu(arena, {128u}, rng, 0.0001f);
+    const auto qsa_ik_norm = make_bf16_gpu(arena, {128u}, rng, 0.0001f);
+
+    const auto shared_hc = make_hc();
+    const auto shared_router = make_bf16_matrix_gpu(arena, 256u, H, rng, 0.001f);
+    const auto shared_sg = make_bf16_matrix_gpu(arena, 1u, H, rng, 0.001f);
+
+    weights.layers.resize(40u);
+    for (uint32_t li = 0u; li < 40u; ++li) {
+        auto& l = weights.layers[li];
+        l.attn_hyper_connection = shared_hc;
+        l.mlp_hyper_connection = shared_hc;
+        l.attention.is_gdn = (li % 4u) != 3u;
+        if (l.attention.is_gdn) {
+            l.attention.in_proj_qkv = gdn_qkv;
+            l.attention.in_proj_z = gdn_z;
+            l.attention.in_proj_b = gdn_b;
+            l.attention.in_proj_a = gdn_a;
+            l.attention.out_proj = gdn_out;
+            l.attention.conv1d = gdn_conv1d;
+            l.attention.norm = gdn_norm;
+            l.attention.dt_bias = gdn_dt;
+            l.attention.a_log = gdn_alog;
+        } else {
+            l.attention.q_proj = qsa_q;
+            l.attention.k_proj = qsa_k;
+            l.attention.v_proj = qsa_v;
+            l.attention.o_proj = qsa_o;
+            l.attention.index_qk_proj = qsa_idx_qk;
+            l.attention.q_norm = qsa_q_norm;
+            l.attention.k_norm = qsa_k_norm;
+            l.attention.index_q_layernorm = qsa_iq_norm;
+            l.attention.index_k_layernorm = qsa_ik_norm;
+        }
+        l.mlp.router = shared_router;
+        l.mlp.shared_gate = shared_sg;
+        l.mlp.shared_gate_proj = sh_gate_proj;
+        l.mlp.shared_up_proj = sh_up_proj;
+        l.mlp.shared_down_proj = sh_down_proj;
+        l.mlp.gate_experts = shared_gate_exp;
+        l.mlp.up_experts = shared_up_exp;
+        l.mlp.down_experts = shared_down_exp;
+        l.mlp.experts = {256u, 256u, 0u};
+        l.mlp.gate_experts_host = make_empty_host(512u, H);
+        l.mlp.up_experts_host = make_empty_host(512u, H);
+        l.mlp.down_experts_host = make_empty_host(H, 512u);
+
+        if (cfg.layer_has_ple(li)) {
+            l.ple.present = true;
+            l.ple.key_proj = make_exl3_matrix_gpu(arena, W, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+            l.ple.value_proj = make_exl3_matrix_gpu(arena, H, H, 1u, exl3_ka, exl3_half, rng, 0.004f);
+            l.ple.norm_key = make_bf16_gpu(arena, {W}, rng, 0.0001f);
+            l.ple.norm_query = make_bf16_gpu(arena, {W}, rng, 0.0001f);
+            l.ple.norm_conv = make_bf16_gpu(arena, {W}, rng, 0.0001f);
+            l.ple.conv1d = make_bf16_gpu(arena, {W, 4u}, rng, 0.0005f);
+        }
+    }
+}
+
+void run_parity_suite(const char* tag,
+                      uint32_t exl3_ka, bool exl3_half,
+                      shelf::kernel::KVCacheDType kv_dtype,
+                      shelf::kernel::RotG4KVCacheFormat rot_fmt,
+                      bool measure_perf,
+                      hipStream_t stream,
+                      bool mixed_grouped_exl3 = false,
+                      float rope_attention_factor = 1.0f,
+                      bool use_alt_rope_positions = false,
+                      float rms_norm_eps = 1e-6f) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = kMaxSeq / kPageTokens;
+    auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+    cfg.rms_norm_eps = rms_norm_eps;
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "GpuArena::create");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(42u + exl3_ka * 10u + static_cast<uint32_t>(kv_dtype) +
+                     (mixed_grouped_exl3 ? 1000u : 0u));
+    build_synthetic_weights(arena, cfg, exl3_ka, exl3_half, weights, rng, mixed_grouped_exl3);
+
+    q4::Qwen4ExpLowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    lopts.rope_attention_factor = rope_attention_factor;
+    auto lowered = q4::lower_qwen4exp_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "lower_qwen4exp_to_primitives");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+
+    auto run_mode = [&](bool enable_mega, std::vector<std::vector<float>>& step_logits,
+                        std::vector<uint16_t>& qsa_pooled_out,
+                        uint64_t& decode_launches, double& decode_ms) {
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
+
+        auto slots = st::SequenceSlotPool::create(arena, 2u, kPages);
+        auto gdn = st::GdnStatePool::create(arena, 2u, gdn_layout);
+        auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 10u, 2u, 256u, kv_dtype, rot_fmt);
+        check(slots.ok() && gdn.ok() && kv.ok(), "create state pools");
+        auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq.ok(), "create_paged_sequence_state");
+
+        q35::ExecutorModelInput input;
+        input.model.config = &cfg;
+        input.model.embed_tokens = &weights.embed_tokens;
+        input.lowered = lowered.value();
+        input.uses_qsa_state = true;
+        input.qsa_layers = 10u;
+        input.qsa_head_dim = 128u;
+        input.qsa_max_blocks = (kMaxSeq + 3u) / 4u;
+        input.qsa_compress_ratio = 4u;
+        input.uses_ple_conv_state = true;
+        input.ple_conv_layers = 1u;
+        input.ple_conv_channels = 4u * 2048u;
+
+        q35::ExecutorConfig ec;
+        ec.max_batch_rows = 8u;
+        ec.max_scheduled_requests = 1u;
+        ec.max_scheduled_output_rows = 1u;
+        ec.max_context_tokens = kMaxSeq;
+        ec.external_hidden_input = true;
+        ec.external_hidden_width = 2048u;
+
+        auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                           kv.value(), arena, ec);
+        if (!ex_res.ok()) {
+            std::fprintf(stderr, "FAIL create_executor (%s mega=%d): %s\n",
+                         tag, int(enable_mega), ex_res.status().message().c_str());
+            ++g_failures;
+            return;
+        }
+        q35::Executor ex = ex_res.release();
+        ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
+            out.resize(static_cast<size_t>(b.num_tokens) * 2048u);
+            for (uint32_t r = 0u; r < b.num_tokens; ++r) {
+                const int32_t tok = b.token_ids[r];
+                for (uint32_t c = 0u; c < 2048u; ++c) {
+                    const float v = 0.01f * std::sin(0.013f * float((tok * 17 + c) % 251));
+                    out[static_cast<size_t>(r) * 2048u + c] = shelf::bf16_t{shelf::f32_to_bf16_rne(v)};
+                }
+            }
+            return shelf::Status::make_ok();
+        };
+
+        // Prefill 4 prompt tokens (crosses QSA compress_ratio=4 boundary)
+        std::vector<rt::ScheduledRequest> reqs;
+        const std::vector<int32_t> prompt{11, 27, 45, 89};
+        auto pr = q35::execute_batch(ex, make_batch(seq.value(), reqs, prompt), stream);
+        check(pr.ok(), "prefill execute_batch");
+        if (!pr.ok()) {
+            std::fprintf(stderr, "  err: %s\n", pr.status().message().c_str());
+            return;
+        }
+
+        // 6 decode steps (crossing next compress_ratio=4 & page boundaries)
+        step_logits.resize(6u);
+        decode_launches = 0u;
+        std::vector<uint32_t> host_rp(1u, 0u);
+        auto dev_rp_res = upload_tensor<uint32_t>(arena, {1u}, host_rp);
+        check(dev_rp_res.ok(), "alloc dev_rope_pos");
+        auto dev_rp = dev_rp_res.release();
+
+        for (uint32_t step = 0u; step < 6u; ++step) {
+            const std::vector<int32_t> tok{static_cast<int32_t>(100 + step * 7)};
+            if (step == 0u) shelf::execution::perf_stats_reset();
+            q35::ExecuteBatchOptions opts{};
+            if (use_alt_rope_positions) {
+                host_rp[0] = seq.value().position + 17u;
+                check(hipMemcpy(dev_rp.data<uint32_t>(), host_rp.data(), sizeof(uint32_t),
+                                hipMemcpyHostToDevice) == hipSuccess,
+                      "upload rope_positions");
+                opts.rope_positions = dev_rp.data<uint32_t>();
+            }
+            auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok), stream, opts);
+            check(dr.ok(), "decode execute_batch");
+            if (!dr.ok()) {
+                std::fprintf(stderr, "  decode step %u err: %s\n", step, dr.status().message().c_str());
+                (void)st::release_paged_sequence_state(seq.value(), stream);
+                (void)q35::executor_shutdown(ex);
+                return;
+            }
+            if (step == 0u) {
+                decode_launches = shelf::execution::perf_stats_instance().physical_kernel_launches;
+            }
+            step_logits[step].resize(kVocab);
+            check(hipMemcpy(step_logits[step].data(), dr.value().logits.data(),
+                            kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                  "copy logits");
+        }
+
+        const auto& qsa_view = ex.host_model_state.qsa;
+        const uint32_t seq_slot = seq.value().request_handle().slot;
+        if (qsa_view.pooled_base != nullptr && qsa_view.max_blocks >= 2u) {
+            qsa_pooled_out.resize(10u * 2u * 128u);
+            for (uint32_t l = 0u; l < 10u; ++l) {
+                const shelf::bf16_t* src = qsa_view.pooled_base +
+                    static_cast<size_t>(seq_slot) * qsa_view.pooled_slot_stride +
+                    static_cast<size_t>(l) * qsa_view.pooled_layer_stride;
+                check(hipMemcpy(qsa_pooled_out.data() + static_cast<size_t>(l) * 256u, src,
+                                256u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                      "copy qsa pooled keys");
+            }
+        }
+
+        decode_ms = 0.0;
+        if (measure_perf) {
+            constexpr uint32_t kPerfIters = 16u;
+            check(hipStreamSynchronize(stream) == hipSuccess, "sync before bench");
+            const auto t0 = std::chrono::steady_clock::now();
+            for (uint32_t it = 0u; it < kPerfIters; ++it) {
+                const std::vector<int32_t> tok{static_cast<int32_t>(200 + it)};
+                auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok), stream);
+                check(dr.ok(), "bench execute_batch");
+            }
+            check(hipStreamSynchronize(stream) == hipSuccess, "sync after bench");
+            decode_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count() /
+                        double(kPerfIters);
+        }
+        (void)st::release_paged_sequence_state(seq.value(), stream);
+        (void)q35::executor_shutdown(ex);
+    };
+
+    std::vector<std::vector<float>> ref_logits, mega_logits;
+    std::vector<uint16_t> ref_pooled, mega_pooled;
+    uint64_t ref_launches = 0u, mega_launches = 0u;
+    double ref_ms = 0.0, mega_ms = 0.0;
+    run_mode(false, ref_logits, ref_pooled, ref_launches, ref_ms);
+    run_mode(true, mega_logits, mega_pooled, mega_launches, mega_ms);
+
+    if (!ref_pooled.empty() && ref_pooled.size() == mega_pooled.size()) {
+        double max_pool_diff = 0.0, pdot = 0.0, pna = 0.0, pnb = 0.0;
+        for (size_t i = 0u; i < ref_pooled.size(); ++i) {
+            const float a = __bfloat162float(__ushort_as_bfloat16(ref_pooled[i]));
+            const float b = __bfloat162float(__ushort_as_bfloat16(mega_pooled[i]));
+            max_pool_diff = std::max(max_pool_diff, std::abs(double(a) - double(b)));
+            pdot += double(a) * double(b);
+            pna += double(a) * double(a);
+            pnb += double(b) * double(b);
+        }
+        const double pcos = (pna > 0.0 && pnb > 0.0) ? pdot / (std::sqrt(pna) * std::sqrt(pnb)) : 0.0;
+        std::printf("[%s] QSA pooled keys cos=%.7f max_abs_diff=%.6f\n", tag, pcos, max_pool_diff);
+        check(pcos >= 0.9998 && max_pool_diff <= 0.1, "QSA pooled keys match reference");
+    }
+
+    std::printf("[%s] launches/step: std=%llu mega=%llu\n", tag,
+                static_cast<unsigned long long>(ref_launches),
+                static_cast<unsigned long long>(mega_launches));
+    check(mega_launches > 0u && mega_launches <= 8u, "megakernel reduced launch count <= 8/step");
+    check(ref_launches > 500u, "standard path emits >500 launches/step");
+    if (measure_perf && mega_ms > 0.0 && ref_ms > 0.0) {
+        std::printf("[%s] B=1 decode latency: std=%.3f ms/tok (%.1f tok/s), mega=%.3f ms/tok (%.1f tok/s), speedup=%.2fx\n",
+                    tag, ref_ms, 1000.0 / ref_ms, mega_ms, 1000.0 / mega_ms, ref_ms / mega_ms);
+    }
+
+    for (size_t s = 0u; s < ref_logits.size() && s < mega_logits.size(); ++s) {
+        if (ref_logits[s].size() < kVocab || mega_logits[s].size() < kVocab) continue;
+        double max_abs = 0.0, dot = 0.0, n_ref = 0.0, n_mega = 0.0, l2_diff = 0.0;
+        uint32_t arg_ref = 0u, arg_mega = 0u;
+        bool finite = true;
+        for (size_t i = 0u; i < kVocab; ++i) {
+            const float a = ref_logits[s][i];
+            const float b = mega_logits[s][i];
+            if (!std::isfinite(a) || !std::isfinite(b)) finite = false;
+            const double d = double(a) - double(b);
+            max_abs = std::max(max_abs, std::abs(d));
+            l2_diff += d * d;
+            dot += double(a) * double(b);
+            n_ref += double(a) * double(a);
+            n_mega += double(b) * double(b);
+            if (a > ref_logits[s][arg_ref]) arg_ref = static_cast<uint32_t>(i);
+            if (b > mega_logits[s][arg_mega]) arg_mega = static_cast<uint32_t>(i);
+        }
+        const double cos_sim = (n_ref > 0.0 && n_mega > 0.0) ? dot / (std::sqrt(n_ref) * std::sqrt(n_mega)) : 0.0;
+        std::printf("[%s] step=%zu max_abs=%.6f rms_ref=%.6f rms_diff=%.6f cos=%.7f top1=(%u,%u)\n",
+                    tag, s, max_abs, std::sqrt(n_ref / double(kVocab)),
+                    std::sqrt(l2_diff / double(kVocab)), cos_sim, arg_ref, arg_mega);
+        check(finite, "logits finite");
+        check(cos_sim >= (use_alt_rope_positions ? 0.9997 : 0.9998), "cosine similarity >= threshold");
+        check(max_abs <= 0.05, "max_abs_diff <= 0.05");
+        if (!use_alt_rope_positions) {
+            check(arg_ref == arg_mega, "top1 token matches reference");
+        }
+    }
+    unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    unsetenv("SHELF_QWEN35_PERF_STATS");
+}
+
+void test_eligibility_contract() {
+    shelf::execution::HostExecutionContext ctx{};
+    ctx.role = rt::ExecutionRole::Decode;
+    ctx.actual_rows = 1u;
+    ctx.num_requests = 1u;
+    ctx.num_decode_requests = 1u;
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
+
+    unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    check(shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", ctx), "default enabled for qwen4_moe");
+    check(shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe_text", ctx), "enabled for qwen4_moe_text");
+    check(shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe_vision", ctx), "enabled for qwen4_moe_vision");
+    check(!shelf::execution::qwen4_35b_megakernel_eligible("plamo3", ctx), "rejected for plamo3");
+    check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen3_5", ctx), "rejected for qwen3_5");
+
+    setenv("SHELF_QWEN4_35B_MEGAKERNEL", "0", 1);
+    check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", ctx), "env=0 disables megakernel");
+    setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);
+    check(shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", ctx), "env=1 enables megakernel");
+
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+    check(shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", ctx), "ROTG4 KV accepted");
+
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::FP8_E4M3);
+    check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", ctx), "FP8 KV rejected");
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
+
+    ctx.actual_rows = 2u;
+    check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", ctx), "B=2 rejected");
+    ctx.actual_rows = 1u;
+
+    ctx.role = rt::ExecutionRole::Prefill;
+    check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", ctx), "Prefill rejected");
+    ctx.role = rt::ExecutionRole::Decode;
+
+    setenv("SHELF_QWEN35_KERNEL_MODE", "correctness", 1);
+    check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", ctx),
+          "SHELF_QWEN35_KERNEL_MODE=correctness disables megakernel");
+    unsetenv("SHELF_QWEN35_KERNEL_MODE");
+
+    {
+        int dummy = 1;
+        auto* fake_bf16 = reinterpret_cast<shelf::bf16_t*>(&dummy);
+        auto* fake_u32 = reinterpret_cast<uint32_t*>(&dummy);
+        auto* fake_i32 = reinterpret_cast<int32_t*>(&dummy);
+        auto* fake_f32 = reinterpret_cast<float*>(&dummy);
+
+        shelf::execution::HostExecutionContext hctx = ctx;
+        hctx.spec.gdn_spec_history.conv_history = fake_bf16;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "GDN conv_history disables megakernel");
+        hctx = ctx;
+        hctx.spec.gdn_spec_history.capture_rows = 1u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "GDN capture_rows disables megakernel");
+        hctx = ctx;
+        hctx.spec.gdn_compact.delta = fake_f32;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "GDN compact log disables megakernel");
+        hctx = ctx;
+        hctx.spec.qsa_spec_history.partial = fake_bf16;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "QSA spec_history disables megakernel");
+        hctx = ctx;
+        hctx.spec.qsa_replay.row_map = fake_i32;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "QSA replay disables megakernel");
+        hctx = ctx;
+        hctx.spec.ple_conv_history.store = fake_bf16;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "PLE conv_history disables megakernel");
+        hctx = ctx;
+        hctx.external_output_count = 4u;
+        check(shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "external_output_count=4 eligible");
+        hctx.external_output_count = 5u;
+        check(shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "external_output_count=5 (wide hidden) eligible");
+        hctx.external_output_count = 6u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "external_output_count=6 rejected");
+        hctx.external_output_count = 4u;
+        hctx.prefix_capture_count = 1u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible("qwen4_moe", hctx),
+              "prefix_capture_count!=0 disables megakernel");
+        (void)fake_u32;
+    }
+
+    unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+}
+
+void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = kMaxSeq / kPageTokens;
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "contract test arena");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(777u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+
+    q4::Qwen4ExpLowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    auto lowered = q4::lower_qwen4exp_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "contract lower");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    auto slots = st::SequenceSlotPool::create(arena, 4u, kPages);
+    auto gdn = st::GdnStatePool::create(arena, 4u, gdn_layout);
+    auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 10u, 2u, 256u,
+                                      shelf::kernel::KVCacheDType::BF16, {});
+    auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+    check(seq.ok(), "contract seq");
+
+    q35::ExecutorModelInput input;
+    input.model.config = &cfg;
+    input.model.embed_tokens = &weights.embed_tokens;
+    input.lowered = lowered.value();
+    input.uses_qsa_state = true;
+    input.qsa_layers = 10u;
+    input.qsa_head_dim = 128u;
+    input.qsa_max_blocks = kMaxSeq / 4u;
+    input.qsa_compress_ratio = 4u;
+    input.uses_ple_conv_state = true;
+    input.ple_conv_layers = 1u;
+    input.ple_conv_channels = 4u * 2048u;
+
+    q35::ExecutorConfig ec;
+    ec.max_batch_rows = 8u;
+    ec.max_scheduled_requests = 1u;
+    ec.max_scheduled_output_rows = 1u;
+    ec.max_context_tokens = kMaxSeq;
+    ec.external_hidden_input = true;
+    ec.external_hidden_width = 2048u;
+
+    auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                       kv.value(), arena, ec);
+    check(ex_res.ok(), "contract create_executor");
+    if (!ex_res.ok()) return;
+    q35::Executor ex = ex_res.release();
+    ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
+        out.assign(static_cast<size_t>(b.num_tokens) * 2048u, shelf::bf16_t{0});
+        return shelf::Status::make_ok();
+    };
+
+    size_t vram_free_before = 0u, vram_total = 0u;
+    check(hipMemGetInfo(&vram_free_before, &vram_total) == hipSuccess, "hipMemGetInfo before");
+
+    std::vector<rt::ScheduledRequest> reqs;
+    const std::vector<int32_t> tok1{11};
+    unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    auto exec_r = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok1), stream);
+    check(exec_r.ok(), "contract decode step");
+    check(ex.qwen4_35b_megakernel_cache != nullptr,
+          "executor owns qwen4_35b_megakernel_cache after decode");
+
+    size_t vram_free_active = 0u;
+    check(hipMemGetInfo(&vram_free_active, &vram_total) == hipSuccess, "hipMemGetInfo active");
+    check(vram_free_active < vram_free_before,
+          "megakernel cache allocated device memory while executor alive");
+
+    // Check Result<bool> direct return contract & fallback rejections on mutated program copies.
+    const rt::Program* base_prog = ex.program_set.resolve(rt::RowBucket::R16);
+    check(base_prog != nullptr, "found M=1 decode program");
+    if (base_prog != nullptr) {
+        shelf::execution::HostExecutionContext dctx{};
+        dctx.role = rt::ExecutionRole::Decode;
+        dctx.actual_rows = 1u;
+        dctx.num_requests = 1u;
+        dctx.num_decode_requests = 1u;
+        dctx.model_state = ex.host_model_state;
+        dctx.weights = ex.host_weight_slots.data();
+        dctx.device_weights = ex.host_weight_table;
+        dctx.weight_count = base_prog->weight_slot_count;
+        dctx.parameters = ex.host_parameter_table;
+        dctx.parameter_count = base_prog->parameter_slot_count;
+        dctx.host_parameters = ex.host_parameter_slots.data();
+        dctx.host_parameter_count = static_cast<uint32_t>(ex.host_parameter_slots.size());
+        dctx.row_positions = ex.batch_context_storage.row_positions.data<uint32_t>();
+        dctx.rope_inv_freq = ex.rope_inv_freq.data<double>();
+        dctx.rope_table_stride = ex.rope_table_stride;
+        dctx.rope_table_count = ex.rope_table_count;
+        dctx.row_sequence_slots = ex.batch_context_storage.row_sequence_slots.data<uint32_t>();
+        dctx.external_input_count = base_prog->external_input_count;
+        dctx.external_output_count = base_prog->external_output_count;
+        dctx.external_input_storage[0] = ex.input_ids.data<void>();
+        dctx.external_input_storage[1] = ex.input_hidden.data<void>();
+        dctx.external_inputs = dctx.external_input_storage;
+        dctx.external_output_storage[0] = ex.output_hidden.data<void>();
+        dctx.external_output_storage[1] = ex.logits.data<void>();
+        dctx.external_output_storage[2] = ex.sampled_tokens.data<void>();
+        dctx.external_output_storage[3] = ex.token_hidden.data<void>();
+        dctx.external_outputs = dctx.external_output_storage;
+        dctx.error_word = ex.execution_status.data<uint32_t>();
+        dctx.batch_context = ex.batch_context;
+        dctx.workspace = ex.execution_workspace.data<uint8_t>();
+        dctx.workspace_bytes = ex.execution_workspace.allocation_bytes();
+        dctx.qwen4_35b_cache = &ex.qwen4_35b_megakernel_cache;
+
+        auto direct_res = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", *base_prog, dctx, stream);
+        check(direct_res.ok() && direct_res.value(),
+              "try_qwen4_35b_megakernel returns Result<bool>{ok=true, val=true}");
+        check(hipStreamSynchronize(stream) == hipSuccess, "sync after direct try_qwen4_35b_megakernel");
+
+        rt::Program bad_compress = *base_prog;
+        for (auto& d : bad_compress.dispatches) {
+            if (d.kernel_id == rt::KernelId::QSA_KEY_CACHE) { d.group_size = 8u; break; }
+        }
+        auto r_comp = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", bad_compress, dctx, stream);
+        check(r_comp.ok() && !r_comp.value(), "QSA compress_ratio != 4 falls back cleanly");
+
+        rt::Program bad_topk = *base_prog;
+        for (auto& d : bad_topk.dispatches) {
+            if (d.kernel_id == rt::KernelId::QSA_SELECT) { d.compute_spec = 16u; break; }
+        }
+        auto r_topk = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", bad_topk, dctx, stream);
+        check(r_topk.ok() && !r_topk.value(), "QSA mismatched top_k falls back cleanly");
+
+        rt::Program bad_moe = *base_prog;
+        for (auto& d : bad_moe.dispatches) {
+            if (d.kernel_id == rt::KernelId::MOE_ROUTER) { d.scratch_top_k = 4u; break; }
+        }
+        auto r_moe = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", bad_moe, dctx, stream);
+        check(r_moe.ok() && !r_moe.value(), "MoE scratch_top_k != 8 falls back cleanly");
+
+        // Regression #2: in-place mutation of fields on the SAME Program address must invalidate fingerprint.
+        rt::Program mut_prog = *base_prog;
+        auto r_mut_ok = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+        check(r_mut_ok.ok() && r_mut_ok.value(), "mut_prog populates megakernel cache");
+        check(hipStreamSynchronize(stream) == hipSuccess, "sync mut_prog initial");
+
+        for (auto& d : mut_prog.dispatches) {
+            if (d.kernel_id == rt::KernelId::MOE_ROUTER) {
+                d.scratch_top_k = 4u;
+                auto inv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv.ok() && !inv.value(), "in-place scratch_top_k mutation invalidates cache");
+                d.scratch_top_k = 8u;
+                break;
+            }
+        }
+        check(shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream).value(),
+              "restored scratch_top_k hits/rebuilds cache");
+        check(hipStreamSynchronize(stream) == hipSuccess, "sync mut_prog 1");
+
+        for (auto& d : mut_prog.dispatches) {
+            if (d.kernel_id == rt::KernelId::QSA_SELECT) {
+                const uint32_t orig_spec = d.compute_spec;
+                d.compute_spec = 16u;
+                auto inv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv.ok() && !inv.value(), "in-place QSA compute_spec mutation invalidates cache");
+                d.compute_spec = orig_spec;
+                break;
+            }
+        }
+        check(shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream).value(),
+              "restored compute_spec hits/rebuilds cache");
+        check(hipStreamSynchronize(stream) == hipSuccess, "sync mut_prog 2");
+
+        for (auto& d : mut_prog.dispatches) {
+            if (d.kernel_id == rt::KernelId::ROPE) {
+                d.rotary_dim = 32u;
+                auto inv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv.ok() && !inv.value(), "in-place rotary_dim mutation invalidates cache");
+                d.rotary_dim = 64u;
+                break;
+            }
+        }
+        check(shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream).value(),
+              "restored rotary_dim hits/rebuilds cache");
+        check(hipStreamSynchronize(stream) == hipSuccess, "sync mut_prog 3");
+
+        for (auto& d : mut_prog.dispatches) {
+            if (d.kernel_id == rt::KernelId::QSA_ROPE) {
+                d.scalar_b = 2.0f;
+                auto inv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv.ok() && !inv.value(), "in-place scalar_b mutation invalidates cache");
+                d.scalar_b = 1.0f;
+                break;
+            }
+        }
+
+        // Regression #3b: vocab_sharded and vocab_offset != 0 must be rejected.
+        auto mut_weights = ex.host_weight_slots;
+        dctx.weights = mut_weights.data();
+        mut_weights[0].vocab_sharded = true;
+        auto r_sharded = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", *base_prog, dctx, stream);
+        check(r_sharded.ok() && !r_sharded.value(), "vocab_sharded=true rejected");
+        mut_weights[0].vocab_sharded = false;
+        mut_weights[0].vocab_offset = 16u;
+        auto r_voff = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", *base_prog, dctx, stream);
+        check(r_voff.ok() && !r_voff.value(), "vocab_offset!=0 rejected");
+        dctx.weights = ex.host_weight_slots.data();
+
+        // Rev3 #2: PLE SCALE.scalar_a and GDN SCALE.scalar_a mismatch must be rejected.
+        for (size_t di = 0u; di < mut_prog.dispatches.size(); ++di) {
+            if (mut_prog.dispatches[di].kernel_id == rt::KernelId::PLE_STREAM_DOT &&
+                di + 1u < mut_prog.dispatches.size() &&
+                mut_prog.dispatches[di + 1u].kernel_id == rt::KernelId::SCALE) {
+                const float orig_scale = mut_prog.dispatches[di + 1u].scalar_a;
+                mut_prog.dispatches[di + 1u].scalar_a = 0.5f;
+                auto inv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv.ok() && !inv.value(), "PLE SCALE.scalar_a mismatch rejected");
+                mut_prog.dispatches[di + 1u].scalar_a = orig_scale;
+                break;
+            }
+        }
+        for (size_t di = 0u; di < mut_prog.dispatches.size(); ++di) {
+            if (mut_prog.dispatches[di].kernel_id == rt::KernelId::L2_NORMALIZE &&
+                di + 2u < mut_prog.dispatches.size() &&
+                mut_prog.dispatches[di + 2u].kernel_id == rt::KernelId::SCALE) {
+                const float orig_scale = mut_prog.dispatches[di + 2u].scalar_a;
+                mut_prog.dispatches[di + 2u].scalar_a = 0.5f;
+                auto inv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv.ok() && !inv.value(), "GDN SCALE.scalar_a mismatch rejected");
+                mut_prog.dispatches[di + 2u].scalar_a = orig_scale;
+                break;
+            }
+        }
+
+        // Rev3 #3: g1.weight_index >= ctx.weight_count and malformed op io counts rejected without OOB read.
+        for (size_t di = 0u; di + 1u < mut_prog.dispatches.size(); ++di) {
+            const auto& d0 = mut_prog.dispatches[di];
+            if ((d0.kernel_id == rt::KernelId::LINEAR_BF16 ||
+                 d0.kernel_id == rt::KernelId::LINEAR_EXL3_INT8) &&
+                d0.weight_index < dctx.weight_count &&
+                dctx.weights[d0.weight_index].rows == 8192u &&
+                di + 4u < mut_prog.dispatches.size() &&
+                mut_prog.dispatches[di + 4u].kernel_id == rt::KernelId::STATEFUL_CAUSAL_CONV1D) {
+                const uint32_t orig_w = mut_prog.dispatches[di + 1u].weight_index;
+                mut_prog.dispatches[di + 1u].weight_index = dctx.weight_count;
+                auto inv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv.ok() && !inv.value(), "GDN g1.weight_index >= weight_count rejected cleanly");
+                mut_prog.dispatches[di + 1u].weight_index = orig_w;
+                break;
+            }
+        }
+
+        // Rev4 #3: MoE SwiGLU gate/up input order & down_proj wiring must be strictly checked.
+        for (size_t di = 0u; di + 10u < mut_prog.dispatches.size(); ++di) {
+            if (mut_prog.dispatches[di].kernel_id == rt::KernelId::MOE_ROUTER &&
+                mut_prog.dispatches[di + 5u].kernel_id == rt::KernelId::SWIGLU &&
+                mut_prog.dispatches[di + 9u].kernel_id == rt::KernelId::SWIGLU) {
+                auto& sw_routed = mut_prog.dispatches[di + 5u];
+                std::swap(sw_routed.input_slots[0], sw_routed.input_slots[1]);
+                auto inv_sw = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_sw.ok() && !inv_sw.value(), "routed MoE SwiGLU swapped gate/up rejected");
+                std::swap(sw_routed.input_slots[0], sw_routed.input_slots[1]);
+
+                sw_routed.flags = 1u;
+                auto inv_swf = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_swf.ok() && !inv_swf.value(), "routed MoE SwiGLU flags!=0 rejected");
+                sw_routed.flags = 0u;
+
+                auto& down_routed = mut_prog.dispatches[di + 6u];
+                const uint32_t orig_down_in = down_routed.input_slots[0];
+                down_routed.input_slots[0] = mut_prog.dispatches[di + 3u].output_slots[0];
+                auto inv_dn = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_dn.ok() && !inv_dn.value(), "routed MoE down_proj wrong input slot rejected");
+                down_routed.input_slots[0] = orig_down_in;
+
+                auto& sw_shared = mut_prog.dispatches[di + 9u];
+                std::swap(sw_shared.input_slots[0], sw_shared.input_slots[1]);
+                auto inv_shsw = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_shsw.ok() && !inv_shsw.value(), "shared MoE SwiGLU swapped gate/up rejected");
+                std::swap(sw_shared.input_slots[0], sw_shared.input_slots[1]);
+
+                auto& down_shared = mut_prog.dispatches[di + 10u];
+                const uint32_t orig_sh_down_in = down_shared.input_slots[0];
+                down_shared.input_slots[0] = mut_prog.dispatches[di + 7u].output_slots[0];
+                auto inv_shdn = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_shdn.ok() && !inv_shdn.value(), "shared MoE down_proj wrong input slot rejected");
+                down_shared.input_slots[0] = orig_sh_down_in;
+
+                // Rev6b #3: MOE_ROUTER / MOE_PLAN_SCAN / MOE_PLAN_SCATTER / grouped linear / MOE_COMBINE counts.
+                auto& router = mut_prog.dispatches[di];
+                router.output_count = 1u;
+                auto inv_ro = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_ro.ok() && !inv_ro.value(), "MOE_ROUTER output_count!=0 rejected");
+                router.output_count = 0u;
+
+                auto& scan = mut_prog.dispatches[di + 1u];
+                scan.input_count = 1u;
+                auto inv_si = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_si.ok() && !inv_si.value(), "MOE_PLAN_SCAN input_count!=0 rejected");
+                scan.input_count = 0u;
+                scan.output_count = 1u;
+                auto inv_so = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_so.ok() && !inv_so.value(), "MOE_PLAN_SCAN output_count!=0 rejected");
+                scan.output_count = 0u;
+
+                auto& scatter = mut_prog.dispatches[di + 2u];
+                scatter.input_count = 1u;
+                auto inv_sci = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_sci.ok() && !inv_sci.value(), "MOE_PLAN_SCATTER input_count!=0 rejected");
+                scatter.input_count = 0u;
+                scatter.output_count = 1u;
+                auto inv_sco = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_sco.ok() && !inv_sco.value(), "MOE_PLAN_SCATTER output_count!=0 rejected");
+                scatter.output_count = 0u;
+
+                auto& gate_exp = mut_prog.dispatches[di + 3u];
+                gate_exp.input_count = 2u;
+                auto inv_gei = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_gei.ok() && !inv_gei.value(), "MOE_GROUPED_LINEAR input_count!=1 rejected");
+                gate_exp.input_count = 1u;
+
+                auto& combine = mut_prog.dispatches[di + 12u];
+                combine.input_count = 4u;
+                auto inv_mci = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_mci.ok() && !inv_mci.value(), "MOE_COMBINE input_count!=3 rejected");
+                combine.input_count = 3u;
+                break;
+            }
+        }
+
+        // Rev5 #2 + Rev6: QSA KV_APPEND/PAGED_ATTENTION/SPLIT/view wiring & GDN/prologue/tail checks.
+        for (size_t di = 2u; di + 14u < mut_prog.dispatches.size(); ++di) {
+            if (mut_prog.dispatches[di].kernel_id == rt::KernelId::QSA_ROPE &&
+                mut_prog.dispatches[di + 11u].kernel_id == rt::KernelId::KV_APPEND &&
+                mut_prog.dispatches[di + 12u].kernel_id == rt::KernelId::PAGED_ATTENTION) {
+                auto& q1 = mut_prog.dispatches[di - 1u];
+                auto& q3 = mut_prog.dispatches[di + 1u];
+                std::swap(q1.input_slots[0], q3.input_slots[0]);
+                auto inv_qv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_qv.ok() && !inv_qv.value(), "QSA swapped q1/q3 views rejected");
+                std::swap(q1.input_slots[0], q3.input_slots[0]);
+
+                auto& q8 = mut_prog.dispatches[di + 6u];
+                const uint32_t orig_q8_flags = q8.flags;
+                q8.flags = 0u;
+                auto inv_sp = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_sp.ok() && !inv_sp.value(), "QSA SPLIT non-interleaved flags rejected");
+                q8.flags = orig_q8_flags;
+
+                auto& q13 = mut_prog.dispatches[di + 11u];
+                std::swap(q13.input_slots[0], q13.input_slots[1]);
+                auto inv_kv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_kv.ok() && !inv_kv.value(), "QSA KV_APPEND swapped K/V input slots rejected");
+                std::swap(q13.input_slots[0], q13.input_slots[1]);
+
+                auto& q10 = mut_prog.dispatches[di + 8u];
+                q10.flags = 1u;
+                auto inv_rf = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_rf.ok() && !inv_rf.value(), "QSA ROPE flags!=0 rejected");
+                q10.flags = 0u;
+
+                const uint32_t orig_kv_gs = q13.group_size;
+                q13.group_size = 128u;
+                auto inv_kvg = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_kvg.ok() && !inv_kvg.value(), "QSA KV_APPEND wrong group_size rejected");
+                q13.group_size = orig_kv_gs;
+
+                auto& q14 = mut_prog.dispatches[di + 12u];
+                std::swap(q14.input_slots[0], q14.input_slots[1]);
+                auto inv_pa = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_pa.ok() && !inv_pa.value(), "QSA PAGED_ATTENTION swapped Q/select rejected");
+                std::swap(q14.input_slots[0], q14.input_slots[1]);
+
+                auto& q16 = mut_prog.dispatches[di + 14u];
+                std::swap(q16.input_slots[0], q16.input_slots[1]);
+                auto inv_mul = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_mul.ok() && !inv_mul.value(), "QSA gate MUL swapped inputs rejected");
+                std::swap(q16.input_slots[0], q16.input_slots[1]);
+
+                // Rev8 #2: QSA_SELECT.scalar_b NaN / -1.0f / 1e20f must be rejected safely without UB.
+                auto& q4 = mut_prog.dispatches[di + 2u];
+                const float orig_q4_sb = q4.scalar_b;
+                for (float bad_sb : {std::nanf(""), -1.0f, 1.0e20f}) {
+                    q4.scalar_b = bad_sb;
+                    auto inv_sb = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                    check(inv_sb.ok() && !inv_sb.value(), "QSA_SELECT out-of-range/NaN scalar_b rejected");
+                }
+                q4.scalar_b = orig_q4_sb;
+                break;
+            }
+        }
+
+        for (size_t di = 0u; di + 5u < mut_prog.dispatches.size(); ++di) {
+            if (mut_prog.dispatches[di].kernel_id == rt::KernelId::STATEFUL_CAUSAL_CONV1D &&
+                mut_prog.dispatches[di + 5u].kernel_id == rt::KernelId::GDN_RECURRENCE) {
+                // Rev6b #2: GDN SILU scalar_a != 1.0f and RMS_NORM scalar_b != 0.0f must be rejected.
+                auto& g5 = mut_prog.dispatches[di + 1u];
+                g5.scalar_a = 0.5f;
+                auto inv_gs = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_gs.ok() && !inv_gs.value(), "GDN SILU scalar_a!=1.0 rejected");
+                g5.scalar_a = 1.0f;
+
+                auto& g6 = mut_prog.dispatches[di + 2u];
+                auto& g7 = mut_prog.dispatches[di + 3u];
+                std::swap(g6.input_slots[0], g7.input_slots[0]);
+                auto inv_gv = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_gv.ok() && !inv_gv.value(), "GDN swapped g6/g7 views rejected");
+                std::swap(g6.input_slots[0], g7.input_slots[0]);
+
+                auto& g9 = mut_prog.dispatches[di + 5u];
+                std::swap(g9.input_slots[0], g9.input_slots[1]);
+                auto inv_gqk = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_gqk.ok() && !inv_gqk.value(), "GDN_RECURRENCE swapped Q/K rejected");
+                std::swap(g9.input_slots[0], g9.input_slots[1]);
+
+                std::swap(g9.input_slots[3], g9.input_slots[4]);
+                auto inv_gab = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_gab.ok() && !inv_gab.value(), "GDN_RECURRENCE swapped a/b rejected");
+                std::swap(g9.input_slots[3], g9.input_slots[4]);
+
+                auto& g10 = mut_prog.dispatches[di + 6u];
+                g10.scalar_b = 1.0f;
+                auto inv_grb = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_grb.ok() && !inv_grb.value(), "GDN RMS_NORM scalar_b!=0 rejected");
+                g10.scalar_b = 0.0f;
+                break;
+            }
+        }
+
+        for (auto& vb : mut_prog.values) {
+            if (vb.logical_value.id == mut_prog.dispatches[0].input_slots[0] &&
+                vb.storage == rt::ValueStorage::EXTERNAL_INPUT) {
+                const uint32_t orig_slot = vb.slot;
+                vb.slot = 1u;
+                auto inv_tok = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                check(inv_tok.ok() && !inv_tok.value(), "EMBEDDING_LOOKUP wrong external input slot rejected");
+                vb.slot = orig_slot;
+                break;
+            }
+        }
+
+        size_t last_mix = 0u;
+        for (size_t di = 0u; di < mut_prog.dispatches.size(); ++di) {
+            if (mut_prog.dispatches[di].kernel_id == rt::KernelId::HYPER_MIX) last_mix = di;
+        }
+        if (last_mix >= 2u && last_mix + 1u < mut_prog.dispatches.size()) {
+            auto& tail0 = mut_prog.dispatches[last_mix + 1u];
+            const uint32_t orig_tail_in = tail0.input_slots[0];
+            tail0.input_slots[0] = mut_prog.dispatches[last_mix - 1u].output_slots[0];
+            auto inv_tail = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+            check(inv_tail.ok() && !inv_tail.value(), "tail op reading unmaterialized body slot rejected");
+            tail0.input_slots[0] = orig_tail_in;
+
+            // Rev6b: tail op reading an unmaterialized body output via WORKSPACE_VIEW (or overlapping bytes)
+            // must be rejected even while tail0 still canonically consumes final_hidden_slot.
+            if (last_mix + 2u < mut_prog.dispatches.size()) {
+                uint32_t max_val_id = 0u;
+                for (const auto& vb : mut_prog.values) {
+                    max_val_id = std::max(max_val_id, vb.logical_value.id);
+                }
+                const uint32_t body_out_id = mut_prog.dispatches[last_mix - 1u].output_slots[0];
+                const rt::ValueBinding* body_vb = mut_prog.find_value(rt::ValueId{body_out_id});
+                if (body_vb != nullptr && body_vb->storage == rt::ValueStorage::WORKSPACE) {
+                    rt::ValueBinding body_view = *body_vb;
+                    body_view.logical_value = rt::ValueId{max_val_id + 1u};
+                    body_view.storage = rt::ValueStorage::WORKSPACE_VIEW;
+                    body_view.bytes = std::min<uint64_t>(body_view.bytes, 256u);
+                    mut_prog.values.push_back(body_view);
+
+                    auto& tail1 = mut_prog.dispatches[last_mix + 2u];
+                    const uint32_t orig_tail1_in = tail1.input_slots[0];
+                    tail1.input_slots[0] = body_view.logical_value.id;
+                    auto inv_view = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                    check(inv_view.ok() && !inv_view.value(),
+                          "tail op reading WORKSPACE_VIEW of unmaterialized body slot rejected");
+
+                    // Even if slot metadata is altered to another range index, byte-range overlap still rejects.
+                    mut_prog.values.back().slot = 0u;
+                    auto inv_overlap = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                    check(inv_overlap.ok() && !inv_overlap.value(),
+                          "tail op reading WORKSPACE_VIEW with overlapping body byte range rejected");
+
+                    tail1.input_slots[0] = orig_tail1_in;
+                    mut_prog.values.pop_back();
+                }
+
+                // Rev6b #1: exact B=1 tail written byte-range tracking (reject unwritten slice on
+                // same tail base slot; accept reading a WORKSPACE_VIEW written by a prior tail op).
+                bool tested_tail_ws_views = false;
+                uint64_t scratch_safe_off = 0u;
+                bool found_safe_off = false;
+                for (const auto& vb : mut_prog.values) {
+                    if (vb.storage == rt::ValueStorage::WORKSPACE &&
+                        vb.slot != mut_prog.plan_scratch_slot &&
+                        vb.slot < mut_prog.workspace.ranges.size()) {
+                        const auto& r = mut_prog.workspace.ranges[vb.slot];
+                        if (r.bytes >= 8192u) {
+                            scratch_safe_off = r.offset;
+                            found_safe_off = true;
+                            break;
+                        }
+                    }
+                }
+                auto& tail1_op = mut_prog.dispatches[last_mix + 2u];
+                if (found_safe_off && tail0.output_count == 1u &&
+                    tail1_op.input_count >= 1u && tail1_op.input_slots[0] == tail0.output_slots[0]) {
+                    const uint32_t new_tail_slot = static_cast<uint32_t>(mut_prog.workspace.ranges.size());
+                    rt::WorkspaceRange tail_range{};
+                    tail_range.offset = scratch_safe_off;
+                    tail_range.bytes = 8192u;
+                    tail_range.first_command = static_cast<uint32_t>(last_mix + 1u);
+                    tail_range.last_command = static_cast<uint32_t>(last_mix + 2u);
+                    mut_prog.workspace.ranges.push_back(tail_range);
+
+                    constexpr uint64_t kRowBytes = 2048u * 2u;
+                    rt::ValueBinding written_view{};
+                    written_view.logical_value = rt::ValueId{max_val_id + 2u};
+                    written_view.storage = rt::ValueStorage::WORKSPACE_VIEW;
+                    written_view.dtype = rt::ValueDType::BF16;
+                    written_view.row_domain = rt::ValueRowDomain::OUTPUT_ROWS;
+                    written_view.slot = new_tail_slot;
+                    written_view.feature_count = 2048u;
+                    written_view.row_stride = 2048u;
+                    written_view.offset = scratch_safe_off;
+                    written_view.bytes = kRowBytes;
+                    mut_prog.values.push_back(written_view);
+
+                    rt::ValueBinding unwritten_view = written_view;
+                    unwritten_view.logical_value = rt::ValueId{max_val_id + 3u};
+                    unwritten_view.offset = scratch_safe_off + kRowBytes;
+                    mut_prog.values.push_back(unwritten_view);
+
+                    const uint32_t orig_t0_out = tail0.output_slots[0];
+                    const uint32_t orig_t1_in = tail1_op.input_slots[0];
+
+                    // Preceding tail op writes [off, off+4096) via WORKSPACE_VIEW; next op reads [off+4096, off+8192).
+                    tail0.output_slots[0] = written_view.logical_value.id;
+                    tail1_op.input_slots[0] = unwritten_view.logical_value.id;
+                    auto inv_unwritten = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                    check(inv_unwritten.ok() && !inv_unwritten.value(),
+                          "tail op reading unwritten byte slice on same base slot rejected");
+
+                    // Rev8 #1: OUTPUT_GATHER declaring an extra 2nd output must be rejected immediately.
+                    tail0.output_slots[0] = orig_t0_out;
+                    tail0.output_slots[1] = unwritten_view.logical_value.id;
+                    tail0.output_count = 2u;
+                    auto inv_extra_out = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                    check(inv_extra_out.ok() && !inv_extra_out.value(),
+                          "tail OUTPUT_GATHER extra 2nd output rejected");
+                    tail0.output_count = 1u;
+                    tail0.output_slots[1] = 0u;
+                    tail0.output_slots[0] = written_view.logical_value.id;
+
+                    // Same WORKSPACE_VIEW written by preceding tail op and consumed by next tail op succeeds.
+                    tail1_op.input_slots[0] = written_view.logical_value.id;
+                    auto ok_view = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", mut_prog, dctx, stream);
+                    check(ok_view.ok() && ok_view.value(),
+                          "tail op reading WORKSPACE_VIEW written by preceding tail op accepted");
+                    check(hipStreamSynchronize(stream) == hipSuccess, "sync after tail WORKSPACE_VIEW test");
+
+                    tail0.output_slots[0] = orig_t0_out;
+                    tail1_op.input_slots[0] = orig_t1_in;
+                    mut_prog.values.pop_back();
+                    mut_prog.values.pop_back();
+                    mut_prog.workspace.ranges.pop_back();
+                    tested_tail_ws_views = true;
+                }
+                check(tested_tail_ws_views, "exercised tail WORKSPACE_VIEW written/unwritten slice checks");
+            }
+        }
+
+        // [A-35] Int8W32 embed_tokens must be rejected cleanly by megakernel eligibility.
+        {
+            auto int8_weights = ex.host_weight_slots;
+            int8_weights[0].encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Int8W32);
+            int8_weights[0].codes = int8_weights[0].device_ptr;
+            int8_weights[0].scales = int8_weights[0].device_ptr;
+            int8_weights[0].device_ptr = nullptr;
+            dctx.weights = int8_weights.data();
+            auto r_i8 = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", *base_prog, dctx, stream);
+            check(r_i8.ok() && !r_i8.value(), "Int8W32 embed_tokens falls back cleanly");
+            dctx.weights = ex.host_weight_slots.data();
+        }
+    }
+
+    // Rev3 #1 + Rev4 #1/#4/#5: HIP Graph capture/invalidation (when SHELF_HIP_GRAPH is ON) and
+    // non-graph execution + slot validation (when SHELF_HIP_GRAPH is OFF).
+    {
+        auto seq_g = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq_g.ok(), "hip graph invalidation seq");
+        if (seq_g.ok()) {
+            unsetenv("SHELF_DISABLE_HIP_GRAPH");
+            setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);
+            setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
+            check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {21}), stream).ok(),
+                  "graph test warmup step 1");
+            check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {22}), stream).ok(),
+                  "graph test capture step 2");
+
+            int captured_slot = -1;
+            for (int si = 0; si < static_cast<int>(ex.graph_cache.size()); ++si) {
+                if (ex.graph_cache[si].valid && ex.graph_cache[si].qwen4_35b_megakernel) {
+                    captured_slot = si;
+                    break;
+                }
+            }
+#ifdef SHELF_HIP_GRAPH
+            check(captured_slot >= 0 &&
+                  ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint != 0u,
+                  "B=1 decode captured megakernel HIP Graph with non-zero fingerprint");
+
+            shelf::execution::perf_stats_reset();
+            check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {23}), stream).ok(),
+                  "graph test replay step 3");
+            check(shelf::execution::perf_stats_instance().physical_kernel_launches == 0u,
+                  "step 3 replayed captured megakernel HIP Graph (0 program launches)");
+#else
+            check(captured_slot < 0, "SHELF_HIP_GRAPH=OFF does not capture HIP Graph");
+            shelf::execution::perf_stats_reset();
+            check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {23}), stream).ok(),
+                  "SHELF_HIP_GRAPH=OFF step 3 decode succeeds");
+            check(shelf::execution::perf_stats_instance().physical_kernel_launches > 0u &&
+                  shelf::execution::perf_stats_instance().physical_kernel_launches <= 8u,
+                  "SHELF_HIP_GRAPH=OFF runs megakernel directly");
+#endif
+
+            rt::Program* mutable_live_prog = ex.program_set.resolve(rt::RowBucket::R16);
+            check(mutable_live_prog != nullptr, "live R16 program for graph invalidation");
+            if (mutable_live_prog != nullptr) {
+                uint32_t target_scratch_slot = rt::kNoWorkspace;
+                for (const auto& d : mutable_live_prog->dispatches) {
+                    if (d.kernel_id == rt::KernelId::MOE_ROUTER) {
+                        target_scratch_slot = d.scratch_slot;
+                        break;
+                    }
+                }
+                check(target_scratch_slot != rt::kNoWorkspace, "found MOE_ROUTER scratch_slot");
+                for (auto& d : mutable_live_prog->dispatches) {
+                    if (d.scratch_slot == target_scratch_slot && d.scratch_top_k == 8u) {
+                        d.scratch_top_k = 4u;
+                    }
+                }
+
+                shelf::execution::perf_stats_reset();
+                auto r_mut = q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {24}), stream);
+                check(r_mut.ok(), "mutated scratch_top_k=4 falls back to standard path cleanly");
+#ifdef SHELF_HIP_GRAPH
+                if (captured_slot >= 0) {
+                    check(!ex.graph_cache[captured_slot].valid,
+                          "mutated scratch_top_k invalidated captured megakernel HIP Graph");
+                }
+#endif
+                check(shelf::execution::perf_stats_instance().physical_kernel_launches > 500u,
+                      "mutated scratch_top_k ran standard multi-kernel fallback instead of stale graph");
+
+                for (auto& d : mutable_live_prog->dispatches) {
+                    if (d.scratch_slot == target_scratch_slot && d.scratch_top_k == 4u) {
+                        d.scratch_top_k = 8u;
+                    }
+                }
+                check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {25}), stream).ok(),
+                      "restored scratch_top_k=8 re-enables megakernel");
+#ifdef SHELF_HIP_GRAPH
+                check(captured_slot >= 0 && ex.graph_cache[captured_slot].valid &&
+                      ex.graph_cache[captured_slot].qwen4_35b_megakernel,
+                      "restored scratch_top_k=8 recaptures megakernel HIP Graph");
+#endif
+
+                // Rev4 #1: plan_scratch_slot & workspace mutations invalidate captured graph and reject OOB.
+                const uint32_t orig_plan_slot = mutable_live_prog->plan_scratch_slot;
+                check(orig_plan_slot < mutable_live_prog->workspace.ranges.size(),
+                      "live program has valid plan_scratch_slot");
+                const size_t oob_slot = mutable_live_prog->workspace.ranges.size();
+                mutable_live_prog->plan_scratch_slot = static_cast<uint32_t>(oob_slot);
+                auto r_ps_oob = q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {26}), stream);
+                check(!r_ps_oob.ok(),
+                      "out-of-range plan_scratch_slot rejected without replaying stale graph");
+#ifdef SHELF_HIP_GRAPH
+                if (captured_slot >= 0) {
+                    check(!ex.graph_cache[captured_slot].valid,
+                          "out-of-range plan_scratch_slot invalidated captured graph");
+                }
+#endif
+                mutable_live_prog->plan_scratch_slot = orig_plan_slot;
+                check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {26}), stream).ok(),
+                      "restored plan_scratch_slot recovers cleanly");
+#ifdef SHELF_HIP_GRAPH
+                check(captured_slot >= 0 && ex.graph_cache[captured_slot].valid &&
+                      ex.graph_cache[captured_slot].qwen4_35b_megakernel,
+                      "restored plan_scratch_slot recaptures megakernel HIP Graph");
+                const uint64_t fp_before_ws = ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint;
+                mutable_live_prog->workspace.ranges[orig_plan_slot].bytes += 64u;
+                auto r_ws_mut = q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {27}), stream);
+                check(r_ws_mut.ok(), "mutated workspace range bytes runs cleanly");
+                check(!ex.graph_cache[captured_slot].valid ||
+                      ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint != fp_before_ws,
+                      "mutated workspace range invalidates previous HIP Graph");
+                mutable_live_prog->workspace.ranges[orig_plan_slot].bytes -= 64u;
+                check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {28}), stream).ok(),
+                      "restored workspace range bytes recovers cleanly");
+#endif
+
+                // Rev4 #4: Program::weight_slot_count > host_weight_slots.size() must be rejected before fingerprint scan.
+                const uint32_t orig_wcount = mutable_live_prog->weight_slot_count;
+                mutable_live_prog->weight_slot_count = static_cast<uint32_t>(ex.host_weight_slots.size()) + 1u;
+                auto r_wc_oob = q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {29}), stream);
+                check(!r_wc_oob.ok(),
+                      "weight_slot_count > host_weight_slots.size() rejected immediately");
+                mutable_live_prog->weight_slot_count = orig_wcount;
+                check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {29}), stream).ok(),
+                      "restored weight_slot_count executes cleanly");
+            }
+#ifdef SHELF_HIP_GRAPH
+            // Rev5 #1: Standard-path (SHELF_QWEN4_35B_MEGAKERNEL=0) HIP Graph must invalidate on workspace pointer swap.
+            {
+                auto seq_std1 = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+                auto seq_std2 = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+                const size_t ws_bytes = ex.execution_workspace.allocation_bytes();
+                auto ws_b_view = arena.allocate_aligned(ws_bytes, 256u);
+                check(seq_std1.ok() && seq_std2.ok() && ws_b_view.ok() && ws_bytes > 0u,
+                      "alloc second workspace for standard-path HIP Graph test");
+                if (seq_std1.ok() && seq_std2.ok() && ws_b_view.ok() && ws_bytes > 0u) {
+                    auto ws_b_res = shelf::gpu::Tensor::create<uint8_t>(
+                        ws_b_view.value(), {ws_bytes}, {1u});
+                    check(ws_b_res.ok(), "create ws_B tensor");
+                    if (ws_b_res.ok()) {
+                        shelf::gpu::Tensor ws_a = ex.execution_workspace;
+                        shelf::gpu::Tensor ws_b = ws_b_res.value();
+                        auto saved_preparer = std::move(ex.external_input_preparer);
+                        ex.external_input_preparer = nullptr;
+                        if (ex.input_hidden.data<void>() != nullptr) {
+                            check(hipMemsetAsync(ex.input_hidden.data<void>(), 0,
+                                                 ex.input_hidden.allocation_bytes(), stream) == hipSuccess,
+                                  "zero input_hidden for std graph test");
+                        }
+
+                        // Clear existing graph slots first so std_slot is cleanly identifiable.
+                        for (auto& s : ex.graph_cache) {
+                            if (s.valid) {
+                                (void)hipGraphExecDestroy(s.exec);
+                                s = q35::GraphCacheSlot{};
+                            }
+                        }
+
+                        setenv("SHELF_QWEN4_35B_MEGAKERNEL", "0", 1);
+                        check(q35::execute_batch(ex, make_batch(seq_std1.value(), reqs, {31}), stream).ok(),
+                              "std graph warmup step 1");
+                        check(q35::execute_batch(ex, make_batch(seq_std1.value(), reqs, {32}), stream).ok(),
+                              "std graph capture step 2");
+
+                        int std_slot = -1;
+                        for (int si = 0; si < static_cast<int>(ex.graph_cache.size()); ++si) {
+                            if (ex.graph_cache[si].valid && !ex.graph_cache[si].qwen4_35b_megakernel) {
+                                std_slot = si;
+                                break;
+                            }
+                        }
+                        check(std_slot >= 0 &&
+                              ex.graph_cache[std_slot].workspace_ptr == ws_a.data<void>() &&
+                              ex.graph_cache[std_slot].workspace_bytes == ws_bytes,
+                              "standard path captured HIP Graph tracking ws_A");
+
+                        auto r_ref = q35::execute_batch(ex, make_batch(seq_std1.value(), reqs, {33}), stream);
+                        check(r_ref.ok(), "std graph reference step 3 on ws_A");
+                        std::vector<float> logits_ref(kVocab, 0.0f);
+                        if (r_ref.ok()) {
+                            check(hipMemcpy(logits_ref.data(), r_ref.value().logits.data(),
+                                            kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                                  "copy std ws_A logits");
+                        }
+
+                        // Advance seq_std2 to the identical state before step 3 on ws_A.
+                        check(q35::execute_batch(ex, make_batch(seq_std2.value(), reqs, {31}), stream).ok(),
+                              "std seq2 step 1");
+                        check(q35::execute_batch(ex, make_batch(seq_std2.value(), reqs, {32}), stream).ok(),
+                              "std seq2 step 2");
+
+                        // Zero both ws_A and ws_B, swap executor workspace to ws_B, then execute step 3 on seq_std2.
+                        check(hipMemsetAsync(ws_a.data<void>(), 0, ws_bytes, stream) == hipSuccess, "zero ws_A");
+                        check(hipMemsetAsync(ws_b.data<void>(), 0, ws_bytes, stream) == hipSuccess, "zero ws_B");
+                        check(hipStreamSynchronize(stream) == hipSuccess, "sync zero workspaces");
+
+                        ex.execution_workspace = ws_b;
+                        auto r_swapped = q35::execute_batch(ex, make_batch(seq_std2.value(), reqs, {33}), stream);
+                        check(r_swapped.ok(), "std step 3 after swapping execution_workspace to ws_B");
+                        check(hipStreamSynchronize(stream) == hipSuccess, "sync after ws_B step 3");
+
+                        std::vector<float> logits_b(kVocab, 0.0f);
+                        if (r_swapped.ok()) {
+                            check(hipMemcpy(logits_b.data(), r_swapped.value().logits.data(),
+                                            kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                                  "copy std ws_B logits");
+                            float max_diff = 0.0f;
+                            for (size_t i = 0u; i < kVocab; ++i) {
+                                max_diff = std::max(max_diff, std::fabs(logits_ref[i] - logits_b[i]));
+                            }
+                            check(max_diff < 1e-4f, "std ws_B logits match ws_A reference");
+                        }
+
+                        // Run steps 4 and 5 on ws_B so new graph captures and replays cleanly on ws_B.
+                        check(q35::execute_batch(ex, make_batch(seq_std2.value(), reqs, {34}), stream).ok(),
+                              "std step 4 on ws_B captures");
+                        shelf::execution::perf_stats_reset();
+                        check(q35::execute_batch(ex, make_batch(seq_std2.value(), reqs, {35}), stream).ok(),
+                              "std step 5 on ws_B replays");
+                        check(hipStreamSynchronize(stream) == hipSuccess, "sync after ws_B step 5");
+
+                        check(std_slot >= 0 &&
+                              ex.graph_cache[std_slot].valid &&
+                              !ex.graph_cache[std_slot].qwen4_35b_megakernel &&
+                              ex.graph_cache[std_slot].workspace_ptr == ws_b.data<void>() &&
+                              ex.graph_cache[std_slot].workspace_bytes == ws_bytes,
+                              "std graph cache invalidated old ws_A and recaptured tracking ws_B");
+                        check(shelf::execution::perf_stats_instance().physical_kernel_launches == 0u,
+                              "std step 5 replayed newly captured ws_B graph");
+
+                        std::vector<uint8_t> host_ws_a(ws_bytes, 0xffu);
+                        std::vector<uint8_t> host_ws_b(ws_bytes, 0u);
+                        check(hipMemcpy(host_ws_a.data(), ws_a.data<void>(), ws_bytes, hipMemcpyDeviceToHost) == hipSuccess,
+                              "read back ws_A");
+                        check(hipMemcpy(host_ws_b.data(), ws_b.data<void>(), ws_bytes, hipMemcpyDeviceToHost) == hipSuccess,
+                              "read back ws_B");
+                        const bool ws_a_still_zero = std::all_of(host_ws_a.begin(), host_ws_a.end(),
+                                                                 [](uint8_t b) { return b == 0u; });
+                        const bool ws_b_written = std::any_of(host_ws_b.begin(), host_ws_b.end(),
+                                                              [](uint8_t b) { return b != 0u; });
+                        check(ws_a_still_zero, "old workspace ws_A untouched after swap (no stale graph write)");
+                        check(ws_b_written, "new workspace ws_B written after swap");
+
+                        ex.execution_workspace = ws_a;
+                        ex.external_input_preparer = std::move(saved_preparer);
+                    }
+                }
+                if (seq_std1.ok()) (void)st::release_paged_sequence_state(seq_std1.value(), stream);
+                if (seq_std2.ok()) (void)st::release_paged_sequence_state(seq_std2.value(), stream);
+            }
+#endif
+            unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+            unsetenv("SHELF_QWEN35_PERF_STATS");
+            (void)st::release_paged_sequence_state(seq_g.value(), stream);
+        }
+    }
+
+    check(shelf::execution::destroy_qwen4_35b_megakernel_cache(nullptr).ok(),
+          "destroy_qwen4_35b_megakernel_cache(nullptr) returns ok");
+
+    (void)st::release_paged_sequence_state(seq.value(), stream);
+    size_t vram_free_pre_shutdown = 0u;
+    check(hipMemGetInfo(&vram_free_pre_shutdown, &vram_total) == hipSuccess, "hipMemGetInfo pre-shutdown");
+    check(ex.qwen4_35b_megakernel_cache != nullptr,
+          "cache still attached after rejected fallback checks");
+    check(q35::executor_shutdown(ex).ok(), "contract executor_shutdown");
+    check(ex.qwen4_35b_megakernel_cache == nullptr,
+          "executor_shutdown clears qwen4_35b_megakernel_cache");
+
+    size_t vram_free_after = 0u;
+    check(hipMemGetInfo(&vram_free_after, &vram_total) == hipSuccess, "hipMemGetInfo after");
+    std::printf("[vram] before=%.2f MiB active=%.2f MiB pre_shutdown=%.2f MiB after=%.2f MiB\n",
+                double(vram_free_before) / (1024.0 * 1024.0),
+                double(vram_free_active) / (1024.0 * 1024.0),
+                double(vram_free_pre_shutdown) / (1024.0 * 1024.0),
+                double(vram_free_after) / (1024.0 * 1024.0));
+    check(vram_free_after >= vram_free_pre_shutdown,
+          "executor_shutdown does not leak megakernel GPU cache allocations");
+}
+
+void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = kMaxSeq / kPageTokens;
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "wide hidden test arena");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(901u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+
+    q4::Qwen4ExpLowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    lopts.expose_wide_hidden = true;
+    auto lowered = q4::lower_qwen4exp_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "wide hidden lower");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+
+    auto run_wide = [&](bool enable_mega, std::vector<uint16_t>& wide_out,
+                        std::vector<float>& logits_out) {
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        auto run_arena_res = shelf::gpu::GpuArena::create(0, 1024ull * 1024ull * 1024ull);
+        check(run_arena_res.ok(), "wide hidden run arena");
+        if (!run_arena_res.ok()) return;
+        shelf::gpu::GpuArena run_arena = run_arena_res.release();
+        auto slots = st::SequenceSlotPool::create(run_arena, 2u, kPages);
+        auto gdn = st::GdnStatePool::create(run_arena, 2u, gdn_layout);
+        auto kv = st::PagedKVPool::create(run_arena, kPages, kPageTokens, 10u, 2u, 256u,
+                                          shelf::kernel::KVCacheDType::BF16, {});
+        auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq.ok(), "wide hidden seq");
+
+        q35::ExecutorModelInput input;
+        input.model.config = &cfg;
+        input.model.embed_tokens = &weights.embed_tokens;
+        input.lowered = lowered.value();
+        input.uses_qsa_state = true;
+        input.qsa_layers = 10u;
+        input.qsa_head_dim = 128u;
+        input.qsa_max_blocks = kMaxSeq / 4u;
+        input.qsa_compress_ratio = 4u;
+        input.uses_ple_conv_state = true;
+        input.ple_conv_layers = 1u;
+        input.ple_conv_channels = 4u * 2048u;
+
+        q35::ExecutorConfig ec;
+        ec.max_batch_rows = 8u;
+        ec.max_scheduled_requests = 1u;
+        ec.max_scheduled_output_rows = 1u;
+        ec.max_context_tokens = kMaxSeq;
+        ec.external_hidden_input = true;
+        ec.external_hidden_width = 2048u;
+        ec.emit_normed_token_hidden = true;
+        ec.normed_token_hidden_width = 8192u;
+
+        auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                           kv.value(), run_arena, ec);
+        if (!ex_res.ok()) {
+            std::fprintf(stderr, "wide hidden create_executor failed: %s\n",
+                         ex_res.status().message().c_str());
+        }
+        check(ex_res.ok(), "wide hidden create_executor");
+        if (!ex_res.ok()) return;
+        q35::Executor ex = ex_res.release();
+        ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
+            out.assign(static_cast<size_t>(b.num_tokens) * 2048u, shelf::bf16_t{0});
+            return shelf::Status::make_ok();
+        };
+
+        std::vector<rt::ScheduledRequest> reqs;
+        const std::vector<int32_t> prompt{5, 19, 33, 47};
+        check(q35::execute_batch(ex, make_batch(seq.value(), reqs, prompt), stream).ok(),
+              "wide hidden prefill");
+        const std::vector<int32_t> tok1{61};
+        auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok1), stream);
+        check(dr.ok(), "wide hidden decode");
+        if (dr.ok()) {
+            wide_out.resize(8192u);
+            check(hipMemcpy(wide_out.data(), ex.normed_token_hidden.data<uint16_t>(),
+                            8192u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                  "copy normed_token_hidden");
+            logits_out.resize(kVocab);
+            check(hipMemcpy(logits_out.data(), dr.value().logits.data(),
+                            kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                  "copy wide hidden decode logits");
+        }
+        (void)st::release_paged_sequence_state(seq.value(), stream);
+        check(q35::executor_shutdown(ex).ok(), "wide hidden executor_shutdown");
+        unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    };
+
+    std::vector<uint16_t> ref_wide, mega_wide;
+    std::vector<float> ref_logits, mega_logits;
+    run_wide(false, ref_wide, ref_logits);
+    run_wide(true, mega_wide, mega_logits);
+
+    check(ref_wide.size() == 8192u && mega_wide.size() == 8192u, "wide_hidden size == 8192");
+    if (ref_wide.size() == 8192u && mega_wide.size() == 8192u) {
+        double max_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0u; i < 8192u; ++i) {
+            const float a = __bfloat162float(__ushort_as_bfloat16(ref_wide[i]));
+            const float b = __bfloat162float(__ushort_as_bfloat16(mega_wide[i]));
+            max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+            dot += double(a) * double(b);
+            na += double(a) * double(a);
+            nb += double(b) * double(b);
+        }
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+        std::printf("[wide_hidden 8192] cos=%.7f max_abs_diff=%.6f\n", cos_sim, max_abs);
+        check(cos_sim >= 0.9999 && max_abs <= 0.05 && na > 0.0,
+              "wide_hidden 8192 elements match reference and are non-zero");
+    }
+
+    // DFlash2 target_hidden_taps (`external_output_count == 5`, non-hyper slot 4) must fall back cleanly.
+    const std::array<uint32_t, 1> tap_layers{5u};
+    q4::Qwen4ExpLowerOptions tap_opts;
+    tap_opts.max_context_tokens = kMaxSeq;
+    tap_opts.hidden_taps = tap_layers;
+    auto tap_lowered = q4::lower_qwen4exp_to_primitives(cfg, weights, tap_opts);
+    check(tap_lowered.ok(), "tap lower");
+    if (tap_lowered.ok()) {
+        auto tap_arena_res = shelf::gpu::GpuArena::create(0, 1024ull * 1024ull * 1024ull);
+        check(tap_arena_res.ok(), "tap run arena");
+        if (!tap_arena_res.ok()) return;
+        shelf::gpu::GpuArena tap_arena = tap_arena_res.release();
+        auto slots = st::SequenceSlotPool::create(tap_arena, 2u, kPages);
+        auto gdn = st::GdnStatePool::create(tap_arena, 2u, gdn_layout);
+        auto kv = st::PagedKVPool::create(tap_arena, kPages, kPageTokens, 10u, 2u, 256u,
+                                          shelf::kernel::KVCacheDType::BF16, {});
+        q35::ExecutorModelInput tinput;
+        tinput.model.config = &cfg;
+        tinput.model.embed_tokens = &weights.embed_tokens;
+        tinput.lowered = tap_lowered.value();
+        tinput.uses_qsa_state = true;
+        tinput.qsa_layers = 10u;
+        tinput.qsa_head_dim = 128u;
+        tinput.qsa_max_blocks = kMaxSeq / 4u;
+        tinput.qsa_compress_ratio = 4u;
+        tinput.uses_ple_conv_state = true;
+        tinput.ple_conv_layers = 1u;
+        tinput.ple_conv_channels = 4u * 2048u;
+        q35::ExecutorConfig tec;
+        tec.max_batch_rows = 8u;
+        tec.max_scheduled_requests = 1u;
+        tec.max_scheduled_output_rows = 1u;
+        tec.max_context_tokens = kMaxSeq;
+        tec.external_hidden_input = true;
+        tec.external_hidden_width = 2048u;
+        tec.target_hidden_taps[0] = tap_layers[0];
+        tec.target_hidden_tap_count = 1u;
+        auto tex_res = q35::create_executor(std::move(tinput), slots.value(), gdn.value(),
+                                            kv.value(), tap_arena, tec);
+        if (!tex_res.ok()) {
+            std::fprintf(stderr, "tap create_executor failed: %s\n",
+                         tex_res.status().message().c_str());
+        }
+        check(tex_res.ok(), "tap create_executor");
+        if (tex_res.ok()) {
+            q35::Executor tex = tex_res.release();
+            const rt::Program* tprog = tex.program_set.resolve(rt::RowBucket::R16);
+            check(tprog != nullptr && tprog->external_output_count == 5u,
+                  "tap program has external_output_count=5");
+            if (tprog != nullptr) {
+                shelf::execution::HostExecutionContext tctx{};
+                tctx.role = rt::ExecutionRole::Decode;
+                tctx.actual_rows = 1u;
+                tctx.num_requests = 1u;
+                tctx.num_decode_requests = 1u;
+                tctx.model_state = tex.host_model_state;
+                tctx.weights = tex.host_weight_slots.data();
+                tctx.device_weights = tex.host_weight_table;
+                tctx.weight_count = tprog->weight_slot_count;
+                tctx.parameters = tex.host_parameter_table;
+                tctx.parameter_count = tprog->parameter_slot_count;
+                tctx.host_parameters = tex.host_parameter_slots.data();
+                tctx.host_parameter_count = static_cast<uint32_t>(tex.host_parameter_slots.size());
+                tctx.row_positions = tex.batch_context_storage.row_positions.data<uint32_t>();
+                tctx.row_sequence_slots = tex.batch_context_storage.row_sequence_slots.data<uint32_t>();
+                tctx.external_input_count = tprog->external_input_count;
+                tctx.external_output_count = tprog->external_output_count;
+                tctx.external_input_storage[0] = tex.input_ids.data<void>();
+                tctx.external_input_storage[1] = tex.input_hidden.data<void>();
+                tctx.external_inputs = tctx.external_input_storage;
+                tctx.external_output_storage[0] = tex.output_hidden.data<void>();
+                tctx.external_output_storage[1] = tex.logits.data<void>();
+                tctx.external_output_storage[2] = tex.sampled_tokens.data<void>();
+                tctx.external_output_storage[3] = tex.token_hidden.data<void>();
+                tctx.external_output_storage[4] = tex.dflash_target_hidden[0].data<void>();
+                tctx.external_outputs = tctx.external_output_storage;
+                tctx.error_word = tex.execution_status.data<uint32_t>();
+                tctx.batch_context = tex.batch_context;
+                tctx.workspace = tex.execution_workspace.data<uint8_t>();
+                tctx.workspace_bytes = tex.execution_workspace.allocation_bytes();
+                tctx.qwen4_35b_cache = &tex.qwen4_35b_megakernel_cache;
+                auto tres = shelf::execution::try_qwen4_35b_megakernel("qwen4_moe", *tprog, tctx, stream);
+                check(tres.ok() && !tres.value(), "target_hidden_taps falls back cleanly");
+            }
+            check(q35::executor_shutdown(tex).ok(), "tap executor_shutdown");
+        }
+    }
+}
+
+void test_invalid_token_id_bounds(hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = kMaxSeq / kPageTokens;
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "oob token test arena");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(313u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+
+    q4::Qwen4ExpLowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    auto lowered = q4::lower_qwen4exp_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "oob token lower");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    auto slots = st::SequenceSlotPool::create(arena, 4u, kPages);
+    auto gdn = st::GdnStatePool::create(arena, 4u, gdn_layout);
+    auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 10u, 2u, 256u,
+                                      shelf::kernel::KVCacheDType::BF16, {});
+    auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+    check(seq.ok(), "oob token seq");
+
+    q35::ExecutorModelInput input;
+    input.model.config = &cfg;
+    input.model.embed_tokens = &weights.embed_tokens;
+    input.lowered = lowered.value();
+    input.uses_qsa_state = true;
+    input.qsa_layers = 10u;
+    input.qsa_head_dim = 128u;
+    input.qsa_max_blocks = kMaxSeq / 4u;
+    input.qsa_compress_ratio = 4u;
+    input.uses_ple_conv_state = true;
+    input.ple_conv_layers = 1u;
+    input.ple_conv_channels = 4u * 2048u;
+
+    q35::ExecutorConfig ec;
+    ec.max_batch_rows = 8u;
+    ec.max_scheduled_requests = 1u;
+    ec.max_scheduled_output_rows = 1u;
+    ec.max_context_tokens = kMaxSeq;
+    ec.external_hidden_input = true;
+    ec.external_hidden_width = 2048u;
+
+    auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                       kv.value(), arena, ec);
+    check(ex_res.ok(), "oob token create_executor");
+    if (!ex_res.ok()) return;
+    q35::Executor ex = ex_res.release();
+    ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
+        out.assign(static_cast<size_t>(b.num_tokens) * 2048u, shelf::bf16_t{0});
+        return shelf::Status::make_ok();
+    };
+
+    setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);
+    std::vector<rt::ScheduledRequest> reqs;
+    check(q35::execute_batch(ex, make_batch(seq.value(), reqs, {7}), stream).ok(),
+          "oob test valid pre-step");
+    check(ex.qwen4_35b_megakernel_cache != nullptr, "oob test megakernel active");
+
+    auto r_oob = q35::execute_batch(ex, make_batch(seq.value(), reqs, {static_cast<int32_t>(kVocab)}), stream);
+    check(!r_oob.ok() && r_oob.status().message().find("status=3") != std::string::npos,
+          "token_id == vocab_size returns GPU INVALID_BINDING (status=3) instead of OOB read");
+    std::printf("[oob_token] token=%u status=%s\n", kVocab, r_oob.status().message().c_str());
+
+    // Rev3 #5: negative token_id = -1 must hit GPU INVALID_BINDING (status=3) on a FRESH healthy sequence.
+    auto seq_neg = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+    check(seq_neg.ok(), "oob token fresh seq_neg");
+    if (seq_neg.ok()) {
+        auto r_neg = q35::execute_batch(ex, make_batch(seq_neg.value(), reqs, {-1}), stream);
+        check(!r_neg.ok() && r_neg.status().message().find("status=3") != std::string::npos,
+              "negative token_id=-1 reaches GPU and returns INVALID_BINDING (status=3)");
+        std::printf("[neg_token] token=-1 status=%s\n", r_neg.status().message().c_str());
+        (void)st::release_paged_sequence_state(seq_neg.value(), stream);
+    }
+
+    // complete_batch poisons seq/seq_neg on error; create another fresh sequence on the SAME Executor + dev_ctrl
+    // to prove the ctrl barrier epoch remained uncorrupted across both OOB early-return paths.
+    auto seq2 = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+    check(seq2.ok(), "oob test recovery seq2");
+    if (seq2.ok()) {
+        auto r_after = q35::execute_batch(ex, make_batch(seq2.value(), reqs, {19}), stream);
+        if (!r_after.ok()) {
+            std::fprintf(stderr, "post-oob decode failed: %s\n", r_after.status().message().c_str());
+        }
+        check(r_after.ok(), "valid decode succeeds cleanly after OOB error return");
+        if (r_after.ok()) {
+            std::vector<float> logits(kVocab, 0.0f);
+            check(hipMemcpy(logits.data(), r_after.value().logits.data(),
+                            kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                  "copy post-oob logits");
+            bool all_finite = true;
+            for (float v : logits) {
+                if (!std::isfinite(v)) { all_finite = false; break; }
+            }
+            check(all_finite, "post-oob decode logits finite");
+        }
+        (void)st::release_paged_sequence_state(seq2.value(), stream);
+    }
+
+    (void)st::release_paged_sequence_state(seq.value(), stream);
+    check(q35::executor_shutdown(ex).ok(), "oob executor_shutdown");
+    unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+}
+
+void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 2104u;       // Exactly 526 QSA blocks (> 512)
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = (kMaxSeq + kPageTokens - 1u) / kPageTokens;  // 132 pages
+    constexpr uint32_t kPrefillTokens = 2100u;  // 525 blocks > 512
+    constexpr uint32_t kLongQsaPos = 1048572u;  // Actual row_positions ~1M (pooled start = 1048569)
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2560ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "long-ctx >512 arena");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(5150u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+
+    q4::Qwen4ExpLowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    auto lowered = q4::lower_qwen4exp_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "long-ctx >512 lower");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+
+    auto run_long = [&](bool enable_mega, std::vector<float>& logits_e2e,
+                        std::vector<float>& logits_1m,
+                        std::vector<uint16_t>& block_525_1m,
+                        std::vector<uint32_t>& mask_1m) {
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        auto run_arena_res = shelf::gpu::GpuArena::create(0, 1280ull * 1024ull * 1024ull);
+        check(run_arena_res.ok(), "long-ctx >512 run arena");
+        if (!run_arena_res.ok()) return;
+        shelf::gpu::GpuArena run_arena = run_arena_res.release();
+
+        auto slots = st::SequenceSlotPool::create(run_arena, 4u, kPages);
+        auto gdn = st::GdnStatePool::create(run_arena, 4u, gdn_layout);
+        auto kv = st::PagedKVPool::create(run_arena, kPages * 2u, kPageTokens, 10u, 2u, 256u,
+                                          shelf::kernel::KVCacheDType::BF16, {});
+        auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq.ok(), "long-ctx >512 seq");
+
+        q35::ExecutorModelInput input;
+        input.model.config = &cfg;
+        input.model.embed_tokens = &weights.embed_tokens;
+        input.lowered = lowered.value();
+        input.uses_qsa_state = true;
+        input.qsa_layers = 10u;
+        input.qsa_head_dim = 128u;
+        input.qsa_max_blocks = kMaxSeq / 4u;  // 526 blocks > 512
+        input.qsa_compress_ratio = 4u;
+        input.uses_ple_conv_state = true;
+        input.ple_conv_layers = 1u;
+        input.ple_conv_channels = 4u * 2048u;
+
+        q35::ExecutorConfig ec;
+        ec.max_batch_rows = 128u;
+        ec.max_scheduled_requests = 1u;
+        ec.max_scheduled_output_rows = 1u;
+        ec.max_context_tokens = kMaxSeq;
+        ec.external_hidden_input = true;
+        ec.external_hidden_width = 2048u;
+
+        auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                           kv.value(), run_arena, ec);
+        check(ex_res.ok(), "long-ctx >512 create_executor");
+        if (!ex_res.ok()) return;
+        q35::Executor ex = ex_res.release();
+        ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
+            out.resize(static_cast<size_t>(b.num_tokens) * 2048u);
+            for (uint32_t r = 0u; r < b.num_tokens; ++r) {
+                const int32_t tok = b.token_ids[r];
+                for (uint32_t c = 0u; c < 2048u; ++c) {
+                    const float v = 0.01f * std::sin(0.017f * float((tok * 29 + c) % 257));
+                    out[static_cast<size_t>(r) * 2048u + c] = shelf::bf16_t{shelf::f32_to_bf16_rne(v)};
+                }
+            }
+            return shelf::Status::make_ok();
+        };
+
+        auto prefill_to_2103 = [&](st::PagedSequenceState& target_seq) -> bool {
+            std::vector<rt::ScheduledRequest> reqs;
+            for (uint32_t off = 0u; off < kPrefillTokens; off += 105u) {
+                std::vector<int32_t> chunk(105u);
+                for (uint32_t i = 0u; i < 105u; ++i) {
+                    chunk[i] = static_cast<int32_t>((off + i * 13u + 7u) % (kVocab - 1u));
+                }
+                auto pr = q35::execute_batch(ex, make_batch(target_seq, reqs, chunk), stream);
+                if (!pr.ok()) {
+                    std::fprintf(stderr, "long-ctx prefill chunk off=%u failed: %s\n",
+                                 off, pr.status().message().c_str());
+                }
+                check(pr.ok(), "long-ctx prefill chunk");
+                if (!pr.ok()) return false;
+            }
+            // 3 decode tokens -> 2103 tokens (pool_count = 525, partial_count = 3) + 1-row staging populated.
+            for (uint32_t s = 0u; s < 3u; ++s) {
+                const std::vector<int32_t> tok{static_cast<int32_t>(300u + s * 11u)};
+                auto dr = q35::execute_batch(ex, make_batch(target_seq, reqs, tok), stream);
+                if (!dr.ok()) {
+                    std::fprintf(stderr, "long-ctx pre-step decode s=%u failed: %s\n",
+                                 s, dr.status().message().c_str());
+                }
+                check(dr.ok(), "long-ctx pre-step decode");
+                if (!dr.ok()) return false;
+            }
+            return true;
+        };
+
+        // Part A: normal E2E decode crossing block 525 -> 526 (> 512 blocks).
+        if (seq.ok() && prefill_to_2103(seq.value())) {
+            std::vector<rt::ScheduledRequest> reqs;
+            const std::vector<int32_t> tok{333};
+            auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok), stream);
+            check(dr.ok(), "long-ctx E2E >512 block 526 decode");
+            if (dr.ok()) {
+                logits_e2e.resize(kVocab);
+                check(hipMemcpy(logits_e2e.data(), dr.value().logits.data(),
+                                kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                      "long-ctx E2E copy logits");
+            }
+        }
+        if (seq.ok()) (void)st::release_paged_sequence_state(seq.value(), stream);
+
+        // Part B: Direct actual row_positions = kLongQsaPos (1,048,572) through both standard path and megakernel,
+        // comparing exact layer-39 QSA block_mask (512 selected of 526 blocks), pooled K[525] (start=1,048,569), and logits.
+        auto seq_1m = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq_1m.ok(), "long-ctx 1M seq");
+        if (seq_1m.ok() && prefill_to_2103(seq_1m.value())) {
+            const rt::Program* base_prog = ex.program_set.resolve(rt::RowBucket::R16);
+            check(base_prog != nullptr, "long-ctx 1M resolved R16 program");
+            if (base_prog != nullptr) {
+                const uint32_t seq1m_slot = seq_1m.value().request_handle().slot;
+                // Upload extended block_table up to pos 1,048,572 (65536 pages -> real pages 0..131, unused valid page for 132+ so paged_decode's valid-page guard never aborts while QSA mask still hides 526+).
+                constexpr uint32_t kBt1mPages = 65536u;
+                std::vector<uint32_t> host_bt(ex.host_model_state.block_table.block_table_stride);
+                const uint32_t* bt_dev = ex.host_model_state.block_table.block_tables +
+                    static_cast<size_t>(seq1m_slot) * ex.host_model_state.block_table.block_table_stride;
+                check(hipMemcpy(host_bt.data(), bt_dev, host_bt.size() * sizeof(uint32_t),
+                                hipMemcpyDeviceToHost) == hipSuccess,
+                      "copy seq_1m block_table");
+                const uint32_t num_kv_pages = kv.value().num_pages();
+                std::vector<uint8_t> page_used(num_kv_pages, 0u);
+                for (uint32_t p = 0u; p < host_bt.size(); ++p) {
+                    if (host_bt[p] < num_kv_pages) page_used[host_bt[p]] = 1u;
+                }
+                uint32_t dummy_phys = num_kv_pages;
+                for (uint32_t cand = 0u; cand < num_kv_pages; ++cand) {
+                    if (page_used[cand] == 0u) {
+                        dummy_phys = cand;
+                        break;
+                    }
+                }
+                check(dummy_phys < num_kv_pages, "found unused KV page for 1M block_table tail");
+                std::vector<uint32_t> ext_bt(
+                    static_cast<size_t>(ex.host_model_state.block_table.max_sequences) * kBt1mPages,
+                    dummy_phys);
+                for (uint32_t p = 0u; p < host_bt.size() && p < kBt1mPages; ++p) {
+                    if (host_bt[p] < num_kv_pages) {
+                        ext_bt[static_cast<size_t>(seq1m_slot) * kBt1mPages + p] = host_bt[p];
+                    }
+                }
+                auto dev_bt_res = upload_tensor<uint32_t>(run_arena, {ext_bt.size()}, ext_bt);
+                check(dev_bt_res.ok(), "upload extended 1M block_table");
+
+                if (dev_bt_res.ok() && dummy_phys < num_kv_pages) {
+                    const int32_t tok_1m_val = 333;
+                    const uint32_t pos_1m_val = kLongQsaPos;
+                    const uint32_t out_row_val = 0u;
+                    check(hipMemcpy(ex.batch_context_storage.token_ids.data<int32_t>(),
+                                    &tok_1m_val, sizeof(tok_1m_val), hipMemcpyHostToDevice) == hipSuccess,
+                          "upload 1M batch token_id");
+                    check(hipMemcpy(ex.batch_context_storage.row_positions.data<uint32_t>(),
+                                    &pos_1m_val, sizeof(pos_1m_val), hipMemcpyHostToDevice) == hipSuccess,
+                          "upload 1M batch row_position");
+                    check(hipMemcpy(ex.batch_context_storage.row_sequence_slots.data<uint32_t>(),
+                                    &seq1m_slot, sizeof(seq1m_slot), hipMemcpyHostToDevice) == hipSuccess,
+                          "upload 1M batch row_sequence_slot");
+                    check(hipMemcpy(ex.batch_context_storage.output_rows.data<uint32_t>(),
+                                    &out_row_val, sizeof(out_row_val), hipMemcpyHostToDevice) == hipSuccess,
+                          "upload 1M batch output_rows");
+
+                    std::vector<shelf::bf16_t> host_ext_in(2048u);
+                    for (uint32_t c = 0u; c < 2048u; ++c) {
+                        const float v = 0.01f * std::sin(0.017f * float((333 * 29 + c) % 257));
+                        host_ext_in[c] = shelf::bf16_t{shelf::f32_to_bf16_rne(v)};
+                    }
+                    check(hipMemcpy(ex.input_hidden.data<shelf::bf16_t>(), host_ext_in.data(),
+                                    2048u * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess,
+                          "upload 1M ple input hidden");
+
+                    // Ensure 1-row DeviceRequestDescriptor carries visible sequence length = 2104 (526 blocks).
+                    rt::DeviceRequestDescriptor req_desc{};
+                    req_desc.request_handle = seq_1m.value().request_handle();
+                    req_desc.row_begin = 0u;
+                    req_desc.row_count = 1u;
+                    req_desc.prefix_length = 2103u;
+                    req_desc.sequence_length = 2104u;
+                    req_desc.output_index = 0u;
+                    req_desc.execution_class = rt::ExecutionClass::DECODE;
+                    req_desc.compute_logits = 1u;
+                    req_desc.output_count = 1u;
+                    check(hipMemcpy(ex.batch_context_storage.requests.data<rt::DeviceRequestDescriptor>(),
+                                    &req_desc, sizeof(req_desc), hipMemcpyHostToDevice) == hipSuccess,
+                          "upload 1M device request descriptor");
+                    check(ex.host_request_staging != nullptr, "1M host_request_staging ready");
+                    if (ex.host_request_staging != nullptr) {
+                        std::memcpy(ex.host_request_staging, &req_desc, sizeof(req_desc));
+                    }
+                    check(hipMemset(ex.execution_status.data<uint32_t>(), 0, sizeof(uint32_t)) == hipSuccess,
+                          "zero execution status");
+
+                    auto ws_base = ex.execution_workspace.data<uint8_t>();
+                    const uint64_t ws_bytes = ex.execution_workspace.allocation_bytes();
+                    const uint64_t scratch_off =
+                        (static_cast<uint64_t>(base_prog->workspace.total_bytes) + 255ull) & ~255ull;
+                    const uint64_t attn_off =
+                        (scratch_off + 3145728ull * sizeof(float) + 255ull) & ~255ull;
+                    const uint64_t score_bytes =
+                        static_cast<uint64_t>(shelf::kernel::kQsaScoreRowTile) *
+                        shelf::kernel::kQsaScoreBlockTile * sizeof(float);
+                    const uint64_t state_bytes =
+                        static_cast<uint64_t>(shelf::kernel::kQsaScoreRowTile) * 2u *
+                        shelf::kernel::kQsaSelectMaxTopK * sizeof(float);
+                    const uint64_t qsa_total = score_bytes + 2u * state_bytes;
+                    const uint64_t qsa_base =
+                        (attn_off + q35::runtime::kDecodeAttnPartialBytes + 255ull) & ~255ull;
+                    const uint64_t qsa_end = (qsa_base + qsa_total + 255ull) & ~255ull;
+                    constexpr uint64_t kCtrlBytes = (sizeof(shelf::kernel::MoePersistentCtrl) + 255ull) & ~255ull;
+                    const uint64_t ctrl_off = (ws_bytes - kCtrlBytes) & ~255ull;
+                    const uint64_t exl3_wspace_end = ctrl_off;
+                    const auto exl3 = rt::exl3_workspace_bytes(ec.max_batch_rows, ec.exl3_linear_shape);
+                    const uint64_t exl3_xrot_bytes = exl3.xrot;
+                    const uint64_t exl3_dense_bytes = exl3.dense;
+                    const uint64_t exl3_accum_bytes = exl3.accum;
+
+                    shelf::execution::HostExecutionContext dctx{};
+                    dctx.role = rt::ExecutionRole::Decode;
+                    dctx.actual_rows = 1u;
+                    dctx.actual_outputs = 1u;
+                    dctx.num_requests = 1u;
+                    dctx.num_decode_requests = 1u;
+                    dctx.model_state = ex.host_model_state;
+                    dctx.model_state.block_table.block_tables = dev_bt_res.value().data<uint32_t>();
+                    dctx.model_state.block_table.block_table_stride = kBt1mPages;
+                    dctx.weights = ex.host_weight_slots.data();
+                    dctx.device_weights = ex.host_weight_table;
+                    dctx.weight_count = base_prog->weight_slot_count;
+                    dctx.parameters = ex.host_parameter_table;
+                    dctx.parameter_count = base_prog->parameter_slot_count;
+                    dctx.host_parameters = ex.host_parameter_slots.data();
+                    dctx.host_parameter_count = static_cast<uint32_t>(ex.host_parameter_slots.size());
+                    dctx.row_positions = ex.batch_context_storage.row_positions.data<uint32_t>();
+                    dctx.rope_positions = nullptr;
+                    dctx.rope_inv_freq = ex.rope_inv_freq.data<double>();
+                    dctx.rope_table_stride = ex.rope_table_stride;
+                    dctx.rope_table_count = ex.rope_table_count;
+                    dctx.row_sequence_slots = ex.batch_context_storage.row_sequence_slots.data<uint32_t>();
+                    dctx.external_input_count = base_prog->external_input_count;
+                    dctx.external_output_count = base_prog->external_output_count;
+                    dctx.external_input_storage[0] = ex.batch_context_storage.token_ids.data<void>();
+                    dctx.external_input_storage[1] = ex.input_hidden.data<void>();
+                    dctx.external_inputs = dctx.external_input_storage;
+                    dctx.external_output_storage[0] = ex.output_hidden.data<void>();
+                    dctx.external_output_storage[1] = ex.logits.data<void>();
+                    dctx.external_output_storage[2] = ex.sampled_tokens.data<void>();
+                    dctx.external_output_storage[3] = ex.token_hidden.data<void>();
+                    dctx.external_outputs = dctx.external_output_storage;
+                    dctx.error_word = ex.execution_status.data<uint32_t>();
+                    dctx.bucket_m = static_cast<uint32_t>(base_prog->row_bucket);
+                    dctx.staging = ex.dispatch_staging;
+                    dctx.staging_bytes = ex.dispatch_staging_bytes;
+                    dctx.host_staging = ex.host_dispatch_staging;
+                    dctx.staging_pool = &ex.staging_pool;
+                    const size_t meta_idx = static_cast<size_t>(base_prog - &ex.program_set.programs[0]);
+                    dctx.program_meta =
+                        (meta_idx < ex.program_staging_meta.size())
+                            ? &ex.program_staging_meta[meta_idx]
+                            : nullptr;
+                    dctx.batch_context = ex.batch_context;
+                    dctx.staged_requests =
+                        static_cast<const rt::DeviceRequestDescriptor*>(ex.host_request_staging);
+                    dctx.staged_request_count = 1u;
+                    dctx.device_requests = ex.batch_context_storage.requests.data<rt::DeviceRequestDescriptor>();
+                    dctx.output_sampling_params =
+                        ex.batch_context_storage.output_sampling_params.data<rt::DeviceSamplingParams>();
+                    dctx.device_output_rows =
+                        ex.batch_context_storage.output_rows.data<uint32_t>();
+                    dctx.workspace = ws_base;
+                    dctx.workspace_bytes = ws_bytes;
+                    dctx.scratch = reinterpret_cast<float*>(ws_base + scratch_off);
+                    dctx.scratch_floats = 3145728u;
+                    dctx.decode_attn_partials = ws_base + attn_off;
+                    dctx.decode_attn_partial_bytes = static_cast<uint32_t>(q35::runtime::kDecodeAttnPartialBytes);
+                    dctx.qsa_scores = reinterpret_cast<float*>(ws_base + qsa_base);
+                    dctx.qsa_topk_scores = reinterpret_cast<float*>(
+                        reinterpret_cast<uint8_t*>(dctx.qsa_scores) + score_bytes);
+                    dctx.qsa_topk_indices = reinterpret_cast<int32_t*>(
+                        reinterpret_cast<uint8_t*>(dctx.qsa_topk_scores) + state_bytes);
+                    dctx.moe_persistent_ctrl = ws_base + ctrl_off;
+                    dctx.moe_persistent_ctrl_bytes = kCtrlBytes;
+                    if (qsa_end + exl3_xrot_bytes + exl3_dense_bytes + exl3_accum_bytes < exl3_wspace_end) {
+                        dctx.exl3_xrot = ws_base + qsa_end;
+                        dctx.exl3_xrot_bytes = static_cast<uint32_t>(exl3_xrot_bytes);
+                        dctx.exl3_dense = ws_base + qsa_end + exl3_xrot_bytes;
+                        dctx.exl3_dense_bytes = exl3_dense_bytes;
+                        dctx.exl3_accum = ws_base + qsa_end + exl3_xrot_bytes + exl3_dense_bytes;
+                        dctx.exl3_accum_bytes = exl3_accum_bytes;
+                        dctx.exl3_rowsum = ws_base + qsa_end + exl3_xrot_bytes + exl3_dense_bytes + exl3_accum_bytes;
+                        dctx.exl3_rowsum_bytes = exl3_wspace_end - (qsa_end + exl3_xrot_bytes + exl3_dense_bytes + exl3_accum_bytes);
+                    }
+                    dctx.spec.min_visible_tokens = 2104u;
+                    dctx.spec.max_visible_tokens = 2104u;
+                    dctx.qwen4_35b_cache = &ex.qwen4_35b_megakernel_cache;
+
+                    if (base_prog->plan_scratch_slot != rt::kNoWorkspace &&
+                        base_prog->plan_scratch_slot < base_prog->workspace.ranges.size()) {
+                        const auto& pr = base_prog->workspace.ranges[base_prog->plan_scratch_slot];
+                        if (pr.offset + pr.bytes <= ws_bytes) {
+                            check(hipMemsetAsync(ws_base + pr.offset, 0, pr.bytes, stream) == hipSuccess,
+                                  "zero 1M plan scratch");
+                        }
+                    }
+
+                    size_t last_qsa_sel = base_prog->dispatches.size();
+                    for (size_t di = 0u; di < base_prog->dispatches.size(); ++di) {
+                        if (base_prog->dispatches[di].kernel_id == rt::KernelId::QSA_SELECT) {
+                            last_qsa_sel = di;
+                        }
+                    }
+                    check(last_qsa_sel < base_prog->dispatches.size(), "found layer-39 QSA_SELECT");
+
+                    constexpr size_t kMaskWords = (526u + 31u) / 32u;  // 17 words
+                    constexpr size_t kMaskBytes = kMaskWords * sizeof(uint32_t);
+                    mask_1m.assign(kMaskWords, 0u);
+
+                    if (!enable_mega && last_qsa_sel < base_prog->dispatches.size()) {
+                        auto st1 = shelf::execution::execute_program_range(
+                            *base_prog, dctx, stream, 0u, last_qsa_sel + 1u);
+                        if (!st1.ok()) {
+                            std::fprintf(stderr, "std 1M prefix err: %s\n", st1.message().c_str());
+                        }
+                        check(st1.ok(), "std 1M prefix through layer-39 QSA_SELECT");
+                        auto mask_val = shelf::execution::resolve_host_value(
+                            *base_prog, rt::ValueId{base_prog->dispatches[last_qsa_sel].output_slots[0]}, dctx);
+                        check(mask_val.ok() && mask_val.value().ptr != nullptr, "resolve std 1M mask");
+                        if (mask_val.ok() && mask_val.value().ptr != nullptr) {
+                            check(hipMemcpyAsync(mask_1m.data(), mask_val.value().ptr, kMaskBytes,
+                                                 hipMemcpyDeviceToHost, stream) == hipSuccess,
+                                  "copy std 1M mask");
+                        }
+                        auto st2 = shelf::execution::execute_program_range(
+                            *base_prog, dctx, stream, last_qsa_sel + 1u, base_prog->dispatches.size());
+                        if (!st2.ok()) {
+                            std::fprintf(stderr, "std 1M tail err: %s\n", st2.message().c_str());
+                        }
+                        check(st2.ok(), "std 1M tail");
+                    } else if (enable_mega) {
+                        auto mres = shelf::execution::try_qwen4_35b_megakernel(
+                            "qwen4_moe", *base_prog, dctx, stream);
+                        if (!mres.ok()) {
+                            std::fprintf(stderr, "mega 1M err: %s\n", mres.status().message().c_str());
+                        } else if (!mres.value()) {
+                            std::fprintf(stderr, "mega 1M returned false\n");
+                        }
+                        check(mres.ok() && mres.value(), "mega 1M direct run");
+                        check(shelf::execution::copy_qwen4_35b_megakernel_last_block_mask(
+                                  ex.qwen4_35b_megakernel_cache, mask_1m.data(), kMaskBytes, stream).ok(),
+                              "copy mega 1M mask");
+                    }
+                    check(hipStreamSynchronize(stream) == hipSuccess, "sync 1M direct step");
+
+                    uint32_t err_host = 0u;
+                    check(hipMemcpy(&err_host, ex.execution_status.data<uint32_t>(), sizeof(uint32_t),
+                                    hipMemcpyDeviceToHost) == hipSuccess,
+                          "copy 1M status word");
+                    check(err_host == 0u, "1M direct step error_word == COMPLETE");
+
+                    logits_1m.resize(kVocab);
+                    check(hipMemcpy(logits_1m.data(), ex.logits.data<float>(),
+                                    kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                          "copy 1M logits");
+
+                    const auto& qsa_view = ex.host_model_state.qsa;
+                    block_525_1m.resize(10u * 128u);
+                    for (uint32_t l = 0u; l < 10u; ++l) {
+                        const shelf::bf16_t* src = qsa_view.pooled_base +
+                            static_cast<size_t>(seq1m_slot) * qsa_view.pooled_slot_stride +
+                            static_cast<size_t>(l) * qsa_view.pooled_layer_stride +
+                            static_cast<size_t>(525u) * 128u;
+                        check(hipMemcpy(block_525_1m.data() + static_cast<size_t>(l) * 128u, src,
+                                        128u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                              "copy 1M pooled block 525");
+                    }
+                }
+            }
+        }
+
+        if (seq_1m.ok()) (void)st::release_paged_sequence_state(seq_1m.value(), stream);
+        check(q35::executor_shutdown(ex).ok(), "long-ctx executor_shutdown");
+        unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    };
+
+    std::vector<float> ref_e2e, mega_e2e, ref_1m, mega_1m;
+    std::vector<uint16_t> ref_pooled, mega_pooled;
+    std::vector<uint32_t> ref_mask, mega_mask;
+    run_long(false, ref_e2e, ref_1m, ref_pooled, ref_mask);
+    run_long(true, mega_e2e, mega_1m, mega_pooled, mega_mask);
+
+    check(ref_e2e.size() == kVocab && mega_e2e.size() == kVocab, "E2E >512 blocks logits size");
+    if (ref_e2e.size() == kVocab && mega_e2e.size() == kVocab) {
+        double max_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        uint32_t arg_ref = 0u, arg_mega = 0u;
+        for (size_t i = 0u; i < kVocab; ++i) {
+            const float a = ref_e2e[i], b = mega_e2e[i];
+            max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+            dot += double(a) * double(b);
+            na += double(a) * double(a);
+            nb += double(b) * double(b);
+            if (a > ref_e2e[arg_ref]) arg_ref = static_cast<uint32_t>(i);
+            if (b > mega_e2e[arg_mega]) arg_mega = static_cast<uint32_t>(i);
+        }
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+        std::printf("[qsa_over_512_blocks=526 e2e] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
+                    cos_sim, max_abs, arg_ref, arg_mega);
+        check(cos_sim >= 0.9998 && max_abs <= 0.05 && arg_ref == arg_mega,
+              "E2E >512 QSA blocks decode logits + top1 match");
+    }
+
+    // Rev3 #4: verify bit-for-bit QSA block_mask (512 selected of 526), pooled K[525], and logits at actual row_positions=1,048,572.
+    check(!ref_mask.empty() && ref_mask.size() == mega_mask.size(), "1M QSA mask captured");
+    if (!ref_mask.empty() && ref_mask.size() == mega_mask.size()) {
+        uint32_t ref_ones = 0u, mega_ones = 0u, diff_bits = 0u;
+        for (uint32_t b = 0u; b < 526u; ++b) {
+            const uint32_t rbit = (ref_mask[b >> 5u] >> (b & 31u)) & 1u;
+            const uint32_t mbit = (mega_mask[b >> 5u] >> (b & 31u)) & 1u;
+            ref_ones += rbit;
+            mega_ones += mbit;
+            if (rbit != mbit) ++diff_bits;
+        }
+        std::printf("[qsa_long_ctx row_pos=%u mask] blocks=526 ref_sel=%u mega_sel=%u diff_bits=%u\n",
+                    kLongQsaPos, ref_ones, mega_ones, diff_bits);
+        check(ref_ones == 512u && mega_ones == 512u && diff_bits == 0u,
+              "QSA block_mask (512 selected of 526) matches bit-for-bit at row_positions=1048572");
+    }
+
+    check(ref_pooled.size() == 10u * 128u && mega_pooled.size() == 10u * 128u,
+          "long-ctx pooled block 525 captured at row_positions=1048572");
+    if (ref_pooled.size() == mega_pooled.size() && !ref_pooled.empty()) {
+        double max_p = 0.0, pdot = 0.0, pna = 0.0, pnb = 0.0;
+        for (size_t i = 0u; i < ref_pooled.size(); ++i) {
+            const float a = __bfloat162float(__ushort_as_bfloat16(ref_pooled[i]));
+            const float b = __bfloat162float(__ushort_as_bfloat16(mega_pooled[i]));
+            max_p = std::max(max_p, std::abs(double(a) - double(b)));
+            pdot += double(a) * double(b);
+            pna += double(a) * double(a);
+            pnb += double(b) * double(b);
+        }
+        const double pcos = (pna > 0.0 && pnb > 0.0) ? pdot / (std::sqrt(pna) * std::sqrt(pnb)) : 0.0;
+        std::printf("[qsa_long_ctx row_pos=%u pooled_525] cos=%.8f max_abs=%.6f\n",
+                    kLongQsaPos, pcos, max_p);
+        check(pcos >= 0.9998 && max_p <= 0.1,
+              "long-ctx pooled K RoPE at row_positions=1048572 matches reference");
+    }
+
+    check(ref_1m.size() == kVocab && mega_1m.size() == kVocab, "1M row_positions logits size");
+    if (ref_1m.size() == kVocab && mega_1m.size() == kVocab) {
+        double max_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        uint32_t arg_ref = 0u, arg_mega = 0u;
+        for (size_t i = 0u; i < kVocab; ++i) {
+            const float a = ref_1m[i], b = mega_1m[i];
+            max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+            dot += double(a) * double(b);
+            na += double(a) * double(a);
+            nb += double(b) * double(b);
+            if (a > ref_1m[arg_ref]) arg_ref = static_cast<uint32_t>(i);
+            if (b > mega_1m[arg_mega]) arg_mega = static_cast<uint32_t>(i);
+        }
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+        std::printf("[qsa_long_ctx row_pos=%u logits] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
+                    kLongQsaPos, cos_sim, max_abs, arg_ref, arg_mega);
+        check(cos_sim >= 0.9998 && max_abs <= 0.05 && arg_ref == arg_mega,
+              "long-ctx row_positions=1048572 decode logits + top1 match reference");
+    }
+}
+
+void test_int8_w32_embed_tokens_fallback(hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = kMaxSeq / kPageTokens;
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "int8_w32 fallback arena");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(2026u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+    weights.embed_tokens = make_int8_w32_matrix_gpu(arena, kVocab, cfg.hidden_size, rng);
+
+    q4::Qwen4ExpLowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    auto lowered = q4::lower_qwen4exp_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "int8_w32 fallback lower");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    auto run_once = [&](bool mega_env, std::vector<float>& logits_out, uint64_t& launches_out) {
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", mega_env ? "1" : "0", 1);
+        setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
+        auto slots = st::SequenceSlotPool::create(arena, 2u, kPages);
+        auto gdn = st::GdnStatePool::create(arena, 2u, gdn_layout);
+        auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 10u, 2u, 256u,
+                                          shelf::kernel::KVCacheDType::BF16, {});
+        auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq.ok(), "int8_w32 fallback seq");
+
+        q35::ExecutorModelInput input;
+        input.model.config = &cfg;
+        input.model.embed_tokens = &weights.embed_tokens;
+        input.lowered = lowered.value();
+        input.uses_qsa_state = true;
+        input.qsa_layers = 10u;
+        input.qsa_head_dim = 128u;
+        input.qsa_max_blocks = kMaxSeq / 4u;
+        input.qsa_compress_ratio = 4u;
+        input.uses_ple_conv_state = true;
+        input.ple_conv_layers = 1u;
+        input.ple_conv_channels = 4u * 2048u;
+
+        q35::ExecutorConfig ec;
+        ec.max_batch_rows = 8u;
+        ec.max_scheduled_requests = 1u;
+        ec.max_scheduled_output_rows = 1u;
+        ec.max_context_tokens = kMaxSeq;
+        ec.external_hidden_input = true;
+        ec.external_hidden_width = 2048u;
+
+        auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                           kv.value(), arena, ec);
+        if (!ex_res.ok()) {
+            std::fprintf(stderr, "int8_w32 create_executor err: %s\n", ex_res.status().message().c_str());
+        }
+        check(ex_res.ok(), "int8_w32 create_executor");
+        if (!ex_res.ok()) return;
+        q35::Executor ex = ex_res.release();
+        ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
+            out.assign(static_cast<size_t>(b.num_tokens) * 2048u, shelf::bf16_t{0});
+            return shelf::Status::make_ok();
+        };
+
+        std::vector<rt::ScheduledRequest> reqs;
+        check(q35::execute_batch(ex, make_batch(seq.value(), reqs, {11, 27, 45, 89}), stream).ok(),
+              "int8_w32 prefill");
+        shelf::execution::perf_stats_reset();
+        auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, {105}), stream);
+        check(dr.ok(), "int8_w32 B=1 decode");
+        check(hipStreamSynchronize(stream) == hipSuccess, "int8_w32 sync");
+        launches_out = shelf::execution::perf_stats_instance().physical_kernel_launches;
+        if (dr.ok()) {
+            logits_out.resize(kVocab);
+            check(hipMemcpy(logits_out.data(), dr.value().logits.data(),
+                            kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                  "int8_w32 copy logits");
+        }
+        (void)st::release_paged_sequence_state(seq.value(), stream);
+        (void)q35::executor_shutdown(ex);
+    };
+
+    std::vector<float> ref_l, mega_l;
+    uint64_t ref_launches = 0u, mega_launches = 0u;
+    run_once(false, ref_l, ref_launches);
+    run_once(true, mega_l, mega_launches);
+    check(mega_launches > 500u && ref_launches > 500u,
+          "Int8W32 embed_tokens falls back to standard path (>500 launches) even when megakernel enabled");
+    check(ref_l.size() == kVocab && mega_l.size() == kVocab, "Int8W32 logits size");
+    if (ref_l.size() == kVocab && mega_l.size() == kVocab) {
+        double max_abs = 0.0;
+        bool finite = true;
+        for (size_t i = 0u; i < kVocab; ++i) {
+            if (!std::isfinite(ref_l[i]) || !std::isfinite(mega_l[i])) finite = false;
+            max_abs = std::max(max_abs, std::abs(double(ref_l[i]) - double(mega_l[i])));
+        }
+        check(finite && max_abs == 0.0,
+              "Int8W32 embed_tokens fallback output matches standard path bit-for-bit");
+    }
+    unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    unsetenv("SHELF_QWEN35_PERF_STATS");
+}
+
+}  // namespace
+
+int main() {
+    setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
+    std::printf("=== Qwen4-35B-A3B B=1 Decode Megakernel (GPU Parity & Launch Reduction) ===\n");
+    int devices = 0;
+    if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
+        std::printf("SKIP: no HIP device\n");
+        return 77;
+    }
+    check(hipSetDevice(0) == hipSuccess, "hipSetDevice(0)");
+    check(shelf::kernel::qwen4_35b_megakernel_supported(),
+          "qwen4_35b_megakernel_supported on gfx1201");
+
+    test_eligibility_contract();
+
+    hipStream_t stream = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess, "hipStreamCreateWithFlags");
+
+    test_contract_fallbacks_result_and_vram_cleanup(stream);
+    test_wide_hidden_and_tap_rejection(stream);
+    test_invalid_token_id_bounds(stream);
+    test_int8_w32_embed_tokens_fallback(stream);
+    test_qsa_long_context_rope_and_over_512_blocks(stream);
+
+    run_parity_suite("EXL3-4.0bpw + BF16-KV", 4u, false,
+                     shelf::kernel::KVCacheDType::BF16, {}, true, stream);
+    run_parity_suite("EXL3-4.0bpw + BF16-KV + eps=1e-4", 4u, false,
+                     shelf::kernel::KVCacheDType::BF16, {}, false, stream,
+                     false, 1.0f, false, 1e-4f);
+    run_parity_suite("EXL3-mixed-grouped + BF16-KV", 4u, false,
+                     shelf::kernel::KVCacheDType::BF16, {}, false, stream, true, 1.0f, false);
+    run_parity_suite("QSA-rope-factor-1.15 + alt-rope-pos + BF16-KV", 4u, false,
+                     shelf::kernel::KVCacheDType::BF16, {}, false, stream, false, 1.15f, true);
+    run_parity_suite("EXL3-3.5bpw + ROTG4-k4v4", 3u, true,
+                     shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, false, stream);
+    run_parity_suite("EXL3-3.5bpw + ROTG4-k5v4", 3u, true,
+                     shelf::kernel::KVCacheDType::ROTG4, {5u, 4u, 16u}, false, stream);
+
+    check(hipStreamDestroy(stream) == hipSuccess, "hipStreamDestroy");
+    std::printf("%s (failures=%d)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

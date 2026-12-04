@@ -22,6 +22,8 @@ Result<PipelineStageModelBuilder> select_pipeline_stage_model(const std::string&
         return Status::unsupported("hunyuan_v1_dense: runtime path is not connected", __FILE__, __LINE__);
     if (family.value() == ModelFamily::Plamo3)
         return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
+    if (family.value() == ModelFamily::Qwen4Moe)
+        return Status::unsupported("qwen4_moe FP8: pipeline parallel is not connected", __FILE__, __LINE__);
     if (family.value() == ModelFamily::Qwen4Exp)
         return &shelf::qwen4exp::build_pipeline_stage_model;
     if (family.value() == ModelFamily::Moe)

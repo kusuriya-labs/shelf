@@ -485,57 +485,62 @@ Result<QuantizedManifest> parse_quantized_manifest_v4(const std::string& json) {
     if (!j.is_object()) {
         return Status::invalid_argument("bad quantized manifest: not an object", __FILE__, __LINE__);
     }
-    QuantizedManifest m;
-    m.format = j.value("format", std::string());
-    if (m.format != kQuantizedSafetensorsFormat) {
-        return Status::invalid_argument("unsupported quantized format", __FILE__, __LINE__);
-    }
-    m.format_version = j.value("format_version", 0u);
-    if (m.format_version != kQuantizedSafetensorsFormatVersion) {
-        return Status::invalid_argument("unsupported quantized format_version", __FILE__, __LINE__);
-    }
-    m.architecture = j.value("architecture", std::string());
-    m.preset = j.value("preset", std::string());
-    m.scope = j.value("scope", std::string());
-    m.source_dtype = j.value("source_dtype", std::string());
-    m.source_model_fingerprint = j.value("source_model_fingerprint", std::string());
-    m.logical_parameter_count = j.value("logical_parameter_count", 0u);
-    m.payload_bytes = j.value("payload_bytes", 0u);
-    m.padding_bytes = j.value("padding_bytes", 0u);
-    m.effective_payload_bpw = j.value("effective_payload_bpw", 0.0);
-    if (j.contains("aliases") && j["aliases"].is_object()) {
-        for (auto it = j["aliases"].begin(); it != j["aliases"].end(); ++it) {
-            m.aliases[it.key()] = it.value().get<std::string>();
+    try {
+        QuantizedManifest m;
+        m.format = j.value("format", std::string());
+        if (m.format != kQuantizedSafetensorsFormat) {
+            return Status::invalid_argument("unsupported quantized format", __FILE__, __LINE__);
         }
-    }
-    if (j.contains("imatrix") && j["imatrix"].is_object()) {
-        QuantizedImatrixMetadata im;
-        const nlohmann::json& ij = j["imatrix"];
-        im.enabled = ij.value("enabled", false);
-        im.policy = ij.value("policy", std::string());
-        im.sha256 = ij.value("sha256", std::string());
-        im.model_fingerprint = ij.value("model_fingerprint", std::string());
-        im.corpus_sha256 = ij.value("corpus_sha256", std::string());
-        if (ij.contains("coverage") && ij["coverage"].is_object()) {
-            im.required = ij["coverage"].value("required", 0u);
-            im.matched = ij["coverage"].value("matched", 0u);
+        m.format_version = j.value("format_version", 0u);
+        if (m.format_version != kQuantizedSafetensorsFormatVersion) {
+            return Status::invalid_argument("unsupported quantized format_version", __FILE__, __LINE__);
         }
-        m.imatrix = im;
+        m.architecture = j.value("architecture", std::string());
+        m.preset = j.value("preset", std::string());
+        m.scope = j.value("scope", std::string());
+        m.source_dtype = j.value("source_dtype", std::string());
+        m.source_model_fingerprint = j.value("source_model_fingerprint", std::string());
+        m.logical_parameter_count = j.value("logical_parameter_count", 0u);
+        m.payload_bytes = j.value("payload_bytes", 0u);
+        m.padding_bytes = j.value("padding_bytes", 0u);
+        m.effective_payload_bpw = j.value("effective_payload_bpw", 0.0);
+        if (j.contains("aliases") && j["aliases"].is_object()) {
+            for (auto it = j["aliases"].begin(); it != j["aliases"].end(); ++it) {
+                m.aliases[it.key()] = it.value().get<std::string>();
+            }
+        }
+        if (j.contains("imatrix") && j["imatrix"].is_object()) {
+            QuantizedImatrixMetadata im;
+            const nlohmann::json& ij = j["imatrix"];
+            im.enabled = ij.value("enabled", false);
+            im.policy = ij.value("policy", std::string());
+            im.sha256 = ij.value("sha256", std::string());
+            im.model_fingerprint = ij.value("model_fingerprint", std::string());
+            im.corpus_sha256 = ij.value("corpus_sha256", std::string());
+            if (ij.contains("coverage") && ij["coverage"].is_object()) {
+                im.required = ij["coverage"].value("required", 0u);
+                im.matched = ij["coverage"].value("matched", 0u);
+            }
+            m.imatrix = im;
+        }
+        if (!j.contains("tensors") || !j["tensors"].is_object()) {
+            return Status::invalid_argument("quantized manifest missing tensors", __FILE__, __LINE__);
+        }
+        for (auto it = j["tensors"].begin(); it != j["tensors"].end(); ++it) {
+            Result<QuantizedTensorDescriptor> desc = descriptor_from_v4(it.value());
+            if (!desc.ok()) return desc.status();
+            Status contract = shelf::quantization::validate_quantized_tensor(desc.value());
+            if (!contract.ok()) return contract;
+            QuantizedTensorMetadata meta;
+            Status normalized = normalize_descriptor(desc.value(), meta);
+            if (!normalized.ok()) return normalized;
+            m.tensors[it.key()] = std::move(meta);
+        }
+        return m;
+    } catch (const nlohmann::json::exception& e) {
+        return Status::invalid_argument(
+            ("bad quantized manifest: " + std::string(e.what())).c_str(), __FILE__, __LINE__);
     }
-    if (!j.contains("tensors") || !j["tensors"].is_object()) {
-        return Status::invalid_argument("quantized manifest missing tensors", __FILE__, __LINE__);
-    }
-    for (auto it = j["tensors"].begin(); it != j["tensors"].end(); ++it) {
-        Result<QuantizedTensorDescriptor> desc = descriptor_from_v4(it.value());
-        if (!desc.ok()) return desc.status();
-        Status contract = shelf::quantization::validate_quantized_tensor(desc.value());
-        if (!contract.ok()) return contract;
-        QuantizedTensorMetadata meta;
-        Status normalized = normalize_descriptor(desc.value(), meta);
-        if (!normalized.ok()) return normalized;
-        m.tensors[it.key()] = std::move(meta);
-    }
-    return m;
 }
 
 Result<std::string> serialize_quantized_manifest_v4(const QuantizedManifest& m) {

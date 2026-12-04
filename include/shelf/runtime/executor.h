@@ -319,6 +319,15 @@ struct GraphCacheSlot {
     uint32_t sampling_top_k = 0;
     uint32_t attention_plan_key = 0;
     bool plamo_megakernel = false;
+    bool qwen4_35b_megakernel = false;
+    uint64_t qwen4_35b_program_fingerprint = 0;
+    uint32_t plan_scratch_slot = ::shelf::runtime::kNoWorkspace;
+    size_t workspace_total_bytes = 0;
+    size_t workspace_range_count = 0;
+    const void* workspace_ptr = nullptr;
+    uint64_t workspace_bytes = 0;
+    uint64_t plan_scratch_range_offset = 0;
+    uint64_t plan_scratch_range_bytes = 0;
     uint8_t exec_role = 0;
     uint8_t has_spec_history = 0;
     uint8_t has_token_bitmask = 0;
@@ -433,6 +442,7 @@ struct Executor {
     size_t host_token_graph_staging_bytes = 0;
     ::shelf::runtime::DeviceBatchContext* host_ctx_graph_staging = nullptr;
     bool graph_failed = false;
+    ::shelf::execution::Qwen4_35bMegakernelCache* qwen4_35b_megakernel_cache = nullptr;
 
     gpu::Tensor input_ids;
     gpu::Tensor loop_think_state;

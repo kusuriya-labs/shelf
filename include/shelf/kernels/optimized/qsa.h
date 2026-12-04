@@ -10,6 +10,8 @@
 
 namespace shelf::kernel {
 
+inline constexpr float kQsaKeyCacheEps = 1e-6f;
+
 // QSA key pooling: every compress_ratio complete raw keys become one block key.
 // out[b, d] = rmsnorm(mean_t raw[b*cr+t, d], 1 + weight[d]).
 struct QsaPoolArgs {
@@ -20,7 +22,7 @@ struct QsaPoolArgs {
     uint32_t blocks = 0;
     uint32_t head_dim = 0;
     uint32_t compress_ratio = 0;
-    float eps = 1e-6f;
+    float eps = kQsaKeyCacheEps;
 };
 
 inline constexpr uint32_t kQsaHeadDim = 128u;
@@ -194,7 +196,7 @@ struct QsaKeyCacheArgs {
     float theta = 10000000.0f;
     float position_scale = 1.0f;
     const double* inv_freq = nullptr;
-    float eps = 1e-6f;
+    float eps = kQsaKeyCacheEps;
 };
 
 
@@ -238,7 +240,7 @@ struct QsaKeyCacheBatchArgs {
     float theta = 10000000.0f;
     float position_scale = 1.0f;
     const double* inv_freq = nullptr;
-    float eps = 1e-6f;
+    float eps = kQsaKeyCacheEps;
 };
 
 

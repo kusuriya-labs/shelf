@@ -14,6 +14,7 @@
 
 namespace shelf::execution {
 class CpuMoe;
+struct Qwen4_35bMegakernelCache;
 
 
 constexpr uint64_t kDecodeAttnPartialBytes = 32u * 1024u * 1024u;
@@ -229,6 +230,7 @@ struct HostExecutionContext {
     ::shelf::state::GdnStatePoolDeviceView prefix_capture_gdn{};
     ::shelf::state::QsaKeyStatePoolDeviceView prefix_capture_qsa{};
     ::shelf::kernel::PleConvStateView prefix_capture_ple_conv{};
+    Qwen4_35bMegakernelCache** qwen4_35b_cache = nullptr;
 
     const ::shelf::runtime::WeightSlot* device_weight_table() const {
         return device_weights != nullptr ? device_weights : weights;
@@ -245,6 +247,10 @@ Status execute_program(
 // leaves the counters zero, which is what lets every layer of one run share a single scratch.
 // The owner of a program run calls this once, before it chooses an execution path, so a
 // multi-rank run cannot take a path that skips it.
+Status validate_program_plan_scratch(
+    const ::shelf::runtime::Program& program,
+    const HostExecutionContext& ctx);
+
 Status prepare_program_run(
     const ::shelf::runtime::Program& program,
     HostExecutionContext& ctx,

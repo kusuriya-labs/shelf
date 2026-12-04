@@ -8,6 +8,7 @@
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
 #include <shelf/inference/execution/plamo3_megakernel.h>
+#include <shelf/inference/execution/qwen4_35b_megakernel.h>
 #include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/kernels/optimized/attention/rope.h>
 #include <cstdlib>
@@ -212,8 +213,17 @@ Status build_host_execution_context(
     ctx.rope_positions = options.rope_positions;
     ctx.model_state = executor.host_model_state;
     ctx.cpu_moe = executor.cpu_moe.get();
+    if (program.weight_slot_count > executor.host_weight_slots.size()) {
+        return Status::invalid_state(
+            "program weight_slot_count exceeds host weight slots", __FILE__, __LINE__);
+    }
+    if (program.parameter_slot_count > executor.host_parameter_slots.size()) {
+        return Status::invalid_state(
+            "program parameter_slot_count exceeds host parameter slots", __FILE__, __LINE__);
+    }
     ctx.weights = executor.host_weight_slots.data();
     ctx.device_weights = executor.host_weight_table;
+    ctx.qwen4_35b_cache = &executor.qwen4_35b_megakernel_cache;
     ctx.weight_count = program.weight_slot_count;
     ctx.parameters = executor.host_parameter_table;
     ctx.parameter_count = program.parameter_slot_count;
@@ -558,6 +568,11 @@ Status launch_program_run(
         bool launched = false;
         if (!dump_layers && executor.model.config->declared_model_type == "plamo3") {
             auto result = ::shelf::execution::try_plamo3_megakernel(program, ctx, stream);
+            if (!result.ok()) return result.status();
+            launched = result.value();
+        } else if (!dump_layers) {
+            auto result = ::shelf::execution::try_qwen4_35b_megakernel(
+                executor.model.config->declared_model_type, program, ctx, stream);
             if (!result.ok()) return result.status();
             launched = result.value();
         }
@@ -1253,6 +1268,57 @@ Result<PendingBatch> submit_co_batch(
         const char* env = std::getenv("SHELF_QSA_HIP_GRAPH");
         return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
     }();
+    const bool qwen4_35b_batch_eligible =
+        executor.config.target_hidden_tap_count == 0u &&
+        ::shelf::execution::qwen4_35b_megakernel_eligible(
+            executor.model.config->declared_model_type, ctx);
+    uint64_t graph_qwen4_35b_fingerprint = 0u;
+    bool graph_qwen4_35b_megakernel = false;
+    if (qwen4_35b_batch_eligible && program != nullptr) {
+        graph_qwen4_35b_fingerprint =
+            ::shelf::execution::qwen4_35b_megakernel_program_fingerprint(*program, ctx);
+        graph_qwen4_35b_megakernel =
+            ::shelf::execution::qwen4_35b_megakernel_graph_compatible(
+                executor.model.config->declared_model_type, *program, ctx,
+                graph_qwen4_35b_fingerprint);
+    }
+    const Status live_plan_scratch_status =
+        ::shelf::execution::validate_program_plan_scratch(*program, ctx);
+    uint64_t live_plan_scratch_offset = 0u;
+    uint64_t live_plan_scratch_bytes = 0u;
+    if (live_plan_scratch_status.ok() &&
+        program->plan_scratch_slot != ::shelf::runtime::kNoWorkspace &&
+        program->plan_scratch_slot < program->workspace.ranges.size()) {
+        const auto& r = program->workspace.ranges[program->plan_scratch_slot];
+        live_plan_scratch_offset = r.offset;
+        live_plan_scratch_bytes = r.bytes;
+    }
+#ifdef SHELF_HIP_GRAPH
+    if (graph_slot_idx >= 0) {
+        const uint32_t verify_shape = N == 4u ? 0u : N == 8u ? 1u : N == 10u ? 2u : 3u;
+        const uint32_t verify_slot = 2u * verify_shape + (prep.num_stochastic_outputs != 0u);
+        GraphCacheSlot* gslot_check = dflash_verify
+            ? &executor.dflash_verify_graph_cache[verify_slot]
+            : &executor.graph_cache[graph_slot_idx];
+        const bool workspace_changed =
+            !live_plan_scratch_status.ok() ||
+            gslot_check->plan_scratch_slot != program->plan_scratch_slot ||
+            gslot_check->workspace_total_bytes != program->workspace.total_bytes ||
+            gslot_check->workspace_range_count != program->workspace.ranges.size() ||
+            gslot_check->workspace_ptr != ctx.workspace ||
+            gslot_check->workspace_bytes != ctx.workspace_bytes ||
+            gslot_check->plan_scratch_range_offset != live_plan_scratch_offset ||
+            gslot_check->plan_scratch_range_bytes != live_plan_scratch_bytes;
+        if (gslot_check->valid &&
+            (workspace_changed ||
+             (gslot_check->qwen4_35b_megakernel &&
+              (!graph_qwen4_35b_megakernel ||
+               gslot_check->qwen4_35b_program_fingerprint != graph_qwen4_35b_fingerprint)))) {
+            shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(gslot_check->exec));
+            *gslot_check = GraphCacheSlot{};
+        }
+    }
+#endif
     const bool graph_eligible =
         !executor.graph_failed &&
         capture_count == 0u &&
@@ -1266,7 +1332,7 @@ Result<PendingBatch> submit_co_batch(
         N > 0 &&
         graph_slot_idx >= 0 &&
         executor.value_trace == nullptr &&
-        (!executor.external_input_preparer || ctx.cpu_moe) &&
+        (!executor.external_input_preparer || ctx.cpu_moe || graph_qwen4_35b_megakernel) &&
         !spec_verify_without_history &&
         graph_tree_supported &&
         dflash_verify_rows_supported &&
@@ -1478,6 +1544,14 @@ Result<PendingBatch> submit_co_batch(
             GraphCacheSlot* gslot = dflash_verify
                 ? &executor.dflash_verify_graph_cache[verify_slot]
                 : &executor.graph_cache[gslot_idx];
+            if (!live_plan_scratch_status.ok()) {
+                if (gslot->valid) {
+                    shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(gslot->exec));
+                    *gslot = GraphCacheSlot{};
+                }
+                shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
+                return on_error(live_plan_scratch_status);
+            }
             if (gslot->valid && gslot->token_count == N &&
                 gslot->num_outputs == prep.num_outputs &&
                 gslot->num_sampled == prep.num_sampled_outputs &&
@@ -1485,6 +1559,16 @@ Result<PendingBatch> submit_co_batch(
                 gslot->sampling_top_k == sampling_top_k &&
                 gslot->attention_plan_key == attention_plan_key &&
                 gslot->plamo_megakernel == graph_plamo_megakernel &&
+                gslot->qwen4_35b_megakernel == graph_qwen4_35b_megakernel &&
+                (!graph_qwen4_35b_megakernel ||
+                 gslot->qwen4_35b_program_fingerprint == graph_qwen4_35b_fingerprint) &&
+                gslot->plan_scratch_slot == program->plan_scratch_slot &&
+                gslot->workspace_total_bytes == program->workspace.total_bytes &&
+                gslot->workspace_range_count == program->workspace.ranges.size() &&
+                gslot->workspace_ptr == ctx.workspace &&
+                gslot->workspace_bytes == ctx.workspace_bytes &&
+                gslot->plan_scratch_range_offset == live_plan_scratch_offset &&
+                gslot->plan_scratch_range_bytes == live_plan_scratch_bytes &&
                 gslot->exec_role == graph_exec_role &&
                 gslot->has_spec_history == graph_has_spec_history &&
                 gslot->has_token_bitmask == static_cast<uint8_t>(prep.has_token_bitmask) &&
@@ -1565,6 +1649,16 @@ Result<PendingBatch> submit_co_batch(
                             gslot->sampling_top_k = sampling_top_k;
                             gslot->attention_plan_key = attention_plan_key;
                             gslot->plamo_megakernel = graph_plamo_megakernel;
+                            gslot->qwen4_35b_megakernel = graph_qwen4_35b_megakernel;
+                            gslot->qwen4_35b_program_fingerprint =
+                                graph_qwen4_35b_megakernel ? graph_qwen4_35b_fingerprint : 0u;
+                            gslot->plan_scratch_slot = program->plan_scratch_slot;
+                            gslot->workspace_total_bytes = program->workspace.total_bytes;
+                            gslot->workspace_range_count = program->workspace.ranges.size();
+                            gslot->workspace_ptr = ctx.workspace;
+                            gslot->workspace_bytes = ctx.workspace_bytes;
+                            gslot->plan_scratch_range_offset = live_plan_scratch_offset;
+                            gslot->plan_scratch_range_bytes = live_plan_scratch_bytes;
                             gslot->exec_role = graph_exec_role;
                             gslot->has_spec_history = graph_has_spec_history;
                             gslot->has_token_bitmask = static_cast<uint8_t>(prep.has_token_bitmask);
@@ -1735,6 +1829,7 @@ Executor::Executor(Executor&& other) noexcept
       host_token_graph_staging_bytes(other.host_token_graph_staging_bytes),
       host_ctx_graph_staging(other.host_ctx_graph_staging),
       graph_failed(other.graph_failed),
+      qwen4_35b_megakernel_cache(other.qwen4_35b_megakernel_cache),
       input_ids(std::move(other.input_ids)),
       loop_think_state(std::move(other.loop_think_state)),
       loop_think_mask(std::move(other.loop_think_mask)),
@@ -1801,6 +1896,7 @@ Executor::Executor(Executor&& other) noexcept
     other.host_token_graph_staging_bytes = 0;
     other.host_ctx_graph_staging = nullptr;
     other.graph_failed = false;
+    other.qwen4_35b_megakernel_cache = nullptr;
     other.execution_status = gpu::Tensor{};
     other.execution_workspace = gpu::Tensor{};
     other.model = RuntimeModelView{};
@@ -1912,6 +2008,8 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         host_token_graph_staging_bytes = other.host_token_graph_staging_bytes;
         host_ctx_graph_staging = other.host_ctx_graph_staging;
         graph_failed = other.graph_failed;
+        qwen4_35b_megakernel_cache = other.qwen4_35b_megakernel_cache;
+        other.qwen4_35b_megakernel_cache = nullptr;
         execution_status = std::move(other.execution_status);
         execution_workspace = std::move(other.execution_workspace);
         input_ids = std::move(other.input_ids);
@@ -2121,6 +2219,14 @@ Status executor_shutdown(Executor& ex) noexcept {
     }
     ex.tp_segment_graphs.clear();
 #endif
+    if (ex.qwen4_35b_megakernel_cache != nullptr) {
+        const Status cache_st = ::shelf::execution::destroy_qwen4_35b_megakernel_cache(
+            ex.qwen4_35b_megakernel_cache);
+        if (first_error.ok() && !cache_st.ok()) {
+            first_error = cache_st;
+        }
+        ex.qwen4_35b_megakernel_cache = nullptr;
+    }
     if (ex.graph_token_bitmask_staging != nullptr) {
         const hipError_t err = hipFree(ex.graph_token_bitmask_staging);
         if (first_error.ok() && err != hipSuccess)

@@ -1912,12 +1912,14 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
         ep_rank = 0u;
     }
     if (expert_tp_size == 0u) expert_tp_size = tp_size;
-    if (expert_tp_size == 0u || expert_tp_size > 4u ||
-        (512u % expert_tp_size) != 0u) {
+    if ((expert_tp_size != 1u && expert_tp_size != 2u && expert_tp_size != 4u) ||
+        (config.ffn.num_experts % expert_tp_size) != 0u) {
         return Status::unsupported("Qwen4Exp expert TP supports 1, 2 or 4", __FILE__,
                                    __LINE__);
     }
-    if (ep_size != 0u && (ep_size > 4u || (512u % ep_size) != 0u)) {
+    if (ep_size != 0u &&
+        ((ep_size != 1u && ep_size != 2u && ep_size != 4u) ||
+         (config.ffn.num_experts % ep_size) != 0u)) {
         return Status::unsupported("Qwen4Exp validation supports ep_size 1, 2 or 4", __FILE__,
                                    __LINE__);
     }
@@ -1925,7 +1927,7 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
         return Status::invalid_argument("Qwen4Exp validation ep_rank out of range", __FILE__,
                                         __LINE__);
     }
-    if (tp_size == 0u || tp_size > 4u || (512u % tp_size) != 0u) {
+    if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
         return Status::unsupported("Qwen4Exp validation supports tp_size 1, 2 or 4", __FILE__,
                                    __LINE__);
     }

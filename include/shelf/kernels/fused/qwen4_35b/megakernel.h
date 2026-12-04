@@ -1,0 +1,261 @@
+#pragma once
+
+#include <shelf/core/memory/types.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/qsa_state_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/kv_types.h>
+#include <shelf/runtime/program/program.h>
+
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace shelf::kernel {
+
+inline constexpr uint32_t kQwen4_35bGrid = 64u;
+inline constexpr uint32_t kQwen4_35bThreads = 256u;
+inline constexpr uint32_t kQwen4_35bLayers = 40u;
+inline constexpr uint32_t kQwen4_35bHidden = 2048u;
+inline constexpr uint32_t kQwen4_35bHc = 4u;
+inline constexpr uint32_t kQwen4_35bWidth = kQwen4_35bHc * kQwen4_35bHidden;
+inline constexpr uint32_t kQwen4_35bLowrank = 256u;
+inline constexpr uint32_t kQwen4_35bExperts = 256u;
+inline constexpr uint32_t kQwen4_35bTopK = 8u;
+inline constexpr uint32_t kQwen4_35bMoeInter = 512u;
+inline constexpr uint32_t kQwen4_35bSharedInter = 512u;
+
+inline constexpr uint32_t kQwen4_35bGdnKeyHeads = 16u;
+inline constexpr uint32_t kQwen4_35bGdnValHeads = 32u;
+inline constexpr uint32_t kQwen4_35bGdnHeadDim = 128u;
+inline constexpr uint32_t kQwen4_35bGdnKeyFeat = kQwen4_35bGdnKeyHeads * kQwen4_35bGdnHeadDim;
+inline constexpr uint32_t kQwen4_35bGdnValFeat = kQwen4_35bGdnValHeads * kQwen4_35bGdnHeadDim;
+inline constexpr uint32_t kQwen4_35bGdnConvDim =
+    2u * kQwen4_35bGdnKeyFeat + kQwen4_35bGdnValFeat;
+
+inline constexpr uint32_t kQwen4_35bQHeads = 16u;
+inline constexpr uint32_t kQwen4_35bKvHeads = 2u;
+inline constexpr uint32_t kQwen4_35bHeadDim = 256u;
+inline constexpr uint32_t kQwen4_35bRotaryDim = 64u;
+inline constexpr uint32_t kQwen4_35bQFeat = kQwen4_35bQHeads * kQwen4_35bHeadDim;
+inline constexpr uint32_t kQwen4_35bKvFeat = kQwen4_35bKvHeads * kQwen4_35bHeadDim;
+
+inline constexpr uint32_t kQwen4_35bIdxHeads = 4u;
+inline constexpr uint32_t kQwen4_35bIdxHeadDim = 128u;
+inline constexpr uint32_t kQwen4_35bIdxCompress = 4u;
+inline constexpr uint32_t kQwen4_35bIdxTopK = 512u;
+inline constexpr uint32_t kQwen4_35bPleEmbedDim = 2048u;
+inline constexpr uint32_t kQwen4_35bPleConvHist = 9u;
+
+inline constexpr uint32_t kQwen4_35bAttnSplits = 32u;
+
+struct alignas(64) Qwen4_35bCtrl {
+    uint64_t arrival;
+    uint64_t flag;
+    uint32_t plan_ready;
+    uint32_t queue_p1;
+    uint32_t queue_p2;
+    uint32_t qsa_selected_count;
+    uint32_t qsa_select_threshold;
+    uint32_t qsa_gt_count;
+    float shared_logit;
+    float router_logits[kQwen4_35bExperts];
+    int32_t sel_expert[kQwen4_35bTopK];
+    float sel_weight[kQwen4_35bTopK];
+    uint32_t hist[256];
+};
+
+// Scratch region layout inside `scratch` (256-byte aligned base):
+//   0..32 KiB:      hyper[2][8192] bf16
+//   32..48 KiB:     normed[8192] bf16
+//   48..76 KiB:     hc_low[256], hc_up[8192], inject[256], mixed[2048], sublayer_out[2048] bf16
+//   76..108 KiB:    yprime_split[8192] f32 (used for split-K EXL3 reductions)
+//   108..268 KiB:   sublayer union workspace (GDN / QSA / PLE / MoE transients)
+//   268..796 KiB:   attn_partials[16 * 32 * 258] f32
+inline constexpr size_t kQwen4_35bScratchOffHyperA = 0u;
+inline constexpr size_t kQwen4_35bScratchOffHyperB = 16u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffNormed = 32u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffHcLow = 48u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffHcUp = 49u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffInject = 65u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffMixed = 66u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffSublayer = 70u * 1024u;
+inline constexpr size_t kQwen4_35bScratchOffYprime = 76u * 1024u;
+// Union slots starting at 108 KiB (256-byte aligned):
+inline constexpr size_t kQwen4_35bScratchOffUnion = 108u * 1024u;
+// GDN: qkv[8192] bf16 (16K), z[4096] bf16 (8K), a[32] bf16 + b[32] bf16 (256B),
+//      conv_act[8192] bf16 (16K), nq[2048] f32 (8K), nk[2048] f32 (8K),
+//      rec[4096] f32 (16K), gated[4096] bf16 (8K)
+inline constexpr size_t kQwen4_35bOffGdnQkv = kQwen4_35bScratchOffUnion;
+inline constexpr size_t kQwen4_35bOffGdnZ = kQwen4_35bOffGdnQkv + 16u * 1024u;
+inline constexpr size_t kQwen4_35bOffGdnAB = kQwen4_35bOffGdnZ + 8u * 1024u;
+inline constexpr size_t kQwen4_35bOffGdnAct = kQwen4_35bOffGdnAB + 256u;
+inline constexpr size_t kQwen4_35bOffGdnNq = kQwen4_35bOffGdnAct + 16u * 1024u;
+inline constexpr size_t kQwen4_35bOffGdnNk = kQwen4_35bOffGdnNq + 8u * 1024u;
+inline constexpr size_t kQwen4_35bOffGdnRec = kQwen4_35bOffGdnNk + 8u * 1024u;
+inline constexpr size_t kQwen4_35bOffGdnGated = kQwen4_35bOffGdnRec + 16u * 1024u;
+
+// QSA: qproj[8192] bf16 (16K), k_raw[512] bf16 + v_raw[512] bf16 + idx_qk[640] bf16 (4K),
+//      idx_q[512] bf16 (1K), q_rot[4096] bf16 (8K), k_rot[512] bf16 (1K),
+//      q_norm_f32[4096] f32 (16K), k_norm_f32[512] f32 (2K),
+//      attn_out[4096] f32 (16K), attn_gated[4096] bf16 (8K)
+inline constexpr size_t kQwen4_35bOffQsaQproj = kQwen4_35bScratchOffUnion;
+inline constexpr size_t kQwen4_35bOffQsaKRaw = kQwen4_35bOffQsaQproj + 16u * 1024u;
+inline constexpr size_t kQwen4_35bOffQsaVRaw = kQwen4_35bOffQsaKRaw + 1024u;
+inline constexpr size_t kQwen4_35bOffQsaIdxQk = kQwen4_35bOffQsaVRaw + 1024u;
+inline constexpr size_t kQwen4_35bOffQsaIdxQ = kQwen4_35bOffQsaIdxQk + 2048u;
+inline constexpr size_t kQwen4_35bOffQsaQRot = kQwen4_35bOffQsaIdxQ + 1024u;
+inline constexpr size_t kQwen4_35bOffQsaKRot = kQwen4_35bOffQsaQRot + 8u * 1024u;
+inline constexpr size_t kQwen4_35bOffQsaQNormF32 = kQwen4_35bOffQsaKRot + 1024u;
+inline constexpr size_t kQwen4_35bOffQsaKNormF32 = kQwen4_35bOffQsaQNormF32 + 16u * 1024u;
+inline constexpr size_t kQwen4_35bOffQsaAttnOut = kQwen4_35bOffQsaKNormF32 + 2048u;
+inline constexpr size_t kQwen4_35bOffQsaAttnGated = kQwen4_35bOffQsaAttnOut + 16u * 1024u;
+
+// PLE: key[8192] bf16 (16K), val[2048] bf16 (4K), key_norm[8192] bf16 (16K),
+//      query_norm[8192] bf16 (16K), dot_gate[256] bf16, bcast[8192] bf16 (16K),
+//      conv_norm[8192] bf16 (16K), short_conv[8192] bf16 (16K)
+inline constexpr size_t kQwen4_35bOffPleKey = kQwen4_35bScratchOffUnion;
+inline constexpr size_t kQwen4_35bOffPleVal = kQwen4_35bOffPleKey + 16u * 1024u;
+inline constexpr size_t kQwen4_35bOffPleKeyNorm = kQwen4_35bOffPleVal + 4u * 1024u;
+inline constexpr size_t kQwen4_35bOffPleQueryNorm = kQwen4_35bOffPleKeyNorm + 16u * 1024u;
+inline constexpr size_t kQwen4_35bOffPleDotGate = kQwen4_35bOffPleQueryNorm + 16u * 1024u;
+inline constexpr size_t kQwen4_35bOffPleBcast = kQwen4_35bOffPleDotGate + 256u;
+inline constexpr size_t kQwen4_35bOffPleConvNorm = kQwen4_35bOffPleBcast + 16u * 1024u;
+inline constexpr size_t kQwen4_35bOffPleShortConv = kQwen4_35bOffPleConvNorm + 16u * 1024u;
+
+// MoE: shared_gate[512] (1K), shared_up[512] (1K), shared_out[2048] (4K),
+//      routed_gate[8*512] (8K), routed_up[8*512] (8K), routed_out[8*2048] (32K)
+inline constexpr size_t kQwen4_35bOffMoeSharedGate = kQwen4_35bScratchOffUnion;
+inline constexpr size_t kQwen4_35bOffMoeSharedUp = kQwen4_35bOffMoeSharedGate + 1024u;
+inline constexpr size_t kQwen4_35bOffMoeSharedOut = kQwen4_35bOffMoeSharedUp + 1024u;
+inline constexpr size_t kQwen4_35bOffMoeRoutedGate = kQwen4_35bOffMoeSharedOut + 4u * 1024u;
+inline constexpr size_t kQwen4_35bOffMoeRoutedUp = kQwen4_35bOffMoeRoutedGate + 8u * 1024u;
+inline constexpr size_t kQwen4_35bOffMoeRoutedOut = kQwen4_35bOffMoeRoutedUp + 8u * 1024u;
+
+inline constexpr size_t kQwen4_35bOffAttnPartials = 268u * 1024u;
+inline constexpr size_t kQwen4_35bTotalFixedScratchBytes =
+    kQwen4_35bOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);  // ~796 KiB
+
+struct Qwen4_35bLayerDesc {
+    uint8_t is_gdn = 0;
+    uint8_t has_ple = 0;
+    uint16_t reserved = 0;
+    uint32_t state_index = 0;
+    uint32_t ple_state_index = 0;
+
+    // Hyper-connection weights & norms
+    uint32_t w_attn_hc_down = runtime::kNoWeight;
+    uint32_t w_attn_hc_up = runtime::kNoWeight;
+    uint32_t w_attn_hc_inject = runtime::kNoWeight;
+    uint32_t p_attn_hc_norm = runtime::kNoParameter;
+
+    uint32_t w_mlp_hc_down = runtime::kNoWeight;
+    uint32_t w_mlp_hc_up = runtime::kNoWeight;
+    uint32_t w_mlp_hc_inject = runtime::kNoWeight;
+    uint32_t p_mlp_hc_norm = runtime::kNoParameter;
+
+    // Attention / GDN weights & params
+    uint32_t w_attn0 = runtime::kNoWeight;  // GDN: in_proj_qkv | QSA: q_proj
+    uint32_t w_attn1 = runtime::kNoWeight;  // GDN: in_proj_z   | QSA: k_proj
+    uint32_t w_attn2 = runtime::kNoWeight;  // GDN: in_proj_b   | QSA: v_proj
+    uint32_t w_attn3 = runtime::kNoWeight;  // GDN: in_proj_a   | QSA: o_proj
+    uint32_t w_attn4 = runtime::kNoWeight;  // GDN: out_proj    | QSA: index_qk_proj
+
+    uint32_t p_attn0 = runtime::kNoParameter;  // GDN: conv1d   | QSA: q_norm
+    uint32_t p_attn1 = runtime::kNoParameter;  // GDN: dt_bias  | QSA: k_norm
+    uint32_t p_attn2 = runtime::kNoParameter;  // GDN: a_log    | QSA: idx_q_norm
+    uint32_t p_attn3 = runtime::kNoParameter;  // GDN: gdn_norm | QSA: idx_k_norm
+
+    // PLE (optional)
+    uint32_t w_ple_key = runtime::kNoWeight;
+    uint32_t w_ple_val = runtime::kNoWeight;
+    uint32_t p_ple_norm_key = runtime::kNoParameter;
+    uint32_t p_ple_norm_query = runtime::kNoParameter;
+    uint32_t p_ple_norm_conv = runtime::kNoParameter;
+    uint32_t p_ple_conv = runtime::kNoParameter;
+
+    // MoE weights
+    uint32_t w_router = runtime::kNoWeight;
+    uint32_t w_shared_gate = runtime::kNoWeight;
+    uint32_t w_shared_gate_proj = runtime::kNoWeight;
+    uint32_t w_shared_up_proj = runtime::kNoWeight;
+    uint32_t w_shared_down_proj = runtime::kNoWeight;
+    uint32_t w_gate_experts = runtime::kNoWeight;
+    uint32_t w_up_experts = runtime::kNoWeight;
+    uint32_t w_down_experts = runtime::kNoWeight;
+};
+
+struct Qwen4_35bMegakernelArgs {
+    const Qwen4_35bLayerDesc* layers = nullptr;
+    uint32_t layer_count = 0;
+    float eps = 1e-6f;
+    float rope_theta = 10000000.0f;
+    float rope_attention_factor = 1.0f;
+    uint32_t rope_has_inv_freq = 0;
+
+    uint32_t w_embed = runtime::kNoWeight;
+    uint32_t w_mixer_down = runtime::kNoWeight;
+    uint32_t w_mixer_up = runtime::kNoWeight;
+    uint32_t p_mixer_norm = runtime::kNoParameter;
+
+    const runtime::WeightSlot* weights = nullptr;
+    const runtime::StaticParameterSlot* params = nullptr;
+    const int32_t* token_ids = nullptr;
+    const bf16_t* ple_external = nullptr;
+    bf16_t* final_hidden_out = nullptr;
+    bf16_t* wide_hidden_out = nullptr;
+
+    const uint32_t* positions = nullptr;
+    const uint32_t* rope_positions = nullptr;
+    const double* rope_inv_freq = nullptr;
+    const uint32_t* slots = nullptr;
+    state::SequenceBlockTableDeviceView table{};
+
+    KVCacheDType kv_dtype = KVCacheDType::BF16;
+    state::PagedKVPoolBF16View kv_bf16{};
+
+    const uint8_t* k_rotg4_pool = nullptr;
+    const uint8_t* v_rotg4_pool = nullptr;
+    uint8_t* k_rotg4_pool_mut = nullptr;
+    uint8_t* v_rotg4_pool_mut = nullptr;
+    const uint16_t* k_rotg4_sink_pool = nullptr;
+    const uint16_t* v_rotg4_sink_pool = nullptr;
+    uint16_t* k_rotg4_sink_pool_mut = nullptr;
+    uint16_t* v_rotg4_sink_pool_mut = nullptr;
+    const uint32_t* rotg4_page_sink_ids = nullptr;
+    uint32_t rotg4_sink_slots = 0;
+    uint32_t rotg4_sink_slot_tokens = 0;
+    uint32_t rotg4_num_pages = 0;
+    uint32_t rotg4_page_tokens = 0;
+    uint32_t rotg4_kv_heads = 0;
+    RotG4KVCacheFormat rotg4_format{};
+
+    state::GdnStatePoolDeviceView gdn_state{};
+    state::QsaKeyStatePoolDeviceView qsa_state{};
+
+    bf16_t* ple_conv_state_base = nullptr;
+    uint32_t ple_conv_max_sequences = 0;
+    uint64_t ple_conv_slot_stride = 0;
+    uint64_t ple_conv_layer_stride = 0;
+    uint64_t ple_conv_history_stride = 0;
+
+    uint32_t qsa_compress_ratio = kQwen4_35bIdxCompress;
+    uint32_t qsa_max_blocks = 0;
+    uint32_t qsa_top_k = kQwen4_35bIdxTopK;
+    float qsa_scale = 0.0f;
+
+    float* qsa_scores = nullptr;
+    uint8_t* block_mask = nullptr;
+    uint32_t mask_bytes = 0;
+
+    Qwen4_35bCtrl* ctrl = nullptr;
+    uint8_t* scratch = nullptr;
+    uint32_t* error_word = nullptr;
+};
+
+bool qwen4_35b_megakernel_supported();
+hipError_t launch_qwen4_35b_megakernel(const Qwen4_35bMegakernelArgs& args, hipStream_t stream);
+
+}  // namespace shelf::kernel

@@ -29,4 +29,14 @@ __device__ __forceinline__ float block_sum(float* scratch, float value) {
     return scratch[0];
 }
 
+__device__ __forceinline__ float qsa_pooled_key_inv_rms(
+    float sum_sq, uint32_t head_dim, float eps) {
+    return rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+}
+
+__device__ __forceinline__ float qsa_pooled_key_norm_elem(
+    float mean, float inv_rms, const shelf::bf16_t* norm_weight, uint32_t d) {
+    return mean * inv_rms * (1.0f + bf16_value(norm_weight + d));
+}
+
 }  // namespace shelf::kernel::detail::qsa

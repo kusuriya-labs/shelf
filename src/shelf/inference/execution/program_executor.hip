@@ -1264,11 +1264,9 @@ Status execute_program_tp_ranges(
     return Status::make_ok();
 }
 
-// The router accumulates per-token-tile counts into the plan scratch, so a program run must
-// start from zeros. One memset per run covers every layer: each layer's scan consumes the
-// counts and leaves them at zero, so no per-layer launch is needed.
-Status prepare_program_run(const ::shelf::runtime::Program& program,
-                           HostExecutionContext& ctx, hipStream_t stream) {
+Status validate_program_plan_scratch(
+    const ::shelf::runtime::Program& program,
+    const HostExecutionContext& ctx) {
     if (program.plan_scratch_slot == ::shelf::runtime::kNoWorkspace) return Status::make_ok();
     if (ctx.workspace == nullptr)
         return Status::invalid_state("plan scratch zero: workspace not bound", __FILE__,
@@ -1276,6 +1274,21 @@ Status prepare_program_run(const ::shelf::runtime::Program& program,
     if (program.plan_scratch_slot >= program.workspace.ranges.size())
         return Status::invalid_state("plan scratch zero: slot out of range", __FILE__,
                                      __LINE__);
+    const auto& range = program.workspace.ranges[program.plan_scratch_slot];
+    if (range.offset > ctx.workspace_bytes || range.bytes > ctx.workspace_bytes - range.offset)
+        return Status::invalid_state("plan scratch zero: range exceeds workspace", __FILE__,
+                                     __LINE__);
+    return Status::make_ok();
+}
+
+// The router accumulates per-token-tile counts into the plan scratch, so a program run must
+// start from zeros. One memset per run covers every layer: each layer's scan consumes the
+// counts and leaves them at zero, so no per-layer launch is needed.
+Status prepare_program_run(const ::shelf::runtime::Program& program,
+                           HostExecutionContext& ctx, hipStream_t stream) {
+    if (program.plan_scratch_slot == ::shelf::runtime::kNoWorkspace) return Status::make_ok();
+    const Status valid = validate_program_plan_scratch(program, ctx);
+    if (!valid.ok()) return valid;
     const auto& range = program.workspace.ranges[program.plan_scratch_slot];
     const hipError_t err = hipMemsetAsync(ctx.workspace + range.offset, 0, range.bytes, stream);
     if (err != hipSuccess)

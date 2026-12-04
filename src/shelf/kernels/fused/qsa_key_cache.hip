@@ -90,9 +90,8 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_key_cache_batch_kernel(
             mean /= static_cast<float>(args.compress_ratio);
             const float square = block_sum(scratch, mean * mean);
             __syncthreads();
-            const float inv =
-                rsqrtf(square / static_cast<float>(args.head_dim) + args.eps);
-            normed[d] = mean * inv * (1.0f + bf16_value(args.norm_weight + d));
+            const float inv = qsa_pooled_key_inv_rms(square, args.head_dim, args.eps);
+            normed[d] = qsa_pooled_key_norm_elem(mean, inv, args.norm_weight, d);
             __syncthreads();
             if (pool_count < args.max_blocks) {
                 const uint32_t position = args.positions[row];
@@ -254,8 +253,8 @@ __global__ __launch_bounds__(kThreads) void qsa_key_cache_blocks_kernel(
         const float mean = sum / static_cast<float>(cr);
         const float square = block_sum(scratch, mean * mean);
         __syncthreads();
-        const float inv = rsqrtf(square / static_cast<float>(args.head_dim) + args.eps);
-        normed[d] = mean * inv * (1.0f + bf16_value(args.norm_weight + d));
+        const float inv = qsa_pooled_key_inv_rms(square, args.head_dim, args.eps);
+        normed[d] = qsa_pooled_key_norm_elem(mean, inv, args.norm_weight, d);
         __syncthreads();
         if (pool_start < args.max_blocks) {
             const uint32_t position = args.positions[row_begin + head - 1u];
@@ -279,8 +278,8 @@ __global__ __launch_bounds__(kThreads) void qsa_key_cache_blocks_kernel(
         const float mean = sum / static_cast<float>(cr);
         const float square = block_sum(scratch, mean * mean);
         __syncthreads();
-        const float inv = rsqrtf(square / static_cast<float>(args.head_dim) + args.eps);
-        normed[d] = mean * inv * (1.0f + bf16_value(args.norm_weight + d));
+        const float inv = qsa_pooled_key_inv_rms(square, args.head_dim, args.eps);
+        normed[d] = qsa_pooled_key_norm_elem(mean, inv, args.norm_weight, d);
         __syncthreads();
         const uint32_t pool_index = pool_start + head_units + k;
         if (pool_index < args.max_blocks) {
@@ -377,8 +376,8 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_key_cache_kernel(
             mean /= static_cast<float>(args.compress_ratio);
             const float square = block_sum(scratch, mean * mean);
             __syncthreads();
-            const float inv = rsqrtf(square / static_cast<float>(args.head_dim) + args.eps);
-            normed[d] = mean * inv * (1.0f + bf16_value(args.norm_weight + d));
+            const float inv = qsa_pooled_key_inv_rms(square, args.head_dim, args.eps);
+            normed[d] = qsa_pooled_key_norm_elem(mean, inv, args.norm_weight, d);
             __syncthreads();
             if (pool_count < args.max_blocks) {
                 const uint32_t start =

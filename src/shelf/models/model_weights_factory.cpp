@@ -7,8 +7,75 @@
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_config.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
+#include <shelf/quantization/bundle/hf_manifest.h>
+#include <shelf/quantization/manifest/quantized_manifest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
 
 namespace shelf::models {
+namespace {
+
+bool is_qwen4_moe_identity(const std::string& model_type) noexcept {
+    return model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
+           model_type == "qwen4_moe_vision";
+}
+
+Result<ModelFamily> probe_qwen4_moe_family(const std::string& model_dir) {
+    namespace qqm = shelf::quantization::manifest;
+    namespace qqb = shelf::quantization::bundle;
+    const std::filesystem::path manifest_path =
+        std::filesystem::path(model_dir) / qqm::kQuantizedMetadataFile;
+    if (std::filesystem::exists(manifest_path)) {
+        std::ifstream f(manifest_path);
+        if (!f.is_open()) {
+            return Status::invalid_argument(
+                "probe_model_dir: cannot open shelf_quantization.json", __FILE__, __LINE__);
+        }
+        std::string json((std::istreambuf_iterator<char>(f)), {});
+        auto parsed = qqm::parse_quantized_manifest(json);
+        if (!parsed.ok()) return parsed.status();
+        const auto& manifest = parsed.value();
+        auto resolve_encoding = [&](const std::string& name)
+            -> std::optional<qqm::QuantizedEncoding> {
+            std::string cur = name;
+            for (int depth = 0; depth < 8; ++depth) {
+                auto alias = manifest.aliases.find(cur);
+                if (alias == manifest.aliases.end()) break;
+                cur = alias->second;
+            }
+            auto it = manifest.tensors.find(cur);
+            if (it != manifest.tensors.end()) return it->second.encoding;
+            return std::nullopt;
+        };
+        if (auto enc = resolve_encoding(
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight")) {
+            return *enc == qqm::QuantizedEncoding::Fp8 ? ModelFamily::Qwen4Moe
+                                                       : ModelFamily::Qwen4Exp;
+        }
+        for (const auto& [name, meta] : manifest.tensors) {
+            if (name.find(".mlp.experts.") != std::string::npos) {
+                return meta.encoding == qqm::QuantizedEncoding::Fp8 ? ModelFamily::Qwen4Moe
+                                                                    : ModelFamily::Qwen4Exp;
+            }
+        }
+        return ModelFamily::Qwen4Exp;
+    }
+
+    auto has_qc = qqb::has_hf_quantization_config(model_dir);
+    if (!has_qc.ok()) return has_qc.status();
+    if (has_qc.value()) {
+        auto method = qqb::detect_hf_quant_method(model_dir);
+        if (!method.ok()) return method.status();
+        return method.value() == qqb::HfQuantMethod::Fp8 ? ModelFamily::Qwen4Moe
+                                                         : ModelFamily::Qwen4Exp;
+    }
+    return ModelFamily::Qwen4Exp;
+}
+
+}  // namespace
 
 ModelFamily model_family(const LoadedModelWeights& loaded) noexcept {
     if (std::holds_alternative<shelf::inkling2::ModelWeights>(loaded))
@@ -48,9 +115,10 @@ Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
     if (ple.value() && hc.value()) {
         auto qwen4 = shelf::qwen4_hybrid::read_qwen4_text_config(model_dir);
         if (!qwen4.ok()) return qwen4.status();
-        return qwen4.value().declared_model_type == "qwen4_moe"
-                   ? ModelFamily::Qwen4Moe
-                   : ModelFamily::Qwen4Exp;
+        if (is_qwen4_moe_identity(qwen4.value().declared_model_type)) {
+            return probe_qwen4_moe_family(model_dir);
+        }
+        return ModelFamily::Qwen4Exp;
     }
     if (experts.value() > 0u) return ModelFamily::Moe;
     return ModelFamily::Dense;

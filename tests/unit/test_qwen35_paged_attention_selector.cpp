@@ -208,6 +208,12 @@ int main() {
     check(sel(KVCacheDType::ROTG4, ValueDType::F32, 16, 4, 256, 16, 1, 32768) ==
               PagedAttentionImplementation::Optimized,
           "rotg4 16/4/256 vis=32768 -> Optimized");
+    check(sel(KVCacheDType::ROTG4, ValueDType::F32, 16, 2, 256, 16, 1, 1048576) ==
+              PagedAttentionImplementation::Optimized,
+          "rotg4 16/2/256 vis=1048576 -> Optimized");
+    check(sel(KVCacheDType::ROTG4, ValueDType::F32, 8, 1, 256, 16, 1, 1048576) ==
+              PagedAttentionImplementation::Optimized,
+          "rotg4 8/1/256 vis=1048576 -> Optimized");
 
     std::printf("\nResults: %d passed, %d failed\n", passed, failed);
     return failed > 0 ? 1 : 0;

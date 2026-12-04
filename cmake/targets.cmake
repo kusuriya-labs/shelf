@@ -221,6 +221,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/moe/combine.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/plamo3/megakernel.hip
+    src/shelf/kernels/fused/qwen4_35b/megakernel.hip
     src/shelf/kernels/fused/hunyuan_dense/decode.hip
     src/shelf/kernels/fused/moe/router.hip
     src/shelf/kernels/fused/ple_conv.hip
@@ -408,6 +409,7 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/decode_perf_stats.cpp
     src/shelf/inference/execution/fixedcost_lucebox.hip
     src/shelf/inference/execution/plamo3_megakernel.hip
+    src/shelf/inference/execution/qwen4_35b_megakernel.hip
     src/shelf/inference/execution/launch_attn.hip
     src/shelf/inference/execution/launch_boundary.hip
     src/shelf/inference/execution/launch_boundary_fast.hip

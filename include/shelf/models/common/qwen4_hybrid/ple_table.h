@@ -69,7 +69,7 @@ public:
     // on `format()`: FP8 E4M3 or the n-gram codebook form.
     [[nodiscard]] const std::uint8_t* row_ptr(std::uint64_t row) const noexcept;
 
-    // CPU reference decode of one row: 160 f32 values. Used by load validation and by
+    // CPU reference decode of one row: row_width_ f32 values. Used by load validation and by
     // the initial CPU-gather path before the GPU-side gather exists. `include_head_bias`
     // applies the per-head bias stored with the checkpoint table.
     Result<std::vector<float>> decode_row(std::uint64_t row,
@@ -81,7 +81,7 @@ public:
     Result<std::vector<std::uint64_t>> ngram_rows(
         const std::vector<std::int32_t>& history, std::size_t out_len) const;
 
-    // CPU reference gather: out_len * head_count rows, each decoded to 160 f32 values,
+    // CPU reference gather: out_len * head_count rows, each decoded to row_width_ f32 values,
     // concatenated per position. Used to validate the row layout and the hash.
     Result<std::vector<float>> gather(const std::vector<std::int32_t>& history,
                                       std::size_t out_len) const;

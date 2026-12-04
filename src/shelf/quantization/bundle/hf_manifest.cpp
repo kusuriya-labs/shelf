@@ -45,15 +45,28 @@ Result<nlohmann::json> read_config_json(const std::string& model_dir) {
     }
 }
 
-const nlohmann::json* find_quantization_config(const nlohmann::json& config) {
-    auto root = config.find("quantization_config");
-    if (root != config.end() && root->is_object()) return &*root;
+Result<const nlohmann::json*> resolve_quantization_config(const nlohmann::json& config) {
+    auto check_entry = [](const nlohmann::json& parent,
+                          const nlohmann::json*& out) -> Status {
+        auto it = parent.find("quantization_config");
+        if (it == parent.end() || it->is_null()) return Status::make_ok();
+        if (!it->is_object()) {
+            return Status::invalid_argument(
+                "HF quantization_config must be an object", __FILE__, __LINE__);
+        }
+        out = &*it;
+        return Status::make_ok();
+    };
+    const nlohmann::json* qc = nullptr;
+    Status st = check_entry(config, qc);
+    if (!st.ok()) return st;
+    if (qc != nullptr) return qc;
     auto text_config = config.find("text_config");
     if (text_config != config.end() && text_config->is_object()) {
-        auto nested = text_config->find("quantization_config");
-        if (nested != text_config->end() && nested->is_object()) return &*nested;
+        st = check_entry(*text_config, qc);
+        if (!st.ok()) return st;
     }
-    return nullptr;
+    return qc;
 }
 
 bool supported_hf_quant_method_name(const nlohmann::json* qc) {
@@ -759,9 +772,10 @@ bool has_int8_w32_tensors(const HfShardSet& shard_set) {
 bool is_hf_quantized_model_dir(const std::string& model_dir) {
     auto config = read_config_json(model_dir);
     if (!config.ok()) return false;
-    const nlohmann::json* qc = find_quantization_config(config.value());
-    if (qc != nullptr) {
-        return supported_hf_quant_method_name(qc);
+    auto qc = resolve_quantization_config(config.value());
+    if (!qc.ok()) return false;
+    if (qc.value() != nullptr) {
+        return supported_hf_quant_method_name(qc.value());
     }
     auto shard_set = open_shard_set(model_dir);
     return shard_set.ok() && has_int8_w32_tensors(*shard_set.value());
@@ -770,13 +784,17 @@ bool is_hf_quantized_model_dir(const std::string& model_dir) {
 Result<bool> has_hf_quantization_config(const std::string& model_dir) {
     auto config_result = read_config_json(model_dir);
     if (!config_result.ok()) return config_result.status();
-    return find_quantization_config(config_result.value()) != nullptr;
+    auto qc = resolve_quantization_config(config_result.value());
+    if (!qc.ok()) return qc.status();
+    return qc.value() != nullptr;
 }
 
 Result<HfQuantMethod> detect_hf_quant_method(const std::string& model_dir) {
     auto config_result = read_config_json(model_dir);
     if (!config_result.ok()) return config_result.status();
-    const nlohmann::json* qc = find_quantization_config(config_result.value());
+    auto qc_result = resolve_quantization_config(config_result.value());
+    if (!qc_result.ok()) return qc_result.status();
+    const nlohmann::json* qc = qc_result.value();
     if (qc == nullptr) {
         return Status::unsupported("no HF quantization_config", __FILE__, __LINE__);
     }

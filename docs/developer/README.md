@@ -15,7 +15,7 @@
 - [debug-ring.md](debug-ring.md) — GPU 側状態を同期なしで観測する診断 ring
 - [qwen35.md](qwen35.md) — Qwen3.5 runtime family の配線（source path / KernelId / execution order / EXL3 prefill・chunked GDN・`loopedqwen v3.1`・`<think>` ゲート付き `LoopCD-Hidden`）
 - [qwen35moe.md](qwen35moe.md) — Qwen3.5 MoE の config / routed expert weight 集約 / AR decode 融合 / 外部 BF16 MTP・DFlash2 8-tap・純粋 FP32 GDN verify contract
-- [qwen4exp.md](qwen4exp.md) — Qwen4Exp（Qwen3.8-Flash-Next）の config / PLE / QSA / TP・EP / `Looped-Qwen3.8-Flash-Next (alesha_v3)` / AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）contract
+- [qwen4exp.md](qwen4exp.md) — Qwen4Exp（Qwen3.8-Flash-Next）および Qwen4-35B-A3B（EXL3-INT8 / MXFP4 + B=1 Decode Megakernel）の config / PLE / QSA / TP・EP / `Looped-Qwen3.8-Flash-Next (alesha_v3)` / AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）contract
 - [plamo3.md](plamo3.md) — PLaMo 3 Translate（BF16 / EXL3-INT8 / B=1 Persistent Megakernel）の実行契約
 - [hunyuan_dense.md](hunyuan_dense.md) — `hunyuan_v1_dense`（Hy-MT3-1.8B / 7B）の config gate / Post-RoPE QK norm / NTK-Alpha RoPE / EXL3・B=1 層内融合契約
 - [hy4_flash.md](hy4_flash.md) — Hy4-flash の専用ローダ・MLA / sliding attention・EP 並列・FP8 Engram 契約

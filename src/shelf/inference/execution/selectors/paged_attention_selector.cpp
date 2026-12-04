@@ -23,6 +23,8 @@ constexpr uint32_t kMeasuredMaxVisible24 = 524288;
 // (q_heads, kv_heads) = (16, 2) is the MoE local geometry (q_per_kv 8). Both KV dtypes are
 // measured through the model's max sequence length, so there is no cliff inside the range.
 constexpr uint32_t kMeasuredMaxVisible16x2 = 262144;
+// Qwen4-35B-A3B uses ROTG4 KV with (16, 2) at TP=1 and (8, 1) at TP=2 up to 1M context.
+constexpr uint32_t kMeasuredMaxVisible1M = 1048576;
 
 constexpr PagedAttentionRule kPagedAttentionRules[] = {
     { ::shelf::kernel::KVCacheDType::BF16, ::shelf::runtime::ValueDType::BF16,
@@ -48,9 +50,9 @@ constexpr PagedAttentionRule kPagedAttentionRules[] = {
     { ::shelf::kernel::KVCacheDType::ROTG4, ::shelf::runtime::ValueDType::F32,
       16, 4, 256, 16, 1, kMeasuredMaxRows, 1, kMeasuredMaxVisible },
     { ::shelf::kernel::KVCacheDType::ROTG4, ::shelf::runtime::ValueDType::F32,
-      16, 2, 256, 16, 1, kMeasuredMaxRows, 1, kMeasuredMaxVisible16x2 },
+      16, 2, 256, 16, 1, kMeasuredMaxRows, 1, kMeasuredMaxVisible1M },
     { ::shelf::kernel::KVCacheDType::ROTG4, ::shelf::runtime::ValueDType::F32,
-      8, 1, 256, 16, 1, kMeasuredMaxRows, 1, kMeasuredMaxVisible16x2 },
+      8, 1, 256, 16, 1, kMeasuredMaxRows, 1, kMeasuredMaxVisible1M },
     { ::shelf::kernel::KVCacheDType::BF16, ::shelf::runtime::ValueDType::F32,
       16, 4, 256, 16, 1, kMeasuredMaxRows, 1, kMeasuredMaxVisible },
     { ::shelf::kernel::KVCacheDType::FP8_E4M3, ::shelf::runtime::ValueDType::F32,
