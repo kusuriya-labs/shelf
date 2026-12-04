@@ -1,4 +1,4 @@
-#include <shelf/models/qwen35/runtime/executor.h>
+#include <shelf/models/qwen35/model/executor_definition.h>
 
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>

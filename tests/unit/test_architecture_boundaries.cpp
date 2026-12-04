@@ -560,7 +560,10 @@ int main() {
         root / "src/shelf/models/qwen35/weights",
     };
     for (const auto& dir : model_dirs) {
-        scan_clean(dir, {"models/qwen35/runtime", "Executor", "ContinuousBatcher"});
+        scan_clean(dir, {"models/qwen35/runtime", "ContinuousBatcher", "LocalRuntime",
+                         "create_executor_from_plan(", "plan_executor(",
+                         "SequenceSlotPool::create", "GdnStatePool::create",
+                         "PagedKVPool::create"});
     }
 
     // The dense family and the MoE family are siblings: neither names the other. Both use

@@ -19,9 +19,9 @@ Gate 5 では第二の compile 経路や確保経路を作っていない。
 
 | 実装 | 残した責務 | 削除した責務 |
 |---|---|---|
-| `qwen35/runtime/executor_model.cpp` | `build_model_definition`（Graph / geometry / loop adapter / RoPE / weight slot） | `plan_model_executor` / `create_model_executor` |
-| `qwen35/runtime/tp_rank_model.cpp` | dense rank の weight load、local context、owner | target executor の plan/create |
-| `qwen35/runtime/pipeline_stage_model.cpp` | stage の layer range / first-last / state layout | target executor の plan/create |
+| `qwen35/model/executor_definition.*` | `build_model_definition`（Graph / geometry / loop adapter / RoPE / weight slot）（`runtime/` から移動） | `plan_model_executor` / `create_model_executor` |
+| `qwen35/weights/tp_rank_model.cpp` | dense rank の weight load、local context、owner（`runtime/` から移動） | target executor の plan/create |
+| `qwen35/weights/pipeline_stage_model.cpp` | stage の layer range / first-last / state layout（`runtime/` から移動） | target executor の plan/create |
 | `qwen35moe/runtime/tp_rank_model.cpp` | `build_moe_model_definition`、expert range、rank loader | `plan_moe_model_executor` / `create_moe_model_executor` |
 | `qwen35moe/runtime/pipeline_stage_model.cpp` | MoE stage の load / geometry | target executor の plan/create |
 | `qwen35moe/runtime/executor_footprint.cpp` | MTP / drafter の予約見積もり（reserve 用途） | target executor の必要量算出 |
@@ -65,6 +65,10 @@ production の呼び出し側は次の共通経路へ移行した。
   直接参照するよう変更した。
 - `qwen4exp/runtime/executor_footprint.h` を削除し、
   `qwen4_hybrid/executor_footprint.h` を直接参照するよう変更した。
+- `qwen35/runtime/executor_model.cpp` を `qwen35/model/executor_definition.cpp` へ、
+  `qwen35/runtime/tp_rank_model.cpp` と `pipeline_stage_model.cpp` を
+  `qwen35/weights/` へ移動した。宣言も `model/executor_definition.h`、
+  `weights/tp_rank_model.h`、`weights/pipeline_stage_model.h` へ移した。
 - `qwen4moe/runtime/executor.{h,cpp}` を
   `qwen4moe/model/executor_definition.{h,cpp}` へ移動した。型は `qwen35` alias ではなく
   `runtime::ModelDefinition` / `runtime::ExecutorConfig` を直接使う。
@@ -82,7 +86,12 @@ production の呼び出し側は次の共通経路へ移行した。
   `plan_*executor` / `create_*executor` を定義・呼び出ししない。
 - 同じ family ディレクトリが state pool を直接生成しない。
 
-結果: `test_architecture_boundaries: passed=1765 failed=0`。
+qwen35 の `model/` / `weights/` は、`ExecutorConfig` / `ModelDefinition` という
+Definition 契約の型を許可し、旧 `qwen35/runtime` alias の include、`ContinuousBatcher`、
+`LocalRuntime`、pool 生成、`plan_executor` / `create_executor_from_plan` の直接呼び出しを
+禁止する規則へ更新した。
+
+結果: `test_architecture_boundaries: passed=1777 failed=0`。
 
 ## 5. 検証結果
 
@@ -99,7 +108,10 @@ production の呼び出し側は次の共通経路へ移行した。
 | `test_qwen35moe_exl3` | PASS |
 | `test_qwen35moe_spec_verify_rollback` | PASS |
 | `test_local_runtime_lifecycle` | PASS |
-| `test_architecture_boundaries` | PASS |
+| `test_architecture_boundaries` | PASS（passed=1777） |
+| `test_entry_point_parity` | PASS |
+| `test_qwen35_tp_execution` / `test_qwen35_pipeline_stage` | PASS |
+| `test_qwen35_tp_context` / `test_weight_load` | PASS |
 | CPU suite (`ctest -L '^cpu$'`) | 174 件中 1 件 skip、`test_fp8_kernel_spill_contract` は base でも失敗、残り PASS |
 
 ### 実 checkpoint の等価性
@@ -139,10 +151,9 @@ checkpoint: `/opt/zen/work/shelf/models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw
   ために残る。空 alias target ではない。
 - family header の `using ::shelf::runtime::create_executor;` などの共通型 alias は
   Gate 9 の整理対象として残る。
-- `qwen35/runtime/executor_model.cpp`、`tp_rank_model.cpp`、
-  `pipeline_stage_model.cpp` と、qwen4exp / qwen4moe の rank / stage loader は
-  まだ `runtime/` 配下にある。これらは Definition producer / loader / owner であり、
-  Executor lifecycle を持たないことを確認済みである。
+- qwen4exp / qwen4moe の rank / stage loader はまだ `runtime/` 配下にある。
+  これらは Definition producer / loader / owner であり、Executor lifecycle を持たない
+  ことを確認済みである。
 - qwen4moe の Definition producer は `model/executor_definition.*` へ移動済みである。
 - `qwen35moe/runtime/pipeline_stage_model.cpp` と `executor_footprint.*` は
   `runtime/` に残る。前者は stage adapter、後者は MTP reserve 用のモデル固有見積もりで

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/models/qwen35/model/executor_definition.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/executor.h>
 
@@ -198,10 +199,6 @@ using ::shelf::runtime::program_set_needs_qsa_workspace;
 using ::shelf::runtime::read_layer_override_sources;
 using ::shelf::runtime::replay_qsa_spec_state;
 using ::shelf::runtime::submit_batch;
-
-Result<ModelDefinition> build_model_definition(
-    const Qwen35Model& model,
-    const ExecutorConfig& config);
 
 }  // namespace runtime
 

@@ -654,9 +654,9 @@ target_compile_options(shelf_mtp PRIVATE -Wall -Wextra -Wpedantic -Werror=return
 shelf_set_hip_archs(shelf_mtp)
 
 add_library(shelf_qwen35_runtime STATIC
-    src/shelf/models/qwen35/runtime/executor_model.cpp
-    src/shelf/models/qwen35/runtime/tp_rank_model.cpp
-    src/shelf/models/qwen35/runtime/pipeline_stage_model.cpp
+    src/shelf/models/qwen35/model/executor_definition.cpp
+    src/shelf/models/qwen35/weights/tp_rank_model.cpp
+    src/shelf/models/qwen35/weights/pipeline_stage_model.cpp
 )
 target_compile_features(shelf_qwen35_runtime PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen35_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
