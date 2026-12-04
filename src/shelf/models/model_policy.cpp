@@ -23,7 +23,6 @@ Result<ModelClass> to_model_class(ModelFamily family) {
             return Status::unsupported("inkling2: the shared batch scheduler is not supported", __FILE__, __LINE__);
         case ModelFamily::Dense: return ModelClass::Dense;
         case ModelFamily::Moe: return ModelClass::Moe;
-        case ModelFamily::Qsa: return ModelClass::Qsa;
         case ModelFamily::Qwen4Exp: return ModelClass::Qwen4Exp;
         case ModelFamily::Qwen4Moe: return ModelClass::Qwen4Moe;
         case ModelFamily::Plamo3: return ModelClass::Plamo3;
@@ -36,7 +35,6 @@ const char* display_family(ModelClass model_class) noexcept {
     switch (model_class) {
         case ModelClass::Dense: return "dense";
         case ModelClass::Moe: return "moe";
-        case ModelClass::Qsa: return "qsa";
         case ModelClass::Qwen4Exp: return "moe";
         case ModelClass::Qwen4Moe: return "moe";
         case ModelClass::Plamo3: return "plamo3";

@@ -33,9 +33,7 @@ ModelInfo make_model_info(const LoadedModel& model) {
         ? "hunyuan_v1_dense"
         : (family == ModelFamily::Plamo3
                ? "plamo3"
-               : (family == ModelFamily::Qsa
-                      ? "qsa"
-                      : (model.runs_grouped_experts() ? "moe" : "dense")));
+               : (model.runs_grouped_experts() ? "moe" : "dense"));
     info.hidden_size = text_config.hidden_size;
     info.num_hidden_layers = text_config.num_hidden_layers;
     info.num_attention_heads = text_config.num_attention_heads;
@@ -54,10 +52,6 @@ ModelInfo make_model_info(const LoadedModel& model) {
     if (const auto* dense = model.dense_model()) {
         info.has_intermediate_size = true;
         info.intermediate_size = dense->text_config().ffn.intermediate_size;
-    }
-    if (const auto* qsa = model.qsa_model()) {
-        info.has_intermediate_size = true;
-        info.intermediate_size = qsa->text_config().ffn.intermediate_size;
     }
     if (const auto* moe = model.moe_model()) {
         info.has_experts = true;

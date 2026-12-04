@@ -9,7 +9,6 @@
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_model.h>
-#include <shelf/models/qwen35qsa/model/qwen35qsa_model.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_model.h>
 #include <shelf/models/qwen4moe/model/qwen4moe_model.h>
 #include <shelf/weights/matrix_weight.h>
@@ -130,7 +129,6 @@ public:
     // The Qwen4 MoE model behind this rank. Null for the other families.
     virtual const shelf::qwen4moe::Qwen4MoeModel* qwen4moe_model() const { return nullptr; }
     // The dense QSA model behind this rank. Null for the other families.
-    virtual const shelf::qwen35qsa::Qwen35QsaModel* qsa_model() const { return nullptr; }
 
 protected:
     TpRankModel() = default;

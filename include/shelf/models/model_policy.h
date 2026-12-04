@@ -20,7 +20,6 @@ class LoadedModel;
 enum class ModelClass : std::uint8_t {
     Dense,
     Moe,
-    Qsa,
     Qwen4Exp,
     Qwen4Moe,
     Plamo3,

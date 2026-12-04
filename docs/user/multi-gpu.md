@@ -60,7 +60,6 @@ K128 一括セットを要求する量子化方式（例: EXL3 INT8 3.05bpw）�
   EP で expert ID を分ける構成（`--expert-parallel 2/4 --tensor-parallel 1`）は使える。
 - dense model は EP で何も分割せず、EP グループごとに同じ計算を複製する
   （EP を増やしても高速化しない）。
-- QSA family は TP=2 までで、PP にも対応する（`qwen35qsa.md` 参照）。
   ただし QSA checkpoint がリポジトリに無いため実機検証は未実施。
 - MTP は PP と併用できない。Qwen3.5 MoE の MTP block は routed expert の online
   MXFP4 再量子化を無効化したため未対応である（`mtp.md` 参照）。

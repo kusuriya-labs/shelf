@@ -15,7 +15,6 @@
 - [debug-ring.md](debug-ring.md) — GPU 側状態を同期なしで観測する診断 ring
 - [qwen35.md](qwen35.md) — Qwen3.5 runtime family の配線（source path / KernelId / execution order / EXL3 prefill・chunked GDN・`loopedqwen v3.1`・`<think>` ゲート付き `LoopCD-Hidden`）
 - [qwen35moe.md](qwen35moe.md) — Qwen3.5 MoE の config / routed expert weight 集約 / AR decode 融合 / 外部 BF16 MTP・DFlash2 8-tap・純粋 FP32 GDN verify contract
-- [qwen35qsa.md](qwen35qsa.md) — Qwen3.5 QSA（`qwen3_5_qsa`）の indexer / block mask contract
 - [qwen4exp.md](qwen4exp.md) — Qwen4Exp（Qwen3.8-Flash-Next）の config / PLE / QSA / TP・EP / `Looped-Qwen3.8-Flash-Next (alesha_v3)` / AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）contract
 - [plamo3.md](plamo3.md) — PLaMo 3 Translate（BF16 / EXL3-INT8 / B=1 Persistent Megakernel）の実行契約
 - [hunyuan_dense.md](hunyuan_dense.md) — `hunyuan_v1_dense`（Hy-MT3-1.8B / 7B）の config gate / Post-RoPE QK norm / NTK-Alpha RoPE / EXL3・B=1 層内融合契約
