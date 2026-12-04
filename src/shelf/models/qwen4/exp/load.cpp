@@ -159,12 +159,6 @@ Result<TensorPartitionPlan> build_tp_plan(const Qwen4TextConfig& config,
     return build_qwen4_tp_plan(config, request);
 }
 
-Status load_matrix(const qqb::QuantizedModelReader& reader, const std::string& name,
-                   GpuArena& arena, hipStream_t stream, const WeightLoadOptions& options,
-                   MatrixWeight& out) {
-    return load_qwen4_matrix(reader, name, arena, stream, options, out, "Qwen4Exp");
-}
-
 Result<MatrixWeight> load_mxfp4_expert_matrix(
     const qqb::QuantizedModelReader& reader, const std::string& prefix,
     const std::string& projection, std::uint32_t local_experts,

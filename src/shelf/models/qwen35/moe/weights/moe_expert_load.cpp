@@ -340,17 +340,6 @@ Status materialize_mxfp4_plane(const MoeExpertGroupPlan& plan, const PlaneDraft&
     return Status::make_ok();
 }
 
-Result<MatrixWeight> materialize_plane(const MoeExpertGroupPlan& plan, PlaneDraft& draft,
-                                       GpuArena& arena, hipStream_t stream,
-                                       const char* plane_name) {
-    MatrixWeight w;
-    MatrixWeight host;
-    Status st = materialize_mxfp4_plane(plan, draft, 0u, nullptr, arena, stream, plane_name,
-                                        w, host);
-    if (!st.ok()) return st;
-    return w;
-}
-
 std::vector<std::string> exl3_plane_names(const MoeExpertGroupPlan& plan,
                                           MoeExpertProjection projection) {
     std::vector<std::string> names(plan.experts);

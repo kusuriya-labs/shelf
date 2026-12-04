@@ -67,13 +67,6 @@ using ::shelf::qwen4::expect_qwen4_hyper;
 using ::shelf::qwen4::expect_qwen4_tensor_1d;
 namespace qqm = shelf::quantization::manifest;
 
-Status load_matrix(const qqb::QuantizedModelReader& reader, const std::string& name,
-                   gpu::GpuArena& arena, hipStream_t stream,
-                   const shelf::weights::WeightLoadOptions& options,
-                   shelf::weights::MatrixWeight& out) {
-    return load_qwen4_matrix(reader, name, arena, stream, options, out, "qwen4moe");
-}
-
 Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                        gpu::GpuArena& arena, hipStream_t stream,
                        const shelf::weights::WeightLoadOptions& options,
