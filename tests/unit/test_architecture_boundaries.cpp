@@ -665,7 +665,12 @@ int main() {
                                        "std::vector<std::string> attention_names(",
                                        "std::vector<std::string> moe_names(",
                                        "std::vector<std::string> ple_names(",
-                                       "std::vector<std::string> mtp_names("}) {
+                                       "std::vector<std::string> mtp_names(",
+                                       "Status load_qwen4_matrix(",
+                                       "Status load_qwen4_small(",
+                                       "Status load_qwen4_hyper(",
+                                       "Status load_qwen4_attention(",
+                                       "Status load_qwen4_ple("}) {
                 if (contains(code, needle)) {
                     fail(file.string() + " duplicates the logical schema: " + needle);
                 }

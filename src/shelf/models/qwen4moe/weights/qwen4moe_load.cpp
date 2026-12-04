@@ -1,3 +1,5 @@
+#include <shelf/models/common/qwen4_hybrid/weight_validation.h>
+#include <shelf/models/common/qwen4_hybrid/weight_load_helpers.h>
 #include <shelf/models/common/qwen4_hybrid/logical_names.h>
 #include <shelf/models/qwen4moe/weights/qwen4moe_weights.h>
 
@@ -28,6 +30,14 @@ using ::shelf::qwen4_hybrid::layer_prefix;
 using ::shelf::qwen4_hybrid::moe_names;
 using ::shelf::qwen4_hybrid::mtp_names;
 using ::shelf::qwen4_hybrid::ple_names;
+using ::shelf::qwen4_hybrid::load_qwen4_attention;
+using ::shelf::qwen4_hybrid::load_qwen4_hyper;
+using ::shelf::qwen4_hybrid::load_qwen4_matrix;
+using ::shelf::qwen4_hybrid::load_qwen4_ple;
+using ::shelf::qwen4_hybrid::load_qwen4_small;
+using ::shelf::qwen4_hybrid::expect_qwen4_conv;
+using ::shelf::qwen4_hybrid::expect_qwen4_hyper;
+using ::shelf::qwen4_hybrid::expect_qwen4_tensor_1d;
 namespace qqm = shelf::quantization::manifest;
 
 constexpr const char* kLayerFormat = "model.language_model.layers.%zu.";
@@ -67,41 +77,20 @@ Status load_matrix(const qqb::QuantizedModelReader& reader, const std::string& n
                    gpu::GpuArena& arena, hipStream_t stream,
                    const shelf::weights::WeightLoadOptions& options,
                    shelf::weights::MatrixWeight& out) {
-    auto matrix = shelf::weights::load_quantized_matrix(reader, name, arena, stream, options);
-    if (!matrix.ok()) {
-        std::fprintf(stderr, "qwen4moe matrix load %s: %s\n", name.c_str(),
-                     matrix.status().message().c_str());
-        return matrix.status();
-    }
-    out = matrix.release();
-    return Status::make_ok();
+    return load_qwen4_matrix(reader, name, arena, stream, options, out, "qwen4moe");
 }
 
 Status load_small(const qqb::QuantizedModelReader& reader, const std::string& name,
                   gpu::GpuArena& arena, hipStream_t stream,
                   const shelf::weights::WeightLoadOptions& options, gpu::Tensor& out) {
-    auto tensor = shelf::weights::load_quantized_small(reader, name, arena, stream, options);
-    if (!tensor.ok()) {
-        std::fprintf(stderr, "qwen4moe tensor load %s: %s\n", name.c_str(),
-                     tensor.status().message().c_str());
-        return tensor.status();
-    }
-    out = tensor.release();
-    return Status::make_ok();
+    return load_qwen4_small(reader, name, arena, stream, options, out, "qwen4moe");
 }
 
 Status load_hyper(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                   gpu::GpuArena& arena, hipStream_t stream,
                   const shelf::weights::WeightLoadOptions& options,
                   qwen4_hybrid::Qwen4HyperConnectionWeights& out) {
-    const std::vector<std::string> names = hyper_names(prefix);
-    Status st = load_matrix(reader, names[0], arena, stream, options, out.input_mix_down);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, names[1], arena, stream, options, out.input_mix_up);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, names[2], arena, stream, options, out.block_inject);
-    if (!st.ok()) return st;
-    return load_small(reader, names[3], arena, stream, options, out.hc_norm);
+    return load_qwen4_hyper(reader, prefix, arena, stream, options, out, "qwen4moe");
 }
 
 Status load_mixer(const qqb::QuantizedModelReader& reader, const std::string& prefix,
@@ -121,86 +110,15 @@ Status load_attention(const qqb::QuantizedModelReader& reader, const std::string
                       bool is_gdn, gpu::GpuArena& arena, hipStream_t stream,
                       const shelf::weights::WeightLoadOptions& options,
                       qwen4_hybrid::Qwen4AttentionWeights& out) {
-    out.is_gdn = is_gdn;
-    if (is_gdn) {
-        Status st = load_matrix(reader, prefix + "linear_attn.in_proj_qkv.weight", arena,
-                                stream, options, out.in_proj_qkv);
-        if (!st.ok()) return st;
-        st = load_matrix(reader, prefix + "linear_attn.in_proj_z.weight", arena, stream,
-                         options, out.in_proj_z);
-        if (!st.ok()) return st;
-        st = load_matrix(reader, prefix + "linear_attn.in_proj_a.weight", arena, stream,
-                         options, out.in_proj_a);
-        if (!st.ok()) return st;
-        st = load_matrix(reader, prefix + "linear_attn.in_proj_b.weight", arena, stream,
-                         options, out.in_proj_b);
-        if (!st.ok()) return st;
-        st = load_matrix(reader, prefix + "linear_attn.out_proj.weight", arena, stream,
-                         options, out.out_proj);
-        if (!st.ok()) return st;
-        st = load_small(reader, prefix + "linear_attn.conv1d.weight", arena, stream, options,
-                        out.conv1d);
-        if (!st.ok()) return st;
-        st = load_small(reader, prefix + "linear_attn.norm.weight", arena, stream, options,
-                        out.norm);
-        if (!st.ok()) return st;
-        st = load_small(reader, prefix + "linear_attn.A_log", arena, stream, options,
-                        out.a_log);
-        if (!st.ok()) return st;
-        return load_small(reader, prefix + "linear_attn.dt_bias", arena, stream, options,
-                          out.dt_bias);
-    }
-    Status st = load_matrix(reader, prefix + "self_attn.q_proj.weight", arena, stream,
-                            options, out.q_proj);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "self_attn.k_proj.weight", arena, stream, options,
-                     out.k_proj);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "self_attn.v_proj.weight", arena, stream, options,
-                     out.v_proj);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "self_attn.o_proj.weight", arena, stream, options,
-                     out.o_proj);
-    if (!st.ok()) return st;
-    st = load_small(reader, prefix + "self_attn.q_norm.weight", arena, stream, options,
-                    out.q_norm);
-    if (!st.ok()) return st;
-    st = load_small(reader, prefix + "self_attn.k_norm.weight", arena, stream, options,
-                    out.k_norm);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "self_attn.indexer.index_qk_proj.weight", arena, stream,
-                     options, out.index_qk_proj);
-    if (!st.ok()) return st;
-    st = load_small(reader, prefix + "self_attn.indexer.q_layernorm.weight", arena, stream,
-                    options, out.index_q_layernorm);
-    if (!st.ok()) return st;
-    return load_small(reader, prefix + "self_attn.indexer.k_layernorm.weight", arena, stream,
-                      options, out.index_k_layernorm);
+    return load_qwen4_attention(reader, prefix, is_gdn, arena, stream, options, out,
+                                "qwen4moe");
 }
 
 Status load_ple(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                 gpu::GpuArena& arena, hipStream_t stream,
                 const shelf::weights::WeightLoadOptions& options,
                 qwen4_hybrid::Qwen4PleWeights& out) {
-    Status st = load_matrix(reader, prefix + "ple.key_proj.weight", arena, stream, options,
-                            out.key_proj);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "ple.value_proj.weight", arena, stream, options,
-                     out.value_proj);
-    if (!st.ok()) return st;
-    st = load_small(reader, prefix + "ple.conv1d.weight", arena, stream, options, out.conv1d);
-    if (!st.ok()) return st;
-    st = load_small(reader, prefix + "ple.norm_key.weight", arena, stream, options,
-                    out.norm_key);
-    if (!st.ok()) return st;
-    st = load_small(reader, prefix + "ple.norm_query.weight", arena, stream, options,
-                    out.norm_query);
-    if (!st.ok()) return st;
-    st = load_small(reader, prefix + "ple.norm_conv.weight", arena, stream, options,
-                    out.norm_conv);
-    if (!st.ok()) return st;
-    out.present = true;
-    return Status::make_ok();
+    return load_qwen4_ple(reader, prefix, arena, stream, options, out, "qwen4moe");
 }
 
 Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
@@ -680,36 +598,24 @@ Status expect_matrix(const shelf::weights::MatrixWeight& w, std::uint32_t rows,
 }
 
 Status expect_tensor_1d(const gpu::Tensor& t, std::size_t size, const char* what) {
-    if (t.ndim() != 1u || t.dim(0) != size) {
-        return Status::invalid_argument(
-            (std::string("qwen4moe tensor is not [size]: ") + what).c_str(), __FILE__,
-            __LINE__);
-    }
-    return Status::make_ok();
+    return expect_qwen4_tensor_1d(t, size, what, "qwen4moe");
 }
 
 Status expect_conv(const gpu::Tensor& t, std::size_t features, std::size_t kernel,
                    const char* what) {
-    if (t.ndim() != 3u || t.dim(0) != features || t.dim(1) != 1u || t.dim(2) != kernel) {
-        return Status::invalid_argument(
-            (std::string("qwen4moe depthwise conv is not [features,1,kernel]: ") + what)
-                .c_str(),
-            __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    return expect_qwen4_conv(t, features, kernel, what, "qwen4moe");
 }
 
 Status expect_hyper(const qwen4_hybrid::Qwen4HyperConnectionWeights& hc,
                     std::uint32_t hidden, std::uint32_t hc_count, std::uint32_t lowrank,
                     const char* what) {
-    const std::uint32_t width = hc_count * hidden;
-    Status st = expect_matrix(hc.input_mix_down, lowrank, width, what);
-    if (!st.ok()) return st;
-    st = expect_matrix(hc.input_mix_up, width, lowrank, what);
-    if (!st.ok()) return st;
-    st = expect_matrix(hc.block_inject, hc_count, width, what);
-    if (!st.ok()) return st;
-    return expect_tensor_1d(hc.hc_norm, width, what);
+    const auto matrix_check = [](const shelf::weights::MatrixWeight& w,
+                             std::uint32_t rows, std::uint32_t cols,
+                             const char* what) {
+        return expect_matrix(w, rows, cols, what);
+    };
+    return expect_qwen4_hyper(hc, hidden, hc_count, lowrank, what, "qwen4moe",
+                              matrix_check);
 }
 
 Status expect_experts(const shelf::weights::MatrixWeight& w, std::uint32_t experts,
