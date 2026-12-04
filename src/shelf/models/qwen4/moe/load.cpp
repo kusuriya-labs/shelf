@@ -1,6 +1,7 @@
 #include <shelf/models/qwen4/weights/tensor_alloc.h>
 #include <shelf/models/qwen4/weights/rank_reader.h>
 #include <shelf/models/qwen4/weights/rank_load.h>
+#include <shelf/models/qwen4/moe/expert_load.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/qwen4/weights/weight_validation.h>
 #include <shelf/models/qwen4/weights/weight_load_helpers.h>
@@ -77,20 +78,8 @@ Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::strin
                        gpu::GpuArena& arena, hipStream_t stream,
                        const shelf::weights::WeightLoadOptions& options,
                        qwen4::moe::Qwen4MoeWeights& out) {
-    Status st = load_matrix(reader, prefix + "mlp.gate.weight", arena, stream, options,
-                            out.router);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "mlp.shared_expert_gate.weight", arena, stream, options,
-                     out.shared_gate);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "mlp.shared_expert.gate_proj.weight", arena, stream,
-                     options, out.shared_gate_proj);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "mlp.shared_expert.up_proj.weight", arena, stream,
-                     options, out.shared_up_proj);
-    if (!st.ok()) return st;
-    return load_matrix(reader, prefix + "mlp.shared_expert.down_proj.weight", arena, stream,
-                       options, out.shared_down_proj);
+    return qwen4::moe::load_shared_expert(reader, prefix, arena, stream, options, out,
+                                          "qwen4moe");
 }
 
 // FP8 E4M3 routed expert plane. Each expert is a rank-2 E4M3 matrix with an F32
@@ -261,27 +250,14 @@ Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::strin
                        std::uint32_t tp_size, std::uint32_t tp_rank,
                        gpu::GpuArena& arena, hipStream_t stream, MoeWeights& out,
                        std::uint32_t ep_size, std::uint32_t ep_rank) {
-    const std::uint32_t global_experts =
-        static_cast<std::uint32_t>(config.ffn.num_experts);
-    if (ep_size == 0u) ep_size = 1u;
-    if (ep_rank >= ep_size || (global_experts % ep_size) != 0u) {
-        return Status::unsupported("qwen4moe experts must divide by ep_size", __FILE__,
-                                   __LINE__);
-    }
-    const std::uint32_t local_experts = global_experts / ep_size;
-    const std::uint32_t expert_begin = ep_rank * local_experts;
-    const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
-    const std::uint32_t intermediate =
-        static_cast<std::uint32_t>(config.ffn.moe_intermediate_size);
-    out.experts.global_experts = global_experts;
-    out.experts.local_experts = local_experts;
-    out.experts.expert_begin = expert_begin;
     // No cold-expert plane in this loader: make the empty plane explicit instead of leaving
     // the MatrixWeight default (one expert).
+    const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
+    const std::uint32_t local_intermediate =
+        static_cast<std::uint32_t>(config.ffn.moe_intermediate_size) / tp_size;
     out.gate_experts_host = shelf::weights::MatrixWeight{};
     out.up_experts_host = shelf::weights::MatrixWeight{};
     out.down_experts_host = shelf::weights::MatrixWeight{};
-    const std::uint32_t local_intermediate = intermediate / tp_size;
     out.gate_experts_host.experts = 0u;
     out.gate_experts_host.rows = local_intermediate;
     out.gate_experts_host.cols = hidden;
@@ -295,21 +271,15 @@ Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::strin
     out.down_experts_host.cols = local_intermediate;
     out.down_experts_host.k_padded = local_intermediate;
 
-    auto gate = load_fp8_expert_matrix(reader, prefix, "gate_proj", local_experts,
-                                       expert_begin, hidden, intermediate, tp_size, tp_rank,
-                                       arena, stream);
-    if (!gate.ok()) return gate.status();
-    out.gate_experts = gate.release();
-    auto up = load_fp8_expert_matrix(reader, prefix, "up_proj", local_experts, expert_begin,
-                                     hidden, intermediate, tp_size, tp_rank, arena, stream);
-    if (!up.ok()) return up.status();
-    out.up_experts = up.release();
-    auto down = load_fp8_expert_matrix(reader, prefix, "down_proj", local_experts,
-                                       expert_begin, intermediate, hidden, tp_size, tp_rank,
-                                       arena, stream);
-    if (!down.ok()) return down.status();
-    out.down_experts = down.release();
-    return Status::make_ok();
+    const auto load_plane = [&](const char* projection, std::uint32_t local_experts,
+                                std::uint32_t expert_begin, std::uint32_t k,
+                                std::uint32_t n, shelf::weights::MatrixWeight&,
+                                std::uint32_t plane_tp_size, std::uint32_t plane_tp_rank) {
+        return load_fp8_expert_matrix(reader, prefix, projection, local_experts, expert_begin,
+                                      k, n, plane_tp_size, plane_tp_rank, arena, stream);
+    };
+    return qwen4::moe::load_routed_experts(config, tp_size, tp_rank, ep_size, ep_rank, out,
+                                           load_plane);
 }
 
 Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,

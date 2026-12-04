@@ -200,7 +200,9 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `qwen4/moe` は routed-expert FFN の構造と validation、および Qwen4 MoE FFN の
   lowering を持つ。`Qwen4MoeWeights` が FFN weight view、`Qwen4MoeRankWeights` が
   body と per-layer FFN・expert residency の rank owner、`Qwen4MoeLayerLowering` が
-  body と MoE FFN を合成する
+  body と MoE FFN を合成する。router / shared expert の読み込みと routed expert の
+  range・projection 順は `qwen4/moe/expert_load.h` に 1 実装、物理 encoding の
+  plane 読み込みだけを `exp`（EXL3/MXFP4）と `moe`（block FP8）が持つ
 - `shelf_qwen4exp` は Qwen3.8-Flash-Next（`model_type=qwen4_exp`）固有の
   EXL3/MXFP4 expert loader・`alesha_v3` 後付け中間層ループ・`--moe-cpu` ホスト併用配置を
   担う（詳細は [qwen4exp.md](qwen4exp.md)）

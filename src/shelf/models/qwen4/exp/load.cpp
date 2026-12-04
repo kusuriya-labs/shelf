@@ -1,6 +1,7 @@
 #include <shelf/models/qwen4/weights/tensor_alloc.h>
 #include <shelf/models/qwen4/weights/rank_reader.h>
 #include <shelf/models/qwen4/weights/rank_load.h>
+#include <shelf/models/qwen4/moe/expert_load.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/qwen4/weights/weight_validation.h>
 #include <shelf/models/qwen4/weights/weight_load_helpers.h>
@@ -977,22 +978,8 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
 Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                        GpuArena& arena, hipStream_t stream, const WeightLoadOptions& options,
                        Qwen4ExpMoeWeights& out) {
-    Status st = load_matrix(reader, prefix + "mlp.gate.weight", arena, stream, options,
-                            out.router);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "mlp.shared_expert_gate.weight", arena, stream, options,
-                     out.shared_gate);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "mlp.shared_expert.gate_proj.weight", arena, stream,
-                     options, out.shared_gate_proj);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "mlp.shared_expert.up_proj.weight", arena, stream,
-                     options, out.shared_up_proj);
-    if (!st.ok()) return st;
-    st = load_matrix(reader, prefix + "mlp.shared_expert.down_proj.weight", arena, stream,
-                     options, out.shared_down_proj);
-    if (!st.ok()) return st;
-    return Status::make_ok();
+    return ::shelf::qwen4::moe::load_shared_expert(reader, prefix, arena, stream, options,
+                                                   out, "Qwen4Exp");
 }
 
 Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
@@ -1002,50 +989,16 @@ Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::strin
                 hipStream_t stream,
                 Qwen4ExpMoeWeights& out, std::uint32_t ep_size,
                 std::uint32_t ep_rank) {
-    const std::uint32_t global_experts = static_cast<std::uint32_t>(config.ffn.num_experts);
-    if (ep_size == 0u) ep_size = 1u;
-    if (ep_rank >= ep_size) {
-        return Status::invalid_argument("Qwen4Exp expert load ep_rank is out of range",
-                                        __FILE__, __LINE__);
-    }
-    if ((global_experts % ep_size) != 0u) {
-        return Status::unsupported("Qwen4Exp experts must divide by ep_size", __FILE__,
-                                   __LINE__);
-    }
-    const std::uint32_t local_experts = global_experts / ep_size;
-    const std::uint32_t expert_begin = ep_rank * local_experts;
-    const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
-    const std::uint32_t intermediate =
-        static_cast<std::uint32_t>(config.ffn.moe_intermediate_size);
-    if (tp_size == 0u) {
-        return Status::invalid_argument("Qwen4Exp expert load tp_size is zero", __FILE__,
-                                        __LINE__);
-    }
-    if ((intermediate % tp_size) != 0u) {
-        return Status::unsupported(
-            "Qwen4Exp routed expert intermediate size must divide by tp_size", __FILE__,
-            __LINE__);
-    }
-    out.experts.global_experts = global_experts;
-    out.experts.local_experts = local_experts;
-    out.experts.expert_begin = expert_begin;
-
-    auto gate = load_expert_matrix(reader, prefix, "gate_proj", local_experts, expert_begin,
-                                   hidden, intermediate, host_experts, host_arena, arena,
-                                   stream, out.gate_experts_host, tp_size, tp_rank);
-    if (!gate.ok()) return gate.status();
-    out.gate_experts = gate.release();
-    auto up = load_expert_matrix(reader, prefix, "up_proj", local_experts, expert_begin,
-                                 hidden, intermediate, host_experts, host_arena, arena,
-                                 stream, out.up_experts_host, tp_size, tp_rank);
-    if (!up.ok()) return up.status();
-    out.up_experts = up.release();
-    auto down = load_expert_matrix(reader, prefix, "down_proj", local_experts, expert_begin,
-                                   intermediate, hidden, host_experts, host_arena, arena,
-                                   stream, out.down_experts_host, tp_size, tp_rank);
-    if (!down.ok()) return down.status();
-    out.down_experts = down.release();
-    return Status::make_ok();
+    const auto load_plane = [&](const char* projection, std::uint32_t local_experts,
+                                std::uint32_t expert_begin, std::uint32_t k,
+                                std::uint32_t n, shelf::weights::MatrixWeight& host_plane,
+                                std::uint32_t plane_tp_size, std::uint32_t plane_tp_rank) {
+        return load_expert_matrix(reader, prefix, projection, local_experts, expert_begin, k,
+                                  n, host_experts, host_arena, arena, stream, host_plane,
+                                  plane_tp_size, plane_tp_rank);
+    };
+    return ::shelf::qwen4::moe::load_routed_experts(config, tp_size, tp_rank, ep_size,
+                                                    ep_rank, out, load_plane);
 }
 
 Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
