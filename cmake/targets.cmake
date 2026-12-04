@@ -424,7 +424,6 @@ set(
     src/shelf/models/qwen35/weights/model_weights.cpp
     src/shelf/models/qwen35/weights/tensor_parallel_plan.cpp
     src/shelf/models/qwen35/model/qwen35_config.cpp
-    src/shelf/models/qwen35/model/rope_profile.cpp
     src/shelf/models/qwen35/model/tensor_parallel_context.cpp
     src/shelf/models/qwen35/model/qwen35_model.cpp
     src/shelf/models/qwen35/model/looped_adapter.cpp
@@ -442,6 +441,7 @@ set(
     src/shelf/models/common/qwen_hybrid/tensor_partition.cpp
     src/shelf/models/common/qwen_hybrid/tensor_parallel_context.cpp
     src/shelf/models/common/qwen_hybrid/looped_adapter_io.cpp
+    src/shelf/models/common/qwen_hybrid/rope_profile.cpp
 )
 
 add_library(shelf_qwen_hybrid STATIC ${SHELF_QWEN_HYBRID_SOURCES})

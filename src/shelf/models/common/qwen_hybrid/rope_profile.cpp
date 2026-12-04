@@ -1,11 +1,11 @@
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/qwen35/model/rope_profile.h>
+#include <shelf/models/common/qwen_hybrid/rope_profile.h>
 #include <cmath>
 #include <fstream>
 #include <nlohmann/json.hpp>
 
 namespace shelf {
-namespace qwen35 {
+namespace qwen_hybrid {
 
 namespace {
 
@@ -17,34 +17,34 @@ bool finite_positive(double v) {
 
 }
 
-Result<Qwen35RopeParameters> read_qwen35_rope_parameters(const std::string& model_dir) {
+Result<QwenRopeParameters> read_qwen_rope_parameters(const std::string& model_dir) {
     Status identity = shelf::qwen_hybrid::check_config_identity(model_dir);
     if (!identity.ok()) return identity;
     std::ifstream f(model_dir + "/config.json");
     if (!f.is_open()) {
         return Status::invalid_argument(
-            "read_qwen35_rope_parameters: cannot open config.json", __FILE__, __LINE__);
+            "read_qwen_rope_parameters: cannot open config.json", __FILE__, __LINE__);
     }
     nlohmann::json root;
     try {
         f >> root;
     } catch (const nlohmann::json::exception& e) {
         return Status::invalid_argument(
-            ("read_qwen35_rope_parameters: bad config.json: " + std::string(e.what())).c_str(),
+            ("read_qwen_rope_parameters: bad config.json: " + std::string(e.what())).c_str(),
             __FILE__, __LINE__);
     }
     if (!root.is_object() || !root.contains("text_config") || !root["text_config"].is_object()) {
         return Status::invalid_argument(
-            "read_qwen35_rope_parameters: config.json missing text_config", __FILE__, __LINE__);
+            "read_qwen_rope_parameters: config.json missing text_config", __FILE__, __LINE__);
     }
     const nlohmann::json& t = root["text_config"];
 
-    Qwen35RopeParameters params;
+    QwenRopeParameters params;
     if (t.contains("head_dim") && t["head_dim"].is_number()) {
         const double v = t["head_dim"].get<double>();
         if (!std::isfinite(v) || v <= 0.0 || v > 65535.0) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: invalid head_dim", __FILE__, __LINE__);
+                "read_qwen_rope_parameters: invalid head_dim", __FILE__, __LINE__);
         }
         params.head_dim = static_cast<std::uint32_t>(v);
     }
@@ -52,7 +52,7 @@ Result<Qwen35RopeParameters> read_qwen35_rope_parameters(const std::string& mode
         const double v = t["max_position_embeddings"].get<double>();
         if (!std::isfinite(v) || v <= 0.0 || v > 4294967295.0) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: invalid max_position_embeddings", __FILE__, __LINE__);
+                "read_qwen_rope_parameters: invalid max_position_embeddings", __FILE__, __LINE__);
         }
         params.max_position_embeddings = static_cast<std::uint32_t>(v);
     }
@@ -65,12 +65,12 @@ Result<Qwen35RopeParameters> read_qwen35_rope_parameters(const std::string& mode
     if (rp.contains("rope_type")) {
         if (!rp["rope_type"].is_string()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: rope_type must be a string", __FILE__, __LINE__);
+                "read_qwen_rope_parameters: rope_type must be a string", __FILE__, __LINE__);
         }
         params.rope_type = rp["rope_type"].get<std::string>();
         if (params.rope_type != "default" && params.rope_type != "yarn") {
             return Status::unsupported(
-                ("read_qwen35_rope_parameters: unsupported rope_type '" + params.rope_type + "'")
+                ("read_qwen_rope_parameters: unsupported rope_type '" + params.rope_type + "'")
                     .c_str(),
                 __FILE__, __LINE__);
         }
@@ -78,19 +78,19 @@ Result<Qwen35RopeParameters> read_qwen35_rope_parameters(const std::string& mode
     if (rp.contains("rope_theta")) {
         if (!rp["rope_theta"].is_number()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: rope_theta must be a number", __FILE__, __LINE__);
+                "read_qwen_rope_parameters: rope_theta must be a number", __FILE__, __LINE__);
         }
         params.theta = rp["rope_theta"].get<double>();
         if (!finite_positive(params.theta)) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: rope_theta must be finite and positive",
+                "read_qwen_rope_parameters: rope_theta must be finite and positive",
                 __FILE__, __LINE__);
         }
     }
     if (rp.contains("partial_rotary_factor")) {
         if (!rp["partial_rotary_factor"].is_number()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: partial_rotary_factor must be a number",
+                "read_qwen_rope_parameters: partial_rotary_factor must be a number",
                 __FILE__, __LINE__);
         }
         params.partial_rotary_factor = rp["partial_rotary_factor"].get<double>();
@@ -100,33 +100,33 @@ Result<Qwen35RopeParameters> read_qwen35_rope_parameters(const std::string& mode
     if (!std::isfinite(params.partial_rotary_factor) || params.partial_rotary_factor <= 0.0 ||
         params.partial_rotary_factor > 1.0) {
         return Status::invalid_argument(
-            "read_qwen35_rope_parameters: partial_rotary_factor must be in (0, 1]",
+            "read_qwen_rope_parameters: partial_rotary_factor must be in (0, 1]",
             __FILE__, __LINE__);
     }
 
     if (rp.contains("factor")) {
         if (!rp["factor"].is_number()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: factor must be a number", __FILE__, __LINE__);
+                "read_qwen_rope_parameters: factor must be a number", __FILE__, __LINE__);
         }
         params.factor = rp["factor"].get<double>();
         params.has_factor = true;
         if (!finite_positive(params.factor)) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: factor must be finite and positive", __FILE__,
+                "read_qwen_rope_parameters: factor must be finite and positive", __FILE__,
                 __LINE__);
         }
     }
     if (rp.contains("original_max_position_embeddings")) {
         if (!rp["original_max_position_embeddings"].is_number()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: original_max_position_embeddings must be a number",
+                "read_qwen_rope_parameters: original_max_position_embeddings must be a number",
                 __FILE__, __LINE__);
         }
         const double v = rp["original_max_position_embeddings"].get<double>();
         if (!std::isfinite(v) || v <= 0.0 || v > 4294967295.0) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: invalid original_max_position_embeddings",
+                "read_qwen_rope_parameters: invalid original_max_position_embeddings",
                 __FILE__, __LINE__);
         }
         params.original_max_position_embeddings = static_cast<std::uint32_t>(v);
@@ -134,51 +134,51 @@ Result<Qwen35RopeParameters> read_qwen35_rope_parameters(const std::string& mode
     if (rp.contains("beta_fast")) {
         if (!rp["beta_fast"].is_number()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: beta_fast must be a number", __FILE__, __LINE__);
+                "read_qwen_rope_parameters: beta_fast must be a number", __FILE__, __LINE__);
         }
         params.beta_fast = rp["beta_fast"].get<double>();
         if (!finite_positive(params.beta_fast)) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: beta_fast must be finite and positive", __FILE__,
+                "read_qwen_rope_parameters: beta_fast must be finite and positive", __FILE__,
                 __LINE__);
         }
     }
     if (rp.contains("beta_slow")) {
         if (!rp["beta_slow"].is_number()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: beta_slow must be a number", __FILE__, __LINE__);
+                "read_qwen_rope_parameters: beta_slow must be a number", __FILE__, __LINE__);
         }
         params.beta_slow = rp["beta_slow"].get<double>();
         if (!finite_positive(params.beta_slow)) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: beta_slow must be finite and positive", __FILE__,
+                "read_qwen_rope_parameters: beta_slow must be finite and positive", __FILE__,
                 __LINE__);
         }
     }
     if (rp.contains("truncate")) {
         if (!rp["truncate"].is_boolean()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: truncate must be a boolean", __FILE__, __LINE__);
+                "read_qwen_rope_parameters: truncate must be a boolean", __FILE__, __LINE__);
         }
         params.truncate = rp["truncate"].get<bool>();
     }
     if (rp.contains("attention_factor")) {
         if (!rp["attention_factor"].is_number()) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: attention_factor must be a number", __FILE__,
+                "read_qwen_rope_parameters: attention_factor must be a number", __FILE__,
                 __LINE__);
         }
         params.attention_factor = rp["attention_factor"].get<double>();
         params.has_attention_factor = true;
         if (!finite_positive(params.attention_factor)) {
             return Status::invalid_argument(
-                "read_qwen35_rope_parameters: attention_factor must be finite and positive",
+                "read_qwen_rope_parameters: attention_factor must be finite and positive",
                 __FILE__, __LINE__);
         }
     }
     if (rp.contains("mscale") || rp.contains("mscale_all_dim")) {
         return Status::unsupported(
-            "read_qwen35_rope_parameters: mscale / mscale_all_dim are not supported",
+            "read_qwen_rope_parameters: mscale / mscale_all_dim are not supported",
             __FILE__, __LINE__);
     }
     return params;
@@ -194,7 +194,7 @@ Result<RopeFactorSelection> parse_rope_factor_selection(const std::string& text)
 }
 
 Result<EffectiveRopeProfile> resolve_effective_rope_profile(
-    const Qwen35RopeParameters& params, RopeFactorSelection selection) {
+    const QwenRopeParameters& params, RopeFactorSelection selection) {
     if (!finite_positive(params.theta)) {
         return Status::invalid_argument("resolve_effective_rope_profile: invalid theta", __FILE__,
                                         __LINE__);

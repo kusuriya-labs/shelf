@@ -153,8 +153,9 @@ int main() {
         const auto& supported = shelf::qwen_hybrid::supported_model_identities();
         check(supported == std::vector<std::string>{"qwen3_5", "qwen3_5_text", "qwen3_5_qsa",
                                                     "qwen3_5_moe", "qwen3_5_moe_text",
-                                                    "qwen4_exp", "qwen4_exp_text"},
-              "the supported identity set includes the Qwen3.5 families and Qwen4Exp");
+                                                    "qwen4_exp", "qwen4_exp_text",
+                                                    "qwen4_moe", "qwen4_moe_text"},
+              "the supported identity set includes the Qwen3.5 and Qwen4 families");
     }
 
     fs::remove_all(g_root);
