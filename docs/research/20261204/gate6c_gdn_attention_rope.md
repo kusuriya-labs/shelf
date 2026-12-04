@@ -78,6 +78,7 @@
 | `test_qwen4exp_hyper_site` | PASS（2 passed） |
 | `test_qwen4exp_ple_site` | PASS（3 passed） |
 | `test_qwen4exp_ple_prefetch` | PASS |
+| `test_architecture_boundaries`（qwen_backbone 検査追加後） | passed=1762, failed=0 |
 
 実 checkpoint（GDN 移動後に取得）:
 
@@ -95,8 +96,12 @@
 - `qwen4_hybrid/qsa_lowering.*` の Qwen4 geometry 変換部分の family 配置の確認。
 - `emitter.h` / `geometry_check.h` の家族非依存化。
 - `gdn_state_layout.h` の config 依存解消。
-- `shelf_qwen_backbone` 相当の CMake target 新設（今回は GDN/Attention/RoPE が
-  header + 1 source のため、既存 target の source 登録のみ更新）。
+- `shelf_qwen_backbone` 相当の CMake target 新設。backbone の source はまだ
+  `shelf_qwen_hybrid` / `shelf_qwen4_hybrid` の source list にあり、
+  `check_config_identity` と `emitter.h` の移動後に分離する。
+- `test_architecture_boundaries` に qwen_backbone が具体 family、
+  `QwenHybridConfig`、`Qwen4TextConfig`、`Executor`、`LocalRuntime` を参照しない
+  検査を追加した。
 - clean build。
 
 ## 6. 判定

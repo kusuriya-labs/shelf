@@ -594,6 +594,17 @@ int main() {
     scan_clean(root / "include/shelf/models/common/moe", {"qwen", "Qwen"});
     scan_clean(root / "src/shelf/models/common/moe", {"qwen", "Qwen"});
 
+    const std::vector<fs::path> backbone_dirs = {
+        root / "include/shelf/models/common/qwen_backbone",
+        root / "src/shelf/models/common/qwen_backbone",
+    };
+    for (const auto& dir : backbone_dirs) {
+        scan_clean(dir, {"qwen35", "qwen4exp", "qwen4moe", "plamo3",
+                         "hunyuan_dense", "inkling2", "QwenHybridConfig",
+                         "Qwen4TextConfig", "Executor", "ContinuousBatcher",
+                         "LocalRuntime"});
+    }
+
     check_cmake_target_edges(root);
     check_no_orphan_model_sources(root);
     check_single_local_construction(root);
