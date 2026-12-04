@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/rank_reader.h>
 #include <shelf/models/common/qwen4_hybrid/rank_load.h>
 #include <shelf/models/common/qwen4_hybrid/tp_plan.h>
 #include <shelf/models/common/qwen4_hybrid/weight_validation.h>
@@ -47,6 +48,9 @@ using ::shelf::qwen4_hybrid::load_qwen4_lm_head;
 using ::shelf::qwen4_hybrid::load_qwen4_mixer;
 using ::shelf::qwen4_hybrid::qwen4_layer_range;
 using ::shelf::qwen4_hybrid::Qwen4LayerRange;
+using ::shelf::qwen4_hybrid::open_qwen4_rank_reader;
+using ::shelf::qwen4_hybrid::Qwen4RankReader;
+using ::shelf::qwen4_hybrid::Qwen4RankReaderRequest;
 using ::shelf::qwen4_hybrid::build_qwen4_tp_plan;
 using ::shelf::qwen4_hybrid::Qwen4TpPlanRequest;
 using ::shelf::qwen4_hybrid::load_qwen4_matrix;
@@ -1294,16 +1298,19 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     if (!plan_result.ok()) return plan_result.status();
     const TensorPartitionPlan& plan = plan_result.value();
 
-    const std::vector<std::string> names = qwen4exp_rank_logical_names(
-        config, options.tp_size, options.tp_rank, options.load_mtp, options.mtp_only,
-        options.stage, ep_size, ep_rank, options.mtp_split);
-    auto reader_result = qhy::open_quantized_model_reader(
-        model_dir, names, options.verify_quantized_payload_crc);
-    if (!reader_result.ok()) return reader_result.status();
-    const qqb::QuantizedModelReader reader = reader_result.release();
-
-    WeightLoadOptions weight_options;
-    weight_options.partition_plan = &plan;
+    Qwen4RankReaderRequest reader_request;
+    reader_request.load_mtp = options.load_mtp;
+    reader_request.mtp_only = options.mtp_only;
+    reader_request.mtp_split = options.mtp_split;
+    reader_request.verify_quantized_payload_crc = options.verify_quantized_payload_crc;
+    reader_request.ep_size = ep_size;
+    reader_request.ep_rank = ep_rank;
+    reader_request.stage = options.stage;
+    auto opened =
+        open_qwen4_rank_reader(model_dir, config, plan, reader_request);
+    if (!opened.ok()) return opened.status();
+    const qqb::QuantizedModelReader& reader = opened.value().reader;
+    const WeightLoadOptions& weight_options = opened.value().weight_options;
 
     Qwen4ExpRankWeights out;
     out.layers.resize(config.num_hidden_layers);

@@ -673,7 +673,8 @@ int main() {
                                        "Status load_qwen4_ple(",
                                        "Status load_qwen4_embedding(",
                                        "Status load_qwen4_lm_head(",
-                                       "Status load_qwen4_layer_body("}) {
+                                       "Status load_qwen4_layer_body(",
+                                       "Result<Qwen4RankReader> open_qwen4_rank_reader("}) {
                 if (contains(code, needle)) {
                     fail(file.string() + " duplicates the logical schema: " + needle);
                 }
