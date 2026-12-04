@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
-#include <shelf/models/common/qwen4_hybrid/ple_table.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/qwen4moe/weights/qwen4moe_weights.h>
 
 #include <hip/hip_runtime.h>
@@ -39,7 +39,7 @@ class Qwen4MoeModel final {
         return config_;
     }
     [[nodiscard]] const RankWeights& weights() const noexcept { return weights_; }
-    [[nodiscard]] const std::shared_ptr<const qwen4_hybrid::PleTable>& ple_table() const noexcept {
+    [[nodiscard]] const std::shared_ptr<const qwen_backbone::PleTable>& ple_table() const noexcept {
         return ple_table_;
     }
 
@@ -48,7 +48,7 @@ class Qwen4MoeModel final {
 
     RankWeights weights_;
     qwen4_hybrid::Qwen4TextConfig config_;
-    std::shared_ptr<const qwen4_hybrid::PleTable> ple_table_;
+    std::shared_ptr<const qwen_backbone::PleTable> ple_table_;
 };
 
 }  // namespace qwen4moe

@@ -2,7 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
-#include <shelf/models/common/qwen4_hybrid/ple_table.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 
 #include <cstdint>
 #include <memory>
@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4_hybrid {
+namespace qwen_backbone {
 
 // Builds the PLE external input for one scheduled batch. Token history is kept per
 // sequence slot; a prefix cache that restores tokens this history never saw must seed it
@@ -37,5 +37,5 @@ class PleInputRuntime {
     std::unordered_map<std::uint32_t, std::vector<std::int32_t>> history_;
 };
 
-}  // namespace qwen4_hybrid
+}  // namespace qwen_backbone
 }  // namespace shelf

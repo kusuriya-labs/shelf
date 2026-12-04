@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_model.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
 #include <shelf/quantization/ngram/ngram.h>
@@ -133,7 +134,10 @@ int main() {
         auto bad = manifest;
         bad.tables[0].head = 16;
         std::ofstream(root / "ngram_manifest.json") << nq::serialize_manifest(bad).value();
-        check(!PleTable::load(root.string(), config).ok(), "reject geometry");
+        auto bad_geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+        check(!bad_geometry.ok() ||
+                  !PleTable::load(root.string(), bad_geometry.value()).ok(),
+              "reject geometry");
         std::ofstream(root / "ngram_manifest.json") << json.value();
         auto source = shelf::io::SafetensorsReader::open((root / manifest.tables[0].shard).string());
         check(source.ok(), "corrupt source open");
@@ -151,7 +155,8 @@ int main() {
                   corrupt.status().message().find("invalid scale") != std::string::npos,
               "TP=1 model reports the corrupt Ngram shard and cause");
         std::ofstream(root / "ngram_manifest.json") << "{";
-        check(!PleTable::load(root.string(), config).ok(), "reject corrupt manifest");
+        check(!PleTable::load(root.string(), bad_geometry.value()).ok(),
+              "reject corrupt manifest");
     }
     unsetenv("SHELF_PLE_HOT_CACHE_GIB");
     fs::remove_all(root);

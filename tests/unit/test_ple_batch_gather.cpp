@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
@@ -117,7 +118,12 @@ int main() {
     check(json.ok(), "manifest serialize");
     std::ofstream(root / "ngram_manifest.json") << json.value();
 
-    auto loaded = PleTable::load(root.string(), config);
+    auto geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+    if (!geometry.ok()) {
+        std::printf("geometry: %s\n", geometry.status().message().c_str());
+        return 1;
+    }
+    auto loaded = PleTable::load(root.string(), geometry.value());
     check(loaded.ok(), "table load");
     if (loaded.ok()) {
         const PleTable& table = loaded.value();
@@ -161,6 +167,8 @@ int main() {
     fs::create_directories(fp8);
     config.ple.split_ngram_parts = 1u;
     const auto padded = shelf::qwen4exp::qwen4exp_ple_padded_rows(config, 0u);
+    auto fp8_geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+    check(fp8_geometry.ok(), "FP8 geometry resolves");
     const std::string prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
     const std::string weight = prefix + "shard_0.weight";
     const std::string scale = prefix + "weight_scale";
@@ -181,7 +189,7 @@ int main() {
             std::ofstream(fp8 / "model.safetensors.index.json")
                 << R"({"weight_map":{")" << weight << R"(":"weights.safetensors",")"
                 << scale << R"(":"weights.safetensors"}})";
-            auto table = PleTable::load(fp8.string(), config);
+            auto table = PleTable::load(fp8.string(), fp8_geometry.value());
             check(table.ok(), "legacy FP8 load");
             if (table.ok()) {
                 auto row = table.value().decode_row(0);

@@ -538,8 +538,9 @@ target_compile_options(shelf_moe PRIVATE -Wall -Wextra -Wpedantic -Werror=return
 set(
     SHELF_QWEN4_HYBRID_SOURCES
     src/shelf/models/common/qwen4_hybrid/config.cpp
-    src/shelf/models/common/qwen4_hybrid/ple_table.cpp
-    src/shelf/models/common/qwen4_hybrid/ple_input.cpp
+    src/shelf/models/common/qwen4_hybrid/ple_geometry.cpp
+    src/shelf/models/common/qwen_backbone/ple/table.cpp
+    src/shelf/models/common/qwen_backbone/ple/input.cpp
     src/shelf/models/common/qwen_backbone/hyper_connection/lowering.cpp
     src/shelf/models/common/qwen4_hybrid/layer_lowering.cpp
     src/shelf/models/common/qwen4_hybrid/moe_lowering.cpp
@@ -566,7 +567,6 @@ set(
     src/shelf/models/qwen4exp/model/qwen4exp_config.cpp
     src/shelf/models/qwen4exp/model/qwen4exp_model.cpp
     src/shelf/models/qwen4exp/model/looped_adapter.cpp
-    src/shelf/models/qwen4exp/weights/ple_table.cpp
     src/shelf/models/qwen4exp/weights/qwen4exp_load.cpp
     src/shelf/models/qwen4exp/runtime/tp_rank_model.cpp
     src/shelf/models/qwen4exp/runtime/pipeline_stage_model.cpp

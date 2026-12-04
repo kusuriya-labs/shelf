@@ -1,4 +1,4 @@
-#include <shelf/models/common/qwen4_hybrid/ple_table.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/exl3/exl3.h>
@@ -31,7 +31,7 @@
 #include <shelf/io/safetensors_reader.h>
 
 namespace shelf {
-namespace qwen4_hybrid {
+namespace qwen_backbone {
 
 namespace {
 float bf16_bits_to_f32(std::uint16_t bits) {
@@ -42,16 +42,6 @@ float bf16_bits_to_f32(std::uint16_t bits) {
 }
 }  // namespace
 namespace {
-
-// Every PLE row packs one value per hashed head, so the row width is the configured
-// per-head width. The n-gram codebook form additionally fixes its own head layout.
-std::uint32_t ple_row_width(const Qwen4TextConfig& config) {
-    // A hand-built config may set the embed width without the derived head width.
-    if (config.ple.head_dim != 0u) return static_cast<std::uint32_t>(config.ple.head_dim);
-    const std::size_t heads = config.ple.ngram_heads();
-    return heads == 0u ? 0u
-                       : static_cast<std::uint32_t>(config.ple.embed_dim / heads);
-}
 
 std::uint64_t ple_hot_cache_bytes() noexcept {
     const char* value = std::getenv("SHELF_PLE_HOT_CACHE_GIB");
@@ -70,7 +60,7 @@ void PleTable::FreeDeleter::operator()(void* p) const noexcept {
 }
 
 Result<PleTable> PleTable::load_ngram(const std::string& root,
-                                      const Qwen4TextConfig& config) {
+                                      const PleGeometry& geometry) {
     namespace nq = shelf::quantization::ngram;
     std::ifstream input(root + "/ngram_manifest.json");
     if (!input) return Status::invalid_argument("cannot open ngram manifest", __FILE__, __LINE__);
@@ -79,35 +69,36 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
     if (!manifest.ok()) return manifest.status();
     auto valid = nq::validate_bundle(root, manifest.value());
     if (!valid.ok()) return valid;
-    auto sizes = qwen4_ple_head_vocab_sizes(config, 0u);
-    auto offsets = qwen4_ple_head_offsets(config, 0u);
-    auto multipliers = qwen4_ple_layer_multipliers(config, 0u);
-    const auto layers = config.ple_layers();
-    if (!sizes.ok() || !offsets.ok() || !multipliers.ok() || layers.size() != 1u ||
-        manifest.value().tables.size() != sizes.value().size() ||
-        manifest.value().tables.size() != offsets.value().size()) {
-        return Status::invalid_argument("ngram PLE geometry differs from config", __FILE__, __LINE__);
+    const auto& sizes = geometry.head_vocab_sizes;
+    const auto& offsets = geometry.head_offsets;
+    if (manifest.value().tables.size() != sizes.size() ||
+        manifest.value().tables.size() != offsets.size()) {
+        return Status::invalid_argument("ngram PLE geometry differs from the resolved geometry",
+                                        __FILE__, __LINE__);
     }
     PleTable result;
     result.format_ = TableFormat::Ngram;
-    result.row_width_ = ple_row_width(config);
-    result.ngram_size_ = static_cast<std::uint32_t>(config.ple.ngram_size);
-    result.heads_per_ngram_ = static_cast<std::uint32_t>(config.ple.heads_per_ngram);
-    result.eos_token_id_ = config.ple.eos_token_id;
-    result.head_offsets_.assign(offsets.value().begin(), offsets.value().end());
-    result.head_vocab_sizes_.assign(sizes.value().begin(), sizes.value().end());
-    result.layer_multipliers_ = multipliers.value();
-    result.rows_ = offsets.value().back() + sizes.value().back();
-    result.shard_count_ = static_cast<std::uint32_t>(sizes.value().size());
+    result.row_width_ = geometry.row_width;
+    result.ngram_size_ = geometry.ngram_size;
+    result.heads_per_ngram_ = geometry.heads_per_ngram;
+    result.eos_token_id_ = geometry.eos_token_id;
+    result.head_offsets_ = offsets;
+    result.head_vocab_sizes_ = sizes;
+    result.layer_multipliers_ = geometry.layer_multipliers;
+    result.rows_ = static_cast<std::uint64_t>(offsets.back() + sizes.back());
+    result.shard_count_ = static_cast<std::uint32_t>(sizes.size());
     result.ngram_ = std::make_shared<NgramState>();
-    result.ngram_->heads.resize(sizes.value().size());
+    result.ngram_->heads.resize(sizes.size());
     result.ngram_->capacity = static_cast<std::size_t>(ple_hot_cache_bytes() / (static_cast<std::uint64_t>(kHotBlockRows) * result.row_width_));
     for (const auto& t : manifest.value().tables) {
-        if (t.head >= result.ngram_->heads.size() || t.layer != layers[0] ||
-            t.ngram_order != 2u + t.head / config.ple.heads_per_ngram ||
-            t.dim != result.row_width_ || t.rows != sizes.value()[t.head] ||
+        if (t.head >= result.ngram_->heads.size() ||
+            t.layer != static_cast<std::size_t>(geometry.layer) ||
+            t.ngram_order != 2u + t.head / geometry.heads_per_ngram ||
+            t.dim != static_cast<std::size_t>(result.row_width_) ||
+            t.rows != static_cast<std::size_t>(sizes[t.head]) ||
             result.ngram_->heads[t.head].reader) {
-            return Status::invalid_argument("ngram PLE table differs from config", __FILE__, __LINE__);
+            return Status::invalid_argument("ngram PLE table differs from the resolved geometry",
+                                            __FILE__, __LINE__);
         }
         auto opened = io::SafetensorsReader::open((std::filesystem::path(root) / t.shard).string());
         if (!opened.ok()) return opened.status();
@@ -133,14 +124,13 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
 }
 
 Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
-                                             const Qwen4TextConfig& config) {
-    const std::vector<std::size_t> ple_layers = config.ple_layers();
-    if (ple_layers.size() != 1u) {
-        return Status::unsupported(
-            "PLE table load expects exactly one ple_layer_ids entry", __FILE__, __LINE__);
+                                             const PleGeometry& geometry) {
+    if (geometry.split_ngram_parts == 0u || geometry.padded_rows == 0u) {
+        return Status::invalid_argument("FP8 PLE geometry is incomplete", __FILE__,
+                                        __LINE__);
     }
     const std::string prefix = "model.language_model.layers." +
-                               std::to_string(ple_layers[0]) +
+                               std::to_string(geometry.layer) +
                                ".ple.ple_embedding.";
     const std::string index_path = model_dir + "/model.safetensors.index.json";
     std::ifstream index_file(index_path);
@@ -175,29 +165,20 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
             !shards.emplace(id, name).second)
             return Status::invalid_argument("invalid PLE shard index", __FILE__, __LINE__);
     }
-    if (shards.empty() || shards.size() != config.ple.split_ngram_parts) {
+    if (shards.empty() || shards.size() != geometry.split_ngram_parts) {
         return Status::invalid_argument("PLE shard count differs from split_ngram_parts",
                                         __FILE__, __LINE__);
     }
-    const auto head_sizes = qwen4_ple_head_vocab_sizes(config, 0u);
-    const auto head_offsets = qwen4_ple_head_offsets(config, 0u);
-    const auto multipliers = qwen4_ple_layer_multipliers(config, 0u);
-    if (!head_sizes.ok() || !head_offsets.ok() || !multipliers.ok()) {
-        return Status::invalid_argument("cannot derive PLE hash metadata from config",
-                                        __FILE__, __LINE__);
-    }
     PleTable table;
-    auto padded_rows = qwen4_ple_padded_rows(config, 0u);
-    if (!padded_rows.ok()) return padded_rows.status();
-    table.rows_ = padded_rows.value();
-    table.row_width_ = ple_row_width(config);
+    table.rows_ = geometry.padded_rows;
+    table.row_width_ = geometry.row_width;
     table.shard_count_ = static_cast<std::uint32_t>(shards.size());
-    table.ngram_size_ = static_cast<std::uint32_t>(config.ple.ngram_size);
-    table.heads_per_ngram_ = static_cast<std::uint32_t>(config.ple.heads_per_ngram);
-    table.eos_token_id_ = config.ple.eos_token_id;
-    table.head_offsets_.assign(head_offsets.value().begin(), head_offsets.value().end());
-    table.head_vocab_sizes_.assign(head_sizes.value().begin(), head_sizes.value().end());
-    table.layer_multipliers_.assign(multipliers.value().begin(), multipliers.value().end());
+    table.ngram_size_ = geometry.ngram_size;
+    table.heads_per_ngram_ = geometry.heads_per_ngram;
+    table.eos_token_id_ = geometry.eos_token_id;
+    table.head_offsets_ = geometry.head_offsets;
+    table.head_vocab_sizes_ = geometry.head_vocab_sizes;
+    table.layer_multipliers_ = geometry.layer_multipliers;
 
     std::map<std::string, std::unique_ptr<shelf::io::SafetensorsReader>> readers;
     std::mutex readers_mutex;
@@ -338,7 +319,9 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
 }
 
 Result<PleTable> PleTable::load(const std::string& model_dir,
-                                const Qwen4TextConfig& config) {
+                                const PleGeometry& geometry) {
+    Status valid = validate_ple_geometry(geometry);
+    if (!valid.ok()) return valid;
     const std::string manifest_path = model_dir + "/ngram_manifest.json";
     std::error_code manifest_error;
     const auto manifest_status = std::filesystem::symlink_status(manifest_path, manifest_error);
@@ -347,7 +330,7 @@ Result<PleTable> PleTable::load(const std::string& model_dir,
             .with_context(manifest_path);
     }
     if (manifest_status.type() != std::filesystem::file_type::not_found) {
-        auto loaded = load_ngram(model_dir, config);
+        auto loaded = load_ngram(model_dir, geometry);
         if (!loaded.ok()) return loaded.status().with_context(manifest_path);
         return loaded;
     }
@@ -358,7 +341,7 @@ Result<PleTable> PleTable::load(const std::string& model_dir,
             return Status::invalid_argument(std::strerror(errno), __FILE__, __LINE__)
                 .with_context(path);
         }
-        auto loaded = load_index_shards(model_dir, config);
+        auto loaded = load_index_shards(model_dir, geometry);
         if (!loaded.ok()) {
             return loaded.status().with_context(model_dir + "/model.safetensors.index.json");
         }
@@ -372,13 +355,13 @@ Result<PleTable> PleTable::load(const std::string& model_dir,
 }
 
 Result<std::shared_ptr<const PleTable>> PleTable::load_shared(
-    const std::string& model_dir, const Qwen4TextConfig& config) {
+    const std::string& model_dir, const PleGeometry& geometry) {
     static std::mutex mutex;
     static std::unordered_map<std::string, std::weak_ptr<const PleTable>> cache;
     std::lock_guard<std::mutex> lock(mutex);
     auto& entry = cache[model_dir];
     if (auto existing = entry.lock()) return existing;
-    auto loaded = load(model_dir, config);
+    auto loaded = load(model_dir, geometry);
     if (!loaded.ok()) return loaded.status();
     auto table = std::make_shared<const PleTable>(loaded.release());
     entry = table;
@@ -617,5 +600,5 @@ Result<std::vector<bf16_t>> PleTable::gather_bf16_stateless(
     return gather_bf16_batch(prefix_tail, tokens);
 }
 
-}  // namespace qwen4_hybrid
+}  // namespace qwen_backbone
 }  // namespace shelf

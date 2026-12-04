@@ -2,7 +2,7 @@
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen4_hybrid/ple_table.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/qwen4exp/model/looped_adapter.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
 #include <shelf/models/qwen4exp/weights/qwen4exp_weights.h>
@@ -16,7 +16,7 @@
 namespace shelf {
 namespace qwen4exp {
 
-using PleTable = ::shelf::qwen4_hybrid::PleTable;
+using PleTable = ::shelf::qwen_backbone::PleTable;
 
 class Qwen4ExpModel final {
  public:

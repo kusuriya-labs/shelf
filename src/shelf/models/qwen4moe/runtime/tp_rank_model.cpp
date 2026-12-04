@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/qwen4moe/runtime/tp_rank_model.h>
 
@@ -35,7 +36,7 @@ namespace q35r = shelf::runtime;
 namespace qhy = shelf::qwen_hybrid;
 
 std::mutex prefetched_ple_mutex;
-std::unordered_map<std::string, std::shared_ptr<const qwen4_hybrid::PleTable>> prefetched_ple;
+std::unordered_map<std::string, std::shared_ptr<const qwen_backbone::PleTable>> prefetched_ple;
 
 using ::shelf::models::LoadedModel;
 using ::shelf::models::TpRankModel;
@@ -355,7 +356,9 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
 void prefetch_ple_table(const std::string& model_dir) {
     auto config_result = qwen4_hybrid::read_qwen4_text_config(model_dir);
     if (!config_result.ok()) return;
-    auto table = qwen4_hybrid::PleTable::load_shared(model_dir, config_result.value());
+    auto geometry = qwen4_hybrid::make_qwen4_ple_geometry(config_result.value());
+    if (!geometry.ok()) return;
+    auto table = qwen_backbone::PleTable::load_shared(model_dir, geometry.value());
     if (!table.ok()) return;
     std::lock_guard<std::mutex> lock(prefetched_ple_mutex);
     prefetched_ple[model_dir] = table.release();

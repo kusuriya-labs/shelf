@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
 #include <shelf/models/qwen4moe/model/qwen4moe_model.h>
 
 #include <utility>
@@ -44,7 +45,9 @@ Result<Qwen4MoeModel> Qwen4MoeModel::adopt(RankWeights&& weights,
             return Status::invalid_argument("PLE layers require a model directory",
                                             __FILE__, __LINE__);
         }
-        auto table = qwen4_hybrid::PleTable::load_shared(model_dir, model.config_);
+        auto geometry = qwen4_hybrid::make_qwen4_ple_geometry(model.config_);
+        if (!geometry.ok()) return geometry.status();
+        auto table = qwen_backbone::PleTable::load_shared(model_dir, geometry.value());
         if (!table.ok()) return table.status();
         model.ple_table_ = table.release();
     }

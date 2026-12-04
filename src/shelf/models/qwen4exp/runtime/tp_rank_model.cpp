@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
 
@@ -15,7 +16,7 @@
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
 #include <shelf/models/common/qwen4_hybrid/expert_residency.h>
 #include <shelf/models/common/moe/expert_cache.h>
-#include <shelf/models/common/qwen4_hybrid/ple_input.h>
+#include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>
 #include <shelf/runtime/program/moe_plan_scratch.h>
@@ -450,7 +451,7 @@ Result<q35::ModelDefinition> build_qwen4exp_model_definition(
         const auto& ple_table = model.ple_table();
         const std::uint32_t hidden = static_cast<std::uint32_t>(cfg.hidden_size);
         definition.post_create = [ple_table, hidden](q35::Executor& ex) -> Status {
-            auto runtime = ::shelf::qwen4_hybrid::PleInputRuntime::create(ple_table, hidden);
+            auto runtime = ::shelf::qwen_backbone::PleInputRuntime::create(ple_table, hidden);
             if (runtime == nullptr) {
                 return Status::invalid_state("PLE input runtime is empty", __FILE__, __LINE__);
             }
@@ -566,7 +567,9 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
 void prefetch_ple_table(const std::string& model_dir) {
     auto config_result = read_qwen4exp_text_config(model_dir);
     if (!config_result.ok()) return;
-    auto table = PleTable::load_shared(model_dir, config_result.value());
+    auto geometry = qwen4_hybrid::make_qwen4_ple_geometry(config_result.value());
+    if (!geometry.ok()) return;
+    auto table = PleTable::load_shared(model_dir, geometry.value());
     if (!table.ok()) return;
     std::lock_guard<std::mutex> lock(prefetched_ple_mutex);
     prefetched_ple[model_dir] = table.release();

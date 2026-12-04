@@ -3,7 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
 #include <shelf/io/safetensors_reader.h>
-#include <shelf/models/common/qwen4_hybrid/config.h>
+#include <shelf/models/common/qwen_backbone/ple/geometry.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -15,24 +15,20 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4_hybrid {
+namespace qwen_backbone {
 
-// Host-resident PLE n-gram table. Shards are shared by the tensor-parallel rank threads,
-// which live in the same process. The HF shard path maps the checkpoint tensors and
-// copies them into host RAM.
 class PleTable {
 public:
-    // Packaged row layout held in host RAM.
     enum class TableFormat : std::uint8_t {
         Fp8E4M3 = 1,
         Ngram = 3,
     };
 
     static Result<PleTable> load(const std::string& model_dir,
-                                 const Qwen4TextConfig& config);
+                                 const PleGeometry& geometry);
 
     static Result<std::shared_ptr<const PleTable>> load_shared(
-        const std::string& model_dir, const Qwen4TextConfig& config);
+        const std::string& model_dir, const PleGeometry& geometry);
 
     PleTable() = default;
     PleTable(PleTable&&) noexcept = default;
@@ -48,9 +44,7 @@ public:
     [[nodiscard]] std::uint32_t shard_count() const noexcept { return shard_count_; }
     [[nodiscard]] std::uint32_t shard_rows() const noexcept { return shard_rows_; }
     [[nodiscard]] std::uint64_t payload_bytes() const noexcept { return payload_bytes_; }
-    // Bytes actually held in host RAM.
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
-    // Number of block slots currently filled in the pinned hot cache.
     [[nodiscard]] std::size_t cached_blocks() const noexcept;
     [[nodiscard]] std::uint32_t head_count() const noexcept {
         return static_cast<std::uint32_t>(head_offsets_.size());
@@ -65,34 +59,20 @@ public:
         return layer_multipliers_;
     }
 
-    // One packaged row. Returns nullptr for an out-of-range row. The row layout depends
-    // on `format()`: FP8 E4M3 or the n-gram codebook form.
     [[nodiscard]] const std::uint8_t* row_ptr(std::uint64_t row) const noexcept;
 
-    // CPU reference decode of one row: row_width_ f32 values. Used by load validation and by
-    // the initial CPU-gather path before the GPU-side gather exists. `include_head_bias`
-    // applies the per-head bias stored with the checkpoint table.
     Result<std::vector<float>> decode_row(std::uint64_t row,
                                           bool include_head_bias = true) const;
 
-    // Token history -> global table row ids. history carries the (ngram_size - 1)
-    // context tokens followed by the current input; out_len says how many trailing
-    // positions to return. The result is out_len * head_count row ids.
     Result<std::vector<std::uint64_t>> ngram_rows(
         const std::vector<std::int32_t>& history, std::size_t out_len) const;
 
-    // CPU reference gather: out_len * head_count rows, each decoded to row_width_ f32 values,
-    // concatenated per position. Used to validate the row layout and the hash.
     Result<std::vector<float>> gather(const std::vector<std::int32_t>& history,
                                       std::size_t out_len) const;
 
-    // Same gather, rounded once to BF16 for the graph's PLE external input.
     Result<std::vector<bf16_t>> gather_bf16(const std::vector<std::int32_t>& history,
                                             std::size_t out_len) const;
 
-    // Stateless gather for a run of tokens that follow `prefix_tail` (the last
-    // ngram_size - 1 tokens of the prefix). Returns [token][hidden] BF16 rows without
-    // touching any caller history.
     Result<std::vector<bf16_t>> gather_bf16_stateless(
         const std::vector<std::int32_t>& prefix_tail,
         std::span<const std::int32_t> tokens) const;
@@ -127,9 +107,9 @@ private:
     };
     std::shared_ptr<NgramState> ngram_;
     static Result<PleTable> load_ngram(const std::string& root,
-                                       const Qwen4TextConfig& config);
+                                       const PleGeometry& geometry);
     static Result<PleTable> load_index_shards(const std::string& model_dir,
-                                              const Qwen4TextConfig& config);
+                                              const PleGeometry& geometry);
     std::size_t head_for_row(std::uint64_t row) const noexcept;
 
     TableFormat format_ = TableFormat::Fp8E4M3;
@@ -160,5 +140,5 @@ private:
     std::vector<std::int64_t> layer_multipliers_;
 };
 
-}  // namespace qwen4_hybrid
+}  // namespace qwen_backbone
 }  // namespace shelf

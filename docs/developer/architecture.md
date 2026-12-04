@@ -160,8 +160,9 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   GDN の geometry / lowering は `models/common/qwen_backbone/gdn/`、
   GatedAttention は `qwen_backbone/gated_attention/`、RoPE 設定は
   `qwen_backbone/rope/`、QSA indexer は `qwen_backbone/qsa/`、
-  HyperConnection は `qwen_backbone/hyper_connection/`、PLE lowering は
-  `qwen_backbone/ple/` が正本である。
+  HyperConnection は `qwen_backbone/hyper_connection/`、PLE lowering / table / input は
+  `qwen_backbone/ple/` が正本である。`PleTable::load` は `Qwen4TextConfig` ではなく
+  解決済みの `PleGeometry` を受け取る。
   lowering の共有部品もここが持つ: 層の block emit（`emit_hybrid_block` = input norm →
   GDN / full attention → attention residual → post norm。FFN は各 family が自分の形を
   emit する）、model head の emit（`emit_hybrid_head` = output gather → final norm →

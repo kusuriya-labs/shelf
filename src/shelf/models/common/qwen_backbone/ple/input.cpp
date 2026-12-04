@@ -1,10 +1,10 @@
-#include <shelf/models/common/qwen4_hybrid/ple_input.h>
+#include <shelf/models/common/qwen_backbone/ple/input.h>
 
 #include <algorithm>
 #include <utility>
 
 namespace shelf {
-namespace qwen4_hybrid {
+namespace qwen_backbone {
 
 std::shared_ptr<PleInputRuntime> PleInputRuntime::create(
     std::shared_ptr<const PleTable> table, std::uint32_t hidden) {
@@ -81,5 +81,5 @@ Status PleInputRuntime::prepare(const ::shelf::scheduling::ScheduledBatch& batch
     return Status::make_ok();
 }
 
-}  // namespace qwen4_hybrid
+}  // namespace qwen_backbone
 }  // namespace shelf

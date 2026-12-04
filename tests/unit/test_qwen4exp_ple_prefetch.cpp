@@ -1,7 +1,8 @@
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-#include <shelf/models/common/qwen4_hybrid/ple_input.h>
+#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
+#include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
 
 #include <cstdio>
@@ -15,7 +16,7 @@
 namespace {
 
 using shelf::bf16_t;
-using shelf::qwen4_hybrid::PleInputRuntime;
+using shelf::qwen_backbone::PleInputRuntime;
 using shelf::qwen4exp::PleTable;
 using shelf::qwen4exp::Qwen4ExpTextConfig;
 using shelf::scheduling::ScheduledBatch;
@@ -166,7 +167,12 @@ int main(int argc, char** argv) {
     const int32_t eos = config.ple.eos_token_id;
     const int32_t vocab = static_cast<int32_t>(config.vocab_size);
 
-    auto ple_result = PleTable::load(model_dir, config);
+    auto geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+    if (!geometry.ok()) {
+        std::printf("geometry: %s\n", geometry.status().message().c_str());
+        return 1;
+    }
+    auto ple_result = PleTable::load(model_dir, geometry.value());
     if (!ple_result.ok()) {
         std::fprintf(stderr, "SKIP: PLE table not loadable at %s: %s\n", model_dir.c_str(),
                      ple_result.status().message().c_str());

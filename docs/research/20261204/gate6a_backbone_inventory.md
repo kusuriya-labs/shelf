@@ -28,9 +28,9 @@
 |---|---|---|
 | `hyper_connection_lowering.h` / `.cpp` | Mix / Apply / Final mix の primitive 構築 | `qwen_backbone/hyper_connection` |
 | `qsa_lowering.h` / `.cpp` | Qwen4 の QSA layer 構築 | `qwen_backbone/qsa` |
-| `ple_input.h` / `.cpp` | PLE external input / restore | `qwen_backbone/ple` |
-| `ple_lowering.h` / `.cpp` | PLE site / gather | `qwen_backbone/ple` |
-| `ple_table.h` / `.cpp` | PLE table の形式と読み取り | `qwen_backbone/ple`（table 形式は共有可能か Gate 7 で判断） |
+| `ple_input.h` / `.cpp` | PLE external input / restore | `qwen_backbone/ple`（移動済み） |
+| `ple_lowering.h` / `.cpp` | PLE site / gather | `qwen_backbone/ple`（移動済み） |
+| `ple_table.h` / `.cpp` | PLE table の形式と読み取り | `qwen_backbone/ple`（移動済み、`PleGeometry` 入力へ変更） |
 | `layer_lowering.h` / `.cpp` / `lower_to_primitives.h` / `.cpp` | Qwen4 layer / model 全体の lowering | Gate 7 まで Qwen4 family 側に残す |
 | `moe_lowering.h` / `.cpp` | grouped expert FFN | Gate 7 まで family 側 |
 | `config.h` / `weights.h` / `expert_residency.h` / `looped_adapter_types.h` | Qwen4 固有 config / rank weights / expert 配置 | Gate 7 まで family 側 |

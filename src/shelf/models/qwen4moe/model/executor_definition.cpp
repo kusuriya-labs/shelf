@@ -2,7 +2,7 @@
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
-#include <shelf/models/common/qwen4_hybrid/ple_input.h>
+#include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
@@ -124,7 +124,7 @@ Result<runtime::ModelDefinition> build_model_definition(
         const std::uint32_t hidden =
             static_cast<std::uint32_t>(model.text_config().hidden_size);
         definition.post_create = [ple_table, hidden](q35::Executor& ex) -> Status {
-            auto runtime = qwen4_hybrid::PleInputRuntime::create(ple_table, hidden);
+            auto runtime = qwen_backbone::PleInputRuntime::create(ple_table, hidden);
             if (runtime == nullptr) {
                 return Status::invalid_state("PLE input runtime is empty", __FILE__,
                                              __LINE__);

@@ -1,6 +1,7 @@
+#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
-#include <shelf/models/common/qwen4_hybrid/ple_table.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/qwen4moe/weights/qwen4moe_weights.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
@@ -163,7 +164,10 @@ int main(int argc, char** argv) {
           "HF fp8 block quantization is detected");
 
     if (!skip_ple) {
-        auto table = shelf::qwen4_hybrid::PleTable::load(model_dir, config);
+        auto geometry = shelf::qwen4_hybrid::make_qwen4_ple_geometry(config);
+        check(geometry.ok(), "PLE geometry resolves");
+        if (!geometry.ok()) return 1;
+        auto table = shelf::qwen_backbone::PleTable::load(model_dir, geometry.value());
         if (!table.ok()) {
             std::fprintf(stderr, "PLE: %s\n", table.status().message().c_str());
             return 1;

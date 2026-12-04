@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
 #include <shelf/models/qwen4exp/model/qwen4exp_model.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
 
@@ -45,7 +46,9 @@ Result<Qwen4ExpModel> Qwen4ExpModel::adopt(Qwen4ExpRankWeights&& weights,
         if (model_dir.empty()) {
             return Status::invalid_argument("PLE layers require a model directory", __FILE__, __LINE__);
         }
-        auto table = PleTable::load_shared(model_dir, model.config_);
+        auto geometry = qwen4_hybrid::make_qwen4_ple_geometry(model.config_);
+        if (!geometry.ok()) return geometry.status();
+        auto table = PleTable::load_shared(model_dir, geometry.value());
         if (!table.ok()) return table.status();
         model.ple_table_ = table.release();
     }
