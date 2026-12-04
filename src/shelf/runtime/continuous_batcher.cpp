@@ -2625,11 +2625,8 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
     } else {
         if (!walk_dflash2_tree(ngram_tree_.tokens, ngram_tree_.parent, std::span(sampled, k + 1u), walk))
             return Status::invalid_state("invalid ngram tree", __FILE__, __LINE__);
-        for (size_t i = 1u; i < walk.rows.size(); ++i)
-            verify.emitted_tokens.push_back(ngram_tree_.tokens[walk.rows[i]]);
-        verify.emitted_tokens.push_back(walk.correction);
-        verify.num_accepted_drafts = static_cast<uint32_t>(walk.rows.size() - 1u);
-        verify.num_committed_target_tokens = static_cast<uint32_t>(walk.rows.size());
+        st = spec_tree_decision(ngram_tree_.tokens, walk, k, verify);
+        if (!st.ok()) return st;
     }
     spec_bound_result(verify, req.max_new_tokens - req.generated_tokens, config_.eos_token_ids);
     const uint32_t accepted = verify.num_accepted_drafts;

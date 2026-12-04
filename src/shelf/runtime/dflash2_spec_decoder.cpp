@@ -1775,22 +1775,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 return Status::invalid_state("dflash2 tree walk failed", __FILE__, __LINE__);
             }
         }
-        const uint32_t accepted = static_cast<uint32_t>(walk.rows.size() - 1u);
-        result.num_drafts = total_k;
-        result.num_accepted_drafts = accepted;
-        for (uint32_t i = 1u; i < walk.rows.size(); ++i)
-            result.emitted_tokens.push_back(tree.tokens[walk.rows[i]]);
-        if (accepted == total_k) {
-            result.bonus_token_valid = true;
-            result.bonus_token = walk.correction;
-        } else {
-            result.first_reject_index = accepted;
-            result.correction_valid = true;
-            result.correction_token = walk.correction;
-        }
-        result.emitted_tokens.push_back(walk.correction);
-        result.num_emitted_tokens = static_cast<uint32_t>(result.emitted_tokens.size());
-        result.num_committed_target_tokens = accepted + 1u;
+        Status tree_decision = spec_tree_decision(tree.tokens, walk, total_k, result);
+        if (!tree_decision.ok()) return tree_decision;
     } else {
         Status accept = spec_greedy_accept(drafts.data(), total_k, sampled.data(), true, result);
         if (!accept.ok()) return accept;
@@ -2752,22 +2738,9 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             if (!walk_dflash2_tree(plan.tree.tokens, plan.tree.parent,
                     std::span<const int32_t>(slot_sampled, plan.total_rows), walk))
                 return Status::invalid_state("batch tree walk failed", __FILE__, __LINE__);
-            const uint32_t accepted = static_cast<uint32_t>(walk.rows.size() - 1u);
-            verify.num_drafts = plan.drafts;
-            verify.num_accepted_drafts = accepted;
-            for (uint32_t j = 1u; j < walk.rows.size(); ++j)
-                verify.emitted_tokens.push_back(plan.tree.tokens[walk.rows[j]]);
-            if (accepted == plan.drafts) {
-                verify.bonus_token_valid = true;
-                verify.bonus_token = walk.correction;
-            } else {
-                verify.first_reject_index = accepted;
-                verify.correction_valid = true;
-                verify.correction_token = walk.correction;
-            }
-            verify.emitted_tokens.push_back(walk.correction);
-            verify.num_emitted_tokens = static_cast<uint32_t>(verify.emitted_tokens.size());
-            verify.num_committed_target_tokens = accepted + 1u;
+            Status tree_decision =
+                spec_tree_decision(plan.tree.tokens, walk, plan.drafts, verify);
+            if (!tree_decision.ok()) return tree_decision;
         } else {
             const uint32_t limit = std::min(plan.drafts, plan.slot.max_accept_drafts);
             if (limit == 0u) {
