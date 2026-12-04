@@ -1,6 +1,7 @@
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/models/qwen35/runtime/spec_decode.h>
+#include <shelf/runtime/spec_verify_options.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -99,6 +100,14 @@ void expect_tree_decision(const char* name, const std::vector<int32_t>& tokens,
     check(out.num_emitted_tokens == expected_emitted.size(), std::string(name) + ": emitted_count");
     check(out.num_committed_target_tokens == expected_accepted + 1u,
           std::string(name) + ": committed");
+}
+
+// The KV trim primitive keeps the ceil-div and rollback together. A zero page size is a
+// configuration error, and the page count never rounds down.
+void expect_pages_for_tokens(const char* name, uint32_t tokens, uint32_t page_tokens,
+                             uint32_t expected) {
+    check(shelf::runtime::spec_pages_for_tokens(tokens, page_tokens) == expected,
+          std::string(name) + ": pages");
 }
 }  // namespace
 
@@ -319,6 +328,13 @@ int main() {
         check(out.emitted_tokens.size() == 2u, "tree bound emitted trimmed");
         check(out.num_committed_target_tokens == 2u, "tree bound commit trimmed");
     }
+
+
+    expect_pages_for_tokens("pages_zero_tokens", 0u, 16u, 0u);
+    expect_pages_for_tokens("pages_one", 1u, 16u, 1u);
+    expect_pages_for_tokens("pages_exact", 32u, 16u, 2u);
+    expect_pages_for_tokens("pages_ceil", 33u, 16u, 3u);
+    expect_pages_for_tokens("pages_zero_page_tokens", 33u, 0u, 0u);
 
     std::printf("test_qwen35_spec_verify: passed=%d failed=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

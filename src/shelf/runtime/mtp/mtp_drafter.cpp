@@ -38,10 +38,6 @@ bool mtp_fused_verify_enabled() {
 }
 
 
-uint32_t ceil_div_u32(uint32_t value, uint32_t divisor) noexcept {
-    return (value + divisor - 1u) / divisor;
-}
-
 state::GdnStatePoolLayout mtp_draft_gdn_layout(const MtpDraftGeometry& geometry) {
     const uint32_t kh = geometry.linear_num_key_heads != 0u
         ? geometry.linear_num_key_heads : 16u;
@@ -555,7 +551,8 @@ uint32_t draft_ring_pages(const MtpDrafterConfig& options) noexcept {
     if (options.window_tokens == 0u || options.page_tokens == 0u) return 0u;
     const uint64_t tokens = static_cast<uint64_t>(options.sink_tokens) +
                             options.window_tokens + options.num_drafts + 1u;
-    const uint64_t ring64 = (tokens + options.page_tokens - 1u) / options.page_tokens + 1u;
+    const uint64_t ring64 = static_cast<uint64_t>(spec_pages_for_tokens(
+                                static_cast<uint32_t>(tokens), options.page_tokens)) + 1u;
     const uint32_t logical =
         ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
     return ring64 < logical ? static_cast<uint32_t>(ring64) : logical;
@@ -723,12 +720,10 @@ std::vector<MtpGdnRankState> all_rank_states(const MtpDrafter& drafter) {
 ExecuteBatchOptions verify_options_for(const MtpGdnRankState& state, uint32_t rows) {
     SpecVerifyStateView view;
     view.gdn_history = gdn_spec_history_view(state.history, rows);
-    view.gdn_compact.delta = state.compact_delta;
-    view.gdn_compact.k = state.compact_k;
-    view.gdn_compact.a = state.compact_a;
-    view.gdn_compact.delta_layer_stride = state.compact_delta_layer_stride;
-    view.gdn_compact.k_layer_stride = state.compact_k_layer_stride;
-    view.gdn_compact.a_layer_stride = state.compact_a_layer_stride;
+    view.gdn_compact = make_gdn_compact_view(
+        state.compact_delta, state.compact_k, state.compact_a,
+        state.compact_delta_layer_stride, state.compact_k_layer_stride,
+        state.compact_a_layer_stride);
     view.qsa_history.partial = state.qsa_partial_history;
     view.qsa_history.counts = state.qsa_count_history;
     view.qsa_history.rows = state.qsa_history_rows;
@@ -1687,8 +1682,7 @@ Result<MtpIterationOutput> accept_verified(
         drafter.last_tokens = verify_tokens;
         drafter.last_position = position;
         drafter.last_hidden_offset = 0u;
-        const uint32_t required = ceil_div_u32(sequence.position, page_tokens);
-        Status rollback = rollback_sequence_append(sequence, required, stream);
+        Status rollback = spec_trim_kv_to_position(sequence, page_tokens, stream);
         if (!rollback.ok()) return rollback;
         drafter.timing.full_accepts += 1u;
     } else {
@@ -1730,13 +1724,10 @@ Result<MtpIterationOutput> accept_verified(
                 return Status::hip_error("mtp commit request upload",
                                          hipGetErrorString(upload), __FILE__, __LINE__);
             }
-            GdnCompactLogDeviceView compact{};
-            compact.delta = log_ranks[ri].compact_delta;
-            compact.k = log_ranks[ri].compact_k;
-            compact.a = log_ranks[ri].compact_a;
-            compact.delta_layer_stride = log_ranks[ri].compact_delta_layer_stride;
-            compact.k_layer_stride = log_ranks[ri].compact_k_layer_stride;
-            compact.a_layer_stride = log_ranks[ri].compact_a_layer_stride;
+            GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                log_ranks[ri].compact_delta, log_ranks[ri].compact_k,
+                log_ranks[ri].compact_a, log_ranks[ri].compact_delta_layer_stride,
+                log_ranks[ri].compact_k_layer_stride, log_ranks[ri].compact_a_layer_stride);
             Status st = commit_gdn_compact_log(
                 *state.pool, sequence.slot, compact, state.commit_request, committed,
                 state.gdn_key_heads, state.stream, nullptr, 0u, true);
@@ -1746,8 +1737,7 @@ Result<MtpIterationOutput> accept_verified(
         Status cache = cache_target_hidden(drafter, target, row_base, committed, 0u, stream);
         if (!cache.ok()) return cache;
         sequence.position = position + committed;
-        const uint32_t required = ceil_div_u32(sequence.position, page_tokens);
-        Status rollback = rollback_sequence_append(sequence, required, stream);
+        Status rollback = spec_trim_kv_to_position(sequence, page_tokens, stream);
         if (!rollback.ok()) return rollback;
         drafter.last_tokens.assign(verify_tokens.begin(),
                                    verify_tokens.begin() + committed);
@@ -1831,7 +1821,7 @@ Result<MtpDraftResult> mtp_draft(
         return Status::invalid_state("mtp_draft: invalid target prefix", __FILE__,
                                      __LINE__);
     }
-    const uint32_t required_rewind = ceil_div_u32(drafter.last_position,
+    const uint32_t required_rewind = spec_pages_for_tokens(drafter.last_position,
                                                   drafter.sequence->kv_pool()->page_tokens());
     Status rewind = rewind_sequences(drafter, drafter.last_position,
                                      required_rewind, stream);
@@ -2368,7 +2358,7 @@ Status mtp_draft_batch(
             return Status::invalid_state("mtp draft: invalid target prefix", __FILE__,
                                          __LINE__);
         }
-        const uint32_t required_rewind = ceil_div_u32(
+        const uint32_t required_rewind = spec_pages_for_tokens(
             drafter.last_position, drafter.sequence->kv_pool()->page_tokens());
         Status rewind = rewind_sequences(drafter, drafter.last_position,
                                          required_rewind, stream);
@@ -2904,12 +2894,10 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             const MtpGdnRankState& rank = context.ranks[r];
             SpecVerifyStateView view;
             view.gdn_history = gdn_spec_history_view(rank.history, chunk_rows);
-            view.gdn_compact.delta = rank.compact_delta;
-            view.gdn_compact.k = rank.compact_k;
-            view.gdn_compact.a = rank.compact_a;
-            view.gdn_compact.delta_layer_stride = rank.compact_delta_layer_stride;
-            view.gdn_compact.k_layer_stride = rank.compact_k_layer_stride;
-            view.gdn_compact.a_layer_stride = rank.compact_a_layer_stride;
+            view.gdn_compact = make_gdn_compact_view(
+                rank.compact_delta, rank.compact_k, rank.compact_a,
+                rank.compact_delta_layer_stride, rank.compact_k_layer_stride,
+                rank.compact_a_layer_stride);
             view.qsa_history.partial = rank.qsa_partial_history;
             view.qsa_history.counts = rank.qsa_count_history;
             view.qsa_history.rows = rank.qsa_history_rows;

@@ -4,6 +4,8 @@
 #include <shelf/runtime/executor.h>
 
 #include <cstdint>
+#include <shelf/core/status.h>
+#include <shelf/runtime/state_types.h>
 
 namespace shelf {
 namespace runtime {
@@ -19,6 +21,44 @@ struct SpecVerifyStateView {
     ::shelf::execution::QsaSpecHistoryDeviceView qsa_history{};
     ::shelf::execution::PleConvSpecHistoryDeviceView ple_history{};
 };
+
+inline std::uint32_t spec_pages_for_tokens(std::uint32_t tokens,
+                                            std::uint32_t page_tokens) noexcept {
+    return page_tokens == 0u ? 0u : (tokens + page_tokens - 1u) / page_tokens;
+}
+
+// Trims the KV append of a sequence back to the pages its committed position needs. Every
+// speculative path calls this after advancing (or not advancing) `position`; keeping the
+// ceil-div and the rollback together stops the callers from disagreeing on the page count.
+inline Status spec_trim_kv_to_position(::shelf::state::PagedSequenceState& sequence,
+                                       std::uint32_t page_tokens,
+                                       hipStream_t stream) {
+    if (page_tokens == 0u) {
+        return Status::invalid_state("spec_trim_kv_to_position page_tokens is zero",
+                                     __FILE__, __LINE__);
+    }
+    const std::uint32_t required = spec_pages_for_tokens(sequence.position, page_tokens);
+    return ::shelf::state::rollback_sequence_append(sequence, required, stream);
+}
+
+// The compact-log view is a plain 3-pointer + 3-stride descriptor. MTP, DFlash2 single,
+// DFlash2 batch and N-gram each hold those fields in their own per-rank state struct, so a
+// single constructor keeps the nine assembly sites from drifting.
+inline ::shelf::execution::GdnCompactLogDeviceView make_gdn_compact_view(
+    float* delta, float* k, float* a, std::uint64_t delta_layer_stride,
+    std::uint64_t k_layer_stride, std::uint64_t a_layer_stride,
+    std::uint32_t defer_state_store = 0u, std::uint32_t force_tree_chunk = 0u) {
+    ::shelf::execution::GdnCompactLogDeviceView view;
+    view.delta = delta;
+    view.k = k;
+    view.a = a;
+    view.delta_layer_stride = delta_layer_stride;
+    view.k_layer_stride = k_layer_stride;
+    view.a_layer_stride = a_layer_stride;
+    view.defer_state_store = defer_state_store;
+    view.force_tree_chunk = force_tree_chunk;
+    return view;
+}
 
 inline ExecuteBatchOptions make_verify_options(const SpecVerifyStateView& view,
                                                bool use_verify_graph) {

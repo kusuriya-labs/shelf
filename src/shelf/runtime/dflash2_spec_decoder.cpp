@@ -720,12 +720,9 @@ std::vector<ExecuteBatchOptions> build_gdn_options(DFlash2SpecDecoder& decoder,
         const DFlash2GdnRankState& g = decoder.gdn_ranks[r];
         SpecVerifyStateView view;
         view.gdn_history = gdn_spec_history_view(g.history, capture_rows);
-        view.gdn_compact.delta = g.compact_delta;
-        view.gdn_compact.k = g.compact_k;
-        view.gdn_compact.a = g.compact_a;
-        view.gdn_compact.delta_layer_stride = g.compact_delta_layer_stride;
-        view.gdn_compact.k_layer_stride = g.compact_k_layer_stride;
-        view.gdn_compact.a_layer_stride = g.compact_a_layer_stride;
+        view.gdn_compact = make_gdn_compact_view(
+            g.compact_delta, g.compact_k, g.compact_a, g.compact_delta_layer_stride,
+            g.compact_k_layer_stride, g.compact_a_layer_stride);
         view.qsa_history = g.spec_state.qsa;
         view.ple_history = g.spec_state.ple;
         options[r] = make_verify_options(view, true);
@@ -1046,10 +1043,6 @@ struct ScopedTimer {
         }
     }
 };
-
-uint32_t ceil_div_u32(uint32_t value, uint32_t divisor) {
-    return (value + divisor - 1u) / divisor;
-}
 
 void commit_history_tokens(DFlash2SpecDecoder& decoder, const int32_t* tokens,
                            uint32_t count) {
@@ -1827,13 +1820,10 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                         replay_rows.size() * sizeof(int32_t), hipMemcpyHostToDevice);
                     if (err != hipSuccess)
                         return Status::hip_error("dflash2 tree replay rows upload", hipGetErrorString(err), __FILE__, __LINE__);
-                    GdnCompactLogDeviceView compact{};
-                    compact.delta = g.compact_delta;
-                    compact.k = g.compact_k;
-                    compact.a = g.compact_a;
-                    compact.delta_layer_stride = g.compact_delta_layer_stride;
-                    compact.k_layer_stride = g.compact_k_layer_stride;
-                    compact.a_layer_stride = g.compact_a_layer_stride;
+                    GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                        g.compact_delta, g.compact_k, g.compact_a,
+                        g.compact_delta_layer_stride, g.compact_k_layer_stride,
+                        g.compact_a_layer_stride);
                     st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                         g.commit_request, static_cast<uint32_t>(replay_rows.size()),
                         decoder.gdn_key_heads, g.stream, g.tree_selected, verify_rows, true);
@@ -1873,13 +1863,10 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                         replay_rows.size() * sizeof(int32_t), hipMemcpyHostToDevice);
                     if (err != hipSuccess)
                         return Status::hip_error("dflash2 tree replay rows upload", hipGetErrorString(err), __FILE__, __LINE__);
-                    GdnCompactLogDeviceView compact{};
-                    compact.delta = g.compact_delta;
-                    compact.k = g.compact_k;
-                    compact.a = g.compact_a;
-                    compact.delta_layer_stride = g.compact_delta_layer_stride;
-                    compact.k_layer_stride = g.compact_k_layer_stride;
-                    compact.a_layer_stride = g.compact_a_layer_stride;
+                    GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                        g.compact_delta, g.compact_k, g.compact_a,
+                        g.compact_delta_layer_stride, g.compact_k_layer_stride,
+                        g.compact_a_layer_stride);
                     st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                         g.commit_request, static_cast<uint32_t>(replay_rows.size()),
                         decoder.gdn_key_heads, g.stream, g.tree_selected, verify_rows, true);
@@ -1953,8 +1940,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         decoder.sequence->position = position + accepted + 1u;
         Status st = append_committed(decoder, position, accepted + 1u);
         if (!st.ok()) return st;
-        st = rollback_sequence_append(*decoder.sequence,
-            ceil_div_u32(decoder.sequence->position, page_tokens), decoder.stream);
+        st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
         if (!st.ok()) return st;
         if (tm != nullptr) {
             if (accepted == total_k) ++tm->full_accepts;
@@ -1966,13 +1952,9 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             for (DFlash2GdnRankState& g : decoder.gdn_ranks) {
                 auto scope = shelf::gpu::ScopedDevice::create(g.device);
                 if (!scope.ok()) return scope.status();
-                GdnCompactLogDeviceView compact{};
-                compact.delta = g.compact_delta;
-                compact.k = g.compact_k;
-                compact.a = g.compact_a;
-                compact.delta_layer_stride = g.compact_delta_layer_stride;
-                compact.k_layer_stride = g.compact_k_layer_stride;
-                compact.a_layer_stride = g.compact_a_layer_stride;
+                GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                    g.compact_delta, g.compact_k, g.compact_a, g.compact_delta_layer_stride,
+                    g.compact_k_layer_stride, g.compact_a_layer_stride);
                 Status st = commit_gdn_compact_log(*g.pool, decoder.sequence->slot, compact,
                     g.commit_request, total_k + 1u, decoder.gdn_key_heads, g.stream,
                     nullptr, 0u, true);
@@ -1981,8 +1963,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         }
         Status st = append_committed(decoder, position, total_k + 1u);
         if (!st.ok()) return st;
-        const uint32_t required = ceil_div_u32(decoder.sequence->position, page_tokens);
-        st = rollback_sequence_append(*decoder.sequence, required, decoder.stream);
+        st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
         if (!st.ok()) return st;
         if (tm != nullptr) ++tm->full_accepts;
     } else {
@@ -2011,13 +1992,9 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             for (DFlash2GdnRankState& g : decoder.gdn_ranks) {
                 auto scope = shelf::gpu::ScopedDevice::create(g.device);
                 if (!scope.ok()) return scope.status();
-                GdnCompactLogDeviceView compact{};
-                compact.delta = g.compact_delta;
-                compact.k = g.compact_k;
-                compact.a = g.compact_a;
-                compact.delta_layer_stride = g.compact_delta_layer_stride;
-                compact.k_layer_stride = g.compact_k_layer_stride;
-                compact.a_layer_stride = g.compact_a_layer_stride;
+                GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                    g.compact_delta, g.compact_k, g.compact_a, g.compact_delta_layer_stride,
+                    g.compact_k_layer_stride, g.compact_a_layer_stride);
                 Status st = commit_gdn_compact_log(
                     *g.pool, decoder.sequence->slot, compact, g.commit_request,
                     accepted + 1u, decoder.gdn_key_heads, g.stream, nullptr, 0u, true);
@@ -2029,8 +2006,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             ScopedTimer t(tm != nullptr ? &tm->dflash_commit_ms : nullptr);
             Status st = append_committed(decoder, position, accepted + 1u);
             if (!st.ok()) return st;
-            const uint32_t required = ceil_div_u32(decoder.sequence->position, page_tokens);
-            st = rollback_sequence_append(*decoder.sequence, required, decoder.stream);
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
             if (!st.ok()) return st;
         }
         if (tm != nullptr) ++tm->partial_accepts;
@@ -2094,17 +2070,14 @@ std::vector<ExecuteBatchOptions> build_batch_gdn_options(
     for (std::size_t r = 0; r < options.size(); ++r) {
         SpecVerifyStateView view;
         view.gdn_history = gdn_spec_history_view(ctx.history[r], capture_rows);
-        view.gdn_compact.delta = ctx.compact[r].delta;
-        view.gdn_compact.k = ctx.compact[r].k;
-        view.gdn_compact.a = ctx.compact[r].a;
-        view.gdn_compact.delta_layer_stride = ctx.compact[r].delta_layer_stride;
-        view.gdn_compact.k_layer_stride = ctx.compact[r].k_layer_stride;
-        view.gdn_compact.a_layer_stride = ctx.compact[r].a_layer_stride;
-        view.qsa_history = ctx.spec_state[r].qsa;
-        view.ple_history = ctx.spec_state[r].ple;
         // Verify keeps the live recurrent state at the base; the batch commit below
         // replays the accepted prefix from the compact log.
-        view.gdn_compact.defer_state_store = 1u;
+        view.gdn_compact = make_gdn_compact_view(
+            ctx.compact[r].delta, ctx.compact[r].k, ctx.compact[r].a,
+            ctx.compact[r].delta_layer_stride, ctx.compact[r].k_layer_stride,
+            ctx.compact[r].a_layer_stride, 1u);
+        view.qsa_history = ctx.spec_state[r].qsa;
+        view.ple_history = ctx.spec_state[r].ple;
         options[r] = make_verify_options(view, true);
     }
     return options;
@@ -2883,13 +2856,10 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     if (!st.ok()) return st;
                 }
             }
-            GdnCompactLogDeviceView compact{};
-            compact.delta = context.compact[r].delta;
-            compact.k = context.compact[r].k;
-            compact.a = context.compact[r].a;
-            compact.delta_layer_stride = context.compact[r].delta_layer_stride;
-            compact.k_layer_stride = context.compact[r].k_layer_stride;
-            compact.a_layer_stride = context.compact[r].a_layer_stride;
+            GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                context.compact[r].delta, context.compact[r].k, context.compact[r].a,
+                context.compact[r].delta_layer_stride, context.compact[r].k_layer_stride,
+                context.compact[r].a_layer_stride);
             const int32_t* replay = nullptr;
             if (prepared.tree_mode) {
                 for (uint32_t j = 0u; j <= accepted; ++j)
@@ -2961,8 +2931,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
             st = dflash2::dflash2_append_target_taps(*decoder.draft, *decoder.context, taps.data(),
                 decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position, decoder.stream);
             if (!st.ok()) return st;
-            st = rollback_sequence_append(*decoder.sequence,
-                ceil_div_u32(decoder.sequence->position, page_tokens), decoder.stream);
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
             if (!st.ok()) return st;
         } else if (accepted == plan.drafts) {
             const auto taps = batch_target_taps(decoder, plan.row_begin);
@@ -2971,9 +2940,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 decoder.target->config.target_hidden_tap_count, plan.total_rows, plan.position,
                 decoder.stream);
             if (!st.ok()) return st;
-            const uint32_t required =
-                ceil_div_u32(decoder.sequence->position, page_tokens);
-            st = rollback_sequence_append(*decoder.sequence, required, decoder.stream);
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
             if (!st.ok()) return st;
         } else {
             decoder.sequence->position = plan.position + accepted + 1u;
@@ -2983,9 +2950,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 decoder.target->config.target_hidden_tap_count, accepted + 1u, plan.position,
                 decoder.stream);
             if (!st.ok()) return st;
-            const uint32_t required =
-                ceil_div_u32(decoder.sequence->position, page_tokens);
-            st = rollback_sequence_append(*decoder.sequence, required, decoder.stream);
+            st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
             if (!st.ok()) return st;
         }
 

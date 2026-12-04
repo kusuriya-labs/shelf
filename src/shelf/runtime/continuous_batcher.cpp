@@ -2666,8 +2666,7 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
     }
     if (accepted < k) {
         req.sequence.position = scheduled.prefix_tokens + verify.num_committed_target_tokens;
-        const uint32_t pages = kv_pages_for_tokens(req.sequence.position, config_.page_tokens);
-        st = rollback_sequence_append(req.sequence, pages, stream_);
+        st = spec_trim_kv_to_position(req.sequence, config_.page_tokens, stream_);
         if (!st.ok()) return st;
     }
     if (executor_.loop_think_state.data<uint32_t>() != nullptr) {
