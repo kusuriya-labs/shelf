@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen_backbone/block_geometry.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
 #include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
 #include <shelf/models/common/qwen_hybrid/block_lowering.h>
@@ -543,20 +544,24 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
         const std::string layer_prefix = "L" + std::to_string(li) + ".";
 
         QH::HybridBlockLowering block;
-        block.is_gdn = lw.is_gdn;
-        block.eps = eps;
         block.weight_input_norm = lp.input_norm;
         block.weight_post_norm = lp.post_norm;
+        ::shelf::qwen_backbone::LayerGeometryInputs geometry_inputs;
+        geometry_inputs.local_key_heads = local_key_heads.value();
+        geometry_inputs.local_value_heads = local_value_heads.value();
+        geometry_inputs.local_query_heads = local_query_heads.value();
+        geometry_inputs.local_kv_heads = local_kv_heads.value();
+        geometry_inputs.key_head_dim = static_cast<uint32_t>(config.linear_key_head_dim);
+        geometry_inputs.value_head_dim = static_cast<uint32_t>(config.linear_value_head_dim);
+        geometry_inputs.conv_kernel = static_cast<uint32_t>(config.linear_conv_kernel_dim);
+        geometry_inputs.attention_head_dim = head_dim;
+        geometry_inputs.rotary_dim = rotary_dim;
+        geometry_inputs.rope_theta = rope_theta;
+        geometry_inputs.rope_attention_factor = options.rope_attention_factor;
+        geometry_inputs.eps = eps;
+        ::shelf::qwen_backbone::fill_block_geometry(geometry_inputs, lw.is_gdn, false,
+                                                    block);
         if (lw.is_gdn) {
-            block.gdn_geometry.key_heads = local_key_heads.value();
-            block.gdn_geometry.value_heads = local_value_heads.value();
-            block.gdn_geometry.key_head_dim =
-                static_cast<uint32_t>(config.linear_key_head_dim);
-            block.gdn_geometry.value_head_dim =
-                static_cast<uint32_t>(config.linear_value_head_dim);
-            block.gdn_geometry.conv_kernel =
-                static_cast<uint32_t>(config.linear_conv_kernel_dim);
-            block.gdn_geometry.eps = eps;
             block.gdn_weights.qkv = weight_pointers[lw_idx.gdn_qkv];
             block.gdn_weights.z = weight_pointers[lw_idx.gdn_z];
             block.gdn_weights.b = weight_pointers[lw_idx.gdn_b];
@@ -573,13 +578,6 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
             block.gdn_indices.p_gdn_norm = lp.gdn_norm;
             block.gdn_indices.state_index = next_gdn_state_index++;
         } else {
-            block.attention_geometry.query_heads = local_query_heads.value();
-            block.attention_geometry.kv_heads = local_kv_heads.value();
-            block.attention_geometry.head_dim = head_dim;
-            block.attention_geometry.rotary_dim = rotary_dim;
-            block.attention_geometry.rope_theta = rope_theta;
-            block.attention_geometry.rope_attention_factor = options.rope_attention_factor;
-            block.attention_geometry.eps = eps;
             block.attention_weights.q = weight_pointers[lw_idx.attn_q];
             block.attention_weights.k = weight_pointers[lw_idx.attn_k];
             block.attention_weights.v = weight_pointers[lw_idx.attn_v];
