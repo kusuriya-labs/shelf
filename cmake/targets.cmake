@@ -532,14 +532,14 @@ set(
     src/shelf/models/qwen35moe/model/qwen35moe_config.cpp
     src/shelf/models/qwen35moe/model/tensor_parallel_context.cpp
     src/shelf/models/qwen35moe/model/lower_to_primitives.cpp
-    src/shelf/models/qwen35moe/runtime/executor_footprint.cpp
+    src/shelf/models/qwen35moe/model/executor_footprint.cpp
     src/shelf/models/qwen35moe/model/qwen35moe_model.cpp
     src/shelf/models/qwen35moe/weights/moe_weight_plan.cpp
     src/shelf/models/qwen35moe/weights/moe_expert_load.cpp
     src/shelf/models/qwen35moe/weights/moe_tensor_parallel_plan.cpp
     src/shelf/models/qwen35moe/weights/qwen35moe_model_load.cpp
-    src/shelf/models/qwen35moe/runtime/tp_rank_model.cpp
-    src/shelf/models/qwen35moe/runtime/pipeline_stage_model.cpp
+    src/shelf/models/qwen35moe/weights/tp_rank_model.cpp
+    src/shelf/models/qwen35moe/weights/pipeline_stage_model.cpp
     src/shelf/models/qwen35moe/weights/expert_residency.cpp
 )
 
@@ -614,7 +614,7 @@ set(
     src/shelf/models/qwen4moe/model/qwen4moe_model.cpp
     src/shelf/models/qwen4moe/model/executor_definition.cpp
     src/shelf/models/qwen4moe/weights/qwen4moe_load.cpp
-    src/shelf/models/qwen4moe/runtime/tp_rank_model.cpp
+    src/shelf/models/qwen4moe/weights/tp_rank_model.cpp
 )
 
 add_library(shelf_qwen4moe STATIC ${SHELF_QWEN4MOE_SOURCES})

@@ -633,17 +633,41 @@ int main() {
                          "quantized_model_body"});
     }
 
-    // qwen4exp keeps no runtime/ directory: the Definition producer lives in model/ and the
-    // rank / stage loaders in weights/. Neither owns an Executor or a state pool.
+    // A family keeps no runtime/ directory: the Definition producer lives in model/ and the
+    // rank / stage loaders in weights/. None of them owns an Executor or a state pool.
     for (const auto& dir : {root / "include/shelf/models/qwen4exp",
-                            root / "src/shelf/models/qwen4exp"}) {
+                            root / "src/shelf/models/qwen4exp",
+                            root / "include/shelf/models/qwen35moe",
+                            root / "src/shelf/models/qwen35moe",
+                            root / "include/shelf/models/qwen4moe",
+                            root / "src/shelf/models/qwen4moe"}) {
         for (const auto& file : scan(dir)) {
             const std::string code = code_only(read_file(file));
-            for (const char* needle : {"qwen4exp/runtime/", "SequenceSlotPool::create",
+            for (const char* needle : {"qwen4exp/runtime/", "qwen35moe/runtime/",
+                                       "qwen4moe/runtime/", "SequenceSlotPool::create",
                                        "GdnStatePool::create", "PagedKVPool::create",
                                        "create_executor_from_plan(", "LocalRuntime"}) {
                 if (contains(code, needle)) {
                     fail(file.string() + " uses " + needle);
+                }
+            }
+            ++passed;
+        }
+    }
+
+    // The Qwen4 logical checkpoint schema has a single source in common/qwen4_hybrid.
+    for (const auto& dir : {root / "src/shelf/models/qwen4exp/weights",
+                            root / "src/shelf/models/qwen4moe/weights"}) {
+        for (const auto& file : scan(dir)) {
+            const std::string code = code_only(read_file(file));
+            for (const char* needle : {"std::string layer_prefix(",
+                                       "std::vector<std::string> hyper_names(",
+                                       "std::vector<std::string> attention_names(",
+                                       "std::vector<std::string> moe_names(",
+                                       "std::vector<std::string> ple_names(",
+                                       "std::vector<std::string> mtp_names("}) {
+                if (contains(code, needle)) {
+                    fail(file.string() + " duplicates the logical schema: " + needle);
                 }
             }
             ++passed;

@@ -1,6 +1,6 @@
 #include <shelf/models/common/qwen4_hybrid/ple_geometry.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
-#include <shelf/models/qwen4moe/runtime/tp_rank_model.h>
+#include <shelf/models/qwen4moe/weights/tp_rank_model.h>
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>

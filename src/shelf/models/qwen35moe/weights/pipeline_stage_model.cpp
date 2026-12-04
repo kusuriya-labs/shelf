@@ -1,11 +1,11 @@
-#include <shelf/models/qwen35moe/runtime/pipeline_stage_model.h>
+#include <shelf/models/qwen35moe/weights/pipeline_stage_model.h>
 
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_model.h>
-#include <shelf/models/qwen35moe/runtime/executor_footprint.h>
-#include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
+#include <shelf/models/qwen35moe/model/executor_footprint.h>
+#include <shelf/models/qwen35moe/weights/tp_rank_model.h>
 #include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/weights/weight_bytes.h>

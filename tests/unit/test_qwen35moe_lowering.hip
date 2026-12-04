@@ -1,7 +1,7 @@
 #include <shelf/models/qwen35/runtime/executor_footprint.h>
 #include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35moe/runtime/executor_footprint.h>
+#include <shelf/models/qwen35moe/model/executor_footprint.h>
 #include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
 #include <shelf/models/qwen35moe/weights/qwen35moe_model_load.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>

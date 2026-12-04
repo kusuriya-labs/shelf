@@ -2,7 +2,7 @@
 
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/qwen35/runtime/pipeline_parallel.h>
-#include <shelf/models/qwen35moe/runtime/pipeline_stage_model.h>
+#include <shelf/models/qwen35moe/weights/pipeline_stage_model.h>
 #include <shelf/models/qwen4exp/weights/pipeline_stage_model.h>
 
 namespace shelf::models {

@@ -9,8 +9,8 @@
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35moe/runtime/executor_footprint.h>
-#include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
+#include <shelf/models/qwen35moe/model/executor_footprint.h>
+#include <shelf/models/qwen35moe/weights/tp_rank_model.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>

@@ -3,7 +3,7 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/runtime/executor.h>
-#include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
+#include <shelf/models/qwen35moe/weights/tp_rank_model.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/state_types.h>
 #include <shelf/inference/execution/program_executor.h>

@@ -1,4 +1,4 @@
-#include <shelf/models/qwen35moe/runtime/executor_footprint.h>
+#include <shelf/models/qwen35moe/model/executor_footprint.h>
 #include <shelf/models/qwen35moe/weights/moe_weight_plan.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>

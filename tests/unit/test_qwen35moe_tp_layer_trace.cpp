@@ -2,7 +2,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
+#include <shelf/models/qwen35moe/weights/tp_rank_model.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/state/gdn_state_pool.h>
