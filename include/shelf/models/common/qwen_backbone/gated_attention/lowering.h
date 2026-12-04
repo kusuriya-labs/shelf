@@ -8,7 +8,11 @@
 #include <string>
 
 namespace shelf {
-namespace qwen_hybrid {
+namespace qwen_backbone {
+
+namespace RT = ::shelf::runtime;
+using ::shelf::qwen_hybrid::Emitter;
+using ::shelf::qwen_hybrid::LoraLoweringBinding;
 
 struct GatedAttentionLoweringGeometry {
     std::uint32_t query_heads = 0;

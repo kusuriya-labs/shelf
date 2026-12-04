@@ -1,11 +1,11 @@
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/rope_profile.h>
+#include <shelf/models/common/qwen_backbone/rope/profile.h>
 #include <cmath>
 #include <fstream>
 #include <nlohmann/json.hpp>
 
 namespace shelf {
-namespace qwen_hybrid {
+namespace qwen_backbone {
 
 namespace {
 

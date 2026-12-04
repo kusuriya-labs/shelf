@@ -5,7 +5,7 @@
 #include <string>
 
 namespace shelf {
-namespace qwen_hybrid {
+namespace qwen_backbone {
 
 using ::shelf::runtime::EffectiveRopeProfile;
 

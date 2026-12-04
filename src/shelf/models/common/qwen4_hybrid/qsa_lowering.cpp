@@ -51,12 +51,12 @@ Result<RT::ValueId> emit_qwen4_qsa(
                                              indices.indexer, normed, debug_prefix);
     if (!indexer.ok()) return indexer.status();
 
-    ::shelf::qwen_hybrid::GatedAttentionLoweringIndices attention_indices =
+    ::shelf::qwen_backbone::GatedAttentionLoweringIndices attention_indices =
         indices.attention;
     attention_indices.has_block_mask = true;
     attention_indices.block_mask = indexer.value().mask;
     attention_indices.block_size = geometry.indexer.compress_ratio;
-    return ::shelf::qwen_hybrid::emit_gated_attention(
+    return ::shelf::qwen_backbone::emit_gated_attention(
         em, geometry.attention, weights.attention, attention_indices, normed,
         debug_prefix);
 }

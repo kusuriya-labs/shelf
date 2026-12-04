@@ -6,9 +6,9 @@
 #include <limits>
 
 #include <shelf/models/common/qwen_backbone/gdn/geometry.h>
-#include <shelf/models/common/qwen_hybrid/attention_geometry.h>
+#include <shelf/models/common/qwen_backbone/gated_attention/geometry.h>
 #include <shelf/models/common/qwen_backbone/gdn/lowering.h>
-#include <shelf/models/common/qwen_hybrid/attention_lowering.h>
+#include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
 #include <shelf/models/common/qwen_hybrid/block_lowering.h>
 #include <shelf/models/common/qwen_hybrid/head_lowering.h>
@@ -194,19 +194,19 @@ Status validate_full_attention_shapes(
                               "invalid full attention head dimension", head_dim);
     if (!status.ok()) return status;
 
-    const QH::GatedAttentionGeometry geometry{
+    const ::shelf::qwen_backbone::GatedAttentionGeometry geometry{
         .query_heads = local_query_heads,
         .kv_heads = local_kv_heads,
         .head_dim = head_dim,
         .partial_rotary_factor = config.partial_rotary_factor,
     };
-    const QH::GatedAttentionWeightView view{
+    const ::shelf::qwen_backbone::GatedAttentionWeightView view{
         .q_proj = &weights.attn_q_proj,
         .k_proj = &weights.attn_k_proj,
         .v_proj = &weights.attn_v_proj,
         .o_proj = &weights.attn_o_proj,
     };
-    return QH::validate_gated_attention_geometry(geometry, hidden_size, view);
+    return ::shelf::qwen_backbone::validate_gated_attention_geometry(geometry, hidden_size, view);
 }
 
 Status validate_gdn_shapes(

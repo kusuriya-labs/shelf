@@ -6,7 +6,13 @@
 #include <cstdint>
 
 namespace shelf {
-namespace qwen_hybrid {
+namespace qwen_backbone {
+
+using ::shelf::qwen_hybrid::checked_double;
+using ::shelf::qwen_hybrid::checked_product;
+using ::shelf::qwen_hybrid::checked_u32;
+using ::shelf::qwen_hybrid::MatrixwiseShapeKey;
+using ::shelf::qwen_hybrid::validate_matrix;
 
 struct GatedAttentionGeometry {
     std::uint32_t query_heads = 0;

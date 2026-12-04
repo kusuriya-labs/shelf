@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/attention_lowering.h>
+#include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
 #include <shelf/models/common/qwen_hybrid/qsa_indexer_lowering.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
@@ -28,17 +28,17 @@ Result<Qwen4QsaIndexerOutputs> emit_qwen4_qsa_indexer(
     const char* debug_prefix);
 
 struct Qwen4QsaLoweringGeometry {
-    ::shelf::qwen_hybrid::GatedAttentionLoweringGeometry attention;
+    ::shelf::qwen_backbone::GatedAttentionLoweringGeometry attention;
     Qwen4QsaIndexerGeometry indexer;
 };
 
 struct Qwen4QsaLoweringWeights {
-    ::shelf::qwen_hybrid::GatedAttentionLoweringWeights attention;
+    ::shelf::qwen_backbone::GatedAttentionLoweringWeights attention;
     Qwen4QsaIndexerWeights indexer;
 };
 
 struct Qwen4QsaLoweringIndices {
-    ::shelf::qwen_hybrid::GatedAttentionLoweringIndices attention;
+    ::shelf::qwen_backbone::GatedAttentionLoweringIndices attention;
     Qwen4QsaIndexerIndices indexer;
 };
 

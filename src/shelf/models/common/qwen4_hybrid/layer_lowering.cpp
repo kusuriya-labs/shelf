@@ -36,9 +36,9 @@ Result<RT::ValueId> emit_qwen4_layer(Emitter& em,
             em, layer.gdn_geometry, layer.gdn_weights, layer.gdn_indices,
             attn_mix.value().mixed, debug_prefix);
     } else if (layer.dense_attention) {
-        ::shelf::qwen_hybrid::GatedAttentionLoweringIndices dense_indices =
+        ::shelf::qwen_backbone::GatedAttentionLoweringIndices dense_indices =
             layer.qsa_indices.attention;
-        attn_out = ::shelf::qwen_hybrid::emit_gated_attention(
+        attn_out = ::shelf::qwen_backbone::emit_gated_attention(
             em, layer.qsa_geometry.attention, layer.qsa_weights.attention, dense_indices,
             attn_mix.value().mixed, debug_prefix);
     } else {

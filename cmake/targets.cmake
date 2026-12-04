@@ -477,7 +477,7 @@ set(
     src/shelf/models/common/qwen_hybrid/tensor_partition.cpp
     src/shelf/models/common/qwen_hybrid/tensor_parallel_context.cpp
     src/shelf/models/common/qwen_hybrid/looped_adapter_io.cpp
-    src/shelf/models/common/qwen_hybrid/rope_profile.cpp
+    src/shelf/models/common/qwen_backbone/rope/profile.cpp
     src/shelf/models/common/qwen_hybrid/text_config.cpp
 )
 

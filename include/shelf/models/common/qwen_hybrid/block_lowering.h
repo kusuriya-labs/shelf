@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/models/common/qwen_hybrid/attention_lowering.h>
+#include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
 #include <shelf/models/common/qwen_hybrid/emitter.h>
 #include <shelf/models/common/qwen_backbone/gdn/lowering.h>
 
@@ -9,6 +9,11 @@
 
 namespace shelf {
 namespace qwen_hybrid {
+
+using ::shelf::qwen_backbone::GatedAttentionLoweringGeometry;
+using ::shelf::qwen_backbone::GatedAttentionLoweringIndices;
+using ::shelf::qwen_backbone::GatedAttentionLoweringWeights;
+using ::shelf::qwen_backbone::emit_gated_attention;
 
 using ::shelf::qwen_backbone::GdnLoweringGeometry;
 using ::shelf::qwen_backbone::GdnLoweringIndices;
