@@ -2,7 +2,7 @@
 #include <shelf/models/qwen4exp/model/qwen4exp_model.h>
 #include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
 #include <shelf/models/qwen4moe/model/qwen4moe_model.h>
-#include <shelf/models/qwen4moe/runtime/executor.h>
+#include <shelf/models/qwen4moe/model/executor_definition.h>
 #include <shelf/runtime/executor.h>
 
 #include <cstdint>

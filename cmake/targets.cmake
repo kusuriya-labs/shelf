@@ -586,7 +586,7 @@ target_compile_options(shelf_qwen4exp PRIVATE -Wall -Wextra -Wpedantic -Werror=r
 set(
     SHELF_QWEN4MOE_SOURCES
     src/shelf/models/qwen4moe/model/qwen4moe_model.cpp
-    src/shelf/models/qwen4moe/runtime/executor.cpp
+    src/shelf/models/qwen4moe/model/executor_definition.cpp
     src/shelf/models/qwen4moe/weights/qwen4moe_load.cpp
     src/shelf/models/qwen4moe/runtime/tp_rank_model.cpp
 )

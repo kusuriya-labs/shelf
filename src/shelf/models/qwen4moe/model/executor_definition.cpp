@@ -1,4 +1,4 @@
-#include <shelf/models/qwen4moe/runtime/executor.h>
+#include <shelf/models/qwen4moe/model/executor_definition.h>
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
@@ -15,7 +15,7 @@ namespace qwen4moe {
 namespace {
 
 namespace qhy = shelf::qwen_hybrid;
-namespace q35 = shelf::qwen35;
+namespace q35 = ::shelf::runtime;
 namespace RT = ::shelf::runtime;
 
 struct StatePoolLayouts {
@@ -59,9 +59,9 @@ StatePoolLayouts state_pool_layouts(const qwen4_hybrid::Qwen4TextConfig& cfg,
 
 }  // namespace
 
-Result<qwen35::ModelDefinition> build_model_definition(
+Result<runtime::ModelDefinition> build_model_definition(
     const Qwen4MoeModel& model,
-    const qwen35::ExecutorConfig& config) {
+    const runtime::ExecutorConfig& config) {
     const auto& cfg = model.text_config();
     qwen4_hybrid::Qwen4LowerOptions options;
     options.max_context_tokens =

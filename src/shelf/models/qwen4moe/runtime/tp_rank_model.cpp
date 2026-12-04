@@ -13,7 +13,7 @@
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/qwen4moe/model/qwen4moe_model.h>
-#include <shelf/models/qwen4moe/runtime/executor.h>
+#include <shelf/models/qwen4moe/model/executor_definition.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>

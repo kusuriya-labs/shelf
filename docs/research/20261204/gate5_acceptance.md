@@ -30,7 +30,7 @@ Gate 5 では第二の compile 経路や確保経路を作っていない。
 | `qwen4exp/runtime/ple_input.*` | 削除（`qwen4_hybrid/ple_input.h` を直接参照） | family 別 forwarding |
 | `qwen4exp/runtime/executor_footprint.h` | 削除（`qwen4_hybrid/executor_footprint.h` を直接参照） | family 別 forwarding |
 | `qwen35moe/weights/expert_residency.*` | routed expert residency の記述（`runtime/` から移動） | target executor の plan/create |
-| `qwen4moe/runtime/executor.cpp` | `build_model_definition`、FP8 grouped producer | `plan_model_executor` / `create_model_executor` |
+| `qwen4moe/model/executor_definition.*` | `build_model_definition`、FP8 grouped producer（`runtime/` から移動） | `plan_model_executor` / `create_model_executor` |
 | `qwen4moe/runtime/tp_rank_model.cpp` | FP8 rank loader、local context、owner | target executor の plan/create |
 | `models/loaded_model.*` | checkpoint 選択、`build_model_definition`、family 情報 | `plan_executor` / `create_executor_from_plan` / `create_executor` の単純委譲 |
 
@@ -65,6 +65,9 @@ production の呼び出し側は次の共通経路へ移行した。
   直接参照するよう変更した。
 - `qwen4exp/runtime/executor_footprint.h` を削除し、
   `qwen4_hybrid/executor_footprint.h` を直接参照するよう変更した。
+- `qwen4moe/runtime/executor.{h,cpp}` を
+  `qwen4moe/model/executor_definition.{h,cpp}` へ移動した。型は `qwen35` alias ではなく
+  `runtime::ModelDefinition` / `runtime::ExecutorConfig` を直接使う。
 - `cmake/targets.cmake` の source 登録を移動先へ更新した。
 
 ## 4. 境界検査
@@ -137,9 +140,10 @@ checkpoint: `/opt/zen/work/shelf/models/kusuriya-labs/Qwen3.8-27B-EXL3-INT8-4bpw
 - family header の `using ::shelf::runtime::create_executor;` などの共通型 alias は
   Gate 9 の整理対象として残る。
 - `qwen35/runtime/executor_model.cpp`、`tp_rank_model.cpp`、
-  `pipeline_stage_model.cpp` と、qwen4exp / qwen4moe の rank / stage / producer は
+  `pipeline_stage_model.cpp` と、qwen4exp / qwen4moe の rank / stage loader は
   まだ `runtime/` 配下にある。これらは Definition producer / loader / owner であり、
   Executor lifecycle を持たないことを確認済みである。
+- qwen4moe の Definition producer は `model/executor_definition.*` へ移動済みである。
 - `qwen35moe/runtime/pipeline_stage_model.cpp` と `executor_footprint.*` は
   `runtime/` に残る。前者は stage adapter、後者は MTP reserve 用のモデル固有見積もりで
   ある。
