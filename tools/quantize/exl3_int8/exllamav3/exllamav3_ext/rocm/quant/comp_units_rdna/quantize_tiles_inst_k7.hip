@@ -17,3 +17,4 @@ fp_quantize_tiles_kernel quantize_tiles_kernel_k7_cb0(bool optimized) { (void) o
 fp_quantize_tiles_kernel quantize_tiles_kernel_k7_cb1(bool optimized) { (void) optimized; return quantize_tiles_kernel<7, 1>; }
 fp_quantize_tiles_kernel quantize_tiles_kernel_k7_cb2(bool optimized) { (void) optimized; return quantize_tiles_kernel<7, 2>; }
 fp_quantize_tiles_kernel quantize_tiles_kernel_k7_cb2_l160(bool optimized) { (void) optimized; return quantize_tiles_kernel<7, 2, 160>; }
+fp_quantize_tiles_kernel quantize_tiles_kernel_k7_cb2_l128(bool optimized) { (void) optimized; return quantize_tiles_kernel<7, 2, 128>; }

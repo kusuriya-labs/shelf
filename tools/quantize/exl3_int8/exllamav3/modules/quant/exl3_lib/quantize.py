@@ -101,7 +101,7 @@ def quantize_tiles(tiles, quant_args: dict):
     (n-gram embedding vectors, mul1 codebook only) are accepted too and quantized as single tail-biting rings.
     """
     tiles = tiles.contiguous()
-    assert tiles.shape[1] in (256, 160)
+    assert tiles.shape[1] in (256, 160, 128)
     assert tiles.dtype == torch.float
 
     K = quant_args["K"]

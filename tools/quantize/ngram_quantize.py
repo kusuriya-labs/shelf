@@ -95,11 +95,30 @@ def automatic_specs(root, src, family):
         parts = config['split_ngram_parts']
         if layers != [1] or parts != 128 or config['heads_per_ngram'] != 8 or config['ngram_size'] != 3:
             raise ValueError('Qwen PLE の構成が不正です')
+        num_heads = (config['ngram_size'] - 1) * config['heads_per_ngram']
+        supported_dims = (128, 160)
+        if 'ple_head_dim' in config:
+            ple_head_dim = config['ple_head_dim']
+            if type(ple_head_dim) is not int or ple_head_dim not in supported_dims:
+                raise ValueError('Qwen PLE の ple_head_dim が不正です')
+        elif 'ple_embed_dim' in config:
+            ple_embed_dim = config['ple_embed_dim']
+            if type(ple_embed_dim) is not int or ple_embed_dim <= 0 or ple_embed_dim % num_heads != 0:
+                raise ValueError('Qwen PLE の ple_embed_dim が不正です')
+            ple_head_dim = ple_embed_dim // num_heads
+            if ple_head_dim not in supported_dims:
+                raise ValueError('Qwen PLE の ple_head_dim が不正です')
+        else:
+            ple_head_dim = 160
+        if 'ple_embed_dim' in config:
+            ple_embed_dim = config['ple_embed_dim']
+            if type(ple_embed_dim) is not int or ple_embed_dim != ple_head_dim * num_heads:
+                raise ValueError('Qwen PLE の ple_embed_dim と ple_head_dim が一致しません')
         shards = {int(m[2]): name for name, m in qw if int(m[1]) == 1}
         if len(qw) != parts or set(shards) != set(range(parts)):
             raise ValueError('Qwen PLE の shard 構成が不正です')
         shapes = [src[shards[i]][2]['shape'] for i in range(parts)]
-        if any(shape != shapes[0] for shape in shapes) or len(shapes[0]) != 2 or shapes[0][1] != 160:
+        if any(shape != shapes[0] for shape in shapes) or len(shapes[0]) != 2 or shapes[0][1] != ple_head_dim:
             raise ValueError('Qwen PLE の shard shape が不正です')
         def prime(n):
             if n < 2:
@@ -109,7 +128,7 @@ def automatic_specs(root, src, family):
                     return False
             return True
         sizes, n = [], config['ngram_vocab_size_base']
-        while len(sizes) < 16:
+        while len(sizes) < num_heads:
             if prime(n):
                 sizes.append(n)
             n += 1

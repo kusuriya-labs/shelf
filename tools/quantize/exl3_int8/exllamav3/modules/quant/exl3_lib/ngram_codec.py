@@ -17,13 +17,15 @@ TODO: CUDA kernels for this
 
 from __future__ import annotations
 import torch
+from ....ext import exllamav3_ext as ext
 
 ROW_DIM = 160
-MUL1 = 0x83DCD12D
+SUPPORTED_ROW_DIMS = (128, 160)
+MUL1 = int(ext.exl3_mul1_multiplier())
 
 
-def words_per_row(K: int) -> int:
-    return 1 + ROW_DIM * K // 16
+def words_per_row(K: int, row_dim: int = ROW_DIM) -> int:
+    return 1 + row_dim * K // 16
 
 
 def mul1_codebook(device) -> torch.Tensor:
@@ -39,32 +41,34 @@ def mul1_codebook(device) -> torch.Tensor:
 
 def pack_rows(states: torch.Tensor, scales_f16: torch.Tensor, K: int) -> torch.Tensor:
     """
-    states: (N, 160) int16/int32/int64 trellis states from quantize_tiles
+    states: (N, row_dim) int16/int32/int64 trellis states from quantize_tiles
     scales_f16: (N,) float16 row scales
-    Returns (N, 1 + 10*K) int16 packed rows.
+    Returns (N, 1 + row_dim * K // 16) int16 packed rows.
     """
-    N = states.shape[0]
+    N, row_dim = states.shape
+    assert row_dim in SUPPORTED_ROW_DIMS
     dev = states.device
-    new_bits = states.to(torch.int64) & ((1 << K) - 1)                             # (N, 160)
-    bits = (new_bits.unsqueeze(-1) >> torch.arange(K, device = dev)) & 1           # (N, 160, K)
-    bits = bits.reshape(N, ROW_DIM * K // 16, 16)
-    words = (bits << torch.arange(16, device = dev)).sum(dim = -1)                 # (N, 10*K)
+    new_bits = states.to(torch.int64) & ((1 << K) - 1)
+    bits = (new_bits.unsqueeze(-1) >> torch.arange(K, device = dev)) & 1
+    bits = bits.reshape(N, row_dim * K // 16, 16)
+    words = (bits << torch.arange(16, device = dev)).sum(dim = -1)
     words = (words & 0xFFFF).to(torch.uint16).view(torch.int16)
     scale_words = scales_f16.to(torch.float16).view(torch.int16).unsqueeze(1)
     return torch.cat((scale_words, words), dim = 1).contiguous()
 
 
 def unpack_rows(packed: torch.Tensor, K: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Inverse of pack_rows: returns (states (N, 160) int64, scales (N,) float16)."""
+    """Inverse of pack_rows: returns (states (N, row_dim) int64, scales (N,) float16)."""
     dev = packed.device
+    row_dim = (packed.shape[1] - 1) * 16 // K
+    assert row_dim in SUPPORTED_ROW_DIMS and packed.shape[1] == words_per_row(K, row_dim)
     scales = packed[:, 0].contiguous().view(torch.float16)
-    words = packed[:, 1:].view(torch.uint16).to(torch.int64)                       # (N, 10*K)
-    stream = ((words.unsqueeze(-1) >> torch.arange(16, device = dev)) & 1).reshape(packed.shape[0], ROW_DIM * K)
-    # state_i bit m lives at stream bit ((i - m // K) mod 160) * K + m % K
-    i = torch.arange(ROW_DIM, device = dev).unsqueeze(1)
+    words = packed[:, 1:].view(torch.uint16).to(torch.int64)
+    stream = ((words.unsqueeze(-1) >> torch.arange(16, device = dev)) & 1).reshape(packed.shape[0], row_dim * K)
+    i = torch.arange(row_dim, device = dev).unsqueeze(1)
     m = torch.arange(16, device = dev).unsqueeze(0)
-    src = ((i - m // K) % ROW_DIM) * K + m % K                                     # (160, 16)
-    states = (stream[:, src] << m).sum(dim = -1)                                   # (N, 160)
+    src = ((i - m // K) % row_dim) * K + m % K
+    states = (stream[:, src] << m).sum(dim = -1)
     return states, scales
 
 

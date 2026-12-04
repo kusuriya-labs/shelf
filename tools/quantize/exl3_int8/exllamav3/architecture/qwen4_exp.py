@@ -40,6 +40,7 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
     def __init__(
         self,
         directory: str,
+        text_model = None,
         **kwargs,
     ):
         from .qwen3_vl import Qwen3VLVisionModel
@@ -50,7 +51,7 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
         super().__init__(
             directory,
             "text_config",
-            Qwen4ExpModel,
+            text_model or Qwen4ExpModel,
             Qwen3VLVisionModel if has_vision else None,
             Qwen4ExpMTPModel,
             **kwargs
@@ -329,3 +330,22 @@ class Qwen4ExpModel(Model):
         p += f"<|im_start|>user\n{prompt}<|im_end|>\n"
         p += f"<|im_start|>assistant\n"
         return p
+
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    arch_string = "Qwen4MoeForConditionalGeneration"
+
+    def __init__(
+        self,
+        directory: str,
+        **kwargs,
+    ):
+        super().__init__(
+            directory,
+            text_model = Qwen4MoeModel,
+            **kwargs
+        )
+
+
+class Qwen4MoeModel(Qwen4ExpModel):
+    config_class = Qwen4MoeConfig

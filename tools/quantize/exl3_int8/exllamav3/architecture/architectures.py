@@ -24,6 +24,7 @@ from .glm_moe_dsa import GlmMoeDsaModel
 from .glm5_next import Glm5NextModel
 from .gpt_oss import GptOssModel
 from .hcxvisionv2 import HCXVisionV2Model
+from .hunyuan_v1_dense import HunYuanDenseV1Model
 from .hy_v3 import HyV3Model
 from .hyperclovax import HyperClovaxModel
 from .iquestcoder import IQuestCoderModel
@@ -48,7 +49,7 @@ from .qwen2_5_vl import Qwen2_5VLModel
 from .qwen2_vl import Qwen2VLModel
 from .qwen3 import Qwen3Model
 from .qwen3_5 import Qwen3_5Model, Qwen3_5MoeModel, Qwen3_5VLModel, Qwen3_5VLMoeModel
-from .qwen4_exp import Qwen4ExpModel
+from .qwen4_exp import Qwen4ExpModel, Qwen4MoeModel
 from .qwen3_moe import Qwen3MoeModel
 from .qwen3_next import Qwen3NextModel
 from .qwen3_vl import Qwen3VLModel
@@ -94,6 +95,7 @@ ARCHITECTURES = {
         Glm5NextModel,
         GptOssModel,
         HCXVisionV2Model,
+        HunYuanDenseV1Model,
         HyV3Model,
         HyperClovaxModel,
         IQuestCoderModel,
@@ -126,6 +128,7 @@ ARCHITECTURES = {
         Qwen3VLModel,
         Qwen3VLMoeModel,
         Qwen4ExpModel,
+        Qwen4MoeModel,
         SeedOssModel,
         SmolLM3Model,
         SolarOpenMoeModel,

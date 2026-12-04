@@ -47,6 +47,17 @@ class QuantizeToolTest(unittest.TestCase):
             src.pop(next(iter(src)))
             with self.assertRaises(ValueError):
                 tool.automatic_specs(root, src, 'qwen4exp')
+            config['ple_embed_dim'] = 2048
+            (root / 'config.json').write_text(json.dumps({'text_config': config}))
+            src128 = {}
+            for i in range(128):
+                name = f'model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight'
+                src128[name] = (root / 'source', 0, {'dtype': 'BF16', 'shape': [3, 128]})
+            specs128 = tool.automatic_specs(root, src128, 'qwen4exp')
+            self.assertEqual(len(specs128), 16)
+            self.assertEqual(tool.automatic_specs(root, src128, 'auto'), specs128)
+            with self.assertRaises(ValueError):
+                tool.automatic_specs(root, {**src128, next(iter(src128)): (root / 'source', 0, {'dtype': 'BF16', 'shape': [3, 160]})}, 'qwen4exp')
 
     def test_rows_cross_shard_boundary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -156,6 +167,64 @@ class QuantizeToolTest(unittest.TestCase):
                     f.write(b'\x00\xfc')
                 result = subprocess.run([sys.executable, command[1], 'verify', str(out)], capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
+
+    def test_qwen_ple_rejects_unsupported_dims(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = {}
+            for i in range(128):
+                name = f'model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight'
+                src[name] = (root / 'source', 0, {'dtype': 'BF16', 'shape': [3, 1]})
+            bad_cfg = {
+                'ple_layer_ids': [2], 'split_ngram_parts': 128, 'heads_per_ngram': 8,
+                'ngram_size': 3, 'ngram_vocab_size_base': 2,
+                'make_ngram_vocab_size_divisible_by': 128,
+                'ple_head_dim': 1, 'ple_embed_dim': 16,
+            }
+            (root / 'config.json').write_text(json.dumps({'text_config': bad_cfg}))
+            with self.assertRaises(ValueError):
+                tool.automatic_specs(root, src, 'qwen4exp')
+
+            for extra in (
+                {'ple_head_dim': 64, 'ple_embed_dim': 1024},
+                {'ple_embed_dim': 1024},
+                {'ple_head_dim': 128, 'ple_embed_dim': 2560},
+                {'ple_head_dim': True, 'ple_embed_dim': 16},
+            ):
+                cfg = {
+                    'ple_layer_ids': [2], 'split_ngram_parts': 128, 'heads_per_ngram': 8,
+                    'ngram_size': 3, 'ngram_vocab_size_base': 2,
+                    'make_ngram_vocab_size_divisible_by': 128,
+                    **extra,
+                }
+                dim = 160 if extra.get('ple_head_dim') == 160 else (128 if extra.get('ple_head_dim') == 128 else 64)
+                (root / 'config.json').write_text(json.dumps({'text_config': cfg}))
+                bad_src = {k: (p, o, {'dtype': 'BF16', 'shape': [3, dim]}) for k, (p, o, _) in src.items()}
+                with self.assertRaises(ValueError):
+                    tool.automatic_specs(root, bad_src, 'qwen4exp')
+
+            source = root / 'bad-model'
+            source.mkdir()
+            (source / 'config.json').write_text(json.dumps({'text_config': bad_cfg}))
+            header, payload, offset = {}, [], 0
+            for i in range(128):
+                name = f'model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight'
+                data = np.zeros((3, 1), dtype='<u2').tobytes()
+                header[name] = {'dtype': 'BF16', 'shape': [3, 1], 'data_offsets': [offset, offset + len(data)]}
+                payload.append(data)
+                offset += len(data)
+            raw = json.dumps(header).encode()
+            raw += b' ' * (-len(raw) % 8)
+            with (source / 'model.safetensors').open('wb') as f:
+                f.write(struct.pack('<Q', len(raw)) + raw)
+                for data in payload:
+                    f.write(data)
+            res = subprocess.run(
+                [sys.executable, str(ROOT / 'tools/quantize/ngram_quantize.py'), 'convert',
+                 str(source), str(root / 'bad-out'), '--model-family', 'qwen4exp', '--threads', '1'],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == '__main__':

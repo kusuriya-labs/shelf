@@ -86,6 +86,12 @@ class ValidateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'\.s0'):
             validator.validate(self.root)
 
+    def test_rejects_legacy_ngram_embedding(self):
+        self.write()
+        (self.root / 'ngram_embedding.safetensors').write_bytes(b'exl3')
+        with self.assertRaisesRegex(ValueError, r'ngram_embedding\.safetensors'):
+            validator.validate(self.root)
+
     def test_missing(self):
         for name in list(self.items):
             with self.subTest(name=name):

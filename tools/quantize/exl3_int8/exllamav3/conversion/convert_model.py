@@ -83,11 +83,20 @@ parser.add_argument("-vb", "--vision_bits", type = int, default = None, help = "
 parser.add_argument("-hq", "--hq", action = "store_true", help = "Increase bitrate of select layers for supported models (MoE mostly)")
 parser.add_argument("-ngb", "--ngram_bits", type = int, default = None, help = "Bits per weight for hashed n-gram embedding tables, 1-8, default: --bits rounded")
 parser.add_argument("-ngf", "--ngram_file", type = str, default = None, help = "Pre-quantized n-gram table file (from util/convert_ngram.py) to use instead of quantizing the table")
+parser.add_argument("--legacy-exl3-ngram", action = "store_true", help = "Allow legacy exl3_ngram_trellis ngram_embedding.safetensors generation (unsupported by Shelf)")
 parser.add_argument("-r", "--resume", action = "store_true", help = "Resume interrupted job from working directory")
 parser.add_argument("-cd", "--cal_data", type = str, default = None, help = "Calibration data file (safetensors with packed token rows, e.g. from sc_trace.py) used instead of the bundled corpus mix")
 parser.add_argument("-cr", "--cal_rows", type = int, help = "Calibration data size, rows, default: 250")
 parser.add_argument("-cc", "--cal_cols", type = int, help = "Calibration data size, columns, default: 2048")
 parser.add_argument("-cpi", "--checkpoint_interval", type = int, default = 120, help = "Minimum checkpoint interval, in seconds")
+parser.add_argument("--hf-repo", default = None)
+parser.add_argument("--hf-revision", default = None)
+parser.add_argument("--adapter", default = None)
+parser.add_argument("--adapter-revision", default = None)
+parser.add_argument("--low-disk", action = "store_true")
+parser.add_argument("--checkpoint-dtype", choices = ("fp32", "bf16", "fp16"), default = None)
+parser.add_argument("--no-checkpoint", action = "store_true")
+parser.add_argument("--inline-normalize-gdn", action = "store_true")
 parser.add_argument("-lcpi", "--last_checkpoint_index", type = int, default = None, help = "Last module index to checkpoint (for debug purposes)")
 parser.add_argument("-v", "--verbose", action = "store_true", help = "Verbose mode")
 parser.add_argument("-d", "--devices", type = str, default = "0", help = "List of devices to use for quantization, e.g. --devices 0,1,2")
@@ -195,6 +204,8 @@ def prepare(args) -> (dict, dict, bool, str):
         return None, None, False, "--head_bits must be between 1 and 8, or 16"
     if not args.resume and args.bits is None and not args.recipe:
         return None, None, False, "Specify either --bits or --recipe"
+    if (args.ngram_bits is not None or args.ngram_file) and not args.legacy_exl3_ngram:
+        return None, None, False, "Legacy exl3_ngram_trellis is disabled by default; use shelf_quantize.py convert --ngram ngram4 or ngram_quantize.py"
 
     # Per-tensor recipe: parsed up front so its bitrates can stand in for --bits/--head_bits.
     # The tensor map is stored in the job args below, so a resumed job keeps quantizing to the
@@ -234,6 +245,9 @@ def prepare(args) -> (dict, dict, bool, str):
                 "Start a new conversion in a fresh work directory; its existing weights and states "
                 "cannot be resumed as an FP32-Hessian conversion."
             )
+
+    from .low_disk import validate_conversion_dirs
+    validate_conversion_dirs(args.in_dir or in_args.get("in_dir"), in_args["work_dir"], args.out_dir or in_args.get("out_dir"))
 
     prepare_env(in_args)
 
@@ -279,10 +293,19 @@ def prepare(args) -> (dict, dict, bool, str):
         ("hq", False, False),
         ("ngram_bits", False, 0),  # 0 = auto: --bits rounded
         ("ngram_file", False, ""),
+        ("legacy_exl3_ngram", False, False),
         ("cal_data", False, ""),
         ("cal_rows", False, 250),
         ("cal_cols", False, 2048),
         ("fast_head_capture", True, True),
+        ("hf_repo", False, ""),
+        ("hf_revision", False, ""),
+        ("adapter", False, ""),
+        ("adapter_revision", False, ""),
+        ("low_disk", False, False),
+        ("checkpoint_dtype", False, ""),
+        ("no_checkpoint", True, False),
+        ("inline_normalize_gdn", False, False),
         ("checkpoint_interval", True, None),
         ("last_checkpoint_index", True, -1),
         ("devices", True, None),
@@ -292,6 +315,11 @@ def prepare(args) -> (dict, dict, bool, str):
         ("share_input_su", False, os.environ.get("EXL3_SHARE_INPUT_SU", "0") != "0"),
     ]:
         override(arg_, can_override if not args.override_anyway else True, default)
+
+    if not in_args.get("checkpoint_dtype"):
+        in_args["checkpoint_dtype"] = "bf16" if in_args.get("low_disk") else "fp32"
+    if in_args.get("low_disk"):
+        in_args["inline_normalize_gdn"] = True
 
     if in_args.get("codebook") != "mul1" or in_args.get("int8_grid"):
         raise ValueError("mul24 以外の codebook と int8-grid は使用できません")
@@ -316,7 +344,8 @@ def prepare(args) -> (dict, dict, bool, str):
             "q_strategy": None,
         }
         save_dict("args.json", in_args, in_args)
-        save_dict("ckpt/job.json", job_state, in_args)
+        if not in_args.get("no_checkpoint"):
+            save_dict("ckpt/job.json", job_state, in_args)
 
     warn_experimental = False
     print(f"    Input directory: {in_args['in_dir']}")
@@ -343,8 +372,13 @@ def prepare(args) -> (dict, dict, bool, str):
         )
 
     if not args.resume:
-        qt_dir = os.path.join(in_args["work_dir"], "qtensors")
-        clear = [p for p in Path(qt_dir).glob("*.safetensors") if p.is_file()]
+        qt_dir = Path(in_args["work_dir"]).resolve() / "qtensors"
+        if qt_dir.is_symlink():
+            raise ValueError(f"作業サブディレクトリ {qt_dir} にシンボリックリンクは使用できません")
+        clear = [
+            p for p in qt_dir.glob("*.safetensors")
+            if not p.is_symlink() and p.is_file() and p.resolve().is_relative_to(qt_dir)
+        ] if qt_dir.exists() else []
         if len(clear):
             print(f" !! Deleting {len(clear)} safetensors file(s) from {qt_dir}")
         in_args["clear_files"] = clear
@@ -353,7 +387,33 @@ def prepare(args) -> (dict, dict, bool, str):
 
 
 def get_base_model(args):
-    config = Config.from_directory(args["in_dir"])
+    from .low_disk import HFShardFetcher, ShardManager, LoraAdapter
+    manager = None
+    if args.get("hf_repo"):
+        fetcher = HFShardFetcher(args["hf_repo"], args.get("hf_revision") or None)
+        fetcher.prepare(args["in_dir"])
+        manager = ShardManager(args["in_dir"], fetcher)
+    if manager:
+        import importlib
+        config_module = importlib.import_module("exllamav3.model.config")
+        original = config_module.SafetensorsCollection
+        def collection(*a, **kw):
+            return original(*a, **kw, shard_fetcher = manager.fetch)
+        config_module.SafetensorsCollection = collection
+        try:
+            config = Config.from_directory(args["in_dir"])
+        finally:
+            config_module.SafetensorsCollection = original
+    else:
+        config = Config.from_directory(args["in_dir"])
+    config.shard_manager = manager
+    if args.get("adapter"):
+        adapter_dir = Path(args["adapter"])
+        if not adapter_dir.is_dir():
+            adapter_dir = Path(args["work_dir"]) / "adapter"
+            HFShardFetcher(args["adapter"], args.get("adapter_revision") or None).prepare(adapter_dir, adapter=True)
+        config.stc.weight_adapter = LoraAdapter(adapter_dir, config.stc.tensor_file_map, args["adapter"])
+        args["adapter_dir"] = str(adapter_dir)
     print(f" -- Loaded model config")
     print(f"    Architecture: {config.architecture}")
     model = Model.from_config(config)
@@ -414,6 +474,11 @@ def prepare_state(args, job_state, config, model, tokenizer):
         else:
             print(f" -- Resuming after: {model.modules[idx - 1].key}")
         state = load_tensor("ckpt/state.safetensors", args)
+        if args.get("checkpoint_dtype", "fp32") != "fp32":
+            if isinstance(state, list):
+                state = [t.float() if t.dtype in (torch.float16, torch.bfloat16) else t for t in state]
+            else:
+                state = state.float() if state.dtype in (torch.float16, torch.bfloat16) else state
         original_input_ids = load_tensor("ckpt/original_input_ids.safetensors", args)
     return state, original_input_ids
 
@@ -1071,14 +1136,44 @@ def feedback_eta(idx, model, module_time):
 def clear_temp_files(args):
     clear_files = args.get("clear_files")
     if clear_files:
-        for p in clear_files:
-            p.unlink()
+        import stat
+        from .low_disk import _paths_overlap, validate_conversion_dirs
+        validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
+        work_path = Path(args["work_dir"]).resolve()
+        qt_dir = work_path / "qtensors"
+        model_path = Path(args["in_dir"]).resolve() if args.get("in_dir") else None
+        open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        work_fd = os.open(str(work_path), open_flags)
+        qt_fd = None
+        try:
+            try:
+                qt_fd = os.open("qtensors", open_flags, dir_fd=work_fd)
+            except OSError as exc:
+                raise ValueError(f"安全チェックにより qtensors ディレクトリを開けません: {qt_dir}") from exc
+            for p in clear_files:
+                raw_p = Path(p)
+                name = raw_p.name
+                if raw_p.parent.resolve() != qt_dir or "/" in name or name in ("", ".", ".."):
+                    raise ValueError(f"安全チェックにより qtensors 直下以外のファイルを削除できません: {raw_p}")
+                if model_path is not None and _paths_overlap(model_path, qt_dir / name):
+                    raise ValueError(f"安全チェックにより入力モデルと重複するファイルを削除できません: {raw_p}")
+                st = os.lstat(name, dir_fd=qt_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"安全チェックにより通常ファイル以外を削除できません: {raw_p}")
+                os.unlink(name, dir_fd=qt_fd)
+        finally:
+            if qt_fd is not None:
+                os.close(qt_fd)
+            os.close(work_fd)
         del args["clear_files"]
 
 
 @torch.inference_mode()
 def main(args, job_state):
     global max_progress, curr_progress, timed_blocks
+
+    from .low_disk import validate_conversion_dirs
+    validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
 
     torch.set_printoptions(precision = 5, sci_mode = False, linewidth = 200)
 
@@ -1127,8 +1222,9 @@ def main(args, job_state):
     # Models with a hashed n-gram embedding table get it quantized (or copied from --ngram_file)
     # into the output directory up front, so the calibration forward pass runs on the quantized
     # table; resumable and skipped when already complete
-    from .ngram import prepare_ngram_table_for_conversion
-    prepare_ngram_table_for_conversion(args, config, model)
+    if args.get("legacy_exl3_ngram"):
+        from .ngram import prepare_ngram_table_for_conversion
+        prepare_ngram_table_for_conversion(args, config, model)
 
     # Check caps
     can_resume_quant = model.caps.get("can_resume_quant", use_reference_state)
@@ -1195,6 +1291,20 @@ def main(args, job_state):
         len(devices) > 1
     )
     replica_models = [Model.from_config(config) for _ in devices[1:]] if parallel_calib else []
+
+    manager = getattr(config, "shard_manager", None)
+    all_modules = []
+    if manager:
+        from .low_disk import plan_shards
+        all_modules = list(model.modules)
+        if mtp_model:
+            all_modules += list(mtp_model.modules)
+        if vision_model:
+            all_modules += list(vision_model.modules)
+        extra_keys = set()
+        for cls in config.model_classes.values():
+            extra_keys.update(cls.get_additional_compiled_tensors(config))
+        plan_shards(manager, config.stc, all_modules, extra_keys)
 
     # Iterate over modules
     for idx, module in enumerate(model.modules):
@@ -1496,28 +1606,23 @@ def main(args, job_state):
         if not module.caps.get("retain_during_quant"):
             module.unload()
 
+        if manager:
+            manager.release(idx, config.stc)
+
         # Checkpoint
         job_state["next_module_idx"] = idx + 1
-        if can_resume_quant and \
+        if can_resume_quant and not args.get("no_checkpoint") and \
             time.time() > last_checkpoint_time + args["checkpoint_interval"] and \
             (args.get("last_checkpoint_index", -1) < 0 or idx <= args["last_checkpoint_index"]):
             print(f" -- Saving checkpoint")
-            ckpt_dir = os.path.join(args["work_dir"], "ckpt")
-            ckpt_dir_old = os.path.join(args["work_dir"], "ckpt_old")
-            ckpt_dir_new = os.path.join(args["work_dir"], "ckpt_new")
-            os.makedirs(ckpt_dir_new, exist_ok = True)
+            from .low_disk import save_checkpoint
             job_state["bad_rows"] = sorted(bad_rows)
-            save_dict("ckpt_new/job.json", job_state, args)
-            save_tensor(state, "ckpt_new/state.safetensors", args)
-            save_tensor(original_input_ids, "ckpt_new/original_input_ids.safetensors", args)
-            if os.path.exists(ckpt_dir_old):
-                shutil.rmtree(ckpt_dir_old)
-            os.rename(ckpt_dir, ckpt_dir_old)
-            os.rename(ckpt_dir_new, ckpt_dir)
+            save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor)
             last_checkpoint_time = time.time()
 
     # Quantize additional modules (uncalibrated side models: MTP head, vision tower)
-    def quantize_side_model(side_model, title):
+    side_offset = len(model.modules)
+    def quantize_side_model(side_model, title, offset):
         print(f" -- Quantizing {title} tensors")
 
         for idx, module in enumerate(side_model.modules):
@@ -1588,14 +1693,31 @@ def main(args, job_state):
             # Unload current module
             module.unload()
             del q_tensors
+            if manager:
+                manager.release(offset + idx, config.stc)
 
     if mtp_model:
-        quantize_side_model(mtp_model, "MTP")
+        quantize_side_model(mtp_model, "MTP", side_offset)
+        side_offset += len(mtp_model.modules)
     if vision_model:
-        quantize_side_model(vision_model, "vision model")
+        quantize_side_model(vision_model, "vision model", side_offset)
+
+    if args.get("low_disk"):
+        from .low_disk import safe_rmtree, validate_conversion_dirs
+        validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
+        for name in ("ckpt", "ckpt_old"):
+            path = os.path.join(args["work_dir"], name)
+            safe_rmtree(path, model_dir=args.get("in_dir"), work_dir=args["work_dir"])
 
     # Compile model
     compile_model(args, model, config, tokenizer, mtp_model, vision_model)
+    if args.get("low_disk"):
+        from .low_disk import safe_rmtree, validate_conversion_dirs
+        validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
+        qt_path = os.path.join(args["work_dir"], "qtensors")
+        safe_rmtree(qt_path, model_dir=args.get("in_dir"), work_dir=args["work_dir"])
+    if manager:
+        manager.release(len(all_modules), config.stc)
 
     # All done
     print(" -- All done")

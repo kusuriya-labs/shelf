@@ -12,12 +12,14 @@ Shelf の EXL3-INT8 ランタイムおよび `tools/quantize/validate_exl3.py` �
 - **線形層 tensor**: 各 `<prefix>` に `.trellis`（`I16 [k/16, n/16, 8*rate_x2]`、K と N は 128 の倍数）、`.suh`（`F16 [k]`）、`.svh`（`F16 [n]`）、`.mul1`（`I32` scalar、値は **`0x00DCD12D`**）の 4 つを持つ。
 - **非対応・拒否される形式**:
   - `.s0` tensor を含む checkpoint は使用できない（検証・ロードとも拒否）。
-  - 旧 int8grid 形式、`.mcg` codebook、`0x00DCD12D`（mul24）以外の multiplierは拒否される。
-- **N-gram table（`Ngram4` / `Ngram5`）**: PLE / N-gram 埋め込みテーブルを持つ対応モデル（Qwen3.8-Flash-Next 等）では、bundle root に `ngram_manifest.json`（`format: "ngram-q"`, `profile: "ngram4" | "ngram5" | "mixed"`）と対応 safetensors shard を同梱できる。仕様の正本は [../developer/ngram_quantization.md](../developer/ngram_quantization.md)。
+  - 旧 int8grid 形式、`.mcg` codebook、`0x00DCD12D`（mul24）以外の multiplier、および旧 `exl3_ngram_trellis`（`ngram_embedding.safetensors`）は拒否される。
+- **N-gram table（`Ngram4` / `Ngram5`）**: PLE / N-gram 埋め込みテーブルを持つ対応モデル（Qwen3.8-Flash-Next、Qwen4-35B-A3B / `Qwen4MoeForConditionalGeneration`、Hy4-Flash 等）では、bundle root に `ngram_manifest.json`（`format: "ngram-q"`, `profile: "ngram4" | "ngram5" | "mixed"`）と対応 safetensors shard を同梱できる。仕様の正本は [../developer/ngram_quantization.md](../developer/ngram_quantization.md)。
 
 ## 準備
 
-Linux 環境で、R9700（gfx1201 / ROCm + ROCm 対応 PyTorch）または NVIDIA CUDA GPU（Turing `sm_75` 以降 + CUDA 対応 PyTorch）を用意する。Python 3.10.11 以降と、`tools/quantize/exl3_int8/pyproject.toml` に記載された Python 依存パッケージが必要である。品質確認には `transformers` も必要である。[build.md](build.md) の手順で `shelf-bench` をビルドする。
+Linux 環境で、R9700（gfx1201 / ROCm + ROCm 対応 PyTorch）または NVIDIA CUDA GPU（Turing `sm_75` 以降 + CUDA 対応 PyTorch）を用意する。Python 3.10.11 以降と、`tools/quantize/exl3_int8/pyproject.toml` に記載された Python 依存パッケージが必要である。`distill` サブコマンドによる KL 蒸留には `transformers`、品質確認用 `bench` ビルドには [build.md](build.md) の手順が必要である。
+
+対応モデル系統には Qwen3.5 / Qwen3.8 系、Qwen4-35B-A3B（`Qwen4MoeForConditionalGeneration`）、Hy-MT3（`HunYuanDenseV1ForCausalLM`、post-RoPE QK norm および `ntk_alpha` / `dynamic` RoPE 対応）、Inkling-2-Mini 等が含まれる。
 
 ROCm 環境では使用する GPU を `rocm-smi --showproductname --showuniqueid` と `rocminfo` で確認し、他の GPU を除外する。以下の UUID は使用する R9700 の値に置き換える。ROCr と `rocm-smi` の番号は同じとは限らない。
 
@@ -52,48 +54,66 @@ python tools/quantize/shelf_quantize.py validate /path/to/output
 
 目安として、R9700 の `Qwen3.5-2B-BF16` を 4.0 bpw、既定 calibration、8 スレッドで変換した実測では、形式検査まで 16 分 40 秒、VRAM の観測最大約 9.6 GB、作業領域の観測最大約 15.6 GB、出力約 2.6 GB、ホストメモリの最大 RSS 約 33.4 GB だった。使用量は 2 秒間隔の観測値である。出力の整形時には出力先に一時的なコピーも作られるため、出力先にも余裕を持たせる。モデルや環境によって必要量と所要時間は変わる。
 
+### 省ディスク・Hugging Face 直接取得・LoRA マージ
+
+`convert` サブコマンドは次の省ディスク / クラウド向けオプションをサポートする。
+
+- `--low-disk`: 使用済み作業 `qtensors` / checkpoint を段階的に解放・削除し、出力時の GDN テンソル正規化をインライン実行する。
+- `--hf-repo <repo_id>` / `--hf-revision <rev>`: Hugging Face Hub から shard をオンデマンド取得し、最終使用モジュール通過後にローカルキャッシュから自動解放する（`--ngram` との同時指定は不可。ローカル展開後に `ngram_quantize.py` を使用する）。
+- `--adapter <path_or_repo>` / `--adapter-revision <rev>`: PEFT LoRA アダプター（`lora_A`/`lora_B`/`modules_to_save`）を量子化前にベース重みへオンザフライ合成する。
+- `--checkpoint-dtype fp32|bf16|fp16`: 中間再開 checkpoint の保存 dtype（`--low-disk` 時は既定 `bf16`、通常時は `fp32`）。
+- `--no-checkpoint`: 中間再開用 checkpoint を保存しない。
+- `--shard-size <MB>`: 出力 safetensors shard の最大サイズ（MiB、既定 `8192`）。
+
 ### CUDA 環境での変換と交互幅変換
 
-`tools/quantize/shelf_quantize.py` 同梱の `tools/quantize/exl3_int8` は、`sm_75`（T4）を含む NVIDIA CUDA GPU でも `turing_fallback.cuh`、Turing 向け Viterbi / Attention / GDN (`fla`) 互換経路によりネイティブ CUDA C++（`exllamav3_ext`）で整数幅・交互半ビット幅とも直接ビルド・変換できる。
+`tools/quantize/shelf_quantize.py` 同梱の `tools/quantize/exl3_int8` は、`sm_75`（T4）を含む NVIDIA CUDA GPU でも `turing_fallback.cuh`、Turing 向け Viterbi / Attention / GDN (`fla`) 互換経路によりネイティブ CUDA C++（`exllamav3_ext`）で整数幅・交互半ビット幅とも直接ビルド・変換できる（Triton フォールバックは無効）。
 
 ```bash
 python tools/quantize/shelf_quantize.py build-ext --backend cuda
 python tools/quantize/shelf_quantize.py convert --backend cuda --bpw 3.5 \
-  --model /path/to/bf16 --work /path/to/work --output /path/to/output
+  --model /path/to/bf16 --work /path/to/work --output /path/to/output \
+  --low-disk --no-checkpoint
 ```
 
-独立リポジトリ [EXL3-INT8_Quantizer](https://github.com/jyohukuchan/EXL3-INT8_Quantizer/tree/3f3c34137b7f7db01a6faeceeaa64fb377bcd906) を単体利用して半ビット交互幅を使う場合は、Shelf の `tools/quantize/cuda_halfbit_mul24.patch` を適用できる。CUDA 版 PyTorch と同じ環境でビルドし、拡張が表示する multiplier が `0x00dcd12d` であることを確認する。
+### KL 蒸留（`shelf_quantize.py distill`）
+
+Qwen3.5 系 dense BF16 モデルを対象に、固定トレリスを保ったまま各線形層のスケール（`.suh` / `.svh`）と正規化重みを教師 BF16 ロジットとの KL ダイバージェンス最小化で微調整できる。
 
 ```bash
-git checkout 3f3c34137b7f7db01a6faeceeaa64fb377bcd906
-git apply /path/to/shelf/tools/quantize/cuda_halfbit_mul24.patch
-python quantize.py build-ext --backend cuda
-python quantize.py convert --backend cuda --bpw 3.5 \
-  --model /path/to/bf16 --work /path/to/work --output /path/to/output
+python tools/quantize/shelf_quantize.py distill \
+  --model /path/to/model-bf16 \
+  --bundle /path/to/exl3-bundle \
+  --output /path/to/distilled-bundle \
+  --seed 52 --device cuda --gpu-linear-gib 8.0
 ```
 
-Linux の単一 GPU 構成でホスト RAM が 20 GiB 未満の場合、CUDA 量子化器に `--low-disk --no-checkpoint` を指定すると、校正用の中間活性を作業ディスクにメモリマップする。保存精度と校正トークン数を維持するため、作業ディスクには連続する 2 層の中間活性と参照出力を置く空きが必要になる。
+`--gpu-linear-gib` を指定すると、上限を超える主幹の線形重みをホスト RAM に置き、ステップごとにストリーミングして VRAM 使用量を抑える。
 
 ### Inkling-2-Mini のテキスト重み
 
-`tools/quantize/inkling2_quantize.py` は `thinkingmachines/Inkling-2-Mini` の配布形式を入力に取る。CUDA 環境では [EXL3-INT8_Quantizer](https://github.com/jyohukuchan/EXL3-INT8_Quantizer/tree/3f3c34137b7f7db01a6faeceeaa64fb377bcd906) の依存パッケージを用意し、そのリポジトリで `python quantize.py build-ext --backend cuda` を実行する。`PYTHONPATH` にその `exl3_int8` ディレクトリを指定し、Shelf 側で以下を実行する。
+`tools/quantize/inkling2_quantize.py` は `thinkingmachines/Inkling-2-Mini` の配布形式を入力に取る。事前に同一環境で `python tools/quantize/shelf_quantize.py build-ext --backend auto`（CUDA 環境は `--backend cuda`）を実行して拡張をビルドしたうえで以下を実行する。
 
 ```bash
-EXL3_BACKEND=cuda PYTHONPATH=/path/to/EXL3-INT8_Quantizer/exl3_int8 \
-  python tools/quantize/inkling2_quantize.py --model /path/to/Inkling-2-Mini \
-    --work /path/to/calibration-work --output /path/to/new-bundle
+python tools/quantize/inkling2_quantize.py --model /path/to/Inkling-2-Mini \
+  --work /path/to/calibration-work --output /path/to/new-bundle
 ```
 
 既定の校正は同梱コーパスの 128 行 × 256 トークン。Core は同じ物理層を３回訪問し、各回の実活性を記録する。未訪問の expert が残る場合は同じ標準コーパスから 1,024 トークンの行を追加する。それでも選ばれなかった expert に限り、`w13` は同じ層の実入力を 16 行おきに取り、`w2` はその入力を該当 expert の `w13` と softcap 付き SwiGLU に通した中間活性を使う。後者はルーティング係数を 1 とした校正専用の計算で、モデル本体のルーティングは変更しない。対象と件数は `quantize_report.json` の `fallback` に残る。作業用ディスクには各訪問の活性を一時保存するため、出力サイズより大きな空き容量が必要になる。
 
 出力は Q/K/V/O とインターリーブ済み expert `w13`・`w2` が 4 bpw、`unembed` が 6 bpw。`hf_quant_config.json` は入力のパラメーター名と論理形状を検査するため保持する。実行形式は `config.json` と各射影の `mul1` マーカーで判定する。
 
-### Ngram4 / Ngram5 の同時変換
+### Ngram4 / Ngram5（PLE）の正規フロー
 
-N-gram table を持つ対応 checkpoint では、変換コマンドに `--ngram ngram4` または `--ngram ngram5` を追加すると、table も量子化して同じ出力に含めて検査する（N-gram の対象 tensor がない checkpoint には指定しない）。事前に C 共有ライブラリをビルドしておく。
+Shelf は PLE / N-gram 埋め込みテーブルの正規形式として **`ngram-q`**（`ngram_manifest.json` + `table_*.safetensors`）のみを受理する。旧形式 `exl3_ngram_trellis`（`ngram_embedding.safetensors`）は `convert_model.py` でも既定で無効化されており生成されない。
+
+PLE / N-gram table を持つ対応 checkpoint（Qwen3.8-Flash-Next、Qwen4-35B-A3B / `ple_head_dim=128`、Hy4-Flash 等）では、変換コマンドに `--ngram ngram4` または `--ngram ngram5` を追加すると、table も `ngram_quantize.py` で量子化して同じ出力に含めて検査する（`config.json` の `ple_embed_dim` から `ple_head_dim` を自動判定する。N-gram の対象 tensor がない checkpoint には指定しない）。事前に C 共有ライブラリをビルドしておく。
 
 ```bash
 cmake --build build --target shelf_ngram_quant_c
+python tools/quantize/shelf_quantize.py convert \
+  --model /path/to/model-bf16 --output /path/to/output \
+  --work /path/to/work --bpw 4.0 --ngram ngram4
 ```
 
 `libshelf_ngram_quant_c.so` が自動検出されない場所にある場合は、環境変数 `SHELF_NGRAM_LIB` に絶対パスを指定する（[env_vars.md](env_vars.md#7-server量子化ツールテスト)）。table 単体の変換・検査には `tools/quantize/ngram_quantize.py` も直接利用できる。

@@ -386,6 +386,8 @@ class SafetensorsCollection:
         directory: str,
         load_method: str | None = None,
         tensor_name_fixes: dict | None = None,
+        shard_fetcher = None,
+        weight_adapter = None,
     ):
         """
         Scan directory for .safetensors files and build collection, preparing to load tensors indexed by key.
@@ -399,6 +401,8 @@ class SafetensorsCollection:
         """
 
         self.directory = directory
+        self.shard_fetcher = shard_fetcher
+        self.weight_adapter = weight_adapter
         self.tensor_file_map = {}
         self.file_headers = {}
         self.handles: dict[str, list | None] = {}
@@ -411,6 +415,36 @@ class SafetensorsCollection:
 
         self.tensor_files = []
         self.add_tensor_files(directory)
+        index_path = os.path.join(directory, "model.safetensors.index.json")
+        if shard_fetcher and os.path.isfile(index_path):
+            with open(index_path, encoding = "utf8") as f:
+                index = json.load(f)["weight_map"]
+            for key, basename in index.items():
+                if os.path.basename(basename) != basename or not basename.endswith(".safetensors"):
+                    raise ValueError(f"Invalid shard name: {basename}")
+                filename = os.path.realpath(os.path.join(directory, basename))
+                for old, new in self.tensor_name_fixes.items():
+                    if key.endswith(old):
+                        key = key[:-len(old)] + new
+                self.tensor_file_map[key] = filename
+                self.handles.setdefault(filename, None)
+        elif shard_fetcher:
+            manager = getattr(shard_fetcher, "__self__", None)
+            fetcher = getattr(manager, "fetcher", None)
+            remote_shards = getattr(fetcher, "remote_shards", None)
+            basenames = remote_shards if remote_shards is not None else (["model.safetensors"] if not self.tensor_file_map else [])
+            for basename in basenames:
+                if os.path.basename(basename) != basename or not basename.endswith(".safetensors"):
+                    raise ValueError(f"Invalid shard name: {basename}")
+                filename = os.path.realpath(os.path.join(directory, basename))
+                if filename in self.file_headers:
+                    continue
+                header = self._header(filename)
+                self.handles.setdefault(filename, None)
+                for key in header.keys():
+                    if key in ("__metadata__", "_header_offset"):
+                        continue
+                    self.tensor_file_map[key] = filename
 
         self.new_tensors = None
         self.deferred_mode = False
@@ -435,10 +469,10 @@ class SafetensorsCollection:
         # accepts either a directory to scan or a single .safetensors file (e.g. a quantized
         # n-gram table added to a conversion job's collection)
         if directory.endswith(".safetensors") and os.path.isfile(directory):
-            new_tensor_files = [directory]
+            new_tensor_files = [os.path.realpath(directory)]
         else:
             st_pattern = os.path.join(directory, "*.safetensors")
-            new_tensor_files = glob.glob(st_pattern)
+            new_tensor_files = [os.path.realpath(p) for p in glob.glob(st_pattern)]
         self.tensor_files += new_tensor_files
 
         overrides = 0
@@ -459,6 +493,32 @@ class SafetensorsCollection:
         if overrides:
             print(f" !! Replaced {overrides} tensors from {directory}")
 
+
+    def _header(self, filename):
+        filename = os.path.realpath(filename)
+        if filename not in self.file_headers:
+            if not os.path.isfile(filename):
+                if not self.shard_fetcher:
+                    raise FileNotFoundError(filename)
+                manager = getattr(self.shard_fetcher, "__self__", None)
+                if manager and hasattr(manager, "read_header"):
+                    self.file_headers[filename] = manager.read_header(filename, self.tensor_name_fixes)
+                    return self.file_headers[filename]
+                self.shard_fetcher(filename)
+            self.file_headers[filename] = read_header(filename, self.tensor_name_fixes)
+        return self.file_headers[filename]
+
+    def evict_shard(self, filename):
+        filename = os.path.realpath(filename)
+        self.release_file(filename)
+        self.file_headers.pop(filename, None)
+        remaining = []
+        for handle in self.disk_handles:
+            if os.path.realpath(handle.filename) == filename:
+                handle.close()
+            else:
+                remaining.append(handle)
+        self.disk_handles = remaining
 
     def has_tensor(
         self,
@@ -517,7 +577,7 @@ class SafetensorsCollection:
                 return 0
 
         filename = self.tensor_file_map[key]
-        header = self.file_headers[filename]
+        header = self._header(filename)
         h = header[key]
         # _, _, esize = convert_dtype(h["dtype"])
         # bytesize = np.prod(h["shape"]) * esize
@@ -549,7 +609,7 @@ class SafetensorsCollection:
         results = {}
         for key in keys:
             filename = self.tensor_file_map[key]
-            header = self.file_headers[filename]
+            header = self._header(filename)
             h = header[key]
             dtype, np_dtype, esize = convert_dtype(h["dtype"])
             beg, end = h["data_offsets"]
@@ -571,7 +631,7 @@ class SafetensorsCollection:
         filename = self.tensor_file_map.get(key)
         if optional and key is None:
             return None
-        header = self.file_headers[filename]
+        header = self._header(filename)
         h = header[key]
         dtype, np_dtype, esize = convert_dtype(h["dtype"])
         beg, end = h["data_offsets"]
@@ -598,7 +658,12 @@ class SafetensorsCollection:
             if not optional:
                 raise ValueError(f"Required tensor {key} not found in any *.safetensors file in {self.directory}")
             return None
-        header = self.file_headers[filename]
+        if self.weight_adapter and self.weight_adapter.has(key):
+            raise ValueError(f"Cannot stream an adapted tensor by disk handle: {key}")
+        filename = os.path.realpath(filename)
+        header = self._header(filename)
+        if not os.path.isfile(filename) and self.shard_fetcher:
+            self.shard_fetcher(filename)
         h = header[key]
         dtype, np_dtype, esize = convert_dtype(h["dtype"])
         handle = DiskTensorHandle(
@@ -690,7 +755,28 @@ class SafetensorsCollection:
         transpose: bool = False,
         pad_to: tuple = None,
         fidx: int = None,
+        _skip_adapter: bool = False,
     ) -> torch.Tensor | None:
+
+        if not _skip_adapter and self.weight_adapter and self.weight_adapter.has(key) and not (self.new_tensors and key in self.new_tensors):
+            adapter = self.weight_adapter
+            tensor = self.get_tensor(key, device, optional, True, False, True, _skip_adapter = True)
+            if tensor is None:
+                return None
+            tensor = adapter.apply(key, tensor)
+            if fidx is not None:
+                tensor = tensor[fidx]
+            if tensor.dtype == torch.bfloat16 and not allow_bf16:
+                tensor = tensor.to(torch.float16)
+            if tensor.dtype == torch.float32 and float2half:
+                tensor = tensor.to(torch.float16)
+            if transpose:
+                tensor = tensor.T
+            if pad_to is not None:
+                padded = torch.zeros(pad_to, dtype = tensor.dtype, device = tensor.device)
+                padded[tuple(slice(0, size) for size in tensor.shape)].copy_(tensor)
+                tensor = padded
+            return tensor.contiguous()
 
         # Misses first (optional probes for absent tensors are a large share of all calls during
         # a bulk load, so the miss path stays minimal)
@@ -718,7 +804,9 @@ class SafetensorsCollection:
             return tensor
 
         filename = self.tensor_file_map[key]
-        header = self.file_headers[filename]
+        header = self._header(filename)
+        if not os.path.isfile(filename) and self.shard_fetcher:
+            self.shard_fetcher(filename)
         h = header[key]
         offset = header["_header_offset"]
 
@@ -871,6 +959,7 @@ class SafetensorsCollection:
         live cache map on the file, and noncached reads coherency-check against it at ~QD 1
         until it dies with the file object (see ngram_gather_win.cpp).
         """
+        filename = os.path.realpath(filename)
         h = self.handles.get(filename)
         if h:
             ext.stloader_close_file(h)

@@ -12,6 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 QUANT = Path(__file__).resolve().parent
 EXT = QUANT / 'exl3_int8'
+sys.path.insert(0, str(QUANT))
 sys.path.insert(0, str(EXT))
 from build_ext import resolve_backend, verify_extension
 
@@ -60,10 +61,21 @@ def _effective_backend(cli_backend):
     return env_val.strip().lower() if env_val and env_val.strip() else 'auto'
 
 
+def _validate_conversion_dirs(model_dir, work_dir, out_dir):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('exl3_low_disk_check', EXT / 'exllamav3/conversion/low_disk.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.validate_conversion_dirs(model_dir, work_dir, out_dir)
+
+
 def convert(args):
     import torch
+    _validate_conversion_dirs(args.model, args.work, args.output)
     backend = resolve_backend(_effective_backend(args.backend))
     info = verify_extension(backend)
+    if args.hf_repo and args.ngram != 'none':
+        raise ValueError('--hf-repo と --ngram の同時指定は未対応です。ローカル展開後に ngram_quantize.py を実行してください')
     started = datetime.now(timezone.utc).isoformat()
     env = os.environ.copy()
     env.update(SHELF_QUANTIZE_SEED=str(args.seed), OMP_NUM_THREADS=str(args.threads), EXL3_BACKEND=backend)
@@ -92,6 +104,15 @@ def convert(args):
     for option, value in [('-cd', args.calibration), ('-cr', args.cal_rows), ('-cc', args.cal_cols)]:
         if value is not None:
             cmd.extend([option, value])
+    for option, value in [('--hf-repo', args.hf_repo), ('--hf-revision', args.hf_revision),
+                          ('--adapter', args.adapter), ('--adapter-revision', args.adapter_revision),
+                          ('--checkpoint-dtype', args.checkpoint_dtype), ('--shard_size', args.shard_size)]:
+        if value is not None:
+            cmd.extend([option, value])
+    if args.low_disk:
+        cmd.append('--low-disk')
+    if args.no_checkpoint:
+        cmd.append('--no-checkpoint')
     run(*cmd, env=env)
     normalize_gdn_weights(args.output)
     if args.ngram != 'none':
@@ -110,7 +131,11 @@ def convert(args):
               'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
               'heat_alloc': args.heat_alloc, 'expert_heat': str(args.expert_heat) if args.expert_heat else None,
               'ngram_model_family': args.ngram_model_family, 'threads': args.threads,
-              'seed': args.seed, 'calibration': str(args.calibration.resolve()) if args.calibration else 'bundled',
+              'seed': args.seed, 'low_disk': args.low_disk, 'hf_repo': args.hf_repo,
+              'hf_revision': args.hf_revision, 'adapter': args.adapter, 'adapter_revision': args.adapter_revision,
+              'checkpoint_dtype': args.checkpoint_dtype, 'no_checkpoint': args.no_checkpoint,
+              'shard_size': args.shard_size,
+              'calibration': str(args.calibration.resolve()) if args.calibration else 'bundled',
               'cal_rows': args.cal_rows or 250, 'cal_cols': args.cal_cols or 2048,
               'shelf_commit': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
               'source_commit': 'b922ccbd558237b13cc2e3bb25b87bc7cb2cbfe3',
@@ -159,6 +184,20 @@ def main():
     c.add_argument('--calibration', type=Path)
     c.add_argument('--cal-rows', type=int)
     c.add_argument('--cal-cols', type=int)
+    c.add_argument('--low-disk', action='store_true')
+    c.add_argument('--hf-repo')
+    c.add_argument('--hf-revision')
+    c.add_argument('--adapter')
+    c.add_argument('--adapter-revision')
+    c.add_argument('--checkpoint-dtype', choices=['fp32', 'bf16', 'fp16'])
+    c.add_argument('--no-checkpoint', action='store_true')
+    c.add_argument('--shard-size', type=int)
+    d = sub.add_parser('distill', help='Qwen3.5 系の量子化済みモデルのスケールと Norm を KL 蒸留')
+    for name in ('model', 'bundle', 'output'):
+        d.add_argument('--' + name, type=Path, required=True)
+    d.add_argument('--seed', type=int, default=52)
+    d.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
+    d.add_argument('--gpu-linear-gib', type=float, help='GPU に常駐させる主幹の線形重みの上限（GiB）')
     v = sub.add_parser('validate', help='bundle を検証')
     v.add_argument('bundle', type=Path)
     q = sub.add_parser('quality', help='BF16 と KLD / top-1 を比較')
@@ -175,11 +214,14 @@ def main():
         if requested_backend not in ('auto', 'rocm', 'cuda'):
             p.error('EXL3_BACKEND は auto、rocm、cuda のいずれかにしてください')
         run(sys.executable, EXT / 'build_ext.py', '--backend', requested_backend)
+    elif args.command == 'distill':
+        from distillation import distill
+        distill(args)
     elif args.command == 'validate':
         run(sys.executable, QUANT / 'validate_exl3.py', args.bundle)
     elif args.command == 'convert':
-        if args.threads < 1 or args.seed < 0:
-            p.error('threads は正数、seed は 0 以上にしてください')
+        if args.threads < 1 or args.seed < 0 or (args.shard_size is not None and args.shard_size < 1):
+            p.error('threads と shard-size は正数、seed は 0 以上にしてください')
         convert(args)
     else:
         quality(args)

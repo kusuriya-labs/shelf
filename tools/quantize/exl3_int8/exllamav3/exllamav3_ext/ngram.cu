@@ -37,8 +37,11 @@ memory-bound GPU kernel after one non-blocking H2D copy.
 
 */
 
-#define ROW_DIM 160
-#define MUL1 0x83DCD12Du
+#define MAX_ROW_DIM 256
+#ifndef EXL3_MUL1_MULT
+#define EXL3_MUL1_MULT 0x83DCD12Du
+#endif
+#define MUL1 EXL3_MUL1_MULT
 
 int64_t ngram_hash_cpu
 (
@@ -305,15 +308,16 @@ void ngram_gather_cpu
 
 #endif  // ^ Linux (pread); the Windows version (overlapped ReadFile) is in ngram_gather_win.cpp
 
-__global__ __launch_bounds__(ROW_DIM)
+__global__ __launch_bounds__(MAX_ROW_DIM)
 void ngram_dequant_kernel
 (
-    const int16_t* __restrict__ packed,   // (U, 1 + ROW_DIM * K / 16)
-    const int32_t* __restrict__ heads,    // (U)
-    const half* __restrict__ bias,        // (num_heads, ROW_DIM)
-    half* __restrict__ out,               // (U, ROW_DIM)
+    const int16_t* __restrict__ packed,
+    const int32_t* __restrict__ heads,
+    const half* __restrict__ bias,
+    half* __restrict__ out,
     const int K,
-    const int words                       // 1 + ROW_DIM * K / 16
+    const int words,
+    const int row_dim
 )
 {
     const int r = blockIdx.x;
@@ -325,19 +329,17 @@ void ngram_dequant_kernel
 
     float scale = __half2float(__ushort_as_half(sw[0]));
 
-    // stream bit m of element i lives at ring position ((i - m / K) mod ROW_DIM) * K + m % K
     uint32_t state = 0;
     #pragma unroll 4
     for (int m = 0; m < 16; ++m)
     {
         int pos = i - m / K;
-        if (pos < 0) pos += ROW_DIM;
+        if (pos < 0) pos += row_dim;
         int sb = pos * K + m % K;
         uint32_t bit = (sw[1 + (sb >> 4)] >> (sb & 15)) & 1;
         state |= bit << m;
     }
 
-    // mul1 codebook value, rounded to fp16 like the cached table
     uint32_t prod = state * MUL1;
     float h = 1024.0f + (float) ((prod & 0xff) + ((prod >> 8) & 0xff) +
                                  ((prod >> 16) & 0xff) + ((prod >> 24) & 0xff));
@@ -345,17 +347,17 @@ void ngram_dequant_kernel
     float k_bias = __half2float(__ushort_as_half(0xc931));
     float cb = __half2float(__float2half_rn(h * k_inv + k_bias));
 
-    float b = __half2float(bias[(size_t) heads[r] * ROW_DIM + i]);
-    out[(size_t) r * ROW_DIM + i] = __float2half_rn(cb * scale + b);
+    float b = __half2float(bias[(size_t) heads[r] * row_dim + i]);
+    out[(size_t) r * row_dim + i] = __float2half_rn(cb * scale + b);
 }
 
 void ngram_dequant
 (
-    const at::Tensor& packed,        // (U, 1 + ROW_DIM * K / 16) int16 CUDA
+    const at::Tensor& packed,
     int64_t K,
-    const at::Tensor& heads,         // (U) int32 CUDA
-    const at::Tensor& bias,          // (num_heads, ROW_DIM) half CUDA
-    at::Tensor out                   // (U, ROW_DIM) half CUDA
+    const at::Tensor& heads,
+    const at::Tensor& bias,
+    at::Tensor out
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(packed.device());
@@ -369,20 +371,23 @@ void ngram_dequant
                 out.is_contiguous(), "ngram_dequant: contiguous inputs required");
     int64_t U = packed.size(0);
     int words = (int) packed.size(1);
-    TORCH_CHECK(1 <= K && K <= 8 && words == 1 + ROW_DIM * (int) K / 16, "ngram_dequant: bad K/words");
-    TORCH_CHECK(out.size(0) >= U && out.size(1) == ROW_DIM && heads.numel() >= U,
+    int row_dim = (int) out.size(1);
+    TORCH_CHECK(row_dim == 128 || row_dim == 160, "ngram_dequant: row_dim must be 128 or 160");
+    TORCH_CHECK(1 <= K && K <= 8 && words == 1 + row_dim * (int) K / 16, "ngram_dequant: bad K/words");
+    TORCH_CHECK(out.size(0) >= U && heads.numel() >= U,
                 "ngram_dequant: shapes");
-    TORCH_CHECK(bias.size(1) == ROW_DIM, "ngram_dequant: bias shape");
+    TORCH_CHECK(bias.size(1) == row_dim, "ngram_dequant: bias shape");
     if (!U) return;
 
-    ngram_dequant_kernel<<<(unsigned int) U, ROW_DIM, words * sizeof(uint16_t), stream>>>
+    ngram_dequant_kernel<<<(unsigned int) U, row_dim, words * sizeof(uint16_t), stream>>>
     (
         (const int16_t*) packed.data_ptr(),
         (const int32_t*) heads.data_ptr(),
         (const half*) bias.data_ptr(),
         (half*) out.data_ptr(),
         (int) K,
-        words
+        words,
+        row_dim
     );
     cuda_check(cudaPeekAtLastError());
 }

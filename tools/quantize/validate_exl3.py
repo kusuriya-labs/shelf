@@ -99,6 +99,8 @@ def validate(root):
         qc = text.get('quantization_config') if isinstance(text, dict) else None
     if not isinstance(qc, dict) or qc.get('quant_method') != 'exl3':
         raise ValueError('config.json の quant_method が exl3 ではありません')
+    if (root / 'ngram_embedding.safetensors').exists() or (root / 'ngram_embedding.safetensors').is_symlink():
+        raise ValueError('ngram_embedding.safetensors (exl3_ngram_trellis) は非対応です。ngram-q 形式を使用してください')
     index_path = root / 'model.safetensors.index.json'
     if index_path.exists() or index_path.is_symlink():
         index = read_json(safe_path(root, 'model.safetensors.index.json'))

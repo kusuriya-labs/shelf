@@ -1,6 +1,7 @@
 import os
 import shutil
 import json
+import torch
 from ..loader.safetensors import SafetensorsCollection
 from ..version import __version__
 from ..loader.safetensors_alt import save_file
@@ -108,6 +109,11 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
 
     # Write model tensors
     map_dict = {}
+    remaining = {}
+    if args.get("low_disk") and not args.get("model_stc"):
+        for key, filename in qtensors_stc.tensor_file_map.items():
+            remaining.setdefault(filename, set()).add(key)
+    total_size = 0
     num_files = len(out_map)
     for file_idx, modules in enumerate(out_map):
         filename = (
@@ -125,9 +131,23 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
                 tensor = config.stc.get_tensor(m, allow_bf16 = True)
                 tensors = {m: tensor.contiguous()}
             file_dict.update(tensors)
+        if args.get("inline_normalize_gdn"):
+            for name, tensor in file_dict.items():
+                if tensor.dtype == torch.float32 and name.endswith((".linear_attn.norm.weight", ".linear_attn.A_log")):
+                    file_dict[name] = tensor.to(torch.bfloat16)
+        total_size += dsize(file_dict)
         for name in file_dict.keys():
             map_dict[name] = filename
         save_file(file_dict, os.path.join(out_dir, filename))
+        if remaining:
+            for name in file_dict:
+                source = qtensors_stc.tensor_file_map.get(name)
+                if source in remaining:
+                    remaining[source].discard(name)
+            for source in [path for path, keys in remaining.items() if not keys]:
+                qtensors_stc.release_file(source)
+                os.unlink(source)
+                del remaining[source]
         del file_dict
         free_mem()
 
@@ -169,12 +189,22 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
         source_file_path = os.path.join(in_dir, f)
         target_file_path = os.path.join(out_dir, f)
         shutil.copy(source_file_path, target_file_path)
+    compat_dir = os.path.join(in_dir, "tokenizer-compat")
+    if os.path.isdir(compat_dir):
+        shutil.copytree(compat_dir, os.path.join(out_dir, "tokenizer-compat"), dirs_exist_ok = True)
+        compat_tok = os.path.join(compat_dir, "tokenizer.json")
+        root_tok = os.path.join(out_dir, "tokenizer.json")
+        if os.path.isfile(compat_tok) and not os.path.exists(root_tok):
+            shutil.copy(compat_tok, root_tok)
     if ignored_files:
         print(f" !! Warning, the following file(s) will not be included in output model:")
         for f in ignored_files[:10]:
             print(f"     - {f}")
         if len(ignored_files) > 10:
             print(f"     - (+ {len(ignored_files) - 10} more)")
+
+    if args.get("adapter_dir"):
+        config.stc.weight_adapter.copy_tokenizer_files(out_dir)
 
     # Write new model.safetensors.index.json maybe
     if num_files > 1:
@@ -248,6 +278,9 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
 
     if mtp_model:
         qcfg["mtp_bits"] = args["mtp_bits"]
+
+    if args.get("adapter"):
+        qcfg["adapter"] = args["adapter"]
 
     update_config(config_dict)
     config_dict["quantization_config"] = qcfg

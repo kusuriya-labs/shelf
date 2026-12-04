@@ -6,8 +6,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
+
+QUANT = Path(__file__).resolve().parent
+EXT = QUANT / "exl3_int8"
+for path in (EXT, QUANT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
 import torch
 from safetensors import safe_open
