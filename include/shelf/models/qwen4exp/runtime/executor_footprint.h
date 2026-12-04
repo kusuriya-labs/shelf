@@ -1,17 +1,12 @@
 #pragma once
 
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
-
-#include <cstddef>
-#include <cstdint>
+#include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
 
 namespace shelf {
 namespace qwen4exp {
 
-std::size_t mtp_grouped_executor_bytes(const Qwen4ExpTextConfig& config,
-                                       std::size_t max_batch_rows,
-                                       std::uint32_t max_context_tokens,
-                                       std::uint32_t local_experts = 0u) noexcept;
+// The Qwen4 grouped-executor footprint is shared with Qwen4-MoE.
+using ::shelf::qwen4_hybrid::mtp_grouped_executor_bytes;
 
-}
-}
+}  // namespace qwen4exp
+}  // namespace shelf

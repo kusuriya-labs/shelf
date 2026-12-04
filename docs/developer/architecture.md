@@ -28,8 +28,8 @@ family層
       ↓                                            ↓
 shelf_qwen35_runtime                          shelf_mtp
   family固有の executor 生成 (dense) /            family中立の MTP drafter runtime
-  tp_rank_model_dense /                          (graph / reserve / snapshot / batch step)
-  pipeline_stage_model_dense
+  tp_rank_model /                                (graph / reserve / snapshot / batch step)
+  pipeline_stage_model
       \                                            /
        v                                          v
 shelf_runtime (共通 runtime)
@@ -263,7 +263,7 @@ executor 生成の family 分岐はここに置き、apps は family を知ら�
 
 `TpRankModel` と `PipelineStageModel` は仮想 interface で、family をまたぐ唯一の層
 （`shelf::models`）が実装と選択を担う。dense の実装は
-`shelf_qwen35_runtime` の `tp_rank_model_dense.cpp` / `pipeline_stage_model_dense.cpp` に
+`shelf_qwen35_runtime` の `tp_rank_model.cpp` / `pipeline_stage_model.cpp` に
 置き、grouped-expert の実装と選択は `models/tp_rank_model.cpp` /
 `models/pipeline_stage_model.cpp` に置く。
 共通 runtime 自身は具体 family を名乗らず、この interface 経由で model を扱う。

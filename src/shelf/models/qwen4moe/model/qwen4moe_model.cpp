@@ -7,8 +7,7 @@ namespace qwen4moe {
 
 Qwen4MoeModel::Qwen4MoeModel(RankWeights&& weights,
                              qwen4_hybrid::Qwen4TextConfig config)
-    : weights_(std::move(weights)), config_(std::move(config)),
-      lowering_(shelf::qwen4moe::lowering_config(config_)) {}
+    : weights_(std::move(weights)), config_(std::move(config)) {}
 
 Result<Qwen4MoeModel> Qwen4MoeModel::load_from_safetensors(
     const std::string& model_dir, std::uint32_t tp_size, std::uint32_t tp_rank,

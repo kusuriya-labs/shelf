@@ -2,6 +2,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/models/qwen35/runtime/tensor_parallel.h>
 #include <shelf/models/qwen35moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/state/gdn_state_pool.h>
@@ -367,7 +368,7 @@ RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_si
 
     q35r::TpRankRuntimeConfig config;
     config.model_dir = model_dir;
-    config.build_rank_model = &mods::build_moe_tp_rank_model;
+    config.build_rank_model = &shelf::qwen35moe::build_tp_rank_model;
     config.tp_size = tp_size;
     config.tp_rank = tp_rank;
     config.device_id = device;

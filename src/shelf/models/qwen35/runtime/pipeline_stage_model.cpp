@@ -1,8 +1,8 @@
-#include <shelf/models/qwen35/runtime/tensor_parallel.h>
-#include <shelf/models/tp_rank_model.h>
+#include <shelf/models/qwen35/runtime/pipeline_parallel.h>
 
+#include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/model/tensor_parallel_context.h>
+#include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/models/qwen35/runtime/executor.h>
 #include <shelf/weights/weight_bytes.h>
 
@@ -10,24 +10,16 @@ namespace shelf {
 namespace qwen35 {
 namespace runtime {
 
-using ::shelf::weights::add_matrix_bytes;
-
 namespace {
 
-class DenseTpRankModel final : public shelf::models::TpRankModel {
+using ::shelf::weights::add_matrix_bytes;
+
+class Qwen35PipelineStageModel final : public shelf::models::PipelineStageModel {
 public:
-    DenseTpRankModel(Qwen35Model&& model, Qwen35TensorParallelContext&& context)
-        : model_(std::move(model)), context_(context) {}
+    Qwen35PipelineStageModel(Qwen35Model&& model) : model_(std::move(model)) {}
 
     const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const override {
         return model_.text_config();
-    }
-    const Qwen35TensorParallelContext& context() const override { return context_; }
-    const shelf::weights::MatrixWeight* lm_head() const override {
-        return &model_.weights().lm_head;
-    }
-    const shelf::weights::MatrixWeight* embed_tokens() const override {
-        return &model_.weights().embed_tokens;
     }
 
     std::uint64_t weight_bytes() const override {
@@ -49,7 +41,7 @@ public:
                 add_matrix_bytes(total, layer.attn_q_proj);
                 add_matrix_bytes(total, layer.attn_k_proj);
                 add_matrix_bytes(total, layer.attn_v_proj);
-                add_matrix_bytes(total, layer.attn_out_proj);
+                add_matrix_bytes(total, layer.attn_o_proj);
             }
         }
         return total;
@@ -62,15 +54,9 @@ public:
     std::size_t token_row_ffn_size() const override {
         return model_.text_config().ffn.intermediate_size;
     }
-
     std::size_t ffn_workspace_reserve_bytes(std::size_t) const override { return 0u; }
-
     bool uses_exl3_linear() const override {
         return ::shelf::qwen35::uses_exl3_linear(model_.weights());
-    }
-
-    shelf::weights::Exl3LinearShape exl3_linear_shape() const override {
-        return ::shelf::qwen35::exl3_linear_shape(model_.weights());
     }
 
     Result<ExecutorPlan> plan_executor(std::uint32_t max_sequences,
@@ -90,26 +76,21 @@ public:
 
 private:
     Qwen35Model model_;
-    Qwen35TensorParallelContext context_;
 };
 
 }  // namespace
 
-Result<std::unique_ptr<shelf::models::TpRankModel>> build_dense_tp_rank_model(
-    const TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream) {
-    Qwen35LoadOptions load_options(config.load_options);
-    load_options.stage = config.pipeline_stage;
-    auto model_result = Qwen35Model::load_tensor_parallel_from_safetensors(
-        config.model_dir, config.tp_size, config.tp_rank, arena, stream, load_options);
+Result<std::unique_ptr<shelf::models::PipelineStageModel>> build_dense_pipeline_stage_model(
+    const std::string& model_dir, const PipelineStage& stage, gpu::GpuArena& arena,
+    hipStream_t stream, const shelf::qwen_hybrid::HybridLoadOptions& load_options) {
+    Qwen35LoadOptions dense_options;
+    static_cast<shelf::qwen_hybrid::HybridLoadOptions&>(dense_options) = load_options;
+    dense_options.stage = stage;
+    auto model_result =
+        Qwen35Model::load_from_safetensors(model_dir, arena, stream, dense_options);
     if (!model_result.ok()) return model_result.status();
-
-    auto context_result = make_qwen35_tensor_parallel_context(
-        model_result.value().text_config(), config.tp_size, config.tp_rank,
-        config.load_options.vocab_parallel_lm_head);
-    if (!context_result.ok()) return context_result.status();
-
-    return std::unique_ptr<shelf::models::TpRankModel>(std::make_unique<DenseTpRankModel>(
-        model_result.release(), context_result.release()));
+    return std::unique_ptr<shelf::models::PipelineStageModel>(
+        std::make_unique<Qwen35PipelineStageModel>(std::move(model_result.value())));
 }
 
 }  // namespace runtime

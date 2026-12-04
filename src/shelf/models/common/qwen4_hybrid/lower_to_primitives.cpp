@@ -1,4 +1,4 @@
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
+#include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 
 #include <shelf/models/common/qwen_hybrid/head_lowering.h>
 #include <shelf/models/common/qwen_hybrid/weight_slot.h>
@@ -13,24 +13,12 @@
 #include <vector>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4_hybrid {
 
 namespace RT = ::shelf::runtime;
 namespace QH = ::shelf::qwen_hybrid;
 namespace Q4 = ::shelf::qwen4_hybrid;
 using ::shelf::weights::MatrixWeight;
-using Q4::HyperConnectionSiteGeometry;
-using Q4::HyperConnectionSiteIndices;
-using Q4::HyperConnectionSiteWeights;
-using Q4::Qwen4LayerLowering;
-using Q4::Qwen4PleLoweringGeometry;
-using Q4::Qwen4PleLoweringIndices;
-using Q4::Qwen4PleLoweringWeights;
-using Q4::Qwen4QsaLoweringGeometry;
-using Q4::Qwen4QsaLoweringIndices;
-using Q4::Qwen4QsaLoweringWeights;
-using Q4::Qwen4MoeLoweringGeometry;
-using Q4::Qwen4MoeLoweringIndices;
 
 namespace {
 
@@ -108,9 +96,9 @@ VocabParallelHead vocab_parallel_head(const MatrixWeight& lm_head, std::uint32_t
 
 }  // namespace
 
-Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
-    const Qwen4ExpTextConfig& config, const Qwen4ExpRankWeights& weights,
-    const Qwen4ExpLowerOptions& options) {
+Result<QH::HybridLoweredPrimitives> lower_qwen4_to_primitives(
+    const Qwen4TextConfig& config, const Qwen4RankWeights& weights,
+    const Qwen4LowerOptions& options) {
     if (options.max_context_tokens == 0u) {
         return Status::invalid_argument("Qwen4Exp lowering needs a non-zero context",
                                         __FILE__, __LINE__);
@@ -156,7 +144,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
 
     const std::uint32_t index_blocks = 1u + (options.max_context_tokens - 1u) / compress;
     const std::uint32_t tp_size = options.tp_size == 0u ? 1u : options.tp_size;
-    const Qwen4ExpLoopedAdapterWeights* adapter = options.looped_adapter;
+    const Qwen4LoopedAdapterWeights* adapter = options.looped_adapter;
     const std::uint32_t loop_depth = options.loop_depth == 0u ? 1u : options.loop_depth;
     const bool use_loop = loop_depth > 1u;
     if (use_loop && (adapter == nullptr || !adapter->active() || adapter->loop_depth != loop_depth)) {
@@ -429,7 +417,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
             }
             return r;
         };
-        auto reg_layer_lora = [&](const Qwen4ExpLoopedLayerLoraWeights& src,
+        auto reg_layer_lora = [&](const Qwen4LoopedLayerLoraWeights& src,
                                   std::uint32_t rank,
                                   std::uint32_t router_rank,
                                   bool core_pass_gates) -> LayerLoraReg {
@@ -510,7 +498,7 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
 
     const bool has_ple =
         std::any_of(weights.layers.begin(), weights.layers.end(),
-                    [](const Qwen4ExpLayerWeights& lw) { return lw.ple.present; });
+                    [](const Qwen4LayerWeights& lw) { return lw.ple.present; });
     RT::ValueId ple_embeddings{0};
     if (has_ple && first_stage) {
         ple_embeddings = em.value(static_cast<std::uint32_t>(config.ple.embed_dim));
@@ -871,14 +859,14 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_to_primitives(
     return lowered;
 }
 
-Result<QH::HybridLoweredPrimitives> lower_qwen4exp_mtp_to_primitives(
-    const Qwen4ExpTextConfig& config, const Qwen4ExpRankWeights& weights,
-    const Qwen4ExpLowerOptions& options) {
+Result<QH::HybridLoweredPrimitives> lower_qwen4_mtp_to_primitives(
+    const Qwen4TextConfig& config, const Qwen4RankWeights& weights,
+    const Qwen4LowerOptions& options) {
     if (!weights.mtp.present) {
         return Status::unsupported("the Qwen4Exp checkpoint has no MTP block", __FILE__,
                                    __LINE__);
     }
-    const Qwen4ExpMtpWeights& mtp = weights.mtp;
+    const Qwen4MtpWeights& mtp = weights.mtp;
     const std::uint32_t hc = static_cast<std::uint32_t>(config.hc_count);
     const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
     const std::uint32_t lowrank = static_cast<std::uint32_t>(config.hc_lowrank);
@@ -1182,5 +1170,5 @@ Result<QH::HybridLoweredPrimitives> lower_qwen4exp_mtp_to_primitives(
     return lowered;
 }
 
-}  // namespace qwen4exp
+}  // namespace qwen4_hybrid
 }  // namespace shelf

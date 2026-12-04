@@ -1,4 +1,4 @@
-#include <shelf/models/qwen4exp/runtime/executor_footprint.h>
+#include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
 
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>
@@ -7,7 +7,7 @@
 #include <algorithm>
 
 namespace shelf {
-namespace qwen4exp {
+namespace qwen4_hybrid {
 
 namespace {
 
@@ -24,7 +24,7 @@ std::size_t padded_rows(std::size_t rows) noexcept {
 
 }  // namespace
 
-std::size_t mtp_grouped_executor_bytes(const Qwen4ExpTextConfig& config,
+std::size_t mtp_grouped_executor_bytes(const Qwen4TextConfig& config,
                                        std::size_t max_batch_rows,
                                        std::uint32_t max_context_tokens,
                                        std::uint32_t local_experts) noexcept {

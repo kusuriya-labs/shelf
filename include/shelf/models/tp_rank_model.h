@@ -138,55 +138,9 @@ protected:
 // directory, the rank and the load options.
 using TpRankModelBuilder = shelf::runtime::TpRankModelBuilder;
 
-// The grouped-expert family's builder. The dense family's is
-// shelf::qwen35::runtime::build_dense_tp_rank_model.
-shelf::Result<std::unique_ptr<TpRankModel>> build_qwen4moe_tp_rank_model(
-    const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
-    hipStream_t stream);
-
-shelf::Result<std::unique_ptr<TpRankModel>> build_qwen4exp_tp_rank_model(
-    const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
-    hipStream_t stream);
-
-shelf::Result<std::unique_ptr<TpRankModel>> build_moe_tp_rank_model(
-    const shelf::runtime::TpRankRuntimeConfig& config, gpu::GpuArena& arena,
-    hipStream_t stream);
-
-void prefetch_qwen4exp_ple_table(const std::string& model_dir);
-void release_prefetched_qwen4exp_ple_table();
-
 // Sets config.build_rank_model to the family config.model_dir declares, read from
 // num_experts before any tensor is opened.
 shelf::Status select_tp_rank_model(shelf::runtime::TpCoordinatorConfig& config);
-
-// Lowers a grouped-expert model with this rank's expert range and hands the shared lowered
-// form to the executor. LoadedModel and a tensor parallel rank both reach the executor this
-// way, so the lowering options are stated once.
-shelf::Result<shelf::qwen35::ExecutorPlan> plan_qwen4exp_model_executor(
-    const shelf::qwen4exp::Qwen4ExpModel& model,
-    std::uint32_t max_sequences,
-    const shelf::qwen35::ExecutorConfig& config);
-
-shelf::Result<shelf::qwen35::Executor> create_qwen4exp_model_executor(
-    const shelf::qwen4exp::Qwen4ExpModel& model,
-    shelf::qwen35::SequenceSlotPool& sequence_pool,
-    shelf::qwen35::GdnStatePool& gdn_state_pool,
-    shelf::qwen35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
-    const shelf::qwen35::ExecutorConfig& config);
-
-shelf::Result<shelf::qwen35::ExecutorPlan> plan_moe_model_executor(
-    const shelf::qwen35moe::Qwen35MoeModel& model,
-    std::uint32_t max_sequences,
-    const shelf::qwen35::ExecutorConfig& config);
-
-shelf::Result<shelf::qwen35::Executor> create_moe_model_executor(
-    const shelf::qwen35moe::Qwen35MoeModel& model,
-    shelf::qwen35::SequenceSlotPool& sequence_pool,
-    shelf::qwen35::GdnStatePool& gdn_state_pool,
-    shelf::qwen35::PagedKVPool& kv_pool,
-    gpu::GpuArena& arena,
-    const shelf::qwen35::ExecutorConfig& config);
 
 // A tensor parallel group plus the loaded-model handle of its rank 0. The coordinator owns
 // the rank's weights, so the handle is borrowed and must not outlive the group. This is the

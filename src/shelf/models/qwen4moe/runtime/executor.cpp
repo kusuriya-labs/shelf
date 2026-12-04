@@ -3,8 +3,8 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/common/qwen4_hybrid/ple_input.h>
-#include <shelf/models/qwen4exp/model/lower_to_primitives.h>
-#include <shelf/models/qwen4exp/runtime/executor_footprint.h>
+#include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
+#include <shelf/models/common/qwen4_hybrid/executor_footprint.h>
 
 #include <algorithm>
 #include <span>
@@ -61,8 +61,8 @@ StatePoolLayouts state_pool_layouts(const qwen4_hybrid::Qwen4TextConfig& cfg,
 Result<qwen35::ExecutorPlan> plan_model_executor(
     const Qwen4MoeModel& model, std::uint32_t max_sequences,
     const qwen35::ExecutorConfig& config) {
-    const auto& cfg = model.lowering_config();
-    qwen4exp::Qwen4ExpLowerOptions options;
+    const auto& cfg = model.text_config();
+    qwen4_hybrid::Qwen4LowerOptions options;
     options.max_context_tokens =
         config.max_context_tokens != 0u ? config.max_context_tokens : 512u;
     options.tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
@@ -80,7 +80,7 @@ Result<qwen35::ExecutorPlan> plan_model_executor(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
     options.expose_wide_hidden = config.emit_normed_token_hidden;
     options.stage = config.stage;
-    auto lowered = qwen4exp::lower_qwen4exp_to_primitives(cfg, model.weights(), options);
+    auto lowered = qwen4_hybrid::lower_qwen4_to_primitives(cfg, model.weights(), options);
     if (!lowered.ok()) return lowered.status();
 
     const auto state_layouts = state_pool_layouts(
@@ -150,8 +150,8 @@ Result<qwen35::Executor> create_model_executor(
 
 std::size_t mtp_grouped_executor_bytes(const Qwen4MoeModel& model,
                                        std::size_t rows) {
-    return qwen4exp::mtp_grouped_executor_bytes(
-        model.lowering_config(), rows, 0u,
+    return qwen4_hybrid::mtp_grouped_executor_bytes(
+        model.text_config(), rows, 0u,
         static_cast<std::uint32_t>(model.weights().layers.empty()
                                        ? 0u
                                        : model.weights().layers.front().mlp.experts.local_experts));

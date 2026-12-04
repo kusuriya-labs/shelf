@@ -9,11 +9,14 @@
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/qwen35moe/model/lower_to_primitives.h>
 #include <shelf/models/qwen35moe/runtime/executor_footprint.h>
+#include <shelf/models/qwen35moe/runtime/tp_rank_model.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/models/qwen4exp/model/looped_adapter.h>
+#include <shelf/models/common/qwen4_hybrid/lower_to_primitives.h>
 #include <shelf/models/qwen4exp/model/lower_to_primitives.h>
+#include <shelf/models/qwen4exp/runtime/tp_rank_model.h>
 #include <shelf/models/qwen4exp/runtime/executor_footprint.h>
 #include <shelf/models/qwen4moe/runtime/executor.h>
 #include <shelf/models/qwen4exp/weights/ple_table.h>
@@ -485,7 +488,7 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
         return shelf::qwen4moe::plan_model_executor(*qwen4moe_, max_sequences, config);
     }
     if (qwen4exp_ != nullptr) {
-        auto plan_res = plan_qwen4exp_model_executor(*qwen4exp_, max_sequences, config);
+        auto plan_res = shelf::qwen4exp::plan_qwen4exp_model_executor(*qwen4exp_, max_sequences, config);
         if (!plan_res.ok()) return plan_res.status();
         shelf::qwen35::ExecutorPlan plan = plan_res.release();
         if (moe_cache_ != nullptr) {
@@ -516,7 +519,7 @@ Result<shelf::qwen35::ExecutorPlan> LoadedModel::plan_executor(
             "expert range: the expert planes are not part of the matrix partition contract",
             __FILE__, __LINE__);
     }
-    return plan_moe_model_executor(*moe_, max_sequences, resolved);
+    return qwen35moe::plan_moe_model_executor(*moe_, max_sequences, resolved);
 }
 
 Result<shelf::qwen35::Executor> LoadedModel::create_executor_from_plan(
@@ -685,8 +688,8 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
     if (qwen4moe_ != nullptr) {
         shelf::qwen4exp::Qwen4ExpLowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
-        auto lowered = shelf::qwen4exp::lower_qwen4exp_mtp_to_primitives(
-            qwen4moe_->lowering_config(), qwen4moe_->weights(), lower_options);
+        auto lowered = shelf::qwen4_hybrid::lower_qwen4_mtp_to_primitives(
+            qwen4moe_->text_config(), qwen4moe_->weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         input.lowered = lowered.release();
         input.hidden_width = static_cast<std::uint32_t>(

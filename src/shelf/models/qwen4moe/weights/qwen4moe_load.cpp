@@ -176,7 +176,7 @@ std::vector<std::string> mtp_names(std::uint32_t expert_begin,
 Status load_hyper(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                   gpu::GpuArena& arena, hipStream_t stream,
                   const shelf::weights::WeightLoadOptions& options,
-                  qwen4exp::Qwen4ExpHyperConnectionWeights& out) {
+                  qwen4_hybrid::Qwen4HyperConnectionWeights& out) {
     const std::vector<std::string> names = hyper_names(prefix);
     Status st = load_matrix(reader, names[0], arena, stream, options, out.input_mix_down);
     if (!st.ok()) return st;
@@ -190,7 +190,7 @@ Status load_hyper(const qqb::QuantizedModelReader& reader, const std::string& pr
 Status load_mixer(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                   gpu::GpuArena& arena, hipStream_t stream,
                   const shelf::weights::WeightLoadOptions& options,
-                  qwen4exp::Qwen4ExpHyperConnectionWeights& out) {
+                  qwen4_hybrid::Qwen4HyperConnectionWeights& out) {
     Status st = load_matrix(reader, prefix + "input_mix_weight_down.weight", arena, stream,
                             options, out.input_mix_down);
     if (!st.ok()) return st;
@@ -203,7 +203,7 @@ Status load_mixer(const qqb::QuantizedModelReader& reader, const std::string& pr
 Status load_attention(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                       bool is_gdn, gpu::GpuArena& arena, hipStream_t stream,
                       const shelf::weights::WeightLoadOptions& options,
-                      qwen4exp::Qwen4ExpAttentionWeights& out) {
+                      qwen4_hybrid::Qwen4AttentionWeights& out) {
     out.is_gdn = is_gdn;
     if (is_gdn) {
         Status st = load_matrix(reader, prefix + "linear_attn.in_proj_qkv.weight", arena,
@@ -264,7 +264,7 @@ Status load_attention(const qqb::QuantizedModelReader& reader, const std::string
 Status load_ple(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                 gpu::GpuArena& arena, hipStream_t stream,
                 const shelf::weights::WeightLoadOptions& options,
-                qwen4exp::Qwen4ExpPleWeights& out) {
+                qwen4_hybrid::Qwen4PleWeights& out) {
     Status st = load_matrix(reader, prefix + "ple.key_proj.weight", arena, stream, options,
                             out.key_proj);
     if (!st.ok()) return st;
@@ -289,7 +289,7 @@ Status load_ple(const qqb::QuantizedModelReader& reader, const std::string& pref
 Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
                        gpu::GpuArena& arena, hipStream_t stream,
                        const shelf::weights::WeightLoadOptions& options,
-                       qwen4exp::Qwen4ExpMoeWeights& out) {
+                       qwen4_hybrid::Qwen4MoeWeights& out) {
     Status st = load_matrix(reader, prefix + "mlp.gate.weight", arena, stream, options,
                             out.router);
     if (!st.ok()) return st;
@@ -613,39 +613,6 @@ Result<shelf::weights::TensorPartitionPlan> build_tp_plan(
 
 }  // namespace
 
-qwen4exp::Qwen4ExpTextConfig lowering_config(
-    const qwen4_hybrid::Qwen4TextConfig& config) {
-    qwen4exp::Qwen4ExpTextConfig out;
-    static_cast<qwen_hybrid::QwenHybridConfig&>(out) =
-        static_cast<const qwen_hybrid::QwenHybridConfig&>(config);
-    out.hc_count = config.hc_count;
-    out.hc_lowrank = config.hc_lowrank;
-    out.output_gate_type = config.output_gate_type;
-    out.image_token_id = config.image_token_id;
-    out.video_token_id = config.video_token_id;
-    out.ffn.num_experts = config.ffn.num_experts;
-    out.ffn.num_experts_per_tok = config.ffn.num_experts_per_tok;
-    out.ffn.moe_intermediate_size = config.ffn.moe_intermediate_size;
-    out.ffn.shared_expert_intermediate_size = config.ffn.shared_expert_intermediate_size;
-    out.ple.layer_ids = config.ple.layer_ids;
-    out.ple.embed_dim = config.ple.embed_dim;
-    out.ple.ngram_size = config.ple.ngram_size;
-    out.ple.heads_per_ngram = config.ple.heads_per_ngram;
-    out.ple.ngram_vocab_size_base = config.ple.ngram_vocab_size_base;
-    out.ple.make_ngram_vocab_size_divisible_by =
-        config.ple.make_ngram_vocab_size_divisible_by;
-    out.ple.split_ngram_parts = config.ple.split_ngram_parts;
-    out.ple.conv_kernel_size = config.ple.conv_kernel_size;
-    out.ple.seed = config.ple.seed;
-    out.ple.eos_token_id = config.ple.eos_token_id;
-    out.indexer.n_heads = config.indexer.n_heads;
-    out.indexer.kv_heads = config.indexer.kv_heads;
-    out.indexer.head_dim = config.indexer.head_dim;
-    out.indexer.budget = config.indexer.budget;
-    out.indexer.compress_ratio = config.indexer.compress_ratio;
-    return out;
-}
-
 std::vector<std::string> rank_logical_names(
     const qwen4_hybrid::Qwen4TextConfig& config, std::uint32_t, std::uint32_t,
     bool load_mtp, bool mtp_only, const qwen_hybrid::PipelineStage& stage,
@@ -865,7 +832,7 @@ Status expect_conv(const gpu::Tensor& t, std::size_t features, std::size_t kerne
     return Status::make_ok();
 }
 
-Status expect_hyper(const qwen4exp::Qwen4ExpHyperConnectionWeights& hc,
+Status expect_hyper(const qwen4_hybrid::Qwen4HyperConnectionWeights& hc,
                     std::uint32_t hidden, std::uint32_t hc_count, std::uint32_t lowrank,
                     const char* what) {
     const std::uint32_t width = hc_count * hidden;
@@ -965,7 +932,7 @@ Status validate_rank(const RankWeights& weights,
     if (!st.ok()) return st;
 
     for (std::size_t layer = 0; layer < weights.layers.size(); ++layer) {
-        const qwen4exp::Qwen4ExpLayerWeights& w = weights.layers[layer];
+        const qwen4_hybrid::Qwen4LayerWeights& w = weights.layers[layer];
         st = expect_hyper(w.attn_hyper_connection, hidden, static_cast<std::uint32_t>(config.hc_count),
                           lowrank, "attn hyper");
         if (!st.ok()) return st;

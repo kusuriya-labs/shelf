@@ -88,14 +88,6 @@ using PipelineStageModelBuilder =
         hipStream_t stream,
         const shelf::qwen_hybrid::HybridLoadOptions& load_options);
 
-// The grouped-expert family's builder.
-shelf::Result<std::unique_ptr<PipelineStageModel>> build_moe_pipeline_stage_model(
-    const std::string& model_dir,
-    const shelf::qwen_hybrid::PipelineStage& stage,
-    gpu::GpuArena& arena,
-    hipStream_t stream,
-    const shelf::qwen_hybrid::HybridLoadOptions& load_options);
-
 // The builder for the checkpoint in `model_dir`, chosen by its declared architecture. The
 // stage runtime takes it as a value: the choice between the families lives in this layer.
 shelf::Result<PipelineStageModelBuilder> select_pipeline_stage_model(

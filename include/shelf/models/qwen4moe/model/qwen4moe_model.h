@@ -4,7 +4,6 @@
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen4_hybrid/config.h>
 #include <shelf/models/common/qwen4_hybrid/ple_table.h>
-#include <shelf/models/qwen4exp/model/qwen4exp_config.h>
 #include <shelf/models/qwen4moe/weights/qwen4moe_weights.h>
 
 #include <hip/hip_runtime.h>
@@ -16,9 +15,9 @@
 namespace shelf {
 namespace qwen4moe {
 
-// One tensor-parallel rank of a Qwen4-35B-A3B checkpoint. The config and weights are held
-// in the shared Qwen4 / Qwen4Exp lowering types so the family shares the GDN+QSA+PLE
-// layer stack; only the PLE table and the FP8 routed-expert loader are family-specific.
+// One tensor-parallel rank of a Qwen4-35B-A3B checkpoint. The config and weights are the
+// shared Qwen4 ones, so the family shares the GDN+QSA+PLE layer stack; only the PLE table
+// and the FP8 routed-expert loader are family-specific.
 class Qwen4MoeModel final {
  public:
     Qwen4MoeModel(const Qwen4MoeModel&) = delete;
@@ -39,9 +38,6 @@ class Qwen4MoeModel final {
     [[nodiscard]] const qwen4_hybrid::Qwen4TextConfig& text_config() const noexcept {
         return config_;
     }
-    [[nodiscard]] const qwen4exp::Qwen4ExpTextConfig& lowering_config() const noexcept {
-        return lowering_;
-    }
     [[nodiscard]] const RankWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] const std::shared_ptr<const qwen4_hybrid::PleTable>& ple_table() const noexcept {
         return ple_table_;
@@ -52,7 +48,6 @@ class Qwen4MoeModel final {
 
     RankWeights weights_;
     qwen4_hybrid::Qwen4TextConfig config_;
-    qwen4exp::Qwen4ExpTextConfig lowering_;
     std::shared_ptr<const qwen4_hybrid::PleTable> ple_table_;
 };
 
