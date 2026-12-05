@@ -21,6 +21,13 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer
 
+from embed_int8_w32 import (
+    _update_quantization_config_json,
+    is_inkling2_int8_key,
+    quantize_bf16_to_int8_w32_host,
+    strip_weight_suffix,
+    validate_int8_w32_pair,
+)
 from inkling2_calibration import QKVO, ROOT, expert_weight, layer, mix, norm, swiglu
 from validate_exl3 import validate
 
@@ -124,7 +131,7 @@ def coverage(visits, batches, experts):
     return bounds, missing
 
 
-def convert(tensors, config, visits, head, batches, output, device):
+def convert(tensors, config, visits, head, batches, output, device, aux_quant="int8_w32"):
     from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3_batch
     index = {}
     fallback = {}
@@ -172,10 +179,35 @@ def convert(tensors, config, visits, head, batches, output, device):
         print(f"量子化 層 {i}", flush=True)
     write("head.safetensors", packed(tensors.get_tensor(ROOT + "unembed.weight").to(device),
                                       [head], 6, ROOT + "unembed"))
-    keep = {n: tensors.get_tensor(n) for n in tensors.keys() if n.startswith(ROOT)
-            and ".mlp.experts." not in n and n != ROOT + "unembed.weight"
-            and not any(n.endswith(f".attn.{key}.weight") for key in QKVO)}
+    keep = {}
+    converted_summary = []
+    for n in tensors.keys():
+        if not (n.startswith(ROOT) and ".mlp.experts." not in n and n != ROOT + "unembed.weight"
+                and not any(n.endswith(f".attn.{key}.weight") for key in QKVO)):
+            continue
+        t = tensors.get_tensor(n)
+        if aux_quant == "int8_w32" and is_inkling2_int8_key(n):
+            prefix = strip_weight_suffix(n)
+            codes, scales = quantize_bf16_to_int8_w32_host(t)
+            validate_int8_w32_pair(codes, scales, prefix)
+            keep[f"{prefix}.int8_w32"] = codes
+            keep[f"{prefix}.int8_w32_scales"] = scales
+            converted_summary.append({
+                "prefix": prefix,
+                "shard": "other.safetensors",
+                "shape": [int(t.shape[0]), int(t.shape[1])],
+            })
+        else:
+            keep[n] = t
     write("other.safetensors", keep)
+    if converted_summary:
+        qc_bytes = _update_quantization_config_json(
+            None,
+            converted_summary,
+            [("other.safetensors", keep, None)],
+            seed_obj={"quant_method": "exl3"},
+        )
+        (output / "quantization_config.json").write_bytes(qc_bytes)
     (output / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}, indent=2))
     return list(fallback.values())
 
@@ -187,6 +219,8 @@ def main():
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--rows", type=int, default=128)
     parser.add_argument("--cols", type=int, default=256)
+    parser.add_argument("--aux-quant", choices=("int8_w32", "bf16"), default="int8_w32",
+                        help="attn.gate_attn と controllers の保存形式 (既定: int8_w32)")
     args = parser.parse_args()
     if args.rows < 7 or args.cols < 1 or args.output.exists():
         parser.error("rows は 7 以上、cols は正数、出力先は新規にしてください")
@@ -233,7 +267,8 @@ def main():
                     extra.append(offset)
                     if not missing:
                         break
-            fallback = convert(tensors, text, visits, torch.cat(heads), batches, out, device)
+            fallback = convert(tensors, text, visits, torch.cat(heads), batches, out, device,
+                               aux_quant=args.aux_quant)
             if {(item["layer"], item["expert"]) for item in fallback} != missing:
                 raise ValueError("代替 Hessian と未訪問 expert の一覧が一致しません")
         for item in ("generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
@@ -245,6 +280,7 @@ def main():
         (out / "config.json").write_text(json.dumps(cfg, indent=2))
         prefixes = validate(out)
         report = dict(prefixes=prefixes, mul1_marker="0x00DCD12D", has_mcg_or_s0=False,
+                      aux_quant=args.aux_quant,
                       quantization_config=cfg["quantization_config"], visits=dict(visits),
                       routed_samples_min_max=bounds, fallback=fallback, gpu=torch.cuda.get_device_name(device),
                       torch=torch.__version__, seconds=time.monotonic()-start)

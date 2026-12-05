@@ -28,17 +28,21 @@ struct Streams {
 };
 
 struct Task {
-    const bf16_t *weight, *x;
-    float* out;
-    int rows, cols, blocks;
-    float cap;
-    bool round;
+    const bf16_t *weight = nullptr, *x = nullptr;
+    float* out = nullptr;
+    int rows = 0, cols = 0, blocks = 0;
+    float cap = 0;
+    bool round = false;
+    const std::int8_t* codes = nullptr;
+    const fp16_t* scales = nullptr;
 };
 
 struct Tasks {
     std::array<Task, 8> item;
     int count = 0;
     void add(const bf16_t* weight, const bf16_t* x, float* out, int rows, int cols, bool round, float cap = 0);
+    void add_int8_w32(const std::int8_t* codes, const fp16_t* scales, const bf16_t* x, float* out,
+                      int rows, int cols, bool round, float cap = 0);
 };
 
 struct Prepare {

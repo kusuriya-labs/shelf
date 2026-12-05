@@ -4,6 +4,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -27,6 +28,10 @@ EMBED_TENSOR_CANDIDATES = (
 DFLASH2_CODEBOOK_KEYS = (
     'candidate_selector.predecessor_codebook',
     'candidate_selector.successor_codebook',
+)
+_INKLING2_GATE_ATTN_RE = re.compile(r'^model\.llm\.layers\.(\d+)\.attn\.gate_attn$')
+_INKLING2_CTRL_RE = re.compile(
+    r'^model\.llm\.layers\.(\d+)\.controllers\.(attn|k|v|mlp)\.(down|gain|forget)_weight$'
 )
 _TORCH_DTYPE_NAMES = {
     torch.bool: 'torch.bool',
@@ -94,6 +99,37 @@ def find_dflash2_codebook_prefixes_in_names(names) -> list[str]:
         if prefix is not None and prefix not in seen:
             seen.add(prefix)
             found.append(prefix)
+    return found
+
+
+def is_inkling2_int8_key(name: str) -> bool:
+    if name.endswith('.weight'):
+        return bool(_INKLING2_GATE_ATTN_RE.match(name[:-len('.weight')]))
+    return bool(_INKLING2_CTRL_RE.match(name))
+
+
+def find_inkling2_int8_keys_in_names(names) -> list[str]:
+    found = []
+    seen = set()
+    for name in names:
+        canonical = None
+        if is_inkling2_int8_key(name):
+            canonical = name
+        elif name.endswith('.int8_w32'):
+            base = name[:-len('.int8_w32')]
+            if _INKLING2_GATE_ATTN_RE.match(base):
+                canonical = f'{base}.weight'
+            elif _INKLING2_CTRL_RE.match(base):
+                canonical = base
+        elif name.endswith('.int8_w32_scales'):
+            base = name[:-len('.int8_w32_scales')]
+            if _INKLING2_GATE_ATTN_RE.match(base):
+                canonical = f'{base}.weight'
+            elif _INKLING2_CTRL_RE.match(base):
+                canonical = base
+        if canonical is not None and canonical not in seen:
+            seen.add(canonical)
+            found.append(canonical)
     return found
 
 
@@ -675,6 +711,18 @@ def _quantize_int8_w32_dir(
                     '(candidate_selector.predecessor_codebook / successor_codebook) が見つかりません'
                 )
             target_keys = prefixes
+        elif target_kind == 'inkling2_int8':
+            cfg_path = src_dir / 'config.json'
+            if not cfg_path.exists() or cfg_path.is_symlink():
+                raise ValueError('config.json が見つからないかシンボリックリンクです')
+            cfg_obj = json.loads(cfg_path.read_text(encoding='utf-8'))
+            if not isinstance(cfg_obj, dict) or cfg_obj.get('model_type') != 'inkling2_loop':
+                raise ValueError('quantize-inkling2-int8 は inkling2_loop モデルのみ対応です')
+            target_keys = find_inkling2_int8_keys_in_names(weight_map.keys())
+            if not target_keys:
+                raise ValueError(
+                    '変換対象の Inkling-2 attn.gate_attn / controllers テンソルが見つかりません'
+                )
         else:
             prefixes = find_embed_prefixes_in_names(weight_map.keys())
             if not prefixes:
@@ -1062,5 +1110,23 @@ def quantize_dflash2_codebooks_dir(
         in_place=in_place,
         target_keys_arg=codebook_keys,
         target_kind='dflash2_codebooks',
+        validator=validator,
+    )
+
+
+def quantize_inkling2_int8_dir(
+    model_dir: Path | str,
+    *,
+    out_dir: Path | str | None = None,
+    in_place: bool = False,
+    target_keys: list[str] | None = None,
+    validator: Callable[[Path], object] | None = None,
+) -> dict:
+    return _quantize_int8_w32_dir(
+        model_dir,
+        out_dir=out_dir,
+        in_place=in_place,
+        target_keys_arg=target_keys,
+        target_kind='inkling2_int8',
         validator=validator,
     )

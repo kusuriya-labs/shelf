@@ -3,12 +3,14 @@
 #include <shelf/models/model_weights_factory.h>
 
 #include <cstdio>
+#include <string_view>
 
 using namespace shelf::inkling2;
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string dir = argv[1];
+    const bool int8_mode = argc >= 3 && std::string_view(argv[2]) == "int8";
     auto ckpt = HostCheckpoint::open(dir);
     if (!ckpt.ok()) {
         std::fprintf(stderr, "%s\n", ckpt.status().message().c_str());
@@ -27,8 +29,17 @@ int main(int argc, char** argv) {
             v.cache_slot != i || v.sliding != (p % 6 != 5) || v.starts_block != (i % 6 == 0) ||
             v.restart != (i == 18 || i == 30)) return 2;
     }
-    if (host.plan().size() != 822 || host.bytes("model.visual.patch.weight").ok() ||
+    const std::size_t expected_plan = int8_mode ? 990 : 822;
+    if (host.plan().size() != expected_plan || host.bytes("model.visual.patch.weight").ok() ||
         host.bytes("mtp.mask_embed").ok()) return 2;
+    if (int8_mode) {
+        if (host.plan().at("model.llm.layers.0.attn.gate_attn.int8_w32").scheme != Scheme::Int8W32 ||
+            host.plan().at("model.llm.layers.0.attn.gate_attn.int8_w32_scales").scheme != Scheme::Int8W32 ||
+            host.plan().at("model.llm.layers.6.controllers.attn.down_weight.int8_w32").scheme != Scheme::Int8W32 ||
+            host.plan().at("model.llm.layers.6.controllers.attn.down_weight.int8_w32_scales").scheme != Scheme::Int8W32) {
+            return 2;
+        }
+    }
     std::size_t total = 0;
     for (const auto& [name, spec] : host.plan()) {
         auto data = host.bytes(name);

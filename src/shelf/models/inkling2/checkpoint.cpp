@@ -8,6 +8,7 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <string_view>
 
 namespace shelf::inkling2 {
 namespace {
@@ -201,22 +202,69 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
         const auto index = fs::path(dir) / "model.safetensors.index.json";
         std::set<std::string> shards;
         std::map<std::string, std::string> indexed;
-        auto maybe_upgrade_embed = [&](const std::string& name) {
-            if (name != "model.llm.embed.int8_w32" && name != "model.llm.embed.int8_w32_scales")
-                return;
-            if (c.hidden == 0u || (c.hidden % 32u) != 0u)
-                throw std::invalid_argument("int8_w32 embedding hidden size not divisible by 32");
-            if (out.plan_.contains("model.llm.embed.weight")) {
-                if (indexed.contains("model.llm.embed.weight") ||
-                    out.locations_.contains("model.llm.embed.weight")) {
-                    throw std::invalid_argument("conflicting embed.weight and embed.int8_w32");
-                }
-                out.plan_.erase("model.llm.embed.weight");
-                out.plan_.emplace("model.llm.embed.int8_w32",
-                                  TensorPlan{io::SType::I8, {c.vocab, c.hidden}, Scheme::Int8W32});
-                out.plan_.emplace("model.llm.embed.int8_w32_scales",
-                                  TensorPlan{io::SType::F16, {c.vocab, c.hidden / 32}, Scheme::Int8W32});
+        auto upgrade_target = [&](const std::string& name) -> std::optional<std::pair<std::string, std::string>> {
+            constexpr std::string_view kCodes = ".int8_w32";
+            constexpr std::string_view kScales = ".int8_w32_scales";
+            std::string prefix;
+            if (name.ends_with(kCodes)) prefix = name.substr(0, name.size() - kCodes.size());
+            else if (name.ends_with(kScales)) prefix = name.substr(0, name.size() - kScales.size());
+            else return std::nullopt;
+            if (prefix == "model.llm.embed") {
+                return std::pair{prefix, prefix + ".weight"};
             }
+            constexpr std::string_view kLayerPrefix = "model.llm.layers.";
+            if (!prefix.starts_with(kLayerPrefix)) return std::nullopt;
+            const auto rest = std::string_view(prefix).substr(kLayerPrefix.size());
+            const auto dot = rest.find('.');
+            if (dot == std::string_view::npos || dot == 0u || (dot > 1u && rest[0] == '0')) {
+                return std::nullopt;
+            }
+            std::size_t layer = 0;
+            for (char ch : rest.substr(0, dot)) {
+                if (ch < '0' || ch > '9') return std::nullopt;
+                layer = layer * 10u + static_cast<std::size_t>(ch - '0');
+                if (layer >= c.layers) return std::nullopt;
+            }
+            const auto tail = rest.substr(dot + 1u);
+            if (tail == "attn.gate_attn") {
+                return std::pair{prefix, prefix + ".weight"};
+            }
+            if (layer >= c.core_start && layer < c.core_end && tail.starts_with("controllers.")) {
+                const auto ctrl = tail.substr(std::string_view("controllers.").size());
+                for (const std::string_view stream : {"attn.", "k.", "v.", "mlp."}) {
+                    if (ctrl.starts_with(stream)) {
+                        const auto part = ctrl.substr(stream.size());
+                        if (part == "down_weight" || part == "gain_weight" || part == "forget_weight") {
+                            return std::pair{prefix, prefix};
+                        }
+                    }
+                }
+            }
+            return std::nullopt;
+        };
+        auto maybe_upgrade_int8_w32 = [&](const std::string& name) {
+            const auto target = upgrade_target(name);
+            if (!target) return;
+            const auto& [prefix, orig_key] = *target;
+            if (!out.plan_.contains(orig_key)) return;
+            if (indexed.contains(orig_key) || out.locations_.contains(orig_key)) {
+                throw std::invalid_argument("conflicting " + orig_key + " and " + prefix + ".int8_w32");
+            }
+            const auto orig_spec = out.plan_.at(orig_key);
+            if (orig_spec.scheme != Scheme::Bf16 || orig_spec.dtype != io::SType::BF16 ||
+                orig_spec.shape.size() != 2u) {
+                throw std::invalid_argument("invalid source format for int8_w32: " + orig_key);
+            }
+            const std::size_t rows = orig_spec.shape[0];
+            const std::size_t cols = orig_spec.shape[1];
+            if (rows == 0u || cols == 0u || (cols % 32u) != 0u) {
+                throw std::invalid_argument("int8_w32 matrix cols not divisible by 32: " + prefix);
+            }
+            out.plan_.erase(orig_key);
+            out.plan_.emplace(prefix + ".int8_w32",
+                              TensorPlan{io::SType::I8, {rows, cols}, Scheme::Int8W32});
+            out.plan_.emplace(prefix + ".int8_w32_scales",
+                              TensorPlan{io::SType::F16, {rows, cols / 32u}, Scheme::Int8W32});
         };
         const bool use_index = fs::exists(index);
         if (use_index) {
@@ -224,7 +272,7 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
             const auto map = Json::parse(file).at("weight_map").get<std::map<std::string, std::string>>();
             for (const auto& [name, shard] : map) {
                 if (skip(name)) continue;
-                maybe_upgrade_embed(name);
+                maybe_upgrade_int8_w32(name);
                 if (!out.plan_.contains(name)) return invalid("unexpected index tensor: " + name);
                 if (fs::path(shard).filename() != shard || !shard.ends_with(".safetensors") ||
                     shard == "mtp.safetensors") return invalid("invalid text shard: " + shard);
@@ -241,7 +289,7 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
             if (!names.ok()) return names.status();
             for (const auto& name : names.value()) {
                 if (skip(name)) continue;
-                maybe_upgrade_embed(name);
+                maybe_upgrade_int8_w32(name);
                 auto it = out.plan_.find(name);
                 if (it == out.plan_.end()) return invalid("unexpected tensor: " + name);
                 if (use_index && (!indexed.contains(name) || indexed.at(name) != shard))
@@ -263,8 +311,83 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
             }
             out.shards_.push_back(r.release());
         }
-        for (const auto& [name, spec] : out.plan_)
+        std::vector<std::string> int8_prefixes;
+        for (const auto& [name, spec] : out.plan_) {
             if (!out.locations_.contains(name)) return invalid("missing tensor: " + name);
+            if (spec.scheme == Scheme::Int8W32 && name.ends_with(".int8_w32")) {
+                int8_prefixes.push_back(name.substr(0, name.size() - std::string_view(".int8_w32").size()));
+            }
+        }
+        const auto qc_path = fs::path(dir) / "quantization_config.json";
+        if (fs::exists(qc_path) || fs::is_symlink(qc_path)) {
+            if (fs::is_symlink(qc_path)) return invalid("quantization_config.json cannot be symlink");
+            std::ifstream qc_file(qc_path);
+            const auto qc = Json::parse(qc_file);
+            if (!qc.is_object()) return invalid("quantization_config.json must be an object");
+            if (qc.contains("tensor_storage")) {
+                const auto& ts = qc.at("tensor_storage");
+                if (!ts.is_object()) return invalid("quantization_config.json tensor_storage must be an object");
+                auto torch_dtype = [](io::SType t) -> std::string_view {
+                    switch (t) {
+                        case io::SType::I8: return "torch.int8";
+                        case io::SType::F16: return "torch.float16";
+                        case io::SType::BF16: return "torch.bfloat16";
+                        case io::SType::F32: return "torch.float32";
+                        case io::SType::U8: return "torch.uint8";
+                        case io::SType::I16: return "torch.int16";
+                        case io::SType::I32: return "torch.int32";
+                        case io::SType::I64: return "torch.int64";
+                        case io::SType::F8_E4M3: return "torch.float8_e4m3fn";
+                    }
+                    return "";
+                };
+                for (const auto& [mod_key, mod_entry] : ts.items()) {
+                    if (!mod_entry.is_object() || !mod_entry.contains("stored_tensors") ||
+                        !mod_entry.at("stored_tensors").is_object()) {
+                        return invalid("invalid tensor_storage entry: " + mod_key);
+                    }
+                    for (const auto& [tname, tmeta] : mod_entry.at("stored_tensors").items()) {
+                        auto pit = out.plan_.find(tname);
+                        if (pit == out.plan_.end() || !out.locations_.contains(tname)) {
+                            return invalid("tensor_storage references missing tensor: " + tname);
+                        }
+                        if (!tmeta.is_object() || !tmeta.contains("shape") ||
+                            !tmeta.contains("n_bytes") || !tmeta.contains("dtype")) {
+                            return invalid("invalid tensor_storage metadata: " + tname);
+                        }
+                        const auto& spec = pit->second;
+                        if (tmeta.at("shape").get<Shape>() != spec.shape) {
+                            return invalid("tensor_storage shape mismatch: " + tname);
+                        }
+                        std::size_t expected_bytes = io::stype_elem_size(spec.dtype);
+                        for (std::size_t d : spec.shape) expected_bytes *= d;
+                        if (!tmeta.at("n_bytes").is_number_unsigned() ||
+                            tmeta.at("n_bytes").get<std::size_t>() != expected_bytes) {
+                            return invalid("tensor_storage n_bytes mismatch: " + tname);
+                        }
+                        if (!tmeta.at("dtype").is_string() ||
+                            tmeta.at("dtype").get<std::string_view>() != torch_dtype(spec.dtype)) {
+                            return invalid("tensor_storage dtype mismatch: " + tname);
+                        }
+                    }
+                }
+                for (const auto& prefix : int8_prefixes) {
+                    if (!ts.contains(prefix)) {
+                        return invalid("tensor_storage missing int8_w32 module: " + prefix);
+                    }
+                    const auto& stored = ts.at(prefix).at("stored_tensors");
+                    const std::string c_name = prefix + ".int8_w32";
+                    const std::string s_name = prefix + ".int8_w32_scales";
+                    if (stored.size() != 2u || !stored.contains(c_name) || !stored.contains(s_name)) {
+                        return invalid("tensor_storage stored_tensors mismatch for: " + prefix);
+                    }
+                }
+            } else if (c.exl3 && !int8_prefixes.empty()) {
+                return invalid("quantization_config.json missing tensor_storage for int8_w32");
+            }
+        } else if (c.exl3 && !int8_prefixes.empty()) {
+            return invalid("missing quantization_config.json for EXL3 int8_w32 checkpoint");
+        }
         return out;
     } catch (const std::exception& e) {
         return invalid(e.what());

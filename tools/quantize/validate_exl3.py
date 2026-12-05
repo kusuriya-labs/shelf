@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -127,6 +128,46 @@ def _is_dflash2_codebook_prefix(prefix):
     )
 
 
+_INKLING2_GATE_ATTN_RE = re.compile(r'^model\.llm\.layers\.(\d+)\.attn\.gate_attn$')
+_INKLING2_CTRL_RE = re.compile(
+    r'^model\.llm\.layers\.(\d+)\.controllers\.(attn|k|v|mlp)\.(down|gain|forget)_weight$'
+)
+
+
+def _config_inkling2_dims(config):
+    if config.get('model_type') != 'inkling2_loop':
+        return None
+    text = config.get('text_config')
+    if not isinstance(text, dict):
+        return None
+    hidden = text.get('hidden_size')
+    num_layers = text.get('num_hidden_layers')
+    q_heads = text.get('num_attention_heads')
+    q_dim = text.get('head_dim')
+    swa_heads = text.get('swa_num_attention_heads')
+    swa_dim = text.get('swa_head_dim')
+    local_ids = text.get('local_layer_ids')
+    loop = text.get('loop_config') if isinstance(text.get('loop_config'), dict) else {}
+    core_start = loop.get('core_start')
+    core_end = loop.get('core_end')
+    gate_rank = loop.get('gate_rank')
+    ints = (hidden, num_layers, q_heads, q_dim, swa_heads, swa_dim, core_start, core_end, gate_rank)
+    if any(type(v) is not int or v <= 0 for v in ints if v is not core_start) or type(core_start) is not int or core_start < 0:
+        return None
+    if not isinstance(local_ids, list) or any(type(v) is not int for v in local_ids):
+        return None
+    return {
+        'hidden': hidden,
+        'num_layers': num_layers,
+        'full_q': q_heads * q_dim,
+        'swa_q': swa_heads * swa_dim,
+        'local_ids': set(local_ids),
+        'core_start': core_start,
+        'core_end': core_end,
+        'gate_rank': gate_rank,
+    }
+
+
 def _config_dflash2_dims(config):
     vocab = config.get('vocab_size')
     vocab_size = vocab if isinstance(vocab, int) and not isinstance(vocab, bool) and vocab > 0 else None
@@ -175,6 +216,7 @@ def validate(root, *, require_exl3=True):
         raise ValueError('config.json が object ではありません')
     vocab_size, hidden_size = _config_embed_dims(config)
     df_vocab, df_rank = _config_dflash2_dims(config)
+    ink_dims = _config_inkling2_dims(config)
     qc = config.get('quantization_config')
     if not isinstance(qc, dict):
         text = config.get('text_config', {})
@@ -286,6 +328,37 @@ def validate(root, *, require_exl3=True):
                 raise ValueError(
                     f'int8_w32 DFlash2 codebook 列数が dflash_config.selector_rank と一致しません: {int8_prefix} ({c_shape[1]} != {df_rank})'
                 )
+        elif config.get('model_type') == 'inkling2_loop':
+            gate_m = _INKLING2_GATE_ATTN_RE.match(int8_prefix)
+            ctrl_m = _INKLING2_CTRL_RE.match(int8_prefix)
+            if gate_m is not None:
+                if ink_dims is not None:
+                    layer = int(gate_m.group(1))
+                    if layer >= ink_dims['num_layers']:
+                        raise ValueError(f'Inkling-2 gate_attn 層番号が範囲外です: {int8_prefix}')
+                    exp_q = ink_dims['swa_q'] if layer in ink_dims['local_ids'] else ink_dims['full_q']
+                    exp_shape = [exp_q, ink_dims['hidden']]
+                    if c_shape != exp_shape:
+                        raise ValueError(
+                            f'int8_w32 Inkling-2 gate_attn 形状不一致: {int8_prefix} ({c_shape} != {exp_shape})'
+                        )
+            elif ctrl_m is not None:
+                if ink_dims is not None:
+                    layer = int(ctrl_m.group(1))
+                    part = ctrl_m.group(3)
+                    if not (ink_dims['core_start'] <= layer < ink_dims['core_end']):
+                        raise ValueError(f'Inkling-2 controller 層番号が core 外です: {int8_prefix}')
+                    exp_shape = (
+                        [ink_dims['gate_rank'], 2 * ink_dims['hidden']]
+                        if part == 'down'
+                        else [ink_dims['hidden'], ink_dims['gate_rank']]
+                    )
+                    if c_shape != exp_shape:
+                        raise ValueError(
+                            f'int8_w32 Inkling-2 controller 形状不一致: {int8_prefix} ({c_shape} != {exp_shape})'
+                        )
+            else:
+                raise ValueError(f'Inkling-2 で非対応の int8_w32 テンソルです: {int8_prefix}')
         check_int8_w32_scales(int8_prefix + '.int8_w32_scales', tensors[int8_prefix + '.int8_w32_scales'])
     if (require_exl3 or is_exl3_declared) and int8_prefixes and qc_file is None:
         raise ValueError('EXL3 モデルに int8_w32 テンソルが存在しますが quantization_config.json がありません')

@@ -16,7 +16,11 @@ EXT = QUANT / 'exl3_int8'
 sys.path.insert(0, str(QUANT))
 sys.path.insert(0, str(EXT))
 from build_ext import resolve_backend, verify_extension
-from embed_int8_w32 import quantize_dflash2_codebooks_dir, quantize_embed_dir
+from embed_int8_w32 import (
+    quantize_dflash2_codebooks_dir,
+    quantize_embed_dir,
+    quantize_inkling2_int8_dir,
+)
 
 
 def run(*args, env=None):
@@ -286,6 +290,17 @@ def main():
     qc_dst.add_argument('--out-dir', type=Path, help='出力ディレクトリ (他シャードはハードリンクで再利用)')
     qc_dst.add_argument('--in-place', action='store_true', help='対象シャードを原子的置換で直接更新')
     qc.add_argument('--no-validate', action='store_true', help='変換後の検証を省略')
+    qi = sub.add_parser(
+        'quantize-inkling2-int8',
+        aliases=['quantize-inkling2-int8w32'],
+        help='Inkling-2 の attn.gate_attn と controllers を int8_w32 へ事前量子化',
+    )
+    qi.add_argument('model_pos', nargs='?', type=Path, help='Inkling-2 モデルディレクトリ')
+    qi.add_argument('--model', '--model-dir', dest='model', type=Path, help='Inkling-2 モデルディレクトリ')
+    qi_dst = qi.add_mutually_exclusive_group(required=True)
+    qi_dst.add_argument('--out-dir', type=Path, help='出力ディレクトリ (他シャードはハードリンクで再利用)')
+    qi_dst.add_argument('--in-place', action='store_true', help='対象シャードを原子的置換で直接更新')
+    qi.add_argument('--no-validate', action='store_true', help='変換後の検証を省略')
     args = p.parse_args()
     if args.command == 'build-ext':
         requested_backend = _effective_backend(args.backend)
@@ -309,6 +324,10 @@ def main():
     elif args.command in ('quantize-dflash2-codebooks', 'quantize-codebooks'):
         _run_int8_w32_subcommand(
             args, p, quantize_dflash2_codebooks_dir, 'quantize-dflash2-codebooks'
+        )
+    elif args.command in ('quantize-inkling2-int8', 'quantize-inkling2-int8w32'):
+        _run_int8_w32_subcommand(
+            args, p, quantize_inkling2_int8_dir, 'quantize-inkling2-int8'
         )
     else:
         quality(args)

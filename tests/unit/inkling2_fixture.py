@@ -110,7 +110,7 @@ def write_shard(path, tensors, gpu=False):
     header = {}
     offset = 0
     for name, (dtype, shape) in tensors.items():
-        end = offset + math.prod(shape) * dict(BF16=2, F32=4, U8=1, F8_E4M3=1)[dtype]
+        end = offset + math.prod(shape) * dict(BF16=2, F32=4, U8=1, F8_E4M3=1, I8=1, F16=2)[dtype]
         header[name] = dict(dtype=dtype, shape=shape, data_offsets=[offset, end])
         offset = end
     raw = json.dumps(header).encode()
@@ -123,7 +123,13 @@ def write_shard(path, tensors, gpu=False):
             fp8 = bytes([0, 1, 32, 40, 44, 48, 56, 62, 128, 129, 160, 168, 172, 176, 184, 190])
             for name, (dtype, shape) in tensors.items():
                 n = math.prod(shape)
-                if dtype == "BF16":
+                if dtype == "I8":
+                    out.write(bytes((((x % 255) - 127) & 0xFF) for x in rng.randbytes(n)))
+                elif dtype == "F16":
+                    scale = 1 / 8192 if ".controllers." in name else 1 / 2048
+                    word = struct.pack("<e", scale)
+                    out.write(word * n)
+                elif dtype == "BF16":
                     if "norm.weight" in name or "_l2_clip.scale" in name:
                         vals = (0.75 + ((j * 7) % 9) / 16 for j in range(n))
                     else:
@@ -166,7 +172,13 @@ def write_shard(path, tensors, gpu=False):
                     out.write(rng.randbytes(n).translate(fp4))
             return
         payload = out.tell()
-        out.write(b"\x5a" * offset)
+        for name, (dtype, shape) in tensors.items():
+            n = math.prod(shape)
+            if dtype == "F16":
+                out.write(b"\x5a\x3c" * n)
+            else:
+                byte_len = n * dict(BF16=2, F32=4, U8=1, F8_E4M3=1, I8=1)[dtype]
+                out.write(b"\x5a" * byte_len)
         for layer, nv in [(19, True), (20, False)]:
             name = f"model.llm.layers.{layer}.mlp.experts.w13_weight"
             row = 64 + 3
@@ -179,6 +191,35 @@ def write_shard(path, tensors, gpu=False):
                 if name + suffix in header:
                     out.seek(payload + header[name + suffix]["data_offsets"][0] + position)
                     out.write(data)
+
+
+def is_inkling2_aux_key(name):
+    return name.endswith(".attn.gate_attn.weight") or (
+        ".controllers." in name and name.endswith(("_weight",))
+    )
+
+
+def convert_tensors_to_int8_w32(tensors):
+    out = {}
+    ts = {}
+    for name, (dtype, shape) in tensors.items():
+        if is_inkling2_aux_key(name):
+            prefix = name[:-7] if name.endswith(".weight") else name
+            rows, cols = shape
+            c_name = prefix + ".int8_w32"
+            s_name = prefix + ".int8_w32_scales"
+            s_shape = [rows, cols // 32]
+            out[c_name] = ("I8", [rows, cols])
+            out[s_name] = ("F16", s_shape)
+            ts[prefix] = {
+                "stored_tensors": {
+                    c_name: {"shape": [rows, cols], "n_bytes": rows * cols, "dtype": "torch.int8"},
+                    s_name: {"shape": s_shape, "n_bytes": rows * (cols // 32) * 2, "dtype": "torch.float16"},
+                }
+            }
+        else:
+            out[name] = (dtype, shape)
+    return out, ts
 
 
 def exercise(dir, program):
@@ -256,8 +297,50 @@ def exercise(dir, program):
         put("config.json", dict(config, eos_token_id=eos))
         run("invalid eos_token_id")
 
+    put("config.json", config)
+    put("hf_quant_config.json", quant)
+    if (dir / "model.safetensors.index.json").exists():
+        (dir / "model.safetensors.index.json").unlink()
+    i8_tensors, ts = convert_tensors_to_int8_w32(tensors)
+    write_shard(shard, i8_tensors)
+    p = subprocess.run([program, dir, "int8"], capture_output=True, text=True)
+    assert p.returncode == 0, (p.returncode, p.stderr)
 
-def exl_bundle(directory):
+    g_prefix = "model.llm.layers.0.attn.gate_attn"
+    bad = i8_tensors.copy()
+    del bad[g_prefix + ".int8_w32_scales"]
+    write_shard(shard, bad)
+    run("missing tensor: " + g_prefix + ".int8_w32_scales")
+
+    bad = i8_tensors.copy()
+    bad[g_prefix + ".weight"] = ("BF16", [8, 64])
+    write_shard(shard, bad)
+    run("unexpected tensor")
+
+    bad = i8_tensors.copy()
+    bad["model.llm.layers.0.attn.wr_du.int8_w32"] = ("I8", [6, 64])
+    bad["model.llm.layers.0.attn.wr_du.int8_w32_scales"] = ("F16", [6, 2])
+    write_shard(shard, bad)
+    run("unexpected tensor")
+
+    bad = i8_tensors.copy()
+    bad[g_prefix + ".int8_w32_scales"] = ("F16", [8, 4])
+    write_shard(shard, bad)
+    run("wrong dtype or shape: " + g_prefix + ".int8_w32_scales")
+
+    write_shard(shard, i8_tensors)
+    put("quantization_config.json", {"quant_method": "modelopt", "tensor_storage": {}})
+    run("tensor_storage missing int8_w32 module")
+    bad_ts = copy.deepcopy(ts)
+    bad_ts[g_prefix]["stored_tensors"][g_prefix + ".weight"] = {
+        "shape": [8, 64], "n_bytes": 1024, "dtype": "torch.bfloat16"
+    }
+    put("quantization_config.json", {"quant_method": "modelopt", "tensor_storage": bad_ts})
+    run("tensor_storage references missing tensor")
+    (dir / "quantization_config.json").unlink()
+
+
+def exl_bundle(directory, int8_w32=False):
     config, quant, tensors = checkpoint(gpu=True)
     cfg = config["text_config"]
     cfg.update(head_dim=128, swa_head_dim=128, intermediate_size=128, n_routed_experts=2, num_experts_per_tok=2)
@@ -306,6 +389,11 @@ def exl_bundle(directory):
             projection(name[:-7], 128, cfg["hidden_size"], 6)
             continue
         dense[name] = (dtype, shape)
+    if int8_w32:
+        dense, ts = convert_tensors_to_int8_w32(dense)
+        (directory / "quantization_config.json").write_text(
+            json.dumps({"quant_method": "exl3", "tensor_storage": ts})
+        )
     write_shard(directory / "dense.safetensors", dense, gpu=True)
     with (directory / "packed.safetensors").open("wb") as f:
         offset = 0
@@ -328,6 +416,19 @@ if __name__ == "__main__":
         if len(sys.argv) > 2 and sys.argv[2] == "exl3":
             exl_bundle(directory)
             subprocess.run([sys.argv[1], "exl3", directory], check=True)
+            with TemporaryDirectory(dir=Path.cwd()) as tmp_i8:
+                i8_dir = Path(tmp_i8)
+                exl_bundle(i8_dir, int8_w32=True)
+                subprocess.run([sys.argv[1], "exl3", i8_dir], check=True)
+                dense_shard = i8_dir / "dense.safetensors"
+                with dense_shard.open("r+b") as f:
+                    size, = struct.unpack("<Q", f.read(8))
+                    spec = json.loads(f.read(size))["model.llm.layers.0.attn.gate_attn.int8_w32_scales"]
+                    f.seek(8 + size + spec["data_offsets"][0])
+                    f.write(struct.pack("<H", 0xbc00))
+                bad_s = subprocess.run([sys.argv[1], "exl3", i8_dir], capture_output=True, text=True)
+                if bad_s.returncode != 1 or "invalid int8_w32 scale" not in bad_s.stderr:
+                    raise AssertionError(f"負の int8_w32 scale を検出できません: {bad_s.stderr}")
             shard = directory / "packed.safetensors"
             with shard.open("r+b") as f:
                 size, = struct.unpack("<Q", f.read(8))
@@ -379,5 +480,8 @@ if __name__ == "__main__":
                 if ("QUALITY_TOP1_AGREEMENT=1\n" not in result or "QUALITY_KL_MEAN=0\n" not in result or
                         baseline.read_bytes() != candidate.read_bytes()):
                     raise ValueError("Inkling quality bench differs between expert paths")
+            i8_tensors, _ = convert_tensors_to_int8_w32(tensors)
+            write_shard(directory / "model.safetensors", i8_tensors, gpu=True)
+            subprocess.run([sys.argv[1], directory], check=True)
             raise SystemExit(0)
         exercise(directory, sys.argv[1])

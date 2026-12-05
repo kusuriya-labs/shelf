@@ -69,6 +69,15 @@ python tools/quantize/shelf_quantize.py quantize-dflash2-codebooks --model /path
 
 また、BF16 DFlash2 モデルから block128 FP8 の Shelf bundle を生成する `tools/quantize/dflash2_quantize.py --format fp8` は既定で `--codebook-quant int8_w32` を適用する（従来の BF16 codebook を維持する場合は `--codebook-quant bf16` を指定する）。非 EXL3 の `int8_w32` チェックポイントを単独検査する場合は `python tools/quantize/shelf_quantize.py validate --allow-non-exl3 /path/to/out` を使用する。
 
+### 既存 Inkling-2 モデルの `attn.gate_attn`・`controllers` 高速 INT8 W32 変換（`shelf_quantize.py quantize-inkling2-int8`）
+
+既存の BF16 `attn.gate_attn.weight` および `controllers.{attn,k,v,mlp}.{down,gain,forget}_weight` を持つ `inkling2_loop` チェックポイント（EXL3-INT8 / BF16）に対して、EXL3 重みの再量子化なしで対象重みのみを事前量子化 INT8 W32（`<base>.int8_w32` (`I8`) + `<base>.int8_w32_scales` (`F16`)、`group_size=32`、`int8_w32_fp16_g32`）へ変換し、`quantization_config.json`（`tensor_storage`）と `model.safetensors.index.json` を更新する（`attn.wr_du` や `mlp.gate` は BF16 のまま維持される）。`--out-dir` / `--in-place` のハードリンク・原子的置換・ロールバック動作は `quantize-embed` と同一である。
+
+```bash
+python tools/quantize/shelf_quantize.py quantize-inkling2-int8 --model /path/to/inkling2 --out-dir /path/to/out
+python tools/quantize/shelf_quantize.py quantize-inkling2-int8 --model /path/to/inkling2 --in-place
+```
+
 主な線形層を交互幅で量子化するには `--bpw 2.5`、`--bpw 3.5`、`--bpw 4.5` のいずれかを指定する。例えば 3.5 bpw のタイルには 3 ビットと 4 ビットのシンボルが各 128 個入る。出力ヘッドや量子化対象外の重みを含む配布ファイル全体の平均は異なる。
 
 - `--projection-bpw gate=3 --projection-bpw up=3 --projection-bpw down=4.5` は対応する射影のレートを上書きする。
@@ -124,7 +133,7 @@ python tools/quantize/inkling2_quantize.py --model /path/to/Inkling-2-Mini \
 
 既定の校正は同梱コーパスの 128 行 × 256 トークン。Core は同じ物理層を３回訪問し、各回の実活性を記録する。未訪問の expert が残る場合は同じ標準コーパスから 1,024 トークンの行を追加する。それでも選ばれなかった expert に限り、`w13` は同じ層の実入力を 16 行おきに取り、`w2` はその入力を該当 expert の `w13` と softcap 付き SwiGLU に通した中間活性を使う。後者はルーティング係数を 1 とした校正専用の計算で、モデル本体のルーティングは変更しない。対象と件数は `quantize_report.json` の `fallback` に残る。作業用ディスクには各訪問の活性を一時保存するため、出力サイズより大きな空き容量が必要になる。
 
-出力は Q/K/V/O とインターリーブ済み expert `w13`・`w2` が 4 bpw、`unembed` が 6 bpw。`hf_quant_config.json` は入力のパラメーター名と論理形状を検査するため保持する。実行形式は `config.json` と各射影の `mul1` マーカーで判定する。
+出力は Q/K/V/O とインターリーブ済み expert `w13`・`w2` が 4 bpw、`unembed` が 6 bpw で、既定では `attn.gate_attn` と `controllers`（`down`/`gain`/`forget`）を `int8_w32_fp16_g32` へ事前量子化する（従来の BF16 を維持する場合は `--aux-quant bf16` を指定する）。`hf_quant_config.json` は入力のパラメーター名と論理形状を検査するため保持する。実行形式は `config.json` と各射影の `mul1` マーカーおよび `quantization_config.json` の `tensor_storage` で判定する。
 
 ### Ngram4 / Ngram5（PLE）の正規フロー
 

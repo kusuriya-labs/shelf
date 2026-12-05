@@ -96,14 +96,36 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
                     return invalid("inkling2: invalid NVFP4 outer scale").with_context(name);
             }
         }
-        if (spec.scheme == Scheme::Int8W32 && name.ends_with(".int8_w32_scales")) {
-            for (std::size_t i = 0; i < bytes.value().size(); i += sizeof(std::uint16_t)) {
-                std::uint16_t bits;
-                std::memcpy(&bits, bytes.value().data() + i, sizeof(bits));
-                if ((bits & 0x7C00u) == 0x7C00u ||
-                    ((bits & 0x8000u) != 0u && (bits & 0x7FFFu) != 0u)) {
-                    return invalid("inkling2: invalid int8_w32 scale").with_context(name);
+        if (spec.scheme == Scheme::Int8W32) {
+            if (spec.shape.size() != 2u || spec.shape[0] == 0u || spec.shape[1] == 0u) {
+                return invalid("inkling2: invalid int8_w32 shape").with_context(name);
+            }
+            if (name.ends_with(".int8_w32")) {
+                const std::string partner = name + "_scales";
+                if (spec.dtype != io::SType::I8 || (spec.shape[1] % 32u) != 0u ||
+                    bytes.value().size() != spec.shape[0] * spec.shape[1] ||
+                    !host.plan().contains(partner) ||
+                    host.plan().at(partner).shape != std::vector<std::size_t>{spec.shape[0], spec.shape[1] / 32u}) {
+                    return invalid("inkling2: invalid int8_w32 codes tensor").with_context(name);
                 }
+            } else if (name.ends_with(".int8_w32_scales")) {
+                const std::string partner = name.substr(0, name.size() - std::string_view("_scales").size());
+                if (spec.dtype != io::SType::F16 ||
+                    bytes.value().size() != spec.shape[0] * spec.shape[1] * sizeof(std::uint16_t) ||
+                    !host.plan().contains(partner) ||
+                    host.plan().at(partner).shape != std::vector<std::size_t>{spec.shape[0], spec.shape[1] * 32u}) {
+                    return invalid("inkling2: invalid int8_w32 scales tensor").with_context(name);
+                }
+                for (std::size_t i = 0; i < bytes.value().size(); i += sizeof(std::uint16_t)) {
+                    std::uint16_t bits;
+                    std::memcpy(&bits, bytes.value().data() + i, sizeof(bits));
+                    if ((bits & 0x7C00u) == 0x7C00u ||
+                        ((bits & 0x8000u) != 0u && (bits & 0x7FFFu) != 0u)) {
+                        return invalid("inkling2: invalid int8_w32 scale").with_context(name);
+                    }
+                }
+            } else {
+                return invalid("inkling2: unexpected int8_w32 tensor").with_context(name);
             }
         }
         auto view = arena.allocate_aligned(bytes.value().size(), 16);
@@ -190,6 +212,8 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
     auto ptr = [&](const std::string& name) { return allocations.at(root + name).data(); };
     auto fp = [&](const std::string& name) { return static_cast<const float*>(ptr(name)); };
     auto bf = [&](const std::string& name) { return static_cast<const bf16_t*>(ptr(name)); };
+    auto i8 = [&](const std::string& name) { return static_cast<const std::int8_t*>(ptr(name)); };
+    auto f16 = [&](const std::string& name) { return static_cast<const fp16_t*>(ptr(name)); };
     out.embed_norm_ = bf("embed_norm.weight");
     out.norm_ = bf("norm.weight");
     out.output_query_ = fp("attn_res.output_query");
@@ -218,7 +242,16 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
             l.o = b("attn.wo_ud.weight");
         }
         l.r = b("attn.wr_du.weight");
-        l.gate = b("attn.gate_attn.weight"); l.sink = b("attn.attn_sink_proj.weight");
+        if (host.plan().contains(root + prefix + "attn.gate_attn.int8_w32")) {
+            l.gate = nullptr;
+            l.gate_codes = i8(prefix + "attn.gate_attn.int8_w32");
+            l.gate_scales = f16(prefix + "attn.gate_attn.int8_w32_scales");
+        } else {
+            l.gate = b("attn.gate_attn.weight");
+            l.gate_codes = nullptr;
+            l.gate_scales = nullptr;
+        }
+        l.sink = b("attn.attn_sink_proj.weight");
         l.q_scale = b("attn.q_l2_clip.scale"); l.r_scale = b("attn.rel_l2_clip.scale");
         l.relative = b("attn.rel_logits_proj.proj");
         l.attn_conv = b("attn_sconv.weight"); l.mlp_conv = b("mlp_sconv.weight");
@@ -236,8 +269,25 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
             const std::array<std::string, 4> streams{"attn", "k", "v", "mlp"};
             for (std::size_t s = 0; s < streams.size(); ++s) {
                 const auto p = "controllers." + streams[s] + ".";
-                l.controllers[s] = {b(p + "down_weight"), b(p + "gain_weight"), b(p + "forget_weight"),
-                                    s == 3 ? l.mlp_norm : l.attn_norm[s]};
+                auto& ctrl = l.controllers[s];
+                ctrl = {};
+                ctrl.norm = s == 3 ? l.mlp_norm : l.attn_norm[s];
+                auto bind_ctrl = [&](const char* part, const bf16_t*& bf_dst,
+                                     const std::int8_t*& i8_dst, const fp16_t*& f16_dst) {
+                    const std::string stem = prefix + p + part;
+                    if (host.plan().contains(root + stem + ".int8_w32")) {
+                        bf_dst = nullptr;
+                        i8_dst = i8(stem + ".int8_w32");
+                        f16_dst = f16(stem + ".int8_w32_scales");
+                    } else {
+                        bf_dst = bf(stem);
+                        i8_dst = nullptr;
+                        f16_dst = nullptr;
+                    }
+                };
+                bind_ctrl("down_weight", ctrl.down, ctrl.down_codes, ctrl.down_scales);
+                bind_ctrl("gain_weight", ctrl.gain, ctrl.gain_codes, ctrl.gain_scales);
+                bind_ctrl("forget_weight", ctrl.forget, ctrl.forget_codes, ctrl.forget_scales);
             }
         }
         auto packed = [&](const char* part, int rows, int cols) {
@@ -488,7 +538,12 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
             if (!st.ok()) return st;
         } else project(xq, l.q, w.q, qwidth, d);
         project(xq, l.r, w.r, h.query * c.d_rel, d);
-        project(xq, l.gate, w.gate, qwidth, d);
+        if (l.gate_codes) {
+            if (launch == hipSuccess)
+                launch = linear_int8_w32(xq, l.gate_codes, l.gate_scales, w.gate, qwidth, d, true, 0, s, b);
+        } else {
+            project(xq, l.gate, w.gate, qwidth, d);
+        }
         project(xq, l.sink, w.sink, h.query, d);
         if (c.exl3) {
             auto st = exl(xk, l.projections[1], w.k);
@@ -774,7 +829,8 @@ Status Executor::record(hipStream_t s) {
         dec::Tasks tasks;
         if (!c.exl3) tasks.add(l.q, xq, w.q, dec::q_width, d, true);
         tasks.add(l.r, xq, w.r, dec::q_heads * dec::d_rel, d, true);
-        tasks.add(l.gate, xq, w.gate, dec::q_width, d, true);
+        if (l.gate_codes) tasks.add_int8_w32(l.gate_codes, l.gate_scales, xq, w.gate, dec::q_width, d, true);
+        else tasks.add(l.gate, xq, w.gate, dec::q_width, d, true);
         tasks.add(l.sink, xq, w.sink, dec::q_heads, d, true);
         if (!c.exl3) {
             tasks.add(l.k, xk, w.k, dec::kv_width, d, true);

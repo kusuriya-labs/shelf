@@ -53,6 +53,32 @@ inline Row weights(const HostCheckpoint& host, const std::string& name) {
     return out;
 }
 
+inline Row matrix_weights(const HostCheckpoint& host, const std::string& name) {
+    if (host.plan().contains(name)) return weights(host, name);
+    const std::string prefix = name.ends_with(".weight") ? name.substr(0, name.size() - 7u) : name;
+    const std::string codes_name = prefix + ".int8_w32";
+    const std::string scales_name = prefix + ".int8_w32_scales";
+    const auto& spec = host.plan().at(codes_name);
+    const std::size_t rows = spec.shape[0];
+    const std::size_t cols = spec.shape[1];
+    const std::size_t blocks = cols / 32u;
+    const auto codes = require(host.bytes(codes_name));
+    const auto scales = require(host.bytes(scales_name));
+    Row out(rows * cols);
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < blocks; ++b) {
+            std::uint16_t bits;
+            std::memcpy(&bits, scales.data() + (r * blocks + b) * sizeof(bits), sizeof(bits));
+            const float s = static_cast<float>(std::bit_cast<_Float16>(bits));
+            for (std::size_t j = 0; j < 32u; ++j) {
+                const auto q = static_cast<std::int8_t>(codes[r * cols + b * 32u + j]);
+                out[r * cols + b * 32u + j] = static_cast<float>(q) * s;
+            }
+        }
+    }
+    return out;
+}
+
 inline Row normalize(Row x, const Row& w, float eps) {
     const double factor = 1 / std::sqrt(dot(x, x) / x.size() + eps);
     for (std::size_t i = 0; i < x.size(); ++i) x[i] = rounded(x[i] * factor * w[i]);
@@ -76,12 +102,27 @@ public:
     explicit Oracle(const HostCheckpoint& host) : host_(host), c_(host.config()) {}
 
     Row token(std::uint32_t id) {
-        const auto bytes = require(host_.bytes("model.llm.embed.weight"));
         Row embedding(c_.hidden);
-        for (std::size_t i = 0; i < embedding.size(); ++i) {
-            shelf::bf16_t x;
-            std::memcpy(&x, bytes.data() + (id * c_.hidden + i) * sizeof(x), sizeof(x));
-            embedding[i] = decode(x);
+        if (host_.plan().contains("model.llm.embed.int8_w32")) {
+            const auto codes = require(host_.bytes("model.llm.embed.int8_w32"));
+            const auto scales = require(host_.bytes("model.llm.embed.int8_w32_scales"));
+            const std::size_t blocks = c_.hidden / 32u;
+            for (std::size_t b = 0; b < blocks; ++b) {
+                std::uint16_t bits;
+                std::memcpy(&bits, scales.data() + (id * blocks + b) * sizeof(bits), sizeof(bits));
+                const float s = static_cast<float>(std::bit_cast<_Float16>(bits));
+                for (std::size_t j = 0; j < 32u; ++j) {
+                    const auto q = static_cast<std::int8_t>(codes[id * c_.hidden + b * 32u + j]);
+                    embedding[b * 32u + j] = static_cast<float>(q) * s;
+                }
+            }
+        } else {
+            const auto bytes = require(host_.bytes("model.llm.embed.weight"));
+            for (std::size_t i = 0; i < embedding.size(); ++i) {
+                shelf::bf16_t x;
+                std::memcpy(&x, bytes.data() + (id * c_.hidden + i) * sizeof(x), sizeof(x));
+                embedding[i] = decode(x);
+            }
         }
         Stack stack{normalize(std::move(embedding), get("embed_norm.weight"), c_.norm_eps)};
         for (std::size_t i = 0; i < 6; ++i) layer(stack, {}, i, history_[i]);
@@ -169,7 +210,7 @@ private:
         auto r = matvec(w("wr_du.weight"), input[0]);
         const auto qscale = w("q_l2_clip.scale"), rscale = w("rel_l2_clip.scale"), rel = w("rel_logits_proj.proj");
         const auto sink = matvec(w("attn_sink_proj.weight"), input[0]);
-        const auto gate = matvec(w("gate_attn.weight"), input[0]);
+        const auto gate = matvec(matrix_weights(host_, "model.llm." + prefix + "attn.gate_attn.weight"), input[0]);
         Row output(h.query * h.dim);
         const auto extent = local ? c_.window : c_.extent;
         const auto begin = local && position_ + 1 > c_.window ? position_ + 1 - c_.window : 0;
@@ -250,7 +291,9 @@ private:
             if (!bank.empty()) {
                 const auto base = p + "controllers." + streams[s] + ".";
                 auto& w = control_weights[s];
-                w = {get(base + "down_weight"), get(base + "gain_weight"), get(base + "forget_weight")};
+                w = {matrix_weights(host_, "model.llm." + base + "down_weight"),
+                     matrix_weights(host_, "model.llm." + base + "gain_weight"),
+                     matrix_weights(host_, "model.llm." + base + "forget_weight")};
                 controls[s] = {w[0], w[1], w[2], norms[s]};
             }
         }

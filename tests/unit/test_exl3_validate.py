@@ -387,6 +387,70 @@ class ValidateTest(unittest.TestCase):
         self.write()
         self.assertEqual(validator.validate(self.root, require_exl3=False), 2)
 
+    def test_int8_w32_inkling2_valid_and_rejections(self):
+        (self.root / 'config.json').write_text(json.dumps({
+            'model_type': 'inkling2_loop',
+            'text_config': {
+                'hidden_size': 64,
+                'num_hidden_layers': 24,
+                'num_attention_heads': 4,
+                'head_dim': 8,
+                'swa_num_attention_heads': 2,
+                'swa_num_key_value_heads': 1,
+                'swa_head_dim': 4,
+                'local_layer_ids': [i for i in range(24) if i % 6 != 5],
+                'loop_config': {'core_start': 6, 'core_end': 18, 'gate_rank': 64},
+            },
+            'quantization_config': {'quant_method': 'exl3'},
+        }))
+        g_prefix = 'model.llm.layers.0.attn.gate_attn'
+        c_prefix = 'model.llm.layers.6.controllers.attn.down_weight'
+        self.items[f'{g_prefix}.int8_w32'] = ('I8', [8, 64], bytes(8 * 64))
+        self.items[f'{g_prefix}.int8_w32_scales'] = ('F16', [8, 2], struct.pack('<16e', *([1.0] * 16)))
+        self.items[f'{c_prefix}.int8_w32'] = ('I8', [64, 128], bytes(64 * 128))
+        self.items[f'{c_prefix}.int8_w32_scales'] = ('F16', [64, 4], struct.pack('<256e', *([1.0] * 256)))
+        qc_path = self.root / 'quantization_config.json'
+        qc_path.write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                g_prefix: {
+                    'stored_tensors': {
+                        f'{g_prefix}.int8_w32': {'shape': [8, 64], 'n_bytes': 512, 'dtype': 'torch.int8'},
+                        f'{g_prefix}.int8_w32_scales': {'shape': [8, 2], 'n_bytes': 32, 'dtype': 'torch.float16'},
+                    }
+                },
+                c_prefix: {
+                    'stored_tensors': {
+                        f'{c_prefix}.int8_w32': {'shape': [64, 128], 'n_bytes': 8192, 'dtype': 'torch.int8'},
+                        f'{c_prefix}.int8_w32_scales': {'shape': [64, 4], 'n_bytes': 512, 'dtype': 'torch.float16'},
+                    }
+                },
+            },
+        }))
+        self.write()
+        self.assertEqual(validator.validate(self.root), 1)
+
+        # Unapproved Inkling-2 tensor (wr_du) must be rejected.
+        bad_prefix = 'model.llm.layers.0.attn.wr_du'
+        self.items[f'{bad_prefix}.int8_w32'] = ('I8', [6, 64], bytes(6 * 64))
+        self.items[f'{bad_prefix}.int8_w32_scales'] = ('F16', [6, 2], struct.pack('<12e', *([1.0] * 12)))
+        self.rejected()
+        self.items.pop(f'{bad_prefix}.int8_w32')
+        self.items.pop(f'{bad_prefix}.int8_w32_scales')
+
+        # Controller outside core_start..core_end must be rejected.
+        bad_ctrl = 'model.llm.layers.0.controllers.attn.down_weight'
+        self.items[f'{bad_ctrl}.int8_w32'] = ('I8', [64, 128], bytes(64 * 128))
+        self.items[f'{bad_ctrl}.int8_w32_scales'] = ('F16', [64, 4], struct.pack('<256e', *([1.0] * 256)))
+        self.rejected()
+        self.items.pop(f'{bad_ctrl}.int8_w32')
+        self.items.pop(f'{bad_ctrl}.int8_w32_scales')
+
+        # Mismatched gate_attn shape must be rejected.
+        self.items[f'{g_prefix}.int8_w32'] = ('I8', [32, 64], bytes(32 * 64))
+        self.items[f'{g_prefix}.int8_w32_scales'] = ('F16', [32, 2], struct.pack('<64e', *([1.0] * 64)))
+        self.rejected()
+
 
 if __name__ == '__main__':
     unittest.main()

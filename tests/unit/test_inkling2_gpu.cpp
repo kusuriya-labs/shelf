@@ -374,6 +374,154 @@ void match_bf16(const Row& actual, const std::vector<double>& expected, double f
     check(flips <= flip_limit * expected.size(), message);
 }
 
+struct Int8W32Host {
+    std::vector<std::int8_t> codes;
+    std::vector<fp16_t> scales;
+    Row dequant;
+    Row dequant_bf16;
+};
+
+Int8W32Host quantize_host_int8_w32(const Row& src, int rows, int cols) {
+    Int8W32Host out;
+    const int blocks = cols / 32;
+    out.codes.resize(static_cast<std::size_t>(rows) * cols);
+    out.scales.resize(static_cast<std::size_t>(rows) * blocks);
+    out.dequant.resize(static_cast<std::size_t>(rows) * cols);
+    out.dequant_bf16.resize(static_cast<std::size_t>(rows) * cols);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < blocks; ++b) {
+            float amax = 0.f;
+            for (int j = 0; j < 32; ++j) {
+                amax = std::max(amax, std::abs(src[static_cast<std::size_t>(r) * cols + b * 32 + j]));
+            }
+            const float raw = amax > 0.f ? std::max(amax / 127.f, 0x1p-24f) : 1.f;
+            const fp16_t s = f32_to_fp16(raw);
+            const float sf = fp16_to_f32(s);
+            out.scales[static_cast<std::size_t>(r) * blocks + b] = s;
+            for (int j = 0; j < 32; ++j) {
+                const std::size_t idx = static_cast<std::size_t>(r) * cols + b * 32 + j;
+                const float qf = std::clamp(std::nearbyint(src[idx] / sf), -127.f, 127.f);
+                const auto q = static_cast<std::int8_t>(qf);
+                out.codes[idx] = q;
+                out.dequant[idx] = static_cast<float>(q) * sf;
+                out.dequant_bf16[idx] = rounded(out.dequant[idx]);
+            }
+        }
+    }
+    return out;
+}
+
+void linear_int8_w32_batches(gpu::GpuArena& arena) {
+    struct Case { int rows, cols, batch; bool round; float cap; };
+    for (const Case c : {Case{64, 256, 1, true, 0}, {64, 512, 15, true, 0}, {128, 256, 16, true, 0},
+                          {3072, 2304, 1, true, 0}, {3072, 2304, 32, true, 0}, {64, 512, 130, true, 0},
+                          {3072, 2304, 130, true, 0}, {64, 256, 4, false, 30.f}}) {
+        const auto x = encoded(noise(static_cast<std::size_t>(c.batch) * c.cols, 71, 1.f));
+        const auto w_src = noise(static_cast<std::size_t>(c.rows) * c.cols, 72, .05f);
+        const auto q = quantize_host_int8_w32(w_src, c.rows, c.cols);
+        auto* out = buffer<float>(arena, static_cast<std::size_t>(c.batch) * c.rows);
+        const auto* x_d = upload<bf16_t>(arena, x);
+        const auto* c_d = upload<std::int8_t>(arena, q.codes);
+        const auto* s_d = upload<fp16_t>(arena, q.scales);
+        hip(gpu_ops::linear_int8_w32(x_d, c_d, s_d, out, c.rows, c.cols, c.round, c.cap, nullptr, c.batch));
+        const auto& ref_w = (c.batch >= 16 && !c.cap) ? q.dequant_bf16 : q.dequant;
+        std::vector<double> expected(static_cast<std::size_t>(c.batch) * c.rows);
+        for (int b = 0; b < c.batch; ++b)
+            for (int r = 0; r < c.rows; ++r) {
+                double acc = 0;
+                for (int k = 0; k < c.cols; ++k)
+                    acc += double(decode(x[static_cast<std::size_t>(b) * c.cols + k])) *
+                           double(ref_w[static_cast<std::size_t>(r) * c.cols + k]);
+                expected[static_cast<std::size_t>(b) * c.rows + r] = c.cap ? c.cap * std::tanh(acc / c.cap) : acc;
+            }
+        const auto actual = download(out, expected.size());
+        if (c.round) match_bf16(actual, expected, .02, "Int8W32 projection differs from FP64 reference");
+        else
+            for (std::size_t i = 0; i < actual.size(); ++i)
+                check(std::abs(actual[i] - expected[i]) <= 2e-5 * (1 + std::abs(expected[i])),
+                      "Int8W32 FP32 projection differs from FP64 reference");
+    }
+    const auto* dummy_x = buffer<bf16_t>(arena, 64);
+    const auto* dummy_c = buffer<std::int8_t>(arena, 64);
+    const auto* dummy_s = buffer<fp16_t>(arena, 2);
+    auto* dummy_o = buffer<float>(arena, 64);
+    check(gpu_ops::linear_int8_w32(dummy_x, dummy_c, dummy_s, dummy_o, 4, 48, true, 0, nullptr, 1) == hipErrorInvalidValue,
+          "Int8W32 rejects cols not divisible by 32");
+    check(gpu_ops::linear_int8_w32(dummy_x, nullptr, dummy_s, dummy_o, 4, 32, true, 0, nullptr, 1) == hipErrorInvalidValue,
+          "Int8W32 rejects null codes");
+    check(gpu_ops::linear_int8_w32(dummy_x, dummy_c, dummy_s, dummy_o, 0, 32, true, 0, nullptr, 1) == hipErrorInvalidValue,
+          "Int8W32 rejects zero rows");
+}
+
+void controller_int8_w32_batches(gpu::GpuArena& arena) {
+    constexpr int d = 256, r = Config::gate_rank;
+    const float eps = 1e-6f;
+    for (const int batch : {1, 130}) {
+        for (const bool mixed : {false, true}) {
+            const auto dest = noise(batch * d, 81 + batch, .05f);
+            const auto msg = noise(batch * d, 82 + batch, .05f);
+            const auto down_raw = noise(r * 2 * d, 83, .01f);
+            const auto gain_raw = noise(d * r, 84, .02f);
+            const auto forget_raw = noise(d * r, 85, .02f);
+            auto norm = noise(d, 86, .25f);
+            for (float& x : norm) x += 1.f;
+
+            const auto down_q = quantize_host_int8_w32(down_raw, r, 2 * d);
+            const auto gain_q = quantize_host_int8_w32(gain_raw, d, r);
+            const auto forget_q = quantize_host_int8_w32(forget_raw, d, r);
+
+            const auto* norm_d = upload<bf16_t>(arena, encoded(norm));
+            gpu_ops::Controller w{};
+            w.norm = norm_d;
+            if (mixed) {
+                w.down = upload<bf16_t>(arena, encoded(down_raw));
+                w.gain_codes = upload<std::int8_t>(arena, gain_q.codes);
+                w.gain_scales = upload<fp16_t>(arena, gain_q.scales);
+                w.forget = upload<bf16_t>(arena, encoded(forget_raw));
+            } else {
+                w.down_codes = upload<std::int8_t>(arena, down_q.codes);
+                w.down_scales = upload<fp16_t>(arena, down_q.scales);
+                w.gain_codes = upload<std::int8_t>(arena, gain_q.codes);
+                w.gain_scales = upload<fp16_t>(arena, gain_q.scales);
+                w.forget_codes = upload<std::int8_t>(arena, forget_q.codes);
+                w.forget_scales = upload<fp16_t>(arena, forget_q.scales);
+            }
+
+            auto* dest_d = upload<float>(arena, dest);
+            const auto* msg_d = upload<float>(arena, msg);
+            auto* pair = buffer<bf16_t>(arena, batch * 2 * d);
+            auto* rank = buffer<float>(arena, batch * r);
+            auto* out = buffer<bf16_t>(arena, batch * d);
+            hip(gpu_ops::blend(dest_d, msg_d, w, pair, rank, out, d, eps, nullptr, batch));
+            const auto raw = download(out, batch * d);
+            Row actual(raw.size());
+            std::transform(raw.begin(), raw.end(), actual.begin(), decode);
+
+            Row ref_down(r * 2 * d), ref_gain(d * r), ref_forget(d * r);
+            if (mixed) {
+                for (std::size_t i = 0; i < ref_down.size(); ++i) ref_down[i] = rounded(down_raw[i]);
+                ref_gain = gain_q.dequant;
+                for (std::size_t i = 0; i < ref_forget.size(); ++i) ref_forget[i] = rounded(forget_raw[i]);
+            } else {
+                ref_down = down_q.dequant;
+                ref_gain = gain_q.dequant;
+                ref_forget = forget_q.dequant;
+            }
+            for (int b = 0; b < batch; ++b) {
+                Streams ds{}, ms{};
+                ds[0] = Row(dest.begin() + b * d, dest.begin() + (b + 1) * d);
+                ms[0] = Row(msg.begin() + b * d, msg.begin() + (b + 1) * d);
+                for (int s = 1; s < 4; ++s) { ds[s] = ds[0]; ms[s] = ms[0]; }
+                std::array<Controller, 4> cs{};
+                for (int s = 0; s < 4; ++s) cs[s] = {ref_down, ref_gain, ref_forget, norm};
+                const auto expected = require(reference::blend(ds, ms, cs, eps))[0];
+                const Row got(actual.begin() + b * d, actual.begin() + (b + 1) * d);
+                check(max_error(got, expected) <= .015625f, "Int8W32 controller blend mismatch");
+            }
+        }
+    }
+}
+
 void linear_batches(gpu::GpuArena& arena) {
     struct Case { int rows, cols, batch; bool round; float cap; };
     for (const Case c : {Case{1024, 1024, 1, true, 0}, {400, 1024, 3, true, 0}, {200, 512, 15, true, 0},
@@ -737,6 +885,31 @@ void decode_mixing(gpu::GpuArena& arena) {
         }
     }
     check(flipped <= 400 * d / 10000, "decode AttnRes rounding flips exceed the allowed fraction");
+
+    const auto down_q = quantize_host_int8_w32(noise(rank * 2 * d, 147, .004f), rank, 2 * d);
+    const auto gain_q = quantize_host_int8_w32(noise(d * rank, 148, .008f), d, rank);
+    const auto forget_q = quantize_host_int8_w32(noise(d * rank, 149, .016f), d, rank);
+    gpu_ops::Controller i8_ctrl{};
+    i8_ctrl.norm = norm_d;
+    i8_ctrl.down_codes = upload<std::int8_t>(arena, down_q.codes);
+    i8_ctrl.down_scales = upload<fp16_t>(arena, down_q.scales);
+    i8_ctrl.gain_codes = upload<std::int8_t>(arena, gain_q.codes);
+    i8_ctrl.gain_scales = upload<fp16_t>(arena, gain_q.scales);
+    i8_ctrl.forget_codes = upload<std::int8_t>(arena, forget_q.codes);
+    i8_ctrl.forget_scales = upload<fp16_t>(arena, forget_q.scales);
+    gpu_ops::mix(stack_d, 4, add_d, query_d, old_mixed, nullptr, nullptr, d, true, eps, nullptr, 1, d);
+    gpu_ops::mix(bank_d, 2, nullptr, message_query_d, old_message, nullptr, nullptr, d, true, eps, nullptr, 1, d);
+    hip(hipMemcpy(dest, old_mixed, d * sizeof(float), hipMemcpyDeviceToDevice));
+    hip(gpu_ops::blend(dest, old_message, i8_ctrl, old_pair, old_rank, old_out, d, eps, nullptr, 1));
+    dec::Streams i8_streams{};
+    i8_streams.count = 1;
+    i8_streams.item[0] = {query_d, message_query_d, nullptr, new_out, new_mixed, new_message, new_rank,
+                          new_pair, i8_ctrl};
+    dec::mix_controlled(stack_d, 4, d, add_d, bank_d, i8_streams, true, eps, nullptr);
+    dec::controller_rank(i8_streams, nullptr);
+    dec::controller_blend(i8_streams, eps, nullptr);
+    check(identical(download(old_rank, rank), download(new_rank, rank)), "decode int8_w32 controller rank differs");
+    check(identical(download(old_out, d), download(new_out, d)), "decode int8_w32 controller blend differs");
 }
 
 void decode_projections(gpu::GpuArena& arena) {
@@ -767,6 +940,37 @@ void decode_projections(gpu::GpuArena& arena) {
     dec::project(fused, nullptr);
     for (const auto& [out, want] : expected)
         check(identical(want, download(out, want.size())), "fused decode projections differ");
+
+    dec::Tasks mixed_tasks;
+    std::vector<std::pair<float*, std::vector<float>>> mixed_expected;
+    for (const auto& c : {Case{3072, 2304, true, 0}, {64, 256, true, 0}, {32, 96, true, 0}}) {
+        const auto* x = upload<bf16_t>(arena, encoded(noise(c.cols, seed++, 1.f)));
+        const auto q = quantize_host_int8_w32(noise(static_cast<std::size_t>(c.rows) * c.cols, seed++, .05f),
+                                                c.rows, c.cols);
+        const auto* c_d = upload<std::int8_t>(arena, q.codes);
+        const auto* s_d = upload<fp16_t>(arena, q.scales);
+        auto* ref_out = buffer<float>(arena, c.rows);
+        auto* single_out = buffer<float>(arena, c.rows);
+        auto* fused_out = buffer<float>(arena, c.rows);
+        hip(gpu_ops::linear_int8_w32(x, c_d, s_d, ref_out, c.rows, c.cols, c.round, c.cap, nullptr, 1));
+        const auto want = download(ref_out, c.rows);
+        dec::Tasks single;
+        single.add_int8_w32(c_d, s_d, x, single_out, c.rows, c.cols, c.round, c.cap);
+        dec::project(single, nullptr);
+        check(identical(want, download(single_out, c.rows)), "decode int8_w32 projection differs");
+        mixed_tasks.add_int8_w32(c_d, s_d, x, fused_out, c.rows, c.cols, c.round, c.cap);
+        mixed_expected.push_back({fused_out, want});
+    }
+    const auto* bf_x = upload<bf16_t>(arena, encoded(noise(2304, seed++, 1.f)));
+    const auto* bf_w = upload<bf16_t>(arena, encoded(noise(384 * 2304, seed++, .05f)));
+    auto* bf_ref = buffer<float>(arena, 384);
+    auto* bf_fused = buffer<float>(arena, 384);
+    hip(gpu_ops::linear(bf_x, bf_w, bf_ref, 384, 2304, true, 0, nullptr, 1));
+    mixed_tasks.add(bf_w, bf_x, bf_fused, 384, 2304, true, 0);
+    mixed_expected.push_back({bf_fused, download(bf_ref, 384)});
+    dec::project(mixed_tasks, nullptr);
+    for (const auto& [out, want] : mixed_expected)
+        check(identical(want, download(out, want.size())), "fused mixed bf16/int8_w32 decode projections differ");
 }
 
 void decode_attention_state(gpu::GpuArena& arena) {
@@ -1140,6 +1344,8 @@ void flash_bias_rounding(gpu::GpuArena& arena) {
 void batched_kernels(const HostCheckpoint& host) {
     auto arena = require(gpu::GpuArena::create(0, std::size_t{1024} << 20));
     linear_batches(arena);
+    linear_int8_w32_batches(arena);
+    controller_int8_w32_batches(arena);
     conv_batches(arena);
     route_batches(arena);
     grouped_experts(host, arena);

@@ -7,7 +7,9 @@
 namespace shelf::inkling2::gpu_ops {
 
 struct Controller {
-    const bf16_t *down, *gain, *forget, *norm;
+    const bf16_t *down = nullptr, *gain = nullptr, *forget = nullptr, *norm = nullptr;
+    const std::int8_t *down_codes = nullptr, *gain_codes = nullptr, *forget_codes = nullptr;
+    const fp16_t *down_scales = nullptr, *gain_scales = nullptr, *forget_scales = nullptr;
 };
 
 struct Packed {
@@ -75,6 +77,9 @@ hipError_t blend(float* dest, const float* message, Controller weights, bf16_t* 
                  bf16_t* out, int width, float eps, hipStream_t stream, int batch = 1);
 hipError_t linear(const bf16_t* x, const bf16_t* w, float* out, int rows, int cols, bool round,
                    float softcap, hipStream_t stream, int batch);
+hipError_t linear_int8_w32(const bf16_t* x, const std::int8_t* codes, const fp16_t* scales,
+                           float* out, int rows, int cols, bool round, float softcap,
+                           hipStream_t stream, int batch);
 void embed(const bf16_t* table, const std::uint32_t* tokens, const bf16_t* norm, float* out,
            int width, float eps, hipStream_t stream, int batch);
 void embed_int8_w32(const std::int8_t* codes, const fp16_t* scales, const std::uint32_t* tokens,

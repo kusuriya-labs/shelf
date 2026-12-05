@@ -197,9 +197,65 @@ __device__ float row_dot(const bf16_t* w, const bf16_t* x, int iters, int lane) 
     return acc;
 }
 
+__device__ float row_dot_int8_chunk(uint2 wv, uint4 xv, float s) {
+    auto i8 = [](unsigned word, unsigned shift) -> float {
+        return static_cast<float>(static_cast<std::int8_t>((word >> shift) & 0xFFu));
+    };
+    float d = i8(wv.x, 0u) * lo(xv.x);
+    d += i8(wv.x, 8u) * hi(xv.x);
+    d += i8(wv.x, 16u) * lo(xv.y);
+    d += i8(wv.x, 24u) * hi(xv.y);
+    d += i8(wv.y, 0u) * lo(xv.z);
+    d += i8(wv.y, 8u) * hi(xv.z);
+    d += i8(wv.y, 16u) * lo(xv.w);
+    d += i8(wv.y, 24u) * hi(xv.w);
+    return d * s;
+}
+
+__device__ float row_dot_int8_w32(const std::int8_t* codes, const fp16_t* scales,
+                                    const bf16_t* x, int iters, int lane) {
+    float acc = 0.f;
+    const int scale_lane = lane >> 2;
+    int i = 0;
+    for (; i + 4 <= iters; i += 4) {
+        uint2 wv[4];
+        uint4 xv[4];
+        float sv[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int it = i + u;
+            const int off = (it << 8) + (lane << 3);
+            wv[u] = *reinterpret_cast<const uint2*>(codes + off);
+            xv[u] = *reinterpret_cast<const uint4*>(x + off);
+            sv[u] = static_cast<float>(scales[(it << 3) + scale_lane].value);
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) acc += row_dot_int8_chunk(wv[u], xv[u], sv[u]);
+    }
+    for (; i < iters; ++i) {
+        const int off = (i << 8) + (lane << 3);
+        const uint2 wv = *reinterpret_cast<const uint2*>(codes + off);
+        const uint4 xv = *reinterpret_cast<const uint4*>(x + off);
+        const float sv = static_cast<float>(scales[(i << 3) + scale_lane].value);
+        acc += row_dot_int8_chunk(wv, xv, sv);
+    }
+    #pragma unroll
+    for (int step = 16; step; step >>= 1) acc += __shfl_down(acc, step, 32);
+    return acc;
+}
+
 __device__ float strided_dot(const bf16_t* w, const bf16_t* x, int cols, int lane, float (*scratch)[threads]) {
     float dot = 0;
     for (int i = lane; i < cols; i += threads) dot += value(x[i]) * value(w[i]);
+    return sum128(dot, scratch, lane);
+}
+
+__device__ float strided_dot_int8_w32(const std::int8_t* codes, const fp16_t* scales, const bf16_t* x,
+                                        int cols, int lane, float (*scratch)[threads]) {
+    float dot = 0;
+    for (int i = lane; i < cols; i += threads) {
+        dot += value(x[i]) * (static_cast<float>(codes[i]) * static_cast<float>(scales[i >> 5].value));
+    }
     return sum128(dot, scratch, lane);
 }
 
@@ -207,9 +263,57 @@ __global__ __launch_bounds__(threads) void inkling2_dec_down(Streams streams) {
     __shared__ float scratch[1][threads];
     const Stream s = streams.item[blockIdx.x / gate_rank];
     const int row = blockIdx.x % gate_rank;
-    const float dot = strided_dot(s.controller.down + static_cast<std::size_t>(row) * 2 * hidden, s.pair,
-                                  2 * hidden, threadIdx.x, scratch);
+    const float dot = s.controller.down_codes
+        ? strided_dot_int8_w32(s.controller.down_codes + static_cast<std::size_t>(row) * 2 * hidden,
+                               s.controller.down_scales + static_cast<std::size_t>(row) * (2 * hidden / 32),
+                               s.pair, 2 * hidden, threadIdx.x, scratch)
+        : strided_dot(s.controller.down + static_cast<std::size_t>(row) * 2 * hidden, s.pair,
+                      2 * hidden, threadIdx.x, scratch);
     if (!threadIdx.x) s.rank[row] = bf(dot);
+}
+
+__device__ float rank_dot_64_bf16(const bf16_t* w, const float* rank) {
+    float acc = 0.f;
+    #pragma unroll
+    for (int j = 0; j < gate_rank; j += 8) {
+        const uint4 v = *reinterpret_cast<const uint4*>(w + j);
+        acc += rank[j] * lo(v.x);
+        acc += rank[j + 1] * hi(v.x);
+        acc += rank[j + 2] * lo(v.y);
+        acc += rank[j + 3] * hi(v.y);
+        acc += rank[j + 4] * lo(v.z);
+        acc += rank[j + 5] * hi(v.z);
+        acc += rank[j + 6] * lo(v.w);
+        acc += rank[j + 7] * hi(v.w);
+    }
+    return acc;
+}
+
+__device__ float rank_dot_16_i8(uint4 v, const float* rank) {
+    const unsigned words[4] = {v.x, v.y, v.z, v.w};
+    float acc = 0.f;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const unsigned word = words[w];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const std::int8_t q = static_cast<std::int8_t>((word >> (8 * b)) & 0xFFu);
+            acc += rank[w * 4 + b] * static_cast<float>(q);
+        }
+    }
+    return acc;
+}
+
+__device__ float rank_dot_64_int8_w32(const std::int8_t* codes, const fp16_t* scales, const float* rank) {
+    const uint4 c0 = *reinterpret_cast<const uint4*>(codes);
+    const uint4 c1 = *reinterpret_cast<const uint4*>(codes + 16);
+    const uint4 c2 = *reinterpret_cast<const uint4*>(codes + 32);
+    const uint4 c3 = *reinterpret_cast<const uint4*>(codes + 48);
+    const float s0 = static_cast<float>(scales[0].value);
+    const float s1 = static_cast<float>(scales[1].value);
+    const float d0 = rank_dot_16_i8(c0, rank) + rank_dot_16_i8(c1, rank + 16);
+    const float d1 = rank_dot_16_i8(c2, rank + 32) + rank_dot_16_i8(c3, rank + 48);
+    return d0 * s0 + d1 * s1;
 }
 
 __global__ __launch_bounds__(blend_threads) void inkling2_dec_blend(Streams streams, float eps, int width) {
@@ -221,30 +325,14 @@ __global__ __launch_bounds__(blend_threads) void inkling2_dec_blend(Streams stre
     #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const int i = t + e * blend_threads;
-        const bf16_t* g = s.controller.gain + static_cast<std::size_t>(i) * gate_rank;
-        const bf16_t* f = s.controller.forget + static_cast<std::size_t>(i) * gate_rank;
-        float gain = 0.f, forget = 0.f;
-        #pragma unroll
-        for (int j = 0; j < gate_rank; j += 8) {
-            const uint4 gv = *reinterpret_cast<const uint4*>(g + j);
-            const uint4 fv = *reinterpret_cast<const uint4*>(f + j);
-            gain += rank[j] * lo(gv.x);
-            gain += rank[j + 1] * hi(gv.x);
-            gain += rank[j + 2] * lo(gv.y);
-            gain += rank[j + 3] * hi(gv.y);
-            gain += rank[j + 4] * lo(gv.z);
-            gain += rank[j + 5] * hi(gv.z);
-            gain += rank[j + 6] * lo(gv.w);
-            gain += rank[j + 7] * hi(gv.w);
-            forget += rank[j] * lo(fv.x);
-            forget += rank[j + 1] * hi(fv.x);
-            forget += rank[j + 2] * lo(fv.y);
-            forget += rank[j + 3] * hi(fv.y);
-            forget += rank[j + 4] * lo(fv.z);
-            forget += rank[j + 5] * hi(fv.z);
-            forget += rank[j + 6] * lo(fv.w);
-            forget += rank[j + 7] * hi(fv.w);
-        }
+        const float gain = s.controller.gain_codes
+            ? rank_dot_64_int8_w32(s.controller.gain_codes + static_cast<std::size_t>(i) * gate_rank,
+                                   s.controller.gain_scales + static_cast<std::size_t>(i) * 2, rank)
+            : rank_dot_64_bf16(s.controller.gain + static_cast<std::size_t>(i) * gate_rank, rank);
+        const float forget = s.controller.forget_codes
+            ? rank_dot_64_int8_w32(s.controller.forget_codes + static_cast<std::size_t>(i) * gate_rank,
+                                   s.controller.forget_scales + static_cast<std::size_t>(i) * 2, rank)
+            : rank_dot_64_bf16(s.controller.forget + static_cast<std::size_t>(i) * gate_rank, rank);
         dest[i] = (1.f - tanhf(forget)) * s.mixed[i] + tanhf(gain) * s.message[i];
     }
     __syncthreads();
@@ -268,12 +356,20 @@ __global__ __launch_bounds__(256) void inkling2_dec_proj(Tasks tasks) {
     int block = blockIdx.x, index = 0;
     while (index + 1 < tasks.count && block >= tasks.item[index].blocks) block -= tasks.item[index++].blocks;
     const Task t = tasks.item[index];
-    if (t.rows < exact_rows_min) {
+    if (t.rows < exact_rows_min || (t.cols & 255) != 0) {
         const int half = threadIdx.x / threads, lane = threadIdx.x % threads, row = block * 2 + half;
         float dot = 0;
         if (row < t.rows) {
-            const bf16_t* w = t.weight + static_cast<std::size_t>(row) * t.cols;
-            for (int i = lane; i < t.cols; i += threads) dot += value(t.x[i]) * value(w[i]);
+            if (t.codes) {
+                const std::int8_t* wc = t.codes + static_cast<std::size_t>(row) * t.cols;
+                const fp16_t* ws = t.scales + static_cast<std::size_t>(row) * (t.cols >> 5);
+                for (int i = lane; i < t.cols; i += threads) {
+                    dot += value(t.x[i]) * (static_cast<float>(wc[i]) * static_cast<float>(ws[i >> 5].value));
+                }
+            } else {
+                const bf16_t* w = t.weight + static_cast<std::size_t>(row) * t.cols;
+                for (int i = lane; i < t.cols; i += threads) dot += value(t.x[i]) * value(w[i]);
+            }
         }
         dot = sum128(dot, scratch[half], lane);
         if (!lane && row < t.rows) t.out[row] = epilogue(dot, t.cap, t.round);
@@ -281,7 +377,10 @@ __global__ __launch_bounds__(256) void inkling2_dec_proj(Tasks tasks) {
     }
     const int row = block * rows_per_block + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= t.rows) return;
-    const float dot = row_dot(t.weight + static_cast<std::size_t>(row) * t.cols, t.x, t.cols >> 8, lane);
+    const float dot = t.codes
+        ? row_dot_int8_w32(t.codes + static_cast<std::size_t>(row) * t.cols,
+                           t.scales + static_cast<std::size_t>(row) * (t.cols >> 5), t.x, t.cols >> 8, lane)
+        : row_dot(t.weight + static_cast<std::size_t>(row) * t.cols, t.x, t.cols >> 8, lane);
     if (!lane) t.out[row] = epilogue(dot, t.cap, t.round);
 }
 
@@ -697,7 +796,16 @@ bool supports(const Config& c) {
 
 void Tasks::add(const bf16_t* weight, const bf16_t* x, float* out, int rows, int cols, bool round, float cap) {
     item[count++] = {weight, x, out, rows, cols,
-                     rows < exact_rows_min ? (rows + 1) / 2 : static_cast<int>(blocks_for(rows)), cap, round};
+                     rows < exact_rows_min ? (rows + 1) / 2 : static_cast<int>(blocks_for(rows)), cap, round,
+                     nullptr, nullptr};
+}
+
+void Tasks::add_int8_w32(const std::int8_t* codes, const fp16_t* scales, const bf16_t* x, float* out,
+                         int rows, int cols, bool round, float cap) {
+    const int blocks = (rows < exact_rows_min || (cols & 255) != 0)
+        ? (rows + 1) / 2
+        : static_cast<int>(blocks_for(rows));
+    item[count++] = {nullptr, x, out, rows, cols, blocks, cap, round, codes, scales};
 }
 
 void mix(const float* stack, int rows, int stride, const float* addend, const Streams& streams,

@@ -116,14 +116,24 @@ __global__ void inkling2_blend(float* dest, const float* message, Controller w,
     message += offset;
     out += offset;
     rank += blockIdx.x * Config::gate_rank;
+    const bool gain_i8 = w.gain_codes != nullptr;
+    const bool forget_i8 = w.forget_codes != nullptr;
     for (int i = threadIdx.x; i < d; i += threads) {
         constexpr int r = Config::gate_rank;
-        const auto* g = w.gain + static_cast<std::size_t>(i) * r;
-        const auto* f = w.forget + static_cast<std::size_t>(i) * r;
+        const std::size_t row = static_cast<std::size_t>(i) * r;
+        const std::size_t srow = static_cast<std::size_t>(i) * (r >> 5);
         float gain = 0, forget = 0;
         for (int j = 0; j < r; ++j) {
-            gain += rank[j] * value(g[j]);
-            forget += rank[j] * value(f[j]);
+            const float gv = gain_i8
+                ? static_cast<float>(w.gain_codes[row + j]) *
+                      static_cast<float>(w.gain_scales[srow + (j >> 5)].value)
+                : value(w.gain[row + j]);
+            const float fv = forget_i8
+                ? static_cast<float>(w.forget_codes[row + j]) *
+                      static_cast<float>(w.forget_scales[srow + (j >> 5)].value)
+                : value(w.forget[row + j]);
+            gain += rank[j] * gv;
+            forget += rank[j] * fv;
         }
         dest[i] = (1.f - tanhf(forget)) * dest[i] + tanhf(gain) * message[i];
     }
@@ -138,6 +148,24 @@ __global__ void inkling2_linear(const bf16_t* x, const bf16_t* w, float* out, in
     x += static_cast<std::size_t>(blockIdx.y) * cols;
     float dot = 0;
     for (int i = threadIdx.x; i < cols; i += threads) dot += value(x[i]) * value(row[i]);
+    dot = sum(dot, scratch);
+    if (threadIdx.x == 0) out[blockIdx.y * rows + blockIdx.x] = cap ? soft(dot, cap) : (round ? bf(dot) : dot);
+}
+
+__global__ void inkling2_linear_int8_w32(const bf16_t* x, const std::int8_t* codes,
+                                        const fp16_t* scales, float* out, int cols,
+                                        int rows, bool round, float cap) {
+    __shared__ float scratch[threads];
+    const std::size_t r = static_cast<std::size_t>(blockIdx.x);
+    const auto* code_row = codes + r * cols;
+    const auto* scale_row = scales + r * (cols >> 5);
+    x += static_cast<std::size_t>(blockIdx.y) * cols;
+    float dot = 0;
+    for (int i = threadIdx.x; i < cols; i += threads) {
+        const float w = static_cast<float>(code_row[i]) *
+                        static_cast<float>(scale_row[i >> 5].value);
+        dot += value(x[i]) * w;
+    }
     dot = sum(dot, scratch);
     if (threadIdx.x == 0) out[blockIdx.y * rows + blockIdx.x] = cap ? soft(dot, cap) : (round ? bf(dot) : dot);
 }
@@ -588,9 +616,25 @@ using Acc = float __attribute__((ext_vector_type(8)));
     return __builtin_bit_cast(Frag, v);
 }
 
-template <bool wide>
-__global__ void inkling2_prefill_projection([[maybe_unused]] const bf16_t* x, [[maybe_unused]] const bf16_t* w, [[maybe_unused]] float* out,
-                                           [[maybe_unused]] int n, [[maybe_unused]] int k, [[maybe_unused]] int batch, [[maybe_unused]] bool round) {
+[[maybe_unused]] __device__ uint4 decode_int8_w32_8(const std::int8_t* codes, const fp16_t* scales,
+                                       std::size_t row, int col, int k) {
+    const auto raw = *reinterpret_cast<const uint2*>(codes + row * k + col);
+    const float s = static_cast<float>(scales[row * (k >> 5) + (col >> 5)].value);
+    auto pack2 = [&](unsigned word, unsigned shift) -> unsigned {
+        const std::int8_t b0 = static_cast<std::int8_t>((word >> shift) & 0xFFu);
+        const std::int8_t b1 = static_cast<std::int8_t>((word >> (shift + 8u)) & 0xFFu);
+        const unsigned h0 = encode(static_cast<float>(b0) * s).data;
+        const unsigned h1 = encode(static_cast<float>(b1) * s).data;
+        return h0 | (h1 << 16);
+    };
+    return uint4{pack2(raw.x, 0u), pack2(raw.x, 16u), pack2(raw.y, 0u), pack2(raw.y, 16u)};
+}
+
+template <bool wide, bool int8_w32 = false>
+__global__ void inkling2_prefill_projection([[maybe_unused]] const bf16_t* x, [[maybe_unused]] const bf16_t* w,
+                                           [[maybe_unused]] const std::int8_t* w_codes, [[maybe_unused]] const fp16_t* w_scales,
+                                           [[maybe_unused]] float* out, [[maybe_unused]] int n, [[maybe_unused]] int k,
+                                           [[maybe_unused]] int batch, [[maybe_unused]] bool round) {
 #if defined(__gfx1201__)
     constexpr int panel = 32, pitch = panel + 8, width = wide ? 64 : 16, height = wide ? 64 : 16;
     constexpr int nthreads = wide ? 128 : 32, wavecols = wide ? 2 : 1, subtiles = wide ? 2 : 1;
@@ -612,8 +656,12 @@ __global__ void inkling2_prefill_projection([[maybe_unused]] const bf16_t* x, [[
         for (int j = 0; j < width * panel / 8; j += nthreads) {
             const int i = j + t, r = i / (panel / 8), c = (i % (panel / 8)) * 8;
             uint4 v{};
-            if (wrow + r < n)
-                v = *reinterpret_cast<const uint4*>(w + static_cast<std::size_t>(wrow + r) * k + base + c);
+            if (wrow + r < n) {
+                if constexpr (int8_w32)
+                    v = decode_int8_w32_8(w_codes, w_scales, static_cast<std::size_t>(wrow + r), base + c, k);
+                else
+                    v = *reinterpret_cast<const uint4*>(w + static_cast<std::size_t>(wrow + r) * k + base + c);
+            }
             *reinterpret_cast<uint4*>(&ws[r][c]) = v;
         }
         __syncthreads();
@@ -656,12 +704,19 @@ __global__ void inkling2_prefill_controller([[maybe_unused]] float* dest, [[mayb
     __shared__ __align__(16) bf16_t gain[width][pitch], forget[width][pitch], ranks[tokens][pitch];
     const int t = threadIdx.x, wave = t / 32, lane = t & 15, half = (t >> 4) & 1;
     const int row = blockIdx.y * tokens, col = blockIdx.x * width;
+    const bool gain_i8 = w.gain_codes != nullptr;
+    const bool forget_i8 = w.forget_codes != nullptr;
     #pragma unroll
     for (int j = 0; j < width * k / 8; j += threads) {
         const int i = j + t, r = i / (k / 8), c = (i % (k / 8)) * 8;
-        const auto offset = (col + r) * k + c;
-        *reinterpret_cast<uint4*>(&gain[r][c]) = *reinterpret_cast<const uint4*>(w.gain + offset);
-        *reinterpret_cast<uint4*>(&forget[r][c]) = *reinterpret_cast<const uint4*>(w.forget + offset);
+        const std::size_t row_idx = static_cast<std::size_t>(col + r);
+        const auto offset = row_idx * k + c;
+        *reinterpret_cast<uint4*>(&gain[r][c]) = gain_i8
+            ? decode_int8_w32_8(w.gain_codes, w.gain_scales, row_idx, c, k)
+            : *reinterpret_cast<const uint4*>(w.gain + offset);
+        *reinterpret_cast<uint4*>(&forget[r][c]) = forget_i8
+            ? decode_int8_w32_8(w.forget_codes, w.forget_scales, row_idx, c, k)
+            : *reinterpret_cast<const uint4*>(w.forget + offset);
     }
     #pragma unroll
     for (int j = 0; j < tokens * k / 4; j += threads) {
@@ -1247,7 +1302,9 @@ void mix(const float* stack, int n, const float* addend, const float* query,
 hipError_t blend(float* dest, const float* message, Controller w, bf16_t* pair, float* rank,
                  bf16_t* out, int d, float eps, hipStream_t s, int batch) {
     inkling2_pair<<<dim3(2, batch), threads, 0, s>>>(dest, message, pair, d);
-    const auto status = linear(pair, w.down, rank, Config::gate_rank, 2 * d, true, 0, s, batch);
+    const auto status = w.down_codes
+        ? linear_int8_w32(pair, w.down_codes, w.down_scales, rank, Config::gate_rank, 2 * d, true, 0, s, batch)
+        : linear(pair, w.down, rank, Config::gate_rank, 2 * d, true, 0, s, batch);
     if (status != hipSuccess) return status;
     if (batch >= 128 && d % 64 == 0) {
         inkling2_prefill_controller<<<dim3(d / 64, (batch + 31) / 32), threads, 0, s>>>(
@@ -1264,10 +1321,10 @@ hipError_t linear(const bf16_t* x, const bf16_t* w, float* out, int rows, int co
     if (batch >= 128 && cols % 32 == 0 && !softcap) {
         if (rows >= 128)
             inkling2_prefill_projection<true><<<dim3((rows + 63) / 64, (batch + 63) / 64), 128, 0, s>>>(
-                x, w, out, rows, cols, batch, round);
+                x, w, nullptr, nullptr, out, rows, cols, batch, round);
         else
             inkling2_prefill_projection<false><<<dim3((rows + 15) / 16, (batch + 15) / 16), 32, 0, s>>>(
-                x, w, out, rows, cols, batch, round);
+                x, w, nullptr, nullptr, out, rows, cols, batch, round);
         return hipGetLastError();
     }
     if (cols % 8 != 0 || (batch < 16 && rows < 128)) {
@@ -1281,6 +1338,25 @@ hipError_t linear(const bf16_t* x, const bf16_t* w, float* out, int rows, int co
                                                  batch, rows, cols, cols, rows, s);
     if (status != hipSuccess || (!round && !softcap)) return status;
     inkling2_projection_epilogue<<<grid(batch * rows), threads, 0, s>>>(out, batch * rows, softcap);
+    return hipGetLastError();
+}
+
+hipError_t linear_int8_w32(const bf16_t* x, const std::int8_t* codes, const fp16_t* scales,
+                           float* out, int rows, int cols, bool round, float softcap,
+                           hipStream_t s, int batch) {
+    if (!x || !codes || !scales || !out || rows <= 0 || cols <= 0 || (cols % 32) != 0 || batch <= 0)
+        return hipErrorInvalidValue;
+    if (batch >= 16 && !softcap) {
+        if (rows >= 128 && batch >= 32)
+            inkling2_prefill_projection<true, true><<<dim3((rows + 63) / 64, (batch + 63) / 64), 128, 0, s>>>(
+                x, nullptr, codes, scales, out, rows, cols, batch, round);
+        else
+            inkling2_prefill_projection<false, true><<<dim3((rows + 15) / 16, (batch + 15) / 16), 32, 0, s>>>(
+                x, nullptr, codes, scales, out, rows, cols, batch, round);
+        return hipGetLastError();
+    }
+    inkling2_linear_int8_w32<<<dim3(rows, batch), threads, 0, s>>>(
+        x, codes, scales, out, cols, rows, round, softcap);
     return hipGetLastError();
 }
 

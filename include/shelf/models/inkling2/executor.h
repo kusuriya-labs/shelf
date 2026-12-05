@@ -27,6 +27,8 @@ private:
         const float *mlp_query, *attn_message, *kv_message, *router_bias;
         std::array<const bf16_t*, 3> attn_norm;
         const bf16_t *mlp_norm, *q, *k, *v, *r, *gate, *sink, *o;
+        const std::int8_t* gate_codes = nullptr;
+        const fp16_t* gate_scales = nullptr;
         const bf16_t *q_scale, *r_scale, *relative, *attn_conv, *mlp_conv;
         const bf16_t *k_conv, *v_conv, *k_taps, *v_taps, *router;
         std::array<gpu_ops::Controller, 4> controllers;
