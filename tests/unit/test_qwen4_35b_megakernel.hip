@@ -13,7 +13,10 @@
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/gdn_spec_history.h>
+#include <shelf/runtime/spec_verify_options.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
@@ -809,6 +812,47 @@ void test_eligibility_contract() {
     }
 
     unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
+
+    {
+        int dummy = 1;
+        auto* fake_bf16 = reinterpret_cast<shelf::bf16_t*>(&dummy);
+        auto* fake_u32 = reinterpret_cast<uint32_t*>(&dummy);
+        auto* fake_f32 = reinterpret_cast<float*>(&dummy);
+
+        shelf::execution::HostExecutionContext vctx{};
+        vctx.role = rt::ExecutionRole::Verify;
+        vctx.actual_rows = 3u;
+        vctx.num_requests = 1u;
+        vctx.num_decode_requests = 0u;
+        vctx.num_verify_requests = 1u;
+        vctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
+        vctx.spec.gdn_compact.defer_state_store = 1u;
+        vctx.spec.gdn_compact.delta = fake_f32;
+        vctx.spec.gdn_compact.k = fake_f32;
+        vctx.spec.gdn_compact.a = fake_f32;
+        vctx.spec.gdn_spec_history.conv_history = fake_bf16;
+        vctx.spec.gdn_spec_history.capture_rows = 2u;
+        vctx.spec.ple_conv_history.store = fake_bf16;
+        vctx.spec.ple_conv_history.rows = 3u;
+        vctx.spec.qsa_spec_history.partial = fake_bf16;
+        vctx.spec.qsa_spec_history.counts = fake_u32;
+        vctx.spec.qsa_spec_history.rows = 3u;
+        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx),
+              "verify M=3 defer=1 accepted");
+
+        setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", "0", 1);
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx),
+              "verify env=0 disables verify megakernel");
+        unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
+
+        vctx.actual_rows = 9u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify M=9 rejected");
+        vctx.actual_rows = 3u;
+        vctx.spec.gdn_compact.defer_state_store = 0u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx),
+              "verify defer_state_store=0 rejected");
+    }
 }
 
 void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
@@ -2871,25 +2915,16 @@ void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
     unsetenv("SHELF_QWEN35_PERF_STATS");
 }
 
-void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
-    constexpr uint32_t kVocab = 4096u;
-    constexpr uint32_t kMaxSeq = 128u;
-    constexpr uint32_t kPageTokens = 16u;
-    constexpr uint32_t kPages = kMaxSeq / kPageTokens;
-    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
-
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
-    check(arena_res.ok(), "hybrid hc arena");
-    if (!arena_res.ok()) return;
-    shelf::gpu::GpuArena arena = arena_res.release();
-
-    q4::Qwen4ExpRankWeights weights;
-    std::mt19937 rng(777u);
-    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+void apply_hybrid_hc_bf16_int8_w32_weights(
+    shelf::gpu::GpuArena& arena,
+    const shelf::qwen4::Qwen4TextConfig& cfg,
+    q4::Qwen4ExpRankWeights& weights,
+    std::mt19937& rng,
+    float bf16_scale = 0.004f) {
     const uint32_t W = cfg.hc_count * cfg.hidden_size;
     const uint32_t L = cfg.hc_lowrank;
-    const auto hc_bf_dn = make_bf16_matrix_gpu(arena, L, W, rng, 0.004f);
-    const auto hc_bf_up = make_bf16_matrix_gpu(arena, W, L, rng, 0.004f);
+    const auto hc_bf_dn = make_bf16_matrix_gpu(arena, L, W, rng, bf16_scale);
+    const auto hc_bf_up = make_bf16_matrix_gpu(arena, W, L, rng, bf16_scale);
     auto make_scaled_int8_w32 = [&](uint32_t rows, uint32_t cols) {
         shelf::weights::MatrixWeight w;
         w.quant_spec = shelf::quantization::QuantSpecId::BF16_V1;
@@ -2925,6 +2960,24 @@ void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
     }
     weights.mixer.input_mix_down = hc_i8_dn;
     weights.mixer.input_mix_up = hc_i8_up;
+}
+
+void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = kMaxSeq / kPageTokens;
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "hybrid hc arena");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(777u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+    apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng);
 
     shelf::qwen4::Qwen4LowerOptions lopts;
     lopts.max_context_tokens = kMaxSeq;
@@ -3048,6 +3101,366 @@ void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
     unsetenv("SHELF_QWEN35_PERF_STATS");
 }
 
+
+void run_verify_parity_suite(const char* tag,
+                             uint32_t m_rows,
+                             shelf::kernel::KVCacheDType kv_dtype,
+                             shelf::kernel::RotG4KVCacheFormat rot_fmt,
+                             hipStream_t stream,
+                             bool hybrid_hc = false,
+                             uint32_t prefill_len = 4u) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = kMaxSeq / kPageTokens;
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "verify GpuArena::create");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(700u + m_rows * 17u + static_cast<uint32_t>(kv_dtype) +
+                     (hybrid_hc ? 97u : 0u) + prefill_len * 3u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+    if (hybrid_hc) {
+        apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng, 0.0005f);
+    }
+
+    shelf::qwen4::Qwen4LowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "verify lower_qwen4_to_primitives");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const uint32_t gdn_layers = static_cast<uint32_t>(gdn_layout.num_gdn_states);
+    const uint32_t capture_rows = m_rows - 1u;
+    const uint32_t ple_elems = m_rows * 3u * 8192u;
+    const uint32_t gdn_conv_stride = 3u * gdn_layout.conv_history_stride;
+    const uint32_t gdn_conv_elems = gdn_layers * capture_rows * gdn_conv_stride;
+    const uint32_t compact_delta_stride = m_rows * 32u * 128u;
+    const uint32_t compact_k_stride = m_rows * 32u * 128u;
+    const uint32_t compact_a_stride = m_rows * 32u;
+    const uint32_t qsa_partial_stride = m_rows * 4u * 128u;
+    const uint32_t qsa_count_stride = m_rows * 2u;
+
+    struct VerifyRunResult {
+        std::vector<float> logits;
+        std::vector<uint16_t> ple_hist;
+        std::vector<uint16_t> gdn_conv_hist;
+        std::vector<float> compact_delta;
+        std::vector<float> compact_k;
+        std::vector<float> compact_a;
+        std::vector<uint16_t> qsa_partial;
+        std::vector<uint32_t> qsa_counts;
+        std::vector<float> gdn_rec_before;
+        std::vector<float> gdn_rec_after;
+        uint64_t launches = 0u;
+    };
+
+    auto run_once = [&](bool enable_mega, VerifyRunResult& out) {
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
+
+        auto slots = st::SequenceSlotPool::create(arena, 2u, kPages);
+        auto gdn = st::GdnStatePool::create(arena, 2u, gdn_layout);
+        auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 10u, 2u, 256u, kv_dtype, rot_fmt);
+        auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(slots.ok() && gdn.ok() && kv.ok() && seq.ok(), "verify state pools");
+
+        q35::ExecutorModelInput input;
+        input.model.geometry.hidden_size = cfg.hidden_size;
+        input.model.geometry.vocab_size = cfg.vocab_size;
+        input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
+        input.model.embed_tokens = &weights.embed_tokens;
+        input.lowered = lowered.value();
+        input.uses_qsa_state = true;
+        input.qsa_layers = 10u;
+        input.qsa_head_dim = 128u;
+        input.qsa_max_blocks = (kMaxSeq + 3u) / 4u;
+        input.qsa_compress_ratio = 4u;
+        input.uses_ple_conv_state = true;
+        input.ple_conv_layers = 1u;
+        input.ple_conv_channels = 4u * 2048u;
+
+        q35::ExecutorConfig ec;
+        apply_qwen4_config(ec, cfg, weights);
+        ec.max_batch_rows = 8u;
+        ec.max_scheduled_requests = 1u;
+        ec.max_scheduled_output_rows = 8u;
+        ec.max_context_tokens = kMaxSeq;
+        ec.external_hidden_input = true;
+        ec.external_hidden_width = 2048u;
+
+        auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                           kv.value(), arena, ec);
+        check(ex_res.ok(), "verify create_executor");
+        q35::Executor ex = ex_res.release();
+        ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& ext) {
+            ext.resize(static_cast<size_t>(b.num_tokens) * 2048u);
+            for (uint32_t r = 0u; r < b.num_tokens; ++r) {
+                const int32_t tok = b.token_ids[r];
+                for (uint32_t c = 0u; c < 2048u; ++c) {
+                    const float v = 0.01f * std::sin(0.013f * float((tok * 17 + c) % 251));
+                    ext[static_cast<size_t>(r) * 2048u + c] = shelf::bf16_t{shelf::f32_to_bf16_rne(v)};
+                }
+            }
+            return shelf::Status::make_ok();
+        };
+
+        std::vector<rt::ScheduledRequest> reqs;
+        for (uint32_t off = 0u; off < prefill_len; off += ec.max_batch_rows) {
+            const uint32_t chunk = std::min(ec.max_batch_rows, prefill_len - off);
+            std::vector<int32_t> chunk_toks;
+            chunk_toks.reserve(chunk);
+            for (uint32_t i = 0u; i < chunk; ++i) {
+                chunk_toks.push_back(static_cast<int32_t>(11u + (off + i) * 19u));
+            }
+            auto pr = q35::execute_batch(ex, make_batch(seq.value(), reqs, chunk_toks), stream);
+            if (!pr.ok()) {
+                std::fprintf(stderr, "verify prefill err (mega=%d hybrid=%d off=%u): %s\n",
+                             int(enable_mega), int(hybrid_hc), off, pr.status().message().c_str());
+            }
+            check(pr.ok(), "verify prefill");
+        }
+        check(q35::execute_batch(ex, make_batch(seq.value(), reqs, {105}), stream).ok(),
+              "verify decode warmup");
+        check(hipStreamSynchronize(stream) == hipSuccess, "verify warmup sync");
+
+        const auto gdn_dev = gdn.value().device_view();
+        const size_t rec_floats = gdn_dev.recurrent_slot_stride;
+        const uint32_t slot_id = seq.value().request_handle().slot;
+        const float* rec_ptr = gdn_dev.recurrent_base +
+            static_cast<size_t>(slot_id) * gdn_dev.recurrent_slot_stride;
+        out.gdn_rec_before.resize(rec_floats);
+        check(hipMemcpy(out.gdn_rec_before.data(), rec_ptr, rec_floats * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess, "copy gdn rec before");
+
+        auto ple_buf = upload_tensor<uint16_t>(
+            arena, {ple_elems}, std::vector<uint16_t>(ple_elems, 0u)).release();
+        auto gdn_hist_res = q35::create_gdn_spec_history(arena, gdn.value(), capture_rows, false);
+        check(gdn_hist_res.ok(), "create_gdn_spec_history");
+        auto gdn_hist = gdn_hist_res.release();
+        auto compact_res = q35::create_gdn_compact_log(arena, gdn_dev, m_rows);
+        check(compact_res.ok(), "create_gdn_compact_log");
+        auto compact_view = compact_res.release();
+        compact_view.defer_state_store = 1u;
+        auto qsa_p_buf = upload_tensor<uint16_t>(
+            arena, {10u * qsa_partial_stride},
+            std::vector<uint16_t>(10u * qsa_partial_stride, 0u)).release();
+        auto qsa_c_buf = upload_tensor<uint32_t>(
+            arena, {10u * qsa_count_stride},
+            std::vector<uint32_t>(10u * qsa_count_stride, 0u)).release();
+
+        q35::SpecVerifyStateView view;
+        view.gdn_history = q35::gdn_spec_history_view(gdn_hist, capture_rows);
+        view.gdn_compact = compact_view;
+        view.qsa_history.partial = qsa_p_buf.data<shelf::bf16_t>();
+        view.qsa_history.counts = qsa_c_buf.data<uint32_t>();
+        view.qsa_history.rows = m_rows;
+        view.qsa_history.partial_state_stride = qsa_partial_stride;
+        view.qsa_history.count_state_stride = qsa_count_stride;
+        view.ple_history.store = ple_buf.data<shelf::bf16_t>();
+        view.ple_history.rows = m_rows;
+        view.ple_history.state_stride = ple_elems;
+        q35::ExecuteBatchOptions opts = q35::make_verify_options(view, false);
+
+        std::vector<int32_t> vtokens;
+        for (uint32_t m = 0u; m < m_rows; ++m) vtokens.push_back(static_cast<int32_t>(210 + m * 13u));
+
+        rt::ScheduledRequest vreq;
+        vreq.sequence = &seq.value();
+        vreq.handle = seq.value().request_handle();
+        vreq.execution_class = rt::ExecutionClass::SPEC_VERIFY;
+        vreq.token_begin = 0u;
+        vreq.num_tokens = m_rows;
+        vreq.prefix_tokens = seq.value().position;
+        vreq.compute_logits = true;
+        vreq.sample = true;
+        vreq.sampling.temperature = 0.0f;
+        vreq.num_output_rows = m_rows;
+        reqs.assign(1u, vreq);
+
+        rt::ScheduledBatch vbatch;
+        vbatch.token_ids = vtokens.data();
+        vbatch.token_ids_location = rt::TokenIdsLocation::Host;
+        vbatch.requests = reqs;
+        vbatch.num_tokens = m_rows;
+        vbatch.num_requests = 1u;
+        vbatch.num_decode_requests = 0u;
+        vbatch.num_verify_requests = 1u;
+        vbatch.num_prefill_requests = 0u;
+        vbatch.speculative_verify = true;
+
+        shelf::execution::perf_stats_reset();
+        auto vr = q35::execute_batch(ex, vbatch, stream, opts);
+        if (!vr.ok()) {
+            std::fprintf(stderr, "verify err (mega=%d): %s\n",
+                         int(enable_mega), vr.status().message().c_str());
+        }
+        check(vr.ok(), "verify execute_batch");
+        check(hipStreamSynchronize(stream) == hipSuccess, "verify sync");
+        out.launches = shelf::execution::perf_stats_instance().physical_kernel_launches;
+
+        if (vr.ok()) {
+            out.logits.resize(static_cast<size_t>(m_rows) * kVocab);
+            check(hipMemcpy(out.logits.data(), vr.value().logits.data(),
+                            out.logits.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                  "copy verify logits");
+        }
+        out.ple_hist.resize(ple_elems);
+        check(hipMemcpy(out.ple_hist.data(), ple_buf.data(), ple_elems * sizeof(uint16_t),
+                        hipMemcpyDeviceToHost) == hipSuccess, "copy ple_hist");
+        out.gdn_conv_hist.resize(gdn_conv_elems);
+        check(hipMemcpy(out.gdn_conv_hist.data(), gdn_hist.conv.data(),
+                        gdn_conv_elems * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
+              "copy gdn_conv_hist");
+        out.compact_delta.resize(gdn_layers * compact_delta_stride);
+        check(hipMemcpy(out.compact_delta.data(), compact_view.delta,
+                        out.compact_delta.size() * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess, "copy compact_delta");
+        out.compact_k.resize(gdn_layers * compact_k_stride);
+        check(hipMemcpy(out.compact_k.data(), compact_view.k,
+                        out.compact_k.size() * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess, "copy compact_k");
+        out.compact_a.resize(gdn_layers * compact_a_stride);
+        check(hipMemcpy(out.compact_a.data(), compact_view.a,
+                        out.compact_a.size() * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess, "copy compact_a");
+        out.qsa_partial.resize(10u * qsa_partial_stride);
+        check(hipMemcpy(out.qsa_partial.data(), qsa_p_buf.data(),
+                        out.qsa_partial.size() * sizeof(uint16_t),
+                        hipMemcpyDeviceToHost) == hipSuccess, "copy qsa_partial");
+        out.qsa_counts.resize(10u * qsa_count_stride);
+        check(hipMemcpy(out.qsa_counts.data(), qsa_c_buf.data(),
+                        out.qsa_counts.size() * sizeof(uint32_t),
+                        hipMemcpyDeviceToHost) == hipSuccess, "copy qsa_counts");
+        out.gdn_rec_after.resize(rec_floats);
+        check(hipMemcpy(out.gdn_rec_after.data(), rec_ptr, rec_floats * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess, "copy gdn rec after");
+
+        (void)q35::shutdown_gdn_spec_history(gdn_hist);
+
+        (void)st::release_paged_sequence_state(seq.value(), stream);
+        (void)q35::executor_shutdown(ex);
+        unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+        unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
+        unsetenv("SHELF_QWEN35_PERF_STATS");
+    };
+
+    VerifyRunResult ref_res, mega_res;
+    run_once(false, ref_res);
+    run_once(true, mega_res);
+
+    std::printf("[%s M=%u] launches std=%llu mega=%llu\n", tag, m_rows,
+                static_cast<unsigned long long>(ref_res.launches),
+                static_cast<unsigned long long>(mega_res.launches));
+    check(ref_res.launches > 500u, "verify ref launches > 500");
+    check(mega_res.launches > 0u && mega_res.launches <= 8u, "verify mega launches <= 8");
+    check(mega_res.gdn_rec_before == mega_res.gdn_rec_after,
+          "verify mega defers GDN recurrent state writeback");
+
+    const bool have_logits =
+        ref_res.logits.size() == static_cast<size_t>(m_rows) * kVocab &&
+        mega_res.logits.size() == static_cast<size_t>(m_rows) * kVocab;
+    check(have_logits, "verify logits size");
+    if (have_logits) {
+        for (uint32_t m = 0u; m < m_rows; ++m) {
+            double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+            uint32_t arg_ref = 0u, arg_mega = 0u;
+            bool finite = true;
+            const size_t base = static_cast<size_t>(m) * kVocab;
+            for (size_t i = 0u; i < kVocab; ++i) {
+                const float a = ref_res.logits[base + i];
+                const float b = mega_res.logits[base + i];
+                if (!std::isfinite(a) || !std::isfinite(b)) finite = false;
+                max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+                dot += double(a) * double(b);
+                na += double(a) * double(a);
+                nb += double(b) * double(b);
+                if (a > ref_res.logits[base + arg_ref]) arg_ref = static_cast<uint32_t>(i);
+                if (b > mega_res.logits[base + arg_mega]) arg_mega = static_cast<uint32_t>(i);
+            }
+            const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+            std::printf("[%s M=%u row=%u logits] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
+                        tag, m_rows, m, cos_sim, max_abs, arg_ref, arg_mega);
+            check(finite && cos_sim >= 0.9998 && max_abs <= 0.03 && arg_ref == arg_mega,
+                  "verify logits row match");
+        }
+    }
+
+    auto check_bf16_vec = [&](const char* name, const std::vector<uint16_t>& a_v,
+                              const std::vector<uint16_t>& b_v, double min_cos, double max_diff_ok) {
+        double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+        for (size_t i = 0u; i < a_v.size(); ++i) {
+            const float a = __bfloat162float(__ushort_as_bfloat16(a_v[i]));
+            const float b = __bfloat162float(__ushort_as_bfloat16(b_v[i]));
+            max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+            dot += double(a) * double(b);
+            na += double(a) * double(a);
+            nb += double(b) * double(b);
+        }
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+        std::printf("[%s M=%u %s] cos=%.7f max_abs=%.6f\n", tag, m_rows, name, cos_sim, max_abs);
+        check(cos_sim >= min_cos && max_abs <= max_diff_ok, name);
+    };
+    auto check_f32_vec = [&](const char* name, const std::vector<float>& a_v,
+                             const std::vector<float>& b_v, double min_cos, double max_diff_ok) {
+        double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+        for (size_t i = 0u; i < a_v.size(); ++i) {
+            const double a = double(a_v[i]), b = double(b_v[i]);
+            max_abs = std::max(max_abs, std::abs(a - b));
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+        }
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+        std::printf("[%s M=%u %s] cos=%.7f max_abs=%.6f\n", tag, m_rows, name, cos_sim, max_abs);
+        check(cos_sim >= min_cos && max_abs <= max_diff_ok, name);
+    };
+    check_bf16_vec("ple_conv_history", ref_res.ple_hist, mega_res.ple_hist, 0.9998, 0.05);
+    check_bf16_vec("gdn_conv_history", ref_res.gdn_conv_hist, mega_res.gdn_conv_hist, 0.9998, 0.05);
+    check_f32_vec("gdn_compact_delta", ref_res.compact_delta, mega_res.compact_delta, 0.9998, 0.05);
+    check_f32_vec("gdn_compact_k", ref_res.compact_k, mega_res.compact_k, 0.9998, 0.05);
+    check_f32_vec("gdn_compact_a", ref_res.compact_a, mega_res.compact_a, 0.9998, 0.05);
+    check(ref_res.qsa_counts == mega_res.qsa_counts, "qsa_counts match reference");
+    {
+        double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+        uint32_t printed = 0u;
+        for (uint32_t l = 0u; l < 10u; ++l) {
+            for (uint32_t m = 0u; m < m_rows; ++m) {
+                const uint32_t pc = ref_res.qsa_counts[l * qsa_count_stride + m * 2u + 1u];
+                for (uint32_t i = 0u; i < pc; ++i) {
+                    const size_t base = static_cast<size_t>(l) * qsa_partial_stride +
+                        static_cast<size_t>(m) * 4u * 128u + static_cast<size_t>(i) * 128u;
+                    for (uint32_t d = 0u; d < 128u; ++d) {
+                        const uint16_t au = ref_res.qsa_partial[base + d];
+                        const uint16_t bu = mega_res.qsa_partial[base + d];
+                        const float a = __bfloat162float(__ushort_as_bfloat16(au));
+                        const float b = __bfloat162float(__ushort_as_bfloat16(bu));
+                        const double diff = std::abs(double(a) - double(b));
+                        if (diff > 0.05 && printed < 4u) {
+                            std::printf("  [qsa_partial diff] l=%u m=%u i=%u d=%u pc=%u ref=0x%04x(%g) mega=0x%04x(%g)\n",
+                                        l, m, i, d, pc, au, a, bu, b);
+                            ++printed;
+                        }
+                        max_abs = std::max(max_abs, diff);
+                        dot += double(a) * double(b);
+                        na += double(a) * double(a);
+                        nb += double(b) * double(b);
+                    }
+                }
+            }
+        }
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+        std::printf("[%s M=%u qsa_partial_valid] cos=%.7f max_abs=%.6f\n", tag, m_rows, cos_sim, max_abs);
+        check(cos_sim >= 0.9998 && max_abs <= 0.05, "qsa_partial");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3062,10 +3475,10 @@ int main() {
     check(shelf::kernel::qwen4_35b_megakernel_supported(),
           "qwen4_35b_megakernel_supported on gfx1201");
 
-    test_eligibility_contract();
-
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) == hipSuccess, "hipStreamCreateWithFlags");
+
+    test_eligibility_contract();
 
     test_contract_fallbacks_result_and_vram_cleanup(stream);
     test_wide_hidden_and_tap_rejection(stream);
@@ -3089,6 +3502,22 @@ int main() {
                      shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, false, stream);
     run_parity_suite("EXL3-3.5bpw + ROTG4-k5v4", 3u, true,
                      shelf::kernel::KVCacheDType::ROTG4, {5u, 4u, 16u}, false, stream);
+
+
+    run_verify_parity_suite("Verify EXL3-4.0bpw + BF16-KV", 2u,
+                            shelf::kernel::KVCacheDType::BF16, {}, stream);
+    run_verify_parity_suite("Verify EXL3-4.0bpw + BF16-KV", 3u,
+                            shelf::kernel::KVCacheDType::BF16, {}, stream);
+    run_verify_parity_suite("Verify EXL3-4.0bpw + BF16-KV", 4u,
+                            shelf::kernel::KVCacheDType::BF16, {}, stream);
+    run_verify_parity_suite("Verify EXL3-4.0bpw + BF16-KV", 8u,
+                            shelf::kernel::KVCacheDType::BF16, {}, stream);
+    run_verify_parity_suite("Verify EXL3-4.0bpw + ROTG4-k4v4", 3u,
+                            shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
+    run_verify_parity_suite("Verify hybrid BF16+Int8W32 HC + BF16-KV", 3u,
+                            shelf::kernel::KVCacheDType::BF16, {}, stream, true, 4u);
+    run_verify_parity_suite("Verify page-boundary pos=14..17 + BF16-KV", 4u,
+                            shelf::kernel::KVCacheDType::BF16, {}, stream, false, 13u);
 
     check(hipStreamDestroy(stream) == hipSuccess, "hipStreamDestroy");
     std::printf("%s (failures=%d)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

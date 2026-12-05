@@ -222,6 +222,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/plamo3/megakernel.hip
     src/shelf/kernels/fused/qwen4_35b/megakernel.hip
+    src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip
     src/shelf/kernels/fused/hunyuan_dense/decode.hip
     src/shelf/kernels/fused/moe/router.hip
     src/shelf/kernels/fused/ple_conv.hip

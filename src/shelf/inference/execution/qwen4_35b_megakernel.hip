@@ -265,6 +265,8 @@ struct Qwen4_35bMegakernelCache {
         Qwen4_35bLayerDesc* dev_layers = nullptr;
         Qwen4_35bCtrl* dev_ctrl = nullptr;
         uint8_t* dev_scratch = nullptr;
+        Qwen4_35bVerifyCtrl* dev_verify_ctrl = nullptr;
+        uint8_t* dev_verify_scratch = nullptr;
         uint8_t* dev_block_mask = nullptr;
         float* dev_qsa_scores = nullptr;
 
@@ -282,6 +284,8 @@ struct Qwen4_35bMegakernelCache {
             free_one(dev_layers, "qwen4_35b free dev_layers");
             free_one(dev_ctrl, "qwen4_35b free dev_ctrl");
             free_one(dev_scratch, "qwen4_35b free dev_scratch");
+            free_one(dev_verify_ctrl, "qwen4_35b free dev_verify_ctrl");
+            free_one(dev_verify_scratch, "qwen4_35b free dev_verify_scratch");
             free_one(dev_block_mask, "qwen4_35b free dev_block_mask");
             free_one(dev_qsa_scores, "qwen4_35b free dev_qsa_scores");
             return first_err;
@@ -1250,6 +1254,32 @@ uint64_t compute_program_fingerprint(const Program& program, const HostExecution
     return h;
 }
 
+struct CaptureRelaxedGuard {
+    hipStreamCaptureMode prev = hipStreamCaptureModeThreadLocal;
+    bool active = false;
+    hipStream_t aux_stream = nullptr;
+    explicit CaptureRelaxedGuard(bool capturing) {
+        if (capturing) {
+            hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
+            if (hipThreadExchangeStreamCaptureMode(&mode) == hipSuccess) {
+                prev = mode;
+                active = true;
+            }
+        }
+        (void)hipStreamCreateWithFlags(&aux_stream, hipStreamNonBlocking);
+    }
+    ~CaptureRelaxedGuard() {
+        if (aux_stream != nullptr) {
+            (void)hipStreamSynchronize(aux_stream);
+            (void)hipStreamDestroy(aux_stream);
+        }
+        if (active) {
+            hipStreamCaptureMode mode = prev;
+            (void)hipThreadExchangeStreamCaptureMode(&mode);
+        }
+    }
+};
+
 Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
     const Program& program,
     HostExecutionContext& ctx,
@@ -1263,32 +1293,6 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
     if (dev_err != hipSuccess) {
         return Status::hip_error("hipGetDevice", hipGetErrorString(dev_err), __FILE__, __LINE__);
     }
-
-    struct CaptureRelaxedGuard {
-        hipStreamCaptureMode prev = hipStreamCaptureModeThreadLocal;
-        bool active = false;
-        hipStream_t aux_stream = nullptr;
-        explicit CaptureRelaxedGuard(bool capturing) {
-            if (capturing) {
-                hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
-                if (hipThreadExchangeStreamCaptureMode(&mode) == hipSuccess) {
-                    prev = mode;
-                    active = true;
-                }
-            }
-            (void)hipStreamCreateWithFlags(&aux_stream, hipStreamNonBlocking);
-        }
-        ~CaptureRelaxedGuard() {
-            if (aux_stream != nullptr) {
-                (void)hipStreamSynchronize(aux_stream);
-                (void)hipStreamDestroy(aux_stream);
-            }
-            if (active) {
-                hipStreamCaptureMode mode = prev;
-                (void)hipThreadExchangeStreamCaptureMode(&mode);
-            }
-        }
-    };
 
     if (*ctx.qwen4_35b_cache == nullptr) {
         *ctx.qwen4_35b_cache = new Qwen4_35bMegakernelCache{};
@@ -1372,6 +1376,46 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
     Qwen4_35bMegakernelCache::Entry* ptr = entry.get();
     cache->entry = std::move(entry);
     return ptr;
+}
+
+Status ensure_qwen4_35b_verify_allocs(
+    Qwen4_35bMegakernelCache* cache,
+    Qwen4_35bMegakernelCache::Entry& entry,
+    bool capturing_graph) noexcept {
+    if (entry.dev_verify_ctrl != nullptr && entry.dev_verify_scratch != nullptr) {
+        return Status::make_ok();
+    }
+    std::lock_guard<std::mutex> lock(cache->mu);
+    if (entry.dev_verify_ctrl != nullptr && entry.dev_verify_scratch != nullptr) {
+        return Status::make_ok();
+    }
+    CaptureRelaxedGuard capture_guard(capturing_graph);
+    auto alloc_zero = [&](void** ptr, size_t bytes, const char* what) -> Status {
+        hipError_t e = hipMalloc(ptr, bytes);
+        if (e != hipSuccess) return Status::hip_error(what, hipGetErrorString(e), __FILE__, __LINE__);
+        e = capture_guard.aux_stream != nullptr
+            ? hipMemsetAsync(*ptr, 0, bytes, capture_guard.aux_stream)
+            : hipMemset(*ptr, 0, bytes);
+        if (e != hipSuccess) return Status::hip_error(what, hipGetErrorString(e), __FILE__, __LINE__);
+        return Status::make_ok();
+    };
+    if (entry.dev_verify_ctrl == nullptr) {
+        Status st = alloc_zero(reinterpret_cast<void**>(&entry.dev_verify_ctrl),
+                               sizeof(Qwen4_35bVerifyCtrl), "qwen4_35b dev_verify_ctrl");
+        if (!st.ok()) return st;
+    }
+    if (entry.dev_verify_scratch == nullptr) {
+        Status st = alloc_zero(reinterpret_cast<void**>(&entry.dev_verify_scratch),
+                               kQwen4_35bVerifyTotalFixedScratchBytes, "qwen4_35b dev_verify_scratch");
+        if (!st.ok()) return st;
+    }
+    if (capture_guard.aux_stream != nullptr) {
+        const hipError_t se = hipStreamSynchronize(capture_guard.aux_stream);
+        if (se != hipSuccess) {
+            return Status::hip_error("qwen4_35b verify aux sync", hipGetErrorString(se), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
 }
 
 }  // namespace
@@ -1463,55 +1507,79 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
     const char* kernel_mode = std::getenv("SHELF_QWEN35_KERNEL_MODE");
     const bool kernel_mode_auto =
         kernel_mode == nullptr || kernel_mode[0] == '\0' || std::strcmp(kernel_mode, "auto") == 0;
-    const bool has_spec_history =
-        ctx.spec.qsa_replay.rows != 0u ||
-        ctx.spec.qsa_replay.row_map != nullptr ||
-        ctx.spec.qsa_replay.positions != nullptr ||
-        ctx.spec.gdn_spec_history.conv_history != nullptr ||
-        ctx.spec.gdn_spec_history.recurrent_history != nullptr ||
-        ctx.spec.gdn_spec_history.recurrent_capture_mask != nullptr ||
-        ctx.spec.gdn_spec_history.capture_rows != 0u ||
-        ctx.spec.gdn_compact.delta != nullptr ||
-        ctx.spec.gdn_compact.k != nullptr ||
-        ctx.spec.gdn_compact.a != nullptr ||
-        ctx.spec.gdn_compact.defer_state_store != 0u ||
-        ctx.spec.gdn_compact.force_tree_chunk != 0u ||
-        ctx.spec.qsa_spec_history.partial != nullptr ||
-        ctx.spec.qsa_spec_history.counts != nullptr ||
-        ctx.spec.qsa_spec_history.key_journal != nullptr ||
-        ctx.spec.qsa_spec_history.rows != 0u ||
-        ctx.spec.ple_conv_history.store != nullptr ||
-        ctx.spec.ple_conv_history.rows != 0u;
     const bool kv_ok =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) ||
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4);
-    return !debug_block &&
-           kernel_mode_auto &&
-           !has_spec_history &&
-           env_default_on("SHELF_QWEN4_35B_MEGAKERNEL") &&
-           ctx.role == ExecutionRole::Decode &&
-           ctx.actual_rows == 1u &&
-           ctx.num_requests == 1u &&
-           ctx.num_decode_requests == 1u &&
-           ctx.num_verify_requests == 0u &&
-           ctx.num_prefill_requests == 0u &&
-           ctx.splitk_tuning_rows == 0u &&
-           ctx.attention_tuning_rows == 0u &&
-           !ctx.spec.tree_anc_offsets &&
-           !ctx.spec.tree_anc_positions &&
-           !ctx.spec.tree_committed_end &&
-           !ctx.spec.tree_committed_end_rows &&
-           !ctx.spec.tree_row_parent &&
-           !ctx.tp_active &&
-           !ctx.value_trace &&
-           ctx.layer_override_count == 0u &&
-           ctx.cpu_moe == nullptr &&
-           (ctx.external_output_count == 0u ||
-            ctx.external_output_count == 4u ||
-            ctx.external_output_count == 5u) &&
-           ctx.prefix_capture_count == 0u &&
-           kv_ok &&
-           qwen4_35b_megakernel_supported();
+    const bool common_ok =
+        !debug_block &&
+        kernel_mode_auto &&
+        env_default_on("SHELF_QWEN4_35B_MEGAKERNEL") &&
+        ctx.num_requests == 1u &&
+        ctx.num_prefill_requests == 0u &&
+        ctx.splitk_tuning_rows == 0u &&
+        !ctx.spec.tree_anc_offsets &&
+        !ctx.spec.tree_anc_positions &&
+        !ctx.spec.tree_committed_end &&
+        !ctx.spec.tree_committed_end_rows &&
+        !ctx.spec.tree_row_parent &&
+        !ctx.tp_active &&
+        !ctx.value_trace &&
+        ctx.layer_override_count == 0u &&
+        ctx.cpu_moe == nullptr &&
+        (ctx.external_output_count == 0u ||
+         ctx.external_output_count == 4u ||
+         ctx.external_output_count == 5u) &&
+        ctx.prefix_capture_count == 0u &&
+        kv_ok &&
+        ctx.spec.qsa_replay.rows == 0u &&
+        ctx.spec.qsa_replay.row_map == nullptr &&
+        ctx.spec.qsa_replay.positions == nullptr &&
+        ctx.spec.gdn_spec_history.recurrent_history == nullptr &&
+        ctx.spec.gdn_spec_history.recurrent_capture_mask == nullptr &&
+        ctx.spec.gdn_compact.force_tree_chunk == 0u &&
+        ctx.spec.qsa_spec_history.key_journal == nullptr;
+    if (!common_ok) return false;
+    if (ctx.role == ExecutionRole::Decode) {
+        const bool has_spec_history =
+            ctx.spec.gdn_spec_history.conv_history != nullptr ||
+            ctx.spec.gdn_spec_history.capture_rows != 0u ||
+            ctx.spec.gdn_compact.delta != nullptr ||
+            ctx.spec.gdn_compact.k != nullptr ||
+            ctx.spec.gdn_compact.a != nullptr ||
+            ctx.spec.gdn_compact.defer_state_store != 0u ||
+            ctx.spec.qsa_spec_history.partial != nullptr ||
+            ctx.spec.qsa_spec_history.counts != nullptr ||
+            ctx.spec.qsa_spec_history.rows != 0u ||
+            ctx.spec.ple_conv_history.store != nullptr ||
+            ctx.spec.ple_conv_history.rows != 0u;
+        return !has_spec_history &&
+               ctx.actual_rows == 1u &&
+               ctx.num_decode_requests == 1u &&
+               ctx.num_verify_requests == 0u &&
+               ctx.attention_tuning_rows == 0u &&
+               qwen4_35b_megakernel_supported();
+    }
+    if (ctx.role == ExecutionRole::Verify) {
+        return env_default_on("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL") &&
+               ctx.actual_rows >= 2u &&
+               ctx.actual_rows <= kQwen4_35bVerifyMaxM &&
+               ctx.num_decode_requests == 0u &&
+               ctx.num_verify_requests == 1u &&
+               (ctx.attention_tuning_rows == 0u || ctx.attention_tuning_rows == 1u) &&
+               ctx.spec.gdn_compact.defer_state_store != 0u &&
+               ctx.spec.gdn_compact.delta != nullptr &&
+               ctx.spec.gdn_compact.k != nullptr &&
+               ctx.spec.gdn_compact.a != nullptr &&
+               ctx.spec.gdn_spec_history.conv_history != nullptr &&
+               ctx.spec.gdn_spec_history.capture_rows != 0u &&
+               ctx.spec.ple_conv_history.store != nullptr &&
+               ctx.spec.ple_conv_history.rows != 0u &&
+               ctx.spec.qsa_spec_history.partial != nullptr &&
+               ctx.spec.qsa_spec_history.counts != nullptr &&
+               ctx.spec.qsa_spec_history.rows != 0u &&
+               qwen4_35b_verify_megakernel_supported();
+    }
+    return false;
 }
 
 Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionContext& ctx,
@@ -1562,7 +1630,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     if (!hidden_res.ok()) return hidden_res.status();
     const auto& hv = hidden_res.value();
     if (!hv.ptr || hv.dtype != ValueDType::BF16 || hv.feature_count != kQwen4_35bHidden ||
-        hv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+        hv.row_stride != kQwen4_35bHidden || hv.row_domain != ValueRowDomain::TOKEN_ROWS) {
         return miss("incompatible final hidden output");
     }
 
@@ -1575,10 +1643,17 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         if (!wide_res.ok()) return wide_res.status();
         const auto& wv = wide_res.value();
         if (!wv.ptr || wv.dtype != ValueDType::BF16 || wv.feature_count != kQwen4_35bWidth ||
-            wv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+            wv.row_stride != kQwen4_35bWidth || wv.row_domain != ValueRowDomain::TOKEN_ROWS) {
             return miss("incompatible wide hidden output");
         }
         wide_hidden_ptr = static_cast<bf16_t*>(wv.ptr);
+    }
+
+    const bool is_verify = (ctx.role == ExecutionRole::Verify);
+    if (is_verify) {
+        Status v_st = ensure_qwen4_35b_verify_allocs(
+            *ctx.qwen4_35b_cache, *entry, ctx.capturing_graph);
+        if (!v_st.ok()) return v_st;
     }
 
     Qwen4_35bMegakernelArgs args{};
@@ -1657,12 +1732,38 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.mask_bytes = p.mask_bytes;
 
     args.ctrl = entry->dev_ctrl;
-    args.scratch = entry->dev_scratch;
+    args.scratch = is_verify ? entry->dev_verify_scratch : entry->dev_scratch;
     args.error_word = ctx.error_word;
+    if (is_verify) {
+        args.rows = ctx.actual_rows;
+        args.verify_ctrl = entry->dev_verify_ctrl;
+        args.ple_conv_history_store = ctx.spec.ple_conv_history.store;
+        args.ple_conv_history_state_stride = ctx.spec.ple_conv_history.state_stride;
+        args.ple_conv_history_rows = ctx.spec.ple_conv_history.rows;
+        args.gdn_conv_history_store = ctx.spec.gdn_spec_history.conv_history;
+        args.gdn_conv_history_row_stride = ctx.spec.gdn_spec_history.conv_row_stride;
+        args.gdn_conv_history_capture_rows = ctx.spec.gdn_spec_history.capture_rows;
+        args.gdn_compact_delta = ctx.spec.gdn_compact.delta;
+        args.gdn_compact_k = ctx.spec.gdn_compact.k;
+        args.gdn_compact_a = ctx.spec.gdn_compact.a;
+        args.gdn_compact_delta_layer_stride = ctx.spec.gdn_compact.delta_layer_stride;
+        args.gdn_compact_k_layer_stride = ctx.spec.gdn_compact.k_layer_stride;
+        args.gdn_compact_a_layer_stride = ctx.spec.gdn_compact.a_layer_stride;
+        args.gdn_defer_state_store = ctx.spec.gdn_compact.defer_state_store;
+        args.qsa_partial_history = ctx.spec.qsa_spec_history.partial;
+        args.qsa_count_history = ctx.spec.qsa_spec_history.counts;
+        args.qsa_history_partial_state_stride = ctx.spec.qsa_spec_history.partial_state_stride;
+        args.qsa_history_count_state_stride = ctx.spec.qsa_spec_history.count_state_stride;
+        args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
+    }
 
-    const hipError_t err = launch_qwen4_35b_megakernel(args, stream);
+    const hipError_t err = is_verify
+        ? launch_qwen4_35b_verify_megakernel(args, stream)
+        : launch_qwen4_35b_megakernel(args, stream);
     if (err != hipSuccess) {
-        return Status::hip_error("Qwen4-35B decode megakernel", hipGetErrorString(err), __FILE__, __LINE__);
+        return Status::hip_error(
+            is_verify ? "Qwen4-35B verify megakernel" : "Qwen4-35B decode megakernel",
+            hipGetErrorString(err), __FILE__, __LINE__);
     }
     record_physical_launch(1u);
     if (perf_stats_enabled()) {
