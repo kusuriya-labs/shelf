@@ -2206,69 +2206,84 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
     if (!enabled || ctx.value_trace || ctx.layer_override_count || ctx.tp_active ||
         ctx.num_prefill_requests || !ctx.batch_context ||
         ctx.actual_rows == 0u || ctx.actual_rows > 32u || ctx.actual_outputs == 0u ||
-        ctx.actual_outputs > 32u || i + 2u >= end || !ctx.weights) return miss;
+        ctx.actual_outputs > 32u || i + 1u >= end || !ctx.weights) return miss;
     const auto& gather = program.dispatches[i];
-    const auto& norm = program.dispatches[i + 1u];
-    const auto& linear = program.dispatches[i + 2u];
+    const bool has_norm =
+        (i + 2u < end) && (program.dispatches[i + 1u].kernel_id == KernelId::RMS_NORM);
+    const auto& linear = program.dispatches[has_norm ? (i + 2u) : (i + 1u)];
     if (gather.input_count != 1u || gather.output_count != 1u ||
-        norm.kernel_id != KernelId::RMS_NORM || norm.input_count != 1u || norm.output_count != 1u ||
         linear.kernel_id != KernelId::LINEAR_EXL3_INT8 || linear.input_count != 1u || linear.output_count != 1u ||
-        gather.output_slots[0] != norm.input_slots[0] || norm.output_slots[0] != linear.input_slots[0] ||
         linear.weight_index >= ctx.weight_count) return miss;
+    if (has_norm) {
+        const auto& norm = program.dispatches[i + 1u];
+        if (norm.input_count != 1u || norm.output_count != 1u ||
+            gather.output_slots[0] != norm.input_slots[0] ||
+            norm.output_slots[0] != linear.input_slots[0]) return miss;
+    } else if (gather.output_slots[0] != linear.input_slots[0]) {
+        return miss;
+    }
     const auto& w = ctx.weights[linear.weight_index];
-    const bool qwen_moe = w.cols == 2048u && moe_hybrid_decode_enabled(program, ctx);
+    const bool qwen_moe = w.cols == 2048u && (!has_norm || moe_hybrid_decode_enabled(program, ctx));
     const uint32_t features = w.cols;
-    if (w.rows != 248320u || (features != 5120u && !qwen_moe) ||
-        w.k_padded != w.cols || w.exl3_ka != 6u ||
+    if ((has_norm ? (w.rows != 248320u || w.exl3_ka != 6u || w.exl3_half)
+                  : ((w.rows % 128u) != 0u || w.exl3_ka == 0u)) ||
+        (features != 5120u && !qwen_moe) || (!has_norm && features != 2048u) ||
+        w.k_padded != w.cols ||
         w.encoding != 4u || w.experts != 1u || w.plamo_exl3_linear || w.device_ptr ||
-        !w.codes || !w.exl3_suh || !w.exl3_svh || w.preshuffled || w.exl3_half ||
+        !w.codes || !w.exl3_suh || !w.exl3_svh || w.preshuffled ||
         w.output_col_total || w.output_col_offset) return miss;
     auto input = resolve_host_value(program, ::shelf::runtime::ValueId{gather.input_slots[0]}, ctx);
     auto gathered = resolve_host_value(program, ::shelf::runtime::ValueId{gather.output_slots[0]}, ctx);
-    auto normalized = resolve_host_value(program, ::shelf::runtime::ValueId{norm.output_slots[0]}, ctx);
     auto output = resolve_host_value(program, ::shelf::runtime::ValueId{linear.output_slots[0]}, ctx);
-    if (!input.ok() || !gathered.ok() || !normalized.ok() || !output.ok()) return miss;
+    if (!input.ok() || !gathered.ok() || !output.ok()) return miss;
     if (input.value().dtype != ValueDType::BF16 || gathered.value().dtype != ValueDType::BF16 ||
-        normalized.value().dtype != ValueDType::BF16 || input.value().feature_count != features ||
-        gathered.value().feature_count != features || normalized.value().feature_count != features ||
+        input.value().feature_count != features ||
+        gathered.value().feature_count != features ||
         input.value().row_stride < features || (input.value().row_stride % 4u) != 0u ||
         input.value().row_domain != ValueRowDomain::TOKEN_ROWS ||
         gathered.value().row_domain != ValueRowDomain::OUTPUT_ROWS ||
         output.value().row_domain != ValueRowDomain::OUTPUT_ROWS || !input.value().ptr) return miss;
     const auto* gathered_binding = program.find_value(::shelf::runtime::ValueId{gather.output_slots[0]});
-    const auto* norm_binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
-    if (!gathered_binding || !norm_binding ||
+    if (!gathered_binding ||
         (gathered_binding->storage != ::shelf::runtime::ValueStorage::EXTERNAL_OUTPUT &&
          gathered_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         gathered_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW) ||
-        (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW)) return miss;
+         gathered_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW)) return miss;
     if (!gathered.value().ptr || gathered.value().row_stride < features) return miss;
     const auto src_start = reinterpret_cast<uintptr_t>(input.value().ptr);
     const auto dst_start = reinterpret_cast<uintptr_t>(gathered.value().ptr);
     const size_t src_size = (size_t(ctx.actual_rows - 1u) * input.value().row_stride + features) * 2u;
     const size_t dst_size = (size_t(ctx.actual_outputs - 1u) * gathered.value().row_stride + features) * 2u;
     if (src_start < dst_start + dst_size && dst_start < src_start + src_size) return miss;
-    for (size_t j = i + 3u; j < program.dispatches.size(); ++j)
-        for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
-            if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
     PhysicalRmsNormLaunch n{};
-    auto resolved = resolve_rmsnorm_physical(program, norm, ctx, n);
-    if (!resolved.ok()) return resolved.status();
-    if (resolved.value() != PhysicalResolveStatus::Applicable ||
-        n.variant != PhysicalRmsNormVariant::Bf16PfOnePlus || n.rows != ctx.actual_outputs ||
-        n.features != features || n.group_size != features || n.workgroup != 256u || !n.weight) return miss;
+    if (has_norm) {
+        const auto& norm = program.dispatches[i + 1u];
+        auto normalized = resolve_host_value(program, ::shelf::runtime::ValueId{norm.output_slots[0]}, ctx);
+        if (!normalized.ok() || normalized.value().dtype != ValueDType::BF16 ||
+            normalized.value().feature_count != features) return miss;
+        const auto* norm_binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
+        if (!norm_binding ||
+            (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
+             norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW)) return miss;
+        for (size_t j = i + 3u; j < program.dispatches.size(); ++j)
+            for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
+                if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+        auto resolved = resolve_rmsnorm_physical(program, norm, ctx, n);
+        if (!resolved.ok()) return resolved.status();
+        if (resolved.value() != PhysicalResolveStatus::Applicable ||
+            n.variant != PhysicalRmsNormVariant::Bf16PfOnePlus || n.rows != ctx.actual_outputs ||
+            n.features != features || n.group_size != features || n.workgroup != 256u || !n.weight) return miss;
+    }
     const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
         ctx.actual_outputs, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
     if (layout.chunk_rows != ctx.actual_outputs) return miss;
     FinalProducer producer{static_cast<const ::shelf::bf16_t*>(input.value().ptr),
-        reinterpret_cast<const ::shelf::bf16_t*>(n.weight),
+        has_norm ? reinterpret_cast<const ::shelf::bf16_t*>(n.weight) : nullptr,
         static_cast<::shelf::bf16_t*>(gathered.value().ptr), ctx.batch_context,
-        input.value().row_stride, gathered.value().row_stride, n.eps, features};
+        input.value().row_stride, gathered.value().row_stride, has_norm ? n.eps : 0.0f, features};
     auto result = try_launch_linear_exl3_mul24(program, linear, ctx, stream, nullptr, nullptr, nullptr, nullptr, &producer);
     if (!result.ok()) return result;
     if (result.value().kind == OptimizedLaunchKind::Launched)
-        return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+        return OptimizedLaunchResult{OptimizedLaunchKind::Launched, has_norm ? 3u : 2u};
     return miss;
 }
 

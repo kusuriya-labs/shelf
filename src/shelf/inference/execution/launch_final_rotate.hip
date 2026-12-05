@@ -11,7 +11,7 @@ using bf16 = __hip_bfloat16;
 using namespace ::shelf::kernel::exl3_detail;
 using namespace ::shelf::kernel::exl3_detail::mul24;
 
-template<uint32_t K, uint32_t GroupsPerBlock>
+template<uint32_t K, uint32_t GroupsPerBlock, bool WithNorm>
 __global__ void final_gather_norm_rotate(FinalProducer p, const uint16_t* suh,
                                          int8_t* codes, float* scales,
                                          uint32_t code_stride, uint32_t scale_stride) {
@@ -27,27 +27,32 @@ __global__ void final_gather_norm_rotate(FinalProducer p, const uint16_t* suh,
         auto* gathered = reinterpret_cast<bf16*>(p.gathered) + static_cast<size_t>(row) * p.gathered_stride;
         for (uint32_t i = tid; i < K; i += 256u) gathered[i] = input[i];
     }
-    float sum0 = 0.f, sum1 = 0.f;
-    for (uint32_t base = tid * 4u; base < K; base += 1024u) {
-        const auto v = ::shelf::kernel::detail::rms_load_bf16_x4(input + base);
-        sum0 += v.x0 * v.x0; sum1 += v.x1 * v.x1;
-        sum0 += v.x2 * v.x2; sum1 += v.x3 * v.x3;
-    }
-    float sum = ::shelf::kernel::detail::rms_wave_reduce_sum(sum0 + sum1);
-    if (lane == 0u) sums[wave] = sum;
-    __syncthreads();
-    if (wave == 0u) {
-        sum = lane < 8u ? sums[lane] : 0.f;
-        sum = ::shelf::kernel::detail::rms_wave_reduce_sum(sum);
-        if (lane == 0u) sums[0] = rsqrtf(sum / static_cast<float>(K) + p.eps);
-    }
-    __syncthreads();
     const uint32_t t = tid & 127u, col = g * 128u + t;
-    const auto* weight = reinterpret_cast<const bf16*>(p.weight);
-    float norm = __bfloat162float(input[col]) * sums[0];
-    norm *= 1.f + __bfloat162float(weight[col]);
-    const bf16 rounded = __float2bfloat16(norm);
-    float v = __bfloat162float(rounded) * f16_bits_to_f32(suh[col]);
+    float v;
+    if constexpr (WithNorm) {
+        float sum0 = 0.f, sum1 = 0.f;
+        for (uint32_t base = tid * 4u; base < K; base += 1024u) {
+            const auto iv = ::shelf::kernel::detail::rms_load_bf16_x4(input + base);
+            sum0 += iv.x0 * iv.x0; sum1 += iv.x1 * iv.x1;
+            sum0 += iv.x2 * iv.x2; sum1 += iv.x3 * iv.x3;
+        }
+        float sum = ::shelf::kernel::detail::rms_wave_reduce_sum(sum0 + sum1);
+        if (lane == 0u) sums[wave] = sum;
+        __syncthreads();
+        if (wave == 0u) {
+            sum = lane < 8u ? sums[lane] : 0.f;
+            sum = ::shelf::kernel::detail::rms_wave_reduce_sum(sum);
+            if (lane == 0u) sums[0] = rsqrtf(sum / static_cast<float>(K) + p.eps);
+        }
+        __syncthreads();
+        const auto* weight = reinterpret_cast<const bf16*>(p.weight);
+        float norm = __bfloat162float(input[col]) * sums[0];
+        norm *= 1.f + __bfloat162float(weight[col]);
+        const bf16 rounded = __float2bfloat16(norm);
+        v = __bfloat162float(rounded) * f16_bits_to_f32(suh[col]);
+    } else {
+        v = __bfloat162float(input[col]) * f16_bits_to_f32(suh[col]);
+    }
     v = fwht128_smem(v, smem + (tid / 128u) * 128u, t) * kInvSqrt128;
     float peak = fabsf(v);
     for (uint32_t off = 16u; off; off >>= 1u) peak = fmaxf(peak, __shfl_xor(peak, off));
@@ -66,14 +71,20 @@ __global__ void final_gather_norm_rotate(FinalProducer p, const uint16_t* suh,
 hipError_t launch_final_gather_norm_rotate(const FinalProducer& producer, const uint16_t* suh,
                                           int8_t* codes, float* scales, uint32_t rows,
                                           uint32_t code_stride, uint32_t scale_stride_bytes, hipStream_t stream) {
-    if (producer.features == 2048u)
-        final_gather_norm_rotate<2048u, 2u><<<dim3(rows, 8u), 256, 0, stream>>>(
+    if (producer.features == 2048u) {
+        if (producer.weight != nullptr) {
+            final_gather_norm_rotate<2048u, 2u, true><<<dim3(rows, 8u), 256, 0, stream>>>(
+                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
+        } else {
+            final_gather_norm_rotate<2048u, 2u, false><<<dim3(rows, 8u), 256, 0, stream>>>(
+                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
+        }
+    } else if (producer.features == 5120u && producer.weight != nullptr) {
+        final_gather_norm_rotate<5120u, 1u, true><<<dim3(rows, 40u), 256, 0, stream>>>(
             producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
-    else if (producer.features == 5120u)
-        final_gather_norm_rotate<5120u, 1u><<<dim3(rows, 40u), 256, 0, stream>>>(
-            producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
-    else
+    } else {
         return hipErrorInvalidValue;
+    }
     return hipGetLastError();
 }
 }

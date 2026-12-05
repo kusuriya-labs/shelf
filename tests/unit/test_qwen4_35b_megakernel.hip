@@ -2571,14 +2571,15 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     }
 }
 
-void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream) {
+void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k_bits) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 8256u;       // 2064 QSA blocks (> 8192 visible_tok)
     constexpr uint32_t kPageTokens = 16u;
     constexpr uint32_t kPages = (kMaxSeq + kPageTokens - 1u) / kPageTokens;  // 516 pages
     constexpr uint32_t kPrefillTokens = 8200u;  // 2050 complete QSA blocks
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
-    const shelf::kernel::RotG4KVCacheFormat rot_fmt{4u, 4u, 16u};
+    const shelf::kernel::RotG4KVCacheFormat rot_fmt{static_cast<uint8_t>(k_bits), 4u, 16u};
+    const char* kv_tag = (k_bits == 5u) ? "k5v4" : "k4v4";
 
     auto arena_res = shelf::gpu::GpuArena::create(0, 2560ull * 1024ull * 1024ull);
     check(arena_res.ok(), "rotg4 compacted 8K arena");
@@ -2586,7 +2587,7 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream) {
     shelf::gpu::GpuArena arena = arena_res.release();
 
     q4::Qwen4ExpRankWeights weights;
-    std::mt19937 rng(8256u);
+    std::mt19937 rng(8256u + k_bits);
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
 
     shelf::qwen4::Qwen4LowerOptions lopts;
@@ -2720,8 +2721,8 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream) {
             }
         }
         const bool tail_set = ((mega_mask[2050u >> 5u] >> (2050u & 31u)) & 1u) != 0u;
-        std::printf("[qsa_compacted_rotg4 visible_tok=8201] sel_complete=%u distant_gt512=%u tail_2050=%d\n",
-                    sel_cnt, distant_cnt, int(tail_set));
+        std::printf("[qsa_compacted_rotg4_%s visible_tok=8201] sel_complete=%u distant_gt512=%u tail_2050=%d\n",
+                    kv_tag, sel_cnt, distant_cnt, int(tail_set));
         check(sel_cnt == 512u && distant_cnt > 0u && tail_set,
               "compacted ROTG4 8K selects 512 sparse blocks (including >512) + local tail block");
     }
@@ -2742,8 +2743,8 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream) {
             if (b > mega_logits[arg_mega]) arg_mega = static_cast<uint32_t>(i);
         }
         const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
-        std::printf("[qsa_compacted_rotg4 visible_tok=8201 logits] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
-                    cos_sim, max_abs, arg_ref, arg_mega);
+        std::printf("[qsa_compacted_rotg4_%s visible_tok=8201 logits] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
+                    kv_tag, cos_sim, max_abs, arg_ref, arg_mega);
         check(finite && cos_sim >= 0.9997 && max_abs <= 0.05 && arg_ref == arg_mega,
               "compacted ROTG4 8K decode logits + top1 match reference");
     }
@@ -2894,7 +2895,8 @@ int main() {
     test_invalid_token_id_bounds(stream);
     test_int8_w32_embed_tokens_megakernel(stream);
     test_qsa_long_context_rope_and_over_512_blocks(stream);
-    test_qsa_compacted_rotg4_long_context_parity(stream);
+    test_qsa_compacted_rotg4_long_context_parity(stream, 4u);
+    test_qsa_compacted_rotg4_long_context_parity(stream, 5u);
 
     run_parity_suite("EXL3-4.0bpw + BF16-KV", 4u, false,
                      shelf::kernel::KVCacheDType::BF16, {}, true, stream);

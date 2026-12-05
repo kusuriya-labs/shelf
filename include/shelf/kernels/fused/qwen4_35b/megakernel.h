@@ -59,8 +59,9 @@ struct alignas(64) Qwen4_35bCtrl {
     uint32_t queue_p2;
     uint32_t qsa_selected_count;
     uint32_t qsa_select_threshold;
-    uint32_t qsa_gt_count;
     float shared_logit;
+    float qsa_rope_cos[32];
+    float qsa_rope_sin[32];
     float router_logits[kQwen4_35bExperts];
     int32_t sel_expert[kQwen4_35bTopK];
     float sel_weight[kQwen4_35bTopK];
