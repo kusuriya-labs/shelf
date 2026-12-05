@@ -109,6 +109,46 @@ hipError_t launch_residual_add_bf16(
 }
 
 extern "C" __global__ __launch_bounds__(256)
+void shelf_broadcast_residual_add_bf16(ElementwiseArgs args) {
+    const bf16* a = static_cast<const bf16*>(args.in0);
+    const bf16* b = static_cast<const bf16*>(args.in1);
+    bf16* out = static_cast<bf16*>(args.out0);
+    const uint32_t features = args.features;
+    const uint32_t row = elementwise_row();
+    if (row >= args.rows) return;
+    const uint32_t col0 = (blockIdx.x * blockDim.x + threadIdx.x) * kVec;
+    if (col0 >= features) return;
+    const uint32_t a_row = row / args.aux;
+    residual_add_bf16_body(a + static_cast<size_t>(a_row) * args.in0_row_stride,
+                           b + static_cast<size_t>(row) * args.in1_row_stride,
+                           out + static_cast<size_t>(row) * args.out0_row_stride,
+                           col0, features);
+}
+
+hipError_t launch_broadcast_residual_add_bf16(
+    const bf16_t* a, uint32_t a_row_stride,
+    const bf16_t* b, uint32_t b_row_stride,
+    bf16_t* output, uint32_t output_row_stride,
+    uint32_t a_rows, uint32_t repeat_count, uint32_t features, hipStream_t stream) {
+    if (a_rows == 0u || repeat_count == 0u || features == 0u) return hipErrorInvalidValue;
+    if (a == nullptr || b == nullptr || output == nullptr) return hipErrorInvalidValue;
+    const uint32_t total_rows = a_rows * repeat_count;
+    ElementwiseArgs args{};
+    args.in0 = a;
+    args.in0_row_stride = a_row_stride;
+    args.in1 = b;
+    args.in1_row_stride = b_row_stride;
+    args.out0 = output;
+    args.out0_row_stride = output_row_stride;
+    args.features = features;
+    args.aux = repeat_count;
+    args.rows = total_rows;
+    const dim3 grid = elementwise_grid(features, total_rows);
+    shelf_broadcast_residual_add_bf16<<<grid, kThreads, 0, stream>>>(args);
+    return hipGetLastError();
+}
+
+extern "C" __global__ __launch_bounds__(256)
 void shelf_scale_f32(ElementwiseArgs args) {
     const float* in = static_cast<const float*>(args.in0);
     float* out = static_cast<float*>(args.out0);

@@ -517,44 +517,21 @@ uint32_t draft_mask_bytes(uint32_t max_seq_len) noexcept {
     return ((blocks + 7u) / 8u + 3u) & ~3u;
 }
 
-Status fill_draft_window_mask(MtpDrafter& drafter, uint32_t prefix,
-                              uint32_t rows, hipStream_t stream) {
-    if (drafter.mask_bytes == 0u) return Status::make_ok();
-    void* dst = draft_executor(drafter).input_mask.data<void>();
-    if (dst == nullptr || rows == 0u) return Status::make_ok();
-    const uint32_t bytes = drafter.mask_bytes;
-    if (drafter.window_tokens == 0u) {
-        const hipError_t err = hipMemsetAsync(
-            dst, 0xFF, static_cast<std::size_t>(rows) * bytes, stream);
-        if (err != hipSuccess) {
-            return Status::hip_error("mtp window mask clear", hipGetErrorString(err),
-                                     __FILE__, __LINE__);
-        }
-        for (const MtpDraftPeer& peer : drafter.peers) {
-            auto scope = shelf::gpu::ScopedDevice::create(peer.device);
-            if (!scope.ok()) return scope.status();
-            void* peer_dst = peer.executor->input_mask.data<void>();
-            if (peer_dst == nullptr) continue;
-            const hipError_t peer_err = hipMemsetAsync(
-                peer_dst, 0xFF, static_cast<std::size_t>(rows) * bytes, peer.stream);
-            if (peer_err != hipSuccess) {
-                return Status::hip_error("mtp peer window mask clear",
-                                         hipGetErrorString(peer_err), __FILE__, __LINE__);
-            }
-        }
-        return Status::make_ok();
-    }
-    std::vector<std::uint8_t> host(static_cast<std::size_t>(rows) * bytes, 0u);
+void fill_draft_window_mask_rows(std::uint8_t* dst_rows,
+                                 uint32_t bytes,
+                                 uint32_t sink_tokens,
+                                 uint32_t window_tokens,
+                                 uint32_t prefix,
+                                 uint32_t rows) {
     const uint32_t sink_blocks =
-        (drafter.sink_tokens + kDraftWindowBlockTokens - 1u) / kDraftWindowBlockTokens;
+        (sink_tokens + kDraftWindowBlockTokens - 1u) / kDraftWindowBlockTokens;
     for (uint32_t r = 0u; r < rows; ++r) {
         const uint32_t position = prefix + r;
         const uint32_t first_token =
-            position + 1u > drafter.window_tokens ? position + 1u - drafter.window_tokens
-                                                  : 0u;
+            position + 1u > window_tokens ? position + 1u - window_tokens : 0u;
         const uint32_t first_block = first_token / kDraftWindowBlockTokens;
         const uint32_t last_block = position / kDraftWindowBlockTokens;
-        std::uint8_t* row = host.data() + static_cast<std::size_t>(r) * bytes;
+        std::uint8_t* row = dst_rows + static_cast<std::size_t>(r) * bytes;
         for (uint32_t b = 0u; b < sink_blocks; ++b) {
             const uint32_t byte = b >> 3u;
             if (byte < bytes) row[byte] |= static_cast<std::uint8_t>(1u << (b & 7u));
@@ -564,8 +541,19 @@ Status fill_draft_window_mask(MtpDrafter& drafter, uint32_t prefix,
             if (byte < bytes) row[byte] |= static_cast<std::uint8_t>(1u << (b & 7u));
         }
     }
+}
+
+Status fill_draft_window_mask(MtpDrafter& drafter, uint32_t prefix,
+                              uint32_t rows, hipStream_t stream) {
+    if (drafter.mask_bytes == 0u || drafter.window_tokens == 0u) return Status::make_ok();
+    void* dst = draft_executor(drafter).input_mask.data<void>();
+    if (dst == nullptr || rows == 0u) return Status::make_ok();
+    const uint32_t bytes = drafter.mask_bytes;
+    std::vector<std::uint8_t> host(static_cast<std::size_t>(rows) * bytes, 0u);
+    fill_draft_window_mask_rows(host.data(), bytes, drafter.sink_tokens,
+                                drafter.window_tokens, prefix, rows);
     const hipError_t err =
-        hipMemcpy(dst, host.data(), host.size(), hipMemcpyHostToDevice);
+        hipMemcpyAsync(dst, host.data(), host.size(), hipMemcpyHostToDevice, stream);
     if (err != hipSuccess) {
         return Status::hip_error("mtp window mask upload", hipGetErrorString(err),
                                  __FILE__, __LINE__);
@@ -576,27 +564,31 @@ Status fill_draft_window_mask(MtpDrafter& drafter, uint32_t prefix,
         void* peer_dst = peer.executor->input_mask.data<void>();
         if (peer_dst == nullptr) continue;
         const hipError_t peer_err =
-            hipMemcpy(peer_dst, host.data(), host.size(), hipMemcpyHostToDevice);
+            hipMemcpyAsync(peer_dst, host.data(), host.size(), hipMemcpyHostToDevice, peer.stream);
         if (peer_err != hipSuccess) {
             return Status::hip_error("mtp peer window mask upload",
                                      hipGetErrorString(peer_err), __FILE__, __LINE__);
         }
     }
+    if (hipStreamSynchronize(stream) != hipSuccess) {
+        return Status::hip_error("mtp window mask sync", hipGetErrorString(hipGetLastError()),
+                                 __FILE__, __LINE__);
+    }
     return Status::make_ok();
 }
 
-Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
-                                             std::vector<int32_t>& tokens,
-                                             uint32_t prefix,
-                                             bool compute_logits,
-                                             hipStream_t stream) {
-    if (tokens.empty()) {
+Result<BatchExecutionOutput> run_mtp_forward_tokens(
+    MtpDrafter& drafter,
+    const int32_t* token_ptr,
+    uint32_t rows,
+    ::shelf::runtime::TokenIdsLocation token_location,
+    uint32_t prefix,
+    bool compute_logits,
+    hipStream_t stream) {
+    if (rows == 0u) {
         return Status::invalid_argument("mtp forward has no tokens", __FILE__, __LINE__);
     }
     if (prefix != drafter.sequence->position) {
-        // A windowed drafter skips the prompt spans outside sink+window, so the prefix can
-        // jump. The ring block table aliases the physical pages and the mask hides the
-        // skipped span.
         if (drafter.window_tokens == 0u || drafter.ring_pages == 0u) {
             return Status::invalid_state("mtp sequence position diverged from prefix",
                                          __FILE__, __LINE__);
@@ -604,18 +596,22 @@ Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
         drafter.sequence->position = prefix;
         for (const MtpDraftPeer& peer : drafter.peers) peer.sequence->position = prefix;
     }
-    const uint32_t rows = static_cast<uint32_t>(tokens.size());
     const ::shelf::runtime::ExecutionClass execution_class =
         rows == 1u ? ::shelf::runtime::ExecutionClass::DECODE
                    : ::shelf::runtime::ExecutionClass::PREFILL;
     std::vector<ScheduledRequest> requests;
     ScheduledBatch batch = ::shelf::runtime::detail::make_single_request_batch(
-        *drafter.sequence, requests, tokens.data(), rows, prefix, 1u, compute_logits,
-        true, execution_class, false, nullptr, 0u);
-    Status mask = fill_draft_window_mask(drafter, prefix, rows, stream);
-    if (!mask.ok()) return mask;
+        *drafter.sequence, requests, token_ptr, rows, prefix, 1u, compute_logits,
+        true, execution_class, false, nullptr, 0u, token_location);
+    if (drafter.window_tokens != 0u) {
+        Status mask = fill_draft_window_mask(drafter, prefix, rows, stream);
+        if (!mask.ok()) return mask;
+    }
+    ::shelf::runtime::ExecuteBatchOptions options;
+    options.use_verify_graph = compute_logits && rows <= 64u;
+    options.mask_all_ones = drafter.window_tokens == 0u;
     if (drafter.peers.empty()) {
-        return execute_batch(draft_executor(drafter), batch, stream);
+        return execute_batch(draft_executor(drafter), batch, stream, options);
     }
     if (drafter.tp_hook == nullptr) {
         return Status::invalid_state("mtp peers need a tp coordinator", __FILE__,
@@ -628,7 +624,18 @@ Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
     for (const MtpDraftPeer& peer : drafter.peers) {
         aux.push_back(::shelf::runtime::TpAuxRank{peer.executor, {peer.sequence}});
     }
-    return drafter.tp_hook->on_execute_aux(batch, aux, nullptr);
+    return ::shelf::runtime::detail::execute_aux_ranks(
+        *drafter.tp_hook, batch, aux, options);
+}
+
+Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
+                                             std::vector<int32_t>& tokens,
+                                             uint32_t prefix,
+                                             bool compute_logits,
+                                             hipStream_t stream) {
+    return run_mtp_forward_tokens(
+        drafter, tokens.data(), static_cast<uint32_t>(tokens.size()),
+        ::shelf::runtime::TokenIdsLocation::Host, prefix, compute_logits, stream);
 }
 
 MtpGdnRankState rank0_state_view(const MtpDrafter& drafter) {
@@ -1159,6 +1166,16 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
         drafter->commit_request =
             static_cast<::shelf::runtime::DeviceRequestDescriptor*>(view.release().data());
     }
+    {
+        auto view = arena.allocate_aligned(kMtpMaxDrafts * sizeof(int32_t), 256u);
+        if (!view.ok()) return fail_with_sequence(view.status());
+        drafter->draft_proposals_device = static_cast<int32_t*>(view.release().data());
+    }
+    {
+        auto view = arena.allocate_aligned(sizeof(int32_t), 256u);
+        if (!view.ok()) return fail_with_sequence(view.status());
+        drafter->draft_step_tokens_device = static_cast<int32_t*>(view.release().data());
+    }
     drafter->commit_request_host.row_begin = 0u;
     drafter->commit_request_host.row_count = 0u;
     drafter->gdn_key_heads = static_cast<std::uint32_t>(
@@ -1270,6 +1287,8 @@ Status mtp_drafter_shutdown(MtpDrafter& drafter, hipStream_t stream) noexcept {
     drafter.compact_k = nullptr;
     drafter.compact_a = nullptr;
     drafter.commit_request = nullptr;
+    drafter.draft_proposals_device = nullptr;
+    drafter.draft_step_tokens_device = nullptr;
     drafter.qsa_partial_history = nullptr;
     drafter.qsa_count_history = nullptr;
     drafter.qsa_history_rows = 0u;
@@ -1778,6 +1797,63 @@ Result<MtpDraftResult> mtp_draft(
                                      stream);
         if (!first.ok()) return first.status();
         std::copy_n(precomputed_drafts, drafts, result.proposals.begin());
+    } else if (drafts > 1u && drafter.peers.empty() &&
+               drafter.draft_proposals_device != nullptr &&
+               drafter.draft_step_tokens_device != nullptr) {
+        auto first = run_mtp_forward(drafter, first_pass, drafter.last_position, true,
+                                     stream);
+        if (!first.ok()) return first.status();
+        int32_t* prop_dev = drafter.draft_proposals_device;
+        int32_t* step_dev = drafter.draft_step_tokens_device;
+        hipError_t err = hipMemcpyAsync(
+            prop_dev, first.value().sampled_tokens.data<int32_t>(), sizeof(int32_t),
+            hipMemcpyDeviceToDevice, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("mtp draft device proposal copy",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        err = hipMemcpyAsync(
+            step_dev, first.value().sampled_tokens.data<int32_t>(), sizeof(int32_t),
+            hipMemcpyDeviceToDevice, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("mtp draft device step token copy",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        copy = copy_hidden_to_all(drafter, drafter_hidden_output(drafter), 0u, 1u, stream);
+        if (!copy.ok()) return copy;
+        capture_mtp_draft_boundary(drafter, boundary, position, page_tokens, stream);
+        for (uint32_t i = 1u; i < drafts; ++i) {
+            auto step = run_mtp_forward_tokens(
+                drafter, step_dev, 1u, ::shelf::runtime::TokenIdsLocation::Device,
+                position + i - 1u, true, stream);
+            if (!step.ok()) return step.status();
+            err = hipMemcpyAsync(
+                prop_dev + i, step.value().sampled_tokens.data<int32_t>(), sizeof(int32_t),
+                hipMemcpyDeviceToDevice, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("mtp draft device proposal copy",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            if (i + 1u < drafts) {
+                err = hipMemcpyAsync(
+                    step_dev, step.value().sampled_tokens.data<int32_t>(), sizeof(int32_t),
+                    hipMemcpyDeviceToDevice, stream);
+                if (err != hipSuccess) {
+                    return Status::hip_error("mtp draft device step token copy",
+                                             hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                copy = copy_hidden_to_all(drafter, drafter_hidden_output(drafter), 0u, 1u,
+                                          stream);
+                if (!copy.ok()) return copy;
+            }
+        }
+        err = hipMemcpy(result.proposals.data(), prop_dev,
+                        static_cast<std::size_t>(drafts) * sizeof(int32_t),
+                        hipMemcpyDeviceToHost);
+        if (err != hipSuccess) {
+            return Status::hip_error("mtp draft proposals d2h", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
     } else {
         auto first = run_mtp_forward(drafter, first_pass, drafter.last_position, true,
                                      stream);
@@ -1797,9 +1873,11 @@ Result<MtpDraftResult> mtp_draft(
             auto sampled = copy_sampled_token(step.value().sampled_tokens, stream);
             if (!sampled.ok()) return sampled.status();
             result.proposals[i] = sampled.value();
-            copy = copy_hidden_to_all(drafter, drafter_hidden_output(drafter), 0u, 1u,
-                                        stream);
-            if (!copy.ok()) return copy;
+            if (i + 1u < drafts) {
+                copy = copy_hidden_to_all(drafter, drafter_hidden_output(drafter), 0u, 1u,
+                                          stream);
+                if (!copy.ok()) return copy;
+            }
         }
     }
 
@@ -2354,8 +2432,64 @@ Status mtp_draft_batch(
                 ++batch.num_prefill_requests;
         }
         batch.num_verify_requests = 0u;
+        bool all_no_window = true;
+        for (std::size_t i : active) {
+            if (slots[i].drafter->window_tokens != 0u) {
+                all_no_window = false;
+                break;
+            }
+        }
+        if (!all_no_window && token_count != 0u) {
+            const uint32_t mask_bytes = context.drafters.empty() ? 0u : context.drafters.front()->mask_bytes;
+            void* dst = executor.input_mask.data<void>();
+            if (dst != nullptr && mask_bytes != 0u) {
+                std::vector<std::uint8_t> host(
+                    static_cast<std::size_t>(token_count) * mask_bytes, 0u);
+                uint32_t row_off = 0u;
+                for (std::size_t b = 0u; b < active.size(); ++b) {
+                    const MtpDrafter& d = *slots[active[b]].drafter;
+                    if (d.window_tokens == 0u) {
+                        std::memset(
+                            host.data() + static_cast<std::size_t>(row_off) * mask_bytes,
+                            0xFF, static_cast<std::size_t>(row_counts[b]) * mask_bytes);
+                    } else {
+                        fill_draft_window_mask_rows(
+                            host.data() + static_cast<std::size_t>(row_off) * mask_bytes,
+                            mask_bytes, d.sink_tokens, d.window_tokens, prefixes[b],
+                            row_counts[b]);
+                    }
+                    row_off += row_counts[b];
+                }
+                const hipError_t err = hipMemcpyAsync(
+                    dst, host.data(), host.size(), hipMemcpyHostToDevice, stream);
+                if (err != hipSuccess) {
+                    return Status::hip_error("mtp batch window mask upload",
+                                             hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                for (std::size_t r = 0u; r < context.peer_shared_drafts.size(); ++r) {
+                    const MtpDraftPeer& peer = slots[active[0]].drafter->peers[r];
+                    auto scope = shelf::gpu::ScopedDevice::create(peer.device);
+                    if (!scope.ok()) return scope.status();
+                    void* peer_dst = context.peer_shared_drafts[r]->executor.input_mask.data<void>();
+                    if (peer_dst == nullptr) continue;
+                    const hipError_t perr = hipMemcpyAsync(
+                        peer_dst, host.data(), host.size(), hipMemcpyHostToDevice, peer.stream);
+                    if (perr != hipSuccess) {
+                        return Status::hip_error("mtp batch peer window mask upload",
+                                                 hipGetErrorString(perr), __FILE__, __LINE__);
+                    }
+                }
+                if (hipStreamSynchronize(stream) != hipSuccess) {
+                    return Status::hip_error("mtp batch window mask sync",
+                                             hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                }
+            }
+        }
+        ::shelf::runtime::ExecuteBatchOptions options;
+        options.use_verify_graph = compute_logits && token_count <= 64u && active.size() <= 8u;
+        options.mask_all_ones = all_no_window;
         if (context.peer_shared_drafts.empty()) {
-            return execute_batch(executor, batch, stream);
+            return execute_batch(executor, batch, stream, options);
         }
         auto* hook = context.drafters.empty()
             ? nullptr
@@ -2382,7 +2516,7 @@ Status mtp_draft_batch(
             }
             aux.push_back(std::move(peer));
         }
-        return hook->on_execute_aux(batch, aux, nullptr);
+        return ::shelf::runtime::detail::execute_aux_ranks(*hook, batch, aux, options);
     };
     auto copy_sampled_host = [](const gpu::Tensor& tensor, std::size_t n)
         -> Result<std::vector<int32_t>> {
@@ -3018,7 +3152,8 @@ ScheduledBatch make_single_request_batch(
     ::shelf::runtime::ExecutionClass execution_class,
     bool speculative_verify,
     const SamplingConfig* sampling,
-    uint64_t sampling_index) {
+    uint64_t sampling_index,
+    ::shelf::runtime::TokenIdsLocation token_location) {
     ScheduledRequest request;
     request.sequence = &sequence;
     request.handle = sequence.request_handle();
@@ -3038,7 +3173,7 @@ ScheduledBatch make_single_request_batch(
 
     ScheduledBatch batch;
     batch.token_ids = tokens;
-    batch.token_ids_location = ::shelf::runtime::TokenIdsLocation::Host;
+    batch.token_ids_location = token_location;
     batch.requests = requests;
     batch.num_tokens = num_tokens;
     batch.num_requests = 1u;
@@ -3050,6 +3185,15 @@ ScheduledBatch make_single_request_batch(
         execution_class == ::shelf::runtime::ExecutionClass::PREFILL ? 1u : 0u;
     batch.speculative_verify = speculative_verify;
     return batch;
+}
+
+Result<BatchExecutionOutput> execute_aux_ranks(
+    TpBatchHook& hook,
+    const ScheduledBatch& batch,
+    std::span<const TpAuxRank> aux,
+    const ExecuteBatchOptions& options) {
+    std::vector<ExecuteBatchOptions> per_rank(aux.size(), options);
+    return hook.on_execute_aux(batch, aux, per_rank.data());
 }
 
 }  // namespace shelf::runtime::detail

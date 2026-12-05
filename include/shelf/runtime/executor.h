@@ -353,6 +353,7 @@ struct GraphCacheSlot {
     uint8_t has_token_bitmask = 0;
     uint8_t sampled_ids_only = 0;
     bool has_external_input = false;
+    bool block_mask_all_ones = false;
     uint32_t capture_rows = 0;
     const void* gdn_conv_history = nullptr;
     const void* gdn_recurrent_history = nullptr;
@@ -694,6 +695,7 @@ struct ExecuteBatchOptions {
     uint32_t prepared_external_input_rows = 0u;
     bool tp_graph_replay_only = false;
     bool use_verify_graph = false;
+    bool mask_all_ones = false;
     PrefixBoundaryCapturePlan prefix_capture{};
 };
 

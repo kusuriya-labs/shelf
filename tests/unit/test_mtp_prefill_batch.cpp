@@ -1,6 +1,7 @@
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
+#include <shelf/runtime/tp/tp_batch_hook.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,42 @@ void check(bool cond, const std::string& msg) {
         std::printf("FAIL %s\n", msg.c_str());
     }
 }
+
+struct RecordingTpHook final : shelf::runtime::TpBatchHook {
+    std::size_t aux_ranks = 0u;
+    bool all_options_matched = false;
+    shelf::runtime::ExecuteBatchOptions expected{};
+
+    shelf::Status on_sequence_created(const shelf::state::PagedSequenceState&) override {
+        return shelf::Status::make_ok();
+    }
+    shelf::Status on_sequence_released(const shelf::state::PagedSequenceState&) override {
+        return shelf::Status::make_ok();
+    }
+    shelf::Result<shelf::runtime::BatchExecutionOutput> on_execute(
+        const shelf::runtime::ScheduledBatch&) override {
+        return shelf::runtime::BatchExecutionOutput{};
+    }
+    shelf::Result<shelf::runtime::BatchExecutionOutput> on_execute(
+        const shelf::runtime::ScheduledBatch&,
+        const shelf::runtime::ExecuteBatchOptions*) override {
+        return shelf::runtime::BatchExecutionOutput{};
+    }
+    shelf::Result<shelf::runtime::BatchExecutionOutput> on_execute_aux(
+        const shelf::runtime::ScheduledBatch&,
+        std::span<const shelf::runtime::TpAuxRank> ranks,
+        const shelf::runtime::ExecuteBatchOptions* per_rank) override {
+        aux_ranks = ranks.size();
+        all_options_matched = (per_rank != nullptr && ranks.size() >= 2u);
+        for (std::size_t r = 0u; r < ranks.size() && per_rank != nullptr; ++r) {
+            if (per_rank[r].use_verify_graph != expected.use_verify_graph ||
+                per_rank[r].mask_all_ones != expected.mask_all_ones) {
+                all_options_matched = false;
+            }
+        }
+        return shelf::runtime::BatchExecutionOutput{};
+    }
+};
 
 }  // namespace
 
@@ -112,6 +149,27 @@ int main() {
         const auto st = shelf::scheduling::validate_scheduled_batch(batch, 512u, 4u);
         check(st.ok(), "spec_verify 1-token validates: " + st.message());
         check(batch.num_verify_requests == 1u, "spec_verify 1-token count");
+    }
+
+    {
+        const auto dev_batch = shelf::runtime::detail::make_single_request_batch(
+            seq, requests, &single_token, 1u, 16385u, 1u, true, true,
+            shelf::runtime::ExecutionClass::DECODE, false, nullptr, 0u,
+            shelf::runtime::TokenIdsLocation::Device);
+        check(dev_batch.token_ids_location == shelf::runtime::TokenIdsLocation::Device,
+              "device token_ids_location preserved");
+
+        RecordingTpHook hook;
+        hook.expected.use_verify_graph = true;
+        hook.expected.mask_all_ones = true;
+        std::vector<shelf::runtime::TpAuxRank> aux(3u);
+        aux[0].sequences.push_back(&seq);
+        aux[1].sequences.push_back(&seq);
+        aux[2].sequences.push_back(&seq);
+        const auto res = shelf::runtime::detail::execute_aux_ranks(
+            hook, dev_batch, aux, hook.expected);
+        check(res.ok() && hook.aux_ranks == 3u && hook.all_options_matched,
+              "execute_aux_ranks supplies per_rank[0..aux.size()-1]");
     }
 
     if (g_fail != 0) {

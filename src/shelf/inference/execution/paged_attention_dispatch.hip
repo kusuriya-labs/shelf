@@ -274,7 +274,7 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
     c.elems_per_page = epp;
     c.elems_per_layer = epl;
     c.scale = b.scalar_a;
-    if (b.input_count == 2u) {
+    if (b.input_count == 2u && !ctx.block_mask_all_ones) {
         if (b.rotary_dim == 0u || (b.rotary_dim & (b.rotary_dim - 1u)) != 0u)
             return Status::invalid_state(
                 "paged-attention: block mask size is not a power of two", __FILE__,
@@ -1112,7 +1112,7 @@ Result<OptimizedLaunchResult> try_launch_paged_attention(
     if (dispatch_index >= program.dispatches.size())
         return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     const auto& b = program.dispatches[dispatch_index];
-    const bool has_mask = b.input_count == 2u;
+    const bool has_mask = b.input_count == 2u && !ctx.block_mask_all_ones;
     const bool has_tree = ctx.spec.tree_anc_offsets != nullptr ||
                           ctx.spec.tree_anc_positions != nullptr ||
                           ctx.spec.tree_committed_end != 0u;

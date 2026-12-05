@@ -173,6 +173,8 @@ struct MtpDrafter {
     std::uint64_t compact_a_layer_stride = 0;
     ::shelf::runtime::DeviceRequestDescriptor* commit_request = nullptr;
     ::shelf::runtime::DeviceRequestDescriptor commit_request_host{};
+    int32_t* draft_proposals_device = nullptr;
+    int32_t* draft_step_tokens_device = nullptr;
     std::uint32_t gdn_key_heads = 0;
 
     const state::GdnStatePool* target_pool = nullptr;
@@ -447,7 +449,15 @@ ScheduledBatch make_single_request_batch(
     ::shelf::runtime::ExecutionClass execution_class,
     bool speculative_verify,
     const SamplingConfig* sampling,
-    uint64_t sampling_index);
+    uint64_t sampling_index,
+    ::shelf::runtime::TokenIdsLocation token_location =
+        ::shelf::runtime::TokenIdsLocation::Host);
+
+Result<BatchExecutionOutput> execute_aux_ranks(
+    TpBatchHook& hook,
+    const ScheduledBatch& batch,
+    std::span<const TpAuxRank> aux,
+    const ExecuteBatchOptions& options);
 
 }  // namespace detail
 }  // namespace runtime

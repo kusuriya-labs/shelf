@@ -211,6 +211,7 @@ Status build_host_execution_context(
     ctx.spec.tree_committed_end_rows = options.tree_committed_end_rows;
     ctx.spec.tree_row_parent = options.tree_row_parent;
     ctx.rope_positions = options.rope_positions;
+    ctx.block_mask_all_ones = options.mask_all_ones;
     ctx.model_state = executor.host_model_state;
     ctx.cpu_moe = executor.cpu_moe.get();
     if (program.weight_slot_count > executor.host_weight_slots.size()) {
@@ -686,6 +687,7 @@ static bool attention_plan_key_for(
     uint32_t num_requests,
     uint32_t max_visible_tokens,
     bool use_prefill, uint32_t num_verify_requests,
+    bool mask_all_ones,
     uint32_t& out_key) {
     size_t attention_index = program.dispatches.size();
     for (size_t i = 0; i < program.dispatches.size(); ++i) {
@@ -764,6 +766,7 @@ static bool attention_plan_key_for(
     ctx.num_requests = num_requests;
     ctx.num_verify_requests = num_verify_requests;
     ctx.spec.max_visible_tokens = max_visible_tokens;
+    ctx.block_mask_all_ones = mask_all_ones;
     ctx.batch_context = executor.batch_context;
     auto sig = runtime::paged_attention_plan_signature(
         program, attention_index, ctx, use_prefill);
@@ -1296,6 +1299,10 @@ Result<PendingBatch> submit_co_batch(
         R == 1u && (dflash_target || N <= 64u);
     const bool multi_verify_graph =
         options.use_verify_graph && !dflash_target && R >= 1u && R <= 8u && N <= 64u;
+    const bool prefill_graph =
+        options.use_verify_graph && !dflash_target &&
+        exec_role == ::shelf::runtime::ExecutionRole::Prefill &&
+        R >= 1u && R <= 8u && N <= 64u && prep.num_stochastic_outputs == 0u;
     const bool verify_graph = verify_graph_enabled &&
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         (single_verify_graph || multi_verify_graph) &&
@@ -1313,7 +1320,7 @@ Result<PendingBatch> submit_co_batch(
     const bool dflash_verify_rows_supported =
         !dflash_verify || N == 4u || N == 8u || N == 10u || N == 16u;
     const bool use_batch_graph_cache =
-        !dflash_verify && (R > 1u || (verify_graph && options.use_verify_graph));
+        !dflash_verify && (R > 1u || ((verify_graph || prefill_graph) && options.use_verify_graph));
     const bool plamo = executor.config.plamo_hip_graph;
     const char* plamo_graph_env = std::getenv("SHELF_PLAMO_HIP_GRAPH");
     const bool plamo_graph_enabled = plamo_graph_env == nullptr ||
@@ -1544,7 +1551,7 @@ Result<PendingBatch> submit_co_batch(
                   exec_role == ::shelf::runtime::ExecutionRole::Decode)
                : (((R >= 1u && R <= 8u && N == R &&
                     exec_role == ::shelf::runtime::ExecutionRole::Decode) ||
-                   verify_graph))) &&
+                   verify_graph || prefill_graph))) &&
         executor.tp_schedules.empty() &&
         N > 0 &&
         graph_slot_idx >= 0 &&
@@ -1552,7 +1559,7 @@ Result<PendingBatch> submit_co_batch(
         !spec_verify_without_history &&
         graph_tree_supported &&
         dflash_verify_rows_supported &&
-        (exec_role == ::shelf::runtime::ExecutionRole::Decode || verify_graph);
+        (exec_role == ::shelf::runtime::ExecutionRole::Decode || verify_graph || prefill_graph);
     auto stage_graph_inputs = [&]() {
         if (!token_ids_on_device) {
             std::memcpy(executor.host_token_graph_staging, batch.token_ids,
@@ -1571,6 +1578,7 @@ Result<PendingBatch> submit_co_batch(
         if (!attention_plan_key_for(
                 executor, *program, N, R, max_visible_tokens, attn_use_prefill,
                 (verify_graph && !tree_batch) ? num_verify : 0u,
+                options.mask_all_ones,
                 attention_plan_key))
             graph_active = false;
     }
@@ -1790,6 +1798,7 @@ Result<PendingBatch> submit_co_batch(
                     s.has_token_bitmask == static_cast<uint8_t>(prep.has_token_bitmask) &&
                     s.sampled_ids_only == graph_sampled_ids_only &&
                     s.has_external_input == has_external_input &&
+                    s.block_mask_all_ones == options.mask_all_ones &&
                     s.external_input_staging_ptr == live_ext_staging_ptr &&
                     s.external_input_staging_bytes == live_ext_staging_bytes &&
                     s.graph_token_bitmask_staging_ptr == live_bitmask_ptr &&
@@ -1934,6 +1943,7 @@ Result<PendingBatch> submit_co_batch(
                             gslot->has_token_bitmask = static_cast<uint8_t>(prep.has_token_bitmask);
                             gslot->sampled_ids_only = graph_sampled_ids_only;
                             gslot->has_external_input = has_external_input;
+                            gslot->block_mask_all_ones = options.mask_all_ones;
                             gslot->capture_rows = graph_capture_rows;
                             gslot->gdn_conv_history = graph_gdn_conv_history;
                             gslot->gdn_recurrent_history = graph_gdn_recurrent_history;

@@ -632,6 +632,10 @@ struct ServeController::Impl {
         if (cache == nullptr || position == 0u || context->drafter->ring_pages == 0u) {
             return shelf::Status::make_ok();
         }
+        const uint32_t mtp_pos = context->drafter->sequence->position;
+        if (mtp_pos != position && mtp_pos + 1u != position) {
+            return shelf::Status::make_ok();
+        }
         const uint32_t page_tokens = state.config_.page_tokens;
         if (page_tokens == 0u || position % page_tokens != 0u)
             return shelf::Status::make_ok();

@@ -19,6 +19,7 @@
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
+#include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/optimized/linear/fp8.h>
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/fused/bf16_linear_pair.h>
@@ -675,46 +676,19 @@ bool exl3_grouped_projection_bits_match(uint32_t first_bits, uint32_t other_bits
 // EXL3-INT8 (mul24): rotate + int8-quantize the activations, run the int8 WMMA GEMM that decodes the resident
 // trellis on every read, then rotate the output back. The three launches share the EXL3 workspace of the executor:
 // the xrot region holds the int8 codes and their scales, the accum region the F32 pre-rotation output.
-Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
+Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
+    const ::shelf::runtime::WeightSlot& e,
+    const HostResolvedValue& in,
+    const HostResolvedValue& dst,
+    uint32_t rows,
+    bool out_bf16,
     HostExecutionContext& ctx,
-    hipStream_t stream, const ::shelf::kernel::Exl3SwigluProducer* producer,
+    hipStream_t stream,
+    const ::shelf::kernel::Exl3SwigluProducer* producer,
     const ::shelf::kernel::Exl3GdnProducer* gdn_producer,
-    const ::shelf::kernel::Exl3AttnProducer* attn_producer, BoundaryDeferred* deferred,
+    const ::shelf::kernel::Exl3AttnProducer* attn_producer,
+    BoundaryDeferred* deferred,
     const FinalProducer* final_producer) {
-    if (deferred) *deferred = {};
-    if (b.output_count != 1 || b.input_count != 1)
-        return Status::invalid_state("exl3 int8 linear: bad io count", __FILE__, __LINE__);
-    if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
-        return Status::invalid_state("exl3 int8 linear: weight_index invalid", __FILE__, __LINE__);
-    const ::shelf::runtime::WeightSlot e = ctx.weights[b.weight_index];
-    if (e.encoding != 4u || e.device_ptr != nullptr || e.codes == nullptr || e.exl3_suh == nullptr ||
-        e.exl3_svh == nullptr || e.preshuffled) {
-        return Status::invalid_state("exl3 int8 linear: bad weight slot", __FILE__, __LINE__);
-    }
-    if (e.rows == 0 || e.cols == 0 || e.k_padded != e.cols || (e.cols % 128u) != 0u || (e.rows % 128u) != 0u)
-        return Status::invalid_state("exl3 int8 linear: weight dims invalid", __FILE__, __LINE__);
-    auto in_res = resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
-    if (!in_res.ok()) return in_res.status();
-    const HostResolvedValue in = in_res.value();
-    if (in.dtype != ValueDType::BF16) return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    if (in.feature_count != e.cols)
-        return Status::invalid_state("exl3 int8 linear: input features != weight cols", __FILE__, __LINE__);
-    auto out_res = resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
-    if (!out_res.ok()) return out_res.status();
-    const HostResolvedValue dst = out_res.value();
-    const uint64_t expected_out_features =
-        e.output_col_total != 0u ? static_cast<uint64_t>(e.output_col_total) : static_cast<uint64_t>(e.rows);
-    if (static_cast<uint64_t>(dst.feature_count) != expected_out_features)
-        return Status::invalid_state("exl3 int8 linear: output features mismatch", __FILE__, __LINE__);
-    if (e.output_col_total != 0u &&
-        static_cast<uint64_t>(e.output_col_offset) + e.rows > static_cast<uint64_t>(e.output_col_total))
-        return Status::invalid_state("exl3 int8 linear: column offset out of range", __FILE__, __LINE__);
-    const bool out_bf16 = dst.dtype == ValueDType::BF16;
-    if (!out_bf16 && dst.dtype != ValueDType::F32)
-        return Status::invalid_state("exl3 int8 linear: output dtype not BF16/F32", __FILE__, __LINE__);
-    const uint32_t rows = rows_for(dst, ctx);
     if (rows == 0u) return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
     if (ctx.exl3_xrot == nullptr || ctx.exl3_accum == nullptr)
         return Status::invalid_state("exl3 int8 linear: no EXL3 workspace", __FILE__, __LINE__);
@@ -1015,6 +989,192 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
     record_physical_launch(launches);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+}
+
+Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
+    const ::shelf::runtime::Program& program,
+    const ::shelf::runtime::DispatchBinding& b,
+    HostExecutionContext& ctx,
+    hipStream_t stream, const ::shelf::kernel::Exl3SwigluProducer* producer,
+    const ::shelf::kernel::Exl3GdnProducer* gdn_producer,
+    const ::shelf::kernel::Exl3AttnProducer* attn_producer, BoundaryDeferred* deferred,
+    const FinalProducer* final_producer) {
+    if (deferred) *deferred = {};
+    if (b.output_count != 1 || b.input_count != 1)
+        return Status::invalid_state("exl3 int8 linear: bad io count", __FILE__, __LINE__);
+    if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
+        return Status::invalid_state("exl3 int8 linear: weight_index invalid", __FILE__, __LINE__);
+    const ::shelf::runtime::WeightSlot e = ctx.weights[b.weight_index];
+    if (e.encoding != 4u || e.device_ptr != nullptr || e.codes == nullptr || e.exl3_suh == nullptr ||
+        e.exl3_svh == nullptr || e.preshuffled) {
+        return Status::invalid_state("exl3 int8 linear: bad weight slot", __FILE__, __LINE__);
+    }
+    if (e.rows == 0 || e.cols == 0 || e.k_padded != e.cols || (e.cols % 128u) != 0u || (e.rows % 128u) != 0u)
+        return Status::invalid_state("exl3 int8 linear: weight dims invalid", __FILE__, __LINE__);
+    auto in_res = resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
+    if (!in_res.ok()) return in_res.status();
+    const HostResolvedValue in = in_res.value();
+    if (in.dtype != ValueDType::BF16) return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
+    if (in.feature_count != e.cols)
+        return Status::invalid_state("exl3 int8 linear: input features != weight cols", __FILE__, __LINE__);
+    auto out_res = resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
+    if (!out_res.ok()) return out_res.status();
+    const HostResolvedValue dst = out_res.value();
+    const uint64_t expected_out_features =
+        e.output_col_total != 0u ? static_cast<uint64_t>(e.output_col_total) : static_cast<uint64_t>(e.rows);
+    if (static_cast<uint64_t>(dst.feature_count) != expected_out_features)
+        return Status::invalid_state("exl3 int8 linear: output features mismatch", __FILE__, __LINE__);
+    if (e.output_col_total != 0u &&
+        static_cast<uint64_t>(e.output_col_offset) + e.rows > static_cast<uint64_t>(e.output_col_total))
+        return Status::invalid_state("exl3 int8 linear: column offset out of range", __FILE__, __LINE__);
+    const bool out_bf16 = dst.dtype == ValueDType::BF16;
+    if (!out_bf16 && dst.dtype != ValueDType::F32)
+        return Status::invalid_state("exl3 int8 linear: output dtype not BF16/F32", __FILE__, __LINE__);
+    const uint32_t rows = rows_for(dst, ctx);
+    return launch_linear_exl3_mul24_resolved(
+        e, in, dst, rows, out_bf16, ctx, stream,
+        producer, gdn_producer, attn_producer, deferred, final_producer);
+}
+
+Result<OptimizedLaunchResult> try_launch_mtp_fc_hidden_combine(
+    const ::shelf::runtime::Program& program,
+    size_t dispatch_index,
+    size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    constexpr OptimizedLaunchResult miss{OptimizedLaunchKind::NotApplicable};
+    if (dispatch_index + 4u >= dispatch_end) return miss;
+    const auto& d0 = program.dispatches[dispatch_index];
+    if (d0.kernel_id != KernelId::LINEAR_EXL3_INT8 || d0.input_count != 1u ||
+        d0.output_count != 1u || d0.weight_index >= ctx.weight_count || ctx.weights == nullptr)
+        return miss;
+    const auto& d1 = program.dispatches[dispatch_index + 1u];
+    if (d1.kernel_id != KernelId::RESIDUAL_ADD || d1.input_count != 2u || d1.output_count != 1u)
+        return miss;
+    uint32_t emb_slot = UINT32_MAX;
+    if (d1.input_slots[1] == d0.output_slots[0]) emb_slot = d1.input_slots[0];
+    else if (d1.input_slots[0] == d0.output_slots[0]) emb_slot = d1.input_slots[1];
+    else return miss;
+    const uint32_t weight_idx = d0.weight_index;
+    const ::shelf::runtime::WeightSlot& w = ctx.weights[weight_idx];
+    if (w.encoding != 4u || w.device_ptr != nullptr || w.codes == nullptr ||
+        w.exl3_suh == nullptr || w.exl3_svh == nullptr || w.preshuffled ||
+        w.output_col_total != 0u || w.output_col_offset != 0u ||
+        w.rows == 0u || w.cols == 0u || w.k_padded != w.cols ||
+        (w.cols % 128u) != 0u || (w.rows % 128u) != 0u)
+        return miss;
+
+    auto in0_res = resolve_host_value(program, ::shelf::runtime::ValueId{d0.input_slots[0]}, ctx);
+    if (!in0_res.ok()) return in0_res.status();
+    const HostResolvedValue in0 = in0_res.value();
+    if (in0.dtype != ValueDType::BF16 || in0.feature_count != w.cols) return miss;
+    auto emb_res = resolve_host_value(program, ::shelf::runtime::ValueId{emb_slot}, ctx);
+    if (!emb_res.ok()) return emb_res.status();
+    const HostResolvedValue emb = emb_res.value();
+    if (emb.dtype != ValueDType::BF16 || emb.feature_count != w.rows) return miss;
+    const uint32_t rows = rows_for(emb, ctx);
+    if (rows == 0u || rows_for(in0, ctx) != rows) return miss;
+
+    const uint32_t hidden = w.rows;
+    size_t pos = dispatch_index + 2u;
+    uint32_t prev_cat_slot = d1.output_slots[0];
+    uint32_t hc = 1u;
+    while (pos + 2u < dispatch_end) {
+        const auto& fc = program.dispatches[pos];
+        const auto& add = program.dispatches[pos + 1u];
+        const auto& cat = program.dispatches[pos + 2u];
+        if (fc.kernel_id != KernelId::LINEAR_EXL3_INT8 || fc.input_count != 1u ||
+            fc.output_count != 1u || fc.weight_index != weight_idx)
+            break;
+        if (add.kernel_id != KernelId::RESIDUAL_ADD || add.input_count != 2u || add.output_count != 1u)
+            break;
+        const bool add_ok =
+            (add.input_slots[0] == emb_slot && add.input_slots[1] == fc.output_slots[0]) ||
+            (add.input_slots[1] == emb_slot && add.input_slots[0] == fc.output_slots[0]);
+        if (!add_ok) break;
+        if (cat.kernel_id != KernelId::CONCAT || cat.input_count != 2u || cat.output_count != 1u)
+            break;
+        if (cat.input_slots[0] != prev_cat_slot || cat.input_slots[1] != add.output_slots[0])
+            break;
+        auto ins_res = resolve_host_value(program, ::shelf::runtime::ValueId{fc.input_slots[0]}, ctx);
+        if (!ins_res.ok()) return ins_res.status();
+        const HostResolvedValue ins = ins_res.value();
+        if (ins.dtype != ValueDType::BF16 || ins.feature_count != w.cols || ins.row_stride != in0.row_stride)
+            break;
+        if (reinterpret_cast<uintptr_t>(ins.ptr) !=
+            reinterpret_cast<uintptr_t>(in0.ptr) + static_cast<size_t>(hc) * w.cols * sizeof(bf16_t))
+            break;
+        prev_cat_slot = cat.output_slots[0];
+        pos += 3u;
+        ++hc;
+    }
+    if (hc < 2u || in0.row_stride != static_cast<uint32_t>(hc) * w.cols) return miss;
+    auto hyper_res = resolve_host_value(program, ::shelf::runtime::ValueId{prev_cat_slot}, ctx);
+    if (!hyper_res.ok()) return hyper_res.status();
+    const HostResolvedValue hyper = hyper_res.value();
+    if (hyper.dtype != ValueDType::BF16 || hyper.feature_count != hc * hidden ||
+        hyper.row_stride != hc * hidden || rows_for(hyper, ctx) != rows)
+        return miss;
+
+    auto overlaps = [](const void* a_ptr, size_t a_bytes, const void* b_ptr, size_t b_bytes) -> bool {
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a_ptr);
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(b_ptr);
+        return a0 < b0 + b_bytes && b0 < a0 + a_bytes;
+    };
+    const uint32_t total_rows = rows * hc;
+    const size_t in_bytes = static_cast<size_t>(total_rows) * w.cols * sizeof(bf16_t);
+    const size_t hyper_bytes = static_cast<size_t>(total_rows) * hidden * sizeof(bf16_t);
+    const size_t emb_bytes = static_cast<size_t>(rows) * emb.row_stride * sizeof(bf16_t);
+    const bool overlap_in = overlaps(hyper.ptr, hyper_bytes, in0.ptr, in_bytes);
+    const bool overlap_emb = overlaps(hyper.ptr, hyper_bytes, emb.ptr, emb_bytes);
+    const bool use_scratch = overlap_in || overlap_emb;
+    void* gemm_dst_ptr = hyper.ptr;
+    const void* add_emb_ptr = emb.ptr;
+    uint32_t add_emb_stride = emb.row_stride;
+    if (use_scratch) {
+        const size_t aligned_hyper = (hyper_bytes + 255u) & ~size_t{255u};
+        const size_t emb_copy_bytes = overlap_emb ? static_cast<size_t>(rows) * hidden * sizeof(bf16_t) : 0u;
+        if (ctx.scratch == nullptr ||
+            static_cast<size_t>(ctx.scratch_floats) * sizeof(float) < aligned_hyper + emb_copy_bytes)
+            return miss;
+        gemm_dst_ptr = static_cast<void*>(ctx.scratch);
+        if (overlap_emb) {
+            bf16_t* emb_tmp = reinterpret_cast<bf16_t*>(reinterpret_cast<uint8_t*>(ctx.scratch) + aligned_hyper);
+            const hipError_t cerr = hipMemcpy2DAsync(
+                emb_tmp, static_cast<size_t>(hidden) * sizeof(bf16_t),
+                emb.ptr, static_cast<size_t>(emb.row_stride) * sizeof(bf16_t),
+                static_cast<size_t>(hidden) * sizeof(bf16_t), rows,
+                hipMemcpyDeviceToDevice, stream);
+            if (cerr != hipSuccess)
+                return Status::hip_error("mtp fc_hidden emb copy", hipGetErrorString(cerr), __FILE__, __LINE__);
+            add_emb_ptr = emb_tmp;
+            add_emb_stride = hidden;
+        }
+    }
+
+    HostResolvedValue flat_in = in0;
+    flat_in.row_stride = w.cols;
+    flat_in.feature_count = w.cols;
+    HostResolvedValue flat_dst = hyper;
+    flat_dst.ptr = gemm_dst_ptr;
+    flat_dst.row_stride = hidden;
+    flat_dst.feature_count = hidden;
+
+    auto launched = launch_linear_exl3_mul24_resolved(
+        w, flat_in, flat_dst, total_rows, true, ctx, stream,
+        nullptr, nullptr, nullptr, nullptr, nullptr);
+    if (!launched.ok() || launched.value().kind != OptimizedLaunchKind::Launched)
+        return launched;
+
+    const hipError_t herr = ::shelf::kernel::launch_broadcast_residual_add_bf16(
+        static_cast<const bf16_t*>(add_emb_ptr), add_emb_stride,
+        static_cast<const bf16_t*>(gemm_dst_ptr), hidden,
+        static_cast<bf16_t*>(hyper.ptr), hidden,
+        rows, hc, hidden, stream);
+    if (herr != hipSuccess)
+        return Status::hip_error("mtp fc_hidden broadcast add", hipGetErrorString(herr), __FILE__, __LINE__);
+    record_physical_launch(1u);
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, static_cast<uint32_t>(pos - dispatch_index)};
 }
 
 Result<OptimizedLaunchResult> try_launch_linear_bf16(
@@ -2756,6 +2916,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
         case KernelId::MOE_COMBINE:
             return try_launch_moe_combine(program, b, ctx, stream);
         case KernelId::LINEAR_EXL3_INT8: {
+            auto mtp_fc = try_launch_mtp_fc_hidden_combine(program, dispatch_index, dispatch_end, ctx, stream);
+            if (!mtp_fc.ok() || mtp_fc.value().kind == OptimizedLaunchKind::Launched) return mtp_fc;
             auto projected = try_launch_exl3_projection(program, dispatch_index, dispatch_end, ctx, stream);
             if (!projected.ok() || projected.value().kind == OptimizedLaunchKind::Launched) return projected;
             return try_launch_linear_exl3_with_boundary(program, dispatch_index, dispatch_end, ctx, stream);
