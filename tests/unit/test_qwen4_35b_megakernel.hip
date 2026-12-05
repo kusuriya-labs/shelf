@@ -2571,6 +2571,184 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     }
 }
 
+void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 8256u;       // 2064 QSA blocks (> 8192 visible_tok)
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = (kMaxSeq + kPageTokens - 1u) / kPageTokens;  // 516 pages
+    constexpr uint32_t kPrefillTokens = 8200u;  // 2050 complete QSA blocks
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+    const shelf::kernel::RotG4KVCacheFormat rot_fmt{4u, 4u, 16u};
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 2560ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "rotg4 compacted 8K arena");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(8256u);
+    build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+
+    shelf::qwen4::Qwen4LowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "rotg4 compacted 8K lower");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+
+    auto run_8k = [&](bool enable_mega, std::vector<float>& logits_out,
+                      std::vector<uint32_t>& mask_out, uint64_t& decode_launches) {
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
+        auto run_arena_res = shelf::gpu::GpuArena::create(0, 1280ull * 1024ull * 1024ull);
+        check(run_arena_res.ok(), "rotg4 compacted 8K run arena");
+        if (!run_arena_res.ok()) return;
+        shelf::gpu::GpuArena run_arena = run_arena_res.release();
+
+        auto slots = st::SequenceSlotPool::create(run_arena, 2u, kPages);
+        auto gdn = st::GdnStatePool::create(run_arena, 2u, gdn_layout);
+        auto kv = st::PagedKVPool::create(run_arena, kPages, kPageTokens, 10u, 2u, 256u,
+                                          shelf::kernel::KVCacheDType::ROTG4, rot_fmt);
+        auto seq = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(seq.ok(), "rotg4 compacted 8K seq");
+
+        q35::ExecutorModelInput input;
+        input.model.geometry.hidden_size = cfg.hidden_size;
+        input.model.geometry.vocab_size = cfg.vocab_size;
+        input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
+        input.model.embed_tokens = &weights.embed_tokens;
+        input.lowered = lowered.value();
+        input.uses_qsa_state = true;
+        input.qsa_layers = 10u;
+        input.qsa_head_dim = 128u;
+        input.qsa_max_blocks = kMaxSeq / 4u;  // 2064 blocks
+        input.qsa_compress_ratio = 4u;
+        input.uses_ple_conv_state = true;
+        input.ple_conv_layers = 1u;
+        input.ple_conv_channels = 4u * 2048u;
+
+        q35::ExecutorConfig ec;
+        apply_qwen4_config(ec, cfg, weights);
+        ec.max_batch_rows = 1024u;
+        ec.max_scheduled_requests = 1u;
+        ec.max_scheduled_output_rows = 1u;
+        ec.max_context_tokens = kMaxSeq;
+        ec.external_hidden_input = true;
+        ec.external_hidden_width = 2048u;
+
+        auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                           kv.value(), run_arena, ec);
+        check(ex_res.ok(), "rotg4 compacted 8K create_executor");
+        if (!ex_res.ok()) return;
+        q35::Executor ex = ex_res.release();
+        ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& out) {
+            out.resize(static_cast<size_t>(b.num_tokens) * 2048u);
+            for (uint32_t r = 0u; r < b.num_tokens; ++r) {
+                const int32_t tok = b.token_ids[r];
+                for (uint32_t c = 0u; c < 2048u; ++c) {
+                    const float v = 0.01f * std::sin(0.019f * float((tok * 31 + c) % 257));
+                    out[static_cast<size_t>(r) * 2048u + c] = shelf::bf16_t{shelf::f32_to_bf16_rne(v)};
+                }
+            }
+            return shelf::Status::make_ok();
+        };
+
+        std::vector<rt::ScheduledRequest> reqs;
+        for (uint32_t off = 0u; off < kPrefillTokens; off += 820u) {
+            const uint32_t n = std::min<uint32_t>(820u, kPrefillTokens - off);
+            std::vector<int32_t> chunk(n);
+            for (uint32_t i = 0u; i < n; ++i) {
+                chunk[i] = static_cast<int32_t>((off + i * 17u + 3u) % (kVocab - 1u));
+            }
+            auto pr = q35::execute_batch(ex, make_batch(seq.value(), reqs, chunk), stream);
+            if (!pr.ok()) {
+                std::fprintf(stderr, "rotg4 compacted 8K prefill chunk off=%u failed: %s\n",
+                             off, pr.status().message().c_str());
+            }
+            check(pr.ok(), "rotg4 compacted 8K prefill chunk");
+            if (!pr.ok()) {
+                (void)st::release_paged_sequence_state(seq.value(), stream);
+                (void)q35::executor_shutdown(ex);
+                return;
+            }
+        }
+
+        // Decode step at pos=8200 (visible_tok = 8201 > 8192; 2050 complete blocks + tail block 2050).
+        shelf::execution::perf_stats_reset();
+        const std::vector<int32_t> tok_8k{555};
+        auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok_8k), stream);
+        check(dr.ok(), "rotg4 compacted 8K decode step");
+        check(hipStreamSynchronize(stream) == hipSuccess, "rotg4 compacted 8K sync");
+        decode_launches = shelf::execution::perf_stats_instance().physical_kernel_launches;
+        if (dr.ok()) {
+            logits_out.resize(kVocab);
+            check(hipMemcpy(logits_out.data(), dr.value().logits.data(),
+                            kVocab * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                  "rotg4 compacted 8K copy logits");
+        }
+        if (enable_mega) {
+            constexpr size_t kMaskWords = (kMaxSeq / 4u + 31u) / 32u;
+            mask_out.assign(kMaskWords, 0u);
+            check(shelf::execution::copy_qwen4_35b_megakernel_last_block_mask(
+                      ex.qwen4_35b_megakernel_cache, mask_out.data(),
+                      kMaskWords * sizeof(uint32_t), stream).ok(),
+                  "rotg4 compacted 8K copy mega mask");
+        }
+
+        (void)st::release_paged_sequence_state(seq.value(), stream);
+        check(q35::executor_shutdown(ex).ok(), "rotg4 compacted 8K executor_shutdown");
+        unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+        unsetenv("SHELF_QWEN35_PERF_STATS");
+    };
+
+    std::vector<float> ref_logits, mega_logits;
+    std::vector<uint32_t> unused_ref_mask, mega_mask;
+    uint64_t ref_launches = 0u, mega_launches = 0u;
+    run_8k(false, ref_logits, unused_ref_mask, ref_launches);
+    run_8k(true, mega_logits, mega_mask, mega_launches);
+
+    check(ref_launches > 500u, "rotg4 compacted 8K ref launches > 500");
+    check(mega_launches > 0u && mega_launches <= 8u, "rotg4 compacted 8K mega launches <= 8");
+
+    if (!mega_mask.empty()) {
+        uint32_t sel_cnt = 0u, distant_cnt = 0u;
+        for (uint32_t b = 0u; b < 2050u; ++b) {
+            if (((mega_mask[b >> 5u] >> (b & 31u)) & 1u) != 0u) {
+                ++sel_cnt;
+                if (b >= 512u) ++distant_cnt;
+            }
+        }
+        const bool tail_set = ((mega_mask[2050u >> 5u] >> (2050u & 31u)) & 1u) != 0u;
+        std::printf("[qsa_compacted_rotg4 visible_tok=8201] sel_complete=%u distant_gt512=%u tail_2050=%d\n",
+                    sel_cnt, distant_cnt, int(tail_set));
+        check(sel_cnt == 512u && distant_cnt > 0u && tail_set,
+              "compacted ROTG4 8K selects 512 sparse blocks (including >512) + local tail block");
+    }
+
+    check(ref_logits.size() == kVocab && mega_logits.size() == kVocab, "rotg4 compacted 8K logits size");
+    if (ref_logits.size() == kVocab && mega_logits.size() == kVocab) {
+        double max_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        uint32_t arg_ref = 0u, arg_mega = 0u;
+        bool finite = true;
+        for (size_t i = 0u; i < kVocab; ++i) {
+            const float a = ref_logits[i], b = mega_logits[i];
+            if (!std::isfinite(a) || !std::isfinite(b)) finite = false;
+            max_abs = std::max(max_abs, std::abs(double(a) - double(b)));
+            dot += double(a) * double(b);
+            na += double(a) * double(a);
+            nb += double(b) * double(b);
+            if (a > ref_logits[arg_ref]) arg_ref = static_cast<uint32_t>(i);
+            if (b > mega_logits[arg_mega]) arg_mega = static_cast<uint32_t>(i);
+        }
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+        std::printf("[qsa_compacted_rotg4 visible_tok=8201 logits] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
+                    cos_sim, max_abs, arg_ref, arg_mega);
+        check(finite && cos_sim >= 0.9997 && max_abs <= 0.05 && arg_ref == arg_mega,
+              "compacted ROTG4 8K decode logits + top1 match reference");
+    }
+}
+
 void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 128u;
@@ -2716,6 +2894,7 @@ int main() {
     test_invalid_token_id_bounds(stream);
     test_int8_w32_embed_tokens_megakernel(stream);
     test_qsa_long_context_rope_and_over_512_blocks(stream);
+    test_qsa_compacted_rotg4_long_context_parity(stream);
 
     run_parity_suite("EXL3-4.0bpw + BF16-KV", 4u, false,
                      shelf::kernel::KVCacheDType::BF16, {}, true, stream);

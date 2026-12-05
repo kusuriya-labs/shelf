@@ -64,7 +64,11 @@ struct alignas(64) Qwen4_35bCtrl {
     float router_logits[kQwen4_35bExperts];
     int32_t sel_expert[kQwen4_35bTopK];
     float sel_weight[kQwen4_35bTopK];
-    uint32_t hist[256];
+    uint32_t qsa_hist_a[2048];
+    uint32_t qsa_hist_b[1024];
+    uint32_t qsa_cta_gt[kQwen4_35bGrid];
+    uint32_t qsa_cta_eq[kQwen4_35bGrid];
+    uint32_t qsa_sel_blocks[kQwen4_35bIdxTopK + 1u];
 };
 
 // Scratch region layout inside `scratch` (256-byte aligned base):
