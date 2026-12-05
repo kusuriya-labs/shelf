@@ -1,6 +1,7 @@
 #include <shelf/inference/execution/qsa_dispatch.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
+#include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/kernels/model_dispatch_state.h>
 #include <shelf/kernels/fused/qsa_key_cache.h>
@@ -8,6 +9,8 @@
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 namespace shelf::execution {
 
@@ -52,9 +55,9 @@ bool qsa_view_ready(const ::shelf::state::QsaKeyStatePoolDeviceView& view) {
 
 }  // namespace
 
-Result<OptimizedLaunchResult> try_launch_qsa_key_cache(
+static Result<OptimizedLaunchResult> launch_key_cache(
     const Program& program, const DispatchBinding& b, HostExecutionContext& ctx,
-    hipStream_t stream) {
+    hipStream_t stream, const ::shelf::kernel::QsaDecodePrep* prep) {
     if (b.input_count != 1u || b.output_count != 0u)
         return bad("qsa key cache: bad io count");
     const auto* state = find_state_binding(program, b.descriptor_slot);
@@ -159,6 +162,15 @@ Result<OptimizedLaunchResult> try_launch_qsa_key_cache(
                 ctx.spec.qsa_spec_history.journal_state_stride;
         args.journal_rows = ctx.spec.qsa_spec_history.rows;
     }
+    if (prep != nullptr) {
+        const hipError_t error = ::shelf::kernel::launch_qsa_decode_prep(args, *prep, stream);
+        if (error != hipSuccess)
+            return Status::hip_error("qsa decode prep", hipGetErrorString(error),
+                                     __FILE__, __LINE__);
+        record_physical_launch(1u);
+        record_optimized_op(3u);
+        return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+    }
     // Prefill blocks are independent: one CTA per compressed block removes the serial
     // per-token loop. Speculative snapshots still need the ordered path, and the block
     // kernel needs a compress ratio >= 2 to form a block. Measured on R9700 the block
@@ -176,6 +188,106 @@ Result<OptimizedLaunchResult> try_launch_qsa_key_cache(
     record_physical_launch(1u);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+}
+
+Result<OptimizedLaunchResult> try_launch_qsa_key_cache(
+    const Program& program, const DispatchBinding& b, HostExecutionContext& ctx,
+    hipStream_t stream) {
+    return launch_key_cache(program, b, ctx, stream, nullptr);
+}
+
+Result<OptimizedLaunchResult> try_launch_qsa_decode_prep(
+    const Program& program, size_t index, HostExecutionContext& ctx, hipStream_t stream) {
+    const OptimizedLaunchResult skip{};
+    if (index + 2u >= program.dispatches.size()) return skip;
+    const auto& q = program.dispatches[index];
+    const auto& rope = program.dispatches[index + 1u];
+    const auto& cache = program.dispatches[index + 2u];
+    if (q.kernel_id != KernelId::RMS_NORM || rope.kernel_id != KernelId::QSA_ROPE ||
+        cache.kernel_id != KernelId::QSA_KEY_CACHE) {
+        return skip;
+    }
+    static const bool disabled = [] {
+        const char* env = std::getenv("SHELF_DISABLE_QSA_DECODE_PREP");
+        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    static const bool debug =
+        std::getenv("SHELF_OP_DUMP") != nullptr || std::getenv("SHELF_OP_SYNC") != nullptr;
+    if (disabled || debug || ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
+        ctx.prefix_capture_count != 0u || ctx.spec.qsa_replay.rows != 0u ||
+        ctx.staged_requests == nullptr || ctx.device_requests == nullptr ||
+        ctx.actual_rows == 0u || ctx.actual_rows != ctx.staged_request_count ||
+        (ctx.num_requests != 0u && ctx.num_requests != ctx.staged_request_count) ||
+        ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        q.input_count != 1u || q.output_count != 1u ||
+        rope.input_count != 1u || rope.output_count != 1u ||
+        cache.input_count != 1u || cache.output_count != 0u ||
+        q.output_slots[0] != rope.input_slots[0] ||
+        rope.flags != ::shelf::kernel::kQsaHeadDim || rope.group_size != 4u ||
+        cache.group_size == 0u || cache.group_size > 4u ||
+        rope.rotary_dim != cache.rotary_dim ||
+        rope.scalar_a != cache.scalar_a || rope.scalar_b != cache.scalar_b) {
+        return skip;
+    }
+    for (uint32_t r = 0u; r < ctx.staged_request_count; ++r) {
+        if (ctx.staged_requests[r].row_count != 1u) return skip;
+    }
+    const auto* q_normed_val = program.find_value(ValueId{q.output_slots[0]});
+    if (q_normed_val == nullptr ||
+        q_normed_val->storage != ::shelf::runtime::ValueStorage::WORKSPACE ||
+        q_normed_val->row_domain != ValueRowDomain::TOKEN_ROWS ||
+        q_normed_val->slot >= program.workspace.ranges.size() ||
+        program.workspace.ranges[q_normed_val->slot].last_command != index + 1u) {
+        return skip;
+    }
+    PhysicalRmsNormLaunch qn{};
+    auto qs = resolve_rmsnorm_physical(program, q, ctx, qn);
+    if (!qs.ok()) return qs.status();
+    if (qs.value() != PhysicalResolveStatus::Applicable ||
+        qn.variant != PhysicalRmsNormVariant::Bf16PgOnePlus ||
+        qn.rows != ctx.actual_rows ||
+        qn.features != 4u * ::shelf::kernel::kQsaHeadDim ||
+        qn.group_size != ::shelf::kernel::kQsaHeadDim ||
+        qn.input_row_stride < 4u * ::shelf::kernel::kQsaHeadDim) {
+        return skip;
+    }
+    auto k_in = resolve_host_value(program, ValueId{cache.input_slots[0]}, ctx);
+    if (!k_in.ok()) return k_in.status();
+    if (k_in.value().ptr == nullptr || k_in.value().dtype != ValueDType::BF16 ||
+        k_in.value().row_domain != ValueRowDomain::TOKEN_ROWS ||
+        k_in.value().feature_count != ::shelf::kernel::kQsaHeadDim ||
+        k_in.value().row_stride < ::shelf::kernel::kQsaHeadDim) {
+        return skip;
+    }
+    auto out = resolve_host_value(program, ValueId{rope.output_slots[0]}, ctx);
+    if (!out.ok()) return out.status();
+    if (out.value().ptr == nullptr || out.value().dtype != ValueDType::BF16 ||
+        out.value().row_domain != ValueRowDomain::TOKEN_ROWS ||
+        out.value().feature_count != 4u * ::shelf::kernel::kQsaHeadDim ||
+        out.value().row_stride < 4u * ::shelf::kernel::kQsaHeadDim) {
+        return skip;
+    }
+    const auto dest = reinterpret_cast<uintptr_t>(out.value().ptr);
+    const auto k_ptr = reinterpret_cast<uintptr_t>(k_in.value().ptr);
+    const size_t rows = ctx.actual_rows;
+    const auto overlaps = [&](uintptr_t input, size_t stride, size_t features) {
+        return dest < input + ((rows - 1u) * stride + features) * sizeof(bf16_t) &&
+               input < dest + ((rows - 1u) * out.value().row_stride +
+                               4u * ::shelf::kernel::kQsaHeadDim) * sizeof(bf16_t);
+    };
+    if (overlaps(k_ptr, k_in.value().row_stride, ::shelf::kernel::kQsaHeadDim) ||
+        (overlaps(qn.input, qn.input_row_stride, 4u * ::shelf::kernel::kQsaHeadDim) &&
+         (qn.input != dest || qn.input_row_stride != out.value().row_stride))) {
+        return skip;
+    }
+    const ::shelf::kernel::QsaDecodePrep prep{
+        reinterpret_cast<const bf16_t*>(qn.input),
+        reinterpret_cast<const bf16_t*>(qn.weight),
+        static_cast<bf16_t*>(out.value().ptr),
+        qn.input_row_stride,
+        out.value().row_stride,
+        qn.eps};
+    return launch_key_cache(program, cache, ctx, stream, &prep);
 }
 
 Result<OptimizedLaunchResult> try_launch_qsa_select(

@@ -48,6 +48,12 @@ Result<OptimizedLaunchResult> try_launch_qsa_key_cache(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Result<OptimizedLaunchResult> try_launch_qsa_decode_prep(
+    const ::shelf::runtime::Program& program,
+    size_t index,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 Result<OptimizedLaunchResult> try_launch_qsa_select(
     const ::shelf::runtime::Program& program,
     const ::shelf::runtime::DispatchBinding& b,

@@ -2944,6 +2944,12 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_linear_int8_w32(program, b, ctx, stream);
         }
         case KernelId::RMS_NORM: {
+            if (dispatch_index + 2u < dispatch_end &&
+                program.dispatches[dispatch_index + 1u].kernel_id == KernelId::QSA_ROPE &&
+                program.dispatches[dispatch_index + 2u].kernel_id == KernelId::QSA_KEY_CACHE) {
+                auto prep = try_launch_qsa_decode_prep(program, dispatch_index, ctx, stream);
+                if (!prep.ok() || prep.value().kind == OptimizedLaunchKind::Launched) return prep;
+            }
             if (ctx.hunyuan_dense && ctx.actual_rows == 1u) {
                 auto fused = try_hunyuan_decode(program, dispatch_index, dispatch_end, ctx, stream);
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;

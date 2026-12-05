@@ -15,8 +15,7 @@ using namespace detail::qsa;
 
 constexpr uint32_t kThreads = kQsaThreads;
 
-__global__ __launch_bounds__(kQsaHeadDim) void qsa_key_cache_batch_kernel(
-    QsaKeyCacheBatchArgs args) {
+__device__ __forceinline__ void qsa_update_keys(QsaKeyCacheBatchArgs args) {
     const uint32_t d = threadIdx.x;
     __shared__ float scratch[kQsaHeadDim];
     __shared__ float normed[kQsaHeadDim];
@@ -145,6 +144,11 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_key_cache_batch_kernel(
     }
 }
 
+__global__ __launch_bounds__(kQsaHeadDim) void qsa_key_cache_batch_kernel(
+    QsaKeyCacheBatchArgs args) {
+    qsa_update_keys(args);
+}
+
 __device__ __forceinline__ void qsa_rope_store(
     bf16_t* dst, const float* normed, uint32_t d, uint32_t rotary_dim,
     float start, float position_scale, const double* inv_freq, float theta) {
@@ -177,6 +181,70 @@ __device__ __forceinline__ void qsa_rope_store(
     } else {
         dst[d] = bf16_from(normed[d]);
     }
+}
+
+__global__ __launch_bounds__(kQsaHeadDim) void qsa_decode_prep_kernel(
+    QsaKeyCacheBatchArgs args, QsaDecodePrep prep) {
+    const uint32_t head = blockIdx.y;
+    if (head == 4u) {
+        qsa_update_keys(args);
+        return;
+    }
+    const auto request = args.requests[blockIdx.x];
+    const uint32_t row = request.row_begin;
+    if (request.row_count != 1u || row >= args.actual_rows) return;
+    const uint32_t lane = threadIdx.x;
+    const bf16_t* x =
+        prep.query + static_cast<std::size_t>(row) * prep.query_stride + head * kQsaHeadDim;
+    __shared__ double block_sums[32];
+    __shared__ float normed[kQsaHeadDim];
+    float x0 = 0.0f;
+    float x1 = 0.0f;
+    float x2 = 0.0f;
+    float x3 = 0.0f;
+    if (lane < 32u) {
+        const uint32_t base = lane * 4u;
+        x0 = bf16_value(x + base);
+        x1 = bf16_value(x + base + 1u);
+        x2 = bf16_value(x + base + 2u);
+        x3 = bf16_value(x + base + 3u);
+        const double d0 = static_cast<double>(x0);
+        const double d1 = static_cast<double>(x1);
+        const double d2 = static_cast<double>(x2);
+        const double d3 = static_cast<double>(x3);
+        double sum0 = d0 * d0;
+        double sum1 = d1 * d1;
+        sum0 += d2 * d2;
+        sum1 += d3 * d3;
+        block_sums[lane] = sum0 + sum1;
+    }
+    __syncthreads();
+    for (uint32_t s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) block_sums[lane] += block_sums[lane + s];
+        __syncthreads();
+    }
+    if (lane == 0u) {
+        block_sums[0] = static_cast<double>(
+            rsqrt(block_sums[0] / static_cast<double>(kQsaHeadDim) +
+                  static_cast<double>(prep.query_eps)));
+    }
+    __syncthreads();
+    if (lane < 32u) {
+        const float inv = static_cast<float>(block_sums[0]);
+        const uint32_t base = lane * 4u;
+        const float vals[4] = {x0, x1, x2, x3};
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const bf16_t rounded = bf16_from(
+                (vals[j] * inv) * (1.0f + bf16_value(prep.query_norm + base + j)));
+            normed[base + j] = bf16_value(&rounded);
+        }
+    }
+    __syncthreads();
+    bf16_t* dst =
+        prep.output + static_cast<std::size_t>(row) * prep.output_stride + head * kQsaHeadDim;
+    qsa_rope_store(dst, normed, lane, args.rotary_dim,
+                   static_cast<float>(args.positions[row]), args.position_scale,
+                   args.inv_freq, args.theta);
 }
 
 // Prefill form of the batch key cache: one CTA per completed compressed block.
@@ -487,6 +555,19 @@ hipError_t launch_qsa_key_cache_batch(const QsaKeyCacheBatchArgs& args,
     if (!key_cache_batch_valid(args)) return hipErrorInvalidValue;
     const uint32_t grid = args.requests != nullptr ? args.num_requests : 1u;
     qsa_key_cache_batch_kernel<<<grid, kQsaHeadDim, 0, stream>>>(args);
+    return hipGetLastError();
+}
+
+hipError_t launch_qsa_decode_prep(const QsaKeyCacheBatchArgs& args,
+                                  const QsaDecodePrep& prep,
+                                  hipStream_t stream) {
+    if (!key_cache_batch_valid(args) || args.requests == nullptr ||
+        prep.query == nullptr || prep.query_norm == nullptr || prep.output == nullptr ||
+        args.actual_rows != args.num_requests ||
+        prep.query_stride < 4u * kQsaHeadDim || prep.output_stride < 4u * kQsaHeadDim) {
+        return hipErrorInvalidValue;
+    }
+    qsa_decode_prep_kernel<<<dim3(args.num_requests, 5u), kQsaHeadDim, 0, stream>>>(args, prep);
     return hipGetLastError();
 }
 

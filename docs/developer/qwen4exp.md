@@ -226,9 +226,10 @@ staging は executor の初期化時に `hipHostMalloc` で 1 回だけ確保し
 
 ### QSA
 
-indexer の graph は `qwen_hybrid::emit_qsa_indexer`
-（`models/common/qwen_hybrid/qsa_indexer_lowering.h`）が emit し、この family は
-q/k 融合 projection と pool 後 1 段 norm を選ぶ。
+Qwen4Exp の indexer は `qwen_backbone::emit_qsa_indexer` で Q と K をまとめて投影する。
+各要求が1トークンの decode では、Q の RMSNorm と RoPE、および未正規化の K の状態更新を
+1回のカーネルで実行できる。融合は Q の一時値が RoPE で使い終わり、出力への書き込みが
+他の入力を壊さない場合に適用する。prefill と投機検証は各演算を個別に実行する。
 
 `QsaKeyStatePool` は sequence slot ごとに pooled key / partial key / counts を持つ。
 `QSA_KEY_CACHE` は 4 token が揃った時点で mean → RMSNorm → partial RoPE を行い、
@@ -285,6 +286,7 @@ BF16/F32 の raw ファイルと `.meta` に書き出す。ファイル名は
 ./build/tests/test_qsa_key_path
 ./build/tests/test_qsa_state_pool
 ./build/tests/test_qsa_attention_mask
+./build/tests/test_qsa_decode_prep_program
 ./build/tests/test_paged_attention
 ./build/tests/test_executor_state_reserve
 ./build/tests/test_program_activation_planes

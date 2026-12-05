@@ -103,10 +103,10 @@ inline void record_physical_launch(uint64_t n = 1) {
     perf_stats_instance().physical_kernel_launches += n;
 }
 
-inline void record_optimized_op() {
+inline void record_optimized_op(uint64_t count = 1) {
     if (!perf_stats_enabled())
         return;
-    perf_stats_instance().optimized_operations++;
+    perf_stats_instance().optimized_operations += count;
 }
 
 enum class SemPath : uint32_t { Correctness = 0, Optimized = 1 };

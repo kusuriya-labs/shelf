@@ -3,6 +3,7 @@
 #include <shelf/inference/state/spec_state_history.h>
 #include <shelf/kernels/fused/qsa_key_cache.h>
 #include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 
 #include <hip/hip_runtime.h>
@@ -229,6 +230,162 @@ int main() {
     check(std::memcmp(replay_partial.data(), direct_partial.data(),
                       replay_partial.size() * sizeof(shelf::bf16_t)) == 0,
           "replay partial keys match the direct run");
+
+    {
+        using namespace shelf::kernel;
+        constexpr uint32_t heads = 4u;
+        constexpr uint32_t width = heads * kHeadDim;
+        constexpr uint32_t qk_stride = width + kHeadDim;
+        shelf::bf16_t* d_qk = nullptr;
+        shelf::bf16_t* d_q_ref = nullptr;
+        shelf::bf16_t* d_q_fused = nullptr;
+        check(hipMalloc(&d_qk, 2u * qk_stride * sizeof(shelf::bf16_t)) == hipSuccess, "malloc qk");
+        check(hipMalloc(&d_q_ref, 2u * width * sizeof(shelf::bf16_t)) == hipSuccess, "malloc q_ref");
+        check(hipMalloc(&d_q_fused, 2u * width * sizeof(shelf::bf16_t)) == hipSuccess, "malloc q_fused");
+
+        auto qk_host = random_bf16(2u * qk_stride, rng);
+        qk_host[0].data = shelf::f32_to_bf16_rne(1.0e25f);
+        qk_host[1].data = shelf::f32_to_bf16_rne(-2.5e24f);
+        qk_host[qk_stride + 5].data = shelf::f32_to_bf16_rne(3.0e30f);
+        check(hipMemcpy(d_qk, qk_host.data(), qk_host.size() * sizeof(shelf::bf16_t),
+                        hipMemcpyHostToDevice) == hipSuccess, "copy qk");
+
+        for (uint32_t cr : {4u, 2u, 1u}) {
+            auto cr_pool_res = shelf::state::QsaKeyStatePool::create(
+                arena.value(), kSequences,
+                shelf::state::QsaKeyStatePoolLayout::make(kStates, kHeadDim, cr, kBlocks));
+            check(cr_pool_res.ok(), "cr pool create");
+            auto cr_pool = std::move(cr_pool_res.value());
+            check(cr_pool.initialize(0u, nullptr).ok() && cr_pool.initialize(1u, nullptr).ok(),
+                  "cr pool init");
+            const auto cr_view = cr_pool.device_view();
+
+            const uint32_t prefill_rows = cr > 1u ? cr - 1u : 0u;
+            if (prefill_rows > 0u) {
+                for (uint32_t slot : {0u, 1u}) {
+                    shelf::runtime::DeviceRequestDescriptor desc{};
+                    desc.request_handle.slot = slot;
+                    desc.row_count = prefill_rows;
+                    check(hipMemcpy(d_request, &desc, sizeof(desc), hipMemcpyHostToDevice) == hipSuccess,
+                          "copy prefill desc");
+                    QsaKeyCacheBatchArgs pargs;
+                    pargs.raw_keys = d_raw;
+                    pargs.norm_weight = d_weight;
+                    pargs.positions = d_positions;
+                    pargs.requests = d_request;
+                    pargs.pooled_base = cr_view.pooled_base;
+                    pargs.partial_base = cr_view.partial_base;
+                    pargs.pool_count_base = cr_view.pool_count_base;
+                    pargs.partial_count_base = cr_view.partial_count_base;
+                    pargs.num_requests = 1u;
+                    pargs.actual_rows = prefill_rows;
+                    pargs.max_sequences = cr_view.max_sequences;
+                    pargs.state_index = 0u;
+                    pargs.max_blocks = cr_view.max_blocks;
+                    pargs.head_dim = cr_view.head_dim;
+                    pargs.compress_ratio = cr_view.compress_ratio;
+                    pargs.rotary_dim = 64u;
+                    pargs.raw_row_stride = kHeadDim;
+                    pargs.pooled_slot_stride = cr_view.pooled_slot_stride;
+                    pargs.pooled_layer_stride = cr_view.pooled_layer_stride;
+                    pargs.partial_slot_stride = cr_view.partial_slot_stride;
+                    pargs.partial_layer_stride = cr_view.partial_layer_stride;
+                    pargs.count_slot_stride = cr_view.count_slot_stride;
+                    pargs.count_layer_stride = cr_view.count_layer_stride;
+                    pargs.theta = 10000000.0f;
+                    pargs.position_scale = 2.0f;
+                    check(launch_qsa_key_cache_batch(pargs, nullptr) == hipSuccess, "cr prefill");
+                }
+            }
+
+            check(launch_rmsnorm(d_qk, RmsNormDataType::BF16, d_weight, RmsNormDataType::BF16,
+                                 RmsNormWeightLayout::PER_GROUP, RmsNormWeightMode::ONE_PLUS,
+                                 d_q_ref, RmsNormDataType::BF16, 1u, width, kHeadDim,
+                                 qk_stride, width, 1e-6f, nullptr) == hipSuccess,
+                  "ref Q rmsnorm");
+            QsaRopeArgs rope{};
+            rope.x = d_q_ref;
+            rope.positions = d_positions + prefill_rows;
+            rope.rows = 1u;
+            rope.heads = heads;
+            rope.head_dim = kHeadDim;
+            rope.rotary_dim = 64u;
+            rope.position_scale = 2.0f;
+            check(launch_qsa_rope(rope, nullptr) == hipSuccess, "ref Q rope");
+
+            const shelf::bf16_t* k_view = d_qk + width;
+            shelf::runtime::DeviceRequestDescriptor desc{};
+            desc.request_handle.slot = 1u;
+            desc.row_count = 1u;
+            check(hipMemcpy(d_request, &desc, sizeof(desc), hipMemcpyHostToDevice) == hipSuccess,
+                  "ref slot desc");
+            QsaKeyCacheBatchArgs kargs;
+            kargs.raw_keys = k_view;
+            kargs.norm_weight = d_weight;
+            kargs.positions = d_positions + prefill_rows;
+            kargs.requests = d_request;
+            kargs.pooled_base = cr_view.pooled_base;
+            kargs.partial_base = cr_view.partial_base;
+            kargs.pool_count_base = cr_view.pool_count_base;
+            kargs.partial_count_base = cr_view.partial_count_base;
+            kargs.num_requests = 1u;
+            kargs.actual_rows = 1u;
+            kargs.max_sequences = cr_view.max_sequences;
+            kargs.state_index = 0u;
+            kargs.max_blocks = cr_view.max_blocks;
+            kargs.head_dim = cr_view.head_dim;
+            kargs.compress_ratio = cr_view.compress_ratio;
+            kargs.rotary_dim = 64u;
+            kargs.raw_row_stride = qk_stride;
+            kargs.pooled_slot_stride = cr_view.pooled_slot_stride;
+            kargs.pooled_layer_stride = cr_view.pooled_layer_stride;
+            kargs.partial_slot_stride = cr_view.partial_slot_stride;
+            kargs.partial_layer_stride = cr_view.partial_layer_stride;
+            kargs.count_slot_stride = cr_view.count_slot_stride;
+            kargs.count_layer_stride = cr_view.count_layer_stride;
+            kargs.theta = 10000000.0f;
+            kargs.position_scale = 2.0f;
+            check(launch_qsa_key_cache_batch(kargs, nullptr) == hipSuccess, "ref K cache");
+
+            desc.request_handle.slot = 0u;
+            check(hipMemcpy(d_request, &desc, sizeof(desc), hipMemcpyHostToDevice) == hipSuccess,
+                  "fused slot desc");
+            const QsaDecodePrep prep{d_qk, d_weight, d_q_fused, qk_stride, width, 1e-6f};
+            check(launch_qsa_decode_prep(kargs, prep, nullptr) == hipSuccess, "fused decode prep");
+            check(hipDeviceSynchronize() == hipSuccess, "fused decode prep sync");
+
+            std::vector<shelf::bf16_t> q_ref_h(width), q_fused_h(width);
+            check(hipMemcpy(q_ref_h.data(), d_q_ref, width * sizeof(shelf::bf16_t),
+                            hipMemcpyDeviceToHost) == hipSuccess, "d2h q_ref");
+            check(hipMemcpy(q_fused_h.data(), d_q_fused, width * sizeof(shelf::bf16_t),
+                            hipMemcpyDeviceToHost) == hipSuccess, "d2h q_fused");
+            check(std::memcmp(q_ref_h.data(), q_fused_h.data(), width * sizeof(shelf::bf16_t)) == 0,
+                  "fused decode prep Q matches standalone RMSNorm + RoPE bit-for-bit");
+
+            std::vector<shelf::bf16_t> cr_pooled_0(kBlocks * kHeadDim), cr_partial_0(cr * kHeadDim);
+            std::vector<shelf::bf16_t> cr_pooled_1(kBlocks * kHeadDim), cr_partial_1(cr * kHeadDim);
+            uint32_t pc0 = 0u, qc0 = 0u, pc1 = 0u, qc1 = 0u;
+            auto s0 = cr_pool.qsa_state(0u, 0u);
+            auto s1 = cr_pool.qsa_state(1u, 0u);
+            (void)hipMemcpy(cr_pooled_0.data(), s0.pooled.data<shelf::bf16_t>(), cr_pooled_0.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(cr_partial_0.data(), s0.partial.data<shelf::bf16_t>(), cr_partial_0.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(&pc0, s0.pool_count.data<uint32_t>(), sizeof(pc0), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(&qc0, s0.partial_count.data<uint32_t>(), sizeof(qc0), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(cr_pooled_1.data(), s1.pooled.data<shelf::bf16_t>(), cr_pooled_1.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(cr_partial_1.data(), s1.partial.data<shelf::bf16_t>(), cr_partial_1.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(&pc1, s1.pool_count.data<uint32_t>(), sizeof(pc1), hipMemcpyDeviceToHost);
+            (void)hipMemcpy(&qc1, s1.partial_count.data<uint32_t>(), sizeof(qc1), hipMemcpyDeviceToHost);
+            check(pc0 == 1u && pc0 == pc1 && qc0 == 0u && qc1 == 0u,
+                  "fused decode prep completes compressed block");
+            check(std::memcmp(cr_pooled_0.data(), cr_pooled_1.data(), kHeadDim * sizeof(shelf::bf16_t)) == 0 &&
+                      std::memcmp(cr_partial_0.data(), cr_partial_1.data(), cr * kHeadDim * sizeof(shelf::bf16_t)) == 0,
+                  "fused decode prep K state matches raw K cache bit-for-bit");
+        }
+
+        (void)hipFree(d_qk);
+        (void)hipFree(d_q_ref);
+        (void)hipFree(d_q_fused);
+    }
 
     {
         constexpr std::uint32_t kHistoryRows = 4u;
