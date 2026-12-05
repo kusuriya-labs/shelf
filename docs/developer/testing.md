@@ -32,7 +32,7 @@ runtime test、bench `--help` smoke からなる。
 `compile_commands.json` に含まれる全製品 `.hip.o` の `gfx1201` code object を
 直接検査し、`VGPR` / `SGPR` spill・`private_segment_fixed_size`・
 `uses_dynamic_stack` がすべて 0 / false であることを検証する
-（`test_fp8_kernel_spill_contract`、label `cpu;required`）。
+（`test_kernel_spill_contract`、label `cpu;required`）。
 ソースより古い object・object 欠落・管理外 `.hip.o`・`.hip_fatbin` 展開失敗・metadata 欠損も失敗とする。
 arch 非適合の kernel test は非適合 arch では CTest レベルで DISABLED にし、
 external model 不在・GPU 不足などによる exit 77 は `SKIP_RETURN_CODE 77` で
