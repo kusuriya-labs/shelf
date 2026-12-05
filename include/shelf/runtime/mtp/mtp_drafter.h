@@ -432,5 +432,23 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
     std::span<const MtpSpecBatchSlot> slots);
 
 }  // namespace mtp
+
+namespace detail {
+
+ScheduledBatch make_single_request_batch(
+    state::PagedSequenceState& sequence,
+    std::vector<ScheduledRequest>& requests,
+    const int32_t* tokens,
+    uint32_t num_tokens,
+    uint32_t prefix_tokens,
+    uint32_t num_output_rows,
+    bool compute_logits,
+    bool sample,
+    ::shelf::runtime::ExecutionClass execution_class,
+    bool speculative_verify,
+    const SamplingConfig* sampling,
+    uint64_t sampling_index);
+
+}  // namespace detail
 }  // namespace runtime
 }  // namespace shelf

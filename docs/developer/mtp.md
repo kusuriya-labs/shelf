@@ -395,6 +395,7 @@ required test:
 - `test_qwen35_mtp_weight_load`
 - `test_compute_mtp_rejects_dflash2` / `test_compute_mtp_rejects_tp2` /
   `test_compute_mtp_drafts_reject_over_ceiling`
+- `test_mtp_prefill_batch` / `test_mtp_prefill_1tok`（1 トークン prefill 時のバッチ集計・prefix-cache 残余 1 トークン回帰）
 
 optional external test:
 

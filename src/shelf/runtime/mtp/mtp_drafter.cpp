@@ -62,53 +62,6 @@ runtime::ModelGeometry mtp_executor_geometry(const MtpDraftGeometry& geometry) {
     return out;
 }
 
-ScheduledBatch make_batch(state::PagedSequenceState& sequence,
-                          std::vector<ScheduledRequest>& requests,
-                          const int32_t* tokens,
-                          uint32_t num_tokens,
-                          uint32_t prefix_tokens,
-                          uint32_t num_output_rows,
-                          bool compute_logits,
-                          bool sample,
-                          ::shelf::runtime::ExecutionClass execution_class,
-                          bool speculative_verify,
-                          const SamplingConfig* sampling,
-                          uint64_t sampling_index) {
-    ScheduledRequest request;
-    request.sequence = &sequence;
-    request.handle = sequence.request_handle();
-    request.execution_class = execution_class;
-    request.token_begin = 0u;
-    request.num_tokens = num_tokens;
-    request.prefix_tokens = prefix_tokens;
-    request.compute_logits = compute_logits;
-    request.sample = compute_logits && sample;
-    request.num_output_rows = num_output_rows;
-    if (sampling != nullptr) {
-        request.sampling = *sampling;
-        request.sampling_index = sampling_index;
-    }
-    requests.clear();
-    requests.push_back(request);
-
-    ScheduledBatch batch;
-    batch.token_ids = tokens;
-    batch.token_ids_location = ::shelf::runtime::TokenIdsLocation::Host;
-    batch.requests = requests;
-    batch.num_tokens = num_tokens;
-    batch.num_requests = 1u;
-    batch.num_decode_requests =
-        execution_class == ::shelf::runtime::ExecutionClass::DECODE ? 1u : 0u;
-    batch.num_verify_requests =
-        (speculative_verify && num_tokens > 1u) ? 1u : 0u;
-    batch.num_prefill_requests =
-        (execution_class == ::shelf::runtime::ExecutionClass::PREFILL && num_tokens > 1u)
-            ? 1u
-            : 0u;
-    batch.speculative_verify = speculative_verify;
-    return batch;
-}
-
 Executor& draft_executor(MtpDrafter& drafter) {
     return drafter.shared_draft != nullptr ? drafter.shared_draft->executor
                                            : drafter.executor;
@@ -656,7 +609,7 @@ Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
         rows == 1u ? ::shelf::runtime::ExecutionClass::DECODE
                    : ::shelf::runtime::ExecutionClass::PREFILL;
     std::vector<ScheduledRequest> requests;
-    ScheduledBatch batch = make_batch(
+    ScheduledBatch batch = ::shelf::runtime::detail::make_single_request_batch(
         *drafter.sequence, requests, tokens.data(), rows, prefix, 1u, compute_logits,
         true, execution_class, false, nullptr, 0u);
     Status mask = fill_draft_window_mask(drafter, prefix, rows, stream);
@@ -764,7 +717,7 @@ Result<BatchExecutionOutput> run_target(MtpDrafter& drafter,
                                      __FILE__, __LINE__);
     }
     std::vector<ScheduledRequest> requests;
-    ScheduledBatch batch = make_batch(
+    ScheduledBatch batch = ::shelf::runtime::detail::make_single_request_batch(
         sequence, requests, tokens.data(), static_cast<uint32_t>(tokens.size()), prefix,
         output_rows, compute_logits, sample, execution_class, speculative_verify,
         compute_logits ? &sampling : nullptr, sampling_index);
@@ -3050,3 +3003,53 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
 }
 
 }  // namespace shelf::runtime::mtp
+
+namespace shelf::runtime::detail {
+
+ScheduledBatch make_single_request_batch(
+    state::PagedSequenceState& sequence,
+    std::vector<ScheduledRequest>& requests,
+    const int32_t* tokens,
+    uint32_t num_tokens,
+    uint32_t prefix_tokens,
+    uint32_t num_output_rows,
+    bool compute_logits,
+    bool sample,
+    ::shelf::runtime::ExecutionClass execution_class,
+    bool speculative_verify,
+    const SamplingConfig* sampling,
+    uint64_t sampling_index) {
+    ScheduledRequest request;
+    request.sequence = &sequence;
+    request.handle = sequence.request_handle();
+    request.execution_class = execution_class;
+    request.token_begin = 0u;
+    request.num_tokens = num_tokens;
+    request.prefix_tokens = prefix_tokens;
+    request.compute_logits = compute_logits;
+    request.sample = compute_logits && sample;
+    request.num_output_rows = num_output_rows;
+    if (sampling != nullptr) {
+        request.sampling = *sampling;
+        request.sampling_index = sampling_index;
+    }
+    requests.clear();
+    requests.push_back(request);
+
+    ScheduledBatch batch;
+    batch.token_ids = tokens;
+    batch.token_ids_location = ::shelf::runtime::TokenIdsLocation::Host;
+    batch.requests = requests;
+    batch.num_tokens = num_tokens;
+    batch.num_requests = 1u;
+    batch.num_decode_requests =
+        execution_class == ::shelf::runtime::ExecutionClass::DECODE ? 1u : 0u;
+    batch.num_verify_requests =
+        execution_class == ::shelf::runtime::ExecutionClass::SPEC_VERIFY ? 1u : 0u;
+    batch.num_prefill_requests =
+        execution_class == ::shelf::runtime::ExecutionClass::PREFILL ? 1u : 0u;
+    batch.speculative_verify = speculative_verify;
+    return batch;
+}
+
+}  // namespace shelf::runtime::detail
