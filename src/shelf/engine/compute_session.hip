@@ -107,10 +107,14 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     Impl& state = *impl_;
     state.config_ = config;
     if (!state.config_.resolved_ready) {
+        state.config_.requested.mtp_drafts = state.config_.mtp_drafts;
         auto resolved = models::resolve_model_options(state.config_.requested);
         if (!resolved.ok()) return resolved.status();
         state.config_.resolved = resolved.release();
         state.config_.resolved_ready = true;
+    }
+    if (state.config_.mtp_drafts == 0u) {
+        state.config_.mtp_drafts = state.config_.resolved.mtp_drafts;
     }
     for (const auto& notice : state.config_.resolved.notices) {
         std::fprintf(stderr, "%s\n", notice.c_str());
@@ -624,7 +628,8 @@ std::size_t ComputeSession::drafter_reserve_bytes(
     if (state.config_.mtp) {
         models::MtpReserveRequest mtp_request;
         mtp_request.num_drafts =
-            state.config_.mtp_drafts == 0u ? 7u : state.config_.mtp_drafts;
+            state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts
+                                          : state.config_.mtp_drafts;
         mtp_request.max_seq_len = state.config_.max_seq_len;
         mtp_request.page_tokens = state.config_.page_tokens;
         mtp_request.max_batch_rows = std::min(
@@ -903,7 +908,8 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.mtp_split = state.config_.mtp && state.config_.mtp_serve && state.config_.tp > 1u;
     if (state.config_.mtp) {
         const uint32_t num_drafts =
-            state.config_.mtp_drafts == 0u ? 7u : state.config_.mtp_drafts;
+            state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts
+                                          : state.config_.mtp_drafts;
         const uint32_t max_batch_rows = std::min(
             state.exec_max_tokens_, models::max_mtp_prefill_rows());
         tp_config.mtp_batch.enabled = true;

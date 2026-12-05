@@ -82,6 +82,39 @@ def _resolve_compute_binary(explicit: str | None) -> str:
     return "shelf-compute"
 
 
+_QWEN4_MTP_AUTO2_TYPES = (
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_moe_vision",
+    "qwen4_exp",
+    "qwen4_exp_text",
+)
+
+
+def _resolve_server_mtp_drafts(model_dir, mtp_drafts):
+    if mtp_drafts is not None:
+        return int(mtp_drafts)
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        mtypes = {cfg.get("model_type"), text.get("model_type")}
+        if mtypes.intersection(_QWEN4_MTP_AUTO2_TYPES):
+            layers = text.get("mtp_num_hidden_layers")
+            if layers is None and isinstance(text.get("mtp"), dict):
+                layers = text["mtp"].get("num_hidden_layers")
+            if layers is None:
+                layers = cfg.get("mtp_num_hidden_layers")
+            if layers is None and isinstance(cfg.get("mtp"), dict):
+                layers = cfg["mtp"].get("num_hidden_layers")
+            if layers == 1:
+                return 2
+    except OSError:
+        pass
+    except ValueError:
+        pass
+    return 4
+
+
 def build_compute_argv(opts) -> list[str]:
     if (getattr(opts, "placement", None) or getattr(opts, "is_hy4", False) or
             getattr(opts, "engram_dir", None) or getattr(opts, "dfly_dir", None)):
@@ -149,7 +182,7 @@ def build_compute_argv(opts) -> list[str]:
         if opts.dflash2_radix_topn is not None:
             argv += ["--dflash2-radix-topn", str(opts.dflash2_radix_topn)]
     if opts.mtp:
-        argv += ["--mtp", "--mtp-drafts", str(opts.mtp_drafts)]
+        argv += ["--mtp", "--mtp-drafts", str(_resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))]
     if opts.ngram:
         argv += ["--ngram", "--ngram-drafts", str(opts.ngram_drafts)]
         if opts.ngram_min_match is not None:
@@ -669,8 +702,8 @@ def parse_args(argv=None):
     parser.add_argument("--mtp", action="store_true",
                         help="checkpoint の MTP block を drafter として使う"
                              "（複数 request を同時に処理する）")
-    parser.add_argument("--mtp-drafts", type=int, default=4,
-                        help="MTP の draft tokens per round（default 4）")
+    parser.add_argument("--mtp-drafts", type=int, default=None,
+                        help="MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4）")
     parser.add_argument("--ngram", action="store_true",
                         help="online n-gram / suffix 投機的デコードを有効にする")
     parser.add_argument("--ngram-drafts", type=int, default=15,
@@ -787,7 +820,7 @@ def parse_args(argv=None):
         parser.error("serve tree budget must include all draft positions and be at most 32")
     if opts.dflash2_model_dir and opts.dflash2_tree_budget == "auto" and opts.dflash2_drafts != 7:
         parser.error("--dflash2-tree-budget auto requires 7 drafts")
-    if opts.mtp_drafts < 1:
+    if opts.mtp_drafts is not None and opts.mtp_drafts < 1:
         parser.error("--mtp-drafts must be >= 1")
     if opts.mtp and opts.dflash2_model_dir:
         parser.error("--mtp and --dflash2-model-dir are mutually exclusive")

@@ -364,8 +364,12 @@ expert offload の E2E（TP=2）:
   - 適用時は PLE 外部入力（`external_input_preparer`）を含む構成でもステップごとの H2D コピーと cooperative launch を HIP Graph にキャプチャして再利用できる。
   - `SHELF_QWEN4_35B_MEGAKERNEL=0` で標準経路に戻り、`SHELF_QWEN4_35B_MEGAKERNEL_DEBUG=1` で非適用理由を stderr へ出力する。
 
+- **Verify Megakernel（`gfx1201`）**:
+  - 実装は `src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip`（共通デバイス補助は `src/shelf/kernels/fused/qwen4_35b/detail/common_device.h`）に置き、`ExecutionRole::Verify`（`2 <= M <= 8`、`qwen4_35b_megakernel_capable`、単一リクエスト・`cpu_moe == nullptr`・`TP=1`・`defer_state_store=1u`）で `qwen4_35b_verify_megakernel_kernel`（`128 CTA × 256 threads`、`VGPR <= 168`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を単一 `hipLaunchCooperativeKernel` で起動する。
+  - `BF16` / `Int8W32` 混在の HyperConnection を `hc_down + hc_up_mix` 融合で処理し、multi-token EXL3 事前量子化ダブルバッファ GEMM・MoE tail 分割・GDN compact log / spec conv history・QSA partial history・PLE conv history の記録を単一カーネル内に統合して HIP Graph キャプチャに対応する。`SHELF_QWEN4_35B_VERIFY_MEGAKERNEL=0` で無効化できる。
+
 - **MTP（1 層、`mtp_num_hidden_layers=1`）**:
-  - `mean_acc ~ 1.14` のため、単発・`--serve-stdio` ともに明示的に `--mtp-drafts 2` の指定を推奨する（CLI 既定値は既存の `shelf-compute` 7 / `shelf-server` 4 を維持）。`defer_state_store=1u` + `gdn_history` conv 復元と device-side draft proposal 連鎖で動作する（[mtp.md](mtp.md)）。
+  - 未指定時の `--mtp-drafts` は自動で `2` を選択する（`shelf-compute`・`shelf-server` ともに明示指定で上書き可能）。`defer_state_store=1u` + `gdn_history` conv 復元、device-side draft proposal 連鎖、`Verify Megakernel`（単一要求）、および深さ単位バッチ draft / Wavefront batch（複数要求）で動作する（[mtp.md](mtp.md)）。
 
 検証コマンド:
 

@@ -1503,7 +1503,10 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
     if (self.state.config_.mtp) {
         self.mtp.enabled = true;
         self.mtp.drafts =
-            self.state.config_.mtp_drafts == 0u ? 4u : self.state.config_.mtp_drafts;
+            self.state.config_.mtp_drafts == 0u
+                ? (self.state.config_.resolved.mtp_drafts == 0u
+                       ? 4u : self.state.config_.resolved.mtp_drafts)
+                : self.state.config_.mtp_drafts;
         shelf::runtime::mtp::MtpDrafterConfig mtp_config;
         mtp_config.num_drafts = self.mtp.drafts;
         mtp_config.window_tokens = static_cast<uint32_t>(self.state.config_.mtp_window);

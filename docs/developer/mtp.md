@@ -261,10 +261,10 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    同一 draft 長かつ単一 rank の batch draft では `draft_step_tokens_device` /
    `draft_proposals_device`（`TokenIdsLocation::Device`）を使い、深さ途中の D2H 同期と
    最終深さ後の不要な hidden copy を省いて verify 前に 1 回だけ D2H 転送する。
-3. **verify**: dense など QSA / PLE を持たない target は
-   `[pending, draft0..draftK-1]` の `K+1` row を `SPEC_VERIFY` で 1 forward に流す。
-   qwen4exp のように QSA / PLE を持つ target は同じ列を深さごとに `DECODE` し、
-   同じ深さの request を最大 4 request の Wavefront batch にまとめる。
+3. **verify**: dense や qwen4exp 単一リクエストでは `[pending, draft0..draftK-1]` の `K+1` row を
+   `SPEC_VERIFY` で 1 forward に流す（qwen4exp の `BF16` / `ROTG4` KV 単発 verify は
+   Verify Megakernel で融合実行する）。batch verify（同時複数要求）では同じ列を深さごとに
+   `DECODE` し、同じ深さの request を最大 4 request の Wavefront batch にまとめる。
 4. **accept**: longest prefix を取る。full accept では bonus token、partial accept では
    correction token を次 round の pending にする。
 
@@ -309,10 +309,10 @@ MTP 側の first pass は独立に `kMtpMaxPrefillRows`（512）行以下へ分�
 ## CLI
 
 - `--mtp`: MTP を drafter として有効化する。
-- `--mtp-drafts N`: 1 round の draft 数（`shelf-compute` 単発・`--serve-stdio` 単独時
-  は default 7、`shelf-server` 経由時は default 4、1..31）。上限 31 は target verify の
-  `K+1 <= 32` を WmmaVerify の M32 row 契約に合わせるためである。なお `Qwen4-35B-A3B` 等
-  の 1 層 MTP（`mean_acc ~ 1.14`）では `--mtp-drafts 2` の明示指定を推奨する。
+- `--mtp-drafts N`: 1 round の draft 数（未指定時は自動選択: `Qwen4Exp` / `Qwen4Moe`
+  の 1 層 MTP は 2、その他は `shelf-compute` 単発・`--serve-stdio` 単独時 7、`shelf-server`
+  経由時 4、指定範囲 `1..31`）。上限 31 は target verify の `K+1 <= 32` を WmmaVerify の
+  M32 row 契約に合わせるためである。`--mtp-drafts N` を明示すると自動選択を上書きする。
 - `--mtp-stats 0|1`: `MTP_*` 統計行の出力（default 1）。
 
 `--mtp` は `--dflash2-model-dir` と同時に指定できない。

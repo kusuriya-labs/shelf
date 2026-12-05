@@ -223,9 +223,31 @@ void test_config_and_policy(const fs::path& root) {
     if (resolved.ok()) {
         check(shelf::models::validate_model_runtime_options(req, resolved.value()).ok(),
               "validate_model_runtime_options accepts 1M + MTP");
+        check(resolved.value().mtp_drafts == 2u,
+              "Qwen4-35B-A3B 1-layer MTP auto-defaults mtp_drafts to 2");
         check(shelf::models::pipeline_hidden_width(model_dir.string(),
                                                    resolved.value().model_class) == 8192u,
               "pipeline_hidden_width == 4 * 2048 == 8192");
+    }
+    {
+        auto req_explicit = req;
+        req_explicit.mtp_drafts = 4u;
+        auto res_explicit = shelf::models::resolve_model_options(req_explicit);
+        check(res_explicit.ok() && res_explicit.value().mtp_drafts == 4u,
+              "explicit mtp_drafts overrides 1-layer auto default");
+
+        const fs::path mtp2_dir = root / "qwen4_2layer_mtp";
+        fs::create_directories(mtp2_dir);
+        auto j2 = nlohmann::json::parse(make_qwen4_35b_config_json());
+        j2["text_config"]["mtp_num_hidden_layers"] = 2;
+        j2["text_config"]["mtp"]["num_hidden_layers"] = 2;
+        std::ofstream(mtp2_dir / "config.json") << j2.dump();
+        auto req_2l = req;
+        req_2l.model_dir = mtp2_dir.string();
+        req_2l.mtp_drafts = 0u;
+        auto res_2l = shelf::models::resolve_model_options(req_2l);
+        check(res_2l.ok() && res_2l.value().mtp_drafts == 7u,
+              "multi-layer Qwen4 MTP preserves default mtp_drafts == 7");
     }
 
     {

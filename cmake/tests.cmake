@@ -101,6 +101,8 @@ add_test(NAME test_server_arena_gib COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/t
 set_tests_properties(test_server_arena_gib PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_ja_langmix_guard COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_ja_langmix_guard.py")
 set_tests_properties(test_server_ja_langmix_guard PROPERTIES LABELS "cpu;required")
+add_test(NAME test_server_mtp_default COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_mtp_default.py")
+set_tests_properties(test_server_mtp_default PROPERTIES LABELS "cpu;required")
 add_test(NAME test_qwen4_reasoning_codec COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_qwen4_reasoning_codec.py")
 set_tests_properties(test_qwen4_reasoning_codec PROPERTIES LABELS "cpu;required")
 

@@ -112,7 +112,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--mtp-dir PATH` | load the qwen35moe MTP tensors from this checkpoint |
 | `--mtp-window N` | draft attention window in tokens (0 = full context) |
 | `--mtp-sink N` | attention-sink tokens kept before the window |
-| `--mtp-drafts N` | speculative draft tokens per round (default 7, max 31) |
+| `--mtp-drafts N` | speculative draft tokens per round (default auto: 2 for Qwen4 1-layer MTP, 7 otherwise; max 31) |
 | `--mtp-stats 0\|1` | print MTP speculative decode statistics (default 1) |
 | `--ngram` | enable online n-gram / suffix speculative decoding (standalone verify when no drafter, or pre-gate hybrid with --dflash2-model-dir / --mtp) |
 | `--ngram-drafts N` | maximum n-gram draft tokens per round (default 15; standalone supports 3, 7, or 15 with HIP Graph verify) |

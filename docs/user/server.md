@@ -111,7 +111,7 @@ Ready.
 | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
 | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | drafter の radix top-n 幅（default は code 側） |
 | `--mtp` | checkpoint の MTP block を drafter として使う（複数 request を同時に処理する） |
-| `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 4） |
+| `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4） |
 | `--ngram` | online n-gram / suffix 投機的デコードを有効にする |
 | `--ngram-drafts NGRAM_DRAFTS` | n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15） |
 | `--ngram-min-match NGRAM_MIN_MATCH` | 最小一致長（未指定時は自動: greedy 4 / stochastic 6） |

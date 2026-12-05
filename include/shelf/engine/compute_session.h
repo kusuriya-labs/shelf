@@ -66,7 +66,7 @@ struct ComputeConfig {
     bool mtp = false;
     std::string mtp_dir;
     bool mtp_serve = false;
-    uint32_t mtp_drafts = 7;
+    uint32_t mtp_drafts = 0;
     uint32_t mtp_window = 4096;
     uint32_t mtp_sink = 64;
     runtime::OnlineNgramConfig ngram{};

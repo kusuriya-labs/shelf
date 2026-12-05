@@ -6,6 +6,33 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## 2026-12-06 Qwen4-35B-A3B EXL3-INT8 4 bpw `--mtp` Verify Megakernel・既定 `K=2`（R9700）
+
+R9700 1 枚（`gfx1201`）、ROCm 10.2、Release、`Qwen4-35B-A3B` EXL3-INT8 4 bpw、`temperature 0`、128 tokens 生成、`--prefix-cache 0` での実測比較である。Verify Megakernel（`hc_down + hc_up_mix` 融合・EXL3 ダブルバッファ・MoE tail split-K）、drafter 同期削減、および `Qwen4` 1 層 MTP の既定 `--mtp-drafts 2` を組み合わせている。
+
+| KV 形式 | 条件 | `NO-MTP`（tok/s） | `--mtp --mtp-drafts 2`（tok/s） | 倍率 | 備考 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `bf16` | 単発 `prose_128`（`--max-seq-len 4096`） | 119.11 | **140.46** | **1.18x** | `mean_acc=1.190` |
+| `bf16` | 単発 `prose_2048`（`--max-seq-len 4096`） | 108.85 | **125.63** | **1.15x** | `mean_acc=1.228`・完全一致 128/128 |
+| `bf16` | `--serve-stdio` `c=1`（`real4_256`） | 116.54 | **162.45** | **1.39x** | 完全一致 128/128 |
+| `bf16` | `--serve-stdio` `c=2`（`real4_256`） | 141.00 | **214.20** | **1.52x** | 集約 decode 速度 |
+| `bf16` | `--serve-stdio` `c=4`（`real4_256`） | 224.32 | **280.80** | **1.25x** | 集約 decode 速度 |
+| `rotg4:k4v4` | 単発 `prose_128`（`--max-seq-len 4096`） | 114.77 | 112.67 | 0.98x | `mean_acc=0.764`（token 12 分岐差） |
+| `rotg4:k4v4` | 単発 `prose_2048`（`--max-seq-len 4096`） | 104.31 | **119.90** | **1.15x** | `mean_acc=1.228`・完全一致 128/128 |
+| `rotg4:k4v4` | `--serve-stdio` `c=1`（`real4_256`） | 112.54 | **157.72** | **1.40x** | 完全一致 128/128 |
+| `rotg4:k4v4` | `--serve-stdio` `c=2`（`real4_256`） | 131.78 | **199.43** | **1.51x** | 集約 decode 速度 |
+| `rotg4:k4v4` | `--serve-stdio` `c=4`（`real4_256`） | 213.01 | **248.69** | **1.17x** | 集約 decode 速度 |
+
+`bf16` の `K=3` / `K=4` では単発 `prose_2048` が 105.68 / 89.75 tok/s（`--serve-stdio` `c=4` が 241.22 / 249.92 tok/s）であり、1 層 MTP では `K=2` が単発・同時処理とも最速だった。`--prefix-cache 1 --mtp-window 4096 --kv-cache-dtype bf16`（`prose_2048`、64 tokens）では `128.98 tok/s`（`mean_acc=1.333`）、`tests/correctness/test_mtp_parity.py`（64 tokens）も `MTP_PARITY: PASS` を確認済み。
+
+再現例（`<MODEL>`・`<IDS>` はモデルおよび入力 ID ファイル）：
+
+```bash
+build/shelf-compute --model-dir "$MODEL" --input-ids-file "$IDS" \
+  --max-new-tokens 128 --max-seq-len 4096 --device 0 \
+  --kv-cache-dtype bf16 --temperature 0 --mtp
+```
+
 ## 2026-12-04 `--serve-stdio` Prefix Cache インライン境界キャプチャ（Qwen3.8-27B EXL3-INT8 4 bpw）
 
 R9700 1 枚、ROCm 10.2、Release、BF16 KV、`shelf-compute --serve-stdio`（`--max-seq-len 8192 --max-num-batched-tokens 8192 --prefill-chunk 8192 --prefix-cache 1`、1 試行目はウォームアップとし 2・3 試行目の中央値、A/B/B/A 交互測定の中央値）。従来の `tail` 境界（`align_down(N - 1, 16)`）による prefill 2 分割を、インライン境界キャプチャで 1 チャンク化した前後の実測比較である。

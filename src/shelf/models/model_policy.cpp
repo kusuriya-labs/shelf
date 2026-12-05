@@ -94,6 +94,14 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     out.max_seq_len = request.max_seq_len;
     out.private_target_weights = request.private_target_weights;
     out.private_target_lm_head = request.private_target_lm_head;
+    out.mtp_drafts = request.mtp_drafts != 0u ? request.mtp_drafts : 7u;
+    if (request.mtp_drafts == 0u &&
+        (out.model_class == ModelClass::Qwen4Exp || out.model_class == ModelClass::Qwen4Moe)) {
+        auto qwen4_cfg = shelf::qwen4::read_qwen4_text_config(request.model_dir);
+        if (qwen4_cfg.ok() && qwen4_cfg.value().mtp_num_hidden_layers == 1u) {
+            out.mtp_drafts = 2u;
+        }
+    }
     out.dflash2_drafts = request.dflash2_drafts;
     out.supports_looped_adapter =
         out.model_class == ModelClass::Dense || out.model_class == ModelClass::Qwen4Exp;

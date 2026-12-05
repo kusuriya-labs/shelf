@@ -34,6 +34,7 @@ struct ModelRuntimeRequest {
     std::uint32_t expert_parallel = 1;
     std::uint32_t pipeline_parallel = 1;
     bool mtp = false;
+    std::uint32_t mtp_drafts = 0;
     bool dflash2 = false;
     std::uint32_t dflash2_drafts = 7;
     bool private_target_weights = false;
@@ -52,6 +53,7 @@ struct ResolvedModelOptions {
     bool supports_looped_adapter = false;
     bool private_target_weights = false;
     bool private_target_lm_head = true;
+    std::uint32_t mtp_drafts = 7;
     std::uint32_t dflash2_drafts = 7;
     std::vector<std::string> notices;
 };

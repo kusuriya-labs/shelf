@@ -50,6 +50,7 @@ int main(int argc, char** argv) {
     requested.expert_parallel = static_cast<uint32_t>(opt.expert_parallel);
     requested.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);
     requested.mtp = opt.mtp;
+    requested.mtp_drafts = static_cast<uint32_t>(opt.mtp_drafts);
     requested.dflash2 = shelf::app::compute_dflash_enabled(opt);
     requested.dflash2_drafts = static_cast<uint32_t>(opt.dflash2_drafts);
     if (opt.mtp && opt.tp > 1) {
@@ -78,7 +79,7 @@ int main(int argc, char** argv) {
     config.mtp_dir = opt.mtp_dir;
     config.mtp_serve = opt.serve_stdio;
     config.sampled_ids_only = opt.serve_stdio || (opt.tp > 1 && opt.dump_logits_path.empty());
-    config.mtp_drafts = static_cast<uint32_t>(opt.mtp_drafts);
+    config.mtp_drafts = resolved.mtp_drafts;
     config.mtp_window = static_cast<uint32_t>(opt.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(opt.mtp_sink);
     config.ngram.enabled = opt.ngram;
@@ -227,7 +228,7 @@ int main(int argc, char** argv) {
             config.max_num_batched_tokens = config.max_concurrent_requests;
         }
         if (config.mtp) {
-            const uint32_t verify_rows = static_cast<uint32_t>(opt.mtp_drafts) + 1u;
+            const uint32_t verify_rows = config.mtp_drafts + 1u;
             const uint32_t batch_rows = config.max_concurrent_requests * verify_rows;
             if (config.max_num_batched_tokens < batch_rows) {
                 config.max_num_batched_tokens = batch_rows;
@@ -294,13 +295,13 @@ int main(int argc, char** argv) {
                 std::min<unsigned long>(prompt_ids.size() + 1UL, chunk);
             rows = std::max<unsigned long>(rows, 16UL);
             if (opt.mtp) {
-                rows = std::max<unsigned long>(rows, opt.mtp_drafts + 1UL);
+                rows = std::max<unsigned long>(rows, static_cast<unsigned long>(config.mtp_drafts) + 1UL);
             } else if (opt.ngram) {
                 rows = std::max<unsigned long>(rows, opt.ngram_drafts + 1UL);
             }
             config.max_num_batched_tokens = static_cast<uint32_t>(rows);
             config.max_scheduled_output_rows = opt.mtp
-                ? static_cast<uint32_t>(opt.mtp_drafts) + 1u
+                ? config.mtp_drafts + 1u
                 : (opt.ngram ? static_cast<uint32_t>(opt.ngram_drafts) + 1u : 0u);
         }
     }
@@ -363,7 +364,7 @@ int main(int argc, char** argv) {
                runtime->config().decode_backend));
     if (opt.mtp) {
         return shelf::app::run_mtp_shot(*runtime, prompt_ids, opt.max_new_tokens,
-                                        static_cast<uint32_t>(opt.mtp_drafts),
+                                        runtime->config().mtp_drafts,
                                         opt.mtp_stats, opt.kv_cache_dtype, opt.sampling);
     }
     if (shelf::app::compute_dflash_enabled(opt)) {

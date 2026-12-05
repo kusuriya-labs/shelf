@@ -151,8 +151,9 @@ void compute_usage(const char* prog) {
     printf("  --mtp-dir PATH         load the qwen35moe MTP tensors from this checkpoint\n");
     printf("  --mtp-window N         draft attention window in tokens (0 = full context)\n");
     printf("  --mtp-sink N           attention-sink tokens kept before the window\n");
-    printf("  --mtp-drafts N         speculative draft tokens per round (default 7,\n");
-    printf("                         max %u)\n", shelf::models::max_mtp_drafts());
+    printf("  --mtp-drafts N         speculative draft tokens per round (default auto:\n");
+    printf("                         2 for Qwen4 1-layer MTP, 7 otherwise; max %u)\n",
+           shelf::models::max_mtp_drafts());
     printf("  --mtp-stats 0|1        print MTP speculative decode statistics (default 1)\n");
     printf("  --ngram                enable online n-gram / suffix speculative decoding\n");
     printf("                         (standalone verify when no drafter, or pre-gate hybrid\n");
