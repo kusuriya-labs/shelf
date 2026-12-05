@@ -258,9 +258,6 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
     const uint32_t row = work / args.hc;
     const uint32_t h = work - row * args.hc;
     const uint32_t tid = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5u;
-    const uint32_t num_waves = kBlockThreads >> 5u;
     const uint32_t g0 = h * args.hidden;
 
     const detail::bf16* raw_ptr = reinterpret_cast<const detail::bf16*>(args.raw) +
@@ -283,10 +280,10 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
 
     const float gate = __bfloat162float(*inj_ptr);
 
-    __shared__ float wave_sums[8];
+    __shared__ double block_sums[kBlockThreads];
     detail::RmsF32x4 cached[kMaxCachedChunks];
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
+    double sum0 = 0.0;
+    double sum1 = 0.0;
     uint32_t chunk = 0u;
 
     for (uint32_t base = tid * 4u; base < args.hidden; base += kBlockThreads * 4u, ++chunk) {
@@ -343,26 +340,10 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
             x.x3 = base + 3u < args.hidden ? __bfloat162float(b3) : 0.0f;
         }
         if (chunk < kMaxCachedChunks) cached[chunk] = x;
-        sum0 += x.x0 * x.x0;
-        sum1 += x.x1 * x.x1;
-        sum0 += x.x2 * x.x2;
-        sum1 += x.x3 * x.x3;
+        detail::rms_accumulate_squares(x, sum0, sum1);
     }
 
-    float total = detail::rms_wave_reduce_sum(sum0 + sum1);
-    if (lane == 0u) wave_sums[wave] = total;
-    __syncthreads();
-
-    if (wave == 0u) {
-        float block_sum = (lane < num_waves) ? wave_sums[lane] : 0.0f;
-        block_sum = detail::rms_wave_reduce_sum(block_sum);
-        if (lane == 0u) {
-            wave_sums[0] = rsqrtf(block_sum / static_cast<float>(args.hidden) + args.eps);
-        }
-    }
-    __syncthreads();
-
-    const float inv = wave_sums[0];
+    const float inv = detail::rms_block_inverse(sum0 + sum1, block_sums, args.hidden, args.eps);
     chunk = 0u;
 
     for (uint32_t base = tid * 4u; base < args.hidden; base += kBlockThreads * 4u, ++chunk) {

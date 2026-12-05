@@ -64,6 +64,37 @@ __device__ __forceinline__ float rms_wave_reduce_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ void rms_accumulate_squares(RmsF32x4 x, double& sum0, double& sum1) {
+    const double d0 = static_cast<double>(x.x0);
+    const double d1 = static_cast<double>(x.x1);
+    const double d2 = static_cast<double>(x.x2);
+    const double d3 = static_cast<double>(x.x3);
+    sum0 += d0 * d0;
+    sum1 += d1 * d1;
+    sum0 += d2 * d2;
+    sum1 += d3 * d3;
+}
+
+__device__ __forceinline__ float rms_block_inverse(double sum, double* block_sums,
+                                                    uint32_t group_size, float eps) {
+    const uint32_t tid = threadIdx.x;
+    block_sums[tid] = sum;
+    __syncthreads();
+
+    for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) block_sums[tid] += block_sums[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        block_sums[0] =
+            rsqrt(block_sums[0] / static_cast<double>(group_size) + static_cast<double>(eps));
+    }
+    __syncthreads();
+
+    return static_cast<float>(block_sums[0]);
+}
+
 using ::shelf::kernel::RmsNormDataType;
 using ::shelf::kernel::RmsNormWeightLayout;
 using ::shelf::kernel::RmsNormWeightMode;
@@ -109,31 +140,10 @@ __device__ __forceinline__ void rmsnorm_row_body(
                     ? __bfloat162float(reinterpret_cast<const bf16*>(input)[in_off + base + 3u])
                     : reinterpret_cast<const float*>(input)[in_off + base + 3u]) : 0.0f;
         }
-        const double d0 = static_cast<double>(x.x0);
-        const double d1 = static_cast<double>(x.x1);
-        const double d2 = static_cast<double>(x.x2);
-        const double d3 = static_cast<double>(x.x3);
-        sum0 += d0 * d0;
-        sum1 += d1 * d1;
-        sum0 += d2 * d2;
-        sum1 += d3 * d3;
+        rms_accumulate_squares(x, sum0, sum1);
     }
 
-    block_sums[tid] = sum0 + sum1;
-    __syncthreads();
-
-    for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
-        if (tid < s) block_sums[tid] += block_sums[tid + s];
-        __syncthreads();
-    }
-
-    if (tid == 0u) {
-        block_sums[0] = static_cast<double>(
-            rsqrt(block_sums[0] / static_cast<double>(group_size) + static_cast<double>(eps)));
-    }
-    __syncthreads();
-
-    const float inv = static_cast<float>(block_sums[0]);
+    const float inv = rms_block_inverse(sum0 + sum1, block_sums, group_size, eps);
 
     for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u) {
         const bool full = (base + 4u <= group_size);
