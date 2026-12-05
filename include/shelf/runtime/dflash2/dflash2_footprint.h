@@ -25,6 +25,11 @@ bool dflash2_prefill_rows(const ::shelf::runtime::DFlash2Config& config, uint32_
 std::size_t dflash2_context_state_bytes(const ::shelf::runtime::DFlash2Config& config) noexcept;
 
 std::size_t dflash2_spec_workspace_bytes(const DFlash2SpecDecoderConfig& config,
+                                         const ::shelf::state::GdnStatePoolDeviceView& view,
+                                         bool step_buffers = true,
+                                         bool rec_snapshot = true) noexcept;
+
+std::size_t dflash2_spec_workspace_bytes(const DFlash2SpecDecoderConfig& config,
                                          const ::shelf::state::GdnStatePool& pool,
                                          bool step_buffers = true,
                                          bool rec_snapshot = true) noexcept;
@@ -38,9 +43,24 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
 
 std::size_t dflash2_batch_tree_metadata_bytes(std::size_t max_rows, uint32_t tree_budget) noexcept;
 
+std::size_t dflash2_spec_batch_context_bytes(const ::shelf::state::GdnStatePoolDeviceView& view,
+                                             std::size_t max_rows,
+                                             uint32_t tree_budget = 0u) noexcept;
+
 std::size_t dflash2_spec_batch_context_bytes(const ::shelf::state::GdnStatePool& pool,
                                              std::size_t max_rows,
                                              uint32_t tree_budget = 0u) noexcept;
+
+DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config,
+                                   const DFlash2SpecDecoderConfig& spec_config,
+                                   const ::shelf::state::GdnStatePoolDeviceView& view,
+                                   std::size_t draft_weights_bytes,
+                                   std::size_t lm_head_k,
+                                   uint32_t sessions,
+                                   std::size_t prefill_rows = 0u,
+                                   bool exl3_mul24_head = false,
+                                   bool quantized_linear = true,
+                                   uint32_t max_concurrent_requests = 0u) noexcept;
 
 DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config,
                                    const DFlash2SpecDecoderConfig& spec_config,

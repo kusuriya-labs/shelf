@@ -1045,7 +1045,7 @@ Status dflash2_forward_layer_stateless(
         executor.k_noise_rope.data<bf16_t>(), executor.v_noise.data<bf16_t>(), block_rows,
         kv_features, executor.attention_context.data<bf16_t>(), q_features, q_heads, kv_heads,
         head_dim, context_position_start, block_position_start,
-        static_cast<uint32_t>(config.sliding_window), scale, stream);
+        static_cast<uint32_t>(config.sliding_window), scale, stream, config.is_causal);
     if (err != hipSuccess) {
         return Status::hip_error("dflash2 attention launch", hipGetErrorString(err), __FILE__,
                                  __LINE__);
@@ -1699,7 +1699,8 @@ Status dflash2_forward_layer_cached(
             context_rows, context_start, kv_features, executor.k_noise_rope.data<bf16_t>(),
             executor.v_noise.data<bf16_t>(), block_rows, kv_features,
             executor.attention_context.data<bf16_t>(), q_features, q_heads, kv_heads, head_dim,
-            block_position_start, static_cast<uint32_t>(config.sliding_window), scale, stream);
+            block_position_start, static_cast<uint32_t>(config.sliding_window), scale, stream,
+            config.is_causal);
     } else {
         err = hipErrorNotSupported;
     }
@@ -1709,7 +1710,8 @@ Status dflash2_forward_layer_cached(
             context_rows, context_start, kv_features, executor.k_noise_rope.data<bf16_t>(),
             executor.v_noise.data<bf16_t>(), block_rows, kv_features,
             executor.attention_context.data<bf16_t>(), q_features, q_heads, kv_heads, head_dim,
-            block_position_start, static_cast<uint32_t>(config.sliding_window), scale, stream);
+            block_position_start, static_cast<uint32_t>(config.sliding_window), scale, stream,
+            config.is_causal);
     }
     if (err != hipSuccess) {
         return Status::hip_error("dflash2 ring attention launch", hipGetErrorString(err),
@@ -1965,7 +1967,8 @@ Status dflash2_forward_layer_cached_batch(
             stage.max_block_rows, stage.max_keys, capacity, ring_layer_offset,
             executor.k_noise_rope.data<bf16_t>(), executor.v_noise.data<bf16_t>(),
             kv_features, executor.attention_context.data<bf16_t>(), q_features, q_heads,
-            kv_heads, head_dim, static_cast<uint32_t>(config.sliding_window), scale, stream);
+            kv_heads, head_dim, static_cast<uint32_t>(config.sliding_window), scale, stream,
+            config.is_causal);
     } else {
         err = hipErrorNotSupported;
     }
@@ -1975,7 +1978,8 @@ Status dflash2_forward_layer_cached_batch(
             stage.max_block_rows, stage.max_keys, capacity, ring_layer_offset,
             executor.k_noise_rope.data<bf16_t>(), executor.v_noise.data<bf16_t>(),
             kv_features, executor.attention_context.data<bf16_t>(), q_features, q_heads,
-            kv_heads, head_dim, static_cast<uint32_t>(config.sliding_window), scale, stream);
+            kv_heads, head_dim, static_cast<uint32_t>(config.sliding_window), scale, stream,
+            config.is_causal);
     }
     if (err != hipSuccess) {
         return Status::hip_error("dflash2 batch ring attention launch", hipGetErrorString(err),

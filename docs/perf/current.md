@@ -6,6 +6,31 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## 2026-12-06 Qwen4-35B-A3B EXL3-INT8 4 bpw DFlash2（Verify Megakernel `M=8` 直結）+ Hybrid N-gram（R9700）
+
+R9700 1 枚（`gfx1201`）、ROCm 10.2、Release、`Qwen4-35B-A3B` EXL3-INT8 4 bpw、`--max-seq-len 2048 --temperature 0` での実測比較である（基点 `221af08a` 上での汎用 DFlash2 統合）。`is_causal=true` + `num_target_layers=null` の汎用 `DFlash2DraftModel`（`block_size=8` / `target_layer_ids=[19,23,27,31,35]` / `sliding_window=2048` / `Int8W32` codebook）を `--dflash2-drafts 7` で `qwen4_35b_verify_megakernel_kernel`（`M=8`）へ直接接続し、`MEAN_STREAMS` 4-stream BF16 平均 tap を統合している。
+
+### `--serve-stdio` 定常実測（ウォームアップ後、`--prefix-cache 0 --max-concurrent-requests 1`）
+
+- **計測条件・位置づけ**: 単一 GPU 専有（ホスト内他 GPU 隔離）・ウォームアップ 32 token 除外後の **各 1 試行・短出力（92〜255 dec_tok）参考計測** であり、[methodology.md](methodology.md) §9.2 の 1,024+ token 複数試行・中央値基準ではない。
+- **混入フラグの開示**: 計測対象 GPU 自体は単一プロセス専有だったものの、同一ホスト上の他 GPU に管理外プロセスが観測されたため、計測記録上は `contamination_flag=1` が立っている。
+
+| 構成 | KV | `gsm8k` (92 dec_tok) | `code_direct` (255 dec_tok) | `prose_direct` (255 dec_tok) | `verbatim` 編集 (248 dec_tok) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| ベース（投機なし） | `bf16` | 118.9 tok/s | 118.4 tok/s | 118.4 tok/s | 117.5 tok/s |
+| `--mtp --mtp-drafts 2` | `bf16` | 165.7 tok/s | 152.2 tok/s | 136.1 tok/s | 164.5 tok/s |
+| DFlash2 BF16 (`--dflash2-drafts 7`) | `bf16` | 171.9 tok/s | 125.7 tok/s | 82.2 tok/s | 158.0 tok/s |
+| DFlash2 FP8 (`--dflash2-drafts 7`) | `bf16` | 183.5 tok/s | 128.7 tok/s | 83.4 tok/s | 174.3 tok/s |
+| DFlash2 EXL3-INT8 4 bpw | `bf16` | 168.2 tok/s | 126.3 tok/s | 85.4 tok/s | 163.2 tok/s |
+| DFlash2 FP8 + `--ngram` | `bf16` | 177.1 tok/s | 127.3 tok/s | 83.5 tok/s | **307.4 tok/s** |
+| DFlash2 FP8 + `--ngram` (`rotg4`) | `rotg4:k4v4` | 179.8 tok/s | 98.1 tok/s | 84.3 tok/s | **292.1 tok/s** |
+| DFlash2 FP8 + `--dflash2-adaptive --ngram` | `bf16` | **187.1 tok/s** | 137.2 tok/s | 100.6 tok/s | **309.0 tok/s** |
+
+- `DFlash2 FP8 + --dflash2-adaptive --ngram`（全体 303 ラウンド平均）: `DFLASH2_STAGE round=19.374 ms`（`draft_gpu=2.107 ms` / `verify_gpu=16.685 ms`）、`DFLASH2_ACCEPTANCE_RATE=0.450858`、`DFLASH2_EMITTED_PER_ROUND=2.908`、`NGRAM_HITS=35`、`NGRAM_ACCEPTED_DRAFTS=183`（`NGRAM_MEAN_ACCEPTED=5.229`、`NGRAM_DFLASH_SKIPPED=35`）。
+- greedy 出力一致性: `gsm8k` と `verbatim` 編集ではベースライン（投機なし）と全構成で greedy 完全一致し、`code_direct`・`prose_direct` では DFlash2 各形式（BF16 / FP8 / EXL3-INT8 / Hybrid / Adaptive）間で完全一致する（ベースラインとは計算順差により分岐する場合がある）。
+- 再現構成例（`--serve-stdio` 定常計測）:
+  `./build/shelf-compute --model-dir <target-exl3> --dflash2-model-dir <dflash2-fp8> --dflash2-drafts 7 --dflash2-adaptive --ngram --serve-stdio --max-seq-len 2048 --max-concurrent-requests 1 --prefix-cache 0 --kv-cache-dtype bf16`
+
 ## 2026-12-06 Qwen4-35B-A3B EXL3-INT8 4 bpw `--mtp` Verify Megakernel・既定 `K=2`（R9700）
 
 R9700 1 枚（`gfx1201`）、ROCm 10.2、Release、`Qwen4-35B-A3B` EXL3-INT8 4 bpw、`temperature 0`、128 tokens 生成、`--prefix-cache 0` での実測比較である。Verify Megakernel（`hc_down + hc_up_mix` 融合・EXL3 ダブルバッファ・MoE tail split-K）、drafter 同期削減、および `Qwen4` 1 層 MTP の既定 `--mtp-drafts 2` を組み合わせている。

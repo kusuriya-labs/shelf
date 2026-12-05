@@ -104,8 +104,10 @@ constexpr LinearShapeRule kLinearShapeRules[] = {
     // grouped widths are unchanged; what halves is the backbone: in_proj_z / out_proj / o_proj
     // (2048 by 2048), the shared expert down (2048 by 256) and the GDN a / b projections
     // (16 by 2048). The shared gate / up (256 by 2048) and k_proj (256 by 2048) are already here.
-    { 2048, 2048, kFamilyBf16 },
+    { 2048, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
     { 2048, 256, kFamilyBf16 },
+    { 256, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
+    { 2048, 10240, kFamilyBf16 | kFamilyFp8Finegrained },
     { 16, 2048, kFamilyBf16 },
     // Qwen3.8-Flash-Next (Qwen4Exp): the replicated backbone and hyper-connection widths.
     { 320, 10240, kFamilyBf16 },

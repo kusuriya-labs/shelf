@@ -68,6 +68,7 @@ struct AttentionCase {
     uint32_t block_start = 0;
     uint32_t window = 0;
     float scale = 1.0f;
+    bool is_causal = false;
     std::vector<bf16_t> q;
     std::vector<bf16_t> k_ctx;
     std::vector<bf16_t> v_ctx;
@@ -93,9 +94,15 @@ static void reference_attention(const AttentionCase& c, std::vector<bf16_t>& out
                 const int64_t kp = is_ctx ? static_cast<int64_t>(c.context_start) + idx
                                           : static_cast<int64_t>(c.block_start) + idx;
                 const int64_t distance = kp - qp;
-                const int64_t abs_distance = distance < 0 ? -distance : distance;
+                bool visible = false;
+                if (c.is_causal) {
+                    visible = distance <= 0 && -distance < static_cast<int64_t>(c.window);
+                } else {
+                    const int64_t abs_distance = distance < 0 ? -distance : distance;
+                    visible = abs_distance < static_cast<int64_t>(c.window);
+                }
                 float score = -1.0e30f;
-                if (abs_distance < static_cast<int64_t>(c.window)) {
+                if (visible) {
                     const bf16_t* k_row = is_ctx
                                               ? c.k_ctx.data() + static_cast<std::size_t>(idx) * kv_features
                                               : c.k_noise.data() + static_cast<std::size_t>(idx) * kv_features;
@@ -183,7 +190,7 @@ static bool run_kernel(
         c.kv_heads * c.head_dim,
         dev_out.data<bf16_t>(), c.q_heads * c.head_dim,
         c.q_heads, c.kv_heads, c.head_dim, c.context_start, c.block_start, c.window, c.scale,
-        stream);
+        stream, c.is_causal);
     check(err == hipSuccess, "attention launch");
     if (err != hipSuccess) return false;
     check(hipStreamSynchronize(stream) == hipSuccess, "attention sync");
@@ -244,8 +251,11 @@ static void run_marker_case(
           tag + (expect_visible ? " must be visible" : " must be masked"));
 }
 
-static void run_random_case(shelf::gpu::GpuArena& arena, hipStream_t stream, uint32_t seed) {
-    AttentionCase c = base_case(4u, 2u, 8u, 8u, 4u, 100u, 108u, 16u);
+static void run_random_case(shelf::gpu::GpuArena& arena, hipStream_t stream, uint32_t seed,
+                            bool is_causal = false, uint32_t q_heads = 4u,
+                            uint32_t kv_heads = 2u) {
+    AttentionCase c = base_case(q_heads, kv_heads, 8u, 8u, 4u, 100u, 108u, 16u);
+    c.is_causal = is_causal;
     uint32_t s = seed;
     for (bf16_t& v : c.q) {
         const float u = static_cast<float>(lcg(s) >> 8) / static_cast<float>(1u << 24);
@@ -372,6 +382,40 @@ int main() {
     run_gqa_check(arena, stream);
     run_random_case(arena, stream, 1234u);
     run_random_case(arena, stream, 4321u);
+    {
+        AttentionCase c = base_case(2u, 1u, 4u, 4u, 4u, 0u, 4u, 6u);
+        c.is_causal = true;
+        AttentionCase future_m = c;
+        const uint32_t kv_features = c.kv_heads * c.head_dim;
+        const uint32_t q_features = c.q_heads * c.head_dim;
+        for (uint32_t d = 0; d < kv_features; ++d) {
+            future_m.v_noise[static_cast<std::size_t>(3u) * kv_features + d] =
+                bf16_t{f32_to_bf16_rne(1.0f)};
+        }
+        std::vector<bf16_t> got_causal;
+        if (run_kernel(arena, stream, future_m, got_causal)) {
+            bool earlier_nonzero = false;
+            bool self_nonzero = false;
+            for (uint32_t r = 0u; r < 3u; ++r) {
+                for (uint32_t i = 0u; i < q_features; ++i) {
+                    if (got_causal[static_cast<std::size_t>(r) * q_features + i].data != 0u) {
+                        earlier_nonzero = true;
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < q_features; ++i) {
+                if (got_causal[static_cast<std::size_t>(3u) * q_features + i].data != 0u) {
+                    self_nonzero = true;
+                }
+            }
+            check(!earlier_nonzero, "causal earlier noise rows must mask future row 3");
+            check(self_nonzero, "causal row 3 must attend to self");
+        }
+        run_marker_case(arena, stream, c, false, 0u, true, "causal noise row 0 visible");
+        run_marker_case(arena, stream, c, true, 2u, true, "causal context row -2 visible");
+        run_marker_case(arena, stream, c, true, 0u, true, "causal context row -4 (window 6) visible");
+    }
+    run_random_case(arena, stream, 9876u, true, 16u, 2u);
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     const shelf::Status shutdown = arena.shutdown();

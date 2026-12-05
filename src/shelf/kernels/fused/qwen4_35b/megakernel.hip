@@ -57,6 +57,13 @@ void qwen4_35b_decode_megakernel_kernel(
             if (blockIdx.x < 32u && args.wide_hidden_out != nullptr) {
                 args.wide_hidden_out[blockIdx.x * kThreads + tid] = bf16_t{0};
             }
+            if (blockIdx.x < 8u) {
+                for (uint32_t t = 0u; t < kQwen4_35bMaxTaps; ++t) {
+                    if (args.tap_outputs[t] != nullptr) {
+                        args.tap_outputs[t][blockIdx.x * kThreads + tid] = bf16_t{0};
+                    }
+                }
+            }
             return;
         }
         if (blockIdx.x < 8u) {
@@ -593,6 +600,17 @@ void qwen4_35b_decode_megakernel_kernel(
                     }
                     grid_barrier(args.ctrl, next_epoch, tid);
                     { uint32_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
+                    if (ld.tap_index < kQwen4_35bMaxTaps &&
+                        args.tap_outputs[ld.tap_index] != nullptr && cta < 8u) {
+                        const uint32_t f = cta * kThreads + tid;
+                        const bf16_t* h_layer = sc_bf16(h_cur_off) + f;
+                        const float sum =
+                            bf16_ptr(h_layer) +
+                            bf16_ptr(h_layer + kH) +
+                            bf16_ptr(h_layer + 2u * kH) +
+                            bf16_ptr(h_layer + 3u * kH);
+                        args.tap_outputs[ld.tap_index][f] = to_bf16(sum * 0.25f);
+                    }
                     pc = 99u;
                     break;
                 }

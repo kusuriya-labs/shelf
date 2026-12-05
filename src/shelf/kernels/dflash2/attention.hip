@@ -53,6 +53,19 @@ __device__ float block_reduce_sum(float value, float* scratch) {
     return scratch[0];
 }
 
+__device__ __forceinline__ bool attention_in_window(
+    int64_t key_position,
+    int64_t query_position,
+    uint32_t sliding_window,
+    bool is_causal) {
+    const int64_t distance = key_position - query_position;
+    if (is_causal) {
+        return distance <= 0 && -distance < static_cast<int64_t>(sliding_window);
+    }
+    const int64_t abs_distance = distance < 0 ? -distance : distance;
+    return abs_distance < static_cast<int64_t>(sliding_window);
+}
+
 __global__ void dflash2_attention_kernel(
     const bf16* q,
     uint32_t q_row_stride,
@@ -72,7 +85,8 @@ __global__ void dflash2_attention_kernel(
     uint32_t context_position_start,
     uint32_t block_position_start,
     uint32_t sliding_window,
-    float scale) {
+    float scale,
+    bool is_causal) {
     extern __shared__ float smem[];
     float* sq = smem;
     float* scores = sq + head_dim;
@@ -100,10 +114,8 @@ __global__ void dflash2_attention_kernel(
         const int64_t key_position = is_context
                                          ? static_cast<int64_t>(context_position_start) + index
                                          : static_cast<int64_t>(block_position_start) + index;
-        const int64_t distance = key_position - query_position;
-        const int64_t abs_distance = distance < 0 ? -distance : distance;
         float score = -INFINITY;
-        if (abs_distance < static_cast<int64_t>(sliding_window)) {
+        if (attention_in_window(key_position, query_position, sliding_window, is_causal)) {
             const bf16* k_row = is_context
                                     ? k_ctx + static_cast<std::size_t>(index) * context_row_stride
                                     : k_noise + static_cast<std::size_t>(index) * noise_row_stride;
@@ -160,7 +172,8 @@ __device__ __forceinline__ void attention_ring_body(
     uint32_t q_heads,
     uint32_t kv_heads,
     uint32_t head_dim,
-    float scale) {
+    float scale,
+    bool is_causal) {
     float* sq = smem;
     float* scores = sq + head_dim;
     float* scratch = scores + keys_alloc;
@@ -182,10 +195,8 @@ __device__ __forceinline__ void attention_ring_body(
         const int64_t key_position =
             is_context ? static_cast<int64_t>(view.context_start_position) + index
                        : static_cast<int64_t>(view.block_position_start) + index;
-        const int64_t distance = key_position - query_position;
-        const int64_t abs_distance = distance < 0 ? -distance : distance;
         float score = -INFINITY;
-        if (abs_distance < static_cast<int64_t>(sliding_window)) {
+        if (attention_in_window(key_position, query_position, sliding_window, is_causal)) {
             const bf16* k_row;
             if (is_context) {
                 const uint32_t slot =
@@ -258,7 +269,8 @@ __global__ void dflash2_attention_ring_kernel(
     uint32_t head_dim,
     uint32_t block_position_start,
     uint32_t sliding_window,
-    float scale) {
+    float scale,
+    bool is_causal) {
     extern __shared__ float smem[];
     const uint32_t row = blockIdx.y;
     const uint32_t head = blockIdx.x;
@@ -276,7 +288,7 @@ __global__ void dflash2_attention_ring_kernel(
         smem, view, context_rows + block_rows, row, head, noise_row_stride, sliding_window,
         q + static_cast<std::size_t>(row) * q_row_stride, k_noise, v_noise,
         output + static_cast<std::size_t>(row) * output_row_stride, q_heads, kv_heads, head_dim,
-        scale);
+        scale, is_causal);
 }
 
 __global__ void dflash2_attention_ring_requests_kernel(
@@ -295,7 +307,8 @@ __global__ void dflash2_attention_ring_requests_kernel(
     uint32_t head_dim,
     uint32_t sliding_window,
     float scale,
-    uint32_t keys_alloc) {
+    uint32_t keys_alloc,
+    bool is_causal) {
     extern __shared__ float smem[];
     const DFlash2RequestDescriptor& request = requests[blockIdx.z];
     const uint32_t row = blockIdx.y;
@@ -315,7 +328,7 @@ __global__ void dflash2_attention_ring_requests_kernel(
         k_noise + static_cast<std::size_t>(request.row_begin) * noise_row_stride,
         v_noise + static_cast<std::size_t>(request.row_begin) * noise_row_stride,
         output + static_cast<std::size_t>(request.row_begin + row) * output_row_stride, q_heads,
-        kv_heads, head_dim, scale);
+        kv_heads, head_dim, scale, is_causal);
 }
 
 __device__ __forceinline__ const bf16* gqa_row_base(
@@ -372,7 +385,8 @@ __device__ __forceinline__ void gqa_attention_body(
     const bf16* v_noise,
     bf16* out_row,
     uint32_t head_dim,
-    float scale) {
+    float scale,
+    bool is_causal) {
     constexpr uint32_t kGroup = kAttentionGqaGroup;
     float* sq = reinterpret_cast<float*>(smem_raw);
     float* scores = sq + kGroup * head_dim;
@@ -407,10 +421,8 @@ __device__ __forceinline__ void gqa_attention_body(
             else
                 key_position = static_cast<int64_t>(view.block_position_start) +
                                static_cast<int64_t>(key - view.context_rows);
-            const int64_t distance = key_position - query_position;
-            const int64_t abs_distance = distance < 0 ? -distance : distance;
             float score = -INFINITY;
-            if (abs_distance < static_cast<int64_t>(sliding_window)) {
+            if (attention_in_window(key_position, query_position, sliding_window, is_causal)) {
                 const bf16* k_row = tile + static_cast<std::size_t>(slot) * head_dim;
                 const float* q_head = sq + h * head_dim;
                 float acc = 0.0f;
@@ -494,7 +506,8 @@ __global__ void dflash2_attention_ring_gqa_kernel(
     uint32_t head_dim,
     uint32_t block_position_start,
     uint32_t sliding_window,
-    float scale) {
+    float scale,
+    bool is_causal) {
     extern __shared__ char smem_raw[];
     const uint32_t row = blockIdx.y;
     const uint32_t kv_head = blockIdx.x;
@@ -510,7 +523,7 @@ __global__ void dflash2_attention_ring_gqa_kernel(
     gqa_attention_body(
         smem_raw, view, context_rows + block_rows, row, kv_head, noise_row_stride,
         sliding_window, q + static_cast<std::size_t>(row) * q_row_stride, k_noise, v_noise,
-        output + static_cast<std::size_t>(row) * output_row_stride, head_dim, scale);
+        output + static_cast<std::size_t>(row) * output_row_stride, head_dim, scale, is_causal);
 }
 
 __global__ void dflash2_attention_ring_gqa_requests_kernel(
@@ -527,7 +540,8 @@ __global__ void dflash2_attention_ring_gqa_requests_kernel(
     uint32_t head_dim,
     uint32_t sliding_window,
     float scale,
-    uint32_t keys_alloc) {
+    uint32_t keys_alloc,
+    bool is_causal) {
     extern __shared__ char smem_raw[];
     const DFlash2RequestDescriptor& request = requests[blockIdx.z];
     const uint32_t row = blockIdx.y;
@@ -547,7 +561,7 @@ __global__ void dflash2_attention_ring_gqa_requests_kernel(
         k_noise + static_cast<std::size_t>(request.row_begin) * noise_row_stride,
         v_noise + static_cast<std::size_t>(request.row_begin) * noise_row_stride,
         output + static_cast<std::size_t>(request.row_begin + row) * output_row_stride, head_dim,
-        scale);
+        scale, is_causal);
 }
 
 }  // namespace
@@ -572,7 +586,8 @@ hipError_t launch_dflash2_attention_bf16(
     uint32_t block_position_start,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool is_causal) {
     if (q == nullptr || k_ctx == nullptr || v_ctx == nullptr || k_noise == nullptr ||
         v_noise == nullptr || output == nullptr) {
         return hipErrorInvalidValue;
@@ -606,7 +621,7 @@ hipError_t launch_dflash2_attention_bf16(
         block_rows, noise_row_stride,
         reinterpret_cast<bf16*>(output), output_row_stride,
         q_heads, kv_heads, head_dim, context_position_start, block_position_start,
-        sliding_window, scale);
+        sliding_window, scale, is_causal);
     return hipGetLastError();
 }
 
@@ -631,7 +646,8 @@ hipError_t launch_dflash2_attention_ring_bf16(
     uint32_t block_position_start,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool is_causal) {
     if (q == nullptr || k_ring == nullptr || v_ring == nullptr || k_noise == nullptr ||
         v_noise == nullptr || output == nullptr) {
         return hipErrorInvalidValue;
@@ -668,7 +684,7 @@ hipError_t launch_dflash2_attention_ring_bf16(
         reinterpret_cast<const bf16*>(k_noise), reinterpret_cast<const bf16*>(v_noise),
         block_rows, noise_row_stride,
         reinterpret_cast<bf16*>(output), output_row_stride,
-        q_heads, kv_heads, head_dim, block_position_start, sliding_window, scale);
+        q_heads, kv_heads, head_dim, block_position_start, sliding_window, scale, is_causal);
     return hipGetLastError();
 }
 
@@ -693,7 +709,8 @@ hipError_t launch_dflash2_attention_ring_gqa_bf16(
     uint32_t block_position_start,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool is_causal) {
     if (q == nullptr || k_ring == nullptr || v_ring == nullptr || k_noise == nullptr ||
         v_noise == nullptr || output == nullptr) {
         return hipErrorInvalidValue;
@@ -731,7 +748,7 @@ hipError_t launch_dflash2_attention_ring_gqa_bf16(
         reinterpret_cast<const bf16*>(k_noise), reinterpret_cast<const bf16*>(v_noise),
         block_rows, noise_row_stride,
         reinterpret_cast<bf16*>(output), output_row_stride,
-        head_dim, block_position_start, sliding_window, scale);
+        head_dim, block_position_start, sliding_window, scale, is_causal);
     return hipGetLastError();
 }
 
@@ -754,7 +771,8 @@ hipError_t launch_dflash2_attention_ring_requests_bf16(
     uint32_t head_dim,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool is_causal) {
     if (q == nullptr || requests == nullptr || k_noise == nullptr || v_noise == nullptr ||
         output == nullptr) {
         return hipErrorInvalidValue;
@@ -784,7 +802,7 @@ hipError_t launch_dflash2_attention_ring_requests_bf16(
         ring_capacity, reinterpret_cast<const bf16*>(k_noise),
         reinterpret_cast<const bf16*>(v_noise), kv_features,
         reinterpret_cast<bf16*>(output), output_row_stride, q_heads, kv_heads, head_dim,
-        sliding_window, scale, max_keys);
+        sliding_window, scale, max_keys, is_causal);
     return hipGetLastError();
 }
 
@@ -807,7 +825,8 @@ hipError_t launch_dflash2_attention_ring_gqa_requests_bf16(
     uint32_t head_dim,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool is_causal) {
     if (q == nullptr || requests == nullptr || k_noise == nullptr || v_noise == nullptr ||
         output == nullptr) {
         return hipErrorInvalidValue;
@@ -841,7 +860,7 @@ hipError_t launch_dflash2_attention_ring_gqa_requests_bf16(
         ring_capacity, reinterpret_cast<const bf16*>(k_noise),
         reinterpret_cast<const bf16*>(v_noise), kv_features,
         reinterpret_cast<bf16*>(output), output_row_stride, head_dim, sliding_window, scale,
-        max_keys);
+        max_keys, is_causal);
     return hipGetLastError();
 }
 

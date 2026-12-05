@@ -261,9 +261,9 @@ DFlash2 はこの値を target feature として使う。tap は
 `ExecutorConfig::target_hidden_taps` から渡り、`run_dflash2_shot` と serve の
 両方が同じ経路を使う。
 
-Qwen4Exp の DFlash2 は `--dflash2-drafts` を 6 以下に制限する。block_size 8 の
+Qwen4Exp（48 層 `qwen4_exp`）の DFlash2 は `--dflash2-drafts` を 6 以下に制限する。block_size 8 の
 8 行 verify は 64 token で target-only と分岐する未解決課題があるため、
-7 以上を要求された場合は 6 に cap して stderr に理由を出す。
+7 以上を要求された場合は 6 に cap して stderr に理由を出す。一方、`declared_model_type == "qwen4_moe"` の `Qwen4-35B-A3B` はこの cap の対象外とし、`--dflash2-drafts 7`（`M=8` Verify Megakernel）を受け付ける（host PLE gather のため `dflash2_host_token_ids` は維持する）。
 
 ## 6. 数値ダンプ
 
@@ -365,7 +365,7 @@ expert offload の E2E（TP=2）:
   - `SHELF_QWEN4_35B_MEGAKERNEL=0` で標準経路に戻り、`SHELF_QWEN4_35B_MEGAKERNEL_DEBUG=1` で非適用理由を stderr へ出力する。
 
 - **Verify Megakernel（`gfx1201`）**:
-  - 実装は `src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip`（共通デバイス補助は `src/shelf/kernels/fused/qwen4_35b/detail/common_device.h`）に置き、`ExecutionRole::Verify`（`2 <= M <= 8`、`qwen4_35b_megakernel_capable`、単一リクエスト・`cpu_moe == nullptr`・`TP=1`・`defer_state_store=1u`）で `qwen4_35b_verify_megakernel_kernel`（`128 CTA × 256 threads`、`VGPR <= 168`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を単一 `hipLaunchCooperativeKernel` で起動する。
+  - 実装は `src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip`（共通デバイス補助は `src/shelf/kernels/fused/qwen4_35b/detail/common_device.h`）に置き、`ExecutionRole::Verify`（`2 <= M <= 8`、`qwen4_35b_megakernel_capable`、単一リクエスト・`cpu_moe == nullptr`・`TP=1`・`defer_state_store=1u`）で `qwen4_35b_verify_megakernel_kernel`（`128 CTA × 256 threads`、`VGPR <= 168`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を単一 `hipLaunchCooperativeKernel` で起動する。DFlash2 用 `target_hidden_taps` 指定時もフォールバックせず、`M=1` Decode Megakernel と `M <= 8` Verify Megakernel の両カーネルが `MEAN_STREAMS` の 4-stream BF16 平均を `args.tap_outputs[tap_index]` へ書き出す（`ContinuousBatcher` 側も `verify_cap = min(kMaxBlockSize - 1, kQwen4_35bVerifyMaxM - 1) = 7` で `M <= 8` 範囲を維持する）。
   - `BF16` / `Int8W32` 混在の HyperConnection を `hc_down + hc_up_mix` 融合で処理し、multi-token EXL3 事前量子化ダブルバッファ GEMM・MoE tail 分割・GDN compact log / spec conv history・QSA partial history・PLE conv history の記録を単一カーネル内に統合して HIP Graph キャプチャに対応する。`SHELF_QWEN4_35B_VERIFY_MEGAKERNEL=0` で無効化できる。
 
 - **MTP（1 層、`mtp_num_hidden_layers=1`）**:

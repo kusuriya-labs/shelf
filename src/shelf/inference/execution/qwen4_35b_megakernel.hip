@@ -251,6 +251,9 @@ struct ParsedQwen4_35bProgram {
     uint32_t final_hidden_slot = 0;
     uint32_t wide_hidden_slot = 0;
     bool emit_wide_hidden = false;
+    std::array<uint32_t, kQwen4_35bMaxTaps> tap_slots{};
+    std::array<uint32_t, kQwen4_35bMaxTaps> tap_ext_slots{};
+    uint32_t tap_count = 0;
     size_t tail_begin = 0;
 };
 
@@ -297,7 +300,8 @@ struct Qwen4_35bMegakernelCache {
     };
 
     std::mutex mu;
-    std::unique_ptr<Entry> entry;
+    std::vector<std::unique_ptr<Entry>> entries;
+    Entry* last_entry = nullptr;
 };
 
 namespace {
@@ -389,7 +393,8 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
     };
 
     if ((program.external_input_count != 1u && program.external_input_count != 2u) ||
-        (program.external_output_count != 4u && program.external_output_count != 5u))
+        program.external_output_count < 4u ||
+        program.external_output_count > 4u + kQwen4_35bMaxTaps + 1u)
         return fail("external io count mismatch", total);
     if (program.weight_slot_count > ctx.weight_count ||
         program.parameter_slot_count > ctx.host_parameter_count)
@@ -924,27 +929,54 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
             return fail("bad mlp hyper_apply", pos);
         hyper_slot = ops[pos].output_slots[0];
         pos += 1u;
+        if (pos < total && ops[pos].kernel_id == KernelId::MEAN_STREAMS) {
+            if (ops[pos].input_count != 1u || ops[pos].output_count != 1u ||
+                ops[pos].input_slots[0] != hyper_slot ||
+                ops[pos].group_size != kQwen4_35bHc ||
+                !default_op_flags_scalars(ops[pos], kQwen4_35bHidden) ||
+                ops[pos].weight_index != kNoWeight ||
+                ops[pos].parameter_index0 != kNoParameter ||
+                ops[pos].parameter_index1 != kNoParameter ||
+                out.tap_count >= kQwen4_35bMaxTaps) {
+                return fail("bad layer hidden tap", pos);
+            }
+            const ValueBinding* tb = program.find_value(ValueId{ops[pos].output_slots[0]});
+            if (tb == nullptr || tb->storage != ValueStorage::EXTERNAL_OUTPUT ||
+                tb->slot != 4u + out.tap_count || tb->dtype != ValueDType::BF16 ||
+                tb->feature_count != kQwen4_35bHidden ||
+                tb->row_domain != ValueRowDomain::TOKEN_ROWS) {
+                return fail("bad hidden tap external output", pos);
+            }
+            ld.tap_index = static_cast<uint8_t>(out.tap_count);
+            out.tap_slots[out.tap_count] = ops[pos].output_slots[0];
+            out.tap_ext_slots[out.tap_count] = tb->slot;
+            out.tap_count += 1u;
+            pos += 1u;
+        }
     }
 
     out.layer_count = kQwen4_35bLayers;
 
     out.wide_hidden_slot = hyper_slot;
-    if (program.external_output_count == 5u) {
+    const uint32_t wide_ext_slot = 4u + out.tap_count;
+    if (program.external_output_count == wide_ext_slot + 1u) {
         const auto* wb = program.find_value(ValueId{out.wide_hidden_slot});
         if (wb == nullptr || wb->storage != ValueStorage::EXTERNAL_OUTPUT ||
-            wb->slot != 4u || wb->dtype != ValueDType::BF16 ||
+            wb->slot != wide_ext_slot || wb->dtype != ValueDType::BF16 ||
             wb->feature_count != kQwen4_35bWidth ||
             wb->row_domain != ValueRowDomain::TOKEN_ROWS) {
-            return fail("unsupported external output slot 4", pos);
+            return fail("unsupported external output wide slot", pos);
         }
         out.emit_wide_hidden = true;
-    } else {
+    } else if (program.external_output_count == wide_ext_slot) {
         out.emit_wide_hidden = false;
         for (const auto& vb : program.values) {
-            if (vb.storage == ValueStorage::EXTERNAL_OUTPUT && vb.slot >= 4u) {
+            if (vb.storage == ValueStorage::EXTERNAL_OUTPUT && vb.slot >= wide_ext_slot) {
                 return fail("unexpected extra external output", pos);
             }
         }
+    } else {
+        return fail("external output tap count mismatch", pos);
     }
 
     // Final Mixer (5 ops, no inject): RMS_NORM -> down -> SILU(0.25) -> up -> HYPER_MIX
@@ -986,7 +1018,14 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
         for (size_t i = 0u; i < pos; ++i) {
             for (uint32_t ok = 0u; ok < ops[i].output_count; ++ok) {
                 const uint32_t out_slot = ops[i].output_slots[ok];
-                if (out_slot == out.final_hidden_slot ||
+                bool is_tap_out = false;
+                for (uint32_t t = 0u; t < out.tap_count; ++t) {
+                    if (out_slot == out.tap_slots[t]) {
+                        is_tap_out = true;
+                        break;
+                    }
+                }
+                if (out_slot == out.final_hidden_slot || is_tap_out ||
                     (out.emit_wide_hidden && out_slot == out.wide_hidden_slot)) {
                     continue;
                 }
@@ -1300,13 +1339,14 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
     Qwen4_35bMegakernelCache* cache = *ctx.qwen4_35b_cache;
     const uint64_t fp = compute_program_fingerprint(program, ctx);
     std::lock_guard<std::mutex> lock(cache->mu);
-    if (cache->entry != nullptr) {
-        const auto& cur = *cache->entry;
+    for (const auto& cur_ptr : cache->entries) {
+        const auto& cur = *cur_ptr;
         if (cur.device_id == dev && cur.program == &program &&
             cur.dispatches_data == program.dispatches.data() &&
             cur.dispatch_count == program.dispatches.size() &&
             cur.fingerprint == fp) {
-            return cache->entry.get();
+            cache->last_entry = cur_ptr.get();
+            return cur_ptr.get();
         }
     }
 
@@ -1315,12 +1355,21 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
         return nullptr;
     }
 
-    std::unique_ptr<Qwen4_35bMegakernelCache::Entry> stale = std::move(cache->entry);
+    std::vector<std::unique_ptr<Qwen4_35bMegakernelCache::Entry>> stale;
+    if (cache->entries.size() >= 8u ||
+        (!cache->entries.empty() && cache->entries.front()->device_id != dev)) {
+        stale = std::move(cache->entries);
+        cache->last_entry = nullptr;
+    }
     CaptureRelaxedGuard capture_guard(ctx.capturing_graph);
-    if (stale != nullptr) {
-        const Status free_st = stale->release_allocs();
-        stale.reset();
-        if (!free_st.ok()) return free_st;
+    if (!stale.empty()) {
+        for (auto& s : stale) {
+            if (s != nullptr) {
+                const Status free_st = s->release_allocs();
+                if (!free_st.ok()) return free_st;
+            }
+        }
+        stale.clear();
     }
 
     auto entry = std::make_unique<Qwen4_35bMegakernelCache::Entry>();
@@ -1374,7 +1423,8 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
     }
 
     Qwen4_35bMegakernelCache::Entry* ptr = entry.get();
-    cache->entry = std::move(entry);
+    cache->entries.push_back(std::move(entry));
+    cache->last_entry = ptr;
     return ptr;
 }
 
@@ -1423,10 +1473,14 @@ Status ensure_qwen4_35b_verify_allocs(
 Status destroy_qwen4_35b_megakernel_cache(Qwen4_35bMegakernelCache* cache) noexcept {
     if (cache == nullptr) return Status::make_ok();
     Status st = Status::make_ok();
-    if (cache->entry != nullptr) {
-        st = cache->entry->release_allocs();
-        cache->entry.reset();
+    for (auto& e : cache->entries) {
+        if (e != nullptr) {
+            const Status est = e->release_allocs();
+            if (st.ok() && !est.ok()) st = est;
+        }
     }
+    cache->entries.clear();
+    cache->last_entry = nullptr;
     delete cache;
     return st;
 }
@@ -1454,8 +1508,8 @@ bool qwen4_35b_megakernel_graph_compatible(
         if (hipGetDevice(&dev) == hipSuccess) {
             Qwen4_35bMegakernelCache* cache = *ctx.qwen4_35b_cache;
             std::lock_guard<std::mutex> lock(cache->mu);
-            if (cache->entry != nullptr) {
-                const auto& cur = *cache->entry;
+            for (const auto& cur_ptr : cache->entries) {
+                const auto& cur = *cur_ptr;
                 if (cur.device_id == dev && cur.program == &program &&
                     cur.dispatches_data == program.dispatches.data() &&
                     cur.dispatch_count == program.dispatches.size() &&
@@ -1476,18 +1530,18 @@ Status copy_qwen4_35b_megakernel_last_block_mask(
     void* dst,
     size_t bytes,
     hipStream_t stream) noexcept {
-    if (cache == nullptr || cache->entry == nullptr || cache->entry->dev_block_mask == nullptr) {
+    if (cache == nullptr || cache->last_entry == nullptr || cache->last_entry->dev_block_mask == nullptr) {
         return Status::invalid_state("qwen4_35b megakernel block mask unavailable", __FILE__, __LINE__);
     }
     if (dst == nullptr && bytes > 0u) {
         return Status::invalid_argument("destination pointer is null", __FILE__, __LINE__);
     }
-    if (bytes > cache->entry->parsed.mask_bytes) {
+    if (bytes > cache->last_entry->parsed.mask_bytes) {
         return Status::invalid_argument("requested mask bytes exceed parsed mask size", __FILE__, __LINE__);
     }
     if (bytes == 0u) return Status::make_ok();
     const hipError_t err = hipMemcpyAsync(
-        dst, cache->entry->dev_block_mask, bytes, hipMemcpyDeviceToHost, stream);
+        dst, cache->last_entry->dev_block_mask, bytes, hipMemcpyDeviceToHost, stream);
     if (err != hipSuccess) {
         return Status::hip_error("copy qwen4_35b block_mask", hipGetErrorString(err), __FILE__, __LINE__);
     }
@@ -1527,8 +1581,8 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
         ctx.layer_override_count == 0u &&
         ctx.cpu_moe == nullptr &&
         (ctx.external_output_count == 0u ||
-         ctx.external_output_count == 4u ||
-         ctx.external_output_count == 5u) &&
+         (ctx.external_output_count >= 4u &&
+          ctx.external_output_count <= 4u + kQwen4_35bMaxTaps + 1u)) &&
         ctx.prefix_capture_count == 0u &&
         kv_ok &&
         ctx.spec.qsa_replay.rows == 0u &&
@@ -1636,7 +1690,9 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
 
     bf16_t* wide_hidden_ptr = nullptr;
     if (p.emit_wide_hidden) {
-        if (ctx.external_output_count < 5u || !ctx.external_outputs || !ctx.external_outputs[4]) {
+        const uint32_t wide_ext_slot = 4u + p.tap_count;
+        if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs ||
+            !ctx.external_outputs[wide_ext_slot]) {
             return miss("missing wide hidden external output");
         }
         auto wide_res = resolve_host_value(program, ValueId{p.wide_hidden_slot}, ctx);
@@ -1647,6 +1703,23 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
             return miss("incompatible wide hidden output");
         }
         wide_hidden_ptr = static_cast<bf16_t*>(wv.ptr);
+    }
+
+    std::array<bf16_t*, kQwen4_35bMaxTaps> tap_ptrs{};
+    for (uint32_t t = 0u; t < p.tap_count; ++t) {
+        const uint32_t ext_slot = p.tap_ext_slots[t];
+        if (ctx.external_output_count <= ext_slot || !ctx.external_outputs ||
+            !ctx.external_outputs[ext_slot]) {
+            return miss("missing hidden tap external output");
+        }
+        auto tap_res = resolve_host_value(program, ValueId{p.tap_slots[t]}, ctx);
+        if (!tap_res.ok()) return tap_res.status();
+        const auto& tv = tap_res.value();
+        if (!tv.ptr || tv.dtype != ValueDType::BF16 || tv.feature_count != kQwen4_35bHidden ||
+            tv.row_stride != kQwen4_35bHidden || tv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+            return miss("incompatible hidden tap output");
+        }
+        tap_ptrs[t] = static_cast<bf16_t*>(tv.ptr);
     }
 
     const bool is_verify = (ctx.role == ExecutionRole::Verify);
@@ -1680,6 +1753,9 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.ple_external = p.has_ple ? static_cast<const bf16_t*>(ctx.external_inputs[1]) : nullptr;
     args.final_hidden_out = static_cast<bf16_t*>(hv.ptr);
     args.wide_hidden_out = wide_hidden_ptr;
+    for (uint32_t t = 0u; t < p.tap_count; ++t) {
+        args.tap_outputs[t] = tap_ptrs[t];
+    }
 
     args.positions = ctx.row_positions;
     args.rope_positions = ctx.rope_positions;

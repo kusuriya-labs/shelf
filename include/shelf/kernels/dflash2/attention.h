@@ -27,7 +27,8 @@ hipError_t launch_dflash2_attention_bf16(
     uint32_t block_position_start,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool is_causal = false);
 
 hipError_t launch_dflash2_attention_ring_bf16(
     const bf16_t* q,
@@ -50,7 +51,8 @@ hipError_t launch_dflash2_attention_ring_bf16(
     uint32_t block_position_start,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool is_causal = false);
 
 hipError_t launch_dflash2_attention_ring_gqa_bf16(
     const bf16_t* q,
@@ -73,7 +75,8 @@ hipError_t launch_dflash2_attention_ring_gqa_bf16(
     uint32_t block_position_start,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool is_causal = false);
 
 hipError_t launch_dflash2_attention_ring_requests_bf16(
     const bf16_t* q,
@@ -94,7 +97,8 @@ hipError_t launch_dflash2_attention_ring_requests_bf16(
     uint32_t head_dim,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool is_causal = false);
 
 hipError_t launch_dflash2_attention_ring_gqa_requests_bf16(
     const bf16_t* q,
@@ -115,6 +119,7 @@ hipError_t launch_dflash2_attention_ring_gqa_requests_bf16(
     uint32_t head_dim,
     uint32_t sliding_window,
     float scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool is_causal = false);
 
 }

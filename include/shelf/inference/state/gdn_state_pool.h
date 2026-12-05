@@ -59,6 +59,27 @@ struct GdnStatePoolLayout {
             .head_v = head_v,
         };
     }
+
+    GdnStatePoolDeviceView geometry_view() const noexcept {
+        GdnStatePoolDeviceView view{};
+        view.num_gdn_states = num_gdn_states;
+        view.conv_layer_stride =
+            static_cast<uint64_t>(conv_history) * conv_history_stride;
+        view.conv_slot_stride =
+            static_cast<uint64_t>(num_gdn_states) * view.conv_layer_stride;
+        view.conv_history_stride = conv_history_stride;
+        view.recurrent_layer_stride =
+            static_cast<uint64_t>(num_v_heads) * head_k * head_v;
+        view.recurrent_slot_stride =
+            static_cast<uint64_t>(num_gdn_states) * view.recurrent_layer_stride;
+        view.conv_dim = conv_dim;
+        view.conv_dim_padded = conv_dim_padded;
+        view.conv_history = conv_history;
+        view.num_v_heads = num_v_heads;
+        view.head_k = head_k;
+        view.head_v = head_v;
+        return view;
+    }
 };
 
 class GdnStatePool {

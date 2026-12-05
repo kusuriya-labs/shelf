@@ -430,7 +430,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     } else if (exec_plan.arena_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = exec_plan.arena_bytes;
     }
-    const std::size_t drafter_total_bytes = drafter_reserve_bytes(state.local_.gdn_pool());
+    const std::size_t drafter_total_bytes = drafter_reserve_bytes(gdn_layout);
     std::size_t drafter_runtime_bytes = drafter_total_bytes > state.config_.draft_bytes
         ? drafter_total_bytes - state.config_.draft_bytes
         : 0u;
@@ -515,6 +515,10 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     prepare_request.budget.prefix_capture_bytes = prefix_capture_bytes;
     prepare_request.budget.draft_runtime_bytes = drafter_total_bytes;
     prepare_request.budget.optional_reserve_bytes = state.config_.dflash2_coarse_bytes;
+    if (state.config_.draft_config_ready &&
+        prepare_request.budget.safety_margin_bytes == 0u) {
+        prepare_request.budget.safety_margin_bytes = 16ull * 1024ull * 1024ull;
+    }
     prepare_request.budget.page_tokens = state.config_.page_tokens;
     prepare_request.budget.num_attention_layers = num_attn_layers;
     prepare_request.budget.kv_heads = kv_heads;
@@ -623,8 +627,9 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
 }
 
 std::size_t ComputeSession::drafter_reserve_bytes(
-    const ::shelf::state::GdnStatePool& pool) const {
+    const ::shelf::state::GdnStatePoolLayout& layout) const {
     const Impl& state = *impl_;
+    const ::shelf::state::GdnStatePoolDeviceView gdn_view = layout.geometry_view();
     if (state.config_.mtp) {
         models::MtpReserveRequest mtp_request;
         mtp_request.num_drafts =
@@ -648,15 +653,15 @@ std::size_t ComputeSession::drafter_reserve_bytes(
             mtp_batch_requests(mtp_request.num_drafts));
     }
     if (!state.config_.draft_config_ready) {
-        if (state.config_.ngram.enabled && pool.num_gdn_states() > 0u &&
-            pool.device_view().recurrent_base != nullptr && runtime::supports_ngram_history(pool.device_view())) {
+        if (state.config_.ngram.enabled &&
+            runtime::supports_ngram_history_layout(gdn_view)) {
             const uint32_t max_reqs = std::max(1u, state.config_.max_concurrent_requests);
             const uint32_t ngram_k =
                 state.config_.ngram.num_drafts != 0u ? state.config_.ngram.num_drafts : 15u;
             const uint32_t rows = runtime::standalone_ngram_max_rows(max_reqs, ngram_k);
             return static_cast<std::size_t>(rows) *
-                runtime::spec_gdn_conv_bytes(pool) +
-                runtime::gdn_compact_log_bytes(pool.device_view(), rows) +
+                static_cast<std::size_t>(gdn_view.conv_slot_stride) * sizeof(bf16_t) +
+                runtime::gdn_compact_log_bytes(gdn_view, rows) +
                 4096u;
         }
         return 0u;
@@ -677,7 +682,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
         !state.config_.dflash2_model_dir.empty() &&
         shelf::weights::is_quantized_model_dir(state.config_.dflash2_model_dir);
     return runtime::dflash2_footprint(
-        state.config_.draft_config, spec_config, pool, state.config_.draft_bytes, lm_head_k,
+        state.config_.draft_config, spec_config, gdn_view, state.config_.draft_bytes, lm_head_k,
         state.config_.dflash2_sessions(), state.config_.dflash2_prefill_rows,
         exl3_mul24_head, quantized_drafter, state.config_.max_concurrent_requests).total();
 }

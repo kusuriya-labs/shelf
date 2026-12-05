@@ -1335,7 +1335,6 @@ Result<PendingBatch> submit_co_batch(
     }();
     const bool qwen4_35b_batch_eligible =
         executor.config.qwen4_35b_megakernel &&
-        executor.config.target_hidden_tap_count == 0u &&
         ::shelf::execution::qwen4_35b_megakernel_eligible(ctx);
     uint64_t graph_qwen4_35b_fingerprint = 0u;
     bool graph_qwen4_35b_megakernel = false;

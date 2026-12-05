@@ -152,6 +152,10 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
 
     if (out.model_class == ModelClass::Qwen4Exp ||
         out.model_class == ModelClass::Qwen4Moe) {
+        const auto qwen4_cfg = shelf::qwen4::read_qwen4_text_config(request.model_dir);
+        const bool is_qwen4_moe =
+            out.model_class == ModelClass::Qwen4Moe ||
+            (qwen4_cfg.ok() && qwen4_cfg.value().declared_model_type == "qwen4_moe");
         out.dflash2_host_token_ids = true;
         // The Qwen4Exp rank already holds a complete replicated lm_head / embedding, so
         // the drafter borrows those instead of loading a second private copy.
@@ -159,7 +163,8 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
         out.private_target_lm_head = false;
         // The 8-row verify path (block_size 8, drafts 7) is not yet lossless for this
         // family; 6 drafts stays on the validated 7-row verify path.
-        if (request.dflash2 && out.dflash2_drafts > 6u) {
+        if (!is_qwen4_moe && request.dflash2 &&
+            out.dflash2_drafts > 6u) {
             out.dflash2_drafts = 6u;
             out.notices.push_back(
                 "Qwen4Exp DFlash2: drafts capped at 6 "

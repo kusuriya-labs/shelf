@@ -801,9 +801,12 @@ void test_eligibility_contract() {
         hctx.external_output_count = 5u;
         check(shelf::execution::qwen4_35b_megakernel_eligible(hctx),
               "external_output_count=5 (wide hidden) eligible");
-        hctx.external_output_count = 6u;
+        hctx.external_output_count = 4u + shelf::kernel::kQwen4_35bMaxTaps + 1u;
+        check(shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+              "external_output_count=13 (8 taps + wide hidden) eligible");
+        hctx.external_output_count = 4u + shelf::kernel::kQwen4_35bMaxTaps + 2u;
         check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
-              "external_output_count=6 rejected");
+              "external_output_count=14 rejected");
         hctx.external_output_count = 4u;
         hctx.prefix_capture_count = 1u;
         check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
@@ -1919,7 +1922,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
         }
     }
 
-    // DFlash2 target_hidden_taps (`external_output_count == 5`, non-hyper slot 4) must fall back cleanly.
+    // DFlash2 target_hidden_taps (`external_output_count == 5`, non-hyper slot 4) executes via megakernel.
     const std::array<uint32_t, 1> tap_layers{5u};
     shelf::qwen4::Qwen4LowerOptions tap_opts;
     tap_opts.max_context_tokens = kMaxSeq;
@@ -2004,7 +2007,8 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
                 tctx.workspace_bytes = tex.execution_workspace.allocation_bytes();
                 tctx.qwen4_35b_cache = &tex.qwen4_35b_megakernel_cache;
                 auto tres = shelf::execution::try_qwen4_35b_megakernel(*tprog, tctx, stream);
-                check(tres.ok() && !tres.value(), "target_hidden_taps falls back cleanly");
+                check(tres.ok() && tres.value(), "target_hidden_taps executes on megakernel");
+                check(hipStreamSynchronize(stream) == hipSuccess, "tap sync");
             }
             check(q35::executor_shutdown(tex).ok(), "tap executor_shutdown");
         }
@@ -3108,7 +3112,8 @@ void run_verify_parity_suite(const char* tag,
                              shelf::kernel::RotG4KVCacheFormat rot_fmt,
                              hipStream_t stream,
                              bool hybrid_hc = false,
-                             uint32_t prefill_len = 4u) {
+                             uint32_t prefill_len = 4u,
+                             const std::vector<uint32_t>& tap_layers = {}) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 128u;
     constexpr uint32_t kPageTokens = 16u;
@@ -3122,7 +3127,8 @@ void run_verify_parity_suite(const char* tag,
 
     q4::Qwen4ExpRankWeights weights;
     std::mt19937 rng(700u + m_rows * 17u + static_cast<uint32_t>(kv_dtype) +
-                     (hybrid_hc ? 97u : 0u) + prefill_len * 3u);
+                     (hybrid_hc ? 97u : 0u) + prefill_len * 3u +
+                     static_cast<uint32_t>(tap_layers.size()) * 29u);
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
     if (hybrid_hc) {
         apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng, 0.0005f);
@@ -3130,6 +3136,7 @@ void run_verify_parity_suite(const char* tag,
 
     shelf::qwen4::Qwen4LowerOptions lopts;
     lopts.max_context_tokens = kMaxSeq;
+    lopts.hidden_taps = tap_layers;
     auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
     check(lowered.ok(), "verify lower_qwen4_to_primitives");
     if (!lowered.ok()) return;
@@ -3157,6 +3164,7 @@ void run_verify_parity_suite(const char* tag,
         std::vector<uint32_t> qsa_counts;
         std::vector<float> gdn_rec_before;
         std::vector<float> gdn_rec_after;
+        std::vector<std::vector<uint16_t>> tap_hidden;
         uint64_t launches = 0u;
     };
 
@@ -3194,6 +3202,10 @@ void run_verify_parity_suite(const char* tag,
         ec.max_context_tokens = kMaxSeq;
         ec.external_hidden_input = true;
         ec.external_hidden_width = 2048u;
+        ec.target_hidden_tap_count = static_cast<uint32_t>(tap_layers.size());
+        for (size_t t = 0u; t < tap_layers.size(); ++t) {
+            ec.target_hidden_taps[t] = tap_layers[t];
+        }
 
         auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
                                            kv.value(), arena, ec);
@@ -3310,6 +3322,15 @@ void run_verify_parity_suite(const char* tag,
             check(hipMemcpy(out.logits.data(), vr.value().logits.data(),
                             out.logits.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
                   "copy verify logits");
+            out.tap_hidden.resize(tap_layers.size());
+            for (size_t t = 0u; t < tap_layers.size(); ++t) {
+                out.tap_hidden[t].resize(static_cast<size_t>(m_rows) * 2048u);
+                check(hipMemcpy(out.tap_hidden[t].data(),
+                                ex.dflash_target_hidden[t].data<uint16_t>(),
+                                out.tap_hidden[t].size() * sizeof(uint16_t),
+                                hipMemcpyDeviceToHost) == hipSuccess,
+                      "copy verify tap_hidden");
+            }
         }
         out.ple_hist.resize(ple_elems);
         check(hipMemcpy(out.ple_hist.data(), ple_buf.data(), ple_elems * sizeof(uint16_t),
@@ -3426,6 +3447,11 @@ void run_verify_parity_suite(const char* tag,
     check_f32_vec("gdn_compact_delta", ref_res.compact_delta, mega_res.compact_delta, 0.9998, 0.05);
     check_f32_vec("gdn_compact_k", ref_res.compact_k, mega_res.compact_k, 0.9998, 0.05);
     check_f32_vec("gdn_compact_a", ref_res.compact_a, mega_res.compact_a, 0.9998, 0.05);
+    for (size_t t = 0u; t < tap_layers.size(); ++t) {
+        char tap_name[64];
+        std::snprintf(tap_name, sizeof(tap_name), "tap_hidden_%u", tap_layers[t]);
+        check_bf16_vec(tap_name, ref_res.tap_hidden[t], mega_res.tap_hidden[t], 0.9998, 0.05);
+    }
     check(ref_res.qsa_counts == mega_res.qsa_counts, "qsa_counts match reference");
     {
         double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
@@ -3518,6 +3544,12 @@ int main() {
                             shelf::kernel::KVCacheDType::BF16, {}, stream, true, 4u);
     run_verify_parity_suite("Verify page-boundary pos=14..17 + BF16-KV", 4u,
                             shelf::kernel::KVCacheDType::BF16, {}, stream, false, 13u);
+    run_verify_parity_suite("Verify EXL3-4.0bpw + taps[19,23,27,31,35] + BF16-KV", 8u,
+                            shelf::kernel::KVCacheDType::BF16, {}, stream, false, 4u,
+                            {19u, 23u, 27u, 31u, 35u});
+    run_verify_parity_suite("Verify EXL3-4.0bpw + taps[19,23,27,31,35] + ROTG4-k4v4", 8u,
+                            shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, false, 4u,
+                            {19u, 23u, 27u, 31u, 35u});
 
     check(hipStreamDestroy(stream) == hipSuccess, "hipStreamDestroy");
     std::printf("%s (failures=%d)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

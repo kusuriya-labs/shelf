@@ -50,6 +50,8 @@ inline constexpr uint32_t kQwen4_35bPleEmbedDim = 2048u;
 inline constexpr uint32_t kQwen4_35bPleConvHist = 9u;
 
 inline constexpr uint32_t kQwen4_35bAttnSplits = 32u;
+inline constexpr uint32_t kQwen4_35bMaxTaps = 8u;
+inline constexpr uint8_t kQwen4_35bNoTap = 0xFFu;
 
 struct alignas(64) Qwen4_35bCtrl {
     uint64_t arrival;
@@ -224,7 +226,8 @@ inline constexpr size_t kQwen4_35bVerifyTotalFixedScratchBytes =
 struct Qwen4_35bLayerDesc {
     uint8_t is_gdn = 0;
     uint8_t has_ple = 0;
-    uint16_t reserved = 0;
+    uint8_t tap_index = kQwen4_35bNoTap;
+    uint8_t reserved = 0;
     uint32_t state_index = 0;
     uint32_t ple_state_index = 0;
 
@@ -289,6 +292,7 @@ struct Qwen4_35bMegakernelArgs {
     const bf16_t* ple_external = nullptr;
     bf16_t* final_hidden_out = nullptr;
     bf16_t* wide_hidden_out = nullptr;
+    bf16_t* tap_outputs[kQwen4_35bMaxTaps]{};
 
     const uint32_t* positions = nullptr;
     const uint32_t* rope_positions = nullptr;

@@ -9,6 +9,7 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
+#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/runtime/state_types.h>
 #include <algorithm>
@@ -185,8 +186,8 @@ Status ContinuousBatcher::set_dflash2(const DFlash2BatcherBinding& binding) {
     return Status::make_ok();
 }
 
-bool supports_ngram_history(const GdnStatePoolDeviceView& gdn) {
-    if (gdn.recurrent_base == nullptr) return true;
+bool supports_ngram_history_layout(const GdnStatePoolDeviceView& gdn) {
+    if (gdn.num_gdn_states == 0u) return false;
     const uint64_t value_width = static_cast<uint64_t>(gdn.num_v_heads) * gdn.head_v;
     const uint64_t key_pair = 2ull * gdn.head_k;
     if (key_pair == 0u || value_width >= gdn.conv_dim || (gdn.conv_dim - value_width) % key_pair != 0u) {
@@ -199,6 +200,11 @@ bool supports_ngram_history(const GdnStatePoolDeviceView& gdn) {
         {1u, 1u, 1u, key_heads, gdn.num_v_heads, gdn.head_k, gdn.head_v});
     return conv == execution::GdnConvImplementation::Optimized &&
            recurrence == execution::GdnRecurrenceImplementation::Optimized;
+}
+
+bool supports_ngram_history(const GdnStatePoolDeviceView& gdn) {
+    if (gdn.recurrent_base == nullptr) return true;
+    return supports_ngram_history_layout(gdn);
 }
 
 Status ContinuousBatcher::set_ngram_verify(
@@ -2141,10 +2147,14 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         executor_.config.max_scheduled_output_rows, config_.max_num_batched_tokens}) / active_count;
     if (dflash_.batch->tree_budget != 0u)
         verify_rows_per_slot = std::min(verify_rows_per_slot, 2u * dflash_.batch->tree_budget - 1u);
+    const uint32_t verify_cap = executor_.config.qwen4_35b_megakernel
+        ? std::min<uint32_t>(kMaxBlockSize - 1u, kernel::kQwen4_35bVerifyMaxM - 1u)
+        : kMaxBlockSize - 1u;
     const uint32_t independent_limit = std::min<uint32_t>(
-        kMaxBlockSize - 1u, verify_rows_per_slot > 0u ? verify_rows_per_slot - 1u : 0u);
+        verify_cap, verify_rows_per_slot > 0u ? verify_rows_per_slot - 1u : 0u);
     const uint32_t ngram_limit = dflash_.adaptive || active_count == 1u
-        ? std::max(dflash_.num_drafts, independent_limit) : dflash_.num_drafts;
+        ? std::min(verify_cap, std::max(dflash_.num_drafts, independent_limit))
+        : std::min(verify_cap, dflash_.num_drafts);
     state.slots.clear();
     state.slot_requests.clear();
     state.slot_used_ngram.clear();

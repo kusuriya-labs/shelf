@@ -9,6 +9,7 @@ verify し、一致した prefix だけを commit する。
 - target: `models/Qwen3.8-27B-*`（Qwen3.8-27B、64 層）
 - target: `models/Qwen3.8-Flash-Next-Quark-MXFP4`（Qwen4Exp、48 層、hidden 2560）。
   [qwen4exp.md](qwen4exp.md) の DFlash2 target tap を参照
+- target: Qwen4-35B-A3B（`qwen4_moe`、40 層、hidden 2048、4-stream HyperConnection）。`--dflash2-drafts 7`（`M=8` Verify Megakernel 直結）および BF16 / FP8 / EXL3-INT8 drafter（`Int8W32` codebook 含む）に対応。target tap は 4-stream 平均（`MEAN_STREAMS`）を書き出す
 - drafter: `models/Qwen3.8-27B-DFlash2`（BF16、指定は `--dflash2-model-dir`）
 - `--dflash2-model-dir` を指定したときだけ DFlash2 経路に入る。未指定時は既存の
   `ContinuousBatcher` 経路を変更しない。
@@ -75,8 +76,8 @@ B>0 は異なる行配置による数値差と僅差での greedy 出力の不�
 | `vocab_size` / `hidden_size` / `intermediate_size` / `num_hidden_layers` | 形状 |
 | `num_attention_heads` / `num_key_value_heads` / `head_dim` | attention 形状 |
 | `sliding_window` | sliding attention の窓幅 |
-| `is_causal` | **false のみ許可**（draft block 内は非 causal） |
-| `num_target_layers` | target の層数 |
+| `is_causal` | `false`（draft block 内は非 causal）または `true`（causal sliding window） |
+| `num_target_layers` | target の層数（`null` または省略時は `0` として受理、明示 `0` は拒否） |
 | `rms_norm_eps` | RMSNorm の eps |
 | `tie_word_embeddings` | **false のみ許可**（drafter は embedding/lm_head を持たない） |
 | `dflash_config.block_size` | anchor + draft の合計 row 数（8 なら anchor 1 + draft 7） |
@@ -90,13 +91,13 @@ B>0 は異なる行配置による数値差と僅差での greedy 出力の不�
 契約検証（違反はすべて load 時の error。既定値で黙って補わない）:
 
 - `block_size ∈ [2, 16]`（`kMaxBlockSize`）。
-- `target_layer_ids` は空でなく、最大 `kMaxTargetLayerIds`（8）個、strictly increasing、
-  各要素 `< num_target_layers`。
+- `target_layer_ids` は空でなく、最大 `kMaxTargetLayerIds`（8）個、strictly increasing。
+  `num_target_layers != 0` のときは各要素 `< num_target_layers`。
 - `hidden_size % conv_group_size == 0`。
 - `num_attention_heads % num_key_value_heads == 0`。
 - `mask_token_id < vocab_size`、`selector_top_k <= vocab_size`。
-- 必須次元（vocab / hidden / intermediate / layers / attention / sliding_window /
-  num_target_layers）は 0 でない。
+- 必須次元（vocab / hidden / intermediate / layers / attention / sliding_window）は
+  0 でない（`num_target_layers` は省略・`null` 可、明示 `0` のみ拒否）。
 
 導出値:
 
@@ -328,23 +329,23 @@ argument として渡す。
 
 ### attention
 
-- `is_causal = false`、mask 条件は `abs(query_position - key_position) < sliding_window`
-  （strict）。2047 は visible、2048 は masked。
-- block 内の future row も visible。通常の causal attention を流用してはならない。
+- mask 条件は `is_causal = false` のとき `abs(key_position - query_position) < sliding_window`
+  （block 内の future row も visible）、`is_causal = true` のとき `distance <= 0 && -distance < sliding_window`
+  （`distance = key_position - query_position`、causal sliding window）。
 - Q の position は block、K_ctx の position は context、K_noise の position は block。
-- GQA: `kv_head = q_head / (q_heads / kv_heads)`。27B checkpoint は 32 / 8 = 4。
+- GQA: `kv_head = q_head / (q_heads / kv_heads)`。27B checkpoint は 32 / 8 = 4、Qwen4-35B-A3B 系 drafter は 16 / 2 = 8。
 - 実装は 3 系統:
   - `launch_dflash2_attention_bf16`: stateless contiguous。context と noise を別 segment で
     受け取り、物理 concat buffer を作らない。1 workgroup = 1 query row × 1 q head。
     correctness oracle として残す。
   - `launch_dflash2_attention_ring_bf16`: persistent ring から slot 計算で context を読む
-    参照実装。mask / GQA / softmax は stateless と同一。
-  - `launch_dflash2_attention_ring_gqa_bf16`: production。1 WG = 1 block row × 1 KV head
+    汎用実装。任意の GQA 比・`is_causal` 両対応で、mask / GQA / softmax は stateless と同一。
+  - `launch_dflash2_attention_ring_gqa_bf16`: GQA=4 向け最適化経路。1 WG = 1 block row × 1 KV head
     で 4 q head を処理し、K/V を LDS tile へ uint4 coalesced load して 4 head で共有する。
     数学は参照実装と **bit-exact**。
 - GQA kernel の制限（不成立時は `hipErrorNotSupported`）: `q_heads == 4 * kv_heads`、
   `head_dim == 128`、strides の 8 要素倍数、dynamic LDS ≤ 60KB。executor は既定で GQA を
-  使い、NotSupported のとき ring 参照実装へフォールバックする。
+  使い、NotSupported のとき（例: `q_heads == 8 * kv_heads`）ring 汎用実装へ自動フォールバックする。
   `SHELF_DFLASH2_ATTENTION_REFERENCE=1` で参照実装を固定できる。
 
 ### final normalization / dtype contract

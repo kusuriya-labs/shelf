@@ -70,21 +70,22 @@ std::size_t dflash2_context_state_bytes(const ::shelf::runtime::DFlash2Config& c
 }
 
 std::size_t dflash2_spec_workspace_bytes(const DFlash2SpecDecoderConfig& config,
-                                         const ::shelf::state::GdnStatePool& pool,
+                                         const ::shelf::state::GdnStatePoolDeviceView& view,
                                          bool step_buffers,
                                          bool rec_snapshot) noexcept {
     const std::size_t verify_rows = kDFlash2SpecMaxVerifyRows;
     std::size_t total = align_up(verify_rows * sizeof(int32_t)) +
                         align_up(2u * verify_rows * sizeof(int32_t));
 
-    const std::size_t conv_bytes = spec_gdn_conv_bytes(pool);
-    const std::size_t rec_bytes = spec_gdn_recurrent_bytes(pool);
+    const std::size_t conv_bytes =
+        static_cast<std::size_t>(view.conv_slot_stride) * sizeof(bf16_t);
+    const std::size_t rec_bytes =
+        static_cast<std::size_t>(view.recurrent_slot_stride) * sizeof(::shelf::state::GdnStateScalar);
     total += align_up(conv_bytes) + (rec_snapshot ? align_up(rec_bytes) : 0u);
     if (!step_buffers) {
         return total + align_up(sizeof(::shelf::runtime::DeviceRequestDescriptor));
     }
 
-    const ::shelf::state::GdnStatePoolDeviceView view = pool.device_view();
     const uint32_t history_rows = (config.num_drafts == 0u ? 1u : config.num_drafts) +
                                   (config.tree ? 1u + config.tree_extra : 0u);
     total += align_up(static_cast<std::size_t>(history_rows) * view.conv_slot_stride *
@@ -107,6 +108,13 @@ std::size_t dflash2_spec_workspace_bytes(const DFlash2SpecDecoderConfig& config,
     return total;
 }
 
+std::size_t dflash2_spec_workspace_bytes(const DFlash2SpecDecoderConfig& config,
+                                         const ::shelf::state::GdnStatePool& pool,
+                                         bool step_buffers,
+                                         bool rec_snapshot) noexcept {
+    return dflash2_spec_workspace_bytes(config, pool.device_view(), step_buffers, rec_snapshot);
+}
+
 std::size_t dflash2_batch_tree_metadata_bytes(std::size_t max_rows, uint32_t tree_budget) noexcept {
     if (tree_budget == 0u) return 0u;
     return 5u * align_up(max_rows * sizeof(uint32_t)) +
@@ -115,9 +123,8 @@ std::size_t dflash2_batch_tree_metadata_bytes(std::size_t max_rows, uint32_t tre
         align_up(max_rows * sizeof(shelf::kernel::DFlash2TreeProbabilities));
 }
 
-std::size_t dflash2_spec_batch_context_bytes(const ::shelf::state::GdnStatePool& pool,
+std::size_t dflash2_spec_batch_context_bytes(const ::shelf::state::GdnStatePoolDeviceView& view,
                                              std::size_t max_rows, uint32_t tree_budget) noexcept {
-    const ::shelf::state::GdnStatePoolDeviceView view = pool.device_view();
     std::size_t total = align_up(max_rows * sizeof(int32_t)) +
                         align_up(2u * max_rows * sizeof(int32_t));
     total += dflash2_batch_tree_metadata_bytes(max_rows, tree_budget);
@@ -132,6 +139,11 @@ std::size_t dflash2_spec_batch_context_bytes(const ::shelf::state::GdnStatePool&
              align_up(states * kper * sizeof(float)) +
              align_up(states * aper * sizeof(float));
     return total;
+}
+
+std::size_t dflash2_spec_batch_context_bytes(const ::shelf::state::GdnStatePool& pool,
+                                             std::size_t max_rows, uint32_t tree_budget) noexcept {
+    return dflash2_spec_batch_context_bytes(pool.device_view(), max_rows, tree_budget);
 }
 
 std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& config,
@@ -190,7 +202,7 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
 
 DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config,
                                    const DFlash2SpecDecoderConfig& spec_config,
-                                   const ::shelf::state::GdnStatePool& pool,
+                                   const ::shelf::state::GdnStatePoolDeviceView& view,
                                    std::size_t draft_weights_bytes,
                                    std::size_t lm_head_k,
                                    uint32_t sessions,
@@ -207,20 +219,36 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
             lm_head_k, prefill_rows, exl3_mul24_head, quantized_linear);
     footprint.session_slot =
         dflash2_context_state_bytes(config) +
-        dflash2_spec_workspace_bytes(spec_config, pool, /*step_buffers=*/false,
-                                     /*rec_snapshot=*/false);
+        dflash2_spec_workspace_bytes(spec_config, view, false, false);
     const std::size_t batch_rows = dflash2_batch_max_rows(
         config.block_size == 0u ? 1u : config.block_size, spec_config.num_drafts,
         sessions, max_concurrent_requests, spec_config.tree_budget);
-    const std::size_t rec_snapshot_bytes = align_up(spec_gdn_recurrent_bytes(pool));
+    const std::size_t rec_snapshot_bytes = align_up(
+        static_cast<std::size_t>(view.recurrent_slot_stride) *
+        sizeof(::shelf::state::GdnStateScalar));
     const std::size_t batch_ctx_bytes =
-        dflash2_spec_batch_context_bytes(pool, batch_rows, spec_config.tree_budget);
+        dflash2_spec_batch_context_bytes(view, batch_rows, spec_config.tree_budget);
     const std::size_t step_only_bytes =
-        dflash2_spec_workspace_bytes(spec_config, pool, true, false) -
-        dflash2_spec_workspace_bytes(spec_config, pool, false, false);
+        dflash2_spec_workspace_bytes(spec_config, view, true, false) -
+        dflash2_spec_workspace_bytes(spec_config, view, false, false);
     footprint.spec_batch = rec_snapshot_bytes + std::max(batch_ctx_bytes, step_only_bytes);
     footprint.sessions = sessions == 0u ? 1u : sessions;
     return footprint;
+}
+
+DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config,
+                                   const DFlash2SpecDecoderConfig& spec_config,
+                                   const ::shelf::state::GdnStatePool& pool,
+                                   std::size_t draft_weights_bytes,
+                                   std::size_t lm_head_k,
+                                   uint32_t sessions,
+                                   std::size_t prefill_rows,
+                                   bool exl3_mul24_head,
+                                   bool quantized_linear,
+                                   uint32_t max_concurrent_requests) noexcept {
+    return dflash2_footprint(config, spec_config, pool.device_view(), draft_weights_bytes,
+                             lm_head_k, sessions, prefill_rows, exl3_mul24_head,
+                             quantized_linear, max_concurrent_requests);
 }
 
 }  // namespace runtime

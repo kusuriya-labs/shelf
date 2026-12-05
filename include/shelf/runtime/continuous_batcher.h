@@ -37,6 +37,7 @@ struct ContinuousBatcherConfig {
 };
 
 bool supports_ngram_history(const GdnStatePoolDeviceView& gdn);
+bool supports_ngram_history_layout(const GdnStatePoolDeviceView& gdn);
 
 struct NgramVerifyRankBinding {
     GdnStatePool* pool = nullptr;

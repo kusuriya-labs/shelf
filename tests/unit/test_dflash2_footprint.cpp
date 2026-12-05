@@ -181,6 +181,22 @@ int main() {
     check(shelf::runtime::dflash2_codebook_bytes(unaligned_cb, true) == 0u,
           "int8_w32 codebook rejects rank not divisible by 32");
 
+    const auto gdn_layout =
+        shelf::state::GdnStatePoolLayout::make(30u, 8192u, 3u, 32u, 128u, 128u);
+    const auto gdn_view = gdn_layout.geometry_view();
+    shelf::runtime::DFlash2SpecDecoderConfig gdn_spec;
+    gdn_spec.num_drafts = 7u;
+    const DFlash2Footprint no_gdn = shelf::runtime::dflash2_footprint(
+        config, gdn_spec, shelf::state::GdnStatePoolDeviceView{}, 0u, config.hidden_size,
+        1u, 256u, true, true, 1u);
+    const DFlash2Footprint with_gdn = shelf::runtime::dflash2_footprint(
+        config, gdn_spec, gdn_view, 0u, config.hidden_size,
+        1u, 256u, true, true, 1u);
+    check(with_gdn.spec_batch > no_gdn.spec_batch &&
+              with_gdn.session_slot > no_gdn.session_slot &&
+              with_gdn.total() > no_gdn.total(),
+          "gdn geometry view reserves spec snapshot and batch context buffers");
+
     if (g_fail != 0) {
         std::printf("dflash2 footprint: failed=%d\n", g_fail);
         return 1;

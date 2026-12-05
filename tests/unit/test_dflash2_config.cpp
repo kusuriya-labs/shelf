@@ -144,7 +144,27 @@ int main() {
     {
         std::string t = kBaseConfig;
         replace_first(t, "\"is_causal\": false", "\"is_causal\": true");
-        expect_error("causal_true", t);
+        write_config("causal_true", t);
+        auto r = read_dflash2_config((g_root / "causal_true").string());
+        check(r.ok(), "causal_true must succeed");
+        if (r.ok()) {
+            check(r.value().is_causal, "causal_true flag");
+        }
+    }
+    {
+        std::string t = kBaseConfig;
+        replace_first(t, "\"num_target_layers\": 64", "\"num_target_layers\": null");
+        write_config("null_target_layers", t);
+        auto r = read_dflash2_config((g_root / "null_target_layers").string());
+        check(r.ok(), "null_target_layers must succeed");
+        if (r.ok()) {
+            check(r.value().num_target_layers == 0, "null_target_layers is zero");
+        }
+    }
+    {
+        std::string t = kBaseConfig;
+        replace_first(t, "\"num_target_layers\": 64", "\"num_target_layers\": 0");
+        expect_error("zero_target_layers", t);
     }
     {
         std::string t = kBaseConfig;

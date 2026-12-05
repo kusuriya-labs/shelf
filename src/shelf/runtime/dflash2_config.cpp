@@ -100,12 +100,19 @@ Result<DFlash2Config> read_dflash2_config(const std::string& model_dir) {
         {"num_key_value_heads", &c.num_key_value_heads},
         {"head_dim", &c.head_dim},
         {"sliding_window", &c.sliding_window},
-        {"num_target_layers", &c.num_target_layers},
     };
     for (const SizeKey& k : size_keys) {
         auto v = read_size(root, k.key, kWhere);
         if (!v.ok()) return v.status();
         *k.out = v.value();
+    }
+    if (root.contains("num_target_layers") && !root.at("num_target_layers").is_null()) {
+        auto v = read_size(root, "num_target_layers", kWhere);
+        if (!v.ok()) return v.status();
+        if (v.value() == 0) {
+            return config_error("read_dflash2_config: num_target_layers is zero");
+        }
+        c.num_target_layers = v.value();
     }
 
     auto is_causal = read_bool(root, "is_causal", kWhere);
@@ -206,10 +213,6 @@ Result<DFlash2Config> read_dflash2_config(const std::string& model_dir) {
     if (c.sliding_window == 0) {
         return config_error("read_dflash2_config: sliding_window is zero");
     }
-    if (c.is_causal) {
-        return config_error(
-            "read_dflash2_config: draft attention must be non-causal (is_causal=false)");
-    }
     if (c.block_size < 2 || c.block_size > kMaxBlockSize) {
         return config_error("read_dflash2_config: block_size out of range");
     }
@@ -227,13 +230,10 @@ Result<DFlash2Config> read_dflash2_config(const std::string& model_dir) {
         c.selector_top_k > c.vocab_size) {
         return config_error("read_dflash2_config: invalid selector geometry");
     }
-    if (c.num_target_layers == 0) {
-        return config_error("read_dflash2_config: num_target_layers is zero");
-    }
     std::size_t previous = 0;
     for (std::size_t i = 0; i < c.num_target_layer_ids; ++i) {
         const std::size_t id = c.target_layer_ids[i];
-        if (id >= c.num_target_layers) {
+        if (c.num_target_layers != 0 && id >= c.num_target_layers) {
             return config_error(
                 "read_dflash2_config: target_layer_ids entry exceeds num_target_layers");
         }
