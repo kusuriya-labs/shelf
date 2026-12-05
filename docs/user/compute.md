@@ -68,6 +68,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--prefill-chunk N` | prompt tokens per prefill step; also caps the row bucket (default 512; serve caps max-num-batched-tokens when given) |
 | `--prefill-decode-interval N` | prefill が N 回連続したら decode を優先する（既定の 0 で無効） |
 | `--ple-prefetch 0\|1` | prefetch the next PLE rows during prefill (default 1) |
+| `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
 | `--device N\|N,M` | GPU device(s); count must match pipeline_parallel * expert_parallel * tensor_parallel (default 0) |
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
 | `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1) |

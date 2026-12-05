@@ -528,7 +528,7 @@ std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(
         const char* fused = std::getenv("SHELF_MTP_FUSED_VERIFY");
         if (fused != nullptr && (*fused == '0' || *fused == '\0')) return shared;
         return shared + shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
-            target_gdn, spec_rows, requests);
+            target_gdn, spec_rows);
     }
     if (qwen4exp_ != nullptr) {
         shape = shelf::qwen4::exp::mtp_exl3_linear_shape(qwen4exp_->weights());
@@ -539,13 +539,13 @@ std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(
         const char* fused = std::getenv("SHELF_MTP_FUSED_VERIFY");
         if (fused != nullptr && (*fused == '0' || *fused == '\0')) return shared;
         return shared + shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
-            target_gdn, spec_rows, requests);
+            target_gdn, spec_rows);
     }
     const std::size_t drafter = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
         draft_geometry, per_request, terms.token_row_intermediate,
         terms.grouped_executor_bytes, terms.exl3_linear_workspace, shape, &target_gdn);
     const std::size_t state = shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
-        target_gdn, spec_rows, requests);
+        target_gdn, spec_rows);
     return drafter * max_requests + state;
 }
 

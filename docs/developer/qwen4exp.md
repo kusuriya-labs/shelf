@@ -96,10 +96,14 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   `Status::unsupported` で拒否する。
 - `--ple-hot-cache-gib N` を 0 以外にすると、`Ngram4` / `Ngram5` の table を全量 host RAM
   へ読み込まず、mmap のページキャッシュを Cold 側、pinned host のブロックキャッシュを
-  Hot 側として使う。ブロックは 2048 行である。このとき `MEMORY_PLAN host memory` の
-  `PLE table` は Hot ブロックと codebook の実バイトを出し、Cold 側の mmap は含まない。
-  0（既定）では table はファイルマッピングのまま全量を使うため、`PLE table` は
-  `payload_bytes()`（テーブル全体のサイズ）を出す。
+  Hot 側として使う（`MADV_RANDOM` を設定）。ブロックは 2048 行である。このとき
+  `MEMORY_PLAN host memory` の `PLE table` は Hot ブロックと codebook の実バイトを出し、
+  Cold 側の mmap は含まない。0（既定）では table はファイルマッピングのまま全量を使うため、
+  `PLE table` は `payload_bytes()`（テーブル全体のサイズ）を出す。さらに既定（`--ple-prefault 1` /
+  `SHELF_PLE_PREFAULT` 未設定または 1）では `/proc/meminfo` の `MemAvailable` がテーブル合計 +
+  安全余白（1 GiB 以上では `max(8 GiB, table_bytes / 4)`）を満たす場合のみ、ロード時に最大
+  16 スレッドで各シャードに `MADV_WILLNEED` + `MADV_POPULATE_READ` を並列発行して事前フォールトし
+  （その後 `MADV_RANDOM` を設定）、低 RAM 環境では事前フォールトを抑止して `MADV_RANDOM` に切り替える。`--ple-prefault 0` / `SHELF_PLE_PREFAULT=0` で明示無効化できる。
 - MXFP4 / FP8 の preshuffle staging は関数ローカルの buffer を非同期コピーしない。
   同期コピーで device へ移してから buffer を破棄する。
 

@@ -1958,8 +1958,7 @@ Result<MtpIterationOutput> mtp_spec_step(
 }
 
 std::size_t mtp_batch_rank_state_reserve_bytes(
-    const state::GdnStatePoolLayout& gdn, std::uint32_t spec_rows,
-    std::uint32_t) noexcept {
+    const state::GdnStatePoolLayout& gdn, std::uint32_t spec_rows) noexcept {
     if (spec_rows == 0u) {
         return 0u;
     }

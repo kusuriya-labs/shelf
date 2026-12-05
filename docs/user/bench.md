@@ -86,6 +86,7 @@ detail and is not a `--variant` value.
 | `--moe-cache-log-interval N` | expert cache hit-rate log interval (default 64) |
 | `--moe-cache-oracle 0\|1` | log cache oracle decisions (default 0) |
 | `--ple-hot-cache-gib N` | pinned host block cache for PLE (default 0) |
+| `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
 | `--lm-head-int8 0\|1` | quantize the BF16 lm head to INT8 W32 on load (default 1) |
 | `--pcie-frac F` | share of PCIe the runtime may use (default 0.25) |
 | `--pcie-gbps F` | assumed PCIe bandwidth in GB/s (default 25) |
@@ -160,6 +161,7 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--moe-cache-log-interval N` | expert cache hit-rate log interval (default 64) |
 | `--moe-cache-oracle 0\|1` | log cache oracle decisions (default 0) |
 | `--ple-hot-cache-gib N` | pinned host block cache for PLE (default 0) |
+| `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
 | `--lm-head-int8 0\|1` | quantize the BF16 lm head to INT8 W32 on load (default 1) |
 | `--pcie-frac F` | share of PCIe the runtime may use (default 0.25) |
 | `--pcie-gbps F` | assumed PCIe bandwidth in GB/s (default 25) |

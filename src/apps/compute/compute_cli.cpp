@@ -97,6 +97,7 @@ void compute_usage(const char* prog) {
            "                         when given)\n");
     printf("  --prefill-decode-interval N  prefill が N 回連続したら decode を優先する（既定の 0 で無効）\n");
     printf("  --ple-prefetch 0|1      prefetch the next PLE rows during prefill (default 1)\n");
+    printf("  --ple-prefault 0|1      prefault mmap PLE table on load when RAM allows (default 1)\n");
     printf("  --device N|N,M         GPU device(s); count must match pipeline_parallel *\n"
            "                         expert_parallel * tensor_parallel (default 0)\n");
     printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1)\n");
@@ -612,6 +613,13 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
             apply_env_u32("SHELF_PLE_PREFETCH", value);
+        } else if (std::strcmp(argv[i], "--ple-prefault") == 0 && i + 1 < argc) {
+            unsigned long value = 0;
+            if (!parse_uint(argv[++i], value) || value > 1u) {
+                fprintf(stderr, "bad --ple-prefault (expected 0 or 1)\n");
+                return kComputeParseError;
+            }
+            apply_env_u32("SHELF_PLE_PREFAULT", value);
         } else if (std::strcmp(argv[i], "--dflash2-prefill-rows") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value == 0u) {

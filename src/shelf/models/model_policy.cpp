@@ -233,8 +233,7 @@ std::size_t mtp_batch_reserve_bytes(
             state_bytes = shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
                 layout,
                 shelf::runtime::mtp::mtp_spec_rows(config.max_requests,
-                                                      options.num_drafts),
-                config.max_requests);
+                                                      options.num_drafts));
         }
     } else if (tp_rank == 0u) {
         drafter_bytes = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
@@ -246,8 +245,7 @@ std::size_t mtp_batch_reserve_bytes(
             config.max_requests;
         state_bytes = shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
             layout,
-            shelf::runtime::mtp::mtp_spec_rows(config.max_requests, options.num_drafts),
-            config.max_requests);
+            shelf::runtime::mtp::mtp_spec_rows(config.max_requests, options.num_drafts));
     }
     return drafter_bytes + state_bytes;
 }

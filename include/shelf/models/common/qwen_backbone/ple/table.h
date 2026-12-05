@@ -9,13 +9,20 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace shelf {
 namespace qwen_backbone {
+
+std::optional<std::uint64_t> parse_mem_available_bytes(std::string_view meminfo) noexcept;
+bool should_prefault_ple_table(std::uint64_t table_bytes,
+                               std::uint64_t mem_available_bytes) noexcept;
+bool ple_prefault_enabled() noexcept;
 
 class PleTable {
 public:
@@ -46,6 +53,7 @@ public:
     [[nodiscard]] std::uint64_t payload_bytes() const noexcept { return payload_bytes_; }
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
     [[nodiscard]] std::size_t cached_blocks() const noexcept;
+    [[nodiscard]] bool prefaulted() const noexcept { return prefaulted_; }
     [[nodiscard]] std::uint32_t head_count() const noexcept {
         return static_cast<std::uint32_t>(head_offsets_.size());
     }
@@ -132,6 +140,7 @@ private:
     std::uint32_t heads_per_ngram_ = 0;
     std::int32_t eos_token_id_ = 0;
     std::uint64_t payload_bytes_ = 0;
+    bool prefaulted_ = false;
 
     std::vector<Shard> shards_;
     std::vector<std::uint16_t> head_bias_f16_;

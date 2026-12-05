@@ -98,6 +98,7 @@ void print_usage(FILE* out) {
         "  --moe-cache-log-interval N  expert cache hit-rate log interval (default 64)\n"
         "  --moe-cache-oracle 0|1     log cache oracle decisions (default 0)\n"
         "  --ple-hot-cache-gib N      pinned host block cache for PLE (default 0)\n"
+        "  --ple-prefault 0|1         prefault mmap PLE table on load when RAM allows (default 1)\n"
         "  --lm-head-int8 0|1         quantize the BF16 lm head to INT8 W32 on load (default 1)\n"
         "  --pcie-frac F              share of PCIe the runtime may use (default 0.25)\n"
         "  --pcie-gbps F              assumed PCIe bandwidth in GB/s (default 25)\n"
@@ -315,6 +316,13 @@ bool parse_args(int argc, char** argv, BenchOptions& opts) {
             if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_LOG_INTERVAL")) return false;
         } else if (key == "--ple-hot-cache-gib") {
             if (!apply_env_u32(need_value(), "SHELF_PLE_HOT_CACHE_GIB")) return false;
+        } else if (key == "--ple-prefault") {
+            const std::string value = need_value();
+            if (value != "0" && value != "1") {
+                fprintf(stderr, "invalid --ple-prefault (expected 0 or 1)\n");
+                return false;
+            }
+            if (!apply_env_string(value, "SHELF_PLE_PREFAULT")) return false;
         } else if (key == "--lm-head-int8") {
             if (!apply_env_u32(need_value(), "SHELF_LM_HEAD_INT8")) return false;
         } else if (key == "--pcie-frac") {

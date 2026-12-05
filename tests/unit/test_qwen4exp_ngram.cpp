@@ -20,6 +20,21 @@ using shelf::qwen4::Qwen4TextConfig;
 int main() {
     int failures = 0;
     auto check = [&](bool ok, const char* name) { if (!ok) { std::printf("FAIL: %s\n", name); ++failures; } };
+    check(shelf::qwen_backbone::parse_mem_available_bytes(
+              "MemTotal:       32768000 kB\nMemAvailable:   24000000 kB\n") ==
+              24000000ULL * 1024ULL,
+          "parse_mem_available_bytes parses kB");
+    check(!shelf::qwen_backbone::parse_mem_available_bytes("MemTotal: 1000 kB\n").has_value(),
+          "parse_mem_available_bytes returns nullopt when MemAvailable is missing");
+    constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    check(shelf::qwen_backbone::should_prefault_ple_table(10ULL * kGiB, 24ULL * kGiB),
+          "prefault allowed when MemAvailable covers table + safety margin");
+    check(!shelf::qwen_backbone::should_prefault_ple_table(10ULL * kGiB, 14ULL * kGiB),
+          "prefault skipped on low-RAM host without sufficient safety margin");
+    check(!shelf::qwen_backbone::should_prefault_ple_table(25ULL * kGiB, 30ULL * kGiB),
+          "prefault skipped for 25 GiB table on 32 GiB host");
+    check(!shelf::qwen_backbone::should_prefault_ple_table(0u, 80ULL * kGiB),
+          "prefault skipped for empty table");
     Qwen4TextConfig config;
     config.vocab_size = 128;
     config.ple.layer_ids = {2};
@@ -92,10 +107,14 @@ int main() {
         std::ofstream(root / "ngram_manifest.json") << json.value();
         for (const char* cache : {"0", "0.001"}) {
             setenv("SHELF_PLE_HOT_CACHE_GIB", cache, 1);
+            unsetenv("SHELF_PLE_PREFAULT");
             auto model = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, root.string());
             check(model.ok() && model.value().ple_table(), "TP=1 model loads Ngram PLE");
             if (!model.ok() || !model.value().ple_table()) continue;
             const auto& table = *model.value().ple_table();
+            const bool full_resident = (cache[1] != '.');
+            check(table.prefaulted() == full_resident,
+                  "full resident Ngram PLE prefaults when host RAM allows, hot-cache skips prefault");
             auto rows = table.ngram_rows({1, 2, 3}, 1);
             auto gathered = table.gather_bf16({1, 2, 3}, 1);
             check(rows.ok() && gathered.ok(), "gather");
@@ -131,6 +150,15 @@ int main() {
                       "batch gather matches consecutive single-position gathers bit for bit");
             }
         }
+        setenv("SHELF_PLE_HOT_CACHE_GIB", "0", 1);
+        setenv("SHELF_PLE_PREFAULT", "0", 1);
+        {
+            auto no_prefault_model = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, root.string());
+            check(no_prefault_model.ok() && no_prefault_model.value().ple_table() &&
+                      !no_prefault_model.value().ple_table()->prefaulted(),
+                  "SHELF_PLE_PREFAULT=0 disables mmap prefault");
+        }
+        unsetenv("SHELF_PLE_PREFAULT");
         auto bad = manifest;
         bad.tables[0].head = 16;
         std::ofstream(root / "ngram_manifest.json") << nq::serialize_manifest(bad).value();
@@ -159,6 +187,7 @@ int main() {
               "reject corrupt manifest");
     }
     unsetenv("SHELF_PLE_HOT_CACHE_GIB");
+    unsetenv("SHELF_PLE_PREFAULT");
     fs::remove_all(root);
     return failures ? 1 : 0;
 }

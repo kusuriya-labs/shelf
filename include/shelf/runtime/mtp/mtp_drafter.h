@@ -409,8 +409,7 @@ inline uint32_t mtp_spec_rows(uint32_t max_requests, uint32_t num_drafts) noexce
 // drafter's rank allocates (see mtp_drafter_reserve_bytes).
 std::size_t mtp_batch_rank_state_reserve_bytes(
     const state::GdnStatePoolLayout& rank_gdn,
-    std::uint32_t spec_rows,
-    std::uint32_t drafter_count) noexcept;
+    std::uint32_t spec_rows) noexcept;
 
 Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
     Executor& target,

@@ -53,7 +53,69 @@ std::uint64_t ple_hot_cache_bytes() noexcept {
 
 constexpr std::uint32_t kHotBlockRows = 2048u;
 
+std::uint64_t ple_prefault_safety_margin_bytes(std::uint64_t table_bytes) noexcept {
+    constexpr std::uint64_t kOneGiB = 1024ULL * 1024ULL * 1024ULL;
+    constexpr std::uint64_t kMinMargin = 8ULL * kOneGiB;
+    if (table_bytes >= kOneGiB) {
+        return std::max<std::uint64_t>(kMinMargin, table_bytes / 4u);
+    }
+    return std::max<std::uint64_t>(table_bytes, 64ULL * 1024ULL * 1024ULL);
+}
+
+std::optional<std::uint64_t> read_mem_available_bytes() noexcept {
+    const int fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return std::nullopt;
+    char buf[4096];
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    ::close(fd);
+    if (n <= 0) return std::nullopt;
+    return parse_mem_available_bytes(
+        std::string_view(buf, static_cast<std::size_t>(n)));
+}
+
 }  // namespace
+
+std::optional<std::uint64_t> parse_mem_available_bytes(
+    std::string_view meminfo) noexcept {
+    std::size_t pos = 0;
+    while (pos < meminfo.size()) {
+        const std::size_t nl = meminfo.find('\n', pos);
+        const std::string_view line = meminfo.substr(
+            pos, nl == std::string_view::npos ? meminfo.size() - pos : nl - pos);
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            std::size_t cur = 13u;
+            while (cur < line.size() && (line[cur] == ' ' || line[cur] == '\t')) ++cur;
+            std::uint64_t kb = 0;
+            const auto parsed =
+                std::from_chars(line.data() + cur, line.data() + line.size(), kb);
+            if (parsed.ec != std::errc{} || parsed.ptr == line.data() + cur) {
+                return std::nullopt;
+            }
+            if (kb > std::numeric_limits<std::uint64_t>::max() / 1024ULL) {
+                return std::nullopt;
+            }
+            return kb * 1024ULL;
+        }
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1u;
+    }
+    return std::nullopt;
+}
+
+bool should_prefault_ple_table(std::uint64_t table_bytes,
+                               std::uint64_t mem_available_bytes) noexcept {
+    if (table_bytes == 0u) return false;
+    const std::uint64_t margin = ple_prefault_safety_margin_bytes(table_bytes);
+    if (table_bytes > std::numeric_limits<std::uint64_t>::max() - margin) return false;
+    return mem_available_bytes >= table_bytes + margin;
+}
+
+bool ple_prefault_enabled() noexcept {
+    const char* value = std::getenv("SHELF_PLE_PREFAULT");
+    if (value == nullptr || *value == '\0') return true;
+    return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+           std::strcmp(value, "no") != 0;
+}
 
 void PleTable::FreeDeleter::operator()(void* p) const noexcept {
     std::free(p);
@@ -90,6 +152,7 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
     result.ngram_ = std::make_shared<NgramState>();
     result.ngram_->heads.resize(sizes.size());
     result.ngram_->capacity = static_cast<std::size_t>(ple_hot_cache_bytes() / (static_cast<std::uint64_t>(kHotBlockRows) * result.row_width_));
+    std::uint64_t total_file_bytes = 0u;
     for (const auto& t : manifest.value().tables) {
         if (t.head >= result.ngram_->heads.size() ||
             t.layer != static_cast<std::size_t>(geometry.layer) ||
@@ -104,6 +167,7 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
         if (!opened.ok()) return opened.status();
         auto& head = result.ngram_->heads[t.head];
         head.reader = std::make_unique<io::SafetensorsReader>(opened.release());
+        total_file_bytes += head.reader->file_size();
         std::size_t bytes = 0;
         auto codes = head.reader->tensor_data(t.codes_tensor, bytes);
         if (!codes.ok()) return codes.status();
@@ -119,6 +183,46 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
         head.bits = t.bits;
         head.width = nq::row_bytes(t.dim, t.bits).value();
         result.payload_bytes_ += t.rows * (head.width + 2u) + bytes;
+    }
+    bool do_prefault = false;
+    if (result.ngram_->capacity == 0u && ple_prefault_enabled()) {
+        const auto mem_avail = read_mem_available_bytes();
+        if (mem_avail.has_value() &&
+            should_prefault_ple_table(total_file_bytes, *mem_avail)) {
+            do_prefault = true;
+        }
+    }
+    if (do_prefault && !result.ngram_->heads.empty()) {
+        const std::size_t worker_count =
+            std::min<std::size_t>(16u, result.ngram_->heads.size());
+        std::vector<std::uint8_t> worker_ok(worker_count, 1u);
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count);
+        for (std::size_t worker = 0; worker < worker_count; ++worker) {
+            workers.emplace_back([&, worker]() {
+                for (std::size_t h = worker; h < result.ngram_->heads.size();
+                     h += worker_count) {
+                    const auto& reader = result.ngram_->heads[h].reader;
+                    if (!reader) continue;
+                    (void)reader->advise_willneed();
+                    if (!reader->populate_read().ok()) {
+                        worker_ok[worker] = 0u;
+                    }
+                    (void)reader->advise_random();
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        bool all_ok = true;
+        for (std::uint8_t ok : worker_ok) {
+            if (ok == 0u) all_ok = false;
+        }
+        result.prefaulted_ = all_ok;
+    } else {
+        for (const auto& head : result.ngram_->heads) {
+            if (head.reader) (void)head.reader->advise_random();
+        }
+        result.prefaulted_ = false;
     }
     return result;
 }

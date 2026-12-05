@@ -180,8 +180,12 @@ int main(int argc, char** argv) {
         return 77;
     }
     auto table = std::make_shared<const PleTable>(ple_result.release());
-    std::fprintf(stderr, "PLE loaded: rows=%llu hidden=%u ngram=%u eos=%d vocab=%d\n",
-                 static_cast<unsigned long long>(table->rows()), hidden, ngram_size, eos, vocab);
+    std::fprintf(stderr, "PLE loaded: rows=%llu hidden=%u ngram=%u eos=%d vocab=%d prefaulted=%d\n",
+                 static_cast<unsigned long long>(table->rows()), hidden, ngram_size, eos, vocab,
+                 table->prefaulted() ? 1 : 0);
+    if (const char* pf = std::getenv("SHELF_PLE_PREFAULT"); pf != nullptr && std::strcmp(pf, "0") == 0) {
+        check(!table->prefaulted(), "SHELF_PLE_PREFAULT=0 disables prefault");
+    }
 
     {
         const int len = 4096;

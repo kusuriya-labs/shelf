@@ -65,9 +65,10 @@ Wavefront batch にまとめる。Wavefront は forward 数を減らすが、nea
 target-only と分岐する prompt が残るため既定 off である。
 
 qwen4exp の融合 verify は GDN verify の上限 8 request / 64 行の範囲で K+1 行を
-1 forward にまとめる。1〜2 request の融合 verify は target-only と一致するが、
-4 request / 20 行では near-tie 分岐が残る。TP serve の融合 verify は rank ごとに
-`mtp_batch_rank_state_reserve_bytes` を MTP reserve へ加算する。
+1 forward にまとめる。1〜2 request の融合 verify は標準 target 経路（B=1
+megakernel が有効な場合は `SHELF_QWEN4_35B_MEGAKERNEL=0`。有効時は浮動小数点
+near-tie 差により分岐しうる）と一致するが、4 request / 20 行では near-tie 分岐が残る。
+TP serve の融合 verify は rank ごとに `mtp_batch_rank_state_reserve_bytes` を MTP reserve へ加算する。
 
 ## serve-stdio
 
@@ -356,8 +357,9 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
   持つ。drafter の入力は final norm ではなく pre-mixer の wide residual（`hc * hidden`）
   である。QSA / PLE を持つ target は `PleConvStatePool` / `QsaKeyStatePool` の
   per-row state を戻さずに済むよう、深さごとの Wavefront `DECODE` batch で検証する。
-  この経路の生成列は target-only と一致する。起源の logits は target の語彙分割
-  lm_head を TP combine して得る。
+  この経路および融合 verify の生成列は標準 target 経路（B=1 megakernel が有効な場合は
+  `SHELF_QWEN4_35B_MEGAKERNEL=0`。有効時は浮動小数点 near-tie 差により分岐しうる）と
+  一致する。起源の logits は target の語彙分割 lm_head を TP combine して得る。
 - verify の split-K は行容量で固定する。mul1 / mul24 の両方と QSA sparse attention が
   この値に従う。融合 verify を使う family では、これがないと同居する request 数で
   argmax が変わる。
@@ -398,7 +400,8 @@ optional external test:
 
 - `test_mtp_parity`（`SHELF_MODEL_DIR_MTP` または `SHELF_MODEL_DIR`）
   - dense と Qwen4Exp の checkpoint へ向けて成立する（`--mtp` の `GENERATED_IDS` が
-    target-only greedy と一致し、partial accept の GDN compact log replay が走る）。
+    標準 target 経路の greedy — B=1 megakernel が有効な場合は `SHELF_QWEN4_35B_MEGAKERNEL=0`、
+    有効時は浮動小数点 near-tie 差あり — と一致し、partial accept の GDN compact log replay が走る）。
 
 MTP の verify は出力可能な残り token 数と停止 token の最初の位置で受理結果を
 制限してから target の状態を確定する。停止 token 自体は出力し、その後の行は確定しない。round の入力 `pending_token` が停止 token の場合は、

@@ -57,24 +57,19 @@ int main() {
         static_cast<std::size_t>(gdn_full.num_v_heads) * gdn_full.head_k;
     const std::size_t compact = gdn_full.num_gdn_states * rows *
         (vdim + qkdim + gdn_full.num_v_heads) * sizeof(float);
-    check(mtp_batch_rank_state_reserve_bytes(gdn_full, static_cast<std::uint32_t>(rows),
-                                             1u) ==
+    check(mtp_batch_rank_state_reserve_bytes(gdn_full, static_cast<std::uint32_t>(rows)) ==
               history + compact,
           "batch rank state covers the history and compact log without snapshot copy");
-    check(mtp_batch_rank_state_reserve_bytes(gdn_full, static_cast<std::uint32_t>(rows),
-                                             3u) ==
-              history + compact,
-          "batch rank state does not scale with unused target snapshots");
 
-    const std::size_t small = mtp_batch_rank_state_reserve_bytes(gdn_full, 5u, 1u);
-    const std::size_t prefill_rows = mtp_batch_rank_state_reserve_bytes(gdn_full, 512u, 1u);
+    const std::size_t small = mtp_batch_rank_state_reserve_bytes(gdn_full, 5u);
+    const std::size_t prefill_rows = mtp_batch_rank_state_reserve_bytes(gdn_full, 512u);
     check(small < prefill_rows,
           "batch rank state follows the verify rows, not the prefill row limit");
 
-    check(mtp_batch_rank_state_reserve_bytes(gdn_local, 5u, 1u) < small,
+    check(mtp_batch_rank_state_reserve_bytes(gdn_local, 5u) < small,
           "a tp rank reserves its local gdn geometry");
 
-    check(mtp_batch_rank_state_reserve_bytes(gdn_full, 0u, 1u) == 0u,
+    check(mtp_batch_rank_state_reserve_bytes(gdn_full, 0u) == 0u,
           "no verify rows reserve nothing");
 
     shelf::runtime::mtp::MtpDrafterConfig options;

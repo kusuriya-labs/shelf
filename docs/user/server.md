@@ -123,6 +123,7 @@ Ready.
 | `--pcie-frac PCIE_FRAC` | runtime が使ってよい PCIe の割合（default 0.25） |
 | `--pcie-gbps PCIE_GBPS` | 想定する PCIe 帯域 GB/s（default 25） |
 | `--ple-prefetch {0,1}` | prefill 中に次の PLE 行を先読みする（default 1） |
+| `--ple-prefault {0,1}` | 十分な空きホスト RAM がある場合にロード時に mmap PLE テーブルを事前フォールトする（default 1） |
 | `--ple-hot-cache-gib PLE_HOT_CACHE_GIB` | PLE の pinned host ブロックキャッシュ容量 GiB（default 0 = 全量常駐） |
 | `--tp-transport TP_TRANSPORT` | tensor parallel transport の選択 |
 | `--verify-weights` | verify quantized payload CRC32 on load |

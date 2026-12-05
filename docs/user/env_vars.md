@@ -134,6 +134,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_MOE_CACHE_LOG_INTERVAL` | `64` | compute / bench / runtime | expert キャッシュ hit 率のログ間隔（`--moe-cache-log-interval`） |
 | `SHELF_MOE_CACHE_ORACLE` | `0` | compute / bench / runtime | `1` でキャッシュ oracle 判定をログ出力する（`--moe-cache-oracle`） |
 | `SHELF_PLE_HOT_CACHE_GIB` | `0`（全量常駐） | compute / server / bench / runtime | PLE 用 pinned host ブロックキャッシュ容量 GiB（`--ple-hot-cache-gib`） |
+| `SHELF_PLE_PREFAULT` | `1` | compute / server / bench / runtime | `1` かつ十分な `MemAvailable` 余白がある場合に mmap PLE テーブルを並列事前フォールトする（`--ple-prefault`、`0` で無効） |
 | `SHELF_PLE_PREFETCH` | `1` | compute / server / bench / runtime | `1` で prefill 中に次の PLE 行を先読みする（`--ple-prefetch`） |
 
 ## 7. Server・量子化ツール・テスト
