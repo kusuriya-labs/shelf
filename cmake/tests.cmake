@@ -888,10 +888,10 @@ if(SHELF_BUILD_BENCHMARKS)
     set_tests_properties(test_cli_docs_sync PROPERTIES LABELS "cpu;required")
 
     # FP8 kernel ISA 資源契約: VGPR / SGPR spill と local memory 使用を 0 に保つ。
-    add_test(NAME test_fp8_kernel_spill_contract
+    add_test(NAME test_kernel_spill_contract
              COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/check_kernel_spills.py"
                  --build-dir "${CMAKE_BINARY_DIR}")
-    set_tests_properties(test_fp8_kernel_spill_contract
+    set_tests_properties(test_kernel_spill_contract
                          PROPERTIES LABELS "cpu;required" TIMEOUT 900)
 
     add_test(NAME test_cli_docs_sync_python

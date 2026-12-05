@@ -37,8 +37,9 @@ shelf/
 
 ## Correctness
 
-`correctness/model_dispatch_correctness.hip` が唯一の `__global__` dispatch + KernelId switch +
-launcher を持ち、`detail/*.inc` を include して 1 つの HIP translation unit を構成する。
+`correctness/model_dispatch_correctness.hip` が `KernelId` ごとに特殊化された
+`__global__` (`model_dispatch_kernel<Id>`) と host switch dispatch + launcher を持ち、
+`detail/*.inc` を include して 1 つの HIP translation unit を構成する。
 
 ```cpp
 #include "detail/dispatch_env.h"
@@ -258,6 +259,18 @@ EXL3 カーネル群は通常経路を `src/shelf/kernels/optimized/linear/exl3_
 - activation 平面の生成は `launch_activation_quantize_mxfp4_rowref` の `row_index`
   間接参照を使う（`row_index[m] < 0` の行は zero operand + scale 1.0 になる）。
   これにより grouped GEMM は常に fragment order の 16 行 tile を連続で読む。
+
+## gfx1201 の引数とタイル形状
+
+GDN の WMMA verify と MoE の B=1 persistent カーネルは、処理段階ごとに
+`__builtin_amdgcn_kernarg_segment_ptr()` から必要な引数を読み直す。
+GDN は `GdnRecurrenceArgs`（296 バイト）、MoE は `MoePersistentB1Args`（488 バイト）を
+単一の値引数として渡す。いずれも kernarg セグメントの先頭に構造体を置く。
+
+Hy4 の prefill WMMA は、256 行以上かつ出力幅が 128 の倍数なら
+`MT=2, NT=4, WM=4` を選ぶ。末尾の不完全なタイルでは `MT` を最大 2 に抑え、
+残った行を複数のブロックに分ける。PLaMo の EXL3 整数 4 bit 射影では、
+wave 内の shuffle で直前の復号語を共有する。
 
 ## workgroup barrier のスコープ
 

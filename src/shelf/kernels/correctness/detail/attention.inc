@@ -190,6 +190,169 @@ __device__ __forceinline__ ProgramStatus exec_kv_append(
     return ProgramStatus::COMPLETE;
 }
 
+template <bool kFp8>
+__device__ __forceinline__ ProgramStatus exec_paged_attention_loop(
+    const ModelDispatchEnv& env,
+    const ResolvedValue& q_in,
+    const ResolvedValue& out,
+    uint32_t layer,
+    uint32_t head_dim,
+    uint32_t num_q,
+    uint32_t kv_heads,
+    float scale) {
+    const auto& bt = env.qwen_state->block_table;
+    const uint32_t rows = env.context->actual_rows;
+    const uint32_t group = num_q / kv_heads;
+    const uint32_t wave_id = global_tid(const_cast<ModelDispatchEnv&>(env)) >> 5u;
+    const uint32_t wave_stride = global_stride(const_cast<ModelDispatchEnv&>(env)) >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const size_t total = static_cast<size_t>(rows) * num_q;
+
+    const auto& kv_bf16 = env.qwen_state->kv_bf16;
+    const auto& kv_fp8 = env.qwen_state->kv_fp8;
+    const uint32_t num_attention_layers = kFp8 ? kv_fp8.num_attention_layers : kv_bf16.num_attention_layers;
+    const uint32_t page_tokens = kFp8 ? kv_fp8.page_tokens : kv_bf16.page_tokens;
+    const uint32_t num_pages = kFp8 ? kv_fp8.num_pages : kv_bf16.num_pages;
+    const uint32_t elems_per_layer = kFp8 ? kv_fp8.elems_per_layer : kv_bf16.elems_per_layer;
+    const uint32_t elems_per_page = kFp8 ? kv_fp8.elems_per_page : kv_bf16.elems_per_page;
+    const uint32_t elems_per_token = kFp8 ? kv_fp8.elems_per_token : kv_bf16.elems_per_token;
+    if (layer >= num_attention_layers) return ProgramStatus::INVALID_BINDING;
+
+    for (size_t idx = wave_id; idx < total; idx += wave_stride) {
+        const uint32_t row = static_cast<uint32_t>(idx / num_q);
+        const uint32_t h = static_cast<uint32_t>(idx % num_q);
+        if (env.context->row_sequence_slots[row] >= bt.max_sequences)
+            return ProgramStatus::INVALID_BINDING;
+        const uint32_t slot = env.context->row_sequence_slots[row];
+        const uint32_t kv_head = h / group;
+        const uint32_t visible = env.context->row_positions[row] + 1u;
+        const uint32_t* block_table =
+            bt.block_tables + static_cast<size_t>(slot) * bt.block_table_stride;
+        const bf16* q = static_cast<const bf16*>(q_in.ptr) +
+                        static_cast<size_t>(row) * q_in.row_stride +
+                        static_cast<size_t>(h) * head_dim;
+        float qv[8];
+        float acc[8];
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t i = lane + j * 32u;
+            qv[j] = (i < head_dim) ? __bfloat162float(q[i]) : 0.f;
+            acc[j] = 0.f;
+        }
+        float max_score = -3.402823466e+38f;
+        for (uint32_t p = 0u; p < visible; ++p) {
+            const uint32_t lb = p / page_tokens;
+            const uint32_t off = p % page_tokens;
+            if (lb >= bt.block_table_stride) return ProgramStatus::INVALID_BINDING;
+            const uint32_t page_id = block_table[lb];
+            if (page_id >= num_pages) return ProgramStatus::INVALID_BINDING;
+            const size_t kb = static_cast<size_t>(layer) * elems_per_layer +
+                              static_cast<size_t>(page_id) * elems_per_page +
+                              static_cast<size_t>(off) * elems_per_token +
+                              static_cast<size_t>(kv_head) * head_dim;
+            float sc = 0.f;
+            if constexpr (!kFp8) {
+                const bf16* kb16 = reinterpret_cast<const bf16*>(kv_bf16.k_pool) + kb;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t i = lane + j * 32u;
+                    if (i < head_dim) sc += qv[j] * __bfloat162float(kb16[i]);
+                }
+            } else {
+                const uint8_t* kp8 = kv_fp8.k_pool + kb;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t i = lane + j * 32u;
+                    if (i < head_dim)
+                        sc += qv[j] * shelf::quantization::codec::device::e4m3_decode_f32(kp8[i]);
+                }
+            }
+#pragma unroll
+            for (uint32_t off_s = 16u; off_s > 0u; off_s >>= 1u)
+                sc += __shfl_xor(sc, off_s, 32);
+            if constexpr (!kFp8) {
+                sc *= scale;
+            } else {
+                const size_t si = ((static_cast<size_t>(layer) * num_pages + page_id) *
+                                       page_tokens +
+                                   off) *
+                                      kv_heads +
+                                  kv_head;
+                sc *= kv_fp8.k_scale_pool[si] * scale;
+            }
+            if (sc > max_score) max_score = sc;
+        }
+        float sum_exp = 0.f;
+        for (uint32_t p = 0u; p < visible; ++p) {
+            const uint32_t lb = p / page_tokens;
+            const uint32_t off = p % page_tokens;
+            const uint32_t page_id = block_table[lb];
+            const size_t kb = static_cast<size_t>(layer) * elems_per_layer +
+                              static_cast<size_t>(page_id) * elems_per_page +
+                              static_cast<size_t>(off) * elems_per_token +
+                              static_cast<size_t>(kv_head) * head_dim;
+            float sc = 0.f;
+            if constexpr (!kFp8) {
+                const bf16* kb16 = reinterpret_cast<const bf16*>(kv_bf16.k_pool) + kb;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t i = lane + j * 32u;
+                    if (i < head_dim) sc += qv[j] * __bfloat162float(kb16[i]);
+                }
+            } else {
+                const uint8_t* kp8 = kv_fp8.k_pool + kb;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t i = lane + j * 32u;
+                    if (i < head_dim)
+                        sc += qv[j] * shelf::quantization::codec::device::e4m3_decode_f32(kp8[i]);
+                }
+            }
+#pragma unroll
+            for (uint32_t off_s = 16u; off_s > 0u; off_s >>= 1u)
+                sc += __shfl_xor(sc, off_s, 32);
+            float w = 0.f;
+            if constexpr (!kFp8) {
+                sc *= scale;
+                const float pv = __expf(sc - max_score);
+                sum_exp += pv;
+                const bf16* vb16 = reinterpret_cast<const bf16*>(kv_bf16.v_pool) + kb;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t i = lane + j * 32u;
+                    if (i < head_dim) acc[j] += pv * __bfloat162float(vb16[i]);
+                }
+            } else {
+                const size_t si = ((static_cast<size_t>(layer) * num_pages + page_id) *
+                                       page_tokens +
+                                   off) *
+                                      kv_heads +
+                                  kv_head;
+                sc *= kv_fp8.k_scale_pool[si] * scale;
+                const float pv = __expf(sc - max_score);
+                sum_exp += pv;
+                w = pv * kv_fp8.v_scale_pool[si];
+                const uint8_t* vp8 = kv_fp8.v_pool + kb;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t i = lane + j * 32u;
+                    if (i < head_dim)
+                        acc[j] += w * shelf::quantization::codec::device::e4m3_decode_f32(vp8[i]);
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t i = lane + j * 32u;
+            if (i < head_dim)
+                store_elem(out, static_cast<size_t>(row) * out.row_stride +
+                                    static_cast<size_t>(h) * head_dim + i,
+                           acc[j] / sum_exp);
+        }
+    }
+    return ProgramStatus::COMPLETE;
+}
+
 __device__ __forceinline__ ProgramStatus exec_paged_attention(
     ModelDispatchEnv& env, const DispatchBinding& b) {
     if (env.context == nullptr || env.qwen_state == nullptr)
@@ -214,121 +377,16 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention(
         return ProgramStatus::INVALID_BINDING;
     const uint32_t num_q = q_in.features / head_dim;
     const float scale = b.scalar_a;
-    const uint32_t rows = env.context->actual_rows;
     const bool fp8 = env.qwen_state->kv_dtype == 1u;
-    uint32_t kv_heads = 0;
-    uint32_t kv_head_dim = 0;
-    if (fp8) {
-        kv_heads = env.qwen_state->kv_fp8.kv_heads;
-        kv_head_dim = env.qwen_state->kv_fp8.head_dim;
-    } else {
-        kv_heads = env.qwen_state->kv_bf16.kv_heads;
-        kv_head_dim = env.qwen_state->kv_bf16.head_dim;
-    }
+    const uint32_t kv_heads = fp8 ? env.qwen_state->kv_fp8.kv_heads : env.qwen_state->kv_bf16.kv_heads;
+    const uint32_t kv_head_dim = fp8 ? env.qwen_state->kv_fp8.head_dim : env.qwen_state->kv_bf16.head_dim;
     if (kv_heads == 0u || num_q % kv_heads != 0u || kv_head_dim != head_dim)
         return ProgramStatus::INVALID_BINDING;
-    const uint32_t group = num_q / kv_heads;
     if (bt.block_tables == nullptr || bt.block_table_stride == 0)
         return ProgramStatus::INVALID_BINDING;
-    const size_t total = static_cast<size_t>(rows) * num_q;
-    for (size_t idx = global_tid(env); idx < total; idx += global_stride(env)) {
-        const uint32_t row = static_cast<uint32_t>(idx / num_q);
-        const uint32_t h = static_cast<uint32_t>(idx % num_q);
-        if (env.context->row_sequence_slots[row] >= bt.max_sequences)
-            return ProgramStatus::INVALID_BINDING;
-        const uint32_t slot = env.context->row_sequence_slots[row];
-        const uint32_t kv_head = h / group;
-        const uint32_t visible = env.context->row_positions[row] + 1u;
-        const uint32_t* block_table =
-            bt.block_tables + static_cast<size_t>(slot) * bt.block_table_stride;
-        const bf16* q = static_cast<const bf16*>(q_in.ptr) +
-                        static_cast<size_t>(row) * q_in.row_stride +
-                        static_cast<size_t>(h) * head_dim;
-        float qv[256];
-        for (uint32_t i = 0; i < head_dim; ++i) qv[i] = __bfloat162float(q[i]);
-        float max_score = -3.402823466e+38f;
-        float sum_exp = 0.f;
-        float acc[256];
-        for (uint32_t i = 0; i < head_dim; ++i) acc[i] = 0.f;
-        if (!fp8) {
-            const auto& kv = env.qwen_state->kv_bf16;
-            if (layer >= kv.num_attention_layers) return ProgramStatus::INVALID_BINDING;
-            for (uint32_t pass = 0; pass < 2; ++pass) {
-                sum_exp = 0.f;
-                for (uint32_t i = 0; i < head_dim; ++i) acc[i] = 0.f;
-                for (uint32_t p = 0; p < visible; ++p) {
-                    const uint32_t lb = p / kv.page_tokens;
-                    const uint32_t off = p % kv.page_tokens;
-                    if (lb >= bt.block_table_stride) return ProgramStatus::INVALID_BINDING;
-                    const uint32_t page_id = block_table[lb];
-                    if (page_id >= kv.num_pages) return ProgramStatus::INVALID_BINDING;
-                    const size_t kb = static_cast<size_t>(layer) * kv.elems_per_layer +
-                                      static_cast<size_t>(page_id) * kv.elems_per_page +
-                                      static_cast<size_t>(off) * kv.elems_per_token +
-                                      static_cast<size_t>(kv_head) * head_dim;
-                    float sc = 0.f;
-                    const bf16* kb16 = reinterpret_cast<const bf16*>(kv.k_pool);
-                    const bf16* vb16 = reinterpret_cast<const bf16*>(kv.v_pool);
-                    for (uint32_t i = 0; i < head_dim; ++i)
-                        sc += qv[i] * __bfloat162float(kb16[kb + i]);
-                    sc *= scale;
-                    if (pass == 0) {
-                        if (sc > max_score) max_score = sc;
-                    } else {
-                        const float pv = __expf(sc - max_score);
-                        sum_exp += pv;
-                        for (uint32_t i = 0; i < head_dim; ++i)
-                            acc[i] += pv * __bfloat162float(vb16[kb + i]);
-                    }
-                }
-            }
-        } else {
-            const auto& kv = env.qwen_state->kv_fp8;
-            if (layer >= kv.num_attention_layers) return ProgramStatus::INVALID_BINDING;
-            for (uint32_t pass = 0; pass < 2; ++pass) {
-                sum_exp = 0.f;
-                for (uint32_t i = 0; i < head_dim; ++i) acc[i] = 0.f;
-                for (uint32_t p = 0; p < visible; ++p) {
-                    const uint32_t lb = p / kv.page_tokens;
-                    const uint32_t off = p % kv.page_tokens;
-                    if (lb >= bt.block_table_stride) return ProgramStatus::INVALID_BINDING;
-                    const uint32_t page_id = block_table[lb];
-                    if (page_id >= kv.num_pages) return ProgramStatus::INVALID_BINDING;
-                    const size_t kb = static_cast<size_t>(layer) * kv.elems_per_layer +
-                                      static_cast<size_t>(page_id) * kv.elems_per_page +
-                                      static_cast<size_t>(off) * kv.elems_per_token +
-                                      static_cast<size_t>(kv_head) * head_dim;
-                    const size_t si = ((static_cast<size_t>(layer) * kv.num_pages + page_id) *
-                                           kv.page_tokens +
-                                       off) *
-                                          kv.kv_heads +
-                                      kv_head;
-                    const float k_scale = kv.k_scale_pool[si];
-                    const float v_scale = kv.v_scale_pool[si];
-                    float sc = 0.f;
-                    for (uint32_t i = 0; i < head_dim; ++i)
-                        sc += qv[i] * shelf::quantization::codec::device::e4m3_decode_f32(
-                                          kv.k_pool[kb + i]);
-                    sc *= k_scale * scale;
-                    if (pass == 0) {
-                        if (sc > max_score) max_score = sc;
-                    } else {
-                        const float pv = __expf(sc - max_score);
-                        sum_exp += pv;
-                        const float w = pv * v_scale;
-                        for (uint32_t i = 0; i < head_dim; ++i)
-                            acc[i] += w * shelf::quantization::codec::device::e4m3_decode_f32(
-                                              kv.v_pool[kb + i]);
-                    }
-                }
-            }
-        }
-        for (uint32_t i = 0; i < head_dim; ++i)
-            store_elem(out, static_cast<size_t>(row) * out.row_stride +
-                               static_cast<size_t>(h) * head_dim + i,
-                       acc[i] / sum_exp);
-    }
-    return ProgramStatus::COMPLETE;
+    if (fp8)
+        return exec_paged_attention_loop<true>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale);
+    return exec_paged_attention_loop<false>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale);
 }
 
 }  // namespace shelf::kernel::detail

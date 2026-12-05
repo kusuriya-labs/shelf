@@ -36,7 +36,7 @@ float bf16_to_f32(uint16_t b) {
 }
 
 template <int BITS, int MT, bool PIPE, bool K_MAJOR, bool SHUFFLE>
-__global__ void group_body_test_kernel(
+__global__ __launch_bounds__(128) void group_body_test_kernel(
     const int8_t* codes, const float* scales, uint32_t code_stride, uint32_t scale_stride_floats,
     const uint16_t* trellis, float* yprime, uint32_t rows, uint32_t n, uint32_t k) {
     shelf::kernel::exl3_detail::mul24::group_body<BITS, MT, PIPE, 4, false, K_MAJOR, SHUFFLE>(

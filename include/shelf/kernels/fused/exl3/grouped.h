@@ -11,6 +11,16 @@ namespace shelf::kernel {
 hipError_t launch_exl3_mul24_grouped(const Exl3GemmArgs& args, uint32_t n_tiles,
                                      uint32_t grid_x, uint32_t grid_z, hipStream_t stream);
 
+hipError_t launch_exl3_mul24_grouped_gate_up_swiglu(
+    const Exl3GemmArgs& gate,
+    const Exl3GemmArgs& up,
+    void* act_output,
+    uint32_t act_row_stride,
+    uint32_t bf16_intermediate,
+    uint32_t group_capacity,
+    uint32_t n_tiles,
+    hipStream_t stream);
+
 // Pre-rotates a grouped row plane once: INT8 codes [group_row][k] and one F32 scale per
 // 128-wide chunk [group_row][k / 128]. Each row uses the suh of its group's expert.
 hipError_t launch_exl3_grouped_activate(

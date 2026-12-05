@@ -142,12 +142,10 @@ __device__ __forceinline__ void body(Args a, uint32_t mb, uint32_t nb) {
 #pragma unroll
         for (uint32_t mt = 0u; mt < MT; ++mt) {
             if constexpr (ROWSCALE) {
-                if (flagged[mt] != 0u) {
+                const uint32_t f = flagged[mt];
 #pragma unroll
-                    for (uint32_t i = 0u; i < 8u; ++i)
-                        if (flagged[mt] & (1u << i))
-                            acc[mt][i] = 0;
-                }
+                for (uint32_t i = 0u; i < 8u; ++i)
+                    acc[mt][i] = (f & (1u << i)) ? 0 : acc[mt][i];
             } else
                 acc[mt] = I8{};
         }
@@ -167,16 +165,14 @@ __device__ __forceinline__ void body(Args a, uint32_t mb, uint32_t nb) {
         }
 #pragma unroll
         for (uint32_t mt = 0u; mt < MT; ++mt) {
-            if (!ROWSCALE || flagged[mt] != 0u) {
+            const uint32_t f = ROWSCALE ? flagged[mt] : 0xffu;
 #pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) {
-                    if (!ROWSCALE || (flagged[mt] & (1u << i))) {
-                        const uint32_t r = mt * 16u + half * 8u + i;
-                        const float scale =
-                            reinterpret_cast<const float *>(current + rows_tile * 128u)[r];
-                        accf[mt][i] += static_cast<float>(acc[mt][i]) * scale;
-                    }
-                }
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t r = mt * 16u + half * 8u + i;
+                const float scale =
+                    reinterpret_cast<const float *>(current + rows_tile * 128u)[r];
+                const float eff_scale = (!ROWSCALE || (f & (1u << i))) ? scale : 0.0f;
+                accf[mt][i] += static_cast<float>(acc[mt][i]) * eff_scale;
             }
         }
         if (g + 1u < groups) {
@@ -261,29 +257,33 @@ __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(1)))
 gemm_group(PlamoExl3PrefillGroup args) {
     const auto group = args.projection;
     uint32_t nb = blockIdx.y;
+    Args one{};
+    bool found = false;
     for (uint32_t i = 0u; i < group.count; ++i) {
         const auto p = group.p[i];
         if (nb >= p.n / 128u) {
             nb -= p.n / 128u;
             continue;
         }
-        Args one{p.codes,
-                 p.scales,
-                 p.trellis,
-                 args.packed[i],
-                 args.rowscale[i],
-                 args.row_flags[i],
-                 p.svh,
-                 p.out,
-                 group.rows,
-                 p.n,
-                 group.k,
-                 group.k,
-                 group.scale_stride_bytes / 4u,
-                 p.out_stride};
-        body<BITS, MT, CACHE, PIPE, ROWSCALE>(one, blockIdx.x, nb);
-        return;
+        one = Args{p.codes,
+                   p.scales,
+                   p.trellis,
+                   args.packed[i],
+                   args.rowscale[i],
+                   args.row_flags[i],
+                   p.svh,
+                   p.out,
+                   group.rows,
+                   p.n,
+                   group.k,
+                   group.k,
+                   group.scale_stride_bytes / 4u,
+                   p.out_stride};
+        found = true;
+        break;
     }
+    if (found)
+        body<BITS, MT, CACHE, PIPE, ROWSCALE>(one, blockIdx.x, nb);
 }
 
 __global__ void __launch_bounds__(256) rowstat(PlamoExl3PrefillGroup args) {

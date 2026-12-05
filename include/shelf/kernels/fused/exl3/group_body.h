@@ -81,14 +81,20 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
     const uint32_t *wp0 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i0;
     const uint32_t *wp1 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i1;
     const uint32_t *wp2 = tile_base + static_cast<size_t>(g0 * 8u) * kt_stride + i2;
-    uint32_t cur[PIPE ? 8 : 1][PIPE ? 3 : 1];
-    uint32_t nxt[PIPE ? 8 : 1][PIPE ? 3 : 1];
+    constexpr uint32_t kPipeWords = (BITS == 4 && !Half && SHUFFLE_PREVIOUS) ? 1u : (kNeedW2 ? 3u : 2u);
+    uint32_t cur[PIPE ? 8 : 1][PIPE ? kPipeWords : 1];
+    uint32_t nxt[PIPE ? 8 : 1][PIPE ? kPipeWords : 1];
     if constexpr (PIPE) {
 #pragma unroll
         for (uint32_t s = 0u; s < 8u; ++s) {
-            cur[s][0] = wp0[s * kt_stride];
-            cur[s][1] = wp1[s * kt_stride];
-            cur[s][2] = kNeedW2 ? (BITS == 0 ? load_w2_dynamic(wp2, s * kt_stride, off, rate_x2) : wp2[s * kt_stride]) : 0u;
+            if constexpr (kPipeWords == 1u) {
+                cur[s][0] = wp1[s * kt_stride];
+            } else {
+                cur[s][0] = wp0[s * kt_stride];
+                cur[s][1] = wp1[s * kt_stride];
+                if constexpr (kPipeWords == 3u)
+                    cur[s][2] = BITS == 0 ? load_w2_dynamic(wp2, s * kt_stride, off, rate_x2) : wp2[s * kt_stride];
+            }
         }
     }
     for (uint32_t g = g0; g < g1; ++g) {
@@ -96,9 +102,14 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
             if (g + 1u < g1) {
 #pragma unroll
                 for (uint32_t s = 0u; s < 8u; ++s) {
-                    nxt[s][0] = wp0[(8u + s) * kt_stride];
-                    nxt[s][1] = wp1[(8u + s) * kt_stride];
-                    nxt[s][2] = kNeedW2 ? (BITS == 0 ? load_w2_dynamic(wp2, (8u + s) * kt_stride, off, rate_x2) : wp2[(8u + s) * kt_stride]) : 0u;
+                    if constexpr (kPipeWords == 1u) {
+                        nxt[s][0] = wp1[(8u + s) * kt_stride];
+                    } else {
+                        nxt[s][0] = wp0[(8u + s) * kt_stride];
+                        nxt[s][1] = wp1[(8u + s) * kt_stride];
+                        if constexpr (kPipeWords == 3u)
+                            nxt[s][2] = BITS == 0 ? load_w2_dynamic(wp2, (8u + s) * kt_stride, off, rate_x2) : wp2[(8u + s) * kt_stride];
+                    }
                 }
             }
         int32x2_t afrag[kPreloadActivations ? MT : 1][kPreloadActivations ? 8 : 1];
@@ -136,9 +147,15 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
             int32x2_t b;
             uint32_t w0, w1, w2;
             if constexpr (PIPE) {
-                w0 = cur[s][0];
-                w1 = cur[s][1];
-                w2 = cur[s][2];
+                if constexpr (kPipeWords == 1u) {
+                    w1 = cur[s][0];
+                    w0 = __shfl(w1, (lane + 31u) % 32u, 32);
+                    w2 = 0u;
+                } else {
+                    w0 = cur[s][0];
+                    w1 = cur[s][1];
+                    w2 = (kPipeWords == 3u) ? cur[s][2] : 0u;
+                }
             } else {
                 w1 = wp1[s * kt_stride];
                 if constexpr (SHUFFLE_PREVIOUS) {
@@ -215,8 +232,8 @@ group_body(const int8_t *__restrict__ codes, const float *__restrict__ scales,
 #pragma unroll
             for (uint32_t s = 0u; s < 8u; ++s) {
                 cur[s][0] = nxt[s][0];
-                cur[s][1] = nxt[s][1];
-                cur[s][2] = nxt[s][2];
+                if constexpr (kPipeWords >= 2u) cur[s][1] = nxt[s][1];
+                if constexpr (kPipeWords == 3u) cur[s][2] = nxt[s][2];
             }
         }
         wp0 += 8u * kt_stride;

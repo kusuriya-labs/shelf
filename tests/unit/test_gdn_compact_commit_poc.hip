@@ -44,11 +44,7 @@ __global__ void poc_seq(const float* s0, const float* k, const float* v,
     __shared__ float kk[kDim];
     __shared__ float vrow[kDim];
     __shared__ float sc[2];
-    float scol[kDim];
-    #pragma unroll 1
-    for (uint32_t d = 0u; d < kDim; ++d) scol[d] = s0[d * kDim + vv];
-    #pragma unroll 1
-    for (uint32_t d = 0u; d < kDim; ++d) traj[d * kDim + vv] = scol[d];
+    for (uint32_t d = 0u; d < kDim; ++d) traj[d * kDim + vv] = s0[d * kDim + vv];
     __syncthreads();
     for (uint32_t row = 0u; row < rows; ++row) {
         if (vv == 0u) {
@@ -65,15 +61,15 @@ __global__ void poc_seq(const float* s0, const float* k, const float* v,
         const float beta = sc[1];
         if (vv < kDim) vrow[vv] = v[row * kDim + vv];
         __syncthreads();
+        const float* previous = traj + row * kState;
+        float* next = traj + (row + 1u) * kState;
         float dot = 0.0f;
         #pragma unroll 1
-        for (uint32_t d = 0u; d < kDim; ++d) dot += kk[d] * scol[d];
+        for (uint32_t d = 0u; d < kDim; ++d) dot += kk[d] * previous[d * kDim + vv];
         const float delta = beta * (vrow[vv] - a * dot);
         #pragma unroll 1
-        for (uint32_t d = 0u; d < kDim; ++d) scol[d] = a * scol[d] + kk[d] * delta;
-        #pragma unroll 1
         for (uint32_t d = 0u; d < kDim; ++d)
-            traj[(row + 1u) * kState + d * kDim + vv] = scol[d];
+            next[d * kDim + vv] = a * previous[d * kDim + vv] + kk[d] * delta;
         sp_delta[row * kDim + vv] = delta;
         if (vv == 0u) sp_a[row] = a;
         __syncthreads();
@@ -84,9 +80,7 @@ __global__ void poc_recon_seq(const float* s0, const float* k, const float* sp_a
                               const float* sp_delta, uint32_t m, float* out) {
     const uint32_t vv = threadIdx.x;
     __shared__ float kk[kDim];
-    float scol[kDim];
-    #pragma unroll 1
-    for (uint32_t d = 0u; d < kDim; ++d) scol[d] = s0[d * kDim + vv];
+    for (uint32_t d = 0u; d < kDim; ++d) out[d * kDim + vv] = s0[d * kDim + vv];
     for (uint32_t row = 0u; row < m; ++row) {
         if (vv == 0u)
             for (uint32_t d = 0u; d < kDim; ++d) kk[d] = k[row * kDim + d];
@@ -94,11 +88,10 @@ __global__ void poc_recon_seq(const float* s0, const float* k, const float* sp_a
         const float a = sp_a[row];
         const float delta = sp_delta[row * kDim + vv];
         #pragma unroll 1
-        for (uint32_t d = 0u; d < kDim; ++d) scol[d] = a * scol[d] + kk[d] * delta;
+        for (uint32_t d = 0u; d < kDim; ++d)
+            out[d * kDim + vv] = a * out[d * kDim + vv] + kk[d] * delta;
         __syncthreads();
     }
-    #pragma unroll 1
-    for (uint32_t d = 0u; d < kDim; ++d) out[d * kDim + vv] = scol[d];
 }
 
 __global__ void poc_recon_gemm(const float* s0, const float* k, const float* sp_delta,

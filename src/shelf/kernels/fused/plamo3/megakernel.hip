@@ -165,7 +165,7 @@ __device__ __forceinline__ void gemm(
     const uint32_t x = task % tiles;
     const auto* trellis = reinterpret_cast<const uint32_t*>(p.trellis);
     if (p.bits == 4u)
-        group_body<4, 1, true, 8>(codes, scales, p.k, p.k / 128u,
+        group_body<4, 1, true, 8, false, false, true>(codes, scales, p.k, p.k / 128u,
             trellis, tmp, 1, nullptr, p.n, p.k, per_split, 1, x, z);
     else
         group_body<5, 1, true, 8>(codes, scales, p.k, p.k / 128u,
@@ -291,15 +291,15 @@ __device__ __forceinline__ void attention(
 
 __global__ __launch_bounds__(kThreads) void plamo3_persistent_decode(Plamo3MegakernelArgs a) {
     auto& w = *vector_live(static_cast<Workspace*>(a.workspace));
-    const uint32_t b = blockIdx.x, t = threadIdx.x;
-    const uint32_t pos = *a.positions, slot = *a.slots;
+    const uint32_t b = vector_live(blockIdx.x), t = vector_live(threadIdx.x);
+    const uint32_t pos = vector_live(*a.positions), slot = *a.slots;
     if (slot >= a.table.max_sequences || pos >= kPlamo3MaxVisible ||
         pos / a.kv.page_tokens >= a.table.block_table_stride) {
         if (b == 0 && t == 0) atomicOr(a.error_word, 1u);
         return;
     }
     const auto* table = vector_live(a.table.block_tables + size_t(slot) * a.table.block_table_stride);
-    const uint32_t page = table[pos / a.kv.page_tokens];
+    const uint32_t page = vector_live(table[pos / a.kv.page_tokens]);
     if (page >= a.kv.num_pages) {
         if (b == 0 && t == 0) atomicOr(a.error_word, 1u);
         return;
@@ -313,7 +313,8 @@ __global__ __launch_bounds__(kThreads) void plamo3_persistent_decode(Plamo3Megak
     const float eps = vector_live(a.eps);
     auto* k_pool = vector_live(a.kv.k_pool);
     auto* v_pool = vector_live(a.kv.v_pool);
-    for (uint32_t layer = 0; layer < a.layer_count; ++layer) {
+    const uint32_t layer_count = vector_live(a.layer_count);
+    for (uint32_t layer = 0; layer < layer_count; ++layer) {
         const auto& l = a.layers[layer];
         auto norm_param = [&](uint32_t op) { return static_cast<const bf16_t*>(params[l.params[op]].device_ptr); };
         if (b == 0) {
@@ -405,7 +406,7 @@ __global__ __launch_bounds__(kThreads) void plamo3_persistent_decode(Plamo3Megak
                                  grouped ? 128u : 256u, shared);
                     } else {
                         norm_row(w.dense, norm_param(PlamoPostMlp),
-                                 layer + 1u == a.layer_count ? a.output : w.hidden,
+                                 layer + 1u == layer_count ? a.output : w.hidden,
                                  eps, 0.08944272249999159f, 256, shared, w.residual);
                     }
                 }

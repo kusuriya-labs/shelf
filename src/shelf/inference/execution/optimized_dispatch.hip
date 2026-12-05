@@ -2594,10 +2594,7 @@ Result<OptimizedLaunchResult> try_launch_swiglu_moe_down(
     const ::shelf::runtime::Program& program, size_t i, size_t end,
     HostExecutionContext& ctx, hipStream_t) {
     const OptimizedLaunchResult miss{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled = std::getenv("SHELF_DISABLE_SWIGLU_MOE_DOWN") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr &&
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
-    if (!enabled || ctx.value_trace || ctx.layer_override_count || i + 1u >= end) return miss;
+    if (i + 1u >= end) return miss;
     const auto& swiglu = program.dispatches[i];
     const auto& down = program.dispatches[i + 1u];
     if (swiglu.kernel_id != ::shelf::runtime::KernelId::SWIGLU ||
@@ -2707,6 +2704,12 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched)
                     return fused;
             }
+            if (ctx.actual_rows >= 1u && ctx.actual_rows <= 16u) {
+                auto fused = try_launch_moe_grouped_gate_up_swiglu(
+                    program, dispatch_index, dispatch_end, ctx, stream);
+                if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched)
+                    return fused;
+            }
             return try_launch_moe_grouped_exl3(program, b, ctx, stream);
         }
         case KernelId::MOE_COMBINE:
@@ -2802,7 +2805,7 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 return mxfp4;
             auto moe_down = try_launch_swiglu_moe_down(program, dispatch_index,
                                                        dispatch_end, ctx, stream);
-            if (!moe_down.ok() || moe_down.value().kind == OptimizedLaunchKind::Launched)
+            if (!moe_down.ok() || moe_down.value().kind != OptimizedLaunchKind::NotApplicable)
                 return moe_down;
             if (exl3_prefill_producer_enabled() &&
                 exl3_mul24_prefill_mode() == Exl3PrefillMode::Rb32 &&

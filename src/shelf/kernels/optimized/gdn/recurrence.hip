@@ -227,6 +227,18 @@ struct LdsSmem {
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static_assert(sizeof(GdnRecurrenceArgs) == 296u);
+
+using GdnConstArgsPtr = const GdnRecurrenceArgs __attribute__((address_space(4)))*;
+
+__device__ __forceinline__ GdnConstArgsPtr gdn_phase_args_ptr() {
+    auto raw = __builtin_amdgcn_kernarg_segment_ptr();
+    GdnConstArgsPtr p = reinterpret_cast<GdnConstArgsPtr>(
+        (__attribute__((address_space(4))) const char*)raw);
+    asm("" : "+s"(p));
+    return p;
+}
+
 template <bool kLossy, bool kSerialRows = false, bool kSingleRow = false, bool kChunkVerify = false, bool kTree = false, bool kStage = false>
 __device__ __forceinline__ void gdn_recurrence_wmma_body(
     const GdnRecurrenceArgs a) {
@@ -264,11 +276,6 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
     const uint32_t hi = lane >> 4u;
     const uint32_t kh = lane >> 4u;
 
-    ::shelf::state::GdnStateScalar* state_head = a.recurrent_state
-        + static_cast<uint64_t>(slot) * a.recurrent_slot_stride
-        + static_cast<uint64_t>(a.state_index) * a.recurrent_layer_stride
-        + static_cast<uint64_t>(v_head) * hd * hv;
-
     const float* __restrict__ qp_g = a.q + qk_head * hd;
     const float* __restrict__ kp_g = a.k + qk_head * hd;
 
@@ -286,16 +293,22 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
     const uint32_t vt0 = (warp & 1u) * 2u;
 
     f32x8_t Sacc[4];
-    #pragma unroll
-    for (uint32_t ki = 0; ki < 2u; ++ki)
+    {
+        const ::shelf::state::GdnStateScalar* init_head = a.recurrent_state
+            + static_cast<uint64_t>(slot) * a.recurrent_slot_stride
+            + static_cast<uint64_t>(a.state_index) * a.recurrent_layer_stride
+            + static_cast<uint64_t>(v_head) * hd * hv;
         #pragma unroll
-        for (uint32_t vj = 0; vj < 2u; ++vj) {
-            const uint32_t m0 = (kt0 + ki) * 16u + 8u * hi;
-            const uint32_t n0 = (vt0 + vj) * 16u + lo;
-            const ::shelf::state::GdnStateScalar* sp = state_head + static_cast<size_t>(m0) * hv + v0 + n0;
+        for (uint32_t ki = 0; ki < 2u; ++ki)
             #pragma unroll
-            for (uint32_t e = 0; e < 8u; ++e) Sacc[ki * 2u + vj][e] = ld_state(sp + static_cast<size_t>(e) * hv);
-        }
+            for (uint32_t vj = 0; vj < 2u; ++vj) {
+                const uint32_t m0 = (kt0 + ki) * 16u + 8u * hi;
+                const uint32_t n0 = (vt0 + vj) * 16u + lo;
+                const ::shelf::state::GdnStateScalar* sp = init_head + static_cast<size_t>(m0) * hv + v0 + n0;
+                #pragma unroll
+                for (uint32_t e = 0; e < 8u; ++e) Sacc[ki * 2u + vj][e] = ld_state(sp + static_cast<size_t>(e) * hv);
+            }
+    }
     if constexpr (!kStage) {
         #pragma unroll
         for (uint32_t ki = 0; ki < 2u; ++ki)
@@ -319,17 +332,22 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
         if (nval > g::kWt) nval = g::kWt;
 
         if constexpr (kSerialRows) {
-            if (a.row_parent != nullptr && ci > 0u) {
-                const int32_t parent = a.row_parent[c0];
+            const auto& ka = *gdn_phase_args_ptr();
+            if (ka.row_parent != nullptr && ci > 0u) {
+                const int32_t parent = ka.row_parent[c0];
                 if (parent != static_cast<int32_t>(c0) - 1) {
-                    const ::shelf::state::GdnStateScalar* src = state_head;
-                    if (parent >= 0 && a.recurrent_history != nullptr &&
-                        static_cast<uint32_t>(parent) < a.capture_rows) {
-                        src = a.recurrent_history +
-                              static_cast<uint64_t>(parent) * a.recurrent_history_row_stride +
-                              static_cast<uint64_t>(a.state_index) * a.recurrent_layer_stride +
-                              static_cast<uint64_t>(v_head) * hd * hv;
-                    }
+                    const ::shelf::state::GdnStateScalar* src =
+                        (parent >= 0 && ka.recurrent_history != nullptr &&
+                         static_cast<uint32_t>(parent) < ka.capture_rows)
+                            ? (ka.recurrent_history +
+                               static_cast<uint64_t>(parent) * ka.recurrent_history_row_stride +
+                               static_cast<uint64_t>(ka.state_index) * ka.recurrent_layer_stride +
+                               static_cast<uint64_t>(v_head) * hd * hv)
+                            : (ka.recurrent_state +
+                               static_cast<uint64_t>(ka.requests[request_index].request_handle.slot) *
+                                   ka.recurrent_slot_stride +
+                               static_cast<uint64_t>(ka.state_index) * ka.recurrent_layer_stride +
+                               static_cast<uint64_t>(v_head) * hd * hv);
                     #pragma unroll
                     for (uint32_t ki = 0; ki < 2u; ++ki)
                         #pragma unroll
@@ -480,7 +498,8 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
                     }
                     const Frag2 akj = g::gdn_decomp8<kLossy>(kjtmp);
                     p_acc = g::gdn_wmma2<kLossy>(p_acc, aq, akj);
-                    pk_acc = g::gdn_wmma2<kLossy>(pk_acc, ak, akj);
+                    if constexpr (!kSerialRows)
+                        pk_acc = g::gdn_wmma2<kLossy>(pk_acc, ak, akj);
                 }
             }
         }
@@ -495,7 +514,8 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
                 const float d = __expf(s.G[i] - gj);
                 const bool ancestor = !kTree || ((s.ancestors[i] >> j0) & 1u) != 0u;
                 s.mid.A[i][j0] = (ancestor && j0 <= i) ? (d * p_acc[e]) : 0.0f;
-                s.mid.L[i][j0] = (ancestor && j0 < i) ? (s.bt[i] * d * pk_acc[e]) : 0.0f;
+                if constexpr (!kSerialRows)
+                    s.mid.L[i][j0] = (ancestor && j0 < i) ? (s.bt[i] * d * pk_acc[e]) : 0.0f;
             }
         }
         #pragma unroll
@@ -511,6 +531,7 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
         for (uint32_t e = 0; e < 8u; ++e) oacc[e] *= s.oe[mt * 16u + 8u * hi + e];
         detail::lds_barrier();
 
+        if constexpr (!kSerialRows) {
         if (tid < g::kWv) {
             float dlt[g::kWt];
             #pragma unroll
@@ -524,9 +545,10 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
             }
         }
         detail::lds_barrier();
+        }
 
         #pragma unroll
-        for (uint32_t jt = 0; jt < (kSingleRow ? 1u : g::kWt / 16u); ++jt) {
+        for (uint32_t jt = 0; jt < ((kSingleRow || kSerialRows) ? 1u : g::kWt / 16u); ++jt) {
             float atmp[8];
             #pragma unroll
             for (uint32_t q = 0; q < 4u; ++q) {
@@ -557,7 +579,7 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
             #pragma unroll
             for (uint32_t e = 0; e < 8u; ++e) Sacc[t][e] *= egv;
         #pragma unroll
-        for (uint32_t tstep = 0; tstep < (kSingleRow ? 1u : g::kWt / 16u); ++tstep) {
+        for (uint32_t tstep = 0; tstep < ((kSingleRow || kSerialRows) ? 1u : g::kWt / 16u); ++tstep) {
             Frag2 bv[2];
             #pragma unroll
             for (uint32_t vj = 0; vj < 2u; ++vj) {
@@ -577,11 +599,11 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
                     const uint32_t ta = tstep * 16u + kh * 4u + q;
                     const uint32_t tb = tstep * 16u + 8u + kh * 4u + q;
                     ktmp[q] = (ta < nval)
-                        ? a.k[static_cast<size_t>(c0 + ta) * a.k_row_stride + qk_head * hd
+                        ? kp_g[static_cast<size_t>(c0 + ta) * a.k_row_stride
                               + (kt0 + ki) * 16u + lo] * s.de[ta]
                         : 0.0f;
                     ktmp[4u + q] = (tb < nval)
-                        ? a.k[static_cast<size_t>(c0 + tb) * a.k_row_stride + qk_head * hd
+                        ? kp_g[static_cast<size_t>(c0 + tb) * a.k_row_stride
                               + (kt0 + ki) * 16u + lo] * s.de[tb]
                         : 0.0f;
                 }
@@ -613,13 +635,14 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
             }
         }
         if constexpr (kSerialRows) {
-            if (a.recurrent_history != nullptr && c0 < a.capture_rows &&
-                (a.recurrent_capture_mask == nullptr || a.recurrent_capture_mask[c0] != 0u) &&
-                (a.capture_verify_only == 0u ||
-                 req.execution_class == ::shelf::runtime::ExecutionClass::SPEC_VERIFY)) {
-                ::shelf::state::GdnStateScalar* hist_head = a.recurrent_history
-                    + static_cast<uint64_t>(c0) * a.recurrent_history_row_stride
-                    + static_cast<uint64_t>(a.state_index) * a.recurrent_layer_stride
+            const auto& ka = *gdn_phase_args_ptr();
+            if (ka.recurrent_history != nullptr && c0 < ka.capture_rows &&
+                (ka.recurrent_capture_mask == nullptr || ka.recurrent_capture_mask[c0] != 0u) &&
+                (ka.capture_verify_only == 0u ||
+                 ka.requests[request_index].execution_class == ::shelf::runtime::ExecutionClass::SPEC_VERIFY)) {
+                ::shelf::state::GdnStateScalar* hist_head = ka.recurrent_history
+                    + static_cast<uint64_t>(c0) * ka.recurrent_history_row_stride
+                    + static_cast<uint64_t>(ka.state_index) * ka.recurrent_layer_stride
                     + static_cast<uint64_t>(v_head) * hd * hv;
                 #pragma unroll
                 for (uint32_t ki = 0; ki < 2u; ++ki)
@@ -633,28 +656,27 @@ __device__ __forceinline__ void gdn_recurrence_wmma_body(
                             st_state(hp + static_cast<size_t>(e) * hv, Sacc[ki * 2u + vj][e]);
                     }
             }
-            if (a.compact_delta != nullptr) {
+            if (ka.compact_delta != nullptr) {
                 const uint64_t dbase =
-                    static_cast<uint64_t>(a.state_index) * a.compact_delta_layer_stride;
-                const uint64_t vdim = static_cast<uint64_t>(a.num_v_heads) * hv;
+                    static_cast<uint64_t>(ka.state_index) * ka.compact_delta_layer_stride;
+                const uint64_t vdim = static_cast<uint64_t>(ka.num_v_heads) * hv;
                 if (tid < g::kWv) {
-                    a.compact_delta[dbase + static_cast<size_t>(c0) * vdim +
-                                    static_cast<size_t>(v_head) * hv + v0 + tid] =
+                    ka.compact_delta[dbase + static_cast<size_t>(c0) * vdim +
+                                     static_cast<size_t>(v_head) * hv + v0 + tid] =
                         s.mid.W[0][tid];
                 }
-                if (tid == 0u && a.compact_a != nullptr) {
-                    a.compact_a[static_cast<uint64_t>(a.state_index) * a.compact_a_layer_stride +
-                                static_cast<size_t>(c0) * a.num_v_heads + v_head] = s.eg;
+                if (tid == 0u && ka.compact_a != nullptr) {
+                    ka.compact_a[static_cast<uint64_t>(ka.state_index) * ka.compact_a_layer_stride +
+                                 static_cast<size_t>(c0) * ka.num_v_heads + v_head] = s.eg;
                 }
             }
-            if (a.compact_k != nullptr) {
+            if (ka.compact_k != nullptr) {
                 const uint64_t ckbase =
-                    static_cast<uint64_t>(a.state_index) * a.compact_k_layer_stride;
-                const uint64_t cqkdim = static_cast<uint64_t>(a.num_v_heads) * hd;
+                    static_cast<uint64_t>(ka.state_index) * ka.compact_k_layer_stride;
+                const uint64_t cqkdim = static_cast<uint64_t>(ka.num_v_heads) * hd;
                 const float de0 = s.de[0u];
-                const float* ksrc = a.k + static_cast<size_t>(c0) * a.k_row_stride +
-                                    static_cast<size_t>(qk_head) * hd;
-                float* kdst = a.compact_k + ckbase + static_cast<size_t>(c0) * cqkdim +
+                const float* ksrc = kp_g + static_cast<size_t>(c0) * ka.k_row_stride;
+                float* kdst = ka.compact_k + ckbase + static_cast<size_t>(c0) * cqkdim +
                               static_cast<size_t>(v_head) * hd;
                 for (uint32_t col = tid; col < hd; col += g::kWthreads) {
                     kdst[col] = ksrc[col] * de0;
@@ -866,7 +888,7 @@ void shelf_gdn_recurrence_wmma_verify_lossy(
     gdn_recurrence_wmma_body<true, true>(a);
 }
 
-extern "C" __global__ __launch_bounds__(gdngfx12::kWthreads, 1u)
+extern "C" __global__ __launch_bounds__(gdngfx12::kWthreads) __attribute__((amdgpu_waves_per_eu(8)))
 void shelf_gdn_recurrence_wmma_verify_lossy_stage(
     GdnRecurrenceArgs a) {
     gdn_recurrence_wmma_body<true, true, false, false, false, true>(a);

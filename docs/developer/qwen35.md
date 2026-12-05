@@ -20,7 +20,7 @@ Qwen3.5 の推論を実際に走らせる、ホスト側ランタイムから GP
 
 2つのパスが同居する。
 
-- **Correctness** : 1 dispatch ごとに単一カーネル `model_dispatch_kernel` を1回 launch し、デバイス内で `host_execute_binding` の switch によって op 分岐する。実装は `correctness/detail/*.inc` に分割し、単一 TU に include する。
+- **Correctness** : 1 dispatch ごとに `KernelId` ごとに特殊化されたカーネル `model_dispatch_kernel<Id>` を1回 launch し、op 単位で対応する `detail::exec_*` を実行する。実装は `correctness/detail/*.inc` に分割し、単一 TU に include する。`PAGED_ATTENTION` は 32 lane の wave 協調ループで実行する。
 - **Optimized(Auto)** : 各 dispatch を op ごとの専用 launcher で実行する。単体 launcher は 1 dispatch を消費する。
 
 モードは環境変数 `SHELF_QWEN35_KERNEL_MODE` で決まる。
@@ -47,9 +47,8 @@ submit_batch
                  │    └─ 1 dispatch を消費
                  └─ [fallback] launch_host_binding
                       └─ fill_staging_image + launch_model_dispatch_correctness
-                           └─ model_dispatch_kernel<<<64, 256>>>
-                                └─ host_execute_binding (デバイス switch)
-                                     └─ 各 __device__ exec_*（detail/*.inc）
+                           └─ model_dispatch_kernel<Id><<<64, 256>>>
+                                └─ 各 __device__ exec_*（detail/*.inc）
 complete_batch                    (executor.hip)
   └─ event sync → status 確認 → KV・GDN commit
 ```
@@ -341,10 +340,11 @@ host staging に `DispatchBinding` / `DeviceValueBinding[]` / `StagingProgramRef
 - `StagingProgramRefs` に `ranges` / `states` をセット
 - `DeviceProgramView` に `values` / `weight_table` / `parameter_table` / `workspace_ranges` / `states` / `workspace_base` をセット
 
-### 6.2 `model_dispatch_kernel`
+### 6.2 `model_dispatch_kernel<Id>` と `launch_model_dispatch_correctness`
 
 ```
 constexpr uint32_t kDispatchBlocks = 64;
+template <KernelId Id>
 __global__ void model_dispatch_kernel(
     DeviceProgramView prog,
     DispatchBinding binding,
@@ -356,14 +356,16 @@ __global__ void model_dispatch_kernel(
 ```
 
 - `env.scratch = scratch + blockIdx.x * kScratchRowCapacity`
-- `host_execute_binding(env, binding)` を呼び、`ProgramStatus::COMPLETE` 以外なら `atomicCAS(error_word, ...)`
+- `binding.kernel_id` を host 側の switch で解決し、`model_dispatch_kernel<Id>` として launch する
+- 各特殊化は該当する `detail::exec_*` のみを呼び、`ProgramStatus::COMPLETE` 以外なら `atomicCAS(error_word, ...)`
 
-### 6.3 `host_execute_binding`（デバイス switch）
+### 6.3 `detail::exec_*`（family 別実装）
 
-`binding.kernel_id` で `detail::exec_*` を呼び分ける。各実装は
+`KernelId` ごとに `detail::exec_*` を呼び分ける。各実装は
 `correctness/detail/*.inc`（elementwise / normalization / linear / attention / gdn /
 embedding / output）に置き、`model_dispatch_correctness.hip` が単一 TU に include する。
 1 ファイルに複数の KernelId 実装を置いてよい（実装 family 単位）。
+`PAGED_ATTENTION`（BF16 / FP8 KV）は 32 lane の wave 協調ループで Q・KV・online softmax を分担する。
 
 ---
 
@@ -540,9 +542,8 @@ Qwen35 の top-level load path は partition plan を
 ### Correctness
 
 - `src/shelf/kernels/correctness/model_dispatch_correctness.hip`
-  - `model_dispatch_kernel`（唯一の `__global__`）
-  - `host_execute_binding`（デバイス switch）
-  - `launch_model_dispatch_correctness`
+  - `model_dispatch_kernel<Id>`（`KernelId` 別特殊化カーネル）
+  - `launch_model_dispatch_correctness`（演算ごとのカーネルを選択）
 - `src/shelf/kernels/correctness/detail/`
   - `dispatch_env.h`（`ModelDispatchEnv` / `ResolvedValue` / 共通 helper）
   - `elementwise.inc` / `normalization.inc` / `linear.inc` / `attention.inc` /

@@ -125,8 +125,20 @@ __device__ __forceinline__ bool better_pair(float a_val, int32_t a_idx, float b_
     return a_val > b_val || (a_val == b_val && a_idx < b_idx);
 }
 
+static_assert(sizeof(MoePersistentB1Args) == 488u);
+
+using ConstArgsPtr = const MoePersistentB1Args __attribute__((address_space(4)))*;
+
+__device__ __forceinline__ ConstArgsPtr phase_args_ptr() {
+    auto raw = __builtin_amdgcn_kernarg_segment_ptr();
+    ConstArgsPtr p = reinterpret_cast<ConstArgsPtr>(
+        (__attribute__((address_space(4))) const char*)raw);
+    asm("" : "+s"(p));
+    return p;
+}
+
 __device__ void run_one_row_router_plan(
-    const MoePersistentB1Args& args, PersistentLds& s, uint32_t tid) {
+    const MoePersistentB1Args __attribute__((address_space(4)))& args, PersistentLds& s, uint32_t tid) {
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5u;
     float v[4];
@@ -579,68 +591,77 @@ __device__ void gemm_exl3_swiglu_k512_n128(
     __syncthreads();
 }
 
+}
+
 __global__ __launch_bounds__(kThreads)
-void moe_b1_persistent_kernel(MoePersistentB1Args args) {
+void moe_b1_persistent_kernel(MoePersistentB1Args) {
     const uint32_t cta = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
 
     __shared__ PersistentLds s;
-    if (tid == 0u) {
-        s.base_epoch = __scoped_atomic_load_n(&args.ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
-    }
-    for (uint32_t i = tid; i < (16u * kXqPitch) / 4u; i += kThreads) {
-        reinterpret_cast<uint32_t*>(s.xbuf)[i] = 0u;
-    }
-    __syncthreads();
-    const uint64_t base_epoch = s.base_epoch;
-
-    if (warp < 4u) {
-        const uint32_t r = cta * 4u + warp;
-        const float val = warp_dot_bf16_2048(
-            args.router_weight + static_cast<size_t>(r) * kH, args.post_norm, lane);
-        if (lane == 0u) args.ctrl->router_logits[r] = val;
-    } else if (cta == 0u && warp == 4u) {
-        const float val = warp_dot_bf16_2048(args.shared_scale_weight, args.post_norm, lane);
-        if (lane == 0u) {
-            args.ctrl->shared_logit = args.shared_logit_bf16 != 0u
-                ? __bfloat162float(__float2bfloat16(val))
-                : val;
-        }
-    }
-
-    grid_barrier(args.ctrl, base_epoch + 1ull, tid, true);
-
-    if (cta == 0u) {
-        run_one_row_router_plan(args, s, tid);
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-        __syncthreads();
+    {
+        const auto* a0 = phase_args_ptr();
         if (tid == 0u) {
-            __scoped_atomic_store_n(&args.ctrl->plan_ready, 1u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            s.base_epoch = __scoped_atomic_load_n(&a0->ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        }
+        for (uint32_t i = tid; i < (16u * kXqPitch) / 4u; i += kThreads) {
+            reinterpret_cast<uint32_t*>(s.xbuf)[i] = 0u;
         }
         __syncthreads();
-    } else if (cta <= 8u) {
+        const uint64_t base_epoch = s.base_epoch;
+
+        if (warp < 4u) {
+            const uint32_t r = cta * 4u + warp;
+            const float val = warp_dot_bf16_2048(
+                a0->router_weight + static_cast<size_t>(r) * kH, a0->post_norm, lane);
+            if (lane == 0u) a0->ctrl->router_logits[r] = val;
+        } else if (cta == 0u && warp == 4u) {
+            const float val = warp_dot_bf16_2048(a0->shared_scale_weight, a0->post_norm, lane);
+            if (lane == 0u) {
+                a0->ctrl->shared_logit = a0->shared_logit_bf16 != 0u
+                    ? __bfloat162float(__float2bfloat16(val))
+                    : val;
+            }
+        }
+
+        grid_barrier(a0->ctrl, base_epoch + 1ull, tid, true);
+
+        if (cta == 0u) {
+            run_one_row_router_plan(*a0, s, tid);
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            __syncthreads();
+            if (tid == 0u) {
+                __scoped_atomic_store_n(&a0->ctrl->plan_ready, 1u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            }
+            __syncthreads();
+        }
+    }
+
+    if (cta != 0u && cta <= 8u) {
+        const auto* a1s = phase_args_ptr();
         const uint32_t st = cta - 1u;
         const bool is_up = (st >> 2u) != 0u;
         const uint32_t n_block = st & 3u;
         gemm_exl3_k2048_n128<true>(
-            is_up ? args.shared_up_trellis : args.shared_gate_trellis,
-            is_up ? args.shared_up_suh : args.shared_gate_suh,
-            is_up ? args.shared_up_svh : args.shared_gate_svh,
-            args.post_norm,
-            is_up ? args.shared_up_out : args.shared_gate_out,
-            n_block, args.shared_gate_up_splits, s, tid);
+            is_up ? a1s->shared_up_trellis : a1s->shared_gate_trellis,
+            is_up ? a1s->shared_up_suh : a1s->shared_gate_suh,
+            is_up ? a1s->shared_up_svh : a1s->shared_gate_svh,
+            a1s->post_norm,
+            is_up ? a1s->shared_up_out : a1s->shared_gate_out,
+            n_block, a1s->shared_gate_up_splits, s, tid);
         if (tid == 0u) {
-            while (__scoped_atomic_load_n(&args.ctrl->plan_ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u) {
+            while (__scoped_atomic_load_n(&a1s->ctrl->plan_ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u) {
                 __builtin_amdgcn_s_sleep(1);
             }
         }
         __syncthreads();
         __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
-    } else {
+    } else if (cta != 0u) {
+        const auto* a1w = phase_args_ptr();
         if (tid == 0u) {
-            while (__scoped_atomic_load_n(&args.ctrl->plan_ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u) {
+            while (__scoped_atomic_load_n(&a1w->ctrl->plan_ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u) {
                 __builtin_amdgcn_s_sleep(1);
             }
         }
@@ -648,112 +669,120 @@ void moe_b1_persistent_kernel(MoePersistentB1Args args) {
         __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
     }
 
-    const uint32_t num_experts = args.hit_count[0];
-    const uint32_t total_p1_tiles = num_experts * 8u;
-    for (;;) {
-        if (tid == 0u) {
-            s.tile = __scoped_atomic_fetch_add(&args.ctrl->queue_p1, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-        }
-        __syncthreads();
-        const uint32_t tile = s.tile;
-        if (tile >= total_p1_tiles) break;
-        const uint32_t g = tile >> 3u;
-        const uint32_t sub = tile & 7u;
-        const bool is_up = (sub >> 2u) != 0u;
-        const uint32_t n_block = sub & 3u;
-        const uint32_t expert = args.hit_slot[g];
-        const uint32_t row_idx = args.hit_base[g] * kRowTile;
-        const uint8_t* trellis_base = is_up ? args.routed_up_trellis : args.routed_gate_trellis;
-        const uint8_t* suh_base = is_up ? args.routed_up_suh : args.routed_gate_suh;
-        const uint8_t* svh_base = is_up ? args.routed_up_svh : args.routed_gate_svh;
-        const uint64_t t_stride = is_up ? args.routed_up_trellis_stride : args.routed_gate_trellis_stride;
-        const uint64_t suh_stride = is_up ? args.routed_up_suh_stride : args.routed_gate_suh_stride;
-        const uint64_t svh_stride = is_up ? args.routed_up_svh_stride : args.routed_gate_svh_stride;
-        shelf::bf16_t* dst = is_up
-            ? args.up_rows + static_cast<size_t>(row_idx) * args.up_row_stride
-            : args.gate_rows + static_cast<size_t>(row_idx) * args.gate_row_stride;
-        gemm_exl3_k2048_n128<false>(
-            reinterpret_cast<const uint32_t*>(trellis_base + static_cast<uint64_t>(expert) * t_stride),
-            reinterpret_cast<const uint16_t*>(suh_base + static_cast<uint64_t>(expert) * suh_stride),
-            reinterpret_cast<const uint16_t*>(svh_base + static_cast<uint64_t>(expert) * svh_stride),
-            args.post_norm, dst, n_block, 1u, s, tid);
-    }
-
-    grid_barrier(args.ctrl, base_epoch + 2ull, tid, false);
-
-    const uint32_t total_p2_tiles = (num_experts + 1u) * 16u;
-    for (;;) {
-        if (tid == 0u) {
-            s.tile = __scoped_atomic_fetch_add(&args.ctrl->queue_p2, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-        }
-        __syncthreads();
-        const uint32_t tile = s.tile;
-        if (tile >= total_p2_tiles) break;
-        if (tile < 16u) {
-            gemm_exl3_swiglu_k512_n128<true>(
-                args.shared_down_trellis, args.shared_down_suh, args.shared_down_svh,
-                args.shared_gate_out, args.shared_up_out, args.shared_out,
-                tile, s, tid);
-        } else {
-            const uint32_t u = tile - 16u;
-            const uint32_t g = u >> 4u;
-            const uint32_t n_block = u & 15u;
-            const uint32_t expert = args.hit_slot[g];
-            const uint32_t row_idx = args.hit_base[g] * kRowTile;
-            gemm_exl3_swiglu_k512_n128<false>(
-                reinterpret_cast<const uint32_t*>(args.routed_down_trellis + static_cast<uint64_t>(expert) * args.routed_down_trellis_stride),
-                reinterpret_cast<const uint16_t*>(args.routed_down_suh + static_cast<uint64_t>(expert) * args.routed_down_suh_stride),
-                reinterpret_cast<const uint16_t*>(args.routed_down_svh + static_cast<uint64_t>(expert) * args.routed_down_svh_stride),
-                args.gate_rows + static_cast<size_t>(row_idx) * args.gate_row_stride,
-                args.up_rows + static_cast<size_t>(row_idx) * args.up_row_stride,
-                args.expert_out + static_cast<size_t>(row_idx) * args.expert_out_stride,
-                n_block, s, tid);
-        }
-    }
-
-    grid_barrier(args.ctrl, base_epoch + 3ull, tid, false);
-
-    if (tid < kTopK) {
-        s.row[tid] = args.slot_row_of[tid];
-        s.weight[tid] = args.sel_weight[tid];
-    }
-    __syncthreads();
-    if (tid == 0u) {
-        for (uint32_t i = 1u; i < kTopK; ++i) {
-            const int32_t key_row = s.row[i];
-            const float key_weight = s.weight[i];
-            int32_t j = static_cast<int32_t>(i) - 1;
-            while (j >= 0 && s.row[j] > key_row) {
-                s.row[j + 1] = s.row[j];
-                s.weight[j + 1] = s.weight[j];
-                --j;
+    {
+        const auto* a1r = phase_args_ptr();
+        const uint32_t num_experts = a1r->hit_count[0];
+        const uint32_t total_p1_tiles = num_experts * 8u;
+        for (;;) {
+            if (tid == 0u) {
+                s.tile = __scoped_atomic_fetch_add(&a1r->ctrl->queue_p1, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
             }
-            s.row[j + 1] = key_row;
-            s.weight[j + 1] = key_weight;
+            __syncthreads();
+            const uint32_t tile = s.tile;
+            if (tile >= total_p1_tiles) break;
+            const uint32_t g = tile >> 3u;
+            const uint32_t sub = tile & 7u;
+            const bool is_up = (sub >> 2u) != 0u;
+            const uint32_t n_block = sub & 3u;
+            const uint32_t expert = a1r->hit_slot[g];
+            const uint32_t row_idx = a1r->hit_base[g] * kRowTile;
+            const uint8_t* trellis_base = is_up ? a1r->routed_up_trellis : a1r->routed_gate_trellis;
+            const uint8_t* suh_base = is_up ? a1r->routed_up_suh : a1r->routed_gate_suh;
+            const uint8_t* svh_base = is_up ? a1r->routed_up_svh : a1r->routed_gate_svh;
+            const uint64_t t_stride = is_up ? a1r->routed_up_trellis_stride : a1r->routed_gate_trellis_stride;
+            const uint64_t suh_stride = is_up ? a1r->routed_up_suh_stride : a1r->routed_gate_suh_stride;
+            const uint64_t svh_stride = is_up ? a1r->routed_up_svh_stride : a1r->routed_gate_svh_stride;
+            shelf::bf16_t* dst = is_up
+                ? a1r->up_rows + static_cast<size_t>(row_idx) * a1r->up_row_stride
+                : a1r->gate_rows + static_cast<size_t>(row_idx) * a1r->gate_row_stride;
+            gemm_exl3_k2048_n128<false>(
+                reinterpret_cast<const uint32_t*>(trellis_base + static_cast<uint64_t>(expert) * t_stride),
+                reinterpret_cast<const uint16_t*>(suh_base + static_cast<uint64_t>(expert) * suh_stride),
+                reinterpret_cast<const uint16_t*>(svh_base + static_cast<uint64_t>(expert) * svh_stride),
+                a1r->post_norm, dst, n_block, 1u, s, tid);
         }
-        const float g_logit = args.ctrl->shared_logit;
-        s.shared_gate = 1.0f / (1.0f + __expf(-g_logit));
+
+        grid_barrier(a1r->ctrl, s.base_epoch + 2ull, tid, false);
     }
-    __syncthreads();
-    if (tid < 32u) {
-        const uint32_t f = cta * 32u + tid;
-        float acc = 0.0f;
+
+    {
+        const auto* a2 = phase_args_ptr();
+        const uint32_t num_experts = a2->hit_count[0];
+        const uint32_t total_p2_tiles = (num_experts + 1u) * 16u;
+        for (;;) {
+            if (tid == 0u) {
+                s.tile = __scoped_atomic_fetch_add(&a2->ctrl->queue_p2, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            }
+            __syncthreads();
+            const uint32_t tile = s.tile;
+            if (tile >= total_p2_tiles) break;
+            if (tile < 16u) {
+                gemm_exl3_swiglu_k512_n128<true>(
+                    a2->shared_down_trellis, a2->shared_down_suh, a2->shared_down_svh,
+                    a2->shared_gate_out, a2->shared_up_out, a2->shared_out,
+                    tile, s, tid);
+            } else {
+                const uint32_t u = tile - 16u;
+                const uint32_t g = u >> 4u;
+                const uint32_t n_block = u & 15u;
+                const uint32_t expert = a2->hit_slot[g];
+                const uint32_t row_idx = a2->hit_base[g] * kRowTile;
+                gemm_exl3_swiglu_k512_n128<false>(
+                    reinterpret_cast<const uint32_t*>(a2->routed_down_trellis + static_cast<uint64_t>(expert) * a2->routed_down_trellis_stride),
+                    reinterpret_cast<const uint16_t*>(a2->routed_down_suh + static_cast<uint64_t>(expert) * a2->routed_down_suh_stride),
+                    reinterpret_cast<const uint16_t*>(a2->routed_down_svh + static_cast<uint64_t>(expert) * a2->routed_down_svh_stride),
+                    a2->gate_rows + static_cast<size_t>(row_idx) * a2->gate_row_stride,
+                    a2->up_rows + static_cast<size_t>(row_idx) * a2->up_row_stride,
+                    a2->expert_out + static_cast<size_t>(row_idx) * a2->expert_out_stride,
+                    n_block, s, tid);
+            }
+        }
+
+        grid_barrier(a2->ctrl, s.base_epoch + 3ull, tid, false);
+    }
+
+    {
+        const auto* a3 = phase_args_ptr();
+        if (tid < kTopK) {
+            s.row[tid] = a3->slot_row_of[tid];
+            s.weight[tid] = a3->sel_weight[tid];
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            for (uint32_t i = 1u; i < kTopK; ++i) {
+                const int32_t key_row = s.row[i];
+                const float key_weight = s.weight[i];
+                int32_t j = static_cast<int32_t>(i) - 1;
+                while (j >= 0 && s.row[j] > key_row) {
+                    s.row[j + 1] = s.row[j];
+                    s.weight[j + 1] = s.weight[j];
+                    --j;
+                }
+                s.row[j + 1] = key_row;
+                s.weight[j + 1] = key_weight;
+            }
+            const float g_logit = a3->ctrl->shared_logit;
+            s.shared_gate = 1.0f / (1.0f + __expf(-g_logit));
+        }
+        __syncthreads();
+        if (tid < 32u) {
+            const uint32_t f = cta * 32u + tid;
+            float acc = 0.0f;
 #pragma unroll
-        for (uint32_t j = 0u; j < kTopK; ++j) {
-            const int32_t row = s.row[j];
-            if (row < 0) continue;
-            const float val = bf16_f32_ptr(
-                args.expert_out + static_cast<size_t>(row) * args.expert_out_stride + f);
-            acc = __fmaf_rn(s.weight[j], val, acc);
+            for (uint32_t j = 0u; j < kTopK; ++j) {
+                const int32_t row = s.row[j];
+                if (row < 0) continue;
+                const float val = bf16_f32_ptr(
+                    a3->expert_out + static_cast<size_t>(row) * a3->expert_out_stride + f);
+                acc = __fmaf_rn(s.weight[j], val, acc);
+            }
+            const float shared_val = bf16_f32_ptr(a3->shared_out + f);
+            acc = __fmaf_rn(s.shared_gate, shared_val, acc);
+            const float ffn_bf16 = __bfloat162float(__float2bfloat16(acc));
+            const float res = bf16_f32_ptr(a3->attention_residual + f);
+            a3->layer_output[f] = shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(ffn_bf16 + res))};
         }
-        const float shared_val = bf16_f32_ptr(args.shared_out + f);
-        acc = __fmaf_rn(s.shared_gate, shared_val, acc);
-        const float ffn_bf16 = __bfloat162float(__float2bfloat16(acc));
-        const float res = bf16_f32_ptr(args.attention_residual + f);
-        args.layer_output[f] = shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(ffn_bf16 + res))};
     }
-}
-
 }
 
 bool moe_b1_persistent_m1_supported() {

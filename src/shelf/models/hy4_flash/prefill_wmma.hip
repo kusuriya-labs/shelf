@@ -150,8 +150,11 @@ hipError_t launch_tiles(const int8_t* codes, const float* scales, uint32_t code_
         if (e != hipSuccess) return e;
     }
     if (tail != 0u) {
-        exl3_mul24_prefill_wmma_kernel<MT, NT, WM, false, 1u>
-            <<<dim3(n / kOutPerCta, 1u, splits), kWaves * 32u, 0, stream>>>(
+        constexpr uint32_t kTailMT = MT > 2u ? 2u : MT;
+        constexpr uint32_t kTailRowsPerCta = WM * kTailMT * kWaveRows;
+        const uint32_t tail_blocks = (tail + kTailRowsPerCta - 1u) / kTailRowsPerCta;
+        exl3_mul24_prefill_wmma_kernel<kTailMT, NT, WM, false, 1u>
+            <<<dim3(n / kOutPerCta, tail_blocks, splits), kWaves * 32u, 0, stream>>>(
                 codes, scales, code_stride, scale_stride_bytes / 4u, weights, yprime,
                 full * kRowsPerCta, rows, n, k, split_groups);
         const hipError_t e = hipGetLastError();
@@ -176,8 +179,8 @@ hipError_t shelf_hy4_prefill_wmma(
     constexpr uint32_t kNT = 2u;
     constexpr uint32_t kWm = 4u;
     constexpr uint32_t kSwizzle = 8u;
-    if (rows >= 256u)
-        return launch_tiles<4u, 2u, kWm, kSwizzle>(codes, scales, code_stride, scale_stride_bytes, dense_weights,
+    if (rows >= 256u && (n % 128u) == 0u)
+        return launch_tiles<2u, 4u, kWm, kSwizzle>(codes, scales, code_stride, scale_stride_bytes, dense_weights,
                                                    yprime, rows, n, k, stream, splits);
     return launch_tiles<kMT, kNT, kWm, kSwizzle>(codes, scales, code_stride, scale_stride_bytes, dense_weights,
                                                  yprime, rows, n, k, stream, splits);

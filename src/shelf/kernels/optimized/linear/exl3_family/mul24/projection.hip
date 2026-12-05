@@ -104,7 +104,7 @@ group_gemm(PlamoExl3ProjectionGroup args) {
         const auto p = args.p[i];
         const uint32_t blocks = p.n / 64u * rb, total = blocks * p.splits;
         if (tile < total) {
-            group_body<B, MT, PIPE, 4, false, false, false, Half>(
+            group_body<B, MT, PIPE, 4, false, false, (B == 4 && !Half), Half>(
                 p.codes, p.scales, args.k, args.scale_stride_bytes / 4u,
                 reinterpret_cast<const uint32_t *>(p.trellis), p.yprime, args.rows, nullptr, p.n, args.k,
                 (args.k / 128u + p.splits - 1u) / p.splits, rb, tile % blocks, tile / blocks);

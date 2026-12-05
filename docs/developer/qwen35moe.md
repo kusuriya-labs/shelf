@@ -712,6 +712,15 @@ Qwen3.5 / 3.6 MoE EXL3-INT8 の単一リクエスト・単一行 AR decode（`ac
 - **層間と最終段**: 出力射影直後の BF16 残差加算と pre-MoE RMSNorm を単一起動（`launch_moe_hybrid_residual_norm`）にし、Persistent-M1 のルーティング・共有 expert・最終加算は変更しない。最終段は 2048 幅の gather・final RMSNorm・6 bpw `lm_head` 入力回転を統合する（既存 GEMM の split-K と加算順は不変）。
 - **フォールバック条件**: 形状・dtype・BF16 KV・ワークスペース非重複の条件を満たさない場合、または prefill・投機 verify・複数行・TP・ダンプ / デバッグ指定時は既存経路へ戻る。計測・検証記録は [../research/20261201/issue65_qwen36_ar_fusion_fast.md](../research/20261201/issue65_qwen36_ar_fusion_fast.md) を参照。
 
+## 6-4. EXL3-INT8 少数行（`tokens <= 16`）grouped MoE 融合
+
+投機 verify などの少数トークン・複数行経路（`actual_rows` が `1..16`）では、routed expert の grouped EXL3-INT8 射影および `SWIGLU` を以下の契約で融合・簡素化する。
+
+- **`gate` + `up` + `SWIGLU` 単一起動融合**: `optimized_dispatch.hip` の `LINEAR_EXL3_INT8_GROUPED` 分岐から `try_launch_moe_grouped_gate_up_swiglu`（matcher `moe_grouped_gate_up_swiglu::match`、`launch_exl3_mul24_grouped_gate_up_swiglu` / `gemm_mul24_grouped_kernel_gate_up_swiglu`）を呼び出し、連続する `gate`・`up` の `LINEAR_EXL3_INT8_GROUPED` と後続 `SWIGLU` を 1 カーネル（`n_tiles = 1`・`kGroups = 1`）へ統合する。512 スレッドのブロック内の 16 warp を 8 warp ずつ `gate` / `up` へ割り当て、共有 `xbuf` / `out_bf16` の LDS union 上で各行列の `suh` + FWHT128 + INT8 量子化入力回転を並列 warp により 1 回ずつ実行し、中間 BF16 を VRAM へ書かずにレジスタ上で SwiGLU（`sd.flags != 0` 時は BF16 中間丸めを一致）を適用して `act_output`（`GROUPED_ROWS`）へ直接書き出す。
+- **成立条件・フォールバック**: `actual_rows` が `1..16`、両重みが一様レート（`rate_x2` = 6 または 8、`exl3_rate_blocks() == nullptr`）・`EXL3_MUL24_INT8_W8A8_F32_BF16`・両重みとも `nmajor == 0`・`k`/`n` の 128 整列、`TOKEN_ROWS` 入力、`up` 出力の単一消費者、`gate`/`up` 出力の `WORKSPACE`/`WORKSPACE_VIEW` 配置および出力と入力非重複、さらにダンプ / 同期 / トレース / layer override 無効を満たす場合にのみ融合する。いずれかの条件を外れる場合は、通常の `try_launch_moe_grouped_exl3` へ戻る。
+- **`down` 射影および `kGroups = 1` 化**: `tokens <= 16` では各 expert が 1 トークン当たり最大 1 回しか選ばれないため、`group_rows[g] <= 16`（expert 当たり最大 1 グループ）となる。このため通常経路および `down` 射影では `expert_group_begin` を `nullptr` として `kGroups = 1` を選択し、事前回転（`moe_pre_rotate_plane`）は割り当て総数 `tokens * top_k >= 128` のみで有効化する。
+- **`SWIGLU` スキップと重複起動防止契約**: `optimized_dispatch.hip` の `KernelId::SWIGLU` 分岐は `try_launch_swiglu_moe_down` の戻り値に対して `OptimizedLaunchKind::NotApplicable` 以外（`Launched` と `Skipped` の双方）で後続 `elementwise_dispatch` をスキップする。`moe_find_swiglu_producer` は `moe_b1_gate_up` と `moe_grouped_gate_up_swiglu` の双方を融合済みとして除外し、`try_launch_moe_grouped_exl3` は事前回転なし経路での重複 `launch_swiglu_bf16` 起動を行わない。設計判断と検証記録は [../research/20261204/qwen36_exl3_verify_moe_fusion.md](../research/20261204/qwen36_exl3_verify_moe_fusion.md) を参照。
+
 ## 7. test contract
 
 | test | label | 固定する内容 |
@@ -734,6 +743,7 @@ Qwen3.5 / 3.6 MoE EXL3-INT8 の単一リクエスト・単一行 AR decode（`ac
 | `test_moe_layer_e2e` | `gpu1;required` | 1 MoE layer 全体（router → plan → 量子化 → grouped w13 → swiglu → 量子化 → grouped w2 → combine）が HF `Qwen3_5MoeSparseMoeBlock` の f64 参照と、段ごと / routed / 層合計の各 gate で一致。device router の選択は HF と完全一致、Shelf の codec が fixture payload を再現 |
 | `test_qwen35moe_tp_execution` | `gpu2;optional` | 合成 MoE checkpoint を 2 device で TP=2 実行し、TP=1 と同じ greedy token になること（rank 双方）、全 expert を保持したまま各 expert の gate/up rows と down cols が半幅・shared expert が半幅・KV pool が半分の kv heads・router は全 expert 数を持つこと、hidden / logits 行が TP=1 と 5 % 以内、barrier 後の logits が rank 間で bit 一致すること |
 | `test_qwen35moe_rows_parity` | `gpu1;required` | 同じ prompt を executor で違う batch 行数の walk（1 行ずつ / 4+4 / 2x4 / 8 / 3+5 / 1+7 / 2+6 / 5+3 / 3+3+2 / 1+1+6 / 4+1x4 / 1x4+4）で forward し、token 行ごとの hidden が 1 行 walk と一致すること（forward の batch 行数非依存）。GDN 層を含む fixture と全 layer full attention の fixture の両方で行う。combine が shared gate 平面の row stride を仮定すると 2 行目以降の shared expert が落ちてこの一致が壊れる |
+| `test_exl3_mul24_grouped` | `gpu1;required` | grouped EXL3-INT8 mul24（1〜8 bpw・`half`・`heat_alloc`・`nmajor`・`token_rows`・`group_row_base` 分割・pair-K）および融合 `launch_exl3_mul24_grouped_gate_up_swiglu`（`n_tiles` 1/2・3/4 bpw・`bf16_intermediate` 有無・`group_row_base`・`token_rows`）が CPU 参照および分離 `gate + up + launch_swiglu_bf16` と一致し、padding 行を破壊しないこと |
 
 `test_moe_layer_e2e` が読む合成 fixture は `tests/fixtures/qwen35moe/`（commit 済み、
 torch 不要で読むだけ）で、再生成は

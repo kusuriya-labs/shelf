@@ -521,6 +521,193 @@ bool run_split_case(uint32_t seed) {
     return exact;
 }
 
+bool run_gate_up_swiglu_case(const char* name, uint32_t experts, uint32_t k, uint32_t n,
+                             uint32_t bits, uint32_t n_tiles, bool token_rows,
+                             bool use_group_row_base, bool bf16_intermediate,
+                             const std::vector<Group>& groups, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const uint64_t kt = k / 16u;
+    const uint64_t nt = n / 16u;
+    const uint64_t trellis_words = kt * nt * 16u * bits;
+    const uint32_t group_count = static_cast<uint32_t>(groups.size());
+    const uint32_t plane_rows = group_count * kRowTile;
+
+    std::vector<uint16_t> t_gate(static_cast<size_t>(experts) * trellis_words),
+        t_up(static_cast<size_t>(experts) * trellis_words);
+    std::vector<uint16_t> suh_gate(static_cast<size_t>(experts) * k),
+        suh_up(static_cast<size_t>(experts) * k);
+    std::vector<uint16_t> svh_gate(static_cast<size_t>(experts) * n),
+        svh_up(static_cast<size_t>(experts) * n);
+    for (auto& w : t_gate) w = static_cast<uint16_t>(rng());
+    for (auto& w : t_up) w = static_cast<uint16_t>(rng());
+    for (auto& s : suh_gate) s = f16_bits((rng() & 1u) ? 1.0f : -1.0f);
+    for (auto& s : suh_up) s = f16_bits((rng() & 1u) ? 1.0f : -1.0f);
+    for (auto& s : svh_gate) s = f16_bits(0.5f + std::fabs(nd(rng)));
+    for (auto& s : svh_up) s = f16_bits(0.5f + std::fabs(nd(rng)));
+
+    std::vector<uint16_t> input(static_cast<size_t>(plane_rows) * k);
+    for (auto& v : input) v = shelf::f32_to_bf16_rne(nd(rng));
+
+    std::vector<int32_t> row_token(plane_rows, -1);
+    std::vector<uint32_t> group_expert(group_count), group_rows(group_count),
+        group_row_base(group_count);
+    std::vector<uint32_t> perm(plane_rows);
+    for (uint32_t i = 0; i < plane_rows; ++i) perm[i] = i;
+    std::shuffle(perm.begin(), perm.end(), rng);
+    for (uint32_t g = 0; g < group_count; ++g) {
+        group_expert[g] = groups[g].expert;
+        group_rows[g] = groups[g].rows;
+        group_row_base[g] = g;
+        for (uint32_t r = 0; r < group_rows[g]; ++r) {
+            row_token[g * kRowTile + r] = static_cast<int32_t>(perm[g * kRowTile + r]);
+        }
+    }
+
+    const size_t act_bytes = static_cast<size_t>(plane_rows) * n * 2u;
+    Dev<uint16_t> d_tg(t_gate.size()), d_tu(t_up.size()), d_sg(suh_gate.size()),
+        d_su(suh_up.size()), d_vg(svh_gate.size()), d_vu(svh_up.size()), d_in(input.size());
+    Dev<uint32_t> d_ge(group_count), d_gr(group_count), d_gb(group_count), d_gc(1);
+    Dev<int32_t> d_rt(row_token.size());
+    Dev<uint8_t> d_gate_out(act_bytes), d_up_out(act_bytes), d_ref_act(act_bytes),
+        d_fused_act(act_bytes);
+
+    HIP_OK(hipMemcpy(d_tg.p, t_gate.data(), t_gate.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_tu.p, t_up.data(), t_up.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_sg.p, suh_gate.data(), suh_gate.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_su.p, suh_up.data(), suh_up.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_vg.p, svh_gate.data(), svh_gate.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_vu.p, svh_up.data(), svh_up.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_in.p, input.data(), input.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_ge.p, group_expert.data(), group_count * 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gr.p, group_rows.data(), group_count * 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gb.p, group_row_base.data(), group_count * 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gc.p, &group_count, 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_rt.p, row_token.data(), row_token.size() * 4u, hipMemcpyHostToDevice));
+
+    kernel::Exl3GroupedArgs ref_gate;
+    ref_gate.trellis = d_tg.p;
+    ref_gate.suh = d_sg.p;
+    ref_gate.svh = d_vg.p;
+    ref_gate.input = d_in.p;
+    ref_gate.output = d_gate_out.p;
+    ref_gate.out_features = n;
+    ref_gate.k = k;
+    ref_gate.input_row_stride = k;
+    ref_gate.output_row_stride = n;
+    ref_gate.output_dtype = 0u;
+    ref_gate.ka = bits;
+    ref_gate.half = 0u;
+    ref_gate.trellis_batch_stride = static_cast<uint64_t>(trellis_words) * 2u;
+    ref_gate.suh_batch_stride = static_cast<uint64_t>(k) * 2u;
+    ref_gate.svh_batch_stride = static_cast<uint64_t>(n) * 2u;
+    ref_gate.group_expert = d_ge.p;
+    ref_gate.group_rows = d_gr.p;
+    ref_gate.group_count = d_gc.p;
+    ref_gate.group_row_base = use_group_row_base ? d_gb.p : nullptr;
+    ref_gate.row_token = token_rows ? d_rt.p : nullptr;
+    ref_gate.group_capacity = group_count;
+
+    kernel::Exl3GroupedArgs ref_up = ref_gate;
+    ref_up.trellis = d_tu.p;
+    ref_up.suh = d_su.p;
+    ref_up.svh = d_vu.p;
+    ref_up.output = d_up_out.p;
+
+    HIP_OK(hipMemset(d_gate_out.p, 0xFF, act_bytes));
+    HIP_OK(hipMemset(d_up_out.p, 0xFF, act_bytes));
+    HIP_OK(hipMemset(d_ref_act.p, 0xFF, act_bytes));
+    HIP_OK(hipMemset(d_fused_act.p, 0xFF, act_bytes));
+
+    HIP_OK(kernel::launch_gemm_exl3_int8_grouped(ref_gate, nullptr));
+    HIP_OK(kernel::launch_gemm_exl3_int8_grouped(ref_up, nullptr));
+    HIP_OK(kernel::launch_swiglu_bf16(
+        reinterpret_cast<const shelf::bf16_t*>(d_gate_out.p), n,
+        reinterpret_cast<const shelf::bf16_t*>(d_up_out.p), n,
+        reinterpret_cast<shelf::bf16_t*>(d_ref_act.p), n,
+        plane_rows, n, nullptr, bf16_intermediate));
+
+    kernel::Exl3GemmArgs fused_gate;
+    fused_gate.trellis = d_tg.p;
+    fused_gate.suh = d_sg.p;
+    fused_gate.svh = d_vg.p;
+    fused_gate.input = d_in.p;
+    fused_gate.out_features = n;
+    fused_gate.k = k;
+    fused_gate.input_row_stride = k;
+    fused_gate.output_row_stride = n;
+    fused_gate.output_dtype = 0u;
+    fused_gate.ka = bits;
+    fused_gate.half = 0u;
+    fused_gate.trellis_batch_stride = static_cast<uint64_t>(trellis_words) * 2u;
+    fused_gate.suh_batch_stride = static_cast<uint64_t>(k) * 2u;
+    fused_gate.svh_batch_stride = static_cast<uint64_t>(n) * 2u;
+    fused_gate.group_expert = d_ge.p;
+    fused_gate.group_rows = d_gr.p;
+    fused_gate.group_count = d_gc.p;
+    fused_gate.group_row_base = use_group_row_base ? d_gb.p : nullptr;
+    fused_gate.row_token = token_rows ? d_rt.p : nullptr;
+
+    kernel::Exl3GemmArgs fused_up = fused_gate;
+    fused_up.trellis = d_tu.p;
+    fused_up.suh = d_su.p;
+    fused_up.svh = d_vu.p;
+
+    auto launch_fused = [&]() {
+        return kernel::launch_exl3_mul24_grouped_gate_up_swiglu(
+            fused_gate, fused_up, d_fused_act.p, n, bf16_intermediate ? 1u : 0u,
+            group_count, n_tiles, nullptr);
+    };
+    for (auto* weight : {&fused_gate, &fused_up}) {
+        weight->nmajor = true;
+        if (launch_fused() != hipErrorNotSupported) return false;
+        weight->nmajor = false;
+    }
+    HIP_OK(launch_fused());
+    HIP_OK(hipDeviceSynchronize());
+
+    std::vector<uint8_t> ref_bytes(act_bytes), fused_bytes(act_bytes);
+    HIP_OK(hipMemcpy(ref_bytes.data(), d_ref_act.p, act_bytes, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(fused_bytes.data(), d_fused_act.p, act_bytes, hipMemcpyDeviceToHost));
+
+    std::vector<uint8_t> row_written(plane_rows, 0);
+    for (uint32_t g = 0; g < group_count; ++g) {
+        const uint32_t base_row = (use_group_row_base ? group_row_base[g] : g) * kRowTile;
+        for (uint32_t r = 0; r < group_rows[g]; ++r) {
+            row_written[base_row + r] = 1;
+        }
+    }
+
+    size_t untouched_bad = 0;
+    size_t diff_elems = 0;
+    double max_err = 0.0;
+    for (uint32_t row = 0; row < plane_rows; ++row) {
+        const size_t row_off = static_cast<size_t>(row) * n * 2u;
+        if (!row_written[row]) {
+            for (size_t b = 0; b < static_cast<size_t>(n) * 2u; ++b) {
+                if (fused_bytes[row_off + b] != 0xFFu) ++untouched_bad;
+            }
+            continue;
+        }
+        for (uint32_t col = 0; col < n; ++col) {
+            uint16_t rb, fb;
+            std::memcpy(&rb, &ref_bytes[row_off + static_cast<size_t>(col) * 2u], 2u);
+            std::memcpy(&fb, &fused_bytes[row_off + static_cast<size_t>(col) * 2u], 2u);
+            if (rb != fb) ++diff_elems;
+            const float rf = bf16_to_f32(rb);
+            const float ff = bf16_to_f32(fb);
+            max_err = std::max(max_err, static_cast<double>(std::fabs(rf - ff)));
+        }
+    }
+
+    const bool ok = untouched_bad == 0 && diff_elems == 0;
+    std::printf("%s: k=%u n=%u bits=%u nt=%u tok=%d grb=%d bf16=%d diff=%zu max_err=%.6g untouched=%zu %s\n",
+                name, k, n, bits, n_tiles, token_rows ? 1 : 0, use_group_row_base ? 1 : 0,
+                bf16_intermediate ? 1 : 0, diff_elems, max_err, untouched_bad,
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -561,6 +748,11 @@ int main() {
     run({"pair-k11-nt2", 2, 1408, 1024, 3, {{0, 16}, {0, 16}, {0, 16}, {0, 9}, {1, 2}},
          true, true, false});
     if (!run_split_case(seed++)) ++failed;
+    const std::vector<Group> q36_verify = {{0, 1}, {1, 1}, {2, 2}, {3, 0}, {4, 3}, {5, 1}};
+    if (!run_gate_up_swiglu_case("gu-swiglu-nt1-b4-bf16", 6, 2048, 512, 4, 1, true, true, true, q36_verify, seed++)) ++failed;
+    if (!run_gate_up_swiglu_case("gu-swiglu-nt2-b4-bf16", 6, 2048, 512, 4, 2, true, true, true, q36_verify, seed++)) ++failed;
+    if (!run_gate_up_swiglu_case("gu-swiglu-nt1-b3-bf16", 6, 256, 512, 3, 1, false, false, true, q36_verify, seed++)) ++failed;
+    if (!run_gate_up_swiglu_case("gu-swiglu-nt2-b3-f32", 6, 1152, 512, 3, 2, true, true, false, q36_verify, seed++)) ++failed;
     if (failed != 0) {
         std::printf("FAILED: %d case(s)\n", failed);
         return 1;

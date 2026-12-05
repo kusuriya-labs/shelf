@@ -3,7 +3,7 @@
 
 namespace {
 template <int Bits, int Tiles, bool Pipe = false, bool ShufflePrev = false>
-__global__ void batch(const int8_t *codes, const float *scales, const uint32_t *weight, float *partial,
+__global__ __launch_bounds__(128) void batch(const int8_t *codes, const float *scales, const uint32_t *weight, float *partial,
                       int rows, int k, int n, int blocks) {
     shelf::kernel::exl3_detail::mul24::group_body<Bits, Tiles, Pipe, 4, false, true, ShufflePrev>(
         codes, scales, k, k / 128, weight, partial, rows, nullptr, n, k, (k / 128 + gridDim.z - 1) / gridDim.z,
