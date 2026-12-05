@@ -25,6 +25,15 @@ Status bad(const char* msg) {
     return Status::invalid_state(msg, __FILE__, __LINE__);
 }
 
+uint32_t qsa_active_block_limit(const ::shelf::kernel::QsaSelectBatchArgs& args,
+                                const HostExecutionContext& ctx,
+                                uint32_t tile_max_seq_len) {
+    uint32_t max_vis = ctx.capturing_graph ? ctx.spec.max_visible_tokens : tile_max_seq_len;
+    if (max_vis == 0u) max_vis = ctx.spec.max_visible_tokens;
+    return ::shelf::execution::qsa_active_block_limit(
+        args.blocks, args.compress_ratio, max_vis, ctx.capturing_graph);
+}
+
 const ::shelf::runtime::StateBinding* find_state_binding(const Program& program,
                                                          uint32_t descriptor_slot) {
     if (descriptor_slot == 0u) return nullptr;
@@ -272,12 +281,15 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                     : ::shelf::kernel::kQsaScoreRowTile;
                 Slice slices[kMaxSlices];
                 uint32_t slice_count = 0u;
+                uint32_t tile_max_seq_len = 0u;
                 for (uint32_t i = 0u; i < req_count; ++i) {
                     const auto& req = reqs[i];
                     const uint32_t begin = std::max(req.row_begin, rc);
                     const uint32_t end = std::min(req.row_begin + req.row_count, rc + rc_rows);
                     if (end <= begin) continue;
                     slices[slice_count++] = Slice{begin, end - begin, 0u};
+                    if (req.sequence_length > tile_max_seq_len)
+                        tile_max_seq_len = req.sequence_length;
                 }
                 (void)0;
                 if (slice_count == 0u) {
@@ -325,14 +337,13 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                         ::shelf::kernel::kQsaScoreRowsPerCta;
                     if (groups > max_row_groups) max_row_groups = groups;
                 }
-                // The block windows cover the pool capacity, not the current visible
-                // blocks: a captured decode graph replays the same grid every step and the
-                // kernels clamp per request from the device descriptor / position.
-                for (uint32_t bt = 0u; bt < args.blocks;
+                const uint32_t active_blocks =
+                    qsa_active_block_limit(args, ctx, tile_max_seq_len);
+                for (uint32_t bt = 0u; bt < active_blocks;
                      bt += ::shelf::kernel::kQsaScoreBlockTile) {
                     const uint32_t tile_blocks =
-                        args.blocks - bt < ::shelf::kernel::kQsaScoreBlockTile
-                            ? args.blocks - bt
+                        active_blocks - bt < ::shelf::kernel::kQsaScoreBlockTile
+                            ? active_blocks - bt
                             : ::shelf::kernel::kQsaScoreBlockTile;
                     const uint32_t max_block_tiles =
                         (tile_blocks + block_tile - 1u) / block_tile;
@@ -391,7 +402,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                     ta.mask_row_bytes = args.mask_row_bytes;
                     ta.selected_row_stride = args.selected_row_stride;
                     ta.first = bt == 0u ? 1u : 0u;
-                    ta.last = bt + tile_blocks >= args.blocks ? 1u : 0u;
+                    ta.last = bt + tile_blocks >= active_blocks ? 1u : 0u;
                     const hipError_t error =
                         ::shelf::kernel::launch_qsa_topk(ta, stream);
                     if (error != hipSuccess)

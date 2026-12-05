@@ -243,6 +243,15 @@ Status execute_program(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+bool tp_graph_dispatch_signature(
+    const ::shelf::runtime::Program& program,
+    HostExecutionContext& ctx,
+    uint32_t& out);
+
+TpSegmentGraphKey tp_segment_graph_key(
+    const ::shelf::runtime::Program& program,
+    HostExecutionContext& ctx);
+
 // Prepare the device state a program run starts from. The plan scratch of a grouped expert
 // FFN is accumulated into by the router, so a run has to start from zeros; the scan then
 // leaves the counters zero, which is what lets every layer of one run share a single scratch.

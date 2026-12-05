@@ -1298,11 +1298,11 @@ Result<PendingBatch> submit_co_batch(
     const bool single_verify_graph =
         R == 1u && (dflash_target || N <= 64u);
     const bool multi_verify_graph =
-        options.use_verify_graph && !dflash_target && R >= 1u && R <= 8u && N <= 64u;
+        options.use_verify_graph && !dflash_target && R >= 1u && R <= 16u && N <= 64u;
     const bool prefill_graph =
         options.use_verify_graph && !dflash_target &&
         exec_role == ::shelf::runtime::ExecutionRole::Prefill &&
-        R >= 1u && R <= 8u && N <= 64u && prep.num_stochastic_outputs == 0u;
+        R >= 1u && R <= 16u && N <= 64u && prep.num_stochastic_outputs == 0u;
     const bool verify_graph = verify_graph_enabled &&
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         (single_verify_graph || multi_verify_graph) &&
@@ -1548,7 +1548,7 @@ Result<PendingBatch> submit_co_batch(
         (plamo ? (plamo_graph_enabled && R == 1u && N == 1u &&
                   max_visible_tokens <= ::shelf::kernel::kPlamo3MaxVisible &&
                   exec_role == ::shelf::runtime::ExecutionRole::Decode)
-               : (((R >= 1u && R <= 8u && N == R &&
+               : (((R >= 1u && R <= 16u && N == R &&
                     exec_role == ::shelf::runtime::ExecutionRole::Decode) ||
                    verify_graph || prefill_graph))) &&
         executor.tp_schedules.empty() &&
@@ -1569,6 +1569,7 @@ Result<PendingBatch> submit_co_batch(
         ctx_src = executor.host_ctx_graph_staging;
     };
     uint32_t attention_plan_key = 0u;
+    uint32_t graph_qsa_window_count = 0u;
     bool graph_active = graph_eligible;
     if (graph_active) {
         const bool attn_use_prefill =
@@ -1580,6 +1581,14 @@ Result<PendingBatch> submit_co_batch(
                 options.mask_all_ones,
                 attention_plan_key))
             graph_active = false;
+        if (graph_active && max_visible_tokens != 0u) {
+            for (const ::shelf::runtime::DispatchBinding& binding : program->dispatches) {
+                if (binding.kernel_id != ::shelf::runtime::KernelId::QSA_SELECT) continue;
+                graph_qsa_window_count = ::shelf::execution::qsa_active_window_count(
+                    binding.flags, static_cast<uint32_t>(binding.scalar_b), max_visible_tokens);
+                break;
+            }
+        }
     }
     const bool graph_plamo_megakernel =
         plamo && ::shelf::execution::plamo3_megakernel_eligible(ctx);
@@ -1781,6 +1790,7 @@ Result<PendingBatch> submit_co_batch(
                     s.num_stochastic == prep.num_stochastic_outputs &&
                     s.sampling_top_k == sampling_top_k &&
                     s.attention_plan_key == attention_plan_key &&
+                    s.qsa_window_count == graph_qsa_window_count &&
                     s.plamo_megakernel == graph_plamo_megakernel &&
                     s.qwen4_35b_megakernel == graph_qwen4_35b_megakernel &&
                     (!graph_qwen4_35b_megakernel ||
@@ -1926,6 +1936,7 @@ Result<PendingBatch> submit_co_batch(
                             gslot->num_stochastic = prep.num_stochastic_outputs;
                             gslot->sampling_top_k = sampling_top_k;
                             gslot->attention_plan_key = attention_plan_key;
+                            gslot->qsa_window_count = graph_qsa_window_count;
                             gslot->plamo_megakernel = graph_plamo_megakernel;
                             gslot->qwen4_35b_megakernel = graph_qwen4_35b_megakernel;
                             gslot->qwen4_35b_program_fingerprint =

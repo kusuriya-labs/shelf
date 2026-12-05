@@ -11,6 +11,7 @@ namespace shelf::kernel {
 inline constexpr uint32_t kQsaSparseHeadDim = 256u;
 inline constexpr uint32_t kQsaSparseBlockTokens = 4u;
 inline constexpr uint32_t kQsaSparseQPerKv = 6u;
+inline constexpr uint32_t kQsaSparseQPerKvOct = 8u;
 inline constexpr uint32_t kQsaSparseQPerKvWide = 12u;
 
 uint64_t qsa_sparse_partial_bytes(uint32_t rows, uint32_t kv_heads, uint32_t splits,

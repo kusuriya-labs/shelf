@@ -123,7 +123,7 @@ GPU は coherent な mapped 領域へ system-scope release で通知し、CPU �
 
 grouped カーネルは N-major 順を 3bit・4bit 専用のテンプレート実体で読む。canonical 順の実体は CPU 併用の追加前と同じコードになる。combine の加算順序は従来経路と異なる。CPU 側の FFN は R9700 とビット単位で一致するが、ホット側の後にコールド側の FP32 合計を 1 回で足すため、logits は従来経路と一致しない。
 
-AVX2 スレッドプールと Doorbell 領域は executor ごとに保持する。CPU 併用・非併用を問わず PLE 付き executor でも Decode（`1 <= R == N <= 8`）と Verify の HIP Graph キャプチャが有効であり、外部入力ポインタやバッファ切り替え時は `GraphCacheSlot` 無効化と `DispatchStagingPool` の外部ポインタ再同期を行う。PLE 行の gather はホスト処理なので、キャプチャ外で毎ステップ pinned staging へ書き、H2D コピーだけを Graph に入れる。値のトレースと中間活性の差し替えでは、GPU が両平面を計算して各中間値を実体化する。
+AVX2 スレッドプールと Doorbell 領域は executor ごとに保持する。CPU 併用・非併用を問わず PLE 付き executor でも Decode（`1 <= R == N <= 16`）と Verify の HIP Graph キャプチャが有効であり、外部入力ポインタやバッファ切り替え時は `GraphCacheSlot` 無効化と `DispatchStagingPool` の外部ポインタ再同期を行う。PLE 行の gather はホスト処理なので、キャプチャ外で毎ステップ pinned staging へ書き、H2D コピーだけを Graph に入れる。値のトレースと中間活性の差し替えでは、GPU が両平面を計算して各中間値を実体化する。
 
 ## 3. TP の contract
 
@@ -355,8 +355,10 @@ expert offload の E2E（TP=2）:
   - `num_hidden_layers=40`（3:1 GDN 30 層 + QSA 10 層）、`hidden_size=2048`、`num_experts=256`、`num_experts_per_tok=8`、`moe_intermediate_size=512`、`shared_expert_intermediate_size=512`、`num_attention_heads=16`、`num_key_value_heads=2`、`head_dim=256`、`linear_num_key_heads=16`、`linear_num_value_heads=32`、`linear_key_head_dim=128`、`linear_value_head_dim=128`、`hc_count=4`、`hc_lowrank=256`、`indexer_budget=2048`、`indexer_compress_ratio=4`、`indexer_head_dim=128`、`indexer_kv_heads=1`、`indexer_n_heads=4`、`vocab_size=248320`、`max_position_embeddings=1048576`、`output_gate_type="sigmoid"`、`mrope_section=[11,11,10]` を受理する。
 - **PLE `head_dim` の一般化（`128` / `160` 対応）**:
   - `Qwen4-35B-A3B` は `ple_layer_ids=[2]`（`layers.1.ple.*`）、`ngram_size=3`、`heads_per_ngram=8`、`ple_embed_dim=2048`、`split_ngram_parts=128` を持ち、`ple.head_dim = 2048 / ((3 - 1) * 8) = 128` となる。共通層 `src/shelf/models/qwen4/model/config.cpp`（および `ple_geometry.cpp`）と `PleTable` が任意の `ple.head_dim`（`128` / `160` を含む）に対応する。
-- **ROTG4 1M コンテキスト契約**:
+- **ROTG4 1M コンテキスト契約と QSA 疎アテンション最適化**:
   - `PagedAttentionSelector` は ROTG4 KV（`F32` 出力、`head_dim=256`、`page_tokens=16`）について `(q_heads=16, kv_heads=2)` および `(q_heads=8, kv_heads=1)` の両方で `max_visible_tokens = 1048576` まで `Optimized` 実装を選択する。
+  - `qsa_sparse.hip`（`launch_qsa_sparse_attention_rotg4`）は `QPerKv=8`（`kHeadsPerWarpFor<8>=2`）および直交 ROTG4 変換（token ごとの WHT を廃止し、`q` 事前変換 + 累積後 `acc` 逆変換のみを実行）に対応し、`paged_attention_dispatch.hip` は QSA decode 領域で `PhysicalPagedAttentionVariant::QsaSparseRotG4Compact` + `QsaReduce` を使用する（tree verify は `QsaSparseRotG4` を維持）。
+  - `qsa_dispatch.hip` のタイブレーク付き Top-K ブロック選択は `bt` ウィンドウ走査を有効可視ブロック範囲（`!capturing_graph` 時は厳密上限、`capturing_graph` 時は 8192-block 単位の `GraphCacheSlot::qsa_window_count` バケット）へ制限する。
 - **B=1 Decode Megakernel（`gfx1201`）**:
   - 実装は `include/shelf/kernels/fused/qwen4_35b/megakernel.h`・`src/shelf/kernels/fused/qwen4_35b/megakernel.hip` および `include/shelf/inference/execution/qwen4_35b_megakernel.h`・`src/shelf/inference/execution/qwen4_35b_megakernel.hip` に置き、`src/shelf/models/qwen4/model/megakernel_eligibility.cpp`（`qwen4_35b_megakernel_capable` が `ExecutorConfig::qwen4_35b_megakernel` を設定）を経て `src/shelf/runtime/executor.hip` の単一リクエスト decode 経路から呼ぶ。
   - 単一リクエスト・`B=1` decode（`actual_rows == 1`、`num_requests == 1`、`num_decode_requests == 1`、`cpu_moe == nullptr`、`TP=1`）で、`embed_tokens`（`BF16` または `Int8W32` / `int8_w32_fp16_g32` 直接 gather/dequantize）、40 層（PLE 注入 + 層ごとに `BF16` / `Int8W32` 混在可能な HyperConnection `input_mix_weight_{down,up}` 融合 + GDN / QSA + MoE 256E top-8 + shared expert）および final mixer（`BF16` / `Int8W32` 対応）を `128 CTA × 256 threads` の単一 `hipLaunchCooperativeKernel` に統合し、EXL3-INT8（動的 `RateBlock`、`BF16` フォールバック）および `BF16` / `ROTG4`（`k4v4` / `k5v4` + `Sink-16`）KV をサポートする。
@@ -364,12 +366,14 @@ expert offload の E2E（TP=2）:
   - 適用時は PLE 外部入力（`external_input_preparer`）を含む構成でもステップごとの H2D コピーと cooperative launch を HIP Graph にキャプチャして再利用できる。
   - `SHELF_QWEN4_35B_MEGAKERNEL=0` で標準経路に戻り、`SHELF_QWEN4_35B_MEGAKERNEL_DEBUG=1` で非適用理由を stderr へ出力する。
 
-- **Verify Megakernel（`gfx1201`）**:
-  - 実装は `src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip`（共通デバイス補助は `src/shelf/kernels/fused/qwen4_35b/detail/common_device.h`）に置き、`ExecutionRole::Verify`（`2 <= M <= 8`、`qwen4_35b_megakernel_capable`、単一リクエスト・`cpu_moe == nullptr`・`TP=1`・`defer_state_store=1u`）で `qwen4_35b_verify_megakernel_kernel`（`128 CTA × 256 threads`、`VGPR <= 168`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を単一 `hipLaunchCooperativeKernel` で起動する。DFlash2 用 `target_hidden_taps` 指定時もフォールバックせず、`M=1` Decode Megakernel と `M <= 8` Verify Megakernel の両カーネルが `MEAN_STREAMS` の 4-stream BF16 平均を `args.tap_outputs[tap_index]` へ書き出す（`ContinuousBatcher` 側も `verify_cap = min(kMaxBlockSize - 1, kQwen4_35bVerifyMaxM - 1) = 7` で `M <= 8` 範囲を維持する）。
-  - `BF16` / `Int8W32` 混在の HyperConnection を `hc_down + hc_up_mix` 融合で処理し、multi-token EXL3 事前量子化ダブルバッファ GEMM・MoE tail 分割・GDN compact log / spec conv history・QSA partial history・PLE conv history の記録を単一カーネル内に統合して HIP Graph キャプチャに対応する。`SHELF_QWEN4_35B_VERIFY_MEGAKERNEL=0` で無効化できる。
+- **Verify / BatchDecode Megakernel（`gfx1201`）**:
+  - 実装は `src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip`（共通デバイス補助 `run_qsa_core_batch<kKvDType>` 等は `src/shelf/kernels/fused/qwen4_35b/detail/common_device.h`、`kQwen4_35bVerifyMaxM = 16u`）に置き、`qwen4_35b_verify_megakernel_kernel`（`128 CTA × 256 threads`、`VGPR <= 168`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`、`LDS = 12960 B`）を単一 `hipLaunchCooperativeKernel` で起動する。
+  - `ROTG4` KV では **`2 <= M <= 16`**、`BF16` KV では単一リクエスト `ExecutionRole::Verify`（DFlash2 `--dflash2-drafts 7` 等）を **`2 <= M <= 8`**、継続バッチ `ExecutionRole::Decode`（`BatchDecode`、`SHELF_QWEN4_35B_BATCH_MEGAKERNEL=1` 既定）および複数リクエスト `ExecutionRole::Verify` を実測クロスオーバーに基づき **`2 <= M <= 7`**（`M >= 8` は並列分割数に優れる標準 HIP Graph 経路へ自動フォールバック）で適用し、`executor.hip` で `R <= 16` の HIP Graph キャプチャ・再利用に対応する。
+  - DFlash2 用 `target_hidden_taps` 指定時もフォールバックせず、`M=1` Decode Megakernel と `Verify` Megakernel の両カーネルが `MEAN_STREAMS` の 4-stream BF16 平均を `args.tap_outputs[tap_index]` へ書き出す（`ContinuousBatcher` 側も `verify_cap = min(kMaxBlockSize - 1, kQwen4_35bVerifyMaxM - 1, 7) = 7` で DFlash2 Verify 上限 `M <= 8` を維持する）。
+  - `BF16` / `Int8W32` 混在の HyperConnection を `hc_down + hc_up_mix` 融合で処理し、multi-token EXL3 事前量子化ダブルバッファ GEMM・MoE split-K・リクエスト単位 QSA run 解消（`run_count` / `qsa_batch_sel_blocks`）・spec history（GDN compact log / GDN・PLE conv history / QSA partial history、`ExecutionRole::Verify` のみ）を単一カーネル内に統合する。`SHELF_QWEN4_35B_VERIFY_MEGAKERNEL=0` / `SHELF_QWEN4_35B_BATCH_MEGAKERNEL=0` で個別に無効化できる。
 
 - **MTP（1 層、`mtp_num_hidden_layers=1`）**:
-  - 未指定時の `--mtp-drafts` は自動で `2` を選択する（`shelf-compute`・`shelf-server` ともに明示指定で上書き可能）。`defer_state_store=1u` + `gdn_history` conv 復元、device-side draft proposal 連鎖、`Verify Megakernel`（単一要求）、および深さ単位バッチ draft / Wavefront batch（複数要求）で動作する（[mtp.md](mtp.md)）。
+  - 未指定時の `--mtp-drafts` は自動で `2` を選択する（`shelf-compute`・`shelf-server` ともに明示指定で上書き可能）。`defer_state_store=1u` + `gdn_history` conv 復元、device-side draft proposal 連鎖、単一・複数要求 `Verify Megakernel`、および深さ単位バッチ draft / Wavefront batch（複数要求）で動作する（[mtp.md](mtp.md)）。
 
 検証コマンド:
 

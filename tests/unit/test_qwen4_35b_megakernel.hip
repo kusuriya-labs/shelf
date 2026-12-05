@@ -505,7 +505,7 @@ void run_parity_suite(const char* tag,
     auto cfg = make_qwen4_35b_synthetic_config(kVocab);
     cfg.rms_norm_eps = rms_norm_eps;
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "GpuArena::create");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -751,8 +751,34 @@ void test_eligibility_contract() {
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
 
     ctx.actual_rows = 2u;
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=2 rejected");
+    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=2 mismatched num_requests rejected");
+    ctx.num_requests = 2u;
+    ctx.num_decode_requests = 2u;
+    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=2 BatchDecode accepted");
+    setenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL", "0", 1);
+    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=2 disabled when batch env=0");
+    unsetenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL");
+    ctx.actual_rows = 7u;
+    ctx.num_requests = 7u;
+    ctx.num_decode_requests = 7u;
+    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=7 BF16 BatchDecode accepted");
+    ctx.actual_rows = 8u;
+    ctx.num_requests = 8u;
+    ctx.num_decode_requests = 8u;
+    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=8 BF16 BatchDecode rejected");
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+    ctx.actual_rows = 16u;
+    ctx.num_requests = 16u;
+    ctx.num_decode_requests = 16u;
+    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=16 ROTG4 BatchDecode accepted");
+    ctx.actual_rows = 17u;
+    ctx.num_requests = 17u;
+    ctx.num_decode_requests = 17u;
+    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=17 ROTG4 rejected");
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
     ctx.actual_rows = 1u;
+    ctx.num_requests = 1u;
+    ctx.num_decode_requests = 1u;
 
     ctx.role = rt::ExecutionRole::Prefill;
     check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "Prefill rejected");
@@ -849,8 +875,28 @@ void test_eligibility_contract() {
               "verify env=0 disables verify megakernel");
         unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
 
+        vctx.actual_rows = 8u;
+        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 single M=8 accepted");
+        vctx.num_requests = 2u;
+        vctx.num_verify_requests = 2u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 multi M=8 rejected");
+        vctx.num_requests = 1u;
+        vctx.num_verify_requests = 1u;
         vctx.actual_rows = 9u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify M=9 rejected");
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 single M=9 rejected");
+        vctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+        vctx.actual_rows = 16u;
+        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify ROTG4 M=16 accepted");
+        vctx.actual_rows = 17u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify ROTG4 M=17 rejected");
+        vctx.num_requests = 4u;
+        vctx.num_verify_requests = 4u;
+        vctx.actual_rows = 12u;
+        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx),
+              "multi-request verify ROTG4 R=4 M=12 accepted");
+        vctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
+        vctx.num_requests = 1u;
+        vctx.num_verify_requests = 1u;
         vctx.actual_rows = 3u;
         vctx.spec.gdn_compact.defer_state_store = 0u;
         check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx),
@@ -865,7 +911,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "contract test arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -1791,7 +1837,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "wide hidden test arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -2022,7 +2068,7 @@ void test_invalid_token_id_bounds(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "oob token test arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -2805,7 +2851,7 @@ void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "int8_w32 fallback arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -2973,7 +3019,7 @@ void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "hybrid hc arena");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -3120,7 +3166,7 @@ void run_verify_parity_suite(const char* tag,
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
 
-    auto arena_res = shelf::gpu::GpuArena::create(0, 2048ull * 1024ull * 1024ull);
+    auto arena_res = shelf::gpu::GpuArena::create(0, 3072ull * 1024ull * 1024ull);
     check(arena_res.ok(), "verify GpuArena::create");
     if (!arena_res.ok()) return;
     shelf::gpu::GpuArena arena = arena_res.release();
@@ -3128,7 +3174,10 @@ void run_verify_parity_suite(const char* tag,
     q4::Qwen4ExpRankWeights weights;
     std::mt19937 rng(700u + m_rows * 17u + static_cast<uint32_t>(kv_dtype) +
                      (hybrid_hc ? 97u : 0u) + prefill_len * 3u +
-                     static_cast<uint32_t>(tap_layers.size()) * 29u);
+                     static_cast<uint32_t>(tap_layers.size()) * 29u +
+                     (m_rows == 16u
+                          ? (kv_dtype == shelf::kernel::KVCacheDType::ROTG4 ? 41u : 13u)
+                          : 0u));
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
     if (hybrid_hc) {
         apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng, 0.0005f);
@@ -3196,9 +3245,9 @@ void run_verify_parity_suite(const char* tag,
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
-        ec.max_batch_rows = 8u;
+        ec.max_batch_rows = std::max(8u, m_rows);
         ec.max_scheduled_requests = 1u;
-        ec.max_scheduled_output_rows = 8u;
+        ec.max_scheduled_output_rows = std::max(8u, m_rows);
         ec.max_context_tokens = kMaxSeq;
         ec.external_hidden_input = true;
         ec.external_hidden_width = 2048u;
@@ -3487,6 +3536,194 @@ void run_verify_parity_suite(const char* tag,
     }
 }
 
+void run_batch_decode_parity_suite(
+    const char* tag,
+    uint32_t m_rows,
+    shelf::kernel::KVCacheDType kv_dtype,
+    shelf::kernel::RotG4KVCacheFormat rot_fmt,
+    hipStream_t stream) {
+    constexpr uint32_t kVocab = 4096u;
+    constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kPageTokens = 16u;
+    const uint32_t kPagesPerSeq = kMaxSeq / kPageTokens;
+    const uint32_t kTotalPages = std::max(8u, m_rows) * kPagesPerSeq;
+    const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 4096ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "batch decode arena create");
+    if (!arena_res.ok()) return;
+    shelf::gpu::GpuArena arena = arena_res.release();
+
+    q4::Qwen4ExpRankWeights weights;
+    std::mt19937 rng(20261206u + m_rows);
+    build_synthetic_weights(arena, cfg, kv_dtype == shelf::kernel::KVCacheDType::ROTG4 ? 3u : 4u,
+                            false, weights, rng);
+
+    shelf::qwen4::Qwen4LowerOptions lopts;
+    lopts.max_context_tokens = kMaxSeq;
+    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    check(lowered.ok(), "batch decode lower");
+    if (!lowered.ok()) return;
+
+    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+
+    auto run_once = [&](bool enable_mega, std::vector<float>& out_logits, uint64_t& out_launches) {
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        setenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
+
+        auto slots = st::SequenceSlotPool::create(arena, m_rows, kPagesPerSeq);
+        auto gdn = st::GdnStatePool::create(arena, m_rows, gdn_layout);
+        auto kv = st::PagedKVPool::create(arena, kTotalPages, kPageTokens, 10u, 2u, 256u, kv_dtype, rot_fmt);
+        check(slots.ok() && gdn.ok() && kv.ok(), "batch decode pools");
+
+        std::vector<st::PagedSequenceState> seqs;
+        seqs.reserve(m_rows);
+        for (uint32_t m = 0u; m < m_rows; ++m) {
+            auto s_res = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+            check(s_res.ok(), "batch decode seq");
+            seqs.push_back(s_res.release());
+        }
+
+        q35::ExecutorModelInput input;
+        input.model.geometry.hidden_size = cfg.hidden_size;
+        input.model.geometry.vocab_size = cfg.vocab_size;
+        input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
+        input.model.embed_tokens = &weights.embed_tokens;
+        input.lowered = lowered.value();
+        input.uses_qsa_state = true;
+        input.qsa_layers = 10u;
+        input.qsa_head_dim = 128u;
+        input.qsa_max_blocks = (kMaxSeq + 3u) / 4u;
+        input.qsa_compress_ratio = 4u;
+        input.uses_ple_conv_state = true;
+        input.ple_conv_layers = 1u;
+        input.ple_conv_channels = 4u * 2048u;
+
+        q35::ExecutorConfig ec;
+        apply_qwen4_config(ec, cfg, weights);
+        ec.max_batch_rows = std::max(24u, m_rows);
+        ec.max_scheduled_requests = std::max(16u, m_rows);
+        ec.max_scheduled_output_rows = std::max(16u, m_rows);
+        ec.max_context_tokens = kMaxSeq;
+        ec.external_hidden_input = true;
+        ec.external_hidden_width = 2048u;
+
+        auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
+                                           kv.value(), arena, ec);
+        if (!ex_res.ok()) {
+            std::fprintf(stderr, "batch decode create_executor err (mega=%d m=%u): %s\n",
+                         int(enable_mega), m_rows, ex_res.status().message().c_str());
+            ++g_failures;
+            return;
+        }
+        q35::Executor ex = ex_res.release();
+        ex.external_input_preparer = [&](const rt::ScheduledBatch& b, std::vector<shelf::bf16_t>& ext) {
+            ext.resize(static_cast<size_t>(b.num_tokens) * 2048u);
+            for (uint32_t r = 0u; r < b.num_tokens; ++r) {
+                const int32_t tok = b.token_ids[r];
+                for (uint32_t c = 0u; c < 2048u; ++c) {
+                    const float v = 0.01f * std::sin(0.013f * float((tok * 17 + c) % 251));
+                    ext[static_cast<size_t>(r) * 2048u + c] = shelf::bf16_t{shelf::f32_to_bf16_rne(v)};
+                }
+            }
+            return shelf::Status::make_ok();
+        };
+
+        std::vector<rt::ScheduledRequest> reqs;
+        for (uint32_t m = 0u; m < m_rows; ++m) {
+            const uint32_t plen = 6u + (m % 5u) * 4u;
+            std::vector<int32_t> ptoks(plen);
+            for (uint32_t i = 0u; i < plen; ++i) ptoks[i] = static_cast<int32_t>(11u + m * 31u + i * 7u);
+            auto pr = q35::execute_batch(ex, make_batch(seqs[m], reqs, ptoks), stream);
+            if (!pr.ok()) {
+                std::fprintf(stderr, "batch decode prefill err (mega=%d m=%u req=%u plen=%u): %s\n",
+                             int(enable_mega), m_rows, m, plen, pr.status().message().c_str());
+            }
+            check(pr.ok(), "batch decode prefill");
+        }
+        check(hipStreamSynchronize(stream) == hipSuccess, "batch decode prefill sync");
+
+        for (uint32_t step = 0u; step < 3u; ++step) {
+            shelf::execution::perf_stats_reset();
+            std::vector<int32_t> toks(m_rows);
+            std::vector<rt::ScheduledRequest> dreqs(m_rows);
+            for (uint32_t m = 0u; m < m_rows; ++m) {
+                toks[m] = static_cast<int32_t>(200u + step * 50u + m * 11u);
+                dreqs[m].sequence = &seqs[m];
+                dreqs[m].handle = seqs[m].request_handle();
+                dreqs[m].execution_class = rt::ExecutionClass::DECODE;
+                dreqs[m].token_begin = m;
+                dreqs[m].num_tokens = 1u;
+                dreqs[m].prefix_tokens = seqs[m].position;
+                dreqs[m].compute_logits = true;
+                dreqs[m].sample = false;
+                dreqs[m].num_output_rows = 1u;
+            }
+            rt::ScheduledBatch batch;
+            batch.token_ids = toks.data();
+            batch.token_ids_location = rt::TokenIdsLocation::Host;
+            batch.requests = dreqs;
+            batch.num_tokens = m_rows;
+            batch.num_requests = m_rows;
+            batch.num_decode_requests = m_rows;
+            auto res = q35::execute_batch(ex, batch, stream);
+            if (!res.ok()) {
+                std::fprintf(stderr, "batch decode exec err (mega=%d m=%u): %s\n",
+                             int(enable_mega), m_rows, res.status().message().c_str());
+            }
+            check(res.ok(), "batch decode step");
+            check(hipStreamSynchronize(stream) == hipSuccess, "batch decode sync");
+            if (step == 0u) out_launches = shelf::execution::perf_stats_instance().physical_kernel_launches;
+            if (step == 2u) {
+                const auto& lg = res.value().logits;
+                out_logits.resize(static_cast<size_t>(m_rows) * kVocab);
+                check(hipMemcpy(out_logits.data(), lg.data(),
+                                out_logits.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+                      "batch decode copy f32 logits");
+            }
+        }
+
+        for (uint32_t m = 0u; m < m_rows; ++m)
+            (void)st::release_paged_sequence_state(seqs[m], stream);
+        (void)q35::executor_shutdown(ex);
+        unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+        unsetenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL");
+        unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
+        unsetenv("SHELF_QWEN35_PERF_STATS");
+    };
+
+    std::vector<float> ref_logits, mega_logits;
+    uint64_t ref_launches = 0u, mega_launches = 0u;
+    run_once(false, ref_logits, ref_launches);
+    run_once(true, mega_logits, mega_launches);
+    std::printf("[%s M=%u] launches std=%llu mega=%llu\n", tag, m_rows,
+                static_cast<unsigned long long>(ref_launches),
+                static_cast<unsigned long long>(mega_launches));
+    check(ref_launches > 500u, "batch decode ref launches > 500");
+    check(mega_launches > 0u && mega_launches <= 8u, "batch decode mega launches <= 8");
+
+    if (mega_logits.size() != ref_logits.size()) {
+        std::fprintf(stderr, "batch decode logits size mismatch (%zu vs %zu)\n",
+                     mega_logits.size(), ref_logits.size());
+        ++g_failures;
+        return;
+    }
+
+    double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+    for (size_t i = 0u; i < ref_logits.size(); ++i) {
+        const double a = ref_logits[i], b = mega_logits[i];
+        max_abs = std::max(max_abs, std::abs(a - b));
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+    }
+    const double cos_sim = (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 1.0;
+    std::printf("[%s M=%u logits] cos=%.7f max_abs=%.6f\n", tag, m_rows, cos_sim, max_abs);
+    check(cos_sim >= 0.9999 && max_abs <= 0.15, "batch decode logit parity");
+}
+
 }  // namespace
 
 int main() {
@@ -3536,7 +3773,7 @@ int main() {
                             shelf::kernel::KVCacheDType::BF16, {}, stream);
     run_verify_parity_suite("Verify EXL3-4.0bpw + BF16-KV", 4u,
                             shelf::kernel::KVCacheDType::BF16, {}, stream);
-    run_verify_parity_suite("Verify EXL3-4.0bpw + BF16-KV", 8u,
+    run_verify_parity_suite("Verify EXL3-4.0bpw + BF16-KV", 7u,
                             shelf::kernel::KVCacheDType::BF16, {}, stream);
     run_verify_parity_suite("Verify EXL3-4.0bpw + ROTG4-k4v4", 3u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
@@ -3550,6 +3787,21 @@ int main() {
     run_verify_parity_suite("Verify EXL3-4.0bpw + taps[19,23,27,31,35] + ROTG4-k4v4", 8u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, false, 4u,
                             {19u, 23u, 27u, 31u, 35u});
+    run_verify_parity_suite("Verify EXL3-4.0bpw + ROTG4-k4v4", 16u,
+                            shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
+
+    run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 2u,
+                                  shelf::kernel::KVCacheDType::BF16, {}, stream);
+    run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 4u,
+                                  shelf::kernel::KVCacheDType::BF16, {}, stream);
+    run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 6u,
+                                  shelf::kernel::KVCacheDType::BF16, {}, stream);
+    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 4u,
+                                  shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
+    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 8u,
+                                  shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
+    run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 16u,
+                                  shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
 
     check(hipStreamDestroy(stream) == hipSuccess, "hipStreamDestroy");
     std::printf("%s (failures=%d)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

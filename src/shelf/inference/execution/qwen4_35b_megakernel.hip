@@ -1561,14 +1561,17 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
     const char* kernel_mode = std::getenv("SHELF_QWEN35_KERNEL_MODE");
     const bool kernel_mode_auto =
         kernel_mode == nullptr || kernel_mode[0] == '\0' || std::strcmp(kernel_mode, "auto") == 0;
-    const bool kv_ok =
-        ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) ||
+    const bool is_rotg4 =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4);
+    const bool kv_ok =
+        ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4;
+    const uint32_t max_multi_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 7u;
     const bool common_ok =
         !debug_block &&
         kernel_mode_auto &&
         env_default_on("SHELF_QWEN4_35B_MEGAKERNEL") &&
-        ctx.num_requests == 1u &&
+        ctx.num_requests >= 1u &&
+        ctx.num_requests <= kQwen4_35bVerifyMaxM &&
         ctx.num_prefill_requests == 0u &&
         ctx.splitk_tuning_rows == 0u &&
         !ctx.spec.tree_anc_offsets &&
@@ -1607,18 +1610,27 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
             ctx.spec.ple_conv_history.store != nullptr ||
             ctx.spec.ple_conv_history.rows != 0u;
         return !has_spec_history &&
-               ctx.actual_rows == 1u &&
-               ctx.num_decode_requests == 1u &&
+               ctx.actual_rows >= 1u &&
+               ctx.num_decode_requests == ctx.actual_rows &&
+               ctx.num_requests == ctx.actual_rows &&
                ctx.num_verify_requests == 0u &&
                ctx.attention_tuning_rows == 0u &&
-               qwen4_35b_megakernel_supported();
+               (ctx.actual_rows == 1u
+                    ? qwen4_35b_megakernel_supported()
+                    : (ctx.actual_rows <= max_multi_rows &&
+                       env_default_on("SHELF_QWEN4_35B_BATCH_MEGAKERNEL") &&
+                       qwen4_35b_verify_megakernel_supported()));
     }
     if (ctx.role == ExecutionRole::Verify) {
+        const uint32_t max_verify_rows =
+            is_rotg4 ? kQwen4_35bVerifyMaxM : (ctx.num_verify_requests == 1u ? 8u : 7u);
         return env_default_on("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL") &&
                ctx.actual_rows >= 2u &&
-               ctx.actual_rows <= kQwen4_35bVerifyMaxM &&
+               ctx.actual_rows <= max_verify_rows &&
                ctx.num_decode_requests == 0u &&
-               ctx.num_verify_requests == 1u &&
+               ctx.num_verify_requests >= 1u &&
+               ctx.num_verify_requests <= kQwen4_35bVerifyMaxM &&
+               ctx.num_requests == ctx.num_verify_requests &&
                (ctx.attention_tuning_rows == 0u || ctx.attention_tuning_rows == 1u) &&
                ctx.spec.gdn_compact.defer_state_store != 0u &&
                ctx.spec.gdn_compact.delta != nullptr &&
@@ -1723,7 +1735,8 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     }
 
     const bool is_verify = (ctx.role == ExecutionRole::Verify);
-    if (is_verify) {
+    const bool use_multi = is_verify || (ctx.actual_rows >= 2u);
+    if (use_multi) {
         Status v_st = ensure_qwen4_35b_verify_allocs(
             *ctx.qwen4_35b_cache, *entry, ctx.capturing_graph);
         if (!v_st.ok()) return v_st;
@@ -1808,11 +1821,13 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.mask_bytes = p.mask_bytes;
 
     args.ctrl = entry->dev_ctrl;
-    args.scratch = is_verify ? entry->dev_verify_scratch : entry->dev_scratch;
+    args.scratch = use_multi ? entry->dev_verify_scratch : entry->dev_scratch;
     args.error_word = ctx.error_word;
-    if (is_verify) {
+    if (use_multi) {
         args.rows = ctx.actual_rows;
         args.verify_ctrl = entry->dev_verify_ctrl;
+    }
+    if (is_verify) {
         args.ple_conv_history_store = ctx.spec.ple_conv_history.store;
         args.ple_conv_history_state_stride = ctx.spec.ple_conv_history.state_stride;
         args.ple_conv_history_rows = ctx.spec.ple_conv_history.rows;
@@ -1833,12 +1848,12 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
     }
 
-    const hipError_t err = is_verify
+    const hipError_t err = use_multi
         ? launch_qwen4_35b_verify_megakernel(args, stream)
         : launch_qwen4_35b_megakernel(args, stream);
     if (err != hipSuccess) {
         return Status::hip_error(
-            is_verify ? "Qwen4-35B verify megakernel" : "Qwen4-35B decode megakernel",
+            use_multi ? "Qwen4-35B verify megakernel" : "Qwen4-35B decode megakernel",
             hipGetErrorString(err), __FILE__, __LINE__);
     }
     record_physical_launch(1u);

@@ -149,7 +149,7 @@ inline constexpr size_t kQwen4_35bOffAttnPartials = 344u * 1024u;
 inline constexpr size_t kQwen4_35bTotalFixedScratchBytes =
     kQwen4_35bOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);  // ~872 KiB
 
-inline constexpr uint32_t kQwen4_35bVerifyMaxM = 8u;
+inline constexpr uint32_t kQwen4_35bVerifyMaxM = 16u;
 
 struct alignas(64) Qwen4_35bVerifyCtrl {
     float qsa_rope_cos[kQwen4_35bVerifyMaxM][32];
@@ -163,20 +163,26 @@ struct alignas(64) Qwen4_35bVerifyCtrl {
     uint32_t unique_pair_count[kQwen4_35bVerifyMaxM * kQwen4_35bTopK];
     uint8_t unique_pair_m[kQwen4_35bVerifyMaxM * kQwen4_35bTopK][kQwen4_35bVerifyMaxM];
     uint8_t unique_pair_k[kQwen4_35bVerifyMaxM * kQwen4_35bTopK][kQwen4_35bVerifyMaxM];
+    uint32_t run_count;
+    uint32_t run_begin[kQwen4_35bVerifyMaxM];
+    uint32_t run_len[kQwen4_35bVerifyMaxM];
+    uint32_t run_slot[kQwen4_35bVerifyMaxM];
+    uint32_t qsa_batch_sel_cnt[kQwen4_35bVerifyMaxM];
+    uint32_t qsa_batch_sel_blocks[kQwen4_35bVerifyMaxM][kQwen4_35bIdxTopK + 1u];
 };
 
 inline constexpr size_t kQwen4_35bVerifyOffHyperA = 0u;
-inline constexpr size_t kQwen4_35bVerifyOffHyperB = 131072u;
-inline constexpr size_t kQwen4_35bVerifyOffNormed = 262144u;
-inline constexpr size_t kQwen4_35bVerifyOffHcLow = 393216u;
-inline constexpr size_t kQwen4_35bVerifyOffHcUp = 397312u;
-inline constexpr size_t kQwen4_35bVerifyOffInject = 528384u;
-inline constexpr size_t kQwen4_35bVerifyOffMixed = 532480u;
-inline constexpr size_t kQwen4_35bVerifyOffSublayer = 565248u;
-inline constexpr size_t kQwen4_35bVerifyOffYprime = 598016u;
-inline constexpr size_t kQwen4_35bVerifyOffQCodes = 1122304u;
-inline constexpr size_t kQwen4_35bVerifyOffQScales = 1400832u;
-inline constexpr size_t kQwen4_35bVerifyOffUnion = 1417216u;
+inline constexpr size_t kQwen4_35bVerifyOffHyperB = 262144u;
+inline constexpr size_t kQwen4_35bVerifyOffNormed = 524288u;
+inline constexpr size_t kQwen4_35bVerifyOffHcLow = 786432u;
+inline constexpr size_t kQwen4_35bVerifyOffHcUp = 794624u;
+inline constexpr size_t kQwen4_35bVerifyOffInject = 1056768u;
+inline constexpr size_t kQwen4_35bVerifyOffMixed = 1064960u;
+inline constexpr size_t kQwen4_35bVerifyOffSublayer = 1130496u;
+inline constexpr size_t kQwen4_35bVerifyOffYprime = 1196032u;
+inline constexpr size_t kQwen4_35bVerifyOffQCodes = 2244608u;
+inline constexpr size_t kQwen4_35bVerifyOffQScales = 2801664u;
+inline constexpr size_t kQwen4_35bVerifyOffUnion = 2834432u;
 
 inline constexpr size_t kQwen4_35bVerifyPleTokStride = 102400u;
 inline constexpr size_t kQwen4_35bVerifyPleOffKey = 0u;
@@ -204,22 +210,22 @@ inline constexpr size_t kQwen4_35bVerifyQsaTokOffKRaw = 16384u;
 inline constexpr size_t kQwen4_35bVerifyQsaTokOffVRaw = 17408u;
 inline constexpr size_t kQwen4_35bVerifyQsaTokOffIdxQk = 18432u;
 inline constexpr size_t kQwen4_35bVerifyQsaTokOffAttnGated = 20480u;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOff = kQwen4_35bVerifyOffUnion + 229376u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOff = kQwen4_35bVerifyOffUnion + 458752u;
 inline constexpr size_t kQwen4_35bVerifyQsaSharedOffIdxQ = kQwen4_35bVerifyQsaSharedOff;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOffQRot = kQwen4_35bVerifyQsaSharedOffIdxQ + 1024u;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOffKRot = kQwen4_35bVerifyQsaSharedOffQRot + 8192u;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOffQNormF32 = kQwen4_35bVerifyQsaSharedOffKRot + 1024u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOffQRot = kQwen4_35bVerifyQsaSharedOffIdxQ + 16384u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOffKRot = kQwen4_35bVerifyQsaSharedOffQRot + 131072u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOffQNormF32 = kQwen4_35bVerifyQsaSharedOffKRot + 16384u;
 inline constexpr size_t kQwen4_35bVerifyQsaSharedOffKNormF32 = kQwen4_35bVerifyQsaSharedOffQNormF32 + 16384u;
 inline constexpr size_t kQwen4_35bVerifyQsaSharedOffAttnOut = kQwen4_35bVerifyQsaSharedOffKNormF32 + 2048u;
 
 inline constexpr size_t kQwen4_35bVerifyOffMoeSharedGate = kQwen4_35bVerifyOffUnion;
-inline constexpr size_t kQwen4_35bVerifyOffMoeSharedUp = kQwen4_35bVerifyOffMoeSharedGate + 8192u;
-inline constexpr size_t kQwen4_35bVerifyOffMoeSharedOut = kQwen4_35bVerifyOffMoeSharedUp + 8192u;
-inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedGate = kQwen4_35bVerifyOffMoeSharedOut + 32768u;
-inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedUp = kQwen4_35bVerifyOffMoeRoutedGate + 65536u;
-inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedOut = kQwen4_35bVerifyOffMoeRoutedUp + 65536u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeSharedUp = kQwen4_35bVerifyOffMoeSharedGate + 16384u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeSharedOut = kQwen4_35bVerifyOffMoeSharedUp + 16384u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedGate = kQwen4_35bVerifyOffMoeSharedOut + 65536u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedUp = kQwen4_35bVerifyOffMoeRoutedGate + 131072u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedOut = kQwen4_35bVerifyOffMoeRoutedUp + 131072u;
 
-inline constexpr size_t kQwen4_35bVerifyOffAttnPartials = kQwen4_35bVerifyOffUnion + 819200u;
+inline constexpr size_t kQwen4_35bVerifyOffAttnPartials = kQwen4_35bVerifyOffUnion + 1638400u;
 inline constexpr size_t kQwen4_35bVerifyTotalFixedScratchBytes =
     kQwen4_35bVerifyOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);
 

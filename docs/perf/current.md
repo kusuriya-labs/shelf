@@ -6,6 +6,40 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## 2026-12-06 Qwen4-35B-A3B EXL3-INT8 4 bpw 継続バッチ (`BatchDecode`/`Verify` M<=16) および長文脈 QSA 最適化（R9700）
+
+R9700 1 枚（`gfx1201`）、ROCm 10.2、Release、`Qwen4-35B-A3B` EXL3-INT8 4 bpw、`temperature 0`、`--prefix-cache 0` での実測比較である。`Verify` / `BatchDecode` Megakernel の `M <= 16`（`ROTG4` KV は `M <= 16`、`BF16` KV は単一 `Verify` `M <= 8`・継続バッチ / 複数 `Verify` `M <= 7`）・HIP Graph `R <= 16` 拡張、および `QsaSparseRotG4Compact`（`q_per_kv=8` + 直交 ROTG4）・`qsa_dispatch.hip` ウィンドウ上限化を組み合わせている。
+
+### 継続バッチ（`--serve-stdio`、`real4_256`、`128 tokens`、集約 decode tok/s）
+
+| KV 形式 | モード | `c=1` (基準 → 後) | `c=2` | `c=4` | `c=8` | `c=16` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `bf16` | `NO-MTP` | 119.51 → **121.29** (1.01x) | 140.83 → **174.62** (**1.24x**) | 223.83 → **240.26** (1.07x) | 325.61 → **329.97** (1.01x) | 376.99 → **391.01** (1.04x) |
+| `bf16` | `--mtp --mtp-drafts 2` | 159.91 → **174.17** (1.09x) | 210.78 → **223.10** (1.06x) | 274.81 → **285.37** (1.04x) | 426.18 → **445.51** (1.05x) | 428.40 → **453.39** (1.06x) |
+| `rotg4:k4v4` | `NO-MTP` | 115.15 → **115.20** (1.00x, 単独再計測) / 46.82\* → **115.84** | 61.64\* → **169.98** | 115.28\* → **231.18** | 210.50\* → **299.44** | 247.84\* → **336.69** |
+| `rotg4:k4v4` | `--mtp --mtp-drafts 2` | 77.78\* → **157.23** | 97.65\* → **211.37** | 164.24\* → **257.55** | 207.59\* → **375.74** | 253.04\* → **384.60** |
+
+`*`: 基準側一括計測のうち後半に実行した `rotg4:k4v4` 区間は並行 CPU/GPU 負荷による干渉を受けており、単独再計測では `c=1 NO-MTP` は変更前 `115.15` → 変更後 `115.20 tok/s`（`bf16` は `119.20` → `119.23 tok/s`）で単発 decode 経路の速度は同等である。干渉なし時の先行基準値（`--mtp` 検証節 `c=1/2/4`：`NO-MTP` `112.54 / 131.78 / 213.01`、`MTP K=2` `157.72 / 199.43 / 248.69 tok/s`）との比較でも、`c=2`（**1.29x** `NO-MTP` / **1.06x** `MTP K=2`）および `c=4`（**1.09x** `NO-MTP` / **1.04x** `MTP K=2`）で `BatchDecode` / 複数リクエスト `Verify` Megakernel による高速化を確認している。
+
+### 長文脈 `rotg4:k4v4` QSA（`shelf-bench tg` / `pp`、`--prefill-chunk 4096`）
+
+| 文脈長 | 非 Megakernel `tg` (`mk=0`, tok/s) | Megakernel `tg` (`mk=1`, tok/s) | `pp` (tok/s) | `mk=0` launch 数/step |
+| --- | ---: | ---: | ---: | ---: |
+| `8192` | 41.85 → **69.59** (**1.66x**) | 107.62 → 105.64 | 5,946.59 → 5,773.47 | `-` |
+| `32768` | 19.18 → **55.51** (**2.89x**) | 106.26 → 105.58 | 4,681.31 → 4,560.24 | `1,554` (`fallback=0`) |
+| `65536` | 27.84 → **48.70** (**1.75x**) | 55.12 → **105.06** (**1.91x**) | 4,183.25 → 4,174.96 | `-` |
+| `131072` | 21.47 → **46.82** (**2.18x**) | 105.41 → 103.77 | 3,422.56 → **3,761.97** (1.10x) | `1,614` (`fallback=0`) |
+
+再現例:
+
+```bash
+build/shelf-compute --model-dir "$MODEL" --serve-stdio --max-seq-len 2048 \
+  --max-num-batched-tokens 512 --max-concurrent-requests 16 --device 0 \
+  --kv-cache-dtype rotg4:k4v4 --prefix-cache 0 --mtp --mtp-drafts 2
+SHELF_QWEN4_35B_MEGAKERNEL=0 build/shelf-bench tg --model-dir "$MODEL" \
+  --device 0 --kv-cache-dtype rotg4:k4v4 --mode greedy --context 32768 --tokens 32 --warmup 4
+```
+
 ## 2026-12-06 Qwen4-35B-A3B EXL3-INT8 4 bpw DFlash2（Verify Megakernel `M=8` 直結）+ Hybrid N-gram（R9700）
 
 R9700 1 枚（`gfx1201`）、ROCm 10.2、Release、`Qwen4-35B-A3B` EXL3-INT8 4 bpw、`--max-seq-len 2048 --temperature 0` での実測比較である（基点 `221af08a` 上での汎用 DFlash2 統合）。`is_causal=true` + `num_target_layers=null` の汎用 `DFlash2DraftModel`（`block_size=8` / `target_layer_ids=[19,23,27,31,35]` / `sliding_window=2048` / `Int8W32` codebook）を `--dflash2-drafts 7` で `qwen4_35b_verify_megakernel_kernel`（`M=8`）へ直接接続し、`MEAN_STREAMS` 4-stream BF16 平均 tap を統合している。

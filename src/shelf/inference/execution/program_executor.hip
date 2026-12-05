@@ -6,6 +6,7 @@
 #include <shelf/inference/execution/linear_input_dump.h>
 #include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
+#include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
@@ -897,8 +898,8 @@ static bool tp_segment_pool_warm(const HostExecutionContext& ctx,
            ctx.staging_pool->bucket_ran[index] != 0;
 }
 
-static bool tp_graph_dispatch_signature(const ::shelf::runtime::Program& program,
-                                        HostExecutionContext& ctx, uint32_t& out) {
+bool tp_graph_dispatch_signature(const ::shelf::runtime::Program& program,
+                                 HostExecutionContext& ctx, uint32_t& out) {
     uint32_t hash = 2166136261u;
     for (std::size_t i = 0; i < program.dispatches.size(); ++i) {
         const ::shelf::runtime::KernelId kind = program.dispatches[i].kernel_id;
@@ -913,15 +914,19 @@ static bool tp_graph_dispatch_signature(const ::shelf::runtime::Program& program
                 (ctx.spec.max_visible_tokens + ::shelf::kernel::kQsaSparseBlockTokens - 1u) /
                         ::shelf::kernel::kQsaSparseBlockTokens <=
                     binding.compute_spec;
+            const uint32_t window_count = qsa_active_window_count(
+                binding.flags, static_cast<uint32_t>(binding.scalar_b),
+                ctx.spec.max_visible_tokens);
             hash = (hash ^ (within_budget ? 0x9E37u : 0x85EBu)) * 16777619u;
+            hash = (hash ^ window_count) * 16777619u;
         }
     }
     out = hash;
     return true;
 }
 
-static TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
-                                              HostExecutionContext& ctx) {
+TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
+                                       HostExecutionContext& ctx) {
     TpSegmentGraphKey key{};
     key.role = static_cast<uint32_t>(ctx.role);
     key.actual_rows = ctx.actual_rows;

@@ -2148,7 +2148,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
     if (dflash_.batch->tree_budget != 0u)
         verify_rows_per_slot = std::min(verify_rows_per_slot, 2u * dflash_.batch->tree_budget - 1u);
     const uint32_t verify_cap = executor_.config.qwen4_35b_megakernel
-        ? std::min<uint32_t>(kMaxBlockSize - 1u, kernel::kQwen4_35bVerifyMaxM - 1u)
+        ? std::min<uint32_t>({kMaxBlockSize - 1u, kernel::kQwen4_35bVerifyMaxM - 1u, 7u})
         : kMaxBlockSize - 1u;
     const uint32_t independent_limit = std::min<uint32_t>(
         verify_cap, verify_rows_per_slot > 0u ? verify_rows_per_slot - 1u : 0u);

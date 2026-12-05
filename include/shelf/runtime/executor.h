@@ -338,6 +338,7 @@ struct GraphCacheSlot {
     uint32_t num_stochastic = 0;
     uint32_t sampling_top_k = 0;
     uint32_t attention_plan_key = 0;
+    uint32_t qsa_window_count = 0;
     bool plamo_megakernel = false;
     bool qwen4_35b_megakernel = false;
     uint64_t qwen4_35b_program_fingerprint = 0;
