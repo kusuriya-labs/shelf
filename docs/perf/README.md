@@ -12,8 +12,13 @@
 - [prefill-chunk-reference.md](prefill-chunk-reference.md) — prefill chunk の参考測定
 - [exl3-prefill-selection-table.md](exl3-prefill-selection-table.md) — EXL3 dense prefill の kernel 別 share・実効帯域・occupancy・律速分類（`d4fae4a2` 時点の基準スナップショット、TP=1。`4c6effca` 以降の更新は下記参照）
 
-## 直近のマージ済み最適化・実測記録（2026-12-01〜03、R9700 / ROCm 10.2）
+## 直近のマージ済み最適化・実測記録（2026-12-01〜06、R9700 / ROCm 10.2）
 
+- **Qwen4-35B-A3B 継続バッチ（`BatchDecode`/`Verify` `M <= 16`）・長文脈 `rotg4` QSA 最適化**（`fcbc7698`）: `bf16 NO-MTP c=2` `140.83 → 174.62 tok/s`（`1.24x`）、`rotg4+MTP c=16` `384.60 tok/s`、非 Megakernel `rotg4` 長文 `32K 2.89x / 128K 2.18x`、Megakernel `128K 103.77 tok/s` → [current.md](current.md)
+- **Qwen4-35B-A3B DFlash2（Verify Megakernel `M=8` 直結）+ Hybrid N-gram**（`6c519c6b`）: `--serve-stdio` 定常 `DFlash2 FP8 + adaptive + ngram` `gsm8k 187.1` / `verbatim 309.0`（`rotg4 292.1`）`tok/s` → [current.md](current.md)
+- **Qwen4-35B-A3B `--mtp` Verify Megakernel・既定 `K=2`**（`221af08a`）: `bf16` 単発 `prose_128` `140.46 tok/s`（`1.18x`）、`--serve-stdio c=1/2/4` `162.45 / 214.20 / 280.80 tok/s`、`rotg4` `c=1/2/4` `157.72 / 199.43 / 248.69 tok/s` → [current.md](current.md)
+- **Qwen3.6-35B-A3B EXL3-INT8 少数行 MoE 検証融合＆spill 解消**（`bc029fb4`）: DFlash2 EXL3 `124.51 → 145.77 tok/s`（`+17.07%`）、DFlash2 BF16 `120.78 → 140.16 tok/s`（`+16.05%`）、逐次 `148.40 → 155.41 tok/s`（`+4.72%`）→ [current.md](current.md) / [qwen36_exl3_verify_moe_fusion.md](../research/20261204/qwen36_exl3_verify_moe_fusion.md)
+- **Qwen3.8-27B Prefix Cache インライン境界キャプチャ**（`5b209e67`）: `--prefix-cache 1` `pp2048` `2,715.0 → 2,849.6 tok/s`（`+4.96%`）、`pp2048 + DFlash2` `+4.97%` → [current.md](current.md)
 - **Qwen3.8-Flash-Next 4bpw AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）**（`bed1984c`、R9700 + 3995WX 32 スレッド）: Decode ctx0 64 tok `11.11 → 19.79 tok/s`（`1.78x`）、ctx2048 16 tok `13.19 → 20.26 tok/s`（`1.54x`）、pp2048 `131.33 → 159.18 tok/s`（`1.21x`）→ [current.md](current.md#qwen38-flash-next-4bpw-の-cpu-併用2026-12-02) / [cpu_moe_hybrid_impl.md](../research/20261202/cpu_moe_hybrid_impl.md)
 - **Looped-Qwen3.8-Flash-Next（`alesha_v3`）**（`67c21ead`、`qwen4exp` 後付け中間層ループ）: `T=1` F32 logits 完全一致、`T=2` 思考長短縮（`math_crt -98 tok`・`coding_parens -21.8%`・`logic_knights -8.7%`）→ [looped_qwen4exp_adapter_impl.md](../research/20261202/looped_qwen4exp_adapter_impl.md)
 - **Looped Qwen3.8-27B（`v3.1`）+ 無改造 DFlash2 並列ツリー Verify**（`ab3e9b3b`、`<think>` ゲート付き `LoopCD-Hidden`、`octave:c5v5`）: `T=2` `93.37 tok/s`（AR 23.96 比 `3.90x`、追加重み `+0.11 GiB`）、`T=3` `78.40 tok/s`（AR 19.42 比 `4.04x`、`τ=6.16`）→ [looped_qwen_adapter_impl.md](../research/20261202/looped_qwen_adapter_impl.md)

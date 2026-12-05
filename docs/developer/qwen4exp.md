@@ -349,7 +349,7 @@ expert offload の E2E（TP=2）:
 ./build/tests/test_looped_qwen4exp_kernels
 ```
 
-## 9. Qwen4-35B-A3B（`qwen4_moe` EXL3-INT8 / MXFP4）および B=1 Decode Megakernel
+## 9. Qwen4-35B-A3B（`qwen4_moe` EXL3-INT8 / MXFP4）および Megakernel（Decode / Verify / BatchDecode）
 
 `Qwen/Qwen4-35B-A3B`（`architectures: ["Qwen4MoeForConditionalGeneration"]`、`model_type: "qwen4_moe"` / `"qwen4_moe_text"` / `"qwen4_moe_vision"`）のうち EXL3-INT8 / MXFP4 量子化チェックポイントは `src/shelf/models/qwen4/`（`shelf::qwen4`）を共通基盤としつつ `shelf::qwen4::exp`（`models/qwen4/exp`）経路でロード・実行する（Block FP8 `128x128` チェックポイントは `shelf::qwen4::moe` / `models/qwen4/moe` 経路を維持）。
 
