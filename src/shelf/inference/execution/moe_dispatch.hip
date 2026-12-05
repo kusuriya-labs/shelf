@@ -417,7 +417,7 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         std::getenv("SHELF_OP_DUMP") != nullptr ||
         std::getenv("SHELF_OP_SYNC") != nullptr ||
         std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (disabled || ctx.tp_active || s < 2u || s >= program.dispatches.size())
+    if (disabled || s < 2u || s >= program.dispatches.size())
         return false;
     if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         ctx.actual_rows == 0u || ctx.actual_rows > 16u || ctx.weights == nullptr)
@@ -675,7 +675,7 @@ Result<OptimizedLaunchResult> try_launch_moe_router_plan_fused(
     static const bool diag_disabled = std::getenv("SHELF_DISABLE_MOE_SCAN_SCATTER") != nullptr ||
         std::getenv("SHELF_OP_DUMP") != nullptr || std::getenv("SHELF_OP_SYNC") != nullptr ||
         std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (!moe_b1_opt_enabled() || diag_disabled || ctx.tp_active || ctx.value_trace != nullptr ||
+    if (!moe_b1_opt_enabled() || diag_disabled || ctx.value_trace != nullptr ||
         ctx.layer_override_count != 0u || ctx.num_prefill_requests != 0u ||
         ctx.num_verify_requests != 0u || ctx.actual_rows != 1u ||
         !::shelf::runtime::is_target_execution_class(program.execution_class) ||

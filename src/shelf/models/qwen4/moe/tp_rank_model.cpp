@@ -15,6 +15,7 @@
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
+#include <shelf/models/qwen4/model/executor_footprint.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/graph/grouped_row_shape.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
@@ -184,11 +185,26 @@ private:
     }
 
 public:
-    bool uses_exl3_linear() const override { return false; }
+    bool uses_exl3_linear() const override {
+        return model_.weights().lm_head.encoding == shelf::weights::MatrixEncoding::Exl3 ||
+               model_.weights().mtp.fc_hidden.encoding == shelf::weights::MatrixEncoding::Exl3;
+    }
 
     std::size_t mtp_grouped_reserve_bytes(std::size_t rows,
-                                          std::uint32_t) const override {
-        return mtp_grouped_executor_bytes(model_, rows);
+                                          std::uint32_t max_context_tokens) const override {
+        const std::uint32_t experts = model_.weights().mtp_split
+            ? context_.local_num_experts
+            : context_.global_num_experts;
+        return ::shelf::qwen4::mtp_grouped_executor_bytes(
+            model_.text_config(), rows, max_context_tokens, experts);
+    }
+
+    ::shelf::runtime::mtp::MtpDraftGeometry mtp_draft_geometry() const override {
+        return shelf::qwen_hybrid::make_mtp_draft_geometry(model_.text_config());
+    }
+
+    shelf::weights::Exl3LinearShape mtp_exl3_linear_shape() const override {
+        return qwen4::moe::mtp_exl3_linear_shape(model_.weights());
     }
 
     shelf::Result<shelf::runtime::mtp::MtpDrafterInput> mtp_drafter_input(
@@ -196,11 +212,14 @@ public:
         const auto& cfg = model_.text_config();
         qwen4::Qwen4LowerOptions lower_options;
         lower_options.max_context_tokens = options.max_seq_len + 1u;
-        lower_options.tp_size = context_.tp_size;
-        lower_options.tp_rank = context_.tp_rank;
-        lower_options.ep_size = context_.ep_size;
-        lower_options.ep_rank = context_.ep_rank;
-        lower_options.ep_enabled = context_.ep_enabled;
+        const bool mtp_split = model_.weights().mtp_split;
+        lower_options.tp_size = mtp_split ? context_.tp_size : 1u;
+        lower_options.tp_rank = mtp_split ? context_.tp_rank : 0u;
+        lower_options.ep_size = mtp_split ? context_.ep_size : 1u;
+        lower_options.ep_rank = mtp_split ? context_.ep_rank : 0u;
+        lower_options.ep_enabled = mtp_split && context_.ep_enabled;
+        lower_options.expert_tp_size = mtp_split ? context_.expert_tp_size : 1u;
+        lower_options.expert_tp_rank = mtp_split ? context_.expert_tp_rank : 0u;
         lower_options.rope_attention_factor = options.rope_profile.attention_factor;
         auto lowered = qwen4::lower_qwen4_mtp_to_primitives(
             model_.text_config(), model_.weights(), lower_options);
@@ -212,8 +231,10 @@ public:
         input.token_row_intermediate =
             static_cast<std::size_t>(cfg.ffn.shared_expert_intermediate_size);
         input.grouped_executor_bytes =
-            mtp_grouped_executor_bytes(
-                model_, shelf::runtime::mtp::mtp_drafter_rows(options));
+            ::shelf::qwen4::mtp_grouped_executor_bytes(
+                cfg, shelf::runtime::mtp::mtp_drafter_rows(options), 0u,
+                context_.local_num_experts);
+        input.exl3_linear_shape = mtp_exl3_linear_shape();
         input.hidden_width =
             static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size);
         input.wide_hidden = true;
@@ -232,12 +253,13 @@ public:
 
     const Qwen4MoeModel* qwen4moe_model() const override { return &model_; }
     const shelf::weights::MatrixWeight* replicated_lm_head() const override {
-        return &model_.weights().lm_head;
+        return model_.weights().lm_head.partition.has_value() ? nullptr
+                                                              : &model_.weights().lm_head;
     }
     const shelf::weights::MatrixWeight* replicated_embed_tokens() const override {
         return &model_.weights().embed_tokens;
     }
-    bool mtp_uses_per_rank_input() const override { return true; }
+    bool mtp_uses_per_rank_input() const override { return model_.weights().mtp_split; }
 
 private:
     static void add_matrix(std::uint64_t& total, const weights::MatrixWeight& w) {

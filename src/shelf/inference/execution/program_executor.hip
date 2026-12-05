@@ -1106,7 +1106,8 @@ Status execute_program_tp_ranges(
     ::shelf::runtime::TpBarrierHook* barrier,
     int rank,
     ::shelf::runtime::TpBarrierHook* ep_barrier,
-    int ep_rank) {
+    int ep_rank,
+    size_t begin_dispatch) {
     struct TpActiveGuard {
         bool& active;
         bool previous;
@@ -1124,7 +1125,7 @@ Status execute_program_tp_ranges(
         return Status::invalid_argument(
             "tp execution schedule does not cover the program", __FILE__, __LINE__);
     }
-    if (ctx.tp_segment_graphs != nullptr)
+    if (ctx.tp_segment_graphs != nullptr && begin_dispatch == 0u)
         tp_graph_note_run(*ctx.tp_segment_graphs, program, ctx, schedule);
     uint32_t next_begin = 0;
     for (std::size_t segment_index = 0; segment_index < schedule.segments.size();
@@ -1137,6 +1138,13 @@ Status execute_program_tp_ranges(
                                             __FILE__, __LINE__);
         }
         next_begin = segment.dispatch_end;
+        if (static_cast<size_t>(segment.dispatch_end) <= begin_dispatch) {
+            continue;
+        }
+        const uint32_t seg_begin =
+            (static_cast<size_t>(segment.dispatch_begin) < begin_dispatch)
+                ? static_cast<uint32_t>(begin_dispatch)
+                : segment.dispatch_begin;
         const bool combines = segment.barrier_after != ::shelf::runtime::TpBarrierKind::None;
         auto* active_barrier = segment.ep_scope ? ep_barrier : barrier;
         const int active_rank = segment.ep_scope ? ep_rank : rank;
@@ -1144,7 +1152,7 @@ Status execute_program_tp_ranges(
             return Status::invalid_state("tp barrier hook not bound", __FILE__, __LINE__);
         }
         HostResolvedValue value{};
-        uint32_t producer_begin = segment.dispatch_begin;
+        uint32_t producer_begin = seg_begin;
         bool use_argmax = false;
         ctx.tp_peer_armed = false;
         ctx.tp_peer_out = nullptr;
@@ -1178,7 +1186,7 @@ Status execute_program_tp_ranges(
             if (segment.combine_local_cols != 0 &&
                 segment.combine_local_cols < value.feature_count) {
                 uint32_t producer = segment.dispatch_end;
-                for (uint32_t i = segment.dispatch_end; i > segment.dispatch_begin; --i) {
+                for (uint32_t i = segment.dispatch_end; i > seg_begin; --i) {
                     const auto& binding = program.dispatches[i - 1];
                     bool writes_combine = false;
                     for (uint32_t o = 0; o < binding.output_count; ++o) {
@@ -1197,9 +1205,9 @@ Status execute_program_tp_ranges(
                                                  __FILE__, __LINE__);
                 }
                 producer_begin = producer;
-                if (producer_begin != segment.dispatch_begin) {
+                if (producer_begin != seg_begin) {
                     Status head = execute_program_range(program, ctx, stream,
-                                                        segment.dispatch_begin,
+                                                        seg_begin,
                                                         producer_begin);
                     if (!head.ok()) return head;
                 }
@@ -1224,7 +1232,7 @@ Status execute_program_tp_ranges(
             segment.fusion != ::shelf::runtime::TpCombineFusion::None
                 ? segment.producer_end
                 : segment.dispatch_end;
-        Status st = use_argmax
+        Status st = (use_argmax || begin_dispatch != 0u)
             ? execute_program_range(program, ctx, stream, producer_begin, run_end)
             : execute_tp_segment(program, ctx, stream, producer_begin, run_end, segment_index);
         if (!st.ok()) return st;

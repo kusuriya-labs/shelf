@@ -71,10 +71,11 @@ constexpr Rule kRules[] = {
     {ElementwiseProfile::SiluF32ToBf16, 4096u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::SiluBf16ToF32, 2048u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::MulF32F32ToBf16, 2048u, 0u, 1u, kOptimizedMaxRows},
-    {ElementwiseProfile::SwigluBf16, 256u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SwigluBf16, 256u, 0u, 1u, kMeasuredMaxGroupRows},
     {ElementwiseProfile::SplitBf16InterleavedHeads, 2048u, 256u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::SigmoidBf16ToF32, 2048u, 0u, 1u, kOptimizedMaxRows},
     // Qwen4Exp / Qwen4-35B-A3B hyper-connections and PLE elementwise widths.
+    {ElementwiseProfile::ScaleBf16, 2048u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::ScaleBf16, 320u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::ScaleBf16, 256u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::ScaleBf16, 4u, 0u, 1u, kOptimizedMaxRows},

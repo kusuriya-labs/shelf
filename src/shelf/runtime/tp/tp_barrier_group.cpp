@@ -100,6 +100,24 @@ Status TpBarrierGroup::abort_status() const noexcept {
     return abort_status_;
 }
 
+Result<bool> TpBarrierGroup::agree_on_megakernel(bool eligible) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (aborted_) return abort_status_;
+    const uint64_t epoch = open_barrier_;
+    all_eligible_ = all_eligible_ && eligible;
+    if (++arrived_ == rank_count_) {
+        agreed_eligible_ = all_eligible_;
+        all_eligible_ = true;
+        arrived_ = 0;
+        completed_barriers_ = ++open_barrier_;
+        cv_.notify_all();
+    } else {
+        cv_.wait(lock, [&] { return completed_barriers_ > epoch || aborted_; });
+        if (aborted_) return abort_status_;
+    }
+    return agreed_eligible_;
+}
+
 Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t stream,
                                 bool peer_written) {
     if (rank < 0 || rank >= rank_count_) {
@@ -263,6 +281,11 @@ Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, void*& pee
         return Status::invalid_state("tp barrier group has no transport", __FILE__, __LINE__);
     }
     return transport_->peer_write_target(rank, bytes, peer_out);
+}
+
+TpFineGrainedP2PView TpBarrierGroup::fine_grained_p2p_view(int rank) const noexcept {
+    if (rank < 0 || rank >= rank_count_ || transport_ == nullptr) return {};
+    return transport_->fine_grained_p2p_view(rank);
 }
 
 }  // namespace shelf::runtime

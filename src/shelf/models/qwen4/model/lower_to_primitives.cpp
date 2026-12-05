@@ -864,7 +864,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
 
 Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const Qwen4TextConfig& config, const moe::Qwen4MoeRankWeights& weights,
-    const Qwen4LowerOptions& options) {
+    const Qwen4LowerOptions& options, const MatrixWeight* lm_head_override) {
     if (!weights.mtp.present) {
         return Status::unsupported("the Qwen4Exp checkpoint has no MTP block", __FILE__,
                                    __LINE__);
@@ -893,6 +893,15 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
                                         __LINE__);
     }
     const std::uint32_t tp_size = options.tp_size == 0u ? 1u : options.tp_size;
+    const std::uint32_t expert_tp_size =
+        options.expert_tp_size == 0u ? tp_size : options.expert_tp_size;
+    const bool axes_overlap = options.ep_enabled && tp_size > expert_tp_size;
+    if (intermediate == 0u || (intermediate % expert_tp_size) != 0u) {
+        return Status::unsupported(
+            "Qwen4Exp MTP routed expert intermediate size must divide by expert_tp_size",
+            __FILE__, __LINE__);
+    }
+    const std::uint32_t local_intermediate = intermediate / expert_tp_size;
     if (local_experts == 0u ||
         expert_begin + local_experts > global_experts) {
         return Status::invalid_argument("Qwen4Exp MTP expert range is invalid", __FILE__,
@@ -942,8 +951,10 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
         return static_cast<std::uint32_t>(lowered.parameters.size() - 1);
     };
 
+    const MatrixWeight& effective_lm_head =
+        lm_head_override != nullptr ? *lm_head_override : weights.lm_head;
     const std::uint32_t embed_index = add_weight(weights.embed_tokens);
-    const std::uint32_t lm_index = add_weight(weights.lm_head);
+    const std::uint32_t lm_index = add_weight(effective_lm_head);
     const std::uint32_t fc_hidden_index = add_weight(mtp.fc_hidden);
     const std::uint32_t fc_embedding_index = add_weight(mtp.fc_embedding);
 
@@ -1102,14 +1113,14 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
         expert_begin,
         top_k,
         hidden,
-        intermediate,
+        local_intermediate,
         shared_intermediate,
         options.tp_rank == 0u ? 1.0f : 0.0f,
         1.0f,
         options.ep_enabled,
-        false,
+        axes_overlap,
         tp_size,
-        1u,
+        expert_tp_size,
     };
     layer.moe_weights = weights.mtp_ffn;
     layer.moe_indices = {router, shared_gate, shared_gate_proj, shared_up_proj,
@@ -1149,20 +1160,20 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     if (!mixed.ok()) return mixed.status();
 
     const VocabParallelHead lm_parallel =
-        vocab_parallel_head(weights.lm_head, tp_size, options.tp_rank, vocab);
+        vocab_parallel_head(effective_lm_head, tp_size, options.tp_rank, vocab);
     ::shelf::qwen_backbone::HybridHeadLowering head;
     head.hidden_features = hidden;
     head.eps = eps;
     head.final_norm_param = UINT32_MAX;
     head.apply_final_norm = false;
-    head.lm_shape = RT::MatrixwiseShapeKey{weights.lm_head.rows, weights.lm_head.cols};
+    head.lm_shape = RT::MatrixwiseShapeKey{effective_lm_head.rows, effective_lm_head.cols};
     head.lm_weight_index = lm_index;
     head.out_vocab = vocab;
     const ::shelf::qwen_backbone::HybridHeadOutput head_out =
         ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "mtp.head.");
     if (lm_parallel.sharded) {
         pg.nodes[head_out.logits_node_index].tp_combine = 1;
-        pg.nodes[head_out.logits_node_index].tp_combine_local_cols = weights.lm_head.rows;
+        pg.nodes[head_out.logits_node_index].tp_combine_local_cols = effective_lm_head.rows;
         lowered.weights[lm_index].output_col_offset = lm_parallel.col_offset;
         lowered.weights[lm_index].output_col_total = vocab;
     }

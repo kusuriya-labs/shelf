@@ -419,7 +419,7 @@ Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一
 routed expert の行列も TP 分割する。EXL3 INT8 は local の N / K が 128 の倍数で
 なければならないため、checkpoint によっては TP>1 が起動時に拒否される。
 
-`--serve-stdio` も同じ runtime の TP 経路を使う。TP2 の serve 性能は未計測であり、
+`--serve-stdio` も同じ runtime の TP 経路を使う。
 性能値は [../perf/current.md](../perf/current.md)、数値互換性・対応範囲の契約は
 [../developer/multi-gpu.md](../developer/multi-gpu.md)
 を参照。

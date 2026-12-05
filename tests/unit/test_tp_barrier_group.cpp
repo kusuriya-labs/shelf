@@ -127,7 +127,21 @@ static void test_partial_empty_keeps_guard() {
     check(group.aborted(), "partially empty barrier aborts");
 }
 
+static void test_collective_megakernel_choice() {
+    TpBarrierGroup group(2, {0, 1}, nullptr);
+    auto run = [&](bool first_rank) {
+        for (bool peer_eligible : {true, false, true}) {
+            auto result = group.agree_on_megakernel(first_rank || peer_eligible);
+            check(result.ok() && result.value() == peer_eligible, "collective kernel choice");
+        }
+    };
+    std::thread peer(run, false);
+    run(true);
+    peer.join();
+}
+
 int main() {
+    test_collective_megakernel_choice();
     test_abort_reports_reason();
     test_empty_targets_skip_sum();
     test_filled_targets_sum_once();

@@ -26,6 +26,8 @@ Status copy_qwen4_35b_megakernel_last_block_mask(
 // config); the kernel side re-checks the shape, encoding and batch conditions only.
 bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx);
 Result<bool> try_qwen4_35b_megakernel(const runtime::Program& program,
-                                      HostExecutionContext& ctx, hipStream_t stream);
+                                      HostExecutionContext& ctx, hipStream_t stream,
+                                      size_t* out_tail_begin = nullptr,
+                                      runtime::TpBarrierHook* group = nullptr);
 
 }  // namespace shelf::execution

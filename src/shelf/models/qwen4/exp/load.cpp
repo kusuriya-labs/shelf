@@ -1095,16 +1095,22 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     Qwen4ExpRankWeights out;
     out.layers.resize(config.num_hidden_layers);
     out.ffn.resize(config.num_hidden_layers);
+    out.mtp_split = options.mtp_split;
 
     const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
                               const std::string& prefix,
                               const WeightLoadOptions& layer_options,
                               Qwen4ExpMoeWeights& ffn) {
+        const bool unsplit_mtp = !options.mtp_split && prefix == "mtp.layers.0.";
+        const std::uint32_t eff_tp = unsplit_mtp ? 1u : options.tp_size;
+        const std::uint32_t eff_tp_rank = unsplit_mtp ? 0u : options.tp_rank;
+        const std::uint32_t eff_ep = unsplit_mtp ? 1u : ep_size;
+        const std::uint32_t eff_ep_rank = unsplit_mtp ? 0u : ep_rank;
         return hybrid
             ? load_shared_moe(layer_reader, prefix, arena, stream, layer_options, ffn)
-            : load_moe(layer_reader, prefix, config, options.tp_size, options.tp_rank,
+            : load_moe(layer_reader, prefix, config, eff_tp, eff_tp_rank,
                        options.moe_host_experts, out.expert_host, arena, stream,
-                       layer_options, ffn, ep_size, ep_rank);
+                       layer_options, ffn, eff_ep, eff_ep_rank);
     };
 
     Qwen4RankLoadOptions rank_options;

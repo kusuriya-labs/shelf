@@ -416,6 +416,47 @@ int main() {
         }
     }
 
+    {
+        shelf::qwen4::exp::Qwen4ExpRankWeights mw = weights;
+        mw.lm_head = matrix(kVocab / 2u, kHidden);
+        mw.lm_head.partition = shelf::weights::TensorPartitionDesc{0u, 2u, 0u};
+        mw.mtp.present = true;
+        mw.mtp.fc_hidden = matrix(kHidden, kHidden);
+        mw.mtp.fc_embedding = matrix(kHidden, kHidden);
+        mw.mtp.mixer = hyper();
+        mw.mtp.layer.attn_hyper_connection = hyper();
+        mw.mtp.layer.mlp_hyper_connection = hyper();
+        mw.mtp.layer.attention.is_gdn = false;
+        mw.mtp.layer.attention.q_proj = matrix(2u * kQFeatures, kHidden);
+        mw.mtp.layer.attention.k_proj = matrix(kKvFeatures, kHidden);
+        mw.mtp.layer.attention.v_proj = matrix(kKvFeatures, kHidden);
+        mw.mtp.layer.attention.o_proj = matrix(kHidden, kQFeatures);
+        mw.mtp.layer.attention.index_qk_proj =
+            matrix((kIndexHeads + 1u) * kIndexDim, kHidden);
+        mw.mtp_ffn = weights.ffn[0];
+
+        const auto full_lm_head = matrix(kVocab, kHidden);
+        auto overridden = shelf::qwen4::lower_qwen4_mtp_to_primitives(
+            config, mw, options, &full_lm_head);
+        check(overridden.ok(), "unsplit MTP with lm_head_override lowers");
+        if (overridden.ok()) {
+            const auto& g = overridden.value().graph;
+            check(rt::validate_primitive_graph(g).ok(),
+                  "unsplit MTP graph with lm_head_override validates");
+            bool full_head_rows = false;
+            for (const auto& node : g.nodes) {
+                if (node.debug_name == "mtp.head.logits" &&
+                    rt::primitive_kind_of(node.node) == rt::PrimitiveKind::LINEAR) {
+                    const auto& ln = std::get<rt::LinearNode>(node.node);
+                    full_head_rows =
+                        ln.shape.output_features == kVocab && node.tp_combine == 0;
+                }
+            }
+            check(full_head_rows,
+                  "unsplit MTP logits node emits full vocab without tp_combine");
+        }
+    }
+
     std::printf("%s (%d passed, %d failed)\n", failed == 0 ? "PASS" : "FAIL", passed,
                 failed);
     return failed == 0 ? 0 : 1;

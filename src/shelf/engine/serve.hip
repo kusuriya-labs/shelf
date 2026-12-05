@@ -1310,6 +1310,8 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         private_embed = rank_model != nullptr ? rank_model->replicated_embed_tokens() : nullptr;
         if (private_lm_head == nullptr) {
             private_lm_head = &rank0.private_lm_head();
+        }
+        if (private_embed == nullptr) {
             private_embed = &rank0.private_embed_tokens();
         }
     }

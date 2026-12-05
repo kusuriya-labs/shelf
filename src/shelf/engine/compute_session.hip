@@ -889,16 +889,24 @@ Status ComputeSession::initialize_tensor_parallel() {
             state.config_.dflash2_drafts == 0u ? 7u : state.config_.dflash2_drafts;
         tp_config.drafter_sessions = state.config_.dflash2_sessions();
     }
-    if (state.config_.tp > 1 && state.config_.private_target_weights) {
-        const bool load_lm_head = state.config_.private_target_lm_head;
+    const bool need_unsplit_mtp_lm_head =
+        state.config_.tp > 1 && state.config_.mtp && !state.config_.mtp_serve &&
+        state.config_.resolved_ready &&
+        state.config_.resolved.private_unsplit_mtp_lm_head;
+    if (state.config_.tp > 1 &&
+        (state.config_.private_target_weights || need_unsplit_mtp_lm_head)) {
+        const bool load_lm_head =
+            state.config_.private_target_weights ? state.config_.private_target_lm_head : true;
+        const bool load_embed = state.config_.private_target_weights;
         const std::string model_dir = state.config_.model_dir;
         tp_config.load_private_weights =
-            [model_dir, load_lm_head](gpu::GpuArena& rank_arena, hipStream_t rank_stream,
-                                      weights::MatrixWeight& lm_head,
-                                      weights::MatrixWeight& embed_tokens) {
+            [model_dir, load_lm_head, load_embed](gpu::GpuArena& rank_arena,
+                                                  hipStream_t rank_stream,
+                                                  weights::MatrixWeight& lm_head,
+                                                  weights::MatrixWeight& embed_tokens) {
                 return models::load_private_target_weights(
                     model_dir, rank_arena, rank_stream, lm_head, embed_tokens,
-                    load_lm_head, true);
+                    load_lm_head, load_embed);
             };
     }
     tp_config.target_hidden_taps = state.config_.target_hidden_taps;

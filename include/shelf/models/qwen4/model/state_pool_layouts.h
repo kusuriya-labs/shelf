@@ -51,5 +51,27 @@ inline Qwen4StatePoolLayouts qwen4_state_pool_layouts(
     return layouts;
 }
 
+inline std::size_t qwen4_spec_state_extra_bytes(
+    const Qwen4TextConfig& cfg, std::uint32_t max_context_tokens, std::size_t spec_rows,
+    const ::shelf::runtime::PipelineStage& stage = {}) {
+    if (spec_rows == 0u) return 0u;
+    const Qwen4StatePoolLayouts layouts =
+        qwen4_state_pool_layouts(cfg, max_context_tokens, stage);
+    std::size_t extra_bytes = 0u;
+    if (layouts.uses_qsa) {
+        extra_bytes += static_cast<std::size_t>(layouts.qsa.num_qsa_states) * spec_rows *
+            layouts.qsa.compress_ratio * layouts.qsa.head_dim * sizeof(::shelf::bf16_t);
+        extra_bytes += static_cast<std::size_t>(layouts.qsa.num_qsa_states) * spec_rows * 2u *
+            sizeof(std::uint32_t);
+    }
+    if (layouts.uses_ple_conv) {
+        const std::size_t history_stride =
+            (static_cast<std::size_t>(layouts.ple_conv.channels) + 7u) & ~std::size_t{7};
+        extra_bytes += static_cast<std::size_t>(layouts.ple_conv.num_ple_states) * spec_rows *
+            history_stride * ::shelf::kernel::kPleConvHistory * sizeof(::shelf::bf16_t);
+    }
+    return extra_bytes;
+}
+
 }  // namespace qwen4
 }  // namespace shelf

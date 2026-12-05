@@ -8,7 +8,7 @@
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/tp_rank_model.h>
 
@@ -157,10 +157,9 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
             out.model_class == ModelClass::Qwen4Moe ||
             (qwen4_cfg.ok() && qwen4_cfg.value().declared_model_type == "qwen4_moe");
         out.dflash2_host_token_ids = true;
-        // The Qwen4Exp rank already holds a complete replicated lm_head / embedding, so
-        // the drafter borrows those instead of loading a second private copy.
         out.private_target_weights = false;
         out.private_target_lm_head = false;
+        out.private_unsplit_mtp_lm_head = true;
         // The 8-row verify path (block_size 8, drafts 7) is not yet lossless for this
         // family; 6 drafts stays on the validated 7-row verify path.
         if (!is_qwen4_moe && request.dflash2 &&
@@ -222,12 +221,14 @@ std::size_t mtp_batch_reserve_bytes(
     options.kv_dtype = config.kv_dtype;
     const auto* concrete = as_model_tp_rank(&model);
     if (concrete != nullptr && concrete->qwen4exp_model() != nullptr &&
-        !concrete->qwen4exp_model()->weights().mtp.present) {
+        !concrete->qwen4exp_model()->weights().mtp.present &&
+        (tp_rank == 0u || model.mtp_uses_per_rank_input())) {
         return std::size_t{0};
     }
     std::size_t drafter_bytes = 0u;
     std::size_t state_bytes = 0u;
-    if (model.context().tp_size > 1u) {
+    const bool per_rank_mtp = model.mtp_uses_per_rank_input();
+    if (model.context().tp_size > 1u && per_rank_mtp) {
         options.local_kv_heads =
             static_cast<std::uint32_t>(model.context().local_key_value_heads);
     }
@@ -235,18 +236,55 @@ std::size_t mtp_batch_reserve_bytes(
     const bool fused_verify =
         fused_env == nullptr || (fused_env[0] != '\0' && fused_env[0] != '0');
     if (model.uses_qsa_state()) {
-        const std::uint32_t batch_rows = std::max(
-            options.max_batch_rows, config.max_requests * (options.num_drafts + 1u));
-        drafter_bytes = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
-            draft_geometry, options, model.token_row_ffn_size(),
-            model.mtp_grouped_reserve_bytes(batch_rows, options.max_seq_len + 1u),
-            model.uses_exl3_linear(), model.mtp_exl3_linear_shape(),
-            config.max_requests);
-        if (fused_verify) {
+        if (per_rank_mtp || tp_rank == 0u) {
+            shelf::weights::Exl3LinearShape mtp_shape = model.mtp_exl3_linear_shape();
+            const auto* head = model.lm_head();
+            if (!per_rank_mtp && head != nullptr && head->partition.has_value() &&
+                head->encoding == shelf::weights::MatrixEncoding::Exl3) {
+                const std::size_t accum = static_cast<std::size_t>(draft_geometry.vocab_size) *
+                                          sizeof(float) * 32u;
+                mtp_shape.max_int8_decode_accum_bytes =
+                    std::max(mtp_shape.max_int8_decode_accum_bytes, accum);
+            }
+            const std::uint32_t batch_rows = per_rank_mtp
+                ? std::max(options.max_batch_rows,
+                           config.max_requests * (options.num_drafts + 1u))
+                : shelf::runtime::mtp::mtp_drafter_rows(options);
+            const std::size_t grouped_bytes = model.mtp_grouped_reserve_bytes(
+                batch_rows, options.max_seq_len + 1u);
+            if (per_rank_mtp) {
+                drafter_bytes = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
+                    draft_geometry, options, model.token_row_ffn_size(),
+                    grouped_bytes, model.uses_exl3_linear(), mtp_shape,
+                    config.max_requests, model.normed_token_hidden_width(),
+                    model.normed_token_hidden_width() != 0u);
+            } else {
+                shelf::runtime::mtp::MtpDrafterConfig per_request = options;
+                per_request.allocate_spec_buffers = false;
+                const std::uint32_t hidden_width = model.normed_token_hidden_width();
+                drafter_bytes = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
+                    draft_geometry, per_request, model.token_row_ffn_size(),
+                    grouped_bytes, model.uses_exl3_linear(), mtp_shape, &layout,
+                    hidden_width, hidden_width != 0u);
+            }
+        }
+        if (fused_verify || !per_rank_mtp) {
+            const std::uint32_t spec_rows =
+                shelf::runtime::mtp::mtp_spec_rows(config.max_requests, options.num_drafts);
             state_bytes = shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
-                layout,
-                shelf::runtime::mtp::mtp_spec_rows(config.max_requests,
-                                                      options.num_drafts));
+                layout, spec_rows);
+            if (concrete != nullptr) {
+                const shelf::qwen4::Qwen4TextConfig* q4_cfg =
+                    concrete->qwen4moe_model() != nullptr
+                        ? &concrete->qwen4moe_model()->text_config()
+                        : (concrete->qwen4exp_model() != nullptr
+                               ? &concrete->qwen4exp_model()->text_config()
+                               : nullptr);
+                if (q4_cfg != nullptr) {
+                    state_bytes += shelf::qwen4::qwen4_spec_state_extra_bytes(
+                        *q4_cfg, options.max_seq_len + 1u, spec_rows);
+                }
+            }
         }
     } else if (tp_rank == 0u) {
         drafter_bytes = shelf::runtime::mtp::mtp_drafter_reserve_bytes(

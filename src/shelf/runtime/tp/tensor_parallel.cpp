@@ -321,8 +321,11 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     budget_inputs.explicit_workspace_reserve = config.working_set_reserve_bytes;
     budget_inputs.prefix_bytes = plan.prefix_bytes();
     budget_inputs.prefix_capture_bytes = plan.prefix_capture;
-    budget_inputs.draft_runtime_bytes = plan.draft_runtime;
+    budget_inputs.draft_runtime_bytes = plan.draft_runtime + plan.draft_weights;
     budget_inputs.mtp_reserve_bytes = plan.draft_runtime_mtp;
+    if (config.drafter_config != nullptr && budget_inputs.safety_margin_bytes == 0u) {
+        budget_inputs.safety_margin_bytes = 16ull * 1024ull * 1024ull;
+    }
     budget_inputs.page_tokens = config.page_tokens;
     budget_inputs.num_attention_layers = attention_layers;
     budget_inputs.kv_heads = local_kv_heads;
@@ -588,9 +591,14 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
 
     axes_overlap_ = explicit_ep && topology_->shape().tp == 1u &&
                     topology_->shape().ep > 1u;
+    const bool collective_megakernel = std::all_of(
+        ranks_.begin(), ranks_.end(), [](const auto& rank) {
+            return rank->executor().config.qwen4_35b_megakernel;
+        });
     for (std::size_t r = 0; r < ranks_.size(); ++r) {
         const ParallelCoord coord = topology_->coord(static_cast<std::uint32_t>(r));
         auto& executor = ranks_[r]->executor();
+        executor.config.qwen4_35b_megakernel = collective_megakernel;
         if (axes_overlap_) {
             auto* barrier = ep_groups_[coord.tp].barrier.get();
             executor.tp_barrier = barrier;

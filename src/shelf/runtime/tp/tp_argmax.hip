@@ -118,7 +118,7 @@ uint32_t grid_for(std::size_t count, uint32_t threads) {
 bool tp_argmax_enabled() noexcept {
     static const bool enabled = [] {
         const char* value = std::getenv("SHELF_TP_ARGMAX");
-        return value && std::strcmp(value, "1") == 0;
+        return !value || std::strcmp(value, "0") != 0;
     }();
     return enabled;
 }

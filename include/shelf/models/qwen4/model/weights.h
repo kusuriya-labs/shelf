@@ -89,6 +89,7 @@ struct Qwen4RankWeights {
     std::vector<Qwen4LayerWeights> layers;
     // The draft head is a rank-local copy on rank 0. It is not sharded by the TP plan.
     Qwen4MtpWeights mtp;
+    bool mtp_split = false;
     // Backs the embedding table. Pinned host memory, device-readable.
     shelf::weights::PinnedHostArena pinned_host;
 

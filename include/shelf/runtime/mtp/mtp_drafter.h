@@ -261,7 +261,9 @@ std::size_t mtp_shared_draft_reserve_bytes(
     std::size_t grouped_executor_bytes,
     bool exl3_linear_workspace,
     const shelf::weights::Exl3LinearShape& exl3_linear_shape,
-    std::uint32_t max_requests) noexcept;
+    std::uint32_t max_requests,
+    std::uint32_t hidden_width = 0u,
+    bool wide_hidden = false) noexcept;
 
 Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
     const MtpDrafterInput& input,

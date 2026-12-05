@@ -72,6 +72,7 @@ struct alignas(64) Qwen4_35bCtrl {
     uint32_t qsa_cta_gt[kQwen4_35bGrid];
     uint32_t qsa_cta_eq[kQwen4_35bGrid];
     uint32_t qsa_sel_blocks[kQwen4_35bIdxTopK + 1u];
+    uint32_t tp_seq;
 };
 
 // Scratch region layout inside `scratch` (256-byte aligned base):
@@ -367,6 +368,18 @@ struct Qwen4_35bMegakernelArgs {
     uint64_t qsa_history_partial_state_stride = 0;
     uint64_t qsa_history_count_state_stride = 0;
     uint32_t qsa_history_rows = 0;
+
+    uint32_t tp_size = 1u;
+    uint32_t tp_rank = 0u;
+    uint32_t gdn_val_heads = kQwen4_35bGdnValHeads;
+    uint32_t gdn_key_heads = kQwen4_35bGdnKeyHeads;
+    uint32_t qsa_num_heads = kQwen4_35bQHeads;
+    uint32_t qsa_kv_heads = kQwen4_35bKvHeads;
+    uint32_t moe_inter = kQwen4_35bMoeInter;
+    void* fg_my_inbox = nullptr;
+    void* fg_peer_inbox = nullptr;
+    uint32_t* fg_my_flags = nullptr;
+    uint32_t* fg_peer_flags = nullptr;
 };
 
 bool qwen4_35b_megakernel_supported();

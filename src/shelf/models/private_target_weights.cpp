@@ -1,6 +1,6 @@
 #include <shelf/models/private_target_weights.h>
 
-#include <shelf/quantization/bundle/hf_manifest.h>
+#include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/weights/weight_loader.h>
 
@@ -19,11 +19,8 @@ Status load_private_target_weights(const std::string& model_dir,
     if (load_lm_head) names.push_back("model.language_model.lm_head.weight");
     if (load_embed_tokens) names.push_back("model.language_model.embed_tokens.weight");
     if (names.empty()) return Status::make_ok();
-    auto hf_source = shelf::quantization::bundle::synthesize_hf_quantized_source(
+    auto reader_result = shelf::qwen_hybrid::open_quantized_model_reader(
         model_dir, names, false);
-    if (!hf_source.ok()) return hf_source.status();
-    auto reader_result = shelf::quantization::bundle::QuantizedModelReader::open_hf_source(
-        hf_source.release(), false);
     if (!reader_result.ok()) return reader_result.status();
     shelf::quantization::bundle::QuantizedModelReader reader = reader_result.release();
     shelf::weights::WeightLoadOptions options;

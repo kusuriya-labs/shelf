@@ -429,6 +429,15 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
     uint32_t next_qsa = 0u;
     uint32_t next_ple = 0u;
     out.has_ple = (program.external_input_count == 2u);
+    const uint32_t tp_size = (ctx.tp_size == 2u) ? 2u : 1u;
+    const uint32_t gdn_key_feat = (tp_size == 2u) ? 1024u : 2048u;
+    const uint32_t gdn_val_feat = (tp_size == 2u) ? 2048u : 4096u;
+    const uint32_t gdn_val_heads = (tp_size == 2u) ? 16u : 32u;
+    const uint32_t gdn_qkv_feat = 2u * gdn_key_feat + gdn_val_feat;
+    const uint32_t qsa_q_feat = (tp_size == 2u) ? 4096u : 8192u;
+    const uint32_t qsa_kv_feat = (tp_size == 2u) ? 256u : 512u;
+    const uint32_t qsa_o_cols = (tp_size == 2u) ? 2048u : 4096u;
+    const uint32_t moe_inter = (tp_size == 2u) ? 256u : kQwen4_35bMoeInter;
 
     for (uint32_t li = 0u; li < kQwen4_35bLayers; ++li) {
         if (pos + 25u > total) return fail("truncated layer", pos);
@@ -555,7 +564,7 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
         const uint32_t first_rows = ctx.weights[ops[pos].weight_index].rows;
         uint32_t sublayer_out_slot = 0u;
 
-        if (first_rows == kQwen4_35bGdnConvDim) {
+        if (first_rows == gdn_qkv_feat) {
             // GDN (14 ops): qkv, z, b, a, conv1d, silu, l2q, l2k, scale, rec, rmsnorm, sigmoid, mul, out
             if (pos + 14u > total) return fail("truncated gdn", pos);
             const auto& g0 = ops[pos + 0u];   // in_proj_qkv [8192, 2048]
@@ -586,27 +595,27 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 g0.weight_index >= ctx.weight_count || g1.weight_index >= ctx.weight_count ||
                 g2.weight_index >= ctx.weight_count || g3.weight_index >= ctx.weight_count ||
                 g13.weight_index >= ctx.weight_count ||
-                !weight_supported_dense(ctx.weights[g0.weight_index], 8192u, kQwen4_35bHidden) ||
-                !weight_supported_dense(ctx.weights[g1.weight_index], 4096u, kQwen4_35bHidden) ||
-                !weight_supported_bf16_only(ctx.weights[g2.weight_index], 32u, kQwen4_35bHidden) ||
-                !weight_supported_bf16_only(ctx.weights[g3.weight_index], 32u, kQwen4_35bHidden) ||
-                !weight_supported_dense(ctx.weights[g13.weight_index], kQwen4_35bHidden, 4096u))
+                !weight_supported_dense(ctx.weights[g0.weight_index], gdn_qkv_feat, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[g1.weight_index], gdn_val_feat, kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(ctx.weights[g2.weight_index], gdn_val_heads, kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(ctx.weights[g3.weight_index], gdn_val_heads, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[g13.weight_index], kQwen4_35bHidden, gdn_val_feat))
                 return fail("bad gdn weights", pos);
             const float expected_gdn_scale =
                 1.0f / std::sqrt(static_cast<float>(kQwen4_35bGdnHeadDim));
             if (g4.kernel_id != KernelId::STATEFUL_CAUSAL_CONV1D ||
                 g4.input_count != 1u || g4.output_count != 1u ||
                 g4.input_slots[0] != g0.output_slots[0] || !default_op_flags_scalars(g4) ||
-                !param_bf16_ok(ctx, g4.parameter_index0, 8192u * 4u) ||
+                !param_bf16_ok(ctx, g4.parameter_index0, gdn_qkv_feat * 4u) ||
                 !state_matches(program, g4.descriptor_slot, PrimitiveStateKind::GDN_CONV_STATE, next_gdn) ||
                 g5.kernel_id != KernelId::SILU || g5.input_count != 1u || g5.output_count != 1u ||
                 g5.input_slots[0] != g4.output_slots[0] || !default_op_flags_scalars(g5) ||
                 g6.kernel_id != KernelId::L2_NORMALIZE || g6.input_count != 1u || g6.output_count != 1u ||
-                !is_view_of(program, g6.input_slots[0], g5.output_slots[0], 0u, 2048u) ||
+                !is_view_of(program, g6.input_slots[0], g5.output_slots[0], 0u, gdn_key_feat) ||
                 g6.group_size != kQwen4_35bGdnHeadDim || g6.flags != 0u || g6.scalar_b != 0.0f ||
                 !std::isfinite(g6.scalar_a) || std::fabs(g6.scalar_a - 1.0e-6f) > 1.0e-9f ||
                 g7.kernel_id != KernelId::L2_NORMALIZE || g7.input_count != 1u || g7.output_count != 1u ||
-                !is_view_of(program, g7.input_slots[0], g5.output_slots[0], 2048u, 2048u) ||
+                !is_view_of(program, g7.input_slots[0], g5.output_slots[0], gdn_key_feat, gdn_key_feat) ||
                 g7.group_size != kQwen4_35bGdnHeadDim || g7.flags != 0u || g7.scalar_b != 0.0f ||
                 !std::isfinite(g7.scalar_a) || std::fabs(g7.scalar_a - 1.0e-6f) > 1.0e-9f ||
                 g8.kernel_id != KernelId::SCALE || g8.input_count != 1u || g8.output_count != 1u ||
@@ -616,11 +625,11 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 !default_op_flags_scalars(g9) ||
                 g9.input_slots[0] != g8.output_slots[0] ||
                 g9.input_slots[1] != g7.output_slots[0] ||
-                !is_view_of(program, g9.input_slots[2], g5.output_slots[0], 4096u, 4096u) ||
+                !is_view_of(program, g9.input_slots[2], g5.output_slots[0], 2u * gdn_key_feat, gdn_val_feat) ||
                 g9.input_slots[3] != g3.output_slots[0] ||
                 g9.input_slots[4] != g2.output_slots[0] ||
-                !param_bf16_ok(ctx, g9.parameter_index0, 32u) ||
-                !param_bf16_ok(ctx, g9.parameter_index1, 32u) ||
+                !param_bf16_ok(ctx, g9.parameter_index0, gdn_val_heads) ||
+                !param_bf16_ok(ctx, g9.parameter_index1, gdn_val_heads) ||
                 !state_matches(program, g9.descriptor_slot, PrimitiveStateKind::GDN_RECURRENCE_STATE, next_gdn) ||
                 g10.kernel_id != KernelId::RMS_NORM || g10.input_count != 1u || g10.output_count != 1u ||
                 g10.input_slots[0] != g9.output_slots[0] ||
@@ -712,10 +721,10 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 q7.input_slots[0] != attn_mixed ||
                 q5.weight_index >= ctx.weight_count || q6.weight_index >= ctx.weight_count ||
                 q7.weight_index >= ctx.weight_count || q17.weight_index >= ctx.weight_count ||
-                !weight_supported_dense(ctx.weights[q5.weight_index], 8192u, kQwen4_35bHidden) ||
-                !weight_supported_dense(ctx.weights[q6.weight_index], 512u, kQwen4_35bHidden) ||
-                !weight_supported_dense(ctx.weights[q7.weight_index], 512u, kQwen4_35bHidden) ||
-                !weight_supported_dense(ctx.weights[q17.weight_index], kQwen4_35bHidden, 4096u))
+                !weight_supported_dense(ctx.weights[q5.weight_index], qsa_q_feat, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[q6.weight_index], qsa_kv_feat, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[q7.weight_index], qsa_kv_feat, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[q17.weight_index], kQwen4_35bHidden, qsa_o_cols))
                 return fail("bad qsa attn weights", pos + 5);
 
             const float expected_attn_scale = 1.0f / std::sqrt(256.0f);
@@ -824,107 +833,179 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
         // MoE (15 ops): router, shared_gate, moe_router, moe_plan_scan, moe_plan_scatter,
         //               gate_experts, up_experts, swiglu, down_experts,
         //               shared_gate_proj, shared_up_proj, swiglu, shared_down_proj, sigmoid, moe_combine
-        if (pos + 15u > total) return fail("truncated moe", pos);
-        const auto& m0 = ops[pos + 0u];   // router [256, 2048]
-        const auto& m1 = ops[pos + 1u];   // shared_gate [1, 2048]
-        const auto& m2 = ops[pos + 2u];   // MOE_ROUTER
-        const auto& m3 = ops[pos + 3u];   // MOE_PLAN_SCAN
-        const auto& m4 = ops[pos + 4u];   // MOE_PLAN_SCATTER
-        const auto& m5 = ops[pos + 5u];   // gate_experts
-        const auto& m6 = ops[pos + 6u];   // up_experts
-        const auto& m7 = ops[pos + 7u];   // SWIGLU
-        const auto& m8 = ops[pos + 8u];   // down_experts
-        const auto& m9 = ops[pos + 9u];   // shared_gate_proj
-        const auto& m10 = ops[pos + 10u]; // shared_up_proj
-        const auto& m11 = ops[pos + 11u]; // SWIGLU
-        const auto& m12 = ops[pos + 12u]; // shared_down_proj
-        const auto& m13 = ops[pos + 13u]; // SIGMOID
-        const auto& m14 = ops[pos + 14u]; // MOE_COMBINE
+        if (pos + 9u > total) return fail("truncated moe", pos);
+        const bool has_shared = (ops[pos + 1u].kernel_id != KernelId::MOE_ROUTER);
+        uint32_t moe_out_slot = 0u;
+        if (has_shared) {
+            if (pos + 15u > total) return fail("truncated moe", pos);
+            const auto& m0 = ops[pos + 0u];
+            const auto& m1 = ops[pos + 1u];
+            const auto& m2 = ops[pos + 2u];
+            const auto& m3 = ops[pos + 3u];
+            const auto& m4 = ops[pos + 4u];
+            const auto& m5 = ops[pos + 5u];
+            const auto& m6 = ops[pos + 6u];
+            const auto& m7 = ops[pos + 7u];
+            const auto& m8 = ops[pos + 8u];
+            const auto& m9 = ops[pos + 9u];
+            const auto& m10 = ops[pos + 10u];
+            const auto& m11 = ops[pos + 11u];
+            const auto& m12 = ops[pos + 12u];
+            const auto& m13 = ops[pos + 13u];
+            const auto& m14 = ops[pos + 14u];
 
-        if (!is_dense_linear_kernel(m0.kernel_id) || !is_dense_linear_kernel(m1.kernel_id) ||
-            m0.input_count != 1u || m0.output_count != 1u || !default_op_flags_scalars(m0, 1u) ||
-            m1.input_count != 1u || m1.output_count != 1u || !default_op_flags_scalars(m1, 1u) ||
-            m0.input_slots[0] != mlp_mixed || m1.input_slots[0] != mlp_mixed ||
-            m0.weight_index >= ctx.weight_count || m1.weight_index >= ctx.weight_count ||
-            !weight_supported_bf16_only(ctx.weights[m0.weight_index], kQwen4_35bExperts, kQwen4_35bHidden) ||
-            !weight_supported_bf16_only(ctx.weights[m1.weight_index], 1u, kQwen4_35bHidden))
-            return fail("bad moe router/shared_gate", pos);
-        auto same_moe_scratch = [&](const DispatchBinding& d) {
-            return d.scratch_slot == m2.scratch_slot &&
-                   d.scratch_tokens == m2.scratch_tokens &&
-                   d.scratch_experts == m2.scratch_experts &&
-                   d.scratch_top_k == m2.scratch_top_k;
-        };
-        if (m2.kernel_id != KernelId::MOE_ROUTER || m2.input_count != 1u || m2.output_count != 0u ||
-            !default_op_flags_scalars(m2) ||
-            m2.input_slots[0] != m0.output_slots[0] ||
-            m2.scratch_slot == kNoWorkspace ||
-            m2.scratch_slot != program.plan_scratch_slot ||
-            m2.scratch_logit_experts != kQwen4_35bExperts ||
-            m2.scratch_expert_begin != 0u ||
-            m2.scratch_top_k != kQwen4_35bTopK ||
-            m3.kernel_id != KernelId::MOE_PLAN_SCAN || m3.input_count != 0u || m3.output_count != 0u ||
-            !default_op_flags_scalars(m3) || !same_moe_scratch(m3) ||
-            m4.kernel_id != KernelId::MOE_PLAN_SCATTER || m4.input_count != 0u || m4.output_count != 0u ||
-            !default_op_flags_scalars(m4) || !same_moe_scratch(m4))
-            return fail("bad moe_router op", pos + 2);
-        if (!is_grouped_linear_kernel(m5.kernel_id) || !is_grouped_linear_kernel(m6.kernel_id) ||
-            !is_grouped_linear_kernel(m8.kernel_id) || m7.kernel_id != KernelId::SWIGLU ||
-            m5.input_count != 1u || m5.output_count != 1u || !default_op_flags_scalars(m5) ||
-            m6.input_count != 1u || m6.output_count != 1u || !default_op_flags_scalars(m6) ||
-            m7.input_count != 2u || m7.output_count != 1u || !default_op_flags_scalars(m7) ||
-            m8.input_count != 1u || m8.output_count != 1u || !default_op_flags_scalars(m8) ||
-            m5.input_slots[0] != mlp_mixed || m6.input_slots[0] != mlp_mixed ||
-            m7.input_slots[0] != m5.output_slots[0] || m7.input_slots[1] != m6.output_slots[0] ||
-            m8.input_slots[0] != m7.output_slots[0] ||
-            !same_moe_scratch(m5) || !same_moe_scratch(m6) || !same_moe_scratch(m8) ||
-            m5.weight_index >= ctx.weight_count || m6.weight_index >= ctx.weight_count ||
-            m8.weight_index >= ctx.weight_count ||
-            !weight_supported_grouped(ctx.weights[m5.weight_index], kQwen4_35bExperts, kQwen4_35bMoeInter, kQwen4_35bHidden) ||
-            !weight_supported_grouped(ctx.weights[m6.weight_index], kQwen4_35bExperts, kQwen4_35bMoeInter, kQwen4_35bHidden) ||
-            !weight_supported_grouped(ctx.weights[m8.weight_index], kQwen4_35bExperts, kQwen4_35bHidden, kQwen4_35bMoeInter))
-            return fail("bad moe grouped experts", pos + 5);
-        if (!is_dense_linear_kernel(m9.kernel_id) || !is_dense_linear_kernel(m10.kernel_id) ||
-            !is_dense_linear_kernel(m12.kernel_id) || m11.kernel_id != KernelId::SWIGLU ||
-            m9.input_count != 1u || m9.output_count != 1u || !default_op_flags_scalars(m9) ||
-            m10.input_count != 1u || m10.output_count != 1u || !default_op_flags_scalars(m10) ||
-            m11.input_count != 2u || m11.output_count != 1u || !default_op_flags_scalars(m11) ||
-            m12.input_count != 1u || m12.output_count != 1u || !default_op_flags_scalars(m12) ||
-            m9.input_slots[0] != mlp_mixed || m10.input_slots[0] != mlp_mixed ||
-            m11.input_slots[0] != m9.output_slots[0] || m11.input_slots[1] != m10.output_slots[0] ||
-            m12.input_slots[0] != m11.output_slots[0] ||
-            m9.weight_index >= ctx.weight_count || m10.weight_index >= ctx.weight_count ||
-            m12.weight_index >= ctx.weight_count ||
-            !weight_supported_dense(ctx.weights[m9.weight_index], kQwen4_35bSharedInter, kQwen4_35bHidden) ||
-            !weight_supported_dense(ctx.weights[m10.weight_index], kQwen4_35bSharedInter, kQwen4_35bHidden) ||
-            !weight_supported_dense(ctx.weights[m12.weight_index], kQwen4_35bHidden, kQwen4_35bSharedInter))
-            return fail("bad moe shared experts", pos + 9);
-        if (m13.kernel_id != KernelId::SIGMOID || m13.input_count != 1u || m13.output_count != 1u ||
-            m13.input_slots[0] != m1.output_slots[0] || !default_op_flags_scalars(m13) ||
-            m14.kernel_id != KernelId::MOE_COMBINE || m14.input_count != 3u || m14.output_count != 1u ||
-            !same_moe_scratch(m14) ||
-            m14.input_slots[0] != m8.output_slots[0] || m14.input_slots[1] != m12.output_slots[0] ||
-            m14.input_slots[2] != m13.output_slots[0] ||
-            !default_op_flags_scalars(m14, 3u))
-            return fail("bad moe combine", pos + 13);
+            if (!is_dense_linear_kernel(m0.kernel_id) || !is_dense_linear_kernel(m1.kernel_id) ||
+                m0.input_count != 1u || m0.output_count != 1u || !default_op_flags_scalars(m0, 1u) ||
+                m1.input_count != 1u || m1.output_count != 1u || !default_op_flags_scalars(m1, 1u) ||
+                m0.input_slots[0] != mlp_mixed || m1.input_slots[0] != mlp_mixed ||
+                m0.weight_index >= ctx.weight_count || m1.weight_index >= ctx.weight_count ||
+                !weight_supported_bf16_only(ctx.weights[m0.weight_index], kQwen4_35bExperts, kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(ctx.weights[m1.weight_index], 1u, kQwen4_35bHidden))
+                return fail("bad moe router/shared_gate", pos);
+            auto same_moe_scratch = [&](const DispatchBinding& d) {
+                return d.scratch_slot == m2.scratch_slot &&
+                       d.scratch_tokens == m2.scratch_tokens &&
+                       d.scratch_experts == m2.scratch_experts &&
+                       d.scratch_top_k == m2.scratch_top_k;
+            };
+            if (m2.kernel_id != KernelId::MOE_ROUTER || m2.input_count != 1u || m2.output_count != 0u ||
+                !default_op_flags_scalars(m2) ||
+                m2.input_slots[0] != m0.output_slots[0] ||
+                m2.scratch_slot == kNoWorkspace ||
+                m2.scratch_slot != program.plan_scratch_slot ||
+                m2.scratch_logit_experts != kQwen4_35bExperts ||
+                m2.scratch_expert_begin != 0u ||
+                m2.scratch_top_k != kQwen4_35bTopK ||
+                m3.kernel_id != KernelId::MOE_PLAN_SCAN || m3.input_count != 0u || m3.output_count != 0u ||
+                !default_op_flags_scalars(m3) || !same_moe_scratch(m3) ||
+                m4.kernel_id != KernelId::MOE_PLAN_SCATTER || m4.input_count != 0u || m4.output_count != 0u ||
+                !default_op_flags_scalars(m4) || !same_moe_scratch(m4))
+                return fail("bad moe_router op", pos + 2);
+            if (!is_grouped_linear_kernel(m5.kernel_id) || !is_grouped_linear_kernel(m6.kernel_id) ||
+                !is_grouped_linear_kernel(m8.kernel_id) || m7.kernel_id != KernelId::SWIGLU ||
+                m5.input_count != 1u || m5.output_count != 1u || !default_op_flags_scalars(m5) ||
+                m6.input_count != 1u || m6.output_count != 1u || !default_op_flags_scalars(m6) ||
+                m7.input_count != 2u || m7.output_count != 1u || !default_op_flags_scalars(m7) ||
+                m8.input_count != 1u || m8.output_count != 1u || !default_op_flags_scalars(m8) ||
+                m5.input_slots[0] != mlp_mixed || m6.input_slots[0] != mlp_mixed ||
+                m7.input_slots[0] != m5.output_slots[0] || m7.input_slots[1] != m6.output_slots[0] ||
+                m8.input_slots[0] != m7.output_slots[0] ||
+                !same_moe_scratch(m5) || !same_moe_scratch(m6) || !same_moe_scratch(m8) ||
+                m5.weight_index >= ctx.weight_count || m6.weight_index >= ctx.weight_count ||
+                m8.weight_index >= ctx.weight_count ||
+                !weight_supported_grouped(ctx.weights[m5.weight_index], kQwen4_35bExperts, moe_inter, kQwen4_35bHidden) ||
+                !weight_supported_grouped(ctx.weights[m6.weight_index], kQwen4_35bExperts, moe_inter, kQwen4_35bHidden) ||
+                !weight_supported_grouped(ctx.weights[m8.weight_index], kQwen4_35bExperts, kQwen4_35bHidden, moe_inter))
+                return fail("bad moe grouped experts", pos + 5);
+            if (!is_dense_linear_kernel(m9.kernel_id) || !is_dense_linear_kernel(m10.kernel_id) ||
+                !is_dense_linear_kernel(m12.kernel_id) || m11.kernel_id != KernelId::SWIGLU ||
+                m9.input_count != 1u || m9.output_count != 1u || !default_op_flags_scalars(m9) ||
+                m10.input_count != 1u || m10.output_count != 1u || !default_op_flags_scalars(m10) ||
+                m11.input_count != 2u || m11.output_count != 1u || !default_op_flags_scalars(m11) ||
+                m12.input_count != 1u || m12.output_count != 1u || !default_op_flags_scalars(m12) ||
+                m9.input_slots[0] != mlp_mixed || m10.input_slots[0] != mlp_mixed ||
+                m11.input_slots[0] != m9.output_slots[0] || m11.input_slots[1] != m10.output_slots[0] ||
+                m12.input_slots[0] != m11.output_slots[0] ||
+                m9.weight_index >= ctx.weight_count || m10.weight_index >= ctx.weight_count ||
+                m12.weight_index >= ctx.weight_count ||
+                !weight_supported_dense(ctx.weights[m9.weight_index], kQwen4_35bSharedInter, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[m10.weight_index], kQwen4_35bSharedInter, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[m12.weight_index], kQwen4_35bHidden, kQwen4_35bSharedInter))
+                return fail("bad moe shared experts", pos + 9);
+            if (m13.kernel_id != KernelId::SIGMOID || m13.input_count != 1u || m13.output_count != 1u ||
+                m13.input_slots[0] != m1.output_slots[0] || !default_op_flags_scalars(m13) ||
+                m14.kernel_id != KernelId::MOE_COMBINE || m14.input_count != 3u || m14.output_count != 1u ||
+                !same_moe_scratch(m14) ||
+                m14.input_slots[0] != m8.output_slots[0] || m14.input_slots[1] != m12.output_slots[0] ||
+                m14.input_slots[2] != m13.output_slots[0] ||
+                !default_op_flags_scalars(m14, 3u))
+                return fail("bad moe combine", pos + 13);
 
-        ld.w_router = m0.weight_index;
-        ld.w_shared_gate = m1.weight_index;
-        ld.w_gate_experts = m5.weight_index;
-        ld.w_up_experts = m6.weight_index;
-        ld.w_down_experts = m8.weight_index;
-        ld.w_shared_gate_proj = m9.weight_index;
-        ld.w_shared_up_proj = m10.weight_index;
-        ld.w_shared_down_proj = m12.weight_index;
-        pos += 15u;
+            ld.w_router = m0.weight_index;
+            ld.w_shared_gate = m1.weight_index;
+            ld.w_gate_experts = m5.weight_index;
+            ld.w_up_experts = m6.weight_index;
+            ld.w_down_experts = m8.weight_index;
+            ld.w_shared_gate_proj = m9.weight_index;
+            ld.w_shared_up_proj = m10.weight_index;
+            ld.w_shared_down_proj = m12.weight_index;
+            moe_out_slot = m14.output_slots[0];
+            pos += 15u;
+        } else {
+            const auto& m0 = ops[pos + 0u];
+            const auto& m1 = ops[pos + 1u];
+            const auto& m2 = ops[pos + 2u];
+            const auto& m3 = ops[pos + 3u];
+            const auto& m4 = ops[pos + 4u];
+            const auto& m5 = ops[pos + 5u];
+            const auto& m6 = ops[pos + 6u];
+            const auto& m7 = ops[pos + 7u];
+            const auto& m8 = ops[pos + 8u];
+            if (!is_dense_linear_kernel(m0.kernel_id) ||
+                m0.input_count != 1u || m0.output_count != 1u || !default_op_flags_scalars(m0, 1u) ||
+                m0.input_slots[0] != mlp_mixed || m0.weight_index >= ctx.weight_count ||
+                !weight_supported_bf16_only(ctx.weights[m0.weight_index], kQwen4_35bExperts, kQwen4_35bHidden))
+                return fail("bad moe router", pos);
+            auto same_moe_scratch = [&](const DispatchBinding& d) {
+                return d.scratch_slot == m1.scratch_slot &&
+                       d.scratch_tokens == m1.scratch_tokens &&
+                       d.scratch_experts == m1.scratch_experts &&
+                       d.scratch_top_k == m1.scratch_top_k;
+            };
+            if (m1.kernel_id != KernelId::MOE_ROUTER || m1.input_count != 1u || m1.output_count != 0u ||
+                !default_op_flags_scalars(m1) ||
+                m1.input_slots[0] != m0.output_slots[0] ||
+                m1.scratch_slot == kNoWorkspace ||
+                m1.scratch_slot != program.plan_scratch_slot ||
+                m1.scratch_logit_experts != kQwen4_35bExperts ||
+                m1.scratch_expert_begin != 0u ||
+                m1.scratch_top_k != kQwen4_35bTopK ||
+                m2.kernel_id != KernelId::MOE_PLAN_SCAN || m2.input_count != 0u || m2.output_count != 0u ||
+                !default_op_flags_scalars(m2) || !same_moe_scratch(m2) ||
+                m3.kernel_id != KernelId::MOE_PLAN_SCATTER || m3.input_count != 0u || m3.output_count != 0u ||
+                !default_op_flags_scalars(m3) || !same_moe_scratch(m3))
+                return fail("bad moe_router op", pos + 1);
+            if (!is_grouped_linear_kernel(m4.kernel_id) || !is_grouped_linear_kernel(m5.kernel_id) ||
+                !is_grouped_linear_kernel(m7.kernel_id) || m6.kernel_id != KernelId::SWIGLU ||
+                m4.input_count != 1u || m4.output_count != 1u || !default_op_flags_scalars(m4) ||
+                m5.input_count != 1u || m5.output_count != 1u || !default_op_flags_scalars(m5) ||
+                m6.input_count != 2u || m6.output_count != 1u || !default_op_flags_scalars(m6) ||
+                m7.input_count != 1u || m7.output_count != 1u || !default_op_flags_scalars(m7) ||
+                m4.input_slots[0] != mlp_mixed || m5.input_slots[0] != mlp_mixed ||
+                m6.input_slots[0] != m4.output_slots[0] || m6.input_slots[1] != m5.output_slots[0] ||
+                m7.input_slots[0] != m6.output_slots[0] ||
+                !same_moe_scratch(m4) || !same_moe_scratch(m5) || !same_moe_scratch(m7) ||
+                m4.weight_index >= ctx.weight_count || m5.weight_index >= ctx.weight_count ||
+                m7.weight_index >= ctx.weight_count ||
+                !weight_supported_grouped(ctx.weights[m4.weight_index], kQwen4_35bExperts, moe_inter, kQwen4_35bHidden) ||
+                !weight_supported_grouped(ctx.weights[m5.weight_index], kQwen4_35bExperts, moe_inter, kQwen4_35bHidden) ||
+                !weight_supported_grouped(ctx.weights[m7.weight_index], kQwen4_35bExperts, kQwen4_35bHidden, moe_inter))
+                return fail("bad moe grouped experts", pos + 4);
+            if (m8.kernel_id != KernelId::MOE_COMBINE || m8.input_count != 3u || m8.output_count != 1u ||
+                !same_moe_scratch(m8) ||
+                m8.input_slots[0] != m7.output_slots[0] || m8.input_slots[1] != mlp_mixed ||
+                m8.input_slots[2] != m0.output_slots[0] ||
+                !default_op_flags_scalars(m8, 1u))
+                return fail("bad moe combine", pos + 8);
 
-        // MLP HyperConnection Apply
+            ld.w_router = m0.weight_index;
+            ld.w_shared_gate = runtime::kNoWeight;
+            ld.w_gate_experts = m4.weight_index;
+            ld.w_up_experts = m5.weight_index;
+            ld.w_down_experts = m7.weight_index;
+            ld.w_shared_gate_proj = runtime::kNoWeight;
+            ld.w_shared_up_proj = runtime::kNoWeight;
+            ld.w_shared_down_proj = runtime::kNoWeight;
+            moe_out_slot = m8.output_slots[0];
+            pos += 9u;
+        }
+
         if (pos >= total || ops[pos].kernel_id != KernelId::HYPER_APPLY ||
             ops[pos].input_count != 3u || ops[pos].output_count != 1u ||
             ops[pos].group_size != kQwen4_35bHc ||
             !default_op_flags_scalars(ops[pos], kQwen4_35bHidden) ||
             ops[pos].input_slots[0] != hyper_after_attn ||
-            ops[pos].input_slots[1] != m14.output_slots[0] ||
+            ops[pos].input_slots[1] != moe_out_slot ||
             ops[pos].input_slots[2] != mlp_inj)
             return fail("bad mlp hyper_apply", pos);
         hyper_slot = ops[pos].output_slots[0];
@@ -1168,6 +1249,8 @@ uint64_t compute_program_fingerprint(const Program& program, const HostExecution
     };
     mix(static_cast<uint64_t>(program.row_bucket));
     mix(static_cast<uint64_t>(program.execution_class));
+    mix(ctx.tp_size);
+    mix(ctx.tp_rank);
     mix(program.dispatches.size());
     mix(reinterpret_cast<uintptr_t>(program.dispatches.data()));
     mix(program.external_input_count);
@@ -1566,6 +1649,11 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
     const bool kv_ok =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4;
     const uint32_t max_multi_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 7u;
+    const bool tp_ok =
+        (ctx.tp_size <= 1u && !ctx.tp_active) ||
+        (ctx.tp_size == 2u && !ctx.tp_active &&
+         ctx.tp_fg_my_inbox != nullptr && ctx.tp_fg_peer_inbox != nullptr &&
+         ctx.tp_fg_my_flags != nullptr && ctx.tp_fg_peer_flags != nullptr);
     const bool common_ok =
         !debug_block &&
         kernel_mode_auto &&
@@ -1579,7 +1667,7 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
         !ctx.spec.tree_committed_end &&
         !ctx.spec.tree_committed_end_rows &&
         !ctx.spec.tree_row_parent &&
-        !ctx.tp_active &&
+        tp_ok &&
         !ctx.value_trace &&
         ctx.layer_override_count == 0u &&
         ctx.cpu_moe == nullptr &&
@@ -1649,11 +1737,13 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
 }
 
 Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionContext& ctx,
-                                      hipStream_t stream) {
-    const auto miss = [](const char* reason, size_t offset = 0u) -> Result<bool> {
+                                      hipStream_t stream, size_t* out_tail_begin,
+                                      runtime::TpBarrierHook* group) {
+    const auto miss = [group](const char* reason, size_t offset = 0u) -> Result<bool> {
         if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
             std::fprintf(stderr, "Qwen4-35B decode megakernel: %s (%zu)\n", reason, offset);
         }
+        if (group != nullptr) return group->agree_on_megakernel(false);
         return false;
     };
 
@@ -1775,11 +1865,24 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.slots = ctx.row_sequence_slots;
     args.table = ctx.model_state.block_table;
 
+    const uint32_t expected_kv_heads = (ctx.tp_size == 2u) ? 1u : 2u;
+    args.tp_size = (ctx.tp_size == 2u) ? 2u : 1u;
+    args.tp_rank = ctx.tp_rank;
+    args.gdn_val_heads = (args.tp_size == 2u) ? 16u : kQwen4_35bGdnValHeads;
+    args.gdn_key_heads = (args.tp_size == 2u) ? 8u : kQwen4_35bGdnKeyHeads;
+    args.qsa_num_heads = (args.tp_size == 2u) ? 8u : kQwen4_35bQHeads;
+    args.qsa_kv_heads = expected_kv_heads;
+    args.moe_inter = (args.tp_size == 2u) ? 256u : kQwen4_35bMoeInter;
+    args.fg_my_inbox = ctx.tp_fg_my_inbox;
+    args.fg_peer_inbox = ctx.tp_fg_peer_inbox;
+    args.fg_my_flags = ctx.tp_fg_my_flags;
+    args.fg_peer_flags = ctx.tp_fg_peer_flags;
+
     args.kv_dtype = static_cast<KVCacheDType>(ctx.model_state.kv_dtype);
     args.kv_bf16 = ctx.model_state.kv_bf16;
     if (args.kv_dtype == KVCacheDType::ROTG4) {
         const auto& rg = ctx.model_state.kv_rotg4;
-        if (!rg.k_pool || !rg.v_pool || rg.kv_heads != 2u || rg.head_dim != 256u) {
+        if (!rg.k_pool || !rg.v_pool || rg.kv_heads != expected_kv_heads || rg.head_dim != 256u) {
             return miss("incompatible rotg4 kv geometry");
         }
         args.k_rotg4_pool = rg.k_pool;
@@ -1798,8 +1901,8 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.rotg4_kv_heads = rg.kv_heads;
         args.rotg4_format = rg.format;
     } else {
-        if (!args.kv_bf16.k_pool || !args.kv_bf16.v_pool || args.kv_bf16.kv_heads != 2u ||
-            args.kv_bf16.head_dim != 256u) {
+        if (!args.kv_bf16.k_pool || !args.kv_bf16.v_pool ||
+            args.kv_bf16.kv_heads != expected_kv_heads || args.kv_bf16.head_dim != 256u) {
             return miss("incompatible bf16 kv geometry");
         }
     }
@@ -1848,6 +1951,10 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
     }
 
+    if (group != nullptr) {
+        auto ready = group->agree_on_megakernel(true);
+        if (!ready.ok() || !ready.value()) return ready;
+    }
     const hipError_t err = use_multi
         ? launch_qwen4_35b_verify_megakernel(args, stream)
         : launch_qwen4_35b_megakernel(args, stream);
@@ -1863,6 +1970,10 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
             record_optimized_dispatch(program.dispatches[i].kernel_id);
             record_optimized_op();
         }
+    }
+    if (out_tail_begin != nullptr) {
+        *out_tail_begin = p.tail_begin;
+        return true;
     }
     Status tail_st = execute_program_range(
         program, ctx, stream, p.tail_begin, program.dispatches.size());

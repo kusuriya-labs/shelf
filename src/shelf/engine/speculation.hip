@@ -87,8 +87,10 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     shelf::state::PagedSequenceState sequence = sequence_result.release();
 
     shelf::runtime::mtp::MtpDrafterConfig drafter_config;
-    drafter_config.serial_verify = impl.model().moe_model() && sampling.temperature == 0.0f &&
-                                   env_flag_enabled("SHELF_MOE_SERIAL_VERIFY");
+    drafter_config.serial_verify =
+        (impl.config_.tp == 2u && executor.config.qwen4_35b_megakernel) ||
+        (impl.model().moe_model() && sampling.temperature == 0.0f &&
+         env_flag_enabled("SHELF_MOE_SERIAL_VERIFY"));
     drafter_config.num_drafts = mtp_drafts;
     drafter_config.window_tokens = static_cast<uint32_t>(impl.config_.mtp_window);
     drafter_config.sink_tokens = static_cast<uint32_t>(impl.config_.mtp_sink);
@@ -357,6 +359,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         private_embed = rank_model != nullptr ? rank_model->replicated_embed_tokens() : nullptr;
         if (private_lm_head == nullptr) {
             private_lm_head = &rank0.private_lm_head();
+        }
+        if (private_embed == nullptr) {
             private_embed = &rank0.private_embed_tokens();
         }
     }

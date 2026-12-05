@@ -1,5 +1,6 @@
 #include <shelf/models/qwen4/moe/moe_lowering.h>
 
+#include <optional>
 #include <string>
 
 namespace shelf {
@@ -90,12 +91,16 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
                          "down_experts");
     if (!st.ok()) return st;
 
+    const bool skip_shared_for_tp_rank =
+        !geometry.ep_enabled && geometry.shared_scale == 0.0f;
     const RT::ValueId logits = em.linear_with_lora(
         weights.router, indices.w_router, post_norm, indices.lora_router,
         std::string(debug_prefix) + "moe_router_logits", RT::ValueDType::F32);
-    const RT::ValueId shared_logit =
-        em.linear(weights.shared_gate, indices.w_shared_gate, post_norm,
-                  RT::ValueDType::F32);
+    std::optional<RT::ValueId> shared_logit;
+    if (!skip_shared_for_tp_rank) {
+        shared_logit = em.linear(weights.shared_gate, indices.w_shared_gate, post_norm,
+                                 RT::ValueDType::F32);
+    }
     {
         RT::MoeRouterNode route;
         route.experts = geometry.global_experts;
@@ -141,6 +146,17 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
         em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_expert_out";
     }
 
+    if (skip_shared_for_tp_rank) {
+        RT::ValueId output = em.value(geometry.hidden);
+        RT::MoeCombineNode n;
+        n.shape = RT::RowwiseShapeKey{geometry.hidden};
+        n.top_k = geometry.top_k;
+        n.include_shared = false;
+        em.emit(RT::PrimitiveNode{n}, {expert_out, post_norm, logits}, {output});
+        em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_combine";
+        em.pg.nodes.back().tp_combine = 1;
+        return output;
+    }
     const RT::ValueId shared_gate = em.linear_with_lora(
         weights.shared_gate_proj, indices.w_shared_gate_proj, post_norm,
         indices.lora_shared_gate_proj, std::string(debug_prefix) + "moe_shared_gate");
@@ -167,7 +183,7 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
     const RT::ValueId shared_weight = em.value(1u, RT::ValueDType::F32);
     {
         RT::SigmoidNode n{RT::RowwiseShapeKey{1u}};
-        em.emit(RT::PrimitiveNode{n}, {shared_logit}, {shared_weight});
+        em.emit(RT::PrimitiveNode{n}, {*shared_logit}, {shared_weight});
     }
 
     RT::ValueId output = em.value(geometry.hidden);

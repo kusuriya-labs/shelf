@@ -202,6 +202,12 @@ struct HostExecutionContext {
     uint32_t staged_verify_request_count = 0;
     uint32_t tp_peer_value = 0;
     void* tp_peer_out = nullptr;
+    uint32_t tp_rank = 0;
+    uint32_t tp_size = 1;
+    void* tp_fg_my_inbox = nullptr;
+    void* tp_fg_peer_inbox = nullptr;
+    uint32_t* tp_fg_my_flags = nullptr;
+    uint32_t* tp_fg_peer_flags = nullptr;
     bool capturing_graph = false;
     bool tp_active = false;
     bool hunyuan_dense = false;
@@ -288,7 +294,8 @@ Status execute_program_tp_ranges(
     ::shelf::runtime::TpBarrierHook* barrier,
     int rank,
     ::shelf::runtime::TpBarrierHook* ep_barrier = nullptr,
-    int ep_rank = 0);
+    int ep_rank = 0,
+    size_t begin_dispatch = 0);
 
 Result<HostResolvedValue> resolve_host_value(
     const ::shelf::runtime::Program& program,

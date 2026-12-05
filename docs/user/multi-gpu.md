@@ -46,6 +46,7 @@ K128 一括セットを要求する量子化方式（例: EXL3 INT8 3.05bpw）�
 | `Qwen3.8-Flash-Next-Quark-MXFP4` | `qwen4_exp` | MoE / 48 層 / 512 expert | MXFP4 | 対応 | 2 / 4 | 2 |
 | `Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 3.05bpw | 対応 | 2 / 4 | 1 |
 | `Qwen3.8-Flash-Next-DFlash2` | `qwen3` | drafter / 5 層 | — | 未対応 | — | 1 |
+| `Qwen4-35B-A3B-EXL3-INT8-4bpw` | `qwen4_moe` | MoE / 40 層 / 256 expert | EXL3 INT8 4bpw | 未計測 | 未計測 | 2 |
 
 - `qwen4_exp` の PP は各 stage が担当地の層、QSA state、PLE state を持つ。
   stage 間では HyperConnection の stream 全体（`hc_count * hidden_size`）を
@@ -71,8 +72,29 @@ K128 一括セットを要求する量子化方式（例: EXL3 INT8 3.05bpw）�
 - PP > 1 は DFlash2、MTP、hidden taps、`--dump-logits` と併用できない。
 - PP stage 内の EP / TP 展開は配線済みである。routed expert の TP 分割は
   量子化形式の alignment 条件を満たす checkpoint だけが起動できる。
-- `rotg4` KV（`rotg4` / `rotg4:k4v4` / `rotg4:k5v4`）は PP / EP / TP と併用できる（TP=1 以外の実機性能は未検証。head_dim=256 の `rotg4` 形式は各ランクの local kv_heads に従って独立に量子化・attention する）。
+- `rotg4` KV（`rotg4` / `rotg4:k4v4` / `rotg4:k5v4`）は PP / EP / TP と併用できる（head_dim=256 の `rotg4` 形式は各ランクの local kv_heads に従って独立に量子化・attention する）。`Qwen4-35B-A3B` の 2× R9700 TP=2 構成における `rotg4:k4v4` 起動例を次節に示す。
 
-詳細は [compute.md](compute.md)、[server.md](server.md)、
-[developer/multi-gpu.md](../developer/multi-gpu.md)、
-[developer/quantization.md](../developer/quantization.md) を参照。
+## 2 枚の R9700 で Qwen4-35B-A3B を実行する
+
+同じ PCIe スイッチに接続した Radeon AI PRO R9700（32 GiB）を 2 枚使用する。
+`MODEL` には PLE テーブルを含む Qwen4-35B-A3B EXL3-INT8 4 bpw のディレクトリを指定する。
+`rocm-smi --showtopop2p` で双方向の P2P 接続を確認する。
+
+```bash
+./build/shelf-compute --model-dir "$MODEL" --device 0,1 --tensor-parallel 2 \
+  --input-ids-file prompt.ids --max-new-tokens 32 --temperature 0 \
+  --kv-cache-dtype bf16 --max-seq-len 32768 --prefill-chunk 2048
+```
+
+同時に複数のリクエストを処理する場合は `--serve-stdio` を使う。
+KV の容量を優先するときは `--kv-cache-dtype rotg4:k4v4` を指定できる。
+
+```bash
+./build/shelf-compute --model-dir "$MODEL" --device 0,1 --tensor-parallel 2 \
+  --serve-stdio --max-concurrent-requests 8 --max-num-batched-tokens 2048 \
+  --prefill-chunk 2048 --max-seq-len 32768 --kv-cache-dtype rotg4:k4v4 --prefix-cache 0
+```
+
+単発で MTP を使う場合は `--mtp --mtp-drafts 2` を追加する。この構成ではターゲットが候補を 1 トークンずつ検証する。
+
+実測条件と結果は [性能記録](../perf/current.md) を参照。

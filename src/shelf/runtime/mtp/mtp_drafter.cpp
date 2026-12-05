@@ -817,6 +817,26 @@ Status restore_rank_ple(const MtpGdnRankState& state, SequenceSlotId slot, uint3
                                        row, state.stream);
 }
 
+std::size_t mtp_draft_gdn_pool_bytes(const MtpDraftGeometry& geometry,
+                                     std::uint32_t max_requests) noexcept {
+    const state::GdnStatePoolLayout draft_gdn = mtp_draft_gdn_layout(geometry);
+    return static_cast<std::size_t>(max_requests) *
+        static_cast<std::size_t>(draft_gdn.num_gdn_states) *
+        (static_cast<std::size_t>(draft_gdn.conv_history_stride) * draft_gdn.conv_history *
+             sizeof(bf16_t) +
+         static_cast<std::size_t>(draft_gdn.num_v_heads) * draft_gdn.head_k * draft_gdn.head_v *
+             sizeof(::shelf::state::GdnStateScalar));
+}
+
+std::size_t mtp_wide_workspace_extra_bytes(bool wide_hidden,
+                                           std::uint32_t effective_hidden_width,
+                                           std::size_t hidden_size,
+                                           std::uint32_t rows) noexcept {
+    if (!wide_hidden || effective_hidden_width <= hidden_size) return 0u;
+    return 16ull * static_cast<std::size_t>(rows) *
+        static_cast<std::size_t>(effective_hidden_width - hidden_size) * sizeof(bf16_t);
+}
+
 }  // namespace
 
 std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
@@ -846,15 +866,12 @@ std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
         ((static_cast<std::size_t>(full_pages) * sizeof(std::uint32_t) + 255u) / 256u) * 256u;
 
     const state::GdnStatePoolLayout draft_gdn = mtp_draft_gdn_layout(geometry);
-    const std::size_t gdn_pool =
-        static_cast<std::size_t>(draft_gdn.num_gdn_states) *
-        (static_cast<std::size_t>(draft_gdn.conv_history_stride) * draft_gdn.conv_history *
-             sizeof(bf16_t) +
-         static_cast<std::size_t>(draft_gdn.num_v_heads) * draft_gdn.head_k * draft_gdn.head_v *
-             sizeof(::shelf::state::GdnStateScalar));
+    const std::size_t gdn_pool = mtp_draft_gdn_pool_bytes(geometry, 1u);
 
     const std::uint32_t effective_hidden_width =
         hidden_width != 0u ? hidden_width : static_cast<std::uint32_t>(geometry.hidden_size);
+    const std::size_t wide_extra = mtp_wide_workspace_extra_bytes(
+        wide_hidden, effective_hidden_width, geometry.hidden_size, mtp_drafter_rows(options));
     ExecutorConfig executor_config;
     executor_config.max_batch_rows = mtp_drafter_rows(options);
     executor_config.max_scheduled_requests = 1u;
@@ -889,8 +906,8 @@ std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
             (vdim + qkdim + gdn.num_v_heads) * sizeof(float);
     }
     constexpr std::size_t kMargin = 64ull * 1024ull * 1024ull;
-    return kv + slot_pool + gdn_pool + executor + hidden_cache + history + compact +
-           extra_spec_bytes + kMargin;
+    return kv + slot_pool + gdn_pool + executor + wide_extra + hidden_cache + history +
+           compact + extra_spec_bytes + kMargin;
 }
 
 std::size_t mtp_shared_draft_reserve_bytes(
@@ -900,7 +917,9 @@ std::size_t mtp_shared_draft_reserve_bytes(
     std::size_t grouped_executor_bytes,
     bool exl3_linear_workspace,
     const shelf::weights::Exl3LinearShape& exl3_linear_shape,
-    std::uint32_t max_requests) noexcept {
+    std::uint32_t max_requests,
+    std::uint32_t hidden_width,
+    bool wide_hidden) noexcept {
     if (options.max_seq_len == 0u || options.page_tokens == 0u ||
         max_requests == 0u) {
         return 0u;
@@ -921,7 +940,10 @@ std::size_t mtp_shared_draft_reserve_bytes(
           255u) /
          256u) *
         256u;
+    const std::size_t gdn_pool = mtp_draft_gdn_pool_bytes(geometry, max_requests);
 
+    const std::uint32_t effective_hidden_width =
+        hidden_width != 0u ? hidden_width : static_cast<std::uint32_t>(geometry.hidden_size);
     ExecutorConfig executor_config;
     const uint32_t batch_rows = max_requests * (options.num_drafts + 1u);
     executor_config.max_batch_rows =
@@ -929,16 +951,25 @@ std::size_t mtp_shared_draft_reserve_bytes(
     executor_config.max_scheduled_requests = max_requests;
     executor_config.max_scheduled_output_rows = max_requests;
     executor_config.external_hidden_input = true;
+    executor_config.external_hidden_width = effective_hidden_width;
     executor_config.external_mask_bytes = draft_mask_bytes(options.max_seq_len);
     executor_config.exl3_linear_shape = exl3_linear_shape;
+    executor_config.emit_normed_token_hidden = wide_hidden;
+    executor_config.normed_token_hidden_width = effective_hidden_width;
     executor_config.rope.rotary_dim = static_cast<std::uint32_t>(
         static_cast<double>(geometry.attention_head_dim) * geometry.partial_rotary_factor);
     const std::size_t executor = executor_reserve_bytes(
-        mtp_executor_geometry(geometry), token_row_intermediate, executor_config, 1u,
+        mtp_executor_geometry(geometry), token_row_intermediate, executor_config, max_requests,
         exl3_linear_workspace) + grouped_executor_bytes;
+    const std::size_t wide_extra = mtp_wide_workspace_extra_bytes(
+        wide_hidden, effective_hidden_width, geometry.hidden_size,
+        executor_config.max_batch_rows);
+    const std::size_t hidden_cache =
+        static_cast<std::size_t>(max_requests) * (options.num_drafts + 1u) *
+        effective_hidden_width * sizeof(bf16_t);
 
     constexpr std::size_t kMargin = 64ull * 1024ull * 1024ull;
-    return kv + slot_pool + executor + kMargin;
+    return kv + slot_pool + gdn_pool + executor + wide_extra + hidden_cache + kMargin;
 }
 
 Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(

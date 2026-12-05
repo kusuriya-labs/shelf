@@ -60,12 +60,21 @@ Result<DFlash2SessionPool> DFlash2SessionPool::create(
         if (i == 0u) {
             const std::size_t per_slot = arena.used() - start_bytes;
             std::size_t shared_rec_bytes = 0u;
-            for (const DFlash2GdnRankState& g : slot.workspace.gdn_ranks) {
-                shared_rec_bytes += g.rec_bytes;
+            for (std::size_t r = 0; r < slot.workspace.gdn_ranks.size(); ++r) {
+                const bool uses_caller_arena =
+                    rank_bindings == nullptr || rank_bindings->empty()
+                        ? (r == 0u)
+                        : (r < rank_bindings->size() &&
+                           (*rank_bindings)[r].arena == &arena);
+                if (uses_caller_arena) {
+                    shared_rec_bytes += slot.workspace.gdn_ranks[r].rec_bytes;
+                }
             }
             // Slot 0 owns the recurrent snapshot every other slot shares.
+            const std::size_t extra_slots = max_sessions - 1u;
+            const std::size_t reusable = std::min(per_slot, shared_rec_bytes);
             const std::size_t projected =
-                per_slot * max_sessions - shared_rec_bytes * (max_sessions - 1u);
+                per_slot + (per_slot - reusable) * extra_slots;
             const std::size_t arena_free = arena.capacity() - start_bytes;
             if (projected > arena_free) {
                 (void)pool.shutdown();

@@ -47,11 +47,13 @@ public:
     bool supports_argmax_reduce() const noexcept override;
     Status begin_argmax(int rank, const TpArgmaxInvocation& invocation) override;
     Status finish_argmax(int rank, const TpArgmaxInvocation& invocation) override;
+    TpFineGrainedP2PView fine_grained_p2p_view(int rank) const noexcept override;
 
 private:
     HipPeerTpTransport(std::vector<int> devices, TpCombineBackend backend);
 
     Status enable_peer_access();
+    Status ensure_fg_p2p_buffers();
     Status ensure_link_staging(std::size_t bytes, std::size_t rank_count);
     Status ensure_buffers(std::size_t bytes, std::size_t rank_count);
     Status ensure_stream_signal_state();
@@ -74,6 +76,8 @@ private:
     std::array<uint32_t*, 2> stream_signal_dev_{{nullptr, nullptr}};
     std::array<uint32_t*, 2> stream_arrive_{{nullptr, nullptr}};
     bool stream_signal_allocated_ = false;
+    std::array<void*, 2> fg_inbox_{{nullptr, nullptr}};
+    std::array<uint32_t*, 2> fg_flags_{{nullptr, nullptr}};
     std::vector<void*> probe_buffers_;
     std::vector<hipStream_t> probe_streams_;
     std::vector<hipEvent_t> probe_ready_;

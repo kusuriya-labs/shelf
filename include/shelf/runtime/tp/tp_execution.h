@@ -79,6 +79,13 @@ struct TpSumTarget {
     uint32_t hc = 0;
 };
 
+struct TpFineGrainedP2PView {
+    void* my_inbox = nullptr;
+    void* peer_inbox = nullptr;
+    uint32_t* my_flags = nullptr;
+    uint32_t* peer_flags = nullptr;
+};
+
 struct TpSumInvocation {
     std::span<TpSumTarget> targets;
     std::span<hipStream_t> streams;
@@ -145,6 +152,11 @@ public:
         return Status::unsupported("argmax reduce is not supported", __FILE__, __LINE__);
     }
 
+    virtual TpFineGrainedP2PView fine_grained_p2p_view(int rank) const noexcept {
+        (void)rank;
+        return {};
+    }
+
 protected:
     TpTransport() = default;
 };
@@ -152,6 +164,8 @@ protected:
 class TpBarrierHook {
 public:
     virtual ~TpBarrierHook() = default;
+
+    virtual Result<bool> agree_on_megakernel(bool) { return false; }
 
     virtual Status arrive(int rank, const TpSumTarget& target, hipStream_t stream,
                           bool peer_written) = 0;
@@ -178,6 +192,11 @@ public:
         (void)rank;
         (void)invocation;
         return Status::unsupported("argmax reduce is not supported", __FILE__, __LINE__);
+    }
+
+    virtual TpFineGrainedP2PView fine_grained_p2p_view(int rank) const noexcept {
+        (void)rank;
+        return {};
     }
 };
 

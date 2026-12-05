@@ -444,6 +444,14 @@ Status HipPeerTpTransport::shutdown() {
         if (r < lm_recv_.size() && lm_recv_[r]) record(hipFree(lm_recv_[r]), "argmax buffer release");
         if (r < lm_sent_.size() && lm_sent_[r]) record(hipEventDestroy(lm_sent_[r]), "argmax send event release");
         if (r < lm_done_.size() && lm_done_[r]) record(hipEventDestroy(lm_done_[r]), "argmax receive event release");
+        if (r < 2u && fg_inbox_[r]) {
+            record(hipFree(fg_inbox_[r]), "tp fg inbox release");
+            fg_inbox_[r] = nullptr;
+        }
+        if (r < 2u && fg_flags_[r]) {
+            record(hipFree(fg_flags_[r]), "tp fg flags release");
+            fg_flags_[r] = nullptr;
+        }
     }
     for (const auto& retired : retired_inbox_) {
         auto scope = shelf::gpu::ScopedDevice::create(retired.first);
@@ -1137,9 +1145,64 @@ Status HipPeerTpTransport::peer_write_target(int rank, std::size_t bytes, void*&
     return Status::make_ok();
 }
 
+Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
+    if (devices_.size() != 2u || !peer_access_enabled_) return Status::make_ok();
+    if (!peer_link_[0][1] || !peer_link_[1][0]) return Status::make_ok();
+    if (fg_inbox_[0] != nullptr && fg_inbox_[1] != nullptr &&
+        fg_flags_[0] != nullptr && fg_flags_[1] != nullptr) {
+        return Status::make_ok();
+    }
+    constexpr std::size_t kFgInboxBytes = 2ull * 16ull * 2048ull * sizeof(std::uint16_t);
+    constexpr std::size_t kFgFlagsBytes = 64ull * sizeof(std::uint32_t);
+    for (std::size_t r = 0u; r < 2u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        if (fg_inbox_[r] == nullptr) {
+            hipError_t err = hipExtMallocWithFlags(&fg_inbox_[r], kFgInboxBytes, hipDeviceMallocFinegrained);
+            if (err != hipSuccess) {
+                shelf::gpu::discard_cleanup_result(hipGetLastError());
+                return Status::make_ok();
+            }
+            err = hipMemset(fg_inbox_[r], 0, kFgInboxBytes);
+            if (err != hipSuccess) {
+                return Status::hip_error("hipMemset tp fg inbox", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        if (fg_flags_[r] == nullptr) {
+            void* p = nullptr;
+            hipError_t err = hipExtMallocWithFlags(&p, kFgFlagsBytes, hipDeviceMallocFinegrained);
+            if (err != hipSuccess) {
+                shelf::gpu::discard_cleanup_result(hipGetLastError());
+                return Status::make_ok();
+            }
+            fg_flags_[r] = static_cast<std::uint32_t*>(p);
+            err = hipMemset(fg_flags_[r], 0, kFgFlagsBytes);
+            if (err == hipSuccess) err = hipStreamSynchronize(nullptr);
+            if (err != hipSuccess) {
+                return Status::hip_error("hipMemset tp fg flags", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+    }
+    return Status::make_ok();
+}
+
+TpFineGrainedP2PView HipPeerTpTransport::fine_grained_p2p_view(int rank) const noexcept {
+    if (rank < 0 || rank >= 2 || devices_.size() != 2u || !peer_access_enabled_) return {};
+    if (!peer_link_[0][1] || !peer_link_[1][0]) return {};
+    if (fg_inbox_[0] == nullptr || fg_inbox_[1] == nullptr ||
+        fg_flags_[0] == nullptr || fg_flags_[1] == nullptr) {
+        return {};
+    }
+    const std::size_t me = static_cast<std::size_t>(rank);
+    const std::size_t peer = me ^ 1u;
+    return TpFineGrainedP2PView{fg_inbox_[me], fg_inbox_[peer], fg_flags_[me], fg_flags_[peer]};
+}
+
 Status HipPeerTpTransport::verify() {
     if (verified_) return Status::make_ok();
     Status st = enable_peer_access();
+    if (!st.ok()) return st;
+    st = ensure_fg_p2p_buffers();
     if (!st.ok()) return st;
 
     const std::size_t rank_count = devices_.size();

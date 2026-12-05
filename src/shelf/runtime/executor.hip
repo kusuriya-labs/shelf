@@ -225,6 +225,18 @@ Status build_host_execution_context(
     ctx.weights = executor.host_weight_slots.data();
     ctx.device_weights = executor.host_weight_table;
     ctx.qwen4_35b_cache = &executor.qwen4_35b_megakernel_cache;
+    ctx.tp_rank = executor.config.tp != nullptr ? executor.config.tp->tp_rank
+                                                : static_cast<uint32_t>(executor.tp_rank);
+    ctx.tp_size = executor.config.tp != nullptr ? executor.config.tp->tp_size : 1u;
+    if (executor.tp_barrier != nullptr && executor.ep_barrier == nullptr &&
+        ctx.tp_size == 2u && executor.config.tp != nullptr &&
+        !executor.config.tp->ep_enabled) {
+        const auto fg = executor.tp_barrier->fine_grained_p2p_view(static_cast<int>(ctx.tp_rank));
+        ctx.tp_fg_my_inbox = fg.my_inbox;
+        ctx.tp_fg_peer_inbox = fg.peer_inbox;
+        ctx.tp_fg_my_flags = fg.my_flags;
+        ctx.tp_fg_peer_flags = fg.peer_flags;
+    }
     ctx.weight_count = program.weight_slot_count;
     ctx.parameters = executor.host_parameter_table;
     ctx.parameter_count = program.parameter_slot_count;
@@ -560,10 +572,24 @@ Status launch_program_run(
         } else {
             ctx.tp_graph_policy = ::shelf::execution::TpGraphPolicy::Disabled;
         }
+        size_t tp_tail_begin = 0u;
+        bool tp_mega_ran = false;
+        if (!layer_output_dump_enabled() && executor.config.qwen4_35b_megakernel &&
+            executor.ep_barrier == nullptr && ctx.tp_size == 2u &&
+            ctx.tp_fg_my_inbox != nullptr) {
+            auto result = ::shelf::execution::try_qwen4_35b_megakernel(
+                program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
+            if (!result.ok()) {
+                ctx.tp_segment_graphs = nullptr;
+                return result.status();
+            }
+            tp_mega_ran = result.value();
+        }
         run = runtime::execute_program_tp_ranges(
             program, ctx, stream, executor.tp_schedules[program_index],
             executor.tp_barrier, executor.tp_rank,
-            executor.ep_barrier, executor.ep_rank);
+            executor.ep_barrier, executor.ep_rank,
+            tp_mega_ran ? tp_tail_begin : 0u);
         ctx.tp_segment_graphs = nullptr;
     } else {
         bool launched = false;

@@ -187,6 +187,57 @@ __device__ __forceinline__ void grid_barrier_reset_queues(
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
 }
 
+template <typename SmemT>
+__device__ __forceinline__ void tp_allreduce_bf16_rows(
+    const Qwen4_35bMegakernelArgs& args,
+    bf16_t* buf,
+    uint32_t rows,
+    uint64_t& next_epoch,
+    SmemT&,
+    uint32_t cta,
+    uint32_t tid) {
+    if (args.tp_size <= 1u) return;
+    if (cta == 0u) {
+        const uint32_t seq = args.fg_my_flags[4u] + 1u;
+        const uint32_t slot = seq & 1u;
+        const uint32_t n_u32 = rows * 1024u;
+        const uint32_t* src32 = reinterpret_cast<const uint32_t*>(buf);
+        uint32_t* __restrict__ dst_peer32 =
+            reinterpret_cast<uint32_t*>(args.fg_peer_inbox) + slot * (16u * 1024u);
+        const volatile uint32_t* __restrict__ src_peer32 =
+            reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (16u * 1024u);
+#pragma nounroll
+        for (uint32_t i = tid; i < n_u32; i += 256u) {
+            dst_peer32[i] = src32[i];
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0u) {
+            __hip_atomic_store(&args.fg_peer_flags[slot], seq,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        while (__hip_atomic_load(&args.fg_my_flags[slot], __ATOMIC_ACQUIRE,
+                                 __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+            __builtin_amdgcn_s_sleep(2);
+        }
+        uint32_t* out32 = reinterpret_cast<uint32_t*>(buf);
+#pragma nounroll
+        for (uint32_t i = tid; i < n_u32; i += 256u) {
+            const uint32_t ov = src32[i];
+            const uint32_t pv = src_peer32[i];
+            const float lo =
+                __uint_as_float((ov & 0xffffu) << 16u) + __uint_as_float((pv & 0xffffu) << 16u);
+            const float hi =
+                __uint_as_float(ov & 0xffff0000u) + __uint_as_float(pv & 0xffff0000u);
+            const uint32_t b0 = static_cast<uint32_t>(to_bf16(lo).data);
+            const uint32_t b1 = static_cast<uint32_t>(to_bf16(hi).data);
+            out32[i] = b0 | (b1 << 16u);
+        }
+        if (tid == 0u) args.fg_my_flags[4u] = seq;
+    }
+    grid_barrier(args.ctrl, next_epoch, tid);
+}
+
 __device__ __forceinline__ int32x2_t decode_exl3_tile_a(
     const uint32_t* tile, uint32_t rate_x2, uint32_t lane) {
     const uint32_t kWords = 4u * rate_x2;
@@ -801,17 +852,22 @@ __device__ __forceinline__ void run_gdn_core(
     uint32_t tid,
     uint32_t slot) {
     uint8_t* sc = args.scratch;
+    const uint32_t gdn_val_heads = args.gdn_val_heads;
+    const uint32_t gdn_key_feat = args.gdn_key_heads * 128u;
+    const uint32_t qk_ctas = (2u * gdn_key_feat) >> 8u;
+    const uint32_t k_cta_start = qk_ctas >> 1u;
+    const uint32_t conv_ctas = (2u * gdn_key_feat + gdn_val_heads * 128u) >> 8u;
     bf16_t* qkv = reinterpret_cast<bf16_t*>(sc + kQwen4_35bOffGdnQkv);
     bf16_t* z = reinterpret_cast<bf16_t*>(sc + kQwen4_35bOffGdnZ);
     bf16_t* b_buf = reinterpret_cast<bf16_t*>(sc + kQwen4_35bOffGdnAB);
-    bf16_t* a_buf = b_buf + kQwen4_35bGdnValHeads;
+    bf16_t* a_buf = b_buf + gdn_val_heads;
     bf16_t* act = reinterpret_cast<bf16_t*>(sc + kQwen4_35bOffGdnAct);
     float* nq = reinterpret_cast<float*>(sc + kQwen4_35bOffGdnNq);
     float* nk = reinterpret_cast<float*>(sc + kQwen4_35bOffGdnNk);
     float* rec = reinterpret_cast<float*>(sc + kQwen4_35bOffGdnRec);
     bf16_t* gated = reinterpret_cast<bf16_t*>(sc + kQwen4_35bOffGdnGated);
 
-    if (cta < 32u && slot < args.gdn_state.max_sequences) {
+    if (cta < conv_ctas && slot < args.gdn_state.max_sequences) {
         const uint32_t ch = cta * kThreads + tid;
         bf16_t* cstate = args.gdn_state.conv_base +
             static_cast<uint64_t>(slot) * args.gdn_state.conv_slot_stride +
@@ -829,12 +885,12 @@ __device__ __forceinline__ void run_gdn_core(
         cstate[ch] = to_bf16(s1);
         cstate[args.gdn_state.conv_history_stride + ch] = to_bf16(s2);
         cstate[2ull * args.gdn_state.conv_history_stride + ch] = x_b;
-        if (cta >= 16u) {
+        if (cta >= qk_ctas) {
             act[ch] = act_bf;
         } else {
-            const bool is_k = (cta >= 8u);
+            const bool is_k = (cta >= k_cta_start);
             const uint32_t half = tid >> 7u;
-            const uint32_t head = (cta & 7u) * 2u + half;
+            const uint32_t head = (cta & (k_cta_start - 1u)) * 2u + half;
             const uint32_t d = tid & 127u;
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
@@ -852,7 +908,8 @@ __device__ __forceinline__ void run_gdn_core(
             float* dst = (is_k ? nk : nq) + head * kQwen4_35bGdnHeadDim;
             dst[d] = (xf * inv) * post;
         }
-    } else if (cta >= 32u && cta < 64u && args.weights[ld.w_attn1].encoding != kEncBf16) {
+    } else if (cta >= 32u && cta < 64u && args.weights[ld.w_attn1].encoding != kEncBf16 &&
+               args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) {
         const uint32_t nb = cta - 32u;
         const float* yprime_split = reinterpret_cast<const float*>(sc + kQwen4_35bScratchOffYprime);
         if (tid < 128u) {
@@ -865,7 +922,7 @@ __device__ __forceinline__ void run_gdn_core(
     }
     grid_barrier(ctrl, next_epoch, tid);
 
-    if (cta < 128u && slot < args.gdn_state.max_sequences) {
+    if (cta < gdn_val_heads * 4u && slot < args.gdn_state.max_sequences) {
         constexpr uint32_t kVTile = 32u;
         constexpr uint32_t kV4 = kVTile / 4u;
         constexpr uint32_t kWk = 128u;
@@ -972,7 +1029,7 @@ __device__ __forceinline__ void run_gdn_core(
             }
             const float d_t = s.u.gdn.d_t;
             const float beta = s.u.gdn.beta;
-            const bf16_t* vp = act + 2u * kQwen4_35bGdnKeyFeat + v_head * 128u + v0 + lane_v4 * 4u;
+            const bf16_t* vp = act + 2u * gdn_key_feat + v_head * 128u + v0 + lane_v4 * 4u;
             float4 delta;
             delta.x = (bf16_ptr(vp + 0u) - kv_sum.x * d_t) * beta;
             delta.y = (bf16_ptr(vp + 1u) - kv_sum.y * d_t) * beta;
@@ -1003,7 +1060,7 @@ __device__ __forceinline__ void run_gdn_core(
     }
     grid_barrier(ctrl, next_epoch, tid);
 
-    if (cta < 32u) {
+    if (cta < gdn_val_heads) {
         const uint32_t v_head = cta;
         const float* rv = rec + v_head * 128u;
         const bf16_t* zv = z + v_head * 128u;
@@ -1140,9 +1197,11 @@ __device__ __forceinline__ void run_qsa_core_impl(
     if (tid == 0u) s.tile = 0u;
     __syncthreads();
 
-    if (cta < 18u) {
-        const bool is_k = (cta >= 16u);
-        const uint32_t head = is_k ? (cta - 16u) : cta;
+    const uint32_t qsa_q_heads = args.qsa_num_heads;
+    const uint32_t qsa_kv_heads = args.qsa_kv_heads;
+    if (cta < qsa_q_heads + qsa_kv_heads) {
+        const bool is_k = (cta >= qsa_q_heads);
+        const uint32_t head = is_k ? (cta - qsa_q_heads) : cta;
         const bf16_t* src = is_k ? (k_raw + head * 256u) : (qproj + head * 512u);
         const bf16_t* nw = static_cast<const bf16_t*>(
             args.params[is_k ? ld.p_attn1 : ld.p_attn0].device_ptr);
@@ -1291,7 +1350,7 @@ __device__ __forceinline__ void run_qsa_core_impl(
     }
     grid_barrier(ctrl, next_epoch, tid);
 
-    if (cta < 2u && slot < args.table.max_sequences) {
+    if (cta < qsa_kv_heads && slot < args.table.max_sequences) {
         const uint32_t kv_head = cta;
         if constexpr (kKvDType == KVCacheDType::BF16) {
             const uint32_t page_tokens = args.kv_bf16.page_tokens;
@@ -1789,7 +1848,7 @@ __device__ __forceinline__ void run_qsa_core_impl(
     const uint32_t sb_end = ((split + 1u) * sel_cnt) / kQwen4_35bAttnSplits;
 
     if constexpr (kKvDType == KVCacheDType::BF16) {
-        if (cta < 2u * kQwen4_35bAttnSplits) {
+        if (cta < qsa_kv_heads * kQwen4_35bAttnSplits) {
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             const uint32_t qh = kv_head * 8u + warp;
@@ -1854,7 +1913,7 @@ __device__ __forceinline__ void run_qsa_core_impl(
 
         grid_barrier(ctrl, next_epoch, tid);
 
-        if (cta < 16u) {
+        if (cta < qsa_q_heads) {
             const uint32_t reduce_qh = cta;
             const float* pbase = attn_partials +
                 static_cast<size_t>(reduce_qh) * kQwen4_35bAttnSplits * kRotG4PartialFloats;
@@ -1877,7 +1936,7 @@ __device__ __forceinline__ void run_qsa_core_impl(
         }
         grid_barrier(ctrl, next_epoch, tid);
     } else {
-        if (cta < 2u * kQwen4_35bAttnSplits) {
+        if (cta < qsa_kv_heads * kQwen4_35bAttnSplits) {
             const uint32_t wave = tid >> 5u;
             const uint32_t lane = tid & 31u;
             const uint32_t qh = kv_head * 8u + wave;
@@ -2036,7 +2095,7 @@ __device__ __forceinline__ void run_qsa_core_impl(
         }
         grid_barrier(ctrl, next_epoch, tid);
 
-        if (cta < 16u) {
+        if (cta < qsa_q_heads) {
             const uint32_t reduce_qh = cta;
             const float* pbase = attn_partials +
                 static_cast<uint64_t>(reduce_qh) * kQwen4_35bAttnSplits * kRotG4PartialFloats;
@@ -2073,7 +2132,7 @@ __device__ __forceinline__ void run_qsa_core_impl(
         grid_barrier(ctrl, next_epoch, tid);
     }
 
-    if (cta < 32u) {
+    if (cta < qsa_q_heads * 2u) {
         const uint32_t warp = tid >> 5u;
         const uint32_t lane = tid & 31u;
         if (warp == 0u) {
@@ -2143,7 +2202,7 @@ __device__ __forceinline__ void run_qsa_core(
         ctrl->qsa_rope_cos, ctrl->qsa_rope_sin, 0u);
 }
 
-template <KVCacheDType kKvDType>
+template <KVCacheDType kKvDType, uint32_t kTpSize = 1u>
 __device__ __forceinline__ void run_qsa_core_batch(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -2166,10 +2225,16 @@ __device__ __forceinline__ void run_qsa_core_batch(
     uint32_t* const qc_base = reinterpret_cast<uint32_t*>(args.scratch + kQwen4_35bVerifyOffQCodes);
     float* const qs_base = reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffQScales);
 
-    const uint32_t p1_tasks = batch_n * 24u;
-    for (uint32_t t = cta; t < p1_tasks; t += kGrid) {
-        const uint32_t b = t / 24u;
-        const uint32_t sub = t % 24u;
+    {
+        constexpr bool is_tp2 = (kTpSize == 2u);
+        constexpr uint32_t q_heads = is_tp2 ? 8u : 16u;
+        constexpr uint32_t kv_heads = is_tp2 ? 1u : 2u;
+        constexpr uint32_t qk_subs = q_heads + kv_heads;
+        constexpr uint32_t p1_subs = qk_subs + 6u;
+        const uint32_t p1_tasks = batch_n * p1_subs;
+        for (uint32_t t = cta; t < p1_tasks; t += kGrid) {
+        const uint32_t b = is_tp2 ? (t / 15u) : (t / 24u);
+        const uint32_t sub = t - b * p1_subs;
         const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
@@ -2182,9 +2247,9 @@ __device__ __forceinline__ void run_qsa_core_batch(
         bf16_t* const q_rot = shared_q_rot + m * 4096u;
         bf16_t* const k_rot = shared_k_rot + m * 512u;
 
-        if (sub < 18u) {
-            const bool is_k = (sub >= 16u);
-            const uint32_t head = is_k ? (sub - 16u) : sub;
+        if (sub < qk_subs) {
+            const bool is_k = (sub >= q_heads);
+            const uint32_t head = is_k ? (sub - q_heads) : sub;
             const bf16_t* src = is_k ? (k_raw + head * 256u) : (qproj + head * 512u);
             const bf16_t* nw = static_cast<const bf16_t*>(
                 args.params[is_k ? ld.p_attn1 : ld.p_attn0].device_ptr);
@@ -2205,8 +2270,8 @@ __device__ __forceinline__ void run_qsa_core_batch(
                               : __fmaf_rn(normed, c, __fmul_rn(s.red[partner], sn));
             }
             dst[tid] = to_bf16(y);
-        } else if (sub < 22u) {
-            const uint32_t ih = sub - 18u;
+        } else if (sub < qk_subs + 4u) {
+            const uint32_t ih = sub - qk_subs;
             const bf16_t* src = idx_qk + ih * 128u;
             const bf16_t* nw = static_cast<const bf16_t*>(args.params[ld.p_attn2].device_ptr);
             const float x = tid < 128u ? bf16_ptr(src + tid) : 0.0f;
@@ -2232,7 +2297,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 }
                 idx_q[ih * 128u + tid] = to_bf16(y);
             }
-        } else if (sub == 22u && slot < args.qsa_state.max_sequences) {
+        } else if (sub == qk_subs + 4u && slot < args.qsa_state.max_sequences) {
             bf16_t* pooled = args.qsa_state.pooled_base +
                 static_cast<uint64_t>(slot) * args.qsa_state.pooled_slot_stride +
                 static_cast<uint64_t>(ld.state_index) * args.qsa_state.pooled_layer_stride;
@@ -2314,7 +2379,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 *pool_cnt_p = pool_cnt;
             }
         } else if constexpr (kKvDType == KVCacheDType::BF16) {
-            if (sub == 23u && slot < args.table.max_sequences) {
+            if (sub == qk_subs + 5u && slot < args.table.max_sequences) {
                 const uint32_t page_tokens = args.kv_bf16.page_tokens;
                 const uint32_t pg_idx = pos / page_tokens;
                 const uint32_t phys = pg_idx < args.table.block_table_stride
@@ -2324,17 +2389,20 @@ __device__ __forceinline__ void run_qsa_core_batch(
                     const size_t tok_off = static_cast<size_t>(ld.state_index) * args.kv_bf16.elems_per_layer +
                         static_cast<size_t>(phys) * args.kv_bf16.elems_per_page +
                         static_cast<size_t>(pos % page_tokens) * args.kv_bf16.elems_per_token;
-                    args.kv_bf16.v_pool[tok_off + tid] = v_raw[tid];
-                    args.kv_bf16.v_pool[tok_off + 256u + tid] = v_raw[256u + tid];
+                    for (uint32_t kh = 0u; kh < kv_heads; ++kh) {
+                        args.kv_bf16.v_pool[tok_off + kh * 256u + tid] = v_raw[kh * 256u + tid];
+                    }
                 }
             }
+        }
         }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    if (cta < batch_n * 2u) {
-        const uint32_t b = cta >> 1u;
-        const uint32_t kv_head = cta & 1u;
+    if (cta < batch_n * (kTpSize == 2u ? 1u : 2u)) {
+        constexpr bool is_tp2 = (kTpSize == 2u);
+        const uint32_t b = is_tp2 ? cta : (cta >> 1u);
+        const uint32_t kv_head = is_tp2 ? 0u : (cta & 1u);
         const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
@@ -2810,13 +2878,14 @@ __device__ __forceinline__ void run_qsa_core_batch(
     }
 
     const uint32_t splits = kQwen4_35bAttnSplits / batch_n;
-    const uint32_t attn_tasks = batch_n * 2u * splits;
+    const uint32_t attn_tasks = batch_n * (kTpSize == 2u ? 1u : 2u) * splits;
     const float attn_scale = 1.0f / sqrtf(256.0f);
     if (cta < attn_tasks) {
-        const uint32_t b = cta / (2u * splits);
-        const uint32_t rem = cta % (2u * splits);
-        const uint32_t kv_head = rem / splits;
-        const uint32_t split = rem % splits;
+        constexpr bool is_tp2 = (kTpSize == 2u);
+        const uint32_t q_sp = cta / splits;
+        const uint32_t split = cta - q_sp * splits;
+        const uint32_t b = is_tp2 ? q_sp : (q_sp >> 1u);
+        const uint32_t kv_head = is_tp2 ? 0u : (q_sp & 1u);
         const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
@@ -3057,14 +3126,18 @@ __device__ __forceinline__ void run_qsa_core_batch(
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    for (uint32_t rt = cta; rt < batch_n * 16u; rt += kGrid) {
-        const uint32_t b = rt >> 4u;
-        const uint32_t reduce_qh = rt & 15u;
+    {
+        constexpr bool is_tp2 = (kTpSize == 2u);
+        constexpr uint32_t q_heads = is_tp2 ? 8u : 16u;
+        constexpr uint32_t kv_heads = is_tp2 ? 1u : 2u;
+        for (uint32_t rt = cta; rt < batch_n * q_heads; rt += kGrid) {
+        const uint32_t b = rt >> (is_tp2 ? 3u : 4u);
+        const uint32_t reduce_qh = rt & (q_heads - 1u);
         const uint32_t kv_head = reduce_qh >> 3u;
         const uint32_t warp_qh = reduce_qh & 7u;
         const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
         float* const attn_out = shared_attn_out + m * 4096u;
-        const uint32_t base_cta = (b * 2u + kv_head) * splits;
+        const uint32_t base_cta = (b * kv_heads + kv_head) * splits;
         float gm = -1e30f, gl = 0.0f, go = 0.0f;
         for (uint32_t sp = 0u; sp < splits; ++sp) {
             const float* p = attn_partials +
@@ -3099,12 +3172,16 @@ __device__ __forceinline__ void run_qsa_core_batch(
             }
             attn_out[reduce_qh * 256u + tid] = (val * rot::kInvSqrt256) * rot::sign_of(tid + s.tile, rot::kSaltVO);
         }
+        }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
-    for (uint32_t ct = cta; ct < batch_n * 32u; ct += kGrid) {
-        const uint32_t b = ct >> 5u;
-        const uint32_t chunk = ct & 31u;
+    {
+        constexpr bool is_tp2 = (kTpSize == 2u);
+        constexpr uint32_t q_chunks = is_tp2 ? 16u : 32u;
+        for (uint32_t ct = cta; ct < batch_n * q_chunks; ct += kGrid) {
+        const uint32_t b = ct >> (is_tp2 ? 4u : 5u);
+        const uint32_t chunk = ct & (q_chunks - 1u);
         const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
         const uint32_t warp = tid >> 5u;
         const uint32_t lane = tid & 31u;
@@ -3141,11 +3218,12 @@ __device__ __forceinline__ void run_qsa_core_batch(
                     bf16_ptr(&b2) * f16_bits_to_f32(suh[2]),
                     bf16_ptr(&b3) * f16_bits_to_f32(suh[3]),
                     lane, qsc, true);
-                uint32_t* const q_codes_dst = qc_base + m * 32u * 32u;
-                float* const q_scales_dst = qs_base + m * 32u;
+                uint32_t* const q_codes_dst = qc_base + m * q_chunks * 32u;
+                float* const q_scales_dst = qs_base + m * q_chunks;
                 q_codes_dst[chunk * 32u + lane] = packed;
                 if (lane == 0u) q_scales_dst[chunk] = qsc;
             }
+        }
         }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
@@ -3192,7 +3270,7 @@ __device__ __forceinline__ void run_moe_router_and_prequant_shared(
             ctrl->router_logits[cta * 2u + tid] = s.red[b] + s.red[b + 1u] + s.red[b + 2u] + s.red[b + 3u];
         }
     }
-    if (cta == 0u && warp == 0u) {
+    if (cta == 0u && warp == 0u && ld.w_shared_gate != runtime::kNoWeight) {
         const bf16_t* ws = static_cast<const bf16_t*>(args.weights[ld.w_shared_gate].device_ptr);
         float sg_acc = 0.0f;
         for (uint32_t c = lane * 8u; c < kH; c += 256u) {
@@ -3204,7 +3282,7 @@ __device__ __forceinline__ void run_moe_router_and_prequant_shared(
 #pragma unroll
         for (uint32_t off = 16u; off > 0u; off >>= 1u) sg_acc += __shfl_down(sg_acc, off, 32);
         if (lane == 0u) ctrl->shared_logit = sg_acc;
-    } else if (cta >= 1u && cta <= 4u) {
+    } else if (cta >= 1u && cta <= 4u && ld.w_shared_gate_proj != runtime::kNoWeight) {
         const bool is_up = (cta > 2u);
         const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
         if (sw.encoding != kEncBf16) {

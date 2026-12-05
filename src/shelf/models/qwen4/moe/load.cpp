@@ -361,13 +361,19 @@ Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena
     RankWeights out;
     out.layers.resize(config.num_hidden_layers);
     out.ffn.resize(config.num_hidden_layers);
+    out.mtp_split = options.mtp_split;
 
     const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
                               const std::string& prefix,
                               const shelf::weights::WeightLoadOptions& layer_options,
                               MoeWeights& ffn) {
-        return load_moe(layer_reader, prefix, config, options.tp_size, options.tp_rank,
-                        arena, stream, layer_options, ffn, ep_size, options.ep_rank);
+        const bool unsplit_mtp = !options.mtp_split && prefix == "mtp.layers.0.";
+        const std::uint32_t eff_tp = unsplit_mtp ? 1u : options.tp_size;
+        const std::uint32_t eff_tp_rank = unsplit_mtp ? 0u : options.tp_rank;
+        const std::uint32_t eff_ep = unsplit_mtp ? 1u : ep_size;
+        const std::uint32_t eff_ep_rank = unsplit_mtp ? 0u : options.ep_rank;
+        return load_moe(layer_reader, prefix, config, eff_tp, eff_tp_rank,
+                        arena, stream, layer_options, ffn, eff_ep, eff_ep_rank);
     };
 
     Qwen4RankLoadOptions rank_options;

@@ -902,6 +902,33 @@ void test_eligibility_contract() {
         check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx),
               "verify defer_state_store=0 rejected");
     }
+
+    {
+        uint16_t dummy_inbox[4]{};
+        uint32_t dummy_flags[4]{};
+        shelf::execution::HostExecutionContext tpctx = ctx;
+        tpctx.tp_size = 2u;
+        tpctx.tp_rank = 1u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(tpctx),
+              "tp_size=2 without fg p2p buffers rejected");
+
+        tpctx.tp_fg_my_inbox = dummy_inbox;
+        tpctx.tp_fg_peer_inbox = dummy_inbox;
+        tpctx.tp_fg_my_flags = dummy_flags;
+        tpctx.tp_fg_peer_flags = dummy_flags;
+        check(shelf::execution::qwen4_35b_megakernel_eligible(tpctx),
+              "tp_size=2 with fg p2p buffers accepted for B=1");
+
+        tpctx.actual_rows = 4u;
+        tpctx.num_requests = 4u;
+        tpctx.num_decode_requests = 4u;
+        check(shelf::execution::qwen4_35b_megakernel_eligible(tpctx),
+              "tp_size=2 with fg p2p buffers accepted for B=4 BatchDecode");
+
+        tpctx.tp_active = true;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(tpctx),
+              "tp_size=2 with tp_active=true rejected");
+    }
 }
 
 void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {

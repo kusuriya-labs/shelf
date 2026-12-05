@@ -56,7 +56,8 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
 Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const Qwen4TextConfig& config,
     const moe::Qwen4MoeRankWeights& weights,
-    const Qwen4LowerOptions& options = {});
+    const Qwen4LowerOptions& options = {},
+    const shelf::weights::MatrixWeight* lm_head_override = nullptr);
 
 }  // namespace qwen4
 }  // namespace shelf

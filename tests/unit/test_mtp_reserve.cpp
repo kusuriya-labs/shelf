@@ -236,6 +236,80 @@ int main() {
             q4_geometry, single_opts, 512u, 0u, true, {}, &q4_gdn, 8192u, true, 4ull * kMiB);
         check(wide_reserve > base_reserve + 4ull * kMiB,
               "single drafter reserve accounts for wide external hidden, emit_normed and extra spec buffers");
+
+        const std::size_t shared_base = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
+            q4_geometry, single_opts, 512u, 0u, true, {}, 4u);
+        const std::size_t shared_wide = shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
+            q4_geometry, single_opts, 512u, 0u, true, {}, 4u, 8192u, true);
+        check(shared_wide > shared_base,
+              "shared drafter reserve accounts for wide external hidden and emit_normed");
+
+        struct FakeQsaTpRankModel final : shelf::runtime::TpRankModel {
+            shelf::runtime::ModelGeometry geom{};
+            shelf::runtime::TensorParallelContext ctx{};
+            shelf::runtime::KvGeometry kv{};
+            shelf::state::GdnStatePoolLayout gdn{};
+            shelf::scheduling::StopTokens stops{};
+            shelf::runtime::mtp::MtpDraftGeometry draft{};
+            shelf::weights::Exl3LinearShape shape{};
+            bool per_rank = false;
+
+            const shelf::runtime::ModelGeometry& geometry() const override { return geom; }
+            const shelf::runtime::TensorParallelContext& context() const override { return ctx; }
+            const shelf::runtime::KvGeometry& kv_geometry() const override { return kv; }
+            const shelf::state::GdnStatePoolLayout& gdn_layout() const override { return gdn; }
+            const shelf::scheduling::StopTokens& stop_tokens() const override { return stops; }
+            std::uint64_t weight_bytes() const override { return 0u; }
+            std::size_t token_row_ffn_size() const override { return 512u; }
+            bool uses_exl3_linear() const override { return true; }
+            shelf::weights::Exl3LinearShape mtp_exl3_linear_shape() const override {
+                return shape;
+            }
+            shelf::runtime::mtp::MtpDraftGeometry mtp_draft_geometry() const override {
+                return draft;
+            }
+            bool uses_qsa_state() const override { return true; }
+            std::uint32_t normed_token_hidden_width() const override { return 8192u; }
+            shelf::Result<shelf::runtime::ModelDefinition> build_model_definition(
+                const shelf::runtime::ExecutorConfig&) const override {
+                return shelf::Status::unsupported("unused", __FILE__, __LINE__);
+            }
+            bool mtp_uses_per_rank_input() const override { return per_rank; }
+        };
+
+        FakeQsaTpRankModel unsplit_model;
+        unsplit_model.ctx.tp_size = 2u;
+        unsplit_model.ctx.local_key_value_heads = 1u;
+        unsplit_model.draft = q4_geometry;
+        unsplit_model.gdn = gdn_local;
+        unsplit_model.shape.max_k = 2048u;
+        unsplit_model.shape.max_out_features = 4096u;
+        unsplit_model.shape.max_dense_bytes = 2048u * 4096u * 2u;
+        unsplit_model.per_rank = false;
+
+        shelf::runtime::MtpBatchReserveConfig tp_cfg;
+        tp_cfg.enabled = true;
+        tp_cfg.num_drafts = 2u;
+        tp_cfg.max_seq_len = 524288u;
+        tp_cfg.page_tokens = 16u;
+        tp_cfg.max_batch_rows = 512u;
+        tp_cfg.kv_dtype = shelf::kernel::KVCacheDType::BF16;
+        tp_cfg.max_requests = 1u;
+
+        const std::size_t unsplit_r0 = shelf::models::mtp_batch_reserve_bytes(
+            unsplit_model, q4_geometry, tp_cfg, gdn_local, 0u);
+        const std::size_t unsplit_r1 = shelf::models::mtp_batch_reserve_bytes(
+            unsplit_model, q4_geometry, tp_cfg, gdn_local, 1u);
+        check(unsplit_r1 > 0u && unsplit_r0 > unsplit_r1 + 512ull * kMiB,
+              "unsplit qsa mtp tp reserve puts drafter on rank 0 only and full kv on rank 0");
+
+        unsplit_model.per_rank = true;
+        const std::size_t split_r0 = shelf::models::mtp_batch_reserve_bytes(
+            unsplit_model, q4_geometry, tp_cfg, gdn_local, 0u);
+        const std::size_t split_r1 = shelf::models::mtp_batch_reserve_bytes(
+            unsplit_model, q4_geometry, tp_cfg, gdn_local, 1u);
+        check(split_r0 == split_r1 && unsplit_r0 > split_r0,
+              "split qsa mtp tp reserve matches across ranks and uses local kv heads");
     }
 
     if (g_fail != 0) {
