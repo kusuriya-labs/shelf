@@ -144,6 +144,7 @@ int main(int argc, char** argv) {
     config.loop_depth = static_cast<uint32_t>(opt.loop_depth);
     config.loop_gate = opt.loop_gate;
     config.loop_cd_alpha = opt.loop_cd_alpha;
+    config.ja_langmix_guard = opt.ja_langmix_guard;
     if (resolved.has_rope_profile) config.rope_profile = resolved.rope_profile;
     if (resolved.has_rope_profile) {
         const auto& rope_profile = resolved.rope_profile;

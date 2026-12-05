@@ -13,6 +13,7 @@
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/state_types.h>
@@ -182,9 +183,16 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     const auto t_prefill_start = std::chrono::steady_clock::now();
     const uint32_t mtp_boundary = impl.model().moe_model() && session.prefix_cache_active()
         ? runtime::dflash2_prefill_tail_position(prompt_ids.size(), impl.config_.page_tokens) : 0u;
+    runtime::SamplingConfig prefill_sampling = sampling;
+    runtime::JaLangMixRequestState langmix;
+    const bool langmix_enabled = runtime::ja_langmix_guard_enabled();
+    if (langmix_enabled) {
+        langmix.reset_for_prompt(prompt_ids);
+        prefill_sampling.langmix_guard_flags = langmix.active_flags();
+    }
     auto prefill_result = shelf::runtime::mtp::mtp_spec_prefill(
         *drafter, executor, sequence, prompt_ids.data(),
-        static_cast<uint32_t>(prompt_ids.size()), sampling, nullptr, nullptr, 0u, mtp_boundary);
+        static_cast<uint32_t>(prompt_ids.size()), prefill_sampling, nullptr, nullptr, 0u, mtp_boundary);
     if (!prefill_result.ok()) {
         cleanup();
         return prefill_result.status();
@@ -192,6 +200,10 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     int32_t pending = prefill_result.value().pending_token;
     SpeculationResult result;
     result.generated_ids.push_back(pending);
+    if (langmix_enabled) {
+        langmix.ingest_token(pending);
+        drafter->sampling.langmix_guard_flags = langmix.active_flags();
+    }
     runtime::OnlineNgramMatcher ngram(impl.config_.ngram);
     if (impl.config_.ngram.enabled) {
         ngram.ingest_span(prompt_ids);
@@ -235,7 +247,13 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
             if (impl.config_.ngram.enabled) {
                 ngram.ingest_timed(step.emitted[i]);
             }
+            if (langmix_enabled) {
+                langmix.ingest_token(step.emitted[i]);
+            }
             ++decode_tokens;
+        }
+        if (langmix_enabled) {
+            drafter->sampling.langmix_guard_flags = langmix.active_flags();
         }
         pending = step.pending_token;
         finished = step.finished;
@@ -493,7 +511,14 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     runtime::DFlash2SpecDecoder decoder = decoder_result.release();
     runtime::DFlash2SpecTiming timing;
     decoder.timing = &timing;
-    runtime::dflash2_spec_decoder_set_sampling(decoder, sampling);
+    runtime::SamplingConfig dflash_sampling = sampling;
+    runtime::JaLangMixRequestState langmix;
+    const bool langmix_enabled = runtime::ja_langmix_guard_enabled();
+    if (langmix_enabled) {
+        langmix.reset_for_prompt(prompt_ids);
+        dflash_sampling.langmix_guard_flags = langmix.active_flags();
+    }
+    runtime::dflash2_spec_decoder_set_sampling(decoder, dflash_sampling);
 
     SpeculationResult result;
     uint32_t decode_tokens = 0u;
@@ -516,6 +541,10 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     }
     int32_t pending = prefill_result.value().pending_token;
     result.generated_ids.push_back(pending);
+    if (langmix_enabled) {
+        langmix.ingest_token(pending);
+        decoder.sampling.langmix_guard_flags = langmix.active_flags();
+    }
     runtime::OnlineNgramMatcher ngram(impl.config_.ngram);
     if (impl.config_.ngram.enabled) {
         ngram.ingest_span(prompt_ids);
@@ -571,7 +600,13 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
             if (impl.config_.ngram.enabled) {
                 ngram.ingest_timed(step.emitted[i]);
             }
+            if (langmix_enabled) {
+                langmix.ingest_token(step.emitted[i]);
+            }
             ++decode_tokens;
+        }
+        if (langmix_enabled) {
+            decoder.sampling.langmix_guard_flags = langmix.active_flags();
         }
         pending = step.pending_token;
         finished = step.finished;

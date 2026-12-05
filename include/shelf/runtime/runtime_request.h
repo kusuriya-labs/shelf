@@ -4,6 +4,7 @@
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
+#include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/core/status.h>
@@ -119,6 +120,7 @@ struct RuntimeRequest {
     OnlineNgramProposal pending_ngram_proposal{};
     bool ngram_round_active = false;
     bool ngram_stats_committed = false;
+    JaLangMixRequestState langmix{};
 
     std::string error_message;
 };

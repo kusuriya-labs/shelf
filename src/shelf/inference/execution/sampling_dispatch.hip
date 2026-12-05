@@ -3,6 +3,7 @@
 #include <shelf/kernels/optimized/sampling.h>
 #include <shelf/kernels/optimized/stochastic_sampling.h>
 #include <shelf/kernels/optimized/radix_topn.h>
+#include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
@@ -18,8 +19,10 @@
 #include <shelf/inference/execution/selectors/selector_limits.h>
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 namespace shelf::execution {
 namespace {
@@ -90,6 +93,14 @@ Result<OptimizedLaunchResult> resolve_sampling(
     if (choice.implementation == SamplingImplementation::Correctness) {
         if (has_token_bitmask)
             return Status::unsupported("token bitmask requires optimized sampling", __FILE__, __LINE__);
+        if (::shelf::runtime::ja_langmix_guard_enabled()) {
+            static std::atomic<bool> warned_correctness{false};
+            if (!warned_correctness.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[ja_langmix_guard] WARNING: skipped on correctness sampling fallback (outputs=%u, vocab=%u)\n",
+                             outputs, vocab);
+            }
+        }
         return kNone;
     }
     if (has_token_bitmask) {
@@ -100,6 +111,38 @@ Result<OptimizedLaunchResult> resolve_sampling(
             return Status::hip_error("token bitmask launch", hipGetErrorString(err),
                                      __FILE__, __LINE__);
         record_physical_launch(1);
+    }
+
+    if (::shelf::runtime::ja_langmix_guard_enabled()) {
+        const uint8_t* d_classes = ::shelf::runtime::ja_langmix_device_classes();
+        const uint32_t guard_vocab = ::shelf::runtime::ja_langmix_device_vocab_size();
+        if (d_classes == nullptr || guard_vocab < vocab) {
+            static std::atomic<bool> warned_table_mismatch{false};
+            if (!warned_table_mismatch.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[ja_langmix_guard] WARNING: skipped because device class table is unavailable or smaller than vocab (ptr=%p, guard_vocab=%u, vocab=%u)\n",
+                             static_cast<const void*>(d_classes), guard_vocab, vocab);
+            }
+        } else {
+            const auto& gcfg = ::shelf::runtime::ja_langmix_guard_config();
+            ::shelf::kernel::JaLangMixGuardKernelArgs gargs;
+            gargs.logits = static_cast<float*>(in.ptr);
+            gargs.sampling = ctx.output_sampling_params;
+            gargs.token_classes = d_classes;
+            gargs.outputs = outputs;
+            gargs.vocab_size = vocab;
+            gargs.logits_row_stride = in.row_stride;
+            gargs.tau_hanzi = gcfg.tau_hanzi;
+            gargs.delta_hanzi = gcfg.delta_hanzi;
+            gargs.tau_other = gcfg.tau_other;
+            gargs.delta_other = gcfg.delta_other;
+            const hipError_t gerr =
+                ::shelf::kernel::launch_apply_ja_langmix_guard_f32(gargs, stream);
+            if (gerr != hipSuccess)
+                return Status::hip_error("ja langmix guard launch",
+                                         hipGetErrorString(gerr), __FILE__, __LINE__);
+            record_physical_launch(1);
+        }
     }
 
     if (choice.implementation == SamplingImplementation::StochasticRadixTopK) {

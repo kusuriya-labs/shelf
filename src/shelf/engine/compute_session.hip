@@ -14,6 +14,7 @@
 #include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
+#include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/execution/row_bucket.h>
@@ -191,6 +192,12 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     hipError_t herr = hipSetDevice(state.config_.devices[0]);
     if (herr != hipSuccess) {
         return Status::hip_error("hipSetDevice", hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    if (state.config_.ja_langmix_guard) {
+        Status langmix_st = runtime::init_ja_langmix_guard(
+            state.config_.model_dir, state.config_.devices);
+        if (!langmix_st.ok()) return langmix_st;
+        state.ja_langmix_guard_owned_ = true;
     }
 
     const bool auto_arena = state.config_.arena_mode == ArenaBudgetMode::Auto;
@@ -1229,6 +1236,10 @@ Status ComputeSession::shutdown() {
     Status local_st = state.local_.shutdown();
     if (!local_st.ok() && first_error.ok()) first_error = local_st;
     state.model_.reset();
+    if (state.ja_langmix_guard_owned_) {
+        runtime::shutdown_ja_langmix_guard();
+        state.ja_langmix_guard_owned_ = false;
+    }
 
     if (state.memory_.has_value()) {
         Status st = state.memory_->shutdown();

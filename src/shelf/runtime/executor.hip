@@ -853,6 +853,7 @@ Result<PendingBatch> submit_co_batch(
             staging[i].sampling.seed = sampling.seed;
             staging[i].sampling.sample_index = sampling.sample_index;
             staging[i].sampling.reserved[0] = 0u;
+            staging[i].sampling.reserved[1] = sampling.langmix_guard_flags;
             uint32_t oc = req.num_output_rows ? req.num_output_rows : 1u;
             if (oc > 65535u) return Status::invalid_argument("too many output rows", __FILE__, __LINE__);
             staging[i].output_count = static_cast<uint16_t>(oc);

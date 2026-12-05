@@ -151,6 +151,10 @@ Result<uint64_t> ContinuousBatcher::submit(
         request.ngram.configure(config_.ngram);
         request.ngram.ingest_span(request.input_tokens);
     }
+    if (ja_langmix_guard_enabled()) {
+        request.langmix.reset_for_prompt(request.input_tokens, request.thinking.close_token);
+        request.sampling.langmix_guard_flags = request.langmix.active_flags();
+    }
 
     requests_.push_back(std::move(request));
     request_index_[requests_.back().id] = std::prev(requests_.end());
@@ -2199,6 +2203,9 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         if (dflash_.adaptive) request->pending_decode_token = -1;
         DFlash2SpecBatchSlot slot;
         slot.decoder = request->dflash->decoder.get();
+        if (ja_langmix_guard_enabled()) {
+            slot.decoder->sampling.langmix_guard_flags = request->sampling.langmix_guard_flags;
+        }
         slot.anchor_token = request->dflash->pending_token;
         slot.num_drafts = (dflash_.adaptive && !request->structured_dflash && !adaptive_ngram_rescue)
             ? request->dflash->adaptive_rows - 1u

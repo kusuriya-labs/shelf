@@ -39,6 +39,7 @@ SamplingRequest make_sampling_request(
     request.top_k = config.top_k;
     request.seed = config.seed;
     request.sample_index = sample_index;
+    request.langmix_guard_flags = config.langmix_guard_flags;
     if (!sample) {
         request.mode = SamplingMode::None;
     } else if (config.temperature == 0.0f) {

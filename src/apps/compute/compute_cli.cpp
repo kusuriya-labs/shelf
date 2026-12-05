@@ -180,6 +180,7 @@ void compute_usage(const char* prog) {
     printf("  --loop-depth T         recurrent middle-layer loop passes T >= 1 (default 2 with adapter)\n");
     printf("  --loop-gate MODE       LoopCD-Hidden gate: think | always | off (default think)\n");
     printf("  --loop-cd-alpha F      LoopCD-Hidden extrapolation alpha (< 0 = auto 0.15 for T >= 3)\n");
+    printf("  --ja-langmix-guard     enable `post-</think>` Japanese mixed-script guard (default off)\n");
     printf("  --serve-stdio          serve JSON Lines generation requests on stdin/stdout\n");
     printf("  --help                 show this help\n");
 }
@@ -657,6 +658,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
             opt.loop_cd_alpha = value;
+        } else if (std::strcmp(argv[i], "--ja-langmix-guard") == 0) {
+            opt.ja_langmix_guard = true;
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
             compute_usage(argv[0]);

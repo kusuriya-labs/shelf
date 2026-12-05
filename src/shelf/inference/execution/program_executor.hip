@@ -453,7 +453,7 @@ bool greedy_argmax_allowed(const HostExecutionContext& ctx) {
     for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
         const auto& sampling = ctx.staged_requests[i].sampling;
         if (ctx.staged_requests[i].output_count == 0u) continue;
-        if (sampling.mode != 1u) return false;
+        if (sampling.mode != 1u || sampling.reserved[1] != 0u) return false;
         ::shelf::runtime::TpGreedyProbe probe;
         probe.temperature = sampling.temperature;
         probe.top_p = sampling.top_p;

@@ -12,6 +12,23 @@ hipError_t launch_apply_token_bitmask_f32(
     float* logits, const ::shelf::runtime::DeviceSamplingParams* sampling,
     uint32_t outputs, uint32_t vocab_size, uint32_t row_stride, hipStream_t stream);
 
+struct JaLangMixGuardKernelArgs {
+    float* logits = nullptr;
+    const ::shelf::runtime::DeviceSamplingParams* sampling = nullptr;
+    const uint8_t* token_classes = nullptr;
+    uint32_t outputs = 0;
+    uint32_t vocab_size = 0;
+    uint32_t logits_row_stride = 0;
+    float tau_hanzi = 6.0f;
+    float delta_hanzi = 12.0f;
+    float tau_other = 8.0f;
+    float delta_other = 12.0f;
+};
+
+hipError_t launch_apply_ja_langmix_guard_f32(
+    const JaLangMixGuardKernelArgs& args,
+    hipStream_t stream);
+
 struct ArgMaxPair {
     float value;
     uint32_t token;

@@ -58,6 +58,10 @@ void note_generated_token(RuntimeRequest& request, int32_t token) noexcept {
         token == request.thinking.close_token) {
         request.thinking_closed = true;
     }
+    if (ja_langmix_guard_enabled()) {
+        request.langmix.ingest_token(token);
+        request.sampling.langmix_guard_flags = request.langmix.active_flags();
+    }
 }
 
 int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept {

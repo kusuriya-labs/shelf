@@ -192,6 +192,8 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--loop-gate", opts.loop_gate]
     if opts.loop_cd_alpha is not None:
         argv += ["--loop-cd-alpha", str(opts.loop_cd_alpha)]
+    if opts.ja_langmix_guard:
+        argv.append("--ja-langmix-guard")
     return argv
 
 
@@ -707,6 +709,8 @@ def parse_args(argv=None):
                         help="LoopCD-Hidden gating mode (default think)")
     parser.add_argument("--loop-cd-alpha", type=float, default=None,
                         help="LoopCD-Hidden extrapolation alpha")
+    parser.add_argument("--ja-langmix-guard", action="store_true",
+                        help="`post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off）")
     opts = parser.parse_args(argv)
     if opts.prefix_cache_strategy == "off":
         opts.prefix_cache = 0
@@ -884,8 +888,8 @@ async def _serve(opts) -> int:
     elif opts.placement or opts.dfly_dir or opts.engram_dir:
         raise SystemExit("Hy4-flash 以外では --placement / --dfly-dir / --engram-dir を指定できません")
     if is_hy4:
-        if opts.ngram or opts.mtp or opts.dflash2_model_dir or opts.pipeline_parallel != 1:
-            raise SystemExit("Hy4-flash は --dfly-dir に対応します")
+        if opts.ngram or opts.mtp or opts.dflash2_model_dir or opts.pipeline_parallel != 1 or opts.ja_langmix_guard:
+            raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard は非対応）")
         if opts.max_concurrent_requests > 32:
             raise SystemExit("Hy4-flash の同時リクエスト数は 32 以下にしてください")
         opts.max_num_batched_tokens = opts.prefill_chunk

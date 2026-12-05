@@ -12,6 +12,7 @@ struct SamplingConfig {
     float min_p = 0.0f;
     uint32_t top_k = 0u;
     uint64_t seed = 0u;
+    uint8_t langmix_guard_flags = 0u;
 };
 
 enum class SamplingMode : uint8_t {
@@ -28,6 +29,7 @@ struct SamplingRequest {
     uint32_t top_k = 0u;
     uint64_t seed = 0u;
     uint64_t sample_index = 0u;
+    uint8_t langmix_guard_flags = 0u;
 };
 
 Status validate_sampling_config(const SamplingConfig& config);

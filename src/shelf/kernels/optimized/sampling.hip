@@ -227,6 +227,120 @@ __global__ void apply_token_bitmask_impl(
     }
 }
 
+__global__ void apply_ja_langmix_guard_impl(
+    float* __restrict__ logits,
+    const ::shelf::runtime::DeviceSamplingParams* __restrict__ sampling,
+    const uint8_t* __restrict__ token_classes,
+    uint32_t vocab_size,
+    uint32_t logits_row_stride,
+    float tau_hanzi,
+    float delta_hanzi,
+    float tau_other,
+    float delta_other) {
+    const uint32_t row = blockIdx.x;
+    __shared__ uint32_t s_flags;
+    __shared__ uint32_t s_suppress_mask;
+    if (threadIdx.x == 0u) {
+        s_flags = (sampling[row].mode != 0u) ? static_cast<uint32_t>(sampling[row].reserved[1]) : 0u;
+    }
+    __syncthreads();
+    if ((s_flags & 1u) == 0u) return;
+
+    float* row_logits = logits + static_cast<size_t>(row) * logits_row_stride;
+    float top1_val = kNegInf;
+    uint32_t top1_tok = kNoToken;
+    float best_ja_val = kNegInf;
+    float best_hanzi_val = kNegInf;
+    float best_other_val = kNegInf;
+
+    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+        const float val = row_logits[v];
+        argmax_update(val, v, top1_val, top1_tok);
+        const uint8_t cls = token_classes[v] & 0x07u;
+        if (cls == 1u) {
+            if (val > best_ja_val) best_ja_val = val;
+        } else if (cls == 2u) {
+            if (val > best_hanzi_val) best_hanzi_val = val;
+        } else if (cls == 3u || cls == 4u) {
+            if (val > best_other_val) best_other_val = val;
+        }
+    }
+
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        const float ov = __shfl_down(top1_val, off, 32);
+        const uint32_t ot = __shfl_down(top1_tok, off, 32);
+        argmax_update(ov, ot, top1_val, top1_tok);
+        const float oja = __shfl_down(best_ja_val, off, 32);
+        if (oja > best_ja_val) best_ja_val = oja;
+        const float ohz = __shfl_down(best_hanzi_val, off, 32);
+        if (ohz > best_hanzi_val) best_hanzi_val = ohz;
+        const float oot = __shfl_down(best_other_val, off, 32);
+        if (oot > best_other_val) best_other_val = oot;
+    }
+
+    __shared__ float s_vals[8];
+    __shared__ uint32_t s_toks[8];
+    __shared__ float s_ja[8];
+    __shared__ float s_hz[8];
+    __shared__ float s_ot[8];
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (lane == 0u) {
+        s_vals[wave] = top1_val;
+        s_toks[wave] = top1_tok;
+        s_ja[wave] = best_ja_val;
+        s_hz[wave] = best_hanzi_val;
+        s_ot[wave] = best_other_val;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 32u) {
+        const uint32_t i = threadIdx.x;
+        top1_val = i < 8u ? s_vals[i] : kNegInf;
+        top1_tok = i < 8u ? s_toks[i] : kNoToken;
+        best_ja_val = i < 8u ? s_ja[i] : kNegInf;
+        best_hanzi_val = i < 8u ? s_hz[i] : kNegInf;
+        best_other_val = i < 8u ? s_ot[i] : kNegInf;
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+            const float ov = __shfl_down(top1_val, off, 32);
+            const uint32_t ot = __shfl_down(top1_tok, off, 32);
+            argmax_update(ov, ot, top1_val, top1_tok);
+            const float oja = __shfl_down(best_ja_val, off, 32);
+            if (oja > best_ja_val) best_ja_val = oja;
+            const float ohz = __shfl_down(best_hanzi_val, off, 32);
+            if (ohz > best_hanzi_val) best_hanzi_val = ohz;
+            const float oot = __shfl_down(best_other_val, off, 32);
+            if (oot > best_other_val) best_other_val = oot;
+        }
+        if (threadIdx.x == 0u) {
+            uint32_t mask = 0u;
+            if (top1_tok != kNoToken && std::isfinite(top1_val) && std::isfinite(best_ja_val) &&
+                best_ja_val > -3.0e38f) {
+                if (best_hanzi_val >= top1_val - 16.0f &&
+                    best_ja_val >= top1_val - tau_hanzi && delta_hanzi > 0.0f) {
+                    mask |= (1u << 2u);
+                }
+                if (best_other_val >= top1_val - 16.0f &&
+                    best_ja_val >= top1_val - tau_other && delta_other > 0.0f) {
+                    mask |= (1u << 3u) | (1u << 4u);
+                }
+            }
+            s_suppress_mask = mask;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t suppress_mask = s_suppress_mask;
+    if (suppress_mask == 0u) return;
+
+    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+        const uint8_t cls = token_classes[v] & 0x07u;
+        if ((suppress_mask & (1u << cls)) != 0u && row_logits[v] > -3.0e38f) {
+            row_logits[v] -= (cls == 2u) ? delta_hanzi : delta_other;
+        }
+    }
+}
+
 }  // namespace
 
 hipError_t launch_apply_token_bitmask_f32(
@@ -238,6 +352,22 @@ hipError_t launch_apply_token_bitmask_f32(
     hipLaunchKernelGGL(apply_token_bitmask_impl,
         dim3((vocab_size + kThreads - 1u) / kThreads, outputs), dim3(kThreads),
         0, stream, logits, sampling, vocab_size, row_stride);
+    return hipGetLastError();
+}
+
+hipError_t launch_apply_ja_langmix_guard_f32(
+    const JaLangMixGuardKernelArgs& args,
+    hipStream_t stream) {
+    if (args.outputs == 0u) return hipSuccess;
+    if (args.logits == nullptr || args.sampling == nullptr ||
+        args.token_classes == nullptr || args.vocab_size == 0u ||
+        args.logits_row_stride < args.vocab_size) {
+        return hipErrorInvalidValue;
+    }
+    apply_ja_langmix_guard_impl<<<args.outputs, kThreads, 0, stream>>>(
+        args.logits, args.sampling, args.token_classes, args.vocab_size,
+        args.logits_row_stride, args.tau_hanzi, args.delta_hanzi,
+        args.tau_other, args.delta_other);
     return hipGetLastError();
 }
 

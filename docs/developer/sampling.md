@@ -295,3 +295,18 @@ dispatch し、`required` / 名前指定は先頭から強制する。XGrammar �
 文字列の生の `<` を禁止し、parameter 終了タグとの衝突を防ぐ。型変換前の本文は
 空白を保持するが、enum 値の外側に XGrammar が許可する空白は宣言値へ対応付ける。
 非 strict のみの場合は従来の parser を使う。
+
+## Post-`</think>` 日本語他言語混入抑止ガード（`--ja-langmix-guard`）
+
+起動時に `--ja-langmix-guard` が明示指定された場合のみ有効になる opt-in 機能である（既定 `false`）。未指定時は語彙分類表の構築・GPU メモリ確保・FSM 更新・ガードカーネル起動のいずれも一切行わない。
+
+- **外部ファイル不要の語彙分類**: 起動時に `<model_dir>/tokenizer.json`（および `config.json` の `vocab_size`）から全語彙をインメモリ分類し、静的 JIS X 0208（第 1・第 2 水準）＋拡張常用漢字テーブルおよび Unicode スクリプト範囲表を用いて 5 クラス表 `uint8_t[vocab_size]` を構成内の全 GPU デバイスへ 1 回転送する（`hipGetDevice()` で各ランクのテーブルを参照）。なお SentencePiece の `ByteFallback` トークン（`<0xE4>` 等）は `Neutral` として扱う。
+  - `0 = Neutral`（ASCII / 記号 / 数字 / ラテン語彙 / 特殊・予約トークン / `µ` U+00B5 等の単位記号 / `ℓ ℝ ℕ ℤ ℏ` 等 Letterlike Symbols / `ª º` / IPA 修飾文字 / `〻 〼` / CP932 内の単一ギリシャ文字数式記号 `α, β, μ, π, Σ, Ω` 等）
+  - `1 = JisJa`（JIS 漢字・ひらがな・カタカナ・`々〆〇ーヽヾゝゞ`）
+  - `2 = NonJisHanzi`（JIS 外の簡体字・繁体字等）
+  - `3 = Hangul`（ハングル音節・字母）
+  - `4 = CyrillicOther`（キリル・アラビア・タイ・多文字ギリシャ語等）
+- **CoT 無介入・think 非搭載モデル・マルチターンの扱い**: `tokenizer.json`（または `thinking.close_token`）から `<think>` / `</think>` トークン ID を解決する。思考領域内（`</think>` 到達前）は `active_flags = 0` を維持し、マルチターン会話で再度 `<think>` を検出すると `</think>` 到達まで `post_think = false` および保護領域 FSM 状態をリセットする。`enable_thinking=false` 等でプロンプト側が既に `</think>` で閉じられている場合、および `</think>` トークンを持たないモデル（`close_token < 0`）では生成開始時からアクティブ状態となる。一方、`</think>` を語彙に持つ非 thinking Instruct モデルではプロンプトに `</think>` が含まれない限り pre-think 扱いで安全側に倒れ発動しない。
+- **保護領域 FSM（`JaLangMixRequestState`）**: `</think>` 以降も、フェンスコードブロック（```` ``` ```` / `~~~`）、インラインコード（`` ` ``）、URL（`http://`, `https://`, `ftp://`, `file://`）、引用符（`"..."`, `“...”`）、ブロック数式（`$$...$$`）の内部では `active_flags = 0` を返しロジットを変更しない。単一 `$` によるインライン数式トグルは行わないため、`$20$` 等の通貨表記で状態が反転しない。
+- **GPU マージンゲートカーネル（Preset 1 `hanzi_only`）**: `apply_ja_langmix_guard_impl` が `sampling_dispatch.hip` の optimized `SAMPLING` 経路で token bitmask 適用後・サンプリング前に実行される（通常バッチ decode・MTP・DFlash2 verify を対象とし、`Correctness` 実装へのフォールバック時やデバイステーブル未構成時は 1 回だけ警告を出してスキップする）。TP では `DeviceSamplingParams::reserved[1] != 0` のとき `SHELF_TP_ARGMAX` 高速パスをバイパスして通常 `SAMPLING` 経路を通し、MTP / n-gram / DFlash2 の `K+1` 行検証では全行がステップ開始前の FSM 状態を共有して採択トークンでのみ FSM を進める。`DeviceSamplingParams::reserved[1]` 経由でフラグを受け取るため HIP Graph のキャプチャ形状は不変である。
+  - 発火条件: `best_ja >= top1 - tau` かつ候補窓 `top1 - 16.0` 以内に `NonJisHanzi`（`tau_hanzi = 6.0`, `delta_hanzi = 12.0`）または `Hangul` / `CyrillicOther`（`tau_other = 8.0`, `delta_other = 12.0`）が出現した場合にのみ、該当クラスの全ロジットから `delta` を減算する（`temperature > 0` の stochastic サンプリング時は実効ロジット差が `delta / T` となる）。

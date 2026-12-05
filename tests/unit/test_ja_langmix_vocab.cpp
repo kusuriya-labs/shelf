@@ -1,0 +1,333 @@
+#include <shelf/runtime/ja_langmix_guard.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) ++g_fail;
+    std::printf("  [%-56s] %s\n", msg, cond ? "PASS" : "FAIL");
+}
+
+void test_token_classification() {
+    using shelf::runtime::LangMixTokenClass;
+    using shelf::runtime::classify_ja_langmix_token_bytes;
+
+    for (const char* s : {"\xE5\x9B\xBD", "\xE5\xAD\xA6", "\xE5\xA4\x89",
+                          "\xE5\xBA\x83", "\xE7\xAB\x9C", "\xE5\x89\xA3",
+                          "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E",
+                          "\xE5\x89\x9D", "\xE5\xA1\xA1", "\xE9\xA0\xB0",
+                          "\xF0\xA0\xAE\x9F", "\xE7\x98\xA6", "\xE7\xB9\xAB",
+                          "\xE9\xBA\xB5", "\xE5\x80\xB6",
+                          "\xE3\x81\x82", "\xE3\x82\xAB",
+                          "\xE3\x80\x85", "\xE3\x83\xBC"}) {
+        check(classify_ja_langmix_token_bytes(s) == LangMixTokenClass::JisJa, s);
+    }
+
+    for (const char* s : {"\xE8\xBF\x99", "\xE4\xB8\xBA", "\xE4\xBB\xAC",
+                          "\xE8\xAF\xB4", "\xE5\xAF\xB9", "\xE7\xBB\x8F",
+                          "\xE5\x8F\xAF\xE8\xA7\x81", "\xE9\x97\xAE\xE9\xA2\x98"}) {
+        check(classify_ja_langmix_token_bytes(s) == LangMixTokenClass::NonJisHanzi, s);
+    }
+
+    for (const char* s : {"\xEC\x9D\xB4", "\xEB\x8B\xA4",
+                          "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4"}) {
+        check(classify_ja_langmix_token_bytes(s) == LangMixTokenClass::Hangul, s);
+    }
+
+    for (const char* s : {"\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82",
+                          "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7",
+                          "\xCF\x82", "\xCE\xB1\xCE\xB9"}) {
+        check(classify_ja_langmix_token_bytes(s) == LangMixTokenClass::CyrillicOther, s);
+    }
+
+    for (const char* s : {"\xC2\xB5", " \xC2\xB5", "\xCE\xB1", "\xCE\xBC",
+                          "\xCF\x80", "\xCE\xA9",
+                          "\xE2\x84\x93", "\xE2\x84\x9D", "\xE2\x84\x95",
+                          "\xE2\x84\xA4", "\xE2\x84\x8F",
+                          "\xC2\xAA", "\xC2\xBA", "\xCA\xB0",
+                          "\xE3\x80\xBB", "\xE3\x80\xBC",
+                          "GPU", " the", "123", "```", ""}) {
+        check(classify_ja_langmix_token_bytes(s) == LangMixTokenClass::Neutral, s);
+    }
+
+    check(classify_ja_langmix_token_bytes(std::string_view("\xEC\x9D", 2)) ==
+              LangMixTokenClass::Hangul,
+          "incomplete Hangul fragment");
+    check(classify_ja_langmix_token_bytes(std::string_view("\xD0", 1)) ==
+              LangMixTokenClass::CyrillicOther,
+          "incomplete Cyrillic fragment");
+    check(classify_ja_langmix_token_bytes(std::string_view("\xE4\xB8", 2)) ==
+              LangMixTokenClass::Neutral,
+          "incomplete CJK fragment conservative neutral");
+}
+
+void test_tokenizer_load_and_fsm() {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / "shelf_test_langmix_vocab";
+    fs::remove_all(base);
+
+    const fs::path think_dir = base / "think_model";
+    fs::create_directories(think_dir);
+    {
+        std::ofstream cfg(think_dir / "config.json");
+        cfg << R"({"text_config":{"vocab_size":10}})";
+    }
+    {
+        std::ofstream tj(think_dir / "tokenizer.json");
+        tj << R"({
+  "model": {
+    "type": "BPE",
+    "vocab": {
+      "hello": 0,
+      "\u65e5\u672c\u8a9e": 1,
+      "\u8fd9": 2,
+      "\ud55c": 3,
+      "\u00b5": 4,
+      "```": 5
+    }
+  },
+  "added_tokens": [
+    {"id": 6, "content": "<think>", "special": true},
+    {"id": 7, "content": "</think>", "special": true}
+  ],
+  "decoder": {"type": "ByteLevel"}
+})";
+    }
+
+    shelf::runtime::JaLangMixConfig cfg;
+    const shelf::Status st =
+        shelf::runtime::load_ja_langmix_vocab_from_model_dir(think_dir.string(), cfg);
+    check(st.ok(), "load think tokenizer.json");
+    check(cfg.token_classes.size() == 10u, "vocab_size includes reserved slots");
+    check(cfg.open_token == 6, "resolved <think>");
+    check(cfg.close_token == 7, "resolved </think>");
+    check(cfg.token_classes[0] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::Neutral),
+          "latin token neutral");
+    check(cfg.token_classes[1] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::JisJa),
+          "japanese token JisJa");
+    check(cfg.token_classes[2] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::NonJisHanzi),
+          "non-jis hanzi token");
+    check(cfg.token_classes[3] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::Hangul),
+          "hangul token");
+    check(cfg.token_classes[4] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::Neutral),
+          "micro sign protected neutral");
+    check(cfg.token_classes[6] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::Neutral),
+          "special token neutral");
+    check(cfg.token_classes[9] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::Neutral),
+          "reserved slot neutral");
+
+    shelf::runtime::JaLangMixRequestState fsm;
+    fsm.reset_for_prompt({6}, -1, &cfg);
+    check(!fsm.post_think(), "thinking prompt starts pre-think");
+    check(fsm.active_flags(&cfg) == 0u, "pre-think flags 0");
+    fsm.ingest_token(5, &cfg);
+    check(!fsm.in_fenced_code(), "CoT ignores markdown fences");
+    fsm.ingest_token(7, &cfg);
+    check(fsm.post_think(), "transitions post-think on </think>");
+    check(fsm.active_flags(&cfg) == shelf::runtime::kLangMixGuardActiveBit,
+          "active after </think>");
+
+    fsm.reset_for_prompt({6, 7}, -1, &cfg);
+    check(fsm.post_think(), "enable_thinking=false prompt starts post-think");
+    check(fsm.active_flags(&cfg) == shelf::runtime::kLangMixGuardActiveBit,
+          "enable_thinking=false active immediately");
+
+    fsm.ingest_text("価格は $20$ です。$5 と $10 の差は $5$ で通常文です。");
+    check(!fsm.in_latex(), "$20$ currency does not invert latex state");
+    check(fsm.active_flags(&cfg) == shelf::runtime::kLangMixGuardActiveBit,
+          "active after currency symbols");
+
+    fsm.ingest_text("$$\n\\frac{a}{b}\n$$ ");
+    check(!fsm.in_latex(), "exited $$...$$ block math");
+    check(fsm.active_flags(&cfg) == shelf::runtime::kLangMixGuardActiveBit,
+          "active after block math");
+    fsm.ingest_text("$$x + y");
+    check(fsm.in_latex(), "entered $$...$$ block math");
+    check(fsm.active_flags(&cfg) == 0u, "exempt inside $$...$$");
+    fsm.ingest_text("$$ ");
+    check(!fsm.in_latex(), "exited $$...$$");
+
+    fsm.ingest_text("\n~~~cpp\nint x = 1;\n~~~\n");
+    check(!fsm.in_fenced_code(), "exited ~~~ fence");
+    fsm.ingest_text("```py\n");
+    check(fsm.in_fenced_code() && fsm.active_flags(&cfg) == 0u, "exempt inside ``` fence");
+    fsm.ingest_text("```\n");
+    check(!fsm.in_fenced_code() && fsm.active_flags(&cfg) != 0u, "active after ``` fence");
+
+    fsm.ingest_text("`--ja-langmix-guard");
+    check(fsm.in_inline_code() && fsm.active_flags(&cfg) == 0u, "exempt inside inline code");
+    fsm.ingest_text("` ");
+    check(!fsm.in_inline_code() && fsm.active_flags(&cfg) != 0u, "active after inline code");
+
+    fsm.ingest_text("https://example.com/a");
+    check(fsm.in_url() && fsm.active_flags(&cfg) == 0u, "exempt inside URL");
+    fsm.ingest_text(" です");
+    check(!fsm.in_url() && fsm.active_flags(&cfg) != 0u, "active after URL");
+
+    fsm.ingest_text("\"HIP error");
+    check(fsm.in_quote() && fsm.active_flags(&cfg) == 0u, "exempt inside ASCII quote");
+    fsm.ingest_text("\" ");
+    check(!fsm.in_quote() && fsm.active_flags(&cfg) != 0u, "active after ASCII quote");
+
+    fsm.ingest_text("\xE2\x80\x9C" "quoted");
+    check(fsm.in_quote() && fsm.active_flags(&cfg) == 0u, "exempt inside typographic quote");
+    fsm.ingest_text("\xE2\x80\x9D ");
+    check(!fsm.in_quote() && fsm.active_flags(&cfg) != 0u, "active after typographic quote");
+
+    fsm.ingest_text("\"unclosed before turn 2");
+    check(fsm.in_quote() && fsm.active_flags(&cfg) == 0u, "quote active before multi-turn <think>");
+    fsm.ingest_token(6, &cfg);
+    check(!fsm.post_think() && !fsm.in_quote() && fsm.active_flags(&cfg) == 0u,
+          "multi-turn <think> resets post_think and protection state");
+    fsm.ingest_token(2, &cfg);
+    check(!fsm.post_think() && fsm.active_flags(&cfg) == 0u,
+          "multi-turn CoT remains exempt");
+    fsm.ingest_token(7, &cfg);
+    check(fsm.post_think() && fsm.active_flags(&cfg) == shelf::runtime::kLangMixGuardActiveBit,
+          "multi-turn </think> reactivates guard");
+
+    const fs::path non_think_dir = base / "non_think_model";
+    fs::create_directories(non_think_dir);
+    {
+        std::ofstream tj(non_think_dir / "tokenizer.json");
+        tj << R"({
+  "model": {
+    "type": "BPE",
+    "vocab": {"hello": 0, "\u65e5": 1}
+  },
+  "added_tokens": [],
+  "decoder": {"type": "ByteLevel"}
+})";
+    }
+    shelf::runtime::JaLangMixConfig ncfg;
+    const shelf::Status nst =
+        shelf::runtime::load_ja_langmix_vocab_from_model_dir(non_think_dir.string(), ncfg);
+    check(nst.ok(), "load non-thinking tokenizer.json");
+    check(ncfg.close_token == -1, "non-thinking close_token is -1");
+    fsm.reset_for_prompt({0, 1}, -1, &ncfg);
+    check(fsm.post_think(), "non-thinking model starts active");
+    check(fsm.active_flags(&ncfg) == shelf::runtime::kLangMixGuardActiveBit,
+          "non-thinking model active immediately");
+
+    const fs::path unigram_dir = base / "unigram_model";
+    fs::create_directories(unigram_dir);
+    {
+        std::ofstream tj(unigram_dir / "tokenizer.json");
+        tj << R"({"model": {"type": "Unigram", "vocab": [["<unk>", 0.0], ["a", -1.0]]}})";
+    }
+    shelf::runtime::JaLangMixConfig ucfg;
+    const shelf::Status ust =
+        shelf::runtime::load_ja_langmix_vocab_from_model_dir(unigram_dir.string(), ucfg);
+    check(!ust.ok() && ust.message().find("tokenizer.json") != std::string::npos &&
+              ust.message().find("Unigram") != std::string::npos,
+          "unigram vocab reports path and Unigram error context");
+
+    const shelf::Status missing_st =
+        shelf::runtime::load_ja_langmix_vocab_from_model_dir((base / "missing").string(), ucfg);
+    check(!missing_st.ok() &&
+              missing_st.message().find("tokenizer.json") != std::string::npos,
+          "missing tokenizer.json reports path in error message");
+
+    fs::remove_all(base);
+}
+
+bool contains_newly_neutral_symbol(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        uint32_t cp = 0;
+        size_t adv = 1;
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) |
+                 static_cast<uint32_t>(static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            adv = 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                 (static_cast<uint32_t>(static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                 static_cast<uint32_t>(static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            adv = 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                 (static_cast<uint32_t>(static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                 (static_cast<uint32_t>(static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
+                 static_cast<uint32_t>(static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+            adv = 4;
+        }
+        i += adv;
+        if (cp == 0x00AAu || cp == 0x00BAu || (0x02B0u <= cp && cp <= 0x02FFu) ||
+            (0x2100u <= cp && cp <= 0x214Fu) || cp == 0x303Bu || cp == 0x303Cu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void test_optional_vocab_parity() {
+    const char* model_dir = std::getenv("SHELF_LANGMIX_PARITY_MODEL_DIR");
+    const char* bin_path = std::getenv("SHELF_LANGMIX_PARITY_BIN");
+    if (model_dir == nullptr || model_dir[0] == '\0' ||
+        bin_path == nullptr || bin_path[0] == '\0') {
+        return;
+    }
+
+    shelf::runtime::JaLangMixConfig cfg;
+    const shelf::Status st =
+        shelf::runtime::load_ja_langmix_vocab_from_model_dir(model_dir, cfg);
+    check(st.ok(), "parity load model tokenizer.json");
+    if (!st.ok()) return;
+
+    std::ifstream bin(bin_path, std::ios::binary | std::ios::ate);
+    check(bin.is_open(), "parity open expected bin");
+    if (!bin.is_open()) return;
+    const std::streamsize sz = bin.tellg();
+    bin.seekg(0, std::ios::beg);
+    std::vector<uint8_t> expected(static_cast<size_t>(sz));
+    bin.read(reinterpret_cast<char*>(expected.data()), sz);
+    check(expected.size() == cfg.token_classes.size(), "parity vocab size match");
+    if (expected.size() != cfg.token_classes.size()) return;
+
+    size_t mismatches = 0;
+    size_t expected_exclusions = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        uint8_t e = expected[i];
+        if (e == 5u || e == 6u) e = 0u;
+        if (cfg.token_classes[i] != e) {
+            if (e == 4u && cfg.token_classes[i] == 0u &&
+                contains_newly_neutral_symbol(cfg.token_surfaces[i])) {
+                ++expected_exclusions;
+                continue;
+            }
+            if (mismatches < 10u) {
+                std::printf("  parity mismatch tid=%zu got=%u expected=%u\n",
+                            i, static_cast<unsigned>(cfg.token_classes[i]),
+                            static_cast<unsigned>(e));
+            }
+            ++mismatches;
+        }
+    }
+    std::printf("  parity expected neutral exclusions vs legacy bin: %zu\n",
+                expected_exclusions);
+    check(mismatches == 0u, "vocab parity with legacy bin (aside from Neutral exclusions)");
+}
+
+}  // namespace
+
+int main() {
+    std::printf("ja_langmix_vocab unit tests\n");
+    test_token_classification();
+    test_tokenizer_load_and_fsm();
+    test_optional_vocab_parity();
+    std::printf("%s: %d failures\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

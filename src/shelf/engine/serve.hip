@@ -12,6 +12,7 @@
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/state_types.h>
@@ -186,6 +187,7 @@ struct MtpRequest {
     bool stochastic = false;
     bool ignore_eos = false;
     runtime::OnlineNgramMatcher ngram{};
+    runtime::JaLangMixRequestState langmix{};
 };
 
 struct MtpServeContext {
@@ -787,7 +789,14 @@ struct ServeController::Impl {
                 if (state.config_.ngram.enabled) {
                     request.ngram.ingest_timed(out.emitted[t]);
                 }
+                if (shelf::runtime::ja_langmix_guard_enabled()) {
+                    request.langmix.ingest_token(out.emitted[t]);
+                }
                 request.generated += 1u;
+            }
+            if (shelf::runtime::ja_langmix_guard_enabled()) {
+                mtp.batch.drafters[request.drafter_slot]->sampling.langmix_guard_flags =
+                    request.langmix.active_flags();
             }
             request.pending_token = out.pending_token;
             mtp.accepted_drafts += out.num_accepted;
@@ -970,7 +979,13 @@ struct ServeController::Impl {
             }
         }
         mtp.free_slots.pop_back();
-        drafter.sampling = request.sampling;
+        runtime::SamplingConfig prefill_sampling = request.sampling;
+        runtime::JaLangMixRequestState langmix;
+        if (shelf::runtime::ja_langmix_guard_enabled()) {
+            langmix.reset_for_prompt(request.input_ids, request.thinking.close_token);
+            prefill_sampling.langmix_guard_flags = langmix.active_flags();
+        }
+        drafter.sampling = prefill_sampling;
         MtpPrefillHooksContext hooks_context;
         hooks_context.hooks = &hooks;
         hooks_context.log.external_id = external_request_id;
@@ -1002,7 +1017,7 @@ struct ServeController::Impl {
         const auto prefill_started = std::chrono::steady_clock::now();
         auto prefill = shelf::runtime::mtp::mtp_spec_prefill(
             drafter, state.executor(), *sequence, request.input_ids.data(), prompt_len,
-            request.sampling, &prefill_progress, &boundary, restored_tokens, tail_position);
+            prefill_sampling, &prefill_progress, &boundary, restored_tokens, tail_position);
         const double prefill_ms = std::chrono::duration<double, std::milli>(
                                       std::chrono::steady_clock::now() - prefill_started)
                                       .count();
@@ -1045,6 +1060,11 @@ struct ServeController::Impl {
             admitted->ngram.configure(state.config_.ngram);
             admitted->ngram.ingest_span(admitted->input_tokens);
             admitted->ngram.ingest_timed(admitted->pending_token);
+        }
+        if (shelf::runtime::ja_langmix_guard_enabled()) {
+            admitted->langmix = std::move(langmix);
+            admitted->langmix.ingest_token(admitted->pending_token);
+            drafter.sampling.langmix_guard_flags = admitted->langmix.active_flags();
         }
         admitted->ignore_eos = request.ignore_eos;
         timing_first_token(admitted->timing);
