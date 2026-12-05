@@ -5,6 +5,17 @@
 
 namespace shelf::kernel {
 
+enum class Int8W32GemmOutputDType : uint8_t {
+    BF16,
+    F32,
+};
+
+hipError_t launch_linear_int8_w32(
+    const bf16_t* hidden, uint32_t hidden_row_stride,
+    const uint8_t* weight_codes, const fp16_t* weight_scales,
+    void* output, uint32_t output_row_stride, Int8W32GemmOutputDType output_dtype,
+    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream);
+
 // Decode-shaped INT8 lm_head. Weights are row-major [vocab][k] signed codes with one
 // FP16 scale per 32-element block ([vocab][k/32]); the hidden rows are BF16 and the
 // logits are F32. The weight is streamed once per call, so `rows` up to 16 adds no

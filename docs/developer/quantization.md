@@ -25,7 +25,7 @@ EXL3-INT8（mul24）および Ngram4 / Ngram5 のオフライン変換・検査�
   numeric valueはin-memory専用で、file / manifestには保存しない。
   on-diskのencodingは `shelf_quantization.json` の文字列名で管理する。
 - 対応 encoding: BF16 / FP8 K128N128 / MXFP4 E2M1 + E8M0 group 32 /
-  EXL3-INT8 trellis（mul24）/ INT8 W32（group-32 対称 INT8 + FP16 scale、`1.0625 B/elem`）。
+  EXL3-INT8 trellis（mul24）/ INT8 W32（group-32 対称 INT8 + FP16 scale、`1.0625 B/elem`。`embed`・DFlash2 codebook・Inkling-2 `gate_attn`/`controllers`・Qwen4 HyperConnection `input_mix_weight_{down,up}` の site 単位混在配置を含む）。
   `manifest/quantized_manifest.h` の `QuantizedEncoding` が唯一の on-disk encoding enum である。
   各formatの canonical stream、metadata、preshuffle は
   [canonical_soa_payload.md](canonical_soa_payload.md) を参照。

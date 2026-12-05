@@ -47,6 +47,10 @@ constexpr uint32_t kRotG4PartialFloats = 258u;
 constexpr uint8_t kEncBf16 = 0u;
 constexpr uint8_t kEncInt8W32 = 6u;
 
+__device__ __forceinline__ bool is_hc_fast_enc(uint8_t enc) noexcept {
+    return enc == kEncBf16 || enc == kEncInt8W32;
+}
+
 enum GemmMode : uint8_t {
     kGemmNone = 0u,
     kGemmLinear = 1u,
@@ -613,7 +617,7 @@ __device__ __forceinline__ void hc_inject_finish_and_silu(
             hc_low[tid] = to_bf16(v / (1.0f + __expf(-v)));
             __syncthreads();
         }
-        if (hc_up_w.encoding != kEncBf16) {
+        if (!is_hc_fast_enc(hc_up_w.encoding)) {
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             if (warp < 2u) {
@@ -2398,7 +2402,7 @@ void qwen4_35b_decode_megakernel_kernel(
                     skip_next_hc_rmsnorm = false;
                     hc_inject_partials(args.weights[ld.w_attn_hc_inject],
                                        sc_bf16(kQwen4_35bScratchOffNormed), sc_qs(), s, cta, tid);
-                    pq_count = (args.weights[ld.w_attn_hc_down].encoding != kEncBf16) ? 64u : 0u;
+                    pq_count = is_hc_fast_enc(args.weights[ld.w_attn_hc_down].encoding) ? 0u : 64u;
                     w_idx = ld.w_attn_hc_down;
                     lin_in_off = kQwen4_35bScratchOffNormed;
                     lin_out_off = kQwen4_35bScratchOffHcLow;
@@ -2413,7 +2417,7 @@ void qwen4_35b_decode_megakernel_kernel(
                 case 5u: {
                     if (!skip_hc_mix) {
                         const bool inject_from_scales =
-                            args.weights[ld.w_attn_hc_down].encoding == kEncBf16 &&
+                            is_hc_fast_enc(args.weights[ld.w_attn_hc_down].encoding) &&
                             args.weights[ld.w_attn_hc_down].rows == 256u &&
                             args.weights[ld.w_attn_hc_down].cols == 8192u &&
                             args.weights[ld.w_attn_hc_up].encoding == kEncBf16;
@@ -2539,7 +2543,7 @@ void qwen4_35b_decode_megakernel_kernel(
                         hc_inject_partials(args.weights[ld.w_mlp_hc_inject],
                                            sc_bf16(kQwen4_35bScratchOffNormed), sc_qs(), s, cta, tid);
                     }
-                    pq_count = (args.weights[w_dn].encoding != kEncBf16) ? 64u : 0u;
+                    pq_count = is_hc_fast_enc(args.weights[w_dn].encoding) ? 0u : 64u;
                     w_idx = w_dn;
                     lin_in_off = kQwen4_35bScratchOffNormed;
                     lin_out_off = kQwen4_35bScratchOffHcLow;
@@ -2556,7 +2560,7 @@ void qwen4_35b_decode_megakernel_kernel(
                     if (!skip_hc_mix) {
                         const bool inject_from_scales =
                             !is_final_mixer &&
-                            args.weights[ld.w_mlp_hc_down].encoding == kEncBf16 &&
+                            is_hc_fast_enc(args.weights[ld.w_mlp_hc_down].encoding) &&
                             args.weights[ld.w_mlp_hc_down].rows == 256u &&
                             args.weights[ld.w_mlp_hc_down].cols == 8192u &&
                             args.weights[ld.w_mlp_hc_up].encoding == kEncBf16;
@@ -2935,9 +2939,9 @@ void qwen4_35b_decode_megakernel_kernel(
             bf16_t* lin_out = (lin_out_off == kExtFinalOut) ? args.final_hidden_out : sc_bf16(lin_out_off);
             float* yprime_split = reinterpret_cast<float*>(args.scratch + kQwen4_35bScratchOffYprime);
 
-            if (is_linear && args.weights[w_idx].encoding == kEncBf16) {
+            if (is_linear && is_hc_fast_enc(args.weights[w_idx].encoding)) {
                 const auto& lw = args.weights[w_idx];
-                const bf16_t* wmat = static_cast<const bf16_t*>(lw.device_ptr);
+                const bool is_i8 = (lw.encoding == kEncInt8W32);
                 const uint32_t n = lw.rows;
                 const uint32_t k = lw.cols;
                 const uint32_t warp = tid >> 5u;
@@ -2947,21 +2951,45 @@ void qwen4_35b_decode_megakernel_kernel(
                     if (cta < 128u) {
                         const uint32_t r = cta * 2u + (warp >> 2u);
                         const uint32_t sp = warp & 3u;
-                        const bf16_t* wrow = wmat + static_cast<uint64_t>(r) * 8192u;
                         const uint32_t c0 = sp * 2048u + lane * 8u;
                         float acc = 0.0f;
+                        if (is_i8) {
+                            const uint8_t* wcodes = static_cast<const uint8_t*>(lw.codes) +
+                                                    static_cast<uint64_t>(r) * 8192u;
+                            const __half* wscales = static_cast<const __half*>(lw.scales) +
+                                                    static_cast<uint64_t>(r) * 256u;
+#pragma clang loop unroll(disable)
+                            for (uint32_t seg = 0u; seg < 8u; ++seg) {
+                                const uint32_t ca = c0 + seg * 256u;
+                                const uint2 wa = *reinterpret_cast<const uint2*>(wcodes + ca);
+                                const short8_t xa = *reinterpret_cast<const short8_t*>(lin_in + ca);
+                                const float sa = __half2float(wscales[ca >> 5u]);
+                                float pa = 0.0f;
 #pragma unroll
-                        for (uint32_t iter = 0u; iter < 4u; ++iter) {
-                            const uint32_t ca = c0 + iter * 512u;
-                            const uint32_t cb = ca + 256u;
-                            const short8_t wa = *reinterpret_cast<const short8_t*>(wrow + ca);
-                            const short8_t xa = *reinterpret_cast<const short8_t*>(lin_in + ca);
-                            const short8_t wb = *reinterpret_cast<const short8_t*>(wrow + cb);
-                            const short8_t xb = *reinterpret_cast<const short8_t*>(lin_in + cb);
+                                for (uint32_t j = 0u; j < 4u; ++j) {
+                                    pa += static_cast<float>(static_cast<int8_t>((wa.x >> (j * 8u)) & 0xFFu)) *
+                                          bf16_short(xa[j]);
+                                    pa += static_cast<float>(static_cast<int8_t>((wa.y >> (j * 8u)) & 0xFFu)) *
+                                          bf16_short(xa[j + 4u]);
+                                }
+                                acc += pa * sa;
+                            }
+                        } else {
+                            const bf16_t* wrow = static_cast<const bf16_t*>(lw.device_ptr) +
+                                                 static_cast<uint64_t>(r) * 8192u;
+#pragma clang loop unroll(disable)
+                            for (uint32_t iter = 0u; iter < 4u; ++iter) {
+                                const uint32_t ca = c0 + iter * 512u;
+                                const uint32_t cb = ca + 256u;
+                                const short8_t wa = *reinterpret_cast<const short8_t*>(wrow + ca);
+                                const short8_t xa = *reinterpret_cast<const short8_t*>(lin_in + ca);
+                                const short8_t wb = *reinterpret_cast<const short8_t*>(wrow + cb);
+                                const short8_t xb = *reinterpret_cast<const short8_t*>(lin_in + cb);
 #pragma unroll
-                            for (uint32_t j = 0u; j < 8u; ++j)
-                                acc += bf16_short(wa[j]) * bf16_short(xa[j]) +
-                                       bf16_short(wb[j]) * bf16_short(xb[j]);
+                                for (uint32_t j = 0u; j < 8u; ++j)
+                                    acc += bf16_short(wa[j]) * bf16_short(xa[j]) +
+                                           bf16_short(wb[j]) * bf16_short(xb[j]);
+                            }
                         }
 #pragma unroll
                         for (uint32_t off = 16u; off > 0u; off >>= 1u) acc += __shfl_down(acc, off, 32);
@@ -2982,39 +3010,76 @@ void qwen4_35b_decode_megakernel_kernel(
                         ? args.final_hidden_out
                         : sc_bf16(kQwen4_35bScratchOffMixed);
                     const short8_t xv = *reinterpret_cast<const short8_t*>(lin_in + lane * 8u);
-                    float xf[8];
+                    if (is_i8) {
+                        const uint8_t* wcodes_base = static_cast<const uint8_t*>(lw.codes) + lane * 8u;
+                        const __half* wscales_base = static_cast<const __half*>(lw.scales) + (lane >> 2u);
+#pragma clang loop unroll(disable)
+                        for (uint32_t i = global_warp; i < kH; i += kGrid * 8u) {
+                            float mix_acc = 0.0f;
+#pragma clang loop unroll(disable)
+                            for (uint32_t h = 0u; h < kHc; ++h) {
+                                const uint32_t r = h * kH + i;
+                                const uint2 wi = *reinterpret_cast<const uint2*>(
+                                    wcodes_base + static_cast<uint64_t>(r) * 256u);
+                                const float s_w = __half2float(
+                                    wscales_base[static_cast<uint64_t>(r) * 8u]);
+                                float acc = 0.0f;
 #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) xf[j] = bf16_short(xv[j]);
-                    for (uint32_t i = global_warp; i < kH; i += kGrid * 8u) {
-                        float mix_acc = 0.0f;
+                                for (uint32_t j = 0u; j < 4u; ++j) {
+                                    acc += static_cast<float>(static_cast<int8_t>((wi.x >> (j * 8u)) & 0xFFu)) *
+                                           bf16_short(xv[j]);
+                                    acc += static_cast<float>(static_cast<int8_t>((wi.y >> (j * 8u)) & 0xFFu)) *
+                                           bf16_short(xv[j + 4u]);
+                                }
+                                acc *= s_w;
 #pragma unroll
-                        for (uint32_t h = 0u; h < kHc; ++h) {
-                            const uint32_t r = h * kH + i;
-                            const short8_t wv = *reinterpret_cast<const short8_t*>(
-                                wmat + static_cast<uint64_t>(r) * 256u + lane * 8u);
-                            float acc = 0.0f;
-#pragma unroll
-                            for (uint32_t j = 0u; j < 8u; ++j) acc += bf16_short(wv[j]) * xf[j];
-#pragma unroll
-                            for (uint32_t off = 16u; off > 0u; off >>= 1u)
-                                acc += __shfl_down(acc, off, 32);
-                            if (lane == 0u) {
-                                const bf16_t up_bf = to_bf16(acc);
-                                const float g = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
-                                mix_acc += g * bf16_ptr(normed + r);
+                                for (uint32_t off = 16u; off > 0u; off >>= 1u)
+                                    acc += __shfl_down(acc, off, 32);
+                                if (lane == 0u) {
+                                    const bf16_t up_bf = to_bf16(acc);
+                                    const float g = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
+                                    mix_acc += g * bf16_ptr(normed + r);
+                                }
                             }
+                            if (lane == 0u) mixed_out[i] = to_bf16(mix_acc / static_cast<float>(kHc));
                         }
-                        if (lane == 0u) mixed_out[i] = to_bf16(mix_acc / static_cast<float>(kHc));
+                    } else {
+                        const bf16_t* wbf_base = static_cast<const bf16_t*>(lw.device_ptr) + lane * 8u;
+                        float xf[8];
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j) xf[j] = bf16_short(xv[j]);
+                        for (uint32_t i = global_warp; i < kH; i += kGrid * 8u) {
+                            float mix_acc = 0.0f;
+#pragma unroll
+                            for (uint32_t h = 0u; h < kHc; ++h) {
+                                const uint32_t r = h * kH + i;
+                                const short8_t wv = *reinterpret_cast<const short8_t*>(
+                                    wbf_base + static_cast<uint64_t>(r) * 256u);
+                                float acc = 0.0f;
+#pragma unroll
+                                for (uint32_t j = 0u; j < 8u; ++j) acc += bf16_short(wv[j]) * xf[j];
+#pragma unroll
+                                for (uint32_t off = 16u; off > 0u; off >>= 1u)
+                                    acc += __shfl_down(acc, off, 32);
+                                if (lane == 0u) {
+                                    const bf16_t up_bf = to_bf16(acc);
+                                    const float g = 1.0f / (1.0f + __expf(-bf16_ptr(&up_bf)));
+                                    mix_acc += g * bf16_ptr(normed + r);
+                                }
+                            }
+                            if (lane == 0u) mixed_out[i] = to_bf16(mix_acc / static_cast<float>(kHc));
+                        }
                     }
                     if (!is_final_mixer && cta == 0u) {
                         const uint32_t w_dn = (pc == 4u) ? ld.w_attn_hc_down : ld.w_mlp_hc_down;
-                        if (args.weights[w_dn].encoding == kEncBf16 &&
+                        if (is_hc_fast_enc(args.weights[w_dn].encoding) &&
                             args.weights[w_dn].rows == 256u && args.weights[w_dn].cols == 8192u) {
                             hc_inject_finish_warp(sc_qs(), sc_bf16(kQwen4_35bScratchOffInject), tid);
                         }
                     }
                     skip_hc_mix = true;
-                } else {
+                } else if (!is_i8) {
+                    const bf16_t* wmat = static_cast<const bf16_t*>(lw.device_ptr);
                     for (uint32_t r = global_warp; r < n; r += kGrid * 8u) {
                         const bf16_t* wrow = wmat + static_cast<uint64_t>(r) * k;
                         float acc = 0.0f;
@@ -3360,11 +3425,11 @@ void qwen4_35b_decode_megakernel_kernel(
                     ? args.w_mixer_up
                     : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up);
                 const bool already_silu =
-                    args.weights[w_dn_hc].encoding == kEncBf16 &&
+                    is_hc_fast_enc(args.weights[w_dn_hc].encoding) &&
                     args.weights[w_dn_hc].rows == 256u &&
                     args.weights[w_dn_hc].cols == 8192u;
-                const bool up_is_bf16 = args.weights[w_up_hc].encoding == kEncBf16;
-                if (!(already_silu && up_is_bf16)) {
+                const bool up_is_fast = is_hc_fast_enc(args.weights[w_up_hc].encoding);
+                if (!(already_silu && up_is_fast)) {
                     hc_inject_finish_and_silu(
                         !is_final_mixer, already_silu, args.weights[w_up_hc],
                         sc_bf16(kQwen4_35bScratchOffHcLow),

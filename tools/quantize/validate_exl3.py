@@ -132,6 +132,12 @@ _INKLING2_GATE_ATTN_RE = re.compile(r'^model\.llm\.layers\.(\d+)\.attn\.gate_att
 _INKLING2_CTRL_RE = re.compile(
     r'^model\.llm\.layers\.(\d+)\.controllers\.(attn|k|v|mlp)\.(down|gain|forget)_weight$'
 )
+_QWEN4_HC_LAYER_RE = re.compile(
+    r'^(?:model\.language_model|model)\.layers\.(\d+)\.(?:attn|mlp)_hyper_connection\.input_mix_weight_(down|up)$'
+)
+_QWEN4_HC_MIXER_RE = re.compile(
+    r'^(?:model\.language_model|model)\.hyper_connection_mixer\.input_mix_weight_(down|up)$'
+)
 
 
 def _config_inkling2_dims(config):
@@ -190,6 +196,33 @@ def _config_embed_dims(config):
     return _pick('vocab_size'), _pick('hidden_size')
 
 
+def _config_qwen4_hc_dims(config):
+    text = config.get('text_config') if isinstance(config.get('text_config'), dict) else {}
+    model_type = text.get('model_type') if isinstance(text.get('model_type'), str) else config.get('model_type')
+    if model_type not in ('qwen4_moe', 'qwen4_moe_text', 'qwen4_exp', 'qwen4_exp_text'):
+        return None
+
+    def _pick(key):
+        for source in (text, config):
+            val = source.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        return None
+
+    hidden = _pick('hidden_size')
+    hc_count = _pick('hc_count')
+    hc_lowrank = _pick('hc_lowrank')
+    num_layers = _pick('num_hidden_layers')
+    if None in (hidden, hc_count, hc_lowrank):
+        return None
+    return {
+        'hidden': hidden,
+        'hc_count': hc_count,
+        'hc_lowrank': hc_lowrank,
+        'num_layers': num_layers,
+    }
+
+
 _TORCH_TO_ST_DTYPE = {
     'torch.bool': 'BOOL',
     'torch.uint8': 'U8',
@@ -217,6 +250,7 @@ def validate(root, *, require_exl3=True):
     vocab_size, hidden_size = _config_embed_dims(config)
     df_vocab, df_rank = _config_dflash2_dims(config)
     ink_dims = _config_inkling2_dims(config)
+    q4_hc_dims = _config_qwen4_hc_dims(config)
     qc = config.get('quantization_config')
     if not isinstance(qc, dict):
         text = config.get('text_config', {})
@@ -359,6 +393,30 @@ def validate(root, *, require_exl3=True):
                         )
             else:
                 raise ValueError(f'Inkling-2 で非対応の int8_w32 テンソルです: {int8_prefix}')
+        elif q4_hc_dims is not None:
+            hc_layer_m = _QWEN4_HC_LAYER_RE.match(int8_prefix)
+            hc_mixer_m = _QWEN4_HC_MIXER_RE.match(int8_prefix)
+            if hc_layer_m is not None:
+                layer = int(hc_layer_m.group(1))
+                part = hc_layer_m.group(2)
+                if q4_hc_dims['num_layers'] is not None and layer >= q4_hc_dims['num_layers']:
+                    raise ValueError(f'Qwen4 HC 層番号が範囲外です: {int8_prefix}')
+                width = q4_hc_dims['hc_count'] * q4_hc_dims['hidden']
+                exp_shape = [q4_hc_dims['hc_lowrank'], width] if part == 'down' else [width, q4_hc_dims['hc_lowrank']]
+                if c_shape != exp_shape:
+                    raise ValueError(
+                        f'int8_w32 Qwen4 HC 形状不一致: {int8_prefix} ({c_shape} != {exp_shape})'
+                    )
+            elif hc_mixer_m is not None:
+                part = hc_mixer_m.group(1)
+                width = q4_hc_dims['hc_count'] * q4_hc_dims['hidden']
+                exp_shape = [q4_hc_dims['hc_lowrank'], width] if part == 'down' else [width, q4_hc_dims['hc_lowrank']]
+                if c_shape != exp_shape:
+                    raise ValueError(
+                        f'int8_w32 Qwen4 HC mixer 形状不一致: {int8_prefix} ({c_shape} != {exp_shape})'
+                    )
+            else:
+                raise ValueError(f'Qwen4 で非対応の int8_w32 テンソルです: {int8_prefix}')
         check_int8_w32_scales(int8_prefix + '.int8_w32_scales', tensors[int8_prefix + '.int8_w32_scales'])
     if (require_exl3 or is_exl3_declared) and int8_prefixes and qc_file is None:
         raise ValueError('EXL3 モデルに int8_w32 テンソルが存在しますが quantization_config.json がありません')

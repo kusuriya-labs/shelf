@@ -1124,8 +1124,9 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
     if (dispatch_index + 1u >= program.dispatches.size()) return miss;
     const auto& b0 = program.dispatches[dispatch_index];
     const auto& b1 = program.dispatches[dispatch_index + 1u];
-    if (b0.kernel_id != ::shelf::runtime::KernelId::LINEAR_BF16 ||
-        b1.kernel_id != ::shelf::runtime::KernelId::HYPER_MIX)
+    const bool is_bf16 = b0.kernel_id == ::shelf::runtime::KernelId::LINEAR_BF16;
+    const bool is_int8_w32 = b0.kernel_id == ::shelf::runtime::KernelId::LINEAR_INT8_W32;
+    if ((!is_bf16 && !is_int8_w32) || b1.kernel_id != ::shelf::runtime::KernelId::HYPER_MIX)
         return miss;
     if (b0.input_count != 1u || b0.output_count != 1u || b1.input_count != 2u ||
         b1.output_count != 1u)
@@ -1134,13 +1135,56 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
     const uint32_t hc = b1.group_size;
     const uint32_t hidden = b1.flags;
     if (hc == 0u || hidden == 0u || hc > ::shelf::kernel::kHyperUpMixMaxHc) return miss;
-    PhysicalBf16Launch l{};
-    const Result<PhysicalResolveStatus> resolved = resolve_bf16_physical(program, b0, ctx, l);
-    if (!resolved.ok()) return resolved.status();
-    if (resolved.value() != PhysicalResolveStatus::Applicable) return miss;
-    if (l.variant != PhysicalBf16Variant::ExactRows) return miss;
-    if (l.rows == 0u || l.rows > ::shelf::kernel::kBf16GemmExactRowsKernelMax) return miss;
-    if (l.out_features != hc * hidden) return miss;
+
+    const void* up_weight = nullptr;
+    const void* up_scales = nullptr;
+    const void* input_ptr = nullptr;
+    uint32_t rows = 0u;
+    uint32_t k = 0u;
+    uint32_t input_stride = 0u;
+    const void* gate_expected_ptr = nullptr;
+
+    if (is_bf16) {
+        PhysicalBf16Launch l{};
+        const Result<PhysicalResolveStatus> resolved = resolve_bf16_physical(program, b0, ctx, l);
+        if (!resolved.ok()) return resolved.status();
+        if (resolved.value() != PhysicalResolveStatus::Applicable) return miss;
+        if (l.variant != PhysicalBf16Variant::ExactRows) return miss;
+        if (l.rows == 0u || l.rows > ::shelf::kernel::kBf16GemmExactRowsKernelMax) return miss;
+        if (l.out_features != hc * hidden) return miss;
+        up_weight = reinterpret_cast<const void*>(l.weight);
+        input_ptr = reinterpret_cast<const void*>(l.input);
+        rows = l.rows;
+        k = l.k;
+        input_stride = l.input_row_stride;
+        gate_expected_ptr = reinterpret_cast<const void*>(l.output);
+    } else {
+        if (b0.weight_index >= ctx.weight_count || ctx.weights == nullptr) return miss;
+        const auto& e = ctx.weights[b0.weight_index];
+        if (e.encoding != static_cast<uint8_t>(::shelf::weights::MatrixEncoding::Int8W32)) return miss;
+        if (e.codes == nullptr || e.scales == nullptr || e.rows == 0u || e.cols == 0u) return miss;
+        if ((e.cols % 32u) != 0u || e.k_padded != e.cols) return miss;
+        if (e.rows != hc * hidden || e.output_col_offset != 0u || e.output_col_total != 0u) return miss;
+        auto in_res = resolve_host_value(program, ::shelf::runtime::ValueId{b0.input_slots[0]}, ctx);
+        if (!in_res.ok()) return in_res.status();
+        auto out0_res = resolve_host_value(program, ::shelf::runtime::ValueId{b0.output_slots[0]}, ctx);
+        if (!out0_res.ok()) return out0_res.status();
+        const HostResolvedValue& inv = in_res.value();
+        const HostResolvedValue& out0v = out0_res.value();
+        if (inv.ptr == nullptr || out0v.ptr == nullptr) return miss;
+        if (inv.dtype != ValueDType::BF16 || out0v.dtype != ValueDType::BF16) return miss;
+        if (inv.feature_count != e.cols || out0v.feature_count != e.rows) return miss;
+        if (inv.row_stride < e.cols || out0v.row_stride < e.rows) return miss;
+        rows = rows_for(out0v, ctx);
+        if (rows == 0u || rows > ::shelf::kernel::kBf16GemmExactRowsKernelMax) return miss;
+        up_weight = e.codes;
+        up_scales = e.scales;
+        input_ptr = inv.ptr;
+        k = e.cols;
+        input_stride = inv.row_stride;
+        gate_expected_ptr = out0v.ptr;
+    }
+
     auto gate = resolve_host_value(program, ::shelf::runtime::ValueId{b1.input_slots[0]}, ctx);
     if (!gate.ok()) return gate.status();
     auto normed = resolve_host_value(program, ::shelf::runtime::ValueId{b1.input_slots[1]}, ctx);
@@ -1156,23 +1200,25 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
     if (gate.value().row_domain != normed.value().row_domain ||
         gate.value().row_domain != out.value().row_domain)
         return miss;
-    if (gate.value().ptr != reinterpret_cast<const void*>(l.output) ||
+    if (gate.value().ptr != gate_expected_ptr ||
         normed.value().ptr == nullptr || out.value().ptr == nullptr)
         return miss;
-    if (rows_for(out.value(), ctx) != l.rows) return miss;
+    if (rows_for(out.value(), ctx) != rows) return miss;
     ::shelf::kernel::HyperUpMixArgs args{};
-    args.up_weight = reinterpret_cast<const void*>(l.weight);
-    args.input = reinterpret_cast<const void*>(l.input);
+    args.up_weight = up_weight;
+    args.input = input_ptr;
     args.normed = normed.value().ptr;
     args.output = out.value().ptr;
-    args.rows = l.rows;
+    args.rows = rows;
     args.hc = hc;
     args.hidden = hidden;
-    args.k = l.k;
-    args.input_stride = l.input_row_stride;
+    args.k = k;
+    args.input_stride = input_stride;
     args.normed_stride = normed.value().row_stride;
     args.output_stride = out.value().row_stride;
     args.sigmoid_gate = b1.compute_spec != 0u ? 1u : 0u;
+    args.up_scales = up_scales;
+    args.up_is_int8_w32 = is_int8_w32 ? 1u : 0u;
     const hipError_t herr = ::shelf::kernel::launch_hyper_up_mix(args, stream);
     if (herr == hipErrorNotSupported) return miss;
     if (herr != hipSuccess)
@@ -1196,7 +1242,7 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
     const auto& e = ctx.weights[b.weight_index];
     if (e.encoding != static_cast<uint8_t>(::shelf::weights::MatrixEncoding::Int8W32)) return miss;
     if (e.codes == nullptr || e.scales == nullptr || e.rows == 0u || e.cols == 0u) return miss;
-    if ((e.cols % 128u) != 0u || e.k_padded != e.cols) return miss;
+    if ((e.cols % 32u) != 0u || e.k_padded != e.cols) return miss;
     auto input = resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
     if (!input.ok()) return input.status();
     auto output = resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
@@ -1208,32 +1254,27 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
     // and the device interpreter has no int8 w32 opcode to fall back to.
     if (rows == 0u) return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
     if (inv.ptr == nullptr || outv.ptr == nullptr) return miss;
-    if (inv.dtype != ::shelf::runtime::ValueDType::BF16 ||
-        outv.dtype != ::shelf::runtime::ValueDType::F32)
+    const bool out_bf16 = outv.dtype == ::shelf::runtime::ValueDType::BF16;
+    const bool out_f32 = outv.dtype == ::shelf::runtime::ValueDType::F32;
+    if (inv.dtype != ::shelf::runtime::ValueDType::BF16 || (!out_bf16 && !out_f32))
         return miss;
     if (inv.feature_count != e.cols || outv.feature_count < e.rows) return miss;
     if (inv.row_stride < e.cols || outv.row_stride < outv.feature_count) return miss;
     if (static_cast<uint64_t>(e.output_col_offset) + e.rows > outv.feature_count) return miss;
-    uint32_t launches = 0u;
-    for (uint32_t row_offset = 0u; row_offset < rows; row_offset += 16u) {
-        const uint32_t chunk = (rows - row_offset) < 16u ? (rows - row_offset) : 16u;
-        const auto* xin =
-            static_cast<const ::shelf::bf16_t*>(inv.ptr) +
-            static_cast<size_t>(row_offset) * inv.row_stride;
-        float* logits =
-            static_cast<float*>(outv.ptr) +
-            static_cast<size_t>(row_offset) * outv.row_stride + e.output_col_offset;
-        const hipError_t herr = ::shelf::kernel::launch_lm_head_int8_w32(
-            xin, inv.row_stride,
-            static_cast<const uint8_t*>(e.codes),
-            static_cast<const ::shelf::fp16_t*>(e.scales), logits, outv.row_stride, chunk,
-            e.rows, e.cols, stream);
-        if (herr != hipSuccess)
-            return Status::hip_error("int8 w32 lm_head launch", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        ++launches;
-    }
-    record_physical_launch(launches);
+    const uint64_t out_elem_bytes = out_bf16 ? sizeof(::shelf::bf16_t) : sizeof(float);
+    void* out_ptr = static_cast<uint8_t*>(outv.ptr) +
+                    static_cast<std::size_t>(e.output_col_offset) * out_elem_bytes;
+    const hipError_t herr = ::shelf::kernel::launch_linear_int8_w32(
+        static_cast<const ::shelf::bf16_t*>(inv.ptr), inv.row_stride,
+        static_cast<const uint8_t*>(e.codes),
+        static_cast<const ::shelf::fp16_t*>(e.scales), out_ptr, outv.row_stride,
+        out_bf16 ? ::shelf::kernel::Int8W32GemmOutputDType::BF16
+                 : ::shelf::kernel::Int8W32GemmOutputDType::F32,
+        rows, e.rows, e.cols, stream);
+    if (herr != hipSuccess)
+        return Status::hip_error("int8 w32 linear launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    record_physical_launch(1u);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
@@ -2734,8 +2775,12 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 return up_mix;
             return try_launch_linear_bf16(program, b, ctx, stream);
         }
-        case KernelId::LINEAR_INT8_W32:
+        case KernelId::LINEAR_INT8_W32: {
+            auto up_mix = try_launch_linear_hyper_up_mix(program, dispatch_index, ctx, stream);
+            if (!up_mix.ok() || up_mix.value().kind == OptimizedLaunchKind::Launched)
+                return up_mix;
             return try_launch_linear_int8_w32(program, b, ctx, stream);
+        }
         case KernelId::RMS_NORM: {
             if (ctx.hunyuan_dense && ctx.actual_rows == 1u) {
                 auto fused = try_hunyuan_decode(program, dispatch_index, dispatch_end, ctx, stream);

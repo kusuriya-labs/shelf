@@ -42,7 +42,7 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
 | PLE table（Ngram4 / Ngram5） | bundle root の `ngram_manifest.json`（`format: "ngram-q"`）と対応 safetensors shard | CPU RAM に 1 個を共有 |
 | embed | BF16 / 事前量子化 `Int8W32`（`int8_w32_fp16_g32`） | rank ごとの語彙 shard を pinned host RAM に置く |
 | lm_head | EXL3 / BF16（load 時に INT8 W32 化あり） | 全 rank に複製、または語彙分割 |
-| hyper / router | BF16 | 全 rank に複製 |
+| hyper / router | BF16（HyperConnection `input_mix_weight_{down,up}` は site ごとに BF16 / 事前量子化 `Int8W32` 混在可、`router` / `hc_norm` / `block_inject` は BF16） | 全 rank に複製 |
 
 - routed expert は `preshuffle_mxfp4_native` で 16 出力 x 32 K の 256 バイト block に
   repack する。E8M0 scale は row-major、row reference は行ごとの最大 E8M0 byte。
@@ -206,6 +206,8 @@ RMS_NORM -> LINEAR(down) -> SILU(1/hc) -> LINEAR(up) -> HYPER_MIX
   -> LINEAR(inject) -> HYPER_INJECT -> HYPER_APPLY
 ```
 
+`attn_hyper_connection`、`mlp_hyper_connection` および `hyper_connection_mixer` の `input_mix_weight_{down,up}` は site 単位で BF16（`kEncBf16`）と事前量子化 `Int8W32`（`int8_w32_fp16_g32`、`kEncInt8W32`）の混在配置（例：`L0..L19` BF16 保持 + `L20..L39`・`hyper_connection_mixer` `Int8W32`）を受理する。非メガカーネル経路（Prefill / `c>=2` / MTP verify）では `LINEAR(down)` に `launch_linear_int8_w32`（`Int8W32GemmOutputDType::BF16`、任意 `k % 32 == 0` / 任意行数）、`LINEAR(up) + HYPER_MIX` 融合に `launch_hyper_up_mix`（`up_is_int8_w32=1`）および汎用 `launch_linear_int8_w32` フォールバックを使用する。
+
 `HYPER_APPLY` の直後に `ONE_PLUS`（`Bf16PfOnePlus`）の `RMS_NORM` が連続し、`RMS_NORM` の入力スロットが `HYPER_APPLY` の出力スロットと一致する場合は、`try_launch_hyper_apply_rmsnorm` が `launch_hyper_apply_rmsnorm`（`hyper_apply_rmsnorm_kernel`）へ融合して 1 launch で `apply_output` と `norm_output` の双方を書く。融合カーネルは 1 block あたり 1 `(row, stream)`（`group_size = hidden`）を担当する。BF16 に丸めた apply 出力から、単独の RMSNorm と同じ順序で FP64 の二乗和と逆平方根を求め、逆平方根を FP32 に変換して重みを適用する。これにより `hyper_apply` と `shelf_rmsnorm_bf16_pf_oneplus` に対して BF16 ビット一致を保ち、HIP Graph の capture / replay と互換である。`finalize_layout` はこの隣接ペアについて `HYPER_APPLY` の入力（`raw` / `y` / `injection`）の lifetime を直後の `RMS_NORM` まで延長し、`norm_output` が入力バッファへ alias しないようにする。`SHELF_DISABLE_HYPER_APPLY_RMSNORM` 設定時、トレース / layer override / dump 有効時、またはスパン非分離が成り立たない場合は融合を見送り、通常の 2 launch 経路へ戻る。
 
 ### PLE
@@ -357,8 +359,8 @@ expert offload の E2E（TP=2）:
   - `PagedAttentionSelector` は ROTG4 KV（`F32` 出力、`head_dim=256`、`page_tokens=16`）について `(q_heads=16, kv_heads=2)` および `(q_heads=8, kv_heads=1)` の両方で `max_visible_tokens = 1048576` まで `Optimized` 実装を選択する。
 - **B=1 Decode Megakernel（`gfx1201`）**:
   - 実装は `include/shelf/kernels/fused/qwen4_35b/megakernel.h`・`src/shelf/kernels/fused/qwen4_35b/megakernel.hip` および `include/shelf/inference/execution/qwen4_35b_megakernel.h`・`src/shelf/inference/execution/qwen4_35b_megakernel.hip` に置き、`src/shelf/models/qwen4/model/megakernel_eligibility.cpp`（`qwen4_35b_megakernel_capable` が `ExecutorConfig::qwen4_35b_megakernel` を設定）を経て `src/shelf/runtime/executor.hip` の単一リクエスト decode 経路から呼ぶ。
-  - 単一リクエスト・`B=1` decode（`actual_rows == 1`、`num_requests == 1`、`num_decode_requests == 1`、`cpu_moe == nullptr`、`TP=1`）で、`embed_tokens`（`BF16` または `Int8W32` / `int8_w32_fp16_g32` 直接 gather/dequantize）、40 層（PLE 注入 + HyperConnection + GDN / QSA + MoE 256E top-8 + shared expert）および final mixer を `128 CTA × 256 threads` の単一 `hipLaunchCooperativeKernel` に統合し、EXL3-INT8（動的 `RateBlock`、`BF16` フォールバック）および `BF16` / `ROTG4`（`k4v4` / `k5v4` + `Sink-16`）KV をサポートする。
-  - `qwen4_35b_decode_megakernel_kernel` は `amdgpu_waves_per_eu(12, 12)` と単一パス `do { ... } while (false)` ディスパッチにより `VGPR=118 (<BF16>) / 120 (<ROTG4>)`・`SGPR=96`・`LDS=9968 B`（`12 waves/SIMD` 推論構成）で動作し、事前量子化 + 128 CTA split-K 並列の単一 GEMM エンジン・LDS ベース引数配置・埋め込み段での `ctrl->qsa_rope_cos/sin` 事前計算・QSA 3 パス Radix Top-K + 並列タイブレークによる `qsa_sel_blocks` 圧縮走査とレジスタ直接 ROTG4 Attention（および HC `up+mix_reduce` / `hyper_apply+rmsnorm` / MoE `combine+hyper_apply+次層 norm` / GDN `conv1d+L2` 融合）を採用する。`tools/check_kernel_spills.py` で `<BF16>` / `<ROTG4>` ともに `vgpr_spill=0` / `sgpr_spill=0` / `private=0` を契約とし、tail 側の `try_launch_final_gather` / `final_gather_norm_rotate<2048, 2, false>` 融合（`OUTPUT_GATHER` + `lm_head` EXL3-INT8 事前量子化）と合わせて 5 launches/step となる。
+  - 単一リクエスト・`B=1` decode（`actual_rows == 1`、`num_requests == 1`、`num_decode_requests == 1`、`cpu_moe == nullptr`、`TP=1`）で、`embed_tokens`（`BF16` または `Int8W32` / `int8_w32_fp16_g32` 直接 gather/dequantize）、40 層（PLE 注入 + 層ごとに `BF16` / `Int8W32` 混在可能な HyperConnection `input_mix_weight_{down,up}` 融合 + GDN / QSA + MoE 256E top-8 + shared expert）および final mixer（`BF16` / `Int8W32` 対応）を `128 CTA × 256 threads` の単一 `hipLaunchCooperativeKernel` に統合し、EXL3-INT8（動的 `RateBlock`、`BF16` フォールバック）および `BF16` / `ROTG4`（`k4v4` / `k5v4` + `Sink-16`）KV をサポートする。
+  - `qwen4_35b_decode_megakernel_kernel` は `amdgpu_waves_per_eu(12, 12)` と単一パス `do { ... } while (false)` ディスパッチにより `VGPR <= 120 (<BF16> / <ROTG4>)`・`SGPR=96`・`LDS=9968 B`（`12 waves/SIMD` 推論構成）で動作し、事前量子化 + 128 CTA split-K 並列の単一 GEMM エンジン・LDS ベース引数配置・埋め込み段での `ctrl->qsa_rope_cos/sin` 事前計算・QSA 3 パス Radix Top-K + 並列タイブレークによる `qsa_sel_blocks` 圧縮走査とレジスタ直接 ROTG4 Attention（および HC `up+mix_reduce` / `hyper_apply+rmsnorm` / MoE `combine+hyper_apply+次層 norm` / GDN `conv1d+L2` 融合）を採用する。`tools/check_kernel_spills.py` で `<BF16>` / `<ROTG4>` ともに `vgpr_spill=0` / `sgpr_spill=0` / `private=0` を契約とし、tail 側の `try_launch_final_gather` / `final_gather_norm_rotate<2048, 2, false>` 融合（`OUTPUT_GATHER` + `lm_head` EXL3-INT8 事前量子化）と合わせて 5 launches/step となる。
   - 適用時は PLE 外部入力（`external_input_preparer`）を含む構成でもステップごとの H2D コピーと cooperative launch を HIP Graph にキャプチャして再利用できる。
   - `SHELF_QWEN4_35B_MEGAKERNEL=0` で標準経路に戻り、`SHELF_QWEN4_35B_MEGAKERNEL_DEBUG=1` で非適用理由を stderr へ出力する。
 

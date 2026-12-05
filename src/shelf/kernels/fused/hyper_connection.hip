@@ -4,6 +4,7 @@
 #include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 
 #include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
@@ -55,6 +56,26 @@ __device__ __forceinline__ float bf16_round_f32(float value) {
                            << 16);
 }
 
+template <bool kInt8W32>
+__device__ __forceinline__ float load_up_mix_weight(
+    const HyperUpMixArgs& args, uint32_t row_idx, uint32_t kk, uint32_t lane) {
+    if constexpr (kInt8W32) {
+        const auto* codes = static_cast<const int8_t*>(args.up_weight);
+        const auto* scales = static_cast<const __half*>(args.up_scales);
+        const std::uint64_t code_idx = static_cast<std::uint64_t>(row_idx) * args.k + kk;
+        const std::uint64_t scale_idx =
+            static_cast<std::uint64_t>(row_idx) * (args.k >> 5u) + (kk >> 5u);
+        const float group_scale = __shfl(
+            (lane == 0u) ? __half2float(scales[scale_idx]) : 0.0f, 0, 32);
+        return static_cast<float>(codes[code_idx]) * group_scale;
+    } else {
+        (void)lane;
+        const shelf::bf16_t* up = static_cast<const shelf::bf16_t*>(args.up_weight);
+        return bf16_load(up + static_cast<std::uint64_t>(row_idx) * args.k + kk);
+    }
+}
+
+template <bool kInt8W32>
 __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_kernel(HyperUpMixArgs args) {
     const uint32_t row = blockIdx.y;
     const uint32_t warp = threadIdx.x >> 5u;
@@ -63,7 +84,6 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_kernel(HyperUpMixA
     if (row >= args.rows || i >= args.hidden) return;
     const shelf::bf16_t* input = static_cast<const shelf::bf16_t*>(args.input) +
                                  static_cast<std::uint64_t>(row) * args.input_stride;
-    const shelf::bf16_t* up = static_cast<const shelf::bf16_t*>(args.up_weight);
     float gate_sum[kUpMixMaxHc];
     #pragma unroll
     for (uint32_t h = 0u; h < kUpMixMaxHc; ++h) gate_sum[h] = 0.0f;
@@ -72,8 +92,7 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_kernel(HyperUpMixA
         #pragma unroll
         for (uint32_t h = 0u; h < kUpMixMaxHc; ++h) {
             if (h < args.hc)
-                gate_sum[h] += bf16_load(up +
-                    static_cast<std::uint64_t>(h * args.hidden + i) * args.k + kk) * x;
+                gate_sum[h] += load_up_mix_weight<kInt8W32>(args, h * args.hidden + i, kk, lane) * x;
         }
     }
     #pragma unroll
@@ -100,7 +119,7 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_kernel(HyperUpMixA
 
 // Decode-sized row batches: one warp keeps every row of the tile for one hidden index,
 // so the [hc, hidden, k] up weight is loaded once for all rows instead of once per row.
-template <uint32_t kRowsTile>
+template <uint32_t kRowsTile, bool kInt8W32>
 __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
     HyperUpMixArgs args) {
     const uint32_t warp = threadIdx.x >> 5u;
@@ -109,7 +128,6 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
     const uint32_t row0 = blockIdx.y * kRowsTile;
     if (i >= args.hidden || row0 >= args.rows) return;
     const uint32_t rows = min(kRowsTile, args.rows - row0);
-    const shelf::bf16_t* up = static_cast<const shelf::bf16_t*>(args.up_weight);
     float gate_sum[kRowsTile][kUpMixMaxHc];
     #pragma unroll
     for (uint32_t r = 0u; r < kRowsTile; ++r)
@@ -119,9 +137,7 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
         float w[kUpMixMaxHc];
         #pragma unroll
         for (uint32_t h = 0u; h < kUpMixMaxHc; ++h)
-            w[h] = h < args.hc
-                ? bf16_load(up + (static_cast<std::uint64_t>(h * args.hidden + i) * args.k) + kk)
-                : 0.0f;
+            w[h] = h < args.hc ? load_up_mix_weight<kInt8W32>(args, h * args.hidden + i, kk, lane) : 0.0f;
         #pragma unroll
         for (uint32_t r = 0u; r < kRowsTile; ++r) {
             if (r >= rows) break;
@@ -410,6 +426,10 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
         args.output_stride < args.hidden) {
         return hipErrorInvalidValue;
     }
+    const bool is_int8_w32 = args.up_is_int8_w32 != 0u;
+    if (is_int8_w32 && (args.up_scales == nullptr || (args.k % 32u) != 0u)) {
+        return hipErrorInvalidValue;
+    }
     static const bool rows_tile_enabled = [] {
         const char* e = std::getenv("SHELF_HYPER_UP_MIX_ROWS");
         return e == nullptr || e[0] == '\0' || e[0] != '0';
@@ -418,11 +438,19 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
         constexpr uint32_t kRowsTile = 8u;
         const dim3 grid((args.hidden + kUpMixWarps - 1u) / kUpMixWarps,
                         (args.rows + kRowsTile - 1u) / kRowsTile);
-        hyper_up_mix_rows_kernel<kRowsTile><<<grid, kUpMixThreads, 0, stream>>>(args);
+        if (is_int8_w32) {
+            hyper_up_mix_rows_kernel<kRowsTile, true><<<grid, kUpMixThreads, 0, stream>>>(args);
+        } else {
+            hyper_up_mix_rows_kernel<kRowsTile, false><<<grid, kUpMixThreads, 0, stream>>>(args);
+        }
         return hipGetLastError();
     }
     const dim3 grid((args.hidden + kUpMixWarps - 1u) / kUpMixWarps, args.rows);
-    hyper_up_mix_kernel<<<grid, kUpMixThreads, 0, stream>>>(args);
+    if (is_int8_w32) {
+        hyper_up_mix_kernel<true><<<grid, kUpMixThreads, 0, stream>>>(args);
+    } else {
+        hyper_up_mix_kernel<false><<<grid, kUpMixThreads, 0, stream>>>(args);
+    }
     return hipGetLastError();
 }
 

@@ -33,6 +33,12 @@ _INKLING2_GATE_ATTN_RE = re.compile(r'^model\.llm\.layers\.(\d+)\.attn\.gate_att
 _INKLING2_CTRL_RE = re.compile(
     r'^model\.llm\.layers\.(\d+)\.controllers\.(attn|k|v|mlp)\.(down|gain|forget)_weight$'
 )
+_QWEN4_HC_LAYER_RE = re.compile(
+    r'^((?:model\.language_model|model)\.layers\.(\d+)\.(?:attn|mlp)_hyper_connection\.input_mix_weight_(?:down|up))$'
+)
+_QWEN4_HC_MIXER_RE = re.compile(
+    r'^((?:model\.language_model|model)\.hyper_connection_mixer\.input_mix_weight_(?:down|up))$'
+)
 _TORCH_DTYPE_NAMES = {
     torch.bool: 'torch.bool',
     torch.uint8: 'torch.uint8',
@@ -131,6 +137,58 @@ def find_inkling2_int8_keys_in_names(names) -> list[str]:
             seen.add(canonical)
             found.append(canonical)
     return found
+
+
+def find_qwen4_hc_keys_in_names(
+    names,
+    *,
+    hc_quant_min_layer: int = 20,
+    include_mixer: bool = True,
+) -> list[str]:
+    if hc_quant_min_layer < 0:
+        raise ValueError(f'hc_quant_min_layer は 0 以上にしてください: {hc_quant_min_layer}')
+    found = []
+    seen = set()
+    for name in names:
+        if name.endswith('.weight'):
+            cand = name[:-len('.weight')]
+        elif name.endswith('.int8_w32'):
+            cand = name[:-len('.int8_w32')]
+        elif name.endswith('.int8_w32_scales'):
+            cand = name[:-len('.int8_w32_scales')]
+        else:
+            continue
+        prefix = None
+        m_layer = _QWEN4_HC_LAYER_RE.match(cand)
+        if m_layer is not None:
+            if int(m_layer.group(2)) >= hc_quant_min_layer:
+                prefix = m_layer.group(1)
+        elif include_mixer:
+            m_mixer = _QWEN4_HC_MIXER_RE.match(cand)
+            if m_mixer is not None:
+                prefix = m_mixer.group(1)
+        if prefix is not None:
+            canonical = f'{prefix}.weight'
+            if canonical not in seen:
+                seen.add(canonical)
+                found.append(canonical)
+    return found
+
+
+def has_qwen4_hc_tensors(model_dir: Path | str) -> bool:
+    src_dir = Path(model_dir)
+    index_path = src_dir / 'model.safetensors.index.json'
+    if index_path.exists():
+        index_obj = json.loads(index_path.read_text(encoding='utf-8'))
+        weight_map = index_obj.get('weight_map')
+        names = weight_map.keys() if isinstance(weight_map, dict) else ()
+    else:
+        single = src_dir / 'model.safetensors'
+        if not single.exists():
+            return False
+        with safe_open(str(single), framework='pt', device='cpu') as f:
+            names = list(f.keys())
+    return bool(find_qwen4_hc_keys_in_names(names, hc_quant_min_layer=0, include_mixer=True))
 
 
 def quantize_bf16_to_int8_w32_host(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -517,6 +575,19 @@ def _update_quantization_config_json(
         prefix = item['prefix']
         shard = item['shard']
         shard_tensors = shard_tensors_by_name[shard]
+        weight_name = f'{prefix}.weight'
+        empty_mods: list[str] = []
+        for mod_key, mod_entry in ts.items():
+            if mod_key == prefix or not isinstance(mod_entry, dict):
+                continue
+            mod_stored = mod_entry.get('stored_tensors')
+            if isinstance(mod_stored, dict):
+                removed = mod_stored.pop(weight_name, None) is not None
+                removed = (mod_stored.pop(prefix, None) is not None) or removed
+                if removed and not mod_stored and set(mod_entry.keys()) == {'stored_tensors'}:
+                    empty_mods.append(mod_key)
+        for mod_key in empty_mods:
+            ts.pop(mod_key, None)
         entry = ts.get(prefix)
         if entry is None:
             entry = {}
@@ -656,6 +727,8 @@ def _quantize_int8_w32_dir(
     in_place: bool = False,
     target_keys_arg: list[str] | None = None,
     target_kind: str = 'embed',
+    hc_quant_min_layer: int = 20,
+    include_mixer: bool = True,
     validator: Callable[[Path], object] | None = None,
 ) -> dict:
     src_dir = Path(model_dir)
@@ -722,6 +795,16 @@ def _quantize_int8_w32_dir(
             if not target_keys:
                 raise ValueError(
                     '変換対象の Inkling-2 attn.gate_attn / controllers テンソルが見つかりません'
+                )
+        elif target_kind == 'qwen4_hc_int8':
+            target_keys = find_qwen4_hc_keys_in_names(
+                weight_map.keys(),
+                hc_quant_min_layer=hc_quant_min_layer,
+                include_mixer=include_mixer,
+            )
+            if not target_keys:
+                raise ValueError(
+                    '変換対象の Qwen4 HyperConnection (input_mix_weight_{down,up}) テンソルが見つかりません'
                 )
         else:
             prefixes = find_embed_prefixes_in_names(weight_map.keys())
@@ -1128,5 +1211,27 @@ def quantize_inkling2_int8_dir(
         in_place=in_place,
         target_keys_arg=target_keys,
         target_kind='inkling2_int8',
+        validator=validator,
+    )
+
+
+def quantize_qwen4_hc_dir(
+    model_dir: Path | str,
+    *,
+    out_dir: Path | str | None = None,
+    in_place: bool = False,
+    hc_quant_min_layer: int = 20,
+    include_mixer: bool = True,
+    target_keys: list[str] | None = None,
+    validator: Callable[[Path], object] | None = None,
+) -> dict:
+    return _quantize_int8_w32_dir(
+        model_dir,
+        out_dir=out_dir,
+        in_place=in_place,
+        target_keys_arg=target_keys,
+        target_kind='qwen4_hc_int8',
+        hc_quant_min_layer=hc_quant_min_layer,
+        include_mixer=include_mixer,
         validator=validator,
     )

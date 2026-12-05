@@ -63,11 +63,22 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-template <uint32_t kRows, bool kExact>
+template <bool kOutBf16>
+__device__ __forceinline__ void store_int8_w32_out(
+    void* __restrict__ out, std::size_t index, float value) {
+    if constexpr (kOutBf16) {
+        static_cast<bf16_t*>(out)[index] =
+            bf16_t{static_cast<uint16_t>(__bfloat16_as_ushort(__float2bfloat16(value)))};
+    } else {
+        static_cast<float*>(out)[index] = value;
+    }
+}
+
+template <uint32_t kRows, bool kExact, bool kOutBf16>
 __device__ __forceinline__ void lm_head_row_body(
     const bf16_t* __restrict__ hidden, uint32_t hidden_row_stride,
     const uint8_t* __restrict__ code_row, const fp16_t* __restrict__ scale_row,
-    float* __restrict__ logits, uint32_t logits_row_stride,
+    void* __restrict__ logits, uint32_t logits_row_stride,
     uint32_t rows, uint32_t row, uint32_t k, uint32_t lane) {
     float acc[kRows];
 #pragma unroll
@@ -97,16 +108,17 @@ __device__ __forceinline__ void lm_head_row_body(
         if (kExact || r < rows) {
             const float sum = warp_sum(acc[r]);
             if (lane == 0u)
-                logits[static_cast<std::size_t>(r) * logits_row_stride + row] = sum;
+                store_int8_w32_out<kOutBf16>(
+                    logits, static_cast<std::size_t>(r) * logits_row_stride + row, sum);
         }
     }
 }
 
-template <uint32_t kRows, bool kExact>
+template <uint32_t kRows, bool kExact, bool kOutBf16>
 __global__ __launch_bounds__(kThreads) void lm_head_int8_w32_kernel(
     const bf16_t* __restrict__ hidden, uint32_t hidden_row_stride,
     const uint8_t* __restrict__ codes, const fp16_t* __restrict__ scales,
-    float* __restrict__ logits, uint32_t logits_row_stride,
+    void* __restrict__ logits, uint32_t logits_row_stride,
     uint32_t rows, uint32_t vocab, uint32_t k) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5u;
@@ -114,9 +126,48 @@ __global__ __launch_bounds__(kThreads) void lm_head_int8_w32_kernel(
     if (row >= vocab) return;
     const std::size_t code_offset = static_cast<std::size_t>(row) * k;
     const std::size_t scale_offset = static_cast<std::size_t>(row) * (k / kBlock);
-    lm_head_row_body<kRows, kExact>(hidden, hidden_row_stride, codes + code_offset,
-                                    scales + scale_offset, logits, logits_row_stride,
-                                    rows, row, k, lane);
+    lm_head_row_body<kRows, kExact, kOutBf16>(
+        hidden, hidden_row_stride, codes + code_offset,
+        scales + scale_offset, logits, logits_row_stride,
+        rows, row, k, lane);
+}
+
+template <uint32_t kRows, bool kExact, bool kOutBf16>
+__global__ __launch_bounds__(kThreads) void linear_int8_w32_k32_kernel(
+    const bf16_t* __restrict__ hidden, uint32_t hidden_row_stride,
+    const uint8_t* __restrict__ codes, const fp16_t* __restrict__ scales,
+    void* __restrict__ output, uint32_t output_row_stride,
+    uint32_t rows, uint32_t out_features, uint32_t k) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t row = blockIdx.x * kWarps + warp;
+    if (row >= out_features) return;
+    const uint8_t* __restrict__ code_row = codes + static_cast<std::size_t>(row) * k;
+    const fp16_t* __restrict__ scale_row = scales + static_cast<std::size_t>(row) * (k / kBlock);
+    float acc[kRows];
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; ++r) acc[r] = 0.0f;
+    for (uint32_t base = 0u; base < k; base += kBlock) {
+        const uint32_t offset = base + lane;
+        const float scale = fp16_value(scale_row + (base >> 5u));
+        const float w = static_cast<float>(static_cast<int8_t>(code_row[offset])) * scale;
+#pragma unroll
+        for (uint32_t r = 0; r < kRows; ++r) {
+            if (kExact || r < rows) {
+                acc[r] += w * bf16_value(
+                    hidden + static_cast<std::size_t>(r) * hidden_row_stride + offset);
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; ++r) {
+        if (kExact || r < rows) {
+            const float sum = warp_sum(acc[r]);
+            if (lane == 0u)
+                store_int8_w32_out<kOutBf16>(
+                    output, static_cast<std::size_t>(r) * output_row_stride + row, sum);
+        }
+    }
 }
 
 __device__ __forceinline__ f16x8_t w32_codes_to_f16x8(const uint2 raw) {
@@ -141,12 +192,14 @@ __device__ __forceinline__ void w32_scales_to_floats(const uint4 raw, float* out
     }
 }
 
+template <bool kOutBf16>
 __global__ __launch_bounds__(kWmmaThreads) void lm_head_int8_w32_wmma_kernel(
     const bf16_t* __restrict__ hidden, uint32_t hidden_row_stride,
     const uint8_t* __restrict__ codes, const fp16_t* __restrict__ scales,
-    float* __restrict__ logits, uint32_t logits_row_stride,
+    void* __restrict__ logits, uint32_t logits_row_stride,
     uint32_t rows, uint32_t vocab, uint32_t k) {
-    if (blockIdx.x * kWmmaBlockVocab >= vocab) return;
+    const uint32_t row_start = blockIdx.y * kWmmaVocabTile;
+    if (blockIdx.x * kWmmaBlockVocab >= vocab || row_start >= rows) return;
 
     __shared__ _Float16 stage[kWmmaVocabTile * kWmmaPitch];
 
@@ -170,8 +223,9 @@ __global__ __launch_bounds__(kWmmaThreads) void lm_head_int8_w32_wmma_kernel(
              i += kWmmaThreads) {
             const uint32_t slot = i & 3u;
             const uint32_t block = (i >> 2u) % kWmmaBlocksPerChunk;
-            const uint32_t r = (i >> 2u) / kWmmaBlocksPerChunk;
-            _Float16* dst = stage + r * kWmmaPitch + (2u * block + (slot & 1u)) * 16u +
+            const uint32_t r_local = (i >> 2u) / kWmmaBlocksPerChunk;
+            const uint32_t r = row_start + r_local;
+            _Float16* dst = stage + r_local * kWmmaPitch + (2u * block + (slot & 1u)) * 16u +
                             (slot >> 1u) * 8u;
             if (r < rows) {
                 const bf16_t* src = hidden + static_cast<std::size_t>(r) * hidden_row_stride +
@@ -219,12 +273,13 @@ __global__ __launch_bounds__(kWmmaThreads) void lm_head_int8_w32_wmma_kernel(
         }
     }
 
-    const uint32_t row_base = (lane >> 4u) * 8u;
+    const uint32_t row_base = row_start + (lane >> 4u) * 8u;
 #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
         const uint32_t row = row_base + j;
         if (row < rows && vrow < vocab)
-            logits[static_cast<std::size_t>(row) * logits_row_stride + vrow] = acc[j];
+            store_int8_w32_out<kOutBf16>(
+                logits, static_cast<std::size_t>(row) * logits_row_stride + vrow, acc[j]);
     }
 }
 
@@ -277,32 +332,126 @@ __global__ __launch_bounds__(256) void quantize_bf16_to_int8_w32_kernel(
     }
 }
 
-template <uint32_t kRows, bool kExact>
+template <uint32_t kRows, bool kExact, bool kOutBf16>
 inline hipError_t launch_lm_head_rows(
     const bf16_t* hidden, uint32_t hidden_row_stride,
     const uint8_t* weight_codes, const fp16_t* weight_scales,
-    float* logits, uint32_t logits_row_stride,
+    void* logits, uint32_t logits_row_stride,
     uint32_t rows, uint32_t vocab, uint32_t k, hipStream_t stream) {
     const uint32_t grid = (vocab + kWarps - 1u) / kWarps;
-    lm_head_int8_w32_kernel<kRows, kExact><<<grid, kThreads, 0, stream>>>(
-        hidden, hidden_row_stride, weight_codes, weight_scales, logits,
-        logits_row_stride, rows, vocab, k);
+    if ((k % kChunk) == 0u) {
+        lm_head_int8_w32_kernel<kRows, kExact, kOutBf16><<<grid, kThreads, 0, stream>>>(
+            hidden, hidden_row_stride, weight_codes, weight_scales, logits,
+            logits_row_stride, rows, vocab, k);
+    } else {
+        linear_int8_w32_k32_kernel<kRows, kExact, kOutBf16><<<grid, kThreads, 0, stream>>>(
+            hidden, hidden_row_stride, weight_codes, weight_scales, logits,
+            logits_row_stride, rows, vocab, k);
+    }
     return hipGetLastError();
 }
 
+template <bool kOutBf16>
 inline hipError_t launch_lm_head_wmma(
     const bf16_t* hidden, uint32_t hidden_row_stride,
     const uint8_t* weight_codes, const fp16_t* weight_scales,
-    float* logits, uint32_t logits_row_stride,
+    void* logits, uint32_t logits_row_stride,
     uint32_t rows, uint32_t vocab, uint32_t k, hipStream_t stream) {
-    const uint32_t grid = (vocab + kWmmaBlockVocab - 1u) / kWmmaBlockVocab;
-    lm_head_int8_w32_wmma_kernel<<<grid, kWmmaThreads, 0, stream>>>(
+    const dim3 grid((vocab + kWmmaBlockVocab - 1u) / kWmmaBlockVocab,
+                    (rows + kWmmaVocabTile - 1u) / kWmmaVocabTile);
+    lm_head_int8_w32_wmma_kernel<kOutBf16><<<grid, kWmmaThreads, 0, stream>>>(
         hidden, hidden_row_stride, weight_codes, weight_scales, logits,
         logits_row_stride, rows, vocab, k);
     return hipGetLastError();
 }
 
+template <bool kOutBf16>
+inline hipError_t launch_linear_int8_w32_impl(
+    const bf16_t* hidden, uint32_t hidden_row_stride,
+    const uint8_t* weight_codes, const fp16_t* weight_scales,
+    void* output, uint32_t output_row_stride,
+    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream) {
+    if (rows >= kWmmaMinRows && (k % kWmmaKc) == 0u)
+        return launch_lm_head_wmma<kOutBf16>(hidden, hidden_row_stride, weight_codes, weight_scales,
+                                             output, output_row_stride, rows, out_features, k, stream);
+    const std::size_t out_elem_bytes = kOutBf16 ? sizeof(bf16_t) : sizeof(float);
+    for (uint32_t r0 = 0u; r0 < rows; r0 += kMaxRows) {
+        const uint32_t chunk = (rows - r0) < kMaxRows ? (rows - r0) : kMaxRows;
+        const bf16_t* hin = hidden + static_cast<std::size_t>(r0) * hidden_row_stride;
+        void* out_ptr = static_cast<uint8_t*>(output) +
+                        static_cast<std::size_t>(r0) * output_row_stride * out_elem_bytes;
+        hipError_t err = hipSuccess;
+        switch (chunk) {
+            case 1u:
+                err = launch_lm_head_rows<1u, true, kOutBf16>(
+                    hin, hidden_row_stride, weight_codes, weight_scales, out_ptr,
+                    output_row_stride, chunk, out_features, k, stream);
+                break;
+            case 2u:
+                err = launch_lm_head_rows<2u, true, kOutBf16>(
+                    hin, hidden_row_stride, weight_codes, weight_scales, out_ptr,
+                    output_row_stride, chunk, out_features, k, stream);
+                break;
+            case 3u:
+                err = launch_lm_head_rows<4u, false, kOutBf16>(
+                    hin, hidden_row_stride, weight_codes, weight_scales, out_ptr,
+                    output_row_stride, chunk, out_features, k, stream);
+                break;
+            case 4u:
+                err = launch_lm_head_rows<4u, true, kOutBf16>(
+                    hin, hidden_row_stride, weight_codes, weight_scales, out_ptr,
+                    output_row_stride, chunk, out_features, k, stream);
+                break;
+            case 5u:
+            case 6u:
+            case 7u:
+                err = launch_lm_head_rows<8u, false, kOutBf16>(
+                    hin, hidden_row_stride, weight_codes, weight_scales, out_ptr,
+                    output_row_stride, chunk, out_features, k, stream);
+                break;
+            case 8u:
+                err = launch_lm_head_rows<8u, true, kOutBf16>(
+                    hin, hidden_row_stride, weight_codes, weight_scales, out_ptr,
+                    output_row_stride, chunk, out_features, k, stream);
+                break;
+            case 16u:
+                err = launch_lm_head_rows<kMaxRows, true, kOutBf16>(
+                    hin, hidden_row_stride, weight_codes, weight_scales, out_ptr,
+                    output_row_stride, chunk, out_features, k, stream);
+                break;
+            default:
+                err = launch_lm_head_rows<kMaxRows, false, kOutBf16>(
+                    hin, hidden_row_stride, weight_codes, weight_scales, out_ptr,
+                    output_row_stride, chunk, out_features, k, stream);
+                break;
+        }
+        if (err != hipSuccess) return err;
+    }
+    return hipSuccess;
+}
+
 }  // namespace
+
+hipError_t launch_linear_int8_w32(
+    const bf16_t* hidden, uint32_t hidden_row_stride,
+    const uint8_t* weight_codes, const fp16_t* weight_scales,
+    void* output, uint32_t output_row_stride, Int8W32GemmOutputDType output_dtype,
+    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream) {
+    if (hidden == nullptr || weight_codes == nullptr || weight_scales == nullptr ||
+        output == nullptr)
+        return hipErrorInvalidValue;
+    if (rows == 0u || out_features == 0u || k == 0u) return hipErrorInvalidValue;
+    if ((k % kBlock) != 0u || hidden_row_stride < k || output_row_stride < out_features)
+        return hipErrorInvalidValue;
+    if (output_dtype == Int8W32GemmOutputDType::BF16) {
+        return launch_linear_int8_w32_impl<true>(
+            hidden, hidden_row_stride, weight_codes, weight_scales, output, output_row_stride,
+            rows, out_features, k, stream);
+    }
+    return launch_linear_int8_w32_impl<false>(
+        hidden, hidden_row_stride, weight_codes, weight_scales, output, output_row_stride,
+        rows, out_features, k, stream);
+}
 
 hipError_t launch_lm_head_int8_w32(
     const bf16_t* hidden, uint32_t hidden_row_stride,
@@ -315,37 +464,9 @@ hipError_t launch_lm_head_int8_w32(
     if (rows == 0u || rows > kMaxRows || vocab == 0u || k == 0u) return hipErrorInvalidValue;
     if ((k % kChunk) != 0u || hidden_row_stride < k || logits_row_stride < vocab)
         return hipErrorInvalidValue;
-    if (rows >= kWmmaMinRows && (k % kWmmaKc) == 0u)
-        return launch_lm_head_wmma(hidden, hidden_row_stride, weight_codes, weight_scales,
-                                   logits, logits_row_stride, rows, vocab, k, stream);
-    switch (rows) {
-        case 1u: return launch_lm_head_rows<1u, true>(hidden, hidden_row_stride,
-                      weight_codes, weight_scales, logits, logits_row_stride,
-                      rows, vocab, k, stream);
-        case 2u: return launch_lm_head_rows<2u, true>(hidden, hidden_row_stride,
-                      weight_codes, weight_scales, logits, logits_row_stride,
-                      rows, vocab, k, stream);
-        case 3u: return launch_lm_head_rows<4u, false>(hidden, hidden_row_stride,
-                      weight_codes, weight_scales, logits, logits_row_stride,
-                      rows, vocab, k, stream);
-        case 4u: return launch_lm_head_rows<4u, true>(hidden, hidden_row_stride,
-                      weight_codes, weight_scales, logits, logits_row_stride,
-                      rows, vocab, k, stream);
-        case 5u:
-        case 6u:
-        case 7u: return launch_lm_head_rows<8u, false>(hidden, hidden_row_stride,
-                      weight_codes, weight_scales, logits, logits_row_stride,
-                      rows, vocab, k, stream);
-        case 8u: return launch_lm_head_rows<8u, true>(hidden, hidden_row_stride,
-                      weight_codes, weight_scales, logits, logits_row_stride,
-                      rows, vocab, k, stream);
-        case 16u: return launch_lm_head_rows<kMaxRows, true>(hidden, hidden_row_stride,
-                       weight_codes, weight_scales, logits, logits_row_stride,
-                       rows, vocab, k, stream);
-        default: return launch_lm_head_rows<kMaxRows, false>(hidden, hidden_row_stride,
-                       weight_codes, weight_scales, logits, logits_row_stride,
-                       rows, vocab, k, stream);
-    }
+    return launch_linear_int8_w32_impl<false>(
+        hidden, hidden_row_stride, weight_codes, weight_scales, logits, logits_row_stride,
+        rows, vocab, k, stream);
 }
 
 hipError_t launch_quantize_bf16_to_int8_w32(

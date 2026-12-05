@@ -451,6 +451,134 @@ class ValidateTest(unittest.TestCase):
         self.items[f'{g_prefix}.int8_w32_scales'] = ('F16', [32, 2], struct.pack('<64e', *([1.0] * 64)))
         self.rejected()
 
+    def test_qwen4_hc_int8_w32_hybrid(self):
+        (self.root / 'config.json').write_text(json.dumps({
+            'model_type': 'qwen4_moe',
+            'text_config': {
+                'model_type': 'qwen4_moe_text',
+                'hidden_size': 64,
+                'hc_count': 4,
+                'hc_lowrank': 32,
+                'num_hidden_layers': 4,
+            },
+            'quantization_config': {'quant_method': 'exl3'},
+        }))
+        width = 4 * 64
+        bf_dn = 'model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down'
+        bf_up = 'model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up'
+        i8_dn = 'model.language_model.layers.2.attn_hyper_connection.input_mix_weight_down'
+        i8_up = 'model.language_model.layers.2.attn_hyper_connection.input_mix_weight_up'
+        mix_dn = 'model.language_model.hyper_connection_mixer.input_mix_weight_down'
+        self.items[f'{bf_dn}.weight'] = ('BF16', [32, width], bytes(32 * width * 2))
+        self.items[f'{bf_up}.weight'] = ('BF16', [width, 32], bytes(width * 32 * 2))
+        self.items[f'{i8_dn}.int8_w32'] = ('I8', [32, width], bytes(32 * width))
+        self.items[f'{i8_dn}.int8_w32_scales'] = ('F16', [32, width // 32], struct.pack(f'<{32 * (width // 32)}e', *([1.0] * (32 * (width // 32)))))
+        self.items[f'{i8_up}.int8_w32'] = ('I8', [width, 32], bytes(width * 32))
+        self.items[f'{i8_up}.int8_w32_scales'] = ('F16', [width, 1], struct.pack(f'<{width}e', *([1.0] * width)))
+        self.items[f'{mix_dn}.int8_w32'] = ('I8', [32, width], bytes(32 * width))
+        self.items[f'{mix_dn}.int8_w32_scales'] = ('F16', [32, width // 32], struct.pack(f'<{32 * (width // 32)}e', *([1.0] * (32 * (width // 32)))))
+        (self.root / 'quantization_config.json').write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                i8_dn: {
+                    'stored_tensors': {
+                        f'{i8_dn}.int8_w32': {'shape': [32, width], 'n_bytes': 32 * width, 'dtype': 'torch.int8'},
+                        f'{i8_dn}.int8_w32_scales': {'shape': [32, width // 32], 'n_bytes': 32 * (width // 32) * 2, 'dtype': 'torch.float16'},
+                    }
+                },
+                i8_up: {
+                    'stored_tensors': {
+                        f'{i8_up}.int8_w32': {'shape': [width, 32], 'n_bytes': width * 32, 'dtype': 'torch.int8'},
+                        f'{i8_up}.int8_w32_scales': {'shape': [width, 1], 'n_bytes': width * 2, 'dtype': 'torch.float16'},
+                    }
+                },
+                mix_dn: {
+                    'stored_tensors': {
+                        f'{mix_dn}.int8_w32': {'shape': [32, width], 'n_bytes': 32 * width, 'dtype': 'torch.int8'},
+                        f'{mix_dn}.int8_w32_scales': {'shape': [32, width // 32], 'n_bytes': 32 * (width // 32) * 2, 'dtype': 'torch.float16'},
+                    }
+                },
+            },
+        }))
+        self.write()
+        self.assertEqual(validator.validate(self.root), 1)
+
+        bad_layer = 'model.language_model.layers.4.attn_hyper_connection.input_mix_weight_down'
+        self.items[f'{bad_layer}.int8_w32'] = ('I8', [32, width], bytes(32 * width))
+        self.items[f'{bad_layer}.int8_w32_scales'] = ('F16', [32, width // 32], struct.pack(f'<{32 * (width // 32)}e', *([1.0] * (32 * (width // 32)))))
+        self.rejected()
+        self.items.pop(f'{bad_layer}.int8_w32')
+        self.items.pop(f'{bad_layer}.int8_w32_scales')
+
+        self.items[f'{i8_dn}.int8_w32'] = ('I8', [64, width], bytes(64 * width))
+        self.items[f'{i8_dn}.int8_w32_scales'] = ('F16', [64, width // 32], struct.pack(f'<{64 * (width // 32)}e', *([1.0] * (64 * (width // 32)))))
+        self.rejected()
+
+    def test_qwen4_hc_rejects_unknown_int8_w32_prefix(self):
+        (self.root / 'config.json').write_text(json.dumps({
+            'model_type': 'qwen4_moe',
+            'text_config': {
+                'model_type': 'qwen4_moe_text',
+                'hidden_size': 64,
+                'hc_count': 4,
+                'hc_lowrank': 32,
+                'num_hidden_layers': 4,
+            },
+            'quantization_config': {'quant_method': 'exl3'},
+        }))
+        bad = 'model.language_model.layers.0.attn_hyper_connection.block_inject'
+        self.items[f'{bad}.int8_w32'] = ('I8', [4, 256], bytes(4 * 256))
+        self.items[f'{bad}.int8_w32_scales'] = ('F16', [4, 8], struct.pack('<32e', *([1.0] * 32)))
+        (self.root / 'quantization_config.json').write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                bad: {
+                    'stored_tensors': {
+                        f'{bad}.int8_w32': {'shape': [4, 256], 'n_bytes': 1024, 'dtype': 'torch.int8'},
+                        f'{bad}.int8_w32_scales': {'shape': [4, 8], 'n_bytes': 64, 'dtype': 'torch.float16'},
+                    }
+                },
+            },
+        }))
+        self.write()
+        with self.assertRaisesRegex(ValueError, r'非対応の int8_w32'):
+            validator.validate(self.root)
+
+    def test_qwen4_exp_text_hc_int8_w32(self):
+        (self.root / 'config.json').write_text(json.dumps({
+            'model_type': 'qwen4_exp',
+            'text_config': {
+                'model_type': 'qwen4_exp_text',
+                'hidden_size': 64,
+                'hc_count': 4,
+                'hc_lowrank': 32,
+                'num_hidden_layers': 48,
+            },
+            'quantization_config': {'quant_method': 'exl3'},
+        }))
+        width = 4 * 64
+        dn = 'model.language_model.layers.47.attn_hyper_connection.input_mix_weight_down'
+        self.items[f'{dn}.int8_w32'] = ('I8', [32, width], bytes(32 * width))
+        self.items[f'{dn}.int8_w32_scales'] = ('F16', [32, width // 32], struct.pack(f'<{32 * (width // 32)}e', *([1.0] * (32 * (width // 32)))))
+        (self.root / 'quantization_config.json').write_text(json.dumps({
+            'quant_method': 'exl3',
+            'tensor_storage': {
+                dn: {
+                    'stored_tensors': {
+                        f'{dn}.int8_w32': {'shape': [32, width], 'n_bytes': 32 * width, 'dtype': 'torch.int8'},
+                        f'{dn}.int8_w32_scales': {'shape': [32, width // 32], 'n_bytes': 32 * (width // 32) * 2, 'dtype': 'torch.float16'},
+                    }
+                },
+            },
+        }))
+        self.write()
+        self.assertEqual(validator.validate(self.root), 1)
+
+        bad_shape = 'model.language_model.layers.46.mlp_hyper_connection.input_mix_weight_down'
+        self.items[f'{bad_shape}.int8_w32'] = ('I8', [64, width], bytes(64 * width))
+        self.items[f'{bad_shape}.int8_w32_scales'] = ('F16', [64, width // 32], struct.pack(f'<{64 * (width // 32)}e', *([1.0] * (64 * (width // 32)))))
+        self.rejected()
+
 
 if __name__ == '__main__':
     unittest.main()

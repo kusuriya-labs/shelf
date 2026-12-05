@@ -38,6 +38,11 @@ bool is_dense_linear_kernel(KernelId k) noexcept {
     return k == KernelId::LINEAR_BF16 || k == KernelId::LINEAR_EXL3_INT8;
 }
 
+bool is_hc_linear_kernel(KernelId k) noexcept {
+    return k == KernelId::LINEAR_BF16 || k == KernelId::LINEAR_EXL3_INT8 ||
+           k == KernelId::LINEAR_INT8_W32;
+}
+
 bool is_grouped_linear_kernel(KernelId k) noexcept {
     return k == KernelId::LINEAR_BF16_GROUPED || k == KernelId::LINEAR_EXL3_INT8_GROUPED;
 }
@@ -61,6 +66,20 @@ bool weight_encoding_supported(const WeightSlot& w, uint32_t expected_rows, uint
 bool weight_supported_dense(const WeightSlot& w, uint32_t expected_rows, uint32_t expected_cols) noexcept {
     if (w.rows != expected_rows || w.cols != expected_cols) return false;
     if (w.output_col_offset != 0u || w.output_col_total != 0u) return false;
+    return weight_encoding_supported(w, expected_rows, expected_cols);
+}
+
+bool weight_supported_hc(const WeightSlot& w, uint32_t expected_rows, uint32_t expected_cols) noexcept {
+    if (w.rows != expected_rows || w.cols != expected_cols) return false;
+    if (w.output_col_offset != 0u || w.output_col_total != 0u) return false;
+    if (static_cast<weights::MatrixEncoding>(w.encoding) == weights::MatrixEncoding::Int8W32) {
+        const uint32_t expected_scale_stride = (expected_cols >> 5u) * 2u;
+        return w.device_ptr == nullptr && w.codes != nullptr && w.scales != nullptr &&
+               w.k_padded == expected_cols && (expected_cols & 31u) == 0u &&
+               (w.weight_scale_group == 0u || w.weight_scale_group == 32u) &&
+               (w.codes_row_stride_bytes == 0u || w.codes_row_stride_bytes == expected_cols) &&
+               (w.scale_row_stride_bytes == 0u || w.scale_row_stride_bytes == expected_scale_stride);
+    }
     return weight_encoding_supported(w, expected_rows, expected_cols);
 }
 
@@ -305,10 +324,10 @@ bool parse_hc_mix(const DispatchBinding* ops, size_t pos, size_t total,
     p_norm = d0.parameter_index0;
     const uint32_t normed_slot = d0.output_slots[0];
 
-    if (!is_dense_linear_kernel(d1.kernel_id) || d1.input_count != 1u || d1.output_count != 1u ||
+    if (!is_hc_linear_kernel(d1.kernel_id) || d1.input_count != 1u || d1.output_count != 1u ||
         !default_op_flags_scalars(d1) ||
         d1.input_slots[0] != normed_slot || d1.weight_index >= ctx.weight_count ||
-        !weight_supported_dense(ctx.weights[d1.weight_index], kQwen4_35bLowrank, kQwen4_35bWidth))
+        !weight_supported_hc(ctx.weights[d1.weight_index], kQwen4_35bLowrank, kQwen4_35bWidth))
         return false;
     w_down = d1.weight_index;
 
@@ -328,10 +347,10 @@ bool parse_hc_mix(const DispatchBinding* ops, size_t pos, size_t total,
         d3.scalar_a != 0.25f || d3.scalar_b != 0.0f || d3.flags != 0u)
         return false;
 
-    if (!is_dense_linear_kernel(d4.kernel_id) || d4.input_count != 1u || d4.output_count != 1u ||
+    if (!is_hc_linear_kernel(d4.kernel_id) || d4.input_count != 1u || d4.output_count != 1u ||
         !default_op_flags_scalars(d4) ||
         d4.input_slots[0] != d3.output_slots[0] || d4.weight_index >= ctx.weight_count ||
-        !weight_supported_dense(ctx.weights[d4.weight_index], kQwen4_35bWidth, kQwen4_35bLowrank))
+        !weight_supported_hc(ctx.weights[d4.weight_index], kQwen4_35bWidth, kQwen4_35bLowrank))
         return false;
     w_up = d4.weight_index;
 

@@ -17,9 +17,11 @@ sys.path.insert(0, str(QUANT))
 sys.path.insert(0, str(EXT))
 from build_ext import resolve_backend, verify_extension
 from embed_int8_w32 import (
+    has_qwen4_hc_tensors,
     quantize_dflash2_codebooks_dir,
     quantize_embed_dir,
     quantize_inkling2_int8_dir,
+    quantize_qwen4_hc_dir,
 )
 
 
@@ -97,6 +99,33 @@ def _validate_conversion_dirs(model_dir, work_dir, out_dir):
     mod.validate_conversion_dirs(model_dir, work_dir, out_dir)
 
 
+def _should_auto_quantize_qwen4_hc(model_dir: Path) -> bool:
+    cfg_path = model_dir / 'config.json'
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+    except Exception:
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    text = cfg.get('text_config') if isinstance(cfg.get('text_config'), dict) else {}
+    mt_root = cfg.get('model_type')
+    mt_text = text.get('model_type')
+    mt = mt_text if isinstance(mt_text, str) else mt_root
+    if mt not in ('qwen4_moe', 'qwen4_moe_text'):
+        return False
+
+    def _pick(key: str):
+        for src in (text, cfg):
+            val = src.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+        return None
+
+    return _pick('num_hidden_layers') == 40 and _pick('hc_lowrank') == 256
+
+
 def convert(args):
     import torch
     _validate_conversion_dirs(args.model, args.work, args.output)
@@ -145,6 +174,21 @@ def convert(args):
     normalize_gdn_weights(args.output)
     if args.embed_quant == 'int8_w32':
         quantize_embed_dir(args.output, in_place=True)
+    hc_quant = getattr(args, 'hc_quant', 'auto')
+    hc_quant_min_layer = getattr(args, 'hc_quant_min_layer', 20)
+    should_quantize_hc = (
+        hc_quant == 'int8_w32'
+        or (hc_quant == 'auto' and _should_auto_quantize_qwen4_hc(args.output))
+    )
+    if should_quantize_hc and has_qwen4_hc_tensors(args.output):
+        quantize_qwen4_hc_dir(
+            args.output,
+            in_place=True,
+            hc_quant_min_layer=hc_quant_min_layer,
+        )
+        effective_hc_quant = 'int8_w32'
+    else:
+        effective_hc_quant = 'bf16'
     if args.ngram != 'none':
         with tempfile.TemporaryDirectory(prefix='shelf-ngram-', dir=args.work) as temp:
             target = Path(temp) / 'bundle'
@@ -159,6 +203,9 @@ def convert(args):
     report = {'model': str(args.model.resolve()), 'output': str(args.output.resolve()),
               'work': str(args.work.resolve()), 'bpw': args.bpw, 'ngram': args.ngram,
               'embed_quant': args.embed_quant,
+              'hc_quant': effective_hc_quant,
+              'hc_quant_arg': hc_quant,
+              'hc_quant_min_layer': hc_quant_min_layer,
               'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
               'heat_alloc': args.heat_alloc, 'expert_heat': str(args.expert_heat) if args.expert_heat else None,
               'ngram_model_family': args.ngram_model_family, 'threads': args.threads,
@@ -234,6 +281,10 @@ def main():
     c.add_argument('--bpw', type=float, required=True)
     c.add_argument('--embed-quant', choices=('int8_w32', 'bf16'), default='int8_w32',
                    help='embed_tokens の保存形式 (既定: int8_w32)')
+    c.add_argument('--hc-quant', choices=('auto', 'int8_w32', 'bf16'), default='auto',
+                   help='Qwen4 HyperConnection (input_mix_weight_{down,up}) の保存形式 (既定: auto = Qwen4-35B-A3B 構成のみ int8_w32)')
+    c.add_argument('--hc-quant-min-layer', type=int, default=20,
+                   help='int8_w32 化する Qwen4 HyperConnection の最小層番号 (既定: 20)')
     c.add_argument('--projection-bpw', metavar='射影=bpw', action='append', default=[],
                    help='gate、up、down のレートを個別に指定。繰り返し指定できます')
     c.add_argument('--rowblk-mixed', action='store_true', help='128 出力行ごとに再構成誤差でビットを配分')
@@ -301,6 +352,21 @@ def main():
     qi_dst.add_argument('--out-dir', type=Path, help='出力ディレクトリ (他シャードはハードリンクで再利用)')
     qi_dst.add_argument('--in-place', action='store_true', help='対象シャードを原子的置換で直接更新')
     qi.add_argument('--no-validate', action='store_true', help='変換後の検証を省略')
+    qh = sub.add_parser(
+        'quantize-qwen4-hc',
+        aliases=['quantize-hc'],
+        help='Qwen4 HyperConnection の input_mix_weight_{down,up} を int8_w32 へ事前量子化',
+    )
+    qh.add_argument('model_pos', nargs='?', type=Path, help='Qwen4 モデルディレクトリ')
+    qh.add_argument('--model', '--model-dir', dest='model', type=Path, help='Qwen4 モデルディレクトリ')
+    qh_dst = qh.add_mutually_exclusive_group(required=True)
+    qh_dst.add_argument('--out-dir', type=Path, help='出力ディレクトリ (他シャードはハードリンクで再利用)')
+    qh_dst.add_argument('--in-place', action='store_true', help='対象シャードを原子的置換で直接更新')
+    qh.add_argument('--hc-quant-min-layer', type=int, default=20,
+                    help='int8_w32 化する最小層番号 (既定: 20、L0..min-1 は元 dtype を維持)')
+    qh.add_argument('--no-mixer', action='store_false', dest='include_mixer', default=True,
+                    help='model.language_model.hyper_connection_mixer を変換対象から除外')
+    qh.add_argument('--no-validate', action='store_true', help='変換後の検証を省略')
     args = p.parse_args()
     if args.command == 'build-ext':
         requested_backend = _effective_backend(args.backend)
@@ -328,6 +394,18 @@ def main():
     elif args.command in ('quantize-inkling2-int8', 'quantize-inkling2-int8w32'):
         _run_int8_w32_subcommand(
             args, p, quantize_inkling2_int8_dir, 'quantize-inkling2-int8'
+        )
+    elif args.command in ('quantize-qwen4-hc', 'quantize-hc'):
+        _run_int8_w32_subcommand(
+            args,
+            p,
+            lambda m, **kw: quantize_qwen4_hc_dir(
+                m,
+                hc_quant_min_layer=args.hc_quant_min_layer,
+                include_mixer=args.include_mixer,
+                **kw,
+            ),
+            'quantize-qwen4-hc',
         )
     else:
         quality(args)

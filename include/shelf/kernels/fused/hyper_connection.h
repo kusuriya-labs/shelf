@@ -67,6 +67,8 @@ struct HyperUpMixArgs {
     uint32_t normed_stride = 0;
     uint32_t output_stride = 0;
     uint32_t sigmoid_gate = 1;
+    const void* up_scales = nullptr;
+    uint32_t up_is_int8_w32 = 0;
 };
 
 struct HyperApplyRmsNormArgs {
