@@ -117,6 +117,7 @@ int main() {
         check(shelf::runtime::supports_ngram_history(gdn), "attention のみの検証");
         shelf::state::GdnStateScalar recurrent{};
         gdn.recurrent_base = &recurrent;
+        gdn.num_gdn_states = 24u;
         gdn.conv_history = 3u;
         gdn.head_k = gdn.head_v = 128u;
         gdn.conv_dim = 6144u;
@@ -125,6 +126,21 @@ int main() {
         gdn.conv_dim = 8192u;
         gdn.num_v_heads = 32u;
         check(shelf::runtime::supports_ngram_history(gdn), "履歴を保存できる 4B 形状");
+
+        const auto attn_only_view =
+            shelf::state::GdnStatePoolLayout::make(0u, 8192u, 3u, 32u, 128u, 128u).geometry_view();
+        check(!shelf::runtime::supports_ngram_history_layout(attn_only_view),
+              "geometry_view で num_gdn_states == 0 かつ recurrent_base == nullptr");
+        check(shelf::runtime::supports_ngram_history(attn_only_view),
+              "geometry_view で attention のみの検証");
+        const auto gdn_4b_view =
+            shelf::state::GdnStatePoolLayout::make(24u, 8192u, 3u, 32u, 128u, 128u).geometry_view();
+        check(shelf::runtime::supports_ngram_history_layout(gdn_4b_view),
+              "geometry_view で履歴を保存できる 4B 形状");
+        const auto gdn_2b_view =
+            shelf::state::GdnStatePoolLayout::make(18u, 6144u, 3u, 16u, 128u, 128u).geometry_view();
+        check(!shelf::runtime::supports_ngram_history_layout(gdn_2b_view),
+              "geometry_view で履歴を保存できない 2B 形状");
     }
     check(std::string(shelf::runtime::spec_phase_name(SpecPhase::IDLE)) == "IDLE", "phase IDLE");
     check(std::string(shelf::runtime::spec_phase_name(SpecPhase::DRAFTING)) == "DRAFTING", "phase DRAFTING");
