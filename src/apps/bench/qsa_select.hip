@@ -147,11 +147,28 @@ int run_qsa_select(int argc, char** argv) {
         uint8_t* mask = nullptr;
         for (uint32_t rows : o.rows) {
             const uint32_t mask_row_bytes = ((blocks + 31u) / 32u) * 4u;
+            const uint32_t single_pass_stride = (blocks + 31u) & ~31u;
+            const uint64_t score_floats =
+                static_cast<uint64_t>(shelf::kernel::kQsaScoreRowTile) *
+                shelf::kernel::kQsaScoreBlockTile;
+            const uint32_t single_pass_row_tile =
+                single_pass_stride != 0u
+                    ? static_cast<uint32_t>(std::min<uint64_t>(
+                          rows,
+                          std::min<uint64_t>(shelf::kernel::kQsaScoreRowTile,
+                                             score_floats / single_pass_stride)))
+                    : 0u;
+            const bool use_single_pass =
+                o.legacy_merge == 0u && single_pass_row_tile >= 1u;
+            const uint32_t score_alloc_floats =
+                use_single_pass
+                    ? single_pass_row_tile * single_pass_stride
+                    : rows * kWindow;
             bool ok = hipMalloc(&q, (size_t)rows * kHeads * kHeadDim * sizeof(shelf::bf16_t)) == hipSuccess;
             ok = ok && hipMalloc(&pooled, (size_t)2u * blocks * kHeadDim * sizeof(shelf::bf16_t)) == hipSuccess;
             ok = ok && hipMalloc(&slots, (size_t)rows * sizeof(uint32_t)) == hipSuccess;
             ok = ok && hipMalloc(&positions, (size_t)rows * sizeof(uint32_t)) == hipSuccess;
-            ok = ok && hipMalloc(&scores, (size_t)rows * kWindow * sizeof(float)) == hipSuccess;
+            ok = ok && hipMalloc(&scores, (size_t)score_alloc_floats * sizeof(float)) == hipSuccess;
             ok = ok && hipMalloc(&state_scores, (size_t)rows * state_count * sizeof(float)) == hipSuccess;
             ok = ok && hipMalloc(&state_indices, (size_t)rows * state_count * sizeof(int32_t)) == hipSuccess;
             ok = ok && hipMalloc(&selected, (size_t)rows * o.top_k * sizeof(int32_t)) == hipSuccess;
@@ -190,6 +207,59 @@ int run_qsa_select(int argc, char** argv) {
             const uint32_t mask_row_bytes_ = mask_row_bytes;
 
             auto run_windows = [&](bool score_pass) {
+                if (use_single_pass) {
+                    for (uint32_t rc = 0u; rc < rows; rc += single_pass_row_tile) {
+                        const uint32_t rc_rows = std::min(single_pass_row_tile, rows - rc);
+                        const uint32_t tile_bt = rc_rows < 64u
+                            ? 64u
+                            : (rc_rows < 256u ? 256u : shelf::kernel::kQsaScoreBlocksPerCta);
+                        if (score_pass) {
+                            shelf::kernel::QsaScoreArgs sa{};
+                            sa.q = q + static_cast<size_t>(rc) * kHeads * kHeadDim;
+                            sa.pooled_base = pooled;
+                            sa.scores = scores;
+                            sa.row_sequence_slots = slots + rc;
+                            sa.rows = rc_rows;
+                            sa.row_begin = 0u;
+                            sa.block_begin = 0u;
+                            sa.blocks = blocks;
+                            sa.block_tile = tile_bt;
+                            sa.score_row_stride = single_pass_stride;
+                            sa.n_heads = kHeads;
+                            sa.head_dim = kHeadDim;
+                            sa.compress_ratio = o.compress;
+                            sa.state_index = 1u;
+                            sa.max_sequences = 1u;
+                            sa.q_row_stride = kHeads * kHeadDim;
+                            sa.pooled_slot_stride = (uint64_t)2u * blocks * kHeadDim;
+                            sa.pooled_layer_stride = (uint64_t)blocks * kHeadDim;
+                            sa.scale = scale;
+                            if (shelf::kernel::launch_qsa_score_wmma(sa, stream) != hipSuccess) return false;
+                        } else {
+                            shelf::kernel::QsaTopkArgs ta{};
+                            ta.scores = scores;
+                            ta.state_scores = state_scores;
+                            ta.state_indices = state_indices;
+                            ta.block_mask = mask + (size_t)rc * mask_row_bytes_;
+                            ta.selected = selected + (size_t)rc * o.top_k;
+                            ta.positions = positions + rc;
+                            ta.rows = rc_rows;
+                            ta.block_begin = 0u;
+                            ta.block_count = blocks;
+                            ta.score_row_stride = single_pass_stride;
+                            ta.blocks = blocks;
+                            ta.compress_ratio = o.compress;
+                            ta.top_k = o.top_k;
+                            ta.mask_row_bytes = mask_row_bytes_;
+                            ta.selected_row_stride = o.top_k;
+                            ta.first = 1u;
+                            ta.last = 1u;
+                            ta.legacy_merge = 0u;
+                            if (shelf::kernel::launch_qsa_topk_single_pass(ta, stream) != hipSuccess) return false;
+                        }
+                    }
+                    return true;
+                }
                 for (uint32_t bt = 0u; bt < blocks; bt += kWindow) {
                     const uint32_t window = std::min(kWindow, blocks - bt);
                     if (score_pass) {

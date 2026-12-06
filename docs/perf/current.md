@@ -92,6 +92,41 @@ Radeon AI PRO R9700 32 GiB × 4（同一 PCIe スイッチペア `[0,1]` / `[2,3
 
 [配置と起動方法](../user/multi-gpu.md)
 
+## 2026-12-07 Qwen4-35B-A3B EXL3-INT8 4 bpw 長文脈 Prefill（`qsa_sparse` WMMA・単一パス QSA Indexer、R9700 × 1）
+
+Radeon AI PRO R9700（`gfx1201`）1 枚、ROCm 10.2、Release、HIP Graph 有効、`Qwen4-35B-A3B` EXL3-INT8 4 bpw、`rotg4:k4v4` KV、`--prefill-chunk 2048`、`shelf-bench pp --mode forward`（`warmup 1`、`runs 3`、`65536` 以上は `runs 2`）および `shelf-bench qsa-select --top-k 512` の実測比較である。
+
+- `qsa_sparse.hip` に `gfx1201` 向け Wave32 `16×16×16` BF16 WMMA の Prefill 専用カーネル（`qsa_sparse_prefill_wmma_kernel`、LDS `<= 32 KiB`、全テンプレート `vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を追加し、`splits == 1`・`rows >= 64` の `rotg4:k4v4`（直交回転領域での直接復号・エピローグ 1 回逆変換）・`bf16`・`fp8` で自動適用した。
+- `qsa.hip` と `qsa_dispatch.hip` でスコア計算（`qsa_score_wmma_kernel` / `qsa_score_slices_kernel`）をレジスタ常駐 0-LDS・0-barrier 化し、単一パス 3-pass Radix Top-K + wave-ballot マスク出力（`qsa_topk_single_pass_kernel`、LDS `8,320 B`、`spill=0`）と既存 64 MiB `qsa_scores` 内での動的行タイリングにより、8,192 ブロック単位の分割と union merge を廃止した。
+
+### 長文脈 Prefill（`shelf-bench pp`、`rotg4:k4v4`、`chunk=2048`、中央値）
+
+| 入力長（tokens） | 変更前（tok/s / ms） | 変更後（tok/s / ms） | 増減 |
+| --- | ---: | ---: | ---: |
+| `2,048` (`2Ki`) | 7,744.50 / 264.45 ms | 7,599.46 / 269.49 ms | -1.9% |
+| `16,384` (`16Ki`) | 6,025.78 / 2,718.99 ms | **6,408.96** / **2,556.42 ms** | **+6.4%** |
+| `32,768` (`32Ki`) | 5,261.67 / 6,227.68 ms | **6,388.20** / **5,129.46 ms** | **+21.4%** |
+| `65,536` (`64Ki`) | 4,539.87 / 14,435.64 ms | **6,363.01** / **10,299.53 ms** | **+40.2%** |
+| `131,072` (`128Ki`) | 3,966.08 / 33,048.24 ms | **6,218.77** / **21,076.85 ms** | **+56.8%** |
+
+`16Ki`・`32Ki` は外部負荷なし（同一ホスト単独計測）、`64Ki`・`128Ki` は共有ホスト上での計測値（`128Ki` の別回再測定は中央値 `6,001.27 tok/s`、`run=0` `6,141.12 tok/s`）である。
+
+### QSA Indexer マイクロベンチ（`shelf-bench qsa-select`、`rows=2048`、`top_k=512`、p50）
+
+| ブロック数（文脈長） | 変更前 score / topk（µs） | 変更後 score / topk（µs） | score 倍率 | topk 倍率 | 合計倍率 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `4,096` (`16Ki`) | 1,343.47 / 375.02 | **120.62** / **140.41** | **11.1×** | **2.67×** | **6.58×** |
+| `8,192` (`32Ki`) | 2,963.63 / 593.74 | **238.65** / **261.60** | **12.4×** | **2.27×** | **7.11×** |
+| `16,384` (`64Ki`) | 6,154.10 / 1,373.92 | **532.00** / **498.07** | **11.6×** | **2.76×** | **7.31×** |
+| `32,768` (`128Ki`) | 13,265.72 / 2,825.63 | **1,187.26** / **967.37** | **11.2×** | **2.92×** | **7.47×** |
+
+### パリティ・精度非回帰（`rotg4:k4v4`）
+
+- **Decode パリティ（`temperature 0`, `seed 1`, 32 トークン生成、変更前対変更後）**: 入力長 `16,384`（`16Ki`）および `130,944`（`128Ki`）の両条件で `32/32` ID 完全一致。
+- **Prefix Cache パリティ（変更後 `--prefix-cache 1` ヒット対 `--prefix-cache 0` ミス）**: `16Ki`（`hits=1, restores=1`）および `128Ki`（`hits=1, restores=1`）の両条件で `32/32` ID 完全一致。
+- **長文脈 Logits 比較（変更前対変更後、`shelf-bench quality`, `chunk=2048`）**: `context=18,432`（`128` 位置）で `KL=0.006155`・Top-1 一致 `97.66%`、`context=34,816`（`64` 位置）で `KL=0.000021`・Top-1 一致 `100.00%`。
+- **BF16 参照 KLD（8 ケース・20,841 位置）**: 平均 KL `0.027644`（中央値 `0.000304`）、Top-1 一致率 `95.55%`、PPL `1.8918`（参照 `1.8810`、`+0.57%`）で非回帰を確認。
+
 ## 2026-12-06 Qwen4-35B-A3B EXL3-INT8 4 bpw Verify / BatchDecode Megakernel `M <= 64` 拡張・DFlash2 適応バッチ制御（R9700 × 1 / × 2）
 
 Radeon AI PRO R9700（`gfx1201`）1 枚および同一 PCIe スイッチ接続の 2 枚、ROCm 10.2、Release、HIP Graph 有効、`Qwen4-35B-A3B` EXL3-INT8 4 bpw、`rotg4:k4v4` KV 主軸、`code` プロンプト、256 トークン生成、`temperature 0`、`--prefix-cache 0` での同一環境ペア実測比較である。

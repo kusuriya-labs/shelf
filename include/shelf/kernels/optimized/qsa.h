@@ -172,6 +172,7 @@ hipError_t launch_qsa_score_wmma(const QsaScoreArgs& args, hipStream_t stream);
 hipError_t launch_qsa_score_wmma_batched(const QsaScoreBatchedArgs& args,
                                          hipStream_t stream);
 hipError_t launch_qsa_topk(const QsaTopkArgs& args, hipStream_t stream);
+hipError_t launch_qsa_topk_single_pass(const QsaTopkArgs& args, hipStream_t stream);
 
 hipError_t launch_qsa_pool(const QsaPoolArgs& args, hipStream_t stream);
 hipError_t launch_qsa_select_batch(const QsaSelectBatchArgs& args, hipStream_t stream);

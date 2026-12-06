@@ -151,6 +151,22 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     return worst;
 }
 
+double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double va = static_cast<double>(a[i]);
+        const double vb = static_cast<double>(b[i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    if (na == 0.0 && nb == 0.0) return 1.0;
+    if (na == 0.0 || nb == 0.0) return 0.0;
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
 }  // namespace
 
 void run(std::uint32_t q_heads) {
@@ -257,6 +273,23 @@ void run(std::uint32_t q_heads) {
     }
 
     {
+        check(hipMemsetAsync(d_out, 0, got.size() * sizeof(float), stream) == hipSuccess,
+              "clear out wmma");
+        check(shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  args, d_k, d_v, stream, q_heads / kKvHeads) == hipSuccess,
+              "launch wmma bf16");
+        check(hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess,
+              "copy out wmma");
+        check(hipStreamSynchronize(stream) == hipSuccess, "sync wmma");
+        const float diff = max_abs_diff(got, want);
+        const double cos = cosine_similarity(got, want);
+        check(diff < 2.0e-2f && cos >= 0.9999, "wmma bf16 matches the reference");
+        check(got[(static_cast<std::size_t>(3u) * q_heads) * kHeadDim] == 0.0f,
+              "wmma bf16 invalid slot row stays zero");
+    }
+
+    {
         const std::uint32_t splits = 8u;
         check(shelf::kernel::qsa_sparse_partial_bytes(kRows, kKvHeads, splits, q_heads / kKvHeads) <=
                   4u * 1024u * 1024u,
@@ -328,6 +361,23 @@ void run(std::uint32_t q_heads) {
             }
         }
         check(finite, "partial final block does not leak NaN");
+        check(hipMemsetAsync(d_out, 0, got.size() * sizeof(float), stream) == hipSuccess,
+              "clear out short wmma");
+        check(shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  args, d_k, d_v, stream, q_heads / kKvHeads) == hipSuccess,
+              "launch short block wmma");
+        check(hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess,
+              "copy short out wmma");
+        check(hipStreamSynchronize(stream) == hipSuccess, "sync short wmma");
+        bool finite_wmma = true;
+        for (std::uint32_t row = 0; row < 3u; ++row) {
+            for (std::uint32_t h = 0; h < q_heads * kHeadDim; ++h) {
+                const float value = got[static_cast<std::size_t>(row) * q_heads * kHeadDim + h];
+                if (!std::isfinite(value)) finite_wmma = false;
+            }
+        }
+        check(finite_wmma, "wmma partial final block does not leak NaN");
         // 元のデータに戻す。
         check(hipMemcpyAsync(d_positions, kPositions, sizeof(kPositions),
                              hipMemcpyHostToDevice, stream) == hipSuccess, "restore positions");
@@ -546,8 +596,23 @@ void run_rotg4(std::uint32_t q_heads, std::uint8_t k_bits) {
     check(hipStreamSynchronize(stream) == hipSuccess, "rotg4 sync out8");
     const float diff8 = max_abs_diff(got, ref);
     check(diff8 < 5.0e-3f, "rotg4 qsa sparse split matches paged rotg4 qsa");
-    std::fprintf(stderr, "qsa sparse rotg4 k%u q_per_kv=%u diff1=%.6f diff8=%.6f\n",
-                 static_cast<unsigned>(k_bits), q_heads / kKvHeads, diff1, diff8);
+
+    check(hipMemsetAsync(d_out, 0, out_elems * sizeof(float), stream) == hipSuccess, "rotg4 clear outw");
+    check(shelf::kernel::launch_qsa_sparse_prefill_wmma_rotg4(
+              args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+              sink_slots, sink_slot_tokens, format, stream,
+              q_heads / kKvHeads) == hipSuccess,
+          "rotg4 sparse wmma");
+    check(hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float), hipMemcpyDeviceToHost, stream) == hipSuccess,
+          "rotg4 copy outw");
+    check(hipStreamSynchronize(stream) == hipSuccess, "rotg4 sync outw");
+    const float diffw = max_abs_diff(got, ref);
+    const double cosw = cosine_similarity(got, ref);
+    check(diffw < 5.0e-3f && cosw >= 0.9999, "rotg4 qsa sparse wmma matches paged rotg4 qsa");
+    check(got[static_cast<std::size_t>(3u) * q_heads * kHeadDim] == 0.0f,
+          "rotg4 wmma invalid slot row stays zero");
+    std::fprintf(stderr, "qsa sparse rotg4 k%u q_per_kv=%u diff1=%.6f diff8=%.6f diffw=%.6f cosw=%.7f\n",
+                 static_cast<unsigned>(k_bits), q_heads / kKvHeads, diff1, diff8, diffw, cosw);
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     shelf::gpu::discard_cleanup_result(hipFree(d_q));
@@ -569,11 +634,271 @@ void run_rotg4(std::uint32_t q_heads, std::uint8_t k_bits) {
     shelf::gpu::discard_cleanup_result(hipFree(d_partials));
 }
 
+void run_rotg4_long_context(std::uint32_t ctx_tokens) {
+    constexpr std::uint32_t kLongKvHeads = 2u;
+    constexpr std::uint32_t kLongQHeads = 16u;
+    constexpr std::uint32_t kLongRows = 68u;
+    constexpr std::uint32_t kLongMaxSeq = 1u;
+    constexpr std::uint32_t kSelectedBlocks = 512u;
+    const shelf::kernel::RotG4KVCacheFormat format{4u, 4u, 16u};
+    const std::uint32_t num_pages = ctx_tokens / kPageTokens;
+    const std::uint32_t total_blocks = ctx_tokens / kRatio;
+    const std::uint32_t mask_blocks = ((total_blocks + 31u) / 32u) * 32u;
+    const std::uint32_t mask_stride = mask_blocks / 8u;
+    const std::uint32_t elems_per_token = kLongKvHeads * kHeadDim;
+    const std::uint32_t elems_per_page = kPageTokens * elems_per_token;
+    const std::uint32_t elems_per_layer = num_pages * elems_per_page;
+    const std::uint32_t k_slot_bytes = shelf::kernel::rotg4_k_slot_bytes(format);
+    const std::uint32_t v_slot_bytes = shelf::kernel::rotg4_v_slot_bytes(format);
+    const std::uint64_t vecs_per_layer =
+        static_cast<std::uint64_t>(num_pages) * kPageTokens * kLongKvHeads;
+
+    std::mt19937 rng(20261207u + ctx_tokens);
+    const std::vector<shelf::bf16_t> q = random_bf16(
+        static_cast<std::size_t>(kLongRows) * kLongQHeads * kHeadDim, rng);
+
+    std::vector<std::uint32_t> block_table(num_pages);
+    for (std::uint32_t p = 0u; p < num_pages; ++p) block_table[p] = num_pages - 1u - p;
+    std::vector<std::uint32_t> page_sink_ids(num_pages, 0xFFFFFFFFu);
+    page_sink_ids[block_table[0u]] = 0u;
+
+    std::vector<std::uint32_t> positions(kLongRows);
+    std::vector<std::uint32_t> slots(kLongRows, 0u);
+    for (std::uint32_t r = 0u; r < kLongRows; ++r) {
+        if (r == 0u) positions[r] = 1u;
+        else if (r == 1u) positions[r] = 3u;
+        else if (r == 2u) positions[r] = 15u;
+        else if (r == 3u) positions[r] = 2047u;
+        else if (r == kLongRows - 2u) {
+            positions[r] = ctx_tokens - 1u;
+            slots[r] = 5u;
+        } else if (r == kLongRows - 1u) {
+            positions[r] = ctx_tokens - 2u;
+        } else {
+            positions[r] = ctx_tokens - kLongRows + r;
+        }
+    }
+
+    std::vector<std::uint8_t> mask(static_cast<std::size_t>(kLongRows) * mask_stride, 0u);
+    std::vector<std::uint32_t> active_tokens;
+    std::vector<std::uint8_t> token_mark(ctx_tokens, 0u);
+    for (std::uint32_t r = 0u; r < kLongRows; ++r) {
+        if (slots[r] >= kLongMaxSeq) continue;
+        const std::uint32_t vis_blocks = (positions[r] + kRatio) / kRatio;
+        const std::uint32_t step = std::max(1u, vis_blocks / kSelectedBlocks);
+        const std::uint32_t shift = (r / 4u) * 3u + (r % 4u);
+        std::uint32_t marked = 0u;
+        auto mark_blk = [&](std::uint32_t b) {
+            if (b >= total_blocks) return;
+            const std::size_t idx = static_cast<std::size_t>(r) * mask_stride + (b >> 3u);
+            const std::uint8_t bit = static_cast<std::uint8_t>(1u << (b & 7u));
+            if ((mask[idx] & bit) == 0u) {
+                mask[idx] |= bit;
+                ++marked;
+                for (std::uint32_t c = 0u; c < kRatio; ++c) {
+                    const std::uint32_t tk = b * kRatio + c;
+                    if (tk < ctx_tokens && token_mark[tk] == 0u) {
+                        token_mark[tk] = 1u;
+                        active_tokens.push_back(tk);
+                    }
+                }
+            }
+        };
+        mark_blk(0u);
+        if (vis_blocks > 0u) mark_blk(vis_blocks - 1u);
+        for (std::uint32_t b = 0u; b < vis_blocks && marked < kSelectedBlocks; b += step) {
+            const std::uint32_t cand = (b + (b % 5u == 0u ? 0u : shift)) % vis_blocks;
+            mark_blk(cand);
+        }
+    }
+
+    const std::uint32_t append_rows = static_cast<std::uint32_t>(active_tokens.size());
+    const std::vector<shelf::bf16_t> k_in = random_bf16(
+        static_cast<std::size_t>(append_rows) * elems_per_token, rng);
+    const std::vector<shelf::bf16_t> v_in = random_bf16(
+        static_cast<std::size_t>(append_rows) * elems_per_token, rng);
+    std::vector<std::uint32_t> append_slots(append_rows, 0u);
+
+    const std::size_t out_elems = static_cast<std::size_t>(kLongRows) * kLongQHeads * kHeadDim;
+    const std::size_t sink_elems = static_cast<std::size_t>(kPageTokens) * elems_per_token;
+
+    shelf::bf16_t *d_q = nullptr, *d_kin = nullptr, *d_vin = nullptr;
+    std::uint8_t *d_kpool = nullptr, *d_vpool = nullptr, *d_mask = nullptr;
+    std::uint16_t *d_ksink = nullptr, *d_vsink = nullptr;
+    std::uint32_t *d_pos = nullptr, *d_slots = nullptr, *d_tables = nullptr;
+    std::uint32_t *d_apos = nullptr, *d_aslots = nullptr, *d_sink_ids = nullptr;
+    float *d_out = nullptr, *d_ref = nullptr, *d_partials = nullptr;
+    hipStream_t stream = nullptr;
+
+    check(hipMalloc(&d_q, q.size() * sizeof(shelf::bf16_t)) == hipSuccess, "long malloc q");
+    check(hipMalloc(&d_kin, k_in.size() * sizeof(shelf::bf16_t)) == hipSuccess, "long malloc kin");
+    check(hipMalloc(&d_vin, v_in.size() * sizeof(shelf::bf16_t)) == hipSuccess, "long malloc vin");
+    check(hipMalloc(&d_kpool, vecs_per_layer * k_slot_bytes) == hipSuccess, "long malloc kpool");
+    check(hipMalloc(&d_vpool, vecs_per_layer * v_slot_bytes) == hipSuccess, "long malloc vpool");
+    check(hipMalloc(&d_ksink, sink_elems * sizeof(std::uint16_t)) == hipSuccess, "long malloc ksink");
+    check(hipMalloc(&d_vsink, sink_elems * sizeof(std::uint16_t)) == hipSuccess, "long malloc vsink");
+    check(hipMalloc(&d_mask, mask.size()) == hipSuccess, "long malloc mask");
+    check(hipMalloc(&d_pos, positions.size() * sizeof(std::uint32_t)) == hipSuccess, "long malloc pos");
+    check(hipMalloc(&d_slots, slots.size() * sizeof(std::uint32_t)) == hipSuccess, "long malloc slots");
+    check(hipMalloc(&d_tables, block_table.size() * sizeof(std::uint32_t)) == hipSuccess, "long malloc tables");
+    check(hipMalloc(&d_apos, active_tokens.size() * sizeof(std::uint32_t)) == hipSuccess, "long malloc apos");
+    check(hipMalloc(&d_aslots, append_slots.size() * sizeof(std::uint32_t)) == hipSuccess, "long malloc aslots");
+    check(hipMalloc(&d_sink_ids, page_sink_ids.size() * sizeof(std::uint32_t)) == hipSuccess, "long malloc sinkids");
+    check(hipMalloc(&d_out, out_elems * sizeof(float)) == hipSuccess, "long malloc out");
+    check(hipMalloc(&d_ref, out_elems * sizeof(float)) == hipSuccess, "long malloc ref");
+    const std::uint32_t ref_splits = 4u;
+    const std::size_t ref_part_bytes =
+        static_cast<std::size_t>(kLongRows) * kLongQHeads * ref_splits *
+        (2u + kHeadDim) * sizeof(float);
+    check(hipMalloc(&d_partials, ref_part_bytes) == hipSuccess, "long malloc partials");
+    check(hipStreamCreate(&stream) == hipSuccess, "long stream");
+
+    check(hipMemcpyAsync(d_q, q.data(), q.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy q");
+    check(hipMemcpyAsync(d_kin, k_in.data(), k_in.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy kin");
+    check(hipMemcpyAsync(d_vin, v_in.data(), v_in.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy vin");
+    check(hipMemsetAsync(d_kpool, 0, vecs_per_layer * k_slot_bytes, stream) == hipSuccess, "long clear kp");
+    check(hipMemsetAsync(d_vpool, 0, vecs_per_layer * v_slot_bytes, stream) == hipSuccess, "long clear vp");
+    check(hipMemsetAsync(d_ksink, 0, sink_elems * sizeof(std::uint16_t), stream) == hipSuccess, "long clear ks");
+    check(hipMemsetAsync(d_vsink, 0, sink_elems * sizeof(std::uint16_t), stream) == hipSuccess, "long clear vs");
+    check(hipMemcpyAsync(d_mask, mask.data(), mask.size(), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy mask");
+    check(hipMemcpyAsync(d_pos, positions.data(), positions.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy pos");
+    check(hipMemcpyAsync(d_slots, slots.data(), slots.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy slots");
+    check(hipMemcpyAsync(d_tables, block_table.data(), block_table.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy tables");
+    check(hipMemcpyAsync(d_apos, active_tokens.data(), active_tokens.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy apos");
+    check(hipMemcpyAsync(d_aslots, append_slots.data(), append_slots.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy aslots");
+    check(hipMemcpyAsync(d_sink_ids, page_sink_ids.data(), page_sink_ids.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess, "long copy sinkids");
+
+    shelf::kernel::KvAppendCommonArgs app{};
+    app.k_input = d_kin;
+    app.v_input = d_vin;
+    app.k_row_stride = elems_per_token;
+    app.v_row_stride = elems_per_token;
+    app.row_sequence_slots = d_aslots;
+    app.row_positions = d_apos;
+    app.block_tables = d_tables;
+    app.block_table_stride = num_pages;
+    app.max_sequences = kLongMaxSeq;
+    app.rows = append_rows;
+    app.layer = 0u;
+    app.page_tokens = kPageTokens;
+    app.num_pages = num_pages;
+    app.num_attention_layers = 1u;
+    app.kv_heads = kLongKvHeads;
+    app.head_dim = kHeadDim;
+    app.elems_per_token = elems_per_token;
+    app.elems_per_page = elems_per_page;
+    app.elems_per_layer = elems_per_layer;
+    check(shelf::kernel::launch_kv_append_rotg4(
+              app, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+              1u, kPageTokens, format, stream) == hipSuccess,
+          "long rotg4 kv append");
+
+    shelf::kernel::PagedAttentionCommonArgs args{};
+    args.q = d_q;
+    args.output = d_ref;
+    args.output_dtype = shelf::kernel::PagedAttentionOutputDType::F32;
+    args.q_row_stride = kLongQHeads * kHeadDim;
+    args.output_row_stride = kLongQHeads * kHeadDim;
+    args.row_sequence_slots = d_slots;
+    args.row_positions = d_pos;
+    args.block_tables = d_tables;
+    args.block_table_stride = num_pages;
+    args.max_sequences = kLongMaxSeq;
+    args.rows = kLongRows;
+    args.layer = 0u;
+    args.page_tokens = kPageTokens;
+    args.num_pages = num_pages;
+    args.num_attention_layers = 1u;
+    args.q_heads = kLongQHeads;
+    args.kv_heads = kLongKvHeads;
+    args.head_dim = kHeadDim;
+    args.elems_per_token = elems_per_token;
+    args.elems_per_page = elems_per_page;
+    args.elems_per_layer = elems_per_layer;
+    args.scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    args.block_mask = d_mask;
+    args.mask_stride = mask_stride;
+    args.mask_blocks = mask_blocks;
+    args.mask_block_shift = kMaskShift;
+
+    std::vector<float> ref(out_elems, 0.0f);
+    std::vector<float> got(out_elems, 0.0f);
+
+    check(hipMemsetAsync(d_ref, 0, out_elems * sizeof(float), stream) == hipSuccess, "long clear ref");
+    check(hipMemsetAsync(d_partials, 0, ref_part_bytes, stream) == hipSuccess, "long clear part");
+    check(shelf::kernel::launch_attention_paged_rotg4_qsa_split(
+              args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+              1u, kPageTokens, format, d_partials, ref_splits, stream) == hipSuccess,
+          "long ref split");
+    check(shelf::kernel::launch_attention_paged_rotg4_reduce(
+              args, d_partials, ref_splits, stream) == hipSuccess,
+          "long ref reduce");
+    check(hipMemcpyAsync(ref.data(), d_ref, out_elems * sizeof(float), hipMemcpyDeviceToHost, stream) == hipSuccess,
+          "long copy ref");
+
+    args.output = d_out;
+    check(hipMemsetAsync(d_out, 0, out_elems * sizeof(float), stream) == hipSuccess, "long clear out");
+    check(shelf::kernel::launch_qsa_sparse_attention_rotg4(
+              args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+              1u, kPageTokens, format, nullptr, 1u, stream,
+              kLongQHeads / kLongKvHeads) == hipSuccess,
+          "long sparse wmma auto launch");
+    check(hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float), hipMemcpyDeviceToHost, stream) == hipSuccess,
+          "long copy out");
+    check(hipStreamSynchronize(stream) == hipSuccess, "long sync");
+
+    bool finite = true;
+    for (float v : got) {
+        if (!std::isfinite(v)) {
+            finite = false;
+            break;
+        }
+    }
+    const float diff = max_abs_diff(got, ref);
+    const double cos = cosine_similarity(got, ref);
+    bool invalid_zero = true;
+    const std::size_t inv_base =
+        static_cast<std::size_t>(kLongRows - 2u) * kLongQHeads * kHeadDim;
+    for (std::size_t i = 0u; i < kLongQHeads * kHeadDim; ++i) {
+        if (got[inv_base + i] != 0.0f) {
+            invalid_zero = false;
+            break;
+        }
+    }
+    std::fprintf(stderr, "long ctx=%u rotg4 wmma cos=%.7f max_abs=%.6f\n",
+                 ctx_tokens, cos, diff);
+    check(finite, "long ctx rotg4 wmma all finite");
+    check(invalid_zero, "long ctx rotg4 wmma invalid slot stays zero");
+    check(cos >= 0.9999 && diff < 5.0e-3f, "long ctx rotg4 wmma matches reference");
+
+    shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
+    shelf::gpu::discard_cleanup_result(hipFree(d_q));
+    shelf::gpu::discard_cleanup_result(hipFree(d_kin));
+    shelf::gpu::discard_cleanup_result(hipFree(d_vin));
+    shelf::gpu::discard_cleanup_result(hipFree(d_kpool));
+    shelf::gpu::discard_cleanup_result(hipFree(d_vpool));
+    shelf::gpu::discard_cleanup_result(hipFree(d_ksink));
+    shelf::gpu::discard_cleanup_result(hipFree(d_vsink));
+    shelf::gpu::discard_cleanup_result(hipFree(d_mask));
+    shelf::gpu::discard_cleanup_result(hipFree(d_pos));
+    shelf::gpu::discard_cleanup_result(hipFree(d_slots));
+    shelf::gpu::discard_cleanup_result(hipFree(d_tables));
+    shelf::gpu::discard_cleanup_result(hipFree(d_apos));
+    shelf::gpu::discard_cleanup_result(hipFree(d_aslots));
+    shelf::gpu::discard_cleanup_result(hipFree(d_sink_ids));
+    shelf::gpu::discard_cleanup_result(hipFree(d_out));
+    shelf::gpu::discard_cleanup_result(hipFree(d_ref));
+    shelf::gpu::discard_cleanup_result(hipFree(d_partials));
+}
+
 int main() {
     run(24u);
     run(32u);
     run(48u);
     run_rotg4(32u, 4u);
     run_rotg4(32u, 5u);
+    run_rotg4_long_context(16384u);
+    run_rotg4_long_context(32768u);
+    run_rotg4_long_context(131072u);
     return failures == 0 ? 0 : 1;
 }

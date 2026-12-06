@@ -223,6 +223,8 @@ __global__ __launch_bounds__(kQsaThreads) void qsa_select_batch_kernel(
     }
 }
 
+#if defined(__gfx1201__) || defined(__gfx1200__)
+
 using qsa_wbf8_t = short __attribute__((ext_vector_type(8)));
 using qsa_wf8_t = float __attribute__((ext_vector_type(8)));
 
@@ -232,117 +234,158 @@ __device__ __forceinline__ qsa_wbf8_t qsa_pack_frag(uint2 a, uint2 b) {
     return u.f;
 }
 
-__device__ __forceinline__ qsa_wbf8_t qsa_frag_a(
-    const bf16_t* src, uint32_t pitch, uint32_t kbase, uint32_t lane) {
-    const bf16_t* p = src + static_cast<size_t>(lane & 15u) * pitch
-        + 4u * (lane >> 4u) + kbase;
-    const uint2 a = *reinterpret_cast<const uint2*>(p);
-    const uint2 b = *reinterpret_cast<const uint2*>(p + 8);
-    return qsa_pack_frag(a, b);
-}
-
-__device__ __forceinline__ qsa_wbf8_t qsa_frag_b_kn(
-    const bf16_t* src, uint32_t pitch, uint32_t nbase, uint32_t kbase,
-    uint32_t lane) {
-    const uint32_t n = nbase + (lane & 15u);
-    const uint32_t k0 = kbase + 4u * (lane >> 4u);
-    union { unsigned short h[8]; qsa_wbf8_t f; } u;
-    #pragma unroll
-    for (uint32_t e = 0u; e < 4u; ++e) {
-        u.h[e] = src[static_cast<size_t>(k0 + e) * pitch + n].data;
-        u.h[4u + e] = src[static_cast<size_t>(k0 + 8u + e) * pitch + n].data;
-    }
-    return u.f;
-}
-
 __device__ __forceinline__ qsa_wf8_t qsa_wmma(qsa_wbf8_t a, qsa_wbf8_t b,
                                               qsa_wf8_t c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
 
-constexpr uint32_t kQsaWmmaPitch = kQsaHeadDim + 8u;
-constexpr uint32_t kQsaWmmaKPitch = 40u;
-constexpr uint32_t kQsaScoreChunk = 32u;
+#endif
 
 __device__ __forceinline__ void qsa_score_cta_body(
     const bf16_t* q_rows, uint32_t q_row_stride,
     const bf16_t* pooled,
     float* score_rows, uint32_t score_row_stride,
     uint32_t block_begin, uint32_t block_group, uint32_t block_here,
-    uint32_t valid_rows, float scale,
-    bf16_t (*q_tile)[kQsaWmmaPitch], bf16_t (*k_tile)[kQsaWmmaKPitch],
-    float (*score_tile)[kQsaScoreChunk]) {
+    uint32_t valid_rows, float scale) {
     const uint32_t t = threadIdx.x;
     const uint32_t lane = t & 31u;
+    const uint32_t mt = t >> 5u;
+    if (mt * 4u >= valid_rows) return;
+#if defined(__gfx1201__) || defined(__gfx1200__)
     const uint32_t hi = lane >> 4u;
     const uint32_t lo = lane & 15u;
 
-    for (uint32_t i = t; i < 64u * kQsaHeadDim; i += kQsaThreads) {
-        const uint32_t m = i / kQsaHeadDim;
-        const uint32_t d = i % kQsaHeadDim;
-        const uint32_t r = m / 4u;
-        const uint32_t h = m % 4u;
-        q_tile[m][d] = r < valid_rows
-            ? q_rows[static_cast<uint64_t>(r) * q_row_stride +
-                     static_cast<uint64_t>(h) * kQsaHeadDim + d]
-            : bf16_t{0};
-    }
-    __syncthreads();
+    const uint32_t r_lane = mt * 4u + (lo >> 2u);
+    const uint32_t h_lane = lo & 3u;
+    const bool q_valid = r_lane < valid_rows;
+    const bf16_t* q_ptr = q_valid
+        ? (q_rows + static_cast<uint64_t>(r_lane) * q_row_stride +
+           static_cast<uint64_t>(h_lane) * kQsaHeadDim + 4u * hi)
+        : nullptr;
 
-    for (uint32_t chunk = 0u; chunk < block_here; chunk += kQsaScoreChunk) {
-        const uint32_t n = block_here - chunk < kQsaScoreChunk
-            ? block_here - chunk
-            : kQsaScoreChunk;
-        for (uint32_t i = t; i < kQsaScoreChunk * kQsaHeadDim; i += kQsaThreads) {
-            const uint32_t b = i / kQsaHeadDim;
-            const uint32_t d = i % kQsaHeadDim;
-            k_tile[d][b] = b < n
-                ? pooled[static_cast<uint64_t>(block_begin + block_group + chunk + b) *
-                             kQsaHeadDim + d]
-                : bf16_t{0};
+    qsa_wbf8_t qfrag[8];
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 8u; ++ks) {
+        if (q_valid) {
+            const bf16_t* p = q_ptr + ks * 16u;
+            qfrag[ks] = qsa_pack_frag(*reinterpret_cast<const uint2*>(p),
+                                      *reinterpret_cast<const uint2*>(p + 8u));
+        } else {
+            qfrag[ks] = qsa_wbf8_t{};
         }
-        __syncthreads();
+    }
 
-        const uint32_t mt = t >> 5u;
-        if (mt * 4u < valid_rows) {
-            qsa_wbf8_t qfrag[8];
-            #pragma unroll
-            for (uint32_t ks = 0u; ks < 8u; ++ks)
-                qfrag[ks] = qsa_frag_a(&q_tile[mt * 16u][0], kQsaWmmaPitch,
-                                       ks * 16u, lane);
-            for (uint32_t nt = 0u; nt < 2u; ++nt) {
-                qsa_wf8_t c = {};
-                #pragma unroll
-                for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                    const qsa_wbf8_t fb = qsa_frag_b_kn(
-                        &k_tile[0][0], kQsaWmmaKPitch, nt * 16u, ks * 16u, lane);
-                    c = qsa_wmma(qfrag[ks], fb, c);
-                }
-                const uint32_t col = nt * 16u + lo;
-                const uint32_t ra = mt * 4u + 2u * hi;
-                const float sa = (fmaxf(c[0], 0.0f) + fmaxf(c[1], 0.0f) +
-                                  fmaxf(c[2], 0.0f) + fmaxf(c[3], 0.0f)) * scale;
-                const float sb = (fmaxf(c[4], 0.0f) + fmaxf(c[5], 0.0f) +
-                                  fmaxf(c[6], 0.0f) + fmaxf(c[7], 0.0f)) * scale;
-                if (ra < valid_rows) score_tile[ra][col] = sa;
-                if (ra + 1u < valid_rows) score_tile[ra + 1u][col] = sb;
+    const uint32_t ra = mt * 4u + 2u * hi;
+    const bool ra_valid = ra < valid_rows;
+    const bool rb_valid = ra + 1u < valid_rows;
+    float* dst_a = ra_valid
+        ? (score_rows + static_cast<uint64_t>(ra) * score_row_stride + block_group)
+        : nullptr;
+    float* dst_b = rb_valid
+        ? (score_rows + static_cast<uint64_t>(ra + 1u) * score_row_stride + block_group)
+        : nullptr;
+
+    const uint32_t b_base = block_begin + block_group;
+    const uint32_t b_last = b_base + block_here - 1u;
+
+    uint32_t chunk = 0u;
+    for (; chunk + 32u <= block_here; chunk += 32u) {
+        const bf16_t* k0 = pooled +
+            static_cast<uint64_t>(b_base + chunk + lo) * kQsaHeadDim + 4u * hi;
+        const bf16_t* k1 = pooled +
+            static_cast<uint64_t>(b_base + chunk + 16u + lo) * kQsaHeadDim + 4u * hi;
+        qsa_wf8_t c0 = {};
+        qsa_wf8_t c1 = {};
+#pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint32_t off = ks * 16u;
+            const qsa_wbf8_t fb0 = qsa_pack_frag(
+                *reinterpret_cast<const uint2*>(k0 + off),
+                *reinterpret_cast<const uint2*>(k0 + off + 8u));
+            const qsa_wbf8_t fb1 = qsa_pack_frag(
+                *reinterpret_cast<const uint2*>(k1 + off),
+                *reinterpret_cast<const uint2*>(k1 + off + 8u));
+            c0 = qsa_wmma(qfrag[ks], fb0, c0);
+            c1 = qsa_wmma(qfrag[ks], fb1, c1);
+        }
+        if (ra_valid) {
+            dst_a[chunk + lo] =
+                (fmaxf(c0[0], 0.0f) + fmaxf(c0[1], 0.0f) +
+                 fmaxf(c0[2], 0.0f) + fmaxf(c0[3], 0.0f)) * scale;
+            dst_a[chunk + 16u + lo] =
+                (fmaxf(c1[0], 0.0f) + fmaxf(c1[1], 0.0f) +
+                 fmaxf(c1[2], 0.0f) + fmaxf(c1[3], 0.0f)) * scale;
+        }
+        if (rb_valid) {
+            dst_b[chunk + lo] =
+                (fmaxf(c0[4], 0.0f) + fmaxf(c0[5], 0.0f) +
+                 fmaxf(c0[6], 0.0f) + fmaxf(c0[7], 0.0f)) * scale;
+            dst_b[chunk + 16u + lo] =
+                (fmaxf(c1[4], 0.0f) + fmaxf(c1[5], 0.0f) +
+                 fmaxf(c1[6], 0.0f) + fmaxf(c1[7], 0.0f)) * scale;
+        }
+    }
+    for (; chunk < block_here; chunk += 16u) {
+        const uint32_t col = chunk + lo;
+        const uint32_t b_idx = (b_base + col <= b_last) ? (b_base + col) : b_last;
+        const bf16_t* k0 = pooled + static_cast<uint64_t>(b_idx) * kQsaHeadDim + 4u * hi;
+        qsa_wf8_t c0 = {};
+#pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint32_t off = ks * 16u;
+            const qsa_wbf8_t fb0 = qsa_pack_frag(
+                *reinterpret_cast<const uint2*>(k0 + off),
+                *reinterpret_cast<const uint2*>(k0 + off + 8u));
+            c0 = qsa_wmma(qfrag[ks], fb0, c0);
+        }
+        if (col < block_here) {
+            if (ra_valid) {
+                dst_a[col] =
+                    (fmaxf(c0[0], 0.0f) + fmaxf(c0[1], 0.0f) +
+                     fmaxf(c0[2], 0.0f) + fmaxf(c0[3], 0.0f)) * scale;
+            }
+            if (rb_valid) {
+                dst_b[col] =
+                    (fmaxf(c0[4], 0.0f) + fmaxf(c0[5], 0.0f) +
+                     fmaxf(c0[6], 0.0f) + fmaxf(c0[7], 0.0f)) * scale;
             }
         }
-        __syncthreads();
-
-        for (uint32_t i = t; i < valid_rows * kQsaScoreChunk; i += kQsaThreads) {
-            const uint32_t r = i / kQsaScoreChunk;
-            const uint32_t b = i % kQsaScoreChunk;
-            if (b < n) {
-                score_rows[static_cast<uint64_t>(r) * score_row_stride +
-                           block_group + chunk + b] = score_tile[r][b];
+    }
+#else
+    const uint32_t lane_dim = lane * (kQsaHeadDim / 32u);
+    for (uint32_t r_off = 0u; r_off < 4u; ++r_off) {
+        const uint32_t r = mt * 4u + r_off;
+        if (r >= valid_rows) break;
+        const bf16_t* q_row = q_rows + static_cast<uint64_t>(r) * q_row_stride;
+        for (uint32_t b = 0u; b < block_here; ++b) {
+            const bf16_t* k_row = pooled +
+                static_cast<uint64_t>(block_begin + block_group + b) * kQsaHeadDim + lane_dim;
+            const float k0 = bf16_value(k_row + 0u);
+            const float k1 = bf16_value(k_row + 1u);
+            const float k2 = bf16_value(k_row + 2u);
+            const float k3 = bf16_value(k_row + 3u);
+            float total = 0.0f;
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                const bf16_t* qp = q_row + static_cast<uint64_t>(h) * kQsaHeadDim + lane_dim;
+                float dot = bf16_value(qp + 0u) * k0 + bf16_value(qp + 1u) * k1 +
+                            bf16_value(qp + 2u) * k2 + bf16_value(qp + 3u) * k3;
+                dot += __shfl_xor(dot, 16u);
+                dot += __shfl_xor(dot, 8u);
+                dot += __shfl_xor(dot, 4u);
+                dot += __shfl_xor(dot, 2u);
+                dot += __shfl_xor(dot, 1u);
+                total += fmaxf(dot, 0.0f);
+            }
+            if (lane == 0u) {
+                score_rows[static_cast<uint64_t>(r) * score_row_stride + block_group + b] =
+                    total * scale;
             }
         }
-        __syncthreads();
     }
+#endif
 }
 
-__global__ __launch_bounds__(kQsaThreads, 2) void qsa_score_wmma_kernel(
+__global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_wmma_kernel(
     QsaScoreArgs args) {
     const uint32_t row_group = blockIdx.x * kQsaScoreRowsPerCta;
     const uint32_t block_tile = args.block_tile == 0u ? kQsaScoreBlocksPerCta : args.block_tile;
@@ -355,10 +398,6 @@ __global__ __launch_bounds__(kQsaThreads, 2) void qsa_score_wmma_kernel(
         ? args.blocks - block_group
         : block_tile;
 
-    __shared__ bf16_t q_tile[64][kQsaWmmaPitch];
-    __shared__ bf16_t k_tile[kQsaHeadDim][kQsaWmmaKPitch];
-    __shared__ float score_tile[16][kQsaScoreChunk];
-
     const uint32_t slot = args.row_sequence_slots[row_group];
     const bf16_t* pooled = args.pooled_base +
         static_cast<uint64_t>(slot) * args.pooled_slot_stride +
@@ -370,10 +409,10 @@ __global__ __launch_bounds__(kQsaThreads, 2) void qsa_score_wmma_kernel(
         args.scores + static_cast<uint64_t>(args.row_begin + row_group) *
                           args.score_row_stride,
         args.score_row_stride, args.block_begin, block_group, block_here,
-        valid_rows, args.scale, q_tile, k_tile, score_tile);
+        valid_rows, args.scale);
 }
 
-__global__ __launch_bounds__(kQsaThreads, 2) void qsa_score_slices_kernel(
+__global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_slices_kernel(
     QsaScoreBatchedArgs args) {
     const ::shelf::runtime::DeviceRequestDescriptor req = args.requests[blockIdx.z];
     const uint32_t tile_end = args.row_tile_begin + args.row_tile_rows;
@@ -405,10 +444,6 @@ __global__ __launch_bounds__(kQsaThreads, 2) void qsa_score_slices_kernel(
         ? blocks_here - block_group
         : block_tile;
 
-    __shared__ bf16_t q_tile[64][kQsaWmmaPitch];
-    __shared__ bf16_t k_tile[kQsaHeadDim][kQsaWmmaKPitch];
-    __shared__ float score_tile[16][kQsaScoreChunk];
-
     const uint32_t absolute_row = begin + row_group;
     const uint32_t slot = args.row_sequence_slots[absolute_row];
     const bf16_t* pooled = args.pooled_base +
@@ -421,7 +456,7 @@ __global__ __launch_bounds__(kQsaThreads, 2) void qsa_score_slices_kernel(
         args.scores + static_cast<uint64_t>(absolute_row - args.row_tile_begin) *
                           args.score_row_stride,
         args.score_row_stride, args.block_begin, block_group, block_here,
-        valid_rows, args.scale, q_tile, k_tile, score_tile);
+        valid_rows, args.scale);
 }
 
 __device__ __forceinline__ uint32_t qsa_radix_key(float value) {
@@ -742,6 +777,238 @@ __device__ void qsa_union_select(const float* values, const std::int32_t* block_
     __syncthreads();
 }
 
+constexpr uint32_t kQsaSinglePassBins = 2048u;
+constexpr uint32_t kQsaSinglePassWaves = 8u;
+constexpr uint32_t kQsaSinglePassThreads = kQsaSinglePassWaves * 32u;
+
+struct QsaSinglePassScratch {
+    uint32_t hist[kQsaSinglePassBins];
+    uint32_t wave_sums[kQsaSinglePassWaves];
+    uint32_t wave_cnt[2][kQsaSinglePassWaves];
+    uint32_t state[8];
+};
+
+static_assert(sizeof(QsaSinglePassScratch) <= 32768u);
+
+__device__ __forceinline__ void qsa_single_pass_emit_all(
+    uint32_t usable, uint32_t top_k, uint32_t blocks, uint32_t complete,
+    uint32_t* words, uint32_t mask_words, int32_t* out) {
+    const uint32_t t = threadIdx.x;
+    const uint32_t stride = blockDim.x;
+    const uint32_t full_words = usable >> 5u;
+    const uint32_t rem_bits = usable & 31u;
+    for (uint32_t w = t; w < mask_words; w += stride) {
+        if (w < full_words)
+            words[w] = 0xFFFFFFFFu;
+        else if (w == full_words && rem_bits != 0u)
+            words[w] = (1u << rem_bits) - 1u;
+        else
+            words[w] = 0u;
+    }
+    __syncthreads();
+    if (t == 0u && complete < blocks)
+        words[complete >> 5u] |= (1u << (complete & 31u));
+    if (out != nullptr) {
+        for (uint32_t i = t; i < top_k; i += stride)
+            out[i] = i < usable ? static_cast<int32_t>(i) : -1;
+    }
+}
+
+__device__ void qsa_single_pass_select_and_emit(
+    const float* __restrict__ scores_row, uint32_t usable, uint32_t k,
+    uint32_t out_top_k, uint32_t blocks, uint32_t complete,
+    QsaSinglePassScratch* s, uint32_t* __restrict__ words, uint32_t mask_words,
+    int32_t* __restrict__ out) {
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t wave = t >> 5u;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+
+    if (usable <= k) {
+        qsa_single_pass_emit_all(usable, out_top_k, blocks, complete, words, mask_words, out);
+        return;
+    }
+
+    const uint32_t usable4 =
+        ((reinterpret_cast<uintptr_t>(scores_row) & 15u) == 0u) ? (usable & ~3u) : 0u;
+    uint32_t rank = k;
+    uint32_t prefix = 0u;
+    bool inclusive = false;
+
+    constexpr uint32_t kShifts[3] = {21u, 10u, 0u};
+    constexpr uint32_t kBins[3] = {2048u, 2048u, 1024u};
+    constexpr uint32_t kPerThread[3] = {8u, 8u, 4u};
+    constexpr uint32_t kPrevShifts[3] = {0u, 21u, 10u};
+
+    for (uint32_t pass = 0u; pass < 3u; ++pass) {
+        const uint32_t shift = kShifts[pass];
+        const uint32_t nbins = kBins[pass];
+        const uint32_t per_t = kPerThread[pass];
+        const uint32_t bmask = nbins - 1u;
+        const uint32_t prev_shift = kPrevShifts[pass];
+        const uint32_t prev_prefix = prefix >> prev_shift;
+
+        for (uint32_t i = t; i < nbins; i += kQsaSinglePassThreads) s->hist[i] = 0u;
+        if (t == 0u) {
+            s->state[0] = 0u;
+            s->state[1] = 0u;
+            s->state[2] = 0u;
+        }
+        __syncthreads();
+
+        auto accum_key = [&](bool valid, uint32_t key) {
+            const bool match = valid && (pass == 0u || (key >> prev_shift) == prev_prefix);
+            const uint32_t bin = (key >> shift) & bmask;
+            const uint32_t b0 = __shfl(bin, 0);
+            const bool all_same =
+                static_cast<uint32_t>(__ballot(match && (bin == b0))) == 0xFFFFFFFFu;
+            if (all_same) {
+                if (lane == 0u) atomicAdd(&s->hist[b0], 32u);
+            } else if (match) {
+                atomicAdd(&s->hist[bin], 1u);
+            }
+        };
+
+        for (uint32_t base = 0u; base < usable4; base += kQsaSinglePassThreads * 4u) {
+            const uint32_t idx = base + t * 4u;
+            const bool valid = idx < usable4;
+            float4 v = valid ? *reinterpret_cast<const float4*>(scores_row + idx)
+                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            accum_key(valid, valid ? qsa_radix_key(v.x) : 0u);
+            accum_key(valid, valid ? qsa_radix_key(v.y) : 0u);
+            accum_key(valid, valid ? qsa_radix_key(v.z) : 0u);
+            accum_key(valid, valid ? qsa_radix_key(v.w) : 0u);
+        }
+        for (uint32_t i = usable4 + t; i < usable; i += kQsaSinglePassThreads) {
+            const uint32_t key = qsa_radix_key(scores_row[i]);
+            if (pass == 0u || (key >> prev_shift) == prev_prefix)
+                atomicAdd(&s->hist[(key >> shift) & bmask], 1u);
+        }
+        __syncthreads();
+
+        const uint32_t hi_bin = (nbins - 1u) - t * per_t;
+        uint32_t local_sum = 0u;
+        for (uint32_t j = 0u; j < per_t; ++j) local_sum += s->hist[hi_bin - j];
+        uint32_t exc = 0u;
+        uint32_t total = 0u;
+        qsa_radix_scan(local_sum, s->wave_sums, exc, total);
+        if (exc < rank && exc + local_sum >= rank) {
+            uint32_t acc = exc;
+            for (uint32_t j = 0u; j < per_t; ++j) {
+                const uint32_t b = hi_bin - j;
+                const uint32_t c = s->hist[b];
+                if (acc < rank && acc + c >= rank) {
+                    s->state[0] = b;
+                    s->state[1] = rank - acc;
+                    s->state[2] = c;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        __syncthreads();
+
+        prefix |= s->state[0] << shift;
+        rank = s->state[1];
+        const uint32_t count_here = s->state[2];
+        if (rank == count_here) {
+            inclusive = true;
+            break;
+        }
+    }
+
+    uint32_t eq_rem = inclusive ? 0u : rank;
+    uint32_t out_pos = 0u;
+    uint32_t buf_id = 0u;
+    for (uint32_t base = 0u; base < usable; base += kQsaSinglePassThreads) {
+        const uint32_t idx = base + t;
+        const bool valid = idx < usable;
+        const uint32_t key = valid ? qsa_radix_key(scores_row[idx]) : 0u;
+        bool take = false;
+        if (inclusive) {
+            take = valid && (key >= prefix);
+        } else {
+            const bool is_gt = valid && (key > prefix);
+            if (eq_rem > 0u) {
+                const bool is_eq = valid && (key == prefix);
+                const uint32_t eq_m = static_cast<uint32_t>(__ballot(is_eq));
+                const uint32_t eq_w = __popc(eq_m);
+                const uint32_t eq_before_lane = __popc(eq_m & lane_mask);
+                if (lane == 0u) s->wave_cnt[buf_id][wave] = eq_w;
+                __syncthreads();
+                uint32_t eq_before_wave = 0u;
+                uint32_t eq_chunk = 0u;
+#pragma unroll
+                for (uint32_t w = 0u; w < kQsaSinglePassWaves; ++w) {
+                    const uint32_t c = s->wave_cnt[buf_id][w];
+                    if (w < wave) eq_before_wave += c;
+                    eq_chunk += c;
+                }
+                buf_id ^= 1u;
+                take = is_gt || (is_eq && (eq_before_wave + eq_before_lane < eq_rem));
+                eq_rem = eq_rem > eq_chunk ? (eq_rem - eq_chunk) : 0u;
+            } else {
+                take = is_gt;
+            }
+        }
+        const uint32_t take_m = static_cast<uint32_t>(__ballot(take));
+        const uint32_t word_idx = (base >> 5u) + wave;
+        if (lane == 0u && word_idx < mask_words) words[word_idx] = take_m;
+        if (out != nullptr) {
+            const uint32_t take_w = __popc(take_m);
+            const uint32_t take_before_lane = __popc(take_m & lane_mask);
+            if (lane == 0u) s->wave_cnt[buf_id][wave] = take_w;
+            __syncthreads();
+            uint32_t take_before_wave = 0u;
+            uint32_t take_chunk = 0u;
+#pragma unroll
+            for (uint32_t w = 0u; w < kQsaSinglePassWaves; ++w) {
+                const uint32_t c = s->wave_cnt[buf_id][w];
+                if (w < wave) take_before_wave += c;
+                take_chunk += c;
+            }
+            buf_id ^= 1u;
+            if (take) out[out_pos + take_before_wave + take_before_lane] = static_cast<int32_t>(idx);
+            out_pos += take_chunk;
+        }
+    }
+
+    const uint32_t written_words = ((usable + kQsaSinglePassThreads - 1u) >> 8u) * 8u;
+    for (uint32_t w = written_words + t; w < mask_words; w += kQsaSinglePassThreads)
+        words[w] = 0u;
+    __syncthreads();
+    if (t == 0u && complete < blocks)
+        words[complete >> 5u] |= (1u << (complete & 31u));
+    if (out != nullptr) {
+        for (uint32_t i = k + t; i < out_top_k; i += kQsaSinglePassThreads) out[i] = -1;
+    }
+}
+
+__global__ __launch_bounds__(kQsaSinglePassThreads, 2) void qsa_topk_single_pass_kernel(
+    QsaTopkArgs args) {
+    const uint32_t row = blockIdx.x;
+    if (row >= args.rows) return;
+    __shared__ QsaSinglePassScratch scratch;
+
+    const uint32_t top_k =
+        args.top_k < kQsaSelectMaxTopK ? args.top_k : kQsaSelectMaxTopK;
+    const uint32_t complete = (args.positions[row] + 1u) / args.compress_ratio;
+    const uint32_t visible = complete < args.blocks ? complete : args.blocks;
+    const uint32_t usable = visible < args.block_count ? visible : args.block_count;
+    const uint32_t k = usable < top_k ? usable : top_k;
+
+    uint32_t* words = reinterpret_cast<uint32_t*>(
+        args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes);
+    const uint32_t mask_words = (args.blocks + 31u) / 32u;
+    int32_t* out = args.selected != nullptr
+        ? args.selected + static_cast<uint64_t>(row) * args.selected_row_stride
+        : nullptr;
+
+    qsa_single_pass_select_and_emit(
+        args.scores + static_cast<uint64_t>(row) * args.score_row_stride,
+        usable, k, args.top_k, args.blocks, complete, &scratch, words, mask_words, out);
+}
+
 __global__ __launch_bounds__(kQsaTopkMaxThreads) void qsa_topk_kernel(QsaTopkArgs args) {
     const uint32_t row = blockIdx.x;
     if (row >= args.rows) return;
@@ -967,7 +1234,7 @@ hipError_t launch_qsa_score_wmma(const QsaScoreArgs& args, hipStream_t stream) {
     const uint32_t row_groups =
         (args.rows + kQsaScoreRowsPerCta - 1u) / kQsaScoreRowsPerCta;
     const uint32_t tile = args.block_tile == 0u ? kQsaScoreBlocksPerCta : args.block_tile;
-    if (tile > kQsaScoreBlockTile) return hipErrorInvalidValue;
+    if (tile == 0u || tile > kQsaScoreBlockTile) return hipErrorInvalidValue;
     const uint32_t block_tiles = (args.blocks + tile - 1u) / tile;
     const dim3 grid(row_groups, block_tiles);
     qsa_score_wmma_kernel<<<grid, kQsaThreads, 0, stream>>>(args);
@@ -991,11 +1258,29 @@ hipError_t launch_qsa_score_wmma_batched(const QsaScoreBatchedArgs& args,
         return hipErrorInvalidValue;
     }
     const uint32_t tile = args.block_tile == 0u ? kQsaScoreBlocksPerCta : args.block_tile;
-    if (tile > kQsaScoreBlockTile || args.max_block_tiles > kQsaScoreBlockTile) {
+    if (tile == 0u || tile > kQsaScoreBlockTile) {
         return hipErrorInvalidValue;
     }
     const dim3 grid(args.max_row_groups, args.max_block_tiles, args.request_count);
     qsa_score_slices_kernel<<<grid, kQsaThreads, 0, stream>>>(args);
+    return hipGetLastError();
+}
+
+hipError_t launch_qsa_topk_single_pass(const QsaTopkArgs& args, hipStream_t stream) {
+    if (args.scores == nullptr || args.block_mask == nullptr ||
+        args.positions == nullptr || args.rows == 0u ||
+        args.top_k == 0u || args.top_k > kQsaSelectMaxTopK ||
+        args.block_begin != 0u || args.block_count > args.blocks ||
+        args.compress_ratio == 0u || (args.mask_row_bytes & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(args.block_mask) & 3u) != 0u ||
+        args.score_row_stride < args.block_count ||
+        args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u) {
+        return hipErrorInvalidValue;
+    }
+    if (args.selected != nullptr && args.selected_row_stride < args.top_k) {
+        return hipErrorInvalidValue;
+    }
+    qsa_topk_single_pass_kernel<<<args.rows, kQsaSinglePassThreads, 0, stream>>>(args);
     return hipGetLastError();
 }
 
@@ -1013,6 +1298,11 @@ hipError_t launch_qsa_topk(const QsaTopkArgs& args, hipStream_t stream) {
     }
     if (args.selected != nullptr && args.selected_row_stride < args.top_k) {
         return hipErrorInvalidValue;
+    }
+    if (args.first != 0u && args.last != 0u && args.block_begin == 0u &&
+        args.legacy_merge == 0u) {
+        qsa_topk_single_pass_kernel<<<args.rows, kQsaSinglePassThreads, 0, stream>>>(args);
+        return hipGetLastError();
     }
     uint32_t half = kQsaSelectChunk;
     while (half < args.top_k) half <<= 1u;

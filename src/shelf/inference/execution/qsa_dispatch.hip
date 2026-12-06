@@ -393,11 +393,35 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
         const auto* reqs = ctx.staged_requests;
         const uint32_t req_count = ctx.staged_request_count;
         if (req_count <= kMaxSlices) {
+            uint32_t batch_max_seq_len = 0u;
+            for (uint32_t i = 0u; i < req_count; ++i) {
+                if (reqs[i].row_count == 0u) continue;
+                if (reqs[i].sequence_length > batch_max_seq_len)
+                    batch_max_seq_len = reqs[i].sequence_length;
+            }
+            const uint32_t batch_active_blocks =
+                qsa_active_block_limit(args, ctx, batch_max_seq_len);
+            const uint32_t single_pass_stride =
+                batch_active_blocks != 0u ? ((batch_active_blocks + 31u) & ~31u) : 0u;
+            const uint64_t score_floats =
+                static_cast<uint64_t>(::shelf::kernel::kQsaScoreRowTile) *
+                ::shelf::kernel::kQsaScoreBlockTile;
+            const uint32_t single_pass_row_tile =
+                single_pass_stride != 0u
+                    ? static_cast<uint32_t>(std::min<uint64_t>(
+                          ::shelf::kernel::kQsaScoreRowTile,
+                          score_floats / single_pass_stride))
+                    : 0u;
+            const bool use_single_pass =
+                batch_active_blocks != 0u && single_pass_row_tile >= 16u;
+            const uint32_t row_tile =
+                use_single_pass ? single_pass_row_tile : ::shelf::kernel::kQsaScoreRowTile;
+
             uint32_t launches = 0u;
-            for (uint32_t rc = 0u; rc < args.rows; rc += ::shelf::kernel::kQsaScoreRowTile) {
-                const uint32_t rc_rows = args.rows - rc < ::shelf::kernel::kQsaScoreRowTile
+            for (uint32_t rc = 0u; rc < args.rows; rc += row_tile) {
+                const uint32_t rc_rows = args.rows - rc < row_tile
                     ? args.rows - rc
-                    : ::shelf::kernel::kQsaScoreRowTile;
+                    : row_tile;
                 Slice slices[kMaxSlices];
                 uint32_t slice_count = 0u;
                 uint32_t tile_max_seq_len = 0u;
@@ -410,7 +434,6 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                     if (req.sequence_length > tile_max_seq_len)
                         tile_max_seq_len = req.sequence_length;
                 }
-                (void)0;
                 if (slice_count == 0u) {
                     ::shelf::kernel::QsaTopkArgs ta{};
                     ta.scores = ctx.qsa_scores;
@@ -435,7 +458,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                     ta.first = 1u;
                     ta.last = 1u;
                     const hipError_t error =
-                        ::shelf::kernel::launch_qsa_topk(ta, stream);
+                        ::shelf::kernel::launch_qsa_topk_single_pass(ta, stream);
                     if (error != hipSuccess)
                         return Status::hip_error("qsa topk launch",
                                                  hipGetErrorString(error), __FILE__,
@@ -444,9 +467,9 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                     continue;
                 }
                 const uint32_t block_tile =
-                    args.rows < 64u
+                    rc_rows < 64u
                         ? 64u
-                        : (args.rows < 256u
+                        : (rc_rows < 256u
                                ? 256u
                                : ::shelf::kernel::kQsaScoreBlocksPerCta);
                 uint32_t max_row_groups = 0u;
@@ -458,6 +481,74 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                 }
                 const uint32_t active_blocks =
                     qsa_active_block_limit(args, ctx, tile_max_seq_len);
+                if (use_single_pass && active_blocks <= single_pass_stride) {
+                    const uint32_t max_block_tiles =
+                        (active_blocks + block_tile - 1u) / block_tile;
+                    if (max_block_tiles != 0u) {
+                        ::shelf::kernel::QsaScoreBatchedArgs ba{};
+                        ba.q = args.q;
+                        ba.pooled_base = args.pooled_base;
+                        ba.scores = ctx.qsa_scores;
+                        ba.row_sequence_slots = args.row_sequence_slots;
+                        ba.requests = reqs;
+                        ba.request_count = req_count;
+                        ba.row_tile_begin = rc;
+                        ba.row_tile_rows = rc_rows;
+                        ba.block_begin = 0u;
+                        ba.block_count = active_blocks;
+                        ba.block_tile = block_tile;
+                        ba.max_row_groups = max_row_groups;
+                        ba.max_block_tiles = max_block_tiles;
+                        ba.max_blocks = args.blocks;
+                        ba.score_row_stride = single_pass_stride;
+                        ba.n_heads = args.n_heads;
+                        ba.head_dim = args.head_dim;
+                        ba.compress_ratio = args.compress_ratio;
+                        ba.state_index = args.state_index;
+                        ba.max_sequences = args.max_sequences;
+                        ba.q_row_stride = args.q_row_stride;
+                        ba.pooled_slot_stride = args.pooled_slot_stride;
+                        ba.pooled_layer_stride = args.pooled_layer_stride;
+                        ba.scale = args.scale;
+                        const hipError_t error =
+                            ::shelf::kernel::launch_qsa_score_wmma_batched(ba, stream);
+                        if (error != hipSuccess)
+                            return Status::hip_error("qsa score launch",
+                                                     hipGetErrorString(error), __FILE__,
+                                                     __LINE__);
+                        ++launches;
+                    }
+                    ::shelf::kernel::QsaTopkArgs ta{};
+                    ta.scores = ctx.qsa_scores;
+                    ta.state_scores = ctx.qsa_topk_scores;
+                    ta.state_indices = ctx.qsa_topk_indices;
+                    ta.block_mask = args.block_mask +
+                        static_cast<uint64_t>(rc) * args.mask_row_bytes;
+                    ta.selected = args.selected != nullptr
+                        ? args.selected +
+                              static_cast<uint64_t>(rc) * args.selected_row_stride
+                        : nullptr;
+                    ta.positions = args.positions + rc;
+                    ta.rows = rc_rows;
+                    ta.block_begin = 0u;
+                    ta.block_count = active_blocks;
+                    ta.score_row_stride = single_pass_stride;
+                    ta.blocks = args.blocks;
+                    ta.compress_ratio = args.compress_ratio;
+                    ta.top_k = args.top_k;
+                    ta.mask_row_bytes = args.mask_row_bytes;
+                    ta.selected_row_stride = args.selected_row_stride;
+                    ta.first = 1u;
+                    ta.last = 1u;
+                    const hipError_t error =
+                        ::shelf::kernel::launch_qsa_topk_single_pass(ta, stream);
+                    if (error != hipSuccess)
+                        return Status::hip_error("qsa topk launch",
+                                                 hipGetErrorString(error), __FILE__,
+                                                 __LINE__);
+                    ++launches;
+                    continue;
+                }
                 for (uint32_t bt = 0u; bt < active_blocks;
                      bt += ::shelf::kernel::kQsaScoreBlockTile) {
                     const uint32_t tile_blocks =

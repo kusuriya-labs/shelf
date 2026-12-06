@@ -142,9 +142,12 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
     ok = ok && hipMalloc(&d_selected, rows * s.top_k * sizeof(std::int32_t)) == hipSuccess;
     ok = ok && hipMalloc(&d_mask, rows * mask_row_bytes) == hipSuccess;
     if (split) {
+        const std::uint32_t score_stride =
+            tiles == 1u ? std::max(s.blocks, shelf::kernel::kQsaScoreBlockTile)
+                        : shelf::kernel::kQsaScoreBlockTile;
         ok = ok && hipMalloc(&d_scores,
                              static_cast<std::size_t>(rows) *
-                                 shelf::kernel::kQsaScoreBlockTile * sizeof(float)) == hipSuccess;
+                                 score_stride * sizeof(float)) == hipSuccess;
         ok = ok && hipMalloc(&d_state_scores,
                              static_cast<std::size_t>(rows) * state_count * sizeof(float)) == hipSuccess;
         ok = ok && hipMalloc(&d_state_indices,
@@ -208,7 +211,10 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
         sa.row_begin = 0u;
         sa.block_begin = 0u;
         sa.blocks = s.blocks;
-        sa.score_row_stride = shelf::kernel::kQsaScoreBlockTile;
+        const std::uint32_t score_stride =
+            tiles == 1u ? std::max(s.blocks, shelf::kernel::kQsaScoreBlockTile)
+                        : shelf::kernel::kQsaScoreBlockTile;
+        sa.score_row_stride = score_stride;
         sa.n_heads = s.heads;
         sa.head_dim = kHeadDim;
         sa.compress_ratio = s.compress;
@@ -228,7 +234,7 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
         ta.rows = rows;
         ta.block_begin = 0u;
         ta.block_count = s.blocks;
-        ta.score_row_stride = shelf::kernel::kQsaScoreBlockTile;
+        ta.score_row_stride = score_stride;
         ta.blocks = s.blocks;
         ta.compress_ratio = s.compress;
         ta.top_k = s.top_k;
@@ -236,6 +242,13 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
         ta.selected_row_stride = s.top_k;
         ta.first = 1u;
         ta.last = 1u;
+        if (tiles == 1u) {
+            sa.block_begin = 0u;
+            sa.blocks = s.blocks;
+            hipError_t error = shelf::kernel::launch_qsa_score_wmma(sa, nullptr);
+            if (error != hipSuccess) return error;
+            return shelf::kernel::launch_qsa_topk_single_pass(ta, nullptr);
+        }
         const std::uint32_t tile_blocks = (s.blocks + tiles - 1u) / tiles;
         for (std::uint32_t begin = 0u; begin < s.blocks; begin += tile_blocks) {
             const std::uint32_t count = std::min(tile_blocks, s.blocks - begin);
@@ -788,6 +801,36 @@ int main() {
                   .row_slots = {0u, 0u, 0u, 0u},
                   .max_sequences = 1u},
                  true, 3u);
+
+    run_scenario({.label = "blocks 4096 / compress 4 / single-pass 16Ki / top_k 512",
+                  .blocks = 4096u,
+                  .compress = 4u,
+                  .heads = 4u,
+                  .top_k = 512u,
+                  .positions = {0u, 3u, 2047u, 2051u, 16380u, 16383u},
+                  .row_slots = {0u, 0u, 0u, 0u, 0u, 0u},
+                  .max_sequences = 1u},
+                 true, 1u);
+
+    run_scenario({.label = "blocks 8192 / compress 4 / single-pass 32Ki / top_k 512",
+                  .blocks = 8192u,
+                  .compress = 4u,
+                  .heads = 4u,
+                  .top_k = 512u,
+                  .positions = {0u, 3u, 2047u, 2051u, 32764u, 32767u},
+                  .row_slots = {0u, 0u, 0u, 0u, 0u, 0u},
+                  .max_sequences = 1u},
+                 true, 1u);
+
+    run_scenario({.label = "blocks 32768 / compress 4 / single-pass 128Ki / top_k 512",
+                  .blocks = 32768u,
+                  .compress = 4u,
+                  .heads = 4u,
+                  .top_k = 512u,
+                  .positions = {0u, 3u, 2047u, 2051u, 65535u, 131068u, 131071u},
+                  .row_slots = {0u, 0u, 0u, 0u, 0u, 0u, 0u},
+                  .max_sequences = 1u},
+                 true, 1u);
 
     run_multi_request_compare(
         "multi request / different lengths", 256u,

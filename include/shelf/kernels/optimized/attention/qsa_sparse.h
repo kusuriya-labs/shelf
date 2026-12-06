@@ -13,6 +13,7 @@ inline constexpr uint32_t kQsaSparseBlockTokens = 4u;
 inline constexpr uint32_t kQsaSparseQPerKv = 6u;
 inline constexpr uint32_t kQsaSparseQPerKvOct = 8u;
 inline constexpr uint32_t kQsaSparseQPerKvWide = 12u;
+inline constexpr uint32_t kQsaSparseWmmaPrefillMinRows = 64u;
 
 uint64_t qsa_sparse_partial_bytes(uint32_t rows, uint32_t kv_heads, uint32_t splits,
                                   uint32_t q_per_kv = kQsaSparseQPerKv);
@@ -41,6 +42,25 @@ hipError_t launch_qsa_sparse_attention_rotg4(
     uint32_t sink_slot_tokens, RotG4KVCacheFormat format,
     float* partials, uint32_t splits, hipStream_t stream,
     uint32_t q_per_kv = kQsaSparseQPerKv);
+
+hipError_t launch_qsa_sparse_prefill_wmma_bf16(
+    const PagedAttentionCommonArgs& common,
+    const bf16_t* k_pool, const bf16_t* v_pool,
+    hipStream_t stream, uint32_t q_per_kv = kQsaSparseQPerKv);
+
+hipError_t launch_qsa_sparse_prefill_wmma_fp8(
+    const PagedAttentionCommonArgs& common,
+    const uint8_t* k_pool, const uint8_t* v_pool,
+    const float* k_scales, const float* v_scales,
+    hipStream_t stream, uint32_t q_per_kv = kQsaSparseQPerKv);
+
+hipError_t launch_qsa_sparse_prefill_wmma_rotg4(
+    const PagedAttentionCommonArgs& common,
+    const uint8_t* k_pool, const uint8_t* v_pool,
+    const uint16_t* k_sink_pool, const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids, uint32_t sink_slots,
+    uint32_t sink_slot_tokens, RotG4KVCacheFormat format,
+    hipStream_t stream, uint32_t q_per_kv = kQsaSparseQPerKv);
 
 hipError_t launch_qsa_sparse_reduce(const PagedAttentionCommonArgs& common,
                                     const float* partials, uint32_t splits,
