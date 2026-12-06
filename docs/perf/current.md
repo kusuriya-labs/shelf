@@ -10,7 +10,7 @@
 
 Radeon AI PRO R9700（`gfx1201`）1 枚、ROCm 10.2、Release、HIP Graph 有効、`Qwen4-35B-A3B` EXL3-INT8 4 bpw（現行 EXL3-INT8 重みフォーマット無変更）、`rotg4:k4v4` KV での同一環境実測比較である。
 
-MoE Grouped Prefill の pre-rotate 経路（`gemm_mul24_grouped_kernel_prerot`）に 1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する高再利用タイル経路を導入し、エキスパートあたり平均行数に応じて 2（16 行未満）・4（16〜47 行）・6（48 行以上、1 ブロック最大 96 行、`127 VGPR`・`12 KiB` LDS）を自動選択するようにした。全カーネル `spill=0, priv=0` を維持する。
+MoE Grouped Prefill の pre-rotate 経路（`gemm_mul24_grouped_kernel_prerot`）に 1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する高再利用タイル経路を導入し、エキスパートあたり平均行数に応じて 2（16 行未満）・4（16〜47 行）・6（48 行以上、1 ブロック最大 96 行、`126 VGPR`・`12 KiB` LDS）を自動選択するようにした。全カーネル `spill=0, priv=0` を維持する。
 
 ### Prefill（`shelf-bench pp --kv-cache-dtype rotg4:k4v4 --prefill-chunk 2048`、`2Ki`/`16Ki` はウォームアップ 1 回後 3 回中央値、`128Ki` は 2 回中央値）
 
@@ -20,9 +20,9 @@ MoE Grouped Prefill の pre-rotate 経路（`gemm_mul24_grouped_kernel_prerot`�
 | 16,384 | 5,843.14（2,803.97 ms） | **6,621.17**（**2,474.49 ms**） | **+13.3%**（**-329.49 ms**） |
 | 131,072 | 4,080.57（32,120.97 ms） | **4,444.68**（**29,489.64 ms**） | **+8.9%**（**-2,631.33 ms**） |
 
-### 継続バッチ Decode 回帰確認（`--serve-stdio`, `rotg4:k4v4`, `real4_256`, `c=16`, 128 tokens, 同一 GPU 交互 A/B）
+### 継続バッチ Decode（`--serve-stdio`、`rotg4:k4v4`、同時 16 要求、入力 256 トークン、生成 128 トークン、同一 GPU で交互測定）
 
-| モード | 変更前（集約 tok/s / wall） | 変更後（集約 tok/s / wall） | 増減 | greedy ID 一致 |
+| モード | 変更前（集約 tok/s / wall） | 変更後（集約 tok/s / wall） | 増減 | 先頭要求の greedy ID 一致 |
 | --- | ---: | ---: | ---: | ---: |
 | `NO-MTP` | 529.30（3.914 s） | **537.05**（**3.860 s**） | **+1.5%** | **128 / 128** |
 | `MTP K=2` | 512.07（4.590 s） | **514.16**（**4.577 s**） | **+0.4%** | **128 / 128** |

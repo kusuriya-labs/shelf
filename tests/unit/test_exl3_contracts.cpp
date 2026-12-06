@@ -59,6 +59,12 @@ int main() {
         a.out_features = 64u;
         expect("grouped n align", launch_gemm_exl3_int8_grouped(a, nullptr), hipErrorInvalidValue);
         a = grouped_args();
+        a.k = 127u;
+        expect("grouped k align", launch_gemm_exl3_int8_grouped(a, nullptr), hipErrorInvalidValue);
+        a = grouped_args();
+        a.pre_rotated_codes = kPtr;
+        expect("grouped missing scales", launch_gemm_exl3_int8_grouped(a, nullptr), hipErrorInvalidValue);
+        a = grouped_args();
         a.input_row_stride = 64u;
         expect("grouped input stride", launch_gemm_exl3_int8_grouped(a, nullptr), hipErrorInvalidValue);
         a = grouped_args();

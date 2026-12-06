@@ -152,10 +152,10 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(Exl3GemmArgs args
     const uint32_t active_groups = (active_rows + kRowTile - 1u) / kRowTile;
 
     union StageSmem {
-        int32x2_t xbuf_i32x2[kRows * 16u];
-        uint64_t xbuf_u64[kRows * 16u];
+        int32x2_t xbuf[kRows * 16u];
         float accum[kRowTile * kOutBlock];
     };
+    static_assert(sizeof(StageSmem) <= 16u * 1024u);
     __shared__ __align__(16) StageSmem stage;
 
     f32x8_t acc[kGroups][kNTiles];
@@ -207,8 +207,9 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(Exl3GemmArgs args
         }
     }
 
-    const uint32_t pass_code_stride = kLoadRowsPerPass * args.k;
-    const uint8_t* xcodes_row0 = static_cast<const uint8_t*>(args.pre_rotated_codes) +
+    const uint64_t pass_code_stride = static_cast<uint64_t>(kLoadRowsPerPass) * args.k;
+    const uint8_t* xcodes = static_cast<const uint8_t*>(args.pre_rotated_codes);
+    const uint64_t xcodes_row_offset =
         (static_cast<uint64_t>(group_base) * kRowTile + row_base) * args.k + sub * 16u;
     const uint32_t row_tile_scale_stride = kRowTile * k_chunks;
     const float* xscales_base = args.pre_rotated_scales +
@@ -223,21 +224,22 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(Exl3GemmArgs args
                      : static_cast<uint64_t>(n_tile + t)) * kWords;
     }
 
+    uint64_t tile_offset = 0u;
     for (uint32_t kc = 0u; kc < k_chunks; ++kc) {
         uint32x4_t vload[kLoadPasses];
-        const uint8_t* xcodes_kc = xcodes_row0 + kc * 128u;
+        const uint64_t xcodes_offset = xcodes_row_offset + kc * 128u;
 #pragma unroll
         for (uint32_t p = 0u; p < kLoadPasses; ++p) {
             vload[p] = (valid_masks & (1u << p)) != 0u
-                ? *reinterpret_cast<const uint32x4_t*>(xcodes_kc + p * pass_code_stride)
+                ? *reinterpret_cast<const uint32x4_t*>(xcodes + (xcodes_offset + p * pass_code_stride))
                 : uint32x4_t{0u, 0u, 0u, 0u};
         }
         TrellisWords tw_cur[kNTiles];
 #pragma unroll
         for (uint32_t t = 0u; t < kNTiles; ++t) {
-            tw_cur[t] = load_trellis_words<RateX2>(tile_base[t], i0, i1, i2);
-            tile_base[t] += k_tile_step_words;
+            tw_cur[t] = load_trellis_words<RateX2>(tile_base[t] + tile_offset, i0, i1, i2);
         }
+        tile_offset += k_tile_step_words;
         if (kc > 0u) __syncthreads();
 #pragma unroll
         for (uint32_t p = 0u; p < kLoadPasses; ++p) {
@@ -245,10 +247,10 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(Exl3GemmArgs args
             const uint32_t r = p * kLoadRowsPerPass + row_base;
             const uint32_t r_swiz = r & 15u;
             const uint32_t q0 = sub * 2u;
-            const uint64_t lo = static_cast<uint64_t>(vload[p][0]) | (static_cast<uint64_t>(vload[p][1]) << 32u);
-            const uint64_t hi = static_cast<uint64_t>(vload[p][2]) | (static_cast<uint64_t>(vload[p][3]) << 32u);
-            stage.xbuf_u64[r * 16u + (q0 ^ r_swiz)] = lo;
-            stage.xbuf_u64[r * 16u + ((q0 + 1u) ^ r_swiz)] = hi;
+            stage.xbuf[r * 16u + (q0 ^ r_swiz)] =
+                int32x2_t{static_cast<int32_t>(vload[p][0]), static_cast<int32_t>(vload[p][1])};
+            stage.xbuf[r * 16u + ((q0 + 1u) ^ r_swiz)] =
+                int32x2_t{static_cast<int32_t>(vload[p][2]), static_cast<int32_t>(vload[p][3])};
         }
         __syncthreads();
 
@@ -265,9 +267,9 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(Exl3GemmArgs args
             if (ks < 7u) {
 #pragma unroll
                 for (uint32_t t = 0u; t < kNTiles; ++t) {
-                    tw_next[t] = load_trellis_words<RateX2>(tile_base[t], i0, i1, i2);
-                    tile_base[t] += k_tile_step_words;
+                    tw_next[t] = load_trellis_words<RateX2>(tile_base[t] + tile_offset, i0, i1, i2);
                 }
+                tile_offset += k_tile_step_words;
             }
             int32x2_t a[kNTiles];
 #pragma unroll
@@ -281,7 +283,7 @@ __device__ __forceinline__ void gemm_mul24_grouped_prerot_body(Exl3GemmArgs args
                 int32x2_t b[kBatch];
 #pragma unroll
                 for (uint32_t gi = 0u; gi < kBatch; ++gi) {
-                    b[gi] = stage.xbuf_i32x2[((gb + gi) * kRowTile + lane16) * 16u + swiz];
+                    b[gi] = stage.xbuf[((gb + gi) * kRowTile + lane16) * 16u + swiz];
                 }
 #pragma unroll
                 for (uint32_t gi = 0u; gi < kBatch; ++gi) {
@@ -732,7 +734,9 @@ hipError_t launch_prerot_bits(const Exl3GemmArgs& args, dim3 grid, hipStream_t s
 
 template <uint32_t kNTiles>
 hipError_t launch_groups(const Exl3GemmArgs& args, dim3 grid, hipStream_t stream) {
-    if (args.pre_rotated_codes != nullptr && args.groups >= 4u) {
+    if (args.pre_rotated_codes != nullptr && args.groups >= 4u &&
+        (reinterpret_cast<uintptr_t>(args.pre_rotated_codes) & 15u) == 0u &&
+        ((reinterpret_cast<uintptr_t>(args.svh) | args.svh_batch_stride) & 7u) == 0u) {
         if constexpr (kNTiles == 1u) {
             if (args.groups >= 8u) return launch_prerot_bits<8u, 1u>(args, grid, stream);
             if (args.groups >= 6u) return launch_prerot_bits<6u, 1u>(args, grid, stream);
@@ -906,7 +910,8 @@ hipError_t launch_exl3_grouped_activate(
     if (input == nullptr || suh == nullptr || codes == nullptr || scales == nullptr ||
         group_expert == nullptr || group_rows == nullptr || group_count == nullptr)
         return hipErrorInvalidValue;
-    if (row_capacity == 0u || k == 0u || (k % 128u) != 0u) return hipErrorInvalidValue;
+    if (row_capacity == 0u || k == 0u || (k % 128u) != 0u ||
+        (reinterpret_cast<uintptr_t>(codes) & 3u) != 0u) return hipErrorInvalidValue;
     const dim3 grid((row_capacity + kActivateWarps - 1u) / kActivateWarps);
     exl3_grouped_activate_kernel<false><<<grid, kActivateThreads, 0, stream>>>(
         static_cast<const shelf::bf16_t*>(input), nullptr, nullptr, 0u, 0u, 0u,
@@ -938,7 +943,8 @@ hipError_t launch_exl3_grouped_swiglu_activate(
         scales == nullptr || group_expert == nullptr || group_rows == nullptr ||
         group_count == nullptr)
         return hipErrorInvalidValue;
-    if (row_capacity == 0u || k == 0u || (k % 128u) != 0u) return hipErrorInvalidValue;
+    if (row_capacity == 0u || k == 0u || (k % 128u) != 0u ||
+        (reinterpret_cast<uintptr_t>(codes) & 3u) != 0u) return hipErrorInvalidValue;
     const dim3 grid((row_capacity + kActivateWarps - 1u) / kActivateWarps);
     exl3_grouped_activate_kernel<true><<<grid, kActivateThreads, 0, stream>>>(
         nullptr, static_cast<const shelf::bf16_t*>(gate), static_cast<const shelf::bf16_t*>(up),
@@ -952,6 +958,12 @@ hipError_t launch_exl3_grouped_swiglu_activate(
 hipError_t launch_exl3_mul24_grouped(const Exl3GemmArgs& args, uint32_t n_tiles, uint32_t grid_x,
                                      uint32_t grid_z, hipStream_t stream) {
     if (args.group_expert == nullptr || (n_tiles != 1u && n_tiles != 2u)) return hipErrorInvalidValue;
+    if (args.k == 0u || args.k % 128u != 0u || args.out_features == 0u ||
+        args.out_features % (kOutBlockBase * n_tiles) != 0u ||
+        grid_x != args.out_features / (kOutBlockBase * n_tiles) || grid_z == 0u ||
+        (args.pre_rotated_codes != nullptr && (args.pre_rotated_scales == nullptr ||
+            (reinterpret_cast<uintptr_t>(args.pre_rotated_codes) & 3u) != 0u)))
+        return hipErrorInvalidValue;
     if (args.expert_rates) {
         if (args.ka || args.half || args.trellis_batch_stride) return hipErrorInvalidValue;
     } else if (args.ka > 8u || args.half > 1u ||

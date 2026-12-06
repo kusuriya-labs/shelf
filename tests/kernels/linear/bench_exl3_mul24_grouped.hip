@@ -57,7 +57,7 @@ Plane make_plane(uint32_t experts, uint32_t k, uint32_t n, uint32_t bits, std::m
 }
 
 struct Plan {
-    uint32_t groups = 0, active_experts = 0, rows = 0;
+    uint32_t groups = 0, active_experts = 0, rows = 0, avg_expert_rows = 0;
     uint32_t* group_expert = nullptr;
     uint32_t* group_rows = nullptr;
     uint32_t* group_count = nullptr;
@@ -100,6 +100,7 @@ Plan make_plan(uint32_t tokens, uint32_t experts, uint32_t topk, bool skew, std:
         HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&d), std::max<size_t>(v.size(), 1) * sizeof(v[0])));
         HIP_CHECK(hipMemcpy(d, v.data(), v.size() * sizeof(v[0]), hipMemcpyHostToDevice));
     };
+    p.avg_expert_rows = p.rows / experts;
     p.host_group_rows = gr;
     up(ge, p.group_expert);
     up(gr, p.group_rows);
@@ -142,6 +143,7 @@ double time_launch(const Plane& pl, const Plan& plan, const void* input, uint32_
     a.group_count = plan.group_count;
     a.expert_group_begin = plan.expert_begin;
     a.row_token = token_rows ? plan.row_token : nullptr;
+    a.avg_expert_rows = plan.avg_expert_rows;
     a.group_capacity = std::max(plan.groups, 1u);
     a.pre_rotated_codes = pre_codes;
     a.pre_rotated_scales = pre_scales;
@@ -218,7 +220,7 @@ int main(int argc, char** argv) {
                    topk = t["num_experts_per_tok"];
     std::printf("hidden=%u moe_intermediate=%u experts=%u topk=%u bits=%u routing=%s iters=%d fuse=%s\n", hidden, inter,
                 experts, topk, bits, skew ? "skew" : "uniform", iters,
-                std::getenv("SHELF_EXL3_GROUPED_FUSE") ? std::getenv("SHELF_EXL3_GROUPED_FUSE") : "default(2/6)");
+                std::getenv("SHELF_EXL3_GROUPED_FUSE") ? std::getenv("SHELF_EXL3_GROUPED_FUSE") : "auto(2/4/6)");
 
     std::mt19937 rng(7);
     const Plane gate = make_plane(experts, hidden, inter, bits, rng);

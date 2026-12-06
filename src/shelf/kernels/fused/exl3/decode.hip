@@ -1,5 +1,6 @@
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/exl3/grouped.h>
+#include <algorithm>
 #include <cstdlib>
 
 namespace shelf::kernel {
@@ -50,7 +51,9 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     static const uint32_t fuse_override = [] {
         const char* e = std::getenv("SHELF_EXL3_GROUPED_FUSE");
         if (e == nullptr) return 0u;
-        return static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+        const auto value = std::strtoul(e, nullptr, 10);
+        return static_cast<uint32_t>(std::clamp<unsigned long>(
+            value, 1u, exl3_detail::GroupedContract::kMaxFusedGroups));
     }();
     static const uint32_t ntiles_override = [] {
         const char* e = std::getenv("SHELF_EXL3_GROUPED_NTILES");
@@ -59,7 +62,7 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     dense.n_tiles = ntiles_override;
     uint32_t auto_fuse = kExl3GroupedFuse;
     if (args.pre_rotated_codes != nullptr) {
-        if (args.avg_expert_rows == 0u || args.avg_expert_rows >= 48u) {
+        if (args.avg_expert_rows >= 48u) {
             auto_fuse = kExl3GroupedPrefillFuse;
         } else if (args.avg_expert_rows >= 16u) {
             auto_fuse = 4u;
@@ -84,7 +87,7 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     const uint32_t n_tiles = dense.n_tiles != 0u ? dense.n_tiles :
         (use_wide_prerot || dense.rows < 4u || dense.out_features % (kOutBlockBase * 2u) != 0u ||
          dense.out_features < kOutBlockBase * 8u ? 1u : 2u);
-    if ((args.out_features % (kOutBlockBase * n_tiles)) != 0u) return hipErrorInvalidValue;
+    if (n_tiles > 2u || (args.out_features % (kOutBlockBase * n_tiles)) != 0u) return hipErrorInvalidValue;
     return launch_exl3_mul24_grouped(dense, n_tiles,
                                      args.out_features / (kOutBlockBase * n_tiles),
                                      args.group_capacity, stream);

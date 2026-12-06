@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
                          std::sqrt(sum / row.size()));
         }
     }
-    hipStreamDestroy(stream);
+    check(hipStreamDestroy(stream) == hipSuccess, "stream destruction");
     std::fprintf(stderr, failures == 0 ? "PASS\n" : "FAIL\n");
     return failures == 0 ? 0 : 1;
 }

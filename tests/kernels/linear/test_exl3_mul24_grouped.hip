@@ -158,6 +158,8 @@ bool run_case(const Case& c, uint32_t seed) {
     args.group_count = d_gc.p;
     args.expert_group_begin = c.fuse ? d_eb.p : nullptr;
     args.row_token = c.token_rows ? d_rt.p : nullptr;
+    for (const auto& group : c.groups) args.avg_expert_rows += group.rows;
+    args.avg_expert_rows /= c.experts;
     args.group_capacity = group_count;
 
     const size_t out_bytes = out_elems * (c.bf16_out ? 2u : 4u);
@@ -722,8 +724,9 @@ std::vector<Group> build_boundary_groups(const std::vector<uint32_t>& expert_row
 }
 
 bool run_prerot_fuse_modes_case(const char* name, uint32_t k, uint32_t n, uint32_t bits,
-                                bool bf16_out, bool token_rows, uint32_t seed) {
-    const std::vector<uint32_t> m_list = {1u, 15u, 16u, 33u, 64u, 97u, 128u, 256u};
+                                bool bf16_out, bool token_rows, uint32_t seed,
+                                uint32_t code_offset = 0u, uint32_t svh_offset = 0u) {
+    const std::vector<uint32_t> m_list = {1u, 0u, 15u, 16u, 33u, 63u, 64u, 65u, 95u, 96u, 97u, 127u, 128u, 129u, 256u};
     const std::vector<Group> groups = build_boundary_groups(m_list);
     const uint32_t experts = static_cast<uint32_t>(m_list.size());
     const uint32_t group_count = static_cast<uint32_t>(groups.size());
@@ -764,15 +767,15 @@ bool run_prerot_fuse_modes_case(const char* name, uint32_t k, uint32_t n, uint32
 
     const size_t elem_bytes = bf16_out ? 2u : 4u;
     const size_t out_bytes = static_cast<size_t>(plane_rows) * n * elem_bytes;
-    Dev<uint16_t> d_trellis(trellis.size()), d_suh(suh.size()), d_svh(svh.size()), d_in(input.size());
+    Dev<uint16_t> d_trellis(trellis.size()), d_suh(suh.size()), d_svh(svh.size() + svh_offset), d_in(input.size());
     Dev<uint32_t> d_ge(group_count), d_gr(group_count), d_gc(1), d_eb(expert_begin.size());
     Dev<int32_t> d_rt(row_token.size());
-    Dev<uint8_t> d_codes(static_cast<size_t>(plane_rows) * k);
+    Dev<uint8_t> d_codes(static_cast<size_t>(plane_rows) * k + code_offset);
     Dev<float> d_scales(static_cast<size_t>(plane_rows) * (k / 128u));
     Dev<uint8_t> d_out(out_bytes);
     HIP_OK(hipMemcpy(d_trellis.p, trellis.data(), trellis.size() * 2, hipMemcpyHostToDevice));
     HIP_OK(hipMemcpy(d_suh.p, suh.data(), suh.size() * 2, hipMemcpyHostToDevice));
-    HIP_OK(hipMemcpy(d_svh.p, svh.data(), svh.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_svh.p + svh_offset, svh.data(), svh.size() * 2, hipMemcpyHostToDevice));
     HIP_OK(hipMemcpy(d_in.p, input.data(), input.size() * 2, hipMemcpyHostToDevice));
     HIP_OK(hipMemcpy(d_ge.p, group_expert.data(), group_count * 4, hipMemcpyHostToDevice));
     HIP_OK(hipMemcpy(d_gr.p, group_rows.data(), group_count * 4, hipMemcpyHostToDevice));
@@ -781,14 +784,14 @@ bool run_prerot_fuse_modes_case(const char* name, uint32_t k, uint32_t n, uint32
     HIP_OK(hipMemcpy(d_rt.p, row_token.data(), row_token.size() * 4, hipMemcpyHostToDevice));
 
     HIP_OK(kernel::launch_exl3_grouped_activate(
-        d_in.p, d_suh.p, d_codes.p, d_scales.p, d_ge.p, d_gr.p, d_gc.p, nullptr,
+        d_in.p, d_suh.p, d_codes.p + code_offset, d_scales.p, d_ge.p, d_gr.p, d_gc.p, nullptr,
         token_rows ? d_rt.p : nullptr, plane_rows, k, k,
         static_cast<uint64_t>(k) * 2u, nullptr));
 
     kernel::Exl3GemmArgs base;
     base.trellis = d_trellis.p;
     base.suh = d_suh.p;
-    base.svh = d_svh.p;
+    base.svh = d_svh.p + svh_offset;
     base.input = d_in.p;
     base.output = d_out.p;
     base.rows = kRowTile;
@@ -825,7 +828,7 @@ bool run_prerot_fuse_modes_case(const char* name, uint32_t k, uint32_t n, uint32
     for (const auto& m : modes) {
         kernel::Exl3GemmArgs cur = base;
         cur.groups = m.groups;
-        cur.pre_rotated_codes = d_codes.p;
+        cur.pre_rotated_codes = d_codes.p + code_offset;
         cur.pre_rotated_scales = d_scales.p;
         HIP_OK(hipMemset(d_out.p, 0xFF, out_bytes));
         HIP_OK(kernel::launch_exl3_mul24_grouped(
@@ -850,7 +853,15 @@ bool run_prerot_fuse_modes_case(const char* name, uint32_t k, uint32_t n, uint32
                     token_rows ? 1 : 0, bad, bad == 0 ? "ok" : "FAIL");
         if (bad != 0) return false;
     }
-    return true;
+    HIP_OK(hipMemset(d_gc.p, 0, sizeof(uint32_t)));
+    HIP_OK(hipMemset(d_out.p, 0xFF, out_bytes));
+    base.groups = 8u;
+    base.pre_rotated_codes = d_codes.p + code_offset;
+    base.pre_rotated_scales = d_scales.p;
+    HIP_OK(kernel::launch_exl3_mul24_grouped(base, 1u, n / 128u, group_count, nullptr));
+    std::vector<uint8_t> empty(out_bytes);
+    HIP_OK(hipMemcpy(empty.data(), d_out.p, out_bytes, hipMemcpyDeviceToHost));
+    return std::all_of(empty.begin(), empty.end(), [](uint8_t v) { return v == 0xFFu; });
 }
 
 }  // namespace
@@ -892,6 +903,8 @@ int main() {
     if (!run_prerot_fuse_modes_case("prerot-sweep-b4-bf16", 256, 512, 4, true, true, seed++)) ++failed;
     if (!run_prerot_fuse_modes_case("prerot-sweep-b4-f32", 384, 1024, 4, false, false, seed++)) ++failed;
     if (!run_prerot_fuse_modes_case("prerot-sweep-b3-bf16", 256, 512, 3, true, true, seed++)) ++failed;
+    if (!run_prerot_fuse_modes_case("prerot-offset-codes", 128, 128, 4, true, true, seed++, 4u)) ++failed;
+    if (!run_prerot_fuse_modes_case("prerot-offset-svh", 128, 128, 4, true, true, seed++, 0u, 1u)) ++failed;
     // Long K selects the paired-stage kernel (8+ K chunks), including an odd chunk count.
     run({"pair-k10-nt1", 2, 1280, 512, 3, {{0, 16}, {0, 16}, {0, 16}, {0, 9}, {1, 2}}, false, false, false});
     run({"pair-k10-nt1-fuse", 2, 1280, 512, 3, {{0, 16}, {0, 16}, {0, 16}, {0, 9}, {1, 2}}, true, true, false});

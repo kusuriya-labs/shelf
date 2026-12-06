@@ -405,10 +405,13 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する。
   既定ではエキスパートあたり平均行数に応じて 2（16 行未満）・4（16〜47 行）・6（48 行以上、1 ブロック
   あたり最大 96 行）を自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数
-  1 または 2（既定 2）を使う。いずれも `SHELF_EXL3_GROUPED_FUSE`（`1 / 2 / 4 / 6 / 8`）で上書きでき、
-  `SHELF_EXL3_GROUPED_NTILES` が出力幅を割り切れない場合は launch を拒否する。
-- loader は expert plane 内の全 expert で marker が `0x00DCD12D` かつ整数 bit rate であることを
-  検査し、それ以外は `Status::unsupported` で拒否する。
+  1 または 2（既定 2）を使う。事前回転で 4 グループ以上を指定した場合、n-tile 数の既定は 1。n-tile 数を
+  2 に固定すると融合は最大 4 グループとなる。高再利用経路には INT8 コードの 16 バイト整列と
+  `svh` の先頭および expert 間ストライドの 8 バイト整列が必要で、それ以外は最大 2 グループの経路を使う。
+  上書き設定は[環境変数一覧](../user/env_vars.md)を参照。
+- loader は各 expert の mul24 marker（`0x00DCD12D`）とビット幅を検査する。GPU の標準レイアウトでは
+  1〜8 の整数ビットと 2.5 / 3.5 / 4.5 ビットに対応し、expert ごとに幅が異なる場合はオフセット表を使う。
+  host offload は均一幅、CPU MoE の N-major レイアウトは均一の 3 または 4 ビットが条件となる。
 
 ## KV quantization
 
