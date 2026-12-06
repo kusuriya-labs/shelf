@@ -1379,11 +1379,10 @@ double kl(const Row& p, const Row& q) {
 }
 
 void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuArena& arena) {
-    const auto loaded = require(models::LoadedModel::load(dir, arena, nullptr));
-    check(loaded.family() == models::ModelFamily::Inkling2, "wrong LoadedModel family");
-    check(loaded.hybrid_config().num_hidden_layers == 48, "logical layer count mismatch");
-    auto e = require(loaded.create_inkling2_executor(arena, 7, nullptr));
-    check(!loaded.create_inkling2_executor(arena, host.config().max_length + 1, nullptr).ok(), "context bound");
+    check(!models::LoadedModel::load(dir, arena, nullptr).ok(), "LoadedModel rejects standalone inkling2 backend");
+    const auto loaded = std::make_shared<ModelWeights>(require(ModelWeights::load(dir, arena, nullptr)));
+    auto e = require(Executor::create(loaded, arena, 7, nullptr));
+    check(!Executor::create(loaded, arena, host.config().max_length + 1, nullptr).ok(), "context bound");
     const std::array<std::uint32_t, 7> tokens{1, 8, 5, 12, 2, 10, 0};
     const auto prefill = std::span(tokens).first(3);
     Oracle oracle(host);
@@ -1399,7 +1398,7 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
     e.reset();
     const auto second = require(e.forward(tokens));
     check(first == second, "reset/chunking changed logits");
-    auto fresh = require(loaded.create_inkling2_executor(arena, tokens.size(), nullptr));
+    auto fresh = require(Executor::create(loaded, arena, tokens.size(), nullptr));
     const auto vocab = host.config().unpadded_vocab;
     check(Row(first.end() - vocab, first.end()) == require(fresh.forward(tokens, Executor::Output::Last)),
           "fresh state/last-only changed logits");
@@ -1434,7 +1433,7 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
 
     std::array<std::uint32_t, 74> longer{};
     for (std::size_t i = 0; i < longer.size(); ++i) longer[i] = (i * 7 + i / 3) % vocab;
-    auto batched = require(loaded.create_inkling2_executor(arena, longer.size(), nullptr));
+    auto batched = require(Executor::create(loaded, arena, longer.size(), nullptr));
     const auto prefix = std::span(longer).first(longer.size() - 1);
     const auto all = require(batched.forward(prefix));
     const auto next = require(batched.forward(std::span(longer).last(1)));
@@ -1462,11 +1461,11 @@ void end_to_end(const std::string& dir, const HostCheckpoint& host, gpu::GpuAren
 }
 
 // decode 経路（実モデル次元のみ有効）の回帰試験。第 0 層が Full Attention の派生チェックポイントでも走る。
-void decode_regressions(const models::LoadedModel& loaded, gpu::GpuArena& arena, const std::array<std::uint32_t, 3>& input) {
+void decode_regressions(const std::shared_ptr<const ModelWeights>& loaded, gpu::GpuArena& arena, const std::array<std::uint32_t, 3>& input) {
     // 別入力の decode 後に reset しても、先頭 token の logits は新規 executor と byte 単位で一致すること。
     // 第 0 層の RMS が Q/K/V すべての入力を再計算しないと、前 token の K/V 入力が残って一致しない。
-    auto used = require(loaded.create_inkling2_executor(arena, 4, nullptr));
-    auto pristine = require(loaded.create_inkling2_executor(arena, 4, nullptr));
+    auto used = require(Executor::create(loaded, arena, 4, nullptr));
+    auto pristine = require(Executor::create(loaded, arena, 4, nullptr));
     check(used.decode_graph() && pristine.decode_graph(), "decode path is unavailable");
     for (const std::uint32_t other : {9u, 150000u, 34182u}) require(used.forward(std::span(&other, 1)));
     used.reset();
@@ -1479,9 +1478,9 @@ void decode_regressions(const models::LoadedModel& loaded, gpu::GpuArena& arena,
 
     // 異なる token ID・位置・reset を挟んで同じ HIP Graph を再生しても、eager 起動と byte 単位で一致すること。
     constexpr std::size_t steps = 12;
-    auto graphed = require(loaded.create_inkling2_executor(arena, steps, nullptr));
+    auto graphed = require(Executor::create(loaded, arena, steps, nullptr));
     setenv("SHELF_INKLING2_GRAPH", "0", 1);
-    auto eager = loaded.create_inkling2_executor(arena, steps, nullptr);
+    auto eager = Executor::create(loaded, arena, steps, nullptr);
     unsetenv("SHELF_INKLING2_GRAPH");
     check(eager.ok(), "eager decode executor");
     check(graphed.decode_graph() && !eager.value().decode_graph(), "decode graph toggle");
@@ -1508,10 +1507,10 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool expect_e
     const auto host = require(HostCheckpoint::open(dir));
     check(host.config().exl3 == expect_exl, "unexpected checkpoint encoding");
     const auto vocab = host.config().unpadded_vocab;
-    const auto loaded = require(models::LoadedModel::load(dir, arena, nullptr));
+    const auto loaded = std::make_shared<ModelWeights>(require(ModelWeights::load(dir, arena, nullptr)));
     const auto input = exl_fixture ? std::array<std::uint32_t, 3>{1, 8, 5}
                                    : std::array<std::uint32_t, 3>{200002, 200004, 34182};
-    auto exec = require(loaded.create_inkling2_executor(arena, input.size(), nullptr));
+    auto exec = require(Executor::create(loaded, arena, input.size(), nullptr));
     const auto first = require(exec.forward(input));
     check(first.size() == input.size() * vocab, "real model vocab size");
     exec.reset();
@@ -1535,9 +1534,9 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool expect_e
         check(!std::equal(first.begin(), first.begin() + vocab, first.begin() + vocab), "stale EXL3 logits");
         if (exec.decode_graph()) {
             setenv("SHELF_INKLING2_GRAPH", "0", 1);
-            auto eager = loaded.create_inkling2_executor(arena, 8, nullptr);
+            auto eager = Executor::create(loaded, arena, 8, nullptr);
             unsetenv("SHELF_INKLING2_GRAPH");
-            auto graphed = require(loaded.create_inkling2_executor(arena, 8, nullptr));
+            auto graphed = require(Executor::create(loaded, arena, 8, nullptr));
             check(eager.ok() && !eager.value().decode_graph() && graphed.decode_graph(), "EXL3 decode graph toggle");
             const std::array<std::uint32_t, 6> ids{1, 8, 5, 200002, 34182, 99999};
             for (const auto id : ids) {
@@ -1554,7 +1553,7 @@ void real_end_to_end(const std::string& dir, gpu::GpuArena& arena, bool expect_e
         return;
     }
     setenv("SHELF_INKLING2_GRAPH", "0", 1);
-    auto eager = loaded.create_inkling2_executor(arena, input.size(), nullptr);
+    auto eager = Executor::create(loaded, arena, input.size(), nullptr);
     unsetenv("SHELF_INKLING2_GRAPH");
     check(eager.ok(), "eager decode executor");
     check(exec.decode_graph() && !eager.value().decode_graph(), "decode graph toggle");

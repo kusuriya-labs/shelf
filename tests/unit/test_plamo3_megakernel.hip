@@ -1,4 +1,4 @@
-#include <shelf/inference/execution/plamo3_megakernel.h>
+#include <shelf/models/plamo3/model/megakernel_dispatch.h>
 #include <shelf/kernels/fused/exl3/producer_rotate.h>
 #include <shelf/kernels/fused/plamo3/megakernel.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
@@ -109,9 +109,9 @@ struct Reference {
         g.scale_stride_bytes = w.cols / 128u * sizeof(float);
         g.p[0].n = g.p[0].out_stride = w.rows;
         g.p[0].splits = l.splits[op];
-        g.p[0].trellis = static_cast<const uint16_t*>(w.codes);
-        g.p[0].suh = static_cast<const uint16_t*>(w.exl3_suh);
-        g.p[0].svh = static_cast<const uint16_t*>(w.exl3_svh);
+        g.p[0].trellis = static_cast<const uint16_t*>(w.payload.exl3.codes);
+        g.p[0].suh = static_cast<const uint16_t*>(w.payload.exl3.suh);
+        g.p[0].svh = static_cast<const uint16_t*>(w.payload.exl3.svh);
         g.p[0].codes = codes;
         g.p[0].scales = scales;
         g.p[0].yprime = accum;
@@ -223,9 +223,11 @@ int main() {
             std::vector<uint16_t> suh(weight.cols), svh(weight.rows);
             std::generate(suh.begin(), suh.end(), [&] { return rng() & 1u ? 0x3c00u : 0xbc00u; });
             std::generate(svh.begin(), svh.end(), [&] { return 0x2200u + rng() % 1024u; });
-            weight.codes = d.upload(trellis);
-            weight.exl3_suh = d.upload(suh);
-            weight.exl3_svh = d.upload(svh);
+            weight.format = quantization::WeightFormat::Exl3Mul24;
+            weight.compute = quantization::ComputePolicy::Int8AccumI32;
+            weight.payload.exl3.codes = d.upload(trellis);
+            weight.payload.exl3.suh = d.upload(suh);
+            weight.payload.exl3.svh = d.upload(svh);
             weights.push_back(weight);
         }
     }
@@ -311,18 +313,18 @@ int main() {
     ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 1u;
     ctx.spec.max_visible_tokens = kPlamo3MaxVisible;
     check(setenv("SHELF_PLAMO3_MEGAKERNEL", "0", 1) == 0, "disable candidate");
-    check(!execution::plamo3_megakernel_eligible(ctx), "disabled fallback");
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "disabled fallback");
     check(setenv("SHELF_PLAMO3_MEGAKERNEL", "1", 1) == 0, "enable candidate");
-    check(execution::plamo3_megakernel_eligible(ctx), "BF16 at window boundary");
+    check(plamo3::plamo3_megakernel_eligible(ctx), "BF16 at window boundary");
     ctx.num_prefill_requests = 1;
-    check(!execution::plamo3_megakernel_eligible(ctx), "prefill fallback");
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "prefill fallback");
     ctx.num_prefill_requests = 0;
     ++ctx.spec.max_visible_tokens;
-    check(!execution::plamo3_megakernel_eligible(ctx), "beyond window fallback");
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "beyond window fallback");
     --ctx.spec.max_visible_tokens;
     for (auto dtype : {KVCacheDType::FP8_E4M3, KVCacheDType::ROTG4}) {
         ctx.model_state.kv_dtype = static_cast<uint32_t>(dtype);
-        check(!execution::plamo3_megakernel_eligible(ctx), "quantized KV fallback");
+        check(!plamo3::plamo3_megakernel_eligible(ctx), "quantized KV fallback");
     }
     check(hipStreamDestroy(stream));
     std::puts("PLaMo-3 persistent decode: hidden and KV bit-exact");

@@ -1,5 +1,7 @@
 #pragma once
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/quantization/weight_format.h>
+#include <shelf/weights/matrix_weight.h>
 #include <shelf/core/status.h>
 #include <shelf/runtime/program/kernel_id.h>
 #include <shelf/runtime/program/workspace_layout.h>
@@ -10,65 +12,81 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace shelf::runtime {
+
+class IProgramPass;
 
 constexpr uint32_t kMaxIoSlots = 6;
 constexpr uint32_t kNoWeight = 0xFFFFFFFFu;
 constexpr uint32_t kNoParameter = 0xFFFFFFFFu;
 constexpr uint32_t kNoWorkspace = 0xFFFFFFFFu;
 
+enum Exl3LayoutFlags : uint8_t {
+    kExl3LayoutNone = 0u,
+    kExl3LayoutLinearDense2b = 1u << 0u,
+    kExl3LayoutSplit4 = 1u << 1u,
+};
+
+constexpr size_t kWeightPayloadBytes =
+    sizeof(weights::Bf16PayloadView) > sizeof(weights::BlockQuantPayloadView)
+        ? (sizeof(weights::Bf16PayloadView) > sizeof(weights::Exl3PayloadView)
+               ? sizeof(weights::Bf16PayloadView)
+               : sizeof(weights::Exl3PayloadView))
+        : (sizeof(weights::BlockQuantPayloadView) > sizeof(weights::Exl3PayloadView)
+               ? sizeof(weights::BlockQuantPayloadView)
+               : sizeof(weights::Exl3PayloadView));
+
+union WeightPayloadView {
+    uint8_t zero_bytes[kWeightPayloadBytes]{};
+    weights::Bf16PayloadView bf16;
+    weights::BlockQuantPayloadView block;
+    weights::Exl3PayloadView exl3;
+};
+
 struct WeightSlot {
+    quantization::WeightFormat format = quantization::WeightFormat::Bf16;
+    quantization::ComputePolicy compute = quantization::ComputePolicy::Default;
+    weights::ResidencyKind residency = weights::ResidencyKind::DeviceVram;
     uint32_t rows = 0;
     uint32_t cols = 0;
-    const void* device_ptr = nullptr;
-    uint64_t bytes = 0;
     uint32_t k_padded = 0;
-    uint8_t encoding = 0;
-    uint8_t compute_spec = 0;
-    const void* codes = nullptr;
-    const void* scales = nullptr;
-    const void* row_ref = nullptr;
-    bool row_ref_exact = false;
-    uint32_t storage_scale_stride_bytes = 0;
-    const void* compute_codes = nullptr;
-    const void* compute_scales_bf16 = nullptr;
-    const void* exl3_suh = nullptr;
-    const void* exl3_svh = nullptr;
-    const void* exl3_marker = nullptr;
-    uint32_t exl3_ka = 0;
-    uint8_t exl3_half = 0;
-    uint32_t codes_row_stride_bytes = 0;
-    uint32_t scale_row_stride_bytes = 0;
-    uint32_t weight_scale_group = 0;
-    bool preshuffled = false;
-    bool cpu_moe_nmajor = false;
-    // Rank-3 expert planes. experts == 1 is the 2D path; when experts > 1, rows / cols /
-    // k_padded and the row strides describe ONE expert and the batch strides separate the
-    // experts inside one arena allocation. row_ref is then a [experts][rows] byte plane
-    // with row stride 1, so its batch stride is experts * rows.
     uint32_t experts = 1;
-    uint64_t codes_batch_stride_bytes = 0;
-    uint64_t scales_batch_stride_bytes = 0;
-    uint64_t exl3_suh_batch_stride_bytes = 0;
-    uint64_t exl3_svh_batch_stride_bytes = 0;
-    uint64_t exl3_marker_batch_stride_bytes = 0;
     uint32_t output_col_offset = 0;
     uint32_t output_col_total = 0;
-    // First vocabulary row this table can serve. Set with vocab_sharded for a
-    // vocabulary-sharded embedding; the lookup zero-fills tokens outside
-    // [offset, offset + rows) so the ranks can sum their rows back.
     uint32_t vocab_offset = 0;
     bool vocab_sharded = false;
-    bool plamo_exl3_split4 = false;
-    bool plamo_exl3_linear = false;
+    uint8_t exl3_layout_flags = kExl3LayoutNone;
     ValueDType payload_dtype = ValueDType::BF16;
+    WeightPayloadView payload{};
 
+#if defined(__HIPCC__)
+    __host__ __device__
+#endif
+    bool has_exl3_linear_dense2b() const noexcept {
+        return (exl3_layout_flags & kExl3LayoutLinearDense2b) != 0u;
+    }
+
+#if defined(__HIPCC__)
+    __host__ __device__
+#endif
+    bool has_exl3_split4() const noexcept {
+        return (exl3_layout_flags & kExl3LayoutSplit4) != 0u;
+    }
+
+#if defined(__HIPCC__)
+    __host__ __device__
+#endif
     const ::shelf::quantization::exl3::RateBlock* exl3_rate_blocks() const noexcept {
-        return static_cast<const ::shelf::quantization::exl3::RateBlock*>(compute_codes);
+        return format == quantization::WeightFormat::Exl3Mul24
+            ? static_cast<const ::shelf::quantization::exl3::RateBlock*>(payload.exl3.rate_blocks)
+            : nullptr;
     }
 };
+
+static_assert(std::is_trivially_copyable_v<WeightSlot>);
 
 struct WeightTableView {
     const WeightSlot* slots = nullptr;
@@ -87,6 +105,17 @@ struct StaticParameterSlot {
 struct StaticParameterTableView {
     const StaticParameterSlot* slots = nullptr;
     size_t count = 0;
+};
+
+enum class DispatchFusionKind : uint8_t {
+    NONE = 0,
+    SWIGLU_FP8_QUANT = 1,
+    RMS_NORM_FP8_QUANT = 2,
+    RESIDUAL_RMS_NORM_FP8_QUANT = 3,
+    SWIGLU_MXFP4_QUANT = 4,
+    RMS_NORM_MXFP4_QUANT = 5,
+    RESIDUAL_RMS_NORM_MXFP4_QUANT = 6,
+    SILU_FP8_QUANT = 7,
 };
 
 struct DispatchBinding {
@@ -112,18 +141,15 @@ struct DispatchBinding {
     uint32_t activation_max_rows = 0;
     uint32_t activation_code_stride = 0;
     uint32_t activation_scale_stride = 0;
-    // Plan scratch for a routing round: a workspace range laid out by MoePlanScratch. The
-    // three geometry fields are what the layout was built for, so a consumer rebuilds the
-    // same offsets rather than carrying its own copy of them.
     uint32_t scratch_slot = kNoWorkspace;
     uint32_t scratch_tokens = 0;
     uint32_t scratch_experts = 0;
     uint32_t scratch_top_k = 0;
-    // On MOE_ROUTER only: the logits' expert count and the first expert this device owns. The
-    // plan scratch covers the owned range, so with a split these differ from scratch_experts.
-    // Zero logit_experts means the logits are as wide as the scratch is deep.
     uint32_t scratch_logit_experts = 0;
     uint32_t scratch_expert_begin = 0;
+    DispatchFusionKind prematched_fusion = DispatchFusionKind::NONE;
+    uint8_t prematched_fusion_span = 0;
+    bool prematched_fusion_validated = false;
 };
 
 enum class ValueStorage : uint8_t {
@@ -166,9 +192,8 @@ struct Program {
     uint32_t parameter_slot_count = 0;
     uint32_t external_input_count = 0;
     uint32_t external_output_count = 0;
-    // The workspace range holding the routing plan, or kNoWorkspace. The router accumulates
-    // into it, so the executor zeroes it before a program runs.
     uint32_t plan_scratch_slot = kNoWorkspace;
+    uint64_t layout_fingerprint = 0;
 
     Status validate() const;
 
@@ -193,6 +218,7 @@ struct ProgramBuildOptions {
     bool no_workspace_reuse = false;
     uint32_t max_token_rows = 0;
     uint32_t max_output_rows = 0;
+    const std::vector<const IProgramPass*>* custom_passes = nullptr;
 };
 
 Result<Program> build_program(

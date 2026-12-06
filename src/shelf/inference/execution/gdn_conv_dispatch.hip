@@ -1,5 +1,6 @@
 #include <shelf/inference/execution/gdn_conv_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/state/state_spec.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/kernels/optimized/gdn/conv1d.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
@@ -54,7 +55,10 @@ Result<PhysicalResolveStatus> resolve_gdn_conv1d_physical(
         return PhysicalResolveStatus::NotApplicable;
     const uint32_t state_index = sb->state_index;
 
-    const ::shelf::state::GdnStatePoolDeviceView& gdn = ctx.model_state.gdn;
+    const auto* gdn_table_view = ctx.state_views.device_view_as<::shelf::state::GdnStatePoolDeviceView>(
+        ::shelf::state::kStateIdGdn);
+    const ::shelf::state::GdnStatePoolDeviceView& gdn =
+        gdn_table_view != nullptr ? *gdn_table_view : ctx.model_state.gdn;
     if (gdn.conv_base == nullptr || gdn.num_gdn_states == 0u ||
         gdn.max_sequences == 0u || gdn.conv_dim == 0u || gdn.conv_history != 3u)
         return PhysicalResolveStatus::NotApplicable;

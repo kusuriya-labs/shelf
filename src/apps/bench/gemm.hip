@@ -242,9 +242,9 @@ bool setup_correctness_bf16(const Bf16Weights& w, const shelf::bf16_t* d_input, 
     slot.rows = n;
     slot.cols = k;
     slot.k_padded = k;
-    slot.device_ptr = w.d_weight;
-    slot.encoding = 0u;
-    slot.compute_spec = 0u;
+    slot.format = ::shelf::quantization::WeightFormat::Bf16;
+    slot.compute = ::shelf::quantization::ComputePolicy::Bf16AccumF32;
+    slot.payload.bf16.data = w.d_weight;
 
     if (hipMalloc(&env.weight_slot_dev, sizeof(::shelf::runtime::WeightSlot)) != hipSuccess) return false;
     if (hipMemcpy(env.weight_slot_dev, &slot, sizeof(::shelf::runtime::WeightSlot), hipMemcpyHostToDevice) != hipSuccess)
@@ -317,20 +317,21 @@ bool setup_correctness_fp8(const void* d_codes, const void* d_scales,
     slot.rows = n;
     slot.cols = k;
     slot.k_padded = kp;
-    slot.encoding = 1u;
-    slot.compute_spec = 0u;
-    slot.codes = d_codes;
-    slot.scales = d_scales;
-    slot.storage_scale_stride_bytes = (kp / 128u) * 4u;
-    slot.weight_scale_group = 128u;
+    slot.format = ::shelf::quantization::WeightFormat::Fp8Block128;
+    slot.compute = ::shelf::quantization::ComputePolicy::W8A8AccumF32;
+    slot.payload.block = {};
+    slot.payload.block.codes = d_codes;
+    slot.payload.block.scales = d_scales;
+    slot.payload.block.storage_scale_stride_bytes = (kp / 128u) * 4u;
+    slot.payload.block.weight_scale_group = 128u;
     if (mxfp4) {
-        slot.encoding = 3u;
-        slot.compute_spec = 2u;
-        slot.weight_scale_group = 32u;
-        slot.codes_row_stride_bytes = (kp >> 5) * 256u;
-        slot.scale_row_stride_bytes = kp >> 5;
-        slot.storage_scale_stride_bytes = kp >> 5;
-        slot.preshuffled = true;
+        slot.format = ::shelf::quantization::WeightFormat::Mxfp4G32;
+        slot.compute = ::shelf::quantization::ComputePolicy::W4A8AccumF32;
+        slot.payload.block.weight_scale_group = 32u;
+        slot.payload.block.codes_row_stride_bytes = (kp >> 5) * 256u;
+        slot.payload.block.scale_row_stride_bytes = kp >> 5;
+        slot.payload.block.storage_scale_stride_bytes = kp >> 5;
+        slot.payload.block.preshuffled = true;
     }
 
     if (hipMalloc(&env.weight_slot_dev, sizeof(::shelf::runtime::WeightSlot)) != hipSuccess) return false;

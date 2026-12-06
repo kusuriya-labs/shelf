@@ -1,5 +1,6 @@
 #include <shelf/inference/execution/gdn_recurrence_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/state/state_spec.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
@@ -68,7 +69,10 @@ Result<GdnRecurrenceResolvedArgs> resolve_gdn_recurrence_args(
     if (!out_res.ok()) return out_res.status();
     const HostResolvedValue out = out_res.value();
 
-    const ::shelf::state::GdnStatePoolDeviceView& gdn = ctx.model_state.gdn;
+    const auto* gdn_table_view = ctx.state_views.device_view_as<::shelf::state::GdnStatePoolDeviceView>(
+        ::shelf::state::kStateIdGdn);
+    const ::shelf::state::GdnStatePoolDeviceView& gdn =
+        gdn_table_view != nullptr ? *gdn_table_view : ctx.model_state.gdn;
     if (gdn.recurrent_base == nullptr)
         return Status::invalid_state("gdn-recurrence: recurrent_base null", __FILE__, __LINE__);
     if (state_index >= gdn.num_gdn_states)

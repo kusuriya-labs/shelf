@@ -1,4 +1,4 @@
-#include <shelf/inference/execution/plamo3_megakernel.h>
+#include <shelf/models/plamo3/model/megakernel_dispatch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/fused/plamo3/megakernel.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
@@ -9,7 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace shelf::execution {
+namespace shelf::plamo3 {
+using namespace execution;
 namespace {
 
 using namespace runtime;
@@ -78,16 +79,17 @@ bool layer_args(const Program& program, const DispatchBinding* op, const HostExe
         const auto& p = op[kLinearOps[j]];
         if (p.weight_index >= ctx.weight_count) return false;
         const auto& w = ctx.weights[p.weight_index];
-        if (w.encoding != 4u || !w.plamo_exl3_linear || w.device_ptr || !w.codes || !w.exl3_suh ||
-            !w.exl3_svh || w.exl3_half || w.preshuffled || w.experts != 1u || w.output_col_total ||
+        if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+            !w.has_exl3_linear_dense2b() || !w.payload.exl3.codes || !w.payload.exl3.suh ||
+            !w.payload.exl3.svh || w.payload.exl3.half_rate || w.experts != 1u || w.output_col_total ||
             w.output_col_offset || w.rows != kLinearN[j] || w.cols != kLinearK[j] ||
-            w.k_padded != w.cols || (w.exl3_ka != 4u && w.exl3_ka != 5u))
+            w.k_padded != w.cols || (w.payload.exl3.ka != 4u && w.payload.exl3.ka != 5u))
             return false;
         dst.weights[j] = p.weight_index;
-        dst.bits[j] = static_cast<uint8_t>(w.exl3_ka);
+        dst.bits[j] = static_cast<uint8_t>(w.payload.exl3.ka);
         const auto scratch = static_cast<uint32_t>(std::min<uint64_t>(
             ctx.exl3_accum_bytes / (uint64_t(w.rows) * sizeof(float)), UINT32_MAX));
-        dst.splits[j] = static_cast<uint8_t>(exl3_mul24_gemm_splits(1, w.rows, w.cols, scratch, w.exl3_ka));
+        dst.splits[j] = static_cast<uint8_t>(exl3_mul24_gemm_splits(1, w.rows, w.cols, scratch, w.payload.exl3.ka));
     }
     if (op[6].flags != 1u || op[7].flags != 1u || op[6].group_size != 128u ||
         op[7].group_size != 128u || op[6].rotary_dim != 128u || op[7].rotary_dim != 128u ||

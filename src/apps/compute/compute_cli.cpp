@@ -26,21 +26,7 @@ bool parse_uint(const char* s, unsigned long& out) {
     return end != s && *end == '\0';
 }
 
-void apply_env_u32(const char* name, unsigned long value) {
-    char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), "%lu", value);
-    setenv(name, buffer, 1);
-}
 
-void apply_env_double(const char* name, double value) {
-    char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), "%g", value);
-    setenv(name, buffer, 1);
-}
-
-void apply_env_string(const char* name, const char* value) {
-    setenv(name, value, 1);
-}
 
 bool parse_float(const char* s, float& out) {
     if (s == nullptr || *s == '\0') return false;
@@ -523,121 +509,121 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         } else if (std::strcmp(argv[i], "--serve-stdio") == 0) {
             serve_stdio = true;
         } else if (std::strcmp(argv[i], "--moe-cpu") == 0) {
-            apply_env_u32("SHELF_MOE_CPU", 1);
+            opt.tuning.moe_cpu = true;
         } else if (std::strcmp(argv[i], "--moe-host-experts") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value)) {
                 fprintf(stderr, "bad --moe-host-experts\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_MOE_HOST_EXPERTS", value);
+            opt.tuning.moe_host_experts = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--moe-cache-swap-budget") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value)) {
                 fprintf(stderr, "bad --moe-cache-swap-budget\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_MOE_CACHE_SWAP_BUDGET", value);
+            opt.tuning.moe_cache.swap_budget = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--moe-cache-min-gain") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value)) {
                 fprintf(stderr, "bad --moe-cache-min-gain\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_MOE_CACHE_MIN_GAIN", value);
+            opt.tuning.moe_cache.min_gain = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--moe-cache-rebalance-steps") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value)) {
                 fprintf(stderr, "bad --moe-cache-rebalance-steps\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_MOE_CACHE_REBALANCE_STEPS", value);
+            opt.tuning.moe_cache.rebalance_steps = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--moe-cache-rebalance-routes") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value)) {
                 fprintf(stderr, "bad --moe-cache-rebalance-routes\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_MOE_CACHE_REBALANCE_ROUTES", value);
+            opt.tuning.moe_cache.rebalance_routes = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--moe-cache-oracle") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value > 1u) {
                 fprintf(stderr, "bad --moe-cache-oracle (expected 0 or 1)\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_MOE_CACHE_ORACLE", value);
+            opt.tuning.moe_cache.oracle = value != 0u;
         } else if (std::strcmp(argv[i], "--moe-cache-decay") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value == 0u) {
                 fprintf(stderr, "bad --moe-cache-decay\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_MOE_CACHE_DECAY", value);
+            opt.tuning.moe_cache.decay = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--moe-cache-log-interval") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value == 0u) {
                 fprintf(stderr, "bad --moe-cache-log-interval\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_MOE_CACHE_LOG_INTERVAL", value);
+            opt.tuning.moe_cache.log_interval = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--ple-hot-cache-gib") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value)) {
                 fprintf(stderr, "bad --ple-hot-cache-gib (expected a non-negative integer)\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_PLE_HOT_CACHE_GIB", value);
+            opt.tuning.ple_hot_cache_gib = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--lm-head-int8") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value > 1u) {
                 fprintf(stderr, "bad --lm-head-int8 (expected 0 or 1)\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_LM_HEAD_INT8", value);
+            opt.tuning.lm_head_int8 = value != 0u;
         } else if (std::strcmp(argv[i], "--pcie-frac") == 0 && i + 1 < argc) {
             float value = 0.0f;
             if (!parse_float(argv[++i], value) || value <= 0.0f || value > 1.0f) {
                 fprintf(stderr, "bad --pcie-frac (expected 0 < F <= 1)\n");
                 return kComputeParseError;
             }
-            apply_env_double("SHELF_PCIE_FRAC", value);
+            opt.tuning.pcie_frac = static_cast<double>(value);
         } else if (std::strcmp(argv[i], "--pcie-gbps") == 0 && i + 1 < argc) {
             float value = 0.0f;
             if (!parse_float(argv[++i], value) || value <= 0.0f) {
                 fprintf(stderr, "bad --pcie-gbps\n");
                 return kComputeParseError;
             }
-            apply_env_double("SHELF_PCIE_GBPS", value);
+            opt.tuning.pcie_gbps = static_cast<double>(value);
         } else if (std::strcmp(argv[i], "--ple-prefetch") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value > 1u) {
                 fprintf(stderr, "bad --ple-prefetch (expected 0 or 1)\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_PLE_PREFETCH", value);
+            opt.tuning.ple_prefetch = value != 0u;
         } else if (std::strcmp(argv[i], "--ple-prefault") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value > 1u) {
                 fprintf(stderr, "bad --ple-prefault (expected 0 or 1)\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_PLE_PREFAULT", value);
+            opt.tuning.ple_prefault = value != 0u;
         } else if (std::strcmp(argv[i], "--dflash2-prefill-rows") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value == 0u) {
                 fprintf(stderr, "bad --dflash2-prefill-rows\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_DFLASH2_PREFILL_ROWS", value);
+            opt.tuning.dflash2_prefill_rows = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--dflash2-radix-topn") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value == 0u) {
                 fprintf(stderr, "bad --dflash2-radix-topn\n");
                 return kComputeParseError;
             }
-            apply_env_u32("SHELF_DFLASH2_RADIX_TOPN", value);
+            opt.tuning.dflash2_radix_topn = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--tp-transport") == 0 && i + 1 < argc) {
-            setenv("SHELF_TP_TRANSPORT", argv[++i], 1);
+            opt.tuning.tp_transport = argv[++i];
         } else if (std::strcmp(argv[i], "--loop-adapter") == 0 && i + 1 < argc) {
             opt.loop_adapter = argv[++i];
         } else if (std::strcmp(argv[i], "--loop-depth") == 0 && i + 1 < argc) {

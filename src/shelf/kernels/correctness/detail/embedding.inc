@@ -15,10 +15,10 @@ __device__ __forceinline__ ProgramStatus exec_embedding(
     const WeightSlot we = wtable[b.weight_index];
     const uint32_t hidden = out.features;
     const uint32_t rows = value_rows(env, out);
-    if (we.encoding == 0u) {
-        if (we.device_ptr == nullptr)
+    if (we.format == ::shelf::quantization::WeightFormat::Bf16) {
+        if (we.payload.bf16.data == nullptr)
             return ProgramStatus::INVALID_BINDING;
-        const bf16* table = static_cast<const bf16*>(we.device_ptr);
+        const bf16* table = static_cast<const bf16*>(we.payload.bf16.data);
         for (size_t idx = global_tid(env); idx < static_cast<size_t>(rows) * hidden;
              idx += global_stride(env)) {
             const uint32_t m = static_cast<uint32_t>(idx / hidden);
@@ -30,12 +30,12 @@ __device__ __forceinline__ ProgramStatus exec_embedding(
         }
         return ProgramStatus::COMPLETE;
     }
-    if (we.encoding == 6u) {
-        if (we.codes == nullptr || we.scales == nullptr || (hidden & 31u) != 0u ||
-            we.cols != hidden || we.rows == 0u)
+    if (we.format == ::shelf::quantization::WeightFormat::Int8W32) {
+        if (we.payload.block.codes == nullptr || we.payload.block.scales == nullptr ||
+            (hidden & 31u) != 0u || we.cols != hidden || we.rows == 0u)
             return ProgramStatus::INVALID_BINDING;
-        const int8_t* codes = static_cast<const int8_t*>(we.codes);
-        const fp16_t* scales = static_cast<const fp16_t*>(we.scales);
+        const int8_t* codes = static_cast<const int8_t*>(we.payload.block.codes);
+        const fp16_t* scales = static_cast<const fp16_t*>(we.payload.block.scales);
         const uint32_t blocks = hidden >> 5;
         const uint32_t first = we.vocab_offset;
         const uint32_t last = first + we.rows;

@@ -31,21 +31,20 @@ rt::WeightSlot mxfp4_matrix(std::uint32_t rows, std::uint32_t cols, std::uint32_
     s.rows = rows;
     s.cols = cols;
     s.k_padded = cols;
-    s.encoding = static_cast<std::uint8_t>(shelf::weights::MatrixEncoding::Mxfp4);
-    s.compute_spec = static_cast<std::uint8_t>(
-        shelf::quantization::ComputeSpecId::MXFP4_W4A8_F32_BF16);
-    s.codes = reinterpret_cast<const void*>(0x1000);
-    s.scales = reinterpret_cast<const void*>(0x2000);
-    s.row_ref = reinterpret_cast<const void*>(0x3000);
-    s.codes_row_stride_bytes = (cols / 32u) * 256u;
-    s.scale_row_stride_bytes = cols / 32u;
-    s.weight_scale_group = 32u;
-    s.preshuffled = true;
+    s.format = shelf::quantization::WeightFormat::Mxfp4G32;
+    s.compute = shelf::quantization::ComputePolicy::W4A8AccumF32;
+    s.payload.block.codes = reinterpret_cast<const void*>(0x1000);
+    s.payload.block.scales = reinterpret_cast<const void*>(0x2000);
+    s.payload.block.row_ref = reinterpret_cast<const void*>(0x3000);
+    s.payload.block.codes_row_stride_bytes = (cols / 32u) * 256u;
+    s.payload.block.scale_row_stride_bytes = cols / 32u;
+    s.payload.block.weight_scale_group = 32u;
+    s.payload.block.preshuffled = true;
     s.experts = experts;
     if (experts != 0u) {
-        s.codes_batch_stride_bytes =
+        s.payload.block.codes_batch_stride_bytes =
             (static_cast<std::uint64_t>(rows) / 16u) * (cols / 32u) * 256u;
-        s.scales_batch_stride_bytes = static_cast<std::uint64_t>(rows) * (cols / 32u);
+        s.payload.block.scales_batch_stride_bytes = static_cast<std::uint64_t>(rows) * (cols / 32u);
     }
     return s;
 }

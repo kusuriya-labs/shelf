@@ -2,6 +2,7 @@
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/core/status.h>
 #include <shelf/quantization/quant_format.h>
+#include <shelf/quantization/weight_format.h>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -38,6 +39,30 @@ enum class QuantizedEncoding : uint8_t {
     Fp8PerChannel = 10,
     Int8W32 = 11,
 };
+
+inline constexpr WeightFormat to_weight_format(QuantizedEncoding enc) noexcept {
+    switch (enc) {
+        case QuantizedEncoding::Bf16: return WeightFormat::Bf16;
+        case QuantizedEncoding::Fp8: return WeightFormat::Fp8Block128;
+        case QuantizedEncoding::Fp8PerChannel: return WeightFormat::Fp8PerChannel;
+        case QuantizedEncoding::Mxfp4: return WeightFormat::Mxfp4G32;
+        case QuantizedEncoding::Exl3: return WeightFormat::Exl3Mul24;
+        case QuantizedEncoding::Int8W32: return WeightFormat::Int8W32;
+    }
+    return WeightFormat::Bf16;
+}
+
+inline constexpr QuantizedEncoding from_weight_format(WeightFormat fmt) noexcept {
+    switch (fmt) {
+        case WeightFormat::Bf16: return QuantizedEncoding::Bf16;
+        case WeightFormat::Fp8Block128: return QuantizedEncoding::Fp8;
+        case WeightFormat::Fp8PerChannel: return QuantizedEncoding::Fp8PerChannel;
+        case WeightFormat::Mxfp4G32: return QuantizedEncoding::Mxfp4;
+        case WeightFormat::Exl3Mul24: return QuantizedEncoding::Exl3;
+        case WeightFormat::Int8W32: return QuantizedEncoding::Int8W32;
+    }
+    return QuantizedEncoding::Bf16;
+}
 
 struct QuantizedTensorRef {
     std::string tensor;

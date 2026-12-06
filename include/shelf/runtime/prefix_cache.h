@@ -9,6 +9,7 @@
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/state_pool.h>
 #include <shelf/runtime/kv_tier_adapter.h>
 #include <hip/hip_runtime.h>
 
@@ -139,6 +140,7 @@ struct PrefixCacheRankContext {
     int device = 0;
     ::shelf::state::QsaKeyStatePool* active_qsa = nullptr;
     ::shelf::state::PleConvStatePool* active_ple_conv = nullptr;
+    ::shelf::state::StatePoolSet* state_pools = nullptr;
 };
 
 class FamilyPrefixState;
@@ -152,6 +154,7 @@ struct PrefixStateBindings {
     bool model_uses_ple_conv = false;
     bool needs_history_restore = false;
     uint64_t execution_tag = 0;
+    ::shelf::state::StatePoolSet* state_pools = nullptr;
 };
 
 Result<PrefixStateBindings> make_prefix_state_bindings(const Executor& executor);
@@ -186,6 +189,8 @@ class PrefixCache {
     uint32_t page_tokens() const noexcept { return page_tokens_; }
 
     uint32_t capture_slots() const noexcept;
+
+    ::shelf::state::StatePoolSet* capture_state_pools(uint32_t rank) noexcept;
 
     Status capture_pools(
         uint32_t rank,

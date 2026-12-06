@@ -45,33 +45,35 @@ rt::PrimitiveGraph make_linear_graph(uint32_t out_features, uint32_t k) {
     return g;
 }
 
-rt::WeightSlot make_slot(uint8_t encoding, uint8_t compute_spec, uint32_t rows, uint32_t k,
+rt::WeightSlot make_slot(shelf::quantization::WeightFormat format,
+                          shelf::quantization::ComputePolicy compute, uint32_t rows, uint32_t k,
                           uint32_t k_padded, uint32_t scale_group, uint32_t scale_stride,
                           uint32_t codes_stride) {
-    rt::WeightSlot s;
+    rt::WeightSlot s{};
     s.rows = rows;
     s.cols = k;
     s.k_padded = k_padded;
-    s.encoding = encoding;
-    s.compute_spec = compute_spec;
-    s.codes = reinterpret_cast<const void*>(0x1000);
-    s.scales = reinterpret_cast<const void*>(0x2000);
-    s.storage_scale_stride_bytes = scale_stride;
-    s.weight_scale_group = scale_group;
-    s.codes_row_stride_bytes = codes_stride;
-    s.preshuffled = true;
+    s.format = format;
+    s.compute = compute;
+    s.payload.block.codes = reinterpret_cast<const void*>(0x1000);
+    s.payload.block.scales = reinterpret_cast<const void*>(0x2000);
+    s.payload.block.storage_scale_stride_bytes = scale_stride;
+    s.payload.block.weight_scale_group = scale_group;
+    s.payload.block.codes_row_stride_bytes = codes_stride;
+    s.payload.block.preshuffled = true;
     return s;
 }
 
-void run_case(uint8_t encoding, uint8_t compute_spec, uint32_t scale_group, uint32_t scale_stride,
-              uint32_t codes_stride, rt::KernelId expect_kernel, uint32_t expect_act_kp,
-              rt::KernelId expect_act_kernel, const char* tag) {
+void run_case(shelf::quantization::WeightFormat format,
+              shelf::quantization::ComputePolicy compute, uint32_t scale_group,
+              uint32_t scale_stride, uint32_t codes_stride, rt::KernelId expect_kernel,
+              uint32_t expect_act_kp, rt::KernelId expect_act_kernel, const char* tag) {
     constexpr uint32_t kOut = 1024;
     constexpr uint32_t kK = 2560;
     const uint32_t kp = kK;
 
     rt::PrimitiveGraph g = make_linear_graph(kOut, kK);
-    rt::WeightSlot slot = make_slot(encoding, compute_spec, kOut, kK, kp, scale_group,
+    rt::WeightSlot slot = make_slot(format, compute, kOut, kK, kp, scale_group,
                                      scale_stride, codes_stride);
     rt::WeightTableView table;
     table.slots = &slot;
@@ -90,7 +92,7 @@ void run_case(uint8_t encoding, uint8_t compute_spec, uint32_t scale_group, uint
     if (p.dispatches.size() != 2u) return;
     const auto& lin = p.dispatches[1];
     check(lin.kernel_id == expect_kernel, std::string(tag) + ": linear kernel id");
-    check(lin.compute_spec == compute_spec, std::string(tag) + ": compute spec");
+    check(lin.compute_spec == static_cast<uint32_t>(compute), std::string(tag) + ": compute spec");
     check(lin.activation_kp == expect_act_kp, std::string(tag) + ": activation k_padded");
     check(p.dispatches[0].kernel_id == expect_act_kernel,
           std::string(tag) + ": activation quantize kind");
@@ -99,18 +101,19 @@ void run_case(uint8_t encoding, uint8_t compute_spec, uint32_t scale_group, uint
 }  // namespace
 
 int main() {
-    run_case(1u, static_cast<uint8_t>(::shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16), 128u, (2560u / 128u) * 4u, (2560u / 32u) * 512u,
-             rt::KernelId::LINEAR_FP8_FINEGRAINED, 2560u,
+    run_case(::shelf::quantization::WeightFormat::Fp8Block128,
+             ::shelf::quantization::ComputePolicy::W8A8AccumF32, 128u, (2560u / 128u) * 4u,
+             (2560u / 32u) * 512u, rt::KernelId::LINEAR_FP8_FINEGRAINED, 2560u,
              rt::KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED, "fp8");
-    // MXFP4 W4A8 produces the activation plane in the row-reference folded form and
-    // the linear consumer must be told, through the binding flag, to read it that way.
-    run_case(3u, static_cast<uint8_t>(::shelf::quantization::ComputeSpecId::MXFP4_W4A8_F32_BF16), 32u, (2560u / 32u), (2560u / 2u),
+    run_case(::shelf::quantization::WeightFormat::Mxfp4G32,
+             ::shelf::quantization::ComputePolicy::W4A8AccumF32, 32u, (2560u / 32u), (2560u / 2u),
              rt::KernelId::LINEAR_MXFP4_W4A8, 2560u,
              rt::KernelId::ACTIVATION_QUANTIZE_MXFP4_ROWREF, "mxfp4");
-    // K that is not a multiple of 128 must still pad the FP8 activation to 128.
     {
         rt::PrimitiveGraph g = make_linear_graph(1024u, 2500u);
-        rt::WeightSlot slot = make_slot(1u, static_cast<uint8_t>(::shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16), 1024u, 2500u, 2560u, 128u,
+        rt::WeightSlot slot = make_slot(::shelf::quantization::WeightFormat::Fp8Block128,
+                                         ::shelf::quantization::ComputePolicy::W8A8AccumF32,
+                                         1024u, 2500u, 2560u, 128u,
                                          (2560u / 128u) * 4u, (2560u / 32u) * 512u);
         rt::WeightTableView table;
         table.slots = &slot;

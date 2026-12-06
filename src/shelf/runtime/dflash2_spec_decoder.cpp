@@ -1,4 +1,5 @@
 #include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/core/runtime_tuning.h>
 
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
@@ -781,9 +782,11 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     const uint32_t last_boundary =
         page_tokens == 0u ? prompt_count
                           : (prompt_count / page_tokens) * page_tokens;
+    const auto& proc_tuning = shelf::core::process_runtime_tuning();
     const char* ple_prefetch_env = std::getenv("SHELF_PLE_PREFETCH");
-    const bool ple_prefetch_on =
-        ple_prefetch_env == nullptr || ple_prefetch_env[0] != '0';
+    const bool ple_prefetch_on = proc_tuning.ple_prefetch.has_value()
+        ? *proc_tuning.ple_prefetch
+        : (ple_prefetch_env == nullptr || ple_prefetch_env[0] != '0');
     struct PlePrefetchWorker {
         const ExternalInputStatelessFn* gather = nullptr;
         std::thread worker;

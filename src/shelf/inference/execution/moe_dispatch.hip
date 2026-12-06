@@ -314,12 +314,13 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
     const WeightSlot gw = ctx.weights[gd.weight_index];
     const WeightSlot uw = ctx.weights[ud.weight_index];
     auto weight_ok = [](const WeightSlot& w) {
-        return w.encoding == 4u &&
-            w.compute_spec == static_cast<uint8_t>(
-                ::shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16) &&
-            w.codes != nullptr && w.exl3_suh != nullptr && w.exl3_svh != nullptr &&
+        return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+            ::shelf::quantization::resolve_compute_policy(w.format, w.compute) ==
+                ::shelf::quantization::ComputePolicy::Int8AccumI32 &&
+            w.payload.exl3.codes != nullptr && w.payload.exl3.suh != nullptr &&
+            w.payload.exl3.svh != nullptr &&
             w.experts >= 2u && w.k_padded == kH && w.cols == kH && w.rows == kI &&
-            w.exl3_ka == 4u && w.exl3_half == 0u && (w.rows & 127u) == 0u;
+            w.payload.exl3.ka == 4u && w.payload.exl3.half_rate == 0u && (w.rows & 127u) == 0u;
     };
     if (!weight_ok(gw) || !weight_ok(uw)) return false;
     const Result<HostResolvedValue> in_res =
@@ -362,9 +363,9 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         return false;
     auto make_args = [&](const WeightSlot& w, void* output, uint32_t out_stride) {
         krn::Exl3GemmArgs a{};
-        a.trellis = w.codes;
-        a.suh = w.exl3_suh;
-        a.svh = w.exl3_svh;
+        a.trellis = w.payload.exl3.codes;
+        a.suh = w.payload.exl3.suh;
+        a.svh = w.payload.exl3.svh;
         a.input = in.ptr;
         a.output = output;
         a.rows = kRowTile;
@@ -373,8 +374,8 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         a.input_row_stride = in.row_stride;
         a.output_row_stride = out_stride;
         a.output_dtype = 0u;
-        a.ka = w.exl3_ka;
-        a.half = w.exl3_half;
+        a.ka = w.payload.exl3.ka;
+        a.half = w.payload.exl3.half_rate;
         a.groups = 1u;
         a.group_expert = plan.value().arrays.hit_slot;
         a.group_rows = plan.value().arrays.hit_rows;
@@ -382,9 +383,9 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         a.expert_group_begin = plan.value().arrays.expert_group_begin;
         a.row_token = plan.value().arrays.row_token;
         a.group_row_base = plan.value().arrays.hit_base;
-        a.trellis_batch_stride = w.codes_batch_stride_bytes;
-        a.suh_batch_stride = w.exl3_suh_batch_stride_bytes;
-        a.svh_batch_stride = w.exl3_svh_batch_stride_bytes;
+        a.trellis_batch_stride = w.payload.exl3.codes_batch_stride_bytes;
+        a.suh_batch_stride = w.payload.exl3.suh_batch_stride_bytes;
+        a.svh_batch_stride = w.payload.exl3.svh_batch_stride_bytes;
         return a;
     };
     out.gate = make_args(gw, go.ptr, go.row_stride);
@@ -473,20 +474,21 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         return false;
     const WeightSlot gw = ctx.weights[gd.weight_index];
     const WeightSlot uw = ctx.weights[ud.weight_index];
-    constexpr uint8_t kMul24Spec = static_cast<uint8_t>(
-        ::shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16);
     auto weight_ok = [](const WeightSlot& w) {
-        return w.encoding == 4u && w.compute_spec == kMul24Spec &&
-            w.codes != nullptr && w.exl3_suh != nullptr && w.exl3_svh != nullptr &&
-            w.experts >= 2u && !w.cpu_moe_nmajor && w.exl3_rate_blocks() == nullptr &&
+        return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+            ::shelf::quantization::resolve_compute_policy(w.format, w.compute) ==
+                ::shelf::quantization::ComputePolicy::Int8AccumI32 &&
+            w.payload.exl3.codes != nullptr && w.payload.exl3.suh != nullptr &&
+            w.payload.exl3.svh != nullptr &&
+            w.experts >= 2u && !w.payload.exl3.cpu_nmajor && w.exl3_rate_blocks() == nullptr &&
             !w.output_col_total && !w.output_col_offset &&
             w.k_padded == w.cols && (w.cols & 127u) == 0u && (w.rows & 127u) == 0u;
     };
     if (!weight_ok(gw) || !weight_ok(uw)) return false;
     if (gw.rows != uw.rows || gw.cols != uw.cols ||
-        gw.exl3_ka != uw.exl3_ka || gw.exl3_half != uw.exl3_half)
+        gw.payload.exl3.ka != uw.payload.exl3.ka || gw.payload.exl3.half_rate != uw.payload.exl3.half_rate)
         return false;
-    const uint32_t rate_x2 = 2u * gw.exl3_ka + gw.exl3_half;
+    const uint32_t rate_x2 = 2u * gw.payload.exl3.ka + gw.payload.exl3.half_rate;
     if (rate_x2 != 6u && rate_x2 != 8u) return false;
     const Result<HostResolvedValue> in_res =
         resolve_host_value(program, ValueId{gd.input_slots[0]}, ctx);
@@ -519,24 +521,24 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         return false;
     auto make_args = [&](const WeightSlot& w) {
         krn::Exl3GemmArgs a{};
-        a.nmajor = w.cpu_moe_nmajor;
-        a.trellis = w.codes;
-        a.suh = w.exl3_suh;
-        a.svh = w.exl3_svh;
+        a.nmajor = w.payload.exl3.cpu_nmajor;
+        a.trellis = w.payload.exl3.codes;
+        a.suh = w.payload.exl3.suh;
+        a.svh = w.payload.exl3.svh;
         a.input = in.ptr;
         a.out_features = w.rows;
         a.k = w.cols;
         a.input_row_stride = in.row_stride;
-        a.ka = w.exl3_ka;
-        a.half = w.exl3_half;
+        a.ka = w.payload.exl3.ka;
+        a.half = w.payload.exl3.half_rate;
         a.group_expert = plan.value().arrays.hit_slot;
         a.group_rows = plan.value().arrays.hit_rows;
         a.group_count = plan.value().arrays.hit_count;
         a.row_token = plan.value().arrays.row_token;
         a.group_row_base = plan.value().arrays.hit_base;
-        a.trellis_batch_stride = w.codes_batch_stride_bytes;
-        a.suh_batch_stride = w.exl3_suh_batch_stride_bytes;
-        a.svh_batch_stride = w.exl3_svh_batch_stride_bytes;
+        a.trellis_batch_stride = w.payload.exl3.codes_batch_stride_bytes;
+        a.suh_batch_stride = w.payload.exl3.suh_batch_stride_bytes;
+        a.svh_batch_stride = w.payload.exl3.svh_batch_stride_bytes;
         return a;
     };
     out.gate = make_args(gw);
@@ -865,7 +867,8 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_bf16(const Program& program
     const auto& x = in.value();
     const auto& y = out.value();
     const auto& p = plan.value();
-    if (!w.device_ptr || !x.ptr || !y.ptr || w.encoding != 0 || w.preshuffled ||
+    if (!w.payload.bf16.data || !x.ptr || !y.ptr ||
+        w.format != ::shelf::quantization::WeightFormat::Bf16 ||
         w.k_padded != w.cols || w.experts != p.experts ||
         x.dtype != ValueDType::BF16 || y.dtype != ValueDType::BF16 ||
         (x.row_domain != ValueRowDomain::TOKEN_ROWS && x.row_domain != ValueRowDomain::GROUPED_ROWS) ||
@@ -874,7 +877,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_bf16(const Program& program
         x.row_stride < x.feature_count || y.row_stride < y.feature_count)
         return bad("BF16 expert geometry mismatch");
     bf16_expert_gemv<<<dim3((w.rows + 7u) / 8u, p.tokens * p.top_k), 256, 0, stream>>>(
-        static_cast<const __hip_bfloat16*>(w.device_ptr), static_cast<const __hip_bfloat16*>(x.ptr),
+        static_cast<const __hip_bfloat16*>(w.payload.bf16.data), static_cast<const __hip_bfloat16*>(x.ptr),
         static_cast<__hip_bfloat16*>(y.ptr), p.arrays.sel_expert, p.arrays.slot_row_of,
         w.rows, w.cols, x.row_stride, y.row_stride, p.top_k, x.row_domain == ValueRowDomain::TOKEN_ROWS);
     const auto err = hipGetLastError();
@@ -899,24 +902,27 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_linear(const Program& progr
         return bad("moe grouped linear: workspace_slot invalid");
 
     const WeightSlot e = ctx.weights[b.weight_index];
-    if (e.encoding != 3u) return bad("moe grouped linear: encoding != Mxfp4");
-    if (e.codes == nullptr || e.scales == nullptr)
+    if (e.format != ::shelf::quantization::WeightFormat::Mxfp4G32)
+        return bad("moe grouped linear: encoding != Mxfp4");
+    if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr)
         return bad("moe grouped linear: weight planes missing");
     if (e.experts < 2u) return bad("moe grouped linear: weight is not a rank-3 expert plane");
-    if (!e.preshuffled) return bad("moe grouped linear: weight not preshuffled");
-    if (e.weight_scale_group != 32u)
+    if (!e.payload.block.preshuffled) return bad("moe grouped linear: weight not preshuffled");
+    if (e.payload.block.weight_scale_group != 32u)
         return bad("moe grouped linear: weight_scale_group must be 32");
     const uint32_t wkp = e.k_padded;
     if (wkp == 0u || (wkp & 127u) != 0u) return bad("moe grouped linear: k_padded invalid");
     if (e.rows == 0u || (e.rows & 15u) != 0u)
         return bad("moe grouped linear: expert rows are not 16 aligned");
     const uint32_t nb = wkp >> 5;
-    if (e.codes_row_stride_bytes != nb * ::shelf::quantization::mxfp4::mxfp4_native_block_bytes ||
-        e.scale_row_stride_bytes != nb || e.storage_scale_stride_bytes != nb)
+    if (e.payload.block.codes_row_stride_bytes !=
+            nb * ::shelf::quantization::mxfp4::mxfp4_native_block_bytes ||
+        e.payload.block.scale_row_stride_bytes != nb ||
+        e.payload.block.storage_scale_stride_bytes != nb)
         return bad("moe grouped linear: expert row strides are not the native layout");
-    if (e.codes_batch_stride_bytes !=
+    if (e.payload.block.codes_batch_stride_bytes !=
             ::shelf::quantization::mxfp4::mxfp4_native_codes_batch_stride_bytes(e.rows, wkp) ||
-        e.scales_batch_stride_bytes !=
+        e.payload.block.scales_batch_stride_bytes !=
             ::shelf::quantization::mxfp4::mxfp4_native_scale_batch_stride_bytes(e.rows, wkp))
         return bad("moe grouped linear: expert batch strides are not the native layout");
 
@@ -951,16 +957,16 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_linear(const Program& progr
                             const uint32_t* rows, const uint32_t* base,
                             const uint32_t* count) -> hipError_t {
         return ::shelf::kernel::launch_gemm_mxfp4_w4a8_grouped_split(
-            static_cast<const uint8_t*>(plane.codes),
-            static_cast<const uint8_t*>(plane.scales),
-            plane.row_ref_exact && plane.row_ref != nullptr
-                ? static_cast<const uint8_t*>(plane.row_ref)
+            static_cast<const uint8_t*>(plane.payload.block.codes),
+            static_cast<const uint8_t*>(plane.payload.block.scales),
+            plane.payload.block.row_ref_exact && plane.payload.block.row_ref != nullptr
+                ? static_cast<const uint8_t*>(plane.payload.block.row_ref)
                 : nullptr,
             reinterpret_cast<const int8_t*>(acodes), ascales, out.ptr,
             out.dtype == ValueDType::BF16 ? ::shelf::kernel::Mxfp4GemmOutputDType::BF16
                                          : ::shelf::kernel::Mxfp4GemmOutputDType::F32,
-            plane.rows, wkp, plane.rows, plane.codes_batch_stride_bytes,
-            plane.scales_batch_stride_bytes, plane.scale_row_stride_bytes,
+            plane.rows, wkp, plane.rows, plane.payload.block.codes_batch_stride_bytes,
+            plane.payload.block.scales_batch_stride_bytes, plane.payload.block.scale_row_stride_bytes,
             b.activation_code_stride, b.activation_scale_stride, out.row_stride, slot, rows,
             base, count, plan.value().group_capacity, stream);
     };
@@ -977,14 +983,16 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_linear(const Program& progr
         if (b.host_weight_index >= ctx.weight_count)
             return bad("moe grouped linear: host weight_index invalid");
         const WeightSlot host = ctx.weights[b.host_weight_index];
-        if (host.encoding != 3u || host.codes == nullptr || host.scales == nullptr ||
-            host.experts < 2u || !host.preshuffled || host.weight_scale_group != 32u ||
+        if (host.format != ::shelf::quantization::WeightFormat::Mxfp4G32 ||
+            host.payload.block.codes == nullptr || host.payload.block.scales == nullptr ||
+            host.experts < 2u || !host.payload.block.preshuffled ||
+            host.payload.block.weight_scale_group != 32u ||
             host.rows != e.rows || host.k_padded != wkp ||
-            host.codes_row_stride_bytes != e.codes_row_stride_bytes ||
-            host.scale_row_stride_bytes != e.scale_row_stride_bytes ||
-            host.storage_scale_stride_bytes != e.storage_scale_stride_bytes ||
-            host.codes_batch_stride_bytes != e.codes_batch_stride_bytes ||
-            host.scales_batch_stride_bytes != e.scales_batch_stride_bytes)
+            host.payload.block.codes_row_stride_bytes != e.payload.block.codes_row_stride_bytes ||
+            host.payload.block.scale_row_stride_bytes != e.payload.block.scale_row_stride_bytes ||
+            host.payload.block.storage_scale_stride_bytes != e.payload.block.storage_scale_stride_bytes ||
+            host.payload.block.codes_batch_stride_bytes != e.payload.block.codes_batch_stride_bytes ||
+            host.payload.block.scales_batch_stride_bytes != e.payload.block.scales_batch_stride_bytes)
             return bad("moe grouped linear: host expert plane mismatch");
         herr = launch_plane(host, plan.value().arrays.miss_slot,
                             plan.value().arrays.miss_rows, plan.value().arrays.miss_base,
@@ -1015,24 +1023,25 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_fp8(const Program& program,
         return bad("fp8 grouped linear: workspace_slot invalid");
 
     const WeightSlot e = ctx.weights[b.weight_index];
-    if (e.encoding != 1u) return bad("fp8 grouped linear: encoding != Fp8Finegrained");
-    if (e.codes == nullptr || e.scales == nullptr)
+    if (e.format != ::shelf::quantization::WeightFormat::Fp8Block128)
+        return bad("fp8 grouped linear: encoding != Fp8Finegrained");
+    if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr)
         return bad("fp8 grouped linear: weight planes missing");
     if (e.experts < 2u) return bad("fp8 grouped linear: weight is not a rank-3 expert plane");
-    if (!e.preshuffled) return bad("fp8 grouped linear: weight not preshuffled");
-    if (e.weight_scale_group != 128u)
+    if (!e.payload.block.preshuffled) return bad("fp8 grouped linear: weight not preshuffled");
+    if (e.payload.block.weight_scale_group != 128u)
         return bad("fp8 grouped linear: weight_scale_group must be 128");
     const uint32_t wkp = e.k_padded;
     if (wkp == 0u || (wkp & 127u) != 0u) return bad("fp8 grouped linear: k_padded invalid");
     if (e.rows == 0u || (e.rows & 127u) != 0u)
         return bad("fp8 grouped linear: expert rows are not 128 aligned");
-    if (e.codes_row_stride_bytes != wkp * 16u ||
-        e.scale_row_stride_bytes != (wkp >> 7) * sizeof(float))
+    if (e.payload.block.codes_row_stride_bytes != wkp * 16u ||
+        e.payload.block.scale_row_stride_bytes != (wkp >> 7) * sizeof(float))
         return bad("fp8 grouped linear: expert tile strides are not the native layout");
-    if (e.codes_batch_stride_bytes !=
+    if (e.payload.block.codes_batch_stride_bytes !=
             static_cast<uint64_t>(e.rows) * wkp ||
-        e.scales_batch_stride_bytes !=
-            static_cast<uint64_t>(e.rows >> 7) * e.scale_row_stride_bytes)
+        e.payload.block.scales_batch_stride_bytes !=
+            static_cast<uint64_t>(e.rows >> 7) * e.payload.block.scale_row_stride_bytes)
         return bad("fp8 grouped linear: expert batch strides are not the native layout");
 
     const uint32_t akp = b.activation_kp;
@@ -1066,13 +1075,13 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_fp8(const Program& program,
                             const uint32_t* rows, const uint32_t* base,
                             const uint32_t* count) -> hipError_t {
         return ::shelf::kernel::launch_gemm_fp8_finegrained_w8a8_grouped(
-            static_cast<const uint8_t*>(plane.codes),
-            static_cast<const float*>(plane.scales), acodes, ascales, out.ptr,
+            static_cast<const uint8_t*>(plane.payload.block.codes),
+            static_cast<const float*>(plane.payload.block.scales), acodes, ascales, out.ptr,
             out.dtype == ValueDType::BF16
                 ? ::shelf::kernel::Fp8FinegrainedGemmOutputDType::BF16
                 : ::shelf::kernel::Fp8FinegrainedGemmOutputDType::F32,
-            plane.rows, wkp, plane.codes_batch_stride_bytes,
-            plane.scales_batch_stride_bytes, plane.scale_row_stride_bytes,
+            plane.rows, wkp, plane.payload.block.codes_batch_stride_bytes,
+            plane.payload.block.scales_batch_stride_bytes, plane.payload.block.scale_row_stride_bytes,
             b.activation_code_stride, b.activation_scale_stride, out.row_stride, slot, rows,
             base, count, plan.value().group_capacity, stream);
     };
@@ -1089,12 +1098,14 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_fp8(const Program& program,
         if (b.host_weight_index >= ctx.weight_count)
             return bad("fp8 grouped linear: host weight_index invalid");
         const WeightSlot host = ctx.weights[b.host_weight_index];
-        if (host.encoding != 1u || host.codes == nullptr || host.scales == nullptr ||
-            host.experts < 2u || !host.preshuffled || host.weight_scale_group != 128u ||
+        if (host.format != ::shelf::quantization::WeightFormat::Fp8Block128 ||
+            host.payload.block.codes == nullptr || host.payload.block.scales == nullptr ||
+            host.experts < 2u || !host.payload.block.preshuffled ||
+            host.payload.block.weight_scale_group != 128u ||
             host.rows != e.rows || host.k_padded != wkp ||
-            host.codes_batch_stride_bytes != e.codes_batch_stride_bytes ||
-            host.scales_batch_stride_bytes != e.scales_batch_stride_bytes ||
-            host.scale_row_stride_bytes != e.scale_row_stride_bytes)
+            host.payload.block.codes_batch_stride_bytes != e.payload.block.codes_batch_stride_bytes ||
+            host.payload.block.scales_batch_stride_bytes != e.payload.block.scales_batch_stride_bytes ||
+            host.payload.block.scale_row_stride_bytes != e.payload.block.scale_row_stride_bytes)
             return bad("fp8 grouped linear: host expert plane mismatch");
         herr = launch_plane(host, plan.value().arrays.miss_slot,
                             plan.value().arrays.miss_rows, plan.value().arrays.miss_base,
@@ -1244,11 +1255,13 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         return bad("moe grouped exl3: weight_index invalid");
 
     const WeightSlot e = ctx.weights[b.weight_index];
-    if (e.encoding != 4u) return bad("moe grouped exl3: encoding != Exl3");
-    if (e.compute_spec != static_cast<uint8_t>(
-            ::shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16))
+    if (e.format != ::shelf::quantization::WeightFormat::Exl3Mul24)
+        return bad("moe grouped exl3: encoding != Exl3");
+    if (::shelf::quantization::resolve_compute_policy(e.format, e.compute) !=
+        ::shelf::quantization::ComputePolicy::Int8AccumI32)
         return Status::unsupported("moe grouped exl3 requires mul24 INT8", __FILE__, __LINE__);
-    if (e.codes == nullptr || e.exl3_suh == nullptr || e.exl3_svh == nullptr)
+    if (e.payload.exl3.codes == nullptr || e.payload.exl3.suh == nullptr ||
+        e.payload.exl3.svh == nullptr)
         return bad("moe grouped exl3: weight planes missing");
     if (e.experts < 2u) return bad("moe grouped exl3: weight is not an expert plane");
     if (e.k_padded != e.cols || (e.cols & 127u) != 0u || (e.rows & 127u) != 0u)
@@ -1279,9 +1292,9 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
     if (out.ptr == nullptr) return bad("moe grouped exl3: output unbound");
 
     ::shelf::kernel::Exl3GroupedArgs args;
-    args.trellis = e.codes;
-    args.suh = e.exl3_suh;
-    args.svh = e.exl3_svh;
+    args.trellis = e.payload.exl3.codes;
+    args.suh = e.payload.exl3.suh;
+    args.svh = e.payload.exl3.svh;
     args.input = in.ptr;
     args.output = out.ptr;
     args.out_features = e.rows;
@@ -1289,12 +1302,12 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
     args.input_row_stride = in.row_stride;
     args.output_row_stride = out.row_stride;
     args.output_dtype = out.dtype == ValueDType::BF16 ? 0u : 1u;
-    args.ka = e.exl3_ka;
+    args.ka = e.payload.exl3.ka;
     args.expert_rates = e.exl3_rate_blocks();
-    args.half = e.exl3_half;
-    args.trellis_batch_stride = e.codes_batch_stride_bytes;
-    args.suh_batch_stride = e.exl3_suh_batch_stride_bytes;
-    args.svh_batch_stride = e.exl3_svh_batch_stride_bytes;
+    args.half = e.payload.exl3.half_rate;
+    args.trellis_batch_stride = e.payload.exl3.codes_batch_stride_bytes;
+    args.suh_batch_stride = e.payload.exl3.suh_batch_stride_bytes;
+    args.svh_batch_stride = e.payload.exl3.svh_batch_stride_bytes;
     args.group_expert = plan.value().arrays.group_expert;
     args.group_rows = plan.value().arrays.group_rows;
     args.group_count = plan.value().arrays.group_count;
@@ -1317,10 +1330,10 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
                             const uint32_t* group_row_base,
                             const uint32_t* expert_group_begin) -> hipError_t {
         ::shelf::kernel::Exl3GroupedArgs a = args;
-        a.nmajor = plane.cpu_moe_nmajor;
-        a.trellis = plane.codes;
-        a.suh = plane.exl3_suh;
-        a.svh = plane.exl3_svh;
+        a.nmajor = plane.payload.exl3.cpu_nmajor;
+        a.trellis = plane.payload.exl3.codes;
+        a.suh = plane.payload.exl3.suh;
+        a.svh = plane.payload.exl3.svh;
         a.group_expert = group_expert;
         a.group_rows = group_rows;
         a.group_count = group_count;
@@ -1329,16 +1342,17 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         if (pre_codes != nullptr) {
             const hipError_t perr = fused_swiglu
                 ? ::shelf::kernel::launch_exl3_grouped_swiglu_activate(
-                      swiglu.gate, swiglu.up, plane.exl3_suh, pre_codes,
+                      swiglu.gate, swiglu.up, plane.payload.exl3.suh, pre_codes,
                       pre_scales, group_expert, group_rows, group_count, group_row_base,
                       args.row_token, b.activation_max_rows, e.cols,
                       swiglu.gate_row_stride, swiglu.up_row_stride,
                       swiglu.bf16_intermediate ? 1u : 0u,
-                      plane.exl3_suh_batch_stride_bytes, stream)
+                      plane.payload.exl3.suh_batch_stride_bytes, stream)
                 : ::shelf::kernel::launch_exl3_grouped_activate(
-                      in.ptr, plane.exl3_suh, pre_codes, pre_scales, group_expert, group_rows,
-                      group_count, group_row_base, args.row_token, b.activation_max_rows,
-                      e.cols, in.row_stride, plane.exl3_suh_batch_stride_bytes, stream);
+                      in.ptr, plane.payload.exl3.suh, pre_codes, pre_scales, group_expert,
+                      group_rows, group_count, group_row_base, args.row_token,
+                      b.activation_max_rows, e.cols, in.row_stride,
+                      plane.payload.exl3.suh_batch_stride_bytes, stream);
             if (perr != hipSuccess) return perr;
             a.pre_rotated_codes = pre_codes;
             a.pre_rotated_scales = pre_scales;
@@ -1346,14 +1360,18 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         return ::shelf::kernel::launch_gemm_exl3_int8_grouped(a, stream);
     };
 
-    bool cpu = e.cpu_moe_nmajor && ctx.cpu_moe && plan.value().tokens <= CpuMoe::max_rows &&
+    bool cpu = e.payload.exl3.cpu_nmajor && ctx.cpu_moe &&
+               plan.value().tokens <= CpuMoe::max_rows &&
                !ctx.value_trace && !ctx.layer_override_count;
     if (cpu) {
         if (!ctx.cpu_expert_slots || b.host_weight_index >= ctx.weight_count || ctx.cpu_projection >= 3u)
             return bad("CPU MoE projection plan");
         const auto& host = ctx.weights[b.host_weight_index];
-        if (!host.cpu_moe_nmajor || !host.codes || !host.exl3_suh || !host.exl3_svh ||
-            (host.exl3_ka != 3u && host.exl3_ka != 4u) || token_rows != (ctx.cpu_projection < 2u))
+        if (host.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+            !host.payload.exl3.cpu_nmajor || !host.payload.exl3.codes ||
+            !host.payload.exl3.suh || !host.payload.exl3.svh ||
+            (host.payload.exl3.ka != 3u && host.payload.exl3.ka != 4u) ||
+            token_rows != (ctx.cpu_projection < 2u))
             return bad("CPU MoE host projection");
         if (ctx.cpu_projection == 0u) {
             const auto index = static_cast<size_t>(&b - program.dispatches.data());
@@ -1371,7 +1389,9 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
                 return bad("CPU MoE FFN wiring");
             const auto& up_host = ctx.weights[up.host_weight_index];
             const auto& down_host = ctx.weights[down.host_weight_index];
-            if (!up_host.cpu_moe_nmajor || !down_host.cpu_moe_nmajor ||
+            if (up_host.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+                down_host.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+                !up_host.payload.exl3.cpu_nmajor || !down_host.payload.exl3.cpu_nmajor ||
                 up_host.experts != host.experts || down_host.experts != host.experts)
                 return bad("CPU MoE FFN residency");
             auto job = ctx.cpu_moe->job(host, up_host, down_host);
@@ -1405,14 +1425,16 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         if (b.host_weight_index >= ctx.weight_count)
             return bad("moe grouped exl3: host weight_index invalid");
         const WeightSlot host = ctx.weights[b.host_weight_index];
-        if (host.encoding != 4u || host.codes == nullptr || host.exl3_suh == nullptr ||
-            host.exl3_svh == nullptr || host.experts < 2u || host.rows != e.rows ||
-            host.k_padded != e.k_padded || host.exl3_ka != e.exl3_ka ||
-            host.exl3_half != e.exl3_half || host.compute_spec != e.compute_spec ||
-            host.codes_row_stride_bytes != e.codes_row_stride_bytes ||
-            host.codes_batch_stride_bytes != e.codes_batch_stride_bytes ||
-            host.exl3_suh_batch_stride_bytes != e.exl3_suh_batch_stride_bytes ||
-            host.exl3_svh_batch_stride_bytes != e.exl3_svh_batch_stride_bytes)
+        if (host.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+            host.payload.exl3.codes == nullptr || host.payload.exl3.suh == nullptr ||
+            host.payload.exl3.svh == nullptr || host.experts < 2u || host.rows != e.rows ||
+            host.k_padded != e.k_padded || host.payload.exl3.ka != e.payload.exl3.ka ||
+            host.payload.exl3.half_rate != e.payload.exl3.half_rate ||
+            ::shelf::quantization::resolve_compute_policy(host.format, host.compute) !=
+                ::shelf::quantization::resolve_compute_policy(e.format, e.compute) ||
+            host.payload.exl3.codes_batch_stride_bytes != e.payload.exl3.codes_batch_stride_bytes ||
+            host.payload.exl3.suh_batch_stride_bytes != e.payload.exl3.suh_batch_stride_bytes ||
+            host.payload.exl3.svh_batch_stride_bytes != e.payload.exl3.svh_batch_stride_bytes)
             return bad("moe grouped exl3: host expert plane mismatch");
         if (cpu && ctx.cpu_projection == 1u) {
             auto st = ctx.cpu_moe->split(plan.value().arrays.miss_slot, plan.value().arrays.miss_rows,
@@ -1728,17 +1750,18 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     const WeightSlot& scw = ctx.weights[d12.weight_index];
 
     auto bf16_w_ok = [](const WeightSlot& w, uint32_t rows, uint32_t cols) {
-        return w.encoding == 0u && w.device_ptr != nullptr && w.codes == nullptr &&
-            w.scales == nullptr && w.experts == 1u && w.rows == rows && w.cols == cols &&
+        return w.format == ::shelf::quantization::WeightFormat::Bf16 &&
+            w.payload.bf16.data != nullptr && w.experts == 1u && w.rows == rows && w.cols == cols &&
             w.output_col_total == 0u;
     };
-    constexpr uint8_t kMul24Spec = static_cast<uint8_t>(
-        ::shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16);
     auto exl3_w_ok = [&](const WeightSlot& w, uint32_t experts, uint32_t rows, uint32_t cols) {
-        return w.encoding == 4u && w.compute_spec == kMul24Spec && w.device_ptr == nullptr &&
-            w.codes != nullptr && w.exl3_suh != nullptr && w.exl3_svh != nullptr &&
+        return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+            ::shelf::quantization::resolve_compute_policy(w.format, w.compute) ==
+                ::shelf::quantization::ComputePolicy::Int8AccumI32 &&
+            w.payload.exl3.codes != nullptr && w.payload.exl3.suh != nullptr &&
+            w.payload.exl3.svh != nullptr &&
             w.experts == experts && w.rows == rows && w.cols == cols && w.k_padded == cols &&
-            w.exl3_ka == 4u && w.exl3_half == 0u && !w.preshuffled && w.output_col_total == 0u;
+            w.payload.exl3.ka == 4u && w.payload.exl3.half_rate == 0u && w.output_col_total == 0u;
     };
     if (!bf16_w_ok(rw, 256u, 2048u) || !bf16_w_ok(scw, 1u, 2048u) ||
         !exl3_w_ok(rgw, 256u, 512u, 2048u) || !exl3_w_ok(ruw, 256u, 512u, 2048u) ||
@@ -1868,35 +1891,35 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     args.post_norm = static_cast<const ::shelf::bf16_t*>(v_post.ptr);
     args.attention_residual = static_cast<const ::shelf::bf16_t*>(v_res.ptr);
     args.layer_output = static_cast<::shelf::bf16_t*>(v_out.ptr);
-    args.router_weight = static_cast<const ::shelf::bf16_t*>(rw.device_ptr);
-    args.shared_scale_weight = static_cast<const ::shelf::bf16_t*>(scw.device_ptr);
-    args.routed_gate_trellis = static_cast<const uint8_t*>(rgw.codes);
-    args.routed_gate_suh = static_cast<const uint8_t*>(rgw.exl3_suh);
-    args.routed_gate_svh = static_cast<const uint8_t*>(rgw.exl3_svh);
-    args.routed_gate_trellis_stride = rgw.codes_batch_stride_bytes;
-    args.routed_gate_suh_stride = rgw.exl3_suh_batch_stride_bytes;
-    args.routed_gate_svh_stride = rgw.exl3_svh_batch_stride_bytes;
-    args.routed_up_trellis = static_cast<const uint8_t*>(ruw.codes);
-    args.routed_up_suh = static_cast<const uint8_t*>(ruw.exl3_suh);
-    args.routed_up_svh = static_cast<const uint8_t*>(ruw.exl3_svh);
-    args.routed_up_trellis_stride = ruw.codes_batch_stride_bytes;
-    args.routed_up_suh_stride = ruw.exl3_suh_batch_stride_bytes;
-    args.routed_up_svh_stride = ruw.exl3_svh_batch_stride_bytes;
-    args.routed_down_trellis = static_cast<const uint8_t*>(rdw.codes);
-    args.routed_down_suh = static_cast<const uint8_t*>(rdw.exl3_suh);
-    args.routed_down_svh = static_cast<const uint8_t*>(rdw.exl3_svh);
-    args.routed_down_trellis_stride = rdw.codes_batch_stride_bytes;
-    args.routed_down_suh_stride = rdw.exl3_suh_batch_stride_bytes;
-    args.routed_down_svh_stride = rdw.exl3_svh_batch_stride_bytes;
-    args.shared_gate_trellis = static_cast<const uint32_t*>(sgw.codes);
-    args.shared_gate_suh = static_cast<const uint16_t*>(sgw.exl3_suh);
-    args.shared_gate_svh = static_cast<const uint16_t*>(sgw.exl3_svh);
-    args.shared_up_trellis = static_cast<const uint32_t*>(suw.codes);
-    args.shared_up_suh = static_cast<const uint16_t*>(suw.exl3_suh);
-    args.shared_up_svh = static_cast<const uint16_t*>(suw.exl3_svh);
-    args.shared_down_trellis = static_cast<const uint32_t*>(sdw.codes);
-    args.shared_down_suh = static_cast<const uint16_t*>(sdw.exl3_suh);
-    args.shared_down_svh = static_cast<const uint16_t*>(sdw.exl3_svh);
+    args.router_weight = static_cast<const ::shelf::bf16_t*>(rw.payload.bf16.data);
+    args.shared_scale_weight = static_cast<const ::shelf::bf16_t*>(scw.payload.bf16.data);
+    args.routed_gate_trellis = static_cast<const uint8_t*>(rgw.payload.exl3.codes);
+    args.routed_gate_suh = static_cast<const uint8_t*>(rgw.payload.exl3.suh);
+    args.routed_gate_svh = static_cast<const uint8_t*>(rgw.payload.exl3.svh);
+    args.routed_gate_trellis_stride = rgw.payload.exl3.codes_batch_stride_bytes;
+    args.routed_gate_suh_stride = rgw.payload.exl3.suh_batch_stride_bytes;
+    args.routed_gate_svh_stride = rgw.payload.exl3.svh_batch_stride_bytes;
+    args.routed_up_trellis = static_cast<const uint8_t*>(ruw.payload.exl3.codes);
+    args.routed_up_suh = static_cast<const uint8_t*>(ruw.payload.exl3.suh);
+    args.routed_up_svh = static_cast<const uint8_t*>(ruw.payload.exl3.svh);
+    args.routed_up_trellis_stride = ruw.payload.exl3.codes_batch_stride_bytes;
+    args.routed_up_suh_stride = ruw.payload.exl3.suh_batch_stride_bytes;
+    args.routed_up_svh_stride = ruw.payload.exl3.svh_batch_stride_bytes;
+    args.routed_down_trellis = static_cast<const uint8_t*>(rdw.payload.exl3.codes);
+    args.routed_down_suh = static_cast<const uint8_t*>(rdw.payload.exl3.suh);
+    args.routed_down_svh = static_cast<const uint8_t*>(rdw.payload.exl3.svh);
+    args.routed_down_trellis_stride = rdw.payload.exl3.codes_batch_stride_bytes;
+    args.routed_down_suh_stride = rdw.payload.exl3.suh_batch_stride_bytes;
+    args.routed_down_svh_stride = rdw.payload.exl3.svh_batch_stride_bytes;
+    args.shared_gate_trellis = static_cast<const uint32_t*>(sgw.payload.exl3.codes);
+    args.shared_gate_suh = static_cast<const uint16_t*>(sgw.payload.exl3.suh);
+    args.shared_gate_svh = static_cast<const uint16_t*>(sgw.payload.exl3.svh);
+    args.shared_up_trellis = static_cast<const uint32_t*>(suw.payload.exl3.codes);
+    args.shared_up_suh = static_cast<const uint16_t*>(suw.payload.exl3.suh);
+    args.shared_up_svh = static_cast<const uint16_t*>(suw.payload.exl3.svh);
+    args.shared_down_trellis = static_cast<const uint32_t*>(sdw.payload.exl3.codes);
+    args.shared_down_suh = static_cast<const uint16_t*>(sdw.payload.exl3.suh);
+    args.shared_down_svh = static_cast<const uint16_t*>(sdw.payload.exl3.svh);
     args.gate_rows = static_cast<::shelf::bf16_t*>(v_rg.ptr);
     args.up_rows = static_cast<::shelf::bf16_t*>(v_ru.ptr);
     args.expert_out = static_cast<::shelf::bf16_t*>(v_rd.ptr);

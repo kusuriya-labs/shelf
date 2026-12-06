@@ -3,6 +3,7 @@
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/quantization/quant_spec.h>
 #include <shelf/quantization/quantization_types.h>
+#include <shelf/quantization/weight_format.h>
 #include <shelf/runtime/program/kernel_id.h>
 
 #include <cstdint>
@@ -11,81 +12,74 @@ namespace shelf::runtime {
 
 struct ResolvedLinearQuantContract {
     KernelId linear_kernel = KernelId::LINEAR_BF16;
+    quantization::ActivationFormat activation_format = quantization::ActivationFormat::Bf16;
     bool requires_activation_quant = false;
     quantization::ActivationQuantSpec activation{};
     uint32_t activation_k_alignment = 32u;
-    // Producer kernel for the activation plane. The FP8 W8A8 and MXFP4 W4A8 families
-    // share the codes/scale plane layout but not its meaning: MXFP4 folds the group
-    // E8M0 into the codes against a row reference and applies no activation scale in
-    // the K loop.
     KernelId activation_kernel = KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED;
 };
 
 inline Result<ResolvedLinearQuantContract> resolve_linear_quant_contract(
-    uint8_t weight_encoding, uint8_t compute_spec) {
-    using shelf::weights::MatrixEncoding;
-    using quantization::ComputeSpecId;
+    quantization::WeightFormat format, quantization::ComputePolicy compute) {
+    using quantization::ActivationFormat;
+    using quantization::ComputePolicy;
+    using quantization::WeightFormat;
+
+    if (!quantization::is_valid_weight_format(format)) {
+        return Status::invalid_argument("unknown linear weight format", __FILE__, __LINE__);
+    }
+    const ComputePolicy resolved_compute = quantization::resolve_compute_policy(format, compute);
+    if (!quantization::is_compute_policy_compatible(format, resolved_compute)) {
+        return Status::invalid_argument(
+            "linear weight format and compute policy mismatch", __FILE__, __LINE__);
+    }
 
     ResolvedLinearQuantContract contract;
-    if (static_cast<MatrixEncoding>(weight_encoding) == MatrixEncoding::Fp8Finegrained) {
-        if (compute_spec != static_cast<uint8_t>(ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16))
-            return Status::invalid_argument(
-                "fp8 linear weight requires fp8 compute spec", __FILE__, __LINE__);
-        contract.linear_kernel = KernelId::LINEAR_FP8_FINEGRAINED;
-        contract.requires_activation_quant = true;
-        contract.activation = quantization::kFp8FinegrainedActivationQuantSpec;
-        contract.activation_k_alignment = 128u;
-        return contract;
+    switch (format) {
+        case WeightFormat::Bf16:
+            contract.linear_kernel = KernelId::LINEAR_BF16;
+            contract.activation_format = ActivationFormat::Bf16;
+            contract.requires_activation_quant = false;
+            return contract;
+        case WeightFormat::Fp8Block128:
+            contract.linear_kernel = KernelId::LINEAR_FP8_FINEGRAINED;
+            contract.activation_format = ActivationFormat::Fp8Block128;
+            contract.requires_activation_quant = true;
+            contract.activation = quantization::kFp8FinegrainedActivationQuantSpec;
+            contract.activation_k_alignment = 128u;
+            contract.activation_kernel = KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED;
+            return contract;
+        case WeightFormat::Fp8PerChannel:
+            contract.linear_kernel = KernelId::LINEAR_FP8_PTPC;
+            contract.activation_format = ActivationFormat::Fp8PerToken;
+            contract.requires_activation_quant = true;
+            contract.activation = quantization::kFp8FinegrainedActivationQuantSpec;
+            contract.activation.group_k = 0;
+            contract.activation_k_alignment = 32u;
+            contract.activation_kernel = KernelId::ACTIVATION_QUANTIZE_FP8_PERTOKEN;
+            return contract;
+        case WeightFormat::Mxfp4G32:
+            contract.linear_kernel = KernelId::LINEAR_MXFP4_W4A8;
+            contract.activation_format = ActivationFormat::Mxfp4RowRef;
+            contract.requires_activation_quant = true;
+            contract.activation = quantization::kFp8FinegrainedActivationQuantSpec;
+            contract.activation_k_alignment = 64u;
+            contract.activation_kernel = KernelId::ACTIVATION_QUANTIZE_MXFP4_ROWREF;
+            return contract;
+        case WeightFormat::Exl3Mul24:
+            contract.linear_kernel = KernelId::LINEAR_EXL3_INT8;
+            contract.activation_format = ActivationFormat::Exl3RotatedInt8;
+            contract.requires_activation_quant = false;
+            contract.activation_k_alignment = 128u;
+            return contract;
+        case WeightFormat::Int8W32:
+            contract.linear_kernel = KernelId::LINEAR_INT8_W32;
+            contract.activation_format = ActivationFormat::Bf16;
+            contract.requires_activation_quant = false;
+            contract.activation_k_alignment = 32u;
+            return contract;
     }
-    if (static_cast<MatrixEncoding>(weight_encoding) == MatrixEncoding::Int8W32) {
-        if (compute_spec != static_cast<uint8_t>(ComputeSpecId::BF16_F32_BF16))
-            return Status::invalid_argument(
-                "int8 w32 linear weight requires the bf16 compute spec", __FILE__, __LINE__);
-        contract.linear_kernel = KernelId::LINEAR_INT8_W32;
-        contract.requires_activation_quant = false;
-        contract.activation_k_alignment = 32u;
-        return contract;
-    }
-    if (static_cast<MatrixEncoding>(weight_encoding) == MatrixEncoding::Fp8PerChannel) {
-        if (compute_spec != static_cast<uint8_t>(
-                                ComputeSpecId::FP8_PERTokenChannel_W8A8_F32_BF16))
-            return Status::invalid_argument(
-                "fp8 per-channel linear requires per-token-channel compute spec",
-                __FILE__, __LINE__);
-        contract.linear_kernel = KernelId::LINEAR_FP8_PTPC;
-        contract.requires_activation_quant = true;
-        contract.activation = quantization::kFp8FinegrainedActivationQuantSpec;
-        contract.activation.group_k = 0;
-        contract.activation_k_alignment = 32u;
-        contract.activation_kernel = KernelId::ACTIVATION_QUANTIZE_FP8_PERTOKEN;
-        return contract;
-    }
-    if (static_cast<MatrixEncoding>(weight_encoding) == MatrixEncoding::Mxfp4) {
-        if (compute_spec != static_cast<uint8_t>(ComputeSpecId::MXFP4_W4A8_F32_BF16))
-            return Status::invalid_argument(
-                "mxfp4 linear weight requires mxfp4 w4a8 compute spec", __FILE__, __LINE__);
-        contract.linear_kernel = KernelId::LINEAR_MXFP4_W4A8;
-        contract.requires_activation_quant = true;
-        contract.activation = quantization::kFp8FinegrainedActivationQuantSpec;
-        contract.activation_k_alignment = 64u;
-        contract.activation_kernel = KernelId::ACTIVATION_QUANTIZE_MXFP4_ROWREF;
-        return contract;
-    }
-    if (static_cast<MatrixEncoding>(weight_encoding) == MatrixEncoding::Exl3) {
-        if (compute_spec != static_cast<uint8_t>(ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16))
-            return Status::invalid_argument(
-                "exl3 linear weight requires mul24 int8 compute spec", __FILE__, __LINE__);
-        contract.linear_kernel = KernelId::LINEAR_EXL3_INT8;
-        contract.requires_activation_quant = false;
-        contract.activation_k_alignment = 128u;
-        return contract;
-    }
-    if (compute_spec != static_cast<uint8_t>(ComputeSpecId::BF16_F32_BF16))
-        return Status::invalid_argument(
-            "bf16 linear weight requires bf16 compute spec", __FILE__, __LINE__);
-    contract.linear_kernel = KernelId::LINEAR_BF16;
-    contract.requires_activation_quant = false;
-    return contract;
+    return Status::invalid_argument("unknown linear weight format", __FILE__, __LINE__);
 }
 
 inline uint32_t activation_k_padded_for(uint32_t alignment, uint32_t k) noexcept {

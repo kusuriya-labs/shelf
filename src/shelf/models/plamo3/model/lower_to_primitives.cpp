@@ -35,9 +35,11 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(const Config& c,
     ::shelf::models::Emitter em{pg};
     auto weight = [&](const shelf::weights::MatrixWeight& m) {
         lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(m));
-        lowered.weights.back().plamo_exl3_linear = exl3_2b && !m.exl3_half &&
+        if (exl3_2b && !m.exl3_half &&
             m.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1 &&
-            (m.exl3_ka == 4 || m.exl3_ka == 5 || m.exl3_ka == 8);
+            (m.exl3_ka == 4 || m.exl3_ka == 5 || m.exl3_ka == 8)) {
+            lowered.weights.back().exl3_layout_flags |= RT::kExl3LayoutLinearDense2b;
+        }
         return static_cast<uint32_t>(lowered.weights.size() - 1);
     };
     auto param = [&](const gpu::Tensor& t) {
@@ -136,9 +138,11 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(const Config& c,
         }
         pg.nodes.back().debug_name = p + "mlp_product";
         const auto down_weight = weight(l.down);
-        lowered.weights[down_weight].plamo_exl3_split4 = exl3_2b &&
+        if (exl3_2b &&
             l.down.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1 &&
-            l.down.exl3_ka == 4 && l.down.rows == 2560 && l.down.cols == 10240;
+            l.down.exl3_ka == 4 && l.down.rows == 2560 && l.down.cols == 10240) {
+            lowered.weights[down_weight].exl3_layout_flags |= RT::kExl3LayoutSplit4;
+        }
         out = em.linear(l.down, down_weight, product); pg.nodes.back().debug_name = p + "down";
         out = norm(out, h, h, l.post_mlp_norm, static_cast<float>(1.0 / std::pow(5.0, 1.5)), p + "post_mlp_norm");
         x = residual(ar, out, p + "output"); lowered.layer_output_values.emplace_back(i, x);

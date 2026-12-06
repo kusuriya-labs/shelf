@@ -10,6 +10,7 @@
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/runtime/prefix_cache.h>
+#include <shelf/runtime/spec/spec_coordinator.h>
 #include <shelf/core/status.h>
 #include <hip/hip_runtime.h>
 #include <array>
@@ -191,6 +192,11 @@ class ContinuousBatcher {
 
     OnlineNgramStats ngram_stats() const noexcept;
 
+    Status set_spec_drafter(std::unique_ptr<spec::ISpecDrafter> drafter);
+
+    spec::SpecDecodeCoordinator& spec_coordinator() noexcept { return spec_coordinator_; }
+    const spec::SpecDecodeCoordinator& spec_coordinator() const noexcept { return spec_coordinator_; }
+
     KVCapacitySnapshot kv_capacity_snapshot() const;
 
  private:
@@ -275,6 +281,7 @@ class ContinuousBatcher {
     } ngram_verify_{};
     std::unique_ptr<SharedNgramCache> shared_ngram_cache_;
     OnlineNgramStats completed_ngram_stats_{};
+    spec::SpecDecodeCoordinator spec_coordinator_{};
 
     uint64_t next_id_ = 0;
 

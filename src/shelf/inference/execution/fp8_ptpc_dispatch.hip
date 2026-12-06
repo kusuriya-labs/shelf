@@ -74,7 +74,9 @@ Result<OptimizedLaunchResult> try_launch_linear_fp8_ptpc(
     if (b.activation_max_rows == 0u || b.workspace_slot >= program.workspace.ranges.size())
         return bad("fp8 ptpc: workspace");
     const auto w = ctx.weights[b.weight_index];
-    if (w.codes == nullptr || w.scales == nullptr || w.rows == 0u || w.cols == 0u) {
+    if (w.format != ::shelf::quantization::WeightFormat::Fp8PerChannel ||
+        w.payload.block.codes == nullptr || w.payload.block.scales == nullptr ||
+        w.rows == 0u || w.cols == 0u) {
         return bad("fp8 ptpc: weight view");
     }
     auto out = resolve_host_value(program, ValueId{b.output_slots[0]}, ctx);
@@ -95,7 +97,8 @@ Result<OptimizedLaunchResult> try_launch_linear_fp8_ptpc(
             ? ::shelf::kernel::Fp8PertokenGemmOutputDType::F32
             : ::shelf::kernel::Fp8PertokenGemmOutputDType::BF16;
     const hipError_t error = ::shelf::kernel::launch_gemm_fp8_ptpc(
-        static_cast<const uint8_t*>(w.codes), static_cast<const float*>(w.scales),
+        static_cast<const uint8_t*>(w.payload.block.codes),
+        static_cast<const float*>(w.payload.block.scales),
         workspace + layout.codes_offset,
         reinterpret_cast<const float*>(workspace + layout.scales_offset), out.value().ptr,
         output_dtype, rows, w.rows, w.cols, layout.code_row_stride_bytes,

@@ -1093,6 +1093,63 @@ int main() {
     check_removed_family_surfaces(root);
     check_all_test_sources_registered(root);
 
+    for (const auto& dir : {root / "src/shelf/models/qwen35",
+                            root / "src/shelf/models/qwen4",
+                            root / "src/shelf/models/plamo3",
+                            root / "src/shelf/models/hunyuan_dense"}) {
+        scan_clean(dir, {"preshuffle_fp8_native", "preshuffle_mxfp4_native",
+                         "exl3_tiles_to_nmajor", "\".trellis\"",
+                         "\".weight_scale_inv\"", "\".int8_w32\"", "\".mxfp4\""});
+    }
+    scan_clean(root / "src/apps/compute/compute_cli.cpp", {"setenv("});
+    scan_clean(root / "include/shelf/models/loaded_model.h", {"inkling2"});
+    scan_clean(root / "src/shelf/models/loaded_model.cpp", {"inkling2"});
+    scan_clean(root / "src/shelf/models/private_target_weights.cpp",
+               {"synthesize_hf_quantized_source"});
+    scan_clean(root / "src/shelf/models/model_policy.cpp",
+               {"ModelClass::Plamo3", "ModelClass::HunyuanDense"});
+    scan_clean(root / "src/shelf/runtime/prefix_cache.cpp",
+               {"gdn_slot_to_host", "qsa_slot_to_host", "ple_slot_to_host",
+                "gdn_slot_from_host", "qsa_slot_from_host", "ple_slot_from_host"});
+    scan_clean(root / "include/shelf/runtime/executor.h",
+               {"plamo_megakernel", "qwen4_35b_megakernel",
+                "hunyuan_decode_fusion", "plamo_hip_graph"});
+    scan_clean(root / "src/shelf/runtime/executor.hip",
+               {"qwen4_35b_megakernel", "plamo3_megakernel"});
+    scan_clean(root / "src/shelf/inference/execution/selectors/linear_selector.cpp",
+               {"kLinearShapeRules"});
+    scan_clean(root / "src/shelf/inference/execution/selectors/paged_attention_selector.cpp",
+               {"kPagedAttentionRules"});
+    scan_clean(root / "include/shelf/runtime/program/program.h",
+               {"plamo_exl3_linear", "plamo_exl3_split4"});
+    scan_clean(root / "src/shelf/inference/execution/optimized_dispatch.hip",
+               {"hunyuan_decode.h", "try_hunyuan_decode"});
+    scan_clean(root / "include/shelf/inference/execution",
+               {"plamo3_megakernel", "qwen4_35b_megakernel", "hunyuan_decode"});
+    scan_clean(root / "src/shelf/inference/execution",
+               {"plamo3_megakernel", "qwen4_35b_megakernel", "hunyuan_decode"});
+    scan_clean(root / "src/shelf/engine/compute_session.hip",
+               {"declared_model_type"});
+    scan_clean(root / "src/shelf/runtime/mtp/mtp_drafter.cpp",
+               {"allocate_qsa_history", "allocate_ple_conv_history",
+                "restore_rank_qsa", "restore_rank_ple"});
+    {
+        const std::string cmake_text = read_file(root / "cmake/targets.cmake");
+        const size_t pos = cmake_text.find("add_library(shelf_inference_execution");
+        const size_t end = pos == std::string::npos ? std::string::npos
+                                                    : cmake_text.find(")", pos);
+        if (pos == std::string::npos || end == std::string::npos) {
+            fail("cmake/targets.cmake missing shelf_inference_execution block");
+        } else {
+            const std::string block = cmake_text.substr(pos, end - pos);
+            if (contains(block, "src/shelf/models/")) {
+                fail("shelf_inference_execution compiles model-layer sources");
+            } else {
+                ++passed;
+            }
+        }
+    }
+
     printf("test_architecture_boundaries: passed=%d failed=%d\n", passed, failed);
     return failed == 0 ? 0 : 1;
 }

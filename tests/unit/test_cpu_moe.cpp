@@ -126,13 +126,15 @@ bool gpu_project(const Plane& p, const U16& x, unsigned rows, U16& y) {
 
 shelf::runtime::WeightSlot weight_slot(const Plane& plane, const U16& tiles, const U16& suh, const U16& svh,
                                       unsigned experts) {
-    shelf::runtime::WeightSlot w;
-    w.codes = tiles.data();
-    w.exl3_suh = suh.data();
-    w.exl3_svh = svh.data();
+    shelf::runtime::WeightSlot w{};
+    w.format = shelf::quantization::WeightFormat::Exl3Mul24;
+    w.compute = shelf::quantization::ComputePolicy::Int8AccumI32;
+    w.payload.exl3.codes = tiles.data();
+    w.payload.exl3.suh = suh.data();
+    w.payload.exl3.svh = svh.data();
     w.rows = plane.n;
     w.cols = plane.k;
-    w.exl3_ka = plane.bits;
+    w.payload.exl3.ka = plane.bits;
     w.experts = experts;
     return w;
 }

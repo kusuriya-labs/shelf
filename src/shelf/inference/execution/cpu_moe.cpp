@@ -135,17 +135,17 @@ Result<unsigned> CpuMoe::job(const runtime::WeightSlot& gate, const runtime::Wei
         return Status::invalid_argument("CPU MoE job geometry", __FILE__, __LINE__);
     const unsigned count = job_count_.load(std::memory_order_acquire);
     for (unsigned i = 0; i < count; ++i)
-        if (jobs_[i].planes.gate.tiles == gate.codes)
+        if (jobs_[i].planes.gate.tiles == gate.payload.exl3.codes)
             return i;
     if (count == max_jobs)
         return Status::invalid_state("CPU MoE job table is full", __FILE__, __LINE__);
     auto matrix = [](const runtime::WeightSlot& w) -> cpu_moe::Matrix {
-        return {static_cast<const uint16_t*>(w.codes),
-                static_cast<const uint16_t*>(w.exl3_suh),
-                static_cast<const uint16_t*>(w.exl3_svh),
+        return {static_cast<const uint16_t*>(w.payload.exl3.codes),
+                static_cast<const uint16_t*>(w.payload.exl3.suh),
+                static_cast<const uint16_t*>(w.payload.exl3.svh),
                 w.rows,
                 w.cols,
-                w.exl3_ka};
+                w.payload.exl3.ka};
     };
     jobs_[count] = {{matrix(gate), matrix(up), matrix(down)}, gate.experts, 0.f};
     job_count_.store(count + 1, std::memory_order_release);

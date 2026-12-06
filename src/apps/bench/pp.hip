@@ -7,6 +7,7 @@
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/models/loaded_model.h>
+#include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/runtime/decode_backend.h>

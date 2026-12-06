@@ -157,8 +157,8 @@ int main() {
             cfg.num_hidden_layers);
         legacy_config.gdn_key_heads = 16u;
         legacy_config.stop_tokens = {1, 16};
-        legacy_config.plamo_megakernel = true;
-        legacy_config.plamo_hip_graph = true;
+        legacy_config.custom_decode.dispatch_tag = 1u;
+        legacy_config.custom_decode.restrict_graph_to_single_decode = true;
 
         auto legacy = rt::plan_executor(std::move(legacy_input), 2u, legacy_config);
         check(legacy.ok(), "plamo legacy plan");
@@ -170,10 +170,9 @@ int main() {
                 std::printf("definition: %s\n", definition.status().message().c_str());
             return 1;
         }
-        check(legacy.value().config.plamo_megakernel ==
-                  definition.value().config.plamo_megakernel,
-              "plamo megakernel policy");
-        check(legacy.value().config.plamo_hip_graph == definition.value().config.plamo_hip_graph,
+        check(definition.value().config.custom_decode.whole_program_dispatch != nullptr,
+              "plamo megakernel hook installed");
+        check(definition.value().config.custom_decode.restrict_graph_to_single_decode,
               "plamo hip graph policy");
         check(legacy.value().config.rope_profiles.size() ==
                   definition.value().config.rope_profiles.size(),
@@ -223,7 +222,7 @@ int main() {
             cfg.num_hidden_layers);
         legacy_config.gdn_key_heads = 16u;
         legacy_config.stop_tokens = cfg.stop_tokens;
-        legacy_config.hunyuan_decode_fusion = true;
+        legacy_config.custom_decode.layer_dispatch = nullptr;
 
         auto legacy = rt::plan_executor(std::move(legacy_input), 2u, legacy_config);
         check(legacy.ok(), "hunyuan legacy plan");
@@ -238,9 +237,8 @@ int main() {
         }
         check(legacy.value().config.stop_tokens == definition.value().config.stop_tokens,
               "hunyuan stop tokens");
-        check(legacy.value().config.hunyuan_decode_fusion ==
-                  definition.value().config.hunyuan_decode_fusion,
-              "hunyuan decode fusion");
+        check(definition.value().config.custom_decode.layer_dispatch != nullptr,
+              "hunyuan decode fusion hook installed");
         auto unified = rt::plan_executor(std::move(definition.value()), 2u);
         check(unified.ok(), "hunyuan definition plan");
         if (!unified.ok()) {

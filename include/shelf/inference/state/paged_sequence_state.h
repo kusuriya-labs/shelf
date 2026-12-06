@@ -4,6 +4,7 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/state_pool.h>
 #include <shelf/runtime/request_handle.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
@@ -37,6 +38,7 @@ struct PagedSequenceState {
           kv_pool_(std::exchange(other.kv_pool_, nullptr)),
           seq_pool_(std::exchange(other.seq_pool_, nullptr)),
           recurrent_pool_(std::exchange(other.recurrent_pool_, nullptr)),
+          state_pools_(std::exchange(other.state_pools_, nullptr)),
           max_blocks_(std::exchange(other.max_blocks_, 0)),
           ring_blocks_(std::exchange(other.ring_blocks_, 0)),
           poisoned_(std::exchange(other.poisoned_, false)) {}
@@ -72,6 +74,7 @@ struct PagedSequenceState {
     }
 
     PagedKVPool* kv_pool() const noexcept { return kv_pool_; }
+    StatePoolSet* state_pools() const noexcept { return state_pools_; }
 
     Status append_pages(std::span<const PageId> pages,
                         std::span<const uint8_t> owned,
@@ -81,6 +84,7 @@ struct PagedSequenceState {
     PagedKVPool* kv_pool_ = nullptr;
     SequenceSlotPool* seq_pool_ = nullptr;
     GdnStatePool* recurrent_pool_ = nullptr;
+    StatePoolSet* state_pools_ = nullptr;
     uint32_t max_blocks_ = 0;
     uint32_t ring_blocks_ = 0;
     bool poisoned_ = false;
@@ -88,6 +92,14 @@ struct PagedSequenceState {
     friend Result<PagedSequenceState> create_paged_sequence_state(
         SequenceSlotPool& seq_pool,
         GdnStatePool& recurrent_pool,
+        PagedKVPool& kv_pool,
+        uint32_t max_seq_len,
+        hipStream_t stream,
+        uint32_t ring_blocks);
+
+    friend Result<PagedSequenceState> create_paged_sequence_state(
+        SequenceSlotPool& seq_pool,
+        StatePoolSet& state_pools,
         PagedKVPool& kv_pool,
         uint32_t max_seq_len,
         hipStream_t stream,
@@ -125,12 +137,17 @@ struct PagedSequenceState {
         PagedSequenceState&& src);
 };
 
-// `ring_blocks` turns the block table into a ring: the logical length stays max_seq_len,
-// but only `ring_blocks` physical pages are acquired and the table aliases them as
-// page % ring_blocks.
 Result<PagedSequenceState> create_paged_sequence_state(
     SequenceSlotPool& seq_pool,
     GdnStatePool& recurrent_pool,
+    PagedKVPool& kv_pool,
+    uint32_t max_seq_len,
+    hipStream_t stream,
+    uint32_t ring_blocks = 0u);
+
+Result<PagedSequenceState> create_paged_sequence_state(
+    SequenceSlotPool& seq_pool,
+    StatePoolSet& state_pools,
     PagedKVPool& kv_pool,
     uint32_t max_seq_len,
     hipStream_t stream,

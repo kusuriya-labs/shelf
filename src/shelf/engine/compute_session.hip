@@ -309,8 +309,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     const uint32_t num_attn_layers =
         state.model_->effective_attention_layers(effective_loop_depth);
     const bool no_gdn_state =
-        text_config.declared_model_type == "plamo3" ||
-        text_config.declared_model_type == "hunyuan_v1_dense";
+        state.model_->effective_gdn_layers(effective_loop_depth) == 0u;
     const auto gdn_layout = no_gdn_state
         ? shelf::state::GdnStatePoolLayout{}
         : (effective_loop_depth > 1u
@@ -1034,7 +1033,8 @@ Status ComputeSession::initialize_tensor_parallel() {
             extra_ranks.push_back(runtime::PrefixCacheRankContext{
                 &rank.kv_pool(), &rank.gdn_pool(), &rank.arena(), rank.stream(),
                 rank.device_id(), rank.executor().qsa_state_pool.get(),
-                rank.executor().ple_conv_state_pool.get()});
+                rank.executor().ple_conv_state_pool.get(),
+                &rank.executor().state_pools});
         }
         auto bindings_res = runtime::make_prefix_state_bindings(state.executor());
         if (!bindings_res.ok()) return bindings_res.status();

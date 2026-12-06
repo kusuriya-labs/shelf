@@ -24,11 +24,11 @@ void check(bool cond, const std::string& msg) {
 namespace RT = ::shelf::runtime;
 namespace Q = ::shelf::quantization::mxfp4;
 namespace MW = ::shelf::weights;
+namespace Quant = ::shelf::quantization;
 
 alignas(64) unsigned char g_backing[64];
 const void* g_ptr = g_backing;
 
-// Measured text_config of models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4.
 shelf::qwen35::moe::Qwen35MoeTextConfig moe_config() {
     shelf::qwen35::moe::Qwen35MoeTextConfig c;
     c.vocab_size = 248320;
@@ -51,18 +51,18 @@ RT::WeightSlot mxfp4_slot(uint32_t rows, uint32_t cols, uint32_t k_padded,
     s.rows = rows;
     s.cols = cols;
     s.k_padded = k_padded;
-    s.encoding = static_cast<uint8_t>(MW::MatrixEncoding::Mxfp4);
-    s.compute_spec = static_cast<uint8_t>(MW::encoding_to_compute_spec(MW::MatrixEncoding::Mxfp4));
-    s.codes = g_ptr;
-    s.scales = g_ptr;
-    s.row_ref = g_ptr;
-    s.codes_row_stride_bytes = (k_padded / 32u) * Q::mxfp4_native_block_bytes;
-    s.scale_row_stride_bytes = k_padded / 32u;
-    s.weight_scale_group = 32u;
-    s.preshuffled = true;
+    s.format = Quant::WeightFormat::Mxfp4G32;
+    s.compute = Quant::ComputePolicy::W4A8AccumF32;
+    s.payload.block.codes = g_ptr;
+    s.payload.block.scales = g_ptr;
+    s.payload.block.row_ref = g_ptr;
+    s.payload.block.codes_row_stride_bytes = (k_padded / 32u) * Q::mxfp4_native_block_bytes;
+    s.payload.block.scale_row_stride_bytes = k_padded / 32u;
+    s.payload.block.weight_scale_group = 32u;
+    s.payload.block.preshuffled = true;
     s.experts = experts;
-    s.codes_batch_stride_bytes = codes_batch;
-    s.scales_batch_stride_bytes = scales_batch;
+    s.payload.block.codes_batch_stride_bytes = codes_batch;
+    s.payload.block.scales_batch_stride_bytes = scales_batch;
     return s;
 }
 
@@ -71,15 +71,15 @@ RT::WeightSlot exl3_slot() {
     s.rows = 128u;
     s.cols = 128u;
     s.k_padded = 128u;
-    s.encoding = static_cast<uint8_t>(MW::MatrixEncoding::Exl3);
-    s.compute_spec = static_cast<uint8_t>(MW::encoding_to_compute_spec(MW::MatrixEncoding::Exl3));
-    s.codes = g_ptr;
-    s.exl3_suh = g_ptr;
-    s.exl3_svh = g_ptr;
-    s.exl3_marker = g_ptr;
-    s.exl3_ka = 4u;
-    s.exl3_half = 0u;
-    s.codes_row_stride_bytes = 8u * 64u * 2u;
+    s.format = Quant::WeightFormat::Exl3Mul24;
+    s.compute = Quant::ComputePolicy::Int8AccumI32;
+    s.payload.exl3.codes = g_ptr;
+    s.payload.exl3.suh = g_ptr;
+    s.payload.exl3.svh = g_ptr;
+    s.payload.exl3.marker = g_ptr;
+    s.payload.exl3.ka = 4u;
+    s.payload.exl3.half_rate = 0u;
+    s.payload.exl3.codes_row_stride_bytes = 8u * 64u * 2u;
     return s;
 }
 
@@ -103,7 +103,7 @@ MW::MatrixWeight mxfp4_matrix(uint32_t rows, uint32_t cols, uint32_t k_padded,
     return w;
 }
 
-}  // namespace
+}
 
 int main() {
     const shelf::qwen35::moe::Qwen35MoeTextConfig cfg = moe_config();
@@ -146,30 +146,31 @@ int main() {
     RT::WeightSlot dense_bf16{};
     dense_bf16.rows = 512;
     dense_bf16.cols = 2048;
-    dense_bf16.encoding = static_cast<uint8_t>(MW::MatrixEncoding::Bf16);
-    dense_bf16.device_ptr = g_ptr;
-    dense_bf16.bytes = static_cast<uint64_t>(dense_bf16.rows) * dense_bf16.cols * 2u;
+    dense_bf16.format = Quant::WeightFormat::Bf16;
+    dense_bf16.payload.bf16.data = g_ptr;
+    dense_bf16.payload.bf16.bytes = static_cast<uint64_t>(dense_bf16.rows) * dense_bf16.cols * 2u;
     ok_slot(dense_bf16, "dense bf16 slot accepted");
 
     ok_slot(mxfp4_slot(1024, 2048, 2048, 1u, 0, 0), "dense mxfp4 slot accepted");
     ok_slot(exl3_slot(), "exl3 slot accepted");
     {
         RT::WeightSlot s = exl3_slot();
-        s.exl3_suh = nullptr;
+        s.payload.exl3.suh = nullptr;
         rejected(s, "exl3 slot without suh rejected");
         s = exl3_slot();
-        s.exl3_ka = 9u;
+        s.payload.exl3.ka = 9u;
         rejected(s, "exl3 slot with a bad bit rate rejected");
         s = exl3_slot();
-        s.codes_row_stride_bytes = 7u;
+        s.payload.exl3.codes_row_stride_bytes = 7u;
         rejected(s, "exl3 slot with a bad trellis stride rejected");
         s = exl3_slot();
         s.cols = 64u;
         s.k_padded = 64u;
         rejected(s, "exl3 slot with a non-128 shape rejected");
         s = exl3_slot();
-        s.preshuffled = true;
-        rejected(s, "exl3 slot with a preshuffle flag rejected");
+        s.payload.exl3.ka = 0u;
+        s.payload.exl3.rate_blocks = nullptr;
+        rejected(s, "exl3 slot with zero bit rate and no rate_blocks rejected");
     }
 
     ok_slot(mxfp4_slot(pl.w13_rows, pl.w13_cols, pl.w13_k_padded, experts,
@@ -206,22 +207,15 @@ int main() {
              "rank-3 with k_padded not a multiple of 128 rejected");
 
     {
-        RT::WeightSlot s = mxfp4_slot(rows, cols, kp, experts,
-                                      Q::mxfp4_native_codes_batch_stride_bytes(rows, kp),
-                                      Q::mxfp4_native_scale_batch_stride_bytes(rows, kp));
-        s.encoding = static_cast<uint8_t>(MW::MatrixEncoding::Bf16);
-        s.device_ptr = g_ptr;
-        s.codes = nullptr;
-        s.scales = nullptr;
-        rejected(s, "rank-3 BF16 rejects MXFP4 layout");
         RT::WeightSlot plain{};
-        plain.device_ptr = g_ptr;
+        plain.format = Quant::WeightFormat::Bf16;
+        plain.payload.bf16.data = g_ptr;
         plain.rows = rows;
         plain.k_padded = plain.cols = cols;
         plain.experts = experts;
-        plain.bytes = static_cast<uint64_t>(experts) * rows * cols * 2;
+        plain.payload.bf16.bytes = static_cast<uint64_t>(experts) * rows * cols * 2;
         check(shelf::execution::validate_host_weight_slot(plain, 0).ok(), "contiguous BF16 experts");
-        plain.bytes -= 2;
+        plain.payload.bf16.bytes -= 2;
         rejected(plain, "truncated BF16 experts");
     }
 
@@ -229,19 +223,20 @@ int main() {
         const MW::MatrixWeight w = mxfp4_matrix(rows, cols, kp, experts);
         const RT::WeightSlot s = shelf::qwen_backbone::make_weight_slot(w);
         check(s.experts == experts, "make_weight_slot carries the expert count");
-        check(s.codes_batch_stride_bytes == w.codes_batch_stride_bytes,
+        check(s.payload.block.codes_batch_stride_bytes == w.codes_batch_stride_bytes,
               "make_weight_slot carries the codes batch stride");
-        check(s.scales_batch_stride_bytes == w.scales_batch_stride_bytes,
+        check(s.payload.block.scales_batch_stride_bytes == w.scales_batch_stride_bytes,
               "make_weight_slot carries the scales batch stride");
-        check(s.codes_row_stride_bytes == w.codes_row_stride_bytes &&
-                  s.scale_row_stride_bytes == w.scale_row_stride_bytes,
+        check(s.payload.block.codes_row_stride_bytes == w.codes_row_stride_bytes &&
+                  s.payload.block.scale_row_stride_bytes == w.scale_row_stride_bytes,
               "make_weight_slot keeps one expert's row strides");
     }
     {
         const MW::MatrixWeight w = mxfp4_matrix(5120, 2048, 2048, 1u);
         const RT::WeightSlot s = shelf::qwen_backbone::make_weight_slot(w);
         check(s.experts == 1u, "a dense weight slot has one expert");
-        check(s.codes_batch_stride_bytes == 0u && s.scales_batch_stride_bytes == 0u,
+        check(s.payload.block.codes_batch_stride_bytes == 0u &&
+                  s.payload.block.scales_batch_stride_bytes == 0u,
               "a dense weight slot has no batch stride");
     }
 
@@ -258,11 +253,11 @@ int main() {
             s.rows = 64;
             s.cols = c;
             s.k_padded = c;
-            s.encoding = static_cast<uint8_t>(MW::MatrixEncoding::Int8W32);
-            s.codes = g_ptr;
-            s.scales = g_ptr;
-            s.codes_row_stride_bytes = c;
-            s.scale_row_stride_bytes = (c / 32u) * 2u;
+            s.format = Quant::WeightFormat::Int8W32;
+            s.payload.block.codes = g_ptr;
+            s.payload.block.scales = g_ptr;
+            s.payload.block.codes_row_stride_bytes = c;
+            s.payload.block.scale_row_stride_bytes = (c / 32u) * 2u;
             return s;
         };
         ok_slot(int8_slot(96u), "int8_w32 slot with 32-aligned cols != 128 accepted");
@@ -270,10 +265,10 @@ int main() {
         RT::WeightSlot bad = int8_slot(95u);
         rejected(bad, "int8_w32 slot with non-32-aligned cols rejected");
         bad = int8_slot(96u);
-        bad.scales = nullptr;
+        bad.payload.block.scales = nullptr;
         rejected(bad, "int8_w32 slot without scales rejected");
         bad = int8_slot(96u);
-        bad.scale_row_stride_bytes = 2u;
+        bad.payload.block.scale_row_stride_bytes = 2u;
         rejected(bad, "int8_w32 slot with bad scale stride rejected");
     }
 

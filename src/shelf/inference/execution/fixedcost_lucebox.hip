@@ -143,10 +143,12 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
             (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) ||
              (qwen_moe && w.rows == 2048u && w.cols == 4096u)) &&
             (!ctx.tp_peer_armed || d.output_slots[0] != ctx.tp_peer_value) &&
-            w.k_padded == w.cols && (w.exl3_rate_blocks() || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
-            w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
-            w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled &&
-            (!w.exl3_half || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
+            w.k_padded == w.cols &&
+            (w.exl3_rate_blocks() || (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)) &&
+            w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 && w.experts == 1u &&
+            !w.has_exl3_linear_dense2b() && w.payload.exl3.codes && w.payload.exl3.suh &&
+            w.payload.exl3.svh &&
+            (!w.payload.exl3.half_rate || (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)) &&
             !w.output_col_total && !w.output_col_offset && layout.chunk_rows == rows) {
             ::shelf::kernel::Exl3GdnProducer producer{
                 reinterpret_cast<const float*>(norm.input),

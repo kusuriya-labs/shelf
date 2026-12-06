@@ -2,6 +2,8 @@
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/state/ple_conv_state_pool.h>
+#include <shelf/inference/state/state_spec.h>
 #include <shelf/kernels/model_dispatch_state.h>
 #include <shelf/kernels/optimized/ple.h>
 #include <shelf/kernels/fused/ple_conv.h>
@@ -194,7 +196,17 @@ Result<OptimizedLaunchResult> try_launch_ple_conv(const Program& program,
     const auto* state = find_state_binding(program, b.descriptor_slot);
     if (state == nullptr || state->kind != PrimitiveStateKind::PLE_CONV_STATE)
         return bad("ple conv: state binding missing");
-    const auto& view = ctx.model_state.ple_conv;
+    const auto* ple_table_view = ctx.state_views.device_view_as<::shelf::state::PleConvStatePoolDeviceView>(
+        ::shelf::state::kStateIdPleConv);
+    ::shelf::kernel::PleConvStateView view = ctx.model_state.ple_conv;
+    if (ple_table_view != nullptr) {
+        view.base = ple_table_view->base;
+        view.max_sequences = ple_table_view->max_sequences;
+        view.channels = ple_table_view->channels;
+        view.slot_stride = ple_table_view->slot_stride;
+        view.layer_stride = ple_table_view->layer_stride;
+        view.history_stride = ple_table_view->history_stride;
+    }
     if (view.base == nullptr || view.max_sequences == 0u || view.channels == 0u ||
         view.slot_stride == 0u || view.layer_stride == 0u ||
         view.history_stride < view.channels) {

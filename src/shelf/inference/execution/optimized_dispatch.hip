@@ -7,7 +7,6 @@
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/moe_hybrid_decode.h>
 #include <shelf/kernels/fused/moe/hybrid_decode.h>
-#include <shelf/inference/execution/hunyuan_decode.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/inference/execution/boundary_deferred.h>
 #include <shelf/inference/execution/final_producer.h>
@@ -275,26 +274,28 @@ Result<OptimizedLaunchResult> try_launch_linear_fp8(
     hipStream_t stream) {
     if (b.output_count != 1 || b.input_count != 0)
         return Status::invalid_state("fp8 linear: bad io count", __FILE__, __LINE__);
-    if (b.compute_spec != 1u)
-        return Status::invalid_state("fp8 linear: compute_spec != 1", __FILE__, __LINE__);
+    if (b.compute_spec != static_cast<uint32_t>(::shelf::quantization::ComputePolicy::W8A8AccumF32))
+        return Status::invalid_state("fp8 linear: compute_spec != W8A8AccumF32", __FILE__, __LINE__);
     if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
         return Status::invalid_state("fp8 linear: weight_index invalid", __FILE__, __LINE__);
     if (b.workspace_slot >= program.workspace.ranges.size())
         return Status::invalid_state("fp8 linear: workspace_slot invalid", __FILE__, __LINE__);
     const ::shelf::runtime::WeightSlot e = ctx.weights[b.weight_index];
-    if (e.encoding != 1u)
+    if (e.format != ::shelf::quantization::WeightFormat::Fp8Block128)
         return Status::invalid_state("fp8 linear: encoding != Fp8", __FILE__, __LINE__);
-    if (e.codes == nullptr || e.scales == nullptr)
+    if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr)
         return Status::invalid_state("fp8 linear: weight view missing", __FILE__, __LINE__);
     if (e.rows == 0 || e.cols == 0)
         return Status::invalid_state("fp8 linear: weight dims == 0", __FILE__, __LINE__);
     const uint32_t wkp = e.k_padded;
     if (wkp < e.cols || (wkp & 127u) != 0u)
         return Status::invalid_state("fp8 linear: weight k_padded invalid", __FILE__, __LINE__);
-    if (!quantization::weight_scale_group_matches(e.weight_scale_group, quantization::QuantKernelKind::LinearFp8Finegrained))
+    if (!quantization::weight_scale_group_matches(
+            e.payload.block.weight_scale_group,
+            quantization::QuantKernelKind::LinearFp8Finegrained))
         return Status::invalid_state("fp8 linear: weight_scale_group unsupported", __FILE__, __LINE__);
-    const uint32_t sstride = e.storage_scale_stride_bytes;
-    if (sstride != (wkp / e.weight_scale_group) * 4u)
+    const uint32_t sstride = e.payload.block.storage_scale_stride_bytes;
+    if (sstride != (wkp / e.payload.block.weight_scale_group) * 4u)
         return Status::invalid_state("fp8 linear: storage_scale_stride invalid", __FILE__, __LINE__);
     const uint32_t akp = b.activation_kp;
     if (akp != wkp)
@@ -339,7 +340,7 @@ Result<OptimizedLaunchResult> try_launch_linear_fp8(
     if (!config) {
         return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     }
-    if (!e.preshuffled)
+    if (!e.payload.block.preshuffled)
         return Status::invalid_state("fp8 linear: weight not preshuffled to native layout",
                                    __FILE__, __LINE__);
     const uint64_t range_off = program.workspace.ranges[b.workspace_slot].offset;
@@ -353,13 +354,13 @@ Result<OptimizedLaunchResult> try_launch_linear_fp8(
                  : ::shelf::kernel::Fp8FinegrainedGemmOutputDType::F32;
     hipError_t herr = ::shelf::kernel::launch_gemm_fp8_finegrained_w8a8_wmma_auto(
             *config,
-            static_cast<const uint8_t*>(e.codes),
-            static_cast<const float*>(e.scales),
+            static_cast<const uint8_t*>(e.payload.block.codes),
+            static_cast<const float*>(e.payload.block.scales),
             reinterpret_cast<const int8_t*>(acodes), ascales,
             out.ptr, odt,
             rows, e.rows, wkp,
             sstride, b.activation_code_stride, b.activation_scale_stride,
-            out.row_stride, stream, e.weight_scale_group);
+            out.row_stride, stream, e.payload.block.weight_scale_group);
     if (herr == hipErrorNotSupported)
         return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     if (herr != hipSuccess)
@@ -377,32 +378,33 @@ Result<OptimizedLaunchResult> try_launch_linear_mxfp4(
     hipStream_t stream) {
     if (b.output_count != 1 || b.input_count != 0)
         return Status::invalid_state("mxfp4 linear: bad io count", __FILE__, __LINE__);
-    if (b.compute_spec != 2u)
-        return Status::invalid_state("mxfp4 linear: compute_spec != MXFP4_W4A8", __FILE__, __LINE__);
+    if (b.compute_spec != static_cast<uint32_t>(::shelf::quantization::ComputePolicy::W4A8AccumF32))
+        return Status::invalid_state("mxfp4 linear: compute_spec != W4A8AccumF32", __FILE__, __LINE__);
     if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
         return Status::invalid_state("mxfp4 linear: weight_index invalid", __FILE__, __LINE__);
     if (b.workspace_slot >= program.workspace.ranges.size())
         return Status::invalid_state("mxfp4 linear: workspace_slot invalid", __FILE__, __LINE__);
     const ::shelf::runtime::WeightSlot e = ctx.weights[b.weight_index];
-    if (e.encoding != 3u)
+    if (e.format != ::shelf::quantization::WeightFormat::Mxfp4G32)
         return Status::invalid_state("mxfp4 linear: encoding != Mxfp4", __FILE__, __LINE__);
-    if (e.codes == nullptr || e.scales == nullptr)
+    if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr)
         return Status::invalid_state("mxfp4 linear: weight view missing", __FILE__, __LINE__);
 
     if (e.rows == 0 || e.cols == 0)
         return Status::invalid_state("mxfp4 linear: weight dims == 0", __FILE__, __LINE__);
-    if (!e.preshuffled)
+    if (!e.payload.block.preshuffled)
         return Status::invalid_state("mxfp4 linear: weight not preshuffled to native layout",
                                      __FILE__, __LINE__);
     const uint32_t wkp = e.k_padded;
     if (wkp < e.cols || (wkp & 127u) != 0u)
         return Status::invalid_state("mxfp4 linear: weight k_padded invalid", __FILE__, __LINE__);
-    if (e.weight_scale_group != 32u)
+    if (e.payload.block.weight_scale_group != 32u)
         return Status::invalid_state("mxfp4 linear: weight_scale_group must be 32",
                                      __FILE__, __LINE__);
     const uint32_t nb = wkp >> 5;
-    if (e.codes_row_stride_bytes != nb * 256u || e.scale_row_stride_bytes != nb ||
-        e.storage_scale_stride_bytes != nb) {
+    if (e.payload.block.codes_row_stride_bytes != nb * 256u ||
+        e.payload.block.scale_row_stride_bytes != nb ||
+        e.payload.block.storage_scale_stride_bytes != nb) {
         return Status::invalid_state("mxfp4 linear: weight strides are not the native layout",
                                      __FILE__, __LINE__);
     }
@@ -463,15 +465,15 @@ Result<OptimizedLaunchResult> try_launch_linear_mxfp4(
                  : ::shelf::kernel::Mxfp4GemmOutputDType::F32;
     hipError_t herr = ::shelf::kernel::launch_gemm_mxfp4_w4a8_auto(
         *config,
-        static_cast<const uint8_t*>(e.codes),
-        static_cast<const uint8_t*>(e.scales),
-        shelf::kernel::mxfp4_gemm_folds_row_ref(config->id) && e.row_ref_exact &&
-                e.row_ref != nullptr
-            ? static_cast<const uint8_t*>(e.row_ref) : nullptr,
+        static_cast<const uint8_t*>(e.payload.block.codes),
+        static_cast<const uint8_t*>(e.payload.block.scales),
+        shelf::kernel::mxfp4_gemm_folds_row_ref(config->id) && e.payload.block.row_ref_exact &&
+                e.payload.block.row_ref != nullptr
+            ? static_cast<const uint8_t*>(e.payload.block.row_ref) : nullptr,
         reinterpret_cast<const int8_t*>(acodes), ascales,
         out.ptr, odt,
         rows, e.rows, wkp,
-        e.scale_row_stride_bytes, b.activation_code_stride, b.activation_scale_stride,
+        e.payload.block.scale_row_stride_bytes, b.activation_code_stride, b.activation_scale_stride,
         out.row_stride, stream);
     if (herr == hipErrorNotSupported)
         return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
@@ -494,9 +496,9 @@ Result<PhysicalResolveStatus> resolve_bf16_physical(
     if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
         return Status::invalid_state("bf16 gemv: weight_index invalid", __FILE__, __LINE__);
     const ::shelf::runtime::WeightSlot e = ctx.weights[b.weight_index];
-    if (e.encoding != 0u)
+    if (e.format != ::shelf::quantization::WeightFormat::Bf16)
         return Status::invalid_state("bf16 gemv: encoding != 0", __FILE__, __LINE__);
-    if (e.device_ptr == nullptr || e.codes != nullptr || e.scales != nullptr)
+    if (e.payload.bf16.data == nullptr)
         return Status::invalid_state("bf16 gemv: bad weight slot", __FILE__, __LINE__);
     if (e.rows == 0 || e.cols == 0)
         return Status::invalid_state("bf16 gemv: weight dims == 0", __FILE__, __LINE__);
@@ -530,7 +532,7 @@ Result<PhysicalResolveStatus> resolve_bf16_physical(
     const uint32_t rows = rows_for(dst, ctx);
     if (rows == 0)
         return PhysicalResolveStatus::Skipped;
-    const ::shelf::bf16_t* weight = static_cast<const ::shelf::bf16_t*>(e.device_ptr);
+    const ::shelf::bf16_t* weight = static_cast<const ::shelf::bf16_t*>(e.payload.bf16.data);
     const ::shelf::bf16_t* input = static_cast<const ::shelf::bf16_t*>(in.ptr);
     const uint64_t output_offset_bytes =
         static_cast<uint64_t>(e.output_col_offset) * value_dtype_bytes(dst.dtype);
@@ -552,7 +554,7 @@ Result<PhysicalResolveStatus> resolve_bf16_physical(
                      rows, static_cast<unsigned>(config->id));
     }
 
-    out.weight = reinterpret_cast<uint64_t>(e.device_ptr);
+    out.weight = reinterpret_cast<uint64_t>(e.payload.bf16.data);
     out.input = reinterpret_cast<uint64_t>(in.ptr);
     out.output = reinterpret_cast<uint64_t>(dst.ptr) + output_offset_bytes;
     out.rows = rows;
@@ -661,9 +663,11 @@ bool exl3_prefill_producer_enabled() {
 }
 
 bool exl3_prefill_rb32_weight_ok(const ::shelf::runtime::WeightSlot& w) {
-    return w.encoding == 4u && w.device_ptr == nullptr && w.codes != nullptr &&
-           w.exl3_suh != nullptr && w.exl3_svh != nullptr && !w.preshuffled &&
-           !w.plamo_exl3_linear && (w.exl3_rate_blocks() || w.exl3_half || w.exl3_ka == 4u) &&
+    return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+           w.payload.exl3.codes != nullptr &&
+           w.payload.exl3.suh != nullptr && w.payload.exl3.svh != nullptr &&
+           !w.has_exl3_linear_dense2b() &&
+           (w.exl3_rate_blocks() || w.payload.exl3.half_rate || w.payload.exl3.ka == 4u) &&
            w.experts == 1u && w.output_col_total == 0u && w.output_col_offset == 0u &&
            w.rows != 0u && w.cols != 0u && w.k_padded == w.cols &&
            (w.rows % 128u) == 0u && (w.cols % 128u) == 0u;
@@ -728,7 +732,7 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
     // plane and applies rotate-out in its epilogue, so the int32 accumulator never
     // reaches memory. A shape that the tile cannot take keeps the trellis path.
     const bool super64 = (n % 256u) == 0u && (k % 64u) == 0u;
-    const bool plamo_prefill = e.plamo_exl3_linear && plamo_enabled &&
+    const bool plamo_prefill = e.has_exl3_linear_dense2b() && plamo_enabled &&
                                std::getenv("SHELF_EXL3_INT8_DENSE") == nullptr;
     const bool dense_ok = ctx.exl3_dense != nullptr && ctx.exl3_rowsum != nullptr && layout.fits;
     static const bool fused_small_batch = [] {
@@ -750,17 +754,17 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
             (!gdn_producer || !gdn_producer->b1_hybrid);
         const bool super64_fused = super64 && out_bf16 && !plamo_prefill;
         const bool use_dense =
-            !e.exl3_rate_blocks() && !e.exl3_half && !producer && !gdn_producer && !attn_producer && !final_producer &&
+            !e.exl3_rate_blocks() && !e.payload.exl3.half_rate && !producer && !gdn_producer && !attn_producer && !final_producer &&
             super64 && exl3_mul24_use_dense(dense_ok, n_rows, dense_min_rows, ctx.exl3_rowsum_bytes);
         const ::shelf::bf16_t* x = reinterpret_cast<const ::shelf::bf16_t*>(in.ptr) + static_cast<size_t>(r0) * in.row_stride;
-        const uint16_t* suh = static_cast<const uint16_t*>(e.exl3_suh);
-        const uint16_t* svh = static_cast<const uint16_t*>(e.exl3_svh);
+        const uint16_t* suh = static_cast<const uint16_t*>(e.payload.exl3.suh);
+        const uint16_t* svh = static_cast<const uint16_t*>(e.payload.exl3.svh);
         void* out_ptr = static_cast<uint8_t*>(dst.ptr) +
             (static_cast<uint64_t>(e.output_col_offset) + static_cast<uint64_t>(r0) * dst.row_stride) * out_elem_bytes;
         const auto out_dtype =
             out_bf16 ? ::shelf::kernel::Exl3OutputDType::BF16 : ::shelf::kernel::Exl3OutputDType::F32;
-        bool fused_linear_ok = !e.exl3_half && fused_small_batch && !use_dense && r0 == 0u && n_rows == rows && out_bf16 && rows <= 32u &&
-            (e.exl3_ka == 3u || e.exl3_ka == 4u) && e.output_col_total == 0u && e.output_col_offset == 0u &&
+        bool fused_linear_ok = !e.payload.exl3.half_rate && fused_small_batch && !use_dense && r0 == 0u && n_rows == rows && out_bf16 && rows <= 32u &&
+            (e.payload.exl3.ka == 3u || e.payload.exl3.ka == 4u) && e.output_col_total == 0u && e.output_col_offset == 0u &&
             in.row_stride % 4u == 0u && dst.row_stride % 4u == 0u && producer == nullptr && gdn_producer == nullptr &&
             attn_producer == nullptr && final_producer == nullptr && deferred == nullptr;
         if (fused_linear_ok) {
@@ -772,7 +776,7 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
             if (fused_linear_ok) {
                 const hipError_t fused_error = ::shelf::kernel::launch_exl3_mul24_fused_linear(
                     reinterpret_cast<const uint16_t*>(x), in.row_stride, suh, svh,
-                    static_cast<const uint16_t*>(e.codes), out_ptr, dst.row_stride, rows, n, k, e.exl3_ka, stream);
+                    static_cast<const uint16_t*>(e.payload.exl3.codes), out_ptr, dst.row_stride, rows, n, k, e.payload.exl3.ka, stream);
                 if (fused_error == hipSuccess) {
                     record_physical_launch(1u);
                     record_optimized_op();
@@ -818,9 +822,9 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                 ++launches;
                 herr = ::shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
                     codes, scales, code_stride, scale_stride_bytes,
-                    static_cast<const uint16_t*>(e.codes), e.exl3_ka,
+                    static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka,
                     static_cast<int8_t*>(ctx.exl3_dense), ctl, svh, out_ptr, dst.row_stride,
-                    n_rows, n, k, stream, false, e.exl3_half, e.exl3_rate_blocks());
+                    n_rows, n, k, stream, false, e.payload.exl3.half_rate, e.exl3_rate_blocks());
                 if (herr == hipSuccess) {
                     ++launches;
                     done = true;
@@ -876,12 +880,12 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                 }
             }
             const bool super64_gemmd = super64_fused && prefill_mode == Exl3PrefillMode::Super64Gemmd &&
-                e.exl3_ka == 4u && (code_stride % 16u) == 0u && (dst.row_stride % 2u) == 0u &&
+                e.payload.exl3.ka == 4u && (code_stride % 16u) == 0u && (dst.row_stride % 2u) == 0u &&
                 ctx.exl3_accum_bytes >= static_cast<uint64_t>(n / 256u) * 12u;
             if (herr == hipSuccess && !super64_gemmd) {
                 const uint32_t timing = semantic_timing_enabled() ? semantic_timing_start(stream) : 0xffffffffu;
                 herr = ::shelf::kernel::launch_exl3_mul24_recon_super64(
-                    static_cast<const uint16_t*>(e.codes), e.exl3_ka, dense, n, k, stream);
+                    static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka, dense, n, k, stream);
                 if (semantic_timing_enabled())
                     semantic_timing_finish(stream, timing, 0xffff0002u,
                                            static_cast<uint32_t>(SemPath::Optimized), 0);
@@ -893,7 +897,7 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                     herr = hipMemsetAsync(s_ctl, 0, static_cast<size_t>(n / 256u) * 12u, stream);
                     if (herr == hipSuccess) {
                         herr = ::shelf::kernel::launch_exl3_mul24_prefill_super64_gemmd(
-                            codes, code_stride, static_cast<const uint16_t*>(e.codes), e.exl3_ka,
+                            codes, code_stride, static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka,
                             dense, s_ctl, rowscale, slots, svh, out_ptr, dst.row_stride,
                             n_rows, n, k, stream);
                     }
@@ -916,13 +920,13 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                 if (plamo_prefill)
                     herr = ::shelf::kernel::launch_plamo_exl3_flagged_gemm(
                         codes_f, scales_f, code_stride, scale_stride_bytes,
-                        static_cast<const uint16_t *>(e.codes), e.exl3_ka, yprime2, cap, count, n, k,
-                        stream);
+                        static_cast<const uint16_t *>(e.payload.exl3.codes), e.payload.exl3.ka,
+                        yprime2, cap, count, n, k, stream);
                 else
                     herr = ::shelf::kernel::launch_exl3_mul24_gemm(
                         codes_f, scales_f, code_stride, scale_stride_bytes,
-                        static_cast<const uint16_t *>(e.codes), e.exl3_ka, yprime2, cap, n, k, 1u, stream,
-                        count);
+                        static_cast<const uint16_t *>(e.payload.exl3.codes), e.payload.exl3.ka,
+                        yprime2, cap, n, k, 1u, stream, count);
                 if (semantic_timing_enabled())
                     semantic_timing_finish(stream, timing, 0xffff0004u,
                                            static_cast<uint32_t>(SemPath::Optimized), 0);
@@ -951,8 +955,8 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
         if (!done && herr == hipSuccess) {
             const uint32_t split_rows =
                 ctx.splitk_tuning_rows != 0u ? ctx.splitk_tuning_rows : n_rows;
-            uint32_t splits = ::shelf::kernel::exl3_mul24_gemm_splits(split_rows, n, k, scratch_rows, e.exl3_ka);
-            if (e.plamo_exl3_split4 && ctx.num_prefill_requests == 0u && ctx.splitk_tuning_rows == 0u &&
+            uint32_t splits = ::shelf::kernel::exl3_mul24_gemm_splits(split_rows, n, k, scratch_rows, e.payload.exl3.ka);
+            if (e.has_exl3_split4() && ctx.num_prefill_requests == 0u && ctx.splitk_tuning_rows == 0u &&
                 n_rows > 16u && n_rows <= 64u && scratch_rows >= 4u * n_rows)
                 splits = 4u;
             herr = final_producer ? launch_final_gather_norm_rotate(
@@ -971,10 +975,11 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                 x, in.row_stride, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream);
             if (herr == hipSuccess)
                 herr = ::shelf::kernel::launch_exl3_mul24_gemm(
-                    codes, scales, code_stride, scale_stride_bytes, static_cast<const uint16_t*>(e.codes), e.exl3_ka,
-                    yprime, n_rows, n, k, splits, stream, nullptr, e.exl3_half, e.exl3_rate_blocks());
+                    codes, scales, code_stride, scale_stride_bytes,
+                    static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka,
+                    yprime, n_rows, n, k, splits, stream, nullptr, e.payload.exl3.half_rate, e.exl3_rate_blocks());
             const bool can_defer = deferred && r0 == 0u && n_rows == rows && n == 5120u &&
-                out_bf16 && e.output_col_total == 0u && !e.plamo_exl3_linear && rows <= 16u;
+                out_bf16 && e.output_col_total == 0u && !e.has_exl3_linear_dense2b() && rows <= 16u;
             if (herr == hipSuccess && can_defer) {
                 *deferred = {yprime, svh, out_ptr, rows, n, dst.row_stride, splits};
             } else if (herr == hipSuccess) {
@@ -1005,8 +1010,9 @@ Result<OptimizedLaunchResult> try_launch_linear_exl3_mul24(
     if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
         return Status::invalid_state("exl3 int8 linear: weight_index invalid", __FILE__, __LINE__);
     const ::shelf::runtime::WeightSlot e = ctx.weights[b.weight_index];
-    if (e.encoding != 4u || e.device_ptr != nullptr || e.codes == nullptr || e.exl3_suh == nullptr ||
-        e.exl3_svh == nullptr || e.preshuffled) {
+    if (e.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+        e.payload.exl3.codes == nullptr || e.payload.exl3.suh == nullptr ||
+        e.payload.exl3.svh == nullptr) {
         return Status::invalid_state("exl3 int8 linear: bad weight slot", __FILE__, __LINE__);
     }
     if (e.rows == 0 || e.cols == 0 || e.k_padded != e.cols || (e.cols % 128u) != 0u || (e.rows % 128u) != 0u)
@@ -1057,8 +1063,9 @@ Result<OptimizedLaunchResult> try_launch_mtp_fc_hidden_combine(
     else return miss;
     const uint32_t weight_idx = d0.weight_index;
     const ::shelf::runtime::WeightSlot& w = ctx.weights[weight_idx];
-    if (w.encoding != 4u || w.device_ptr != nullptr || w.codes == nullptr ||
-        w.exl3_suh == nullptr || w.exl3_svh == nullptr || w.preshuffled ||
+    if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+        w.payload.exl3.codes == nullptr || w.payload.exl3.suh == nullptr ||
+        w.payload.exl3.svh == nullptr ||
         w.output_col_total != 0u || w.output_col_offset != 0u ||
         w.rows == 0u || w.cols == 0u || w.k_padded != w.cols ||
         (w.cols % 128u) != 0u || (w.rows % 128u) != 0u)
@@ -1321,8 +1328,9 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
     } else {
         if (b0.weight_index >= ctx.weight_count || ctx.weights == nullptr) return miss;
         const auto& e = ctx.weights[b0.weight_index];
-        if (e.encoding != static_cast<uint8_t>(::shelf::weights::MatrixEncoding::Int8W32)) return miss;
-        if (e.codes == nullptr || e.scales == nullptr || e.rows == 0u || e.cols == 0u) return miss;
+        if (e.format != ::shelf::quantization::WeightFormat::Int8W32) return miss;
+        if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr ||
+            e.rows == 0u || e.cols == 0u) return miss;
         if ((e.cols % 32u) != 0u || e.k_padded != e.cols) return miss;
         if (e.rows != hc * hidden || e.output_col_offset != 0u || e.output_col_total != 0u) return miss;
         auto in_res = resolve_host_value(program, ::shelf::runtime::ValueId{b0.input_slots[0]}, ctx);
@@ -1337,8 +1345,8 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
         if (inv.row_stride < e.cols || out0v.row_stride < e.rows) return miss;
         rows = rows_for(out0v, ctx);
         if (rows == 0u || rows > ::shelf::kernel::kBf16GemmExactRowsKernelMax) return miss;
-        up_weight = e.codes;
-        up_scales = e.scales;
+        up_weight = e.payload.block.codes;
+        up_scales = e.payload.block.scales;
         input_ptr = inv.ptr;
         k = e.cols;
         input_stride = inv.row_stride;
@@ -1400,8 +1408,9 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
     if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
         return miss;
     const auto& e = ctx.weights[b.weight_index];
-    if (e.encoding != static_cast<uint8_t>(::shelf::weights::MatrixEncoding::Int8W32)) return miss;
-    if (e.codes == nullptr || e.scales == nullptr || e.rows == 0u || e.cols == 0u) return miss;
+    if (e.format != ::shelf::quantization::WeightFormat::Int8W32) return miss;
+    if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr ||
+        e.rows == 0u || e.cols == 0u) return miss;
     if ((e.cols % 32u) != 0u || e.k_padded != e.cols) return miss;
     auto input = resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
     if (!input.ok()) return input.status();
@@ -1426,8 +1435,8 @@ Result<OptimizedLaunchResult> try_launch_linear_int8_w32(
                     static_cast<std::size_t>(e.output_col_offset) * out_elem_bytes;
     const hipError_t herr = ::shelf::kernel::launch_linear_int8_w32(
         static_cast<const ::shelf::bf16_t*>(inv.ptr), inv.row_stride,
-        static_cast<const uint8_t*>(e.codes),
-        static_cast<const ::shelf::fp16_t*>(e.scales), out_ptr, outv.row_stride,
+        static_cast<const uint8_t*>(e.payload.block.codes),
+        static_cast<const ::shelf::fp16_t*>(e.payload.block.scales), out_ptr, outv.row_stride,
         out_bf16 ? ::shelf::kernel::Int8W32GemmOutputDType::BF16
                  : ::shelf::kernel::Int8W32GemmOutputDType::F32,
         rows, e.rows, e.cols, stream);
@@ -1455,16 +1464,18 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
     const auto& binding = program.dispatches[first];
     if (binding.weight_index >= ctx.weight_count || ctx.weights == nullptr) return miss;
     const auto& weight = ctx.weights[binding.weight_index];
-    const bool is_plamo = weight.plamo_exl3_linear;
+    const bool is_plamo = weight.has_exl3_linear_dense2b();
     static const bool generic_enabled = std::getenv("SHELF_EXL3_INT8_ROTATE_F4") == nullptr &&
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
     auto valid_proj_weight = [&](const ::shelf::runtime::WeightSlot& w, uint32_t r) {
-        if (r > 16u) return !w.exl3_rate_blocks() && !w.exl3_half && w.exl3_ka == 4u;
-        if (w.exl3_rate_blocks()) return w.exl3_ka == 0u && !w.exl3_half;
-        return w.exl3_half ? (w.exl3_ka >= 2u && w.exl3_ka <= 4u)
-                           : (w.exl3_ka == 3u || w.exl3_ka == 4u);
+        if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24) return false;
+        if (r > 16u) return !w.exl3_rate_blocks() && !w.payload.exl3.half_rate && w.payload.exl3.ka == 4u;
+        if (w.exl3_rate_blocks()) return w.payload.exl3.ka == 0u && !w.payload.exl3.half_rate;
+        return w.payload.exl3.half_rate ? (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)
+                                   : (w.payload.exl3.ka == 3u || w.payload.exl3.ka == 4u);
     };
-    const bool small_batch_only = weight.exl3_rate_blocks() != nullptr || weight.exl3_half || weight.exl3_ka == 3u;
+    const bool small_batch_only = weight.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+        (weight.exl3_rate_blocks() != nullptr || weight.payload.exl3.half_rate || weight.payload.exl3.ka == 3u);
     if (!is_plamo && (!valid_proj_weight(weight, 1u) ||
                       ctx.layer_override_count != 0u || !generic_enabled))
         return miss;
@@ -1487,7 +1498,8 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
         return env ? std::max(65u, static_cast<uint32_t>(std::strtoul(env, nullptr, 10))) : 65u;
     }();
     const bool use_prefill = is_plamo && prefill_mode != 0u && rows >= prefill_rows &&
-        (weight.exl3_ka == 4u || weight.exl3_ka == 5u);
+        weight.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+        (weight.payload.exl3.ka == 4u || weight.payload.exl3.ka == 5u);
     if (rows == 0u || (!is_plamo && (!valid_proj_weight(weight, rows) || rows > (small_batch_only ? 16u : 64u))) || (rows >= 256u && !use_prefill) || input.value().dtype != ValueDType::BF16 ||
         output.value().dtype != ValueDType::BF16 ||
         ctx.exl3_xrot == nullptr || ctx.exl3_accum == nullptr)
@@ -1501,7 +1513,9 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
     auto bits_match = [&](const ::shelf::runtime::WeightSlot& w) {
         if (allow_mixed_group)
             return valid_proj_weight(w, rows);
-        return weight.exl3_ka == w.exl3_ka && weight.exl3_half == w.exl3_half &&
+        return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+               weight.payload.exl3.ka == w.payload.exl3.ka &&
+               weight.payload.exl3.half_rate == w.payload.exl3.half_rate &&
                weight.exl3_rate_blocks() == w.exl3_rate_blocks();
     };
     uint32_t count = 0u;
@@ -1516,10 +1530,11 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
                 b.output_count != 1u || b.input_slots[0] != binding.input_slots[0] ||
                 b.weight_index >= ctx.weight_count) break;
             const auto& w = ctx.weights[b.weight_index];
-            if (w.plamo_exl3_linear || w.encoding != 4u || w.device_ptr != nullptr ||
+            if (w.has_exl3_linear_dense2b() ||
+                w.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
                 !bits_match(w) || w.cols != weight.cols || w.k_padded != w.cols || w.experts != 1u ||
                 w.rows == 0u || w.rows % 128u != 0u || w.output_col_total != 0u || w.output_col_offset != 0u ||
-                w.preshuffled || !w.codes || !w.exl3_suh || !w.exl3_svh) break;
+                !w.payload.exl3.codes || !w.payload.exl3.suh || !w.payload.exl3.svh) break;
             ++count;
         }
         if (count < 2u) return miss;
@@ -1540,19 +1555,23 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
             b.output_count != 1u || b.input_slots[0] != binding.input_slots[0] ||
             b.weight_index >= ctx.weight_count) return miss;
         const auto& w = ctx.weights[b.weight_index];
-        if (w.exl3_ka == 3u && !w.exl3_half) group.three_bit_mask |= 1u << j;
+        if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24) return miss;
+        if (w.payload.exl3.ka == 3u && !w.payload.exl3.half_rate) group.three_bit_mask |= 1u << j;
         if (!is_plamo) {
             proj_rates.rate_x2[j] = w.exl3_rate_blocks()
                 ? 0u
-                : static_cast<uint8_t>(2u * w.exl3_ka + (w.exl3_half ? 1u : 0u));
+                : static_cast<uint8_t>(2u * w.payload.exl3.ka + (w.payload.exl3.half_rate ? 1u : 0u));
             proj_rates.rate_blocks[j] = w.exl3_rate_blocks();
         }
         const uint32_t expected_n = count == 3u && j != 0u ? 512u : weight.rows;
-        if (w.plamo_exl3_linear != is_plamo || w.encoding != 4u || w.device_ptr != nullptr ||
-            !(is_plamo ? (w.exl3_ka == weight.exl3_ka && !w.exl3_half && !w.exl3_rate_blocks()) : bits_match(w)) ||
+        if (w.has_exl3_linear_dense2b() != is_plamo ||
+            !(is_plamo ? (w.payload.exl3.ka == weight.payload.exl3.ka && !w.payload.exl3.half_rate &&
+                          !w.exl3_rate_blocks())
+                       : bits_match(w)) ||
             w.cols != group.k || (is_plamo && w.rows != expected_n) ||
-            w.output_col_total != 0u || w.preshuffled ||
-            w.codes == nullptr || w.exl3_suh == nullptr || w.exl3_svh == nullptr)
+            w.output_col_total != 0u ||
+            w.payload.exl3.codes == nullptr || w.payload.exl3.suh == nullptr ||
+            w.payload.exl3.svh == nullptr)
             return miss;
         auto dst = resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
         if (!dst.ok()) return dst.status();
@@ -1580,15 +1599,15 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
         p.n = w.rows;
         p.out_stride = dst.value().row_stride;
         p.out = static_cast<::shelf::bf16_t*>(dst.value().ptr);
-        p.trellis = static_cast<const uint16_t*>(w.codes);
-        p.suh = static_cast<const uint16_t*>(w.exl3_suh);
-        p.svh = static_cast<const uint16_t*>(w.exl3_svh);
+        p.trellis = static_cast<const uint16_t*>(w.payload.exl3.codes);
+        p.suh = static_cast<const uint16_t*>(w.payload.exl3.suh);
+        p.svh = static_cast<const uint16_t*>(w.payload.exl3.svh);
         const uint32_t scratch_rows = static_cast<uint32_t>(std::min<uint64_t>(
             ctx.exl3_accum_bytes / (static_cast<uint64_t>(p.n) * 4u), UINT32_MAX));
         const uint32_t split_rows =
             ctx.splitk_tuning_rows != 0u ? ctx.splitk_tuning_rows : rows;
-        p.splits = ::shelf::kernel::exl3_mul24_gemm_splits(split_rows, p.n, group.k, scratch_rows, w.exl3_ka);
-        if (w.plamo_exl3_split4 && ctx.num_prefill_requests == 0u && ctx.splitk_tuning_rows == 0u &&
+        p.splits = ::shelf::kernel::exl3_mul24_gemm_splits(split_rows, p.n, group.k, scratch_rows, w.payload.exl3.ka);
+        if (w.has_exl3_split4() && ctx.num_prefill_requests == 0u && ctx.splitk_tuning_rows == 0u &&
             rows > 16u && rows <= 64u && scratch_rows >= 4u * rows) p.splits = 4u;
         xoffset = align(xoffset);
         p.codes = reinterpret_cast<int8_t*>(static_cast<uint8_t*>(ctx.exl3_xrot) + xoffset);
@@ -1635,7 +1654,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
             return Status::hip_error("plamo swiglu rotate", hipGetErrorString(err), __FILE__, __LINE__);
     }
     if (producer != nullptr && producer->kernel_id == KernelId::RMS_NORM) {
-        const bool hybrid = !is_plamo && group.k == 2048u && weight.exl3_ka == 4u &&
+        const bool hybrid = !is_plamo && group.k == 2048u && weight.payload.exl3.ka == 4u &&
             weight.rows == 8192u && moe_hybrid_decode_enabled(program, ctx);
         if (rows != 1u || (!hybrid && (!is_plamo || group.k != 2560u)) ||
             producer->output_count != 1u || producer->output_slots[0] != binding.input_slots[0] ||
@@ -1675,7 +1694,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
     if (use_prefill) {
         ::shelf::kernel::PlamoExl3PrefillGroup prefill{};
         prefill.projection = group;
-        prefill.cached = prefill_mode == 3u || (prefill_mode == 1u && weight.exl3_ka == 5u);
+        prefill.cached = prefill_mode == 3u || (prefill_mode == 1u && weight.payload.exl3.ka == 5u);
         prefill.rowscaled = rows >= 256u;
         static const float flag_share = [] {
             const char* env = std::getenv("SHELF_EXL3_INT8_FLAG");
@@ -1715,18 +1734,18 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
         }
         if (err == hipSuccess && prefill.cached) {
             err = stage(0xffff0011u, [&] {
-                return ::shelf::kernel::launch_plamo_exl3_prefill_recon(prefill, weight.exl3_ka, stream);
+                return ::shelf::kernel::launch_plamo_exl3_prefill_recon(prefill, weight.payload.exl3.ka, stream);
             });
             ++launch_count;
         }
         if (err == hipSuccess) {
             err = stage(0xffff0012u, [&] {
-                return ::shelf::kernel::launch_plamo_exl3_prefill_gemm(prefill, weight.exl3_ka, stream);
+                return ::shelf::kernel::launch_plamo_exl3_prefill_gemm(prefill, weight.payload.exl3.ka, stream);
             });
             ++launch_count;
         }
     } else {
-        err = ::shelf::kernel::launch_plamo_exl3_projection(group, weight.exl3_ka, stream, &launch_count,
+        err = ::shelf::kernel::launch_plamo_exl3_projection(group, weight.payload.exl3.ka, stream, &launch_count,
                                                             is_plamo, producer != nullptr,
                                                             b1_act, b1_act_stride,
                                                             is_plamo ? nullptr : &proj_rates);
@@ -1777,6 +1796,9 @@ Result<OptimizedLaunchResult> try_launch_fp8_swiglu_quantize(
     if (!enabled || ctx.value_trace || ctx.layer_override_count ||
         i + 2u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& swiglu = program.dispatches[i];
+    if (swiglu.prematched_fusion_validated &&
+        swiglu.prematched_fusion != ::shelf::runtime::DispatchFusionKind::SWIGLU_FP8_QUANT)
+        return miss;
     const auto& quant = program.dispatches[i + 1u];
     const auto& linear = program.dispatches[i + 2u];
     if (swiglu.kernel_id != KernelId::SWIGLU ||
@@ -1790,16 +1812,18 @@ Result<OptimizedLaunchResult> try_launch_fp8_swiglu_quantize(
         quant.workspace_slot != linear.workspace_slot) return miss;
     if (linear.weight_index >= ctx.weight_count) return miss;
     const auto& w = ctx.weights[linear.weight_index];
-    if (w.encoding != 1u) return miss;
+    if (w.format != ::shelf::quantization::WeightFormat::Fp8Block128) return miss;
     const auto* out_binding =
         program.find_value(::shelf::runtime::ValueId{swiglu.output_slots[0]});
     if (out_binding == nullptr ||
         (out_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
          out_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
         return miss;
-    for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
-        for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
-            if (program.dispatches[j].input_slots[k] == swiglu.output_slots[0]) return miss;
+    if (!swiglu.prematched_fusion_validated) {
+        for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
+            for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
+                if (program.dispatches[j].input_slots[k] == swiglu.output_slots[0]) return miss;
+    }
     PhysicalElementwiseLaunch elem{};
     auto resolved_elem = resolve_elementwise_physical(program, swiglu, ctx, elem);
     if (!resolved_elem.ok()) return resolved_elem.status();
@@ -1848,6 +1872,9 @@ Result<OptimizedLaunchResult> try_launch_fp8_norm_quantize(
     if (!enabled || ctx.value_trace || ctx.layer_override_count ||
         i + 2u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& norm = program.dispatches[i];
+    if (norm.prematched_fusion_validated &&
+        norm.prematched_fusion != ::shelf::runtime::DispatchFusionKind::RMS_NORM_FP8_QUANT)
+        return miss;
     const auto& quant = program.dispatches[i + 1u];
     const auto& linear = program.dispatches[i + 2u];
     if (norm.kernel_id != KernelId::RMS_NORM ||
@@ -1861,16 +1888,18 @@ Result<OptimizedLaunchResult> try_launch_fp8_norm_quantize(
         quant.workspace_slot != linear.workspace_slot) return miss;
     if (linear.weight_index >= ctx.weight_count) return miss;
     const auto& w = ctx.weights[linear.weight_index];
-    if (w.encoding != 1u || w.cols != 5120u || w.k_padded != 5120u) return miss;
+    if (w.format != ::shelf::quantization::WeightFormat::Fp8Block128 || w.cols != 5120u || w.k_padded != 5120u) return miss;
     const auto* norm_binding =
         program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
     if (norm_binding == nullptr ||
         (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
          norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
         return miss;
-    for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
-        for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
-            if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+    if (!norm.prematched_fusion_validated) {
+        for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
+            for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
+                if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+    }
     PhysicalRmsNormLaunch n{};
     auto resolved_norm = resolve_rmsnorm_physical(program, norm, ctx, n);
     if (!resolved_norm.ok()) return resolved_norm.status();
@@ -1921,6 +1950,9 @@ Result<OptimizedLaunchResult> try_launch_fp8_residual_norm_quantize(
     if (!enabled || ctx.value_trace || ctx.layer_override_count ||
         i + 3u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& add = program.dispatches[i];
+    if (add.prematched_fusion_validated &&
+        add.prematched_fusion != ::shelf::runtime::DispatchFusionKind::RESIDUAL_RMS_NORM_FP8_QUANT)
+        return miss;
     const auto& norm = program.dispatches[i + 1u];
     const auto& quant = program.dispatches[i + 2u];
     const auto& linear = program.dispatches[i + 3u];
@@ -1937,16 +1969,18 @@ Result<OptimizedLaunchResult> try_launch_fp8_residual_norm_quantize(
         quant.workspace_slot != linear.workspace_slot) return miss;
     if (linear.weight_index >= ctx.weight_count) return miss;
     const auto& w = ctx.weights[linear.weight_index];
-    if (w.encoding != 1u || w.cols != 5120u || w.k_padded != 5120u) return miss;
-    const auto* norm_binding =
-        program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
-    if (norm_binding == nullptr ||
-        (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
-        return miss;
-    for (size_t j = i + 3u; j < program.dispatches.size(); ++j)
-        for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
-            if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+    if (w.format != ::shelf::quantization::WeightFormat::Fp8Block128 || w.cols != 5120u || w.k_padded != 5120u) return miss;
+    if (!add.prematched_fusion_validated) {
+        const auto* norm_binding =
+            program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
+        if (norm_binding == nullptr ||
+            (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
+             norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
+            return miss;
+        for (size_t j = i + 3u; j < program.dispatches.size(); ++j)
+            for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
+                if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+    }
     PhysicalRmsNormLaunch n{};
     auto resolved_norm = resolve_rmsnorm_physical(program, norm, ctx, n);
     if (!resolved_norm.ok()) return resolved_norm.status();
@@ -2020,7 +2054,7 @@ bool mxfp4_quant_consumer_matches(const ::shelf::runtime::Program& program, size
         return false;
     if (linear.weight_index >= ctx.weight_count) return false;
     const auto& w = ctx.weights[linear.weight_index];
-    if (w.encoding != static_cast<uint8_t>(::shelf::weights::MatrixEncoding::Mxfp4))
+    if (w.format != ::shelf::quantization::WeightFormat::Mxfp4G32)
         return false;
     auto resolved = resolve_activation_quantize_physical(program, quant, ctx, q);
     if (!resolved.ok() || resolved.value() != PhysicalResolveStatus::Applicable)
@@ -2052,6 +2086,9 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_swiglu_quantize(
     if (!mxfp4_producer_enabled() || ctx.value_trace || ctx.layer_override_count ||
         i + 2u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& swiglu = program.dispatches[i];
+    if (swiglu.prematched_fusion_validated &&
+        swiglu.prematched_fusion != ::shelf::runtime::DispatchFusionKind::SWIGLU_MXFP4_QUANT)
+        return miss;
     const auto& quant = program.dispatches[i + 1u];
     if (swiglu.kernel_id != KernelId::SWIGLU || swiglu.input_count != 2u ||
         swiglu.output_count != 1u)
@@ -2059,7 +2096,8 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_swiglu_quantize(
     PhysicalActivationQuantizeLaunch q{};
     if (!mxfp4_quant_consumer_matches(program, i + 1u, i + 2u, ctx, q)) return miss;
     if (swiglu.output_slots[0] != quant.input_slots[0]) return miss;
-    if (!mxfp4_value_is_exclusive(program, swiglu.output_slots[0], i + 2u,
+    if (!swiglu.prematched_fusion_validated &&
+        !mxfp4_value_is_exclusive(program, swiglu.output_slots[0], i + 2u,
                                   program.dispatches.size()))
         return miss;
     PhysicalElementwiseLaunch elem{};
@@ -2099,6 +2137,9 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_norm_quantize(
     if (!mxfp4_producer_enabled() || ctx.value_trace || ctx.layer_override_count ||
         i + 2u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& norm = program.dispatches[i];
+    if (norm.prematched_fusion_validated &&
+        norm.prematched_fusion != ::shelf::runtime::DispatchFusionKind::RMS_NORM_MXFP4_QUANT)
+        return miss;
     const auto& quant = program.dispatches[i + 1u];
     if (norm.kernel_id != KernelId::RMS_NORM || norm.input_count != 1u ||
         norm.output_count != 1u)
@@ -2106,14 +2147,16 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_norm_quantize(
     PhysicalActivationQuantizeLaunch q{};
     if (!mxfp4_quant_consumer_matches(program, i + 1u, i + 2u, ctx, q)) return miss;
     if (norm.output_slots[0] != quant.input_slots[0]) return miss;
-    const auto* binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
-    if (binding == nullptr ||
-        (binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
-        return miss;
-    if (!mxfp4_value_is_exclusive(program, norm.output_slots[0], i + 2u,
-                                  program.dispatches.size()))
-        return miss;
+    if (!norm.prematched_fusion_validated) {
+        const auto* binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
+        if (binding == nullptr ||
+            (binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
+             binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
+            return miss;
+        if (!mxfp4_value_is_exclusive(program, norm.output_slots[0], i + 2u,
+                                      program.dispatches.size()))
+            return miss;
+    }
     PhysicalRmsNormLaunch n{};
     auto resolved_norm = resolve_rmsnorm_physical(program, norm, ctx, n);
     if (!resolved_norm.ok()) return resolved_norm.status();
@@ -2154,6 +2197,9 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_residual_norm_quantize(
     if (!mxfp4_producer_enabled() || ctx.value_trace || ctx.layer_override_count ||
         i + 3u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& add = program.dispatches[i];
+    if (add.prematched_fusion_validated &&
+        add.prematched_fusion != ::shelf::runtime::DispatchFusionKind::RESIDUAL_RMS_NORM_MXFP4_QUANT)
+        return miss;
     const auto& norm = program.dispatches[i + 1u];
     const auto& quant = program.dispatches[i + 2u];
     if (add.kernel_id != KernelId::RESIDUAL_ADD || add.input_count != 2u ||
@@ -2165,14 +2211,16 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_residual_norm_quantize(
     if (add.output_slots[0] != norm.input_slots[0] ||
         norm.output_slots[0] != quant.input_slots[0])
         return miss;
-    const auto* binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
-    if (binding == nullptr ||
-        (binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
-        return miss;
-    if (!mxfp4_value_is_exclusive(program, norm.output_slots[0], i + 3u,
-                                  program.dispatches.size()))
-        return miss;
+    if (!add.prematched_fusion_validated) {
+        const auto* binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
+        if (binding == nullptr ||
+            (binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
+             binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
+            return miss;
+        if (!mxfp4_value_is_exclusive(program, norm.output_slots[0], i + 3u,
+                                      program.dispatches.size()))
+            return miss;
+    }
     PhysicalRmsNormLaunch n{};
     auto resolved_norm = resolve_rmsnorm_physical(program, norm, ctx, n);
     if (!resolved_norm.ok()) return resolved_norm.status();
@@ -2327,7 +2375,7 @@ Result<OptimizedLaunchResult> try_launch_fp8_final_gather(
         quant.workspace_slot != linear.workspace_slot) return miss;
     if (linear.weight_index >= ctx.weight_count) return miss;
     const auto& w = ctx.weights[linear.weight_index];
-    if (w.encoding != 1u || w.cols != 5120u || w.k_padded != 5120u) return miss;
+    if (w.format != ::shelf::quantization::WeightFormat::Fp8Block128 || w.cols != 5120u || w.k_padded != 5120u) return miss;
     const auto* gathered_binding =
         program.find_value(::shelf::runtime::ValueId{gather.output_slots[0]});
     const auto* norm_binding =
@@ -2426,14 +2474,15 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
     const auto& w = ctx.weights[linear.weight_index];
     const bool qwen_moe = w.cols == 2048u && (!has_norm || moe_hybrid_decode_enabled(program, ctx));
     const uint32_t features = w.cols;
-    if ((has_norm ? (w.rows != 248320u || w.exl3_ka != 6u || w.exl3_half)
-                  : ((w.rows % 128u) != 0u || w.exl3_ka == 0u)) ||
+    if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+        (has_norm ? (w.rows != 248320u || w.payload.exl3.ka != 6u || w.payload.exl3.half_rate)
+                  : ((w.rows % 128u) != 0u || w.payload.exl3.ka == 0u)) ||
         (features != 5120u && features != 2560u && !qwen_moe) ||
         (!has_norm && features != 2048u && features != 2560u) ||
         (ctx.tp_active && (features != 2560u || ctx.tp_peer_armed)) ||
         w.k_padded != w.cols ||
-        w.encoding != 4u || w.experts != 1u || w.plamo_exl3_linear || w.device_ptr ||
-        !w.codes || !w.exl3_suh || !w.exl3_svh || w.preshuffled ||
+        w.experts != 1u || w.has_exl3_linear_dense2b() ||
+        !w.payload.exl3.codes || !w.payload.exl3.suh || !w.payload.exl3.svh ||
         w.output_col_total || w.output_col_offset) return miss;
     auto input = resolve_host_value(program, ::shelf::runtime::ValueId{gather.input_slots[0]}, ctx);
     auto gathered = resolve_host_value(program, ::shelf::runtime::ValueId{gather.output_slots[0]}, ctx);
@@ -2660,7 +2709,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_norm_prefill_multi(
         if (xoffset > ctx.exl3_xrot_bytes) return miss;
         planes[p].codes = static_cast<int8_t*>(ctx.exl3_xrot) + code_offset;
         planes[p].scales = reinterpret_cast<float*>(static_cast<uint8_t*>(ctx.exl3_xrot) + scale_offset);
-        planes[p].suh = static_cast<const uint16_t*>(w.exl3_suh);
+        planes[p].suh = static_cast<const uint16_t*>(w.payload.exl3.suh);
         targets[p] = {&w, dst.value().ptr, dst.value().row_stride};
     }
 
@@ -2676,9 +2725,10 @@ Result<OptimizedLaunchResult> try_launch_exl3_norm_prefill_multi(
         const auto& w = *targets[p].w;
         err = ::shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
             planes[p].codes, planes[p].scales, code_stride, scale_stride_bytes,
-            static_cast<const uint16_t*>(w.codes), w.exl3_ka,
-            static_cast<int8_t*>(ctx.exl3_dense), ctl, static_cast<const uint16_t*>(w.exl3_svh),
-            targets[p].out_ptr, targets[p].out_stride, n.rows, w.rows, w.cols, stream, false, w.exl3_half, w.exl3_rate_blocks());
+            static_cast<const uint16_t*>(w.payload.exl3.codes), w.payload.exl3.ka,
+            static_cast<int8_t*>(ctx.exl3_dense), ctl, static_cast<const uint16_t*>(w.payload.exl3.svh),
+            targets[p].out_ptr, targets[p].out_stride, n.rows, w.rows, w.cols, stream, false,
+            w.payload.exl3.half_rate, w.exl3_rate_blocks());
         if (err != hipSuccess)
             return Status::hip_error("exl3 rb32 multi linear launch", hipGetErrorString(err), __FILE__, __LINE__);
     }
@@ -2952,8 +3002,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 auto prep = try_launch_qsa_decode_prep(program, dispatch_index, ctx, stream);
                 if (!prep.ok() || prep.value().kind == OptimizedLaunchKind::Launched) return prep;
             }
-            if (ctx.hunyuan_dense && ctx.actual_rows == 1u) {
-                auto fused = try_hunyuan_decode(program, dispatch_index, dispatch_end, ctx, stream);
+            if (ctx.custom_layer_dispatch != nullptr && ctx.actual_rows == 1u) {
+                auto fused = ctx.custom_layer_dispatch(program, dispatch_index, dispatch_end, ctx, stream);
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
             }
             auto fp8 = try_launch_fp8_norm_quantize(program, dispatch_index, dispatch_end, ctx, stream);
@@ -3105,12 +3155,13 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                         elem.rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
                     if (resolved.value() == PhysicalResolveStatus::Applicable && elem.rows >= 1u && elem.rows <= 16u &&
                         gw.rows == 17408u && gw.cols == 5120u && uw.rows == 17408u && uw.cols == 5120u &&
-                        gw.experts == 1u && uw.experts == 1u && !gw.plamo_exl3_linear && !uw.plamo_exl3_linear &&
+                        gw.experts == 1u && uw.experts == 1u && !gw.has_exl3_linear_dense2b() && !uw.has_exl3_linear_dense2b() &&
                         w.rows == 5120u && w.cols == 17408u && w.k_padded == w.cols &&
-                        (w.exl3_rate_blocks() || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
-                        w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
-                        w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled &&
-                        (!w.exl3_half || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
+                        w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                        (w.exl3_rate_blocks() || (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)) &&
+                        w.experts == 1u && !w.has_exl3_linear_dense2b() &&
+                        w.payload.exl3.codes && w.payload.exl3.suh && w.payload.exl3.svh &&
+                        (!w.payload.exl3.half_rate || (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)) &&
                         !w.output_col_total && !w.output_col_offset && binding &&
                         binding->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                         linear_out.ok() && gate.ok() && linear_out.value().row_domain == gate.value().row_domain &&
@@ -3265,10 +3316,11 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                          (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) || qwen_moe) &&
                          (!ctx.tp_peer_armed || linear.output_slots[0] != ctx.tp_peer_value) &&
                          w.k_padded == w.cols &&
-                         (w.exl3_rate_blocks() || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
-                        w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
-                        w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled &&
-                        (!w.exl3_half || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
+                         w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                         (w.exl3_rate_blocks() || (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)) &&
+                        w.experts == 1u && !w.has_exl3_linear_dense2b() &&
+                        w.payload.exl3.codes && w.payload.exl3.suh && w.payload.exl3.svh &&
+                        (!w.payload.exl3.half_rate || (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)) &&
                         !w.output_col_total && !w.output_col_offset && layout.chunk_rows == product.rows) {
                         ::shelf::kernel::Exl3AttnProducer producer{reinterpret_cast<const float*>(product.in0),
                              reinterpret_cast<const ::shelf::bf16_t*>(sigmoid.in0), product.in0_stride,

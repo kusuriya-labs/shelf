@@ -1,7 +1,9 @@
 #include <shelf/models/model_info.h>
 
-#include <shelf/models/loaded_model.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
+#include <shelf/models/loaded_model.h>
+#include <shelf/models/qwen35/model/qwen35_model.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
 
 namespace shelf::models {
 namespace {
@@ -22,21 +24,15 @@ void add_matrix(const shelf::weights::MatrixWeight& matrix, DenseWeightBytes& ou
     }
 }
 
-}  // namespace
+}
 
 ModelInfo make_model_info(const LoadedModel& model) {
     ModelInfo info;
     const auto& text_config = model.hybrid_config();
     const auto gdn_layout = shelf::qwen_hybrid::make_gdn_state_layout(text_config);
     const auto topology = shelf::qwen_hybrid::count_layer_topology(text_config);
-    const ModelFamily family = model.family();
 
-    info.family_name = family == ModelFamily::Inkling2 ? "inkling2"
-        : family == ModelFamily::HunyuanDense
-        ? "hunyuan_v1_dense"
-        : (family == ModelFamily::Plamo3
-               ? "plamo3"
-               : (model.runs_grouped_experts() ? "moe" : "dense"));
+    info.family_name = model.capabilities().display_name;
     info.hidden_size = text_config.hidden_size;
     info.num_hidden_layers = text_config.num_hidden_layers;
     info.num_attention_heads = text_config.num_attention_heads;
@@ -98,4 +94,4 @@ DenseWeightBytes dense_weight_bytes(const LoadedModel& model) {
     return out;
 }
 
-}  // namespace shelf::models
+}

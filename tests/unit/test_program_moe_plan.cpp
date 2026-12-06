@@ -36,39 +36,36 @@ rt::WeightSlot expert_plane(uint32_t rows, uint32_t cols, bool exl3 = false) {
     s.rows = rows;
     s.cols = cols;
     s.k_padded = cols;
-    s.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Mxfp4);
-    s.compute_spec = static_cast<uint8_t>(
-        shelf::quantization::ComputeSpecId::MXFP4_W4A8_F32_BF16);
-    s.codes = reinterpret_cast<const void*>(0x1000);
-    s.scales = reinterpret_cast<const void*>(0x2000);
-    s.row_ref = reinterpret_cast<const void*>(0x3000);
-    s.codes_row_stride_bytes = (cols / 32u) * 256u;
-    s.scale_row_stride_bytes = cols / 32u;
-    s.weight_scale_group = 32u;
-    s.preshuffled = true;
     s.experts = kExperts;
-    s.codes_batch_stride_bytes = (static_cast<uint64_t>(rows) / 16u) * (cols / 32u) * 256u;
-    s.scales_batch_stride_bytes = static_cast<uint64_t>(rows) * (cols / 32u);
-    if (exl3) {
-        s.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Exl3);
-        s.compute_spec = static_cast<uint8_t>(
-            shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16);
-        s.codes = reinterpret_cast<const void*>(0x5000);
-        s.scales = nullptr;
-        s.row_ref = nullptr;
-        s.exl3_suh = reinterpret_cast<const void*>(0x6000);
-        s.exl3_svh = reinterpret_cast<const void*>(0x7000);
-        s.exl3_marker = reinterpret_cast<const void*>(0x8000);
-        s.exl3_ka = 3u;
-        s.exl3_half = 0u;
+    if (!exl3) {
+        s.format = shelf::quantization::WeightFormat::Mxfp4G32;
+        s.compute = shelf::quantization::ComputePolicy::W4A8AccumF32;
+        s.payload.block.codes = reinterpret_cast<const void*>(0x1000);
+        s.payload.block.scales = reinterpret_cast<const void*>(0x2000);
+        s.payload.block.row_ref = reinterpret_cast<const void*>(0x3000);
+        s.payload.block.codes_row_stride_bytes = (cols / 32u) * 256u;
+        s.payload.block.scale_row_stride_bytes = cols / 32u;
+        s.payload.block.weight_scale_group = 32u;
+        s.payload.block.preshuffled = true;
+        s.payload.block.codes_batch_stride_bytes =
+            (static_cast<uint64_t>(rows) / 16u) * (cols / 32u) * 256u;
+        s.payload.block.scales_batch_stride_bytes = static_cast<uint64_t>(rows) * (cols / 32u);
+    } else {
+        s.format = shelf::quantization::WeightFormat::Exl3Mul24;
+        s.compute = shelf::quantization::ComputePolicy::Int8AccumI32;
+        s.payload.exl3.codes = reinterpret_cast<const void*>(0x5000);
+        s.payload.exl3.suh = reinterpret_cast<const void*>(0x6000);
+        s.payload.exl3.svh = reinterpret_cast<const void*>(0x7000);
+        s.payload.exl3.marker = reinterpret_cast<const void*>(0x8000);
+        s.payload.exl3.ka = 3u;
+        s.payload.exl3.half_rate = 0u;
         const uint64_t words = 16u * 3u;
-        s.codes_row_stride_bytes =
+        s.payload.exl3.codes_row_stride_bytes =
             static_cast<uint32_t>((static_cast<uint64_t>(rows) / 16u) * words * 2u);
-        s.codes_batch_stride_bytes = s.codes_row_stride_bytes;
-        s.scales_batch_stride_bytes = 0u;
-        s.exl3_suh_batch_stride_bytes = static_cast<uint64_t>(cols) * 2u;
-        s.exl3_svh_batch_stride_bytes = static_cast<uint64_t>(rows) * 2u;
-        s.exl3_marker_batch_stride_bytes = 4u;
+        s.payload.exl3.codes_batch_stride_bytes = s.payload.exl3.codes_row_stride_bytes;
+        s.payload.exl3.suh_batch_stride_bytes = static_cast<uint64_t>(cols) * 2u;
+        s.payload.exl3.svh_batch_stride_bytes = static_cast<uint64_t>(rows) * 2u;
+        s.payload.exl3.marker_batch_stride_bytes = 4u;
     }
     return s;
 }
@@ -78,10 +75,10 @@ rt::WeightSlot bf16_matrix(uint32_t rows, uint32_t cols) {
     s.rows = rows;
     s.cols = cols;
     s.k_padded = cols;
-    s.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Bf16);
-    s.compute_spec = static_cast<uint8_t>(shelf::quantization::ComputeSpecId::BF16_F32_BF16);
-    s.device_ptr = reinterpret_cast<const void*>(0x4000);
-    s.bytes = static_cast<uint64_t>(rows) * cols * 2ull;
+    s.format = shelf::quantization::WeightFormat::Bf16;
+    s.compute = shelf::quantization::ComputePolicy::Bf16AccumF32;
+    s.payload.bf16.data = reinterpret_cast<const void*>(0x4000);
+    s.payload.bf16.bytes = static_cast<uint64_t>(rows) * cols * 2ull;
     return s;
 }
 
@@ -377,14 +374,14 @@ int main() {
     for (const bool half : {false, true}) {
         auto m = build_moe_graph(true, true, true);
         for (const uint32_t i : {1u, 2u}) {
-            m.slot_at(i).compute_spec = static_cast<uint8_t>(
-                shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16);
-            m.slot_at(i).exl3_half = half ? 1u : 0u;
+            m.slot_at(i).compute = shelf::quantization::ComputePolicy::Int8AccumI32;
+            m.slot_at(i).payload.exl3.half_rate = half ? 1u : 0u;
             const uint64_t words = 16u * 3u + (half ? 8u : 0u);
             const uint32_t rows = m.slot_at(i).rows;
-            m.slot_at(i).codes_row_stride_bytes =
+            m.slot_at(i).payload.exl3.codes_row_stride_bytes =
                 static_cast<uint32_t>((static_cast<uint64_t>(rows) / 16u) * words * 2u);
-            m.slot_at(i).codes_batch_stride_bytes = m.slot_at(i).codes_row_stride_bytes;
+            m.slot_at(i).payload.exl3.codes_batch_stride_bytes =
+                m.slot_at(i).payload.exl3.codes_row_stride_bytes;
         }
         std::vector<rt::WeightSlot> weights = m.weights;
         const rt::WeightTableView view{weights.data(), weights.size()};
@@ -412,8 +409,8 @@ int main() {
     {
         auto m = build_moe_graph();
         m.slot_at(1).experts = 1u;
-        m.slot_at(1).codes_batch_stride_bytes = 0u;
-        m.slot_at(1).scales_batch_stride_bytes = 0u;
+        m.slot_at(1).payload.block.codes_batch_stride_bytes = 0u;
+        m.slot_at(1).payload.block.scales_batch_stride_bytes = 0u;
         std::vector<rt::WeightSlot> weights = m.weights;
         const rt::WeightTableView view{weights.data(), weights.size()};
         check(!rt::build_program(m.g, view, rt::RowBucket::R16, rt::ExecutionClass::DECODE,

@@ -115,20 +115,20 @@ int main() {
     if (small_groups != 48) return 1;
     unsigned split4_weights=0;
     for (const auto& slot : target.value().weights)
-        if (slot.plamo_exl3_split4) {
+        if (slot.has_exl3_split4()) {
             if (slot.rows != 2560 || slot.cols != 10240) return 1;
             ++split4_weights;
         }
     if (split4_weights != 24) return 1;
     unsigned projection_weights=0;
     for (const auto& slot : target.value().weights)
-        if (slot.plamo_exl3_linear) ++projection_weights;
+        if (slot.has_exl3_linear_dense2b()) ++projection_weights;
     if (projection_weights != 169) return 1;
     w.lm_head.quant_spec=shelf::quantization::QuantSpecId::BF16_V1;
     auto other = shelf::plamo3::lower_to_primitives(c,w);
     if (!other.ok()) return 1;
     for (const auto& slot : other.value().weights)
-        if (slot.plamo_exl3_split4 || slot.plamo_exl3_linear) return 1;
+        if (slot.has_exl3_split4() || slot.has_exl3_linear_dense2b()) return 1;
     for (const auto& n : other.value().graph.nodes)
         if (const auto* norm=std::get_if<shelf::runtime::RmsNormNode>(&n.node))
             if (norm->weight_mode == shelf::runtime::RmsNormWeightMode::OFFSET_BF16_SMALL_GROUP) return 1;

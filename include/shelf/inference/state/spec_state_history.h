@@ -24,10 +24,11 @@ struct SpecStateHistory {
 
 Result<SpecStateHistory> create_spec_state_history(gpu::GpuArena& arena,
                                                    const SpecStatePools& pools,
-                                                   uint32_t rows);
+                                                   uint32_t rows,
+                                                   bool include_qsa_journal = true);
 
 Status restore_spec_state(const SpecStatePools& pools, SequenceSlotId slot,
                           const SpecStateHistory& history, uint32_t row,
                           hipStream_t stream);
 
-}  // namespace shelf::state
+}

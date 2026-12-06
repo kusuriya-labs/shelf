@@ -205,8 +205,8 @@ bool run_case(const Case& c, size_t* mm_out) {
             ref[(size_t)m * hidden + h] =
                 (table_bytes[(size_t)c.tokens[m] * hidden * 2 + h * 2] |
                  (table_bytes[(size_t)c.tokens[m] * hidden * 2 + h * 2 + 1] << 8));
-    ws.encoding = 0;
-    ws.device_ptr = table.dev;
+    ws.format = ::shelf::quantization::WeightFormat::Bf16;
+    ws.payload.bf16.data = table.dev;
 
     // ---- correctness GPU (if applicable) ----
     std::vector<uint16_t> corr;

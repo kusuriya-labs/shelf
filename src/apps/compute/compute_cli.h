@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/core/runtime_tuning.h>
 #include <shelf/core/status.h>
 #include <shelf/io/token_ids.h>
 #include <shelf/runtime/decode_backend.h>
@@ -76,6 +77,7 @@ struct ComputeOptions {
     shelf::runtime::LoopGateMode loop_gate = shelf::runtime::LoopGateMode::Think;
     float loop_cd_alpha = -1.0f;
     bool ja_langmix_guard = false;
+    shelf::core::RuntimeTuning tuning{};
 };
 
 inline constexpr int kComputeParseOk = 0;

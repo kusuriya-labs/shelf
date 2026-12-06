@@ -608,14 +608,18 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
 
     axes_overlap_ = explicit_ep && topology_->shape().tp == 1u &&
                     topology_->shape().ep > 1u;
-    const bool collective_megakernel = std::all_of(
+    const bool collective_tp_custom_decode = std::all_of(
         ranks_.begin(), ranks_.end(), [](const auto& rank) {
-            return rank->executor().config.qwen4_35b_megakernel;
+            return rank->executor().config.custom_decode.tp_whole_program_dispatch != nullptr;
         });
     for (std::size_t r = 0; r < ranks_.size(); ++r) {
         const ParallelCoord coord = topology_->coord(static_cast<std::uint32_t>(r));
         auto& executor = ranks_[r]->executor();
-        executor.config.qwen4_35b_megakernel = collective_megakernel;
+        if (!collective_tp_custom_decode) {
+            executor.config.custom_decode.tp_whole_program_dispatch = nullptr;
+            executor.config.custom_decode.verify_draft_cap = 0u;
+            executor.config.custom_decode.prefer_full_prefill_without_prefix_cache = false;
+        }
         if (axes_overlap_) {
             auto* barrier = ep_groups_[coord.tp].barrier.get();
             executor.tp_barrier = barrier;

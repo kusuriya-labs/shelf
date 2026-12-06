@@ -3,7 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/program_executor.h>
-#include <shelf/inference/execution/qwen4_35b_megakernel.h>
+#include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
@@ -65,7 +65,16 @@ void apply_qwen4_config(shelf::runtime::ExecutorConfig& ec,
     ec.kv.num_attention_layers =
         shelf::qwen35::qwen35_stage_attention_layers(cfg, {});
     ec.gdn_key_heads = static_cast<std::uint32_t>(cfg.linear_num_key_heads);
-    ec.qwen4_35b_megakernel = shelf::qwen4::qwen4_35b_megakernel_capable(cfg, weights);
+    if (shelf::qwen4::qwen4_35b_megakernel_capable(cfg, weights)) {
+        ec.custom_decode.dispatch_tag = 2u;
+        ec.custom_decode.whole_program_dispatch = &shelf::qwen4::try_qwen4_35b_megakernel_single;
+        ec.custom_decode.tp_whole_program_dispatch = &shelf::qwen4::try_qwen4_35b_megakernel_tp;
+        ec.custom_decode.whole_program_eligible = &shelf::qwen4::qwen4_35b_megakernel_eligible;
+        ec.custom_decode.program_fingerprint = &shelf::qwen4::qwen4_35b_megakernel_program_fingerprint;
+        ec.custom_decode.graph_compatible = &shelf::qwen4::qwen4_35b_megakernel_graph_compatible;
+        ec.custom_decode.destroy_cache = &shelf::qwen4::destroy_qwen4_35b_megakernel_cache_opaque;
+        ec.custom_decode.require_zero_target_taps = false;
+    }
 }
 
 shelf::qwen4::Qwen4TextConfig make_qwen4_35b_synthetic_config(uint32_t vocab_size) {
@@ -735,65 +744,65 @@ void test_eligibility_contract() {
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
 
     unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
-    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx),
+    check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx),
           "shape-only gate accepts a decode batch");
 
     setenv("SHELF_QWEN4_35B_MEGAKERNEL", "0", 1);
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "env=0 disables megakernel");
+    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "env=0 disables megakernel");
     setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);
-    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "env=1 enables megakernel");
+    check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "env=1 enables megakernel");
 
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
-    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "ROTG4 KV accepted");
+    check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "ROTG4 KV accepted");
 
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::FP8_E4M3);
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "FP8 KV rejected");
+    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "FP8 KV rejected");
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
 
     ctx.actual_rows = 2u;
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=2 mismatched num_requests rejected");
+    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=2 mismatched num_requests rejected");
     ctx.num_requests = 2u;
     ctx.num_decode_requests = 2u;
-    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=2 BatchDecode accepted");
+    check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=2 BatchDecode accepted");
     setenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL", "0", 1);
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=2 disabled when batch env=0");
+    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=2 disabled when batch env=0");
     unsetenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL");
     ctx.actual_rows = 7u;
     ctx.num_requests = 7u;
     ctx.num_decode_requests = 7u;
-    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=7 BF16 BatchDecode accepted");
+    check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=7 BF16 BatchDecode accepted");
     ctx.actual_rows = 8u;
     ctx.num_requests = 8u;
     ctx.num_decode_requests = 8u;
-    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=8 BF16 BatchDecode accepted");
+    check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=8 BF16 BatchDecode accepted");
     ctx.actual_rows = 16u;
     ctx.num_requests = 16u;
     ctx.num_decode_requests = 16u;
-    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=16 BF16 BatchDecode accepted");
+    check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=16 BF16 BatchDecode accepted");
     ctx.actual_rows = 17u;
     ctx.num_requests = 17u;
     ctx.num_decode_requests = 17u;
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=17 BF16 rejected");
+    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=17 BF16 rejected");
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
     ctx.actual_rows = 16u;
     ctx.num_requests = 16u;
     ctx.num_decode_requests = 16u;
-    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=16 ROTG4 BatchDecode accepted");
+    check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=16 ROTG4 BatchDecode accepted");
     ctx.actual_rows = 17u;
     ctx.num_requests = 17u;
     ctx.num_decode_requests = 17u;
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=17 ROTG4 rejected");
+    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=17 ROTG4 rejected");
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
     ctx.actual_rows = 1u;
     ctx.num_requests = 1u;
     ctx.num_decode_requests = 1u;
 
     ctx.role = rt::ExecutionRole::Prefill;
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "Prefill rejected");
+    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "Prefill rejected");
     ctx.role = rt::ExecutionRole::Decode;
 
     setenv("SHELF_QWEN35_KERNEL_MODE", "correctness", 1);
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx),
+    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx),
           "SHELF_QWEN35_KERNEL_MODE=correctness disables megakernel");
     unsetenv("SHELF_QWEN35_KERNEL_MODE");
 
@@ -806,44 +815,44 @@ void test_eligibility_contract() {
 
         shelf::execution::HostExecutionContext hctx = ctx;
         hctx.spec.gdn_spec_history.conv_history = fake_bf16;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "GDN conv_history disables megakernel");
         hctx = ctx;
         hctx.spec.gdn_spec_history.capture_rows = 1u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "GDN capture_rows disables megakernel");
         hctx = ctx;
         hctx.spec.gdn_compact.delta = fake_f32;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "GDN compact log disables megakernel");
         hctx = ctx;
         hctx.spec.qsa_spec_history.partial = fake_bf16;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "QSA spec_history disables megakernel");
         hctx = ctx;
         hctx.spec.qsa_replay.row_map = fake_i32;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "QSA replay disables megakernel");
         hctx = ctx;
         hctx.spec.ple_conv_history.store = fake_bf16;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "PLE conv_history disables megakernel");
         hctx = ctx;
         hctx.external_output_count = 4u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "external_output_count=4 eligible");
         hctx.external_output_count = 5u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "external_output_count=5 (wide hidden) eligible");
         hctx.external_output_count = 4u + shelf::kernel::kQwen4_35bMaxTaps + 1u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "external_output_count=13 (8 taps + wide hidden) eligible");
         hctx.external_output_count = 4u + shelf::kernel::kQwen4_35bMaxTaps + 2u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "external_output_count=14 rejected");
         hctx.external_output_count = 4u;
         hctx.prefix_capture_count = 1u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(hctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(hctx),
               "prefix_capture_count!=0 disables megakernel");
         (void)fake_u32;
     }
@@ -875,43 +884,43 @@ void test_eligibility_contract() {
         vctx.spec.qsa_spec_history.partial = fake_bf16;
         vctx.spec.qsa_spec_history.counts = fake_u32;
         vctx.spec.qsa_spec_history.rows = 3u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx),
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(vctx),
               "verify M=3 defer=1 accepted");
 
         setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", "0", 1);
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(vctx),
               "verify env=0 disables verify megakernel");
         unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
 
         vctx.actual_rows = 8u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 single M=8 accepted");
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(vctx), "verify BF16 single M=8 accepted");
         vctx.num_requests = 2u;
         vctx.num_verify_requests = 2u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 multi M=8 accepted");
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(vctx), "verify BF16 multi M=8 accepted");
         vctx.num_requests = 4u;
         vctx.num_verify_requests = 4u;
         vctx.actual_rows = 16u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 multi M=16 rejected");
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(vctx), "verify BF16 multi M=16 rejected");
         vctx.num_requests = 1u;
         vctx.num_verify_requests = 1u;
         vctx.actual_rows = 9u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 single M=9 rejected");
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(vctx), "verify BF16 single M=9 rejected");
         vctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
         vctx.actual_rows = 16u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify ROTG4 M=16 accepted");
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(vctx), "verify ROTG4 M=16 accepted");
         vctx.actual_rows = 17u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify ROTG4 M=17 rejected");
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(vctx), "verify ROTG4 M=17 rejected");
         vctx.num_requests = 4u;
         vctx.num_verify_requests = 4u;
         vctx.actual_rows = 12u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx),
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(vctx),
               "multi-request verify ROTG4 R=4 M=12 accepted");
         vctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::BF16);
         vctx.num_requests = 1u;
         vctx.num_verify_requests = 1u;
         vctx.actual_rows = 3u;
         vctx.spec.gdn_compact.defer_state_store = 0u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(vctx),
               "verify defer_state_store=0 rejected");
     }
 
@@ -921,24 +930,24 @@ void test_eligibility_contract() {
         shelf::execution::HostExecutionContext tpctx = ctx;
         tpctx.tp_size = 2u;
         tpctx.tp_rank = 1u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(tpctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tpctx),
               "tp_size=2 without fg p2p buffers rejected");
 
         tpctx.tp_fg_my_inbox = dummy_inbox;
         tpctx.tp_fg_peer_inbox = dummy_inbox;
         tpctx.tp_fg_my_flags = dummy_flags;
         tpctx.tp_fg_peer_flags = dummy_flags;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(tpctx),
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(tpctx),
               "tp_size=2 with fg p2p buffers accepted for B=1");
 
         tpctx.actual_rows = 4u;
         tpctx.num_requests = 4u;
         tpctx.num_decode_requests = 4u;
-        check(shelf::execution::qwen4_35b_megakernel_eligible(tpctx),
+        check(shelf::qwen4::qwen4_35b_megakernel_eligible(tpctx),
               "tp_size=2 with fg p2p buffers accepted for B=4 BatchDecode");
 
         tpctx.tp_active = true;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(tpctx),
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(tpctx),
               "tp_size=2 with tp_active=true rejected");
     }
 }
@@ -1015,8 +1024,8 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
     auto exec_r = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok1), stream);
     check(exec_r.ok(), "contract decode step");
-    check(ex.qwen4_35b_megakernel_cache != nullptr,
-          "executor owns qwen4_35b_megakernel_cache after decode");
+    check(ex.custom_decode_cache != nullptr,
+          "executor owns custom_decode_cache after decode");
 
     size_t vram_free_active = 0u;
     check(hipMemGetInfo(&vram_free_active, &vram_total) == hipSuccess, "hipMemGetInfo active");
@@ -1059,9 +1068,9 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         dctx.batch_context = ex.batch_context;
         dctx.workspace = ex.execution_workspace.data<uint8_t>();
         dctx.workspace_bytes = ex.execution_workspace.allocation_bytes();
-        dctx.qwen4_35b_cache = &ex.qwen4_35b_megakernel_cache;
+        dctx.custom_decode_cache = &ex.custom_decode_cache;
 
-        auto direct_res = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+        auto direct_res = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
         check(direct_res.ok() && direct_res.value(),
               "try_qwen4_35b_megakernel returns Result<bool>{ok=true, val=true}");
         check(hipStreamSynchronize(stream) == hipSuccess, "sync after direct try_qwen4_35b_megakernel");
@@ -1070,39 +1079,39 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         for (auto& d : bad_compress.dispatches) {
             if (d.kernel_id == rt::KernelId::QSA_KEY_CACHE) { d.group_size = 8u; break; }
         }
-        auto r_comp = shelf::execution::try_qwen4_35b_megakernel(bad_compress, dctx, stream);
+        auto r_comp = shelf::qwen4::try_qwen4_35b_megakernel(bad_compress, dctx, stream);
         check(r_comp.ok() && !r_comp.value(), "QSA compress_ratio != 4 falls back cleanly");
 
         rt::Program bad_topk = *base_prog;
         for (auto& d : bad_topk.dispatches) {
             if (d.kernel_id == rt::KernelId::QSA_SELECT) { d.compute_spec = 16u; break; }
         }
-        auto r_topk = shelf::execution::try_qwen4_35b_megakernel(bad_topk, dctx, stream);
+        auto r_topk = shelf::qwen4::try_qwen4_35b_megakernel(bad_topk, dctx, stream);
         check(r_topk.ok() && !r_topk.value(), "QSA mismatched top_k falls back cleanly");
 
         rt::Program bad_moe = *base_prog;
         for (auto& d : bad_moe.dispatches) {
             if (d.kernel_id == rt::KernelId::MOE_ROUTER) { d.scratch_top_k = 4u; break; }
         }
-        auto r_moe = shelf::execution::try_qwen4_35b_megakernel(bad_moe, dctx, stream);
+        auto r_moe = shelf::qwen4::try_qwen4_35b_megakernel(bad_moe, dctx, stream);
         check(r_moe.ok() && !r_moe.value(), "MoE scratch_top_k != 8 falls back cleanly");
 
         // Regression #2: in-place mutation of fields on the SAME Program address must invalidate fingerprint.
         rt::Program mut_prog = *base_prog;
-        auto r_mut_ok = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+        auto r_mut_ok = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
         check(r_mut_ok.ok() && r_mut_ok.value(), "mut_prog populates megakernel cache");
         check(hipStreamSynchronize(stream) == hipSuccess, "sync mut_prog initial");
 
         for (auto& d : mut_prog.dispatches) {
             if (d.kernel_id == rt::KernelId::MOE_ROUTER) {
                 d.scratch_top_k = 4u;
-                auto inv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv.ok() && !inv.value(), "in-place scratch_top_k mutation invalidates cache");
                 d.scratch_top_k = 8u;
                 break;
             }
         }
-        check(shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream).value(),
+        check(shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream).value(),
               "restored scratch_top_k hits/rebuilds cache");
         check(hipStreamSynchronize(stream) == hipSuccess, "sync mut_prog 1");
 
@@ -1110,33 +1119,33 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
             if (d.kernel_id == rt::KernelId::QSA_SELECT) {
                 const uint32_t orig_spec = d.compute_spec;
                 d.compute_spec = 16u;
-                auto inv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv.ok() && !inv.value(), "in-place QSA compute_spec mutation invalidates cache");
                 d.compute_spec = orig_spec;
                 break;
             }
         }
-        check(shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream).value(),
+        check(shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream).value(),
               "restored compute_spec hits/rebuilds cache");
         check(hipStreamSynchronize(stream) == hipSuccess, "sync mut_prog 2");
 
         for (auto& d : mut_prog.dispatches) {
             if (d.kernel_id == rt::KernelId::ROPE) {
                 d.rotary_dim = 32u;
-                auto inv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv.ok() && !inv.value(), "in-place rotary_dim mutation invalidates cache");
                 d.rotary_dim = 64u;
                 break;
             }
         }
-        check(shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream).value(),
+        check(shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream).value(),
               "restored rotary_dim hits/rebuilds cache");
         check(hipStreamSynchronize(stream) == hipSuccess, "sync mut_prog 3");
 
         for (auto& d : mut_prog.dispatches) {
             if (d.kernel_id == rt::KernelId::QSA_ROPE) {
                 d.scalar_b = 2.0f;
-                auto inv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv.ok() && !inv.value(), "in-place scalar_b mutation invalidates cache");
                 d.scalar_b = 1.0f;
                 break;
@@ -1147,11 +1156,11 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         auto mut_weights = ex.host_weight_slots;
         dctx.weights = mut_weights.data();
         mut_weights[0].vocab_sharded = true;
-        auto r_sharded = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+        auto r_sharded = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
         check(r_sharded.ok() && !r_sharded.value(), "vocab_sharded=true rejected");
         mut_weights[0].vocab_sharded = false;
         mut_weights[0].vocab_offset = 16u;
-        auto r_voff = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+        auto r_voff = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
         check(r_voff.ok() && !r_voff.value(), "vocab_offset!=0 rejected");
         dctx.weights = ex.host_weight_slots.data();
 
@@ -1162,7 +1171,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 mut_prog.dispatches[di + 1u].kernel_id == rt::KernelId::SCALE) {
                 const float orig_scale = mut_prog.dispatches[di + 1u].scalar_a;
                 mut_prog.dispatches[di + 1u].scalar_a = 0.5f;
-                auto inv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv.ok() && !inv.value(), "PLE SCALE.scalar_a mismatch rejected");
                 mut_prog.dispatches[di + 1u].scalar_a = orig_scale;
                 break;
@@ -1174,7 +1183,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 mut_prog.dispatches[di + 2u].kernel_id == rt::KernelId::SCALE) {
                 const float orig_scale = mut_prog.dispatches[di + 2u].scalar_a;
                 mut_prog.dispatches[di + 2u].scalar_a = 0.5f;
-                auto inv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv.ok() && !inv.value(), "GDN SCALE.scalar_a mismatch rejected");
                 mut_prog.dispatches[di + 2u].scalar_a = orig_scale;
                 break;
@@ -1192,7 +1201,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 mut_prog.dispatches[di + 4u].kernel_id == rt::KernelId::STATEFUL_CAUSAL_CONV1D) {
                 const uint32_t orig_w = mut_prog.dispatches[di + 1u].weight_index;
                 mut_prog.dispatches[di + 1u].weight_index = dctx.weight_count;
-                auto inv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv.ok() && !inv.value(), "GDN g1.weight_index >= weight_count rejected cleanly");
                 mut_prog.dispatches[di + 1u].weight_index = orig_w;
                 break;
@@ -1206,71 +1215,71 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 mut_prog.dispatches[di + 9u].kernel_id == rt::KernelId::SWIGLU) {
                 auto& sw_routed = mut_prog.dispatches[di + 5u];
                 std::swap(sw_routed.input_slots[0], sw_routed.input_slots[1]);
-                auto inv_sw = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_sw = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_sw.ok() && !inv_sw.value(), "routed MoE SwiGLU swapped gate/up rejected");
                 std::swap(sw_routed.input_slots[0], sw_routed.input_slots[1]);
 
                 sw_routed.flags = 1u;
-                auto inv_swf = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_swf = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_swf.ok() && !inv_swf.value(), "routed MoE SwiGLU flags!=0 rejected");
                 sw_routed.flags = 0u;
 
                 auto& down_routed = mut_prog.dispatches[di + 6u];
                 const uint32_t orig_down_in = down_routed.input_slots[0];
                 down_routed.input_slots[0] = mut_prog.dispatches[di + 3u].output_slots[0];
-                auto inv_dn = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_dn = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_dn.ok() && !inv_dn.value(), "routed MoE down_proj wrong input slot rejected");
                 down_routed.input_slots[0] = orig_down_in;
 
                 auto& sw_shared = mut_prog.dispatches[di + 9u];
                 std::swap(sw_shared.input_slots[0], sw_shared.input_slots[1]);
-                auto inv_shsw = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_shsw = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_shsw.ok() && !inv_shsw.value(), "shared MoE SwiGLU swapped gate/up rejected");
                 std::swap(sw_shared.input_slots[0], sw_shared.input_slots[1]);
 
                 auto& down_shared = mut_prog.dispatches[di + 10u];
                 const uint32_t orig_sh_down_in = down_shared.input_slots[0];
                 down_shared.input_slots[0] = mut_prog.dispatches[di + 7u].output_slots[0];
-                auto inv_shdn = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_shdn = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_shdn.ok() && !inv_shdn.value(), "shared MoE down_proj wrong input slot rejected");
                 down_shared.input_slots[0] = orig_sh_down_in;
 
                 // Rev6b #3: MOE_ROUTER / MOE_PLAN_SCAN / MOE_PLAN_SCATTER / grouped linear / MOE_COMBINE counts.
                 auto& router = mut_prog.dispatches[di];
                 router.output_count = 1u;
-                auto inv_ro = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_ro = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_ro.ok() && !inv_ro.value(), "MOE_ROUTER output_count!=0 rejected");
                 router.output_count = 0u;
 
                 auto& scan = mut_prog.dispatches[di + 1u];
                 scan.input_count = 1u;
-                auto inv_si = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_si = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_si.ok() && !inv_si.value(), "MOE_PLAN_SCAN input_count!=0 rejected");
                 scan.input_count = 0u;
                 scan.output_count = 1u;
-                auto inv_so = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_so = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_so.ok() && !inv_so.value(), "MOE_PLAN_SCAN output_count!=0 rejected");
                 scan.output_count = 0u;
 
                 auto& scatter = mut_prog.dispatches[di + 2u];
                 scatter.input_count = 1u;
-                auto inv_sci = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_sci = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_sci.ok() && !inv_sci.value(), "MOE_PLAN_SCATTER input_count!=0 rejected");
                 scatter.input_count = 0u;
                 scatter.output_count = 1u;
-                auto inv_sco = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_sco = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_sco.ok() && !inv_sco.value(), "MOE_PLAN_SCATTER output_count!=0 rejected");
                 scatter.output_count = 0u;
 
                 auto& gate_exp = mut_prog.dispatches[di + 3u];
                 gate_exp.input_count = 2u;
-                auto inv_gei = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_gei = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_gei.ok() && !inv_gei.value(), "MOE_GROUPED_LINEAR input_count!=1 rejected");
                 gate_exp.input_count = 1u;
 
                 auto& combine = mut_prog.dispatches[di + 12u];
                 combine.input_count = 4u;
-                auto inv_mci = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_mci = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_mci.ok() && !inv_mci.value(), "MOE_COMBINE input_count!=3 rejected");
                 combine.input_count = 3u;
                 break;
@@ -1285,44 +1294,44 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 auto& q1 = mut_prog.dispatches[di - 1u];
                 auto& q3 = mut_prog.dispatches[di + 1u];
                 std::swap(q1.input_slots[0], q3.input_slots[0]);
-                auto inv_qv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_qv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_qv.ok() && !inv_qv.value(), "QSA swapped q1/q3 views rejected");
                 std::swap(q1.input_slots[0], q3.input_slots[0]);
 
                 auto& q8 = mut_prog.dispatches[di + 6u];
                 const uint32_t orig_q8_flags = q8.flags;
                 q8.flags = 0u;
-                auto inv_sp = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_sp = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_sp.ok() && !inv_sp.value(), "QSA SPLIT non-interleaved flags rejected");
                 q8.flags = orig_q8_flags;
 
                 auto& q13 = mut_prog.dispatches[di + 11u];
                 std::swap(q13.input_slots[0], q13.input_slots[1]);
-                auto inv_kv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_kv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_kv.ok() && !inv_kv.value(), "QSA KV_APPEND swapped K/V input slots rejected");
                 std::swap(q13.input_slots[0], q13.input_slots[1]);
 
                 auto& q10 = mut_prog.dispatches[di + 8u];
                 q10.flags = 1u;
-                auto inv_rf = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_rf = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_rf.ok() && !inv_rf.value(), "QSA ROPE flags!=0 rejected");
                 q10.flags = 0u;
 
                 const uint32_t orig_kv_gs = q13.group_size;
                 q13.group_size = 128u;
-                auto inv_kvg = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_kvg = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_kvg.ok() && !inv_kvg.value(), "QSA KV_APPEND wrong group_size rejected");
                 q13.group_size = orig_kv_gs;
 
                 auto& q14 = mut_prog.dispatches[di + 12u];
                 std::swap(q14.input_slots[0], q14.input_slots[1]);
-                auto inv_pa = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_pa = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_pa.ok() && !inv_pa.value(), "QSA PAGED_ATTENTION swapped Q/select rejected");
                 std::swap(q14.input_slots[0], q14.input_slots[1]);
 
                 auto& q16 = mut_prog.dispatches[di + 14u];
                 std::swap(q16.input_slots[0], q16.input_slots[1]);
-                auto inv_mul = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_mul = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_mul.ok() && !inv_mul.value(), "QSA gate MUL swapped inputs rejected");
                 std::swap(q16.input_slots[0], q16.input_slots[1]);
 
@@ -1331,7 +1340,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 const float orig_q4_sb = q4.scalar_b;
                 for (float bad_sb : {std::nanf(""), -1.0f, 1.0e20f}) {
                     q4.scalar_b = bad_sb;
-                    auto inv_sb = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                    auto inv_sb = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                     check(inv_sb.ok() && !inv_sb.value(), "QSA_SELECT out-of-range/NaN scalar_b rejected");
                 }
                 q4.scalar_b = orig_q4_sb;
@@ -1345,31 +1354,31 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 // Rev6b #2: GDN SILU scalar_a != 1.0f and RMS_NORM scalar_b != 0.0f must be rejected.
                 auto& g5 = mut_prog.dispatches[di + 1u];
                 g5.scalar_a = 0.5f;
-                auto inv_gs = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_gs = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_gs.ok() && !inv_gs.value(), "GDN SILU scalar_a!=1.0 rejected");
                 g5.scalar_a = 1.0f;
 
                 auto& g6 = mut_prog.dispatches[di + 2u];
                 auto& g7 = mut_prog.dispatches[di + 3u];
                 std::swap(g6.input_slots[0], g7.input_slots[0]);
-                auto inv_gv = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_gv = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_gv.ok() && !inv_gv.value(), "GDN swapped g6/g7 views rejected");
                 std::swap(g6.input_slots[0], g7.input_slots[0]);
 
                 auto& g9 = mut_prog.dispatches[di + 5u];
                 std::swap(g9.input_slots[0], g9.input_slots[1]);
-                auto inv_gqk = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_gqk = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_gqk.ok() && !inv_gqk.value(), "GDN_RECURRENCE swapped Q/K rejected");
                 std::swap(g9.input_slots[0], g9.input_slots[1]);
 
                 std::swap(g9.input_slots[3], g9.input_slots[4]);
-                auto inv_gab = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_gab = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_gab.ok() && !inv_gab.value(), "GDN_RECURRENCE swapped a/b rejected");
                 std::swap(g9.input_slots[3], g9.input_slots[4]);
 
                 auto& g10 = mut_prog.dispatches[di + 6u];
                 g10.scalar_b = 1.0f;
-                auto inv_grb = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_grb = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_grb.ok() && !inv_grb.value(), "GDN RMS_NORM scalar_b!=0 rejected");
                 g10.scalar_b = 0.0f;
                 break;
@@ -1381,7 +1390,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 vb.storage == rt::ValueStorage::EXTERNAL_INPUT) {
                 const uint32_t orig_slot = vb.slot;
                 vb.slot = 1u;
-                auto inv_tok = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                auto inv_tok = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                 check(inv_tok.ok() && !inv_tok.value(), "EMBEDDING_LOOKUP wrong external input slot rejected");
                 vb.slot = orig_slot;
                 break;
@@ -1396,7 +1405,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
             auto& tail0 = mut_prog.dispatches[last_mix + 1u];
             const uint32_t orig_tail_in = tail0.input_slots[0];
             tail0.input_slots[0] = mut_prog.dispatches[last_mix - 1u].output_slots[0];
-            auto inv_tail = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+            auto inv_tail = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
             check(inv_tail.ok() && !inv_tail.value(), "tail op reading unmaterialized body slot rejected");
             tail0.input_slots[0] = orig_tail_in;
 
@@ -1419,13 +1428,13 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                     auto& tail1 = mut_prog.dispatches[last_mix + 2u];
                     const uint32_t orig_tail1_in = tail1.input_slots[0];
                     tail1.input_slots[0] = body_view.logical_value.id;
-                    auto inv_view = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                    auto inv_view = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                     check(inv_view.ok() && !inv_view.value(),
                           "tail op reading WORKSPACE_VIEW of unmaterialized body slot rejected");
 
                     // Even if slot metadata is altered to another range index, byte-range overlap still rejects.
                     mut_prog.values.back().slot = 0u;
-                    auto inv_overlap = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                    auto inv_overlap = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                     check(inv_overlap.ok() && !inv_overlap.value(),
                           "tail op reading WORKSPACE_VIEW with overlapping body byte range rejected");
 
@@ -1485,7 +1494,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                     // Preceding tail op writes [off, off+4096) via WORKSPACE_VIEW; next op reads [off+4096, off+8192).
                     tail0.output_slots[0] = written_view.logical_value.id;
                     tail1_op.input_slots[0] = unwritten_view.logical_value.id;
-                    auto inv_unwritten = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                    auto inv_unwritten = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                     check(inv_unwritten.ok() && !inv_unwritten.value(),
                           "tail op reading unwritten byte slice on same base slot rejected");
 
@@ -1493,7 +1502,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                     tail0.output_slots[0] = orig_t0_out;
                     tail0.output_slots[1] = unwritten_view.logical_value.id;
                     tail0.output_count = 2u;
-                    auto inv_extra_out = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                    auto inv_extra_out = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                     check(inv_extra_out.ok() && !inv_extra_out.value(),
                           "tail OUTPUT_GATHER extra 2nd output rejected");
                     tail0.output_count = 1u;
@@ -1502,7 +1511,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
 
                     // Same WORKSPACE_VIEW written by preceding tail op and consumed by next tail op succeeds.
                     tail1_op.input_slots[0] = written_view.logical_value.id;
-                    auto ok_view = shelf::execution::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
+                    auto ok_view = shelf::qwen4::try_qwen4_35b_megakernel(mut_prog, dctx, stream);
                     check(ok_view.ok() && ok_view.value(),
                           "tail op reading WORKSPACE_VIEW written by preceding tail op accepted");
                     check(hipStreamSynchronize(stream) == hipSuccess, "sync after tail WORKSPACE_VIEW test");
@@ -1521,19 +1530,21 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         // Int8W32 embed_tokens is supported in megakernel with strict slot validation.
         {
             auto int8_weights = ex.host_weight_slots;
-            int8_weights[0].encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Int8W32);
-            int8_weights[0].codes = int8_weights[0].device_ptr;
-            int8_weights[0].scales = int8_weights[0].device_ptr;
-            int8_weights[0].device_ptr = nullptr;
+            const void* embed_ptr = int8_weights[0].payload.bf16.data;
+            int8_weights[0].format = shelf::quantization::WeightFormat::Int8W32;
+            int8_weights[0].compute = shelf::quantization::ComputePolicy::Default;
+            int8_weights[0].payload = {};
+            int8_weights[0].payload.block.codes = embed_ptr;
+            int8_weights[0].payload.block.scales = embed_ptr;
             int8_weights[0].k_padded = shelf::kernel::kQwen4_35bHidden;
-            int8_weights[0].codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden;
-            int8_weights[0].scale_row_stride_bytes = (shelf::kernel::kQwen4_35bHidden >> 5u) * 2u;
-            int8_weights[0].weight_scale_group = 32u;
+            int8_weights[0].payload.block.codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden;
+            int8_weights[0].payload.block.scale_row_stride_bytes = (shelf::kernel::kQwen4_35bHidden >> 5u) * 2u;
+            int8_weights[0].payload.block.weight_scale_group = 32u;
             dctx.weights = int8_weights.data();
-            const uint64_t fp_valid = shelf::execution::qwen4_35b_megakernel_program_fingerprint(*base_prog, dctx);
-            check(shelf::execution::qwen4_35b_megakernel_graph_compatible(*base_prog, dctx, fp_valid),
+            const uint64_t fp_valid = shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(*base_prog, dctx);
+            check(shelf::qwen4::qwen4_35b_megakernel_graph_compatible(*base_prog, dctx, fp_valid),
                   "Int8W32 embed_tokens accepted by graph_compatible");
-            auto r_i8 = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+            auto r_i8 = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
             check(r_i8.ok() && r_i8.value(), "Int8W32 embed_tokens runs in megakernel");
             check(hipStreamSynchronize(stream) == hipSuccess, "sync after Int8W32 embed eligibility test");
 
@@ -1542,32 +1553,31 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 mutator(bad_weights[0]);
                 dctx.weights = bad_weights.data();
                 const uint64_t bad_fp =
-                    shelf::execution::qwen4_35b_megakernel_program_fingerprint(*base_prog, dctx);
-                check(!shelf::execution::qwen4_35b_megakernel_graph_compatible(
+                    shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(*base_prog, dctx);
+                check(!shelf::qwen4::qwen4_35b_megakernel_graph_compatible(
                           *base_prog, dctx, bad_fp),
                       msg);
-                auto bad_r = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+                auto bad_r = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
                 check(bad_r.ok() && !bad_r.value(), msg);
             };
-            expect_i8_reject([](auto& s) { s.codes = nullptr; }, "Int8W32 null codes rejected");
-            expect_i8_reject([](auto& s) { s.scales = nullptr; }, "Int8W32 null scales rejected");
-            expect_i8_reject([](auto& s) { s.device_ptr = s.codes; }, "Int8W32 non-null device_ptr rejected");
+            expect_i8_reject([](auto& s) { s.payload.block.codes = nullptr; }, "Int8W32 null codes rejected");
+            expect_i8_reject([](auto& s) { s.payload.block.scales = nullptr; }, "Int8W32 null scales rejected");
             expect_i8_reject([](auto& s) { s.k_padded = 1024u; }, "Int8W32 bad k_padded rejected");
-            expect_i8_reject([](auto& s) { s.codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden * 2u; },
+            expect_i8_reject([](auto& s) { s.payload.block.codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden * 2u; },
                              "Int8W32 bad codes_row_stride_bytes rejected");
-            expect_i8_reject([](auto& s) { s.scale_row_stride_bytes = 64u; },
+            expect_i8_reject([](auto& s) { s.payload.block.scale_row_stride_bytes = 64u; },
                              "Int8W32 bad scale_row_stride_bytes rejected");
-            expect_i8_reject([](auto& s) { s.weight_scale_group = 64u; },
+            expect_i8_reject([](auto& s) { s.payload.block.weight_scale_group = 64u; },
                              "Int8W32 bad weight_scale_group rejected");
             expect_i8_reject([](auto& s) { s.vocab_sharded = true; },
                              "Int8W32 vocab_sharded rejected");
             expect_i8_reject([](auto& s) { s.vocab_offset = 128u; },
                              "Int8W32 vocab_offset rejected");
-            expect_i8_reject([](auto& s) { s.preshuffled = true; },
+            expect_i8_reject([](auto& s) { s.payload.block.preshuffled = true; },
                              "Int8W32 preshuffled rejected");
             expect_i8_reject(
                 [](auto& s) {
-                    s.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Fp8PerChannel);
+                    s.format = shelf::quantization::WeightFormat::Fp8PerChannel;
                 },
                 "unsupported Fp8PerChannel embed_tokens rejected");
             void* short_codes = nullptr;
@@ -1575,12 +1585,12 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
             check(hipMalloc(&short_codes, 1u) == hipSuccess, "alloc short Int8W32 codes");
             check(hipMalloc(&short_scales, 2u) == hipSuccess, "alloc short Int8W32 scales");
             if (short_codes != nullptr) {
-                expect_i8_reject([&](auto& s) { s.codes = short_codes; },
+                expect_i8_reject([&](auto& s) { s.payload.block.codes = short_codes; },
                                  "Int8W32 short codes buffer (1B) rejected");
                 check(hipFree(short_codes) == hipSuccess, "free short Int8W32 codes");
             }
             if (short_scales != nullptr) {
-                expect_i8_reject([&](auto& s) { s.scales = short_scales; },
+                expect_i8_reject([&](auto& s) { s.payload.block.scales = short_scales; },
                                  "Int8W32 short scales buffer (2B) rejected");
                 check(hipFree(short_scales) == hipSuccess, "free short Int8W32 scales");
             }
@@ -1604,14 +1614,14 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
 
             int captured_slot = -1;
             for (int si = 0; si < static_cast<int>(ex.graph_cache.size()); ++si) {
-                if (ex.graph_cache[si].valid && ex.graph_cache[si].qwen4_35b_megakernel) {
+                if (ex.graph_cache[si].valid && ex.graph_cache[si].custom_program_active) {
                     captured_slot = si;
                     break;
                 }
             }
 #ifdef SHELF_HIP_GRAPH
             check(captured_slot >= 0 &&
-                  ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint != 0u,
+                  ex.graph_cache[captured_slot].custom_program_fingerprint != 0u,
                   "B=1 decode captured megakernel HIP Graph with non-zero fingerprint");
 
             shelf::execution::perf_stats_reset();
@@ -1667,7 +1677,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                       "restored scratch_top_k=8 re-enables megakernel");
 #ifdef SHELF_HIP_GRAPH
                 check(captured_slot >= 0 && ex.graph_cache[captured_slot].valid &&
-                      ex.graph_cache[captured_slot].qwen4_35b_megakernel,
+                      ex.graph_cache[captured_slot].custom_program_active,
                       "restored scratch_top_k=8 recaptures megakernel HIP Graph");
 #endif
 
@@ -1691,14 +1701,14 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                       "restored plan_scratch_slot recovers cleanly");
 #ifdef SHELF_HIP_GRAPH
                 check(captured_slot >= 0 && ex.graph_cache[captured_slot].valid &&
-                      ex.graph_cache[captured_slot].qwen4_35b_megakernel,
+                      ex.graph_cache[captured_slot].custom_program_active,
                       "restored plan_scratch_slot recaptures megakernel HIP Graph");
-                const uint64_t fp_before_ws = ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint;
+                const uint64_t fp_before_ws = ex.graph_cache[captured_slot].custom_program_fingerprint;
                 mutable_live_prog->workspace.ranges[orig_plan_slot].bytes += 64u;
                 auto r_ws_mut = q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {27}), stream);
                 check(r_ws_mut.ok(), "mutated workspace range bytes runs cleanly");
                 check(!ex.graph_cache[captured_slot].valid ||
-                      ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint != fp_before_ws,
+                      ex.graph_cache[captured_slot].custom_program_fingerprint != fp_before_ws,
                       "mutated workspace range invalidates previous HIP Graph");
                 mutable_live_prog->workspace.ranges[orig_plan_slot].bytes -= 64u;
                 check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {28}), stream).ok(),
@@ -1755,7 +1765,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
 
                         int std_slot = -1;
                         for (int si = 0; si < static_cast<int>(ex.graph_cache.size()); ++si) {
-                            if (ex.graph_cache[si].valid && !ex.graph_cache[si].qwen4_35b_megakernel) {
+                            if (ex.graph_cache[si].valid && !ex.graph_cache[si].custom_program_active) {
                                 std_slot = si;
                                 break;
                             }
@@ -1812,7 +1822,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
 
                         check(std_slot >= 0 &&
                               ex.graph_cache[std_slot].valid &&
-                              !ex.graph_cache[std_slot].qwen4_35b_megakernel &&
+                              !ex.graph_cache[std_slot].custom_program_active &&
                               ex.graph_cache[std_slot].workspace_ptr == ws_b.data<void>() &&
                               ex.graph_cache[std_slot].workspace_bytes == ws_bytes,
                               "std graph cache invalidated old ws_A and recaptured tracking ws_B");
@@ -1846,17 +1856,17 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         }
     }
 
-    check(shelf::execution::destroy_qwen4_35b_megakernel_cache(nullptr).ok(),
+    check(shelf::qwen4::destroy_qwen4_35b_megakernel_cache(nullptr).ok(),
           "destroy_qwen4_35b_megakernel_cache(nullptr) returns ok");
 
     (void)st::release_paged_sequence_state(seq.value(), stream);
     size_t vram_free_pre_shutdown = 0u;
     check(hipMemGetInfo(&vram_free_pre_shutdown, &vram_total) == hipSuccess, "hipMemGetInfo pre-shutdown");
-    check(ex.qwen4_35b_megakernel_cache != nullptr,
+    check(ex.custom_decode_cache != nullptr,
           "cache still attached after rejected fallback checks");
     check(q35::executor_shutdown(ex).ok(), "contract executor_shutdown");
-    check(ex.qwen4_35b_megakernel_cache == nullptr,
-          "executor_shutdown clears qwen4_35b_megakernel_cache");
+    check(ex.custom_decode_cache == nullptr,
+          "executor_shutdown clears custom_decode_cache");
 
     size_t vram_free_after = 0u;
     check(hipMemGetInfo(&vram_free_after, &vram_total) == hipSuccess, "hipMemGetInfo after");
@@ -2090,8 +2100,8 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
                 tctx.batch_context = tex.batch_context;
                 tctx.workspace = tex.execution_workspace.data<uint8_t>();
                 tctx.workspace_bytes = tex.execution_workspace.allocation_bytes();
-                tctx.qwen4_35b_cache = &tex.qwen4_35b_megakernel_cache;
-                auto tres = shelf::execution::try_qwen4_35b_megakernel(*tprog, tctx, stream);
+                tctx.custom_decode_cache = &tex.custom_decode_cache;
+                auto tres = shelf::qwen4::try_qwen4_35b_megakernel(*tprog, tctx, stream);
                 check(tres.ok() && tres.value(), "target_hidden_taps executes on megakernel");
                 check(hipStreamSynchronize(stream) == hipSuccess, "tap sync");
             }
@@ -2168,7 +2178,7 @@ void test_invalid_token_id_bounds(hipStream_t stream) {
     std::vector<rt::ScheduledRequest> reqs;
     check(q35::execute_batch(ex, make_batch(seq.value(), reqs, {7}), stream).ok(),
           "oob test valid pre-step");
-    check(ex.qwen4_35b_megakernel_cache != nullptr, "oob test megakernel active");
+    check(ex.custom_decode_cache != nullptr, "oob test megakernel active");
 
     auto r_oob = q35::execute_batch(ex, make_batch(seq.value(), reqs, {static_cast<int32_t>(kVocab)}), stream);
     check(!r_oob.ok() && r_oob.status().message().find("status=3") != std::string::npos,
@@ -2532,7 +2542,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     }
                     dctx.spec.min_visible_tokens = 2104u;
                     dctx.spec.max_visible_tokens = 2104u;
-                    dctx.qwen4_35b_cache = &ex.qwen4_35b_megakernel_cache;
+                    dctx.custom_decode_cache = &ex.custom_decode_cache;
 
                     if (base_prog->plan_scratch_slot != rt::kNoWorkspace &&
                         base_prog->plan_scratch_slot < base_prog->workspace.ranges.size()) {
@@ -2577,15 +2587,15 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                         }
                         check(st2.ok(), "std 1M tail");
                     } else if (enable_mega) {
-                        auto mres = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+                        auto mres = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
                         if (!mres.ok()) {
                             std::fprintf(stderr, "mega 1M err: %s\n", mres.status().message().c_str());
                         } else if (!mres.value()) {
                             std::fprintf(stderr, "mega 1M returned false\n");
                         }
                         check(mres.ok() && mres.value(), "mega 1M direct run");
-                        check(shelf::execution::copy_qwen4_35b_megakernel_last_block_mask(
-                                  ex.qwen4_35b_megakernel_cache, mask_1m.data(), kMaskBytes, stream).ok(),
+                        check(shelf::qwen4::copy_qwen4_35b_megakernel_last_block_mask(
+                                  static_cast<const shelf::qwen4::Qwen4_35bMegakernelCache*>(ex.custom_decode_cache), mask_1m.data(), kMaskBytes, stream).ok(),
                               "copy mega 1M mask");
                     }
                     check(hipStreamSynchronize(stream) == hipSuccess, "sync 1M direct step");
@@ -2824,8 +2834,8 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k
         if (enable_mega) {
             constexpr size_t kMaskWords = (kMaxSeq / 4u + 31u) / 32u;
             mask_out.assign(kMaskWords, 0u);
-            check(shelf::execution::copy_qwen4_35b_megakernel_last_block_mask(
-                      ex.qwen4_35b_megakernel_cache, mask_out.data(),
+            check(shelf::qwen4::copy_qwen4_35b_megakernel_last_block_mask(
+                      static_cast<const shelf::qwen4::Qwen4_35bMegakernelCache*>(ex.custom_decode_cache), mask_out.data(),
                       kMaskWords * sizeof(uint32_t), stream).ok(),
                   "rotg4 compacted 8K copy mega mask");
         }

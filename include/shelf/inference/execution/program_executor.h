@@ -4,8 +4,10 @@
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/staging_layout.h>
 #include <shelf/runtime/tp/tp_execution.h>
+#include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/spec_decode_context.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
+#include <shelf/kernels/state_view_table.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -14,8 +16,39 @@
 
 namespace shelf::execution {
 class CpuMoe;
-struct Qwen4_35bMegakernelCache;
+struct HostExecutionContext;
 
+using CustomDecodeCacheDestroyFn = Status(*)(void*) noexcept;
+
+using CustomLayerDispatchFn = Result<OptimizedLaunchResult>(*)(
+    const ::shelf::runtime::Program&,
+    size_t,
+    size_t,
+    HostExecutionContext&,
+    hipStream_t);
+
+using CustomProgramDispatchFn = Result<bool>(*)(
+    const ::shelf::runtime::Program&,
+    HostExecutionContext&,
+    hipStream_t);
+
+using CustomTpProgramDispatchFn = Result<bool>(*)(
+    const ::shelf::runtime::Program&,
+    HostExecutionContext&,
+    hipStream_t,
+    size_t*,
+    ::shelf::runtime::TpBarrierHook*);
+
+using CustomProgramEligibleFn = bool(*)(const HostExecutionContext&);
+
+using CustomProgramFingerprintFn = uint64_t(*)(
+    const ::shelf::runtime::Program&,
+    const HostExecutionContext&) noexcept;
+
+using CustomProgramGraphCompatibleFn = bool(*)(
+    const ::shelf::runtime::Program&,
+    const HostExecutionContext&,
+    uint64_t);
 
 constexpr uint64_t kDecodeAttnPartialBytes = 32u * 1024u * 1024u;
 
@@ -110,7 +143,9 @@ struct HostExecutionContext {
     const int32_t* cpu_expert_slots = nullptr;
     unsigned cpu_projection = 0;
     bool cpu_split = false;
-    ::shelf::runtime::DeviceBatchContext* batch_context = nullptr;    ::shelf::kernel::ModelDispatchStateView model_state{};
+    ::shelf::runtime::DeviceBatchContext* batch_context = nullptr;
+    ::shelf::kernel::ModelDispatchStateView model_state{};
+    ::shelf::kernel::StateViewTable state_views{};
     const ::shelf::runtime::WeightSlot* weights = nullptr;
     uint32_t weight_count = 0;
     const ::shelf::runtime::StaticParameterSlot* parameters = nullptr;
@@ -150,9 +185,6 @@ struct HostExecutionContext {
     float* qsa_topk_scores = nullptr;
     int32_t* qsa_topk_indices = nullptr;
     uint32_t* error_word = nullptr;
-    // Row capacity the split-K choice is tuned for when this run is a speculative verify:
-    // a verify's row count follows how many requests are active, and the split count
-    // changes the K reduction order. 0 tunes on the actual row count.
     uint32_t splitk_tuning_rows = 0;
     uint32_t attention_tuning_rows = 0;
     uint32_t bucket_m = 0;
@@ -198,7 +230,7 @@ struct HostExecutionContext {
     uint32_t* tp_fg_peer_flags = nullptr;
     bool capturing_graph = false;
     bool tp_active = false;
-    bool hunyuan_dense = false;
+    CustomLayerDispatchFn custom_layer_dispatch = nullptr;
     bool tp_peer_armed = false;
     bool tp_peer_written = false;
     bool sampled_ids_only = false;
@@ -225,7 +257,7 @@ struct HostExecutionContext {
     ::shelf::state::GdnStatePoolDeviceView prefix_capture_gdn{};
     ::shelf::state::QsaKeyStatePoolDeviceView prefix_capture_qsa{};
     ::shelf::kernel::PleConvStateView prefix_capture_ple_conv{};
-    Qwen4_35bMegakernelCache** qwen4_35b_cache = nullptr;
+    void** custom_decode_cache = nullptr;
 
     const ::shelf::runtime::WeightSlot* device_weight_table() const {
         return device_weights != nullptr ? device_weights : weights;
@@ -246,11 +278,6 @@ TpSegmentGraphKey tp_segment_graph_key(
     const ::shelf::runtime::Program& program,
     HostExecutionContext& ctx);
 
-// Prepare the device state a program run starts from. The plan scratch of a grouped expert
-// FFN is accumulated into by the router, so a run has to start from zeros; the scan then
-// leaves the counters zero, which is what lets every layer of one run share a single scratch.
-// The owner of a program run calls this once, before it chooses an execution path, so a
-// multi-rank run cannot take a path that skips it.
 Status validate_program_plan_scratch(
     const ::shelf::runtime::Program& program,
     const HostExecutionContext& ctx);
@@ -265,8 +292,6 @@ Status refresh_staging_pool_bucket(
     const HostExecutionContext& ctx,
     hipStream_t stream);
 
-// Launches dispatches [begin, end) and the rank segments of a TP schedule. Neither prepares the
-// run: the caller that starts the program does.
 Status execute_program_range(
     const ::shelf::runtime::Program& program,
     HostExecutionContext& ctx,

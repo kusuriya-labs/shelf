@@ -30,6 +30,32 @@ Status admit_request(
     return Status::make_ok();
 }
 
+Status admit_request(
+    RuntimeRequest& request,
+    SequenceSlotPool& seq_pool,
+    ::shelf::state::StatePoolSet& state_pools,
+    PagedKVPool& kv_pool,
+    hipStream_t stream) {
+    if (request.state != RequestState::Queued) {
+        return Status::invalid_state("admit_request requires Queued state", __FILE__, __LINE__);
+    }
+    if (request.sequence.is_allocated()) {
+        return Status::invalid_state("admit_request on allocated sequence", __FILE__, __LINE__);
+    }
+    if (request.max_kv_tokens == 0) {
+        return Status::invalid_argument(
+            "request has no KV capacity metadata", __FILE__, __LINE__);
+    }
+    auto created = create_paged_sequence_state(
+        seq_pool, state_pools, kv_pool, request.max_kv_tokens, stream);
+    if (!created.ok()) {
+        return created.status();
+    }
+    runtime_install_sequence_state(request.sequence, created.release());
+    request.state = RequestState::Active;
+    return Status::make_ok();
+}
+
 namespace {
 
 void mark_finished(RuntimeRequest& request, FinishReason reason) {

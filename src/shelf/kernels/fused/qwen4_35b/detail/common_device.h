@@ -45,11 +45,11 @@ static_assert(kQwen4_35bScratchOffUnion - kQwen4_35bScratchOffQScales >= 1024u *
               "q_scales scratch capacity exceeded");
 
 constexpr uint32_t kRotG4PartialFloats = 258u;
-constexpr uint8_t kEncBf16 = 0u;
-constexpr uint8_t kEncInt8W32 = 6u;
+constexpr quantization::WeightFormat kEncBf16 = quantization::WeightFormat::Bf16;
+constexpr quantization::WeightFormat kEncInt8W32 = quantization::WeightFormat::Int8W32;
 
-__device__ __forceinline__ bool is_hc_fast_enc(uint8_t enc) noexcept {
-    return enc == kEncBf16 || enc == kEncInt8W32;
+__device__ __forceinline__ bool is_hc_fast_enc(quantization::WeightFormat fmt) noexcept {
+    return fmt == kEncBf16 || fmt == kEncInt8W32;
 }
 
 enum GemmMode : uint8_t {
@@ -395,26 +395,26 @@ __device__ __forceinline__ void quantize_128_chunk_suh(
 __device__ __forceinline__ void resolve_exl3_expert_block(
     const runtime::WeightSlot& w, uint32_t expert_idx, uint32_t n_block,
     const uint32_t*& trellis_out, uint32_t& rate_x2_out, uint32_t& local_nt_out) {
-    if (w.exl3_ka == 0u && w.compute_codes != nullptr) {
+    if (w.payload.exl3.ka == 0u && w.payload.exl3.rate_blocks != nullptr) {
         const auto* rblocks =
-            static_cast<const ::shelf::quantization::exl3::RateBlock*>(w.compute_codes);
+            static_cast<const ::shelf::quantization::exl3::RateBlock*>(w.payload.exl3.rate_blocks);
         if (w.experts > 1u) {
             const auto& rb = rblocks[expert_idx];
-            trellis_out = reinterpret_cast<const uint32_t*>(w.codes) + rb.word_offset;
+            trellis_out = reinterpret_cast<const uint32_t*>(w.payload.exl3.codes) + rb.word_offset;
             rate_x2_out = rb.rate_x2;
             local_nt_out = n_block * 8u;
         } else {
             const auto& rb = rblocks[n_block];
-            trellis_out = reinterpret_cast<const uint32_t*>(w.codes) + rb.word_offset;
+            trellis_out = reinterpret_cast<const uint32_t*>(w.payload.exl3.codes) + rb.word_offset;
             rate_x2_out = rb.rate_x2;
             local_nt_out = 0u;
         }
     } else {
         const uint32_t* base = reinterpret_cast<const uint32_t*>(
-            static_cast<const uint8_t*>(w.codes) +
-            static_cast<uint64_t>(expert_idx) * w.codes_batch_stride_bytes);
+            static_cast<const uint8_t*>(w.payload.exl3.codes) +
+            static_cast<uint64_t>(expert_idx) * w.payload.exl3.codes_batch_stride_bytes);
         trellis_out = base;
-        rate_x2_out = 2u * w.exl3_ka + static_cast<uint32_t>(w.exl3_half);
+        rate_x2_out = 2u * w.payload.exl3.ka + static_cast<uint32_t>(w.payload.exl3.half_rate);
         local_nt_out = n_block * 8u;
     }
 }
@@ -708,7 +708,7 @@ __device__ __forceinline__ void hc_inject_partials(
         const uint32_t row = u >> 4u;
         const uint32_t kblk = u & 15u;
         const uint32_t c = kblk * 512u + tid * 2u;
-        const bf16_t* wrow = static_cast<const bf16_t*>(inject_w.device_ptr) + static_cast<uint64_t>(row) * kW;
+        const bf16_t* wrow = static_cast<const bf16_t*>(inject_w.payload.bf16.data) + static_cast<uint64_t>(row) * kW;
         float acc = bf16_ptr(wrow + c) * bf16_ptr(normed + c) +
                     bf16_ptr(wrow + c + 1u) * bf16_ptr(normed + c + 1u);
 #pragma unroll
@@ -762,11 +762,11 @@ __device__ __forceinline__ void hc_inject_finish_and_silu(
             hc_low[tid] = to_bf16(v / (1.0f + __expf(-v)));
             __syncthreads();
         }
-        if (!is_hc_fast_enc(hc_up_w.encoding)) {
+        if (!is_hc_fast_enc(hc_up_w.format)) {
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             if (warp < 2u) {
-                const uint16_t* suh = static_cast<const uint16_t*>(hc_up_w.exl3_suh);
+                const uint16_t* suh = static_cast<const uint16_t*>(hc_up_w.payload.exl3.suh);
                 quantize_128_chunk_suh(hc_low, nullptr, suh, warp, lane, true,
                                        q_codes_u32 + warp * 32u, q_scales + warp);
             }
@@ -926,8 +926,8 @@ __device__ __forceinline__ void run_gdn_core(
     bool handled_tp2_conv = false;
     if constexpr (kTpSize == 2u) {
         const bool gdn_exl3_cols =
-            args.weights[ld.w_attn0].encoding != kEncBf16 &&
-            args.weights[ld.w_attn1].encoding != kEncBf16 &&
+            args.weights[ld.w_attn0].format != kEncBf16 &&
+            args.weights[ld.w_attn1].format != kEncBf16 &&
             args.weights[ld.w_attn0].cols == kH &&
             args.weights[ld.w_attn1].cols == kH;
         const bool gdn_tp2_split =
@@ -942,7 +942,7 @@ __device__ __forceinline__ void run_gdn_core(
                         yprime_split[nb * 128u + tid] + yprime_split[(32u + nb) * 128u + tid];
                 }
                 __syncthreads();
-                const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn0].exl3_svh);
+                const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn0].payload.exl3.svh);
                 bf16_t* qkv_lds = reinterpret_cast<bf16_t*>(s.red + 16u);
                 rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, qkv_lds, tid);
                 float xf = 0.0f;
@@ -996,7 +996,7 @@ __device__ __forceinline__ void run_gdn_core(
                         yprime_split[(112u + nb) * 128u + tid];
                 }
                 __syncthreads();
-                const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn1].exl3_svh);
+                const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn1].payload.exl3.svh);
                 rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, z + nb * 128u, tid);
             }
         }
@@ -1043,7 +1043,7 @@ __device__ __forceinline__ void run_gdn_core(
                 float* dst = (is_k ? nk : nq) + head * kQwen4_35bGdnHeadDim;
                 dst[d] = (xf * inv) * post;
             }
-        } else if (cta >= 32u && cta < 64u && args.weights[ld.w_attn1].encoding != kEncBf16 &&
+        } else if (cta >= 32u && cta < 64u && args.weights[ld.w_attn1].format != kEncBf16 &&
                    args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) {
             const uint32_t nb = cta - 32u;
             const float* yprime_split = reinterpret_cast<const float*>(sc + kQwen4_35bScratchOffYprime);
@@ -1052,7 +1052,7 @@ __device__ __forceinline__ void run_gdn_core(
                     yprime_split[nb * 128u + tid] + yprime_split[(32u + nb) * 128u + tid];
             }
             __syncthreads();
-            const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn1].exl3_svh);
+            const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn1].payload.exl3.svh);
             rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, z + nb * 128u, tid);
         }
     }
@@ -1241,9 +1241,9 @@ __device__ __forceinline__ void run_gdn_core(
             dst[lane * 4u + 2u] = b2;
             dst[lane * 4u + 3u] = b3;
             const auto& w_out = args.weights[ld.w_attn4];
-            if (w_out.encoding != kEncBf16) {
+            if (w_out.format != kEncBf16) {
                 const uint16_t* suh =
-                    static_cast<const uint16_t*>(w_out.exl3_suh) + v_head * 128u + lane * 4u;
+                    static_cast<const uint16_t*>(w_out.payload.exl3.suh) + v_head * 128u + lane * 4u;
                 float qsc = 0.0f;
                 const uint32_t packed = quantize_128_chunk(
                     bf16_ptr(&b0) * f16_bits_to_f32(suh[0]),
@@ -2105,10 +2105,10 @@ __device__ __forceinline__ void run_qsa_core_impl(
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             const auto& w_out = args.weights[ld.w_attn3];
-            if (warp < 2u && w_out.encoding != kEncBf16) {
+            if (warp < 2u && w_out.format != kEncBf16) {
                 const uint32_t chunk = reduce_qh * 2u + warp;
                 const uint16_t* suh =
-                    static_cast<const uint16_t*>(w_out.exl3_suh) + chunk * 128u + lane * 4u;
+                    static_cast<const uint16_t*>(w_out.payload.exl3.suh) + chunk * 128u + lane * 4u;
                 const float* ga = s.u.exl3.accum + warp * 128u + lane * 4u;
                 float qsc = 0.0f;
                 const uint32_t packed = quantize_128_chunk(
@@ -2323,10 +2323,10 @@ __device__ __forceinline__ void run_qsa_core_impl(
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             const auto& w_out = args.weights[ld.w_attn3];
-            if (warp < 2u && w_out.encoding != kEncBf16) {
+            if (warp < 2u && w_out.format != kEncBf16) {
                 const uint32_t chunk = reduce_qh * 2u + warp;
                 const uint16_t* suh =
-                    static_cast<const uint16_t*>(w_out.exl3_suh) + chunk * 128u + lane * 4u;
+                    static_cast<const uint16_t*>(w_out.payload.exl3.suh) + chunk * 128u + lane * 4u;
                 const float* ga = s.u.exl3.accum + warp * 128u + lane * 4u;
                 float qsc = 0.0f;
                 const uint32_t packed = quantize_128_chunk(
@@ -2363,10 +2363,10 @@ __device__ __forceinline__ void run_qsa_core(
         const uint32_t qsa_end = qsa_v_end + 5u;
         const bool qsa_tp2_split =
             qsa_end == 41u &&
-            args.weights[ld.w_attn0].encoding != kEncBf16 &&
-            args.weights[ld.w_attn1].encoding != kEncBf16 &&
-            args.weights[ld.w_attn2].encoding != kEncBf16 &&
-            args.weights[ld.w_attn4].encoding != kEncBf16 &&
+            args.weights[ld.w_attn0].format != kEncBf16 &&
+            args.weights[ld.w_attn1].format != kEncBf16 &&
+            args.weights[ld.w_attn2].format != kEncBf16 &&
+            args.weights[ld.w_attn4].format != kEncBf16 &&
             args.weights[ld.w_attn0].cols == kH &&
             args.weights[ld.w_attn1].cols == kH &&
             args.weights[ld.w_attn2].cols == kH &&
@@ -2395,7 +2395,7 @@ __device__ __forceinline__ void run_qsa_core(
                     nb = cta - qsa_v_end;
                     dst = reinterpret_cast<bf16_t*>(sc + kQwen4_35bOffQsaIdxQk);
                 }
-                const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_i].exl3_svh);
+                const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_i].payload.exl3.svh);
                 rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, dst + nb * 128u, tid);
             }
             grid_barrier(ctrl, next_epoch, tid);
@@ -3423,9 +3423,9 @@ __device__ __forceinline__ void run_qsa_core_batch(
             dst[2] = b2;
             dst[3] = b3;
             const auto& w_out = args.weights[ld.w_attn3];
-            if (w_out.encoding != kEncBf16) {
+            if (w_out.format != kEncBf16) {
                 const uint16_t* suh =
-                    static_cast<const uint16_t*>(w_out.exl3_suh) + chunk * 128u + lane * 4u;
+                    static_cast<const uint16_t*>(w_out.payload.exl3.suh) + chunk * 128u + lane * 4u;
                 float qsc = 0.0f;
                 const uint32_t packed = quantize_128_chunk(
                     bf16_ptr(&b0) * f16_bits_to_f32(suh[0]),
@@ -3465,7 +3465,7 @@ __device__ __forceinline__ void run_moe_router_and_prequant_shared(
     const uint32_t sub_w = warp & 3u;
     if (cta < 128u) {
         const uint32_t e = cta * 2u + sub;
-        const bf16_t* wr = static_cast<const bf16_t*>(args.weights[ld.w_router].device_ptr) +
+        const bf16_t* wr = static_cast<const bf16_t*>(args.weights[ld.w_router].payload.bf16.data) +
                            static_cast<uint64_t>(e) * kH;
         float acc = 0.0f;
 #pragma unroll
@@ -3486,7 +3486,7 @@ __device__ __forceinline__ void run_moe_router_and_prequant_shared(
         }
     }
     if (cta == 0u && warp == 0u && ld.w_shared_gate != runtime::kNoWeight) {
-        const bf16_t* ws = static_cast<const bf16_t*>(args.weights[ld.w_shared_gate].device_ptr);
+        const bf16_t* ws = static_cast<const bf16_t*>(args.weights[ld.w_shared_gate].payload.bf16.data);
         float sg_acc = 0.0f;
         for (uint32_t c = lane * 8u; c < kH; c += 256u) {
             const short8_t wv = *reinterpret_cast<const short8_t*>(ws + c);
@@ -3500,10 +3500,10 @@ __device__ __forceinline__ void run_moe_router_and_prequant_shared(
     } else if (cta >= 1u && cta <= 4u && ld.w_shared_gate_proj != runtime::kNoWeight) {
         const bool is_up = (cta > 2u);
         const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
-        if (sw.encoding != kEncBf16) {
+        if (sw.format != kEncBf16) {
             const uint32_t kc = ((cta - 1u) & 1u) * 8u + warp;
             const uint32_t slot_off = (is_up ? 16u : 0u) + kc;
-            const uint16_t* suh = static_cast<const uint16_t*>(sw.exl3_suh);
+            const uint16_t* suh = static_cast<const uint16_t*>(sw.payload.exl3.suh);
             quantize_128_chunk_suh(post_norm, nullptr, suh, kc, lane, true,
                                    q_codes_u32 + slot_off * 32u, q_scales + slot_off);
         }

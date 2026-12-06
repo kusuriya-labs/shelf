@@ -25,11 +25,14 @@ Status require_matrix(const MatrixWeight& weight, std::uint32_t rows, std::uint3
 Status require_experts(const MatrixWeight& weight, const MatrixWeight& host,
                        std::uint32_t local_experts, std::uint32_t rows,
                        std::uint32_t cols, const char* what) {
+    const bool host_exl3 = host.encoding == shelf::weights::MatrixEncoding::Exl3;
+    const void* host_s = host_exl3 ? host.host_exl3_suh : host.host_scales;
+    const void* host_r = host_exl3 ? host.host_exl3_svh : host.host_row_ref;
     if (weight.experts + host.experts != local_experts || weight.rows != rows ||
         weight.cols != cols || host.rows != rows || host.cols != cols ||
         (host.experts != 0u &&
          (!host.host_resident || host.host_codes == nullptr ||
-          host.host_scales == nullptr || host.host_row_ref == nullptr))) {
+          host_s == nullptr || host_r == nullptr))) {
         return Status::invalid_argument(
             (std::string("Qwen4 MoE expert plane mismatch: ") + what).c_str(), __FILE__,
             __LINE__);

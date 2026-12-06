@@ -1,5 +1,7 @@
 #include <shelf/models/plamo3/model/executor_definition.h>
 #include <shelf/models/plamo3/model/lower_to_primitives.h>
+#include <shelf/models/plamo3/model/megakernel_dispatch.h>
+#include <shelf/kernels/fused/plamo3/megakernel.h>
 
 namespace shelf::plamo3 {
 
@@ -48,9 +50,13 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
     resolved.gdn_key_heads = 16u;
     resolved.stop_tokens = {1, 16};
-    resolved.plamo_megakernel = true;
-    resolved.plamo_hip_graph = true;
+    resolved.custom_decode.dispatch_tag = 1u;
+    resolved.custom_decode.whole_program_dispatch = &::shelf::plamo3::try_plamo3_megakernel;
+    resolved.custom_decode.whole_program_eligible = &::shelf::plamo3::plamo3_megakernel_eligible;
+    resolved.custom_decode.restrict_graph_to_single_decode = true;
+    resolved.custom_decode.single_decode_graph_max_visible = ::shelf::kernel::kPlamo3MaxVisible;
+    resolved.custom_decode.single_decode_graph_env_override = "SHELF_PLAMO_HIP_GRAPH";
     return definition;
 }
 
-}  // namespace shelf::plamo3
+}

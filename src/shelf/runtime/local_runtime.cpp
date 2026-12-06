@@ -40,6 +40,12 @@ Status LocalRuntime::create_state_pools(std::uint32_t max_sequences,
         return gdn.status();
     }
     gdn_pool_.emplace(gdn.release());
+    Status reg = state_pools_.add_pool(state::wrap_gdn_state_pool(*gdn_pool_));
+    if (!reg.ok()) {
+        gdn_pool_.reset();
+        sequence_pool_.reset();
+        return reg;
+    }
     return Status::make_ok();
 }
 
@@ -51,12 +57,18 @@ Status LocalRuntime::create_kv_pool(std::uint32_t physical_pages, std::uint32_t 
     if (arena_ == nullptr) {
         return Status::invalid_state("local runtime has no arena", __FILE__, __LINE__);
     }
+    state_pools_.remove_pool(state::kStateIdKvCache);
     kv_pool_.reset();
     auto result = PagedKVPool::create(*arena_, physical_pages, page_tokens,
                                       num_attention_layers, kv_heads, head_dim, dtype,
                                       rotg4_format);
     if (!result.ok()) return result.status();
     kv_pool_.emplace(result.release());
+    Status reg = state_pools_.add_pool(state::wrap_paged_kv_pool(*kv_pool_));
+    if (!reg.ok()) {
+        kv_pool_.reset();
+        return reg;
+    }
     return Status::make_ok();
 }
 
@@ -84,6 +96,10 @@ Status LocalRuntime::shutdown() noexcept {
         if (!st.ok() && first.ok()) first = st;
         executor_ready_ = false;
     }
+    {
+        const Status st = state_pools_.shutdown();
+        if (!st.ok() && first.ok()) first = st;
+    }
     kv_pool_.reset();
     gdn_pool_.reset();
     sequence_pool_.reset();
@@ -91,5 +107,5 @@ Status LocalRuntime::shutdown() noexcept {
     return first;
 }
 
-}  // namespace runtime
-}  // namespace shelf
+}
+}

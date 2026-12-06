@@ -6,6 +6,7 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/spec_state_history.h>
 #include <shelf/runtime/mtp/draft_geometry.h>
 #include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/runtime/rope_profile.h>
@@ -119,14 +120,8 @@ struct MtpGdnRankState {
     ::shelf::runtime::DeviceRequestDescriptor commit_request_host{};
     std::uint32_t gdn_key_heads = 0;
     Executor* target = nullptr;
-    bf16_t* qsa_partial_history = nullptr;
-    std::uint32_t* qsa_count_history = nullptr;
-    std::uint64_t qsa_partial_state_stride = 0;
-    std::uint64_t qsa_count_state_stride = 0;
-    std::uint32_t qsa_history_rows = 0;
-    bf16_t* ple_conv_history = nullptr;
-    std::uint64_t ple_conv_state_stride = 0;
-    std::uint32_t ple_conv_history_rows = 0;
+    ::shelf::state::SpecStatePools spec_pools{};
+    ::shelf::state::SpecStateHistory spec_state{};
 };
 
 struct MtpDraftShared {
@@ -188,14 +183,8 @@ struct MtpDrafter {
     // batch so a request that sits out a round still has its input.
     gpu::Tensor hidden_cache;
     Executor* target_executor = nullptr;
-    bf16_t* qsa_partial_history = nullptr;
-    std::uint32_t* qsa_count_history = nullptr;
-    std::uint64_t qsa_partial_state_stride = 0;
-    std::uint64_t qsa_count_state_stride = 0;
-    std::uint32_t qsa_history_rows = 0;
-    bf16_t* ple_conv_history = nullptr;
-    std::uint64_t ple_conv_state_stride = 0;
-    std::uint32_t ple_conv_history_rows = 0;
+    ::shelf::state::SpecStatePools spec_pools{};
+    ::shelf::state::SpecStateHistory spec_state{};
 
     std::vector<int32_t> last_tokens;
     uint32_t last_position = 0;
