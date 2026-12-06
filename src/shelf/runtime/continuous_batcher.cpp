@@ -41,6 +41,7 @@ bool env_flag_set(const char* name) noexcept {
 
 struct ContinuousBatcher::DFlash2RoundState {
     uint32_t adaptive_batch_size = 0u;
+    uint32_t adaptive_verify_budget = 0u;
     std::vector<DFlash2SpecBatchSlot> slots;
     std::vector<RuntimeRequest*> slot_requests;
     std::vector<bool> slot_used_ngram;
@@ -176,14 +177,12 @@ Status ContinuousBatcher::set_dflash2(const DFlash2BatcherBinding& binding) {
         return Status::invalid_argument("dflash2 binding num_drafts out of range",
                                         __FILE__, __LINE__);
     }
-    if (binding.adaptive && tp_batch_hook_ != nullptr) {
-        return Status::unsupported("dflash2 adaptive requires a single device", __FILE__, __LINE__);
-    }
     if (binding.sessions->capacity() == 0u) {
         return Status::invalid_argument("dflash2 session pool is empty", __FILE__,
                                         __LINE__);
     }
     dflash_ = binding;
+    dflash_.batch->adaptive = binding.adaptive;
     return Status::make_ok();
 }
 
@@ -2199,9 +2198,14 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
     state.host_wall_start = host_trace ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
     if (host_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &state.host_start);
+    const bool chain_batch = !dflash_.batch->tree_budget_auto && dflash_.batch->tree_budget == 0u;
+    const uint32_t verify_row_budget = chain_batch ? executor_.verify_batch_row_budget() : 0u;
+    state.adaptive_verify_budget = verify_row_budget;
     state.adaptive_batch_size = dflash_.adaptive
-        ? select_dflash2_adaptive(active, dflash_, config_, adaptive_round_) : 0u;
+        ? select_dflash2_adaptive(active, dflash_, config_, adaptive_round_, verify_row_budget) : 0u;
     const uint32_t active_count = std::max(1u, static_cast<uint32_t>(active.size()));
+    const uint32_t batch_budget_draft_cap =
+        DFlash2AdaptiveController::verify_budget_draft_cap(active_count, verify_row_budget);
     uint32_t verify_rows_per_slot = std::min({dflash_.batch->max_rows,
         executor_.config.max_scheduled_output_rows, config_.max_num_batched_tokens}) / active_count;
     if (dflash_.batch->tree_budget != 0u)
@@ -2211,9 +2215,9 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         : kMaxBlockSize - 1u;
     const uint32_t independent_limit = std::min<uint32_t>(
         verify_cap, verify_rows_per_slot > 0u ? verify_rows_per_slot - 1u : 0u);
-    const uint32_t ngram_limit = dflash_.adaptive || active_count == 1u
+    const uint32_t ngram_limit = std::min(batch_budget_draft_cap, dflash_.adaptive || active_count == 1u
         ? std::min(verify_cap, std::max(dflash_.num_drafts, independent_limit))
-        : std::min(verify_cap, dflash_.num_drafts);
+        : std::min(verify_cap, dflash_.num_drafts));
     state.slots.clear();
     state.slot_requests.clear();
     state.slot_used_ngram.clear();
@@ -2278,6 +2282,9 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         slot.num_drafts = (dflash_.adaptive && !request->structured_dflash && !adaptive_ngram_rescue)
             ? request->dflash->adaptive_rows - 1u
             : dflash_.num_drafts;
+        if (!dflash_.adaptive && !request->structured_dflash && active_count > 1u) {
+            slot.num_drafts = std::min(slot.num_drafts, batch_budget_draft_cap);
+        }
         if (adaptive_ngram_rescue) slot.num_drafts = request->pending_ngram_proposal.count;
         static const char* const measure_drafts = std::getenv("SHELF_DFLASH2_MEASURE_VERIFY_DRAFTS");
         if (!dflash_.adaptive && measure_drafts != nullptr) {
@@ -2289,8 +2296,8 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             }
         }
         if (!dflash_.adaptive && measure_drafts != nullptr) slot.proposal_drafts = dflash_.num_drafts;
-        slot.batch_anchor_only = dflash_.adaptive && !request->structured_dflash &&
-            !dflash_.batch->tree_budget_auto && dflash_.batch->tree_budget == 0u;
+        slot.batch_anchor_only = chain_batch && !request->structured_dflash &&
+            (dflash_.adaptive || (batch_budget_draft_cap == 0u && active_count <= verify_row_budget));
         slot.remaining_tokens = remaining;
         slot.page_tokens =
             request->prefix_capture != 0u ? config_.page_tokens : 0u;
@@ -2452,7 +2459,8 @@ Status ContinuousBatcher::commit_dflash2_round_output(
         }
         if (dflash_.adaptive && !request.structured_dflash) {
             request.dflash->adaptive.observe(step.num_accepted, step.num_drafts,
-                                             state.slot_used_ngram[i], state.adaptive_batch_size);
+                                             state.slot_used_ngram[i], state.adaptive_batch_size,
+                                             state.adaptive_verify_budget);
         } else if (config_.ngram.enabled && !state.slot_used_ngram[i]) {
             request.dflash->adaptive.observe_fixed(step.num_accepted, step.num_drafts);
         }

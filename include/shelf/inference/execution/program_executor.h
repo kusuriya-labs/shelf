@@ -51,6 +51,8 @@ using CustomProgramGraphCompatibleFn = bool(*)(
     const HostExecutionContext&,
     uint64_t);
 
+using CustomVerifyBatchRowBudgetFn = uint32_t(*)(uint32_t kv_dtype) noexcept;
+
 constexpr uint64_t kDecodeAttnPartialBytes = 32u * 1024u * 1024u;
 
 inline constexpr uint32_t kHostExternalValueCapacity = 16u;

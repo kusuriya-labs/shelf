@@ -208,6 +208,105 @@ static int batch_tests() {
     return g_failures;
 }
 
+static void executor_verify_budget_tests() {
+    struct PeerBarrier final : rt::TpBarrierHook {
+        rt::TpFineGrainedP2PView view{};
+        rt::TpFineGrainedP2PView fine_grained_p2p_view(int) const noexcept override { return view; }
+        shelf::Status arrive(int, const rt::TpSumTarget&, hipStream_t, bool) override {
+            return shelf::Status::make_ok();
+        }
+    } peer, separate_ep;
+    rt::TensorParallelContext tp{};
+    rt::Executor executor;
+    auto& hooks = executor.config.custom_decode;
+    hooks.verify_batch_row_budget = [](uint32_t) noexcept { return 64u; };
+    hooks.whole_program_dispatch = [](const rt::Program&, rt::HostExecutionContext&,
+                                      hipStream_t) -> shelf::Result<bool> { return true; };
+    check(executor.verify_batch_row_budget() == 64u, "single rank verify budget");
+    tp.tp_size = 2u;
+    executor.config.tp = &tp;
+    executor.tp_barrier = &peer;
+    executor.tp_schedules.resize(1);
+    hooks.tp_whole_program_dispatch = [](const rt::Program&, rt::HostExecutionContext&,
+        hipStream_t, size_t*, rt::TpBarrierHook*) -> shelf::Result<bool> { return true; };
+    check(executor.verify_batch_row_budget() == 0u, "host transport uses standard verify budget");
+    uint32_t storage[4]{};
+    peer.view = {storage, storage + 1, storage + 2, storage + 3};
+    check(executor.verify_batch_row_budget() == 64u, "peer pair verify budget");
+    tp.ep_enabled = true;
+    tp.axes_overlap = true;
+    executor.ep_barrier = &peer;
+    check(executor.verify_batch_row_budget() == 64u, "overlapping expert pair verify budget");
+    executor.ep_barrier = &separate_ep;
+    check(executor.verify_batch_row_budget() == 0u, "separate expert group uses standard verify budget");
+    executor.ep_barrier = nullptr;
+    tp.tp_size = 4u;
+    check(executor.verify_batch_row_budget() == 0u, "four ranks use standard verify budget");
+    tp.tp_size = 2u;
+    hooks.tp_whole_program_dispatch = nullptr;
+    check(executor.verify_batch_row_budget() == 0u, "missing collective hook uses standard verify budget");
+}
+
+static int verify_budget_tests() {
+    constexpr uint32_t kBudget = 64u;
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(1u, kBudget) == 63u, "budget c=1");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(8u, kBudget) == 7u, "budget c=8");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(12u, kBudget) == 4u, "budget c=12");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(16u, kBudget) == 3u, "budget c=16");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(32u, kBudget) == 1u, "budget c=32");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(40u, kBudget) == 0u, "budget c=40");
+
+    for (uint32_t c : {33u, 64u, 65u, UINT32_MAX})
+        check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(c, kBudget) == 0u, "saturated budget");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(0u, kBudget) == UINT32_MAX, "empty batch");
+    check(rt::DFlash2AdaptiveController::verify_budget_draft_cap(64u, 0u) == UINT32_MAX, "disabled budget");
+    rt::DFlash2AdaptiveController ctrl(7u, 2u);
+    check(ctrl.apply_batch_limit(16u, kBudget) == 3u, "c=16 caps initial K to 3 within 64 rows");
+    for (int r = 0; r < 2; ++r) ctrl.observe(0u, 3u, false, 16u, kBudget);
+    check(ctrl.current_k == 2u, "c=16 demotes 3 to 2 on low acceptance");
+    for (int r = 0; r < 2; ++r) ctrl.observe(2u, 2u, false, 16u, kBudget);
+    check(ctrl.current_k == 3u, "c=16 promotes 2 back to 3 on high acceptance");
+    for (int r = 0; r < 8; ++r) ctrl.observe(3u, 3u, false, 16u, kBudget);
+    check(ctrl.current_k == 3u, "c=16 does not exceed budget ceiling 3");
+    for (int r = 0; r < 8; ++r) ctrl.observe(ctrl.current_k, ctrl.current_k, false, 4u, kBudget);
+    check(ctrl.current_k == 7u, "concurrency drop to c=4 recovers up to K=7");
+    check(ctrl.apply_batch_limit(40u, kBudget) == 0u && ctrl.current_k == 7u,
+          "over-budget concurrency returns 0 drafts without clobbering current_k");
+
+    rt::DFlash2BatcherBinding binding;
+    binding.num_drafts = 7u;
+    rt::ContinuousBatcherConfig config;
+    config.page_tokens = 16u;
+    uint64_t round = 0u;
+    for (uint32_t c : {1u, 2u, 4u, 8u, 12u, 16u, 24u, 32u, 33u, 64u, 65u}) {
+        std::vector<rt::RuntimeRequest> reqs(c);
+        std::vector<rt::RuntimeRequest*> active;
+        active.reserve(c);
+        for (uint32_t i = 0u; i < c; ++i) {
+            reqs[i].id = i + 1u;
+            reqs[i].state = rt::RequestState::Active;
+            reqs[i].max_new_tokens = 128u;
+            reqs[i].sequence.position = 20u;
+            reqs[i].sequence.max_seq_len = 512u;
+            reqs[i].dflash = std::make_unique<rt::DFlash2RequestSession>();
+            reqs[i].dflash->ready = true;
+            reqs[i].dflash->adaptive = rt::DFlash2AdaptiveController(binding.num_drafts);
+            active.push_back(&reqs[i]);
+        }
+        rt::select_dflash2_adaptive(active, binding, config, round, kBudget);
+        uint32_t total_rows = 0u;
+        for (const auto& req : reqs) {
+            total_rows += req.dflash->adaptive_rows;
+            if (c == 16u) {
+                check(req.dflash->adaptive_rows == 4u, "c=16 selects K=3 (4 rows)");
+            }
+        }
+        if (c > 32u) check(total_rows == 32u, "only admitted anchor rows remain");
+        check(total_rows <= kBudget, "total verify rows stay within 64-row megakernel budget");
+    }
+    return g_failures;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--check-cap-override") == 0)
         return shelf::runtime::dflash2_policy_max_sessions() == 4u ? 0 : 1;
@@ -216,5 +315,7 @@ int main(int argc, char** argv) {
     controller_tests();
     mixed_tree_preview();
     batch_tests();
+    executor_verify_budget_tests();
+    verify_budget_tests();
     return g_failures ? 1 : 0;
 }

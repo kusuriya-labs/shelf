@@ -73,6 +73,14 @@ static_assert(4u + kMaxTargetHiddenTaps <= kHostExternalCapacity,
 static_assert(kHostExternalCapacity <= runtime::kHostExternalValueCapacity,
               "host execution context must own storage for every host external value");
 
+TpFineGrainedP2PView custom_decode_peer_view(const Executor& executor) noexcept {
+    const auto* tp = executor.config.tp;
+    if (tp == nullptr || tp->tp_size != 2u || executor.tp_barrier == nullptr ||
+        (executor.ep_barrier != nullptr && executor.ep_barrier != executor.tp_barrier) ||
+        (tp->ep_enabled && !tp->axes_overlap)) return {};
+    return executor.tp_barrier->fine_grained_p2p_view(static_cast<int>(tp->tp_rank));
+}
+
 Status build_host_execution_context(
     Executor& executor,
     const ::shelf::runtime::Program& program,
@@ -226,16 +234,11 @@ Status build_host_execution_context(
     ctx.tp_rank = executor.config.tp != nullptr ? executor.config.tp->tp_rank
                                                 : static_cast<uint32_t>(executor.tp_rank);
     ctx.tp_size = executor.config.tp != nullptr ? executor.config.tp->tp_size : 1u;
-    if (executor.tp_barrier != nullptr &&
-        (executor.ep_barrier == nullptr || executor.ep_barrier == executor.tp_barrier) &&
-        ctx.tp_size == 2u && executor.config.tp != nullptr &&
-        (!executor.config.tp->ep_enabled || executor.config.tp->axes_overlap)) {
-        const auto fg = executor.tp_barrier->fine_grained_p2p_view(static_cast<int>(ctx.tp_rank));
-        ctx.tp_fg_my_inbox = fg.my_inbox;
-        ctx.tp_fg_peer_inbox = fg.peer_inbox;
-        ctx.tp_fg_my_flags = fg.my_flags;
-        ctx.tp_fg_peer_flags = fg.peer_flags;
-    }
+    const auto fg = custom_decode_peer_view(executor);
+    ctx.tp_fg_my_inbox = fg.my_inbox;
+    ctx.tp_fg_peer_inbox = fg.peer_inbox;
+    ctx.tp_fg_my_flags = fg.my_flags;
+    ctx.tp_fg_peer_flags = fg.peer_flags;
     ctx.weight_count = program.weight_slot_count;
     ctx.parameters = executor.host_parameter_table;
     ctx.parameter_count = program.parameter_slot_count;
@@ -1574,8 +1577,13 @@ Result<PendingBatch> submit_co_batch(
             mix_u64(staging[i].sampling.token_bitmask_row_stride != 0u ? 1ull : 0ull);
         }
     }
+    const uint32_t max_decode_graph_r = graph_custom_active
+        ? std::max<uint32_t>(16u, custom_decode.max_decode_graph_requests)
+        : 16u;
+    const bool eager_adaptive_verify = options.adaptive_dflash2_verify && R > 1u &&
+        exec_role == ExecutionRole::Verify && graph_custom_active;
     const bool graph_eligible =
-        !executor.graph_failed &&
+        !eager_adaptive_verify && !executor.graph_failed &&
         capture_count == 0u &&
         (qsa_graph_enabled || !program_needs_qsa_workspace(*program)) &&
         (restrict_single_decode
@@ -1583,7 +1591,7 @@ Result<PendingBatch> submit_co_batch(
                 (custom_decode.single_decode_graph_max_visible == 0u ||
                  max_visible_tokens <= custom_decode.single_decode_graph_max_visible) &&
                 exec_role == ::shelf::runtime::ExecutionRole::Decode)
-             : (((R >= 1u && R <= 16u && N == R &&
+             : (((R >= 1u && R <= max_decode_graph_r && N == R &&
                   exec_role == ::shelf::runtime::ExecutionRole::Decode) ||
                  verify_graph || prefill_graph))) &&
         executor.tp_schedules.empty() &&
@@ -2127,6 +2135,19 @@ Result<PendingBatch> submit_co_batch(
 Executor::~Executor() noexcept {
     auto st = executor_shutdown(*this);
     (void)st;
+}
+
+uint32_t Executor::verify_batch_row_budget() const noexcept {
+    const auto& hooks = config.custom_decode;
+    if (hooks.verify_batch_row_budget == nullptr || cpu_moe || value_trace != nullptr) return 0u;
+    if (!tp_schedules.empty() || (config.tp != nullptr && config.tp->tp_size > 1u)) {
+        const auto fg = custom_decode_peer_view(*this);
+        if (hooks.tp_whole_program_dispatch == nullptr || fg.my_inbox == nullptr ||
+            fg.peer_inbox == nullptr || fg.my_flags == nullptr || fg.peer_flags == nullptr) return 0u;
+    } else if (hooks.whole_program_dispatch == nullptr) {
+        return 0u;
+    }
+    return hooks.verify_batch_row_budget(host_model_state.kv_dtype);
 }
 
 Executor::Executor() = default;

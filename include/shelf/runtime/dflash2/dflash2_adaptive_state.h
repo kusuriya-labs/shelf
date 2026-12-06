@@ -32,12 +32,22 @@ struct DFlash2AdaptiveController {
         }
     }
 
-    uint32_t ceiling(uint32_t batch_size) const {
-        return batch_size >= kDFlash2AdaptiveLargeBatch ? std::min(configured_drafts, 4u) : configured_drafts;
+    static uint32_t verify_budget_draft_cap(uint32_t batch_size, uint32_t verify_row_budget) noexcept {
+        if (verify_row_budget == 0u || batch_size == 0u) return UINT32_MAX;
+        const uint32_t per_req_rows = verify_row_budget / batch_size;
+        return per_req_rows > 1u ? (per_req_rows - 1u) : 0u;
     }
 
-    uint32_t apply_batch_limit(uint32_t batch_size) {
-        set_k(std::min(current_k, ceiling(batch_size)));
+    uint32_t ceiling(uint32_t batch_size, uint32_t verify_row_budget = 0u) const {
+        const uint32_t base = batch_size >= kDFlash2AdaptiveLargeBatch
+            ? std::min(configured_drafts, 4u) : configured_drafts;
+        return std::min(base, verify_budget_draft_cap(batch_size, verify_row_budget));
+    }
+
+    uint32_t apply_batch_limit(uint32_t batch_size, uint32_t verify_row_budget = 0u) {
+        const uint32_t cap = ceiling(batch_size, verify_row_budget);
+        if (cap == 0u) return 0u;
+        set_k(std::min(current_k, cap));
         return current_k;
     }
 
@@ -52,7 +62,8 @@ struct DFlash2AdaptiveController {
         ++rounds;
     }
 
-    void observe(uint32_t accepted, uint32_t verified, bool used_ngram, uint32_t batch_size) {
+    void observe(uint32_t accepted, uint32_t verified, bool used_ngram, uint32_t batch_size,
+                 uint32_t verify_row_budget = 0u) {
         if (used_ngram || verified == 0u || verified != current_k || accepted > verified ||
             batch_size == 0u) return;
         const double rate = static_cast<double>(accepted) / verified;
@@ -63,7 +74,7 @@ struct DFlash2AdaptiveController {
         const bool large_batch = batch_size >= kDFlash2AdaptiveLargeBatch;
         const double promote = current_k == 2u ? 0.45 : (large_batch ? 0.65 : 0.50);
         const double demote = large_batch ? 0.45 : 0.30;
-        if (current_k < ceiling(batch_size) && acc_ema >= promote) {
+        if (current_k < ceiling(batch_size, verify_row_budget) && acc_ema >= promote) {
             set_k(current_k + 1u);
         } else if (current_k > 2u && acc_ema * current_k < demote * (current_k - 1u)) {
             set_k(current_k - 1u);

@@ -103,11 +103,11 @@ struct alignas(16) Qwen4VerifySharedMem {
     float red[256];
     union {
         struct {
-            alignas(16) float accum[kQwen4_35bVerifyMaxM * 128u];
-            alignas(16) uint32_t q_lds[kQwen4_35bVerifyMaxM][32];
+            alignas(16) float accum[kQwen4_35bVerifyTileM * 128u];
+            alignas(16) uint32_t q_lds[kQwen4_35bVerifyTileM * 2u][32];
             alignas(16) uint32_t shared_q_codes[128];
             float shared_q_scales[4];
-            float q_scale_lds[kQwen4_35bVerifyMaxM];
+            float q_scale_lds[kQwen4_35bVerifyTileM * 2u];
             uint32_t q_base_lds[kQwen4_35bVerifyMaxM];
             uint32_t in_off_lds[kQwen4_35bVerifyMaxM];
             uint32_t out_off_lds[kQwen4_35bVerifyMaxM];
@@ -216,9 +216,9 @@ __device__ __forceinline__ void tp_allreduce_bf16_1row_to_global(
     const uint32_t seq = my_flags[4u] + 1u;
     const uint32_t slot = seq & 1u;
     uint4* __restrict__ dst_peer4 =
-        reinterpret_cast<uint4*>(args.fg_peer_inbox) + slot * (16u * 256u);
+        reinterpret_cast<uint4*>(args.fg_peer_inbox) + slot * (kQwen4_35bVerifyMaxM * 256u);
     const volatile uint32_t* __restrict__ src_peer32 =
-        reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (16u * 1024u);
+        reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (kQwen4_35bVerifyMaxM * 1024u);
     dst_peer4[tid] = local_u4;
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
@@ -259,9 +259,9 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows(
         const uint32_t n_u4 = rows * 256u;
         const uint4* src4 = reinterpret_cast<const uint4*>(buf);
         uint4* __restrict__ dst_peer4 =
-            reinterpret_cast<uint4*>(args.fg_peer_inbox) + slot * (16u * 256u);
+            reinterpret_cast<uint4*>(args.fg_peer_inbox) + slot * (kQwen4_35bVerifyMaxM * 256u);
         const volatile uint32_t* __restrict__ src_peer32 =
-            reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (16u * 1024u);
+            reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (kQwen4_35bVerifyMaxM * 1024u);
         for (uint32_t i = tid; i < n_u4; i += 256u) {
             dst_peer4[i] = src4[i];
         }
@@ -287,6 +287,66 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows(
             peer_u4.z = src_peer32[base32 + 2u];
             peer_u4.w = src_peer32[base32 + 3u];
             out4[i] = bf16x8_add_u4(src4[i], peer_u4);
+        }
+    }
+    grid_barrier(args.ctrl, next_epoch, tid);
+}
+
+template <typename SmemT>
+__device__ __forceinline__ void tp_allreduce_bf16_rows_f32(
+    const Qwen4_35bMegakernelArgs& args,
+    const bf16_t* buf,
+    float* out_f32,
+    uint32_t rows,
+    uint64_t& next_epoch,
+    SmemT&,
+    uint32_t cta,
+    uint32_t tid) {
+    if (args.tp_size <= 1u) return;
+    if (cta == 0u) {
+        volatile uint32_t* my_flags = args.fg_my_flags;
+        const uint32_t seq = my_flags[4u] + 1u;
+        const uint32_t slot = seq & 1u;
+        const uint32_t n_u4 = rows * 256u;
+        const uint4* src4 = reinterpret_cast<const uint4*>(buf);
+        uint4* __restrict__ dst_peer4 =
+            reinterpret_cast<uint4*>(args.fg_peer_inbox) + slot * (kQwen4_35bVerifyMaxM * 256u);
+        const volatile uint32_t* __restrict__ src_peer32 =
+            reinterpret_cast<const volatile uint32_t*>(args.fg_my_inbox) + slot * (kQwen4_35bVerifyMaxM * 1024u);
+        for (uint32_t i = tid; i < n_u4; i += 256u) {
+            dst_peer4[i] = src4[i];
+        }
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        __syncthreads();
+        if (tid == 0u) {
+            __hip_atomic_store(&args.fg_peer_flags[slot], seq,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            while (__hip_atomic_load(&args.fg_my_flags[slot], __ATOMIC_ACQUIRE,
+                                     __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+            my_flags[4u] = seq;
+        }
+        __syncthreads();
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        float4* out4 = reinterpret_cast<float4*>(out_f32);
+        auto add_lo = [](uint32_t a, uint32_t b) -> float {
+            return __uint_as_float((a & 0xffffu) << 16u) + __uint_as_float((b & 0xffffu) << 16u);
+        };
+        auto add_hi = [](uint32_t a, uint32_t b) -> float {
+            return __uint_as_float(a & 0xffff0000u) + __uint_as_float(b & 0xffff0000u);
+        };
+        for (uint32_t i = tid; i < n_u4; i += 256u) {
+            const uint4 own = src4[i];
+            const uint32_t base32 = i * 4u;
+            const uint32_t px = src_peer32[base32 + 0u];
+            const uint32_t py = src_peer32[base32 + 1u];
+            const uint32_t pz = src_peer32[base32 + 2u];
+            const uint32_t pw = src_peer32[base32 + 3u];
+            out4[i * 2u + 0u] = make_float4(add_lo(own.x, px), add_hi(own.x, px),
+                                            add_lo(own.y, py), add_hi(own.y, py));
+            out4[i * 2u + 1u] = make_float4(add_lo(own.z, pz), add_hi(own.z, pz),
+                                            add_lo(own.w, pw), add_hi(own.w, pw));
         }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
@@ -2417,6 +2477,14 @@ __device__ __forceinline__ void run_qsa_core(
         ctrl->qsa_rope_cos, ctrl->qsa_rope_sin, 0u);
 }
 
+__device__ __forceinline__ uint32_t unpack_qsa_active_m(
+    uint64_t active_lo,
+    uint64_t active_hi,
+    uint32_t b) {
+    const uint64_t word = (b < 8u) ? active_lo : active_hi;
+    return static_cast<uint32_t>((word >> ((b & 7u) * 8u)) & 0xFFu);
+}
+
 template <KVCacheDType kKvDType, uint32_t kTpSize = 1u>
 __device__ __forceinline__ void run_qsa_core_batch(
     const Qwen4_35bMegakernelArgs& args,
@@ -2426,7 +2494,8 @@ __device__ __forceinline__ void run_qsa_core_batch(
     uint32_t cta,
     uint32_t tid,
     uint32_t batch_n,
-    uint64_t active_packed) {
+    uint64_t active_lo,
+    uint64_t active_hi) {
 
     if (tid == 0u) s.tile = 0u;
     __syncthreads();
@@ -2450,7 +2519,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
         for (uint32_t t = cta; t < p1_tasks; t += kGrid) {
         const uint32_t b = is_tp2 ? (t / 15u) : (t / 24u);
         const uint32_t sub = t - b * p1_subs;
-        const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
+        const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
         uint8_t* const tok_u = qsa_u + m * kQwen4_35bVerifyQsaTokStride;
@@ -2610,6 +2679,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
                 }
             }
         }
+        if (t + kGrid < p1_tasks) __syncthreads();
         }
     }
     grid_barrier(args.ctrl, next_epoch, tid);
@@ -2618,7 +2688,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
         constexpr bool is_tp2 = (kTpSize == 2u);
         const uint32_t b = is_tp2 ? cta : (cta >> 1u);
         const uint32_t kv_head = is_tp2 ? 0u : (cta & 1u);
-        const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
+        const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
         if (slot < args.table.max_sequences) {
@@ -2842,7 +2912,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
     grid_barrier(args.ctrl, next_epoch, tid);
 
     for (uint32_t b = 0u; b < batch_n; ++b) {
-        const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
+        const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
         const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
@@ -3101,7 +3171,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
         const uint32_t split = cta - q_sp * splits;
         const uint32_t b = is_tp2 ? q_sp : (q_sp >> 1u);
         const uint32_t kv_head = is_tp2 ? 0u : (q_sp & 1u);
-        const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
+        const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
         const bf16_t* const q_rot = shared_q_rot + m * 4096u;
@@ -3350,7 +3420,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
         const uint32_t reduce_qh = rt & (q_heads - 1u);
         const uint32_t kv_head = reduce_qh >> 3u;
         const uint32_t warp_qh = reduce_qh & 7u;
-        const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
+        const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         float* const attn_out = shared_attn_out + m * 4096u;
         const uint32_t base_cta = (b * kv_heads + kv_head) * splits;
         float gm = -1e30f, gl = 0.0f, go = 0.0f;
@@ -3397,7 +3467,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
         for (uint32_t ct = cta; ct < batch_n * q_chunks; ct += kGrid) {
         const uint32_t b = ct >> (is_tp2 ? 4u : 5u);
         const uint32_t chunk = ct & (q_chunks - 1u);
-        const uint32_t m = static_cast<uint32_t>((active_packed >> (b * 4u)) & 15u);
+        const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
         const uint32_t warp = tid >> 5u;
         const uint32_t lane = tid & 31u;
         if (warp == 0u) {

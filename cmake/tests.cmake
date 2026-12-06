@@ -236,7 +236,7 @@ shelf_add_test(NAME test_plamo_exl3_projection SOURCE kernels/linear/test_plamo_
 shelf_add_test(NAME test_fixedcost_hipfire_producer SOURCE kernels/linear/test_fixedcost_hipfire_producer.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_plamo_exl3_prefill SOURCE kernels/linear/test_plamo_exl3_prefill.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_plamo3_megakernel SOURCE unit/test_plamo3_megakernel.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_models shelf_inference_execution shelf_kernels_optimized shelf_gpu)
-shelf_add_test(NAME test_qwen4_35b_megakernel SOURCE unit/test_qwen4_35b_megakernel.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_inference_execution shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
+shelf_add_test(NAME test_qwen4_35b_megakernel SOURCE unit/test_qwen4_35b_megakernel.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 12 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_inference_execution shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
 if(SHELF_HIP_GRAPH)
     target_compile_definitions(test_qwen4_35b_megakernel PRIVATE SHELF_HIP_GRAPH)
 endif()

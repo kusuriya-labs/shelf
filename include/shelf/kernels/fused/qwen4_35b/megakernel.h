@@ -154,7 +154,9 @@ inline constexpr size_t kQwen4_35bTotalFixedScratchBytes =
 static_assert(kQwen4_35bScratchOffYprime + kQwen4_35bGrid * 128u * sizeof(float) <=
               kQwen4_35bScratchOffQCodes);
 
-inline constexpr uint32_t kQwen4_35bVerifyMaxM = 16u;
+inline constexpr uint32_t kQwen4_35bVerifyTileM = 16u;
+inline constexpr uint32_t kQwen4_35bVerifyMaxM = 64u;
+inline constexpr uint32_t kQwen4_35bVerifyInjectScaleOff = kQwen4_35bVerifyMaxM * 64u;
 
 struct alignas(64) Qwen4_35bVerifyCtrl {
     float qsa_rope_cos[kQwen4_35bVerifyMaxM][32];
@@ -164,10 +166,10 @@ struct alignas(64) Qwen4_35bVerifyCtrl {
     int32_t sel_expert[kQwen4_35bVerifyMaxM][kQwen4_35bTopK];
     float sel_weight[kQwen4_35bVerifyMaxM][kQwen4_35bTopK];
     uint32_t unique_count;
-    int32_t unique_expert_id[kQwen4_35bVerifyMaxM * kQwen4_35bTopK];
-    uint32_t unique_pair_count[kQwen4_35bVerifyMaxM * kQwen4_35bTopK];
-    uint8_t unique_pair_m[kQwen4_35bVerifyMaxM * kQwen4_35bTopK][kQwen4_35bVerifyMaxM];
-    uint8_t unique_pair_k[kQwen4_35bVerifyMaxM * kQwen4_35bTopK][kQwen4_35bVerifyMaxM];
+    int32_t unique_expert_id[kQwen4_35bExperts];
+    uint32_t unique_pair_count[kQwen4_35bExperts];
+    uint8_t unique_pair_m[kQwen4_35bExperts][kQwen4_35bVerifyMaxM];
+    uint8_t unique_pair_k[kQwen4_35bExperts][kQwen4_35bVerifyMaxM];
     uint32_t run_count;
     uint32_t run_begin[kQwen4_35bVerifyMaxM];
     uint32_t run_len[kQwen4_35bVerifyMaxM];
@@ -177,19 +179,29 @@ struct alignas(64) Qwen4_35bVerifyCtrl {
 };
 
 inline constexpr size_t kQwen4_35bVerifyOffHyperA = 0u;
-inline constexpr size_t kQwen4_35bVerifyOffHyperB = 262144u;
-inline constexpr size_t kQwen4_35bVerifyOffNormed = 524288u;
-inline constexpr size_t kQwen4_35bVerifyOffHcLow = 786432u;
-inline constexpr size_t kQwen4_35bVerifyOffHcUp = 794624u;
-inline constexpr size_t kQwen4_35bVerifyOffInject = 1056768u;
-inline constexpr size_t kQwen4_35bVerifyOffMixed = 1064960u;
-inline constexpr size_t kQwen4_35bVerifyOffSublayer = 1130496u;
-inline constexpr size_t kQwen4_35bVerifyOffYprime = 1196032u;
-inline constexpr size_t kQwen4_35bVerifyOffQCodes = 2244608u;
-inline constexpr size_t kQwen4_35bVerifyOffQScales = 2801664u;
-inline constexpr size_t kQwen4_35bVerifyOffUnion = 2834432u;
+inline constexpr size_t kQwen4_35bVerifyOffHyperB =
+    kQwen4_35bVerifyOffHyperA + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 16384u;
+inline constexpr size_t kQwen4_35bVerifyOffNormed =
+    kQwen4_35bVerifyOffHyperB + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 16384u;
+inline constexpr size_t kQwen4_35bVerifyOffHcLow =
+    kQwen4_35bVerifyOffNormed + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 16384u;
+inline constexpr size_t kQwen4_35bVerifyOffHcUp =
+    kQwen4_35bVerifyOffHcLow + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 512u;
+inline constexpr size_t kQwen4_35bVerifyOffInject =
+    kQwen4_35bVerifyOffHcUp + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 16384u;
+inline constexpr size_t kQwen4_35bVerifyOffMixed =
+    kQwen4_35bVerifyOffInject + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 512u;
+inline constexpr size_t kQwen4_35bVerifyOffSublayer =
+    kQwen4_35bVerifyOffMixed + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 4096u;
+inline constexpr size_t kQwen4_35bVerifyOffYprime =
+    kQwen4_35bVerifyOffSublayer + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 4096u;
+inline constexpr size_t kQwen4_35bVerifyOffQCodes =
+    kQwen4_35bVerifyOffYprime + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 16384u * sizeof(float);
+inline constexpr size_t kQwen4_35bVerifyOffQScales =
+    kQwen4_35bVerifyOffQCodes + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 260u * 128u;
+inline constexpr size_t kQwen4_35bVerifyOffUnion =
+    kQwen4_35bVerifyOffQScales + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 260u * sizeof(float);
 
-inline constexpr size_t kQwen4_35bVerifyPleTokStride = 102400u;
 inline constexpr size_t kQwen4_35bVerifyPleOffKey = 0u;
 inline constexpr size_t kQwen4_35bVerifyPleOffVal = 16384u;
 inline constexpr size_t kQwen4_35bVerifyPleOffKeyNorm = 20480u;
@@ -198,6 +210,8 @@ inline constexpr size_t kQwen4_35bVerifyPleOffDotGate = 53248u;
 inline constexpr size_t kQwen4_35bVerifyPleOffBcast = 53504u;
 inline constexpr size_t kQwen4_35bVerifyPleOffConvNorm = 69888u;
 inline constexpr size_t kQwen4_35bVerifyPleOffShortConv = 86272u;
+inline constexpr size_t kQwen4_35bVerifyPleTokStride =
+    kQwen4_35bVerifyPleOffShortConv + kQwen4_35bWidth * sizeof(bf16_t);
 
 inline constexpr size_t kQwen4_35bVerifyGdnTokStride = 86016u;
 inline constexpr size_t kQwen4_35bVerifyGdnOffQkv = 0u;
@@ -215,24 +229,48 @@ inline constexpr size_t kQwen4_35bVerifyQsaTokOffKRaw = 16384u;
 inline constexpr size_t kQwen4_35bVerifyQsaTokOffVRaw = 17408u;
 inline constexpr size_t kQwen4_35bVerifyQsaTokOffIdxQk = 18432u;
 inline constexpr size_t kQwen4_35bVerifyQsaTokOffAttnGated = 20480u;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOff = kQwen4_35bVerifyOffUnion + 458752u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOff =
+    kQwen4_35bVerifyOffUnion + static_cast<size_t>(kQwen4_35bVerifyMaxM) * kQwen4_35bVerifyQsaTokStride;
 inline constexpr size_t kQwen4_35bVerifyQsaSharedOffIdxQ = kQwen4_35bVerifyQsaSharedOff;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOffQRot = kQwen4_35bVerifyQsaSharedOffIdxQ + 16384u;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOffKRot = kQwen4_35bVerifyQsaSharedOffQRot + 131072u;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOffQNormF32 = kQwen4_35bVerifyQsaSharedOffKRot + 16384u;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOffKNormF32 = kQwen4_35bVerifyQsaSharedOffQNormF32 + 16384u;
-inline constexpr size_t kQwen4_35bVerifyQsaSharedOffAttnOut = kQwen4_35bVerifyQsaSharedOffKNormF32 + 2048u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOffQRot =
+    kQwen4_35bVerifyQsaSharedOffIdxQ + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOffKRot =
+    kQwen4_35bVerifyQsaSharedOffQRot + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 8192u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOffQNormF32 =
+    kQwen4_35bVerifyQsaSharedOffKRot + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOffKNormF32 =
+    kQwen4_35bVerifyQsaSharedOffQNormF32 + 16384u;
+inline constexpr size_t kQwen4_35bVerifyQsaSharedOffAttnOut =
+    kQwen4_35bVerifyQsaSharedOffKNormF32 + 2048u;
 
 inline constexpr size_t kQwen4_35bVerifyOffMoeSharedGate = kQwen4_35bVerifyOffUnion;
-inline constexpr size_t kQwen4_35bVerifyOffMoeSharedUp = kQwen4_35bVerifyOffMoeSharedGate + 16384u;
-inline constexpr size_t kQwen4_35bVerifyOffMoeSharedOut = kQwen4_35bVerifyOffMoeSharedUp + 16384u;
-inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedGate = kQwen4_35bVerifyOffMoeSharedOut + 65536u;
-inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedUp = kQwen4_35bVerifyOffMoeRoutedGate + 131072u;
-inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedOut = kQwen4_35bVerifyOffMoeRoutedUp + 131072u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeSharedUp =
+    kQwen4_35bVerifyOffMoeSharedGate + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeSharedOut =
+    kQwen4_35bVerifyOffMoeSharedUp + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 1024u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedGate =
+    kQwen4_35bVerifyOffMoeSharedOut + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 4096u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedUp =
+    kQwen4_35bVerifyOffMoeRoutedGate + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 8192u;
+inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedOut =
+    kQwen4_35bVerifyOffMoeRoutedUp + static_cast<size_t>(kQwen4_35bVerifyMaxM) * 8192u;
 
-inline constexpr size_t kQwen4_35bVerifyOffAttnPartials = kQwen4_35bVerifyOffUnion + 1638400u;
+inline constexpr size_t kQwen4_35bVerifyOffAttnPartials =
+    kQwen4_35bVerifyOffUnion + static_cast<size_t>(kQwen4_35bVerifyMaxM) * kQwen4_35bVerifyPleTokStride;
 inline constexpr size_t kQwen4_35bVerifyTotalFixedScratchBytes =
     kQwen4_35bVerifyOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);
+
+static_assert(kQwen4_35bVerifyOffUnion % 256u == 0u);
+static_assert(kQwen4_35bVerifyOffAttnPartials % 256u == 0u);
+static_assert(kQwen4_35bVerifyOffUnion - kQwen4_35bVerifyOffQScales >=
+              (static_cast<size_t>(kQwen4_35bVerifyInjectScaleOff) +
+               static_cast<size_t>(kQwen4_35bVerifyMaxM) * 64u) * sizeof(float));
+static_assert(kQwen4_35bVerifyQsaSharedOffAttnOut +
+                  static_cast<size_t>(kQwen4_35bVerifyMaxM) * 16384u <=
+              kQwen4_35bVerifyOffAttnPartials);
+static_assert(kQwen4_35bVerifyOffMoeRoutedOut +
+                  static_cast<size_t>(kQwen4_35bVerifyMaxM) * 32768u <=
+              kQwen4_35bVerifyOffAttnPartials);
 
 struct Qwen4_35bLayerDesc {
     uint8_t is_gdn = 0;

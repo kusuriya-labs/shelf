@@ -261,10 +261,12 @@ struct ExecutorConfig {
         ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
         ::shelf::execution::CustomLayerDispatchFn layer_dispatch = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
+        ::shelf::execution::CustomVerifyBatchRowBudgetFn verify_batch_row_budget = nullptr;
         bool restrict_graph_to_single_decode = false;
         bool require_zero_target_taps = false;
         bool prefer_full_prefill_without_prefix_cache = false;
         uint32_t verify_draft_cap = 0;
+        uint32_t max_decode_graph_requests = 16u;
         uint32_t single_decode_graph_max_visible = 0;
         const char* single_decode_graph_env_override = nullptr;
     };
@@ -433,6 +435,7 @@ bool program_set_needs_qsa_workspace(const ::shelf::runtime::ProgramSet& program
 struct Executor {
     Executor();
     ~Executor() noexcept;
+    uint32_t verify_batch_row_budget() const noexcept;
     Executor(const Executor&) = delete;
     Executor& operator=(const Executor&) = delete;
     Executor(Executor&& other) noexcept;
@@ -713,6 +716,7 @@ struct ExecuteBatchOptions {
     uint32_t prepared_external_input_rows = 0u;
     bool tp_graph_replay_only = false;
     bool use_verify_graph = false;
+    bool adaptive_dflash2_verify = false;
     bool mask_all_ones = false;
     PrefixBoundaryCapturePlan prefix_capture{};
 };

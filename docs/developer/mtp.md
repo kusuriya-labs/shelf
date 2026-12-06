@@ -64,8 +64,7 @@ compact log replay を必要としない。
 Wavefront batch にまとめる。Wavefront は forward 数を減らすが、near-tie で
 target-only と分岐する prompt が残るため既定 off である。
 
-qwen4exp の融合 verify は GDN verify の上限 8 request / 64 行の範囲で K+1 行を
-1 forward にまとめる。1〜2 request の融合 verify は標準 target 経路（B=1
+qwen4exp の融合 verify は、各要求の K+1 行を下記のチャンク上限までまとめて処理する。1〜2 request の融合 verify は標準 target 経路（B=1
 megakernel が有効な場合は `SHELF_QWEN4_35B_MEGAKERNEL=0`。有効時は浮動小数点
 near-tie 差により分岐しうる）と一致するが、4 request / 20 行では near-tie 分岐が残る。
 TP serve の融合 verify は rank ごとに `mtp_batch_rank_state_reserve_bytes` を MTP reserve へ加算する。
@@ -142,16 +141,18 @@ QSA / PLE を持つ qwen4exp も既定で融合 verify を使う。Wavefront は
 
 ## verify の 1 forward 上限
 
-GDN の verify kernel の定数は **8 request / 64 行**
+GDN の標準 verify kernel の定数は **8 request / 64 行**
 （`kGdnRecurrenceVerifyMaxRequests` / `kGdnRecurrenceVerifyBatchRows`）である。
+`Qwen4-35B-A3B` の ROTG4 Verify Megakernel が有効な経路では、1 forward あたり
+**16 request / 64 行**（例: `c=16 × MTP K=2` の `M=48`）まで単一チャンクで融合 verify し、
+共有 MTP drafter のバッチ HIP Graph も最大 16 要求まで対応する。
+2 ランクでは両側の細粒度 P2P 受信領域と同期フラグが利用できる場合にこの上限を使う。ホスト経由の転送、TP と EP が別グループの構成、4 ランクの標準経路では 1 チャンクを最大 8 要求とする。
 qwen4exp の既定経路は融合 verify を使う。`SHELF_MTP_FUSED_VERIFY=0` で 1 request /
 1 行ずつの直列 verify に戻せる。融合 verify の chunk はこの上限で分割する。
-DFlash2 の 4 session × block 8 と同じ上限で、これが融合 verify の実効上限になる。
 
 MTP の batch context 自体は `min(max_num_batched_tokens, 512)` 行まで request を保持でき、
-1 round の verify は 4 request / 32 行ずつの chunk に分けて実行する。8 request ×
-(drafts 7) なら 64 行を 2 forward、16 request なら 128 行を 4 forward になる。chunk は
-行容量で分割数を固定しているため、chunk に分けても数値は変わらない。
+各要求の検証列を分割せず、要求数と合計行数の両方が上限に収まるようにまとめる。
+例えば 16 要求がすべて 7 個の候補を持つ場合、64 行ずつ 2 回の forward を実行する。
 
 ## Forward contract
 
@@ -262,8 +263,8 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    `draft_proposals_device`（`TokenIdsLocation::Device`）を使い、深さ途中の D2H 同期と
    最終深さ後の不要な hidden copy を省いて verify 前に 1 回だけ D2H 転送する。
 3. **verify**: dense や qwen4exp では `[pending, draft0..draftK-1]` の `K+1` row（複数要求時は各要求の検証行）を
-   `SPEC_VERIFY` で 1 forward に流す（qwen4exp の Verify は BF16 KV で 2～8 行、ROTG4 KV で 2～16 行のとき、
-   Verify Megakernel で融合実行する）。Qwen4-35B-A3B の単発 greedy 生成は並列検証が既定で、`SHELF_MOE_SERIAL_VERIFY=1` で候補を 1 行ずつ検証する。batch verify（同時複数要求）では同じ列を深さごとに
+   `SPEC_VERIFY` で 1 forward に流す（qwen4exp の Verify は BF16 KV で 2～8 行、Qwen4-35B-A3B の ROTG4 KV で 2～64 行のとき、
+   Verify Megakernel で融合実行する）。Qwen4-35B-A3B の単発 greedy 生成は並列検証が既定で、`SHELF_MOE_SERIAL_VERIFY=1` で候補を 1 行ずつ検証する。Wavefront を明示的に有効にした場合は同じ列を深さごとに
    `DECODE` し、同じ深さの request を最大 4 request の Wavefront batch にまとめる。
 4. **accept**: longest prefix を取る。full accept では bonus token、partial accept では
    correction token を次 round の pending にする。

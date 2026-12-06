@@ -725,6 +725,10 @@ std::vector<ExecuteBatchOptions> build_gdn_options(DFlash2SpecDecoder& decoder,
             g.compact_delta, g.compact_k, g.compact_a, g.compact_delta_layer_stride,
             g.compact_k_layer_stride, g.compact_a_layer_stride);
         view.qsa_history = g.spec_state.qsa;
+        if (!decoder.config.tree) {
+            view.qsa_history.key_journal = nullptr;
+            view.qsa_history.journal_state_stride = 0u;
+        }
         view.ple_history = g.spec_state.ple;
         options[r] = make_verify_options(view, true);
     }
@@ -2078,20 +2082,24 @@ namespace {
 
 std::vector<ExecuteBatchOptions> build_batch_gdn_options(
     DFlash2SpecBatchContext& ctx,
-    uint32_t capture_rows) {
+    uint32_t capture_rows,
+    bool tree_mode) {
     std::vector<ExecuteBatchOptions> options(ctx.history.size());
     for (std::size_t r = 0; r < options.size(); ++r) {
         SpecVerifyStateView view;
         view.gdn_history = gdn_spec_history_view(ctx.history[r], capture_rows);
-        // Verify keeps the live recurrent state at the base; the batch commit below
-        // replays the accepted prefix from the compact log.
         view.gdn_compact = make_gdn_compact_view(
             ctx.compact[r].delta, ctx.compact[r].k, ctx.compact[r].a,
             ctx.compact[r].delta_layer_stride, ctx.compact[r].k_layer_stride,
             ctx.compact[r].a_layer_stride, 1u);
         view.qsa_history = ctx.spec_state[r].qsa;
+        if (!tree_mode) {
+            view.qsa_history.key_journal = nullptr;
+            view.qsa_history.journal_state_stride = 0u;
+        }
         view.ple_history = ctx.spec_state[r].ple;
         options[r] = make_verify_options(view, true);
+        options[r].adaptive_dflash2_verify = ctx.adaptive && !tree_mode;
     }
     return options;
 }
@@ -2584,7 +2592,7 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         prepared.requests.push_back(req);
     }
 
-    prepared.options = build_batch_gdn_options(context, prepared.total_rows);
+    prepared.options = build_batch_gdn_options(context, prepared.total_rows, prepared.tree_mode);
     if (prepared.tree_mode) {
         uint32_t ancestor_cursor = 0u;
         for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {

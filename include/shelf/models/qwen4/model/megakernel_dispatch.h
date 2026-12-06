@@ -25,6 +25,7 @@ Status copy_qwen4_35b_megakernel_last_block_mask(
     hipStream_t stream) noexcept;
 
 bool qwen4_35b_megakernel_eligible(const execution::HostExecutionContext& ctx);
+uint32_t qwen4_35b_verify_batch_row_budget(uint32_t kv_dtype) noexcept;
 Result<bool> try_qwen4_35b_megakernel(const runtime::Program& program,
                                       execution::HostExecutionContext& ctx,
                                       hipStream_t stream,

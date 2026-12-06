@@ -1186,7 +1186,7 @@ Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
         fg_flags_[0] != nullptr && fg_flags_[1] != nullptr) {
         return Status::make_ok();
     }
-    constexpr std::size_t kFgInboxBytes = 2ull * 16ull * 2048ull * sizeof(std::uint16_t);
+    constexpr std::size_t kFgInboxBytes = 2ull * 64ull * 2048ull * sizeof(std::uint16_t);
     constexpr std::size_t kFgFlagsBytes = 64ull * sizeof(std::uint32_t);
     for (std::size_t r = 0u; r < 2u; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);

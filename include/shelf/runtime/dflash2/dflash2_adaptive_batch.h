@@ -32,7 +32,8 @@ inline bool dflash2_can_capture_boundary(const DFlash2SpecDecoder& decoder) {
 inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
                                        const DFlash2BatcherBinding& binding,
                                        const ContinuousBatcherConfig& config,
-                                       uint64_t& round) {
+                                       uint64_t& round,
+                                       uint32_t verify_row_budget = 0u) {
     ++round;
     std::vector<RuntimeRequest*> candidates;
     uint32_t ordinary = 0u;
@@ -57,7 +58,8 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
                              return a->dflash->adaptive.acc_ema > b->dflash->adaptive.acc_ema;
                          return a->id < b->id;
                      });
-    const uint32_t cap = dflash2_policy_max_sessions();
+    const uint32_t cap = verify_row_budget == 0u ? dflash2_policy_max_sessions()
+        : std::min(dflash2_policy_max_sessions(), verify_row_budget);
     uint32_t admitted = 0u;
     for (RuntimeRequest* request : candidates) {
         DFlash2RequestSession& session = *request->dflash;
@@ -65,7 +67,7 @@ inline uint32_t select_dflash2_adaptive(std::span<RuntimeRequest*> active,
             session.adaptive_rows = 0u;
             continue;
         }
-        const uint32_t k = session.adaptive.apply_batch_limit(batch_size);
+        const uint32_t k = session.adaptive.apply_batch_limit(batch_size, verify_row_budget);
         const uint32_t remaining = request->max_new_tokens - request->generated_tokens;
         const uint32_t position = request->sequence.position;
         const uint32_t room = request->sequence.max_seq_len > position

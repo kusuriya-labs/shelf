@@ -2422,7 +2422,7 @@ Status mtp_draft_batch(
             }
         }
         ::shelf::runtime::ExecuteBatchOptions options;
-        options.use_verify_graph = compute_logits && token_count <= 64u && active.size() <= 8u;
+        options.use_verify_graph = compute_logits && token_count <= 64u && active.size() <= 16u;
         options.mask_all_ones = all_no_window;
         if (context.peer_shared_drafts.empty()) {
             return execute_batch(executor, batch, stream, options);
@@ -2925,16 +2925,20 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
     std::vector<ScheduledRequest> requests;
     std::vector<int32_t> sampled;
     std::size_t cursor = 0u;
+    const uint32_t verify_row_budget = context.target != nullptr
+        ? context.target->verify_batch_row_budget() : 0u;
+    const std::size_t chunk_max_requests = verify_row_budget != 0u
+        ? 16u : ::shelf::kernel::kGdnRecurrenceVerifyMaxRequests;
+    const uint32_t chunk_max_rows = verify_row_budget != 0u
+        ? verify_row_budget : ::shelf::kernel::kGdnRecurrenceVerifyBatchRows;
     while (cursor < pending.size()) {
         chunk.clear();
         chunk_row_begin.clear();
         uint32_t chunk_rows = 0u;
-        while (cursor < pending.size() &&
-               chunk.size() < ::shelf::kernel::kGdnRecurrenceVerifyMaxRequests) {
+        while (cursor < pending.size() && chunk.size() < chunk_max_requests) {
             const std::size_t i = pending[cursor];
             const uint32_t rows = drafts[i].drafts + 1u;
-            if (!chunk.empty() &&
-                chunk_rows + rows > ::shelf::kernel::kGdnRecurrenceVerifyBatchRows) {
+            if (!chunk.empty() && chunk_rows + rows > chunk_max_rows) {
                 break;
             }
             chunk.push_back(i);

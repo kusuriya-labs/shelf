@@ -691,8 +691,8 @@ int validate_compute_options(const ComputeOptions& opt) {
     const auto& prefix_cache_enabled = opt.prefix_cache_enabled;
     const auto& prefix_cache_checkpoints = opt.prefix_cache_checkpoints;
     const auto& working_set_reserve_gib = opt.working_set_reserve_gib;
-    if (opt.dflash2_adaptive && (dflash2_model_dir.empty() || tp != 1)) {
-        fprintf(stderr, "--dflash2-adaptive requires --dflash2-model-dir and one device\n");
+    if (opt.dflash2_adaptive && dflash2_model_dir.empty()) {
+        fprintf(stderr, "--dflash2-adaptive requires --dflash2-model-dir\n");
         return kComputeParseError;
     }
     if (model_dir.empty()) {

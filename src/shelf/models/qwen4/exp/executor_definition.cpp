@@ -111,10 +111,14 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
             &::shelf::qwen4::qwen4_35b_megakernel_graph_compatible;
         exec_config.custom_decode.destroy_cache =
             &::shelf::qwen4::destroy_qwen4_35b_megakernel_cache_opaque;
+        exec_config.custom_decode.verify_batch_row_budget =
+            &::shelf::qwen4::qwen4_35b_verify_batch_row_budget;
         exec_config.custom_decode.require_zero_target_taps = false;
         exec_config.custom_decode.prefer_full_prefill_without_prefix_cache = true;
         exec_config.custom_decode.verify_draft_cap =
             std::min<uint32_t>(::shelf::kernel::kQwen4_35bVerifyMaxM - 1u, 7u);
+        exec_config.custom_decode.max_decode_graph_requests =
+            ::shelf::kernel::kQwen4_35bVerifyMaxM;
     }
     const std::string& identity = cfg.declared_text_model_type.empty()
         ? cfg.declared_model_type : cfg.declared_text_model_type;

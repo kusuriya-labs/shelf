@@ -305,14 +305,15 @@ dense checkpoint を TP=2 で動かす場合:
 `ContinuousBatcher` 経路を変更しない。詳細は
 [../developer/dflash2.md](../developer/dflash2.md) を参照。
 
-block size 8 の `DFlash2DraftModel`（`is_causal=true` および `Qwen4-35B-A3B` を含む）は `--dflash2-drafts 7`（`Qwen4-35B-A3B` では `M=8` Verify Megakernel 直結。48 層 `qwen4_exp` のみ上限 6）、block size 16 の `DFlash2DraftModel` は `--dflash2-drafts 15` で最大幅を使う。
+block size 8 の `DFlash2DraftModel`（`is_causal=true` および `Qwen4-35B-A3B` を含む）は `--dflash2-drafts 7`（`Qwen4-35B-A3B` では単一要求 `M=8`、ROTG4 複数要求では最大 `M=64` の Verify Megakernel へ直結。48 層 `qwen4_exp` のみ上限 6）、block size 16 の `DFlash2DraftModel` は `--dflash2-drafts 15` で最大幅を使う。
 単発 CLI と 1 セッションの stdio では、`--dflash2-prefill-rows 16` で drafter の prefill 幅を 16 行にできる。
 
-`--dflash2-adaptive` を指定すると、単発 CLI と stdio は要求ごとに draft 数 `K` を調整する。
+`--dflash2-adaptive` を指定すると、単発 CLI と stdio は TP=2 でも要求ごとに draft 数 `K` を調整する。
 初期値は `min(5, --dflash2-drafts の解決値)`。受理率が高い状態が続くと設定した draft 数まで、
 低い状態が続くと `2` まで一段ずつ変わる。設定値が `1` の場合はその値を使う。
 同時に decode する要求が 12 件以上のラウンドでは、上限は `min(4, 設定値)` になる。
-11 件以下に戻ると、受理率に応じて再び設定値まで増やせる。
+`Qwen4-35B-A3B` の ROTG4 チェーン検証で Verify Megakernel が利用できる場合は、通常の候補数を合計 64 行の予算に合わせる。8 要求では最大 7 個、16 要求では最大 3 個、33 要求以上では候補数が 0 になる。
+11 件以下に戻ると、受理率と予算に応じて再び設定値まで増やせる。
 単発 CLI の `DFLASH2_ADAPTIVE_SESSION` には有効な観測回数（`samples`）、受理率の指数移動平均
 （`acc_ema`）、切替回数（`switches`）、終了時点の制御器の幅（`final_k`）が出る。
 同時接続 32 では、session 数と verify 行数が `kDFlash2SpecMaxVerifyRows` に収まる
