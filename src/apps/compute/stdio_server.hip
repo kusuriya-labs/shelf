@@ -284,12 +284,14 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     fprintf(stderr, "SHELF_SERVE_READY\n");
     fflush(stderr);
     JsonlInput input{STDIN_FILENO};
+    const uint32_t prefill_decode_interval = runtime.config().prefill_decode_interval;
     bool exit_requested = false;
     while (!exit_requested) {
         const bool mtp_idle = !serve->mtp_enabled() || !serve->has_mtp_active();
         const bool all_waiting = serve->all_waiting_for_mask();
         jsonl_poll_and_read(input, all_waiting && mtp_idle);
         std::string line;
+        uint32_t mtp_admits = 0u;
         while (jsonl_take_line(input, line)) {
             if (line.empty()) continue;
             nlohmann::json request;
@@ -474,7 +476,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 continue;
             }
             if (op == "generate") {
-                parse_generate(*serve, runtime, input, request);
+                const bool admitted = parse_generate(*serve, runtime, input, request);
+                if (admitted && prefill_decode_interval != 0u &&
+                    serve->mtp_enabled() && !request.contains("grammar") &&
+                    serve->has_mtp_active() && ++mtp_admits >= prefill_decode_interval) {
+                    break;
+                }
                 continue;
             }
             emit_error(request.contains("request_id") ? request["request_id"]

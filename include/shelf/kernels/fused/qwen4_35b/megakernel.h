@@ -49,7 +49,7 @@ inline constexpr uint32_t kQwen4_35bIdxTopK = 512u;
 inline constexpr uint32_t kQwen4_35bPleEmbedDim = 2048u;
 inline constexpr uint32_t kQwen4_35bPleConvHist = 9u;
 
-inline constexpr uint32_t kQwen4_35bAttnSplits = 32u;
+inline constexpr uint32_t kQwen4_35bAttnSplits = 64u;
 inline constexpr uint32_t kQwen4_35bMaxTaps = 8u;
 inline constexpr uint8_t kQwen4_35bNoTap = 0xFFu;
 
@@ -258,7 +258,8 @@ inline constexpr size_t kQwen4_35bVerifyOffMoeRoutedOut =
 inline constexpr size_t kQwen4_35bVerifyOffAttnPartials =
     kQwen4_35bVerifyOffUnion + static_cast<size_t>(kQwen4_35bVerifyMaxM) * kQwen4_35bVerifyPleTokStride;
 inline constexpr size_t kQwen4_35bVerifyTotalFixedScratchBytes =
-    kQwen4_35bVerifyOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);
+    kQwen4_35bVerifyOffAttnPartials +
+    static_cast<size_t>(kQwen4_35bGrid) * 8u * 258u * sizeof(float);
 
 static_assert(kQwen4_35bVerifyOffUnion % 256u == 0u);
 static_assert(kQwen4_35bVerifyOffAttnPartials % 256u == 0u);

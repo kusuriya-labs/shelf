@@ -73,7 +73,7 @@ struct ComputeConfig {
     uint32_t max_seq_len = 512;
     uint32_t max_num_batched_tokens = 0;
     uint32_t max_concurrent_requests = 4;
-    uint32_t prefill_decode_interval = 0;
+    uint32_t prefill_decode_interval = 1;
     bool sampled_ids_only = false;
     ArenaBudgetMode arena_mode = ArenaBudgetMode::Auto;
     std::size_t arena_bytes = 0;

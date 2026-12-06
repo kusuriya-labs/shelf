@@ -632,7 +632,7 @@ def parse_args(argv=None):
     parser.add_argument("--max-concurrent-requests", type=int, default=4,
                         help="max in-flight requests (default 4)")
     parser.add_argument("--prefill-decode-interval", type=int, default=None,
-                        help="prefill が N 回連続したら decode を優先する（0 で無効、既定は Hy4 が 1、ほかは 0）")
+                        help="prefill が N 回連続したら decode を優先する（既定 1、0 で無効）")
 
     parser.add_argument("--inference-budget-tokens", type=int, default=32768,
                         help="max generated tokens per request (default 32768)")

@@ -159,7 +159,7 @@ void compute_usage(const char* prog) {
     printf("  --prefill-chunk N      prompt tokens per prefill step; also caps the row\n"
            "                         bucket (default 512; serve caps max-num-batched-tokens\n"
            "                         when given)\n");
-    printf("  --prefill-decode-interval N  prefill が N 回連続したら decode を優先する（既定の 0 で無効）\n");
+    printf("  --prefill-decode-interval N  prefill が N 回連続したら decode を優先する（既定 1、0 で無効）\n");
     printf("  --ple-prefetch 0|1      prefetch the next PLE rows during prefill (default 1)\n");
     printf("  --ple-prefault 0|1      prefault mmap PLE table on load when RAM allows (default 1)\n");
     printf("  --device N|N,M         GPU device(s); count must match pipeline_parallel *\n"

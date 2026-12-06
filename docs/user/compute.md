@@ -66,7 +66,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--max-concurrent-requests N` | max in-flight requests (default 4) |
 | `--max-num-batched-tokens N` | token budget per scheduled step; also sets the executor row bucket (default 2048) |
 | `--prefill-chunk N` | prompt tokens per prefill step; also caps the row bucket (default 512; serve caps max-num-batched-tokens when given) |
-| `--prefill-decode-interval N` | prefill が N 回連続したら decode を優先する（既定の 0 で無効） |
+| `--prefill-decode-interval N` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
 | `--ple-prefetch 0\|1` | prefetch the next PLE rows during prefill (default 1) |
 | `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
 | `--device N\|N,M` | GPU device(s); count must match pipeline_parallel * expert_parallel * tensor_parallel (default 0) |
@@ -148,7 +148,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 
 `--prefill-decode-interval N` は連続する prefill chunk が `N` 回に達した時点で、
 decode 待ちの request があれば prefill を中断して decode ステップを優先する。
-既定の `0` は割り込みを行わない。decode を実行すると連続回数は 0 に戻る。切り替えはスケジューラのバッチ境界で行い、実行中のカーネルを中断しない。DFlash2 の初回セッション準備は、1要求の準備完了を1回として数える。
+既定は `1` で、`0` を指定すると割り込みを無効化して従来の prefill 連続実行に戻る。decode を実行すると連続回数は 0 に戻る。切り替えはスケジューラのバッチ境界で行い、実行中のカーネルを中断しない。DFlash2 や MTP の初回セッション準備は、1要求の prefill 完了を1回として数える。
 
 `--arena-gib auto` は起動時の空き VRAM から 0.8 GiB を引いた容量を arena に使う。
 `--arena-gib N`（N > 0.3）は arena 外の消費を見込んで N - 0.3 GiB を使う。
