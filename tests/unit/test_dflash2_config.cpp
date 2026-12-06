@@ -1,10 +1,9 @@
 #include <shelf/runtime/dflash2_config.h>
+#include "support/temp_dir.h"
 
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <string>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -70,10 +69,7 @@ static bool replace_first(std::string& text, const std::string& from, const std:
 }
 
 static void write_config(const std::string& name, const std::string& text) {
-    const fs::path dir = g_root / name;
-    fs::create_directories(dir);
-    std::ofstream f(dir / "config.json", std::ios::binary | std::ios::trunc);
-    f << text;
+    (void)shelf_test::write_config_json(g_root, name, text);
 }
 
 static void expect_error(const std::string& name, const std::string& text) {
@@ -89,13 +85,12 @@ static void expect_ok(const std::string& name, const std::string& text) {
 }
 
 int main() {
-    char tmpl[] = "/tmp/dflash2_config_XXXXXX";
-    const char* dir = mkdtemp(tmpl);
-    if (dir == nullptr) {
+    shelf_test::ScopedTempDir temp_dir("dflash2_config_");
+    if (!temp_dir.ok()) {
         std::printf("FAIL mkdtemp\n");
         return 1;
     }
-    g_root = fs::path(dir);
+    g_root = temp_dir.path();
 
     write_config("ok", kBaseConfig);
     {

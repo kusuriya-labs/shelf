@@ -1,7 +1,7 @@
 #include <shelf/runtime/kv_tier_adapter.h>
 #include <shelf/runtime/prefix_cache.h>
+#include "support/temp_dir.h"
 
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -50,7 +50,10 @@ void fill_pattern(uint8_t* dst, std::size_t len, uint64_t seed) {
 
 int main() {
     namespace fs = std::filesystem;
-    const auto root = fs::temp_directory_path() / ("shelf_tier_identity_" + std::to_string(getpid()));
+    shelf_test::ScopedTempDir temp_dir("shelf_tier_identity_");
+    check(temp_dir.ok(), "tier_identity_temp_dir");
+    if (!temp_dir.ok()) return 1;
+    const auto& root = temp_dir.path();
     for (const auto* model : {"a", "b"}) {
         fs::create_directories(root / model);
         std::ofstream(root / model / "model.safetensors") << model;
@@ -64,7 +67,6 @@ int main() {
     check(a.ok() && b.ok() && again.ok() && mode.ok() && replaced.ok() &&
           a.value() == again.value() && a.value() != b.value() && a.value() != mode.value() &&
           a.value() != replaced.value(), "model, weights and execution isolate tier namespace");
-    fs::remove_all(root);
     if (g_fail != 0) return 1;
     PrefixCacheConfig default_pfx;
     check(default_pfx.kv_tier_dir.empty(), "prefix_cache_default_kv_tier_disabled");

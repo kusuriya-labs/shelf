@@ -3,6 +3,7 @@
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/quantization/ngram/ngram.h>
 #include <shelf/io/safetensors_writer.h>
+#include "support/temp_dir.h"
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -10,7 +11,6 @@
 #include <filesystem>
 #include <fstream>
 #include <vector>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 namespace nq = shelf::quantization::ngram;
@@ -43,8 +43,10 @@ int main() {
     config.ple.heads_per_ngram = 8;
     config.ple.ngram_vocab_size_base = 2;
     auto sizes = shelf::qwen4::qwen4_ple_head_vocab_sizes(config).value();
-    auto root = fs::temp_directory_path() / ("shelf-qwen-ngram-" + std::to_string(getpid()));
-    fs::create_directories(root);
+    shelf_test::ScopedTempDir temp_dir("shelf-qwen-ngram-");
+    check(temp_dir.ok(), "create temp dir");
+    if (!temp_dir.ok()) return 1;
+    const auto& root = temp_dir.path();
     std::ofstream(root / "ngram_embedding.safetensors") << "exl3";
     auto legacy = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, root.string());
     const auto& status = legacy.status();
@@ -188,6 +190,5 @@ int main() {
     }
     unsetenv("SHELF_PLE_HOT_CACHE_GIB");
     unsetenv("SHELF_PLE_PREFAULT");
-    fs::remove_all(root);
     return failures ? 1 : 0;
 }

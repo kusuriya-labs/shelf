@@ -1,11 +1,10 @@
 #include <shelf/models/qwen35/model/rope_profile.h>
+#include "support/temp_dir.h"
 
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <string>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -40,10 +39,7 @@ std::string with_identity(const std::string& body) {
 }
 
 static void write_config(const std::string& name, const std::string& body) {
-    const fs::path dir = g_root / name;
-    fs::create_directories(dir);
-    std::ofstream f(dir / "config.json");
-    f << with_identity(body);
+    (void)shelf_test::write_config_json(g_root, name, with_identity(body));
 }
 
 static const char* kDefaultConfig = R"json({
@@ -93,13 +89,12 @@ static const char* kYarn4Config = R"json({
 )json";
 
 int main() {
-    char tmpl[] = "/tmp/rope_profile_testXXXXXX";
-    const char* dir = mkdtemp(tmpl);
-    if (dir == nullptr) {
+    shelf_test::ScopedTempDir temp_dir("rope_profile_test_");
+    if (!temp_dir.ok()) {
         std::printf("FAIL mkdtemp\n");
         return 1;
     }
-    g_root = fs::path(dir);
+    g_root = temp_dir.path();
 
     write_config("default", kDefaultConfig);
     write_config("yarn2", kYarn2Config);
@@ -345,7 +340,6 @@ int main() {
         }
     }
 
-    fs::remove_all(g_root);
     if (g_fail != 0) {
         std::printf("%d FAIL\n", g_fail);
         return 1;

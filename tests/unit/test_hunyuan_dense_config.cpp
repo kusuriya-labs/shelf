@@ -1,10 +1,10 @@
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include "support/temp_dir.h"
 
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -12,10 +12,7 @@ namespace fs = std::filesystem;
 namespace {
 
 bool write_text(const fs::path& path, const std::string& content) {
-    std::ofstream out(path);
-    if (!out) return false;
-    out << content;
-    return out.good();
+    return shelf_test::write_text_file(path, content);
 }
 
 std::string make_base_config(const std::string& extra = {}) {
@@ -52,9 +49,9 @@ std::string make_base_config(const std::string& extra = {}) {
 }
 
 int main() {
-    const fs::path root = fs::temp_directory_path() / "shelf_test_hunyuan_dense_config";
-    fs::remove_all(root);
-    fs::create_directories(root);
+    shelf_test::ScopedTempDir temp_dir("shelf_test_hunyuan_dense_config_");
+    if (!temp_dir.ok()) return 1;
+    const fs::path& root = temp_dir.path();
 
     const fs::path valid_18b = root / "valid_18b";
     fs::create_directories(valid_18b);
@@ -138,7 +135,6 @@ int main() {
         }
     }
 
-    fs::remove_all(root);
     std::printf("test_hunyuan_dense_config: PASS\n");
     return 0;
 }

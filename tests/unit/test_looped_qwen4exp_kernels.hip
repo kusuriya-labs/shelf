@@ -5,6 +5,7 @@
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/runtime/batch/device_batch_context.h>
+#include "support/temp_dir.h"
 
 #include <hip/hip_runtime.h>
 
@@ -474,10 +475,10 @@ void test_lora_f32_router_and_z_and_global_cd_hip_graph() {
 
 void test_corrupt_adapter_rejection_on_arena() {
     namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / "shelf_test_corrupt_q4exp_adapter";
-    std::error_code ec;
-    fs::remove_all(tmp, ec);
-    fs::create_directories(tmp, ec);
+    shelf_test::ScopedTempDir temp_dir("shelf_test_corrupt_q4exp_adapter_");
+    check(temp_dir.ok(), "create temp dir");
+    if (!temp_dir.ok()) return;
+    const fs::path& tmp = temp_dir.path();
 
     const fs::path st = tmp / "ckpt_final.safetensors";
     const fs::path js = tmp / "ckpt_final.json";
@@ -548,7 +549,6 @@ void test_corrupt_adapter_rejection_on_arena() {
         check(!bad_bridge.ok() && bad_bridge.status().message().find("layer id") != std::string::npos,
               "reject excessive bridge layer id");
     }
-    fs::remove_all(tmp, ec);
 }
 
 }  // namespace

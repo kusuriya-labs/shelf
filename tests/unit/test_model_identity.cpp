@@ -2,10 +2,10 @@
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include "support/temp_dir.h"
 
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <vector>
 
@@ -32,10 +32,7 @@ bool holds(const shelf::Status& st, const std::string& needle) {
 fs::path g_root;
 
 void write_config(const std::string& name, const std::string& text) {
-    const fs::path dir = g_root / name;
-    fs::create_directories(dir);
-    std::ofstream f(dir / "config.json", std::ios::binary | std::ios::trunc);
-    f << text;
+    (void)shelf_test::write_config_json(g_root, name, text);
 }
 
 constexpr const char* kDenseBody =
@@ -47,9 +44,12 @@ constexpr const char* kMoeBody =
 }  // namespace
 
 int main() {
-    g_root = fs::temp_directory_path() / "shelf_test_model_identity";
-    fs::remove_all(g_root);
-    fs::create_directories(g_root);
+    shelf_test::ScopedTempDir temp_dir("shelf_test_model_identity_");
+    if (!temp_dir.ok()) {
+        std::printf("FAIL mkdtemp\n");
+        return 1;
+    }
+    g_root = temp_dir.path();
 
     // Supported identities are accepted by their own family reader.
     {
@@ -187,7 +187,6 @@ int main() {
         check(st.ok(), "qwen4_moe_vision root identity is accepted");
     }
 
-    fs::remove_all(g_root);
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -1,19 +1,20 @@
 #include <shelf/quantization/ngram/ngram.h>
 #include <shelf/io/safetensors_writer.h>
+#include "support/temp_dir.h"
+#include "support/test_harness.h"
 #include <algorithm>
+#include <array>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <vector>
-#include <unistd.h>
 using namespace shelf::quantization::ngram;
 namespace fs = std::filesystem;
-int passed = 0, failed = 0;
-void check(bool v, const char* what) { if (v) ++passed; else { ++failed; std::printf("FAIL: %s\n", what); } }
+shelf_test::TestContext g_ctx;
+void check(bool v, const char* what) { g_ctx.check(v, what); }
 uint16_t half(float v) { return std::bit_cast<uint16_t>(static_cast<_Float16>(v)); }
 Table table(unsigned bits, const char* id) { Table t; t.id=id; t.name=id; t.shard="data.safetensors"; t.codes_tensor=t.id+".codes"; t.scale_tensor=t.id+".scale"; t.codebook_tensor=t.id+".codebook"; t.ngram_order=2; t.rows=2; t.dim=9; t.bits=bits; return t; }
 void write_table(const fs::path& p, const Table& t, std::vector<uint8_t> codes, std::vector<uint16_t> scales, std::vector<uint16_t> cb, bool wrong_shape=false, bool wrong_dtype=false, bool missing=false) {
@@ -34,9 +35,13 @@ int main() {
     std::vector<float> samples(100000); for (auto& x:samples) x=normal(rng);
     std::vector<uint8_t> known4{1,2,3}, packed4(2); check(pack(known4,4,packed4).ok() && packed4==std::vector<uint8_t>({0x21,0x03}),"4 bit order");
     std::vector<uint8_t> known5{0,1,2,3,4,5,6,7}, packed5(5); check(pack(known5,5,packed5).ok() && packed5==std::vector<uint8_t>({0x20,0x88,0x41,0x8a,0x39}),"5 bit order");
-    fs::path root=fs::temp_directory_path() / ("shelf-ngram-"+std::to_string(getpid())); fs::create_directories(root);
+    shelf_test::ScopedTempDir temp_dir("shelf-ngram-");
+    check(temp_dir.ok(), "create temp dir");
+    if (!temp_dir.ok()) return 1;
+    const fs::path& root = temp_dir.path();
+    std::array<std::vector<uint16_t>, 6> cached_cb;
     for (unsigned bits : {4u,5u}) {
-        auto trained=train(samples,bits); check(trained.ok(),"train"); if (!trained.ok()) continue; auto cb=trained.value();
+        auto trained=train(samples,bits); check(trained.ok(),"train"); if (!trained.ok()) continue; auto cb=trained.value(); cached_cb[bits]=cb;
         for (std::size_t dim : {1u,2u,7u,8u,9u,15u,16u,96u,160u,256u}) {
             std::vector<uint8_t> idx(dim), back(dim), packed(row_bytes(dim,bits).value()); for (auto& v:idx) v=rng()%(1u<<bits);
             check(pack(idx,bits,packed).ok() && unpack(packed,bits,back).ok() && idx==back,"pack round trip");
@@ -45,11 +50,9 @@ int main() {
             if (dim>=96) {
                 std::vector<float> row(dim); for (auto& x:row) x=normal(rng); check(quantize(row,cb,bits,scale,packed).ok(),"quantize");
                 std::vector<uint16_t> bf(dim); check(decode_bf16(packed,scale,cb,bits,bf).ok() && decode(packed,scale,cb,bits,decoded).ok(),"bf16 decode");
-                bool bf_ok=true; for (std::size_t j=0;j<dim;++j) { auto u=std::bit_cast<uint32_t>(decoded[j]); auto expected=uint16_t((u+0x7fff+((u>>16)&1))>>16); bf_ok &= bf[j]==expected; } check(bf_ok,"bf16 rounding");
-                auto start=std::chrono::steady_clock::now(); for(int i=0;i<10000;++i) decode(packed,scale,cb,bits,decoded);
-                auto ns=std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-start).count()/10000;
-                double err=0, ref=0; for (std::size_t i=0;i<dim;++i) { err+=(row[i]-decoded[i])*(row[i]-decoded[i]); ref+=row[i]*row[i]; }
-                check(std::sqrt(err/ref)<(bits==4 ? .16 : .10),"quantization accuracy"); std::printf("bits=%u dim=%zu %.1f ns/row\n",bits,dim,ns);
+                bool bf_ok=true; for (std::size_t j=0;j<dim;++j) { bf_ok &= bf[j]==shelf_test::f32_to_bf16_rne(decoded[j]); } check(bf_ok,"bf16 rounding");
+                const auto diff = shelf_test::compare_f32(decoded.data(), row.data(), dim);
+                check(diff.non_finite == 0 && diff.rel_l2 < (bits==4 ? .16 : .10),"quantization accuracy");
             }
         }
         double err_sum=0, ref_sum=0;
@@ -90,8 +93,8 @@ int main() {
         check(!parse_manifest("{\"format\":true}").ok(),"wrong type");
     }
     Manifest mixed; mixed.profile="mixed"; mixed.source_model="test"; mixed.tables={table(4,"a"),table(5,"b")}; mixed.tables[0].shard="a.safetensors"; mixed.tables[1].shard="b.safetensors";
-    for (const auto& t : mixed.tables) { auto cb=train(samples,t.bits).value(); auto width=row_bytes(t.dim,t.bits).value(); write_table(root/t.shard,t,std::vector<uint8_t>(t.rows*width),std::vector<uint16_t>(t.rows),cb); }
+    for (const auto& t : mixed.tables) { const auto& cb=cached_cb[t.bits]; auto width=row_bytes(t.dim,t.bits).value(); write_table(root/t.shard,t,std::vector<uint8_t>(t.rows*width),std::vector<uint16_t>(t.rows),cb); }
     check(validate_manifest(mixed).ok() && parse_manifest(serialize_manifest(mixed).value()).ok() && validate_bundle(root,mixed).ok(),"mixed profile");
     mixed.tables[1].id="a"; check(!validate_manifest(mixed).ok(),"duplicate id");
-    fs::remove_all(root); std::printf("test_ngram_quantization: passed=%d failed=%d\n",passed,failed); return failed ? 1 : 0;
+    return g_ctx.finish("test_ngram_quantization");
 }

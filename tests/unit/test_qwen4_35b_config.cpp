@@ -1,4 +1,5 @@
 #include "support/qwen4_config_fixture.h"
+#include "support/temp_dir.h"
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/selectors/paged_attention_selector.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
@@ -738,16 +739,17 @@ void test_qwen4_35b_full_lowering_and_mtp() {
 }  // namespace
 
 int main() {
-    const fs::path root =
-        fs::temp_directory_path() / ("shelf-qwen4-35b-test-" + std::to_string(getpid()));
-    fs::remove_all(root);
-    fs::create_directories(root);
+    shelf_test::ScopedTempDir temp_dir("shelf-qwen4-35b-test-");
+    if (!temp_dir.ok()) {
+        std::printf("FAIL mkdtemp\n");
+        return 1;
+    }
+    const fs::path& root = temp_dir.path();
 
     test_config_and_policy(root);
     test_ple_128_ngram_and_fp8_shards(root);
     test_qwen4_35b_full_lowering_and_mtp();
 
-    fs::remove_all(root);
     std::printf("%s (%d passed, %d failed)\n", g_failed == 0 ? "PASS" : "FAIL", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

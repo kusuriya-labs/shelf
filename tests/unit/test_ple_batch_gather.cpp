@@ -4,6 +4,7 @@
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/quantization/ngram/ngram.h>
+#include "support/temp_dir.h"
 
 #include <bit>
 #include <cstdio>
@@ -11,8 +12,6 @@
 #include <fstream>
 #include <string>
 #include <vector>
-
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 namespace nq = shelf::quantization::ngram;
@@ -57,9 +56,10 @@ int main() {
     config.ple.ngram_vocab_size_base = 2;
 
     auto sizes = shelf::qwen4::qwen4_ple_head_vocab_sizes(config).value();
-    const fs::path root = fs::temp_directory_path() /
-                          ("shelf-ple-batch-" + std::to_string(getpid()));
-    fs::create_directories(root);
+    shelf_test::ScopedTempDir temp_dir("shelf-ple-batch-");
+    check(temp_dir.ok(), "create temp dir");
+    if (!temp_dir.ok()) return 1;
+    const fs::path& root = temp_dir.path();
 
     nq::Manifest manifest;
     manifest.profile = "ngram4";
@@ -200,7 +200,6 @@ int main() {
         }
     }
 
-    fs::remove_all(root);
     std::fprintf(stderr, failures == 0 ? "PASS\n" : "FAILURES=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }

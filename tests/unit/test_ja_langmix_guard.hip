@@ -1,5 +1,6 @@
 #include <shelf/kernels/optimized/sampling.h>
 #include <shelf/runtime/ja_langmix_guard.h>
+#include "support/temp_dir.h"
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -153,9 +154,10 @@ void test_device_table_lifecycle() {
     }
 
     namespace fs = std::filesystem;
-    const fs::path model_dir = fs::temp_directory_path() / "shelf_test_langmix_gpu_devices";
-    fs::remove_all(model_dir);
-    fs::create_directories(model_dir);
+    shelf_test::ScopedTempDir temp_dir("shelf_test_langmix_gpu_devices_");
+    check(temp_dir.ok(), "create temp dir");
+    if (!temp_dir.ok()) return;
+    const fs::path& model_dir = temp_dir.path();
     {
         std::ofstream cfg(model_dir / "config.json");
         cfg << R"({"text_config":{"vocab_size":8}})";
@@ -237,8 +239,6 @@ void test_device_table_lifecycle() {
               "device 1 cleared after shutdown");
     }
     check(shelf::runtime::ja_langmix_device_vocab_size() == 0u, "vocab size cleared");
-
-    fs::remove_all(model_dir);
 }
 
 }  // namespace

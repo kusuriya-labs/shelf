@@ -1,9 +1,9 @@
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include "support/temp_dir.h"
 
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -30,10 +30,7 @@ bool message_contains(const shelf::Status& st, const std::string& needle) {
 fs::path g_root;
 
 void write_config(const std::string& name, const std::string& text) {
-    const fs::path dir = g_root / name;
-    fs::create_directories(dir);
-    std::ofstream f(dir / "config.json", std::ios::binary | std::ios::trunc);
-    f << text;
+    (void)shelf_test::write_config_json(g_root, name, text);
 }
 
 std::string with_moe_identity(const std::string& text_body) {
@@ -93,9 +90,12 @@ static_assert(has_moe_ffn<Qwen35MoeTextConfig>, "the MoE config owns the expert 
 }  // namespace
 
 int main() {
-    g_root = fs::temp_directory_path() / "shelf_test_moe_config";
-    fs::remove_all(g_root);
-    fs::create_directories(g_root);
+    shelf_test::ScopedTempDir temp_dir("shelf_test_moe_config_");
+    if (!temp_dir.ok()) {
+        std::printf("FAIL mkdtemp\n");
+        return 1;
+    }
+    g_root = temp_dir.path();
 
     {
         const auto cfg = expect_moe_ok("moe", with_moe_identity(kMoeBase));
@@ -170,7 +170,6 @@ int main() {
     expect_moe_error("moe_with_dense_ffn", with_moe_identity(
         std::string(kMoeBase) + R"json(,"intermediate_size":512)json"));
 
-    fs::remove_all(g_root);
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

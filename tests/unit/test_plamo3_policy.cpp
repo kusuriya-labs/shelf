@@ -3,6 +3,7 @@
 #include <shelf/models/model_policy.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
+#include "support/temp_dir.h"
 
 #include <cstdio>
 #include <cstring>
@@ -95,10 +96,10 @@ bool verify_crc(const fs::path& dir) {
 }
 
 int main() {
-    char temp[] = "/tmp/shelf-plamo3-policy-XXXXXX";
-    if (!mkdtemp(temp)) return 1;
+    shelf_test::ScopedTempDir temp_dir("shelf-plamo3-policy-");
+    if (!temp_dir.ok()) return 1;
+    const fs::path& temp = temp_dir.path();
     const bool ok = length_limits(temp, 8, 64, 8) && length_limits(temp, 64, 16, 16)
                  && length_limits(temp, 8192, 8192, 2048) && verify_crc(temp);
-    std::filesystem::remove_all(temp);
     return ok ? 0 : 1;
 }

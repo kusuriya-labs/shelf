@@ -1,4 +1,5 @@
 #include <shelf/runtime/ja_langmix_guard.h>
+#include "support/temp_dir.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -72,8 +73,10 @@ void test_token_classification() {
 
 void test_tokenizer_load_and_fsm() {
     namespace fs = std::filesystem;
-    const fs::path base = fs::temp_directory_path() / "shelf_test_langmix_vocab";
-    fs::remove_all(base);
+    shelf_test::ScopedTempDir temp_dir("shelf_test_langmix_vocab_");
+    check(temp_dir.ok(), "create temp dir");
+    if (!temp_dir.ok()) return;
+    const fs::path& base = temp_dir.path();
 
     const fs::path think_dir = base / "think_model";
     fs::create_directories(think_dir);
@@ -236,8 +239,6 @@ void test_tokenizer_load_and_fsm() {
     check(!missing_st.ok() &&
               missing_st.message().find("tokenizer.json") != std::string::npos,
           "missing tokenizer.json reports path in error message");
-
-    fs::remove_all(base);
 }
 
 bool contains_newly_neutral_symbol(const std::string& s) {

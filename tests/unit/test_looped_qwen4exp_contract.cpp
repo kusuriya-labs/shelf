@@ -4,6 +4,7 @@
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/loop_gate.h>
+#include "support/temp_dir.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -27,10 +28,10 @@ void check(bool ok, const char* name) {
 
 void test_metadata_and_slot_clamping() {
     namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / "shelf_test_looped_qwen4exp_adapter";
-    std::error_code ec;
-    fs::remove_all(tmp, ec);
-    fs::create_directories(tmp, ec);
+    shelf_test::ScopedTempDir temp_dir("shelf_test_looped_qwen4exp_adapter_");
+    check(temp_dir.ok(), "create temp dir");
+    if (!temp_dir.ok()) return;
+    const fs::path& tmp = temp_dir.path();
     const fs::path st = tmp / "ckpt_final.safetensors";
     const fs::path js = tmp / "ckpt_final.json";
     {
@@ -115,7 +116,6 @@ void test_metadata_and_slot_clamping() {
         f << R"({"version":"bad")";
     }
     check(!shelf::qwen4::exp::read_looped_adapter_metadata(js.string()).ok(), "reject malformed json");
-    fs::remove_all(tmp, ec);
 }
 
 shelf::weights::MatrixWeight make_matrix(std::uint32_t rows, std::uint32_t cols) {

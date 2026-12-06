@@ -1,6 +1,7 @@
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/runtime/loop_gate.h>
+#include "support/temp_dir.h"
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -104,10 +105,10 @@ void test_think_state_machine() {
 
 void test_adapter_metadata_io() {
     namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / "shelf_test_looped_adapter";
-    std::error_code ec;
-    fs::remove_all(tmp, ec);
-    fs::create_directories(tmp, ec);
+    shelf_test::ScopedTempDir temp_dir("shelf_test_looped_adapter_");
+    check(temp_dir.ok(), "create temp dir");
+    if (!temp_dir.ok()) return;
+    const fs::path& tmp = temp_dir.path();
     const fs::path st = tmp / "ckpt_200.safetensors";
     const fs::path js = tmp / "ckpt_200.json";
     {
@@ -145,7 +146,6 @@ void test_adapter_metadata_io() {
     }
     auto reader = shelf::io::SafetensorsReader::open(st_null_meta.string());
     check(reader.ok(), "safetensors open with null __metadata__");
-    fs::remove_all(tmp, ec);
 }
 
 }
