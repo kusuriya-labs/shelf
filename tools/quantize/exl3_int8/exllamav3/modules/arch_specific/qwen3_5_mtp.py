@@ -5,7 +5,6 @@ import torch.nn.functional as F
 from .. import LayerNorm
 from ...util.device_copy import to_device
 from ...model.config import Config
-from ...model.model_tp_fn import mp_model_forward_embedding
 from ...modules import Module, Linear, RMSNorm
 from ...util.rope import RopeSettings, RoPE
 from ...util.tensor import get_for_device, to2
@@ -100,12 +99,7 @@ class Qwen3_5MTPInputLayer(Module):
         y = self.pre_fc_norm_hidden.forward(y, params)
 
         # Token embedding
-        if not self.attached_model().loaded_tp:
-            x = self.attached_model().modules[0].forward(x, params, out_dtype = torch.half)
-        else:
-            x = self.attached_model().tp_producer.send(x)
-            x = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (x, params))
-            x = x.half()
+        x = self.attached_model().modules[0].forward(x, params, out_dtype = torch.half)
         x = self.pre_fc_norm_embedding.forward(to_device(x, self.device), params)
 
         # Project

@@ -7,7 +7,6 @@ from ..util.tensor import to2
 from ..model.config import Config
 from . import Module
 from ..ext import exllamav3_ext as ext
-from ..model.model_tp_alloc import TPAllocation
 
 class Conv(Module):
 
@@ -116,7 +115,3 @@ class Conv(Module):
     @override
     def optimizer_targets(self):
         raise NotImplementedError()
-
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        raise NotImplementedError("TP not implemented for Conv layer.")

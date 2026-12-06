@@ -136,7 +136,7 @@ def l2norm(
     eps: float = 1e-6,
     output_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    return L2NormFunction.apply(x, eps, output_dtype)
+    return l2norm_fwd(x, eps, output_dtype)[0]
 
 
 l2_norm = l2norm

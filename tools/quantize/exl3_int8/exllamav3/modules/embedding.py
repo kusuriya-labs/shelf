@@ -6,7 +6,6 @@ from ..model.config import Config
 from ..util.tensor import to2
 from . import Module
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
-from ..model.model_tp_alloc import TPAllocation
 
 def dequantize_int8_w32_tensor(
     stc,
@@ -212,39 +211,3 @@ class Embedding(Module):
                 buf.copy_(x)
                 x = buf
             return x
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        return []
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        return {
-            "cls": Embedding,
-            "kwargs": {
-                "key": self.key,
-                "vocab_size": self.vocab_size,
-                "hidden_size": self.hidden_size,
-                "out_dtype": self.out_dtype,
-                "normalize": self.normalize,
-                "multiplier": self.multiplier,
-            },
-            "embedding.weight": producer.send(self.embedding.weight),
-            "device": self.device
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        module = Embedding(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = exported["device"]
-        module.embedding = nn.Embedding(
-            module.vocab_size,
-            module.hidden_size,
-            device = "meta"
-        )
-        emb = consumer.recv(exported["embedding.weight"], cuda = False)
-        module.embedding.weight = nn.Parameter(emb)
-        return module

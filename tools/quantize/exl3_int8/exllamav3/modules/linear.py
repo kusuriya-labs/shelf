@@ -9,7 +9,6 @@ from .embedding import dequantize_int8_w32_tensor
 from .quant import LinearFP16, LinearEXL3
 from .quant.exl3_lib import quantize_exl3, quantize_exl3_batch
 from ..ext import exllamav3_ext as ext
-from ..model.model_tp_alloc import TPAllocation
 
 # MXFP4 (e2m1 + e8m0 block scale) as stored by gpt-oss: each 16-byte block packs 32 fp4 values
 # (low nibble first), one power-of-two scale byte per block
@@ -489,7 +488,7 @@ class Linear(Module):
             rowblk_rates = opt(".rowblk_rates", "cpu", no_defer=True),
             rowblk_word_offs = opt(".rowblk_word_offs", "cpu", no_defer=True)
         )
-        self.quant_type = "exl3" if self.inner.bc is not None else "exl3_mixed"
+        self.quant_type = "exl3" if not (self.inner.half_bit or self.inner.row_layout) else "exl3_mixed"
         return True
 
 
@@ -533,13 +532,8 @@ class Linear(Module):
 
         if isinstance(inner, LinearFP16) and inner.swap_device is None:
             inner._pinned_store, inner.weight = pin_alias(inner.weight)
-            inner.bc = ext.BC_LinearFP16(inner.weight, inner.bias)
         elif isinstance(inner, LinearEXL3):
-            from ..util.tensor import g_tensor_cache
             inner._pinned_store, inner.trellis = pin_alias(inner.trellis)
-            inner.bc = ext.BC_LinearEXL3(
-                inner.trellis, inner.suh, inner.svh, inner.K, inner.bias,
-                inner.mcg, inner.mul1, g_tensor_cache.get(*inner.bsz1_xh_args))
 
     @override
     def unload(self):
@@ -756,157 +750,6 @@ class Linear(Module):
 
     def recons_size(self):
         return 2 * self.in_features * self.out_features
-
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        storage = 0
-        storage += self.storage_size()
-        overhead_d = self.out_features * (self.out_dtype or torch.half).itemsize
-        overhead_s = self.out_features * (self.out_dtype or torch.half).itemsize
-        recons = self.recons_size()
-        tpa = TPAllocation(
-            key = self.key,
-            channel_width = 128,
-            channel_unit = "channels",
-            storage_per_device = 0,
-            storage_to_split = storage,
-            overhead_per_device = overhead_d,
-            overhead_to_split = overhead_s,
-            recons_temp = recons,
-            channels_to_split = self.out_features // 128,
-            limit_key = "linear"
-        )
-        return [tpa]
-
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None and self.inner is not None, "Cannot export module for TP before loading."
-        return {
-            "cls": Linear,
-            "kwargs": {
-                "key": self.key,
-                "in_features": self.in_features,
-                "out_features": self.out_features,
-                "out_dtype": self.out_dtype,
-                "alt_key": self.alt_key,
-                "fkey": self.fkey,
-                "frange": self.frange,
-                "frange_dim": self.frange_dim,
-                "fidx": self.fidx,
-                "finterleaved": self.finterleaved,
-                "trim_padded_out": self.trim_padded_out,
-                "ftranspose_after_load": self.ftranspose_after_load,
-                "caps": self.caps,
-                "softcap": self.softcap,
-                "full_in_features": self.full_in_features,
-                "full_out_features": self.full_out_features,
-                "first_in_feature": self.first_in_feature,
-                "first_out_feature": self.first_out_feature,
-                "pre_scale": self.pre_scale,
-                "post_scale": self.post_scale,
-            },
-            # Not constructor args: restored post-construction by _adopt_inner_dims for dims the
-            # split leaves whole (padded models pad the hidden dims, which are never split)
-            "unpadded": (self.in_features_unpadded, self.out_features_unpadded),
-            "inner": self.inner.tp_export(plan, producer),
-            "device": self.device
-        }
-
-
-    @staticmethod
-    def tp_import_split(local_context, exported, plan, split):
-        device = local_context["device"]
-        module = Linear(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-        module.inner = exported["inner"]["cls"].tp_import_split(local_context, exported["inner"], plan, split)
-        module.quant_type = module.inner.quant_type
-        if split is not None:
-            split_out, first, _ = split
-            module._adopt_inner_dims(exported, out_first = first if split_out else None,
-                                     in_first = first if not split_out else None)
-        else:
-            module._adopt_inner_dims(exported)
-        return module
-
-    @staticmethod
-    def tp_import_split_3(local_context, exported, plan, split_0, split_1, split_2):
-        device = local_context["device"]
-        module = Linear(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-        module.inner = exported["inner"]["cls"].tp_import_split_3(local_context, exported["inner"], plan, split_0, split_1, split_2)
-        module.quant_type = module.inner.quant_type
-        module._adopt_inner_dims(exported)
-        return module
-
-    @staticmethod
-    def tp_import_split_n(local_context, exported, plan, splits):
-        # N-range output split (Mamba2 in_proj: [z | x | B | C | dt] sections split by state
-        # group, with the dt section replicated). The ranges select only real (unpadded) columns,
-        # so the local slice is exact by construction: no output trim, no padded-out bookkeeping
-        device = local_context["device"]
-        module = Linear(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-        module.inner = exported["inner"]["cls"].tp_import_split_n(local_context, exported["inner"], plan, splits)
-        module.quant_type = module.inner.quant_type
-        module.in_features = module.inner.in_features
-        module.out_features = module.inner.out_features
-        exp_in = exported["kwargs"]["in_features"]
-        unp_in, _ = exported.get("unpadded", (exp_in, None))
-        module.in_features_unpadded = unp_in if module.in_features == exp_in else module.in_features
-        module.out_features_unpadded = module.out_features
-        module.trim_padded_out = False
-        module.is_sliced = True
-        return module
-
-    def _adopt_inner_dims(self, exported: dict, in_first: int | None = None, out_first: int | None = None):
-        # The exported kwargs carry the full unsplit (padded) dims; forward() sizes its input padding and
-        # output trim against the wrapper dims, so they must track the local slice. A dim the split left
-        # whole keeps its true unpadded value (padded models pad the hidden dims, which are never split).
-        # Splitting a padded dim is fine when the slice offset is known: slices below the pad boundary
-        # are exact, and the slice containing it has (unpadded - first) real columns (e.g. an lm_head
-        # with a padded vocab split across ranks -- the pad columns ride in the tail slice like they do
-        # on a single device)
-        exp_in, exp_out = exported["kwargs"]["in_features"], exported["kwargs"]["out_features"]
-        unp_in, unp_out = exported.get("unpadded", (exp_in, exp_out))
-        self.in_features = self.inner.in_features
-        self.out_features = self.inner.out_features
-        if self.in_features == exp_in:
-            self.in_features_unpadded = unp_in
-        elif exp_in == unp_in:
-            self.in_features_unpadded = self.in_features
-        else:
-            assert in_first is not None, f"{self.key}: cannot split the padded input dim without the slice offset"
-            self.in_features_unpadded = max(0, min(unp_in - in_first, self.in_features))
-        if self.out_features == exp_out:
-            self.out_features_unpadded = unp_out
-        elif exp_out == unp_out:
-            self.out_features_unpadded = self.out_features
-        else:
-            assert out_first is not None, f"{self.key}: cannot split the padded output dim without the slice offset"
-            self.out_features_unpadded = max(0, min(unp_out - out_first, self.out_features))
-            # A load-bearing output trim (projections back into the residual stream) has no
-            # defined per-slice gather semantics; no current model splits such a dim
-            assert not self.trim_padded_out or self.out_features_unpadded == self.out_features, \
-                f"{self.key}: cannot split a padded output dim that requires trimming"
-        self.is_sliced = self.in_features < self.full_in_features or self.out_features < self.full_out_features
-
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        key = exported["kwargs"]["key"]
-        first, last, unit = plan[key] if key in plan else (None, None, "channels")
-        assert unit == "channels"
-        split = (True, first, last) if first is not None else None
-        return Linear.tp_import_split(local_context, exported, plan, split)
 
 
 def convert_exl3_group(

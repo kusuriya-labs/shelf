@@ -101,39 +101,21 @@ enum GraphedParams
 class Graph
 {
 public:
-    cudaStream_t capture_stream;
-    cudaGraph_t graph;
-    cudaGraphExec_t graph_exec;
+    cudaStream_t capture_stream = nullptr;
+    bool need_cublas = false;
+    bool ready = false;
+    bool ready_to_record = false;
+    bool disabled = true;
 
-    // (kernel, param_id, param_offset, value size in bytes). Scalar args (4-byte ints) can be
-    // patched too: kernelParams[i] points to each argument's own storage, but adjacent args may
-    // be packed, so only `size` bytes are written
-    std::vector<std::tuple<void*, int, int, int>> graph_sites;
-    std::vector<std::tuple<int, int, int, int>> graph_node_sites;
+    Graph() = default;
+    ~Graph() = default;
 
-    std::vector<cudaGraphNode_t> nodes;
-    std::vector<cudaKernelNodeParams> node_params;
-    // Kernel nodes captured from driver-API launches (Triton cubins) cannot be read through the
-    // runtime API ("invalid device function"); their params live here instead
-    std::vector<CUDA_KERNEL_NODE_PARAMS> node_params_drv;
-    std::vector<char> node_is_driver;
-    std::vector<void*> current_values;
-    std::vector<bool> node_needs_update;
+    cudaStream_t capture_begin() { return capture_stream; }
+    void capture_end() {}
 
-    bool need_cublas;
-    bool ready;
-    bool ready_to_record;
-    bool disabled;
+    void record_param(void*, int, int, int = 8) {}
+    void launch(std::vector<PPTR>, cudaStream_t) {}
 
-    Graph();
-    ~Graph();
-
-    cudaStream_t capture_begin();
-    void capture_end();
-
-    void record_param(void* kernel, int param_id, int param_offset, int size = 8);
-    void launch(std::vector<PPTR> params, cudaStream_t stream);
-
-    void inspect_graph();
+    void inspect_graph() {}
 };
 

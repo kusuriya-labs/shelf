@@ -12,7 +12,7 @@ composition in DSV4Compressor.forward + DSV4RingCompressorState: buffer cat, ape
 overlapping Ca/Cb window assembly (incl. overlap snapshot restore/save), per-column softmax
 pooling, RMS norm, rope at the window positions, and the copy into the per-slot pools.
 
-Layout/invariants (see cache/dsa.py):
+Layout/invariants:
 
   - Projected rows are position-addressed: ring row = abs_pos % buf_rows, with
     buf_rows = PAGE_SIZE + m >= max rewind + fill. Rows at abs >= pos0 come from this

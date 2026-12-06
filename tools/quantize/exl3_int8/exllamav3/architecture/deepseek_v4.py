@@ -269,14 +269,11 @@ class DeepseekV4Model(Model):
 
         # All attention state is recurrent-style (rings + pools), no paged KV modules
         self.caps.update({
-            "recurrent_states": True,
-            "default_recurrent_checkpoint_interval": 2048,
         })
         if config.vision is not None:
             # Image spans are prefilled as exactly one chunk each (see _prepare_image_chunk)
             self.caps.update({"mm_exact_chunks": True})
-        from ..cache.dsa import DSV4State
-        self.recurrent_state_cls = DSV4State
+        self.recurrent_state_cls = None
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:

@@ -8,11 +8,7 @@ from ..util.tensor import to2
 from . import Module, Linear
 from ..ext import exllamav3_ext as ext
 from ..constants import MAX_MLP_INTERMEDIATE
-from ..model.model_tp_alloc import TPAllocation
-from .multilinear import MultiLinear, native_projection_rows_supported
-from ..util.tensor import g_tensor_cache
 
-MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/mlp.h and block_sparse_mlp.py
 
 class MLP(Module):
 
@@ -152,8 +148,6 @@ class MLP(Module):
 
         self.tp_reduce = False
 
-        self.bc = None
-        self.bsz1_pa_args = []
 
 
     @override
@@ -181,51 +175,6 @@ class MLP(Module):
             self.alpha_p = self.config.stc.get_tensor(self.key_alpha_p, None, optional = False, allow_bf16 = True)
         if self.key_alpha_n:
             self.alpha_n = self.config.stc.get_tensor(self.key_alpha_n, None, optional = False, allow_bf16 = True)
-        self.load_local(device, **kwargs)
-
-
-    def load_local(self, device: torch.Device, **kwargs):
-        # Graphed bsz-1 path (up -> act -> down in one C++ call)
-        self.bc = None
-        if (
-            device != torch.device("cpu") and
-            self.num_slices == 1 and
-            self.activation_fn in ("silu", "gelu", "relu2") and
-            self.interm_dtype in (None, torch.half) and
-            self.ups[0].quant_type == "exl3" and self.ups[0].inner.bc is not None and
-            self.downs[0].quant_type == "exl3" and self.downs[0].inner.bc is not None
-        ):
-            up0, down0 = self.ups[0], self.downs[0]
-            self.bsz1_pa_args = [
-                (device, (1, 1, up0.out_features), torch.half, "mlp_u"),
-                (device, (1, 1, up0.out_features), torch.half, "mlp_ones"),
-            ]
-            u, ones = (g_tensor_cache.get(*arg) for arg in self.bsz1_pa_args)
-            ones.fill_(1.0)
-
-            # Zero-padded staging statics for padded projection dims (hidden % 128 != 0)
-            xp = None
-            if up0.in_features != self.hidden_size:
-                xp = g_tensor_cache.get(device, (1, up0.in_features), torch.half, "mlp_xp")
-                xp.zero_()
-            yp = None
-            if down0.out_features != self.out_size:
-                yp = g_tensor_cache.get(device, (1, down0.out_features), self.out_dtype or torch.half, "mlp_yp")
-
-            self.bc = ext.BC_MLP(
-                xp = xp,
-                u = u,
-                ones = ones,
-                yp = yp,
-                act_silu = self.activation_fn == "silu",
-                act_gelu = self.activation_fn == "gelu",
-                act_relu2 = self.activation_fn == "relu2",
-                up = up0.inner.bc,
-                down = down0.inner.bc,
-                act_limit = 0.0,
-                hidden_size = self.hidden_size,
-                out_size = self.out_size,
-            )
 
 
     @override
@@ -233,18 +182,6 @@ class MLP(Module):
         super().unload()
         self.alpha_p = None
         self.alpha_n = None
-        self.bc = None
-        self.bsz1_pa_args = []
-
-
-    @override
-    def pin_linears(self):
-        # Pinning swaps the children's native linear handles; the graphed bsz-1 path built by
-        # load_local captured the old ones and, through them, the original VRAM trellis. Rebuild
-        # it against the pinned linears so the moved weights are actually released
-        super().pin_linears()
-        if self.device is not None:
-            self.load_local(self.device)
 
 
     def act_xielu_torch(self, x):
@@ -275,16 +212,6 @@ class MLP(Module):
         # Fused C++ path for single-token decode, replayed through an internal CUDA graph from
         # the third invocation on
         bsz, q_len, _ = x.shape
-        if (
-            self.bc is not None and bsz == 1 and q_len == 1 and
-            x.dtype == torch.float16 and x.is_contiguous()
-        ):
-            d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
-            self.bc.run_bsz1(x, d)
-            if self.tp_reduce:
-                self.tp_collect(params["backend"], d)
-            return to2(d, out_dtype, self.out_dtype)
-
         qs = params.get("q_mlp_slice")
         r = [qs] if qs is not None else range(0, self.num_slices)
         d = None
@@ -317,123 +244,6 @@ class MLP(Module):
         if self.alpha_n is not None:
             t[self.key_alpha_n] = self.alpha_n
         return t
-
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        storage = 0
-        ims = min(self.intermediate_size, self.intermediate_split_size)
-        for u in self.ups: storage += u.storage_size()
-        for d in self.downs: storage += d.storage_size()
-        overhead_d = self.hidden_size * (self.out_dtype or torch.half).itemsize
-        overhead_s = 2 * ims * (self.interm_dtype or torch.half).itemsize
-        if self.interm_dtype != torch.half:
-            overhead_s += ims * torch.half.itemsize
-        recons = max(
-            self.ups[0].recons_size(),
-            self.downs[0].recons_size()
-        )
-        slice = self.num_slices > 1
-        tpa = TPAllocation(
-            key = self.key,
-            channel_width = 1 if slice else 128,
-            channel_unit = "slices" if slice else "channels",
-            storage_per_device = 0,
-            storage_to_split = storage,
-            overhead_per_device = overhead_d,
-            overhead_to_split = overhead_s,
-            recons_temp = recons,
-            channels_to_split = self.num_slices if slice else self.ups[0].out_features // 128,
-            limit_key = "mlp"
-        )
-        return [tpa]
-
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        assert self.pad_to == 128, "Cannot export module for TP unless pad_to == 128."
-
-        def _export(child):
-            nonlocal producer
-            return child.tp_export(plan, producer) if child is not None else None
-
-        return {
-            "cls": MLP,
-            "kwargs": {
-                "key": self.key,
-                "hidden_size": self.hidden_size,
-                "intermediate_size": self.intermediate_size,
-                "activation_fn": self.activation_fn,
-                "out_dtype": self.out_dtype,
-                "interm_dtype": self.interm_dtype,
-                "intermediate_split_size": self.intermediate_split_size,
-            },
-            "alpha_p": producer.send(self.alpha_p),
-            "alpha_n": producer.send(self.alpha_n),
-            "ups": [_export(self.ups[i]) for i in range(self.num_slices)],
-            "downs": [_export(self.downs[i]) for i in range(self.num_slices)],
-            "device": self.device,
-        }
-
-
-    @staticmethod
-    def tp_import(local_context, exported, plan, **kwargs):
-        consumer = local_context["consumer"]
-        key = exported["kwargs"]["key"]
-        device = local_context["device"]
-        first, last, unit = plan[key]
-        num_slices = len(exported["ups"])
-
-        if first >= last:
-            num_slices = 0
-
-        def _import_i_split(name, i, split):
-            nonlocal exported, plan
-            return exported[name][i]["cls"].tp_import_split(local_context, exported[name][i], plan, split) \
-                if exported.get(name) else None
-
-        def _import_i(name, i):
-            nonlocal exported, plan
-            return exported[name][i]["cls"].tp_import(local_context, exported[name][i], plan) \
-                if exported.get(name) else None
-
-        if num_slices == 1:
-            assert unit == "channels"
-            u_split = (True, first, last)
-            d_split = (False, first, last)
-            module = MLP(
-                config = None,
-                **exported["kwargs"],
-                ups = [_import_i_split("ups", 0, u_split)],
-                downs = [_import_i_split("downs", 0, d_split)],
-            )
-
-        elif num_slices > 1:
-            assert unit == "slices"
-            module = MLP(
-                config = None,
-                **exported["kwargs"],
-                ups = [_import_i("ups", i) for i in range(first, last)],
-                downs = [_import_i("downs", i) for i in range(first, last)],
-            )
-
-        else:
-            module = MLP(
-                config = None,
-                **exported["kwargs"],
-                ups = [],
-                downs = [],
-            )
-
-        module.device = device
-        module.alpha_p = consumer.recv(exported["alpha_p"], cuda = False)
-        module.alpha_n = consumer.recv(exported["alpha_n"], cuda = False)
-        if not kwargs.get("skip_reduction"):
-            module.tp_reduce = True
-            module.tp_owner = module.tp_single_owner(local_context, key)
-        if module.num_slices == 1:
-            module.load_local(device)
-        torch.cuda.synchronize()
-        return module
 
 
 class GatedMLP(Module):
@@ -596,10 +406,7 @@ class GatedMLP(Module):
             case "gelu": self.activation_fn_call = ext.gelu_mul
 
         self.tp_reduce = False
-        self.multi_gu: list[MultiLinear | None] = [None] * self.num_slices
 
-        self.bc = None
-        self.bsz1_pa_args = []
 
 
     @override
@@ -626,96 +433,6 @@ class GatedMLP(Module):
             self.ups[load_slice].load(device, **kwargs)
             self.downs[load_slice].load(device, **kwargs)
 
-        self.load_local(device, load_slice or 0, **kwargs)
-
-
-    def load_local(self, device: torch.Device, load_slice: int, **kwargs):
-        # Test if gate and up proj can be fused
-        if (
-            not self.config.infer_params.no_reconstruct and
-            device != torch.device("cpu") and
-            self.gates[load_slice].quant_type == "exl3" and
-            self.ups[load_slice].quant_type == "exl3" and
-            self.gates[load_slice].out_features == self.ups[load_slice].out_features and
-            self.gates[load_slice].inner.K == self.ups[load_slice].inner.K and
-            self.gates[load_slice].inner.bias is None and
-            self.ups[load_slice].inner.bias is None and
-            self.config.infer_params.use_mgemm(
-                self.gates[load_slice].inner.K,
-                self.gates[load_slice].out_features,
-                self.gates[load_slice].inner.mul1 and self.ups[load_slice].inner.mul1,
-                self.device,
-            )
-        ):
-            self.multi_gu[load_slice] = MultiLinear(self.device, [self.gates[load_slice], self.ups[load_slice]])
-
-        # Graphed bsz-1 path: fused gate+up mgemm when available, otherwise two separate GEMV
-        # calls (the unfused configuration the int8-activation GEMV mode prefers)
-        self.bc = None
-        if self.num_slices == 1 and self.downs[0].inner.bc is not None:
-            mgu = self.multi_gu[0]
-            g0, u0 = self.gates[0], self.ups[0]
-            can_separate = (
-                mgu is None and
-                g0.quant_type == "exl3" and g0.inner.bc is not None and
-                u0.quant_type == "exl3" and u0.inner.bc is not None and
-                g0.out_features == u0.out_features
-            )
-            if mgu is not None or can_separate:
-                out_f = mgu.out_features if mgu is not None else g0.out_features
-                self.bsz1_pa_args = [
-                    (device, (2, MAX_BSZN, self.hidden_size), self.interm_dtype, "gu"),
-                    (device, (2, MAX_BSZN, out_f), self.interm_dtype, "a1"),
-                    (device, (1, MAX_BSZN, out_f), torch.half, "a2"),
-                    (device, (1, MAX_BSZN, out_f), torch.half, "down_xh"),
-                ]
-                self.bc = ext.BC_GatedMLP(
-                    *(g_tensor_cache.get(*arg) for arg in self.bsz1_pa_args),
-                    mgu.ptrs_trellis if mgu is not None else None,
-                    mgu.ptrs_suh if mgu is not None else None,
-                    mgu.ptrs_svh if mgu is not None else None,
-                    mgu.K if mgu is not None else 0,
-                    bool(mgu.mcg) if mgu is not None else False,
-                    bool(mgu.mul1) if mgu is not None else False,
-                    self.activation_fn == "silu",
-                    self.activation_fn == "gelu",
-                    self.activation_fn == "relu2",
-                    g0.inner.bc if mgu is None else None,
-                    u0.inner.bc if mgu is None else None,
-                    self.downs[0].inner.bc,
-                    self.act_limit,
-                )
-
-
-    @override
-    def unload(self):
-        super().unload()
-
-        if self.bc is not None:
-            # for arg in self.bsz1_pa_args:
-            #     g_tensor_cache.drop(*arg)
-            self.bc = None
-            self.bsz1_pa_args = []
-
-        for i in range(self.num_slices):
-            if self.multi_gu[i] is not None:
-                self.multi_gu[i].unload()
-                self.multi_gu[i] = None
-
-
-    @override
-    def pin_linears(self):
-        # As MLP.pin_linears, plus the fused gate/up MultiLinear: its pointer table holds raw
-        # device addresses of the pre-pin trellis tensors, which the prefill path would otherwise
-        # keep reading after those tensors are freed
-        super().pin_linears()
-        if self.device is None:
-            return
-        for i in range(self.num_slices):
-            if self.multi_gu[i] is not None:
-                self.multi_gu[i].unload()
-                self.multi_gu[i] = None
-        self.load_local(self.device, 0)
 
 
     @override
@@ -737,177 +454,17 @@ class GatedMLP(Module):
             d = None
 
             for s in r:
+                g = self.gates[s].forward(x, params)
+                u = self.ups[s].forward(x, params)
+                a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
+                self.activation_fn_call(g, u, a, self.act_limit)
+                d_ = self.downs[s].forward(a, params)
 
-                native_rows=native_projection_rows_supported([self.gates[s],self.ups[s],self.downs[s]],bsz*q_len)
-                if self.bc is not None and bsz * q_len <= MAX_BSZN and not self.has_lora() and native_rows:
-                    d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
-                    xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
-                    self.bc.run_bszN(xv, d.view(xv.shape))
-
-                elif self.multi_gu[s] is None or bsz * q_len > 32 or self.has_lora() or not native_rows:
-                    g = self.gates[s].forward(x, params)
-                    u = self.ups[s].forward(x, params)
-                    a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
-                    self.activation_fn_call(g, u, a, self.act_limit)
-                    d_ = self.downs[s].forward(a, params)
-
-                    if d is None: d = d_
-                    else: d += d_
-                    del d_
-
-                else:
-                    xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
-                    guh = torch.empty((2, bsz * q_len, dim), dtype = self.interm_dtype, device = x.device)
-                    gu = torch.empty((2, bsz * q_len, self.multi_gu[s].out_features), dtype = self.interm_dtype, device = x.device)
-                    ext.exl3_mgemm(
-                        xv,
-                        self.multi_gu[s].ptrs_trellis,
-                        gu,
-                        self.multi_gu[s].ptrs_suh,
-                        guh,
-                        self.multi_gu[s].ptrs_svh,
-                        None,
-                        None,
-                        self.multi_gu[s].K,
-                        -1,
-                        self.multi_gu[s].mcg,
-                        self.multi_gu[s].mul1,
-                        -1,
-                        -1,
-                        0,
-                        1, None, None)
-                    g = gu[0].view(bsz, q_len, self.multi_gu[s].out_features)
-                    u = gu[1].view(bsz, q_len, self.multi_gu[s].out_features)
-
-                    a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
-                    self.activation_fn_call(g, u, a, self.act_limit)
-                    d_ = self.downs[s].forward(a, params)
-
-                    if d is None: d = d_
-                    else: d += d_
-                    del d_
+                if d is None: d = d_
+                else: d += d_
+                del d_
 
             if self.tp_reduce:
                 self.tp_collect(params["backend"], d)
 
         return to2(d, out_dtype, self.out_dtype)
-
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        storage = 0
-        ims = min(self.intermediate_size, self.intermediate_split_size)
-        for g in self.gates: storage += g.storage_size()
-        for u in self.ups: storage += u.storage_size()
-        for d in self.downs: storage += d.storage_size()
-        overhead_d = self.hidden_size * (self.out_dtype or torch.half).itemsize
-        overhead_s = 2 * ims * (self.interm_dtype or torch.half).itemsize
-        if self.interm_dtype != torch.half:
-            overhead_s += ims * torch.half.itemsize
-        recons = max(
-            self.gates[0].recons_size(),
-            self.ups[0].recons_size(),
-            self.downs[0].recons_size()
-        )
-        slice = self.num_slices > 1
-        tpa = TPAllocation(
-            key = self.key,
-            channel_width = 1 if slice else 128,
-            channel_unit = "slices" if slice else "channels",
-            storage_per_device = 0,
-            storage_to_split = storage,
-            overhead_per_device = overhead_d,
-            overhead_to_split = overhead_s,
-            recons_temp = recons,
-            channels_to_split = self.num_slices if slice else self.ups[0].out_features // 128,
-            limit_key = "mlp"
-        )
-        return [tpa]
-
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        assert self.pad_to == 128, "Cannot export module for TP unless pad_to == 128."
-
-        def _export(child):
-            nonlocal producer
-            return child.tp_export(plan, producer) if child is not None else None
-
-        return {
-            "cls": GatedMLP,
-            "kwargs": {
-                "key": self.key,
-                "hidden_size": self.hidden_size,
-                "intermediate_size": self.intermediate_size,
-                "activation_fn": self.activation_fn,
-                "out_dtype": self.out_dtype,
-                "interm_dtype": self.interm_dtype,
-                "intermediate_split_size": self.intermediate_split_size,
-                "act_limit": self.act_limit
-            },
-            "gates": [_export(self.gates[i]) for i in range(self.num_slices)],
-            "ups": [_export(self.ups[i]) for i in range(self.num_slices)],
-            "downs": [_export(self.downs[i]) for i in range(self.num_slices)],
-            "device": self.device,
-        }
-
-
-    @staticmethod
-    def tp_import(local_context, exported, plan, **kwargs):
-        key = exported["kwargs"]["key"]
-        device = local_context["device"]
-        first, last, unit = plan[key]
-        num_slices = len(exported["gates"])
-
-        if first >= last:
-            num_slices = 0
-
-        def _import_i_split(name, i, split):
-            nonlocal exported, plan
-            return exported[name][i]["cls"].tp_import_split(local_context, exported[name][i], plan, split) \
-                if exported.get(name) else None
-
-        def _import_i(name, i):
-            nonlocal exported, plan
-            return exported[name][i]["cls"].tp_import(local_context, exported[name][i], plan) \
-                if exported.get(name) else None
-
-        if num_slices == 1:
-            assert unit == "channels"
-            gu_split = (True, first, last)
-            d_split = (False, first, last)
-            exported["kwargs"]["intermediate_size"] = last - first
-            module = GatedMLP(
-                config = None,
-                **exported["kwargs"],
-                gates = [_import_i_split("gates", 0, gu_split)],
-                ups = [_import_i_split("ups", 0, gu_split)],
-                downs = [_import_i_split("downs", 0, d_split)],
-            )
-
-        elif num_slices > 1:
-            assert unit == "slices"
-            module = GatedMLP(
-                config = None,
-                **exported["kwargs"],
-                gates = [_import_i("gates", i) for i in range(first, last)],
-                ups = [_import_i("ups", i) for i in range(first, last)],
-                downs = [_import_i("downs", i) for i in range(first, last)],
-            )
-
-        else:
-            module = GatedMLP(
-                config = None,
-                **exported["kwargs"],
-                gates = [],
-                ups = [],
-                downs = [],
-            )
-
-        module.device = device
-        if not kwargs.get("skip_reduction"):
-            module.tp_reduce = True
-            module.tp_owner = module.tp_single_owner(local_context, key)
-        for i in range(module.num_slices):
-            module.load_local(device, i)
-        torch.cuda.synchronize()
-        return module

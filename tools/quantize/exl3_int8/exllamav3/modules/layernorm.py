@@ -5,7 +5,6 @@ import torch.nn.functional as F
 from torch import nn
 from ..model.config import Config
 from . import Module
-from ..model.model_tp_alloc import TPAllocation
 
 class LayerNorm(Module):
 
@@ -108,65 +107,3 @@ class LayerNorm(Module):
             residual += x
             return residual
         return x
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        stc = self.config.stc
-        storage = sum(stc.get_tensor_sizes(self.key))
-        overhead = storage // 2 * (self.out_dtype or torch.half).itemsize
-        tpa = TPAllocation(
-            key = self.key,
-            storage_per_device = storage,
-            overhead_per_device = overhead,
-        )
-        return [tpa]
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        return {
-            "cls": LayerNorm,
-            "kwargs": {
-                "key": self.key,
-                "layernorm_eps": self.layernorm_eps,
-                "out_dtype": self.out_dtype,
-            },
-            "weight": producer.send(self.weight),
-            "bias": producer.send(self.bias),
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        module = LayerNorm(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-        w = consumer.recv(exported["weight"], cuda = True)
-        module.weight = nn.Parameter(w)
-        return module
-
-    @staticmethod
-    def tp_import_split(local_context, exported, plan, split):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        first, last = split
-        module = LayerNorm(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-
-        w = consumer.recv(exported["weight"], cuda = True)
-        if w.dim() == 2 and w.shape[0] > 1:
-            w = w[first : last, :]
-        module.weight = nn.Parameter(w.contiguous())
-
-        b = consumer.recv(exported["bias"], cuda = True)
-        if b is not None:
-            if b.dim() == 2 and b.shape[0] > 1:
-                b = b[first : last, :]
-            module.bias = nn.Parameter(b.contiguous())
-
-        return module

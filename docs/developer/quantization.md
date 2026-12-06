@@ -18,6 +18,8 @@ EXL3-INT8（mul24）および Ngram4 / Ngram5 のオフライン変換・検査�
 `tools/quantize/shelf_quantize.py`・`tools/quantize/ngram_quantize.py` として提供する
 （利用手順は [../user/quantize.md](../user/quantize.md) を参照）。
 
+EXL3-INT8 変換器は、各層のキャリブレーションで KV キャッシュを使わずに順伝播を行う。量子化済みの線形層を再評価するときはトレリスから重みを復元し、行列積を計算する。ROCm と CUDA の両拡張がこの経路を提供する。
+
 ## フォーマット
 
 - `QuantSpecId` / `ComputeSpecId` — 量子化仕様ID（`quantization/quantization_types.h`）。

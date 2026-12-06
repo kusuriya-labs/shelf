@@ -8,7 +8,6 @@ from .linear import Linear
 from .rmsnorm import RMSNorm
 from .ngram_embedding import NGramEmbedding
 from ..ext import exllamav3_ext as ext
-from ..model.model_tp_alloc import TPAllocation
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from ..model.config import Config
 from ..util.tensor import get_for_device
@@ -107,17 +106,6 @@ class PLELayerState:
     def unstash(self, slot, stashed, position: int = 0):
         self.conv_state[slot, :, :self.win].copy_(stashed[0])
         self.id_state[slot, :self.ctx].copy_(stashed[1])
-
-    def tp_export(self, plan):
-        return {
-            "cls": PLELayerState,
-            "args": {
-                "cache_id": self.cache_id,
-                "max_history": self.max_history,
-                "max_batch_size": self.max_batch_size,
-            }
-        }
-
 
 class PLELayer(Module):
 
@@ -269,115 +257,6 @@ class PLELayer(Module):
     # once by NGramEmbedding.tp_import; no rank other than the owner ever materializes it and
     # nothing of it passes through shared memory.
     _tp_submodules = ("ple_embedding", "key_proj", "value_proj", "norm_key", "norm_query", "norm_conv")
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        stc = self.config.stc
-        storage = self.key_proj.storage_size() + self.value_proj.storage_size()
-        for n in ("norm_key", "norm_query", "norm_conv"):
-            storage += sum(stc.get_tensor_sizes(getattr(self, n).key))
-        storage += sum(stc.get_tensor_sizes(f"{self.key}.conv1d"))
-        for rl in self.recurrent_layers:
-            storage += rl.storage_size()
-        hc_hidden = self.hc_mult * self.hidden_size
-        overhead = (2 * hc_hidden * torch.float.itemsize + hc_hidden * torch.half.itemsize
-                    + self.ple_embed_dim * torch.half.itemsize)
-        return [TPAllocation(
-            key = self.key,
-            channel_width = 1,
-            channel_unit = "layer",
-            storage_to_split = storage,
-            overhead_to_split = overhead,
-            channels_to_split = 1,
-            max_devices = 1,
-        )]
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        return {
-            "cls": PLELayer,
-            "kwargs": {
-                "key": self.key,
-                "layer_idx": self.layer_idx,
-                "hidden_size": self.hidden_size,
-                "hc_mult": self.hc_mult,
-                "ple_embed_dim": self.ple_embed_dim,
-                "ngram_size": self.ngram_size,
-                "heads_per_ngram": self.heads_per_ngram,
-                "eos_token_id": self.eos_token_id,
-                "conv_kernel_size": self.conv_kernel_size,
-                "rms_norm_eps": self.rms_norm_eps,
-                "out_dtype": self.out_dtype,
-                "mm_token_id": self.mm_token_id,
-            },
-            **{n: getattr(self, n).tp_export(plan, producer) for n in self._tp_submodules},
-            "conv_w": producer.send(self.conv_w),
-            "recurrent_layers": [rl.tp_export(plan) for rl in self.recurrent_layers],
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        key = exported["kwargs"]["key"]
-        # Fail closed BEFORE any payload is touched. The Engram table rides this import,
-        # so the placement must be provably one-owner: a missing global plan, a plan
-        # that splits or replicates the layer across ranks, or a per-device plan that
-        # contradicts the global view must all abort here, not silently load (or clone)
-        # the table. tp_single_owner returns None for every one of those cases, which
-        # downstream would only notice as a lost all_reduce/broadcast distinction - so
-        # validate the global plan explicitly and require exactly one owner rank.
-        gplan = local_context.get("plan")
-        devices = local_context.get("active_devices")
-        assert gplan is not None and devices is not None, \
-            f"PLELayer.tp_import({key}): worker context has no global plan / active_devices"
-        assert key in plan, \
-            f"PLELayer.tp_import({key}): no entry in this rank's plan slice"
-        first, last, unit = plan[key]
-        assert unit == "layer" and last - first in (0, 1), \
-            "PLE layers run whole on one device (allocation max_devices = 1)"
-        owners = []
-        for d in devices:
-            entry = gplan[d].get(key) if 0 <= d < len(gplan) else None
-            assert entry is not None, \
-                f"PLELayer.tp_import({key}): invalid global plan, rank {d} has no entry for {key}"
-            f0, l0, u0 = entry
-            assert u0 == "layer" and l0 - f0 in (0, 1), \
-                f"PLELayer.tp_import({key}): invalid global plan, rank {d} slice {entry}"
-            if l0 > f0:
-                owners.append(d)
-        assert len(owners) == 1, \
-            f"PLELayer.tp_import({key}): global plan places the layer on ranks {owners}; " \
-            "exactly one owner rank is required (allocation max_devices = 1)"
-        owner = owners[0]
-        # mp_model_append hands tp_import the gplan[device] slice, so production always
-        # arrives with a device-indexable rank; when it does, the per-device argument must
-        # agree with the global view and stub/owner placement must correspond to it.
-        dev_idx = device if isinstance(device, int) else getattr(device, "index", None)
-        if dev_idx is not None and 0 <= dev_idx < len(gplan):
-            assert plan.get(key) == gplan[dev_idx].get(key), \
-                f"PLELayer.tp_import({key}): per-device plan slice {plan.get(key)} disagrees " \
-                f"with the global entry {gplan[dev_idx].get(key)} for rank {dev_idx}"
-            assert (last > first) == (dev_idx == owner), \
-                f"PLELayer.tp_import({key}): rank {dev_idx} local slice ({first}, {last}) does " \
-                f"not correspond to the single global owner rank {owner}"
-        if last == first:
-            module = PLELayer(config = None, **exported["kwargs"], stub = True)
-            module.device = device
-            module.tp_owner = owner
-            return module
-        subs = {n: exported[n]["cls"].tp_import(local_context, exported[n], plan) for n in PLELayer._tp_submodules}
-        module = PLELayer(config = None, **exported["kwargs"], submodules = subs)
-        module.device = device
-        module.tp_owner = owner
-        module.conv_w = consumer.recv(exported["conv_w"], cuda = True).contiguous()
-        for rl in exported["recurrent_layers"]:
-            rli = rl["cls"](module, **rl["args"])
-            rli.alloc(device)
-            module.recurrent_layers.append(rli)
-            module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
-        torch.cuda.synchronize()
-        return module
 
     def _short_conv(self, x: torch.Tensor, conv_state: torch.Tensor | None):
         """

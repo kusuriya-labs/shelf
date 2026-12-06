@@ -3,7 +3,6 @@ import torch
 from torch import nn
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import to2
-from ...util import first_not_none
 
 class LinearFP16:
 
@@ -51,10 +50,7 @@ class LinearFP16:
             w.copy_(self.weight)
             self.weight = w
 
-        self.bc = ext.BC_LinearFP16(
-            self.weight,
-            self.bias,
-        )
+        self.bc = None
 
     def unload(self):
         pass
@@ -124,98 +120,6 @@ class LinearFP16:
         if self.bias is not None:
             self.bias = self.bias.to(self.swap_device)
         self.swap_device = None
-
-    def tp_export(self, plan, producer):
-        return {
-            "cls": LinearFP16,
-            "in_features": self.in_features,
-            "out_features": self.out_features,
-            "weight": producer.send(self.weight),
-            "bias": producer.send(self.bias),
-            "out_dtype": self.out_dtype,
-        }
-
-    @staticmethod
-    def tp_import_split(local_context, exported, plan, split, dbg = False):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        id_w = exported["weight"]
-        id_b = exported["bias"]
-
-        if split is not None:
-            split_out, first, last = split
-        else:
-            split_out, first, last = True, 0, exported["out_features"]
-
-        if split_out:
-            w = consumer.recv(id_w, cuda = True, slice_dim = 1, first = first, last = last)
-            b = consumer.recv(id_b, cuda = True, slice_dim = 0, first = first, last = last)
-            in_features = exported["in_features"]
-            out_features = last - first
-        else:
-            w = consumer.recv(id_w, cuda = True, slice_dim = 0, first = first, last = last)
-            b = consumer.recv(id_b, cuda = True) if (first == 0) else None
-            in_features = last - first
-            out_features = exported["out_features"]
-
-        module = LinearFP16(
-            in_features = in_features,
-            out_features = out_features,
-            weight = w,
-            bias = b,
-            full_in_features = in_features,
-            full_out_features = out_features,
-            first_in_feature = 0,
-            first_out_feature = 0,
-            out_dtype = exported["out_dtype"],
-        )
-        return module
-
-
-    @staticmethod
-    def tp_import_split_3(local_context, exported, plan, split_0, split_1, split_2, dbg = False):
-        return LinearFP16.tp_import_split_n(local_context, exported, plan, [split_0, split_1, split_2], dbg)
-
-
-    @staticmethod
-    def tp_import_split_n(local_context, exported, plan, splits, dbg = False):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        id_w = exported["weight"]
-        id_b = exported["bias"]
-
-        w_ = []
-        b_ = []
-        in_features = 0
-        out_features = 0
-
-        for split in splits:
-            assert split is not None
-            split_out, first, last = split
-            assert split_out
-            w = consumer.recv(id_w, cuda = True, slice_dim = 1, first = first, last = last)
-            b = consumer.recv(id_b, cuda = True, slice_dim = 0, first = first, last = last)
-            in_features = exported["in_features"]
-            out_features += last - first
-            w_.append(w)
-            b_.append(b)
-
-        w = torch.cat(w_, dim = 1)
-        b = torch.cat(b_, dim = 0) if b_[0] is not None else None
-
-        module = LinearFP16(
-            in_features = in_features,
-            out_features = out_features,
-            weight = w,
-            bias = b,
-            full_in_features = in_features,
-            full_out_features = out_features,
-            first_in_feature = 0,
-            first_out_feature = 0,
-            out_dtype = exported["out_dtype"],
-        )
-        return module
-
 
 class LinearFP16_torch:
 

@@ -14,7 +14,6 @@ from ..modules import (
     Linear,
     GatedDeltaNet,
     GatedMLP,
-    GDNState,
     ExpandStreams,
     GatedResidual,
     PLELayer,
@@ -22,7 +21,6 @@ from ..modules import (
 from ..modules.gated_rmsnorm import GatedRMSNorm
 from ..modules.qsa_indexer import QSAIndexer
 from ..modules.attn import prepare_for_attn
-from ..cache.recurrent_util import prepare_for_recurrence
 from .qwen3_5 import Qwen3_5VLMoeBaseConfig
 from .qwen4_exp_mtp import Qwen4ExpMTPModel
 
@@ -306,21 +304,12 @@ class Qwen4ExpModel(Model):
 
         self.calibration_all_experts = True
         self.caps.update({
-            # QSA attention layers run whole on one device (per-token block selection shared by
-            # all heads); PLE layers run whole on one rank, which broadcasts their output (and,
-            # with the Engram held in RAM, loads the n-gram table once on that rank only)
-            "supports_tp": True,
-            "recurrent_states": True,
-            "default_recurrent_checkpoint_interval": 2048,
             "linear_attn": True,
         })
-        self.recurrent_state_cls = GDNState
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
-        input_ids = prepare_for_attn(input_ids, params)
-        prepare_for_recurrence(input_ids, params, self)
-        return input_ids
+        return prepare_for_attn(input_ids, params)
 
     @override
     def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:

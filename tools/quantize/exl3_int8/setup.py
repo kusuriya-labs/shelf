@@ -41,7 +41,7 @@ if precompile and not torch:
     #
     # The usual cause is pip's build isolation: pyproject.toml's build-system
     # requirements cannot name a ROCm torch, so the isolated build env has none. Hence --no-build-isolation, which needs torch already installed in
-    # the target env (true by construction on ROCm -- see requirements_rocm.txt).
+    # the target env.
     _rocm_intended = (
         os.environ.get("EXL3_BACKEND", "").strip().lower() == "rocm"
         or os.path.isdir(os.environ.get("ROCM_PATH", "/opt/rocm"))
@@ -57,7 +57,6 @@ if precompile and not torch:
             "ROCm was detected on this machine. Install torch from the ROCm index\n"
             "first, then build against it:\n"
             "\n"
-            "    pip install -r requirements_rocm.txt\n"
             "    pip install --no-build-isolation .\n"
             "\n"
             "--no-build-isolation is required: pip otherwise builds in an isolated\n"
@@ -130,68 +129,13 @@ rocm_dir = os.path.join(sources_dir, "rocm")
 # ---------------------------------------------------------------------------
 # Source selection
 # ---------------------------------------------------------------------------
-# ROCm keeps every upstream .cu/.cpp unmodified -- the CUDA-isms are bridged by
-# rocm/hip_compat.hip.h (force-included) and rocm/cuda_shim/ (include-path
-# redirection), never by editing upstream sources. See rocm/README.md.
-#
-# ROCM_EXCLUDE lists upstream paths the ROCm build skips because they cannot
-# build or run correctly on RDNA as-is (inline PTX, CUDA IPC, a runtime bug, a
-# library name, an LDS assumption). Each entry needs a reason; an unexplained exclusion is a silently missing
-# feature.
 ROCM_EXCLUDE = (
-    # 8 files. Multi-GPU peer kernels built on CUDA IPC + inline PTX. No HIP port
-    # yet, so tensor-parallel is unavailable on ROCm.
-    "parallel/",
-    # 92 files. Per-bitwidth EXL3 GEMM / MoE / quantize instantiations that
-    # reach the inline PTX in ptx.cuh. ROCm replaces them with
-    # rocm/quant/comp_units_rdna/ (24 GEMM, 20 MoE, 8 quantize-tile units).
     "quant/comp_units/",
-    # Replaced by rocm/rope_rdna.hip, which differs by one line: `half2 x = {}`
-    # is ambiguous against HIP's assignment overloads. Same exported symbols.
     "rope.cu",
-
-    # --- sources with an _rdna sibling under rocm/ ---
-    #
-    # Each of these reaches inline PTX by *relative quoted* include (ptx.cuh
-    # directly, or codebook.cuh through exl3_dq.cuh), which -I cannot intercept,
-    # so they cannot be shimmed in place. The sibling is built instead and
-    # exports the same symbols. Excluding them is not optional: building both
-    # the upstream source and its sibling is a duplicate-symbol link failure.
-    #
-    # Keep in step with the exclusion regex in rocm_tools/hipcc_probe.sh --
-    # the two are the same statement written twice.
-    "quant/exl3_gemm.cu",        # -> rocm/quant/exl3_gemm_rdna.hip
-    "quant/exl3_gemv.cu",        # -> rocm/quant/exl3_gemv_rdna.hip
-    "quant/exl3_gemv_int8.cu",   # -> rocm/quant/exl3_gemv_int8_rdna.hip (disabled stub)
-    "quant/exl3_kernel_map.cu",  # -> rocm/quant/exl3_kernel_map_rdna.hip
-    "quant/reconstruct.cu",      # -> rocm/quant/reconstruct_rdna.hip
-    "quant/quantize.cu",         # -> rocm/quant/quantize_rdna.hip
-    "cpu/moe_handoff.cu",        # -> rocm/cpu/moe_handoff_rdna.hip
-    # Compiles and links unmodified, but READS SMEM_MAX (via exl3_moe_common.cuh's
-    # 90 KB default) to size the MoE launch, which fails on a 64 KB part.
-    "quant/exl3_moe.cu",         # -> rocm/quant/exl3_moe_rdna.hip
-    # dlopen's libcuda.so.1 by name to resolve the driver API used by the Triton
-    # attention kernels. Only the library name differs on ROCm; see the sibling.
-    "cuda_drv.cpp",              # -> rocm/cuda_drv_rdna.cpp
-    # HIP graph capture/replay corrupts BC decode across generator jobs and
-    # intermittently hangs at capture on ROCm 7.2.x (runtime-level, not this
-    # codebase -- see the sibling's header for the exclusion experiments). The
-    # sibling runs the BC step eagerly by default; EXL3_ROCM_HIP_GRAPHS=1
-    # restores capture for A/B against future ROCm stacks.
-    "graph.cu",                  # -> rocm/graph_rdna.hip
-    # v1.5.0: fp16-accumulator tensor-core GEMM (cp.async + mma.sync PTX). The
-    # stub sibling keeps hgemm_recon / hgemm_batched on hipBLAS.
-    "hgemm_f16acc.cu",           # -> rocm/hgemm_f16acc_rdna.hip (disabled stub)
-    # rocBLAS answers narrow fp16 products (BC_Attention's headwise gate: 1 x 3072 @ 3072 x 48,
-    # once per layer per token) with one 128x128 tile workgroup at ~50x their bandwidth bound,
-    # and hipBLASLt costs prefill. The sibling runs m <= 8, N <= 256 on its own split-K GEMV
-    # kernels (capture-safe, no allocations); everything else stays on rocBLAS. See its header.
-    "hgemm.cu",                  # -> rocm/hgemm_rdna.hip
-    # v1.5.0: fused decode-shaped MoE kernel built on exl3_gemv_kernel.cuh (PTX
-    # mma + cp.async). Not ported: the sibling stubs the entry points and
-    # rocm_py routes bsz <= MAX_BSZN MoE decode to the fused exl3_moe kernel
-    # instead. Its comp_units instances are already covered by "quant/comp_units/".
-    "quant/exl3_moe_coop.cu",    # -> rocm/quant/exl3_moe_coop_rdna.hip (disabled stub)
+    "quant/reconstruct.cu",
+    "quant/quantize.cu",
+    "hgemm_f16acc.cu",
+    "hgemm.cu",
 )
 
 def _collect_sources():
@@ -316,37 +260,6 @@ SUPPORTED_GPU_ARCHS = {
     "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200", "gfx1201",
 }
 
-# LDS (shared memory) per workgroup the EXL3 kernels may assume, per arch.
-#
-# The APUs and RDNA2 are the odd ones out: Strix / Strix Halo report
-# sharedMemPerBlock = 65536 (measured on gfx1151) and gfx1030 (V620/Navi 21)
-# has 64 KB LDS per workgroup, while the discrete RDNA3+ parts take upstream's
-# 90 KB. Getting this wrong is not a correctness bug --
-# exl3_rdna_smem_budget() clamps to the device's real sharedMemPerBlock at
-# runtime and shape admission uses the clamped value -- but too high a figure
-# costs a failed shape selection and too low costs the wider tiles.
-GPU_ARCH_SMEM = {
-    "gfx1030": 65536,         # RDNA 2, 64 KB LDS per workgroup
-    "gfx1100": 92160, "gfx1101": 92160, "gfx1102": 92160,
-    "gfx1150": 65536, "gfx1151": 65536,   # Strix / Strix Halo APUs
-    "gfx1200": 92160,
-    "gfx1201": 65536,         # R9700: measured 64 KB per workgroup
-}
-DEFAULT_ARCH_SMEM = 65536   # unknown arch: assume the smaller budget
-
-
-def _resolve_smem_max(archs):
-    """LDS budget for a build targeting `archs`.
-
-    A fat binary shares one shape table and one set of kernel instantiations
-    across every arch in it, so the budget has to satisfy the *smallest* target.
-    Empty list = hipcc auto-detect, where the targets are unknown at configure
-    time, so take the conservative value.
-    """
-    if not archs:
-        return DEFAULT_ARCH_SMEM
-    return min(GPU_ARCH_SMEM.get(a, DEFAULT_ARCH_SMEM) for a in archs)
-
 def _resolve_offload_archs():
     """Pin --offload-arch so hipcc does not try to build for every installed GPU."""
     if env := os.environ.get("PYTORCH_ROCM_ARCH") or os.environ.get("GPU_ARCHS"):
@@ -416,18 +329,10 @@ class HIPBuildExtension(build_ext):
         _check_rocm_version()
 
         archs = _resolve_offload_archs()
-        smem_max = _resolve_smem_max(archs)
         print(f"exllamav3: offload archs = {archs or '(hipcc auto-detect)'}")
-        print(f"exllamav3: LDS budget = {smem_max} bytes ({smem_max // 1024} KB)")
 
         defines = [
             "-DUSE_ROCM=1",
-            # Applied to BOTH compiler passes deliberately. This cannot be an
-            # arch macro: __gfx1151__ and friends exist only in the device pass,
-            # and the value is also needed by host code (shape admission, launch
-            # sizing), so an #if would give the two passes different budgets in
-            # one build. See EXL3_RDNA_SMEM_MAX in rocm/quant/exl3_kernel_map_rdna.hip.h.
-            f"-DEXL3_RDNA_SMEM_MAX={smem_max}",
             "-D__HIP_PLATFORM_AMD__=1",
             "-DHIPBLAS_V2",
             "-DHIPBLAS_USE_HIP_HALF",
@@ -442,27 +347,6 @@ class HIPBuildExtension(build_ext):
             "-DTORCH_API_INCLUDE_EXTENSION_H",
             f"-DTORCH_EXTENSION_NAME={ext.name}",
         ]
-
-        # MoE tile-K. Default (32, upstream's value) lives in
-        # rocm/quant/exl3_moe_shape_rdna.hip.h. Like EXL3_RDNA_SMEM_MAX it must
-        # reach BOTH passes: the device pass compiles the kernel with it, and the
-        # host pass derives blockDim from it, so a define that reached only one
-        # would produce a silently mismatched launch rather than a compile error.
-        #
-        # 16 forces the single-K path -- the tile geometry every RDNA GEMM shape is
-        # validated on. Split-K held two defects (both fixed 2026-08-07) that were
-        # invisible at TILEBLOCKS_K == 1, so this is the first bisect step if fused
-        # MoE output ever looks wrong again. It costs ~1.4-1.6x MoE throughput.
-        moe_tk = os.environ.get("EXL3_RDNA_MOE_TILESIZE_K", "").strip()
-        if moe_tk:
-            if moe_tk not in ("16", "32"):
-                raise SystemExit(
-                    f"EXL3_RDNA_MOE_TILESIZE_K must be 16 or 32, got {moe_tk!r}"
-                )
-            if moe_tk == "16":
-                print("exllamav3: MoE tile-K forced to 16 (single-K path, "
-                      "~1.4-1.6x slower MoE -- bisect setting)")
-            defines.append(f"-DEXL3_RDNA_MOE_TILESIZE_K={moe_tk}")
 
         # EXL3-INT8 "mul24" format: a build with EXL3_MUL1_MULT=0xDCD12D reads and writes it instead of mul1
         mul1_mult = os.environ.get("EXL3_MUL1_MULT", "").strip()
@@ -498,7 +382,6 @@ class HIPBuildExtension(build_ext):
         common = [
             "-fPIC", cxx_std,
             "-O0" if ext_debug else "-O3",
-            # attention.cu uses C++17-deprecated `register`; hipcc errors by default
             "-Wno-register",
             # Force-inject the compat layer ahead of every TU so upstream sources
             # need no #include edits.
@@ -506,8 +389,7 @@ class HIPBuildExtension(build_ext):
         ] + quiet
 
         arch_flags = [f"--offload-arch={a}" for a in archs]
-        # -fgpu-rdc: relocatable device code, required for cooperative launches
-        hip_flags = common + ["-fgpu-rdc"] + arch_flags
+        hip_flags = common + arch_flags
 
         cpp_sources = [s for s in ext.sources if s.endswith((".c", ".cpp"))]
         gpu_sources = [s for s in ext.sources if s.endswith((".cu", ".hip"))]
@@ -587,7 +469,7 @@ class HIPBuildExtension(build_ext):
 
         # Device linking must see the same targets as compilation. Otherwise
         # hipcc links only the visible GPU's image out of multi-arch objects.
-        cmd = ([hipcc, "-shared", "-fgpu-rdc", "--hip-link", *arch_flags, "-o", ext_path]
+        cmd = ([hipcc, "-shared", *arch_flags, "-o", ext_path]
                + objs + lib_args + link_libs + ["-fPIC"])
         print(f"[link] {ext_path}", flush=True)
         if verbose:
@@ -651,15 +533,6 @@ else:
     }
 
 # ---------------------------------------------------------------------------
-# Metadata and dependencies live in pyproject.toml (upstream since v1.5.0),
-# including torch>=2.6.0. On ROCm that requirement is satisfied by the
-# pre-installed ROCm wheel (see requirements_rocm.txt), and a torch-less ROCm
-# build stops above rather than letting pip resolve torch from PyPI (the CUDA
-# build). `exllamav3.rocm_py` is picked up by pyproject's package discovery on
-# both backends; it is pure Python whose first act is `if not is_rocm(): return`.
-# ---------------------------------------------------------------------------
-
-
 setup(
     verbose=verbose,
     **setup_kwargs,

@@ -21,57 +21,17 @@
 #include "quant/pack.cuh"
 #include "quant/reconstruct.cuh"
 #include "quant/hadamard.cuh"
-#include "quant/exl3_gemm.cuh"
-#include "quant/exl3_gemv.cuh"
-#include "quant/exl3_gemv_int8.cuh"
-#include "quant/exl3_igemm.cuh"
-#include "cpu/moe_mul1.h"
-#include "cpu/moe_handoff.h"
-#include "quant/exl3_kernel_map.cuh"
 #include "quant/util.cuh"
 #include "quant/exl3_devctx.cuh"
-#include "quant/exl3_moe.cuh"
-#include "quant/exl3_moe_coop.cuh"
-
-#include "generator/strings.h"
-#include "generator/sampling_basic.cuh"
-#include "generator/sampling_extra.cuh"
-#include "generator/gumbel.cuh"
-#include "generator/sampling_fused.cuh"
-#include "generator/rep_pen.cuh"
-#include "generator/dry.cuh"
-#include "moe_unswizzle.cuh"
-#include "generator/cache.cuh"
-
-#include "cache/q_cache.cuh"
 
 #include "histogram.cuh"
 
-#include "parallel/context.cuh"
-#include "parallel/broadcast.cuh"
-#include "parallel/barrier.cuh"
-#include "parallel/gather.cuh"
-#include "parallel/all_reduce.cuh"
-
-#include "libtorch/gated_delta_net.h"
-#include "libtorch/attention.h"
-#include "libtorch/mla_attention.h"
-#include "libtorch/linear.h"
-#include "libtorch/gated_rmsnorm.h"
-#include "libtorch/mlp.h"
-#include "libtorch/blocksparse_mlp.h"
-#include "libtorch/dsv4_compressor.h"
-#include "libtorch/dsv4_attn.h"
 #include "dsv4_compress.cuh"
 #include "dsv4_pool_quant.cuh"
 #include "dsa_topk.cuh"
 #include "hc_mix.cuh"
 #include "ple.cuh"
 #include "ngram.cuh"
-
-#include "attention.cuh"
-
-#include "sam.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
@@ -100,9 +60,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("routing_ds3_nogroup", &routing_ds3_nogroup, "routing_ds3_nogroup");
     m.def("routing_ds3_nogroup_logits", &routing_ds3_nogroup_logits, "routing_ds3_nogroup_logits");
     m.def("routing_sel_norm", &routing_sel_norm, "routing_sel_norm");
-    m.def("moe_split_map", &moe_split_map, "moe_split_map");
-    m.def("moe_split_issue", &moe_split_issue, "moe_split_issue");
-    m.def("moe_split_collect_add", &moe_split_collect_add, "moe_split_collect_add");
     m.def("dsv4_compress", &dsv4_compress, "dsv4_compress");
     m.def("dsv4_pool_quant_scatter", &dsv4_pool_quant_scatter, "dsv4_pool_quant_scatter");
     m.def("dsv4_ring_append", &dsv4_ring_append, "dsv4_ring_append");
@@ -125,17 +82,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("had_paley", &had_paley, "had_paley");
     m.def("had_paley2", &had_paley2, "had_paley2");
-
-    m.def("pg_init_context", &pg_init_context, "pg_init_context");
-    m.def("pg_broadcast", &pg_broadcast, "pg_broadcast");
-    m.def("pg_broadcast_ll", &pg_broadcast_ll, "pg_broadcast_ll");
-    m.def("pg_barrier", &pg_barrier, "pg_barrier");
-    m.def("pg_gather", &pg_gather, "pg_gather");
-    m.def("pg_gather_small", &pg_gather_small, "pg_gather_small");
-    m.def("pg_all_reduce", &pg_all_reduce, "pg_all_reduce");
-    m.def("pg_all_reduce_cpu", &pg_all_reduce_cpu, "pg_all_reduce_cpu");
-    m.def("run_cpu_reduce_jobs", &run_cpu_reduce_jobs, "run_cpu_reduce_jobs");
-    m.def("end_cpu_reduce_jobs", &end_cpu_reduce_jobs, "end_cpu_reduce_jobs");
 
     m.def("quantize_tiles",
             [](at::Tensor input_tiles, at::Tensor output_tiles, at::Tensor output_indices,
@@ -162,54 +108,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("reconstruct_slice", &reconstruct_slice, "reconstruct_slice");
     m.def("had_r_128", &had_r_128, "had_r_128");
     m.def("had_r_128_batch", &had_r_128_batch, "had_r_128_batch");
-    m.def("exl3_gemm", &exl3_gemm, "exl3_gemm");
-    m.def("exl3_gemv", &exl3_gemv, "exl3_gemv");
-#ifdef USE_ROCM
-    // The ROCm GEMV fused weighted epilogue accounts for position-preserving
-    // masked slots and skips their C rows in both fused and fallback reduces.
-    // Python keeps the experimental route on its old fallback when an older
-    // binary does not expose this capability.
-    m.def("exl3_mgemv_masked_reduce_supported", []() { return true; },
-          "exl3_mgemv_masked_reduce_supported");
-    m.attr("EXL3_MGEMV_MASKED_REDUCE_SUPPORTED") = py::bool_(true);
-#else
-    m.def("exl3_mgemv_masked_reduce_supported", []() { return false; },
-          "exl3_mgemv_masked_reduce_supported");
-    m.attr("EXL3_MGEMV_MASKED_REDUCE_SUPPORTED") = py::bool_(false);
-#endif
-    m.def("exl3_gemm_num_kernel_shapes", &exl3_gemm_num_kernel_shapes, "exl3_gemm_num_kernel_shapes");
-    m.def("exl3_gemm_shape_compat", &exl3_gemm_shape_compat, "exl3_gemm_shape_compat");
     m.def("g_get_cc", &g_get_cc, "g_get_cc");
     m.def("g_get_num_sms", &g_get_num_sms, "g_get_num_sms");
-    m.def("exl3_gemv_int8_max_k", &exl3_gemv_int8_max_k, "exl3_gemv_int8_max_k");
-    m.def("exl3_moe_cpu_make_layer", &exl3_moe_cpu_make_layer, "exl3_moe_cpu_make_layer");
-    m.def("exl3_moe_cpu_free_layer", &exl3_moe_cpu_free_layer, "exl3_moe_cpu_free_layer");
-    m.def("exl3_moe_cpu_forward", &exl3_moe_cpu_forward, "exl3_moe_cpu_forward",
-          py::call_guard<py::gil_scoped_release>());
-    m.def("exl3_moe_cpu_has_avx2", &exl3_moe_cpu_has_avx2, "exl3_moe_cpu_has_avx2");
-    m.def("exl3_moe_flag_write", &exl3_moe_flag_write, "exl3_moe_flag_write");
-    m.def("exl3_moe_flag_wait", &exl3_moe_flag_wait, "exl3_moe_flag_wait");
-    m.def("moe_unswizzle_trellis", &moe_unswizzle_trellis, "moe_unswizzle_trellis");
-    m.def("exl3_moe_cpu_set_memops", &exl3_moe_cpu_set_memops, "exl3_moe_cpu_set_memops");
-    m.def("exl3_moe_cpu_set_prof", &exl3_moe_cpu_set_prof, "exl3_moe_cpu_set_prof");
-    m.def("exl3_moe_cpu_pool_stress", &exl3_moe_cpu_pool_stress, "exl3_moe_cpu_pool_stress");
-    m.def("exl3_moe_cpu_worker_run", &exl3_moe_cpu_worker_run, "exl3_moe_cpu_worker_run",
-          py::call_guard<py::gil_scoped_release>());
-    m.def("exl3_moe_cpu_has_avx512_bw", &exl3_moe_cpu_has_avx512_bw, "exl3_moe_cpu_has_avx512_bw");
-    m.def("exl3_moe_cpu_has_avx512_vnni", &exl3_moe_cpu_has_avx512_vnni, "exl3_moe_cpu_has_avx512_vnni");
-    m.def("exl3_moe_cpu_has_avx512_vbmi", &exl3_moe_cpu_has_avx512_vbmi, "exl3_moe_cpu_has_avx512_vbmi");
-    m.def("exl3_mgemm", &exl3_mgemm, "exl3_mgemm",
-          py::arg("A"), py::arg("B"), py::arg("C"), py::arg("suh"), py::arg("A_had"), py::arg("svh"),
-          py::arg("indices"), py::arg("weights"), py::arg("K"), py::arg("force_shape_idx"), py::arg("mcg"),
-          py::arg("mul1"), py::arg("min_index"), py::arg("max_index"), py::arg("force_num_sms"),
-          py::arg("num_tokens") = 1, py::arg("size_n_list") = py::none(), py::arg("c_ptrs") = py::none(),
-          py::arg("n_stride_list") = py::none(), py::arg("had_src_list") = py::none(), py::arg("num_had_src") = 0);
+
     m.def("hgemm", &hgemm, "hgemm");
     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
     m.def("hgemm_exact_group", &hgemm_exact_group, "original-shape per-expert GEMMs");
     m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
-    m.def("igemm_recon", &igemm_recon, "igemm_recon");
-    m.def("igemm_batched", &igemm_batched, "igemm_batched");
     m.def("hgemm_f16acc", &hgemm_f16acc, "hgemm_f16acc");
     m.def("hgemm_f16acc_status", &hgemm_f16acc_status, "hgemm_f16acc_status");
     m.def("rope", &rope, "rope");
@@ -231,8 +136,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("gated_delta_net_fused_op", &gated_delta_net_fused_op, "gated_delta_net_fused_op");
     m.def("gated_delta_net_fused_op_2", &gated_delta_net_fused_op_2, "gated_delta_net_fused_op_2");
     m.def("cuda_recurrent_gated_delta_rule", &cuda_recurrent_gated_delta_rule, "cuda_recurrent_gated_delta_rule");
-    m.def("mamba2_dt_op", &mamba2_dt_op, "mamba2_dt_op");
-    m.def("cuda_recurrent_mamba2", &cuda_recurrent_mamba2, "cuda_recurrent_mamba2");
     m.def("cuda_causal_conv1d_update", &cuda_causal_conv1d_update, "cuda_causal_conv1d_update");
     m.def("gdn_ba_gemv", &gdn_ba_gemv, "gdn_ba_gemv");
     m.def("gdn_lowrank_gemv_f", [](const at::Tensor& x, const at::Tensor& w_t, at::Tensor& y)
@@ -244,61 +147,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         { kda_gate_op_gr(qkv, b, f, dt_bias, a_log, mixed_qkv, beta, g, lower_bound, beta_scale, nullptr); },
         "kda_gate_op");
 
-    py::class_<ConvRewindJob>(m, "ConvRewindJob")
-        .def(py::init<uintptr_t, uintptr_t, int, int, int>());
-    py::class_<StateRewindJob>(m, "StateRewindJob")
-        .def(py::init<uintptr_t, uintptr_t, int64_t>());
-    m.def("batched_conv_rewind", &batched_conv_rewind, py::arg("jobs"), py::arg("device_index"));
-    m.def("batched_state_rewind", &batched_state_rewind, py::arg("jobs"), py::arg("device_index"));
-
-    m.def("argmax_sample", &argmax_sample, "argmax_sample");
-    m.def("gumbel_sample", &gumbel_sample, "gumbel_sample");
-    m.def("gumbel_noise_f16", &gumbel_noise_f16, "gumbel_noise_f16");
-    m.def("gumbel_noise_f32", &gumbel_noise_f32, "gumbel_noise_f32");
-    m.def("gumbel_noise_log", &gumbel_noise_log, "gumbel_noise_log");
-    m.def("fused_sampler", &fused_sampler, "fused_sampler");
-    m.def("apply_logit_bitmask", &apply_logit_bitmask, "apply_logit_bitmask");
-    m.attr("FUSED_SAMPLER_MAX_BLOCKS") = FUSED_SAMPLER_MAX_BLOCKS;
-    m.attr("FUSED_SAMPLER_HIST_STRIDE") = FUSED_SAMPLER_HIST_STRIDE;
-    m.def("apply_rep_pens", &apply_rep_pens, "apply_rep_pens");
-    m.def("dry_penalty", &dry_penalty, "dry_penalty");
-    m.def("apply_pres_freq_pens", &apply_pres_freq_pens, "apply_pres_freq_pens");
-    m.def("adaptivep_gumbel_noise_f32", &adaptivep_gumbel_noise_f32, "adaptivep_gumbel_noise_f32");
-
-    m.def("cache_rotate", &cache_rotate, "cache_rotate");
-    m.def("dspark_write_rows", &dspark_write_rows, "dspark_write_rows");
-    m.def("paged_kv_cache_update", &paged_kv_cache_update, "paged_kv_cache_update");
-
-    m.def("partial_strings_match", &partial_strings_match, "partial_strings_match");
-    m.def("count_match_tensor", &count_match_tensor, "count_match_tensor");
-
-    m.def("quant_cache_cont", &quant_cache_cont, "quant_cache_cont");
-    m.def("dequant_cache_cont", &dequant_cache_cont, "dequant_cache_cont");
-    m.def("quant_cache_paged", &quant_cache_paged, "quant_cache_paged");
-    m.def("dequant_cache_paged", &dequant_cache_paged, "dequant_cache_paged");
-    m.def("dequant_cache_paged_window", &dequant_cache_paged_window, "dequant_cache_paged_window");
-
     m.def("count_inf_nan", &count_inf_nan, "count_inf_nan");
     m.def("histogram", &histogram, "histogram");
-
-    m.def("blocksparse_mlp_routing", &blocksparse_mlp_routing, "blocksparse_mlp_routing");
-    m.def("exl3_moe_max_concurrency", &exl3_moe_max_concurrency, "exl3_moe_max_concurrency");
-    m.def("exl3_moe", &exl3_moe, "exl3_moe");
-    m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
-    m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
-
-    m.def("bighead_attn", &bighead_attn, "bighead_attn");
-    m.def("bighead_attn_paged", &bighead_attn_paged, "bighead_attn_paged");
-    m.def("bighead_attn_workspace_size", &bighead_attn_workspace_size, "bighead_attn_workspace_size");
-
-    #include "libtorch/linear_bc.h"
-    #include "libtorch/gated_delta_net_bc.h"
-    #include "libtorch/attention_bc.h"
-    #include "libtorch/mla_attention_bc.h"
-    #include "libtorch/gated_rmsnorm_bc.h"
-    #include "libtorch/mlp_bc.h"
-    #include "libtorch/blocksparse_mlp_bc.h"
-    #include "libtorch/dsv4_compressor_bc.h"
-    #include "libtorch/dsv4_attn_bc.h"
-    #include "sam_bc.h"
 }

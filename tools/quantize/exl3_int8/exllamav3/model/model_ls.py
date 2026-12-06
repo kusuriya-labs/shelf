@@ -4,7 +4,6 @@ import os
 import torch
 
 from ..modules.attn import prepare_for_attn
-from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.memory import (
     set_memory_fraction_reserve,
     set_memory_fraction_use,
@@ -50,8 +49,6 @@ class Model_LSMixin(ABC):
                     # After the deferred fills have landed: linear weights move to pinned host
                     # memory (zero-copy aliases), everything else stays put
                     module.pin_linears()
-                for h in getattr(config, "moe_cpu_hosts", {}).values():
-                    h.commit_module(module.key)
                 progress.update(idx + 1)
 
 
@@ -90,25 +87,6 @@ class Model_LSMixin(ABC):
         # The measuring forwards below exist to observe VRAM allocation; modules with CPU-side
         # compute (CPU-offloaded experts) can skip the host work when they see this flag
         params["autosplit_measure"] = True
-
-        # Simulate cached/recurrent path while loading with cache
-        cl = [m for m in self if m.caps.get("kv_cache")]
-        if cl:
-            c0 = cl[0].cache_layers[0] if len(cl[0].cache_layers) else None
-            if c0:
-                cache = cache_weakrefs[c0.cache_id]()
-                params.update({
-                    "attn_mode": "flash_attn",
-                    "cache": cache,
-                    "past_len": 0,
-                    "batch_shape": (1, max_chunk_size),
-                })
-                prepare_for_attn(torch.zeros((1, max_chunk_size), dtype = torch.long), params)
-                rl = [m for m in self if m.caps.get("recurrent_cache")]
-                if rl:
-                    prepare_for_recurrence(None, params, self)
-
-        recurrent_states = params.get("recurrent_states")
 
         # Per device: the budget the memory fraction enforces, and the largest transient any
         # measuring forward has needed there. A module's forward only proves that ITS transient
@@ -241,11 +219,6 @@ class Model_LSMixin(ABC):
                         # Dereference extra dummy tensors
                         extra_dummy_out_states = None
 
-                        # We're good. For CPU-offloaded MoE layers, wait for the worker process
-                        # to finish loading this module's expert weights before advancing, so
-                        # load progress stays honest and rollbacks can't outrun the child
-                        for h in getattr(config, "moe_cpu_hosts", {}).values():
-                            h.commit_module(module.key)
                         fail = False
                         progress.update(idx + 1)
 
@@ -264,9 +237,6 @@ class Model_LSMixin(ABC):
                     if fail:
                         module.unload()
                         dummy_state = None
-                        if "recurrent_states" in params:
-                            for rs in params["recurrent_states"]:
-                                rs.reset()
 
                         free_mem()
                         current_device_i += 1
@@ -283,10 +253,6 @@ class Model_LSMixin(ABC):
             dummy_state = None
             unset_memory_fraction(touched_devices)
 
-        if recurrent_states is not None:
-            for rs in recurrent_states:
-                rs.free()
-
         config.stc.close()
         self.active_devices = active_devices
 
@@ -300,8 +266,6 @@ class Model_LSMixin(ABC):
         x: torch.Tensor,
         params: dict,
     ):
-        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
-            h.begin_pass()
         for module, instance, idx in self.fwd_modules:
             params["layer_instance"] = instance
             pf = (idx, instance) == self.last_kv_module_idx_instance
@@ -319,8 +283,6 @@ class Model_LSMixin(ABC):
         x: torch.Tensor,
         params: dict,
     ):
-        for h in getattr(self.config, "moe_cpu_hosts", {}).values():
-            h.begin_pass()
         for module, instance, idx in self.fwd_modules:
             params["layer_instance"] = instance
             if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):

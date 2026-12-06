@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "exllamav3"
-description = "Experimental EXL3 inference and quantization engine for ROCm"
+description = "Shelf EXL3-INT8 quantizer for ROCm and CUDA"
 dynamic = ["version"]
 readme = "PROVENANCE.md"
 requires-python = ">=3.10.11"
@@ -26,9 +26,8 @@ dependencies = [
     "ninja",
     "pillow",
     "pyyaml",
-    "marisa_trie",
     "pydantic",
-    "llguidance>=1.7.0",
+    "marisa_trie",
     "triton-windows; platform_system == 'Windows'",
 ]
 
@@ -39,30 +38,6 @@ Issues = "https://github.com/jyohukuchan/rocm_exl3_forme/issues"
 Upstream = "https://github.com/turboderp-org/exllamav3"
 
 [project.optional-dependencies]
-diffusion = [
-    "diffusers @ git+https://github.com/huggingface/diffusers.git@b800f828f3951c4d206e154411bcbfa693cd322e",
-    "transformers==5.17.0",
-    "accelerate==1.15.0",
-]
-eval = [
-    "transformers>=4.50.0",
-    "datasets",
-    "gguf>=0.14.0",
-    "llama-cpp-python",
-    "human_eval==1.0.3",
-    "matplotlib>=3.10.0",
-    "numpy>=2.0.0",
-    "pandas>=2.2.0",
-    "seaborn>=0.13.2",
-    "tabulate",
-]
-examples = [
-    "blessed",
-    "prompt_toolkit",
-    "pyperclip",
-    "requests",
-    "pydantic",
-]
 cu124 = [
     "torch>=2.6.0",
 ]

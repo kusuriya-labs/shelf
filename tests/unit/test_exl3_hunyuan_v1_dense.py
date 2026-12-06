@@ -91,20 +91,17 @@ def _install_stubs():
 
 @pytest.fixture(scope='module', autouse=True)
 def _exl3_env():
-    global Config, Model, Cache, ShardManager, plan_shards, build_bc_attn, RopeSettings, RopeStyle, RoPE, _validator
+    global Config, Model, ShardManager, plan_shards, RopeSettings, RopeStyle, RoPE, _validator
     restores, old_path, old_backend = _install_stubs()
     try:
-        from exllamav3 import Config as _Config, Model as _Model, Cache as _Cache
+        from exllamav3 import Config as _Config, Model as _Model
         from exllamav3.conversion.low_disk import ShardManager as _ShardManager, plan_shards as _plan_shards
-        from exllamav3.modules.attention_fn.bc_attn import build_bc_attn as _build_bc_attn
         from exllamav3.util.rope import RopeSettings as _RopeSettings, RopeStyle as _RopeStyle, RoPE as _RoPE
 
         Config = _Config
         Model = _Model
-        Cache = _Cache
         ShardManager = _ShardManager
         plan_shards = _plan_shards
-        build_bc_attn = _build_bc_attn
         RopeSettings = _RopeSettings
         RopeStyle = _RopeStyle
         RoPE = _RoPE
@@ -433,6 +430,34 @@ def test_ntk_alpha_rope_cpu():
     torch.testing.assert_close(exl_k, ref_k, rtol=1e-3, atol=1e-3)
 
 
+def test_incomplete_row_block_metadata_is_rejected():
+    from exllamav3.modules.quant.exl3 import LinearEXL3
+
+    with pytest.raises(ValueError, match="行ブロック表"):
+        LinearEXL3(None, 128, 128, suh=torch.ones(128, dtype=torch.half),
+                   svh=torch.ones(128, dtype=torch.half), trellis=torch.zeros(2560, dtype=torch.int16),
+                   rowblk_rates=torch.tensor([5], dtype=torch.uint8))
+
+
+def test_sliding_attention_cacheless_calibration(monkeypatch):
+    from exllamav3.modules import sliding_attn
+
+    identity = types.SimpleNamespace(forward=lambda x, params: x)
+    layer = sliding_attn.SlidingAttention(
+        None, "attention", 0, 16, 16, 1, 1, None, sliding_window=2,
+        q_proj=identity, k_proj=identity, v_proj=identity, o_proj=identity,
+    )
+    x = torch.arange(48, dtype=torch.float16).reshape(1, 3, 16)
+    def prefill(q, *cache_args, k_new, v_new, window_size, causal, **kwargs):
+        assert all(arg is None for arg in cache_args)
+        assert window_size == (2, 2) and causal
+        torch.testing.assert_close(k_new, q)
+        return v_new
+
+    monkeypatch.setattr(sliding_attn, "paged_attn_triton_prefill", prefill)
+    torch.testing.assert_close(layer.forward(x, {"attn_mode": "flash_attn_nc"}), x)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='GPU が必要です')
 def test_post_rope_qk_norm_and_forward_match_transformers(tmp_path):
     transformers_cfg_mod = pytest.importorskip('transformers.models.hunyuan_v1_dense.configuration_hunyuan_v1_dense')
@@ -472,7 +497,6 @@ def test_post_rope_qk_norm_and_forward_match_transformers(tmp_path):
 
     exl_config = Config.from_directory(str(model_dir))
     exl_model = Model.from_config(exl_config)
-    cache = Cache(exl_model, max_num_tokens=256)
     exl_model.load(device='cuda:0')
     try:
         for block in exl_model.modules[1:-2]:
@@ -490,27 +514,6 @@ def test_post_rope_qk_norm_and_forward_match_transformers(tmp_path):
         torch.testing.assert_close(exl_out_nc, hf_out, rtol=2e-2, atol=2e-2)
         cos_sim = torch.nn.functional.cosine_similarity(exl_out_nc.flatten(), hf_out.flatten(), dim=0).item()
         assert cos_sim > 0.9999
-
-        for block in exl_model.modules[1:-2]:
-            layer = cache.layers[block.attn.layer_idx, 0]
-            assert build_bc_attn(block.attn, layer) is None
-
-        logits_prefill = exl_model.forward(
-            input_ids[:, :4],
-            {'attn_mode': 'flash_attn', 'cache': cache, 'batch_shape': (1, 256), 'past_len': 0},
-        ).cpu().float()[..., :300]
-        logits_step1 = exl_model.forward(
-            input_ids[:, 4:5],
-            {'attn_mode': 'flash_attn', 'cache': cache, 'batch_shape': (1, 256), 'past_len': 4},
-        ).cpu().float()[..., :300]
-        logits_step2 = exl_model.forward(
-            input_ids[:, 5:6],
-            {'attn_mode': 'flash_attn', 'cache': cache, 'batch_shape': (1, 256), 'past_len': 5},
-        ).cpu().float()[..., :300]
-        exl_out_cached = torch.cat([logits_prefill, logits_step1, logits_step2], dim=1)
-        torch.testing.assert_close(exl_out_cached, hf_out, rtol=2e-2, atol=2e-2)
-        cos_sim_cached = torch.nn.functional.cosine_similarity(exl_out_cached.flatten(), hf_out.flatten(), dim=0).item()
-        assert cos_sim_cached > 0.9999
 
         attn0 = exl_model.modules[1].attn
         attn0.post_rope_norm = False
@@ -568,20 +571,12 @@ def test_quantize_and_validate_hunyuan_dense(tmp_path, low_disk):
 
     q_cfg = Config.from_directory(str(out_dir))
     q_model = Model.from_config(q_cfg)
-    cache = Cache(q_model, max_num_tokens=256)
     q_model.load(device='cuda:0')
     try:
         input_ids = torch.tensor([[1, 10, 20, 30]], dtype=torch.long)
         logits_nc = q_model.forward(input_ids, {'attn_mode': 'flash_attn_nc'})
         assert logits_nc.shape == (1, 4, 384)
         assert torch.isfinite(logits_nc[..., :300]).all()
-
-        logits_cached = q_model.forward(
-            input_ids,
-            {'attn_mode': 'flash_attn', 'cache': cache, 'batch_shape': (1, 256), 'past_len': 0},
-        )
-        assert logits_cached.shape == (1, 4, 384)
-        assert torch.isfinite(logits_cached[..., :300]).all()
     finally:
         q_model.unload()
 

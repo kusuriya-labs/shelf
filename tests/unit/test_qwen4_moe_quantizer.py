@@ -306,6 +306,23 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             tok = self.Tokenizer.from_config(config)
             self.assertEqual(tok.eos_token_id, 248044)
 
+    def test_single_calibration_row_visits_every_expert(self):
+        from exllamav3.modules.block_sparse_mlp_routing import routing_std, routing_dots
+
+        cfg = types.SimpleNamespace(
+            gate_tensor=torch.eye(3), num_experts=3, expert_map=None,
+            per_expert_scale=None, e_score_correction_bias=None, routed_scaling_factor=1.0,
+        )
+        row = torch.tensor([[1., 2., 3.]])
+        params = {"activate_all_experts": True}
+        for route in (routing_std, routing_dots):
+            with self.subTest(route=route.__name__):
+                experts, weights = route(1, cfg, row, params)
+                batch_experts, batch_weights = route(2, cfg, row.repeat(2, 1), params)
+                torch.testing.assert_close(experts, torch.tensor([[0, 1, 2]]))
+                torch.testing.assert_close(experts, batch_experts[:1])
+                torch.testing.assert_close(weights, batch_weights[:1])
+
     def test_ngram_codec_row_dim_128_and_160(self):
         from exllamav3.modules.quant.exl3_lib.ngram_codec import MUL1
         self.assertEqual(MUL1, 0x00DCD12D)

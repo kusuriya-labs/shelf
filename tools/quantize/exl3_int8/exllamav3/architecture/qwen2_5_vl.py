@@ -26,7 +26,6 @@ import os, json
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .qwen2 import Qwen2Model
-    from .hcxvisionv2 import HCXVisionV2Config
 
 
 class Qwen2_5VLConfig(Config):
@@ -175,7 +174,7 @@ class Qwen2_5VLVisionModel(Model):
 
     def __init__(
         self,
-        config: Qwen2_5VLConfig | HCXVisionV2Config,
+        config: Qwen2_5VLConfig,
         key_prefix = "visual",
         mm_prefix = None,
         **kwargs

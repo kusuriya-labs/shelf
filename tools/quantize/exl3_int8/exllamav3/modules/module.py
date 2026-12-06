@@ -6,7 +6,6 @@ import os
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ..model.config import Config
-from ..model.model_tp_alloc import TPAllocation
 from functools import cached_property
 
 # Use host bounce when moving state from device to device in layer split
@@ -163,26 +162,6 @@ class Module(ABC):
 
     def get_name(self):
         return self.__class__.__name__
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        tpa_list = []
-        for m in self.modules:
-            tpa_list += m.make_tp_allocation(options)
-        return tpa_list
-
-    def tp_export(self, plan, producer):
-        """
-        Create serializable (dict) collection of module parameters and shared weights to pass to child process.
-        """
-        raise NotImplementedError()
-
-    @staticmethod
-    def tp_import(local_context, plan, loaded):
-        """
-        Reconstruct module in child process from exported parameters and shared weights, sliced as necessary for
-        TP according to plan.
-        """
-        raise NotImplementedError()
 
     @cached_property
     def _all_cache_modules(self) -> list[Module]:

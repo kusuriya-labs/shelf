@@ -6,7 +6,6 @@ from ...model.config import Config
 from ...modules import Module, Linear, LayerNorm
 from ...util.tensor import to2
 from typing_extensions import override
-from ...model.model_tp_alloc import TPAllocation
 import torch.nn.functional as F
 
 
@@ -169,31 +168,6 @@ class DeepstackEmbed(Module):
         x += t
 
         return x
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        return []
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        return {
-            "cls": DeepstackEmbed,
-            "kwargs": {
-                "key": self.key,
-                "deepstack_index": self.deepstack_index,
-            },
-            "device": self.device
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        module = DeepstackEmbed(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = exported["device"]
-        return module
-
 
 class Qwen3VLVisionPatchMerger(Module):
 

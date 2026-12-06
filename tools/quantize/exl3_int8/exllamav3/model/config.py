@@ -1,54 +1,13 @@
 from __future__ import annotations
 from abc import ABC
 import os, json
-from dataclasses import dataclass
 from ..util.rope import RopeSettings, RopeStyle
 from ..loader import SafetensorsCollection
 from ..util.file import read_dict, no_value, no_default
 import uuid
 
-@dataclass
 class InferParams:
-    """
-    Runtime inference parameters. Configure before loading model/modules
-    """
-
-    # Avoid reconstruct path during GEMM. Forces use of low-bsz GEMM/GEMV kernels. Also disables MGEMM path
-    no_reconstruct: bool = False
-
-    # Bitrate threshold for enabling MGEMM
-    mgemm_K_threshold: int = 0
-
-    # Width threshold for enabling MGEMM regardless of bitrate
-    mgemm_n_threshold: int = 0
-
     def __init__(self):
-        # With the int8 GEMV mode (on by default), separate int8 GEMV calls beat the fused MGEMM
-        # only when a single matrix is wide enough to fill the GPU on its own (and K is within the
-        # int8 gate); narrow same-input pairs stay fused, where batching is what restores
-        # utilization. Only pairs the int8 path can take (mul1 codebook) are ever unfused
-        if int(os.environ.get("EXL3_INT8_GEMV", 2)) > 0:
-            self.mgemm_K_threshold = int(os.environ.get("EXL3_MGEMM_K_THRESHOLD", 6))
-            self.mgemm_n_threshold = int(os.environ.get("EXL3_MGEMM_N_THRESHOLD", 8192))
-        self.mgemm_K_env = "EXL3_MGEMM_K_THRESHOLD" in os.environ
-        # Experimental: run the routed experts of the first N block-sparse MoE layers on the CPU
-        # (weights in system RAM). Layer-split mode only. Budgets and counters are per component
-        # ("text" for the main model; other components, e.g. an MTP head sharing this config, use
-        # the draft budget), and each component gets its own worker process so late-loading
-        # components never race an already-started worker
-        self.moe_cpu_offload = int(os.environ.get("EXL3_MOE_CPU_OFFLOAD", 0))
-        self.draft_moe_cpu_offload = 0
-        self.moe_cpu_offload_assigned = {}
-        # Experimental: per-layer expert split — run the TAIL N routed experts of every
-        # eligible block-sparse MoE layer on the CPU worker instead of whole layers, so the
-        # CPU GEMMs overlap each layer's own GPU expert compute. Mutually exclusive with
-        # moe_cpu_offload. Layer-split mode only; requires mul1-codebook experts
-        self.moe_cpu_split = int(os.environ.get("EXL3_MOE_CPU_SPLIT", 0))
-        self.moe_cpu_component = "text"
-        # Worker thread count per component; None defers to EXL3_MOE_CPU_THREADS, then cpu_count/2
-        # (see moe_cpu_host.MoeCpuTuning)
-        self.moe_cpu_threads = None
-        self.draft_moe_cpu_threads = None
         # Store the vision component's linear-layer weights (fp16 weight or EXL3 trellis) in
         # pinned host memory instead of VRAM, computing straight from a zero-copy device alias.
         # Set before loading the vision component
@@ -57,25 +16,6 @@ class InferParams:
         # per-forward row gathers instead of loading the whole table into system RAM (tens of
         # GB). Set before loading the model
         self.ngram_stream_from_disk = os.environ.get("EXL3_NGRAM_STREAM", "1") != "0"
-
-    def use_mgemm(self, K: int, out_features: int, mul1: bool = False, device = None) -> bool:
-        # Unfusing only pays when the separate GEMV calls can actually take the int8 path, which
-        # requires the mul1 codebook; other tensors always keep the fused MGEMM
-        if not mul1:
-            return True
-        # Fuse when K is at/above the bitrate threshold (int8 GEMV can't take those anyway) or the
-        # matrices are too narrow for separate GEMV calls to fill the GPU. The default threshold
-        # follows the int8 kernel's per-arch K cap (Hopper takes K = 6 as well, issue #242), unless
-        # EXL3_MGEMM_K_THRESHOLD pins it explicitly
-        K_thr = self.mgemm_K_threshold
-        if K_thr and not self.mgemm_K_env and device is not None:
-            import torch
-            device = torch.device(device)
-            if device.type == "cuda" and device.index is not None:
-                from ..ext import exllamav3_ext as ext
-                K_thr = ext.exl3_gemv_int8_max_k(device.index) + 1
-        return K >= K_thr or (self.mgemm_n_threshold > 0 and out_features < self.mgemm_n_threshold)
-
 
 class NullConfig:
     def __init__(self):

@@ -96,32 +96,6 @@ class QSAIndexer(Module):
     def storage_size(self):
         return self.index_qk_proj.storage_size()
 
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        return {
-            "cls": QSAIndexer,
-            "kwargs": {
-                "key": self.key,
-                "hidden_size": self.hidden_size,
-                "n_heads": self.n_heads,
-                "kv_heads": self.kv_heads,
-                "head_dim": self.head_dim,
-                "token_budget": self.token_budget_,
-                "compress_ratio": self.compress_ratio,
-                "rms_norm_eps": self.rms_norm_eps,
-            },
-            **{n: getattr(self, n).tp_export(plan, producer) for n in self._tp_submodules},
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        # Submodule keys are not in the plan: whole (unsplit) imports
-        subs = {n: exported[n]["cls"].tp_import(local_context, exported[n], plan) for n in QSAIndexer._tp_submodules}
-        module = QSAIndexer(config = None, **exported["kwargs"], submodules = subs)
-        module.device = local_context["device"]
-        return module
-
     @override
     def optimizer_targets(self):
         return self.index_qk_proj.optimizer_targets()
@@ -711,13 +685,11 @@ class QSAIndexer(Module):
         update_planes. Returns (bsz, seq, num_q_heads, head_dim) fp16.
         """
         from .attention_fn.qsa_triton import qsa_sparse_attend_rows
-        from ..cache.quant import CacheLayer_quant
         bsz, seq = q.shape[:2]
         indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
         bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
             .reshape(bsz * seq, -1).contiguous()
-        if isinstance(layer, CacheLayer_quant):
-            # Packed pages, dequantized online by the gather kernel
+        if hasattr(layer, "get_qkv"):
             qk, sk, qv, sv, kb, vb = layer.get_qkv()
             k_arg, v_arg, qc, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]
         else:

@@ -110,7 +110,7 @@ python tools/quantize/shelf_quantize.py quantize-qwen4-hc --model /path/to/qwen4
 
 ### CUDA 環境での変換と交互幅変換
 
-`tools/quantize/shelf_quantize.py` 同梱の `tools/quantize/exl3_int8` は、`sm_75`（T4）を含む NVIDIA CUDA GPU でも `turing_fallback.cuh`、Turing 向け Viterbi / Attention / GDN (`fla`) 互換経路によりネイティブ CUDA C++（`exllamav3_ext`）で整数幅・交互半ビット幅とも直接ビルド・変換できる（Triton フォールバックは無効）。
+`tools/quantize/shelf_quantize.py` 同梱の `tools/quantize/exl3_int8` は、`sm_75`（T4）を含む NVIDIA CUDA GPU でも Turing 向け Viterbi / Attention / GDN (`fla`) 互換経路によりネイティブ CUDA C++（`exllamav3_ext`）で整数幅・交互半ビット幅とも直接ビルド・変換できる（Triton フォールバックは無効）。
 
 ```bash
 python tools/quantize/shelf_quantize.py build-ext --backend cuda

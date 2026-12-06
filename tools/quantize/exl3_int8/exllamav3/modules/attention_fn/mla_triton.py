@@ -70,47 +70,6 @@ import triton.language as tl
 from .triton_paged import _qc_load_kt, _qc_load_v, _rot_h32
 
 @triton.jit(do_not_specialize = ["append_len", "num_pages_per_seq"])
-def _mla_kv_quant_scatter_kernel(
-    tmp_q,               # (rows, N_G * BITS) int32, packed by quant_cache_cont
-    tmp_s,               # (rows, N_G) fp16 group scales
-    kpe_new,             # (rows, D_r) fp16
-    qk,                  # (pages, page_size, N_G * BITS) int32
-    sk,                  # (pages, page_size, N_G) fp16
-    kpe_cache,           # (pages, page_size, 1, D_r) fp16
-    block_table,
-    cache_seqlens,
-    num_pages_per_seq,
-    append_len,          # runtime: chunk lengths vary freely without recompiling
-    page_size: tl.constexpr,
-    W_TOT: tl.constexpr,     # N_G * BITS packed words per row
-    W_PAD: tl.constexpr,     # next pow2 (tl.arange needs it; W_TOT = 48/80/96/112 for odd widths)
-    N_G: tl.constexpr,
-    D_r: tl.constexpr,
-):
-    """Scatter contiguously quantized latent rows plus their fp16 rope keys into the paged
-    cache. Quantization itself runs in the CUDA kernel (same packed format as the MHA cache);
-    this only places the rows."""
-    row = tl.program_id(0)
-    batch = row // append_len
-    pos = row - batch * append_len
-
-    abs_pos = tl.load(cache_seqlens + batch) + pos
-    page = abs_pos // page_size
-    page_off = abs_pos - page * page_size
-    phys = tl.load(block_table + batch * num_pages_per_seq + page)
-    tok = phys * page_size + page_off
-
-    w = tl.arange(0, W_PAD)
-    mask_w = w < W_TOT
-    tl.store(qk + tok * W_TOT + w, tl.load(tmp_q + row * W_TOT + w, mask = mask_w), mask = mask_w)
-    g = tl.arange(0, N_G)
-    tl.store(sk + tok * N_G + g, tl.load(tmp_s + row * N_G + g))
-    if D_r > 0:
-        r = tl.arange(0, D_r)
-        tl.store(kpe_cache + tok * D_r + r, tl.load(kpe_new + row * D_r + r))
-
-
-@triton.jit(do_not_specialize = ["append_len", "num_pages_per_seq"])
 def _mla_kv_update_kernel(
     ckv_new,             # (bsz, len, D_c)
     kpe_new,             # (bsz, len, D_r)
@@ -827,50 +786,6 @@ def mla_plane_append(
             num_warps = 2, num_stages = 2,
         )
     _dbg_sync("mla_plane_append", rows_new.device)
-
-
-def mla_kv_quant_append(
-    ckv_new: torch.Tensor,      # (bsz, length, D_c) fp16
-    kpe_new: torch.Tensor,      # (bsz, length, D_r) fp16
-    qk: torch.Tensor,           # (pages, page_size, D_c // 32 * bits) int32
-    sk: torch.Tensor,           # (pages, page_size, D_c // 32) fp16
-    kpe_cache: torch.Tensor,    # (pages, page_size, 1, D_r) fp16
-    block_table: torch.Tensor,
-    cache_seqlens: torch.Tensor,
-    bits: int,
-    scratch: dict | None = None,
-):
-    """Quantize new latent rows straight into the paged cache and copy their rope keys.
-
-    The quantization runs through the same CUDA kernel as the MHA quantized cache
-    (quant_cache_cont: H32 rotation, absmax midpoint grid, bit-plane packing), into contiguous
-    row temporaries that a small Triton kernel then scatters to pages. That keeps the packed
-    format bit-identical to CacheLayer_quant's, so the shared plane loaders read it as-is."""
-    from ...ext import exllamav3_ext as ext
-    bsz, length, D_c = ckv_new.shape
-    D_r = kpe_new.shape[-1]
-    page_size = qk.shape[1]
-    if length == 0:
-        return
-    rows = bsz * length
-    groups = D_c // 32
-    w_tot = groups * bits
-
-    tmp_q = g_tensor_cache.get(ckv_new.device, (rows, w_tot), torch.int, "mla_qtmp")
-    tmp_s = g_tensor_cache.get(ckv_new.device, (rows, groups), torch.half, "mla_stmp")
-
-    _dbg_sync(f"upstream-of-append rows={rows} (not an MLA kernel)", ckv_new.device)
-    ext.quant_cache_cont(ckv_new.reshape(rows, D_c).contiguous(), tmp_q, tmp_s, 0.0)
-    _dbg_sync(f"quant_cache_cont rows={rows} bits={bits}", ckv_new.device)
-    with torch.cuda.device(ckv_new.device):
-        _mla_kv_quant_scatter_kernel[(rows,)](
-            tmp_q, tmp_s, kpe_new.reshape(rows, D_r).contiguous(),
-            qk, sk, kpe_cache, block_table, cache_seqlens,
-            block_table.shape[1], length, page_size,
-            w_tot, triton.next_power_of_2(w_tot), groups, D_r,
-            num_warps = 2, num_stages = 2,
-        )
-    _dbg_sync("mla_kv_quant_scatter", ckv_new.device)
 
 
 def mla_attn_triton_decode(

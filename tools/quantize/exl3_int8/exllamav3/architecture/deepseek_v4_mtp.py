@@ -4,7 +4,6 @@ import torch
 
 import weakref
 
-from ..cache import Cache
 from ..model.model import Model
 from ..modules import RMSNorm, Linear, Embedding, GatedMLP, BlockSparseMLP, TransformerBlock, \
     HyperConnection, HyperHead
@@ -277,31 +276,6 @@ class DeepseekV4MTPModel(Model):
                 params["dspark_prenorm"] = x.clone()    # confidence input is PRE-norm
             x = m.forward(x, params)
         return x
-
-
-    def update_kv_from_target(
-        self,
-        target_hidden: list,
-        cache: Cache,
-        params: dict,
-        lengths: list[int] = None,
-    ):
-        """Write main-kv rows for freshly accepted/prefilled target positions: concat the
-        trunk tap states, project through main_proj/main_norm once, then per block derive
-        and store that block's kv rows (paged, aligned with the target block tables)."""
-        if lengths is not None:
-            max_length = max(lengths)
-            target_hidden = [t[:, :max_length] for t in target_hidden]
-        device = self.input_layer.main_proj.device
-        for i in range(len(target_hidden)):
-            target_hidden[i] = to_device(target_hidden[i], device)
-        th = torch.cat(target_hidden, dim = -1)
-        params = dict(params)
-        params["cache"] = cache
-        params["dspark_main_x"] = self.input_layer.project_taps(th, {})
-        for attn in self.attn_modules:
-            mx = get_for_device(params, "dspark_main_x", attn.device)
-            attn.update_kv_rows(mx, params)
 
 
     def sample_from_state(self, state: torch.Tensor, params: dict) -> torch.Tensor:

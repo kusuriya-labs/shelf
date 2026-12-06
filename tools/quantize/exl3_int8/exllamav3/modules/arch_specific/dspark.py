@@ -62,8 +62,7 @@ class DSparkAttention(DSV4Attention):
 
 
     def cache_layer_type(self, default, kwargs: dict):
-        from ...cache.dsa import CacheLayer_dspark
-        return CacheLayer_dspark, {}
+        raise NotImplementedError("KV-cache inference attention is not included in the quantizer build.")
 
 
     @override

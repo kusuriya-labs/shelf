@@ -2,7 +2,6 @@ from __future__ import annotations
 from typing_extensions import override
 import torch
 
-from ..cache import Cache
 from ..model.config import Config, no_default
 from ..model.model import Model
 from ..util.rope import RopeStyle
@@ -203,93 +202,24 @@ class DFlashModel(Model):
         self.input_layer.attached_model = weakref.ref(target)
 
 
-    def update_kv_from_target(
-        self,
-        target_hidden: list,
-        cache: Cache,
-        params: dict,
-        lengths: list[int] = None,
-    ):
-        """
-        Update K/V cache with hidden states extracted from target model
-
-        params:
-            "block_table": torch.Tensor
-            "cache_seqlens": torch.Tensor
-        """
-
-        # May update a few redundant tokens when batching, but we'd never draft longer than the cache length
-        if lengths is not None:
-            max_length = max(lengths)
-            target_hidden = [t[:, :max_length] for t in target_hidden]
-
-        # Ensure all state snapshots are on the same device
-        device = self.input_layer.device
-        for i in range(len(target_hidden)):
-            target_hidden[i] = to_device(target_hidden[i], device)
-
-        # Projection concatenated states to hidden size, once
-        target_hidden = torch.cat(target_hidden, dim = -1)
-        target_hidden = self.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
-        target_hidden = self.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
-
-        bsz, target_seqlen, dim = target_hidden.shape
-        params["target_hidden_cc"] = target_hidden
-
-        # Update KV layers
-        for layer in self.attn_modules:
-            block_table = get_for_device(params, "block_table", layer.device)
-            cache_seqlens = get_for_device(params, "cache_seqlens", layer.device)
-            target_hidden = get_for_device(params, "target_hidden_cc", layer.device)
-
-            # k/v project
-            k = layer.k_proj.forward(target_hidden, params)
-            v = layer.v_proj.forward(target_hidden, params)
-            k = k.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
-            v = v.view(bsz, target_seqlen, layer.num_kv_heads, layer.head_dim)
-
-            # Apply rope and norm to k
-            k, _ = layer.rope.apply(
-                k, None,
-                0,
-                cache_seqlens,
-                None,
-                True,
-                layer.k_norm_tensor,
-                None,
-                layer.norm_eps,
-                layer.norm_constant_bias,
-                None,
-            )
-
-            # Write k, v rows to the paged cache; quantized caches quantize them in place rather
-            # than dequantizing/requantizing full layers
-            cache.update_layer_direct(layer.layer_idx, cache_seqlens, block_table, k, v, target_seqlen, 0)
-
-
     def sample_from_state(
         self,
         state: torch.Tensor,
         params: dict
     ) -> torch.Tensor:
-        if not self.attached_model().loaded_tp:
-            ll = self.attached_model().logit_layer_idx
-            lm = self.attached_model().modules[ll]
-            logits = lm.prepare_for_device(state, params)
-            logits = lm.forward(logits, params)
-            logits = logits[..., :self.attached_model().config.vocab_size]
-            if params.get("export_draft_conf"):
-                # Per-position confidence for the generator's draft truncation: the argmax logit
-                # value separates converged from degenerate block positions far better than any
-                # distribution-shape statistic (the softcapped head is near-flat either way)
-                conf, ids = torch.max(logits, dim = -1)
-                params["draft_conf"] = conf
-                return ids
-            return torch.argmax(logits, dim = -1)
-        else:
-            state = self.attached_model().tp_producer.send(state)
-            argmax = self.attached_model().tp_dispatch_lm_head_argmax((state, {}))
-            return argmax
+        ll = self.attached_model().logit_layer_idx
+        lm = self.attached_model().modules[ll]
+        logits = lm.prepare_for_device(state, params)
+        logits = lm.forward(logits, params)
+        logits = logits[..., :self.attached_model().config.vocab_size]
+        if params.get("export_draft_conf"):
+            # Per-position confidence for the generator's draft truncation: the argmax logit
+            # value separates converged from degenerate block positions far better than any
+            # distribution-shape statistic (the softcapped head is near-flat either way)
+            conf, ids = torch.max(logits, dim = -1)
+            params["draft_conf"] = conf
+            return ids
+        return torch.argmax(logits, dim = -1)
 
 
     def default_load_shape_dtype(self, chunk_size):

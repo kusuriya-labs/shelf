@@ -17,7 +17,6 @@ from ..modules import (
     Attention,
     SlidingAttention,
     BlockSparseMLP,
-    SWAState,
 )
 from ..modules.arch_specific.gemma4 import (
     Gemma4VisionPatchEmbedder,
@@ -34,7 +33,6 @@ from .mm_processing.gemma4 import (
     get_aspect_ratio_preserving_size,
     convert_image_to_patches,
 )
-from ..cache.recurrent_util import prepare_for_recurrence
 
 class Gemma4Config(Config):
     arch_string = "Gemma4ForConditionalGeneration"
@@ -423,25 +421,13 @@ class Gemma4TextModel(Model):
             self.calibration_all_experts = True
 
         self.caps.update({
-            "supports_tp": True,
             "atomic_mm_prefill": config.use_bidirectional_attention == "vision",
         })
-
-        # SWA layers are recurrent, optionally. Checkpoints are expensive so default to a longer interval
-        self.recurrent_state_cls = None
-        if not self.swa_full:
-            self.caps.update({
-                "recurrent_states": True,
-                "default_recurrent_checkpoint_interval": 6144,
-            })
-            self.recurrent_state_cls = SWAState
 
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
         _prepare_noncausal_mm_spans(input_ids, params)
-        if not self.swa_full:
-            prepare_for_recurrence(input_ids, params, self)
         return prepare_for_attn(input_ids, params)
 
 

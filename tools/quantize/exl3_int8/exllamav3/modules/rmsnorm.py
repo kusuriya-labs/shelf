@@ -5,7 +5,6 @@ from torch import nn
 from ..model.config import Config
 from . import Module
 from ..ext import exllamav3_ext as ext
-from ..model.model_tp_alloc import TPAllocation
 
 class RMSNorm(Module):
 
@@ -173,73 +172,3 @@ class RMSNorm(Module):
             states.append(y.half())
 
         return y
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        if self.unweighted:
-            return []
-        stc = self.config.stc
-        storage = sum(stc.get_tensor_sizes(self.key))
-        overhead = storage // 2 * (self.out_dtype or torch.half).itemsize
-        tpa = TPAllocation(
-            key = self.key,
-            storage_per_device = storage,
-            overhead_per_device = overhead,
-        )
-        return [tpa]
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        return {
-            "cls": RMSNorm,
-            "kwargs": {
-                "key": self.key,
-                "rms_norm_eps": self.rms_norm_eps,
-                "out_dtype": self.out_dtype,
-                "constant_bias": self.constant_bias,
-                "span_heads": self.span_heads,
-                "constant_scale": self.constant_scale,
-                "unweighted": self.unweighted,
-                "groups": self.groups,
-            },
-            "weight": producer.send(self.weight),
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        module = RMSNorm(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-        w = consumer.recv(exported["weight"], cuda = True)
-        module.weight = nn.Parameter(w) if w is not None else None
-        # span_heads is preserved via kwargs
-        torch.cuda.synchronize()
-        return module
-
-    @staticmethod
-    def tp_import_split(local_context, exported, plan, split):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        first, last = split
-        module = RMSNorm(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-
-        w = consumer.recv(exported["weight"], cuda = True)
-        if w is not None:
-            if w.dim() == 2:
-                w = w[first : last, :]
-            elif w.dim() == 1 and module.span_heads:
-                # 1D weight tensor (e.g., span_heads=True norms)
-                # split contains element indices
-                w = w[first : last]
-            module.weight = nn.Parameter(w.to(module.device).contiguous())
-        # span_heads is preserved via kwargs
-
-        return module

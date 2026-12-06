@@ -31,24 +31,6 @@ class ExpandStreams(Module):
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
         return x.float().unsqueeze(2).expand(-1, -1, self.hc_mult, -1).contiguous()
 
-    def tp_export(self, plan, producer):
-        # Stateless stream broadcast; the residual (and its stream stack) is replicated
-        return {
-            "cls": ExpandStreams,
-            "kwargs": {
-                "key": self.key,
-                "hc_mult": self.hc_mult,
-            },
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        module = ExpandStreams(config = None, **exported["kwargs"])
-        module.device = local_context["device"]
-        return module
-
-
 class HyperConnection(Module):
     """mHC mixer for one sublayer site. Owns raw fp32 tensors {key}_fn ((2 + H) * H rows,
     H * hidden cols), {key}_base, {key}_scale. Not a standalone graph module: TransformerBlock
@@ -184,35 +166,6 @@ class HyperConnection(Module):
             ext.hc_apply(x.view(R, H, D), y.view(R, D), post.view(R, H), comb.view(R, H, H))
             return x
         return post.unsqueeze(-1) * y.float().unsqueeze(-2) + torch.matmul(comb.transpose(-1, -2), x)
-
-    def tp_export(self, plan, producer):
-        # Streams are replicated across TP workers (like the residual), so plain replication
-        return {
-            "cls": HyperConnection,
-            "kwargs": {
-                "key": self.key,
-                "hc_mult": self.hc_mult,
-                "hidden_size": self.hidden_size,
-                "sinkhorn_iters": self.sinkhorn_iters,
-                "hc_eps": self.hc_eps,
-                "rms_norm_eps": self.rms_eps,
-            },
-            "fn": producer.send(self.fn),
-            "base": producer.send(self.base),
-            "scale": producer.send(self.scale),
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        module = HyperConnection(config = None, **exported["kwargs"])
-        module.fn = consumer.recv(exported["fn"], cuda = True)
-        module.base = consumer.recv(exported["base"], cuda = True)
-        module.scale = consumer.recv(exported["scale"], cuda = True)
-        module.device = local_context["device"]
-        return module
-
 
 class GatedResidual(Module):
     """
@@ -440,38 +393,6 @@ class GatedResidual(Module):
         dt = out_dtype or self.out_dtype
         return mixed if dt is None else mixed.to(dt)
 
-    def tp_export(self, plan, producer):
-        # Streams are replicated across TP workers (like the residual), so plain replication
-        return {
-            "cls": GatedResidual,
-            "kwargs": {
-                "key": self.key,
-                "hc_mult": self.hc_mult,
-                "hidden_size": self.hidden_size,
-                "rms_norm_eps": self.rms_eps,
-                "use_combine": self.use_combine,
-                "out_dtype": self.out_dtype,
-            },
-            "norm_w_raw": producer.send(self.norm_w_raw),
-            "down": producer.send(self.down_h),
-            "up": producer.send(self.up_h),
-            "inject": producer.send(self.inject_h) if self.use_combine else None,
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        module = GatedResidual(config = None, **exported["kwargs"])
-        module.norm_w_raw = consumer.recv(exported["norm_w_raw"], cuda = True)
-        down = consumer.recv(exported["down"], cuda = True)
-        up = consumer.recv(exported["up"], cuda = True)
-        inject = consumer.recv(exported["inject"], cuda = True) if module.use_combine else None
-        module._prepare(down, up, inject)
-        module.device = local_context["device"]
-        return module
-
-
 class HyperHead(Module):
     """Final mHC stream collapse before the model norm. Top-level raw tensors {key}_fn etc.
     mean = True (GLM5.3): parameterless unweighted mean over the streams, no tensors."""
@@ -537,34 +458,6 @@ class HyperHead(Module):
     @override
     def optimizer_targets(self):
         return []
-
-    def tp_export(self, plan, producer):
-        # Stream collapse runs on the replicated stream stack: plain replication
-        return {
-            "cls": HyperHead,
-            "kwargs": {
-                "key": self.key,
-                "hc_mult": self.hc_mult,
-                "rms_norm_eps": self.rms_eps,
-                "hc_eps": self.hc_eps,
-                # GLM5.3: parameterless mean over the streams (fn/base/scale are None)
-                "mean": self.mean,
-            },
-            "fn": producer.send(self.fn),
-            "base": producer.send(self.base),
-            "scale": producer.send(self.scale),
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        module = HyperHead(config = None, **exported["kwargs"])
-        module.fn = consumer.recv(exported["fn"], cuda = True)
-        module.base = consumer.recv(exported["base"], cuda = True)
-        module.scale = consumer.recv(exported["scale"], cuda = True)
-        module.device = local_context["device"]
-        return module
 
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):

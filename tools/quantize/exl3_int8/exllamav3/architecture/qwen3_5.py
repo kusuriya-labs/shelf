@@ -16,11 +16,9 @@ from ..modules import (
     Linear,
     GatedDeltaNet,
     GatedMLP,
-    GDNState,
 )
 from ..modules.arch_specific.qwen3_vl import DeepstackEmbed
 from ..modules.attn import prepare_for_attn
-from ..cache.recurrent_util import prepare_for_recurrence
 from .qwen3_vl import read_qwen3_vl_vision_config, read_qwen3_vl_pp_config, Qwen3VLVisionModel
 from .qwen3_5_mtp import Qwen3_5MTPModel, Qwen3_5MoeMTPModel
 
@@ -482,11 +480,8 @@ class Qwen3_5BaseModel(Model):
 
         # Mark that we need recurrent cache for generation
         self.caps.update({
-            "recurrent_states": True,
-            "default_recurrent_checkpoint_interval": 2048,
             "linear_attn": True,
         })
-        self.recurrent_state_cls = GDNState
 
         # Generator needs MRoPE freqs when using MMEmbeddings
         if config.vision:
@@ -495,9 +490,7 @@ class Qwen3_5BaseModel(Model):
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
-        input_ids = prepare_for_attn(input_ids, params)
-        prepare_for_recurrence(input_ids, params, self)
-        return input_ids
+        return prepare_for_attn(input_ids, params)
 
     @override
     def default_chat_prompt(self, prompt: str, system_prompt: str = None) -> str:

@@ -1788,41 +1788,6 @@ def paged_attn_triton_prefill(
         k_scales, v_scales, qck, qcv = qc
         h32 = _get_h32(q.device)
 
-        # Two-pass quantized-cache prefill: dequantize the referenced window once into a compact
-        # fp16 scratch and run the fp16 kernel over it. In-kernel dequant re-expands every kv
-        # tile once per (q block x sibling q head) -- measured 6-26% slower than fp16 depending
-        # on bitrate, unrecoverable by tile/stage tuning -- while the one-shot dequant pass costs
-        # ~2% of the kernel and the fp16 kernel runs at full speed. Compute-bound chunks only;
-        # short query batches stay on the direct path, which reads less gmem
-        # (causal only: VLM span chunks fan out into several wrapper calls over the same window,
-        # which would repeat the dequant pass per span -- those keep the direct path.) The
-        # scratch is a per-call transient sized to the referenced window: the block-table span
-        # (a job's pages, not the cache pool), narrowed further when the caller bounds the past
-        # length (QSA's dense regime never sees more than its sparse threshold, so a 512k-token
-        # pool needs a 2k-token scratch there), and rounded up to a power of two in pages so
-        # the allocator sees a handful of distinct sizes. Context-shaped workspaces are not
-        # kept as statics: the old pool-sized static held a full fp16 copy of the cache
-        # (1 GiB per 512k tokens on Qwen3.8) for the life of the process
-        if (_qc_staging == 1 and q_len >= _qc_prefill_two_pass_min_q
-                and new_kv_mode == 0 and k is None and causal):
-            from ...ext import exllamav3_ext as ext
-            npps_w = block_table.shape[1]
-            if max_kv_len is not None:
-                npps_w = min(npps_w, -(-(max_kv_len + kv_append_len) // page_size))
-                block_table = block_table[:, :npps_w].contiguous()
-            n_kvh = n_kv_heads_override
-            pages_alloc = max(1, 1 << (bsz * npps_w - 1).bit_length())
-            kd = torch.empty((pages_alloc, page_size, n_kvh, head_dim), dtype = torch.half, device = q.device)
-            vd = torch.empty((pages_alloc, page_size, n_kvh, head_dim), dtype = torch.half, device = q.device)
-            ext.dequant_cache_paged_window(
-                k_cache, k_scales, kd, v_cache, v_scales, vd,
-                cache_seqlens, block_table, page_size, kv_append_len, 0.0,
-            )
-            k_cache, v_cache = kd, vd
-            block_table = torch.arange(bsz * npps_w, dtype = torch.int32, device = q.device).view(bsz, npps_w)
-            qc = None
-            k_scales, v_scales, qck, qcv = q, q, 0, 0
-            h32 = q
     else:
         k_scales, v_scales, qck, qcv = q, q, 0, 0
         h32 = q

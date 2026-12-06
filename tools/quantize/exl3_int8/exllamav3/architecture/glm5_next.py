@@ -13,9 +13,7 @@ from ..modules import (
     GatedDeltaNet,
 )
 from ..modules.hyperconnections import ExpandStreams, HyperConnection, HyperHead
-from ..modules.gated_delta_net import GDNState
 from ..modules.attn import prepare_for_attn
-from ..cache.recurrent_util import prepare_for_recurrence
 from .glm4v import Glm4VVisionModel, read_glm4v_vision_config, read_glm4v_pp_config
 from .mm_processing.glm5_next import glm5_vision_canvas
 
@@ -348,18 +346,13 @@ class Glm5NextModel(Model):
         self.calibration_all_experts = True
         self.caps.update({
             "supports_tp": False,
-            "recurrent_states": True,
-            "default_recurrent_checkpoint_interval": 2048,
             "linear_attn": True,
         })
-        self.recurrent_state_cls = GDNState
 
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
-        input_ids = prepare_for_attn(input_ids, params)
-        prepare_for_recurrence(input_ids, params, self)
-        return input_ids
+        return prepare_for_attn(input_ids, params)
 
 
     @override

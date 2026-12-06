@@ -2,6 +2,7 @@ import ast
 import importlib
 import importlib.util
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -36,16 +37,24 @@ class ShelfCudaBuildTest(unittest.TestCase):
         cuda, rocm = sources_for(False), sources_for(True)
         all_cuda = {str(p.relative_to(EXT)) for p in EXT.rglob('*') if p.is_file() and p.suffix in ('.c', '.cpp', '.cu') and 'rocm' not in p.relative_to(EXT).parts}
         self.assertEqual(cuda, all_cuda)
-        required = {'quant/quantize.cu', 'quant/reconstruct.cu', 'quant/exl3_gemm.cu',
-                    'quant/exl3_gemv.cu', 'quant/exl3_gemv_int8.cu', 'quant/exl3_kernel_map.cu',
-                    'quant/exl3_moe.cu', 'quant/exl3_moe_coop.cu', 'rope.cu', 'hgemm.cu',
-                    'hgemm_f16acc.cu', 'graph.cu', 'cuda_drv.cpp', 'cpu/moe_handoff.cu'}
+        required = {'quant/quantize.cu', 'quant/reconstruct.cu', 'rope.cu', 'hgemm.cu', 'hgemm_f16acc.cu'}
         self.assertTrue(required <= cuda)
         self.assertTrue(required.isdisjoint(rocm))
-        self.assertTrue(any(p.startswith('quant/comp_units/') for p in cuda))
-        self.assertTrue(any(p.startswith('rocm/quant/comp_units_rdna/') for p in rocm))
-        self.assertTrue((EXT / 'quant/turing_fallback.cuh').is_file())
+        self.assertTrue(any(p.startswith('quant/comp_units/quantize_tiles_inst_k') for p in cuda))
+        self.assertTrue(any(p.startswith('rocm/quant/comp_units_rdna/quantize_tiles_inst_k') for p in rocm))
+        self.assertFalse(any('exl3_gemm' in p or 'exl3_moe' in p or p.startswith(('generator/', 'libtorch/', 'parallel/', 'cpu/')) for p in cuda | rocm))
         self.assertIn('half_bit', (EXT / 'bindings.cpp').read_text())
+
+    def test_quantizer_extension_references_are_bound(self):
+        bindings = (EXT / 'bindings.cpp').read_text()
+        bound = set(re.findall(r'm\.def\("([A-Za-z_0-9]+)"', bindings))
+        bound.update(re.findall(r'py::class_<[^>]+>\(m, "([A-Za-z_0-9]+)"', bindings))
+        for path in (PKG / 'exllamav3').rglob('*.py'):
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                    if node.value.id in ('ext', 'exllamav3_ext'):
+                        self.assertIn(node.attr, bound, f'{path.name} line {node.lineno}')
 
     def test_quantize_optimized_device_selection(self):
         compiler = shutil.which('c++')

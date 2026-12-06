@@ -7,7 +7,6 @@ from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm
 from .layernorm import LayerNorm
-from ..model.model_tp_alloc import TPAllocation
 from .attention_fn.mla_triton import (
     mla_attn_triton_decode,
     mla_attn_triton_prefill,
@@ -15,7 +14,6 @@ from .attention_fn.mla_triton import (
     mla_absorb,
     mla_unfold,
 )
-from .attention_fn.bc_attn import MAX_BSZ as _bc_max_bsz
 import os
 
 # Prefill strategy: "mha" (default) up-projects past tiles from the compressed cache and attends
@@ -263,19 +261,7 @@ class MLAttention(Module):
 
 
     def cache_layer_type(self, default, kwargs: dict):
-        """MLA stores a latent instead of per-head K/V, so it overrides the cache layer the Cache
-        was constructed with. A quantized cache request maps to the packed-latent layer: k_bits
-        sets the latent width, the shared rope key stays fp16 (v_bits is accepted but unused -
-        there is no separate V)."""
-        from ..cache import CacheLayer_fp16, CacheLayer_MLA_fp16, CacheLayer_quant, CacheLayer_MLA_quant
-        if issubclass(default, CacheLayer_quant):
-            return CacheLayer_MLA_quant, kwargs
-        if issubclass(default, CacheLayer_fp16):
-            return CacheLayer_MLA_fp16, {}
-        raise NotImplementedError(
-            f"{default.__name__} is not supported for MLA layers; use CacheLayer_fp16 or "
-            f"CacheLayer_quant"
-        )
+        raise NotImplementedError("KV-cache inference attention is not included in the quantizer build.")
 
 
     @override
@@ -935,75 +921,7 @@ class MLAttention(Module):
         seqlen: int,
         params: dict,
     ):
-        cache = params.get("cache")
-        if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache]
-        block_table = get_for_device(params, "block_table", self.device)
-        cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
-        assert params.get("non_causal_spans") is None, \
-            "MLAttention does not support non-causal spans"
-
-        layer = cache if not hasattr(cache, "layers") else \
-            cache.layers[self.layer_idx, params.get("layer_instance") or 0]
-
-        # Graph-captured C++ path for the whole decode block (projections through o_proj as one
-        # replayed CUDA graph). Falls back to the dispatch path for unsupported configurations,
-        # including per-step declines (missing shared selection)
-        if (
-            seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
-            params.get("causal", True) and params.get("inv_freq") is None
-        ):
-            y = self.bc_mla_step(x, params, layer, block_table, cache_seqlens)
-            if y is not None:
-                return y
-
-        from ..cache import CacheLayer_MLA_quant
-        if isinstance(layer, CacheLayer_MLA_quant):
-            # Packed latent feeds the kernels directly (online dequant, rotated domain); the rope
-            # key pages are fp16 either way
-            ckv_cache, sk, kpe_cache, bits = layer.get_qc()
-            qc = (sk, bits)
-        else:
-            ckv_cache, kpe_cache = layer.get_kv(cache_seqlens, block_table)
-            qc = None
-
-        # Host-side lengths for the tiled prefill and the sparse-DSA decision, shared across
-        # layers via the params dict; free when the generator passes host cache_seqlens
-        if seqlen > MAX_DECODE_QLEN or self.indexer_mode is not None:
-            host_seqlens = _host_seqlens(params, cache_seqlens)
-        else:
-            host_seqlens = None
-
-        return self._attend(
-            x, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, cache_seqlens,
-            append = lambda ckv, k_pe:
-                layer.update_kv_direct(cache_seqlens, block_table, ckv, k_pe, seqlen),
-            qc = qc,
-            host_seqlens = host_seqlens,
-            idx_layer = layer if self.idx_plane_dim else None,
-        )
-
-
-    def bc_mla_step(self, x, params, layer, block_table, cache_seqlens):
-        """Graph-captured decode block, or None when the module/cache-layer pair is not
-        supported (caller falls back to the dispatch path)."""
-        key = ("bcm", id(layer))
-        bcm = self.dispatch_cache.get(key)
-        if bcm is None:
-            from .attention_fn.bc_mla import build_bc_mla
-            bcm = self.dispatch_cache[key] = (build_bc_mla(self, layer) or False)
-        if bcm is False:
-            return None
-        if self.indexer_mode is not None:
-            # Host lengths for the dense/sparse regime decision; same key the dispatch path
-            # uses, free when the generator passes host cache_seqlens
-            _host_seqlens(params, cache_seqlens)
-        position = params.get("position", 0)
-        positions = get_for_device(params, "positions", self.device, None)
-        position_ids = get_for_device(params, "position_ids", self.device, None)
-        return bcm.step(
-            x.contiguous(), params, cache_seqlens, block_table, position, positions, position_ids
-        )
+        raise NotImplementedError("KV-cache inference attention is not included in the quantizer build.")
 
 
     def decode_flash_attn_nc(
@@ -1045,84 +963,4 @@ class MLAttention(Module):
 
 
     def autosplit_extra_measure(self, params):
-        """
-        The (1, chunk)-at-context-0 pass this follows is NOT this module's memory worst case:
-        sparse DSA replaces the MHA prefill with a different transient set once the context
-        exceeds index_topk, and the BC decode slots allocate their statics only when a decode
-        shape first occurs.
-
-        Both are exercised here so an OoM lands where the loader advances to the next
-        device, rather than after deployment. Outputs are discarded; only allocation shapes
-        matter. The BC slots are configured but never run, so nothing is graph-captured at
-        load time and the end-of-load tensor-cache drop leaves no baked pointers behind.
-        """
-
-        if os.environ.get("EXL3_AUTOSPLIT_WORSTCASE", "1") == "0":
-            return
-        cache = params.get("cache")
-        if cache is None or self.device is None:
-            return
-        from ..cache import CacheLayer_MLA_quant, CacheLayer_MLA_fp16
-        layer = cache if not hasattr(cache, "layers") else \
-            cache.layers[self.layer_idx, params.get("layer_instance") or 0]
-        quant = isinstance(layer, CacheLayer_MLA_quant)
-        if not quant and not isinstance(layer, CacheLayer_MLA_fp16):
-            return
-        chunk = params["batch_shape"][1]
-
-        # Decode statics: every buffer the (bsz <= MAX_BSZ, q_len <= 16) slot family can
-        # request, both regimes. Backings are bucketed and shared across slots and layers,
-        # so configuring the largest and smallest shapes bounds the whole family
-        key = ("bcm", id(layer))
-        bcm = self.dispatch_cache.get(key)
-        if bcm is None:
-            from .attention_fn.bc_mla import build_bc_mla
-            bcm = build_bc_mla(self, layer)
-        if bcm:
-            from .attention_fn.bc_attn import MAX_BSZ
-            regimes = (0, 1) if self.indexer_mode is not None else (0,)
-            for b, q in ((1, 1), (MAX_BSZ, MAX_DECODE_QLEN)):
-                for rg in regimes:
-                    bcm._configure(b, q, rg)
-
-        # Sparse prefill at maximum context. Synthetic state: every block-table entry aliases
-        # page 0, zeroed so the math stays finite
-        if self.indexer_mode is None:
-            return
-        from ..constants import PAGE_SIZE
-        num_pages = (layer.qk if quant else layer.k).shape[0]
-        t_syn = num_pages * PAGE_SIZE - chunk
-        if t_syn + chunk <= self.index_topk:
-            return   # cache too small to ever reach the sparse regime
-        if quant:
-            layer.qk[0].zero_()
-            layer.sk[0].zero_()
-        else:
-            layer.k[0].zero_()
-        layer.v[0].zero_()
-        if self.idx_plane_dim:
-            layer.get_idx()[0].zero_()
-            if self.index_kpool:
-                layer.get_pool()[0].zero_()
-        p2 = {k2: v2 for k2, v2 in params.items() if k2 not in
-              ("dev_cache", "_mla_host_seqlens", "positions", "position_ids")}
-        p2["cache_seqlens"] = torch.tensor([t_syn], dtype = torch.int32)
-        p2["block_table"] = torch.zeros((1, num_pages), dtype = torch.int32)
-        p2["position"] = t_syn
-        # Selections thread from full to shared layers exactly as in a real forward, via
-        # the loader's shared params dict
-        ind = params.get("_as_dsa_indices")
-        if ind is not None:
-            p2["dsa_topk_indices"] = ind
-        x = torch.zeros((1, chunk, self.hidden_size), dtype = torch.half, device = self.device)
-        self.forward(x, p2)
-        if self.indexer_mode == "full":
-            params["_as_dsa_indices"] = p2.get("dsa_topk_indices")
-
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        raise NotImplementedError()
-
-
-    def tp_export(self, plan, producer):
-        raise NotImplementedError("Tensor-parallel inference is not implemented for MLA layers")
+        return

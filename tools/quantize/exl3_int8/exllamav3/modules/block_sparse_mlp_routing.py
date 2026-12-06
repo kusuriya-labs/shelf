@@ -72,7 +72,7 @@ class RoutingCFG:
     expert_map: torch.Tensor | None = None       # original expert ID -> storage slot
 
 def routing_std(bsz, cfg, y, params):
-    if bsz == 1:
+    if bsz == 1 and not params.get("activate_all_experts"):
         if cfg.gate_tensor_t is None:
             cfg.gate_tensor_t = cfg.gate_tensor.T.contiguous()
         route = ext.routing_std if cfg.expert_map is None else ext.routing_std_mapped
@@ -197,7 +197,7 @@ def routing_ds3(bsz, cfg, y, params):
 
 def routing_dots(bsz, cfg, y, params):
 
-    if bsz == 1:
+    if bsz == 1 and not params.get("activate_all_experts"):
         if cfg.gate_tensor_t is None:
             cfg.gate_tensor_t = cfg.gate_tensor.T.contiguous()
         ext.routing_ds3_nogroup(

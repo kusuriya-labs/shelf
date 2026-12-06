@@ -6,7 +6,6 @@ from torch import nn
 from ..model.config import Config
 from . import Module
 from ..ext import exllamav3_ext as ext
-from ..model.model_tp_alloc import TPAllocation
 
 class GatedRMSNorm(Module):
 
@@ -39,7 +38,6 @@ class GatedRMSNorm(Module):
         # weight and gate all fp32, gate applied after the weighted norm, per the KDA reference)
         self.gate_activation = gate_activation
         assert gate_activation in ("silu", "sigmoid")
-        self.bc = None
 
     @override
     def optimizer_targets(self):
@@ -52,18 +50,8 @@ class GatedRMSNorm(Module):
         self._numel = weight.numel()
         self.weight = nn.Parameter(weight, requires_grad = False)
 
-        self.bc = ext.BC_GatedRMSNorm(
-            self.weight,
-            self.rms_norm_eps,
-            self.constant_bias,
-            self.groups,
-            self.gate_first,
-            1 if self.gate_activation == "sigmoid" else 0,
-        )
-
     @override
     def unload(self):
-        self.bc = None
         self.device = None
         self.weight = None
 
@@ -119,75 +107,3 @@ class GatedRMSNorm(Module):
         y = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
         ext.gated_rms_norm(x, self.weight, y, gate, self.rms_norm_eps, self.constant_bias, self.groups, self.gate_first, gate_act)
         return y
-
-    def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
-        stc = self.config.stc
-        storage = sum(stc.get_tensor_sizes(self.key))
-        overhead = storage // 2 * (self.out_dtype or torch.half).itemsize
-        tpa = TPAllocation(
-            key = self.key,
-            storage_per_device = storage,
-            overhead_per_device = overhead,
-        )
-        return [tpa]
-
-    def tp_export(self, plan, producer):
-        assert self.device is not None, "Cannot export module for TP before loading."
-        return {
-            "cls": GatedRMSNorm,
-            "kwargs": {
-                "key": self.key,
-                "rms_norm_eps": self.rms_norm_eps,
-                "out_dtype": self.out_dtype,
-                "constant_bias": self.constant_bias,
-                "groups": self.groups,
-                "gate_first": self.gate_first,
-                "gate_activation": self.gate_activation,
-            },
-            "weight": producer.send(self.weight),
-            "device": self.device,
-        }
-
-    @staticmethod
-    def tp_import(local_context, exported, plan):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        module = GatedRMSNorm(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-        w = consumer.recv(exported["weight"], cuda = True)
-        module.weight = nn.Parameter(w, requires_grad = False)
-        # load() builds the BC alongside the weight; the TP import must too, or graphed consumers
-        # (BC_GatedDeltaNetSplit holds norm.bc) get a null pointer
-        module.bc = ext.BC_GatedRMSNorm(module.weight, module.rms_norm_eps, module.constant_bias,
-                                        module.groups, module.gate_first,
-                                        1 if module.gate_activation == "sigmoid" else 0)
-        torch.cuda.synchronize()
-        return module
-
-    @staticmethod
-    def tp_import_split(local_context, exported, plan, split):
-        consumer = local_context["consumer"]
-        device = local_context["device"]
-        first, last = split
-        module = GatedRMSNorm(
-            config = None,
-            **exported["kwargs"],
-        )
-        module.device = device
-
-        w = consumer.recv(exported["weight"], cuda = True)
-        if w.dim() == 2:
-            w = w[first : last, :]
-        elif w.dim() == 1 and (last - first) < w.shape[0]:
-            # Per-channel weight (Mamba2 group norm): element range; the caller fixes up
-            # module.groups to the local group count
-            w = w[first : last]
-        module.weight = nn.Parameter(w.to(module.device).contiguous(), requires_grad = False)
-        module.bc = ext.BC_GatedRMSNorm(module.weight, module.rms_norm_eps, module.constant_bias,
-                                        module.groups, module.gate_first,
-                                        1 if module.gate_activation == "sigmoid" else 0)
-
-        return module

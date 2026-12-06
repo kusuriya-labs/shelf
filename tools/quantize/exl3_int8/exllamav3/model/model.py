@@ -5,12 +5,10 @@ import torch
 from .config import Config
 from ..util import parse_int_list
 from ..util.memory import free_mem
-from .model_tp import Model_TPMixin
 from .model_ls import Model_LSMixin
 from ..util.tensor import g_tensor_cache
-from ..cache.recurrent_util import advance_recurrent_states
 
-class Model(Model_TPMixin, Model_LSMixin):
+class Model(Model_LSMixin):
 
     def __init__(
         self,
@@ -18,12 +16,13 @@ class Model(Model_TPMixin, Model_LSMixin):
         **kwargs,
     ):
         super().__init__()
+        self.loaded_tp = False
         self.config = config
 
         self.modules = []
         self.fwd_modules = []
         self.caps = {
-            "supports_tp": True
+            "supports_tp": False
         }
         self.active_devices = []
         self.output_device = None
@@ -188,46 +187,17 @@ class Model(Model_TPMixin, Model_LSMixin):
 
     @torch.inference_mode
     def prefill(self, input_ids: torch.Tensor, params: dict | None = None):
-        """
-        Run prompt-prefill inference and update cache/recurrent state.
-
-        Inputs are first normalized by the architecture-specific prepare_inputs() hook. If the model is loaded in
-        tensor-parallel mode, execution is dispatched through prefill_tp(), which fans the work out to TP workers
-        and stops at the last module that affects K/V cache state. Otherwise the layer-split path prefill_ls() runs
-        directly in the current process. Both paths advance recurrent states after the forward work completes.
-        """
         if params is None:
             params = {}
         x = self.prepare_inputs(input_ids, params)
-        if self.loaded_tp:
-            y = self.prefill_tp(x, params, self.last_kv_module_idx, self.modules)
-            advance_recurrent_states(input_ids, params, self)
-            return y
-        else:
-            for m in self._get_prefetch_layers:
-                m.prefetch(x, params)
-            y = self.prefill_ls(x, params)
-            advance_recurrent_states(input_ids, params, self)
-            return y
+        for m in self._get_prefetch_layers:
+            m.prefetch(x, params)
+        return self.prefill_ls(x, params)
 
 
     @torch.inference_mode
     def lm_head_argmax(self, state: torch.Tensor, params: dict) -> torch.Tensor:
-        """
-        Greedy token per position from a hidden state through this model's LM head, for drafters
-        that borrow the target's head (MTP, DFlash). Works in both layer-split and tensor-parallel
-        mode. With params["export_draft_conf"], also exports the winning logit per position as
-        params["draft_conf"], which the generator's confidence-calibrated draft sizing consumes.
-        The vocabulary is cropped to the unpadded size in both modes, so a zero-initialized
-        padding column can never win.
-        """
         export = bool(params.get("export_draft_conf"))
-        if self.loaded_tp:
-            state = self.tp_producer.send(state)
-            ids, conf = self.tp_dispatch_lm_head_argmax((state, {}), return_max = True)
-            if export:
-                params["draft_conf"] = conf
-            return ids
         lm = self.modules[self.logit_layer_idx]
         logits = lm.forward(lm.prepare_for_device(state, params), params)
         logits = logits[..., :self.config.vocab_size]
@@ -240,42 +210,20 @@ class Model(Model_TPMixin, Model_LSMixin):
 
     @torch.inference_mode
     def forward(self, input_ids: torch.Tensor, params: dict | None = None):
-        """
-        Run a normal model forward pass for generation or verification.
-
-        After architecture-specific input preparation, tensor-parallel models dispatch through forward_tp() so each
-        worker processes its shard and gathers outputs as needed. Non-TP models use the local layer-split forward
-        path forward_ls(). Recurrent state advancement is shared between the two modes and runs after the selected
-        forward path returns.
-        """
         if params is None:
             params = {}
         x = self.prepare_inputs(input_ids, params)
-        if self.loaded_tp:
-            y = self.forward_tp(x, params, self.last_kv_module_idx, self.modules)
-            advance_recurrent_states(input_ids, params, self)
-            return y
-        else:
-            for m in self._get_prefetch_layers:
-                m.prefetch(x, params)
-            y = self.forward_ls(x, params)
-            advance_recurrent_states(input_ids, params, self)
-            return y
+        for m in self._get_prefetch_layers:
+            m.prefetch(x, params)
+        return self.forward_ls(x, params)
 
 
     def unload(self):
         for module in self.modules:
             module.unload()
-        # The loader's open slab blocks must not outlive the tensors sliced from them
         self.config.stc.release_arena()
         self.active_devices = []
-        self.unload_tp()
         self.output_device = None
-        # Attached caches lose their layer tensors with the modules that allocated them
-        for ref in self.cache_weakrefs.values():
-            cache = ref()
-            if cache is not None:
-                cache.initialized = False
 
 
     def load_gen(
@@ -303,10 +251,6 @@ class Model(Model_TPMixin, Model_LSMixin):
 
         :param device:
             (optional) If specified, load to single device, e.g. "cuda:0"
-
-        :param tp_output_device:
-            (optional) If loading with tensor_p == True, device on which to gather output logits. Must be one of
-            the active devices in the split. Default is first device in split
 
         :param reserve_per_device:
             (optional) Amount of memory to reserve for any device. Either a value in GB to apply on all devices
@@ -336,8 +280,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             model.load(use_per_device = [23, 0, 23])
 
         :param tensor_p:
-            Load in tensor-parallel mode. By default, attempt to split model according to available VRAM.
-            Allocation can be overridden with use_per_device or modified by reserve_per_device.
+            量子化器では False を指定する。
 
         :param max_chunk_size:
             The maximum number of tokens to expect in a single forward pass. Informs the layer split only, and
@@ -363,36 +306,19 @@ class Model(Model_TPMixin, Model_LSMixin):
         :param generator:
             Always true when using the _gen function directly
 
-        :param tp_dev_limits:
-            (optional, TP only) Dictionary of module categories and max parallelism for each. Categories are
-            "mlp", "attn", "moe", "linear" (i.e. output layer). Example:
-            tp_dev_limits = {
-                "attn": 2,  # Each attn layer uses at most two devices for tensor parallelism
-                "moe": 3,  # etc.
-            }
-
-        :param tp_backend:
-            str, either "nccl" (default) or "native"
-
         :param verbose:
             bool, more info while loading including full TP split
 
         :param max_batch_size:
             Max batch size to account for when loading in autosplit mode (default: 1)
 
-        :param tp_options:
-            dict of optional values:
-                "moe_tensor_split": bool - use tensor split rather than expert parallelism for MoE layers
-
         :param autosplit_no_forward:
             For debug purposes, skip reference forward pass during autosplit load.
         """
 
+        if tensor_p:
+            raise NotImplementedError("量子化器はテンソル並列ロードに対応していません")
         free_mem()
-
-        # Route CPU-offloaded MoE layers to this component's own worker and budget (an MTP head
-        # shares the config but loads after the main model's worker has already started)
-        self.config.infer_params.moe_cpu_component = getattr(self, "component", "text")
 
         assert not (bool(reserve_per_device) and bool(use_per_device)), \
             "Cannot specify both memory usage and memory reserve."
@@ -405,8 +331,6 @@ class Model(Model_TPMixin, Model_LSMixin):
         if device is not None:
             assert not bool(reserve_per_device) and not bool(use_per_device), \
                 "Cannot specify reserve_per_device or use_per_device when loading to single device."
-            assert not tensor_p, \
-                "Cannot use tensor_p when loading to single device."
             self._load_single(progressbar, device, self.config, self.modules, verbose)
             self.output_device = self.modules[-1].device
 
@@ -444,62 +368,24 @@ class Model(Model_TPMixin, Model_LSMixin):
                     if x > 0
                 ]
 
-            # Split load
-            if not tensor_p:
-                yield from self._load_autosplit(
-                    progressbar,
-                    reserve_per_device,
-                    use_per_device,
-                    active_devices,
-                    max_chunk_size,
-                    max_output_size,
-                    max_output_factor,
-                    callback,
-                    generator,
-                    self.config,
-                    self.modules,
-                    verbose,
-                    max_batch_size,
-                    self.cache_weakrefs,
-                    autosplit_no_forward,
-                )
-                self.output_device = self.modules[-1].device
-
-            # Tensor-P load:
-            else:
-                if not self.caps.get("supports_tp"):
-                    raise NotImplementedError(f"Tensor-parallel is not currently implemented for {self.config.architecture}")
-                if self.config.layer_map:
-                    raise NotImplementedError(f"Tensor-parallel is not currently implemented for relayered models.")
-
-                if tp_output_device is None:
-                    tp_output_device = active_devices[0]
-                else:
-                    assert torch.device(tp_output_device).index in active_devices, \
-                        "Output device must be part of split."
-
-                if tp_options is None:
-                    tp_options = {}
-
-                yield from self._load_tp(
-                    progressbar,
-                    reserve_per_device,
-                    use_per_device,
-                    active_devices,
-                    max_chunk_size,
-                    max_output_size,
-                    max_output_factor,
-                    callback,
-                    generator,
-                    tp_output_device,
-                    self.config,
-                    self.modules,
-                    tp_dev_limits,
-                    tp_backend,
-                    verbose,
-                    tp_options,
-                )
-                self.output_device = tp_output_device
+            yield from self._load_autosplit(
+                progressbar,
+                reserve_per_device,
+                use_per_device,
+                active_devices,
+                max_chunk_size,
+                max_output_size,
+                max_output_factor,
+                callback,
+                generator,
+                self.config,
+                self.modules,
+                verbose,
+                max_batch_size,
+                self.cache_weakrefs,
+                autosplit_no_forward,
+            )
+            self.output_device = self.modules[-1].device
 
         free_mem()
 
@@ -522,14 +408,6 @@ class Model(Model_TPMixin, Model_LSMixin):
         kwargs["generator"] = False
         f = self.load_gen(*args, **kwargs)
         for _ in f: pass
-
-        # CPU-offloaded MoE experts: make sure the worker processes are up before the first
-        # forward (spawned during module loading when the offload count is exact, so the child's
-        # weight loading overlaps the parent's; started here otherwise). ensure_started is
-        # idempotent, so already-running workers of other components are unaffected
-        for host in getattr(self.config, "moe_cpu_hosts", {}).values():
-            host.ensure_started()
-
 
     def get_load_metrics(self):
         return self.config.stc.get_metrics()

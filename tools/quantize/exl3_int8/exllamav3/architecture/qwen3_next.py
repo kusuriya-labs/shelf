@@ -13,10 +13,8 @@ from ..modules import (
     Linear,
     GatedDeltaNet,
     GatedMLP,
-    GDNState
 )
 from ..modules.attn import prepare_for_attn
-from ..cache.recurrent_util import prepare_for_recurrence
 
 class Qwen3NextConfig(Config):
     arch_string = "Qwen3NextForCausalLM"
@@ -232,11 +230,8 @@ class Qwen3NextModel(Model):
 
         # Mark that we need recurrent cache for generation
         self.caps.update({
-            "recurrent_states": True,
-            "default_recurrent_checkpoint_interval": 2048,
             "linear_attn": True,
         })
-        self.recurrent_state_cls = GDNState
 
         # TODO: Enable TP for linear attn
         self.caps.update({"supports_tp": False})
@@ -244,9 +239,7 @@ class Qwen3NextModel(Model):
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
-        input_ids = prepare_for_attn(input_ids, params)
-        prepare_for_recurrence(input_ids, params, self)
-        return input_ids
+        return prepare_for_attn(input_ids, params)
 
 
     @override
