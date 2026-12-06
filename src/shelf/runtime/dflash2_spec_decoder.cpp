@@ -904,7 +904,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             *decoder.sequence, requests, prompt_tokens + offset, n, offset, final_chunk,
             final_chunk ? &decoder.sampling : nullptr, decoder.sample_index);
         if (final_chunk) requests[0].token_bitmask = token_bitmask;
-        std::vector<ExecuteBatchOptions> poptions = build_gdn_options(decoder, 1u);
+        std::vector<ExecuteBatchOptions> poptions(decoder.gdn_ranks.size());
         const bool capture_inline_tail =
             inline_tail_capture != nullptr &&
             inline_tail_capture->tail_position > offset &&
@@ -1236,8 +1236,7 @@ Status run_single_target(
         *decoder.sequence, requests, &single, 1u, position, 1u, false,
         TokenIdsLocation::Host, &decoder.sampling, decoder.sample_index);
     requests[0].token_bitmask = token_bitmask;
-    std::vector<ExecuteBatchOptions> soptions = decoder.config.serial_verify
-        ? std::vector<ExecuteBatchOptions>(decoder.gdn_ranks.size()) : build_gdn_options(decoder, 1u);
+    std::vector<ExecuteBatchOptions> soptions(decoder.gdn_ranks.size());
     for (ExecuteBatchOptions& option : soptions) option.tp_graph_replay_only = true;
     auto executed = run_target_batch(decoder, batch, soptions);
     if (!executed.ok()) return executed.status();

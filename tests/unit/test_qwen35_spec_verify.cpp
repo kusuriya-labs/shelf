@@ -4,6 +4,7 @@
 #include <shelf/runtime/spec_verify_options.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -109,9 +110,76 @@ void expect_pages_for_tokens(const char* name, uint32_t tokens, uint32_t page_to
     check(shelf::runtime::spec_pages_for_tokens(tokens, page_tokens) == expected,
           std::string(name) + ": pages");
 }
+void check_committed_target_options() {
+    namespace rt = shelf::runtime;
+    struct TargetHook final : rt::TpBatchHook {
+        unsigned prefills = 0;
+        unsigned decodes = 0;
+        shelf::Status on_sequence_created(const rt::PagedSequenceState&) override { return shelf::Status::make_ok(); }
+        shelf::Status on_sequence_released(const rt::PagedSequenceState&) override { return shelf::Status::make_ok(); }
+        shelf::Result<rt::BatchExecutionOutput> on_execute(const rt::ScheduledBatch&) override {
+            return shelf::Status::invalid_state("rank options missing", __FILE__, __LINE__);
+        }
+        shelf::Result<rt::BatchExecutionOutput> on_execute(
+            const rt::ScheduledBatch& batch, const rt::ExecuteBatchOptions* options) override {
+            const bool prefill = batch.num_prefill_requests == 1u;
+            prefills += prefill;
+            decodes += batch.num_decode_requests;
+            const rt::ExecuteBatchOptions empty{};
+            for (unsigned r = 0; r < 2u; ++r) {
+                const auto& opt = options[r];
+                check(opt.gdn_spec_history == empty.gdn_spec_history &&
+                      opt.gdn_compact == empty.gdn_compact &&
+                      opt.qsa_spec_history == empty.qsa_spec_history &&
+                      opt.ple_conv_history == empty.ple_conv_history,
+                      "確定する行には検証履歴を渡さない");
+                check(opt.tp_graph_replay_only == !prefill, "単一 decode で TP Graph を再利用する");
+                if (prefill) {
+                    const auto& plan = opt.prefix_capture;
+                    check(plan.request_count == 1u && plan.requests &&
+                          plan.requests->capture_rows == 3u && plan.requests->destination_slot == 2u,
+                          "prefill の各 rank に prefix 境界を渡す");
+                }
+            }
+            return shelf::Status::invalid_state("検査完了", __FILE__, __LINE__);
+        }
+    } hook;
+    rt::Executor target;
+    target.config.max_batch_rows = 64u;
+    target.config.target_hidden_tap_count = 1u;
+    rt::DFlash2Config config;
+    config.num_target_layer_ids = 1u;
+    rt::dflash2::DFlash2Executor draft;
+    draft.config = &config;
+    rt::dflash2::DFlash2ContextState context;
+    rt::PagedSequenceState sequence;
+    sequence.max_seq_len = 128u;
+    rt::DFlash2SpecDecoder decoder;
+    decoder.initialized = true;
+    decoder.target = &target;
+    decoder.draft = &draft;
+    decoder.context = &context;
+    decoder.sequence = &sequence;
+    decoder.tp_hook = &hook;
+    decoder.gdn_ranks.resize(2u);
+    for (auto& rank : decoder.gdn_ranks) {
+        rank.spec_state.qsa.rows = 8u;
+        rank.spec_state.ple.rows = 8u;
+        rank.compact_delta_layer_stride = 8u;
+    }
+    const std::array<rt::PrefixBoundaryCapturePlan, 2> plans{};
+    const rt::DFlash2InlineTailCapture capture{3u, 2u, plans, {}};
+    const int32_t prompt[] = {1, 2, 3, 4};
+    auto prefill = rt::dflash2_spec_prefill(decoder, prompt, 4u, 0u, 0u, {}, 0u, 0u, nullptr, &capture);
+    auto step = rt::dflash2_spec_step(decoder, 4, 1u);
+    check(!prefill.ok() && !step.ok() && hook.prefills == 1u && hook.decodes == 1u,
+          "prefill と最終トークンが rank ごとの実行経路に到達する");
+}
+
 }  // namespace
 
 int main() {
+    check_committed_target_options();
     {
         shelf::runtime::GdnStatePoolDeviceView gdn{};
         check(shelf::runtime::supports_ngram_history(gdn), "attention のみの検証");

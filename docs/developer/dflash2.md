@@ -38,6 +38,7 @@ verify し、一致した prefix だけを commit する。
   arena / stream は `Qwen35ComputeRuntime` の accessor から取得する。
 - `--serve-stdio` は `DFlashServeContext` 経由で同じ decoder 設定を作る。
   `shelf-server` も `--dflash2-model-dir` / `--dflash2-drafts` / `--dflash2-max-sessions` を転送する。
+- プロンプトの prefill と候補数ゼロの単一トークン decode は、その場で状態を確定するため、検証用の履歴や compact log を target に渡さない。prefill の prefix 境界保存と PLE 入力、単一トークン decode の TP Graph 再利用設定は各 rank に渡す。
 - serve mode は複数 request の target verify を 1 batch に統合する（batched verify）。
   scheduler の in-flight request をまとめて 1 round 実行し、draft も 1 回の batched
   drafter forward（`dflash2_propose_batch`）で生成する。
@@ -646,7 +647,7 @@ verify は target の rolling state を進めるため、reject された draft 
     `Executor::replay_qsa_spec_state()` が受理 path の row と position で
     同じ QSA key cache を回す。tree は受理 path が兄弟 row を飛ばすため、
     per-row history の単純復元では足りない。
-- PLE conv state: 同じ history で row 単位に戻す。PLE を持つ target の tree verify は
+- PLE conv state: 同じ history で row 単位に戻す。Qwen4-35B-A3B など PLE を持つ target の tree verify は
   未対応で、decoder 作成時に `Status::unsupported` を返す。
 
 buffer は rank ごとに `create_spec_state_history()`（`QSA / PLE` の optional pool と
@@ -655,8 +656,7 @@ buffer は rank ごとに `create_spec_state_history()`（`QSA / PLE` の option
 `max(history_rows, num_drafts + 1, tree_budget)`、batched が `max_rows` である。
 serve の TP=1 経路では rank binding に `executor` と `model_state` を渡す必要がある。
 
-journal は verify の QSA key cache が 1 row あたり `head_dim` の BF16 を書くだけで、
-通常 decode（history が null）には影響しない。
+QSA の journal を target に渡すのはツリー検証時だけである。各行に `head_dim` 個の BF16 キーを書き込む。
 
 ### batched step
 

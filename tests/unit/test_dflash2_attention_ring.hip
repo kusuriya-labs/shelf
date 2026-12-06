@@ -66,6 +66,7 @@ struct RingAttentionCase {
     uint32_t seed = 1;
     float scale = 1.0f;
     bool random = false;
+    bool is_causal = false;
     std::vector<bf16_t> q;
     std::vector<bf16_t> k_ctx;
     std::vector<bf16_t> v_ctx;
@@ -139,7 +140,7 @@ static bool run_case(
         dq.data<bf16_t>(), q_features, dkc.data<bf16_t>(), dvc.data<bf16_t>(), c.context_rows,
         kv_features, dkn.data<bf16_t>(), dvn.data<bf16_t>(), c.block_rows, kv_features,
         dout.data<bf16_t>(), q_features, c.q_heads, c.kv_heads, c.head_dim, c.context_start,
-        c.block_start, c.window, c.scale, stream);
+        c.block_start, c.window, c.scale, stream, c.is_causal);
     check(err == hipSuccess, "contiguous attention launch");
     check(hipStreamSynchronize(stream) == hipSuccess, "contiguous sync");
     contiguous_out.resize(static_cast<std::size_t>(c.block_rows) * q_features);
@@ -204,7 +205,7 @@ static void compare_ring(
         dq.data<bf16_t>(), q_features, dkr.data<bf16_t>(), dvr.data<bf16_t>(), c.capacity,
         c.context_rows, c.context_start, kv_features, dkn.data<bf16_t>(), dvn.data<bf16_t>(),
         c.block_rows, kv_features, dout.data<bf16_t>(), q_features, c.q_heads, c.kv_heads,
-        c.head_dim, c.block_start, c.window, c.scale, stream);
+        c.head_dim, c.block_start, c.window, c.scale, stream, c.is_causal);
     check(err == hipSuccess, tag + " ring launch");
     check(hipStreamSynchronize(stream) == hipSuccess, tag + " ring sync");
     std::vector<bf16_t> got(want.size());
@@ -227,7 +228,7 @@ static void compare_ring(
             dq.data<bf16_t>(), q_features, dkr.data<bf16_t>(), dvr.data<bf16_t>(), c.capacity,
             c.context_rows, c.context_start, kv_features, dkn.data<bf16_t>(), dvn.data<bf16_t>(),
             c.block_rows, kv_features, dout.data<bf16_t>(), q_features, c.q_heads, c.kv_heads,
-            c.head_dim, c.block_start, c.window, c.scale, stream);
+            c.head_dim, c.block_start, c.window, c.scale, stream, c.is_causal);
         check(gerr == hipSuccess, tag + " gqa ring launch");
         check(hipStreamSynchronize(stream) == hipSuccess, tag + " gqa ring sync");
         std::vector<bf16_t> got_g(want.size());
@@ -466,6 +467,20 @@ int main() {
         run_compare(arena, stream, c, "gqa one wrap ctx8 start3 cap8");
         c.q_heads = 16u;
         run_compare(arena, stream, c, "gqa 16/2 wrapped ring");
+    }
+    {
+        RingAttentionCase c;
+        c.q_heads = 16u;
+        c.kv_heads = 2u;
+        c.head_dim = 128u;
+        c.context_rows = 1920u;
+        c.block_rows = 8u;
+        c.block_start = c.context_rows;
+        c.window = 2048u;
+        c.capacity = 2048u;
+        c.random = true;
+        c.is_causal = true;
+        run_compare(arena, stream, c, "GQA=8 causal ctx1920");
     }
     {
         RingAttentionCase c;

@@ -90,6 +90,14 @@ Result<MoeExpertGroupWeights> load_moe_expert_group_impl(
         return Status::invalid_argument(
             "load_moe_expert_group: plan source count mismatch", __FILE__, __LINE__);
     }
+    for (const auto& src : plan.sources) {
+        const std::uint32_t plane_rows =
+            src.projection == MoeExpertProjection::Down ? plan.w2_rows : plan.w13_rows;
+        if (static_cast<std::uint64_t>(src.row_offset) + src.rows > plane_rows) {
+            return Status::invalid_argument(
+                "load_moe_expert_group: expert source rows out of plane", __FILE__, __LINE__);
+        }
+    }
     if (host_experts != 0u) {
         if (host_arena == nullptr || host_out == nullptr) {
             return Status::invalid_argument(

@@ -239,6 +239,21 @@ SHELF_QWEN4_35B_MEGAKERNEL=0 build/shelf-bench tg --model-dir "$MODEL" \
 
 R9700 1 枚（`gfx1201`）、ROCm 10.2、Release、`Qwen4-35B-A3B` EXL3-INT8 4 bpw、`--max-seq-len 2048 --temperature 0` での実測比較である（基点 `221af08a` 上での汎用 DFlash2 統合）。`is_causal=true` + `num_target_layers=null` の汎用 `DFlash2DraftModel`（`block_size=8` / `target_layer_ids=[19,23,27,31,35]` / `sliding_window=2048` / `Int8W32` codebook）を `--dflash2-drafts 7` で `qwen4_35b_verify_megakernel_kernel`（`M=8`）へ直接接続し、`MEAN_STREAMS` 4-stream BF16 平均 tap を統合している。
 
+### チェーン検証時の prefill と単一トークン decode
+
+R9700 1 枚、ROCm 10.2、Release、HIP Graph 有効、FP8 drafter、候補数 7、`--max-seq-len 4096 --temperature 0 --prefix-cache 0` で、CLI から 64 トークンを生成した。入力はコード編集プロンプトの ID 列（256 トークンと 1920 トークン）である。修正前と修正後のバイナリを同一ジョブ内で交互に 2 回ずつ実行し、表は 2 回の平均を示す。混入フラグはすべて 0 だった。「修正前」は prefill と単一トークン decode にも検証履歴を渡す構成を指す。
+
+| 入力トークン数 | KV | Prefill 修正前 (ms) | Prefill 修正後 (ms) | Decode 修正前 (tok/s) | Decode 修正後 (tok/s) |
+|---:|---|---:|---:|---:|---:|
+| 256 | BF16 | 518.4 | 513.3 | 112.40 | 112.08 |
+| 256 | ROTG4 K4V4 | 586.4 | 516.0 | 115.66 | 115.36 |
+| 1920 | BF16 | 872.2 | 840.4 | 87.33 | 87.19 |
+| 1920 | ROTG4 K4V4 | 864.1 | 854.3 | 72.71 | 72.43 |
+
+全条件で修正前後の生成 ID、ラウンド数、受理数が一致した。Decode は ±0.4% 以内で差はなく、prefill の短縮は BF16 KV・入力 1920 の約 3.6% が最大である。同一バイナリでも prefill は 1 回ごとに最大 2 割変動する（256 トークン ROTG4 の修正前は 646.1 / 526.7 ms）ため、入力 256 の差は誤差の範囲である。BF16 KV の非投機 AR は入力 256 で 117.10 tok/s、1920 で 113.72 tok/s で、いずれも投機時と同じ 64 個の ID を生成した。
+
+別に BF16 KV、入力 1920、生成 16 トークンをトレースしたところ、CLI の QSA キー更新に要した GPU 時間は直列カーネル 10 回の 12.848 ms から、並列ブロック処理と件数更新各 10 回の合計 0.076 ms になった。CLI と単一要求の stdio はどちらも修正前後を通じて 7 ラウンドすべてで Verify Megakernel を使用した。
+
 ### `--serve-stdio` 定常実測（ウォームアップ後、`--prefix-cache 0 --max-concurrent-requests 1`）
 
 - **計測条件・位置づけ**: 単一 GPU 専有（ホスト内他 GPU 隔離）・ウォームアップ 32 token 除外後の **各 1 試行・短出力（92〜255 dec_tok）参考計測** であり、[methodology.md](methodology.md) §9.2 の 1,024+ token 複数試行・中央値基準ではない。
