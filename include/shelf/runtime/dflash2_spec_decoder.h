@@ -284,11 +284,12 @@ Result<DFlash2SpecIterationOutput> dflash2_spec_step(
     uint32_t remaining_tokens,
     uint32_t proposal_drafts = 0u,
     const int32_t* precomputed_drafts = nullptr,
-    uint32_t verify_limit = UINT32_MAX);
+    uint32_t verify_limit = UINT32_MAX,
+    int32_t stop_after_token = -1);
 
 Result<DFlash2SpecIterationOutput> dflash2_spec_step_tree(
     DFlash2SpecDecoder& decoder, int32_t pending_token, uint32_t remaining_tokens,
-    uint32_t verify_limit = UINT32_MAX);
+    uint32_t verify_limit = UINT32_MAX, int32_t stop_after_token = -1);
 
 struct DFlash2SpecBatchCompact {
     float* delta = nullptr;
@@ -360,6 +361,7 @@ struct DFlash2SpecBatchSlot {
     bool disable_tree = false;
     bool batch_anchor_only = false;
     uint32_t max_verify_rows = UINT32_MAX;
+    int32_t phase_boundary = -1;
 };
 
 Result<std::vector<int32_t>> dflash2_spec_propose_slot(

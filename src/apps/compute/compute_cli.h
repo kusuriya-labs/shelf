@@ -9,10 +9,39 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace shelf::app {
+
+struct ComputePostThinkingOptions {
+    std::optional<float> temperature;
+    std::optional<float> top_p;
+    std::optional<float> min_p;
+    std::optional<uint32_t> top_k;
+    int32_t open_token = -1;
+    int32_t close_token = -1;
+    bool open_token_set = false;
+    bool close_token_set = false;
+
+    shelf::runtime::SamplingConfig apply(shelf::runtime::SamplingConfig base) const noexcept {
+        base.temperature = temperature.value_or(base.temperature);
+        base.top_p = top_p.value_or(base.top_p);
+        base.min_p = min_p.value_or(base.min_p);
+        base.top_k = top_k.value_or(base.top_k);
+        return base;
+    }
+
+    bool has_sampling_override() const noexcept {
+        return temperature.has_value() || top_p.has_value() ||
+               min_p.has_value() || top_k.has_value();
+    }
+
+    bool any_set() const noexcept {
+        return has_sampling_override() || open_token_set || close_token_set;
+    }
+};
 
 struct ComputeOptions {
     std::string model_dir;
@@ -41,6 +70,7 @@ struct ComputeOptions {
     int tp_combine_f32 = 0;
     bool serve_stdio = false;
     shelf::runtime::SamplingConfig sampling;
+    ComputePostThinkingOptions post_thinking{};
     std::string dflash2_model_dir;
     unsigned long dflash2_drafts = 7;
     bool dflash2_adaptive = false;
@@ -94,6 +124,11 @@ void compute_usage(const char* prog);
 int parse_compute_options(int argc, char** argv, ComputeOptions& opt);
 
 int validate_compute_options(const ComputeOptions& opt);
+
+bool resolve_post_thinking_options(const ComputeOptions& opt,
+                                   uint32_t vocab_size,
+                                   shelf::runtime::PostThinkingSampling& out,
+                                   std::string& error);
 
 using ::shelf::io::read_input_ids;
 

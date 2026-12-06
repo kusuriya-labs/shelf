@@ -446,7 +446,7 @@ TP=2 と FP8 KV を使う。
 model / messages / stream
 stream_options（include_usage のみ）
 max_tokens / max_completion_tokens（両方指定で値が異なる場合は reject）
-temperature / top_p / min_p / top_k / seed / stop
+temperature / top_p / min_p / top_k / seed / post_thinking / stop
 tools / tool_choice
 reasoning_effort（low / medium / xhigh）
 chat_template_kwargs（enable_thinking / preserve_thinking）
@@ -457,8 +457,21 @@ n=1 / frequency_penalty=0 / presence_penalty=0
 
 Chat では `user`、`metadata`、`service_tier`、`parallel_tool_calls=true` を受理するが、使用しない。`store` は `false` のみ受理し、`true` は拒否する。`frequency_penalty` と `presence_penalty` は未指定または 0 のみ受理する。
 
-`top_k` / `min_p` は Shelf extension である。指定がない値の既定は
-`temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `top_k=0` である。`seed` を省略または `null` にした場合はリクエストごとにランダムな 63-bit 正整数（`1`〜`2^63 - 1`）を自動発行する（`seed=0` を含む有効整数を明示指定した場合はその値をそのまま使用する）。
+`top_k` / `min_p` / `post_thinking` は Shelf extension である。指定がない値の既定は
+`temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `top_k=0` で、`post_thinking` は未指定（無効）である。`seed` を省略または `null` にした場合はリクエストごとにランダムな 63-bit 正整数（`1`〜`2^63 - 1`）を自動発行する（`seed=0` を含む有効整数を明示指定した場合はその値をそのまま使用する）。
+
+`post_thinking` を指定すると、思考終了トークン（`</think>`）確定後の回答フェーズのみサンプリングパラメータを上書きする（`temperature` / `top_p` / `min_p` / `top_k` のうち 1 項目以上を指定、省略項目と `seed` はベース設定を継承）。`chat_template_kwargs.enable_thinking=false` との併用、非 reasoning モデル、単一 close token を持たないモデル、および Hy4-flash では HTTP 400 で拒否する。境界契約の詳細は [../developer/sampling.md](../developer/sampling.md#思考終了後のサンプリング) を参照。
+
+```json
+{
+  "model": "shelf",
+  "messages": [{"role": "user", "content": "2+2は？"}],
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 20,
+  "post_thinking": {"temperature": 0.6}
+}
+```
 
 ### reasoning（thinking）
 
@@ -631,7 +644,7 @@ request の KV / GDN / token stream には影響しない。
 message として扱う。tool は `type: function`、`name`、`description`、
 `parameters` を同じ object に置く。tool の実行と結果の再送はクライアントが行う。
 
-`max_output_tokens`、`temperature`、`top_p`、`seed`、`reasoning.effort`
+`max_output_tokens`、`temperature`、`top_p`、`seed`、`post_thinking`、`reasoning.effort`
 （`low` / `medium` / `xhigh`）、`tool_choice`（`auto` / `none` / `required` / 関数名指定）、
 `parallel_tool_calls: true`、`truncation: disabled`、空の `include` または
 `include: ["reasoning.encrypted_content"]` を受け付ける。後者を指定しても暗号化された思考は返さない。

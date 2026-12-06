@@ -287,7 +287,8 @@ Result<MtpIterationOutput> mtp_spec_step(
     state::PagedSequenceState& target_sequence,
     int32_t pending_token,
     uint32_t remaining_tokens,
-    const int32_t* precomputed_drafts = nullptr);
+    const int32_t* precomputed_drafts = nullptr,
+    int32_t stop_after_token = -1);
 
 // The draft phase of one MTP round: it advances the drafter's own 1-layer state over the
 // tokens the target committed last round, samples the draft proposals, and snapshots the
@@ -334,6 +335,7 @@ struct MtpSpecBatchSlot {
     bool ignore_eos = false;
     MtpBoundaryCapture* boundary_capture = nullptr;
     const int32_t* precomputed_drafts = nullptr;
+    int32_t stop_after_token = -1;
 };
 
 struct MtpSpecBatchOutput {

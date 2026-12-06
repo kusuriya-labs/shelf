@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace shelf::scheduling {
@@ -13,6 +14,25 @@ struct SamplingConfig {
     uint32_t top_k = 0u;
     uint64_t seed = 0u;
     uint8_t langmix_guard_flags = 0u;
+};
+
+struct PostThinkingSampling {
+    bool enabled = false;
+    int32_t open_token = -1;
+    int32_t close_token = -1;
+    SamplingConfig sampling{};
+};
+
+struct PostThinkingSamplingState {
+    PostThinkingSampling config{};
+    bool active = false;
+
+    void reset_for_prompt(const PostThinkingSampling& cfg,
+                          const int32_t* input_tokens,
+                          std::size_t input_count) noexcept;
+    void ingest_token(int32_t token_id) noexcept;
+    SamplingConfig resolve(const SamplingConfig& base) const noexcept;
+    int32_t stop_after_token() const noexcept;
 };
 
 enum class SamplingMode : uint8_t {
@@ -33,6 +53,8 @@ struct SamplingRequest {
 };
 
 Status validate_sampling_config(const SamplingConfig& config);
+
+Status validate_post_thinking_sampling(const PostThinkingSampling& config, uint64_t vocab_size = 0);
 
 SamplingRequest make_sampling_request(
     const SamplingConfig& config,

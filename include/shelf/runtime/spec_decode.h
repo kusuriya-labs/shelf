@@ -47,6 +47,12 @@ Status spec_greedy_accept(
     bool bonus_token_enabled,
     SpecVerifyResult& out);
 
+inline bool spec_accept_serial_draft(int32_t sampled, int32_t draft, int32_t stop_after_token) noexcept {
+    return sampled == draft && sampled != stop_after_token;
+}
+
+bool spec_truncate_after_token(SpecVerifyResult& result, int32_t stop_after_token) noexcept;
+
 bool spec_bound_result(SpecVerifyResult& result, uint32_t remaining_tokens,
                        const shelf::scheduling::StopTokens& stop_tokens);
 

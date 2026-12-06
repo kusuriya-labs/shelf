@@ -36,6 +36,12 @@ int main(int argc, char** argv) {
     if (parse_rc != shelf::app::kComputeParseOk) return parse_rc;
     const int validate_rc = shelf::app::validate_compute_options(opt);
     if (validate_rc != shelf::app::kComputeParseOk) return validate_rc;
+    shelf::runtime::PostThinkingSampling post_thinking{};
+    std::string post_error;
+    if (!shelf::app::resolve_post_thinking_options(opt, 0u, post_thinking, post_error)) {
+        fprintf(stderr, "invalid post-thinking option: %s\n", post_error.c_str());
+        return shelf::app::kComputeParseError;
+    }
     shelf::core::set_process_runtime_tuning(opt.tuning);
 
     if (opt.serve_stdio && !shelf::app::configure_serve_host_memory()) {
@@ -369,13 +375,23 @@ int main(int argc, char** argv) {
     if (opt.serve_stdio) {
         return shelf::app::run_serve_stdio(*runtime, dflash_serve);
     }
+    if (post_thinking.enabled) {
+        const auto status = shelf::runtime::validate_post_thinking_sampling(
+            post_thinking, runtime->model_info().vocab_size);
+        if (!status.ok()) {
+            fprintf(stderr, "invalid post-thinking option: %s\n", status.message().c_str());
+            (void)runtime->shutdown();
+            return shelf::app::kComputeParseError;
+        }
+    }
     printf("DECODE_BACKEND=%s\n",
            shelf::runtime::decode_backend_name(
                runtime->config().decode_backend));
     if (opt.mtp) {
         return shelf::app::run_mtp_shot(*runtime, prompt_ids, opt.max_new_tokens,
                                         runtime->config().mtp_drafts,
-                                        opt.mtp_stats, opt.kv_cache_dtype, opt.sampling);
+                                        opt.mtp_stats, opt.kv_cache_dtype, opt.sampling,
+                                        post_thinking);
     }
     if (shelf::app::compute_dflash_enabled(opt)) {
         return shelf::app::run_dflash2_shot(*runtime, prompt_ids, opt.max_new_tokens, dflash_config,
@@ -383,9 +399,10 @@ int main(int argc, char** argv) {
                                 opt.dflash2_stats, opt.dflash2_adaptive,
                                 opt.dflash2_tree && opt.dflash2_tree_budget != opt.dflash2_drafts + 1,
                                 opt.dflash2_tree_budget ? opt.dflash2_tree_budget - opt.dflash2_drafts - 1 : opt.dflash2_tree_extra,
-                                opt.dflash2_tree_budget, opt.kv_cache_dtype, opt.sampling);
+                                opt.dflash2_tree_budget, opt.kv_cache_dtype, opt.sampling,
+                                post_thinking);
     }
     return shelf::app::run_single_shot(*runtime, prompt_ids, opt.max_new_tokens,
                                     opt.sampling, opt.kv_cache_dtype,
-                                    opt.dump_logits_path);
+                                    opt.dump_logits_path, post_thinking);
 }

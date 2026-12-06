@@ -126,6 +126,7 @@ struct RuntimeRequest {
     JaLangMixRequestState langmix{};
 
     std::string error_message;
+    PostThinkingSamplingState post_thinking{};
 };
 
 Status admit_request(
@@ -171,6 +172,8 @@ bool thinking_budget_enabled(const RuntimeRequest& request) noexcept;
 uint32_t thinking_allowance(const RuntimeRequest& request) noexcept;
 
 void note_generated_token(RuntimeRequest& request, int32_t token) noexcept;
+
+SamplingConfig active_sampling(const RuntimeRequest& request) noexcept;
 
 int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept;
 

@@ -136,14 +136,16 @@ class ContinuousBatcher {
         std::vector<int32_t> input_tokens,
         uint32_t max_new_tokens,
         const SamplingConfig& sampling,
-        const ThinkingBudget& thinking);
+        const ThinkingBudget& thinking,
+        const PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit(
         std::vector<int32_t> input_tokens,
         uint32_t max_new_tokens,
         const SamplingConfig& sampling,
         bool speculative_decode,
-        const ThinkingBudget& thinking);
+        const ThinkingBudget& thinking,
+        const PostThinkingSampling& post_thinking = {});
 
     Status cancel(uint64_t id);
 

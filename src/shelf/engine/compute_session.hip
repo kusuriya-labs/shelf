@@ -1087,30 +1087,36 @@ Result<uint64_t> ComputeSession::submit(
     std::vector<int32_t> input_ids,
     uint32_t max_new_tokens,
     const runtime::SamplingConfig& sampling,
-    const runtime::ThinkingBudget& thinking) {
+    const runtime::ThinkingBudget& thinking,
+    const runtime::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
-    if (state.config_.dflash2_tree_budget_auto && sampling.temperature != 0.0f) {
+    const bool any_stochastic =
+        sampling.temperature != 0.0f ||
+        (post_thinking.enabled && post_thinking.sampling.temperature != 0.0f);
+    if (state.config_.dflash2_tree_budget_auto && any_stochastic) {
         return state.batcher_->submit(std::move(input_ids), max_new_tokens, sampling, false,
-                                      thinking);
+                                      thinking, post_thinking);
     }
-    return state.batcher_->submit(std::move(input_ids), max_new_tokens, sampling, thinking);
+    return state.batcher_->submit(std::move(input_ids), max_new_tokens, sampling, thinking,
+                                  post_thinking);
 }
 
 Result<uint64_t> ComputeSession::submit_unconstrained_decode(
     std::vector<int32_t> input_ids, uint32_t max_new_tokens,
     const runtime::SamplingConfig& sampling,
-    const runtime::ThinkingBudget& thinking) {
+    const runtime::ThinkingBudget& thinking,
+    const runtime::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
     return state.batcher_->submit(std::move(input_ids), max_new_tokens, sampling, false,
-                                  thinking);
+                                  thinking, post_thinking);
 }
 
 Status ComputeSession::set_token_bitmask(uint64_t id, const uint32_t* mask,
@@ -1125,14 +1131,15 @@ Status ComputeSession::set_token_bitmask(uint64_t id, const uint32_t* mask,
 Result<uint64_t> ComputeSession::submit_structured_dflash(
     std::vector<int32_t> input_ids, uint32_t max_new_tokens,
     const runtime::SamplingConfig& sampling,
-    const runtime::ThinkingBudget& thinking) {
+    const runtime::ThinkingBudget& thinking,
+    const runtime::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
     return state.batcher_->submit(std::move(input_ids), max_new_tokens, sampling, true,
-                                  thinking);
+                                  thinking, post_thinking);
 }
 
 Status ComputeSession::set_structured_dflash(uint64_t id, bool delayed,

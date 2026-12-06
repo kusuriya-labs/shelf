@@ -79,11 +79,16 @@ uint32_t thinking_allowance(const RuntimeRequest& request) noexcept {
                : request.thinking.tokens - request.generated_tokens;
 }
 
+SamplingConfig active_sampling(const RuntimeRequest& request) noexcept {
+    return request.post_thinking.resolve(request.sampling);
+}
+
 void note_generated_token(RuntimeRequest& request, int32_t token) noexcept {
     if (!request.thinking_closed && request.thinking.close_token >= 0 &&
         token == request.thinking.close_token) {
         request.thinking_closed = true;
     }
+    request.post_thinking.ingest_token(token);
     if (ja_langmix_guard_enabled()) {
         request.langmix.ingest_token(token);
         request.sampling.langmix_guard_flags = request.langmix.active_flags();
@@ -91,13 +96,14 @@ void note_generated_token(RuntimeRequest& request, int32_t token) noexcept {
 }
 
 int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept {
-    note_generated_token(request, token);
-    if (request.thinking_closed) return token;
-    if (!thinking_budget_enabled(request)) return token;
-    if (request.generated_tokens >= request.thinking.tokens) {
-        token = request.thinking.close_token;
+    if (!request.thinking_closed && thinking_budget_enabled(request) &&
+        request.generated_tokens >= request.thinking.tokens &&
+        token != request.thinking.close_token) {
+        note_generated_token(request, request.post_thinking.config.enabled ? request.thinking.close_token : token);
         request.thinking_closed = true;
+        return request.thinking.close_token;
     }
+    note_generated_token(request, token);
     return token;
 }
 

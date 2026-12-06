@@ -54,8 +54,10 @@ bool env_flag_enabled(const char* name) {
 }
 
 bool serial_greedy_verify(const runtime::Executor& executor, bool moe_model,
-                          const runtime::SamplingConfig& sampling) {
+                          const runtime::SamplingConfig& sampling,
+                          const runtime::PostThinkingSampling& post_thinking) {
     return sampling.temperature == 0.0f &&
+           (!post_thinking.enabled || post_thinking.sampling.temperature == 0.0f) &&
            (executor.config.custom_decode.prefer_full_prefill_without_prefix_cache || moe_model) &&
            env_flag_enabled("SHELF_MOE_SERIAL_VERIFY");
 }
@@ -77,8 +79,12 @@ void append_ngram_metrics(SpeculationResult& result,
 Result<SpeculationResult> SpeculationRunner::run_mtp(
     ComputeSession& session, const std::vector<int32_t>& prompt_ids,
     unsigned long max_new_tokens, uint32_t mtp_drafts,
-    const runtime::SamplingConfig& sampling) {
+    const runtime::SamplingConfig& sampling,
+    const runtime::PostThinkingSampling& post_thinking) {
     ComputeSession::Impl& impl = *session.impl_;
+    const Status post_status = runtime::validate_post_thinking_sampling(
+        post_thinking, impl.executor().model.geometry.vocab_size);
+    if (!post_status.ok()) return post_status;
     runtime::ScopedJaLangMixTables guard_tables(impl.langmix_);
     runtime::Executor& executor = impl.executor();
     auto& slot_pool = impl.slot_pool();
@@ -96,7 +102,8 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
 
     shelf::runtime::mtp::MtpDrafterConfig drafter_config;
     drafter_config.serial_verify =
-        serial_greedy_verify(executor, impl.model().moe_model() != nullptr, sampling);
+        serial_greedy_verify(executor, impl.model().moe_model() != nullptr, sampling,
+                             post_thinking);
     drafter_config.num_drafts = mtp_drafts;
     drafter_config.window_tokens = static_cast<uint32_t>(impl.config_.mtp_window);
     drafter_config.sink_tokens = static_cast<uint32_t>(impl.config_.mtp_sink);
@@ -192,13 +199,16 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     const uint32_t mtp_boundary =
         (impl.model().moe_model() || executor.config.custom_decode.prefer_full_prefill_without_prefix_cache) && session.prefix_cache_active()
         ? runtime::dflash2_prefill_tail_position(prompt_ids.size(), impl.config_.page_tokens) : 0u;
-    runtime::SamplingConfig prefill_sampling = sampling;
+    runtime::SamplingConfig base_sampling = sampling;
+    runtime::PostThinkingSamplingState post_state;
+    post_state.reset_for_prompt(post_thinking, prompt_ids.data(), prompt_ids.size());
     runtime::JaLangMixRequestState langmix;
     const bool langmix_enabled = runtime::ja_langmix_guard_enabled();
     if (langmix_enabled) {
-        langmix.reset_for_prompt(prompt_ids);
-        prefill_sampling.langmix_guard_flags = langmix.active_flags();
+        langmix.reset_for_prompt(prompt_ids, post_thinking.enabled ? post_thinking.close_token : -1);
+        base_sampling.langmix_guard_flags = langmix.active_flags();
     }
+    runtime::SamplingConfig prefill_sampling = post_state.resolve(base_sampling);
     auto prefill_result = shelf::runtime::mtp::mtp_spec_prefill(
         *drafter, executor, sequence, prompt_ids.data(),
         static_cast<uint32_t>(prompt_ids.size()), prefill_sampling, nullptr, nullptr, 0u, mtp_boundary);
@@ -209,10 +219,12 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     int32_t pending = prefill_result.value().pending_token;
     SpeculationResult result;
     result.generated_ids.push_back(pending);
+    post_state.ingest_token(pending);
     if (langmix_enabled) {
         langmix.ingest_token(pending);
-        drafter->sampling.langmix_guard_flags = langmix.active_flags();
+        base_sampling.langmix_guard_flags = langmix.active_flags();
     }
+    drafter->sampling = post_state.resolve(base_sampling);
     runtime::OnlineNgramMatcher ngram(impl.config_.ngram);
     if (impl.config_.ngram.enabled) {
         ngram.ingest_span(prompt_ids);
@@ -222,9 +234,9 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     const auto t_prefill_end = std::chrono::steady_clock::now();
 
     const auto t_decode_start = std::chrono::steady_clock::now();
-    const bool stochastic = sampling.temperature != 0.0f;
     bool finished = shelf::scheduling::is_stop_token(text_config.stop_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
+        const bool stochastic = drafter->sampling.temperature != 0.0f;
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
         runtime::OnlineNgramProposal prop{};
@@ -242,7 +254,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         }
         auto step_result = shelf::runtime::mtp::mtp_spec_step(
             *drafter, executor, sequence, pending, remaining,
-            prop.hit ? prop.tokens.data() : nullptr);
+            prop.hit ? prop.tokens.data() : nullptr, post_state.stop_after_token());
         if (!step_result.ok()) {
             cleanup();
             return step_result.status();
@@ -256,14 +268,16 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
             if (impl.config_.ngram.enabled) {
                 ngram.ingest_timed(step.emitted[i]);
             }
+            post_state.ingest_token(step.emitted[i]);
             if (langmix_enabled) {
                 langmix.ingest_token(step.emitted[i]);
             }
             ++decode_tokens;
         }
         if (langmix_enabled) {
-            drafter->sampling.langmix_guard_flags = langmix.active_flags();
+            base_sampling.langmix_guard_flags = langmix.active_flags();
         }
+        drafter->sampling = post_state.resolve(base_sampling);
         pending = step.pending_token;
         finished = step.finished;
     }
@@ -315,8 +329,12 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     unsigned long max_new_tokens, const runtime::DFlash2Config& dflash_config,
     unsigned long dflash2_drafts, bool adaptive, bool dflash2_tree,
     unsigned long dflash2_tree_extra, unsigned long dflash2_tree_budget,
-    const runtime::SamplingConfig& sampling) {
+    const runtime::SamplingConfig& sampling,
+    const runtime::PostThinkingSampling& post_thinking) {
     ComputeSession::Impl& impl = *session.impl_;
+    const Status post_status = runtime::validate_post_thinking_sampling(
+        post_thinking, impl.executor().model.geometry.vocab_size);
+    if (!post_status.ok()) return post_status;
     runtime::ScopedJaLangMixTables guard_tables(impl.langmix_);
     runtime::Executor& executor = impl.executor();
     const auto& model = impl.model();
@@ -510,7 +528,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     decoder_config.eos_tokens = text_config.stop_tokens;
     decoder_config.host_token_ids = impl.config_.dflash2_host_token_ids;
     decoder_config.serial_verify = !dflash2_tree &&
-        serial_greedy_verify(executor, model.moe_model() != nullptr, sampling);
+        serial_greedy_verify(executor, model.moe_model() != nullptr, sampling, post_thinking);
     auto decoder_result = runtime::create_dflash2_spec_decoder(
         executor, draft, context, sequence, gdn_pool, arena, decoder_config, stream,
         rank_bindings.empty() ? nullptr : &rank_bindings, tp_coord);
@@ -523,14 +541,16 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     runtime::DFlash2SpecDecoder decoder = decoder_result.release();
     runtime::DFlash2SpecTiming timing;
     decoder.timing = &timing;
-    runtime::SamplingConfig dflash_sampling = sampling;
+    runtime::SamplingConfig base_sampling = sampling;
+    runtime::PostThinkingSamplingState post_state;
+    post_state.reset_for_prompt(post_thinking, prompt_ids.data(), prompt_ids.size());
     runtime::JaLangMixRequestState langmix;
     const bool langmix_enabled = runtime::ja_langmix_guard_enabled();
     if (langmix_enabled) {
-        langmix.reset_for_prompt(prompt_ids);
-        dflash_sampling.langmix_guard_flags = langmix.active_flags();
+        langmix.reset_for_prompt(prompt_ids, post_thinking.enabled ? post_thinking.close_token : -1);
+        base_sampling.langmix_guard_flags = langmix.active_flags();
     }
-    runtime::dflash2_spec_decoder_set_sampling(decoder, dflash_sampling);
+    runtime::dflash2_spec_decoder_set_sampling(decoder, post_state.resolve(base_sampling));
 
     SpeculationResult result;
     uint32_t decode_tokens = 0u;
@@ -553,10 +573,12 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     }
     int32_t pending = prefill_result.value().pending_token;
     result.generated_ids.push_back(pending);
+    post_state.ingest_token(pending);
     if (langmix_enabled) {
         langmix.ingest_token(pending);
-        decoder.sampling.langmix_guard_flags = langmix.active_flags();
+        base_sampling.langmix_guard_flags = langmix.active_flags();
     }
+    decoder.sampling = post_state.resolve(base_sampling);
     runtime::OnlineNgramMatcher ngram(impl.config_.ngram);
     if (impl.config_.ngram.enabled) {
         ngram.ingest_span(prompt_ids);
@@ -565,12 +587,12 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     const auto t_prefill_end = std::chrono::steady_clock::now();
 
     const auto t_decode_start = std::chrono::steady_clock::now();
-    const bool stochastic = sampling.temperature != 0.0f;
     runtime::DFlash2AdaptiveController controller(decoder_config.num_drafts);
     std::vector<uint64_t> adaptive_counts(decoder_config.num_drafts + 1u);
     uint64_t adaptive_rounds = 0;
     bool finished = shelf::scheduling::is_stop_token(decoder_config.eos_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
+        const bool stochastic = decoder.sampling.temperature != 0.0f;
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
         const uint32_t k = adaptive ? controller.current_k : decoder_config.num_drafts;
@@ -585,10 +607,12 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
                 if (prop.hit) ngram.note_drafter_skipped();
             }
         }
+        const int32_t stop_after = post_state.stop_after_token();
         auto step_result = dflash2_tree
-            ? runtime::dflash2_spec_step_tree(decoder, pending, remaining, k)
+            ? runtime::dflash2_spec_step_tree(decoder, pending, remaining, k, stop_after)
             : runtime::dflash2_spec_step(decoder, pending, remaining, 0u,
-                                        prop.hit ? prop.tokens.data() : nullptr, prop.hit ? prop.count : k);
+                                        prop.hit ? prop.tokens.data() : nullptr,
+                                        prop.hit ? prop.count : k, stop_after);
         if (!step_result.ok()) {
             (void)runtime::dflash2_spec_decoder_shutdown(decoder);
             (void)runtime::dflash2::dflash2_context_shutdown(context);
@@ -612,14 +636,16 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
             if (impl.config_.ngram.enabled) {
                 ngram.ingest_timed(step.emitted[i]);
             }
+            post_state.ingest_token(step.emitted[i]);
             if (langmix_enabled) {
                 langmix.ingest_token(step.emitted[i]);
             }
             ++decode_tokens;
         }
         if (langmix_enabled) {
-            decoder.sampling.langmix_guard_flags = langmix.active_flags();
+            base_sampling.langmix_guard_flags = langmix.active_flags();
         }
+        decoder.sampling = post_state.resolve(base_sampling);
         pending = step.pending_token;
         finished = step.finished;
     }

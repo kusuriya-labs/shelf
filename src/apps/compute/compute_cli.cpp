@@ -1,10 +1,12 @@
 #include "compute_cli.h"
 #include "arena_budget.h"
+#include "sampling_value.h"
 #include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/models/model_policy.h>
 
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 
@@ -13,6 +15,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -24,6 +29,79 @@ bool parse_uint(const char* s, unsigned long& out) {
     char* end = nullptr;
     out = std::strtoul(s, &end, 10);
     return end != s && *end == '\0';
+}
+
+template<class Integer>
+bool parse_nonnegative_integer(const char* s, Integer& out) {
+    if (s == nullptr || *s < '0' || *s > '9') return false;
+    const char* end = s + std::strlen(s);
+    auto result = std::from_chars(s, end, out);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+bool parse_post_thinking_value(const char* s, double upper_bound, float& out) {
+    char* end = nullptr;
+    errno = 0;
+    const double value = std::strtod(s, &end);
+    return end != s && *end == '\0' && errno != ERANGE &&
+           narrow_sampling_value(value, upper_bound, out);
+}
+
+bool lookup_thinking_tokens_from_model_dir(const std::string& model_dir,
+                                           int32_t& open_token,
+                                           int32_t& close_token,
+                                           std::string& error) {
+    open_token = -1;
+    close_token = -1;
+    if (model_dir.empty()) {
+        error = "model_dir is empty";
+        return false;
+    }
+    const std::filesystem::path tokenizer_path =
+        std::filesystem::path(model_dir) / "tokenizer.json";
+    std::ifstream in(tokenizer_path);
+    if (!in.is_open()) {
+        error = "failed to open " + tokenizer_path.string();
+        return false;
+    }
+    nlohmann::json tj;
+    try {
+        in >> tj;
+    } catch (const nlohmann::json::exception& e) {
+        error = "failed to parse " + tokenizer_path.string() + ": " + e.what();
+        return false;
+    }
+    if (tj.is_object() && tj.contains("model") && tj["model"].is_object() &&
+        tj["model"].contains("vocab") && tj["model"]["vocab"].is_object()) {
+        const auto& vocab = tj["model"]["vocab"];
+        auto find_id = [&](const char* key, int32_t& dst) {
+            auto it = vocab.find(key);
+            if (it != vocab.end() && it->is_number_integer()) {
+                const int64_t tid = it->get<int64_t>();
+                if (tid >= 0 && tid <= std::numeric_limits<int32_t>::max()) {
+                    dst = static_cast<int32_t>(tid);
+                }
+            }
+        };
+        find_id("<think>", open_token);
+        find_id("</think>", close_token);
+    }
+    if (tj.is_object() && tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
+        for (const auto& item : tj["added_tokens"]) {
+            if (!item.is_object() || !item.contains("id") || !item.contains("content")) {
+                continue;
+            }
+            if (!item["id"].is_number_integer() || !item["content"].is_string()) {
+                continue;
+            }
+            const int64_t tid = item["id"].get<int64_t>();
+            if (tid < 0 || tid > std::numeric_limits<int32_t>::max()) continue;
+            const std::string content = item["content"].get<std::string>();
+            if (content == "<think>") open_token = static_cast<int32_t>(tid);
+            if (content == "</think>") close_token = static_cast<int32_t>(tid);
+        }
+    }
+    return true;
 }
 
 
@@ -108,6 +186,12 @@ void compute_usage(const char* prog) {
     printf("  --min-p F              min-p threshold in [0, 1] (default 0 = disabled)\n");
     printf("  --top-k N              keep the N highest logits (default 0 = disabled)\n");
     printf("  --seed N               sampling seed (default 0)\n");
+    printf("  --post-thinking-temperature F  temperature override after thinking close token (opt-in)\n");
+    printf("  --post-thinking-top-p F  top-p override after thinking close token (opt-in)\n");
+    printf("  --post-thinking-min-p F  min-p override after thinking close token (opt-in)\n");
+    printf("  --post-thinking-top-k N  top-k override after thinking close token (opt-in)\n");
+    printf("  --post-thinking-close-token ID  thinking close token ID for post-thinking override (default auto from tokenizer.json)\n");
+    printf("  --post-thinking-open-token ID   thinking open token ID for post-thinking override (default auto from tokenizer.json)\n");
     printf("  --moe-cpu               use AVX2 cold experts (single GPU, EXL3)\n");
     printf("  --moe-host-experts N    routed experts per layer kept in host memory (default 0)\n");
     printf("  --moe-cache-swap-budget N   expert cache swap budget (default 96)\n");
@@ -370,6 +454,32 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             sampling.top_k = static_cast<uint32_t>(top_k);
         } else if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             if (!parse_u64(argv[++i], sampling.seed)) { fprintf(stderr, "bad --seed\n"); return kComputeParseError; }
+        } else if (std::strcmp(argv[i], "--post-thinking-temperature") == 0 && i + 1 < argc) {
+            float value = 0.0f;
+            if (!parse_post_thinking_value(argv[++i], max_sampling_temperature, value)) { fprintf(stderr, "bad --post-thinking-temperature\n"); return kComputeParseError; }
+            opt.post_thinking.temperature = value;
+        } else if (std::strcmp(argv[i], "--post-thinking-top-p") == 0 && i + 1 < argc) {
+            float value = 0.0f;
+            if (!parse_post_thinking_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-top-p\n"); return kComputeParseError; }
+            opt.post_thinking.top_p = value;
+        } else if (std::strcmp(argv[i], "--post-thinking-min-p") == 0 && i + 1 < argc) {
+            float value = 0.0f;
+            if (!parse_post_thinking_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-min-p\n"); return kComputeParseError; }
+            opt.post_thinking.min_p = value;
+        } else if (std::strcmp(argv[i], "--post-thinking-top-k") == 0 && i + 1 < argc) {
+            uint32_t value = 0u;
+            if (!parse_nonnegative_integer(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-top-k\n"); return kComputeParseError; }
+            opt.post_thinking.top_k = value;
+        } else if (std::strcmp(argv[i], "--post-thinking-close-token") == 0 && i + 1 < argc) {
+            int32_t value = -1;
+            if (!parse_nonnegative_integer(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-close-token\n"); return kComputeParseError; }
+            opt.post_thinking.close_token = value;
+            opt.post_thinking.close_token_set = true;
+        } else if (std::strcmp(argv[i], "--post-thinking-open-token") == 0 && i + 1 < argc) {
+            int32_t value = -1;
+            if (!parse_nonnegative_integer(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-open-token\n"); return kComputeParseError; }
+            opt.post_thinking.open_token = value;
+            opt.post_thinking.open_token_set = true;
         } else if (std::strcmp(argv[i], "--dflash2-model-dir") == 0 && i + 1 < argc) {
             dflash2_model_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--dflash2-adaptive") == 0) {
@@ -827,7 +937,74 @@ int validate_compute_options(const ComputeOptions& opt) {
         }
     }
 
+    if (opt.post_thinking.any_set()) {
+        if (serve_stdio) {
+            fprintf(stderr, "--post-thinking-* cannot be set on CLI with --serve-stdio; pass post_thinking per JSON request\n");
+            return kComputeParseError;
+        }
+        if (!opt.post_thinking.has_sampling_override()) {
+            fprintf(stderr, "--post-thinking-close-token/--post-thinking-open-token requires at least one --post-thinking-* sampling override\n");
+            return kComputeParseError;
+        }
+        const auto merged = opt.post_thinking.apply(sampling);
+        const shelf::Status post_sampling_status =
+            shelf::runtime::validate_sampling_config(merged);
+        if (!post_sampling_status.ok()) {
+            fprintf(stderr, "invalid post-thinking sampling option: %s\n",
+                    post_sampling_status.message().c_str());
+            return kComputeParseError;
+        }
+        if (opt.post_thinking.open_token_set && opt.post_thinking.close_token_set &&
+            opt.post_thinking.open_token == opt.post_thinking.close_token) {
+            fprintf(stderr, "--post-thinking-open-token and --post-thinking-close-token must differ\n");
+            return kComputeParseError;
+        }
+        if (opt.dflash2_tree && merged.temperature != 0.0f) {
+            fprintf(stderr, "--dflash2-tree-extra requires greedy post-thinking sampling\n");
+            return kComputeParseError;
+        }
+    }
+
     return kComputeParseOk;
+}
+
+bool resolve_post_thinking_options(const ComputeOptions& opt,
+                                   uint32_t vocab_size,
+                                   shelf::runtime::PostThinkingSampling& out,
+                                   std::string& error) {
+    out = shelf::runtime::PostThinkingSampling{};
+    if (!opt.post_thinking.has_sampling_override()) {
+        return true;
+    }
+    int32_t open_token = opt.post_thinking.open_token_set ? opt.post_thinking.open_token : -1;
+    int32_t close_token = opt.post_thinking.close_token_set ? opt.post_thinking.close_token : -1;
+    if (!opt.post_thinking.close_token_set || !opt.post_thinking.open_token_set) {
+        int32_t auto_open = -1;
+        int32_t auto_close = -1;
+        std::string lookup_err;
+        if (lookup_thinking_tokens_from_model_dir(opt.model_dir, auto_open, auto_close,
+                                                  lookup_err)) {
+            if (!opt.post_thinking.close_token_set) close_token = auto_close;
+            if (!opt.post_thinking.open_token_set) open_token = auto_open;
+        } else if (!opt.post_thinking.close_token_set) {
+            error = "failed to resolve </think> token for --post-thinking-*: " + lookup_err;
+            return false;
+        }
+    }
+    if (close_token < 0) {
+        error = "could not resolve </think> token from tokenizer.json; pass --post-thinking-close-token";
+        return false;
+    }
+    out.enabled = true;
+    out.open_token = open_token;
+    out.close_token = close_token;
+    out.sampling = opt.post_thinking.apply(opt.sampling);
+    const shelf::Status status = shelf::runtime::validate_post_thinking_sampling(out, vocab_size);
+    if (!status.ok()) {
+        error = status.message();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace shelf::app

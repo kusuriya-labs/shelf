@@ -54,6 +54,22 @@ class ChatServiceError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class PostThinkingSampling:
+    temperature: float
+    top_p: float
+    min_p: float
+    top_k: int
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "temperature": float(self.temperature),
+            "top_p": float(self.top_p),
+            "min_p": float(self.min_p),
+            "top_k": int(self.top_k),
+        }
+
+
+@dataclass(frozen=True)
 class ChatRequest:
     model: str
     messages: list[dict[str, Any]]
@@ -78,6 +94,7 @@ class ChatRequest:
     template_kwargs: dict[str, Any] | None = None
     reserve_answer_tokens: bool = True
     effort_given: bool = False
+    post_thinking: PostThinkingSampling | None = None
 
 
 def error_body(message: str, *, param: str | None = None,
@@ -111,7 +128,8 @@ def reject_unsupported(body: dict) -> None:
     allowed = {
         "model", "messages", "tools", "tool_choice", "stream", "stream_options",
         "max_tokens", "max_completion_tokens", "temperature", "top_p", "min_p",
-        "top_k", "seed", "chat_template_kwargs", "reasoning_effort", "reserve_answer_tokens", "n",
+        "top_k", "seed", "post_thinking", "chat_template_kwargs", "reasoning_effort",
+        "reserve_answer_tokens", "n",
         "user", "store", "metadata", "service_tier", "parallel_tool_calls",
         "frequency_penalty", "presence_penalty", "stop", "response_format",
         "ignore_eos",
@@ -260,37 +278,96 @@ def normalize_tools(raw_tools) -> list[dict] | None:
 
 
 def _number(body: dict, key: str, default: float, *, low: float | None = None,
-            high: float | None = None) -> float:
+            high: float | None = None, param: str | None = None) -> float:
+    field = param or key
     value = body.get(key)
     if value is None:
         return default
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise OpenAIProtocolError(f"{key} must be a number", param=key)
+        raise OpenAIProtocolError(f"{field} must be a number", param=field)
     try:
         value = float(value)
     except OverflowError:
-        raise OpenAIProtocolError(f"{key} must be finite", param=key) from None
+        raise OpenAIProtocolError(f"{field} must be finite", param=field) from None
     if not math.isfinite(value) or abs(value) > 3.4028234663852886e38:
-        raise OpenAIProtocolError(f"{key} must be a finite float32", param=key)
+        raise OpenAIProtocolError(f"{field} must be a finite float32", param=field)
     if low is not None and value < low:
-        raise OpenAIProtocolError(f"{key} must be >= {low}", param=key)
+        raise OpenAIProtocolError(f"{field} must be >= {low}", param=field)
     if high is not None and value > high:
-        raise OpenAIProtocolError(f"{key} must be <= {high}", param=key)
+        raise OpenAIProtocolError(f"{field} must be <= {high}", param=field)
     return value
 
 
 def _integer(body: dict, key: str, default: int | None, *, low: int | None = None,
-             high: int | None = None) -> int | None:
+             high: int | None = None, param: str | None = None) -> int | None:
+    field = param or key
     value = body.get(key)
     if value is None:
         return default
     if isinstance(value, bool) or not isinstance(value, int):
-        raise OpenAIProtocolError(f"{key} must be an integer", param=key)
+        raise OpenAIProtocolError(f"{field} must be an integer", param=field)
     if low is not None and value < low:
-        raise OpenAIProtocolError(f"{key} must be >= {low}", param=key)
+        raise OpenAIProtocolError(f"{field} must be >= {low}", param=field)
     if high is not None and value > high:
-        raise OpenAIProtocolError(f"{key} must be <= {high}", param=key)
+        raise OpenAIProtocolError(f"{field} must be <= {high}", param=field)
     return value
+
+
+def parse_post_thinking(
+    body: dict,
+    *,
+    base_temperature: float,
+    base_top_p: float,
+    base_min_p: float,
+    base_top_k: int,
+) -> PostThinkingSampling | None:
+    raw = body.get("post_thinking")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise OpenAIProtocolError("post_thinking must be an object", param="post_thinking")
+    allowed = {"temperature", "top_p", "min_p", "top_k"}
+    for key in raw:
+        if key not in allowed:
+            raise OpenAIProtocolError(
+                f"post_thinking.{key} is not supported",
+                param=f"post_thinking.{key}",
+                code="unsupported_parameter",
+            )
+    if not raw:
+        raise OpenAIProtocolError(
+            "post_thinking must specify at least one of temperature, top_p, min_p, top_k",
+            param="post_thinking",
+        )
+    for key, value in raw.items():
+        if value is None:
+            raise OpenAIProtocolError(f"post_thinking.{key} must be numeric", param=f"post_thinking.{key}")
+    temperature = _number(
+        raw, "temperature", base_temperature, low=0.0, param="post_thinking.temperature"
+    )
+    top_p = _number(
+        raw, "top_p", base_top_p, low=0.0, high=1.0, param="post_thinking.top_p"
+    )
+    if top_p == 0.0:
+        raise OpenAIProtocolError(
+            "post_thinking.top_p must be > 0", param="post_thinking.top_p"
+        )
+    min_p = _number(
+        raw, "min_p", base_min_p, low=0.0, high=1.0, param="post_thinking.min_p"
+    )
+    for key, value in (("temperature", temperature), ("top_p", top_p), ("min_p", min_p)):
+        if 0.0 < value <= 2.0 ** -150:
+            raise OpenAIProtocolError(f"post_thinking.{key} is too small for float32", param=f"post_thinking.{key}")
+    top_k = _integer(
+        raw, "top_k", base_top_k, low=0, high=(1 << 32) - 1, param="post_thinking.top_k"
+    )
+    assert top_k is not None
+    return PostThinkingSampling(
+        temperature=temperature,
+        top_p=top_p,
+        min_p=min_p,
+        top_k=top_k,
+    )
 
 
 def parse_reasoning_effort(
@@ -476,6 +553,13 @@ def parse_chat_request(body: Any,
     seed = _integer(body, "seed", None, low=-(1 << 63), high=(1 << 63) - 1)
     if seed is None:
         seed = new_random_seed()
+    post_thinking = parse_post_thinking(
+        body,
+        base_temperature=temperature,
+        base_top_p=top_p,
+        base_min_p=min_p,
+        base_top_k=top_k,
+    )
     include_usage = _stream_options_include_usage(body)
     ignore_eos = body.get("ignore_eos", False)
     if not isinstance(ignore_eos, bool):
@@ -519,6 +603,12 @@ def parse_chat_request(body: Any,
             "chat_template_kwargs.enable_thinking=false",
             param="reasoning_effort",
         )
+    if post_thinking is not None and not enable_thinking:
+        raise OpenAIProtocolError(
+            "post_thinking cannot be combined with "
+            "chat_template_kwargs.enable_thinking=false",
+            param="post_thinking",
+        )
 
     return ChatRequest(
         model=model,
@@ -533,6 +623,7 @@ def parse_chat_request(body: Any,
         min_p=min_p,
         top_k=top_k,
         seed=seed,
+        post_thinking=post_thinking,
         stop=parse_stop(body.get("stop")),
         include_usage=include_usage,
         ignore_eos=ignore_eos,

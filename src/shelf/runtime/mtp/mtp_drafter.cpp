@@ -1484,7 +1484,7 @@ Result<MtpIterationOutput> mtp_verify_serial(
     int32_t pending_token,
     uint32_t remaining_tokens,
     const MtpDraftResult& plan,
-    hipStream_t stream) {
+    hipStream_t stream, int32_t stop_after_token) {
     const uint32_t drafts = plan.drafts;
     std::vector<int32_t> verify_tokens(drafts + 1u);
     verify_tokens[0] = pending_token;
@@ -1515,7 +1515,7 @@ Result<MtpIterationOutput> mtp_verify_serial(
             accepted = drafts;
             output.emitted[emitted++] = sampled.value();
             pending = sampled.value();
-        } else if (sampled.value() == plan.proposals[i]) {
+        } else if (spec_accept_serial_draft(sampled.value(), plan.proposals[i], stop_after_token)) {
             accepted = i + 1u;
             output.emitted[emitted++] = plan.proposals[i];
             pending = plan.proposals[i];
@@ -1553,11 +1553,12 @@ Result<MtpIterationOutput> accept_verified(
     std::vector<MtpGdnRankState>& request_ranks,
     const std::vector<MtpGdnRankState>& log_ranks,
     uint32_t row_base,
-    hipStream_t stream, bool ignore_eos = false) {
+    hipStream_t stream, bool ignore_eos = false, int32_t stop_after_token = -1) {
     const auto stop_tokens = ignore_eos ? shelf::scheduling::StopTokens{} : target.config.stop_tokens;
     SpecVerifyResult accepted_result;
     Status accepted = spec_greedy_accept(proposals, drafts, sampled, true, accepted_result);
     if (!accepted.ok()) return accepted;
+    spec_truncate_after_token(accepted_result, stop_after_token);
     // Cut at the first stop token before the state commit, so rows past it are not committed.
     const bool stopped = spec_bound_result(accepted_result, remaining_tokens,
         stop_tokens);
@@ -1832,7 +1833,8 @@ Result<MtpIterationOutput> mtp_spec_step(
     state::PagedSequenceState& target_sequence,
     int32_t pending_token,
     uint32_t remaining_tokens,
-    const int32_t* precomputed_drafts) {
+    const int32_t* precomputed_drafts,
+    int32_t stop_after_token) {
     if (shelf::scheduling::is_stop_token(target.config.stop_tokens, pending_token)) {
         MtpIterationOutput stopped;
         stopped.pending_token = pending_token;
@@ -1861,7 +1863,7 @@ Result<MtpIterationOutput> mtp_spec_step(
     const auto draft_done = std::chrono::steady_clock::now();
     if (drafter.serial_verify) {
         auto output = mtp_verify_serial(drafter, target, target_sequence, pending_token,
-                                        remaining_tokens, plan, stream);
+                                        remaining_tokens, plan, stream, stop_after_token);
         if (!output.ok()) return output.status();
         drafter.timing.rounds += 1u;
         drafter.timing.accepted_drafts += output.value().num_accepted;
@@ -1913,7 +1915,7 @@ Result<MtpIterationOutput> mtp_spec_step(
     auto output = accept_verified(
         drafter, target, target_sequence, plan.position, plan.proposals.data(),
         plan.drafts, verify_tokens, sampled.data(), remaining_tokens, rank_states,
-        rank_states, 0u, stream);
+        rank_states, 0u, stream, false, stop_after_token);
     if (!output.ok()) return output.status();
 
     drafter.timing.rounds += 1u;
@@ -2791,7 +2793,7 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
                     accepted[i] = plans[i].drafts;
                     results[i].emitted[results[i].emitted_count++] = sampled[b];
                     results[i].pending_token = sampled[b];
-                } else if (sampled[b] == plans[i].proposals[depth]) {
+                } else if (spec_accept_serial_draft(sampled[b], plans[i].proposals[depth], slots[i].stop_after_token)) {
                     accepted[i] = depth + 1u;
                     results[i].emitted[results[i].emitted_count++] =
                         plans[i].proposals[depth];
@@ -3047,7 +3049,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 *slot.drafter, *context.target, *slot.sequence, drafts[i].position,
                 drafts[i].proposals.data(), drafts[i].drafts, verify_tokens,
                 sampled.data() + chunk_row_begin[c], slot.remaining_tokens, request_ranks,
-                context.ranks, chunk_row_begin[c], stream, slot.ignore_eos);
+                context.ranks, chunk_row_begin[c], stream, slot.ignore_eos,
+                slot.stop_after_token);
             if (!accepted.ok()) return accepted.status();
             slot.drafter->sample_index += static_cast<uint64_t>(drafts[i].drafts) + 1u;
             out.slots[i] = accepted.value();

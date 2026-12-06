@@ -344,6 +344,70 @@ void test_generate_issue59_and_contracts() {
     }
 }
 
+void test_post_thinking() {
+    constexpr uint64_t kMaxSeq = 256;
+    constexpr std::size_t kVocab = 248320;
+
+    for (bool mtp_path : {false, true}) {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        check(parse_stdio_generate_fields(
+                  parse_json(R"({"op":"generate","request_id":20,"input_ids":[1,248068],"max_new_tokens":16,"temperature":1.0,"top_p":0.95,"top_k":20,"seed":99,"reasoning_open_token":248068,"reasoning_close_token":248069,"post_thinking":{"temperature":0.6}})"),
+                  mtp_path, kMaxSeq, kVocab, out, err) &&
+                  out.post_thinking.enabled &&
+                  out.post_thinking.open_token == 248068 &&
+                  out.post_thinking.close_token == 248069 &&
+                  out.post_thinking.sampling.temperature == 0.6f &&
+                  out.post_thinking.sampling.top_p == 0.95f &&
+                  out.post_thinking.sampling.min_p == 0.0f &&
+                  out.post_thinking.sampling.top_k == 20u &&
+                  out.post_thinking.sampling.seed == 99u,
+              mtp_path ? "mtp post_thinking partial override inherits base"
+                       : "non-mtp post_thinking partial override inherits base");
+    }
+
+    {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        check(parse_stdio_generate_fields(
+                  parse_json(R"({"op":"generate","request_id":21,"input_ids":[1,2],"max_new_tokens":8,"temperature":1.0,"reasoning_close_token":248069,"post_thinking":{"temperature":0.6,"top_p":0.85,"min_p":0.05,"top_k":12}})"),
+                  false, kMaxSeq, kVocab, out, err) &&
+                  out.post_thinking.enabled &&
+                  out.post_thinking.open_token == -1 &&
+                  out.post_thinking.close_token == 248069 &&
+                  out.post_thinking.sampling.temperature == 0.6f &&
+                  out.post_thinking.sampling.top_p == 0.85f &&
+                  out.post_thinking.sampling.min_p == 0.05f &&
+                  out.post_thinking.sampling.top_k == 12u,
+              "post_thinking all 4 fields without open_token");
+    }
+
+    const char* bad_cases[] = {
+        R"({"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"min_p":1.00000001}})",
+        R"({"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"temperature":1e300}})",
+        R"({"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"temperature":-1e-70}})",
+        R"({"op":"generate","request_id":22,"input_ids":[1],"max_new_tokens":4,"post_thinking":{"temperature":0.6}})",
+        R"({"op":"generate","request_id":23,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{}})",
+        R"({"op":"generate","request_id":24,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":123})",
+        R"({"op":"generate","request_id":25,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"seed":1}})",
+        R"({"op":"generate","request_id":26,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"temperature":-0.1}})",
+        R"({"op":"generate","request_id":27,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"top_p":0.0}})",
+        R"({"op":"generate","request_id":28,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"min_p":1.5}})",
+        R"({"op":"generate","request_id":29,"input_ids":[1],"max_new_tokens":4,"reasoning_close_token":10,"post_thinking":{"top_k":-1}})",
+        R"({"op":"generate","request_id":30,"input_ids":[1],"max_new_tokens":4,"reasoning_open_token":10,"reasoning_close_token":10,"post_thinking":{"temperature":0.6}})",
+        R"({"op":"generate","request_id":31,"input_ids":[1],"max_new_tokens":4,"reasoning_open_token":248320,"reasoning_close_token":10,"post_thinking":{"temperature":0.6}})",
+    };
+    for (std::size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+        StdioParsedGenerate out;
+        StdioParseError err;
+        const std::string label = "post_thinking invalid case " + std::to_string(i);
+        check(!parse_stdio_generate_fields(parse_json(bad_cases[i]), false, kMaxSeq, kVocab, out,
+                                           err) &&
+                  err.code == "invalid_argument",
+              label.c_str());
+    }
+}
+
 void test_draft_masks_header() {
     uint32_t prefix = 0;
     check(parse_stdio_draft_masks_header(
@@ -378,6 +442,7 @@ int main() {
     test_request_id();
     test_sampling();
     test_thinking();
+    test_post_thinking();
     test_generate_issue59_and_contracts();
     test_draft_masks_header();
     if (g_fail == 0) {

@@ -328,7 +328,8 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
                     unsigned long max_new_tokens,
                     const shelf::runtime::SamplingConfig& sampling,
                     const std::string& kv_cache_dtype,
-                    const std::string& dump_logits_path) {
+                    const std::string& dump_logits_path,
+                    const shelf::runtime::PostThinkingSampling& post_thinking) {
     const shelf::models::ModelInfo info = runtime.model_info();
     print_model_geometry(info);
     if (std::getenv("SHELF_MEM_DEBUG") != nullptr) {
@@ -343,7 +344,9 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
         }
     }
 
-    auto submit_result = runtime.submit(prompt_ids, static_cast<uint32_t>(max_new_tokens), sampling);
+    auto submit_result = runtime.submit(
+        prompt_ids, static_cast<uint32_t>(max_new_tokens), sampling,
+        shelf::runtime::ThinkingBudget{}, post_thinking);
     if (!submit_result.ok()) {
         fprintf(stderr, "submit failed: %s\n", submit_result.status().message().c_str());
         return 1;
@@ -518,14 +521,15 @@ int run_mtp_shot(shelf::engine::ComputeSession& runtime,
                  uint32_t mtp_drafts,
                  int mtp_stats,
                  const std::string& kv_cache_dtype,
-                 const shelf::runtime::SamplingConfig& sampling) {
+                 const shelf::runtime::SamplingConfig& sampling,
+                 const shelf::runtime::PostThinkingSampling& post_thinking) {
     const shelf::models::ModelInfo info = runtime.model_info();
     print_model_geometry(info);
     if (std::getenv("SHELF_MEM_DEBUG") != nullptr) {
         dump_mem_debug(runtime);
     }
     auto result = shelf::engine::SpeculationRunner::run_mtp(
-        runtime, prompt_ids, max_new_tokens, mtp_drafts, sampling);
+        runtime, prompt_ids, max_new_tokens, mtp_drafts, sampling, post_thinking);
     if (!result.ok()) {
         fprintf(stderr, "mtp failed: %s\n", result.status().message().c_str());
         return 1;
@@ -559,7 +563,8 @@ int run_dflash2_shot(shelf::engine::ComputeSession& runtime,
                      unsigned long dflash2_tree_extra,
                      unsigned long dflash2_tree_budget,
                      const std::string& kv_cache_dtype,
-                     const shelf::runtime::SamplingConfig& sampling) {
+                     const shelf::runtime::SamplingConfig& sampling,
+                     const shelf::runtime::PostThinkingSampling& post_thinking) {
     const shelf::models::ModelInfo info = runtime.model_info();
     print_model_geometry(info);
     if (std::getenv("SHELF_MEM_DEBUG") != nullptr) {
@@ -567,7 +572,7 @@ int run_dflash2_shot(shelf::engine::ComputeSession& runtime,
     }
     auto result = shelf::engine::SpeculationRunner::run_dflash2(
         runtime, prompt_ids, max_new_tokens, dflash_config, dflash2_drafts, adaptive,
-        dflash2_tree, dflash2_tree_extra, dflash2_tree_budget, sampling);
+        dflash2_tree, dflash2_tree_extra, dflash2_tree_budget, sampling, post_thinking);
     if (!result.ok()) {
         fprintf(stderr, "dflash2 failed: %s\n", result.status().message().c_str());
         return 1;

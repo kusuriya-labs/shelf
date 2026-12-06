@@ -16,9 +16,12 @@ using ::shelf::scheduling::validate_scheduled_batch;
 using ::shelf::scheduling::SchedulePlan;
 
 using ::shelf::scheduling::SamplingConfig;
+using ::shelf::scheduling::PostThinkingSampling;
+using ::shelf::scheduling::PostThinkingSamplingState;
 using ::shelf::scheduling::SamplingMode;
 using ::shelf::scheduling::SamplingRequest;
 using ::shelf::scheduling::validate_sampling_config;
+using ::shelf::scheduling::validate_post_thinking_sampling;
 using ::shelf::scheduling::make_sampling_request;
 using ::shelf::scheduling::sampling_config_is_default;
 

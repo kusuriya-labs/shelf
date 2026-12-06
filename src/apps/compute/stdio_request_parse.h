@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sampling_value.h"
+
 #include <shelf/inference/scheduling/sampling_params.h>
 
 #include <nlohmann/json.hpp>
@@ -24,6 +26,7 @@ struct StdioParseError {
 
 struct StdioParsedThinking {
     uint32_t tokens = 0;
+    int32_t open_token = -1;
     int32_t close_token = -1;
 };
 
@@ -33,6 +36,7 @@ struct StdioParsedGenerate {
     uint32_t max_new_tokens = 0;
     bool ignore_eos = false;
     shelf::scheduling::SamplingConfig sampling{};
+    shelf::scheduling::PostThinkingSampling post_thinking{};
     StdioParsedThinking thinking{};
     bool grammar = false;
     bool grammar_delayed = false;
@@ -160,6 +164,20 @@ inline bool parse_stdio_thinking(const nlohmann::json& request,
         }
         thinking.tokens = budget;
     }
+    if (request.contains("reasoning_open_token")) {
+        int32_t open_token = -1;
+        if (!parse_stdio_int32(request["reasoning_open_token"], open_token)) {
+            error = {"invalid_argument", "reasoning_open_token must be an integer"};
+            return false;
+        }
+        if (open_token < -1 ||
+            (open_token >= 0 && vocab_size > 0 &&
+             static_cast<std::size_t>(open_token) >= vocab_size)) {
+            error = {"invalid_argument", "reasoning_open_token out of range"};
+            return false;
+        }
+        thinking.open_token = open_token;
+    }
     if (request.contains("reasoning_close_token")) {
         int32_t close_token = -1;
         if (!parse_stdio_int32(request["reasoning_close_token"], close_token)) {
@@ -174,6 +192,11 @@ inline bool parse_stdio_thinking(const nlohmann::json& request,
         }
         thinking.close_token = close_token;
     }
+    if (thinking.open_token >= 0 && thinking.open_token == thinking.close_token) {
+        error = {"invalid_argument",
+                 "reasoning_open_token and reasoning_close_token must differ"};
+        return false;
+    }
     if (thinking.tokens > 0 && thinking.close_token < 0) {
         error = {"invalid_argument",
                  "reasoning_close_token is required with reasoning_budget_tokens"};
@@ -186,12 +209,82 @@ inline bool parse_stdio_thinking(const nlohmann::json& request,
     return true;
 }
 
+inline bool parse_stdio_post_thinking(
+    const nlohmann::json& request,
+    const shelf::scheduling::SamplingConfig& base_sampling,
+    const StdioParsedThinking& thinking,
+    shelf::scheduling::PostThinkingSampling& post_thinking,
+    StdioParseError& error) {
+    post_thinking = shelf::scheduling::PostThinkingSampling{};
+    if (!request.contains("post_thinking")) {
+        return true;
+    }
+    const auto& raw = request["post_thinking"];
+    if (!raw.is_object()) {
+        error = {"invalid_argument", "post_thinking must be an object"};
+        return false;
+    }
+    if (raw.empty()) {
+        error = {"invalid_argument",
+                 "post_thinking must specify at least one sampling field"};
+        return false;
+    }
+    for (const auto& entry : raw.items()) {
+        const std::string& key = entry.key();
+        if (key != "temperature" && key != "top_p" && key != "min_p" && key != "top_k") {
+            error = {"invalid_argument", "unknown post_thinking field: " + key};
+            return false;
+        }
+    }
+    if (thinking.close_token < 0) {
+        error = {"invalid_argument",
+                 "post_thinking requires reasoning_close_token"};
+        return false;
+    }
+    shelf::scheduling::SamplingConfig merged = base_sampling;
+    auto read_value = [&](const char* key, double upper_bound, float& value) {
+        const auto it = raw.find(key);
+        if (it == raw.end()) return true;
+        if (it->is_number() && narrow_sampling_value(it->get<double>(), upper_bound, value)) {
+            return true;
+        }
+        error = {"invalid_argument", std::string("post_thinking.") + key + " is out of range or not a number"};
+        return false;
+    };
+    if (!read_value("temperature", max_sampling_temperature, merged.temperature) ||
+        !read_value("top_p", 1.0, merged.top_p) || !read_value("min_p", 1.0, merged.min_p)) {
+        return false;
+    }
+    if (raw.contains("top_k")) {
+        if (!raw["top_k"].is_number_integer()) {
+            error = {"invalid_argument", "post_thinking.top_k must be an integer"};
+            return false;
+        }
+        if (!parse_stdio_uint32(raw["top_k"], merged.top_k)) {
+            error = {"invalid_argument", "post_thinking.top_k must be in range"};
+            return false;
+        }
+    }
+    post_thinking.enabled = true;
+    post_thinking.open_token = thinking.open_token;
+    post_thinking.close_token = thinking.close_token;
+    post_thinking.sampling = merged;
+    const shelf::Status status =
+        shelf::scheduling::validate_post_thinking_sampling(post_thinking);
+    if (!status.ok()) {
+        error = {"invalid_argument", status.message()};
+        return false;
+    }
+    return true;
+}
+
 inline bool is_allowed_generate_field(const std::string& key, bool mtp_path) {
     if (key == "op" || key == "request_id" || key == "input_ids" ||
         key == "max_new_tokens" || key == "temperature" || key == "top_p" ||
         key == "min_p" || key == "top_k" || key == "seed" ||
         key == "ignore_eos" || key == "reasoning_budget_tokens" ||
-        key == "reasoning_close_token" ||
+        key == "reasoning_open_token" || key == "reasoning_close_token" ||
+        key == "post_thinking" ||
         key == "prefix_cache_checkpoint_position") {
         return true;
     }
@@ -275,6 +368,10 @@ inline bool parse_stdio_generate_fields(const nlohmann::json& request,
 
     if (!parse_stdio_sampling(request, out.sampling, error)) return false;
     if (!parse_stdio_thinking(request, out.max_new_tokens, vocab_size, out.thinking, error)) {
+        return false;
+    }
+    if (!parse_stdio_post_thinking(request, out.sampling, out.thinking, out.post_thinking,
+                                   error)) {
         return false;
     }
 

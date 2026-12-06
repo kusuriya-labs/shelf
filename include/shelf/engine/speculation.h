@@ -26,11 +26,13 @@ struct SpeculationResult {
 
 class SpeculationRunner {
  public:
-    static Result<SpeculationResult> run_mtp(ComputeSession& session,
-                                             const std::vector<int32_t>& prompt_ids,
-                                             unsigned long max_new_tokens,
-                                             uint32_t mtp_drafts,
-                                             const runtime::SamplingConfig& sampling);
+    static Result<SpeculationResult> run_mtp(
+        ComputeSession& session,
+        const std::vector<int32_t>& prompt_ids,
+        unsigned long max_new_tokens,
+        uint32_t mtp_drafts,
+        const runtime::SamplingConfig& sampling,
+        const runtime::PostThinkingSampling& post_thinking = {});
 
     static Result<SpeculationResult> run_dflash2(
         ComputeSession& session,
@@ -42,7 +44,8 @@ class SpeculationRunner {
         bool dflash2_tree,
         unsigned long dflash2_tree_extra,
         unsigned long dflash2_tree_budget,
-        const runtime::SamplingConfig& sampling);
+        const runtime::SamplingConfig& sampling,
+        const runtime::PostThinkingSampling& post_thinking = {});
 };
 
 }  // namespace shelf::engine

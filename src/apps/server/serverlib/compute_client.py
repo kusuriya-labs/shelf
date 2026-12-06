@@ -380,6 +380,8 @@ class AsyncComputeClient:
         reasoning_close_token: int = -1,
         grammar=None,
         ignore_eos: bool = False,
+        post_thinking: Optional[dict] = None,
+        reasoning_open_token: int = -1,
     ) -> None:
         resolved_seed = new_random_seed() if seed is None else int(seed)
         payload = {
@@ -398,8 +400,14 @@ class AsyncComputeClient:
             payload["ignore_eos"] = True
         if reasoning_budget_tokens > 0:
             payload["reasoning_budget_tokens"] = int(reasoning_budget_tokens)
-        if reasoning_budget_tokens > 0 or (grammar is not None and grammar.after_reasoning):
+        if (reasoning_budget_tokens > 0 or
+                (grammar is not None and grammar.after_reasoning) or
+                post_thinking is not None):
             payload["reasoning_close_token"] = int(reasoning_close_token)
+        if post_thinking is not None:
+            payload["post_thinking"] = dict(post_thinking)
+            if reasoning_open_token >= 0:
+                payload["reasoning_open_token"] = int(reasoning_open_token)
         if grammar is not None:
             payload["grammar"] = True
             payload["bitmask"] = grammar.next_mask()
@@ -444,11 +452,15 @@ class AsyncComputeClient:
         reasoning_close_token: int = -1,
         grammar=None,
         ignore_eos: bool = False,
+        post_thinking: Optional[dict] = None,
+        reasoning_open_token: int = -1,
     ) -> dict:
         async with aclosing(self.generate_stream(
             input_ids, max_new_tokens, temperature, top_p, min_p, top_k, seed,
             prefix_cache_checkpoint_position, reasoning_budget_tokens,
-            reasoning_close_token, grammar, ignore_eos=ignore_eos)) as stream:
+            reasoning_close_token, grammar, ignore_eos=ignore_eos,
+            post_thinking=post_thinking,
+            reasoning_open_token=reasoning_open_token)) as stream:
             async for event in stream:
                 if "done" in event:
                     done = event["done"]
@@ -471,6 +483,8 @@ class AsyncComputeClient:
         reasoning_close_token: int = -1,
         grammar=None,
         ignore_eos: bool = False,
+        post_thinking: Optional[dict] = None,
+        reasoning_open_token: int = -1,
     ) -> AsyncIterator[dict]:
         """Yield ``{"token_id": N}`` events, then one ``{"done": event}``.
 
@@ -492,7 +506,8 @@ class AsyncComputeClient:
                 request_id, input_ids, max_new_tokens, temperature,
                 top_p, min_p, top_k, seed, prefix_cache_checkpoint_position,
                 reasoning_budget_tokens, reasoning_close_token, grammar,
-                ignore_eos=ignore_eos)
+                ignore_eos=ignore_eos, post_thinking=post_thinking,
+                reasoning_open_token=reasoning_open_token)
 
             sent = True
 

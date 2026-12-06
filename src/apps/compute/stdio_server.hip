@@ -211,6 +211,7 @@ bool parse_generate(shelf::engine::ServeController& serve,
     spec.max_new_tokens = parsed.max_new_tokens;
     spec.ignore_eos = parsed.ignore_eos;
     spec.sampling = parsed.sampling;
+    spec.post_thinking = parsed.post_thinking;
     spec.thinking.tokens = parsed.thinking.tokens;
     spec.thinking.close_token = parsed.thinking.close_token;
 

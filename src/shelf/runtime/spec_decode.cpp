@@ -105,6 +105,26 @@ Status spec_tree_decision(const std::vector<int32_t>& tokens, const DFlash2TreeW
     return Status::make_ok();
 }
 
+bool spec_truncate_after_token(SpecVerifyResult& result, int32_t stop_after_token) noexcept {
+    if (stop_after_token < 0) return false;
+    const auto end = std::find(result.emitted_tokens.begin(), result.emitted_tokens.end(),
+                               stop_after_token);
+    if (end == result.emitted_tokens.end()) return false;
+    if (end + 1 == result.emitted_tokens.end() && (result.correction_valid || result.bonus_token_valid)) {
+        return true;
+    }
+    const uint32_t j = static_cast<uint32_t>(end - result.emitted_tokens.begin());
+    result.emitted_tokens.resize(j + 1u);
+    result.num_accepted_drafts = j;
+    result.num_committed_target_tokens = j + 1u;
+    result.num_emitted_tokens = j + 1u;
+    result.first_reject_index = j;
+    result.correction_valid = true;
+    result.correction_token = stop_after_token;
+    result.bonus_token_valid = false;
+    return true;
+}
+
 bool spec_bound_result(SpecVerifyResult& result, uint32_t remaining_tokens,
                        const shelf::scheduling::StopTokens& stop_tokens) {
     const uint32_t limit = std::min(remaining_tokens,

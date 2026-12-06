@@ -1274,7 +1274,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     int32_t pending_token,
     uint32_t remaining_tokens,
     uint32_t proposal_drafts,
-    const int32_t* precomputed_drafts, uint32_t verify_limit) {
+    const int32_t* precomputed_drafts, uint32_t verify_limit,
+    int32_t stop_after_token) {
     if (!decoder.initialized) {
         return Status::invalid_state("dflash2_spec_step: not initialized", __FILE__, __LINE__);
     }
@@ -1436,7 +1437,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             if (!st.ok()) return st;
             pending_token = step.pending_token;
             out.emitted[out.emitted_count++] = out.pending_token = pending_token;
-            const bool accepted = i < dflash_k && pending_token == drafts[i];
+            const bool accepted = i < dflash_k && spec_accept_serial_draft(pending_token, drafts[i], stop_after_token);
             out.num_accepted += accepted;
             out.finished = shelf::scheduling::is_stop_token(decoder.config.eos_tokens, pending_token);
             if (!accepted || out.finished) break;
@@ -1791,6 +1792,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         Status accept = spec_greedy_accept(drafts.data(), total_k, sampled.data(), true, result);
         if (!accept.ok()) return accept;
     }
+    const bool phase_boundary = spec_truncate_after_token(result, stop_after_token);
     out.finished = spec_bound_result(result, remaining_tokens, decoder.config.eos_tokens);
     const uint32_t accepted = result.num_accepted_drafts;
     out.num_accepted = accepted;
@@ -1994,7 +1996,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 st = restore_gdn_spec_conv(*g.pool, decoder.sequence->slot, g.history,
                                            accepted, g.stream);
                 if (!st.ok()) return st;
-                if (accepted + 1u <= g.spec_state.qsa.rows) {
+                if (accepted + 1u <= g.spec_state.qsa.rows ||
+                    (phase_boundary && g.spec_state.ple.store != nullptr)) {
                     st = ::shelf::state::restore_spec_state(
                         g.spec_pools, decoder.sequence->slot, g.spec_state,
                         accepted + 1u, g.stream);
@@ -2064,17 +2067,19 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
 
 Result<DFlash2SpecIterationOutput> dflash2_spec_step(
     DFlash2SpecDecoder& decoder, int32_t pending_token, uint32_t remaining_tokens,
-    uint32_t proposal_drafts, const int32_t* precomputed_drafts, uint32_t verify_limit) {
+    uint32_t proposal_drafts, const int32_t* precomputed_drafts, uint32_t verify_limit,
+    int32_t stop_after_token) {
     if (decoder.config.tree) return Status::invalid_state("chain step with tree workspace", __FILE__, __LINE__);
     return dflash2_spec_step_impl(decoder, pending_token, remaining_tokens, proposal_drafts,
-                                  precomputed_drafts, verify_limit);
+                                  precomputed_drafts, verify_limit, stop_after_token);
 }
 
 Result<DFlash2SpecIterationOutput> dflash2_spec_step_tree(
     DFlash2SpecDecoder& decoder, int32_t pending_token, uint32_t remaining_tokens,
-    uint32_t verify_limit) {
+    uint32_t verify_limit, int32_t stop_after_token) {
     if (!decoder.config.tree) return Status::invalid_state("tree step without tree workspace", __FILE__, __LINE__);
-    return dflash2_spec_step_impl(decoder, pending_token, remaining_tokens, 0u, nullptr, verify_limit);
+    return dflash2_spec_step_impl(decoder, pending_token, remaining_tokens, 0u, nullptr,
+                                  verify_limit, stop_after_token);
 }
 
 namespace {
@@ -2755,18 +2760,9 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 if (!accept_st.ok()) return accept_st;
             }
         }
-        if (plan.slot.stop_after_token >= 0) {
-            const auto end = std::find(verify.emitted_tokens.begin(), verify.emitted_tokens.end(),
-                                       plan.slot.stop_after_token);
-            if (end != verify.emitted_tokens.end()) {
-                const uint32_t j = static_cast<uint32_t>(end - verify.emitted_tokens.begin());
-                verify.emitted_tokens.resize(j + 1u);
-                verify.num_accepted_drafts = j;
-                verify.num_committed_target_tokens = j + 1u;
-                verify.correction_valid = true;
-                verify.correction_token = plan.slot.stop_after_token;
-                verify.bonus_token_valid = false;
-            }
+        const bool phase_boundary = spec_truncate_after_token(verify, plan.slot.phase_boundary);
+        if (plan.slot.stop_after_token != plan.slot.phase_boundary) {
+            spec_truncate_after_token(verify, plan.slot.stop_after_token);
         }
         result_out.finished = spec_bound_result(verify, plan.remaining, decoder.config.eos_tokens);
         const uint32_t accepted = verify.num_accepted_drafts;
@@ -2823,7 +2819,8 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     plan.row_begin + (prepared.tree_mode ? walk.rows[accepted] : accepted), state.stream);
                 if (!st.ok()) return st;
             }
-            if (state.executor != nullptr && context.spec_state[r].qsa.partial != nullptr) {
+            const bool phase_ple = phase_boundary && context.spec_state[r].ple.store != nullptr;
+            if (state.executor != nullptr && (context.spec_state[r].qsa.partial != nullptr || phase_ple)) {
                 if (prepared.tree_mode) {
                     if (accepted + 1u > context.spec_state[r].qsa.rows ||
                         context.replay_rows[r] == nullptr) {
@@ -2868,8 +2865,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     st = replay_qsa_spec_state(*state.executor, request, state.stream);
                     if (!st.ok()) return st;
                 } else if (accepted != plan.drafts &&
-                           plan.row_begin + accepted + 1u <=
-                               context.spec_state[r].qsa.rows) {
+                           (phase_ple || plan.row_begin + accepted + 1u <= context.spec_state[r].qsa.rows)) {
                     st = ::shelf::state::restore_spec_state(
                         state.spec_pools, decoder.sequence->slot, context.spec_state[r],
                         plan.row_begin + accepted + 1u, state.stream);

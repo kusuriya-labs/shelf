@@ -186,6 +186,8 @@ struct MtpRequest {
     double prefill_ms = 0.0;
     bool stochastic = false;
     bool ignore_eos = false;
+    runtime::SamplingConfig base_sampling{};
+    runtime::PostThinkingSamplingState post_thinking{};
     runtime::OnlineNgramMatcher ngram{};
     runtime::JaLangMixRequestState langmix{};
 };
@@ -733,6 +735,7 @@ struct ServeController::Impl {
                 slot.precomputed_drafts = ngram_proposals.back().tokens.data();
             }
             slot.ignore_eos = request.ignore_eos;
+            slot.stop_after_token = request.post_thinking.stop_after_token();
             slots.push_back(slot);
             indices.push_back(i);
         }
@@ -793,15 +796,19 @@ struct ServeController::Impl {
                 if (state.config_.ngram.enabled) {
                     request.ngram.ingest_timed(out.emitted[t]);
                 }
+                request.post_thinking.ingest_token(out.emitted[t]);
                 if (shelf::runtime::ja_langmix_guard_enabled()) {
                     request.langmix.ingest_token(out.emitted[t]);
                 }
                 request.generated += 1u;
             }
             if (shelf::runtime::ja_langmix_guard_enabled()) {
-                mtp.batch.drafters[request.drafter_slot]->sampling.langmix_guard_flags =
-                    request.langmix.active_flags();
+                request.base_sampling.langmix_guard_flags = request.langmix.active_flags();
             }
+            const runtime::SamplingConfig next_sampling =
+                request.post_thinking.resolve(request.base_sampling);
+            mtp.batch.drafters[request.drafter_slot]->sampling = next_sampling;
+            request.stochastic = next_sampling.temperature != 0.0f;
             request.pending_token = out.pending_token;
             mtp.accepted_drafts += out.num_accepted;
             mtp.emitted_tokens += out.emitted_count;
@@ -865,6 +872,13 @@ struct ServeController::Impl {
         if (static_cast<uint64_t>(request.input_ids.size()) + request.max_new_tokens >
             static_cast<uint64_t>(state.config_.max_seq_len)) {
             outcome.message = "input_ids + max_new_tokens exceeds max_seq_len";
+            return outcome;
+        }
+        const shelf::Status post_thinking_status =
+            runtime::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
+        if (!post_thinking_status.ok()) {
+            outcome.code = "invalid_argument";
+            outcome.message = post_thinking_status.message();
             return outcome;
         }
 
@@ -983,12 +997,16 @@ struct ServeController::Impl {
             }
         }
         mtp.free_slots.pop_back();
-        runtime::SamplingConfig prefill_sampling = request.sampling;
+        runtime::SamplingConfig base_sampling = request.sampling;
+        runtime::PostThinkingSamplingState post_thinking;
+        post_thinking.reset_for_prompt(
+            request.post_thinking, request.input_ids.data(), request.input_ids.size());
         runtime::JaLangMixRequestState langmix;
         if (shelf::runtime::ja_langmix_guard_enabled()) {
             langmix.reset_for_prompt(request.input_ids, request.thinking.close_token);
-            prefill_sampling.langmix_guard_flags = langmix.active_flags();
+            base_sampling.langmix_guard_flags = langmix.active_flags();
         }
+        runtime::SamplingConfig prefill_sampling = post_thinking.resolve(base_sampling);
         drafter.sampling = prefill_sampling;
         MtpPrefillHooksContext hooks_context;
         hooks_context.hooks = &hooks;
@@ -1059,7 +1077,9 @@ struct ServeController::Impl {
         admitted->generated_ids.push_back(prefill.value().pending_token);
         admitted->timing = timing;
         admitted->prefill_ms = prefill_ms;
-        admitted->stochastic = request.sampling.temperature != 0.0f;
+        admitted->base_sampling = base_sampling;
+        admitted->post_thinking = post_thinking;
+        admitted->post_thinking.ingest_token(admitted->pending_token);
         if (state.config_.ngram.enabled) {
             admitted->ngram.configure(state.config_.ngram);
             admitted->ngram.ingest_span(admitted->input_tokens);
@@ -1068,8 +1088,10 @@ struct ServeController::Impl {
         if (shelf::runtime::ja_langmix_guard_enabled()) {
             admitted->langmix = std::move(langmix);
             admitted->langmix.ingest_token(admitted->pending_token);
-            drafter.sampling.langmix_guard_flags = admitted->langmix.active_flags();
+            admitted->base_sampling.langmix_guard_flags = admitted->langmix.active_flags();
         }
+        drafter.sampling = admitted->post_thinking.resolve(admitted->base_sampling);
+        admitted->stochastic = drafter.sampling.temperature != 0.0f;
         admitted->ignore_eos = request.ignore_eos;
         timing_first_token(admitted->timing);
         push_token(events, external_request_id, prefill.value().pending_token);
@@ -1121,6 +1143,13 @@ struct ServeController::Impl {
             outcome.message = "input_ids + max_new_tokens exceeds max_seq_len";
             return outcome;
         }
+        const shelf::Status post_thinking_status =
+            runtime::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
+        if (!post_thinking_status.ok()) {
+            outcome.code = "invalid_argument";
+            outcome.message = post_thinking_status.message();
+            return outcome;
+        }
 
         ServeGeneration generation;
         generation.external_request_id = external_request_id;
@@ -1150,12 +1179,14 @@ struct ServeController::Impl {
             ? (config.dflash_enabled
                    ? session.submit_structured_dflash(request.input_ids,
                                                       request.max_new_tokens,
-                                                      request.sampling, request.thinking)
+                                                      request.sampling, request.thinking,
+                                                      request.post_thinking)
                    : session.submit_unconstrained_decode(request.input_ids,
                                                          request.max_new_tokens,
-                                                         request.sampling, request.thinking))
+                                                         request.sampling, request.thinking,
+                                                         request.post_thinking))
             : session.submit(request.input_ids, request.max_new_tokens, request.sampling,
-                             request.thinking);
+                             request.thinking, request.post_thinking);
         if (!submit_result.ok()) {
             outcome.code = status_error_code(submit_result.status().code());
             outcome.message = submit_result.status().message();

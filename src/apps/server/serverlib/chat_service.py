@@ -53,6 +53,7 @@ class PreparedChat:
     reasoning_close_token: int = -1
     tool_prefix: str = ""
     grammar: Any = None
+    reasoning_open_token: int = -1
 
 
 @dataclass(frozen=True)
@@ -141,7 +142,8 @@ class ChatService:
                  large_context_inference_budget_tokens: int = 0,
                  reasoning_close_token: int = -1, vocab_size: int = 0,
                  supports_reasoning: bool = True, prompt_processor=None,
-                 supported_reasoning_efforts: Optional[tuple[str, ...]] = None):
+                 supported_reasoning_efforts: Optional[tuple[str, ...]] = None,
+                 reasoning_open_token: int = -1):
         self._processor = processor
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
         self._prepare_lock = threading.Lock()
@@ -152,6 +154,7 @@ class ChatService:
         self._large_context_tokens = large_context_tokens
         self._large_context_inference_budget_tokens = (
             large_context_inference_budget_tokens)
+        self._reasoning_open_token = reasoning_open_token
         self._reasoning_close_token = reasoning_close_token
         self._supports_reasoning = bool(supports_reasoning)
         self._supported_reasoning_efforts = (
@@ -238,6 +241,12 @@ class ChatService:
         if getattr(tokenizer, "_shelf_hy4", False):
             if tools or request.response_schema is not None:
                 raise OpenAIProtocolError("Hy4 はテキスト生成に対応します")
+            if request.post_thinking is not None:
+                raise OpenAIProtocolError(
+                    "Hy4 は post_thinking に対応していません",
+                    param="post_thinking",
+                    code="unsupported_parameter",
+                )
             if request.min_p or request.top_k > 64 or (request.temperature > 0 and request.top_p < 1 and not request.top_k):
                 raise OpenAIProtocolError("Hy4 の sampling は top_k 0〜64、top_p を使う場合は top_k が必要です")
             effort = "max" if request.effort_given and request.reasoning_effort == "xhigh" else "high"
@@ -292,6 +301,20 @@ class ChatService:
                 and self._reasoning_close_token >= 0):
             reasoning_budget_tokens = thinking_budget_tokens(max_new_tokens)
 
+        if request.post_thinking is not None:
+            if not self._supports_reasoning or translation:
+                raise OpenAIProtocolError(
+                    "post_thinking requires a reasoning model",
+                    param="post_thinking",
+                    code="unsupported_parameter",
+                )
+            if self._reasoning_close_token < 0:
+                raise OpenAIProtocolError(
+                    "post_thinking requires a single reasoning close token",
+                    param="post_thinking",
+                    code="unsupported_parameter",
+                )
+
         if (request.response_schema is not None or strict_tools) and effective_thinking and self._reasoning_close_token < 0:
             raise OpenAIProtocolError("structured output with thinking requires a single close token", param="response_format", code="unsupported_parameter")
         grammar = (self._grammar_factory.create(request.response_schema)
@@ -310,6 +333,7 @@ class ChatService:
             enable_thinking=effective_thinking,
             tool_prefix=tool_prefix,
             reasoning_budget_tokens=reasoning_budget_tokens,
+            reasoning_open_token=self._reasoning_open_token,
             reasoning_close_token=self._reasoning_close_token,
             grammar=grammar,
         )
@@ -388,6 +412,10 @@ class ChatService:
         )
 
     async def _generate(self, prepared: PreparedChat, request: ChatRequest) -> dict:
+        extra: dict[str, Any] = {}
+        if request.post_thinking is not None:
+            extra["post_thinking"] = request.post_thinking.to_wire()
+            extra["reasoning_open_token"] = prepared.reasoning_open_token
         try:
             return await self._compute.generate(
                 prepared.prompt_ids,
@@ -401,6 +429,7 @@ class ChatService:
                 reasoning_budget_tokens=prepared.reasoning_budget_tokens,
                 reasoning_close_token=prepared.reasoning_close_token,
                 ignore_eos=request.ignore_eos,
+                **extra,
             )
         except ComputeInvalidArgument as exc:
             raise OpenAIProtocolError(str(exc), param=None) from exc
@@ -462,7 +491,10 @@ class ChatService:
             await inner.aclose()
 
     def _stream_open(self, prepared: PreparedChat, request: ChatRequest):
-        kwargs = {"grammar": prepared.grammar} if prepared.grammar is not None else {}
+        kwargs: dict[str, Any] = {"grammar": prepared.grammar} if prepared.grammar is not None else {}
+        if request.post_thinking is not None:
+            kwargs["post_thinking"] = request.post_thinking.to_wire()
+            kwargs["reasoning_open_token"] = prepared.reasoning_open_token
         return self._compute.generate_stream(
             prepared.prompt_ids,
             prepared.max_new_tokens,

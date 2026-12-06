@@ -78,7 +78,7 @@ Result<SchedulePlan> schedule_requests(
             rp->sequence.position,
             true,
             true,
-            rp->sampling,
+            active_sampling(*rp),
             rp->generated_tokens);
         if (!append_st.ok()) {
             return append_st;
@@ -148,7 +148,7 @@ Result<SchedulePlan> schedule_requests(
             position,
             sample,
             sample,
-            rp->sampling,
+            active_sampling(*rp),
             rp->generated_tokens);
         if (!append_st.ok()) {
             return append_st;

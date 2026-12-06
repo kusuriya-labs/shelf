@@ -102,9 +102,10 @@ Result<uint64_t> ContinuousBatcher::submit(
     std::vector<int32_t> input_tokens,
     uint32_t max_new_tokens,
     const SamplingConfig& sampling,
-    const ThinkingBudget& thinking) {
+    const ThinkingBudget& thinking,
+    const PostThinkingSampling& post_thinking) {
     return submit(std::move(input_tokens), max_new_tokens, sampling,
-                  dflash2_available(), thinking);
+                  dflash2_available(), thinking, post_thinking);
 }
 
 Result<uint64_t> ContinuousBatcher::submit(
@@ -112,7 +113,8 @@ Result<uint64_t> ContinuousBatcher::submit(
     uint32_t max_new_tokens,
     const SamplingConfig& sampling,
     bool speculative_decode,
-    const ThinkingBudget& thinking) {
+    const ThinkingBudget& thinking,
+    const PostThinkingSampling& post_thinking) {
     if (input_tokens.empty()) {
         return Status::invalid_argument("submit requires at least one input token",
                                         __FILE__, __LINE__);
@@ -120,6 +122,10 @@ Result<uint64_t> ContinuousBatcher::submit(
     const Status sampling_status = validate_sampling_config(sampling);
     if (!sampling_status.ok()) {
         return sampling_status;
+    }
+    const Status post_thinking_status = validate_post_thinking_sampling(post_thinking, executor_.model.geometry.vocab_size);
+    if (!post_thinking_status.ok()) {
+        return post_thinking_status;
     }
     if (static_cast<uint64_t>(input_tokens.size()) + max_new_tokens > config_.max_seq_len) {
         return Status::out_of_range("input_tokens + max_new_tokens exceeds max_seq_len",
@@ -145,6 +151,8 @@ Result<uint64_t> ContinuousBatcher::submit(
     request.input_tokens = std::move(input_tokens);
     request.max_new_tokens = max_new_tokens;
     request.sampling = sampling;
+    request.post_thinking.reset_for_prompt(
+        post_thinking, request.input_tokens.data(), request.input_tokens.size());
     request.max_kv_tokens = max_kv_tokens.value();
     request.max_kv_pages = max_kv_pages;
     request.speculative_decode = speculative_decode;
@@ -155,7 +163,8 @@ Result<uint64_t> ContinuousBatcher::submit(
         request.ngram.ingest_span(request.input_tokens);
     }
     if (ja_langmix_guard_enabled()) {
-        request.langmix.reset_for_prompt(request.input_tokens, request.thinking.close_token);
+        request.langmix.reset_for_prompt(request.input_tokens, post_thinking.enabled
+            ? post_thinking.close_token : request.thinking.close_token);
         request.sampling.langmix_guard_flags = request.langmix.active_flags();
     }
 
@@ -2021,7 +2030,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
     session.decoder =
         std::make_unique<DFlash2SpecDecoder>(decoder_result.release());
     session.decoder->timing = &session.timing;
-    dflash2_spec_decoder_set_sampling(*session.decoder, request.sampling);
+    dflash2_spec_decoder_set_sampling(*session.decoder, active_sampling(request));
     const uint32_t prompt_count =
         static_cast<uint32_t>(request.input_tokens.size());
     const uint32_t page_tokens = config_.page_tokens;
@@ -2251,7 +2260,8 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         const uint32_t draft_room = (remaining > 1u && seq_room >= 2u)
             ? std::min(remaining - 1u, seq_room - 1u)
             : 0u;
-        const bool stochastic = request->sampling.temperature != 0.0f;
+        const SamplingConfig effective_sampling = active_sampling(*request);
+        const bool stochastic = effective_sampling.temperature != 0.0f;
         const auto hybrid_proposal = [&](uint32_t limit, uint32_t dflash_k) {
             return request->ngram.propose_hybrid(std::min(limit, draft_room), dflash_k,
                 request->dflash->adaptive.expected_rate(stochastic),
@@ -2275,9 +2285,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         if (dflash_.adaptive) request->pending_decode_token = -1;
         DFlash2SpecBatchSlot slot;
         slot.decoder = request->dflash->decoder.get();
-        if (ja_langmix_guard_enabled()) {
-            slot.decoder->sampling.langmix_guard_flags = request->sampling.langmix_guard_flags;
-        }
+        slot.decoder->sampling = effective_sampling;
         slot.anchor_token = request->dflash->pending_token;
         slot.num_drafts = (dflash_.adaptive && !request->structured_dflash && !adaptive_ngram_rescue)
             ? request->dflash->adaptive_rows - 1u
@@ -2305,6 +2313,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             slot.capture_boundary = [this, request] { prefix_capture_after_step(*request); };
         slot.thinking_allowance = thinking_allowance(*request);
         slot.thinking_close_token = request->thinking.close_token;
+        slot.phase_boundary = request->post_thinking.stop_after_token();
         bool use_ngram_for_slot = false;
         if (request->structured_dflash) {
             slot.disable_tree = true;
@@ -2664,10 +2673,11 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         const auto blocks = kv.processes[i].allocated_pages;
         const auto requested = additional_kv_pages(position, blocks, k + 1u, config_.page_tokens);
         if (requested != 0u && !can_grant_pages(kv, i, requested)) continue;
-        auto prop = req.ngram.propose_standalone(k, req.sampling.temperature != 0.0f);
+        const SamplingConfig effective_sampling = active_sampling(req);
+        auto prop = req.ngram.propose_standalone(k, effective_sampling.temperature != 0.0f);
         if (!prop.hit) continue;
         // 12 トークン以上の一致は最新の鎖がほぼ当たるため、深さの浅い木で受理長を削らない。
-        if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u && req.sampling.temperature == 0.0f &&
+        if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u && effective_sampling.temperature == 0.0f &&
             tp_batch_hook_ == nullptr && gdn_pool_.device_view().recurrent_base != nullptr &&
             executor_.config.allow_chunked_recurrent_tree_verify &&
             (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr ||
@@ -2690,7 +2700,7 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         if (req->pending_ngram_proposal.hit) continue;
         auto st = mixed.append_decode(&req->sequence,
             req->pending_decode_token, req->sequence.position, true, true,
-            req->sampling, req->generated_tokens);
+            active_sampling(*req), req->generated_tokens);
         if (!st.ok()) return st;
         mixed.scheduled_requests.back().token_bitmask = req->token_bitmask;
     }
@@ -2704,7 +2714,7 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         const std::span<const int32_t> verify_tokens = ngram_tree_.tokens.empty()
             ? std::span<const int32_t>(tokens.data(), rows) : std::span<const int32_t>(ngram_tree_.tokens);
         auto st = mixed.append_verify(&req->sequence, verify_tokens,
-                                      req->sequence.position, rows, req->sampling,
+                                      req->sequence.position, rows, active_sampling(*req),
                                       req->generated_tokens);
         if (!st.ok()) return st;
     }
@@ -2728,6 +2738,7 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
         st = spec_tree_decision(ngram_tree_.tokens, walk, k, verify);
         if (!st.ok()) return st;
     }
+    spec_truncate_after_token(verify, req.post_thinking.stop_after_token());
     spec_bound_result(verify, req.max_new_tokens - req.generated_tokens, config_.eos_token_ids);
     const uint32_t accepted = verify.num_accepted_drafts;
     for (const auto& rank : ngram_verify_.ranks) {

@@ -511,6 +511,7 @@ def probe_reasoning(processor) -> dict[str, Any]:
     capability: dict[str, Any] = {
         "thinking": False,
         "effort": False,
+        "open_token": -1,
         "close_token": -1,
         "efforts": (),
         "default_effort": DEFAULT_REASONING_EFFORT,
@@ -547,6 +548,9 @@ def probe_reasoning(processor) -> dict[str, Any]:
         )
         if not capability["thinking"]:
             note("chat template does not open <think> for generation")
+
+        if len(open_ids) == 1:
+            capability["open_token"] = int(open_ids[0])
 
         if len(close_ids) == 1:
             capability["close_token"] = int(close_ids[0])

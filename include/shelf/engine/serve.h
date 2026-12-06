@@ -48,6 +48,7 @@ struct ServeRequestSpec {
         if (!grammar) return !has_token_bitmask && token_bitmask.empty();
         return has_token_bitmask && valid_token_mask_size(vocab_size, token_bitmask.size());
     }
+    runtime::PostThinkingSampling post_thinking{};
 };
 
 struct ServePrefillHooks {

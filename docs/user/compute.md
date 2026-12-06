@@ -87,6 +87,12 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--min-p F` | min-p threshold in [0, 1] (default 0 = disabled) |
 | `--top-k N` | keep the N highest logits (default 0 = disabled) |
 | `--seed N` | sampling seed (default 0) |
+| `--post-thinking-temperature F` | temperature override after thinking close token (opt-in) |
+| `--post-thinking-top-p F` | top-p override after thinking close token (opt-in) |
+| `--post-thinking-min-p F` | min-p override after thinking close token (opt-in) |
+| `--post-thinking-top-k N` | top-k override after thinking close token (opt-in) |
+| `--post-thinking-close-token ID` | thinking close token ID for post-thinking override (default auto from tokenizer.json) |
+| `--post-thinking-open-token ID` | thinking open token ID for post-thinking override (default auto from tokenizer.json) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
 | `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
@@ -497,12 +503,15 @@ thinking を生成途中で閉じる field は省略できる。
 | field | 既定 | 意味 |
 | --- | --- | --- |
 | `reasoning_budget_tokens` | `0`（予算なし） | thinking に許す最大 token 数（`0 <= v <= UINT32_MAX`）。thinking が未クローズでこの数に達した位置の token を close token へ置換する |
-| `reasoning_close_token` | `-1` | thinking を閉じる単一 token ID（`-1` または `0 <= id < vocab_size`、かつ 32bit 符号付き整数範囲内）。`reasoning_budget_tokens > 0` のときに必須 |
+| `reasoning_open_token` | `-1` | thinking を開く単一 token ID（`-1` または `0 <= id < vocab_size`、省略可）。`post_thinking` 併用時のプロンプト末尾判定・マルチターン再突入に使用する |
+| `reasoning_close_token` | `-1` | thinking を閉じる単一 token ID（`-1` または `0 <= id < vocab_size`、かつ 32bit 符号付き整数範囲内）。`reasoning_budget_tokens > 0` または `post_thinking` 指定時に必須 |
+| `post_thinking` | 省略（無効） | `reasoning_close_token` 確定後のサンプリング上書きオブジェクト（オプトイン）。許可キーは `temperature` / `top_p` / `min_p` / `top_k` のみ（最低 1 項目必須、省略項目と `seed` はベースから継承。Hy4-flash では非対応） |
 
 `reasoning_close_token` が不正、または `reasoning_budget_tokens` が `max_new_tokens` を
 超える場合は `invalid_argument` で拒否する。置換は停止条件ではなく token value の
 置換であり、commit 数・KV・position は変えない。contract は
-[../developer/reasoning.md](../developer/reasoning.md) と
+[../developer/reasoning.md](../developer/reasoning.md)、
+[../developer/sampling.md](../developer/sampling.md)、
 [../developer/stop_conditions.md](../developer/stop_conditions.md) を参照。
 
 event:
@@ -559,6 +568,24 @@ batch 構成には依存しない。
   --input-ids-file prompt_ids.txt \
   --max-new-tokens 32 \
   --temperature 0.7 --top-p 0.9 --min-p 0.05 --top-k 50 --seed 42
+```
+
+### 思考終了後のサンプリング切り替え（`--post-thinking-*`）
+
+単発実行では `--post-thinking-temperature` / `--post-thinking-top-p` / `--post-thinking-min-p` / `--post-thinking-top-k` を指定すると、`</think>` 確定後の回答フェーズのみサンプリング設定を上書きできる（既定はオフで、未指定時は従来と完全に同一挙動）。
+
+- 省略された項目と `--seed` はベース設定から継承する。
+- `--post-thinking-close-token` / `--post-thinking-open-token` を省略した場合は `<model-dir>/tokenizer.json` から `</think>` / `<think>` を自動解決する。`</think>` が解決できないモデルでは起動前にエラーとなる。
+- `--serve-stdio` モードでは CLI フラグではなく各 `generate` JSON リクエストの `post_thinking` フィールドで指定する。
+- 境界契約（思考開始なしで応答が始まるケースやマルチターン再突入・投機デコード境界）は [../developer/sampling.md](../developer/sampling.md#思考終了後のサンプリング) を参照。
+
+```bash
+./build/shelf-compute \
+  --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+  --input-ids-file prompt_ids.txt \
+  --max-new-tokens 512 \
+  --temperature 1.0 --top-p 0.95 --top-k 20 --seed 42 \
+  --post-thinking-temperature 0.6
 ```
 
 ## 出力契約

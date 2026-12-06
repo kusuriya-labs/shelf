@@ -183,17 +183,20 @@ class ComputeSession {
         std::vector<int32_t> input_ids,
         uint32_t max_new_tokens,
         const runtime::SamplingConfig& sampling,
-        const runtime::ThinkingBudget& thinking);
+        const runtime::ThinkingBudget& thinking,
+        const runtime::PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit_unconstrained_decode(
         std::vector<int32_t> input_ids, uint32_t max_new_tokens,
         const runtime::SamplingConfig& sampling,
-        const runtime::ThinkingBudget& thinking);
+        const runtime::ThinkingBudget& thinking,
+        const runtime::PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit_structured_dflash(
         std::vector<int32_t> input_ids, uint32_t max_new_tokens,
         const runtime::SamplingConfig& sampling,
-        const runtime::ThinkingBudget& thinking);
+        const runtime::ThinkingBudget& thinking,
+        const runtime::PostThinkingSampling& post_thinking = {});
 
     Status set_token_bitmask(uint64_t id, const uint32_t* mask, bool waiting);
     Status set_structured_dflash(uint64_t id, bool delayed, int32_t close_token);

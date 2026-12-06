@@ -1014,6 +1014,7 @@ async def _serve(opts) -> int:
         large_context_tokens=opts.large_context_tokens,
         large_context_inference_budget_tokens=(
             opts.large_context_inference_budget_tokens),
+        reasoning_open_token=reasoning_capability.get("open_token", -1),
         reasoning_close_token=reasoning_capability["close_token"],
         supports_reasoning=not non_reasoning,
         vocab_size=(lambda config: config.get("text_config", config).get("vocab_size", 0))(
