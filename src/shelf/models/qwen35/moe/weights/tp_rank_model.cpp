@@ -223,7 +223,7 @@ Result<::shelf::runtime::ModelDefinition> build_definition_impl(
         ? tc.declared_model_type : tc.declared_text_model_type;
     exec_config.default_verify_graph_cache =
         identity == "qwen3_5_moe" || identity == "qwen3_5_moe_text";
-    return ::shelf::runtime::ModelDefinition{std::move(input), std::move(exec_config)};
+    return ::shelf::runtime::ModelDefinition{std::move(input), std::move(exec_config), {}};
 }
 
 }  // namespace

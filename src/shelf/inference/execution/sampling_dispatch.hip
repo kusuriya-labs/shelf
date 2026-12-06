@@ -25,6 +25,24 @@
 #include <cstdio>
 
 namespace shelf::execution {
+
+SamplingChoice sampling_choice(const HostExecutionContext& ctx, uint32_t vocab) {
+    SamplingSelectorInput si;
+    si.vocab_size = vocab;
+    si.outputs = ctx.actual_outputs;
+    si.sampled_outputs = ctx.actual_sampled_outputs;
+    si.stochastic_outputs = ctx.actual_stochastic_outputs;
+    si.scratch_pair_capacity =
+        ctx.scratch != nullptr ? (ctx.scratch_floats / 2u) : 0u;
+    si.stochastic_topk_eligible = ctx.stochastic_topk_eligible;
+    si.stochastic_top_k = ctx.stochastic_top_k;
+    si.stochastic_topk_workspace =
+        ctx.stochastic_topk_ids != nullptr && ctx.stochastic_topk_logits != nullptr &&
+        ctx.stochastic_topk_scratch != nullptr && ctx.stochastic_topk_scratch_bytes > 0u;
+
+    return select_sampling_implementation(si);
+}
+
 namespace {
 
 using ::shelf::runtime::ValueDType;
@@ -65,20 +83,7 @@ Result<OptimizedLaunchResult> resolve_sampling(
     const uint32_t sampled = ctx.actual_sampled_outputs;
     if (sampled > outputs) return kNone;
 
-    SamplingSelectorInput si;
-    si.vocab_size = vocab;
-    si.outputs = outputs;
-    si.sampled_outputs = sampled;
-    si.stochastic_outputs = ctx.actual_stochastic_outputs;
-    si.scratch_pair_capacity =
-        ctx.scratch != nullptr ? (ctx.scratch_floats / 2u) : 0u;
-    si.stochastic_topk_eligible = ctx.stochastic_topk_eligible;
-    si.stochastic_top_k = ctx.stochastic_top_k;
-    si.stochastic_topk_workspace =
-        ctx.stochastic_topk_ids != nullptr && ctx.stochastic_topk_logits != nullptr &&
-        ctx.stochastic_topk_scratch != nullptr && ctx.stochastic_topk_scratch_bytes > 0u;
-
-    SamplingChoice choice = select_sampling_implementation(si);
+    const SamplingChoice choice = sampling_choice(ctx, vocab);
     bool has_token_bitmask = false;
     for (uint32_t i = 0; i < ctx.staged_request_count; ++i) {
         if (ctx.staged_requests[i].sampling.token_bitmask != nullptr) {

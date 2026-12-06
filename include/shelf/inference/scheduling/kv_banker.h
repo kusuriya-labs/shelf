@@ -3,6 +3,7 @@
 #include <shelf/core/status.h>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace shelf {
@@ -11,11 +12,13 @@ namespace scheduling {
 struct KVBankerProcess {
     uint32_t max_pages = 0;
     uint32_t allocated_pages = 0;
+    std::vector<uint32_t> shared_pages{};
 };
 
 struct KVBankerState {
     uint32_t available_pages = 0;
     std::vector<KVBankerProcess> processes;
+    std::unordered_map<uint32_t, uint32_t> shared_refs{};
 };
 
 Status validate_banker_state(const KVBankerState& state);

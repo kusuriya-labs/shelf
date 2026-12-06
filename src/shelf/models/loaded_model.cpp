@@ -329,8 +329,7 @@ HostMemoryBytes LoadedModel::host_memory_bytes() const noexcept {
     return out;
 }
 
-std::size_t LoadedModel::prefix_capture_state_bytes(std::size_t capture_slots,
-                                                    std::size_t max_context_tokens) const {
+std::size_t LoadedModel::prefix_capture_state_bytes(std::size_t, std::size_t) const {
     return 0u;
 }
 

@@ -585,6 +585,20 @@ int main() {
         }
     }
 
+    {
+        ContinuousBatcher failed_batch(executor, seq_pool, gdn_pool, kv_pool, batcher_config, stream);
+        auto id = failed_batch.submit({1, 2, 3}, 2);
+        check(id.ok(), "submit eager failure case");
+        auto* staging = executor.host_status_staging;
+        executor.host_status_staging = nullptr;
+        auto step = failed_batch.step();
+        executor.host_status_staging = staging;
+        check(!step.ok() && step.status().message().find("host status staging") != std::string::npos &&
+              failed_batch.request(id.value())->finish_reason == runtime::FinishReason::Error &&
+              !failed_batch.has_pending() && failed_batch.retire(id.value()).ok(),
+              "late eager failure isolates the sequence before it can run again");
+    }
+
     executor_shutdown(executor);
     const Status cache_shutdown = cache.shutdown();
     check(cache_shutdown.ok(), "prefix cache shutdown");

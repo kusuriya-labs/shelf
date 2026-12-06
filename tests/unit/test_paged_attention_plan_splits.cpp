@@ -464,6 +464,32 @@ int main() {
         ctx.spec.max_visible_tokens = 10000u;
         check(shelf::execution::tp_graph_dispatch_signature(tp_program, ctx, sig_10k),
               "tp signature at 10000 tokens");
+        rt::DeviceRequestDescriptor descriptor{};
+        ctx.staged_requests = &descriptor;
+        ctx.staged_request_count = 1;
+        ctx.actual_outputs = ctx.actual_sampled_outputs = 1;
+        const auto greedy = shelf::execution::tp_segment_graph_key(tp_program, ctx);
+        auto& sampling = tp_program.dispatches.emplace_back();
+        sampling.kernel_id = rt::KernelId::SAMPLING;
+        sampling.rotary_dim = 120832;
+        ctx.actual_stochastic_outputs = 1;
+        const auto stochastic = shelf::execution::tp_segment_graph_key(tp_program, ctx);
+        int32_t top_ids = 0;
+        float top_logits = 0;
+        ctx.stochastic_top_k = 8;
+        ctx.stochastic_topk_ids = &top_ids;
+        ctx.stochastic_topk_logits = &top_logits;
+        ctx.stochastic_topk_scratch = &top_ids;
+        ctx.stochastic_topk_scratch_bytes = sizeof(top_ids);
+        auto slow = shelf::execution::tp_segment_graph_key(tp_program, ctx);
+        ctx.stochastic_topk_eligible = true;
+        auto fast = shelf::execution::tp_segment_graph_key(tp_program, ctx);
+        check(slow.sampling_implementation != fast.sampling_implementation && slow != fast,
+              "same output shape distinguishes selected sampling kernels");
+        uint32_t mask = 0;
+        descriptor.sampling.token_bitmask = &mask;
+        const auto masked = shelf::execution::tp_segment_graph_key(tp_program, ctx);
+        check(greedy != stochastic && stochastic != masked, "sampling and mask changes invalidate a stable descriptor address");
         const auto key_10k = shelf::execution::tp_segment_graph_key(tp_program, ctx);
 
         ctx.spec.max_visible_tokens = 32768u;

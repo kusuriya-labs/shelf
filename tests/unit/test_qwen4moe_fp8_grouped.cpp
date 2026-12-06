@@ -143,7 +143,7 @@ NativePlane native_plane(const HostPlane& p) {
 }  // namespace
 
 int main() {
-    hipSetDevice(0);
+    check(hipSetDevice(0) == hipSuccess, "select device");
     hipStream_t stream = nullptr;
     check(hipStreamCreate(&stream) == hipSuccess, "stream");
     auto arena_result = shelf::gpu::GpuArena::create(0, 512ull * 1024ull * 1024ull);

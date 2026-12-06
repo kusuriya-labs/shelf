@@ -234,6 +234,8 @@ class PagedKVPool {
 
     uint32_t num_cached_pages() const noexcept { return cached_count_; }
 
+    bool has_shared_pages() const noexcept { return shared_pages_ != 0; }
+    uint32_t sequence_refs(PageId page) const noexcept { return page < seq_refs_.size() ? seq_refs_[page] : 0u; }
     uint32_t num_free_pages() const noexcept { return num_pages_ - used_count_; }
 
     uint32_t num_truly_free_pages() const noexcept {
@@ -298,6 +300,7 @@ class PagedKVPool {
     std::vector<uint32_t> free_pos_;
     std::vector<uint32_t> cached_list_;
     std::vector<uint32_t> cached_pos_;
+    uint32_t shared_pages_ = 0;
     uint32_t cached_count_ = 0;
     std::function<bool(uint32_t)> reclaimer_;
     const void* reclaimer_owner_ = nullptr;

@@ -1,4 +1,9 @@
 #include <shelf/runtime/prefix_cache.h>
+#include <shelf/runtime/continuous_batcher.h>
+#include <shelf/kernels/fused/moe/persistent_m1.h>
+#include <shelf/runtime/tp/sequence_mirrors.h>
+#include <shelf/models/qwen4/exp/tp_rank_model.h>
+#include "support/qwen4_config_fixture.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -31,6 +36,7 @@ template<class T> T take(Result<T> result) {
 }
 
 std::map<void*, size_t> allocations;
+bool fail_sync = false, fail_copy_back = false;
 bool fail_device = false, fail_upload = false, defer_transfers = false;
 int unmap_failures = 0, release_failures = 0, free_failures = 0;
 int unmaps = 0, releases = 0, frees = 0;
@@ -116,6 +122,9 @@ void test_ring_and_release() {
     auto ring = [&](uint32_t size) { return create_paged_sequence_state(slots, gdn, kv, 3, nullptr, size); };
     require(!ring(3).ok(), "oversized ring");
     const auto held = take(kv.allocate());
+    require(!kv.has_shared_pages() && kv.attach(held).ok() && kv.has_shared_pages() &&
+            kv.sequence_refs(held) == 2 && kv.release(held).ok() && !kv.has_shared_pages(),
+            "physical sharing follows sequence ownership");
     require(!ring(2).ok() && kv.num_truly_free_pages() == 1 && gdn.num_used_slots() == 0 &&
             slots.num_used_slots() == 0, "partial ring allocation rollback");
     require(kv.release(held).ok(), "release held page");
@@ -123,6 +132,10 @@ void test_ring_and_release() {
     require(!ring(2).ok() && kv.num_truly_free_pages() == 2 && gdn.num_used_slots() == 0 &&
             slots.num_used_slots() == 0, "upload failure rollback");
     auto seq = take(ring(2));
+    fail_sync = true;
+    require(!release_paged_sequence_state(seq, nullptr).ok() && !seq.is_usable() &&
+            slots.num_used_slots() == 1 && gdn.num_used_slots() == 1 &&
+            kv.num_truly_free_pages() == 0, "failed drain retains all owners for retry");
     require(seq.slot == 0 && release_paged_sequence_state(seq, nullptr).ok(), "reacquire same ring slot");
 
     auto large = take(PagedKVPool::create(arena, 65536, 1, 1, 1, 1));
@@ -134,6 +147,151 @@ void test_ring_and_release() {
             "duplicate releases are atomic");
     require(large.release_many(pages).ok() && large.num_truly_free_pages() == pages.size(),
             "release sorted long context");
+}
+
+class SampleBatch final : public runtime::TpBatchHook {
+public:
+    explicit SampleBatch(gpu::Tensor storage) : sampled(std::move(storage)) {}
+    Status on_sequence_created(const PagedSequenceState&) override { return Status::make_ok(); }
+    Status on_sequence_released(const PagedSequenceState&) override {
+        ++release_calls;
+        if (std::exchange(fail_release, false)) return Status::invalid_state("mirror release", __FILE__, __LINE__);
+        return Status::make_ok();
+    }
+    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch) override {
+        runtime::BatchExecutionOutput out;
+        for (const auto& req : batch.requests) {
+            auto st = reserve_sequence_append(*req.sequence, req.num_tokens, nullptr);
+            if (!st.ok()) return st;
+            st = commit_sequence_append(*req.sequence, req.handle, req.num_tokens);
+            if (!st.ok()) return st;
+            sampled.data<int32_t>()[out.num_outputs++] = req.sequence->slot == invalid_slot ? -1 : 5;
+        }
+        out.sampled_tokens = sampled;
+        return out;
+    }
+    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch,
+                                                       const runtime::ExecuteBatchOptions*) override {
+        return on_execute(batch);
+    }
+    gpu::Tensor sampled;
+    uint32_t invalid_slot = kInvalidSlot;
+    bool fail_release = false;
+    int release_calls = 0;
+};
+
+void test_stage_and_tables() {
+    char tmp[] = "/tmp/shelf-rank-models-XXXXXX";
+    require(mkdtemp(tmp) != nullptr, "model test directory");
+    const std::filesystem::path root(tmp);
+    std::ofstream(root / "config.json") << shelf_test::make_qwen4_35b_config_json();
+    auto arena = take(GpuArena::create(0, 4096));
+    runtime::TpRankRuntimeConfig cfg;
+    cfg.model_dir = root.string();
+    cfg.tp_size = 2;
+    cfg.pipeline_stage.enabled = true;
+    cfg.pipeline_stage.layers.layer_hi = 4;
+    auto model = qwen4::exp::build_qwen4exp_tp_rank_model(cfg, arena, nullptr);
+    require(!model.ok() && model.status().code() == Status::Code::unsupported &&
+            model.status().message().find("pipeline stage") != std::string::npos && arena.used() == 0,
+            "rank builder passes stage restrictions before weight access");
+    auto make_vocab = [&](const char* name, int size) {
+        const auto dir = root / name;
+        std::filesystem::create_directory(dir);
+        std::ofstream(dir / "config.json") << nlohmann::json{{"vocab_size", size}};
+        std::ofstream(dir / "tokenizer.json") << R"({"model":{"type":"BPE","vocab":{"one":0}}})";
+        return take(runtime::acquire_ja_langmix_tables(dir.string(), {0}));
+    };
+    auto a = make_vocab("first", 3);
+    auto b = make_vocab("second", 5);
+    {
+        runtime::ScopedJaLangMixTables bind(a);
+        auto* first = runtime::ja_langmix_device_classes_for_device(0);
+        require(first && runtime::ja_langmix_device_vocab_size() == 3, "first model table");
+        {
+            runtime::ScopedJaLangMixTables other(b);
+            require(first != runtime::ja_langmix_device_classes_for_device(0) &&
+                    runtime::ja_langmix_device_vocab_size() == 5, "different model on the same device");
+            a.reset();
+        }
+        require(first == runtime::ja_langmix_device_classes_for_device(0), "outer session retains its table");
+    }
+    std::filesystem::remove_all(root);
+}
+
+void test_registration_rollback() {
+    auto arena = take(GpuArena::create(0, 4u << 20));
+    auto kv = take(PagedKVPool::create(arena, 16, 1, 1, 1, 1));
+    auto slots0 = take(SequenceSlotPool::create(arena, 1, 4));
+    auto slots1 = take(SequenceSlotPool::create(arena, 1, 4));
+    auto slots2 = take(SequenceSlotPool::create(arena, 1, 4));
+    auto g0 = take(GdnStatePool::create(arena, 1, {}));
+    auto g1 = take(GdnStatePool::create(arena, 1, {}));
+    auto g2 = take(GdnStatePool::create(arena, 1, {}));
+    auto leader = take(create_paged_sequence_state(slots0, g0, kv, 4, nullptr));
+    auto busy = take(slots2.allocate_handle());
+    SampleBatch child({});
+    runtime::MirrorRankPools ranks[] = {{0, nullptr, slots0, g0, kv, &child},
+                                        {0, nullptr, slots1, g1, kv, &child},
+                                        {0, nullptr, slots2, g2, kv}};
+    runtime::SequenceMirrorMap mirrors;
+    child.fail_release = true;
+    require(!runtime::register_sequence_mirrors(mirrors, ranks, leader).ok() && mirrors.size() == 1 &&
+            slots1.num_used_slots() == 1 && child.release_calls == 2, "partial rollback retains failed child");
+    require(runtime::release_sequence_mirrors(mirrors, ranks, leader).ok() && mirrors.empty() &&
+            slots1.num_used_slots() == 0 && child.release_calls == 3, "retry releases remaining child and mirror");
+    require(slots2.release_handle(busy).ok(), "release unavailable rank");
+    require(runtime::register_sequence_mirrors(mirrors, ranks, leader).ok(), "register again using original handle");
+    auto& states = mirrors.at(runtime::request_handle_key(leader.request_handle())).states;
+    require(states.size() == 2 && states[0].generation != leader.generation, "independent mirror generation");
+    require(runtime::release_sequence_mirrors(mirrors, ranks, leader).ok() &&
+            release_paged_sequence_state(leader, nullptr).ok(), "all registration resources released");
+}
+
+void test_batch_cleanup() {
+    auto arena = take(GpuArena::create(0, 4u << 20));
+    auto kv = take(PagedKVPool::create(arena, 16, 1, 1, 1, 1));
+    auto slots = take(SequenceSlotPool::create(arena, 2, 8));
+    auto gdn = take(GdnStatePool::create(arena, 2, {}));
+    auto backing = take(arena.allocate_aligned(8, 128));
+    SampleBatch hook(take(gpu::Tensor::create<int32_t>(backing, {2}, {1})));
+    runtime::Executor executor;
+    int32_t staging[2];
+    executor.host_sampled_staging = staging;
+    executor.host_sampled_staging_bytes = sizeof(staging);
+    runtime::ContinuousBatcherConfig config;
+    config.max_num_batched_tokens = config.max_seq_len = 8;
+    config.max_scheduled_requests = 2;
+    config.page_tokens = 1;
+    runtime::ContinuousBatcher batcher(executor, slots, gdn, kv, config, nullptr);
+    batcher.set_tp_batch_hook(&hook);
+    auto first = take(batcher.submit({1}, 3));
+    auto second = take(batcher.submit({2}, 3));
+    fail_copy_back = true;
+    require(!batcher.step().ok(), "copy failure propagates");
+    for (auto id : {first, second}) {
+        require(batcher.request(id)->finish_reason == runtime::FinishReason::Error &&
+                batcher.retire(id).ok(), "uncommitted output quarantined");
+    }
+    first = take(batcher.submit({1}, 3));
+    second = take(batcher.submit({2}, 3));
+    take(batcher.step());
+    hook.invalid_slot = batcher.request(second)->sequence.slot;
+    require(!batcher.step().ok() && batcher.request(first)->generated_tokens == 2 &&
+            batcher.request(first)->state == runtime::RequestState::Active &&
+            batcher.request(second)->finish_reason == runtime::FinishReason::Error,
+            "commit error preserves completed requests and isolates the remainder");
+    require(batcher.retire(second).ok(), "retire isolated request");
+    hook.fail_release = true;
+    require(!batcher.cancel(first).ok() && !batcher.retire(first).ok(), "mirror failure prevents retirement");
+    fail_sync = true;
+    require(!batcher.cancel(first).ok() && !batcher.retire(first).ok() && slots.num_used_slots() == 1,
+            "local drain failure preserves the slot and claim");
+    int releases = hook.release_calls;
+    require(batcher.cancel(first).ok() && batcher.retire(first).ok() && releases == hook.release_calls &&
+            kv.num_used_pages() == 0 && slots.num_used_slots() == 0 && gdn.num_used_slots() == 0,
+            "cleanup retry releases only remaining resources");
+    executor.host_sampled_staging = nullptr;
 }
 
 class OnePage : public PrefixSequence, public PrefixSequenceSet {
@@ -282,13 +440,22 @@ hipError_t hipMemsetAsync(void* ptr, int value, size_t bytes, hipStream_t) {
     if (bytes < 4096) std::memset(ptr, value, bytes);
     return hipSuccess;
 }
+hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+    if (kind == hipMemcpyDeviceToHost && std::exchange(fail_copy_back, false)) return hipErrorUnknown;
+    std::memcpy(dst, src, bytes);
+    return hipSuccess;
+}
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind, hipStream_t) {
     if (std::exchange(fail_upload, false)) return hipErrorUnknown;
     if (defer_transfers) queue.emplace_back([=] { std::memcpy(dst, src, bytes); });
     else std::memcpy(dst, src, bytes);
     return hipSuccess;
 }
-hipError_t hipStreamSynchronize(hipStream_t) { flush_queue(); return hipSuccess; }
+hipError_t hipStreamSynchronize(hipStream_t) {
+    if (std::exchange(fail_sync, false)) return hipErrorUnknown;
+    flush_queue();
+    return hipSuccess;
+}
 hipError_t hipDeviceGetAttribute(int* out, hipDeviceAttribute_t, int) { *out = 1; return hipSuccess; }
 hipError_t hipMemGetAllocationGranularity(size_t* out, const hipMemAllocationProp*, hipMemAllocationGranularity_flags) {
     *out = 4096;
@@ -364,9 +531,15 @@ hipError_t hipGetLastError() { return hipSuccess; }
 
 int main() {
     unsetenv("SHELF_ARENA_VMM");
+    bool launched = true;
+    require(kernel::try_launch_moe_b1_persistent_m1({}, nullptr, launched) == hipSuccess && !launched,
+            "non-cooperative device selects split MoE");
     test_arena();
     test_layout();
     test_ring_and_release();
+    test_batch_cleanup();
+    test_registration_rollback();
+    test_stage_and_tables();
     test_prefix();
     test_codec();
     test_shared_tier();

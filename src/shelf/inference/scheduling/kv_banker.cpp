@@ -21,6 +21,7 @@ bool is_safe(const KVBankerState& state) {
     }
     const std::size_t count = state.processes.size();
     std::vector<bool> finished(count, false);
+    auto refs = state.shared_refs;
     uint64_t work = state.available_pages;
     bool progress = true;
     while (progress) {
@@ -33,7 +34,13 @@ bool is_safe(const KVBankerState& state) {
             const uint64_t need =
                 process.max_pages - process.allocated_pages;
             if (need <= work) {
-                work += process.allocated_pages;
+                if (process.shared_pages.size() > process.allocated_pages) return false;
+                work += process.allocated_pages - process.shared_pages.size();
+                for (auto page : process.shared_pages) {
+                    auto it = refs.find(page);
+                    if (it == refs.end() || !it->second) return false;
+                    if (--it->second == 0) ++work;
+                }
                 finished[i] = true;
                 progress = true;
             }

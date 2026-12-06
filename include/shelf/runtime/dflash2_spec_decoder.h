@@ -358,6 +358,7 @@ struct DFlash2SpecBatchSlot {
     int32_t stop_after_token = -1;
     bool disable_tree = false;
     bool batch_anchor_only = false;
+    uint32_t max_verify_rows = UINT32_MAX;
 };
 
 Result<std::vector<int32_t>> dflash2_spec_propose_slot(

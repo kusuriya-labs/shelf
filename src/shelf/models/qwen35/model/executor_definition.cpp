@@ -165,7 +165,7 @@ Result<ModelDefinition> build_model_definition(
         return compare_geometry(expected_gdn_layers, expected_gdn, expected_attn_layers,
                                 expected_kv_heads, expected_head_dim, actual_gdn, kv_pool);
     };
-    return ModelDefinition{std::move(input), std::move(exec_config)};
+    return ModelDefinition{std::move(input), std::move(exec_config), {}};
 }
 
 }  // namespace qwen35

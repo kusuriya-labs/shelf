@@ -5,9 +5,12 @@
 #include <shelf/inference/execution/program_executor.h>
 #include <hip/hip_runtime.h>
 
+#include <shelf/inference/execution/selectors/sampling_selector.h>
 #include <cstddef>
 
 namespace shelf::execution {
+
+SamplingChoice sampling_choice(const HostExecutionContext& ctx, uint32_t vocab);
 
 Result<OptimizedLaunchResult> try_launch_sampling(
     const ::shelf::runtime::Program& program,

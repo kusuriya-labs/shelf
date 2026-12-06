@@ -810,3 +810,5 @@ decode は `shelf-compute` で通る。実行の経緯と計測値は `docs/rese
   `shelf::models::PipelineStageModel` 経由で注入され、step の必要容量は
   `ExecutorPlan::arena_bytes` が正本である（group 行平面と plan scratch を含む）。
   契約は [multi-gpu.md](multi-gpu.md) の pipeline parallel 節が正本
+
+Persistent M1 は cooperative launch に対応し、全 64 CTA が同時に常駐できる場合に使用する。協調起動を受理できない場合は分割カーネルで実行する。

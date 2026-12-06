@@ -1929,10 +1929,12 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     args.error_word = ctx.error_word;
     args.ctrl = static_cast<::shelf::kernel::MoePersistentCtrl*>(ctx.moe_persistent_ctrl);
 
-    const hipError_t herr = ::shelf::kernel::launch_moe_b1_persistent_m1(args, stream);
+    bool launched = false;
+    const hipError_t herr = ::shelf::kernel::try_launch_moe_b1_persistent_m1(args, stream, launched);
     if (herr != hipSuccess)
         return Status::hip_error("moe b1 persistent m1 launch", hipGetErrorString(herr),
                                  __FILE__, __LINE__);
+    if (!launched) return kNone;
     record_physical_launch(1u);
     for (uint32_t k = 0u; k < 16u; ++k) record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 16u};

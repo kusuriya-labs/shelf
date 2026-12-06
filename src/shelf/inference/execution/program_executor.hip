@@ -1,3 +1,4 @@
+#include <shelf/inference/execution/sampling_dispatch.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
@@ -939,6 +940,20 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
     key.row_positions = ctx.row_positions;
     key.rope_positions = ctx.rope_positions;
     key.device_requests = ctx.device_requests;
+    key.outputs = ctx.actual_outputs;
+    key.sampled_outputs = ctx.actual_sampled_outputs;
+    key.stochastic_outputs = ctx.actual_stochastic_outputs;
+    key.stochastic_top_k = ctx.stochastic_top_k;
+    for (const auto& dispatch : program.dispatches) {
+        if (dispatch.kernel_id == ::shelf::runtime::KernelId::SAMPLING) {
+            auto choice = sampling_choice(ctx, dispatch.rotary_dim);
+            key.sampling_implementation = static_cast<uint32_t>(choice.implementation);
+            key.sampling_partitions = choice.partitions;
+            break;
+        }
+    }
+    for (uint32_t i = 0; i < ctx.staged_request_count; ++i)
+        key.has_token_bitmask |= ctx.staged_requests[i].sampling.token_bitmask != nullptr;
     key.sampling_params = ctx.output_sampling_params;
     key.staged_requests = ctx.staged_requests;
     key.output_rows = ctx.device_output_rows;

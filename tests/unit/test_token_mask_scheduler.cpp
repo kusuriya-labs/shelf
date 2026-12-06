@@ -21,6 +21,13 @@ int main() {
     request.grammar = request.has_token_bitmask = false;
     if (request.valid_initial_mask(33)) return 8;
 
+    KVBankerState grants{6, {{9, 4}, {9, 0}}};
+    if (!can_grant_pages(grants, 0, 4) || can_grant_pages(grants, 1, 4)) return 9;
+    KVBankerState shared{1, {{3, 2, {17}}, {5, 2, {17}}}, {{17, 2}}};
+    if (is_safe(shared)) return 10;
+    shared.available_pages = 2;
+    if (!is_safe(shared)) return 11;
+
     RuntimeRequest waiting, free, prefill;
     for (auto* r : {&waiting, &free, &prefill}) {
         r->state = RequestState::Active;
@@ -43,6 +50,11 @@ int main() {
     plan = schedule_requests(active, 16, 0, 16, nullptr);
     if (!plan.ok() || plan.value().scheduled_requests.size() != 3 ||
         plan.value().scheduled_requests[0].token_bitmask != &mask) return 2;
+
+    prefill.dflash = std::make_unique<DFlash2RequestSession>();
+    auto deferred = schedule_requests(active, 16, 0, 16, nullptr);
+    if (!deferred.ok() || deferred.value().scheduled_requests.size() != 2 ||
+        deferred.value().batch.num_prefill_requests != 0) return 12;
 
     // A verify request has one independent mask per output row.
     shelf::state::PagedSequenceState seq;

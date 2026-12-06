@@ -22,6 +22,7 @@ enum class RequestState : uint8_t {
     Queued,
     Active,
     Finished,
+    Releasing,
 };
 
 enum class FinishReason : uint8_t {
@@ -90,6 +91,8 @@ struct RuntimeRequest {
     uint32_t max_kv_pages = 0;
 
     RequestState state = RequestState::Queued;
+    bool mirror_registered = false;
+    bool claim_registered = false;
     FinishReason finish_reason = FinishReason::None;
 
     PagedSequenceState sequence;

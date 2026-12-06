@@ -96,6 +96,7 @@ Result<SchedulePlan> schedule_requests(
     for (const RuntimeRequest* rp : active) {
         if (rp->state != RequestState::Active) continue;
         const std::size_t proc_idx = prefill_proc++;
+        if (rp->dflash && !rp->dflash->ready) continue;
         if (rp->waiting_for_token_bitmask) continue;
         const uint32_t position = rp->sequence.position;
         if (position >= rp->input_tokens.size()) continue;

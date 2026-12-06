@@ -490,7 +490,7 @@ Status launch_program_run(
     const ::shelf::runtime::Program& program,
     runtime::HostExecutionContext& ctx,
     hipStream_t stream,
-    uint32_t dispatch_count) {
+    uint32_t dispatch_count, bool& model_started) {
     if (ctx.error_word == nullptr) {
         return Status::invalid_state("error word not bound", __FILE__, __LINE__);
     }
@@ -572,6 +572,7 @@ Status launch_program_run(
         } else {
             ctx.tp_graph_policy = ::shelf::execution::TpGraphPolicy::Disabled;
         }
+        if (!ctx.capturing_graph) model_started = true;
         size_t tp_tail_begin = 0u;
         bool tp_mega_ran = false;
         if (!layer_output_dump_enabled() && executor.config.qwen4_35b_megakernel &&
@@ -592,6 +593,7 @@ Status launch_program_run(
             tp_mega_ran ? tp_tail_begin : 0u);
         ctx.tp_segment_graphs = nullptr;
     } else {
+        if (!ctx.capturing_graph) model_started = true;
         bool launched = false;
         if (!dump_layers && executor.config.plamo_megakernel) {
             auto result = ::shelf::execution::try_plamo3_megakernel(program, ctx, stream);
@@ -1137,10 +1139,15 @@ Result<PendingBatch> submit_co_batch(
             : (num_prefill == 0u ? ::shelf::runtime::ExecutionRole::Decode
                                  : ::shelf::runtime::ExecutionRole::Prefill);
     auto on_error = [&](const Status& s) -> Status {
+        if (executor.tp_barrier) executor.tp_barrier->abort(s);
+        if (executor.ep_barrier) executor.ep_barrier->abort(s);
         if (gpu_started) {
+            const auto sync = hipStreamSynchronize(stream);
             for (uint32_t i = 0; i < R; ++i) {
                 poison_if_current(pending_commits[i].sequence, pending_commits[i].handle);
             }
+            if (sync != hipSuccess)
+                return Status::hip_error("eager stream drain", hipGetErrorString(sync), __FILE__, __LINE__);
             return s;
         }
         return rollback_with_original_array(reservation_count, stream, s);
@@ -1767,7 +1774,7 @@ Result<PendingBatch> submit_co_batch(
             }
         }
 
-        stq = launch_program_run(executor, *program, ctx, stream, dispatch_count);
+        stq = launch_program_run(executor, *program, ctx, stream, dispatch_count, gpu_started);
         if (!stq.ok()) return stq;
         auto* host_status = static_cast<uint32_t*>(executor.host_status_staging);
         if (host_status == nullptr) {
@@ -3288,7 +3295,6 @@ Result<Executor> create_executor_from_plan(
     const std::size_t H = plan.model.geometry.hidden_size;
     const std::size_t H_pipeline = plan.pipeline_hidden_width;
     const std::size_t logits_width = plan.logits_width;
-    const uint32_t N = plan.max_batch_rows;
     const uint32_t Npad = plan.max_batch_rows_padded;
     const uint32_t R = plan.max_scheduled_requests;
     const uint32_t MO = plan.max_scheduled_output_rows;
@@ -3441,7 +3447,7 @@ Result<Executor> create_executor_from_plan(
 #ifdef SHELF_HIP_GRAPH
     {
         const std::size_t token_graph_bytes =
-            static_cast<std::size_t>(N) * sizeof(int32_t);
+            static_cast<std::size_t>(plan.max_batch_rows) * sizeof(int32_t);
         void* token_graph_host = nullptr;
         hipError_t tgrerr = hipHostMalloc(&token_graph_host, token_graph_bytes);
         if (tgrerr != hipSuccess) {
@@ -3909,6 +3915,8 @@ Result<BatchExecutionOutput> complete_batch(
     }
     auto* host_status = static_cast<uint32_t*>(executor.host_status_staging);
     if (host_status == nullptr) {
+        poison_pending();
+        executor.active_submission_id = 0u;
         return Status::invalid_state("host status staging not allocated", __FILE__,
                                      __LINE__);
     }
@@ -3951,7 +3959,10 @@ Result<BatchExecutionOutput> complete_batch(
     executor.active_submission_id = 0u;
     if (executor.after_batch) {
         Status after = executor.after_batch(stream);
-        if (!after.ok()) return after;
+        if (!after.ok()) {
+            poison_pending();
+            return after;
+        }
     }
     BatchExecutionOutput out = std::move(pending.output);
     pending.commits = nullptr;

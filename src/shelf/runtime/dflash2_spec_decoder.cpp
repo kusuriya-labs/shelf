@@ -2206,7 +2206,7 @@ Status build_batch_plans(
         }
         plan.remaining = slot.remaining_tokens;
         plan.position = position;
-        plan.max_tree_rows = room;
+        plan.max_tree_rows = std::min(room, slot.max_verify_rows);
         if (slot.page_tokens != 0u && !slot.capture_boundary)
             plan.max_tree_rows = std::min(plan.max_tree_rows, slot.page_tokens - position % slot.page_tokens);
         plan.sample_index = decoder->sample_index;

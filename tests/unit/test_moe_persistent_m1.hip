@@ -26,6 +26,7 @@ namespace rt = ::shelf::runtime;
 
 namespace {
 
+bool reject_cooperative = false;
 int failed = 0;
 
 void check(bool cond, const char* msg) {
@@ -114,6 +115,13 @@ std::vector<uint16_t> make_trellis_vec(std::size_t count_u16, uint32_t seed) {
     return out;
 }
 
+}
+
+extern "C" hipError_t __real_hipLaunchCooperativeKernel(const void*, dim3, dim3, void**, size_t, hipStream_t);
+extern "C" hipError_t __wrap_hipLaunchCooperativeKernel(const void* kernel, dim3 grid, dim3 block,
+                                                       void** args, size_t shared, hipStream_t stream) {
+    if (reject_cooperative) return hipErrorCooperativeLaunchTooLarge;
+    return __real_hipLaunchCooperativeKernel(kernel, grid, block, args, shared, stream);
 }
 
 int main() {
@@ -428,7 +436,17 @@ int main() {
     check(hipMemsetAsync(d_rg_out, 0x5A, kGroupedRows * kI * 2u, stream) == hipSuccess, "poison rg");
     check(hipMemsetAsync(d_ru_out, 0x5A, kGroupedRows * kI * 2u, stream) == hipSuccess, "poison ru");
     check(hipMemsetAsync(d_rd_out, 0x5A, kGroupedRows * kH * 2u, stream) == hipSuccess, "poison rd");
-    check(krn::launch_moe_b1_persistent_m1(pargs, stream) == hipSuccess, "persistent single");
+    bool launched = true;
+    reject_cooperative = true;
+    check(krn::try_launch_moe_b1_persistent_m1(pargs, stream, launched) == hipSuccess && !launched,
+          "cooperative rejection selects split kernels");
+    if (!launched) run_ref_layer(d_post, d_res, d_out_per);
+    check(hipStreamSynchronize(stream) == hipSuccess, "split fallback completes");
+    std::vector<uint16_t> fallback(kH);
+    check(hipMemcpy(fallback.data(), d_out_per, kH * 2u, hipMemcpyDeviceToHost) == hipSuccess, "copy fallback");
+    reject_cooperative = false;
+    check(krn::try_launch_moe_b1_persistent_m1(pargs, stream, launched) == hipSuccess && launched,
+          "persistent single");
     check(hipStreamSynchronize(stream) == hipSuccess, "persistent sync");
 
     std::vector<uint16_t> h_ref(kH), h_ref2(kH), h_per(kH);
@@ -436,6 +454,7 @@ int main() {
     check(hipMemcpy(h_ref2.data(), d_out_ref2, kH * 2u, hipMemcpyDeviceToHost) == hipSuccess, "copy ref2");
     check(hipMemcpy(h_per.data(), d_out_per, kH * 2u, hipMemcpyDeviceToHost) == hipSuccess, "copy per");
 
+    check(fallback == h_ref, "split fallback matches reference");
     uint32_t bit_diff = 0u;
     float max_abs = 0.0f;
     for (uint32_t i = 0; i < kH; ++i) {

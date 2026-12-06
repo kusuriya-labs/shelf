@@ -402,7 +402,7 @@ Status PagedKVPool::attach(PageId page) {
         return Status::invalid_argument("page id out of range", __FILE__, __LINE__);
     }
     if (page_state_[page] == kPageSeq) {
-        ++seq_refs_[page];
+        if (seq_refs_[page]++ == 1u) ++shared_pages_;
         return Status::make_ok();
     }
     if (page_state_[page] == kPageCached) {
@@ -459,7 +459,7 @@ Status PagedKVPool::release(PageId page) {
         return Status::invalid_argument("page not in use", __FILE__, __LINE__);
     }
 
-    --seq_refs_[page];
+    if (--seq_refs_[page] == 1u) --shared_pages_;
     if (seq_refs_[page] != 0u) return Status::make_ok();
 
     in_use_[page] = false;

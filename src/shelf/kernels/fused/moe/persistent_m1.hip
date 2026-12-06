@@ -794,7 +794,7 @@ bool moe_b1_persistent_m1_supported() {
     hipDeviceProp_t prop{};
     int blocks_per_mp = 0;
     const bool ok =
-        hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+        hipGetDeviceProperties(&prop, dev) == hipSuccess && prop.cooperativeLaunch &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks_per_mp, moe_b1_persistent_kernel, kThreads, 0) == hipSuccess &&
         blocks_per_mp > 0 && prop.multiProcessorCount > 0 &&
@@ -831,8 +831,23 @@ hipError_t launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStrea
         args.up_row_stride < kI || args.expert_out_stride < kH ||
         args.shared_gate_up_splits == 0u || args.shared_gate_up_splits > 2u)
         return hipErrorInvalidValue;
-    moe_b1_persistent_kernel<<<dim3(kGrid, 1u, 1u), kThreads, 0, stream>>>(args);
-    return hipGetLastError();
+    void* params[] = {const_cast<MoePersistentB1Args*>(&args)};
+    return hipLaunchCooperativeKernel(reinterpret_cast<const void*>(moe_b1_persistent_kernel),
+                                      dim3(kGrid), dim3(kThreads), params, 0, stream);
+}
+
+hipError_t try_launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStream_t stream,
+                                           bool& launched) {
+    launched = false;
+    if (!moe_b1_persistent_m1_supported()) return hipSuccess;
+    const auto err = launch_moe_b1_persistent_m1(args, stream);
+    if (err == hipErrorCooperativeLaunchTooLarge || err == hipErrorNotSupported ||
+        err == hipErrorLaunchOutOfResources || err == hipErrorInvalidConfiguration) {
+        (void)hipGetLastError();
+        return hipSuccess;
+    }
+    launched = err == hipSuccess;
+    return err;
 }
 
 }

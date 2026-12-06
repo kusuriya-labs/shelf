@@ -127,6 +127,7 @@ Status DFlash2SessionPool::release(uint32_t index) {
     if (target.context.initialized) {
         reset_st = dflash2::dflash2_context_reset(target.context, 0u);
     }
+    if (!reset_st.ok()) return reset_st;
     target.in_use = false;
     free_list_.push_back(index);
     --used_;

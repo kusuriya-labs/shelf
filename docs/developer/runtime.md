@@ -497,6 +497,10 @@ host-side request objectは解放しない。
 吸収する。shutdown / EOFでは全in-flight requestをcancelし、全terminalの後に
 `{"event":"shutdown"}` を出す。
 
+### バッチの失敗と要求の所有権
+
+モデル状態を更新するディスパッチの開始後に eager 実行が失敗した場合は、ストリームを同期し、該当する系列を隔離する。実行後の出力転送や検査に失敗した場合、確定済みの要求は進行位置を保ち、未確定の要求はエラー終了する。解放途中の要求は `Releasing` に置き、キャンセルを再試行すると未解放の資源から処理を再開する。全資源と KV の使用枠を返した時点で retire できる。
+
 ### DFlash2 speculative decode 経路
 
 `--dflash2-model-dir` 指定時の serve も通常 decode と同じ `ContinuousBatcher` 経路を
@@ -521,6 +525,7 @@ host-side request objectは解放しない。
   num_requests=prefilled}`）、投機 round は次の step から始める。prefill が
   サンプルした最初のトークンを round の分（~55ms）遅らせずに emit するためで、
   TTFT がその分短くなる（8192 の BetterBench で 135 → 83ms）。
+- BankerSafe では prefill と verify に必要な追加ページを投入前に判定する。共有ページは最後の系列が参照を返した時点で空き容量に算入する。
 - admission / retire / cancel / prefix cache / KV Banker は通常 decode と同一契約である。
   DFlash2 専用の KV 容量自動拡張は無い（起動時に確定した KV pool を
   `ContinuousBatcher` の banker がそのまま使う）。

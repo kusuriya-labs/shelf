@@ -84,6 +84,8 @@ struct MoePersistentB1Args {
     MoePersistentCtrl* ctrl;
 };
 
+hipError_t try_launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStream_t stream,
+                                            bool& launched);
 bool moe_b1_persistent_m1_supported();
 
 hipError_t launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStream_t stream);

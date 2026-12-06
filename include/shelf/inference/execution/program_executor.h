@@ -53,6 +53,13 @@ struct TpSegmentGraphKey {
     uint32_t num_requests = 0;
     uint32_t bucket_m = 0;
     uint32_t dispatch_signature = 0;
+    uint32_t outputs = 0;
+    uint32_t sampled_outputs = 0;
+    uint32_t stochastic_outputs = 0;
+    uint32_t stochastic_top_k = 0;
+    uint32_t sampling_implementation = 0;
+    uint32_t sampling_partitions = 0;
+    bool has_token_bitmask = false;
     uint32_t tree_committed_end = 0;
     uint32_t gdn_capture_rows = 0;
     const void* row_positions = nullptr;
@@ -73,26 +80,7 @@ struct TpSegmentGraphKey {
     const void* qsa_journal = nullptr;
     const void* ple_store = nullptr;
 
-    bool operator==(const TpSegmentGraphKey& o) const noexcept {
-        return role == o.role && actual_rows == o.actual_rows &&
-               num_requests == o.num_requests && bucket_m == o.bucket_m &&
-               dispatch_signature == o.dispatch_signature &&
-               tree_committed_end == o.tree_committed_end &&
-               gdn_capture_rows == o.gdn_capture_rows &&
-               row_positions == o.row_positions && rope_positions == o.rope_positions &&
-               device_requests == o.device_requests &&
-               sampling_params == o.sampling_params &&
-               staged_requests == o.staged_requests && output_rows == o.output_rows &&
-               tree_anc_offsets == o.tree_anc_offsets &&
-               tree_anc_positions == o.tree_anc_positions &&
-               tree_committed_end_rows == o.tree_committed_end_rows &&
-               tree_row_parent == o.tree_row_parent &&
-               gdn_conv_history == o.gdn_conv_history &&
-               gdn_recurrent_history == o.gdn_recurrent_history &&
-               gdn_capture_mask == o.gdn_capture_mask && qsa_partial == o.qsa_partial &&
-               qsa_counts == o.qsa_counts && qsa_journal == o.qsa_journal &&
-               ple_store == o.ple_store;
-    }
+    bool operator==(const TpSegmentGraphKey&) const noexcept = default;
 };
 
 enum class TpGraphPolicy : uint8_t {
