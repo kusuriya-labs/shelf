@@ -398,18 +398,26 @@ __global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_wmma_kernel(
         ? args.blocks - block_group
         : block_tile;
 
-    const uint32_t slot = args.row_sequence_slots[row_group];
-    const bf16_t* pooled = args.pooled_base +
-        static_cast<uint64_t>(slot) * args.pooled_slot_stride +
-        static_cast<uint64_t>(args.state_index) * args.pooled_layer_stride;
-
-    qsa_score_cta_body(
-        args.q + static_cast<uint64_t>(row_group) * args.q_row_stride,
-        args.q_row_stride, pooled,
-        args.scores + static_cast<uint64_t>(args.row_begin + row_group) *
-                          args.score_row_stride,
-        args.score_row_stride, args.block_begin, block_group, block_here,
-        valid_rows, args.scale);
+    for (uint32_t r = 0; r < valid_rows;) {
+        const uint32_t row = row_group + r;
+        const uint32_t slot = args.row_sequence_slots[row];
+        uint32_t count = 1u;
+        while (r + count < valid_rows && args.row_sequence_slots[row + count] == slot) ++count;
+        float* dst = args.scores + (static_cast<uint64_t>(args.row_begin) + row) * args.score_row_stride;
+        if (slot < args.max_sequences) {
+            const bf16_t* pooled = args.pooled_base +
+                static_cast<uint64_t>(slot) * args.pooled_slot_stride +
+                static_cast<uint64_t>(args.state_index) * args.pooled_layer_stride;
+            qsa_score_cta_body(args.q + static_cast<uint64_t>(row) * args.q_row_stride,
+                               args.q_row_stride, pooled, dst, args.score_row_stride,
+                               args.block_begin, block_group, block_here, count, args.scale);
+        } else {
+            for (uint32_t i = threadIdx.x; i < count * block_here; i += blockDim.x)
+                dst[static_cast<uint64_t>(i / block_here) * args.score_row_stride +
+                    block_group + i % block_here] = -INFINITY;
+        }
+        r += count;
+    }
 }
 
 __global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_slices_kernel(
@@ -446,6 +454,14 @@ __global__ __launch_bounds__(kQsaThreads, 4) void qsa_score_slices_kernel(
 
     const uint32_t absolute_row = begin + row_group;
     const uint32_t slot = args.row_sequence_slots[absolute_row];
+    if (slot >= args.max_sequences) {
+        float* dst = args.scores +
+            static_cast<uint64_t>(absolute_row - args.row_tile_begin) * args.score_row_stride;
+        for (uint32_t i = threadIdx.x; i < valid_rows * block_here; i += blockDim.x)
+            dst[static_cast<uint64_t>(i / block_here) * args.score_row_stride +
+                block_group + i % block_here] = -INFINITY;
+        return;
+    }
     const bf16_t* pooled = args.pooled_base +
         static_cast<uint64_t>(slot) * args.pooled_slot_stride +
         static_cast<uint64_t>(args.state_index) * args.pooled_layer_stride;
@@ -849,11 +865,6 @@ __device__ void qsa_single_pass_select_and_emit(
         const uint32_t prev_prefix = prefix >> prev_shift;
 
         for (uint32_t i = t; i < nbins; i += kQsaSinglePassThreads) s->hist[i] = 0u;
-        if (t == 0u) {
-            s->state[0] = 0u;
-            s->state[1] = 0u;
-            s->state[2] = 0u;
-        }
         __syncthreads();
 
         auto accum_key = [&](bool valid, uint32_t key) {
@@ -1225,10 +1236,11 @@ hipError_t launch_qsa_score_wmma(const QsaScoreArgs& args, hipStream_t stream) {
         args.compress_ratio == 0u || args.max_sequences == 0u ||
         args.score_row_stride < args.blocks ||
         args.q_row_stride < 4u * kQsaHeadDim ||
-        args.pooled_slot_stride < args.pooled_layer_stride ||
+        args.pooled_layer_stride == 0u ||
+        args.state_index >= args.pooled_slot_stride / args.pooled_layer_stride ||
         args.pooled_layer_stride <
-            static_cast<uint64_t>(args.blocks) * kQsaHeadDim ||
-        args.scale == 0.0f) {
+            (static_cast<uint64_t>(args.block_begin) + args.blocks) * kQsaHeadDim ||
+        (!std::isfinite(args.scale) || args.scale == 0.0f)) {
         return hipErrorInvalidValue;
     }
     const uint32_t row_groups =
@@ -1251,10 +1263,11 @@ hipError_t launch_qsa_score_wmma_batched(const QsaScoreBatchedArgs& args,
         args.compress_ratio == 0u || args.max_sequences == 0u ||
         args.score_row_stride < args.block_count ||
         args.q_row_stride < 4u * kQsaHeadDim ||
-        args.pooled_slot_stride < args.pooled_layer_stride ||
+        args.pooled_layer_stride == 0u ||
+        args.state_index >= args.pooled_slot_stride / args.pooled_layer_stride ||
         args.pooled_layer_stride <
             static_cast<uint64_t>(args.max_blocks) * kQsaHeadDim ||
-        args.scale == 0.0f) {
+        (!std::isfinite(args.scale) || args.scale == 0.0f)) {
         return hipErrorInvalidValue;
     }
     const uint32_t tile = args.block_tile == 0u ? kQsaScoreBlocksPerCta : args.block_tile;

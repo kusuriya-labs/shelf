@@ -6,6 +6,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -387,6 +388,63 @@ void run(std::uint32_t q_heads) {
                              hipMemcpyHostToDevice, stream) == hipSuccess, "restore v");
     }
 
+    {
+        const std::uint32_t positions[] = {0u, 2u, 2u};
+        const std::uint32_t slots[] = {0u, 0u, 0u};
+        auto partial = args;
+        partial.rows = 3u;
+        auto values = v_pool;
+        const size_t base = (kLayers - 1u) * elems_per_layer;
+        values[base + elems_per_token].data = 0x7fc0u;
+        values[base + elems_per_token + 1u].data = 0x7f80u;
+        check(hipMemcpyAsync(d_positions, positions, sizeof(positions), hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_slots, slots, sizeof(slots), hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_v, values.data(), values.size() * sizeof(shelf::bf16_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess, "stage nonfinite V");
+        check(shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  partial, d_k, d_v, stream, q_heads / kKvHeads) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess, "read masked nonfinite V");
+        const size_t stride = q_heads * kHeadDim;
+        check(got[0] == bf16_to_float(v_pool[base].data) &&
+              got[1] == bf16_to_float(v_pool[base + 1u].data), "future nonfinite V is invisible");
+        check(std::isnan(got[stride]) && std::isinf(got[stride + 1u]), "visible nonfinite V is preserved");
+        check(std::all_of(got.begin() + 2u * stride, got.begin() + 3u * stride,
+                          [](float x) { return x == 0.0f; }), "empty row stays zero");
+        check(hipMemcpyAsync(d_positions, kPositions, sizeof(kPositions), hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_slots, kSlots, sizeof(kSlots), hipMemcpyHostToDevice, stream) == hipSuccess,
+              "restore row metadata");
+    }
+
+    {
+        std::vector<std::uint8_t> keys(k_pool.size()), values(v_pool.size());
+        std::vector<shelf::bf16_t> decoded_k(keys.size()), decoded_v(values.size());
+        std::vector<float> scales(keys.size() / kHeadDim);
+        for (size_t i = 0; i < scales.size(); ++i) scales[i] = 0.25f * (1u + i % 5u);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            keys[i] = k_pool[i].data & 0x8000u ? 0xb8u : 0x38u;
+            values[i] = v_pool[i].data & 0x8000u ? 0xb8u : 0x38u;
+            const float scale = scales[i / kHeadDim];
+            decoded_k[i].data = shelf::f32_to_bf16_rne(keys[i] == 0x38u ? scale : -scale);
+            decoded_v[i].data = shelf::f32_to_bf16_rne(values[i] == 0x38u ? scale : -scale);
+        }
+        const auto expected = reference_attention(q, decoded_k, decoded_v, mask, q_heads);
+        check(hipMemcpyAsync(d_k, keys.data(), keys.size(), hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_v, values.data(), values.size(), hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_partials, scales.data(), scales.size() * sizeof(float),
+                             hipMemcpyHostToDevice, stream) == hipSuccess, "stage scaled FP8 KV");
+        check(shelf::kernel::launch_qsa_sparse_prefill_wmma_fp8(
+                  args, reinterpret_cast<const std::uint8_t*>(d_k),
+                  reinterpret_cast<const std::uint8_t*>(d_v), d_partials, d_partials,
+                  stream, q_heads / kKvHeads) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess, "read scaled FP8 attention");
+        check(cosine_similarity(expected, got) >= 0.9999 && max_abs_diff(expected, got) < 0.02f,
+              "scaled FP8 WMMA matches the CPU reference");
+    }
+
     check(shelf::kernel::launch_qsa_sparse_attention_fp8(
               args, reinterpret_cast<const std::uint8_t*>(d_k),
               reinterpret_cast<const std::uint8_t*>(d_v), nullptr, nullptr,
@@ -637,12 +695,12 @@ void run_rotg4(std::uint32_t q_heads, std::uint8_t k_bits) {
 void run_rotg4_long_context(std::uint32_t ctx_tokens) {
     constexpr std::uint32_t kLongKvHeads = 2u;
     constexpr std::uint32_t kLongQHeads = 16u;
-    constexpr std::uint32_t kLongRows = 68u;
+    constexpr std::uint32_t kLongRows = 67u;
     constexpr std::uint32_t kLongMaxSeq = 1u;
     constexpr std::uint32_t kSelectedBlocks = 512u;
     const shelf::kernel::RotG4KVCacheFormat format{4u, 4u, 16u};
-    const std::uint32_t num_pages = ctx_tokens / kPageTokens;
-    const std::uint32_t total_blocks = ctx_tokens / kRatio;
+    const std::uint32_t num_pages = (ctx_tokens + kPageTokens - 1u) / kPageTokens;
+    const std::uint32_t total_blocks = (ctx_tokens + kRatio - 1u) / kRatio;
     const std::uint32_t mask_blocks = ((total_blocks + 31u) / 32u) * 32u;
     const std::uint32_t mask_stride = mask_blocks / 8u;
     const std::uint32_t elems_per_token = kLongKvHeads * kHeadDim;
@@ -895,10 +953,12 @@ int main() {
     run(24u);
     run(32u);
     run(48u);
+    run_rotg4(24u, 4u);
     run_rotg4(32u, 4u);
+    run_rotg4(48u, 4u);
     run_rotg4(32u, 5u);
     run_rotg4_long_context(16384u);
-    run_rotg4_long_context(32768u);
+    run_rotg4_long_context(32771u);
     run_rotg4_long_context(131072u);
     return failures == 0 ? 0 : 1;
 }

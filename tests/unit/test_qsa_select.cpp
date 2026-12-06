@@ -738,8 +738,8 @@ int main() {
                   .top_k = 131u,
                   .positions = {251u, 255u, 259u, 511u, 515u, 519u, 2043u, 2047u,
                                 2051u},
-                  .row_slots = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
-                  .max_sequences = 1u},
+                  .row_slots = {0u, 1u, 1u, 0u, 0u, 0u, 0u, 1u, 0u},
+                  .max_sequences = 2u},
                  true);
 
     run_scenario({.label = "blocks 8 / compress 4 / split no visible block",
@@ -829,6 +829,16 @@ int main() {
                   .top_k = 512u,
                   .positions = {0u, 3u, 2047u, 2051u, 65535u, 131068u, 131071u},
                   .row_slots = {0u, 0u, 0u, 0u, 0u, 0u, 0u},
+                  .max_sequences = 1u},
+                 true, 1u);
+
+    run_scenario({.label = "single-pass 1M boundary and unaligned score stride",
+                  .blocks = 262145u,
+                  .compress = 4u,
+                  .heads = 4u,
+                  .top_k = 512u,
+                  .positions = {131074u, 1048578u, 1048579u},
+                  .row_slots = {0u, 0u, 0u},
                   .max_sequences = 1u},
                  true, 1u);
 

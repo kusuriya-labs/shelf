@@ -119,10 +119,16 @@ int run_qsa_select(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.rows.empty() || o.blocks.empty() || o.top_k == 0u || o.compress == 0u ||
+    if (o.rows.empty() || o.blocks.empty() || o.top_k == 0u ||
+        o.top_k > shelf::kernel::kQsaSelectMaxTopK || o.compress == 0u ||
         o.launches <= 0 || o.samples <= 0 || o.warmup < 0) {
         return 2;
     }
+    for (uint32_t blocks : o.blocks) {
+        if (blocks == 0u || blocks > UINT32_MAX - 31u ||
+            static_cast<uint64_t>(blocks) * o.compress > UINT32_MAX) return 2;
+    }
+    if (std::find(o.rows.begin(), o.rows.end(), 0u) != o.rows.end()) return 2;
     if (hipSetDevice(o.device) != hipSuccess) return 1;
     hipStream_t stream = nullptr;
     if (hipStreamCreate(&stream) != hipSuccess) return 1;
@@ -145,7 +151,19 @@ int run_qsa_select(int argc, char** argv) {
         int32_t* state_indices = nullptr;
         int32_t* selected = nullptr;
         uint8_t* mask = nullptr;
+        auto free_buffers = [&]() {
+            release(q);
+            release(pooled);
+            release(slots);
+            release(positions);
+            release(scores);
+            release(state_scores);
+            release(state_indices);
+            release(selected);
+            release(mask);
+        };
         for (uint32_t rows : o.rows) {
+            free_buffers();
             const uint32_t mask_row_bytes = ((blocks + 31u) / 32u) * 4u;
             const uint32_t single_pass_stride = (blocks + 31u) & ~31u;
             const uint64_t score_floats =
@@ -160,10 +178,7 @@ int run_qsa_select(int argc, char** argv) {
                     : 0u;
             const bool use_single_pass =
                 o.legacy_merge == 0u && single_pass_row_tile >= 1u;
-            const uint32_t score_alloc_floats =
-                use_single_pass
-                    ? single_pass_row_tile * single_pass_stride
-                    : rows * kWindow;
+            const size_t score_alloc_floats = static_cast<size_t>(rows) * single_pass_stride;
             bool ok = hipMalloc(&q, (size_t)rows * kHeads * kHeadDim * sizeof(shelf::bf16_t)) == hipSuccess;
             ok = ok && hipMalloc(&pooled, (size_t)2u * blocks * kHeadDim * sizeof(shelf::bf16_t)) == hipSuccess;
             ok = ok && hipMalloc(&slots, (size_t)rows * sizeof(uint32_t)) == hipSuccess;
@@ -217,7 +232,7 @@ int run_qsa_select(int argc, char** argv) {
                             shelf::kernel::QsaScoreArgs sa{};
                             sa.q = q + static_cast<size_t>(rc) * kHeads * kHeadDim;
                             sa.pooled_base = pooled;
-                            sa.scores = scores;
+                            sa.scores = scores + static_cast<size_t>(rc) * single_pass_stride;
                             sa.row_sequence_slots = slots + rc;
                             sa.rows = rc_rows;
                             sa.row_begin = 0u;
@@ -237,7 +252,7 @@ int run_qsa_select(int argc, char** argv) {
                             if (shelf::kernel::launch_qsa_score_wmma(sa, stream) != hipSuccess) return false;
                         } else {
                             shelf::kernel::QsaTopkArgs ta{};
-                            ta.scores = scores;
+                            ta.scores = scores + static_cast<size_t>(rc) * single_pass_stride;
                             ta.state_scores = state_scores;
                             ta.state_indices = state_indices;
                             ta.block_mask = mask + (size_t)rc * mask_row_bytes_;
@@ -266,14 +281,14 @@ int run_qsa_select(int argc, char** argv) {
                         shelf::kernel::QsaScoreArgs sa{};
                         sa.q = q;
                         sa.pooled_base = pooled;
-                        sa.scores = scores;
+                        sa.scores = scores + bt;
                         sa.row_sequence_slots = slots;
                         sa.rows = rows;
                         sa.row_begin = 0u;
                         sa.block_begin = bt;
                         sa.blocks = window;
                         sa.block_tile = block_tile;
-                        sa.score_row_stride = kWindow;
+                        sa.score_row_stride = single_pass_stride;
                         sa.n_heads = kHeads;
                         sa.head_dim = kHeadDim;
                         sa.compress_ratio = o.compress;
@@ -286,7 +301,7 @@ int run_qsa_select(int argc, char** argv) {
                         if (shelf::kernel::launch_qsa_score_wmma(sa, stream) != hipSuccess) return false;
                     } else {
                         shelf::kernel::QsaTopkArgs ta{};
-                        ta.scores = scores;
+                        ta.scores = scores + bt;
                         ta.state_scores = state_scores;
                         ta.state_indices = state_indices;
                         ta.block_mask = mask;
@@ -295,7 +310,7 @@ int run_qsa_select(int argc, char** argv) {
                         ta.rows = rows;
                         ta.block_begin = bt;
                         ta.block_count = window;
-                        ta.score_row_stride = kWindow;
+                        ta.score_row_stride = single_pass_stride;
                         ta.blocks = blocks;
                         ta.compress_ratio = o.compress;
                         ta.top_k = o.top_k;
@@ -387,15 +402,7 @@ int run_qsa_select(int argc, char** argv) {
                 rows, blocks, o.top_k, score_p50, topk_p50,
                 (double)rows * (double)blocks * 4.0 / (1024.0 * 1024.0));
         }
-        release(q);
-        release(pooled);
-        release(slots);
-        release(positions);
-        release(scores);
-        release(state_scores);
-        release(state_indices);
-        release(selected);
-        release(mask);
+        free_buffers();
         if (rc != 0) break;
     }
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));

@@ -118,6 +118,7 @@ struct QsaKVReader<KVCacheDType::FP8_E4M3> {
     __device__ __forceinline__ static void values(const Block& raw, uint32_t c,
                                                   float (&x)[kDimsPerLane]) {
         const uint2 packed = raw.code[c];
+#if defined(__gfx1200__) || defined(__gfx1201__)
         const auto lo0 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(packed.x), false);
         const auto hi0 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(packed.x), true);
         const auto lo1 = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(packed.y), false);
@@ -130,6 +131,14 @@ struct QsaKVReader<KVCacheDType::FP8_E4M3> {
         x[5] = lo1[1];
         x[6] = hi1[0];
         x[7] = hi1[1];
+#else
+#pragma unroll
+        for (uint32_t d = 0; d < kDimsPerLane; ++d) {
+            const uint32_t word = d < 4u ? packed.x : packed.y;
+            x[d] = ::shelf::quantization::codec::device::e4m3_decode_f32(
+                static_cast<uint8_t>(word >> ((d % 4u) * 8u)));
+        }
+#endif
     }
 };
 
@@ -275,6 +284,7 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                 const uint32_t token0 = block * kR;
                 const uint32_t cells = visible - token0 < kR ? visible - token0 : kR;
                 const uint32_t page = block / blocks_per_page;
+                if (page >= a.block_table_stride) continue;
                 const uint32_t off = token0 - page * a.page_tokens;
                 const uint32_t phys = block_table[page];
                 if (phys >= a.num_pages) continue;
@@ -542,7 +552,7 @@ constexpr uint32_t kWmmaSmaxPitch = 17u;
 constexpr uint32_t kWmmaPPitch = 24u;
 
 __device__ __forceinline__ unsigned short wmma_f2bf(float f) {
-    return static_cast<unsigned short>((__builtin_bit_cast(unsigned, f) + 0x8000u) >> 16u);
+    return __bfloat16_as_ushort(__float2bfloat16(f));
 }
 
 __device__ __forceinline__ uint4 pack_f32x8_bf16(const float (&v)[8]) {
@@ -663,6 +673,7 @@ struct QsaSparsePrefillShared {
     uint32_t rw[kRowsPerCta];
     uint32_t buf_rmask_packed;
     uint32_t buf_cnt;
+    uint32_t nonfinite_v;
     uint32_t scan_wi;
     uint32_t scan_ubits;
     uint32_t active_rows_mask;
@@ -877,6 +888,7 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_prefill_wmma_kernel(
                 s.scan_ubits = ubits;
                 s.buf_rmask_packed = rmask_packed;
                 s.buf_cnt = cnt;
+                s.nonfinite_v = 0u;
             }
             detail::lds_barrier();
             const uint32_t buf_cnt = s.buf_cnt;
@@ -915,14 +927,14 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_prefill_wmma_kernel(
                         const bool vb = row_active && (bb < buf_cnt) &&
                                         (((rmask >> bb) & 1u) != 0u) &&
                                         (s.buf_blk[bb] * kR + cb < visr);
-                        sa = va ? sa * a.scale : -FLT_MAX;
-                        sb = vb ? sb * a.scale : -FLT_MAX;
+                        sa = va ? sa * a.scale : -INFINITY;
+                        sb = vb ? sb * a.scale : -INFINITY;
                         const float pmax = wmma_group_max8(fmaxf(sa, sb));
                         const float m_old = s.row_max[m];
                         const float m_new = fmaxf(m_old, pmax);
-                        const float alpha = __expf(m_old - m_new);
-                        const float pa = va ? __expf(sa - m_new) : 0.0f;
-                        const float pb = vb ? __expf(sb - m_new) : 0.0f;
+                        const float alpha = m_old == m_new ? 1.0f : __expf(m_old - m_new);
+                        const float pa = sa == m_new ? 1.0f : (sa < m_new ? __expf(sa - m_new) : 0.0f);
+                        const float pb = sb == m_new ? 1.0f : (sb < m_new ? __expf(sb - m_new) : 0.0f);
                         const float psum = wmma_group_sum8(pa + pb);
                         const unsigned short phi = wmma_f2bf(pa);
                         const unsigned short plo =
@@ -1040,6 +1052,15 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_prefill_wmma_kernel(
                                 }
                             }
                         }
+                        if (is_v) {
+                            auto exponent_carry = [](uint32_t pair) {
+                                return (pair & 0x7f807f80u) + 0x00800080u;
+                            };
+                            const uint32_t carry = exponent_carry(packed.x) | exponent_carry(packed.y) |
+                                                   exponent_carry(packed.z) | exponent_carry(packed.w);
+                            if (__any((carry & 0x80008000u) != 0u) && lane == 0u)
+                                atomicOr(&s.nonfinite_v, 1u);
+                        }
                         *reinterpret_cast<uint4*>(&s.u.main.kv_tile[tok][dim_base]) = packed;
                     }
                 }
@@ -1068,13 +1089,32 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_prefill_wmma_kernel(
 #pragma unroll
                         for (uint32_t nt = 0u; nt < kWmmaOfrags; ++nt) oacc[nt][e] *= al;
                     }
+                    if (s.nonfinite_v != 0u) [[unlikely]] {
+#pragma nounroll
+                        for (uint32_t tok = 0; tok < kWmmaKvTokens; ++tok) {
 #pragma unroll
-                    for (uint32_t nt = 0u; nt < kWmmaOfrags; ++nt) {
-                        const wbf8_t fb = wmma_frag_kn(
-                            &s.u.main.kv_tile[0][0], kWmmaPitch,
-                            kq * kWmmaDimsPerSplit + nt * 16u, 0u, lane);
-                        oacc[nt] = wmma_bf16_16x16x16(fa, fb, oacc[nt]);
-                        oacc[nt] = wmma_bf16_16x16x16(fa_lo, fb, oacc[nt]);
+                            for (uint32_t e = 0; e < 8u; ++e) {
+                                const uint32_t m = mt * 16u + 8u * hi + e;
+                                const float p = __uint_as_float(uint32_t(s.p_tile[m][tok]) << 16u) +
+                                                __uint_as_float(uint32_t(s.p_tile_lo[m][tok]) << 16u);
+                                if (p == 0.0f) continue;
+#pragma unroll
+                                for (uint32_t nt = 0; nt < kWmmaOfrags; ++nt) {
+                                    const uint32_t dim = kq * kWmmaDimsPerSplit + nt * 16u + lo;
+                                    const float v = __uint_as_float(uint32_t(s.u.main.kv_tile[tok][dim]) << 16u);
+                                    oacc[nt][e] += p * v;
+                                }
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (uint32_t nt = 0u; nt < kWmmaOfrags; ++nt) {
+                            const wbf8_t fb = wmma_frag_kn(
+                                &s.u.main.kv_tile[0][0], kWmmaPitch,
+                                kq * kWmmaDimsPerSplit + nt * 16u, 0u, lane);
+                            oacc[nt] = wmma_bf16_16x16x16(fa, fb, oacc[nt]);
+                            oacc[nt] = wmma_bf16_16x16x16(fa_lo, fb, oacc[nt]);
+                        }
                     }
                     detail::lds_barrier();
                 }
@@ -1165,7 +1205,9 @@ bool device_supports_gfx12_wmma() {
     hipDeviceProp_t prop{};
     bool ok = false;
     if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
-        ok = std::strncmp(prop.gcnArchName, "gfx12", 5u) == 0;
+        const size_t length = std::strcspn(prop.gcnArchName, ":");
+        ok = length == 7u && (std::strncmp(prop.gcnArchName, "gfx1200", length) == 0 ||
+                              std::strncmp(prop.gcnArchName, "gfx1201", length) == 0);
     }
     cache[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
@@ -1268,6 +1310,9 @@ hipError_t launch_qsa_sparse_prefill_wmma_typed(
     if (common.head_dim != kD || common.q_heads != common.kv_heads * QPerKv ||
         common.output_dtype != PagedAttentionOutputDType::F32 ||
         common.mask_block_shift != 2u || common.page_tokens == 0u ||
+        common.mask_stride < ((uint64_t(common.mask_blocks) + 31u) / 32u) * 4u ||
+        (common.mask_stride % 4u) != 0u ||
+        (reinterpret_cast<uintptr_t>(common.block_mask) & 3u) != 0u ||
         (common.page_tokens % kR) != 0u ||
         (common.elems_per_token % kDimsPerLane) != 0u ||
         (common.q_row_stride % kDimsPerLane) != 0u ||
@@ -1334,6 +1379,9 @@ hipError_t launch_qsa_sparse_attention_typed(
     if (common.head_dim != kD || common.q_heads != common.kv_heads * QPerKv ||
         common.output_dtype != PagedAttentionOutputDType::F32 ||
         common.mask_block_shift != 2u || common.page_tokens == 0u ||
+        common.mask_stride < ((uint64_t(common.mask_blocks) + 31u) / 32u) * 4u ||
+        (common.mask_stride % 4u) != 0u ||
+        (reinterpret_cast<uintptr_t>(common.block_mask) & 3u) != 0u ||
         (common.page_tokens % kR) != 0u ||
         (common.elems_per_token % kDimsPerLane) != 0u ||
         (common.q_row_stride % kDimsPerLane) != 0u ||
