@@ -65,7 +65,7 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
     const unsigned tid = threadIdx.x, lane = tid & 31, wave = tid / 32;
     const unsigned col = lane & 15, half = lane / 16;
     const unsigned head = blockIdx.y;
-    const unsigned kv_head = a.kv_heads == 2u ? (head >> 1u) : head;
+    const unsigned kv_head = a.kv_heads == 1u ? 0u : (a.kv_heads == 2u ? (head >> 1u) : head);
     const unsigned rows = a.rows;
     const unsigned qid = wave * 16 + col;
     const unsigned row = min(qid / 6, rows - 1);
@@ -81,8 +81,8 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
     const short* query = reinterpret_cast<const short*>(a.q) + size_t(row) * a.q_row_stride + qhead * 256;
     if constexpr (dtype == KVCacheDType::ROTG4)
         query = reinterpret_cast<const short*>(partials +
-                                               size_t(rows) * 24 * splits * kPagedVerifyPartialFloats) +
-                (size_t(row) * 24 + qhead) * 256;
+                                               size_t(rows) * a.q_heads * splits * kPagedVerifyPartialFloats) +
+                (size_t(row) * a.q_heads + qhead) * 256;
     Fragment q[16];
     Acc output[16];
 #pragma unroll
@@ -260,7 +260,7 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
     }
     if (qid >= rows * 6)
         return;
-    float* dst = partials + ((size_t(row) * 24 + qhead) * splits + blockIdx.x) * kPagedVerifyPartialFloats;
+    float* dst = partials + ((size_t(row) * a.q_heads + qhead) * splits + blockIdx.x) * kPagedVerifyPartialFloats;
     if (half == 0) {
         dst[0] = maximum;
         dst[1] = sum;
@@ -278,8 +278,8 @@ __global__ __launch_bounds__(256) void verify_reduce(PagedAttentionCommonArgs a,
     __shared__ float scratch[256];
     const unsigned tid = threadIdx.x;
     const unsigned job = blockIdx.x;
-    const unsigned row = job / 24u;
-    const unsigned qhead = job % 24u;
+    const unsigned row = job / a.q_heads;
+    const unsigned qhead = job % a.q_heads;
     const float* src = partials + size_t(job) * splits * kPagedVerifyPartialFloats;
     float maximum = -FLT_MAX;
     for (unsigned s = 0; s < splits; ++s) {
@@ -332,10 +332,11 @@ hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheD
             if (auto err = hipGetLastError(); err != hipSuccess)
                 return err;
         }
+        const unsigned q_groups = a.q_heads / 6u;
         if (a.rows > 8)
-            verify_pages<type, 6, kKBits><<<dim3(splits, 4), 192, 0, stream>>>(a, cache, partials, splits);
+            verify_pages<type, 6, kKBits><<<dim3(splits, q_groups), 192, 0, stream>>>(a, cache, partials, splits);
         else
-            verify_pages<type, 3, kKBits><<<dim3(splits, 4), 96, 0, stream>>>(a, cache, partials, splits);
+            verify_pages<type, 3, kKBits><<<dim3(splits, q_groups), 96, 0, stream>>>(a, cache, partials, splits);
         return hipGetLastError();
     };
     switch (dtype) {

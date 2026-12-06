@@ -7,6 +7,7 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/loaded_model.h>
+#include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/private_target_weights.h>
@@ -106,6 +107,8 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     impl_.reset(new Impl());
     Impl& state = *impl_;
     state.config_ = config;
+    const auto backbone = models::validate_backbone_tp(config.model_dir, config.backbone_tp);
+    if (!backbone.ok()) return backbone;
     if (!state.config_.resolved_ready) {
         state.config_.requested.mtp_drafts = state.config_.mtp_drafts;
         auto resolved = models::resolve_model_options(state.config_.requested);
@@ -751,6 +754,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
             tp.pipeline_hidden_width = pp_config.pipeline_hidden_width;
             tp.tensor_parallel = state.config_.tp;
             tp.expert_parallel = state.config_.expert_parallel;
+            tp.backbone_tp_size = state.config_.backbone_tp;
             const std::vector<std::uint32_t> stage_ranks = state.topology_->stage_ranks(stage);
             tp.devices.reserve(stage_ranks.size());
             for (std::uint32_t rank : stage_ranks) {
@@ -855,6 +859,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.devices = state.config_.devices;
     tp_config.tensor_parallel = state.config_.tp;
     tp_config.expert_parallel = state.config_.expert_parallel;
+    tp_config.backbone_tp_size = state.config_.backbone_tp;
     tp_config.max_batch_rows = state.exec_max_tokens_;
     tp_config.max_scheduled_requests = state.config_.max_concurrent_requests;
     tp_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
@@ -891,11 +896,12 @@ Status ComputeSession::initialize_tensor_parallel() {
             state.config_.dflash2_drafts == 0u ? 7u : state.config_.dflash2_drafts;
         tp_config.drafter_sessions = state.config_.dflash2_sessions();
     }
+    const bool stage_parallel = state.config_.tp > 1u || state.config_.expert_parallel > 1u;
     const bool need_unsplit_mtp_lm_head =
-        state.config_.tp > 1 && state.config_.mtp && !state.config_.mtp_serve &&
+        stage_parallel && state.config_.mtp && !state.config_.mtp_serve &&
         state.config_.resolved_ready &&
         state.config_.resolved.private_unsplit_mtp_lm_head;
-    if (state.config_.tp > 1 &&
+    if (stage_parallel &&
         (state.config_.private_target_weights || need_unsplit_mtp_lm_head)) {
         const bool load_lm_head =
             state.config_.private_target_weights ? state.config_.private_target_lm_head : true;
@@ -920,7 +926,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     }
     tp_config.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
     tp_config.load_mtp_layers = state.config_.mtp;
-    tp_config.mtp_split = state.config_.mtp && state.config_.mtp_serve && state.config_.tp > 1u;
+    tp_config.mtp_split = state.config_.mtp && state.config_.mtp_serve && stage_parallel;
     if (state.config_.mtp) {
         const uint32_t num_drafts =
             state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts
@@ -1421,7 +1427,8 @@ Status ComputeSession::synchronize() const {
     return Status::make_ok();
 }
 
-Status ComputeSession::copy_logits(std::vector<float>& out, std::size_t& rows) {
+Status ComputeSession::copy_logits(std::vector<float>& out, std::size_t& rows,
+                                   std::size_t row_limit) {
     if (impl_->config_.sampled_ids_only)
         return Status::invalid_state("session returns sampled IDs only", __FILE__, __LINE__);
     const auto& logits = impl_->executor().logits;
@@ -1437,8 +1444,9 @@ Status ComputeSession::copy_logits(std::vector<float>& out, std::size_t& rows) {
             logits.ndim() > 1 ? logits.dim(1) : 0, logits.element_size(), vocab);
         return Status::invalid_state(message, __FILE__, __LINE__);
     }
-    rows = logits.dim(0);
+    rows = std::min(row_limit, static_cast<std::size_t>(logits.dim(0)));
     out.resize(rows * vocab);
+    if (rows == 0u) return Status::make_ok();
     const hipError_t error = logits_stride == vocab
         ? hipMemcpy(out.data(), logits.data<float>(),
                     out.size() * sizeof(float), hipMemcpyDeviceToHost)

@@ -10,7 +10,8 @@ namespace shelf::kernel {
 
 hipError_t launch_moe_hybrid_conv_silu(const GdnConv1dArgs&, bf16_t*, hipStream_t);
 hipError_t launch_moe_hybrid_residual_norm(
-    const bf16_t*, const bf16_t*, bf16_t*, const bf16_t*, bf16_t*, float, hipStream_t);
+    const bf16_t*, const bf16_t*, bf16_t*, const bf16_t*, bf16_t*, float, hipStream_t,
+    uint32_t features = 2048u);
 hipError_t launch_moe_hybrid_gdn_rotate(
     const Exl3GdnProducer&, const uint16_t*, int8_t*, float*, hipStream_t);
 hipError_t launch_moe_hybrid_attn_rotate(
@@ -36,6 +37,8 @@ struct MoeHybridAttnPrep {
     float key_eps;
     float query_factor;
     float key_factor;
+    uint32_t q_heads = 16u;
+    uint32_t kv_heads = 2u;
 };
 
 hipError_t launch_moe_hybrid_attn_prep(const MoeHybridAttnPrep&, hipStream_t);

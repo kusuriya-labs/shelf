@@ -73,5 +73,10 @@ Status add_lm_head_partitions(weights::TensorPartitionPlan& plan,
                               const QwenHybridConfig& config,
                               const HybridPartition& partition);
 
+Status add_lm_head_partitions(weights::TensorPartitionPlan& plan,
+                              const QwenHybridConfig& config,
+                              std::uint32_t lm_head_tp_size,
+                              std::uint32_t lm_head_tp_rank);
+
 }  // namespace qwen_hybrid
 }  // namespace shelf

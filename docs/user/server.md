@@ -92,6 +92,7 @@ Ready.
 | `--device DEVICE` | comma separated GPU devices, one per rank; count must match pipeline_parallel * expert_parallel * tensor_parallel (default 0) |
 | `--tensor-parallel {1,2,4}` | tensor parallel size forwarded to compute (default 1) |
 | `--expert-parallel {1,2,3,4}` | expert parallel size forwarded to compute (default 1) |
+| `--backbone-tp {0,1,2}` | backbone TP size within EP stage (0 = auto, 1, 2) |
 | `--pipeline-parallel {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
 | `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype (default bf16) |
 | `--page-tokens PAGE_TOKENS` | paged KV page size in tokens (default 16) |

@@ -33,9 +33,8 @@ struct Qwen4MoeLoweringGeometry {
     // terms can then be reduced by one EP barrier instead of separate EP / TP barriers.
     bool axes_overlap = false;
     std::uint32_t tp_size = 1;
-    // The routed expert matrices are split by this factor. It is tp_size on the normal
-    // path; the MTP block keeps 1 because its expert planes are not TP-split.
     std::uint32_t expert_tp_size = 1;
+    bool ep_folds_shared = false;
 };
 
 struct Qwen4MoeLoweringIndices {

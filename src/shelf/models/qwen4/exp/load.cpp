@@ -104,14 +104,13 @@ bool read_quantized_lm_head_summary(const std::string& model_dir,
 
 bool quantized_lm_head_shardable(const QuantizedLmHeadSummary& head,
                                  std::uint32_t tp_size) {
-    if (tp_size < 2u) return false;
+    if (tp_size < 2u || head.rows % tp_size != 0u) return false;
     using shelf::quantization::WeightFormat;
     if (head.format == WeightFormat::Bf16) return true;
     if (head.format == WeightFormat::Int8W32) {
         return (head.cols % 128u) == 0u && head.k_padded == head.cols;
     }
     if (head.format != WeightFormat::Exl3Mul24) return false;
-    if ((head.rows % tp_size) != 0u) return false;
     const std::uint64_t local_vocab = head.rows / tp_size;
     return (local_vocab % 128u) == 0u && (head.cols % 128u) == 0u &&
            head.k_padded == head.cols;
@@ -122,6 +121,8 @@ Result<TensorPartitionPlan> build_tp_plan(const Qwen4TextConfig& config,
                                           std::uint32_t tp_rank,
                                           std::uint32_t backbone_tp_size,
                                           std::uint32_t backbone_tp_rank,
+                                          std::uint32_t lm_head_tp_size,
+                                          std::uint32_t lm_head_tp_rank,
                                           bool shard_lm_head,
                                           std::uint32_t ep_size,
                                           bool shard_mtp) {
@@ -135,6 +136,8 @@ Result<TensorPartitionPlan> build_tp_plan(const Qwen4TextConfig& config,
     request.tp_rank = tp_rank;
     request.backbone_tp_size = backbone_tp_size;
     request.backbone_tp_rank = backbone_tp_rank;
+    request.lm_head_tp_size = lm_head_tp_size;
+    request.lm_head_tp_rank = lm_head_tp_rank;
     request.shard_lm_head = shard_lm_head;
     request.shard_mtp = shard_mtp;
     return build_qwen4_tp_plan(config, request);
@@ -330,12 +333,19 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     const std::uint32_t backbone_tp_rank = options.backbone_tp_size != 0u
         ? options.backbone_tp_rank
         : options.tp_rank;
+    const std::uint32_t lm_head_tp_size = options.lm_head_tp_size != 0u
+        ? options.lm_head_tp_size
+        : backbone_tp_size;
+    const std::uint32_t lm_head_tp_rank = options.lm_head_tp_size != 0u
+        ? options.lm_head_tp_rank
+        : backbone_tp_rank;
     QuantizedLmHeadSummary lm_head_summary;
     const bool shard_lm_head =
-        read_quantized_lm_head_summary(model_dir, lm_head_summary) &&
-        quantized_lm_head_shardable(lm_head_summary, backbone_tp_size);
+        !config.tie_word_embeddings && read_quantized_lm_head_summary(model_dir, lm_head_summary) &&
+        quantized_lm_head_shardable(lm_head_summary, lm_head_tp_size);
     auto plan_result = build_tp_plan(config, options.tp_size, options.tp_rank,
-                                     backbone_tp_size, backbone_tp_rank, shard_lm_head,
+                                     backbone_tp_size, backbone_tp_rank,
+                                     lm_head_tp_size, lm_head_tp_rank, shard_lm_head,
                                      ep_size, options.mtp_split);
     if (!plan_result.ok()) return plan_result.status();
     const TensorPartitionPlan& plan = plan_result.value();
@@ -487,7 +497,8 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     Status valid = options.stage.enabled
         ? validate_qwen4exp_stage(out, config, options.stage)
         : validate_qwen4exp_rank(out, config, backbone_tp_size, backbone_tp_rank,
-                                 ep_size, ep_rank, options.tp_size);
+                                 ep_size, ep_rank, options.tp_size,
+                                 lm_head_tp_size, lm_head_tp_rank);
     if (!valid.ok()) return valid;
     return out;
 }
@@ -657,7 +668,9 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
                               std::uint32_t tp_rank,
                               std::uint32_t ep_size,
                               std::uint32_t ep_rank,
-                              std::uint32_t expert_tp_size) {
+                              std::uint32_t expert_tp_size,
+                              std::uint32_t lm_head_tp_size,
+                              std::uint32_t lm_head_tp_rank) {
     if (ep_size == 0u) {
         ep_size = 1u;
         ep_rank = 0u;
@@ -739,9 +752,21 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
         return Status::invalid_argument("Qwen4Exp embed_tokens is not BF16 or INT8 W32", __FILE__,
                                         __LINE__);
     }
+    const std::uint32_t eff_lm_head_tp_size =
+        lm_head_tp_size != 0u ? lm_head_tp_size : tp_size;
+    const std::uint32_t eff_lm_head_tp_rank =
+        lm_head_tp_size != 0u ? lm_head_tp_rank : tp_rank;
+    if (eff_lm_head_tp_size != 1u && eff_lm_head_tp_size != 2u && eff_lm_head_tp_size != 4u) {
+        return Status::unsupported("Qwen4Exp validation supports lm_head_tp_size 1, 2 or 4",
+                                   __FILE__, __LINE__);
+    }
+    if (eff_lm_head_tp_rank >= eff_lm_head_tp_size) {
+        return Status::invalid_argument("Qwen4Exp validation lm_head_tp_rank out of range",
+                                        __FILE__, __LINE__);
+    }
     const bool lm_head_sharded = weights.lm_head.partition.has_value();
     const std::uint32_t expected_lm_rows =
-        lm_head_sharded ? static_cast<std::uint32_t>(vocab / tp_size) : vocab;
+        lm_head_sharded ? static_cast<std::uint32_t>(vocab / eff_lm_head_tp_size) : vocab;
     st = expect_matrix(weights.lm_head, expected_lm_rows, hidden, "lm_head");
     if (!st.ok()) return st;
     if (weights.lm_head.encoding != shelf::weights::MatrixEncoding::Exl3 &&
@@ -752,7 +777,8 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
     }
     if (lm_head_sharded) {
         const auto& part = weights.lm_head.partition.value();
-        if (part.axis != 0 || part.count != tp_size || part.index != tp_rank) {
+        if (part.axis != 0 || part.count != eff_lm_head_tp_size ||
+            part.index != eff_lm_head_tp_rank) {
             return Status::invalid_argument("Qwen4Exp lm_head partition is invalid", __FILE__,
                                             __LINE__);
         }

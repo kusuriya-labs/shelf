@@ -96,7 +96,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     const bool qwen_moe = norm.features == 4096u && moe_hybrid_decode_enabled(p, ctx);
     if (resolved.value() != PhysicalResolveStatus::Applicable ||
         norm.variant != PhysicalRmsNormVariant::F32PgDirect || norm.group_size != 128 ||
-        (norm.features != 6144u && !qwen_moe)) return none;
+        (norm.features != 6144u && norm.features != 3072u && !qwen_moe)) return none;
     auto input = resolve_host_value(p, ValueId{a.input_slots[0]}, ctx);
     auto gate = resolve_host_value(p, ValueId{b.input_slots[0]}, ctx);
     auto out = resolve_host_value(p, ValueId{c.output_slots[0]}, ctx);
@@ -140,7 +140,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
         const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
             rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
         if (linear_out.ok() && linear_out.value().row_domain == input.value().row_domain &&
-            (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) ||
+            (((w.rows == 5120u || w.rows == 2560u) && (w.cols == 6144u || w.cols == 3072u)) ||
              (qwen_moe && w.rows == 2048u && w.cols == 4096u)) &&
             (!ctx.tp_peer_armed || d.output_slots[0] != ctx.tp_peer_value) &&
             w.k_padded == w.cols &&
@@ -208,7 +208,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox_qk(
     if (!rq.ok()) return rq.status();
     if (!rk.ok()) return rk.status();
     if (rq.value() != PhysicalResolveStatus::Applicable || rk.value() != PhysicalResolveStatus::Applicable ||
-        lq.features != 2048 || lk.features != lq.features ||
+        (lq.features != 2048 && lq.features != 1024) || lk.features != lq.features ||
         lq.group_size != 128 || lk.group_size != 128 || lq.eps != lk.eps) return none;
     auto qi = resolve_host_value(p, ValueId{q.input_slots[0]}, ctx);
     auto ki = resolve_host_value(p, ValueId{k.input_slots[0]}, ctx);

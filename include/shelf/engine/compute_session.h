@@ -84,6 +84,7 @@ struct ComputeConfig {
     std::vector<int> devices = {0};
     uint32_t tp = 1;
     uint32_t expert_parallel = 1;
+    uint32_t backbone_tp = 0;
     uint32_t pipeline_parallel = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_kv_format{};
@@ -238,7 +239,8 @@ class ComputeSession {
     // Diagnostics only. The default path performs no device-to-host copy.
     bool has_target_hidden_taps() const noexcept;
     Status synchronize() const;
-    Status copy_logits(std::vector<float>& out, std::size_t& rows);
+    Status copy_logits(std::vector<float>& out, std::size_t& rows,
+                       std::size_t row_limit = SIZE_MAX);
     Status copy_hidden(std::size_t which, std::vector<float>& out, std::size_t& rows,
                        std::size_t& cols);
     Status copy_target_hidden(std::size_t index, std::vector<float>& out,

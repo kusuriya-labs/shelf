@@ -50,12 +50,24 @@ public:
     Status begin_argmax(int rank, const TpArgmaxInvocation& invocation) override;
     Status finish_argmax(int rank, const TpArgmaxInvocation& invocation) override;
     TpFineGrainedP2PView fine_grained_p2p_view(int rank) const noexcept override;
+    bool supports_graph_capture() const noexcept override;
+    uint32_t graph_max_barriers() const noexcept override;
+    uint64_t graph_buffer_generation() const noexcept override;
+    Status record_graph_sum(int rank, uint32_t barrier_idx, uint32_t parity,
+                            const TpSumTarget& target, hipStream_t stream,
+                            bool peer_written) override;
+    Status record_graph_argmax(int rank, uint32_t barrier_idx,
+                               const TpArgmaxInvocation& invocation) override;
+    Status record_graph_barrier(int rank, uint32_t barrier_idx, hipStream_t stream) override;
 
 private:
     HipPeerTpTransport(std::vector<int> devices, TpCombineBackend backend);
 
     Status enable_peer_access();
     Status ensure_fg_p2p_buffers();
+    Status ensure_graph_sync_buffers();
+    void abort_graph_waits() noexcept override;
+    bool has_unique_devices() const noexcept;
     Status ensure_link_staging(std::size_t bytes, std::size_t rank_count);
     Status ensure_buffers(std::size_t bytes, std::size_t rank_count);
     Status signal_sum(const TpSumInvocation& invocation, std::size_t bytes);
@@ -72,10 +84,13 @@ private:
     std::vector<std::vector<std::array<void*, 2>>> inbox_;
     std::vector<std::array<void*, 2>> inbox_ptrs_dev_;
     std::atomic<std::size_t> inbox_bytes_{0};
+    std::atomic<std::uint64_t> buffer_generation_{0};
     std::vector<std::uint64_t> barrier_seq_;
     std::vector<std::pair<int, void*>> retired_inbox_;
     std::array<void*, 2> fg_inbox_{{nullptr, nullptr}};
     std::array<uint32_t*, 2> fg_flags_{{nullptr, nullptr}};
+    uint32_t* graph_sync_host_ = nullptr;
+    std::vector<uint32_t*> graph_sync_dev_;
     std::vector<void*> probe_buffers_;
     std::vector<hipStream_t> probe_streams_;
     std::vector<hipEvent_t> probe_ready_;

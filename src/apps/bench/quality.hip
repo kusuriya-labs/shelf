@@ -7,6 +7,7 @@
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/core/status.h>
 #include <shelf/models/loaded_model.h>
+#include <shelf/models/model_descriptor.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/scheduling_types.h>
@@ -39,6 +40,8 @@ struct QualityOptions {
     int page_tokens = 16;
     std::vector<int> devices = {0};
     int tp = 1;
+    int ep = 1;
+    int backbone_tp = 0;
     double arena_gib = 0.0;
     bool arena_auto = true;
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
@@ -64,9 +67,11 @@ void print_usage(FILE* out) {
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --page-tokens N              (default 16)\n"
         "  --arena-gib N|auto           (default auto = free VRAM minus 0.8 GiB)\n"
-        "  --device LIST                comma separated GPUs, one per --tensor-parallel rank\n"
+        "  --device LIST                comma separated GPUs, one per --tensor-parallel * --expert-parallel rank\n"
         "                                (default 0; e.g. --device 0,2)\n"
         "  --tensor-parallel N          1 | 2 | 4 (default 1)\n"
+        "  --expert-parallel N          1 | 2 | 4 (default 1)\n"
+        "  --backbone-tp N              0 | 1 | 2 (default 0 = auto)\n"
         "  --dump-prefill               prefill の各行も dump（batch 1、TP 1）\n"
         "  --dump PATH                  write teacher-forced logits rows\n"
         "  --compare PATH               compare against a baseline dump\n");
@@ -195,6 +200,18 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
                 fprintf(stderr, "invalid --tensor-parallel (expected 1, 2 or 4)\n");
                 return false;
             }
+        } else if (key == "--expert-parallel" || key == "--ep") {
+            if (!parse_int(need_value(), opts.ep) ||
+                (opts.ep != 1 && opts.ep != 2 && opts.ep != 4)) {
+                fprintf(stderr, "invalid --expert-parallel (expected 1, 2 or 4)\n");
+                return false;
+            }
+        } else if (key == "--backbone-tp") {
+            if (!parse_int(need_value(), opts.backbone_tp) ||
+                (opts.backbone_tp != 0 && opts.backbone_tp != 1 && opts.backbone_tp != 2)) {
+                fprintf(stderr, "invalid --backbone-tp (expected 0, 1 or 2)\n");
+                return false;
+            }
         } else if (key == "--arena-gib") {
             const std::string text = need_value();
             if (text == "auto") {
@@ -233,13 +250,18 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
         fprintf(stderr, "--score-start-position must be greater than --context\n");
         return false;
     }
-    if (opts.devices.size() != static_cast<size_t>(opts.tp)) {
-        fprintf(stderr, "--device expects %d entries for --tensor-parallel %d, got %zu\n",
-                opts.tp, opts.tp, opts.devices.size());
+    if (opts.backbone_tp > 1 && (opts.tp != 1 || opts.ep % opts.backbone_tp != 0)) {
+        fprintf(stderr, "--backbone-tp 2 requires TP=1 and an even EP size\n");
         return false;
     }
-    if (opts.batch_size > 1 && opts.tp != 1) {
-        fprintf(stderr, "--batch-size greater than 1 requires --tensor-parallel 1\n");
+    const int world_size = opts.tp * opts.ep;
+    if (opts.devices.size() != static_cast<size_t>(world_size)) {
+        fprintf(stderr, "--device expects %d entries for --tensor-parallel %d --expert-parallel %d, got %zu\n",
+                world_size, opts.tp, opts.ep, opts.devices.size());
+        return false;
+    }
+    if (opts.batch_size > 1 && world_size != 1) {
+        fprintf(stderr, "--batch-size greater than 1 requires single GPU\n");
         return false;
     }
     std::vector<int> sorted_devices = opts.devices;
@@ -297,13 +319,19 @@ int run_quality(int argc, char** argv) {
         return 2;
     }
 
+    const auto backbone = shelf::models::validate_backbone_tp(opts.model_dir, opts.backbone_tp);
+    if (!backbone.ok()) {
+        fprintf(stderr, "%s\n", backbone.message().c_str());
+        return 2;
+    }
     const auto inkling = shelf::inkling2::probe_config(opts.model_dir);
     if (!inkling.ok()) {
         fprintf(stderr, "%s\n", inkling.status().message().c_str());
         return 1;
     }
+    const int world_size = opts.tp * opts.ep;
     if (inkling.value()) {
-        if (opts.tp != 1 || opts.batch_size != 1 || opts.kv_dtype != shelf::kernel::KVCacheDType::BF16 ||
+        if (world_size != 1 || opts.batch_size != 1 || opts.kv_dtype != shelf::kernel::KVCacheDType::BF16 ||
             opts.rope_factor != "auto" || opts.dump_prefill || opts.prefill_chunk != 2048 ||
             opts.page_tokens != 16) {
             fprintf(stderr, "inkling2 quality requires single GPU, BF16 KV and batch size 1\n");
@@ -317,8 +345,8 @@ int run_quality(int argc, char** argv) {
             .compare = opts.compare_path}, *inkling.value());
     }
 
-    if (opts.dump_prefill && (opts.batch_size != 1 || opts.tp != 1 || opts.dump_path.empty() || !opts.compare_path.empty())) {
-        fprintf(stderr, "--dump-prefill requires batch 1, TP 1, --dump and no --compare\n");
+    if (opts.dump_prefill && (opts.batch_size != 1 || world_size != 1 || opts.dump_path.empty() || !opts.compare_path.empty())) {
+        fprintf(stderr, "--dump-prefill requires batch 1, single GPU, --dump and no --compare\n");
         return 2;
     }
     hipError_t hip_err = hipSetDevice(opts.devices[0]);
@@ -430,7 +458,7 @@ int run_quality(int argc, char** argv) {
     shelf::state::PagedKVPool* kv_pool = nullptr;
     ::shelf::runtime::Executor* executor = nullptr;
 
-    if (opts.tp == 1) {
+    if (world_size == 1) {
         auto arena_result = shelf::gpu::GpuArena::create(opts.devices[0], arena_bytes);
         if (!arena_result.ok()) {
             fprintf(stderr, "GpuArena::create failed: %s\n",
@@ -456,6 +484,9 @@ int run_quality(int argc, char** argv) {
         ::shelf::runtime::TpCoordinatorConfig tp_cfg;
         tp_cfg.model_dir = opts.model_dir;
         tp_cfg.devices = opts.devices;
+        tp_cfg.tensor_parallel = static_cast<uint32_t>(opts.tp);
+        tp_cfg.expert_parallel = static_cast<uint32_t>(opts.ep);
+        tp_cfg.backbone_tp_size = static_cast<uint32_t>(opts.backbone_tp);
         tp_cfg.max_batch_rows = exec_config.max_batch_rows;
         tp_cfg.max_scheduled_requests = exec_config.max_scheduled_requests;
         tp_cfg.max_scheduled_output_rows = exec_config.max_scheduled_output_rows;
@@ -510,7 +541,7 @@ int run_quality(int argc, char** argv) {
         }
     }
 
-    if (opts.tp == 1) {
+    if (world_size == 1) {
         auto seq_pool_result = shelf::state::SequenceSlotPool::create(*tp1_arena, batch_size, pages_per_sequence);
         if (!seq_pool_result.ok()) {
             fprintf(stderr, "SequenceSlotPool::create failed: %s\n",

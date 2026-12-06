@@ -1588,6 +1588,8 @@ Result<std::unique_ptr<IModelInstance>> qwen4_load(
 Status qwen4_select_tp(const std::string& model_dir, runtime::TpCoordinatorConfig& config) {
     auto cls = classify_model_dir(model_dir);
     if (!cls.ok()) return cls.status();
+    if (config.backbone_tp_size != 0u && cls.value().checkpoint != CheckpointContract::Qwen4Exp)
+        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
     if (cls.value().checkpoint == CheckpointContract::Qwen4Moe) {
         config.combine_backend = runtime::TpCombineBackend::Event;
         config.build_rank_model = &shelf::qwen4::moe::build_qwen4moe_tp_rank_model;
@@ -1659,6 +1661,9 @@ Result<std::unique_ptr<IModelInstance>> qwen35_moe_load(
 }
 
 Status qwen35_moe_select_tp(const std::string&, runtime::TpCoordinatorConfig& config) {
+    if (config.backbone_tp_size != 0u) {
+        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
+    }
     config.combine_backend = runtime::TpCombineBackend::Event;
     config.build_rank_model = &shelf::qwen35::moe::build_tp_rank_model;
     return Status::make_ok();
@@ -1717,6 +1722,9 @@ Result<std::unique_ptr<IModelInstance>> qwen35_dense_load(
 }
 
 Status qwen35_dense_select_tp(const std::string&, runtime::TpCoordinatorConfig& config) {
+    if (config.backbone_tp_size != 0u) {
+        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
+    }
     config.combine_backend = runtime::TpCombineBackend::StreamSignal;
     config.build_rank_model = &shelf::qwen35::build_tp_rank_model;
     return Status::make_ok();
@@ -1802,6 +1810,21 @@ Result<const ModelDescriptor*> find_model_descriptor(const std::string& model_di
         }
     }
     return Status::unsupported("unsupported model architecture", __FILE__, __LINE__);
+}
+
+Status validate_backbone_tp(const std::string& model_dir, std::uint32_t degree) {
+    if (degree == 0u) return Status::make_ok();
+    if (degree > 2u)
+        return Status::invalid_argument("--backbone-tp must be 0, 1 or 2", __FILE__, __LINE__);
+    const auto descriptor = find_model_descriptor(model_dir);
+    if (!descriptor.ok() && descriptor.status().code() != Status::Code::unsupported)
+        return descriptor.status();
+    if (descriptor.ok() && descriptor.value() == &kQwen4Descriptor) {
+        const auto cls = classify_model_dir(model_dir);
+        if (!cls.ok()) return cls.status();
+        if (cls.value().checkpoint == CheckpointContract::Qwen4Exp) return Status::make_ok();
+    }
+    return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
 }
 
 Result<ModelProbeResult> probe_model(const std::string& model_dir) {

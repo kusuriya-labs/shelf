@@ -187,7 +187,7 @@ Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& re
         }
     }
 
-    if (options.load_mtp && (options.mtp_split || options.tp_rank == 0u)) {
+    if (options.load_mtp && (options.mtp_split || (options.tp_rank == 0u && options.ep_rank == 0u))) {
         const std::uint32_t mtp_ep_size = options.mtp_split ? options.ep_size : 1u;
         const std::uint32_t mtp_ep_rank = options.mtp_split ? options.ep_rank : 0u;
         (void)mtp_ep_size;

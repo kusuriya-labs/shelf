@@ -925,7 +925,6 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
     if (!tp_graph_dispatch_signature(program, ctx, key.dispatch_signature))
         key.dispatch_signature = 0xFFFFFFFFu;
     key.tree_committed_end = ctx.spec.tree_committed_end;
-    key.gdn_capture_rows = ctx.spec.gdn_spec_history.capture_rows;
     key.row_positions = ctx.row_positions;
     key.rope_positions = ctx.rope_positions;
     key.device_requests = ctx.device_requests;
@@ -943,6 +942,10 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
     }
     for (uint32_t i = 0; i < ctx.staged_request_count; ++i)
         key.has_token_bitmask |= ctx.staged_requests[i].sampling.token_bitmask != nullptr;
+    key.graph_flags =
+        (ctx.sampled_ids_only ? 1u : 0u) |
+        (greedy_argmax_allowed(ctx) ? 2u : 0u) |
+        (ctx.block_mask_all_ones ? 4u : 0u);
     key.sampling_params = ctx.output_sampling_params;
     key.staged_requests = ctx.staged_requests;
     key.output_rows = ctx.device_output_rows;
@@ -950,13 +953,18 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
     key.tree_anc_positions = ctx.spec.tree_anc_positions;
     key.tree_committed_end_rows = ctx.spec.tree_committed_end_rows;
     key.tree_row_parent = ctx.spec.tree_row_parent;
-    key.gdn_conv_history = ctx.spec.gdn_spec_history.conv_history;
-    key.gdn_recurrent_history = ctx.spec.gdn_spec_history.recurrent_history;
-    key.gdn_capture_mask = ctx.spec.gdn_spec_history.recurrent_capture_mask;
-    key.qsa_partial = ctx.spec.qsa_spec_history.partial;
-    key.qsa_counts = ctx.spec.qsa_spec_history.counts;
-    key.qsa_journal = ctx.spec.qsa_spec_history.key_journal;
-    key.ple_store = ctx.spec.ple_conv_history.store;
+    key.gdn_history = ctx.spec.gdn_spec_history;
+    key.gdn_compact = ctx.spec.gdn_compact;
+    key.qsa_history = ctx.spec.qsa_spec_history;
+    key.qsa_replay = ctx.spec.qsa_replay;
+    key.ple_history = ctx.spec.ple_conv_history;
+    key.workspace = ctx.workspace;
+    if (ctx.external_inputs)
+        std::copy_n(ctx.external_inputs, std::min(ctx.external_input_count, kHostExternalValueCapacity),
+                    key.inputs.begin());
+    if (ctx.external_outputs)
+        std::copy_n(ctx.external_outputs, std::min(ctx.external_output_count, kHostExternalValueCapacity),
+                    key.output_ptrs.begin());
     return key;
 }
 
@@ -970,9 +978,13 @@ static uint32_t tp_graph_capture_budget() {
 static void tp_graph_note_run(TpSegmentGraphCache& cache,
                               const ::shelf::runtime::Program& program,
                               HostExecutionContext& ctx,
-                              const ::shelf::runtime::TpExecutionSchedule& schedule) {
+                              const ::shelf::runtime::TpExecutionSchedule& schedule,
+                              uint64_t tp_gen,
+                              uint64_t ep_gen) {
     constexpr uint32_t kCaptureThreshold = 2u;
-    const TpSegmentGraphKey key = tp_segment_graph_key(program, ctx);
+    TpSegmentGraphKey key = tp_segment_graph_key(program, ctx);
+    key.tp_buffer_generation = tp_gen;
+    key.ep_buffer_generation = ep_gen;
     if (cache.stable_runs != 0u && cache.run_key == key) {
         ++cache.stable_runs;
     } else {
@@ -1024,7 +1036,7 @@ static Status execute_tp_segment(const ::shelf::runtime::Program& program,
     if (slot.valid) {
         if (hipGraphLaunch(slot.exec, stream) == hipSuccess) {
             if (graph_debug) {
-                static uint32_t replay_log = 0u;
+                static thread_local uint32_t replay_log = 0u;
                 if (replay_log < 6u) {
                     ++replay_log;
                     std::fprintf(stderr, "[tp-graph] replay seg=%zu\n", segment_index);
@@ -1102,6 +1114,412 @@ static Status execute_tp_segment(const ::shelf::runtime::Program& program,
     return execute_program_range(program, ctx, stream, begin, end);
 }
 
+#ifdef SHELF_HIP_GRAPH
+static bool tp_continuous_graph_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHELF_TP_CONTINUOUS_GRAPH");
+        return env == nullptr || env[0] == '\0' || env[0] != '0';
+    }();
+    return enabled;
+}
+
+static Status try_execute_tp_continuous_graph(
+    const ::shelf::runtime::Program& program,
+    HostExecutionContext& ctx,
+    hipStream_t stream,
+    const ::shelf::runtime::TpExecutionSchedule& schedule,
+    ::shelf::runtime::TpBarrierHook* barrier,
+    int rank,
+    ::shelf::runtime::TpBarrierHook* ep_barrier,
+    int ep_rank,
+    bool& executed) {
+    executed = false;
+    if (!tp_continuous_graph_enabled()) return Status::make_ok();
+    ::shelf::runtime::TpBarrierHook* sync_barrier =
+        ep_barrier != nullptr ? ep_barrier : barrier;
+    if (sync_barrier == nullptr) {
+        return Status::make_ok();
+    }
+    TpSegmentGraphCache* cache = ctx.tp_segment_graphs;
+    bool eligible = sync_barrier->supports_graph_capture() && cache != nullptr &&
+                    cache->run_key.dispatch_signature != UINT32_MAX &&
+                    ctx.tp_graph_policy != TpGraphPolicy::Disabled &&
+                    ctx.value_trace == nullptr &&
+                    ctx.layer_override_count == 0u &&
+                    ctx.prefix_capture_count == 0u;
+    const bool distinct_ep = ep_barrier != nullptr && ep_barrier != barrier;
+    auto agree_all = [&](bool local) -> Result<bool> {
+        if (!distinct_ep || barrier == nullptr) {
+            return sync_barrier->agree_on_continuous_graph(local);
+        }
+        auto a1 = barrier->agree_on_continuous_graph(local);
+        if (!a1.ok()) return a1;
+        auto a2 = ep_barrier->agree_on_continuous_graph(a1.value());
+        if (!a2.ok()) return a2;
+        return barrier->agree_on_continuous_graph(a2.value());
+    };
+    uint32_t needed_tp_barriers = 0u;
+    uint32_t needed_ep_barriers = 0u;
+    if (eligible) {
+        uint32_t next_begin = 0u;
+        for (const auto& segment : schedule.segments) {
+            if (segment.dispatch_begin != next_begin ||
+                segment.dispatch_end < segment.dispatch_begin ||
+                segment.dispatch_end > program.dispatches.size()) {
+                return Status::invalid_argument("tp segment range is not contiguous",
+                                                __FILE__, __LINE__);
+            }
+            next_begin = segment.dispatch_end;
+            if (segment.barrier_after == ::shelf::runtime::TpBarrierKind::None) continue;
+            auto* active_barrier = segment.ep_scope ? ep_barrier : barrier;
+            if (active_barrier == nullptr || !active_barrier->supports_graph_capture()) {
+                eligible = false;
+                break;
+            }
+            auto resolved = resolve_host_value(program, segment.combine_value, ctx);
+            if (!resolved.ok()) return resolved.status();
+            const HostResolvedValue& value = resolved.value();
+            if (value.ptr == nullptr || value.feature_count == 0u || value.row_stride == 0u) {
+                eligible = false;
+                break;
+            }
+            const bool use_argmax = segment.argmax_dispatch != UINT32_MAX &&
+                value.dtype == ::shelf::runtime::ValueDType::F32 &&
+                segment.combine_local_cols != 0u &&
+                segment.combine_local_cols < value.feature_count &&
+                greedy_argmax_allowed(ctx) && active_barrier->supports_argmax_reduce();
+            if (!use_argmax) {
+                const uint64_t rows = probe_rows(value, ctx);
+                const uint64_t bytes = rows * static_cast<uint64_t>(value.row_stride) *
+                                       ::shelf::runtime::value_dtype_bytes(value.dtype);
+                if (bytes == 0u || bytes > active_barrier->graph_inbox_capacity()) {
+                    eligible = false;
+                    break;
+                }
+            }
+            if (distinct_ep && active_barrier == ep_barrier) {
+                ++needed_ep_barriers;
+            } else {
+                ++needed_tp_barriers;
+            }
+        }
+        if (eligible) {
+            if (needed_tp_barriers != 0u) {
+                auto* b = (distinct_ep || ep_barrier == nullptr) ? barrier : ep_barrier;
+                if (b == nullptr || needed_tp_barriers + 1u > b->graph_max_barriers()) {
+                    eligible = false;
+                }
+            }
+            if (eligible && distinct_ep && needed_ep_barriers != 0u &&
+                needed_ep_barriers + 1u > ep_barrier->graph_max_barriers()) {
+                eligible = false;
+            }
+        }
+    }
+
+    TpWholeProgramGraphSlot* hit_slot = nullptr;
+    if (eligible) {
+        const TpSegmentGraphKey& key = cache->run_key;
+        for (auto& slot : cache->whole_slots) {
+            if (slot.valid && slot.key == key) {
+                hit_slot = &slot;
+                break;
+            }
+        }
+    }
+    static const bool graph_debug = std::getenv("SHELF_TP_GRAPH_DEBUG") != nullptr;
+    auto replay_agreed = agree_all(eligible && hit_slot != nullptr);
+    if (!replay_agreed.ok()) return replay_agreed.status();
+    if (replay_agreed.value()) {
+        const hipError_t launch_err = hipGraphLaunch(hit_slot->exec, stream);
+        if (launch_err != hipSuccess) {
+            return Status::hip_error("tp continuous graph launch",
+                                     hipGetErrorString(launch_err), __FILE__, __LINE__);
+        }
+        if (graph_debug) {
+            static thread_local uint32_t replay_logs = 0u;
+            if (replay_logs < 4u) {
+                ++replay_logs;
+                std::fprintf(stderr, "[tp-graph] continuous replay tp=%u ep=%u argmax=%d\n",
+                             hit_slot->tp_barriers, hit_slot->ep_barriers,
+                             hit_slot->has_argmax ? 1 : 0);
+            }
+        }
+        executed = true;
+        return Status::make_ok();
+    }
+
+    const bool want_capture = eligible && !cache->whole_failed &&
+                              tp_segment_pool_warm(ctx, program) &&
+                              cache->capture_allowed &&
+                              ctx.tp_graph_policy == TpGraphPolicy::CaptureAndReplay;
+    auto capture_agreed = agree_all(want_capture);
+    if (!capture_agreed.ok()) return capture_agreed.status();
+    if (!capture_agreed.value()) return Status::make_ok();
+
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    Status capture_status = Status::make_ok();
+    bool local_ok = false;
+    uint32_t tp_step = 0u;
+    uint32_t ep_step = 0u;
+    uint32_t tp_inbox_steps = 0u;
+    uint32_t ep_inbox_steps = 0u;
+    bool has_argmax = false;
+
+    const hipError_t begin_err =
+        hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+    if (begin_err == hipSuccess) {
+        const bool prev_capture = ctx.capturing_graph;
+        ctx.capturing_graph = true;
+        ctx.argmax_skip_dispatch = UINT32_MAX;
+        ctx.tp_peer_armed = false;
+        ctx.tp_peer_out = nullptr;
+        ctx.tp_peer_written = false;
+        ctx.tp_peer_value = 0u;
+
+        for (std::size_t segment_index = 0u; segment_index < schedule.segments.size();
+             ++segment_index) {
+            const ::shelf::runtime::TpProgramSegment& segment = schedule.segments[segment_index];
+            const uint32_t seg_begin = segment.dispatch_begin;
+            const bool combines = segment.barrier_after != ::shelf::runtime::TpBarrierKind::None;
+            auto* active_barrier = segment.ep_scope ? ep_barrier : barrier;
+            const int active_rank = segment.ep_scope ? ep_rank : rank;
+            HostResolvedValue value{};
+            uint32_t producer_begin = seg_begin;
+            bool use_argmax = false;
+            if (combines) {
+                auto resolved = resolve_host_value(program, segment.combine_value, ctx);
+                if (!resolved.ok()) {
+                    capture_status = resolved.status();
+                    break;
+                }
+                value = resolved.value();
+                use_argmax = segment.argmax_dispatch != UINT32_MAX &&
+                    value.dtype == ::shelf::runtime::ValueDType::F32 &&
+                    segment.combine_local_cols != 0u &&
+                    segment.combine_local_cols < value.feature_count &&
+                    greedy_argmax_allowed(ctx) && active_barrier->supports_argmax_reduce();
+                if (segment.combine_local_cols != 0u &&
+                    segment.combine_local_cols < value.feature_count) {
+                    uint32_t producer = segment.dispatch_end;
+                    for (uint32_t i = segment.dispatch_end; i > seg_begin; --i) {
+                        const auto& binding = program.dispatches[i - 1u];
+                        bool writes_combine = false;
+                        for (uint32_t o = 0u; o < binding.output_count; ++o) {
+                            if (binding.output_slots[o] == segment.combine_value.id) {
+                                writes_combine = true;
+                                break;
+                            }
+                        }
+                        if (writes_combine) {
+                            producer = i - 1u;
+                            break;
+                        }
+                    }
+                    if (producer == segment.dispatch_end) {
+                        capture_status = Status::invalid_state(
+                            "tp combine producer dispatch not found", __FILE__, __LINE__);
+                        break;
+                    }
+                    producer_begin = producer;
+                    if (producer_begin != seg_begin) {
+                        capture_status = execute_program_range(
+                            program, ctx, stream, seg_begin, producer_begin);
+                        if (!capture_status.ok()) break;
+                    }
+                    const uint64_t rows = probe_rows(value, ctx);
+                    const uint64_t bytes = rows * static_cast<uint64_t>(value.row_stride) *
+                                           ::shelf::runtime::value_dtype_bytes(value.dtype);
+                    if (bytes != 0u && !use_argmax) {
+                        const hipError_t memset_err =
+                            hipMemsetAsync(value.ptr, 0, static_cast<size_t>(bytes), stream);
+                        if (memset_err != hipSuccess) {
+                            capture_status = Status::hip_error(
+                                "tp combine zero fill", hipGetErrorString(memset_err),
+                                __FILE__, __LINE__);
+                            break;
+                        }
+                    }
+                }
+            }
+            const bool fuse = segment.fusion != ::shelf::runtime::TpCombineFusion::None &&
+                              active_barrier->supports_combine_fusion();
+            const uint32_t run_end =
+                segment.fusion != ::shelf::runtime::TpCombineFusion::None
+                    ? segment.producer_end
+                    : segment.dispatch_end;
+            capture_status = execute_program_range(program, ctx, stream, producer_begin, run_end);
+            if (!capture_status.ok()) break;
+            if (!combines) continue;
+
+            ::shelf::runtime::TpSumTarget target;
+            target.ptr = value.ptr;
+            target.rows = probe_rows(value, ctx);
+            target.row_stride = value.row_stride;
+            target.feature_count = value.feature_count;
+            target.dtype = value.dtype;
+            if (fuse) {
+                auto residual = resolve_host_value(program, segment.fusion_residual, ctx);
+                if (!residual.ok()) {
+                    capture_status = residual.status();
+                    break;
+                }
+                auto fused_output = resolve_host_value(program, segment.fusion_output, ctx);
+                if (!fused_output.ok()) {
+                    capture_status = fused_output.status();
+                    break;
+                }
+                target.fusion = segment.fusion;
+                target.residual = residual.value().ptr;
+                target.residual_row_stride = residual.value().row_stride;
+                target.fusion_output = fused_output.value().ptr;
+                target.output_row_stride = fused_output.value().row_stride;
+                target.hidden = value.feature_count;
+                if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply) {
+                    auto injection = resolve_host_value(program, segment.fusion_injection, ctx);
+                    if (!injection.ok()) {
+                        capture_status = injection.status();
+                        break;
+                    }
+                    target.injection = injection.value().ptr;
+                    target.injection_row_stride = injection.value().row_stride;
+                    if (target.hidden != 0u) {
+                        target.hc = residual.value().feature_count / target.hidden;
+                    }
+                }
+            }
+
+            const bool is_ep_group = distinct_ep && active_barrier == ep_barrier;
+            const uint32_t barrier_idx = is_ep_group ? ep_step++ : tp_step++;
+            if (use_argmax) {
+                has_argmax = true;
+                auto sampled = resolve_host_value(program, segment.argmax_output, ctx);
+                if (!sampled.ok()) {
+                    capture_status = sampled.status();
+                    break;
+                }
+                if (sampled.value().ptr == nullptr ||
+                    sampled.value().dtype != ::shelf::runtime::ValueDType::I32) {
+                    capture_status = Status::invalid_state(
+                        "argmax output is not an I32 value", __FILE__, __LINE__);
+                    break;
+                }
+                ::shelf::runtime::TpArgmaxInvocation invocation;
+                invocation.out_ids = static_cast<int32_t*>(sampled.value().ptr);
+                invocation.rows = static_cast<uint32_t>(target.rows);
+                invocation.row_stride = value.row_stride;
+                invocation.vocab = value.feature_count;
+                invocation.local_cols = segment.combine_local_cols;
+                invocation.local_offset =
+                    static_cast<uint32_t>(active_rank) * segment.combine_local_cols;
+                if (static_cast<uint64_t>(invocation.local_offset) + invocation.local_cols >
+                    invocation.vocab) {
+                    capture_status = Status::invalid_state(
+                        "argmax shard exceeds vocabulary", __FILE__, __LINE__);
+                    break;
+                }
+                invocation.local_logits =
+                    static_cast<const float*>(value.ptr) + invocation.local_offset;
+                invocation.stream = stream;
+                capture_status = active_barrier->record_graph_argmax(
+                    active_rank, barrier_idx, invocation);
+                if (!capture_status.ok()) break;
+                ctx.argmax_skip_dispatch = segment.argmax_dispatch;
+            } else {
+                const uint32_t parity =
+                    (is_ep_group ? ep_inbox_steps++ : tp_inbox_steps++) & 1u;
+                capture_status = active_barrier->record_graph_sum(
+                    active_rank, barrier_idx, parity, target, stream, false);
+                if (!capture_status.ok()) break;
+            }
+            if (!fuse && segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
+                capture_status = execute_program_range(
+                    program, ctx, stream, segment.producer_end, segment.dispatch_end);
+                if (!capture_status.ok()) break;
+            }
+        }
+
+        if (capture_status.ok() && ((tp_inbox_steps & 1u) != 0u || tp_step > tp_inbox_steps)) {
+            auto* b = (distinct_ep || ep_barrier == nullptr) ? barrier : ep_barrier;
+            const int r = (distinct_ep || ep_barrier == nullptr) ? rank : ep_rank;
+            if (b != nullptr) {
+                capture_status = b->record_graph_barrier(r, tp_step++, stream);
+            }
+        }
+        if (capture_status.ok() && distinct_ep &&
+            ((ep_inbox_steps & 1u) != 0u || ep_step > ep_inbox_steps)) {
+            capture_status = ep_barrier->record_graph_barrier(ep_rank, ep_step++, stream);
+        }
+
+        ctx.argmax_skip_dispatch = UINT32_MAX;
+        ctx.capturing_graph = prev_capture;
+        const hipError_t end_err = hipStreamEndCapture(stream, &graph);
+        if (capture_status.ok() && end_err == hipSuccess && graph != nullptr) {
+            size_t captured_nodes = 0u;
+            (void)hipGraphGetNodes(graph, nullptr, &captured_nodes);
+            if (captured_nodes > 0u) {
+                const hipError_t inst_err =
+                    hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                if (inst_err == hipSuccess && exec != nullptr) {
+                    local_ok = true;
+                    if (graph_debug) {
+                        std::fprintf(stderr,
+                                     "[tp-graph] continuous capture nodes=%zu tp=%u ep=%u argmax=%d\n",
+                                     captured_nodes, tp_step, ep_step, has_argmax ? 1 : 0);
+                    }
+                } else if (graph_debug) {
+                    std::fprintf(stderr, "[tp-graph] continuous instantiate failed err=%s\n",
+                                 hipGetErrorString(inst_err));
+                }
+            }
+        } else if (graph_debug) {
+            std::fprintf(stderr, "[tp-graph] continuous capture failed cap=%s end=%s\n",
+                         capture_status.ok() ? "ok" : capture_status.message().c_str(),
+                         hipGetErrorString(end_err));
+        }
+        if (graph != nullptr) shelf::gpu::discard_cleanup_result(hipGraphDestroy(graph));
+    } else if (graph_debug) {
+        std::fprintf(stderr, "[tp-graph] continuous begin failed err=%s\n",
+                     hipGetErrorString(begin_err));
+    }
+
+    auto inst_agreed = agree_all(local_ok);
+    if (!inst_agreed.ok()) {
+        if (exec != nullptr) shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(exec));
+        return inst_agreed.status();
+    }
+    if (!inst_agreed.value()) {
+        if (exec != nullptr) shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(exec));
+        cache->whole_failed = true;
+        shelf::gpu::discard_cleanup_result(hipGetLastError());
+        return Status::make_ok();
+    }
+
+    TpWholeProgramGraphSlot& dst =
+        cache->whole_slots[cache->whole_cursor % TpSegmentGraphCache::kWholeProgramSlots];
+    if (dst.valid) {
+        shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(dst.exec));
+        dst = TpWholeProgramGraphSlot{};
+    }
+    dst.exec = exec;
+    dst.key = cache->run_key;
+    dst.tp_barriers = tp_step;
+    dst.ep_barriers = ep_step;
+    dst.has_argmax = has_argmax;
+    dst.valid = true;
+    ++cache->whole_cursor;
+
+    const hipError_t launch_err = hipGraphLaunch(dst.exec, stream);
+    if (launch_err != hipSuccess) {
+        return Status::hip_error("tp continuous graph launch", hipGetErrorString(launch_err),
+                                 __FILE__, __LINE__);
+    }
+    executed = true;
+    return Status::make_ok();
+}
+#endif
+
 Status execute_program_tp_ranges(
     const ::shelf::runtime::Program& program,
     HostExecutionContext& ctx,
@@ -1129,8 +1547,19 @@ Status execute_program_tp_ranges(
         return Status::invalid_argument(
             "tp execution schedule does not cover the program", __FILE__, __LINE__);
     }
+    const uint64_t tp_gen = barrier != nullptr ? barrier->graph_buffer_generation() : 0u;
+    const uint64_t ep_gen = ep_barrier != nullptr ? ep_barrier->graph_buffer_generation() : 0u;
     if (ctx.tp_segment_graphs != nullptr && begin_dispatch == 0u)
-        tp_graph_note_run(*ctx.tp_segment_graphs, program, ctx, schedule);
+        tp_graph_note_run(*ctx.tp_segment_graphs, program, ctx, schedule, tp_gen, ep_gen);
+#ifdef SHELF_HIP_GRAPH
+    if (begin_dispatch == 0u) {
+        bool continuous_ran = false;
+        Status cont_st = try_execute_tp_continuous_graph(
+            program, ctx, stream, schedule, barrier, rank, ep_barrier, ep_rank, continuous_ran);
+        if (!cont_st.ok()) return cont_st;
+        if (continuous_ran) return Status::make_ok();
+    }
+#endif
     uint32_t next_begin = 0;
     for (std::size_t segment_index = 0; segment_index < schedule.segments.size();
          ++segment_index) {
@@ -1169,7 +1598,7 @@ Status execute_program_tp_ranges(
             if (value.ptr == nullptr || value.feature_count == 0 || value.row_stride == 0) {
                 return Status::invalid_state("tp combine value is empty", __FILE__, __LINE__);
             }
-            use_argmax = !segment.ep_scope && segment.argmax_dispatch != UINT32_MAX &&
+            use_argmax = segment.argmax_dispatch != UINT32_MAX &&
                 value.dtype == ::shelf::runtime::ValueDType::F32 &&
                 segment.combine_local_cols != 0u && segment.combine_local_cols < value.feature_count &&
                 greedy_argmax_allowed(ctx) && active_barrier->supports_argmax_reduce();
@@ -1229,8 +1658,7 @@ Status execute_program_tp_ranges(
                 }
             }
         }
-        const bool fuse = !segment.ep_scope &&
-                          segment.fusion != ::shelf::runtime::TpCombineFusion::None &&
+        const bool fuse = segment.fusion != ::shelf::runtime::TpCombineFusion::None &&
                           active_barrier->supports_combine_fusion();
         const uint32_t run_end =
             segment.fusion != ::shelf::runtime::TpCombineFusion::None

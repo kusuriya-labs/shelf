@@ -18,8 +18,13 @@ TP 0 1 0 1 0 1 0 1
 - EP=1 では全 expert を各 TP rank に複製し、TP が各 expert の行列を分割する。
 - EP>1 かつ TP=1 で head 数が EP で割り切れる場合、qwen4exp は backbone も
   EP rank で分割する。Qwen3.8-Flash-Next EXL3 は EP=2 で backbone も分割し、
-  EP=4 は KV head が 4 で割れないため backbone を複製する。qwen35moe の EP 単独
-  構成は backbone を複製する。
+  EP=4 では既定（`--backbone-tp 0`）で KV head が 4 で割れないため backbone を複製する。
+  `--backbone-tp` の明示値 1 と 2 は Qwen4Exp 形式のチェックポイントで使用できる。他の形式では既定値 0 を使う。
+  同一 PCIe スイッチ内のペア（例: `0,1` と `2,3`）ごとに backbone を TP=2 分割したい場合は
+  `--backbone-tp 2` を指定でき、`--backbone-tp 1` で複製を明示できる。
+  EP=4 かつ expert TP=1 では `shared_expert` を層ごとに単一オーナー（`layer_idx % ep_size`）
+  へ集約し、`lm_head` を 4 GPU の語彙分割（`248,320 / 4 = 62,080`）で実行する。
+  qwen35moe の EP 単独構成は backbone を複製する。
 
 `--device` には `pipeline_parallel * expert_parallel * tensor_parallel` 個の
 GPU を、PP → EP → TP の順で指定する。
@@ -79,8 +84,13 @@ K128 一括セットを要求する量子化方式（例: EXL3 INT8 3.05bpw）�
 
 Qwen3.8-Flash-Next EXL3-INT8 4 bpw は、PLE テーブルを含むモデルディレクトリを指定し、
 `--device 0,1,2,3 --tensor-parallel 1 --expert-parallel 4` で起動する。
-各 GPU が 128 個の routed expert を受け持つ。KV 形式は `--kv-cache-dtype bf16`、
-`fp8` または `rotg4:k4v4` で指定できる。
+各 GPU が 128 個の routed expert と 1/4 の語彙分割 `lm_head` を受け持つ。
+同一 PCIe スイッチに接続したペア（`0,1` と `2,3`）で backbone を 2 分割するハイブリッド構成は
+`--backbone-tp 2` を追加する（`--backbone-tp 0` は自動、`1` は backbone 複製）。
+KV 形式は `--kv-cache-dtype bf16`、`fp8` または `rotg4:k4v4` で指定できる。
+ペアがより遠い PCIe 分岐をまたぐ順番であれば、起動時にエラーを返す。
+全方向 P2P が有効な環境では、層間のデバイス側バリアと末尾の `tp_argmax` までを単一の連続
+HIP Graph で再生する（`SHELF_TP_CONTINUOUS_GRAPH=0` で従来の分割グラフ経路へ切り替え可能）。
 
 Hy4-Flash EXL3-INT8 4 bpw は `shelf-compute hy4 generate` に TP=4・EP=1
 または TP=2・EP=2 に対応する配置表を渡す。DFly2 を使う場合は `--dfly-dir`

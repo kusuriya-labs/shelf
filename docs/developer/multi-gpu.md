@@ -49,14 +49,19 @@ EP が expert ID を分割した後、同じ TP が各 local expert の行列を
 router は全 rank が同じ top-k を選ぶため replicated のままである。
 
 EP>1 かつ TP=1 で、attention / GDN の head 数が EP で割り切れる場合、EP rank を
-backbone の TP 軸にも使う（axes overlap）。backbone、shared expert、lm_head は
-EP グループ内で TP 分割され、routed expert は EP 軸だけで分割される。
-MTP block も `--serve-stdio --mtp` では同じ backbone TP 軸で分割する。
-`num_key_value_heads` などが EP で割り切れない場合は backbone を複製する
-fallback 経路になる。Qwen3.8-Flash-Next EXL3（KV head 2）は EP=2 で overlap し、
-EP=4 では KV head が 4 で割れないため fallback する。
-axes overlap の backbone 分割を実装しているのは現在 qwen4exp である。
-qwen35moe の EP 単独構成は backbone を複製する。
+backbone の TP 軸にも使う（axes overlap）。backbone、lm_head は
+EP グループ内で分割され、routed expert は EP 軸だけで分割される。
+MTP block も `--serve-stdio --mtp` では同じ軸で分割する。
+`num_key_value_heads` などが EP で割り切れない場合は、既定（`--backbone-tp 0`）で
+backbone を複製しつつ、`vocab_size` が 128 × `world_size` で割り切れる場合は `lm_head` を
+`world_size` で独立に語彙分割する。`--backbone-tp 2` を指定すると、4 GPU EP=4 構成で
+隣接ペア（`[0,1]` / `[2,3]`）ごとに backbone を TP=2 分割し、MoE と `lm_head` を
+4 GPU EP=4 で実行する 2 系統バリア構成（`tp_barrier` ペア + `ep_barrier` 全 4 GPU）になる。
+`ep_enabled && expert_tp_size == 1` では `shared_expert` を層ごとに単一オーナー
+（`layer_idx % ep_size == ep_rank`）のみが計算し、`MoeCombineNode`（`ep_combine = 1`）へ
+直接折り込んで直後の `HYPER_APPLY` と融合する。
+axes overlap・`--backbone-tp` ハイブリッド・独立 `lm_head` 語彙分割を実装しているのは現在
+qwen4exp である。qwen35moe の EP 単独構成は backbone を複製する。
 
 ## 2. Execution hierarchy
 
@@ -153,8 +158,8 @@ routed expert partial
   backbone の `tp_combine` は EP group で reduce する。qwen4exp では routed と shared の
   両方を含む 1 個の MoE combine に `ep_combine` を付け、EP group で 1 回だけ reduce
   する。これにより routed 用と shared 用の 2 barrier を 1 barrier に畳む。
-- shared expert は通常の EP reduce の対象にしない。qwen4exp の shared expert は
-  replicated で、backbone TP rank 0 だけが寄与する。
+- qwen4exp で routed expert の行列を分割しない EP=4 構成では、各層の shared expert を
+  その層の担当 EP rank が加算する。従来の EP=2 構成と行列を TP 分割する構成では backbone の TP rank 0 が担当する。
 - reduction は f32 で累積し、最後に 1 回だけ bf16 へ丸める。
   peer 経路と host 経路は同じ contract を持つ。
 - `HipPeerTpTransport` は peer write ベースの対称 push reduce。
@@ -191,6 +196,25 @@ TP の inbox は `TpCoordinator::initialize` で確保する。推論中の `hip
 双方向の peer 書き込みが可能な 2 rank では、両 worker が同じ世代に到着してから転送を投入する。送信側のストリームに部分和のコピーと完了イベントを記録する。直前のカーネルが相手の inbox に直接書いた rank はコピーを省く。両方のイベントを記録できたら各ストリームに相手のイベント待ちを投入し、両方の待ちを受理した時点で加算を投入する。
 
 途中で失敗した場合はバリアを閉じ、待機中の worker に最初の失敗を返す。既に投入した待ちは記録済みのイベントだけに依存する。失敗したバッチの出力は破棄する。
+
+### 連続 HIP Graph（GraphSignal combine、2 / 4 rank）
+
+全方向で peer 書き込みが検証された 2 / 4 rank 構成では、既定（`SHELF_TP_CONTINUOUS_GRAPH=1`）で
+全セグメントとデバイス間同期・末尾 `tp_argmax` までを単一の `TpWholeProgramGraphSlot` に
+連続キャプチャして再生する。
+
+- 各通信境界は、3 ピア同時書き込みの融合コピーカーネル（`tp_broadcast_copy_peers_kernel`）→
+  coherent mapped ホストメモリ上の `tp_graph_barrier_kernel`（system-scope release/acquire）→
+  `tp_combine` / `HyperApply` 融合カーネルの順でストリームへ記録される。
+- `inbox` は世代偶奇（`parity`）によるダブルバッファとし、単一グラフ内の連続ステップ間の
+  上書き競合を防ぐ。各送信 wave は書き込み後に system-scope release、各受信 wave は読み出し前に acquire を実行する。
+  部分和の通信回数が奇数の場合と argmax の受信領域を使う場合は、グループごとに末尾で読み出し完了を待つ。
+  同期用のホストメモリをマップできない場合は分割経路を使う。ランクが失敗した場合はホストが中断フラグを設定し、GPU のバリア待ちを解除する。
+- 全ランクのキャプチャ可否・再生一致・インスタンス化成功は `TpBarrierGroup::agree_on_continuous_graph`
+  でロックステップ合意し、異常時は中断伝播と分割経路へのフォールバックを行う。
+- `TpSegmentGraphKey` にはサンプリング実装・ビットマスク有無・`graph_flags`（`sampled_ids_only` /
+  `greedy_argmax_allowed` / `block_mask_all_ones`）および `tp_buffer_generation` / `ep_buffer_generation`
+  を含め、バッファ再確保やモード変化時に古いグラフを無効化する。
 
 DFlash2 の語彙分割ヘッドは各区間から代表 rank を一つ選び、その rank と先頭 rank の間で往復の peer 書き込みが検証できた場合に使用する。区間の重複数や被覆が不整合の場合、または片方向でもホスト経由を必要とする場合は初期化時にエラーを返す。
 

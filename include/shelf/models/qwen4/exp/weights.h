@@ -38,7 +38,9 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
                               const Qwen4TextConfig& config,
                               std::uint32_t tp_size, std::uint32_t tp_rank,
                               std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u,
-                              std::uint32_t expert_tp_size = 0u);
+                              std::uint32_t expert_tp_size = 0u,
+                              std::uint32_t lm_head_tp_size = 0u,
+                              std::uint32_t lm_head_tp_rank = 0u);
 
 Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
                                const Qwen4TextConfig& config,

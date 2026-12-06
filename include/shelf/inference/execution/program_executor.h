@@ -9,6 +9,7 @@
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/kernels/state_view_table.h>
 #include <hip/hip_runtime.h>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -93,8 +94,10 @@ struct TpSegmentGraphKey {
     uint32_t sampling_implementation = 0;
     uint32_t sampling_partitions = 0;
     bool has_token_bitmask = false;
+    uint32_t graph_flags = 0;
+    uint64_t tp_buffer_generation = 0;
+    uint64_t ep_buffer_generation = 0;
     uint32_t tree_committed_end = 0;
-    uint32_t gdn_capture_rows = 0;
     const void* row_positions = nullptr;
     const void* rope_positions = nullptr;
     const void* device_requests = nullptr;
@@ -105,13 +108,14 @@ struct TpSegmentGraphKey {
     const void* tree_anc_positions = nullptr;
     const void* tree_committed_end_rows = nullptr;
     const void* tree_row_parent = nullptr;
-    const void* gdn_conv_history = nullptr;
-    const void* gdn_recurrent_history = nullptr;
-    const void* gdn_capture_mask = nullptr;
-    const void* qsa_partial = nullptr;
-    const void* qsa_counts = nullptr;
-    const void* qsa_journal = nullptr;
-    const void* ple_store = nullptr;
+    GdnSpecHistoryDeviceView gdn_history{};
+    GdnCompactLogDeviceView gdn_compact{};
+    QsaSpecHistoryDeviceView qsa_history{};
+    QsaSpecReplayDeviceView qsa_replay{};
+    PleConvSpecHistoryDeviceView ple_history{};
+    std::array<const void*, kHostExternalValueCapacity> inputs{};
+    std::array<const void*, kHostExternalValueCapacity> output_ptrs{};
+    const void* workspace = nullptr;
 
     bool operator==(const TpSegmentGraphKey&) const noexcept = default;
 };
@@ -129,9 +133,22 @@ struct TpSegmentGraphSlot {
     bool failed = false;
 };
 
+struct TpWholeProgramGraphSlot {
+    hipGraphExec_t exec = nullptr;
+    TpSegmentGraphKey key{};
+    uint32_t tp_barriers = 0;
+    uint32_t ep_barriers = 0;
+    bool has_argmax = false;
+    bool valid = false;
+};
+
 struct TpSegmentGraphCache {
+    static constexpr std::size_t kWholeProgramSlots = 4u;
     std::vector<TpSegmentGraphSlot> slots;
     std::vector<uint32_t> capture_rank;
+    std::array<TpWholeProgramGraphSlot, kWholeProgramSlots> whole_slots{};
+    uint32_t whole_cursor = 0;
+    bool whole_failed = false;
     TpSegmentGraphKey run_key{};
     uint32_t stable_runs = 0;
     uint32_t capture_progress = 0;

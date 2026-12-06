@@ -7,6 +7,7 @@
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
@@ -88,6 +89,20 @@ shelf::qwen4::Qwen4HyperConnectionWeights make_hyper(std::uint32_t hc, std::uint
 }
 
 void test_config_and_policy(const fs::path& root) {
+    const fs::path other = root / "backbone_policy";
+    fs::create_directories(other);
+    for (const char* identity : {"plamo3", "hunyuan_v1_dense", "hy_v4_flash", "inkling2_loop",
+                                 "qwen3_5", "qwen3_5_moe"}) {
+        const nlohmann::json config = {{"model_type", identity},
+                                       {"num_experts", std::string(identity) == "qwen3_5_moe" ? 8 : 0}};
+        std::ofstream(other / "config.json") << config.dump();
+        check(shelf::models::validate_backbone_tp(other.string(), 0u).ok(), identity);
+        for (unsigned degree : {1u, 2u}) {
+            const auto st = shelf::models::validate_backbone_tp(other.string(), degree);
+            check(st.code() == shelf::Status::Code::unsupported &&
+                  st.message().find("--backbone-tp") != std::string::npos, identity);
+        }
+    }
     const fs::path model_dir = root / "qwen4_35b_config";
     fs::create_directories(model_dir);
     std::ofstream(model_dir / "config.json") << make_qwen4_35b_config_json();
@@ -262,6 +277,8 @@ void test_config_and_policy(const fs::path& root) {
               {"logical_shape", {512, 2048}},
               {"k_padded", 2048}}}};
         std::ofstream(bundle_fp8 / "shelf_quantization.json") << mf.dump();
+        check(!shelf::models::validate_backbone_tp(bundle_fp8.string(), 1u).ok(),
+              "explicit backbone TP rejects the FP8 Qwen4Moe checkpoint");
         auto p = shelf::models::probe_model_dir(bundle_fp8.string());
         check(p.ok() && p.value() == shelf::models::ModelFamily::Qwen4Moe,
               "bundle FP8 qwen4_moe routes to Qwen4Moe");
@@ -274,6 +291,8 @@ void test_config_and_policy(const fs::path& root) {
         mf["tensors"]["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"]["layout"] =
             "exl3_trellis_v1";
         std::ofstream(bundle_exl3 / "shelf_quantization.json") << mf.dump();
+        check(shelf::models::validate_backbone_tp(bundle_exl3.string(), 2u).ok(),
+              "explicit backbone TP accepts the EXL3 Qwen4Exp checkpoint");
         auto p2 = shelf::models::probe_model_dir(bundle_exl3.string());
         check(p2.ok() && p2.value() == shelf::models::ModelFamily::Qwen4Exp,
               "bundle EXL3 qwen4_moe routes to Qwen4Exp");

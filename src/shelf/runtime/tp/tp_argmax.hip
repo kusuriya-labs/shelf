@@ -85,6 +85,7 @@ __global__ void tp_argmax_finish_pack(const TpArgmaxPair* partials, TpArgmaxPair
 
 __global__ void tp_argmax_reduce_kernel(const TpArgmaxPair* pairs, uint32_t pair_stride,
                                         uint32_t ranks, uint32_t rows, int32_t* out_ids) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
     const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
     float best = -3.4e38f;

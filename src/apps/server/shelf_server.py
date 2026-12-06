@@ -195,6 +195,8 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--tensor-parallel", str(opts.tensor_parallel)]
     if opts.expert_parallel > 1:
         argv += ["--expert-parallel", str(opts.expert_parallel)]
+    if opts.backbone_tp > 0:
+        argv += ["--backbone-tp", str(opts.backbone_tp)]
     if opts.pipeline_parallel > 1:
         argv += ["--pipeline-parallel", str(opts.pipeline_parallel)]
     if opts.moe_cpu:
@@ -654,6 +656,8 @@ def parse_args(argv=None):
                         help="tensor parallel size forwarded to compute (default 1)")
     parser.add_argument("--expert-parallel", type=int, default=1, choices=(1, 2, 3, 4),
                         help="expert parallel size forwarded to compute (default 1)")
+    parser.add_argument("--backbone-tp", type=int, default=0, choices=(0, 1, 2),
+                        help="backbone TP size within EP stage (0 = auto, 1, 2)")
     parser.add_argument("--pipeline-parallel", type=int, default=1, choices=(1, 2, 4),
                         help="pipeline parallel size forwarded to compute "
                              "(default 1)")
@@ -751,6 +755,8 @@ def parse_args(argv=None):
     opts._prefill_chunk_explicit = opts.prefill_chunk is not None
     if opts.prefill_chunk is None:
         opts.prefill_chunk = 1024 if is_hy4_hint else 8192
+    if is_hy4_hint and opts.backbone_tp:
+        parser.error("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4_hint and opts.kv_cache_dtype.startswith("rotg4"):
         parser.error("Hy4-flash の MLA KV は RotG4 に対応していません")
     if is_hy4_hint and not 1 <= opts.prefill_chunk <= 4096:
@@ -763,6 +769,9 @@ def parse_args(argv=None):
                       opts.tensor_parallel)
     if opts.expert_parallel == 3 and not opts.placement:
         parser.error("EP=3 には Hy4 の配置表が必要です")
+    if opts.backbone_tp > 1 and (opts.tensor_parallel != 1 or opts.expert_parallel <= 1 or
+                                 (opts.expert_parallel % opts.backbone_tp) != 0):
+        parser.error("--backbone-tp > 1 requires --tensor-parallel 1 and --expert-parallel divisible by --backbone-tp")
     if len(devices) != parallel_width:
         parser.error(f"--device expects {parallel_width} entries for "
                      f"--pipeline-parallel {opts.pipeline_parallel} * "
@@ -908,6 +917,8 @@ async def _serve(opts) -> int:
     is_hunyuan_dense = model_type == "hunyuan_v1_dense"
     non_reasoning = is_plamo or is_hunyuan_dense
     is_hy4 = model_type == "hy_v4_flash"
+    if opts.backbone_tp and (is_hy4 or non_reasoning):
+        raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4:
         if (opts.expert_parallel > 1 or opts.tensor_parallel > 1) and not opts.placement:
             raise SystemExit("Hy4-flash の複数 GPU 構成には --placement が必要です")

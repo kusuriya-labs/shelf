@@ -556,7 +556,7 @@ Status launch_program_run(
             program_index < executor.tp_segment_graphs.size();
         if (tp_graph_ready) {
             if (std::getenv("SHELF_TP_GRAPH_DEBUG") != nullptr) {
-                static bool printed = false;
+                static thread_local bool printed = false;
                 if (!printed) {
                     printed = true;
                     std::fprintf(stderr, "[tp-graph] program dispatches=%zu segments=%zu\n",
@@ -2592,6 +2592,17 @@ Status executor_shutdown(Executor& ex) noexcept {
             slot = ::shelf::execution::TpSegmentGraphSlot{};
         }
         cache.slots.clear();
+        for (auto& wslot : cache.whole_slots) {
+            if (!wslot.valid) continue;
+            hipError_t err = hipGraphExecDestroy(wslot.exec);
+            if (first_error.ok() && err != hipSuccess) {
+                first_error = Status::hip_error("hipGraphExecDestroy tp_whole_graph",
+                                                 hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            wslot = ::shelf::execution::TpWholeProgramGraphSlot{};
+        }
+        cache.whole_cursor = 0u;
+        cache.whole_failed = false;
     }
     ex.tp_segment_graphs.clear();
 #endif

@@ -15,9 +15,9 @@ __global__ void attn_q_preprocess(const bf16* input, const bf16* weight, bf16* g
                                   bf16* output, const uint32_t* positions,
                                   const double* freq, uint32_t input_stride,
                                   uint32_t gate_stride, uint32_t output_stride,
-                                  float eps, float factor) {
-    const uint32_t row = blockIdx.x / 24u;
-    const uint32_t head = blockIdx.x % 24u;
+                                  uint32_t q_heads, float eps, float factor) {
+    const uint32_t row = blockIdx.x / q_heads;
+    const uint32_t head = blockIdx.x % q_heads;
     const uint32_t tid = threadIdx.x;
     const bf16* src = input + size_t(row) * input_stride + head * 512u;
     bf16* g = gate + size_t(row) * gate_stride + head * 256u;
@@ -125,7 +125,7 @@ Result<OptimizedLaunchResult> try_launch_attn_q(
     const OptimizedLaunchResult none{OptimizedLaunchKind::NotApplicable};
     static const bool enabled = std::getenv("SHELF_DISABLE_ATTN_Q_FUSION") == nullptr;
     if (!enabled || ctx.value_trace || ctx.layer_override_count || ctx.actual_rows == 0 ||
-        ctx.actual_rows > 16 || ctx.num_prefill_requests || ctx.num_requests > 1 || i == 0 || i + 6 >= end)
+        ctx.actual_rows > 16 || ctx.num_prefill_requests || i == 0 || i + 6 >= end)
         return none;
     const auto& s = p.dispatches[i];
     const auto& n = p.dispatches[i + 1];
@@ -142,13 +142,6 @@ Result<OptimizedLaunchResult> try_launch_attn_q(
         n.input_count != 1 || n.output_count != 1 || r.input_count != 1 || r.output_count != 1 ||
         n.input_slots[0] != s.output_slots[0] || r.input_slots[0] != n.output_slots[0] ||
         att.input_count < 1 || att.input_slots[0] != r.output_slots[0]) return none;
-    uint32_t gdn = 0, attention = 0;
-    for (const auto& d : p.dispatches) {
-        if (d.kernel_id == KernelId::MOE_ROUTER) return none;
-        gdn += d.kernel_id == KernelId::GDN_RECURRENCE;
-        attention += d.kernel_id == KernelId::PAGED_ATTENTION;
-    }
-    if (gdn != 48u || attention != 16u) return none;
     for (size_t j = i + 3; j < p.dispatches.size(); ++j)
         for (uint32_t k = 0; k < p.dispatches[j].input_count; ++k)
             if (p.dispatches[j].input_slots[k] == s.output_slots[0] ||
@@ -156,23 +149,23 @@ Result<OptimizedLaunchResult> try_launch_attn_q(
     PhysicalElementwiseLaunch split{};
     PhysicalRmsNormLaunch norm{};
     PhysicalRopeLaunch rope{};
-    PhysicalKvAppendLaunch append{};
     auto shape = ctx;
     shape.actual_rows = 1;
     shape.actual_outputs = 1;
     auto a = resolve_elementwise_physical(p, s, shape, split);
     auto b = resolve_rmsnorm_physical(p, n, shape, norm);
     auto c = resolve_rope_physical(p, r, shape, rope);
-    auto d = resolve_kv_append_physical(p, i + 5, ctx, append);
-    if (!a.ok() || !b.ok() || !c.ok() || !d.ok() ||
+    const uint32_t q_features = split.features;
+    if (!a.ok() || !b.ok() || !c.ok() ||
         a.value() != PhysicalResolveStatus::Applicable || b.value() != PhysicalResolveStatus::Applicable ||
-        c.value() != PhysicalResolveStatus::Applicable || d.value() != PhysicalResolveStatus::Applicable ||
-        split.profile != ElementwiseProfile::SplitBf16InterleavedHeads || split.features != 6144 ||
+        c.value() != PhysicalResolveStatus::Applicable ||
+        split.profile != ElementwiseProfile::SplitBf16InterleavedHeads ||
+        (q_features != 3072u && q_features != 4096u && q_features != 6144u) ||
         split.aux != 256 || norm.variant != PhysicalRmsNormVariant::Bf16F32PgOnePlus ||
-        norm.group_size != 256 || norm.features != 6144 || norm.workgroup != 64 ||
+        norm.group_size != 256 || norm.features != q_features || norm.workgroup != 64 ||
         rope.variant != PhysicalRopeVariant::F32Bf16Pair || rope.head_dim != 256 ||
-        rope.rotary_dim != 64 || append.variant != PhysicalKvAppendVariant::Bf16 ||
-        append.common.kv_heads != 4 || append.common.head_dim != 256) return none;
+        rope.rotary_dim != 64 || rope.features != q_features || !rope.inv_freq) return none;
+    const uint32_t q_heads = q_features / 256u;
     auto in = resolve_host_value(p, ValueId{s.input_slots[0]}, ctx);
     auto gate = resolve_host_value(p, ValueId{s.output_slots[1]}, ctx);
     auto out = resolve_host_value(p, ValueId{r.output_slots[0]}, ctx);
@@ -189,17 +182,18 @@ Result<OptimizedLaunchResult> try_launch_attn_q(
     const size_t oc = ob->bytes / (size_t(rope.output_row_stride) * 2u);
     if (ic < ctx.actual_rows || gc < ctx.actual_rows || oc < ctx.actual_rows ||
         ic != gc || ic != oc) return none;
-    const size_t isz = ((ic - 1) * split.in0_stride + 12288u) * 2u;
-    const size_t gsz = ((ic - 1) * split.out1_stride + 6144u) * 2u;
-    const size_t osz = ((ic - 1) * rope.output_row_stride + 6144u) * 2u;
+    const size_t isz = ((ic - 1) * split.in0_stride + size_t(q_features) * 2u) * 2u;
+    const size_t gsz = ((ic - 1) * split.out1_stride + q_features) * 2u;
+    const size_t osz = ((ic - 1) * rope.output_row_stride + q_features) * 2u;
     if (!disjoint(split.in0, isz, split.out1, gsz) ||
         !disjoint(split.in0, isz, rope.output, osz) ||
         !disjoint(split.out1, gsz, rope.output, osz)) return none;
-    attn_q_preprocess<<<ctx.actual_rows * 24u, 64, 0, stream>>>(
+    attn_q_preprocess<<<ctx.actual_rows * q_heads, 64, 0, stream>>>(
         reinterpret_cast<const bf16*>(split.in0), reinterpret_cast<const bf16*>(norm.weight),
         reinterpret_cast<bf16*>(split.out1), reinterpret_cast<bf16*>(rope.output),
         reinterpret_cast<const uint32_t*>(rope.positions), reinterpret_cast<const double*>(rope.inv_freq),
-        split.in0_stride, split.out1_stride, rope.output_row_stride, norm.eps, rope.attention_factor);
+        split.in0_stride, split.out1_stride, rope.output_row_stride, q_heads, norm.eps,
+        rope.attention_factor);
     const auto err = hipGetLastError();
     if (err != hipSuccess) return Status::hip_error("attention q preprocessing", hipGetErrorString(err), __FILE__, __LINE__);
     record_physical_launch(1);

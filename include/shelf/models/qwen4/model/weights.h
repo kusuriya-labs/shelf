@@ -272,6 +272,8 @@ struct Qwen4LoadOptions {
     // replicated. Zero means "same as tp_size / tp_rank".
     std::uint32_t backbone_tp_size = 0;
     std::uint32_t backbone_tp_rank = 0;
+    std::uint32_t lm_head_tp_size = 0;
+    std::uint32_t lm_head_tp_rank = 0;
     bool verify_quantized_payload_crc = false;
     // Text-only is the first target. MTP and Vision are not loaded by this path.
     bool load_mtp = false;

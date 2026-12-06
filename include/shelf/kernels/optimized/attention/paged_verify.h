@@ -7,7 +7,9 @@ inline constexpr uint32_t kPagedVerifySplits = 64u;
 inline constexpr uint32_t kPagedVerifyPartialFloats = 258u;
 
 inline bool paged_verify_geometry(const PagedAttentionCommonArgs& a) {
-    return a.rows >= 2u && a.rows <= 16u && a.q_heads == 24u && (a.kv_heads == 4u || a.kv_heads == 2u) &&
+    const bool heads_ok = (a.q_heads == 24u && (a.kv_heads == 4u || a.kv_heads == 2u)) ||
+                          (a.q_heads == 12u && a.kv_heads == 1u);
+    return a.rows >= 2u && a.rows <= 16u && heads_ok &&
            a.head_dim == 256u && a.page_tokens == 16u && a.output_dtype == PagedAttentionOutputDType::F32 &&
            a.tree_anc_offsets == nullptr && a.tree_anc_positions == nullptr && a.block_mask == nullptr;
 }

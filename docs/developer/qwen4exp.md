@@ -23,12 +23,11 @@ rank0 へ追加で load する（[mtp.md](mtp.md)）。QSA / PLE を持つため
 `--expert-parallel` で expert ID を分割でき、`--tensor-parallel` が各 expert の
 matrix 軸（gate/up は N、down は K）を分割する。TP と EP の積が device 数になる。
 
-`--pipeline-parallel` にも対応する。各 stage は担当地の層だけをロードし、
+`--pipeline-parallel` にも対応する。各 stage は担当する層だけをロードし、
 embedding は先頭、final mixer と lm_head は末尾の stage が持つ。stage 間では
 HyperConnection の stream 全体（`hc_count * hidden_size`）を bf16 で受け渡す。
 routed expert は EP で expert ID を分割し、TP が各 expert の matrix 軸を分割する。
-backbone は TP で分割する。shared expert は replicated で、TP rank 0 だけが
-combine に寄与する。EP=1 では全 expert を複製して TP で matrix を分ける。
+backbone は TP で分割する。shared expert の重みは複製し、計算を担当する rank は EP と TP の構成に応じて決まる。EP=1 では全 expert を複製して TP で matrix を分ける。
 PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce を行う。
 
 ## 2. 重みの形式とロード
@@ -134,10 +133,20 @@ EP 軸だけで分割し、backbone / shared expert は EP group の TP reduce �
 
 - routed expert は gate/up の N と down の K を TP 分割し、MoE combine の後に
   TP reduce する。EP>1 では続けて EP reduce する。
-- axes overlap（EP>1, TP=1）では routed と shared を 1 個の combine にまとめ、
-  EP group で 1 回だけ reduce する。
-- shared expert は replicated で、backbone TP rank 0 だけが寄与し、他 rank は 0 を足す。
-  shared expert の combine は overlap 以外では TP reduce にだけ参加する。
+- `ep_size == 4 && expert_tp_size == 1`（EP=4 単独 / `--backbone-tp 2` ハイブリッド）では
+  routed と shared を 1 個の `MoeCombineNode`（`ep_combine = 1`, `tp_combine = 0`）にまとめ、
+  EP group で 1 回だけ reduce して直後の `HYPER_APPLY` と融合する。
+- `ep_size == 4 && expert_tp_size == 1` では `shared_expert` を層ごとに単一オーナー
+  （trunk は `layer_idx % ep_size == ep_rank`、MTP は `ep_rank == 0`）のみが計算し、
+  非オーナーは `shared_expert` の 6 dispatch を完全に省略する。それ以外の構成では
+  backbone TP rank 0 だけが寄与する。
+- EP=4・expert TP=1 の語彙分割では、backbone の並列度にかかわらず、各 rank が `lm_head` の語彙行を 1/4 ずつ持つ。
+  共有埋め込みを使わず、語彙数を 4 等分できることが前提となる。EXL3 はさらにローカル語彙数が 128 の倍数、
+  EXL3 と INT8 W32 は入力幅が 128 の倍数でパディングがない場合に分割する。条件を満たさないヘッドは複製する。
+  制約なしの greedy 生成では各 rank の最大値と ID を交換し、全語彙の出力要求では全区間を結合する。
+- `--backbone-tp 2` 指定時（`ep_size == 4, tp_size == 1` かつ head 数が 2 で割り切れる場合）は
+  PCIe スイッチ内ペア（`[0,1]` / `[2,3]`）の `tp_barrier`（attention / GDN）と
+  4 GPU 全体の `ep_barrier`（MoE / `lm_head`）の 2 系統バリアを使用する。
 - attention / GDN は local head / feature 幅で lower し、`o_proj` / `out_proj` の
   後に `tp_combine` する。
 - hyper-connection、router、embedding は replicated。

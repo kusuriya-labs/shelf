@@ -17,6 +17,8 @@ struct GdnSpecHistoryDeviceView {
 
     uint64_t conv_row_stride = 0u;
     uint64_t recurrent_row_stride = 0u;
+    bool operator==(const GdnSpecHistoryDeviceView&) const noexcept = default;
+
 };
 
 struct GdnCompactLogDeviceView {
@@ -32,6 +34,8 @@ struct GdnCompactLogDeviceView {
     // replayed from this log afterwards (commit_gdn_compact_log).
     uint32_t defer_state_store = 0u;
     uint32_t force_tree_chunk = 0u;
+    bool operator==(const GdnCompactLogDeviceView&) const noexcept = default;
+
 };
 
 struct QsaSpecHistoryDeviceView {
@@ -44,6 +48,8 @@ struct QsaSpecHistoryDeviceView {
     uint64_t partial_state_stride = 0u;
     uint64_t count_state_stride = 0u;
     uint64_t journal_state_stride = 0u;
+    bool operator==(const QsaSpecHistoryDeviceView&) const noexcept = default;
+
 };
 
 struct QsaSpecReplayDeviceView {
@@ -51,6 +57,8 @@ struct QsaSpecReplayDeviceView {
     const uint32_t* positions = nullptr;
     uint32_t rows = 0u;
     uint32_t slot = 0u;
+    bool operator==(const QsaSpecReplayDeviceView&) const noexcept = default;
+
 };
 
 struct PleConvSpecHistoryDeviceView {
@@ -59,6 +67,8 @@ struct PleConvSpecHistoryDeviceView {
     uint32_t rows = 0u;
 
     uint64_t state_stride = 0u;
+    bool operator==(const PleConvSpecHistoryDeviceView&) const noexcept = default;
+
 };
 
 struct SpecDecodeContext {

@@ -11,6 +11,7 @@ struct TpSumResidualArgs {
     const void* own = nullptr;
     const void* const* peers = nullptr;
     uint32_t peer_count = 0;
+    uint32_t self_rank = 0;
     const void* residual = nullptr;
     uint64_t rows = 0;
     uint32_t features = 0;
@@ -24,6 +25,7 @@ struct TpSumHyperApplyArgs {
     const void* own = nullptr;
     const void* const* peers = nullptr;
     uint32_t peer_count = 0;
+    uint32_t self_rank = 0;
     const void* raw = nullptr;
     const void* injection = nullptr;
     uint64_t rows = 0;

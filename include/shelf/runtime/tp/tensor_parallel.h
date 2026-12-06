@@ -86,6 +86,8 @@ struct TpRankRuntimeConfig {
     std::uint32_t tp_rank = 0;
     std::uint32_t ep_size = 1;
     std::uint32_t ep_rank = 0;
+    std::uint32_t backbone_tp_size = 0;
+    std::uint32_t backbone_tp_rank = 0;
     bool ep_enabled = false;
     ExpertPartitionMode expert_partition = ExpertPartitionMode::Replicated;
     int device_id = 0;
@@ -201,6 +203,7 @@ struct TpCoordinatorConfig {
     std::uint32_t pipeline_rank = 0;
     std::uint32_t tensor_parallel = 0;
     std::uint32_t expert_parallel = 1;
+    std::uint32_t backbone_tp_size = 0;
     std::uint32_t max_batch_rows = 0;
     std::uint32_t max_scheduled_requests = 0;
     std::uint32_t max_scheduled_output_rows = 0;
@@ -320,8 +323,8 @@ private:
     // varies. Every rank reaches an EP barrier exactly once per collective.
     std::vector<ReduceGroup> ep_groups_;
     bool explicit_ep_ = false;
-    // EP>1 and TP==1: the EP group is also the backbone's TP group.
     bool axes_overlap_ = false;
+    std::uint32_t backbone_tp_size_ = 0;
     std::vector<std::unique_ptr<Worker>> workers_;
     std::vector<MirrorRankPools> mirror_ranks_;
     SequenceMirrorMap mirrors_;

@@ -230,6 +230,8 @@ const std::vector<const ModelDescriptor*>& registered_model_descriptors();
 
 Result<const ModelDescriptor*> find_model_descriptor(const std::string& model_dir);
 
+Status validate_backbone_tp(const std::string& model_dir, std::uint32_t degree);
+
 Result<ModelProbeResult> probe_model(const std::string& model_dir);
 
 Result<std::unique_ptr<IModelInstance>> load_model_instance(

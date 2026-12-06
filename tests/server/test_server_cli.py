@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import tempfile
 import site
 import sys
 from pathlib import Path
@@ -31,6 +33,15 @@ def value_of(argv: list[str], flag: str) -> str | None:
 
 def main() -> int:
     checker = Checker("server-cli")
+    with tempfile.TemporaryDirectory() as model_dir:
+        (Path(model_dir) / "config.json").write_text('{"model_type":"hy_v4_flash"}')
+        auto_hy4 = shelf_server.parse_args(["--model-dir", model_dir, "--backbone-tp", "1"])
+        try:
+            asyncio.run(shelf_server._serve(auto_hy4))
+        except SystemExit as error:
+            checker.check("auto-hy4-backbone-rejected", "--backbone-tp" in str(error), str(error))
+        else:
+            checker.check("auto-hy4-backbone-rejected", False, "accepted --backbone-tp")
     opts = shelf_server.parse_args([
         "--model-dir", "models/unused",
         "--device", "0",

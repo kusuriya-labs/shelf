@@ -5,6 +5,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -30,6 +31,28 @@ extern "C" hipError_t __real_hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigne
 extern "C" hipError_t __wrap_hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags) {
     if (fail_wait && --fail_wait == 0) return hipErrorInvalidValue;
     return __real_hipStreamWaitEvent(stream, event, flags);
+}
+
+static bool track_graph_slots = false;
+static uint32_t* graph_slots = nullptr;
+static bool fail_graph_alloc = false;
+static unsigned fail_graph_mapping = 0;
+extern "C" hipError_t __real_hipHostMalloc(void**, size_t, unsigned);
+extern "C" hipError_t __wrap_hipHostMalloc(void** ptr, size_t bytes, unsigned flags) {
+    if (fail_graph_alloc && (flags & hipHostMallocCoherent) && (flags & hipHostMallocMapped)) {
+        fail_graph_alloc = false;
+        return hipErrorOutOfMemory;
+    }
+    const auto error = __real_hipHostMalloc(ptr, bytes, flags);
+    if (error == hipSuccess && track_graph_slots && (flags & hipHostMallocCoherent) &&
+        (flags & hipHostMallocMapped))
+        graph_slots = static_cast<uint32_t*>(*ptr);
+    return error;
+}
+extern "C" hipError_t __real_hipHostGetDevicePointer(void**, void*, unsigned);
+extern "C" hipError_t __wrap_hipHostGetDevicePointer(void** dst, void* src, unsigned flags) {
+    if (fail_graph_mapping && --fail_graph_mapping == 0u) return hipErrorInvalidValue;
+    return __real_hipHostGetDevicePointer(dst, src, flags);
 }
 
 static float bf16_to_f32_host(std::uint16_t v) {
@@ -111,7 +134,8 @@ static void destroy_pair(int device, void*& buffer, hipStream_t& stream,
 static void run_case(TpTransport* transport, void* buffer_a, hipStream_t stream_a,
                      hipEvent_t ready_a, void* buffer_b, hipStream_t stream_b,
                      hipEvent_t ready_b, std::uint64_t rows, std::uint32_t features,
-                     ValueDType dtype, const std::string& tag, std::uint32_t row_stride = 0) {
+                     ValueDType dtype, const std::string& tag, std::uint32_t row_stride = 0,
+                     bool graph_sum = false) {
     const std::size_t elem = dtype == ValueDType::F32 ? 4u : 2u;
     const std::size_t stride = row_stride == 0 ? features : row_stride;
     const std::size_t bytes = static_cast<std::size_t>(rows) * stride * elem;
@@ -174,7 +198,14 @@ static void run_case(TpTransport* transport, void* buffer_a, hipStream_t stream_
     const std::string case_tag = tag + " rows=" + std::to_string(rows) +
                                  " features=" + std::to_string(features) +
                                  " stride=" + std::to_string(stride);
-    Status st = transport->sum_hidden(invocation);
+    Status st = Status::make_ok();
+    if (graph_sum) {
+        for (int r = 0; r < 2 && st.ok(); ++r)
+            st = transport->record_graph_sum(r, 0u, 0u, targets[r], streams[r], false);
+        if (!st.ok()) transport->abort_graph_waits();
+    } else {
+        st = transport->sum_hidden(invocation);
+    }
     check(st.ok(), case_tag + " sum_hidden: " + st.message());
     if (!st.ok()) return;
 
@@ -366,7 +397,9 @@ int main() {
     if (!make_pair(0, buffer_a, stream_a, ready_a, kMaxBytes)) return 1;
     if (!make_pair(1, buffer_b, stream_b, ready_b, kMaxBytes)) return 1;
 
+    track_graph_slots = true;
     const Status verify_status = transport->verify();
+    track_graph_slots = false;
     const bool peer_usable = verify_status.ok();
     if (peer_usable) {
         const Status reserve_status = transport->reserve(kMaxBytes);
@@ -409,6 +442,43 @@ int main() {
              9, kFeatures, ValueDType::F32, "host-mediated");
     run_case(&host_transport, buffer_a, stream_a, ready_a, buffer_b, stream_b, ready_b,
              17, kFeatures, ValueDType::BF16, "host-mediated padded", kFeatures + 64);
+
+    if (transport->supports_graph_capture()) {
+        for (bool partial_mapping : {false, true}) {
+            auto peer = shelf::runtime::HipPeerTpTransport::create(
+                devices, shelf::runtime::TpCombineBackend::StreamSignal);
+            check(peer.ok(), "create peer transport for graph allocation failure");
+            if (!peer.ok()) continue;
+            fail_graph_alloc = !partial_mapping;
+            fail_graph_mapping = partial_mapping ? 2u : 0u;
+            const Status fallback = peer.value()->verify();
+            check(!fail_graph_alloc && fail_graph_mapping == 0u, "graph fault was injected");
+            check(fallback.ok() && !peer.value()->supports_graph_capture(),
+                  "failed graph allocation preserves split transport");
+            if (fallback.ok())
+                run_case(peer.value().get(), buffer_a, stream_a, ready_a, buffer_b, stream_b,
+                         ready_b, 1u, 5120u, ValueDType::BF16, "graph allocation fallback");
+        }
+        check(graph_slots != nullptr, "mapped graph signal slots are available");
+        if (graph_slots != nullptr) {
+            for (unsigned rank = 0u; rank < 2u; ++rank)
+                std::atomic_ref<uint32_t>(graph_slots[rank]).store(UINT32_MAX - 1u, std::memory_order_release);
+        }
+        for (unsigned repeat = 0; repeat < 3u; ++repeat) {
+            run_case(transport, static_cast<uint16_t*>(buffer_a) + 1u, stream_a, ready_a,
+                     static_cast<uint16_t*>(buffer_b) + 1u, stream_b, ready_b,
+                     13u + repeat, 5119u, ValueDType::BF16, "graph unaligned", 0u, true);
+            if (graph_slots != nullptr) {
+                for (unsigned rank = 0u; rank < 2u; ++rank)
+                    check(std::atomic_ref<uint32_t>(graph_slots[rank]).load(std::memory_order_acquire) ==
+                              UINT32_MAX + repeat, "graph epoch advances through rollover");
+            }
+        }
+        check(transport->record_graph_barrier(0, 1u, stream_a).ok(), "enqueue one rank");
+        transport->abort_graph_waits();
+        auto scope = shelf::gpu::ScopedDevice::create(0);
+        check(scope.ok() && hipStreamSynchronize(stream_a) == hipSuccess, "abort releases GPU wait");
+    }
 
     destroy_pair(0, buffer_a, stream_a, ready_a);
     destroy_pair(1, buffer_b, stream_b, ready_b);

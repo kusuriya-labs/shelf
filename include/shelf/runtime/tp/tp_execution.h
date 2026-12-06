@@ -160,6 +160,41 @@ public:
         return {};
     }
 
+    virtual void abort_graph_waits() noexcept {}
+
+    virtual bool supports_graph_capture() const noexcept { return false; }
+
+    virtual uint32_t graph_max_barriers() const noexcept { return 0u; }
+
+    virtual uint64_t graph_buffer_generation() const noexcept { return 0u; }
+
+    virtual Status record_graph_sum(int rank, uint32_t barrier_idx, uint32_t parity,
+                                    const TpSumTarget& target, hipStream_t stream,
+                                    bool peer_written) {
+        (void)rank;
+        (void)barrier_idx;
+        (void)parity;
+        (void)target;
+        (void)stream;
+        (void)peer_written;
+        return Status::unsupported("graph sum is not supported", __FILE__, __LINE__);
+    }
+
+    virtual Status record_graph_argmax(int rank, uint32_t barrier_idx,
+                                       const TpArgmaxInvocation& invocation) {
+        (void)rank;
+        (void)barrier_idx;
+        (void)invocation;
+        return Status::unsupported("graph argmax is not supported", __FILE__, __LINE__);
+    }
+
+    virtual Status record_graph_barrier(int rank, uint32_t barrier_idx, hipStream_t stream) {
+        (void)rank;
+        (void)barrier_idx;
+        (void)stream;
+        return Status::unsupported("graph barrier is not supported", __FILE__, __LINE__);
+    }
+
 protected:
     TpTransport() = default;
 };
@@ -170,6 +205,8 @@ public:
     virtual void abort(const Status&) noexcept {}
 
     virtual Result<bool> agree_on_megakernel(bool) { return false; }
+
+    virtual Result<bool> agree_on_continuous_graph(bool) { return false; }
 
     virtual Status arrive(int rank, const TpSumTarget& target, hipStream_t stream,
                           bool peer_written) = 0;
@@ -201,6 +238,41 @@ public:
     virtual TpFineGrainedP2PView fine_grained_p2p_view(int rank) const noexcept {
         (void)rank;
         return {};
+    }
+
+    virtual bool supports_graph_capture() const noexcept { return false; }
+
+    virtual std::size_t graph_inbox_capacity() const noexcept { return 0u; }
+
+    virtual uint32_t graph_max_barriers() const noexcept { return 0u; }
+
+    virtual uint64_t graph_buffer_generation() const noexcept { return 0u; }
+
+    virtual Status record_graph_sum(int rank, uint32_t barrier_idx, uint32_t parity,
+                                    const TpSumTarget& target, hipStream_t stream,
+                                    bool peer_written) {
+        (void)rank;
+        (void)barrier_idx;
+        (void)parity;
+        (void)target;
+        (void)stream;
+        (void)peer_written;
+        return Status::unsupported("graph sum is not supported", __FILE__, __LINE__);
+    }
+
+    virtual Status record_graph_argmax(int rank, uint32_t barrier_idx,
+                                       const TpArgmaxInvocation& invocation) {
+        (void)rank;
+        (void)barrier_idx;
+        (void)invocation;
+        return Status::unsupported("graph argmax is not supported", __FILE__, __LINE__);
+    }
+
+    virtual Status record_graph_barrier(int rank, uint32_t barrier_idx, hipStream_t stream) {
+        (void)rank;
+        (void)barrier_idx;
+        (void)stream;
+        return Status::unsupported("graph barrier is not supported", __FILE__, __LINE__);
     }
 };
 

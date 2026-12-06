@@ -57,6 +57,8 @@ def run(ids, mode, logits_path=None):
             vocab = int(metadata["LOGITS_VOCAB"])
             steps = [int(x) for x in metadata["LOGITS_STEP_ROWS"].split(",")]
             raw = np.memmap(logits_path, dtype=np.float32, mode="r").reshape(-1, vocab)
+            if raw.shape[0] != len(tokens) or sum(steps) != len(tokens):
+                raise AssertionError("logit dump must have one vocabulary row per generated token")
             offsets = np.cumsum([0] + steps[:-1])
             prefill_chunks = int(next(line.split("=", 1)[1] for line in proc.stdout.splitlines()
                                       if line.startswith("PREFILL_CHUNKS=")))

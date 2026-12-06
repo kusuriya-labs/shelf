@@ -23,6 +23,7 @@ public:
     Status abort_status() const noexcept;
 
     Result<bool> agree_on_megakernel(bool eligible) override;
+    Result<bool> agree_on_continuous_graph(bool eligible) override;
     Status arrive(int rank, const TpSumTarget& target, hipStream_t stream,
                     bool peer_written) override;
     bool supports_combine_fusion() const noexcept override;
@@ -32,6 +33,16 @@ public:
     Status argmax_reduce(int rank, const TpArgmaxInvocation& invocation) override;
     TpFineGrainedP2PView fine_grained_p2p_view(int rank) const noexcept override;
     Status reserve(std::size_t bytes) override;
+    bool supports_graph_capture() const noexcept override;
+    std::size_t graph_inbox_capacity() const noexcept override;
+    uint32_t graph_max_barriers() const noexcept override;
+    uint64_t graph_buffer_generation() const noexcept override;
+    Status record_graph_sum(int rank, uint32_t barrier_idx, uint32_t parity,
+                            const TpSumTarget& target, hipStream_t stream,
+                            bool peer_written) override;
+    Status record_graph_argmax(int rank, uint32_t barrier_idx,
+                               const TpArgmaxInvocation& invocation) override;
+    Status record_graph_barrier(int rank, uint32_t barrier_idx, hipStream_t stream) override;
 
 private:
     int rank_count_;

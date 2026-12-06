@@ -19,7 +19,10 @@
 #include <shelf/runtime/prefix_cache.h>
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <cstdio>
+#include <filesystem>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -125,7 +128,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
 
     const state::GdnStatePoolLayout gdn_layout = rank->gdn_layout();
 
-    if (config.load_private_weights && config.tp_rank == 0u) {
+    if (config.load_private_weights && config.tp_rank == 0u && config.ep_rank == 0u) {
         Status private_status = config.load_private_weights(
             arena, config.stream, rank->private_lm_head_,
             rank->private_embed_tokens_);
@@ -240,7 +243,8 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             ? rank->rank_model()->lm_head()
             : nullptr;
         std::size_t tp_proposal_bytes = 0u;
-        if (config.tp_size > 1u && rank_head != nullptr &&
+        const bool is_rank0 = config.tp_rank == 0u && config.ep_rank == 0u;
+        if ((config.tp_size > 1u || config.ep_size > 1u) && rank_head != nullptr &&
             rank_head->partition.has_value()) {
             const std::size_t block_size =
                 config.drafter_config->block_size == 0u ? 1u
@@ -255,12 +259,12 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
             tp_proposal_bytes = dflash2::proposal_shard_bytes(
                 *rank_head, proposal_rows, static_cast<uint32_t>(rank_head->rows),
                 static_cast<uint32_t>(config.drafter_config->selector_top_k));
-            if (config.tp_rank != 0u) {
+            if (!is_rank0) {
                 tp_proposal_bytes += dflash2::proposal_peer_bytes(
                     proposal_rows, static_cast<uint32_t>(config.drafter_config->hidden_size));
             } else {
                 tp_proposal_bytes += dflash2::proposal_leader_bytes(
-                    config.tp_size, proposal_rows,
+                    rank_head->partition->count, proposal_rows,
                     static_cast<uint32_t>(config.drafter_config->selector_top_k));
             }
         }
@@ -278,9 +282,10 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
                      gpu::format_gib(tp_proposal_bytes).c_str());
     }
     if (config.mtp_batch.enabled && config.mtp_batch.max_requests != 0u) {
+        const std::uint32_t world_rank = config.ep_rank * config.tp_size + config.tp_rank;
         const std::size_t batch_bytes = config.mtp_reserve(
             *rank->rank_model(), rank->rank_model()->mtp_draft_geometry(), config.mtp_batch,
-            gdn_layout, config.tp_rank);
+            gdn_layout, world_rank);
         reserved += batch_bytes;
         plan.draft_runtime += batch_bytes;
         plan.draft_runtime_mtp += batch_bytes;
@@ -446,17 +451,50 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
     const std::uint32_t tp_size = config.tensor_parallel == 0u
         ? static_cast<std::uint32_t>(devices_.size())
         : config.tensor_parallel;
-    // TP and EP are independent axes. EP=1 keeps every expert on every TP rank and lets TP
-    // split each expert's matrix; EP>1 first splits the expert IDs, then TP splits each local
-    // expert's matrix inside the EP group.
     const bool explicit_ep = config.expert_parallel > 1u;
     const std::uint32_t ep_size = config.expert_parallel;
+    const std::uint32_t backbone_tp_size = config.backbone_tp_size;
+    if (backbone_tp_size != 0u && backbone_tp_size != 1u &&
+        backbone_tp_size != 2u) {
+        return Status::invalid_argument("backbone_tp_size must be 0, 1 or 2",
+                                        __FILE__, __LINE__);
+    }
+    if (backbone_tp_size > 1u &&
+        (!explicit_ep || tp_size != 1u || (ep_size % backbone_tp_size) != 0u)) {
+        return Status::invalid_argument(
+            "backbone_tp_size > 1 requires expert_parallel > 1, tensor_parallel == 1, and expert_parallel divisible by backbone_tp_size",
+            __FILE__, __LINE__);
+    }
+    const bool hybrid_backbone_tp =
+        explicit_ep && tp_size == 1u && backbone_tp_size > 1u && backbone_tp_size < ep_size;
     const std::size_t expected_devices = static_cast<std::size_t>(ep_size) * tp_size;
     if (devices_.empty() || tp_size == 0u || ep_size == 0u ||
         devices_.size() != expected_devices) {
         return Status::invalid_argument(
             "tp coordinator device count does not match tensor_parallel * expert_parallel",
             __FILE__, __LINE__);
+    }
+    if (hybrid_backbone_tp && backbone_tp_size == 2u && devices_.size() == 4u) {
+        std::array<std::filesystem::path, 4> paths;
+        for (std::size_t r = 0; r < paths.size(); ++r) {
+            char bdf[32]{};
+            const auto err = hipDeviceGetPCIBusId(bdf, sizeof(bdf), devices_[r]);
+            if (err != hipSuccess)
+                return Status::hip_error("backbone TP PCI bus ID", hipGetErrorString(err), __FILE__, __LINE__);
+            std::error_code ec;
+            paths[r] = std::filesystem::canonical(std::filesystem::path("/sys/bus/pci/devices") / bdf, ec);
+            if (ec)
+                return Status::unsupported("cannot verify PCI topology for backbone TP pairs", __FILE__, __LINE__);
+        }
+        auto shared_depth = [&](std::size_t a, std::size_t b) {
+            auto prefix = std::mismatch(paths[a].begin(), paths[a].end(), paths[b].begin(), paths[b].end());
+            return std::distance(paths[a].begin(), prefix.first);
+        };
+        for (std::size_t r = 0; r < paths.size(); ++r) {
+            const auto paired = shared_depth(r, r ^ 1u);
+            if (paired < std::max(shared_depth(r, r ^ 2u), shared_depth(r, r ^ 3u)))
+                return Status::unsupported("backbone TP device pairs cross PCIe switches; reorder --device", __FILE__, __LINE__);
+        }
     }
     if (config.memory == nullptr) {
         return Status::invalid_argument(
@@ -495,6 +533,9 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.tp_rank = static_cast<std::uint32_t>(r % tp_size);
         rank_config.ep_size = ep_size;
         rank_config.ep_rank = static_cast<std::uint32_t>(r / tp_size);
+        rank_config.backbone_tp_size = backbone_tp_size;
+        rank_config.backbone_tp_rank =
+            backbone_tp_size > 1u ? static_cast<std::uint32_t>(r % backbone_tp_size) : 0u;
         rank_config.ep_enabled = explicit_ep;
         rank_config.expert_partition = explicit_ep
             ? ExpertPartitionMode::AcrossEP
@@ -592,10 +633,25 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         return group;
     };
 
-    for (std::uint32_t e = 0; e < topology_->shape().ep; ++e) {
-        auto group = make_group(topology_->tp_group(0u, e));
-        if (!group.ok()) return group.status();
-        tp_groups_.push_back(group.release());
+    if (hybrid_backbone_tp) {
+        const std::uint32_t num_pairs = ep_size / backbone_tp_size;
+        tp_groups_.reserve(num_pairs);
+        for (std::uint32_t g = 0u; g < num_pairs; ++g) {
+            RankGroup rg;
+            rg.ranks.reserve(backbone_tp_size);
+            for (std::uint32_t k = 0u; k < backbone_tp_size; ++k) {
+                rg.ranks.push_back(g * backbone_tp_size + k);
+            }
+            auto group = make_group(rg);
+            if (!group.ok()) return group.status();
+            tp_groups_.push_back(group.release());
+        }
+    } else {
+        for (std::uint32_t e = 0; e < topology_->shape().ep; ++e) {
+            auto group = make_group(topology_->tp_group(0u, e));
+            if (!group.ok()) return group.status();
+            tp_groups_.push_back(group.release());
+        }
     }
     if (explicit_ep) {
         ep_groups_.reserve(topology_->shape().tp);
@@ -606,8 +662,9 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         }
     }
 
+    backbone_tp_size_ = hybrid_backbone_tp ? backbone_tp_size : 0u;
     axes_overlap_ = explicit_ep && topology_->shape().tp == 1u &&
-                    topology_->shape().ep > 1u;
+                    topology_->shape().ep > 1u && !hybrid_backbone_tp;
     const bool collective_tp_custom_decode = std::all_of(
         ranks_.begin(), ranks_.end(), [](const auto& rank) {
             return rank->executor().config.custom_decode.tp_whole_program_dispatch != nullptr;
@@ -620,7 +677,12 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
             executor.config.custom_decode.verify_draft_cap = 0u;
             executor.config.custom_decode.prefer_full_prefill_without_prefix_cache = false;
         }
-        if (axes_overlap_) {
+        if (hybrid_backbone_tp) {
+            executor.tp_barrier = tp_groups_[r / backbone_tp_size].barrier.get();
+            executor.tp_rank = static_cast<int>(r % backbone_tp_size);
+            executor.ep_barrier = ep_groups_.front().barrier.get();
+            executor.ep_rank = static_cast<int>(r);
+        } else if (axes_overlap_) {
             auto* barrier = ep_groups_[coord.tp].barrier.get();
             executor.tp_barrier = barrier;
             executor.tp_rank = static_cast<int>(coord.ep);
@@ -829,7 +891,12 @@ Status TpCoordinator::attach_aux_executor(Executor& executor, std::uint32_t rank
                                         __LINE__);
     }
     const ParallelCoord coord = topology_->coord(rank);
-    if (axes_overlap_) {
+    if (backbone_tp_size_ > 1u) {
+        executor.tp_barrier = tp_groups_[rank / backbone_tp_size_].barrier.get();
+        executor.tp_rank = static_cast<int>(rank % backbone_tp_size_);
+        executor.ep_barrier = ep_groups_.front().barrier.get();
+        executor.ep_rank = static_cast<int>(rank);
+    } else if (axes_overlap_) {
         auto* barrier = ep_groups_[coord.tp].barrier.get();
         executor.tp_barrier = barrier;
         executor.tp_rank = static_cast<int>(coord.ep);
@@ -846,12 +913,23 @@ Status TpCoordinator::attach_aux_executor(Executor& executor, std::uint32_t rank
     }
     uint32_t argmax_rows = 0u;
     const std::size_t reserve_bytes = tp_inbox_bytes(executor, argmax_rows);
-    if (reserve_bytes != 0 && executor.tp_barrier != nullptr) {
-        Status st = executor.tp_barrier->reserve(reserve_bytes);
-        if (st.ok() && argmax_rows) st = executor.tp_barrier->reserve_argmax(argmax_rows);
+    auto reserve_group = [&](::shelf::runtime::TpBarrierHook* hook) -> Status {
+        if (hook == nullptr) return Status::make_ok();
+        if (reserve_bytes != 0) {
+            Status st = hook->reserve(reserve_bytes);
+            if (!st.ok()) return st;
+        }
+        if (argmax_rows != 0u) {
+            Status st = hook->reserve_argmax(argmax_rows);
+            if (!st.ok()) return st;
+        }
+        return Status::make_ok();
+    };
+    if (reserve_bytes != 0 || argmax_rows != 0u) {
+        Status st = reserve_group(executor.tp_barrier);
         if (!st.ok()) return st;
-        if (executor.ep_barrier != nullptr && executor.ep_barrier != executor.tp_barrier) {
-            st = executor.ep_barrier->reserve(reserve_bytes);
+        if (executor.ep_barrier != executor.tp_barrier) {
+            st = reserve_group(executor.ep_barrier);
             if (!st.ok()) return st;
         }
     }
@@ -880,12 +958,14 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
         return Status::unsupported(
             "tp speculative verify requires per-rank options", __FILE__, __LINE__);
     }
-    const auto* aborted_barrier = explicit_ep_ ? ep_groups_.front().barrier.get()
-                                               : tp_groups_.front().barrier.get();
-    if (aborted_barrier != nullptr && aborted_barrier->aborted()) {
-        const Status reason = aborted_barrier->abort_status();
-        if (!reason.ok()) return reason;
-        return Status::invalid_state("tp barrier group is aborted", __FILE__, __LINE__);
+    for (const auto* groups : {&tp_groups_, &ep_groups_}) {
+        for (const auto& group : *groups) {
+            if (group.barrier != nullptr && group.barrier->aborted()) {
+                const Status reason = group.barrier->abort_status();
+                if (!reason.ok()) return reason;
+                return Status::invalid_state("tp barrier group is aborted", __FILE__, __LINE__);
+            }
+        }
     }
     const Status sync_st = sync_mirror_state(batch);
     if (!sync_st.ok()) return sync_st;
@@ -985,12 +1065,14 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute_aux(
         return Status::unsupported("tp execution requires host token ids", __FILE__,
                                    __LINE__);
     }
-    const auto* aborted_barrier = explicit_ep_ ? ep_groups_.front().barrier.get()
-                                               : tp_groups_.front().barrier.get();
-    if (aborted_barrier != nullptr && aborted_barrier->aborted()) {
-        const Status reason = aborted_barrier->abort_status();
-        if (!reason.ok()) return reason;
-        return Status::invalid_state("tp barrier group is aborted", __FILE__, __LINE__);
+    for (const auto* groups : {&tp_groups_, &ep_groups_}) {
+        for (const auto& group : *groups) {
+            if (group.barrier != nullptr && group.barrier->aborted()) {
+                const Status reason = group.barrier->abort_status();
+                if (!reason.ok()) return reason;
+                return Status::invalid_state("tp barrier group is aborted", __FILE__, __LINE__);
+            }
+        }
     }
 
     const std::size_t rank_count = ranks_.size();
@@ -1044,6 +1126,14 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute_aux(
 
 Status TpCoordinator::draft_sum(const shelf::runtime::TpSumTarget& target,
                                 hipStream_t stream, int rank) {
+    if (backbone_tp_size_ > 1u) {
+        auto* barrier = tp_groups_[static_cast<std::size_t>(rank) / backbone_tp_size_].barrier.get();
+        if (barrier == nullptr) {
+            return Status::invalid_state("tp barrier group missing", __FILE__, __LINE__);
+        }
+        return barrier->arrive(static_cast<int>(static_cast<std::size_t>(rank) % backbone_tp_size_),
+                               target, stream, false);
+    }
     const ParallelCoord coord = topology_->coord(static_cast<std::uint32_t>(rank));
     const std::size_t group_index = explicit_ep_ ? coord.ep : 0u;
     const int local_rank = static_cast<int>(axes_overlap_ ? coord.ep : coord.tp);

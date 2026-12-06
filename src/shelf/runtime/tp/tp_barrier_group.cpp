@@ -83,6 +83,7 @@ Status TpBarrierGroup::shutdown() {
 void TpBarrierGroup::abort(const Status& reason) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     if (aborted_) return;
+    if (transport_ != nullptr) transport_->abort_graph_waits();
     aborted_ = true;
     abort_status_ = reason;
     arrived_ = 0;
@@ -116,6 +117,10 @@ Result<bool> TpBarrierGroup::agree_on_megakernel(bool eligible) {
         if (aborted_) return abort_status_;
     }
     return agreed_eligible_;
+}
+
+Result<bool> TpBarrierGroup::agree_on_continuous_graph(bool eligible) {
+    return agree_on_megakernel(eligible);
 }
 
 Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t stream,
@@ -270,6 +275,55 @@ Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, void*& pee
 TpFineGrainedP2PView TpBarrierGroup::fine_grained_p2p_view(int rank) const noexcept {
     if (rank < 0 || rank >= rank_count_ || transport_ == nullptr) return {};
     return transport_->fine_grained_p2p_view(rank);
+}
+
+bool TpBarrierGroup::supports_graph_capture() const noexcept {
+    return transport_ != nullptr && transport_->supports_graph_capture();
+}
+
+std::size_t TpBarrierGroup::graph_inbox_capacity() const noexcept {
+    return transport_ != nullptr ? transport_->inbox_capacity() : 0u;
+}
+
+uint32_t TpBarrierGroup::graph_max_barriers() const noexcept {
+    return transport_ != nullptr ? transport_->graph_max_barriers() : 0u;
+}
+
+uint64_t TpBarrierGroup::graph_buffer_generation() const noexcept {
+    return transport_ != nullptr ? transport_->graph_buffer_generation() : 0u;
+}
+
+Status TpBarrierGroup::record_graph_sum(int rank, uint32_t barrier_idx, uint32_t parity,
+                                        const TpSumTarget& target, hipStream_t stream,
+                                        bool peer_written) {
+    if (rank < 0 || rank >= rank_count_) {
+        return Status::invalid_argument("tp barrier rank out of range", __FILE__, __LINE__);
+    }
+    if (transport_ == nullptr) {
+        return Status::invalid_state("tp barrier group has no transport", __FILE__, __LINE__);
+    }
+    return transport_->record_graph_sum(rank, barrier_idx, parity, target, stream, peer_written);
+}
+
+Status TpBarrierGroup::record_graph_argmax(int rank, uint32_t barrier_idx,
+                                           const TpArgmaxInvocation& invocation) {
+    if (rank < 0 || rank >= rank_count_) {
+        return Status::invalid_argument("tp argmax rank out of range", __FILE__, __LINE__);
+    }
+    if (transport_ == nullptr) {
+        return Status::invalid_state("tp barrier group has no transport", __FILE__, __LINE__);
+    }
+    return transport_->record_graph_argmax(rank, barrier_idx, invocation);
+}
+
+Status TpBarrierGroup::record_graph_barrier(int rank, uint32_t barrier_idx, hipStream_t stream) {
+    if (rank < 0 || rank >= rank_count_) {
+        return Status::invalid_argument("tp barrier rank out of range", __FILE__, __LINE__);
+    }
+    if (transport_ == nullptr) {
+        return Status::invalid_state("tp barrier group has no transport", __FILE__, __LINE__);
+    }
+    return transport_->record_graph_barrier(rank, barrier_idx, stream);
 }
 
 }  // namespace shelf::runtime

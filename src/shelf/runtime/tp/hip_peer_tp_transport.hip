@@ -26,6 +26,115 @@ namespace {
 constexpr std::size_t kProbeMaxBytes = 1u << 20;
 constexpr std::size_t kProbeSizes[] = {8192u, 131072u, 1048576u};
 constexpr int kProbeRounds = 4;
+constexpr uint32_t kMaxGraphBarriers = 256u;
+constexpr uint32_t kMaxGraphRanks = 4u;
+
+template <unsigned PeerCount>
+struct PeerWriteOutputs {
+    uint8_t* ptrs[PeerCount];
+};
+
+__global__ __launch_bounds__(32) void tp_graph_barrier_kernel(
+    uint32_t* sync_slot, const uint32_t* aborted, uint32_t self_rank, uint32_t peer_mask) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    __threadfence_system();
+    const uint32_t epoch = __hip_atomic_load(sync_slot + self_rank, __ATOMIC_RELAXED,
+                                              __HIP_MEMORY_SCOPE_SYSTEM) + 1u;
+    __hip_atomic_store(sync_slot + self_rank, epoch, __ATOMIC_RELEASE,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+    uint32_t rem = peer_mask & ~(1u << self_rank);
+    while (rem != 0u) {
+        const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
+        const uint32_t seen = __hip_atomic_load(sync_slot + p, __ATOMIC_ACQUIRE,
+                                                __HIP_MEMORY_SCOPE_SYSTEM);
+        if (seen - epoch < 0x80000000u) {
+            rem &= ~(1u << p);
+        } else {
+            if (__hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
+            __builtin_amdgcn_s_sleep(2);
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+template <unsigned PeerCount>
+__global__ __launch_bounds__(256) void tp_broadcast_copy_peers_kernel(
+    PeerWriteOutputs<PeerCount> dsts, const uint8_t* __restrict__ src, uint64_t bytes,
+    bool aligned16, bool aligned4) {
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    uint64_t offset = 0u;
+    if (aligned16 && bytes >= 16u) {
+        const uint64_t vectors = bytes >> 4u;
+        for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             v < vectors; v += stride) {
+            const uint4 data = reinterpret_cast<const uint4*>(src)[v];
+#pragma unroll
+            for (unsigned p = 0u; p < PeerCount; ++p) {
+                reinterpret_cast<uint4*>(dsts.ptrs[p])[v] = data;
+            }
+        }
+        offset = vectors << 4u;
+    } else if (aligned4 && bytes >= 4u) {
+        const uint64_t words = bytes >> 2u;
+        for (uint64_t w = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             w < words; w += stride) {
+            const uint32_t data = reinterpret_cast<const uint32_t*>(src)[w];
+#pragma unroll
+            for (unsigned p = 0u; p < PeerCount; ++p) {
+                reinterpret_cast<uint32_t*>(dsts.ptrs[p])[w] = data;
+            }
+        }
+        offset = words << 2u;
+    }
+    for (uint64_t i = offset + static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < bytes; i += stride) {
+        const uint8_t val = src[i];
+#pragma unroll
+        for (unsigned p = 0u; p < PeerCount; ++p) {
+            dsts.ptrs[p][i] = val;
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+Status launch_broadcast_copy_peers(const std::vector<void*>& dst_ptrs, const void* src,
+                                   std::size_t bytes, hipStream_t stream) {
+    if (bytes == 0u || dst_ptrs.empty()) return Status::make_ok();
+    uintptr_t bits = reinterpret_cast<uintptr_t>(src);
+    for (void* dst : dst_ptrs) bits |= reinterpret_cast<uintptr_t>(dst);
+    const bool aligned16 = (bits & 15u) == 0u;
+    const bool aligned4 = (bits & 3u) == 0u;
+    const uint64_t work = aligned16 && bytes >= 16u
+        ? (bytes + 15u) / 16u
+        : (aligned4 && bytes >= 4u ? (bytes + 3u) / 4u : bytes);
+    const uint64_t blocks = (work + 255u) / 256u;
+    const uint32_t grid = static_cast<uint32_t>(blocks == 0u ? 1u : (blocks > 1024u ? 1024u : blocks));
+    const auto* src_bytes = static_cast<const uint8_t*>(src);
+    if (dst_ptrs.size() == 1u) {
+        PeerWriteOutputs<1u> out{{static_cast<uint8_t*>(dst_ptrs[0])}};
+        tp_broadcast_copy_peers_kernel<1u><<<grid, 256u, 0, stream>>>(
+            out, src_bytes, bytes, aligned16, aligned4);
+    } else if (dst_ptrs.size() == 2u) {
+        PeerWriteOutputs<2u> out{{static_cast<uint8_t*>(dst_ptrs[0]),
+                                  static_cast<uint8_t*>(dst_ptrs[1])}};
+        tp_broadcast_copy_peers_kernel<2u><<<grid, 256u, 0, stream>>>(
+            out, src_bytes, bytes, aligned16, aligned4);
+    } else if (dst_ptrs.size() == 3u) {
+        PeerWriteOutputs<3u> out{{static_cast<uint8_t*>(dst_ptrs[0]),
+                                  static_cast<uint8_t*>(dst_ptrs[1]),
+                                  static_cast<uint8_t*>(dst_ptrs[2])}};
+        tp_broadcast_copy_peers_kernel<3u><<<grid, 256u, 0, stream>>>(
+            out, src_bytes, bytes, aligned16, aligned4);
+    } else {
+        return Status::unsupported("broadcast copy supports 1..3 peers", __FILE__, __LINE__);
+    }
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        return Status::hip_error("tp broadcast copy launch", hipGetErrorString(err), __FILE__,
+                                 __LINE__);
+    }
+    return Status::make_ok();
+}
 
 __global__ void tp_peer_probe_copy_kernel(uint32_t* dst, const uint32_t* src,
                                           uint64_t words) {
@@ -60,6 +169,7 @@ struct ThreePeerInputs {
 template <unsigned FixedPeers = 0u, class PeerList>
 __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, uint32_t peer_count,
                                     uint16_t* out, uint64_t count, bool vectorized) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
     const auto convert = [](float value) {
         if constexpr (FixedPeers == 3u)
             return static_cast<uint16_t>(isnan(value) ? 0x7fc0u : __bfloat16_as_ushort(__float2bfloat16(value)));
@@ -67,7 +177,7 @@ __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, ui
     };
     const uint32_t npeers = FixedPeers == 0u ? peer_count : FixedPeers;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
-    const uint64_t vectors = (FixedPeers == 0u || vectorized) ? count >> 3u : 0u;
+    const uint64_t vectors = vectorized ? count >> 3u : 0u;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
         const uint4 own4 = reinterpret_cast<const uint4*>(own)[v];
@@ -113,9 +223,10 @@ __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, ui
 template <unsigned FixedPeers = 0u, class PeerList>
 __global__ void tp_add_peers_f32_kernel(const float* own, PeerList peers, uint32_t peer_count,
                                     float* out, uint64_t count, bool vectorized) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
     const uint32_t npeers = FixedPeers == 0u ? peer_count : FixedPeers;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
-    const uint64_t vectors = (FixedPeers == 0u || vectorized) ? count >> 2u : 0u;
+    const uint64_t vectors = vectorized ? count >> 2u : 0u;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
         const uint4 own4 = reinterpret_cast<const uint4*>(own)[v];
@@ -176,7 +287,8 @@ __global__ void tp_copy_bf16_kernel(uint16_t* out, const uint16_t* in, uint64_t 
         (void)shelf::gpu::shelf_debug_ring_push(ring, record);
     }
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
-    const uint64_t vectors = count >> 3u;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(in)) & 15u) == 0u;
+    const uint64_t vectors = aligned ? count >> 3u : 0u;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
         reinterpret_cast<uint4*>(out)[v] = reinterpret_cast<const uint4*>(in)[v];
@@ -204,7 +316,8 @@ __global__ void tp_copy_f32_kernel(float* out, const float* in, uint64_t count,
         (void)shelf::gpu::shelf_debug_ring_push(ring, record);
     }
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
-    const uint64_t vectors = count >> 2u;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(in)) & 15u) == 0u;
+    const uint64_t vectors = aligned ? count >> 2u : 0u;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
         reinterpret_cast<uint4*>(out)[v] = reinterpret_cast<const uint4*>(in)[v];
@@ -269,7 +382,7 @@ Status launch_copy(void* dst, const void* src, const TpSumTarget& target,
 }
 
 Status launch_add(const TpSumTarget& target, const void* peers_device, uint32_t npeers,
-                  std::size_t bytes, hipStream_t stream) {
+                  uint32_t self_rank, std::size_t bytes, hipStream_t stream) {
     if (target.dtype == ValueDType::BF16 &&
         target.fusion == TpCombineFusion::ResidualAdd) {
         ::shelf::kernel::TpSumResidualArgs args;
@@ -277,6 +390,7 @@ Status launch_add(const TpSumTarget& target, const void* peers_device, uint32_t 
         args.own = target.ptr;
         args.peers = static_cast<const void* const*>(peers_device);
         args.peer_count = npeers;
+        args.self_rank = self_rank;
         args.residual = target.residual;
         args.rows = target.rows;
         args.features = target.feature_count;
@@ -297,6 +411,7 @@ Status launch_add(const TpSumTarget& target, const void* peers_device, uint32_t 
         args.own = target.ptr;
         args.peers = static_cast<const void* const*>(peers_device);
         args.peer_count = npeers;
+        args.self_rank = self_rank;
         args.raw = target.residual;
         args.injection = target.injection;
         args.rows = target.rows;
@@ -319,13 +434,13 @@ Status launch_add(const TpSumTarget& target, const void* peers_device, uint32_t 
         tp_add_peers_f32_kernel<<<tp_grid_for(count), 256, 0, stream>>>(
             static_cast<const float*>(target.ptr),
             reinterpret_cast<const float* const*>(peers_device), npeers,
-            static_cast<float*>(target.ptr), count, true);
+            static_cast<float*>(target.ptr), count, (reinterpret_cast<uintptr_t>(target.ptr) & 15u) == 0u);
     } else {
         const uint64_t count = bytes / sizeof(uint16_t);
         tp_add_peers_bf16_kernel<<<tp_grid_for(count), 256, 0, stream>>>(
             static_cast<const uint16_t*>(target.ptr),
             reinterpret_cast<const uint16_t* const*>(peers_device), npeers,
-            static_cast<uint16_t*>(target.ptr), count, true);
+            static_cast<uint16_t*>(target.ptr), count, (reinterpret_cast<uintptr_t>(target.ptr) & 15u) == 0u);
     }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -430,6 +545,11 @@ Status HipPeerTpTransport::shutdown() {
             fg_flags_[r] = nullptr;
         }
     }
+    if (graph_sync_host_ != nullptr) {
+        record(hipHostFree(graph_sync_host_), "tp graph sync release");
+        graph_sync_host_ = nullptr;
+    }
+    graph_sync_dev_.clear();
     for (const auto& retired : retired_inbox_) {
         auto scope = shelf::gpu::ScopedDevice::create(retired.first);
         if (scope.ok()) record(hipFree(retired.second), "retired tp inbox release");
@@ -657,6 +777,7 @@ Status HipPeerTpTransport::ensure_buffers(std::size_t bytes, std::size_t rank_co
         }
     }
     inbox_bytes_.store(bytes, std::memory_order_relaxed);
+    buffer_generation_.fetch_add(1u, std::memory_order_relaxed);
     return Status::make_ok();
 }
 
@@ -798,7 +919,9 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
                 inputs[q] = q == r ? target.ptr : inbox_[r][q][parity];
             st = launch_add_four(target, inputs, bytes, invocation.streams[r]);
         } else {
-            st = launch_add(target, inbox_ptrs_dev_[r][parity], rank_count - 1, bytes,
+            st = launch_add(target, inbox_ptrs_dev_[r][parity],
+                            static_cast<uint32_t>(rank_count - 1u),
+                            static_cast<uint32_t>(r), bytes,
                             invocation.streams[r]);
         }
         if (!st.ok()) return st;
@@ -883,7 +1006,7 @@ Status HipPeerTpTransport::signal_sum(const TpSumInvocation& invocation, std::si
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
         auto st = launch_add(invocation.targets[r], inbox_ptrs_dev_[r][parity], 1u,
-                             bytes, invocation.streams[r]);
+                             static_cast<uint32_t>(r), bytes, invocation.streams[r]);
         if (!st.ok()) return st;
         auto err = hipEventRecord(consumed_[r][1u - r][parity], invocation.streams[r]);
         if (err != hipSuccess)
@@ -910,6 +1033,7 @@ Status HipPeerTpTransport::ensure_lm_buffers(std::size_t rows, std::size_t rank_
             if (err != hipSuccess) return Status::hip_error("argmax drain", hipGetErrorString(err), __FILE__, __LINE__);
         }
     }
+    buffer_generation_.fetch_add(1u, std::memory_order_relaxed);
     lm_rows_ = 0;
     for (std::size_t r = 0; r < rank_count; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
@@ -1108,12 +1232,237 @@ TpFineGrainedP2PView HipPeerTpTransport::fine_grained_p2p_view(int rank) const n
     return TpFineGrainedP2PView{fg_inbox_[me], fg_inbox_[peer], fg_flags_[me], fg_flags_[peer]};
 }
 
+bool HipPeerTpTransport::has_unique_devices() const noexcept {
+    for (std::size_t i = 0; i < devices_.size(); ++i) {
+        for (std::size_t j = i + 1u; j < devices_.size(); ++j) {
+            if (devices_[i] == devices_[j]) return false;
+        }
+    }
+    return true;
+}
+
+Status HipPeerTpTransport::ensure_graph_sync_buffers() {
+    const std::size_t rank_count = devices_.size();
+    if ((rank_count != 2u && rank_count != kMaxGraphRanks) || !peer_access_enabled_ ||
+        !tp_peer_link_map_all(peer_link_) || !has_unique_devices()) {
+        return Status::make_ok();
+    }
+    if (graph_sync_host_ != nullptr) {
+        return Status::make_ok();
+    }
+    const std::size_t sync_bytes =
+        (static_cast<std::size_t>(kMaxGraphBarriers) * kMaxGraphRanks + 1u) * sizeof(uint32_t);
+    hipError_t err = hipHostMalloc(
+        reinterpret_cast<void**>(&graph_sync_host_), sync_bytes,
+        hipHostMallocMapped | hipHostMallocCoherent);
+    if (err != hipSuccess || graph_sync_host_ == nullptr) {
+        shelf::gpu::discard_cleanup_result(hipGetLastError());
+        graph_sync_host_ = nullptr;
+        return Status::make_ok();
+    }
+    std::memset(graph_sync_host_, 0, sync_bytes);
+    graph_sync_dev_.assign(rank_count, nullptr);
+    for (std::size_t r = 0u; r < rank_count; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        err = hipHostGetDevicePointer(reinterpret_cast<void**>(&graph_sync_dev_[r]),
+                                      graph_sync_host_, 0);
+        if (err != hipSuccess) {
+            shelf::gpu::discard_cleanup_result(hipGetLastError());
+            const hipError_t released = hipHostFree(graph_sync_host_);
+            if (released != hipSuccess)
+                return Status::hip_error("tp graph sync release", hipGetErrorString(released), __FILE__, __LINE__);
+            graph_sync_host_ = nullptr;
+            graph_sync_dev_.clear();
+            break;
+        }
+    }
+    return Status::make_ok();
+}
+
+void HipPeerTpTransport::abort_graph_waits() noexcept {
+    if (graph_sync_host_ != nullptr)
+        std::atomic_ref<uint32_t>(graph_sync_host_[kMaxGraphBarriers * kMaxGraphRanks])
+            .store(1u, std::memory_order_release);
+}
+
+bool HipPeerTpTransport::supports_graph_capture() const noexcept {
+    if (!verified_ || graph_sync_host_ == nullptr) return false;
+    const std::size_t rank_count = devices_.size();
+    if ((rank_count != 2u && rank_count != kMaxGraphRanks)) return false;
+    if (graph_sync_dev_.size() != rank_count) return false;
+    for (std::size_t r = 0u; r < rank_count; ++r) {
+        if (graph_sync_dev_[r] == nullptr) return false;
+    }
+    return tp_peer_link_map_all(peer_link_) && has_unique_devices();
+}
+
+uint32_t HipPeerTpTransport::graph_max_barriers() const noexcept {
+    return supports_graph_capture() ? kMaxGraphBarriers : 0u;
+}
+
+uint64_t HipPeerTpTransport::graph_buffer_generation() const noexcept {
+    return buffer_generation_.load(std::memory_order_relaxed);
+}
+
+Status HipPeerTpTransport::record_graph_barrier(int rank, uint32_t barrier_idx,
+                                                hipStream_t stream) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!supports_graph_capture()) {
+        return Status::unsupported("tp transport graph barrier unavailable", __FILE__, __LINE__);
+    }
+    const std::size_t rank_count = devices_.size();
+    if (rank < 0 || static_cast<std::size_t>(rank) >= rank_count) {
+        return Status::invalid_argument("tp graph barrier rank out of range", __FILE__, __LINE__);
+    }
+    if (barrier_idx >= kMaxGraphBarriers) {
+        return Status::invalid_argument("tp graph barrier index out of range", __FILE__, __LINE__);
+    }
+    const std::size_t r = static_cast<std::size_t>(rank);
+    auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+    if (!scope.ok()) return scope.status();
+    const uint32_t peer_mask = (1u << static_cast<uint32_t>(rank_count)) - 1u;
+    tp_graph_barrier_kernel<<<1u, 32u, 0, stream>>>(
+        graph_sync_dev_[r] + static_cast<std::size_t>(barrier_idx) * kMaxGraphRanks,
+        graph_sync_dev_[r] + kMaxGraphBarriers * kMaxGraphRanks, static_cast<uint32_t>(r), peer_mask);
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        return Status::hip_error("tp graph barrier launch", hipGetErrorString(err), __FILE__,
+                                 __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status HipPeerTpTransport::record_graph_sum(int rank, uint32_t barrier_idx, uint32_t parity,
+                                            const TpSumTarget& target, hipStream_t stream,
+                                            bool peer_written) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!supports_graph_capture()) {
+        return Status::unsupported("tp transport graph sum unavailable", __FILE__, __LINE__);
+    }
+    const std::size_t rank_count = devices_.size();
+    if (rank < 0 || static_cast<std::size_t>(rank) >= rank_count) {
+        return Status::invalid_argument("tp graph sum rank out of range", __FILE__, __LINE__);
+    }
+    if (barrier_idx >= kMaxGraphBarriers || parity >= 2u) {
+        return Status::invalid_argument("tp graph sum slot out of range", __FILE__, __LINE__);
+    }
+    const std::size_t bytes = tp_target_bytes(target);
+    if (bytes == 0u) return Status::make_ok();
+    if (inbox_bytes_.load(std::memory_order_relaxed) < bytes) {
+        return Status::insufficient_memory("tp graph sum exceeds inbox capacity", __FILE__,
+                                           __LINE__);
+    }
+    const std::size_t r = static_cast<std::size_t>(rank);
+    auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+    if (!scope.ok()) return scope.status();
+    if (!peer_written) {
+        std::vector<void*> dst_ptrs;
+        dst_ptrs.reserve(rank_count - 1u);
+        for (std::size_t q = 0u; q < rank_count; ++q) {
+            if (q == r) continue;
+            dst_ptrs.push_back(inbox_[q][r][parity]);
+        }
+        Status copy_st = launch_broadcast_copy_peers(dst_ptrs, target.ptr, bytes, stream);
+        if (!copy_st.ok()) return copy_st;
+    }
+    const uint32_t peer_mask = (1u << static_cast<uint32_t>(rank_count)) - 1u;
+    tp_graph_barrier_kernel<<<1u, 32u, 0, stream>>>(
+        graph_sync_dev_[r] + static_cast<std::size_t>(barrier_idx) * kMaxGraphRanks,
+        graph_sync_dev_[r] + kMaxGraphBarriers * kMaxGraphRanks, static_cast<uint32_t>(r), peer_mask);
+    const hipError_t barrier_err = hipGetLastError();
+    if (barrier_err != hipSuccess) {
+        return Status::hip_error("tp graph barrier launch", hipGetErrorString(barrier_err),
+                                 __FILE__, __LINE__);
+    }
+    if (rank_count == 4u && target.fusion == TpCombineFusion::None) {
+        std::array<void*, 4> inputs;
+        for (std::size_t q = 0u; q < inputs.size(); ++q) {
+            inputs[q] = q == r ? target.ptr : inbox_[r][q][parity];
+        }
+        return launch_add_four(target, inputs, bytes, stream);
+    }
+    return launch_add(target, inbox_ptrs_dev_[r][parity],
+                      static_cast<uint32_t>(rank_count - 1u),
+                      static_cast<uint32_t>(r), bytes, stream);
+}
+
+Status HipPeerTpTransport::record_graph_argmax(int rank, uint32_t barrier_idx,
+                                               const TpArgmaxInvocation& invocation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!supports_graph_capture()) {
+        return Status::unsupported("tp transport graph argmax unavailable", __FILE__, __LINE__);
+    }
+    const std::size_t rank_count = devices_.size();
+    if (rank < 0 || static_cast<std::size_t>(rank) >= rank_count) {
+        return Status::invalid_argument("tp graph argmax rank out of range", __FILE__, __LINE__);
+    }
+    if (barrier_idx >= kMaxGraphBarriers) {
+        return Status::invalid_argument("tp graph argmax barrier out of range", __FILE__,
+                                        __LINE__);
+    }
+    if (invocation.rows == 0u || invocation.local_logits == nullptr ||
+        invocation.out_ids == nullptr || invocation.local_cols == 0u) {
+        return Status::invalid_argument("tp graph argmax invocation is empty", __FILE__, __LINE__);
+    }
+    if (invocation.rows > lm_rows_) {
+        return Status::insufficient_memory("tp graph argmax rows exceed reserved capacity",
+                                           __FILE__, __LINE__);
+    }
+    const std::size_t r = static_cast<std::size_t>(rank);
+    auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+    if (!scope.ok()) return scope.status();
+    auto* own = static_cast<TpArgmaxPair*>(lm_recv_[r]) + r * invocation.rows;
+    const hipError_t pack_err = launch_tp_argmax_pack(
+        invocation.local_logits, own, invocation.rows, invocation.row_stride,
+        invocation.local_cols, invocation.local_offset, invocation.stream,
+        static_cast<TpArgmaxPair*>(lm_recv_[r]) + rank_count * lm_rows_);
+    if (pack_err != hipSuccess) {
+        return Status::hip_error("argmax pack launch", hipGetErrorString(pack_err), __FILE__,
+                                 __LINE__);
+    }
+    const std::size_t bytes = static_cast<std::size_t>(invocation.rows) * kTpArgmaxPairBytes;
+    std::vector<void*> dst_ptrs;
+    dst_ptrs.reserve(rank_count - 1u);
+    for (std::size_t q = 0u; q < rank_count; ++q) {
+        if (q == r) continue;
+        dst_ptrs.push_back(static_cast<char*>(lm_recv_[q]) + r * bytes);
+    }
+    Status copy_st = launch_broadcast_copy_peers(dst_ptrs, own, bytes, invocation.stream);
+    if (!copy_st.ok()) return copy_st;
+    const uint32_t peer_mask = (1u << static_cast<uint32_t>(rank_count)) - 1u;
+    tp_graph_barrier_kernel<<<1u, 32u, 0, invocation.stream>>>(
+        graph_sync_dev_[r] + static_cast<std::size_t>(barrier_idx) * kMaxGraphRanks,
+        graph_sync_dev_[r] + kMaxGraphBarriers * kMaxGraphRanks, static_cast<uint32_t>(r), peer_mask);
+    const hipError_t barrier_err = hipGetLastError();
+    if (barrier_err != hipSuccess) {
+        return Status::hip_error("tp graph argmax barrier launch",
+                                 hipGetErrorString(barrier_err), __FILE__, __LINE__);
+    }
+    const hipError_t reduce_err = launch_tp_argmax_reduce(
+        static_cast<const TpArgmaxPair*>(lm_recv_[r]), invocation.rows,
+        static_cast<uint32_t>(rank_count), invocation.rows, invocation.out_ids,
+        invocation.stream);
+    if (reduce_err != hipSuccess) {
+        return Status::hip_error("argmax reduce launch", hipGetErrorString(reduce_err), __FILE__,
+                                 __LINE__);
+    }
+    return Status::make_ok();
+}
+
 Status HipPeerTpTransport::verify() {
     if (verified_) return Status::make_ok();
     Status st = enable_peer_access();
     if (!st.ok()) return st;
     st = ensure_fg_p2p_buffers();
     if (!st.ok()) return st;
+#ifdef SHELF_HIP_GRAPH
+    const char* continuous = std::getenv("SHELF_TP_CONTINUOUS_GRAPH");
+    if (continuous == nullptr || continuous[0] != '0') {
+        st = ensure_graph_sync_buffers();
+        if (!st.ok()) return st;
+    }
+#endif
 
     const std::size_t rank_count = devices_.size();
     st = ensure_buffers(kProbeMaxBytes, rank_count);

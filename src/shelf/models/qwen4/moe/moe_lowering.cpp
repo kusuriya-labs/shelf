@@ -94,13 +94,18 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
                          "down_experts");
     if (!st.ok()) return st;
 
+    const bool fold_shared_in_ep =
+        geometry.ep_enabled && (geometry.axes_overlap || geometry.ep_folds_shared);
     const bool skip_shared_for_tp_rank =
-        (!geometry.ep_enabled || geometry.axes_overlap) && geometry.shared_scale == 0.0f;
+        !geometry.ep_enabled && geometry.shared_scale == 0.0f;
+    const bool skip_shared_for_ep_rank =
+        fold_shared_in_ep && geometry.shared_scale == 0.0f;
+    const bool skip_shared = skip_shared_for_tp_rank || skip_shared_for_ep_rank;
     const RT::ValueId logits = em.linear_with_lora(
         weights.router, indices.w_router, post_norm, indices.lora_router,
         std::string(debug_prefix) + "moe_router_logits", RT::ValueDType::F32);
     std::optional<RT::ValueId> shared_logit;
-    if (!skip_shared_for_tp_rank) {
+    if (!skip_shared) {
         shared_logit = em.linear(weights.shared_gate, indices.w_shared_gate, post_norm,
                                  RT::ValueDType::F32);
     }
@@ -149,7 +154,7 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
         em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_expert_out";
     }
 
-    if (skip_shared_for_tp_rank) {
+    if (skip_shared) {
         RT::ValueId output = em.value(geometry.hidden);
         RT::MoeCombineNode n;
         n.shape = RT::RowwiseShapeKey{geometry.hidden};
@@ -157,8 +162,8 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
         n.include_shared = false;
         em.emit(RT::PrimitiveNode{n}, {expert_out, post_norm, logits}, {output});
         em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_combine";
-        em.pg.nodes.back().tp_combine = geometry.axes_overlap ? 0u : 1u;
-        em.pg.nodes.back().ep_combine = geometry.axes_overlap ? 1u : 0u;
+        em.pg.nodes.back().tp_combine = skip_shared_for_tp_rank ? 1u : 0u;
+        em.pg.nodes.back().ep_combine = skip_shared_for_ep_rank ? 1u : 0u;
         return output;
     }
     const RT::ValueId shared_gate = em.linear_with_lora(
@@ -200,10 +205,7 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
         em.pg.nodes.back().tp_combine = 1;
         return output;
     }
-    if (geometry.axes_overlap) {
-        // The EP group is also the backbone TP group. The routed expert shards are split by
-        // EP and the shared expert is replicated with only TP rank 0 contributing, so one
-        // EP reduction folds both terms and removes the separate shared TP barrier.
+    if (fold_shared_in_ep) {
         RT::MoeCombineNode n;
         n.shape = RT::RowwiseShapeKey{geometry.hidden};
         n.top_k = geometry.top_k;

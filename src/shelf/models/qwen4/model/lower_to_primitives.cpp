@@ -638,6 +638,11 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             }
         }
 
+        const std::uint32_t ep_size = options.ep_size == 0u ? 1u : options.ep_size;
+        const bool ep_folds_shared = options.ep_enabled && options.ep_size == 4u && expert_tp_size == 1u;
+        const bool owns_shared = ep_folds_shared
+            ? ((static_cast<std::uint32_t>(li) % ep_size) == options.ep_rank)
+            : (options.tp_rank == 0u);
         layer.moe_geometry = {
             global_experts,
             local_experts,
@@ -646,12 +651,13 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             hidden,
             local_intermediate,
             shared_intermediate,
-            options.tp_rank == 0u ? 1.0f : 0.0f,
+            owns_shared ? 1.0f : 0.0f,
             1.0f,
             options.ep_enabled,
             axes_overlap,
+            tp_size,
             expert_tp_size,
-            expert_tp_size,
+            ep_folds_shared,
         };
         layer.moe_weights = ffn;
         layer.moe_indices = {
@@ -819,8 +825,12 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
                                                mixer_indices, hyper, false, "mixer.");
         if (!mixed.ok()) return mixed.status();
 
+        const std::uint32_t lm_tp_size =
+            options.lm_head_tp_size != 0u ? options.lm_head_tp_size : tp_size;
+        const std::uint32_t lm_tp_rank =
+            options.lm_head_tp_size != 0u ? options.lm_head_tp_rank : options.tp_rank;
         const VocabParallelHead lm_parallel =
-            vocab_parallel_head(weights.lm_head, tp_size, options.tp_rank, vocab);
+            vocab_parallel_head(weights.lm_head, lm_tp_size, lm_tp_rank, vocab);
         ::shelf::qwen_backbone::HybridHeadLowering head;
         head.hidden_features = hidden;
         head.eps = eps;
@@ -832,7 +842,11 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         const ::shelf::qwen_backbone::HybridHeadOutput head_out =
             ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "head.");
         if (lm_parallel.sharded) {
-            pg.nodes[head_out.logits_node_index].tp_combine = 1;
+            if (options.lm_head_ep_scope) {
+                pg.nodes[head_out.logits_node_index].ep_combine = 1;
+            } else {
+                pg.nodes[head_out.logits_node_index].tp_combine = 1;
+            }
             pg.nodes[head_out.logits_node_index].tp_combine_local_cols = weights.lm_head.rows;
             lowered.weights[lm_index].output_col_offset = lm_parallel.col_offset;
             lowered.weights[lm_index].output_col_total = vocab;
@@ -1107,6 +1121,10 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     layer.qsa_indices.attention.p_k_norm = p_k_norm;
     layer.qsa_indices.attention.state_index = 0u;
 
+    const bool mtp_ep_folds_shared = options.ep_enabled && options.ep_size == 4u && expert_tp_size == 1u;
+    const bool mtp_owns_shared = mtp_ep_folds_shared
+        ? (options.ep_rank == 0u)
+        : (options.tp_rank == 0u);
     layer.moe_geometry = {
         global_experts,
         local_experts,
@@ -1115,12 +1133,13 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
         hidden,
         local_intermediate,
         shared_intermediate,
-        options.tp_rank == 0u ? 1.0f : 0.0f,
+        mtp_owns_shared ? 1.0f : 0.0f,
         1.0f,
         options.ep_enabled,
         axes_overlap,
         tp_size,
         expert_tp_size,
+        mtp_ep_folds_shared,
     };
     layer.moe_weights = weights.mtp_ffn;
     layer.moe_indices = {router, shared_gate, shared_gate_proj, shared_up_proj,
@@ -1159,8 +1178,12 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
                                            "mtp.mixer.");
     if (!mixed.ok()) return mixed.status();
 
+    const std::uint32_t lm_tp_size =
+        options.lm_head_tp_size != 0u ? options.lm_head_tp_size : tp_size;
+    const std::uint32_t lm_tp_rank =
+        options.lm_head_tp_size != 0u ? options.lm_head_tp_rank : options.tp_rank;
     const VocabParallelHead lm_parallel =
-        vocab_parallel_head(effective_lm_head, tp_size, options.tp_rank, vocab);
+        vocab_parallel_head(effective_lm_head, lm_tp_size, lm_tp_rank, vocab);
     ::shelf::qwen_backbone::HybridHeadLowering head;
     head.hidden_features = hidden;
     head.eps = eps;
@@ -1172,7 +1195,11 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const ::shelf::qwen_backbone::HybridHeadOutput head_out =
         ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "mtp.head.");
     if (lm_parallel.sharded) {
-        pg.nodes[head_out.logits_node_index].tp_combine = 1;
+        if (options.lm_head_ep_scope) {
+            pg.nodes[head_out.logits_node_index].ep_combine = 1;
+        } else {
+            pg.nodes[head_out.logits_node_index].tp_combine = 1;
+        }
         pg.nodes[head_out.logits_node_index].tp_combine_local_cols = effective_lm_head.rows;
         lowered.weights[lm_index].output_col_offset = lm_parallel.col_offset;
         lowered.weights[lm_index].output_col_total = vocab;

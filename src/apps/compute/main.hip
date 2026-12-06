@@ -79,7 +79,8 @@ int main(int argc, char** argv) {
     config.mtp = opt.mtp;
     config.mtp_dir = opt.mtp_dir;
     config.mtp_serve = opt.serve_stdio;
-    config.sampled_ids_only = opt.serve_stdio || (opt.tp > 1 && opt.dump_logits_path.empty());
+    config.sampled_ids_only =
+        opt.serve_stdio || ((opt.tp > 1 || opt.expert_parallel > 1) && opt.dump_logits_path.empty());
     config.mtp_drafts = resolved.mtp_drafts;
     config.mtp_window = static_cast<uint32_t>(opt.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(opt.mtp_sink);
@@ -107,6 +108,7 @@ int main(int argc, char** argv) {
     config.devices = opt.devices;
     config.tp = static_cast<uint32_t>(opt.tp);
     config.expert_parallel = static_cast<uint32_t>(opt.expert_parallel);
+    config.backbone_tp = static_cast<uint32_t>(opt.backbone_tp);
     config.private_target_weights = resolved.private_target_weights;
     config.private_target_lm_head = resolved.private_target_lm_head;
     config.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);

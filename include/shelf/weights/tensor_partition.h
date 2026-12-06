@@ -29,6 +29,8 @@ struct TensorPartitionDesc {
 struct TensorPartitionPlan {
     uint32_t tp_size = 1;
     uint32_t tp_rank = 0;
+    uint32_t head_tp_size = 0;
+    uint32_t head_tp_rank = 0;
     std::map<std::string, TensorPartitionDesc> tensors;
 };
 

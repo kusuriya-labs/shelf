@@ -3313,7 +3313,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                         gate.ok() && linear_out.ok() && gate.value().row_domain == linear_out.value().row_domain &&
                         sb && mb && sb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                         mb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
-                         (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) || qwen_moe) &&
+                         (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) ||
+                          (w.rows == 2560u && w.cols == 3072u) || qwen_moe) &&
                          (!ctx.tp_peer_armed || linear.output_slots[0] != ctx.tp_peer_value) &&
                          w.k_padded == w.cols &&
                          w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&

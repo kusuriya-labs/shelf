@@ -329,6 +329,7 @@ shelf_add_test(NAME test_qwen4exp_qsa_site SOURCE unit/test_qwen4exp_qsa_site.cp
 shelf_add_test(NAME test_qwen4exp_qsa_layer SOURCE unit/test_qwen4exp_qsa_layer.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
 shelf_add_test(NAME test_qsa_indexer_lowering SOURCE unit/test_qsa_indexer_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen_hybrid shelf_runtime)
 shelf_add_test(NAME test_qwen4exp_lower SOURCE unit/test_qwen4exp_lower.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
+shelf_add_test(NAME test_qwen4_ep_hybrid_plan SOURCE unit/test_qwen4_ep_hybrid_plan.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
 shelf_add_test(NAME test_qwen4_35b_config SOURCE unit/test_qwen4_35b_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen4 shelf_qwen_hybrid shelf_inference_execution shelf_inference_state shelf_runtime shelf_quant_bundle shelf_io shelf_core)
 shelf_add_test(NAME test_ple_gate SOURCE unit/test_ple_gate.cpp LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_ple_conv SOURCE unit/test_ple_conv.cpp LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
@@ -737,7 +738,9 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     endforeach()
 
     shelf_add_test(NAME test_tp_transport SOURCE unit/test_tp_transport.cpp LABELS "gpu2;optional" TIMEOUT 120 GPU_COUNT 2 GPU_COST_GB 1 LIBRARIES shelf_runtime)
-    target_link_options(test_tp_transport PRIVATE "LINKER:--wrap=hipEventRecord" "LINKER:--wrap=hipStreamWaitEvent")
+    target_link_options(test_tp_transport PRIVATE "LINKER:--wrap=hipEventRecord"
+        "LINKER:--wrap=hipStreamWaitEvent" "LINKER:--wrap=hipHostMalloc"
+        "LINKER:--wrap=hipHostGetDevicePointer")
 
     shelf_add_test(NAME test_qwen35_tp_execution SOURCE unit/test_qwen35_tp_execution.cpp LABELS "gpu2;optional" TIMEOUT 600 GPU_COUNT 2 GPU_COST_GB 2 LIBRARIES shelf_qwen35_runtime)
     target_include_directories(test_qwen35_tp_execution PRIVATE "${CMAKE_SOURCE_DIR}/src")

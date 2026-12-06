@@ -88,6 +88,7 @@ void compute_usage(const char* prog) {
            "                         expert_parallel * tensor_parallel (default 0)\n");
     printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1)\n");
     printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1)\n");
+    printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
     printf("  --kv-cache-dtype TYPE  bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default bf16)\n");
     printf("  --rope-factor MODE     auto | 1 | 2 | 4; static YaRN rope factor\n");
@@ -209,6 +210,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
     auto& devices = opt.devices;
     auto& tp = opt.tp;
     auto& expert_parallel = opt.expert_parallel;
+    auto& backbone_tp = opt.backbone_tp;
     auto& pipeline_parallel = opt.pipeline_parallel;
     auto& kv_cache_dtype = opt.kv_cache_dtype;
     shelf::runtime::DecodeBackend& decode_backend = opt.decode_backend;
@@ -299,10 +301,16 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --tensor-parallel (expected 1, 2 or 4)\n");
                 return kComputeParseError;
             }
-        } else if (std::strcmp(argv[i], "--expert-parallel") == 0 && i + 1 < argc) {
+        } else if ((std::strcmp(argv[i], "--expert-parallel") == 0 || std::strcmp(argv[i], "--ep") == 0) && i + 1 < argc) {
             if (!parse_uint(argv[++i], expert_parallel) ||
                 (expert_parallel != 1 && expert_parallel != 2 && expert_parallel != 4)) {
                 fprintf(stderr, "bad --expert-parallel (expected 1, 2 or 4)\n");
+                return kComputeParseError;
+            }
+        } else if (std::strcmp(argv[i], "--backbone-tp") == 0 && i + 1 < argc) {
+            if (!parse_uint(argv[++i], backbone_tp) ||
+                (backbone_tp != 0 && backbone_tp != 1 && backbone_tp != 2)) {
+                fprintf(stderr, "bad --backbone-tp (expected 0, 1 or 2)\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--pipeline-parallel") == 0 && i + 1 < argc) {
@@ -693,6 +701,10 @@ int validate_compute_options(const ComputeOptions& opt) {
     }
     if (tp != 1 && tp != 2 && tp != 4) {
         fprintf(stderr, "--tensor-parallel must be 1, 2 or 4\n");
+        return kComputeParseError;
+    }
+    if (opt.backbone_tp > 1 && (tp != 1 || expert_parallel <= 1 || (expert_parallel % opt.backbone_tp) != 0)) {
+        fprintf(stderr, "--backbone-tp > 1 requires --tensor-parallel 1 and --expert-parallel divisible by --backbone-tp\n");
         return kComputeParseError;
     }
     const std::size_t parallel_width =

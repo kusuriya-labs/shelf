@@ -22,6 +22,9 @@ struct TensorParallelContext {
     std::uint32_t local_gdn_value_heads = 0;
     std::uint32_t local_vocab_size = 0;
     bool vocab_parallel_lm_head = false;
+    std::uint32_t lm_head_tp_size = 1;
+    std::uint32_t lm_head_tp_rank = 0;
+    bool lm_head_ep_scope = false;
     std::uint32_t global_num_experts = 0;
     std::uint32_t local_num_experts = 0;
     std::uint32_t expert_begin = 0;

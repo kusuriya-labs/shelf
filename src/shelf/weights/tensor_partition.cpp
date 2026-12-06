@@ -111,11 +111,20 @@ Status validate_tensor_partition_plan(const TensorPartitionPlan& plan) {
     if (plan.tp_rank >= plan.tp_size) {
         return Status::invalid_argument("tp_rank out of range", __FILE__, __LINE__);
     }
+    const uint32_t eff_head_tp = plan.head_tp_size != 0u ? plan.head_tp_size : plan.tp_size;
+    const uint32_t eff_head_rank = plan.head_tp_size != 0u ? plan.head_tp_rank : plan.tp_rank;
+    if (eff_head_rank >= eff_head_tp) {
+        return Status::invalid_argument("head_tp_rank out of range", __FILE__, __LINE__);
+    }
     for (const auto& kv : plan.tensors) {
         const TensorPartitionDesc& d = kv.second;
         Status valid = validate_tensor_partition(d);
         if (!valid.ok()) return valid;
-        if (d.count != plan.tp_size || d.index != plan.tp_rank) {
+        const bool matches_body = d.count == plan.tp_size && d.index == plan.tp_rank;
+        const bool matches_head = d.count == eff_head_tp && d.index == eff_head_rank;
+        const bool is_head = kv.first == "lm_head.weight" ||
+                             kv.first == "model.language_model.lm_head.weight";
+        if (is_head ? !matches_head : !matches_body) {
             return Status::invalid_argument(
                 ("tensor partition does not match plan geometry: " + kv.first).c_str(),
                 __FILE__, __LINE__);

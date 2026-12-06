@@ -146,6 +146,7 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--device LIST` | comma separated GPUs, one per tensor-parallel * expert-parallel rank (default 0; e.g. --device 0,2) |
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
 | `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1) |
+| `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
 | `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT] (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)` |  |
@@ -214,7 +215,8 @@ top-1 一致率 / top-5 overlap を出力する。性能ではなく品質の測
 N が 2 以上の場合は単一 GPU のみ対応する。
 
 `--model-dir` は dense / grouped expert（MoE）/ Qwen4Exp のいずれでもよく、
-`--tensor-parallel 1 / 2 / 4` が使える。Qwen4Exp は `--tensor-parallel 4` を使う。
+`--tensor-parallel 1 / 2 / 4` が使える。Qwen3.8-Flash-Next を 4 GPU で比較する場合は `--expert-parallel 4 --device 0,1,2,3` を指定し、
+`--backbone-tp 1` で backbone を複製、`--backbone-tp 2` でペア内分割する。
 
 corpus は `vendor/BetterBench/corpus/v1` から生成する（token corpus は commit しない）。
 

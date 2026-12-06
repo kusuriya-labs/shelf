@@ -35,7 +35,7 @@ Result<Qwen4ExpModel> Qwen4ExpModel::load_from_safetensors(
         ? validate_qwen4exp_stage(weights.value(), config.value(), options.stage)
         : validate_qwen4exp_rank(weights.value(), config.value(), backbone_tp_size,
                                  backbone_tp_rank, options.ep_size, options.ep_rank,
-                                 tp_size);
+                                 tp_size, options.lm_head_tp_size, options.lm_head_tp_rank);
     if (!valid.ok()) return valid;
     return adopt(weights.release(), config.release(), model_dir);
 }

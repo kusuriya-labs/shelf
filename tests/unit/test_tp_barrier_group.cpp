@@ -143,6 +143,30 @@ static void test_collective_megakernel_choice() {
     peer.join();
 }
 
+static void test_collective_continuous_graph_choice() {
+    TpBarrierGroup group(4, {0, 1, 2, 3}, nullptr);
+    auto run = [&](int r) {
+        auto r1 = group.agree_on_continuous_graph(true);
+        check(r1.ok() && r1.value(), "continuous graph agreement all-true");
+        auto r2 = group.agree_on_continuous_graph(r != 2);
+        check(r2.ok() && !r2.value(), "continuous graph agreement single-false rejects");
+    };
+    std::vector<std::thread> threads;
+    for (int r = 1; r < 4; ++r) threads.emplace_back(run, r);
+    run(0);
+    for (auto& t : threads) t.join();
+}
+
+static void test_continuous_graph_abort_cancels() {
+    TpBarrierGroup group(2, {0, 1}, nullptr);
+    shelf::Result<bool> res = false;
+    std::thread rank([&] { res = group.agree_on_continuous_graph(true); });
+    group.abort(make_reason());
+    rank.join();
+    check(!res.ok() && res.status().message() == make_reason().message(),
+          "abort unblocks continuous graph agreement with root reason");
+}
+
 int main() {
     struct Worker { std::thread thread; };
     std::vector<std::unique_ptr<Worker>> workers;
@@ -157,6 +181,8 @@ int main() {
     for (auto& w : workers) w->thread.join();
     check(running == 3, "failed rank never enters the job loop");
     test_collective_megakernel_choice();
+    test_collective_continuous_graph_choice();
+    test_continuous_graph_abort_cancels();
     test_abort_reports_reason();
     {
         ValidatingTransport transport;

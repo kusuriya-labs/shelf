@@ -131,6 +131,7 @@ void dump_mem_debug(shelf::engine::ComputeSession& runtime) {
 struct LogitsDumper {
     FILE* file = nullptr;
     std::size_t vocab = 0;
+    std::size_t written_rows = 0;
     std::vector<std::size_t> step_rows;
     std::vector<float> host;
 
@@ -140,18 +141,24 @@ struct LogitsDumper {
         return file != nullptr;
     }
 
-    bool step(shelf::engine::ComputeSession& runtime) {
-        if (file == nullptr) return true;
+    bool step(shelf::engine::ComputeSession& runtime, std::size_t generated) {
+        if (generated < written_rows) return false;
+        const std::size_t count = generated - written_rows;
+        if (count == 0u) {
+            step_rows.push_back(0u);
+            return true;
+        }
         std::size_t rows = 0;
-        const shelf::Status status = runtime.copy_logits(host, rows);
+        const shelf::Status status = runtime.copy_logits(host, rows, count);
         if (!status.ok()) {
             fprintf(stderr, "dump-logits: %s\n", status.message().c_str());
             return false;
         }
-        if (std::fwrite(host.data(), sizeof(float), rows * vocab, file) != rows * vocab) {
+        if (rows != count || std::fwrite(host.data(), sizeof(float), rows * vocab, file) != rows * vocab) {
             fprintf(stderr, "dump-logits write failed\n");
             return false;
         }
+        written_rows = generated;
         step_rows.push_back(rows);
         return true;
     }
@@ -378,9 +385,6 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
             fprintf(stderr, "prefill sync failed: %s\n", sync.message().c_str());
             return 1;
         }
-        if (dumper.file != nullptr) {
-            if (!dumper.step(runtime)) return 1;
-        }
     }
     const shelf::Status prefill_sync = runtime.synchronize();
     if (!prefill_sync.ok()) {
@@ -388,7 +392,8 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
         return 1;
     }
     if (dumper.file != nullptr) {
-        if (!dumper.step(runtime)) return 1;
+        dumper.step_rows.resize(prefill_chunks, 0u);
+        if (!dumper.step(runtime, runtime.request(request_id).generated_size)) return 1;
     }
     dump_hidden_debug(runtime, "prefill");
     dump_tap_hidden(runtime, "prefill", prompt_ids.size());
@@ -421,7 +426,7 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
                 fprintf(stderr, "decode sync failed: %s\n", sync.message().c_str());
                 return 1;
             }
-            if (!dumper.step(runtime)) return 1;
+            if (!dumper.step(runtime, runtime.request(request_id).generated_size)) return 1;
         }
         if (std::getenv("SHELF_DEBUG_HIDDEN") != nullptr ||
             runtime.has_target_hidden_taps()) {

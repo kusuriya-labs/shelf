@@ -27,6 +27,9 @@ struct Qwen4LowerOptions {
     // Zero means "same as tp_size / tp_rank".
     std::uint32_t expert_tp_size = 0;
     std::uint32_t expert_tp_rank = 0;
+    std::uint32_t lm_head_tp_size = 0;
+    std::uint32_t lm_head_tp_rank = 0;
+    bool lm_head_ep_scope = false;
     float rope_attention_factor = 1.0f;
     // Target layers whose completed output, averaged over the hyper-connection streams,
     // is exposed as a DFlash2 target feature. Appended after the head's four outputs.

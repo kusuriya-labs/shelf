@@ -95,8 +95,8 @@ __global__ void __launch_bounds__(256) moe_hybrid_norm_rotate(
 }
 
 __global__ void __launch_bounds__(64) moe_hybrid_attn_prep(MoeHybridAttnPrep a) {
-    const bool key = blockIdx.x >= 16u;
-    const uint32_t head = key ? blockIdx.x - 16u : blockIdx.x;
+    const bool key = blockIdx.x >= a.q_heads;
+    const uint32_t head = key ? blockIdx.x - a.q_heads : blockIdx.x;
     const uint32_t t = threadIdx.x;
     const uint32_t lane = t & 31u;
     const bf16* src = key ? reinterpret_cast<const bf16*>(a.key) + head * 256u :
@@ -165,26 +165,27 @@ __global__ void __launch_bounds__(128) moe_hybrid_conv_silu(
     state[2 * a.conv_history_stride] = x;
 }
 
+template <uint32_t kFeatures>
 __global__ void __launch_bounds__(256) moe_hybrid_residual_norm(
     const bf16* x, const bf16* y, bf16* residual, const bf16* w, bf16* out, float eps) {
-    __shared__ __align__(16) bf16 sum[2048];
+    __shared__ __align__(16) bf16 sum[kFeatures];
     const uint32_t t = threadIdx.x;
-    for (uint32_t i = t; i < 2048u; i += 256u) {
+    for (uint32_t i = t; i < kFeatures; i += 256u) {
         const bf16 v = __float2bfloat16(__bfloat162float(x[i]) + __bfloat162float(y[i]));
         sum[i] = v;
     }
     __syncthreads();
-    for (uint32_t i = t; i < 2048u; i += 256u) residual[i] = sum[i];
+    for (uint32_t i = t; i < kFeatures; i += 256u) residual[i] = sum[i];
     detail::rmsnorm_row_body<RmsNormDataType::BF16, RmsNormDataType::BF16, RmsNormDataType::BF16,
         RmsNormWeightLayout::PER_FEATURE, RmsNormWeightMode::ONE_PLUS>(
-            sum, w, out, 0u, 0u, 2048u, 2048u, 2048u, eps);
+            sum, w, out, 0u, 0u, kFeatures, kFeatures, kFeatures, eps);
 }
 
 }
 
 hipError_t launch_moe_hybrid_conv_silu(const GdnConv1dArgs& a, bf16_t* out, hipStream_t stream) {
     if (!out || !a.input || !a.conv_state || !a.conv_weight || !a.requests ||
-        (a.conv_dim != 8192u && a.conv_dim != 10240u) ||
+        (a.conv_dim != 5120u && a.conv_dim != 8192u && a.conv_dim != 10240u) ||
         a.conv_history != 3u || a.actual_rows != 1u ||
         a.num_requests != 1u || a.max_request_rows != 1u || a.row_parent || a.conv_history_store)
         return hipErrorInvalidValue;
@@ -194,12 +195,22 @@ hipError_t launch_moe_hybrid_conv_silu(const GdnConv1dArgs& a, bf16_t* out, hipS
 
 hipError_t launch_moe_hybrid_residual_norm(
     const bf16_t* x, const bf16_t* y, bf16_t* residual, const bf16_t* w, bf16_t* out,
-    float eps, hipStream_t stream) {
-    moe_hybrid_residual_norm<<<1, 256, 0, stream>>>(
-        reinterpret_cast<const bf16*>(x), reinterpret_cast<const bf16*>(y),
-        reinterpret_cast<bf16*>(residual), reinterpret_cast<const bf16*>(w),
-        reinterpret_cast<bf16*>(out), eps);
-    return hipGetLastError();
+    float eps, hipStream_t stream, uint32_t features) {
+    if (features == 2048u) {
+        moe_hybrid_residual_norm<2048u><<<1, 256, 0, stream>>>(
+            reinterpret_cast<const bf16*>(x), reinterpret_cast<const bf16*>(y),
+            reinterpret_cast<bf16*>(residual), reinterpret_cast<const bf16*>(w),
+            reinterpret_cast<bf16*>(out), eps);
+        return hipGetLastError();
+    }
+    if (features == 2560u) {
+        moe_hybrid_residual_norm<2560u><<<1, 256, 0, stream>>>(
+            reinterpret_cast<const bf16*>(x), reinterpret_cast<const bf16*>(y),
+            reinterpret_cast<bf16*>(residual), reinterpret_cast<const bf16*>(w),
+            reinterpret_cast<bf16*>(out), eps);
+        return hipGetLastError();
+    }
+    return hipErrorInvalidValue;
 }
 
 hipError_t launch_moe_hybrid_gdn_rotate(const Exl3GdnProducer& p, const uint16_t* suh,
@@ -215,7 +226,10 @@ hipError_t launch_moe_hybrid_attn_rotate(const Exl3AttnProducer& p, const uint16
 }
 
 hipError_t launch_moe_hybrid_attn_prep(const MoeHybridAttnPrep& a, hipStream_t stream) {
-    moe_hybrid_attn_prep<<<18u, 64u, 0, stream>>>(a);
+    if ((a.q_heads != 12u && a.q_heads != 16u && a.q_heads != 24u) ||
+        (a.kv_heads != 1u && a.kv_heads != 2u))
+        return hipErrorInvalidValue;
+    moe_hybrid_attn_prep<<<a.q_heads + a.kv_heads, 64u, 0, stream>>>(a);
     return hipGetLastError();
 }
 

@@ -90,23 +90,33 @@ Result<OptimizedLaunchResult> try_attn_prep(
         if (!resolved.ok()) return resolved.status();
         if (resolved.value() != PhysicalResolveStatus::Applicable) return kMiss;
     }
-    if (s.profile != ElementwiseProfile::SplitBf16InterleavedHeads || s.features != 4096u ||
+    const uint32_t q_features = s.features;
+    const uint32_t kv_heads = kv.common.kv_heads;
+    const uint32_t kv_features = kv_heads * 256u;
+    if (s.profile != ElementwiseProfile::SplitBf16InterleavedHeads ||
+        (q_features != 3072u && q_features != 4096u && q_features != 6144u) ||
         s.aux != 256u || s.rows != 1u ||
-        q.variant != PhysicalRmsNormVariant::Bf16F32PgOnePlus || q.features != 4096u ||
-        k.variant != PhysicalRmsNormVariant::Bf16F32PgOnePlus || k.features != 512u ||
+        q.variant != PhysicalRmsNormVariant::Bf16F32PgOnePlus || q.features != q_features ||
+        k.variant != PhysicalRmsNormVariant::Bf16F32PgOnePlus || k.features != kv_features ||
         q.group_size != 256u || k.group_size != 256u || q.workgroup != 64u || k.workgroup != 64u ||
         !q.weight || !k.weight ||
         qr.variant != PhysicalRopeVariant::F32Bf16Pair || kr.variant != qr.variant ||
-        qr.features != 4096u || kr.features != 512u || !qr.inv_freq || !kr.inv_freq ||
+        qr.features != q_features || kr.features != kv_features || !qr.inv_freq || !kr.inv_freq ||
         kv.variant != PhysicalKvAppendVariant::Bf16 || kv.common.head_dim != 256u ||
-        kv.common.kv_heads != 2u || kv.common.rows != 1u)
+        (kv_heads != 1u && kv_heads != 2u) || kv.common.rows != 1u)
         return kMiss;
+    const size_t q_in_bytes = size_t(q_features) * 4u;
+    const size_t q_out_bytes = size_t(q_features) * 2u;
+    const size_t kv_bytes = size_t(kv_features) * 2u;
     const auto v = reinterpret_cast<uintptr_t>(kv.common.v_input);
     if (((s.in0 | s.out1 | k.input | qr.output | v | kv.k_pool | kv.v_pool) & 7u) ||
-        !disjoint(s.in0, 16384u, s.out1, 8192u) || !disjoint(s.in0, 16384u, qr.output, 8192u) ||
-        !disjoint(s.out1, 8192u, qr.output, 8192u) ||
-        !disjoint(k.input, 1024u, s.out1, 8192u) || !disjoint(k.input, 1024u, qr.output, 8192u) ||
-        !disjoint(v, 1024u, s.out1, 8192u) || !disjoint(v, 1024u, qr.output, 8192u))
+        !disjoint(s.in0, q_in_bytes, s.out1, q_out_bytes) ||
+        !disjoint(s.in0, q_in_bytes, qr.output, q_out_bytes) ||
+        !disjoint(s.out1, q_out_bytes, qr.output, q_out_bytes) ||
+        !disjoint(k.input, kv_bytes, s.out1, q_out_bytes) ||
+        !disjoint(k.input, kv_bytes, qr.output, q_out_bytes) ||
+        !disjoint(v, kv_bytes, s.out1, q_out_bytes) ||
+        !disjoint(v, kv_bytes, qr.output, q_out_bytes))
         return kMiss;
     kernel::MoeHybridAttnPrep args{
         reinterpret_cast<const bf16_t*>(s.in0), reinterpret_cast<const bf16_t*>(k.input),
@@ -115,7 +125,8 @@ Result<OptimizedLaunchResult> try_attn_prep(
         reinterpret_cast<bf16_t*>(kv.k_pool), reinterpret_cast<bf16_t*>(kv.v_pool),
         reinterpret_cast<const double*>(qr.inv_freq), reinterpret_cast<const double*>(kr.inv_freq),
         reinterpret_cast<const uint32_t*>(qr.positions), reinterpret_cast<const uint32_t*>(kr.positions),
-        kv.common, q.eps, k.eps, qr.attention_factor, kr.attention_factor};
+        kv.common, q.eps, k.eps, qr.attention_factor, kr.attention_factor,
+        q_features / 256u, kv_heads};
     return finish(kernel::launch_moe_hybrid_attn_prep(args, stream), 6u);
 }
 }
@@ -125,7 +136,9 @@ Result<OptimizedLaunchResult> try_moe_hybrid_decode_fusion(
     if (i + 1u >= end) return kMiss;
     const auto& op = p.dispatches[i];
     const auto& next = p.dispatches[i + 1u];
-    if (!moe_hybrid_decode_enabled(p, ctx, op.kernel_id == KernelId::STATEFUL_CAUSAL_CONV1D)) return kMiss;
+    const bool rank_local = op.kernel_id == KernelId::STATEFUL_CAUSAL_CONV1D ||
+                            op.kernel_id == KernelId::SPLIT;
+    if (!moe_hybrid_decode_enabled(p, ctx, rank_local)) return kMiss;
     if (op.kernel_id == KernelId::SPLIT) return try_attn_prep(p, i, end, ctx, stream);
     if (op.kernel_id == KernelId::STATEFUL_CAUSAL_CONV1D && next.kernel_id == KernelId::SILU &&
         op.output_count == 1u && next.input_count == 1u && next.input_slots[0] == op.output_slots[0]) {
@@ -147,7 +160,8 @@ Result<OptimizedLaunchResult> try_moe_hybrid_decode_fusion(
             s.value() != PhysicalResolveStatus::Applicable ||
             silu.profile != ElementwiseProfile::SiluF32ToBf16 || silu.rows != 1u ||
             silu.features != conv.args.conv_dim ||
-            (conv.args.conv_dim != 8192u && conv.args.conv_dim != 10240u) ||
+            (conv.args.conv_dim != 5120u && conv.args.conv_dim != 8192u &&
+             conv.args.conv_dim != 10240u) ||
             conv.args.num_requests != 1u || conv.args.max_request_rows != 1u ||
             conv.args.row_parent || conv.args.conv_history_store ||
             !disjoint(reinterpret_cast<uintptr_t>(conv.args.input),
@@ -167,16 +181,19 @@ Result<OptimizedLaunchResult> try_moe_hybrid_decode_fusion(
         auto n = resolve_rmsnorm_physical(p, next, ctx, norm);
         if (!a.ok()) return a.status();
         if (!n.ok()) return n.status();
+        const uint32_t feats = add.features;
+        const size_t feat_bytes = size_t(feats) * 2u;
         if (a.value() != PhysicalResolveStatus::Applicable || n.value() != PhysicalResolveStatus::Applicable ||
-            add.profile != ElementwiseProfile::ResidualBf16 || add.rows != 1u || add.features != 2048u ||
-            norm.variant != PhysicalRmsNormVariant::Bf16PfOnePlus || norm.features != 2048u ||
-            norm.group_size != 2048u || norm.workgroup != 256u || norm.rows != 1u ||
-            !norm.weight || norm.input != add.out0 || !disjoint(add.out0, 4096u, norm.output, 4096u))
+            add.profile != ElementwiseProfile::ResidualBf16 || add.rows != 1u ||
+            (feats != 2048u && feats != 2560u) ||
+            norm.variant != PhysicalRmsNormVariant::Bf16PfOnePlus || norm.features != feats ||
+            norm.group_size != feats || norm.workgroup != 256u || norm.rows != 1u ||
+            !norm.weight || norm.input != add.out0 || !disjoint(add.out0, feat_bytes, norm.output, feat_bytes))
             return kMiss;
         return finish(kernel::launch_moe_hybrid_residual_norm(
             reinterpret_cast<const bf16_t*>(add.in0), reinterpret_cast<const bf16_t*>(add.in1),
             reinterpret_cast<bf16_t*>(add.out0), reinterpret_cast<const bf16_t*>(norm.weight),
-            reinterpret_cast<bf16_t*>(norm.output), norm.eps, stream));
+            reinterpret_cast<bf16_t*>(norm.output), norm.eps, stream, feats));
     }
     return kMiss;
 }

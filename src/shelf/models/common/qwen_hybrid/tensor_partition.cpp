@@ -239,23 +239,42 @@ Status add_hybrid_layer_partitions(TensorPartitionPlan& plan,
 }
 
 Status add_lm_head_partitions(TensorPartitionPlan& plan, const QwenHybridConfig& config,
-                              const HybridPartition& partition) {
+                              std::uint32_t lm_head_tp_size,
+                              std::uint32_t lm_head_tp_rank) {
     if (config.tie_word_embeddings) {
         return Status::invalid_argument("lm_head partition requires untied embeddings",
                                         __FILE__, __LINE__);
     }
-    Status st = require_divisible(config.vocab_size, partition.tp_size,
+    if (lm_head_tp_size < 2u) {
+        return Status::invalid_argument("lm_head partition requires tp_size >= 2",
+                                        __FILE__, __LINE__);
+    }
+    if (lm_head_tp_rank >= lm_head_tp_size) {
+        return Status::invalid_argument("lm_head tp_rank out of range", __FILE__, __LINE__);
+    }
+    Status st = require_divisible(config.vocab_size, lm_head_tp_size,
                                   "hybrid tp requires vocab_size divisible by tp_size");
     if (!st.ok()) return st;
+    plan.head_tp_size = lm_head_tp_size;
+    plan.head_tp_rank = lm_head_tp_rank;
+    HybridPartition head_part;
+    head_part.tp_size = lm_head_tp_size;
+    head_part.tp_rank = lm_head_tp_rank;
+    head_part.hidden = config.hidden_size;
     const uint64_t vocab = config.vocab_size;
-    const uint64_t local_vocab = vocab / partition.tp_size;
-    const uint64_t vocab_offset = static_cast<uint64_t>(partition.tp_rank) * local_vocab;
+    const uint64_t local_vocab = vocab / lm_head_tp_size;
+    const uint64_t vocab_offset = static_cast<uint64_t>(lm_head_tp_rank) * local_vocab;
     const std::vector<TensorPartitionRange> vocab_range = {range_of(vocab_offset, local_vocab)};
-    st = add(plan, partition, "model.language_model.lm_head.weight", 0,
-             shape2(vocab, partition.hidden), vocab_range);
+    st = add(plan, head_part, "model.language_model.lm_head.weight", 0,
+             shape2(vocab, head_part.hidden), vocab_range);
     if (!st.ok()) return st;
-    return add(plan, partition, "lm_head.weight", 0, shape2(vocab, partition.hidden),
+    return add(plan, head_part, "lm_head.weight", 0, shape2(vocab, head_part.hidden),
                vocab_range);
+}
+
+Status add_lm_head_partitions(TensorPartitionPlan& plan, const QwenHybridConfig& config,
+                              const HybridPartition& partition) {
+    return add_lm_head_partitions(plan, config, partition.tp_size, partition.tp_rank);
 }
 
 Status add_embedding_partitions(TensorPartitionPlan& plan, const QwenHybridConfig& config,
