@@ -220,7 +220,8 @@ __global__ void __launch_bounds__(256) recall_scores_tiled(const _Float16 *input
     int kb_base = blockIdx.x * 128;
     if (kb_base >= eff_stride)
         return;
-    constexpr int NT = HeadGroups / 2;
+    constexpr int MT = HeadGroups == 1 ? 1 : 2;
+    constexpr int NT = HeadGroups == 1 ? 1 : HeadGroups / 2;
     __shared__ int s_ids[128];
     __shared__ _Float16 s_a[128][40];
     __shared__ _Float16 s_b[HeadGroups * 16][40];
@@ -229,8 +230,8 @@ __global__ void __launch_bounds__(256) recall_scores_tiled(const _Float16 *input
     if (t < 128)
         s_ids[t] = kb_base + t < eff_stride ? ids[size_t(r) * stride + kb_base + t] : -1;
     __syncthreads();
-    int w_k = wave & 3, w_h = wave >> 2;
-    F8 acc[2][NT]{};
+    int w_k = HeadGroups == 1 ? wave : (wave & 3), w_h = HeadGroups == 1 ? 0 : (wave >> 2);
+    F8 acc[MT][NT]{};
     const _Float16 *q_row = query + size_t(r) * heads * 512;
     int tok_lane = (t >> 2) & 63, k_lane = (t & 3) * 8;
     int h_lane = t >> 2;
@@ -242,21 +243,23 @@ __global__ void __launch_bounds__(256) recall_scores_tiled(const _Float16 *input
             *reinterpret_cast<uint4 *>(&s_a[tok][k_lane]) =
                 id >= 0 ? *reinterpret_cast<const uint4 *>(input + size_t(id) * 512 + k + k_lane) : uint4{};
         }
-        if (h_lane < HeadGroups * 16)
+        if (h_lane < HeadGroups * 16 && h_lane >= heads)
+            *reinterpret_cast<uint4 *>(&s_b[h_lane][k_lane]) = uint4{};
+        else if (h_lane < HeadGroups * 16)
             *reinterpret_cast<uint4 *>(&s_b[h_lane][k_lane]) =
                 *reinterpret_cast<const uint4 *>(q_row + size_t(h_lane) * 512 + k + k_lane);
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
-            H8 a[2];
+            H8 a[MT];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
                 a[mt] = half_frag(&s_a[(w_k + mt * 4) * 16 + lo][ks + hi * 4]);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 H8 b = half_frag(&s_b[(w_h * NT + nt) * 16 + lo][ks + hi * 4]);
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt)
+                for (int mt = 0; mt < MT; ++mt)
                     acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[mt], b, acc[mt][nt]);
             }
         }
@@ -274,28 +277,30 @@ __global__ void __launch_bounds__(256) recall_scores_tiled(const _Float16 *input
             else
                 *reinterpret_cast<uint4 *>(&s_a[tok][k_lane]) = uint4{};
         }
-        if (h_lane < HeadGroups * 16)
+        if (h_lane < HeadGroups * 16 && h_lane >= heads)
+            *reinterpret_cast<uint4 *>(&s_b[h_lane][k_lane]) = uint4{};
+        else if (h_lane < HeadGroups * 16)
             bf8_to_half8(*reinterpret_cast<const uint4 *>(qr_row + size_t(h_lane) * 256 + k + k_lane),
                          &s_b[h_lane][k_lane]);
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
-            H8 a[2];
+            H8 a[MT];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
                 a[mt] = half_frag(&s_a[(w_k + mt * 4) * 16 + lo][ks + hi * 4]);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 H8 b = half_frag(&s_b[(w_h * NT + nt) * 16 + lo][ks + hi * 4]);
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt)
+                for (int mt = 0; mt < MT; ++mt)
                     acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[mt], b, acc[mt][nt]);
             }
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int mt = 0; mt < MT; ++mt) {
         int kb_loc = (w_k + mt * 4) * 16;
         int kb = kb_base + kb_loc;
         if (kb >= eff_stride)
@@ -303,6 +308,8 @@ __global__ void __launch_bounds__(256) recall_scores_tiled(const _Float16 *input
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
             int h = (w_h * NT + nt) * 16 + lo;
+            if (h >= heads)
+                continue;
             float out_s[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -360,7 +367,7 @@ __global__ void __launch_bounds__(256) recall_values_tiled(const _Float16 *input
                                                              int chunk_rows) {
     int eff_stride = effective_stride(stride, contiguous, sliding, params, row_offset, chunk_rows);
     int limit = (eff_stride + 15) / 16 * 16;
-    constexpr int HC = HeadGroups == 2 ? 2 : 4;
+    constexpr int HC = HeadGroups == 1 ? 1 : (HeadGroups == 2 ? 2 : 4);
     constexpr int NC = 8 / HC;
     constexpr int NT = 16 / NC;
     __shared__ int s_ids[32];
@@ -383,13 +390,8 @@ __global__ void __launch_bounds__(256) recall_values_tiled(const _Float16 *input
             *reinterpret_cast<uint4 *>(&s_v[tok][lane * 8]) =
                 id >= 0 ? *reinterpret_cast<const uint4 *>(input + size_t(id) * 512 + cb_base + lane * 8) : uint4{};
         }
-        if (HeadGroups == 4) {
-            if (k + p_k < pitch)
-                bf8_to_half8(*reinterpret_cast<const uint4 *>(p_row + size_t(p_h) * pitch + k + p_k), &s_p[p_h][p_k]);
-            else
-                *reinterpret_cast<uint4 *>(&s_p[p_h][p_k]) = uint4{};
-        } else if (p_h < 32) {
-            if (k + p_k < pitch)
+        if (p_h < HeadGroups * 16) {
+            if (p_h < heads && k + p_k < pitch)
                 bf8_to_half8(*reinterpret_cast<const uint4 *>(p_row + size_t(p_h) * pitch + k + p_k), &s_p[p_h][p_k]);
             else
                 *reinterpret_cast<uint4 *>(&s_p[p_h][p_k]) = uint4{};
@@ -410,6 +412,8 @@ __global__ void __launch_bounds__(256) recall_values_tiled(const _Float16 *input
         __syncthreads();
     }
     int h = w_h * 16 + lo;
+    if (h >= heads)
+        return;
     _Float16 *dst = values + (size_t(r) * heads + h) * 512 + cb_base + w_c * (NT * 16) + hi * 8;
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
@@ -744,6 +748,10 @@ hipError_t shelf_hy4_mla_absorbed(const uint16_t *q, const void *folded, const u
         recall_scores_tiled<2><<<dim3((pitch + 127) / 128, 1, rows), 256, 0, stream>>>(
             input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
             chunk_rows);
+    else if (heads <= 16)
+        recall_scores_tiled<1><<<dim3((pitch + 127) / 128, 1, rows), 256, 0, stream>>>(
+            input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
+            chunk_rows);
     else
         recall_scores<<<dim3((pitch + 63) / 64, (heads + 15) / 16, rows), 128, 0, stream>>>(
             input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
@@ -761,6 +769,9 @@ hipError_t shelf_hy4_mla_absorbed(const uint16_t *q, const void *folded, const u
             input, probs, indices, heads, stride, pitch, values, params, contiguous, sliding, row_offset, chunk_rows);
     else if (heads == 32)
         recall_values_tiled<2><<<dim3(2, 1, rows), 256, 0, stream>>>(
+            input, probs, indices, heads, stride, pitch, values, params, contiguous, sliding, row_offset, chunk_rows);
+    else if (heads <= 16)
+        recall_values_tiled<1><<<dim3(2, 1, rows), 256, 0, stream>>>(
             input, probs, indices, heads, stride, pitch, values, params, contiguous, sliding, row_offset, chunk_rows);
     else
         recall_values<<<dim3(8, (heads + 15) / 16, rows), 128, 0, stream>>>(

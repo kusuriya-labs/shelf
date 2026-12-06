@@ -8,7 +8,7 @@
 
 namespace shelf::execution {
 
-bool moe_hybrid_decode_enabled(const runtime::Program& p, const HostExecutionContext& ctx) {
+bool moe_hybrid_decode_enabled(const runtime::Program& p, const HostExecutionContext& ctx, bool rank_local_conv) {
     static const bool enabled = [] {
         const char* value = std::getenv("SHELF_QWEN35MOE_FAST_DECODE");
         return (!value || std::strcmp(value, "0") != 0) &&
@@ -18,7 +18,7 @@ bool moe_hybrid_decode_enabled(const runtime::Program& p, const HostExecutionCon
     return enabled && p.execution_class == runtime::ExecutionClass::DECODE &&
         ctx.role == runtime::ExecutionRole::Decode && ctx.actual_rows == 1u &&
         ctx.num_requests == 1u && !ctx.num_prefill_requests && !ctx.num_verify_requests &&
-        !ctx.layer_override_count && !ctx.value_trace && !ctx.tp_active &&
+        !ctx.layer_override_count && !ctx.value_trace && (!ctx.tp_active || rank_local_conv) &&
         p.plan_scratch_slot != runtime::kNoWorkspace;
 }
 
@@ -122,9 +122,10 @@ Result<OptimizedLaunchResult> try_attn_prep(
 
 Result<OptimizedLaunchResult> try_moe_hybrid_decode_fusion(
     const Program& p, size_t i, size_t end, HostExecutionContext& ctx, hipStream_t stream) {
-    if (i + 1u >= end || !moe_hybrid_decode_enabled(p, ctx)) return kMiss;
+    if (i + 1u >= end) return kMiss;
     const auto& op = p.dispatches[i];
     const auto& next = p.dispatches[i + 1u];
+    if (!moe_hybrid_decode_enabled(p, ctx, op.kernel_id == KernelId::STATEFUL_CAUSAL_CONV1D)) return kMiss;
     if (op.kernel_id == KernelId::SPLIT) return try_attn_prep(p, i, end, ctx, stream);
     if (op.kernel_id == KernelId::STATEFUL_CAUSAL_CONV1D && next.kernel_id == KernelId::SILU &&
         op.output_count == 1u && next.input_count == 1u && next.input_slots[0] == op.output_slots[0]) {
@@ -139,13 +140,19 @@ Result<OptimizedLaunchResult> try_moe_hybrid_decode_fusion(
         auto s = resolve_elementwise_physical(p, next, ctx, silu);
         if (!c.ok()) return c.status();
         if (!s.ok()) return s.status();
+        if (ctx.tp_peer_armed &&
+            (op.output_slots[0] == ctx.tp_peer_value || next.output_slots[0] == ctx.tp_peer_value))
+            return kMiss;
         if (c.value() != PhysicalResolveStatus::Applicable ||
             s.value() != PhysicalResolveStatus::Applicable ||
             silu.profile != ElementwiseProfile::SiluF32ToBf16 || silu.rows != 1u ||
-            silu.features != 8192u || conv.args.conv_dim != 8192u ||
+            silu.features != conv.args.conv_dim ||
+            (conv.args.conv_dim != 8192u && conv.args.conv_dim != 10240u) ||
             conv.args.num_requests != 1u || conv.args.max_request_rows != 1u ||
             conv.args.row_parent || conv.args.conv_history_store ||
-            !disjoint(reinterpret_cast<uintptr_t>(conv.args.input), 16384u, silu.out0, 16384u))
+            !disjoint(reinterpret_cast<uintptr_t>(conv.args.input),
+                      size_t(conv.args.conv_dim) * 2u, silu.out0,
+                      size_t(conv.args.conv_dim) * 2u))
             return kMiss;
         return finish(kernel::launch_moe_hybrid_conv_silu(
             conv.args, reinterpret_cast<bf16_t*>(silu.out0), stream));

@@ -192,9 +192,20 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
     gpu.all_barrier->arrive_and_wait();
     std::string errors;
     if (op.rank == 0) {
-        if (!slot.tp_steps.empty() || slot.tail)
+        if (!slot.tp_steps.empty() || slot.tail || slot.sync_host)
             slot.release(gpu, errors);
         slot.tp_ranks = gpu.ranks;
+        if (gpu.tp_size > 1 && gpu.physical[0] != gpu.physical[1]) {
+            auto value = std::getenv("SHELF_HY4_CONT_GRAPH");
+            if (!value || std::string_view(value) != "0") {
+                const size_t bytes = max_graph_barriers * 4u * sizeof(uint32_t);
+                if (hipHostMalloc(&slot.sync_host, bytes, hipHostMallocMapped | hipHostMallocCoherent |
+                                                         hipHostMallocPortable) == hipSuccess)
+                    std::memset(slot.sync_host, 0, bytes);
+                else
+                    (void)hipGetLastError();
+            }
+        }
         gpu.capture_failed = false;
     }
     gpu.all_barrier->arrive_and_wait();
@@ -208,6 +219,8 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
     try {
         capture.begin(op.rank);
         body(slot);
+        if (capture.continuous())
+            capture.sync_all();
         hipGraphExec_t exec{};
         capture.finish(exec);
         slot.tp_captured[op.rank].push_back(exec);
@@ -245,9 +258,13 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
     return any_failed ? nullptr : &slot;
 }
 
-bool graph_enabled(const char *name) {
+bool graph_enabled([[maybe_unused]] const char *name) {
+#ifdef SHELF_HIP_GRAPH
     auto value = std::getenv(name);
     return !value || std::string_view(value) != "0";
+#else
+    return false;
+#endif
 }
 
 size_t swa_window_slots(const Residency &gpu) {

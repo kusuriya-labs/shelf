@@ -10,6 +10,7 @@ namespace shelf::hy4 {
 struct Residency;
 
 inline constexpr size_t graph_headroom = 256ull << 20;
+inline constexpr size_t max_graph_barriers = 1024;
 
 inline bool graph_topology(int ep, int tp, bool push, bool room, const std::array<std::array<bool, 4>, 4> &peer) {
     const int ranks = ep * tp;
@@ -88,6 +89,11 @@ struct GraphPlan {
     std::array<uint16_t *, 4> tp_hidden{};
     std::array<size_t, 4> tp_cursor{};
     int tp_ranks = 0;
+    uint32_t *sync_host = nullptr;
+    std::array<uint32_t *, 4> sync_dev{};
+    std::array<uint32_t *, 4> epoch_dev{};
+    std::array<size_t, 4> barrier_steps{};
+    std::array<std::array<size_t, 3>, 4> mode_steps{};
     std::array<RankEvent, 2> replay_done{};
     std::array<bool, 2> replay_recorded{};
     unsigned replay_slot{};
@@ -103,6 +109,10 @@ class GraphCapture {
     GraphPlan &plan;
     int rank = 0;
     GraphCapture(Residency &gpu, GraphPlan &plan, int rank = 0) : gpu(gpu), plan(plan), rank(rank) {}
+    bool continuous() const;
+    size_t step_parity(uint8_t mode);
+    void sync_ranks(uint32_t peer_mask);
+    void sync_all();
     void begin(int r);
     void finish(hipGraphExec_t &exec);
     void step(uint8_t sync_mode);

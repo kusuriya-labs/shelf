@@ -7,8 +7,37 @@ void collect(std::string &errors, hipError_t status) {
         errors += std::string(hipGetErrorString(status)) + "\n";
 }
 }
+bool GraphCapture::continuous() const {
+    return plan.sync_host != nullptr;
+}
+
+size_t GraphCapture::step_parity(uint8_t mode) {
+    return plan.mode_steps[rank][mode]++ & 1u;
+}
+
+void GraphCapture::sync_ranks(uint32_t peer_mask) {
+    const size_t s = plan.barrier_steps[rank]++;
+    if (s >= max_graph_barriers)
+        throw std::runtime_error("Hy4 連続 Graph バリア上限超過です");
+    tp_graph_barrier(plan.epoch_dev[rank] + s, plan.sync_dev[rank] + s * 4u, rank, peer_mask, gpu.compute[rank]);
+}
+
+void GraphCapture::sync_all() {
+    sync_ranks((1u << gpu.ranks) - 1u);
+}
+
 void GraphCapture::begin(int r) {
     checked(hipSetDevice(gpu.physical[r]));
+    if (continuous()) {
+        if (!plan.epoch_dev[r]) {
+            checked(hipMalloc(reinterpret_cast<void **>(&plan.epoch_dev[r]), max_graph_barriers * sizeof(uint32_t)));
+        }
+        checked(hipMemsetAsync(plan.epoch_dev[r], 0, max_graph_barriers * sizeof(uint32_t), gpu.compute[r]));
+        if (!plan.sync_dev[r]) {
+            checked(hipHostGetDevicePointer(reinterpret_cast<void **>(&plan.sync_dev[r]), plan.sync_host, 0));
+        }
+        checked(hipStreamSynchronize(gpu.compute[r]));
+    }
     checked(hipStreamBeginCapture(gpu.compute[r], hipStreamCaptureModeThreadLocal));
     active = r;
 }
@@ -24,6 +53,21 @@ void GraphCapture::finish(hipGraphExec_t &exec) {
 }
 
 void GraphCapture::step(uint8_t sync_mode) {
+    if (continuous()) {
+        uint32_t mask = 0;
+        if (sync_mode >= 2) {
+            mask = (1u << gpu.ranks) - 1u;
+        } else {
+            for (int p = 0; p < gpu.ranks; ++p) {
+                const bool same = sync_mode == 0 ? (p / gpu.tp_size == rank / gpu.tp_size)
+                                                 : (p % gpu.tp_size == rank % gpu.tp_size);
+                if (same)
+                    mask |= 1u << p;
+            }
+        }
+        sync_ranks(mask);
+        return;
+    }
     hipGraphExec_t exec{};
     finish(exec);
     plan.tp_captured[rank].push_back(exec);
@@ -238,6 +282,11 @@ void GraphPlan::release(Residency &gpu, std::string &errors) {
         tp_modes[r].clear();
         for (int slot = 0; slot < 2; ++slot)
             destroy_event(tp_rank_done[slot][r]);
+        if (epoch_dev[r]) {
+            collect(errors, hipFree(epoch_dev[r]));
+            epoch_dev[r] = nullptr;
+        }
+        sync_dev[r] = nullptr;
         for (auto &layer : layers) {
             destroy(layer.expert[r]);
             for (int slot = 0; slot < 2; ++slot) {
@@ -275,6 +324,12 @@ void GraphPlan::release(Residency &gpu, std::string &errors) {
     tp_hidden.fill(nullptr);
     tp_cursor.fill(0);
     tp_ranks = 0;
+    if (sync_host) {
+        collect(errors, hipHostFree(sync_host));
+        sync_host = nullptr;
+    }
+    barrier_steps = {};
+    mode_steps = {};
     key = {};
     logits = nullptr;
     tokens = nullptr;

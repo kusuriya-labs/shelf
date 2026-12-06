@@ -493,6 +493,8 @@ void run_attention_parity_tests() {
         {{4, 4, 16}, 24u, 4u, 48u, 6u, 4u, false, false, true,  false, false, "tree verify multi-split"},
         {{4, 4, 16}, 24u, 4u, 48u, 2u, 4u, false, false, false, true,  false, "qsa sparse rotg4"},
         {{4, 4, 16}, 24u, 4u, 48u, 48u, 1u, true, false, false, false, false, "prefill splitkv + direct"},
+        {{4, 4, 16}, 24u, 2u, 48u, 6u, 4u, false, true, false, false, false, "paged verify 24/2 k4v4 rows=6"},
+        {{5, 4, 16}, 24u, 2u, 48u, 12u, 4u, false, true, false, false, false, "paged verify 24/2 k5v4 rows=12"},
         {{4, 4, 16}, 24u, 4u, 48u, 6u, 4u, false, true,  false, false, false, "paged verify k4v4 rows=6"},
         {{5, 4, 16}, 24u, 4u, 48u, 12u, 4u, false, true, false, false, false, "paged verify k5v4 rows=12"},
     };

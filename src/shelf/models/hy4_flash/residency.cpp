@@ -892,7 +892,7 @@ void Residency::reduce_tp4(void *data, int rank, size_t bytes, GraphCapture *cap
     if (capture) {
         if (src_bytes > (2u << 20))
             throw std::runtime_error("Graph capture の転送サイズが大きすぎます");
-        const int buf_slot = int(capture->plan.tp_captured[rank].size() & 1u);
+        const int buf_slot = int(capture->step_parity(0));
         tp_ptr[rank] = data;
         tp_src_ptr[rank] = f32_src ? static_cast<const void *>(f32_src) : data;
         tp_bytes[rank] = src_bytes;
@@ -1116,16 +1116,23 @@ void Residency::reduce_pair(void *data, int rank, size_t bytes, bool ep, GraphCa
         if (mismatch)
             throw std::runtime_error("collective の転送サイズが一致しません");
         const uint8_t group = ep_size > 1 && tp_size > 1 ? 2 : (ep ? 1 : 0);
+        const uint32_t pair_mask = (1u << rank) | (1u << other);
+        auto sync_pair = [&]() {
+            if (capture->continuous())
+                capture->sync_ranks(pair_mask);
+            else
+                capture->step(group);
+        };
         const size_t half = max_bytes / 2;
         const bool full_buffer = src_bytes > half;
         if (full_buffer)
-            capture->step(group);
-        const size_t offset = full_buffer ? 0 : (capture->plan.tp_captured[rank].size() & 1u) * half;
+            sync_pair();
+        const size_t offset = full_buffer ? 0 : capture->step_parity(ep ? 1 : 0) * half;
         peer_copy(static_cast<uint8_t *>(recv[other]) + offset, src_ptr[rank], src_bytes, compute[rank]);
-        capture->step(group);
+        sync_pair();
         sum2(rank, static_cast<uint8_t *>(recv[rank]) + offset);
         if (full_buffer)
-            capture->step(group);
+            sync_pair();
         return;
     }
     auto &ready_events = ep ? ep_ready : tp_ready;
@@ -1337,7 +1344,7 @@ void Residency::tp_argmax(const float *vals, const int *ids, int *out_ids, int r
     if (!lm_head_tp || tp_size <= 1 || rows <= 0)
         return;
     if (capture) {
-        const int buf_slot = int(capture->plan.tp_captured[rank].size() & 1u);
+        const int buf_slot = int(capture->step_parity(2));
         auto slot_of = [&](int dst, int src_rank, int parity_idx) -> uint8_t * {
             return static_cast<uint8_t *>(lm_head_recv[dst]) + (size_t(parity_idx) * 4 + src_rank) * lm_argmax_stride;
         };
@@ -1415,6 +1422,7 @@ void Residency::tp_gather_logits(const float *local_logits, float *out_logits, i
         tp_scatter_logits(local_logits, static_cast<float *>(lm_dst_ptr[0]), rows, local_vocab, full_vocab,
                           rank * local_vocab, compute[rank]);
         capture->step(2);
+        all_barrier->arrive_and_wait();
         return;
     }
     check(hipSetDevice(physical[rank]));
@@ -1527,6 +1535,7 @@ void Residency::tp_broadcast_ids(int *ids, int rank, int rows, GraphCapture *cap
             for (int dst = 1; dst < ranks; ++dst)
                 peer_copy(lm_dst_ptr[dst], lm_dst_ptr[0], size_t(rows) * sizeof(int), compute[0]);
         capture->step(2);
+        all_barrier->arrive_and_wait();
         return;
     }
     const int p = lm_parity;

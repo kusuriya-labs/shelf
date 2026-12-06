@@ -16,7 +16,7 @@ Attention は展開前の KV latent を用い、query と value に fold 済み�
 
 Prefill の固定 EXL3 射影は 256 行以上で、K-major の trellis を N-major の INT8 タイルへ作業域内で展開する。同じタイルを複数の入力行で共有し、128 個の K 要素ごとに INT32 の積和へ入力スケールを掛ける。出力回転までの K の分割と BF16 丸め位置は小さい行数の経路と共通である。
 
-TP の eager 実行では共有 FFN が別の stream で動く。共有 FFN の作業域で最も高い使用位置を記録し、その後ろを routed expert に割り当てる。合流するまで、線形射影の一時領域と出力の両方を保護する。
+TP の eager 実行と rank 単位の連続 Graph では共有 FFN が別の stream で動く。共有 FFN の作業域で最も高い使用位置を記録し、その後ろを routed expert に割り当てる。合流するまで、線形射影の一時領域と出力の両方を保護する。
 
 `SHELF_HY4_MOE_PERSISTENT=1` は、EP=TP=1 の 1 行 MoE で有効になる実験用の経路である。既定値は無効。共有 expert の gate/up が同じビット幅で、gate/up/down が所定形状の 3 または 4 bit の場合に使う。expert の個別計時中は従来の経路を使う。
 ルーターは重みの正規化後に expert ID の昇順で書き出す。共有 expert と routed expert は、同じストリーム上で gate/up/SwiGLU と down の二段に分けて処理する。各段は固定数の CTA で出力タイルを分担する。down 完了後、各列の加重和を expert ID 順に BF16 で計算する。外側の latent 射影と hyper-connection は既存の経路を使う。
@@ -33,7 +33,7 @@ TP の生成とバッチセッションは rank 0 を呼び出し元のスレッ
 
 Target の Graph は各 MoE 層で scatter、rank ごとの expert、合流の順に実行する。scatter と expert の完了はホスト側で event を記録し、受信側の stream が待つ。合流後は同じ作業域を次の層で再利用し、最終層では head の正規化結果を DFly2 用の state に保存する。Graph キャッシュのキーには行数、verify、2048 境界までの行数、KV のバケット、作業域の開始位置を含める。単一 DFly2 は受理した行、位置、seed、入力 ID を起動ごとに更新する。サンプリング設定は DFly2 のキャッシュキーに含める。
 
-単一 GPU の `test_hy4_graph` は本体と DFly2 の checkpoint ディレクトリを引数に取る。42 層の計算を VRAM に収めるため、第 1 層の routed expert 重みを各層から参照する。各層の router と共有 expert、Attention、Engram、head、DFly2 は元の重みを使う。3・4 論理 rank の試験では rank ごとに stream と作業域を用意し、同じ物理 GPU 内で転送と event 同期を実行する。
+単一 GPU の `test_hy4_graph` は本体と DFly2 の checkpoint ディレクトリを引数に取る。42 層の計算を VRAM に収めるため、第 1 層の routed expert 重みを各層から参照する。各層の router と共有 expert、Attention、Engram、head、DFly2 は元の重みを使う。3・4 論理 rank の試験では rank ごとに stream と作業域を用意し、同じ物理 GPU 内で転送と event 同期を実行する。 `test_hy4_graph BODY DRAFT physical-tp 2` または `physical-tp 4` は 4 枚の物理 GPU に全重みを配置し、Target と DFly2 の eager・Graph の一致および capture 失敗時の復帰を照合する。
 
 `test_hy4_graph BODY DFLY transport` は転送方式、DFly2、Graph 設定、バッチ件数による greedy ID の一致と、作業域を異なる値で埋めたときのチャンク別 logits を検査する。末尾に配置表を渡すと、可視 GPU に全重みを実配置して同じ検査を行う。`test_hy4_graph BODY DFLY upload OWNERS` は実機の配置表で重みを予約・転送し、全 payload、expert 配置・射影表、fold 済み KV 射影をホストの基準と照合する。BODY に FP8 Engram の 4 表が必要である。1 GPU で OWNERS に `-` を渡すか省略すると、上記の expert 共有による検証を行う。末尾に `INPUT_IDS CHUNK LOGITS_FILE` を追加すると、同じプロセスで初回 prefill の全 logits を保存し、eager で再実行した各層の hidden state のハッシュ、rank の PCI アドレスと重み・作業域のアドレス、初回 logits との一致を出力してからアップロード内容を照合する。
 
@@ -59,7 +59,7 @@ DFly2 の候補数 `K` は 2〜5（既定 4）。`--dfly-adaptive` を有効に�
 | 17〜32（上限 4） | 2 / 3 | 1.50 以上 | 1.20 未満 |
 | 17〜32（上限 4） | 3 / 4 | 2.55 以上 | 2.25 未満 |
 
-TP=1（EP=1〜4）で `max_concurrent_requests=1..32`、TP=2（EP=1〜2）および TP=4（EP=1）で `max_concurrent_requests=1..16` を受け付け、`generate_batch`、`Hy4BatchSession`、および `batch_draft` を利用できる。TP>1 の HIP Graph（Target / DFly2 / Batch）は rank ごとに capture した段グラフを collective 境界で分割し、`TpGraphStep` として peer 完了 event で連鎖再生する。
+TP=1（EP=1〜4）で `max_concurrent_requests=1..32`、TP=2（EP=1〜2）および TP=4（EP=1）で `max_concurrent_requests=1..16` を受け付け、`generate_batch`、`Hy4BatchSession`、および `batch_draft` を利用できる。物理 GPU 間の TP では Target・DFly2・Batch を rank ごとに capture する。各 collective の参加 rank はシステムスコープの release/acquire で再生世代を同期し、TP・EP 用の受信領域を交互に使う。連続 Graph を無効にした場合は collective 境界で Graph を分割し、peer の完了 event で連鎖再生する。
 
 `generate_batch` は TP=1 で 1〜32 件、TP>1 で 1〜16 件を受け付ける。prefill は入力ごとに実行し、decode では処理中のスロットと位置を GPU に渡す。通常の dense・sliding decode は各層で全行のスコア計算、正規化、値の集約を 1 つのカーネルで行い、KV と index を一括更新する。疎な attention の対象になる位置はスロットごとに処理する。
 

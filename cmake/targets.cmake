@@ -108,6 +108,10 @@ target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/v
 target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_cpu_moe_runtime shelf_quant_reference)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES gfx1201)
 
+if(SHELF_HIP_GRAPH)
+    set_property(SOURCE src/shelf/models/hy4_flash/generate.hip APPEND PROPERTY COMPILE_DEFINITIONS SHELF_HIP_GRAPH)
+endif()
+
 if(SHELF_HY4_ONLY)
     return()
 endif()

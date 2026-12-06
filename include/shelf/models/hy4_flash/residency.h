@@ -238,6 +238,7 @@ struct Residency {
     const void *device(const Weight &w) const;
 };
 void peer_copy(void *dst, const void *src, size_t bytes, hipStream_t stream = nullptr);
+void tp_graph_barrier(uint32_t *rank_epoch, uint32_t *published, int rank, uint32_t mask, hipStream_t stream = nullptr);
 void tp_add_bf16(void *dst, const void *src, size_t bytes, hipStream_t stream = nullptr);
 void tp_sum_bf16_4(void *dst, const void *s0, const void *s1, const void *s2, const void *s3, size_t bytes,
                    hipStream_t stream = nullptr);

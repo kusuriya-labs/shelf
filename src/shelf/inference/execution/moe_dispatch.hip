@@ -441,6 +441,11 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         gd.output_slots[0] == sd.output_slots[0] ||
         ud.output_slots[0] == sd.output_slots[0])
         return false;
+    if (ctx.tp_peer_armed &&
+        (gd.output_slots[0] == ctx.tp_peer_value ||
+         ud.output_slots[0] == ctx.tp_peer_value ||
+         sd.output_slots[0] == ctx.tp_peer_value))
+        return false;
     if (gd.host_weight_index != ::shelf::runtime::kNoWeight ||
         ud.host_weight_index != ::shelf::runtime::kNoWeight)
         return false;
@@ -474,6 +479,7 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         return w.encoding == 4u && w.compute_spec == kMul24Spec &&
             w.codes != nullptr && w.exl3_suh != nullptr && w.exl3_svh != nullptr &&
             w.experts >= 2u && !w.cpu_moe_nmajor && w.exl3_rate_blocks() == nullptr &&
+            !w.output_col_total && !w.output_col_offset &&
             w.k_padded == w.cols && (w.cols & 127u) == 0u && (w.rows & 127u) == 0u;
     };
     if (!weight_ok(gw) || !weight_ok(uw)) return false;

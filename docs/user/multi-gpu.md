@@ -45,6 +45,7 @@ K128 一括セットを要求する量子化方式（例: EXL3 INT8 3.05bpw）�
 | `Qwen3.8-27B-EXL3-INT8-4bpw` | `qwen3_5` | dense / 64 層 | EXL3 INT8 4bpw | 対応 | — | 2 |
 | `Qwen3.8-Flash-Next-Quark-MXFP4` | `qwen4_exp` | MoE / 48 層 / 512 expert | MXFP4 | 対応 | 2 / 4 | 2 |
 | `Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 3.05bpw | 対応 | 2 / 4 | 1 |
+| `Qwen3.8-Flash-Next-EXL3-INT8-4bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 4bpw | 未計測 | 4 | 1 |
 | `Qwen3.8-Flash-Next-DFlash2` | `qwen3` | drafter / 5 層 | — | 未対応 | — | 1 |
 | `Qwen4-35B-A3B-EXL3-INT8-4bpw` | `qwen4_moe` | MoE / 40 層 / 256 expert | EXL3 INT8 4bpw | 未計測 | 未計測 | 2 |
 
@@ -73,6 +74,17 @@ K128 一括セットを要求する量子化方式（例: EXL3 INT8 3.05bpw）�
 - PP stage 内の EP / TP 展開は配線済みである。routed expert の TP 分割は
   量子化形式の alignment 条件を満たす checkpoint だけが起動できる。
 - `rotg4` KV（`rotg4` / `rotg4:k4v4` / `rotg4:k5v4`）は PP / EP / TP と併用できる（head_dim=256 の `rotg4` 形式は各ランクの local kv_heads に従って独立に量子化・attention する）。`Qwen4-35B-A3B` の 2× R9700 TP=2 構成における `rotg4:k4v4` 起動例を次節に示す。
+
+## R9700 4 枚での Flash モデルの生成
+
+Qwen3.8-Flash-Next EXL3-INT8 4 bpw は、PLE テーブルを含むモデルディレクトリを指定し、
+`--device 0,1,2,3 --tensor-parallel 1 --expert-parallel 4` で起動する。
+各 GPU が 128 個の routed expert を受け持つ。KV 形式は `--kv-cache-dtype bf16`、
+`fp8` または `rotg4:k4v4` で指定できる。
+
+Hy4-Flash EXL3-INT8 4 bpw は `shelf-compute hy4 generate` に TP=4・EP=1
+または TP=2・EP=2 に対応する配置表を渡す。DFly2 を使う場合は `--dfly-dir`
+でドラフトモデルを指定する。[配置表の生成と起動例](hy4_flash.md)
 
 ## 2 枚の R9700 で Qwen4-35B-A3B を実行する
 

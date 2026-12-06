@@ -1202,6 +1202,30 @@ void check_tp_capture_failure(Residency &gpu) {
     }
 }
 
+void check_tp_replay(Residency &gpu) {
+    const auto before_target = gpu.target_replays, before_draft = gpu.draft_replays;
+    auto eager = run_tp(gpu, false);
+    auto graph = run_tp(gpu, true);
+    for (size_t i = 0; i < eager.size(); ++i) {
+        if (eager[i].ids != graph[i].ids || eager[i].state != graph[i].state ||
+            !same_bits(eager[i].target_probs, graph[i].target_probs))
+            throw std::runtime_error("TP Target eager/graph が一致しません (step=" + std::to_string(i) + ")");
+        if (eager[i].draft != graph[i].draft)
+            throw std::runtime_error("TP DFly2 の候補 ID が一致しません (step=" + std::to_string(i) + ")");
+        if (!same_bits(eager[i].draft_probs, graph[i].draft_probs)) {
+            const auto &p = eager[i].draft_probs;
+            auto diff = std::mismatch(p.begin(), p.end(), graph[i].draft_probs.begin(),
+                                      [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); });
+            throw std::runtime_error("TP DFly2 の確率が一致しません (step=" + std::to_string(i) +
+                                     ", index=" + std::to_string(diff.first - p.begin()) + ")");
+        }
+    }
+    if (gpu.target_replays - before_target != 7 || gpu.draft_replays - before_draft != 7)
+        throw std::runtime_error("TP Graph の replay 回数が不正です");
+    check_tp_capture_failure(gpu);
+    printf("ep=%d tp=%d graph_parity=pass target=7/7 draft=7/7 capture_fallback=pass\n", gpu.ep_size, gpu.tp_size);
+}
+
 std::vector<float> tp_prefill_logits(Residency &gpu, const std::vector<int> &prompt, int chunk, int *head_arg = nullptr) {
     std::vector<float> logits(120832);
     int argmax_id = -1;
@@ -1400,20 +1424,7 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 }
                 if (std::string_view(transport) == "push") {
                     model.has_draft = true;
-                    const auto before_target = gpu.target_replays, before_draft = gpu.draft_replays;
-                    auto eager = run_tp(gpu, false);
-                    auto graph = run_tp(gpu, true);
-                    for (size_t i = 0; i < eager.size(); ++i) {
-                        if (eager[i].ids != graph[i].ids || eager[i].state != graph[i].state ||
-                            !same_bits(eager[i].target_probs, graph[i].target_probs))
-                            throw std::runtime_error("TP Target eager/graph が一致しません");
-                        if (eager[i].draft != graph[i].draft || !same_bits(eager[i].draft_probs, graph[i].draft_probs))
-                            throw std::runtime_error("TP DFly2 eager/graph が一致しません");
-                    }
-                    if (gpu.target_replays - before_target != 7 || gpu.draft_replays - before_draft != 7)
-                        throw std::runtime_error("TP Graph の replay 回数が不正です");
-                    check_tp_capture_failure(gpu);
-                    printf("ep=%d tp=%d graph_parity=pass target=7/7 draft=7/7 capture_fallback=pass\n", ep, tp);
+                    check_tp_replay(gpu);
                 }
                 gpu.shutdown();
             }
@@ -1662,6 +1673,20 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (argc == 5 && std::string_view(argv[3]) == "physical-tp") {
+            int tp = std::stoi(argv[4]);
+            if (tp != 2 && tp != 4)
+                throw std::invalid_argument("physical-tp は 2 または 4 を指定してください");
+            int ep = 4 / tp;
+            Checkpoint model(argv[1], resolve_engram(argv[1]), argv[2], make_tp_owners(tp == 4 ? 4 : ep), ep, tp);
+            Residency gpu(model, 2080);
+            auto st = gpu.reserve();
+            if (!st.ok()) throw std::runtime_error(st.message());
+            gpu.upload();
+            check_tp_replay(gpu);
+            gpu.shutdown();
+            return 0;
+        }
         if ((argc == 4 || argc == 5) && std::string_view(argv[3]) == "tp") {
             compare_tp(argv[1], argc == 5 ? Path(argv[4]) : resolve_engram(argv[1]), argv[2]);
             return 0;

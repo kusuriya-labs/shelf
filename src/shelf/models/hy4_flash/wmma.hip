@@ -367,15 +367,16 @@ __global__ void expert_batch(const int8_t *codes, const float *scales, const Hy4
         return;
     }
     if constexpr (Decode) {
-        if (k == 1536 && n == 1536 && matrix.bits == 4) {
+        if (matrix.bits == 4 && ((k == 1536 && (n == 1536 || n == 768)) || (k == 768 && n == 1536))) {
+            const int sd = k / 128;
             if (batch.count == 1)
                 shelf::kernel::exl3_detail::mul24::group_body<4, 1, false, 4, false, KMajor>(
-                    codes + first * 1536, scales + first * 12, 1536, 12, weight, partial + first * 1536, 1,
-                    nullptr, 1536, 1536, 12, 1, blockIdx.x, 0);
+                    codes + first * k, scales + first * sd, k, sd, weight, partial + first * n, 1,
+                    nullptr, n, k, sd, 1, blockIdx.x, 0);
             else
                 shelf::kernel::exl3_detail::mul24::group_body<4, 1, false, 4, false, KMajor, true>(
-                    codes + first * 1536, scales + first * 12, 1536, 12, weight, partial + first * 1536, batch.count,
-                    nullptr, 1536, 1536, 12, 1, blockIdx.x, 0);
+                    codes + first * k, scales + first * sd, k, sd, weight, partial + first * n, batch.count,
+                    nullptr, n, k, sd, 1, blockIdx.x, 0);
             return;
         }
     }

@@ -65,6 +65,7 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
     const unsigned tid = threadIdx.x, lane = tid & 31, wave = tid / 32;
     const unsigned col = lane & 15, half = lane / 16;
     const unsigned head = blockIdx.y;
+    const unsigned kv_head = a.kv_heads == 2u ? (head >> 1u) : head;
     const unsigned rows = a.rows;
     const unsigned qid = wave * 16 + col;
     const unsigned row = min(qid / 6, rows - 1);
@@ -98,7 +99,7 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
         for (unsigned item = tid; item < 16 * 32; item += waves * 32) {
             const unsigned token = item / 32, dim = (item & 31) * 8;
             const unsigned source_token = min(token, last - pg * 16);
-            const size_t vec = ((size_t(a.layer) * a.num_pages + phys) * 16 + source_token) * 4 + head;
+            const size_t vec = ((size_t(a.layer) * a.num_pages + phys) * 16 + source_token) * a.kv_heads + kv_head;
             if constexpr (dtype == KVCacheDType::ROTG4) {
                 const unsigned pos = pg * 16u + source_token;
                 const unsigned sid =
@@ -110,8 +111,8 @@ __global__ __launch_bounds__(waves * 32) void verify_pages(PagedAttentionCommonA
                 if (sid < cache.sink_slots && cache.k_sink != nullptr && cache.v_sink != nullptr) {
                     const size_t soff =
                         ((size_t(a.layer) * cache.sink_slots + sid) * cache.sink_slot_tokens + source_token) *
-                            (4u * 256u) +
-                        size_t(head) * 256u + dim;
+                            (size_t(a.kv_heads) * 256u) +
+                        size_t(kv_head) * 256u + dim;
                     __builtin_memcpy(keys[token] + dim, cache.k_sink + soff, 16);
                     short v[8];
                     __builtin_memcpy(v, cache.v_sink + soff, 16);

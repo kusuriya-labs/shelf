@@ -184,10 +184,11 @@ __global__ void __launch_bounds__(256) moe_hybrid_residual_norm(
 
 hipError_t launch_moe_hybrid_conv_silu(const GdnConv1dArgs& a, bf16_t* out, hipStream_t stream) {
     if (!out || !a.input || !a.conv_state || !a.conv_weight || !a.requests ||
-        a.conv_dim != 8192u || a.conv_history != 3u || a.actual_rows != 1u ||
+        (a.conv_dim != 8192u && a.conv_dim != 10240u) ||
+        a.conv_history != 3u || a.actual_rows != 1u ||
         a.num_requests != 1u || a.max_request_rows != 1u || a.row_parent || a.conv_history_store)
         return hipErrorInvalidValue;
-    moe_hybrid_conv_silu<<<64, 128, 0, stream>>>(a, reinterpret_cast<bf16*>(out));
+    moe_hybrid_conv_silu<<<a.conv_dim / 128u, 128, 0, stream>>>(a, reinterpret_cast<bf16*>(out));
     return hipGetLastError();
 }
 

@@ -2404,7 +2404,7 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
     static const bool enabled = std::getenv("SHELF_DISABLE_FINAL_RQ") == nullptr &&
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr &&
         std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr && std::getenv("SHELF_EXL3_INT8_DENSE") == nullptr;
-    if (!enabled || ctx.value_trace || ctx.layer_override_count || ctx.tp_active ||
+    if (!enabled || ctx.value_trace || ctx.layer_override_count ||
         ctx.num_prefill_requests || !ctx.batch_context ||
         ctx.actual_rows == 0u || ctx.actual_rows > 32u || ctx.actual_outputs == 0u ||
         ctx.actual_outputs > 32u || i + 1u >= end || !ctx.weights) return miss;
@@ -2428,7 +2428,9 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
     const uint32_t features = w.cols;
     if ((has_norm ? (w.rows != 248320u || w.exl3_ka != 6u || w.exl3_half)
                   : ((w.rows % 128u) != 0u || w.exl3_ka == 0u)) ||
-        (features != 5120u && !qwen_moe) || (!has_norm && features != 2048u) ||
+        (features != 5120u && features != 2560u && !qwen_moe) ||
+        (!has_norm && features != 2048u && features != 2560u) ||
+        (ctx.tp_active && (features != 2560u || ctx.tp_peer_armed)) ||
         w.k_padded != w.cols ||
         w.encoding != 4u || w.experts != 1u || w.plamo_exl3_linear || w.device_ptr ||
         !w.codes || !w.exl3_suh || !w.exl3_svh || w.preshuffled ||
@@ -3260,7 +3262,8 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                         gate.ok() && linear_out.ok() && gate.value().row_domain == linear_out.value().row_domain &&
                         sb && mb && sb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                         mb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
-                         ((w.rows == 5120u && w.cols == 6144u) || qwen_moe) &&
+                         (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) || qwen_moe) &&
+                         (!ctx.tp_peer_armed || linear.output_slots[0] != ctx.tp_peer_value) &&
                          w.k_padded == w.cols &&
                          (w.exl3_rate_blocks() || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
                         w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&

@@ -24,9 +24,9 @@ EP や TP で長い入力を処理する場合、compute では `--chunk 2048` �
 
 ## HIP Graph の切り替え
 
-TP=1（EP=1〜4）、TP=2（EP=1〜2）、または TP=4（EP=1）で push 転送を使用し、すべての GPU 間で peer access が有効な場合、バッチ decode と verify に層ごと・段階ごとの HIP Graph を使用する。DFly2 は `--dfly-drafts`（または環境変数 `SHELF_HY4_DFLY_DRAFTS`）で 1 ラウンドあたりの候補数 `K` を `2, 3, 4, 5` から指定でき、既定は `4` である。バッチの上限は TP=1 で 32 スロット、TP>1 で 16 スロットである。`--dfly-adaptive`（または `SHELF_HY4_DFLY_ADAPTIVE=1`、既定オフ）を指定すると、各要求が直近に受理した候補数の移動平均と稼働スロット数に応じて、その要求の K を動的に切り替える。17 スロット以上では上限は 4 になる。同じバッチに異なる K が混在しても、Target は各要求の候補をまとめて検証する。K が均一なラウンドは HIP Graph、混在するラウンドは eager で実行する。初回のバッチ形状では Graph を作成し、同じ形状と対応するコンテキスト長では再利用する。Target は `SHELF_HY4_GRAPH=0`、DFly2 は `SHELF_HY4_DRAFT_GRAPH=0` で個別に eager 実行へ切り替えられる。
+`SHELF_HIP_GRAPH=ON` のビルドで TP=1（EP=1〜4）、TP=2（EP=1〜2）、または TP=4（EP=1）の push 転送を使用し、すべての GPU 間で peer access が有効な場合、バッチ decode と verify に HIP Graph を使用する。物理 GPU 間の TP では各 rank の Graph 内で同期する。比較用に collective 境界で分割する場合は `SHELF_HY4_CONT_GRAPH=0` を指定する。DFly2 は `--dfly-drafts`（または環境変数 `SHELF_HY4_DFLY_DRAFTS`）で 1 ラウンドあたりの候補数 `K` を `2, 3, 4, 5` から指定でき、既定は `4` である。バッチの上限は TP=1 で 32 スロット、TP>1 で 16 スロットである。`--dfly-adaptive`（または `SHELF_HY4_DFLY_ADAPTIVE=1`、既定オフ）を指定すると、各要求が直近に受理した候補数の移動平均と稼働スロット数に応じて、その要求の K を動的に切り替える。17 スロット以上では上限は 4 になる。同じバッチに異なる K が混在しても、Target は各要求の候補をまとめて検証する。K が均一なラウンドは HIP Graph、混在するラウンドは eager で実行する。初回のバッチ形状では Graph を作成し、同じ形状と対応するコンテキスト長では再利用する。Target は `SHELF_HY4_GRAPH=0`、DFly2 は `SHELF_HY4_DRAFT_GRAPH=0` で個別に eager 実行へ切り替えられる。
 
-`placement.py` は各 rank の `peak_estimate` に Graph 用の 256 MiB を含める。実行時は、重み、KV、作業域の予約後にこの余裕を確保できる場合に Graph を有効にする。余裕不足、capture 失敗、EP のプロファイル取得時は eager 実行を使用する。単一スロットの DFly2 は TP=1 かつ `lm_head` 語彙分割が無効な場合は rank 0 で完結し peer / host 転送時にも Graph を使用できるが、`lm_head` 語彙分割が有効な複数 GPU 実行（既定有効、`SHELF_HY4_LM_HEAD_TP=0` で無効化）や TP>1 構成では全 rank で `lm_head` を並列実行するため push かつ全 peer access 時に段階 Graph で実行する。
+`placement.py` は各 rank の `peak_estimate` に Graph 用の 256 MiB を含める。実行時は、重み、KV、作業域の予約後にこの余裕を確保できる場合に Graph を有効にする。余裕不足、capture 失敗、EP のプロファイル取得時は eager 実行を使用する。単一スロットの DFly2 は TP=1 かつ `lm_head` 語彙分割が無効な場合は rank 0 で完結し peer / host 転送時にも Graph を使用できるが、`lm_head` 語彙分割が有効な複数 GPU 実行（既定有効、`SHELF_HY4_LM_HEAD_TP=0` で無効化）や TP>1 構成では全 rank で `lm_head` を並列実行するため、push かつ全 peer access 時に Graph で実行する。
 
 ## EP=2 × TP=2 の例
 

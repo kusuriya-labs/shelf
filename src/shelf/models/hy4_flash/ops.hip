@@ -565,6 +565,29 @@ __global__ void scatter_logits_vec4_kernel(const float4 *src, float4 *dst, int r
     int c = int(idx - size_t(r) * local_v4);
     dst[size_t(r) * full_v4 + off_v4 + c] = src[idx];
 }
+__global__ void graph_barrier_kernel(uint32_t *rank_epoch, uint32_t *published, int rank, uint32_t mask) {
+    if (threadIdx.x != 0 || blockIdx.x != 0)
+        return;
+    __threadfence_system();
+    const uint32_t epoch = (*rank_epoch) + 1u;
+    *rank_epoch = epoch;
+    __hip_atomic_store(published + rank, epoch, __ATOMIC_RELEASE,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+    uint32_t peers = mask & ~(1u << rank);
+    while (peers) {
+        const int p = __ffs(peers) - 1;
+        if (int32_t(__hip_atomic_load(published + p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - epoch) >= 0) {
+            peers &= ~(1u << p);
+        } else {
+            __builtin_amdgcn_s_sleep(2);
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+void tp_graph_barrier(uint32_t *rank_epoch, uint32_t *published, int rank, uint32_t mask, hipStream_t stream) {
+    graph_barrier_kernel<<<1, 32, 0, stream>>>(rank_epoch, published, rank, mask);
+    checked(hipGetLastError());
+}
 void tp_sum_bf16_4(void *dst, const void *s0, const void *s1, const void *s2, const void *s3, size_t bytes,
                    hipStream_t stream) {
     if (!bytes)

@@ -140,7 +140,9 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
         const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
             rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
         if (linear_out.ok() && linear_out.value().row_domain == input.value().row_domain &&
-            ((w.rows == 5120u && w.cols == 6144u) || (qwen_moe && w.rows == 2048u && w.cols == 4096u)) &&
+            (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) ||
+             (qwen_moe && w.rows == 2048u && w.cols == 4096u)) &&
+            (!ctx.tp_peer_armed || d.output_slots[0] != ctx.tp_peer_value) &&
             w.k_padded == w.cols && (w.exl3_rate_blocks() || (w.exl3_ka >= 2u && w.exl3_ka <= 4u)) &&
             w.encoding == 4u && w.experts == 1u && !w.plamo_exl3_linear && !w.device_ptr &&
             w.codes && w.exl3_suh && w.exl3_svh && !w.preshuffled &&
