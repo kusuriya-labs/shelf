@@ -1,5 +1,6 @@
 #include <shelf/models/qwen4/moe/executor_definition.h>
 
+#include <shelf/inference/execution/qwen4_35b_megakernel.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
@@ -76,8 +77,20 @@ Result<runtime::ModelDefinition> build_model_definition(
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
-    exec_config.qwen4_35b_megakernel =
-        qwen4::qwen4_35b_megakernel_capable(cfg, model.weights());
+    if (qwen4::qwen4_35b_megakernel_capable(cfg, model.weights())) {
+        exec_config.custom_decode.dispatch_tag = 2u;
+        exec_config.custom_decode.whole_program_dispatch =
+            &::shelf::execution::try_qwen4_35b_megakernel;
+        exec_config.custom_decode.whole_program_eligible =
+            &::shelf::execution::qwen4_35b_megakernel_eligible;
+        exec_config.custom_decode.program_fingerprint =
+            &::shelf::execution::qwen4_35b_megakernel_program_fingerprint;
+        exec_config.custom_decode.graph_compatible =
+            &::shelf::execution::qwen4_35b_megakernel_graph_compatible;
+        exec_config.custom_decode.destroy_cache =
+            &::shelf::execution::destroy_qwen4_35b_megakernel_cache_opaque;
+        exec_config.custom_decode.require_zero_target_taps = false;
+    }
 
     ::shelf::runtime::ModelDefinition definition;
     definition.input = std::move(input);
@@ -98,6 +111,6 @@ std::size_t mtp_grouped_executor_bytes(const Qwen4MoeModel& model,
                                        : model.weights().ffn.front().experts.local_experts));
 }
 
-}  // namespace moe
-}  // namespace qwen4
-}  // namespace shelf
+}
+}
+}

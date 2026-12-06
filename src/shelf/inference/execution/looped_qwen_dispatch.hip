@@ -66,8 +66,8 @@ Result<OptimizedLaunchResult> try_launch_looped_workspace_entry(
     args.anchor = an.value().ptr;
     args.norm_s = norm_ptr;
     args.norm_a = norm_ptr + H;
-    args.entry_a = w_a.device_ptr;
-    args.entry_b = w_b.device_ptr;
+    args.entry_a = w_a.payload.bf16.data;
+    args.entry_b = w_b.payload.bf16.data;
     args.gs_eff = gate_ptr;
     args.gm_eff = gate_ptr + H;
     args.scratch = ctx.scratch;
@@ -136,8 +136,8 @@ Result<OptimizedLaunchResult> try_launch_looped_cross_pass_mixer(
     args.x = xv.value().ptr;
     args.m_prev = mp.value().ptr;
     args.norm_w = static_cast<const float*>(p_norm.device_ptr);
-    args.mix_a = w_a.device_ptr;
-    args.mix_b = w_b.device_ptr;
+    args.mix_a = w_a.payload.bf16.data;
+    args.mix_b = w_b.payload.bf16.data;
     args.g_eff = gate_ptr;
     args.dk_eff = gate_ptr + H;
     args.scratch = ctx.scratch;
@@ -213,8 +213,8 @@ Result<OptimizedLaunchResult> try_launch_looped_lora_add(
     if (w_a.payload_dtype != w_b.payload_dtype) return bad("looped lora: weight dtype mismatch");
     args.bf16_intermediates = b.flags != 0u;
     args.f32_weights = w_a.payload_dtype == ValueDType::F32;
-    args.lora_a = w_a.device_ptr;
-    args.lora_b = w_b.device_ptr;
+    args.lora_a = w_a.payload.bf16.data;
+    args.lora_b = w_b.payload.bf16.data;
     args.gate_eff = gate_ptr;
     args.scratch = ctx.scratch;
     args.output = out.value().ptr;

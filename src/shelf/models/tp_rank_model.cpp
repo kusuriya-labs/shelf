@@ -1,23 +1,21 @@
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/tp_group.h>
 
-#include <shelf/models/model_weights_factory.h>
-#include <shelf/models/qwen35/weights/tp_rank_model.h>
+#include <shelf/models/model_descriptor.h>
+#include <shelf/models/qwen35/model/qwen35_model.h>
+#include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
+#include <shelf/models/qwen4/exp/model.h>
+#include <shelf/models/qwen4/moe/model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
-#include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
-#include <shelf/models/qwen4/exp/tp_rank_model.h>
-#include <shelf/models/qwen4/moe/tp_rank_model.h>
 
 #include <cstdio>
-#include <memory>
 
 namespace shelf::models {
-
 namespace {
 
 namespace q35r = shelf::runtime;
 
-}  // namespace
+}
 
 const shelf::qwen_hybrid::QwenHybridConfig* rank_hybrid_config(
     const shelf::runtime::TpRankModel* model) {
@@ -35,39 +33,20 @@ Status select_tp_rank_model(q35r::TpCoordinatorConfig& config) {
         return Status::invalid_argument("tp coordinator already has a rank model builder",
                                         __FILE__, __LINE__);
     }
-    auto classification_result = classify_model_dir(config.model_dir);
-    if (!classification_result.ok()) return classification_result.status();
-    const ModelClassification classification = classification_result.value();
-    if (classification.architecture == ModelArchitecture::Inkling2)
-        return Status::unsupported("inkling2: tensor/expert parallel is not supported", __FILE__, __LINE__);
-    config.combine_backend =
-        (classification.checkpoint == CheckpointContract::Qwen35Dense ||
-         classification.checkpoint == CheckpointContract::Qwen4Exp)
-            ? ::shelf::runtime::TpCombineBackend::StreamSignal
-            : ::shelf::runtime::TpCombineBackend::Event;
+    auto desc_res = find_model_descriptor(config.model_dir);
+    if (!desc_res.ok()) {
+        return Status::unsupported(desc_res.status().message().c_str(), __FILE__, __LINE__);
+    }
+    const ModelDescriptor* desc = desc_res.value();
+    if (desc->select_tp_rank_builder == nullptr) {
+        return Status::unsupported("tensor/expert parallel is not supported", __FILE__, __LINE__);
+    }
+    Status st = desc->select_tp_rank_builder(config.model_dir, config);
+    if (!st.ok()) return st;
     std::fprintf(stderr, "TP_COMBINE_BACKEND=%s\n",
                  config.combine_backend == ::shelf::runtime::TpCombineBackend::StreamSignal
                      ? "stream-signal"
                      : "event");
-    if (classification.architecture == ModelArchitecture::HunyuanDense)
-        return Status::unsupported("hunyuan_v1_dense: runtime path is not connected", __FILE__, __LINE__);
-    if (classification.architecture == ModelArchitecture::Plamo3)
-        return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
-    if (classification.checkpoint == CheckpointContract::Qwen4Exp) {
-        config.build_rank_model = &shelf::qwen4::exp::build_qwen4exp_tp_rank_model;
-        config.prefetch_rank_model = &shelf::qwen4::exp::prefetch_ple_table;
-        config.release_rank_model = &shelf::qwen4::exp::release_prefetched_ple_table;
-        return Status::make_ok();
-    }
-    if (classification.checkpoint == CheckpointContract::Qwen4Moe) {
-        config.build_rank_model = &shelf::qwen4::moe::build_qwen4moe_tp_rank_model;
-        config.prefetch_rank_model = &shelf::qwen4::moe::prefetch_ple_table;
-        config.release_rank_model = &shelf::qwen4::moe::release_prefetched_ple_table;
-        return Status::make_ok();
-    }
-    config.build_rank_model = classification.ffn == FfnKind::Moe
-        ? &shelf::qwen35::moe::build_tp_rank_model
-        : &shelf::qwen35::build_tp_rank_model;
     return Status::make_ok();
 }
 
@@ -86,18 +65,12 @@ Result<TpGroup> TpGroup::create(const q35r::TpCoordinatorConfig& config_in) {
     if (model == nullptr) {
         return Status::invalid_state("tp rank 0 built no model", __FILE__, __LINE__);
     }
-    if (const auto* q4m = model->qwen4moe_model()) {
-        group.model_.emplace(LoadedModel::borrow(*q4m));
-    } else if (const auto* q4 = model->qwen4exp_model()) {
-        group.model_.emplace(LoadedModel::borrow(*q4));
-    } else if (const auto* grouped = model->grouped_model()) {
-        group.model_.emplace(LoadedModel::borrow(*grouped));
-    } else if (const auto* dense = model->dense_model()) {
-        group.model_.emplace(LoadedModel::borrow(*dense));
-    } else {
+    if (model->qwen4moe_model() == nullptr && model->qwen4exp_model() == nullptr &&
+        model->grouped_model() == nullptr && model->dense_model() == nullptr) {
         return Status::invalid_state("tp rank 0's model names no family", __FILE__, __LINE__);
     }
+    group.model_.emplace(LoadedModel::borrow_rank_model(*model));
     return group;
 }
 
-}  // namespace shelf::models
+}

@@ -70,17 +70,16 @@ rt::WeightSlot expert_plane(uint32_t rows, uint32_t cols, uint32_t experts) {
     s.rows = rows;
     s.cols = cols;
     s.k_padded = cols;
-    s.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Mxfp4);
-    s.compute_spec =
-        static_cast<uint8_t>(shelf::quantization::ComputeSpecId::MXFP4_W4A8_F32_BF16);
-    s.codes_row_stride_bytes = (cols / 32u) * qmx::mxfp4_native_block_bytes;
-    s.scale_row_stride_bytes = cols / 32u;
-    s.storage_scale_stride_bytes = cols / 32u;
-    s.weight_scale_group = 32u;
-    s.preshuffled = true;
+    s.format = shelf::quantization::WeightFormat::Mxfp4G32;
+    s.compute = shelf::quantization::ComputePolicy::W4A8AccumF32;
+    s.payload.block.codes_row_stride_bytes = (cols / 32u) * qmx::mxfp4_native_block_bytes;
+    s.payload.block.scale_row_stride_bytes = cols / 32u;
+    s.payload.block.storage_scale_stride_bytes = cols / 32u;
+    s.payload.block.weight_scale_group = 32u;
+    s.payload.block.preshuffled = true;
     s.experts = experts;
-    s.codes_batch_stride_bytes = qmx::mxfp4_native_codes_batch_stride_bytes(rows, cols);
-    s.scales_batch_stride_bytes = qmx::mxfp4_native_scale_batch_stride_bytes(rows, cols);
+    s.payload.block.codes_batch_stride_bytes = qmx::mxfp4_native_codes_batch_stride_bytes(rows, cols);
+    s.payload.block.scales_batch_stride_bytes = qmx::mxfp4_native_scale_batch_stride_bytes(rows, cols);
     return s;
 }
 
@@ -236,9 +235,9 @@ int main() {
 
     for (auto& w : weights) {
         const std::size_t codes_bytes =
-            static_cast<std::size_t>(w.codes_batch_stride_bytes * w.experts);
+            static_cast<std::size_t>(w.payload.block.codes_batch_stride_bytes * w.experts);
         const std::size_t scales_bytes =
-            static_cast<std::size_t>(w.scales_batch_stride_bytes * w.experts);
+            static_cast<std::size_t>(w.payload.block.scales_batch_stride_bytes * w.experts);
         const std::size_t ref_bytes = static_cast<std::size_t>(w.rows) * w.experts;
         const std::vector<uint8_t> codes = host_bytes(codes_bytes, 0x9e3779b9u);
         const std::vector<uint8_t> scales = host_bytes(scales_bytes, 0x85ebca6bu);
@@ -252,10 +251,10 @@ int main() {
             std::printf("FAIL plane upload\n");
             return 1;
         }
-        w.codes = dc;
-        w.scales = ds;
-        w.row_ref = dr;
-        w.row_ref_exact = true;
+        w.payload.block.codes = dc;
+        w.payload.block.scales = ds;
+        w.payload.block.row_ref = dr;
+        w.payload.block.row_ref_exact = true;
     }
     rt::WeightSlot* device_weights = nullptr;
     {
@@ -454,14 +453,14 @@ int main() {
             stream) != hipSuccess)
         check(false, "reference w13 plane launch");
     if (kn::launch_gemm_mxfp4_w4a8_grouped(
-            static_cast<const uint8_t*>(weights[v.w13_index].codes),
-            static_cast<const uint8_t*>(weights[v.w13_index].scales),
-            static_cast<const uint8_t*>(weights[v.w13_index].row_ref),
+            static_cast<const uint8_t*>(weights[v.w13_index].payload.block.codes),
+            static_cast<const uint8_t*>(weights[v.w13_index].payload.block.scales),
+            static_cast<const uint8_t*>(weights[v.w13_index].payload.block.row_ref),
             reinterpret_cast<const int8_t*>(r_plane13), r_plane13_scales, r_y13,
             kn::Mxfp4GemmOutputDType::BF16, kFused, kHidden, kFused,
-            weights[v.w13_index].codes_batch_stride_bytes,
-            weights[v.w13_index].scales_batch_stride_bytes,
-            weights[v.w13_index].scale_row_stride_bytes, layout13.code_row_stride_bytes,
+            weights[v.w13_index].payload.block.codes_batch_stride_bytes,
+            weights[v.w13_index].payload.block.scales_batch_stride_bytes,
+            weights[v.w13_index].payload.block.scale_row_stride_bytes, layout13.code_row_stride_bytes,
             layout13.scale_row_stride_bytes, y13_stride, r_group_expert, r_group_rows,
             r_group_count, group_capacity, stream) != hipSuccess)
         check(false, "reference grouped w13 launch");
@@ -474,14 +473,14 @@ int main() {
             stream) != hipSuccess)
         check(false, "reference w2 plane launch");
     if (kn::launch_gemm_mxfp4_w4a8_grouped(
-            static_cast<const uint8_t*>(weights[v.w2_index].codes),
-            static_cast<const uint8_t*>(weights[v.w2_index].scales),
-            static_cast<const uint8_t*>(weights[v.w2_index].row_ref),
+            static_cast<const uint8_t*>(weights[v.w2_index].payload.block.codes),
+            static_cast<const uint8_t*>(weights[v.w2_index].payload.block.scales),
+            static_cast<const uint8_t*>(weights[v.w2_index].payload.block.row_ref),
             reinterpret_cast<const int8_t*>(r_plane2), r_plane2_scales, r_expert,
             kn::Mxfp4GemmOutputDType::BF16, kHidden, kInter, kHidden,
-            weights[v.w2_index].codes_batch_stride_bytes,
-            weights[v.w2_index].scales_batch_stride_bytes,
-            weights[v.w2_index].scale_row_stride_bytes, layout2.code_row_stride_bytes,
+            weights[v.w2_index].payload.block.codes_batch_stride_bytes,
+            weights[v.w2_index].payload.block.scales_batch_stride_bytes,
+            weights[v.w2_index].payload.block.scale_row_stride_bytes, layout2.code_row_stride_bytes,
             layout2.scale_row_stride_bytes, expert_stride, r_group_expert, r_group_rows,
             r_group_count, group_capacity, stream) != hipSuccess)
         check(false, "reference grouped w2 launch");

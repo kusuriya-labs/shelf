@@ -1,4 +1,4 @@
-#include <shelf/inference/execution/hunyuan_decode.h>
+#include <shelf/models/hunyuan_dense/model/decode_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/fused/hunyuan_dense/decode.h>
@@ -7,10 +7,12 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace shelf::execution {
-Result<OptimizedLaunchResult> try_hunyuan_decode(const runtime::Program& p, size_t i, size_t end,
-                                                 HostExecutionContext& c, hipStream_t stream) {
-    const OptimizedLaunchResult miss{};
+namespace shelf::hunyuan_dense {
+
+Result<execution::OptimizedLaunchResult> try_hunyuan_decode(
+    const runtime::Program& p, size_t i, size_t end,
+    execution::HostExecutionContext& c, hipStream_t stream) {
+    const execution::OptimizedLaunchResult miss{};
     using K = runtime::KernelId;
     static const bool enabled = [] {
         const char* e = std::getenv("SHELF_HUNYUAN_DENSE_MEGAKERNEL");
@@ -37,7 +39,7 @@ Result<OptimizedLaunchResult> try_hunyuan_decode(const runtime::Program& p, size
                         K::SWIGLU,
                         K::LINEAR_EXL3_INT8,
                         K::RESIDUAL_ADD};
-    if (!enabled || !c.hunyuan_dense || p.execution_class != runtime::ExecutionClass::DECODE ||
+    if (!enabled || p.execution_class != runtime::ExecutionClass::DECODE ||
         c.role != runtime::ExecutionRole::Decode || c.actual_rows != 1 || c.num_decode_requests != 1 ||
         c.num_requests != 1 || c.num_prefill_requests || c.num_verify_requests || c.value_trace ||
         c.layer_override_count || c.tp_active || c.rope_positions || c.spec.tree_anc_offsets ||
@@ -100,8 +102,8 @@ Result<OptimizedLaunchResult> try_hunyuan_decode(const runtime::Program& p, size
     if (!norm(0, h, a.input_norm) || !norm(6, 128, a.q_norm) || !norm(7, 128, a.k_norm) ||
         !norm(12, h, a.post_norm))
         return miss;
-    auto src = resolve_host_value(p, runtime::ValueId{d[0].input_slots[0]}, c);
-    auto dst = resolve_host_value(p, runtime::ValueId{d[17].output_slots[0]}, c);
+    auto src = execution::resolve_host_value(p, runtime::ValueId{d[0].input_slots[0]}, c);
+    auto dst = execution::resolve_host_value(p, runtime::ValueId{d[17].output_slots[0]}, c);
     if (!src.ok())
         return src.status();
     if (!dst.ok())
@@ -125,13 +127,15 @@ Result<OptimizedLaunchResult> try_hunyuan_decode(const runtime::Program& p, size
             const auto& w = c.weights[d[start + j].weight_index];
             auto& proj = g.p[j];
             proj.n = count == 3 && j ? kv : n;
-            if (w.cols != k || w.rows != proj.n || w.k_padded != k || w.encoding != 4 ||
-                w.exl3_ka != 4 || w.experts != 1 || w.device_ptr || w.preshuffled || w.exl3_half ||
-                w.output_col_total || w.output_col_offset || !w.codes || !w.exl3_suh || !w.exl3_svh)
+            if (w.cols != k || w.rows != proj.n || w.k_padded != k ||
+                w.format != quantization::WeightFormat::Exl3Mul24 ||
+                w.payload.exl3.ka != 4 || w.experts != 1 || w.payload.exl3.half_rate ||
+                w.output_col_total || w.output_col_offset || !w.payload.exl3.codes ||
+                !w.payload.exl3.suh || !w.payload.exl3.svh)
                 return false;
-            proj.trellis = static_cast<const uint16_t*>(w.codes);
-            proj.suh = static_cast<const uint16_t*>(w.exl3_suh);
-            proj.svh = static_cast<const uint16_t*>(w.exl3_svh);
+            proj.trellis = static_cast<const uint16_t*>(w.payload.exl3.codes);
+            proj.suh = static_cast<const uint16_t*>(w.payload.exl3.suh);
+            proj.svh = static_cast<const uint16_t*>(w.payload.exl3.svh);
             proj.splits =
                 kernel::exl3_mul24_gemm_splits(1, proj.n, k, c.exl3_accum_bytes / (4 * proj.n), 4);
             const size_t xbytes = (k + k / 32 + 255) & ~255u;
@@ -152,9 +156,10 @@ Result<OptimizedLaunchResult> try_hunyuan_decode(const runtime::Program& p, size
     const auto err = kernel::launch_hunyuan_decode_layer(a, stream);
     if (err != hipSuccess)
         return Status::hip_error("hunyuan decode", hipGetErrorString(err), __FILE__, __LINE__);
-    record_physical_launch(10);
+    execution::record_physical_launch(10);
     for (size_t j = 0; j < std::size(order); ++j)
-        record_optimized_op();
-    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, std::size(order)};
+        execution::record_optimized_op();
+    return execution::OptimizedLaunchResult{execution::OptimizedLaunchKind::Launched, std::size(order)};
 }
+
 }

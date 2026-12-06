@@ -3,156 +3,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
 
 namespace shelf::execution {
 
 namespace {
-
-// Kernel capability allowlist: the (out_features, k) geometries the optimized
-// WMMA linear kernels have been validated against. The bits identify which
-// compute family can execute a geometry; Qwen model geometry validation is a
-// separate, model-load-time concern.
-constexpr uint8_t kFamilyBf16 = 1u << 0u;
-constexpr uint8_t kFamilyFp8Finegrained = 1u << 3u;
-constexpr uint8_t kFamilyMxfp4 = 1u << 4u;
-
-struct LinearShapeRule {
-    uint32_t out_features;
-    uint32_t k;
-    uint8_t families;
-};
-
-constexpr LinearShapeRule kLinearShapeRules[] = {
-    // PLaMo 3 Translate BF16 QKV, output, MLP and vocabulary projections.
-    { 2304, 1536, kFamilyBf16 },
-    { 1536, 2048, kFamilyBf16 },
-    { 12288, 1536, kFamilyBf16 },
-    { 1536, 6144, kFamilyBf16 },
-    { 107520, 1536, kFamilyBf16 },
-    { 2560, 3072, kFamilyBf16 },
-    { 20480, 2560, kFamilyBf16 },
-    { 107520, 2560, kFamilyBf16 },
-    { 32768, 4096, kFamilyBf16 },
-    { 4096, 16384, kFamilyBf16 },
-    { 107520, 4096, kFamilyBf16 },
-    { 32, 2560, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 48, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 1024, 2560, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 1024, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 1280, 5120, kFamilyBf16 },
-    { 2560, 4096, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 2560, 5120, kFamilyBf16 },
-    { 2560, 9216, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 4096, 2560, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 4096, 5120, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 5120, 4096, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 5120, 6144, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 5120, 10240, kFamilyBf16 },
-    { 5120, 15360, kFamilyBf16 },
-    { 5120, 16384, kFamilyBf16 },
-    { 16384, 5120, kFamilyBf16 },
-    { 5120, 17408, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 5120, 25600, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 6144, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 8192, 2560, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 9216, 2560, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 256, 5120, kFamilyBf16 },
-    { 256, 2560, kFamilyBf16 },
-    { 10240, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 12288, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 12288, 4096, kFamilyBf16 },
-    { 4096, 12288, kFamilyBf16 },
-    { 8192, 4096, kFamilyBf16 },
-    { 4096, 4096, kFamilyBf16 },
-    { 32, 4096, kFamilyBf16 },
-    { 1024, 4096, kFamilyBf16 },
-    { 248320, 4096, kFamilyBf16 },
-    { 124160, 5120, kFamilyBf16 },
-    { 17408, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 248320, 2560, kFamilyBf16 },
-    { 248320, 5120, kFamilyBf16 },
-    { 24, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 8704, 5120, kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 5120, 8704, kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 3072, 5120, kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 512, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 128, 5120, kFamilyBf16 },
-    { 5120, 3072, kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 5120, 5120, kFamilyBf16 | kFamilyFp8Finegrained | kFamilyMxfp4 },
-    { 8192, 5120, kFamilyBf16 },
-    { 5120, 8192, kFamilyBf16 },
-    { 5120, 2560, kFamilyBf16 },
-    { 2560, 10240, kFamilyBf16 },
-    // Routed MoE FFN in bf16: the router over the experts, and the shared expert next to it.
-    // The routed experts themselves are grouped mxfp4 launches, which take their geometry
-    // from the expert plane rather than from this table.
-    { 256, 2048, kFamilyBf16 },
-    { 2048, 16384, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 1024, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 512, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 2048, 512, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 1, 2048, kFamilyBf16 },
-    // The hybrid backbone of the grouped-expert checkpoint at hidden 2048: GDN in/out
-    // projections, attention q and o, and the lm_head row over the full vocabulary.
-    { 8192, 2048, kFamilyBf16 },
-    { 4096, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 32, 2048, kFamilyBf16 },
-    { 2048, 4096, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 248320, 2048, kFamilyBf16 },
-    // Qwen3.6-35B-A3B MoE at tp_size 2. The expert plane splits along the expert axis, so the
-    // grouped widths are unchanged; what halves is the backbone: in_proj_z / out_proj / o_proj
-    // (2048 by 2048), the shared expert down (2048 by 256) and the GDN a / b projections
-    // (16 by 2048). The shared gate / up (256 by 2048) and k_proj (256 by 2048) are already here.
-    { 2048, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 2048, 256, kFamilyBf16 },
-    { 256, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 2048, 10240, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 16, 2048, kFamilyBf16 },
-    // Qwen3.8-Flash-Next (Qwen4Exp): the replicated backbone and hyper-connection widths.
-    { 320, 10240, kFamilyBf16 },
-    { 10240, 320, kFamilyBf16 },
-    { 4, 10240, kFamilyBf16 },
-    // Qwen4-35B-A3B: hyper-connection widths (four streams of 2048, low-rank 256).
-    { 256, 8192, kFamilyBf16 },
-    { 8192, 256, kFamilyBf16 },
-    { 4, 8192, kFamilyBf16 },
-    { 10240, 2560, kFamilyBf16 },
-    { 6144, 2560, kFamilyBf16 },
-    // GDN in_proj_z at tp_size 2 (and q_proj of the full-attention layers): the
-    // rank-local value width is 24 heads * 128 = 3072 over the 2560 hidden.
-    { 3072, 2560, kFamilyBf16 },
-    { 48, 2560, kFamilyBf16 },
-    { 2560, 6144, kFamilyBf16 },
-    { 12288, 2560, kFamilyBf16 },
-    { 512, 2560, kFamilyBf16 },
-    { 24, 2560, kFamilyBf16 },
-    { 640, 2560, kFamilyBf16 | kFamilyMxfp4 },
-    { 1, 2560, kFamilyBf16 },
-    { 2560, 640, kFamilyBf16 | kFamilyMxfp4 },
-    { 2560, 2560, kFamilyBf16 },
-    // Qwen3.8-Flash-Next DFlash2 drafter: q/k/v/o, gate/up, down, and the fc over five
-    // target taps (5 * 2560).
-    { 7680, 2560, kFamilyBf16 },
-    { 2560, 7680, kFamilyBf16 },
-    { 2560, 12800, kFamilyBf16 },
-    { 512, 2560, kFamilyBf16 },
-    { 6144, 2048, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 2048, 6144, kFamilyBf16 | kFamilyFp8Finegrained },
-    { 120818, 2048, kFamilyBf16 },
-    { 14336, 4096, kFamilyBf16 },
-    { 4096, 14336, kFamilyBf16 },
-    { 128167, 4096, kFamilyBf16 },
-};
-
-uint8_t family_bit(LinearComputeFamily family) {
-    switch (family) {
-        case LinearComputeFamily::Bf16: return kFamilyBf16;
-        case LinearComputeFamily::Fp8FinegrainedW8A8: return kFamilyFp8Finegrained;
-        case LinearComputeFamily::Mxfp4W4A8: return kFamilyMxfp4;
-    }
-    return 0u;
-}
 
 void linear_debug_miss(LinearComputeFamily family, uint32_t out_features, uint32_t k,
                        uint32_t rows) {
@@ -208,19 +62,22 @@ shelf::kernel::Fp8FinegrainedGemmConfig fp8_finegrained_row_block_config(uint32_
     return shelf::kernel::Fp8FinegrainedGemmConfig{Id::RowBlock1};
 }
 
-}  // namespace
+}
 
 bool linear_shape_supported(
     LinearComputeFamily family,
     uint32_t out_features,
     uint32_t k) {
-    const uint8_t bit = family_bit(family);
-    for (const auto& rule : kLinearShapeRules) {
-        if (rule.out_features == out_features
-            && rule.k == k
-            && (rule.families & bit) != 0u) {
-            return true;
-        }
+    if (out_features == 0u || k == 0u) {
+        return false;
+    }
+    switch (family) {
+        case LinearComputeFamily::Bf16:
+            return (k & 15u) == 0u;
+        case LinearComputeFamily::Fp8FinegrainedW8A8:
+            return (out_features & 7u) == 0u && k >= 128u && (k & 127u) == 0u;
+        case LinearComputeFamily::Mxfp4W4A8:
+            return (out_features & 7u) == 0u && k >= 128u && (k & 127u) == 0u;
     }
     return false;
 }
@@ -301,10 +158,6 @@ select_fp8_finegrained_gemm_config(const Fp8FinegrainedGemmSelectorInput& input)
         input.out_features >= shelf::kernel::kBlockScaledGemmPrefill2dMinOutFeatures;
     if (use_2d)
         return shelf::kernel::Fp8FinegrainedGemmConfig{shelf::kernel::Fp8FinegrainedGemmConfigId::Prefill2D};
-    // Split-K pays while the 16-output column tiles cannot fill the device. Above
-    // 16 rows the activation row tiles already add blocks, so only the narrow
-    // output shapes keep the extra K parallelism; the measured crossover is
-    // 1024 output features (docs/research/20261116).
     const bool split_allowed =
         input.rows <= shelf::kernel::kFp8FinegrainedGemmRowTile ||
         input.out_features <= 1024u;
@@ -315,10 +168,6 @@ select_fp8_finegrained_gemm_config(const Fp8FinegrainedGemmSelectorInput& input)
     }
     if (input.rows > shelf::kernel::kFp8FinegrainedGemmRowTile &&
         input.rows <= shelf::kernel::kFp8FinegrainedGemmSplitKMaxRows) {
-        // The one-warp block family re-reads a 16-output x K weight tile once per
-        // 16-row tile. Re-reading wins over the larger MB while the grid is not
-        // yet large: measured 8192..8704 output features at 32/64 rows, see the
-        // same record.
         constexpr uint32_t row_block1_limit = 8192u;
         if (input.out_features <= row_block1_limit)
             return shelf::kernel::Fp8FinegrainedGemmConfig{
@@ -342,10 +191,6 @@ select_mxfp4_gemm_config(const Mxfp4GemmSelectorInput& input) {
         return std::nullopt;
     }
     const bool tile_aligned = (input.out_features & 15u) == 0u;
-    // The GEMV replaces the WMMA row block while the weight stream is not the
-    // limiting resource: below L3 the WMMA path is instruction bound and the
-    // GEMV is faster, above L3 both sit at the DRAM ceiling. The row-count
-    // crossover and the measured rates are in docs/research/20261118/mxfp4_gemv.md.
     const uint64_t weight_bytes =
         static_cast<uint64_t>(input.out_features) * input.k_padded / 2u;
     const bool gemv_rows =
@@ -354,10 +199,6 @@ select_mxfp4_gemm_config(const Mxfp4GemmSelectorInput& input) {
          input.out_features <= shelf::kernel::kMxfp4GemmGemvNarrowMaxOutFeatures);
     if (gemv_rows && weight_bytes <= shelf::kernel::kMxfp4GemmGemvMaxWeightBytes)
         return shelf::kernel::Mxfp4GemmConfig{Id::Gemv, 0u};
-    // Split-K wins only while the 16-output blocks cannot fill the device; the
-    // measured crossover on R9700 is between 2560 and 5120 output features.
-    // The 2D staged kernel pays off once the weight tile is reused across enough
-    // row blocks; measured crossover on R9700 (docs/research/20261103).
     const bool prefill2d =
         input.rows >= shelf::kernel::kMxfp4GemmPrefill2dMinRows &&
         (input.rows % shelf::kernel::kMxfp4GemmPrefill2dRowsPerBlock) == 0u &&
@@ -392,4 +233,4 @@ select_mxfp4_gemm_config(const Mxfp4GemmSelectorInput& input) {
     return shelf::kernel::Mxfp4GemmConfig{Id::RowBlock4, 0u};
 }
 
-}  // namespace shelf::execution
+}

@@ -1,4 +1,5 @@
 #include <shelf/runtime/tp/tp_transports.h>
+#include <shelf/core/runtime_tuning.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <algorithm>
 
@@ -253,8 +254,11 @@ Result<TpTransportSelection> create_tp_transport(const std::vector<int>& devices
         return Status::invalid_argument("tp transport requires at least 2 devices",
                                         __FILE__, __LINE__);
     }
+    const auto& tuning = shelf::core::process_runtime_tuning();
     const char* forced = std::getenv("SHELF_TP_TRANSPORT");
-    const std::string force = forced != nullptr ? forced : "";
+    const std::string force = !tuning.tp_transport.empty()
+        ? tuning.tp_transport
+        : (forced != nullptr ? forced : "");
     if (force == "host") {
         TpTransportSelection selection;
         selection.peer_access_available = false;

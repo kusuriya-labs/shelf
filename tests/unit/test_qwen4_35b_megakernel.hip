@@ -65,7 +65,15 @@ void apply_qwen4_config(shelf::runtime::ExecutorConfig& ec,
     ec.kv.num_attention_layers =
         shelf::qwen35::qwen35_stage_attention_layers(cfg, {});
     ec.gdn_key_heads = static_cast<std::uint32_t>(cfg.linear_num_key_heads);
-    ec.qwen4_35b_megakernel = shelf::qwen4::qwen4_35b_megakernel_capable(cfg, weights);
+    if (shelf::qwen4::qwen4_35b_megakernel_capable(cfg, weights)) {
+        ec.custom_decode.dispatch_tag = 2u;
+        ec.custom_decode.whole_program_dispatch = &shelf::execution::try_qwen4_35b_megakernel;
+        ec.custom_decode.whole_program_eligible = &shelf::execution::qwen4_35b_megakernel_eligible;
+        ec.custom_decode.program_fingerprint = &shelf::execution::qwen4_35b_megakernel_program_fingerprint;
+        ec.custom_decode.graph_compatible = &shelf::execution::qwen4_35b_megakernel_graph_compatible;
+        ec.custom_decode.destroy_cache = &shelf::execution::destroy_qwen4_35b_megakernel_cache_opaque;
+        ec.custom_decode.require_zero_target_taps = true;
+    }
 }
 
 shelf::qwen4::Qwen4TextConfig make_qwen4_35b_synthetic_config(uint32_t vocab_size) {
@@ -1015,8 +1023,8 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
     auto exec_r = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok1), stream);
     check(exec_r.ok(), "contract decode step");
-    check(ex.qwen4_35b_megakernel_cache != nullptr,
-          "executor owns qwen4_35b_megakernel_cache after decode");
+    check(ex.custom_decode_cache != nullptr,
+          "executor owns custom_decode_cache after decode");
 
     size_t vram_free_active = 0u;
     check(hipMemGetInfo(&vram_free_active, &vram_total) == hipSuccess, "hipMemGetInfo active");
@@ -1059,7 +1067,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         dctx.batch_context = ex.batch_context;
         dctx.workspace = ex.execution_workspace.data<uint8_t>();
         dctx.workspace_bytes = ex.execution_workspace.allocation_bytes();
-        dctx.qwen4_35b_cache = &ex.qwen4_35b_megakernel_cache;
+        dctx.custom_decode_cache = &ex.custom_decode_cache;
 
         auto direct_res = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
         check(direct_res.ok() && direct_res.value(),
@@ -1521,14 +1529,16 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         // Int8W32 embed_tokens is supported in megakernel with strict slot validation.
         {
             auto int8_weights = ex.host_weight_slots;
-            int8_weights[0].encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Int8W32);
-            int8_weights[0].codes = int8_weights[0].device_ptr;
-            int8_weights[0].scales = int8_weights[0].device_ptr;
-            int8_weights[0].device_ptr = nullptr;
+            const void* embed_ptr = int8_weights[0].payload.bf16.data;
+            int8_weights[0].format = shelf::quantization::WeightFormat::Int8W32;
+            int8_weights[0].compute = shelf::quantization::ComputePolicy::Default;
+            int8_weights[0].payload = {};
+            int8_weights[0].payload.block.codes = embed_ptr;
+            int8_weights[0].payload.block.scales = embed_ptr;
             int8_weights[0].k_padded = shelf::kernel::kQwen4_35bHidden;
-            int8_weights[0].codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden;
-            int8_weights[0].scale_row_stride_bytes = (shelf::kernel::kQwen4_35bHidden >> 5u) * 2u;
-            int8_weights[0].weight_scale_group = 32u;
+            int8_weights[0].payload.block.codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden;
+            int8_weights[0].payload.block.scale_row_stride_bytes = (shelf::kernel::kQwen4_35bHidden >> 5u) * 2u;
+            int8_weights[0].payload.block.weight_scale_group = 32u;
             dctx.weights = int8_weights.data();
             const uint64_t fp_valid = shelf::execution::qwen4_35b_megakernel_program_fingerprint(*base_prog, dctx);
             check(shelf::execution::qwen4_35b_megakernel_graph_compatible(*base_prog, dctx, fp_valid),
@@ -1549,25 +1559,24 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 auto bad_r = shelf::execution::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
                 check(bad_r.ok() && !bad_r.value(), msg);
             };
-            expect_i8_reject([](auto& s) { s.codes = nullptr; }, "Int8W32 null codes rejected");
-            expect_i8_reject([](auto& s) { s.scales = nullptr; }, "Int8W32 null scales rejected");
-            expect_i8_reject([](auto& s) { s.device_ptr = s.codes; }, "Int8W32 non-null device_ptr rejected");
+            expect_i8_reject([](auto& s) { s.payload.block.codes = nullptr; }, "Int8W32 null codes rejected");
+            expect_i8_reject([](auto& s) { s.payload.block.scales = nullptr; }, "Int8W32 null scales rejected");
             expect_i8_reject([](auto& s) { s.k_padded = 1024u; }, "Int8W32 bad k_padded rejected");
-            expect_i8_reject([](auto& s) { s.codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden * 2u; },
+            expect_i8_reject([](auto& s) { s.payload.block.codes_row_stride_bytes = shelf::kernel::kQwen4_35bHidden * 2u; },
                              "Int8W32 bad codes_row_stride_bytes rejected");
-            expect_i8_reject([](auto& s) { s.scale_row_stride_bytes = 64u; },
+            expect_i8_reject([](auto& s) { s.payload.block.scale_row_stride_bytes = 64u; },
                              "Int8W32 bad scale_row_stride_bytes rejected");
-            expect_i8_reject([](auto& s) { s.weight_scale_group = 64u; },
+            expect_i8_reject([](auto& s) { s.payload.block.weight_scale_group = 64u; },
                              "Int8W32 bad weight_scale_group rejected");
             expect_i8_reject([](auto& s) { s.vocab_sharded = true; },
                              "Int8W32 vocab_sharded rejected");
             expect_i8_reject([](auto& s) { s.vocab_offset = 128u; },
                              "Int8W32 vocab_offset rejected");
-            expect_i8_reject([](auto& s) { s.preshuffled = true; },
+            expect_i8_reject([](auto& s) { s.payload.block.preshuffled = true; },
                              "Int8W32 preshuffled rejected");
             expect_i8_reject(
                 [](auto& s) {
-                    s.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Fp8PerChannel);
+                    s.format = shelf::quantization::WeightFormat::Fp8PerChannel;
                 },
                 "unsupported Fp8PerChannel embed_tokens rejected");
             void* short_codes = nullptr;
@@ -1575,12 +1584,12 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
             check(hipMalloc(&short_codes, 1u) == hipSuccess, "alloc short Int8W32 codes");
             check(hipMalloc(&short_scales, 2u) == hipSuccess, "alloc short Int8W32 scales");
             if (short_codes != nullptr) {
-                expect_i8_reject([&](auto& s) { s.codes = short_codes; },
+                expect_i8_reject([&](auto& s) { s.payload.block.codes = short_codes; },
                                  "Int8W32 short codes buffer (1B) rejected");
                 check(hipFree(short_codes) == hipSuccess, "free short Int8W32 codes");
             }
             if (short_scales != nullptr) {
-                expect_i8_reject([&](auto& s) { s.scales = short_scales; },
+                expect_i8_reject([&](auto& s) { s.payload.block.scales = short_scales; },
                                  "Int8W32 short scales buffer (2B) rejected");
                 check(hipFree(short_scales) == hipSuccess, "free short Int8W32 scales");
             }
@@ -1604,14 +1613,14 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
 
             int captured_slot = -1;
             for (int si = 0; si < static_cast<int>(ex.graph_cache.size()); ++si) {
-                if (ex.graph_cache[si].valid && ex.graph_cache[si].qwen4_35b_megakernel) {
+                if (ex.graph_cache[si].valid && ex.graph_cache[si].custom_program_active) {
                     captured_slot = si;
                     break;
                 }
             }
 #ifdef SHELF_HIP_GRAPH
             check(captured_slot >= 0 &&
-                  ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint != 0u,
+                  ex.graph_cache[captured_slot].custom_program_fingerprint != 0u,
                   "B=1 decode captured megakernel HIP Graph with non-zero fingerprint");
 
             shelf::execution::perf_stats_reset();
@@ -1667,7 +1676,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                       "restored scratch_top_k=8 re-enables megakernel");
 #ifdef SHELF_HIP_GRAPH
                 check(captured_slot >= 0 && ex.graph_cache[captured_slot].valid &&
-                      ex.graph_cache[captured_slot].qwen4_35b_megakernel,
+                      ex.graph_cache[captured_slot].custom_program_active,
                       "restored scratch_top_k=8 recaptures megakernel HIP Graph");
 #endif
 
@@ -1691,14 +1700,14 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                       "restored plan_scratch_slot recovers cleanly");
 #ifdef SHELF_HIP_GRAPH
                 check(captured_slot >= 0 && ex.graph_cache[captured_slot].valid &&
-                      ex.graph_cache[captured_slot].qwen4_35b_megakernel,
+                      ex.graph_cache[captured_slot].custom_program_active,
                       "restored plan_scratch_slot recaptures megakernel HIP Graph");
-                const uint64_t fp_before_ws = ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint;
+                const uint64_t fp_before_ws = ex.graph_cache[captured_slot].custom_program_fingerprint;
                 mutable_live_prog->workspace.ranges[orig_plan_slot].bytes += 64u;
                 auto r_ws_mut = q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {27}), stream);
                 check(r_ws_mut.ok(), "mutated workspace range bytes runs cleanly");
                 check(!ex.graph_cache[captured_slot].valid ||
-                      ex.graph_cache[captured_slot].qwen4_35b_program_fingerprint != fp_before_ws,
+                      ex.graph_cache[captured_slot].custom_program_fingerprint != fp_before_ws,
                       "mutated workspace range invalidates previous HIP Graph");
                 mutable_live_prog->workspace.ranges[orig_plan_slot].bytes -= 64u;
                 check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {28}), stream).ok(),
@@ -1755,7 +1764,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
 
                         int std_slot = -1;
                         for (int si = 0; si < static_cast<int>(ex.graph_cache.size()); ++si) {
-                            if (ex.graph_cache[si].valid && !ex.graph_cache[si].qwen4_35b_megakernel) {
+                            if (ex.graph_cache[si].valid && !ex.graph_cache[si].custom_program_active) {
                                 std_slot = si;
                                 break;
                             }
@@ -1812,7 +1821,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
 
                         check(std_slot >= 0 &&
                               ex.graph_cache[std_slot].valid &&
-                              !ex.graph_cache[std_slot].qwen4_35b_megakernel &&
+                              !ex.graph_cache[std_slot].custom_program_active &&
                               ex.graph_cache[std_slot].workspace_ptr == ws_b.data<void>() &&
                               ex.graph_cache[std_slot].workspace_bytes == ws_bytes,
                               "std graph cache invalidated old ws_A and recaptured tracking ws_B");
@@ -1852,11 +1861,11 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     (void)st::release_paged_sequence_state(seq.value(), stream);
     size_t vram_free_pre_shutdown = 0u;
     check(hipMemGetInfo(&vram_free_pre_shutdown, &vram_total) == hipSuccess, "hipMemGetInfo pre-shutdown");
-    check(ex.qwen4_35b_megakernel_cache != nullptr,
+    check(ex.custom_decode_cache != nullptr,
           "cache still attached after rejected fallback checks");
     check(q35::executor_shutdown(ex).ok(), "contract executor_shutdown");
-    check(ex.qwen4_35b_megakernel_cache == nullptr,
-          "executor_shutdown clears qwen4_35b_megakernel_cache");
+    check(ex.custom_decode_cache == nullptr,
+          "executor_shutdown clears custom_decode_cache");
 
     size_t vram_free_after = 0u;
     check(hipMemGetInfo(&vram_free_after, &vram_total) == hipSuccess, "hipMemGetInfo after");
@@ -2090,7 +2099,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
                 tctx.batch_context = tex.batch_context;
                 tctx.workspace = tex.execution_workspace.data<uint8_t>();
                 tctx.workspace_bytes = tex.execution_workspace.allocation_bytes();
-                tctx.qwen4_35b_cache = &tex.qwen4_35b_megakernel_cache;
+                tctx.custom_decode_cache = &tex.custom_decode_cache;
                 auto tres = shelf::execution::try_qwen4_35b_megakernel(*tprog, tctx, stream);
                 check(tres.ok() && tres.value(), "target_hidden_taps executes on megakernel");
                 check(hipStreamSynchronize(stream) == hipSuccess, "tap sync");
@@ -2168,7 +2177,7 @@ void test_invalid_token_id_bounds(hipStream_t stream) {
     std::vector<rt::ScheduledRequest> reqs;
     check(q35::execute_batch(ex, make_batch(seq.value(), reqs, {7}), stream).ok(),
           "oob test valid pre-step");
-    check(ex.qwen4_35b_megakernel_cache != nullptr, "oob test megakernel active");
+    check(ex.custom_decode_cache != nullptr, "oob test megakernel active");
 
     auto r_oob = q35::execute_batch(ex, make_batch(seq.value(), reqs, {static_cast<int32_t>(kVocab)}), stream);
     check(!r_oob.ok() && r_oob.status().message().find("status=3") != std::string::npos,
@@ -2532,7 +2541,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     }
                     dctx.spec.min_visible_tokens = 2104u;
                     dctx.spec.max_visible_tokens = 2104u;
-                    dctx.qwen4_35b_cache = &ex.qwen4_35b_megakernel_cache;
+                    dctx.custom_decode_cache = &ex.custom_decode_cache;
 
                     if (base_prog->plan_scratch_slot != rt::kNoWorkspace &&
                         base_prog->plan_scratch_slot < base_prog->workspace.ranges.size()) {
@@ -2585,7 +2594,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                         }
                         check(mres.ok() && mres.value(), "mega 1M direct run");
                         check(shelf::execution::copy_qwen4_35b_megakernel_last_block_mask(
-                                  ex.qwen4_35b_megakernel_cache, mask_1m.data(), kMaskBytes, stream).ok(),
+                                  static_cast<const shelf::execution::Qwen4_35bMegakernelCache*>(ex.custom_decode_cache), mask_1m.data(), kMaskBytes, stream).ok(),
                               "copy mega 1M mask");
                     }
                     check(hipStreamSynchronize(stream) == hipSuccess, "sync 1M direct step");
@@ -2825,7 +2834,7 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k
             constexpr size_t kMaskWords = (kMaxSeq / 4u + 31u) / 32u;
             mask_out.assign(kMaskWords, 0u);
             check(shelf::execution::copy_qwen4_35b_megakernel_last_block_mask(
-                      ex.qwen4_35b_megakernel_cache, mask_out.data(),
+                      static_cast<const shelf::execution::Qwen4_35bMegakernelCache*>(ex.custom_decode_cache), mask_out.data(),
                       kMaskWords * sizeof(uint32_t), stream).ok(),
                   "rotg4 compacted 8K copy mega mask");
         }

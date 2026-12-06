@@ -2,6 +2,7 @@
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/tp_rank_model.h>
+#include <shelf/core/runtime_tuning.h>
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
@@ -323,7 +324,10 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
     load_options.ep_enabled = config.ep_enabled;
     load_options.backbone_tp_size = backbone_tp_size;
     load_options.backbone_tp_rank = backbone_tp_rank;
-    if (const char* lm_head_int8 = std::getenv("SHELF_LM_HEAD_INT8")) {
+    const auto& tuning = shelf::core::process_runtime_tuning();
+    if (tuning.lm_head_int8.has_value()) {
+        load_options.quantize_lm_head_int8_w32 = *tuning.lm_head_int8;
+    } else if (const char* lm_head_int8 = std::getenv("SHELF_LM_HEAD_INT8")) {
         load_options.quantize_lm_head_int8_w32 =
             std::strtoul(lm_head_int8, nullptr, 10) != 0u;
     }

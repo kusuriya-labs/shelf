@@ -109,9 +109,9 @@ struct Reference {
         g.scale_stride_bytes = w.cols / 128u * sizeof(float);
         g.p[0].n = g.p[0].out_stride = w.rows;
         g.p[0].splits = l.splits[op];
-        g.p[0].trellis = static_cast<const uint16_t*>(w.codes);
-        g.p[0].suh = static_cast<const uint16_t*>(w.exl3_suh);
-        g.p[0].svh = static_cast<const uint16_t*>(w.exl3_svh);
+        g.p[0].trellis = static_cast<const uint16_t*>(w.payload.exl3.codes);
+        g.p[0].suh = static_cast<const uint16_t*>(w.payload.exl3.suh);
+        g.p[0].svh = static_cast<const uint16_t*>(w.payload.exl3.svh);
         g.p[0].codes = codes;
         g.p[0].scales = scales;
         g.p[0].yprime = accum;
@@ -223,9 +223,11 @@ int main() {
             std::vector<uint16_t> suh(weight.cols), svh(weight.rows);
             std::generate(suh.begin(), suh.end(), [&] { return rng() & 1u ? 0x3c00u : 0xbc00u; });
             std::generate(svh.begin(), svh.end(), [&] { return 0x2200u + rng() % 1024u; });
-            weight.codes = d.upload(trellis);
-            weight.exl3_suh = d.upload(suh);
-            weight.exl3_svh = d.upload(svh);
+            weight.format = quantization::WeightFormat::Exl3Mul24;
+            weight.compute = quantization::ComputePolicy::Int8AccumI32;
+            weight.payload.exl3.codes = d.upload(trellis);
+            weight.payload.exl3.suh = d.upload(suh);
+            weight.payload.exl3.svh = d.upload(svh);
             weights.push_back(weight);
         }
     }

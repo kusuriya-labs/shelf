@@ -1,5 +1,7 @@
 #pragma once
 
+#include <shelf/quantization/weight_format.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -13,13 +15,6 @@ constexpr uint32_t kMxfp4ScaleBlockK = 32;
 constexpr uint32_t kMxfp4WeightsPerCode = 2;
 constexpr uint32_t kInt8W32ScaleBlockK = 32;
 
-// Metadata placement relative to the codes matrix.
-//
-//   PerBlock        one element per (row, K block)
-//   PerSuperBlock   one element per (row, superblock)
-//   MatrixBlock     one element per (N block, K block) tile, shared by every
-//                   row inside the tile. `block_n` / `block_k` describe the
-//                   tile geometry; `block_k == 0` means "format block".
 enum class MetaCountMode : uint8_t {
     None = 0,
     PerBlock = 1,
@@ -67,6 +62,31 @@ static_assert(static_cast<uint8_t>(QuantFormatId::Exl3Trellis) == 4);
 static_assert(static_cast<uint8_t>(QuantFormatId::Fp8PerChannel) == 5);
 static_assert(static_cast<uint8_t>(QuantFormatId::Int8W32) == 6);
 
+inline constexpr WeightFormat to_weight_format(QuantFormatId id) noexcept {
+    switch (id) {
+        case QuantFormatId::Bf16: return WeightFormat::Bf16;
+        case QuantFormatId::Fp8Finegrained: return WeightFormat::Fp8Block128;
+        case QuantFormatId::Fp8PerChannel: return WeightFormat::Fp8PerChannel;
+        case QuantFormatId::Mxfp4Finegrained: return WeightFormat::Mxfp4G32;
+        case QuantFormatId::Exl3Trellis: return WeightFormat::Exl3Mul24;
+        case QuantFormatId::Int8W32: return WeightFormat::Int8W32;
+        case QuantFormatId::None: return WeightFormat::Bf16;
+    }
+    return WeightFormat::Bf16;
+}
+
+inline constexpr QuantFormatId to_quant_format_id(WeightFormat fmt) noexcept {
+    switch (fmt) {
+        case WeightFormat::Bf16: return QuantFormatId::Bf16;
+        case WeightFormat::Fp8Block128: return QuantFormatId::Fp8Finegrained;
+        case WeightFormat::Fp8PerChannel: return QuantFormatId::Fp8PerChannel;
+        case WeightFormat::Mxfp4G32: return QuantFormatId::Mxfp4Finegrained;
+        case WeightFormat::Exl3Mul24: return QuantFormatId::Exl3Trellis;
+        case WeightFormat::Int8W32: return QuantFormatId::Int8W32;
+    }
+    return QuantFormatId::None;
+}
+
 inline constexpr QuantFormatDesc kBf16FormatDesc = {
     16, 1, 32,
     {
@@ -77,8 +97,6 @@ inline constexpr QuantFormatDesc kBf16FormatDesc = {
     },
 };
 
-// FP8 E4M3 codes are one byte per element; the FP32 scale tile is shared by
-// 128 output rows and 128 K elements.
 inline constexpr QuantFormatDesc kFp8FinegrainedFormatDesc = {
     kFp8ScaleBlockK, 1, kFp8ScaleBlockK,
     {
@@ -89,8 +107,6 @@ inline constexpr QuantFormatDesc kFp8FinegrainedFormatDesc = {
     },
 };
 
-// FP8 E4M3 with one F32 scale per output row. The activation side is one F32
-// scale per token, so the GEMM applies both scales once in the epilogue.
 inline constexpr QuantFormatDesc kFp8PerChannelFormatDesc = {
     kFp8ScaleBlockK, 1, kFp8ScaleBlockK,
     {
@@ -101,8 +117,6 @@ inline constexpr QuantFormatDesc kFp8PerChannelFormatDesc = {
     },
 };
 
-// OCP MX FP4: two E2M1 codes share one byte along K, and every output row owns
-// one E8M0 scale per 32-element block.
 inline constexpr QuantFormatDesc kMxfp4FinegrainedFormatDesc = {
     kMxfp4ScaleBlockK,
     1,
@@ -147,6 +161,10 @@ inline constexpr const QuantFormatDesc* quant_format_desc(QuantFormatId id) {
     }
 }
 
+inline constexpr const QuantFormatDesc* quant_format_desc(WeightFormat fmt) {
+    return quant_format_desc(to_quant_format_id(fmt));
+}
+
 inline uint64_t quant_num_blocks(uint64_t padded_k, const QuantFormatDesc& f) {
     return padded_k / f.block_elements;
 }
@@ -160,8 +178,6 @@ inline uint64_t quant_codes_bytes(uint64_t rows, uint64_t padded_k, const QuantF
     return rows * quant_num_blocks(padded_k, f) * f.code_bytes_per_block;
 }
 
-// Number of metadata elements for a matrix batch of `batch` matrices, each with
-// `rows` output rows and `padded_k` K elements.
 inline uint64_t quant_metadata_count(
     uint64_t batch, uint64_t rows, uint64_t padded_k, const QuantFormatDesc& f, uint32_t idx) {
     const QuantMetaDesc& m = f.meta[idx];
@@ -214,6 +230,10 @@ inline uint64_t quant_padded_k(uint64_t k, QuantFormatId id) {
     return ((k + f->block_elements - 1u) / f->block_elements) * f->block_elements;
 }
 
+inline uint64_t quant_padded_k(uint64_t k, WeightFormat fmt) {
+    return quant_padded_k(k, to_quant_format_id(fmt));
+}
+
 inline uint64_t quant_element_count(const std::vector<int64_t>& shape) {
     uint64_t n = 1;
     for (int64_t d : shape) {
@@ -233,4 +253,4 @@ inline uint64_t quant_row_count(const std::vector<int64_t>& shape) {
     return rows;
 }
 
-}  // namespace shelf::quantization
+}

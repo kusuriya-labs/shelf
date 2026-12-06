@@ -275,7 +275,7 @@ __device__ __forceinline__ void hc_inject_partials_m(
             const uint32_t row = u >> 4u;
             const uint32_t kblk = u & 15u;
             const uint32_t c = kblk * 512u + tid * 2u;
-            const bf16_t* wrow = static_cast<const bf16_t*>(inject_w.device_ptr) + static_cast<uint64_t>(row) * kW;
+            const bf16_t* wrow = static_cast<const bf16_t*>(inject_w.payload.bf16.data) + static_cast<uint64_t>(row) * kW;
             const bf16_t* nm = normed_m + m * kW;
             float acc = bf16_ptr(wrow + c) * bf16_ptr(nm + c) +
                         bf16_ptr(wrow + c + 1u) * bf16_ptr(nm + c + 1u);
@@ -333,11 +333,11 @@ __device__ __forceinline__ void hc_inject_finish_and_silu_m(
             hcl[tid] = to_bf16(v / (1.0f + __expf(-v)));
             __syncthreads();
         }
-        if (!is_hc_fast_enc(hc_up_w.encoding)) {
+        if (!is_hc_fast_enc(hc_up_w.format)) {
             const uint32_t warp = tid >> 5u;
             const uint32_t lane = tid & 31u;
             if (warp < 2u) {
-                const uint16_t* suh = static_cast<const uint16_t*>(hc_up_w.exl3_suh);
+                const uint16_t* suh = static_cast<const uint16_t*>(hc_up_w.payload.exl3.suh);
                 const uint32_t slot = m * 2u + warp;
                 quantize_128_chunk_suh(hcl, nullptr, suh, warp, lane, true,
                                        q_codes_u32 + slot * 32u, q_scales + slot);
@@ -535,7 +535,7 @@ __device__ __forceinline__ void run_gdn_core_verify(
     const uint32_t run_count = args.verify_ctrl->run_count;
     const uint32_t conv_tasks = run_count * conv_ctas;
     const uint32_t z_tasks =
-        (args.weights[ld.w_attn1].encoding != kEncBf16 &&
+        (args.weights[ld.w_attn1].format != kEncBf16 &&
          args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat)
             ? 32u
             : 0u;
@@ -618,7 +618,7 @@ __device__ __forceinline__ void run_gdn_core_verify(
                 for (uint32_t i = lane; i < 128u; i += 32u) acc[i] = yp0[i] + yp1[i];
             }
             __syncthreads();
-            const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn1].exl3_svh);
+            const uint16_t* svh = static_cast<const uint16_t*>(args.weights[ld.w_attn1].payload.exl3.svh);
             rotate_out_128_bf16_m(
                 s.u.exl3.accum, 128u, svh + nb * 128u,
                 gdn_bf16(0u, kQwen4_35bVerifyGdnOffZ) + nb * 128u,
@@ -834,9 +834,9 @@ __device__ __forceinline__ void run_gdn_core_verify(
             dst[lane * 4u + 2u] = b2;
             dst[lane * 4u + 3u] = b3;
             const auto& w_out = args.weights[ld.w_attn4];
-            if (w_out.encoding != kEncBf16) {
+            if (w_out.format != kEncBf16) {
                 const uint16_t* suh =
-                    static_cast<const uint16_t*>(w_out.exl3_suh) + v_head * 128u + lane * 4u;
+                    static_cast<const uint16_t*>(w_out.payload.exl3.suh) + v_head * 128u + lane * 4u;
                 float qsc = 0.0f;
                 const uint32_t packed = quantize_128_chunk(
                     bf16_ptr(&b0) * f16_bits_to_f32(suh[0]),
@@ -961,10 +961,10 @@ __device__ __forceinline__ void bf16_linear_all_ctas_m_sub8(
     uint32_t tid) {
     const uint32_t n = lw.rows;
     const uint32_t k = lw.cols;
-    const bool is_i8 = (lw.encoding == kEncInt8W32);
-    const bf16_t* wmat = is_i8 ? nullptr : static_cast<const bf16_t*>(lw.device_ptr);
-    const uint8_t* wc_mat = is_i8 ? static_cast<const uint8_t*>(lw.codes) : nullptr;
-    const __half* ws_mat = is_i8 ? static_cast<const __half*>(lw.scales) : nullptr;
+    const bool is_i8 = (lw.format == kEncInt8W32);
+    const bf16_t* wmat = is_i8 ? nullptr : static_cast<const bf16_t*>(lw.payload.bf16.data);
+    const uint8_t* wc_mat = is_i8 ? static_cast<const uint8_t*>(lw.payload.block.codes) : nullptr;
+    const __half* ws_mat = is_i8 ? static_cast<const __half*>(lw.payload.block.scales) : nullptr;
     const uint32_t scale_stride = k >> 5u;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -1040,9 +1040,9 @@ __device__ __forceinline__ void hc_down_fast_m_sub8(
     const uint32_t c0 = sp * 2048u + lane * 8u;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    if (lw.encoding == kEncInt8W32) {
-        const uint8_t* wcodes = static_cast<const uint8_t*>(lw.codes) + static_cast<uint64_t>(r) * kW;
-        const __half* wscales = static_cast<const __half*>(lw.scales) + static_cast<uint64_t>(r) * 256u;
+    if (lw.format == kEncInt8W32) {
+        const uint8_t* wcodes = static_cast<const uint8_t*>(lw.payload.block.codes) + static_cast<uint64_t>(r) * kW;
+        const __half* wscales = static_cast<const __half*>(lw.payload.block.scales) + static_cast<uint64_t>(r) * 256u;
 #pragma clang loop unroll(disable)
         for (uint32_t seg = 0u; seg < 8u; ++seg) {
             const uint32_t ca = c0 + seg * 256u;
@@ -1073,7 +1073,7 @@ __device__ __forceinline__ void hc_down_fast_m_sub8(
             acc_m(7u, a7);
         }
     } else {
-        const bf16_t* wrow = static_cast<const bf16_t*>(lw.device_ptr) + static_cast<uint64_t>(r) * kW;
+        const bf16_t* wrow = static_cast<const bf16_t*>(lw.payload.bf16.data) + static_cast<uint64_t>(r) * kW;
 #pragma clang loop unroll(disable)
         for (uint32_t iter = 0u; iter < 4u; ++iter) {
             const uint32_t ca = c0 + iter * 512u;
@@ -1156,7 +1156,7 @@ __device__ __forceinline__ void hc_down_wmma_m(
     const uint32_t k_half = lane >> 4u;
     const uint32_t out_tile = cta >> 3u;
     const uint32_t cta_ks = cta & 7u;
-    const bf16_t* wrow = static_cast<const bf16_t*>(lw.device_ptr) +
+    const bf16_t* wrow = static_cast<const bf16_t*>(lw.payload.bf16.data) +
                          static_cast<uint64_t>(out_tile * 16u + lane_low4) * kW;
     const bool m_ok = (lane_low4 < m_count);
     const bf16_t* xrow = in_base + static_cast<uint64_t>(m_ok ? lane_low4 : 0u) * kW;
@@ -1219,7 +1219,7 @@ __device__ __forceinline__ void hc_up_mix_wmma_m(
     const uint32_t h = warp >> 1u;
     const uint32_t k_sp = warp & 1u;
     const uint32_t i_base = cta * 16u;
-    const bf16_t* wrow = static_cast<const bf16_t*>(up_w.device_ptr) +
+    const bf16_t* wrow = static_cast<const bf16_t*>(up_w.payload.bf16.data) +
                          static_cast<uint64_t>(h * kH + i_base + lane_low4) * 256u;
     const bool m_ok = (lane_low4 < m_count);
     const bf16_t* xrow = hcl_lds + (m_ok ? lane_low4 : 0u) * 256u;
@@ -1294,10 +1294,10 @@ __device__ __forceinline__ void hc_up_mix_fast_m(
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t global_warp = cta * 8u + warp;
-    const bool is_i8 = (up_w.encoding == kEncInt8W32);
-    const bf16_t* wbf_base = is_i8 ? nullptr : (static_cast<const bf16_t*>(up_w.device_ptr) + lane * 8u);
-    const uint8_t* wcodes_base = is_i8 ? (static_cast<const uint8_t*>(up_w.codes) + lane * 8u) : nullptr;
-    const __half* wscales_base = is_i8 ? (static_cast<const __half*>(up_w.scales) + (lane >> 2u)) : nullptr;
+    const bool is_i8 = (up_w.format == kEncInt8W32);
+    const bf16_t* wbf_base = is_i8 ? nullptr : (static_cast<const bf16_t*>(up_w.payload.bf16.data) + lane * 8u);
+    const uint8_t* wcodes_base = is_i8 ? (static_cast<const uint8_t*>(up_w.payload.block.codes) + lane * 8u) : nullptr;
+    const __half* wscales_base = is_i8 ? (static_cast<const __half*>(up_w.payload.block.scales) + (lane >> 2u)) : nullptr;
     for (uint32_t m_off = 0u; m_off < m_count; m_off += 8u) {
         const uint32_t m_sub = (m_count - m_off) > 8u ? 8u : (m_count - m_off);
         const short* hcl_sub = hcl_lds + m_off * 256u;
@@ -1450,10 +1450,10 @@ void qwen4_35b_verify_megakernel_kernel(
 
     {
         const auto& ew = args.weights[args.w_embed];
-        const bool is_int8_w32 = (ew.encoding == kEncInt8W32);
+        const bool is_int8_w32 = (ew.format == kEncInt8W32);
         const bool has_table = is_int8_w32
-            ? (ew.codes != nullptr && ew.scales != nullptr)
-            : (ew.encoding == kEncBf16 && ew.device_ptr != nullptr);
+            ? (ew.payload.block.codes != nullptr && ew.payload.block.scales != nullptr)
+            : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
         bool all_valid = has_table && m_count >= 2u && m_count <= kQwen4_35bVerifyMaxM;
         if (all_valid) {
             for (uint32_t m = 0u; m < m_count; ++m) {
@@ -1499,16 +1499,16 @@ void qwen4_35b_verify_megakernel_kernel(
             bf16_t val{};
             if (is_int8_w32) {
                 const size_t codes_stride =
-                    ew.codes_row_stride_bytes != 0u ? ew.codes_row_stride_bytes : kH;
+                    ew.payload.block.codes_row_stride_bytes != 0u ? ew.payload.block.codes_row_stride_bytes : kH;
                 const size_t scale_stride_bytes =
-                    ew.scale_row_stride_bytes != 0u ? ew.scale_row_stride_bytes : ((kH >> 5u) * 2u);
+                    ew.payload.block.scale_row_stride_bytes != 0u ? ew.payload.block.scale_row_stride_bytes : ((kH >> 5u) * 2u);
                 const int8_t* row_codes =
-                    static_cast<const int8_t*>(ew.codes) + static_cast<size_t>(tok) * codes_stride;
+                    static_cast<const int8_t*>(ew.payload.block.codes) + static_cast<size_t>(tok) * codes_stride;
                 const uint16_t* row_scales = reinterpret_cast<const uint16_t*>(
-                    static_cast<const uint8_t*>(ew.scales) + static_cast<size_t>(tok) * scale_stride_bytes);
+                    static_cast<const uint8_t*>(ew.payload.block.scales) + static_cast<size_t>(tok) * scale_stride_bytes);
                 val = to_bf16(static_cast<float>(row_codes[c]) * f16_bits_to_f32(row_scales[c >> 5u]));
             } else {
-                const bf16_t* src = static_cast<const bf16_t*>(ew.device_ptr) + static_cast<size_t>(tok) * kH;
+                const bf16_t* src = static_cast<const bf16_t*>(ew.payload.bf16.data) + static_cast<size_t>(tok) * kH;
                 val = src[c];
             }
             bf16_t* hyper_a = sc_bf16(kQwen4_35bVerifyOffHyperA) + m * kW;
@@ -1606,7 +1606,7 @@ void qwen4_35b_verify_megakernel_kernel(
                     hc_inject_partials_m(
                         args.weights[ld.w_attn_hc_inject], sc_bf16(kQwen4_35bVerifyOffNormed),
                         sc_qs(), m_p, s, cta, p_tid);
-                    pq_count = (!is_hc_fast_enc(args.weights[ld.w_attn_hc_down].encoding)) ? (64u * m_p) : 0u;
+                    pq_count = (!is_hc_fast_enc(args.weights[ld.w_attn_hc_down].format)) ? (64u * m_p) : 0u;
                     w_idx = ld.w_attn_hc_down;
                     lin_in_off = kQwen4_35bVerifyOffNormed;
                     lin_out_off = kQwen4_35bVerifyOffHcLow;
@@ -1626,10 +1626,10 @@ void qwen4_35b_verify_megakernel_kernel(
                 case 5u: {
                     if (!skip_hc_mix) {
                         const bool inject_from_scales =
-                            is_hc_fast_enc(args.weights[ld.w_attn_hc_down].encoding) &&
+                            is_hc_fast_enc(args.weights[ld.w_attn_hc_down].format) &&
                             args.weights[ld.w_attn_hc_down].rows == 256u &&
                             args.weights[ld.w_attn_hc_down].cols == 8192u &&
-                            is_hc_fast_enc(args.weights[ld.w_attn_hc_up].encoding);
+                            is_hc_fast_enc(args.weights[ld.w_attn_hc_up].format);
                         hc_mix_reduce_m(
                             inject_from_scales, sc_qs(), sc_bf16(kQwen4_35bVerifyOffInject),
                             sc_bf16(kQwen4_35bVerifyOffHcUp), sc_bf16(kQwen4_35bVerifyOffNormed),
@@ -1649,7 +1649,7 @@ void qwen4_35b_verify_megakernel_kernel(
                             const bool is_a = (idx_ab >= gdn_vh);
                             const uint32_t row = is_a ? (idx_ab - gdn_vh) : idx_ab;
                             const auto& abw = args.weights[is_a ? ld.w_attn3 : ld.w_attn2];
-                            const bf16_t* wrow = static_cast<const bf16_t*>(abw.device_ptr) +
+                            const bf16_t* wrow = static_cast<const bf16_t*>(abw.payload.bf16.data) +
                                                  static_cast<uint64_t>(row) * kH;
                             const uint32_t c = warp * 256u + lane * 8u;
                             const short8_t wv = *reinterpret_cast<const short8_t*>(wrow + c);
@@ -1810,7 +1810,7 @@ void qwen4_35b_verify_megakernel_kernel(
                             args.weights[ld.w_mlp_hc_inject], sc_bf16(kQwen4_35bVerifyOffNormed),
                             sc_qs(), m_p, s, cta, p_tid);
                     }
-                    pq_count = (!is_hc_fast_enc(args.weights[w_dn].encoding)) ? (64u * m_p) : 0u;
+                    pq_count = (!is_hc_fast_enc(args.weights[w_dn].format)) ? (64u * m_p) : 0u;
                     w_idx = w_dn;
                     lin_in_off = kQwen4_35bVerifyOffNormed;
                     lin_out_off = kQwen4_35bVerifyOffHcLow;
@@ -1831,10 +1831,10 @@ void qwen4_35b_verify_megakernel_kernel(
                     if (!skip_hc_mix) {
                         const bool inject_from_scales =
                             !is_final_mixer &&
-                            is_hc_fast_enc(args.weights[ld.w_mlp_hc_down].encoding) &&
+                            is_hc_fast_enc(args.weights[ld.w_mlp_hc_down].format) &&
                             args.weights[ld.w_mlp_hc_down].rows == 256u &&
                             args.weights[ld.w_mlp_hc_down].cols == 8192u &&
-                            is_hc_fast_enc(args.weights[ld.w_mlp_hc_up].encoding);
+                            is_hc_fast_enc(args.weights[ld.w_mlp_hc_up].format);
                         hc_mix_reduce_m(
                             inject_from_scales, sc_qs(), sc_bf16(kQwen4_35bVerifyOffInject),
                             sc_bf16(kQwen4_35bVerifyOffHcUp), sc_bf16(kQwen4_35bVerifyOffNormed),
@@ -1850,7 +1850,7 @@ void qwen4_35b_verify_megakernel_kernel(
                     const uint32_t warp = p_tid >> 5u;
                     const uint32_t lane = p_tid & 31u;
     const bf16_t* wr_base =
-        static_cast<const bf16_t*>(args.weights[ld.w_router].device_ptr);
+        static_cast<const bf16_t*>(args.weights[ld.w_router].payload.bf16.data);
     if (cta < 64u) {
         if (m_p > 4u) {
             if (cta < 16u) {
@@ -1922,7 +1922,7 @@ void qwen4_35b_verify_megakernel_kernel(
         }
     } else if (cta < 64u + m_p && warp == 0u && ld.w_shared_gate != runtime::kNoWeight) {
         const uint32_t m = cta - 64u;
-        const bf16_t* ws = static_cast<const bf16_t*>(args.weights[ld.w_shared_gate].device_ptr);
+        const bf16_t* ws = static_cast<const bf16_t*>(args.weights[ld.w_shared_gate].payload.bf16.data);
         const bf16_t* pm = post_norm + m * kH;
         float sg_acc = 0.0f;
         for (uint32_t c = lane * 8u; c < kH; c += 256u) {
@@ -1941,9 +1941,9 @@ void qwen4_35b_verify_megakernel_kernel(
             const bool is_up = (half_blk >= 2u);
             const uint32_t kc = (half_blk & 1u) * 8u + warp;
             const auto& sw = args.weights[is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj];
-            if (sw.encoding != kEncBf16) {
+            if (sw.format != kEncBf16) {
                 const uint32_t qslot = (is_up ? m_p * 16u : 0u) + m * 16u + kc;
-                const uint16_t* suh = static_cast<const uint16_t*>(sw.exl3_suh);
+                const uint16_t* suh = static_cast<const uint16_t*>(sw.payload.exl3.suh);
                 quantize_128_chunk_suh(
                     post_norm + m * kH, nullptr, suh, kc, lane, true,
                     sc_qc() + qslot * 32u, sc_qs() + qslot);
@@ -1999,7 +1999,7 @@ void qwen4_35b_verify_megakernel_kernel(
                         const bool is_up = (cta >= 5u);
                         const uint32_t nb = (cta - 1u) & 3u;
                         const uint32_t w_sg = is_up ? ld.w_shared_up_proj : ld.w_shared_gate_proj;
-                        if (args.weights[w_sg].encoding != kEncBf16) {
+                        if (args.weights[w_sg].format != kEncBf16) {
                             const float* yp = reinterpret_cast<const float*>(
                                 args.scratch + kQwen4_35bVerifyOffYprime) +
                                 (is_up ? (m_p * 4096u) : 0u) + nb * 128u;
@@ -2013,7 +2013,7 @@ void qwen4_35b_verify_megakernel_kernel(
                                 }
                             }
                             __syncthreads();
-                            const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_sg].exl3_svh);
+                            const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_sg].payload.exl3.svh);
                             bf16_t* dst_sg = sc_bf16(
                                 is_up ? kQwen4_35bVerifyOffMoeSharedUp : kQwen4_35bVerifyOffMoeSharedGate);
                             rotate_out_128_bf16_m(
@@ -2027,7 +2027,7 @@ void qwen4_35b_verify_megakernel_kernel(
                     const uint32_t total_routed_pq = m_p * kTopK * 2u * 16u;
                     const uint32_t total_sd_pq =
                         (ld.w_shared_down_proj != runtime::kNoWeight &&
-                         args.weights[ld.w_shared_down_proj].encoding != kEncBf16) ? (m_p * 4u) : 0u;
+                         args.weights[ld.w_shared_down_proj].format != kEncBf16) ? (m_p * 4u) : 0u;
                     const uint32_t total_pq = total_routed_pq + total_sd_pq;
                     for (uint32_t gw = cta * 8u + warp; gw < total_pq; gw += kGrid * 8u) {
                         if (gw < total_routed_pq) {
@@ -2039,7 +2039,7 @@ void qwen4_35b_verify_megakernel_kernel(
                             const uint32_t k_i = pair_slot & 7u;
                             const uint32_t qw = is_up ? ld.w_up_experts : ld.w_gate_experts;
                             const auto& pw = args.weights[qw];
-                            if (pw.encoding != kEncBf16) {
+                            if (pw.format != kEncBf16) {
                                 const uint32_t raw_eid =
                                     static_cast<uint32_t>(args.verify_ctrl->sel_expert[m][k_i]);
                                 if constexpr (kEp2) {
@@ -2050,8 +2050,8 @@ void qwen4_35b_verify_megakernel_kernel(
                                 }
                                 const uint32_t exp_id = kEp2 ? (raw_eid - args.expert_begin) : raw_eid;
                                 const uint16_t* suh = reinterpret_cast<const uint16_t*>(
-                                    static_cast<const uint8_t*>(pw.exl3_suh) +
-                                    static_cast<uint64_t>(exp_id) * pw.exl3_suh_batch_stride_bytes);
+                                    static_cast<const uint8_t*>(pw.payload.exl3.suh) +
+                                    static_cast<uint64_t>(exp_id) * pw.payload.exl3.suh_batch_stride_bytes);
                                 quantize_128_chunk_suh(
                                     post_norm + m * kH, nullptr, suh, kc, lane, false,
                                     sc_qc() + gw * 32u, sc_qs() + gw);
@@ -2061,7 +2061,7 @@ void qwen4_35b_verify_megakernel_kernel(
                             const uint32_t m = sw_i >> 2u;
                             const uint32_t kc = sw_i & 3u;
                             const auto& sdw = args.weights[ld.w_shared_down_proj];
-                            const uint16_t* suh = static_cast<const uint16_t*>(sdw.exl3_suh);
+                            const uint16_t* suh = static_cast<const uint16_t*>(sdw.payload.exl3.suh);
                             quantize_128_chunk_suh(
                                 sc_bf16(kQwen4_35bVerifyOffMoeSharedGate) + m * kI,
                                 sc_bf16(kQwen4_35bVerifyOffMoeSharedUp) + m * kI,
@@ -2076,7 +2076,7 @@ void qwen4_35b_verify_megakernel_kernel(
                 case 15u: {
                     const uint32_t warp = p_tid >> 5u;
                     const uint32_t lane = p_tid & 31u;
-                    if (args.weights[ld.w_down_experts].encoding != kEncBf16) {
+                    if (args.weights[ld.w_down_experts].format != kEncBf16) {
                         constexpr uint32_t p2_chunks = kMoeNb;
                         constexpr uint32_t p2_shift = kP2ChunkShift;
                         const uint32_t total_p2_pq = m_p * kTopK * p2_chunks;
@@ -2096,8 +2096,8 @@ void qwen4_35b_verify_megakernel_kernel(
                             const uint32_t exp_id = kEp2 ? (raw_eid - args.expert_begin) : raw_eid;
                             const auto& dw = args.weights[ld.w_down_experts];
                             const uint16_t* suh = reinterpret_cast<const uint16_t*>(
-                                static_cast<const uint8_t*>(dw.exl3_suh) +
-                                static_cast<uint64_t>(exp_id) * dw.exl3_suh_batch_stride_bytes);
+                                static_cast<const uint8_t*>(dw.payload.exl3.suh) +
+                                static_cast<uint64_t>(exp_id) * dw.payload.exl3.suh_batch_stride_bytes);
                             quantize_128_chunk_suh(
                                 sc_bf16(kQwen4_35bVerifyOffMoeRoutedGate) + pair_slot * kMoeInter,
                                 sc_bf16(kQwen4_35bVerifyOffMoeRoutedUp) + pair_slot * kMoeInter,
@@ -2307,8 +2307,8 @@ void qwen4_35b_verify_megakernel_kernel(
                         qin = sc_bf16(kQwen4_35bVerifyOffMixed) + m * kH;
                     }
                     const auto& pw = args.weights[qw];
-                    if (pw.encoding != kEncBf16) {
-                        const uint16_t* suh = static_cast<const uint16_t*>(pw.exl3_suh);
+                    if (pw.format != kEncBf16) {
+                        const uint16_t* suh = static_cast<const uint16_t*>(pw.payload.exl3.suh);
                         quantize_128_chunk_suh(
                             qin, nullptr, suh, qkc, lane, true,
                             sc_qc() + gw * 32u, sc_qs() + gw);
@@ -2326,21 +2326,21 @@ void qwen4_35b_verify_megakernel_kernel(
             bf16_t* lin_out = (lin_out_off == kExtFinalOut) ? args.final_hidden_out : sc_bf16(lin_out_off);
             float* yprime_split = reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
 
-            if (is_linear && is_hc_fast_enc(args.weights[w_idx].encoding)) {
+            if (is_linear && is_hc_fast_enc(args.weights[w_idx].format)) {
                 const auto& lw = args.weights[w_idx];
                 const bool fast_hc_inj =
                     (pc == 3u || pc == 11u) && lw.rows == 256u && lw.cols == 8192u;
                 const uint32_t up_w = is_final_mixer ? args.w_mixer_up
                     : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up);
-                if (fast_hc_inj && is_hc_fast_enc(args.weights[up_w].encoding)) {
-                    if (m_p > 4u && lw.encoding == kEncBf16) {
+                if (fast_hc_inj && is_hc_fast_enc(args.weights[up_w].format)) {
+                    if (m_p > 4u && lw.format == kEncBf16) {
                         hc_down_wmma_m(lw, lin_in, lin_out, yprime_split, m_p,
                                        args.ctrl, next_epoch, s, cta, p_tid);
                     } else {
                         hc_down_fast_m(lw, lin_in, lin_out, m_p, s, cta, p_tid);
                     }
                     grid_barrier(args.ctrl, next_epoch, p_tid);
-                    if (m_p > 4u && args.weights[up_w].encoding == kEncBf16) {
+                    if (m_p > 4u && args.weights[up_w].format == kEncBf16) {
                         hc_up_mix_wmma_m(
                             args.weights[up_w], lin_out, sc_bf16(kQwen4_35bVerifyOffNormed),
                             sc_qs(), sc_bf16(kQwen4_35bVerifyOffInject),
@@ -2395,7 +2395,7 @@ void qwen4_35b_verify_megakernel_kernel(
                     constexpr uint32_t qsa_kv_nb = kQsaKvHeads * 2u;
                     const bool z_split2 =
                         ld.is_gdn &&
-                        (args.weights[ld.w_attn1].encoding != kEncBf16) &&
+                        (args.weights[ld.w_attn1].format != kEncBf16) &&
                         (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
                         (args.weights[ld.w_attn1].cols == kH);
                     total_tasks = (pc == 0u)
@@ -2410,8 +2410,8 @@ void qwen4_35b_verify_megakernel_kernel(
                     const uint32_t shared_tasks =
                         (ld.w_shared_down_proj != runtime::kNoWeight) ? 16u : 0u;
                     const bool p1_tail_ok =
-                        (args.weights[ld.w_gate_experts].encoding != kEncBf16) &&
-                        (args.weights[ld.w_up_experts].encoding != kEncBf16);
+                        (args.weights[ld.w_gate_experts].format != kEncBf16) &&
+                        (args.weights[ld.w_up_experts].format != kEncBf16);
                     moe_full = routed_tasks & ~127u;
                     const uint32_t rem = routed_tasks & 127u;
                     if (p1_tail_ok && rem > 0u && rem <= 64u) {
@@ -2425,7 +2425,7 @@ void qwen4_35b_verify_megakernel_kernel(
                     const uint32_t p2_total = args.verify_ctrl->unique_count * 16u;
                     const uint32_t p2_kchunks = args.weights[ld.w_down_experts].cols >> 7u;
                     const bool p2_tail_ok =
-                        (args.weights[ld.w_down_experts].encoding != kEncBf16) && (p2_kchunks >= 2u);
+                        (args.weights[ld.w_down_experts].format != kEncBf16) && (p2_kchunks >= 2u);
                     moe_full = p2_total & ~127u;
                     const uint32_t rem = p2_total & 127u;
                     if (p2_tail_ok && rem > 0u && rem <= 64u) {
@@ -2484,7 +2484,7 @@ void qwen4_35b_verify_megakernel_kernel(
                         } else if (ld.is_gdn) {
                             constexpr uint32_t gdn_qkv_nb = 2u * kGdnKeyHeads + kGdnValHeads;
                             const bool z_split2 =
-                                (args.weights[ld.w_attn1].encoding != kEncBf16) &&
+                                (args.weights[ld.w_attn1].format != kEncBf16) &&
                                 (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
                                 (args.weights[ld.w_attn1].cols == kH);
                             if (task < gdn_qkv_nb) {
@@ -2570,7 +2570,7 @@ void qwen4_35b_verify_megakernel_kernel(
                             (is_up ? (m_p * 4096u) : 0u) + sp * 512u + task_nb * 128u;
                         partial_m_stride = 4096u;
                         do_rotate = false;
-                        if (args.weights[task_w].encoding == kEncBf16 && sp != 0u) {
+                        if (args.weights[task_w].format == kEncBf16 && sp != 0u) {
                             active = false;
                         }
                         if (p_tid < m_p) {
@@ -2671,10 +2671,10 @@ void qwen4_35b_verify_megakernel_kernel(
                     if (!active) continue;
 
                     const auto& tw = args.weights[task_w];
-                    if (tw.encoding == kEncBf16) {
+                    if (tw.format == kEncBf16) {
                         const uint32_t tn = tw.rows;
                         const uint32_t tk = tw.cols;
-                        const bf16_t* wbase = static_cast<const bf16_t*>(tw.device_ptr) +
+                        const bf16_t* wbase = static_cast<const bf16_t*>(tw.payload.bf16.data) +
                                               static_cast<uint64_t>(task_exp) * tn * tk;
                         const uint32_t warp = p_tid >> 5u;
                         const uint32_t lane = p_tid & 31u;
@@ -2718,15 +2718,15 @@ void qwen4_35b_verify_megakernel_kernel(
                         const uint32_t* tbase = nullptr;
                         uint32_t rate_x2 = 0u, local_nt = 0u;
                         resolve_exl3_expert_block(tw, task_exp, task_nb, tbase, rate_x2, local_nt);
-                        const bool nmajor = (tw.experts <= 1u) || tw.cpu_moe_nmajor;
+                        const bool nmajor = (tw.experts <= 1u) || tw.payload.exl3.cpu_nmajor;
                         gemm_exl3_prequant_f32_m(
                             nmajor, tbase, rate_x2, local_nt, task_m_count,
                             sc_qc(), sc_qs(), tw.rows, tw.cols, kc0, kc1,
                             task_partial, partial_m_stride, s, p_tid);
                         if (do_rotate) {
                             const uint16_t* svh = reinterpret_cast<const uint16_t*>(
-                                static_cast<const uint8_t*>(tw.exl3_svh) +
-                                static_cast<uint64_t>(task_exp) * tw.exl3_svh_batch_stride_bytes);
+                                static_cast<const uint8_t*>(tw.payload.exl3.svh) +
+                                static_cast<uint64_t>(task_exp) * tw.payload.exl3.svh_batch_stride_bytes);
                             rotate_out_128_bf16_scatter(
                                 s.u.exl3.accum, 128u, svh + task_nb * 128u,
                                 task_out, task_nb * 128u, task_m_count, s, p_tid);
@@ -2750,7 +2750,7 @@ void qwen4_35b_verify_megakernel_kernel(
                             }
                         }
                         __syncthreads();
-                        const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_idx].exl3_svh);
+                        const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_idx].payload.exl3.svh);
                         rotate_out_128_bf16_m(
                             s.u.exl3.accum, 128u, svh + nb * 128u,
                             lin_out + nb * 128u, lin_out_m_stride, m_p, p_tid);
@@ -2792,8 +2792,8 @@ void qwen4_35b_verify_megakernel_kernel(
                         __syncthreads();
                         const auto& tw = args.weights[tw_idx];
                         const uint16_t* svh = reinterpret_cast<const uint16_t*>(
-                            static_cast<const uint8_t*>(tw.exl3_svh) +
-                            static_cast<uint64_t>(exp_id) * tw.exl3_svh_batch_stride_bytes);
+                            static_cast<const uint8_t*>(tw.payload.exl3.svh) +
+                            static_cast<uint64_t>(exp_id) * tw.payload.exl3.svh_batch_stride_bytes);
                         bf16_t* dst = is_moe_p1
                             ? sc_bf16(is_up ? kQwen4_35bVerifyOffMoeRoutedUp : kQwen4_35bVerifyOffMoeRoutedGate)
                             : sc_bf16(kQwen4_35bVerifyOffMoeRoutedOut);

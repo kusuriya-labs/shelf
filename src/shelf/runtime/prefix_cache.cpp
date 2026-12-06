@@ -24,101 +24,43 @@ std::size_t align_host(std::size_t bytes) {
     return (bytes + 255u) & ~static_cast<std::size_t>(255u);
 }
 
-std::size_t gdn_conv_slot_bytes(const GdnStatePool& pool) {
-    const GdnStatePoolLayout& layout = pool.layout();
-    return static_cast<std::size_t>(layout.num_gdn_states) * layout.conv_history *
-           layout.conv_history_stride * sizeof(bf16_t);
-}
-
-std::size_t gdn_recurrent_slot_bytes(const GdnStatePool& pool) {
-    const GdnStatePoolLayout& layout = pool.layout();
-    return static_cast<std::size_t>(layout.num_gdn_states) * layout.num_v_heads *
-           layout.head_k * layout.head_v * sizeof(::shelf::state::GdnStateScalar);
-}
-
-std::size_t qsa_pooled_slot_bytes(const ::shelf::state::QsaKeyStatePool& pool) {
-    return static_cast<std::size_t>(pool.num_qsa_states()) * pool.max_blocks() *
-           pool.head_dim() * sizeof(bf16_t);
-}
-
-std::size_t qsa_partial_slot_bytes(const ::shelf::state::QsaKeyStatePool& pool) {
-    return static_cast<std::size_t>(pool.num_qsa_states()) * pool.compress_ratio() *
-           pool.head_dim() * sizeof(bf16_t);
-}
-
-std::size_t qsa_count_slot_bytes(const ::shelf::state::QsaKeyStatePool& pool) {
-    return static_cast<std::size_t>(pool.num_qsa_states()) * 2u * sizeof(uint32_t);
-}
-
-std::size_t ple_slot_bytes(const ::shelf::state::PleConvStatePool& pool) {
-    return static_cast<std::size_t>(pool.num_ple_states()) *
-           pool.layout().history * pool.channels() * sizeof(bf16_t);
-}
-
-struct HostRankRegion {
-    std::size_t conv = 0;
-    std::size_t rec = 0;
-    std::size_t qsa_pooled = 0;
-    std::size_t qsa_partial = 0;
-    std::size_t qsa_counts = 0;
-    std::size_t ple = 0;
-
-    std::size_t conv_bytes = 0;
-    std::size_t rec_bytes = 0;
-    std::size_t qsa_pooled_bytes = 0;
-    std::size_t qsa_partial_bytes = 0;
-    std::size_t qsa_counts_bytes = 0;
-    std::size_t ple_bytes = 0;
+struct HostRankLayout {
+    std::size_t offset = 0u;
+    ::shelf::state::CheckpointBundle bundle_template;
 };
 
 struct HostLayout {
-    std::vector<HostRankRegion> ranks;
-    std::size_t ring = 0;
-    std::size_t ring_bytes = 0;
-    std::size_t slot_bytes = 0;
+    std::vector<HostRankLayout> ranks;
+    std::size_t ring = 0u;
+    std::size_t ring_bytes = 0u;
+    std::size_t slot_bytes = 0u;
 };
 
 struct PrefixRank {
-    GdnStatePool* active = nullptr;
-    std::optional<GdnStatePool> capture;
+    ::shelf::state::StatePoolSet owned_active;
+    ::shelf::state::StatePoolSet* borrowed_active = nullptr;
+    ::shelf::state::StatePoolSet capture;
     hipStream_t stream = nullptr;
     int device = -1;
-    ::shelf::state::QsaKeyStatePool* active_qsa = nullptr;
-    std::optional<::shelf::state::QsaKeyStatePool> capture_qsa;
-    ::shelf::state::PleConvStatePool* active_ple_conv = nullptr;
-    std::optional<::shelf::state::PleConvStatePool> capture_ple_conv;
+
+    ::shelf::state::StatePoolSet& active_pools() noexcept {
+        return borrowed_active != nullptr ? *borrowed_active : owned_active;
+    }
+
+    const ::shelf::state::StatePoolSet& active_pools() const noexcept {
+        return borrowed_active != nullptr ? *borrowed_active : owned_active;
+    }
 };
 
 HostLayout make_host_layout(const std::vector<PrefixRank>& ranks,
                             std::size_t ring_bytes) {
     HostLayout layout;
     layout.ranks.resize(ranks.size());
-    std::size_t offset = 0;
+    std::size_t offset = 0u;
     for (std::size_t r = 0; r < ranks.size(); ++r) {
-        const PrefixRank& rank = ranks[r];
-        HostRankRegion& region = layout.ranks[r];
-        region.conv_bytes = gdn_conv_slot_bytes(*rank.active);
-        region.rec_bytes = gdn_recurrent_slot_bytes(*rank.active);
-        if (rank.active_qsa != nullptr) {
-            region.qsa_pooled_bytes = qsa_pooled_slot_bytes(*rank.active_qsa);
-            region.qsa_partial_bytes = qsa_partial_slot_bytes(*rank.active_qsa);
-            region.qsa_counts_bytes = qsa_count_slot_bytes(*rank.active_qsa);
-        }
-        if (rank.active_ple_conv != nullptr) {
-            region.ple_bytes = ple_slot_bytes(*rank.active_ple_conv);
-        }
-        region.conv = offset;
-        offset += align_host(region.conv_bytes);
-        region.rec = offset;
-        offset += align_host(region.rec_bytes);
-        region.qsa_pooled = offset;
-        offset += align_host(region.qsa_pooled_bytes);
-        region.qsa_partial = offset;
-        offset += align_host(region.qsa_partial_bytes);
-        region.qsa_counts = offset;
-        offset += align_host(region.qsa_counts_bytes);
-        region.ple = offset;
-        offset += align_host(region.ple_bytes);
+        layout.ranks[r].offset = offset;
+        layout.ranks[r].bundle_template = ranks[r].active_pools().make_checkpoint_layout(nullptr);
+        offset += align_host(layout.ranks[r].bundle_template.total_bytes);
     }
     layout.ring = offset;
     offset += align_host(ring_bytes);
@@ -127,36 +69,49 @@ HostLayout make_host_layout(const std::vector<PrefixRank>& ranks,
     return layout;
 }
 
-Result<PrefixRank> make_rank(gpu::GpuArena& arena, GdnStatePool& active,
+Result<PrefixRank> make_rank(gpu::GpuArena& arena,
+                             ::shelf::state::StatePoolSet* provided_pools,
+                             GdnStatePool* active_gdn,
                              ::shelf::state::QsaKeyStatePool* qsa,
                              ::shelf::state::PleConvStatePool* ple,
                              uint32_t capture_slots, hipStream_t stream,
                              int device) {
-    if (qsa && (qsa->device_view().pooled_base == nullptr ||
-                qsa->max_sequences() < active.max_sequences())) {
-        return Status::invalid_argument("QSA keys required for all active slots", __FILE__, __LINE__);
-    }
     PrefixRank rank;
-    rank.active = &active;
-    rank.active_qsa = qsa;
-    rank.active_ple_conv = ple;
     rank.stream = stream;
     rank.device = device;
-    if (capture_slots == 0u) return rank;
-    auto capture = GdnStatePool::create(arena, capture_slots, active.layout());
-    if (!capture.ok()) return capture.status();
-    rank.capture.emplace(capture.release());
-    if (qsa != nullptr) {
-        auto pool = ::shelf::state::QsaKeyStatePool::create(
-            arena, capture_slots, qsa->layout(), state::QsaPoolStorage::PrefixCapture);
-        if (!pool.ok()) return pool.status();
-        rank.capture_qsa.emplace(pool.release());
+    if (provided_pools != nullptr && !provided_pools->empty()) {
+        rank.borrowed_active = provided_pools;
+    } else {
+        if (active_gdn != nullptr) {
+            Status st = rank.owned_active.add_pool(::shelf::state::wrap_gdn_state_pool(*active_gdn));
+            if (!st.ok()) return st;
+        }
+        if (qsa != nullptr) {
+            Status st = rank.owned_active.add_pool(::shelf::state::wrap_qsa_state_pool(*qsa));
+            if (!st.ok()) return st;
+        }
+        if (ple != nullptr) {
+            Status st = rank.owned_active.add_pool(::shelf::state::wrap_ple_conv_state_pool(*ple));
+            if (!st.ok()) return st;
+        }
     }
-    if (ple != nullptr) {
-        auto pool = ::shelf::state::PleConvStatePool::create(arena, capture_slots,
-                                                             ple->layout());
-        if (!pool.ok()) return pool.status();
-        rank.capture_ple_conv.emplace(pool.release());
+    if (const auto* qp = rank.active_pools().find(::shelf::state::kStateIdQsaKey)) {
+        const auto* qsa_pool =
+            static_cast<const ::shelf::state::QsaKeyStatePool*>(qp->raw_pool_ptr());
+        const auto* gp = rank.active_pools().find(::shelf::state::kStateIdGdn);
+        const auto* gdn_pool = gp != nullptr
+            ? static_cast<const GdnStatePool*>(gp->raw_pool_ptr())
+            : nullptr;
+        if (qsa_pool != nullptr &&
+            (qsa_pool->device_view().pooled_base == nullptr ||
+             (gdn_pool != nullptr && qsa_pool->max_sequences() < gdn_pool->max_sequences()))) {
+            return Status::invalid_argument("QSA keys required for all active slots", __FILE__, __LINE__);
+        }
+    }
+    if (capture_slots != 0u) {
+        auto cloned = rank.active_pools().create_capture_clone_set(arena, capture_slots);
+        if (!cloned.ok()) return cloned.status();
+        rank.capture = cloned.release();
     }
     return rank;
 }
@@ -204,166 +159,7 @@ class HostCheckpointBlock {
     std::size_t bytes_ = 0;
 };
 
-Status gdn_slot_to_host(const GdnStatePool& pool, SequenceSlotId slot,
-                        std::byte* base, const HostRankRegion& region,
-                        hipStream_t stream) {
-    const ::shelf::state::GdnStatePoolDeviceView view = pool.device_view();
-    if (view.num_gdn_states == 0u) return Status::make_ok();
-    const std::byte* conv = reinterpret_cast<const std::byte*>(view.conv_base) +
-        static_cast<std::size_t>(slot) * view.conv_slot_stride * sizeof(bf16_t);
-    hipError_t err = hipMemcpyAsync(base + region.conv, conv, region.conv_bytes,
-                                    hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache GDN conv to host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    const std::byte* rec =
-        reinterpret_cast<const std::byte*>(view.recurrent_base) +
-        static_cast<std::size_t>(slot) * view.recurrent_slot_stride * sizeof(::shelf::state::GdnStateScalar);
-    err = hipMemcpyAsync(base + region.rec, rec, region.rec_bytes,
-                         hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache GDN recurrent to host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
 }
-
-Status gdn_slot_from_host(const GdnStatePool& pool, SequenceSlotId slot,
-                          const std::byte* base, const HostRankRegion& region,
-                          hipStream_t stream) {
-    const ::shelf::state::GdnStatePoolDeviceView view = pool.device_view();
-    if (view.num_gdn_states == 0u) return Status::make_ok();
-    std::byte* conv = reinterpret_cast<std::byte*>(view.conv_base) +
-        static_cast<std::size_t>(slot) * view.conv_slot_stride * sizeof(bf16_t);
-    hipError_t err = hipMemcpyAsync(conv, base + region.conv, region.conv_bytes,
-                                    hipMemcpyHostToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache GDN conv from host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    std::byte* rec = reinterpret_cast<std::byte*>(view.recurrent_base) +
-        static_cast<std::size_t>(slot) * view.recurrent_slot_stride * sizeof(::shelf::state::GdnStateScalar);
-    err = hipMemcpyAsync(rec, base + region.rec, region.rec_bytes,
-                         hipMemcpyHostToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache GDN recurrent from host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
-std::size_t qsa_pooled_row_bytes(const state::QsaKeyStatePoolDeviceView& view,
-                                 uint32_t boundary) {
-    const uint32_t blocks = std::min(view.max_blocks, boundary / view.compress_ratio);
-    return static_cast<std::size_t>(blocks) * view.head_dim * sizeof(bf16_t);
-}
-
-hipError_t copy_qsa_rows(void* dst, const void* src,
-                         const state::QsaKeyStatePoolDeviceView& view,
-                         uint32_t boundary, hipMemcpyKind kind, hipStream_t stream) {
-    const std::size_t width = qsa_pooled_row_bytes(view, boundary);
-    if (width == 0u) return hipSuccess;
-    const std::size_t pitch = view.pooled_layer_stride * sizeof(bf16_t);
-    return hipMemcpy2DAsync(dst, pitch, src, pitch, width, view.num_qsa_states,
-                            kind, stream);
-}
-
-Status qsa_slot_to_host(const state::QsaKeyStatePool& active, SequenceSlotId active_slot,
-                        const state::QsaKeyStatePool& tail, SequenceSlotId tail_slot,
-                        uint32_t boundary, std::byte* base, const HostRankRegion& region,
-                        hipStream_t stream) {
-    const auto keys = active.device_view();
-    const auto* pooled = keys.pooled_base + active_slot * keys.pooled_slot_stride;
-    hipError_t err = copy_qsa_rows(base + region.qsa_pooled, pooled, keys, boundary,
-                                   hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache QSA pooled to host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    const auto view = tail.device_view();
-    const std::byte* partial =
-        reinterpret_cast<const std::byte*>(view.partial_base) +
-        static_cast<std::size_t>(tail_slot) * view.partial_slot_stride * sizeof(bf16_t);
-    err = hipMemcpyAsync(base + region.qsa_partial, partial,
-                         region.qsa_partial_bytes, hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache QSA partial to host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    const std::byte* counts =
-        reinterpret_cast<const std::byte*>(view.pool_count_base) +
-        static_cast<std::size_t>(tail_slot) * view.count_slot_stride * sizeof(uint32_t);
-    err = hipMemcpyAsync(base + region.qsa_counts, counts, region.qsa_counts_bytes,
-                         hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache QSA counts to host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
-Status qsa_slot_from_host(const state::QsaKeyStatePool& pool, SequenceSlotId slot,
-                          uint32_t boundary, const std::byte* base,
-                          const HostRankRegion& region, hipStream_t stream) {
-    const auto view = pool.device_view();
-    auto* pooled = view.pooled_base + slot * view.pooled_slot_stride;
-    hipError_t err = copy_qsa_rows(pooled, base + region.qsa_pooled, view, boundary,
-                                   hipMemcpyHostToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache QSA pooled from host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    std::byte* partial = reinterpret_cast<std::byte*>(view.partial_base) +
-        static_cast<std::size_t>(slot) * view.partial_slot_stride * sizeof(bf16_t);
-    err = hipMemcpyAsync(partial, base + region.qsa_partial,
-                         region.qsa_partial_bytes, hipMemcpyHostToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache QSA partial from host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    std::byte* counts = reinterpret_cast<std::byte*>(view.pool_count_base) +
-        static_cast<std::size_t>(slot) * view.count_slot_stride * sizeof(uint32_t);
-    err = hipMemcpyAsync(counts, base + region.qsa_counts, region.qsa_counts_bytes,
-                         hipMemcpyHostToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache QSA counts from host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
-Status ple_slot_to_host(const ::shelf::state::PleConvStatePool& pool,
-                        SequenceSlotId slot, std::byte* base,
-                        const HostRankRegion& region, hipStream_t stream) {
-    const ::shelf::state::PleConvStatePoolDeviceView view = pool.device_view();
-    const std::byte* from = reinterpret_cast<const std::byte*>(view.base) +
-        static_cast<std::size_t>(slot) * view.slot_stride * sizeof(bf16_t);
-    const hipError_t err = hipMemcpyAsync(base + region.ple, from, region.ple_bytes,
-                                          hipMemcpyDeviceToHost, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache PLE conv to host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
-Status ple_slot_from_host(const ::shelf::state::PleConvStatePool& pool,
-                          SequenceSlotId slot, const std::byte* base,
-                          const HostRankRegion& region, hipStream_t stream) {
-    const ::shelf::state::PleConvStatePoolDeviceView view = pool.device_view();
-    std::byte* to = reinterpret_cast<std::byte*>(view.base) +
-        static_cast<std::size_t>(slot) * view.slot_stride * sizeof(bf16_t);
-    const hipError_t err = hipMemcpyAsync(to, base + region.ple, region.ple_bytes,
-                                          hipMemcpyHostToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("prefix cache PLE conv from host",
-                                 hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
-}  // namespace
 
 class PrefixSequenceAdapter final : public PrefixSequence {
  public:
@@ -443,29 +239,28 @@ class FamilyPrefixState {
  public:
     static Result<std::unique_ptr<FamilyPrefixState>> create(
         gpu::GpuArena& arena,
-        GdnStatePool& active_state,
-        ::shelf::state::QsaKeyStatePool* active_qsa,
-        ::shelf::state::PleConvStatePool* active_ple_conv,
+        const PrefixStateBindings& bindings,
         const std::vector<PrefixCacheRankContext>& extra_ranks,
         const PrefixCacheConfig& config) {
         auto state = std::unique_ptr<FamilyPrefixState>(new FamilyPrefixState());
         state->checkpoints_ = config.checkpoints;
         state->capture_slots_ = config.capture_slots;
+        state->ranks_.reserve(1u + extra_ranks.size());
         {
-            auto rank = make_rank(arena, active_state, active_qsa, active_ple_conv,
-                                  config.capture_slots, nullptr, -1);
+            auto rank = make_rank(arena, bindings.state_pools, bindings.gdn, bindings.qsa,
+                                  bindings.ple, config.capture_slots, nullptr, -1);
             if (!rank.ok()) return rank.status();
             state->ranks_.push_back(rank.release());
         }
         for (const PrefixCacheRankContext& ctx : extra_ranks) {
-            if (ctx.active_state == nullptr || ctx.arena == nullptr ||
-                ctx.stream == nullptr) {
+            if ((ctx.state_pools == nullptr && ctx.active_state == nullptr) ||
+                ctx.arena == nullptr || ctx.stream == nullptr) {
                 return Status::invalid_argument(
                     "prefix cache rank context is incomplete", __FILE__, __LINE__);
             }
             auto scope = shelf::gpu::ScopedDevice::create(ctx.device);
             if (!scope.ok()) return scope.status();
-            auto rank = make_rank(*ctx.arena, *ctx.active_state, ctx.active_qsa,
+            auto rank = make_rank(*ctx.arena, ctx.state_pools, ctx.active_state, ctx.active_qsa,
                                   ctx.active_ple_conv, config.capture_slots,
                                   ctx.stream, ctx.device);
             if (!rank.ok()) return rank.status();
@@ -550,24 +345,12 @@ class FamilyPrefixState {
                 scope.emplace(created.release());
                 use = rank.stream;
             }
-            if (!rank.capture.has_value()) {
-                return Status::invalid_state("prefix capture pool missing", __FILE__,
-                                             __LINE__);
+            if (rank.capture.empty()) {
+                return Status::invalid_state("prefix capture pool missing", __FILE__, __LINE__);
             }
-            Status st = rank.capture->copy_slot_from(capture_slot, *rank.active,
-                                                     seqs.state_slot(r), use);
+            Status st = rank.capture.copy_all_slots(
+                capture_slot, rank.active_pools(), seqs.state_slot(r), use);
             if (!st.ok()) return st;
-            if (rank.active_qsa != nullptr && rank.capture_qsa.has_value()) {
-                st = rank.capture_qsa->copy_slot_from(capture_slot, *rank.active_qsa,
-                                                      seqs.state_slot(r), use);
-                if (!st.ok()) return st;
-            }
-            if (rank.active_ple_conv != nullptr &&
-                rank.capture_ple_conv.has_value()) {
-                st = rank.capture_ple_conv->copy_slot_from(
-                    capture_slot, *rank.active_ple_conv, seqs.state_slot(r), use);
-                if (!st.ok()) return st;
-            }
         }
         return Status::make_ok();
     }
@@ -589,20 +372,11 @@ class FamilyPrefixState {
                 scope.emplace(created.release());
                 use = rank.stream;
             }
-            const HostRankRegion& region = layout_.ranks[r];
-            Status st = gdn_slot_to_host(*rank.active, seqs.state_slot(r), base,
-                                         region, use);
+            ::shelf::state::CheckpointBundle bundle = layout_.ranks[r].bundle_template;
+            bundle.base = base + layout_.ranks[r].offset;
+            Status st = rank.active_pools().capture_all_checkpoints_at_boundary(
+                seqs.state_slot(r), &rank.active_pools(), seqs.state_slot(r), boundary, bundle, use);
             if (!st.ok()) return st;
-            if (rank.active_qsa != nullptr) {
-                st = qsa_slot_to_host(*rank.active_qsa, seqs.state_slot(r), *rank.active_qsa,
-                                      seqs.state_slot(r), boundary, base, region, use);
-                if (!st.ok()) return st;
-            }
-            if (rank.active_ple_conv != nullptr) {
-                st = ple_slot_to_host(*rank.active_ple_conv, seqs.state_slot(r),
-                                      base, region, use);
-                if (!st.ok()) return st;
-            }
         }
         return Status::make_ok();
     }
@@ -624,24 +398,14 @@ class FamilyPrefixState {
                 scope.emplace(created.release());
                 use = rank.stream;
             }
-            if (!rank.capture.has_value()) {
-                return Status::invalid_state("prefix capture pool missing", __FILE__,
-                                             __LINE__);
+            if (rank.capture.empty()) {
+                return Status::invalid_state("prefix capture pool missing", __FILE__, __LINE__);
             }
-            const HostRankRegion& region = layout_.ranks[r];
-            Status st = gdn_slot_to_host(*rank.capture, capture_slot, base, region,
-                                         use);
+            ::shelf::state::CheckpointBundle bundle = layout_.ranks[r].bundle_template;
+            bundle.base = base + layout_.ranks[r].offset;
+            Status st = rank.capture.capture_all_checkpoints_at_boundary(
+                capture_slot, &rank.active_pools(), seqs.state_slot(r), boundary, bundle, use);
             if (!st.ok()) return st;
-            if (rank.capture_qsa.has_value()) {
-                st = qsa_slot_to_host(*rank.active_qsa, seqs.state_slot(r), *rank.capture_qsa,
-                                      capture_slot, boundary, base, region, use);
-                if (!st.ok()) return st;
-            }
-            if (rank.capture_ple_conv.has_value()) {
-                st = ple_slot_to_host(*rank.capture_ple_conv, capture_slot, base,
-                                      region, use);
-                if (!st.ok()) return st;
-            }
         }
         return Status::make_ok();
     }
@@ -663,20 +427,11 @@ class FamilyPrefixState {
                 scope.emplace(created.release());
                 use = rank.stream;
             }
-            const HostRankRegion& region = layout_.ranks[r];
-            Status st = gdn_slot_from_host(*rank.active, seqs.state_slot(r), base,
-                                           region, use);
+            ::shelf::state::CheckpointBundle bundle = layout_.ranks[r].bundle_template;
+            bundle.base = const_cast<std::byte*>(base) + layout_.ranks[r].offset;
+            Status st = rank.active_pools().restore_all_checkpoints_at_boundary(
+                seqs.state_slot(r), boundary, bundle, use);
             if (!st.ok()) return st;
-            if (rank.active_qsa != nullptr) {
-                st = qsa_slot_from_host(*rank.active_qsa, seqs.state_slot(r), boundary,
-                                        base, region, use);
-                if (!st.ok()) return st;
-            }
-            if (rank.active_ple_conv != nullptr) {
-                st = ple_slot_from_host(*rank.active_ple_conv, seqs.state_slot(r),
-                                        base, region, use);
-                if (!st.ok()) return st;
-            }
         }
         return Status::make_ok();
     }
@@ -758,14 +513,9 @@ class FamilyPrefixState {
         std::byte* ptr = host_slot(slot);
         if (ptr == nullptr) return {};
         for (std::size_t r = 0; r < ranks_.size(); ++r) {
-            if (!ranks_[r].active_qsa) continue;
-            const auto view = ranks_[r].active_qsa->device_view();
-            const std::size_t width = qsa_pooled_row_bytes(view, boundary);
-            const std::size_t pitch = view.pooled_layer_stride * sizeof(bf16_t);
-            for (uint32_t layer = 0; layer < view.num_qsa_states; ++layer) {
-                std::memset(ptr + layout_.ranks[r].qsa_pooled + layer * pitch + width,
-                            0, pitch - width);
-            }
+            ::shelf::state::CheckpointBundle bundle = layout_.ranks[r].bundle_template;
+            bundle.base = ptr + layout_.ranks[r].offset;
+            ranks_[r].active_pools().normalize_checkpoints_for_tier(boundary, bundle);
         }
         return std::span<const std::byte>(ptr, layout_.slot_bytes);
     }
@@ -782,6 +532,11 @@ class FamilyPrefixState {
 
     std::size_t rank_count() const noexcept { return ranks_.size(); }
 
+    ::shelf::state::StatePoolSet* capture_state_pools(uint32_t rank) noexcept {
+        if (rank >= ranks_.size()) return nullptr;
+        return &ranks_[rank].capture;
+    }
+
     Status capture_pools(uint32_t rank, GdnStatePool*& gdn,
                          ::shelf::state::QsaKeyStatePool*& qsa,
                          ::shelf::state::PleConvStatePool*& ple) noexcept {
@@ -790,9 +545,12 @@ class FamilyPrefixState {
                                         __LINE__);
         }
         PrefixRank& r = ranks_[rank];
-        gdn = r.capture.has_value() ? &r.capture.value() : nullptr;
-        qsa = r.capture_qsa.has_value() ? &r.capture_qsa.value() : nullptr;
-        ple = r.capture_ple_conv.has_value() ? &r.capture_ple_conv.value() : nullptr;
+        auto* gp = r.capture.find(::shelf::state::kStateIdGdn);
+        auto* qp = r.capture.find(::shelf::state::kStateIdQsaKey);
+        auto* pp = r.capture.find(::shelf::state::kStateIdPleConv);
+        gdn = gp != nullptr ? static_cast<GdnStatePool*>(gp->raw_pool_ptr()) : nullptr;
+        qsa = qp != nullptr ? static_cast<::shelf::state::QsaKeyStatePool*>(qp->raw_pool_ptr()) : nullptr;
+        ple = pp != nullptr ? static_cast<::shelf::state::PleConvStatePool*>(pp->raw_pool_ptr()) : nullptr;
         return Status::make_ok();
     }
 
@@ -876,6 +634,9 @@ Result<PrefixStateBindings> make_prefix_state_bindings(const Executor& executor)
     bindings.model_uses_qsa = executor.uses_qsa_state;
     bindings.model_uses_ple_conv = executor.uses_ple_conv_state;
     bindings.needs_history_restore = executor.external_prefix_restore != nullptr;
+    if (!executor.state_pools.empty()) {
+        bindings.state_pools = const_cast<::shelf::state::StatePoolSet*>(&executor.state_pools);
+    }
     return bindings;
 }
 
@@ -910,9 +671,7 @@ Result<PrefixCache> PrefixCache::create(
     if ((config.shared_kv_tier || !config.kv_tier_dir.empty()) && active_kv_pool.sink_slots() != 0u) {
         return Status::unsupported("kv-tier requires rotg4:s0 for RotG4 KV", __FILE__, __LINE__);
     }
-    GdnStatePool& active_state_pool = *bindings.gdn;
-    ::shelf::state::QsaKeyStatePool* active_qsa_pool = bindings.qsa;
-    ::shelf::state::PleConvStatePool* active_ple_conv_pool = bindings.ple;
+
     if (config.checkpoints == 0u) {
         return Status::invalid_argument("prefix checkpoints must be > 0", __FILE__,
                                         __LINE__);
@@ -928,8 +687,7 @@ Result<PrefixCache> PrefixCache::create(
                 __LINE__);
         }
     }
-    auto state = FamilyPrefixState::create(arena, active_state_pool, active_qsa_pool,
-                                           active_ple_conv_pool, extra_ranks, config);
+    auto state = FamilyPrefixState::create(arena, bindings, extra_ranks, config);
     if (!state.ok()) return state.status();
 
     std::vector<PagedKVPool*> extra_kv;
@@ -1290,6 +1048,10 @@ Status PrefixCache::save_input_boundary(
 
 uint32_t PrefixCache::capture_slots() const noexcept {
     return state_ != nullptr ? state_->capture_slots() : 0u;
+}
+
+::shelf::state::StatePoolSet* PrefixCache::capture_state_pools(uint32_t rank) noexcept {
+    return state_ != nullptr ? state_->capture_state_pools(rank) : nullptr;
 }
 
 Status PrefixCache::capture_pools(

@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
     if (parse_rc != shelf::app::kComputeParseOk) return parse_rc;
     const int validate_rc = shelf::app::validate_compute_options(opt);
     if (validate_rc != shelf::app::kComputeParseOk) return validate_rc;
+    shelf::core::set_process_runtime_tuning(opt.tuning);
 
     if (opt.serve_stdio && !shelf::app::configure_serve_host_memory()) {
         std::perror("ROCr host memory configuration");
@@ -173,7 +174,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         dflash_config = dflash_config_result.release();
-        const char* value = std::getenv("SHELF_DFLASH2_PREFILL_ROWS");
+        std::string prefill_rows_str;
+        const char* value = nullptr;
+        if (opt.tuning.dflash2_prefill_rows.has_value()) {
+            prefill_rows_str = std::to_string(*opt.tuning.dflash2_prefill_rows);
+            value = prefill_rows_str.c_str();
+        } else {
+            value = std::getenv("SHELF_DFLASH2_PREFILL_ROWS");
+        }
         if (!shelf::runtime::dflash2_prefill_rows(
                 dflash_config, config.tp, value, config.dflash2_prefill_rows)) {
             fprintf(stderr, "invalid SHELF_DFLASH2_PREFILL_ROWS: expected 8, 256, or 16 for block_size=16\n");

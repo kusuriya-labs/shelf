@@ -1,4 +1,5 @@
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
+#include <shelf/models/hunyuan_dense/model/decode_dispatch.h>
 #include <shelf/models/hunyuan_dense/model/lower_to_primitives.h>
 
 namespace shelf::hunyuan_dense {
@@ -31,8 +32,8 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
     resolved.gdn_key_heads = 16u;
     resolved.stop_tokens = config.stop_tokens;
-    resolved.hunyuan_decode_fusion = true;
+    resolved.custom_decode.layer_dispatch = &try_hunyuan_decode;
     return definition;
 }
 
-}  // namespace shelf::hunyuan_dense
+}

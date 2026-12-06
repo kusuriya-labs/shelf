@@ -99,9 +99,8 @@ int main() {
         weight.rows = 64;
         weight.cols = 64;
         weight.k_padded = 64;
-        weight.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Fp8Finegrained);
-        weight.compute_spec = static_cast<uint8_t>(
-            shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16);
+        weight.format = shelf::quantization::WeightFormat::Fp8Block128;
+        weight.compute = shelf::quantization::ComputePolicy::W8A8AccumF32;
     }
 
     const rt::WeightTableView weight_view{weights.data(), weights.size()};
@@ -280,10 +279,8 @@ int main() {
             weights[gate_weight].k_padded = 64;
             weights[up_weight] = weights[gate_weight];
             weights[ffn_weight] = weights[gate_weight];
-            weights[ffn_weight].encoding = static_cast<uint8_t>(
-                shelf::weights::MatrixEncoding::Fp8Finegrained);
-            weights[ffn_weight].compute_spec = static_cast<uint8_t>(
-                shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16);
+            weights[ffn_weight].format = shelf::quantization::WeightFormat::Fp8Block128;
+            weights[ffn_weight].compute = shelf::quantization::ComputePolicy::W8A8AccumF32;
 
             const rt::WeightTableView view{weights.data(), weights.size()};
             auto result = rt::build_program(swiglu_graph, view, rt::RowBucket::R16,

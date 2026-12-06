@@ -26,10 +26,10 @@ __device__ __forceinline__ ProgramStatus exec_linear_weight(
         return ProgramStatus::INVALID_BINDING;
     if (out.dtype != ValueDType::BF16 && out.dtype != ValueDType::F32)
         return ProgramStatus::INVALID_BINDING;
-    if (e.encoding == 0u) {
-        if (e.device_ptr == nullptr || e.codes != nullptr || e.scales != nullptr)
+    if (e.format == ::shelf::quantization::WeightFormat::Bf16) {
+        if (e.payload.bf16.data == nullptr)
             return ProgramStatus::INVALID_PROGRAM;
-        const bf16* w = static_cast<const bf16*>(e.device_ptr);
+        const bf16* w = static_cast<const bf16*>(e.payload.bf16.data);
         const uint32_t rows = value_rows(env, out);
         const size_t total = static_cast<size_t>(rows) * out_features;
         const uint32_t stride = global_stride(env);
@@ -62,7 +62,8 @@ __device__ __forceinline__ ProgramStatus exec_linear_int8_w32(
         return ProgramStatus::INVALID_BINDING;
     const auto* wtable = static_cast<const WeightSlot*>(env.program->weight_table);
     const WeightSlot e = wtable[b.weight_index];
-    if (e.encoding != 6u || e.codes == nullptr || e.scales == nullptr ||
+    if (e.format != ::shelf::quantization::WeightFormat::Int8W32 ||
+        e.payload.block.codes == nullptr || e.payload.block.scales == nullptr ||
         (e.cols & 31u) != 0u || e.k_padded != e.cols)
         return ProgramStatus::INVALID_PROGRAM;
     const uint32_t out_features = e.rows;
@@ -76,8 +77,8 @@ __device__ __forceinline__ ProgramStatus exec_linear_int8_w32(
         return ProgramStatus::INVALID_BINDING;
     if (out.dtype != ValueDType::BF16 && out.dtype != ValueDType::F32)
         return ProgramStatus::INVALID_BINDING;
-    const int8_t* codes = static_cast<const int8_t*>(e.codes);
-    const fp16_t* scales = static_cast<const fp16_t*>(e.scales);
+    const int8_t* codes = static_cast<const int8_t*>(e.payload.block.codes);
+    const fp16_t* scales = static_cast<const fp16_t*>(e.payload.block.scales);
     const uint32_t blocks = kdim >> 5;
     const uint32_t rows = value_rows(env, out);
     const size_t total = static_cast<size_t>(rows) * out_features;
@@ -119,11 +120,11 @@ __device__ __forceinline__ ProgramStatus exec_linear_block_scaled(
         return ProgramStatus::INVALID_PROGRAM;
     const auto* wtable = static_cast<const WeightSlot*>(env.program->weight_table);
     const WeightSlot e = wtable[b.weight_index];
-    if (e.encoding != 1u)
+    if (e.format != ::shelf::quantization::WeightFormat::Fp8Block128)
         return ProgramStatus::INVALID_PROGRAM;
-    if (e.codes == nullptr || e.scales == nullptr)
+    if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr)
         return ProgramStatus::INVALID_PROGRAM;
-    if (e.weight_scale_group != 128u)
+    if (e.payload.block.weight_scale_group != 128u)
         return ProgramStatus::INVALID_PROGRAM;
     if (e.rows != out.features)
         return ProgramStatus::INVALID_BINDING;
@@ -133,7 +134,7 @@ __device__ __forceinline__ ProgramStatus exec_linear_block_scaled(
     const uint32_t wkp = e.k_padded;
     if (wkp < kdim || (wkp & 127u) != 0u)
         return ProgramStatus::INVALID_PROGRAM;
-    const uint32_t sstride = e.storage_scale_stride_bytes;
+    const uint32_t sstride = e.payload.block.storage_scale_stride_bytes;
     if (sstride != (wkp >> 7) * 4u)
         return ProgramStatus::INVALID_PROGRAM;
     const uint32_t akp = b.activation_kp;
@@ -155,8 +156,8 @@ __device__ __forceinline__ ProgramStatus exec_linear_block_scaled(
         return ProgramStatus::INVALID_PROGRAM;
     if (rows == 0u)
         return ProgramStatus::COMPLETE;
-    const uint8_t* wcodes = static_cast<const uint8_t*>(e.codes);
-    const uint8_t* wscales = static_cast<const uint8_t*>(e.scales);
+    const uint8_t* wcodes = static_cast<const uint8_t*>(e.payload.block.codes);
+    const uint8_t* wscales = static_cast<const uint8_t*>(e.payload.block.scales);
     const uint32_t out_features = e.rows;
     const size_t total = static_cast<size_t>(rows) * out_features;
     const uint32_t stride = global_stride(env);
@@ -211,11 +212,11 @@ __device__ __forceinline__ ProgramStatus exec_linear_mxfp4(
         return ProgramStatus::INVALID_PROGRAM;
     const auto* wtable = static_cast<const WeightSlot*>(env.program->weight_table);
     const WeightSlot e = wtable[b.weight_index];
-    if (e.encoding != 3u)
+    if (e.format != ::shelf::quantization::WeightFormat::Mxfp4G32)
         return ProgramStatus::INVALID_PROGRAM;
-    if (e.codes == nullptr || e.scales == nullptr)
+    if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr)
         return ProgramStatus::INVALID_PROGRAM;
-    if (e.weight_scale_group != 32u)
+    if (e.payload.block.weight_scale_group != 32u)
         return ProgramStatus::INVALID_PROGRAM;
     if (e.rows != out.features)
         return ProgramStatus::INVALID_BINDING;
@@ -231,7 +232,8 @@ __device__ __forceinline__ ProgramStatus exec_linear_mxfp4(
     const uint32_t nb = wkp >> 5;
     const uint32_t wtile_stride = nb * 256u;
     const uint32_t wscale_stride = nb;
-    if (e.codes_row_stride_bytes != wtile_stride || e.scale_row_stride_bytes != wscale_stride)
+    if (e.payload.block.codes_row_stride_bytes != wtile_stride ||
+        e.payload.block.scale_row_stride_bytes != wscale_stride)
         return ProgramStatus::INVALID_PROGRAM;
     const uint32_t code_stride = b.activation_code_stride;
     const uint32_t scale_stride = b.activation_scale_stride;
@@ -248,8 +250,8 @@ __device__ __forceinline__ ProgramStatus exec_linear_mxfp4(
         return ProgramStatus::INVALID_PROGRAM;
     if (rows == 0u)
         return ProgramStatus::COMPLETE;
-    const uint8_t* wcodes = static_cast<const uint8_t*>(e.codes);
-    const uint8_t* wscales = static_cast<const uint8_t*>(e.scales);
+    const uint8_t* wcodes = static_cast<const uint8_t*>(e.payload.block.codes);
+    const uint8_t* wscales = static_cast<const uint8_t*>(e.payload.block.scales);
     const uint32_t out_features = e.rows;
     const size_t total = static_cast<size_t>(rows) * out_features;
     const uint32_t stride = global_stride(env);

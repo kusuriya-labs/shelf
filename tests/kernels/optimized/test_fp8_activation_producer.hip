@@ -658,7 +658,7 @@ bool run_tp_dispatch(int mode) {
     linear.output_count = 1u;
     linear.workspace_slot = 0u;
     linear.weight_index = 0u;
-    linear.compute_spec = 1u;
+    linear.compute_spec = static_cast<uint32_t>(shelf::quantization::ComputePolicy::W8A8AccumF32);
     linear.activation_kp = kFeatures;
     linear.activation_max_rows = output_rows;
     linear.activation_code_stride = layout.code_row_stride_bytes;
@@ -673,11 +673,11 @@ bool run_tp_dispatch(int mode) {
     weight.rows = kOutFeatures;
     weight.cols = kFeatures;
     weight.k_padded = kFeatures;
-    weight.encoding = 1u;
-    weight.compute_spec = 1u;
-    weight.codes = base + off_weight;
-    weight.scales = base + off_weight;
-    weight.preshuffled = false;
+    weight.format = shelf::quantization::WeightFormat::Fp8Block128;
+    weight.compute = shelf::quantization::ComputePolicy::W8A8AccumF32;
+    weight.payload.block.codes = base + off_weight;
+    weight.payload.block.scales = base + off_weight;
+    weight.payload.block.preshuffled = false;
     StaticParameterSlot parameter{};
     parameter.device_ptr = base + off_weight;
     parameter.elements = kFeatures;

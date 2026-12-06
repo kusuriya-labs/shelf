@@ -7,6 +7,7 @@ namespace shelf::execution {
 struct Qwen4_35bMegakernelCache;
 
 Status destroy_qwen4_35b_megakernel_cache(Qwen4_35bMegakernelCache* cache) noexcept;
+Status destroy_qwen4_35b_megakernel_cache_opaque(void* cache) noexcept;
 
 uint64_t qwen4_35b_megakernel_program_fingerprint(
     const runtime::Program& program,

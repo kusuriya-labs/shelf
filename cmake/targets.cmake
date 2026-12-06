@@ -121,6 +121,7 @@ endif()
 # layers, never on models/.
 add_library(shelf_weights STATIC
     src/shelf/weights/weight_loader.cpp
+    src/shelf/weights/weight_store.cpp
     src/shelf/weights/tensor_partition.cpp
     src/shelf/weights/canonical_partition.cpp
     src/shelf/weights/pinned_host_arena.cpp
@@ -264,6 +265,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/local_runtime_prepare.cpp
     src/shelf/runtime/gdn_spec_history.hip
     src/shelf/runtime/spec_decode.cpp
+    src/shelf/runtime/spec/spec_drafter.cpp
     src/shelf/runtime/runtime_request.cpp
     src/shelf/runtime/token_budget_scheduler.cpp
     src/shelf/runtime/dflash2_spec_decoder.cpp
@@ -273,6 +275,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/graph/primitive_graph.cpp
     src/shelf/runtime/stream_bridge.cpp
     src/shelf/runtime/program/program.cpp
+    src/shelf/runtime/program/program_pass.cpp
     src/shelf/runtime/parallel/parallel_topology.cpp
     src/shelf/runtime/tp/sequence_mirrors.cpp
     src/shelf/runtime/tp/tensor_parallel.cpp
@@ -368,6 +371,7 @@ add_library(shelf_inference_state STATIC
     src/shelf/inference/state/spec_state_history.cpp
     src/shelf/inference/state/ple_conv_state_pool.cpp
     src/shelf/inference/state/paged_kv_pool.cpp
+    src/shelf/inference/state/state_pool.cpp
     src/shelf/inference/state/cold_page_codec.hip
 )
 target_compile_features(shelf_inference_state PRIVATE cxx_std_20)
@@ -442,7 +446,6 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/qsa_dispatch.hip
     src/shelf/inference/execution/l2_normalize_dispatch.hip
     src/shelf/inference/execution/optimized_dispatch.hip
-    src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
     src/shelf/inference/execution/paged_attention_dispatch.hip
     src/shelf/inference/execution/physical_launch.hip
     src/shelf/inference/execution/program_executor.hip
@@ -591,7 +594,7 @@ target_include_directories(shelf_qwen4 SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendo
 target_link_libraries(shelf_qwen4 PUBLIC
     shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_io shelf_quant_format
     shelf_quant_reference shelf_runtime shelf_weights shelf_quant_bundle shelf_gpu
-    shelf_quant_ngram shelf_inference_state)
+    shelf_quant_ngram shelf_inference_state shelf_inference_execution)
 target_compile_options(shelf_qwen4 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 # Model weight loading entry for the qwen35 family: the one place that links both the
@@ -605,8 +608,10 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/exl3_decode.hip
     src/shelf/models/inkling2/dspark.hip
     src/shelf/models/inkling2/executor.cpp
+    src/shelf/models/inkling2/backend.cpp
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
+    src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
     src/shelf/models/hunyuan_dense/model/executor_definition.cpp
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
     src/shelf/models/plamo3/model/config.cpp
@@ -614,6 +619,7 @@ add_library(shelf_models STATIC
     src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
     src/shelf/models/model_weights_factory.cpp
+    src/shelf/models/model_descriptor.cpp
     src/shelf/models/loaded_model.cpp
     src/shelf/models/model_info.cpp
     src/shelf/models/model_policy.cpp
@@ -633,6 +639,7 @@ shelf_set_hip_archs(shelf_models)
 # shared by dense, QSA and Qwen4Exp.
 add_library(shelf_mtp STATIC
     src/shelf/runtime/mtp/mtp_drafter.cpp
+    src/shelf/runtime/mtp/mtp_spec_drafter.cpp
 )
 target_compile_features(shelf_mtp PRIVATE cxx_std_20)
 target_include_directories(shelf_mtp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -669,6 +676,7 @@ endif()
 # Execution orchestration above the model layer. It resolves a request through
 # shelf::models and drives shelf::runtime; the application only sees its public API.
 add_library(shelf_engine STATIC
+    src/shelf/engine/inference_backend.cpp
     src/shelf/engine/inkling2_generation.cpp
     src/shelf/engine/compute_session.hip
     src/shelf/engine/speculation.hip

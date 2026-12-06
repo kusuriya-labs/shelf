@@ -48,7 +48,7 @@ int main() {
         check(sel(KVCacheDType::BF16, ValueDType::BF16, qh, kvh, 128, 16, 23, 23) ==
                   PagedAttentionImplementation::Optimized, "PLaMo prefill geometry");
         check(sel(KVCacheDType::BF16, ValueDType::BF16, qh, kvh, 128, 16, 1, 2049) ==
-                  PagedAttentionImplementation::Correctness, "PLaMo visible limit");
+                  PagedAttentionImplementation::Optimized, "hd128 visible within 1M limit");
     }
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 256, 16, 1, 1) ==
               PagedAttentionImplementation::Optimized,
@@ -62,9 +62,9 @@ int main() {
     check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 8, 1, 256, 16, 1, 262144) ==
               PagedAttentionImplementation::Optimized,
           "fp8 tp2 rank geometry (q 8, kv 1) rows=1 vis=262144 -> Optimized");
-    check(sel(KVCacheDType::BF16, ValueDType::F32, 8, 1, 256, 16, 1, 262145) ==
+    check(sel(KVCacheDType::BF16, ValueDType::F32, 8, 1, 256, 16, 1, 1048577) ==
               PagedAttentionImplementation::Correctness,
-          "bf16 tp2 rank geometry above the measured visible range -> Correctness");
+          "bf16 above 1M visible limit -> Correctness");
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 256, 16, 2048, 4096) ==
               PagedAttentionImplementation::Optimized,
           "bf16 actual rows=2048 vis=4096 -> Optimized");
@@ -80,9 +80,9 @@ int main() {
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 256, 16, 1, 32768) ==
               PagedAttentionImplementation::Optimized,
           "bf16 actual vis=32768 (measured max) -> Optimized");
-    check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 256, 16, 1, 32769) ==
+    check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 256, 16, 1, 0) ==
               PagedAttentionImplementation::Correctness,
-          "bf16 actual vis=32769 (above measured) -> Correctness");
+          "bf16 vis=0 -> Correctness");
     check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 16, 4, 256, 16, 1, 1) ==
               PagedAttentionImplementation::Optimized,
           "fp8 actual rows=1 vis=1 -> Optimized");
@@ -97,8 +97,11 @@ int main() {
               PagedAttentionImplementation::Correctness,
           "bf16 output BF16 (unmeasured) -> Correctness");
     check(sel(KVCacheDType::BF16, ValueDType::F32, 8, 8, 256, 16, 1, 16) ==
+              PagedAttentionImplementation::Optimized,
+          "bf16 valid MHA q_heads=8 kv_heads=8 -> Optimized");
+    check(sel(KVCacheDType::BF16, ValueDType::F32, 9, 4, 256, 16, 1, 16) ==
               PagedAttentionImplementation::Correctness,
-          "bf16 unknown q_heads/kv_heads -> Correctness");
+          "bf16 q_heads not divisible by kv_heads -> Correctness");
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 128, 16, 1, 16) ==
               PagedAttentionImplementation::Correctness,
           "bf16 unknown head_dim -> Correctness");
@@ -106,8 +109,11 @@ int main() {
               PagedAttentionImplementation::Correctness,
           "bf16 unknown page_tokens -> Correctness");
     check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 8, 8, 256, 16, 1, 16) ==
+              PagedAttentionImplementation::Optimized,
+          "fp8 valid MHA q_heads=8 kv_heads=8 -> Optimized");
+    check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 7, 2, 256, 16, 1, 16) ==
               PagedAttentionImplementation::Correctness,
-          "fp8 unknown q_heads/kv_heads -> Correctness");
+          "fp8 q_heads not divisible by kv_heads -> Correctness");
 
     check(sel(KVCacheDType::BF16, ValueDType::F32, 12, 2, 256, 16, 1, 64) ==
               PagedAttentionImplementation::Optimized,
@@ -124,9 +130,9 @@ int main() {
     check(sel(KVCacheDType::BF16, ValueDType::F32, 12, 2, 256, 16, 1, 524288) ==
               PagedAttentionImplementation::Optimized,
           "27b tp2 vis=524288 (measured max) -> Optimized");
-    check(sel(KVCacheDType::BF16, ValueDType::F32, 12, 2, 256, 16, 1, 524289) ==
+    check(sel(KVCacheDType::BF16, ValueDType::F32, 12, 2, 256, 16, 1, 1048577) ==
               PagedAttentionImplementation::Correctness,
-          "27b tp2 vis=524289 above measured -> Correctness");
+          "27b tp2 vis=1048577 above max -> Correctness");
 
     check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 12, 2, 256, 16, 1, 64) ==
               PagedAttentionImplementation::Optimized,
@@ -143,22 +149,22 @@ int main() {
     check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 12, 2, 256, 16, 8193, 64) ==
               PagedAttentionImplementation::Correctness,
           "27b tp2 fp8 rows=8193 above measured -> Correctness");
-    check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 12, 2, 256, 16, 1, 524289) ==
+    check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 12, 2, 256, 16, 1, 1048577) ==
               PagedAttentionImplementation::Correctness,
-          "27b tp2 fp8 vis=524289 above measured -> Correctness");
+          "27b tp2 fp8 vis=1048577 above max -> Correctness");
 
     check(sel(KVCacheDType::BF16, ValueDType::F32, 24, 4, 256, 16, 1, 524288) ==
               PagedAttentionImplementation::Optimized,
           "27b vis=524288 (measured max) -> Optimized");
-    check(sel(KVCacheDType::BF16, ValueDType::F32, 24, 4, 256, 16, 1, 524289) ==
+    check(sel(KVCacheDType::BF16, ValueDType::F32, 24, 4, 256, 16, 1, 1048577) ==
               PagedAttentionImplementation::Correctness,
-          "27b vis=524289 above measured -> Correctness");
+          "27b vis=1048577 above max -> Correctness");
     check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 24, 4, 256, 16, 1, 524288) ==
               PagedAttentionImplementation::Optimized,
           "27b fp8 vis=524288 (measured max) -> Optimized");
-    check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 24, 4, 256, 16, 1, 524289) ==
+    check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 24, 4, 256, 16, 1, 1048577) ==
               PagedAttentionImplementation::Correctness,
-          "27b fp8 vis=524289 above measured -> Correctness");
+          "27b fp8 vis=1048577 above max -> Correctness");
 
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 2, 256, 16, 1, 64) ==
               PagedAttentionImplementation::Optimized,
@@ -169,9 +175,9 @@ int main() {
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 2, 256, 16, 1, 262144) ==
               PagedAttentionImplementation::Optimized,
           "moe 16/2/256 vis=262144 (measured max) -> Optimized");
-    check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 2, 256, 16, 1, 262145) ==
+    check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 2, 256, 16, 1, 1048577) ==
               PagedAttentionImplementation::Correctness,
-          "moe 16/2/256 vis=262145 above measured -> Correctness");
+          "moe 16/2/256 vis=1048577 above max -> Correctness");
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 2, 256, 16, 8193, 64) ==
               PagedAttentionImplementation::Correctness,
           "moe 16/2/256 rows=8193 above measured -> Correctness");
@@ -184,9 +190,9 @@ int main() {
     check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 16, 2, 256, 16, 1, 262144) ==
               PagedAttentionImplementation::Optimized,
           "moe 16/2/256 fp8 kv vis=262144 (measured max) -> Optimized");
-    check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 16, 2, 256, 16, 1, 262145) ==
+    check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 16, 2, 256, 16, 1, 1048577) ==
               PagedAttentionImplementation::Correctness,
-          "moe 16/2/256 fp8 kv vis=262145 above measured -> Correctness");
+          "moe 16/2/256 fp8 kv vis=1048577 above max -> Correctness");
     check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 16, 2, 256, 16, 8193, 64) ==
               PagedAttentionImplementation::Correctness,
           "moe 16/2/256 fp8 kv rows=8193 above measured -> Correctness");

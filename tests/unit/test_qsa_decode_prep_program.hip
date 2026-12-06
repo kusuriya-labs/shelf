@@ -270,7 +270,7 @@ int main() {
     check(hipMemcpy(d_k_norm, h_k_norm.data(), h_k_norm.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "h2d k_norm");
     check(hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "h2d in");
 
-    qk_slot.device_ptr = d_qk_w;
+    qk_slot.payload.bf16.data = d_qk_w;
     auto* d_weights = dalloc<rt::WeightSlot>(1u);
     check(hipMemcpy(d_weights, &qk_slot, sizeof(qk_slot), hipMemcpyHostToDevice) == hipSuccess, "h2d wslot");
 

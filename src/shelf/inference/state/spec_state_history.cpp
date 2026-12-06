@@ -15,11 +15,12 @@ Result<T*> allocate_history(gpu::GpuArena& arena, std::size_t count) {
     return static_cast<T*>(alloc.release().data());
 }
 
-}  // namespace
+}
 
 Result<SpecStateHistory> create_spec_state_history(gpu::GpuArena& arena,
                                                    const SpecStatePools& pools,
-                                                   uint32_t rows) {
+                                                   uint32_t rows,
+                                                   bool include_qsa_journal) {
     SpecStateHistory history;
     if (rows == 0u) return history;
     if (pools.qsa != nullptr) {
@@ -29,8 +30,6 @@ Result<SpecStateHistory> create_spec_state_history(gpu::GpuArena& arena,
             history.qsa.partial_state_stride =
                 static_cast<std::uint64_t>(rows) * view.compress_ratio * view.head_dim;
             history.qsa.count_state_stride = static_cast<std::uint64_t>(rows) * 2u;
-            history.qsa.journal_state_stride =
-                static_cast<std::uint64_t>(rows) * view.head_dim;
             auto partial = allocate_history<bf16_t>(
                 arena, static_cast<std::size_t>(view.num_qsa_states) *
                            history.qsa.partial_state_stride);
@@ -39,13 +38,17 @@ Result<SpecStateHistory> create_spec_state_history(gpu::GpuArena& arena,
                 arena, static_cast<std::size_t>(view.num_qsa_states) *
                            history.qsa.count_state_stride);
             if (!counts.ok()) return counts.status();
-            auto journal = allocate_history<bf16_t>(
-                arena, static_cast<std::size_t>(view.num_qsa_states) *
-                           history.qsa.journal_state_stride);
-            if (!journal.ok()) return journal.status();
             history.qsa.partial = partial.release();
             history.qsa.counts = counts.release();
-            history.qsa.key_journal = journal.release();
+            if (include_qsa_journal) {
+                history.qsa.journal_state_stride =
+                    static_cast<std::uint64_t>(rows) * view.head_dim;
+                auto journal = allocate_history<bf16_t>(
+                    arena, static_cast<std::size_t>(view.num_qsa_states) *
+                               history.qsa.journal_state_stride);
+                if (!journal.ok()) return journal.status();
+                history.qsa.key_journal = journal.release();
+            }
         }
     }
     if (pools.ple != nullptr) {
@@ -80,4 +83,4 @@ Status restore_spec_state(const SpecStatePools& pools, SequenceSlotId slot,
     return Status::make_ok();
 }
 
-}  // namespace shelf::state
+}

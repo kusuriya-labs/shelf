@@ -103,7 +103,7 @@ int main() {
     }
 
     for (const auto& ws : lowered.value().weights) {
-        if (ws.plamo_exl3_linear) return 1;
+        if (ws.has_exl3_linear_dense2b()) return 1;
     }
 
     shelf::runtime::ProgramBuildOptions opts;

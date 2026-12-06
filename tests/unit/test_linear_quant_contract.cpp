@@ -1,5 +1,6 @@
 #include <shelf/quantization/quant_spec.h>
 #include <shelf/quantization/quantization_types.h>
+#include <shelf/quantization/weight_format.h>
 #include <shelf/runtime/program/linear_quant_contract.h>
 
 #include <cstdint>
@@ -23,22 +24,14 @@ void check(bool condition, const std::string& message) {
     }
 }
 
-uint8_t enc(quant::manifest::QuantizedEncoding value) {
-    return static_cast<uint8_t>(value);
-}
-
-uint8_t spec(quant::ComputeSpecId value) {
-    return static_cast<uint8_t>(value);
-}
-
 void expect_quantized(
-    uint8_t weight_encoding,
-    uint8_t compute_spec,
+    quant::WeightFormat format,
+    quant::ComputePolicy compute,
     rt::KernelId expected_kernel,
     uint32_t expected_alignment,
     rt::KernelId expected_activation_kernel,
     const std::string& tag) {
-    auto resolved = rt::resolve_linear_quant_contract(weight_encoding, compute_spec);
+    auto resolved = rt::resolve_linear_quant_contract(format, compute);
     check(resolved.ok(), tag + ": contract resolves");
     if (!resolved.ok()) return;
     const rt::ResolvedLinearQuantContract& c = resolved.value();
@@ -58,11 +51,11 @@ void expect_quantized(
 }
 
 void expect_error(
-    uint8_t weight_encoding,
-    uint8_t compute_spec,
+    quant::WeightFormat format,
+    quant::ComputePolicy compute,
     const std::string& text,
     const std::string& tag) {
-    auto resolved = rt::resolve_linear_quant_contract(weight_encoding, compute_spec);
+    auto resolved = rt::resolve_linear_quant_contract(format, compute);
     check(!resolved.ok(), tag + ": rejected");
     if (resolved.ok()) return;
     check(resolved.status().code() == shelf::Status::Code::invalid_argument,
@@ -76,8 +69,7 @@ void expect_error(
 int main() {
     {
         auto resolved = rt::resolve_linear_quant_contract(
-            enc(quant::manifest::QuantizedEncoding::Bf16),
-            spec(quant::ComputeSpecId::BF16_F32_BF16));
+            quant::WeightFormat::Bf16, quant::ComputePolicy::Bf16AccumF32);
         check(resolved.ok(), "bf16: contract resolves");
         if (resolved.ok())
             check(!resolved.value().requires_activation_quant,
@@ -85,24 +77,21 @@ int main() {
     }
 
     expect_quantized(
-        static_cast<uint8_t>(shelf::weights::MatrixEncoding::Fp8Finegrained),
-        spec(quant::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16),
+        quant::WeightFormat::Fp8Block128,
+        quant::ComputePolicy::W8A8AccumF32,
         rt::KernelId::LINEAR_FP8_FINEGRAINED, 128u,
         rt::KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED, "fp8");
 
-    // MXFP4 keeps the FP8 E4M3 activation codes and the same plane layout, but the
-    // plane is produced in the row-reference folded form: the group E8M0 is folded
-    // into the codes and the scale column holds one row reference.
     expect_quantized(
-        static_cast<uint8_t>(shelf::weights::MatrixEncoding::Mxfp4),
-        spec(quant::ComputeSpecId::MXFP4_W4A8_F32_BF16),
+        quant::WeightFormat::Mxfp4G32,
+        quant::ComputePolicy::W4A8AccumF32,
         rt::KernelId::LINEAR_MXFP4_W4A8, 64u,
         rt::KernelId::ACTIVATION_QUANTIZE_MXFP4_ROWREF, "mxfp4");
 
     {
         auto resolved = rt::resolve_linear_quant_contract(
-            static_cast<uint8_t>(shelf::weights::MatrixEncoding::Exl3),
-            spec(quant::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16));
+            quant::WeightFormat::Exl3Mul24,
+            quant::ComputePolicy::Int8AccumI32);
         check(resolved.ok(), "exl3 int8: contract resolves");
         if (resolved.ok()) {
             const rt::ResolvedLinearQuantContract& c = resolved.value();
@@ -112,48 +101,40 @@ int main() {
         }
     }
     expect_error(
-        static_cast<uint8_t>(shelf::weights::MatrixEncoding::Exl3),
-        spec(quant::ComputeSpecId::BF16_F32_BF16),
-        "exl3 linear weight requires mul24 int8 compute spec", "exl3 bf16 spec");
+        quant::WeightFormat::Exl3Mul24,
+        quant::ComputePolicy::Bf16AccumF32,
+        "linear weight format and compute policy mismatch", "exl3 bf16 spec");
 
     expect_error(
-        static_cast<uint8_t>(shelf::weights::MatrixEncoding::Mxfp4),
-        spec(quant::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16),
-        "mxfp4 linear weight requires mxfp4 w4a8 compute spec", "mxfp4 fp8 spec");
+        quant::WeightFormat::Mxfp4G32,
+        quant::ComputePolicy::W8A8AccumF32,
+        "linear weight format and compute policy mismatch", "mxfp4 fp8 spec");
     expect_error(
-        static_cast<uint8_t>(shelf::weights::MatrixEncoding::Mxfp4),
-        spec(quant::ComputeSpecId::BF16_F32_BF16),
-        "mxfp4 linear weight requires mxfp4 w4a8 compute spec", "mxfp4 bf16 spec");
+        quant::WeightFormat::Mxfp4G32,
+        quant::ComputePolicy::Bf16AccumF32,
+        "linear weight format and compute policy mismatch", "mxfp4 bf16 spec");
 
     expect_error(
-        static_cast<uint8_t>(shelf::weights::MatrixEncoding::Fp8Finegrained),
-        spec(quant::ComputeSpecId::BF16_F32_BF16),
-        "fp8 linear weight requires fp8 compute spec", "fp8 bf16 spec");
+        quant::WeightFormat::Fp8Block128,
+        quant::ComputePolicy::Bf16AccumF32,
+        "linear weight format and compute policy mismatch", "fp8 bf16 spec");
     expect_error(
-        enc(quant::manifest::QuantizedEncoding::Bf16),
-        spec(quant::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16),
-        "bf16 linear weight requires bf16 compute spec", "bf16 fp8 spec");
+        quant::WeightFormat::Bf16,
+        quant::ComputePolicy::W8A8AccumF32,
+        "linear weight format and compute policy mismatch", "bf16 fp8 spec");
 
     expect_error(
-        7u, spec(quant::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16),
-        "bf16 linear weight requires bf16 compute spec", "unknown encoding fp8 spec");
+        static_cast<quant::WeightFormat>(7u), quant::ComputePolicy::W8A8AccumF32,
+        "unknown linear weight format", "unknown format fp8 spec");
 
-    {
-        auto resolved = rt::resolve_linear_quant_contract(2u, 0u);
-        check(resolved.ok(), "unknown encoding with bf16 spec resolves");
-        if (resolved.ok()) {
-            check(resolved.value().linear_kernel == rt::KernelId::LINEAR_BF16,
-                  "unknown encoding maps to the bf16 linear kernel");
-            check(!resolved.value().requires_activation_quant,
-                  "unknown encoding needs no activation quant");
-        }
-    }
+    expect_error(
+        static_cast<quant::WeightFormat>(99u), quant::ComputePolicy::Default,
+        "unknown linear weight format", "unknown format default spec");
 
     check(rt::activation_k_padded_for(32u, 2500u) == 2528u, "pad 32: 2500 -> 2528");
     check(rt::activation_k_padded_for(128u, 2500u) == 2560u, "pad 128: 2500 -> 2560");
     check(rt::activation_k_padded_for(128u, 2560u) == 2560u, "pad 128: 2560 -> 2560");
     check(rt::activation_k_padded_for(32u, 0u) == 0u, "pad 32: 0 -> 0");
-
 
     check(rt::activation_quant_matches(
               quant::kFp8FinegrainedActivationQuantSpec, quant::kFp8FinegrainedActivationQuantSpec),

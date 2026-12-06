@@ -79,27 +79,28 @@ Result<PhysicalResolveStatus> resolve_embedding_physical(
     uint32_t code_stride = 0;
     uint32_t scale_stride = 0;
 
-    if (we.encoding == 0u) {
-        if (we.device_ptr == nullptr || we.codes != nullptr || we.scales != nullptr)
+    if (we.format == ::shelf::quantization::WeightFormat::Bf16) {
+        if (we.payload.bf16.data == nullptr)
             return PhysicalResolveStatus::NotApplicable;
         storage = EmbeddingStorage::Bf16;
-        bf16_table = static_cast<const ::shelf::bf16_t*>(we.device_ptr);
-    } else if (we.encoding == 6u) {
-        if (we.device_ptr != nullptr || we.codes == nullptr || we.scales == nullptr ||
+        bf16_table = static_cast<const ::shelf::bf16_t*>(we.payload.bf16.data);
+    } else if (we.format == ::shelf::quantization::WeightFormat::Int8W32) {
+        if (we.payload.block.codes == nullptr || we.payload.block.scales == nullptr ||
             we.k_padded != hidden || (hidden & 31u) != 0u)
             return PhysicalResolveStatus::NotApplicable;
-        if (we.codes_row_stride_bytes != 0u && we.codes_row_stride_bytes != hidden)
+        if (we.payload.block.codes_row_stride_bytes != 0u &&
+            we.payload.block.codes_row_stride_bytes != hidden)
             return PhysicalResolveStatus::NotApplicable;
         const uint32_t expected_scale_stride = (hidden >> 5) * 2u;
-        if (we.scale_row_stride_bytes != 0u &&
-            we.scale_row_stride_bytes != expected_scale_stride)
+        if (we.payload.block.scale_row_stride_bytes != 0u &&
+            we.payload.block.scale_row_stride_bytes != expected_scale_stride)
             return PhysicalResolveStatus::NotApplicable;
         storage = EmbeddingStorage::Int8W32;
-        codes = static_cast<const uint8_t*>(we.codes);
-        scales = static_cast<const uint8_t*>(we.scales);
+        codes = static_cast<const uint8_t*>(we.payload.block.codes);
+        scales = static_cast<const uint8_t*>(we.payload.block.scales);
         k_padded = we.k_padded;
-        code_stride = we.codes_row_stride_bytes;
-        scale_stride = we.scale_row_stride_bytes;
+        code_stride = we.payload.block.codes_row_stride_bytes;
+        scale_stride = we.payload.block.scale_row_stride_bytes;
     } else {
         return PhysicalResolveStatus::NotApplicable;
     }

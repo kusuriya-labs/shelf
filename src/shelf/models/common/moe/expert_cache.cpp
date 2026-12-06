@@ -1,4 +1,5 @@
 #include <shelf/models/common/moe/expert_cache.h>
+#include <shelf/core/runtime_tuning.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -60,15 +61,19 @@ ExpertCache::ExpertCache(const ExpertResidency& residency) : residency_(residenc
     vram_experts_ = residency_.vram_experts;
     host_experts_ = residency_.host_experts;
     experts_ = vram_experts_ + host_experts_;
-    budget_ = env_u32("SHELF_MOE_CACHE_SWAP_BUDGET", 96u);
-    min_gain_ = std::max<std::uint32_t>(env_u32("SHELF_MOE_CACHE_MIN_GAIN", 150u), 100u);
-    rebalance_steps_ =
-        std::max<std::uint32_t>(env_u32("SHELF_MOE_CACHE_REBALANCE_STEPS", 4u), 1u);
-    rebalance_routes_ = env_u32("SHELF_MOE_CACHE_REBALANCE_ROUTES", 0u);
-    decay_at_ = std::max<std::uint32_t>(env_u32("SHELF_MOE_CACHE_DECAY", 4096u), 1u);
+    const auto& mc = shelf::core::process_runtime_tuning().moe_cache;
+    budget_ = mc.swap_budget.value_or(env_u32("SHELF_MOE_CACHE_SWAP_BUDGET", 96u));
+    min_gain_ = std::max<std::uint32_t>(
+        mc.min_gain.value_or(env_u32("SHELF_MOE_CACHE_MIN_GAIN", 150u)), 100u);
+    rebalance_steps_ = std::max<std::uint32_t>(
+        mc.rebalance_steps.value_or(env_u32("SHELF_MOE_CACHE_REBALANCE_STEPS", 4u)), 1u);
+    rebalance_routes_ =
+        mc.rebalance_routes.value_or(env_u32("SHELF_MOE_CACHE_REBALANCE_ROUTES", 0u));
+    decay_at_ = std::max<std::uint32_t>(
+        mc.decay.value_or(env_u32("SHELF_MOE_CACHE_DECAY", 4096u)), 1u);
     log_interval_ = std::max<std::uint32_t>(
-        env_u32("SHELF_MOE_CACHE_LOG_INTERVAL", 64u), 1u);
-    oracle_ = env_u32("SHELF_MOE_CACHE_ORACLE", 0u) != 0u;
+        mc.log_interval.value_or(env_u32("SHELF_MOE_CACHE_LOG_INTERVAL", 64u)), 1u);
+    oracle_ = mc.oracle.value_or(env_u32("SHELF_MOE_CACHE_ORACLE", 0u) != 0u);
     pcie_ = shelf::PcieBudget::from_env();
 
     stage_.resize(max_plane_count(residency_));
@@ -433,8 +438,10 @@ Status ExpertCache::swap_batch(const Move* moves, std::size_t count,
             const std::uint64_t ref_stride =
                 exl3 ? vram.exl3_svh_batch_stride_bytes
                      : static_cast<std::uint64_t>(vram.rows);
-            if (host.host_codes == nullptr || host.host_scales == nullptr ||
-                host.host_row_ref == nullptr) {
+            const void* host_scales_base = exl3 ? host.host_exl3_suh : host.host_scales;
+            const void* host_ref_base = exl3 ? host.host_exl3_svh : host.host_row_ref;
+            if (host.host_codes == nullptr || host_scales_base == nullptr ||
+                host_ref_base == nullptr) {
                 return Status::invalid_state("moe cache host plane is incomplete",
                                              __FILE__, __LINE__);
             }
@@ -455,11 +462,11 @@ Status ExpertCache::swap_batch(const Move* moves, std::size_t count,
                     host.codes_batch_stride_bytes;
             std::uint8_t* host_scales =
                 const_cast<std::uint8_t*>(
-                    static_cast<const std::uint8_t*>(host.host_scales)) +
+                    static_cast<const std::uint8_t*>(host_scales_base)) +
                 static_cast<std::size_t>(moves[i].host_slot) * host_scales_stride;
             std::uint8_t* host_ref =
                 const_cast<std::uint8_t*>(
-                    static_cast<const std::uint8_t*>(host.host_row_ref)) +
+                    static_cast<const std::uint8_t*>(host_ref_base)) +
                 static_cast<std::size_t>(moves[i].host_slot) * ref_stride;
             st = copy_async(vram_codes, host_codes, vram.codes_batch_stride_bytes,
                             hipMemcpyHostToDevice, stream, "moe cache promote codes");
@@ -495,13 +502,15 @@ Status ExpertCache::swap_batch(const Move* moves, std::size_t count,
                     static_cast<const std::uint8_t*>(host.host_codes)) +
                 static_cast<std::size_t>(moves[i].host_slot) *
                     host.codes_batch_stride_bytes;
+            const void* host_scales_base = exl3 ? host.host_exl3_suh : host.host_scales;
+            const void* host_ref_base = exl3 ? host.host_exl3_svh : host.host_row_ref;
             std::uint8_t* host_scales =
                 const_cast<std::uint8_t*>(
-                    static_cast<const std::uint8_t*>(host.host_scales)) +
+                    static_cast<const std::uint8_t*>(host_scales_base)) +
                 static_cast<std::size_t>(moves[i].host_slot) * host_scales_stride;
             std::uint8_t* host_ref =
                 const_cast<std::uint8_t*>(
-                    static_cast<const std::uint8_t*>(host.host_row_ref)) +
+                    static_cast<const std::uint8_t*>(host_ref_base)) +
                 static_cast<std::size_t>(moves[i].host_slot) * ref_stride;
             std::memcpy(host_codes,
                         static_cast<std::uint8_t*>(stage_[index].codes) +

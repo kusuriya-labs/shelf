@@ -1,6 +1,7 @@
 #include <shelf/models/qwen4/exp/executor_definition.h>
 
 #include <shelf/models/qwen4/model/ple_geometry.h>
+#include <shelf/inference/execution/qwen4_35b_megakernel.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
@@ -89,8 +90,20 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
-    exec_config.qwen4_35b_megakernel =
-        qwen4::qwen4_35b_megakernel_capable(cfg, model.weights());
+    if (qwen4::qwen4_35b_megakernel_capable(cfg, model.weights())) {
+        exec_config.custom_decode.dispatch_tag = 2u;
+        exec_config.custom_decode.whole_program_dispatch =
+            &::shelf::execution::try_qwen4_35b_megakernel;
+        exec_config.custom_decode.whole_program_eligible =
+            &::shelf::execution::qwen4_35b_megakernel_eligible;
+        exec_config.custom_decode.program_fingerprint =
+            &::shelf::execution::qwen4_35b_megakernel_program_fingerprint;
+        exec_config.custom_decode.graph_compatible =
+            &::shelf::execution::qwen4_35b_megakernel_graph_compatible;
+        exec_config.custom_decode.destroy_cache =
+            &::shelf::execution::destroy_qwen4_35b_megakernel_cache_opaque;
+        exec_config.custom_decode.require_zero_target_taps = false;
+    }
     const std::string& identity = cfg.declared_text_model_type.empty()
         ? cfg.declared_model_type : cfg.declared_text_model_type;
     exec_config.default_verify_graph_cache = identity == "qwen3_5_qsa";

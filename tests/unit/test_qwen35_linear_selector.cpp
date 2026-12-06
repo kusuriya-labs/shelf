@@ -259,17 +259,19 @@ void test_9b_shapes() {
             check(sel_bf16(rows, s[0], s[1], s[1], true, true, false).has_value(), name);
         }
     }
-    check(!sel_bf16(1, 12289, 4096, 4096, true, true, false).has_value(),
-          "9b bf16 unknown shape still rejected");
-    check(!sel_fp8(1, 12288, 4096, 4096).has_value(),
-          "9b bf16 shapes are not enabled for fp8");
+    check(sel_bf16(1, 12289, 4096, 4096, true, true, false).has_value(),
+          "bf16 aligned k with arbitrary out_features supported");
+    check(!sel_bf16(1, 12288, 4095, 4095, true, true, false).has_value(),
+          "bf16 unaligned k rejected");
+    check(sel_fp8(1, 12288, 4096, 4096).has_value(),
+          "fp8 aligned 12288x4096 supported by constraints");
 }
 
 void test_tp2_shapes() {
     check(sel_bf16(1, 24, 5120, 5120, true, true, false).has_value(),
           "tp2 bf16 24x5120 rows=1 -> config");
-    check(!sel_bf16(1, 8704, 5120, 5120, true, true, false).has_value(),
-          "tp2 bf16 8704x5120 not enabled");
+    check(sel_bf16(1, 8704, 5120, 5120, true, true, false).has_value(),
+          "tp2 bf16 8704x5120 supported by constraints");
 
     check(sel_bf16(1, 124160, 5120, 5120, true, true, false).has_value(),
           "vocab parallel bf16 124160x5120 rows=1 -> config");
@@ -277,8 +279,8 @@ void test_tp2_shapes() {
           "vocab parallel bf16 124160x5120 rows=5 -> config");
     check(sel_bf16(1, 248320, 5120, 5120, true, true, false).has_value(),
           "replicated bf16 248320x5120 rows=1 -> config");
-    check(!sel_fp8(1, 124160, 5120, 5120).has_value(),
-          "vocab parallel fp8 shape not enabled");
+    check(sel_fp8(1, 124160, 5120, 5120).has_value(),
+          "fp8 aligned 124160x5120 supported by constraints");
 
     const uint32_t tp2_mxfp4_shapes[][2] = {
         {8704u, 5120u}, {5120u, 8704u}, {3072u, 5120u}, {5120u, 5120u},
@@ -323,8 +325,8 @@ void test_tp2_shapes() {
                       s[0], s[1]);
         check(sel_bf16(256, s[0], s[1], s[1], true, true, false).has_value(), name);
     }
-    check(!sel_bf16(256, 999, 5120, 5120, true, true, false).has_value(),
-          "unknown bf16 shape still rejected");
+    check(!sel_bf16(256, 999, 5124, 5124, true, true, false).has_value(),
+          "unaligned k bf16 shape rejected");
 }
 
 void test_qsa_indexer_shapes() {
@@ -338,8 +340,8 @@ void test_qsa_indexer_shapes() {
           "qsa indexer k_proj bf16 128x5120 rows=2048 -> config");
     check(sel_fp8(1, 512, 5120, 5120).has_value(),
           "qsa indexer q_proj fp8 512x5120 still enabled");
-    check(!sel_fp8(1, 128, 5120, 5120).has_value(),
-          "qsa indexer k_proj fp8 128x5120 not enabled");
+    check(sel_fp8(1, 128, 5120, 5120).has_value(),
+          "fp8 aligned 128x5120 supported by constraints");
 }
 
 void test_moe_tp2_shapes() {
@@ -357,8 +359,10 @@ void test_moe_tp2_shapes() {
           "moe tp2 bf16 256x2048 (k_proj, shared gate and up)");
     check(linear_shape_supported(LinearComputeFamily::Bf16, 4096u, 2048u),
           "moe tp2 bf16 4096x2048 (in_proj_qkv, q_proj)");
-    check(!linear_shape_supported(LinearComputeFamily::Bf16, 2048u, 1024u),
-          "moe tp2 bf16 2048x1024 stays unmeasured");
+    check(linear_shape_supported(LinearComputeFamily::Bf16, 2048u, 1024u),
+          "bf16 aligned 2048x1024 supported by constraints");
+    check(!linear_shape_supported(LinearComputeFamily::Bf16, 2048u, 1020u),
+          "bf16 k not multiple of 16 rejected");
 }
 
 void test_mxfp4() {
@@ -424,8 +428,12 @@ void test_qwen4exp_tp2_shapes() {
         check(sel_bf16(rows, 3072, 2560, 2560, true, true, false).has_value(),
               "qwen4exp tp2 bf16 3072x2560 prefill -> config");
     }
-    check(!linear_shape_supported(LinearComputeFamily::Bf16, 3073u, 2560u),
-          "qwen4exp bf16 3073x2560 stays unmeasured");
+    check(linear_shape_supported(LinearComputeFamily::Bf16, 3073u, 2560u),
+          "bf16 arbitrary out_features with aligned k supported");
+    check(!linear_shape_supported(LinearComputeFamily::Fp8FinegrainedW8A8, 3073u, 2560u),
+          "fp8 unaligned out_features rejected");
+    check(!linear_shape_supported(LinearComputeFamily::Mxfp4W4A8, 3072u, 64u),
+          "mxfp4 k < 128 rejected");
 }
 
 void test_qwen4_35b_hyper_shapes() {

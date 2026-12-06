@@ -12,7 +12,7 @@
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
-#include <shelf/quantization/fp8/fp8_native.h>
+#include <shelf/weights/weight_store.h>
 #include <shelf/weights/weight_loader.h>
 
 #include <algorithm>
@@ -75,10 +75,6 @@ Status load_shared_moe(const qqb::QuantizedModelReader& reader, const std::strin
                                           "qwen4moe");
 }
 
-// FP8 E4M3 routed expert plane. Each expert is a rank-2 E4M3 matrix with an F32
-// 128x128 block scale grid; gate/up split on N and down splits on K. Every expert is
-// preshuffled into the gfx1201 fragment order and stored contiguously in one rank-3
-// MatrixWeight.
 Result<shelf::weights::MatrixWeight> load_fp8_expert_matrix(
     const qqb::QuantizedModelReader& reader, const std::string& prefix,
     const char* projection, std::uint32_t local_experts, std::uint32_t expert_begin,
@@ -96,144 +92,34 @@ Result<shelf::weights::MatrixWeight> load_fp8_expert_matrix(
     }
     const std::uint32_t local_n = split_k ? n : n / tp_size;
     const std::uint32_t local_k = split_k ? k / tp_size : k;
-    const std::uint32_t n_off = split_k ? 0u : tp_rank * local_n;
-    const std::uint32_t k_off = split_k ? tp_rank * local_k : 0u;
-    if ((local_n % 128u) != 0u || (local_k % 128u) != 0u || n_off % 128u != 0u ||
-        k_off % 128u != 0u) {
+    if ((local_n % 128u) != 0u || (local_k % 128u) != 0u) {
         return Status::unsupported(
             "qwen4moe expert TP split is not 128-aligned", __FILE__, __LINE__);
     }
-    const std::uint32_t scale_n = local_n / 128u;
-    const std::uint32_t scale_k = local_k / 128u;
-    const std::uint32_t global_scale_n = n / 128u;
-    const std::uint32_t global_scale_k = k / 128u;
 
-    shelf::weights::MatrixWeight w;
-    w.encoding = shelf::weights::MatrixEncoding::Fp8Finegrained;
-    w.rows = local_n;
-    w.cols = local_k;
-    w.k_padded = local_k;
-    w.experts = local_experts;
-    w.weight_scale_group = 128u;
-    w.preshuffled = true;
-    shelf::weights::apply_default_compute_spec(w);
-
-    std::vector<std::uint8_t> canonical_codes;
-    std::vector<float> canonical_scales;
-    std::uint64_t codes_per_expert = 0;
-    std::uint64_t scales_per_expert = 0;
-
+    shelf::weights::ExpertGroupLoadRequest req;
+    req.per_expert_names.reserve(local_experts);
     for (std::uint32_t local = 0; local < local_experts; ++local) {
-        const std::uint32_t expert = expert_begin + local;
-        const std::string name =
-            prefix + "mlp.experts." + std::to_string(expert) + "." + projection + ".weight";
-        auto resolved = reader.resolve(name);
-        if (!resolved.ok()) return resolved.status();
-        const qqb::QuantizedTensorView& value = resolved.value();
-        if (value.encoding != qqm::QuantizedEncoding::Fp8) {
-            return Status::unsupported(
-                ("qwen4moe routed expert is not FP8: " + name).c_str(), __FILE__, __LINE__);
-        }
-        if (value.logical_shape.size() != 2u ||
-            static_cast<std::uint32_t>(value.logical_shape[0]) != n ||
-            static_cast<std::uint32_t>(value.logical_shape[1]) != k ||
-            static_cast<std::uint32_t>(value.k_padded) != k) {
-            return Status::invalid_argument(
-                ("qwen4moe expert logical shape differs from the config: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-        if (value.codes.size != static_cast<std::uint64_t>(n) * k ||
-            value.metadata1.size !=
-                static_cast<std::uint64_t>(global_scale_n) * global_scale_k *
-                    sizeof(float)) {
-            return Status::invalid_argument(
-                ("qwen4moe expert payload size differs from the geometry: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-
-        const auto* src_codes = static_cast<const std::uint8_t*>(value.codes.data);
-        const auto* src_scales = static_cast<const float*>(value.metadata1.data);
-        const std::uint8_t* local_codes = src_codes;
-        canonical_codes.resize(static_cast<std::size_t>(local_n) * local_k);
-        if (k_off != 0u || local_k != k) {
-            for (std::uint32_t row = 0; row < local_n; ++row) {
-                std::memcpy(canonical_codes.data() + static_cast<std::size_t>(row) * local_k,
-                            src_codes + static_cast<std::size_t>(n_off + row) * k + k_off,
-                            local_k);
-            }
-            local_codes = canonical_codes.data();
-        } else {
-            local_codes = src_codes + static_cast<std::size_t>(n_off) * k;
-        }
-
-        canonical_scales.resize(static_cast<std::size_t>(scale_n) * scale_k);
-        for (std::uint32_t r = 0; r < scale_n; ++r) {
-            for (std::uint32_t c = 0; c < scale_k; ++c) {
-                canonical_scales[static_cast<std::size_t>(r) * scale_k + c] =
-                    src_scales[static_cast<std::size_t>(n_off / 128u + r) *
-                                   global_scale_k +
-                               (k_off / 128u + c)];
-            }
-        }
-
-        shelf::quantization::fp8::Fp8BlockCanonicalView cv;
-        cv.batch = 1;
-        cv.n = local_n;
-        cv.padded_k = local_k;
-        cv.codes = local_codes;
-        cv.codes_bytes = static_cast<std::uint64_t>(local_n) * local_k;
-        cv.scales = canonical_scales.data();
-        cv.scales_bytes = canonical_scales.size() * sizeof(float);
-        cv.scale_n = scale_n;
-        cv.scale_k = scale_k;
-        cv.scale_block_k = 128;
-        if (!cv.validate()) {
-            return Status::invalid_argument(
-                ("qwen4moe expert canonical payload is invalid: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-        shelf::quantization::fp8::Fp8NativeHost native;
-        if (!shelf::quantization::fp8::preshuffle_fp8_native(cv, native)) {
-            return Status::invalid_argument(
-                ("qwen4moe expert preshuffle failed: " + name).c_str(), __FILE__, __LINE__);
-        }
-        if (codes_per_expert == 0u) {
-            codes_per_expert = native.codes_bytes;
-            scales_per_expert = native.scale_count * sizeof(float);
-            w.codes_row_stride_bytes = static_cast<std::uint32_t>(native.codes_row_stride_bytes);
-            w.scale_row_stride_bytes = static_cast<std::uint32_t>(scale_k * sizeof(float));
-            w.storage_scale_stride_bytes = w.scale_row_stride_bytes;
-            w.codes_batch_stride_bytes = codes_per_expert;
-            w.scales_batch_stride_bytes = scales_per_expert;
-            w.codes = qwen4_alloc_u8(codes_per_expert * local_experts,
-                               {local_experts, static_cast<std::size_t>(codes_per_expert)},
-                               {static_cast<std::size_t>(codes_per_expert), 1u}, arena);
-            if (w.codes.ndim() == 0) {
-                return Status::insufficient_memory(
-                    "qwen4moe FP8 expert codes allocation failed", __FILE__, __LINE__);
-            }
-            w.scales = qwen4_alloc_f32(
-                {local_experts, static_cast<std::size_t>(native.scale_count)},
-                {static_cast<std::size_t>(native.scale_count), 1u}, arena);
-            if (w.scales.ndim() == 0) {
-                return Status::insufficient_memory(
-                    "qwen4moe FP8 expert scales allocation failed", __FILE__, __LINE__);
-            }
-        } else if (native.codes_bytes != codes_per_expert ||
-                   native.scale_count * sizeof(float) != scales_per_expert) {
-            return Status::invalid_argument(
-                ("qwen4moe expert geometry differs inside one layer: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-        Status st = qwen4_copy_async(
-            w.codes.data<std::uint8_t>() +
-                static_cast<std::size_t>(local) * codes_per_expert,
-            native.codes.get(), native.codes_bytes, stream, "qwen4moe expert codes upload");
-        if (!st.ok()) return st;
-        st = qwen4_copy_async(
-            w.scales.data<std::uint8_t>() + static_cast<std::size_t>(local) * scales_per_expert,
-            native.scales.get(), scales_per_expert, stream, "qwen4moe expert scales upload");
-        if (!st.ok()) return st;
+        req.per_expert_names.push_back(
+            prefix + "mlp.experts." + std::to_string(expert_begin + local) + "." +
+            projection + ".weight");
+    }
+    req.expert_count = local_experts;
+    req.vram_expert_count = local_experts;
+    if (tp_size > 1u) {
+        req.tp_shard.axis = split_k ? shelf::weights::PartitionAxis::RowParallel
+                                    : shelf::weights::PartitionAxis::ColParallel;
+        req.tp_shard.rank = tp_rank;
+        req.tp_shard.world_size = tp_size;
+    }
+    auto loaded = shelf::weights::WeightStore::load_expert_group_from_reader(
+        reader, req, arena, nullptr, stream);
+    if (!loaded.ok()) return loaded.status();
+    shelf::weights::MatrixWeight w = std::move(loaded.value().vram_plane);
+    if (w.format() != shelf::quantization::WeightFormat::Fp8Block128 ||
+        w.rows != local_n || w.cols != local_k) {
+        return Status::invalid_argument(
+            "qwen4moe routed expert format or geometry mismatch", __FILE__, __LINE__);
     }
     return w;
 }

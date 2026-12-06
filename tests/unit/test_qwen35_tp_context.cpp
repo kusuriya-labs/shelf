@@ -354,8 +354,8 @@ static void test_vocab_parallel_program() {
     WeightSlot slot{};
     slot.rows = kLocalVocab;
     slot.cols = kHidden;
-    slot.encoding = static_cast<std::uint8_t>(shelf::weights::MatrixEncoding::Bf16);
-    slot.bytes = static_cast<std::uint64_t>(kLocalVocab) * kHidden * 2u;
+    slot.format = shelf::quantization::WeightFormat::Bf16;
+    slot.payload.bf16.bytes = static_cast<std::uint64_t>(kLocalVocab) * kHidden * 2u;
     slot.output_col_offset = kLocalVocab;
     slot.output_col_total = kGlobalVocab;
 

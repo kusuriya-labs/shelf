@@ -263,14 +263,15 @@ int main() {
         const uint32_t cols = is_w13 ? p0.w13_cols : p0.w2_cols;
         const uint32_t kp = is_w13 ? p0.w13_k_padded : p0.w2_k_padded;
         if (s.rows != rows || s.cols != cols || s.k_padded != kp) planes_named = false;
-        if (s.codes_row_stride_bytes != (cols / 32u) * qmx::mxfp4_native_block_bytes ||
-            s.scale_row_stride_bytes != cols / 32u)
+        if (s.payload.block.codes_row_stride_bytes != (cols / 32u) * qmx::mxfp4_native_block_bytes ||
+            s.payload.block.scale_row_stride_bytes != cols / 32u)
             planes_named = false;
-        if (s.codes_batch_stride_bytes != qmx::mxfp4_native_codes_batch_stride_bytes(rows, kp))
+        if (s.payload.block.codes_batch_stride_bytes != qmx::mxfp4_native_codes_batch_stride_bytes(rows, kp))
             planes_named = false;
-        if (s.scales_batch_stride_bytes != qmx::mxfp4_native_scale_batch_stride_bytes(rows, kp))
+        if (s.payload.block.scales_batch_stride_bytes != qmx::mxfp4_native_scale_batch_stride_bytes(rows, kp))
             planes_named = false;
-        if (s.codes == nullptr || s.scales == nullptr || s.row_ref == nullptr)
+        if (s.payload.block.codes == nullptr || s.payload.block.scales == nullptr ||
+            s.payload.block.row_ref == nullptr)
             planes_named = false;
     }
     check(planes_named, "both expert planes reach the weight table as rank-3 native planes");

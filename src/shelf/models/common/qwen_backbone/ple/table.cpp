@@ -1,4 +1,5 @@
 #include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/core/runtime_tuning.h>
 
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/exl3/exl3.h>
@@ -44,6 +45,11 @@ float bf16_bits_to_f32(std::uint16_t bits) {
 namespace {
 
 std::uint64_t ple_hot_cache_bytes() noexcept {
+    const auto& tuning = shelf::core::process_runtime_tuning();
+    if (tuning.ple_hot_cache_gib.has_value()) {
+        return static_cast<std::uint64_t>(*tuning.ple_hot_cache_gib) *
+            1024ULL * 1024ULL * 1024ULL;
+    }
     const char* value = std::getenv("SHELF_PLE_HOT_CACHE_GIB");
     if (value == nullptr || *value == '\0') return 0u;
     const double gib = std::strtod(value, nullptr);
@@ -111,6 +117,8 @@ bool should_prefault_ple_table(std::uint64_t table_bytes,
 }
 
 bool ple_prefault_enabled() noexcept {
+    const auto& tuning = shelf::core::process_runtime_tuning();
+    if (tuning.ple_prefault.has_value()) return *tuning.ple_prefault;
     const char* value = std::getenv("SHELF_PLE_PREFAULT");
     if (value == nullptr || *value == '\0') return true;
     return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&

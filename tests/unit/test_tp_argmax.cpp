@@ -177,8 +177,8 @@ static void test_schedule_binds_argmax_output() {
     WeightSlot slot{};
     slot.rows = local_vocab;
     slot.cols = hidden;
-    slot.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Bf16);
-    slot.bytes = static_cast<uint64_t>(local_vocab) * hidden * 2u;
+    slot.format = shelf::quantization::WeightFormat::Bf16;
+    slot.payload.bf16.bytes = static_cast<uint64_t>(local_vocab) * hidden * 2u;
     slot.output_col_offset = local_vocab;
     slot.output_col_total = global_vocab;
     WeightTableView table{&slot, 1u};

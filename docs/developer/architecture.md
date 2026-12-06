@@ -80,7 +80,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/io/**` | `shelf` |
 | `shelf/quantization/**` | `shelf::quantization`（下位: `manifest` / `bundle` / `codec` / `fp8` / `mxfp4` / `exl3`） |
 | `shelf/weights/**` | `shelf::weights` |
-| `shelf/runtime/**` | `shelf::runtime`（`dflash2` は `shelf::runtime::dflash2`、`mtp` は `shelf::runtime::mtp`） |
+| `shelf/runtime/**` | `shelf::runtime`（`dflash2` は `shelf::runtime::dflash2`、`mtp` は `shelf::runtime::mtp`、`spec` は `shelf::runtime::spec`） |
 | `shelf/kernels/**`（dflash2 を含む） | `shelf::kernel` |
 | `shelf/inference/state/**` | `shelf::state` |
 | `shelf/inference/scheduling/**` | `shelf::scheduling` |
@@ -99,7 +99,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/models/hunyuan_dense/**` | `shelf::hunyuan_dense` |
 | `shelf/models/inkling2/**` | `shelf::inkling2`（[テキスト実行](inkling2.md)） |
 | `shelf/models/hy4_flash/**` | `shelf::hy4` |
-| `shelf/models/model_weights_factory.h` / `loaded_model.h` / `tp_rank_model.h` / `tp_group.h` / `pipeline_stage_model.h` | `shelf::models` |
+| `shelf/models/{model_weights_factory,loaded_model,tp_rank_model,tp_group,pipeline_stage_model,model_descriptor,backend_factory}.h` | `shelf::models` |
 | `shelf/engine/**` | `shelf::engine` |
 | `src/apps/**` | `shelf::app` / `shelf::bench::quality` |
 
@@ -137,11 +137,11 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_core` は public include root と C++ 20 を提供する base INTERFACE target
 - `shelf_gpu` / `shelf_io` / `shelf_quant_format` / `shelf_quant_bundle` /
   `shelf_quant_reference` は下位の共有基盤
-- `shelf_weights` は model 非依存の weight loader（safetensors → GPU MatrixWeight / Tensor）
+- `shelf_weights` は model 非依存の weight loader（safetensors → GPU `MatrixWeight` / `Tensor`、`WeightStore` / `IQuantCodec`）
 - `shelf_runtime` は model 非依存の共通 runtime。Executor / ContinuousBatcher /
-  DFlash2 spec decode / spec state 操作 / request 処理 / token budget / prefix cache /
-  decode backend / TP / pipeline parallel / graph / program / workspace layout /
-  TP transport を持つ（`shelf_core` / `shelf_gpu` / `shelf_kernels_fused` に依存）
+  DFlash2 spec decode / `ISpecDrafter` / spec state 操作 / request 処理 / token budget /
+  prefix cache / decode backend / TP / pipeline parallel / graph / program / `IProgramPass` /
+  workspace layout / TP transport を持つ（`shelf_core` / `shelf_gpu` / `shelf_kernels_fused` に依存）
 - `shelf_kernels_dflash2` は DFlash2 の device kernel（`shelf_kernels_optimized` に依存）
 - `shelf_dflash2` は DFlash2 の runtime（spec batch / session pool / tree /
   footprint / context state / executor / weights）。
@@ -312,6 +312,36 @@ grouped-expert の実装と選択は `models/tp_rank_model.cpp` /
 共通 runtime 自身は具体 family を名乗らず、この interface 経由で model を扱う。
 `select_pipeline_stage_model` / `select_tp_rank_model` が checkpoint から builder を選ぶ。
 
+## 層間契約（Cold Path / Hot Path 分離）
+
+起動・ロード・計画・コンパイルを担う Cold Path は自己記述 Descriptor と薄い契約インターフェースで疎結合にし、1 token / 1 batch の推論ループを担う Hot Path はコンパイル済み `Program`・固定レイアウト POD・関数ポインタのみで実行する（Hot Path では仮想ディスパッチ・文字列比較・動的メモリ確保を行わない）。
+
+- **Weight / Quantization 契約（`shelf::quantization` / `shelf::weights`）**:
+  量子化表現は 3 つの直交 enum（`WeightFormat` / `ActivationFormat` / `ComputePolicy`）と
+  `format_traits(WeightFormat)` に正規化する（`shelf/quantization/weight_format.h`）。
+  物理ロード・TP/EP スライス・preshuffle・配置方針は `WeightStore` / `IQuantCodec`（`shelf/weights/weight_store.h`, `quant_codec.h`）に集約し、
+  `WeightSlot` はタグ付き payload union と `exl3_layout_flags` を持つ trivially copyable な POD として Hot Path へ渡す。
+- **Model 自己記述・Backend 契約（`shelf::models` / `shelf::engine` / `shelf::runtime`）**:
+  各モデルの能力・サポート形式・並列制約は `ModelDescriptor` / `ModelCapabilities`（`shelf/models/model_descriptor.h`）で自己記述する。
+  独自ループを持つモデルは `IInferenceBackend`（`shelf/runtime/inference_backend.h`, `shelf/engine/inference_backend.h`）で隔離し、
+  `shelf::models::LoadedModel` や `apps/compute` に具象モデル型を露出させない。
+  実行時チューニングは `RuntimeTuning`（`shelf/core/runtime_tuning.h`）で明示的に受け渡し、CLI からの `setenv` 書き戻しを行わない。
+- **State Pool・Spec State 契約（`shelf::state` / `shelf::kernel`）**:
+  KV / GDN / QSA / PLE などの状態プールは `IStatePool` と `StatePoolSet`（`shelf/inference/state/state_pool.h`）で統一管理し、
+  Prefix Cache のスナップショット退避・復元をプール非依存に行う。
+  投機デコードの QSA / PLE 状態履歴は `SpecStatePools` / `SpecStateHistory`（`shelf/inference/state/spec_state_history.h`）を正本とし、
+  DFlash2 と MTP で共有する。Hot Path 向けには固定レイアウト POD の `StateViewTable`（`shelf/kernels/state_view_table.h`）を渡す。
+- **Speculative Drafter 契約（`shelf::runtime::spec` / `shelf::runtime::mtp`）**:
+  Online N-gram / DFlash2 / MTP は共通インターフェース `ISpecDrafter`（`shelf/runtime/spec/spec_drafter.h`,
+  `shelf/runtime/mtp/mtp_spec_drafter.h`）を通じて、`TargetFeedbackRequirements`・`DraftProposal`・`VerifyFeedback` をやり取りする。
+- **Program コンパイル・Execution 契約（`shelf::runtime` / `shelf::execution`）**:
+  `build_program` は Cold Path の `IProgramPass` パイプライン（`QuantLoweringPass` / `GenericFusionPass` /
+  モデル固有カスタム Pass / `WorkspacePlanningPass`、`shelf/runtime/program/program_pass.h`）を実行し、
+  レイアウト決定性のための `Program::layout_fingerprint` を算出する。
+  モデル固有の高速化デコード経路は `ExecutorConfig::CustomDecodeHooks`（関数ポインタ、`void* custom_decode_cache`、
+  `destroy_cache`）経由で注入し、`shelf_runtime` や `shelf_inference_execution` にモデル固有実装を逆流させない。
+  `linear_selector` と `paged_attention_selector` はモデル実寸の allowlist を持たず、アライメント・head dim・dtype 等の数学的制約のみで判定する。
+
 ## 依存ルール（enforced by `test_architecture_boundaries`）
 
 ```text
@@ -362,15 +392,19 @@ link することも固定する。
   `model_dispatch_correctness.hip` または `standalone/` 配下に限る
 - `check_no_server_deps` は `src/shelf` / `include/shelf` に serving 固有技術
   （HTTP / OpenAI schema / protobuf / gRPC / xgrammar）が混ざらないことを検査する
+- `shelf_inference_execution` は `src/shelf/models/` 配下のソースを直接コンパイルしない。
+  モデル固有の decode dispatch / megakernel は各モデル層に置き、`CustomDecodeHooks` 経由で接続する
+- `include/shelf/runtime/executor.h` および `src/shelf/runtime/executor.hip` は具体モデルの megakernel 名やキャッシュ型を持たない
+- `src/apps/compute/compute_cli.cpp` は `setenv` による環境変数書き戻しを行わない
+- モデル層のローダは量子化物理テンソル suffix や preshuffle 実装を持たず、`shelf_weights` へ委譲する
+- `linear_selector.cpp` / `paged_attention_selector.cpp` はモデル実寸の形状テーブル allowlist を持たず、数学的制約で判定する
 
 ## New model rule
 
 新モデルが既存 Primitive で表現可能なら、
 `include/shelf/runtime/**` と `src/shelf/runtime/**` を変更しない。
 
-新 model 向けの汎用抽象（IModel / Backend / Registry / Factory / Plugin interface）は
-作成しない。必要になった実装は model-local
-（`include/shelf/models/<model>/**`）に置く。
+Hot Path に新たな汎用抽象を導入せず、Cold Path の層間接続は上記の契約インターフェース（`ModelDescriptor` / `IInferenceBackend` / `IStatePool` / `ISpecDrafter` / `IProgramPass` / `CustomDecodeHooks`）経由で行う。モデル固有の実装は model-local（`include/shelf/models/<model>/**`, `src/shelf/models/<model>/**`）に置く。
 
 ## Tensor Parallel / Pipeline Parallel
 

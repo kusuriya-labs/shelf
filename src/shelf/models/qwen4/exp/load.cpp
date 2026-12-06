@@ -8,17 +8,16 @@
 #include <shelf/models/qwen4/model/logical_names.h>
 #include <cpuid.h>
 #include <shelf/models/qwen4/exp/weights.h>
+#include <shelf/core/runtime_tuning.h>
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
-#include <shelf/quantization/exl3/exl3_int8.h>
-#include <shelf/quantization/mxfp4/mxfp4.h>
-#include <shelf/quantization/mxfp4/mxfp4_native.h>
-#include <shelf/weights/canonical_partition.h>
+#include <shelf/quantization/weight_format.h>
 #include <shelf/weights/tensor_partition.h>
 #include <shelf/weights/weight_loader.h>
+#include <shelf/weights/weight_store.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -80,56 +79,38 @@ using shelf::weights::TensorPartitionPlan;
 using shelf::weights::WeightLoadOptions;
 
 struct QuantizedLmHeadSummary {
-    qqm::QuantizedEncoding encoding = qqm::QuantizedEncoding::Bf16;
+    shelf::quantization::WeightFormat format = shelf::quantization::WeightFormat::Bf16;
     std::uint64_t rows = 0;
     std::uint64_t cols = 0;
     std::uint64_t k_padded = 0;
 };
 
-bool fill_lm_head_summary(const std::map<std::string, qqm::QuantizedTensorMetadata>& tensors,
-                          const std::string& preferred, QuantizedLmHeadSummary& out) {
-    auto it = preferred.empty() ? tensors.end() : tensors.find(preferred);
-    if (it == tensors.end()) it = tensors.find("model.language_model.lm_head.weight");
-    if (it == tensors.end()) it = tensors.find("lm_head.weight");
-    if (it == tensors.end()) return false;
-    const auto& meta = it->second;
-    if (meta.logical_shape.size() != 2 || meta.logical_shape[0] <= 0 ||
-        meta.logical_shape[1] <= 0) {
-        return false;
-    }
-    out.encoding = meta.encoding;
-    out.rows = static_cast<std::uint64_t>(meta.logical_shape[0]);
-    out.cols = static_cast<std::uint64_t>(meta.logical_shape[1]);
-    out.k_padded = meta.k_padded;
-    return true;
-}
-
 bool read_quantized_lm_head_summary(const std::string& model_dir,
                                     QuantizedLmHeadSummary& out) {
-    if (!qfs::exists(qfs::path(model_dir) / qqm::kQuantizedMetadataFile)) {
-        auto source_result = qqb::synthesize_hf_quantized_source(
-            model_dir, {"model.language_model.lm_head.weight"}, true);
-        if (!source_result.ok()) return false;
-        return fill_lm_head_summary(source_result.value().manifest.tensors, "lm_head.weight",
-                                    out);
+    auto store = shelf::weights::WeightStore::open(model_dir, false);
+    if (!store.ok()) return false;
+    auto probe = store.value().probe("model.language_model.lm_head.weight");
+    if (!probe.ok()) probe = store.value().probe("lm_head.weight");
+    if (!probe.ok() || probe.value().shape.size() != 2u ||
+        probe.value().shape[0] == 0u || probe.value().shape[1] == 0u) {
+        return false;
     }
-    auto reader_result = qqb::QuantizedModelReader::open(model_dir, false);
-    if (!reader_result.ok()) return false;
-    auto alias_result =
-        reader_result.value().resolve_alias("model.language_model.lm_head.weight");
-    const std::string canonical =
-        alias_result.ok() ? alias_result.value() : std::string("lm_head.weight");
-    return fill_lm_head_summary(reader_result.value().manifest().tensors, canonical, out);
+    out.format = probe.value().format;
+    out.rows = probe.value().shape[0];
+    out.cols = probe.value().shape[1];
+    out.k_padded = probe.value().k_padded;
+    return true;
 }
 
 bool quantized_lm_head_shardable(const QuantizedLmHeadSummary& head,
                                  std::uint32_t tp_size) {
     if (tp_size < 2u) return false;
-    if (head.encoding == qqm::QuantizedEncoding::Bf16) return true;
-    if (head.encoding == qqm::QuantizedEncoding::Int8W32) {
+    using shelf::quantization::WeightFormat;
+    if (head.format == WeightFormat::Bf16) return true;
+    if (head.format == WeightFormat::Int8W32) {
         return (head.cols % 128u) == 0u && head.k_padded == head.cols;
     }
-    if (head.encoding != qqm::QuantizedEncoding::Exl3) return false;
+    if (head.format != WeightFormat::Exl3Mul24) return false;
     if ((head.rows % tp_size) != 0u) return false;
     const std::uint64_t local_vocab = head.rows / tp_size;
     return (local_vocab % 128u) == 0u && (head.cols % 128u) == 0u &&
@@ -159,575 +140,6 @@ Result<TensorPartitionPlan> build_tp_plan(const Qwen4TextConfig& config,
     return build_qwen4_tp_plan(config, request);
 }
 
-Result<MatrixWeight> load_mxfp4_expert_matrix(
-    const qqb::QuantizedModelReader& reader, const std::string& prefix,
-    const std::string& projection, std::uint32_t local_experts,
-    std::uint32_t expert_begin, std::uint32_t rows, std::uint32_t cols,
-    std::uint32_t host_experts, shelf::weights::PinnedHostArena& host_arena,
-    GpuArena& arena, hipStream_t stream, MatrixWeight& host_plane) {
-    if (host_experts >= local_experts) {
-        return Status::invalid_argument(
-            "Qwen4Exp MXFP4 expert split leaves no VRAM expert", __FILE__, __LINE__);
-    }
-    const std::uint32_t vram_experts = local_experts - host_experts;
-
-    MatrixWeight w;
-    w.encoding = shelf::weights::MatrixEncoding::Mxfp4;
-    w.rows = rows;
-    w.cols = cols;
-    w.k_padded = cols;
-    w.experts = vram_experts;
-    w.weight_scale_group = shelf::quantization::kMxfp4ScaleBlockK;
-    w.preshuffled = true;
-
-    host_plane = MatrixWeight{};
-    host_plane.encoding = shelf::weights::MatrixEncoding::Mxfp4;
-    host_plane.rows = rows;
-    host_plane.cols = cols;
-    host_plane.k_padded = cols;
-    host_plane.experts = host_experts;
-    host_plane.weight_scale_group = shelf::quantization::kMxfp4ScaleBlockK;
-    host_plane.preshuffled = true;
-
-    shelf::quantization::mxfp4::Mxfp4NativeHost native;
-    bool row_ref_exact = true;
-    std::uint64_t codes_batch = 0;
-    std::uint64_t scales_batch = 0;
-    bool vram_allocated = false;
-    bool host_allocated = false;
-    std::uint8_t* host_codes = nullptr;
-    std::uint8_t* host_scales = nullptr;
-    std::uint8_t* host_row_ref = nullptr;
-
-    auto allocate_host_planes = [&]() -> Status {
-        if (host_experts == 0u) return Status::make_ok();
-        if (codes_batch == 0u || scales_batch == 0u) {
-            return Status::invalid_state("Qwen4Exp host expert geometry is empty",
-                                         __FILE__, __LINE__);
-        }
-        void* codes = nullptr;
-        void* scales = nullptr;
-        void* row_ref = nullptr;
-        Status st = host_arena.allocate(
-            static_cast<std::size_t>(codes_batch * host_experts), &codes);
-        if (!st.ok()) return st;
-        st = host_arena.allocate(
-            static_cast<std::size_t>(scales_batch * host_experts), &scales);
-        if (!st.ok()) return st;
-        st = host_arena.allocate(
-            static_cast<std::size_t>(rows) * host_experts, &row_ref);
-        if (!st.ok()) return st;
-        host_codes = static_cast<std::uint8_t*>(codes);
-        host_scales = static_cast<std::uint8_t*>(scales);
-        host_row_ref = static_cast<std::uint8_t*>(row_ref);
-        host_plane.host_resident = true;
-        host_plane.host_codes = host_codes;
-        host_plane.host_scales = host_scales;
-        host_plane.host_row_ref = host_row_ref;
-        host_plane.codes_row_stride_bytes = w.codes_row_stride_bytes;
-        host_plane.scale_row_stride_bytes = w.scale_row_stride_bytes;
-        host_plane.storage_scale_stride_bytes = w.storage_scale_stride_bytes;
-        host_plane.codes_batch_stride_bytes = codes_batch;
-        host_plane.scales_batch_stride_bytes = scales_batch;
-        host_allocated = true;
-        return Status::make_ok();
-    };
-
-    for (std::uint32_t local = 0; local < local_experts; ++local) {
-        const std::uint32_t expert = expert_begin + local;
-        const std::string name =
-            prefix + "mlp.experts." + std::to_string(expert) + "." + projection + ".weight";
-        auto resolved = reader.resolve(name);
-        if (!resolved.ok()) return resolved.status();
-        const qqb::QuantizedTensorView& v = resolved.value();
-        if (v.encoding != qqm::QuantizedEncoding::Mxfp4 || v.logical_shape.size() != 2u ||
-            static_cast<std::uint64_t>(v.logical_shape[0]) != rows ||
-            static_cast<std::uint64_t>(v.logical_shape[1]) != cols ||
-            v.k_padded != cols) {
-            return Status::invalid_argument(
-                ("Qwen4Exp expert is not a native MXFP4 matrix: " + name).c_str(), __FILE__,
-                __LINE__);
-        }
-        const std::uint64_t packed_k = cols / 2u;
-        const std::uint64_t scale_k = cols / shelf::quantization::kMxfp4ScaleBlockK;
-        if (v.codes.data == nullptr || v.codes.size != rows * packed_k ||
-            v.metadata1.data == nullptr || v.metadata1.size != rows * scale_k) {
-            return Status::invalid_argument(
-                ("Qwen4Exp MXFP4 expert payload size mismatch: " + name).c_str(), __FILE__,
-                __LINE__);
-        }
-        shelf::quantization::mxfp4::Mxfp4CanonicalView cv;
-        cv.batch = 1;
-        cv.n = rows;
-        cv.padded_k = cols;
-        cv.codes = static_cast<const std::uint8_t*>(v.codes.data);
-        cv.codes_bytes = v.codes.size;
-        cv.scales = static_cast<const std::uint8_t*>(v.metadata1.data);
-        cv.scales_bytes = v.metadata1.size;
-        if (!cv.validate() ||
-            !shelf::quantization::mxfp4::preshuffle_mxfp4_native(cv, native)) {
-            return Status::invalid_argument(
-                ("Qwen4Exp MXFP4 native preshuffle failed: " + name).c_str(), __FILE__,
-                __LINE__);
-        }
-        row_ref_exact = row_ref_exact && native.row_ref_exact;
-        if (local == 0u) {
-            codes_batch = native.codes.size();
-            scales_batch = native.scales.size();
-            w.codes_row_stride_bytes =
-                static_cast<std::uint32_t>(native.codes_row_stride_bytes);
-            w.scale_row_stride_bytes =
-                static_cast<std::uint32_t>(native.scale_row_stride_bytes);
-            w.storage_scale_stride_bytes = w.scale_row_stride_bytes;
-            w.codes_batch_stride_bytes = codes_batch;
-            w.scales_batch_stride_bytes = scales_batch;
-            const std::uint64_t tiles =
-                rows / shelf::quantization::mxfp4::mxfp4_native_output_tile;
-            w.codes = qwen4_alloc_u8(
-                codes_batch * vram_experts,
-                {vram_experts, static_cast<std::size_t>(tiles),
-                 static_cast<std::size_t>(w.codes_row_stride_bytes)},
-                {static_cast<std::size_t>(codes_batch),
-                 static_cast<std::size_t>(w.codes_row_stride_bytes), 1u},
-                arena);
-            w.scales = qwen4_alloc_u8(
-                scales_batch * vram_experts,
-                {vram_experts, static_cast<std::size_t>(rows),
-                 static_cast<std::size_t>(w.scale_row_stride_bytes)},
-                {static_cast<std::size_t>(scales_batch),
-                 static_cast<std::size_t>(w.scale_row_stride_bytes), 1u},
-                arena);
-            w.row_ref = qwen4_alloc_u8(
-                static_cast<std::uint64_t>(rows) * vram_experts,
-                {vram_experts, static_cast<std::size_t>(rows)},
-                {static_cast<std::size_t>(rows), 1u}, arena);
-            if (w.codes.ndim() == 0 || w.scales.ndim() == 0 || w.row_ref.ndim() == 0) {
-                return Status::insufficient_memory(
-                    "Qwen4Exp MXFP4 expert plane allocation failed", __FILE__, __LINE__);
-            }
-            vram_allocated = true;
-        } else if (native.codes.size() != codes_batch ||
-                   native.scales.size() != scales_batch ||
-                   static_cast<std::uint32_t>(native.codes_row_stride_bytes) !=
-                       w.codes_row_stride_bytes ||
-                   static_cast<std::uint32_t>(native.scale_row_stride_bytes) !=
-                       w.scale_row_stride_bytes ||
-                   static_cast<std::uint64_t>(rows) != native.row_ref.size() / 1u) {
-            return Status::invalid_argument(
-                ("Qwen4Exp MXFP4 expert geometry differs inside one layer: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-        if (local < vram_experts) {
-            if (!vram_allocated) {
-                return Status::invalid_state("Qwen4Exp VRAM expert plane is not allocated",
-                                             __FILE__, __LINE__);
-            }
-            Status st = qwen4_copy_async(w.codes.data<std::uint8_t>() + local * codes_batch,
-                                   native.codes.data(), static_cast<std::size_t>(codes_batch),
-                                   stream, "Qwen4Exp MXFP4 expert codes upload");
-            if (!st.ok()) return st;
-            st = qwen4_copy_async(w.scales.data<std::uint8_t>() + local * scales_batch,
-                            native.scales.data(), static_cast<std::size_t>(scales_batch),
-                            stream, "Qwen4Exp MXFP4 expert scales upload");
-            if (!st.ok()) return st;
-            st = qwen4_copy_from_staging(
-                w.row_ref.data<std::uint8_t>() + static_cast<std::uint64_t>(local) * rows,
-                native.row_ref.data(), static_cast<std::size_t>(rows), stream,
-                "Qwen4Exp MXFP4 expert row_ref upload");
-            if (!st.ok()) return st;
-        } else {
-            if (!host_allocated) {
-                Status st = allocate_host_planes();
-                if (!st.ok()) return st;
-            }
-            const std::uint32_t slot = local - vram_experts;
-            std::memcpy(host_codes + static_cast<std::size_t>(slot) * codes_batch,
-                        native.codes.data(), static_cast<std::size_t>(codes_batch));
-            std::memcpy(host_scales + static_cast<std::size_t>(slot) * scales_batch,
-                        native.scales.data(), static_cast<std::size_t>(scales_batch));
-            std::memcpy(host_row_ref + static_cast<std::size_t>(slot) * rows,
-                        native.row_ref.data(), static_cast<std::size_t>(rows));
-        }
-    }
-    if (host_experts != 0u && !host_allocated) {
-        Status st = allocate_host_planes();
-        if (!st.ok()) return st;
-    }
-    w.row_ref_exact = row_ref_exact;
-    host_plane.row_ref_exact = row_ref_exact;
-    shelf::weights::apply_default_compute_spec(w);
-    shelf::weights::apply_default_compute_spec(host_plane);
-    return w;
-}
-
-Result<MatrixWeight> load_expert_matrix_tp(const qqb::QuantizedModelReader& reader,
-                                          const std::string& prefix,
-                                          const char* projection,
-                                          std::uint32_t local_experts,
-                                          std::uint32_t expert_begin,
-                                          std::uint32_t k,
-                                          std::uint32_t n,
-                                          std::uint32_t host_experts,
-                                          shelf::weights::PinnedHostArena& host_arena,
-                                          GpuArena& arena,
-                                          hipStream_t stream,
-                                          MatrixWeight& host_plane,
-                                          std::uint32_t tp_size,
-                                          std::uint32_t tp_rank) {
-    if (tp_size < 2u || tp_rank >= tp_size) {
-        return Status::invalid_argument("Qwen4Exp expert TP size / rank is invalid",
-                                        __FILE__, __LINE__);
-    }
-    if (host_experts >= local_experts) {
-        return Status::invalid_argument(
-            "Qwen4Exp expert TP split leaves no VRAM expert", __FILE__, __LINE__);
-    }
-    const bool k_axis = std::string(projection) == "down_proj";
-    const std::uint32_t split = k_axis ? k : n;
-    if (split == 0u || (split % tp_size) != 0u) {
-        return Status::unsupported(
-            ("Qwen4Exp expert TP requires the split dimension to divide by tp_size: " +
-             prefix + projection)
-                .c_str(),
-            __FILE__, __LINE__);
-    }
-    const std::uint32_t local_n = k_axis ? n : n / tp_size;
-    const std::uint32_t local_k = k_axis ? k / tp_size : k;
-    const std::uint32_t local_dim = k_axis ? local_k : local_n;
-
-    shelf::weights::TensorPartitionDesc partition;
-    partition.axis = k_axis ? 1 : 0;
-    partition.index = tp_rank;
-    partition.count = tp_size;
-    partition.global_shape = {static_cast<std::int64_t>(n), static_cast<std::int64_t>(k)};
-    partition.ranges.push_back(shelf::weights::TensorPartitionRange{
-        static_cast<std::uint64_t>(tp_rank) * local_dim,
-        static_cast<std::uint64_t>(local_dim)});
-
-    const std::string first_name =
-        prefix + "mlp.experts." + std::to_string(expert_begin) + "." + projection + ".weight";
-    auto first = reader.resolve(first_name);
-    if (!first.ok()) return first.status();
-    const qqb::QuantizedTensorView& first_view = first.value();
-    if (first_view.encoding != qqm::QuantizedEncoding::Exl3 &&
-        first_view.encoding != qqm::QuantizedEncoding::Mxfp4) {
-        return Status::unsupported(
-            ("Qwen4Exp routed expert is not EXL3 or MXFP4: " + first_name).c_str(),
-            __FILE__, __LINE__);
-    }
-    if (first_view.encoding == qqm::QuantizedEncoding::Exl3 &&
-        ((local_n % 128u) != 0u || (local_k % 128u) != 0u)) {
-        return Status::unsupported(
-            ("EXL3 expert TP requires N/128 and K/128 to be divisible by tp_size: " +
-             first_name)
-                .c_str(),
-            __FILE__, __LINE__);
-    }
-    if (first_view.encoding == qqm::QuantizedEncoding::Mxfp4 &&
-        ((local_n % shelf::quantization::kMxfp4ScaleBlockK) != 0u ||
-         (local_k % shelf::quantization::kMxfp4ScaleBlockK) != 0u)) {
-        return Status::unsupported(
-            ("MXFP4 expert TP requires N and K to be aligned to the MXFP4 block: " +
-             first_name)
-                .c_str(),
-            __FILE__, __LINE__);
-    }
-
-    const std::uint32_t vram_experts = local_experts - host_experts;
-    MatrixWeight w;
-    host_plane = MatrixWeight{};
-    host_plane.rows = local_n;
-    host_plane.cols = local_k;
-    host_plane.k_padded = local_k;
-    host_plane.experts = host_experts;
-
-    bool allocated = false;
-    bool host_allocated = false;
-    std::uint64_t codes_batch = 0;
-    std::uint64_t scales_batch = 0;
-    std::uint64_t row_ref_stride = 0;
-    std::uint8_t* host_codes = nullptr;
-    std::uint8_t* host_scales = nullptr;
-    std::uint8_t* host_row_ref = nullptr;
-
-    auto allocate_host = [&]() -> Status {
-        if (host_experts == 0u) return Status::make_ok();
-        if (codes_batch == 0u || scales_batch == 0u || row_ref_stride == 0u) {
-            return Status::invalid_state("Qwen4Exp host expert TP geometry is empty",
-                                         __FILE__, __LINE__);
-        }
-        void* codes = nullptr;
-        void* scales = nullptr;
-        void* row_ref = nullptr;
-        Status st = host_arena.allocate(
-            static_cast<std::size_t>(codes_batch * host_experts), &codes);
-        if (!st.ok()) return st;
-        st = host_arena.allocate(
-            static_cast<std::size_t>(scales_batch * host_experts), &scales);
-        if (!st.ok()) return st;
-        st = host_arena.allocate(
-            static_cast<std::size_t>(row_ref_stride * host_experts), &row_ref);
-        if (!st.ok()) return st;
-        host_codes = static_cast<std::uint8_t*>(codes);
-        host_scales = static_cast<std::uint8_t*>(scales);
-        host_row_ref = static_cast<std::uint8_t*>(row_ref);
-        host_plane.host_resident = true;
-        host_plane.host_codes = host_codes;
-        host_plane.host_scales = host_scales;
-        host_plane.host_row_ref = host_row_ref;
-        host_plane.codes_row_stride_bytes = w.codes_row_stride_bytes;
-        host_plane.scale_row_stride_bytes = w.scale_row_stride_bytes;
-        host_plane.storage_scale_stride_bytes = w.storage_scale_stride_bytes;
-        host_plane.codes_batch_stride_bytes = codes_batch;
-        host_plane.scales_batch_stride_bytes = scales_batch;
-        host_allocated = true;
-        return Status::make_ok();
-    };
-
-    for (std::uint32_t local = 0; local < local_experts; ++local) {
-        const std::uint32_t expert = expert_begin + local;
-        const std::string name =
-            prefix + "mlp.experts." + std::to_string(expert) + "." + projection + ".weight";
-        auto resolved = reader.resolve(name);
-        if (!resolved.ok()) return resolved.status();
-        const qqb::QuantizedTensorView& value = resolved.value();
-        if (value.encoding != first_view.encoding) {
-            return Status::invalid_argument(
-                ("Qwen4Exp expert encoding differs inside one layer: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-
-        shelf::weights::OwnedCanonicalTensor owned;
-        qqb::QuantizedTensorView local_view;
-        const qqb::QuantizedTensorView* v = &value;
-        Status materialized = shelf::weights::materialize_rank_local_canonical(
-            partition, value, owned, local_view);
-        if (!materialized.ok()) return materialized;
-        v = &local_view;
-        if (v->logical_shape.size() != 2u ||
-            static_cast<std::uint32_t>(v->logical_shape[0]) != local_n ||
-            static_cast<std::uint32_t>(v->logical_shape[1]) != local_k ||
-            static_cast<std::uint32_t>(v->k_padded) != local_k) {
-            return Status::invalid_argument(
-                ("Qwen4Exp expert TP local shape mismatch: " + name).c_str(), __FILE__,
-                __LINE__);
-        }
-
-        if (v->encoding == qqm::QuantizedEncoding::Exl3) {
-            const std::uint32_t ka = v->exl3_ka;
-            const bool half = v->exl3_half;
-            if (ka < 1u || ka > 8u || (half && (ka < 2u || ka > 4u))) {
-                return Status::invalid_argument(
-                    ("Qwen4Exp expert bit rate is invalid: " + name).c_str(), __FILE__,
-                    __LINE__);
-            }
-            if (v->marker.size != 4u || v->marker.data == nullptr) {
-                return Status::invalid_argument(
-                    ("Qwen4Exp expert marker must be 4 bytes: " + name).c_str(), __FILE__,
-                    __LINE__);
-            }
-            std::uint32_t multiplier = 0;
-            std::memcpy(&multiplier, v->marker.data, sizeof(multiplier));
-            if (multiplier != shelf::quantization::exl3::kExl3Mul24Multiplier) {
-                return Status::unsupported(
-                    ("Qwen4Exp expert codebook is not mul24: " + name).c_str(), __FILE__,
-                    __LINE__);
-            }
-            const std::uint32_t words = 16u * ka + (half ? 8u : 0u);
-            const std::uint64_t trellis_bytes = static_cast<std::uint64_t>(local_k / 16u) *
-                                                (local_n / 16u) * words * 2u;
-            const std::uint64_t suh_bytes = static_cast<std::uint64_t>(local_k) * 2u;
-            const std::uint64_t svh_bytes = static_cast<std::uint64_t>(local_n) * 2u;
-            if (!allocated) {
-                codes_batch = trellis_bytes;
-                scales_batch = suh_bytes;
-                row_ref_stride = svh_bytes;
-                w.encoding = shelf::weights::MatrixEncoding::Exl3;
-                w.rows = local_n;
-                w.cols = local_k;
-                w.k_padded = local_k;
-                w.experts = vram_experts;
-                w.exl3_ka = ka;
-                w.exl3_half = half;
-                w.preshuffled = false;
-                w.codes_row_stride_bytes = static_cast<std::uint32_t>(
-                    (static_cast<std::uint64_t>(local_n) / 16u) * words * 2u);
-                w.codes_batch_stride_bytes = trellis_bytes;
-                w.exl3_suh_batch_stride_bytes = suh_bytes;
-                w.exl3_svh_batch_stride_bytes = svh_bytes;
-                w.exl3_marker_batch_stride_bytes = 4u;
-                w.codes = qwen4_alloc_u8(trellis_bytes * vram_experts,
-                                   {vram_experts, static_cast<std::size_t>(trellis_bytes)},
-                                   {static_cast<std::size_t>(trellis_bytes), 1u}, arena);
-                w.exl3_suh = qwen4_alloc_u16(suh_bytes * vram_experts,
-                                       {vram_experts, local_k}, {local_k, 1u}, arena);
-                w.exl3_svh = qwen4_alloc_u16(svh_bytes * vram_experts,
-                                       {vram_experts, local_n}, {local_n, 1u}, arena);
-                w.exl3_marker = qwen4_alloc_u8(4u * vram_experts, {vram_experts, 4u}, {4u, 1u},
-                                         arena);
-                if (w.codes.ndim() == 0 || w.exl3_suh.ndim() == 0 ||
-                    w.exl3_svh.ndim() == 0 || w.exl3_marker.ndim() == 0) {
-                    return Status::insufficient_memory(
-                        "Qwen4Exp expert TP plane allocation failed", __FILE__, __LINE__);
-                }
-                host_plane.encoding = shelf::weights::MatrixEncoding::Exl3;
-                host_plane.exl3_ka = ka;
-                host_plane.exl3_half = half;
-                host_plane.codes_row_stride_bytes = w.codes_row_stride_bytes;
-                host_plane.codes_batch_stride_bytes = trellis_bytes;
-                host_plane.exl3_suh_batch_stride_bytes = suh_bytes;
-                host_plane.exl3_svh_batch_stride_bytes = svh_bytes;
-                host_plane.exl3_marker_batch_stride_bytes = 4u;
-                host_plane.host_exl3_marker = w.exl3_marker.data<void>();
-                allocated = true;
-            } else if (v->exl3_ka != w.exl3_ka || v->exl3_half != w.exl3_half ||
-                       v->codes.size != trellis_bytes || v->suh.size != suh_bytes ||
-                       v->svh.size != svh_bytes) {
-                return Status::invalid_argument(
-                    ("Qwen4Exp expert TP geometry differs inside one layer: " + name).c_str(),
-                    __FILE__, __LINE__);
-            }
-            if (local < vram_experts) {
-                Status st = qwen4_copy_async(w.codes.data<std::uint8_t>() + local * trellis_bytes,
-                                       v->codes.data, static_cast<std::size_t>(trellis_bytes),
-                                       stream, "Qwen4Exp expert TP trellis upload");
-                if (!st.ok()) return st;
-                st = qwen4_copy_async(w.exl3_suh.data<std::uint16_t>() +
-                                    static_cast<std::size_t>(local) * local_k,
-                                v->suh.data, static_cast<std::size_t>(suh_bytes), stream,
-                                "Qwen4Exp expert TP suh upload");
-                if (!st.ok()) return st;
-                st = qwen4_copy_async(w.exl3_svh.data<std::uint16_t>() +
-                                    static_cast<std::size_t>(local) * local_n,
-                                v->svh.data, static_cast<std::size_t>(svh_bytes), stream,
-                                "Qwen4Exp expert TP svh upload");
-                if (!st.ok()) return st;
-                st = qwen4_copy_async(w.exl3_marker.data<std::uint8_t>() +
-                                    static_cast<std::size_t>(local) * 4u,
-                                v->marker.data, 4u, stream,
-                                "Qwen4Exp expert TP marker upload");
-                if (!st.ok()) return st;
-            } else {
-                if (!host_allocated) {
-                    Status st = allocate_host();
-                    if (!st.ok()) return st;
-                }
-                const std::uint32_t slot = local - vram_experts;
-                std::memcpy(host_codes + static_cast<std::size_t>(slot) * trellis_bytes,
-                            v->codes.data, static_cast<std::size_t>(trellis_bytes));
-                std::memcpy(host_scales + static_cast<std::size_t>(slot) * suh_bytes,
-                            v->suh.data, static_cast<std::size_t>(suh_bytes));
-                std::memcpy(host_row_ref + static_cast<std::size_t>(slot) * svh_bytes,
-                            v->svh.data, static_cast<std::size_t>(svh_bytes));
-            }
-            continue;
-        }
-
-        shelf::quantization::mxfp4::Mxfp4CanonicalView cv;
-        cv.batch = 1u;
-        cv.n = local_n;
-        cv.padded_k = local_k;
-        cv.codes = static_cast<const std::uint8_t*>(v->codes.data);
-        cv.codes_bytes = v->codes.size;
-        cv.scales = static_cast<const std::uint8_t*>(v->metadata1.data);
-        cv.scales_bytes = v->metadata1.size;
-        shelf::quantization::mxfp4::Mxfp4NativeHost native;
-        if (!cv.validate() ||
-            !shelf::quantization::mxfp4::preshuffle_mxfp4_native(cv, native)) {
-            return Status::invalid_argument(
-                ("Qwen4Exp MXFP4 expert TP preshuffle failed: " + name).c_str(), __FILE__,
-                __LINE__);
-        }
-        const std::uint64_t tc = native.codes.size();
-        const std::uint64_t ts = native.scales.size();
-        const std::uint64_t tr = native.row_ref.size();
-        if (!allocated) {
-            codes_batch = tc;
-            scales_batch = ts;
-            row_ref_stride = tr;
-            w.encoding = shelf::weights::MatrixEncoding::Mxfp4;
-            w.rows = local_n;
-            w.cols = local_k;
-            w.k_padded = local_k;
-            w.experts = vram_experts;
-            w.weight_scale_group = shelf::quantization::kMxfp4ScaleBlockK;
-            w.preshuffled = true;
-            w.codes_row_stride_bytes =
-                static_cast<std::uint32_t>(native.codes_row_stride_bytes);
-            w.scale_row_stride_bytes =
-                static_cast<std::uint32_t>(native.scale_row_stride_bytes);
-            w.storage_scale_stride_bytes = w.scale_row_stride_bytes;
-            w.codes_batch_stride_bytes = tc;
-            w.scales_batch_stride_bytes = ts;
-            w.codes = qwen4_alloc_u8(tc * vram_experts,
-                               {vram_experts, static_cast<std::size_t>(local_n / 16u),
-                                static_cast<std::size_t>(w.codes_row_stride_bytes)},
-                               {static_cast<std::size_t>(tc),
-                                static_cast<std::size_t>(w.codes_row_stride_bytes), 1u},
-                               arena);
-            w.scales = qwen4_alloc_u8(ts * vram_experts,
-                                {vram_experts, static_cast<std::size_t>(local_n),
-                                 static_cast<std::size_t>(w.scale_row_stride_bytes)},
-                                {static_cast<std::size_t>(ts),
-                                 static_cast<std::size_t>(w.scale_row_stride_bytes), 1u},
-                                arena);
-            w.row_ref = qwen4_alloc_u8(tr * vram_experts,
-                                 {vram_experts, static_cast<std::size_t>(local_n)},
-                                 {static_cast<std::size_t>(tr), 1u}, arena);
-            if (w.codes.ndim() == 0 || w.scales.ndim() == 0 || w.row_ref.ndim() == 0) {
-                return Status::insufficient_memory(
-                    "Qwen4Exp MXFP4 expert TP plane allocation failed", __FILE__, __LINE__);
-            }
-            host_plane.encoding = shelf::weights::MatrixEncoding::Mxfp4;
-            host_plane.weight_scale_group = shelf::quantization::kMxfp4ScaleBlockK;
-            host_plane.preshuffled = true;
-            host_plane.codes_row_stride_bytes = w.codes_row_stride_bytes;
-            host_plane.scale_row_stride_bytes = w.scale_row_stride_bytes;
-            host_plane.storage_scale_stride_bytes = w.storage_scale_stride_bytes;
-            host_plane.codes_batch_stride_bytes = tc;
-            host_plane.scales_batch_stride_bytes = ts;
-            allocated = true;
-        } else if (tc != codes_batch || ts != scales_batch || tr != row_ref_stride) {
-            return Status::invalid_argument(
-                ("Qwen4Exp MXFP4 expert TP geometry differs inside one layer: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-        if (local < vram_experts) {
-            Status st = qwen4_copy_async(w.codes.data<std::uint8_t>() + local * tc,
-                                   native.codes.data(), static_cast<std::size_t>(tc), stream,
-                                   "Qwen4Exp MXFP4 expert TP codes upload");
-            if (!st.ok()) return st;
-            st = qwen4_copy_async(w.scales.data<std::uint8_t>() + local * ts,
-                            native.scales.data(), static_cast<std::size_t>(ts), stream,
-                            "Qwen4Exp MXFP4 expert TP scales upload");
-            if (!st.ok()) return st;
-            st = qwen4_copy_from_staging(w.row_ref.data<std::uint8_t>() + local * tr,
-                                   native.row_ref.data(), static_cast<std::size_t>(tr), stream,
-                                   "Qwen4Exp MXFP4 expert TP row_ref upload");
-            if (!st.ok()) return st;
-        } else {
-            if (!host_allocated) {
-                Status st = allocate_host();
-                if (!st.ok()) return st;
-            }
-            const std::uint32_t slot = local - vram_experts;
-            std::memcpy(host_codes + static_cast<std::size_t>(slot) * tc,
-                        native.codes.data(), static_cast<std::size_t>(tc));
-            std::memcpy(host_scales + static_cast<std::size_t>(slot) * ts,
-                        native.scales.data(), static_cast<std::size_t>(ts));
-            std::memcpy(host_row_ref + static_cast<std::size_t>(slot) * tr,
-                        native.row_ref.data(), static_cast<std::size_t>(tr));
-        }
-    }
-    if (host_experts != 0u && !host_allocated) {
-        Status st = allocate_host();
-        if (!st.ok()) return st;
-    }
-    shelf::weights::apply_default_compute_spec(w);
-    shelf::weights::apply_default_compute_spec(host_plane);
-    return w;
-}
-
 Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
                                         const std::string& prefix,
                                         const char* projection,
@@ -742,230 +154,79 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
                                         MatrixWeight& host_plane,
                                         std::uint32_t tp_size,
                                         std::uint32_t tp_rank) {
-    if (tp_size > 1u) {
-        return load_expert_matrix_tp(reader, prefix, projection, local_experts, expert_begin,
-                                     k, n, host_experts, host_arena, arena, stream,
-                                     host_plane, tp_size, tp_rank);
+    if (tp_size == 0u || tp_rank >= tp_size) {
+        return Status::invalid_argument("Qwen4Exp expert TP size / rank is invalid",
+                                        __FILE__, __LINE__);
     }
-    host_plane = MatrixWeight{};
-    host_plane.experts = 0u;
-    host_plane.rows = n;
-    host_plane.cols = k;
-    host_plane.k_padded = k;
-    const std::string first_name =
-        prefix + "mlp.experts." + std::to_string(expert_begin) + "." + projection + ".weight";
-    auto first = reader.resolve(first_name);
-    if (!first.ok()) return first.status();
-    const qqb::QuantizedTensorView& view = first.value();
-    if (view.encoding == qqm::QuantizedEncoding::Mxfp4) {
-        return load_mxfp4_expert_matrix(reader, prefix, projection, local_experts,
-                                        expert_begin, n, k, host_experts, host_arena,
-                                        arena, stream, host_plane);
-    }
-    if (view.encoding != qqm::QuantizedEncoding::Exl3) {
-        return Status::unsupported(
-            ("Qwen4Exp routed expert is not EXL3 or MXFP4: " + first_name).c_str(),
-            __FILE__, __LINE__);
-    }
-    if (view.logical_shape.size() != 2 ||
-        static_cast<std::uint32_t>(view.logical_shape[0]) != n ||
-        static_cast<std::uint32_t>(view.logical_shape[1]) != k ||
-        static_cast<std::uint32_t>(view.k_padded) != k) {
-        return Status::invalid_argument(
-            ("Qwen4Exp expert logical shape differs from the config: " + first_name).c_str(),
-            __FILE__, __LINE__);
-    }
-    if (host_experts == 0u) {
-        std::vector<std::string> names;
-        names.reserve(local_experts);
-        for (uint32_t e = 0; e < local_experts; ++e)
-            names.push_back(prefix + "mlp.experts." + std::to_string(expert_begin + e) + "." + projection + ".weight");
-        return shelf::weights::load_exl3_expert_plane(reader, names, n, k, arena, stream);
-    }
-    const std::uint32_t ka = view.exl3_ka;
-    const bool half = view.exl3_half;
-    if (ka < 1u || ka > 8u || (half && (ka < 2u || ka > 4u))) {
-        return Status::invalid_argument(
-            ("Qwen4Exp expert bit rate is invalid: " + first_name).c_str(), __FILE__,
-            __LINE__);
-    }
-    if ((k % 128u) != 0u || (n % 128u) != 0u) {
-        return Status::invalid_argument(
-            ("Qwen4Exp expert shape is not 128-aligned: " + first_name).c_str(), __FILE__,
-            __LINE__);
-    }
-    const std::uint32_t words = 16u * ka + (half ? 8u : 0u);
-    const std::uint64_t trellis_bytes =
-        static_cast<std::uint64_t>(k / 16u) * (n / 16u) * words * 2u;
-    const std::uint64_t suh_bytes = static_cast<std::uint64_t>(k) * 2u;
-    const std::uint64_t svh_bytes = static_cast<std::uint64_t>(n) * 2u;
     if (host_experts >= local_experts) {
         return Status::invalid_argument(
-            "Qwen4Exp EXL3 expert split leaves no VRAM expert", __FILE__, __LINE__);
+            "Qwen4Exp expert split leaves no VRAM expert", __FILE__, __LINE__);
     }
-    const std::uint32_t vram_experts = local_experts - host_experts;
+    const bool split_k = std::strcmp(projection, "down_proj") == 0;
+    const std::uint32_t split = split_k ? k : n;
+    if (tp_size > 1u && (split == 0u || (split % tp_size) != 0u)) {
+        return Status::unsupported(
+            "Qwen4Exp expert TP requires split dimension divisible by tp_size",
+            __FILE__, __LINE__);
+    }
+    const std::uint32_t local_n = (tp_size > 1u && !split_k) ? (n / tp_size) : n;
+    const std::uint32_t local_k = (tp_size > 1u && split_k) ? (k / tp_size) : k;
 
-    MatrixWeight w;
-    w.encoding = shelf::weights::MatrixEncoding::Exl3;
-    w.rows = n;
-    w.cols = k;
-    w.k_padded = k;
-    w.experts = vram_experts;
-    w.exl3_ka = ka;
-    w.exl3_half = half;
-    w.preshuffled = false;
-    w.codes_row_stride_bytes =
-        static_cast<std::uint32_t>((static_cast<std::uint64_t>(n) / 16u) * words * 2u);
-    w.codes_batch_stride_bytes = trellis_bytes;
-    w.exl3_suh_batch_stride_bytes = suh_bytes;
-    w.exl3_svh_batch_stride_bytes = svh_bytes;
-    w.exl3_marker_batch_stride_bytes = 4u;
+    host_plane = MatrixWeight{};
+    host_plane.experts = 0u;
+    host_plane.rows = local_n;
+    host_plane.cols = local_k;
+    host_plane.k_padded = local_k;
 
-    host_plane.encoding = shelf::weights::MatrixEncoding::Exl3;
-    host_plane.experts = host_experts;
-    host_plane.exl3_ka = ka;
-    host_plane.exl3_half = half;
-    host_plane.codes_row_stride_bytes = w.codes_row_stride_bytes;
-    host_plane.codes_batch_stride_bytes = trellis_bytes;
-    host_plane.exl3_suh_batch_stride_bytes = suh_bytes;
-    host_plane.exl3_svh_batch_stride_bytes = svh_bytes;
-    host_plane.exl3_marker_batch_stride_bytes = 4u;
-
-    w.codes = qwen4_alloc_u8(trellis_bytes * vram_experts,
-                       {vram_experts, static_cast<std::size_t>(trellis_bytes)},
-                       {static_cast<std::size_t>(trellis_bytes), 1u}, arena);
-    if (w.codes.ndim() == 0) {
-        return Status::insufficient_memory(
-            "Qwen4Exp expert trellis plane allocation failed", __FILE__, __LINE__);
-    }
-    w.exl3_suh = qwen4_alloc_u16(suh_bytes * vram_experts, {vram_experts, k}, {k, 1u}, arena);
-    if (w.exl3_suh.ndim() == 0) {
-        return Status::insufficient_memory(
-            "Qwen4Exp expert suh plane allocation failed", __FILE__, __LINE__);
-    }
-    w.exl3_svh = qwen4_alloc_u16(svh_bytes * vram_experts, {vram_experts, n}, {n, 1u}, arena);
-    if (w.exl3_svh.ndim() == 0) {
-        return Status::insufficient_memory(
-            "Qwen4Exp expert svh plane allocation failed", __FILE__, __LINE__);
-    }
-    w.exl3_marker = qwen4_alloc_u8(4u * vram_experts, {vram_experts, 4u}, {4u, 1u}, arena);
-    if (w.exl3_marker.ndim() == 0) {
-        return Status::insufficient_memory(
-            "Qwen4Exp expert marker plane allocation failed", __FILE__, __LINE__);
-    }
     const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
-    const bool hybrid = host_experts && cpu_mode && std::strcmp(cpu_mode, "1") == 0;
-    if (hybrid && ((ka != 3 && ka != 4) || half))
-        return Status::unsupported("CPU MoE requires 3 or 4 bit mul24", __FILE__, __LINE__);
-    w.cpu_moe_nmajor = host_plane.cpu_moe_nmajor = hybrid;
-    std::vector<std::uint16_t> reordered(hybrid ? trellis_bytes / 2 : 0);
-    host_plane.host_exl3_marker = w.exl3_marker.data<void>();
+    const bool cpu_enabled = shelf::core::process_runtime_tuning().moe_cpu ||
+        (cpu_mode != nullptr && std::strcmp(cpu_mode, "1") == 0);
+    const bool hybrid = host_experts != 0u && cpu_enabled;
 
-    std::uint8_t* host_trellis = nullptr;
-    std::uint8_t* host_suh = nullptr;
-    std::uint8_t* host_svh = nullptr;
-    bool host_allocated = false;
-    auto allocate_host_planes = [&]() -> Status {
-        if (host_experts == 0u) return Status::make_ok();
-        void* trellis = nullptr;
-        void* suh_ptr = nullptr;
-        void* svh_ptr = nullptr;
-        Status st = host_arena.allocate(
-            static_cast<std::size_t>(trellis_bytes * host_experts), &trellis, hybrid);
-        if (!st.ok()) return st;
-        st = host_arena.allocate(static_cast<std::size_t>(suh_bytes * host_experts), &suh_ptr, hybrid);
-        if (!st.ok()) return st;
-        st = host_arena.allocate(static_cast<std::size_t>(svh_bytes * host_experts), &svh_ptr, hybrid);
-        if (!st.ok()) return st;
-        host_trellis = static_cast<std::uint8_t*>(trellis);
-        host_suh = static_cast<std::uint8_t*>(suh_ptr);
-        host_svh = static_cast<std::uint8_t*>(svh_ptr);
-        host_plane.host_resident = true;
-        host_plane.host_codes = host_trellis;
-        host_plane.host_scales = host_suh;
-        host_plane.host_row_ref = host_svh;
-        host_allocated = true;
-        return Status::make_ok();
-    };
-
+    shelf::weights::ExpertGroupLoadRequest req;
+    req.per_expert_names.reserve(local_experts);
     for (std::uint32_t local = 0; local < local_experts; ++local) {
-        const std::uint32_t expert = expert_begin + local;
-        const std::string name =
-            prefix + "mlp.experts." + std::to_string(expert) + "." + projection + ".weight";
-        auto resolved = reader.resolve(name);
-        if (!resolved.ok()) return resolved.status();
-        const qqb::QuantizedTensorView& value = resolved.value();
-        if (value.encoding != qqm::QuantizedEncoding::Exl3 || value.exl3_ka != ka ||
-            value.exl3_half != half) {
-            return Status::invalid_argument(
-                ("Qwen4Exp expert encoding differs inside one layer: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-        if (value.marker.size != 4u || value.marker.data == nullptr) {
-            return Status::invalid_argument(
-                ("Qwen4Exp expert marker must be 4 bytes: " + name).c_str(), __FILE__,
-                __LINE__);
-        }
-        std::uint32_t expert_multiplier = 0;
-        std::memcpy(&expert_multiplier, value.marker.data, sizeof(expert_multiplier));
-        if (expert_multiplier != shelf::quantization::exl3::kExl3Mul24Multiplier) {
-            return Status::unsupported(
-                ("Qwen4Exp expert codebook is not mul24: " + name).c_str(), __FILE__, __LINE__);
-        }
-        if (value.codes.size != trellis_bytes || value.suh.size != suh_bytes ||
-            value.svh.size != svh_bytes || value.marker.size != 4u) {
-            return Status::invalid_argument(
-                ("Qwen4Exp expert payload size differs from the geometry: " + name).c_str(),
-                __FILE__, __LINE__);
-        }
-        auto tiles = [&](void* dst) {
-            shelf::quantization::exl3::exl3_tiles_to_nmajor(
-                reinterpret_cast<const std::uint16_t*>(value.codes.data), k / 16,
-                n / 16, ka, static_cast<std::uint16_t*>(dst), 1);
-        };
-        if (local < vram_experts) {
-            if (hybrid) tiles(reordered.data());
-            Status st = hybrid ? qwen4_copy_from_staging(w.codes.data<std::uint8_t>() + local * trellis_bytes,
-                                   reordered.data(), trellis_bytes, stream, "N-major expert upload")
-                               : qwen4_copy_async(w.codes.data<std::uint8_t>() + local * trellis_bytes,
-                                   value.codes.data, static_cast<std::size_t>(trellis_bytes),
-                                   stream, "Qwen4Exp expert trellis upload");
-            if (!st.ok()) return st;
-            st = qwen4_copy_async(w.exl3_suh.data<std::uint16_t>() + static_cast<std::size_t>(local) * k,
-                            value.suh.data, static_cast<std::size_t>(suh_bytes), stream,
-                            "Qwen4Exp expert suh upload");
-            if (!st.ok()) return st;
-            st = qwen4_copy_async(w.exl3_svh.data<std::uint16_t>() + static_cast<std::size_t>(local) * n,
-                            value.svh.data, static_cast<std::size_t>(svh_bytes), stream,
-                            "Qwen4Exp expert svh upload");
-            if (!st.ok()) return st;
-            st = qwen4_copy_async(w.exl3_marker.data<std::uint8_t>() +
-                                static_cast<std::size_t>(local) * 4u,
-                            value.marker.data, 4u, stream, "Qwen4Exp expert marker upload");
-            if (!st.ok()) return st;
-        } else {
-            if (!host_allocated) {
-                Status st = allocate_host_planes();
-                if (!st.ok()) return st;
-            }
-            const std::uint32_t slot = local - vram_experts;
-            if (hybrid) tiles(host_trellis + slot * trellis_bytes);
-            else std::memcpy(host_trellis + static_cast<std::size_t>(slot) * trellis_bytes,
-                        value.codes.data, static_cast<std::size_t>(trellis_bytes));
-            std::memcpy(host_suh + static_cast<std::size_t>(slot) * suh_bytes, value.suh.data,
-                        static_cast<std::size_t>(suh_bytes));
-            std::memcpy(host_svh + static_cast<std::size_t>(slot) * svh_bytes, value.svh.data,
-                        static_cast<std::size_t>(svh_bytes));
+        req.per_expert_names.push_back(
+            prefix + "mlp.experts." + std::to_string(expert_begin + local) + "." +
+            projection + ".weight");
+    }
+    req.expert_count = local_experts;
+    req.vram_expert_count = local_experts - host_experts;
+    if (tp_size > 1u) {
+        req.tp_shard.axis = split_k ? shelf::weights::PartitionAxis::RowParallel
+                                    : shelf::weights::PartitionAxis::ColParallel;
+        req.tp_shard.rank = tp_rank;
+        req.tp_shard.world_size = tp_size;
+    }
+    if (hybrid) {
+        req.vram_policy.repack_cpu_moe_nmajor = true;
+        req.host_policy.primary = shelf::weights::ResidencyKind::CpuHostOnly;
+        req.host_policy.repack_cpu_moe_nmajor = true;
+    } else if (host_experts > 0u) {
+        req.host_policy.primary = shelf::weights::ResidencyKind::PinnedHostUnified;
+    }
+
+    auto loaded = shelf::weights::WeightStore::load_expert_group_from_reader(
+        reader, req, arena, &host_arena, stream);
+    if (!loaded.ok()) return loaded.status();
+    MatrixWeight w = std::move(loaded.value().vram_plane);
+    const auto fmt = w.format();
+    if (fmt != shelf::quantization::WeightFormat::Exl3Mul24 &&
+        fmt != shelf::quantization::WeightFormat::Mxfp4G32) {
+        return Status::unsupported(
+            "Qwen4Exp routed expert must be EXL3 or MXFP4", __FILE__, __LINE__);
+    }
+    if (w.rows != local_n || w.cols != local_k) {
+        return Status::invalid_argument(
+            "Qwen4Exp expert logical shape differs from config", __FILE__, __LINE__);
+    }
+    if (host_experts > 0u) {
+        if (loaded.value().cpu_plane.has_value()) {
+            host_plane = std::move(*loaded.value().cpu_plane);
+        } else if (loaded.value().host_plane.has_value()) {
+            host_plane = std::move(*loaded.value().host_plane);
         }
     }
-    if (host_experts != 0u && !host_allocated) {
-        Status st = allocate_host_planes();
-        if (!st.ok()) return st;
-    }
-    w.quant_spec = shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
-    w.compute_spec = shelf::quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
-    host_plane.quant_spec = w.quant_spec;
-    host_plane.compute_spec = w.compute_spec;
     return w;
 }
 
@@ -1041,7 +302,8 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         options.ep_size == 0u ? 1u : options.ep_size;
     const std::uint32_t ep_rank = options.ep_rank;
     const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
-    const bool hybrid = cpu_mode && std::strcmp(cpu_mode, "1") == 0;
+    const bool hybrid = shelf::core::process_runtime_tuning().moe_cpu ||
+        (cpu_mode != nullptr && std::strcmp(cpu_mode, "1") == 0);
     if (hybrid && (options.tp_size != 1 || ep_size != 1 || options.stage.enabled))
         return Status::unsupported("CPU MoE requires single-device execution", __FILE__, __LINE__);
     if (hybrid && (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")
@@ -1323,8 +585,11 @@ Status expect_experts(const MatrixWeight& w, const MatrixWeight& host,
             __FILE__, __LINE__);
     }
     if (host.experts != 0u) {
+        const bool host_exl3 = host.encoding == shelf::weights::MatrixEncoding::Exl3;
+        const void* host_s = host_exl3 ? host.host_exl3_suh : host.host_scales;
+        const void* host_r = host_exl3 ? host.host_exl3_svh : host.host_row_ref;
         if (!host.host_resident || host.host_codes == nullptr ||
-            host.host_scales == nullptr || host.host_row_ref == nullptr ||
+            host_s == nullptr || host_r == nullptr ||
             host.experts != local_experts - w.experts || host.rows != rows ||
             host.cols != cols || host.k_padded != cols ||
             host.codes_row_stride_bytes != w.codes_row_stride_bytes ||

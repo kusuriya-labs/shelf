@@ -102,6 +102,91 @@ Result<PagedSequenceState> create_paged_sequence_state(
     return state;
 }
 
+Result<PagedSequenceState> create_paged_sequence_state(
+    SequenceSlotPool& seq_pool,
+    StatePoolSet& state_pools,
+    PagedKVPool& kv_pool,
+    uint32_t max_seq_len,
+    hipStream_t stream,
+    uint32_t ring_blocks) {
+    uint32_t page_tokens = kv_pool.page_tokens();
+    if (page_tokens == 0) {
+        return Status::invalid_argument("page_tokens must be > 0", __FILE__, __LINE__);
+    }
+    if (ring_blocks != 0u && kv_pool.sink_slots() != 0u) {
+        return Status::unsupported("RotG4 Sink-16 requires non-ring KV pages", __FILE__, __LINE__);
+    }
+    uint32_t required_blocks = (max_seq_len + page_tokens - 1) / page_tokens;
+    uint32_t max_blocks_per_seq = seq_pool.max_blocks_per_sequence();
+    if (required_blocks > max_blocks_per_seq) {
+        return Status::invalid_argument("required_blocks exceeds max_blocks_per_sequence", __FILE__, __LINE__);
+    }
+    auto handle_result = seq_pool.allocate_handle();
+    if (!handle_result.ok()) return handle_result.status();
+    const ::shelf::runtime::RequestHandle handle = handle_result.value();
+    auto clear_st = seq_pool.clear_slot(handle.slot, stream);
+    if (!clear_st.ok()) {
+        (void)seq_pool.release_handle(handle);
+        return clear_st;
+    }
+    PagedSequenceState state;
+    state.slot = handle.slot;
+    state.generation = handle.generation;
+    state.position = 0;
+    state.max_seq_len = max_seq_len;
+    state.max_blocks_ = max_blocks_per_seq;
+    state.kv_pool_ = &kv_pool;
+    state.seq_pool_ = &seq_pool;
+    state.state_pools_ = &state_pools;
+    if (auto* gdn_iface = state_pools.find(kStateIdGdn); gdn_iface != nullptr) {
+        state.recurrent_pool_ = static_cast<GdnStatePool*>(gdn_iface->raw_pool_ptr());
+    }
+    state.poisoned_ = false;
+    state.block_table.reserve(max_blocks_per_seq);
+    auto init_result = state_pools.initialize_all(state.slot, stream);
+    if (!init_result.ok()) {
+        (void)seq_pool.release_handle(handle);
+        return init_result;
+    }
+    if (ring_blocks != 0u) {
+        if (ring_blocks > max_blocks_per_seq) ring_blocks = max_blocks_per_seq;
+        state.ring_blocks_ = ring_blocks;
+        if (ring_blocks > kv_pool.num_pages()) {
+            (void)state_pools.release_all(state.slot, stream);
+            (void)seq_pool.release_handle(handle);
+            return Status::invalid_argument("ring_blocks exceeds the KV pool", __FILE__, __LINE__);
+        }
+        std::vector<PageId> ring;
+        ring.reserve(ring_blocks);
+        Status acquire = Status::make_ok();
+        for (uint32_t i = 0; i < ring_blocks; ++i) {
+            auto page = kv_pool.allocate();
+            if (!page.ok()) { acquire = page.status(); break; }
+            ring.push_back(page.value());
+        }
+        if (!acquire.ok()) {
+            for (PageId page : ring) (void)kv_pool.release(page);
+            (void)state_pools.release_all(state.slot, stream);
+            (void)seq_pool.release_handle(handle);
+            return acquire;
+        }
+        state.block_table.resize(max_blocks_per_seq);
+        for (uint32_t i = 0; i < max_blocks_per_seq; ++i) state.block_table[i] = ring[i % ring_blocks];
+        auto device_table = seq_pool.device_block_table(state.slot);
+        const hipError_t err = hipMemcpyAsync(
+            device_table.data<uint32_t>(), state.block_table.data(),
+            static_cast<std::size_t>(max_blocks_per_seq) * sizeof(uint32_t),
+            hipMemcpyHostToDevice, stream);
+        if (err != hipSuccess) {
+            for (PageId page : ring) (void)kv_pool.release(page);
+            (void)state_pools.release_all(state.slot, stream);
+            (void)seq_pool.release_handle(handle);
+            return Status::hip_error("ring block table upload", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    }
+    return state;
+}
+
 Status release_paged_sequence_state(PagedSequenceState& seq, hipStream_t stream) {
     if (!seq.is_allocated()) {
         return Status::invalid_argument("sequence state is not allocated", __FILE__, __LINE__);
@@ -140,9 +225,13 @@ Status release_paged_sequence_state(PagedSequenceState& seq, hipStream_t stream)
     if (!release_pages.ok()) return release_pages;
 
     seq.block_table.clear();
-    if (seq.recurrent_pool_) {
-        auto st = seq.recurrent_pool_->release(seq.slot);
-        if (!st.ok()) return st;
+    if (seq.state_pools_ != nullptr) {
+        auto release_all = seq.state_pools_->release_all(seq.slot, stream);
+        if (!release_all.ok()) return release_all;
+        seq.state_pools_ = nullptr;
+    } else if (seq.recurrent_pool_ != nullptr) {
+        auto release_recurrent = seq.recurrent_pool_->release(seq.slot);
+        if (!release_recurrent.ok()) return release_recurrent;
         seq.recurrent_pool_ = nullptr;
     }
 
@@ -157,6 +246,7 @@ Status release_paged_sequence_state(PagedSequenceState& seq, hipStream_t stream)
     seq.kv_pool_ = nullptr;
     seq.seq_pool_ = nullptr;
     seq.recurrent_pool_ = nullptr;
+    seq.state_pools_ = nullptr;
     seq.max_blocks_ = 0;
     seq.ring_blocks_ = 0;
 
@@ -501,6 +591,7 @@ void runtime_install_sequence_state(
     dst.kv_pool_ = std::exchange(src.kv_pool_, nullptr);
     dst.seq_pool_ = std::exchange(src.seq_pool_, nullptr);
     dst.recurrent_pool_ = std::exchange(src.recurrent_pool_, nullptr);
+    dst.state_pools_ = std::exchange(src.state_pools_, nullptr);
     dst.max_blocks_ = std::exchange(src.max_blocks_, 0);
     dst.ring_blocks_ = std::exchange(src.ring_blocks_, 0);
     dst.poisoned_ = std::exchange(src.poisoned_, false);

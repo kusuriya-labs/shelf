@@ -654,14 +654,8 @@ MtpGdnRankState rank0_state_view(const MtpDrafter& drafter) {
     state.commit_request_host = drafter.commit_request_host;
     state.gdn_key_heads = drafter.gdn_key_heads;
     state.target = drafter.target_executor;
-    state.qsa_partial_history = drafter.qsa_partial_history;
-    state.qsa_count_history = drafter.qsa_count_history;
-    state.qsa_partial_state_stride = drafter.qsa_partial_state_stride;
-    state.qsa_count_state_stride = drafter.qsa_count_state_stride;
-    state.qsa_history_rows = drafter.qsa_history_rows;
-    state.ple_conv_history = drafter.ple_conv_history;
-    state.ple_conv_state_stride = drafter.ple_conv_state_stride;
-    state.ple_conv_history_rows = drafter.ple_conv_history_rows;
+    state.spec_pools = drafter.spec_pools;
+    state.spec_state = drafter.spec_state;
     return state;
 }
 
@@ -680,14 +674,8 @@ ExecuteBatchOptions verify_options_for(const MtpGdnRankState& state, uint32_t ro
         state.compact_delta, state.compact_k, state.compact_a,
         state.compact_delta_layer_stride, state.compact_k_layer_stride,
         state.compact_a_layer_stride, 1u);
-    view.qsa_history.partial = state.qsa_partial_history;
-    view.qsa_history.counts = state.qsa_count_history;
-    view.qsa_history.rows = state.qsa_history_rows;
-    view.qsa_history.partial_state_stride = state.qsa_partial_state_stride;
-    view.qsa_history.count_state_stride = state.qsa_count_state_stride;
-    view.ple_history.store = state.ple_conv_history;
-    view.ple_history.rows = state.ple_conv_history_rows;
-    view.ple_history.state_stride = state.ple_conv_state_stride;
+    view.qsa_history = state.spec_state.qsa;
+    view.ple_history = state.spec_state.ple;
     return make_verify_options(view, true);
 }
 
@@ -740,81 +728,23 @@ Result<BatchExecutionOutput> run_target(MtpDrafter& drafter,
     return execute_batch(target, batch, stream);
 }
 
-Status allocate_qsa_history(Executor* target, gpu::GpuArena& arena, uint32_t rows,
-                           bf16_t*& partial, std::uint32_t*& counts,
-                           std::uint64_t& partial_state_stride,
-                           std::uint64_t& count_state_stride) {
-    if (target == nullptr || target->qsa_state_pool == nullptr || rows == 0u) {
-        return Status::make_ok();
+::shelf::state::SpecStatePools make_spec_pools(Executor* target) noexcept {
+    ::shelf::state::SpecStatePools pools{};
+    if (target != nullptr) {
+        pools.qsa = target->qsa_state_pool.get();
+        pools.ple = target->ple_conv_state_pool.get();
     }
-    const auto view = target->qsa_state_pool->device_view();
-    if (view.num_qsa_states == 0u || view.compress_ratio == 0u || view.head_dim == 0u) {
-        return Status::make_ok();
-    }
-    partial_state_stride =
-        static_cast<std::uint64_t>(rows) * view.compress_ratio * view.head_dim;
-    count_state_stride = static_cast<std::uint64_t>(rows) * 2u;
-    const std::size_t partial_bytes = static_cast<std::size_t>(view.num_qsa_states) *
-        partial_state_stride * sizeof(bf16_t);
-    const std::size_t count_bytes = static_cast<std::size_t>(view.num_qsa_states) *
-        count_state_stride * sizeof(std::uint32_t);
-    auto pv = arena.allocate_aligned(partial_bytes, 256u);
-    if (!pv.ok()) return pv.status();
-    partial = static_cast<bf16_t*>(pv.release().data());
-    auto cv = arena.allocate_aligned(count_bytes, 256u);
-    if (!cv.ok()) return cv.status();
-    counts = static_cast<std::uint32_t*>(cv.release().data());
-    return Status::make_ok();
+    return pools;
 }
 
-Status restore_rank_qsa(const MtpGdnRankState& state, SequenceSlotId slot, uint32_t row) {
-    if (state.target == nullptr || state.target->qsa_state_pool == nullptr ||
-        state.qsa_partial_history == nullptr || state.qsa_count_history == nullptr) {
+Status restore_rank_spec_state(const MtpGdnRankState& state, SequenceSlotId slot, uint32_t row) {
+    if (state.spec_pools.qsa == nullptr && state.spec_pools.ple == nullptr) {
         return Status::make_ok();
     }
-    ::shelf::execution::QsaSpecHistoryDeviceView view;
-    view.partial = state.qsa_partial_history;
-    view.counts = state.qsa_count_history;
-    view.rows = state.qsa_history_rows;
-    view.partial_state_stride = state.qsa_partial_state_stride;
-    view.count_state_stride = state.qsa_count_state_stride;
     auto scope = shelf::gpu::ScopedDevice::create(state.device);
     if (!scope.ok()) return scope.status();
-    return restore_qsa_spec_state(*state.target->qsa_state_pool, slot, view, row,
-                                  state.stream);
-}
-
-Status allocate_ple_conv_history(Executor* target, gpu::GpuArena& arena, uint32_t rows,
-                                bf16_t*& store, std::uint64_t& state_stride) {
-    if (target == nullptr || target->ple_conv_state_pool == nullptr || rows == 0u) {
-        return Status::make_ok();
-    }
-    const auto view = target->ple_conv_state_pool->device_view();
-    if (view.channels == 0u || view.history_stride == 0u) return Status::make_ok();
-    const std::size_t history_elems = static_cast<std::size_t>(view.history_stride) *
-                                      ::shelf::kernel::kPleConvHistory;
-    state_stride = static_cast<std::uint64_t>(rows) * history_elems;
-    const std::size_t bytes = static_cast<std::size_t>(
-        target->ple_conv_state_pool->num_ple_states()) * state_stride * sizeof(bf16_t);
-    auto view_alloc = arena.allocate_aligned(bytes, 256u);
-    if (!view_alloc.ok()) return view_alloc.status();
-    store = static_cast<bf16_t*>(view_alloc.release().data());
-    return Status::make_ok();
-}
-
-Status restore_rank_ple(const MtpGdnRankState& state, SequenceSlotId slot, uint32_t row) {
-    if (state.target == nullptr || state.target->ple_conv_state_pool == nullptr ||
-        state.ple_conv_history == nullptr) {
-        return Status::make_ok();
-    }
-    ::shelf::execution::PleConvSpecHistoryDeviceView view;
-    view.store = state.ple_conv_history;
-    view.rows = state.ple_conv_history_rows;
-    view.state_stride = state.ple_conv_state_stride;
-    auto scope = shelf::gpu::ScopedDevice::create(state.device);
-    if (!scope.ok()) return scope.status();
-    return restore_ple_conv_spec_state(*state.target->ple_conv_state_pool, slot, view,
-                                       row, state.stream);
+    return ::shelf::state::restore_spec_state(state.spec_pools, slot, state.spec_state,
+                                              row, state.stream);
 }
 
 std::size_t mtp_draft_gdn_pool_bytes(const MtpDraftGeometry& geometry,
@@ -1139,18 +1069,12 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
         drafter->hidden_cache = tensor.release();
     }
 
+    drafter->spec_pools = make_spec_pools(target);
     if (options.allocate_spec_buffers) {
-        Status qsa = allocate_qsa_history(
-            target, arena, options.num_drafts + 1u, drafter->qsa_partial_history,
-            drafter->qsa_count_history, drafter->qsa_partial_state_stride,
-            drafter->qsa_count_state_stride);
-        if (!qsa.ok()) return fail_with_sequence(qsa);
-        drafter->qsa_history_rows = options.num_drafts + 1u;
-        Status ple = allocate_ple_conv_history(
-            target, arena, options.num_drafts + 1u, drafter->ple_conv_history,
-            drafter->ple_conv_state_stride);
-        if (!ple.ok()) return fail_with_sequence(ple);
-        drafter->ple_conv_history_rows = options.num_drafts + 1u;
+        auto spec_st = ::shelf::state::create_spec_state_history(
+            arena, drafter->spec_pools, options.num_drafts + 1u, false);
+        if (!spec_st.ok()) return fail_with_sequence(spec_st.status());
+        drafter->spec_state = spec_st.release();
     }
 
     const GdnStatePoolDeviceView pool = target_gdn_pool.device_view();
@@ -1225,18 +1149,12 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_drafter(
             state.stream = binding.stream;
             state.device = binding.device;
             state.target = binding.executor;
+            state.spec_pools = make_spec_pools(binding.executor);
             if (options.allocate_spec_buffers) {
-                Status qsa = allocate_qsa_history(
-                    binding.executor, *binding.arena, options.num_drafts + 1u,
-                    state.qsa_partial_history, state.qsa_count_history,
-                    state.qsa_partial_state_stride, state.qsa_count_state_stride);
-                if (!qsa.ok()) return fail_with_sequence(qsa);
-                state.qsa_history_rows = options.num_drafts + 1u;
-                Status ple = allocate_ple_conv_history(
-                    binding.executor, *binding.arena, options.num_drafts + 1u,
-                    state.ple_conv_history, state.ple_conv_state_stride);
-                if (!ple.ok()) return fail_with_sequence(ple);
-                state.ple_conv_history_rows = options.num_drafts + 1u;
+                auto spec_st = ::shelf::state::create_spec_state_history(
+                    *binding.arena, state.spec_pools, options.num_drafts + 1u, false);
+                if (!spec_st.ok()) return fail_with_sequence(spec_st.status());
+                state.spec_state = spec_st.release();
             }
             const auto pool = binding.pool->device_view();
             if (!options.allocate_spec_buffers) {
@@ -1320,12 +1238,8 @@ Status mtp_drafter_shutdown(MtpDrafter& drafter, hipStream_t stream) noexcept {
     drafter.commit_request = nullptr;
     drafter.draft_proposals_device = nullptr;
     drafter.draft_step_tokens_device = nullptr;
-    drafter.qsa_partial_history = nullptr;
-    drafter.qsa_count_history = nullptr;
-    drafter.qsa_history_rows = 0u;
-    drafter.ple_conv_history = nullptr;
-    drafter.ple_conv_state_stride = 0u;
-    drafter.ple_conv_history_rows = 0u;
+    drafter.spec_pools = {};
+    drafter.spec_state = {};
     drafter.initialized = false;
     return first_error;
 }
@@ -1677,12 +1591,9 @@ Result<MtpIterationOutput> accept_verified(
                                                     row_base + accepted_drafts, state.stream);
                 if (!conv.ok()) return conv;
             }
-            Status qsa = restore_rank_qsa(log_ranks[ri], sequence.slot,
-                                          row_base + accepted_drafts + 1u);
-            if (!qsa.ok()) return qsa;
-            Status ple = restore_rank_ple(log_ranks[ri], sequence.slot,
-                                          row_base + accepted_drafts + 1u);
-            if (!ple.ok()) return ple;
+            Status spec_st = restore_rank_spec_state(
+                log_ranks[ri], sequence.slot, row_base + accepted_drafts + 1u);
+            if (!spec_st.ok()) return spec_st;
         }
     }
     const auto restore_done = std::chrono::steady_clock::now();
@@ -2235,17 +2146,11 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         state.stream = rank_stream;
         state.device = device;
         state.target = executor;
-        Status qsa = allocate_qsa_history(
-            executor, rank_arena, spec_rows, state.qsa_partial_history,
-            state.qsa_count_history, state.qsa_partial_state_stride,
-            state.qsa_count_state_stride);
-        if (!qsa.ok()) return qsa;
-        state.qsa_history_rows = spec_rows;
-        Status ple = allocate_ple_conv_history(
-            executor, rank_arena, spec_rows, state.ple_conv_history,
-            state.ple_conv_state_stride);
-        if (!ple.ok()) return ple;
-        state.ple_conv_history_rows = spec_rows;
+        state.spec_pools = make_spec_pools(executor);
+        auto spec_st = ::shelf::state::create_spec_state_history(
+            rank_arena, state.spec_pools, spec_rows, false);
+        if (!spec_st.ok()) return spec_st.status();
+        state.spec_state = spec_st.release();
         auto history = create_gdn_spec_history(rank_arena, pool, spec_rows, false);
         if (!history.ok()) return history.status();
         state.history = history.release();
@@ -3087,14 +2992,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 rank.compact_delta, rank.compact_k, rank.compact_a,
                 rank.compact_delta_layer_stride, rank.compact_k_layer_stride,
                 rank.compact_a_layer_stride, 1u);
-            view.qsa_history.partial = rank.qsa_partial_history;
-            view.qsa_history.counts = rank.qsa_count_history;
-            view.qsa_history.rows = rank.qsa_history_rows;
-            view.qsa_history.partial_state_stride = rank.qsa_partial_state_stride;
-            view.qsa_history.count_state_stride = rank.qsa_count_state_stride;
-            view.ple_history.store = rank.ple_conv_history;
-            view.ple_history.rows = rank.ple_conv_history_rows;
-            view.ple_history.state_stride = rank.ple_conv_state_stride;
+            view.qsa_history = rank.spec_state.qsa;
+            view.ple_history = rank.spec_state.ple;
             options[r] = make_verify_options(view, true);
         }
         MtpDrafter& leader = *slots[chunk.front()].drafter;

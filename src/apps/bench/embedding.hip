@@ -164,8 +164,8 @@ bool build_env(Env& e, const Table& t, const std::string& pattern, uint32_t rows
     W ws{};
     ws.rows = e.vocab;
     ws.cols = e.hidden;
-    ws.encoding = 0;
-    ws.device_ptr = e.table_dev;
+    ws.format = ::shelf::quantization::WeightFormat::Bf16;
+    ws.payload.bf16.data = e.table_dev;
     if (hipMemcpy(e.wslot, &ws, sizeof(W), hipMemcpyHostToDevice) != hipSuccess) return false;
 
     V v{};

@@ -48,16 +48,16 @@ bool is_grouped_linear_kernel(KernelId k) noexcept {
 }
 
 bool weight_encoding_supported(const WeightSlot& w, uint32_t expected_rows, uint32_t expected_cols) noexcept {
-    const auto enc = static_cast<weights::MatrixEncoding>(w.encoding);
-    if (enc == weights::MatrixEncoding::Bf16) {
-        return w.device_ptr != nullptr && w.codes == nullptr && w.scales == nullptr &&
-               w.payload_dtype == ValueDType::BF16;
+    if (w.format == quantization::WeightFormat::Bf16) {
+        return w.payload.bf16.data != nullptr && w.payload_dtype == ValueDType::BF16;
     }
-    if (enc == weights::MatrixEncoding::Exl3) {
+    if (w.format == quantization::WeightFormat::Exl3Mul24) {
         if ((expected_rows & 127u) != 0u || (expected_cols & 127u) != 0u) return false;
-        if (w.codes == nullptr || w.exl3_suh == nullptr || w.exl3_svh == nullptr) return false;
-        if (w.exl3_ka == 0u) return !w.exl3_half && w.compute_codes != nullptr;
-        const uint32_t rate_x2 = 2u * w.exl3_ka + static_cast<uint32_t>(w.exl3_half);
+        if (w.payload.exl3.codes == nullptr || w.payload.exl3.suh == nullptr ||
+            w.payload.exl3.svh == nullptr) return false;
+        if (w.payload.exl3.ka == 0u)
+            return !w.payload.exl3.half_rate && w.payload.exl3.rate_blocks != nullptr;
+        const uint32_t rate_x2 = 2u * w.payload.exl3.ka + static_cast<uint32_t>(w.payload.exl3.half_rate);
         return rate_x2 >= 2u && rate_x2 <= 16u;
     }
     return false;
@@ -72,21 +72,23 @@ bool weight_supported_dense(const WeightSlot& w, uint32_t expected_rows, uint32_
 bool weight_supported_hc(const WeightSlot& w, uint32_t expected_rows, uint32_t expected_cols) noexcept {
     if (w.rows != expected_rows || w.cols != expected_cols) return false;
     if (w.output_col_offset != 0u || w.output_col_total != 0u) return false;
-    if (static_cast<weights::MatrixEncoding>(w.encoding) == weights::MatrixEncoding::Int8W32) {
+    if (w.format == quantization::WeightFormat::Int8W32) {
         const uint32_t expected_scale_stride = (expected_cols >> 5u) * 2u;
-        return w.device_ptr == nullptr && w.codes != nullptr && w.scales != nullptr &&
+        return w.payload.block.codes != nullptr && w.payload.block.scales != nullptr &&
                w.k_padded == expected_cols && (expected_cols & 31u) == 0u &&
-               (w.weight_scale_group == 0u || w.weight_scale_group == 32u) &&
-               (w.codes_row_stride_bytes == 0u || w.codes_row_stride_bytes == expected_cols) &&
-               (w.scale_row_stride_bytes == 0u || w.scale_row_stride_bytes == expected_scale_stride);
+               (w.payload.block.weight_scale_group == 0u ||
+                w.payload.block.weight_scale_group == 32u) &&
+               (w.payload.block.codes_row_stride_bytes == 0u ||
+                w.payload.block.codes_row_stride_bytes == expected_cols) &&
+               (w.payload.block.scale_row_stride_bytes == 0u ||
+                w.payload.block.scale_row_stride_bytes == expected_scale_stride);
     }
     return weight_encoding_supported(w, expected_rows, expected_cols);
 }
 
 bool weight_supported_bf16_only(const WeightSlot& w, uint32_t expected_rows, uint32_t expected_cols) noexcept {
-    return static_cast<weights::MatrixEncoding>(w.encoding) == weights::MatrixEncoding::Bf16 &&
-           w.payload_dtype == ValueDType::BF16 && w.device_ptr != nullptr &&
-           w.codes == nullptr && w.scales == nullptr &&
+    return w.format == quantization::WeightFormat::Bf16 &&
+           w.payload_dtype == ValueDType::BF16 && w.payload.bf16.data != nullptr &&
            w.rows == expected_rows && w.cols == expected_cols &&
            w.output_col_offset == 0u && w.output_col_total == 0u;
 }
@@ -110,31 +112,32 @@ bool device_buffer_has_bytes(const void* ptr, uint64_t required_bytes) noexcept 
 bool weight_supported_embed(const WeightSlot& w, uint32_t expected_cols) noexcept {
     if (w.rows == 0u || w.cols != expected_cols || w.experts != 1u ||
         w.vocab_sharded || w.vocab_offset != 0u ||
-        w.output_col_offset != 0u || w.output_col_total != 0u || w.preshuffled) {
+        w.output_col_offset != 0u || w.output_col_total != 0u) {
         return false;
     }
-    const auto enc = static_cast<weights::MatrixEncoding>(w.encoding);
-    if (enc == weights::MatrixEncoding::Bf16) {
+    if (w.format == quantization::WeightFormat::Bf16) {
         const uint64_t required_bytes =
             static_cast<uint64_t>(w.rows) * expected_cols * sizeof(uint16_t);
-        return w.payload_dtype == ValueDType::BF16 && w.device_ptr != nullptr &&
-               w.codes == nullptr && w.scales == nullptr &&
-               (w.bytes == 0u || w.bytes >= required_bytes) &&
-               device_buffer_has_bytes(w.device_ptr, required_bytes);
+        return w.payload_dtype == ValueDType::BF16 && w.payload.bf16.data != nullptr &&
+               (w.payload.bf16.bytes == 0u || w.payload.bf16.bytes >= required_bytes) &&
+               device_buffer_has_bytes(w.payload.bf16.data, required_bytes);
     }
-    if (enc == weights::MatrixEncoding::Int8W32) {
+    if (w.format == quantization::WeightFormat::Int8W32) {
         const uint64_t expected_scale_stride = static_cast<uint64_t>(expected_cols >> 5u) * 2u;
-        if (w.device_ptr != nullptr || w.codes == nullptr || w.scales == nullptr ||
-            w.k_padded != expected_cols ||
-            (w.weight_scale_group != 0u && w.weight_scale_group != 32u) ||
-            (w.codes_row_stride_bytes != 0u && w.codes_row_stride_bytes != expected_cols) ||
-            (w.scale_row_stride_bytes != 0u && w.scale_row_stride_bytes != expected_scale_stride)) {
+        if (w.payload.block.preshuffled || w.payload.block.codes == nullptr ||
+            w.payload.block.scales == nullptr || w.k_padded != expected_cols ||
+            (w.payload.block.weight_scale_group != 0u &&
+             w.payload.block.weight_scale_group != 32u) ||
+            (w.payload.block.codes_row_stride_bytes != 0u &&
+             w.payload.block.codes_row_stride_bytes != expected_cols) ||
+            (w.payload.block.scale_row_stride_bytes != 0u &&
+             w.payload.block.scale_row_stride_bytes != expected_scale_stride)) {
             return false;
         }
         const uint64_t codes_bytes = static_cast<uint64_t>(w.rows) * expected_cols;
         const uint64_t scales_bytes = static_cast<uint64_t>(w.rows) * expected_scale_stride;
-        return device_buffer_has_bytes(w.codes, codes_bytes) &&
-               device_buffer_has_bytes(w.scales, scales_bytes);
+        return device_buffer_has_bytes(w.payload.block.codes, codes_bytes) &&
+               device_buffer_has_bytes(w.payload.block.scales, scales_bytes);
     }
     return false;
 }
@@ -1346,41 +1349,46 @@ uint64_t compute_program_fingerprint(const Program& program, const HostExecution
             const auto& w = ctx.weights[i];
             mix(w.rows);
             mix(w.cols);
-            mix(reinterpret_cast<uintptr_t>(w.device_ptr));
-            mix(w.bytes);
             mix(w.k_padded);
-            mix(w.encoding);
-            mix(w.compute_spec);
-            mix(reinterpret_cast<uintptr_t>(w.codes));
-            mix(reinterpret_cast<uintptr_t>(w.scales));
-            mix(reinterpret_cast<uintptr_t>(w.row_ref));
-            mix(w.row_ref_exact ? 1u : 0u);
-            mix(w.storage_scale_stride_bytes);
-            mix(reinterpret_cast<uintptr_t>(w.compute_codes));
-            mix(reinterpret_cast<uintptr_t>(w.compute_scales_bf16));
-            mix(reinterpret_cast<uintptr_t>(w.exl3_suh));
-            mix(reinterpret_cast<uintptr_t>(w.exl3_svh));
-            mix(reinterpret_cast<uintptr_t>(w.exl3_marker));
-            mix(w.exl3_ka);
-            mix(static_cast<uint64_t>(w.exl3_half));
-            mix(w.codes_row_stride_bytes);
-            mix(w.scale_row_stride_bytes);
-            mix(w.weight_scale_group);
-            mix(w.preshuffled ? 1u : 0u);
-            mix(w.cpu_moe_nmajor ? 1u : 0u);
+            mix(static_cast<uint64_t>(w.format));
+            mix(static_cast<uint64_t>(w.compute));
+            mix(static_cast<uint64_t>(w.residency));
             mix(w.experts);
-            mix(w.codes_batch_stride_bytes);
-            mix(w.scales_batch_stride_bytes);
-            mix(w.exl3_suh_batch_stride_bytes);
-            mix(w.exl3_svh_batch_stride_bytes);
-            mix(w.exl3_marker_batch_stride_bytes);
             mix(w.output_col_offset);
             mix(w.output_col_total);
             mix(w.vocab_offset);
             mix(w.vocab_sharded ? 1u : 0u);
-            mix(w.plamo_exl3_split4 ? 1u : 0u);
-            mix(w.plamo_exl3_linear ? 1u : 0u);
+            mix(static_cast<uint64_t>(w.exl3_layout_flags));
             mix(static_cast<uint64_t>(w.payload_dtype));
+            if (w.format == quantization::WeightFormat::Bf16) {
+                mix(reinterpret_cast<uintptr_t>(w.payload.bf16.data));
+                mix(w.payload.bf16.bytes);
+            } else if (w.format == quantization::WeightFormat::Exl3Mul24) {
+                mix(reinterpret_cast<uintptr_t>(w.payload.exl3.codes));
+                mix(reinterpret_cast<uintptr_t>(w.payload.exl3.suh));
+                mix(reinterpret_cast<uintptr_t>(w.payload.exl3.svh));
+                mix(reinterpret_cast<uintptr_t>(w.payload.exl3.marker));
+                mix(reinterpret_cast<uintptr_t>(w.payload.exl3.rate_blocks));
+                mix(w.payload.exl3.ka);
+                mix(static_cast<uint64_t>(w.payload.exl3.half_rate));
+                mix(w.payload.exl3.cpu_nmajor ? 1u : 0u);
+                mix(w.payload.exl3.codes_batch_stride_bytes);
+                mix(w.payload.exl3.suh_batch_stride_bytes);
+                mix(w.payload.exl3.svh_batch_stride_bytes);
+                mix(w.payload.exl3.marker_batch_stride_bytes);
+            } else {
+                mix(reinterpret_cast<uintptr_t>(w.payload.block.codes));
+                mix(reinterpret_cast<uintptr_t>(w.payload.block.scales));
+                mix(reinterpret_cast<uintptr_t>(w.payload.block.row_ref));
+                mix(w.payload.block.row_ref_exact ? 1u : 0u);
+                mix(w.payload.block.preshuffled ? 1u : 0u);
+                mix(w.payload.block.weight_scale_group);
+                mix(w.payload.block.codes_row_stride_bytes);
+                mix(w.payload.block.scale_row_stride_bytes);
+                mix(w.payload.block.storage_scale_stride_bytes);
+                mix(w.payload.block.codes_batch_stride_bytes);
+                mix(w.payload.block.scales_batch_stride_bytes);
+            }
         }
     }
     if (ctx.host_parameters != nullptr) {
@@ -1425,7 +1433,7 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
     HostExecutionContext& ctx,
     const char*& fail_reason,
     size_t& fail_offset) {
-    if (ctx.qwen4_35b_cache == nullptr) {
+    if (ctx.custom_decode_cache == nullptr) {
         return Status::invalid_state("qwen4_35b cache handle missing", __FILE__, __LINE__);
     }
     int dev = 0;
@@ -1434,10 +1442,10 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
         return Status::hip_error("hipGetDevice", hipGetErrorString(dev_err), __FILE__, __LINE__);
     }
 
-    if (*ctx.qwen4_35b_cache == nullptr) {
-        *ctx.qwen4_35b_cache = new Qwen4_35bMegakernelCache{};
+    if (*ctx.custom_decode_cache == nullptr) {
+        *ctx.custom_decode_cache = new Qwen4_35bMegakernelCache{};
     }
-    Qwen4_35bMegakernelCache* cache = *ctx.qwen4_35b_cache;
+    Qwen4_35bMegakernelCache* cache = static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache);
     const uint64_t fp = compute_program_fingerprint(program, ctx);
     std::lock_guard<std::mutex> lock(cache->mu);
     for (const auto& cur_ptr : cache->entries) {
@@ -1586,6 +1594,10 @@ Status destroy_qwen4_35b_megakernel_cache(Qwen4_35bMegakernelCache* cache) noexc
     return st;
 }
 
+Status destroy_qwen4_35b_megakernel_cache_opaque(void* cache) noexcept {
+    return destroy_qwen4_35b_megakernel_cache(static_cast<Qwen4_35bMegakernelCache*>(cache));
+}
+
 uint64_t qwen4_35b_megakernel_program_fingerprint(
     const Program& program,
     const HostExecutionContext& ctx) noexcept {
@@ -1604,10 +1616,10 @@ bool qwen4_35b_megakernel_graph_compatible(
         !validate_program_plan_scratch(program, ctx).ok()) {
         return false;
     }
-    if (ctx.qwen4_35b_cache != nullptr && *ctx.qwen4_35b_cache != nullptr) {
+    if (ctx.custom_decode_cache != nullptr && *ctx.custom_decode_cache != nullptr) {
         int dev = 0;
         if (hipGetDevice(&dev) == hipSuccess) {
-            Qwen4_35bMegakernelCache* cache = *ctx.qwen4_35b_cache;
+            Qwen4_35bMegakernelCache* cache = static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache);
             std::lock_guard<std::mutex> lock(cache->mu);
             for (const auto& cur_ptr : cache->entries) {
                 const auto& cur = *cur_ptr;
@@ -1767,7 +1779,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     if (!qwen4_35b_megakernel_eligible(ctx)) {
         return miss("ineligible batch/env/kv");
     }
-    if (ctx.qwen4_35b_cache == nullptr) {
+    if (ctx.custom_decode_cache == nullptr) {
         return miss("missing qwen4_35b cache handle");
     }
     if (!ctx.weights || !ctx.device_weights || !ctx.host_parameters || !ctx.parameters ||
@@ -1845,7 +1857,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     const bool use_multi = is_verify || (ctx.actual_rows >= 2u);
     if (use_multi) {
         Status v_st = ensure_qwen4_35b_verify_allocs(
-            *ctx.qwen4_35b_cache, *entry, ctx.capturing_graph);
+            static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache), *entry, ctx.capturing_graph);
         if (!v_st.ok()) return v_st;
     }
 

@@ -58,11 +58,10 @@ rt::WeightSlot make_bf16_weight_slot(gpu::GpuArena& arena, uint32_t rows, uint32
     slot.rows = rows;
     slot.cols = cols;
     slot.k_padded = cols;
-    slot.encoding = static_cast<uint8_t>(shelf::weights::MatrixEncoding::Bf16);
-    slot.compute_spec =
-        static_cast<uint8_t>(shelf::quantization::ComputeSpecId::BF16_F32_BF16);
-    slot.device_ptr = view.value().data();
-    slot.bytes = bytes;
+    slot.format = shelf::quantization::WeightFormat::Bf16;
+    slot.compute = shelf::quantization::ComputePolicy::Bf16AccumF32;
+    slot.payload.bf16.data = view.value().data();
+    slot.payload.bf16.bytes = bytes;
     return slot;
 }
 

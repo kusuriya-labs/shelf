@@ -110,10 +110,9 @@ inline std::uint64_t tensor_bytes(const gpu::Tensor& tensor) noexcept {
 
 inline std::uint64_t matrix_bytes(const ::shelf::weights::MatrixWeight& weight) noexcept {
     const gpu::Tensor* tensors[] = {
-        &weight.bf16,          &weight.data,          &weight.codes,
-        &weight.scales,        &weight.row_ref,       &weight.compute_codes,
-        &weight.compute_scales_bf16, &weight.exl3_suh, &weight.exl3_svh,
-        &weight.exl3_marker};
+        &weight.bf16,      &weight.codes,            &weight.scales,
+        &weight.row_ref,   &weight.exl3_rate_blocks, &weight.exl3_suh,
+        &weight.exl3_svh,  &weight.exl3_marker};
     std::uint64_t total = 0;
     for (const gpu::Tensor* tensor : tensors) total += tensor_bytes(*tensor);
     return total;

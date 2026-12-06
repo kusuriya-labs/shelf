@@ -252,16 +252,16 @@ static bool allocate(DeviceSetup& d, std::size_t ws_bytes, const Fixture& f,
     slot.rows = kRows;
     slot.cols = kCols;
     slot.k_padded = kCols;
-    slot.encoding = 3u;
-    slot.compute_spec = static_cast<uint8_t>(quant::ComputeSpecId::MXFP4_W4A8_F32_BF16);
-    slot.codes = d.codes;
-    slot.scales = d.scales;
-    slot.row_ref = d.row_ref;
-    slot.codes_row_stride_bytes = f.native_code_stride;
-    slot.scale_row_stride_bytes = f.native_scale_stride;
-    slot.storage_scale_stride_bytes = f.native_scale_stride;
-    slot.weight_scale_group = quant::kMxfp4ScaleBlockK;
-    slot.preshuffled = true;
+    slot.format = quant::WeightFormat::Mxfp4G32;
+    slot.compute = quant::ComputePolicy::W4A8AccumF32;
+    slot.payload.block.codes = d.codes;
+    slot.payload.block.scales = d.scales;
+    slot.payload.block.row_ref = d.row_ref;
+    slot.payload.block.codes_row_stride_bytes = f.native_code_stride;
+    slot.payload.block.scale_row_stride_bytes = f.native_scale_stride;
+    slot.payload.block.storage_scale_stride_bytes = f.native_scale_stride;
+    slot.payload.block.weight_scale_group = quant::kMxfp4ScaleBlockK;
+    slot.payload.block.preshuffled = true;
     ok = ok && hip_ok(hipMemcpy(d.weights, &slot, sizeof(slot), hipMemcpyHostToDevice),
                       "h2d weight slot");
 
@@ -336,7 +336,7 @@ int main() {
     linear.kernel_id = rt::KernelId::LINEAR_MXFP4_W4A8;
     linear.workspace_slot = 0;
     linear.weight_index = 0;
-    linear.compute_spec = static_cast<uint32_t>(quant::ComputeSpecId::MXFP4_W4A8_F32_BF16);
+    linear.compute_spec = static_cast<uint32_t>(quant::ComputePolicy::W4A8AccumF32);
     linear.activation_kp = layout.k_padded;
     linear.activation_max_rows = kTokens;
     linear.activation_code_stride = layout.code_row_stride_bytes;
@@ -392,28 +392,28 @@ int main() {
     slot.rows = kRows;
     slot.cols = kCols;
     slot.k_padded = kCols;
-    slot.encoding = 3u;
-    slot.compute_spec = static_cast<uint8_t>(quant::ComputeSpecId::MXFP4_W4A8_F32_BF16);
-    slot.codes = d.codes;
-    slot.scales = d.scales;
-    slot.codes_row_stride_bytes = f.native_code_stride;
-    slot.scale_row_stride_bytes = f.native_scale_stride;
-    slot.storage_scale_stride_bytes = f.native_scale_stride;
-    slot.weight_scale_group = quant::kMxfp4ScaleBlockK;
-    slot.preshuffled = true;
+    slot.format = quant::WeightFormat::Mxfp4G32;
+    slot.compute = quant::ComputePolicy::W4A8AccumF32;
+    slot.payload.block.codes = d.codes;
+    slot.payload.block.scales = d.scales;
+    slot.payload.block.codes_row_stride_bytes = f.native_code_stride;
+    slot.payload.block.scale_row_stride_bytes = f.native_scale_stride;
+    slot.payload.block.storage_scale_stride_bytes = f.native_scale_stride;
+    slot.payload.block.weight_scale_group = quant::kMxfp4ScaleBlockK;
+    slot.payload.block.preshuffled = true;
 
     rt::WeightSlot bad_group = slot;
-    bad_group.weight_scale_group = 64u;
+    bad_group.payload.block.weight_scale_group = 64u;
     upload_slot(d, bad_group);
     check(run_dispatch(d, linear, stream) != 0u, "mxfp4 linear rejects a group 64 weight");
 
     rt::WeightSlot bad_encoding = slot;
-    bad_encoding.encoding = 1u;
+    bad_encoding.format = quant::WeightFormat::Fp8Block128;
     upload_slot(d, bad_encoding);
     check(run_dispatch(d, linear, stream) != 0u, "mxfp4 linear rejects an fp8 weight slot");
 
     rt::WeightSlot bad_stride = slot;
-    bad_stride.codes_row_stride_bytes = kCols / quant::kMxfp4WeightsPerCode;
+    bad_stride.payload.block.codes_row_stride_bytes = kCols / quant::kMxfp4WeightsPerCode;
     upload_slot(d, bad_stride);
     check(run_dispatch(d, linear, stream) != 0u, "mxfp4 linear rejects a canonical code stride");
 

@@ -1,4 +1,5 @@
 #include <shelf/runtime/program/program.h>
+#include <shelf/runtime/program/program_pass.h>
 #include <shelf/runtime/program/activation_workspace_layout.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
 #include <shelf/runtime/program/moe_plan_scratch.h>
@@ -323,13 +324,13 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                 }
             }
             const Result<ResolvedLinearQuantContract> resolved =
-                resolve_linear_quant_contract(w.encoding, w.compute_spec);
+                resolve_linear_quant_contract(w.format, w.compute);
             if (!resolved.ok()) return resolved.status();
             const ResolvedLinearQuantContract& contract = resolved.value();
-            if (!contract.requires_activation_quant) {
+            if (w.format == quantization::WeightFormat::Bf16) {
                 uint64_t expected_bf16_bytes =
                     static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * value_dtype_bytes(ValueDType::BF16);
-                if (w.bytes != 0 && w.bytes != expected_bf16_bytes) {
+                if (w.payload.bf16.bytes != 0 && w.payload.bf16.bytes != expected_bf16_bytes) {
                     return Status::unsupported(
                         "non bf16 linear weights are outside baseline physical coverage",
                         __FILE__, __LINE__);
@@ -341,7 +342,8 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             const uint32_t cmd_idx = static_cast<uint32_t>(c.plan->dispatches.size());
             DispatchBinding b = base_binding(variant);
             b.weight_index = n.weight_index;
-            b.compute_spec = w.compute_spec;
+            b.compute_spec = static_cast<uint32_t>(
+                quantization::resolve_compute_policy(w.format, w.compute));
             b.flags = c.graph->value_dtype(node.outputs[0]) == ValueDType::F32 ? 1u : 0u;
             if (need_act_ws) {
                 const uint32_t kdim = w.cols;
@@ -993,14 +995,16 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                     return fail("moe grouped host weight index exceeds view");
                 const auto wh = c.weights.at(n.host_weight_index);
                 if (wh.experts < 2u || wh.rows != w.rows || wh.cols != w.cols ||
-                    wh.encoding != w.encoding)
+                    wh.format != w.format)
                     return fail("moe grouped host weight plane mismatch");
             }
             const Result<ResolvedLinearQuantContract> resolved =
-                resolve_linear_quant_contract(w.encoding, w.compute_spec);
+                resolve_linear_quant_contract(w.format, w.compute);
             if (!resolved.ok()) return resolved.status();
             const ResolvedLinearQuantContract& contract = resolved.value();
-            if (w.encoding == 0u && w.experts > 1u) {
+            const uint32_t resolved_compute_u32 = static_cast<uint32_t>(
+                quantization::resolve_compute_policy(w.format, w.compute));
+            if (w.format == quantization::WeightFormat::Bf16 && w.experts > 1u) {
                 if (!c.open_moe_scratch()) return fail("BF16 grouped linear needs routing scratch");
                 if (c.graph->value_dtype(node.outputs[0]) != ValueDType::BF16)
                     return fail("BF16 grouped linear requires BF16 output");
@@ -1016,7 +1020,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                 c.push(b);
                 return Status::make_ok();
             }
-            if (w.encoding == 4u) {
+            if (w.format == quantization::WeightFormat::Exl3Mul24) {
                 if (contract.requires_activation_quant)
                     return fail("exl3 grouped linear must not quantize its activation");
                 if (w.k_padded != w.cols || (w.cols & 127u) != 0u ||
@@ -1060,7 +1064,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                 DispatchBinding b = base_binding(KernelId::LINEAR_EXL3_INT8_GROUPED);
                 b.weight_index = n.weight_index;
                 b.host_weight_index = n.host_weight_index;
-                b.compute_spec = w.compute_spec;
+                b.compute_spec = resolved_compute_u32;
                 b.flags = c.graph->value_dtype(node.outputs[0]) == ValueDType::F32 ? 1u : 0u;
                 b.input_slots[0] = node.inputs[0].id;
                 b.input_count = 1;
@@ -1080,12 +1084,12 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                 aw.last_command = binding_idx;
                 return Status::make_ok();
             }
-            if (w.encoding == 1u) {
+            if (w.format == quantization::WeightFormat::Fp8Block128) {
                 if (!contract.requires_activation_quant ||
                     contract.activation_kernel != KernelId::ACTIVATION_QUANTIZE_FP8_FINEGRAINED) {
                     return fail("fp8 grouped linear needs the fp8 finegrained activation form");
                 }
-                if (!w.preshuffled || w.weight_scale_group != 128u)
+                if (!w.payload.block.preshuffled || w.payload.block.weight_scale_group != 128u)
                     return fail("fp8 grouped linear weight is not a preshuffled block128 plane");
                 if (w.k_padded != w.cols || (w.cols & 127u) != 0u ||
                     (w.rows & 127u) != 0u)
@@ -1149,7 +1153,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                 DispatchBinding b = base_binding(KernelId::LINEAR_FP8_FINEGRAINED_GROUPED);
                 b.weight_index = n.weight_index;
                 b.host_weight_index = n.host_weight_index;
-                b.compute_spec = w.compute_spec;
+                b.compute_spec = resolved_compute_u32;
                 b.flags = c.graph->value_dtype(node.outputs[0]) == ValueDType::F32 ? 1u : 0u;
                 auto& aw = c.activation_workspaces[c.activation_ws_by_input[act_ws_key]];
                 b.activation_kp = aw.k_padded;
@@ -1244,7 +1248,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             DispatchBinding b = base_binding(KernelId::LINEAR_MXFP4_W4A8_GROUPED);
             b.weight_index = n.weight_index;
             b.host_weight_index = n.host_weight_index;
-            b.compute_spec = w.compute_spec;
+            b.compute_spec = resolved_compute_u32;
             b.flags = c.graph->value_dtype(node.outputs[0]) == ValueDType::F32 ? 1u : 0u;
             auto& aw = c.activation_workspaces[c.activation_ws_by_input[act_ws_key]];
             b.activation_kp = aw.k_padded;
@@ -1806,8 +1810,15 @@ Result<Program> build_program(
     auto st_views = validate_views(c);
     if (!st_views.ok()) return st_views;
 
-    auto v = plan.validate();
-    if (!v.ok()) return v;
+    ProgramPassContext pass_ctx{};
+    pass_ctx.graph = &graph;
+    pass_ctx.weights = weights;
+    pass_ctx.options = &options;
+    ProgramPassMetrics pass_metrics{};
+    auto pipeline = make_default_program_pass_pipeline(options.custom_passes);
+    auto pass_st = pipeline.run(plan, pass_ctx, &pass_metrics);
+    if (!pass_st.ok()) return pass_st;
+    plan.layout_fingerprint = pass_metrics.layout_fingerprint;
     return plan;
 }
 

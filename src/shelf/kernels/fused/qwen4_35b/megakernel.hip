@@ -39,10 +39,10 @@ void qwen4_35b_decode_megakernel_kernel(
     {
         const int32_t tok = args.token_ids[0];
         const auto& ew = args.weights[args.w_embed];
-        const bool is_int8_w32 = (ew.encoding == kEncInt8W32);
+        const bool is_int8_w32 = (ew.format == kEncInt8W32);
         const bool has_table = is_int8_w32
-            ? (ew.codes != nullptr && ew.scales != nullptr)
-            : (ew.encoding == kEncBf16 && ew.device_ptr != nullptr);
+            ? (ew.payload.block.codes != nullptr && ew.payload.block.scales != nullptr)
+            : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
         const bool tok_valid =
             has_table && tok >= 0 && static_cast<uint32_t>(tok) < ew.rows;
         if (!tok_valid) {
@@ -71,16 +71,16 @@ void qwen4_35b_decode_megakernel_kernel(
             bf16_t val{};
             if (is_int8_w32) {
                 const size_t codes_stride =
-                    ew.codes_row_stride_bytes != 0u ? ew.codes_row_stride_bytes : kH;
+                    ew.payload.block.codes_row_stride_bytes != 0u ? ew.payload.block.codes_row_stride_bytes : kH;
                 const size_t scale_stride_bytes =
-                    ew.scale_row_stride_bytes != 0u ? ew.scale_row_stride_bytes : ((kH >> 5u) * 2u);
+                    ew.payload.block.scale_row_stride_bytes != 0u ? ew.payload.block.scale_row_stride_bytes : ((kH >> 5u) * 2u);
                 const int8_t* row_codes =
-                    static_cast<const int8_t*>(ew.codes) + static_cast<size_t>(tok) * codes_stride;
+                    static_cast<const int8_t*>(ew.payload.block.codes) + static_cast<size_t>(tok) * codes_stride;
                 const uint16_t* row_scales = reinterpret_cast<const uint16_t*>(
-                    static_cast<const uint8_t*>(ew.scales) + static_cast<size_t>(tok) * scale_stride_bytes);
+                    static_cast<const uint8_t*>(ew.payload.block.scales) + static_cast<size_t>(tok) * scale_stride_bytes);
                 val = to_bf16(static_cast<float>(row_codes[c]) * f16_bits_to_f32(row_scales[c >> 5u]));
             } else {
-                const bf16_t* src = static_cast<const bf16_t*>(ew.device_ptr) + static_cast<size_t>(tok) * kH;
+                const bf16_t* src = static_cast<const bf16_t*>(ew.payload.bf16.data) + static_cast<size_t>(tok) * kH;
                 val = src[c];
             }
             bf16_t* hyper_a = sc_bf16(kQwen4_35bScratchOffHyperA);
@@ -159,7 +159,7 @@ void qwen4_35b_decode_megakernel_kernel(
                     skip_next_hc_rmsnorm = false;
                     hc_inject_partials(args.weights[ld.w_attn_hc_inject],
                                        sc_bf16(kQwen4_35bScratchOffNormed), sc_qs(), s, cta, tid);
-                    pq_count = is_hc_fast_enc(args.weights[ld.w_attn_hc_down].encoding) ? 0u : 64u;
+                    pq_count = is_hc_fast_enc(args.weights[ld.w_attn_hc_down].format) ? 0u : 64u;
                     w_idx = ld.w_attn_hc_down;
                     lin_in_off = kQwen4_35bScratchOffNormed;
                     lin_out_off = kQwen4_35bScratchOffHcLow;
@@ -174,10 +174,10 @@ void qwen4_35b_decode_megakernel_kernel(
                 case 5u: {
                     if (!skip_hc_mix) {
                         const bool inject_from_scales =
-                            is_hc_fast_enc(args.weights[ld.w_attn_hc_down].encoding) &&
+                            is_hc_fast_enc(args.weights[ld.w_attn_hc_down].format) &&
                             args.weights[ld.w_attn_hc_down].rows == 256u &&
                             args.weights[ld.w_attn_hc_down].cols == 8192u &&
-                            args.weights[ld.w_attn_hc_up].encoding == kEncBf16;
+                            args.weights[ld.w_attn_hc_up].format == kEncBf16;
                         hc_mix_reduce(inject_from_scales, sc_qs(), sc_bf16(kQwen4_35bScratchOffInject),
                                       sc_bf16(kQwen4_35bScratchOffHcUp),
                                       sc_bf16(kQwen4_35bScratchOffNormed),
@@ -196,7 +196,7 @@ void qwen4_35b_decode_megakernel_kernel(
                             const bool is_a = (idx_ab >= gdn_vh);
                             const uint32_t row = is_a ? (idx_ab - gdn_vh) : idx_ab;
                             const auto& abw = args.weights[is_a ? ld.w_attn3 : ld.w_attn2];
-                            const bf16_t* wrow = static_cast<const bf16_t*>(abw.device_ptr) +
+                            const bf16_t* wrow = static_cast<const bf16_t*>(abw.payload.bf16.data) +
                                                  static_cast<uint64_t>(row) * kH;
                             const uint32_t c = warp * 256u + lane * 8u;
                             const short8_t wv = *reinterpret_cast<const short8_t*>(wrow + c);
@@ -304,7 +304,7 @@ void qwen4_35b_decode_megakernel_kernel(
                         hc_inject_partials(args.weights[ld.w_mlp_hc_inject],
                                            sc_bf16(kQwen4_35bScratchOffNormed), sc_qs(), s, cta, tid);
                     }
-                    pq_count = is_hc_fast_enc(args.weights[w_dn].encoding) ? 0u : 64u;
+                    pq_count = is_hc_fast_enc(args.weights[w_dn].format) ? 0u : 64u;
                     w_idx = w_dn;
                     lin_in_off = kQwen4_35bScratchOffNormed;
                     lin_out_off = kQwen4_35bScratchOffHcLow;
@@ -321,10 +321,10 @@ void qwen4_35b_decode_megakernel_kernel(
                     if (!skip_hc_mix) {
                         const bool inject_from_scales =
                             !is_final_mixer &&
-                            is_hc_fast_enc(args.weights[ld.w_mlp_hc_down].encoding) &&
+                            is_hc_fast_enc(args.weights[ld.w_mlp_hc_down].format) &&
                             args.weights[ld.w_mlp_hc_down].rows == 256u &&
                             args.weights[ld.w_mlp_hc_down].cols == 8192u &&
-                            args.weights[ld.w_mlp_hc_up].encoding == kEncBf16;
+                            args.weights[ld.w_mlp_hc_up].format == kEncBf16;
                         hc_mix_reduce(inject_from_scales, sc_qs(), sc_bf16(kQwen4_35bScratchOffInject),
                                       sc_bf16(kQwen4_35bScratchOffHcUp),
                                       sc_bf16(kQwen4_35bScratchOffNormed),
@@ -348,8 +348,8 @@ void qwen4_35b_decode_megakernel_kernel(
                     const bool has_shared = (ld.w_shared_gate_proj != runtime::kNoWeight);
                     const bool shared_split8 =
                         has_shared &&
-                        args.weights[ld.w_shared_gate_proj].encoding != kEncBf16 &&
-                        args.weights[ld.w_shared_up_proj].encoding != kEncBf16 &&
+                        args.weights[ld.w_shared_gate_proj].format != kEncBf16 &&
+                        args.weights[ld.w_shared_up_proj].format != kEncBf16 &&
                         args.weights[ld.w_shared_gate_proj].rows == 512u &&
                         args.weights[ld.w_shared_gate_proj].cols == 2048u &&
                         args.weights[ld.w_shared_up_proj].rows == 512u &&
@@ -362,8 +362,8 @@ void qwen4_35b_decode_megakernel_kernel(
                     const uint32_t n_local = kEp2 ? args.ctrl->local_expert_count : kTopK;
                     const bool has_shared = (ld.w_shared_gate_proj != runtime::kNoWeight);
                     const bool routed_split_fast =
-                        args.weights[ld.w_gate_experts].encoding != kEncBf16 &&
-                        args.weights[ld.w_up_experts].encoding != kEncBf16 &&
+                        args.weights[ld.w_gate_experts].format != kEncBf16 &&
+                        args.weights[ld.w_up_experts].format != kEncBf16 &&
                         args.weights[ld.w_gate_experts].cols == 2048u &&
                         args.weights[ld.w_up_experts].cols == 2048u &&
                         (kEp2 ? (args.moe_inter == 512u)
@@ -400,14 +400,14 @@ void qwen4_35b_decode_megakernel_kernel(
                             const uint32_t warp = tid >> 5u;
                             const uint32_t lane = tid & 31u;
                             const bool down_is_bf16 =
-                                (args.weights[ld.w_down_experts].encoding == kEncBf16);
+                                (args.weights[ld.w_down_experts].format == kEncBf16);
                             float gate_f[4]{};
                             if (warp < 2u) {
                                 const bool is_up = (warp == 1u);
                                 const auto& rw = args.weights[is_up ? ld.w_up_experts : ld.w_gate_experts];
                                 const uint16_t* svh = reinterpret_cast<const uint16_t*>(
-                                    static_cast<const uint8_t*>(rw.exl3_svh) +
-                                    static_cast<uint64_t>(exp_id) * rw.exl3_svh_batch_stride_bytes) +
+                                    static_cast<const uint8_t*>(rw.payload.exl3.svh) +
+                                    static_cast<uint64_t>(exp_id) * rw.payload.exl3.svh_batch_stride_bytes) +
                                     kc * 128u;
                                 const float* src_yp = s.u.exl3.accum + (is_up ? 128u : 0u);
                                 float v0 = src_yp[lane * 4u + 0u];
@@ -442,8 +442,8 @@ void qwen4_35b_decode_megakernel_kernel(
                             if (!down_is_bf16 && warp == 0u) {
                                 const auto& dw = args.weights[ld.w_down_experts];
                                 const uint16_t* suh = reinterpret_cast<const uint16_t*>(
-                                    static_cast<const uint8_t*>(dw.exl3_suh) +
-                                    static_cast<uint64_t>(exp_id) * dw.exl3_suh_batch_stride_bytes) +
+                                    static_cast<const uint8_t*>(dw.payload.exl3.suh) +
+                                    static_cast<uint64_t>(exp_id) * dw.payload.exl3.suh_batch_stride_bytes) +
                                     kc * 128u + lane * 4u;
                                 auto swi = [&](uint32_t j) -> float {
                                     const float g = gate_f[j];
@@ -464,10 +464,10 @@ void qwen4_35b_decode_megakernel_kernel(
                             const bf16_t* task_in = sc_bf16(kQwen4_35bOffMoeSharedGate);
                             const bf16_t* task_up = sc_bf16(kQwen4_35bOffMoeSharedUp);
                             bf16_t* task_out = sc_bf16(kQwen4_35bOffMoeSharedOut);
-                            if (sw.encoding == kEncBf16) {
+                            if (sw.format == kEncBf16) {
                                 const uint32_t tn = sw.rows;
                                 const uint32_t tk = sw.cols;
-                                const bf16_t* wbase = static_cast<const bf16_t*>(sw.device_ptr);
+                                const bf16_t* wbase = static_cast<const bf16_t*>(sw.payload.bf16.data);
                                 const uint32_t warp = tid >> 5u;
                                 const uint32_t lane = tid & 31u;
                                 for (uint32_t r = task_nb * 128u + warp; r < (task_nb + 1u) * 128u && r < tn; r += 8u) {
@@ -493,7 +493,7 @@ void qwen4_35b_decode_megakernel_kernel(
                                 const uint32_t lane = tid & 31u;
                                 const uint32_t sw_chunks = sw.cols >> 7u;
                                 if (warp < sw_chunks) {
-                                    const uint16_t* suh = static_cast<const uint16_t*>(sw.exl3_suh);
+                                    const uint16_t* suh = static_cast<const uint16_t*>(sw.payload.exl3.suh);
                                     quantize_128_chunk_suh(
                                         task_in, task_up, suh, warp, lane, true,
                                         s.u.exl3.shared_q_codes + warp * 32u,
@@ -507,13 +507,13 @@ void qwen4_35b_decode_megakernel_kernel(
                                     true, tbase, rate_x2, local_nt,
                                     s.u.exl3.shared_q_codes, s.u.exl3.shared_q_scales,
                                     sw.rows, sw.cols, 0u, sw.cols >> 7u, s.u.exl3.accum, tid);
-                                const uint16_t* svh = static_cast<const uint16_t*>(sw.exl3_svh);
+                                const uint16_t* svh = static_cast<const uint16_t*>(sw.payload.exl3.svh);
                                 rotate_out_128_bf16(s.u.exl3.accum, svh + task_nb * 128u,
                                                     task_out + task_nb * 128u, tid);
                             }
                         }
                         grid_barrier(args.ctrl, next_epoch, tid);
-                    } else if (args.weights[ld.w_down_experts].encoding != kEncBf16) {
+                    } else if (args.weights[ld.w_down_experts].format != kEncBf16) {
                         pq_count = n_local * (args.moe_inter >> 7u);
                     }
                     gemm_mode = kGemmMoeP2;
@@ -727,8 +727,8 @@ void qwen4_35b_decode_megakernel_kernel(
             const bool has_shared_cur = (ld.w_shared_gate_proj != runtime::kNoWeight);
             const bool shared_split8_cur =
                 has_shared_cur &&
-                args.weights[ld.w_shared_gate_proj].encoding != kEncBf16 &&
-                args.weights[ld.w_shared_up_proj].encoding != kEncBf16 &&
+                args.weights[ld.w_shared_gate_proj].format != kEncBf16 &&
+                args.weights[ld.w_shared_up_proj].format != kEncBf16 &&
                 args.weights[ld.w_shared_gate_proj].rows == 512u &&
                 args.weights[ld.w_shared_gate_proj].cols == 2048u &&
                 args.weights[ld.w_shared_up_proj].rows == 512u &&
@@ -791,10 +791,10 @@ void qwen4_35b_decode_megakernel_kernel(
                         qkc = gw % p2_chunks;
                     }
                     const auto& pw = args.weights[qw];
-                    if (pw.encoding != kEncBf16) {
+                    if (pw.format != kEncBf16) {
                         const uint16_t* suh = reinterpret_cast<const uint16_t*>(
-                            static_cast<const uint8_t*>(pw.exl3_suh) +
-                            static_cast<uint64_t>(qexp) * pw.exl3_suh_batch_stride_bytes);
+                            static_cast<const uint8_t*>(pw.payload.exl3.suh) +
+                            static_cast<uint64_t>(qexp) * pw.payload.exl3.suh_batch_stride_bytes);
                         const bool use_exact_div = !(pc == 15u || (pc == 14u && gw < n_local_cur * 32u));
                         quantize_128_chunk_suh(qin, qup, suh, qkc, lane, use_exact_div,
                                                sc_qc() + gw * 32u, sc_qs() + gw);
@@ -813,7 +813,7 @@ void qwen4_35b_decode_megakernel_kernel(
                         s.u.exl3.accum[tid] = sum;
                     }
                     __syncthreads();
-                    const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_sg].exl3_svh);
+                    const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_sg].payload.exl3.svh);
                     bf16_t* dst_sg = reinterpret_cast<bf16_t*>(
                         args.scratch +
                         (is_up ? kQwen4_35bOffMoeSharedUp : kQwen4_35bOffMoeSharedGate));
@@ -830,9 +830,9 @@ void qwen4_35b_decode_megakernel_kernel(
             bf16_t* lin_out = (lin_out_off == kExtFinalOut) ? args.final_hidden_out : sc_bf16(lin_out_off);
             float* yprime_split = reinterpret_cast<float*>(args.scratch + kQwen4_35bScratchOffYprime);
 
-            if (is_linear && is_hc_fast_enc(args.weights[w_idx].encoding)) {
+            if (is_linear && is_hc_fast_enc(args.weights[w_idx].format)) {
                 const auto& lw = args.weights[w_idx];
-                const bool is_i8 = (lw.encoding == kEncInt8W32);
+                const bool is_i8 = (lw.format == kEncInt8W32);
                 const uint32_t n = lw.rows;
                 const uint32_t k = lw.cols;
                 const uint32_t warp = tid >> 5u;
@@ -845,9 +845,9 @@ void qwen4_35b_decode_megakernel_kernel(
                         const uint32_t c0 = sp * 2048u + lane * 8u;
                         float acc = 0.0f;
                         if (is_i8) {
-                            const uint8_t* wcodes = static_cast<const uint8_t*>(lw.codes) +
+                            const uint8_t* wcodes = static_cast<const uint8_t*>(lw.payload.block.codes) +
                                                     static_cast<uint64_t>(r) * 8192u;
-                            const __half* wscales = static_cast<const __half*>(lw.scales) +
+                            const __half* wscales = static_cast<const __half*>(lw.payload.block.scales) +
                                                     static_cast<uint64_t>(r) * 256u;
 #pragma clang loop unroll(disable)
                             for (uint32_t seg = 0u; seg < 8u; ++seg) {
@@ -866,7 +866,7 @@ void qwen4_35b_decode_megakernel_kernel(
                                 acc += pa * sa;
                             }
                         } else {
-                            const bf16_t* wrow = static_cast<const bf16_t*>(lw.device_ptr) +
+                            const bf16_t* wrow = static_cast<const bf16_t*>(lw.payload.bf16.data) +
                                                  static_cast<uint64_t>(r) * 8192u;
 #pragma clang loop unroll(disable)
                             for (uint32_t iter = 0u; iter < 4u; ++iter) {
@@ -901,8 +901,8 @@ void qwen4_35b_decode_megakernel_kernel(
                         : sc_bf16(kQwen4_35bScratchOffMixed);
                     const short8_t xv = *reinterpret_cast<const short8_t*>(lin_in + lane * 8u);
                     if (is_i8) {
-                        const uint8_t* wcodes_base = static_cast<const uint8_t*>(lw.codes) + lane * 8u;
-                        const __half* wscales_base = static_cast<const __half*>(lw.scales) + (lane >> 2u);
+                        const uint8_t* wcodes_base = static_cast<const uint8_t*>(lw.payload.block.codes) + lane * 8u;
+                        const __half* wscales_base = static_cast<const __half*>(lw.payload.block.scales) + (lane >> 2u);
 #pragma clang loop unroll(disable)
                         for (uint32_t i = global_warp; i < kH; i += kGrid * 8u) {
                             float mix_acc = 0.0f;
@@ -934,7 +934,7 @@ void qwen4_35b_decode_megakernel_kernel(
                             if (lane == 0u) mixed_out[i] = to_bf16(mix_acc / static_cast<float>(kHc));
                         }
                     } else {
-                        const bf16_t* wbf_base = static_cast<const bf16_t*>(lw.device_ptr) + lane * 8u;
+                        const bf16_t* wbf_base = static_cast<const bf16_t*>(lw.payload.bf16.data) + lane * 8u;
                         float xf[8];
 #pragma unroll
                         for (uint32_t j = 0u; j < 8u; ++j) xf[j] = bf16_short(xv[j]);
@@ -969,14 +969,14 @@ void qwen4_35b_decode_megakernel_kernel(
                     }
                     if (!is_final_mixer && cta == 0u) {
                         const uint32_t w_dn = (pc == 4u) ? ld.w_attn_hc_down : ld.w_mlp_hc_down;
-                        if (is_hc_fast_enc(args.weights[w_dn].encoding) &&
+                        if (is_hc_fast_enc(args.weights[w_dn].format) &&
                             args.weights[w_dn].rows == 256u && args.weights[w_dn].cols == 8192u) {
                             hc_inject_finish_warp(sc_qs(), sc_bf16(kQwen4_35bScratchOffInject), tid);
                         }
                     }
                     skip_hc_mix = true;
                 } else if (!is_i8) {
-                    const bf16_t* wmat = static_cast<const bf16_t*>(lw.device_ptr);
+                    const bf16_t* wmat = static_cast<const bf16_t*>(lw.payload.bf16.data);
                     for (uint32_t r = global_warp; r < n; r += kGrid * 8u) {
                         const bf16_t* wrow = wmat + static_cast<uint64_t>(r) * k;
                         float acc = 0.0f;
@@ -1027,14 +1027,14 @@ void qwen4_35b_decode_megakernel_kernel(
                               "single-pass linear EXL3 assumes lin_nblocks <= kGrid");
                 const bool routed_split_fast =
                     is_moe_p1 &&
-                    args.weights[ld.w_gate_experts].encoding != kEncBf16 &&
-                    args.weights[ld.w_up_experts].encoding != kEncBf16 &&
+                    args.weights[ld.w_gate_experts].format != kEncBf16 &&
+                    args.weights[ld.w_up_experts].format != kEncBf16 &&
                     args.weights[ld.w_gate_experts].cols == 2048u &&
                     args.weights[ld.w_up_experts].cols == 2048u &&
                     (is_ep2_cur ? (args.moe_inter == 512u)
                                 : (args.moe_inter == 512u || args.moe_inter == 256u));
                 const bool is_moe_p2 = (gemm_mode == kGemmMoeP2);
-                if (is_moe_p2 && is_ep2_cur && args.weights[ld.w_down_experts].encoding != kEncBf16 &&
+                if (is_moe_p2 && is_ep2_cur && args.weights[ld.w_down_experts].format != kEncBf16 &&
                     args.moe_inter == 512u && n_local_cur > 0u) {
                     ep_p2_split = (n_local_cur <= 2u) ? 4u : ((n_local_cur <= 4u) ? 2u : 1u);
                 }
@@ -1081,8 +1081,8 @@ void qwen4_35b_decode_megakernel_kernel(
                             const uint32_t gdn_qkv_nb = 2u * args.gdn_key_heads + args.gdn_val_heads;
                             const uint32_t gdn_z_nb = args.gdn_val_heads;
                             const bool gdn_exl3_cols =
-                                args.weights[ld.w_attn0].encoding != kEncBf16 &&
-                                args.weights[ld.w_attn1].encoding != kEncBf16 &&
+                                args.weights[ld.w_attn0].format != kEncBf16 &&
+                                args.weights[ld.w_attn1].format != kEncBf16 &&
                                 args.weights[ld.w_attn0].cols == kH &&
                                 args.weights[ld.w_attn1].cols == kH;
                             const bool gdn_tp2_split =
@@ -1113,7 +1113,7 @@ void qwen4_35b_decode_megakernel_kernel(
                                 }
                             } else {
                                 const bool z_split2 =
-                                    (args.weights[ld.w_attn1].encoding != kEncBf16) &&
+                                    (args.weights[ld.w_attn1].format != kEncBf16) &&
                                     (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
                                     (args.weights[ld.w_attn1].cols == kH);
                                 if (cta < gdn_qkv_nb) {
@@ -1153,10 +1153,10 @@ void qwen4_35b_decode_megakernel_kernel(
                             const bool qsa_tp2_split =
                                 (kTpSize == 2u) &&
                                 qsa_end == 41u &&
-                                args.weights[ld.w_attn0].encoding != kEncBf16 &&
-                                args.weights[ld.w_attn1].encoding != kEncBf16 &&
-                                args.weights[ld.w_attn2].encoding != kEncBf16 &&
-                                args.weights[ld.w_attn4].encoding != kEncBf16 &&
+                                args.weights[ld.w_attn0].format != kEncBf16 &&
+                                args.weights[ld.w_attn1].format != kEncBf16 &&
+                                args.weights[ld.w_attn2].format != kEncBf16 &&
+                                args.weights[ld.w_attn4].format != kEncBf16 &&
                                 args.weights[ld.w_attn0].cols == kH &&
                                 args.weights[ld.w_attn1].cols == kH &&
                                 args.weights[ld.w_attn2].cols == kH &&
@@ -1324,10 +1324,10 @@ void qwen4_35b_decode_megakernel_kernel(
                     }
 
                     const auto& tw = args.weights[task_w];
-                    if (tw.encoding == kEncBf16) {
+                    if (tw.format == kEncBf16) {
                         const uint32_t tn = tw.rows;
                         const uint32_t tk = tw.cols;
-                        const bf16_t* wbase = static_cast<const bf16_t*>(tw.device_ptr) +
+                        const bf16_t* wbase = static_cast<const bf16_t*>(tw.payload.bf16.data) +
                                               static_cast<uint64_t>(task_exp) * tn * tk;
                         const uint32_t warp = tid >> 5u;
                         const uint32_t lane = tid & 31u;
@@ -1360,7 +1360,7 @@ void qwen4_35b_decode_megakernel_kernel(
                             const uint32_t lane = tid & 31u;
                             const uint32_t tw_chunks = tw.cols >> 7u;
                             if (warp < tw_chunks) {
-                                const uint16_t* suh = static_cast<const uint16_t*>(tw.exl3_suh);
+                                const uint16_t* suh = static_cast<const uint16_t*>(tw.payload.exl3.suh);
                                 quantize_128_chunk_suh(
                                     task_in, task_up, suh, warp, lane, true,
                                     s.u.exl3.shared_q_codes + warp * 32u,
@@ -1373,14 +1373,14 @@ void qwen4_35b_decode_megakernel_kernel(
                         const uint32_t* tbase = nullptr;
                         uint32_t rate_x2 = 0u, local_nt = 0u;
                         resolve_exl3_expert_block(tw, task_exp, task_nb, tbase, rate_x2, local_nt);
-                        const bool nmajor = (tw.experts <= 1u) || tw.cpu_moe_nmajor;
+                        const bool nmajor = (tw.experts <= 1u) || tw.payload.exl3.cpu_nmajor;
                         gemm_exl3_prequant_f32(
                             nmajor, tbase, rate_x2, local_nt, q_codes_arg,
                             q_scales_arg, tw.rows, tw.cols, kc0, kc1, task_partial, tid);
                         if (do_rotate) {
                             const uint16_t* svh = reinterpret_cast<const uint16_t*>(
-                                static_cast<const uint8_t*>(tw.exl3_svh) +
-                                static_cast<uint64_t>(task_exp) * tw.exl3_svh_batch_stride_bytes);
+                                static_cast<const uint8_t*>(tw.payload.exl3.svh) +
+                                static_cast<uint64_t>(task_exp) * tw.payload.exl3.svh_batch_stride_bytes);
                             rotate_out_128_bf16(task_partial, svh + task_nb * 128u,
                                                 task_out + task_nb * 128u, tid);
                         }
@@ -1399,7 +1399,7 @@ void qwen4_35b_decode_megakernel_kernel(
                             s.u.exl3.accum[tid] = sum;
                         }
                         __syncthreads();
-                        const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_idx].exl3_svh);
+                        const uint16_t* svh = static_cast<const uint16_t*>(args.weights[w_idx].payload.exl3.svh);
                         rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, lin_out + nb * 128u, tid);
                     }
                     grid_barrier(args.ctrl, next_epoch, tid);
@@ -1421,8 +1421,8 @@ void qwen4_35b_decode_megakernel_kernel(
                         __syncthreads();
                         const auto& dw = args.weights[ld.w_down_experts];
                         const uint16_t* svh = reinterpret_cast<const uint16_t*>(
-                            static_cast<const uint8_t*>(dw.exl3_svh) +
-                            static_cast<uint64_t>(exp_id) * dw.exl3_svh_batch_stride_bytes);
+                            static_cast<const uint8_t*>(dw.payload.exl3.svh) +
+                            static_cast<uint64_t>(exp_id) * dw.payload.exl3.svh_batch_stride_bytes);
                         bf16_t* dst = reinterpret_cast<bf16_t*>(sc + kQwen4_35bOffMoeRoutedOut) + ls * kH;
                         rotate_out_128_bf16(s.u.exl3.accum, svh + nb * 128u, dst + nb * 128u, tid);
                     }
@@ -1438,10 +1438,10 @@ void qwen4_35b_decode_megakernel_kernel(
                     ? args.w_mixer_up
                     : (pc == 3u ? ld.w_attn_hc_up : ld.w_mlp_hc_up);
                 const bool already_silu =
-                    is_hc_fast_enc(args.weights[w_dn_hc].encoding) &&
+                    is_hc_fast_enc(args.weights[w_dn_hc].format) &&
                     args.weights[w_dn_hc].rows == 256u &&
                     args.weights[w_dn_hc].cols == 8192u;
-                const bool up_is_fast = is_hc_fast_enc(args.weights[w_up_hc].encoding);
+                const bool up_is_fast = is_hc_fast_enc(args.weights[w_up_hc].format);
                 if (!(already_silu && up_is_fast)) {
                     hc_inject_finish_and_silu(
                         !is_final_mixer, already_silu, args.weights[w_up_hc],

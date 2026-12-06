@@ -33,11 +33,10 @@ rt::WeightSlot bf16_slot(std::uint32_t rows, std::uint32_t cols) {
     slot.rows = rows;
     slot.cols = cols;
     slot.k_padded = cols;
-    slot.encoding = static_cast<std::uint8_t>(shelf::weights::MatrixEncoding::Bf16);
-    slot.compute_spec =
-        static_cast<std::uint8_t>(shelf::quantization::ComputeSpecId::BF16_F32_BF16);
-    slot.device_ptr = reinterpret_cast<const void*>(0x1000);
-    slot.bytes = static_cast<std::uint64_t>(rows) * cols * 2u;
+    slot.format = shelf::quantization::WeightFormat::Bf16;
+    slot.compute = shelf::quantization::ComputePolicy::Bf16AccumF32;
+    slot.payload.bf16.data = reinterpret_cast<const void*>(0x1000);
+    slot.payload.bf16.bytes = static_cast<std::uint64_t>(rows) * cols * 2u;
     return slot;
 }
 

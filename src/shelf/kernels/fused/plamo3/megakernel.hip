@@ -120,8 +120,10 @@ struct Projection {
 __device__ __forceinline__ Projection projection(
     const Plamo3MegakernelArgs& a, const Plamo3Layer& l, uint32_t p) {
     const auto& w = a.weights[l.weights[p]];
-    return {static_cast<const uint16_t*>(w.codes), static_cast<const uint16_t*>(w.exl3_suh),
-            static_cast<const uint16_t*>(w.exl3_svh), kProjK[p], kProjN[p], l.bits[p], l.splits[p]};
+    return {static_cast<const uint16_t*>(w.payload.exl3.codes),
+            static_cast<const uint16_t*>(w.payload.exl3.suh),
+            static_cast<const uint16_t*>(w.payload.exl3.svh), kProjK[p], kProjN[p], l.bits[p],
+            l.splits[p]};
 }
 
 __device__ __forceinline__ void rotate_in(

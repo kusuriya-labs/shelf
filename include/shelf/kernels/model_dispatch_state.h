@@ -5,6 +5,7 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
+#include <shelf/kernels/state_view_table.h>
 
 namespace shelf {
 namespace kernel {
@@ -27,6 +28,7 @@ struct ModelDispatchStateView {
     PleConvStateView ple_conv{};
     ::shelf::state::QsaKeyStatePoolDeviceView qsa{};
     uint32_t kv_dtype = 0;
+    StateViewTable state_table{};
 };
 
 }

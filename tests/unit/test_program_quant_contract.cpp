@@ -35,23 +35,29 @@ const char* kernel_name(rt::KernelId id) {
 }
 
 rt::WeightSlot make_slot(
-    uint8_t encoding, uint8_t compute_spec, uint32_t rows, uint32_t k, uint32_t k_padded) {
-    rt::WeightSlot slot;
+    shelf::quantization::WeightFormat format,
+    shelf::quantization::ComputePolicy compute,
+    uint32_t rows, uint32_t k, uint32_t k_padded) {
+    rt::WeightSlot slot{};
     slot.rows = rows;
     slot.cols = k;
     slot.k_padded = k_padded;
-    slot.encoding = encoding;
-    slot.compute_spec = compute_spec;
-    slot.codes = reinterpret_cast<const void*>(0x1000);
-    slot.scales = reinterpret_cast<const void*>(0x2000);
-    slot.preshuffled = true;
+    slot.format = format;
+    slot.compute = compute;
+    if (format == shelf::quantization::WeightFormat::Bf16) {
+        slot.payload.bf16.data = reinterpret_cast<const void*>(0x1000);
+    } else {
+        slot.payload.block.codes = reinterpret_cast<const void*>(0x1000);
+        slot.payload.block.scales = reinterpret_cast<const void*>(0x2000);
+        slot.payload.block.preshuffled = true;
+    }
     return slot;
 }
 
 struct Case {
     const char* tag = "";
-    uint8_t encoding = 0;
-    uint8_t compute_spec = 0;
+    shelf::quantization::WeightFormat format = shelf::quantization::WeightFormat::Bf16;
+    shelf::quantization::ComputePolicy compute = shelf::quantization::ComputePolicy::Bf16AccumF32;
     rt::KernelId linear_kernel = rt::KernelId::LINEAR_BF16;
     bool activation_quant = false;
     uint32_t k = 0;
@@ -80,7 +86,7 @@ void run_case(const Case& c) {
     graph.register_weight(linear.shape);
 
     rt::WeightSlot slot =
-        make_slot(c.encoding, c.compute_spec, k_out, c.k, c.k_padded);
+        make_slot(c.format, c.compute, k_out, c.k, c.k_padded);
     rt::WeightTableView table;
     table.slots = &slot;
     table.count = 1;
@@ -122,7 +128,8 @@ void run_case(const Case& c) {
     check(quantize.input_count == 1u, std::string(c.tag) + ": quantize reads its input");
 
     check(linear_dispatch.kernel_id == c.linear_kernel, std::string(c.tag) + ": linear kernel");
-    check(linear_dispatch.compute_spec == c.compute_spec, std::string(c.tag) + ": compute spec");
+    check(linear_dispatch.compute_spec == static_cast<uint32_t>(c.compute),
+          std::string(c.tag) + ": compute spec");
     check(linear_dispatch.input_count == 0u, std::string(c.tag) + ": linear takes no input slot");
     check(linear_dispatch.activation_kp == c.k_padded, std::string(c.tag) + ": linear k_padded");
     check(linear_dispatch.activation_max_rows == max_rows, std::string(c.tag) + ": linear rows");
@@ -194,8 +201,8 @@ void run_shared_input_case() {
     std::array<rt::WeightSlot, 2> slots{};
     for (rt::WeightSlot& slot : slots) {
         slot = make_slot(
-            static_cast<uint8_t>(shelf::weights::MatrixEncoding::Fp8Finegrained),
-            static_cast<uint8_t>(shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16),
+            shelf::quantization::WeightFormat::Fp8Block128,
+            shelf::quantization::ComputePolicy::W8A8AccumF32,
             k_out, k, k);
     }
     rt::WeightTableView table;
@@ -294,8 +301,8 @@ void run_shared_input_mismatch_case() {
     graph.register_weight(rt::MatrixwiseShapeKey{k_out, k_other});
 
     std::array<rt::WeightSlot, 2> slots{};
-    slots[0] = make_slot(1u, static_cast<uint8_t>(shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16), k_out, k, k);
-    slots[1] = make_slot(1u, static_cast<uint8_t>(shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16), k_out, k_other, k_other);
+    slots[0] = make_slot(shelf::quantization::WeightFormat::Fp8Block128, shelf::quantization::ComputePolicy::W8A8AccumF32, k_out, k, k);
+    slots[1] = make_slot(shelf::quantization::WeightFormat::Fp8Block128, shelf::quantization::ComputePolicy::W8A8AccumF32, k_out, k_other, k_other);
     rt::WeightTableView table;
     table.slots = slots.data();
     table.count = slots.size();
@@ -313,7 +320,8 @@ void run_shared_input_mismatch_case() {
 }
 
 shelf::Result<rt::Program> build_single_linear(
-    uint8_t encoding, uint8_t compute_spec, uint32_t k, uint64_t bytes) {
+    shelf::quantization::WeightFormat format, shelf::quantization::ComputePolicy compute,
+    uint32_t k, uint64_t bytes) {
     const uint32_t k_out = 1024;
 
     rt::PrimitiveGraph graph;
@@ -333,8 +341,10 @@ shelf::Result<rt::Program> build_single_linear(
     graph.external_outputs = {output};
     graph.register_weight(linear.shape);
 
-    rt::WeightSlot slot = make_slot(encoding, compute_spec, k_out, k, k);
-    slot.bytes = bytes;
+    rt::WeightSlot slot = make_slot(format, compute, k_out, k, k);
+    if (format == shelf::quantization::WeightFormat::Bf16) {
+        slot.payload.bf16.bytes = bytes;
+    }
     rt::WeightTableView table;
     table.slots = &slot;
     table.count = 1;
@@ -347,12 +357,12 @@ shelf::Result<rt::Program> build_single_linear(
 }
 
 void expect_build_failure(
-    uint8_t encoding,
-    uint8_t compute_spec,
+    shelf::quantization::WeightFormat format,
+    shelf::quantization::ComputePolicy compute,
     uint64_t bytes,
     const std::string& text,
     const std::string& tag) {
-    auto built = build_single_linear(encoding, compute_spec, 2560u, bytes);
+    auto built = build_single_linear(format, compute, 2560u, bytes);
     check(!built.ok(), tag + ": build fails");
     if (built.ok()) return;
     check(built.status().message().find(text) != std::string::npos,
@@ -361,20 +371,25 @@ void expect_build_failure(
 
 void run_error_cases() {
     expect_build_failure(
-        1u, 0u, 0u, "fp8 linear weight requires fp8 compute spec", "fp8 bf16 spec");
+        shelf::quantization::WeightFormat::Fp8Block128,
+        shelf::quantization::ComputePolicy::Bf16AccumF32, 0u,
+        "linear weight format and compute policy mismatch", "fp8 bf16 spec");
     expect_build_failure(
-        0u, 2u, 0u, "bf16 linear weight requires bf16 compute spec", "bf16 fp8 spec");
+        shelf::quantization::WeightFormat::Bf16,
+        shelf::quantization::ComputePolicy::W8A8AccumF32, 0u,
+        "linear weight format and compute policy mismatch", "bf16 fp8 spec");
     expect_build_failure(
-        0u, 0u, 1024u * 2560u * 2u + 1u,
+        shelf::quantization::WeightFormat::Bf16,
+        shelf::quantization::ComputePolicy::Bf16AccumF32, 1024u * 2560u * 2u + 1u,
         "non bf16 linear weights are outside baseline physical coverage", "bf16 byte mismatch");
 }
 
 }
 
 int main() {
-    run_case(Case{"bf16", 0u, 0u, rt::KernelId::LINEAR_BF16, false, 2560u, 2560u});
-    run_case(Case{"fp8", 1u, static_cast<uint8_t>(shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16), rt::KernelId::LINEAR_FP8_FINEGRAINED, true, 2560u, 2560u});
-    run_case(Case{"fp8-k2500", 1u, static_cast<uint8_t>(shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16), rt::KernelId::LINEAR_FP8_FINEGRAINED, true, 2500u, 2560u});
+    run_case(Case{"bf16", shelf::quantization::WeightFormat::Bf16, shelf::quantization::ComputePolicy::Bf16AccumF32, rt::KernelId::LINEAR_BF16, false, 2560u, 2560u});
+    run_case(Case{"fp8", shelf::quantization::WeightFormat::Fp8Block128, shelf::quantization::ComputePolicy::W8A8AccumF32, rt::KernelId::LINEAR_FP8_FINEGRAINED, true, 2560u, 2560u});
+    run_case(Case{"fp8-k2500", shelf::quantization::WeightFormat::Fp8Block128, shelf::quantization::ComputePolicy::W8A8AccumF32, rt::KernelId::LINEAR_FP8_FINEGRAINED, true, 2500u, 2560u});
     run_shared_input_case();
     run_shared_input_mismatch_case();
     run_error_cases();

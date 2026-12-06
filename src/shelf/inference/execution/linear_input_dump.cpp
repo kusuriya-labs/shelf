@@ -148,8 +148,13 @@ void linear_input_dump_maybe(
         w_rows = e.rows;
         w_cols = e.cols;
         w_kp = e.k_padded;
-        w_enc = e.encoding;
-        w_group = e.weight_scale_group;
+        w_enc = static_cast<uint32_t>(e.format);
+        w_group = (e.format == ::shelf::quantization::WeightFormat::Fp8Block128 ||
+                   e.format == ::shelf::quantization::WeightFormat::Fp8PerChannel ||
+                   e.format == ::shelf::quantization::WeightFormat::Mxfp4G32 ||
+                   e.format == ::shelf::quantization::WeightFormat::Int8W32)
+                      ? e.payload.block.weight_scale_group
+                      : 0u;
     }
     std::fprintf(s.meta_file,
                  "{\"dispatch\":%zu,\"k\":%u,\"k_padded\":%u,\"rows\":%u,\"dumped_rows\":%u,"

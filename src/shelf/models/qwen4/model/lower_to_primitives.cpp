@@ -398,8 +398,8 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             slot.rows = matrix.rows;
             slot.cols = matrix.cols;
             slot.k_padded = matrix.cols;
-            slot.bytes = static_cast<std::uint64_t>(matrix.rows) * matrix.cols * sizeof(float);
-            slot.device_ptr = matrix.values.data();
+            slot.payload.bf16.bytes = static_cast<std::uint64_t>(matrix.rows) * matrix.cols * sizeof(float);
+            slot.payload.bf16.data = matrix.values.data();
             slot.payload_dtype = RT::ValueDType::F32;
             lowered.weights.push_back(slot);
             pg.weight_table.push_back(RT::MatrixwiseShapeKey{matrix.rows, matrix.cols});

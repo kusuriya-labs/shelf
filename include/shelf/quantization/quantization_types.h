@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/quantization/weight_format.h>
 
 #include <cstdint>
 
@@ -54,6 +55,29 @@ enum class ComputeSpecId : uint8_t {
     EXL3_MUL24_INT8_W8A8_F32_BF16 = 5,
 };
 
+inline constexpr ComputePolicy to_compute_policy(ComputeSpecId id) noexcept {
+    switch (id) {
+        case ComputeSpecId::BF16_F32_BF16: return ComputePolicy::Bf16AccumF32;
+        case ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16: return ComputePolicy::W8A8AccumF32;
+        case ComputeSpecId::FP8_PERTokenChannel_W8A8_F32_BF16: return ComputePolicy::W8A8AccumF32;
+        case ComputeSpecId::MXFP4_W4A8_F32_BF16: return ComputePolicy::W4A8AccumF32;
+        case ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16: return ComputePolicy::Int8AccumI32;
+    }
+    return ComputePolicy::Default;
+}
+
+inline constexpr ComputeSpecId to_compute_spec_id(WeightFormat fmt) noexcept {
+    switch (fmt) {
+        case WeightFormat::Bf16: return ComputeSpecId::BF16_F32_BF16;
+        case WeightFormat::Fp8Block128: return ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16;
+        case WeightFormat::Fp8PerChannel: return ComputeSpecId::FP8_PERTokenChannel_W8A8_F32_BF16;
+        case WeightFormat::Mxfp4G32: return ComputeSpecId::MXFP4_W4A8_F32_BF16;
+        case WeightFormat::Exl3Mul24: return ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
+        case WeightFormat::Int8W32: return ComputeSpecId::BF16_F32_BF16;
+    }
+    return ComputeSpecId::BF16_F32_BF16;
+}
+
 struct ResolvedQuantSpec {
     QuantDescriptor descriptor;
     QuantSpecId spec_id = QuantSpecId::BF16_V1;
@@ -93,4 +117,4 @@ inline bool is_gemm_compute_compatible(
     return false;
 }
 
-} // namespace shelf::quantization
+}

@@ -35,8 +35,10 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
+#include <shelf/inference/state/state_pool.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/program/program.h>
+#include <shelf/runtime/program/program_pass.h>
 #include <shelf/runtime/staging_layout.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
@@ -250,12 +252,21 @@ struct ExecutorConfig {
     uint32_t loop_core_end = 0;
     int32_t loop_think_start_id = 248068;
     int32_t loop_think_end_id = 248069;
-    bool hunyuan_decode_fusion = false;
-    bool plamo_megakernel = false;
-    // The family producer sets this when its resolved program can use the Qwen4 35B
-    // decode megakernel. The runtime never derives it from a checkpoint identity string.
-    bool qwen4_35b_megakernel = false;
-    bool plamo_hip_graph = false;
+    struct CustomDecodeHooks {
+        uint64_t dispatch_tag = 0;
+        ::shelf::execution::CustomProgramDispatchFn whole_program_dispatch = nullptr;
+        ::shelf::execution::CustomProgramEligibleFn whole_program_eligible = nullptr;
+        ::shelf::execution::CustomProgramFingerprintFn program_fingerprint = nullptr;
+        ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
+        ::shelf::execution::CustomLayerDispatchFn layer_dispatch = nullptr;
+        ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
+        bool restrict_graph_to_single_decode = false;
+        bool require_zero_target_taps = false;
+        uint32_t single_decode_graph_max_visible = 0;
+        const char* single_decode_graph_env_override = nullptr;
+    };
+    CustomDecodeHooks custom_decode{};
+    std::vector<std::shared_ptr<const ::shelf::runtime::IProgramPass>> custom_passes;
     bool default_verify_graph_cache = false;
     bool allow_chunked_recurrent_tree_verify = false;
     shelf::scheduling::StopTokens stop_tokens;
@@ -339,9 +350,9 @@ struct GraphCacheSlot {
     uint32_t sampling_top_k = 0;
     uint32_t attention_plan_key = 0;
     uint32_t qsa_window_count = 0;
-    bool plamo_megakernel = false;
-    bool qwen4_35b_megakernel = false;
-    uint64_t qwen4_35b_program_fingerprint = 0;
+    uint64_t custom_dispatch_tag = 0;
+    bool custom_program_active = false;
+    uint64_t custom_program_fingerprint = 0;
     uint32_t plan_scratch_slot = ::shelf::runtime::kNoWorkspace;
     size_t workspace_total_bytes = 0;
     size_t workspace_range_count = 0;
@@ -441,12 +452,15 @@ struct Executor {
             ms.kv_bf16 = make_paged_kv_bf16_view(pool);
         }
         ms.kv_dtype = static_cast<uint32_t>(pool.dtype());
+        (void)state_pools.add_pool(::shelf::state::wrap_paged_kv_pool(pool));
+        state_pools.populate_device_views(ms.state_table);
         host_model_state = ms;
     }
     bool uses_qsa_state = false;
     bool uses_ple_conv_state = false;
     std::unique_ptr<::shelf::state::QsaKeyStatePool> qsa_state_pool;
     std::unique_ptr<::shelf::state::PleConvStatePool> ple_conv_state_pool;
+    ::shelf::state::StatePoolSet state_pools;
     ExternalInputPreparer external_input_preparer;
     ExternalPrefixRestoreHandler external_prefix_restore;
     ExternalInputStatelessFn external_input_stateless;
@@ -498,7 +512,7 @@ struct Executor {
     size_t host_token_graph_staging_bytes = 0;
     ::shelf::runtime::DeviceBatchContext* host_ctx_graph_staging = nullptr;
     bool graph_failed = false;
-    ::shelf::execution::Qwen4_35bMegakernelCache* qwen4_35b_megakernel_cache = nullptr;
+    void* custom_decode_cache = nullptr;
 
     gpu::Tensor input_ids;
     gpu::Tensor loop_think_state;

@@ -162,7 +162,7 @@ Status time(Executor& exec, const InklingOptions& opts, std::span<const std::uin
 // Exact speculative decoding with the checkpoint's DSpark draft (SHELF_INKLING2_SPEC=1 with tg --mode greedy):
 // the draft proposes 7 tokens, one 8-row verify pass of the target accepts the leading matches, and the output
 // is the target's greedy sequence. The single-token decode loop runs first as the reference.
-Status speculate(const models::LoadedModel& model, Executor& exec, gpu::GpuArena& arena, const InklingOptions& opts,
+Status speculate(const inkling2::ModelWeights& model, Executor& exec, gpu::GpuArena& arena, const InklingOptions& opts,
                  const inkling2::Config& cfg, std::span<const std::uint32_t> tokens) {
     using inkling2::DSpark;
     constexpr int rows = DSpark::block, taps = DSpark::taps, width = DSpark::hidden;
@@ -185,7 +185,7 @@ Status speculate(const models::LoadedModel& model, Executor& exec, gpu::GpuArena
         if (!out.ok()) return out.status();
     }
     const double ar_seconds = std::chrono::duration<double>(Clock::now() - ar_begin).count();
-    auto drafter = DSpark::load(opts.model_dir, model.inkling2_weights(), arena, opts.context + opts.warmup + opts.tokens + 32, nullptr);
+    auto drafter = DSpark::load(opts.model_dir, model, arena, opts.context + opts.warmup + opts.tokens + 32, nullptr);
     if (!drafter.ok()) return drafter.status();
     bf16_t* previous = nullptr;
     auto status = hip_status(hipMalloc(&previous, taps * width * sizeof(bf16_t)), "inkling2: DSpark previous taps");
@@ -254,13 +254,14 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
            std::span<const std::uint32_t> tokens, std::size_t start, gpu::GpuArena& arena,
            std::size_t free_before) {
     const auto load_begin = Clock::now();
-    auto model = models::LoadedModel::load(opts.model_dir, arena, nullptr);
-    if (!model.ok()) return model.status();
+    auto loaded = inkling2::ModelWeights::load(opts.model_dir, arena, nullptr);
+    if (!loaded.ok()) return loaded.status();
+    auto model = std::make_shared<inkling2::ModelWeights>(loaded.release());
     const double load_sec = std::chrono::duration<double>(Clock::now() - load_begin).count();
     const auto weights = arena.used();
     const bool spec = opts.kind == InklingBench::Decode && std::getenv("SHELF_INKLING2_SPEC");
     const auto limit = tokens.size() - (opts.kind == InklingBench::Quality) + (spec ? 32 : 0);
-    auto exec = model.value().create_inkling2_executor(arena, limit, nullptr);
+    auto exec = inkling2::Executor::create(model, arena, limit, nullptr);
     if (!exec.ok()) return exec.status();
     std::size_t free_after, total;
     auto status = hip_status(hipMemGetInfo(&free_after, &total), "inkling2: measure VRAM");
@@ -273,7 +274,7 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
                 load_sec, opts.context, weights, kv,
                 arena.used() - weights - kv, arena.committed(), free_before > free_after ? free_before - free_after : 0);
     const auto result = opts.kind == InklingBench::Quality ? score(exec.value(), opts, tokens, cfg.unpadded_vocab, start)
-                      : spec ? speculate(model.value(), exec.value(), arena, opts, cfg, tokens)
+                      : spec ? speculate(*model, exec.value(), arena, opts, cfg, tokens)
                              : time(exec.value(), opts, tokens);
     const auto closed = exec.value().shutdown();
     return result.ok() ? closed : result;
