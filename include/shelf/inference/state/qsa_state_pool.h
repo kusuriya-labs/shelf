@@ -40,6 +40,10 @@ struct QsaKeyStatePoolDeviceView {
     uint64_t partial_layer_stride = 0;
     uint64_t count_slot_stride = 0;
     uint64_t count_layer_stride = 0;
+
+    constexpr uint64_t token_capacity() const noexcept {
+        return static_cast<uint64_t>(max_blocks) * compress_ratio;
+    }
 };
 
 struct QsaKeyStatePoolLayout {

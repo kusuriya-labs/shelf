@@ -823,6 +823,17 @@ Result<PendingBatch> submit_co_batch(
     auto vst = validate_scheduled_batch(batch, executor.config.max_batch_rows, executor.config.max_scheduled_requests);
     if (!vst.ok()) return vst;
 
+    uint32_t min_visible_tokens = UINT32_MAX;
+    uint32_t max_visible_tokens = 0u;
+    for (const ScheduledRequest& req : batch.requests) {
+        min_visible_tokens = std::min(min_visible_tokens, req.prefix_tokens + 1u);
+        max_visible_tokens = std::max(max_visible_tokens, req.prefix_tokens + req.num_tokens);
+    }
+    if (executor.uses_qsa_state &&
+        max_visible_tokens > executor.host_model_state.qsa.token_capacity()) {
+        return Status::invalid_state("QSA key pool does not cover max visible tokens", __FILE__, __LINE__);
+    }
+
     // Qwen4Exp model-level state starts at the first scheduled token of a sequence. A
     // continuing prefill chunk or a decode step leaves it alone.
     if (!executor.state_pools.empty()) {
@@ -951,17 +962,6 @@ Result<PendingBatch> submit_co_batch(
     }
     prep.stochastic_topk_eligible = stochastic_topk_eligible;
     prep.stochastic_top_k = stochastic_top_k;
-    uint64_t min_vis = UINT64_MAX;
-    uint64_t max_vis = 0;
-    for (uint32_t i = 0; i < R; ++i) {
-        if (staging[i].row_count == 0u) continue;
-        const uint64_t req_min = static_cast<uint64_t>(staging[i].prefix_length) + 1u;
-        const uint64_t req_max = static_cast<uint64_t>(staging[i].sequence_length);
-        if (req_min < min_vis) min_vis = req_min;
-        if (req_max > max_vis) max_vis = req_max;
-    }
-    const uint32_t min_visible_tokens = (min_vis == UINT64_MAX) ? 0u : static_cast<uint32_t>(min_vis);
-    const uint32_t max_visible_tokens = static_cast<uint32_t>(max_vis);
     auto upload = [&](void* dst, const void* src, std::size_t bytes) -> Status {
         hipError_t err = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
         if (err != hipSuccess) {

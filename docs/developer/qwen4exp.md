@@ -253,6 +253,14 @@ block tile 単位で書き、選択は tile ごとの radix select で上位 k �
 `position >> log2(compress_ratio)` の block で判定する。QSA 層は 4 層周期
 （0 始まりで 3, 7, ..., 47）。
 
+QSA を使う executor は、バッチ内の各要求の可視長（`prefix_tokens + num_tokens`）を、
+状態の更新や HIP Graph の再生より前に検査する。上限は `max_blocks × compress_ratio`
+トークンで、末尾ブロックが途中でも 1 ブロックを使う。bitmap の末尾の余剰ビットは容量に含めない。
+decode・verify・prefill は上限ちょうどまで実行でき、1 トークンでも超えた要求があれば
+バッチ全体に `Status::invalid_state` を返す。Qwen4-35B Megakernel を直接起動する場合は、
+ホストが `max_visible_tokens` に可視長の上限を指定する。未指定（0）の場合は KV ページ表の
+全トークンが QSA プールに収まることを確認する。
+
 ## 5. executor
 
 `build_qwen4exp_model_definition` が lowering、QSA/PLE state layout、実行 config、

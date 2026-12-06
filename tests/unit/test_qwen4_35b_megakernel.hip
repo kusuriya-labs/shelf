@@ -1025,6 +1025,7 @@ void test_eligibility_contract() {
 void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 128u;
+    constexpr uint32_t kQsaTokens = 16u;
     constexpr uint32_t kPageTokens = 16u;
     constexpr uint32_t kPages = kMaxSeq / kPageTokens;
     const auto cfg = make_qwen4_35b_synthetic_config(kVocab);
@@ -1039,7 +1040,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
 
     shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
+    lopts.max_context_tokens = kQsaTokens;
     auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
     check(lowered.ok(), "contract lower");
     if (!lowered.ok()) return;
@@ -1061,7 +1062,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     input.uses_qsa_state = true;
     input.qsa_layers = 10u;
     input.qsa_head_dim = 128u;
-    input.qsa_max_blocks = kMaxSeq / 4u;
+    input.qsa_max_blocks = kQsaTokens / 4u;
     input.qsa_compress_ratio = 4u;
     input.uses_ple_conv_state = true;
     input.ple_conv_layers = 1u;
@@ -1071,8 +1072,8 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     apply_qwen4_config(ec, cfg, weights);
     ec.max_batch_rows = 8u;
     ec.max_scheduled_requests = 1u;
-    ec.max_scheduled_output_rows = 1u;
-    ec.max_context_tokens = kMaxSeq;
+    ec.max_scheduled_output_rows = 2u;
+    ec.max_context_tokens = kQsaTokens;
     ec.external_hidden_input = true;
     ec.external_hidden_width = 2048u;
 
@@ -1140,6 +1141,14 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         dctx.workspace_bytes = ex.execution_workspace.allocation_bytes();
         dctx.custom_decode_cache = &ex.custom_decode_cache;
 
+        auto missing_bound = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+        check(!missing_bound.ok() && missing_bound.status().code() == shelf::Status::Code::invalid_state,
+              "可視長未指定で KV ページ表全体が QSA プールに収まらない場合は拒否する");
+        dctx.spec.max_visible_tokens = kQsaTokens + 1u;
+        auto too_long = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+        check(!too_long.ok() && too_long.status().code() == shelf::Status::Code::invalid_state,
+              "Megakernel はマスクの余剰ビットに収まるプール超過も拒否する");
+        dctx.spec.max_visible_tokens = kQsaTokens;
         auto direct_res = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
         check(direct_res.ok() && direct_res.value(),
               "try_qwen4_35b_megakernel returns Result<bool>{ok=true, val=true}");
@@ -1795,6 +1804,35 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 check(q35::execute_batch(ex, make_batch(seq_g.value(), reqs, {29}), stream).ok(),
                       "restored weight_slot_count executes cleanly");
             }
+            auto& sequence = seq_g.value();
+            for (uint32_t pos = sequence.position; pos + 1u < kQsaTokens; ++pos) {
+                check(q35::execute_batch(ex, make_batch(sequence, reqs, {30}), stream).ok(),
+                      "QSA プール上限の直前まで decode できる");
+            }
+            const std::vector<int32_t> candidates{31, 32};
+            auto verify = make_batch(sequence, reqs, candidates);
+            reqs[0].execution_class = rt::ExecutionClass::SPEC_VERIFY;
+            reqs[0].sample = true;
+            reqs[0].num_output_rows = 2u;
+            verify.num_prefill_requests = 0u;
+            verify.num_verify_requests = 1u;
+            auto rejected_verify = q35::execute_batch(ex, verify, stream);
+            check(!rejected_verify.ok() && rejected_verify.status().code() == shelf::Status::Code::invalid_state &&
+                      sequence.position == kQsaTokens - 1u && sequence.is_usable(),
+                  "最後の候補で QSA 容量を超える verify は状態を進めず拒否する");
+
+            shelf::execution::perf_stats_reset();
+            check(q35::execute_batch(ex, make_batch(sequence, reqs, {31}), stream).ok() &&
+                      sequence.position == kQsaTokens,
+                  "QSA プール上限ちょうどの decode は成功する");
+#ifdef SHELF_HIP_GRAPH
+            check(shelf::execution::perf_stats_instance().physical_kernel_launches == 0u,
+                  "QSA 上限ちょうどでキャプチャ済みの decode Graph を再生する");
+#endif
+            auto rejected_decode = q35::execute_batch(ex, make_batch(sequence, reqs, {32}), stream);
+            check(!rejected_decode.ok() && rejected_decode.status().code() == shelf::Status::Code::invalid_state &&
+                      sequence.position == kQsaTokens && sequence.is_usable(),
+                  "QSA プール上限を 1 トークン超える decode は状態を進めず拒否する");
 #ifdef SHELF_HIP_GRAPH
             // Rev5 #1: Standard-path (SHELF_QWEN4_35B_MEGAKERNEL=0) HIP Graph must invalidate on workspace pointer swap.
             {

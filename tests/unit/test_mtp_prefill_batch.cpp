@@ -86,6 +86,20 @@ int main() {
               "prefill 1-token tail execution_class");
     }
 
+    {
+        auto full_seq = shelf::state::PagedSequenceState{};
+        full_seq.slot = 0u;
+        full_seq.generation = 1u;
+        full_seq.max_seq_len = UINT32_MAX;
+        full_seq.position = UINT32_MAX;
+        const auto batch = shelf::runtime::detail::make_single_request_batch(
+            full_seq, requests, &single_token, 1u, full_seq.position, 1u, true, true,
+            shelf::runtime::ExecutionClass::DECODE, false, &sampling, 0u);
+        const auto st = shelf::scheduling::validate_scheduled_batch(batch, 512u, 4u);
+        check(st.code() == shelf::Status::Code::invalid_argument,
+              "可視長が 32 ビットに収まらない要求を拒否する");
+    }
+
     seq.position = 0u;
     {
         const auto batch = shelf::runtime::detail::make_single_request_batch(

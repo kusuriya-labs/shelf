@@ -809,7 +809,7 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 out.qsa_max_blocks = q4.flags;
                 out.qsa_top_k = q4.compute_spec;
                 out.qsa_scale = q4.scalar_a;
-                out.mask_bytes = ((out.qsa_max_blocks + 31u) / 32u) * 4u;
+                out.mask_bytes = (1u + (out.qsa_max_blocks - 1u) / 32u) * 4u;
             } else if (q2.scalar_a != out.rope_theta ||
                        q10.scalar_a != out.rope_attention_factor ||
                        q10.rope_table_index != out.rope_table_index ||
@@ -1818,6 +1818,17 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         ctx.model_state.qsa.compress_ratio != p.qsa_compress_ratio ||
         ctx.model_state.qsa.max_blocks != p.qsa_max_blocks) {
         return miss("incompatible qsa state pool geometry");
+    }
+
+    uint64_t visible_bound = ctx.spec.max_visible_tokens;
+    if (visible_bound == 0u) {
+        const auto& state = ctx.model_state;
+        const uint32_t page_tokens = state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4)
+            ? state.kv_rotg4.page_tokens : state.kv_bf16.page_tokens;
+        visible_bound = static_cast<uint64_t>(state.block_table.block_table_stride) * page_tokens;
+    }
+    if (visible_bound == 0u || visible_bound > ctx.model_state.qsa.token_capacity()) {
+        return Status::invalid_state("QSA key pool does not cover max visible tokens", __FILE__, __LINE__);
     }
 
     auto hidden_res = resolve_host_value(program, ValueId{p.final_hidden_slot}, ctx);

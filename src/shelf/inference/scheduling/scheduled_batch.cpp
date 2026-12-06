@@ -99,7 +99,7 @@ Status validate_scheduled_batch(
                 std::to_string(req.sequence->position) + ")";
             return Status::invalid_argument(message.c_str(), __FILE__, __LINE__);
         }
-        if (req.prefix_tokens + req.num_tokens > req.sequence->max_seq_len) {
+        if (static_cast<uint64_t>(req.prefix_tokens) + req.num_tokens > req.sequence->max_seq_len) {
             return Status::invalid_argument(
                 "prefix + num_tokens exceeds max_seq_len", __FILE__, __LINE__);
         }
