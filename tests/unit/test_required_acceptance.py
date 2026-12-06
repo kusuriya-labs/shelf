@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -18,9 +19,15 @@ class RequiredAcceptanceTests(unittest.TestCase):
             xml = root / "result.xml"
             passed = '<testcase name="one"/>'
             for cases, code, expected in [
-                    (passed, 0, {"one"}), ("", 0, {"one"}),
-                    (passed, 0, {"one", "two"}), (passed * 2, 0, {"one"}),
-                    (passed, 1, {"one"}), ('<testcase name="one"><skipped/></testcase>', 0, {"one"})]:
+                    (passed, 0, {"one"}),
+                    ("", 0, {"one"}),
+                    (passed, 0, {"one", "two"}),
+                    (passed + '<testcase name="extra"/>', 0, {"one"}),
+                    (passed * 2, 0, {"one"}),
+                    (passed, 1, {"one"}),
+                    ('<testcase name="one"><skipped/></testcase>', 0, {"one"}),
+                    ('<testcase name="one" status="disabled"/>', 0, {"one"}),
+                    ('<testcase name="one"><error>boom</error></testcase>', 0, {"one"})]:
                 with self.subTest(cases=cases, code=code, expected=expected):
                     xml.write_text("<testsuite>" + cases + "</testsuite>")
                     self.assertEqual(gate.parse_junit(xml, report, expected, code) == 0,
@@ -47,6 +54,31 @@ class RequiredAcceptanceTests(unittest.TestCase):
                         subprocess.CompletedProcess([], 0, listing, ""),
                         subprocess.CompletedProcess([], code, "", "")]):
                     self.assertNotEqual(gate.run_required_tests(root, root / "report"), 0)
+
+    def test_env_report_reads_cmake_cache_rocm_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rocm = root / "rocm-10.2"
+            (rocm / ".info").mkdir(parents=True)
+            (rocm / ".info" / "version").write_text("10.2.0-test\n")
+            compiler = rocm / "clang++"
+            compiler.write_text(f"#!{sys.executable}\nprint('AMD clang 24.0.0-test')\n")
+            compiler.chmod(0o755)
+            cache_file = root / "CMakeCache.txt"
+            cache_file.write_text(
+                f"SHELF_ROCM_ROOT:PATH={rocm}\n"
+                f"CMAKE_HIP_COMPILER:FILEPATH={compiler}\n"
+                "CMAKE_HIP_ARCHITECTURES:STRING=gfx1201\n"
+            )
+            cache = gate.read_cmake_cache(cache_file)
+            real_which = gate.shutil.which
+            with patch.dict(os.environ, {}, clear=False):
+                with patch.object(gate.shutil, "which", side_effect=lambda name: None if name == "rocm-smi" else real_which(name)):
+                    report = gate.env_report(gate.REPO_ROOT, cache)
+            self.assertIn(f"ROCM_ROOT: {rocm}", report)
+            self.assertIn("ROCM_VERSION: 10.2.0-test", report)
+            self.assertIn("HIP_VERSION: AMD clang 24.0.0-test", report)
+            self.assertIn("CMAKE_HIP_ARCHITECTURES: gfx1201", report)
 
 
 if __name__ == "__main__":

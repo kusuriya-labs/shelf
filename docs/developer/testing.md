@@ -46,7 +46,8 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 
 ## test tree の区分
 
-- `tests/unit` / `tests/kernels` — current の contract / regression / kernel 単体。
+- `tests/support` — テスト共通ヘルパー（`shelf-gpu-test-runner`、RAII 一時ディレクトリ `temp_dir.h`、CPU テストハーネス・数値比較 `test_harness.h`、config/TP fixture）。`tests/unit` / `tests/kernels` の各テストは固定 `/tmp` パスや Release で消える `assert()` を使わず、これらの共通ヘルパーを用いる。
+- `tests/unit` / `tests/kernels` — current の contract / regression / kernel 単体。`cmake/tests.cmake` の全登録は tier（`required` / `optional`）と資源（`cpu` / `gpu1` / `gpu2` / `gpu4`）を各 1 つ持ち、性能系は `perf` ラベルへ統一する（`test_cmake_test_taxonomy` で検証）。
 - `tests/server` — Python 経路の contract test。protocol 層の入力検証と HTTP 400
   回帰は `test_server_input_types.py`（両 HTTP API、GPU / model 不要）と
   `test_server_issue13_content_validation.py`（GPU / model 不要）が固定し、reasoning は
@@ -279,8 +280,9 @@ server / compute E2E は `tests/server/` の Python suite で検証する。
 追加の frontend は要らない。model directory は `SHELF_MODEL_DIR` で指定する。
 
 canonical runner は `tests/server/run_server_regression.py` である。glob ではなく明示 manifest を
-持ち、group 単位で subprocess として順次実行する。non-zero return は失敗として扱い、
-skip で通さない（自己判定した skip は exit 77 で報告される）。
+持ち、group 単位で subprocess として順次実行する。各テストには既定 600 秒のタイムアウト
+（`--timeout` / `SHELF_SERVER_TEST_TIMEOUT`）を適用し、超過時はプロセスグループ単位で回収する。
+non-zero return は失敗として扱い、skip で通さない（自己判定した skip は exit 77 で報告される）。
 
 ```bash
 SHELF_MODEL_DIR=$PWD/models/Qwen3.8-27B-FP8 \

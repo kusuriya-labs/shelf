@@ -1,26 +1,55 @@
 #!/usr/bin/env python3
-"""Required acceptance runner.
-
-Builds and runs the self-contained required test suite.
-Any skip/failure is an acceptance failure.
-"""
 import argparse
+from collections import Counter
+from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import platform
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections import Counter
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def env_report(repo_root: Path) -> str:
+def read_cmake_cache(cache_file: Path) -> dict[str, str]:
+    cache = {}
+    for line in cache_file.read_text().splitlines():
+        if not line.startswith(("#", "//")) and ":" in line and "=" in line:
+            key, value = line.split("=", 1)
+            cache[key.split(":", 1)[0]] = value
+    return cache
+
+
+def resolve_rocm_root(cache: dict[str, str] | None = None) -> Path:
+    if cache:
+        cached_root = cache.get("SHELF_ROCM_ROOT") or cache.get("CMAKE_HIP_COMPILER_ROCM_ROOT")
+        if cached_root:
+            return Path(cached_root)
+    env_root = os.environ.get("ROCM_PATH")
+    if env_root:
+        return Path(env_root)
+    core_root = Path("/opt/rocm/core")
+    if core_root.exists():
+        return core_root.resolve()
+    return Path("/opt/rocm")
+
+
+def read_rocm_version(rocm_root: Path) -> str:
+    for rel in (".info/version", ".version"):
+        version_file = rocm_root / rel
+        if version_file.is_file():
+            text = version_file.read_text().strip()
+            if text:
+                return text
+    return "unknown"
+
+
+def env_report(repo_root: Path, cache: dict[str, str] | None = None) -> str:
+    cache = cache or {}
     lines = []
     lines.append("=== Required Acceptance Report ===")
     lines.append("")
@@ -32,21 +61,22 @@ def env_report(repo_root: Path) -> str:
     lines.append("Date: " + datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     lines.append("uname -a: " + platform.uname().__str__())
     lines.append("")
-    rocm_root = Path("/opt/rocm")
-    version_file = rocm_root / ".version"
-    rocm_version = version_file.read_text().strip() if version_file.is_file() else "unknown"
-    lines.append(f"ROCM_VERSION: {rocm_version}")
+    rocm_root = resolve_rocm_root(cache)
+    lines.append(f"ROCM_ROOT: {rocm_root}")
+    lines.append(f"ROCM_VERSION: {read_rocm_version(rocm_root)}")
 
-    hipcc = shutil.which("hipcc")
-    if hipcc is None:
-        for candidate in (rocm_root / "core-7.14" / "bin" / "hipcc",
-                          rocm_root / "bin" / "hipcc"):
-            if candidate.is_file():
-                hipcc = str(candidate)
-                break
-    if hipcc:
+    compiler = cache.get("CMAKE_HIP_COMPILER") or cache.get("CMAKE_CXX_COMPILER")
+    if compiler and not Path(compiler).is_file():
+        compiler = None
+    if compiler is None:
+        candidate = rocm_root / "bin" / "hipcc"
+        if candidate.is_file():
+            compiler = str(candidate)
+        else:
+            compiler = shutil.which("hipcc")
+    if compiler:
         hip_version = subprocess.run(
-            [hipcc, "--version"], capture_output=True, text=True,
+            [compiler, "--version"], capture_output=True, text=True,
         ).stdout.splitlines()
         lines.append(f"HIP_VERSION: {hip_version[0] if hip_version else 'unknown'}")
     else:
@@ -80,8 +110,8 @@ def env_report(repo_root: Path) -> str:
         lines.append(gpu_info)
     lines.append("")
 
-    import os
-    lines.append(f"CMAKE_HIP_ARCHITECTURES: {os.environ.get('CMAKE_HIP_ARCHITECTURES', 'not set')}")
+    arch = cache.get("CMAKE_HIP_ARCHITECTURES") or os.environ.get("CMAKE_HIP_ARCHITECTURES", "not set")
+    lines.append(f"CMAKE_HIP_ARCHITECTURES: {arch}")
     return "\n".join(lines) + "\n"
 
 
@@ -162,7 +192,7 @@ def parse_junit(xml_path: Path, report_path: Path, expected: set[str], ctest_cod
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Required acceptance runner.")
     parser.add_argument("--build-dir", default=str(REPO_ROOT / "build"))
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--arch", default=None,
@@ -187,7 +217,9 @@ def main() -> int:
             "-DSHELF_BUILD_OPTIONAL_TESTS=OFF",
         ]
         if not os.environ.get("ROCM_PATH") and not shutil.which("rocm-sdk"):
-            cmake_cmd.append("-DSHELF_ROCM_ROOT=/opt/rocm")
+            fallback_root = Path("/opt/rocm/core")
+            resolved = fallback_root.resolve() if fallback_root.exists() else Path("/opt/rocm")
+            cmake_cmd.append(f"-DSHELF_ROCM_ROOT={resolved}")
         result = subprocess.run(cmake_cmd, capture_output=True, text=True)
         if result.returncode != 0:
             print("ERROR: cmake configure failed")
@@ -195,11 +227,7 @@ def main() -> int:
             print(result.stderr)
             return 1
 
-    cache = {}
-    for line in cache_file.read_text().splitlines():
-        if not line.startswith(("#", "//")) and ":" in line and "=" in line:
-            key, value = line.split("=", 1)
-            cache[key.split(":", 1)[0]] = value
+    cache = read_cmake_cache(cache_file)
     true_values = {"ON", "TRUE", "YES", "Y", "1"}
     if (Path(cache.get("CMAKE_HOME_DIRECTORY", "")).resolve() != REPO_ROOT
             or cache.get("SHELF_BUILD_TESTS", "").upper() not in true_values
@@ -222,7 +250,7 @@ def main() -> int:
             return 1
 
     with open(report_path, "w") as f:
-        f.write(env_report(REPO_ROOT))
+        f.write(env_report(REPO_ROOT, cache))
         f.write("\n=== Build result: SUCCESS ===\n")
         f.write("\n=== Running required tests ===\n")
 

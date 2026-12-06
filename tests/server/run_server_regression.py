@@ -1,43 +1,19 @@
 #!/usr/bin/env python3
-"""Canonical Shelf server regression runner.
-
-The manifest is explicit, not a glob. `support.py` must not be pulled into the
-default regression run by accident, so every participating test is named here.
-
-Usage:
-    python3 tests/server/run_server_regression.py --all
-    python3 tests/server/run_server_regression.py --group tools --group agent
-    python3 tests/server/run_server_regression.py --list
-
-Each selected test runs as a subprocess and must exit 0. A non-zero exit is a
-failure, including a missing prerequisite; nothing is silently treated as a
-skip (a test that exits 77 reports itself as skipped and is not a failure).
-
-Environment (inherited by every test):
-    SHELF_BUILD_DIR       default: <repo>/build
-    SHELF_MODEL_DIR       model directory used by every server test
-    SHELF_TEST_DEVICE     GPU device index override
-    SHELF_TEST_ARENA_GIB  arena capacity override for harness tests
-    SHELF_TEST_WORKING_SET_RESERVE_GIB
-                               working-set reserve override for harness tests
-"""
-
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import os
+from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
-from collections import OrderedDict
-from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVER_DIR = Path(__file__).resolve().parent
+DEFAULT_TIMEOUT_SECONDS = 600
 
-# Group order is the canonical `--all` order. A test appears in exactly one
-# group. Intentionally excluded from the manifest:
-#   support.py                  shared helpers, not a test
 GROUPS = OrderedDict([
     ("core", [
         "test_server_cli.py",
@@ -114,14 +90,31 @@ GROUPS = OrderedDict([
 ])
 
 
+def validate_manifest(server_dir: Path = SERVER_DIR) -> list[str]:
+    errors = []
+    seen = {}
+    for group, tests in GROUPS.items():
+        for name in tests:
+            if name in seen:
+                errors.append(f"duplicate test {name} in groups {seen[name]} and {group}")
+            else:
+                seen[name] = group
+            if not (server_dir / name).is_file():
+                errors.append(f"missing test file {name} in group {group}")
+    return errors
+
+
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Canonical Shelf server regression runner.")
     parser.add_argument("--group", action="append", default=[],
                         help="group to run (repeatable)")
     parser.add_argument("--all", action="store_true", help="run every group")
     parser.add_argument("--list", action="store_true", help="list groups and exit")
     parser.add_argument("--tail", type=int, default=40,
                         help="output lines to show for a failing test")
+    default_timeout = int(os.environ.get("SHELF_SERVER_TEST_TIMEOUT", str(DEFAULT_TIMEOUT_SECONDS)))
+    parser.add_argument("--timeout", type=int, default=default_timeout,
+                        help="per-test timeout in seconds (0 disables timeout)")
     return parser.parse_args(argv)
 
 
@@ -145,15 +138,47 @@ def test_env(extra=None):
     return env
 
 
-def run_test(name, env, tail):
-    path = SERVER_DIR / name
+def _terminate_process_group(proc: subprocess.Popen) -> str:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        output, _ = proc.communicate(timeout=5)
+        return output or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        output, _ = proc.communicate()
+        return output or ""
+
+
+def run_test(name, env, tail, timeout=DEFAULT_TIMEOUT_SECONDS, server_dir: Path = SERVER_DIR):
+    path = server_dir / name
     started = time.monotonic()
-    proc = subprocess.run(
+    effective_timeout = timeout if timeout and timeout > 0 else None
+    proc = subprocess.Popen(
         [sys.executable, "-I", "-u", str(path)],
-        cwd=str(SERVER_DIR), env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        cwd=str(server_dir), env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        start_new_session=True)
+    timed_out = False
+    try:
+        output, _ = proc.communicate(timeout=effective_timeout)
+        output = output or ""
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        output = _terminate_process_group(proc)
     duration = time.monotonic() - started
-    output = proc.stdout or ""
+    if timed_out:
+        lines = output.rstrip().splitlines()
+        shown = "\n".join(lines[-tail:]) if tail > 0 and lines else ""
+        if shown:
+            print(shown)
+        print(f"[FAIL] {name} (timeout>{timeout}s, {duration:.1f}s)")
+        return "fail"
     if proc.returncode == 77:
         print(f"[SKIP] {name} ({duration:.1f}s)")
         return "skip"
@@ -177,6 +202,11 @@ def run_test(name, env, tail):
 
 def main(argv=None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    manifest_errors = validate_manifest()
+    if manifest_errors:
+        for err in manifest_errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
     if args.list:
         for group, tests in GROUPS.items():
             print(f"{group}: {len(tests)}")
@@ -194,7 +224,7 @@ def main(argv=None) -> int:
     for group in groups:
         print(f"===== group {group} =====")
         for test in GROUPS[group]:
-            result = run_test(test, env, args.tail)
+            result = run_test(test, env, args.tail, timeout=args.timeout)
             if result == "pass":
                 passed.append(test)
             elif result == "skip":

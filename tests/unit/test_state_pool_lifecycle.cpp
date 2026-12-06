@@ -1,9 +1,11 @@
 #include <shelf/runtime/prefix_cache.h>
+#include <shelf/runtime/state_types.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/tp/sequence_mirrors.h>
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include "support/qwen4_config_fixture.h"
+#include "support/temp_dir.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -12,10 +14,21 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <sys/mman.h>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+static_assert(std::is_same_v<shelf::runtime::PageId, shelf::state::PageId>);
+static_assert(std::is_same_v<shelf::runtime::SequenceSlotId, shelf::state::SequenceSlotId>);
+static_assert(std::is_unsigned_v<shelf::runtime::PageId>);
+static_assert(std::is_unsigned_v<shelf::runtime::SequenceSlotId>);
+static_assert(shelf::runtime::kInvalidPageId == std::numeric_limits<shelf::runtime::PageId>::max());
+static_assert(shelf::runtime::kInvalidSlot == std::numeric_limits<shelf::runtime::SequenceSlotId>::max());
+static_assert(shelf::runtime::kInvalidPageId != 0);
+static_assert(shelf::runtime::kInvalidSlot != 0);
 
 namespace {
 using namespace shelf;
@@ -181,10 +194,11 @@ public:
 };
 
 void test_stage_and_tables() {
-    char tmp[] = "/tmp/shelf-rank-models-XXXXXX";
-    require(mkdtemp(tmp) != nullptr, "model test directory");
-    const std::filesystem::path root(tmp);
-    std::ofstream(root / "config.json") << shelf_test::make_qwen4_35b_config_json();
+    shelf_test::ScopedTempDir temp_dir("shelf-rank-models-");
+    require(temp_dir.ok(), "model test directory");
+    const std::filesystem::path& root = temp_dir.path();
+    require(shelf_test::write_text_file(root / "config.json", shelf_test::make_qwen4_35b_config_json()),
+            "write qwen4 config");
     auto arena = take(GpuArena::create(0, 4096));
     runtime::TpRankRuntimeConfig cfg;
     cfg.model_dir = root.string();
@@ -197,9 +211,10 @@ void test_stage_and_tables() {
             "rank builder passes stage restrictions before weight access");
     auto make_vocab = [&](const char* name, int size) {
         const auto dir = root / name;
-        std::filesystem::create_directory(dir);
-        std::ofstream(dir / "config.json") << nlohmann::json{{"vocab_size", size}};
-        std::ofstream(dir / "tokenizer.json") << R"({"model":{"type":"BPE","vocab":{"one":0}}})";
+        require(shelf_test::write_text_file(dir / "config.json", nlohmann::json{{"vocab_size", size}}.dump()),
+                "write vocab config");
+        require(shelf_test::write_text_file(dir / "tokenizer.json", R"({"model":{"type":"BPE","vocab":{"one":0}}})"),
+                "write tokenizer");
         return take(runtime::acquire_ja_langmix_tables(dir.string(), {0}));
     };
     auto a = make_vocab("first", 3);
@@ -216,7 +231,6 @@ void test_stage_and_tables() {
         }
         require(first == runtime::ja_langmix_device_classes_for_device(0), "outer session retains its table");
     }
-    std::filesystem::remove_all(root);
 }
 
 void test_registration_rollback() {

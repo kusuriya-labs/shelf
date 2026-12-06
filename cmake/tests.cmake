@@ -104,12 +104,24 @@ target_include_directories(test_stdio_request_parse PRIVATE "${CMAKE_SOURCE_DIR}
 target_include_directories(test_stdio_request_parse SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 add_test(NAME test_required_acceptance COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_required_acceptance.py")
 set_tests_properties(test_required_acceptance PROPERTIES LABELS "cpu;required")
+add_test(NAME test_cmake_test_taxonomy COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_cmake_test_taxonomy.py")
+set_tests_properties(test_cmake_test_taxonomy PROPERTIES LABELS "cpu;required")
+add_test(NAME test_kld_report COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_kld_report.py")
+set_tests_properties(test_kld_report PROPERTIES LABELS "cpu;required")
+add_test(NAME test_exl3_validate COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_exl3_validate.py")
+set_tests_properties(test_exl3_validate PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_arena_gib COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_arena_gib.py")
 set_tests_properties(test_server_arena_gib PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_ja_langmix_guard COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_ja_langmix_guard.py")
 set_tests_properties(test_server_ja_langmix_guard PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_mtp_default COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_mtp_default.py")
 set_tests_properties(test_server_mtp_default PROPERTIES LABELS "cpu;required")
+add_test(NAME test_server_random_seed COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_random_seed.py")
+set_tests_properties(test_server_random_seed PROPERTIES LABELS "cpu;required")
+add_test(NAME test_plamo3_startup COMMAND python3 "${_SHELF_TESTS_ROOT}/server/test_plamo3_startup.py")
+set_tests_properties(test_plamo3_startup PROPERTIES LABELS "cpu;required")
+add_test(NAME test_strict_tool_stream_unit COMMAND python3 "${_SHELF_TESTS_ROOT}/server/test_strict_tool_stream_unit.py")
+set_tests_properties(test_strict_tool_stream_unit PROPERTIES LABELS "cpu;required")
 add_test(NAME test_qwen4_reasoning_codec COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_qwen4_reasoning_codec.py")
 set_tests_properties(test_qwen4_reasoning_codec PROPERTIES LABELS "cpu;required")
 
@@ -125,17 +137,24 @@ shelf_add_test(NAME test_inkling2_reference SOURCE unit/test_inkling2_reference.
 add_executable(test_inkling2_gpu "${_SHELF_TESTS_ROOT}/unit/test_inkling2_gpu.cpp")
 target_link_libraries(test_inkling2_gpu PRIVATE shelf_models)
 shelf_set_rocm_rpath(test_inkling2_gpu)
+add_dependencies(test_inkling2_gpu shelf-gpu-test-runner)
 add_dependencies(shelf-required-tests test_inkling2_gpu)
 if(SHELF_BUILD_BENCHMARKS)
     set(_inkling2_bench_arg $<TARGET_FILE:shelf-bench>)
 endif()
-add_test(NAME test_inkling2_gpu COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
+add_test(NAME test_inkling2_gpu COMMAND shelf-gpu-test-runner
+    --gpu-count 1 --cost-gb 2 --timeout 240
+    --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+    -- python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
     $<TARGET_FILE:test_inkling2_gpu> gpu $<TARGET_FILE:shelf-compute> ${_inkling2_bench_arg})
 unset(_inkling2_bench_arg)
-set_tests_properties(test_inkling2_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 240)
-add_test(NAME test_inkling2_exl3_gpu COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
+set_tests_properties(test_inkling2_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 1200 SKIP_RETURN_CODE 77)
+add_test(NAME test_inkling2_exl3_gpu COMMAND shelf-gpu-test-runner
+    --gpu-count 1 --cost-gb 2 --timeout 240
+    --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+    -- python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
     $<TARGET_FILE:test_inkling2_gpu> exl3)
-set_tests_properties(test_inkling2_exl3_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 240)
+set_tests_properties(test_inkling2_exl3_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 1200 SKIP_RETURN_CODE 77)
 shelf_add_test(NAME test_safetensors_population SOURCE unit/test_safetensors_population.cpp LABELS "cpu;required" LIBRARIES shelf_io)
 shelf_add_test(NAME test_expert_slice_fixture SOURCE unit/test_expert_slice_fixture.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_weights shelf_io)
 shelf_add_test(NAME test_expert_slice_load SOURCE unit/test_expert_slice_load.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_kernels_correctness shelf_qwen35_kernels_optimized)
@@ -291,7 +310,6 @@ shelf_add_test(NAME test_dflash2_candidate_selector SOURCE unit/test_dflash2_can
 shelf_add_test(NAME test_dflash2_kv_ring SOURCE unit/test_dflash2_kv_ring.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_kernels_optimized)
 shelf_add_test(NAME test_dflash2_attention_ring SOURCE unit/test_dflash2_attention_ring.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_kernels_optimized)
 shelf_add_test(NAME test_dflash2_radix_topn SOURCE unit/test_dflash2_radix_topn.hip LABELS "gpu1;required" TIMEOUT 900 GPU_COUNT 1 GPU_COST_GB 3 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
-shelf_add_test(NAME test_dflash2_radix_topn_perf SOURCE unit/test_dflash2_radix_topn_perf.hip LABELS "gpu1;perf" TIMEOUT 1800 GPU_COUNT 1 GPU_COST_GB 6 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_qwen35_mtp_lowering SOURCE unit/test_qwen35_mtp_lowering.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35 shelf_qwen35_runtime)
 shelf_add_test(NAME test_qwen35_lowering_contract SOURCE unit/test_qwen35_lowering_contract.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_qwen35_pipeline_lowering SOURCE unit/test_qwen35_pipeline_lowering.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35)
@@ -308,7 +326,6 @@ add_test(NAME test_qwen35_gdn_gate_reference
 set_tests_properties(test_qwen35_gdn_gate_reference PROPERTIES
                      LABELS "gpu1;required"
                      TIMEOUT 420)
-shelf_add_test(NAME test_paged_types SOURCE unit/test_paged_types.cpp LABELS "cpu;required" LIBRARIES shelf_inference_state)
 shelf_add_test(NAME test_tensor SOURCE unit/test_tensor.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 LIBRARIES shelf_gpu)
 shelf_add_test(NAME test_correctness_primitives SOURCE kernels/common/test_correctness_primitives.hip LABELS "gpu1;required" TIMEOUT 30 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_correctness)
 shelf_add_test(NAME test_architecture_boundaries SOURCE unit/test_architecture_boundaries.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_core DEFS SHELF_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -725,8 +742,11 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     set_tests_properties(test_inkling2_exl3_real_gpu PROPERTIES LABELS "gpu1;external_files;optional"
         TIMEOUT 900 SKIP_RETURN_CODE 77)
 
-    shelf_add_test(NAME bench_exl3_mul24_grouped SOURCE kernels/linear/bench_exl3_mul24_grouped.hip LABELS "gpu1;optional;external_files;benchmark" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_kernels_optimized shelf_gpu)
-    target_include_directories(bench_exl3_mul24_grouped SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+    if(SHELF_BUILD_BENCHMARKS)
+        shelf_add_test(NAME bench_exl3_mul24_grouped SOURCE kernels/linear/bench_exl3_mul24_grouped.hip LABELS "gpu1;optional;external_files;perf" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_kernels_optimized shelf_gpu)
+        target_include_directories(bench_exl3_mul24_grouped SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+        shelf_add_test(NAME test_dflash2_radix_topn_perf SOURCE unit/test_dflash2_radix_topn_perf.hip LABELS "gpu1;perf;optional" TIMEOUT 1800 GPU_COUNT 1 GPU_COST_GB 6 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
+    endif()
 
     foreach(ranks IN ITEMS 2 4)
         add_test(NAME test_tp_argmax_physical_${ranks} COMMAND shelf-gpu-test-runner
@@ -778,6 +798,9 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     shelf_add_test(NAME test_hy4_peer_transfer SOURCE unit/test_hy4_peer_transfer.cpp LABELS "gpu1;optional" GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_hy4_model)
     target_link_options(test_hy4_peer_transfer PRIVATE "LINKER:--wrap=hipEventRecord")
     set_property(TARGET test_hy4_peer_transfer APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
+
+    shelf_add_test(NAME test_hy4_reduce SOURCE unit/test_hy4_reduce.cpp LABELS "gpu1;optional" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_hy4_model)
+    set_property(TARGET test_hy4_reduce APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
 
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
@@ -887,18 +910,6 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     # tap layer ids come from SHELF_MODEL_DIR_DFLASH2 when available.
     shelf_add_test(NAME test_dflash2_target_taps SOURCE unit/test_dflash2_target_taps.hip LABELS "gpu1;optional;external_files" TIMEOUT 1800 GPU_COUNT 1 GPU_COST_GB 24 LIBRARIES shelf_weights shelf_qwen35 shelf_qwen35_runtime)
     target_include_directories(test_dflash2_target_taps PRIVATE "${CMAKE_SOURCE_DIR}/src")
-
-    # Target lm_head certified proxy: real hidden probe (num_output_rows large).
-
-    # Target lm_head certified proxy: real hidden shadow (pool / margin sweep).
-
-    # Target lm_head certified proxy: isolated real-head performance (Gate 6/7).
-
-
-
-    # Model dir via SHELF_MODEL_DIR_MTP or SHELF_MODEL_DIR.
-
-
 endif()
 
 shelf_add_test(NAME test_ignore_eos SOURCE unit/test_ignore_eos.cpp LABELS "cpu;required" LIBRARIES shelf_runtime shelf_inference_state shelf_inference_scheduling)
@@ -912,12 +923,6 @@ shelf_add_test(NAME test_hy4_session SOURCE unit/test_hy4_session.cpp LABELS "cp
 target_include_directories(test_hy4_session PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_hy4_backend SOURCE unit/test_hy4_backend.cpp LABELS "cpu;required" LIBRARIES shelf_models)
 shelf_add_test(NAME test_hy4_routes SOURCE unit/test_hy4_routes.cpp LABELS "cpu;required" LIBRARIES shelf_core hip::host)
-
-add_executable(test_hy4_reduce ${CMAKE_SOURCE_DIR}/tests/unit/test_hy4_reduce.cpp)
-target_link_libraries(test_hy4_reduce PRIVATE shelf_hy4_model)
-shelf_set_rocm_rpath(test_hy4_reduce)
-set_property(TARGET test_hy4_reduce APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
-add_test(NAME hy4_reduce COMMAND test_hy4_reduce)
 
 add_executable(test_hy4_flash_layer EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/kernels/test_hy4_flash_layer.cpp)
 target_link_libraries(test_hy4_flash_layer PRIVATE shelf_hy4_model)
