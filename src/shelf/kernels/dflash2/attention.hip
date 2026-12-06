@@ -382,6 +382,7 @@ __device__ __forceinline__ void gqa_attention_body(
     uint32_t keys_alloc,
     uint32_t row,
     uint32_t kv_head,
+    uint32_t head0,
     uint32_t noise_row_stride,
     uint32_t sliding_window,
     const bf16* q_row,
@@ -398,7 +399,6 @@ __device__ __forceinline__ void gqa_attention_body(
     float* scratch = scores + static_cast<std::size_t>(keys_alloc) * kGroup;
     bf16* tile = reinterpret_cast<bf16*>(scratch + blockDim.x);
 
-    const uint32_t head0 = kv_head * kGroup;
     const int64_t query_position = static_cast<int64_t>(view.block_position_start) + row;
 
     for (uint32_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
@@ -508,13 +508,15 @@ __global__ void dflash2_attention_ring_gqa_kernel(
     bf16* output,
     uint32_t output_row_stride,
     uint32_t head_dim,
+    uint32_t sub_groups,
     uint32_t block_position_start,
     uint32_t sliding_window,
     float scale,
     bool is_causal) {
-    extern __shared__ char smem_raw[];
+    extern __shared__ __align__(16) char smem_raw[];
     const uint32_t row = blockIdx.y;
-    const uint32_t kv_head = blockIdx.x;
+    const uint32_t kv_head = blockIdx.x / sub_groups;
+    const uint32_t head0 = blockIdx.x * kAttentionGqaGroup;
     RingAttentionView view;
     view.k_ring = k_ring;
     view.v_ring = v_ring;
@@ -525,7 +527,7 @@ __global__ void dflash2_attention_ring_gqa_kernel(
     view.block_position_start = block_position_start;
     view.block_rows = block_rows;
     gqa_attention_body(
-        smem_raw, view, context_rows + block_rows, row, kv_head, noise_row_stride,
+        smem_raw, view, context_rows + block_rows, row, kv_head, head0, noise_row_stride,
         sliding_window, q + static_cast<std::size_t>(row) * q_row_stride, k_noise, v_noise,
         output + static_cast<std::size_t>(row) * output_row_stride, head_dim, scale, is_causal);
 }
@@ -542,14 +544,17 @@ __global__ void dflash2_attention_ring_gqa_requests_kernel(
     bf16* output,
     uint32_t output_row_stride,
     uint32_t head_dim,
+    uint32_t sub_groups,
     uint32_t sliding_window,
     float scale,
     uint32_t keys_alloc,
     bool is_causal) {
-    extern __shared__ char smem_raw[];
+    extern __shared__ __align__(16) char smem_raw[];
     const DFlash2RequestDescriptor& request = requests[blockIdx.z];
     const uint32_t row = blockIdx.y;
     if (row >= request.block_rows) return;
+    const uint32_t kv_head = blockIdx.x / sub_groups;
+    const uint32_t head0 = blockIdx.x * kAttentionGqaGroup;
     RingAttentionView view;
     view.k_ring = reinterpret_cast<const bf16*>(request.ring_k) + ring_layer_offset;
     view.v_ring = reinterpret_cast<const bf16*>(request.ring_v) + ring_layer_offset;
@@ -560,7 +565,7 @@ __global__ void dflash2_attention_ring_gqa_requests_kernel(
     view.block_position_start = request.block_position_start;
     view.block_rows = request.block_rows;
     gqa_attention_body(
-        smem_raw, view, keys_alloc, row, blockIdx.x, noise_row_stride, sliding_window,
+        smem_raw, view, keys_alloc, row, kv_head, head0, noise_row_stride, sliding_window,
         q + static_cast<std::size_t>(request.row_begin + row) * q_row_stride,
         k_noise + static_cast<std::size_t>(request.row_begin) * noise_row_stride,
         v_noise + static_cast<std::size_t>(request.row_begin) * noise_row_stride,
@@ -728,14 +733,25 @@ hipError_t launch_dflash2_attention_ring_gqa_bf16(
     if (context_rows > ring_capacity) {
         return hipErrorInvalidValue;
     }
-    if (q_heads != kv_heads * kAttentionGqaGroup || head_dim != kAttentionThreads) {
+    const uint32_t group = q_heads / kv_heads;
+    if ((group % kAttentionGqaGroup) != 0u || head_dim != kAttentionThreads) {
         return hipErrorNotSupported;
     }
+    const uint32_t sub_groups = group / kAttentionGqaGroup;
+    const uint64_t q_width = static_cast<uint64_t>(q_heads) * head_dim;
+    const uint64_t kv_width = static_cast<uint64_t>(kv_heads) * head_dim;
+    if (q_row_stride < q_width || output_row_stride < q_width ||
+        context_row_stride < kv_width || noise_row_stride < kv_width) {
+        return hipErrorInvalidValue;
+    }
+    if (((reinterpret_cast<uintptr_t>(k_ring) | reinterpret_cast<uintptr_t>(v_ring) |
+          reinterpret_cast<uintptr_t>(k_noise) | reinterpret_cast<uintptr_t>(v_noise)) & 15u) != 0u)
+        return hipErrorNotSupported;
     if ((context_row_stride & 7u) != 0u || (noise_row_stride & 7u) != 0u ||
         (q_row_stride & 7u) != 0u || (output_row_stride & 7u) != 0u) {
         return hipErrorNotSupported;
     }
-    const uint32_t keys = context_rows + block_rows;
+    const uint64_t keys = static_cast<uint64_t>(context_rows) + block_rows;
     const std::size_t shared_bytes =
         (static_cast<std::size_t>(kAttentionGqaGroup) * head_dim +
          static_cast<std::size_t>(keys) * kAttentionGqaGroup + kAttentionThreads) *
@@ -744,7 +760,7 @@ hipError_t launch_dflash2_attention_ring_gqa_bf16(
     if (shared_bytes > kAttentionGqaSharedBytesLimit) {
         return hipErrorNotSupported;
     }
-    dim3 grid(kv_heads, block_rows);
+    dim3 grid(q_heads / kAttentionGqaGroup, block_rows);
     dflash2_attention_ring_gqa_kernel<<<grid, kAttentionThreads, shared_bytes, stream>>>(
         reinterpret_cast<const bf16*>(q), q_row_stride,
         reinterpret_cast<const bf16*>(k_ring), reinterpret_cast<const bf16*>(v_ring),
@@ -752,7 +768,7 @@ hipError_t launch_dflash2_attention_ring_gqa_bf16(
         reinterpret_cast<const bf16*>(k_noise), reinterpret_cast<const bf16*>(v_noise),
         block_rows, noise_row_stride,
         reinterpret_cast<bf16*>(output), output_row_stride,
-        head_dim, block_position_start, sliding_window, scale, is_causal);
+        head_dim, sub_groups, block_position_start, sliding_window, scale, is_causal);
     return hipGetLastError();
 }
 
@@ -842,9 +858,19 @@ hipError_t launch_dflash2_attention_ring_gqa_requests_bf16(
         sliding_window == 0u) {
         return hipErrorInvalidValue;
     }
-    if (q_heads != kv_heads * kAttentionGqaGroup || head_dim != kAttentionThreads) {
+    const uint32_t group = q_heads / kv_heads;
+    if ((group % kAttentionGqaGroup) != 0u || head_dim != kAttentionThreads) {
         return hipErrorNotSupported;
     }
+    const uint32_t sub_groups = group / kAttentionGqaGroup;
+    const uint64_t q_width = static_cast<uint64_t>(q_heads) * head_dim;
+    if (q_row_stride < q_width || output_row_stride < q_width ||
+        kv_features < static_cast<uint64_t>(kv_heads) * head_dim) {
+        return hipErrorInvalidValue;
+    }
+    if ((ring_layer_offset & 7u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(k_noise) | reinterpret_cast<uintptr_t>(v_noise)) & 15u) != 0u)
+        return hipErrorNotSupported;
     if ((kv_features & 7u) != 0u || (q_row_stride & 7u) != 0u ||
         (output_row_stride & 7u) != 0u) {
         return hipErrorNotSupported;
@@ -857,13 +883,13 @@ hipError_t launch_dflash2_attention_ring_gqa_requests_bf16(
     if (shared_bytes > kAttentionGqaSharedBytesLimit) {
         return hipErrorNotSupported;
     }
-    dim3 grid(kv_heads, max_block_rows, request_count);
+    dim3 grid(q_heads / kAttentionGqaGroup, max_block_rows, request_count);
     dflash2_attention_ring_gqa_requests_kernel<<<grid, kAttentionThreads, shared_bytes,
                                                  stream>>>(
         reinterpret_cast<const bf16*>(q), q_row_stride, requests, ring_layer_offset,
         ring_capacity, reinterpret_cast<const bf16*>(k_noise),
         reinterpret_cast<const bf16*>(v_noise), kv_features,
-        reinterpret_cast<bf16*>(output), output_row_stride, head_dim, sliding_window, scale,
+        reinterpret_cast<bf16*>(output), output_row_stride, head_dim, sub_groups, sliding_window, scale,
         max_keys, is_causal);
     return hipGetLastError();
 }

@@ -47,7 +47,7 @@ K128 一括セットを要求する量子化方式（例: EXL3 INT8 3.05bpw）�
 | `Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 3.05bpw | 対応 | 2 / 4 | 1 |
 | `Qwen3.8-Flash-Next-EXL3-INT8-4bpw` | `qwen4_exp` | MoE / 48 層 / 512 expert | EXL3 INT8 4bpw | 未計測 | 4 | 1 |
 | `Qwen3.8-Flash-Next-DFlash2` | `qwen3` | drafter / 5 層 | — | 未対応 | — | 1 |
-| `Qwen4-35B-A3B-EXL3-INT8-4bpw` | `qwen4_moe` | MoE / 40 層 / 256 expert | EXL3 INT8 4bpw | 未計測 | 未計測 | 2 |
+| `Qwen4-35B-A3B-EXL3-INT8-4bpw` | `qwen4_moe` | MoE / 40 層 / 256 expert | EXL3 INT8 4bpw | 未計測 | 2 | 2 |
 
 - `qwen4_exp` の PP は各 stage が担当地の層、QSA state、PLE state を持つ。
   stage 間では HyperConnection の stream 全体（`hc_count * hidden_size`）を
@@ -103,10 +103,18 @@ KV の容量を優先するときは `--kv-cache-dtype rotg4:k4v4` を指定で�
 
 ```bash
 ./build/shelf-compute --model-dir "$MODEL" --device 0,1 --tensor-parallel 2 \
-  --serve-stdio --max-concurrent-requests 8 --max-num-batched-tokens 2048 \
+  --serve-stdio --max-concurrent-requests 16 --max-num-batched-tokens 2048 \
   --prefill-chunk 2048 --max-seq-len 32768 --kv-cache-dtype rotg4:k4v4 --prefix-cache 0
 ```
 
-単発で MTP を使う場合は `--mtp --mtp-drafts 2` を追加する。この構成ではターゲットが候補を 1 トークンずつ検証する。
+EP=2（`--expert-parallel 2 --tensor-parallel 1`、`axes_overlap` により attention は 2 分割・routed expert は各 GPU に 128 個ずつ配置）も Decode / BatchDecode / Verify Megakernel に対応する。
 
-実測条件と結果は [性能記録](../perf/current.md) を参照。
+```bash
+./build/shelf-compute --model-dir "$MODEL" --device 0,1 --expert-parallel 2 --tensor-parallel 1 \
+  --serve-stdio --max-concurrent-requests 16 --max-num-batched-tokens 2048 \
+  --prefill-chunk 2048 --max-seq-len 2048 --kv-cache-dtype bf16 --prefix-cache 0
+```
+
+単発および継続バッチで MTP を使う場合は `--mtp --mtp-drafts 2` を追加する。融合 Verify の範囲は BF16 KV で 2～8 行、ROTG4 KV で 2～16 行。バッチ全体の検証行数が上限を超えると標準経路を使う。単発の MTP とツリーを使わない DFlash2 は既定で候補をまとめて検証する。greedy でも通常生成と選択する ID が分岐する場合がある。候補を 1 行ずつ検証するには `SHELF_MOE_SERIAL_VERIFY=1` を指定する。
+
+単発・継続バッチの速度と greedy ID の比較は [性能記録](../perf/current.md#行数制限を適用した構成での再測定) を参照。

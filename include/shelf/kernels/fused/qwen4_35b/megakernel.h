@@ -73,6 +73,8 @@ struct alignas(64) Qwen4_35bCtrl {
     uint32_t qsa_cta_eq[kQwen4_35bGrid];
     uint32_t qsa_sel_blocks[kQwen4_35bIdxTopK + 1u];
     uint32_t tp_seq;
+    uint32_t local_expert_count;
+    uint8_t local_slots[kQwen4_35bTopK];
 };
 
 // Scratch region layout inside `scratch` (256-byte aligned base):
@@ -148,7 +150,9 @@ inline constexpr size_t kQwen4_35bOffMoeRoutedOut = kQwen4_35bOffMoeRoutedUp + 8
 
 inline constexpr size_t kQwen4_35bOffAttnPartials = 344u * 1024u;
 inline constexpr size_t kQwen4_35bTotalFixedScratchBytes =
-    kQwen4_35bOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);  // ~872 KiB
+    kQwen4_35bOffAttnPartials + 16u * kQwen4_35bAttnSplits * 258u * sizeof(float);
+static_assert(kQwen4_35bScratchOffYprime + kQwen4_35bGrid * 128u * sizeof(float) <=
+              kQwen4_35bScratchOffQCodes);
 
 inline constexpr uint32_t kQwen4_35bVerifyMaxM = 16u;
 
@@ -376,6 +380,8 @@ struct Qwen4_35bMegakernelArgs {
     uint32_t qsa_num_heads = kQwen4_35bQHeads;
     uint32_t qsa_kv_heads = kQwen4_35bKvHeads;
     uint32_t moe_inter = kQwen4_35bMoeInter;
+    uint32_t expert_begin = 0u;
+    uint32_t local_experts = kQwen4_35bExperts;
     void* fg_my_inbox = nullptr;
     void* fg_peer_inbox = nullptr;
     uint32_t* fg_my_flags = nullptr;

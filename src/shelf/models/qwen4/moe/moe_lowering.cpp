@@ -92,7 +92,7 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
     if (!st.ok()) return st;
 
     const bool skip_shared_for_tp_rank =
-        !geometry.ep_enabled && geometry.shared_scale == 0.0f;
+        (!geometry.ep_enabled || geometry.axes_overlap) && geometry.shared_scale == 0.0f;
     const RT::ValueId logits = em.linear_with_lora(
         weights.router, indices.w_router, post_norm, indices.lora_router,
         std::string(debug_prefix) + "moe_router_logits", RT::ValueDType::F32);
@@ -154,7 +154,8 @@ Result<RT::ValueId> emit_qwen4_moe(Emitter& em,
         n.include_shared = false;
         em.emit(RT::PrimitiveNode{n}, {expert_out, post_norm, logits}, {output});
         em.pg.nodes.back().debug_name = std::string(debug_prefix) + "moe_combine";
-        em.pg.nodes.back().tp_combine = 1;
+        em.pg.nodes.back().tp_combine = geometry.axes_overlap ? 0u : 1u;
+        em.pg.nodes.back().ep_combine = geometry.axes_overlap ? 1u : 0u;
         return output;
     }
     const RT::ValueId shared_gate = em.linear_with_lora(

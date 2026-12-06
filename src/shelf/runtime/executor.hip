@@ -228,9 +228,10 @@ Status build_host_execution_context(
     ctx.tp_rank = executor.config.tp != nullptr ? executor.config.tp->tp_rank
                                                 : static_cast<uint32_t>(executor.tp_rank);
     ctx.tp_size = executor.config.tp != nullptr ? executor.config.tp->tp_size : 1u;
-    if (executor.tp_barrier != nullptr && executor.ep_barrier == nullptr &&
+    if (executor.tp_barrier != nullptr &&
+        (executor.ep_barrier == nullptr || executor.ep_barrier == executor.tp_barrier) &&
         ctx.tp_size == 2u && executor.config.tp != nullptr &&
-        !executor.config.tp->ep_enabled) {
+        (!executor.config.tp->ep_enabled || executor.config.tp->axes_overlap)) {
         const auto fg = executor.tp_barrier->fine_grained_p2p_view(static_cast<int>(ctx.tp_rank));
         ctx.tp_fg_my_inbox = fg.my_inbox;
         ctx.tp_fg_peer_inbox = fg.peer_inbox;
@@ -576,8 +577,8 @@ Status launch_program_run(
         size_t tp_tail_begin = 0u;
         bool tp_mega_ran = false;
         if (!layer_output_dump_enabled() && executor.config.qwen4_35b_megakernel &&
-            executor.ep_barrier == nullptr && ctx.tp_size == 2u &&
-            ctx.tp_fg_my_inbox != nullptr) {
+            (executor.ep_barrier == nullptr || executor.ep_barrier == executor.tp_barrier) &&
+            ctx.tp_size == 2u && ctx.tp_fg_my_inbox != nullptr) {
             auto result = ::shelf::execution::try_qwen4_35b_megakernel(
                 program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
             if (!result.ok()) {

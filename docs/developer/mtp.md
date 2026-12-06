@@ -262,8 +262,8 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    `draft_proposals_device`（`TokenIdsLocation::Device`）を使い、深さ途中の D2H 同期と
    最終深さ後の不要な hidden copy を省いて verify 前に 1 回だけ D2H 転送する。
 3. **verify**: dense や qwen4exp では `[pending, draft0..draftK-1]` の `K+1` row（複数要求時は各要求の検証行）を
-   `SPEC_VERIFY` で 1 forward に流す（qwen4exp の `BF16` KV 単発 `M <= 8`・複数要求 `M <= 7` / `ROTG4` KV `M <= 16` の verify は
-   Verify Megakernel で融合実行する）。batch verify（同時複数要求）では同じ列を深さごとに
+   `SPEC_VERIFY` で 1 forward に流す（qwen4exp の Verify は BF16 KV で 2～8 行、ROTG4 KV で 2～16 行のとき、
+   Verify Megakernel で融合実行する）。Qwen4-35B-A3B の単発 greedy 生成は並列検証が既定で、`SHELF_MOE_SERIAL_VERIFY=1` で候補を 1 行ずつ検証する。batch verify（同時複数要求）では同じ列を深さごとに
    `DECODE` し、同じ深さの request を最大 4 request の Wavefront batch にまとめる。
 4. **accept**: longest prefix を取る。full accept では bonus token、partial accept では
    correction token を次 round の pending にする。

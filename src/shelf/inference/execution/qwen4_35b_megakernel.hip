@@ -254,6 +254,9 @@ struct ParsedQwen4_35bProgram {
     std::array<uint32_t, kQwen4_35bMaxTaps> tap_slots{};
     std::array<uint32_t, kQwen4_35bMaxTaps> tap_ext_slots{};
     uint32_t tap_count = 0;
+    uint32_t moe_inter = kQwen4_35bMoeInter;
+    uint32_t expert_begin = 0;
+    uint32_t local_experts = kQwen4_35bExperts;
     size_t tail_begin = 0;
 };
 
@@ -437,7 +440,26 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
     const uint32_t qsa_q_feat = (tp_size == 2u) ? 4096u : 8192u;
     const uint32_t qsa_kv_feat = (tp_size == 2u) ? 256u : 512u;
     const uint32_t qsa_o_cols = (tp_size == 2u) ? 2048u : 4096u;
-    const uint32_t moe_inter = (tp_size == 2u) ? 256u : kQwen4_35bMoeInter;
+    uint32_t local_experts = 0u;
+    uint32_t moe_inter = 0u;
+    const auto resolve_moe_shape = [&](const DispatchBinding& router) {
+        if (router.scratch_logit_experts != kQwen4_35bExperts ||
+            router.scratch_top_k != kQwen4_35bTopK) return false;
+        if (local_experts != 0u)
+            return router.scratch_experts == local_experts &&
+                   router.scratch_expert_begin == out.expert_begin;
+
+        const bool ep2 = tp_size == 2u && router.scratch_experts == kQwen4_35bExperts / 2u &&
+                         router.scratch_expert_begin == ctx.tp_rank * (kQwen4_35bExperts / 2u);
+        if (!ep2 && (router.scratch_experts != kQwen4_35bExperts ||
+                     router.scratch_expert_begin != 0u)) return false;
+        local_experts = router.scratch_experts;
+        moe_inter = tp_size == 2u && !ep2 ? kQwen4_35bMoeInter / 2u : kQwen4_35bMoeInter;
+        out.local_experts = local_experts;
+        out.expert_begin = router.scratch_expert_begin;
+        out.moe_inter = moe_inter;
+        return true;
+    };
 
     for (uint32_t li = 0u; li < kQwen4_35bLayers; ++li) {
         if (pos + 25u > total) return fail("truncated layer", pos);
@@ -873,9 +895,7 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 m2.input_slots[0] != m0.output_slots[0] ||
                 m2.scratch_slot == kNoWorkspace ||
                 m2.scratch_slot != program.plan_scratch_slot ||
-                m2.scratch_logit_experts != kQwen4_35bExperts ||
-                m2.scratch_expert_begin != 0u ||
-                m2.scratch_top_k != kQwen4_35bTopK ||
+                !resolve_moe_shape(m2) ||
                 m3.kernel_id != KernelId::MOE_PLAN_SCAN || m3.input_count != 0u || m3.output_count != 0u ||
                 !default_op_flags_scalars(m3) || !same_moe_scratch(m3) ||
                 m4.kernel_id != KernelId::MOE_PLAN_SCATTER || m4.input_count != 0u || m4.output_count != 0u ||
@@ -893,9 +913,9 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 !same_moe_scratch(m5) || !same_moe_scratch(m6) || !same_moe_scratch(m8) ||
                 m5.weight_index >= ctx.weight_count || m6.weight_index >= ctx.weight_count ||
                 m8.weight_index >= ctx.weight_count ||
-                !weight_supported_grouped(ctx.weights[m5.weight_index], kQwen4_35bExperts, moe_inter, kQwen4_35bHidden) ||
-                !weight_supported_grouped(ctx.weights[m6.weight_index], kQwen4_35bExperts, moe_inter, kQwen4_35bHidden) ||
-                !weight_supported_grouped(ctx.weights[m8.weight_index], kQwen4_35bExperts, kQwen4_35bHidden, moe_inter))
+                !weight_supported_grouped(ctx.weights[m5.weight_index], local_experts, moe_inter, kQwen4_35bHidden) ||
+                !weight_supported_grouped(ctx.weights[m6.weight_index], local_experts, moe_inter, kQwen4_35bHidden) ||
+                !weight_supported_grouped(ctx.weights[m8.weight_index], local_experts, kQwen4_35bHidden, moe_inter))
                 return fail("bad moe grouped experts", pos + 5);
             if (!is_dense_linear_kernel(m9.kernel_id) || !is_dense_linear_kernel(m10.kernel_id) ||
                 !is_dense_linear_kernel(m12.kernel_id) || m11.kernel_id != KernelId::SWIGLU ||
@@ -957,9 +977,7 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 m1.input_slots[0] != m0.output_slots[0] ||
                 m1.scratch_slot == kNoWorkspace ||
                 m1.scratch_slot != program.plan_scratch_slot ||
-                m1.scratch_logit_experts != kQwen4_35bExperts ||
-                m1.scratch_expert_begin != 0u ||
-                m1.scratch_top_k != kQwen4_35bTopK ||
+                !resolve_moe_shape(m1) ||
                 m2.kernel_id != KernelId::MOE_PLAN_SCAN || m2.input_count != 0u || m2.output_count != 0u ||
                 !default_op_flags_scalars(m2) || !same_moe_scratch(m2) ||
                 m3.kernel_id != KernelId::MOE_PLAN_SCATTER || m3.input_count != 0u || m3.output_count != 0u ||
@@ -977,9 +995,9 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
                 !same_moe_scratch(m4) || !same_moe_scratch(m5) || !same_moe_scratch(m7) ||
                 m4.weight_index >= ctx.weight_count || m5.weight_index >= ctx.weight_count ||
                 m7.weight_index >= ctx.weight_count ||
-                !weight_supported_grouped(ctx.weights[m4.weight_index], kQwen4_35bExperts, moe_inter, kQwen4_35bHidden) ||
-                !weight_supported_grouped(ctx.weights[m5.weight_index], kQwen4_35bExperts, moe_inter, kQwen4_35bHidden) ||
-                !weight_supported_grouped(ctx.weights[m7.weight_index], kQwen4_35bExperts, kQwen4_35bHidden, moe_inter))
+                !weight_supported_grouped(ctx.weights[m4.weight_index], local_experts, moe_inter, kQwen4_35bHidden) ||
+                !weight_supported_grouped(ctx.weights[m5.weight_index], local_experts, moe_inter, kQwen4_35bHidden) ||
+                !weight_supported_grouped(ctx.weights[m7.weight_index], local_experts, kQwen4_35bHidden, moe_inter))
                 return fail("bad moe grouped experts", pos + 4);
             if (m8.kernel_id != KernelId::MOE_COMBINE || m8.input_count != 3u || m8.output_count != 1u ||
                 !same_moe_scratch(m8) ||
@@ -1648,7 +1666,7 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4);
     const bool kv_ok =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4;
-    const uint32_t max_multi_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 7u;
+    const uint32_t max_multi_rows = kQwen4_35bVerifyMaxM;
     const bool tp_ok =
         (ctx.tp_size <= 1u && !ctx.tp_active) ||
         (ctx.tp_size == 2u && !ctx.tp_active &&
@@ -1710,8 +1728,7 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
                        qwen4_35b_verify_megakernel_supported()));
     }
     if (ctx.role == ExecutionRole::Verify) {
-        const uint32_t max_verify_rows =
-            is_rotg4 ? kQwen4_35bVerifyMaxM : (ctx.num_verify_requests == 1u ? 8u : 7u);
+        const uint32_t max_verify_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 8u;
         return env_default_on("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL") &&
                ctx.actual_rows >= 2u &&
                ctx.actual_rows <= max_verify_rows &&
@@ -1872,7 +1889,9 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.gdn_key_heads = (args.tp_size == 2u) ? 8u : kQwen4_35bGdnKeyHeads;
     args.qsa_num_heads = (args.tp_size == 2u) ? 8u : kQwen4_35bQHeads;
     args.qsa_kv_heads = expected_kv_heads;
-    args.moe_inter = (args.tp_size == 2u) ? 256u : kQwen4_35bMoeInter;
+    args.moe_inter = p.moe_inter;
+    args.expert_begin = p.expert_begin;
+    args.local_experts = p.local_experts;
     args.fg_my_inbox = ctx.tp_fg_my_inbox;
     args.fg_peer_inbox = ctx.tp_fg_peer_inbox;
     args.fg_my_flags = ctx.tp_fg_my_flags;

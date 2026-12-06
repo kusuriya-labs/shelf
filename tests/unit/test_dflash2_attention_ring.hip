@@ -220,7 +220,9 @@ static void compare_ring(
                 mismatch == 0 ? "yes" : "no", got.size() - mismatch, got.size());
     check(mismatch == 0, tag + " ring vs contiguous bit exact");
 
-    if (c.q_heads == 4u * c.kv_heads && c.head_dim == 128u) {
+    if (c.q_heads % (4u * c.kv_heads) == 0u && c.head_dim == 128u) {
+        check(hipMemsetAsync(dout.data<bf16_t>(), 0xff, want.size() * sizeof(bf16_t), stream) ==
+                  hipSuccess, tag + " clear gqa output");
         const hipError_t gerr = shelf::kernel::launch_dflash2_attention_ring_gqa_bf16(
             dq.data<bf16_t>(), q_features, dkr.data<bf16_t>(), dvr.data<bf16_t>(), c.capacity,
             c.context_rows, c.context_start, kv_features, dkn.data<bf16_t>(), dvn.data<bf16_t>(),
@@ -239,6 +241,44 @@ static void compare_ring(
         std::printf("  %-34s gqa bit-exact=%s (%zu/%zu)\n", tag.c_str(),
                     gm == 0u ? "yes" : "no", got_g.size() - gm, got_g.size());
         check(gm == 0, tag + " gqa ring vs contiguous bit exact");
+        if (c.q_heads == 8u * c.kv_heads && c.block_rows >= 2u) {
+            shelf::kernel::DFlash2RequestDescriptor host[2]{};
+            for (auto& request : host) {
+                request.ring_k = dkr.data<bf16_t>();
+                request.ring_v = dvr.data<bf16_t>();
+                request.context_rows = c.context_rows;
+                request.context_start_position = c.context_start;
+                request.block_position_start = c.block_start;
+            }
+            host[0].block_rows = 1u;
+            host[1].block_rows = c.block_rows - 1u;
+            host[1].row_begin = 1u;
+            auto storage = arena.allocate_aligned(sizeof(host), alignof(decltype(host)));
+            check(storage.ok(), tag + " request allocation");
+            if (!storage.ok()) return;
+            auto backing = storage.release();
+            auto* descriptors = static_cast<shelf::kernel::DFlash2RequestDescriptor*>(backing.data());
+            check(hipMemcpy(descriptors, host, sizeof(host), hipMemcpyHostToDevice) == hipSuccess,
+                  tag + " request upload");
+            std::vector<bf16_t> reference(want.size());
+            for (bool grouped : {false, true}) {
+                auto launch = grouped ? shelf::kernel::launch_dflash2_attention_ring_gqa_requests_bf16
+                                      : shelf::kernel::launch_dflash2_attention_ring_requests_bf16;
+                check(hipMemsetAsync(dout.data<bf16_t>(), 0xff, want.size() * sizeof(bf16_t), stream) ==
+                          hipSuccess, tag + " clear request output");
+                check(launch(dq.data<bf16_t>(), q_features, descriptors, 2u, host[1].block_rows,
+                             c.context_rows + host[1].block_rows, c.capacity, 0u, dkn.data<bf16_t>(),
+                             dvn.data<bf16_t>(), kv_features, dout.data<bf16_t>(), q_features,
+                             c.q_heads, c.kv_heads, c.head_dim, c.window, c.scale, stream, true) ==
+                          hipSuccess, tag + " request launch");
+                check(hipStreamSynchronize(stream) == hipSuccess, tag + " request sync");
+                auto& output = grouped ? got_g : reference;
+                check(hipMemcpy(output.data(), dout.data<bf16_t>(), output.size() * sizeof(bf16_t),
+                                hipMemcpyDeviceToHost) == hipSuccess, tag + " request read");
+            }
+            check(std::memcmp(reference.data(), got_g.data(), reference.size() * sizeof(bf16_t)) == 0,
+                  tag + " ragged GQA requests bit exact");
+        }
     }
 }
 
@@ -424,6 +464,8 @@ int main() {
         c.random = true;
         c.seed = 77u;
         run_compare(arena, stream, c, "gqa one wrap ctx8 start3 cap8");
+        c.q_heads = 16u;
+        run_compare(arena, stream, c, "gqa 16/2 wrapped ring");
     }
     {
         RingAttentionCase c;

@@ -765,7 +765,15 @@ void test_eligibility_contract() {
     ctx.actual_rows = 8u;
     ctx.num_requests = 8u;
     ctx.num_decode_requests = 8u;
-    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=8 BF16 BatchDecode rejected");
+    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=8 BF16 BatchDecode accepted");
+    ctx.actual_rows = 16u;
+    ctx.num_requests = 16u;
+    ctx.num_decode_requests = 16u;
+    check(shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=16 BF16 BatchDecode accepted");
+    ctx.actual_rows = 17u;
+    ctx.num_requests = 17u;
+    ctx.num_decode_requests = 17u;
+    check(!shelf::execution::qwen4_35b_megakernel_eligible(ctx), "B=17 BF16 rejected");
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
     ctx.actual_rows = 16u;
     ctx.num_requests = 16u;
@@ -879,7 +887,11 @@ void test_eligibility_contract() {
         check(shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 single M=8 accepted");
         vctx.num_requests = 2u;
         vctx.num_verify_requests = 2u;
-        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 multi M=8 rejected");
+        check(shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 multi M=8 accepted");
+        vctx.num_requests = 4u;
+        vctx.num_verify_requests = 4u;
+        vctx.actual_rows = 16u;
+        check(!shelf::execution::qwen4_35b_megakernel_eligible(vctx), "verify BF16 multi M=16 rejected");
         vctx.num_requests = 1u;
         vctx.num_verify_requests = 1u;
         vctx.actual_rows = 9u;
@@ -3244,8 +3256,9 @@ void run_verify_parity_suite(const char* tag,
         uint64_t launches = 0u;
     };
 
+    const bool standard_verify = kv_dtype == shelf::kernel::KVCacheDType::BF16 && m_rows > 8u;
     auto run_once = [&](bool enable_mega, VerifyRunResult& out) {
-        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega && !standard_verify ? "1" : "0", 1);
         setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
 
@@ -3383,6 +3396,7 @@ void run_verify_parity_suite(const char* tag,
         vbatch.num_prefill_requests = 0u;
         vbatch.speculative_verify = true;
 
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         shelf::execution::perf_stats_reset();
         auto vr = q35::execute_batch(ex, vbatch, stream, opts);
         if (!vr.ok()) {
@@ -3456,7 +3470,15 @@ void run_verify_parity_suite(const char* tag,
                 static_cast<unsigned long long>(ref_res.launches),
                 static_cast<unsigned long long>(mega_res.launches));
     check(ref_res.launches > 500u, "verify ref launches > 500");
-    check(mega_res.launches > 0u && mega_res.launches <= 8u, "verify mega launches <= 8");
+    if (standard_verify) {
+        check(mega_res.launches == ref_res.launches, "BF16 verify uses standard dispatch above eight rows");
+        check(mega_res.logits == ref_res.logits && mega_res.gdn_conv_hist == ref_res.gdn_conv_hist &&
+              mega_res.compact_delta == ref_res.compact_delta && mega_res.compact_k == ref_res.compact_k &&
+              mega_res.compact_a == ref_res.compact_a && mega_res.ple_hist == ref_res.ple_hist,
+              "BF16 verify fallback preserves logits and rollback history");
+    } else {
+        check(mega_res.launches > 0u && mega_res.launches <= 8u, "verify mega launches <= 8");
+    }
     check(mega_res.gdn_rec_before == mega_res.gdn_rec_after,
           "verify mega defers GDN recurrent state writeback");
 
@@ -3814,6 +3836,10 @@ int main() {
     run_verify_parity_suite("Verify EXL3-4.0bpw + taps[19,23,27,31,35] + ROTG4-k4v4", 8u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, false, 4u,
                             {19u, 23u, 27u, 31u, 35u});
+    for (uint32_t rows : {9u, 15u, 16u}) {
+        run_verify_parity_suite("Verify hybrid HC + BF16-KV", rows,
+                                shelf::kernel::KVCacheDType::BF16, {}, stream, true);
+    }
     run_verify_parity_suite("Verify EXL3-4.0bpw + ROTG4-k4v4", 16u,
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
 
@@ -3822,6 +3848,8 @@ int main() {
     run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 4u,
                                   shelf::kernel::KVCacheDType::BF16, {}, stream);
     run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 6u,
+                                  shelf::kernel::KVCacheDType::BF16, {}, stream);
+    run_batch_decode_parity_suite("BatchDecode EXL3-4.0bpw + BF16-KV", 16u,
                                   shelf::kernel::KVCacheDType::BF16, {}, stream);
     run_batch_decode_parity_suite("BatchDecode EXL3-3.5bpw + ROTG4-k4v4", 4u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);

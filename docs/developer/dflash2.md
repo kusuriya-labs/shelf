@@ -340,12 +340,8 @@ argument として渡す。
     correctness oracle として残す。
   - `launch_dflash2_attention_ring_bf16`: persistent ring から slot 計算で context を読む
     汎用実装。任意の GQA 比・`is_causal` 両対応で、mask / GQA / softmax は stateless と同一。
-  - `launch_dflash2_attention_ring_gqa_bf16`: GQA=4 向け最適化経路。1 WG = 1 block row × 1 KV head
-    で 4 q head を処理し、K/V を LDS tile へ uint4 coalesced load して 4 head で共有する。
-    数学は参照実装と **bit-exact**。
-- GQA kernel の制限（不成立時は `hipErrorNotSupported`）: `q_heads == 4 * kv_heads`、
-  `head_dim == 128`、strides の 8 要素倍数、dynamic LDS ≤ 60KB。executor は既定で GQA を
-  使い、NotSupported のとき（例: `q_heads == 8 * kv_heads`）ring 汎用実装へ自動フォールバックする。
+  - `launch_dflash2_attention_ring_gqa_bf16` は、1 個の KV head に対応する query head を 4 個ずつ処理する。各ワークグループは同じ行の K/V タイルを LDS に一度読み込み、4 個の query head で共有する。GQA 比が 8 の Qwen4-35B-A3B では、1 個の KV head を 2 個のワークグループが担当する。
+- ベクトル化経路は GQA 比が 4 の倍数、head_dim が 128、行ストライドが 8 要素の倍数、動的 LDS が 60 KiB 以下の場合に使う。K/V の読み込み元は 16 バイト境界にそろえる。要求記述子を使う場合は ring の層オフセットも 8 要素の倍数とする。`hipErrorNotSupported` の場合は汎用 ring 実装に切り替える。
   `SHELF_DFLASH2_ATTENTION_REFERENCE=1` で参照実装を固定できる。
 
 ### final normalization / dtype contract
@@ -1202,7 +1198,7 @@ target tap は層の完了出力を stream 方向に平均した `[rows, hidden=
 - `--serve-stdio` と `--kv-cache-dtype fp8|rotg4[:FORMAT]` は serve mode と併用できる。
 - target 層数 > 最大 tap、`conv_kernel_size == 2` を要求する。
 - attention の可視長は `sliding_window` である。radix 用 ring の追加容量は [prefix cache の DFlash2 経路](prefix_cache.md#dflash2-経路) に従う。
-- attention GQA kernel は `q_heads == 4 * kv_heads`、`head_dim == 128` を要求し、それ以外は
+- attention GQA kernel は `(q_heads / kv_heads) % 4 == 0`、`head_dim == 128` を要求し、それ以外は
   ring 参照実装へフォールバックする（不成立自体はエラーではない）。
 - `--dflash2-drafts` は `block_size - 1` 以下。`block_size <= max_batch_rows` を
   満たす必要がある。
