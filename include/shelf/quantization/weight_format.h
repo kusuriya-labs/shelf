@@ -44,7 +44,7 @@ struct FormatTraits {
 inline constexpr FormatTraits kFormatTraitsTable[6] = {
     {WeightFormat::Bf16, ActivationFormat::Bf16, ComputePolicy::Bf16AccumF32, 1u, 1u, true, true, true, false},
     {WeightFormat::Fp8Block128, ActivationFormat::Fp8Block128, ComputePolicy::W8A8AccumF32, 128u, 128u, true, true, true, false},
-    {WeightFormat::Fp8PerChannel, ActivationFormat::Fp8PerToken, ComputePolicy::W8A8AccumF32, 64u, 1u, true, false, false, false},
+    {WeightFormat::Fp8PerChannel, ActivationFormat::Fp8PerToken, ComputePolicy::W8A8AccumF32, 128u, 1u, true, false, false, false},
     {WeightFormat::Mxfp4G32, ActivationFormat::Mxfp4RowRef, ComputePolicy::W4A8AccumF32, 64u, 16u, true, true, true, false},
     {WeightFormat::Exl3Mul24, ActivationFormat::Exl3RotatedInt8, ComputePolicy::Int8AccumI32, 128u, 128u, true, true, true, true},
     {WeightFormat::Int8W32, ActivationFormat::Bf16, ComputePolicy::Bf16AccumF32, 32u, 1u, true, true, false, false},

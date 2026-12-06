@@ -9,7 +9,6 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/runtime/state_types.h>
 #include <algorithm>
@@ -71,6 +70,7 @@ ContinuousBatcher::ContinuousBatcher(
 }
 
 ContinuousBatcher::~ContinuousBatcher() noexcept {
+    (void)spec_coordinator_.shutdown();
     shutdown_ngram_verify();
 }
 
@@ -206,6 +206,10 @@ bool supports_ngram_history_layout(const GdnStatePoolDeviceView& gdn) {
 bool supports_ngram_history(const GdnStatePoolDeviceView& gdn) {
     if (gdn.recurrent_base == nullptr) return true;
     return supports_ngram_history_layout(gdn);
+}
+
+Status ContinuousBatcher::set_spec_drafter(std::unique_ptr<spec::ISpecDrafter> drafter) {
+    return spec_coordinator_.attach_drafter(std::move(drafter));
 }
 
 Status ContinuousBatcher::set_ngram_verify(
@@ -392,6 +396,10 @@ Status ContinuousBatcher::finish_request(
     if (!retry && prefix_cache_ != nullptr) {
         prefix_cache_->release_reuse_slot(request.id);
     }
+    if (spec_coordinator_.has_drafter() && request.sequence.is_allocated()) {
+        (void)spec_coordinator_.on_sequence_finish(request.sequence.slot);
+    }
+    Status dflash_release = Status::make_ok();
     if (request.dflash != nullptr) {
         if (request.dflash->ready) {
             auto& stats = request.dflash_stats;
@@ -756,7 +764,9 @@ Result<StepResult> ContinuousBatcher::step() {
             return can_grant_pages(projected, projected.processes.size() - 1,
                                    kv_pages_for_tokens(tokens, config_.page_tokens));
         };
-        auto admit_st = admit_request(request, seq_pool_, gdn_pool_, kv_pool_, stream_);
+        auto admit_st = !executor_.state_pools.empty()
+            ? admit_request(request, seq_pool_, executor_.state_pools, kv_pool_, stream_)
+            : admit_request(request, seq_pool_, gdn_pool_, kv_pool_, stream_);
         if (!admit_st.ok()) {
             break;
         }
@@ -2196,8 +2206,8 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
         executor_.config.max_scheduled_output_rows, config_.max_num_batched_tokens}) / active_count;
     if (dflash_.batch->tree_budget != 0u)
         verify_rows_per_slot = std::min(verify_rows_per_slot, 2u * dflash_.batch->tree_budget - 1u);
-    const uint32_t verify_cap = executor_.config.qwen4_35b_megakernel
-        ? std::min<uint32_t>({kMaxBlockSize - 1u, kernel::kQwen4_35bVerifyMaxM - 1u, 7u})
+    const uint32_t verify_cap = executor_.config.custom_decode.verify_draft_cap != 0u
+        ? std::min<uint32_t>(kMaxBlockSize - 1u, executor_.config.custom_decode.verify_draft_cap)
         : kMaxBlockSize - 1u;
     const uint32_t independent_limit = std::min<uint32_t>(
         verify_cap, verify_rows_per_slot > 0u ? verify_rows_per_slot - 1u : 0u);

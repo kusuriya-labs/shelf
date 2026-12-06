@@ -322,24 +322,25 @@ grouped-expert の実装と選択は `models/tp_rank_model.cpp` /
   物理ロード・TP/EP スライス・preshuffle・配置方針は `WeightStore` / `IQuantCodec`（`shelf/weights/weight_store.h`, `quant_codec.h`）に集約し、
   `WeightSlot` はタグ付き payload union と `exl3_layout_flags` を持つ trivially copyable な POD として Hot Path へ渡す。
 - **Model 自己記述・Backend 契約（`shelf::models` / `shelf::engine` / `shelf::runtime`）**:
-  各モデルの能力・サポート形式・並列制約は `ModelDescriptor` / `ModelCapabilities`（`shelf/models/model_descriptor.h`）で自己記述する。
-  独自ループを持つモデルは `IInferenceBackend`（`shelf/runtime/inference_backend.h`, `shelf/engine/inference_backend.h`）で隔離し、
+  各モデルの能力・サポート形式・並列制約は `ModelDescriptor` / `ModelCapabilities` / `IModelInstance`（`shelf/models/model_descriptor.h`）で自己記述し、`model_policy` の検証も `validate_session_config` へ集約する。
+  独自ループを持つモデル（`inkling2`, `hy4_flash`）は `IInferenceBackend`（`shelf/runtime/inference_backend.h`, `shelf/engine/inference_backend.h`, `shelf/models/hy4_flash/backend.h`）で隔離し、
   `shelf::models::LoadedModel` や `apps/compute` に具象モデル型を露出させない。
   実行時チューニングは `RuntimeTuning`（`shelf/core/runtime_tuning.h`）で明示的に受け渡し、CLI からの `setenv` 書き戻しを行わない。
 - **State Pool・Spec State 契約（`shelf::state` / `shelf::kernel`）**:
   KV / GDN / QSA / PLE などの状態プールは `IStatePool` と `StatePoolSet`（`shelf/inference/state/state_pool.h`）で統一管理し、
-  Prefix Cache のスナップショット退避・復元をプール非依存に行う。
+  リクエスト受付（`admit_request`）および Prefix Cache のスナップショット退避・復元をプール非依存に行う。
   投機デコードの QSA / PLE 状態履歴は `SpecStatePools` / `SpecStateHistory`（`shelf/inference/state/spec_state_history.h`）を正本とし、
-  DFlash2 と MTP で共有する。Hot Path 向けには固定レイアウト POD の `StateViewTable`（`shelf/kernels/state_view_table.h`）を渡す。
+  DFlash2 と MTP で共有する。Hot Path のディスパッチャ（GDN / QSA / PLE）は固定レイアウト POD の `StateViewTable`（`shelf/kernels/state_view_table.h`）を一次参照先として使用する。
 - **Speculative Drafter 契約（`shelf::runtime::spec` / `shelf::runtime::mtp`）**:
   Online N-gram / DFlash2 / MTP は共通インターフェース `ISpecDrafter`（`shelf/runtime/spec/spec_drafter.h`,
-  `shelf/runtime/mtp/mtp_spec_drafter.h`）を通じて、`TargetFeedbackRequirements`・`DraftProposal`・`VerifyFeedback` をやり取りする。
+  `shelf/runtime/mtp/mtp_spec_drafter.h`）を通じて、`TargetFeedbackRequirements`・`DraftProposal`・`VerifyFeedback` をやり取りし、
+  `SpecDecodeCoordinator`（`shelf/runtime/spec/spec_coordinator.h`）が提案・検証受理・`SpecStateHistorySet` ロールバックおよび `ContinuousBatcher` とのライフサイクルを統一オーケストレーションする。
 - **Program コンパイル・Execution 契約（`shelf::runtime` / `shelf::execution`）**:
   `build_program` は Cold Path の `IProgramPass` パイプライン（`QuantLoweringPass` / `GenericFusionPass` /
   モデル固有カスタム Pass / `WorkspacePlanningPass`、`shelf/runtime/program/program_pass.h`）を実行し、
   レイアウト決定性のための `Program::layout_fingerprint` を算出する。
-  モデル固有の高速化デコード経路は `ExecutorConfig::CustomDecodeHooks`（関数ポインタ、`void* custom_decode_cache`、
-  `destroy_cache`）経由で注入し、`shelf_runtime` や `shelf_inference_execution` にモデル固有実装を逆流させない。
+  `GenericFusionPass` はプロデューサ量子化フュージョン（FP8 / MXFP4 の SwiGLU・Norm・ResidualNorm・SiLU）をコンパイル時に O(N) で事前照合して `DispatchBinding` へ注釈し、Hot Path ディスパッチは O(1) で判定する。
+  モデル固有の高速化デコード経路（`plamo3`, `qwen4`, `hunyuan_dense`）は各モデル層（`models/<family>/model/`）に配置して `ExecutorConfig::CustomDecodeHooks`（関数ポインタ、`void* custom_decode_cache`、`destroy_cache`）経由で注入し、`shelf_runtime` や `shelf_inference_execution` にモデル固有実装を逆流させない。
   `linear_selector` と `paged_attention_selector` はモデル実寸の allowlist を持たず、アライメント・head dim・dtype 等の数学的制約のみで判定する。
 
 ## 依存ルール（enforced by `test_architecture_boundaries`）

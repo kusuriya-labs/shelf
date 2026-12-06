@@ -74,29 +74,11 @@ Status validate_model_runtime_options(const ModelRuntimeRequest& request,
             return validate_session_config(probe_res.value().capabilities, request);
         }
     }
-    if (resolved.model_class == ModelClass::HunyuanDense) {
-        if (request.tensor_parallel != 1u || request.pipeline_parallel != 1u ||
-            request.mtp || request.dflash2) {
-            return Status::unsupported(
-                "hunyuan_v1_dense: parallel and speculative execution are not supported",
-                __FILE__, __LINE__);
-        }
-        return Status::make_ok();
+    ModelCapabilities caps = default_capabilities_for_class(resolved.model_class);
+    if (resolved.plamo_max_seq_len != 0u) {
+        caps.max_context_limit = resolved.plamo_max_seq_len;
     }
-    if (resolved.model_class == ModelClass::Plamo3) {
-        const std::uint32_t limit = resolved.plamo_max_seq_len != 0u ? resolved.plamo_max_seq_len : 2048u;
-        if (request.max_seq_len > limit) {
-            return Status::invalid_argument(
-                "plamo3: max_seq_len exceeds the model limit", __FILE__, __LINE__);
-        }
-        if (request.tensor_parallel != 1u || request.pipeline_parallel != 1u ||
-            request.mtp || request.dflash2) {
-            return Status::unsupported(
-                "plamo3: parallel and speculative execution are not supported",
-                __FILE__, __LINE__);
-        }
-    }
-    return Status::make_ok();
+    return validate_session_config(caps, request);
 }
 
 std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass) {

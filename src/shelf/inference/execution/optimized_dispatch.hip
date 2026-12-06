@@ -1796,6 +1796,9 @@ Result<OptimizedLaunchResult> try_launch_fp8_swiglu_quantize(
     if (!enabled || ctx.value_trace || ctx.layer_override_count ||
         i + 2u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& swiglu = program.dispatches[i];
+    if (swiglu.prematched_fusion_validated &&
+        swiglu.prematched_fusion != ::shelf::runtime::DispatchFusionKind::SWIGLU_FP8_QUANT)
+        return miss;
     const auto& quant = program.dispatches[i + 1u];
     const auto& linear = program.dispatches[i + 2u];
     if (swiglu.kernel_id != KernelId::SWIGLU ||
@@ -1816,9 +1819,11 @@ Result<OptimizedLaunchResult> try_launch_fp8_swiglu_quantize(
         (out_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
          out_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
         return miss;
-    for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
-        for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
-            if (program.dispatches[j].input_slots[k] == swiglu.output_slots[0]) return miss;
+    if (!swiglu.prematched_fusion_validated) {
+        for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
+            for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
+                if (program.dispatches[j].input_slots[k] == swiglu.output_slots[0]) return miss;
+    }
     PhysicalElementwiseLaunch elem{};
     auto resolved_elem = resolve_elementwise_physical(program, swiglu, ctx, elem);
     if (!resolved_elem.ok()) return resolved_elem.status();
@@ -1867,6 +1872,9 @@ Result<OptimizedLaunchResult> try_launch_fp8_norm_quantize(
     if (!enabled || ctx.value_trace || ctx.layer_override_count ||
         i + 2u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& norm = program.dispatches[i];
+    if (norm.prematched_fusion_validated &&
+        norm.prematched_fusion != ::shelf::runtime::DispatchFusionKind::RMS_NORM_FP8_QUANT)
+        return miss;
     const auto& quant = program.dispatches[i + 1u];
     const auto& linear = program.dispatches[i + 2u];
     if (norm.kernel_id != KernelId::RMS_NORM ||
@@ -1887,9 +1895,11 @@ Result<OptimizedLaunchResult> try_launch_fp8_norm_quantize(
         (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
          norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
         return miss;
-    for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
-        for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
-            if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+    if (!norm.prematched_fusion_validated) {
+        for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
+            for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
+                if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+    }
     PhysicalRmsNormLaunch n{};
     auto resolved_norm = resolve_rmsnorm_physical(program, norm, ctx, n);
     if (!resolved_norm.ok()) return resolved_norm.status();
@@ -1940,6 +1950,9 @@ Result<OptimizedLaunchResult> try_launch_fp8_residual_norm_quantize(
     if (!enabled || ctx.value_trace || ctx.layer_override_count ||
         i + 3u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& add = program.dispatches[i];
+    if (add.prematched_fusion_validated &&
+        add.prematched_fusion != ::shelf::runtime::DispatchFusionKind::RESIDUAL_RMS_NORM_FP8_QUANT)
+        return miss;
     const auto& norm = program.dispatches[i + 1u];
     const auto& quant = program.dispatches[i + 2u];
     const auto& linear = program.dispatches[i + 3u];
@@ -1957,15 +1970,17 @@ Result<OptimizedLaunchResult> try_launch_fp8_residual_norm_quantize(
     if (linear.weight_index >= ctx.weight_count) return miss;
     const auto& w = ctx.weights[linear.weight_index];
     if (w.format != ::shelf::quantization::WeightFormat::Fp8Block128 || w.cols != 5120u || w.k_padded != 5120u) return miss;
-    const auto* norm_binding =
-        program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
-    if (norm_binding == nullptr ||
-        (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
-        return miss;
-    for (size_t j = i + 3u; j < program.dispatches.size(); ++j)
-        for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
-            if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+    if (!add.prematched_fusion_validated) {
+        const auto* norm_binding =
+            program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
+        if (norm_binding == nullptr ||
+            (norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
+             norm_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
+            return miss;
+        for (size_t j = i + 3u; j < program.dispatches.size(); ++j)
+            for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
+                if (program.dispatches[j].input_slots[k] == norm.output_slots[0]) return miss;
+    }
     PhysicalRmsNormLaunch n{};
     auto resolved_norm = resolve_rmsnorm_physical(program, norm, ctx, n);
     if (!resolved_norm.ok()) return resolved_norm.status();
@@ -2071,6 +2086,9 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_swiglu_quantize(
     if (!mxfp4_producer_enabled() || ctx.value_trace || ctx.layer_override_count ||
         i + 2u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& swiglu = program.dispatches[i];
+    if (swiglu.prematched_fusion_validated &&
+        swiglu.prematched_fusion != ::shelf::runtime::DispatchFusionKind::SWIGLU_MXFP4_QUANT)
+        return miss;
     const auto& quant = program.dispatches[i + 1u];
     if (swiglu.kernel_id != KernelId::SWIGLU || swiglu.input_count != 2u ||
         swiglu.output_count != 1u)
@@ -2078,7 +2096,8 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_swiglu_quantize(
     PhysicalActivationQuantizeLaunch q{};
     if (!mxfp4_quant_consumer_matches(program, i + 1u, i + 2u, ctx, q)) return miss;
     if (swiglu.output_slots[0] != quant.input_slots[0]) return miss;
-    if (!mxfp4_value_is_exclusive(program, swiglu.output_slots[0], i + 2u,
+    if (!swiglu.prematched_fusion_validated &&
+        !mxfp4_value_is_exclusive(program, swiglu.output_slots[0], i + 2u,
                                   program.dispatches.size()))
         return miss;
     PhysicalElementwiseLaunch elem{};
@@ -2118,6 +2137,9 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_norm_quantize(
     if (!mxfp4_producer_enabled() || ctx.value_trace || ctx.layer_override_count ||
         i + 2u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& norm = program.dispatches[i];
+    if (norm.prematched_fusion_validated &&
+        norm.prematched_fusion != ::shelf::runtime::DispatchFusionKind::RMS_NORM_MXFP4_QUANT)
+        return miss;
     const auto& quant = program.dispatches[i + 1u];
     if (norm.kernel_id != KernelId::RMS_NORM || norm.input_count != 1u ||
         norm.output_count != 1u)
@@ -2125,14 +2147,16 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_norm_quantize(
     PhysicalActivationQuantizeLaunch q{};
     if (!mxfp4_quant_consumer_matches(program, i + 1u, i + 2u, ctx, q)) return miss;
     if (norm.output_slots[0] != quant.input_slots[0]) return miss;
-    const auto* binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
-    if (binding == nullptr ||
-        (binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
-        return miss;
-    if (!mxfp4_value_is_exclusive(program, norm.output_slots[0], i + 2u,
-                                  program.dispatches.size()))
-        return miss;
+    if (!norm.prematched_fusion_validated) {
+        const auto* binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
+        if (binding == nullptr ||
+            (binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
+             binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
+            return miss;
+        if (!mxfp4_value_is_exclusive(program, norm.output_slots[0], i + 2u,
+                                      program.dispatches.size()))
+            return miss;
+    }
     PhysicalRmsNormLaunch n{};
     auto resolved_norm = resolve_rmsnorm_physical(program, norm, ctx, n);
     if (!resolved_norm.ok()) return resolved_norm.status();
@@ -2173,6 +2197,9 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_residual_norm_quantize(
     if (!mxfp4_producer_enabled() || ctx.value_trace || ctx.layer_override_count ||
         i + 3u >= end || ctx.workspace == nullptr || ctx.weights == nullptr) return miss;
     const auto& add = program.dispatches[i];
+    if (add.prematched_fusion_validated &&
+        add.prematched_fusion != ::shelf::runtime::DispatchFusionKind::RESIDUAL_RMS_NORM_MXFP4_QUANT)
+        return miss;
     const auto& norm = program.dispatches[i + 1u];
     const auto& quant = program.dispatches[i + 2u];
     if (add.kernel_id != KernelId::RESIDUAL_ADD || add.input_count != 2u ||
@@ -2184,14 +2211,16 @@ Result<OptimizedLaunchResult> try_launch_mxfp4_residual_norm_quantize(
     if (add.output_slots[0] != norm.input_slots[0] ||
         norm.output_slots[0] != quant.input_slots[0])
         return miss;
-    const auto* binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
-    if (binding == nullptr ||
-        (binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
-        return miss;
-    if (!mxfp4_value_is_exclusive(program, norm.output_slots[0], i + 3u,
-                                  program.dispatches.size()))
-        return miss;
+    if (!add.prematched_fusion_validated) {
+        const auto* binding = program.find_value(::shelf::runtime::ValueId{norm.output_slots[0]});
+        if (binding == nullptr ||
+            (binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
+             binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
+            return miss;
+        if (!mxfp4_value_is_exclusive(program, norm.output_slots[0], i + 3u,
+                                      program.dispatches.size()))
+            return miss;
+    }
     PhysicalRmsNormLaunch n{};
     auto resolved_norm = resolve_rmsnorm_physical(program, norm, ctx, n);
     if (!resolved_norm.ok()) return resolved_norm.status();

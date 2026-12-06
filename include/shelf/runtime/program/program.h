@@ -107,6 +107,17 @@ struct StaticParameterTableView {
     size_t count = 0;
 };
 
+enum class DispatchFusionKind : uint8_t {
+    NONE = 0,
+    SWIGLU_FP8_QUANT = 1,
+    RMS_NORM_FP8_QUANT = 2,
+    RESIDUAL_RMS_NORM_FP8_QUANT = 3,
+    SWIGLU_MXFP4_QUANT = 4,
+    RMS_NORM_MXFP4_QUANT = 5,
+    RESIDUAL_RMS_NORM_MXFP4_QUANT = 6,
+    SILU_FP8_QUANT = 7,
+};
+
 struct DispatchBinding {
     KernelId kernel_id = KernelId::EMBEDDING_LOOKUP;
     uint32_t workspace_slot = kNoWorkspace;
@@ -136,6 +147,9 @@ struct DispatchBinding {
     uint32_t scratch_top_k = 0;
     uint32_t scratch_logit_experts = 0;
     uint32_t scratch_expert_begin = 0;
+    DispatchFusionKind prematched_fusion = DispatchFusionKind::NONE;
+    uint8_t prematched_fusion_span = 0;
+    bool prematched_fusion_validated = false;
 };
 
 enum class ValueStorage : uint8_t {

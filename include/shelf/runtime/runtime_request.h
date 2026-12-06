@@ -135,6 +135,13 @@ Status admit_request(
     PagedKVPool& kv_pool,
     hipStream_t stream);
 
+Status admit_request(
+    RuntimeRequest& request,
+    SequenceSlotPool& seq_pool,
+    ::shelf::state::StatePoolSet& state_pools,
+    PagedKVPool& kv_pool,
+    hipStream_t stream);
+
 struct StepResult {
     bool executed = false;
     uint32_t num_tokens = 0;

@@ -1829,6 +1829,30 @@ Result<std::unique_ptr<IModelInstance>> load_model_instance(
     return desc.value()->load(config, arena, host_arena, stream);
 }
 
+ModelCapabilities default_capabilities_for_class(ModelClass model_class) {
+    switch (model_class) {
+        case ModelClass::Dense:
+            return make_qwen35_dense_capabilities(false);
+        case ModelClass::Moe:
+            return make_qwen35_moe_capabilities(false);
+        case ModelClass::Qwen4Exp: {
+            shelf::qwen4::Qwen4TextConfig tc{};
+            return make_qwen4_capabilities(tc, false);
+        }
+        case ModelClass::Qwen4Moe: {
+            shelf::qwen4::Qwen4TextConfig tc{};
+            return make_qwen4_capabilities(tc, true);
+        }
+        case ModelClass::Plamo3:
+            return make_plamo3_capabilities();
+        case ModelClass::HunyuanDense: {
+            shelf::hunyuan_dense::Config cfg{};
+            return make_hunyuan_dense_capabilities(cfg);
+        }
+    }
+    return make_qwen35_dense_capabilities(false);
+}
+
 Status validate_session_config(const ModelCapabilities& caps,
                                const ModelRuntimeRequest& request) {
     if (caps.max_context_limit != 0u && request.max_seq_len > caps.max_context_limit) {

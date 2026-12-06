@@ -574,10 +574,11 @@ Status launch_program_run(
         if (!ctx.capturing_graph) model_started = true;
         size_t tp_tail_begin = 0u;
         bool tp_mega_ran = false;
-        if (!layer_output_dump_enabled() && executor.config.qwen4_35b_megakernel &&
+        if (!layer_output_dump_enabled() &&
+            executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
             (executor.ep_barrier == nullptr || executor.ep_barrier == executor.tp_barrier) &&
             ctx.tp_size == 2u && ctx.tp_fg_my_inbox != nullptr) {
-            auto result = ::shelf::execution::try_qwen4_35b_megakernel(
+            auto result = executor.config.custom_decode.tp_whole_program_dispatch(
                 program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
             if (!result.ok()) {
                 ctx.tp_segment_graphs = nullptr;

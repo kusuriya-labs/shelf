@@ -251,12 +251,20 @@ Result<TensorPartitionDesc> make_nd_partition(const ShardSpec& shard,
         case PartitionAxis::QkvInterleavedCol:
         case PartitionAxis::GatedPairCol: {
             desc.axis = 0;
-            if (shard.group_sizes.empty()) {
-                return Status::invalid_argument(
-                    "interleaved column partition requires group_sizes", __FILE__, __LINE__);
+            std::vector<std::uint32_t> groups = shard.group_sizes;
+            if (groups.empty()) {
+                if (shard.axis == PartitionAxis::GatedPairCol &&
+                    (static_cast<std::uint64_t>(global_shape[0]) % 2u) == 0u &&
+                    global_shape[0] > 0) {
+                    const std::uint32_t half = static_cast<std::uint32_t>(global_shape[0] / 2);
+                    groups = {half, half};
+                } else {
+                    return Status::invalid_argument(
+                        "interleaved column partition requires group_sizes", __FILE__, __LINE__);
+                }
             }
             std::uint64_t cursor = 0u;
-            for (const std::uint32_t g : shard.group_sizes) {
+            for (const std::uint32_t g : groups) {
                 if (g == 0u || (g % shard.world_size) != 0u) {
                     return Status::unsupported(
                         "interleaved group size must be divisible by world_size",
@@ -1049,9 +1057,9 @@ public:
         const std::uint64_t m = static_cast<std::uint64_t>(v.logical_shape[0]);
         const std::uint64_t k = static_cast<std::uint64_t>(v.logical_shape[1]);
         const std::uint64_t kp = static_cast<std::uint64_t>(v.k_padded);
-        if (m == 0u || k == 0u || kp < k || (kp % 64u) != 0u) {
+        if (m == 0u || k == 0u || kp < k || (kp % 128u) != 0u) {
             return Status::unsupported(
-                ("fp8 per-channel k must be a multiple of 64: " + v.name).c_str(),
+                ("fp8 per-channel k must be a multiple of 128: " + v.name).c_str(),
                 __FILE__, __LINE__);
         }
         Status st = expect_span_bytes(v.name + " codes", v.codes, static_cast<std::size_t>(m * kp));
@@ -1067,8 +1075,8 @@ public:
         cv.codes = static_cast<const std::uint8_t*>(v.codes.data);
         cv.codes_bytes = v.codes.size;
         cv.scale_n = (m + 127u) / 128u;
-        cv.scale_k = kp / 128u;
-        cv.scale_block_k = 128u;
+        cv.scale_block_k = (kp % 128u == 0u) ? 128u : 64u;
+        cv.scale_k = kp / cv.scale_block_k;
         std::vector<float> dummy_scales(static_cast<std::size_t>(cv.scale_n * cv.scale_k), 0.0f);
         cv.scales = dummy_scales.data();
         cv.scales_bytes = dummy_scales.size() * sizeof(float);

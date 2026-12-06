@@ -3,6 +3,7 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/state/state_spec.h>
 #include <shelf/kernels/model_dispatch_state.h>
 #include <shelf/kernels/fused/qsa_key_cache.h>
 #include <shelf/kernels/optimized/qsa.h>
@@ -63,7 +64,10 @@ static Result<OptimizedLaunchResult> launch_key_cache(
     const auto* state = find_state_binding(program, b.descriptor_slot);
     if (state == nullptr || state->kind != PrimitiveStateKind::QSA_KEY_STATE)
         return bad("qsa key cache: state binding missing");
-    const auto& view = ctx.model_state.qsa;
+    const auto* qsa_table_view = ctx.state_views.device_view_as<::shelf::state::QsaKeyStatePoolDeviceView>(
+        ::shelf::state::kStateIdQsaKey);
+    const ::shelf::state::QsaKeyStatePoolDeviceView& view =
+        qsa_table_view != nullptr ? *qsa_table_view : ctx.model_state.qsa;
     if (!qsa_view_ready(view)) return bad("qsa key cache: state pool missing");
     if (b.group_size != view.compress_ratio || b.flags != view.max_blocks)
         return bad("qsa key cache: geometry differs from the state pool");
@@ -298,7 +302,10 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
     const auto* state = find_state_binding(program, b.descriptor_slot);
     if (state == nullptr || state->kind != PrimitiveStateKind::QSA_KEY_STATE)
         return bad("qsa select: state binding missing");
-    const auto& view = ctx.model_state.qsa;
+    const auto* qsa_table_view = ctx.state_views.device_view_as<::shelf::state::QsaKeyStatePoolDeviceView>(
+        ::shelf::state::kStateIdQsaKey);
+    const ::shelf::state::QsaKeyStatePoolDeviceView& view =
+        qsa_table_view != nullptr ? *qsa_table_view : ctx.model_state.qsa;
     if (!qsa_view_ready(view)) return bad("qsa select: state pool missing");
     if (b.flags != view.max_blocks ||
         static_cast<uint32_t>(b.scalar_b) != view.compress_ratio)

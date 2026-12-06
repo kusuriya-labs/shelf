@@ -55,7 +55,8 @@ bool env_flag_enabled(const char* name) {
 
 bool serial_greedy_verify(const runtime::Executor& executor, bool moe_model,
                           const runtime::SamplingConfig& sampling) {
-    return sampling.temperature == 0.0f && (executor.config.qwen4_35b_megakernel || moe_model) &&
+    return sampling.temperature == 0.0f &&
+           (executor.config.custom_decode.prefer_full_prefill_without_prefix_cache || moe_model) &&
            env_flag_enabled("SHELF_MOE_SERIAL_VERIFY");
 }
 
@@ -189,7 +190,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
     const uint32_t mtp_boundary =
-        (impl.model().moe_model() || executor.config.qwen4_35b_megakernel) && session.prefix_cache_active()
+        (impl.model().moe_model() || executor.config.custom_decode.prefer_full_prefill_without_prefix_cache) && session.prefix_cache_active()
         ? runtime::dflash2_prefill_tail_position(prompt_ids.size(), impl.config_.page_tokens) : 0u;
     runtime::SamplingConfig prefill_sampling = sampling;
     runtime::JaLangMixRequestState langmix;
@@ -536,7 +537,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
     const uint32_t prompt_count = static_cast<uint32_t>(prompt_ids.size());
-    const bool keep_tail = (model.moe_model() || executor.config.qwen4_35b_megakernel)
+    const bool keep_tail = (model.moe_model() || executor.config.custom_decode.prefer_full_prefill_without_prefix_cache)
         ? session.prefix_cache_active()
         : (impl.config_.prefix_cache || !impl.config_.ngram.enabled);
     const uint32_t tail_position = keep_tail

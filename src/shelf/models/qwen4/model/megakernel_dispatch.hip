@@ -1,4 +1,4 @@
-#include <shelf/inference/execution/qwen4_35b_megakernel.h>
+#include <shelf/models/qwen4/model/megakernel_dispatch.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
@@ -18,7 +18,8 @@
 #include <string_view>
 #include <vector>
 
-namespace shelf::execution {
+namespace shelf::qwen4 {
+using namespace execution;
 namespace {
 
 using namespace runtime;
@@ -2012,4 +2013,18 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     return true;
 }
 
-}  // namespace shelf::execution
+Result<bool> try_qwen4_35b_megakernel_single(const Program& program,
+                                             HostExecutionContext& ctx,
+                                             hipStream_t stream) {
+    return try_qwen4_35b_megakernel(program, ctx, stream, nullptr, nullptr);
+}
+
+Result<bool> try_qwen4_35b_megakernel_tp(const Program& program,
+                                         HostExecutionContext& ctx,
+                                         hipStream_t stream,
+                                         size_t* out_tail_begin,
+                                         runtime::TpBarrierHook* group) {
+    return try_qwen4_35b_megakernel(program, ctx, stream, out_tail_begin, group);
+}
+
+}

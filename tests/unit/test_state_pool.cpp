@@ -1,5 +1,6 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/arena.h>
+#include <shelf/inference/execution/spec_decode_context.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
@@ -27,12 +28,20 @@ void test_state_view_table() {
     shelf::kernel::StateViewTable table{};
     int a = 1;
     double b = 2.0;
+    float c = 3.0f;
+    char d = 'x';
     table.bind_device_view(shelf::state::kStateIdKvCache, &a);
     table.bind_device_view(shelf::state::kStateIdGdn, &b);
-    expect(table.count == 2u, "table count updated");
+    table.bind_spec_history_view(shelf::state::kStateIdQsaKey, &c);
+    table.bind_prefix_capture_view(shelf::state::kStateIdPleConv, &d);
+    expect(table.count == shelf::state::kStateIdPleConv + 1u, "table count updated");
     expect(table.device_view_as<int>(shelf::state::kStateIdKvCache) == &a, "kv view pointer");
     expect(table.device_view_as<double>(shelf::state::kStateIdGdn) == &b, "gdn view pointer");
+    expect(table.spec_history_as<float>(shelf::state::kStateIdQsaKey) == &c, "spec history pointer");
+    expect(table.prefix_capture_as<char>(shelf::state::kStateIdPleConv) == &d, "prefix capture pointer");
     expect(table.device_view_as<int>(99u) == nullptr, "out-of-range view returns null");
+    expect(table.spec_history_as<float>(99u) == nullptr, "out-of-range spec history returns null");
+    expect(table.prefix_capture_as<char>(99u) == nullptr, "out-of-range prefix capture returns null");
 }
 
 void test_state_pool_set_gpu() {
@@ -111,6 +120,13 @@ void test_state_pool_set_gpu() {
         if (clones.ok()) {
             auto clone_set = clones.release();
             expect(clone_set.all_pools().size() == 3u, "3 fixed-slot recurrent clones");
+            clone_set.populate_prefix_capture_views(vt);
+            expect(vt.prefix_capture_as<shelf::state::GdnStatePoolDeviceView>(
+                       shelf::state::kStateIdGdn) != nullptr, "vt prefix capture gdn");
+            expect(vt.prefix_capture_as<shelf::state::QsaKeyStatePoolDeviceView>(
+                       shelf::state::kStateIdQsaKey) != nullptr, "vt prefix capture qsa");
+            expect(vt.prefix_capture_as<shelf::state::PleConvStatePoolDeviceView>(
+                       shelf::state::kStateIdPleConv) != nullptr, "vt prefix capture ple");
             expect(clone_set.copy_all_slots(0u, set, 0u, stream).ok(), "copy_all_slots");
             expect(hipStreamSynchronize(stream) == hipSuccess, "sync after copy");
             expect(clone_set.shutdown().ok(), "clone_set shutdown");
@@ -121,6 +137,13 @@ void test_state_pool_set_gpu() {
         if (hist.ok()) {
             auto hist_set = hist.release();
             expect(hist_set.all().size() == 3u, "3 spec histories");
+            hist_set.populate_spec_history_views(vt);
+            expect(vt.spec_history_as<shelf::execution::GdnSpecHistoryDeviceView>(
+                       shelf::state::kStateIdGdn) != nullptr, "vt spec history gdn");
+            expect(vt.spec_history_as<shelf::execution::QsaSpecHistoryDeviceView>(
+                       shelf::state::kStateIdQsaKey) != nullptr, "vt spec history qsa");
+            expect(vt.spec_history_as<shelf::execution::PleConvSpecHistoryDeviceView>(
+                       shelf::state::kStateIdPleConv) != nullptr, "vt spec history ple");
             expect(hist_set.restore_all(1u, 0u, stream).ok(), "restore_all spec history");
             expect(hipStreamSynchronize(stream) == hipSuccess, "sync after spec restore");
             expect(hist_set.shutdown().ok(), "hist_set shutdown");

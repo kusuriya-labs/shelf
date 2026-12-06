@@ -1,6 +1,7 @@
 #include <shelf/models/qwen4/moe/executor_definition.h>
 
-#include <shelf/inference/execution/qwen4_35b_megakernel.h>
+#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
@@ -80,16 +81,21 @@ Result<runtime::ModelDefinition> build_model_definition(
     if (qwen4::qwen4_35b_megakernel_capable(cfg, model.weights())) {
         exec_config.custom_decode.dispatch_tag = 2u;
         exec_config.custom_decode.whole_program_dispatch =
-            &::shelf::execution::try_qwen4_35b_megakernel;
+            &::shelf::qwen4::try_qwen4_35b_megakernel_single;
+        exec_config.custom_decode.tp_whole_program_dispatch =
+            &::shelf::qwen4::try_qwen4_35b_megakernel_tp;
         exec_config.custom_decode.whole_program_eligible =
-            &::shelf::execution::qwen4_35b_megakernel_eligible;
+            &::shelf::qwen4::qwen4_35b_megakernel_eligible;
         exec_config.custom_decode.program_fingerprint =
-            &::shelf::execution::qwen4_35b_megakernel_program_fingerprint;
+            &::shelf::qwen4::qwen4_35b_megakernel_program_fingerprint;
         exec_config.custom_decode.graph_compatible =
-            &::shelf::execution::qwen4_35b_megakernel_graph_compatible;
+            &::shelf::qwen4::qwen4_35b_megakernel_graph_compatible;
         exec_config.custom_decode.destroy_cache =
-            &::shelf::execution::destroy_qwen4_35b_megakernel_cache_opaque;
+            &::shelf::qwen4::destroy_qwen4_35b_megakernel_cache_opaque;
         exec_config.custom_decode.require_zero_target_taps = false;
+        exec_config.custom_decode.prefer_full_prefill_without_prefix_cache = true;
+        exec_config.custom_decode.verify_draft_cap =
+            std::min<uint32_t>(::shelf::kernel::kQwen4_35bVerifyMaxM - 1u, 7u);
     }
 
     ::shelf::runtime::ModelDefinition definition;

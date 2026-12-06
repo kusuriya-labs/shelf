@@ -266,6 +266,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/gdn_spec_history.hip
     src/shelf/runtime/spec_decode.cpp
     src/shelf/runtime/spec/spec_drafter.cpp
+    src/shelf/runtime/spec/spec_coordinator.cpp
     src/shelf/runtime/runtime_request.cpp
     src/shelf/runtime/token_budget_scheduler.cpp
     src/shelf/runtime/dflash2_spec_decoder.cpp
@@ -423,8 +424,6 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/decode_perf_stats.cpp
     src/shelf/inference/execution/drafter_linear.hip
     src/shelf/inference/execution/fixedcost_lucebox.hip
-    src/shelf/inference/execution/plamo3_megakernel.hip
-    src/shelf/inference/execution/qwen4_35b_megakernel.hip
     src/shelf/inference/execution/launch_attn.hip
     src/shelf/inference/execution/launch_boundary.hip
     src/shelf/inference/execution/launch_boundary_fast.hip
@@ -571,6 +570,7 @@ set(
     src/shelf/models/qwen4/model/lower_to_primitives.cpp
     src/shelf/models/qwen4/model/executor_footprint.cpp
     src/shelf/models/qwen4/model/megakernel_eligibility.cpp
+    src/shelf/models/qwen4/model/megakernel_dispatch.hip
     src/shelf/models/qwen4/moe/config.cpp
     src/shelf/models/qwen4/moe/moe_lowering.cpp
     src/shelf/models/qwen4/moe/expert_residency.cpp
@@ -596,6 +596,7 @@ target_link_libraries(shelf_qwen4 PUBLIC
     shelf_quant_reference shelf_runtime shelf_weights shelf_quant_bundle shelf_gpu
     shelf_quant_ngram shelf_inference_state shelf_inference_execution)
 target_compile_options(shelf_qwen4 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+shelf_set_hip_archs(shelf_qwen4)
 
 # Model weight loading entry for the qwen35 family: the one place that links both the
 # dense and the MoE loaders and picks between them.
@@ -609,6 +610,7 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/dspark.hip
     src/shelf/models/inkling2/executor.cpp
     src/shelf/models/inkling2/backend.cpp
+    src/shelf/models/hy4_flash/backend.cpp
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
     src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
@@ -616,6 +618,7 @@ add_library(shelf_models STATIC
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
     src/shelf/models/plamo3/model/config.cpp
     src/shelf/models/plamo3/model/lower_to_primitives.cpp
+    src/shelf/models/plamo3/model/megakernel_dispatch.hip
     src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
     src/shelf/models/model_weights_factory.cpp
@@ -630,7 +633,7 @@ target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_models SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_gpu)
+target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_hy4_model shelf_gpu)
 target_compile_options(shelf_models PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
 shelf_set_hip_archs(shelf_models)
 

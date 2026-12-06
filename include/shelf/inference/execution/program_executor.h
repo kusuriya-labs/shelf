@@ -32,6 +32,13 @@ using CustomProgramDispatchFn = Result<bool>(*)(
     HostExecutionContext&,
     hipStream_t);
 
+using CustomTpProgramDispatchFn = Result<bool>(*)(
+    const ::shelf::runtime::Program&,
+    HostExecutionContext&,
+    hipStream_t,
+    size_t*,
+    ::shelf::runtime::TpBarrierHook*);
+
 using CustomProgramEligibleFn = bool(*)(const HostExecutionContext&);
 
 using CustomProgramFingerprintFn = uint64_t(*)(

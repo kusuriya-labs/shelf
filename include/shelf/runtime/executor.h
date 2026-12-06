@@ -255,6 +255,7 @@ struct ExecutorConfig {
     struct CustomDecodeHooks {
         uint64_t dispatch_tag = 0;
         ::shelf::execution::CustomProgramDispatchFn whole_program_dispatch = nullptr;
+        ::shelf::execution::CustomTpProgramDispatchFn tp_whole_program_dispatch = nullptr;
         ::shelf::execution::CustomProgramEligibleFn whole_program_eligible = nullptr;
         ::shelf::execution::CustomProgramFingerprintFn program_fingerprint = nullptr;
         ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
@@ -262,6 +263,8 @@ struct ExecutorConfig {
         ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
         bool restrict_graph_to_single_decode = false;
         bool require_zero_target_taps = false;
+        bool prefer_full_prefill_without_prefix_cache = false;
+        uint32_t verify_draft_cap = 0;
         uint32_t single_decode_graph_max_visible = 0;
         const char* single_decode_graph_env_override = nullptr;
     };

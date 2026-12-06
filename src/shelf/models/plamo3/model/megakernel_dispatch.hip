@@ -1,4 +1,4 @@
-#include <shelf/inference/execution/plamo3_megakernel.h>
+#include <shelf/models/plamo3/model/megakernel_dispatch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/fused/plamo3/megakernel.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
@@ -9,7 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace shelf::execution {
+namespace shelf::plamo3 {
+using namespace execution;
 namespace {
 
 using namespace runtime;

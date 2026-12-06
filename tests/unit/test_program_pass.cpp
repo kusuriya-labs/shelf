@@ -108,6 +108,56 @@ rt::PrimitiveGraph make_two_linear_graph(bool with_silu) {
     return graph;
 }
 
+rt::PrimitiveGraph make_swiglu_linear_graph(bool reuse_swiglu_output) {
+    rt::PrimitiveGraph graph;
+    const auto gate =
+        graph.alloc_value(128, rt::ValueDType::BF16, rt::ValueRowDomain::TOKEN_ROWS);
+    const auto up =
+        graph.alloc_value(128, rt::ValueDType::BF16, rt::ValueRowDomain::TOKEN_ROWS);
+    const auto swiglu_out =
+        graph.alloc_value(128, rt::ValueDType::BF16, rt::ValueRowDomain::TOKEN_ROWS);
+    const auto lin_out =
+        graph.alloc_value(128, rt::ValueDType::BF16, rt::ValueRowDomain::TOKEN_ROWS);
+
+    graph.external_inputs.push_back(gate);
+    graph.external_inputs.push_back(up);
+
+    const rt::MatrixwiseShapeKey shape{.output_features = 128, .input_features = 128};
+    const uint32_t w0 = graph.register_weight(shape);
+
+    {
+        rt::SwiGluNode node{};
+        node.shape = rt::RowwiseShapeKey{128};
+        auto& gn = graph.add_node(node);
+        gn.inputs = {gate, up};
+        gn.outputs = {swiglu_out};
+    }
+    {
+        rt::LinearNode node{};
+        node.shape = shape;
+        node.weight_index = w0;
+        node.out_dtype = rt::ValueDType::BF16;
+        auto& gn = graph.add_node(node);
+        gn.inputs = {swiglu_out};
+        gn.outputs = {lin_out};
+    }
+
+    if (reuse_swiglu_output) {
+        const auto add_out =
+            graph.alloc_value(128, rt::ValueDType::BF16, rt::ValueRowDomain::TOKEN_ROWS);
+        rt::ResidualAddNode add{};
+        add.shape = rt::RowwiseShapeKey{128};
+        auto& gn = graph.add_node(add);
+        gn.inputs = {lin_out, swiglu_out};
+        gn.outputs = {add_out};
+        graph.external_outputs.push_back(add_out);
+    } else {
+        graph.external_outputs.push_back(lin_out);
+    }
+
+    return graph;
+}
+
 }
 
 int main() {
@@ -154,6 +204,17 @@ int main() {
         check(prog_a.value().layout_fingerprint != prog_c.value().layout_fingerprint,
               "different graphs yield different fingerprints");
 
+        bool found_silu_annotation = false;
+        for (const auto& d : prog_a.value().dispatches) {
+            check(d.prematched_fusion_validated, "all dispatches validated by GenericFusionPass");
+            if (d.kernel_id == rt::KernelId::SILU &&
+                d.prematched_fusion == rt::DispatchFusionKind::SILU_FP8_QUANT &&
+                d.prematched_fusion_span == 2u) {
+                found_silu_annotation = true;
+            }
+        }
+        check(found_silu_annotation, "SILU_FP8_QUANT prematched annotation set");
+
         rt::ProgramPassContext ctx{};
         ctx.graph = &graph_silu;
         ctx.weights = weight_view;
@@ -169,6 +230,57 @@ int main() {
               "silu + activation quant fusion candidate detected");
         check(metrics.layout_fingerprint == prog_a.value().layout_fingerprint,
               "pipeline fingerprint matches build_program");
+    }
+
+    {
+        const rt::PrimitiveGraph g_exclusive = make_swiglu_linear_graph(false);
+        const rt::PrimitiveGraph g_reused = make_swiglu_linear_graph(true);
+        check(rt::validate_primitive_graph(g_exclusive).ok(), "g_exclusive validates");
+        check(rt::validate_primitive_graph(g_reused).ok(), "g_reused validates");
+
+        std::array<rt::WeightSlot, 1> fp8_w{};
+        fp8_w[0].rows = 128u;
+        fp8_w[0].cols = 128u;
+        fp8_w[0].k_padded = 128u;
+        fp8_w[0].format = shelf::quantization::WeightFormat::Fp8Block128;
+        fp8_w[0].compute = shelf::quantization::ComputePolicy::W8A8AccumF32;
+
+        auto p_excl = rt::build_program(
+            g_exclusive, rt::WeightTableView{fp8_w.data(), 1u},
+            rt::RowBucket::R16, rt::ExecutionClass::DECODE, opts);
+        auto p_reused = rt::build_program(
+            g_reused, rt::WeightTableView{fp8_w.data(), 1u},
+            rt::RowBucket::R16, rt::ExecutionClass::DECODE, opts);
+        check(p_excl.ok() && p_reused.ok(), "swiglu fp8 programs build");
+        if (p_excl.ok() && p_reused.ok()) {
+            check(p_excl.value().dispatches[0].prematched_fusion ==
+                      rt::DispatchFusionKind::SWIGLU_FP8_QUANT,
+                  "exclusive swiglu tagged SWIGLU_FP8_QUANT");
+            check(p_excl.value().dispatches[0].prematched_fusion_span == 2u,
+                  "exclusive swiglu span is 2");
+            check(p_reused.value().dispatches[0].prematched_fusion ==
+                      rt::DispatchFusionKind::NONE,
+                  "reused swiglu output is NOT fused");
+        }
+
+        std::array<rt::WeightSlot, 1> mxfp4_w{};
+        mxfp4_w[0].rows = 128u;
+        mxfp4_w[0].cols = 128u;
+        mxfp4_w[0].k_padded = 128u;
+        mxfp4_w[0].format = shelf::quantization::WeightFormat::Mxfp4G32;
+        mxfp4_w[0].compute = shelf::quantization::ComputePolicy::W4A8AccumF32;
+
+        auto p_mx = rt::build_program(
+            g_exclusive, rt::WeightTableView{mxfp4_w.data(), 1u},
+            rt::RowBucket::R16, rt::ExecutionClass::DECODE, opts);
+        check(p_mx.ok(), "swiglu mxfp4 program builds");
+        if (p_mx.ok()) {
+            check(p_mx.value().dispatches[0].prematched_fusion ==
+                      rt::DispatchFusionKind::SWIGLU_MXFP4_QUANT,
+                  "exclusive swiglu tagged SWIGLU_MXFP4_QUANT");
+            check(p_mx.value().dispatches[0].prematched_fusion_span == 2u,
+                  "mxfp4 swiglu span is 2");
+        }
     }
 
     {

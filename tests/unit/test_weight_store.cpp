@@ -7,6 +7,7 @@
 #include <shelf/quantization/mxfp4/mxfp4.h>
 #include <shelf/quantization/weight_format.h>
 #include <shelf/weights/pinned_host_arena.h>
+#include <shelf/weights/quant_codec.h>
 #include <shelf/weights/weight_store.h>
 #include <hip/hip_runtime.h>
 
@@ -346,6 +347,28 @@ static void test_hf_exl3_and_cpu_nmajor(const fs::path& root,
           "load_expert_group exl3 cpu_moe_nmajor");
 }
 
+static void test_fp8_per_channel_codec(gpu::GpuArena& arena,
+                                       PinnedHostArena& host_arena,
+                                       hipStream_t stream) {
+    const auto& codec = quant_codec_for(WeightFormat::Fp8PerChannel);
+    for (const std::uint64_t k : {std::uint64_t{128u}, std::uint64_t{256u}}) {
+        const std::uint64_t m = 32u;
+        std::vector<std::uint8_t> codes(static_cast<std::size_t>(m * k), 0x38u);
+        std::vector<float> scales(static_cast<std::size_t>(m), 1.0f);
+        quantization::bundle::QuantizedTensorView v;
+        v.name = "test.fp8_pc.weight";
+        v.logical_shape = {static_cast<std::int64_t>(m), static_cast<std::int64_t>(k)};
+        v.k_padded = k;
+        v.codes = {codes.data(), codes.size()};
+        v.metadata1 = {scales.data(), scales.size() * sizeof(float)};
+        auto loaded = codec.load_matrix(v, PlacementPolicy{}, arena, &host_arena, stream);
+        check(loaded.ok() && loaded.value().format() == WeightFormat::Fp8PerChannel &&
+                  loaded.value().preshuffled && loaded.value().rows == m &&
+                  loaded.value().cols == k,
+              "fp8 per-channel load_matrix k=" + std::to_string(k));
+    }
+}
+
 int main() {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
@@ -371,6 +394,7 @@ int main() {
     test_hf_fp8_block128(root, arena, host_arena, stream);
     test_hf_mxfp4_fused_and_offload(root, arena, host_arena, stream);
     test_hf_exl3_and_cpu_nmajor(root, arena, host_arena, stream);
+    test_fp8_per_channel_codec(arena, host_arena, stream);
 
     (void)hipStreamSynchronize(stream);
     (void)hipStreamDestroy(stream);

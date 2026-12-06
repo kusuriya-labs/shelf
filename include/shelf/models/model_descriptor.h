@@ -238,6 +238,8 @@ Result<std::unique_ptr<IModelInstance>> load_model_instance(
     weights::PinnedHostArena* host_arena,
     hipStream_t stream);
 
+ModelCapabilities default_capabilities_for_class(ModelClass model_class);
+
 Status validate_session_config(const ModelCapabilities& caps,
                                const ModelRuntimeRequest& request);
 

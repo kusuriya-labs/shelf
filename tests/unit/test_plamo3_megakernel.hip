@@ -1,4 +1,4 @@
-#include <shelf/inference/execution/plamo3_megakernel.h>
+#include <shelf/models/plamo3/model/megakernel_dispatch.h>
 #include <shelf/kernels/fused/exl3/producer_rotate.h>
 #include <shelf/kernels/fused/plamo3/megakernel.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
@@ -313,18 +313,18 @@ int main() {
     ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 1u;
     ctx.spec.max_visible_tokens = kPlamo3MaxVisible;
     check(setenv("SHELF_PLAMO3_MEGAKERNEL", "0", 1) == 0, "disable candidate");
-    check(!execution::plamo3_megakernel_eligible(ctx), "disabled fallback");
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "disabled fallback");
     check(setenv("SHELF_PLAMO3_MEGAKERNEL", "1", 1) == 0, "enable candidate");
-    check(execution::plamo3_megakernel_eligible(ctx), "BF16 at window boundary");
+    check(plamo3::plamo3_megakernel_eligible(ctx), "BF16 at window boundary");
     ctx.num_prefill_requests = 1;
-    check(!execution::plamo3_megakernel_eligible(ctx), "prefill fallback");
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "prefill fallback");
     ctx.num_prefill_requests = 0;
     ++ctx.spec.max_visible_tokens;
-    check(!execution::plamo3_megakernel_eligible(ctx), "beyond window fallback");
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "beyond window fallback");
     --ctx.spec.max_visible_tokens;
     for (auto dtype : {KVCacheDType::FP8_E4M3, KVCacheDType::ROTG4}) {
         ctx.model_state.kv_dtype = static_cast<uint32_t>(dtype);
-        check(!execution::plamo3_megakernel_eligible(ctx), "quantized KV fallback");
+        check(!plamo3::plamo3_megakernel_eligible(ctx), "quantized KV fallback");
     }
     check(hipStreamDestroy(stream));
     std::puts("PLaMo-3 persistent decode: hidden and KV bit-exact");

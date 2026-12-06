@@ -1106,6 +1106,8 @@ int main() {
     scan_clean(root / "src/shelf/models/loaded_model.cpp", {"inkling2"});
     scan_clean(root / "src/shelf/models/private_target_weights.cpp",
                {"synthesize_hf_quantized_source"});
+    scan_clean(root / "src/shelf/models/model_policy.cpp",
+               {"ModelClass::Plamo3", "ModelClass::HunyuanDense"});
     scan_clean(root / "src/shelf/runtime/prefix_cache.cpp",
                {"gdn_slot_to_host", "qsa_slot_to_host", "ple_slot_to_host",
                 "gdn_slot_from_host", "qsa_slot_from_host", "ple_slot_from_host"});
@@ -1122,6 +1124,10 @@ int main() {
                {"plamo_exl3_linear", "plamo_exl3_split4"});
     scan_clean(root / "src/shelf/inference/execution/optimized_dispatch.hip",
                {"hunyuan_decode.h", "try_hunyuan_decode"});
+    scan_clean(root / "include/shelf/inference/execution",
+               {"plamo3_megakernel", "qwen4_35b_megakernel", "hunyuan_decode"});
+    scan_clean(root / "src/shelf/inference/execution",
+               {"plamo3_megakernel", "qwen4_35b_megakernel", "hunyuan_decode"});
     scan_clean(root / "src/shelf/engine/compute_session.hip",
                {"declared_model_type"});
     scan_clean(root / "src/shelf/runtime/mtp/mtp_drafter.cpp",
