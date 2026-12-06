@@ -226,7 +226,9 @@ void test_graph_masks(::shelf::runtime::Executor& ex, st::SequenceSlotPool& seq_
                 check(sampled[row] == static_cast<int32_t>(11u + step * 13u + row),
                       "graph mask output rows=" + std::to_string(rows) + " step=" + std::to_string(step));
             const auto& slot = ex.graph_cache[0];
-            if (step == 2u) {
+            if constexpr (!SHELF_TEST_HIP_GRAPH) {
+                check(!slot.valid && slot.exec == nullptr, "graph disabled cache");
+            } else if (step == 2u) {
                 check(slot.valid && slot.has_token_bitmask == static_cast<uint8_t>(masked) && slot.token_count == rows,
                       "graph mask capture rows=" + std::to_string(rows));
                 captured = slot.exec;
