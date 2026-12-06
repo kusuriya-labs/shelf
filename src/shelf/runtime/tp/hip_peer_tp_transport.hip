@@ -51,19 +51,6 @@ __device__ inline uint16_t tp_f32_to_bf16(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
-__device__ __forceinline__ void tp_publish_block_writes(uint32_t* arrive,
-                                                        uint32_t* peer_signal,
-                                                        uint32_t epoch) {
-    if (arrive == nullptr || peer_signal == nullptr) return;
-    __syncthreads();
-    if (threadIdx.x != 0u) return;
-    const int prior = __hip_atomic_fetch_add(arrive, 1, __ATOMIC_ACQ_REL,
-                                             __HIP_MEMORY_SCOPE_SYSTEM);
-    if (prior != static_cast<int>(gridDim.x) - 1) return;
-    __hip_atomic_store(peer_signal, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    __hip_atomic_store(arrive, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-
 template <class T>
 struct ThreePeerInputs {
     const T* addresses[3];
@@ -176,9 +163,7 @@ Status launch_add_four(const TpSumTarget& target, const std::array<void*, 4>& in
 __global__ void tp_copy_bf16_kernel(uint16_t* out, const uint16_t* in, uint64_t count,
                                     shelf::gpu::DebugRingDevice ring, uint32_t debug_rank,
                                     uint32_t debug_parity, uint32_t debug_rows,
-                                    uint32_t debug_stride, uint32_t debug_features,
-                                    uint32_t* arrive, uint32_t* peer_signal,
-                                    uint32_t epoch) {
+                                    uint32_t debug_stride, uint32_t debug_features) {
     if (ring.slots != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) {
         shelf::gpu::DebugRingRecord record{};
         record.kind = 1u;
@@ -201,15 +186,12 @@ __global__ void tp_copy_bf16_kernel(uint16_t* out, const uint16_t* in, uint64_t 
          i < count; i += stride) {
         out[i] = in[i];
     }
-    tp_publish_block_writes(arrive, peer_signal, epoch);
 }
 
 __global__ void tp_copy_f32_kernel(float* out, const float* in, uint64_t count,
                                    shelf::gpu::DebugRingDevice ring, uint32_t debug_rank,
                                    uint32_t debug_parity, uint32_t debug_rows,
-                                   uint32_t debug_stride, uint32_t debug_features,
-                                   uint32_t* arrive, uint32_t* peer_signal,
-                                   uint32_t epoch) {
+                                   uint32_t debug_stride, uint32_t debug_features) {
     if (ring.slots != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) {
         shelf::gpu::DebugRingRecord record{};
         record.kind = 1u;
@@ -232,7 +214,6 @@ __global__ void tp_copy_f32_kernel(float* out, const float* in, uint64_t count,
          i < count; i += stride) {
         out[i] = in[i];
     }
-    tp_publish_block_writes(arrive, peer_signal, epoch);
 }
 
 bool tp_debug_ring_enabled() {
@@ -263,8 +244,7 @@ uint32_t tp_grid_for(uint64_t count) {
 Status launch_copy(void* dst, const void* src, const TpSumTarget& target,
                    std::size_t bytes, hipStream_t stream,
                    const shelf::gpu::DebugRingDevice& ring, uint32_t debug_rank,
-                   uint32_t debug_parity, uint32_t* arrive = nullptr,
-                   uint32_t* peer_signal = nullptr, uint32_t epoch = 0u) {
+                   uint32_t debug_parity) {
     const ValueDType dtype = target.dtype;
     const uint32_t debug_rows = static_cast<uint32_t>(target.rows);
     const uint32_t debug_stride = target.row_stride;
@@ -273,14 +253,12 @@ Status launch_copy(void* dst, const void* src, const TpSumTarget& target,
         const uint64_t count = bytes / sizeof(float);
         tp_copy_f32_kernel<<<tp_grid_for(count), 256, 0, stream>>>(
             static_cast<float*>(dst), static_cast<const float*>(src), count, ring,
-            debug_rank, debug_parity, debug_rows, debug_stride, debug_features, arrive,
-            peer_signal, epoch);
+            debug_rank, debug_parity, debug_rows, debug_stride, debug_features);
     } else {
         const uint64_t count = bytes / sizeof(uint16_t);
         tp_copy_bf16_kernel<<<tp_grid_for(count), 256, 0, stream>>>(
             static_cast<uint16_t*>(dst), static_cast<const uint16_t*>(src), count, ring,
-            debug_rank, debug_parity, debug_rows, debug_stride, debug_features, arrive,
-            peer_signal, epoch);
+            debug_rank, debug_parity, debug_rows, debug_stride, debug_features);
     }
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -440,7 +418,6 @@ Status HipPeerTpTransport::shutdown() {
         if (r < probe_buffers_.size() && probe_buffers_[r]) record(hipFree(probe_buffers_[r]), "tp probe release");
         if (r < probe_streams_.size() && probe_streams_[r]) record(hipStreamDestroy(probe_streams_[r]), "tp probe stream release");
         if (r < probe_ready_.size() && probe_ready_[r]) record(hipEventDestroy(probe_ready_[r]), "tp probe event release");
-        if (r < stream_arrive_.size() && stream_arrive_[r]) record(hipFree(stream_arrive_[r]), "tp arrival release");
         if (r < lm_recv_.size() && lm_recv_[r]) record(hipFree(lm_recv_[r]), "argmax buffer release");
         if (r < lm_sent_.size() && lm_sent_[r]) record(hipEventDestroy(lm_sent_[r]), "argmax send event release");
         if (r < lm_done_.size() && lm_done_[r]) record(hipEventDestroy(lm_done_[r]), "argmax receive event release");
@@ -460,7 +437,6 @@ Status HipPeerTpTransport::shutdown() {
     }
     for (void* p : link_staging_) if (p) record(hipHostFree(p), "tp staging release");
     for (void* p : lm_host_) if (p) record(hipHostFree(p), "argmax staging release");
-    if (stream_signal_host_) record(hipHostFree(stream_signal_host_), "tp stream signal release");
     devices_.clear();
     verified_ = false;
     return first;
@@ -524,7 +500,7 @@ Result<std::unique_ptr<HipPeerTpTransport>> HipPeerTpTransport::create(
         for (std::size_t q = 0; q < rank_count; ++q) {
             if (q == r) continue;
             unsigned event_flags = hipEventDisableTiming;
-            if (!tp_reduce_legacy()) event_flags |= hipEventReleaseToSystem;
+            if (transport->stream_signal_ready() || !tp_reduce_legacy()) event_flags |= hipEventReleaseToSystem;
             for (int p = 0; p < 2; ++p) {
                 if (const auto err = hipEventCreateWithFlags(&transport->sent_[r][q][p], event_flags); err != hipSuccess) {
                     return Status::hip_error("hipEventCreate tp send",
@@ -845,6 +821,7 @@ std::size_t HipPeerTpTransport::inbox_capacity() const noexcept {
 }
 
 void HipPeerTpTransport::advance_barrier(int rank) {
+    std::lock_guard lock(mutex_);
     if (rank < 0 || static_cast<std::size_t>(rank) >= barrier_seq_.size()) return;
     ++barrier_seq_[static_cast<std::size_t>(rank)];
 }
@@ -859,49 +836,6 @@ Status HipPeerTpTransport::reserve(std::size_t bytes) {
         st = ensure_link_staging(bytes, devices_.size());
         if (!st.ok()) return st;
     }
-    if (stream_signal_ready()) return ensure_stream_signal_state();
-    return Status::make_ok();
-}
-
-Status HipPeerTpTransport::ensure_stream_signal_state() {
-    if (stream_signal_allocated_) return Status::make_ok();
-    const std::size_t rank_count = devices_.size();
-    if (rank_count != 2)
-        return Status::unsupported("stream signal barrier requires two ranks", __FILE__,
-                                   __LINE__);
-    const std::size_t words = rank_count * 2u;
-    if (hipHostMalloc(&stream_signal_host_, words * sizeof(uint32_t),
-                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
-        stream_signal_host_ = nullptr;
-        return Status::hip_error("hipHostMalloc stream signal",
-                                 hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
-    }
-    std::memset(stream_signal_host_, 0, words * sizeof(uint32_t));
-    for (std::size_t d = 0; d < rank_count; ++d) {
-        auto scope = shelf::gpu::ScopedDevice::create(devices_[d]);
-        if (!scope.ok()) return scope.status();
-        void* dev = nullptr;
-        if (hipHostGetDevicePointer(&dev, stream_signal_host_, 0) != hipSuccess) {
-            return Status::hip_error("hipHostGetDevicePointer stream signal",
-                                     hipGetErrorString(hipGetLastError()), __FILE__,
-                                     __LINE__);
-        }
-        stream_signal_dev_[d] = static_cast<uint32_t*>(dev);
-        void* arrive = nullptr;
-        if (hipMalloc(&arrive, sizeof(uint32_t)) != hipSuccess) {
-            return Status::hip_error("hipMalloc stream arrive",
-                                     hipGetErrorString(hipGetLastError()), __FILE__,
-                                     __LINE__);
-        }
-        if (hipMemset(arrive, 0, sizeof(uint32_t)) != hipSuccess) {
-            shelf::gpu::discard_cleanup_result(hipFree(arrive));
-            return Status::hip_error("hipMemset stream arrive",
-                                     hipGetErrorString(hipGetLastError()), __FILE__,
-                                     __LINE__);
-        }
-        stream_arrive_[d] = static_cast<uint32_t*>(arrive);
-    }
-    stream_signal_allocated_ = true;
     return Status::make_ok();
 }
 
@@ -914,73 +848,49 @@ bool HipPeerTpTransport::stream_signal_ready() const noexcept {
     return backend_ == TpCombineBackend::StreamSignal;
 }
 
-Status HipPeerTpTransport::sum_hidden_stream_signal(int rank, const TpSumTarget& target,
-                                                    hipStream_t stream, bool peer_written) {
-    const std::size_t rank_count = devices_.size();
-    if (rank_count != 2)
-        return Status::unsupported("stream signal barrier requires two ranks", __FILE__,
-                                   __LINE__);
-    if (rank < 0 || static_cast<std::size_t>(rank) >= rank_count)
-        return Status::invalid_argument("stream signal rank out of range", __FILE__,
-                                        __LINE__);
-    if (target.rows != 0u &&
-        (target.ptr == nullptr || target.row_stride == 0u || target.feature_count == 0u))
-        return Status::invalid_argument("stream signal target is empty", __FILE__, __LINE__);
-    const bool fusion_ok =
-        target.fusion == TpCombineFusion::None ||
-        target.fusion == TpCombineFusion::ResidualAdd ||
-        (target.fusion == TpCombineFusion::HyperApply &&
-         target.dtype == ValueDType::BF16);
-    if (!fusion_ok)
-        return Status::unsupported("stream signal fusion is not supported", __FILE__,
-                                   __LINE__);
-    const std::size_t bytes = static_cast<std::size_t>(target.rows) * target.row_stride *
-                              ::shelf::runtime::value_dtype_bytes(target.dtype);
-    if (bytes != 0u && inbox_bytes_.load(std::memory_order_relaxed) < bytes)
-        return Status::unsupported("stream signal inbox is not reserved", __FILE__,
-                                   __LINE__);
-    std::size_t parity = 0;
-    uint32_t epoch = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!stream_signal_allocated_)
-            return Status::invalid_state("stream signal state is not initialized", __FILE__,
-                                         __LINE__);
-        parity = static_cast<std::size_t>(barrier_seq_[static_cast<std::size_t>(rank)] & 1u);
-        epoch = static_cast<uint32_t>(barrier_seq_[static_cast<std::size_t>(rank)] + 1u);
-    }
-    auto scope = shelf::gpu::ScopedDevice::create(devices_[static_cast<std::size_t>(rank)]);
-    if (!scope.ok()) return scope.status();
-    const std::size_t peer_index = rank_count - 1u - static_cast<std::size_t>(rank);
-    uint32_t* signals = stream_signal_dev_[static_cast<std::size_t>(rank)];
-    if (signals == nullptr)
-        return Status::invalid_state("stream signal pointer is null", __FILE__, __LINE__);
-    uint32_t* peer_signal = signals + peer_index * 2u + parity;
-    if (!peer_written) {
-        Status st = launch_copy(inbox_[peer_index][static_cast<std::size_t>(rank)][parity],
-                                target.ptr, target, bytes, stream,
-                                shelf::gpu::DebugRingDevice{}, static_cast<uint32_t>(rank),
-                                static_cast<uint32_t>(parity),
-                                stream_arrive_[static_cast<std::size_t>(rank)],
-                                peer_signal, epoch);
-        if (!st.ok()) return st;
-    } else {
-        const hipError_t write_error =
-            hipStreamWriteValue32(stream, peer_signal, epoch, 0u);
-        if (write_error != hipSuccess) {
-            return Status::hip_error("hipStreamWriteValue32 stream signal",
-                                     hipGetErrorString(write_error), __FILE__, __LINE__);
+Status HipPeerTpTransport::signal_sum(const TpSumInvocation& invocation, std::size_t bytes) {
+    std::lock_guard lock(mutex_);
+    const auto parity = static_cast<std::size_t>(barrier_seq_[0] & 1u);
+    for (std::size_t r = 0; r < 2u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        const auto peer = 1u - r;
+        const bool written = invocation.peer_written.empty() ? invocation.peer_write_complete
+                                                              : invocation.peer_written[r] != 0;
+        if (!written) {
+            if (consumed_recorded_[peer][r][parity]) {
+                auto err = hipStreamWaitEvent(invocation.streams[r], consumed_[peer][r][parity], 0);
+                if (err != hipSuccess)
+                    return Status::hip_error("tp inbox reuse", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            auto st = launch_copy(inbox_[peer][r][parity], invocation.targets[r].ptr,
+                                  invocation.targets[r], bytes, invocation.streams[r], debug_ring_view(r),
+                                  static_cast<uint32_t>(r), static_cast<uint32_t>(parity));
+            if (!st.ok()) return st;
         }
+        auto err = hipEventRecord(sent_[r][peer][parity], invocation.streams[r]);
+        if (err != hipSuccess)
+            return Status::hip_error("tp stream signal", hipGetErrorString(err), __FILE__, __LINE__);
     }
-    const hipError_t wait_error = hipStreamWaitValue32(
-        stream, signals + static_cast<std::size_t>(rank) * 2u + parity, epoch,
-        hipStreamWaitValueGte, 0xffffffffu);
-    if (wait_error != hipSuccess) {
-        return Status::hip_error("hipStreamWaitValue32 stream signal",
-                                 hipGetErrorString(wait_error), __FILE__, __LINE__);
+    for (std::size_t r = 0; r < 2u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        auto err = hipStreamWaitEvent(invocation.streams[r], sent_[1u - r][r][parity], 0);
+        if (err != hipSuccess)
+            return Status::hip_error("tp stream wait", hipGetErrorString(err), __FILE__, __LINE__);
     }
-    return launch_add(target, inbox_ptrs_dev_[static_cast<std::size_t>(rank)][parity],
-                      rank_count - 1u, bytes, stream);
+    for (std::size_t r = 0; r < 2u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        auto st = launch_add(invocation.targets[r], inbox_ptrs_dev_[r][parity], 1u,
+                             bytes, invocation.streams[r]);
+        if (!st.ok()) return st;
+        auto err = hipEventRecord(consumed_[r][1u - r][parity], invocation.streams[r]);
+        if (err != hipSuccess)
+            return Status::hip_error("tp inbox consumed", hipGetErrorString(err), __FILE__, __LINE__);
+        consumed_recorded_[r][1u - r][parity] = 1;
+    }
+    return Status::make_ok();
 }
 
 Status HipPeerTpTransport::ensure_lm_buffers(std::size_t rows, std::size_t rank_count) {
@@ -1300,7 +1210,6 @@ Status HipPeerTpTransport::verify() {
         }
     }
     verified_ = true;
-    if (stream_signal_ready()) return ensure_stream_signal_state();
     return Status::make_ok();
 }
 
@@ -1321,6 +1230,13 @@ Status HipPeerTpTransport::sum_hidden(const TpSumInvocation& invocation) {
     if (inbox_bytes_.load(std::memory_order_relaxed) < bytes) {
         return Status::unsupported("tp inbox is not reserved", __FILE__, __LINE__);
     }
+    if (stream_signal_ready() && std::all_of(invocation.targets.begin(), invocation.targets.end(),
+        [](const TpSumTarget& target) {
+            return target.fusion == TpCombineFusion::None ||
+                   target.fusion == TpCombineFusion::ResidualAdd ||
+                   (target.fusion == TpCombineFusion::HyperApply && target.dtype == ValueDType::BF16);
+        }))
+        return signal_sum(invocation, bytes);
     return enqueue_sum(invocation);
 }
 

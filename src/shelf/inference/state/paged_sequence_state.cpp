@@ -111,7 +111,7 @@ Status release_paged_sequence_state(PagedSequenceState& seq, hipStream_t stream)
         return Status::invalid_argument("slot is invalid", __FILE__, __LINE__);
     }
 
-    if (seq.kv_pool_ == nullptr || seq.seq_pool_ == nullptr || seq.recurrent_pool_ == nullptr) {
+    if (seq.kv_pool_ == nullptr || seq.seq_pool_ == nullptr) {
         return Status::invalid_state("sequence pool ownership is invalid", __FILE__, __LINE__);
     }
 
@@ -124,6 +124,7 @@ Status release_paged_sequence_state(PagedSequenceState& seq, hipStream_t stream)
         }
     }
 
+    seq.mark_poisoned();
     hipError_t sync_error = hipStreamSynchronize(stream);
     if (sync_error != hipSuccess) {
         return Status::hip_error("hipStreamSynchronize(stream)", hipGetErrorString(sync_error), __FILE__, __LINE__);
@@ -138,8 +139,12 @@ Status release_paged_sequence_state(PagedSequenceState& seq, hipStream_t stream)
     auto release_pages = seq.kv_pool_->release_many(unique_pages);
     if (!release_pages.ok()) return release_pages;
 
-    auto release_recurrent = seq.recurrent_pool_->release(seq.slot);
-    if (!release_recurrent.ok()) return release_recurrent;
+    seq.block_table.clear();
+    if (seq.recurrent_pool_) {
+        auto st = seq.recurrent_pool_->release(seq.slot);
+        if (!st.ok()) return st;
+        seq.recurrent_pool_ = nullptr;
+    }
 
     auto release_slot = seq.seq_pool_->release_handle(handle);
     if (!release_slot.ok()) return release_slot;

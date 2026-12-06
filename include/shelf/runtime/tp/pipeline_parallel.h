@@ -1,5 +1,7 @@
 #pragma once
 
+#include <shelf/runtime/tp/sequence_mirrors.h>
+
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/rope_profile.h>
@@ -139,6 +141,7 @@ public:
     PipelineStageRuntime& stage(std::size_t index) { return *stages_[index]; }
     const PipelineStageRuntime& stage(std::size_t index) const { return *stages_[index]; }
 
+    bool has_sequence_registration(const PagedSequenceState& source) const override;
     Status on_sequence_created(const PagedSequenceState& source) override;
     Status on_sequence_released(const PagedSequenceState& source) override;
     Result<BatchExecutionOutput> on_execute(const ScheduledBatch& batch) override;
@@ -148,21 +151,20 @@ public:
     std::string debug_report() const;
 
 private:
-    struct MirrorSequences {
-        std::vector<PagedSequenceState> states;
-    };
 
     PipelineParallelCoordinator() = default;
 
     Status initialize(const PipelineParallelConfig& config);
     Status sync_mirror_state(const ScheduledBatch& batch);
+    Result<BatchExecutionOutput> run_stages(std::span<const ScheduledBatch> batches, uint32_t rows);
     Status run_stage(std::size_t index, const ScheduledBatch& batch,
                      const uint16_t* input_hidden, std::size_t rows,
                      BatchExecutionOutput& output);
 
     std::vector<int> devices_;
     std::vector<std::unique_ptr<PipelineStageRuntime>> stages_;
-    std::unordered_map<std::uint64_t, MirrorSequences> mirrors_;
+    std::vector<MirrorRankPools> mirror_ranks_;
+    SequenceMirrorMap mirrors_;
     void* host_hidden_ = nullptr;
     std::size_t host_hidden_bytes_ = 0;
     void* host_sampled_ = nullptr;

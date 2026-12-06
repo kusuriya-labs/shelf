@@ -123,28 +123,11 @@ Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t s
     if (rank < 0 || rank >= rank_count_) {
         return Status::invalid_argument("tp barrier rank out of range", __FILE__, __LINE__);
     }
-    const bool combine_fusion =
-        target.fusion == TpCombineFusion::None ||
-        target.fusion == TpCombineFusion::ResidualAdd ||
-        (target.fusion == TpCombineFusion::HyperApply &&
-         target.dtype == ValueDType::BF16);
-    if (transport_ != nullptr && transport_->stream_signal_ready() && combine_fusion &&
-        tp_target_bytes(target) <= transport_->inbox_capacity()) {
-        Status st = transport_->sum_hidden_stream_signal(rank, target, stream,
-                                                         peer_written);
-        if (st.ok()) transport_->advance_barrier(rank);
-        return st;
-    }
     const std::size_t index = static_cast<std::size_t>(rank);
     if (tp_debug_enabled())
         std::fprintf(stderr, "ARRIVE_CPU rank=%d rows=%llu fusion=%d\n", rank,
                      static_cast<unsigned long long>(target.rows),
                      static_cast<int>(target.fusion));
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (aborted_) return abort_status_;
-    }
-
     std::unique_lock<std::mutex> lock(mutex_);
     if (aborted_) return abort_status_;
     targets_[index] = target;
@@ -171,6 +154,7 @@ Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t s
             }
             TpSumInvocation invocation{targets_, streams_, ready_};
             invocation.peer_write_complete = peer_write_complete;
+            invocation.peer_written = peer_written_;
             st = transport_->sum_hidden(invocation);
         }
         if (!st.ok()) {
@@ -184,7 +168,8 @@ Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t s
         ++open_barrier_;
         completed_barriers_ = open_barrier_;
         cv_.notify_all();
-        if (transport_ != nullptr) transport_->advance_barrier(rank);
+        if (transport_ != nullptr)
+            for (int r = 0; r < rank_count_; ++r) transport_->advance_barrier(r);
         return Status::make_ok();
     }
     cv_.wait(lock, [&] { return completed_barriers_ > seq || aborted_; });
@@ -192,7 +177,6 @@ Status TpBarrierGroup::arrive(int rank, const TpSumTarget& target, hipStream_t s
         std::fprintf(stderr, "ARRIVE_CPU_DONE rank=%d aborted=%d\n", rank,
                      aborted_ ? 1 : 0);
     Status result = aborted_ ? abort_status_ : Status::make_ok();
-    if (result.ok() && transport_ != nullptr) transport_->advance_barrier(rank);
     return result;
 }
 

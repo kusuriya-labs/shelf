@@ -3,6 +3,7 @@
 #include <shelf/core/status.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,22 @@ enum class LangMixTokenClass : uint8_t {
 };
 
 inline constexpr uint8_t kLangMixGuardActiveBit = 1u << 0;
+
+struct JaLangMixTables;
+using JaLangMixHandle = std::shared_ptr<const JaLangMixTables>;
+Result<JaLangMixHandle> acquire_ja_langmix_tables(const std::string& model_dir,
+                                                  const std::vector<int>& devices);
+JaLangMixHandle current_ja_langmix_tables() noexcept;
+
+class ScopedJaLangMixTables {
+public:
+    explicit ScopedJaLangMixTables(JaLangMixHandle tables) noexcept;
+    ~ScopedJaLangMixTables();
+    ScopedJaLangMixTables(const ScopedJaLangMixTables&) = delete;
+    ScopedJaLangMixTables& operator=(const ScopedJaLangMixTables&) = delete;
+private:
+    JaLangMixHandle previous_;
+};
 
 struct JaLangMixConfig {
     bool enabled = false;

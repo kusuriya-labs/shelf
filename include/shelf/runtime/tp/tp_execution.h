@@ -91,6 +91,7 @@ struct TpSumInvocation {
     std::span<hipStream_t> streams;
     std::span<const hipEvent_t> ready;
     bool peer_write_complete = false;
+    std::span<const char> peer_written{};
 };
 
 class TpTransport {
@@ -109,6 +110,8 @@ public:
     virtual std::size_t inbox_capacity() const noexcept { return 0; }
 
     virtual void advance_barrier(int rank) { (void)rank; }
+
+    virtual bool peer_writable(std::size_t, std::size_t) const noexcept { return false; }
 
     virtual bool stream_signal_ready() const noexcept { return false; }
 
@@ -164,6 +167,7 @@ protected:
 class TpBarrierHook {
 public:
     virtual ~TpBarrierHook() = default;
+    virtual void abort(const Status&) noexcept {}
 
     virtual Result<bool> agree_on_megakernel(bool) { return false; }
 

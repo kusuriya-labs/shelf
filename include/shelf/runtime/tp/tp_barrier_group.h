@@ -18,7 +18,7 @@ public:
     Status initialize();
     Status shutdown();
 
-    void abort(const Status& reason) noexcept;
+    void abort(const Status& reason) noexcept override;
     bool aborted() const noexcept;
     Status abort_status() const noexcept;
 

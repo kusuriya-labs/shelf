@@ -17,38 +17,24 @@
 #include <unordered_map>
 
 namespace shelf::runtime {
-namespace {
-
-struct DeviceTableEntry {
-    int device_id = -1;
-    uint8_t* dev_ptr = nullptr;
-};
-
-constexpr size_t kFastDeviceSlots = 64;
-
-std::mutex g_guard_mutex;
-JaLangMixConfig g_config;
-std::string g_loaded_model_dir;
-std::array<std::atomic<uint8_t*>, kFastDeviceSlots> g_fast_device_classes{};
-std::vector<DeviceTableEntry> g_device_entries;
-uint32_t g_device_vocab_size = 0;
-std::atomic<bool> g_enabled{false};
-
-void free_device_entries_locked(std::vector<DeviceTableEntry>& entries) noexcept {
-    for (const DeviceTableEntry& entry : entries) {
-        if (entry.dev_ptr != nullptr) {
-            auto dev_scope = gpu::ScopedDevice::create(entry.device_id);
-            (void)dev_scope;
-            (void)hipFree(entry.dev_ptr);
-        }
-        if (entry.device_id >= 0 &&
-            static_cast<size_t>(entry.device_id) < kFastDeviceSlots) {
-            g_fast_device_classes[static_cast<size_t>(entry.device_id)].store(
-                nullptr, std::memory_order_release);
+struct JaLangMixDeviceTable {
+    int device = -1;
+    uint8_t* classes = nullptr;
+    ~JaLangMixDeviceTable() {
+        if (classes) {
+            auto scope = gpu::ScopedDevice::create(device);
+            if (scope.ok()) (void)hipFree(classes);
         }
     }
-    entries.clear();
-}
+};
+
+struct JaLangMixTables {
+    std::shared_ptr<const JaLangMixConfig> config;
+    std::vector<std::shared_ptr<JaLangMixDeviceTable>> devices;
+};
+
+namespace {
+thread_local JaLangMixHandle active_tables;
 
 bool in_range_table(const detail::CodepointRange16* ranges, size_t count,
                     uint32_t cp) noexcept {
@@ -808,138 +794,88 @@ Status load_ja_langmix_vocab_from_model_dir(const std::string& model_dir,
     return Status::make_ok();
 }
 
-bool ja_langmix_guard_enabled() noexcept {
-    return g_enabled.load(std::memory_order_acquire);
-}
+JaLangMixHandle current_ja_langmix_tables() noexcept { return active_tables; }
+
+ScopedJaLangMixTables::ScopedJaLangMixTables(JaLangMixHandle tables) noexcept
+    : previous_(std::exchange(active_tables, std::move(tables))) {}
+ScopedJaLangMixTables::~ScopedJaLangMixTables() { active_tables = std::move(previous_); }
+
+bool ja_langmix_guard_enabled() noexcept { return bool(active_tables); }
 
 const JaLangMixConfig& ja_langmix_guard_config() {
-    return g_config;
+    static const JaLangMixConfig empty;
+    return active_tables ? *active_tables->config : empty;
 }
 
-const uint8_t* ja_langmix_device_classes_for_device(int device_id) noexcept {
-    if (!g_enabled.load(std::memory_order_acquire) || device_id < 0) {
-        return nullptr;
-    }
-    if (static_cast<size_t>(device_id) < kFastDeviceSlots) {
-        return g_fast_device_classes[static_cast<size_t>(device_id)].load(
-            std::memory_order_acquire);
-    }
-    std::lock_guard<std::mutex> lock(g_guard_mutex);
-    for (const DeviceTableEntry& entry : g_device_entries) {
-        if (entry.device_id == device_id) {
-            return entry.dev_ptr;
-        }
+const uint8_t* ja_langmix_device_classes_for_device(int device) noexcept {
+    if (active_tables) {
+        for (const auto& table : active_tables->devices)
+            if (table->device == device) return table->classes;
     }
     return nullptr;
 }
 
 const uint8_t* ja_langmix_device_classes() noexcept {
-    int cur_dev = 0;
-    if (hipGetDevice(&cur_dev) != hipSuccess) {
-        cur_dev = 0;
-    }
-    return ja_langmix_device_classes_for_device(cur_dev);
+    int device;
+    return active_tables && hipGetDevice(&device) == hipSuccess
+        ? ja_langmix_device_classes_for_device(device) : nullptr;
 }
 
 uint32_t ja_langmix_device_vocab_size() noexcept {
-    return g_device_vocab_size;
+    return static_cast<uint32_t>(ja_langmix_guard_config().token_classes.size());
 }
 
-Status init_ja_langmix_guard(const std::string& model_dir,
-                             const std::vector<int>& device_ids) {
-    std::vector<int> unique_devices;
-    unique_devices.reserve(device_ids.empty() ? 1u : device_ids.size());
-    for (int dev : device_ids) {
-        if (dev < 0) {
-            return Status::invalid_argument("invalid negative device id for --ja-langmix-guard",
-                                            __FILE__, __LINE__);
-        }
-        if (std::find(unique_devices.begin(), unique_devices.end(), dev) ==
-            unique_devices.end()) {
-            unique_devices.push_back(dev);
-        }
+Result<JaLangMixHandle> acquire_ja_langmix_tables(const std::string& model_dir,
+                                                  const std::vector<int>& devices) {
+    struct ModelTables {
+        std::weak_ptr<const JaLangMixConfig> config;
+        std::unordered_map<int, std::weak_ptr<JaLangMixDeviceTable>> devices;
+    };
+    static std::mutex mutex;
+    static std::unordered_map<std::string, ModelTables> models;
+    auto tables = std::make_shared<JaLangMixTables>();
+    std::lock_guard lock(mutex);
+    std::erase_if(models, [](const auto& p) { return p.second.config.expired(); });
+    auto& model = models[model_dir];
+    tables->config = model.config.lock();
+    if (!tables->config) {
+        auto cfg = std::make_shared<JaLangMixConfig>();
+        cfg->enabled = true;
+        auto st = load_ja_langmix_vocab_from_model_dir(model_dir, *cfg);
+        if (!st.ok()) return st;
+        tables->config = cfg;
+        model.config = cfg;
     }
-    if (unique_devices.empty()) {
-        unique_devices.push_back(0);
+    auto requested = devices;
+    if (requested.empty()) requested.push_back(0);
+    std::sort(requested.begin(), requested.end());
+    requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
+    for (int device : requested) {
+        if (device < 0)
+            return Status::invalid_argument("invalid langmix device", __FILE__, __LINE__);
+        auto table = model.devices[device].lock();
+        if (!table) {
+            auto scope = gpu::ScopedDevice::create(device);
+            if (!scope.ok()) return scope.status();
+            table = std::make_shared<JaLangMixDeviceTable>();
+            table->device = device;
+            const auto& classes = tables->config->token_classes;
+            auto err = hipMalloc(&table->classes, classes.size());
+            if (err == hipSuccess)
+                err = hipMemcpy(table->classes, classes.data(), classes.size(), hipMemcpyHostToDevice);
+            if (err != hipSuccess)
+                return Status::hip_error("langmix table upload", hipGetErrorString(err), __FILE__, __LINE__);
+            model.devices[device] = table;
+        }
+        tables->devices.push_back(std::move(table));
     }
+    return JaLangMixHandle(std::move(tables));
+}
 
-    std::lock_guard<std::mutex> lock(g_guard_mutex);
-    if (g_enabled.load(std::memory_order_relaxed) && g_loaded_model_dir == model_dir &&
-        !g_device_entries.empty()) {
-        bool all_present = true;
-        for (int dev : unique_devices) {
-            const bool found = std::any_of(
-                g_device_entries.begin(), g_device_entries.end(),
-                [dev](const DeviceTableEntry& e) {
-                    return e.device_id == dev && e.dev_ptr != nullptr;
-                });
-            if (!found) {
-                all_present = false;
-                break;
-            }
-        }
-        if (all_present) {
-            return Status::make_ok();
-        }
-    }
-
-    JaLangMixConfig cfg;
-    cfg.enabled = true;
-    Status st = load_ja_langmix_vocab_from_model_dir(model_dir, cfg);
-    if (!st.ok()) return st;
-
-    const size_t bytes = cfg.token_classes.size();
-    std::vector<DeviceTableEntry> new_entries;
-    new_entries.reserve(unique_devices.size());
-
-    for (int dev : unique_devices) {
-        auto dev_scope = gpu::ScopedDevice::create(dev);
-        if (!dev_scope.ok()) {
-            free_device_entries_locked(new_entries);
-            return dev_scope.status();
-        }
-        uint8_t* dev_ptr = nullptr;
-        const hipError_t malloc_err = hipMalloc(reinterpret_cast<void**>(&dev_ptr), bytes);
-        if (malloc_err != hipSuccess) {
-            free_device_entries_locked(new_entries);
-            return Status::hip_error("langmix hipMalloc", hipGetErrorString(malloc_err),
-                                     __FILE__, __LINE__);
-        }
-        const hipError_t copy_err =
-            hipMemcpy(dev_ptr, cfg.token_classes.data(), bytes, hipMemcpyHostToDevice);
-        if (copy_err != hipSuccess) {
-            (void)hipFree(dev_ptr);
-            free_device_entries_locked(new_entries);
-            return Status::hip_error("langmix hipMemcpy", hipGetErrorString(copy_err),
-                                     __FILE__, __LINE__);
-        }
-        new_entries.push_back(DeviceTableEntry{dev, dev_ptr});
-    }
-
-    g_enabled.store(false, std::memory_order_release);
-    free_device_entries_locked(g_device_entries);
-    for (auto& slot : g_fast_device_classes) {
-        slot.store(nullptr, std::memory_order_release);
-    }
-    for (const DeviceTableEntry& entry : new_entries) {
-        if (entry.device_id >= 0 &&
-            static_cast<size_t>(entry.device_id) < kFastDeviceSlots) {
-            g_fast_device_classes[static_cast<size_t>(entry.device_id)].store(
-                entry.dev_ptr, std::memory_order_release);
-        }
-    }
-    g_device_entries = std::move(new_entries);
-    g_device_vocab_size = static_cast<uint32_t>(bytes);
-    g_loaded_model_dir = model_dir;
-    g_config = std::move(cfg);
-    g_enabled.store(true, std::memory_order_release);
-
-    std::fprintf(stderr,
-                 "[ja_langmix_guard] enabled devices=%zu vocab=%u open_token=%d close_token=%d "
-                 "tau_hanzi=%.2f delta_hanzi=%.2f tau_other=%.2f delta_other=%.2f\n",
-                 g_device_entries.size(), g_device_vocab_size, g_config.open_token,
-                 g_config.close_token, g_config.tau_hanzi, g_config.delta_hanzi,
-                 g_config.tau_other, g_config.delta_other);
+Status init_ja_langmix_guard(const std::string& model_dir, const std::vector<int>& devices) {
+    auto tables = acquire_ja_langmix_tables(model_dir, devices);
+    if (!tables.ok()) return tables.status();
+    active_tables = tables.release();
     return Status::make_ok();
 }
 
@@ -948,15 +884,7 @@ Status init_ja_langmix_guard(const std::string& model_dir, int device_id) {
 }
 
 void shutdown_ja_langmix_guard() noexcept {
-    std::lock_guard<std::mutex> lock(g_guard_mutex);
-    g_enabled.store(false, std::memory_order_release);
-    free_device_entries_locked(g_device_entries);
-    for (auto& slot : g_fast_device_classes) {
-        slot.store(nullptr, std::memory_order_release);
-    }
-    g_device_vocab_size = 0;
-    g_loaded_model_dir.clear();
-    g_config = JaLangMixConfig{};
+    active_tables.reset();
 }
 
 }  // namespace shelf::runtime

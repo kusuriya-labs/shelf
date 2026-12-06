@@ -149,9 +149,11 @@ Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members
         }
     }
     TopologyCapacity capacity;
+    capacity.kv_budget_bytes = members[0].kv_budget_bytes;
     capacity.physical_pages = members[0].physical_pages;
     capacity.usable_tokens = members[0].usable_tokens;
     for (std::size_t i = 1; i < count; ++i) {
+        capacity.kv_budget_bytes = std::min(capacity.kv_budget_bytes, members[i].kv_budget_bytes);
         if (members[i].usable_tokens < capacity.usable_tokens) {
             capacity.usable_tokens = members[i].usable_tokens;
             capacity.limiting_member = static_cast<std::uint32_t>(i);

@@ -28,7 +28,7 @@ struct ComputeSession::Impl {
     double model_load_ms_ = 0.0;
     bool shutdown_ = false;
     bool auto_arena_ = false;
-    bool ja_langmix_guard_owned_ = false;
+    runtime::JaLangMixHandle langmix_;
     std::size_t startup_available_bytes_ = 0;
 
     std::optional<runtime::ParallelTopology> topology_;

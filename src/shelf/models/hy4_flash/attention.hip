@@ -202,7 +202,7 @@ __global__ void unpack_quant(const uint8_t *cache, const uint8_t *fresh, const i
     if ((meta && row >= meta[512] + meta[513]) || row >= max_rows)
         return;
     __shared__ float scratch[256];
-    __shared__ uint16_t decoded[256];
+    alignas(8) __shared__ uint16_t decoded[256];
     __shared__ uint8_t s_src[128];
     start = step_at(start, params);
     int base = kv_base(first, row_offset, sliding, params);
@@ -217,8 +217,8 @@ __global__ void unpack_quant(const uint8_t *cache, const uint8_t *fresh, const i
     }
     const uint8_t *rec = id >= start ? fresh + size_t(id - start) * 294 : kv_record_const(cache, page_table, id, slots);
     const uint8_t *src = rec + sub * 130;
-    if (c < 32)
-        *reinterpret_cast<uint32_t *>(s_src + c * 4) = *reinterpret_cast<const uint32_t *>(src + c * 4);
+    if (c < 128)
+        s_src[c] = src[c];
     float scale = __half2float(__ushort_as_half(src[128] | (src[129] << 8)));
     __syncthreads();
     int code = (s_src[c >> 1] >> (4 * (c & 1))) & 15;
@@ -1383,6 +1383,27 @@ __global__ void copy_dsa_page_prefix_kernel(DsaLayerPtrs ptrs, int32_t dst_page,
         dst_idx[i] = src_idx[i];
 }
 }
+void unpack_attention_kv(const uint8_t* cache, const uint8_t* fresh, const int* ids, int first,
+                         int start, int slots, const uint16_t* suh, _Float16* out,
+                         const Hy4StepParams* params, bool sliding, int row_offset,
+                         int chunk_rows, const int* meta, int rows, const int32_t* pages,
+                         hipStream_t stream) {
+    const unsigned slices = (rows + 65534) / 65535;
+    const unsigned height = (rows + slices - 1) / slices;
+    unpack_quant<<<dim3(2, height, slices), 256, 0, stream>>>(
+        cache, fresh, ids, first, start, slots, suh, out, params, sliding, row_offset,
+        chunk_rows, meta, rows, pages);
+    checked(hipGetLastError());
+}
+void unpack_attention_kv_batch(const uint8_t* cache, const uint8_t* fresh, const int* slots,
+                               const int* positions, int cache_slots, int stride, const uint16_t* suh,
+                               _Float16* out, bool sliding, int block_rows, const int32_t* pages,
+                               int page_stride, int blocks, hipStream_t stream) {
+    unpack_batch_quant<<<dim3(2, stride, blocks), 256, 0, stream>>>(
+        cache, fresh, slots, positions, cache_slots, stride, suh, out, sliding,
+        block_rows, pages, page_stride);
+    checked(hipGetLastError());
+}
 void copy_dsa_page_prefix(Residency &gpu, int rank, int32_t dst_page, int32_t src_page, int tokens, hipStream_t stream) {
     if (tokens <= 0 || dst_page < 0 || src_page < 0)
         return;
@@ -1564,11 +1585,9 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
         _Float16 *prequant = static_cast<_Float16 *>(op.arena.next(size_t(ids_count) * 512 * sizeof(_Float16)));
         unsigned id_slices = (ids_count + 65534) / 65535;
         unsigned id_rows = (ids_count + id_slices - 1) / id_slices;
-        unpack_quant<<<dim3(2, id_rows, id_slices), 256, 0, op.stream>>>(
-            cache, fresh, ids_gpu, first, start, slots,
+        unpack_attention_kv(cache, fresh, ids_gpu, first, start, slots,
             static_cast<const uint16_t *>(op.param(p + "kv_b_proj.suh").p), prequant, op.params, sliding, i, n,
-            meta, ids_count, page_table);
-        checked(hipGetLastError());
+            meta, ids_count, page_table, op.stream);
         unpack<64, 11><<<dim3(1, id_rows, id_slices), 64, 0, op.stream>>>(cache, fresh, ids_gpu, first, start, slots, b, 260,
                                                                   op.params, sliding, i, n, meta, page_table);
         checked(hipGetLastError());
@@ -1641,11 +1660,9 @@ static void attend_batch_blocks(Ops &op, const std::string &p, int layer, bool s
         Mat a{nullptr, blocks * stride, 512};
         Mat b = op.mat(blocks * stride, 64);
         auto prequant = static_cast<_Float16 *>(op.arena.next(size_t(blocks) * stride * 512 * sizeof(_Float16)));
-        unpack_batch_quant<<<dim3(2, stride, blocks), 256, 0, op.stream>>>(
-            op.gpu.cache[op.rank][layer], fresh + size_t(first) * 294, device_slots + first, device_positions + first,
+        unpack_attention_kv_batch(op.gpu.cache[op.rank][layer], fresh + size_t(first) * 294, device_slots + first, device_positions + first,
             cache_slots, stride, static_cast<const uint16_t *>(op.param(p + "kv_b_proj.suh").p), prequant,
-            sliding, block_rows, batch_pt, batch_pt_stride);
-        checked(hipGetLastError());
+            sliding, block_rows, batch_pt, batch_pt_stride, blocks, op.stream);
         unpack_batch<64, 11><<<dim3(1, stride, blocks), 64, 0, op.stream>>>(
             op.gpu.cache[op.rank][layer], fresh + size_t(first) * 294, device_slots + first, device_positions + first,
             cache_slots, stride, b, 260, sliding, block_rows, batch_pt, batch_pt_stride);

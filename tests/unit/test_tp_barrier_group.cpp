@@ -1,6 +1,7 @@
 #include <shelf/runtime/tp/tp_barrier_group.h>
 
 #include "shelf/runtime/tp/tp_transport_internal.h"
+#include "shelf/runtime/tp/tp_worker_start.h"
 
 #include <hip/hip_runtime.h>
 
@@ -32,6 +33,8 @@ static Status make_reason() {
 
 class ValidatingTransport final : public TpTransport {
 public:
+    bool stream_signal_ready() const noexcept override { return true; }
+    std::size_t inbox_capacity() const noexcept override { return 4096; }
     const char* name() const noexcept override { return "validating"; }
 
     Status sum_hidden(const TpSumInvocation& invocation) override {
@@ -141,8 +144,31 @@ static void test_collective_megakernel_choice() {
 }
 
 int main() {
+    struct Worker { std::thread thread; };
+    std::vector<std::unique_ptr<Worker>> workers;
+    for (int r = 0; r < 4; ++r) workers.push_back(std::make_unique<Worker>());
+    std::atomic<int> entered{0}, running{0};
+    auto startup = shelf::runtime::start_tp_workers(workers, [&](std::size_t r) -> shelf::Result<int> {
+        ++entered;
+        if (r == 2) return make_reason();
+        return int(r);
+    }, [&](std::size_t) { ++running; });
+    check(startup.message() == make_reason().message() && entered == 4, "all rank startup results collected");
+    for (auto& w : workers) w->thread.join();
+    check(running == 3, "failed rank never enters the job loop");
     test_collective_megakernel_choice();
     test_abort_reports_reason();
+    {
+        ValidatingTransport transport;
+        TpBarrierGroup group(2, {0, 1}, &transport);
+        int storage;
+        Status result = Status::make_ok();
+        std::thread rank([&] { result = group.arrive(0, filled_target(&storage), nullptr, false); });
+        group.abort(make_reason());
+        rank.join();
+        check(result.message() == make_reason().message() && transport.calls == 0,
+              "peer failure cancels signal collective before device submission");
+    }
     test_empty_targets_skip_sum();
     test_filled_targets_sum_once();
     test_partial_empty_keeps_guard();

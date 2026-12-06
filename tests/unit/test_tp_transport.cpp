@@ -20,6 +20,17 @@ using shelf::runtime::ValueDType;
 using shelf::runtime::create_tp_transport;
 
 static int g_fail = 0;
+static unsigned fail_record = 0, fail_wait = 0;
+extern "C" hipError_t __real_hipEventRecord(hipEvent_t, hipStream_t);
+extern "C" hipError_t __wrap_hipEventRecord(hipEvent_t event, hipStream_t stream) {
+    if (fail_record && --fail_record == 0) return hipErrorInvalidValue;
+    return __real_hipEventRecord(event, stream);
+}
+extern "C" hipError_t __real_hipStreamWaitEvent(hipStream_t, hipEvent_t, unsigned);
+extern "C" hipError_t __wrap_hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned flags) {
+    if (fail_wait && --fail_wait == 0) return hipErrorInvalidValue;
+    return __real_hipStreamWaitEvent(stream, event, flags);
+}
 
 static float bf16_to_f32_host(std::uint16_t v) {
     const std::uint32_t u = static_cast<std::uint32_t>(v) << 16;
@@ -237,10 +248,26 @@ static void run_case_signal(TpTransport* transport, void* buffer_a, hipStream_t 
                 return;
             }
         }
-        Status st = transport->sum_hidden_stream_signal(0, target_a, stream_a, false);
-        if (!st.ok()) { fail("signal rank0: " + st.message()); return; }
-        st = transport->sum_hidden_stream_signal(1, target_b, stream_b, false);
-        if (!st.ok()) { fail("signal rank1: " + st.message()); return; }
+        std::vector<TpSumTarget> targets{target_a, target_b};
+        std::vector<hipStream_t> streams{stream_a, stream_b};
+        const std::vector<hipEvent_t> ready(2);
+        if (it == 0) {
+            for (auto* fault : {&fail_record, &fail_wait}) {
+                *fault = 2;
+                Status st = transport->sum_hidden({targets, streams, ready, true});
+                check(!st.ok() && *fault == 0, "report peer submission failure");
+                for (int r = 0; r < 2; ++r) {
+                    auto device = shelf::gpu::ScopedDevice::create(r);
+                    const auto& input = r ? host_b : host_a;
+                    check(device.ok() && hipStreamSynchronize(streams[r]) == hipSuccess &&
+                          hipMemcpy(got.data(), targets[r].ptr, bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+                          std::memcmp(got.data(), input.data(), bytes) == 0,
+                          "failed collective drains without consuming peer data");
+                }
+            }
+        }
+        Status st = transport->sum_hidden({targets, streams, ready});
+        if (!st.ok()) { fail("signal collective: " + st.message()); return; }
         transport->advance_barrier(0);
         transport->advance_barrier(1);
         {

@@ -311,6 +311,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     const std::uint32_t backbone_tp_rank =
         axes_overlap ? config.ep_rank : config.tp_rank;
     Qwen4ExpLoadOptions load_options;
+    load_options.stage = config.pipeline_stage;
     load_options.load_mtp = config.load_mtp_layers;
     load_options.mtp_split = config.mtp_split || (axes_overlap && config.load_mtp_layers);
     load_options.ep_size = config.ep_size;

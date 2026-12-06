@@ -366,20 +366,32 @@ void Residency::retain_pages(const std::vector<int32_t> &pages) {
     }
 }
 void Residency::release_pages(std::vector<int32_t> &pages) {
-    if (std::any_of(pages.begin(), pages.end(), [&](int32_t p) { return kv_page_refs.at(p) == 1; })) {
+    if (pages.empty()) return;
+    auto sorted = pages;
+    std::sort(sorted.begin(), sorted.end());
+    bool needs_drain = false;
+    for (auto it = sorted.begin(); it != sorted.end();) {
+        auto end = std::upper_bound(it, sorted.end(), *it);
+        const auto count = static_cast<size_t>(end - it);
+        const auto refs = kv_page_refs.at(*it);
+        if (refs < count)
+            throw std::logic_error("KV ページの解放数が参照数を超えています");
+        needs_drain |= refs == count;
+        it = end;
+    }
+    if (needs_drain) {
+        hipError_t first = hipSuccess;
         for (int r = 0; r < ranks; ++r) {
-            if (page_table[r]) {
-                check(hipSetDevice(physical[r]));
-                check(hipStreamSynchronize(compute[r]));
-            }
+            if (!page_table[r]) continue;
+            auto err = hipSetDevice(physical[r]);
+            if (err == hipSuccess) err = hipStreamSynchronize(compute[r]);
+            if (first == hipSuccess) first = err;
         }
-        check(hipSetDevice(physical[0]));
+        const auto restore = hipSetDevice(physical[0]);
+        check(first != hipSuccess ? first : restore);
     }
     for (int32_t p : pages) {
-        if (!kv_page_refs.at(p))
-            throw std::logic_error("未使用の KV ページを解放しようとしました");
-        if (--kv_page_refs[p] == 0)
-            kv_free_pages.push_back(p);
+        if (--kv_page_refs[p] == 0) kv_free_pages.push_back(p);
     }
     pages.clear();
 }

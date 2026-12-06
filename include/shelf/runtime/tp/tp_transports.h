@@ -38,10 +38,12 @@ public:
     std::size_t inbox_capacity() const noexcept override;
     void advance_barrier(int rank) override;
     bool stream_signal_ready() const noexcept override;
-    Status sum_hidden_stream_signal(int rank, const TpSumTarget& target,
-                                    hipStream_t stream, bool peer_written) override;
+
     Status reserve(std::size_t bytes) override;
     Status peer_write_target(int rank, std::size_t bytes, void*& peer_out) override;
+    bool peer_writable(std::size_t from, std::size_t to) const noexcept override {
+        return verified_ && from < peer_link_.size() && to < peer_link_[from].size() && peer_link_[from][to];
+    }
     bool has_peer_links() const noexcept { return !tp_peer_link_map_none(peer_link_); }
     Status reserve_argmax(std::size_t rows) override;
     bool supports_argmax_reduce() const noexcept override;
@@ -56,7 +58,7 @@ private:
     Status ensure_fg_p2p_buffers();
     Status ensure_link_staging(std::size_t bytes, std::size_t rank_count);
     Status ensure_buffers(std::size_t bytes, std::size_t rank_count);
-    Status ensure_stream_signal_state();
+    Status signal_sum(const TpSumInvocation& invocation, std::size_t bytes);
     Status ensure_lm_buffers(std::size_t rows, std::size_t rank_count);
     Status enqueue_sum(const TpSumInvocation& invocation);
     shelf::gpu::DebugRingDevice debug_ring_view(std::size_t rank) const noexcept;
@@ -72,10 +74,6 @@ private:
     std::atomic<std::size_t> inbox_bytes_{0};
     std::vector<std::uint64_t> barrier_seq_;
     std::vector<std::pair<int, void*>> retired_inbox_;
-    void* stream_signal_host_ = nullptr;
-    std::array<uint32_t*, 2> stream_signal_dev_{{nullptr, nullptr}};
-    std::array<uint32_t*, 2> stream_arrive_{{nullptr, nullptr}};
-    bool stream_signal_allocated_ = false;
     std::array<void*, 2> fg_inbox_{{nullptr, nullptr}};
     std::array<uint32_t*, 2> fg_flags_{{nullptr, nullptr}};
     std::vector<void*> probe_buffers_;

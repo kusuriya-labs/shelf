@@ -172,17 +172,10 @@ RowResult run_row(TpTransport* transport, BenchPair& pair,
         return Status::make_ok();
     };
     const auto run_sum = [&]() -> Status {
-        Status st = Status::make_ok();
-        if (signal) {
-            st = transport->sum_hidden_stream_signal(0, target_a, pair.stream_a, false);
-            if (st.ok())
-                st = transport->sum_hidden_stream_signal(1, target_b, pair.stream_b, false);
-            transport->advance_barrier(0);
-            transport->advance_barrier(1);
-        } else {
-            st = transport->sum_hidden(invocation);
-        }
+        const auto st = transport->sum_hidden(invocation);
         if (!st.ok()) return st;
+        transport->advance_barrier(0);
+        transport->advance_barrier(1);
         if (hipStreamSynchronize(pair.stream_a) != hipSuccess ||
             hipStreamSynchronize(pair.stream_b) != hipSuccess) {
             return Status::hip_error("tp-reduce sync", hipGetErrorString(hipGetLastError()),
@@ -257,6 +250,7 @@ bool run_group(TpTransport* transport, BenchPair& pair, uint64_t rows, uint32_t 
     auto worker = [&](int rank, void* buffer, hipStream_t stream) {
         auto scope = shelf::gpu::ScopedDevice::create(rank);
         if (!scope.ok()) {
+            group.abort(scope.status());
             failed.store(1);
             return;
         }

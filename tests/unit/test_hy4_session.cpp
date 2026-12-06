@@ -1,4 +1,5 @@
 #include <shelf/models/hy4_flash/generate.h>
+#include "shelf/models/hy4_flash/slot_pages.h"
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
@@ -102,6 +103,33 @@ static int test_adaptive_controller() {
 }
 
 int main() {
+    {
+        std::vector<size_t> attempts;
+        bool fail = true;
+        try {
+            SlotPages pages{3, [&](size_t slot) {
+                attempts.push_back(slot);
+                if (slot == 1 && std::exchange(fail, false))
+                    throw std::runtime_error("release");
+            }};
+            pages.release().check();
+            return 1;
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "release" || attempts != std::vector<size_t>{2, 1, 0, 2, 1, 0})
+                return 1;
+        }
+        attempts.clear();
+        try {
+            SlotPages pages{3, [&](size_t slot) {
+                attempts.push_back(slot);
+                if (slot == 1) throw std::runtime_error("release");
+            }};
+            throw std::runtime_error("request");
+        } catch (const std::runtime_error& e) {
+            if (std::string_view(e.what()) != "request" || attempts != std::vector<size_t>{2, 1, 0})
+                return 1;
+        }
+    }
     unsetenv("SHELF_HY4_DFLY_DRAFTS");
     unsetenv("SHELF_HY4_DFLY_ADAPTIVE");
     if (!Residency::check_batch_topology(1, 32).ok())

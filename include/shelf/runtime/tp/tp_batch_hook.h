@@ -19,6 +19,7 @@ class TpBatchHook {
 public:
     virtual ~TpBatchHook() = default;
 
+    virtual bool has_sequence_registration(const PagedSequenceState&) const { return false; }
     virtual Status on_sequence_created(const PagedSequenceState& source) = 0;
 
     virtual Status on_sequence_restored(const PagedSequenceState& source) {

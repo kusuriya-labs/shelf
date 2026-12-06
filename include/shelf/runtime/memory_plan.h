@@ -136,6 +136,7 @@ std::size_t topology_safety_margin(MemoryTopology topology) noexcept;
 struct TopologyCapacityMember {
     std::uint32_t physical_pages = 0;
     std::uint32_t usable_tokens = 0;
+    std::size_t kv_budget_bytes = 0;
 };
 
 // The capacity a distributed launch may actually use. Every rank or stage address the same
@@ -146,6 +147,7 @@ struct TopologyCapacity {
     std::uint32_t usable_tokens = 0;
     std::uint32_t limiting_member = 0;
     bool consistent = true;
+    std::size_t kv_budget_bytes = 0;
 };
 
 // Fails when a member's reported usable tokens do not follow its physical pages (minus the

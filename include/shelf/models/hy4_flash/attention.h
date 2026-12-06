@@ -4,6 +4,15 @@
 #include <span>
 
 namespace shelf::hy4 {
+void unpack_attention_kv(const uint8_t* cache, const uint8_t* fresh, const int* ids, int first,
+                         int start, int slots, const uint16_t* suh, _Float16* out,
+                         const Hy4StepParams* params, bool sliding, int row_offset,
+                         int chunk_rows, const int* meta, int rows, const int32_t* pages,
+                         hipStream_t stream);
+void unpack_attention_kv_batch(const uint8_t* cache, const uint8_t* fresh, const int* slots,
+                               const int* positions, int cache_slots, int stride, const uint16_t* suh,
+                               _Float16* out, bool sliding, int block_rows, const int32_t* pages,
+                               int page_stride, int blocks, hipStream_t stream);
 using Selection = std::vector<std::vector<int>>;
 inline size_t index_workspace_floats(int rows, int stride) { return size_t(rows) * (stride + 2) + 1; }
 void index_select(Mat q, Mat weights, const uint16_t *groups, int first, int rows, int start, int stride,

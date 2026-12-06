@@ -472,6 +472,13 @@ int main() {
         }
     }
 
+    {
+        rt::TopologyCapacityMember stage[] = {{9, 32, 4096}, {8, 28, 1024}};
+        auto capacity = rt::topology_capacity(stage, 2, 4);
+        check(capacity.ok() && capacity.value().physical_pages == 8 &&
+              capacity.value().kv_budget_bytes == 1024, "pipeline stage inherits the limiting rank capacity");
+    }
+
     // M19: one report type for Single and TP. The TP rank plan is the same contract, and a
     // per-rank report keeps the per-rank arena capacity while carrying the shared terms.
     {

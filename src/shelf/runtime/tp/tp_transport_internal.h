@@ -94,7 +94,8 @@ inline Status validate_tp_sum_invocation(const TpSumInvocation& invocation,
     }
     if (invocation.targets.size() != rank_count ||
         invocation.streams.size() != rank_count ||
-        invocation.ready.size() != rank_count) {
+        invocation.ready.size() != rank_count ||
+        (!invocation.peer_written.empty() && invocation.peer_written.size() != rank_count)) {
         return Status::invalid_argument("tp sum invocation rank count mismatch",
                                         __FILE__, __LINE__);
     }

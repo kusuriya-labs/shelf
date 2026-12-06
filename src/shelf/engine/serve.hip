@@ -1278,6 +1278,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
     std::unique_ptr<ServeController> controller(new ServeController());
     controller->impl_.reset(new Impl(session));
     Impl& self = *controller->impl_;
+    runtime::ScopedJaLangMixTables guard_tables(self.state.langmix_);
     self.this_controller = controller.get();
     self.config = config;
     self.max_inflight = session.config().max_concurrent_requests;
@@ -1380,10 +1381,11 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                 head_vocab_offset = offsets[0];
                 head_local_vocab = proposal_config.local_vocab;
                 shelf::kernel::EmbeddingShardTable embed_shards{};
-                bool embed_sharded = tp->tp_size() <=
-                                     static_cast<int>(shelf::kernel::kEmbeddingMaxShards);
-                for (int r = 0; embed_sharded && r < tp->tp_size(); ++r) {
-                    const auto* embed = tp->rank(static_cast<std::size_t>(r))
+                const auto ranks = self.dflash_tp_proposal->shard_ranks();
+                bool embed_sharded = ranks.size() <=
+                                     shelf::kernel::kEmbeddingMaxShards;
+                for (std::size_t r = 0; embed_sharded && r < ranks.size(); ++r) {
+                    const auto* embed = tp->rank(ranks[r])
                                             .rank_model()
                                             ->embed_tokens();
                     if (embed == nullptr || !embed->partition.has_value() ||
@@ -1405,8 +1407,8 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                     }
                     embed_shards.refs[static_cast<std::size_t>(r)] = ref;
                 }
-                if (embed_sharded && tp->tp_size() > 1) {
-                    embed_shards.count = static_cast<uint32_t>(tp->tp_size());
+                if (embed_sharded && ranks.size() > 1) {
+                    embed_shards.count = static_cast<uint32_t>(ranks.size());
                     embed_config_shards = embed_shards;
                 }
             } else {
@@ -1620,6 +1622,7 @@ uint32_t ServeController::vocab_size() const noexcept {
 Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
                                                 const ServePrefillHooks& hooks,
                                                 std::vector<ServeEvent>& events) {
+    runtime::ScopedJaLangMixTables guard_tables(impl_->state.langmix_);
     if (request.grammar && request.ignore_eos) {
         ServeAdmitResult outcome;
         outcome.code = "invalid_argument";
@@ -1636,6 +1639,7 @@ Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
 }
 
 void ServeController::step(std::vector<ServeEvent>& events) {
+    runtime::ScopedJaLangMixTables guard_tables(impl_->state.langmix_);
     if (impl_->mtp.enabled && !impl_->mtp.active.empty()) impl_->mtp_step(events);
     if (!impl_->inflight.empty()) impl_->step_batcher(events);
 }

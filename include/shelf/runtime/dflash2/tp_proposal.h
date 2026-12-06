@@ -28,6 +28,10 @@ struct DFlash2TpProposalConfig {
     uint32_t max_rows = 0;
 };
 
+Result<std::vector<std::size_t>> proposal_shard_ranks(
+    const DFlash2TpProposalConfig& config, uint64_t vocab, std::span<const uint8_t> writable_from_leader,
+    std::span<const uint8_t> writable_to_leader);
+
 class DFlash2TpProposal final : public DFlash2ProposalDistributor {
 public:
     static Result<DFlash2TpProposal> create(const DFlash2TpProposalConfig& config);
@@ -47,14 +51,15 @@ public:
         float* normalizers,
         hipStream_t stream) override;
 
+    std::span<const std::size_t> shard_ranks() const noexcept { return shard_ranks_; }
     void shutdown() noexcept;
 
 private:
     DFlash2TpProposal() = default;
 
     DFlash2TpProposalConfig config_{};
+    std::vector<std::size_t> shard_ranks_;
     std::vector<int> devices_;
-    std::vector<hipStream_t> streams_;
     std::vector<hipStream_t> proposal_streams_;
     std::vector<ProposalShardBuffers> shards_;
     std::vector<gpu::Tensor> peer_hidden_;

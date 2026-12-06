@@ -1,3 +1,4 @@
+#include "slot_pages.h"
 #include <shelf/models/hy4_flash/decoder.h>
 #include <shelf/kernels/fused/detail/radix_select.h>
 #include <shelf/models/hy4_flash/generate.h>
@@ -21,6 +22,8 @@
 namespace shelf::hy4 {
 namespace {
 using namespace shelf::kernel::exl3_detail::mul24;
+
+
 constexpr std::array<int, 5> sources{25, 29, 33, 37, 41};
 __device__ uint64_t mix(uint64_t v) {
     v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -626,7 +629,7 @@ std::vector<int> Target::predict(Mat hidden, int position, bool draft, const Pat
             if (!precomputed && !logits)
                 logits = head_logits(hidden);
             if (op.rank == 0 || !op.gpu.lm_head_tp || op.gpu.tp_size == 1) {
-                if (!dump.empty()) {
+                if (op.rank == 0 && !dump.empty()) {
                     std::vector<float> host(120832);
                     op.copy(host.data(), logits + size_t(hidden.rows - 1) * 120832, host.size() * 4,
                             hipMemcpyDeviceToHost);
@@ -1096,14 +1099,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
     std::vector<std::vector<uint8_t>> pending_restore;
     if (gpu.kv_pages_total > 0 && gpu.pages_for_tokens(ids.size() + size_t(count)) > gpu.kv_pages_total)
         throw std::runtime_error("要求長が KV プール容量を超えています");
-    struct SlotPageGuard {
-        Residency &gpu;
-        bool release = true;
-        ~SlotPageGuard() {
-            if (release && gpu.kv_pages_total > 0)
-                gpu.release_slot_pages(0);
-        }
-    } page_guard{gpu, true};
+    SlotPages page_guard{gpu.kv_pages_total ? 1u : 0u, [&](size_t slot) { gpu.release_slot_pages(int(slot)); }};
     if (prefix_slot) {
         if (prefix_stats && prefix_stats->enabled) {
             restored = match_hy4_prefix(*prefix_slot, ids, gpu, use_snap);
@@ -1188,7 +1184,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         for (size_t first = restored; first < ids.size(); first += chunk) {
             auto end = std::min(first + chunk, ids.size());
             auto output = target.forward({ids.begin() + first, ids.begin() + end}, false,
-                                         end == ids.size(), rank == 0 ? logits_file : Path{});
+                                         end == ids.size(), logits_file);
             if (!output.empty())
                 next = output.back();
         }
@@ -1332,6 +1328,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
                 stats.pp_attn, stats.pp_ffn, stats.pp_transfer, stats.pp_head,
                 gpu.attention_ms - stats.pp_attn, gpu.ffn_ms - stats.pp_ffn,
                 gpu.transfer_ms - stats.pp_transfer, stats.head - stats.pp_head, stats.draft);
+    page_guard.release().check();
     return lane[0].generated;
 }
 namespace {
@@ -1903,15 +1900,7 @@ std::vector<std::vector<int>> generate_batch(Residency &gpu, const std::vector<s
     }
     auto now = std::chrono::steady_clock::now;
     auto begin = now();
-    struct BatchPageGuard {
-        Residency &gpu;
-        size_t count;
-        ~BatchPageGuard() {
-            if (gpu.kv_pages_total > 0)
-                for (size_t s = 0; s < count; ++s)
-                    gpu.release_slot_pages(int(s));
-        }
-    } batch_guard{gpu, batch};
+    SlotPages batch_guard{gpu.kv_pages_total ? batch : 0, [&](size_t slot) { gpu.release_slot_pages(int(slot)); }};
     if (gpu.kv_pages_total > 0) {
         for (size_t s = 0; s < batch; ++s) {
             gpu.release_slot_pages(int(s));
@@ -1993,6 +1982,7 @@ std::vector<std::vector<int>> generate_batch(Residency &gpu, const std::vector<s
     double tg = std::chrono::duration<double>(end - prefill).count();
     fprintf(stderr, "batch_prefill_s=%.6f batch_decode_s=%.6f batch_decode_tokens=%zu batch_agg_tok_s=%.6f batch_slot_tok_s=%.6f\n",
             pp, tg, decode_tokens, tg ? decode_tokens / tg : 0, tg ? decode_tokens / tg / batch : 0);
+    batch_guard.release().check();
     return generated[0];
 }
 
@@ -2056,15 +2046,17 @@ struct Hy4BatchSession::Impl {
             prefill_decode_interval = val;
         }
     }
-    ~Impl() {
-        if (!gpu.kv_pages_total) return;
-        for (size_t s = 0; s < states.size(); ++s) {
-            if (states[s])
-                gpu.release_slot_pages(int(s));
+    PageReleaseResult release_pages() noexcept {
+        PageReleaseResult first;
+        for (size_t slot = states.size(); slot > 0; --slot) {
+            if (states[slot - 1])
+                first.attempt([&] { gpu.release_slot_pages(int(slot - 1)); });
         }
         for (auto &entry : prefix_entries)
-            gpu.release_pages(entry.pages);
+            first.attempt([&] { gpu.release_pages(entry.pages); });
+        return first;
     }
+    ~Impl() { release_pages(); }
     size_t unmapped_reserved_pages() const {
         size_t res = 0;
         for (size_t s = 0; s < states.size(); ++s) {
@@ -2467,6 +2459,12 @@ struct Hy4BatchSession::Impl {
 Hy4BatchSession::Hy4BatchSession(Residency &gpu, Emit emit, Done done, int draft_tokens, bool adaptive)
     : impl(std::make_unique<Impl>(gpu, std::move(emit), std::move(done), draft_tokens, adaptive)) {}
 Hy4BatchSession::~Hy4BatchSession() = default;
+void Hy4BatchSession::shutdown() {
+    if (impl) {
+        impl->release_pages().check();
+        impl.reset();
+    }
+}
 void Hy4BatchSession::set_draft_tokens(int draft_tokens) {
     impl->draft_tokens = Residency::resolve_draft_tokens(draft_tokens);
     impl->idle_k = impl->draft_tokens;

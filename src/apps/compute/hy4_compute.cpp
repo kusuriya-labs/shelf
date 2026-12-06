@@ -266,6 +266,7 @@ void serve_batch(Residency &gpu, int chunk, bool prefix_cache, int prefill_decod
         }
         if (!stopping && !eof && (session.active() || session.queued())) session.step();
     }
+    session.shutdown();
 }
 
 }

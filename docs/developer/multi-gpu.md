@@ -179,37 +179,20 @@ TP の inbox は `TpCoordinator::initialize` で確保する。推論中の `hip
 - `tp_inbox_bytes()` が全 program / TP schedule の combine 値から最大 byte 数を求める。
   起動時に `TP_WORKSPACE inbox_bytes=... groups=...` を stderr に出す。
 - `TpTransport::reserve(bytes)` が `verify()` の後、worker 起動前に inbox と
-  StreamSignal の host coherent signal を確保する。
+  世代ごとの送信・消費完了イベントを確保する。
 - 語彙の argmax が有効で対応するスケジュールがある場合は、最大出力行数に対して送受信・行内部分和の領域とイベントを起動時に確保する。
-- 実行中の `sum_hidden` / `sum_hidden_stream_signal` / `peer_write_target` は容量を
+- 実行中の `sum_hidden` / `peer_write_target` は容量を
   検査するだけで、確保も拡張もしない。容量不足は `Status::unsupported` で返す。
 - `TpCoordinator::attach_aux_executor` は drafter の program から必要量を再計算し、
   worker 起動前に reserve する。
 
 ### StreamSignal combine（2 rank）
 
-`TpCombineBackend::StreamSignal` では、combine を次の順で stream に積む。
+双方向の peer 書き込みが可能な 2 rank では、両 worker が同じ世代に到着してから転送を投入する。送信側のストリームに部分和のコピーと完了イベントを記録する。直前のカーネルが相手の inbox に直接書いた rank はコピーを省く。両方のイベントを記録できたら各ストリームに相手のイベント待ちを投入し、両方の待ちを受理した時点で加算を投入する。
 
-1. 自分の部分和を peer の inbox へ copy する。copy kernel の最後の block が peer の
-   signal に epoch を system-scope release で書く。
-2. `hipStreamWaitValue32` で自分の signal を待つ。
-3. inbox を読んで sum / residual add。
+途中で失敗した場合はバリアを閉じ、待機中の worker に最初の失敗を返す。既に投入した待ちは記録済みのイベントだけに依存する。失敗したバッチの出力は破棄する。
 
-- host thread は barrier で rendezvous しない。kernel は spin しない。
-- copy と add は full grid で走る。
-- system fence は使わない。最後の block の release store が signal を全 write より
-  後ろに置くため、peer は signal を見た時点で inbox を読める。全スレッドの
-  `__threadfence_system()` は combine あたり数万回になり decode が 10% 落ちる。
-- 複数 block の write を 1 つの release にまとめるため、block ごとに system-scope の
-  arrival counter を進め、最後に到着した block だけが signal を書く
-  （`tp_publish_block_writes`）。
-- `peer_written` が立った combine は copy を省くため、`hipStreamWriteValue32` で
-  signal を書く。
-- signal と arrival counter は初期化時に確保する。実行中に確保しない。
-- signal は host coherent mapped memory に置く。kernel からの release store、
-  `hipStreamWriteValue32` / `WaitValue32` はいずれも HIP graph の node として
-  capture できる。
-- 対象は 2 rank のみ。3 rank 以上では `stream_signal_ready()` が false になる。
+DFlash2 の語彙分割ヘッドは各区間から代表 rank を一つ選び、その rank と先頭 rank の間で往復の peer 書き込みが検証できた場合に使用する。区間の重複数や被覆が不整合の場合、または片方向でもホスト経由を必要とする場合は初期化時にエラーを返す。
 
 ## 5. Pipeline parallel
 
@@ -226,6 +209,7 @@ TP の inbox は `TpCoordinator::initialize` で確保する。推論中の `hip
   pool と Executor は `LocalRuntime` が一つだけ持つ。PP 内 TP の stage は
   `TpCoordinator` が保持する先頭 rank の `LocalRuntime` を参照し、stage 専用の
   追加 Executor / Pool を作らない。
+- 各 stage の容量は内部の全 rank で確保できる最小ページ数と最小予算で決まる。要求のミラーは先頭 rank のハンドルをキーに管理し、実行時には所有 rank のハンドルを渡す。
 - KV page 数は stage 0 の auto-fit を全 stage で共有する。block table の page ID を
   stage 間で一致させるためである。stage 0 より容量の小さい stage が同じ page 数を
   保持できない場合、`SHELF_KV_POOL_PAGES` で全 stage の page 数を明示する。

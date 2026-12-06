@@ -74,6 +74,7 @@ public:
     using Done = std::function<void(int, const std::vector<int> &, const char *)>;
     Hy4BatchSession(Residency &gpu, Emit emit, Done done, int draft_tokens = 0, bool adaptive = false);
     ~Hy4BatchSession();
+    void shutdown();
     void admit(Hy4Request request);
     void cancel(int id);
     void step();

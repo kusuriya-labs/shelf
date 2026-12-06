@@ -62,6 +62,7 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
         stage->tp_ = tp_result.release();
         stage->device_id_ = stage->tp_->rank(0).device_id();
         stage->stream_ = stage->tp_->rank(0).stream();
+        stage->kv_budget_bytes_ = stage->tp_->kv_budget_bytes();
         return stage;
     }
 
@@ -181,11 +182,12 @@ Result<std::unique_ptr<PipelineStageRuntime>> PipelineStageRuntime::create(
 }
 
 std::uint32_t PipelineStageRuntime::kv_pool_pages() const {
-    if (tp_) return const_cast<TpCoordinator*>(tp_.get())->rank(0).kv_pool().num_pages();
+    if (tp_) return tp_->usable_kv_pages();
     return local_.kv_pool_ready() ? local_.kv_pool().num_pages() : 0u;
 }
 
 std::uint32_t PipelineStageRuntime::kv_usable_tokens() const {
+    if (tp_) return tp_->usable_kv_tokens();
     auto* self = const_cast<PipelineStageRuntime*>(this);
     const std::uint32_t pages = kv_pool_pages();
     const std::uint32_t tokens_per_page = self->kv_pool().page_tokens();
@@ -309,6 +311,8 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
             // Later stages inherit stage 0's page count so every stage holds the same pages.
             // The inherited count must fit this stage's own pre-KV budget; the planning safety
             // margin is not part of that check.
+            if (stages_.back()->kv_pool_pages() < kv_pages)
+                return Status::insufficient_memory("pipeline stage KV pool is too small", __FILE__, __LINE__);
             Status fits = check_inherited_pages(
                 stages_.back()->kv_budget_bytes(), kv_pages, config.page_tokens,
                 stages_.back()->kv_geometry().num_attention_layers,
@@ -318,21 +322,18 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
             if (!fits.ok()) return fits;
         }
     }
-    page_tokens_ = config.page_tokens;
-    for (const auto& stage : stages_) {
-        const std::uint32_t tokens = stage->kv_usable_tokens();
-        if (usable_tokens_ == 0u || (tokens != 0u && tokens < usable_tokens_)) {
-            usable_tokens_ = tokens;
-        }
+    for (const auto& rank : stages_) {
+        mirror_ranks_.push_back({rank->device_id(), rank->stream(), rank->sequence_pool(),
+                                 rank->gdn_pool(), rank->kv_pool(), rank->tp()});
     }
-    TopologyCapacityMember members[64];
-    const std::size_t member_count =
-        stages_.size() < 64u ? stages_.size() : 64u;
-    for (std::size_t i = 0; i < member_count; ++i) {
+    page_tokens_ = config.page_tokens;
+    std::vector<TopologyCapacityMember> members(stages_.size());
+    for (std::size_t i = 0; i < stages_.size(); ++i) {
+        members[i].kv_budget_bytes = stages_[i]->kv_budget_bytes();
         members[i].physical_pages = stages_[i]->kv_pool_pages();
         members[i].usable_tokens = stages_[i]->kv_usable_tokens();
     }
-    auto capacity = topology_capacity(members, member_count, page_tokens_);
+    auto capacity = topology_capacity(members.data(), members.size(), page_tokens_);
     if (!capacity.ok()) return capacity.status();
     usable_tokens_ = capacity.value().usable_tokens;
 
@@ -374,80 +375,16 @@ Status PipelineParallelCoordinator::initialize(const PipelineParallelConfig& con
     return Status::make_ok();
 }
 
+bool PipelineParallelCoordinator::has_sequence_registration(const PagedSequenceState& source) const {
+    return mirrors_.contains(request_handle_key(source.request_handle()));
+}
+
 Status PipelineParallelCoordinator::on_sequence_created(const PagedSequenceState& source) {
-    const std::uint64_t key = ::shelf::runtime::request_handle_key(source.request_handle());
-    if (mirrors_.find(key) != mirrors_.end()) {
-        return Status::invalid_state("pipeline mirror sequence already exists",
-                                     __FILE__, __LINE__);
-    }
-    if (stages_[0]->tp() != nullptr) {
-        Status st = stages_[0]->tp()->on_sequence_created(source);
-        if (!st.ok()) return st;
-    }
-    MirrorSequences mirror;
-    mirror.states.reserve(stages_.size() - 1);
-    for (std::size_t i = 1; i < stages_.size(); ++i) {
-        PipelineStageRuntime& stage = *stages_[i];
-        auto scope = shelf::gpu::ScopedDevice::create(stage.device_id());
-        if (!scope.ok()) {
-            mirror.states.clear();
-            return scope.status();
-        }
-        auto created = create_paged_sequence_state(
-            stage.sequence_pool(), stage.gdn_pool(), stage.kv_pool(), source.max_seq_len,
-            stage.stream());
-        if (!created.ok()) {
-            mirror.states.clear();
-            return created.status();
-        }
-        PagedSequenceState state = created.release();
-        if (stage.tp() != nullptr) {
-            Status st = stage.tp()->on_sequence_created(state);
-            if (!st.ok()) {
-                mirror.states.clear();
-                return st;
-            }
-        }
-        if (::shelf::runtime::request_handle_key(state.request_handle()) != key) {
-            mirror.states.clear();
-            return Status::invalid_state(
-                "pipeline mirror sequence slot diverged from stage0", __FILE__, __LINE__);
-        }
-        mirror.states.push_back(std::move(state));
-    }
-    mirrors_.emplace(key, std::move(mirror));
-    return Status::make_ok();
+    return register_sequence_mirrors(mirrors_, mirror_ranks_, source);
 }
 
 Status PipelineParallelCoordinator::on_sequence_released(const PagedSequenceState& source) {
-    const std::uint64_t key = ::shelf::runtime::request_handle_key(source.request_handle());
-    auto it = mirrors_.find(key);
-    if (it == mirrors_.end()) {
-        return Status::invalid_state("pipeline mirror sequence not found", __FILE__,
-                                     __LINE__);
-    }
-    Status first_error = Status::make_ok();
-    if (stages_[0]->tp() != nullptr) {
-        Status st = stages_[0]->tp()->on_sequence_released(source);
-        if (!st.ok()) first_error = st;
-    }
-    for (std::size_t i = 1; i < stages_.size(); ++i) {
-        PipelineStageRuntime& stage = *stages_[i];
-        auto scope = shelf::gpu::ScopedDevice::create(stage.device_id());
-        if (!scope.ok()) {
-            if (first_error.ok()) first_error = scope.status();
-            continue;
-        }
-        if (stage.tp() != nullptr) {
-            Status st = stage.tp()->on_sequence_released(it->second.states[i - 1]);
-            if (!st.ok() && first_error.ok()) first_error = st;
-        }
-        Status st = release_paged_sequence_state(
-            it->second.states[i - 1], stage.stream());
-        if (!st.ok() && first_error.ok()) first_error = st;
-    }
-    mirrors_.erase(it);
-    return first_error;
+    return release_sequence_mirrors(mirrors_, mirror_ranks_, source);
 }
 
 Status PipelineParallelCoordinator::sync_mirror_state(const ScheduledBatch& batch) {
@@ -534,17 +471,30 @@ Result<BatchExecutionOutput> PipelineParallelCoordinator::on_execute(
                         __LINE__);
                 }
                 request.sequence = &it->second.states[i - 1];
+                request.handle = request.sequence->request_handle();
             }
         }
         stage_batches[i].requests =
             std::span<const ScheduledRequest>(request_storage[i]);
     }
 
+    auto output = run_stages(stage_batches, rows);
+    if (!output.ok()) {
+        for (const auto& request : batch.requests) {
+            if (request.sequence && request.sequence->position != request.prefix_tokens)
+                request.sequence->mark_poisoned();
+        }
+    }
+    return output;
+}
+
+Result<BatchExecutionOutput> PipelineParallelCoordinator::run_stages(
+    std::span<const ScheduledBatch> batches, uint32_t rows) {
     BatchExecutionOutput output;
     for (std::size_t i = 0; i < stages_.size(); ++i) {
         const uint16_t* input_hidden =
             i == 0 ? nullptr : static_cast<const uint16_t*>(host_hidden_);
-        Status st = run_stage(i, stage_batches[i], input_hidden, rows, output);
+        Status st = run_stage(i, batches[i], input_hidden, rows, output);
         if (!st.ok()) return st;
         if (i + 1 < stages_.size()) {
             PipelineStageRuntime& stage = *stages_[i];

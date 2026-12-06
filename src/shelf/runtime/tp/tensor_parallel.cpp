@@ -1,3 +1,5 @@
+#include "tp_worker_start.h"
+#include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <shelf/core/gpu/cleanup.h>
@@ -345,6 +347,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
     prepare_request.prefix_enabled = config.prefix_cache;
     auto prepared = prepare_local_runtime(std::move(prepare_request));
     if (!prepared.ok()) return prepared.status();
+    rank->kv_budget_bytes_ = prepared.value().budget.kv_budget_bytes;
     plan.kv_tokens = prepared.value().budget.usable_tokens;
 
     auto finalized = finalize_local_runtime(
@@ -403,6 +406,20 @@ std::uint64_t TpRankRuntime::gdn_state_bytes() const {
         sequences * layout.num_gdn_states * layout.num_v_heads * layout.head_k *
         layout.head_v * 4u;
     return conv + recurrent;
+}
+
+bool TpCoordinator::peer_writable(std::size_t from, std::size_t to) const noexcept {
+    if (from >= devices_.size() || to >= devices_.size()) return false;
+    for (const auto* groups : {&tp_groups_, &ep_groups_}) {
+        for (const auto& group : *groups) {
+            const auto& d = group.devices;
+            auto a = std::find(d.begin(), d.end(), devices_[from]);
+            auto b = std::find(d.begin(), d.end(), devices_[to]);
+            if (group.transport && a != d.end() && b != d.end())
+                return group.transport->peer_writable(a - d.begin(), b - d.begin());
+        }
+    }
+    return false;
 }
 
 const char* TpCoordinator::transport_name() const noexcept {
@@ -620,11 +637,13 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
     // smallest usable capacity, and each rank must hold the physical pages for it.
     std::vector<TopologyCapacityMember> members(ranks_.size());
     for (std::size_t r = 0; r < ranks_.size(); ++r) {
+        members[r].kv_budget_bytes = ranks_[r]->kv_budget_bytes();
         members[r].physical_pages = ranks_[r]->kv_pool().num_pages();
         members[r].usable_tokens = ranks_[r]->kv_usable_tokens();
     }
     auto capacity = topology_capacity(members.data(), members.size(), config.page_tokens);
     if (!capacity.ok()) return capacity.status();
+    kv_budget_bytes_ = capacity.value().kv_budget_bytes;
     kv_usable_tokens_ = capacity.value().usable_tokens;
     kv_usable_pages_ = capacity.value().physical_pages;
 
@@ -657,14 +676,19 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         }
     }
 
-    workers_.reserve(ranks_.size());
-    for (std::size_t r = 0; r < ranks_.size(); ++r) {
-        auto worker = std::make_unique<Worker>();
-        Worker* raw = worker.get();
-        workers_.push_back(std::move(worker));
-        raw->thread = std::thread([this, r] { worker_loop(r); });
+    for (const auto& rank : ranks_) {
+        mirror_ranks_.push_back({rank->device_id(), rank->stream(), rank->sequence_pool(),
+                                 rank->gdn_pool(), rank->kv_pool(), nullptr});
     }
-    return Status::make_ok();
+    workers_.reserve(ranks_.size());
+    for (std::size_t r = 0; r < ranks_.size(); ++r)
+        workers_.push_back(std::make_unique<Worker>());
+    return start_tp_workers(workers_,
+        [this](std::size_t r) { return shelf::gpu::ScopedDevice::create(ranks_[r]->device_id()); },
+        [this, tables = current_ja_langmix_tables()](std::size_t r) {
+            ScopedJaLangMixTables guard(tables);
+            worker_loop(r);
+        });
 }
 
 TpCoordinator::~TpCoordinator() noexcept {
@@ -696,6 +720,7 @@ Status TpCoordinator::shutdown() {
             first = Status::hip_error("tp shutdown stream", hipGetErrorString(err), __FILE__, __LINE__);
     }
     mirrors_.clear();
+    mirror_ranks_.clear();
     for (auto* groups : {&tp_groups_, &ep_groups_}) {
         for (auto& group : *groups) {
             if (group.barrier) {
@@ -724,45 +749,19 @@ void TpCoordinator::abort(const Status& reason) noexcept {
     }
 }
 
+bool TpCoordinator::has_sequence_registration(const PagedSequenceState& source) const {
+    return mirrors_.contains(request_handle_key(source.request_handle()));
+}
+
 Status TpCoordinator::on_sequence_created(const PagedSequenceState& source) {
-    const std::uint64_t key = ::shelf::runtime::request_handle_key(source.request_handle());
-    if (mirrors_.find(key) != mirrors_.end()) {
-        return Status::invalid_state("tp mirror sequence already exists", __FILE__,
-                                     __LINE__);
-    }
-    MirrorSequences mirror;
-    mirror.states.reserve(ranks_.size() - 1);
-    for (std::size_t r = 1; r < ranks_.size(); ++r) {
-        TpRankRuntime& rank = *ranks_[r];
-        auto scope = shelf::gpu::ScopedDevice::create(rank.device_id());
-        if (!scope.ok()) {
-            mirror.states.clear();
-            return scope.status();
-        }
-        auto created = create_paged_sequence_state(
-            rank.sequence_pool(), rank.gdn_pool(), rank.kv_pool(), source.max_seq_len,
-            rank.stream());
-        if (!created.ok()) {
-            mirror.states.clear();
-            return created.status();
-        }
-        PagedSequenceState state = created.release();
-        if (::shelf::runtime::request_handle_key(state.request_handle()) != key) {
-            mirror.states.clear();
-            return Status::invalid_state(
-                "tp mirror sequence slot diverged from rank0", __FILE__, __LINE__);
-        }
-        mirror.states.push_back(std::move(state));
-    }
-    mirrors_.emplace(key, std::move(mirror));
-    return Status::make_ok();
+    return register_sequence_mirrors(mirrors_, mirror_ranks_, source);
 }
 
 Status TpCoordinator::on_prefix_restored(const PagedSequenceState& source,
                                          std::span<const int32_t> tokens) {
     Status first_error = Status::make_ok();
-    for (auto& rank_ptr : ranks_) {
-        TpRankRuntime& rank = *rank_ptr;
+    for (std::size_t r = 0; r < ranks_.size(); ++r) {
+        TpRankRuntime& rank = *ranks_[r];
         const ExternalPrefixRestoreHandler& handler =
             rank.executor().external_prefix_restore;
         if (!handler) continue;
@@ -771,7 +770,9 @@ Status TpCoordinator::on_prefix_restored(const PagedSequenceState& source,
             if (first_error.ok()) first_error = scope.status();
             continue;
         }
-        const Status st = handler(source.slot, tokens);
+        auto* sequence = on_prefix_rank_sequence(source, static_cast<uint32_t>(r));
+        if (!sequence) return Status::invalid_state("missing prefix mirror", __FILE__, __LINE__);
+        const Status st = handler(sequence->slot, tokens);
         if (!st.ok() && first_error.ok()) first_error = st;
     }
     return first_error;
@@ -792,25 +793,7 @@ PagedSequenceState* TpCoordinator::on_prefix_rank_sequence(
 }
 
 Status TpCoordinator::on_sequence_released(const PagedSequenceState& source) {
-    const std::uint64_t key = ::shelf::runtime::request_handle_key(source.request_handle());
-    auto it = mirrors_.find(key);
-    if (it == mirrors_.end()) {
-        return Status::invalid_state("tp mirror sequence not found", __FILE__, __LINE__);
-    }
-    Status first_error = Status::make_ok();
-    for (std::size_t r = 1; r < ranks_.size(); ++r) {
-        TpRankRuntime& rank = *ranks_[r];
-        auto scope = shelf::gpu::ScopedDevice::create(rank.device_id());
-        if (!scope.ok()) {
-            if (first_error.ok()) first_error = scope.status();
-            continue;
-        }
-        Status st =
-            release_paged_sequence_state(it->second.states[r - 1], rank.stream());
-        if (!st.ok() && first_error.ok()) first_error = st;
-    }
-    mirrors_.erase(it);
-    return first_error;
+    return release_sequence_mirrors(mirrors_, mirror_ranks_, source);
 }
 
 Status TpCoordinator::sync_mirror_state(const ScheduledBatch& batch) {
@@ -924,6 +907,7 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
                         "tp mirror sequence rank out of range", __FILE__, __LINE__);
                 }
                 request.sequence = &it->second.states[r - 1];
+                request.handle = request.sequence->request_handle();
             }
         }
         rank_batches[r].requests =
@@ -957,6 +941,8 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
     }
     if (!first_error.ok()) {
         abort(first_error);
+        for (const auto& request : batch.requests)
+            if (request.sequence) request.sequence->mark_poisoned();
         return first_error;
     }
     return rank0_output;
@@ -1045,6 +1031,8 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute_aux(
     }
     if (!first_error.ok()) {
         abort(first_error);
+        for (const auto& request : batch.requests)
+            if (request.sequence) request.sequence->mark_poisoned();
         return first_error;
     }
     return rank0_output;
@@ -1065,14 +1053,6 @@ Status TpCoordinator::draft_sum(const shelf::runtime::TpSumTarget& target,
 
 void TpCoordinator::worker_loop(std::size_t rank) {
     Worker* worker = workers_[rank].get();
-    auto scope = shelf::gpu::ScopedDevice::create(ranks_[rank]->device_id());
-    if (!scope.ok()) {
-        std::lock_guard<std::mutex> lock(worker->mutex);
-        worker->status = scope.status();
-        worker->done = true;
-        worker->cv.notify_all();
-        return;
-    }
     while (true) {
         const ScheduledBatch* job = nullptr;
         Executor* job_executor = nullptr;

@@ -198,11 +198,11 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         return Status::hip_error("hipSetDevice", hipGetErrorString(herr), __FILE__, __LINE__);
     }
     if (state.config_.ja_langmix_guard) {
-        Status langmix_st = runtime::init_ja_langmix_guard(
-            state.config_.model_dir, state.config_.devices);
-        if (!langmix_st.ok()) return langmix_st;
-        state.ja_langmix_guard_owned_ = true;
+        auto tables = runtime::acquire_ja_langmix_tables(state.config_.model_dir, state.config_.devices);
+        if (!tables.ok()) return tables.status();
+        state.langmix_ = tables.release();
     }
+    runtime::ScopedJaLangMixTables langmix(state.langmix_);
 
     const bool auto_arena = state.config_.arena_mode == ArenaBudgetMode::Auto;
     state.auto_arena_ = auto_arena;
@@ -1083,6 +1083,7 @@ Result<uint64_t> ComputeSession::submit(
     const runtime::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking) {
     Impl& state = *impl_;
+    runtime::ScopedJaLangMixTables langmix(state.langmix_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
@@ -1098,6 +1099,7 @@ Result<uint64_t> ComputeSession::submit_unconstrained_decode(
     const runtime::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking) {
     Impl& state = *impl_;
+    runtime::ScopedJaLangMixTables langmix(state.langmix_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
@@ -1119,6 +1121,7 @@ Result<uint64_t> ComputeSession::submit_structured_dflash(
     const runtime::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking) {
     Impl& state = *impl_;
+    runtime::ScopedJaLangMixTables langmix(state.langmix_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
@@ -1142,6 +1145,7 @@ Status ComputeSession::set_draft_masks(uint64_t id, uint64_t round, const uint32
 
 Result<runtime::StepResult> ComputeSession::step() {
     Impl& state = *impl_;
+    runtime::ScopedJaLangMixTables langmix(state.langmix_);
     if (state.batcher_ == nullptr) {
         return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
     }
@@ -1226,6 +1230,7 @@ Status ComputeSession::retire(uint64_t id) {
 
 Status ComputeSession::shutdown() {
     Impl& state = *impl_;
+    runtime::ScopedJaLangMixTables langmix(state.langmix_);
     if (state.shutdown_) {
         return Status::make_ok();
     }
@@ -1258,10 +1263,7 @@ Status ComputeSession::shutdown() {
     Status local_st = state.local_.shutdown();
     if (!local_st.ok() && first_error.ok()) first_error = local_st;
     state.model_.reset();
-    if (state.ja_langmix_guard_owned_) {
-        runtime::shutdown_ja_langmix_guard();
-        state.ja_langmix_guard_owned_ = false;
-    }
+    state.langmix_.reset();
 
     if (state.memory_.has_value()) {
         Status st = state.memory_->shutdown();

@@ -3,6 +3,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/gpu/scoped_device.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <utility>
@@ -46,12 +47,16 @@ __global__ void proposal_copy_kernel(
     }
 }
 
-void launch_copy(void* dst, const void* src, std::size_t bytes, hipStream_t stream) {
-    if (bytes == 0u) return;
+Status launch_copy(void* dst, const void* src, std::size_t bytes, hipStream_t stream) {
+    if (bytes == 0u) return Status::make_ok();
     const std::uint64_t blocks = (bytes + 256u * 16u - 1u) / (256u * 16u);
     const std::uint32_t grid = static_cast<std::uint32_t>(blocks < 256u ? blocks : 256u);
     proposal_copy_kernel<<<grid, 256u, 0, stream>>>(
         static_cast<std::uint8_t*>(dst), static_cast<const std::uint8_t*>(src), bytes);
+    const auto err = hipGetLastError();
+    if (err != hipSuccess)
+        return Status::hip_error("tp proposal copy", hipGetErrorString(err), __FILE__, __LINE__);
+    return Status::make_ok();
 }
 
 Status create_event(int device, hipEvent_t& event) {
@@ -67,17 +72,54 @@ Status create_event(int device, hipEvent_t& event) {
 
 }  // namespace
 
+Result<std::vector<std::size_t>> proposal_shard_ranks(
+    const DFlash2TpProposalConfig& config, uint64_t vocab, std::span<const uint8_t> writable_from_leader,
+    std::span<const uint8_t> writable_to_leader) {
+    const auto physical_ranks = config.heads.size();
+    if (physical_ranks != config.vocab_offsets.size() || writable_from_leader.size() != physical_ranks ||
+        writable_to_leader.size() != physical_ranks)
+        return Status::invalid_argument("inconsistent proposal rank count", __FILE__, __LINE__);
+    if (config.local_vocab == 0 || vocab == 0 || vocab % config.local_vocab != 0)
+        return Status::invalid_argument("invalid vocabulary shard width", __FILE__, __LINE__);
+    const std::size_t rank_count = vocab / config.local_vocab;
+    if (rank_count < 2 || rank_count > physical_ranks || physical_ranks % rank_count)
+        return Status::invalid_argument("invalid vocabulary shard count", __FILE__, __LINE__);
+    std::vector<std::size_t> representatives;
+    std::vector<std::size_t> copies(rank_count, 0);
+    for (std::size_t r = 0; r < physical_ranks; ++r) {
+        const auto* head = config.heads[r];
+        if (!head || !head->partition || head->partition->axis != 0 ||
+            head->rows != config.local_vocab || head->cols != config.hidden_stride ||
+            head->partition->count != rank_count || head->partition->index >= rank_count ||
+            config.vocab_offsets[r] != head->partition->index * uint64_t(config.local_vocab))
+            return Status::invalid_argument("inconsistent vocabulary shard", __FILE__, __LINE__);
+        const auto& part = *head->partition;
+        if (part.ranges.size() != 1 || part.ranges[0].extent != config.local_vocab ||
+            part.ranges[0].global_offset != config.vocab_offsets[r] ||
+            part.global_shape.size() != 2 || static_cast<uint64_t>(part.global_shape[0]) != vocab ||
+            part.global_shape[1] != config.hidden_stride)
+            return Status::invalid_argument("inconsistent vocabulary range", __FILE__, __LINE__);
+        if (++copies[part.index] > 1) continue;
+        if (r && (!writable_from_leader[r] || !writable_to_leader[r]))
+            return Status::unsupported("sharded proposal requires bidirectional peer writes", __FILE__, __LINE__);
+        representatives.push_back(r);
+    }
+    if (std::any_of(copies.begin(), copies.end(), [&](auto n) { return n != physical_ranks / rank_count; }))
+        return Status::invalid_argument("missing or duplicated vocabulary shard", __FILE__, __LINE__);
+    return representatives;
+}
+
 Result<DFlash2TpProposal> DFlash2TpProposal::create(const DFlash2TpProposalConfig& config) {
     if (config.coordinator == nullptr) {
         return Status::invalid_argument("tp proposal needs a coordinator", __FILE__,
                                         __LINE__);
     }
-    const std::size_t rank_count = static_cast<std::size_t>(config.coordinator->tp_size());
-    if (rank_count < 2u) {
+    const std::size_t physical_ranks = static_cast<std::size_t>(config.coordinator->tp_size());
+    if (physical_ranks < 2u) {
         return Status::invalid_argument("tp proposal needs at least two ranks", __FILE__,
                                         __LINE__);
     }
-    if (config.heads.size() != rank_count || config.vocab_offsets.size() != rank_count) {
+    if (config.heads.size() != physical_ranks || config.vocab_offsets.size() != physical_ranks) {
         return Status::invalid_argument("tp proposal head count mismatch", __FILE__,
                                         __LINE__);
     }
@@ -89,8 +131,23 @@ Result<DFlash2TpProposal> DFlash2TpProposal::create(const DFlash2TpProposalConfi
 
     DFlash2TpProposal out;
     out.config_ = config;
+    out.config_.heads.clear();
+    out.config_.vocab_offsets.clear();
+    std::vector<uint8_t> outgoing(physical_ranks), incoming(physical_ranks);
+    for (std::size_t r = 1; r < physical_ranks; ++r) {
+        outgoing[r] = config.coordinator->peer_writable(0, r);
+        incoming[r] = config.coordinator->peer_writable(r, 0);
+    }
+    auto selected = proposal_shard_ranks(config, config.coordinator->rank(0).geometry().vocab_size,
+                                         outgoing, incoming);
+    if (!selected.ok()) return selected.status();
+    out.shard_ranks_ = selected.release();
+    for (auto r : out.shard_ranks_) {
+        out.config_.heads.push_back(config.heads[r]);
+        out.config_.vocab_offsets.push_back(config.vocab_offsets[r]);
+    }
+    const auto rank_count = out.shard_ranks_.size();
     out.devices_.resize(rank_count);
-    out.streams_.resize(rank_count);
     out.proposal_streams_.assign(rank_count, nullptr);
     out.shards_.resize(rank_count);
     out.peer_hidden_.resize(rank_count);
@@ -98,21 +155,13 @@ Result<DFlash2TpProposal> DFlash2TpProposal::create(const DFlash2TpProposalConfi
     out.hidden_sent_.assign(rank_count, nullptr);
 
     for (std::size_t r = 0; r < rank_count; ++r) {
-        if (config.heads[r] == nullptr) {
-            return Status::invalid_argument("tp proposal head is null", __FILE__, __LINE__);
-        }
-        if (config.heads[r]->rows != config.local_vocab || config.heads[r]->cols == 0u) {
-            return Status::invalid_argument("tp proposal head does not match the shard",
-                                            __FILE__, __LINE__);
-        }
-        TpRankRuntime& rank = config.coordinator->rank(r);
+        TpRankRuntime& rank = config.coordinator->rank(out.shard_ranks_[r]);
         out.devices_[r] = rank.device_id();
-        out.streams_[r] = rank.stream();
 
         auto scope = gpu::ScopedDevice::create(rank.device_id());
         if (!scope.ok()) return scope.status();
         auto buffers = create_proposal_shard_buffers(
-            rank.arena(), *config.heads[r], config.max_rows, config.local_vocab,
+            rank.arena(), *out.config_.heads[r], config.max_rows, config.local_vocab,
             config.top_k);
         if (!buffers.ok()) return buffers.status();
         out.shards_[r] = buffers.release();
@@ -131,9 +180,6 @@ Result<DFlash2TpProposal> DFlash2TpProposal::create(const DFlash2TpProposalConfi
                                      __FILE__, __LINE__);
         }
         out.proposal_streams_[r] = proposal_stream;
-        std::uint8_t warm = 0u;
-        (void)hipMemsetAsync(out.peer_hidden_[r].data<void>(), 0, sizeof(warm),
-                             proposal_stream);
         Status event = create_event(rank.device_id(), out.peer_done_[r]);
         if (!event.ok()) return event;
     }
@@ -168,9 +214,9 @@ DFlash2TpProposal::DFlash2TpProposal(DFlash2TpProposal&& other) noexcept {
 DFlash2TpProposal& DFlash2TpProposal::operator=(DFlash2TpProposal&& other) noexcept {
     if (this == &other) return *this;
     shutdown();
-    config_ = other.config_;
+    config_ = std::move(other.config_);
+    shard_ranks_ = std::move(other.shard_ranks_);
     devices_ = std::move(other.devices_);
-    streams_ = std::move(other.streams_);
     shards_ = std::move(other.shards_);
     peer_hidden_ = std::move(other.peer_hidden_);
     ranked_ids_ = std::move(other.ranked_ids_);
@@ -214,8 +260,8 @@ void DFlash2TpProposal::shutdown() noexcept {
     ranked_logits_ = gpu::Tensor{};
     ranked_stats_ = gpu::Tensor{};
     proposal_streams_.clear();
-    streams_.clear();
     devices_.clear();
+    shard_ranks_.clear();
     config_ = DFlash2TpProposalConfig{};
     ranked_stride_ = 0;
     stats_stride_ = 0;
@@ -254,7 +300,8 @@ Status DFlash2TpProposal::distribute(
         auto scope = gpu::ScopedDevice::create(devices_[0]);
         if (!scope.ok()) return scope.status();
         for (std::size_t r = 1; r < rank_count; ++r) {
-            launch_copy(peer_hidden_[r].data<void>(), hidden, hidden_bytes, stream);
+            auto sent = launch_copy(peer_hidden_[r].data<void>(), hidden, hidden_bytes, stream);
+            if (!sent.ok()) return sent;
             const hipError_t err = hipEventRecord(hidden_sent_[r], stream);
             if (err != hipSuccess) {
                 return Status::hip_error("tp proposal hidden event", hipGetErrorString(err),
@@ -300,12 +347,15 @@ Status DFlash2TpProposal::distribute(
                                            peer_hidden_[r].data<bf16_t>(), hidden_stride,
                                            rows, config_.vocab_offsets[r], peer_stream);
         if (!st.ok()) return st;
-        launch_copy(ranked_ids_.data<int32_t>() + r * ranked_stride_,
+        st = launch_copy(ranked_ids_.data<int32_t>() + r * ranked_stride_,
                     shards_[r].topk_ids.data<int32_t>(), candidate_bytes, peer_stream);
-        launch_copy(ranked_logits_.data<float>() + r * ranked_stride_,
+        if (!st.ok()) return st;
+        st = launch_copy(ranked_logits_.data<float>() + r * ranked_stride_,
                     shards_[r].topk_logits.data<float>(), candidate_bytes, peer_stream);
-        launch_copy(ranked_stats_.data<float>() + r * stats_stride_,
+        if (!st.ok()) return st;
+        st = launch_copy(ranked_stats_.data<float>() + r * stats_stride_,
                     shards_[r].stats.data<float>(), stat_bytes, peer_stream);
+        if (!st.ok()) return st;
         err = hipEventRecord(peer_done_[r], peer_stream);
         if (err != hipSuccess) {
             return Status::hip_error("tp proposal peer event", hipGetErrorString(err),

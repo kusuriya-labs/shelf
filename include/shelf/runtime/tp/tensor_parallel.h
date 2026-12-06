@@ -1,5 +1,7 @@
 #pragma once
 
+#include <shelf/runtime/tp/sequence_mirrors.h>
+
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/parallel/parallel_topology.h>
@@ -161,6 +163,7 @@ public:
 
     std::uint64_t weight_bytes() const;
     std::uint64_t kv_bytes() const;
+    std::size_t kv_budget_bytes() const noexcept { return kv_budget_bytes_; }
     std::uint64_t gdn_state_bytes() const;
     const TpRankMemoryPlan& memory_plan() const noexcept { return local_.memory_plan(); }
     // Usable KV tokens this rank can address, excluding the sink page.
@@ -170,6 +173,7 @@ public:
 
 private:
     TpRankRuntime() = default;
+    std::size_t kv_budget_bytes_ = 0;
 
     std::unique_ptr<TpRankModel> model_;
     LocalRuntime local_;
@@ -245,9 +249,11 @@ public:
 
     int tp_size() const noexcept { return static_cast<int>(ranks_.size()); }
     TpRankRuntime& rank(std::size_t index) { return *ranks_[index]; }
+    bool peer_writable(std::size_t from, std::size_t to) const noexcept;
     const char* transport_name() const noexcept;
     // The capacity all ranks share after the per-rank plans are reconciled.
     std::uint32_t usable_kv_tokens() const noexcept { return kv_usable_tokens_; }
+    std::size_t kv_budget_bytes() const noexcept { return kv_budget_bytes_; }
     std::uint32_t usable_kv_pages() const noexcept { return kv_usable_pages_; }
 
     Status on_prefix_restored(const PagedSequenceState& source,
@@ -256,6 +262,7 @@ public:
     uint32_t on_prefix_rank_count() override;
     PagedSequenceState* on_prefix_rank_sequence(
         const PagedSequenceState& source, uint32_t rank) override;
+    bool has_sequence_registration(const PagedSequenceState& source) const override;
     Status on_sequence_created(const PagedSequenceState& source) override;
     Status on_sequence_released(const PagedSequenceState& source) override;
     Result<BatchExecutionOutput> on_execute(const ScheduledBatch& batch) override;
@@ -288,9 +295,6 @@ private:
         Worker() : status(Status::make_ok()) {}
     };
 
-    struct MirrorSequences {
-        std::vector<PagedSequenceState> states;
-    };
 
     TpCoordinator() = default;
 
@@ -319,8 +323,10 @@ private:
     // EP>1 and TP==1: the EP group is also the backbone's TP group.
     bool axes_overlap_ = false;
     std::vector<std::unique_ptr<Worker>> workers_;
-    std::unordered_map<std::uint64_t, MirrorSequences> mirrors_;
+    std::vector<MirrorRankPools> mirror_ranks_;
+    SequenceMirrorMap mirrors_;
     std::uint32_t kv_usable_tokens_ = 0;
+    std::size_t kv_budget_bytes_ = 0;
     std::uint32_t kv_usable_pages_ = 0;
 };
 

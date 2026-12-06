@@ -198,11 +198,35 @@ void test_device_table_lifecycle() {
         (void)hipSetDevice(0);
     }
 
+    uint8_t* graph_copy = nullptr;
+    hipStream_t graph_stream = nullptr;
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    check(hipMalloc(&graph_copy, 8) == hipSuccess && hipStreamCreate(&graph_stream) == hipSuccess &&
+          hipStreamBeginCapture(graph_stream, hipStreamCaptureModeThreadLocal) == hipSuccess &&
+          hipMemcpyAsync(graph_copy, ptr0, 8, hipMemcpyDeviceToDevice, graph_stream) == hipSuccess &&
+          hipStreamEndCapture(graph_stream, &graph) == hipSuccess &&
+          hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess,
+          "capture a graph using the shared table");
+    auto second = shelf::runtime::acquire_ja_langmix_tables(model_dir.string(), {0});
+    check(second.ok(), "acquire a second owner");
+    shelf::runtime::shutdown_ja_langmix_guard();
+    {
+        shelf::runtime::ScopedJaLangMixTables use(second.value());
+        check(shelf::runtime::ja_langmix_device_classes_for_device(0) == ptr0,
+              "closing the first owner preserves the shared allocation");
+    }
     std::vector<uint8_t> roundtrip(8u, 255u);
-    check(hipMemcpy(roundtrip.data(), ptr0, 8u, hipMemcpyDeviceToHost) == hipSuccess &&
+    check(exec && hipGraphLaunch(exec, graph_stream) == hipSuccess &&
+          hipStreamSynchronize(graph_stream) == hipSuccess &&
+          hipMemcpy(roundtrip.data(), graph_copy, 8u, hipMemcpyDeviceToHost) == hipSuccess &&
               roundtrip[0] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::Neutral) &&
               roundtrip[1] == static_cast<uint8_t>(shelf::runtime::LangMixTokenClass::NonJisHanzi),
-          "device table contents match vocab classes");
+          "graph retains correct classes after the first owner shuts down");
+    if (exec) check(hipGraphExecDestroy(exec) == hipSuccess, "release graph executable");
+    if (graph) check(hipGraphDestroy(graph) == hipSuccess, "release graph");
+    if (graph_stream) check(hipStreamDestroy(graph_stream) == hipSuccess, "release graph stream");
+    if (graph_copy) check(hipFree(graph_copy) == hipSuccess, "release graph output");
 
     shelf::runtime::shutdown_ja_langmix_guard();
     check(!shelf::runtime::ja_langmix_guard_enabled(), "disabled after shutdown");
