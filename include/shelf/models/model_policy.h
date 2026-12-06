@@ -46,6 +46,7 @@ struct ModelRuntimeRequest {
 struct ResolvedModelOptions {
     ModelClass model_class = ModelClass::Dense;
     std::string display_family;
+    std::uint32_t plamo_max_seq_len = 0;
     bool has_rope_profile = false;
     runtime::EffectiveRopeProfile rope_profile{};
     std::uint32_t max_seq_len = 512;

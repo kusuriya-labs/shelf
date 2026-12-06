@@ -22,6 +22,11 @@ def main():
                        dflash2_model_dir=os.environ.get("SHELF_DFLASH2_MODEL_DIR") if mode == "dflash2" else None)
     try:
         h.start(); h.wait_ready()
+        for op in (1, [], None):
+            h.send({"op": op})
+            assert h.recv()["event"] == "error"
+        h.send({"op": "ping"})
+        assert h.recv()["event"] == "pong"
         for rid, temperature in ((10, 0.0), (11, 0.8)):
             h.send({"op":"generate", "request_id":rid, "input_ids":[248041,77091],
                     "max_new_tokens":4, "temperature":temperature, "grammar":True,

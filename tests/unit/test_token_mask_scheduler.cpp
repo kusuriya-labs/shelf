@@ -1,10 +1,26 @@
 #include <shelf/runtime/token_budget_scheduler.h>
+#include <shelf/engine/serve.h>
 #include <cstdio>
 #include <vector>
 
 using namespace shelf::runtime;
 
+static_assert(shelf::engine::token_mask_words(0) == 0);
+static_assert(shelf::engine::token_mask_words(32) == 1);
+static_assert(shelf::engine::token_mask_words(33) == 2);
+static_assert(shelf::engine::token_mask_words(UINT32_MAX) == 134217728);
+
 int main() {
+    shelf::engine::ServeRequestSpec request;
+    if (!request.valid_initial_mask(33)) return 6;
+    request.grammar = request.has_token_bitmask = true;
+    for (const unsigned words : {0u, 1u, 2u, 3u}) {
+        request.token_bitmask.resize(words);
+        if (request.valid_initial_mask(33) != (words == 2)) return 7;
+    }
+    request.grammar = request.has_token_bitmask = false;
+    if (request.valid_initial_mask(33)) return 8;
+
     RuntimeRequest waiting, free, prefill;
     for (auto* r : {&waiting, &free, &prefill}) {
         r->state = RequestState::Active;

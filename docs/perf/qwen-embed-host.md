@@ -3,7 +3,7 @@
 ## 目的
 
 Qwen3.8-27B EXL3-INT8 **3.05bpw** モデル
-(`/home/homelab1/datapool/rocm-exl3-rdna2/models/qwen38-27b-exl3-305-mul24`, 13 GB)
+(`models/qwen38-27b-exl3-305-mul24`, 13 GB)
 を、gfx1201 (RX 9070 XT 想定, VRAM 16 GiB / 実効 15 GiB) で
 **投機なし・KV c5v5・context 128Ki (131,072 token)** で動かす。
 

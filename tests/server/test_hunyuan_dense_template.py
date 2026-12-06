@@ -91,13 +91,6 @@ def main():
         if val:
             dirs.append(Path(val))
     if not dirs:
-        for candidate in (
-            Path('/home/homelab1/datapool/ai_models/safetensors/Hy-MT3-1.8B-exl3-4bpw-mul24'),
-            Path('/home/homelab1/datapool/ai_models/safetensors/Hy-MT3-7B-exl3-4bpw-mul24'),
-        ):
-            if candidate.is_dir() and (candidate / 'tokenizer_config.json').is_file():
-                dirs.append(candidate)
-    if not dirs:
         print('SKIP: no Hy-MT3 tokenizer directory available')
         return 77
     checker = Checker('hunyuan-dense-template')

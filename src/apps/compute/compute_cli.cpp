@@ -142,7 +142,7 @@ void compute_usage(const char* prog) {
     printf("  --dflash2-drafts N     speculative draft tokens per round (default 7)\n");
     printf("  --dflash2-adaptive     要求ごとの DFlash2 受理率に応じてドラフト数を調整する\n");
     printf("  --dflash2-prefill-rows N  drafter prefill rows (default from the model)\n");
-    printf("  --dflash2-radix-topn N  radix top-n width for the drafter (default from code)\n");
+    printf("  --dflash2-radix-topn N  reserved for compatibility (no effect)\n");
     printf("  --dflash2-max-sessions N  requests that may speculate at once (serve; default\n");
     printf("                            min(--max-concurrent-requests, 8)); the rest decode\n");
     printf("                            without speculation\n");

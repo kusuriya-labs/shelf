@@ -11,6 +11,8 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+from collections import Counter
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -83,9 +85,14 @@ def env_report(repo_root: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def parse_junit(xml_path: Path, report_path: Path) -> int:
-    tree = ET.parse(xml_path)
-    root = tree.getroot()
+def parse_junit(xml_path: Path, report_path: Path, expected: set[str], ctest_code: int) -> int:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        with report_path.open("a") as report:
+            report.write(f"Invalid CTest JUnit output: {exc}\n")
+        return 1
+    names = Counter()
 
     total = 0
     passed = 0
@@ -97,6 +104,7 @@ def parse_junit(xml_path: Path, report_path: Path) -> int:
 
     for testcase in root.findall(".//testcase"):
         name = testcase.get("name", "")
+        names[name] += 1
         total += 1
         failure = testcase.find("failure")
         error = testcase.find("error")
@@ -107,9 +115,9 @@ def parse_junit(xml_path: Path, report_path: Path) -> int:
         elif error is not None:
             errors += 1
             failed_tests.append((name, error.text or ""))
-        elif skipped_elem is not None:
+        elif skipped_elem is not None or testcase.get("status") in ("notrun", "disabled"):
             skipped += 1
-            skipped_tests.append((name, skipped_elem.text or ""))
+            skipped_tests.append((name, (skipped_elem.text or "") if skipped_elem is not None else "not run"))
         else:
             passed += 1
 
@@ -138,7 +146,15 @@ def parse_junit(xml_path: Path, report_path: Path) -> int:
                     f.write(f"        {msg.strip()}\n")
             f.write("\n")
 
-        if skipped_tests or failed_tests:
+        missing = expected - names.keys()
+        unexpected = names.keys() - expected
+        duplicates = [name for name, count in names.items() if count > 1]
+        if not total or missing or unexpected or duplicates:
+            f.write(f"Invalid test inventory: total={total}, missing={sorted(missing)}, "
+                    f"unexpected={sorted(unexpected)}, duplicates={sorted(duplicates)}\n")
+        if ctest_code:
+            f.write(f"CTest exit code: {ctest_code}\n")
+        if not total or missing or unexpected or duplicates or ctest_code or skipped_tests or failed_tests:
             f.write("=== Final Result: ACCEPTANCE FAILED ===\n")
             return 1
         f.write("=== Final Result: ACCEPTANCE PASSED ===\n")
@@ -157,28 +173,39 @@ def main() -> int:
 
     build_dir = Path(args.build_dir).resolve()
     report_path = build_dir / "required-acceptance.txt"
-    ctest_xml = build_dir / "required-ctest.xml"
 
     build_dir.mkdir(parents=True, exist_ok=True)
 
+    report_path.unlink(missing_ok=True)
     cache_file = build_dir / "CMakeCache.txt"
     if not cache_file.is_file():
         cmake_cmd = [
             "cmake", "-S", str(REPO_ROOT), "-B", str(build_dir), "-G", "Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
-            "-DSHELF_ROCM_ROOT=/opt/rocm",
-            "-DCMAKE_PREFIX_PATH=/opt/rocm",
-            "-DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm",
             f"-DCMAKE_HIP_ARCHITECTURES={arch}",
             "-DSHELF_BUILD_TESTS=ON",
             "-DSHELF_BUILD_OPTIONAL_TESTS=OFF",
         ]
+        if not os.environ.get("ROCM_PATH") and not shutil.which("rocm-sdk"):
+            cmake_cmd.append("-DSHELF_ROCM_ROOT=/opt/rocm")
         result = subprocess.run(cmake_cmd, capture_output=True, text=True)
         if result.returncode != 0:
             print("ERROR: cmake configure failed")
             print(result.stdout)
             print(result.stderr)
             return 1
+
+    cache = {}
+    for line in cache_file.read_text().splitlines():
+        if not line.startswith(("#", "//")) and ":" in line and "=" in line:
+            key, value = line.split("=", 1)
+            cache[key.split(":", 1)[0]] = value
+    true_values = {"ON", "TRUE", "YES", "Y", "1"}
+    if (Path(cache.get("CMAKE_HOME_DIRECTORY", "")).resolve() != REPO_ROOT
+            or cache.get("SHELF_BUILD_TESTS", "").upper() not in true_values
+            or cache.get("SHELF_HY4_ONLY", "").upper() in true_values):
+        print("ERROR: build directory must contain this source tree's full test configuration")
+        return 1
 
     if not args.no_build:
         result = subprocess.run(
@@ -199,23 +226,32 @@ def main() -> int:
         f.write("\n=== Build result: SUCCESS ===\n")
         f.write("\n=== Running required tests ===\n")
 
-    ctest_cmd = [
-        "ctest", "--test-dir", str(build_dir),
-        "-L", "required",
-        "--output-on-failure",
-        "--output-junit", str(ctest_xml),
-    ]
-    result = subprocess.run(ctest_cmd, capture_output=True, text=True)
+    return run_required_tests(build_dir, report_path)
 
-    with open(report_path, "a") as f:
-        f.write(result.stdout)
-        f.write(result.stderr)
 
-    if not ctest_xml.is_file():
-        print("ERROR: ctest JUnit output not produced")
+def run_required_tests(build_dir: Path, report_path: Path) -> int:
+    cmd = ["ctest", "--test-dir", str(build_dir), "-L", "^required$"]
+    try:
+        listing = subprocess.run([*cmd, "--show-only=json-v1"], capture_output=True,
+                                 text=True, check=True)
+        expected = {test["name"] for test in json.loads(listing.stdout)["tests"]}
+        if not expected:
+            raise ValueError("no required tests registered")
+    except (OSError, subprocess.CalledProcessError, KeyError, ValueError) as exc:
+        print(f"Cannot enumerate required tests: {exc}", file=sys.stderr)
         return 1
 
-    return parse_junit(ctest_xml, report_path)
+    with tempfile.TemporaryDirectory(dir=build_dir) as temp:
+        xml = Path(temp) / "required-ctest.xml"
+        result = subprocess.run([*cmd, "--output-on-failure", "--output-junit", str(xml)],
+                                capture_output=True, text=True)
+        with report_path.open("a") as report:
+            report.write(result.stdout)
+            report.write(result.stderr)
+        status = parse_junit(xml, report_path, expected, result.returncode)
+        if xml.is_file():
+            xml.replace(build_dir / "required-ctest.xml")
+        return status
 
 
 if __name__ == "__main__":

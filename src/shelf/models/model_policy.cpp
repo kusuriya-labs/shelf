@@ -45,15 +45,18 @@ const char* display_family(ModelClass model_class) noexcept {
     return "dense";
 }
 
-shelf::Status resolve_plamo(const ModelRuntimeRequest& request) {
+shelf::Status resolve_plamo(const ModelRuntimeRequest& request, ResolvedModelOptions& out) {
     if (request.rope_factor != "auto") {
         return Status::invalid_argument(
             "plamo3: --rope-factor override is not supported", __FILE__, __LINE__);
     }
-    if (request.max_seq_len > 2048u) {
-        return Status::invalid_argument(
-            "plamo3: --max-seq-len must be at most 2048 (sliding attention limit)",
-            __FILE__, __LINE__);
+    auto cfg = shelf::plamo3::read_config(request.model_dir);
+    if (!cfg.ok()) return cfg.status();
+    out.plamo_max_seq_len = std::min<std::size_t>(
+        {2048u, cfg.value().window_size, cfg.value().max_position_embeddings});
+    if (request.max_seq_len > out.plamo_max_seq_len) {
+        return Status::invalid_argument("plamo3: --max-seq-len exceeds the model limit",
+                                        __FILE__, __LINE__);
     }
     return Status::make_ok();
 }
@@ -107,7 +110,7 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
         out.model_class == ModelClass::Dense || out.model_class == ModelClass::Qwen4Exp;
 
     if (out.model_class == ModelClass::Plamo3) {
-        const Status checked = resolve_plamo(request);
+        const Status checked = resolve_plamo(request, out);
         if (!checked.ok()) return checked;
         return out;
     }
@@ -185,9 +188,9 @@ Status validate_model_runtime_options(const ModelRuntimeRequest& request,
         return Status::make_ok();
     }
     if (resolved.model_class != ModelClass::Plamo3) return Status::make_ok();
-    if (request.max_seq_len > 2048u) {
+    if (request.max_seq_len > resolved.plamo_max_seq_len) {
         return Status::invalid_argument(
-            "plamo3: max_seq_len must not exceed 2048", __FILE__, __LINE__);
+            "plamo3: max_seq_len exceeds the model limit", __FILE__, __LINE__);
     }
     if (request.tensor_parallel != 1u || request.pipeline_parallel != 1u ||
         request.mtp || request.dflash2) {

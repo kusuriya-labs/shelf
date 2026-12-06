@@ -4,7 +4,7 @@
 0.8B はサーバー経由でも日英・英日を検証した。2B の EXL3-INT8（mul24）
 loader と実行経路を実 checkpoint でも使用できる。
 TP、pipeline parallel、投機 decoding は未対応。
-`max_seq_len` は 2048 以下に制限する。この範囲では全層を通常の causal
+`max_seq_len` の上限は設定の `window_size`、`max_position_embeddings`、実装上限 2048 の最小値とする。この範囲では全層を通常の causal
 attention として計算しても局所窓と一致する。長文用 sliding window の実装ではない。
 
 局所層は theta 10000 の通常 RoPE、8 層ごとの全域層は theta 1000000・factor 256 の

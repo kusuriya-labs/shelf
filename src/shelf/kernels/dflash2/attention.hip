@@ -38,7 +38,9 @@ __device__ float block_reduce_max(float value, float* scratch) {
         }
         __syncthreads();
     }
-    return scratch[0];
+    const float result = scratch[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ float block_reduce_sum(float value, float* scratch) {
@@ -50,7 +52,9 @@ __device__ float block_reduce_sum(float value, float* scratch) {
         }
         __syncthreads();
     }
-    return scratch[0];
+    const float result = scratch[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ __forceinline__ bool attention_in_window(

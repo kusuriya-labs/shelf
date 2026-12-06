@@ -1119,7 +1119,6 @@ arena 超過になる。
 | `SHELF_DFLASH2_SERVE_STATS` | 0 | 1 で serve 終了時に `DFLASH2_*` を stderr へ出す |
 | `SHELF_DFLASH2_TOPK_REFERENCE` | 0 | 1 で reference top-k |
 | `SHELF_DFLASH2_ATTENTION_REFERENCE` | 0 | 1 で ring attention 参照実装 |
-| `SHELF_DFLASH2_RADIX_TOPN` | auto | 0 で従来 topn、1 で radix topn、未指定は pool crossover |
 
 ### resource lifecycle
 

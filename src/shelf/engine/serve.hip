@@ -1620,6 +1620,18 @@ uint32_t ServeController::vocab_size() const noexcept {
 Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
                                                 const ServePrefillHooks& hooks,
                                                 std::vector<ServeEvent>& events) {
+    if (request.grammar && request.ignore_eos) {
+        ServeAdmitResult outcome;
+        outcome.code = "invalid_argument";
+        outcome.message = "ignore_eos is incompatible with structured output";
+        return outcome;
+    }
+    if (!request.valid_initial_mask(vocab_size())) {
+        ServeAdmitResult outcome;
+        outcome.code = "invalid_argument";
+        outcome.message = "invalid initial bitmask";
+        return outcome;
+    }
     return impl_->admit(request, hooks, events);
 }
 
@@ -1668,7 +1680,7 @@ Status ServeController::apply_token_mask(int64_t external_request_id,
     if (it == impl_->inflight.end()) {
         return Status::invalid_argument("unknown request_id", __FILE__, __LINE__);
     }
-    if (!it->second.waiting_for_mask || words.empty()) {
+    if (!it->second.waiting_for_mask || !valid_token_mask_size(vocab_size(), words.size())) {
         return Status::invalid_argument("unexpected or invalid bitmask", __FILE__, __LINE__);
     }
     const std::size_t bytes = words.size() * sizeof(uint32_t);
@@ -1708,7 +1720,7 @@ Status ServeController::draft_mask_request(int64_t external_request_id, uint64_t
     }
     pending = true;
     draft_count = active.pending_drafts_size;
-    words_per_row = (impl_->session.model_info().vocab_size + 31u) / 32u;
+    words_per_row = token_mask_words(vocab_size());
     return Status::make_ok();
 }
 
@@ -1724,6 +1736,10 @@ Status ServeController::apply_draft_masks(int64_t external_request_id, uint64_t 
     if (!active.found || active.draft_mask_state != runtime::DraftMaskState::PendingMask ||
         round != active.draft_round_id) {
         return Status::make_ok();
+    }
+    if (!masks || !valid_token_mask_size(vocab_size(), words_per_row) ||
+        valid_prefix > active.pending_drafts_size) {
+        return Status::invalid_argument("invalid draft masks", __FILE__, __LINE__);
     }
     const std::size_t rows = active.pending_drafts_size + 1u;
     const std::size_t bytes = rows * words_per_row * sizeof(uint32_t);

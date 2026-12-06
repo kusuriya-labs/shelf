@@ -217,6 +217,9 @@ class ChatService:
 
         tools = request.tools if request.tool_choice != "none" else None
         strict_tools = bool(tools and any(t["function"].get("strict") for t in tools))
+        if request.ignore_eos and (request.response_schema is not None or strict_tools):
+            raise OpenAIProtocolError("ignore_eos is incompatible with structured output",
+                                      param="ignore_eos", code="unsupported_parameter")
         if strict_tools and request.stop:
             raise OpenAIProtocolError("strict tools do not support stop", param="stop", code="unsupported_parameter")
         tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)

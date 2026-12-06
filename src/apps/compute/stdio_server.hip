@@ -225,7 +225,7 @@ bool parse_generate(shelf::engine::ServeController& serve,
                 return false;
             }
             const std::size_t expected =
-                ((runtime.model_info().vocab_size + 31u) / 32u) * sizeof(uint32_t);
+                shelf::engine::token_mask_words(runtime.model_info().vocab_size) * sizeof(uint32_t);
             if (!decode_mask_words(request["bitmask"].get<std::string>(), expected,
                                    spec.token_bitmask)) {
                 emit_error_with_code(request_id, "invalid_argument",
@@ -302,7 +302,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 emit_error(nullptr, "request must be a json object");
                 continue;
             }
-            const std::string op = request.value("op", std::string());
+            const auto* operation = stdio_operation(request);
+            if (operation == nullptr) {
+                emit_error(nullptr, "op must be a string");
+                continue;
+            }
+            const std::string& op = *operation;
             if (op == "ping") {
                 emit_json(nlohmann::json{
                     {"event", "pong"},
@@ -446,7 +451,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 const std::size_t expected =
-                    ((runtime.model_info().vocab_size + 31u) / 32u) * sizeof(uint32_t);
+                    shelf::engine::token_mask_words(runtime.model_info().vocab_size) * sizeof(uint32_t);
                 std::vector<uint32_t> words;
                 if (!decode_mask_words(request["bitmask"].get<std::string>(), expected,
                                        words)) {

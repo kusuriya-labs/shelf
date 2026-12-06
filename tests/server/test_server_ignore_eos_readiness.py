@@ -166,6 +166,21 @@ class IgnoreEosAndReadinessTests(unittest.IsolatedAsyncioTestCase):
                              [{"slot": 0, "draft_tokens": 2}, {"slot": 1, "draft_tokens": 5}])
             self.assertFalse(payload["speculative"]["stale"])
 
+    async def test_structured_ignore_eos_rejected_before_generation(self):
+        app, compute = self._make_app()
+        schema = {"type": "object", "properties": {}, "additionalProperties": False}
+        async with TestClient(TestServer(app)) as client:
+            for fields in ({"response_format": {"type": "json_schema", "json_schema":
+                                {"name": "reply", "schema": schema}}},
+                           {"tools": [{"type": "function", "function":
+                                {"name": "reply", "strict": True, "parameters": schema}}]}):
+                response = await client.post("/v1/chat/completions", json={
+                    "model": "hy4-test", "messages": [{"role": "user", "content": "hello"}],
+                    "ignore_eos": True, **fields})
+                self.assertEqual(response.status, 400)
+                self.assertEqual((await response.json())["error"]["param"], "ignore_eos")
+            self.assertFalse(compute.calls)
+
     async def test_chat_ignore_eos_and_cached_tokens(self):
         app, compute = self._make_app()
         async with TestClient(TestServer(app)) as client:

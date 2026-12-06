@@ -281,7 +281,8 @@ def parse_amdhsa_notes(text, cxxfilt_bin, allow_empty=False):
     return rows, None
 
 
-def inspect_object(obj_path, src_path, tools):
+def inspect_object(obj_path, entry, tools):
+    src_path = entry["file"]
     if not obj_path.is_file():
         return None, f"object が存在しない: {obj_path}"
 
@@ -301,7 +302,14 @@ def inspect_object(obj_path, src_path, tools):
         if Path(src_path).is_file():
             src_text = Path(src_path).read_text(errors="ignore")
             if re.search(r"\b__global__\b", src_text):
-                return None, f"{rel}: __global__ を含むが .hip_fatbin が無い ({obj_path})"
+                # 条件付きカーネルを含む翻訳単位は、構成によってホストコードだけになる。
+                directory = entry["directory"]
+                command = build_command([entry], src_path, directory)
+                rows, err = analyze_asm(src_path, command, directory, False, tools["cxxfilt"])
+                if err:
+                    return None, f"{rel}: デバイス側のコンパイル結果を確認できない: {err}"
+                if rows:
+                    return None, f"{rel}: デバイスカーネルに対応する .hip_fatbin が無い ({obj_path})"
         return [], None
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -445,7 +453,7 @@ def main():
             continue
         covered_objs.add(obj_path.resolve())
         covered_sources.add(infer_repo_relative(src_path))
-        obj_jobs.append((infer_repo_relative(src_path), obj_path, src_path))
+        obj_jobs.append((infer_repo_relative(src_path), obj_path, entry))
 
     for req_src in sorted(KERNELS):
         if req_src not in covered_sources:
@@ -462,8 +470,8 @@ def main():
     rows_by_source = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         futs = [
-            (rel_src, pool.submit(inspect_object, obj_path, src_path, tools))
-            for rel_src, obj_path, src_path in obj_jobs
+            (rel_src, pool.submit(inspect_object, obj_path, entry, tools))
+            for rel_src, obj_path, entry in obj_jobs
         ]
         for rel_src, fut in futs:
             rows, err = fut.result()

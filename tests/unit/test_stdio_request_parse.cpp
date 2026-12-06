@@ -368,6 +368,12 @@ void test_draft_masks_header() {
 }
 
 int main() {
+    for (const auto& op : {json(nullptr), json(1), json::array(), json::object()}) {
+        check(shelf::app::stdio_operation(json{{"op", op}}) == nullptr, "invalid op type");
+    }
+    const json ping{{"op", "ping"}};
+    const auto* operation = shelf::app::stdio_operation(ping);
+    check(operation && *operation == "ping", "valid operation after invalid input");
     test_integer_primitives();
     test_request_id();
     test_sampling();

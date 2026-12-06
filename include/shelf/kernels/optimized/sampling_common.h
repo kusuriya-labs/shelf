@@ -304,6 +304,7 @@ __device__ __forceinline__ void sampling_sample_row(
         }
         block_argmax(best_score, best_token, s_val, s_tok);
         const uint32_t candidate = s_tok[0];
+        __syncthreads();
         if (candidate == kNoToken) {
             ++attempt;
             continue;

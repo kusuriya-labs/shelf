@@ -221,7 +221,7 @@ Result<LoadedModelWeights> load_model_weights(
                 return Status::unsupported("plamo3: pipeline, MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
             auto config = shelf::plamo3::read_config(model_dir);
             if (!config.ok()) return config.status();
-            auto weights = shelf::plamo3::load_weights(model_dir, config.value(), arena, stream);
+            auto weights = shelf::plamo3::load_weights(model_dir, config.value(), arena, stream, options.verify_quantized_payload_crc);
             if (!weights.ok()) return weights.status();
             return LoadedModelWeights{weights.release()};
         }

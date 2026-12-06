@@ -294,10 +294,10 @@ rows=1 は 429.1 → 471.3 GB/s、rows=8 は 393.2 → 424.0 GB/s。今回の re
 この計測では次の環境を設定し、GPU を使う各コマンドを個別に `flock` で囲んだ。`build-gfx1201` は graph OFF、`build-gfx1201-graph` は `-DSHELF_HIP_GRAPH=ON` の別 build。どちらも Release、`gfx1201`、ROCm `/opt/rocm/core-7.14`、clang 23、build は `nice -n 10 cmake --build <dir> -j 8`。
 
 ```sh
-export LD_LIBRARY_PATH=/home/homelab1/coding-local/sLLM/.local-artifacts/phaseshift-draft-vocab/toolchain/root/usr/lib/llvm-23/lib
+export LD_LIBRARY_PATH=${SHELF_LIBCXX_LLVM_ROOT:-/usr/lib/llvm-23}/lib
 export ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55
-export EXL3_BW_TARGET=/home/homelab1/datapool/rocm-exl3-rdna2/models/qwen38-27b-exl3-4bpw-mul24
-export EXL3_BW_DRAFT=/home/homelab1/datapool/ai_models/safetensors/Qwen3.8-27B-DFlash2
+export EXL3_BW_TARGET=models/qwen38-27b-exl3-4bpw-mul24
+export EXL3_BW_DRAFT=models/Qwen3.8-27B-DFlash2
 
 flock /tmp/r9700.lock ./build-gfx1201/shelf-bench gpu-memory \
   --stream-read --warmup 2 --iterations 5 --iters 20

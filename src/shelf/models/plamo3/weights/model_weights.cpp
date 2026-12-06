@@ -95,14 +95,14 @@ Status infer_layer_split_layout(std::size_t num_layers, HasModuleFn&& has_module
 }
 
 Result<ModelWeights> load_quantized_weights(const std::string& dir, const Config& cfg,
-                                            gpu::GpuArena& arena, hipStream_t stream) {
+                                            gpu::GpuArena& arena, hipStream_t stream, bool verify_payload_crc) {
     using namespace shelf::quantization::bundle;
     std::vector<bool> layer_split;
     const std::filesystem::path manifest_path =
         std::filesystem::path(dir) / shelf::quantization::manifest::kQuantizedMetadataFile;
     std::unique_ptr<QuantizedModelReader> reader_holder;
     if (std::filesystem::exists(manifest_path)) {
-        auto rr = QuantizedModelReader::open(dir, false);
+        auto rr = QuantizedModelReader::open(dir, verify_payload_crc);
         if (!rr.ok()) return rr.status();
         auto reader = rr.release();
         auto has_logical = [&](const std::string& base) {
@@ -147,7 +147,7 @@ Result<ModelWeights> load_quantized_weights(const std::string& dir, const Config
                 names.push_back(p + "mlp.gate_up_proj.weight");
             }
         }
-        auto rr = shelf::qwen_hybrid::open_quantized_model_reader(dir, names, false);
+        auto rr = shelf::qwen_hybrid::open_quantized_model_reader(dir, names, verify_payload_crc);
         if (!rr.ok()) return rr.status();
         reader_holder = std::make_unique<QuantizedModelReader>(rr.release());
     }
@@ -241,8 +241,8 @@ Result<ModelWeights> load_quantized_weights(const std::string& dir, const Config
 }
 
 Result<ModelWeights> load_weights(const std::string& dir, const Config& cfg,
-                                  gpu::GpuArena& arena, hipStream_t stream) {
-    if (shelf::weights::is_quantized_model_dir(dir)) return load_quantized_weights(dir, cfg, arena, stream);
+                                  gpu::GpuArena& arena, hipStream_t stream, bool verify_payload_crc) {
+    if (shelf::weights::is_quantized_model_dir(dir)) return load_quantized_weights(dir, cfg, arena, stream, verify_payload_crc);
     auto collection = SafetensorsCollection::open(dir);
     if (!collection.ok()) return collection.status();
     auto& c = collection.value();

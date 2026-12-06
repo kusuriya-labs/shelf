@@ -1,18 +1,15 @@
 {
   "configuration": "A-fused",
   "definition": "KL(softmax(reference)||softmax(candidate)), temperature=1, FP64, nats",
-  "reference": "/home/homelab1/datapool/qwen38-kld-20260918/results/llama-bf16-fp16",
+  "reference": "results/llama-bf16-fp16",
   "reference_kv": "FP16",
   "candidate_kv": "BF16",
   "corpus_sha256": "03f46dfd346b596814b6f4a247a1a51939d88058a7ac6057ae30e2135fd2baa9",
   "vocab_sha256": "b0776f4ee98950e8f3b13cbb4f9174ff66abcbad87a0aa6b398965bfc9cce884",
   "executable_sha256": "182661901f67130c214c2703c4c43f1fd8663064e05608ae20128e1264163501",
-  "model": "/home/homelab1/datapool/rocm-exl3-rdna2/models/qwen38-27b-exl3-4bpw-mul24",
+  "model": "qwen38-27b-exl3-4bpw-mul24",
   "git_revision": "1f7697b4bab26296d3f12bbfb0d9b5fc21648b2c",
   "environment": {
-    "HIP_VISIBLE_DEVICES": "0",
-    "LD_LIBRARY_PATH": "/opt/rocm/core-10.2/lib:/home/homelab1/coding-local/sLLM/.local-artifacts/phaseshift-draft-vocab/toolchain/root/usr/lib/llvm-23/lib",
-    "ROCR_VISIBLE_DEVICES": "GPU-a8e9ddefa2d60f55",
     "SHELF_EXL3_MUL24_FUSED_DECODE": "1",
     "SHELF_EXL3_MUL24_PREFILL_AB": "A"
   },

@@ -4,12 +4,12 @@
 
 - 測定日: 2026-11-08（Asia/Tokyo）、GPU: AMD Radeon AI PRO R9700（gfx1201）
 - 実装 revision: `98d367e`。測定はこの revision の `build-gfx1201/shelf-compute` を使用。
-- target: `/home/homelab1/datapool/rocm-exl3-rdna2/models/qwen38-27b-exl3-4bpw-mul24`
+- target: `models/qwen38-27b-exl3-4bpw-mul24`
 - drafter: BF16 `Qwen3.8-27B-DFlash2`、`dflash2-drafter-exl3-4bpw-mul24`、
   `dflash2-drafter-fp8`。各形式を交互に、各 prompt で 2 回ずつ実行。
 - prompt: `/tmp/prompt_{code,prose,ja}.ids`。各 prompt の非投機 greedy も実行。
 - 各プロセスで `flock /tmp/r9700.lock` を取得。`ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55`、
-  `LD_LIBRARY_PATH=/home/homelab1/coding-local/sLLM/.local-artifacts/phaseshift-draft-vocab/toolchain/root/usr/lib/llvm-23/lib`。
+  `LD_LIBRARY_PATH=${SHELF_LIBCXX_LLVM_ROOT:-/usr/lib/llvm-23}/lib`。
 - 共通引数: `--model-dir <target> --input-ids-file <prompt> --max-new-tokens 256
   --max-seq-len 1024 --temperature 0`。投機実行にはさらに
   `--dflash2-model-dir <drafter> --dflash2-drafts 7`。KV cache は既定の BF16、
@@ -25,7 +25,7 @@
 
 ```sh
 flock /tmp/r9700.lock env \
-  LD_LIBRARY_PATH=/home/homelab1/coding-local/sLLM/.local-artifacts/phaseshift-draft-vocab/toolchain/root/usr/lib/llvm-23/lib \
+  LD_LIBRARY_PATH=${SHELF_LIBCXX_LLVM_ROOT:-/usr/lib/llvm-23}/lib \
   ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55 \
   SHELF_DRAFTER_QUANT_DIR=<quant-dir> SHELF_DRAFTER_DEQUANT_DIR=<dequant-dir> \
   ./build-gfx1201/tests/test_drafter_quant_linear

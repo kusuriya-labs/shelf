@@ -698,7 +698,7 @@ def parse_args(argv=None):
     parser.add_argument("--dflash2-prefill-rows", type=int, default=None,
                         help="drafter prefill rows（default は model 側）")
     parser.add_argument("--dflash2-radix-topn", type=int, default=None,
-                        help="drafter の radix top-n 幅（default は code 側）")
+                        help="互換用の引数。現在は実行経路に影響しない")
     parser.add_argument("--mtp", action="store_true",
                         help="checkpoint の MTP block を drafter として使う"
                              "（複数 request を同時に処理する）")

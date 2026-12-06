@@ -27,6 +27,32 @@ def sha(path):
     return h.hexdigest()
 
 
+PUBLIC_SWITCHES = {
+    'SHELF_EXL3_MUL24_FUSED_DECODE': ('0', '1'),
+    'SHELF_EXL3_MUL24_PREFILL_AB': ('A', 'B'),
+}
+
+
+def result_metadata(args, refdir, inputs_path, vocab_path):
+    return {
+        'configuration': args.name,
+        'definition': 'KL(softmax(reference)||softmax(candidate)), temperature=1, FP64, nats',
+        'reference': refdir.relative_to(args.data).as_posix(),
+        'reference_kv': 'FP16',
+        'candidate_kv': 'BF16',
+        'corpus_sha256': sha(inputs_path),
+        'vocab_sha256': sha(vocab_path),
+        'executable_sha256': sha(args.bench),
+        'model': args.model.resolve().name,
+        'model_config_sha256': sha(args.model / 'config.json'),
+        'git_revision': subprocess.check_output(
+            ['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
+        'environment': {key: os.environ[key] for key, allowed in PUBLIC_SWITCHES.items()
+                        if os.environ.get(key) in allowed},
+        'cases': [],
+    }
+
+
 def run(args):
     start = time.monotonic()
     if os.environ.get('SHELF_EXL3_MUL24_FUSED_DECODE') == '1':
@@ -40,13 +66,7 @@ def run(args):
     vocab = np.asarray(json.loads(vocab_path.read_text())['valid_token_ids'], dtype=np.int64)
     if len(vocab) != 248077 or len(np.unique(vocab)) != len(vocab) or np.any(vocab[1:] <= vocab[:-1]):
         raise ValueError('有効語彙が想定と異なります')
-    out = {'configuration': args.name, 'definition': 'KL(softmax(reference)||softmax(candidate)), temperature=1, FP64, nats',
-           'reference': str(refdir), 'reference_kv': 'FP16', 'candidate_kv': 'BF16',
-           'corpus_sha256': sha(inputs_path), 'vocab_sha256': sha(vocab_path),
-           'executable_sha256': sha(args.bench), 'model': str(args.model.resolve()),
-           'git_revision': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
-           'environment': {k: v for k, v in sorted(os.environ.items()) if k.startswith(('SHELF_', 'HIPBLASLT_', 'ROCR_', 'HIP_VISIBLE_', 'LD_'))},
-           'cases': []}
+    out = result_metadata(args, refdir, inputs_path, vocab_path)
     all_kl, matches = [], []
     ref_nll, model_nll = [], []
     with tempfile.TemporaryDirectory(prefix='shelf-bf16-kld-', dir=args.tmpdir) as tmp:

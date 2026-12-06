@@ -23,6 +23,14 @@ struct ServeConfig {
     uint32_t dflash_drafts = 7u;
 };
 
+constexpr std::size_t token_mask_words(std::uint32_t vocab_size) noexcept {
+    return (static_cast<std::size_t>(vocab_size) + 31u) / 32u;
+}
+
+constexpr bool valid_token_mask_size(std::uint32_t vocab_size, std::size_t words) noexcept {
+    return words != 0 && words == token_mask_words(vocab_size);
+}
+
 struct ServeRequestSpec {
     int64_t request_id = 0;
     std::vector<int32_t> input_ids;
@@ -35,6 +43,11 @@ struct ServeRequestSpec {
     bool has_token_bitmask = false;
     bool ignore_eos = false;
     std::vector<uint32_t> token_bitmask;
+
+    bool valid_initial_mask(std::uint32_t vocab_size) const noexcept {
+        if (!grammar) return !has_token_bitmask && token_bitmask.empty();
+        return has_token_bitmask && valid_token_mask_size(vocab_size, token_bitmask.size());
+    }
 };
 
 struct ServePrefillHooks {

@@ -138,13 +138,13 @@ class AsyncComputeClient:
         self._mailboxes: dict[int, asyncio.Queue] = {}
         self._control: asyncio.Queue = asyncio.Queue()
         self._write_lock = asyncio.Lock()
-        self._state_lock = asyncio.Lock()
+        self._state_changed = asyncio.Condition()
         self._control_lock = asyncio.Lock()
         self._next_request_id = 1
         self._max_inflight = max(1, int(max_inflight))
-        self._semaphore = asyncio.Semaphore(self._max_inflight)
         self._inflight = 0
         self._queued = 0
+        self._reader_error: Optional[ComputeError] = None
         self._closing = False
         self._shutdown_started = False
         self._stdout_task: Optional[asyncio.Task] = None
@@ -178,7 +178,7 @@ class AsyncComputeClient:
         self.capabilities = ComputeCapabilities.from_pong(pong)
 
     def is_alive(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        return self._reader_error is None and self._proc is not None and self._proc.returncode is None
 
     async def _read_stdout(self) -> None:
         assert self._proc is not None
@@ -214,7 +214,7 @@ class AsyncComputeClient:
                     await self._control.put(event)
                     continue
 
-                async with self._state_lock:
+                async with self._state_changed:
                     mailbox = self._mailboxes.get(int(request_id))
 
                 if mailbox is not None:
@@ -223,14 +223,9 @@ class AsyncComputeClient:
             raise
         except Exception as exc:  # noqa: BLE001 - reader death must reach pending requests
             error = ComputeProtocolError(f"compute stdout reader failed: {exc}")
+            await self._broadcast_error(error)
             self._log.write(f"[compute] stdout reader failed: {exc}\n")
             self._log.flush()
-            try:
-                await self._broadcast_error(error)
-            except Exception as broadcast_exc:  # noqa: BLE001 - reader is already terminal
-                self._log.write(
-                    f"[compute] stdout failure broadcast failed: {broadcast_exc}\n")
-                self._log.flush()
 
     async def _read_stderr(self) -> None:
         assert self._proc is not None
@@ -256,12 +251,20 @@ class AsyncComputeClient:
             self._log.write(f"[compute] stderr reader failed: {exc}\n")
             self._log.flush()
 
-    async def _broadcast_error(self, exc: Exception) -> None:
-        async with self._state_lock:
-            mailboxes = list(self._mailboxes.values())
-        for mailbox in mailboxes:
-            await mailbox.put(exc)
-        await self._control.put(exc)
+    async def _broadcast_error(self, exc: ComputeError) -> None:
+        async with self._state_changed:
+            self._reader_error = exc
+            self._state_changed.notify_all()
+            for mailbox in self._mailboxes.values():
+                mailbox.put_nowait(exc)
+            self._control.put_nowait(exc)
+        proc = self._proc
+        if not self._closing and proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
 
     # ----------------------------------------------------------------- protocol
 
@@ -275,6 +278,8 @@ class AsyncComputeClient:
         ).encode("utf-8") + b"\n"
 
         async with self._write_lock:
+            if self._reader_error is not None:
+                raise type(self._reader_error)(str(self._reader_error))
             if self._proc is None or self._proc.stdin is None:
                 raise ComputeError("compute process is not running")
             try:
@@ -327,14 +332,17 @@ class AsyncComputeClient:
     # ----------------------------------------------------------------- requests
 
     async def _begin_request(self) -> tuple[int, asyncio.Queue]:
-        self._queued += 1
-        try:
-            await self._semaphore.acquire()
-        finally:
-            self._queued -= 1
-        async with self._state_lock:
+        async with self._state_changed:
+            self._queued += 1
+            try:
+                await self._state_changed.wait_for(
+                    lambda: self._inflight < self._max_inflight or self._closing
+                    or self._reader_error is not None)
+            finally:
+                self._queued -= 1
+            if self._reader_error is not None:
+                raise type(self._reader_error)(str(self._reader_error))
             if self._closing:
-                self._semaphore.release()
                 raise ComputeError("compute client is shutting down")
             request_id = self._next_request_id
             self._next_request_id += 1
@@ -344,10 +352,10 @@ class AsyncComputeClient:
         return request_id, mailbox
 
     async def _end_request(self, request_id: int) -> None:
-        async with self._state_lock:
+        async with self._state_changed:
             self._mailboxes.pop(request_id, None)
             self._inflight -= 1
-        self._semaphore.release()
+            self._state_changed.notify_all()
 
     @property
     def inflight(self) -> int:
@@ -406,7 +414,7 @@ class AsyncComputeClient:
             pass
 
     async def _drain_terminal(self, mailbox: asyncio.Queue, timeout: float = 30.0) -> None:
-        if self._stdout_task is None or self._stdout_task.done():
+        if self._reader_error is not None or self._stdout_task is None or self._stdout_task.done():
             return
         deadline = asyncio.get_running_loop().time() + timeout
         while True:
@@ -470,6 +478,8 @@ class AsyncComputeClient:
         stream, only this request is cancelled and its terminal event is drained
         before the in-flight slot is released. Other requests are unaffected.
         """
+        if grammar is not None and ignore_eos:
+            raise ComputeInvalidArgument("ignore_eos is incompatible with structured output")
         request_id, mailbox = await self._begin_request()
 
         sent = False
@@ -547,8 +557,9 @@ class AsyncComputeClient:
     # ----------------------------------------------------------------- shutdown
 
     async def shutdown(self, timeout: float = 10.0) -> None:
-        async with self._state_lock:
+        async with self._state_changed:
             self._closing = True
+            self._state_changed.notify_all()
             if self._shutdown_started:
                 return
             self._shutdown_started = True

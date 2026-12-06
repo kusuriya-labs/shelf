@@ -152,12 +152,29 @@ async def run(checker: Checker) -> None:
             [sys.executable, "-I", str(script), "fault"], max_inflight=1)
         await fault.start()
         try:
-            await collect(fault, 10.0)
-            checker.check("reader-fault-raises", False, "stream ended without error")
-        except asyncio.TimeoutError:
-            checker.check("reader-fault-raises", False, "stream hung")
-        except compute_client.ComputeError as exc:
-            checker.check("reader-fault-raises", True, repr(exc))
+            stream = fault.generate_stream(PROMPT, 10)
+            first = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            queued = asyncio.create_task(collect(fault, 2))
+            await asyncio.wait_for(first, 2)
+            # 最初のストリームが枠を保持していても待機者は reader の障害を受け取る。
+            try:
+                await queued
+                raise AssertionError("queued request survived reader failure")
+            except compute_client.ComputeProtocolError as exc:
+                cause = str(exc)
+            try:
+                await asyncio.wait_for(anext(stream), 2)
+                raise AssertionError("active stream survived reader failure")
+            except compute_client.ComputeProtocolError as exc:
+                checker.check("reader-fault-ends-active-and-queued", str(exc) == cause)
+            checker.check("reader-fault-unready", not fault.is_alive())
+            try:
+                await collect(fault, 2)
+                checker.check("reader-fault-rejects-late-request", False)
+            except compute_client.ComputeProtocolError as exc:
+                checker.check("reader-fault-rejects-late-request", str(exc) == cause)
+            checker.check("reader-fault-releases-slots", fault.inflight == 0 and fault.queued == 0)
         finally:
             await fault.shutdown()
 

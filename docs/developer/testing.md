@@ -24,10 +24,14 @@ python3 tests/run_required_acceptance.py --build-dir build
 
 **skip / failure / error はすべて acceptance failure である。** GPU 不足などで
 test binary が exit 77 を返した場合も required acceptance では失敗として扱う。
+実行前に CTest から必須テスト名を列挙し、今回生成された JUnit XML と照合する。
+テストが 0 件、名前の過不足・重複、CTest の異常終了はいずれも失敗となる。
 
 required は CPU contract test（safetensors writer、FPX layout、量子化 payload /
 codec、selector、architecture boundary 等）と、gfx1201 限定の GPU kernel /
 runtime test、bench `--help` smoke からなる。
+条件付きカーネルを含む翻訳単位にデバイスイメージがない場合、同じコンパイル条件で
+デバイスコードを生成し、その構成でカーネルが生成されないことを確認する。
 全製品 GPU kernel には ISA 資源契約があり、`tools/check_kernel_spills.py` が
 `compile_commands.json` に含まれる全製品 `.hip.o` の `gfx1201` code object を
 直接検査し、`VGPR` / `SGPR` spill・`private_segment_fixed_size`・

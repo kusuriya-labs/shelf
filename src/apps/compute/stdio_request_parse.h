@@ -12,6 +12,11 @@
 
 namespace shelf::app {
 
+inline const std::string* stdio_operation(const nlohmann::json& request) {
+    auto op = request.find("op");
+    return op == request.end() ? nullptr : op->get_ptr<const std::string*>();
+}
+
 struct StdioParseError {
     std::string code;
     std::string message;

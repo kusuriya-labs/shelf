@@ -2,7 +2,7 @@
 
 Shelf のビルド・実行・ベンチマーク・量子化ツール・テストで有効な環境変数（主に `SHELF_*`）の一覧である。各機能の詳細な使い方は [compute.md](compute.md)・[server.md](server.md)・[bench.md](bench.md)・[quantize.md](quantize.md) を参照する。
 
-CLI オプションと環境変数の両方が用意されている項目（`--moe-*` / `--ple-*` / `--pcie-*` / `--lm-head-int8` / `--dflash2-prefill-rows` / `--dflash2-radix-topn` / `--tp-transport` 等）は、CLI 引数が指定された場合に CLI 側が優先される。
+CLI オプションと環境変数の両方が用意されている項目（`--moe-*` / `--ple-*` / `--pcie-*` / `--lm-head-int8` / `--dflash2-prefill-rows` / `--tp-transport` 等）は、CLI 引数が指定された場合に CLI 側が優先される。
 
 ## 1. ビルド・ROCm 関連
 
@@ -106,7 +106,6 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | --- | --- | --- | --- |
 | `SHELF_DFLASH2_PREFILL_ROWS` | モデル依存 | compute / server | TP=1 の DFlash2 prefill context 構築行数（`--dflash2-prefill-rows` と同等。`8` で従来の容量を使う。block size 16 では `16` も同じ容量を選ぶ） |
 | `SHELF_DFLASH2_POLICY_MAX_SESSIONS` | `32` | runtime | `--dflash2-adaptive` で同時に投機する session 数の上限（超過分は通常 decode） |
-| `SHELF_DFLASH2_RADIX_TOPN` | 自動 | compute / server / runtime | `0` で従来 top-n、`1` で radix top-n（`--dflash2-radix-topn` と同等） |
 | `SHELF_DFLASH2_SERVE_STATS` | `0` | compute (`--serve-stdio`) | `1` で終了時に `DFLASH2_STAGE` / `DFLASH2_POSITION` 等の内訳を stderr へ出力する |
 | `SHELF_DFLASH2_DEVICE_TOKEN_BRIDGE` | `1` | runtime | `0` で legacy host token bridge に戻す |
 | `SHELF_DFLASH2_HOST_PROPOSAL_D2H` | `0` | runtime | `1` で proposal を host へ D2H して可視化する（timing 調査用） |
@@ -169,7 +168,6 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_QWEN35_PERF_STATS` | `0` | bench / runtime | `1` と `--perf-stats-output` の併用で dispatch 統計 JSON を出力する |
 | `SHELF_QWEN35_PERF_TIMING` | `0` | bench / runtime | `1`（`PERF_STATS=1`・TP=1 併用）で `semantic_timing.csv` に GPU event 時間を記録する |
 | `SHELF_PP_HOST_TIMING` | `0` | bench (`pp`) | `1` で `shelf-bench pp` の CPU 側区間時間を stderr へ出力する |
-| `SHELF_TG_MEASURED_DECODE` | 未設定 | bench (`tg`) | `shelf-bench tg` の decode 計測制御 |
 | `SHELF_BATCH_TRACE` | 未設定 | compute | 設定すると step ごとの batch・`arena_used` トレースを stderr へ出力する |
 | `SHELF_BATCH_STEPWALL` | 未設定 | runtime | 設定すると continuous batcher の step 壁時計時間を出力する |
 | `SHELF_GRAPH_DEBUG` | 未設定 | runtime | 設定すると HIP graph の capture / replay 詳細を stderr へ出力する |

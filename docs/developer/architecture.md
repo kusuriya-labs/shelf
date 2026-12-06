@@ -421,7 +421,7 @@ safetensors checkpoint をどの契約で読むかは、宣言と構造の別々
   2-D matrix は BF16 / F32（F32 は BF16 へ widen）、1-D vector は BF16 / F32
   （`load_bf16_or_f32_tensor` を使う norm は F32 のまま保持する）。
 - speculative decode の drafter は別の識別を持つ
-  （`architectures[0] == "DFlash2DraftModel"`、`runtime/dflash2/config.cpp`）。
+  （`architectures[0] == "DFlash2DraftModel"`、`runtime/dflash2_config.cpp`）。
   target の identity gate とは独立である
 
 受理・拒否の境界は `tests/unit/test_model_identity.cpp` が固定する

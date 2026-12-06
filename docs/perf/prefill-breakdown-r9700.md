@@ -12,12 +12,12 @@
 
 ## 再現
 
-ビルドは本 worktree のみで `nice -n 10 cmake --build build-gfx1201 --target shelf-bench -j 8`。configure は `cmake -S . -B build-gfx1201 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_CXX_COMPILER=/opt/rocm/core-7.14/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/core-7.14/lib/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm/core-7.14 -DSHELF_ROCM_ROOT=/opt/rocm/core-7.14 -DSHELF_LIBCXX_LLVM_ROOT=/home/homelab1/coding-local/sLLM/.local-artifacts/phaseshift-draft-vocab/toolchain/root/usr/lib/llvm-23 -DSHELF_HIPBLASLT_LIBRARY=/opt/rocm/core-7.14/lib/libhipblaslt.so`、`LD_LIBRARY_PATH` と `ROCM_PATH` は下記と同じ。トークン作成と代表測定:
+ビルドは本 worktree のみで `nice -n 10 cmake --build build-gfx1201 --target shelf-bench -j 8`。configure は `cmake -S . -B build-gfx1201 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_CXX_COMPILER=/opt/rocm/core-7.14/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER=/opt/rocm/core-7.14/lib/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm/core-7.14 -DSHELF_ROCM_ROOT=/opt/rocm/core-7.14 -DSHELF_LIBCXX_LLVM_ROOT=${SHELF_LIBCXX_LLVM_ROOT:-/usr/lib/llvm-23} -DSHELF_HIPBLASLT_LIBRARY=/opt/rocm/core-7.14/lib/libhipblaslt.so`、`LD_LIBRARY_PATH` と `ROCM_PATH` は下記と同じ。トークン作成と代表測定:
 
 ```sh
 python3 - <<'PY'
 import struct
-p = '/home/homelab1/coding-local/saber-review/eval/logs/shelf-kld/sql_code_1025.psktok'
+p = 'sql_code_1025.psktok'
 b = open(p, 'rb').read()
 n = struct.unpack_from('<Q', b, 12)[0]
 t = struct.unpack_from('<%di' % n, b, 20)
@@ -25,16 +25,16 @@ t = (t * ((32768 + n - 1) // n))[:32768]
 open('/tmp/shelf-prefill-32768.psktok', 'wb').write(
     b'PSKLDTOK' + struct.pack('<IQ', 1, len(t)) + struct.pack('<%di' % len(t), *t))
 PY
-export LD_LIBRARY_PATH=/home/homelab1/coding-local/sLLM/.local-artifacts/phaseshift-draft-vocab/toolchain/root/usr/lib/llvm-23/lib
+export LD_LIBRARY_PATH=${SHELF_LIBCXX_LLVM_ROOT:-/usr/lib/llvm-23}/lib
 export ROCM_PATH=/opt/rocm/core-7.14 ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55
 flock /tmp/r9700.lock ./build-gfx1201/shelf-bench pp \
-  --model-dir /home/homelab1/datapool/rocm-exl3-rdna2/models/qwen38-27b-exl3-4bpw-mul24 \
+  --model-dir models/qwen38-27b-exl3-4bpw-mul24 \
   --mode forward --tokens-file /tmp/shelf-prefill-32768.psktok \
   --prompt-tokens 2048 --prefill-chunk 2048 --kv-cache-dtype bf16 --warmup 1 --runs 5
 # 診断は別プロセス。/tmp/diag を先に作る。
 SHELF_QWEN35_PERF_STATS=1 SHELF_QWEN35_PERF_TIMING=1 flock /tmp/r9700.lock \
   ./build-gfx1201/shelf-bench pp \
-  --model-dir /home/homelab1/datapool/rocm-exl3-rdna2/models/qwen38-27b-exl3-4bpw-mul24 \
+  --model-dir models/qwen38-27b-exl3-4bpw-mul24 \
   --mode forward --tokens-file /tmp/shelf-prefill-32768.psktok \
   --prompt-tokens 2048 --prefill-chunk 2048 --kv-cache-dtype bf16 --warmup 1 --runs 5 \
   --perf-stats-output /tmp/diag/stats.json
@@ -145,7 +145,7 @@ causal attention の QK + PV を有効対数だけで数えると `4 * 16 layers
 
 ## Saber との対応
 
-Saber は `c8a1e84` の第三者コードを読み取りのみで参照した。先行 [REPORT](../../../../../saber-review/eval/REPORT.md) は 2048 token の Saber forward wall 482.36〜482.47 ms、TTFT 約 493 ms / 4155 tok/s、32768 TTFT 約 8828〜8844 ms / 3705〜3712 tok/s。異なる量子化、FP8 KV、head、sampling、入力と範囲があるので shelf の同一 kernel との対照実験ではない。Saber の 2048 prefill kernel capture は失敗し、stage 別時間は未取得。
+Saber は `c8a1e84` の第三者コードを読み取りのみで参照した。先行測定では 2048 token の Saber forward wall 482.36〜482.47 ms、TTFT 約 493 ms / 4155 tok/s、32768 TTFT 約 8828〜8844 ms / 3705〜3712 tok/s。異なる量子化、FP8 KV、head、sampling、入力と範囲があるので shelf の同一 kernel との対照実験ではない。Saber の 2048 prefill kernel capture は失敗し、stage 別時間は未取得。
 
 | 段階 | shelf の今回の観測・実装 | Saber の設計 | 差の解釈 |
 |---|---|---|---|
@@ -212,7 +212,7 @@ Saber の GDN conv / KKT / scan は 2048 で 6.713 / 2.290 / 10.174 ms、8192 �
 
 2048 の層別 kernel 和は GDN 48 層 **342.486 ms**、attention 16 層 **116.607 ms**。8192 はそれぞれ **1369.288 / 529.959 ms**。各層の MLP・norm 等を含み、表の kernel 時間と重複する。8192 では attention 層の線形以外の時間が context と共に増える。
 
-生データは `/home/homelab1/coding-local/saber-review/eval/logs/saber-prof-save-output/148364e58f22/1_kernel_trace.csv`、対応する `logs/profiler-p2048-{ops,kernels,layers,opgroups}.csv` と `logs/profiler-p8192-{ops,kernels,layers,opgroups}.csv`、`logs/profiler-p2048-summary.json` / `logs/profiler-p8192-summary.json`。`analyze_profiler_serving.py` が event 計装の `serving-*-ops.csv` と照合して生成する。event の生ログは `logs/saber-events-on-server.log`、計装差分は `patches/serving-prefill-events.patch`、計装あり / なしと profiler の条件・counter は各 `saber-events-{on,off}-requests.jsonl`、`saber-prof-save-requests.jsonl`。電力 cap の読取りと binary hash は `logs/prefill-power-cap-microwatts.txt` / `logs/prefill-binary-sha256.txt`。CPU 利用のみのビルドは network none、`nice -n 10 cargo build --offline --locked --release -j 8 -p saber-cli`。
+生データは `logs/saber-prof-save-output/148364e58f22/1_kernel_trace.csv`、対応する `logs/profiler-p2048-{ops,kernels,layers,opgroups}.csv` と `logs/profiler-p8192-{ops,kernels,layers,opgroups}.csv`、`logs/profiler-p2048-summary.json` / `logs/profiler-p8192-summary.json`。`analyze_profiler_serving.py` が event 計装の `serving-*-ops.csv` と照合して生成する。event の生ログは `logs/saber-events-on-server.log`、計装差分は `patches/serving-prefill-events.patch`、計装あり / なしと profiler の条件・counter は各 `saber-events-{on,off}-requests.jsonl`、`saber-prof-save-requests.jsonl`。電力 cap の読取りと binary hash は `logs/prefill-power-cap-microwatts.txt` / `logs/prefill-binary-sha256.txt`。CPU 利用のみのビルドは network none、`nice -n 10 cargo build --offline --locked --release -j 8 -p saber-cli`。
 
 ### 2048 行の診断 capture
 
@@ -246,4 +246,4 @@ GEMM の 6 形状は 304 回、各形状集約値の和 387.244 ms、`2*M*N*K*�
 
 前回の `--verify-width 8` による p2048 fault は、診断コマンドが幅 5 で作った graph の `verify_width` field だけを 8 に変更し、GDN conv state の allocation と kernel stride の根拠が食い違うコードに対応する。今回 512 行でも修正前の幅 8 で同じ kernel に fault、既定幅 5 では成功した。graph を最初から要求幅で構築する評価コピー向け `patches/step-capture-verify-width-state.patch` をオフラインビルドした後、幅 8 / 512 行で exit 0、arena 153410560 B と state 590086144 B は eager と graph の replay で byte 一致した（`logs/prefill-capture-512-width8-fixed.log`）。幅 5 の state は 584187904 B、幅 8 で 5898240 B 増加した。48 層・各 2 slot・10240 channel・幅差 3・BF16 2 B から計算される 48×2×10240×3×2 = 5898240 B と一致する。幅による state と stride の不整合が原因という説明を修正前後の結果が支持するが、故障アドレスを特定の state buffer に対応付けたわけではない。
 
-生ログ・再現用 script は `/home/homelab1/coding-local/saber-review/eval/logs/prefill-capture-2048-width5.log`、`logs/prefill-capture-512-width5.log`、kernel 集計 CSV は `logs/prefill-capture-2048-kernels.csv`、各層 CSV は `logs/prefill-capture-2048-layers.csv`。計算を再生成する `extract_capture_prefill.py` とパッチは同 eval にある。
+生ログ・再現用 script は `logs/prefill-capture-2048-width5.log`、`logs/prefill-capture-512-width5.log`、kernel 集計 CSV は `logs/prefill-capture-2048-kernels.csv`、各層 CSV は `logs/prefill-capture-2048-layers.csv`。計算を再生成する `extract_capture_prefill.py` とパッチは同 eval にある。

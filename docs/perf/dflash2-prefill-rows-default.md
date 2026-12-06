@@ -6,8 +6,8 @@
 
 2026-11-09、`origin/main` の `c51f57f` を土台とした変更を、R9700 gfx1201、
 ROCm 7.14 / LLVM 23、Release、TP=1、BF16 KV、draft 7、temperature 0 で比較した。
-target は `/home/homelab1/datapool/rocm-exl3-rdna2/models/qwen38-27b-exl3-4bpw-mul24`、
-drafter は `/home/homelab1/datapool/ai_models/safetensors/Qwen3.8-27B-DFlash2`。
+target は `models/qwen38-27b-exl3-4bpw-mul24`、
+drafter は `models/Qwen3.8-27B-DFlash2`。
 `ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55` を指定し、各 GPU 実行の開始から終了まで
 個別に `flock /tmp/r9700.lock` を保持した。`rocprofv3` は使っていない。
 
@@ -22,7 +22,7 @@ TTFT の最初の実行は `256` を明示しており、未設定と同じ設�
 
 ```bash
 export ROCM_PATH=/opt/rocm/core-7.14
-export LD_LIBRARY_PATH=/home/homelab1/coding-local/sLLM/.local-artifacts/phaseshift-draft-vocab/toolchain/root/usr/lib/llvm-23/lib
+export LD_LIBRARY_PATH=${SHELF_LIBCXX_LLVM_ROOT:-/usr/lib/llvm-23}/lib
 export ROCR_VISIBLE_DEVICES=GPU-a8e9ddefa2d60f55
 SHELF_DFLASH2_PREFILL_ROWS=8 flock /tmp/r9700.lock python3 build-gfx1201/rows_bench.py 8
 SHELF_DFLASH2_PREFILL_ROWS=256 flock /tmp/r9700.lock python3 build-gfx1201/rows_bench.py 256

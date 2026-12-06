@@ -109,7 +109,7 @@ Ready.
 | `--dflash2-adaptive` | 要求ごとの DFlash2 受理率に応じてドラフト数を調整する |
 | `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent- requests, 8)) |
 | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
-| `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | drafter の radix top-n 幅（default は code 側） |
+| `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | 互換用の引数。現在は実行経路に影響しない |
 | `--mtp` | checkpoint の MTP block を drafter として使う（複数 request を同時に処理する） |
 | `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4） |
 | `--ngram` | online n-gram / suffix 投機的デコードを有効にする |
@@ -282,7 +282,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 `ignore_eos: true` を指定すると、停止トークンが生成されても生成を継続し、
 `max_tokens` に達した時点で `finish_reason: "length"` として終了する。
 既定は `false` で、従来どおり停止トークンで `finish_reason: "stop"` になる。
-ストリーミングと `/v1/responses` でも同じ値が compute 側へ転送される。
+ストリーミングと `/v1/responses` でも同じ値が compute 側へ転送される。JSON Schema または strict tool を使う要求で `ignore_eos: true` を指定すると、HTTP 400 を返す。
 
 ### streaming
 
@@ -877,8 +877,8 @@ PLaMo 3 Translate の BF16 checkpoint は翻訳用 chat template を使う。2B 
 EXL3-INT8（mul24）checkpoint も `--model-dir` に指定できる。
 量子化モデルにも配布 tokenizer などのファイルが必要。
 サーバーの
-`--max-seq-len` の既定値は 2048、上限も 2048 token である。これは prompt と
-生成を合わせた上限で、長い sliding-window 文脈への対応を意味しない。
+`--max-seq-len` の既定値は 2048。prompt と生成を合わせた上限は、モデルの
+`window_size`、`max_position_embeddings`、2048 の最小値である。
 reasoning は無効である。
 
 ```bash

@@ -22,6 +22,8 @@ add_executable(shelf-gpu-test-runner
 )
 target_compile_features(shelf-gpu-test-runner PRIVATE cxx_std_20)
 
+add_custom_target(shelf-required-tests DEPENDS shelf-compute)
+
 # shelf_add_test(
 #   NAME <test>
 #   SOURCE <relpath from tests/>
@@ -48,6 +50,9 @@ function(shelf_add_test)
         ${ARGN}
     )
     add_executable(${SHELF_TEST_NAME} "${_SHELF_TESTS_ROOT}/${SHELF_TEST_SOURCE}")
+    if("required" IN_LIST SHELF_TEST_LABELS)
+        add_dependencies(shelf-required-tests ${SHELF_TEST_NAME})
+    endif()
     shelf_set_rocm_rpath(${SHELF_TEST_NAME})
     shelf_set_hip_archs(${SHELF_TEST_NAME})
     target_compile_features(${SHELF_TEST_NAME} PRIVATE cxx_std_20)
@@ -97,6 +102,8 @@ target_include_directories(test_jsonl_input PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_stdio_request_parse SOURCE unit/test_stdio_request_parse.cpp LABELS "cpu;required" TIMEOUT 15 LIBRARIES shelf_inference_scheduling)
 target_include_directories(test_stdio_request_parse PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(test_stdio_request_parse SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+add_test(NAME test_required_acceptance COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_required_acceptance.py")
+set_tests_properties(test_required_acceptance PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_arena_gib COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_arena_gib.py")
 set_tests_properties(test_server_arena_gib PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_ja_langmix_guard COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_ja_langmix_guard.py")
@@ -110,6 +117,7 @@ shelf_add_test(NAME test_safetensors_writer SOURCE unit/test_safetensors_writer.
 add_executable(test_inkling2_checkpoint "${_SHELF_TESTS_ROOT}/unit/test_inkling2_checkpoint.cpp")
 target_link_libraries(test_inkling2_checkpoint PRIVATE shelf_models)
 shelf_set_rocm_rpath(test_inkling2_checkpoint)
+add_dependencies(shelf-required-tests test_inkling2_checkpoint)
 add_test(NAME test_inkling2_checkpoint COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
     $<TARGET_FILE:test_inkling2_checkpoint>)
 set_tests_properties(test_inkling2_checkpoint PROPERTIES LABELS "cpu;required" TIMEOUT 60)
@@ -117,6 +125,7 @@ shelf_add_test(NAME test_inkling2_reference SOURCE unit/test_inkling2_reference.
 add_executable(test_inkling2_gpu "${_SHELF_TESTS_ROOT}/unit/test_inkling2_gpu.cpp")
 target_link_libraries(test_inkling2_gpu PRIVATE shelf_models)
 shelf_set_rocm_rpath(test_inkling2_gpu)
+add_dependencies(shelf-required-tests test_inkling2_gpu)
 if(SHELF_BUILD_BENCHMARKS)
     set(_inkling2_bench_arg $<TARGET_FILE:shelf-bench>)
 endif()
@@ -124,19 +133,9 @@ add_test(NAME test_inkling2_gpu COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkli
     $<TARGET_FILE:test_inkling2_gpu> gpu $<TARGET_FILE:shelf-compute> ${_inkling2_bench_arg})
 unset(_inkling2_bench_arg)
 set_tests_properties(test_inkling2_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 240)
-add_test(NAME test_inkling2_real_gpu COMMAND test_inkling2_gpu real SHELF_INKLING2_MODEL_DIR)
-set_tests_properties(test_inkling2_real_gpu PROPERTIES LABELS "gpu1;external_files;optional"
-    TIMEOUT 900 SKIP_RETURN_CODE 77)
-add_test(NAME test_inkling2_real_full0_gpu COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_full0_fixture.py"
-    $<TARGET_FILE:test_inkling2_gpu> SHELF_INKLING2_MODEL_DIR)
-set_tests_properties(test_inkling2_real_full0_gpu PROPERTIES LABELS "gpu1;external_files;optional"
-    TIMEOUT 900 SKIP_RETURN_CODE 77)
 add_test(NAME test_inkling2_exl3_gpu COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
     $<TARGET_FILE:test_inkling2_gpu> exl3)
 set_tests_properties(test_inkling2_exl3_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 240)
-add_test(NAME test_inkling2_exl3_real_gpu COMMAND test_inkling2_gpu real SHELF_INKLING2_EXL3_DIR)
-set_tests_properties(test_inkling2_exl3_real_gpu PROPERTIES LABELS "gpu1;external_files;optional"
-    TIMEOUT 900 SKIP_RETURN_CODE 77)
 shelf_add_test(NAME test_safetensors_population SOURCE unit/test_safetensors_population.cpp LABELS "cpu;required" LIBRARIES shelf_io)
 shelf_add_test(NAME test_expert_slice_fixture SOURCE unit/test_expert_slice_fixture.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_weights shelf_io)
 shelf_add_test(NAME test_expert_slice_load SOURCE unit/test_expert_slice_load.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_kernels_correctness shelf_qwen35_kernels_optimized)
@@ -165,10 +164,6 @@ add_test(NAME test_cpu_moe_gpu COMMAND shelf-gpu-test-runner --gpu-count 1 --cos
 set_tests_properties(test_cpu_moe_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 1080)
 shelf_add_test(NAME test_exl3_half_mixed_parity SOURCE kernels/linear/test_exl3_half_mixed_parity.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_fused shelf_kernels_optimized shelf_quant_reference shelf_gpu)
 shelf_add_test(NAME test_exl3_mul24_grouped SOURCE kernels/linear/test_exl3_mul24_grouped.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_optimized shelf_quant_reference shelf_gpu)
-shelf_add_test(NAME bench_exl3_mul24_grouped SOURCE kernels/linear/bench_exl3_mul24_grouped.hip LABELS "gpu1;optional;external_files;benchmark" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_kernels_optimized shelf_gpu)
-target_include_directories(bench_exl3_mul24_grouped SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-set_tests_properties(bench_exl3_mul24_grouped PROPERTIES
-    ENVIRONMENT "SHELF_QWEN4EXP_MODEL_DIR=${CMAKE_SOURCE_DIR}/models/kusuriya-labs/Qwen3.8-Flash-Next-EXL3-INT8-3.05bpw")
 shelf_add_test(NAME test_exl3_mul24_tp SOURCE kernels/linear/test_exl3_mul24_tp.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_quant_reference shelf_weights shelf_gpu)
 find_library(SHELF_TEST_HIPBLASLT_LIBRARY NAMES hipblaslt PATHS "${SHELF_ROCM_ROOT}/lib" NO_DEFAULT_PATH)
 if(SHELF_TEST_HIPBLASLT_LIBRARY)
@@ -192,42 +187,15 @@ target_include_directories(test_tp_reduction PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_tp_argmax SOURCE unit/test_tp_argmax.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_tp_peer_links SOURCE unit/test_tp_peer_links.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_tp_argmax_kernels SOURCE unit/test_tp_argmax.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_runtime)
-foreach(ranks IN ITEMS 2 4)
-    add_test(NAME test_tp_argmax_physical_${ranks} COMMAND shelf-gpu-test-runner
-        --gpu-count ${ranks} --cost-gb 1 --timeout 120
-        --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
-        -- $<TARGET_FILE:test_tp_argmax_kernels> --physical-${ranks})
-    set_tests_properties(test_tp_argmax_physical_${ranks} PROPERTIES
-        LABELS "gpu${ranks};optional" TIMEOUT 1080 SKIP_RETURN_CODE 77)
-endforeach()
 shelf_add_test(NAME test_tp_barrier_group SOURCE unit/test_tp_barrier_group.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 target_include_directories(test_tp_barrier_group PRIVATE "${CMAKE_SOURCE_DIR}/src")
-shelf_add_test(NAME test_tp_transport SOURCE unit/test_tp_transport.cpp LABELS "gpu2;optional" TIMEOUT 120 GPU_COUNT 2 GPU_COST_GB 1 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_entry_point_parity SOURCE unit/test_entry_point_parity.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 target_include_directories(test_entry_point_parity PRIVATE "${CMAKE_SOURCE_DIR}/tests")
-shelf_add_test(NAME test_qwen35_tp_execution SOURCE unit/test_qwen35_tp_execution.cpp LABELS "gpu2;optional" TIMEOUT 600 GPU_COUNT 2 GPU_COST_GB 2 LIBRARIES shelf_qwen35_runtime)
-target_include_directories(test_qwen35_tp_execution PRIVATE "${CMAKE_SOURCE_DIR}/src")
-shelf_add_test(NAME test_qwen35moe_tp_layer_trace SOURCE unit/test_qwen35moe_tp_layer_trace.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 26 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_inference_execution shelf_inference_state shelf_runtime shelf_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
-shelf_add_test(NAME test_qwen35moe_tp_execution SOURCE unit/test_qwen35moe_tp_execution.cpp LABELS "gpu2;optional" TIMEOUT 900 GPU_COUNT 2 GPU_COST_GB 3 LIBRARIES shelf_qwen35 shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_inference_execution shelf_inference_state shelf_runtime shelf_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
-target_include_directories(test_qwen35moe_tp_execution PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests/unit")
-shelf_add_test(NAME test_qwen35_tp_e2e SOURCE unit/test_qwen35_tp_e2e.cpp LABELS "gpu2;optional;external_files" TIMEOUT 2400 GPU_COUNT 2 GPU_COST_GB 20 LIBRARIES shelf_qwen35_runtime)
-
-# Qwen3.8-Flash-Next (qwen4_exp) EXL3 load: TP=2 expert-axis split, body + PLE table.
-shelf_add_test(NAME test_qwen4exp_load SOURCE unit/test_qwen4exp_load.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4 shelf_qwen_hybrid shelf_inference_execution shelf_gpu shelf_io shelf_quant_bundle)
-target_include_directories(test_qwen4exp_load SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-
-shelf_add_test(NAME test_qwen4moe_load SOURCE unit/test_qwen4moe_load.cpp LABELS "gpu1;optional;external_files" TIMEOUT 7200 GPU_COUNT 1 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4 shelf_qwen_hybrid shelf_weights shelf_gpu shelf_io shelf_quant_bundle)
-target_include_directories(test_qwen4moe_load SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 
 shelf_add_test(NAME test_qwen4moe_fp8_grouped SOURCE unit/test_qwen4moe_fp8_grouped.cpp LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_runtime shelf_quant_format shelf_quant_reference shelf_gpu)
 target_include_directories(test_qwen4moe_fp8_grouped SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_qwen35_tp_weight_load SOURCE unit/test_qwen35_tp_weight_load.cpp LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35)
-target_include_directories(test_qwen35_tp_e2e PRIVATE "${CMAKE_SOURCE_DIR}/src")
 
-# DFlash2 + TP: drafter は非分割、verify のみ TP2 で回す経路の E2E。
-shelf_add_test(NAME test_dflash2_tp_e2e SOURCE unit/test_dflash2_tp_e2e.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 20 LIBRARIES shelf_weights shelf_qwen35 shelf_qwen35_runtime)
-target_include_directories(test_dflash2_tp_e2e PRIVATE "${CMAKE_SOURCE_DIR}/src")
-target_include_directories(test_qwen35_tp_execution PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_gpu_debug_ring SOURCE unit/test_gpu_debug_ring.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu)
 shelf_add_test(NAME test_weight_load SOURCE unit/test_weight_load.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_models shelf_weights shelf_qwen35)
 shelf_add_test(NAME test_qwen35_mtp_weight_load SOURCE unit/test_qwen35_mtp_weight_load.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_qwen35)
@@ -254,7 +222,7 @@ shelf_add_test(NAME test_qwen4_definition_contract SOURCE unit/test_qwen4_defini
 shelf_add_test(NAME test_quality_metrics SOURCE unit/test_quality_metrics.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 target_include_directories(test_quality_metrics PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
 shelf_add_test(NAME test_qwen35_config_tie SOURCE unit/test_qwen35_config_tie.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
-shelf_add_test(NAME test_moe_config SOURCE unit/test_moe_config.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35 shelf_qwen35)
+shelf_add_test(NAME test_moe_config SOURCE unit/test_moe_config.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_plamo3_lowering SOURCE unit/test_plamo3_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
 shelf_add_test(NAME test_hunyuan_dense_config SOURCE unit/test_hunyuan_dense_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime)
 shelf_add_test(NAME test_hunyuan_dense_lowering SOURCE unit/test_hunyuan_dense_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
@@ -267,11 +235,10 @@ shelf_add_test(NAME test_qwen4_35b_megakernel SOURCE unit/test_qwen4_35b_megaker
 if(SHELF_HIP_GRAPH)
     target_compile_definitions(test_qwen4_35b_megakernel PRIVATE SHELF_HIP_GRAPH)
 endif()
-shelf_add_test(NAME test_plamo3_load_real SOURCE unit/test_plamo3_load_real.hip LABELS "gpu1;optional;external_files" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 3 LIBRARIES shelf_models)
-shelf_add_test(NAME test_plamo3_checkpoint SOURCE unit/test_plamo3_checkpoint.cpp LABELS "cpu;optional;external_files" TIMEOUT 30 LIBRARIES shelf_models)
-shelf_add_test(NAME test_model_identity SOURCE unit/test_model_identity.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35 shelf_qwen35)
+shelf_add_test(NAME test_plamo3_policy SOURCE unit/test_plamo3_policy.cpp LABELS "cpu;required" LIBRARIES shelf_models)
+shelf_add_test(NAME test_model_identity SOURCE unit/test_model_identity.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_moe_weight_plan SOURCE unit/test_moe_weight_plan.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35)
-shelf_add_test(NAME test_qwen35moe_tensor_parallel_plan SOURCE unit/test_qwen35moe_tensor_parallel_plan.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35 shelf_qwen35)
+shelf_add_test(NAME test_qwen35moe_tensor_parallel_plan SOURCE unit/test_qwen35moe_tensor_parallel_plan.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_moe_expert_slice_fixture SOURCE unit/test_moe_expert_slice_fixture.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_weight_slot_validation SOURCE unit/test_weight_slot_validation.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_execution shelf_qwen35 shelf_qwen_hybrid shelf_core)
 shelf_add_test(NAME test_decode_perf_stats SOURCE unit/test_decode_perf_stats.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_execution shelf_runtime)
@@ -286,14 +253,13 @@ shelf_add_test(NAME test_moe_combine SOURCE unit/test_moe_combine.hip LABELS "gp
 shelf_add_test(NAME test_moe_persistent_m1 SOURCE unit/test_moe_persistent_m1.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_optimized shelf_kernels_fused shelf_runtime shelf_gpu)
 shelf_add_test(NAME test_qwen35moe_decode_fusion SOURCE unit/test_qwen35moe_decode_fusion.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_kernels_fused shelf_gpu)
 shelf_add_test(NAME test_tp_combine_fused SOURCE unit/test_tp_combine_fused.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_gpu)
-shelf_add_test(NAME test_qwen35moe_model_load SOURCE unit/test_qwen35moe_model_load.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35 shelf_quant_bundle shelf_gpu)
-shelf_add_test(NAME test_qwen35moe_lowering SOURCE unit/test_qwen35moe_lowering.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35 shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
-shelf_add_test(NAME test_qwen35moe_executor SOURCE unit/test_qwen35moe_executor.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
-shelf_add_test(NAME test_qwen35moe_exl3 SOURCE unit/test_qwen35moe_exl3.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
-shelf_add_test(NAME test_qwen35moe_rows_parity SOURCE unit/test_qwen35moe_rows_parity.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
-shelf_add_test(NAME test_qwen35moe_spec_verify_rollback SOURCE unit/test_qwen35moe_spec_verify_rollback.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_qwen35moe_model_load SOURCE unit/test_qwen35moe_model_load.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_qwen35moe_lowering SOURCE unit/test_qwen35moe_lowering.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_qwen35moe_executor SOURCE unit/test_qwen35moe_executor.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_qwen35moe_exl3 SOURCE unit/test_qwen35moe_exl3.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_qwen35moe_rows_parity SOURCE unit/test_qwen35moe_rows_parity.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+shelf_add_test(NAME test_qwen35moe_spec_verify_rollback SOURCE unit/test_qwen35moe_spec_verify_rollback.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_inference_scheduling shelf_kernels_correctness shelf_kernels_optimized shelf_qwen35_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 shelf_add_test(NAME test_moe_layer_e2e SOURCE unit/test_moe_layer_e2e.hip LABELS "gpu1;required" TIMEOUT 900 GPU_COUNT 1 GPU_COST_GB 2 DEFS SHELF_MOE_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/qwen35moe" LIBRARIES shelf_kernels_optimized shelf_qwen35 shelf_quant_bundle shelf_io shelf_gpu)
-shelf_add_test(NAME test_drafter_quant_linear SOURCE unit/test_drafter_quant_linear.hip LABELS "gpu1;optional;external_files" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime shelf_weights shelf_quant_bundle)
 shelf_add_test(NAME test_dflash2_weight_contract SOURCE unit/test_dflash2_weight_contract.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_qwen35)
 shelf_add_test(NAME test_dflash2_feature_concat SOURCE unit/test_dflash2_feature_concat.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_kernels_optimized)
 shelf_add_test(NAME test_dflash2_grouped_dynamic_conv SOURCE unit/test_dflash2_grouped_dynamic_conv.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_kernels_optimized)
@@ -308,9 +274,6 @@ shelf_add_test(NAME test_prefix_cache SOURCE unit/test_prefix_cache.hip LABELS "
 shelf_add_test(NAME test_prefix_cache_batcher SOURCE unit/test_prefix_cache_batcher.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35_runtime shelf_qwen35)
 shelf_add_test(NAME test_kv_tier_adapter SOURCE unit/test_kv_tier_adapter.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_runtime shelf_inference_state shelf_inference_prefix shelf_gpu)
 shelf_add_test(NAME test_cold_page_codec SOURCE unit/test_cold_page_codec.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_inference_state shelf_gpu)
-if(SHELF_ENABLE_KV_TIER)
-    shelf_add_test(NAME test_kv_tier_e2e SOURCE unit/test_kv_tier_e2e.hip LABELS "gpu1;optional;external_files" TIMEOUT 900 GPU_COUNT 1 GPU_COST_GB 24 LIBRARIES shelf_engine shelf_runtime shelf_inference_state shelf_gpu)
-endif()
 shelf_add_test(NAME test_executor_move_assignment SOURCE unit/test_executor_move_assignment.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime shelf_gpu)
 shelf_add_test(NAME test_batch_graph_external_input SOURCE unit/test_batch_graph_external_input.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime shelf_inference_state shelf_inference_execution shelf_qwen_hybrid shelf_gpu)
 if(SHELF_HIP_GRAPH)
@@ -353,7 +316,6 @@ shelf_add_test(NAME test_qwen4exp_hyper_site SOURCE unit/test_qwen4exp_hyper_sit
 shelf_add_test(NAME test_qwen4exp_gdn_gate SOURCE unit/test_qwen4exp_gdn_gate.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
 shelf_add_test(NAME test_qwen4exp_layer SOURCE unit/test_qwen4exp_layer.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
 shelf_add_test(NAME test_qwen4exp_ple_site SOURCE unit/test_qwen4exp_ple_site.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
-shelf_add_test(NAME test_qwen4exp_ple_prefetch SOURCE unit/test_qwen4exp_ple_prefetch.cpp LABELS "cpu;optional;external_files" TIMEOUT 900 LIBRARIES shelf_qwen4 shelf_inference_state)
 shelf_add_test(NAME test_qwen4exp_qsa_site SOURCE unit/test_qwen4exp_qsa_site.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
 shelf_add_test(NAME test_qwen4exp_qsa_layer SOURCE unit/test_qwen4exp_qsa_layer.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
 shelf_add_test(NAME test_qsa_indexer_lowering SOURCE unit/test_qsa_indexer_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen_hybrid shelf_runtime)
@@ -415,8 +377,6 @@ shelf_add_test(NAME test_rope SOURCE kernels/optimized/test_rope.hip LABELS "gpu
 shelf_add_test(NAME test_rope_yarn SOURCE kernels/optimized/test_rope_yarn.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_gdn_recurrence SOURCE kernels/optimized/test_gdn_recurrence.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_gdn_recurrence_exact_history SOURCE kernels/optimized/test_gdn_recurrence_exact_history.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
-shelf_add_test(NAME test_gdn_compact_log_commit SOURCE kernels/optimized/test_gdn_compact_log_commit.hip LABELS "gpu1;optional" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
-shelf_add_test(NAME test_gdn_compact_commit_poc SOURCE unit/test_gdn_compact_commit_poc.hip LABELS "gpu1;optional" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu)
 shelf_add_test(NAME test_gdn_conv1d SOURCE kernels/optimized/test_gdn_conv1d.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_elementwise SOURCE kernels/optimized/test_elementwise.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_hyper_connection SOURCE unit/test_hyper_connection.cpp LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
@@ -458,174 +418,6 @@ shelf_add_test(NAME test_ja_langmix_guard SOURCE unit/test_ja_langmix_guard.hip 
 shelf_add_test(NAME test_token_bitmask SOURCE kernels/optimized/test_token_bitmask.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_stochastic_sampling SOURCE kernels/optimized/test_stochastic_sampling.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_stochastic_topk SOURCE kernels/optimized/test_stochastic_topk.hip LABELS "gpu1;required" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 3 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
-
-# Default required build unit. Required acceptance builds only this target.
-add_custom_target(
-    shelf-required-tests
-    DEPENDS
-        shelf-compute
-        test_arena_budget
-        test_jsonl_input
-        test_stdio_request_parse
-        test_serve_host_memory
-        test_safetensors_writer
-        test_safetensors_population
-        test_expert_slice_fixture
-        test_expert_slice_load
-        test_safetensors_partial_read
-        test_quant_format_layout
-        test_quant_spec
-        test_manifest_v4
-        test_int8_compute_contract
-        test_physical_alignment_contract
-        test_ocp_e4m3_codec
-        test_activation_quantize_sensitivity
-        test_fp8_payload
-        test_mxfp4_codec
-        test_exl3_mul24_codec_decode
-        test_exl3_contracts
-        test_exl3_mul24_workspace
-        test_exl3_variant
-        test_exl3_dispatch_decision
-        test_exl3_mul24_linear
-        test_exl3_mul24_grouped
-        test_exl3_half_mixed_parity
-        test_cpu_moe
-        test_exl3_mul24_tp
-        test_mxfp4_canonical_payload
-        test_mxfp4_linear
-        test_fp8_wmma_subnormal
-        test_activation_rowref_fold
-        test_hf_manifest
-        test_tensor_partition
-        test_canonical_partition
-        test_qwen35_tensor_parallel_plan
-        test_qwen35_tp_context
-        test_tp_reduction
-        test_weight_load
-        test_qwen35_tp_weight_load
-        test_qwen35_mtp_weight_load
-        test_dflash2_config
-        test_kv_pages
-        test_thinking_budget
-        test_dflash2_footprint
-        test_mtp_reserve
-        test_mtp_prefill_batch
-        test_mtp_prefill_1tok
-        test_dflash2_exl3_head
-        test_dflash2_executor_alloc
-        test_executor_footprint
-        test_family_definition_contract
-        test_qwen4_definition_contract
-        test_quality_metrics
-        test_qwen35_config_tie
-        test_moe_config
-        test_model_identity
-        test_moe_weight_plan
-        test_qwen35moe_tensor_parallel_plan
-        test_moe_expert_slice_fixture
-        test_weight_slot_validation
-        test_decode_perf_stats
-        test_moe_expert_load
-        test_moe_router
-        test_moe_grouped_linear
-        test_moe_combine
-        test_moe_persistent_m1
-        test_qwen35moe_decode_fusion
-        test_hunyuan_dense_megakernel
-        test_moe_layer_e2e
-        test_qwen35moe_model_load
-        test_qwen35moe_lowering
-        test_qwen35moe_executor
-        test_qwen35moe_exl3
-        test_qwen35moe_rows_parity
-        test_dflash2_weight_contract
-        test_dflash2_feature_concat
-        test_dflash2_grouped_dynamic_conv
-        test_dflash2_bf16_geometry
-        test_dflash2_rope
-        test_dflash2_attention
-        test_dflash2_topk
-        test_dflash2_proposal_shard
-        test_gdn_spec_history
-        test_prefix_cache
-        test_executor_move_assignment
-        test_dflash2_candidate_selector
-        test_dflash2_kv_ring
-        test_dflash2_attention_ring
-        test_dflash2_radix_topn
-        test_paged_types
-        test_paged_attention_split_reduce_exact
-        test_tensor
-        test_correctness_primitives
-        test_gemm_bf16_correctness
-        test_gemm_bf16_exact_rows
-        test_activation_quantize_fp8_finegrained
-        test_activation_quantize_tp_split
-        test_fp8_activation_producer
-        test_mxfp4_activation_producer
-        test_gemm_fp8_optimized
-        test_gemm_bf16_wmma
-        test_gemm_bf16_smallm
-        test_rmsnorm
-        test_l2_normalize
-        test_output_gather
-        test_kv_append
-        test_paged_attention
-        test_rope
-        test_rope_yarn
-        test_gdn_recurrence
-        test_gdn_recurrence_exact_history
-        test_gdn_conv1d
-        test_elementwise
-        test_embedding
-        test_argmax
-        test_qwen35_kernel_mode
-        test_qwen35_linear_selector
-        test_qwen35_rmsnorm_selector
-        test_qwen35_l2_normalize_selector
-        test_qwen35_kv_append_selector
-        test_qwen35_rope_selector
-        test_qwen35_rope_profile
-        test_qwen35_paged_attention_selector
-        test_paged_attention_plan_splits
-        test_qwen35_gdn_recurrence_selector
-        test_qwen35_gdn_conv_selector
-        test_qwen35_elementwise_selector
-        test_qwen35_embedding_selector
-        test_qwen35_sampling_selector
-        test_qwen35_sampling_params
-        test_qwen35_sampling_rng
-        test_ja_langmix_vocab
-        test_ja_langmix_guard
-        test_stochastic_sampling
-        test_stochastic_topk
-        test_prefix_cache_batcher
-        test_qwen35_mtp_lowering
-        test_qwen35_lowering_contract
-        test_qwen35_pipeline_stage
-        test_qwen35_pipeline_lowering
-        test_qwen35_spec_verify
-        test_architecture_boundaries
-        test_gemm_bf16_verify_exact
-        test_argmax_f32_top2
-        test_program_workspace_lifetime
-        test_memory_plan
-        test_local_runtime_lifecycle
-        test_model_definition_contract
-        test_grouped_row_shape
-        test_program_moe_plan
-        test_qsa_decode_prep_program
-        test_moe_program_execute
-        test_program_block_scaled_lowering
-        test_linear_quant_contract
-        test_activation_workspace_layout
-        test_program_quant_contract
-        test_dispatch_staging_size
-        test_parallel_topology
-        test_gpu_arena_vmm
-        test_gpu_memory_manager
-)
 
 if(SHELF_BUILD_BENCHMARKS)
     add_dependencies(shelf-required-tests shelf-bench)
@@ -902,13 +694,87 @@ if(SHELF_BUILD_BENCHMARKS)
     set_tests_properties(test_kernel_spill_contract
                          PROPERTIES LABELS "cpu;required" TIMEOUT 900)
 
-    add_test(NAME test_cli_docs_sync_python
-             COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/gen_cli_docs.py"
-                 --check --sources all --build-dir "${CMAKE_BINARY_DIR}")
-    set_tests_properties(test_cli_docs_sync_python PROPERTIES LABELS "cpu;optional")
+    if(SHELF_BUILD_OPTIONAL_TESTS)
+        add_test(NAME test_cli_docs_sync_python
+                 COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/gen_cli_docs.py"
+                     --check --sources all --build-dir "${CMAKE_BINARY_DIR}")
+        set_tests_properties(test_cli_docs_sync_python PROPERTIES LABELS "cpu;optional")
+    endif()
 endif()
 
 if(SHELF_BUILD_OPTIONAL_TESTS)
+    add_test(NAME test_inkling2_real_gpu COMMAND test_inkling2_gpu real SHELF_INKLING2_MODEL_DIR)
+    set_tests_properties(test_inkling2_real_gpu PROPERTIES LABELS "gpu1;external_files;optional"
+        TIMEOUT 900 SKIP_RETURN_CODE 77)
+    add_test(NAME test_inkling2_real_full0_gpu COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_full0_fixture.py"
+        $<TARGET_FILE:test_inkling2_gpu> SHELF_INKLING2_MODEL_DIR)
+    set_tests_properties(test_inkling2_real_full0_gpu PROPERTIES LABELS "gpu1;external_files;optional"
+        TIMEOUT 900 SKIP_RETURN_CODE 77)
+
+    add_test(NAME test_inkling2_exl3_real_gpu COMMAND test_inkling2_gpu real SHELF_INKLING2_EXL3_DIR)
+    set_tests_properties(test_inkling2_exl3_real_gpu PROPERTIES LABELS "gpu1;external_files;optional"
+        TIMEOUT 900 SKIP_RETURN_CODE 77)
+
+    shelf_add_test(NAME bench_exl3_mul24_grouped SOURCE kernels/linear/bench_exl3_mul24_grouped.hip LABELS "gpu1;optional;external_files;benchmark" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_kernels_optimized shelf_gpu)
+    target_include_directories(bench_exl3_mul24_grouped SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+
+    foreach(ranks IN ITEMS 2 4)
+        add_test(NAME test_tp_argmax_physical_${ranks} COMMAND shelf-gpu-test-runner
+            --gpu-count ${ranks} --cost-gb 1 --timeout 120
+            --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+            -- $<TARGET_FILE:test_tp_argmax_kernels> --physical-${ranks})
+        set_tests_properties(test_tp_argmax_physical_${ranks} PROPERTIES
+            LABELS "gpu${ranks};optional" TIMEOUT 1080 SKIP_RETURN_CODE 77)
+    endforeach()
+
+    shelf_add_test(NAME test_tp_transport SOURCE unit/test_tp_transport.cpp LABELS "gpu2;optional" TIMEOUT 120 GPU_COUNT 2 GPU_COST_GB 1 LIBRARIES shelf_runtime)
+
+    shelf_add_test(NAME test_qwen35_tp_execution SOURCE unit/test_qwen35_tp_execution.cpp LABELS "gpu2;optional" TIMEOUT 600 GPU_COUNT 2 GPU_COST_GB 2 LIBRARIES shelf_qwen35_runtime)
+    target_include_directories(test_qwen35_tp_execution PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    shelf_add_test(NAME test_qwen35moe_tp_layer_trace SOURCE unit/test_qwen35moe_tp_layer_trace.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 26 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_inference_execution shelf_inference_state shelf_runtime shelf_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+    shelf_add_test(NAME test_qwen35moe_tp_execution SOURCE unit/test_qwen35moe_tp_execution.cpp LABELS "gpu2;optional" TIMEOUT 900 GPU_COUNT 2 GPU_COST_GB 3 LIBRARIES shelf_qwen35 shelf_qwen35_runtime shelf_qwen_hybrid shelf_inference_execution shelf_inference_state shelf_runtime shelf_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
+    target_include_directories(test_qwen35moe_tp_execution PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests/unit")
+    shelf_add_test(NAME test_qwen35_tp_e2e SOURCE unit/test_qwen35_tp_e2e.cpp LABELS "gpu2;optional;external_files" TIMEOUT 2400 GPU_COUNT 2 GPU_COST_GB 20 LIBRARIES shelf_qwen35_runtime)
+    target_include_directories(test_qwen35_tp_e2e PRIVATE "${CMAKE_SOURCE_DIR}/src")
+
+    # Qwen3.8-Flash-Next (qwen4_exp) EXL3 load: TP=2 expert-axis split, body + PLE table.
+    shelf_add_test(NAME test_qwen4exp_load SOURCE unit/test_qwen4exp_load.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4 shelf_qwen_hybrid shelf_inference_execution shelf_gpu shelf_io shelf_quant_bundle)
+    target_include_directories(test_qwen4exp_load SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+
+    shelf_add_test(NAME test_qwen4moe_load SOURCE unit/test_qwen4moe_load.cpp LABELS "gpu1;optional;external_files" TIMEOUT 7200 GPU_COUNT 1 GPU_COST_GB 30 DEFS SHELF_REPO_DIR="${CMAKE_SOURCE_DIR}" LIBRARIES shelf_qwen4 shelf_qwen_hybrid shelf_weights shelf_gpu shelf_io shelf_quant_bundle)
+    target_include_directories(test_qwen4moe_load SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+
+    # DFlash2 + TP: drafter は非分割、verify のみ TP2 で回す経路の E2E。
+    shelf_add_test(NAME test_dflash2_tp_e2e SOURCE unit/test_dflash2_tp_e2e.cpp LABELS "gpu2;optional;external_files" TIMEOUT 3600 GPU_COUNT 2 GPU_COST_GB 20 LIBRARIES shelf_weights shelf_qwen35 shelf_qwen35_runtime)
+    target_include_directories(test_dflash2_tp_e2e PRIVATE "${CMAKE_SOURCE_DIR}/src")
+
+    shelf_add_test(NAME test_plamo3_load_real SOURCE unit/test_plamo3_load_real.hip LABELS "gpu1;optional;external_files" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 3 LIBRARIES shelf_models)
+    shelf_add_test(NAME test_plamo3_checkpoint SOURCE unit/test_plamo3_checkpoint.cpp LABELS "cpu;optional;external_files" TIMEOUT 30 LIBRARIES shelf_models)
+
+    shelf_add_test(NAME test_drafter_quant_linear SOURCE unit/test_drafter_quant_linear.hip LABELS "gpu1;optional;external_files" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime shelf_weights shelf_quant_bundle)
+
+    if(SHELF_ENABLE_KV_TIER)
+        shelf_add_test(NAME test_kv_tier_e2e SOURCE unit/test_kv_tier_e2e.hip LABELS "gpu1;optional;external_files" TIMEOUT 900 GPU_COUNT 1 GPU_COST_GB 24 LIBRARIES shelf_engine shelf_runtime shelf_inference_state shelf_gpu)
+    endif()
+
+    shelf_add_test(NAME test_qwen4exp_ple_prefetch SOURCE unit/test_qwen4exp_ple_prefetch.cpp LABELS "cpu;optional;external_files" TIMEOUT 900 LIBRARIES shelf_qwen4 shelf_inference_state)
+
+    shelf_add_test(NAME test_gdn_compact_log_commit SOURCE kernels/optimized/test_gdn_compact_log_commit.hip LABELS "gpu1;optional" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
+    shelf_add_test(NAME test_gdn_compact_commit_poc SOURCE unit/test_gdn_compact_commit_poc.hip LABELS "gpu1;optional" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu)
+
+    shelf_add_test(NAME test_hy4_peer_transfer SOURCE unit/test_hy4_peer_transfer.cpp LABELS "gpu1;optional" GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_hy4_model)
+    target_link_options(test_hy4_peer_transfer PRIVATE "LINKER:--wrap=hipEventRecord")
+    set_property(TARGET test_hy4_peer_transfer APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME test_hy4_flash_cpu
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/unit/test_hy4_flash.py)
+        set_tests_properties(test_hy4_flash_cpu PROPERTIES LABELS "cpu;optional")
+    endif()
+
+    shelf_add_test(NAME test_qwen4moe_embedding SOURCE unit/test_qwen4moe_embedding.cpp LABELS "gpu1;optional;external_files" TIMEOUT 1200 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_kernels_optimized shelf_quant_bundle shelf_gpu)
+
     # -----------------------------------------------------------------------
     # optional: current regression / infrastructure acceptance（external model）
     # -----------------------------------------------------------------------
@@ -977,7 +843,7 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
 
     # CPU f64 fixture と correctness path の layer hidden / greedy token を比較する。
     # Model dir via SHELF_MODEL_DIR. Skips (exit 77) when unset.
-    shelf_add_test(NAME test_qwen35moe_model_load_real SOURCE unit/test_qwen35moe_model_load_real.hip LABELS "gpu1;optional;external_files" TIMEOUT 2400 GPU_COUNT 1 GPU_COST_GB 24 LIBRARIES shelf_models shelf_qwen35 shelf_qwen35 shelf_quant_bundle shelf_gpu)
+    shelf_add_test(NAME test_qwen35moe_model_load_real SOURCE unit/test_qwen35moe_model_load_real.hip LABELS "gpu1;optional;external_files" TIMEOUT 2400 GPU_COUNT 1 GPU_COST_GB 24 LIBRARIES shelf_models shelf_qwen35 shelf_quant_bundle shelf_gpu)
 
     add_test(NAME test_qwen35_correctness_fixture
              COMMAND $<TARGET_FILE:shelf-gpu-test-runner>
@@ -1031,16 +897,6 @@ shelf_add_test(NAME test_qwen4exp_ngram SOURCE unit/test_qwen4exp_ngram.cpp LABE
 shelf_add_test(NAME test_ple_batch_gather SOURCE unit/test_ple_batch_gather.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_qwen4 shelf_quant_ngram)
 shelf_add_test(NAME test_hy4_session SOURCE unit/test_hy4_session.cpp LABELS "cpu;required" LIBRARIES shelf_hy4_model)
 shelf_add_test(NAME test_hy4_routes SOURCE unit/test_hy4_routes.cpp LABELS "cpu;required" LIBRARIES shelf_core hip::host)
-shelf_add_test(NAME test_hy4_peer_transfer SOURCE unit/test_hy4_peer_transfer.cpp LABELS "gpu1;optional" GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_hy4_model)
-target_link_options(test_hy4_peer_transfer PRIVATE "LINKER:--wrap=hipEventRecord")
-set_property(TARGET test_hy4_peer_transfer APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
-
-find_package(Python3 COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME test_hy4_flash_cpu
-             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/unit/test_hy4_flash.py)
-    set_tests_properties(test_hy4_flash_cpu PROPERTIES LABELS "cpu;optional")
-endif()
 
 add_executable(test_hy4_reduce ${CMAKE_SOURCE_DIR}/tests/unit/test_hy4_reduce.cpp)
 target_link_libraries(test_hy4_reduce PRIVATE shelf_hy4_model)
@@ -1065,5 +921,3 @@ add_executable(test_hy4_prefix_cache EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/
 target_link_libraries(test_hy4_prefix_cache PRIVATE shelf_hy4_model)
 shelf_set_rocm_rpath(test_hy4_prefix_cache)
 set_property(TARGET test_hy4_prefix_cache APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
-
-shelf_add_test(NAME test_qwen4moe_embedding SOURCE unit/test_qwen4moe_embedding.cpp LABELS "gpu1;optional;external_files" TIMEOUT 1200 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_kernels_optimized shelf_quant_bundle shelf_gpu)

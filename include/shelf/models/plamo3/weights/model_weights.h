@@ -29,6 +29,6 @@ struct ModelWeights {
 Status validate_checkpoint(const shelf::weights::SafetensorsCollection& collection,
                            const Config& config);
 Result<ModelWeights> load_weights(const std::string& model_dir, const Config& config,
-                                  gpu::GpuArena& arena, hipStream_t stream);
+                                  gpu::GpuArena& arena, hipStream_t stream, bool verify_payload_crc = false);
 
 }  // namespace shelf::plamo3

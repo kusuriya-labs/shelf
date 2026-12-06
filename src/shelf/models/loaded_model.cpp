@@ -151,7 +151,7 @@ Result<LoadedModel> LoadedModel::load(
         if (load_mtp) return Status::unsupported("plamo3 has no MTP block", __FILE__, __LINE__);
         auto cfg = shelf::plamo3::read_config(model_dir);
         if (!cfg.ok()) return cfg.status();
-        auto weights = shelf::plamo3::load_weights(model_dir, cfg.value(), arena, stream);
+        auto weights = shelf::plamo3::load_weights(model_dir, cfg.value(), arena, stream, verify_payload_crc);
         if (!weights.ok()) return weights.status();
         out.plamo_ = std::make_unique<PlamoModel>();
         out.plamo_->config = cfg.release();

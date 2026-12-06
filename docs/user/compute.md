@@ -6,8 +6,8 @@
 PLaMo 3 Translate（**実験的対応**）0.8B / 2B / 8B の BF16 checkpoint は単一 GPU の `shelf-compute` で利用できる。
 2B の EXL3-INT8（mul24）checkpoint も `--model-dir` に指定できる。
 embedding と norm は非量子化、lm_head は BF16 または mul24 を受け付ける。
-量子化モデルにも配布 tokenizer などのファイルが必要。
-`--max-seq-len` は 2048 以下にする。局所 attention の窓内では全層を causal
+量子化モデルにも配布 tokenizer などのファイルが必要。検査用 CRC を持つ重みは `--verify-weights 1` で検証できる。
+`--max-seq-len` の上限は `window_size`、`max_position_embeddings`、2048 の最小値である。局所 attention の窓内では全層を causal
 attention として実行し、局所 RoPE と全域 YaRN を層ごとに切り替える。
 TP、pipeline parallel、MTP、DFlash2、2048 token 超の長文は未対応。
 2B の teacher-forced 比較では CPU BF16 参照との top-1 に不一致がある。
@@ -105,7 +105,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--dflash2-drafts N` | speculative draft tokens per round (default 7) |
 | `--dflash2-adaptive` | 要求ごとの DFlash2 受理率に応じてドラフト数を調整する |
 | `--dflash2-prefill-rows N` | drafter prefill rows (default from the model) |
-| `--dflash2-radix-topn N` | radix top-n width for the drafter (default from code) |
+| `--dflash2-radix-topn N` | reserved for compatibility (no effect) |
 | `--dflash2-max-sessions N` | requests that may speculate at once (serve; default min(--max-concurrent-requests, 8)); the rest decode without speculation |
 | `--dflash2-stats 0\|1` | print speculative decode statistics (default 1) |
 | `--mtp` | enable the checkpoint's MTP block as the drafter |
