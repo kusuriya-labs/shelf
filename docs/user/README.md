@@ -24,7 +24,7 @@ Shelf は AMD RDNA4 GPU（`gfx1201`）向けの推論ランタイムである。
 ## 対応モデルと主な機能
 
 - **Qwen3.5 / Qwen3.8 Dense**（`qwen3_5`）: BF16 / HF FP8 / EXL3-INT8（mul24）。DFlash2 / MTP / Online N-gram 投機デコード（GDN `compact_log`・木検証・L2 共有キャッシュ対応）、chunked GDN prefill、EXL3 `8a8_rb32_gemmd` + プロデューサ融合、後付け中間層ループ（`--loop-adapter`, `loopedqwen v3.1`・`<think>` ゲート付き `LoopCD-Hidden`・DFlash2 並列ツリー Verify）、静的 YaRN、Prefix Cache に対応。
-- **Qwen3.5 / Qwen3.6 MoE・Qwen4Exp（Qwen3.8-Flash-Next）・Qwen4-35B-A3B**（`qwen3_5_moe` / `qwen4_exp` / `qwen4_moe`）: Block FP8（Qwen4-35B-A3B）/ Quark MXFP4 / EXL3-INT8。TP / EP / PP 並列、単一リクエスト AR decode 融合・少数行 MoE 検証融合（Qwen3.5/3.6 MoE）、Decode / Verify / BatchDecode Megakernel（`M <= 16`）・最適化 prefill・1 層 MTP（既定 `--mtp-drafts 2`）・DFlash2（Verify Megakernel 直結＋ハイブリッド N-gram）・ROTG4 長文 QSA 最適化・ハイブリッド `Int8W32` HyperConnection（Qwen4-35B-A3B）、外部 BF16 MTP（`--mtp-dir`）・DFlash2 8-tap 投機、QSA・PLE（並列 mmap prefault 対応）・`Looped-Qwen3.8-Flash-Next (alesha_v3)`（`--loop-adapter`）・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）（Qwen4Exp）に対応。
+- **Qwen3.5 / Qwen3.6 MoE・Qwen4Exp（Qwen3.8-Flash-Next）・Qwen4-35B-A3B**（`qwen3_5_moe` / `qwen4_exp` / `qwen4_moe`）: Block FP8（Qwen4-35B-A3B）/ Quark MXFP4 / EXL3-INT8。TP / EP / PP 並列（4 GPU 語彙分割・`--backbone-tp 2` 対応）、単一リクエスト AR decode 融合・少数行 MoE 検証融合（Qwen3.5/3.6 MoE）、Decode / Verify / BatchDecode Megakernel（`ROTG4 M <= 64` / `BF16 BatchDecode M <= 16・Verify M <= 8`、TP=1 / TP=2 / EP=2 対応）・QSA バッチ並列 Top-K / 128-CTA・WMMA `qsa_sparse` Prefill・MoE grouped prefill 高再利用タイル・1 層 MTP（既定 `--mtp-drafts 2`）・DFlash2（Verify Megakernel 直結・複数要求適応制御＋ハイブリッド N-gram）・ハイブリッド `Int8W32` HyperConnection（Qwen4-35B-A3B）、外部 BF16 MTP（`--mtp-dir`）・DFlash2 8-tap 投機、QSA・PLE（並列 mmap prefault 対応）・`Looped-Qwen3.8-Flash-Next (alesha_v3)`（`--loop-adapter`）・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）（Qwen4Exp）に対応。
 - **PLaMo 3 Translate**（`plamo3`・実験的）: 0.8B / 2B / 8B BF16 および 2B EXL3-INT8（単一要求 decode の Persistent Megakernel 対応）。[compute.md](compute.md) / [server.md](server.md#plamo-3-translate)。
 - **Hy-MT3**（`hunyuan_v1_dense`）: 1.8B / 7B BF16 および EXL3-INT8（単一要求 decode の層内融合対応）。[../developer/hunyuan_dense.md](../developer/hunyuan_dense.md)。
 - **Hy4-flash**: 専用ローダ・MLA / sliding attention・EP / TP 並列・FP8 Engram・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu` / `--moe-host-experts`）対応。[hy4_flash.md](hy4_flash.md)。
@@ -72,10 +72,10 @@ Shelf がビルド・実行対象とするのは **`gfx1201`（RDNA4）のみ**�
 
 - [build.md](build.md) — 要件・ビルド手順・CMake オプション・ROCm 10.2 / hipBLASLt ABI トラブルシュート
 - [quantize.md](quantize.md) — EXL3-INT8（mul24）・事前量子化 `Int8W32`（`embed_tokens` / DFlash2 codebook / Qwen4 HC / Inkling-2 `gate_attn`・`controllers`）・Ngram4 / Ngram5 の変換・形式検証・品質評価（BF16 基準 KLD / top-1）
-- [compute.md](compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・EXL3-INT8 prefill・DFlash2 / MTP / Online N-gram・`--ja-langmix-guard`・YaRN・Prefix Cache / `kv-tier`・PLaMo 3 / Hy-MT3 / Inkling-2-Mini）
+- [compute.md](compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・EXL3-INT8 prefill・DFlash2 / MTP / Online N-gram・`--ja-langmix-guard`・`post_thinking` 思考終了後サンプリング切り替え・`--prefill-decode-interval`・YaRN・Prefix Cache / `kv-tier`・PLaMo 3 / Hy-MT3 / Inkling-2-Mini）
 - [hy4_flash.md](hy4_flash.md) — Hy4-flash の expert 並列
-- [server.md](server.md) — `shelf-server`（OpenAI Chat Completions / Responses API・`--ja-langmix-guard`・エージェント接続・構造化出力）
-- [bench.md](bench.md) — `shelf-bench`（`pp` / `tg` / `quality` / microbench）
+- [server.md](server.md) — `shelf-server`（OpenAI Chat Completions / Responses API・`--ja-langmix-guard`・`post_thinking`・エージェント接続・構造化出力）
+- [bench.md](bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `quality` / microbench）
 - [multi-gpu.md](multi-gpu.md) — PP / EP / TP によるマルチ GPU 実行とモデル別対応
 - [env_vars.md](env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）
 - [recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md) — 16 GiB VRAM で Qwen3.8-27B 128Ki コンテキストを動かす構成例

@@ -307,7 +307,7 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
   head 数、intermediate width、lm_head の分割条件で決まる。
 - dflash2 は drafter を分割せず、target verify のみ TP=2 で実行する。
 - Qwen4-35B-A3B の TP=2 単発 MTP は候補を逐次検証する。単発実行時の MTP block は partition しない（`--serve-stdio --mtp` 時のみ backbone と同じ TP 軸で分割する）。
-- `Qwen4-35B-A3B`（`qwen4_moe` EXL3）の `TP=2`（`gfx1201`、2 rank P2P）では、`B=1` decode および `M <= 16` Verify / BatchDecode をインカーネル細粒度 P2P AllReduce（`hipDeviceMallocFinegrained` で確保した受信バッファと同期フラグを使用）付き融合 Megakernel で実行し、`lm_head` テール以降は `execute_program_tp_ranges` へ接続する（[qwen4exp.md](qwen4exp.md)）。
+- `Qwen4-35B-A3B`（`qwen4_moe` EXL3）の `TP=2` / `EP=2`（`gfx1201`、2 rank P2P）では、`B=1` decode および複数行 Verify / BatchDecode（`ROTG4` KV は `M <= 64`、`BF16` KV は `BatchDecode M <= 16` / `Verify M <= 8`）をインカーネル細粒度 P2P AllReduce（`hipDeviceMallocFinegrained` で確保した受信バッファと同期フラグを使用）付き融合 Megakernel で実行し、`lm_head` テール以降は `execute_program_tp_ranges` へ接続する（[qwen4exp.md](qwen4exp.md)）。
 - PP + prefix cache、PP + DFlash2、PP + MTP、PP + hidden taps、PP + `--dump-logits`
   は併用できない。
 - decode と prefill が同じ batch に混在する実行は未対応。

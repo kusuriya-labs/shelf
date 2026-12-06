@@ -79,8 +79,9 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一要求・単一トークン decode を標準経路に戻す。BF16 KV キャッシュのみ対応 |
 | `SHELF_PLAMO3_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると PLaMo 3 persistent decode が適用されなかった理由を stderr へ出力する |
 | `SHELF_QWEN4_35B_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B（`qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision`）の融合 megakernel 経路全体を無効化する（EXL3-INT8 + BF16 / ROTG4 KV 対応） |
-| `SHELF_QWEN4_35B_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の `Verify` megakernel（BF16 KV は 2～8 行、ROTG4 KV は 2～16 行、TP=1 / TP=2 / EP=2 対応）を無効化する |
-| `SHELF_QWEN4_35B_BATCH_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B のマルチリクエスト `BatchDecode` megakernel（`BF16` / `ROTG4` KV ともに `2 <= M <= 16`、TP=1 / TP=2 / EP=2 対応）を無効化する |
+| `SHELF_QWEN4_35B_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の `Verify` megakernel（`BF16` KV は `2 <= M <= 8`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / EP=2 対応）を無効化する |
+| `SHELF_QWEN4_35B_BATCH_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B のマルチリクエスト `BatchDecode` megakernel（`BF16` KV は `2 <= M <= 16`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / EP=2 対応）を無効化する |
+| `SHELF_HY4_CONT_GRAPH` | `1` | runtime | `0` で Hy4-flash マルチ GPU（`tp_size > 1`）の連続 HIP Graph 用デバイス同期領域確保を無効化する |
 | `SHELF_QWEN4_35B_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると Qwen4-35B-A3B megakernel が適用されなかった理由を stderr へ出力する |
 | `SHELF_GDN_RECURRENCE_EXACT` | `0` | runtime | `0`（既定）で lossy、`1` で exact な GDN recurrence 経路を使う |
 | `SHELF_GDN_PREFILL_CHUNKED` | `1` | runtime | `1`（既定）で lossy GDN prefill を並列 `prep` + 逐次 `scan` の chunked 経路で実行する。`0` で従来の v32 経路へ戻す |
@@ -111,6 +112,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_DFLASH2_DEVICE_TOKEN_BRIDGE` | `1` | runtime | `0` で legacy host token bridge に戻す |
 | `SHELF_DFLASH2_HOST_PROPOSAL_D2H` | `0` | runtime | `1` で proposal を host へ D2H して可視化する（timing 調査用） |
 | `SHELF_DFLASH2_TOPK_REFERENCE` | `0` | runtime | `1` で DFlash2 top-k に参照実装を使う |
+| `SHELF_DFLASH2_RADIX_TOPN` | 自動 | runtime | `0` / `1` で DFlash2 top-n の Radix 経路選択を上書きする |
 | `SHELF_DFLASH2_ATTENTION_REFERENCE` | `0` | runtime | `1` で DFlash2 ring attention に参照実装を使う |
 | `SHELF_DFLASH2_TOKEN_TIMESTAMPS` | 未設定 | server | 指定パスへ DFlash2 トークンごとの到着時刻を記録する |
 | `SHELF_NGRAM_SHARED_CACHE` | `0` | compute / server / runtime | `1` で `--ngram` 有効時に同一バッチャー内のリクエスト横断 L2 サフィックス共有表（8 トークン完全一致・後続 15 トークン保持・ホスト約 26 MiB）を有効にする |
@@ -172,6 +174,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_BATCH_TRACE` | 未設定 | compute | 設定すると step ごとの batch・`arena_used` トレースを stderr へ出力する |
 | `SHELF_BATCH_STEPWALL` | 未設定 | runtime | 設定すると continuous batcher の step 壁時計時間を出力する |
 | `SHELF_GRAPH_DEBUG` | 未設定 | runtime | 設定すると HIP graph の capture / replay 詳細を stderr へ出力する |
+| `SHELF_TP_GRAPH_DEBUG` | 未設定 | runtime | 設定すると TP segment graph / continuous graph の replay 詳細を stderr へ出力する |
 | `SHELF_MEM_DEBUG` | 未設定 | compute | 設定するとメモリ確保・解放の診断ログを出力する |
 | `SHELF_WS_DEBUG` | 未設定 | runtime | 設定すると program workspace 割り当て詳細を出力する |
 | `SHELF_PFXDBG` | 未設定 | runtime | 設定すると prefix cache の検索・保存・復元トレースを出力する |

@@ -12,8 +12,15 @@
 - [prefill-chunk-reference.md](prefill-chunk-reference.md) — prefill chunk の参考測定
 - [exl3-prefill-selection-table.md](exl3-prefill-selection-table.md) — EXL3 dense prefill の kernel 別 share・実効帯域・occupancy・律速分類（`d4fae4a2` 時点の基準スナップショット、TP=1。`4c6effca` 以降の更新は下記参照）
 
-## 直近のマージ済み最適化・実測記録（2026-12-01〜06、R9700 / ROCm 10.2）
+## 直近のマージ済み最適化・実測記録（2026-12-01〜07、R9700 / ROCm 10.2）
 
+- **Qwen4-35B-A3B MoE Grouped Prefill 高再利用タイル化**（`f4574082..6e794d46`）: `rotg4:k4v4` `2Ki Prefill` `6,834.17 → 8,733.38 tok/s`（`+27.8%`）、`16Ki +13.3%`、`128Ki +8.9%`、BF16 参照 KLD `0.027442` → [current.md](current.md)
+- **Qwen4-35B-A3B 長文脈 Prefill（`qsa_sparse` WMMA・単一パス QSA Indexer）**（`08e2a319..153cc1fa`）: `rotg4:k4v4` `128Ki Prefill` `3,966.08 → 6,218.77 tok/s`（`+56.8%`、境界修正後 `5,929.81 tok/s`）、`64Ki +40.2%`、`32Ki +21.4%`、32/32 ID 一致、BF16 参照 KLD `0.027644` → [current.md](current.md)
+- **Qwen4-35B-A3B Verify / BatchDecode Megakernel `M <= 64` 拡張・DFlash2 適応バッチ制御**（`3b22c66f`）: `rotg4:k4v4` TP=1 `MTP K=2 c=16` `398.35 → 505.58 tok/s`（`+26.9%`）・`DFlash2 c=2` `147.38 → 214.47`（`+45.5%`）/ `c=8` `306.19 tok/s`（`+16.6%`）、EP=2 `MTP K=2 c=16` `314.56 → 434.81 tok/s`（`+38.2%`）→ [current.md](current.md)
+- **Qwen3.8-Flash-Next 4 GPU 連続 HIP Graph・語彙 4 分割・`--backbone-tp 2`**（`a74fa003`）: 4× R9700 `rotg4:k4v4` `c=1 ctx=128` `27.67 → 52.25`（p50 `55.33 tok/s`, `2.00x`）、`32K` `23.36 → 41.64`（p50 `43.54`, `1.86x`）、`c=4` `177.79 tok/s`（`+23.1%`）→ [current.md](current.md)
+- **Qwen4-35B-A3B QSA Prefix Cache 確定済みキー直接転送**（`56edf9ae..570a6694`）: 同時 4 要求 VRAM `128K` `0.55 → 0.24 GiB`（`-320 MiB`）、`512K` `1.49 → 0.24 GiB`（`-1,280 MiB`）→ [current.md](current.md)
+- **Qwen4-35B-A3B TP=1 / TP=2 / EP=2 Megakernel 最適化**（`e6088afe`・`501c72c4`）: TP=1 `c=16` `536.47`（`+29.3%`）/ `rotg4 523.46`（`+45.1%`）、TP=2 `c=16` `707.92`（`+61.9%`）、EP=2 `c=1` `133.86`（`3.00x`）/ `c=16` `718.17 tok/s`（`1.83x`）→ [current.md](current.md)
+- **Hy4-Flash・Qwen3.8-Flash-Next 4 GPU 推論高速化**（`8833fad3`）: Hy4 `TP4/EP1` 32K prefill `267.42 → 180.72 s`・decode `+16.6%`、DFly2 `TP2/EP2` `+88.6%`（64/64 ID 一致）→ [current.md](current.md)
 - **Qwen4-35B-A3B 継続バッチ（`BatchDecode`/`Verify` `M <= 16`）・長文脈 `rotg4` QSA 最適化**（`fcbc7698`）: `bf16 NO-MTP c=2` `140.83 → 174.62 tok/s`（`1.24x`）、`rotg4+MTP c=16` `384.60 tok/s`、非 Megakernel `rotg4` 長文 `32K 2.89x / 128K 2.18x`、Megakernel `128K 103.77 tok/s` → [current.md](current.md)
 - **Qwen4-35B-A3B DFlash2（Verify Megakernel `M=8` 直結）+ Hybrid N-gram**（`6c519c6b`）: `--serve-stdio` 定常 `DFlash2 FP8 + adaptive + ngram` `gsm8k 187.1` / `verbatim 309.0`（`rotg4 292.1`）`tok/s` → [current.md](current.md)
 - **Qwen4-35B-A3B `--mtp` Verify Megakernel・既定 `K=2`**（`221af08a`）: `bf16` 単発 `prose_128` `140.46 tok/s`（`1.18x`）、`--serve-stdio c=1/2/4` `162.45 / 214.20 / 280.80 tok/s`、`rotg4` `c=1/2/4` `157.72 / 199.43 / 248.69 tok/s` → [current.md](current.md)
