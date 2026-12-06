@@ -389,8 +389,8 @@ MTP ではさらに draft 数 + 1 以上にする。DFlash2 では prompt 長と
 上限は 8192 行である。行容量を増やすと executor の作業領域が増え、同じ arena を共有する
 KV pool の予算が減る。
 `shelf-bench pp` の既定 chunk は prompt 全体だが、prompt が 8192 を超える場合は
-8192 に分割する。明示指定は prompt 長に切り詰められるが、実際の batch は 8192 行を
-超えられない。pp の executor 行容量は chunk 指定ではなく prompt 長から最大 8192 行で
+8192 に分割する。明示した chunk も残りの prompt 長と executor の行容量を上限とする。
+pp の executor 行容量は chunk 指定ではなく prompt 長から最大 8192 行で
 決まるため、chunk を小さくしても executor の予約量は小さくならない。
 pp は rank 0 の `execution_workspace_bytes`、`rank0_arena_used_bytes`、
 `rank0_arena_committed_bytes` と `kv_reserved_bytes` を表示する。arena の使用量には

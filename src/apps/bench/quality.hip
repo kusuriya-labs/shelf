@@ -1,3 +1,4 @@
+#include "bench_executor_config.h"
 #include "executor_build.h"
 #include "bench_rope.h"
 #include "inkling2.h"
@@ -438,12 +439,10 @@ int run_quality(int argc, char** argv) {
         ceil_div(required_seq_len, static_cast<uint32_t>(opts.page_tokens)) + 1u;
     const uint32_t num_pages = pages_per_sequence * batch_size;
 
-    ::shelf::runtime::ExecutorConfig exec_config;
-    exec_config.max_batch_rows = static_cast<uint32_t>(
-        std::max(opts.prefill_chunk, std::max(2, static_cast<int>(batch_size))));
-    exec_config.max_scheduled_requests = batch_size;
-    exec_config.max_scheduled_output_rows = opts.dump_prefill ? exec_config.max_batch_rows : batch_size;
-    if (rope_profile.has_value()) exec_config.rope_profile = *rope_profile;
+    ::shelf::runtime::ExecutorConfig exec_config =
+        shelf::bench::make_quality_executor_config(
+            static_cast<uint32_t>(opts.prefill_chunk), batch_size, required_seq_len,
+            opts.dump_prefill, rope_profile);
 
     std::unique_ptr<shelf::gpu::GpuMemoryManager> tp_memory;
     std::unique_ptr<::shelf::runtime::TpCoordinator> tp_coord;

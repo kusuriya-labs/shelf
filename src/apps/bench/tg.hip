@@ -1,3 +1,4 @@
+#include "bench_executor_config.h"
 #include "executor_build.h"
 #include "bench_rope.h"
 #include "inkling2.h"
@@ -551,6 +552,32 @@ int run_tg(int argc, char** argv) {
             .greedy = opts.mode == "greedy", .dump = {}, .compare = {}}, *inkling.value());
     }
 
+    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(
+        opts.model_dir, opts.rope_factor);
+    if (!rope_profile_result.ok()) {
+        fprintf(stderr, "rope profile: %s\n", rope_profile_result.status().message().c_str());
+        return 1;
+    }
+    const auto& rope_profile = rope_profile_result.value();
+    auto config_result = shelf::bench::make_tg_executor_config(
+        opts.prefill_chunk, opts.tokens, opts.warmup, opts.context, opts.decode_backend, rope_profile);
+    if (!config_result.ok()) {
+        fprintf(stderr, "%s\n", config_result.status().message().c_str());
+        return 2;
+    }
+    auto exec_config = config_result.release();
+    const uint32_t required_seq_len = exec_config.max_context_tokens;
+    const uint32_t num_pages =
+        ceil_div(required_seq_len, static_cast<uint32_t>(opts.page_tokens)) + 1u;
+    if (rope_profile.has_value()) {
+        const shelf::Status rope_status = shelf::bench::check_bench_rope_len(
+            *rope_profile, opts.rope_factor, required_seq_len);
+        if (!rope_status.ok()) {
+            fprintf(stderr, "%s\n", rope_status.message().c_str());
+            return 1;
+        }
+    }
+
     roctx_pause();
 
     hipError_t hip_err = hipSetDevice(opts.devices[0]);
@@ -579,37 +606,6 @@ int run_tg(int argc, char** argv) {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);
     }
 
-    const uint32_t required_seq_len =
-        static_cast<uint32_t>(opts.context)
-        + static_cast<uint32_t>(opts.warmup)
-        + static_cast<uint32_t>(opts.tokens)
-        + 1u;
-    const uint32_t num_pages =
-        ceil_div(required_seq_len, static_cast<uint32_t>(opts.page_tokens)) + 1;
-
-    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(
-        opts.model_dir, opts.rope_factor);
-    if (!rope_profile_result.ok()) {
-        fprintf(stderr, "rope profile: %s\n", rope_profile_result.status().message().c_str());
-        return 1;
-    }
-    const auto& rope_profile = rope_profile_result.value();
-    if (rope_profile.has_value()) {
-        const shelf::Status rope_status = shelf::bench::check_bench_rope_len(
-            *rope_profile, opts.rope_factor, required_seq_len);
-        if (!rope_status.ok()) {
-            fprintf(stderr, "%s\n", rope_status.message().c_str());
-            return 1;
-        }
-    }
-
-    ::shelf::runtime::ExecutorConfig exec_config;
-    exec_config.max_batch_rows =
-        std::max(opts.prefill_chunk, opts.tokens + opts.warmup + 16);
-    exec_config.max_scheduled_requests = 1;
-    exec_config.max_context_tokens = required_seq_len;
-    exec_config.backend = opts.decode_backend;
-    if (rope_profile.has_value()) exec_config.rope_profile = *rope_profile;
     {
         shelf::runtime::LoopGateMode gate_mode = shelf::runtime::LoopGateMode::Think;
         (void)shelf::runtime::parse_loop_gate_mode(opts.loop_gate, gate_mode);

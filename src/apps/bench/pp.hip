@@ -1,4 +1,5 @@
 
+#include "bench_executor_config.h"
 #include "executor_build.h"
 #include "bench_rope.h"
 #include "inkling2.h"
@@ -384,7 +385,7 @@ void roctx_pause() {
 }
 
 uint32_t ceil_div(uint32_t a, uint32_t b) {
-    return (a + b - 1) / b;
+    return a / b + (a % b != 0u);
 }
 
 uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc) {
@@ -509,9 +510,9 @@ int run_pp(int argc, char** argv) {
     const uint32_t prompt_tokens = static_cast<uint32_t>(opts.prompt_tokens);
     const uint32_t exec_max_tokens =
         std::min(std::max(prompt_tokens, 16u), prefill_row_limit);
-    if (opts.prefill_chunk == 0 && prompt_tokens > prefill_row_limit) {
-        opts.prefill_chunk = static_cast<int>(prefill_row_limit);
-    }
+    const uint32_t chunk = opts.prefill_chunk > 0
+        ? std::min(static_cast<uint32_t>(opts.prefill_chunk), exec_max_tokens)
+        : exec_max_tokens;
 
     hipStream_t stream = nullptr;
     std::unique_ptr<shelf::gpu::GpuMemoryManager> tp_memory;
@@ -591,12 +592,9 @@ int run_pp(int argc, char** argv) {
         }
         tp1_kv_pool.emplace(kv_pool_result.release());
 
-        ::shelf::runtime::ExecutorConfig exec_config;
-        exec_config.max_batch_rows = exec_max_tokens;
-        exec_config.max_scheduled_requests = 1;
-        exec_config.max_context_tokens = required_seq_len;
-        exec_config.backend = opts.decode_backend;
-        if (rope_profile.has_value()) exec_config.rope_profile = *rope_profile;
+        ::shelf::runtime::ExecutorConfig exec_config =
+            shelf::bench::make_pp_executor_config(
+                exec_max_tokens, required_seq_len, opts.decode_backend, rope_profile);
 
         auto exec_result = shelf_bench::build_executor(*tp1_loaded, 
             *tp1_seq_pool, *tp1_rec_pool, *tp1_kv_pool, *tp1_arena, exec_config);
@@ -667,9 +665,7 @@ int run_pp(int argc, char** argv) {
         fprintf(stderr, "hipHostAlloc failed: %s\n", hipGetErrorString(hip_err));
         return 1;
     }
-    for (int i = 0; i < static_cast<int>(required_seq_len); ++i) {
-        prompt_tokens_host[i] = token_id;
-    }
+    std::fill_n(prompt_tokens_host, required_seq_len, token_id);
     if (!opts.tokens_file.empty()) {
         const std::vector<int32_t> corpus = read_token_corpus(opts.tokens_file);
         if (corpus.empty()) {
@@ -803,10 +799,6 @@ int run_pp(int argc, char** argv) {
         }
 
         const uint32_t total_tokens = static_cast<uint32_t>(opts.prompt_tokens);
-        const uint32_t chunk = (opts.prefill_chunk > 0)
-            ? std::min<uint32_t>(static_cast<uint32_t>(opts.prefill_chunk), total_tokens)
-            : total_tokens;
-
         hip_err = hipStreamSynchronize(stream);
         if (hip_err != hipSuccess) {
             fprintf(stderr, "run %d setup sync failed: %s\n", run, hipGetErrorString(hip_err));

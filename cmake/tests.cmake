@@ -245,6 +245,8 @@ shelf_add_test(NAME test_family_definition_contract SOURCE unit/test_family_defi
 shelf_add_test(NAME test_qwen4_definition_contract SOURCE unit/test_qwen4_definition_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_qwen35_runtime shelf_qwen_hybrid shelf_runtime shelf_inference_state shelf_inference_execution shelf_kernels_optimized shelf_weights shelf_io shelf_quant_bundle shelf_gpu)
 shelf_add_test(NAME test_quality_metrics SOURCE unit/test_quality_metrics.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 target_include_directories(test_quality_metrics PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
+shelf_add_test(NAME test_bench_executor_config SOURCE unit/test_bench_executor_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_qwen35_runtime)
+target_include_directories(test_bench_executor_config PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
 shelf_add_test(NAME test_qwen35_config_tie SOURCE unit/test_qwen35_config_tie.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_moe_config SOURCE unit/test_moe_config.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_plamo3_lowering SOURCE unit/test_plamo3_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)

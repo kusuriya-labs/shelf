@@ -47,6 +47,11 @@ detail and is not a `--variant` value.
 各サブコマンドの全 option は `shelf-bench <sub> --help` を参照。
 ベンチマーク実行時は同一 GPU 上で他プロセスと競合しないよう `flock /tmp/r9700.lock` 等の排他ロックを使用する。測定原則は [../perf/methodology.md](../perf/methodology.md)、関連する環境変数の一覧は [env_vars.md](env_vars.md) を参照。
 
+## batch
+
+`--prefix-tokens`、`--suffix-tokens`、`--max-new-tokens` の合計が 1 リクエストの最大長になる。
+Qwen の RoPE 設定はモデルから自動で読み取り、この合計が RoPE の上限と等しい場合も実行できる。
+
 ## Inkling-2-Mini
 
 配布チェックポイントを `--model-dir` に指定すると、`pp`、`tg`、`quality` は単一 GPU・単一シーケンス・BF16 KV の Inkling 専用経路を使う。`--tokens-file` は PSKLDTOK または空白区切りの ID ファイルを受け付ける。
@@ -217,6 +222,8 @@ N が 2 以上の場合は単一 GPU のみ対応する。
 `--model-dir` は dense / grouped expert（MoE）/ Qwen4Exp のいずれでもよく、
 `--tensor-parallel 1 / 2 / 4` が使える。Qwen3.8-Flash-Next を 4 GPU で比較する場合は `--expert-parallel 4 --device 0,1,2,3` を指定し、
 `--backbone-tp 1` で backbone を複製、`--backbone-tp 2` でペア内分割する。
+
+Qwen4 の QSA が使うブロックマスクは、採点の開始位置と採点する位置数の合計に合わせて確保する。
 
 corpus は `vendor/BetterBench/corpus/v1` から生成する（token corpus は commit しない）。
 

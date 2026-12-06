@@ -1,3 +1,4 @@
+#include "bench_executor_config.h"
 #include "executor_build.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -69,7 +71,8 @@ bool parse_int(const char* s, int& out) {
     if (s == nullptr || *s == '\0') return false;
     char* end = nullptr;
     long v = std::strtol(s, &end, 10);
-    if (end == s || *end != '\0') return false;
+    if (end == s || *end != '\0' || v < std::numeric_limits<int>::min() ||
+        v > std::numeric_limits<int>::max()) return false;
     out = static_cast<int>(v);
     return true;
 }
@@ -118,6 +121,8 @@ bool parse_args(int argc, char** argv, BatchOptions& o) {
         else { std::fprintf(stderr, "unknown argument: %s\n", a.c_str()); return false; }
     }
     if (o.model_dir.empty() || o.prefix_tokens <= 0 || o.suffix_tokens <= 0) return false;
+    if (o.page_tokens <= 0 || o.max_new_tokens < 0 || o.max_sched_tokens < 0 ||
+        o.warmup < 0 || o.requests < 0) return false;
     if (o.devices.size() != static_cast<size_t>(o.tp)) {
         std::fprintf(stderr, "--device expects %d entries for --tensor-parallel %d, got %zu\n",
                      o.tp, o.tp, o.devices.size());
@@ -180,10 +185,11 @@ RunResult run_pass(::shelf::runtime::Executor& executor,
         if (!drain()) return out;
     }
 
-    for (int r = 0; r < opts.warmup + opts.requests; ++r) {
+    const int64_t total_requests = static_cast<int64_t>(opts.warmup) + opts.requests;
+    for (int64_t r = 0; r < total_requests; ++r) {
         std::vector<int32_t> prompt = prefix;
         prompt.reserve(prefix.size() + static_cast<std::size_t>(opts.suffix_tokens));
-        const int suffix_base = opts.same_suffix ? 0 : r * 7;
+        const int64_t suffix_base = opts.same_suffix ? 0 : r * 7;
         for (int s = 0; s < opts.suffix_tokens; ++s) {
             prompt.push_back(static_cast<int32_t>(100 + (suffix_base + s) % 1000));
         }
@@ -219,6 +225,26 @@ int run_batch(int argc, char** argv) {
         return 2;
     }
 
+    const uint32_t sched_tokens = opts.max_sched_tokens > 0
+        ? static_cast<uint32_t>(opts.max_sched_tokens)
+        : static_cast<uint32_t>(opts.prefix_tokens);
+
+    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(opts.model_dir, "auto");
+    if (!rope_profile_result.ok()) {
+        std::fprintf(stderr, "rope profile: %s\n", rope_profile_result.status().message().c_str());
+        return 1;
+    }
+    const auto& rope_profile = rope_profile_result.value();
+    auto config_result = shelf::bench::make_batch_executor_config(
+        sched_tokens, opts.prefix_tokens, opts.suffix_tokens, opts.max_new_tokens, rope_profile);
+    if (!config_result.ok()) {
+        std::fprintf(stderr, "%s\n", config_result.status().message().c_str());
+        return 2;
+    }
+    const auto exec_config = config_result.release();
+    const uint32_t seq_len = exec_config.max_context_tokens;
+    const uint32_t num_pages = ceil_div(seq_len, static_cast<uint32_t>(opts.page_tokens)) + 2u;
+
     if (hipSetDevice(opts.devices[0]) != hipSuccess) return 1;
 
     std::size_t arena_bytes = 0;
@@ -240,17 +266,6 @@ int run_batch(int argc, char** argv) {
     } else {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);
     }
-
-    const uint32_t seq_len = static_cast<uint32_t>(opts.prefix_tokens + opts.suffix_tokens +
-                                                   opts.max_new_tokens + 8);
-    const uint32_t num_pages = ceil_div(seq_len, static_cast<uint32_t>(opts.page_tokens)) + 2;
-    const uint32_t sched_tokens = opts.max_sched_tokens > 0
-        ? static_cast<uint32_t>(opts.max_sched_tokens)
-        : static_cast<uint32_t>(opts.prefix_tokens);
-
-    ::shelf::runtime::ExecutorConfig exec_config;
-    exec_config.max_batch_rows = sched_tokens;
-    exec_config.max_scheduled_requests = 1;
 
     hipStream_t stream = nullptr;
     shelf::qwen_hybrid::QwenHybridConfig tc;
@@ -335,6 +350,7 @@ int run_batch(int argc, char** argv) {
         tp_cfg.max_seq_len = seq_len;
         tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
         tp_cfg.kv_cache_dtype = shelf::kernel::KVCacheDType::BF16;
+        if (rope_profile.has_value()) tp_cfg.rope_profile = *rope_profile;
         auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
         if (!memory_result.ok()) {
             fprintf(stderr, "GpuMemoryManager::create failed: %s\n",
