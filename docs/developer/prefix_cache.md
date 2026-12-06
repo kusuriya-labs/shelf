@@ -52,7 +52,7 @@ store は `PagedKVPool` の物理 page を refcount 付きで共有し、shadow 
 
 ## checkpoint store
 
-KV 以外の running state は family 固有の adapter（`Qwen35PrefixState`）が管理する。
+KV 以外の running state は `FamilyPrefixState`が管理する。
 
 - 対象は GDN state と DFlash2 drafter ring（Qwen3.5 / 3.8）、および GDN state、
   QSA key state、PLE conv state（Qwen4Exp）。PLE の n-gram history は state では
@@ -64,10 +64,16 @@ KV 以外の running state は family 固有の adapter（`Qwen35PrefixState`）
   GDN conv history / recurrent state + QSA state + PLE conv state + ring である。
   TP でも各 rank の shard をまとめて 1 slot に入る。
 - save は active slot から checkpoint slot への D2H copy、restore は H2D copy である。
-- VRAM に残るのは rolling capture 用の shadow state だけである。slot 数は
-  `--max-concurrent-requests`（slot strategy では 0）で、decode 中に page 境界を
-  通過した時点の state を D2D copy で保持する。出力末尾の save はこの shadow から
-  checkpoint slot へ copy する。1 request が decode 中に 1 slot を占有する。
+- rolling capture は GDN、PLE、QSA の部分ブロック（`partial`）とカウンタを
+  ページ境界で GPU 上に退避する。通常の decode と prefill のインライン capture は
+  同じ状態を保存する。capture slot 数は `--max-concurrent-requests`（slot 方式では 0）である。
+- QSA の確定済みキー（`pooled`）は各 rank の active slot に追記する。checkpoint を
+  保存するときは、同じ要求がその slot を所有している間に、各層の先頭から
+  `min(max_blocks, boundary / compress_ratio)` ブロックを rank の stream でホストに転送する。
+  除算は切り捨てで、端数は境界時点の部分ブロックとカウンタから再開する。
+  投機検証で棄却された行は確定済みの境界より後ろにあり、再実行で上書きできる。
+- 復元は保存位置までのブロックだけを同じ層間隔で GPU に戻す。
+  ホスト上の各層は `max_blocks` 分の固定長で、KV tier への書き出し時は未使用の末尾をゼロにする。
 - entry 用 checkpoint slot が不足すると、LRU entry を evict して slot を回収する。
 
 arena の予約に入るのは capture slot 分だけであり、checkpoint 本体は host memory を

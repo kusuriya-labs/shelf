@@ -567,24 +567,13 @@ static Status capture_stateful_op_layer(
                 ::shelf::runtime::PrimitiveStateKind::QSA_KEY_STATE);
             const auto& src_qsa = ctx.model_state.qsa;
             const auto& dst_qsa = ctx.prefix_capture_qsa;
-            if (state_index == UINT32_MAX || src_qsa.pooled_base == nullptr ||
-                dst_qsa.pooled_base == nullptr || src_slot >= src_qsa.max_sequences ||
-                dst_slot >= dst_qsa.max_sequences || state_index >= src_qsa.num_qsa_states) {
+            if (src_qsa.partial_base == nullptr || dst_qsa.partial_base == nullptr ||
+                src_qsa.pool_count_base == nullptr || dst_qsa.pool_count_base == nullptr ||
+                src_slot >= src_qsa.max_sequences || dst_slot >= dst_qsa.max_sequences ||
+                state_index >= src_qsa.num_qsa_states || state_index >= dst_qsa.num_qsa_states) {
                 return Status::invalid_state("prefix capture qsa state unavailable",
                                              __FILE__, __LINE__);
             }
-            const std::size_t pooled_bytes =
-                static_cast<std::size_t>(src_qsa.max_blocks) * src_qsa.head_dim *
-                sizeof(shelf::bf16_t);
-            const auto* pooled_src = src_qsa.pooled_base +
-                static_cast<uint64_t>(src_slot) * src_qsa.pooled_slot_stride +
-                static_cast<uint64_t>(state_index) * src_qsa.pooled_layer_stride;
-            auto* pooled_dst = dst_qsa.pooled_base +
-                static_cast<uint64_t>(dst_slot) * dst_qsa.pooled_slot_stride +
-                static_cast<uint64_t>(state_index) * dst_qsa.pooled_layer_stride;
-            Status st = copy_device_slice(pooled_dst, pooled_src, pooled_bytes, stream,
-                                          "prefix capture qsa pooled");
-            if (!st.ok()) return st;
             const std::size_t partial_bytes =
                 static_cast<std::size_t>(src_qsa.compress_ratio) * src_qsa.head_dim *
                 sizeof(shelf::bf16_t);
@@ -594,7 +583,7 @@ static Status capture_stateful_op_layer(
             auto* partial_dst = dst_qsa.partial_base +
                 static_cast<uint64_t>(dst_slot) * dst_qsa.partial_slot_stride +
                 static_cast<uint64_t>(state_index) * dst_qsa.partial_layer_stride;
-            st = copy_device_slice(partial_dst, partial_src, partial_bytes, stream,
+            Status st = copy_device_slice(partial_dst, partial_src, partial_bytes, stream,
                                    "prefix capture qsa partial");
             if (!st.ok()) return st;
             const std::size_t count_bytes = 2u * sizeof(uint32_t);

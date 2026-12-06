@@ -69,15 +69,19 @@ struct QsaKeyStatePoolBytes {
 
 inline constexpr std::size_t kQsaKeyStatePoolAlignment = 256u;
 
-QsaKeyStatePoolBytes qsa_key_state_pool_bytes(uint32_t max_sequences,
-                                              const QsaKeyStatePoolLayout& layout) noexcept;
+enum class QsaPoolStorage { Active, PrefixCapture };
+
+QsaKeyStatePoolBytes qsa_key_state_pool_bytes(
+    uint32_t max_sequences, const QsaKeyStatePoolLayout& layout,
+    QsaPoolStorage storage = QsaPoolStorage::Active) noexcept;
 
 class QsaKeyStatePool {
  public:
     static Result<QsaKeyStatePool> create(
         gpu::GpuArena& arena,
         uint32_t max_sequences,
-        const QsaKeyStatePoolLayout& layout);
+        const QsaKeyStatePoolLayout& layout,
+        QsaPoolStorage storage = QsaPoolStorage::Active);
 
     Status initialize(SequenceSlotId slot, hipStream_t stream);
     Status reset(SequenceSlotId slot, hipStream_t stream);
@@ -96,7 +100,7 @@ class QsaKeyStatePool {
 
     QsaKeyStatePoolDeviceView device_view() const noexcept {
         return QsaKeyStatePoolDeviceView{
-            .pooled_base = pooled_memory_.data<bf16_t>(),
+            .pooled_base = pooled_memory_.ndim() ? pooled_memory_.data<bf16_t>() : nullptr,
             .partial_base = partial_memory_.data<bf16_t>(),
             .pool_count_base = count_memory_.data<uint32_t>(),
             .partial_count_base = count_memory_.data<uint32_t>() + 1u,

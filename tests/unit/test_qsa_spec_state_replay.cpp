@@ -407,7 +407,23 @@ int main() {
                                                kCompress * kHeadDim);
             for (std::size_t i = 0; i < pattern.size(); ++i)
                 pattern[i].data = static_cast<std::uint16_t>(i & 0x3FFFu);
-            const std::uint32_t counts[2] = {3u, 2u};
+            check(pool.reset(0u, nullptr).ok(), "reset verify slot");
+            shelf::runtime::DeviceRequestDescriptor verify{};
+            verify.request_handle.slot = 0u;
+            verify.row_count = kRows;
+            check(hipMemcpy(d_request, &verify, sizeof(verify), hipMemcpyHostToDevice) == hipSuccess,
+                  "set verify descriptor");
+            auto args = base_args();
+            args.raw_keys = d_raw;
+            args.positions = d_positions;
+            args.requests = d_request;
+            args.num_requests = 1u;
+            args.actual_rows = kRows;
+            check(shelf::kernel::launch_qsa_key_cache_batch(args, nullptr) == hipSuccess,
+                  "complete two blocks during verify");
+            read_state(pool, 0u, replay_pooled, replay_partial, replay_pool, replay_partial_count);
+            check(replay_pool == 2u && replay_partial_count == 0u, "verify block counts");
+            const std::uint32_t counts[2] = {1u, 2u};
             const std::uint32_t row = 2u;
             check(hipMemcpy(history.qsa.partial + static_cast<std::size_t>(row) * kCompress *
                                                      kHeadDim,
@@ -427,7 +443,7 @@ int main() {
             std::uint32_t restored_pool = 0u, restored_partial_count = 0u;
             read_state(pool, 0u, restored_pooled, restored_partial, restored_pool,
                        restored_partial_count);
-            check(restored_pool == 3u && restored_partial_count == 2u,
+            check(restored_pool == 1u && restored_partial_count == 2u,
                   "restore reproduces the counts");
             check(std::memcmp(restored_partial.data(),
                               pattern.data() + static_cast<std::size_t>(row) * kCompress *
@@ -435,6 +451,22 @@ int main() {
                               static_cast<std::size_t>(kCompress) * kHeadDim *
                                   sizeof(shelf::bf16_t)) == 0,
                   "restore reproduces the partial block");
+            args.raw_keys = d_journal;
+            args.positions = d_selected_positions;
+            args.raw_row_map = d_row_map;
+            args.requests = nullptr;
+            args.replay_slot = 0u;
+            args.replay_rows = 3u;
+            args.actual_rows = 3u;
+            check(shelf::kernel::launch_qsa_key_cache_batch(args, nullptr) == hipSuccess,
+                  "replay past the committed prefix");
+            read_state(pool, 0u, restored_pooled, restored_partial, restored_pool,
+                       restored_partial_count);
+            const auto block_bytes = kHeadDim * sizeof(shelf::bf16_t);
+            check(restored_pool == 2u && restored_partial_count == 1u &&
+                  std::memcmp(restored_pooled.data(), replay_pooled.data(), block_bytes) == 0 &&
+                  std::memcmp(restored_pooled.data() + kHeadDim, replay_pooled.data() + kHeadDim,
+                              block_bytes) != 0, "replay overwrites only the rejected block");
             check(!shelf::state::restore_spec_state(
                        shelf::state::SpecStatePools{&pool, nullptr}, 0u, history,
                        kHistoryRows, nullptr).ok(),

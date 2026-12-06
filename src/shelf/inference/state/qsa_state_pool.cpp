@@ -25,12 +25,13 @@ std::size_t count_slot_elems(const QsaKeyStatePoolLayout& layout) {
 
 }  // namespace
 
-QsaKeyStatePoolBytes qsa_key_state_pool_bytes(uint32_t max_sequences,
-                                              const QsaKeyStatePoolLayout& layout) noexcept {
+QsaKeyStatePoolBytes qsa_key_state_pool_bytes(
+    uint32_t max_sequences, const QsaKeyStatePoolLayout& layout, QsaPoolStorage storage) noexcept {
     const std::size_t slots = static_cast<std::size_t>(max_sequences);
     return QsaKeyStatePoolBytes{
-        .pooled = ::shelf::gpu::align_up(slots * pooled_slot_elems(layout) * sizeof(bf16_t),
-                                         kQsaKeyStatePoolAlignment),
+        .pooled = storage == QsaPoolStorage::PrefixCapture ? 0u :
+            ::shelf::gpu::align_up(slots * pooled_slot_elems(layout) * sizeof(bf16_t),
+                                   kQsaKeyStatePoolAlignment),
         .partial =
             ::shelf::gpu::align_up(slots * partial_slot_elems(layout) * sizeof(bf16_t),
                                    kQsaKeyStatePoolAlignment),
@@ -108,7 +109,7 @@ Status restore_qsa_spec_state(
 Result<QsaKeyStatePool> QsaKeyStatePool::create(
     gpu::GpuArena& arena,
     uint32_t max_sequences,
-    const QsaKeyStatePoolLayout& layout) {
+    const QsaKeyStatePoolLayout& layout, QsaPoolStorage storage) {
     if (max_sequences == 0u) {
         return Status::invalid_argument("max_sequences must be > 0", __FILE__, __LINE__);
     }
@@ -124,33 +125,35 @@ Result<QsaKeyStatePool> QsaKeyStatePool::create(
     pool.layout_ = layout;
     pool.used_count_ = 0u;
 
-    const auto pool_bytes = qsa_key_state_pool_bytes(max_sequences, layout);
+    const auto pool_bytes = qsa_key_state_pool_bytes(max_sequences, layout, storage);
     const std::size_t pooled_bytes = pool_bytes.pooled;
     const std::size_t partial_bytes = pool_bytes.partial;
     const std::size_t count_bytes = pool_bytes.counts;
 
-    auto pooled_alloc = arena.allocate_aligned(pooled_bytes, kQsaKeyStatePoolAlignment);
-    if (!pooled_alloc.ok()) return pooled_alloc.status();
+    if (pooled_bytes != 0u) {
+        auto pooled_alloc = arena.allocate_aligned(pooled_bytes, kQsaKeyStatePoolAlignment);
+        if (!pooled_alloc.ok()) return pooled_alloc.status();
+        std::size_t pooled_shape[4] = {
+            static_cast<std::size_t>(max_sequences),
+            layout.num_qsa_states,
+            layout.max_blocks,
+            layout.head_dim,
+        };
+        std::size_t pooled_strides[4] = {
+            pooled_slot_elems(layout),
+            static_cast<std::size_t>(layout.max_blocks) * layout.head_dim,
+            layout.head_dim,
+            1,
+        };
+        auto pooled = gpu::Tensor::create<bf16_t>(pooled_alloc.value(), pooled_shape, 4,
+                                                  pooled_strides);
+        if (!pooled.ok()) return pooled.status();
+        pool.pooled_memory_ = pooled.value();
+    }
     auto partial_alloc = arena.allocate_aligned(partial_bytes, kQsaKeyStatePoolAlignment);
     if (!partial_alloc.ok()) return partial_alloc.status();
     auto count_alloc = arena.allocate_aligned(count_bytes, kQsaKeyStatePoolAlignment);
     if (!count_alloc.ok()) return count_alloc.status();
-
-    std::size_t pooled_shape[4] = {
-        static_cast<std::size_t>(max_sequences),
-        layout.num_qsa_states,
-        layout.max_blocks,
-        layout.head_dim,
-    };
-    std::size_t pooled_strides[4] = {
-        pooled_slot_elems(layout),
-        static_cast<std::size_t>(layout.max_blocks) * layout.head_dim,
-        layout.head_dim,
-        1,
-    };
-    auto pooled = gpu::Tensor::create<bf16_t>(pooled_alloc.value(), pooled_shape, 4,
-                                              pooled_strides);
-    if (!pooled.ok()) return pooled.status();
 
     std::size_t partial_shape[4] = {
         static_cast<std::size_t>(max_sequences),
@@ -182,7 +185,6 @@ Result<QsaKeyStatePool> QsaKeyStatePool::create(
                                                 count_strides);
     if (!counts.ok()) return counts.status();
 
-    pool.pooled_memory_ = pooled.value();
     pool.partial_memory_ = partial.value();
     pool.count_memory_ = counts.value();
     pool.reserved_bytes_ = pooled_bytes + partial_bytes + count_bytes;
@@ -209,21 +211,23 @@ Status QsaKeyStatePool::reset(SequenceSlotId slot, hipStream_t stream) {
         return Status::out_of_range("slot out of range", __FILE__, __LINE__);
     }
     // reset is also the body of initialize, so it clears the slot directly.
-    bf16_t* pooled =
-        pooled_memory_.data<bf16_t>() + static_cast<std::size_t>(slot) *
-                                            pooled_slot_elems(layout_);
-    const std::size_t pooled_bytes = pooled_slot_elems(layout_) * sizeof(bf16_t);
-    hipError_t err = hipMemsetAsync(pooled, 0, pooled_bytes, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("reset pooled keys", hipGetErrorString(err), __FILE__,
-                                 __LINE__);
+    if (pooled_memory_.ndim() != 0u) {
+        bf16_t* pooled =
+            pooled_memory_.data<bf16_t>() + static_cast<std::size_t>(slot) *
+                                                pooled_slot_elems(layout_);
+        const std::size_t pooled_bytes = pooled_slot_elems(layout_) * sizeof(bf16_t);
+        hipError_t err = hipMemsetAsync(pooled, 0, pooled_bytes, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("reset pooled keys", hipGetErrorString(err), __FILE__,
+                                     __LINE__);
+        }
     }
 
     bf16_t* partial =
         partial_memory_.data<bf16_t>() + static_cast<std::size_t>(slot) *
                                              partial_slot_elems(layout_);
     const std::size_t partial_bytes = partial_slot_elems(layout_) * sizeof(bf16_t);
-    err = hipMemsetAsync(partial, 0, partial_bytes, stream);
+    hipError_t err = hipMemsetAsync(partial, 0, partial_bytes, stream);
     if (err != hipSuccess) {
         return Status::hip_error("reset partial keys", hipGetErrorString(err), __FILE__,
                                  __LINE__);
@@ -272,17 +276,22 @@ Status QsaKeyStatePool::copy_slot_from(SequenceSlotId dst_slot,
                                         __LINE__);
     }
 
-    const std::size_t pooled_elems = pooled_slot_elems(layout_);
-    bf16_t* dst_pooled = pooled_memory_.data<bf16_t>() +
-                         static_cast<std::size_t>(dst_slot) * pooled_elems;
-    const bf16_t* src_pooled = src.pooled_memory_.data<bf16_t>() +
-                               static_cast<std::size_t>(src_slot) * pooled_elems;
-    hipError_t err = hipMemcpyAsync(dst_pooled, src_pooled,
-                                    pooled_elems * sizeof(bf16_t),
-                                    hipMemcpyDeviceToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("copy_slot_from pooled", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
+    if (pooled_memory_.ndim() != 0u) {
+        if (src.pooled_memory_.ndim() == 0u) {
+            return Status::invalid_argument("QSA source has no pooled keys", __FILE__, __LINE__);
+        }
+        const std::size_t pooled_elems = pooled_slot_elems(layout_);
+        bf16_t* dst_pooled = pooled_memory_.data<bf16_t>() +
+                             static_cast<std::size_t>(dst_slot) * pooled_elems;
+        const bf16_t* src_pooled = src.pooled_memory_.data<bf16_t>() +
+                                   static_cast<std::size_t>(src_slot) * pooled_elems;
+        hipError_t err = hipMemcpyAsync(dst_pooled, src_pooled,
+                                        pooled_elems * sizeof(bf16_t),
+                                        hipMemcpyDeviceToDevice, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("copy_slot_from pooled", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
     }
 
     const std::size_t partial_elems = partial_slot_elems(layout_);
@@ -290,9 +299,8 @@ Status QsaKeyStatePool::copy_slot_from(SequenceSlotId dst_slot,
                           static_cast<std::size_t>(dst_slot) * partial_elems;
     const bf16_t* src_partial = src.partial_memory_.data<bf16_t>() +
                                 static_cast<std::size_t>(src_slot) * partial_elems;
-    err = hipMemcpyAsync(dst_partial, src_partial,
-                         partial_elems * sizeof(bf16_t), hipMemcpyDeviceToDevice,
-                         stream);
+    hipError_t err = hipMemcpyAsync(dst_partial, src_partial, partial_elems * sizeof(bf16_t),
+                                    hipMemcpyDeviceToDevice, stream);
     if (err != hipSuccess) {
         return Status::hip_error("copy_slot_from partial", hipGetErrorString(err),
                                  __FILE__, __LINE__);
@@ -318,18 +326,21 @@ QsaKeyState QsaKeyStatePool::qsa_state(SequenceSlotId slot,
         return QsaKeyState{};
     }
 
-    const std::size_t pooled_offset =
-        static_cast<std::size_t>(slot) * pooled_slot_elems(layout_) +
-        static_cast<std::size_t>(state_index) * layout_.max_blocks * layout_.head_dim;
-    std::size_t pooled_shape[2] = {layout_.max_blocks, layout_.head_dim};
-    std::size_t pooled_strides[2] = {layout_.head_dim, 1};
-    gpu::DeviceAllocationView pooled_view = gpu::GpuArena::make_view(
-        reinterpret_cast<std::byte*>(pooled_memory_.data<bf16_t>() + pooled_offset),
-        static_cast<std::size_t>(layout_.max_blocks) * layout_.head_dim * sizeof(bf16_t),
-        device_);
-    auto pooled = gpu::Tensor::create<bf16_t>(pooled_view, pooled_shape, 2, pooled_strides);
-    assert(pooled.ok());
-    (void)pooled;
+    gpu::Tensor pooled_tensor;
+    if (pooled_memory_.ndim() != 0u) {
+        const std::size_t pooled_offset =
+            static_cast<std::size_t>(slot) * pooled_slot_elems(layout_) +
+            static_cast<std::size_t>(state_index) * layout_.max_blocks * layout_.head_dim;
+        std::size_t pooled_shape[2] = {layout_.max_blocks, layout_.head_dim};
+        std::size_t pooled_strides[2] = {layout_.head_dim, 1};
+        gpu::DeviceAllocationView pooled_view = gpu::GpuArena::make_view(
+            reinterpret_cast<std::byte*>(pooled_memory_.data<bf16_t>() + pooled_offset),
+            static_cast<std::size_t>(layout_.max_blocks) * layout_.head_dim * sizeof(bf16_t),
+            device_);
+        auto pooled = gpu::Tensor::create<bf16_t>(pooled_view, pooled_shape, 2, pooled_strides);
+        assert(pooled.ok());
+        pooled_tensor = pooled.value();
+    }
 
     const std::size_t partial_offset =
         static_cast<std::size_t>(slot) * partial_slot_elems(layout_) +
@@ -367,7 +378,7 @@ QsaKeyState QsaKeyStatePool::qsa_state(SequenceSlotId slot,
     (void)partial_count;
 
     return QsaKeyState{
-        .pooled = pooled.value(),
+        .pooled = pooled_tensor,
         .partial = partial.value(),
         .pool_count = pool_count.value(),
         .partial_count = partial_count.value(),

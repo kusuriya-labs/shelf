@@ -92,6 +92,21 @@ BF16 KV の継続バッチでは、4 種類の 256 トークン入力を 4 回�
 
 同じ入力で ROTG4 K4V4 の MTP を比較した場合、通常生成との先頭一致は TP=2 で 12/32、EP=2 で 32/32 だった。候補を 1 行ずつ検証する設定は [複数 GPU の使い方](../user/multi-gpu.md) を参照。
 
+## Qwen4-35B-A3B の QSA prefix cache 容量
+
+R9700 1 枚、ROCm 10.2、Release、HIP Graph 有効。Qwen4-35B-A3B EXL3-INT8 4 bpw を
+`--serve-stdio --max-concurrent-requests 4 --max-num-batched-tokens 2048 --kv-cache-dtype rotg4:k4v4 --prefix-cache 1`
+で起動したときの `MEMORY_PLAN` の表示値。KV 予算のトークン数は全要求の合計である。
+
+| 最大系列長 | Prefix cache VRAM（変更前 → 変更後） | 削減した QSA 領域 | KV 予算（変更前 → 変更後） |
+| ---: | ---: | ---: | ---: |
+| 131,072 | 0.55 → 0.24 GiB | 320 MiB | 2,406,384 → 2,468,064 トークン |
+| 524,288 | 1.49 → 0.24 GiB | 1,280 MiB | 2,036,240 → 2,282,960 トークン |
+
+1,920 トークンで確定する QSA キーは 10 層 × 480 ブロック × 128 要素 × 2 バイトで、
+保存・復元でそれぞれ 1.17 MiB を転送する。ホストの checkpoint 容量は最大系列長で決まる。
+[境界状態の保存と復元](../developer/prefix_cache.md#checkpoint-store)
+
 ## Qwen4-35B-A3B の TP=2（2 枚の R9700）
 
 Qwen4-35B-A3B EXL3-INT8 4 bpw を、同じ PCIe スイッチに接続した Radeon AI PRO R9700 2 枚で計測した。ROCm 10.2、Release、HIP Graph 有効。実行環境の監視で外部負荷の混入を排除できなかったため、表の値は参考値とする。単位は tok/s。Prefill は 1 回ウォームアップした後の 3 回の中央値、Decode は 2 回ウォームアップした後の 64 トークンの GPU 時間から求めた。継続バッチは 256 トークンの散文を入力し、128 トークン生成時の最初の応答から最後の応答までの集約速度を示す。Prefill チャンクは変更前 512、変更後 2,048。

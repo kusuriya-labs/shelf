@@ -323,17 +323,20 @@ uint8_t extra_byte(uint32_t tag, uint32_t part, std::size_t i) {
 bool seed_extra(const shelf::state::QsaKeyStatePool* qsa,
                 const shelf::state::PleConvStatePool* ple,
                 shelf::state::SequenceSlotId slot, uint32_t tag,
-                hipStream_t stream) {
+                uint32_t position, uint32_t preserve_blocks = 0u) {
     if (qsa != nullptr) {
         const auto view = qsa->device_view();
         const std::size_t pooled_bytes =
             static_cast<std::size_t>(view.pooled_slot_stride) * sizeof(bf16_t);
         std::vector<uint8_t> pooled(pooled_bytes);
         for (std::size_t i = 0; i < pooled.size(); ++i) pooled[i] = extra_byte(tag, 0, i);
-        if (hipMemcpy(view.pooled_base + static_cast<std::size_t>(slot) *
-                          view.pooled_slot_stride,
-                      pooled.data(), pooled.size(), hipMemcpyHostToDevice) != hipSuccess) {
-            return false;
+        const std::size_t pitch = view.pooled_layer_stride * sizeof(bf16_t);
+        const std::size_t skip = preserve_blocks * view.head_dim * sizeof(bf16_t);
+        auto* dst = reinterpret_cast<uint8_t*>(view.pooled_base + slot * view.pooled_slot_stride);
+        for (uint32_t layer = 0; layer < view.num_qsa_states; ++layer) {
+            const auto offset = layer * pitch + skip;
+            if (hipMemcpy(dst + offset, pooled.data() + offset, pitch - skip,
+                          hipMemcpyHostToDevice) != hipSuccess) return false;
         }
         const std::size_t partial_bytes =
             static_cast<std::size_t>(view.partial_slot_stride) * sizeof(bf16_t);
@@ -348,7 +351,8 @@ bool seed_extra(const shelf::state::QsaKeyStatePool* qsa,
         }
         std::vector<uint32_t> counts(static_cast<std::size_t>(view.count_slot_stride));
         for (std::size_t i = 0; i < counts.size(); ++i) {
-            counts[i] = tag * 1000u + static_cast<uint32_t>(i);
+            counts[i] = i % 2u == 0u ? std::min(position / view.compress_ratio, view.max_blocks)
+                                     : position % view.compress_ratio;
         }
         if (hipMemcpy(view.pool_count_base + static_cast<std::size_t>(slot) *
                           view.count_slot_stride,
@@ -374,7 +378,7 @@ bool seed_extra(const shelf::state::QsaKeyStatePool* qsa,
 bool verify_extra(const shelf::state::QsaKeyStatePool* qsa,
                   const shelf::state::PleConvStatePool* ple,
                   shelf::state::SequenceSlotId slot, uint32_t tag,
-                  hipStream_t stream) {
+                  uint32_t position, uint32_t dst_tag, hipStream_t stream) {
     if (hipStreamSynchronize(stream) != hipSuccess) return false;
     if (qsa != nullptr) {
         const auto view = qsa->device_view();
@@ -387,8 +391,12 @@ bool verify_extra(const shelf::state::QsaKeyStatePool* qsa,
                       pooled.size(), hipMemcpyDeviceToHost) != hipSuccess) {
             return false;
         }
+        const auto pitch = view.pooled_layer_stride * sizeof(bf16_t);
+        const auto valid = std::min(position / view.compress_ratio, view.max_blocks) *
+                           view.head_dim * sizeof(bf16_t);
         for (std::size_t i = 0; i < pooled.size(); ++i) {
-            if (pooled[i] != extra_byte(tag, 0, i)) return false;
+            const uint32_t expected = i % pitch < valid ? tag : dst_tag;
+            if (pooled[i] != extra_byte(expected, 0, i)) return false;
         }
         const std::size_t partial_bytes =
             static_cast<std::size_t>(view.partial_slot_stride) * sizeof(bf16_t);
@@ -411,7 +419,10 @@ bool verify_extra(const shelf::state::QsaKeyStatePool* qsa,
             return false;
         }
         for (std::size_t i = 0; i < counts.size(); ++i) {
-            if (counts[i] != tag * 1000u + static_cast<uint32_t>(i)) return false;
+            const uint32_t expected = i % 2u == 0u
+                ? std::min(position / view.compress_ratio, view.max_blocks)
+                : position % view.compress_ratio;
+            if (counts[i] != expected) return false;
         }
     }
     if (ple != nullptr) {
@@ -435,8 +446,9 @@ void test_qsa_ple(Env& env) {
     PrefixCacheConfig config;
     config.checkpoints = 2;
     config.min_prefix_tokens = 4;
+    config.capture_slots = 1u;
     auto qsa_result = shelf::state::QsaKeyStatePool::create(
-        *env.arena, 12, shelf::state::QsaKeyStatePoolLayout::make(2, 8, 4, 4));
+        *env.arena, 12, shelf::state::QsaKeyStatePoolLayout::make(2, 8, 5, 4));
     auto ple_result = shelf::state::PleConvStatePool::create(
         *env.arena, 12, shelf::state::PleConvStatePoolLayout::make(2, 16));
     check(qsa_result.ok() && ple_result.ok(), "extra pools create");
@@ -457,6 +469,16 @@ void test_qsa_ple(Env& env) {
     if (!cache_result.ok()) return;
     PrefixCache cache = cache_result.release();
 
+    GdnStatePool* cap_gdn = nullptr;
+    shelf::state::QsaKeyStatePool* cap_qsa = nullptr;
+    shelf::state::PleConvStatePool* cap_ple = nullptr;
+    check(cache.capture_pools(0u, cap_gdn, cap_qsa, cap_ple).ok() && cap_qsa &&
+          cap_qsa->device_view().pooled_base == nullptr, "QSA capture omits pooled keys");
+    const auto bytes = shelf::state::qsa_key_state_pool_bytes(config.capture_slots, qsa.layout());
+    const auto plan = shelf::runtime::prefix_cache_bytes(config, env.gdn->layout(), &qsa.layout());
+    check(cap_qsa && cap_qsa->reserved_bytes() == bytes.partial + bytes.counts &&
+          plan.extra_state == cap_qsa->reserved_bytes(), "plan matches allocation of QSA tail");
+
     auto seq = make_seq(env, *env.kv_bf16);
     check(seq.has_value(), "extra seq");
     if (!seq.has_value()) return;
@@ -464,7 +486,7 @@ void test_qsa_ple(Env& env) {
     const std::vector<uint32_t> tokens = make_tokens(8, 50000);
     check(seed_kv(*env.kv_bf16, *seq, 61, env.stream), "extra seed kv");
     check(seed_state(*env.gdn, seq->slot, 61, env.stream), "extra seed gdn");
-    check(seed_extra(&qsa, &ple, seq->slot, 61, env.stream), "extra seed qsa ple");
+    check(seed_extra(&qsa, &ple, seq->slot, 61, 8u), "extra seed qsa ple");
     check(cache.save_input_boundary(*seq, tokens, 8, env.stream).ok(), "extra save");
 
     const PrefixHit hit = cache.lookup(tokens);
@@ -473,14 +495,45 @@ void test_qsa_ple(Env& env) {
     auto dst = make_seq(env, *env.kv_bf16);
     check(dst.has_value(), "extra dst");
     if (!dst.has_value()) return;
-    check(seed_extra(&qsa, &ple, dst->slot, 62, env.stream), "extra seed dst");
+    check(seed_extra(&qsa, &ple, dst->slot, 62, 0u), "extra seed dst");
     check(cache.restore(hit.entry_id, *dst, env.stream).ok(), "extra restore");
     check(verify_kv(*env.kv_bf16, *dst, 61, env.stream), "extra restore kv");
     check(verify_state(*env.gdn, dst->slot, 61, env.stream), "extra restore gdn");
-    check(verify_extra(&qsa, &ple, dst->slot, 61, env.stream),
+    check(verify_extra(&qsa, &ple, dst->slot, 61, 8u, 62, env.stream),
           "extra restore qsa ple");
 
-    check(release_paged_sequence_state(*dst, env.stream).ok(), "extra release dst");
+    check(append_tokens(*dst, 4u, env.stream), "extend restored prefix");
+    check(seed_extra(&qsa, &ple, dst->slot, 65, 12u), "seed second boundary");
+    auto capture = cache.begin_capture(*dst, env.stream);
+    check(capture.ok(), "capture QSA at page boundary inside compression block");
+    if (!capture.ok()) return;
+    check(append_tokens(*dst, 4u, env.stream), "advance past captured boundary");
+    check(seed_extra(&qsa, &ple, dst->slot, 63, 16u, 2u), "append QSA keys and advance tail");
+    const auto extension = make_tokens(16u, 50000);
+    check(!cache.save_captured_boundary(capture.value(), *seq, extension, 12u, env.stream).ok(),
+          "reject capture with different active slot");
+    check(cache.save_captured_boundary(capture.value(), *dst, extension, 12u, env.stream).ok(),
+          "save captured QSA with active pooled prefix");
+    const auto old_slot = dst->slot;
+    check(release_paged_sequence_state(*dst, env.stream).ok(), "release captured sequence");
+    auto reused = make_seq(env, *env.kv_bf16);
+    check(reused && reused->slot == old_slot, "reuse captured sequence slot");
+    if (!reused) return;
+    check(append_tokens(*reused, 12u, env.stream), "advance new slot owner");
+    check(!cache.save_captured_boundary(capture.value(), *reused, extension, 12u, env.stream).ok(),
+          "reject capture after slot generation changed");
+    check(cache.cancel_capture(capture.value()).ok(), "release QSA capture");
+    check(seed_extra(&qsa, &ple, reused->slot, 64, 12u), "overwrite previous owner state");
+    check(release_paged_sequence_state(*reused, env.stream).ok(), "release reused slot");
+    auto restored = make_seq(env, *env.kv_bf16);
+    if (!restored) { check(false, "create final destination"); return; }
+    check(seed_extra(&qsa, &ple, restored->slot, 64, 0u), "seed final destination");
+    const auto captured = cache.lookup(extension);
+    check(captured.hit() && captured.state_position == 12u, "hit captured QSA boundary");
+    check(cache.restore(captured.entry_id, *restored, env.stream).ok(), "restore captured QSA");
+    check(verify_extra(&qsa, &ple, restored->slot, 65, 12u, 64, env.stream),
+          "restore captured tail and only completed keys in every layer");
+    check(release_paged_sequence_state(*restored, env.stream).ok(), "release final destination");
     check(release_paged_sequence_state(*seq, env.stream).ok(), "extra release seq");
     dst.reset();
     seq.reset();
@@ -960,14 +1013,15 @@ void test_capture(Env& env) {
     auto seq_floor = make_seq(env, *env.kv_bf16);
     check(seq_floor.has_value(), "capture floor seq");
     if (!seq_floor.has_value()) return;
-    check(append_tokens(*seq_floor, 18, env.stream), "capture floor append");
-    const auto capture_floor = cache.begin_capture(*seq_floor);
+    check(append_tokens(*seq_floor, 16, env.stream), "capture floor append");
+    const auto capture_floor = cache.acquire_prefill_capture(*seq_floor);
     check(capture_floor.ok(), "capture floor begin");
     if (!capture_floor.ok()) return;
     check(seed_state(*env.gdn, seq_floor->slot, 21, env.stream),
           "capture floor seed state");
     check(cache.capture_boundary(capture_floor.value(), *seq_floor, env.stream).ok(),
           "capture floor boundary");
+    check(append_tokens(*seq_floor, 2, env.stream), "advance beyond captured page");
     const std::vector<uint32_t> tokens_floor = make_tokens(18, 9000);
     check(seed_kv(*env.kv_bf16, *seq_floor, 51, env.stream), "capture floor seed kv");
     check(cache.save_output_tail(
@@ -1002,6 +1056,8 @@ void test_capture(Env& env) {
     const auto capture_bad = cache.begin_capture(*seq_floor);
     check(capture_bad.ok(), "capture bad handle begin");
     if (capture_bad.ok()) {
+        check(!cache.capture_boundary(capture_bad.value(), *seq_floor, env.stream).ok(),
+              "reject late capture after passing page boundary");
         const shelf::Status bad_tail = cache.save_output_tail(
             capture_bad.value(), *seq_floor, tokens_floor, 17, env.stream);
         check(bad_tail.code() == shelf::Status::Code::invalid_argument,

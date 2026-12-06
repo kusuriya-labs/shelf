@@ -130,13 +130,14 @@ public:
     }
 
 
-    std::size_t executor_state_reserve_bytes(
+    std::size_t prefix_capture_reserve_bytes(
         std::size_t max_scheduled_requests) const override {
         const auto layouts = state_layouts(model_.text_config(), max_context_tokens_);
         const std::uint32_t slots = static_cast<std::uint32_t>(max_scheduled_requests);
         std::size_t total = 0u;
         if (layouts.uses_qsa)
-            total += ::shelf::state::qsa_key_state_pool_bytes(slots, layouts.qsa).total();
+            total += state::qsa_key_state_pool_bytes(
+                slots, layouts.qsa, state::QsaPoolStorage::PrefixCapture).total();
         if (layouts.uses_ple_conv)
             total += ::shelf::state::ple_conv_state_pool_bytes(slots, layouts.ple_conv);
         return total;

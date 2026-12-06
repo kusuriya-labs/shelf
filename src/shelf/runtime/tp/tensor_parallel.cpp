@@ -205,7 +205,7 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::create(
         const std::size_t capture_state =
             prefix_config.capture_slots == 0u
                 ? 0u
-                : rank->rank_model()->executor_state_reserve_bytes(
+                : rank->rank_model()->prefix_capture_reserve_bytes(
                       prefix_config.capture_slots);
         reserved += capture_state;
         plan.prefix_state = prefix_bytes.total();

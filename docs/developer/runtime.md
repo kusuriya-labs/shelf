@@ -238,9 +238,10 @@ values_per_row = 44 × (hidden + intermediate / tp) / (hidden + intermediate)
   `create_device_batch_context` の各 buffer、scratch 32 KiB、attention partials 32 MiB）
 
 grouped expert を持つ family の実際の必要量は `ExecutorPlan` が決める。
-`TpRankModel::executor_state_reserve_bytes()` は prefix cache の capture slot 分の
-state pool（`QsaKeyStatePool` の pooled / partial / counts、`PleConvStatePool`）を
-prefix 予約にだけ加える。byte 数は `qsa_key_state_pool_bytes()` と
+`TpRankModel::prefix_capture_reserve_bytes()` は prefix cache の capture slot 分の
+state pool（`QsaKeyStatePool` の partial / counts、`PleConvStatePool`）を
+prefix 予約にだけ加える。QSA の確定済みキー（pooled）は capture slot に持たない。
+byte 数は `qsa_key_state_pool_bytes(..., QsaPoolStorage::PrefixCapture)` と
 `ple_conv_state_pool_bytes()` が決め、pool の `create` と同じ関数を使う。
 `test_executor_state_reserve` が arena の実消費と一致することを検証する。
 

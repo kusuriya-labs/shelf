@@ -43,7 +43,7 @@ public:
         (void)options;
         return Status::unsupported("this rank has no MTP block", __FILE__, __LINE__);
     }
-    virtual std::size_t executor_state_reserve_bytes(std::size_t) const { return 0u; }
+    virtual std::size_t prefix_capture_reserve_bytes(std::size_t) const { return 0u; }
     virtual bool uses_qsa_state() const { return false; }
     virtual std::size_t mtp_grouped_reserve_bytes(std::size_t, std::uint32_t) const { return 0u; }
     virtual std::uint32_t normed_token_hidden_width() const { return 0u; }
