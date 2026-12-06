@@ -16,6 +16,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <sys/mman.h>
 #include <type_traits>
 #include <utility>
@@ -23,6 +24,8 @@
 
 static_assert(std::is_same_v<shelf::runtime::PageId, shelf::state::PageId>);
 static_assert(std::is_same_v<shelf::runtime::SequenceSlotId, shelf::state::SequenceSlotId>);
+static_assert(shelf::runtime::PageId{42} == 42);
+static_assert(shelf::runtime::SequenceSlotId{7} == 7);
 static_assert(std::is_unsigned_v<shelf::runtime::PageId>);
 static_assert(std::is_unsigned_v<shelf::runtime::SequenceSlotId>);
 static_assert(shelf::runtime::kInvalidPageId == std::numeric_limits<shelf::runtime::PageId>::max());
@@ -38,8 +41,7 @@ using gpu::GpuArena;
 
 void require(bool condition, const char* message) {
     if (!condition) {
-        std::fprintf(stderr, "%s\n", message);
-        std::exit(1);
+        throw std::runtime_error(message);
     }
 }
 
@@ -363,9 +365,9 @@ void test_prefix() {
 void test_shared_tier() {
     if (!runtime::KvTierAdapter::is_compiled_in()) return;
     namespace fs = std::filesystem;
-    char tmp[] = "/tmp/shelf_prefix_models_XXXXXX";
-    require(mkdtemp(tmp) != nullptr, "tier fixture directory");
-    const fs::path root(tmp);
+    shelf_test::ScopedTempDir temp_dir("shelf_prefix_models_");
+    require(temp_dir.ok(), "tier fixture directory");
+    const fs::path& root = temp_dir.path();
     fs::create_directory(root / "a");
     fs::create_directory(root / "b");
     std::ofstream(root / "a/model.safetensors") << "model A";
@@ -402,7 +404,6 @@ void test_shared_tier() {
     config.spec_ring_bytes = 1;
     require(!open("a").lookup(tokens).hit(), "changed state layout misses shared checkpoint");
     config.shared_kv_tier.reset();
-    fs::remove_all(root);
 }
 
 void test_codec() {
@@ -543,7 +544,7 @@ hipError_t hipLaunchKernel(const void* kernel, dim3, dim3, void** args, size_t, 
 hipError_t hipGetLastError() { return hipSuccess; }
 }
 
-int main() {
+int main() try {
     unsetenv("SHELF_ARENA_VMM");
     bool launched = true;
     require(kernel::try_launch_moe_b1_persistent_m1({}, nullptr, launched) == hipSuccess && !launched,
@@ -558,4 +559,7 @@ int main() {
     test_codec();
     test_shared_tier();
     require(allocations.empty(), "all test allocations released");
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
 }

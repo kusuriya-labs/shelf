@@ -5,9 +5,11 @@ import argparse
 from collections import OrderedDict
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -112,10 +114,13 @@ def parse_args(argv):
     parser.add_argument("--list", action="store_true", help="list groups and exit")
     parser.add_argument("--tail", type=int, default=40,
                         help="output lines to show for a failing test")
-    default_timeout = int(os.environ.get("SHELF_SERVER_TEST_TIMEOUT", str(DEFAULT_TIMEOUT_SECONDS)))
+    default_timeout = os.environ.get("SHELF_SERVER_TEST_TIMEOUT", str(DEFAULT_TIMEOUT_SECONDS))
     parser.add_argument("--timeout", type=int, default=default_timeout,
                         help="per-test timeout in seconds (0 disables timeout)")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.timeout < 0:
+        parser.error("--timeout must be nonnegative")
+    return args
 
 
 def selected(args):
@@ -138,39 +143,35 @@ def test_env(extra=None):
     return env
 
 
-def _terminate_process_group(proc: subprocess.Popen) -> str:
+def _signal_group(pid, sig):
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pid, sig)
     except ProcessLookupError:
         pass
-    try:
-        output, _ = proc.communicate(timeout=5)
-        return output or ""
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        output, _ = proc.communicate()
-        return output or ""
 
 
 def run_test(name, env, tail, timeout=DEFAULT_TIMEOUT_SECONDS, server_dir: Path = SERVER_DIR):
     path = server_dir / name
     started = time.monotonic()
-    effective_timeout = timeout if timeout and timeout > 0 else None
-    proc = subprocess.Popen(
-        [sys.executable, "-I", "-u", str(path)],
-        cwd=str(server_dir), env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        start_new_session=True)
     timed_out = False
-    try:
-        output, _ = proc.communicate(timeout=effective_timeout)
-        output = output or ""
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        output = _terminate_process_group(proc)
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-u", str(path)],
+            cwd=str(server_dir), env=env, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True)
+        try:
+            with os.fdopen(os.pidfd_open(proc.pid), "rb", buffering=0) as leader:
+                poller = select.poll()
+                poller.register(leader, select.POLLIN)
+                if not poller.poll(timeout * 1000 if timeout else None):
+                    timed_out = True
+                    _signal_group(proc.pid, signal.SIGTERM)
+                    poller.poll(5000)
+        finally:
+            _signal_group(proc.pid, signal.SIGKILL)
+            proc.wait()
+        log.seek(0)
+        output = log.read()
     duration = time.monotonic() - started
     if timed_out:
         lines = output.rstrip().splitlines()

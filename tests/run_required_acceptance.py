@@ -229,7 +229,8 @@ def main() -> int:
 
     cache = read_cmake_cache(cache_file)
     true_values = {"ON", "TRUE", "YES", "Y", "1"}
-    if (Path(cache.get("CMAKE_HOME_DIRECTORY", "")).resolve() != REPO_ROOT
+    if (not cache.get("CMAKE_HOME_DIRECTORY")
+            or Path(cache["CMAKE_HOME_DIRECTORY"]).resolve() != REPO_ROOT
             or cache.get("SHELF_BUILD_TESTS", "").upper() not in true_values
             or cache.get("SHELF_HY4_ONLY", "").upper() in true_values):
         print("ERROR: build directory must contain this source tree's full test configuration")

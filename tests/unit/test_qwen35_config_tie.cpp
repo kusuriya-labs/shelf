@@ -19,7 +19,8 @@ static const char* kTextConfig =
     R"json("vocab_size":248320,"hidden_size":2560,"num_hidden_layers":32,"intermediate_size":9728)json";
 
 static void expect_tie(const std::string& name, const std::string& text, bool expected) {
-    const std::string dir = shelf_test::write_config_json(g_root, name, text).string();
+    if (!g_ctx.check(shelf_test::write_config_json(g_root, name, text), name + ": write config")) return;
+    const std::string dir = (g_root / name).string();
 
     auto cfg = read_qwen35_text_config(dir);
     g_ctx.check(cfg.ok(), name + ": text config parse: " + (cfg.ok() ? "" : cfg.status().message()));

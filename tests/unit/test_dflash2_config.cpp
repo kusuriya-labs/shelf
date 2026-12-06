@@ -69,7 +69,7 @@ static bool replace_first(std::string& text, const std::string& from, const std:
 }
 
 static void write_config(const std::string& name, const std::string& text) {
-    (void)shelf_test::write_config_json(g_root, name, text);
+    check(shelf_test::write_config_json(g_root, name, text), name + ": write config");
 }
 
 static void expect_error(const std::string& name, const std::string& text) {

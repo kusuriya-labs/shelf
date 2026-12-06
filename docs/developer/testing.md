@@ -68,7 +68,7 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
   分岐しうるため、each 経路で thinking 予算の contract だけを検証する。
 - `tests/correctness` — CPU fixture と GPU correctness path の突き合わせ。
   `SHELF_MODEL_DIR` を要求する optional test である。
-- `tests/quality` — quality regression の runner。`quality` label のみで、
+- `tests/quality` — quality regression の runner。`quality` ラベルで選択でき、
   external model を要求する。性能 test とは分離する。
 - `tests/fixtures/` — commit する合成 fixture。fixture ごとに 1 directory を作り
   （`rope_cap` / `qwen35` / `qwen35moe`）、JSON の `file` のような directory 内相対参照は
@@ -260,7 +260,10 @@ journalctl -k -b -1 > amdgpu-kernel-prev-boot.log
 
 `SHELF_BUILD_OPTIONAL_TESTS=ON` で external model を要する heavy test
 （DFlash2 gate、TP、MTP weight contract 等）が build される。
-manifest は `cmake/tests.cmake` が正本であり、件数は固定しない。
+性能テスト（`perf`）と `shelf-bench` を使う FP8 KV 品質テストには、
+さらに `SHELF_BUILD_BENCHMARKS=ON` が必要である。
+`test_online_ngram_perf` は単独で実行し、共有キャッシュ更新と照合の平均時間の上限を検査する。
+必須の `test_online_ngram` は照合の成否、採用件数、統計を検証する。
 
 external test の model directory はすべて環境変数で指定する。
 `SHELF_MODEL_DIR`（Qwen3.5 系の既定）、`SHELF_MODEL_DIR_MTP`、
@@ -282,7 +285,7 @@ server / compute E2E は `tests/server/` の Python suite で検証する。
 canonical runner は `tests/server/run_server_regression.py` である。glob ではなく明示 manifest を
 持ち、group 単位で subprocess として順次実行する。各テストには既定 600 秒のタイムアウト
 （`--timeout` / `SHELF_SERVER_TEST_TIMEOUT`）を適用し、超過時はプロセスグループ単位で回収する。
-non-zero return は失敗として扱い、skip で通さない（自己判定した skip は exit 77 で報告される）。
+終了コード 77 は skip として集計する。タイムアウトと、それ以外の非ゼロ終了は失敗として集計し、runner は 1 を返す。
 
 ```bash
 SHELF_MODEL_DIR=$PWD/models/Qwen3.8-27B-FP8 \

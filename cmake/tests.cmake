@@ -668,6 +668,12 @@ add_test(NAME test_quality_gate_selftest
          COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/quality_gate.py" selftest)
 set_tests_properties(test_quality_gate_selftest PROPERTIES LABELS "cpu;required")
 
+add_test(NAME test_kernel_spill_contract
+         COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/check_kernel_spills.py"
+             --build-dir "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_kernel_spill_contract
+                     PROPERTIES LABELS "cpu;required" TIMEOUT 900)
+
 # ---------------------------------------------------------------------------
 # shelf-bench CLI help smoke (CPU-only: no GPU, no model).
 # --help must exit 0 before any hipSetDevice / model load / file load.
@@ -714,13 +720,6 @@ if(SHELF_BUILD_BENCHMARKS)
                  --check --sources cpp --build-dir "${CMAKE_BINARY_DIR}")
     set_tests_properties(test_cli_docs_sync PROPERTIES LABELS "cpu;required")
 
-    # FP8 kernel ISA 資源契約: VGPR / SGPR spill と local memory 使用を 0 に保つ。
-    add_test(NAME test_kernel_spill_contract
-             COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/check_kernel_spills.py"
-                 --build-dir "${CMAKE_BINARY_DIR}")
-    set_tests_properties(test_kernel_spill_contract
-                         PROPERTIES LABELS "cpu;required" TIMEOUT 900)
-
     if(SHELF_BUILD_OPTIONAL_TESTS)
         add_test(NAME test_cli_docs_sync_python
                  COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/gen_cli_docs.py"
@@ -746,6 +745,21 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
         shelf_add_test(NAME bench_exl3_mul24_grouped SOURCE kernels/linear/bench_exl3_mul24_grouped.hip LABELS "gpu1;optional;external_files;perf" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_kernels_optimized shelf_gpu)
         target_include_directories(bench_exl3_mul24_grouped SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
         shelf_add_test(NAME test_dflash2_radix_topn_perf SOURCE unit/test_dflash2_radix_topn_perf.hip LABELS "gpu1;perf;optional" TIMEOUT 1800 GPU_COUNT 1 GPU_COST_GB 6 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
+        add_test(NAME test_online_ngram_perf COMMAND test_online_ngram --perf)
+        set_tests_properties(test_online_ngram_perf PROPERTIES LABELS "cpu;optional;perf" RUN_SERIAL TRUE TIMEOUT 30)
+
+        shelf_add_test(NAME test_dflash2_batch_perf SOURCE unit/test_dflash2_batch_perf.hip LABELS "gpu1;perf;optional;external_files" TIMEOUT 2400 GPU_COUNT 1 GPU_COST_GB 30 LIBRARIES shelf_weights shelf_qwen35 shelf_qwen35_runtime)
+
+        add_test(NAME test_quality_fp8_kv
+                 COMMAND $<TARGET_FILE:shelf-gpu-test-runner>
+                     --gpu-count 1 --cost-gb 30 --timeout 3600
+                     --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+                     -- ${CMAKE_COMMAND} -E env "SHELF_BUILD_DIR=${CMAKE_BINARY_DIR}"
+                        python3 "${CMAKE_SOURCE_DIR}/tests/quality/run_quality_gate.py")
+        set_tests_properties(test_quality_fp8_kv PROPERTIES
+                             LABELS "gpu1;quality;optional;external_files"
+                             TIMEOUT 4560
+                             SKIP_RETURN_CODE 77)
     endif()
 
     foreach(ranks IN ITEMS 2 4)
@@ -864,19 +878,6 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     # Model dir via SHELF_MODEL_DIR_DFLASH2. Skips (exit 77) when unset.
     shelf_add_test(NAME test_dflash2_weight_real SOURCE unit/test_dflash2_weight_real.hip LABELS "gpu1;optional;external_files" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_weights shelf_qwen35)
 
-    # FP8 KV quality regression: BF16 KV vs FP8 KV on a fixed corpus
-    # (perplexity / KL / top-1 / generation agreement / fixed end-task).
-    # Model dir via SHELF_MODEL_DIR. Skips (exit 77) when unset.
-    add_test(NAME test_quality_fp8_kv
-             COMMAND $<TARGET_FILE:shelf-gpu-test-runner>
-                 --gpu-count 1 --cost-gb 30 --timeout 3600
-                 --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
-                 -- python3 "${CMAKE_SOURCE_DIR}/tests/quality/run_quality_gate.py")
-    set_tests_properties(test_quality_fp8_kv PROPERTIES
-                         LABELS "gpu1;quality;optional;external_files"
-                         TIMEOUT 4560
-                         SKIP_RETURN_CODE 77)
-
     # CPU f64 fixture と correctness path の layer hidden / greedy token を比較する。
     # Model dir via SHELF_MODEL_DIR. Skips (exit 77) when unset.
     shelf_add_test(NAME test_qwen35moe_model_load_real SOURCE unit/test_qwen35moe_model_load_real.hip LABELS "gpu1;optional;external_files" TIMEOUT 2400 GPU_COUNT 1 GPU_COST_GB 24 LIBRARIES shelf_models shelf_qwen35 shelf_quant_bundle shelf_gpu)
@@ -897,9 +898,6 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     # per-request single path exactly.
     shelf_add_test(NAME test_dflash2_batch_e2e SOURCE unit/test_dflash2_batch_e2e.hip LABELS "gpu1;optional;external_files" TIMEOUT 2400 GPU_COUNT 1 GPU_COST_GB 30 LIBRARIES shelf_weights shelf_qwen35 shelf_qwen35_runtime)
     shelf_add_test(NAME test_dflash2_context_batch SOURCE unit/test_dflash2_context_batch.hip LABELS "gpu1;optional;external_files" TIMEOUT 600 GPU_COUNT 1 GPU_COST_GB 12 LIBRARIES shelf_weights shelf_qwen35 shelf_qwen35_runtime)
-
-    # DFlash2 batched target verify throughput scaling (perf, not correctness).
-    shelf_add_test(NAME test_dflash2_batch_perf SOURCE unit/test_dflash2_batch_perf.hip LABELS "gpu1;perf;optional;external_files" TIMEOUT 2400 GPU_COUNT 1 GPU_COST_GB 30 LIBRARIES shelf_weights shelf_qwen35 shelf_qwen35_runtime)
 
     # DFlash2 mixed batch: decode region + verify region in one ScheduledBatch must
     # match the per-region single-class batches exactly.

@@ -72,7 +72,7 @@ class RequiredAcceptanceTests(unittest.TestCase):
             )
             cache = gate.read_cmake_cache(cache_file)
             real_which = gate.shutil.which
-            with patch.dict(os.environ, {}, clear=False):
+            with patch.dict(os.environ, {"ROCM_PATH": str(root / "other"), "CMAKE_HIP_ARCHITECTURES": "other"}):
                 with patch.object(gate.shutil, "which", side_effect=lambda name: None if name == "rocm-smi" else real_which(name)):
                     report = gate.env_report(gate.REPO_ROOT, cache)
             self.assertIn(f"ROCM_ROOT: {rocm}", report)

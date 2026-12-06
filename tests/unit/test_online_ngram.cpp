@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -197,7 +198,7 @@ void test_adaptive_cooldown() {
     CHECK(matcher.stats().cooldown_skips == 16u);
 }
 
-void test_shared_and_tree() {
+void test_shared_and_tree(bool measure_latency) {
     OnlineNgramConfig cfg{};
     cfg.enabled = true;
     shelf::runtime::SharedNgramCache shared;
@@ -236,9 +237,10 @@ void test_shared_and_tree() {
         std::chrono::steady_clock::now() - start).count() / 65536.0;
     std::printf("shared_ngram update_us=%.4f\n", us);
     CHECK(std::isfinite(us) && us >= 0.0);
+    if (measure_latency) CHECK(us < 2.0);
 }
 
-void test_microbenchmark() {
+void test_microbenchmark(bool measure_latency) {
     OnlineNgramConfig cfg{};
     cfg.enabled = true;
     cfg.min_match = 4u;
@@ -273,6 +275,7 @@ void test_microbenchmark() {
     CHECK(matcher.stats().hits == hit_count);
     CHECK(matcher.stats().accepted_drafts == hit_count);
     CHECK(std::isfinite(avg_us) && avg_us >= 0.0);
+    if (measure_latency) CHECK(avg_us < 10.0);
     CHECK(std::isfinite(matcher.stats().cpu_us_per_round()) &&
           matcher.stats().cpu_us_per_round() >= 0.0);
 }
@@ -310,7 +313,13 @@ void test_reset_reuse_and_stats_merge() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--perf") {
+        test_shared_and_tree(true);
+        test_microbenchmark(true);
+        return g_failures != 0;
+    }
+    if (argc != 1) return 1;
     using shelf::runtime::standalone_ngram_max_rows;
     CHECK(standalone_ngram_max_rows(1u, 7u) == 8u);
     CHECK(standalone_ngram_max_rows(2u, 3u) == 8u);
@@ -353,8 +362,8 @@ int main() {
     test_max_match_and_window_wraparound();
     test_hash_collisions();
     test_adaptive_cooldown();
-    test_shared_and_tree();
-    test_microbenchmark();
+    test_shared_and_tree(false);
+    test_microbenchmark(false);
     test_reset_reuse_and_stats_merge();
     return g_failures == 0 ? 0 : 1;
 }

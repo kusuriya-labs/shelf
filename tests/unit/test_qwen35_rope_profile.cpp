@@ -39,7 +39,7 @@ std::string with_identity(const std::string& body) {
 }
 
 static void write_config(const std::string& name, const std::string& body) {
-    (void)shelf_test::write_config_json(g_root, name, with_identity(body));
+    check(shelf_test::write_config_json(g_root, name, with_identity(body)), name + ": write config");
 }
 
 static const char* kDefaultConfig = R"json({

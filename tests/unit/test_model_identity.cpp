@@ -32,7 +32,7 @@ bool holds(const shelf::Status& st, const std::string& needle) {
 fs::path g_root;
 
 void write_config(const std::string& name, const std::string& text) {
-    (void)shelf_test::write_config_json(g_root, name, text);
+    check(shelf_test::write_config_json(g_root, name, text), name + ": write config");
 }
 
 constexpr const char* kDenseBody =

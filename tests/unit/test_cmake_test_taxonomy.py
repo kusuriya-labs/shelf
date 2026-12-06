@@ -2,9 +2,10 @@ from collections import Counter
 import os
 from pathlib import Path
 import re
+import select
+import signal
 import sys
 import tempfile
-import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -110,27 +111,34 @@ class TestCmakeTaxonomy(unittest.TestCase):
             root = Path(tmp)
             script = root / "hang.py"
             pid_file = root / "child.pid"
+            child = (
+                "import os, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "with open('child.pid', 'w') as f: f.write(str(os.getpid()))\n"
+                "time.sleep(60)\n"
+            )
             script.write_text(
                 "import subprocess, sys, time\n"
-                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-                f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+                f"subprocess.Popen([sys.executable, '-c', {child!r}], "
+                "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
                 "time.sleep(60)\n",
                 encoding="utf-8",
             )
-            result = server_runner.run_test("hang.py", os.environ.copy(), tail=10, timeout=1, server_dir=root)
+            result = server_runner.run_test(script.name, os.environ.copy(), tail=10, timeout=2, server_dir=root)
             self.assertEqual(result, "fail")
-            if pid_file.is_file():
-                child_pid = int(pid_file.read_text().strip())
-                deadline = time.monotonic() + 2.0
-                alive = True
-                while time.monotonic() < deadline:
-                    try:
-                        os.kill(child_pid, 0)
-                    except ProcessLookupError:
-                        alive = False
-                        break
-                    time.sleep(0.02)
-                self.assertFalse(alive, f"child pid {child_pid} survived timeout cleanup")
+            self.assertTrue(pid_file.is_file(), "child never reached its signal handler")
+            try:
+                fd = os.pidfd_open(int(pid_file.read_text()))
+            except ProcessLookupError:
+                return
+            try:
+                poll = select.poll()
+                poll.register(fd, select.POLLIN)
+                if not poll.poll(2000):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    self.fail("child survived timeout cleanup")
+            finally:
+                os.close(fd)
 
     def test_exl3_synthetic_support_constants(self):
         self.assertEqual(exl3_synthetic_support.MUL24_MARKER, 0xDCD12D)

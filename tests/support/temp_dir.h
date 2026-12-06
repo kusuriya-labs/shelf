@@ -5,9 +5,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 #include <utility>
-#include <vector>
 
 namespace shelf_test {
 
@@ -19,12 +17,13 @@ public:
         if (ec || base.empty()) {
             base = "/tmp";
         }
+        if (base.is_relative()) {
+            base = std::filesystem::absolute(base, ec);
+            if (ec) return;
+        }
         std::string tmpl = (base / (std::string(prefix) + "XXXXXX")).string();
-        std::vector<char> buf(tmpl.begin(), tmpl.end());
-        buf.push_back('\0');
-        char* created = ::mkdtemp(buf.data());
-        if (created != nullptr) {
-            path_ = created;
+        if (::mkdtemp(tmpl.data()) != nullptr) {
+            path_ = std::move(tmpl);
         }
     }
 
@@ -77,16 +76,15 @@ inline bool write_text_file(const std::filesystem::path& path, std::string_view 
         return false;
     }
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
     return out.good();
 }
 
-inline std::filesystem::path write_config_json(
+[[nodiscard]] inline bool write_config_json(
     const std::filesystem::path& root,
     std::string_view subdir,
     std::string_view json) {
-    const std::filesystem::path dir = subdir.empty() ? root : (root / subdir);
-    (void)write_text_file(dir / "config.json", json);
-    return dir;
+    return write_text_file(root / subdir / "config.json", json);
 }
 
 }
