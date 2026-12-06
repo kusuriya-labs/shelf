@@ -347,6 +347,9 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     prefix_config.kv_tier_two_hit_admission = state.config_.kv_tier_two_hit_admission;
     prefix_config.kv_tier_cleanup_l3_on_drop = state.config_.kv_tier_cleanup_l3_on_drop;
     prefix_config.shared_kv_tier = state.config_.shared_kv_tier;
+    prefix_config.model_dir = state.config_.model_dir;
+    prefix_config.loop_adapter = state.config_.loop_adapter;
+    prefix_config.draft_model_dir = state.config_.dflash2_model_dir;
     if (prefix_config.strategy == runtime::PrefixCacheStrategy::Slot) {
         prefix_config.checkpoints = prefix_config.slot_count + 1u;
         prefix_config.capture_slots = 0u;

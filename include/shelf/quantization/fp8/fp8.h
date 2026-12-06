@@ -70,7 +70,6 @@ struct Fp8BlockCanonicalStore {
     bool quantize_matrix(uint64_t matrix_index, const float* src, uint64_t src_stride);
 };
 
-void dequantize_fp8_canonical(const Fp8BlockCanonicalView& v, std::vector<float>& out);
 void dequantize_fp8_canonical_matrix(
     const Fp8BlockCanonicalView& v, uint64_t matrix_index, float* dst, uint64_t dst_stride);
 

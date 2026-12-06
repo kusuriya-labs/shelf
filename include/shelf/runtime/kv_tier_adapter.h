@@ -77,9 +77,18 @@ struct KvTierStats {
     uint64_t active_leases = 0u;
 };
 
+struct ExecutorConfig;
+struct PrefixStateBindings;
+
+uint64_t kv_tier_execution_tag(const ExecutorConfig& config) noexcept;
+Result<uint64_t> kv_tier_model_namespace(uint64_t shared_namespace, uint64_t state_tag,
+                                         uint64_t execution_tag, const std::string& model_dir,
+                                         const std::string& adapter, const std::string& draft);
+
 uint64_t compute_kv_tier_state_tag(
     const PagedKVPool& pool,
-    std::size_t state_bytes) noexcept;
+    std::size_t state_bytes, const PrefixStateBindings* bindings = nullptr,
+    uint32_t ring_bytes = 0) noexcept;
 
 class KvTierAdapter {
  public:

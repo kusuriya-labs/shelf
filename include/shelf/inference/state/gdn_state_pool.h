@@ -131,29 +131,17 @@ class GdnStatePool {
     const GdnStatePoolLayout& layout() const noexcept { return layout_; }
 
     GdnStatePoolDeviceView device_view() const noexcept {
-        return GdnStatePoolDeviceView{
-            .conv_base = conv_memory_.data<bf16_t>(),
-            .recurrent_base = recurrent_memory_.data<GdnStateScalar>(),
-            .num_gdn_states = layout_.num_gdn_states,
-            .max_sequences = max_slots_,
-            .conv_slot_stride =
-                static_cast<uint64_t>(layout_.num_gdn_states)
-                * layout_.conv_history * layout_.conv_history_stride,
-            .conv_layer_stride =
-                static_cast<uint64_t>(layout_.conv_history) * layout_.conv_history_stride,
-            .conv_history_stride = layout_.conv_history_stride,
-            .recurrent_slot_stride =
-                static_cast<uint64_t>(layout_.num_gdn_states)
-                * layout_.num_v_heads * layout_.head_k * layout_.head_v,
-            .recurrent_layer_stride =
-                static_cast<uint64_t>(layout_.num_v_heads) * layout_.head_k * layout_.head_v,
-            .conv_dim = layout_.conv_dim,
-            .conv_dim_padded = layout_.conv_dim_padded,
-            .conv_history = layout_.conv_history,
-            .num_v_heads = layout_.num_v_heads,
-            .head_k = layout_.head_k,
-            .head_v = layout_.head_v,
-        };
+        auto view = layout_.geometry_view();
+        view.conv_base = conv_memory_.data<bf16_t>();
+        view.recurrent_base = recurrent_memory_.data<GdnStateScalar>();
+        view.max_sequences = max_slots_;
+        if (layout_.num_gdn_states) {
+            view.conv_slot_stride = conv_memory_.strides_data()[0];
+            view.conv_layer_stride = conv_memory_.strides_data()[1];
+            view.recurrent_slot_stride = recurrent_memory_.strides_data()[0];
+            view.recurrent_layer_stride = recurrent_memory_.strides_data()[1];
+        }
+        return view;
     }
 
     std::size_t reserved_bytes() const noexcept { return reserved_bytes_; }

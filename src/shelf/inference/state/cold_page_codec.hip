@@ -196,11 +196,16 @@ Result<ColdPageCodec> ColdPageCodec::create(uint32_t max_batch_pages) {
         return Status::hip_error("ColdPageCodec hipHostMalloc page_ids",
                                  hipGetErrorString(err), __FILE__, __LINE__);
     }
+    err = hipEventCreateWithFlags(&codec.ids_consumed_, hipEventDisableTiming);
+    if (err != hipSuccess) {
+        return Status::hip_error("ColdPageCodec create event", hipGetErrorString(err), __FILE__, __LINE__);
+    }
     return codec;
 }
 
 ColdPageCodec::ColdPageCodec(ColdPageCodec&& other) noexcept
     : max_batch_pages_(std::exchange(other.max_batch_pages_, 0u)),
+      ids_consumed_(std::exchange(other.ids_consumed_, nullptr)),
       d_page_ids_(std::exchange(other.d_page_ids_, nullptr)),
       h_page_ids_(std::exchange(other.h_page_ids_, nullptr)),
       d_staging_(std::exchange(other.d_staging_, nullptr)),
@@ -210,6 +215,7 @@ ColdPageCodec& ColdPageCodec::operator=(ColdPageCodec&& other) noexcept {
     if (this == &other) return *this;
     (void)shutdown();
     max_batch_pages_ = std::exchange(other.max_batch_pages_, 0u);
+    ids_consumed_ = std::exchange(other.ids_consumed_, nullptr);
     d_page_ids_ = std::exchange(other.d_page_ids_, nullptr);
     h_page_ids_ = std::exchange(other.h_page_ids_, nullptr);
     d_staging_ = std::exchange(other.d_staging_, nullptr);
@@ -223,6 +229,17 @@ ColdPageCodec::~ColdPageCodec() noexcept {
 
 Status ColdPageCodec::shutdown() noexcept {
     Status first_error = Status::make_ok();
+    if (ids_consumed_) {
+        const auto sync = hipEventSynchronize(ids_consumed_);
+        if (sync != hipSuccess) {
+            first_error = Status::hip_error("ColdPageCodec wait", hipGetErrorString(sync), __FILE__, __LINE__);
+        }
+        const auto err = hipEventDestroy(ids_consumed_);
+        if (err != hipSuccess && first_error.ok()) {
+            first_error = Status::hip_error("ColdPageCodec destroy event", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        ids_consumed_ = nullptr;
+    }
     if (d_staging_ != nullptr) {
         const hipError_t err = hipFree(d_staging_);
         d_staging_ = nullptr;
@@ -298,6 +315,8 @@ Status ColdPageCodec::launch_transfer(
     while (offset < page_ids.size()) {
         const uint32_t chunk = static_cast<uint32_t>(
             std::min<std::size_t>(max_batch_pages_, page_ids.size() - offset));
+        const auto wait = hipEventSynchronize(ids_consumed_);
+        if (wait != hipSuccess) return Status::hip_error("ColdPageCodec wait", hipGetErrorString(wait), __FILE__, __LINE__);
         std::memcpy(h_page_ids_, page_ids.data() + offset, chunk * sizeof(PageId));
         const hipError_t copy_err = hipMemcpyAsync(
             d_page_ids_, h_page_ids_, chunk * sizeof(PageId),
@@ -328,16 +347,15 @@ Status ColdPageCodec::launch_transfer(
                 layout.page_packed_bytes);
         }
         const hipError_t launch_err = hipGetLastError();
+        const hipError_t record = hipEventRecord(ids_consumed_, stream);
+        if (record != hipSuccess) {
+            const auto sync = hipStreamSynchronize(stream);
+            if (sync != hipSuccess) return Status::hip_error("ColdPageCodec sync", hipGetErrorString(sync), __FILE__, __LINE__);
+            return Status::hip_error("ColdPageCodec record", hipGetErrorString(record), __FILE__, __LINE__);
+        }
         if (launch_err != hipSuccess) {
             return Status::hip_error("ColdPageCodec kernel launch",
                                      hipGetErrorString(launch_err), __FILE__, __LINE__);
-        }
-        if (offset + chunk < page_ids.size()) {
-            const hipError_t sync_err = hipStreamSynchronize(stream);
-            if (sync_err != hipSuccess) {
-                return Status::hip_error("ColdPageCodec chunk sync",
-                                         hipGetErrorString(sync_err), __FILE__, __LINE__);
-            }
         }
         offset += chunk;
     }

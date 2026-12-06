@@ -247,8 +247,33 @@ QuantizedTensorRef make_ref(const std::string& physical, const std::string& dtyp
     return ref;
 }
 
+struct LoadedHfTensor {
+    shelf::io::StTensorSpec spec;
+    const void* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+Status load_hf_tensor(HfShardSet& shards, const std::string& name, LoadedHfTensor& out) {
+    auto sit = shards.shard_for_tensor.find(name);
+    if (sit == shards.shard_for_tensor.end()) {
+        return Status::invalid_argument(("hf tensor not found: " + name).c_str(), __FILE__,
+                                        __LINE__);
+    }
+    auto reader_result = shards.reader_for_shard(sit->second);
+    if (!reader_result.ok()) return reader_result.status();
+    auto spec_result = reader_result.value()->tensor_spec(name);
+    if (!spec_result.ok()) return spec_result.status();
+    out.spec = spec_result.value();
+    auto data_result = reader_result.value()->tensor_data(name, out.bytes);
+    if (!data_result.ok()) return data_result.status();
+    out.data = data_result.value();
+    return Status::make_ok();
+}
+
+
 Status synthesize_fp8_tensor(
     const shelf::io::SafetensorsReader* reader,
+    HfShardSet& shards,
     HfQuantizedSource& source,
     const std::string& canonical,
     const std::string& scale_inv_name,
@@ -276,9 +301,10 @@ Status synthesize_fp8_tensor(
             __FILE__, __LINE__);
     }
 
-    auto scale_spec_result = reader->tensor_spec(scale_inv_name);
-    if (!scale_spec_result.ok()) return scale_spec_result.status();
-    const shelf::io::StTensorSpec& scale_spec = scale_spec_result.value();
+    LoadedHfTensor scale;
+    Status loaded = load_hf_tensor(shards, scale_inv_name, scale);
+    if (!loaded.ok()) return loaded;
+    const auto& scale_spec = scale.spec;
     const bool scale_bf16 = scale_spec.dtype == shelf::io::SType::BF16;
     const bool scale_f32 = scale_spec.dtype == shelf::io::SType::F32;
     if ((!scale_bf16 && !scale_f32) || scale_spec.shape.size() != 2 ||
@@ -289,9 +315,7 @@ Status synthesize_fp8_tensor(
             ("hf fp8 scale tensor shape or dtype mismatch: " + scale_inv_name).c_str(),
             __FILE__, __LINE__);
     }
-    std::size_t scale_src_bytes = 0;
-    auto scale_data_result = reader->tensor_data(scale_inv_name, scale_src_bytes);
-    if (!scale_data_result.ok()) return scale_data_result.status();
+    const std::size_t scale_src_bytes = scale.bytes;
     const std::size_t scale_count = scale_spec.shape[0] * scale_spec.shape[1];
     const std::size_t scale_element_bytes = scale_bf16 ? 2u : 4u;
     if (scale_src_bytes != scale_count * scale_element_bytes) {
@@ -302,10 +326,10 @@ Status synthesize_fp8_tensor(
     std::vector<float>& staging = source.fp32_scale_staging[scale_inv_name];
     staging.resize(scale_count);
     if (scale_f32) {
-        std::memcpy(staging.data(), scale_data_result.value(),
+        std::memcpy(staging.data(), scale.data,
                     scale_count * sizeof(float));
     } else {
-        const auto* scale_src = static_cast<const uint16_t*>(scale_data_result.value());
+        const auto* scale_src = static_cast<const uint16_t*>(scale.data);
         for (std::size_t i = 0; i < scale_count; ++i) {
             staging[i] = bf16_bits_to_f32(scale_src[i]);
         }
@@ -333,6 +357,7 @@ Status synthesize_fp8_tensor(
 
 Status synthesize_mxfp4_tensor(
     const shelf::io::SafetensorsReader* reader,
+    HfShardSet& shards,
     HfQuantizedSource& source,
     const std::string& canonical,
     const std::string& scale_name,
@@ -361,18 +386,17 @@ Status synthesize_mxfp4_tensor(
     }
     const uint64_t scale_k = k / quantization::kMxfp4ScaleBlockK;
 
-    auto scale_spec_result = reader->tensor_spec(scale_name);
-    if (!scale_spec_result.ok()) return scale_spec_result.status();
-    const shelf::io::StTensorSpec& scale_spec = scale_spec_result.value();
+    LoadedHfTensor scale;
+    Status loaded = load_hf_tensor(shards, scale_name, scale);
+    if (!loaded.ok()) return loaded;
+    const auto& scale_spec = scale.spec;
     if (scale_spec.dtype != shelf::io::SType::U8 || scale_spec.shape.size() != 2 ||
         scale_spec.shape[0] != n || scale_spec.shape[1] != scale_k) {
         return Status::unsupported(
             ("hf mxfp4 scale tensor shape or dtype mismatch: " + scale_name).c_str(),
             __FILE__, __LINE__);
     }
-    std::size_t scale_src_bytes = 0;
-    auto scale_data_result = reader->tensor_data(scale_name, scale_src_bytes);
-    if (!scale_data_result.ok()) return scale_data_result.status();
+    const std::size_t scale_src_bytes = scale.bytes;
     if (scale_src_bytes != n * scale_k) {
         return Status::invalid_argument(
             ("hf mxfp4 scale tensor byte count mismatch: " + scale_name).c_str(),
@@ -395,38 +419,15 @@ Status synthesize_mxfp4_tensor(
     out.scale_block_k = quantization::kMxfp4ScaleBlockK;
     out.codes = make_ref(canonical, "U8", codes_data_result.value(), codes_src_bytes, with_crc);
     out.metadata1 =
-        make_ref(scale_name, "E8M0", scale_data_result.value(), scale_src_bytes, with_crc);
+        make_ref(scale_name, "E8M0", scale.data, scale_src_bytes, with_crc);
     source.shard_for_physical[canonical] = codes_shard;
     source.shard_for_physical[scale_name] = scale_shard;
     return Status::make_ok();
 }
 
-struct LoadedHfTensor {
-    shelf::io::StTensorSpec spec;
-    const void* data = nullptr;
-    std::size_t bytes = 0;
-};
-
-Status load_hf_tensor(HfShardSet& shards, const std::string& name, LoadedHfTensor& out) {
-    auto sit = shards.shard_for_tensor.find(name);
-    if (sit == shards.shard_for_tensor.end()) {
-        return Status::invalid_argument(("hf tensor not found: " + name).c_str(), __FILE__,
-                                        __LINE__);
-    }
-    auto reader_result = shards.reader_for_shard(sit->second);
-    if (!reader_result.ok()) return reader_result.status();
-    auto spec_result = reader_result.value()->tensor_spec(name);
-    if (!spec_result.ok()) return spec_result.status();
-    out.spec = spec_result.value();
-    auto data_result = reader_result.value()->tensor_data(name, out.bytes);
-    if (!data_result.ok()) return data_result.status();
-    out.data = data_result.value();
-    return Status::make_ok();
-}
-
-
 Status synthesize_fp8_perchannel_tensor(
     const shelf::io::SafetensorsReader* reader,
+    HfShardSet& shards,
     HfQuantizedSource& source,
     const std::string& canonical,
     const std::string& scale_name,
@@ -450,9 +451,10 @@ Status synthesize_fp8_perchannel_tensor(
     Status st = spec_bytes(codes_spec, 1, codes_bytes);
     if (!st.ok()) return st;
 
-    auto scale_spec_result = reader->tensor_spec(scale_name);
-    if (!scale_spec_result.ok()) return scale_spec_result.status();
-    const shelf::io::StTensorSpec& scale_spec = scale_spec_result.value();
+    LoadedHfTensor scale;
+    Status loaded = load_hf_tensor(shards, scale_name, scale);
+    if (!loaded.ok()) return loaded;
+    const auto& scale_spec = scale.spec;
     if (scale_spec.dtype != shelf::io::SType::F32 ||
         !((scale_spec.shape.size() == 1u && scale_spec.shape[0] == n) ||
           (scale_spec.shape.size() == 2u && scale_spec.shape[0] == n &&
@@ -461,9 +463,7 @@ Status synthesize_fp8_perchannel_tensor(
             ("hf fp8 per-channel scale must be F32 [n]: " + scale_name).c_str(),
             __FILE__, __LINE__);
     }
-    std::size_t scale_src_bytes = 0;
-    auto scale_data = reader->tensor_data(scale_name, scale_src_bytes);
-    if (!scale_data.ok()) return scale_data.status();
+    const std::size_t scale_src_bytes = scale.bytes;
     if (scale_src_bytes != n * sizeof(float)) {
         return Status::invalid_argument(
             ("hf fp8 per-channel scale byte count mismatch: " + scale_name).c_str(),
@@ -478,6 +478,12 @@ Status synthesize_fp8_perchannel_tensor(
             __FILE__, __LINE__);
     }
 
+    if (scale_spec.shape.size() == 2) {
+        auto& rows = source.fp32_scale_staging[scale_name];
+        rows.resize(n);
+        std::memcpy(rows.data(), scale.data, scale_src_bytes);
+    }
+
     out.role = "weight";
     out.encoding = QuantizedEncoding::Fp8PerChannel;
     out.layout = quantization::manifest::kFp8PerChannelLayoutName;
@@ -487,7 +493,7 @@ Status synthesize_fp8_perchannel_tensor(
     out.scale_block_k = 0;
     out.codes = make_ref(canonical, "U8", codes_data.value(), codes_src_bytes, with_crc);
     out.metadata1 =
-        make_ref(scale_name, "F32", scale_data.value(), scale_src_bytes, with_crc);
+        make_ref(scale_name, "F32", scale.data, scale_src_bytes, with_crc);
     source.shard_for_physical[canonical] = codes_shard;
     source.shard_for_physical[scale_name] = scale_shard;
     return Status::make_ok();
@@ -956,7 +962,7 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
                         __FILE__, __LINE__);
                 }
                 Status adapter = synthesize_fp8_tensor(
-                    reader, source, canonical, scale_inv_name, *codes_shard, *scale_inv_shard,
+                    reader, *shard_set, source, canonical, scale_inv_name, *codes_shard, *scale_inv_shard,
                     meta, with_crc);
                 if (!adapter.ok()) return adapter;
             } else if (scale_shard != nullptr) {
@@ -971,11 +977,11 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
                 Status adapter = Status::make_ok();
                 if (codes_spec_result.value().dtype == shelf::io::SType::U8) {
                     adapter = synthesize_mxfp4_tensor(
-                        reader, source, canonical, scale_name, *codes_shard, *scale_shard,
+                        reader, *shard_set, source, canonical, scale_name, *codes_shard, *scale_shard,
                         meta, with_crc);
                 } else if (codes_spec_result.value().dtype == shelf::io::SType::F8_E4M3) {
                     adapter = synthesize_fp8_perchannel_tensor(
-                        reader, source, canonical, scale_name, *codes_shard, *scale_shard,
+                        reader, *shard_set, source, canonical, scale_name, *codes_shard, *scale_shard,
                         meta, with_crc);
                 } else {
                     return Status::unsupported(

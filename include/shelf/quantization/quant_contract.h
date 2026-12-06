@@ -80,13 +80,17 @@ inline Status validate_weight_scale_spec(const WeightQuantSpec& spec) {
             "weight quant spec is missing its scale", __FILE__, __LINE__);
     }
     const WeightScaleSpec& scale = *spec.scale;
-    if (scale.granularity != ScaleGranularity::MatrixBlock) {
+    if (scale.granularity != fixed->granularity) {
         return Status::invalid_argument(
-            "weight scale granularity must be matrix_block", __FILE__, __LINE__);
+            "weight scale granularity does not match the encoding", __FILE__, __LINE__);
     }
     const uint32_t n = scale.block.n;
     const uint32_t k = scale.block.k;
-    if (n == 0 || k == 0 || (n & (n - 1u)) != 0u || (k & (k - 1u)) != 0u ||
+    if (scale.granularity == ScaleGranularity::PerRow) {
+        if (n != 1u || k != 0u) {
+            return Status::invalid_argument("invalid per-row scale block", __FILE__, __LINE__);
+        }
+    } else if (n == 0 || k == 0 || (n & (n - 1u)) != 0u || (k & (k - 1u)) != 0u ||
         k < kQuantBlockElements) {
         return Status::invalid_argument(
             "weight scale block shape must be powers of two with k >= 32", __FILE__, __LINE__);
@@ -103,6 +107,8 @@ inline Status validate_weight_scale_spec(const WeightQuantSpec& spec) {
 }
 
 inline Status validate_payload_contract(const QuantizedTensorDescriptor& desc) {
+    const Status scale_status = validate_weight_scale_spec(desc.quant);
+    if (!scale_status.ok()) return scale_status;
     if (desc.logical_shape.empty()) {
         return Status::invalid_argument(
             "quantized tensor logical_shape is empty", __FILE__, __LINE__);
@@ -254,6 +260,13 @@ inline Status validate_payload_contract(const QuantizedTensorDescriptor& desc) {
             "block scale requires a matrix shape", __FILE__, __LINE__);
     }
     const uint64_t n = static_cast<uint64_t>(desc.logical_shape[desc.logical_shape.size() - 2]);
+    if (scale_spec.granularity == ScaleGranularity::PerRow) {
+        std::vector<uint64_t> rows(desc.logical_shape.begin(), desc.logical_shape.end() - 1);
+        if (k_padded != logical_k || k_padded % format->block_elements != 0 || scale->shape != rows) {
+            return Status::invalid_argument("invalid per-row payload shape", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
     if ((k_padded % scale_spec.block.k) != 0) {
         return Status::invalid_argument(
             "quantized k_padded is not a multiple of the scale block", __FILE__, __LINE__);
@@ -278,8 +291,6 @@ inline Status validate_quantized_tensor(const QuantizedTensorDescriptor& desc) {
         return Status::unsupported(
             "only row-major weight layouts are supported", __FILE__, __LINE__);
     }
-    Status spec_status = validate_weight_scale_spec(desc.quant);
-    if (!spec_status.ok()) return spec_status;
     if (desc.layout.layout_id != canonical_layout_name(desc.quant.encoding)) {
         return Status::invalid_argument(
             "quantized layout_id does not match the encoding", __FILE__, __LINE__);

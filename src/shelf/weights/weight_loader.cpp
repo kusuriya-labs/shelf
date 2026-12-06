@@ -901,6 +901,32 @@ Result<MatrixWeight> load_quantized_matrix_impl(
 
 }
 
+namespace {
+
+bool safe_shard_name(const std::string& shard) {
+    const fs::path path(shard);
+    return !shard.empty() && shard.find(char{0}) == std::string::npos &&
+           shard.find('\\') == std::string::npos && path.is_relative() &&
+           !path.filename().empty() && std::find(path.begin(), path.end(), "..") == path.end();
+}
+
+Result<fs::path> resolve_shard(const std::string& directory, const std::string& name) {
+    if (!safe_shard_name(name)) {
+        return Status::invalid_argument("invalid shard name", __FILE__, __LINE__);
+    }
+    std::error_code ec;
+    const auto root = fs::canonical(directory, ec);
+    if (ec) return Status::invalid_argument("invalid model directory", __FILE__, __LINE__);
+    const auto path = fs::weakly_canonical(root / name, ec);
+    const auto relative = path.lexically_relative(root);
+    if (ec || relative.empty() || *relative.begin() == "..") {
+        return Status::invalid_argument("shard escapes model directory", __FILE__, __LINE__);
+    }
+    return path;
+}
+
+}
+
 Result<SafetensorsCollection> SafetensorsCollection::open(const std::string& model_dir) {
     SafetensorsCollection col;
     col.model_dir_ = model_dir;
@@ -923,7 +949,14 @@ Result<SafetensorsCollection> SafetensorsCollection::open(const std::string& mod
         }
         for (auto it = index_json["weight_map"].begin();
              it != index_json["weight_map"].end(); ++it) {
-            col.weight_map_[it.key()] = it.value().get<std::string>();
+            if (!it.value().is_string()) {
+                return Status::invalid_argument("shard name must be a string", __FILE__, __LINE__);
+            }
+            const auto& shard = it.value().get_ref<const std::string&>();
+            if (!safe_shard_name(shard)) {
+                return Status::invalid_argument("invalid shard name in index", __FILE__, __LINE__);
+            }
+            col.weight_map_[it.key()] = shard;
         }
     } else {
         const fs::path single = fs::path(model_dir) / "model.safetensors";
@@ -947,27 +980,14 @@ Result<const void*> SafetensorsCollection::tensor_data(const std::string& name, 
     return reader_result.value()->tensor_data(name, out_bytes);
 }
 
-namespace {
-
-bool safe_shard_name(const std::string& shard) {
-    if (shard.empty() || shard.front() == '/') return false;
-    if (shard.find("..") != std::string::npos) return false;
-    if (shard.find('\\') != std::string::npos) return false;
-    return shard.find('/') == std::string::npos;
-}
-
-}  // namespace
-
 Result<std::string> SafetensorsCollection::tensor_shard(const std::string& name) const {
     std::string shard = shard_for(name);
     if (shard.empty()) {
         return Status::invalid_argument(
             ("tensor not found: " + name).c_str(), __FILE__, __LINE__);
     }
-    if (!safe_shard_name(shard)) {
-        return Status::invalid_argument(
-            ("unsafe shard name: " + shard).c_str(), __FILE__, __LINE__);
-    }
+    auto path = resolve_shard(model_dir_, shard);
+    if (!path.ok()) return path.status();
     return shard;
 }
 
@@ -986,10 +1006,6 @@ Result<io::StAxisSpan> SafetensorsCollection::axis_span(const std::string& name,
 }
 
 Result<std::uint64_t> SafetensorsCollection::shard_file_size(const std::string& shard) const {
-    if (!safe_shard_name(shard)) {
-        return Status::invalid_argument(
-            ("unsafe shard name: " + shard).c_str(), __FILE__, __LINE__);
-    }
     auto reader_result = open_shard(shard);
     if (!reader_result.ok()) return reader_result.status();
     return reader_result.value()->file_size();
@@ -1020,8 +1036,9 @@ Result<const io::SafetensorsReader*> SafetensorsCollection::open_shard(const std
         return &existing->second;
     }
 
-    std::string path = model_dir_ + "/" + shard;
-    auto reader_result = io::SafetensorsReader::open(path);
+    auto path = resolve_shard(model_dir_, shard);
+    if (!path.ok()) return path.status();
+    auto reader_result = io::SafetensorsReader::open(path.value().string());
     if (!reader_result.ok()) return reader_result.status();
 
     auto inserted = shard_readers_.emplace(shard, reader_result.release());

@@ -72,6 +72,23 @@ int run() {
               "fp8 default scale 128x128 f32");
     }
 
+    {
+        auto d = make_desc(QuantizedEncoding::Fp8, 5, 256);
+        d.quant = default_weight_quant_spec(QuantizedEncoding::Fp8PerChannel);
+        const auto block = d.quant.scale->block;
+        const auto grid = derive_scale_grid(5, 256, block);
+        check(grid.n == 5 && grid.k == 1 && scale_index(4, 255, block, grid) == 4, "full-row scale grid");
+        d.layout.layout_id = canonical_layout_name(d.quant.encoding);
+        d.payloads[1].shape = {5};
+        check(validate_quantized_tensor(d).ok(), "per-row descriptor");
+        d.payloads[1].shape = {5, 1};
+        check(!validate_payload_contract(d).ok(), "per-row descriptor requires normalized scale");
+        d.quant.scale.reset();
+        check(!validate_payload_contract(d).ok(), "missing optional scale in direct validation");
+        d.quant = default_weight_quant_spec(QuantizedEncoding::Fp8);
+        d.quant.scale->block.k = 0;
+        check(!validate_payload_contract(d).ok(), "zero divisor in direct validation");
+    }
     check(validate_quantized_tensor(make_desc(QuantizedEncoding::Bf16, 1024, 1024)).ok(),
           "bf16 descriptor valid");
     check(validate_quantized_tensor(make_desc(QuantizedEncoding::Fp8, 17408, 5120)).ok(),

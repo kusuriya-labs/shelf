@@ -4,7 +4,15 @@
 #include <kv_tier.h>
 #endif
 
+#include <shelf/runtime/executor.h>
+#include <shelf/runtime/prefix_cache.h>
 #include <algorithm>
+#include <bit>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <sys/stat.h>
+#include <nlohmann/json.hpp>
 #include <cstring>
 #include <utility>
 
@@ -78,9 +86,87 @@ struct SingleLeaseGuard {
 
 }
 
+uint64_t kv_tier_execution_tag(const ExecutorConfig& config) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) { h = fnv1a_mix(h, v); };
+    auto rope = [&](const EffectiveRopeProfile& p) {
+        mix(static_cast<uint64_t>(p.type));
+        mix(p.rotary_dim);
+        mix(p.original_max_position_embeddings);
+        for (double v : {p.theta, p.factor, p.attention_factor, p.beta_fast, p.beta_slow, p.alpha})
+            mix(std::bit_cast<uint64_t>(v));
+        mix(p.truncate);
+        mix(p.float32_frequencies);
+    };
+    rope(config.rope_profile);
+    for (const auto& p : config.rope_profiles) rope(p);
+    mix(config.rope.rotary_dim);
+    mix(std::bit_cast<uint32_t>(config.rope.legacy_theta));
+    mix(config.loop_depth);
+    mix(static_cast<uint64_t>(config.loop_gate));
+    mix(std::bit_cast<uint32_t>(config.loop_cd_alpha));
+    mix(config.loop_core_start);
+    mix(config.loop_core_end);
+    mix(config.target_hidden_tap_count);
+    for (auto tap : config.target_hidden_taps) mix(tap);
+    return h;
+}
+
+Result<uint64_t> kv_tier_model_namespace(uint64_t shared_namespace, uint64_t state_tag,
+                                         uint64_t execution_tag, const std::string& model_dir,
+                                         const std::string& adapter, const std::string& draft) {
+    namespace fs = std::filesystem;
+    if (model_dir.empty()) return Status::invalid_argument("missing tier model directory", __FILE__, __LINE__);
+    uint64_t h = fnv1a_mix(fnv1a_mix(shared_namespace, state_tag), execution_tag);
+    try {
+        for (const auto* input : {&model_dir, &adapter, &draft}) {
+            h = fnv1a_mix(h, input->empty());
+            if (input->empty()) continue;
+            const auto root = fs::canonical(*input);
+            std::set<fs::path> files;
+            if (fs::is_directory(root)) {
+                for (const auto& entry : fs::directory_iterator(root)) {
+                    const auto& path = entry.path();
+                    if (path.extension() == ".safetensors" || path.extension() == ".json")
+                        files.insert(path);
+                }
+                const auto index = root / "model.safetensors.index.json";
+                if (files.contains(index)) {
+                    std::ifstream stream(index);
+                    const auto json = nlohmann::json::parse(stream);
+                    for (const auto& name : json.at("weight_map"))
+                        files.insert(root / name.get<std::string>());
+                }
+            } else {
+                files.insert(root);
+                auto sidecar = root;
+                files.insert(sidecar.replace_extension(".json"));
+            }
+            if (files.empty()) return Status::invalid_argument("no tier model files", __FILE__, __LINE__);
+            for (const auto& path : files) {
+                struct stat info{};
+                if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+                    return Status::invalid_argument("unreadable tier model file", __FILE__, __LINE__);
+                h = fnv1a_mix(h, path.native().size());
+                for (unsigned char c : path.native()) h = fnv1a_mix(h, c);
+                h = fnv1a_mix(h, info.st_dev);
+                h = fnv1a_mix(h, info.st_ino);
+                h = fnv1a_mix(h, info.st_size);
+                h = fnv1a_mix(h, info.st_ctim.tv_sec);
+                h = fnv1a_mix(h, info.st_ctim.tv_nsec);
+            }
+        }
+    } catch (const fs::filesystem_error& e) {
+        return Status::invalid_argument(e.what(), __FILE__, __LINE__);
+    } catch (const nlohmann::json::exception& e) {
+        return Status::invalid_argument(e.what(), __FILE__, __LINE__);
+    }
+    return h;
+}
+
 uint64_t compute_kv_tier_state_tag(
     const PagedKVPool& pool,
-    std::size_t state_bytes) noexcept {
+    std::size_t state_bytes, const PrefixStateBindings* bindings, uint32_t ring_bytes) noexcept {
     uint64_t h = 14695981039346656037ull;
     h = fnv1a_mix(h, static_cast<uint64_t>(pool.dtype()));
     h = fnv1a_mix(h, pool.page_tokens());
@@ -96,6 +182,22 @@ uint64_t compute_kv_tier_state_tag(
         h = fnv1a_mix(h, packed_fmt);
     }
     h = fnv1a_mix(h, static_cast<uint64_t>(state_bytes));
+    h = fnv1a_mix(h, ring_bytes);
+    if (bindings) {
+        if (bindings->gdn) {
+            const auto& g = bindings->gdn->layout();
+            for (auto v : {g.num_gdn_states, g.conv_dim, g.conv_dim_padded, g.conv_history,
+                           g.conv_history_stride, g.num_v_heads, g.head_k, g.head_v}) h = fnv1a_mix(h, v);
+        }
+        if (bindings->qsa) {
+            const auto& q = bindings->qsa->layout();
+            for (auto v : {q.num_qsa_states, q.head_dim, q.compress_ratio, q.max_blocks}) h = fnv1a_mix(h, v);
+        }
+        if (bindings->ple) {
+            const auto& p = bindings->ple->layout();
+            for (auto v : {p.num_ple_states, p.channels, p.history}) h = fnv1a_mix(h, v);
+        }
+    }
     return h;
 }
 

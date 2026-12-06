@@ -25,47 +25,38 @@ Result<GdnStatePool> GdnStatePool::create(
     pool.layout_ = layout;
     pool.used_count_ = 0;
     pool.reserved_bytes_ = 0;
-    pool.initialized_.resize(max_sequences, false);
-    if (layout.num_gdn_states == 0) return pool;
+    if (layout.num_gdn_states == 0) {
+        pool.initialized_.resize(max_sequences, false);
+        return pool;
+    }
 
-    std::size_t conv_bytes =
-        static_cast<std::size_t>(max_sequences)
-        * layout.num_gdn_states
-        * layout.conv_history
-        * layout.conv_history_stride
-        * sizeof(bf16_t);
+    const std::size_t conv_shape[] = {max_sequences, layout.num_gdn_states,
+                                      layout.conv_history, layout.conv_history_stride};
+    const std::size_t rec_shape[] = {max_sequences, layout.num_gdn_states, layout.num_v_heads,
+                                     layout.head_k, layout.head_v};
+    std::size_t conv_strides[4], rec_strides[5];
+    auto dense_bytes = [](const auto& shape, auto& strides, std::size_t element_bytes,
+                          std::size_t& bytes) {
+        std::size_t elements = 1;
+        for (std::size_t i = std::size(shape); i-- > 0;) {
+            strides[i] = elements;
+            Status st = checked_mul(elements, shape[i], elements, __FILE__, __LINE__);
+            if (!st.ok()) return st;
+        }
+        return checked_mul(elements, element_bytes, bytes, __FILE__, __LINE__);
+    };
+    std::size_t conv_bytes, rec_bytes;
+    auto st = dense_bytes(conv_shape, conv_strides, sizeof(bf16_t), conv_bytes);
+    if (!st.ok()) return st;
+    st = dense_bytes(rec_shape, rec_strides, sizeof(GdnStateScalar), rec_bytes);
+    if (!st.ok()) return st;
+    st = checked_add(conv_bytes, rec_bytes, __FILE__, __LINE__);
+    if (!st.ok()) return st;
 
     auto conv_alloc = arena.allocate_aligned(conv_bytes, 256);
-    if (!conv_alloc.ok()) {
-        return conv_alloc.status();
-    }
-
-    std::size_t rec_bytes =
-        static_cast<std::size_t>(max_sequences)
-        * layout.num_gdn_states
-        * layout.num_v_heads
-        * layout.head_k
-        * layout.head_v
-        * sizeof(GdnStateScalar);
-
+    if (!conv_alloc.ok()) return conv_alloc.status();
     auto rec_alloc = arena.allocate_aligned(rec_bytes, 256);
-    if (!rec_alloc.ok()) {
-        return rec_alloc.status();
-    }
-
-    std::size_t conv_shape[4] = {
-        static_cast<std::size_t>(max_sequences),
-        layout.num_gdn_states,
-        layout.conv_history,
-        layout.conv_history_stride,
-    };
-    std::size_t conv_strides[4] = {
-        layout.num_gdn_states * layout.conv_history * layout.conv_history_stride,
-        layout.conv_history * layout.conv_history_stride,
-        layout.conv_history_stride,
-        1,
-    };
-
+    if (!rec_alloc.ok()) return rec_alloc.status();
     auto conv_tensor = gpu::Tensor::create<bf16_t>(
         conv_alloc.value(),
         conv_shape,
@@ -75,21 +66,6 @@ Result<GdnStatePool> GdnStatePool::create(
     if (!conv_tensor.ok()) {
         return conv_tensor.status();
     }
-
-    std::size_t rec_shape[5] = {
-        static_cast<std::size_t>(max_sequences),
-        layout.num_gdn_states,
-        layout.num_v_heads,
-        layout.head_k,
-        layout.head_v,
-    };
-    std::size_t rec_strides[5] = {
-        layout.num_gdn_states * layout.num_v_heads * layout.head_k * layout.head_v,
-        layout.num_v_heads * layout.head_k * layout.head_v,
-        layout.head_k * layout.head_v,
-        layout.head_v,
-        1,
-    };
 
     auto rec_tensor = gpu::Tensor::create<GdnStateScalar>(
         rec_alloc.value(),
@@ -101,6 +77,7 @@ Result<GdnStatePool> GdnStatePool::create(
         return rec_tensor.status();
     }
 
+    pool.initialized_.resize(max_sequences, false);
     pool.conv_memory_ = conv_tensor.value();
     pool.recurrent_memory_ = rec_tensor.value();
     pool.reserved_bytes_ = conv_bytes + rec_bytes;
@@ -128,13 +105,9 @@ Status GdnStatePool::initialize(
 
     bf16_t* conv_base = conv_memory_.data<bf16_t>();
     std::size_t slot_offset_conv =
-        slot * layout_.num_gdn_states * layout_.conv_history * layout_.conv_history_stride;
+        slot * conv_memory_.strides_data()[0];
 
-    std::size_t conv_bytes =
-        layout_.num_gdn_states
-        * layout_.conv_history
-        * layout_.conv_history_stride
-        * sizeof(bf16_t);
+    std::size_t conv_bytes = conv_memory_.strides_data()[0] * sizeof(bf16_t);
 
     hipError_t err = hipMemsetAsync(
         conv_base + slot_offset_conv,
@@ -148,14 +121,9 @@ Status GdnStatePool::initialize(
 
     GdnStateScalar* rec_base = recurrent_memory_.data<GdnStateScalar>();
     std::size_t slot_offset_rec =
-        slot * layout_.num_gdn_states * layout_.num_v_heads * layout_.head_k * layout_.head_v;
+        slot * recurrent_memory_.strides_data()[0];
 
-    std::size_t rec_bytes =
-        layout_.num_gdn_states
-        * layout_.num_v_heads
-        * layout_.head_k
-        * layout_.head_v
-        * sizeof(GdnStateScalar);
+    std::size_t rec_bytes = recurrent_memory_.strides_data()[0] * sizeof(GdnStateScalar);
 
     err = hipMemsetAsync(
         rec_base + slot_offset_rec,
@@ -189,13 +157,9 @@ Status GdnStatePool::reset(
 
     bf16_t* conv_base = conv_memory_.data<bf16_t>();
     std::size_t slot_offset_conv =
-        slot * layout_.num_gdn_states * layout_.conv_history * layout_.conv_history_stride;
+        slot * conv_memory_.strides_data()[0];
 
-    std::size_t conv_bytes =
-        layout_.num_gdn_states
-        * layout_.conv_history
-        * layout_.conv_history_stride
-        * sizeof(bf16_t);
+    std::size_t conv_bytes = conv_memory_.strides_data()[0] * sizeof(bf16_t);
 
     hipError_t err = hipMemsetAsync(
         conv_base + slot_offset_conv,
@@ -209,14 +173,9 @@ Status GdnStatePool::reset(
 
     GdnStateScalar* rec_base = recurrent_memory_.data<GdnStateScalar>();
     std::size_t slot_offset_rec =
-        slot * layout_.num_gdn_states * layout_.num_v_heads * layout_.head_k * layout_.head_v;
+        slot * recurrent_memory_.strides_data()[0];
 
-    std::size_t rec_bytes =
-        layout_.num_gdn_states
-        * layout_.num_v_heads
-        * layout_.head_k
-        * layout_.head_v
-        * sizeof(GdnStateScalar);
+    std::size_t rec_bytes = recurrent_memory_.strides_data()[0] * sizeof(GdnStateScalar);
 
     err = hipMemsetAsync(
         rec_base + slot_offset_rec,
@@ -250,14 +209,14 @@ GDNState GdnStatePool::gdn_state(
     SequenceSlotId slot,
     uint32_t state_index) const
 {
-    if (state_index >= layout_.num_gdn_states) {
+    if (slot >= max_slots_ || state_index >= layout_.num_gdn_states) {
         return GDNState{};
     }
 
     std::size_t slot_conv_offset =
-        slot * layout_.num_gdn_states * layout_.conv_history * layout_.conv_history_stride;
+        slot * conv_memory_.strides_data()[0];
     std::size_t state_conv_offset =
-        state_index * layout_.conv_history * layout_.conv_history_stride;
+        state_index * conv_memory_.strides_data()[1];
 
     std::size_t conv_shape[2] = {layout_.conv_history, layout_.conv_history_stride};
     std::size_t conv_strides[2] = {layout_.conv_history_stride, 1};
@@ -265,19 +224,19 @@ GDNState GdnStatePool::gdn_state(
     gpu::DeviceAllocationView conv_view = gpu::GpuArena::make_view(
         reinterpret_cast<std::byte*>(
             conv_memory_.data<bf16_t>() + slot_conv_offset + state_conv_offset),
-        layout_.conv_history * layout_.conv_history_stride * sizeof(bf16_t),
+        conv_memory_.strides_data()[1] * sizeof(bf16_t),
         device_);
 
     auto conv_result = gpu::Tensor::create<bf16_t>(conv_view, conv_shape, 2, conv_strides);
 
     std::size_t slot_rec_offset =
-        slot * layout_.num_gdn_states * layout_.num_v_heads * layout_.head_k * layout_.head_v;
+        slot * recurrent_memory_.strides_data()[0];
     std::size_t state_rec_offset =
-        state_index * layout_.num_v_heads * layout_.head_k * layout_.head_v;
+        state_index * recurrent_memory_.strides_data()[1];
 
     std::size_t rec_shape[3] = {layout_.num_v_heads, layout_.head_k, layout_.head_v};
     std::size_t rec_strides[3] = {
-        layout_.head_k * layout_.head_v,
+        recurrent_memory_.strides_data()[2],
         layout_.head_v,
         1,
     };
@@ -285,7 +244,7 @@ GDNState GdnStatePool::gdn_state(
     gpu::DeviceAllocationView rec_view = gpu::GpuArena::make_view(
         reinterpret_cast<std::byte*>(
             recurrent_memory_.data<GdnStateScalar>() + slot_rec_offset + state_rec_offset),
-        layout_.num_v_heads * layout_.head_k * layout_.head_v * sizeof(GdnStateScalar),
+        recurrent_memory_.strides_data()[1] * sizeof(GdnStateScalar),
         device_);
 
     auto rec_result = gpu::Tensor::create<GdnStateScalar>(rec_view, rec_shape, 3, rec_strides);
@@ -327,12 +286,8 @@ Status GdnStatePool::copy_slot_from(
 
     if (layout_.num_gdn_states == 0) return Status::make_ok();
 
-    const std::size_t conv_slot_elems =
-        static_cast<std::size_t>(layout_.num_gdn_states)
-        * layout_.conv_history * layout_.conv_history_stride;
-    const std::size_t rec_slot_elems =
-        static_cast<std::size_t>(layout_.num_gdn_states)
-        * layout_.num_v_heads * layout_.head_k * layout_.head_v;
+    const auto conv_slot_elems = conv_memory_.strides_data()[0];
+    const auto rec_slot_elems = recurrent_memory_.strides_data()[0];
 
     bf16_t* dst_conv = conv_memory_.data<bf16_t>()
         + static_cast<std::size_t>(dst_slot) * conv_slot_elems;

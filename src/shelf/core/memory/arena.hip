@@ -195,46 +195,40 @@ Status GpuArena::ensure_committed(std::size_t required_end) {
     return Status::make_ok();
 }
 
-namespace {
-
-Status free_arena_base(
-    int device, bool vmm, void* base, std::size_t reserved_bytes,
-    const std::vector<GpuArena::VmmMapping>& mappings) {
-    if (device < 0) {
-        return Status::invalid_state("arena device invalid", __FILE__, __LINE__);
-    }
-    auto dev_result = ScopedDevice::create(device);
-    if (!dev_result.ok()) {
-        return dev_result.status();
-    }
-    if (vmm) {
-        for (const auto& m : mappings) {
-            discard_cleanup_result(hipMemUnmap(
-                reinterpret_cast<void*>(
-                    reinterpret_cast<char*>(base) + m.offset),
-                m.bytes));
-            discard_cleanup_result(hipMemRelease(m.handle));
-        }
-        discard_cleanup_result(hipMemAddressFree(base, reserved_bytes));
-        return Status::make_ok();
-    }
-    const hipError_t e = hipFree(base);
-    if (e != hipSuccess) {
-        return Status::hip_error("hipFree", hipGetErrorString(e), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
-}
-
 Status GpuArena::shutdown() {
-    if (base_ == nullptr) {
-        return Status::make_ok();
+    shutdown_ = true;
+    if (!base_) return Status::make_ok();
+    auto device = ScopedDevice::create(device_);
+    if (!device.ok()) return device.status();
+
+    if (vmm_) {
+        Status first = Status::make_ok();
+        for (auto& mapping : mappings_) {
+            if (mapping.bytes) {
+                auto err = hipMemUnmap(static_cast<char*>(base_) + mapping.offset, mapping.bytes);
+                if (err != hipSuccess) {
+                    if (first.ok()) first = Status::hip_error("hipMemUnmap", hipGetErrorString(err), __FILE__, __LINE__);
+                    continue;
+                }
+                mapping.bytes = 0;
+            }
+            if (mapping.handle) {
+                auto err = hipMemRelease(mapping.handle);
+                if (err != hipSuccess) {
+                    if (first.ok()) first = Status::hip_error("hipMemRelease", hipGetErrorString(err), __FILE__, __LINE__);
+                } else {
+                    mapping.handle = {};
+                }
+            }
+        }
+        if (!first.ok()) return first;
+        mappings_.clear();
+        const auto err = hipMemAddressFree(base_, reserved_bytes_);
+        if (err != hipSuccess) return Status::hip_error("hipMemAddressFree", hipGetErrorString(err), __FILE__, __LINE__);
+    } else {
+        const auto err = hipFree(base_);
+        if (err != hipSuccess) return Status::hip_error("hipFree", hipGetErrorString(err), __FILE__, __LINE__);
     }
-
-    Status error = free_arena_base(device_, vmm_, base_, reserved_bytes_, mappings_);
-    mappings_.clear();
-
     device_ = -1;
     base_ = nullptr;
     capacity_ = 0;
@@ -244,30 +238,12 @@ Status GpuArena::shutdown() {
     minimum_granularity_ = 0;
     recommended_granularity_ = 0;
     commit_quantum_ = 0;
-    shutdown_ = true;
-
-    return error;
+    return Status::make_ok();
 }
 
 void GpuArena::release_noexcept() {
-    if (base_) {
-        auto error = free_arena_base(device_, vmm_, base_, reserved_bytes_, mappings_);
-        if (!error.ok()) {
-            std::cerr << "arena destructor: free failed: "
-                      << error.message() << std::endl;
-        }
-        mappings_.clear();
-        base_ = nullptr;
-    }
-    device_ = -1;
-    capacity_ = 0;
-    offset_ = 0;
-    reserved_bytes_ = 0;
-    committed_bytes_ = 0;
-    minimum_granularity_ = 0;
-    recommended_granularity_ = 0;
-    commit_quantum_ = 0;
-    shutdown_ = true;
+    auto error = shutdown();
+    if (!error.ok()) std::cerr << "arena cleanup: " << error.message() << std::endl;
 }
 
 GpuArena::~GpuArena() noexcept {
@@ -275,55 +251,25 @@ GpuArena::~GpuArena() noexcept {
 }
 
 GpuArena::GpuArena(GpuArena&& other) noexcept
-    : device_(other.device_),
-      base_(other.base_),
-      capacity_(other.capacity_),
-      offset_(other.offset_),
-      vmm_(other.vmm_),
-      reserved_bytes_(other.reserved_bytes_),
-      committed_bytes_(other.committed_bytes_),
-      minimum_granularity_(other.minimum_granularity_),
-      recommended_granularity_(other.recommended_granularity_),
-      commit_quantum_(other.commit_quantum_),
-      mappings_(std::move(other.mappings_)) {
-    other.device_ = -1;
-    other.base_ = nullptr;
-    other.capacity_ = 0;
-    other.offset_ = 0;
-    other.reserved_bytes_ = 0;
-    other.committed_bytes_ = 0;
-    other.minimum_granularity_ = 0;
-    other.recommended_granularity_ = 0;
-    other.commit_quantum_ = 0;
-    other.mappings_.clear();
-    other.shutdown_ = true;
+    : GpuArena() {
+    *this = std::move(other);
 }
 
 GpuArena& GpuArena::operator=(GpuArena&& other) noexcept {
     if (this != &other) {
-        release_noexcept();
-        device_ = other.device_;
-        base_ = other.base_;
-        capacity_ = other.capacity_;
-        offset_ = other.offset_;
-        vmm_ = other.vmm_;
-        reserved_bytes_ = other.reserved_bytes_;
-        committed_bytes_ = other.committed_bytes_;
-        minimum_granularity_ = other.minimum_granularity_;
-        recommended_granularity_ = other.recommended_granularity_;
-        commit_quantum_ = other.commit_quantum_;
-        mappings_ = std::move(other.mappings_);
-        other.device_ = -1;
-        other.base_ = nullptr;
-        other.capacity_ = 0;
-        other.offset_ = 0;
-        other.reserved_bytes_ = 0;
-        other.committed_bytes_ = 0;
-        other.minimum_granularity_ = 0;
-        other.recommended_granularity_ = 0;
-        other.commit_quantum_ = 0;
-        other.mappings_.clear();
-        other.shutdown_ = true;
+        std::swap(device_, other.device_);
+        std::swap(base_, other.base_);
+        std::swap(capacity_, other.capacity_);
+        std::swap(offset_, other.offset_);
+        std::swap(shutdown_, other.shutdown_);
+        std::swap(vmm_, other.vmm_);
+        std::swap(reserved_bytes_, other.reserved_bytes_);
+        std::swap(committed_bytes_, other.committed_bytes_);
+        std::swap(minimum_granularity_, other.minimum_granularity_);
+        std::swap(recommended_granularity_, other.recommended_granularity_);
+        std::swap(commit_quantum_, other.commit_quantum_);
+        std::swap(mappings_, other.mappings_);
+        other.release_noexcept();
     }
     return *this;
 }
@@ -430,7 +376,7 @@ Status ArenaSet::shutdown() {
         }
     }
 
-    shutdown_ = true;
+    shutdown_ = first_error.ok();
 
     return first_error;
 }

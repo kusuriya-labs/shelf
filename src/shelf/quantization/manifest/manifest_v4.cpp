@@ -152,7 +152,10 @@ std::vector<uint64_t> codes_shape_of(
 }
 
 std::vector<uint64_t> scale_shape_of(
-    const std::vector<int64_t>& logical_shape, uint64_t k_padded, WeightBlockShape block) {
+    const std::vector<int64_t>& logical_shape, uint64_t k_padded, WeightBlockShape block, QuantizedEncoding enc) {
+    if (enc == QuantizedEncoding::Fp8PerChannel) {
+        return {logical_shape.begin(), logical_shape.end() - 1};
+    }
     const uint64_t n = static_cast<uint64_t>(logical_shape[logical_shape.size() - 2]);
     const ScaleGrid grid = derive_scale_grid(n, k_padded, block);
     std::vector<uint64_t> shape(logical_shape.begin(), logical_shape.end() - 2);
@@ -265,6 +268,19 @@ Result<QuantizedTensorDescriptor> descriptor_from_v4(const nlohmann::json& tj) {
         ref.crc32 = pj.value("crc32", std::string());
         desc.payloads.push_back(std::move(ref));
     }
+    auto& scale = desc.quant.scale;
+    if (desc.quant.encoding == QuantizedEncoding::Fp8PerChannel && scale &&
+        scale->granularity == ScaleGranularity::MatrixBlock && scale->block.n == 1 &&
+        scale->block.k == 1 && desc.logical_shape.size() >= 2) {
+        for (auto& payload : desc.payloads) {
+            if (payload.role == QuantPayloadRole::Scale &&
+                payload_shape_equals(payload.shape, desc.logical_shape)) {
+                scale->granularity = ScaleGranularity::PerRow;
+                scale->block.k = 0;
+                payload.shape.pop_back();
+            }
+        }
+    }
     return desc;
 }
 
@@ -333,7 +349,7 @@ nlohmann::json tensor_to_v4(const QuantizedTensorMetadata& t) {
             t.scale_block_n != 0 ? t.scale_block_n : default_weight_block(enc).n,
             t.scale_block_k != 0 ? t.scale_block_k : default_weight_block(enc).k};
         nlohmann::json sj;
-        sj["granularity"] = granularity_name(ScaleGranularity::MatrixBlock);
+        sj["granularity"] = granularity_name(default_weight_scale_spec(enc)->granularity);
         sj["block_shape"]["n"] = block.n;
         sj["block_shape"]["k"] = block.k;
         sj["dtype"] = scalar_type_name(scale_semantic_dtype(enc));
@@ -440,7 +456,7 @@ nlohmann::json tensor_to_v4(const QuantizedTensorMetadata& t) {
         const WeightBlockShape scale_block{
             t.scale_block_n != 0 ? t.scale_block_n : default_weight_block(enc).n,
             t.scale_block_k != 0 ? t.scale_block_k : default_weight_block(enc).k};
-        for (const uint64_t dim : scale_shape_of(t.logical_shape, t.k_padded, scale_block)) {
+        for (const uint64_t dim : scale_shape_of(t.logical_shape, t.k_padded, scale_block, enc)) {
             shape.push_back(dim);
         }
         pj["shape"] = std::move(shape);
@@ -467,6 +483,7 @@ const char* v4_encoding_name(QuantizedEncoding enc) {
 
 Result<QuantizedEncoding> parse_v4_encoding(const std::string& name) {
     if (name == "bf16") return QuantizedEncoding::Bf16;
+    if (name == kFp8PerChannelEncodingName) return QuantizedEncoding::Fp8PerChannel;
     if (name == kFp8V4EncodingName) return QuantizedEncoding::Fp8;
     if (name == kMxfp4V4EncodingName) return QuantizedEncoding::Mxfp4;
     if (name == "exl3_trellis") return QuantizedEncoding::Exl3;
@@ -500,9 +517,14 @@ Result<QuantizedManifest> parse_quantized_manifest_v4(const std::string& json) {
         m.scope = j.value("scope", std::string());
         m.source_dtype = j.value("source_dtype", std::string());
         m.source_model_fingerprint = j.value("source_model_fingerprint", std::string());
-        m.logical_parameter_count = j.value("logical_parameter_count", 0u);
-        m.payload_bytes = j.value("payload_bytes", 0u);
-        m.padding_bytes = j.value("padding_bytes", 0u);
+        for (const char* field : {"logical_parameter_count", "payload_bytes", "padding_bytes"}) {
+            if (j.contains(field) && !j[field].is_number_unsigned()) {
+                return Status::invalid_argument("invalid unsigned manifest count", __FILE__, __LINE__);
+            }
+        }
+        m.logical_parameter_count = j.value("logical_parameter_count", uint64_t{0});
+        m.payload_bytes = j.value("payload_bytes", uint64_t{0});
+        m.padding_bytes = j.value("padding_bytes", uint64_t{0});
         m.effective_payload_bpw = j.value("effective_payload_bpw", 0.0);
         if (j.contains("aliases") && j["aliases"].is_object()) {
             for (auto it = j["aliases"].begin(); it != j["aliases"].end(); ++it) {
@@ -518,8 +540,14 @@ Result<QuantizedManifest> parse_quantized_manifest_v4(const std::string& json) {
             im.model_fingerprint = ij.value("model_fingerprint", std::string());
             im.corpus_sha256 = ij.value("corpus_sha256", std::string());
             if (ij.contains("coverage") && ij["coverage"].is_object()) {
-                im.required = ij["coverage"].value("required", 0u);
-                im.matched = ij["coverage"].value("matched", 0u);
+                const auto& coverage = ij["coverage"];
+                for (const char* field : {"required", "matched"}) {
+                    if (coverage.contains(field) && !coverage[field].is_number_unsigned()) {
+                        return Status::invalid_argument("invalid unsigned coverage count", __FILE__, __LINE__);
+                    }
+                }
+                im.required = coverage.value("required", uint64_t{0});
+                im.matched = coverage.value("matched", uint64_t{0});
             }
             m.imatrix = im;
         }

@@ -291,6 +291,7 @@ drafter ring の保存先は `PrefixCacheConfig::spec_ring_bytes` で指定す�
 実装は `include/shelf/runtime/kv_tier_adapter.h`・`src/shelf/runtime/kv_tier_adapter.cpp`・`src/shelf/runtime/prefix_cache.cpp`。
 
 - `KvTierAdapter` は `kv_tier_handle*`（L1/L2/L3 + 連鎖 SHA-256 Radix 索引、L3 は `O_DIRECT` + `io_uring`）とホスト側ステージング（`io_mutex_` で排他制御）のみを所有し、VRAM を保持しない。`PrefixCacheConfig::shared_kv_tier` として渡すことで、`ComputeSession` 破棄後も複数セッション間で L2/L3 ストアを共有できる。
+- 共有 tier のページと checkpoint は、テナント、共有名前空間、KV の形状、状態サイズ、RoPE とループの設定、モデルおよびアダプターのファイル識別情報で区別する。識別にはファイルのパス、デバイス番号、inode、サイズ、変更時刻（ctime）を使うため、同じ場所で重みを置き換えた場合も新しい名前空間を使う。
 - テナント分離（`KvTierTenantScope {tenant_id, shared_namespace}`）、プール形状と状態サイズから算出するレイアウト識別 `state_tag`（`compute_kv_tier_state_tag`）、`SpecRing` メタデータ（`ring_length` / `ring_next_position`）を含む `StateBlob` ヘッダ直列化、および RAII ガードによるリース即時解放を備える。
 - `PrefixCacheConfig` の `kv_tier_dir` / `kv_tier_l2_bytes` / `kv_tier_l3_bytes`（CLI: `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`、既定無効）または `shared_kv_tier` が有効なとき、checkpoint 保存時に `offload_checkpoint` で L2/L3 へ退避し（失敗時はホットキャッシュを阻害しない fail-open）、ホットキャッシュミス時は `lookup_prefix` → `restore_from_tier` で KV ページとハイブリッド状態（GDN / DFlash2 ring 等）を VRAM へ復元する。
 - `PrefixCacheStats` に `tier_offloads` / `tier_hits` / `tier_restores` を記録し、`PrefixCache::drain_tier_l2_to_l3()` / `kv_tier_stats()` を公開する。実機 L3 復元 E2E 検証の詳細は [../research/20261202/kv_tier_shelf_adapter_e2e.md](../research/20261202/kv_tier_shelf_adapter_e2e.md) を参照。

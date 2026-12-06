@@ -158,12 +158,4 @@ void dequantize_fp8_canonical_matrix(
     }
 }
 
-void dequantize_fp8_canonical(const Fp8BlockCanonicalView& v, std::vector<float>& out) {
-    out.assign(v.batch * v.n * v.padded_k, 0.0f);
-    for (uint64_t m = 0; m < v.batch; ++m) {
-        dequantize_fp8_canonical_matrix(
-            v, m, out.data() + m * v.n * v.padded_k, v.padded_k);
-    }
-}
-
 }  // namespace shelf::quantization::fp8

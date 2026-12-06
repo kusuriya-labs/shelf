@@ -178,6 +178,26 @@ int main() {
     roundtrip_dtype(shelf::io::SType::F32, "f32");
     roundtrip_dtype(shelf::io::SType::I8, "i8");
     roundtrip_dtype(shelf::io::SType::U8, "u8");
+    {
+        const auto path = temp_path("coverage");
+        auto w = shelf::io::SafetensorsWriter::create(path);
+        const uint8_t data[8]{};
+        check(w.ok(), "coverage writer opens");
+        if (w.ok()) {
+            auto& writer = w.value();
+            check(!writer.finish().ok(), "header required before finish");
+            check(writer.plan_tensor("x", shelf::io::SType::U8, {8}).ok() && writer.write_header().ok(), "coverage header");
+            check(writer.write_tensor_chunk("x", data, 4, 4).ok() &&
+                  writer.write_tensor_chunk("x", data, 0, 3).ok() &&
+                  writer.write_tensor_chunk("x", data, 0, 3).ok(), "overlapping out-of-order chunks");
+            check(!writer.finish().ok(), "gap after repeated chunks");
+            check(!writer.write_tensor_chunk("x", data, SIZE_MAX, 2).ok(), "chunk addition overflow");
+            check(writer.write_tensor_chunk("x", data, 2, 3).ok() && writer.finish().ok(), "filled gap");
+            check(!writer.write_tensor("x", data, 8).ok() &&
+                  !writer.write_tensor_chunk("x", data, 0, 1).ok() && !writer.finish().ok(), "closed writer");
+        }
+        remove_file(path);
+    }
     test_size_mismatch_rejected();
     test_duplicate_rejected();
     test_reserved_name_rejected();

@@ -62,9 +62,10 @@ PrefixKVStore::PrefixKVStore(PrefixKVStore&& other) noexcept
       next_entry_id_(other.next_entry_id_),
       clock_(other.clock_),
       pinned_entry_id_(other.pinned_entry_id_),
-      pools_bound_(other.pools_bound_),
       evict_callback_(std::move(other.evict_callback_)),
-      stats_(other.stats_) {}
+      stats_(other.stats_) {
+    if (std::exchange(other.pools_bound_, false)) bind_pools();
+}
 
 PrefixKVStore& PrefixKVStore::operator=(PrefixKVStore&& other) noexcept {
     if (this == &other) return *this;
@@ -84,7 +85,7 @@ PrefixKVStore& PrefixKVStore::operator=(PrefixKVStore&& other) noexcept {
     next_entry_id_ = other.next_entry_id_;
     clock_ = other.clock_;
     pinned_entry_id_ = other.pinned_entry_id_;
-    pools_bound_ = other.pools_bound_;
+    if (std::exchange(other.pools_bound_, false)) bind_pools();
     evict_callback_ = std::move(other.evict_callback_);
     stats_ = other.stats_;
     return *this;
@@ -106,7 +107,7 @@ void PrefixKVStore::bind_pools() {
         PagedKVPool* pool = pools_[rank];
         pool->set_reclaimer([this, rank](uint32_t needed) {
             return reclaim_pages(rank, needed).ok();
-        });
+        }, this);
     }
 }
 
@@ -119,8 +120,9 @@ Status PrefixKVStore::shutdown() noexcept {
             release_hot_refs(page);
         }
     }
-    for (PagedKVPool* pool : pools_) {
-        if (pool != nullptr) pool->set_reclaimer({});
+    if (pools_bound_) {
+        for (PagedKVPool* pool : pools_) pool->clear_reclaimer(this);
+        pools_bound_ = false;
     }
     pools_.clear();
     shard_hot_index_.clear();

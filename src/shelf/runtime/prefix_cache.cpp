@@ -821,7 +821,14 @@ PrefixCacheBytes prefix_cache_bytes(
 }
 
 PrefixCache::PrefixCache(PrefixCache&&) noexcept = default;
-PrefixCache& PrefixCache::operator=(PrefixCache&&) noexcept = default;
+PrefixCache& PrefixCache::operator=(PrefixCache&& other) noexcept {
+    if (this != &other) {
+        (void)shutdown();
+        std::destroy_at(this);
+        std::construct_at(this, std::move(other));
+    }
+    return *this;
+}
 PrefixCache::~PrefixCache() = default;
 
 Status PrefixCache::set_tp_hook(TpBatchHook* hook) noexcept {
@@ -831,6 +838,7 @@ Status PrefixCache::set_tp_hook(TpBatchHook* hook) noexcept {
 
 Result<PrefixStateBindings> make_prefix_state_bindings(const Executor& executor) {
     PrefixStateBindings bindings{};
+    bindings.execution_tag = kv_tier_execution_tag(executor.config);
     bindings.kv = executor.kv_pool;
     bindings.gdn = executor.gdn_state_pool;
     bindings.qsa = executor.qsa_state_pool.get();
@@ -922,13 +930,21 @@ Result<PrefixCache> PrefixCache::create(
                 "kv-tier offload only supports single-rank PrefixCache",
                 __FILE__, __LINE__);
         }
+        cache.kv_tier_state_tag_ = compute_kv_tier_state_tag(
+            active_kv_pool, cache.state_->slot_bytes(), &bindings, config.spec_ring_bytes);
+        auto ns = kv_tier_model_namespace(config.kv_tier_shared_namespace, cache.kv_tier_state_tag_,
+                                          bindings.execution_tag, config.model_dir,
+                                          config.loop_adapter, config.draft_model_dir);
+        if (!ns.ok()) return ns.status();
+        cache.config_.kv_tier_shared_namespace = ns.value();
         auto codec_res = ::shelf::state::ColdPageCodec::create(64u);
         if (!codec_res.ok()) return codec_res.status();
         cache.cold_codec_ = codec_res.release();
         if (config.shared_kv_tier != nullptr) {
-            if (config.shared_kv_tier->page_tokens() != active_kv_pool.page_tokens()) {
+            if (config.shared_kv_tier->page_tokens() != active_kv_pool.page_tokens() ||
+                config.shared_kv_tier->config().page_size_bytes != active_kv_pool.bytes_per_page()) {
                 return Status::invalid_argument(
-                    "shared kv-tier adapter page_tokens mismatch", __FILE__, __LINE__);
+                    "shared kv-tier adapter page geometry mismatch", __FILE__, __LINE__);
             }
             cache.kv_tier_ = config.shared_kv_tier;
         } else {
@@ -943,8 +959,6 @@ Result<PrefixCache> PrefixCache::create(
             if (!tier_res.ok()) return tier_res.status();
             cache.kv_tier_ = std::shared_ptr<KvTierAdapter>(tier_res.release());
         }
-        cache.kv_tier_state_tag_ =
-            compute_kv_tier_state_tag(active_kv_pool, cache.state_->slot_bytes());
     }
     std::shared_ptr<SlotTable> slots;
     if (reuse_slots != 0u) {

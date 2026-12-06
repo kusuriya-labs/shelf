@@ -21,10 +21,7 @@ constexpr bool layout_valid(uint32_t ka, bool half) {
     return !half || (ka >= 2u && ka <= 4u);
 }
 
-uint16_t f16_bits_from_f32(float value);
 float f32_from_f16_bits(uint16_t bits);
-uint16_t f16_bits_from_f64(double value);
-
 uint64_t trellis_bytes(uint32_t k, uint32_t n, uint32_t ka, bool half);
 
 }

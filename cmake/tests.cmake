@@ -273,6 +273,7 @@ shelf_add_test(NAME test_gdn_spec_history SOURCE unit/test_gdn_spec_history.hip 
 shelf_add_test(NAME test_prefix_cache SOURCE unit/test_prefix_cache.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_prefix_cache_batcher SOURCE unit/test_prefix_cache_batcher.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35_runtime shelf_qwen35)
 shelf_add_test(NAME test_kv_tier_adapter SOURCE unit/test_kv_tier_adapter.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_runtime shelf_inference_state shelf_inference_prefix shelf_gpu)
+shelf_add_test(NAME test_state_pool_lifecycle SOURCE unit/test_state_pool_lifecycle.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime shelf_inference_prefix shelf_inference_state shelf_gpu)
 shelf_add_test(NAME test_cold_page_codec SOURCE unit/test_cold_page_codec.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_inference_state shelf_gpu)
 shelf_add_test(NAME test_executor_move_assignment SOURCE unit/test_executor_move_assignment.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime shelf_gpu)
 shelf_add_test(NAME test_batch_graph_external_input SOURCE unit/test_batch_graph_external_input.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime shelf_inference_state shelf_inference_execution shelf_qwen_hybrid shelf_gpu)

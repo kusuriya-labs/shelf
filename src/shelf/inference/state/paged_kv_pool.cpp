@@ -156,6 +156,34 @@ Result<PagedKVPool> PagedKVPool::create(
         return Status::invalid_argument("invalid RotG4 KV cache format", __FILE__, __LINE__);
     }
 
+    const bool rotg4 = dtype == KVCacheDType::ROTG4;
+    const auto k_width = rotg4 ? ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format) : head_dim;
+    const auto v_width = rotg4 ? ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format) : head_dim;
+    const uint64_t page_heads = static_cast<uint64_t>(page_tokens) * kv_heads;
+    if (page_heads > UINT32_MAX / std::max(k_width, v_width) / num_pages) {
+        return Status::overflow("KV layer stride exceeds device range", __FILE__, __LINE__);
+    }
+    if ((dtype == KVCacheDType::BF16 && page_heads > UINT32_MAX / sizeof(bf16_t) / head_dim) ||
+        (dtype == KVCacheDType::FP8_E4M3 && page_heads > UINT32_MAX / sizeof(float))) {
+        return Status::overflow("KV page byte stride exceeds device range", __FILE__, __LINE__);
+    }
+    const uint32_t sink_slots = rotg4 ? max_sink_slots(num_pages, page_tokens, rotg4_format) : 0;
+    const uint32_t sink_tokens = std::min(page_tokens, uint32_t(rotg4_format.sink_tokens));
+    if (sink_slots && static_cast<uint64_t>(sink_tokens) * kv_heads >
+                          UINT32_MAX / head_dim / sink_slots) {
+        return Status::overflow("KV sink stride exceeds device range", __FILE__, __LINE__);
+    }
+    const uint64_t layer_heads = page_heads * num_pages;
+    const uint64_t pair_bytes = rotg4 ? k_width + v_width :
+        dtype == KVCacheDType::BF16 ? uint64_t(head_dim) * 2 * sizeof(bf16_t) :
+                                     uint64_t(head_dim) * 2 + 2 * sizeof(float);
+    const uint64_t sink_layer_bytes = uint64_t(sink_slots) * sink_tokens * kv_heads * head_dim * 4;
+    const uint64_t layer_bytes = layer_heads * pair_bytes + sink_layer_bytes;
+    const uint64_t index_bytes = sink_slots ? uint64_t(num_pages) * sizeof(uint32_t) : 0;
+    if (layer_bytes > (SIZE_MAX - index_bytes) / num_attention_layers) {
+        return Status::overflow("KV pool byte count exceeds host range", __FILE__, __LINE__);
+    }
+
     PagedKVPool pool;
     pool.num_pages_ = num_pages;
     pool.page_tokens_ = page_tokens;
@@ -523,12 +551,15 @@ Status PagedKVPool::validate_release_many(const std::vector<PageId>& pages) cons
         }
     }
 
-    for (std::size_t i = 0; i < pages.size(); ++i) {
-        for (std::size_t j = i + 1; j < pages.size(); ++j) {
-            if (pages[i] == pages[j]) return Status::invalid_argument("duplicate page id", __FILE__, __LINE__);
+    if (!std::is_sorted(pages.begin(), pages.end())) {
+        auto sorted = pages;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+            return Status::invalid_argument("duplicate page id", __FILE__, __LINE__);
         }
+    } else if (std::adjacent_find(pages.begin(), pages.end()) != pages.end()) {
+        return Status::invalid_argument("duplicate page id", __FILE__, __LINE__);
     }
-
     return Status::make_ok();
 }
 

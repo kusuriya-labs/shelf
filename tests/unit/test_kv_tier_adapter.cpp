@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -48,6 +49,23 @@ void fill_pattern(uint8_t* dst, std::size_t len, uint64_t seed) {
 }
 
 int main() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("shelf_tier_identity_" + std::to_string(getpid()));
+    for (const auto* model : {"a", "b"}) {
+        fs::create_directories(root / model);
+        std::ofstream(root / model / "model.safetensors") << model;
+    }
+    auto key = [&](const char* model, uint64_t execution = 0) {
+        return shelf::runtime::kv_tier_model_namespace(0, 7, execution, (root / model).string(), "", "");
+    };
+    auto a = key("a"), b = key("b"), again = key("a"), mode = key("a", 1);
+    fs::rename(root / "b/model.safetensors", root / "a/model.safetensors");
+    auto replaced = key("a");
+    check(a.ok() && b.ok() && again.ok() && mode.ok() && replaced.ok() &&
+          a.value() == again.value() && a.value() != b.value() && a.value() != mode.value() &&
+          a.value() != replaced.value(), "model, weights and execution isolate tier namespace");
+    fs::remove_all(root);
+    if (g_fail != 0) return 1;
     PrefixCacheConfig default_pfx;
     check(default_pfx.kv_tier_dir.empty(), "prefix_cache_default_kv_tier_disabled");
 
@@ -96,8 +114,8 @@ int main() {
     }
     std::unique_ptr<KvTierAdapter> adapter = adapter_res.release();
 
-    const KvTierTenantScope scope_a{101u, 1u};
-    const KvTierTenantScope scope_b{202u, 1u};
+    const KvTierTenantScope scope_a{101u, a.value()};
+    const KvTierTenantScope scope_b{202u, a.value()};
 
     std::vector<uint32_t> tokens(kNumPages * kPageTokens);
     for (std::size_t i = 0; i < tokens.size(); ++i) {
@@ -121,6 +139,10 @@ int main() {
     check(hit_a.ok() && hit_a.value().matched_chunks == kNumPages &&
               hit_a.value().has_state_hit && hit_a.value().l3_chunks == kNumPages,
           "lookup_prefix_l3_hit");
+
+    auto other_model = adapter->lookup_prefix({scope_a.tenant_id, b.value()}, tokens, kStateTag);
+    check(other_model.ok() && other_model.value().matched_chunks == 0 && !other_model.value().has_state_hit,
+          "shared adapter isolates equal tokens from different models");
 
     auto hit_b = adapter->lookup_prefix(scope_b, tokens, kStateTag);
     check(hit_b.ok() && hit_b.value().matched_chunks == 0u && !hit_b.value().has_state_hit,

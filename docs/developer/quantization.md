@@ -26,7 +26,7 @@ EXL3-INT8 変換器は、各層のキャリブレーションで KV キャッシ
 - `QuantFormatId` — weight storage / compute formatのID（`quantization/quant_format.h`）。
   numeric valueはin-memory専用で、file / manifestには保存しない。
   on-diskのencodingは `shelf_quantization.json` の文字列名で管理する。
-- 対応 encoding: BF16 / FP8 K128N128 / MXFP4 E2M1 + E8M0 group 32 /
+- 対応 encoding: BF16 / FP8 K128N128 / FP8 行別 F32 scale / MXFP4 E2M1 + E8M0 group 32 /
   EXL3-INT8 trellis（mul24）/ INT8 W32（group-32 対称 INT8 + FP16 scale、`1.0625 B/elem`。`embed`・DFlash2 codebook・Inkling-2 `gate_attn`/`controllers`・Qwen4 HyperConnection `input_mix_weight_{down,up}` の site 単位混在配置を含む）。
   `manifest/quantized_manifest.h` の `QuantizedEncoding` が唯一の on-disk encoding enum である。
   各formatの canonical stream、metadata、preshuffle は
@@ -41,6 +41,8 @@ EXL3-INT8 変換器は、各層のキャリブレーションで KV キャッシ
   互換 parser で読み込める。scale の block は既定（FP8 = 128x128）以外でも
   format 受理し、非対応 group は
   runtime の kernel capability で拒否する。
+- FP8 の行別 scale は v4 で `per_row` として保存する。行列 `[N, K]` の scale は F32 の `[N]` で、HF 入力では `[N, 1]` も受け付ける。HF の scale は重みと別の shard に配置できる。
+- v3/v4 のパラメーター数、payload と padding のバイト数は符号なし 64 ビット整数で保持する。
 - codec（e4m3 / ue4m3）の reference math は `shelf_quant_reference`（pure CPU）。
 
 ## Weight loading（generic layer）

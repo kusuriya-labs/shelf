@@ -83,7 +83,7 @@ constexpr WeightBlockShape default_weight_block(manifest::QuantizedEncoding enc)
         case manifest::QuantizedEncoding::Exl3:
             return WeightBlockShape{1u, 1u};
         case manifest::QuantizedEncoding::Fp8PerChannel:
-            return WeightBlockShape{1u, 1u};
+            return WeightBlockShape{1u, 0u};
         case manifest::QuantizedEncoding::Bf16:
             break;
     }
@@ -91,11 +91,11 @@ constexpr WeightBlockShape default_weight_block(manifest::QuantizedEncoding enc)
 }
 
 inline ScaleGrid derive_scale_grid(uint64_t n, uint64_t k, WeightBlockShape block) {
-    return ScaleGrid{ceil_div(n, block.n), ceil_div(k, block.k)};
+    return ScaleGrid{ceil_div(n, block.n), block.k == 0u ? 1u : ceil_div(k, block.k)};
 }
 
 inline uint64_t scale_index(uint64_t n, uint64_t k, WeightBlockShape block, ScaleGrid grid) {
-    return (n / block.n) * grid.k + (k / block.k);
+    return (n / block.n) * grid.k + (block.k == 0u ? 0u : k / block.k);
 }
 
 inline std::optional<WeightScaleSpec> default_weight_scale_spec(
@@ -106,7 +106,8 @@ inline std::optional<WeightScaleSpec> default_weight_scale_spec(
         case manifest::QuantizedEncoding::Exl3:
             return std::nullopt;
         case manifest::QuantizedEncoding::Fp8PerChannel:
-            return std::nullopt;
+            return WeightScaleSpec{ScaleGranularity::PerRow, default_weight_block(enc), QuantScalarType::F32,
+                                   ScaleApplication::Multiply};
         case manifest::QuantizedEncoding::Fp8:
             return WeightScaleSpec{
                 ScaleGranularity::MatrixBlock,

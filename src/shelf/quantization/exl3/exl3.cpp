@@ -1,6 +1,5 @@
 #include <shelf/quantization/exl3/exl3.h>
 
-#include <cmath>
 #include <cstring>
 
 namespace shelf::quantization::exl3 {
@@ -19,7 +18,7 @@ float f32_from_f16_bits(uint16_t bits) {
                 ++shift;
             }
             mantissa &= 0x3FFu;
-            const uint32_t exp32 = static_cast<uint32_t>(127 - 15 - shift);
+            const uint32_t exp32 = static_cast<uint32_t>(127 - 14 - shift);
             out = sign | (exp32 << 23) | (mantissa << 13);
         }
     } else if (exponent == 0x1Fu) {
@@ -31,38 +30,6 @@ float f32_from_f16_bits(uint16_t bits) {
     float value = 0.0f;
     std::memcpy(&value, &out, sizeof(value));
     return value;
-}
-
-uint16_t f16_bits_from_f64(double value) {
-    const uint16_t sign = std::signbit(value) ? 0x8000u : 0u;
-    double magnitude = std::fabs(value);
-    if (std::isnan(value)) return static_cast<uint16_t>(sign | 0x7E00u);
-    if (magnitude == 0.0) return sign;
-
-    int exponent = 0;
-    std::frexp(magnitude, &exponent);
-    exponent -= 1;
-    if (exponent > 15) return static_cast<uint16_t>(sign | 0x7C00u);
-
-    if (exponent < -14) {
-        const double scaled = std::nearbyint(magnitude * 16777216.0);
-        if (scaled >= 1024.0) return static_cast<uint16_t>(sign | 0x0400u);
-        return static_cast<uint16_t>(sign | static_cast<uint16_t>(scaled));
-    }
-
-    double scaled = std::nearbyint(magnitude * std::ldexp(1.0, 10 - exponent));
-    if (scaled >= 2048.0) {
-        scaled = 1024.0;
-        ++exponent;
-    }
-    if (exponent > 15) return static_cast<uint16_t>(sign | 0x7C00u);
-    const uint16_t exponent_bits = static_cast<uint16_t>((exponent + 15) << 10);
-    return static_cast<uint16_t>(sign | exponent_bits |
-                                 static_cast<uint16_t>(scaled - 1024.0));
-}
-
-uint16_t f16_bits_from_f32(float value) {
-    return f16_bits_from_f64(static_cast<double>(value));
 }
 
 uint64_t trellis_bytes(uint32_t k, uint32_t n, uint32_t ka, bool half) {

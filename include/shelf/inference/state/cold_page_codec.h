@@ -65,6 +65,7 @@ class ColdPageCodec {
         hipStream_t stream);
 
     uint32_t max_batch_pages_ = 0u;
+    hipEvent_t ids_consumed_ = nullptr;
     PageId* d_page_ids_ = nullptr;
     PageId* h_page_ids_ = nullptr;
     void* d_staging_ = nullptr;

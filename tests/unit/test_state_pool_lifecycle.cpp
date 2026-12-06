@@ -1,0 +1,374 @@
+#include <shelf/runtime/prefix_cache.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <sys/mman.h>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace shelf;
+using namespace shelf::state;
+using namespace shelf::inference::prefix;
+using gpu::GpuArena;
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "%s\n", message);
+        std::exit(1);
+    }
+}
+
+template<class T> T take(Result<T> result) {
+    require(result.ok(), result.status().message().c_str());
+    return result.release();
+}
+
+std::map<void*, size_t> allocations;
+bool fail_device = false, fail_upload = false, defer_transfers = false;
+int unmap_failures = 0, release_failures = 0, free_failures = 0;
+int unmaps = 0, releases = 0, frees = 0;
+void* memset_destination;
+size_t memset_bytes;
+std::vector<std::function<void()>> queue;
+std::vector<std::function<void()>> recorded;
+const void* pack_kernel = nullptr;
+
+void flush_queue() {
+    for (auto& operation : queue) operation();
+    queue.clear();
+}
+
+void test_arena() {
+    auto src = take(GpuArena::create(0, 1024));
+    take(src.allocate_aligned(256, 256));
+    auto dst = take(GpuArena::create(0, 512));
+    dst = std::move(src);
+    require(src.is_shutdown() && dst.used() == 256, "move live allocation");
+    take(dst.allocate_aligned(128, 128));
+    require(dst.shutdown().ok(), "ordinary shutdown");
+    GpuArena closed(std::move(dst));
+    require(closed.is_shutdown() && !closed.allocate_aligned(1, 1).ok(), "move closed arena");
+
+    setenv("SHELF_ARENA_VMM", "1", 1);
+    auto vmm = take(GpuArena::create(0, 512ull << 20));
+    take(vmm.allocate_aligned(256ull << 20, 1));
+    take(vmm.allocate_aligned(256ull << 20, 1));
+    fail_device = true;
+    require(!vmm.shutdown().ok() && unmaps == 0, "failed device switch keeps ownership");
+    fail_device = false;
+    unmap_failures = release_failures = free_failures = 1;
+    auto first = vmm.shutdown();
+    require(!first.ok() && first.message().find("hipMemUnmap") != std::string::npos &&
+            unmaps == 2 && releases == 1 && frees == 0, "first failure and independent cleanup");
+    auto second = vmm.shutdown();
+    require(!second.ok() && second.message().find("hipMemAddressFree") != std::string::npos &&
+            unmaps == 3 && releases == 3 && frees == 1, "retry only unfinished operations");
+    require(vmm.shutdown().ok() && frees == 2 && releases == 3 && unmaps == 3, "retry VA free");
+    unsetenv("SHELF_ARENA_VMM");
+}
+
+void test_layout() {
+    auto arena = take(GpuArena::create(0, 52ull << 30));
+    const auto layout = GdnStatePoolLayout::make(1, 8, 1, 1, 65536, 65536);
+    auto gdn = take(GdnStatePool::create(arena, 2, layout));
+    auto view = gdn.device_view();
+    const uint64_t stride = uint64_t{1} << 32;
+    auto* second = view.recurrent_base + stride;
+    require(view.recurrent_slot_stride == stride && gdn.initialize(1, nullptr).ok() &&
+            memset_destination == second && memset_bytes == stride * sizeof(GdnStateScalar),
+            "wide initialization stride");
+    require(gdn.reset(1, nullptr).ok() && memset_destination == second &&
+            gdn.gdn_state(1, 0).recurrent_state.data<GdnStateScalar>() == second,
+            "wide reset and tensor view");
+    auto bad_layout = layout;
+    bad_layout.num_gdn_states = UINT32_MAX;
+    require(GdnStatePool::create(arena, 2, bad_layout).status().code() == Status::Code::overflow,
+            "GDN allocation overflow before allocation");
+    require(SequenceSlotPool::create(arena, 2, (1u << 31) + 1).status().code() == Status::Code::overflow,
+            "block table device index overflow");
+    auto slots = take(SequenceSlotPool::create(arena, 2, 1u << 31));
+    const auto slot = take(slots.allocate_slot());
+    auto row = slots.device_block_table(slot);
+    require(slots.clear_blocks(slot, (1u << 31) - 1, 1, nullptr).ok() &&
+            memset_destination == row.data<uint32_t>() + ((1u << 31) - 1), "last valid block index");
+    require(slots.set_block(slot, (1u << 31) - 1, 17, nullptr).ok() &&
+            row.data<uint32_t>()[(1u << 31) - 1] == 17, "wide single-block update");
+    for (auto dtype : {KVCacheDType::BF16, KVCacheDType::FP8_E4M3, KVCacheDType::ROTG4}) {
+        auto kv = PagedKVPool::create(arena, 1u << 24, 2, 2, 1, 256, dtype);
+        require(kv.status().code() == Status::Code::overflow, "layer stride overflow");
+    }
+    auto sink = PagedKVPool::create(arena, 64, 16, 1, 20000, 256, KVCacheDType::ROTG4);
+    require(sink.status().code() == Status::Code::overflow, "sink stride overflow");
+}
+
+void test_ring_and_release() {
+    auto arena = take(GpuArena::create(0, 4u << 20));
+    auto kv = take(PagedKVPool::create(arena, 2, 1, 1, 1, 1));
+    auto slots = take(SequenceSlotPool::create(arena, 1, 3));
+    auto gdn = take(GdnStatePool::create(arena, 1, {}));
+    auto ring = [&](uint32_t size) { return create_paged_sequence_state(slots, gdn, kv, 3, nullptr, size); };
+    require(!ring(3).ok(), "oversized ring");
+    const auto held = take(kv.allocate());
+    require(!ring(2).ok() && kv.num_truly_free_pages() == 1 && gdn.num_used_slots() == 0 &&
+            slots.num_used_slots() == 0, "partial ring allocation rollback");
+    require(kv.release(held).ok(), "release held page");
+    fail_upload = true;
+    require(!ring(2).ok() && kv.num_truly_free_pages() == 2 && gdn.num_used_slots() == 0 &&
+            slots.num_used_slots() == 0, "upload failure rollback");
+    auto seq = take(ring(2));
+    require(seq.slot == 0 && release_paged_sequence_state(seq, nullptr).ok(), "reacquire same ring slot");
+
+    auto large = take(PagedKVPool::create(arena, 65536, 1, 1, 1, 1));
+    std::vector<PageId> pages;
+    for (size_t i = 0; i < large.num_pages(); ++i) pages.push_back(take(large.allocate()));
+    std::sort(pages.begin(), pages.end());
+    require(!large.release_many({pages[1], pages[0], pages[1]}).ok() &&
+            !large.release_many({pages[1], pages[1]}).ok() && large.num_truly_free_pages() == 0,
+            "duplicate releases are atomic");
+    require(large.release_many(pages).ok() && large.num_truly_free_pages() == pages.size(),
+            "release sorted long context");
+}
+
+class OnePage : public PrefixSequence, public PrefixSequenceSet {
+ public:
+    explicit OnePage(PagedKVPool& pool) : pool_(pool), page_(take(pool.allocate())) {}
+    uint32_t rank_count() const override { return 1; }
+    PrefixSequence& rank(uint32_t) override { return *this; }
+    PagedKVPool& kv_pool() override { return pool_; }
+    uint32_t position() const override { return 1; }
+    std::span<const PageId> block_table() const override { return {&page_, 1}; }
+    Status append_pages(std::span<const PageId>, std::span<const uint8_t>, hipStream_t) override { std::abort(); }
+    Status commit_prefix(uint32_t) override { std::abort(); }
+    Status rollback_pages(uint32_t, hipStream_t) override { std::abort(); }
+    PagedKVPool& pool_;
+    PageId page_;
+};
+
+void test_prefix() {
+    auto arena = take(GpuArena::create(0, 1u << 20));
+    auto a = take(PagedKVPool::create(arena, 1, 1, 1, 1, 1));
+    auto b = take(PagedKVPool::create(arena, 1, 1, 1, 1, 1));
+    const std::vector<uint32_t> tokens{42};
+    {
+        auto original = take(PrefixKVStore::create(arena, a, {}, {1, 2}));
+        OnePage seq(a);
+        take(original.save(seq, tokens, 1, 17, nullptr));
+        require(a.release(seq.page_).ok(), "cache owns page");
+        PrefixKVStore moved(std::move(original));
+        auto target = take(PrefixKVStore::create(arena, b, {}, {1, 2}));
+        target = std::move(moved);
+        require(target.lookup(tokens).hit(), "moved prefix");
+        auto reclaimed = take(a.allocate());
+        require(!target.lookup(tokens).hit() && a.release(reclaimed).ok(), "moved reclaimer releases page");
+    }
+    auto gdn = take(GdnStatePool::create(arena, 1, {}));
+    auto slots = take(SequenceSlotPool::create(arena, 1, 1));
+    runtime::PrefixCacheConfig cfg;
+    cfg.min_prefix_tokens = 1;
+    auto populated = [&](PagedKVPool& pool) {
+        auto cache = take(runtime::PrefixCache::create(arena, {&pool, &gdn}, cfg));
+        auto seq = take(create_paged_sequence_state(slots, gdn, pool, 1, nullptr, 1));
+        seq.position = 1;
+        require(cache.save_input_boundary(seq, tokens, 1, nullptr).ok() && cache.lookup(tokens).hit(),
+                "populated cache");
+        require(release_paged_sequence_state(seq, nullptr).ok(), "release cached sequence");
+        return cache;
+    };
+    auto dst = populated(a);
+    auto src = populated(b);
+    dst = std::move(src);
+    require(a.num_truly_free_pages() == 1 && dst.lookup(tokens).hit(), "replace populated prefix cache");
+    require(dst.shutdown().ok() && b.num_truly_free_pages() == 1, "release moved cache");
+}
+
+void test_shared_tier() {
+    if (!runtime::KvTierAdapter::is_compiled_in()) return;
+    namespace fs = std::filesystem;
+    char tmp[] = "/tmp/shelf_prefix_models_XXXXXX";
+    require(mkdtemp(tmp) != nullptr, "tier fixture directory");
+    const fs::path root(tmp);
+    fs::create_directory(root / "a");
+    fs::create_directory(root / "b");
+    std::ofstream(root / "a/model.safetensors") << "model A";
+    std::ofstream(root / "b/model.safetensors") << "model B";
+    auto arena = take(GpuArena::create(0, 1u << 20));
+    auto kv = take(PagedKVPool::create(arena, 2, 16, 1, 1, 256));
+    auto gdn = take(GdnStatePool::create(arena, 1, {}));
+    auto slots = take(SequenceSlotPool::create(arena, 1, 1));
+    runtime::KvTierAdapterConfig tier;
+    tier.l3_dir = (root / "cache").string();
+    tier.page_size_bytes = kv.bytes_per_page();
+    tier.l1_capacity_bytes = tier.l2_capacity_bytes = tier.staging_pool_bytes = 4u << 20;
+    tier.l3_capacity_bytes = 64u << 20;
+    tier.l3_slab_size_bytes = 32u << 20;
+    tier.two_hit_admission = false;
+    tier.cleanup_l3_on_drop = true;
+    runtime::PrefixCacheConfig config;
+    config.shared_kv_tier = take(runtime::KvTierAdapter::create(tier, 16));
+    config.min_prefix_tokens = 16;
+    auto open = [&](const char* model) {
+        config.model_dir = (root / model).string();
+        return take(runtime::PrefixCache::create(arena, {&kv, &gdn}, config));
+    };
+    const std::vector<uint32_t> tokens(16, 42);
+    {
+        auto warm = open("a");
+        auto seq = take(create_paged_sequence_state(slots, gdn, kv, 16, nullptr, 1));
+        seq.position = 16;
+        require(warm.save_input_boundary(seq, tokens, 16, nullptr).ok(), "write tier checkpoint");
+        require(release_paged_sequence_state(seq, nullptr).ok(), "release warm sequence");
+    }
+    require(open("a").lookup(tokens).hit(), "reuse identical model in a fresh cache");
+    require(!open("b").lookup(tokens).hit(), "different model misses shared checkpoint");
+    config.spec_ring_bytes = 1;
+    require(!open("a").lookup(tokens).hit(), "changed state layout misses shared checkpoint");
+    config.shared_kv_tier.reset();
+    fs::remove_all(root);
+}
+
+void test_codec() {
+    auto arena = take(GpuArena::create(0, 4096));
+    auto kv = take(PagedKVPool::create(arena, 4, 1, 1, 1, 1));
+    auto codec = take(ColdPageCodec::create(1));
+    auto* keys = kv.k_pool().data<bf16_t>();
+    auto* values = kv.v_pool().data<bf16_t>();
+    const uint16_t key = 0x3f80, value = 0x4040;
+    std::memcpy(keys + 2, &key, sizeof(key));
+    std::memcpy(values + 2, &value, sizeof(value));
+    uint32_t packed{};
+    const PageId pages[]{2, 3};
+    defer_transfers = true;
+    require(codec.pack_pages_device(kv, {pages, 1}, &packed, nullptr).ok(), "enqueue pack");
+    require(codec.unpack_pages_device(kv, {pages + 1, 1}, &packed, nullptr).ok(), "enqueue unpack");
+    require(codec.shutdown().ok(), "finish transfers");
+    defer_transfers = false;
+    require(std::memcmp(keys + 3, &key, sizeof(key)) == 0 &&
+            std::memcmp(values + 3, &value, sizeof(value)) == 0,
+            "successive transfers preserve source and destination page IDs");
+}
+}
+
+extern "C" {
+hipError_t hipGetDeviceCount(int* count) { *count = 1; return fail_device ? hipErrorUnknown : hipSuccess; }
+hipError_t hipGetDevicePropertiesR0600(hipDeviceProp_t* props, int) {
+    std::strcpy(props->gcnArchName, "gfx1201");
+    return hipSuccess;
+}
+hipError_t hipGetDevice(int* device) { *device = 0; return hipSuccess; }
+hipError_t hipMalloc(void** ptr, size_t bytes) {
+    *ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (*ptr == MAP_FAILED) return hipErrorOutOfMemory;
+    allocations[*ptr] = bytes;
+    return hipSuccess;
+}
+hipError_t hipFree(void* ptr) {
+    require(allocations.contains(ptr), "free known allocation");
+    munmap(ptr, allocations.at(ptr));
+    allocations.erase(ptr);
+    return hipSuccess;
+}
+hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned) { return hipMalloc(ptr, bytes); }
+hipError_t hipHostFree(void* ptr) { return hipFree(ptr); }
+hipError_t hipMemsetAsync(void* ptr, int value, size_t bytes, hipStream_t) {
+    memset_destination = ptr;
+    memset_bytes = bytes;
+    if (bytes < 4096) std::memset(ptr, value, bytes);
+    return hipSuccess;
+}
+hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind, hipStream_t) {
+    if (std::exchange(fail_upload, false)) return hipErrorUnknown;
+    if (defer_transfers) queue.emplace_back([=] { std::memcpy(dst, src, bytes); });
+    else std::memcpy(dst, src, bytes);
+    return hipSuccess;
+}
+hipError_t hipStreamSynchronize(hipStream_t) { flush_queue(); return hipSuccess; }
+hipError_t hipDeviceGetAttribute(int* out, hipDeviceAttribute_t, int) { *out = 1; return hipSuccess; }
+hipError_t hipMemGetAllocationGranularity(size_t* out, const hipMemAllocationProp*, hipMemAllocationGranularity_flags) {
+    *out = 4096;
+    return hipSuccess;
+}
+hipError_t hipMemAddressReserve(void** p, size_t n, size_t, void*, unsigned long long) { return hipMalloc(p, n); }
+hipError_t hipMemCreate(hipMemGenericAllocationHandle_t* h, size_t, const hipMemAllocationProp*, unsigned long long) {
+    *h = reinterpret_cast<hipMemGenericAllocationHandle_t>(1);
+    return hipSuccess;
+}
+hipError_t hipMemMap(void*, size_t, size_t, hipMemGenericAllocationHandle_t, unsigned long long) { return hipSuccess; }
+hipError_t hipMemSetAccess(void*, size_t, const hipMemAccessDesc*, size_t) { return hipSuccess; }
+hipError_t hipMemUnmap(void*, size_t) {
+    ++unmaps;
+    return unmap_failures-- > 0 ? hipErrorUnknown : hipSuccess;
+}
+hipError_t hipMemRelease(hipMemGenericAllocationHandle_t) {
+    ++releases;
+    return release_failures-- > 0 ? hipErrorUnknown : hipSuccess;
+}
+hipError_t hipMemAddressFree(void* ptr, size_t) {
+    ++frees;
+    return free_failures-- > 0 ? hipErrorUnknown : hipFree(ptr);
+}
+hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned) {
+    *event = reinterpret_cast<hipEvent_t>(1);
+    return hipSuccess;
+}
+hipError_t hipEventRecord(hipEvent_t, hipStream_t) {
+    require(recorded.empty(), "previous event completed");
+    recorded.swap(queue);
+    return hipSuccess;
+}
+hipError_t hipEventSynchronize(hipEvent_t) {
+    for (auto& operation : recorded) operation();
+    recorded.clear();
+    return hipSuccess;
+}
+hipError_t hipEventDestroy(hipEvent_t) { return hipSuccess; }
+hipError_t __hipPushCallConfiguration(dim3, dim3, size_t, hipStream_t) { return hipSuccess; }
+hipError_t __hipPopCallConfiguration(dim3* grid, dim3* block, size_t* shared, hipStream_t* stream) {
+    *grid = dim3(1);
+    *block = dim3(256);
+    *shared = 0;
+    *stream = nullptr;
+    return hipSuccess;
+}
+hipError_t hipLaunchKernel(const void* kernel, dim3, dim3, void** args, size_t, hipStream_t) {
+    if (!pack_kernel) pack_kernel = kernel;
+    const bool pack = kernel == pack_kernel;
+    auto* packed = *static_cast<uint8_t**>(args[0]);
+    auto* keys = *static_cast<uint8_t**>(args[1]);
+    auto* values = *static_cast<uint8_t**>(args[2]);
+    const auto* ids = *static_cast<const uint32_t**>(args[5]);
+    const auto k_bytes = *static_cast<const uint32_t*>(args[7]);
+    const auto v_bytes = *static_cast<const uint32_t*>(args[8]);
+    queue.emplace_back([=] {
+        auto* k = keys + *ids * k_bytes;
+        auto* v = values + *ids * v_bytes;
+        if (pack) {
+            std::memcpy(packed, k, k_bytes);
+            std::memcpy(packed + k_bytes, v, v_bytes);
+        } else {
+            std::memcpy(k, packed, k_bytes);
+            std::memcpy(v, packed + k_bytes, v_bytes);
+        }
+    });
+    if (!defer_transfers) flush_queue();
+    return hipSuccess;
+}
+hipError_t hipGetLastError() { return hipSuccess; }
+}
+
+int main() {
+    unsetenv("SHELF_ARENA_VMM");
+    test_arena();
+    test_layout();
+    test_ring_and_release();
+    test_prefix();
+    test_codec();
+    test_shared_tier();
+    require(allocations.empty(), "all test allocations released");
+}

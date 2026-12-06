@@ -207,19 +207,6 @@ inline uint64_t quant_metadata4_bytes(uint64_t rows, uint64_t padded_k, const Qu
     return quant_metadata_bytes(rows, padded_k, f, 3);
 }
 
-inline uint64_t quant_payload_bytes(
-    uint64_t batch, uint64_t rows, uint64_t padded_k, const QuantFormatDesc& f) {
-    return quant_codes_bytes(batch * rows, padded_k, f) +
-           quant_metadata_bytes(batch, rows, padded_k, f, 0) +
-           quant_metadata_bytes(batch, rows, padded_k, f, 1) +
-           quant_metadata_bytes(batch, rows, padded_k, f, 2) +
-           quant_metadata_bytes(batch, rows, padded_k, f, 3);
-}
-
-inline uint64_t quant_payload_bytes(uint64_t rows, uint64_t padded_k, const QuantFormatDesc& f) {
-    return quant_payload_bytes(1, rows, padded_k, f);
-}
-
 inline uint64_t quant_padded_k(uint64_t k, QuantFormatId id) {
     const QuantFormatDesc* f = quant_format_desc(id);
     if (f == nullptr || id == QuantFormatId::Bf16) return k;

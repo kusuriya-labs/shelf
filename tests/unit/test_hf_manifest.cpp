@@ -7,6 +7,8 @@
 #include <shelf/quantization/manifest/runtime_resolution.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/weights/weight_loader.h>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -66,13 +68,19 @@ struct Planned {
     std::vector<uint8_t> bytes;
 };
 
-static bool write_shard(const std::string& path, const std::vector<Planned>& tensors) {
+static bool write_shard(const std::string& path, const std::vector<Planned>& tensors, bool bundle = false) {
     auto w = io::SafetensorsWriter::create(path);
     if (!w.ok()) {
         check(false, "writer create " + path);
         return false;
     }
     io::SafetensorsWriter writer = w.release();
+    if (bundle && !(writer.set_metadata("shelf.format", quantization::manifest::kQuantizedSafetensorsFormat).ok() &&
+                    writer.set_metadata("shelf.format_version", "4").ok() &&
+                    writer.set_metadata("shelf.quantization_metadata", quantization::manifest::kQuantizedMetadataFile).ok())) {
+        check(false, "bundle metadata");
+        return false;
+    }
     for (const auto& t : tensors) {
         if (!writer.plan_tensor(t.name, t.dtype, t.shape).ok()) {
             check(false, "plan " + t.name);
@@ -176,11 +184,11 @@ static bool build_fp8_dir(const fs::path& dir, bool pad_unaligned) {
 
     std::vector<Planned> a;
     a.push_back({kGate, io::SType::F8_E4M3, {130, static_cast<std::size_t>(gate_k)}, g_gate_codes});
-    a.push_back({kScaleInvGate, io::SType::BF16, {2, 2}, gate_scales});
     a.push_back({kLayernorm, io::SType::BF16, {8}, layernorm});
     a.push_back({kBareLmHead, io::SType::BF16, {4, 8}, lm_head});
 
     std::vector<Planned> b;
+    b.push_back({kScaleInvGate, io::SType::BF16, {2, 2}, gate_scales});
     b.push_back({kUp, io::SType::F8_E4M3, {256, 512}, g_up_codes});
     b.push_back({kScaleInvUp, io::SType::BF16, {2, 4}, up_scales});
 
@@ -188,7 +196,7 @@ static bool build_fp8_dir(const fs::path& dir, bool pad_unaligned) {
     if (!write_shard((dir / shard_b).string(), b)) return false;
     write_index(dir.string(), {
         {kGate, shard_a},
-        {kScaleInvGate, shard_a},
+        {kScaleInvGate, shard_b},
         {kLayernorm, shard_a},
         {kBareLmHead, shard_a},
         {kUp, shard_b},
@@ -370,14 +378,20 @@ static bool build_mxfp4_dir(const fs::path& dir,
     } else {
         tensors.push_back({kMxGate, io::SType::U8, {gate_n, gate_packed_k}, g_mx_gate_codes});
     }
-    if (with_scale_tensor)
-        tensors.push_back({kMxGateScale, io::SType::U8, {gate_n, gate_scale_cols}, g_mx_gate_scales});
     tensors.push_back({kMxUp, io::SType::U8, {up_n, 256u}, g_mx_up_codes});
     tensors.push_back({kMxUpScale, io::SType::U8, {up_n, 16u}, g_mx_up_scales});
     tensors.push_back({kLayernorm, io::SType::BF16, {8}, layernorm});
     tensors.push_back({kBareLmHead, io::SType::BF16, {4, 8}, lm_head});
 
     if (!write_shard((dir / "model.safetensors").string(), tensors)) return false;
+    if (with_scale_tensor) {
+        if (!write_shard((dir / "scales.safetensors").string(),
+                         {{kMxGateScale, io::SType::U8, {gate_n, gate_scale_cols}, g_mx_gate_scales}})) return false;
+        std::vector<std::pair<std::string, std::string>> map;
+        for (const auto& t : tensors) map.emplace_back(t.name, "model.safetensors");
+        map.emplace_back(kMxGateScale, "scales.safetensors");
+        write_index(dir.string(), map);
+    }
     write_text((dir / "config.json").string(), quark_config_json());
     return true;
 }
@@ -683,6 +697,54 @@ static void test_exl3_manifest() {
     }
 }
 
+static void test_channel_scales() {
+    const auto dir = make_case_dir("channel_scales");
+    const std::vector<float> scales{0.5f, 1.5f, 2.5f};
+    std::vector<uint8_t> bytes(scales.size() * sizeof(float));
+    std::memcpy(bytes.data(), scales.data(), bytes.size());
+    if (!write_shard((dir / "codes.safetensors").string(),
+                     {{kMxGate, io::SType::F8_E4M3, {3, 256}, pattern_bytes(768, 5)}}) ||
+        !write_shard((dir / "scales.safetensors").string(),
+                     {{kMxGateScale, io::SType::F32, {3, 1}, bytes}})) return;
+    write_index(dir.string(), {{kMxGate, "codes.safetensors"}, {kMxGateScale, "scales.safetensors"}});
+    write_text((dir / "config.json").string(), quark_config_json());
+    auto src = quantization::bundle::synthesize_hf_quantized_source(dir.string(), {kMxGate}, true);
+    check(src.ok(), "channel scale in a separate shard");
+    if (!src.ok()) return;
+    const auto bundle = make_case_dir("channel_bundle");
+    auto json = quantization::manifest::serialize_quantized_manifest(src.value().manifest);
+    check(json.ok(), "serialize channel bundle");
+    if (!json.ok()) return;
+    write_text((bundle / quantization::manifest::kQuantizedMetadataFile).string(), json.value());
+    if (!write_shard((bundle / "model.safetensors").string(),
+                     {{kMxGate, io::SType::U8, {3, 256}, pattern_bytes(768, 5)},
+                      {kMxGateScale, io::SType::F32, {3}, bytes}}, true)) return;
+    auto disk = quantization::bundle::QuantizedModelReader::open(bundle.string(), true);
+    check(disk.ok() && disk.value().resolve(kMxGate).ok(), "open serialized channel bundle with CRC");
+
+    auto reader = quantization::bundle::QuantizedModelReader::open_hf_source(src.release(), true);
+    check(reader.ok(), "channel column scale opens");
+    if (!reader.ok()) return;
+    auto view = reader.value().resolve(kMxGate);
+    check(view.ok() && view.value().metadata1.size == bytes.size() &&
+          std::memcmp(view.value().metadata1.data, bytes.data(), bytes.size()) == 0,
+          "channel scale values");
+}
+
+static void test_binary16() {
+    for (unsigned bits = 0; bits <= UINT16_MAX; ++bits) {
+        const float actual = quantization::exl3::f32_from_f16_bits(bits);
+        const auto native = std::bit_cast<_Float16>(static_cast<uint16_t>(bits));
+        const float expected = static_cast<float>(native);
+        if (!(std::isnan(expected) && std::isnan(actual)) &&
+            std::bit_cast<uint32_t>(actual) != std::bit_cast<uint32_t>(expected)) {
+            check(false, "binary16 conversion for " + std::to_string(bits));
+            return;
+        }
+    }
+    check(true, "all binary16 values");
+}
+
 static void test_exl3_mcg_rejected() {
     const fs::path dir = make_case_dir("exl3_mcg");
     const std::vector<uint8_t> trellis = pattern_bytes(8u * 8u * 64u * 2u, 67u);
@@ -803,6 +865,8 @@ int main() {
         ("shelf_hf_manifest_" + std::to_string(::getpid()));
     fs::create_directories(g_root, ec);
 
+    test_binary16();
+    test_channel_scales();
     test_fp8_manifest();
     test_fp8_unaligned_k();
     test_mxfp4_manifest();

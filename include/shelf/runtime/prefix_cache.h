@@ -48,6 +48,9 @@ struct PrefixCacheConfig {
     bool kv_tier_two_hit_admission = false;
     bool kv_tier_cleanup_l3_on_drop = false;
     std::shared_ptr<KvTierAdapter> shared_kv_tier;
+    std::string model_dir;
+    std::string loop_adapter;
+    std::string draft_model_dir;
 };
 
 inline constexpr uint32_t kInvalidReuseSlot = 0xFFFFFFFFu;
@@ -148,6 +151,7 @@ struct PrefixStateBindings {
     bool model_uses_qsa = false;
     bool model_uses_ple_conv = false;
     bool needs_history_restore = false;
+    uint64_t execution_tag = 0;
 };
 
 Result<PrefixStateBindings> make_prefix_state_bindings(const Executor& executor);

@@ -24,7 +24,7 @@ Result<PagedSequenceState> create_paged_sequence_state(
         return Status::unsupported("RotG4 Sink-16 requires non-ring KV pages", __FILE__, __LINE__);
     }
 
-    uint32_t required_blocks = (max_seq_len + page_tokens - 1) / page_tokens;
+    uint32_t required_blocks = max_seq_len / page_tokens + (max_seq_len % page_tokens != 0u);
 
     uint32_t max_blocks_per_seq = seq_pool.max_blocks_per_sequence();
     if (required_blocks > max_blocks_per_seq) {
@@ -32,10 +32,30 @@ Result<PagedSequenceState> create_paged_sequence_state(
             "required_blocks exceeds max_blocks_per_sequence", __FILE__, __LINE__);
     }
 
+    ring_blocks = std::min(ring_blocks, max_blocks_per_seq);
+    if (ring_blocks > kv_pool.num_pages()) {
+        return Status::invalid_argument("ring_blocks exceeds the KV pool", __FILE__, __LINE__);
+    }
+    PagedSequenceState state;
+    state.block_table.reserve(max_blocks_per_seq);
+    std::vector<PageId> ring;
+    ring.reserve(ring_blocks);
+
     auto handle_result = seq_pool.allocate_handle();
     if (!handle_result.ok()) return handle_result.status();
 
     const ::shelf::runtime::RequestHandle handle = handle_result.value();
+
+    auto rollback = [&](Status cause, bool initialized) {
+        const auto sync = hipStreamSynchronize(stream);
+        for (auto it = ring.rbegin(); it != ring.rend(); ++it) (void)kv_pool.release(*it);
+        if (initialized) (void)recurrent_pool.release(handle.slot);
+        (void)seq_pool.release_handle(handle);
+        if (sync != hipSuccess) {
+            return Status::hip_error("sequence rollback sync", hipGetErrorString(sync), __FILE__, __LINE__);
+        }
+        return cause;
+    };
 
     auto clear_st = seq_pool.clear_slot(handle.slot, stream);
     if (!clear_st.ok()) {
@@ -43,7 +63,6 @@ Result<PagedSequenceState> create_paged_sequence_state(
         return clear_st;
     }
 
-    PagedSequenceState state;
     state.slot = handle.slot;
     state.generation = handle.generation;
     state.position = 0;
@@ -54,38 +73,17 @@ Result<PagedSequenceState> create_paged_sequence_state(
     state.recurrent_pool_ = &recurrent_pool;
     state.poisoned_ = false;
 
-    state.block_table.reserve(max_blocks_per_seq);
-
     auto init_result = recurrent_pool.initialize(state.slot, stream);
-    if (!init_result.ok()) {
-        (void)seq_pool.release_handle(handle);
-        return init_result;
-    }
+    if (!init_result.ok()) return rollback(init_result, false);
 
     if (ring_blocks != 0u) {
-        // A ring wider than the logical table would acquire pages no table entry aliases.
-        if (ring_blocks > max_blocks_per_seq) ring_blocks = max_blocks_per_seq;
         state.ring_blocks_ = ring_blocks;
-        if (ring_blocks > kv_pool.num_pages()) {
-            (void)seq_pool.release_handle(handle);
-            return Status::invalid_argument("ring_blocks exceeds the KV pool", __FILE__,
-                                            __LINE__);
-        }
-        std::vector<PageId> ring;
-        ring.reserve(ring_blocks);
-        Status acquire = Status::make_ok();
         for (uint32_t i = 0; i < ring_blocks; ++i) {
             auto page = kv_pool.allocate();
             if (!page.ok()) {
-                acquire = page.status();
-                break;
+                return rollback(page.status(), true);
             }
             ring.push_back(page.value());
-        }
-        if (!acquire.ok()) {
-            for (PageId page : ring) (void)kv_pool.release(page);
-            (void)seq_pool.release_handle(handle);
-            return acquire;
         }
         state.block_table.resize(max_blocks_per_seq);
         for (uint32_t i = 0; i < max_blocks_per_seq; ++i)
@@ -96,10 +94,8 @@ Result<PagedSequenceState> create_paged_sequence_state(
             static_cast<std::size_t>(max_blocks_per_seq) * sizeof(uint32_t),
             hipMemcpyHostToDevice, stream);
         if (err != hipSuccess) {
-            for (PageId page : ring) (void)kv_pool.release(page);
-            (void)seq_pool.release_handle(handle);
-            return Status::hip_error("ring block table upload", hipGetErrorString(err),
-                                     __FILE__, __LINE__);
+            return rollback(Status::hip_error("ring block table upload", hipGetErrorString(err),
+                                              __FILE__, __LINE__), true);
         }
     }
 

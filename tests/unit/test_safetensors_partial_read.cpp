@@ -366,6 +366,22 @@ static void test_collection_multi_shard() {
     check(!col.value().shard_file_size("/etc/passwd").ok(),
           "collection: absolute path rejected");
 
+    for (const char* value : {"123", "null", "\"../outside.safetensors\"", "\"/outside.safetensors\""}) {
+        std::ofstream(dir + "/model.safetensors.index.json") << "{\"weight_map\":{\"alpha\":" << value << "}}";
+        check(!shelf::weights::SafetensorsCollection::open(dir).ok(), "invalid shard index");
+    }
+    fs::create_directory(dir + "/sub");
+    fs::rename(dir + "/model-00001-of-00002.safetensors", dir + "/sub/model.safetensors");
+    std::ofstream(dir + "/model.safetensors.index.json") << R"({"weight_map":{"alpha":"sub/model.safetensors"}})";
+    auto nested = shelf::weights::SafetensorsCollection::open(dir);
+    check(nested.ok() && nested.value().tensor_spec("alpha").ok(), "relative shard subdirectory");
+    fs::create_directory_symlink(fs::path(dir).parent_path(), dir + "/outside");
+    std::ofstream(dir + "/model.safetensors.index.json") << R"({"weight_map":{"alpha":"outside/escape"}})";
+    auto escaping = shelf::weights::SafetensorsCollection::open(dir);
+    std::size_t bytes = 0;
+    check(escaping.ok() && !escaping.value().tensor_data("alpha", bytes).ok() &&
+          !escaping.value().tensor_shard("alpha").ok() && !escaping.value().tensor_names().ok(),
+          "escaping shard rejected by every reader");
     fs::remove_all(dir);
 }
 

@@ -87,9 +87,14 @@ Result<QuantizedManifest> parse_quantized_manifest_v3(const std::string& json) {
         m.scope = j.value("scope", std::string());
         m.source_dtype = j.value("source_dtype", std::string());
         m.source_model_fingerprint = j.value("source_model_fingerprint", std::string());
-        m.logical_parameter_count = j.value("logical_parameter_count", 0u);
-        m.payload_bytes = j.value("payload_bytes", 0u);
-        m.padding_bytes = j.value("padding_bytes", 0u);
+        for (const char* field : {"logical_parameter_count", "payload_bytes", "padding_bytes"}) {
+            if (j.contains(field) && !j[field].is_number_unsigned()) {
+                return Status::invalid_argument("invalid unsigned manifest count", __FILE__, __LINE__);
+            }
+        }
+        m.logical_parameter_count = j.value("logical_parameter_count", uint64_t{0});
+        m.payload_bytes = j.value("payload_bytes", uint64_t{0});
+        m.padding_bytes = j.value("padding_bytes", uint64_t{0});
         m.effective_payload_bpw = j.value("effective_payload_bpw", 0.0);
 
         if (j.contains("aliases") && j["aliases"].is_object()) {
@@ -107,8 +112,14 @@ Result<QuantizedManifest> parse_quantized_manifest_v3(const std::string& json) {
             im.model_fingerprint = ij.value("model_fingerprint", std::string());
             im.corpus_sha256 = ij.value("corpus_sha256", std::string());
             if (ij.contains("coverage") && ij["coverage"].is_object()) {
-                im.required = ij["coverage"].value("required", 0u);
-                im.matched = ij["coverage"].value("matched", 0u);
+                const auto& coverage = ij["coverage"];
+                for (const char* field : {"required", "matched"}) {
+                    if (coverage.contains(field) && !coverage[field].is_number_unsigned()) {
+                        return Status::invalid_argument("invalid unsigned coverage count", __FILE__, __LINE__);
+                    }
+                }
+                im.required = coverage.value("required", uint64_t{0});
+                im.matched = coverage.value("matched", uint64_t{0});
             }
             m.imatrix = im;
         }
@@ -135,7 +146,7 @@ Result<QuantizedManifest> parse_quantized_manifest_v3(const std::string& json) {
                     t.logical_shape.push_back(d.get<int64_t>());
                 }
             }
-            t.k_padded = tj.value("k_padded", 0u);
+            t.k_padded = tj.value("k_padded", uint64_t{0});
             if (tj.contains("codes")) {
                 QuantizedTensorRef r;
                 if (!tensor_ref_from_json(tj["codes"], r).ok()) {

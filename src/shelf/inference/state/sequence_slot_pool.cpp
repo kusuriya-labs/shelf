@@ -16,6 +16,11 @@ Result<SequenceSlotPool> SequenceSlotPool::create(
         return Status::invalid_argument("max_blocks_per_sequence must be > 0", __FILE__, __LINE__);
     }
 
+    const auto elements = static_cast<std::size_t>(max_sequences) * max_blocks_per_sequence;
+    if (elements - 1 > UINT32_MAX) {
+        return Status::overflow("block table index exceeds device range", __FILE__, __LINE__);
+    }
+
     SequenceSlotPool pool;
     pool.device_ = arena.device();
     pool.max_sequences_ = max_sequences;
@@ -23,7 +28,7 @@ Result<SequenceSlotPool> SequenceSlotPool::create(
     pool.used_count_ = 0;
 
     auto alloc_result = arena.allocate_aligned(
-        static_cast<std::size_t>(max_sequences) * max_blocks_per_sequence * sizeof(uint32_t),
+        elements * sizeof(uint32_t),
         256);
 
     if (!alloc_result.ok()) {
@@ -50,8 +55,7 @@ Result<SequenceSlotPool> SequenceSlotPool::create(
     }
 
     pool.block_table_memory_ = tensor_result.value();
-    pool.reserved_bytes_ =
-        static_cast<std::size_t>(max_sequences) * max_blocks_per_sequence * sizeof(uint32_t);
+    pool.reserved_bytes_ = elements * sizeof(uint32_t);
 
     pool.in_use_.resize(max_sequences, false);
     pool.generations_.resize(max_sequences, 0u);
@@ -136,7 +140,7 @@ Status SequenceSlotPool::release_slot(SequenceSlotId slot) {
 
 gpu::Tensor SequenceSlotPool::device_block_table(SequenceSlotId slot) const {
     uint32_t* base_ptr = block_table_memory_.data<uint32_t>();
-    uint32_t offset = slot * max_blocks_;
+    const std::size_t offset = static_cast<std::size_t>(slot) * max_blocks_;
 
     std::size_t shape[1] = {static_cast<std::size_t>(max_blocks_)};
     std::size_t strides[1] = {1};
@@ -173,7 +177,7 @@ Status SequenceSlotPool::set_block(
     }
 
     uint32_t* block_table = block_table_memory_.data<uint32_t>();
-    uint32_t offset = slot * max_blocks_ + logical_block;
+    const std::size_t offset = static_cast<std::size_t>(slot) * max_blocks_ + logical_block;
 
     hipError_t err = hipMemcpyAsync(
         block_table + offset,
@@ -216,7 +220,7 @@ Status SequenceSlotPool::clear_blocks(
     }
 
     uint32_t* block_table = block_table_memory_.data<uint32_t>();
-    uint32_t offset = static_cast<uint32_t>(static_cast<std::size_t>(slot) * max_blocks_ + first_block);
+    const std::size_t offset = static_cast<std::size_t>(slot) * max_blocks_ + first_block;
 
     hipError_t err = hipMemsetAsync(
         block_table + offset,

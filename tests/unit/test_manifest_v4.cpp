@@ -44,11 +44,19 @@ int run() {
     m.architecture = "qwen35_dense";
     m.preset = "test";
     m.source_dtype = "BF16";
-    m.logical_parameter_count = 5 * 256 * 256;
+    m.logical_parameter_count = (uint64_t{1} << 34) + 7;
+    m.imatrix.emplace();
+    m.imatrix->required = (uint64_t{1} << 33);
+    m.imatrix->matched = UINT32_MAX;
+    m.payload_bytes = (uint64_t{1} << 32);
+    m.padding_bytes = UINT32_MAX;
     m.aliases["alias.w"] = "w_bf16";
     m.tensors["w_bf16"] = make_bf16(256, 256);
     m.tensors["w_fp8"] = make_quantized(QuantizedEncoding::Fp8, 256, 256);
 
+    auto channel = make_quantized(QuantizedEncoding::Fp8PerChannel, 3, 256);
+    channel.metadata1->dtype = "F32";
+    m.tensors["channel"] = channel;
     Result<std::string> json = serialize_quantized_manifest(m);
     check(json.ok(), "v4 serialize succeeds");
     if (!json.ok()) return 0;
@@ -67,6 +75,11 @@ int run() {
     check(parsed.ok(), "v4 roundtrip parse succeeds");
     if (!parsed.ok()) return 0;
     const QuantizedManifest& m2 = parsed.value();
+    check(m2.logical_parameter_count == m.logical_parameter_count && m2.payload_bytes == m.payload_bytes &&
+          m2.padding_bytes == m.padding_bytes && m2.imatrix &&
+          m2.imatrix->required == m.imatrix->required && m2.imatrix->matched == m.imatrix->matched, "v4 preserves wide counts");
+    check(m2.tensors.at("channel").scale_block_n == 1 && m2.tensors.at("channel").scale_block_k == 0 &&
+          m2.tensors.at("channel").metadata1->dtype == "F32", "per-row scale roundtrip");
     check(m2.format_version == kQuantizedSafetensorsFormatVersion, "roundtrip keeps version 4");
     check(m2.architecture == "qwen35_dense", "roundtrip keeps architecture");
     check(m2.aliases.at("alias.w") == "w_bf16", "roundtrip keeps aliases");
@@ -83,6 +96,7 @@ int run() {
     const char* v3_json = R"({
   "format": "shelf-fpx-safetensors",
   "format_version": 3,
+  "logical_parameter_count": 4294967297, "payload_bytes": 8589934592, "padding_bytes": 4294967295,
   "architecture": "qwen35_dense",
   "tensors": {
     "w": {
@@ -99,6 +113,8 @@ int run() {
     Result<QuantizedManifest> v3 = parse_quantized_manifest(v3_json);
     check(v3.ok(), "v3 manifest still parses");
     if (v3.ok()) {
+        check(v3.value().logical_parameter_count == 4294967297ull && v3.value().payload_bytes == 8589934592ull &&
+              v3.value().padding_bytes == UINT32_MAX, "v3 preserves wide counts");
         check(v3.value().format_version == 3, "v3 keeps version 3");
         check(v3.value().tensors.at("w").encoding == QuantizedEncoding::Fp8,
               "v3 encoding names still resolve");
@@ -230,6 +246,17 @@ int run() {
     check(!parse_quantized_manifest(fp8_pc_v4).ok(),
           "v4 rejects unsupported fp8_e4m3_per_channel_f32 encoding");
 
+    const char* legacy_channel = R"({
+      "format":"shelf-fpx-safetensors","format_version":4,"tensors":{"w":{
+        "domain":"weight","logical_shape":[3,256],
+        "quant":{"encoding":"fp8_e4m3_row_major_perchannel_f32","scale":{"granularity":"matrix_block",
+                 "block_shape":{"n":1,"k":1},"dtype":"F32","application":"multiply"}},
+        "layout":{"layout_id":"fp8_e4m3_row_major_perchannel_v1","k_padded":256},
+        "payloads":[{"role":"codes","tensor":"w","dtype":"U8","shape":[3,256]},
+                    {"role":"scale","tensor":"s","dtype":"F32","shape":[3,256]}]}}})";
+    auto legacy = parse_quantized_manifest(legacy_channel);
+    check(legacy.ok() && legacy.value().tensors.at("w").scale_block_k == 0,
+          "normalize prior writer's per-channel metadata");
     QuantizedManifest m_i8;
     m_i8.architecture = "qwen35_dense";
     m_i8.source_dtype = "BF16";

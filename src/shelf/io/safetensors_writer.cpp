@@ -1,4 +1,5 @@
 #include <shelf/io/safetensors_writer.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -28,6 +29,7 @@ struct PlannedTensor {
     std::string name;
     SType dtype = SType::BF16;
     std::vector<std::size_t> shape;
+    std::map<std::size_t, std::size_t> written;
     std::uint64_t payload_begin = 0;
     std::uint64_t payload_end = 0;
 };
@@ -41,7 +43,12 @@ struct SafetensorsWriter::Impl {
     std::uint64_t cursor = 0;
     std::uint64_t payload_offset = 0;
     bool header_written = false;
-    bool finished = false;
+    Status fail_io(const char* message) {
+        std::fclose(file);
+        file = nullptr;
+        return Status::invalid_state(message, __FILE__, __LINE__);
+    }
+    ~Impl() { if (file) std::fclose(file); }
 };
 
 Result<SafetensorsWriter> SafetensorsWriter::create(const std::string& path) {
@@ -59,12 +66,7 @@ Result<SafetensorsWriter> SafetensorsWriter::create(const std::string& path) {
 }
 
 SafetensorsWriter::~SafetensorsWriter() noexcept {
-    if (pimpl_) {
-        if (pimpl_->file) {
-            std::fclose(pimpl_->file);
-        }
-        delete pimpl_;
-    }
+    delete pimpl_;
 }
 
 SafetensorsWriter::SafetensorsWriter(SafetensorsWriter&& other) noexcept : pimpl_(other.pimpl_) {
@@ -82,7 +84,7 @@ SafetensorsWriter& SafetensorsWriter::operator=(SafetensorsWriter&& other) noexc
 
 Status SafetensorsWriter::plan_tensor(const std::string& name, SType dtype,
                                       const std::vector<std::size_t>& shape) {
-    if (pimpl_->header_written) {
+    if (!pimpl_ || !pimpl_->file || pimpl_->header_written) {
         return Status::invalid_argument("plan_tensor after write_header", __FILE__, __LINE__);
     }
     if (name == "__metadata__") {
@@ -125,7 +127,7 @@ Status SafetensorsWriter::plan_tensor(const std::string& name, SType dtype,
 }
 
 Status SafetensorsWriter::set_metadata(const std::string& key, const std::string& value) {
-    if (pimpl_->header_written) {
+    if (!pimpl_ || !pimpl_->file || pimpl_->header_written) {
         return Status::invalid_argument("set_metadata after write_header", __FILE__, __LINE__);
     }
     pimpl_->metadata[key] = value;
@@ -133,7 +135,7 @@ Status SafetensorsWriter::set_metadata(const std::string& key, const std::string
 }
 
 Result<std::uint64_t> SafetensorsWriter::write_header() {
-    if (pimpl_->header_written) {
+    if (!pimpl_ || !pimpl_->file || pimpl_->header_written) {
         return Status::invalid_argument("write_header called twice", __FILE__, __LINE__);
     }
 
@@ -152,14 +154,18 @@ Result<std::uint64_t> SafetensorsWriter::write_header() {
     std::string header_text = header.dump();
     const std::uint64_t header_len = static_cast<std::uint64_t>(header_text.size());
 
+    const auto max_offset = static_cast<std::uint64_t>(std::numeric_limits<long>::max());
+    if (header_len > max_offset - 8 || pimpl_->cursor > max_offset - 8 - header_len)
+        return Status::overflow("safetensors file offset exceeds seek range", __FILE__, __LINE__);
+
     if (std::fseek(pimpl_->file, 0, SEEK_SET) != 0) {
-        return Status::invalid_argument("seek failed", __FILE__, __LINE__);
+        return pimpl_->fail_io("seek failed");
     }
     if (std::fwrite(&header_len, 1, 8, pimpl_->file) != 8) {
-        return Status::invalid_argument("write header_len failed", __FILE__, __LINE__);
+        return pimpl_->fail_io("write header_len failed");
     }
     if (std::fwrite(header_text.data(), 1, header_text.size(), pimpl_->file) != header_text.size()) {
-        return Status::invalid_argument("write header failed", __FILE__, __LINE__);
+        return pimpl_->fail_io("write header failed");
     }
 
     const std::uint64_t payload_offset = 8 + header_len;
@@ -169,7 +175,7 @@ Result<std::uint64_t> SafetensorsWriter::write_header() {
 }
 
 Status SafetensorsWriter::write_tensor(const std::string& name, const void* data, std::size_t bytes) {
-    if (!pimpl_->header_written) {
+    if (!pimpl_ || !pimpl_->file || !pimpl_->header_written) {
         return Status::invalid_argument("write_tensor before write_header", __FILE__, __LINE__);
     }
     auto it = pimpl_->name_index.find(name);
@@ -182,54 +188,61 @@ Status SafetensorsWriter::write_tensor(const std::string& name, const void* data
         return Status::invalid_argument("tensor size mismatch", __FILE__, __LINE__);
     }
 
-    const std::uint64_t abs_offset = pimpl_->payload_offset + pt.payload_begin;
-    if (std::fseek(pimpl_->file, static_cast<long>(abs_offset), SEEK_SET) != 0) {
-        return Status::invalid_argument("seek failed", __FILE__, __LINE__);
-    }
-    if (std::fwrite(data, 1, bytes, pimpl_->file) != bytes) {
-        return Status::invalid_argument("write tensor data failed", __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    return write_tensor_chunk(name, data, 0, bytes);
 }
 
 Status SafetensorsWriter::write_tensor_chunk(const std::string& name, const void* data,
                                              std::size_t offset_in_tensor, std::size_t bytes) {
-    if (!pimpl_->header_written) {
+    if (!pimpl_ || !pimpl_->file || !pimpl_->header_written) {
         return Status::invalid_argument("write_tensor_chunk before write_header", __FILE__, __LINE__);
     }
     auto it = pimpl_->name_index.find(name);
     if (it == pimpl_->name_index.end()) {
         return Status::invalid_argument("tensor not planned", __FILE__, __LINE__);
     }
-    const PlannedTensor& pt = pimpl_->tensors[it->second];
+    PlannedTensor& pt = pimpl_->tensors[it->second];
     const std::uint64_t expected = pt.payload_end - pt.payload_begin;
-    if (static_cast<std::uint64_t>(offset_in_tensor) + bytes > expected) {
+    if (offset_in_tensor > expected || bytes > expected - offset_in_tensor) {
         return Status::invalid_argument("chunk out of tensor bounds", __FILE__, __LINE__);
     }
 
+    if (bytes == 0) return Status::make_ok();
+    if (!data) return Status::invalid_argument("null chunk data", __FILE__, __LINE__);
     const std::uint64_t abs_offset = pimpl_->payload_offset + pt.payload_begin + offset_in_tensor;
     if (std::fseek(pimpl_->file, static_cast<long>(abs_offset), SEEK_SET) != 0) {
-        return Status::invalid_argument("seek failed", __FILE__, __LINE__);
+        return pimpl_->fail_io("seek failed");
     }
     if (std::fwrite(data, 1, bytes, pimpl_->file) != bytes) {
-        return Status::invalid_argument("write chunk failed", __FILE__, __LINE__);
+        return pimpl_->fail_io("write chunk failed");
     }
+    auto begin = offset_in_tensor;
+    auto end = begin + bytes;
+    auto it_range = pt.written.lower_bound(begin);
+    if (it_range != pt.written.begin() && std::prev(it_range)->second >= begin) --it_range;
+    while (it_range != pt.written.end() && it_range->first <= end) {
+        begin = std::min(begin, it_range->first);
+        end = std::max(end, it_range->second);
+        it_range = pt.written.erase(it_range);
+    }
+    pt.written.emplace_hint(it_range, begin, end);
     return Status::make_ok();
 }
 
 Result<std::string> SafetensorsWriter::finish() {
-    if (pimpl_->finished) {
-        return Status::invalid_argument("finish called twice", __FILE__, __LINE__);
+    if (!pimpl_ || !pimpl_->file || !pimpl_->header_written) {
+        return Status::invalid_state("writer has no open payload", __FILE__, __LINE__);
     }
-    if (std::fflush(pimpl_->file) != 0) {
-        return Status::invalid_argument("flush failed", __FILE__, __LINE__);
+    for (const auto& tensor : pimpl_->tensors) {
+        if (tensor.written.size() != 1 || tensor.written.begin()->first != 0 ||
+            tensor.written.begin()->second != tensor.payload_end - tensor.payload_begin) {
+            return Status::invalid_state("incomplete tensor payload", __FILE__, __LINE__);
+        }
     }
     if (std::fclose(pimpl_->file) != 0) {
         pimpl_->file = nullptr;
         return Status::invalid_argument("close failed", __FILE__, __LINE__);
     }
     pimpl_->file = nullptr;
-    pimpl_->finished = true;
     return std::string();
 }
 

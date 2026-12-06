@@ -240,8 +240,13 @@ class PagedKVPool {
         return static_cast<uint32_t>(free_list_.size());
     }
 
-    void set_reclaimer(std::function<bool(uint32_t)> reclaimer) {
+    void set_reclaimer(std::function<bool(uint32_t)> reclaimer, const void* owner = nullptr) {
+        reclaimer_owner_ = owner;
         reclaimer_ = std::move(reclaimer);
+    }
+
+    void clear_reclaimer(const void* owner) {
+        if (reclaimer_owner_ == owner) set_reclaimer({});
     }
 
     std::size_t used_bytes() const noexcept {
@@ -295,6 +300,7 @@ class PagedKVPool {
     std::vector<uint32_t> cached_pos_;
     uint32_t cached_count_ = 0;
     std::function<bool(uint32_t)> reclaimer_;
+    const void* reclaimer_owner_ = nullptr;
 
     std::size_t reserved_bytes_;
     uint32_t used_count_;
