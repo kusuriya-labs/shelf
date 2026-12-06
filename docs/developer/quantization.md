@@ -399,9 +399,14 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
 
 - **INT8 活性（iu8 WMMA）**: 回転後の活性（`suh` と H128）を 128 要素ごとに int8 化し、
   iu8 WMMA で int32 累積して group scale と `kExl3Int8GridStep` を適用する。
-- 回転と INT8 化は GEMM kernel に融合するため grouped 用 workspace を持たない。融合 group 数は
-  1 または 2（`SHELF_EXL3_GROUPED_FUSE`）。`SHELF_EXL3_GROUPED_NTILES` が出力幅を割り切れない場合は
-  launch を拒否する。
+- prefill の pre-rotate 経路（`launch_exl3_grouped_activate` / `launch_exl3_grouped_swiglu_activate` →
+  `gemm_mul24_grouped_kernel_prerot`）では、入力の `suh` 乗算・H128 回転・INT8 量子化を事前実行し、
+  GEMM 側で XOR スウィズルした共有メモリ（入力バッファと出力エピローグを共用、LDS 16 KiB 以下）を用いて
+  1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する。
+  既定ではエキスパートあたり平均行数に応じて 2（16 行未満）・4（16〜47 行）・6（48 行以上、1 ブロック
+  あたり最大 96 行）を自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数
+  1 または 2（既定 2）を使う。いずれも `SHELF_EXL3_GROUPED_FUSE`（`1 / 2 / 4 / 6 / 8`）で上書きでき、
+  `SHELF_EXL3_GROUPED_NTILES` が出力幅を割り切れない場合は launch を拒否する。
 - loader は expert plane 内の全 expert で marker が `0x00DCD12D` かつ整数 bit rate であることを
   検査し、それ以外は `Status::unsupported` で拒否する。
 

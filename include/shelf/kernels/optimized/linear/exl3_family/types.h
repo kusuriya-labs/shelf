@@ -158,6 +158,7 @@ struct Exl3GroupedArgs {
     const float* pre_rotated_scales = nullptr;
     // 既存フィールドのカーネル引数オフセットを保つため、可変幅の expert 表は末尾に置く。
     const ::shelf::quantization::exl3::RateBlock* expert_rates = nullptr;
+    uint32_t avg_expert_rows = 0;
 };
 
 }  // namespace shelf::kernel
@@ -218,7 +219,7 @@ struct SplitKContract {
 // the row). expert_group_begin[e]..[e+1] bounds the groups of expert e for the fused
 // chunk. group_capacity is the blockIdx.z extent.
 struct GroupedContract {
-    static constexpr uint32_t kMaxFusedGroups = 2u;  // more is run as 2
+    static constexpr uint32_t kMaxFusedGroups = 8u;
 };
 
 // ---- mul24 flagged rows ----

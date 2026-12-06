@@ -1314,6 +1314,11 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
     args.expert_group_begin = plan.value().arrays.expert_group_begin;
     args.row_token = token_rows ? plan.value().arrays.row_token : nullptr;
     args.group_capacity = plan.value().group_capacity;
+    args.avg_expert_rows = plan.value().experts > 0u
+        ? static_cast<uint32_t>((static_cast<uint64_t>(plan.value().tokens) *
+                                 plan.value().top_k) /
+                                plan.value().experts)
+        : 0u;
 
     // One INT8 activation plane per projection: rotating once here replaces the rotation
     // every N-tile block would otherwise repeat. Decode-sized routing keeps the fused

@@ -61,7 +61,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_EXL3_INT8_FLAG` | `0.5` | runtime | `legacy` dense prefill 経路で行再量子化を避けて group scale 融合経路へ退避する massive activation 行のエネルギー比しきい値 |
 | `SHELF_EXL3_ROW_FUSE` | `1` | runtime | `legacy` dense prefill 経路で `rotate_quantize` と `rowprepare` を融合する（`0` または `SHELF_DISABLE_EXL3_ROW_FUSE` で分離） |
 | `SHELF_EXL3_INT8_ROTATE_F4` | 未設定 | runtime | EXL3-INT8 出力回転の f4 / 列分割経路の上書き制御（設定時は汎用 projection group 統合も無効化される） |
-| `SHELF_EXL3_GROUPED_FUSE` | `2` | runtime | grouped EXL3（MoE）の融合 group 数（1 または 2） |
+| `SHELF_EXL3_GROUPED_FUSE` | 自動（inline `2`、prefill `2/4/6`） | runtime | grouped EXL3（MoE）の融合 group 数（`1 / 2 / 4 / 6 / 8`、1 グループ 16 行） |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を上書きする（出力幅を割り切れない値はエラー） |
 | `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で Qwen3.5 MoE の単一行 decode 用 Persistent-M1 経路を無効にする |
 | `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で Qwen3.5 MoE の B=1 最適化経路を無効にする |

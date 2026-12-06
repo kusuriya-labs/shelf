@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
                    topk = t["num_experts_per_tok"];
     std::printf("hidden=%u moe_intermediate=%u experts=%u topk=%u bits=%u routing=%s iters=%d fuse=%s\n", hidden, inter,
                 experts, topk, bits, skew ? "skew" : "uniform", iters,
-                std::getenv("SHELF_EXL3_GROUPED_FUSE") ? std::getenv("SHELF_EXL3_GROUPED_FUSE") : "default(2)");
+                std::getenv("SHELF_EXL3_GROUPED_FUSE") ? std::getenv("SHELF_EXL3_GROUPED_FUSE") : "default(2/6)");
 
     std::mt19937 rng(7);
     const Plane gate = make_plane(experts, hidden, inter, bits, rng);

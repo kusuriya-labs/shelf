@@ -49,7 +49,7 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     dense.half = args.half;
     static const uint32_t fuse_override = [] {
         const char* e = std::getenv("SHELF_EXL3_GROUPED_FUSE");
-        if (e == nullptr) return kExl3GroupedFuse;
+        if (e == nullptr) return 0u;
         return static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
     }();
     static const uint32_t ntiles_override = [] {
@@ -57,8 +57,16 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
         return e != nullptr ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
     }();
     dense.n_tiles = ntiles_override;
-    dense.groups = (args.expert_group_begin != nullptr && fuse_override > 1u) ? fuse_override
-                                                                            : 1u;
+    uint32_t auto_fuse = kExl3GroupedFuse;
+    if (args.pre_rotated_codes != nullptr) {
+        if (args.avg_expert_rows == 0u || args.avg_expert_rows >= 48u) {
+            auto_fuse = kExl3GroupedPrefillFuse;
+        } else if (args.avg_expert_rows >= 16u) {
+            auto_fuse = 4u;
+        }
+    }
+    const uint32_t target_fuse = fuse_override != 0u ? fuse_override : auto_fuse;
+    dense.groups = (args.expert_group_begin != nullptr && target_fuse > 1u) ? target_fuse : 1u;
     dense.group_expert = args.group_expert;
     dense.group_rows = args.group_rows;
     dense.group_count = args.group_count;
@@ -71,8 +79,10 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     dense.suh_batch_stride = args.suh_batch_stride;
     dense.svh_batch_stride = args.svh_batch_stride;
 
+    const bool use_wide_prerot =
+        dense.pre_rotated_codes != nullptr && dense.groups >= 4u && dense.n_tiles == 0u;
     const uint32_t n_tiles = dense.n_tiles != 0u ? dense.n_tiles :
-        (dense.rows < 4u || dense.out_features % (kOutBlockBase * 2u) != 0u ||
+        (use_wide_prerot || dense.rows < 4u || dense.out_features % (kOutBlockBase * 2u) != 0u ||
          dense.out_features < kOutBlockBase * 8u ? 1u : 2u);
     if ((args.out_features % (kOutBlockBase * n_tiles)) != 0u) return hipErrorInvalidValue;
     return launch_exl3_mul24_grouped(dense, n_tiles,
