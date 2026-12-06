@@ -122,6 +122,7 @@ struct alignas(16) Qwen4VerifySharedMem {
         struct {
             float pooled_norm[128];
         } rope;
+        alignas(16) bf16_t idx_q[512];
         struct {
             uint32_t hist[2048];
         } sel;
@@ -2712,9 +2713,8 @@ __device__ __forceinline__ void qsa_score_rows_parallel(
     const uint32_t complete = (pos + 1u) / args.qsa_compress_ratio;
     const uint32_t visible_blocks = complete < args.qsa_max_blocks ? complete : args.qsa_max_blocks;
     const bf16_t* const idx_q = shared_idx_q + m * 512u;
-    reinterpret_cast<uint32_t*>(s.red)[tid] = reinterpret_cast<const uint32_t*>(idx_q)[tid];
+    __builtin_memcpy(s.u.idx_q + tid * 2u, idx_q + tid * 2u, 2u * sizeof(bf16_t));
     __syncthreads();
-    const bf16_t* const idx_q_lds = reinterpret_cast<const bf16_t*>(s.red);
     const bf16_t* const pooled = args.qsa_state.pooled_base +
         static_cast<uint64_t>(slot) * args.qsa_state.pooled_slot_stride +
         static_cast<uint64_t>(ld.state_index) * args.qsa_state.pooled_layer_stride;
@@ -2733,8 +2733,8 @@ __device__ __forceinline__ void qsa_score_rows_parallel(
         float total = 0.0f;
 #pragma unroll
         for (uint32_t h = 0u; h < 4u; ++h) {
-            const short4_t qv = *reinterpret_cast<const short4_t*>(
-                idx_q_lds + h * 128u + lane * 4u);
+            short4_t qv;
+            __builtin_memcpy(&qv, s.u.idx_q + h * 128u + lane * 4u, sizeof(qv));
             float dot = bf16_short(qv[0]) * k0 + bf16_short(qv[1]) * k1 +
                         bf16_short(qv[2]) * k2 + bf16_short(qv[3]) * k3;
             dot += __shfl_xor(dot, 16u);
@@ -3252,12 +3252,16 @@ __device__ __forceinline__ void run_qsa_core_batch(
 
     constexpr bool is_tp2_attn = (kTpSize == 2u);
     constexpr uint32_t kv_heads_attn = is_tp2_attn ? 1u : 2u;
-    const uint32_t splits = kGrid / (batch_n * kv_heads_attn);
-    const uint32_t attn_tasks = batch_n * kv_heads_attn * splits;
+    const uint32_t head_groups = batch_n * kv_heads_attn;
+    const uint32_t splits = kGrid / head_groups;
+    const uint32_t primary_ctas = head_groups * splits;
+    const bool helper = cta >= primary_ctas;
+    const uint32_t q_sp = helper ? cta - primary_ctas : cta / splits;
+    const uint32_t split = helper ? splits - 1u : cta - q_sp * splits;
+    const uint32_t partial_cta = q_sp * splits + split;
+    const bool shared_split = q_sp < kGrid - primary_ctas && split + 1u == splits;
     const float attn_scale = 1.0f / sqrtf(256.0f);
-    if (cta < attn_tasks) {
-        const uint32_t q_sp = cta / splits;
-        const uint32_t split = cta - q_sp * splits;
+    if (!shared_split || tid < 128u) {
         const uint32_t b = is_tp2_attn ? q_sp : (q_sp >> 1u);
         const uint32_t kv_head = is_tp2_attn ? 0u : (q_sp & 1u);
         const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
@@ -3278,7 +3282,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
         const uint32_t sb_begin = (split * sel_cnt) / splits;
         const uint32_t sb_end = ((split + 1u) * sel_cnt) / splits;
 
-        const uint32_t warp = tid >> 5u;
+        const uint32_t warp = (tid >> 5u) + (helper ? 4u : 0u);
         const uint32_t lane = tid & 31u;
         const uint32_t qh = kv_head * 8u + warp;
 
@@ -3342,7 +3346,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
             }
 
             float* dst = attn_partials +
-                (static_cast<size_t>(cta) * 8u + warp) * kRotG4PartialFloats;
+                (static_cast<size_t>(partial_cta) * 8u + warp) * kRotG4PartialFloats;
             if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
 #pragma unroll
             for (uint32_t d = 0u; d < 8u; ++d) dst[2u + lane * 8u + d] = o_reg[d];
@@ -3440,7 +3444,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
             }
 
             float* dst = attn_partials +
-                (static_cast<size_t>(cta) * 8u + warp) * kRotG4PartialFloats;
+                (static_cast<size_t>(partial_cta) * 8u + warp) * kRotG4PartialFloats;
             if (lane == 0u) { dst[0] = m_run; dst[1] = l_run; }
 #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) dst[2u + lane * 8u + j] = o_acc[j];
@@ -3451,7 +3455,6 @@ __device__ __forceinline__ void run_qsa_core_batch(
     {
         constexpr bool is_tp2 = (kTpSize == 2u);
         constexpr uint32_t q_heads = is_tp2 ? 8u : 16u;
-        constexpr uint32_t kv_heads = is_tp2 ? 1u : 2u;
         constexpr uint32_t q_chunks = is_tp2 ? 16u : 32u;
         const auto& w_out = args.weights[ld.w_attn3];
         const uint32_t warp = tid >> 5u;
@@ -3462,11 +3465,11 @@ __device__ __forceinline__ void run_qsa_core_batch(
             const uint32_t kv_head = reduce_qh >> 3u;
             const uint32_t warp_qh = reduce_qh & 7u;
             const uint32_t m = unpack_qsa_active_m(active_lo, active_hi, b);
-            const uint32_t base_cta = (b * kv_heads + kv_head) * splits;
+            const uint32_t first_cta = (b * kv_heads_attn + kv_head) * splits;
             float gm = -1e30f, gl = 0.0f, go = 0.0f;
-            for (uint32_t sp = 0u; sp < splits; ++sp) {
+            for (uint32_t part = first_cta; part < first_cta + splits; ++part) {
                 const float* p = attn_partials +
-                    (static_cast<size_t>(base_cta + sp) * 8u + warp_qh) * kRotG4PartialFloats;
+                    (static_cast<size_t>(part) * 8u + warp_qh) * kRotG4PartialFloats;
                 const float ms = p[0], ls = p[1];
                 if (ls <= 0.0f || ms <= -1e29f) continue;
                 const float os = p[2u + tid];

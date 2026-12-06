@@ -478,7 +478,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
             if (op == "generate") {
                 const bool admitted = parse_generate(*serve, runtime, input, request);
                 if (admitted && prefill_decode_interval != 0u &&
-                    serve->mtp_enabled() && !request.contains("grammar") &&
+                    serve->mtp_enabled() && !request.value("grammar", false) &&
                     serve->has_mtp_active() && ++mtp_admits >= prefill_decode_interval) {
                     break;
                 }

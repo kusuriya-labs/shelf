@@ -4544,7 +4544,8 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
     uint32_t verify_seqs,
     shelf::kernel::KVCacheDType kv_dtype,
     shelf::kernel::RotG4KVCacheFormat rot_fmt,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool test_boundaries = false) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 2304u;
     constexpr uint32_t kPageTokens = 16u;
@@ -4588,12 +4589,14 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
         auto gdn = st::GdnStatePool::create(run_arena, num_seqs, gdn_layout);
         auto kv = st::PagedKVPool::create(run_arena, kTotalPages, kPageTokens, 10u, 2u, 256u, kv_dtype, rot_fmt);
         check(slots.ok() && gdn.ok() && kv.ok(), "batch qsa sparse pools");
+        if (!slots.ok() || !gdn.ok() || !kv.ok()) return;
 
         std::vector<st::PagedSequenceState> seqs;
         seqs.reserve(num_seqs);
         for (uint32_t s_i = 0u; s_i < num_seqs; ++s_i) {
             auto s_res = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
             check(s_res.ok(), "batch qsa sparse seq");
+            if (!s_res.ok()) return;
             seqs.push_back(s_res.release());
         }
 
@@ -4643,10 +4646,11 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
         };
 
         std::vector<rt::ScheduledRequest> pre_reqs;
+        constexpr uint32_t prompt_lengths[] = {2047u, 2076u, 2051u, 2048u, 2133u};
         for (uint32_t s_i = 0u; s_i < num_seqs; ++s_i) {
-            const uint32_t plen = (s_i + 2u < num_seqs)
-                ? (2080u + (s_i % 4u) * 20u + (s_i % 3u))
-                : (512u + (s_i % 4u) * 16u);
+            const uint32_t plen = test_boundaries ? prompt_lengths[s_i % std::size(prompt_lengths)]
+                : (s_i + 2u < num_seqs ? 2080u + (s_i % 4u) * 20u + s_i % 3u
+                                       : 512u + (s_i % 4u) * 16u);
             for (uint32_t off = 0u; off < plen; off += 1024u) {
                 const uint32_t n = std::min<uint32_t>(1024u, plen - off);
                 std::vector<int32_t> ptoks(n);
@@ -4701,30 +4705,31 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
             const uint64_t qsa_partial_stride = static_cast<uint64_t>(kVerifyRows) * 4u * 128u;
             const uint64_t qsa_count_stride = static_cast<uint64_t>(kVerifyRows) * 2u;
             auto ple_buf = upload_tensor<uint16_t>(
-                run_arena, {ple_elems}, std::vector<uint16_t>(ple_elems, 0u)).release();
+                run_arena, {ple_elems}, std::vector<uint16_t>(ple_elems, 0u));
             auto gdn_hist_res = q35::create_gdn_spec_history(run_arena, gdn.value(), kVerifyRows, false);
             check(gdn_hist_res.ok(), "batch qsa sparse gdn_spec_history");
             auto compact_res = q35::create_gdn_compact_log(run_arena, gdn_dev, kVerifyRows);
             check(compact_res.ok(), "batch qsa sparse gdn_compact_log");
             auto qsa_p_buf = upload_tensor<uint16_t>(
                 run_arena, {10u * qsa_partial_stride},
-                std::vector<uint16_t>(10u * qsa_partial_stride, 0u)).release();
+                std::vector<uint16_t>(10u * qsa_partial_stride, 0u));
             auto qsa_c_buf = upload_tensor<uint32_t>(
                 run_arena, {10u * qsa_count_stride},
-                std::vector<uint32_t>(10u * qsa_count_stride, 0u)).release();
-            if (gdn_hist_res.ok() && compact_res.ok()) {
+                std::vector<uint32_t>(10u * qsa_count_stride, 0u));
+            check(ple_buf.ok() && qsa_p_buf.ok() && qsa_c_buf.ok(), "batch qsa sparse history buffers");
+            if (gdn_hist_res.ok() && compact_res.ok() && ple_buf.ok() && qsa_p_buf.ok() && qsa_c_buf.ok()) {
                 auto gdn_hist = gdn_hist_res.release();
                 auto compact_view = compact_res.release();
                 compact_view.defer_state_store = 1u;
                 q35::SpecVerifyStateView view;
                 view.gdn_history = q35::gdn_spec_history_view(gdn_hist, kVerifyRows);
                 view.gdn_compact = compact_view;
-                view.qsa_history.partial = qsa_p_buf.data<shelf::bf16_t>();
-                view.qsa_history.counts = qsa_c_buf.data<uint32_t>();
+                view.qsa_history.partial = qsa_p_buf.value().data<shelf::bf16_t>();
+                view.qsa_history.counts = qsa_c_buf.value().data<uint32_t>();
                 view.qsa_history.rows = kVerifyRows;
                 view.qsa_history.partial_state_stride = qsa_partial_stride;
                 view.qsa_history.count_state_stride = qsa_count_stride;
-                view.ple_history.store = ple_buf.data<shelf::bf16_t>();
+                view.ple_history.store = ple_buf.value().data<shelf::bf16_t>();
                 view.ple_history.rows = kVerifyRows;
                 view.ple_history.state_stride = ple_elems;
                 q35::ExecuteBatchOptions opts = q35::make_verify_options(view, false);
@@ -4775,16 +4780,16 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
             (void)st::release_paged_sequence_state(seqs[s_i], stream);
         }
         (void)q35::executor_shutdown(ex);
-        unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
-        unsetenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL");
-        unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
-        unsetenv("SHELF_QWEN35_PERF_STATS");
     };
 
     std::vector<float> ref_ar, mega_ar, ref_ver, mega_ver;
     uint64_t ref_ar_l = 0u, mega_ar_l = 0u, ref_ver_l = 0u, mega_ver_l = 0u;
     run_once(false, ref_ar, ref_ver, ref_ar_l, ref_ver_l);
     run_once(true, mega_ar, mega_ver, mega_ar_l, mega_ver_l);
+    unsetenv("SHELF_QWEN4_35B_MEGAKERNEL");
+    unsetenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL");
+    unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
+    unsetenv("SHELF_QWEN35_PERF_STATS");
 
     auto verify_logits_match = [&](const char* phase, uint32_t rows,
                                    const std::vector<float>& ref,
@@ -4944,6 +4949,8 @@ int main() {
                                                  shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
     test_batch_qsa_sparse_over_512_blocks_parity("BatchQsaSparse>512 BF16-KV", 8u, 2u,
                                                  shelf::kernel::KVCacheDType::BF16, {}, stream);
+    test_batch_qsa_sparse_over_512_blocks_parity("BatchQsaSparse boundaries BF16-KV", 7u, 2u,
+                                                 shelf::kernel::KVCacheDType::BF16, {}, stream, true);
 
     check(hipStreamDestroy(stream) == hipSuccess, "hipStreamDestroy");
     std::printf("%s (failures=%d)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
