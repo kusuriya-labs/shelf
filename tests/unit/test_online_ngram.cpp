@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -458,6 +459,21 @@ int main(int argc, char** argv) {
     hybrid.ingest(0);
     hybrid.ingest(1);
     CHECK(hybrid.propose(7).hit);
+    {
+        OnlineNgramMatcher copy(cfg);
+        for (int i = 0; i < 32; ++i) copy.ingest(i);
+        for (int i = 0; i < 8; ++i) copy.ingest(i);
+        for (const auto [width, neural] : {std::pair{0u, 1u}, {7u, 0u}, {7u, 8u}}) {
+            const auto prep = copy.prepare_hybrid_copy(width, neural, false);
+            CHECK(!prep.skip_drafter && !prep.direct.hit && copy.stats().hits == 0);
+        }
+        const auto prep = copy.prepare_hybrid_copy(7, 7, false);
+        CHECK(prep.skip_drafter && prep.direct.count == 7 && prep.direct.tokens[6] == 14);
+        copy.reset();
+        std::array<int32_t, 4> window{8, 9, -1, -1};
+        CHECK(copy.extend_draft(std::span(window).first(3), 2, false) == 2);
+        CHECK(window[2] == -1 && window[3] == -1 && copy.stats().resumed == 0);
+    }
     test_hybrid_chain();
     test_boundaries_and_min_match();
     test_longest_and_newest_priority();

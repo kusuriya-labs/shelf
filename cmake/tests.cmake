@@ -115,6 +115,10 @@ add_test(NAME test_kld_report COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_kl
 set_tests_properties(test_kld_report PROPERTIES LABELS "cpu;required")
 add_test(NAME test_exl3_validate COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_exl3_validate.py")
 set_tests_properties(test_exl3_validate PROPERTIES LABELS "cpu;required")
+add_test(NAME test_quantizer_cli_boundaries COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_quantizer_cli_boundaries.py")
+set_tests_properties(test_quantizer_cli_boundaries PROPERTIES LABELS "cpu;required" TIMEOUT 30)
+add_test(NAME test_server_ignore_eos_readiness COMMAND python3 "${_SHELF_TESTS_ROOT}/server/test_server_ignore_eos_readiness.py")
+set_tests_properties(test_server_ignore_eos_readiness PROPERTIES LABELS "cpu;required" TIMEOUT 30)
 add_test(NAME test_server_arena_gib COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_arena_gib.py")
 set_tests_properties(test_server_arena_gib PROPERTIES LABELS "cpu;required")
 add_test(NAME test_server_ja_langmix_guard COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_server_ja_langmix_guard.py")
@@ -358,6 +362,16 @@ shelf_add_test(NAME test_dflash2_proposal_shard SOURCE unit/test_dflash2_proposa
 shelf_add_test(NAME test_gdn_checkpoint SOURCE unit/test_gdn_checkpoint.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_gdn_spec_history SOURCE unit/test_gdn_spec_history.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35_kernels_optimized shelf_qwen35_runtime)
 shelf_add_test(NAME test_prefix_cache SOURCE unit/test_prefix_cache.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime)
+target_sources(test_prefix_cache PRIVATE
+    unit/prefix_cache/fixture.hip
+    unit/prefix_cache/qsa_ple.hip
+    unit/prefix_cache/lookup.hip
+    unit/prefix_cache/roundtrip.hip
+    unit/prefix_cache/capture.hip
+    unit/prefix_cache/retention.hip
+    unit/prefix_cache/tier_formats.hip
+    unit/prefix_cache/ring.hip
+)
 shelf_add_test(NAME test_prefix_cache_batcher SOURCE unit/test_prefix_cache_batcher.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35_runtime shelf_qwen35)
 shelf_add_test(NAME test_kv_tier_adapter SOURCE unit/test_kv_tier_adapter.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_runtime shelf_inference_state shelf_inference_prefix shelf_gpu)
 shelf_add_test(NAME test_state_pool_lifecycle SOURCE unit/test_state_pool_lifecycle.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime shelf_inference_prefix shelf_inference_state shelf_gpu)
@@ -465,6 +479,13 @@ shelf_add_test(NAME test_output_gather SOURCE kernels/optimized/test_output_gath
 shelf_add_test(NAME test_kv_append SOURCE kernels/optimized/test_kv_append.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_kv_rotg4 SOURCE kernels/optimized/test_kv_rotg4.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_paged_attention SOURCE kernels/optimized/test_paged_attention.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
+target_sources(test_paged_attention PRIVATE
+    kernels/optimized/paged_attention/reference.hip
+    kernels/optimized/paged_attention/basic.hip
+    kernels/optimized/paged_attention/long_decode.hip
+    kernels/optimized/paged_attention/qsa.hip
+    kernels/optimized/paged_attention/prefill_tiles.hip
+)
 shelf_add_test(NAME test_rope SOURCE kernels/optimized/test_rope.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_rope_yarn SOURCE kernels/optimized/test_rope_yarn.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_gdn_recurrence SOURCE kernels/optimized/test_gdn_recurrence.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_correctness shelf_qwen35_kernels_optimized shelf_gpu)
@@ -1021,6 +1042,16 @@ set_property(TARGET test_hy4_flash_layer APPEND PROPERTY BUILD_RPATH "${SHELF_LI
 
 add_executable(test_hy4_graph EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/kernels/test_hy4_graph.cpp
     ${CMAKE_SOURCE_DIR}/tests/kernels/hy4_decode_bench.cpp)
+target_sources(test_hy4_graph PRIVATE
+    kernels/hy4_graph/residency.cpp
+    kernels/hy4_graph/replay.cpp
+    kernels/hy4_graph/draft.cpp
+    kernels/hy4_graph/batch.cpp
+    kernels/hy4_graph/transport.cpp
+    kernels/hy4_graph/tp_replay.cpp
+    kernels/hy4_graph/kv_logits.cpp
+    kernels/hy4_graph/tp.cpp
+)
 target_link_libraries(test_hy4_graph PRIVATE shelf_hy4_model shelf_quant_reference)
 target_link_options(test_hy4_graph PRIVATE "LINKER:--wrap=hipGraphInstantiate" "LINKER:--wrap=hipEventRecord")
 shelf_set_rocm_rpath(test_hy4_graph)

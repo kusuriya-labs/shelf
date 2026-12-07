@@ -440,6 +440,17 @@ int main() {
                   phys.kernels[0].splits > 1u &&
                   phys.kernels[1].variant == shelf::execution::PhysicalPagedAttentionVariant::QsaReduce,
               "rotg4 q_per_kv=8 qsa resolves to QsaSparseRotG4Compact + QsaReduce");
+        for (const uint8_t k_bits : {4, 5}) {
+            pool.format.k_bits = k_bits;
+            pool.k_slot_bytes = shelf::kernel::rotg4_k_slot_bytes(pool.format);
+            const auto resolved = shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys);
+            check(resolved.ok() && resolved.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+                  phys.physical_count == 2 && phys.kernels[0].splits > 1 &&
+                  phys.kernels[0].rotg4_format == pool.format &&
+                  phys.kernels[1].splits == phys.kernels[0].splits &&
+                  phys.kernels[1].partials == phys.kernels[0].partials,
+                  "split QSA retains independent K and V slot widths");
+        }
     }
     {
         check(shelf::execution::qsa_active_block_limit(32768u, 4u, 32768u, true) == 8192u,

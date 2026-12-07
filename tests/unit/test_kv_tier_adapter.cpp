@@ -180,6 +180,25 @@ int main() {
               st.value().l3_bytes_read > 0u,
           "stats_and_zero_leases");
 
+    const std::size_t batch = cfg.staging_pool_bytes / kPageBytes;
+    for (const std::size_t pages : {batch - 1, batch, batch + 1}) {
+        check(adapter->drain_l2_to_l3().ok(), "drain before chunked read");
+        const std::size_t bytes = pages * kPageBytes;
+        std::vector<uint8_t> guarded(bytes + 2, 0xa5);
+        const auto read = adapter->get_pages_raw(scope_a, tokens, pages, guarded.data() + 1, kPageBytes);
+        check(read.ok() && guarded.front() == 0xa5 && guarded.back() == 0xa5 &&
+              std::memcmp(guarded.data() + 1, packed_in.data(), bytes) == 0,
+              "L3 partial batch preserves page order and output bounds");
+    }
+
+    auto missing_tail = tokens;
+    ++missing_tail[batch * kPageTokens];
+    const auto incomplete = adapter->get_pages_raw(scope_a, missing_tail, batch + 1,
+                                                   packed_out.data(), kPageBytes);
+    const auto after_miss = adapter->stats();
+    check(!incomplete.ok() && after_miss.ok() && after_miss.value().active_leases == 0,
+          "missing last chunk releases leases from the batch");
+
     using shelf::runtime::KvTierStateFormat;
     constexpr std::size_t rows = 1024;
     constexpr std::size_t width = 128;

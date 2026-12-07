@@ -1,0 +1,163 @@
+#include "fixture.h"
+
+namespace paged_attention_test {
+
+void long_decode() {
+    Config c;
+    c.rows = 1;
+    c.q_heads = 16;
+    c.kv_heads = 4;
+    c.head_dim = 256;
+    c.page_tokens = 64;
+    c.num_pages = 128;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 128;
+    c.max_sequences = 1;
+    c.visible_override = 8192;
+    c.zero_k = true;
+    run_case(c, "bf16 DECODE uniform K visible=8192");
+    c.zero_k = false;
+    c.zero_v = true;
+    run_case(c, "bf16 DECODE zero V visible=8192");
+    c = Config{};
+    c.rows = 1;
+    c.q_heads = 16;
+    c.kv_heads = 4;
+    c.head_dim = 256;
+    c.page_tokens = 64;
+    c.num_pages = 128;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 128;
+    c.max_sequences = 1;
+    c.visible_override = 8192;
+    c.fp8 = true;
+    c.zero_k = true;
+    run_case(c, "fp8 DECODE uniform K visible=8192");
+    c.zero_k = false;
+    c.zero_v = true;
+    run_case(c, "fp8 DECODE zero V visible=8192");
+    c = Config{};
+    c.rows = 1;
+    c.q_heads = 16;
+    c.kv_heads = 4;
+    c.head_dim = 256;
+    c.page_tokens = 64;
+    c.num_pages = 128;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 128;
+    c.max_sequences = 1;
+    c.visible_override = 8192;
+    run_case(c, "bf16 DECODE long visible=8192 hd=256 rows=1");
+    c = Config{};
+    c.rows = 1;
+    c.q_heads = 16;
+    c.kv_heads = 4;
+    c.head_dim = 256;
+    c.page_tokens = 64;
+    c.num_pages = 128;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 128;
+    c.max_sequences = 1;
+    c.visible_override = 4097;
+    run_case(c, "bf16 DECODE long visible=4097 hd=256 rows=1");
+    c = Config{};
+    c.rows = 1;
+    c.q_heads = 16;
+    c.kv_heads = 4;
+    c.head_dim = 256;
+    c.page_tokens = 64;
+    c.num_pages = 512;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 512;
+    c.max_sequences = 1;
+    c.visible_override = 32768;
+    run_case(c, "bf16 DECODE long visible=32768 hd=256 rows=1");
+
+    // Qwen3.8-27B TP=2 local geometry: q_heads=12, kv_heads=2, head_dim=256, page=16.
+    c = Config{};
+    c.rows = 1;
+    c.q_heads = 12;
+    c.kv_heads = 2;
+    c.head_dim = 256;
+    c.page_tokens = 16;
+    c.num_pages = 16;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 16;
+    c.max_sequences = 1;
+    c.visible_override = 64;
+    run_case(c, "bf16 TP2 DECODE qh=12 kvh=2 hd=256 page=16 vis=64 rows=1");
+    c = Config{};
+    c.rows = 64;
+    c.q_heads = 12;
+    c.kv_heads = 2;
+    c.head_dim = 256;
+    c.page_tokens = 16;
+    c.num_pages = 16;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 16;
+    c.max_sequences = 8;
+    c.prefill = true;
+    run_case(c, "bf16 TP2 PREFILL qh=12 kvh=2 hd=256 page=16 rows=64");
+    c = Config{};
+    c.rows = 1;
+    c.q_heads = 12;
+    c.kv_heads = 2;
+    c.head_dim = 256;
+    c.page_tokens = 64;
+    c.num_pages = 64;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 64;
+    c.max_sequences = 1;
+    c.visible_override = 2048;
+    run_case(c, "bf16 TP2 DECODE qh=12 kvh=2 hd=256 page=64 vis=2048 rows=1");
+
+    // Qwen3.6-35B-A3B MoE local geometry: q_heads=16, kv_heads=2 (q_per_kv 8), head_dim=256.
+    // The split body and the reduce are instantiated per q_per_kv, so this is the case that
+    // pairs them for 8; a wrong pairing reads the partials with the wrong stride.
+    c = Config{};
+    c.rows = 1;
+    c.q_heads = 16;
+    c.kv_heads = 2;
+    c.head_dim = 256;
+    c.page_tokens = 64;
+    c.num_pages = 128;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 128;
+    c.max_sequences = 1;
+    c.visible_override = 8192;
+    run_case(c, "bf16 MOE DECODE qh=16 kvh=2 hd=256 page=64 vis=8192 rows=1");
+    c.visible_override = 4096;
+    run_case(c, "bf16 MOE DECODE qh=16 kvh=2 hd=256 page=64 vis=4096 rows=1");
+    c.visible_override = 64;
+    run_case(c, "bf16 MOE DECODE qh=16 kvh=2 hd=256 page=64 vis=64 rows=1");
+
+    c = Config{};
+    c.rows = 1;
+    c.q_heads = 16;
+    c.kv_heads = 2;
+    c.head_dim = 256;
+    c.page_tokens = 64;
+    c.num_pages = 128;
+    c.num_layers = 1;
+    c.layer = 0;
+    c.block_table_stride = 128;
+    c.max_sequences = 1;
+    c.fp8 = true;
+    c.visible_override = 8192;
+    run_case(c, "fp8 MOE DECODE qh=16 kvh=2 hd=256 page=64 vis=8192 rows=1");
+    c.visible_override = 4096;
+    run_case(c, "fp8 MOE DECODE qh=16 kvh=2 hd=256 page=64 vis=4096 rows=1");
+    c.visible_override = 64;
+    run_case(c, "fp8 MOE DECODE qh=16 kvh=2 hd=256 page=64 vis=64 rows=1");
+}
+
+}

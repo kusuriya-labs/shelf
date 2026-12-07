@@ -69,6 +69,22 @@ static void test_chain_commit() {
 }
 
 int main() {
+    using namespace shelf::kernel;
+    constexpr uint32_t vocab = kHeadScreenMaxBlocks * 128u;
+    check(head_screen_scratch_bytes(kHeadScreenMaxRows, vocab, 128, kHeadScreenMaxHot) > 0 &&
+          head_screen_scratch_bytes(kHeadScreenMaxRows + 1, vocab, 128, kHeadScreenMaxHot) == 0 &&
+          head_screen_scratch_bytes(kHeadScreenMaxRows, vocab + 128, 128, kHeadScreenMaxHot) == 0 &&
+          head_screen_scratch_bytes(kHeadScreenMaxRows, vocab, 128, kHeadScreenMaxHot + 1) == 0,
+          "head screen workspace at row, vocabulary and hot-block limits");
+    for (const auto mode : {HeadScreenMode::Off, HeadScreenMode::Bit3}) {
+        check(parse_head_screen_mode("", mode) == mode && parse_head_screen_mode("3bit ", mode) == mode,
+              "empty or malformed head screen mode preserves caller fallback");
+    }
+    const auto deferred = shelf::runtime::gdn_chain_commit(true, 0, 0);
+    const auto eager = shelf::runtime::gdn_chain_commit(false, 0, 0);
+    check(!deferred.restore_anchor && deferred.replay_rows == 1 &&
+          !eager.restore_anchor && eager.replay_rows == 0,
+          "anchor-only round replays exactly once across verify and commit");
     test_chain_commit();
     using shelf::runtime::dflash2_batch_max_rows;
     check(dflash2_batch_max_rows(8, 3, 1, 1, 0, 15) == 16, "lone copy verify capacity");

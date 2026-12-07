@@ -19,7 +19,7 @@ sys.path.insert(0, str(SERVER_DIR))
 
 import shelf_server
 from serverlib import chat_service, openai_protocol, responses_protocol
-from serverlib.compute_client import ComputeCapabilities, ComputeKVStats
+from serverlib.compute_client import AsyncComputeClient, ComputeCapabilities, ComputeKVStats
 
 
 class FakeProcessor:
@@ -142,6 +142,41 @@ class IgnoreEosAndReadinessTests(unittest.IsolatedAsyncioTestCase):
                 "messages": [{"role": "user", "content": "hi"}],
                 "ignore_eos": "true",
             })
+
+    async def test_rejected_stream_has_json_error_before_compute(self):
+        app, compute = self._make_app()
+        async with TestClient(TestServer(app)) as client:
+            for route, prompt in (("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+                                  ("/v1/responses", {"input": "hi"})):
+                with self.subTest(route=route):
+                    response = await client.post(route, json={
+                        "model": "hy4-test", **prompt, "stream": True, "ignore_eos": None})
+                    self.assertEqual(response.status, 400)
+                    self.assertEqual(response.content_type, "application/json")
+                    self.assertEqual((await response.json())["error"]["param"], "ignore_eos")
+            self.assertEqual(compute.calls, [])
+
+    async def test_cancel_queued_stream_releases_only_waiter(self):
+        client = AsyncComputeClient([], max_inflight=1)
+        active, _ = await client._begin_request()
+        entered = asyncio.Event()
+
+        async def wait_for_slot():
+            entered.set()
+            return await anext(client.generate_stream([1], 1))
+
+        waiter = asyncio.create_task(wait_for_slot())
+        await entered.wait()
+        self.assertEqual((client.inflight, client.queued), (1, 1))
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertEqual((client.inflight, client.queued), (1, 0))
+        await client._end_request(active)
+        next_id, _ = await client._begin_request()
+        self.assertEqual(next_id, active + 1)
+        await client._end_request(next_id)
+        self.assertEqual((client.inflight, client.queued), (0, 0))
 
     async def test_readiness_and_meta(self):
         app, compute = self._make_app()
