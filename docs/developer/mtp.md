@@ -74,13 +74,21 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
 
 - 起動時に `MtpSpecBatchContext` を作る。request 数分の `MtpDrafter`、target verify 用の
   共有 GDN history / compact log、QSA / PLE の per-row history を持つ。
-- request の prefill は admit 時に行い、以後の round は active な request をまとめて進める。
-  終了した request は sequence と drafter slot を解放する。
-- 各 round は request ごとに draft する。融合 verify を使う target は active な request の
-  target verify を 1 forward にまとめる。qwen4exp は深さごとに最大 4 request の
-  Wavefront `DECODE` batch を使う。融合する request の数は round ごとに変わるため、
-  融合 verify では数値が round の row 数に依存しないことが要件になる
-  （下記「verify の行数不変性」）。
+- prefix cache 無効時は admit した request を `pending_prefill` に積み、`ServeController::step()` が
+  `prefill_decode_interval` と `max_num_batched_tokens` に従って複数 request の prompt を 1 回の
+  target `PREFILL` batch にまとめて実行する。最終 chunk で anchor token を即座に `token` event
+  として送出し、その chunk の MTP 41 層目ウォームアップは次の `step()` 先頭へ遅延させることで、
+  初回トークン（TTFT）前の MTP ブロックを解消する。同時実行数が AR 領域（既定 `b >= 7`）かつ
+  ring 窓が有効な場合は、MTP 41 層目ウォームアップ自体を省略する。prefix cache 有効時は
+  page 境界スナップショット整合のため従来の admit 時 `mtp_spec_prefill` を使う。
+- 各 round では同時実行 request 数 `b` に応じてドラフト数を適応制御する（`SHELF_MTP_ADAPTIVE_K=1`
+  既定有効。`b <= 2` は設定値 `K`、`b = 3..6` は `min(K, 1)`、`b >= 7` は `K = 0`）。
+  `K = 0` のスロットは直列 `B=1` ではなく単一のバッチ `DECODE` forward にまとめて実行する。
+  AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
+  （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。
+- 融合 verify を使う target は active な request の target verify を 1 forward にまとめる。
+  融合する request の数は round ごとに変わるため、融合 verify では数値が round の row 数に
+  依存しないことが要件になる（下記「verify の行数不変性」）。
 - `token` event を request ごとに emit し、`done` で `generated_ids` を返す。
 - MTP block は backbone の TP 軸で分割する。TP を使う構成では全 rank が block の
   shard を持ち、EP の axes overlap では EP グループが backbone の TP 軸になるため
@@ -259,12 +267,20 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    を使い、複数行を含む場合は通常の `PREFILL` で実行する。
 2. **draft loop**: `i = 1..K-1` について、token は `draft[i-1]`、hidden は直前の
    MTP normed hidden、position は `position + i - 1`。greedy で `draft[i]` を得る。
-   同一 draft 長かつ単一 rank の batch draft では `draft_step_tokens_device` /
-   `draft_proposals_device`（`TokenIdsLocation::Device`）を使い、深さ途中の D2H 同期と
-   最終深さ後の不要な hidden copy を省いて verify 前に 1 回だけ D2H 転送する。
+   単一 GPU の EXL3-INT8 6-bit `lm_head` では、ロード時に生成した 3-bit 粗ヘッド
+   （`SHELF_MTP_COARSE_HEAD=1` 既定有効、`SHELF_MTP_COARSE_HEAD_KEEP` で上位ブロックの
+   6-bit 精査数を調整）をドラフト生成段のみに使用する（target verify は常にフル 6-bit
+   `lm_head` のため出力分布は不変）。
+   同一 draft 長かつ単一 rank の batch / 単発 draft では、`submit_batch` と
+   `release_pending_batch_async`、2 スロットのピン留めステージングおよび
+   `draft_step_tokens_device`（`TokenIdsLocation::Device`）により Depth 0→1 を
+   ストリーム同期なしでパイプライン化し、窓内に収まる区間では `mask_all_ones` で
+   マスク転送自体を省略した上で、verify 前に 1 回の同期で全深さの候補を取得する。
 3. **verify**: dense や qwen4exp では `[pending, draft0..draftK-1]` の `K+1` row（複数要求時は各要求の検証行）を
    `SPEC_VERIFY` で 1 forward に流す（qwen4exp の Verify は BF16 KV で 2～8 行、Qwen4-35B-A3B の ROTG4 KV で 2～64 行のとき、
-   Verify Megakernel で融合実行する）。Qwen4-35B-A3B の単発 greedy 生成は並列検証が既定で、`SHELF_MOE_SERIAL_VERIFY=1` で候補を 1 行ずつ検証する。Wavefront を明示的に有効にした場合は同じ列を深さごとに
+   Verify Megakernel で融合実行する）。単一 GPU 時は `submit_batch` にピン留め `host_sampled_staging`
+   への非同期 D2H を連結して単一同期で回収し、`accept_verified` の `commit_request` H2D も
+   ピン留めメモリから非同期投入する。Qwen4-35B-A3B の単発 greedy 生成は並列検証が既定で、`SHELF_MOE_SERIAL_VERIFY=1` で候補を 1 行ずつ検証する。Wavefront を明示的に有効にした場合は同じ列を深さごとに
    `DECODE` し、同じ深さの request を最大 4 request の Wavefront batch にまとめる。
 4. **accept**: longest prefix を取る。full accept では bonus token、partial accept では
    correction token を次 round の pending にする。

@@ -74,6 +74,9 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_MTP_FUSED_VERIFY` | `1` | compute / server / runtime | `0` で qwen4exp の MTP verify を K+1 行の融合 forward から 1 request 1 行の直列 verify に戻す |
 | `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
+| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 同時実行数 `b` に応じて MTP ドラフト数を適応制御する（既定 `b <= 2`: 設定値 `K`、`b = 3..6`: `min(K, 1)`、`b >= 7`: `0`。しきい値は `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` で上書き可）。`0` で無効化し固定 `K` に戻す |
+| `SHELF_MTP_COARSE_HEAD` | `1` | compute / server / runtime | 単一 GPU の EXL3-INT8 6-bit `lm_head` に対し、MTP ドラフト生成段のみで 3-bit 粗ヘッドを使用する。`0` でフル 6-bit 経路へ戻す |
+| `SHELF_MTP_COARSE_HEAD_KEEP` | `16` | compute / server / runtime | `SHELF_MTP_COARSE_HEAD=1` 時に 3-bit 粗ヘッド上位ブロックを 6-bit 精査するブロック数（`0` で 3-bit のみ） |
 | `SHELF_MOE_SERIAL_VERIFY` | `0` | compute | `1` で qwen35moe と Qwen4-35B-A3B の単発 greedy 生成時に、MTP とツリーを使わない DFlash2 の候補を 1 行ずつ検証する。既定では候補をまとめて検証する |
 | `SHELF_PLAMO_HIP_GRAPH` | `1` | runtime | `0` で PLaMo 3 の c=1 decode HIP graph を無効にする |
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一要求・単一トークン decode を標準経路に戻す。BF16 KV キャッシュのみ対応 |

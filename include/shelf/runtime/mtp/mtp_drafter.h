@@ -118,6 +118,7 @@ struct MtpGdnRankState {
     std::uint64_t compact_a_layer_stride = 0;
     ::shelf::runtime::DeviceRequestDescriptor* commit_request = nullptr;
     ::shelf::runtime::DeviceRequestDescriptor commit_request_host{};
+    ::shelf::runtime::DeviceRequestDescriptor* commit_request_pinned = nullptr;
     std::uint32_t gdn_key_heads = 0;
     Executor* target = nullptr;
     ::shelf::state::SpecStatePools spec_pools{};
@@ -133,6 +134,10 @@ struct MtpDraftShared {
     int32_t* draft_proposals_device = nullptr;
     int32_t* draft_step_tokens_device = nullptr;
     uint32_t draft_proposals_stride = 0;
+    uint8_t* mask_staging_pinned[2] = {nullptr, nullptr};
+    std::size_t mask_staging_bytes = 0u;
+    int32_t* proposals_pinned = nullptr;
+    std::size_t proposals_pinned_elems = 0u;
     bool initialized = false;
 };
 
@@ -168,8 +173,12 @@ struct MtpDrafter {
     std::uint64_t compact_a_layer_stride = 0;
     ::shelf::runtime::DeviceRequestDescriptor* commit_request = nullptr;
     ::shelf::runtime::DeviceRequestDescriptor commit_request_host{};
+    ::shelf::runtime::DeviceRequestDescriptor* commit_request_pinned = nullptr;
     int32_t* draft_proposals_device = nullptr;
     int32_t* draft_step_tokens_device = nullptr;
+    uint8_t* mask_staging_pinned[2] = {nullptr, nullptr};
+    std::size_t mask_staging_bytes = 0u;
+    int32_t* proposals_pinned = nullptr;
     std::uint32_t gdn_key_heads = 0;
 
     const state::GdnStatePool* target_pool = nullptr;
@@ -189,6 +198,9 @@ struct MtpDrafter {
     std::vector<int32_t> last_tokens;
     uint32_t last_position = 0;
     uint32_t last_hidden_offset = 0;
+    uint32_t kv_valid_from = 0u;
+    bool sink_valid = true;
+    bool needs_block_align = false;
     uint64_t sample_index = 0;
     SamplingConfig sampling;
     uint32_t max_seq_len = 0;
@@ -330,6 +342,7 @@ struct MtpSpecBatchSlot {
     state::PagedSequenceState* sequence = nullptr;
     int32_t pending_token = 0;
     uint32_t num_drafts = 0u;
+    bool use_slot_drafts = false;
     uint32_t remaining_tokens = 0u;
     uint32_t page_tokens = 0u;
     bool ignore_eos = false;
@@ -424,6 +437,34 @@ Status shutdown_mtp_spec_batch_context(MtpSpecBatchContext& context) noexcept;
 Result<MtpSpecBatchOutput> mtp_spec_step_batch(
     MtpSpecBatchContext& context,
     std::span<const MtpSpecBatchSlot> slots);
+
+Status mtp_warmup_draft_from_hidden(
+    MtpDrafter& drafter,
+    const gpu::Tensor& target_hidden,
+    uint32_t target_row_begin,
+    const int32_t* prompt_tokens,
+    uint32_t prompt_begin,
+    uint32_t prompt_end,
+    uint32_t prompt_count,
+    hipStream_t stream);
+
+Status mtp_cache_target_hidden(
+    MtpDrafter& drafter,
+    const Executor& target,
+    uint32_t row_base,
+    uint32_t rows,
+    uint32_t dst_row,
+    hipStream_t stream);
+
+uint32_t mtp_adaptive_drafts_for_batch(
+    uint32_t configured_drafts,
+    uint32_t active_requests,
+    uint32_t k1_min = 3u,
+    uint32_t ar_min = 7u) noexcept;
+
+uint32_t mtp_adaptive_drafts(
+    uint32_t configured_drafts,
+    uint32_t active_requests) noexcept;
 
 }  // namespace mtp
 

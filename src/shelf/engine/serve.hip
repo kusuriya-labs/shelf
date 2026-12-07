@@ -192,11 +192,41 @@ struct MtpRequest {
     runtime::JaLangMixRequestState langmix{};
 };
 
+struct MtpPendingPrefill {
+    int64_t external_id = 0;
+    std::unique_ptr<shelf::state::PagedSequenceState> sequence;
+    uint32_t drafter_slot = 0u;
+    uint32_t max_new_tokens = 0u;
+    uint32_t restored_tokens = 0u;
+    uint32_t processed_tokens = 0u;
+    std::vector<int32_t> input_tokens;
+    MtpRequestTiming timing;
+    std::chrono::steady_clock::time_point prefill_started;
+    double prefill_ms = 0.0;
+    bool ignore_eos = false;
+    runtime::SamplingConfig base_sampling{};
+    runtime::PostThinkingSamplingState post_thinking{};
+    runtime::JaLangMixRequestState langmix{};
+    MtpPrefillLog log{};
+};
+
+struct MtpDeferredWarmup {
+    int64_t external_id = 0;
+    uint32_t drafter_slot = 0u;
+    uint32_t target_row_begin = 0u;
+    uint32_t prompt_begin = 0u;
+    uint32_t prompt_end = 0u;
+    uint32_t prompt_count = 0u;
+};
+
 struct MtpServeContext {
     bool enabled = false;
     uint32_t drafts = 4;
     shelf::runtime::mtp::MtpSpecBatchContext batch;
     std::vector<std::unique_ptr<MtpRequest>> active;
+    std::deque<std::unique_ptr<MtpPendingPrefill>> pending_prefill;
+    std::vector<MtpDeferredWarmup> deferred_warmups;
+    uint32_t prefill_chunks_since_decode = 0u;
     std::vector<uint32_t> free_slots;
     uint64_t rounds = 0u;
     uint64_t accepted_drafts = 0u;
@@ -698,6 +728,372 @@ struct ServeController::Impl {
         request.tail_snapshot = std::move(snapshot);
     }
 
+    void mtp_release_pending(MtpServeContext& context, std::size_t index) {
+        MtpPendingPrefill& request = *context.pending_prefill[index];
+        auto* tp = state.tp_coordinator_;
+        if (tp != nullptr) {
+            (void)tp->on_sequence_released(*request.sequence);
+        }
+        (void)shelf::state::release_paged_sequence_state(*request.sequence, state.stream());
+        context.free_slots.push_back(request.drafter_slot);
+        context.pending_prefill.erase(
+            context.pending_prefill.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+
+    void mtp_flush_deferred_warmups(std::vector<ServeEvent>& events) {
+        if (mtp.deferred_warmups.empty()) return;
+        auto warmups = std::move(mtp.deferred_warmups);
+        mtp.deferred_warmups.clear();
+        const uint32_t total_concurrent =
+            static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
+        const bool ar_regime =
+            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, total_concurrent) == 0u;
+        for (const MtpDeferredWarmup& w : warmups) {
+            std::size_t active_idx = mtp.active.size();
+            for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
+                if (mtp.active[i]->external_id == w.external_id &&
+                    mtp.active[i]->drafter_slot == w.drafter_slot) {
+                    active_idx = i;
+                    break;
+                }
+            }
+            if (active_idx == mtp.active.size()) continue;
+            MtpRequest& req = *mtp.active[active_idx];
+            auto& drafter = *mtp.batch.drafters[w.drafter_slot];
+            if (ar_regime && drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
+                if (drafter.kv_valid_from < w.prompt_count) {
+                    drafter.kv_valid_from = w.prompt_count;
+                    drafter.needs_block_align = true;
+                }
+                drafter.sink_valid = false;
+                continue;
+            }
+            const shelf::Status st = shelf::runtime::mtp::mtp_warmup_draft_from_hidden(
+                drafter, state.executor().normed_token_hidden, w.target_row_begin,
+                req.input_tokens.data(), w.prompt_begin, w.prompt_end, w.prompt_count,
+                state.stream());
+            if (!st.ok()) {
+                ServeEvent error;
+                error.kind = ServeEvent::Kind::Error;
+                error.request_id = req.external_id;
+                error.message = "mtp deferred warmup failed: " + st.message();
+                push_event(events, std::move(error));
+                push_terminal(req.external_id);
+                mtp_release(mtp, active_idx);
+            }
+        }
+    }
+
+    void mtp_prefill_step(std::vector<ServeEvent>& events) {
+        if (mtp.pending_prefill.empty()) return;
+        auto& target = state.executor();
+        uint32_t row_budget = target.config.max_batch_rows;
+        if (state.config_.max_num_batched_tokens != 0u &&
+            state.config_.max_num_batched_tokens < row_budget) {
+            row_budget = state.config_.max_num_batched_tokens;
+        }
+        if (row_budget == 0u) row_budget = 1u;
+        uint32_t req_cap = target.config.max_scheduled_requests != 0u
+            ? target.config.max_scheduled_requests : 16u;
+        uint32_t out_cap = target.config.max_scheduled_output_rows != 0u
+            ? target.config.max_scheduled_output_rows : req_cap;
+
+        struct PrefillItem {
+            std::size_t pending_idx = 0u;
+            uint32_t row_begin = 0u;
+            uint32_t prompt_begin = 0u;
+            uint32_t prompt_end = 0u;
+            uint32_t output_idx = 0u;
+            bool final_chunk = false;
+        };
+
+        std::vector<PrefillItem> items;
+        std::vector<int32_t> token_ids;
+        std::vector<shelf::runtime::ScheduledRequest> scheduled;
+        uint32_t budget_left = row_budget;
+        uint32_t output_count = 0u;
+
+        for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
+            if (budget_left == 0u || scheduled.size() >= req_cap) break;
+            MtpPendingPrefill& req = *mtp.pending_prefill[idx];
+            const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
+            if (req.processed_tokens >= prompt_len) continue;
+            const uint32_t remaining = prompt_len - req.processed_tokens;
+            const uint32_t take = std::min(remaining, budget_left);
+            const uint32_t end = req.processed_tokens + take;
+            const bool final_chunk = (end == prompt_len);
+            if (final_chunk && output_count >= out_cap) break;
+
+            auto& drafter = *mtp.batch.drafters[req.drafter_slot];
+            const uint32_t row_begin = static_cast<uint32_t>(token_ids.size());
+            token_ids.insert(token_ids.end(),
+                             req.input_tokens.begin() + req.processed_tokens,
+                             req.input_tokens.begin() + end);
+            shelf::runtime::ScheduledRequest sr;
+            sr.sequence = req.sequence.get();
+            sr.handle = req.sequence->request_handle();
+            sr.execution_class = shelf::runtime::ExecutionClass::PREFILL;
+            sr.token_begin = row_begin;
+            sr.num_tokens = take;
+            sr.prefix_tokens = req.processed_tokens;
+            sr.compute_logits = final_chunk;
+            sr.sample = final_chunk;
+            sr.num_output_rows = 1u;
+            if (final_chunk) {
+                sr.sampling = drafter.sampling;
+                sr.sampling_index = drafter.sample_index;
+            }
+            scheduled.push_back(sr);
+
+            PrefillItem item;
+            item.pending_idx = idx;
+            item.row_begin = row_begin;
+            item.prompt_begin = req.processed_tokens;
+            item.prompt_end = end;
+            item.output_idx = output_count;
+            item.final_chunk = final_chunk;
+            items.push_back(item);
+
+            budget_left -= take;
+            if (final_chunk) ++output_count;
+        }
+        if (items.empty()) return;
+
+        shelf::runtime::ScheduledBatch batch;
+        batch.token_ids = token_ids.data();
+        batch.token_ids_location = shelf::runtime::TokenIdsLocation::Host;
+        batch.requests = scheduled;
+        batch.num_tokens = static_cast<uint32_t>(token_ids.size());
+        batch.num_requests = static_cast<uint32_t>(scheduled.size());
+        batch.num_decode_requests = 0u;
+        batch.num_verify_requests = 0u;
+        batch.num_prefill_requests = batch.num_requests;
+        batch.speculative_verify = false;
+
+        auto* tp = state.tp_coordinator_;
+        const auto chunk_started = std::chrono::steady_clock::now();
+        shelf::runtime::BatchExecutionOutput output;
+        std::vector<int32_t> sampled_buf;
+        const int32_t* sampled_ptr = nullptr;
+        shelf::Status exec_status = shelf::Status::make_ok();
+
+        if (tp == nullptr && target.host_sampled_staging != nullptr &&
+            target.host_sampled_staging_bytes >=
+                static_cast<std::size_t>(output_count) * sizeof(int32_t)) {
+            auto submitted = shelf::runtime::submit_batch(target, batch, state.stream());
+            if (!submitted.ok()) {
+                exec_status = submitted.status();
+            } else {
+                auto* host_sampled = static_cast<int32_t*>(target.host_sampled_staging);
+                if (output_count > 0u) {
+                    const hipError_t err = hipMemcpyAsync(
+                        host_sampled,
+                        submitted.value().output.sampled_tokens.data<int32_t>(),
+                        static_cast<std::size_t>(output_count) * sizeof(int32_t),
+                        hipMemcpyDeviceToHost, state.stream());
+                    if (err != hipSuccess) {
+                        exec_status = shelf::Status::hip_error(
+                            "mtp prefill sample copy", hipGetErrorString(err),
+                            __FILE__, __LINE__);
+                    }
+                }
+                if (exec_status.ok()) {
+                    auto completed =
+                        shelf::runtime::complete_batch(target, std::move(submitted.value()), state.stream());
+                    if (!completed.ok()) exec_status = completed.status();
+                    else {
+                        output = completed.release();
+                        sampled_ptr = host_sampled;
+                    }
+                }
+            }
+        } else {
+            auto executed = tp != nullptr
+                ? tp->on_execute(batch)
+                : shelf::runtime::execute_batch(target, batch, state.stream());
+            if (!executed.ok()) {
+                exec_status = executed.status();
+            } else {
+                output = executed.release();
+                if (output_count > 0u) {
+                    sampled_buf.assign(output_count, -1);
+                    const hipError_t err = hipMemcpy(
+                        sampled_buf.data(), output.sampled_tokens.data<int32_t>(),
+                        static_cast<std::size_t>(output_count) * sizeof(int32_t),
+                        hipMemcpyDeviceToHost);
+                    if (err != hipSuccess) {
+                        exec_status = shelf::Status::hip_error(
+                            "mtp prefill sample copy", hipGetErrorString(err),
+                            __FILE__, __LINE__);
+                    } else {
+                        sampled_ptr = sampled_buf.data();
+                    }
+                }
+            }
+        }
+        const auto chunk_done = std::chrono::steady_clock::now();
+        const double chunk_ms =
+            std::chrono::duration<double, std::milli>(chunk_done - chunk_started).count();
+
+        if (!exec_status.ok()) {
+            const std::string message = "mtp prefill failed: " + exec_status.message();
+            for (std::size_t k = items.size(); k-- > 0u;) {
+                const std::size_t idx = items[k].pending_idx;
+                ServeEvent error;
+                error.kind = ServeEvent::Kind::Error;
+                error.request_id = mtp.pending_prefill[idx]->external_id;
+                error.message = message;
+                push_event(events, std::move(error));
+                push_terminal(mtp.pending_prefill[idx]->external_id);
+                mtp_release_pending(mtp, idx);
+            }
+            return;
+        }
+
+        const uint32_t total_concurrent =
+            static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
+        const bool ar_regime =
+            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, total_concurrent) == 0u;
+
+        std::vector<std::size_t> finished_pending_indices;
+        for (const PrefillItem& item : items) {
+            MtpPendingPrefill& req = *mtp.pending_prefill[item.pending_idx];
+            auto& drafter = *mtp.batch.drafters[req.drafter_slot];
+            const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
+            req.processed_tokens = item.prompt_end;
+            req.prefill_ms += chunk_ms;
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                          chunk_done - req.prefill_started)
+                                          .count();
+            mtp_prefill_progress(&req.log, item.prompt_end, elapsed_ms);
+
+            if (!item.final_chunk) {
+                if (ar_regime && drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
+                    if (drafter.kv_valid_from < item.prompt_end) {
+                        drafter.kv_valid_from = item.prompt_end;
+                        drafter.needs_block_align = true;
+                    }
+                    drafter.sink_valid = false;
+                } else {
+                    const shelf::Status warmup_st =
+                        shelf::runtime::mtp::mtp_warmup_draft_from_hidden(
+                            drafter, target.normed_token_hidden, item.row_begin,
+                            req.input_tokens.data(), item.prompt_begin, item.prompt_end,
+                            prompt_len, state.stream());
+                    if (!warmup_st.ok()) {
+                        ServeEvent error;
+                        error.kind = ServeEvent::Kind::Error;
+                        error.request_id = req.external_id;
+                        error.message = "mtp prefill warmup failed: " + warmup_st.message();
+                        push_event(events, std::move(error));
+                        push_terminal(req.external_id);
+                        finished_pending_indices.push_back(item.pending_idx);
+                    }
+                }
+                continue;
+            }
+
+            const int32_t pending_token = sampled_ptr[item.output_idx];
+            drafter.sample_index += 1u;
+            const uint32_t last_row = item.prompt_end - 1u;
+            const shelf::Status cache_st = shelf::runtime::mtp::mtp_cache_target_hidden(
+                drafter, target, item.row_begin + (last_row - item.prompt_begin),
+                1u, 0u, state.stream());
+            if (!cache_st.ok()) {
+                ServeEvent error;
+                error.kind = ServeEvent::Kind::Error;
+                error.request_id = req.external_id;
+                error.message = "mtp prefill hidden cache failed: " + cache_st.message();
+                push_event(events, std::move(error));
+                push_terminal(req.external_id);
+                finished_pending_indices.push_back(item.pending_idx);
+                continue;
+            }
+            drafter.last_tokens.assign(1u, req.input_tokens[last_row]);
+            drafter.last_position = last_row;
+            drafter.last_hidden_offset = 0u;
+
+            auto admitted = std::make_unique<MtpRequest>();
+            admitted->external_id = req.external_id;
+            admitted->sequence = std::move(req.sequence);
+            admitted->drafter_slot = req.drafter_slot;
+            admitted->pending_token = pending_token;
+            admitted->max_new_tokens = req.max_new_tokens;
+            admitted->restored_tokens = req.restored_tokens;
+            admitted->prompt_tokens = req.input_tokens.size();
+            admitted->input_tokens = std::move(req.input_tokens);
+            admitted->generated = 1u;
+            admitted->generated_ids.push_back(pending_token);
+            admitted->timing = req.timing;
+            admitted->prefill_ms = req.prefill_ms;
+            admitted->base_sampling = req.base_sampling;
+            admitted->post_thinking = req.post_thinking;
+            admitted->post_thinking.ingest_token(pending_token);
+            if (state.config_.ngram.enabled) {
+                admitted->ngram.configure(state.config_.ngram);
+                admitted->ngram.ingest_span(admitted->input_tokens);
+                admitted->ngram.ingest_timed(pending_token);
+            }
+            if (shelf::runtime::ja_langmix_guard_enabled()) {
+                admitted->langmix = std::move(req.langmix);
+                admitted->langmix.ingest_token(pending_token);
+                admitted->base_sampling.langmix_guard_flags = admitted->langmix.active_flags();
+            }
+            drafter.sampling = admitted->post_thinking.resolve(admitted->base_sampling);
+            admitted->stochastic = drafter.sampling.temperature != 0.0f;
+            admitted->ignore_eos = req.ignore_eos;
+            timing_first_token(admitted->timing);
+            push_token(events, admitted->external_id, pending_token);
+
+            const bool stop = !admitted->ignore_eos && shelf::scheduling::is_stop_token(
+                state.model().hybrid_config().stop_tokens, pending_token);
+            if (stop || admitted->generated >= admitted->max_new_tokens) {
+                mtp_emit_done(events, *admitted, stop ? "stop" : "length");
+                if (tp != nullptr) (void)tp->on_sequence_released(*admitted->sequence);
+                (void)shelf::state::release_paged_sequence_state(*admitted->sequence,
+                                                                 state.stream());
+                mtp.free_slots.push_back(admitted->drafter_slot);
+            } else {
+                const uint32_t build_end =
+                    (item.prompt_end - item.prompt_begin) > 1u ? last_row : item.prompt_begin;
+                if (ar_regime && drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
+                    if (drafter.kv_valid_from < prompt_len) {
+                        drafter.kv_valid_from = prompt_len;
+                        drafter.needs_block_align = true;
+                    }
+                    drafter.sink_valid = false;
+                } else if (build_end > item.prompt_begin) {
+                    MtpDeferredWarmup w;
+                    w.external_id = admitted->external_id;
+                    w.drafter_slot = admitted->drafter_slot;
+                    w.target_row_begin = item.row_begin;
+                    w.prompt_begin = item.prompt_begin;
+                    w.prompt_end = build_end;
+                    w.prompt_count = prompt_len;
+                    mtp.deferred_warmups.push_back(w);
+                }
+                mtp.active.push_back(std::move(admitted));
+            }
+            finished_pending_indices.push_back(item.pending_idx);
+        }
+
+        std::sort(finished_pending_indices.begin(), finished_pending_indices.end());
+        for (std::size_t k = finished_pending_indices.size(); k-- > 0u;) {
+            const std::size_t idx = finished_pending_indices[k];
+            if (mtp.pending_prefill[idx]->sequence != nullptr) {
+                mtp_release_pending(mtp, idx);
+            } else {
+                mtp.pending_prefill.erase(
+                    mtp.pending_prefill.begin() + static_cast<std::ptrdiff_t>(idx));
+            }
+        }
+        if (state.config_.prefill_decode_interval != 0u) {
+            mtp.prefill_chunks_since_decode = std::min(
+                state.config_.prefill_decode_interval,
+                mtp.prefill_chunks_since_decode + static_cast<uint32_t>(items.size()));
+        }
+    }
+
     void mtp_step(std::vector<ServeEvent>& events) {
         if (mtp.active.empty()) return;
         std::vector<shelf::runtime::mtp::MtpSpecBatchSlot> slots;
@@ -707,6 +1103,12 @@ struct ServeController::Impl {
         indices.reserve(mtp.active.size());
         ngram_proposals.reserve(mtp.active.size());
         const bool capture_boundaries = state.prefix_cache_.has_value();
+        uint32_t runnable_requests = 0u;
+        for (const auto& req : mtp.active) {
+            if (req->generated < req->max_new_tokens) ++runnable_requests;
+        }
+        const uint32_t effective_drafts =
+            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, runnable_requests);
         for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
             MtpRequest& request = *mtp.active[i];
             if (request.generated >= request.max_new_tokens) continue;
@@ -714,15 +1116,17 @@ struct ServeController::Impl {
             slot.drafter = mtp.batch.drafters[request.drafter_slot].get();
             slot.sequence = request.sequence.get();
             slot.pending_token = request.pending_token;
-            slot.num_drafts = mtp.drafts;
+            slot.num_drafts = effective_drafts;
+            slot.use_slot_drafts = true;
             slot.remaining_tokens = request.max_new_tokens - request.generated;
             slot.page_tokens = capture_boundaries ? state.config_.page_tokens : 0u;
             runtime::OnlineNgramProposal prop{};
-            if (state.config_.ngram.enabled && slot.remaining_tokens > 1u &&
+            if (state.config_.ngram.enabled && effective_drafts > 0u &&
+                slot.remaining_tokens > 1u &&
                 slot.sequence->position + 2u <= slot.sequence->max_seq_len) {
                 const uint32_t room = slot.sequence->max_seq_len - slot.sequence->position;
                 const uint32_t eff_k =
-                    std::min({mtp.drafts, slot.remaining_tokens - 1u, room - 1u});
+                    std::min({effective_drafts, slot.remaining_tokens - 1u, room - 1u});
                 if (eff_k > 0u) {
                     prop = request.ngram.propose(eff_k, request.stochastic);
                     if (prop.hit) {
@@ -824,7 +1228,7 @@ struct ServeController::Impl {
             request.max_new_tokens = request.generated;
             mtp_release(mtp, indices[j]);
         }
-        if (mtp.active.empty() && !exit_requested) {
+        if (mtp.active.empty() && mtp.pending_prefill.empty() && !exit_requested) {
             fprintf(stderr,
                     "MTP_BATCH rounds=%llu accepted=%llu emitted=%llu chunks=%llu "
                     "draft_forwards=%llu max_draft_per_round=%u max_verify_per_round=%u "
@@ -850,11 +1254,17 @@ struct ServeController::Impl {
         MtpRequestTiming timing;
         timing_submitted(timing);
         if (inflight.count(external_request_id) ||
-            inflight.size() + mtp.active.size() >= max_inflight) {
+            inflight.size() + mtp.active.size() + mtp.pending_prefill.size() >= max_inflight) {
             outcome.message = "duplicate request_id or compute concurrency limit reached";
             return outcome;
         }
         for (const auto& entry : mtp.active) {
+            if (entry->external_id == external_request_id) {
+                outcome.message = "duplicate or concurrent request_id";
+                return outcome;
+            }
+        }
+        for (const auto& entry : mtp.pending_prefill) {
             if (entry->external_id == external_request_id) {
                 outcome.message = "duplicate or concurrent request_id";
                 return outcome;
@@ -1008,6 +1418,26 @@ struct ServeController::Impl {
         }
         runtime::SamplingConfig prefill_sampling = post_thinking.resolve(base_sampling);
         drafter.sampling = prefill_sampling;
+        if (!state.prefix_cache_.has_value()) {
+            auto pending = std::make_unique<MtpPendingPrefill>();
+            pending->external_id = external_request_id;
+            pending->sequence = std::move(sequence);
+            pending->drafter_slot = slot;
+            pending->max_new_tokens = request.max_new_tokens;
+            pending->restored_tokens = restored_tokens;
+            pending->processed_tokens = restored_tokens;
+            pending->input_tokens = request.input_ids;
+            pending->timing = timing;
+            pending->prefill_started = std::chrono::steady_clock::now();
+            pending->ignore_eos = request.ignore_eos;
+            pending->base_sampling = base_sampling;
+            pending->post_thinking = post_thinking;
+            pending->langmix = std::move(langmix);
+            pending->log.external_id = external_request_id;
+            mtp.pending_prefill.push_back(std::move(pending));
+            outcome.accepted = true;
+            return outcome;
+        }
         MtpPrefillHooksContext hooks_context;
         hooks_context.hooks = &hooks;
         hooks_context.log.external_id = external_request_id;
@@ -1134,7 +1564,13 @@ struct ServeController::Impl {
                 return outcome;
             }
         }
-        if (inflight.size() + mtp.active.size() >= max_inflight) {
+        for (const auto& pending : mtp.pending_prefill) {
+            if (pending->external_id == external_request_id) {
+                outcome.message = "duplicate request_id";
+                return outcome;
+            }
+        }
+        if (inflight.size() + mtp.active.size() + mtp.pending_prefill.size() >= max_inflight) {
             outcome.message = "compute concurrency limit reached";
             return outcome;
         }
@@ -1269,6 +1705,10 @@ ServeController::~ServeController() {
     for (std::size_t i = self.mtp.active.size(); i-- > 0u;) {
         self.mtp_release(self.mtp, i);
     }
+    for (std::size_t i = self.mtp.pending_prefill.size(); i-- > 0u;) {
+        self.mtp_release_pending(self.mtp, i);
+    }
+    self.mtp.deferred_warmups.clear();
     if (self.mtp.batch.initialized) {
         const shelf::Status mtp_st =
             shelf::runtime::mtp::shutdown_mtp_spec_batch_context(self.mtp.batch);
@@ -1626,16 +2066,22 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
 bool ServeController::mtp_enabled() const noexcept { return impl_->mtp.enabled; }
 bool ServeController::dflash_enabled() const noexcept { return impl_->config.dflash_enabled; }
 bool ServeController::has_inflight() const noexcept { return !impl_->inflight.empty(); }
-bool ServeController::has_mtp_active() const noexcept { return !impl_->mtp.active.empty(); }
+bool ServeController::has_mtp_active() const noexcept {
+    return !impl_->mtp.active.empty() || !impl_->mtp.pending_prefill.empty();
+}
 bool ServeController::has_request(int64_t request_id) const noexcept {
     if (impl_->inflight.count(request_id) != 0) return true;
     for (const auto& active : impl_->mtp.active) {
         if (active->external_id == request_id) return true;
     }
+    for (const auto& pending : impl_->mtp.pending_prefill) {
+        if (pending->external_id == request_id) return true;
+    }
     return false;
 }
 bool ServeController::busy() const noexcept {
-    return !impl_->inflight.empty() || !impl_->mtp.active.empty();
+    return !impl_->inflight.empty() || !impl_->mtp.active.empty() ||
+           !impl_->mtp.pending_prefill.empty();
 }
 bool ServeController::all_waiting_for_mask() const noexcept {
     return std::all_of(impl_->inflight.begin(), impl_->inflight.end(),
@@ -1671,7 +2117,21 @@ Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
 
 void ServeController::step(std::vector<ServeEvent>& events) {
     runtime::ScopedJaLangMixTables guard_tables(impl_->state.langmix_);
-    if (impl_->mtp.enabled && !impl_->mtp.active.empty()) impl_->mtp_step(events);
+    if (impl_->mtp.enabled &&
+        (!impl_->mtp.active.empty() || !impl_->mtp.pending_prefill.empty())) {
+        impl_->mtp_flush_deferred_warmups(events);
+        const uint32_t pdi = impl_->state.config_.prefill_decode_interval;
+        const bool decode_due =
+            !impl_->mtp.active.empty() &&
+            (impl_->mtp.pending_prefill.empty() ||
+             (pdi != 0u && impl_->mtp.prefill_chunks_since_decode >= pdi));
+        if (!decode_due && !impl_->mtp.pending_prefill.empty()) {
+            impl_->mtp_prefill_step(events);
+        } else if (!impl_->mtp.active.empty()) {
+            impl_->mtp.prefill_chunks_since_decode = 0u;
+            impl_->mtp_step(events);
+        }
+    }
     if (!impl_->inflight.empty()) impl_->step_batcher(events);
 }
 
@@ -1685,6 +2145,18 @@ bool ServeController::cancel(int64_t external_request_id,
             if (impl_->mtp.active[i]->external_id != external_request_id) continue;
             impl_->mtp_emit_done(events, *impl_->mtp.active[i], "cancelled");
             impl_->mtp_release(impl_->mtp, i);
+            return true;
+        }
+        for (std::size_t i = 0u; i < impl_->mtp.pending_prefill.size(); ++i) {
+            if (impl_->mtp.pending_prefill[i]->external_id != external_request_id) continue;
+            MtpRequest cancelled_request;
+            cancelled_request.external_id = external_request_id;
+            cancelled_request.prompt_tokens = impl_->mtp.pending_prefill[i]->input_tokens.size();
+            cancelled_request.restored_tokens = impl_->mtp.pending_prefill[i]->restored_tokens;
+            cancelled_request.timing = impl_->mtp.pending_prefill[i]->timing;
+            cancelled_request.prefill_ms = impl_->mtp.pending_prefill[i]->prefill_ms;
+            impl_->mtp_emit_done(events, cancelled_request, "cancelled");
+            impl_->mtp_release_pending(impl_->mtp, i);
             return true;
         }
     }

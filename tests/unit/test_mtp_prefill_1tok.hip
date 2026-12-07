@@ -556,6 +556,87 @@ int main() {
         }
     }
 
+    {
+        MtpDrafterConfig batch_cfg = drafter_cfg;
+        batch_cfg.serial_verify = false;
+        auto batch_res = runtime::mtp::create_mtp_spec_batch_context(
+            executor, drafter_input, gdn_pool, arena, stream, batch_cfg, 2u);
+        check(batch_res.ok(), "create adaptive batch context");
+        if (batch_res.ok()) {
+            runtime::mtp::MtpSpecBatchContext batch_ctx = batch_res.release();
+            auto s0_res = state::create_paged_sequence_state(
+                seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
+            auto s1_res = state::create_paged_sequence_state(
+                seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
+            check(s0_res.ok() && s1_res.ok(), "adaptive batch seqs create");
+            if (s0_res.ok() && s1_res.ok()) {
+                PagedSequenceState s0 = s0_res.release();
+                PagedSequenceState s1 = s1_res.release();
+                std::vector<int32_t> p0 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+                std::vector<int32_t> p1 = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+                auto pre0 = runtime::mtp::mtp_spec_prefill(
+                    *batch_ctx.drafters[0], executor, s0, p0.data(),
+                    static_cast<uint32_t>(p0.size()), sampling);
+                auto pre1 = runtime::mtp::mtp_spec_prefill(
+                    *batch_ctx.drafters[1], executor, s1, p1.data(),
+                    static_cast<uint32_t>(p1.size()), sampling);
+                check(pre0.ok() && pre1.ok(), "adaptive batch prefills ok");
+                if (pre0.ok() && pre1.ok()) {
+                    int32_t pend0 = pre0.value().pending_token;
+                    int32_t pend1 = pre1.value().pending_token;
+                    for (uint32_t r = 0u; r < 3u; ++r) {
+                        std::array<runtime::mtp::MtpSpecBatchSlot, 2> slots{};
+                        slots[0].drafter = batch_ctx.drafters[0].get();
+                        slots[0].sequence = &s0;
+                        slots[0].pending_token = pend0;
+                        slots[0].num_drafts = 0u;
+                        slots[0].use_slot_drafts = true;
+                        slots[0].remaining_tokens = 16u;
+                        slots[0].ignore_eos = true;
+                        slots[1].drafter = batch_ctx.drafters[1].get();
+                        slots[1].sequence = &s1;
+                        slots[1].pending_token = pend1;
+                        slots[1].num_drafts = 0u;
+                        slots[1].use_slot_drafts = true;
+                        slots[1].remaining_tokens = 16u;
+                        slots[1].ignore_eos = true;
+                        auto stepped = runtime::mtp::mtp_spec_step_batch(batch_ctx, slots);
+                        check(stepped.ok(), "adaptive K=0 batched decode ok: " +
+                                                stepped.status().message());
+                        if (!stepped.ok()) break;
+                        check(stepped.value().draft_forwards == 0u,
+                              "adaptive K=0 runs zero draft forwards");
+                        check(stepped.value().verify_chunks == 1u,
+                              "adaptive K=0 batches decode into one forward");
+                        check(stepped.value().slots[0].emitted_count == 1u &&
+                                  stepped.value().slots[1].emitted_count == 1u,
+                              "adaptive K=0 emits 1 token per slot");
+                        pend0 = stepped.value().slots[0].pending_token;
+                        pend1 = stepped.value().slots[1].pending_token;
+                    }
+                    check(batch_ctx.drafters[0]->kv_valid_from > 0u &&
+                              batch_ctx.drafters[0]->needs_block_align,
+                          "adaptive K=0 records kv_valid_from and block align flag");
+                    batch_ctx.drafters[0]->kv_valid_from = batch_ctx.drafters[0]->last_position;
+                    batch_ctx.drafters[0]->needs_block_align = false;
+                    batch_ctx.drafters[0]->serial_verify = true;
+                    auto resumed = runtime::mtp::mtp_spec_step(
+                        *batch_ctx.drafters[0], executor, s0, pend0, 8u);
+                    check(resumed.ok(), "adaptive AR->MTP resume ok: " +
+                                            resumed.status().message());
+                    if (resumed.ok()) {
+                        check(resumed.value().emitted_count >= 1u,
+                              "adaptive AR->MTP resume emits tokens");
+                    }
+                }
+                check(state::release_paged_sequence_state(s0, stream).ok(), "adaptive s0 release");
+                check(state::release_paged_sequence_state(s1, stream).ok(), "adaptive s1 release");
+            }
+            check(runtime::mtp::shutdown_mtp_spec_batch_context(batch_ctx).ok(),
+                  "adaptive batch shutdown");
+        }
+    }
+
     check(runtime::mtp::mtp_drafter_shutdown(*drafter, stream).ok(), "drafter shutdown");
     drafter.reset();
     check(cache.shutdown().ok(), "cache shutdown");

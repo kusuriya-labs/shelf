@@ -312,6 +312,26 @@ int main() {
               "split qsa mtp tp reserve matches across ranks and uses local kv heads");
     }
 
+    {
+        using shelf::runtime::mtp::mtp_adaptive_drafts_for_batch;
+        check(mtp_adaptive_drafts_for_batch(2u, 0u) == 2u, "adaptive b=0 keeps configured");
+        check(mtp_adaptive_drafts_for_batch(2u, 1u) == 2u, "adaptive b=1 keeps K=2");
+        check(mtp_adaptive_drafts_for_batch(2u, 2u) == 2u, "adaptive b=2 keeps K=2");
+        check(mtp_adaptive_drafts_for_batch(2u, 3u) == 1u, "adaptive b=3 drops to K=1");
+        check(mtp_adaptive_drafts_for_batch(2u, 6u) == 1u, "adaptive b=6 keeps K=1");
+        check(mtp_adaptive_drafts_for_batch(2u, 7u) == 0u, "adaptive b=7 switches to AR");
+        check(mtp_adaptive_drafts_for_batch(2u, 16u) == 0u, "adaptive b=16 stays AR");
+        check(mtp_adaptive_drafts_for_batch(4u, 2u) == 4u, "adaptive b=2 keeps K=4");
+        check(mtp_adaptive_drafts_for_batch(4u, 4u) == 1u, "adaptive b=4 caps to K=1");
+        check(mtp_adaptive_drafts_for_batch(0u, 1u) == 0u, "adaptive configured=0 stays 0");
+        check(mtp_adaptive_drafts_for_batch(2u, 3u, 4u, 9u) == 2u,
+              "adaptive custom thresholds respect k1_min");
+        check(mtp_adaptive_drafts_for_batch(2u, 8u, 4u, 9u) == 1u,
+              "adaptive custom thresholds respect ar_min");
+        check(mtp_adaptive_drafts_for_batch(2u, 9u, 4u, 9u) == 0u,
+              "adaptive custom thresholds enter AR at ar_min");
+    }
+
     if (g_fail != 0) {
         std::printf("%d failure(s)\n", g_fail);
         return 1;

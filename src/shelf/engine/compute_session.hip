@@ -494,12 +494,33 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     const std::size_t base_reserve = executor_reserve + prefix_bytes.total() +
         prefix_capture_bytes + drafter_total_bytes;
     const char* coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
+    std::size_t optional_coarse_bytes = 0u;
     if (state.config_.draft_config_ready && state.config_.tp == 1 &&
         (coarse == nullptr || std::strcmp(coarse, "0") != 0)) {
         const auto bytes = runtime::dflash2_coarse_head_bytes(state.model_->lm_head());
         if (arena_free >= base_reserve + kv_required_bytes + bytes) {
             state.config_.dflash2_coarse_bytes = bytes;
+            optional_coarse_bytes = bytes;
             drafter_runtime_bytes += bytes;
+        }
+    }
+    const char* mtp_coarse = std::getenv("SHELF_MTP_COARSE_HEAD");
+    if (state.config_.mtp && state.config_.tp == 1 &&
+        (mtp_coarse == nullptr || std::strcmp(mtp_coarse, "0") != 0)) {
+        const auto& head = state.model_->lm_head();
+        if (head.encoding == weights::MatrixEncoding::Exl3 &&
+            head.quant_spec == quantization::QuantSpecId::EXL3_MUL24_INT8_V1 &&
+            head.exl3_ka == 6u && !head.exl3_half && !head.partition && !head.preshuffled &&
+            head.exl3_rate_blocks.ndim() == 0u &&
+            head.cols != 0u && head.cols % 128u == 0u && head.k_padded == head.cols &&
+            head.rows != 0u && head.rows % 128u == 0u && head.rows / 128u <= 2048u) {
+            const std::size_t bytes =
+                static_cast<std::size_t>(head.rows) * head.cols * 3u / 8u +
+                (16u * (head.rows / 128u) * sizeof(float) + (head.rows / 128u) * sizeof(int32_t) + 4096u);
+            if (arena_free >= base_reserve + kv_required_bytes + optional_coarse_bytes + bytes) {
+                optional_coarse_bytes += bytes;
+                drafter_runtime_bytes += bytes;
+            }
         }
     }
 
@@ -519,7 +540,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     prepare_request.budget.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
     prepare_request.budget.prefix_capture_bytes = prefix_capture_bytes;
     prepare_request.budget.draft_runtime_bytes = drafter_total_bytes;
-    prepare_request.budget.optional_reserve_bytes = state.config_.dflash2_coarse_bytes;
+    prepare_request.budget.optional_reserve_bytes = optional_coarse_bytes;
     if (state.config_.draft_config_ready &&
         prepare_request.budget.safety_margin_bytes == 0u) {
         prepare_request.budget.safety_margin_bytes = 16ull * 1024ull * 1024ull;
