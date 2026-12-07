@@ -207,6 +207,7 @@ struct HostExecutionContext {
     void* moe_persistent_ctrl = nullptr;
     uint64_t moe_persistent_ctrl_bytes = 0;
     float* qsa_scores = nullptr;
+    uint64_t qsa_scores_bytes = 0;
     float* qsa_topk_scores = nullptr;
     int32_t* qsa_topk_indices = nullptr;
     uint64_t qsa_topk_workspace_bytes = 0;

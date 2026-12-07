@@ -287,6 +287,7 @@ Status build_host_execution_context(
         }
         ctx.qsa_topk_workspace_bytes = total - score_bytes;
         ctx.qsa_scores = reinterpret_cast<float*>(ws_base + qsa_end);
+        ctx.qsa_scores_bytes = score_bytes;
         ctx.qsa_topk_scores = reinterpret_cast<float*>(ws_base + qsa_end + score_bytes);
         ctx.qsa_topk_indices = reinterpret_cast<int32_t*>(
             ws_base + qsa_end + score_bytes + state_bytes);

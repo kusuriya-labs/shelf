@@ -1191,6 +1191,43 @@ void run_rotg4_long_context(std::uint32_t ctx_tokens) {
         const double cos_d = cosine_similarity(got, ref);
         check(cos_d >= 0.9999 && diff_d < 5.0e-3f,
               "long ctx rotg4 wmma dense-only matches reference");
+
+        const std::uint64_t u_bytes =
+            shelf::kernel::qsa_sparse_union8_scratch_bytes(kLongRows, kLongKvHeads);
+        const std::uint64_t qr_bytes =
+            shelf::kernel::qsa_sparse_union8_q_rot_bytes(kLongRows, kLongQHeads);
+        void* d_u_scratch = nullptr;
+        void* d_qr_scratch = nullptr;
+        check(hipMalloc(&d_u_scratch, u_bytes) == hipSuccess &&
+              hipMalloc(&d_qr_scratch, qr_bytes) == hipSuccess &&
+              hipMemsetAsync(d_out, 0, out_elems * sizeof(float), stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_attention_rotg4(
+                  dense_args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+                  1u, kPageTokens, format, nullptr, 1u, stream,
+                  kLongQHeads / kLongKvHeads,
+                  shelf::kernel::QsaSparseDenseBlocks{
+                      d_dense_blocks, d_dense_counts, kDenseStride,
+                      d_u_scratch, u_bytes, d_qr_scratch, qr_bytes}) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "long sparse union8 rotg4 launch");
+        const float diff_u = max_abs_diff(got, ref);
+        const double cos_u = cosine_similarity(got, ref);
+        bool union8_inv_zero = true;
+        for (std::size_t i = 0u; i < kLongQHeads * kHeadDim; ++i) {
+            if (got[inv_base + i] != 0.0f) {
+                union8_inv_zero = false;
+                break;
+            }
+        }
+        std::fprintf(stderr, "long ctx=%u rotg4 union8 cos=%.7f max_abs=%.6f\n",
+                     ctx_tokens, cos_u, diff_u);
+        check(union8_inv_zero, "long ctx rotg4 union8 invalid slot stays zero");
+        check(cos_u >= 0.9999 && diff_u < 5.0e-3f,
+              "long ctx rotg4 union8 matches reference");
+        shelf::gpu::discard_cleanup_result(hipFree(d_u_scratch));
+        shelf::gpu::discard_cleanup_result(hipFree(d_qr_scratch));
         shelf::gpu::discard_cleanup_result(hipFree(d_dense_blocks));
         shelf::gpu::discard_cleanup_result(hipFree(d_dense_counts));
     }
@@ -1341,6 +1378,603 @@ void run_dense_262145_boundary() {
     shelf::gpu::discard_cleanup_result(hipFree(d_out_ref));
 }
 
+void run_union8_bf16_and_fp8(std::uint32_t q_per_kv) {
+    constexpr std::uint32_t kUKvHeads = 2u;
+    const std::uint32_t q_heads = kUKvHeads * q_per_kv;
+    constexpr std::uint32_t kURows = 73u;
+    constexpr std::uint32_t kUMaxSeq = 2u;
+    constexpr std::uint32_t kUPages = 64u;
+    constexpr std::uint32_t kUBlocks = kUPages * (kPageTokens / kRatio);
+    constexpr std::uint32_t kUDenseStride = 48u;
+    const std::uint32_t elems_per_token = kUKvHeads * kHeadDim;
+    const std::uint32_t elems_per_page = kPageTokens * elems_per_token;
+    const std::uint32_t elems_per_layer = kUPages * elems_per_page;
+
+    std::mt19937 rng(20261209u + q_per_kv);
+    const std::vector<shelf::bf16_t> q =
+        random_bf16(static_cast<std::size_t>(kURows) * q_heads * kHeadDim, rng);
+    const std::vector<shelf::bf16_t> k_pool = random_bf16(elems_per_layer, rng);
+    const std::vector<shelf::bf16_t> v_pool = random_bf16(elems_per_layer, rng);
+
+    std::vector<std::uint32_t> block_tables(kUMaxSeq * kUPages, 0u);
+    for (std::uint32_t p = 0u; p < kUPages; ++p) {
+        block_tables[p] = p;
+        block_tables[kUPages + p] = kUPages - 1u - p;
+    }
+
+    std::vector<std::uint32_t> positions(kURows, 0u);
+    std::vector<std::uint32_t> slots(kURows, 0u);
+    std::vector<std::int32_t> h_dense(static_cast<std::size_t>(kURows) * kUDenseStride, -1);
+    std::vector<std::uint32_t> h_counts(kURows, 0u);
+    for (std::uint32_t r = 0u; r < kURows; ++r) {
+        if (r == 5u) {
+            slots[r] = 99u;
+            positions[r] = 120u;
+            continue;
+        }
+        if (r == 11u) {
+            slots[r] = 0u;
+            positions[r] = 63u;
+            h_counts[r] = 0u;
+            continue;
+        }
+        slots[r] = r >= 37u ? 1u : 0u;
+        const std::uint32_t cluster = r % 4u;
+        const std::uint32_t tail_mod = r % 4u;
+        const std::uint32_t max_blk = 20u + cluster * 40u + (r % 16u);
+        const std::uint32_t clamped_blk = std::min(max_blk, kUBlocks - 1u);
+        positions[r] = clamped_blk * kRatio + tail_mod;
+        std::uint32_t cnt = 0u;
+        const std::uint32_t base = cluster * 32u;
+        for (std::uint32_t j = 0u; j < 20u && cnt < kUDenseStride - 2u; ++j) {
+            const std::uint32_t b = base + j * 2u;
+            if (b < clamped_blk) {
+                h_dense[static_cast<std::size_t>(r) * kUDenseStride + cnt++] =
+                    static_cast<std::int32_t>(b);
+            }
+        }
+        if ((r % 3u) != 0u && clamped_blk > 0u) {
+            h_dense[static_cast<std::size_t>(r) * kUDenseStride + cnt++] =
+                static_cast<std::int32_t>(clamped_blk);
+        }
+        h_counts[r] = cnt;
+    }
+
+    const std::size_t out_elems = static_cast<std::size_t>(kURows) * q_heads * kHeadDim;
+    const std::uint64_t u_bytes =
+        shelf::kernel::qsa_sparse_union8_scratch_bytes(kURows, kUKvHeads);
+
+    shelf::bf16_t *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+    std::uint32_t *d_pos = nullptr, *d_slots = nullptr, *d_tables = nullptr, *d_counts = nullptr;
+    std::int32_t* d_dense = nullptr;
+    float *d_out = nullptr, *d_ref = nullptr;
+    void* d_u_scratch = nullptr;
+    hipStream_t stream = nullptr;
+
+    check(hipMalloc(&d_q, q.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_k, k_pool.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_v, v_pool.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_pos, positions.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_slots, slots.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_tables, block_tables.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_dense, h_dense.size() * sizeof(std::int32_t)) == hipSuccess &&
+          hipMalloc(&d_counts, h_counts.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_out, out_elems * sizeof(float)) == hipSuccess &&
+          hipMalloc(&d_ref, out_elems * sizeof(float)) == hipSuccess &&
+          hipMalloc(&d_u_scratch, u_bytes) == hipSuccess &&
+          hipStreamCreate(&stream) == hipSuccess,
+          "union8 bf16 alloc");
+    check(hipMemcpyAsync(d_q, q.data(), q.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_k, k_pool.data(), k_pool.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_v, v_pool.data(), v_pool.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_pos, positions.data(), positions.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_slots, slots.data(), slots.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_tables, block_tables.data(), block_tables.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_dense, h_dense.data(), h_dense.size() * sizeof(std::int32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_counts, h_counts.data(), h_counts.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess,
+          "union8 bf16 copy");
+
+    shelf::kernel::PagedAttentionCommonArgs args{};
+    args.q = d_q;
+    args.output = d_ref;
+    args.output_dtype = shelf::kernel::PagedAttentionOutputDType::F32;
+    args.q_row_stride = q_heads * kHeadDim;
+    args.output_row_stride = q_heads * kHeadDim;
+    args.row_sequence_slots = d_slots;
+    args.row_positions = d_pos;
+    args.block_tables = d_tables;
+    args.block_table_stride = kUPages;
+    args.max_sequences = kUMaxSeq;
+    args.rows = kURows;
+    args.layer = 0u;
+    args.page_tokens = kPageTokens;
+    args.num_pages = kUPages;
+    args.num_attention_layers = 1u;
+    args.q_heads = q_heads;
+    args.kv_heads = kUKvHeads;
+    args.head_dim = kHeadDim;
+    args.elems_per_token = elems_per_token;
+    args.elems_per_page = elems_per_page;
+    args.elems_per_layer = elems_per_layer;
+    args.scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    args.block_mask = nullptr;
+    args.mask_stride = 0u;
+    args.mask_blocks = kUBlocks;
+    args.mask_block_shift = kMaskShift;
+
+    std::vector<float> ref(out_elems, 0.0f);
+    std::vector<float> got(out_elems, 0.0f);
+    const shelf::kernel::QsaSparseDenseBlocks dense_ref{d_dense, d_counts, kUDenseStride};
+    const shelf::kernel::QsaSparseDenseBlocks dense_u8{
+        d_dense, d_counts, kUDenseStride, d_u_scratch, u_bytes};
+
+    check(hipMemsetAsync(d_ref, 0, out_elems * sizeof(float), stream) == hipSuccess &&
+          shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+              args, d_k, d_v, stream, q_per_kv, dense_ref) == hipSuccess &&
+          hipMemcpyAsync(ref.data(), d_ref, out_elems * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) == hipSuccess,
+          "union8 bf16 ref launch");
+    args.output = d_out;
+    check(hipMemsetAsync(d_out, 0, out_elems * sizeof(float), stream) == hipSuccess &&
+          shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+              args, d_k, d_v, stream, q_per_kv, dense_u8) == hipSuccess &&
+          hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) == hipSuccess &&
+          hipStreamSynchronize(stream) == hipSuccess,
+          "union8 bf16 launch");
+
+    const float diff = max_abs_diff(got, ref);
+    const double cos = cosine_similarity(got, ref);
+    std::fprintf(stderr, "union8 bf16 q_per_kv=%u cos=%.7f max_abs=%.6f\n",
+                 q_per_kv, cos, diff);
+    check(cos >= 0.9999 && diff < 2.0e-2f, "union8 bf16 matches 1-wave32 ref");
+    const std::size_t row_stride = static_cast<std::size_t>(q_heads) * kHeadDim;
+    check(std::all_of(got.begin() + 5u * row_stride, got.begin() + 6u * row_stride,
+                      [](float x) { return x == 0.0f; }),
+          "union8 bf16 invalid slot stays zero");
+    check(std::all_of(got.begin() + 11u * row_stride, got.begin() + 12u * row_stride,
+                      [](float x) { return x == 0.0f; }),
+          "union8 bf16 empty row stays zero");
+
+    {
+        std::vector<std::uint8_t> keys(k_pool.size()), values(v_pool.size());
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            keys[i] = k_pool[i].data & 0x8000u ? 0xB8u : 0x38u;
+            values[i] = v_pool[i].data & 0x8000u ? 0xB8u : 0x38u;
+        }
+        std::vector<float> scales(keys.size() / kHeadDim);
+        for (std::size_t i = 0; i < scales.size(); ++i) scales[i] = 0.25f * (1u + i % 5u);
+        float* d_scales = nullptr;
+        check(hipMalloc(&d_scales, scales.size() * sizeof(float)) == hipSuccess &&
+              hipMemcpyAsync(d_scales, scales.data(), scales.size() * sizeof(float),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_k, keys.data(), keys.size(), hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_v, values.data(), values.size(), hipMemcpyHostToDevice, stream) == hipSuccess,
+              "stage scaled FP8 union inputs");
+        for (bool use_union : {false, true}) {
+            args.output = use_union ? d_out : d_ref;
+            auto& result = use_union ? got : ref;
+            check(shelf::kernel::launch_qsa_sparse_prefill_wmma_fp8(
+                      args, reinterpret_cast<const std::uint8_t*>(d_k),
+                      reinterpret_cast<const std::uint8_t*>(d_v), d_scales, d_scales,
+                      stream, q_per_kv, use_union ? dense_u8 : dense_ref) == hipSuccess &&
+                  hipMemcpyAsync(result.data(), args.output, result.size() * sizeof(float),
+                                 hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                  hipStreamSynchronize(stream) == hipSuccess, "read scaled FP8 union comparison");
+        }
+        check(cosine_similarity(got, ref) >= 0.9999 && max_abs_diff(got, ref) < 0.02f,
+              "scaled FP8 union matches row-wise attention");
+        shelf::gpu::discard_cleanup_result(hipFree(d_scales));
+        check(hipMemcpyAsync(d_k, k_pool.data(), k_pool.size() * sizeof(shelf::bf16_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess, "restore BF16 keys");
+    }
+
+    {
+        auto nf_v = v_pool;
+        nf_v[elems_per_token].data = 0x7FC0u;
+        nf_v[elems_per_token + 1u].data = 0x7F80u;
+        auto nf_pos = positions;
+        auto nf_slots = slots;
+        auto nf_dense = h_dense;
+        auto nf_counts = h_counts;
+        for (std::uint32_t r = 0u; r < 16u; ++r) {
+            nf_slots[r] = 0u;
+            nf_pos[r] = (r == 0u) ? 0u : 2u;
+            nf_dense[static_cast<std::size_t>(r) * kUDenseStride] = 0;
+            nf_counts[r] = 1u;
+        }
+        auto nf_args = args;
+        nf_args.rows = 16u;
+        const std::size_t nf_elems = static_cast<std::size_t>(16u) * row_stride;
+        std::vector<float> nf_got(nf_elems, 0.0f);
+        check(hipMemcpyAsync(d_v, nf_v.data(), nf_v.size() * sizeof(shelf::bf16_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_pos, nf_pos.data(), nf_pos.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_slots, nf_slots.data(), nf_slots.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_dense, nf_dense.data(), nf_dense.size() * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_counts, nf_counts.data(), nf_counts.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemsetAsync(d_out, 0, nf_elems * sizeof(float), stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  nf_args, d_k, d_v, stream, q_per_kv, dense_u8) == hipSuccess &&
+              hipMemcpyAsync(nf_got.data(), d_out, nf_elems * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "union8 bf16 nonfinite causal isolation launch");
+        check(std::isfinite(nf_got[0]) && std::isfinite(nf_got[1]) &&
+                  nf_got[0] == bf16_to_float(v_pool[0].data) &&
+                  nf_got[1] == bf16_to_float(v_pool[1].data),
+              "union8 bf16 future nonfinite V does not leak across shared tile");
+        check(std::isnan(nf_got[row_stride]) && std::isinf(nf_got[row_stride + 1u]),
+              "union8 bf16 visible nonfinite V is preserved");
+    }
+
+    if (q_per_kv == 8u) {
+        constexpr std::uint32_t kOvRows = 16u;
+        constexpr std::uint32_t kOvPages = 700u;
+        constexpr std::uint32_t kOvBlocks = kOvPages * (kPageTokens / kRatio);
+        constexpr std::uint32_t kOvStride = 320u;
+        std::vector<std::uint32_t> ov_bt(kOvPages, 0u);
+        for (std::uint32_t p = 0u; p < kOvPages; ++p) ov_bt[p] = p % kUPages;
+        std::vector<std::uint32_t> ov_pos(kOvRows, kOvBlocks * kRatio - 1u);
+        std::vector<std::uint32_t> ov_slots(kOvRows, 0u);
+        std::vector<std::int32_t> ov_dense(static_cast<std::size_t>(kOvRows) * kOvStride, -1);
+        std::vector<std::uint32_t> ov_counts(kOvRows, kOvStride);
+        for (std::uint32_t r = 0u; r < kOvRows; ++r) {
+            const std::uint32_t base = (r % 8u) * kOvStride;
+            for (std::uint32_t j = 0u; j < kOvStride; ++j) {
+                ov_dense[static_cast<std::size_t>(r) * kOvStride + j] =
+                    static_cast<std::int32_t>(base + j);
+            }
+        }
+        std::uint32_t *d_ov_bt = nullptr, *d_ov_pos = nullptr, *d_ov_slots = nullptr, *d_ov_cnt = nullptr;
+        std::int32_t* d_ov_dense = nullptr;
+        const std::size_t ov_out_elems = static_cast<std::size_t>(kOvRows) * row_stride;
+        std::vector<float> ov_ref(ov_out_elems, 0.0f);
+        std::vector<float> ov_got(ov_out_elems, 0.0f);
+        check(hipMalloc(&d_ov_bt, ov_bt.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMalloc(&d_ov_pos, ov_pos.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMalloc(&d_ov_slots, ov_slots.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMalloc(&d_ov_dense, ov_dense.size() * sizeof(std::int32_t)) == hipSuccess &&
+              hipMalloc(&d_ov_cnt, ov_counts.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMemcpyAsync(d_v, v_pool.data(), v_pool.size() * sizeof(shelf::bf16_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_ov_bt, ov_bt.data(), ov_bt.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_ov_pos, ov_pos.data(), ov_pos.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_ov_slots, ov_slots.data(), ov_slots.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_ov_dense, ov_dense.data(), ov_dense.size() * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_ov_cnt, ov_counts.data(), ov_counts.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess,
+              "union8 overflow stage");
+        auto ov_args = args;
+        ov_args.rows = kOvRows;
+        ov_args.row_positions = d_ov_pos;
+        ov_args.row_sequence_slots = d_ov_slots;
+        ov_args.block_tables = d_ov_bt;
+        ov_args.block_table_stride = kOvPages;
+        ov_args.mask_blocks = kOvBlocks;
+        ov_args.output = d_ref;
+        check(shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  ov_args, d_k, d_v, stream, q_per_kv,
+                  shelf::kernel::QsaSparseDenseBlocks{d_ov_dense, d_ov_cnt, kOvStride}) ==
+                  hipSuccess &&
+              hipMemcpyAsync(ov_ref.data(), d_ref, ov_out_elems * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess,
+              "union8 overflow ref");
+        ov_args.output = d_out;
+        check(hipMemsetAsync(d_out, 0, ov_out_elems * sizeof(float), stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  ov_args, d_k, d_v, stream, q_per_kv,
+                  shelf::kernel::QsaSparseDenseBlocks{
+                      d_ov_dense, d_ov_cnt, kOvStride, d_u_scratch, u_bytes}) == hipSuccess &&
+              hipMemcpyAsync(ov_got.data(), d_out, ov_out_elems * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "union8 overflow launch");
+        check(cosine_similarity(ov_got, ov_ref) >= 0.9999 &&
+                  max_abs_diff(ov_got, ov_ref) < 2.0e-2f,
+              "union8 overflow tile matches the row-wise WMMA fallback");
+        shelf::gpu::discard_cleanup_result(hipFree(d_ov_bt));
+        shelf::gpu::discard_cleanup_result(hipFree(d_ov_pos));
+        shelf::gpu::discard_cleanup_result(hipFree(d_ov_slots));
+        shelf::gpu::discard_cleanup_result(hipFree(d_ov_dense));
+        shelf::gpu::discard_cleanup_result(hipFree(d_ov_cnt));
+    }
+
+    shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
+    shelf::gpu::discard_cleanup_result(hipFree(d_q));
+    shelf::gpu::discard_cleanup_result(hipFree(d_k));
+    shelf::gpu::discard_cleanup_result(hipFree(d_v));
+    shelf::gpu::discard_cleanup_result(hipFree(d_pos));
+    shelf::gpu::discard_cleanup_result(hipFree(d_slots));
+    shelf::gpu::discard_cleanup_result(hipFree(d_tables));
+    shelf::gpu::discard_cleanup_result(hipFree(d_dense));
+    shelf::gpu::discard_cleanup_result(hipFree(d_counts));
+    shelf::gpu::discard_cleanup_result(hipFree(d_out));
+    shelf::gpu::discard_cleanup_result(hipFree(d_ref));
+    shelf::gpu::discard_cleanup_result(hipFree(d_u_scratch));
+}
+
+void run_union8_rotg4(std::uint32_t q_per_kv, std::uint8_t k_bits) {
+    constexpr std::uint32_t kUKvHeads = 2u;
+    const std::uint32_t q_heads = kUKvHeads * q_per_kv;
+    constexpr std::uint32_t kURows = 67u;
+    constexpr std::uint32_t kUMaxSeq = 2u;
+    constexpr std::uint32_t kUPages = 32u;
+    constexpr std::uint32_t kUTokensPerSeq = kUPages * kPageTokens;
+    constexpr std::uint32_t kUBlocks = kUTokensPerSeq / kRatio;
+    constexpr std::uint32_t kUDenseStride = 48u;
+    const shelf::kernel::RotG4KVCacheFormat format{k_bits, 4u, 16u};
+    const std::uint32_t elems_per_token = kUKvHeads * kHeadDim;
+    const std::uint32_t elems_per_page = kPageTokens * elems_per_token;
+    const std::uint32_t elems_per_layer = kUPages * elems_per_page;
+    const std::uint32_t k_slot_bytes = shelf::kernel::rotg4_k_slot_bytes(format);
+    const std::uint32_t v_slot_bytes = shelf::kernel::rotg4_v_slot_bytes(format);
+    const std::uint64_t vecs_per_layer =
+        static_cast<std::uint64_t>(kUPages) * kPageTokens * kUKvHeads;
+
+    std::mt19937 rng(20261210u + q_per_kv * 17u + k_bits);
+    std::vector<shelf::bf16_t> q =
+        random_bf16(static_cast<std::size_t>(kURows) * q_heads * kHeadDim, rng);
+    q[3u * q_heads * kHeadDim].data = shelf::f32_to_bf16_rne(0x1p24f);
+    const std::vector<shelf::bf16_t> k_in =
+        random_bf16(static_cast<std::size_t>(kUTokensPerSeq) * elems_per_token, rng);
+    const std::vector<shelf::bf16_t> v_in =
+        random_bf16(static_cast<std::size_t>(kUTokensPerSeq) * elems_per_token, rng);
+
+    std::vector<std::uint32_t> block_tables(kUMaxSeq * kUPages, 0u);
+    for (std::uint32_t p = 0u; p < kUPages; ++p) {
+        block_tables[p] = p;
+        block_tables[kUPages + p] = kUPages - 1u - p;
+    }
+    std::vector<std::uint32_t> page_sink_ids(kUPages, 0xFFFFFFFFu);
+    page_sink_ids[0u] = 0u;
+
+    std::vector<std::uint32_t> app_pos(kUTokensPerSeq);
+    std::vector<std::uint32_t> app_slots(kUTokensPerSeq, 0u);
+    for (std::uint32_t t = 0u; t < kUTokensPerSeq; ++t) app_pos[t] = t;
+
+    std::vector<std::uint32_t> positions(kURows, 0u);
+    std::vector<std::uint32_t> slots(kURows, 0u);
+    std::vector<std::int32_t> h_dense(static_cast<std::size_t>(kURows) * kUDenseStride, -1);
+    std::vector<std::uint32_t> h_counts(kURows, 0u);
+    for (std::uint32_t r = 0u; r < kURows; ++r) {
+        if (r == kURows - 2u) {
+            slots[r] = 7u;
+            positions[r] = kUTokensPerSeq - 1u;
+            continue;
+        }
+        slots[r] = (r >= 37u) ? 1u : 0u;
+        const std::uint32_t max_blk = std::min(16u + (r % 4u) * 24u + (r % 8u), kUBlocks - 1u);
+        positions[r] = max_blk * kRatio + (r % 4u);
+        std::uint32_t cnt = 0u;
+        h_dense[static_cast<std::size_t>(r) * kUDenseStride + cnt++] = 0;
+        h_dense[static_cast<std::size_t>(r) * kUDenseStride + cnt++] = 1;
+        for (std::uint32_t b = 4u + (r % 3u); b < max_blk && cnt < kUDenseStride - 2u; b += 5u) {
+            h_dense[static_cast<std::size_t>(r) * kUDenseStride + cnt++] =
+                static_cast<std::int32_t>(b);
+        }
+        h_dense[static_cast<std::size_t>(r) * kUDenseStride + cnt++] =
+            static_cast<std::int32_t>(max_blk);
+        h_counts[r] = cnt;
+    }
+
+    const std::size_t out_elems = static_cast<std::size_t>(kURows) * q_heads * kHeadDim;
+    const std::uint64_t u_bytes =
+        shelf::kernel::qsa_sparse_union8_scratch_bytes(kURows, kUKvHeads);
+    const std::uint64_t qr_bytes =
+        shelf::kernel::qsa_sparse_union8_q_rot_bytes(kURows, q_heads);
+
+    shelf::bf16_t *d_q = nullptr, *d_kin = nullptr, *d_vin = nullptr;
+    std::uint8_t *d_kpool = nullptr, *d_vpool = nullptr;
+    std::uint16_t *d_ksink = nullptr, *d_vsink = nullptr;
+    std::uint32_t *d_pos = nullptr, *d_slots = nullptr, *d_tables = nullptr;
+    std::uint32_t *d_apos = nullptr, *d_aslots = nullptr, *d_sink_ids = nullptr, *d_counts = nullptr;
+    std::int32_t* d_dense = nullptr;
+    float *d_out = nullptr, *d_ref = nullptr;
+    void *d_u_scratch = nullptr, *d_qr_scratch = nullptr;
+    hipStream_t stream = nullptr;
+
+    check(hipMalloc(&d_q, q.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_kin, k_in.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_vin, v_in.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_kpool, vecs_per_layer * k_slot_bytes) == hipSuccess &&
+          hipMalloc(&d_vpool, vecs_per_layer * v_slot_bytes) == hipSuccess &&
+          hipMalloc(&d_ksink, kPageTokens * elems_per_token * sizeof(std::uint16_t)) == hipSuccess &&
+          hipMalloc(&d_vsink, kPageTokens * elems_per_token * sizeof(std::uint16_t)) == hipSuccess &&
+          hipMalloc(&d_pos, positions.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_slots, slots.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_tables, block_tables.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_apos, app_pos.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_aslots, app_slots.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_sink_ids, page_sink_ids.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_dense, h_dense.size() * sizeof(std::int32_t)) == hipSuccess &&
+          hipMalloc(&d_counts, h_counts.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_out, out_elems * sizeof(float)) == hipSuccess &&
+          hipMalloc(&d_ref, out_elems * sizeof(float)) == hipSuccess &&
+          hipMalloc(&d_u_scratch, u_bytes + qr_bytes) == hipSuccess &&
+          hipMalloc(&d_qr_scratch, qr_bytes) == hipSuccess &&
+          hipStreamCreate(&stream) == hipSuccess,
+          "union8 rotg4 alloc");
+
+    check(hipMemcpyAsync(d_q, q.data(), q.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_kin, k_in.data(), k_in.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_vin, v_in.data(), v_in.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_pos, positions.data(), positions.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_slots, slots.data(), slots.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_tables, block_tables.data(), block_tables.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_apos, app_pos.data(), app_pos.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_aslots, app_slots.data(), app_slots.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_sink_ids, page_sink_ids.data(), page_sink_ids.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_dense, h_dense.data(), h_dense.size() * sizeof(std::int32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_counts, h_counts.data(), h_counts.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess,
+          "union8 rotg4 copy");
+
+    shelf::kernel::KvAppendCommonArgs app{};
+    app.k_input = d_kin;
+    app.v_input = d_vin;
+    app.k_row_stride = elems_per_token;
+    app.v_row_stride = elems_per_token;
+    app.row_sequence_slots = d_aslots;
+    app.row_positions = d_apos;
+    app.block_tables = d_tables;
+    app.block_table_stride = kUPages;
+    app.max_sequences = kUMaxSeq;
+    app.rows = kUTokensPerSeq;
+    app.layer = 0u;
+    app.page_tokens = kPageTokens;
+    app.num_pages = kUPages;
+    app.num_attention_layers = 1u;
+    app.kv_heads = kUKvHeads;
+    app.head_dim = kHeadDim;
+    app.elems_per_token = elems_per_token;
+    app.elems_per_page = elems_per_page;
+    app.elems_per_layer = elems_per_layer;
+    check(shelf::kernel::launch_kv_append_rotg4(
+              app, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+              1u, kPageTokens, format, stream) == hipSuccess,
+          "union8 rotg4 kv append");
+
+    shelf::kernel::PagedAttentionCommonArgs args{};
+    args.q = d_q;
+    args.output = d_ref;
+    args.output_dtype = shelf::kernel::PagedAttentionOutputDType::F32;
+    args.q_row_stride = q_heads * kHeadDim;
+    args.output_row_stride = q_heads * kHeadDim;
+    args.row_sequence_slots = d_slots;
+    args.row_positions = d_pos;
+    args.block_tables = d_tables;
+    args.block_table_stride = kUPages;
+    args.max_sequences = kUMaxSeq;
+    args.rows = kURows;
+    args.layer = 0u;
+    args.page_tokens = kPageTokens;
+    args.num_pages = kUPages;
+    args.num_attention_layers = 1u;
+    args.q_heads = q_heads;
+    args.kv_heads = kUKvHeads;
+    args.head_dim = kHeadDim;
+    args.elems_per_token = elems_per_token;
+    args.elems_per_page = elems_per_page;
+    args.elems_per_layer = elems_per_layer;
+    args.scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    args.block_mask = nullptr;
+    args.mask_stride = 0u;
+    args.mask_blocks = kUBlocks;
+    args.mask_block_shift = kMaskShift;
+
+    std::vector<float> ref(out_elems, 0.0f);
+    std::vector<float> got(out_elems, 0.0f);
+    check(hipMemsetAsync(d_ref, 0, out_elems * sizeof(float), stream) == hipSuccess &&
+          shelf::kernel::launch_qsa_sparse_prefill_wmma_rotg4(
+              args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+              1u, kPageTokens, format, stream, q_per_kv,
+              shelf::kernel::QsaSparseDenseBlocks{d_dense, d_counts, kUDenseStride}) == hipSuccess &&
+          hipMemcpyAsync(ref.data(), d_ref, out_elems * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) == hipSuccess,
+          "union8 rotg4 ref");
+    args.output = d_out;
+    const auto launch = [&](shelf::kernel::QsaSparseDenseBlocks workspace) {
+        return shelf::kernel::launch_qsa_sparse_prefill_wmma_rotg4(
+            args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+            1u, kPageTokens, format, stream, q_per_kv, workspace);
+    };
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t executable = nullptr;
+    const shelf::kernel::QsaSparseDenseBlocks separate{
+        d_dense, d_counts, kUDenseStride, d_u_scratch, u_bytes, d_qr_scratch, qr_bytes};
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess &&
+          launch(separate) == hipSuccess && hipStreamEndCapture(stream, &graph) == hipSuccess &&
+          hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0) == hipSuccess &&
+          hipGraphLaunch(executable, stream) == hipSuccess &&
+          hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) == hipSuccess &&
+          hipStreamSynchronize(stream) == hipSuccess, "replay captured rotg4 attention");
+    check(cosine_similarity(got, ref) >= 0.9999 && max_abs_diff(got, ref) < 5.0e-3f,
+          "captured rotg4 union matches row-wise attention");
+    if (executable) shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(executable));
+    if (graph) shelf::gpu::discard_cleanup_result(hipGraphDestroy(graph));
+
+    if (k_bits == 5u) {
+        for (const auto capacity : {u_bytes - 1u, u_bytes, u_bytes + qr_bytes}) {
+            auto shared = separate;
+            shared.union_scratch_bytes = capacity;
+            shared.q_rot_scratch = d_u_scratch;
+            check(hipMemsetAsync(d_out, 0xff, out_elems * sizeof(float), stream) == hipSuccess &&
+                  launch(shared) == hipSuccess &&
+                  hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float),
+                                 hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                  hipStreamSynchronize(stream) == hipSuccess &&
+                  cosine_similarity(got, ref) >= 0.9999 && max_abs_diff(got, ref) < 5.0e-3f,
+                  "rotg4 overlapping workspaces respect capacity and preserve output");
+        }
+    }
+
+    if (q_per_kv == 8u) {
+        args.rows = 16u;
+        for (std::uint32_t r = 0u; r < args.rows; ++r) {
+            slots[r] = 0u;
+            positions[r] = 31u;
+            h_counts[r] = 4u;
+            for (std::uint32_t b = 0u; b < 4u; ++b)
+                h_dense[static_cast<std::size_t>(r) * kUDenseStride + b] = 2u * b + (r & 1u);
+        }
+        check(hipMemcpyAsync(d_pos, positions.data(), args.rows * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_slots, slots.data(), args.rows * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_counts, h_counts.data(), args.rows * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_dense, h_dense.data(), args.rows * kUDenseStride * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess,
+              "stage interleaved initial blocks");
+        const std::size_t count = static_cast<std::size_t>(args.rows) * args.output_row_stride;
+        for (bool use_union : {false, true}) {
+            args.output = use_union ? d_out : d_ref;
+            auto& result = use_union ? got : ref;
+            result.resize(count);
+            check(launch(use_union ? separate : shelf::kernel::QsaSparseDenseBlocks{
+                      d_dense, d_counts, kUDenseStride}) == hipSuccess &&
+                  hipMemcpyAsync(result.data(), args.output, count * sizeof(float),
+                                 hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                  hipStreamSynchronize(stream) == hipSuccess, "read interleaved softmax output");
+        }
+        const std::size_t first = 8u * args.output_row_stride;
+        bool close = true;
+        for (std::size_t i = first; i < count; ++i)
+            close &= std::abs(got[i] - ref[i]) < 2.0e-6f;
+        check(close, "interleaved rows use their own initial softmax maximum");
+    }
+
+    shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
+    shelf::gpu::discard_cleanup_result(hipFree(d_q));
+    shelf::gpu::discard_cleanup_result(hipFree(d_kin));
+    shelf::gpu::discard_cleanup_result(hipFree(d_vin));
+    shelf::gpu::discard_cleanup_result(hipFree(d_kpool));
+    shelf::gpu::discard_cleanup_result(hipFree(d_vpool));
+    shelf::gpu::discard_cleanup_result(hipFree(d_ksink));
+    shelf::gpu::discard_cleanup_result(hipFree(d_vsink));
+    shelf::gpu::discard_cleanup_result(hipFree(d_pos));
+    shelf::gpu::discard_cleanup_result(hipFree(d_slots));
+    shelf::gpu::discard_cleanup_result(hipFree(d_tables));
+    shelf::gpu::discard_cleanup_result(hipFree(d_apos));
+    shelf::gpu::discard_cleanup_result(hipFree(d_aslots));
+    shelf::gpu::discard_cleanup_result(hipFree(d_sink_ids));
+    shelf::gpu::discard_cleanup_result(hipFree(d_dense));
+    shelf::gpu::discard_cleanup_result(hipFree(d_counts));
+    shelf::gpu::discard_cleanup_result(hipFree(d_out));
+    shelf::gpu::discard_cleanup_result(hipFree(d_ref));
+    shelf::gpu::discard_cleanup_result(hipFree(d_u_scratch));
+    shelf::gpu::discard_cleanup_result(hipFree(d_qr_scratch));
+}
+
 int main() {
     run(24u);
     run(32u);
@@ -1353,5 +1987,10 @@ int main() {
     run_rotg4_long_context(32771u);
     run_rotg4_long_context(131072u);
     run_dense_262145_boundary();
+    run_union8_bf16_and_fp8(6u);
+    run_union8_bf16_and_fp8(8u);
+    run_union8_rotg4(6u, 4u);
+    run_union8_rotg4(8u, 4u);
+    run_union8_rotg4(8u, 5u);
     return failures == 0 ? 0 : 1;
 }

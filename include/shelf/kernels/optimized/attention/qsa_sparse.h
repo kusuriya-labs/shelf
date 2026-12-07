@@ -14,12 +14,23 @@ inline constexpr uint32_t kQsaSparseQPerKv = 6u;
 inline constexpr uint32_t kQsaSparseQPerKvOct = 8u;
 inline constexpr uint32_t kQsaSparseQPerKvWide = 12u;
 inline constexpr uint32_t kQsaSparseWmmaPrefillMinRows = 64u;
+inline constexpr uint32_t kQsaUnion8TileRows = 8u;
+inline constexpr uint32_t kQsaUnion8MaxBlocks = 2048u;
+inline constexpr uint32_t kQsaUnion8MinRows = 16u;
 
 struct QsaSparseDenseBlocks {
     const int32_t* blocks = nullptr;
     const uint32_t* counts = nullptr;
     uint32_t row_stride = 0u;
+    void* union_scratch = nullptr;
+    uint64_t union_scratch_bytes = 0u;
+    void* q_rot_scratch = nullptr;
+    uint64_t q_rot_scratch_bytes = 0u;
 };
+
+uint64_t qsa_sparse_union8_scratch_bytes(uint32_t rows, uint32_t kv_heads = 8u);
+
+uint64_t qsa_sparse_union8_q_rot_bytes(uint32_t rows, uint32_t q_heads);
 
 uint64_t qsa_sparse_partial_bytes(uint32_t rows, uint32_t kv_heads, uint32_t splits,
                                   uint32_t q_per_kv = kQsaSparseQPerKv);

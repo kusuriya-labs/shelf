@@ -684,6 +684,12 @@ PhysicalResolveStatus append_qsa_region(const PagedAttentionResolvedArgs& a,
             static_cast<uint64_t>(row_begin) * ctx.qsa_dense_row_stride);
         k.qsa_dense_counts = reinterpret_cast<uint64_t>(ctx.qsa_dense_counts + row_begin);
         k.qsa_dense_row_stride = ctx.qsa_dense_row_stride;
+        if (splits <= 1u) {
+            k.qsa_union_scratch = reinterpret_cast<uint64_t>(ctx.decode_attn_partials);
+            k.qsa_union_scratch_bytes = ctx.decode_attn_partial_bytes;
+            k.qsa_q_rot_scratch = reinterpret_cast<uint64_t>(ctx.qsa_scores);
+            k.qsa_q_rot_scratch_bytes = ctx.qsa_scores_bytes;
+        }
     }
     if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4) {
         k.variant = PhysicalPagedAttentionVariant::QsaSparseRotG4Compact;
@@ -1085,7 +1091,11 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     ::shelf::kernel::QsaSparseDenseBlocks{
                         reinterpret_cast<const int32_t*>(k.qsa_dense_blocks),
                         reinterpret_cast<const uint32_t*>(k.qsa_dense_counts),
-                        k.qsa_dense_row_stride});
+                        k.qsa_dense_row_stride,
+                        reinterpret_cast<void*>(k.qsa_union_scratch),
+                        k.qsa_union_scratch_bytes,
+                        reinterpret_cast<void*>(k.qsa_q_rot_scratch),
+                        k.qsa_q_rot_scratch_bytes});
                 break;
             case PhysicalPagedAttentionVariant::QsaSparseFp8:
                 herr = ::shelf::kernel::launch_qsa_sparse_attention_fp8(
@@ -1098,7 +1108,11 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     ::shelf::kernel::QsaSparseDenseBlocks{
                         reinterpret_cast<const int32_t*>(k.qsa_dense_blocks),
                         reinterpret_cast<const uint32_t*>(k.qsa_dense_counts),
-                        k.qsa_dense_row_stride});
+                        k.qsa_dense_row_stride,
+                        reinterpret_cast<void*>(k.qsa_union_scratch),
+                        k.qsa_union_scratch_bytes,
+                        reinterpret_cast<void*>(k.qsa_q_rot_scratch),
+                        k.qsa_q_rot_scratch_bytes});
                 break;
             case PhysicalPagedAttentionVariant::QsaSparseRotG4:
                 herr = ::shelf::kernel::launch_attention_paged_rotg4_qsa_split(
@@ -1124,7 +1138,11 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     ::shelf::kernel::QsaSparseDenseBlocks{
                         reinterpret_cast<const int32_t*>(k.qsa_dense_blocks),
                         reinterpret_cast<const uint32_t*>(k.qsa_dense_counts),
-                        k.qsa_dense_row_stride});
+                        k.qsa_dense_row_stride,
+                        reinterpret_cast<void*>(k.qsa_union_scratch),
+                        k.qsa_union_scratch_bytes,
+                        reinterpret_cast<void*>(k.qsa_q_rot_scratch),
+                        k.qsa_q_rot_scratch_bytes});
                 break;
             case PhysicalPagedAttentionVariant::QsaReduce:
                 herr = ::shelf::kernel::launch_qsa_sparse_reduce(

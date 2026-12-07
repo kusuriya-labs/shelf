@@ -4,6 +4,7 @@
 #include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/attention/paged_verify.h>
+#include <shelf/kernels/optimized/attention/qsa_sparse.h>
 
 #include <cstdio>
 #include <initializer_list>
@@ -152,6 +153,10 @@ void test_previous_verify_descriptors() {
 }  // namespace
 
 int main() {
+    check(shelf::kernel::qsa_sparse_union8_scratch_bytes(9u, 2u) == 21248u &&
+          shelf::kernel::qsa_sparse_union8_q_rot_bytes(4096u, 16u) == 33558528u &&
+          shelf::kernel::qsa_sparse_union8_q_rot_bytes(UINT32_MAX, UINT32_MAX) == UINT64_MAX,
+          "union workspace includes the partial tile, aligned flags and overflow guard");
     test_previous_verify_descriptors();
     for (auto dtype : {KVCacheDType::BF16, KVCacheDType::FP8_E4M3, KVCacheDType::ROTG4}) {
         PagedAttentionResolvedArgs args{};
@@ -603,6 +608,9 @@ int main() {
         pool.format = {4u, 4u, 16u};
         ctx.decode_attn_partials = kPartials;
         ctx.decode_attn_partial_bytes = kPlentyBytes;
+        static float qsa_scores_buf[16];
+        ctx.qsa_scores = qsa_scores_buf;
+        ctx.qsa_scores_bytes = sizeof(qsa_scores_buf);
         ctx.qsa_dense_blocks = dense_blocks;
         ctx.qsa_dense_counts = dense_counts;
         ctx.qsa_dense_mask_ptr = workspace.data() + q_bytes + out_bytes;
@@ -616,12 +624,18 @@ int main() {
                   phys.kernels[0].qsa_dense_blocks == reinterpret_cast<uint64_t>(dense_blocks) &&
                   phys.kernels[0].qsa_dense_counts == reinterpret_cast<uint64_t>(dense_counts) &&
                   phys.kernels[0].qsa_dense_row_stride == 516u &&
+                  phys.kernels[0].qsa_union_scratch == reinterpret_cast<uint64_t>(kPartials) &&
+                  phys.kernels[0].qsa_union_scratch_bytes == kPlentyBytes &&
+                  phys.kernels[0].qsa_q_rot_scratch == reinterpret_cast<uint64_t>(qsa_scores_buf) &&
+                  phys.kernels[0].qsa_q_rot_scratch_bytes == sizeof(qsa_scores_buf) &&
                   phys.kernels[1].qsa_dense_blocks ==
                       reinterpret_cast<uint64_t>(dense_blocks + 1u * 516u) &&
                   phys.kernels[1].qsa_dense_counts ==
                       reinterpret_cast<uint64_t>(dense_counts + 1u) &&
-                  phys.kernels[1].qsa_dense_row_stride == 516u,
-              "resolve_paged_attention_physical binds offset dense block tables per region");
+                  phys.kernels[1].qsa_dense_row_stride == 516u &&
+                  phys.kernels[1].qsa_union_scratch == reinterpret_cast<uint64_t>(kPartials) &&
+                  phys.kernels[1].qsa_q_rot_scratch == reinterpret_cast<uint64_t>(qsa_scores_buf),
+              "resolve_paged_attention_physical binds offset dense block tables and union scratch per region");
 
         ctx.qsa_dense_mask_ptr = sink_bytes;
         shelf::execution::PhysicalPagedAttentionPlan phys_mismatch{};
@@ -629,7 +643,9 @@ int main() {
             shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys_mismatch);
         check(st2.ok() && st2.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
                   phys_mismatch.kernels[0].qsa_dense_blocks == 0u &&
-                  phys_mismatch.kernels[0].qsa_dense_counts == 0u,
+                  phys_mismatch.kernels[0].qsa_dense_counts == 0u &&
+                  phys_mismatch.kernels[0].qsa_union_scratch == 0u &&
+                  phys_mismatch.kernels[0].qsa_q_rot_scratch == 0u,
               "mismatched qsa_dense_mask_ptr falls back to bitmask safely");
     }
 
