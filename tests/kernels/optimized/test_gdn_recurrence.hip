@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/runtime/state_types.h>
@@ -34,21 +36,6 @@ uint32_t h32(uint64_t x) {
 }
 
 int32_t rng1k(uint64_t x) { return (int32_t)(h32(x) % 2001u) - 1000; }
-
-uint16_t bf16_bits(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7fffu + lsb;
-    return (uint16_t)(u >> 16);
-}
-
-float bf16_to_f32(uint16_t b) {
-    const uint32_t u = (uint32_t)b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
 
 struct Req {
     uint32_t slot;
@@ -138,15 +125,15 @@ bool run_case(const Case& c) {
     std::vector<float> h_state(state_total);
     for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = rng1k(c.seed * 3u + i) / 1000.0f;
     for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = rng1k(c.seed * 5u + i) / 1000.0f;
-    for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = bf16_bits(rng1k(c.seed * 7u + i) / 1000.0f);
+    for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = shelf_test::f32_to_bf16_rne(rng1k(c.seed * 7u + i) / 1000.0f);
     if (c.poison_v) h_v[(size_t)(rows - 1u) * vdim + 5 * c.head_v + 7] = 0x7F80u;
     if (c.finite_final_v != 0.0f) {
-        h_v[(size_t)(rows - 1u) * vdim + 5 * c.head_v + 7] = bf16_bits(c.finite_final_v);
+        h_v[(size_t)(rows - 1u) * vdim + 5 * c.head_v + 7] = shelf_test::f32_to_bf16_rne(c.finite_final_v);
     }
-    for (size_t i = 0; i < h_a.size(); ++i) h_a[i] = bf16_bits(rng1k(c.seed * 11u + i) / 1000.0f);
-    for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = bf16_bits(rng1k(c.seed * 13u + i) / 1000.0f);
-    for (size_t i = 0; i < h_dt.size(); ++i) h_dt[i] = bf16_bits(rng1k(c.seed * 17u + i) / 1000.0f);
-    for (size_t i = 0; i < h_al.size(); ++i) h_al[i] = bf16_bits(rng1k(c.seed * 19u + i) / 1000.0f);
+    for (size_t i = 0; i < h_a.size(); ++i) h_a[i] = shelf_test::f32_to_bf16_rne(rng1k(c.seed * 11u + i) / 1000.0f);
+    for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = shelf_test::f32_to_bf16_rne(rng1k(c.seed * 13u + i) / 1000.0f);
+    for (size_t i = 0; i < h_dt.size(); ++i) h_dt[i] = shelf_test::f32_to_bf16_rne(rng1k(c.seed * 17u + i) / 1000.0f);
+    for (size_t i = 0; i < h_al.size(); ++i) h_al[i] = shelf_test::f32_to_bf16_rne(rng1k(c.seed * 19u + i) / 1000.0f);
     for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = rng1k(c.seed * 23u + i) / 512.0f;
 
     for (uint32_t r = 0; r < rows; ++r)
@@ -435,7 +422,7 @@ bool run_case(const Case& c) {
     const double out_mean_abs = out_sum_abs / (double)oc.size();
     const double state_mean_abs = state_sum_abs / (double)sc.size();
 
-    auto d2 = [&](uint16_t x) { return (double)bf16_to_f32(x); };
+    auto d2 = [&](uint16_t x) { return (double)shelf_test::bf16_to_f32(x); };
     const double max_rel = 0.0;
     double cpu_max_rel = 0.0;
     {
@@ -522,11 +509,11 @@ bool run_split_prefill_case(const char* name, uint32_t rows_p1, uint32_t rows_p2
     std::vector<uint16_t> h_dt(nvh), h_al(nvh);
     for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = rng1k(seed * 3u + i) / 1000.0f;
     for (size_t i = 0; i < h_k.size(); ++i) h_k[i] = rng1k(seed * 5u + i) / 1000.0f;
-    for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = bf16_bits(rng1k(seed * 7u + i) / 1000.0f);
-    for (size_t i = 0; i < h_a.size(); ++i) h_a[i] = bf16_bits(rng1k(seed * 11u + i) / 1000.0f);
-    for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = bf16_bits(rng1k(seed * 13u + i) / 1000.0f);
-    for (size_t i = 0; i < h_dt.size(); ++i) h_dt[i] = bf16_bits(rng1k(seed * 17u + i) / 1000.0f);
-    for (size_t i = 0; i < h_al.size(); ++i) h_al[i] = bf16_bits(rng1k(seed * 19u + i) / 1000.0f);
+    for (size_t i = 0; i < h_v.size(); ++i) h_v[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 7u + i) / 1000.0f);
+    for (size_t i = 0; i < h_a.size(); ++i) h_a[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 11u + i) / 1000.0f);
+    for (size_t i = 0; i < h_b.size(); ++i) h_b[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 13u + i) / 1000.0f);
+    for (size_t i = 0; i < h_dt.size(); ++i) h_dt[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 17u + i) / 1000.0f);
+    for (size_t i = 0; i < h_al.size(); ++i) h_al[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 19u + i) / 1000.0f);
     for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = rng1k(seed * 23u + i) / 512.0f;
     for (uint32_t r = 0; r < rows; ++r) {
         for (uint32_t k = 0; k < kh; ++k) {

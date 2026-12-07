@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/quantization/codec/e4m3.h>
 
 #include <cmath>
@@ -12,30 +14,12 @@ using shelf::quantization::codec::e4m3_encode_u8;
 
 namespace {
 
-int g_passed = 0;
-int g_failed = 0;
-
-void check(bool cond, const char* msg) {
-    if (cond) {
-        g_passed++;
-        std::printf("PASS: %s\n", msg);
-    } else {
-        g_failed++;
-        std::printf("FAIL: %s\n", msg);
-    }
-}
+shelf_test::TestContext context;
 
 uint16_t f32_to_bf16_bits(float f) {
     uint32_t ui;
     std::memcpy(&ui, &f, 4);
     return static_cast<uint16_t>((ui + 0x8000u) >> 16);
-}
-
-float bf16_bits_to_f32(uint16_t bits) {
-    uint32_t ui = static_cast<uint32_t>(bits) << 16;
-    float f;
-    std::memcpy(&f, &ui, 4);
-    return f;
 }
 
 struct QuantResult {
@@ -54,7 +38,7 @@ QuantResult quantize_rows(const std::vector<uint16_t>& in, uint32_t rows, uint32
             const uint32_t i1 = (i0 + 128u < k) ? i0 + 128u : k;
             float peak = 0.f;
             for (uint32_t i = i0; i < i1; ++i) {
-                const float v = bf16_bits_to_f32(in[static_cast<size_t>(m) * k + i]);
+                const float v = shelf_test::bf16_to_f32(in[static_cast<size_t>(m) * k + i]);
                 if (std::isfinite(v)) {
                     const float a = std::fabs(v);
                     if (a > peak) peak = a;
@@ -64,7 +48,7 @@ QuantResult quantize_rows(const std::vector<uint16_t>& in, uint32_t rows, uint32
             const float inv = scale > 0.f ? 1.0f / scale : 0.f;
             r.scales[static_cast<size_t>(m) * groups + g] = scale;
             for (uint32_t i = i0; i < i1; ++i) {
-                const float x = bf16_bits_to_f32(in[static_cast<size_t>(m) * k + i]);
+                const float x = shelf_test::bf16_to_f32(in[static_cast<size_t>(m) * k + i]);
                 const float v = std::isfinite(x) ? x : 0.f;
                 r.codes[static_cast<size_t>(m) * k + i] =
                     scale > 0.f ? e4m3_encode_u8(v * inv) : 0u;
@@ -128,8 +112,8 @@ Sensitivity measure(uint32_t rows, uint32_t k, float eps, uint32_t seed) {
     std::vector<float> in1(x1.size());
     std::vector<float> in2(x1.size());
     for (std::size_t i = 0; i < x1.size(); ++i) {
-        in1[i] = bf16_bits_to_f32(x1[i]);
-        in2[i] = bf16_bits_to_f32(x2[i]);
+        in1[i] = shelf_test::bf16_to_f32(x1[i]);
+        in2[i] = shelf_test::bf16_to_f32(x2[i]);
     }
 
     const QuantResult q1 = quantize_rows(x1, rows, k);
@@ -198,17 +182,16 @@ int main() {
     char msg[128];
     std::snprintf(msg, sizeof(msg),
                   "small perturbation amplified above input (worst %.2fx)", worst_amp);
-    check(amp_above_one, msg);
+    context.check(amp_above_one, msg);
     std::snprintf(msg, sizeof(msg),
                   "amplification decreases as perturbation grows (%.2fx -> %.2fx)",
                   first_amp, last_amp);
-    check(amp_monotone && first_amp > last_amp, msg);
+    context.check(amp_monotone && first_amp > last_amp, msg);
 
     const Sensitivity tiny = measure(16u, 5120u, 0.0005f, 99u);
     std::printf("tiny eps=0.0005: input_rel=%.4e dequant_rel=%.4e codes_changed=%.4f\n",
                 tiny.input_rel, tiny.dequant_rel, tiny.codes_changed_ratio);
-    check(tiny.dequant_rel < 0.05, "tiny perturbation stays within e4m3 step scale");
+    context.check(tiny.dequant_rel < 0.05, "tiny perturbation stays within e4m3 step scale");
 
-    std::printf("Results: %d passed, %d failed\n", g_passed, g_failed);
-    return g_failed > 0 ? 1 : 0;
+    return context.finish("test_activation_quantize_sensitivity");
 }

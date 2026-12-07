@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/kernels/optimized/gdn/conv1d.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/core/gpu/cleanup.h>
@@ -31,14 +33,6 @@ uint32_t h32(uint64_t x) {
 }
 
 int32_t rng1k(uint64_t x) { return (int32_t)(h32(x) % 2001u) - 1000; }
-
-uint16_t bf16_bits(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7fffu + lsb;
-    return (uint16_t)(u >> 16);
-}
 
 struct Req {
     uint32_t slot;
@@ -108,11 +102,11 @@ bool run_case(const Case& c) {
     std::vector<uint16_t> h_w((size_t)conv_dim * 4u);
     std::vector<uint16_t> h_in((size_t)rows * in_stride);
     std::vector<uint16_t> h_state(state_total);
-    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = bf16_bits(rng1k(c.seed * 3u + i) / 1000.0f);
+    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = shelf_test::f32_to_bf16_rne(rng1k(c.seed * 3u + i) / 1000.0f);
     for (uint32_t r = 0; r < rows; ++r)
         for (uint32_t ch = 0; ch < conv_dim; ++ch)
-            h_in[(size_t)r * in_stride + ch] = bf16_bits(rng1k(c.seed * 7u + (uint64_t)r * 131u + ch) / 1000.0f);
-    for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = bf16_bits(rng1k(c.seed * 11u + i) / 512.0f);
+            h_in[(size_t)r * in_stride + ch] = shelf_test::f32_to_bf16_rne(rng1k(c.seed * 7u + (uint64_t)r * 131u + ch) / 1000.0f);
+    for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = shelf_test::f32_to_bf16_rne(rng1k(c.seed * 11u + i) / 512.0f);
 
     if (hipMemcpy(buf.weight, h_w.data(), h_w.size() * 2, hipMemcpyHostToDevice) != hipSuccess) return false;
     if (hipMemcpy(buf.input, h_in.data(), h_in.size() * 2, hipMemcpyHostToDevice) != hipSuccess) return false;
@@ -294,13 +288,6 @@ bool run_case(const Case& c) {
     return pass;
 }
 
-float bf16_to_f32_host(uint16_t b) {
-    uint32_t u = static_cast<uint32_t>(b) << 16u;
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
 bool run_fused_silu_qk_case(const char* name, uint32_t conv_dim, uint32_t qk_dim,
                             uint32_t state_index, uint32_t num_gdn_states, uint32_t max_sequences,
                             const std::vector<Req>& reqs, uint32_t rows, uint32_t seed) {
@@ -317,9 +304,9 @@ bool run_fused_silu_qk_case(const char* name, uint32_t conv_dim, uint32_t qk_dim
     std::vector<uint16_t> h_w(static_cast<size_t>(conv_dim) * 4u);
     std::vector<uint16_t> h_in(static_cast<size_t>(rows) * conv_dim);
     std::vector<uint16_t> h_state(state_total);
-    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = bf16_bits(rng1k(seed * 3u + i) / 1000.0f);
-    for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = bf16_bits(rng1k(seed * 7u + i) / 1000.0f);
-    for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = bf16_bits(rng1k(seed * 11u + i) / 512.0f);
+    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 3u + i) / 1000.0f);
+    for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 7u + i) / 1000.0f);
+    for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 11u + i) / 512.0f);
 
     std::vector<float> ref_q(static_cast<size_t>(rows) * qk_dim, 0.0f);
     std::vector<float> ref_k(static_cast<size_t>(rows) * qk_dim, 0.0f);
@@ -331,29 +318,29 @@ bool run_fused_silu_qk_case(const char* name, uint32_t conv_dim, uint32_t qk_dim
                           static_cast<size_t>(state_index) * layer_stride;
         std::vector<float> s0(conv_dim), s1(conv_dim), s2(conv_dim);
         for (uint32_t ch = 0; ch < conv_dim; ++ch) {
-            s0[ch] = bf16_to_f32_host(ref_state[sb + ch]);
-            s1[ch] = bf16_to_f32_host(ref_state[sb + hist_stride + ch]);
-            s2[ch] = bf16_to_f32_host(ref_state[sb + 2u * hist_stride + ch]);
+            s0[ch] = shelf_test::bf16_to_f32(ref_state[sb + ch]);
+            s1[ch] = shelf_test::bf16_to_f32(ref_state[sb + hist_stride + ch]);
+            s2[ch] = shelf_test::bf16_to_f32(ref_state[sb + 2u * hist_stride + ch]);
         }
         std::vector<uint16_t> row_bf(conv_dim);
         for (uint32_t t = 0; t < rq.row_count; ++t) {
             const uint32_t row = rq.row_begin + t;
             for (uint32_t ch = 0; ch < conv_dim; ++ch) {
-                const float x = bf16_to_f32_host(h_in[static_cast<size_t>(row) * conv_dim + ch]);
-                const float w0 = bf16_to_f32_host(h_w[static_cast<size_t>(ch) * 4u + 0u]);
-                const float w1 = bf16_to_f32_host(h_w[static_cast<size_t>(ch) * 4u + 1u]);
-                const float w2 = bf16_to_f32_host(h_w[static_cast<size_t>(ch) * 4u + 2u]);
-                const float w3 = bf16_to_f32_host(h_w[static_cast<size_t>(ch) * 4u + 3u]);
+                const float x = shelf_test::bf16_to_f32(h_in[static_cast<size_t>(row) * conv_dim + ch]);
+                const float w0 = shelf_test::bf16_to_f32(h_w[static_cast<size_t>(ch) * 4u + 0u]);
+                const float w1 = shelf_test::bf16_to_f32(h_w[static_cast<size_t>(ch) * 4u + 1u]);
+                const float w2 = shelf_test::bf16_to_f32(h_w[static_cast<size_t>(ch) * 4u + 2u]);
+                const float w3 = shelf_test::bf16_to_f32(h_w[static_cast<size_t>(ch) * 4u + 3u]);
                 const float y = w0 * s0[ch] + w1 * s1[ch] + w2 * s2[ch] + w3 * x;
                 s0[ch] = s1[ch]; s1[ch] = s2[ch]; s2[ch] = x;
                 const float a = y / (1.0f + std::exp(-y));
-                row_bf[ch] = bf16_bits(a);
+                row_bf[ch] = shelf_test::f32_to_bf16_rne(a);
             }
             for (uint32_t h = 0; h < qk_dim / 128u; ++h) {
                 float sq = 0.0f, sk = 0.0f;
                 for (uint32_t i = 0; i < 128u; ++i) {
-                    const float fq = bf16_to_f32_host(row_bf[h * 128u + i]);
-                    const float fk = bf16_to_f32_host(row_bf[qk_dim + h * 128u + i]);
+                    const float fq = shelf_test::bf16_to_f32(row_bf[h * 128u + i]);
+                    const float fk = shelf_test::bf16_to_f32(row_bf[qk_dim + h * 128u + i]);
                     sq += fq * fq;
                     sk += fk * fk;
                 }
@@ -361,9 +348,9 @@ bool run_fused_silu_qk_case(const char* name, uint32_t conv_dim, uint32_t qk_dim
                 const float ik = 1.0f / std::sqrt(sk + k_eps);
                 for (uint32_t i = 0; i < 128u; ++i) {
                     ref_q[static_cast<size_t>(row) * qk_dim + h * 128u + i] =
-                        (bf16_to_f32_host(row_bf[h * 128u + i]) * iq) * q_scale;
+                        (shelf_test::bf16_to_f32(row_bf[h * 128u + i]) * iq) * q_scale;
                     ref_k[static_cast<size_t>(row) * qk_dim + h * 128u + i] =
-                        bf16_to_f32_host(row_bf[qk_dim + h * 128u + i]) * ik;
+                        shelf_test::bf16_to_f32(row_bf[qk_dim + h * 128u + i]) * ik;
                 }
             }
             for (uint32_t c = 0; c < v_dim; ++c) {
@@ -371,9 +358,9 @@ bool run_fused_silu_qk_case(const char* name, uint32_t conv_dim, uint32_t qk_dim
             }
         }
         for (uint32_t ch = 0; ch < conv_dim; ++ch) {
-            ref_state[sb + ch] = bf16_bits(s0[ch]);
-            ref_state[sb + hist_stride + ch] = bf16_bits(s1[ch]);
-            ref_state[sb + 2u * hist_stride + ch] = bf16_bits(s2[ch]);
+            ref_state[sb + ch] = shelf_test::f32_to_bf16_rne(s0[ch]);
+            ref_state[sb + hist_stride + ch] = shelf_test::f32_to_bf16_rne(s1[ch]);
+            ref_state[sb + 2u * hist_stride + ch] = shelf_test::f32_to_bf16_rne(s2[ch]);
         }
     }
 

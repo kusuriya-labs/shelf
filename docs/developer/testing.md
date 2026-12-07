@@ -78,6 +78,18 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 R&D Gate / 診断用 test は旧 `tests/rnd` に置いていたが削除済みである。
 経緯は Git history を参照する。
 
+### 複数のファイルで構成するテスト
+
+Qwen4 megakernel、重みの読み込み、Inkling2、EXL3 線形演算、アーキテクチャ境界のテストは、
+既存の実行ファイルごとにケースの呼び出し順をエントリーポイントで管理する。
+各ケースと合成データの生成は、隣接するディレクトリの翻訳単位に置く。
+CPU と GPU のホスト側で判定を集計するには `shelf_test::TestContext` を使う。
+`compare_f32` で誤差を検査する場合は、非有限値の個数も確認する。
+
+埋め込み量子化の `test_quantize_embed.py` は、量子化と読み込みの検査に加え、
+公開先と権限、書き込み失敗時の復元を検査する。単体実行と pytest はどちらも
+`TestQuantizeEmbed` の全ケースを収集する。
+
 ### 依存パッケージを使う Python テスト
 
 `SHELF_BUILD_OPTIONAL_TESTS=ON` で量子化、XGrammar、Hy4 の Python テストを登録する。

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "support/test_harness.h"
+
 #include <shelf/models/inkling2/reference.h>
 #include <shelf/models/inkling2/checkpoint.h>
 
@@ -26,7 +28,7 @@ T require(shelf::Result<T> result) {
 }
 
 inline float decode(shelf::bf16_t x) {
-    return std::bit_cast<float>(std::uint32_t(x.data) << 16);
+    return shelf_test::bf16_to_f32(x.data);
 }
 
 inline float rounded(float x) { return decode({shelf::f32_to_bf16_rne(x)}); }

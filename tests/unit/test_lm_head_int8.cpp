@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
@@ -13,23 +15,8 @@
 
 namespace {
 
-int failures = 0;
-
-void check(bool condition, const char* what) {
-    if (!condition) {
-        std::fprintf(stderr, "FAIL: %s\n", what);
-        ++failures;
-    } else {
-        std::fprintf(stderr, "ok: %s\n", what);
-    }
-}
-
-float bf16_to_float(std::uint16_t bits) {
-    const std::uint32_t wide = static_cast<std::uint32_t>(bits) << 16u;
-    float value = 0.0f;
-    std::memcpy(&value, &wide, sizeof(value));
-    return value;
-}
+shelf_test::TestContext context;
+using shelf_test::bf16_to_f32;
 
 float int8_to_float(std::uint8_t bits) {
     return static_cast<float>(static_cast<std::int8_t>(bits));
@@ -70,43 +57,43 @@ int main() {
     const std::uint32_t hidden_stride = kK + 64u;
     const std::uint32_t logits_stride = kVocab + 96u;
 
-    check(hipMalloc(&d_weight, weight.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc weight");
-    check(hipMalloc(&d_hidden, hidden.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc hidden");
-    check(hipMalloc(&d_hidden_strided,
+    context.check(hipMalloc(&d_weight, weight.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc weight");
+    context.check(hipMalloc(&d_hidden, hidden.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc hidden");
+    context.check(hipMalloc(&d_hidden_strided,
                     static_cast<std::size_t>(kRows) * hidden_stride * sizeof(shelf::bf16_t)) ==
               hipSuccess,
           "malloc hidden strided");
-    check(hipMalloc(&d_codes, static_cast<std::size_t>(kVocab) * kK) == hipSuccess, "malloc codes");
-    check(hipMalloc(&d_scales, static_cast<std::size_t>(kVocab) * (kK / 32u) *
+    context.check(hipMalloc(&d_codes, static_cast<std::size_t>(kVocab) * kK) == hipSuccess, "malloc codes");
+    context.check(hipMalloc(&d_scales, static_cast<std::size_t>(kVocab) * (kK / 32u) *
                                    sizeof(shelf::fp16_t)) == hipSuccess,
           "malloc scales");
-    check(hipMalloc(&d_logits, static_cast<std::size_t>(kRows) * logits_stride * sizeof(float)) ==
+    context.check(hipMalloc(&d_logits, static_cast<std::size_t>(kRows) * logits_stride * sizeof(float)) ==
               hipSuccess,
           "malloc logits");
-    if (failures != 0) return 1;
+    if (context.failed != 0) return 1;
 
-    check(hipMemcpy(d_weight, weight.data(), weight.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(d_weight, weight.data(), weight.size() * sizeof(shelf::bf16_t),
                     hipMemcpyHostToDevice) == hipSuccess,
           "copy weight");
     for (std::uint32_t r = 0; r < kRows; ++r) {
-        check(hipMemset(d_hidden_strided + static_cast<std::size_t>(r) * hidden_stride, 0,
+        context.check(hipMemset(d_hidden_strided + static_cast<std::size_t>(r) * hidden_stride, 0,
                         hidden_stride * sizeof(shelf::bf16_t)) == hipSuccess,
               "clear hidden row");
-        check(hipMemcpy(d_hidden_strided + static_cast<std::size_t>(r) * hidden_stride,
+        context.check(hipMemcpy(d_hidden_strided + static_cast<std::size_t>(r) * hidden_stride,
                         hidden.data() + static_cast<std::size_t>(r) * kK,
                         kK * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess,
               "copy hidden row");
     }
 
-    check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
+    context.check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
               d_weight, kK, d_codes, d_scales, kVocab, kK, nullptr) == hipSuccess,
           "quantize");
 
     std::vector<std::uint8_t> codes(static_cast<std::size_t>(kVocab) * kK);
     std::vector<shelf::fp16_t> scales(static_cast<std::size_t>(kVocab) * (kK / 32u));
-    check(hipMemcpy(codes.data(), d_codes, codes.size(), hipMemcpyDeviceToHost) == hipSuccess,
+    context.check(hipMemcpy(codes.data(), d_codes, codes.size(), hipMemcpyDeviceToHost) == hipSuccess,
           "copy back codes");
-    check(hipMemcpy(scales.data(), d_scales, scales.size() * sizeof(shelf::fp16_t),
+    context.check(hipMemcpy(scales.data(), d_scales, scales.size() * sizeof(shelf::fp16_t),
                     hipMemcpyDeviceToHost) == hipSuccess,
           "copy back scales");
 
@@ -126,7 +113,7 @@ int main() {
             for (std::uint32_t i = 0; i < 32u; ++i) {
                 const std::uint32_t index = block * 32u + i;
                 const float original =
-                    bf16_to_float(weight[static_cast<std::size_t>(v) * kK + index].data);
+                    bf16_to_f32(weight[static_cast<std::size_t>(v) * kK + index].data);
                 const float dequant = int8_to_float(code_row[index]) * scale;
                 block_amax = std::fmax(block_amax, std::fabs(original));
                 worst_scale = std::fmax(worst_scale, std::fabs(dequant - original));
@@ -135,11 +122,11 @@ int main() {
             }
             if (block_amax > 0.0f &&
                 std::fabs(scale * 127.0f - block_amax) > block_amax * 1e-2f) {
-                check(false, "block scale matches the block maximum");
+                context.check(false, "block scale matches the block maximum");
                 block_amax = -1.0f;
             }
             if (block_amax > 0.0f && worst_scale > block_amax * 0.0625f + 1.0e-6f) {
-                check(false, "quantization error stays inside the E4M3 step");
+                context.check(false, "quantization error stays inside the E4M3 step");
                 block_amax = -1.0f;
             }
             (void)block_amax;
@@ -150,7 +137,7 @@ int main() {
             double fp8_sum = 0.0;
             double bf16_sum = 0.0;
             for (std::uint32_t i = 0; i < kK; ++i) {
-                const double h = bf16_to_float(hidden_row[i].data);
+                const double h = bf16_to_f32(hidden_row[i].data);
                 fp8_sum += static_cast<double>(dequant_row[i]) * h;
                 bf16_sum += static_cast<double>(weight_row[i]) * h;
             }
@@ -163,16 +150,16 @@ int main() {
 
     std::vector<float> logits(static_cast<std::size_t>(kRows) * logits_stride);
     auto run_and_compare = [&](std::uint32_t rows, std::uint32_t vocab, const char* tag) {
-        check(hipMemset(d_logits, 0,
+        context.check(hipMemset(d_logits, 0,
                         static_cast<std::size_t>(kRows) * logits_stride * sizeof(float)) ==
                   hipSuccess,
               "clear logits");
-        check(shelf::kernel::launch_lm_head_int8_w32(
+        context.check(shelf::kernel::launch_lm_head_int8_w32(
                   d_hidden_strided, hidden_stride, d_codes, d_scales, d_logits, logits_stride,
                   rows, vocab, kK, nullptr) == hipSuccess,
               "lm head");
-        check(hipDeviceSynchronize() == hipSuccess, "sync");
-        check(hipMemcpy(logits.data(), d_logits, logits.size() * sizeof(float),
+        context.check(hipDeviceSynchronize() == hipSuccess, "sync");
+        context.check(hipMemcpy(logits.data(), d_logits, logits.size() * sizeof(float),
                         hipMemcpyDeviceToHost) == hipSuccess,
               "copy back logits");
 
@@ -211,10 +198,10 @@ int main() {
                 ++argmax_ties;
             }
         }
-        check(worst < 2.0e-2f, (std::string(tag) + ": logits match the dequantized reference").c_str());
-        check(argmax_matches + argmax_ties == rows,
+        context.check(worst < 2.0e-2f, (std::string(tag) + ": logits match the dequantized reference").c_str());
+        context.check(argmax_matches + argmax_ties == rows,
               (std::string(tag) + ": int8 keeps the bf16 argmax inside the error").c_str());
-        check(bf16_worst < reference_magnitude * 0.05f,
+        context.check(bf16_worst < reference_magnitude * 0.05f,
               (std::string(tag) + ": int8 logits stay within 5% of bf16").c_str());
         if (vocab < kVocab) {
             bool tail_ok = true;
@@ -222,7 +209,7 @@ int main() {
                 for (std::uint32_t v = vocab; v < kVocab; ++v)
                     if (logits[static_cast<std::size_t>(r) * logits_stride + v] != 0.0f)
                         tail_ok = false;
-            check(tail_ok,
+            context.check(tail_ok,
                   (std::string(tag) + ": rows past the vocabulary are untouched").c_str());
         }
         std::fprintf(stderr,
@@ -244,18 +231,18 @@ int main() {
         // 端数 rows でも先頭行が変わらないことを、既存の重みで確かめる。
         std::vector<float> gemv_logits(static_cast<std::size_t>(kRows) * logits_stride);
         std::vector<float> wmma_logits(static_cast<std::size_t>(kRows) * logits_stride);
-        check(shelf::kernel::launch_lm_head_int8_w32(
+        context.check(shelf::kernel::launch_lm_head_int8_w32(
                   d_hidden_strided, hidden_stride, d_codes, d_scales, d_logits, logits_stride,
                   4u, kVocab, kK, nullptr) == hipSuccess,
               "boundary gemv");
-        check(hipMemcpy(gemv_logits.data(), d_logits, gemv_logits.size() * sizeof(float),
+        context.check(hipMemcpy(gemv_logits.data(), d_logits, gemv_logits.size() * sizeof(float),
                         hipMemcpyDeviceToHost) == hipSuccess,
               "boundary gemv copy");
-        check(shelf::kernel::launch_lm_head_int8_w32(
+        context.check(shelf::kernel::launch_lm_head_int8_w32(
                   d_hidden_strided, hidden_stride, d_codes, d_scales, d_logits, logits_stride,
                   5u, kVocab, kK, nullptr) == hipSuccess,
               "boundary wmma");
-        check(hipMemcpy(wmma_logits.data(), d_logits, wmma_logits.size() * sizeof(float),
+        context.check(hipMemcpy(wmma_logits.data(), d_logits, wmma_logits.size() * sizeof(float),
                         hipMemcpyDeviceToHost) == hipSuccess,
               "boundary wmma copy");
         float boundary_worst = 0.0f;
@@ -265,11 +252,11 @@ int main() {
                 boundary_worst = std::fmax(
                     boundary_worst, std::fabs(gemv_logits[at] - wmma_logits[at]));
             }
-        check(boundary_worst < reference_magnitude * 1e-3f,
+        context.check(boundary_worst < reference_magnitude * 1e-3f,
               "gemv and wmma agree on the shared rows");
         std::fprintf(stderr, "gemv/wmma boundary worst diff %.6f\n", boundary_worst);
 
-        check(shelf::kernel::launch_lm_head_int8_w32(
+        context.check(shelf::kernel::launch_lm_head_int8_w32(
                   d_hidden_strided, hidden_stride, d_codes, d_scales, d_logits, logits_stride,
                   17u, kVocab, kK, nullptr) == hipErrorInvalidValue,
               "rows above the tile are rejected");
@@ -292,36 +279,36 @@ int main() {
         std::uint8_t* d_tc = nullptr;
         shelf::fp16_t* d_ts = nullptr;
         float* d_tl = nullptr;
-        check(hipMalloc(&d_tw, tw.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc tail w");
-        check(hipMalloc(&d_th, th.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc tail h");
-        check(hipMalloc(&d_tc, tw.size()) == hipSuccess, "malloc tail codes");
-        check(hipMalloc(&d_ts, kTailVocab * (kTailK / 32u) * sizeof(shelf::fp16_t)) == hipSuccess,
+        context.check(hipMalloc(&d_tw, tw.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc tail w");
+        context.check(hipMalloc(&d_th, th.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc tail h");
+        context.check(hipMalloc(&d_tc, tw.size()) == hipSuccess, "malloc tail codes");
+        context.check(hipMalloc(&d_ts, kTailVocab * (kTailK / 32u) * sizeof(shelf::fp16_t)) == hipSuccess,
               "malloc tail scales");
-        check(hipMalloc(&d_tl, static_cast<std::size_t>(kTailRows) * kTailVocab * sizeof(float)) ==
+        context.check(hipMalloc(&d_tl, static_cast<std::size_t>(kTailRows) * kTailVocab * sizeof(float)) ==
                   hipSuccess,
               "malloc tail logits");
-        check(hipMemcpy(d_tw, tw.data(), tw.size() * sizeof(shelf::bf16_t),
+        context.check(hipMemcpy(d_tw, tw.data(), tw.size() * sizeof(shelf::bf16_t),
                         hipMemcpyHostToDevice) == hipSuccess, "copy tail w");
-        check(hipMemcpy(d_th, th.data(), th.size() * sizeof(shelf::bf16_t),
+        context.check(hipMemcpy(d_th, th.data(), th.size() * sizeof(shelf::bf16_t),
                         hipMemcpyHostToDevice) == hipSuccess, "copy tail h");
-        check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
+        context.check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
                   d_tw, kTailK, d_tc, d_ts, kTailVocab, kTailK, nullptr) == hipSuccess,
               "quantize tail");
         std::vector<std::uint8_t> tc(tw.size());
         std::vector<shelf::fp16_t> ts(kTailVocab * (kTailK / 32u));
-        check(hipMemcpy(tc.data(), d_tc, tc.size(), hipMemcpyDeviceToHost) == hipSuccess,
+        context.check(hipMemcpy(tc.data(), d_tc, tc.size(), hipMemcpyDeviceToHost) == hipSuccess,
               "copy tail codes");
-        check(hipMemcpy(ts.data(), d_ts, ts.size() * sizeof(shelf::fp16_t),
+        context.check(hipMemcpy(ts.data(), d_ts, ts.size() * sizeof(shelf::fp16_t),
                         hipMemcpyDeviceToHost) == hipSuccess,
               "copy tail scales");
         std::vector<float> tl(static_cast<std::size_t>(kTailRows) * kTailVocab);
         if (shelf::kernel::launch_lm_head_int8_w32(
                 d_th, kTailK, d_tc, d_ts, d_tl, kTailVocab, kTailRows, kTailVocab, kTailK,
                 nullptr) != hipSuccess) {
-            check(false, "tail lm head launch");
+            context.check(false, "tail lm head launch");
         } else if (hipMemcpy(tl.data(), d_tl, tl.size() * sizeof(float),
                              hipMemcpyDeviceToHost) != hipSuccess) {
-            check(false, "tail logits copy");
+            context.check(false, "tail logits copy");
         } else {
             float tail_worst = 0.0f;
             for (std::uint32_t r = 0; r < kTailRows; ++r)
@@ -333,7 +320,7 @@ int main() {
                         const float scale = shelf::fp16_to_f32(
                             ts[static_cast<std::size_t>(v) * (kTailK / 32u) + i / 32u]);
                         want += static_cast<double>(int8_to_float(code) * scale) *
-                                bf16_to_float(
+                                bf16_to_f32(
                                     th[static_cast<std::size_t>(r) * kTailK + i].data);
                     }
                     tail_worst = std::fmax(
@@ -342,7 +329,7 @@ int main() {
                             std::fabs(static_cast<double>(
                                 tl[static_cast<std::size_t>(r) * kTailVocab + v]) - want)));
                 }
-            check(tail_worst < 5.0e-2f, "gemv fallback matches the dequantized reference");
+            context.check(tail_worst < 5.0e-2f, "gemv fallback matches the dequantized reference");
             std::fprintf(stderr, "gemv fallback worst diff %.6f\n", tail_worst);
         }
         shelf::gpu::discard_cleanup_result(hipFree(d_tw));
@@ -369,22 +356,22 @@ int main() {
         shelf::bf16_t* d_tiny = nullptr;
         std::uint8_t* d_tiny_codes = nullptr;
         shelf::fp16_t* d_tiny_scales = nullptr;
-        check(hipMalloc(&d_tiny, tiny.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc tiny");
-        check(hipMalloc(&d_tiny_codes, tiny.size()) == hipSuccess, "malloc tiny codes");
-        check(hipMalloc(&d_tiny_scales, kTinyRows * sizeof(shelf::fp16_t)) == hipSuccess,
+        context.check(hipMalloc(&d_tiny, tiny.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc tiny");
+        context.check(hipMalloc(&d_tiny_codes, tiny.size()) == hipSuccess, "malloc tiny codes");
+        context.check(hipMalloc(&d_tiny_scales, kTinyRows * sizeof(shelf::fp16_t)) == hipSuccess,
               "malloc tiny scales");
-        check(hipMemcpy(d_tiny, tiny.data(), tiny.size() * sizeof(shelf::bf16_t),
+        context.check(hipMemcpy(d_tiny, tiny.data(), tiny.size() * sizeof(shelf::bf16_t),
                         hipMemcpyHostToDevice) == hipSuccess, "copy tiny");
-        check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
+        context.check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
                   d_tiny, kTinyK, d_tiny_codes, d_tiny_scales, kTinyRows, kTinyK,
                   nullptr) == hipSuccess,
               "quantize tiny");
         std::vector<shelf::fp16_t> tiny_scales(kTinyRows);
         std::vector<std::uint8_t> tiny_codes(tiny.size());
-        check(hipMemcpy(tiny_scales.data(), d_tiny_scales,
+        context.check(hipMemcpy(tiny_scales.data(), d_tiny_scales,
                         kTinyRows * sizeof(shelf::fp16_t), hipMemcpyDeviceToHost) == hipSuccess,
               "copy tiny scales");
-        check(hipMemcpy(tiny_codes.data(), d_tiny_codes, tiny.size(),
+        context.check(hipMemcpy(tiny_codes.data(), d_tiny_codes, tiny.size(),
                         hipMemcpyDeviceToHost) == hipSuccess,
               "copy tiny codes");
         bool scales_ok = true;
@@ -395,16 +382,16 @@ int main() {
             for (std::uint32_t i = 0; i < kTinyK; ++i)
                 block_amax = std::fmax(
                     block_amax,
-                    std::fabs(bf16_to_float(
+                    std::fabs(bf16_to_f32(
                         tiny[static_cast<std::size_t>(r) * kTinyK + i].data)));
             const float bound = scale * 0.5f + block_amax * 1.0e-3f + 1.0e-9f;
             for (std::uint32_t i = 0; i < kTinyK; ++i) {
-                const float original = bf16_to_float(tiny[static_cast<std::size_t>(r) * kTinyK + i].data);
+                const float original = bf16_to_f32(tiny[static_cast<std::size_t>(r) * kTinyK + i].data);
                 const float dequant = int8_to_float(tiny_codes[static_cast<std::size_t>(r) * kTinyK + i]) * scale;
                 if (std::fabs(dequant - original) > bound && original != 0.0f) scales_ok = false;
             }
         }
-        check(scales_ok, "subnormal scales stay positive and representable");
+        context.check(scales_ok, "subnormal scales stay positive and representable");
         shelf::gpu::discard_cleanup_result(hipFree(d_tiny));
         shelf::gpu::discard_cleanup_result(hipFree(d_tiny_codes));
         shelf::gpu::discard_cleanup_result(hipFree(d_tiny_scales));
@@ -433,26 +420,26 @@ int main() {
         shelf::bf16_t* d_special = nullptr;
         std::uint8_t* d_special_codes = nullptr;
         shelf::fp16_t* d_special_scales = nullptr;
-        check(hipMalloc(&d_special, kSpecials * sizeof(shelf::bf16_t)) == hipSuccess,
+        context.check(hipMalloc(&d_special, kSpecials * sizeof(shelf::bf16_t)) == hipSuccess,
               "malloc special");
-        check(hipMalloc(&d_special_codes, kSpecials) == hipSuccess, "malloc special codes");
-        check(hipMalloc(&d_special_scales, sizeof(shelf::fp16_t)) == hipSuccess,
+        context.check(hipMalloc(&d_special_codes, kSpecials) == hipSuccess, "malloc special codes");
+        context.check(hipMalloc(&d_special_scales, sizeof(shelf::fp16_t)) == hipSuccess,
               "malloc special scale");
-        check(hipMemcpy(d_special, special.data(), kSpecials * sizeof(shelf::bf16_t),
+        context.check(hipMemcpy(d_special, special.data(), kSpecials * sizeof(shelf::bf16_t),
                         hipMemcpyHostToDevice) == hipSuccess, "copy special");
-        check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
+        context.check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
                   d_special, kSpecials, d_special_codes, d_special_scales, 1u, kSpecials,
                   nullptr) == hipSuccess,
               "quantize special");
         std::uint8_t got_codes[kSpecials] = {};
         shelf::fp16_t got_scale{};
-        check(hipMemcpy(got_codes, d_special_codes, kSpecials, hipMemcpyDeviceToHost) ==
+        context.check(hipMemcpy(got_codes, d_special_codes, kSpecials, hipMemcpyDeviceToHost) ==
                   hipSuccess,
               "copy special codes");
-        check(hipMemcpy(&got_scale, d_special_scales, sizeof(got_scale), hipMemcpyDeviceToHost) ==
+        context.check(hipMemcpy(&got_scale, d_special_scales, sizeof(got_scale), hipMemcpyDeviceToHost) ==
                   hipSuccess,
               "copy special scale");
-        check(std::fabs(shelf::fp16_to_f32(got_scale) - unit) < 1e-9f,
+        context.check(std::fabs(shelf::fp16_to_f32(got_scale) - unit) < 1e-9f,
               "special block stores the power of two scale");
         bool codes_ok = true;
         for (std::uint32_t i = 0; i < kSpecials; ++i) {
@@ -462,7 +449,7 @@ int main() {
                 codes_ok = false;
             }
         }
-        check(codes_ok, "int8 codes round half to even");
+        context.check(codes_ok, "int8 codes round half to even");
         shelf::gpu::discard_cleanup_result(hipFree(d_special));
         shelf::gpu::discard_cleanup_result(hipFree(d_special_codes));
         shelf::gpu::discard_cleanup_result(hipFree(d_special_scales));
@@ -475,8 +462,8 @@ int main() {
     shelf::gpu::discard_cleanup_result(hipFree(d_scales));
     shelf::gpu::discard_cleanup_result(hipFree(d_logits));
 
-    if (failures != 0) {
-        std::fprintf(stderr, "lm head int8: %d failures\n", failures);
+    if (context.failed != 0) {
+        std::fprintf(stderr, "lm head int8: %d failures\n", context.failed);
         return 1;
     }
     std::fprintf(stderr, "lm head int8: 0 failures\n");

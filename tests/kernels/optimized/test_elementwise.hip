@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/fused/silu_scale.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
@@ -32,14 +34,6 @@ uint32_t h32(uint64_t x) {
 }
 
 int32_t rng1k(uint64_t x) { return (int32_t)(h32(x) % 2001u) - 1000; }
-
-uint16_t bf16_bits(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7fffu + lsb;
-    return (uint16_t)(u >> 16);
-}
 
 struct Buf {
     void* dev = nullptr;
@@ -241,7 +235,7 @@ bool run_case(const Case& c, size_t* mm_out) {
     };
     auto gen_bf16 = [&](uint32_t n, uint32_t tag) {
         std::vector<uint16_t> v(n);
-        for (uint32_t i = 0; i < n; ++i) v[i] = bf16_bits(rng1k(seed * 13u + tag * 100000u + i) / 1000.0f);
+        for (uint32_t i = 0; i < n; ++i) v[i] = shelf_test::f32_to_bf16_rne(rng1k(seed * 13u + tag * 100000u + i) / 1000.0f);
         return v;
     };
 
@@ -429,13 +423,6 @@ bool run_case(const Case& c, size_t* mm_out) {
     return true;
 }
 
-float bf16_float(uint16_t value) {
-    const uint32_t bits = static_cast<uint32_t>(value) << 16u;
-    float out;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
 bool test_offset_rmsnorm() {
     constexpr uint32_t rows = 2u, group = 128u, features = 2u * group;
     Ctx ctx;
@@ -443,8 +430,8 @@ bool test_offset_rmsnorm() {
     if (!ctx.init(rows) || !input.alloc(rows * features * 2u) ||
         !output.alloc(rows * features * 2u) || !weight.alloc(group * 2u)) return false;
     std::vector<uint16_t> x(rows * features), w(group);
-    for (uint32_t i = 0; i < x.size(); ++i) x[i] = bf16_bits(0.25f * (1u + i % 4u));
-    for (uint32_t i = 0; i < group; ++i) w[i] = bf16_bits((static_cast<int>(i % 11u) - 5) / 64.0f);
+    for (uint32_t i = 0; i < x.size(); ++i) x[i] = shelf_test::f32_to_bf16_rne(0.25f * (1u + i % 4u));
+    for (uint32_t i = 0; i < group; ++i) w[i] = shelf_test::f32_to_bf16_rne((static_cast<int>(i % 11u) - 5) / 64.0f);
     if (!input.fill_u16(x) || !weight.fill_u16(w)) return false;
     V vals[2];
     set_val(vals[0], 0, features, features, input.dev, DT::BF16);
@@ -463,9 +450,9 @@ bool test_offset_rmsnorm() {
         if (!output.read_u16(got)) return false;
         const float inv = 1.0f / std::sqrt(0.46875f + b.scalar_a);
         for (uint32_t i = 0; i < x.size(); ++i) {
-            const float normalized = bf16_float(bf16_bits(bf16_float(x[i]) * inv));
-            const float scale = bf16_float(bf16_bits(offset + bf16_float(w[i % group])));
-            if (got[i] != bf16_bits(normalized * scale)) return false;
+            const float normalized = shelf_test::bf16_to_f32(shelf_test::f32_to_bf16_rne(shelf_test::bf16_to_f32(x[i]) * inv));
+            const float scale = shelf_test::bf16_to_f32(shelf_test::f32_to_bf16_rne(offset + shelf_test::bf16_to_f32(w[i % group])));
+            if (got[i] != shelf_test::f32_to_bf16_rne(normalized * scale)) return false;
         }
     }
     return true;
@@ -478,7 +465,7 @@ bool test_scale_bf16_f32() {
     if (!in.alloc(count * 2) || !out.alloc(count * 4)) return false;
     std::vector<uint16_t> values(count);
     for (size_t i = 0; i < count; ++i)
-        values[i] = bf16_bits((static_cast<int>(i % 37) - 18) / 8.f);
+        values[i] = shelf_test::f32_to_bf16_rne((static_cast<int>(i % 37) - 18) / 8.f);
     if (!in.fill_u16(values) || !out.poison()) return false;
     if (::shelf::kernel::launch_scale_bf16_f32(
             static_cast<const ::shelf::bf16_t*>(in.dev), stride,
@@ -502,7 +489,7 @@ bool test_silu_scale_correctness() {
     if (!in.alloc(count * 2) || !out.alloc(count * 2)) return false;
     std::vector<uint16_t> values(count);
     for (size_t i = 0; i < count; ++i)
-        values[i] = bf16_bits((static_cast<int>(i % 61) - 30) / 4.f);
+        values[i] = shelf_test::f32_to_bf16_rne((static_cast<int>(i % 61) - 30) / 4.f);
     if (!in.fill_u16(values) || !out.poison()) return false;
     const float inverse_hc = 0.25f;
     Ctx ctx;
@@ -526,7 +513,7 @@ bool test_silu_scale_correctness() {
         std::memcpy(&x, &bits, 4);
         const float s = x * inverse_hc;
         const float want = s / (1.0f + std::exp(-s));
-        if (got[i] != bf16_bits(want)) return false;
+        if (got[i] != shelf_test::f32_to_bf16_rne(want)) return false;
     }
     return true;
 }
@@ -538,8 +525,8 @@ bool test_mul_bf16() {
     if (!a.alloc(count * 2) || !b.alloc(count * 2) || !out.alloc(count * 2)) return false;
     std::vector<uint16_t> av(count), bv(count), got;
     for (size_t i = 0; i < count; ++i) {
-        av[i] = bf16_bits((static_cast<int>(i % 31) - 15) / 8.f);
-        bv[i] = bf16_bits((static_cast<int>(i % 19) - 9) / 4.f);
+        av[i] = shelf_test::f32_to_bf16_rne((static_cast<int>(i % 31) - 15) / 8.f);
+        bv[i] = shelf_test::f32_to_bf16_rne((static_cast<int>(i % 19) - 9) / 4.f);
     }
     if (!a.fill_u16(av) || !b.fill_u16(bv) || !out.poison()) return false;
     if (::shelf::kernel::launch_mul_bf16(
@@ -551,7 +538,7 @@ bool test_mul_bf16() {
         const size_t i = static_cast<size_t>(r) * stride + c;
         uint32_t aa = static_cast<uint32_t>(av[i]) << 16, bb = static_cast<uint32_t>(bv[i]) << 16;
         float af, bf; std::memcpy(&af, &aa, 4); std::memcpy(&bf, &bb, 4);
-        if (got[i] != bf16_bits(af * bf)) return false;
+        if (got[i] != shelf_test::f32_to_bf16_rne(af * bf)) return false;
     }
     return true;
 }
@@ -565,7 +552,7 @@ bool test_unequal_split() {
         !kv_pair.alloc(rows * 2u * kv * 2u) || !key.alloc(rows * kv * 2u) ||
         !value.alloc(rows * kv * 2u)) return false;
     std::vector<uint16_t> source(rows * total);
-    for (uint32_t i = 0; i < source.size(); ++i) source[i] = bf16_bits((i % 101u) / 32.0f);
+    for (uint32_t i = 0; i < source.size(); ++i) source[i] = shelf_test::f32_to_bf16_rne((i % 101u) / 32.0f);
     if (!input.fill_u16(source)) return false;
     B b{};
     b.kernel_id = ::shelf::runtime::KernelId::SPLIT;
@@ -607,8 +594,8 @@ bool test_rounded_swiglu() {
             !reference.alloc(count * 2) || !fused.alloc(count * 2) || !fallback.alloc(count * 2)) return false;
         std::vector<uint16_t> gate_values(count), up_values(count);
         for (size_t i = 0; i < count; ++i) {
-            gate_values[i] = bf16_bits(rng1k(i + 1000u) / 100.0f);
-            up_values[i] = bf16_bits(rng1k(i + 1000000u) / 100.0f);
+            gate_values[i] = shelf_test::f32_to_bf16_rne(rng1k(i + 1000u) / 100.0f);
+            up_values[i] = shelf_test::f32_to_bf16_rne(rng1k(i + 1000000u) / 100.0f);
         }
         if (!gate.fill_u16(gate_values) || !up.fill_u16(up_values)) return false;
         if (shelf::kernel::launch_silu_bf16(static_cast<const shelf::bf16_t*>(gate.dev), features,

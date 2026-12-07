@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/hyper_connection.h>
@@ -10,29 +12,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <random>
 #include <vector>
 
 namespace {
 
-int failures = 0;
-
-void check(bool condition, const char* what) {
-    if (!condition) {
-        std::fprintf(stderr, "FAIL: %s\n", what);
-        ++failures;
-    } else {
-        std::fprintf(stderr, "ok: %s\n", what);
-    }
-}
-
-float bf16_to_float(std::uint16_t bits) {
-    const std::uint32_t wide = static_cast<std::uint32_t>(bits) << 16u;
-    float value = 0.0f;
-    std::memcpy(&value, &wide, sizeof(value));
-    return value;
-}
+shelf_test::TestContext context;
+using shelf_test::bf16_to_f32;
 
 std::vector<shelf::bf16_t> random_bf16(std::size_t count, std::mt19937& rng) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -62,9 +48,9 @@ int main() {
             float acc = 0.0f;
             for (std::uint32_t h = 0; h < kHc; ++h) {
                 const std::uint32_t offset = row * kWidth + h * kHidden + i;
-                const float g = bf16_to_float(gate[offset].data);
+                const float g = bf16_to_f32(gate[offset].data);
                 const float sigmoid = 1.0f / (1.0f + std::exp(-g));
-                acc += sigmoid * bf16_to_float(normed[offset].data);
+                acc += sigmoid * bf16_to_f32(normed[offset].data);
             }
             want_mix[row * kHidden + i] = acc / static_cast<float>(kHc);
         }
@@ -72,11 +58,11 @@ int main() {
     std::vector<float> want_apply(kRows * kWidth);
     for (std::uint32_t row = 0; row < kRows; ++row) {
         for (std::uint32_t h = 0; h < kHc; ++h) {
-            const float scale = bf16_to_float(injection[row * kHc + h].data);
+            const float scale = bf16_to_f32(injection[row * kHc + h].data);
             for (std::uint32_t i = 0; i < kHidden; ++i) {
                 const std::uint32_t offset = row * kWidth + h * kHidden + i;
-                want_apply[offset] = bf16_to_float(raw[offset].data) +
-                                     bf16_to_float(y[row * kHidden + i].data) * scale;
+                want_apply[offset] = bf16_to_f32(raw[offset].data) +
+                                     bf16_to_f32(y[row * kHidden + i].data) * scale;
             }
         }
     }
@@ -88,29 +74,29 @@ int main() {
     void* d_y = nullptr;
     void* d_injection = nullptr;
     void* d_apply = nullptr;
-    check(hipMalloc(&d_gate, gate.size() * sizeof(shelf::bf16_t)) == hipSuccess,
+    context.check(hipMalloc(&d_gate, gate.size() * sizeof(shelf::bf16_t)) == hipSuccess,
           "hipMalloc gate");
-    check(hipMalloc(&d_normed, normed.size() * sizeof(shelf::bf16_t)) == hipSuccess,
+    context.check(hipMalloc(&d_normed, normed.size() * sizeof(shelf::bf16_t)) == hipSuccess,
           "hipMalloc normed");
-    check(hipMalloc(&d_mix, kRows * kHidden * sizeof(shelf::bf16_t)) == hipSuccess,
+    context.check(hipMalloc(&d_mix, kRows * kHidden * sizeof(shelf::bf16_t)) == hipSuccess,
           "hipMalloc mix");
-    check(hipMalloc(&d_raw, raw.size() * sizeof(shelf::bf16_t)) == hipSuccess,
+    context.check(hipMalloc(&d_raw, raw.size() * sizeof(shelf::bf16_t)) == hipSuccess,
           "hipMalloc raw");
-    check(hipMalloc(&d_y, y.size() * sizeof(shelf::bf16_t)) == hipSuccess, "hipMalloc y");
-    check(hipMalloc(&d_injection, injection.size() * sizeof(shelf::bf16_t)) == hipSuccess,
+    context.check(hipMalloc(&d_y, y.size() * sizeof(shelf::bf16_t)) == hipSuccess, "hipMalloc y");
+    context.check(hipMalloc(&d_injection, injection.size() * sizeof(shelf::bf16_t)) == hipSuccess,
           "hipMalloc injection");
-    check(hipMalloc(&d_apply, kRows * kWidth * sizeof(shelf::bf16_t)) == hipSuccess,
+    context.check(hipMalloc(&d_apply, kRows * kWidth * sizeof(shelf::bf16_t)) == hipSuccess,
           "hipMalloc apply");
 
-    check(hipMemcpy(d_gate, gate.data(), gate.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(d_gate, gate.data(), gate.size() * sizeof(shelf::bf16_t),
                     hipMemcpyHostToDevice) == hipSuccess, "h2d d_gate");
-    check(hipMemcpy(d_normed, normed.data(), normed.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(d_normed, normed.data(), normed.size() * sizeof(shelf::bf16_t),
           hipMemcpyHostToDevice) == hipSuccess, "h2d d_normed");
-    check(hipMemcpy(d_raw, raw.data(), raw.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(d_raw, raw.data(), raw.size() * sizeof(shelf::bf16_t),
                     hipMemcpyHostToDevice) == hipSuccess, "h2d d_raw");
-    check(hipMemcpy(d_y, y.data(), y.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(d_y, y.data(), y.size() * sizeof(shelf::bf16_t),
                     hipMemcpyHostToDevice) == hipSuccess, "h2d d_y");
-    check(hipMemcpy(d_injection, injection.data(), injection.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(d_injection, injection.data(), injection.size() * sizeof(shelf::bf16_t),
           hipMemcpyHostToDevice) == hipSuccess, "h2d d_injection");
 
     shelf::kernel::HyperMixArgs mix_args;
@@ -124,9 +110,9 @@ int main() {
     mix_args.normed_stride = kWidth;
     mix_args.output_stride = kHidden;
     mix_args.sigmoid_gate = 1;
-    check(shelf::kernel::launch_hyper_mix(mix_args, nullptr) == hipSuccess,
+    context.check(shelf::kernel::launch_hyper_mix(mix_args, nullptr) == hipSuccess,
           "hyper mix launch");
-    check(hipDeviceSynchronize() == hipSuccess, "hyper mix sync");
+    context.check(hipDeviceSynchronize() == hipSuccess, "hyper mix sync");
 
     shelf::kernel::HyperApplyArgs apply_args;
     apply_args.raw = d_raw;
@@ -140,37 +126,37 @@ int main() {
     apply_args.y_stride = kHidden;
     apply_args.injection_stride = kHc;
     apply_args.output_stride = kWidth;
-    check(shelf::kernel::launch_hyper_apply(apply_args, nullptr) == hipSuccess,
+    context.check(shelf::kernel::launch_hyper_apply(apply_args, nullptr) == hipSuccess,
           "hyper apply launch");
-    check(hipDeviceSynchronize() == hipSuccess, "hyper apply sync");
+    context.check(hipDeviceSynchronize() == hipSuccess, "hyper apply sync");
 
     std::vector<shelf::bf16_t> got_mix(kRows * kHidden);
     std::vector<shelf::bf16_t> got_apply(kRows * kWidth);
-    check(hipMemcpy(got_mix.data(), d_mix, got_mix.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(got_mix.data(), d_mix, got_mix.size() * sizeof(shelf::bf16_t),
           hipMemcpyDeviceToHost) == hipSuccess, "d2h got_mix.data()");
-    check(hipMemcpy(got_apply.data(), d_apply, got_apply.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(got_apply.data(), d_apply, got_apply.size() * sizeof(shelf::bf16_t),
           hipMemcpyDeviceToHost) == hipSuccess, "d2h got_apply.data()");
 
     double max_mix = 0.0;
     double max_apply = 0.0;
     for (std::size_t i = 0; i < got_mix.size(); ++i) {
         max_mix = std::max(max_mix,
-                           std::fabs(static_cast<double>(bf16_to_float(got_mix[i].data)) -
+                           std::fabs(static_cast<double>(bf16_to_f32(got_mix[i].data)) -
                                      want_mix[i]));
     }
     for (std::size_t i = 0; i < got_apply.size(); ++i) {
         max_apply = std::max(max_apply,
-                             std::fabs(static_cast<double>(bf16_to_float(got_apply[i].data)) -
+                             std::fabs(static_cast<double>(bf16_to_f32(got_apply[i].data)) -
                                        want_apply[i]));
     }
     void* d_inject_in = nullptr;
     void* d_inject_out = nullptr;
-    check(hipMalloc(&d_inject_in, kRows * kHc * sizeof(shelf::bf16_t)) == hipSuccess,
+    context.check(hipMalloc(&d_inject_in, kRows * kHc * sizeof(shelf::bf16_t)) == hipSuccess,
           "hipMalloc inject in");
-    check(hipMalloc(&d_inject_out, kRows * kHc * sizeof(shelf::bf16_t)) == hipSuccess,
+    context.check(hipMalloc(&d_inject_out, kRows * kHc * sizeof(shelf::bf16_t)) == hipSuccess,
           "hipMalloc inject out");
     const auto inject_logits = random_bf16(kRows * kHc, rng);
-    check(hipMemcpy(d_inject_in, inject_logits.data(),
+    context.check(hipMemcpy(d_inject_in, inject_logits.data(),
                     inject_logits.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) ==
               hipSuccess,
           "h2d d_inject_in");
@@ -183,29 +169,29 @@ int main() {
     inject_args.output_stride = kHc;
     inject_args.scale = 2.0f;
     inject_args.inverse_hc = 1.0f / static_cast<float>(kHc);
-    check(shelf::kernel::launch_hyper_inject(inject_args, nullptr) == hipSuccess,
+    context.check(shelf::kernel::launch_hyper_inject(inject_args, nullptr) == hipSuccess,
           "hyper inject launch");
-    check(hipDeviceSynchronize() == hipSuccess, "hyper inject sync");
+    context.check(hipDeviceSynchronize() == hipSuccess, "hyper inject sync");
     std::vector<shelf::bf16_t> got_inject(kRows * kHc);
-    check(hipMemcpy(got_inject.data(), d_inject_out, got_inject.size() * sizeof(shelf::bf16_t),
+    context.check(hipMemcpy(got_inject.data(), d_inject_out, got_inject.size() * sizeof(shelf::bf16_t),
           hipMemcpyDeviceToHost) == hipSuccess, "d2h got_inject.data()");
     double max_inject = 0.0;
     for (std::size_t i = 0; i < got_inject.size(); ++i) {
-        const float x = bf16_to_float(inject_logits[i].data) /
+        const float x = bf16_to_f32(inject_logits[i].data) /
                         static_cast<float>(kHc);
         const float want = 2.0f / (1.0f + std::exp(-x));
         max_inject = std::max<double>(
-            max_inject, std::fabs(static_cast<double>(bf16_to_float(got_inject[i].data)) -
+            max_inject, std::fabs(static_cast<double>(bf16_to_f32(got_inject[i].data)) -
                                   want));
     }
     std::fprintf(stderr, "hyper inject max_abs=%g\n", max_inject);
-    check(max_inject <= 2.0e-2, "hyper inject matches the CPU reference");
+    context.check(max_inject <= 2.0e-2, "hyper inject matches the CPU reference");
     (void)hipFree(d_inject_in);
     (void)hipFree(d_inject_out);
 
     std::fprintf(stderr, "hyper mix max_abs=%g apply max_abs=%g\n", max_mix, max_apply);
-    check(max_mix <= 2.0e-2, "hyper mix matches the CPU reference");
-    check(max_apply <= 2.0e-2, "hyper apply matches the CPU reference");
+    context.check(max_mix <= 2.0e-2, "hyper mix matches the CPU reference");
+    context.check(max_apply <= 2.0e-2, "hyper apply matches the CPU reference");
 
     (void)hipFree(d_gate);
     (void)hipFree(d_normed);
@@ -229,19 +215,19 @@ int main() {
                 float acc = 0.0f;
                 for (std::uint32_t h = 0u; h < kHc; ++h) {
                     const std::uint32_t offset = row * kWidth + h * kHidden + i;
-                    const float g = bf16_to_float(big_gate[offset].data);
+                    const float g = bf16_to_f32(big_gate[offset].data);
                     acc += (1.0f / (1.0f + std::exp(-g))) *
-                           bf16_to_float(big_normed[offset].data);
+                           bf16_to_f32(big_normed[offset].data);
                 }
                 want_big_mix[row * kHidden + i] = acc / static_cast<float>(kHc);
             }
             for (std::uint32_t h = 0u; h < kHc; ++h) {
-                const float scale = bf16_to_float(big_injection[row * kHc + h].data);
+                const float scale = bf16_to_f32(big_injection[row * kHc + h].data);
                 for (std::uint32_t i = 0u; i < kHidden; ++i) {
                     const std::uint32_t offset = row * kWidth + h * kHidden + i;
                     want_big_apply[offset] =
-                        bf16_to_float(big_raw[offset].data) +
-                        bf16_to_float(big_y[row * kHidden + i].data) * scale;
+                        bf16_to_f32(big_raw[offset].data) +
+                        bf16_to_f32(big_y[row * kHidden + i].data) * scale;
                 }
             }
         }
@@ -309,19 +295,19 @@ int main() {
             double big_apply_err = 0.0;
             for (std::size_t i = 0u; ok && i < got_mix.size(); ++i)
                 big_mix_err = std::max(big_mix_err,
-                    std::fabs(static_cast<double>(bf16_to_float(got_mix[i].data)) -
+                    std::fabs(static_cast<double>(bf16_to_f32(got_mix[i].data)) -
                               want_big_mix[i]));
             for (std::size_t i = 0u; ok && i < got_apply.size(); ++i)
                 big_apply_err = std::max(big_apply_err,
-                    std::fabs(static_cast<double>(bf16_to_float(got_apply[i].data)) -
+                    std::fabs(static_cast<double>(bf16_to_f32(got_apply[i].data)) -
                               want_big_apply[i]));
             std::fprintf(stderr, "rows>16 mix max_abs=%g apply max_abs=%g\n",
                          big_mix_err, big_apply_err);
-            check(ok && big_mix_err <= 2.0e-2, "hyper mix rows>16 matches CPU reference");
-            check(ok && big_apply_err <= 2.0e-2,
+            context.check(ok && big_mix_err <= 2.0e-2, "hyper mix rows>16 matches CPU reference");
+            context.check(ok && big_apply_err <= 2.0e-2,
                   "hyper apply rows>16 matches CPU reference");
         } else {
-            check(false, "hyper rows>16 device setup");
+            context.check(false, "hyper rows>16 device setup");
         }
         (void)hipFree(d_bg);
         (void)hipFree(d_bn);
@@ -494,9 +480,9 @@ int main() {
                     std::fprintf(stderr, "fused %s mismatch: apply_diff=%zu norm_diff=%zu\n",
                                  label, apply_diff, norm_diff);
                 }
-                check(ok && apply_diff == 0u && norm_diff == 0u, label);
+                context.check(ok && apply_diff == 0u && norm_diff == 0u, label);
             } else {
-                check(false, label);
+                context.check(false, label);
             }
 
             (void)hipFree(d_raw);
@@ -575,17 +561,17 @@ int main() {
                             double p = 0.0;
                             for (std::uint32_t j = 0u; j < 32u; ++j) {
                                 const double wi = static_cast<double>(static_cast<std::int8_t>(h_codes[r * k + g * 32u + j]));
-                                const double xi = static_cast<double>(bf16_to_float(h_in[row * k + g * 32u + j].data));
+                                const double xi = static_cast<double>(bf16_to_f32(h_in[row * k + g * 32u + j].data));
                                 p += wi * xi;
                             }
                             acc += p * s;
                         }
-                        const float up_bf = bf16_to_float(shelf::f32_to_bf16_rne(static_cast<float>(acc)));
+                        const float up_bf = bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(acc)));
                         const double gate = 1.0 / (1.0 + std::exp(-static_cast<double>(up_bf)));
-                        const double nval = static_cast<double>(bf16_to_float(h_norm[row * width + r].data));
+                        const double nval = static_cast<double>(bf16_to_f32(h_norm[row * width + r].data));
                         mix += gate * nval;
                     }
-                    want[row * hidden + i] = bf16_to_float(shelf::f32_to_bf16_rne(static_cast<float>(mix / static_cast<double>(hc))));
+                    want[row * hidden + i] = bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(mix / static_cast<double>(hc))));
                 }
             }
 
@@ -621,12 +607,12 @@ int main() {
                 ok = ok && hipMemcpy(got.data(), d_o, got.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
                 double max_abs = 0.0;
                 for (std::size_t idx = 0u; ok && idx < got.size(); ++idx) {
-                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(bf16_to_float(got[idx].data)) - want[idx]));
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(bf16_to_f32(got[idx].data)) - want[idx]));
                 }
                 std::fprintf(stderr, "%s max_abs=%g\n", label, max_abs);
-                check(ok && max_abs <= 1.0e-2, label);
+                context.check(ok && max_abs <= 1.0e-2, label);
             } else {
-                check(false, label);
+                context.check(false, label);
             }
             (void)hipFree(d_c);
             (void)hipFree(d_s);
@@ -659,7 +645,7 @@ int main() {
                         double p = 0.0;
                         for (std::uint32_t j = 0u; j < 32u; ++j) {
                             const double wi = static_cast<double>(static_cast<std::int8_t>(h_codes[o * k_in + g * 32u + j]));
-                            const double xi = static_cast<double>(bf16_to_float(h_in[r * k_in + g * 32u + j].data));
+                            const double xi = static_cast<double>(bf16_to_f32(h_in[r * k_in + g * 32u + j].data));
                             p += wi * xi;
                         }
                         acc += p * s;
@@ -687,12 +673,12 @@ int main() {
                 ok = ok && hipMemcpy(got.data(), d_o, got.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
                 double max_abs = 0.0;
                 for (std::size_t idx = 0u; ok && idx < got.size(); ++idx) {
-                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(bf16_to_float(got[idx].data)) - want[idx]));
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(bf16_to_f32(got[idx].data)) - want[idx]));
                 }
                 std::fprintf(stderr, "%s max_abs=%g\n", label, max_abs);
-                check(ok && max_abs <= 1.5e-1, label);
+                context.check(ok && max_abs <= 1.5e-1, label);
             } else {
-                check(false, label);
+                context.check(false, label);
             }
             (void)hipFree(d_c);
             (void)hipFree(d_s);
@@ -737,20 +723,20 @@ int main() {
                         const std::size_t wrow = static_cast<std::size_t>(c) * hidden + i;
                         double acc = 0.0;
                         for (std::uint32_t kk = 0u; kk < k; ++kk) {
-                            acc += static_cast<double>(bf16_to_float(h_w[wrow * k + kk].data)) *
+                            acc += static_cast<double>(bf16_to_f32(h_w[wrow * k + kk].data)) *
                                    static_cast<double>(
-                                       bf16_to_float(h_in[static_cast<std::size_t>(r) * in_stride + kk].data));
+                                       bf16_to_f32(h_in[static_cast<std::size_t>(r) * in_stride + kk].data));
                         }
-                        const float g = bf16_to_float(shelf::f32_to_bf16_rne(static_cast<float>(acc)));
+                        const float g = bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(acc)));
                         const double gate = sigmoid_gate != 0u
                             ? (1.0 / (1.0 + std::exp(-static_cast<double>(g))))
                             : static_cast<double>(g);
                         const double nv = static_cast<double>(
-                            bf16_to_float(h_norm[static_cast<std::size_t>(r) * norm_stride + wrow].data));
+                            bf16_to_f32(h_norm[static_cast<std::size_t>(r) * norm_stride + wrow].data));
                         mix += gate * nv;
                     }
                     want[static_cast<std::size_t>(r) * hidden + i] =
-                        bf16_to_float(shelf::f32_to_bf16_rne(static_cast<float>(mix / 4.0)));
+                        bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(mix / 4.0)));
                 }
             }
 
@@ -780,7 +766,7 @@ int main() {
                 args.sigmoid_gate = sigmoid_gate;
                 auto misaligned = args;
                 misaligned.input = static_cast<shelf::bf16_t*>(d_in) + 1u;
-                check(!shelf::kernel::hyper_up_mix_wide_eligible(misaligned),
+                context.check(!shelf::kernel::hyper_up_mix_wide_eligible(misaligned),
                       "wide fusion rejects misaligned input");
                 ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
                 ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
@@ -791,15 +777,15 @@ int main() {
                 bool has_nan = false;
                 for (std::uint32_t r = 0u; ok && r < rows; ++r) {
                     for (std::uint32_t i = 0u; i < hidden; ++i) {
-                        const float gv = bf16_to_float(got[static_cast<std::size_t>(r) * out_stride + i].data);
+                        const float gv = bf16_to_f32(got[static_cast<std::size_t>(r) * out_stride + i].data);
                         if (std::isnan(gv) || std::isinf(gv)) has_nan = true;
                         max_abs = std::max(max_abs, std::fabs(static_cast<double>(gv) - want[static_cast<std::size_t>(r) * hidden + i]));
                     }
                 }
                 std::fprintf(stderr, "%s max_abs=%g\n", label, max_abs);
-                check(ok && !has_nan && max_abs <= 1.5e-2, label);
+                context.check(ok && !has_nan && max_abs <= 1.5e-2, label);
             } else {
-                check(false, label);
+                context.check(false, label);
             }
             (void)hipFree(d_w);
             (void)hipFree(d_in);
@@ -852,18 +838,18 @@ int main() {
                     for (std::uint32_t i = 0u; i < hidden; ++i) {
                         double acc = 0.0;
                         for (std::uint32_t c = 0u; c < hc; ++c) {
-                            const double g = bf16_to_float(h_g[static_cast<std::size_t>(r) * g_stride + c * hidden + i].data);
-                            const double n = bf16_to_float(h_n[static_cast<std::size_t>(r) * n_stride + c * hidden + i].data);
+                            const double g = bf16_to_f32(h_g[static_cast<std::size_t>(r) * g_stride + c * hidden + i].data);
+                            const double n = bf16_to_f32(h_n[static_cast<std::size_t>(r) * n_stride + c * hidden + i].data);
                             acc += (1.0 / (1.0 + std::exp(-g))) * n;
                         }
-                        const float gv = bf16_to_float(got[static_cast<std::size_t>(r) * o_stride + i].data);
+                        const float gv = bf16_to_f32(got[static_cast<std::size_t>(r) * o_stride + i].data);
                         max_abs = std::max(max_abs, std::fabs(static_cast<double>(gv) - acc / 4.0));
                     }
                 }
                 std::fprintf(stderr, "%s max_abs=%g\n", label, max_abs);
-                check(ok && max_abs <= 2.0e-2, label);
+                context.check(ok && max_abs <= 2.0e-2, label);
             } else {
-                check(false, label);
+                context.check(false, label);
             }
             (void)hipFree(d_g);
             (void)hipFree(d_n);
@@ -873,6 +859,6 @@ int main() {
         run_mix_case(19u, 255u, 3u, "hyper_mix unaligned M=19 h=255");
     }
 
-    std::fprintf(stderr, failures == 0 ? "PASS\n" : "FAILURES=%d\n", failures);
-    return failures == 0 ? 0 : 1;
+    std::fprintf(stderr, context.failed == 0 ? "PASS\n" : "FAILURES=%d\n", context.failed);
+    return context.failed == 0 ? 0 : 1;
 }

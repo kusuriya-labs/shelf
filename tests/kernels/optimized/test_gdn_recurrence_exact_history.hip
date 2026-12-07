@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
@@ -32,14 +34,6 @@ uint32_t xr(uint32_t& s) {
 
 float rndf(uint32_t& s, float scale) {
     return ((float)(int32_t)(xr(s) % 2001u) - 1000.0f) / 1000.0f * scale;
-}
-
-uint16_t bf16_of(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7fffu + lsb;
-    return (uint16_t)(u >> 16);
 }
 
 struct Shapes {
@@ -116,8 +110,8 @@ bool setup(Buf& d, const Shapes& sh, uint32_t rows, uint32_t capture_rows, uint3
     std::vector<uint16_t> h_dt(sh.num_v_heads), h_al(sh.num_v_heads);
     uint32_t s = seed * 2654435761u + 17u;
     for (uint32_t i = 0; i < sh.num_v_heads; ++i) {
-        h_dt[i] = bf16_of(rndf(s, 0.5f));
-        h_al[i] = bf16_of(rndf(s, 0.5f));
+        h_dt[i] = shelf_test::f32_to_bf16_rne(rndf(s, 0.5f));
+        h_al[i] = shelf_test::f32_to_bf16_rne(rndf(s, 0.5f));
     }
     if (hipMemcpy(d.dt_bias, h_dt.data(), h_dt.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
         hipMemcpy(d.a_log, h_al.data(), h_al.size() * 2u, hipMemcpyHostToDevice) != hipSuccess)
@@ -129,9 +123,9 @@ bool setup(Buf& d, const Shapes& sh, uint32_t rows, uint32_t capture_rows, uint3
     uint32_t si = seed * 7919u + 3u;
     for (size_t i = 0; i < hq.size(); ++i) hq[i] = rndf(si, qk_scale);
     for (size_t i = 0; i < hk.size(); ++i) hk[i] = rndf(si, qk_scale);
-    for (size_t i = 0; i < hv.size(); ++i) hv[i] = bf16_of(rndf(si, 1.0f));
-    for (size_t i = 0; i < ha.size(); ++i) ha[i] = bf16_of(rndf(si, 0.5f));
-    for (size_t i = 0; i < hb.size(); ++i) hb[i] = bf16_of(rndf(si, 0.5f));
+    for (size_t i = 0; i < hv.size(); ++i) hv[i] = shelf_test::f32_to_bf16_rne(rndf(si, 1.0f));
+    for (size_t i = 0; i < ha.size(); ++i) ha[i] = shelf_test::f32_to_bf16_rne(rndf(si, 0.5f));
+    for (size_t i = 0; i < hb.size(); ++i) hb[i] = shelf_test::f32_to_bf16_rne(rndf(si, 0.5f));
     if (hipMemcpy(d.q, hq.data(), hq.size() * 4u, hipMemcpyHostToDevice) != hipSuccess ||
         hipMemcpy(d.k, hk.data(), hk.size() * 4u, hipMemcpyHostToDevice) != hipSuccess ||
         hipMemcpy(d.v, hv.data(), hv.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||

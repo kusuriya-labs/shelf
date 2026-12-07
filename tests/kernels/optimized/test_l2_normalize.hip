@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/kernels/optimized/l2_normalize.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/core/gpu/cleanup.h>
@@ -10,7 +12,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <vector>
 
 namespace {
@@ -33,14 +34,6 @@ uint32_t h32(uint64_t x) {
 }
 
 int32_t rng1k(uint64_t x) { return (int32_t)(h32(x) % 2001u) - 1000; }
-
-uint16_t bf16_bits(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7fffu + lsb;
-    return (uint16_t)(u >> 16);
-}
 
 struct Buf {
     void* dev = nullptr;
@@ -147,7 +140,7 @@ bool run_case(const Case& c, hipStream_t stream) {
                 case Fill::Large: x = (float)rng1k(c.seed + (uint64_t)r * 131u + j) * 10.0f; break;
                 default: x = (float)rng1k(c.seed + (uint64_t)r * 131u + j) / 1000.0f; break;
             }
-            h[(size_t)r * c.in_stride + j] = bf16_bits(x);
+            h[(size_t)r * c.in_stride + j] = shelf_test::f32_to_bf16_rne(x);
         }
     }
     if (!in.fill_u16(h)) { std::printf("FAIL [%s] fill\n", c.name); return false; }

@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
@@ -34,14 +36,6 @@ uint32_t xr(uint32_t& s) {
 
 float rndf(uint32_t& s) {
     return ((float)(int32_t)(xr(s) % 2001u) - 1000.0f) / 1000.0f;
-}
-
-uint16_t bf16_of(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7fffu + lsb;
-    return (uint16_t)(u >> 16);
 }
 
 constexpr uint32_t kKeyHeads = 16u;
@@ -122,11 +116,11 @@ bool setup(Buf& d, uint32_t seed) {
         hb((size_t)kRows * kHeads), hdt(kHeads), hal(kHeads);
     for (float& x : hq) x = rndf(s);
     for (float& x : hk) x = rndf(s);
-    for (uint16_t& x : hv) x = bf16_of(rndf(s));
-    for (uint16_t& x : ha) x = bf16_of(rndf(s) * 0.5f);
-    for (uint16_t& x : hb) x = bf16_of(rndf(s) * 0.5f);
-    for (uint16_t& x : hdt) x = bf16_of(rndf(s) * 0.5f);
-    for (uint16_t& x : hal) x = bf16_of(rndf(s) * 0.5f);
+    for (uint16_t& x : hv) x = shelf_test::f32_to_bf16_rne(rndf(s));
+    for (uint16_t& x : ha) x = shelf_test::f32_to_bf16_rne(rndf(s) * 0.5f);
+    for (uint16_t& x : hb) x = shelf_test::f32_to_bf16_rne(rndf(s) * 0.5f);
+    for (uint16_t& x : hdt) x = shelf_test::f32_to_bf16_rne(rndf(s) * 0.5f);
+    for (uint16_t& x : hal) x = shelf_test::f32_to_bf16_rne(rndf(s) * 0.5f);
     std::vector<float> hs((size_t)kStates * kSlotStride);
     for (float& x : hs) x = rndf(s) * 0.25f;
 

@@ -1,3 +1,5 @@
+#include "support/test_harness.h"
+
 #include <shelf/kernels/optimized/embedding.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/core/gpu/cleanup.h>
@@ -19,14 +21,6 @@ using V = ::shelf::runtime::DeviceValueBinding;
 using P = ::shelf::runtime::DeviceProgramView;
 using B = ::shelf::runtime::DispatchBinding;
 using W = ::shelf::runtime::WeightSlot;
-
-uint16_t bf16_bits(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7fffu + lsb;
-    return (uint16_t)(u >> 16);
-}
 
 uint32_t h32(uint64_t x) {    x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
@@ -188,7 +182,7 @@ bool run_case(const Case& c, size_t* mm_out) {
                 (static_cast<int32_t>(h32((uint64_t)t * 2654435761u ^ (uint64_t)h) % 1001) -
                  500) /
                 500.0f;
-            uint16_t bits = bf16_bits(v);
+            uint16_t bits = shelf_test::f32_to_bf16_rne(v);
             table_bytes[(size_t)t * hidden * 2 + h * 2] = bits & 0xFFu;
             table_bytes[(size_t)t * hidden * 2 + h * 2 + 1] = (bits >> 8) & 0xFFu;
         }
