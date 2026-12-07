@@ -409,6 +409,12 @@ warmup,samples,launches_per_sample,min_us,p50_us,p95_us,mean_us
 --variant correctness|optimized|optimized-verify   (default optimized)
 ```
 
+`shelf-bench gdn-recurrence --row-sweep` は 16 key heads、48 value heads、head 次元 128、
+48 層分の slot stride で、要求数 × 各要求の行数を 1×8、1×10、1×16、4×8、8×8、16×4、64×1 と変えて測定する。
+入力と初期 state はゼロで、現行の f32 state を使う。decode、verify、全行の history 保存、
+最終 state 書き込みを省く serial / chunk compact log を比較する。64×1 の lossy 実行では単一行専用カーネルも測る。
+各条件の warmup は 3 回、その後の 20 回の平均を µs で表示する。この固定条件と併用できる引数は `--device N`。
+
 ## elementwise
 
 ```text

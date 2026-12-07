@@ -109,7 +109,8 @@ target_include_directories(test_post_thinking_sampling SYSTEM PRIVATE "${CMAKE_S
 add_test(NAME test_required_acceptance COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_required_acceptance.py")
 set_tests_properties(test_required_acceptance PROPERTIES LABELS "cpu;required")
 add_test(NAME test_cmake_test_taxonomy COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_cmake_test_taxonomy.py")
-set_tests_properties(test_cmake_test_taxonomy PROPERTIES LABELS "cpu;required")
+set_tests_properties(test_cmake_test_taxonomy PROPERTIES LABELS "cpu;required"
+    ENVIRONMENT "SHELF_TEST_CMAKE_BUILD=${CMAKE_BINARY_DIR}")
 add_test(NAME test_kld_report COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_kld_report.py")
 set_tests_properties(test_kld_report PROPERTIES LABELS "cpu;required")
 add_test(NAME test_exl3_validate COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_exl3_validate.py")
@@ -161,6 +162,13 @@ add_test(NAME test_inkling2_exl3_gpu COMMAND shelf-gpu-test-runner
     -- python3 "${_SHELF_TESTS_ROOT}/unit/inkling2_fixture.py"
     $<TARGET_FILE:test_inkling2_gpu> exl3)
 set_tests_properties(test_inkling2_exl3_gpu PROPERTIES LABELS "gpu1;required" TIMEOUT 1200 SKIP_RETURN_CODE 77)
+foreach(model hunyuan_dense plamo3)
+    add_test(NAME test_${model}_exl3_synthetic COMMAND shelf-gpu-test-runner
+        --gpu-count 1 --cost-gb 3 --timeout 420 --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+        -- python3 "${_SHELF_TESTS_ROOT}/server/test_${model}_exl3_synthetic.py")
+    set_tests_properties(test_${model}_exl3_synthetic PROPERTIES LABELS "gpu1;required"
+        ENVIRONMENT "SHELF_BUILD_DIR=${CMAKE_BINARY_DIR}" TIMEOUT 1200 SKIP_RETURN_CODE 77)
+endforeach()
 shelf_add_test(NAME test_safetensors_population SOURCE unit/test_safetensors_population.cpp LABELS "cpu;required" LIBRARIES shelf_io)
 shelf_add_test(NAME test_expert_slice_fixture SOURCE unit/test_expert_slice_fixture.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_weights shelf_io)
 shelf_add_test(NAME test_expert_slice_load SOURCE unit/test_expert_slice_load.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_kernels_correctness shelf_qwen35_kernels_optimized)
@@ -740,9 +748,10 @@ if(SHELF_BUILD_BENCHMARKS)
 
     if(SHELF_BUILD_OPTIONAL_TESTS)
         add_test(NAME test_cli_docs_sync_python
-                 COMMAND python3 "${CMAKE_SOURCE_DIR}/tools/gen_cli_docs.py"
+                 COMMAND "${Python3_EXECUTABLE}" "${_SHELF_TESTS_ROOT}/support/run_optional_python.py"
+                     --module aiohttp.web "${CMAKE_SOURCE_DIR}/tools/gen_cli_docs.py"
                      --check --sources all --build-dir "${CMAKE_BINARY_DIR}")
-        set_tests_properties(test_cli_docs_sync_python PROPERTIES LABELS "cpu;optional")
+        set_tests_properties(test_cli_docs_sync_python PROPERTIES LABELS "cpu;optional" SKIP_RETURN_CODE 77)
     endif()
 endif()
 
@@ -840,13 +849,29 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     shelf_add_test(NAME test_hy4_reduce SOURCE unit/test_hy4_reduce.cpp LABELS "gpu1;optional" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_hy4_model)
     set_property(TARGET test_hy4_reduce APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
 
-    find_package(Python3 COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND)
-        add_test(NAME test_hy4_flash_cpu
-                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/unit/test_hy4_flash.py)
-        set_tests_properties(test_hy4_flash_cpu PROPERTIES LABELS "cpu;optional")
-    endif()
-
+    set(torch_io torch safetensors.torch numpy)
+    set(exl3_python ${torch_io} tokenizers pydantic rich.progress triton typing_extensions)
+    shelf_optional_python(test_hy4_flash_cpu unit/test_hy4_flash MODULES ${torch_io})
+    shelf_optional_python(test_exl3_cuda_build unit/test_exl3_cuda_build MODULES ${torch_io})
+    shelf_optional_python(test_exl3_distillation unit/test_exl3_distillation PYTEST MODULES ${torch_io})
+    shelf_optional_python(test_exl3_hunyuan_v1_dense unit/test_exl3_hunyuan_v1_dense PYTEST
+        MODULES ${torch_io} tokenizers ARGS -m "not gpu")
+    shelf_optional_python(test_exl3_hunyuan_v1_dense_gpu unit/test_exl3_hunyuan_v1_dense GPU PYTEST
+        MODULES ${torch_io} tokenizers transformers exllamav3_ext ARGS -m gpu)
+    shelf_optional_python(test_exl3_quantizer_rates unit/test_exl3_quantizer_rates ARGS ExpertAllocationTest)
+    shelf_optional_python(test_exl3_quantizer_rates_gpu unit/test_exl3_quantizer_rates GPU
+        MODULES ${exl3_python} exllamav3_ext ARGS TileRoundtripTest)
+    shelf_optional_python(test_exl3_inkling2_cli unit/test_exl3_inkling2_cli MODULES ${exl3_python})
+    shelf_optional_python(test_exl3_low_disk unit/test_exl3_low_disk MODULES ${torch_io})
+    shelf_optional_python(test_dflash2_codebook_int8 unit/test_dflash2_codebook_int8 MODULES ${torch_io})
+    shelf_optional_python(test_inkling2_int8_w32 unit/test_inkling2_int8_w32 MODULES ${torch_io} tokenizers)
+    shelf_optional_python(test_ngram_quantize_tool unit/test_ngram_quantize_tool NGRAM MODULES numpy)
+    shelf_optional_python(test_quantize_embed unit/test_quantize_embed MODULES ${exl3_python})
+    shelf_optional_python(test_quantize_gdn unit/test_quantize_gdn MODULES ${torch_io})
+    shelf_optional_python(test_qwen4_hc_int8_w32 unit/test_qwen4_hc_int8_w32 MODULES ${torch_io})
+    shelf_optional_python(test_qwen4_moe_quantizer unit/test_qwen4_moe_quantizer MODULES ${torch_io} tokenizers)
+    shelf_optional_python(test_speculative_grammar server/test_speculative_grammar MODULES xgrammar)
+    shelf_optional_python(test_tool_structural_tag server/test_tool_structural_tag MODULES xgrammar)
     shelf_add_test(NAME test_qwen4moe_embedding SOURCE unit/test_qwen4moe_embedding.cpp LABELS "gpu1;optional;external_files" TIMEOUT 1200 GPU_COUNT 1 GPU_COST_GB 8 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_kernels_optimized shelf_quant_bundle shelf_gpu)
 
     # -----------------------------------------------------------------------

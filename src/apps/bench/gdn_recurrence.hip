@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -50,6 +51,7 @@ void usage(FILE* f) {
     std::fprintf(f,
                  "usage: shelf-bench gdn-recurrence [options]\n"
                  "  --variant correctness|optimized|optimized-verify\n"
+                 "  --row-sweep            固定の行数・要求数で decode と verify を比較\n"
                  "  --rows 1,4,...\n"
                  "  --nreq 1,4,16\n"
                  "  --key-heads N\n"
@@ -154,39 +156,16 @@ struct Env {
     ::shelf::kernel::GdnRecurrenceArgs ka{};
     std::vector<::shelf::runtime::DeviceRequestDescriptor> h_req;
     ~Env() {
-        void** all = nullptr;
-        (void)all;
         void* bufs[] = {q, k, v, a, b, dt_bias, a_log, state, requests, out, vals_dev, state_dev,
-                        param_dev, ctx_dev, scratch, error_word, hist};
+                        param_dev, ctx_dev, scratch, error_word, hist, ka.compact_delta, ka.compact_k, ka.compact_a};
         for (auto* p : bufs)
             if (p) shelf::gpu::discard_cleanup_result(hipFree(p));
     }
 };
 
-bool build(Env& e, uint32_t seed) {
-    e.qk = e.p.key_heads * e.p.head_k;
-    e.vdim = e.p.num_v_heads * e.p.head_v;
-    const uint32_t nvh = e.p.num_v_heads;
+bool initialize_inputs(Env& e, uint32_t seed, uint64_t state_total) {
     const uint32_t rows = e.rows;
-    const uint32_t nr = e.num_requests;
-    const uint32_t max_seq = nr;
-    e.max_request_rows = (rows + nr - 1u) / nr;
-    const uint64_t layer_stride = (uint64_t)nvh * e.p.head_k * e.p.head_v;
-    const uint64_t slot_stride = layer_stride;
-    const uint64_t state_total = (uint64_t)max_seq * slot_stride;
-
-    void** bufs[] = {&e.q, &e.k, &e.v, &e.a, &e.b, &e.dt_bias, &e.a_log, &e.state, &e.requests,
-                     &e.out, &e.vals_dev, &e.state_dev, &e.param_dev, &e.ctx_dev};
-    size_t szs[] = {(size_t)rows * e.qk * 4, (size_t)rows * e.qk * 4, (size_t)rows * e.vdim * 2,
-                    (size_t)rows * nvh * 2, (size_t)rows * nvh * 2, (size_t)nvh * 2, (size_t)nvh * 2,
-                    state_total * sizeof(::shelf::state::GdnStateScalar), (size_t)nr * sizeof(::shelf::runtime::DeviceRequestDescriptor),
-                    (size_t)rows * e.vdim * 4, 6 * sizeof(V), sizeof(S),
-                    2 * sizeof(::shelf::runtime::StaticParameterSlot), sizeof(::shelf::runtime::DeviceBatchContext)};
-    for (size_t i = 0; i < 14; ++i)
-        if (hipMalloc(bufs[i], szs[i]) != hipSuccess) return false;
-    if (hipMalloc(&e.scratch, (size_t)256 * 4096 * sizeof(float)) != hipSuccess) return false;
-    if (hipMalloc(&e.error_word, sizeof(uint32_t)) != hipSuccess) return false;
-
+    const uint32_t nvh = e.p.num_v_heads;
     std::vector<float> h_q((size_t)rows * e.qk), h_k((size_t)rows * e.qk);
     std::vector<uint16_t> h_v((size_t)rows * e.vdim), h_a((size_t)rows * nvh), h_b((size_t)rows * nvh);
     std::vector<uint16_t> h_dt(nvh), h_al(nvh);
@@ -224,6 +203,40 @@ bool build(Env& e, uint32_t seed) {
     if (hipMemcpy(e.dt_bias, h_dt.data(), h_dt.size() * 2, hipMemcpyHostToDevice) != hipSuccess) return false;
     if (hipMemcpy(e.a_log, h_al.data(), h_al.size() * 2, hipMemcpyHostToDevice) != hipSuccess) return false;
     if (!upload_state(e.state, h_state, h_state.size())) return false;
+    return true;
+}
+
+bool build(Env& e, uint32_t seed, bool row_sweep = false) {
+    e.qk = e.p.key_heads * e.p.head_k;
+    e.vdim = e.p.num_v_heads * e.p.head_v;
+    const uint32_t nvh = e.p.num_v_heads;
+    const uint32_t rows = e.rows;
+    const uint32_t nr = e.num_requests;
+    const uint32_t max_seq = nr;
+    e.max_request_rows = (rows + nr - 1u) / nr;
+    const uint64_t layer_stride = (uint64_t)nvh * e.p.head_k * e.p.head_v;
+    const uint32_t layers = row_sweep ? 48 : 1;
+    const uint64_t slot_stride = layers * layer_stride;
+    const uint64_t state_total = (uint64_t)max_seq * slot_stride;
+
+    void** bufs[] = {&e.q, &e.k, &e.v, &e.a, &e.b, &e.dt_bias, &e.a_log, &e.state, &e.requests,
+                     &e.out, &e.vals_dev, &e.state_dev, &e.param_dev, &e.ctx_dev};
+    size_t szs[] = {(size_t)rows * e.qk * 4, (size_t)rows * e.qk * 4, (size_t)rows * e.vdim * 2,
+                    (size_t)rows * nvh * 2, (size_t)rows * nvh * 2, (size_t)nvh * 2, (size_t)nvh * 2,
+                    state_total * sizeof(::shelf::state::GdnStateScalar), (size_t)nr * sizeof(::shelf::runtime::DeviceRequestDescriptor),
+                    (size_t)rows * e.vdim * 4, 6 * sizeof(V), sizeof(S),
+                    2 * sizeof(::shelf::runtime::StaticParameterSlot), sizeof(::shelf::runtime::DeviceBatchContext)};
+    for (size_t i = 0; i < 14; ++i)
+        if (hipMalloc(bufs[i], szs[i]) != hipSuccess) return false;
+    if (hipMalloc(&e.scratch, (size_t)256 * 4096 * sizeof(float)) != hipSuccess) return false;
+    if (hipMalloc(&e.error_word, sizeof(uint32_t)) != hipSuccess) return false;
+
+    if (row_sweep) {
+        for (size_t i = 0; i < 8; ++i)
+            if (hipMemset(*bufs[i], 0, szs[i]) != hipSuccess) return false;
+    } else if (!initialize_inputs(e, seed, state_total)) {
+        return false;
+    }
     if (hipMemset(e.out, 0, (size_t)rows * e.vdim * 4) != hipSuccess) return false;
 
     e.h_req.resize(nr);
@@ -257,13 +270,13 @@ bool build(Env& e, uint32_t seed) {
     setv(vals[3], 3, nvh, nvh, e.a, ::shelf::runtime::ValueDType::BF16);
     setv(vals[4], 4, nvh, nvh, e.b, ::shelf::runtime::ValueDType::BF16);
     setv(vals[5], 5, e.vdim, e.vdim, e.out, ::shelf::runtime::ValueDType::F32);
-    std::memcpy(e.vals_dev, vals, 6 * sizeof(V));
+    if (hipMemcpy(e.vals_dev, vals, sizeof(vals), hipMemcpyHostToDevice) != hipSuccess) return false;
 
     S st;
     st.slot = 0;
     st.kind = (uint8_t)::shelf::runtime::PrimitiveStateKind::GDN_RECURRENCE_STATE;
     st.state_index = 0;
-    std::memcpy(e.state_dev, &st, sizeof(S));
+    if (hipMemcpy(e.state_dev, &st, sizeof(st), hipMemcpyHostToDevice) != hipSuccess) return false;
 
     ::shelf::runtime::StaticParameterSlot params[2];
     params[0].device_ptr = e.dt_bias;
@@ -272,13 +285,13 @@ bool build(Env& e, uint32_t seed) {
     params[1].device_ptr = e.a_log;
     params[1].elements = nvh;
     params[1].dtype = ::shelf::runtime::ValueDType::BF16;
-    std::memcpy(e.param_dev, params, 2 * sizeof(::shelf::runtime::StaticParameterSlot));
+    if (hipMemcpy(e.param_dev, params, sizeof(params), hipMemcpyHostToDevice) != hipSuccess) return false;
 
     ::shelf::runtime::DeviceBatchContext ctx{};
     ctx.actual_rows = rows;
     ctx.num_requests = nr;
     ctx.requests = (const ::shelf::runtime::DeviceRequestDescriptor*)e.requests;
-    std::memcpy(e.ctx_dev, &ctx, sizeof(ctx));
+    if (hipMemcpy(e.ctx_dev, &ctx, sizeof(ctx), hipMemcpyHostToDevice) != hipSuccess) return false;
 
     e.prog = {};
     e.prog.values = (const V*)e.vals_dev;
@@ -305,7 +318,7 @@ bool build(Env& e, uint32_t seed) {
 
     e.state_view = {};
     e.state_view.gdn.recurrent_base = (::shelf::state::GdnStateScalar*)e.state;
-    e.state_view.gdn.num_gdn_states = 1;
+    e.state_view.gdn.num_gdn_states = layers;
     e.state_view.gdn.max_sequences = max_seq;
     e.state_view.gdn.recurrent_slot_stride = slot_stride;
     e.state_view.gdn.recurrent_layer_stride = layer_stride;
@@ -335,7 +348,7 @@ bool build(Env& e, uint32_t seed) {
     e.ka.output_row_stride = e.vdim;
     e.ka.state_index = 0;
     e.ka.max_sequences = max_seq;
-    e.ka.num_gdn_states = 1;
+    e.ka.num_gdn_states = layers;
     e.ka.key_heads = e.p.key_heads;
     e.ka.num_v_heads = nvh;
     e.ka.head_k = e.p.head_k;
@@ -375,17 +388,88 @@ hipError_t launch_optimized_verify(const Env& e, hipStream_t s) {
     return ::shelf::kernel::launch_gdn_recurrence_f32_wmma_verify(e.ka, s);
 }
 
+template<class Launch>
+bool measure(hipStream_t stream, int warmup, int samples, int launches, Launch launch,
+             std::vector<double>& per) {
+    for (int i = 0; i < warmup; ++i)
+        if (launch(stream) != hipSuccess) return false;
+    if (hipStreamSynchronize(stream) != hipSuccess) return false;
+    hipEvent_t start = nullptr, stop = nullptr;
+    if (hipEventCreate(&start) != hipSuccess) return false;
+    if (hipEventCreate(&stop) == hipSuccess) {
+        for (int sample = 0; sample < samples; ++sample) {
+            if (hipEventRecord(start, stream) != hipSuccess) break;
+            int count = 0;
+            while (count < launches && launch(stream) == hipSuccess) ++count;
+            if (count != launches || hipEventRecord(stop, stream) != hipSuccess ||
+                hipEventSynchronize(stop) != hipSuccess) break;
+            float ms = 0;
+            if (hipEventElapsedTime(&ms, start, stop) != hipSuccess) break;
+            per.push_back(ms * 1000.0 / launches);
+        }
+        shelf::gpu::discard_cleanup_result(hipEventDestroy(stop));
+    }
+    shelf::gpu::discard_cleanup_result(hipEventDestroy(start));
+    return per.size() == static_cast<size_t>(samples);
+}
+
+enum class RowMode { decode, verify, history, serial_compact, chunk_compact, single_row };
+
+bool row_sweep(hipStream_t stream) {
+    using namespace shelf::kernel;
+    for (auto [requests, length] : {std::pair{1u, 8u}, {1u, 10u}, {1u, 16u},
+                                    {4u, 8u}, {8u, 8u}, {16u, 4u}, {64u, 1u}}) {
+        Env e;
+        e.p = {16, 48, 128, 128};
+        e.rows = requests * length;
+        e.num_requests = requests;
+        if (!build(e, 0, true)) return false;
+        auto& a = e.ka;
+        a.compact_delta_layer_stride = static_cast<uint64_t>(e.rows) * e.vdim;
+        a.compact_k_layer_stride = static_cast<uint64_t>(e.rows) * e.p.num_v_heads * e.p.head_k;
+        a.compact_a_layer_stride = static_cast<uint64_t>(e.rows) * e.p.num_v_heads;
+        a.recurrent_history_row_stride = a.recurrent_layer_stride;
+        if (hipMalloc(&a.compact_delta, a.compact_delta_layer_stride * sizeof(float)) != hipSuccess ||
+            hipMalloc(&a.compact_k, a.compact_k_layer_stride * sizeof(float)) != hipSuccess ||
+            hipMalloc(&a.compact_a, a.compact_a_layer_stride * sizeof(float)) != hipSuccess ||
+            hipMalloc(&e.hist, e.rows * a.recurrent_layer_stride * sizeof(*a.recurrent_history)) != hipSuccess)
+            return false;
+        for (auto [mode, name] : {std::pair{RowMode::decode, "decode"}, {RowMode::verify, "verify"},
+                                  {RowMode::history, "history"}, {RowMode::serial_compact, "serial_compact"},
+                                  {RowMode::chunk_compact, "chunk_compact"}, {RowMode::single_row, "single_row"}}) {
+            if (mode == RowMode::single_row && (length != 1 || !gdn_recurrence_lossy_enabled())) continue;
+            a.recurrent_history = mode == RowMode::history ? static_cast<shelf::state::GdnStateScalar*>(e.hist) : nullptr;
+            a.capture_rows = mode == RowMode::history ? e.rows : 0;
+            a.skip_state_store = mode == RowMode::serial_compact || mode == RowMode::chunk_compact;
+            if (setenv("SHELF_GDN_VERIFY_CHUNKED", mode == RowMode::chunk_compact ? "1" : "0", 1)) return false;
+            auto launch = [&](hipStream_t s) {
+                if (mode == RowMode::decode) return launch_gdn_recurrence_f32_wmma(a, s);
+                if (mode == RowMode::single_row) return launch_gdn_recurrence_f32_wmma_single_row_experimental(a, s);
+                return launch_gdn_recurrence_f32_wmma_verify(a, s);
+            };
+            std::vector<double> us;
+            if (!measure(stream, 3, 1, 20, launch, us)) return false;
+            std::printf("%u x %u %s %.3f us\n", requests, length, name, us.front());
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int run_gdn_recurrence(int argc, char** argv) {
     Options o;
+    bool sweep = false;
+    bool custom_profile = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> const char* {
             if (i + 1 >= argc) { std::fprintf(stderr, "missing arg for %s\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
+        if (a != "--device" && a != "--row-sweep") custom_profile = true;
         if (a == "--help" || a == "-h") { usage(stdout); return 0; }
+        else if (a == "--row-sweep") sweep = true;
         else if (a == "--variant") o.variant = next();
         else if (a == "--rows") { if (!parse_list(next(), o.rows)) std::exit(2); }
         else if (a == "--nreq") { if (!parse_list(next(), o.nreq)) std::exit(2); }
@@ -405,10 +489,17 @@ int run_gdn_recurrence(int argc, char** argv) {
     }
     if (o.variant != "correctness" && o.variant != "optimized" &&
         o.variant != "optimized-verify") { usage(stderr); return 2; }
+    if (sweep && custom_profile) { usage(stderr); return 2; }
     if (o.samples <= 0 || o.launches <= 0) return 2;
     if (hipSetDevice(o.device) != hipSuccess) return 1;
     hipStream_t stream = nullptr;
     if (hipStreamCreate(&stream) != hipSuccess) return 1;
+
+    if (sweep) {
+        const bool ok = row_sweep(stream);
+        shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
+        return ok ? 0 : 1;
+    }
 
     if (!o.out.empty()) {
         FILE* f = std::fopen(o.out.c_str(), "a");
@@ -507,26 +598,8 @@ int run_gdn_recurrence(int argc, char** argv) {
                             (bad == 0 && sbad == 0) ? "OK" : "FAIL");
                 if (bad != 0 || sbad != 0) rc = 1;
             }
-            for (int i = 0; i < o.warmup; ++i)
-                if (launch(stream) != hipSuccess) rc = 1;
-            if (hipStreamSynchronize(stream) != hipSuccess) { rc = 1; continue; }
-            hipEvent_t ev0 = nullptr, ev1 = nullptr;
-            if (hipEventCreate(&ev0) != hipSuccess || hipEventCreate(&ev1) != hipSuccess) { rc = 1; continue; }
             std::vector<double> per;
-            per.reserve(o.samples);
-            for (int s = 0; s < o.samples; ++s) {
-                if (hipEventRecord(ev0, stream) != hipSuccess) break;
-                for (int l = 0; l < o.launches; ++l)
-                    if (launch(stream) != hipSuccess) break;
-                if (hipEventRecord(ev1, stream) != hipSuccess) break;
-                if (hipEventSynchronize(ev1) != hipSuccess) break;
-                float ms = 0.0f;
-                if (hipEventElapsedTime(&ms, ev0, ev1) != hipSuccess) break;
-                per.push_back(ms * 1000.0 / (double)o.launches);
-            }
-            shelf::gpu::discard_cleanup_result(hipEventDestroy(ev0));
-            shelf::gpu::discard_cleanup_result(hipEventDestroy(ev1));
-            if (per.empty()) { rc = 1; continue; }
+            if (!measure(stream, o.warmup, o.samples, o.launches, launch, per)) { rc = 1; continue; }
             const double mn = percentile(per, 0.0);
             const double p10 = percentile(per, 0.1);
             const double p50 = percentile(per, 0.5);

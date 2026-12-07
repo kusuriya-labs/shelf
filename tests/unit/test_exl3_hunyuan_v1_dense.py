@@ -458,7 +458,8 @@ def test_sliding_attention_cacheless_calibration(monkeypatch):
     torch.testing.assert_close(layer.forward(x, {"attn_mode": "flash_attn_nc"}), x)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='GPU が必要です')
+@pytest.mark.gpu
+@pytest.mark.skipif("not torch.cuda.is_available()", reason='GPU が必要です')
 def test_post_rope_qk_norm_and_forward_match_transformers(tmp_path):
     transformers_cfg_mod = pytest.importorskip('transformers.models.hunyuan_v1_dense.configuration_hunyuan_v1_dense')
     transformers_mod = pytest.importorskip('transformers.models.hunyuan_v1_dense.modeling_hunyuan_v1_dense')
@@ -527,7 +528,8 @@ def test_post_rope_qk_norm_and_forward_match_transformers(tmp_path):
         exl_model.unload()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='GPU が必要です')
+@pytest.mark.gpu
+@pytest.mark.skipif("not torch.cuda.is_available()", reason='GPU が必要です')
 @pytest.mark.parametrize('low_disk', [False, True])
 def test_quantize_and_validate_hunyuan_dense(tmp_path, low_disk):
     model_dir = tmp_path / 'model'
@@ -581,7 +583,8 @@ def test_quantize_and_validate_hunyuan_dense(tmp_path, low_disk):
         q_model.unload()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='GPU が必要です')
+@pytest.mark.gpu
+@pytest.mark.skipif("not torch.cuda.is_available()", reason='GPU が必要です')
 def test_hunyuan_dense_tied_embed_int8_w32_load_and_forward(tmp_path):
     """tied lm_head (alt_key=model.embed_tokens) が int8_w32 埋め込み経由で GPU ロード・推論できる。"""
     import subprocess

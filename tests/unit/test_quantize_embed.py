@@ -677,23 +677,22 @@ class TestQuantizeEmbed(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((out_dir / s2.name).stat().st_mode), 0o600)
 
     def _import_exllamav3_for_test(self):
-        import types
+        import importlib
         exl3_root = str(QUANT_DIR / 'exl3_int8')
         if exl3_root not in sys.path:
             sys.path.insert(0, exl3_root)
         try:
-            import importlib
             importlib.import_module('exllamav3_ext')
-            from exllamav3.loader.safetensors import SafetensorsCollection
-            from exllamav3.modules.embedding import Embedding
-            return SafetensorsCollection, Embedding
-        except (ImportError, OSError):
+        except ModuleNotFoundError as exc:
+            if exc.name != 'exllamav3_ext':
+                raise
             fake_ext = mock.MagicMock()
             fake_ext.exl3_mul1_multiplier.return_value = 0x00DCD12D
-            with mock.patch.dict(sys.modules, {'exllamav3_ext': fake_ext}):
-                from exllamav3.loader.safetensors import SafetensorsCollection
-                from exllamav3.modules.embedding import Embedding
-                return SafetensorsCollection, Embedding
+            sys.modules['exllamav3_ext'] = fake_ext
+            self.addCleanup(sys.modules.pop, 'exllamav3_ext')
+        from exllamav3.loader.safetensors import SafetensorsCollection
+        from exllamav3.modules.embedding import Embedding
+        return SafetensorsCollection, Embedding
 
     def test_keyboard_interrupt_right_after_index_replace_preserves_new_shards(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -47,7 +47,7 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 ## test tree の区分
 
 - `tests/support` — テスト共通ヘルパー（`shelf-gpu-test-runner`、RAII 一時ディレクトリ `temp_dir.h`、CPU テストハーネス・数値比較 `test_harness.h`、config/TP fixture）。`tests/unit` / `tests/kernels` の各テストは固定 `/tmp` パスや Release で消える `assert()` を使わず、これらの共通ヘルパーを用いる。
-- `tests/unit` / `tests/kernels` — current の contract / regression / kernel 単体。`cmake/tests.cmake` の全登録は tier（`required` / `optional`）と資源（`cpu` / `gpu1` / `gpu2` / `gpu4`）を各 1 つ持ち、性能系は `perf` ラベルへ統一する（`test_cmake_test_taxonomy` で検証）。
+- `tests/unit` / `tests/kernels` — current の contract / regression / kernel 単体。通常構成と `SHELF_HY4_ONLY` の全 CTest 登録は tier（`required` / `optional`）と資源（`cpu` / `gpu1` / `gpu2` / `gpu4`）を各 1 つ持ち、性能系は `perf` ラベルへ統一する（`test_cmake_test_taxonomy` で検証）。
 - `tests/server` — Python 経路の contract test。protocol 層の入力検証と HTTP 400
   回帰は `test_server_input_types.py`（両 HTTP API、GPU / model 不要）と
   `test_server_issue13_content_validation.py`（GPU / model 不要）が固定し、reasoning は
@@ -77,6 +77,27 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 
 R&D Gate / 診断用 test は旧 `tests/rnd` に置いていたが削除済みである。
 経緯は Git history を参照する。
+
+### 依存パッケージを使う Python テスト
+
+`SHELF_BUILD_OPTIONAL_TESTS=ON` で量子化、XGrammar、Hy4 の Python テストを登録する。
+CMake の `Python3_EXECUTABLE` でテスト用の Python を選べる。
+
+```bash
+cmake -S . -B build -DSHELF_BUILD_TESTS=ON -DSHELF_BUILD_OPTIONAL_TESTS=ON \
+  -DPython3_EXECUTABLE="$(command -v python3)"
+cmake --build build
+ctest --test-dir build -L '^optional$' -L '^cpu$' --output-on-failure
+```
+
+各テストの起動時に必要なモジュールを読み込む。N-gram の検証には同じビルドの
+`shelf_ngram_quant_c` を渡す。依存パッケージや共有ライブラリがない場合は終了コード 77 で
+スキップし、依存検査を通ったテストの失敗は CTest に伝える。HunYuan の量子化と
+EXL3 タイルの往復検証は CPU の検証から分け、GPU を予約して `gpu1;optional` で実行する。
+
+HunYuan Dense と PLaMo3 の合成 EXL3 テストは `gpu1;required` に含まれる。
+Python 標準ライブラリで一時ディレクトリに設定と重みを生成し、`shelf-compute` の
+greedy 生成結果と、不正な mul24 マーカーを渡したときのエラーを確認する。
 
 ### required 外の E2E は変更内容で実走を決める
 

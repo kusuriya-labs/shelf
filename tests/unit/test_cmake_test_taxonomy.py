@@ -1,9 +1,11 @@
 from collections import Counter
+import json
 import os
 from pathlib import Path
 import re
 import select
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -71,7 +73,8 @@ def parse_cmake_tests(cmake_text: str) -> tuple[dict[str, set[str]], list[tuple[
 class TestCmakeTaxonomy(unittest.TestCase):
     def test_cmake_labels_and_unique_libraries(self):
         cmake_text = (ROOT / "cmake/tests.cmake").read_text(encoding="utf-8")
-        labels_by_test, dup_libs = parse_cmake_tests(cmake_text)
+        root_cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        labels_by_test, dup_libs = parse_cmake_tests(cmake_text + "\n" + root_cmake)
         self.assertGreater(len(labels_by_test), 200)
         self.assertEqual(dup_libs, [])
         resource_labels = {"cpu", "gpu1", "gpu2", "gpu4", "gpu${ranks}"}
@@ -82,6 +85,75 @@ class TestCmakeTaxonomy(unittest.TestCase):
                 self.assertEqual(len(tiers), 1, f"{name}: labels={sorted(labels)}")
                 resources = labels & resource_labels
                 self.assertEqual(len(resources), 1, f"{name}: labels={sorted(labels)}")
+
+    @unittest.skipUnless(os.environ.get("SHELF_TEST_CMAKE_BUILD"), "CMake ビルドを指定してください")
+    def test_configured_registration(self):
+        build = Path(os.environ["SHELF_TEST_CMAKE_BUILD"])
+        database = json.loads(subprocess.check_output(
+            ["ctest", "--test-dir", str(build), "--show-only=json-v1"], text=True))
+        tests = {test["name"]: {p["name"]: p["value"] for p in test["properties"]}
+                 for test in database["tests"]}
+        self.assertTrue(tests)
+        cache = (build / "CMakeCache.txt").read_text()
+
+        def enabled(option):
+            value = re.search(rf"^{option}:BOOL=(.*)$", cache, re.MULTILINE)
+            self.assertIsNotNone(value)
+            return value[1].upper() in {"1", "ON", "TRUE", "YES", "Y"}
+
+        optional = enabled("SHELF_BUILD_OPTIONAL_TESTS")
+        hy4 = enabled("SHELF_HY4_ONLY")
+        for name, properties in tests.items():
+            with self.subTest(test=name):
+                labels = set(properties.get("LABELS", []))
+                self.assertNotIn("benchmark", labels)
+                self.assertEqual(len(labels & {"cpu", "gpu1", "gpu2", "gpu4"}), 1)
+                self.assertEqual(len(labels & {"required", "optional"}), 1)
+                if not optional:
+                    self.assertNotIn("optional", labels)
+        registrations = (ROOT / ("CMakeLists.txt" if hy4 else "cmake/tests.cmake")).read_text()
+        for name, script, options in re.findall(
+                r"shelf_optional_python\((\w+)\s+([^\s)]+)([^)]*)\)", registrations):
+            with self.subTest(test=name):
+                self.assertTrue((ROOT / "tests" / (script + ".py")).is_file())
+                self.assertEqual(name in tests, optional)
+                if optional:
+                    resource = "gpu1" if "GPU" in options.split() else "cpu"
+                    self.assertEqual(set(tests[name]["LABELS"]), {resource, "optional"})
+                    self.assertEqual(tests[name]["SKIP_RETURN_CODE"], 77)
+        if optional and not hy4 and enabled("SHELF_BUILD_BENCHMARKS"):
+            for script in (ROOT / "tests/unit").glob("test_*.py"):
+                name = "test_hy4_flash_cpu" if script.stem == "test_hy4_flash" else script.stem
+                with self.subTest(script=script.name):
+                    self.assertIn(name, tests)
+            server_manifest = {script for group in server_runner.GROUPS.values() for script in group}
+            model_qualifications = {
+                "test_compute_mtp_batch.py", "test_compute_mtp_prefix.py", "test_hy4_continuous_batching.py",
+                "test_plamo3_exl3_real.py", "test_plamo3_server.py",
+            }
+            for script in (ROOT / "tests/server").glob("test_*.py"):
+                if script.name not in server_manifest | model_qualifications:
+                    with self.subTest(script=script.name):
+                        self.assertIn(script.stem, tests)
+        if not hy4:
+            for model in ("hunyuan_dense", "plamo3"):
+                props = tests[f"test_{model}_exl3_synthetic"]
+                self.assertEqual(set(props["LABELS"]), {"gpu1", "required"})
+                self.assertEqual(props["SKIP_RETURN_CODE"], 77)
+
+    def test_python_dependency_skip_and_failure(self):
+        runner = str(ROOT / "tests/support/run_optional_python.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "failure.py"
+            script.write_text("raise SystemExit(3)")
+            for args, expected in [
+                (["--module", "shelf_absent_test_module"], 77),
+                (["--ngram-library", str(Path(tmp) / "absent.so")], 77),
+                (["--module", "json"], 3),
+            ]:
+                with self.subTest(args=args):
+                    result = subprocess.run([sys.executable, runner, *args, str(script)], capture_output=True)
+                    self.assertEqual(result.returncode, expected)
 
     def test_no_release_disabled_assert_in_tests(self):
         offenders = []
