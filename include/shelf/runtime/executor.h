@@ -728,6 +728,7 @@ struct ExecuteBatchOptions {
     bool adaptive_dflash2_verify = false;
     bool mask_all_ones = false;
     uint8_t staging_slot = 0u;
+    bool allow_coarse_lm_head = false;
     PrefixBoundaryCapturePlan prefix_capture{};
 };
 
@@ -757,6 +758,9 @@ Result<BatchExecutionOutput> complete_batch(
     Executor& executor,
     PendingBatch&& pending,
     hipStream_t stream);
+
+Result<BatchExecutionOutput> complete_batch_with_samples(
+    Executor& executor, PendingBatch&& pending, hipStream_t stream, uint32_t count);
 
 Status release_pending_batch_async(
     Executor& executor,

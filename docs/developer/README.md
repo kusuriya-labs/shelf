@@ -26,7 +26,7 @@
 ## speculative decode
 
 - [dflash2.md](dflash2.md) — DFlash2 speculative decoding（`candidate_selector` codebook の事前量子化 `Int8W32`・`Qwen4-35B-A3B` Verify Megakernel `ROTG4 M <= 64` 直結・複数要求適応制御・確定行の履歴保存省略・ハイブリッド N-gram を含む）の現在の設計仕様
-- [mtp.md](mtp.md) — checkpoint の MTP block を drafter にする compute / serve 経路（Qwen4 1 層 MTP の既定 `--mtp-drafts 2` 自動設定・3-bit 粗ヘッド＋6-bit 上位精査・バッチ適応 K・バッチ Prefill / 41 層遅延ウォームアップ・Verify Megakernel 連携を含む）
+- [mtp.md](mtp.md) — checkpoint の MTP block を drafter にする compute / serve 経路（Qwen4 1 層 MTP の既定 `--mtp-drafts 2` 自動設定・単一 GPU・greedy 時の 3-bit 粗ヘッドと要求ごとの 6-bit 上位精査・バッチ適応 K・バッチ Prefill / 41 層遅延ウォームアップ・Verify Megakernel 連携を含む）
 - [online_ngram.md](online_ngram.md) — Online N-gram / Suffix 投機的デコードの設計・統合・統計契約
 
 ## server

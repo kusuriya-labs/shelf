@@ -504,23 +504,11 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
             drafter_runtime_bytes += bytes;
         }
     }
-    const char* mtp_coarse = std::getenv("SHELF_MTP_COARSE_HEAD");
-    if (state.config_.mtp && state.config_.tp == 1 &&
-        (mtp_coarse == nullptr || std::strcmp(mtp_coarse, "0") != 0)) {
-        const auto& head = state.model_->lm_head();
-        if (head.encoding == weights::MatrixEncoding::Exl3 &&
-            head.quant_spec == quantization::QuantSpecId::EXL3_MUL24_INT8_V1 &&
-            head.exl3_ka == 6u && !head.exl3_half && !head.partition && !head.preshuffled &&
-            head.exl3_rate_blocks.ndim() == 0u &&
-            head.cols != 0u && head.cols % 128u == 0u && head.k_padded == head.cols &&
-            head.rows != 0u && head.rows % 128u == 0u && head.rows / 128u <= 2048u) {
-            const std::size_t bytes =
-                static_cast<std::size_t>(head.rows) * head.cols * 3u / 8u +
-                (16u * (head.rows / 128u) * sizeof(float) + (head.rows / 128u) * sizeof(int32_t) + 4096u);
-            if (arena_free >= base_reserve + kv_required_bytes + optional_coarse_bytes + bytes) {
-                optional_coarse_bytes += bytes;
-                drafter_runtime_bytes += bytes;
-            }
+    if (state.config_.mtp && state.config_.tp == 1 && state.config_.expert_parallel == 1) {
+        const auto bytes = models::mtp_coarse_head_reserve_bytes(*state.model_);
+        if (arena_free >= base_reserve + kv_required_bytes + optional_coarse_bytes + bytes) {
+            optional_coarse_bytes += bytes;
+            drafter_runtime_bytes += bytes;
         }
     }
 

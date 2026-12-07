@@ -284,7 +284,9 @@ int main() {
     const fs::path dir =
         fs::temp_directory_path(ec) / ("qwen35_mtp_1tok_" + std::to_string(::getpid()));
     fs::remove_all(dir, ec);
-    const Status fixture = tp_fixture::build_fixture(dir);
+    tp_fixture::FixtureShape shape;
+    shape.linear_key_heads = 8u;
+    const Status fixture = tp_fixture::build_fixture(dir, shape);
     if (!fixture.ok()) {
         std::printf("FAIL fixture: %s\n", fixture.message().c_str());
         fs::remove_all(dir, ec);
@@ -584,7 +586,7 @@ int main() {
                 if (pre0.ok() && pre1.ok()) {
                     int32_t pend0 = pre0.value().pending_token;
                     int32_t pend1 = pre1.value().pending_token;
-                    for (uint32_t r = 0u; r < 3u; ++r) {
+                    for (uint32_t r = 0u; r < 2u; ++r) {
                         std::array<runtime::mtp::MtpSpecBatchSlot, 2> slots{};
                         slots[0].drafter = batch_ctx.drafters[0].get();
                         slots[0].sequence = &s0;
@@ -617,16 +619,34 @@ int main() {
                     check(batch_ctx.drafters[0]->kv_valid_from > 0u &&
                               batch_ctx.drafters[0]->needs_block_align,
                           "adaptive K=0 records kv_valid_from and block align flag");
-                    batch_ctx.drafters[0]->kv_valid_from = batch_ctx.drafters[0]->last_position;
-                    batch_ctx.drafters[0]->needs_block_align = false;
-                    batch_ctx.drafters[0]->serial_verify = true;
-                    auto resumed = runtime::mtp::mtp_spec_step(
-                        *batch_ctx.drafters[0], executor, s0, pend0, 8u);
-                    check(resumed.ok(), "adaptive AR->MTP resume ok: " +
-                                            resumed.status().message());
-                    if (resumed.ok()) {
-                        check(resumed.value().emitted_count >= 1u,
-                              "adaptive AR->MTP resume emits tokens");
+                    auto& d = *batch_ctx.drafters[0];
+                    auto snapshot = runtime::mtp::mtp_save_draft_snapshot(d, s0.position, stream);
+                    check(snapshot.ok(), "save adaptive KV gap");
+                    if (snapshot.ok()) {
+                        const auto expected_from = d.kv_valid_from;
+                        check(runtime::mtp::mtp_drafter_reset_sequence(d, stream).ok(),
+                              "reset adaptive drafter");
+                        check(runtime::mtp::mtp_restore_draft_snapshot(d, snapshot.value(), stream).ok() &&
+                                  d.kv_valid_from == expected_from && d.needs_block_align && !d.sink_valid,
+                              "restore adaptive KV gap");
+                    }
+                    runtime::mtp::MtpSpecBatchSlot slot{};
+                    slot.drafter = &d;
+                    slot.sequence = &s0;
+                    slot.pending_token = pend0;
+                    slot.remaining_tokens = 8u;
+                    slot.use_slot_drafts = true;
+                    slot.num_drafts = 1u;
+                    slot.ignore_eos = true;
+                    for (unsigned round = 0; round < 4u; ++round) {
+                        const bool aligned = d.last_position % 4u == 0u;
+                        auto resumed = runtime::mtp::mtp_spec_step_batch(batch_ctx, {&slot, 1u});
+                        check(resumed.ok(), "adaptive resume: " + resumed.status().message());
+                        if (!resumed.ok()) break;
+                        check((resumed.value().draft_forwards != 0u) == aligned,
+                              "adaptive resume follows four-token boundary");
+                        if (aligned) break;
+                        slot.pending_token = resumed.value().slots[0].pending_token;
                     }
                 }
                 check(state::release_paged_sequence_state(s0, stream).ok(), "adaptive s0 release");

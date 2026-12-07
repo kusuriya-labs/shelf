@@ -33,6 +33,7 @@ struct FixtureShape {
     std::uint64_t intermediate = 128;
     bool exl3_lm_head = false;
     std::uint32_t exl3_ka = 4;
+    std::size_t linear_key_heads = 4;
 };
 
 static void write_text(const std::string& path, const std::string& text) {
@@ -192,8 +193,8 @@ std::string config_json(const FixtureShape& shape) {
            "\"head_dim\":16,"
            "\"rms_norm_eps\":1e-6,"
            "\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25},"
-           "\"linear_num_key_heads\":4,"
-           "\"linear_num_value_heads\":8,"
+           "\"linear_num_key_heads\":" + std::to_string(shape.linear_key_heads) + "," +
+           "\"linear_num_value_heads\":" + std::to_string(2u * shape.linear_key_heads) + "," +
            "\"linear_key_head_dim\":128,"
            "\"linear_value_head_dim\":128,"
            "\"linear_conv_kernel_dim\":4,"
@@ -254,24 +255,27 @@ Status build_fixture(const fs::path& dir, const FixtureShape& shape) {
     }
 
     const auto add_linear_attn = [&](const std::string& lp) {
+        const std::size_t value_heads = 2u * shape.linear_key_heads;
+        const std::size_t value_width = 128u * value_heads;
+        const std::size_t conv_width = 128u * (2u * shape.linear_key_heads + value_heads);
         add(lp + "linear_attn.in_proj_qkv.weight",
-            make_bf16_matrix(2048, shape.hidden, lp + "linear_attn.in_proj_qkv.weight"));
+            make_bf16_matrix(conv_width, shape.hidden, lp + "linear_attn.in_proj_qkv.weight"));
         add(lp + "linear_attn.in_proj_z.weight",
-            make_bf16_matrix(1024, shape.hidden, lp + "linear_attn.in_proj_z.weight"));
+            make_bf16_matrix(value_width, shape.hidden, lp + "linear_attn.in_proj_z.weight"));
         add(lp + "linear_attn.in_proj_a.weight",
-            make_bf16_matrix(8, shape.hidden, lp + "linear_attn.in_proj_a.weight"));
+            make_bf16_matrix(value_heads, shape.hidden, lp + "linear_attn.in_proj_a.weight"));
         add(lp + "linear_attn.in_proj_b.weight",
-            make_bf16_matrix(8, shape.hidden, lp + "linear_attn.in_proj_b.weight"));
+            make_bf16_matrix(value_heads, shape.hidden, lp + "linear_attn.in_proj_b.weight"));
         add(lp + "linear_attn.out_proj.weight",
-            make_bf16_matrix(shape.hidden, 1024, lp + "linear_attn.out_proj.weight"));
+            make_bf16_matrix(shape.hidden, value_width, lp + "linear_attn.out_proj.weight"));
         add(lp + "linear_attn.conv1d.weight",
-            make_bf16_small({2048, 1, 4}, lp + "linear_attn.conv1d.weight", 31));
+            make_bf16_small({conv_width, 1, 4}, lp + "linear_attn.conv1d.weight", 31));
         add(lp + "linear_attn.norm.weight",
             make_bf16_small({128}, lp + "linear_attn.norm.weight", 32));
         add(lp + "linear_attn.dt_bias",
-            make_bf16_small({8}, lp + "linear_attn.dt_bias", 33));
+            make_bf16_small({value_heads}, lp + "linear_attn.dt_bias", 33));
         add(lp + "linear_attn.A_log",
-            make_bf16_small({8}, lp + "linear_attn.A_log", 34));
+            make_bf16_small({value_heads}, lp + "linear_attn.A_log", 34));
     };
     add_linear_attn(l0);
     add_linear_attn(l2);

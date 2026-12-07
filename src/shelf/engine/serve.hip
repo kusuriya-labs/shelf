@@ -187,6 +187,7 @@ struct MtpRequest {
     bool stochastic = false;
     bool ignore_eos = false;
     runtime::SamplingConfig base_sampling{};
+    runtime::ThinkingBudget thinking{};
     runtime::PostThinkingSamplingState post_thinking{};
     runtime::OnlineNgramMatcher ngram{};
     runtime::JaLangMixRequestState langmix{};
@@ -205,6 +206,7 @@ struct MtpPendingPrefill {
     double prefill_ms = 0.0;
     bool ignore_eos = false;
     runtime::SamplingConfig base_sampling{};
+    runtime::ThinkingBudget thinking{};
     runtime::PostThinkingSamplingState post_thinking{};
     runtime::JaLangMixRequestState langmix{};
     MtpPrefillLog log{};
@@ -643,6 +645,9 @@ struct ServeController::Impl {
                 (void)state.prefix_cache_->cancel_capture(request.prefix_capture);
             request.prefix_capture = 0u;
         }
+        std::erase_if(context.deferred_warmups, [&](const MtpDeferredWarmup& w) {
+            return w.drafter_slot == request.drafter_slot;
+        });
         auto* tp = state.tp_coordinator_;
         if (tp != nullptr) {
             (void)tp->on_sequence_released(*request.sequence);
@@ -760,7 +765,8 @@ struct ServeController::Impl {
             if (active_idx == mtp.active.size()) continue;
             MtpRequest& req = *mtp.active[active_idx];
             auto& drafter = *mtp.batch.drafters[w.drafter_slot];
-            if (ar_regime && drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
+            if ((ar_regime || drafter.needs_block_align) &&
+                drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
                 if (drafter.kv_valid_from < w.prompt_count) {
                     drafter.kv_valid_from = w.prompt_count;
                     drafter.needs_block_align = true;
@@ -885,26 +891,12 @@ struct ServeController::Impl {
                 exec_status = submitted.status();
             } else {
                 auto* host_sampled = static_cast<int32_t*>(target.host_sampled_staging);
-                if (output_count > 0u) {
-                    const hipError_t err = hipMemcpyAsync(
-                        host_sampled,
-                        submitted.value().output.sampled_tokens.data<int32_t>(),
-                        static_cast<std::size_t>(output_count) * sizeof(int32_t),
-                        hipMemcpyDeviceToHost, state.stream());
-                    if (err != hipSuccess) {
-                        exec_status = shelf::Status::hip_error(
-                            "mtp prefill sample copy", hipGetErrorString(err),
-                            __FILE__, __LINE__);
-                    }
-                }
-                if (exec_status.ok()) {
-                    auto completed =
-                        shelf::runtime::complete_batch(target, std::move(submitted.value()), state.stream());
-                    if (!completed.ok()) exec_status = completed.status();
-                    else {
-                        output = completed.release();
-                        sampled_ptr = host_sampled;
-                    }
+                auto completed = shelf::runtime::complete_batch_with_samples(
+                    target, std::move(submitted.value()), state.stream(), output_count);
+                if (!completed.ok()) exec_status = completed.status();
+                else {
+                    output = completed.release();
+                    sampled_ptr = host_sampled;
                 }
             }
         } else {
@@ -968,7 +960,8 @@ struct ServeController::Impl {
             mtp_prefill_progress(&req.log, item.prompt_end, elapsed_ms);
 
             if (!item.final_chunk) {
-                if (ar_regime && drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
+                if ((ar_regime || drafter.needs_block_align) &&
+                    drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
                     if (drafter.kv_valid_from < item.prompt_end) {
                         drafter.kv_valid_from = item.prompt_end;
                         drafter.needs_block_align = true;
@@ -1026,6 +1019,8 @@ struct ServeController::Impl {
             admitted->generated_ids.push_back(pending_token);
             admitted->timing = req.timing;
             admitted->prefill_ms = req.prefill_ms;
+            admitted->thinking = req.thinking;
+            if (pending_token == admitted->thinking.close_token) admitted->thinking.tokens = 0u;
             admitted->base_sampling = req.base_sampling;
             admitted->post_thinking = req.post_thinking;
             admitted->post_thinking.ingest_token(pending_token);
@@ -1056,7 +1051,8 @@ struct ServeController::Impl {
             } else {
                 const uint32_t build_end =
                     (item.prompt_end - item.prompt_begin) > 1u ? last_row : item.prompt_begin;
-                if (ar_regime && drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
+                if ((ar_regime || drafter.needs_block_align) &&
+                    drafter.window_tokens != 0u && drafter.ring_pages != 0u) {
                     if (drafter.kv_valid_from < prompt_len) {
                         drafter.kv_valid_from = prompt_len;
                         drafter.needs_block_align = true;
@@ -1119,6 +1115,11 @@ struct ServeController::Impl {
             slot.num_drafts = effective_drafts;
             slot.use_slot_drafts = true;
             slot.remaining_tokens = request.max_new_tokens - request.generated;
+            if (request.thinking.tokens != 0u) {
+                const uint32_t allowance = request.generated < request.thinking.tokens
+                    ? request.thinking.tokens - request.generated : 1u;
+                slot.remaining_tokens = std::min(slot.remaining_tokens, allowance);
+            }
             slot.page_tokens = capture_boundaries ? state.config_.page_tokens : 0u;
             runtime::OnlineNgramProposal prop{};
             if (state.config_.ngram.enabled && effective_drafts > 0u &&
@@ -1195,14 +1196,19 @@ struct ServeController::Impl {
                 request.ngram.record_outcome(out.num_accepted);
             }
             for (uint32_t t = 0u; t < out.emitted_count; ++t) {
-                push_token(events, request.external_id, out.emitted[t]);
-                request.generated_ids.push_back(out.emitted[t]);
+                const int32_t token = request.thinking.tokens != 0u &&
+                    request.generated >= request.thinking.tokens
+                    ? request.thinking.close_token : out.emitted[t];
+                if (token == request.thinking.close_token) request.thinking.tokens = 0u;
+                request.pending_token = token;
+                push_token(events, request.external_id, token);
+                request.generated_ids.push_back(token);
                 if (state.config_.ngram.enabled) {
-                    request.ngram.ingest_timed(out.emitted[t]);
+                    request.ngram.ingest_timed(token);
                 }
-                request.post_thinking.ingest_token(out.emitted[t]);
+                request.post_thinking.ingest_token(token);
                 if (shelf::runtime::ja_langmix_guard_enabled()) {
-                    request.langmix.ingest_token(out.emitted[t]);
+                    request.langmix.ingest_token(token);
                 }
                 request.generated += 1u;
             }
@@ -1213,13 +1219,14 @@ struct ServeController::Impl {
                 request.post_thinking.resolve(request.base_sampling);
             mtp.batch.drafters[request.drafter_slot]->sampling = next_sampling;
             request.stochastic = next_sampling.temperature != 0.0f;
-            request.pending_token = out.pending_token;
             mtp.accepted_drafts += out.num_accepted;
             mtp.emitted_tokens += out.emitted_count;
             log_decode_interval(request.external_id, request.timing, request.generated);
             const bool length_done = request.generated >= request.max_new_tokens;
-            finished[j] = out.finished || length_done;
-            reasons[j] = out.finished ? "stop" : "length";
+            const bool stop = !request.ignore_eos && shelf::scheduling::is_stop_token(
+                state.model().hybrid_config().stop_tokens, request.pending_token);
+            finished[j] = stop || length_done;
+            reasons[j] = stop ? "stop" : "length";
         }
         for (std::size_t j = slots.size(); j-- > 0u;) {
             if (!finished[j]) continue;
@@ -1272,6 +1279,17 @@ struct ServeController::Impl {
         }
         if (is_recent_terminal(external_request_id)) {
             outcome.message = "duplicate or concurrent request_id";
+            return outcome;
+        }
+        if (request.input_ids.empty() || request.max_new_tokens == 0u) {
+            outcome.message = "MTP requires input tokens and a positive generation limit";
+            return outcome;
+        }
+        if (request.thinking.tokens != 0u &&
+            (request.thinking.close_token < 0 ||
+             static_cast<uint32_t>(request.thinking.close_token) >= state.executor().model.geometry.vocab_size ||
+             request.thinking.tokens > request.max_new_tokens)) {
+            outcome.message = "invalid reasoning budget or close token";
             return outcome;
         }
         if (mtp.free_slots.empty()) {
@@ -1430,6 +1448,7 @@ struct ServeController::Impl {
             pending->timing = timing;
             pending->prefill_started = std::chrono::steady_clock::now();
             pending->ignore_eos = request.ignore_eos;
+            pending->thinking = request.thinking;
             pending->base_sampling = base_sampling;
             pending->post_thinking = post_thinking;
             pending->langmix = std::move(langmix);
@@ -1507,6 +1526,8 @@ struct ServeController::Impl {
         admitted->generated_ids.push_back(prefill.value().pending_token);
         admitted->timing = timing;
         admitted->prefill_ms = prefill_ms;
+        admitted->thinking = request.thinking;
+        if (admitted->pending_token == admitted->thinking.close_token) admitted->thinking.tokens = 0u;
         admitted->base_sampling = base_sampling;
         admitted->post_thinking = post_thinking;
         admitted->post_thinking.ingest_token(admitted->pending_token);
@@ -2117,9 +2138,10 @@ Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
 
 void ServeController::step(std::vector<ServeEvent>& events) {
     runtime::ScopedJaLangMixTables guard_tables(impl_->state.langmix_);
+    impl_->mtp_flush_deferred_warmups(events);
+    if (!impl_->inflight.empty()) impl_->step_batcher(events);
     if (impl_->mtp.enabled &&
         (!impl_->mtp.active.empty() || !impl_->mtp.pending_prefill.empty())) {
-        impl_->mtp_flush_deferred_warmups(events);
         const uint32_t pdi = impl_->state.config_.prefill_decode_interval;
         const bool decode_due =
             !impl_->mtp.active.empty() &&
@@ -2132,7 +2154,6 @@ void ServeController::step(std::vector<ServeEvent>& events) {
             impl_->mtp_step(events);
         }
     }
-    if (!impl_->inflight.empty()) impl_->step_batcher(events);
 }
 
 bool ServeController::cancel(int64_t external_request_id,
@@ -2165,6 +2186,8 @@ bool ServeController::cancel(int64_t external_request_id,
 
 void ServeController::cancel_all_inflight(std::vector<ServeEvent>& events) {
     impl_->cancel_all_inflight(events);
+    while (!impl_->mtp.active.empty()) cancel(impl_->mtp.active.back()->external_id, events);
+    while (!impl_->mtp.pending_prefill.empty()) cancel(impl_->mtp.pending_prefill.back()->external_id, events);
 }
 
 void ServeController::abandon_inflight(int64_t external_request_id,
@@ -2177,7 +2200,7 @@ void ServeController::abandon_inflight(int64_t external_request_id,
 }
 
 void ServeController::request_shutdown(std::vector<ServeEvent>& events) {
-    impl_->cancel_all_inflight(events);
+    cancel_all_inflight(events);
     impl_->exit_requested = true;
 }
 
@@ -2296,8 +2319,8 @@ ServeStats ServeController::stats() const {
     out.total_pages = snapshot.total_pages;
     out.used_pages = snapshot.physical_used_pages;
     out.free_pages = snapshot.physical_free_pages;
-    out.active_requests = snapshot.active_requests;
-    out.queued_requests = impl_->session.queued_request_count();
+    out.active_requests = snapshot.active_requests + impl_->mtp.active.size();
+    out.queued_requests = impl_->session.queued_request_count() + impl_->mtp.pending_prefill.size();
     out.banker_safe = snapshot.banker_safe;
     out.overcommit_pages = snapshot.overcommit_pages;
     return out;

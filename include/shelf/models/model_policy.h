@@ -88,6 +88,8 @@ struct MtpReserveRequest {
     runtime::EffectiveRopeProfile rope_profile{};
 };
 
+std::size_t mtp_coarse_head_reserve_bytes(const LoadedModel& model) noexcept;
+
 std::size_t mtp_drafter_reserve_bytes(const LoadedModel& model,
                                       const MtpReserveRequest& request,
                                       bool batched, std::size_t max_requests);

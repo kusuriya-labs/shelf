@@ -501,7 +501,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     }
     if (::fcntl(STDIN_FILENO, F_SETFL, flags) < 0 && !input.error) input.error = errno;
     if (input.error) fprintf(stderr, "serve stdin: %s\n", std::strerror(input.error));
-    if (serve->has_inflight()) {
+    if (serve->busy()) {
         std::vector<ServeEvent> events;
         serve->cancel_all_inflight(events);
         emit_events(events);

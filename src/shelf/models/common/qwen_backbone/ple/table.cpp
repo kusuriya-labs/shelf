@@ -694,26 +694,33 @@ Status PleTable::gather_bf16_into(
     if (parallel_ok) {
         const std::size_t worker_count = std::min<std::size_t>(8u, out_len / 32u);
         std::vector<Status> errors(worker_count, Status::make_ok());
-        std::vector<std::thread> workers;
+        std::vector<float> scratch(worker_count * row_width_);
+        std::vector<std::jthread> workers;
         workers.reserve(worker_count);
-        for (std::size_t w = 0u; w < worker_count; ++w) {
+        auto decode_range = [&](std::size_t w) {
             const std::size_t begin = total_rows * w / worker_count;
             const std::size_t end = total_rows * (w + 1u) / worker_count;
-            workers.emplace_back([&, w, begin, end]() {
-                std::vector<float> decoded(row_width_);
-                for (std::size_t i = begin; i < end; ++i) {
-                    Status st = decode_row_into(row_ids[i], true, decoded);
-                    if (!st.ok()) {
-                        errors[w] = st;
-                        return;
-                    }
-                    bf16_t* dst = out.data() + i * row_width_;
-                    for (std::uint32_t j = 0u; j < row_width_; ++j) {
-                        dst[j] = bf16_t{shelf::f32_to_bf16_rne(decoded[j])};
-                    }
+            std::span<float> decoded(scratch.data() + w * row_width_, row_width_);
+            for (std::size_t i = begin; i < end; ++i) {
+                Status st = decode_row_into(row_ids[i], true, decoded);
+                if (!st.ok()) {
+                    errors[w] = std::move(st);
+                    return;
                 }
-            });
+                bf16_t* dst = out.data() + i * row_width_;
+                for (std::uint32_t j = 0u; j < row_width_; ++j) {
+                    dst[j] = bf16_t{shelf::f32_to_bf16_rne(decoded[j])};
+                }
+            }
+        };
+        try {
+            for (std::size_t w = 1u; w < worker_count; ++w) {
+                workers.emplace_back(decode_range, w);
+            }
+        } catch (const std::system_error&) {
+            for (std::size_t w = workers.size() + 1u; w < worker_count; ++w) decode_range(w);
         }
+        decode_range(0u);
         for (auto& worker : workers) worker.join();
         for (const Status& err : errors) {
             if (!err.ok()) return err;
@@ -743,6 +750,9 @@ Status PleTable::gather_bf16_into(
 
 Result<std::vector<bf16_t>> PleTable::gather_bf16(
     const std::vector<std::int32_t>& history, std::size_t out_len) const {
+    if (out_len == 0u || out_len > history.size()) {
+        return Status::invalid_argument("PLE hash output length is invalid", __FILE__, __LINE__);
+    }
     const std::size_t head_count = head_offsets_.size();
     std::vector<bf16_t> out(out_len * head_count * row_width_);
     Status st = gather_bf16_into(history, out_len, out);

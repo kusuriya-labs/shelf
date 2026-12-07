@@ -130,6 +130,9 @@ int main() {
         const PleTable& table = loaded.value();
         const std::uint32_t width = table.head_count() * table.row_width();
         const std::int32_t eos = config.ple.eos_token_id;
+        check(!table.gather_bf16({1}, SIZE_MAX).ok(), "invalid length rejected before allocation");
+        std::vector<shelf::bf16_t> short_output(width - 1u);
+        check(!table.gather_bf16_into({1}, 1u, short_output).ok(), "short gather buffer rejected");
         struct BatchCase {
             std::vector<std::int32_t> prefix;
             std::vector<std::int32_t> tokens;

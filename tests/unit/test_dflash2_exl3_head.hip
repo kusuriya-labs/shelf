@@ -90,6 +90,7 @@ int check_head() {
             hipMemcpy(ranked.data(), args.accum, ranked.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess ||
             hipMemcpy(selected.data(), args.selected, selected.size() * sizeof(int32_t), hipMemcpyDeviceToHost) != hipSuccess) return 1;
         std::vector<int32_t> expected_blocks(n / 128);
+        std::vector<bool> row_blocks(rows * (n / 128));
         for (uint32_t row = 0; row < rows; ++row) {
             std::vector<float> peaks(n / 128);
             for (uint32_t group = 0; group < peaks.size(); ++group) {
@@ -98,8 +99,10 @@ int check_head() {
             }
             auto sorted = peaks;
             std::sort(sorted.rbegin(), sorted.rend());
-            for (uint32_t group = 0; group < peaks.size(); ++group)
-                expected_blocks[group] |= peaks[group] >= sorted[args.keep - 1];
+            for (uint32_t group = 0; group < peaks.size(); ++group) {
+                row_blocks[row * peaks.size() + group] = peaks[group] >= sorted[args.keep - 1];
+                expected_blocks[group] |= row_blocks[row * peaks.size() + group];
+            }
         }
         if (selected != expected_blocks) return 1;
         for (uint32_t row = 0; row < rows; ++row) {
@@ -122,10 +125,18 @@ int check_head() {
         for (uint32_t row = 0; row < rows; ++row) {
             for (uint32_t col = 0; col < n; ++col) {
                 const auto i = row * n + col;
-                const bool fine = selected[col / 128];
+                const bool fine = row_blocks[row * (n / 128) + col / 128];
                 const float ref = fine ? output[row * stride + col] : -INFINITY;
                 if (masked_logits[i] != ref) return 1;
             }
+        }
+        args.keep = n / 128 + 1;
+        if (shelf::kernel::launch_dflash2_coarse_head(args, nullptr) != hipSuccess ||
+            hipMemcpy(masked_logits.data(), args.logits, masked_logits.size() * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) return 1;
+        for (uint32_t row = 0; row < rows; ++row) {
+            if (!std::equal(masked_logits.begin() + row * n, masked_logits.begin() + (row + 1) * n,
+                            output.begin() + row * stride)) return 1;
         }
         args.keep = 0;
         args.maxima = nullptr;
@@ -136,6 +147,33 @@ int check_head() {
         if (hipMemcpy(coarse_null.data(), args.logits, coarse_null.size() * sizeof(float),
                       hipMemcpyDeviceToHost) != hipSuccess) return 1;
         if (coarse_null != coarse) return 1;
+        args.rows = 1;
+        args.keep = 1;
+        args.maxima = peaks.data<float>();
+        args.selected = mask.data<int32_t>();
+        args.mask_unselected_logits = true;
+        for (uint32_t col = 0; col < n; ++col) {
+            scales[col] = col < 128 ? 0x7e00u : (coarse[col] > 0.0f ? 0xbc00u : 0x3c00u);
+        }
+        if (hipMemcpy(weight.exl3_svh.data<void>(), scales.data(), n * sizeof(uint16_t),
+                      hipMemcpyHostToDevice) != hipSuccess ||
+            shelf::kernel::launch_dflash2_coarse_head(args, nullptr) != hipSuccess ||
+            hipMemcpy(selected.data(), args.selected, selected.size() * sizeof(int32_t),
+                      hipMemcpyDeviceToHost) != hipSuccess) return 1;
+        std::vector<float> finite_peaks(n / 128, -INFINITY);
+        for (uint32_t col = 128; col < n; ++col) {
+            finite_peaks[col / 128] = std::max(finite_peaks[col / 128], -std::abs(coarse[col]));
+        }
+        const float best = *std::max_element(finite_peaks.begin(), finite_peaks.end());
+        for (uint32_t group = 0; group < selected.size(); ++group) {
+            if (selected[group] != (finite_peaks[group] == best)) return 1;
+        }
+        args.rows = shelf::kernel::kDFlash2CoarseMaxRows + 1u;
+        if (shelf::kernel::launch_dflash2_coarse_head(args, nullptr) != hipErrorInvalidValue) return 1;
+        args.rows = 1;
+        args.vocab = n - 1u;
+        if (shelf::kernel::launch_dflash2_coarse_head(args, nullptr) != hipErrorInvalidValue) return 1;
+
     }
     double error = 0.0, norm = 0.0;
     for (uint32_t r = 0; r < rows; ++r) {

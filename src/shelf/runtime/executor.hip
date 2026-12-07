@@ -90,6 +90,7 @@ Status build_host_execution_context(
     uint32_t actual_sampled_outputs,
     uint32_t actual_stochastic_outputs,
     uint32_t request_count,
+    const DeviceRequestDescriptor* staged_requests,
     uint32_t num_decode_requests,
     uint32_t num_verify_requests,
     uint32_t num_prefill_requests,
@@ -337,7 +338,7 @@ Status build_host_execution_context(
         ctx.exl3_rowsum = ws_base + exl3_rowsum_offset;
         ctx.exl3_rowsum_bytes = workspace_bytes - exl3_rowsum_offset;
     }
-    if (executor.coarse_lm_head.ndim() != 0u && executor.coarse_lm_head_source != nullptr) {
+    if (options.allow_coarse_lm_head && executor.coarse_lm_head_source != nullptr) {
         ctx.coarse_lm_head = executor.coarse_lm_head.data<uint32_t>();
         ctx.coarse_lm_head_source = executor.coarse_lm_head_source;
         ctx.coarse_lm_head_maxima = executor.coarse_lm_head_maxima.ndim() != 0u
@@ -381,8 +382,7 @@ Status build_host_execution_context(
     }
     ctx.actual_sampled_outputs = actual_sampled_outputs;
     ctx.actual_stochastic_outputs = actual_stochastic_outputs;
-    ctx.staged_requests = static_cast<
-        const ::shelf::runtime::DeviceRequestDescriptor*>(executor.host_request_staging);
+    ctx.staged_requests = staged_requests;
     ctx.staged_request_count = request_count;
     uint32_t staged_verify = 0u;
     if (ctx.staged_requests != nullptr) {
@@ -1183,7 +1183,7 @@ Result<PendingBatch> submit_co_batch(
     {
         const Status ctx_status = build_host_execution_context(
             executor, *program, status_ptr, N, prep.num_outputs,
-            prep.num_sampled_outputs, prep.num_stochastic_outputs, R,
+            prep.num_sampled_outputs, prep.num_stochastic_outputs, R, staging,
             num_decode, num_verify, num_prefill,
             min_visible_tokens, max_visible_tokens, exec_role, options,
             prep.stochastic_topk_eligible, prep.stochastic_top_k, ctx);
@@ -1804,13 +1804,13 @@ Result<PendingBatch> submit_co_batch(
 
         stq = launch_program_run(executor, *program, ctx, stream, dispatch_count, gpu_started);
         if (!stq.ok()) return stq;
-        auto* host_status = static_cast<uint32_t*>(executor.host_status_staging) + sslot;
-        if (executor.host_status_staging == nullptr) {
+        auto* host_status = static_cast<uint32_t*>(executor.host_status_staging);
+        if (host_status == nullptr) {
             return Status::invalid_state("host status staging not allocated",
                                          __FILE__, __LINE__);
         }
         const hipError_t stage_err = hipMemcpyAsync(
-            host_status, executor.execution_status.data<uint32_t>(),
+            host_status + sslot, executor.execution_status.data<uint32_t>(),
             sizeof(uint32_t), hipMemcpyDeviceToHost, stream);
         if (stage_err != hipSuccess) {
             return Status::hip_error("hipMemcpyAsync execution_status",
@@ -2140,7 +2140,7 @@ Result<PendingBatch> submit_co_batch(
         shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
         return completion_publish;
     }
-    pending.generation = submission_id;
+    pending.generation = (submission_id << 1u) | sslot;
 
     hipError_t re = hipEventRecord(done, stream);
     if (re != hipSuccess) {
@@ -4084,6 +4084,30 @@ Result<BatchExecutionOutput> complete_batch(
     return out;
 }
 
+Result<BatchExecutionOutput> complete_batch_with_samples(
+    Executor& executor, PendingBatch&& pending, hipStream_t stream, uint32_t count) {
+    const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(int32_t);
+    const bool fits = count <= pending.output.num_outputs &&
+        bytes <= executor.host_sampled_staging_bytes &&
+        (count == 0u || executor.host_sampled_staging != nullptr);
+    hipError_t copy = hipSuccess;
+    if (fits && count != 0u) {
+        copy = hipMemcpyAsync(executor.host_sampled_staging,
+                              pending.output.sampled_tokens.data<int32_t>(),
+                              bytes, hipMemcpyDeviceToHost, stream);
+    }
+    auto completed = complete_batch(executor, std::move(pending), stream);
+    if (executor.cpu_moe && copy == hipSuccess && fits && count != 0u) {
+        copy = hipStreamSynchronize(stream);
+    }
+    if (!completed.ok()) return completed.status();
+    if (!fits) return Status::out_of_range("sample staging size mismatch", __FILE__, __LINE__);
+    if (copy != hipSuccess) {
+        return Status::hip_error("batch sample copy", hipGetErrorString(copy), __FILE__, __LINE__);
+    }
+    return completed;
+}
+
 Status release_pending_batch_async(
     Executor& executor,
     PendingBatch&& pending) noexcept {
@@ -4242,13 +4266,13 @@ DecodeStatus poll_decode(const Executor& executor, uint64_t generation) noexcept
     if (generation == 0u) return DecodeStatus::Pending;
     const uint32_t published = ::shelf::runtime::stream_signal_load(
         executor.completion_signal);
-    if (published != static_cast<uint32_t>(generation)) {
+    if (published != static_cast<uint32_t>(generation >> 1u)) {
         return DecodeStatus::Pending;
     }
     const auto* host_status =
         static_cast<const uint32_t*>(executor.host_status_staging);
     if (host_status == nullptr) return DecodeStatus::Error;
-    return *host_status ==
+    return host_status[generation & 1u] ==
                    static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE)
                ? DecodeStatus::Complete
                : DecodeStatus::Error;

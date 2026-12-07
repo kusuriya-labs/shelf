@@ -94,7 +94,7 @@ __global__ void coarse_rotate(DFlash2CoarseHeadArgs a) {
     if (a.maxima) {
         float peak = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
         for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d));
-        if (!lane) a.maxima[blockIdx.y * (a.vocab / 128) + group] = peak;
+        if (!lane) a.maxima[blockIdx.y * (a.vocab / 128) + group] = fmaxf(peak, -INFINITY);
     }
 }
 
@@ -145,7 +145,10 @@ __global__ void refine_rotate(DFlash2CoarseHeadArgs a) {
     __shared__ float scratch[128];
     const uint32_t col = blockIdx.x * 128 + threadIdx.x;
     const uint32_t offset = blockIdx.y * a.vocab + col;
-    if (a.selected[blockIdx.x]) {
+    const bool selected = a.mask_unselected_logits
+        ? a.maxima[blockIdx.y * (a.vocab / 128) + blockIdx.x] != 0.0f
+        : a.selected[blockIdx.x] != 0;
+    if (selected) {
         const float v = exl3_detail::fwht128_smem(a.accum[offset], scratch, threadIdx.x);
         const float logit = v * kInvSqrt128 * f16_bits_to_f32(a.svh[col]);
         a.logits[offset] = logit;

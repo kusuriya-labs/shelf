@@ -80,12 +80,13 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
   として送出し、その chunk の MTP 41 層目ウォームアップは次の `step()` 先頭へ遅延させることで、
   初回トークン（TTFT）前の MTP ブロックを解消する。同時実行数が AR 領域（既定 `b >= 7`）かつ
   ring 窓が有効な場合は、MTP 41 層目ウォームアップ自体を省略する。prefix cache 有効時は
-  page 境界スナップショット整合のため従来の admit 時 `mtp_spec_prefill` を使う。
+  page 境界を保存するため admit 時に `mtp_spec_prefill` を使う。スナップショットは有効な KV の開始位置と sink・境界整列の状態も保存する。
+- 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。
 - 各 round では同時実行 request 数 `b` に応じてドラフト数を適応制御する（`SHELF_MTP_ADAPTIVE_K=1`
   既定有効。`b <= 2` は設定値 `K`、`b = 3..6` は `min(K, 1)`、`b >= 7` は `K = 0`）。
   `K = 0` のスロットは直列 `B=1` ではなく単一のバッチ `DECODE` forward にまとめて実行する。
   AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
-  （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。
+  （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
 - 融合 verify を使う target は active な request の target verify を 1 forward にまとめる。
   融合する request の数は round ごとに変わるため、融合 verify では数値が round の row 数に
   依存しないことが要件になる（下記「verify の行数不変性」）。
@@ -267,15 +268,16 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    を使い、複数行を含む場合は通常の `PREFILL` で実行する。
 2. **draft loop**: `i = 1..K-1` について、token は `draft[i-1]`、hidden は直前の
    MTP normed hidden、position は `position + i - 1`。greedy で `draft[i]` を得る。
-   単一 GPU の EXL3-INT8 6-bit `lm_head` では、ロード時に生成した 3-bit 粗ヘッド
+   Qwen4 を単一 GPU で実行し、バッチ内の全要求が greedy で、非分割の EXL3-INT8 6-bit `lm_head` を使う場合は、ロード時に生成した 3-bit 粗ヘッド
    （`SHELF_MTP_COARSE_HEAD=1` 既定有効、`SHELF_MTP_COARSE_HEAD_KEEP` で上位ブロックの
-   6-bit 精査数を調整）をドラフト生成段のみに使用する（target verify は常にフル 6-bit
-   `lm_head` のため出力分布は不変）。
+   6-bit 精査数を調整）をドラフト生成段のみに使用する。target verify は元の 6-bit `lm_head` を使う。
+   検証の行数やバッチ構成が変わると、近接した logits の丸めで greedy の生成列が変わる場合がある。
+   [分割実行と greedy の実測](../perf/qwen4-mtp-ranks.md) を参照。
    同一 draft 長かつ単一 rank の batch / 単発 draft では、`submit_batch` と
    `release_pending_batch_async`、2 スロットのピン留めステージングおよび
    `draft_step_tokens_device`（`TokenIdsLocation::Device`）により Depth 0→1 を
    ストリーム同期なしでパイプライン化し、窓内に収まる区間では `mask_all_ones` で
-   マスク転送自体を省略した上で、verify 前に 1 回の同期で全深さの候補を取得する。
+   マスク転送を省略する。2 段ごとと最終段で完了を確認して候補を取得する。
 3. **verify**: dense や qwen4exp では `[pending, draft0..draftK-1]` の `K+1` row（複数要求時は各要求の検証行）を
    `SPEC_VERIFY` で 1 forward に流す（qwen4exp の Verify は BF16 KV で 2～8 行、Qwen4-35B-A3B の ROTG4 KV で 2～64 行のとき、
    Verify Megakernel で融合実行する）。単一 GPU 時は `submit_batch` にピン留め `host_sampled_staging`

@@ -846,6 +846,7 @@ public:
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();
         input.wide_hidden = true;
+        input.coarse_lm_head = lm_head_override ? lm_head_override : &model_->weights().lm_head;
         return input;
     }
 
@@ -1062,6 +1063,7 @@ public:
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();
         input.wide_hidden = true;
+        input.coarse_lm_head = lm_head_override ? lm_head_override : &model_->weights().lm_head;
         return input;
     }
 

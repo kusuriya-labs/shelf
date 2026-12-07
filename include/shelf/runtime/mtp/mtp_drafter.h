@@ -218,6 +218,7 @@ struct MtpDrafter {
 // runs on grouped expert rows also names the workspace term those rows add, because the
 // shared executor estimate cannot take it from a dense intermediate width.
 struct MtpDrafterInput {
+    const shelf::weights::MatrixWeight* coarse_lm_head = nullptr;
     MtpDraftGeometry geometry;
     const shelf::weights::MatrixWeight* embed_tokens = nullptr;
     shelf::runtime::LoweredPrimitives lowered;
@@ -368,6 +369,9 @@ struct MtpDraftSnapshot {
     uint64_t key = 0;
     uint32_t prefix_position = 0;
     uint32_t mtp_position = 0;
+    uint32_t kv_valid_from = 0u;
+    bool sink_valid = true;
+    bool needs_block_align = false;
     uint32_t last_position = 0;
     uint64_t sample_index = 0;
     std::vector<int32_t> last_tokens;
@@ -455,6 +459,8 @@ Status mtp_cache_target_hidden(
     uint32_t rows,
     uint32_t dst_row,
     hipStream_t stream);
+
+bool mtp_coarse_head_enabled() noexcept;
 
 uint32_t mtp_adaptive_drafts_for_batch(
     uint32_t configured_drafts,
