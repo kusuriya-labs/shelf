@@ -63,6 +63,7 @@ class SafetensorsReader {
                                    std::uint64_t unit_count) const;
       std::uint64_t file_size() const;
       Status populate_read() const;
+      Status populate_missing_pages() const;
       Status advise_willneed() const;
       Status advise_random() const;
       Status lock_pages() const;

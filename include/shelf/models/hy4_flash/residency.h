@@ -8,6 +8,7 @@
 #include <shelf/models/hy4_flash/graph.h>
 #include <algorithm>
 #include <atomic>
+#include <future>
 #include <memory>
 #include <string_view>
 
@@ -184,6 +185,15 @@ struct Residency {
     size_t target_victim = 0, draft_victim = 0;
     std::array<GraphInput *, 4> graph_input{};
     std::array<BatchGraphInput *, 4> batch_input{};
+    struct SharedEngramLayer {
+        std::vector<uint8_t> data;
+        WorkerError error;
+    };
+    std::array<std::vector<uint8_t>, 4> shared_engram;
+    std::array<std::array<std::shared_future<SharedEngramLayer>, 4>, 4> shared_engram_futures;
+    void prefetch_shared_engram(const std::vector<int> &ids, const std::vector<int> &prior);
+    const std::vector<uint8_t> &take_shared_engram(int rank, int group);
+    void wait_shared_engram() noexcept;
     uint64_t target_replays = 0, draft_replays = 0;
     std::array<std::array<std::array<RankEvent, 2>, 4>, 4> ready{}, ack{};
     std::array<std::array<int, 4>, 4> parity{};

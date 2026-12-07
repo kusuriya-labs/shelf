@@ -2,8 +2,10 @@
 
 #include <shelf/models/hy4_flash/residency.h>
 #include <shelf/models/hy4_flash/linear.h>
+#include <array>
 #include <future>
 #include <optional>
+#include <span>
 
 namespace shelf::hy4 {
 struct Mat {
@@ -17,6 +19,11 @@ struct Param {
     io::SType type;
 };
 
+void gather_engram_into(const Checkpoint &model, int layer, int rows, std::span<const int> ids,
+                        const std::vector<int> &prior, uint8_t *dst);
+void gather_engram_layers_for_rank(const Checkpoint &model, int rank, int ranks, int rows,
+                                   std::span<const int> ids, const std::vector<int> &prior,
+                                   std::array<std::vector<uint8_t>, 4> &out);
 std::vector<uint8_t> gather_engram(const Checkpoint &model, int layer, int rows, const std::vector<int> &ids,
                                    const std::vector<int> &prior);
 
@@ -34,6 +41,8 @@ class Ops {
     };
     std::future<EngramResult> engram_future;
     std::optional<std::array<std::vector<uint8_t>, 4>> engram_data;
+    const std::array<std::vector<uint8_t>, 4> *shared_engram = nullptr;
+    bool use_shared_engram_prefetch = false;
     const int *prefill_ids = nullptr;
     hipStream_t stream = nullptr;
     const Hy4StepParams *params = nullptr;

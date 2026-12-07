@@ -346,15 +346,46 @@ Status SafetensorsReader::lock_pages() const {
     return Status::make_ok();
 }
 
-Result<std::size_t> SafetensorsReader::resident_pages() const {
-    long page_size = sysconf(_SC_PAGESIZE);
+namespace {
+Result<std::vector<unsigned char>> page_residency(const MappedFile& map, long page_size) {
     if (page_size <= 0)
         return Status::invalid_state("page size の取得に失敗しました", __FILE__, __LINE__);
-    auto size = pimpl_->file_map.size;
-    std::vector<unsigned char> present((size + page_size - 1) / page_size);
-    if (mincore(pimpl_->file_map.data, size, present.data()) != 0)
+    std::vector<unsigned char> present((map.size + page_size - 1) / page_size);
+    if (mincore(map.data, map.size, present.data()) != 0)
         return Status::invalid_state(std::strerror(errno), __FILE__, __LINE__);
-    return std::count_if(present.begin(), present.end(), [](unsigned char v) { return v & 1; });
+    return present;
+}
+}
+
+Result<std::size_t> SafetensorsReader::resident_pages() const {
+    auto present = page_residency(pimpl_->file_map, sysconf(_SC_PAGESIZE));
+    if (!present.ok())
+        return present.status();
+    const auto& pages = present.value();
+    return std::count_if(pages.begin(), pages.end(), [](unsigned char v) { return v & 1; });
+}
+
+Status SafetensorsReader::populate_missing_pages() const {
+    const auto& map = pimpl_->file_map;
+    const long page_size = sysconf(_SC_PAGESIZE);
+    auto present = page_residency(map, page_size);
+    if (!present.ok())
+        return present.status();
+    const auto& pages = present.value();
+    for (std::size_t i = 0; i < pages.size();) {
+        const auto first = i;
+        while (i < pages.size() && !(pages[i] & 1u))
+            ++i;
+        if (i == first) {
+            ++i;
+            continue;
+        }
+        const auto offset = first * page_size;
+        const auto bytes = std::min(map.size - offset, (i - first) * page_size);
+        if (madvise(static_cast<char*>(map.data) + offset, bytes, MADV_POPULATE_READ) != 0)
+            return Status::invalid_state(std::strerror(errno), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
 }
 
 Result<StAxisSpan> SafetensorsReader::tensor_span(const std::string& name) const {

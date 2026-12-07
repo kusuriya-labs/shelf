@@ -583,8 +583,21 @@ void Residency::upload() {
     const auto begin = std::chrono::steady_clock::now();
     constexpr size_t chunk = 16ull << 20;
     void *buffer = nullptr;
-    check(hipHostMalloc(&buffer, ranks * chunk, hipHostMallocPortable));
     std::vector<uint16_t> nmajor_tmp;
+    std::vector<uint8_t> strided_tmp;
+    std::vector<size_t> shard_remaining;
+    if (model.host_experts == 0 && !model.weight_files.empty()) {
+        shard_remaining.assign(model.weight_files.size(), 0);
+        for (int r = 0; r < ranks; ++r)
+            for (const auto *w : model.upload_order[r])
+                if (w->file_index < shard_remaining.size())
+                    ++shard_remaining[w->file_index];
+        for (int layer = 1; layer < 42; ++layer)
+            if (const auto *w = model.find("model.layers." + std::to_string(layer) + ".mlp.gate.weight", 0))
+                if (w->file_index < shard_remaining.size())
+                    ++shard_remaining[w->file_index];
+    }
+    check(hipHostMalloc(&buffer, chunk, hipHostMallocPortable));
     try {
         for (int r = 0; r < ranks; ++r) {
             check(hipSetDevice(physical[r]));
@@ -597,26 +610,38 @@ void Residency::upload() {
                 }
             };
             for (const auto *w : model.upload_order[r]) {
-                const uint8_t *src_bytes = static_cast<const uint8_t *>(w->host);
-                if (nmajor && w->expert_trellis) {
+                const bool convert = nmajor && w->expert_trellis;
+                if (convert) {
+                    const uint16_t *src_tiles = static_cast<const uint16_t *>(w->host);
+                    if (w->host_row_stride != 0 && w->host_row_stride != w->host_row_bytes) {
+                        strided_tmp.resize(w->bytes);
+                        copy_weight_host(*w, 0, w->bytes, strided_tmp.data());
+                        src_tiles = reinterpret_cast<const uint16_t *>(strided_tmp.data());
+                    }
                     nmajor_tmp.resize(w->bytes / sizeof(uint16_t));
                     if (!quantization::exl3::exl3_tiles_to_nmajor(
-                            static_cast<const uint16_t *>(w->host), w->spec.shape[0], w->spec.shape[1],
+                            src_tiles, w->spec.shape[0], w->spec.shape[1],
                             w->spec.shape[2] / 16, nmajor_tmp.data(), 1))
                         throw std::runtime_error("N-major 変換に失敗しました");
-                    src_bytes = reinterpret_cast<const uint8_t *>(nmajor_tmp.data());
                 }
                 for (size_t n = 0; n < w->bytes;) {
-                    size_t pos = w->offset + n, first = pos / chunk * chunk;
+                    const size_t pos = w->offset + n, first = pos / chunk * chunk;
                     if (first != base) {
                         flush();
                         base = first;
                     }
-                    size_t local = pos - first, bytes = std::min(chunk - local, w->bytes - n);
-                    std::memcpy(static_cast<uint8_t *>(buffer) + local, src_bytes + n, bytes);
+                    const size_t local = pos - first, bytes = std::min(chunk - local, w->bytes - n);
+                    auto *dest = static_cast<uint8_t *>(buffer) + local;
+                    if (convert)
+                        std::memcpy(dest, reinterpret_cast<const uint8_t *>(nmajor_tmp.data()) + n, bytes);
+                    else
+                        copy_weight_host(*w, n, bytes, dest);
                     used = local + bytes;
                     n += bytes;
                 }
+                if (w->file_index < shard_remaining.size() && shard_remaining[w->file_index] > 0 &&
+                    --shard_remaining[w->file_index] == 0)
+                    model.drop_weight_file_cache(w->file_index);
             }
             flush();
         }
@@ -781,6 +806,7 @@ void Residency::upload() {
                 }
         }
     }
+    model.drop_weight_page_cache();
     check(hipSetDevice(physical[0]));
 }
 void Residency::create_event(RankEvent &event, int rank, unsigned flags) {
@@ -1595,6 +1621,9 @@ void Residency::shutdown() {
             compute[r] = nullptr;
         }
     }
+    wait_shared_engram();
+    for (auto &buf : shared_engram)
+        std::vector<uint8_t>().swap(buf);
     if (cpu_moe) {
         auto st = cpu_moe->shutdown();
         if (!st.ok())

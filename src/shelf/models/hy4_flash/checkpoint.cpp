@@ -7,11 +7,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <sys/resource.h>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <stdexcept>
 
 namespace shelf::hy4 {
@@ -83,11 +86,12 @@ Split split_name(const std::string &base, int tp, bool split_lm_head) {
         return Split::K;
     return Split::None;
 }
-Weight make_view(Checkpoint &checkpoint, const std::string &key, const Weight &source, Split split, int tp_rank,
-                 int tp_size) {
+Weight make_view(const std::string &key, const Weight &source, Split split, int tp_rank, int tp_size) {
     Weight view = source;
     view.rank = 0;
     view.offset = 0;
+    view.host_row_bytes = 0;
+    view.host_row_stride = 0;
     if (split == Split::None || tp_size == 1)
         return view;
     const size_t element = io::stype_elem_size(source.spec.dtype);
@@ -115,13 +119,9 @@ Weight make_view(Checkpoint &checkpoint, const std::string &key, const Weight &s
             require(cols % tp_size == 0, "trellis の N を TP で分割できません");
             size_t local_cols = cols / tp_size;
             size_t row_bytes = cols * bits * element, local_row = local_cols * bits * element;
-            auto buffer = std::make_unique<uint8_t[]>(rows * local_row);
-            for (size_t row = 0; row < rows; ++row)
-                std::memcpy(buffer.get() + row * local_row,
-                            static_cast<const uint8_t *>(source.host) + row * row_bytes + tp_rank * local_row,
-                            local_row);
-            view.host = buffer.get();
-            checkpoint.slices.push_back(std::move(buffer));
+            view.host = static_cast<const uint8_t *>(source.host) + size_t(tp_rank) * local_row;
+            view.host_row_bytes = local_row;
+            view.host_row_stride = row_bytes;
             view.spec.shape = {rows, local_cols, bits};
             view.bytes = rows * local_row;
         } else {
@@ -137,6 +137,31 @@ Weight make_view(Checkpoint &checkpoint, const std::string &key, const Weight &s
     }
     return view;
 }
+}
+void copy_weight_host(const Weight &weight, size_t byte_offset, size_t count, void *dst) {
+    if (count == 0)
+        return;
+    if (byte_offset > weight.bytes || count > weight.bytes - byte_offset)
+        throw std::out_of_range("重みの転送範囲がサイズを超えています");
+    const auto *src = static_cast<const uint8_t *>(weight.host);
+    if (weight.host_row_stride == 0 || weight.host_row_stride == weight.host_row_bytes) {
+        std::memcpy(dst, src + byte_offset, count);
+        return;
+    }
+    if (weight.host_row_bytes == 0 || weight.host_row_stride < weight.host_row_bytes)
+        throw std::invalid_argument("strided 重みの行幅が不正です");
+    auto *out = static_cast<uint8_t *>(dst);
+    size_t pos = byte_offset;
+    size_t rem = count;
+    while (rem > 0) {
+        const size_t row = pos / weight.host_row_bytes;
+        const size_t col = pos % weight.host_row_bytes;
+        const size_t take = std::min(rem, weight.host_row_bytes - col);
+        std::memcpy(out, src + row * weight.host_row_stride + col, take);
+        out += take;
+        pos += take;
+        rem -= take;
+    }
 }
 Owners read_owners(const Path &file) {
     const auto data = read_json(file);
@@ -192,27 +217,45 @@ void Checkpoint::populate_engram(bool lock) const {
         if (limit.rlim_cur != RLIM_INFINITY && bytes > limit.rlim_cur)
             throw std::runtime_error("Engram の固定に必要な memlock 上限が不足しています");
     }
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0)
+        throw std::runtime_error("page size の取得に失敗しました");
     for (auto index : engram_files) {
-        auto status = lock ? files.at(index).lock_pages() : files.at(index).populate_read();
+        const auto &file = files.at(index);
+        auto status = lock ? file.lock_pages() : file.populate_read();
         if (!status.ok())
             throw std::runtime_error("Engram の populate に失敗しました: " + status.message());
+        if (!lock)
+            (void)file.advise_random();
+    }
+    std::array<size_t, 4> pages{}, totals{};
+    auto measure = [&] {
+        for (size_t g = 0; g < engram_files.size(); ++g) {
+            const auto &file = files.at(engram_files[g]);
+            totals[g] = (file.file_size() + page - 1) / page;
+            pages[g] = take(file.resident_pages());
+        }
+    };
+    measure();
+    for (unsigned pass = 0; !lock && pages != totals && pass < 3; ++pass) {
+        const size_t previous = std::accumulate(pages.begin(), pages.end(), size_t{0});
+        for (size_t g = 0; g < engram_files.size(); ++g) {
+            if (pages[g] == totals[g])
+                continue;
+            auto status = files.at(engram_files[g]).populate_missing_pages();
+            if (!status.ok())
+                throw std::runtime_error("Engram の不足ページを読み込めません: " + status.message());
+        }
+        measure();
+        if (std::accumulate(pages.begin(), pages.end(), size_t{0}) <= previous)
+            break;
     }
     fprintf(stderr, "engram_populate_s=%.3f locked=%d\n",
             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count(), lock);
-    long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0)
-        throw std::runtime_error("page size の取得に失敗しました");
-    bool complete = true;
     for (size_t g = 0; g < engram_files.size(); ++g) {
-        const auto &file = files.at(engram_files[g]);
-        auto count = file.resident_pages();
-        if (!count.ok())
-            throw std::runtime_error("Engram の常駐確認に失敗しました: " + count.status().message());
-        size_t total = (file.file_size() + page - 1) / page;
-        fprintf(stderr, "engram_populate layer=%zu pages=%zu total=%zu\n", 1 + 10 * g, count.value(), total);
-        complete &= count.value() == total;
+        fprintf(stderr, "engram_populate layer=%zu pages=%zu total=%zu\n", 1 + 10 * g, pages[g], totals[g]);
     }
-    if (!complete) {
+    if (pages != totals) {
         if (lock) throw std::runtime_error("固定した Engram の常駐確認に失敗しました");
         fprintf(stderr, "engram_populate_incomplete=1\n");
     }
@@ -232,6 +275,25 @@ void Checkpoint::report_engram_residency(const char *phase) const {
     }
     fprintf(stderr, "engram_resident phase=%s pages=%zu total=%zu page_size=%ld\n",
             phase, resident, total, page);
+}
+void Checkpoint::drop_weight_file_cache(size_t index) const {
+    if (index >= weight_files.size())
+        return;
+    const auto &wf = weight_files[index];
+    const long page = sysconf(_SC_PAGESIZE);
+    if (wf.base && wf.size > 0 && page > 0 && (reinterpret_cast<uintptr_t>(wf.base) % size_t(page)) == 0)
+        (void)::madvise(const_cast<void *>(wf.base), wf.size, MADV_DONTNEED);
+    if (!wf.path.empty()) {
+        const int fd = ::open(wf.path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+    }
+}
+void Checkpoint::drop_weight_page_cache() const {
+    for (size_t i = 0; i < weight_files.size(); ++i)
+        drop_weight_file_cache(i);
 }
 Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &layout,
                        int ep_size, int tp_size, int requested_host_experts, bool requested_moe_cpu)
@@ -449,9 +511,13 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
         if (i % 10 == 1 && i <= 31) {
             auto e = p + "engram_layer.";
             raw(e + "lookup_table", io::SType::I32, {120818});
-            auto lut = static_cast<const int32_t *>(source.at(e + "lookup_table").host);
+            auto &lut_weight = source.at(e + "lookup_table");
+            auto lut = static_cast<const int32_t *>(lut_weight.host);
             auto bounds = std::minmax_element(lut, lut + 120818);
             require(*bounds.first >= 0 && *bounds.second == 92619, "Engram の正規化語彙が異なります");
+            auto &owned_lut = engram_lookup_tables[(i - 1) / 10];
+            owned_lut.assign(lut, lut + 120818);
+            lut_weight.host = owned_lut.data();
             linear(e + "value_proj", 1536, 3072);
             for (auto name : {"value_proj.bias", "unified_pre_gamma"})
                 raw(e + name, io::SType::BF16, {3072});
@@ -580,7 +646,7 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
         const Split split = split_name(base, tp, split_lm_head);
         for (int r : targets) {
             const int slice_rank = r % tp;
-            Weight view = make_view(*this, key, src, split, slice_rank, tp);
+            Weight view = make_view(key, src, split, slice_rank, tp);
             view.rank = r;
             view.offset = (bytes[r] + 15) & ~size_t(15);
             view.expert_trellis = key.ends_with(".trellis");
@@ -612,12 +678,20 @@ void Checkpoint::load(const Path &directory, bool draft) {
     }
     for (const auto &[file, keys] : shards) {
         require(Path(file).filename() == file, "shard ファイル名が不正です");
-        auto reader = take(io::SafetensorsReader::open((directory / file).string()));
+        const Path shard_path = directory / file;
+        auto reader = take(io::SafetensorsReader::open(shard_path.string()));
+        const size_t file_index = weight_files.size();
+        WeightFile wf{shard_path, nullptr, reader.file_size()};
         for (const auto &key : keys) {
             size_t length;
             auto ptr = take(reader.tensor_data(key, length));
             auto spec = take(reader.tensor_spec(key));
-            auto [entry, inserted] = source.emplace(key, Weight{std::move(spec), ptr, length, -1, 0});
+            if (!wf.base) {
+                const size_t abs_offset = reader.data_base_offset() + spec.data_begin;
+                wf.base = static_cast<const uint8_t *>(ptr) - abs_offset;
+            }
+            auto [entry, inserted] =
+                source.emplace(key, Weight{std::move(spec), ptr, length, -1, 0, false, 0, 0, file_index});
             require(inserted, "tensor 名の重複");
             if (key.ends_with(".mul1") || key.ends_with(".lookup_table"))
                 continue;
@@ -655,7 +729,7 @@ void Checkpoint::load(const Path &directory, bool draft) {
             const int slice_parts = lm_head_slice ? ranks : tp;
             for (int r : targets) {
                 const int slice_rank = lm_head_slice ? r : (r % tp);
-                Weight view = make_view(*this, key, entry->second, split, slice_rank, slice_parts);
+                Weight view = make_view(key, entry->second, split, slice_rank, slice_parts);
                 view.rank = r;
                 view.offset = (bytes[r] + 15) & ~size_t(15);
                 bytes[r] = view.offset + view.bytes;
@@ -674,6 +748,7 @@ void Checkpoint::load(const Path &directory, bool draft) {
                     row_split[r].insert(base);
             }
         }
+        weight_files.push_back(std::move(wf));
         files.push_back(std::move(reader));
     }
 }

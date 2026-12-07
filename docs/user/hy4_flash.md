@@ -71,11 +71,11 @@ build/shelf-compute hy4 generate --model-dir /path/to/model --engram-dir /path/t
   --input-ids-file prompt.ids --max-new-tokens 128 --chunk 1024 --temperature 0
 ```
 
-`generate` は Engram の行を先読みする。無効化する場合は `SHELF_HY4_ENGRAM_PREFETCH=0` を指定する。Engram を先に populate する場合は `SHELF_HY4_ENGRAM_POPULATE=1` を指定する。複数台の R9700 による実機の長時間運用は未検証である。
+`generate` は Engram の行を先読みする。無効化する場合は `SHELF_HY4_ENGRAM_PREFETCH=0` を指定する。GPU への重み転送後、生成前に Engram の 4 表を読み込むには `SHELF_HY4_ENGRAM_POPULATE=1` を指定する。複数台の R9700 による実機の長時間運用は未検証である。
 
 ## Engram の起動時読み込み
 
-server は既定で GPU への重み転送後に Engram の 4 表を populate してから ready になる。固定は既定では行わず、読み込み済みページもメモリ圧迫時に退避され得る。キャッシュ状態により全表の読み込み・固定には測定例で約 58〜242 秒かかり、固定しない populate も時間を要する。server の起動待ち時間には GPU 重み転送も加わる。
+server は既定で GPU への重み転送後に Engram の 4 表を populate してから ready になる。起動ログの `engram_populate layer=… pages=… total=…` で、各表の常駐ページ数を確認できる。4 表すべてで `pages` と `total` が一致すれば、計測時点で全ページが常駐している。固定は既定では行わず、読み込み済みページもメモリ圧迫時に退避され得る。キャッシュ状態により全表の読み込み・固定には測定例で約 58〜242 秒かかり、固定しない populate も時間を要する。server の起動待ち時間には GPU 重み転送も加わる。
 
 全表を RAM に固定するには、約 60.2 GiB にページ境界の余裕を加えた memlock の soft 上限と、OS や他の処理に必要な RAM を確保し、server 起動前に `SHELF_HY4_ENGRAM_MLOCK=1` を設定する。例えば十分な hard 上限が設定済みの場合、`ulimit -l` は KiB 単位で指定できる。
 

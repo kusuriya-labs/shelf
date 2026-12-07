@@ -4,7 +4,6 @@
 #include <array>
 #include <filesystem>
 #include <map>
-#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -20,7 +19,18 @@ struct Weight {
     int rank;
     size_t offset;
     bool expert_trellis = false;
+    size_t host_row_bytes = 0;
+    size_t host_row_stride = 0;
+    size_t file_index = ~size_t(0);
 };
+
+struct WeightFile {
+    Path path;
+    const void *base = nullptr;
+    size_t size = 0;
+};
+
+void copy_weight_host(const Weight &weight, size_t byte_offset, size_t count, void *dst);
 
 struct Checkpoint {
     Checkpoint() = default;
@@ -33,8 +43,12 @@ struct Checkpoint {
     int moe_groups() const { return tp == 4 ? 4 : ep; }
     void populate_engram(bool lock) const;
     void report_engram_residency(const char *phase) const;
+    void drop_weight_file_cache(size_t index) const;
+    void drop_weight_page_cache() const;
     void load(const Path &directory, bool draft);
     std::vector<io::SafetensorsReader> files;
+    std::vector<WeightFile> weight_files;
+    std::array<std::vector<int32_t>, 4> engram_lookup_tables;
     std::array<size_t, 4> engram_files{};
     std::map<std::string, Weight> source;
     std::array<std::map<std::string, Weight>, 4> local;
@@ -43,7 +57,6 @@ struct Checkpoint {
     std::map<std::string, std::array<int, 2>> shape;
     std::array<std::map<std::string, std::array<int, 2>>, 4> local_shape;
     std::array<std::set<std::string>, 4> row_split;
-    std::vector<std::unique_ptr<uint8_t[]>> slices;
     std::array<std::array<int, 16>, 4> moduli{};
     std::array<std::array<uint8_t, 512>, 41> expert_bits{};
     bool mixed = false;

@@ -5,6 +5,14 @@
 namespace shelf::hy4 {
 void decoder_layer(Ops &op, int layer, int start, Mat x, const std::vector<int> &history,
                    const std::vector<int> &ids, Selection &selected);
+void gather_batch_engram_into(const Checkpoint &model, int layer,
+                              const std::vector<const std::vector<int> *> &priors,
+                              const std::vector<int> &ids, std::span<const int> row_offsets,
+                              uint8_t *dst);
+void gather_batch_engram_layers_for_rank(const Checkpoint &model, int rank, int ranks,
+                                         const std::vector<const std::vector<int> *> &priors,
+                                         const std::vector<int> &ids, std::span<const int> row_offsets,
+                                         std::array<std::vector<uint8_t>, 4> &out);
 std::vector<uint8_t> gather_batch_engram(const Checkpoint &model, int layer,
         const std::vector<const std::vector<int> *> &priors, const std::vector<int> &ids, std::span<const int> row_offsets = {});
 Mat engram_batch(Ops &op, int layer, Mat x, const std::vector<const std::vector<int> *> &priors,

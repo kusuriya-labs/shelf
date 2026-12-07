@@ -770,18 +770,15 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
             input.step.position = start;
             input.step.rows = rows;
             std::copy(ids.begin(), ids.end(), input.step.ids);
-            checked(hipMemcpyAsync(&gpu.graph_input[op.rank]->step, &input.step, sizeof(input.step),
-                                   hipMemcpyHostToDevice, op.stream));
-            if (gpu.tp_size == 1)
-                checked(hipGraphLaunch(plan->entry, op.stream));
-            for (int g = 0; g < 4; ++g) {
-                auto packed = gather_engram(gpu.model, 1 + g * 10, rows, ids, history);
-                std::copy(packed.begin(), packed.end(), input.engram[g]);
-            }
-            checked(hipMemcpyAsync(gpu.graph_input[op.rank]->engram, input.engram, sizeof(input.engram),
-                                   hipMemcpyHostToDevice, op.stream));
             std::vector<int> tokens_out;
             if (gpu.tp_size > 1) {
+                gather_engram_layers_for_rank(gpu.model, op.rank, gpu.ranks, rows, ids, history, gpu.shared_engram);
+                gpu.all_barrier->arrive_and_wait();
+                for (int g = 0; g < 4; ++g) {
+                    const auto &packed = gpu.shared_engram[g];
+                    std::copy(packed.begin(), packed.end(), input.engram[g]);
+                }
+                op.copy(gpu.graph_input[op.rank], &input, sizeof(input), hipMemcpyHostToDevice);
                 gpu.all_barrier->arrive_and_wait();
                 if (op.rank == 0) {
                     plan->launch(gpu);
@@ -789,6 +786,13 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
                 }
                 gpu.all_barrier->arrive_and_wait();
             } else {
+                checked(hipMemcpyAsync(&gpu.graph_input[op.rank]->step, &input.step, sizeof(input.step),
+                                       hipMemcpyHostToDevice, op.stream));
+                checked(hipGraphLaunch(plan->entry, op.stream));
+                for (int g = 0; g < 4; ++g)
+                    gather_engram_into(gpu.model, 1 + g * 10, rows, ids, history, input.engram[g]);
+                checked(hipMemcpyAsync(gpu.graph_input[op.rank]->engram, input.engram, sizeof(input.engram),
+                                       hipMemcpyHostToDevice, op.stream));
                 plan->launch(gpu);
                 ++gpu.target_replays;
             }
@@ -820,10 +824,30 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
     else
         prior = history;
     auto prefetch = std::getenv("SHELF_HY4_ENGRAM_PREFETCH");
-    if (!prefetch || prefetch[0] != '0')
+    const bool enable_prefetch = !prefetch || prefetch[0] != '0';
+    bool shared_sync_engram = false;
+    if (gpu.tp_size > 1) {
+        if (enable_prefetch) {
+            gpu.all_barrier->arrive_and_wait();
+            if (op.rank == 0)
+                gpu.prefetch_shared_engram(ids, prior);
+            gpu.all_barrier->arrive_and_wait();
+            op.use_shared_engram_prefetch = true;
+        } else {
+            gather_engram_layers_for_rank(gpu.model, op.rank, gpu.ranks, rows, ids, prior, gpu.shared_engram);
+            gpu.all_barrier->arrive_and_wait();
+            op.shared_engram = &gpu.shared_engram;
+            shared_sync_engram = true;
+        }
+    } else if (enable_prefetch) {
         op.prefetch_engram(ids, prior);
+    }
     std::vector<int> tokens_out;
     Mat h = layers(ids, verify, need_head);
+    op.use_shared_engram_prefetch = false;
+    op.shared_engram = nullptr;
+    if (shared_sync_engram)
+        gpu.all_barrier->arrive_and_wait();
     history.insert(history.end(), ids.begin(), ids.end());
     if (need_head)
         tokens_out = predict(h, history.size() - h.rows + 1, false, dump, verify ? target_probs : nullptr);
@@ -834,6 +858,8 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
     }
     return tokens_out;
 } catch (...) {
+    op.use_shared_engram_prefetch = false;
+    op.shared_engram = nullptr;
     drain_cpu_moe(op);
     throw;
 }
@@ -1759,15 +1785,15 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
             replayed = true;
             step = batch_step(op, lanes, ids, false);
             checked(hipMemcpyAsync(&gpu.batch_input[op.rank]->step, &step, sizeof(step), hipMemcpyHostToDevice, op.stream));
-            if (gpu.tp_size == 1)
-                checked(hipGraphLaunch(plan->entry, op.stream));
-            for (int g = 0; g < 4; ++g) {
-                auto &packed = engrams[g];
-                packed = gather_batch_engram(gpu.model, 1 + 10 * g, layout.priors, ids);
-                checked(hipMemcpyAsync(gpu.batch_input[op.rank]->engram + g * packed.size(), packed.data(), packed.size(),
-                                       hipMemcpyHostToDevice, op.stream));
-            }
             if (gpu.tp_size > 1) {
+                gather_batch_engram_layers_for_rank(gpu.model, op.rank, gpu.ranks, layout.priors, ids, {},
+                                                    gpu.shared_engram);
+                gpu.all_barrier->arrive_and_wait();
+                for (int g = 0; g < 4; ++g) {
+                    const auto &packed = gpu.shared_engram[g];
+                    checked(hipMemcpyAsync(gpu.batch_input[op.rank]->engram + g * packed.size(), packed.data(),
+                                           packed.size(), hipMemcpyHostToDevice, op.stream));
+                }
                 gpu.all_barrier->arrive_and_wait();
                 if (op.rank == 0) {
                     plan->launch(gpu);
@@ -1779,6 +1805,14 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
                 logits = plan->tp_logits[op.rank];
                 tokens = plan->tp_tokens[op.rank];
             } else {
+                checked(hipGraphLaunch(plan->entry, op.stream));
+                for (int g = 0; g < 4; ++g) {
+                    auto &packed = engrams[g];
+                    packed.resize(ids.size() * 16 * 98);
+                    gather_batch_engram_into(gpu.model, 1 + 10 * g, layout.priors, ids, {}, packed.data());
+                    checked(hipMemcpyAsync(gpu.batch_input[op.rank]->engram + g * packed.size(), packed.data(),
+                                           packed.size(), hipMemcpyHostToDevice, op.stream));
+                }
                 plan->launch(gpu);
                 ++gpu.target_replays;
                 op.arena.cursor = plan->cursor;
@@ -1789,7 +1823,17 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
         }
     }
     if (!replayed) {
+        if (gpu.tp_size > 1) {
+            gather_batch_engram_layers_for_rank(gpu.model, op.rank, gpu.ranks, layout.priors, ids, layout.row_offsets,
+                                                gpu.shared_engram);
+            gpu.all_barrier->arrive_and_wait();
+            op.shared_engram = &gpu.shared_engram;
+        }
         h = verify_batch(target, layout, ids, rows);
+        if (gpu.tp_size > 1) {
+            op.shared_engram = nullptr;
+            gpu.all_barrier->arrive_and_wait();
+        }
         if (all_greedy) {
             tokens = static_cast<int *>(op.arena.next(ids.size() * sizeof(int)));
             target.head_argmax(h, tokens);
@@ -1873,6 +1917,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
             for (int i = 0; i < keep; ++i) emit(lane.id, actual[i]);
     }
 } catch (...) {
+    target.op.shared_engram = nullptr;
     drain_cpu_moe(target.op);
     throw;
 }

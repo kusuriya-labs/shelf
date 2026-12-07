@@ -410,11 +410,6 @@ int compute(int argc, char **argv) {
                checkpoint.bytes[1], checkpoint.bytes[2], checkpoint.bytes[3]);
         if (mode == "inspect")
             return 0;
-        if (mode == "generate") {
-            auto populate = std::getenv("SHELF_HY4_ENGRAM_POPULATE");
-            if (populate && std::string_view(populate) == "1")
-                checkpoint.populate_engram(false);
-        }
         std::vector<std::vector<int>> prompts;
         std::vector<int> counts;
         auto split = [](const std::string &value) {
@@ -480,6 +475,9 @@ int compute(int argc, char **argv) {
                     else serve_batch(gpu, chunk, prefix_cache != 0, prefill_decode_interval);
                 } else if (mode == "generate") {
                     gpu.upload();
+                    auto populate = std::getenv("SHELF_HY4_ENGRAM_POPULATE");
+                    if (populate && std::string_view(populate) == "1")
+                        checkpoint.populate_engram(false);
                     for (int pass = 0; pass < repeats; ++pass) {
                         if (batch_size > 1) {
                             auto results = generate_batch(gpu, prompts, counts, {chunk, temperature, seed});

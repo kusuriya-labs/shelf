@@ -589,7 +589,7 @@ Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent,
     auto capture = op.capture;
     if (gpu.tp_size > 1) {
         Mat shared{};
-        bool overlap = !capture || capture->continuous();
+        const bool overlap = !capture || (x.rows > 1 && capture->continuous());
         if (overlap)
             shared = start_shared_experts(op, prefix + "shared_experts", x);
         auto *result_f32 = static_cast<float *>(op.arena.next(size_t(x.rows) * 1536 * sizeof(float)));

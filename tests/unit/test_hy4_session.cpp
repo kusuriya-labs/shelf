@@ -1,7 +1,17 @@
+#include <shelf/models/hy4_flash/decoder.h>
 #include <shelf/models/hy4_flash/generate.h>
 #include "shelf/models/hy4_flash/slot_pages.h"
+#include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <stdexcept>
+#include <linux/magic.h>
+#include <sys/mman.h>
+#include <sys/vfs.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace shelf::hy4;
@@ -102,7 +112,232 @@ static int test_adaptive_controller() {
     return 0;
 }
 
+static void test_weight_slice_and_cache_lifecycle() {
+    constexpr size_t rows = 5;
+    constexpr size_t full_row = 24;
+    constexpr size_t tp_size = 2;
+    constexpr size_t local_row = full_row / tp_size;
+    std::vector<uint8_t> raw(rows * full_row);
+    for (size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<uint8_t>((i * 37 + 11) & 0xffu);
+
+    for (size_t tp_rank = 0; tp_rank < tp_size; ++tp_rank) {
+        Weight w{};
+        w.host = raw.data() + tp_rank * local_row;
+        w.bytes = rows * local_row;
+        w.host_row_bytes = local_row;
+        w.host_row_stride = full_row;
+
+        std::vector<uint8_t> expected(w.bytes);
+        for (size_t r = 0; r < rows; ++r)
+            std::memcpy(expected.data() + r * local_row, raw.data() + r * full_row + tp_rank * local_row, local_row);
+
+        std::vector<uint8_t> whole(w.bytes, 0);
+        copy_weight_host(w, 0, w.bytes, whole.data());
+        if (whole != expected)
+            throw std::runtime_error("strided 重みの全体コピーが一致しません");
+
+        std::vector<uint8_t> chunked(w.bytes, 0);
+        for (size_t off = 0; off < w.bytes; off += 7) {
+            const size_t take = std::min<size_t>(7, w.bytes - off);
+            copy_weight_host(w, off, take, chunked.data() + off);
+        }
+        if (chunked != expected)
+            throw std::runtime_error("strided 重みの分割コピーが一致しません");
+
+        bool threw = false;
+        try {
+            uint8_t dummy = 0;
+            copy_weight_host(w, w.bytes, 1, &dummy);
+        } catch (const std::out_of_range &) {
+            threw = true;
+        }
+        if (!threw)
+            throw std::runtime_error("範囲外コピーが拒否されませんでした");
+    }
+
+    Checkpoint cp;
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0)
+        throw std::runtime_error("page size の取得に失敗しました");
+    const size_t file_bytes = size_t(page_size) * 16;
+    auto name = (std::filesystem::temp_directory_path() / "shelf-hy4-cache-XXXXXX").string();
+    std::vector<uint8_t> payload(file_bytes, 0x5au);
+    const int fd = ::mkostemp(name.data(), O_CLOEXEC);
+    if (fd < 0)
+        throw std::runtime_error("一時ファイルを作成できません");
+    const Path tmp(name);
+    void *mapped = MAP_FAILED;
+    try {
+        size_t written = 0;
+        while (written < file_bytes) {
+            const ssize_t n = ::write(fd, payload.data() + written, file_bytes - written);
+            if (n <= 0)
+                throw std::runtime_error("一時ファイルの書き込みに失敗しました");
+            written += size_t(n);
+        }
+        if (::fsync(fd) != 0)
+            throw std::runtime_error("一時ファイルの同期に失敗しました");
+        mapped = ::mmap(nullptr, file_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped == MAP_FAILED)
+            throw std::runtime_error("一時ファイルの mmap に失敗しました");
+
+        volatile uint8_t sink = 0;
+        const auto *bytes = static_cast<const uint8_t *>(mapped);
+        for (size_t off = 0; off < file_bytes; off += size_t(page_size))
+            sink ^= bytes[off];
+        (void)sink;
+
+        std::vector<unsigned char> vec(file_bytes / size_t(page_size), 0);
+        if (::mincore(mapped, file_bytes, vec.data()) != 0)
+            throw std::runtime_error("mincore に失敗しました");
+        const size_t before = std::count_if(vec.begin(), vec.end(), [](unsigned char v) { return (v & 1u) != 0; });
+        if (before != vec.size())
+            throw std::runtime_error("fault 後のページ常駐数が一致しません");
+
+        cp.weight_files.push_back(WeightFile{tmp, mapped, file_bytes});
+        cp.drop_weight_page_cache();
+
+        std::fill(vec.begin(), vec.end(), 0);
+        if (::mincore(mapped, file_bytes, vec.data()) != 0)
+            throw std::runtime_error("解放後の mincore に失敗しました");
+        const size_t after = std::count_if(vec.begin(), vec.end(), [](unsigned char v) { return (v & 1u) != 0; });
+        struct statfs fs{};
+        if (::fstatfs(fd, &fs) != 0)
+            throw std::runtime_error("一時ファイルのファイルシステムを確認できません");
+        if (fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC && after != 0)
+            throw std::runtime_error("重みページキャッシュの解放後に常駐ページが残りました");
+        if (bytes[0] != 0x5au || bytes[file_bytes - 1] != 0x5au)
+            throw std::runtime_error("キャッシュ解放後の再読み取りに失敗しました");
+    } catch (...) {
+        ::close(fd);
+        if (mapped != MAP_FAILED)
+            ::munmap(mapped, file_bytes);
+        std::filesystem::remove(tmp);
+        throw;
+    }
+    ::close(fd);
+    ::munmap(mapped, file_bytes);
+    std::filesystem::remove(tmp);
+}
+
+static void test_rank_sharded_engram_gather() {
+    Checkpoint model;
+    std::array<std::vector<int32_t>, 4> luts;
+    std::array<std::vector<uint8_t>, 4> embeds;
+    std::array<std::vector<uint8_t>, 4> scales;
+    for (int g = 0; g < 4; ++g) {
+        const int layer = 1 + 10 * g;
+        luts[g].resize(120818);
+        for (size_t i = 0; i < luts[g].size(); ++i)
+            luts[g][i] = int((i * 13 + g * 7) % 92620);
+        size_t total_rows = 0;
+        for (int h = 0; h < 16; ++h) {
+            model.moduli[g][h] = 17 + g * 3 + h;
+            total_rows += size_t(model.moduli[g][h]);
+        }
+        embeds[g].resize(total_rows * 96);
+        scales[g].resize(total_rows * 2);
+        for (size_t i = 0; i < embeds[g].size(); ++i)
+            embeds[g][i] = static_cast<uint8_t>((i * 29 + g * 19 + 5) & 0xffu);
+        for (size_t i = 0; i < scales[g].size(); ++i)
+            scales[g][i] = static_cast<uint8_t>((i * 43 + g * 11 + 3) & 0xffu);
+        const std::string p = "model.layers." + std::to_string(layer) + ".engram_layer.";
+        const std::string table = p + "multi_head_embedding.embedding.weight";
+        model.source.emplace(p + "lookup_table",
+                             Weight{{shelf::io::SType::I32, {120818}, 0, luts[g].size() * 4}, luts[g].data(),
+                                    luts[g].size() * 4, -1, 0});
+        model.source.emplace(table,
+                             Weight{{shelf::io::SType::F8_E4M3, {total_rows, 96}, 0, embeds[g].size()}, embeds[g].data(),
+                                    embeds[g].size(), -1, 0});
+        model.source.emplace(table + ".scale",
+                             Weight{{shelf::io::SType::BF16, {total_rows, 1}, 0, scales[g].size()}, scales[g].data(),
+                                    scales[g].size(), -1, 0});
+    }
+
+    const std::vector<int> single_prior{42, 105, 777};
+    const std::vector<int> single_ids{12, 345, 6789, 1001, 55};
+    for (int ranks : {1, 2, 4}) {
+        std::array<std::vector<uint8_t>, 4> combined;
+        for (int rank = 0; rank < ranks; ++rank) {
+            std::array<std::vector<uint8_t>, 4> probe;
+            gather_engram_layers_for_rank(model, rank, ranks, int(single_ids.size()), single_ids, single_prior, probe);
+            for (int g = 0; g < 4; ++g) {
+                const bool owned = (g % ranks) == rank;
+                if (owned != !probe[g].empty())
+                    throw std::runtime_error("単一 Engram の担当層分担が一致しません");
+                if (owned)
+                    combined[g] = std::move(probe[g]);
+            }
+        }
+        for (int g = 0; g < 4; ++g) {
+            auto expected = gather_engram(model, 1 + 10 * g, int(single_ids.size()), single_ids, single_prior);
+            if (combined[g] != expected)
+                throw std::runtime_error("単一 Engram の rank 分担結果が基準と一致しません");
+        }
+    }
+
+    const std::vector<int> prior0{10, 20, 30};
+    const std::vector<int> prior1{40};
+    const std::vector<int> prior2{};
+    const std::vector<const std::vector<int> *> priors{&prior0, &prior1, &prior2};
+    const std::vector<int> uniform_ids{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const std::vector<int> ragged_ids{101, 102, 103, 201, 202, 301, 302, 303, 304, 305};
+    const std::vector<int> ragged_offsets{0, 3, 5, 10};
+
+    for (bool ragged : {false, true}) {
+        const auto &ids = ragged ? ragged_ids : uniform_ids;
+        const std::span<const int> offsets = ragged ? std::span<const int>(ragged_offsets) : std::span<const int>{};
+        for (int ranks : {1, 2, 4}) {
+            std::array<std::vector<uint8_t>, 4> combined;
+            for (int rank = 0; rank < ranks; ++rank) {
+                std::array<std::vector<uint8_t>, 4> probe;
+                gather_batch_engram_layers_for_rank(model, rank, ranks, priors, ids, offsets, probe);
+                for (int g = 0; g < 4; ++g) {
+                    const bool owned = (g % ranks) == rank;
+                    if (owned != !probe[g].empty())
+                        throw std::runtime_error("バッチ Engram の担当層分担が一致しません");
+                    if (owned)
+                        combined[g] = std::move(probe[g]);
+                }
+            }
+            for (int g = 0; g < 4; ++g) {
+                std::vector<uint8_t> expected;
+                for (size_t lane = 0; lane < priors.size(); ++lane) {
+                    const size_t first = ragged ? offsets[lane] : lane * (ids.size() / priors.size());
+                    const size_t end = ragged ? offsets[lane + 1] : first + ids.size() / priors.size();
+                    const std::vector<int> lane_ids(ids.begin() + first, ids.begin() + end);
+                    auto packed = gather_engram(model, 1 + 10 * g, int(lane_ids.size()), lane_ids, *priors[lane]);
+                    expected.insert(expected.end(), packed.begin(), packed.end());
+                }
+                if (combined[g] != expected)
+                    throw std::runtime_error("バッチ Engram の rank 分担結果が基準と一致しません");
+            }
+        }
+    }
+
+    for (const std::vector<int> offsets : {std::vector<int>{0, 5, 3, 10}, {0, 3}, {1, 3, 5, 10}, {0, 3, 5, 11}}) {
+        try {
+            (void)gather_batch_engram(model, 1, priors, ragged_ids, offsets);
+            throw std::runtime_error("不正な行境界が拒否されませんでした");
+        } catch (const std::invalid_argument &) {
+        }
+    }
+
+    std::array<std::vector<uint8_t>, 4> invalid_out;
+    bool rejected = false;
+    try {
+        gather_batch_engram_layers_for_rank(model, 4, 4, priors, uniform_ids, {}, invalid_out);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
+    if (!rejected)
+        throw std::runtime_error("不正な rank 指定が拒否されませんでした");
+}
+
 int main() {
+    test_weight_slice_and_cache_lifecycle();
+    test_rank_sharded_engram_gather();
     {
         std::vector<size_t> attempts;
         bool fail = true;

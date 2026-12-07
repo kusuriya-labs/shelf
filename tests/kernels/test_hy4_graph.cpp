@@ -97,7 +97,10 @@ void logical_lm_head_tp(Residency &gpu, Checkpoint &sharded) {
                 auto &dst_w = gpu.model.local[0].at(suffix);
                 dst_w.spec = src_w.spec;
                 dst_w.bytes = src_w.bytes;
-                checked(hipMemcpy(gpu.weight_base[0] + dst_w.offset, src_w.host, src_w.bytes, hipMemcpyHostToDevice));
+                std::vector<uint8_t> staged(src_w.bytes);
+                copy_weight_host(src_w, 0, src_w.bytes, staged.data());
+                checked(hipMemcpy(gpu.weight_base[0] + dst_w.offset, staged.data(), staged.size(),
+                                  hipMemcpyHostToDevice));
             }
         } else {
             uint8_t *wbase = static_cast<uint8_t *>(alloc(weight_bytes));
@@ -106,7 +109,9 @@ void logical_lm_head_tp(Residency &gpu, Checkpoint &sharded) {
             for (const char *suffix : {"lm_head.suh", "lm_head.svh", "lm_head.trellis"}) {
                 Weight w = sharded.at(suffix, r);
                 w.offset = off;
-                checked(hipMemcpy(wbase + off, w.host, w.bytes, hipMemcpyHostToDevice));
+                std::vector<uint8_t> staged(w.bytes);
+                copy_weight_host(w, 0, w.bytes, staged.data());
+                checked(hipMemcpy(wbase + off, staged.data(), staged.size(), hipMemcpyHostToDevice));
                 off += (w.bytes + 255) & ~size_t(255);
                 gpu.model.local[r].emplace(suffix, std::move(w));
             }
