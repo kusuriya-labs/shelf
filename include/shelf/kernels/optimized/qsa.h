@@ -136,6 +136,9 @@ struct QsaTopkArgs {
     // 0: select the top-k of the previous shortlist and the new window candidates with a
     // radix select. 1: keep the previous bitonic sort + merge path (reference for tests).
     uint32_t legacy_merge = 0;
+    int32_t* dense_blocks = nullptr;
+    uint32_t* dense_counts = nullptr;
+    uint32_t dense_row_stride = 0;
 };
 
 // One launch covers every staged request slice of a (row tile, block tile) window.

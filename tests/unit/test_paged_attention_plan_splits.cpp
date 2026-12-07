@@ -507,6 +507,131 @@ int main() {
         check(sig_32k != sig_32k_plus1 && !(key_32k == key_32k_plus1),
               "tp graph key changes across the 32768-token window boundary");
     }
+    {
+        PagedAttentionResolvedArgs a;
+        a.kv_dtype = KVCacheDType::ROTG4;
+        a.output_dtype = ValueDType::F32;
+        a.common.rows = 256u;
+        a.common.q_heads = 16u;
+        a.common.kv_heads = 2u;
+        a.common.head_dim = 256u;
+        a.common.page_tokens = 16u;
+        a.common.block_mask = kBlockMask;
+        a.common.mask_block_shift = 2u;
+        a.qsa_top_k = 512u;
+        HostExecutionContext ctx{};
+        ctx.decode_attn_partials = kPartials;
+        ctx.decode_attn_partial_bytes = kPlentyBytes;
+        ctx.spec.max_visible_tokens = 4095u;
+        const auto below = shelf::execution::plan_paged_attention(a, ctx, true);
+        check(below.use_prefill && !below.qsa_sparse,
+              "qsa sparse prefill stays disabled below 4096 visible tokens");
+        ctx.spec.max_visible_tokens = 4096u;
+        const auto at_chunk = shelf::execution::plan_paged_attention(a, ctx, true);
+        check(at_chunk.use_prefill && !at_chunk.qsa_sparse,
+              "a full 4096-token prefill chunk keeps tiled attention");
+        ctx.spec.max_visible_tokens = 4097u;
+        const auto at_min = shelf::execution::plan_paged_attention(a, ctx, true);
+        check(at_min.use_prefill && at_min.qsa_sparse && at_min.splits == 1u,
+              "qsa sparse prefill activates at 4097 visible tokens");
+    }
+    {
+        namespace rt = shelf::runtime;
+        rt::Program program;
+        auto& qsa_sel = program.dispatches.emplace_back();
+        qsa_sel.kernel_id = rt::KernelId::QSA_SELECT;
+        qsa_sel.output_count = 1u;
+        qsa_sel.output_slots[0] = 2u;
+        qsa_sel.compute_spec = 512u;
+
+        auto& attention = program.dispatches.emplace_back();
+        attention.kernel_id = rt::KernelId::PAGED_ATTENTION;
+        attention.descriptor_slot = 1u;
+        attention.group_size = 256u;
+        attention.input_count = 2u;
+        attention.output_count = 1u;
+        attention.input_slots[0] = 0u;
+        attention.input_slots[1] = 2u;
+        attention.output_slots[0] = 1u;
+        attention.rotary_dim = 4u;
+        program.states.emplace_back();
+        constexpr uint32_t width = 16u * 256u;
+        constexpr uint64_t q_bytes = 128ull * width * 2ull;
+        constexpr uint64_t out_bytes = 128ull * width * sizeof(float);
+        program.values = {
+            {rt::ValueId{0}, rt::ValueStorage::WORKSPACE, ValueDType::BF16,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, width, width, 0u, q_bytes},
+            {rt::ValueId{1}, rt::ValueStorage::WORKSPACE, ValueDType::F32,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, width, width, q_bytes, out_bytes},
+            {rt::ValueId{2}, rt::ValueStorage::WORKSPACE, ValueDType::U8,
+             rt::ValueRowDomain::TOKEN_ROWS, 0u, 2048u, 2048u, q_bytes + out_bytes,
+             128ull * 2048ull},
+        };
+        rt::DeviceRequestDescriptor reqs[2]{};
+        reqs[0].execution_class = rt::ExecutionClass::DECODE;
+        reqs[0].row_begin = 0u;
+        reqs[0].row_count = 1u;
+        reqs[1].execution_class = rt::ExecutionClass::PREFILL;
+        reqs[1].row_begin = 1u;
+        reqs[1].row_count = 64u;
+        HostExecutionContext ctx{};
+        ctx.staged_requests = reqs;
+        ctx.staged_request_count = ctx.num_requests = 2u;
+        ctx.num_decode_requests = 1u;
+        ctx.num_prefill_requests = 1u;
+        ctx.actual_rows = 65u;
+        ctx.spec.max_visible_tokens = 4096u;
+        std::vector<uint8_t> workspace(q_bytes + out_bytes + 128ull * 2048ull, 0u);
+        std::vector<uint32_t> positions(65u, 4095u);
+        std::vector<uint32_t> slots(65u, 0u);
+        std::vector<uint32_t> block_table(256u, 0u);
+        static uint8_t sink_bytes[128]{};
+        static int32_t dense_blocks[65u * 516u]{};
+        static uint32_t dense_counts[65u]{};
+        ctx.workspace = workspace.data();
+        ctx.row_positions = positions.data();
+        ctx.row_sequence_slots = slots.data();
+        ctx.model_state.block_table = {block_table.data(), 1u, 256u};
+        ctx.model_state.kv_dtype = static_cast<uint32_t>(KVCacheDType::ROTG4);
+        auto& pool = ctx.model_state.kv_rotg4;
+        pool.k_pool = pool.v_pool = sink_bytes;
+        pool.page_tokens = 16u;
+        pool.num_pages = pool.num_attention_layers = 1u;
+        pool.kv_heads = 2u;
+        pool.head_dim = 256u;
+        pool.k_slot_bytes = pool.v_slot_bytes = 136u;
+        pool.format = {4u, 4u, 16u};
+        ctx.decode_attn_partials = kPartials;
+        ctx.decode_attn_partial_bytes = kPlentyBytes;
+        ctx.qsa_dense_blocks = dense_blocks;
+        ctx.qsa_dense_counts = dense_counts;
+        ctx.qsa_dense_mask_ptr = workspace.data() + q_bytes + out_bytes;
+        ctx.qsa_dense_row_stride = 516u;
+        ctx.qsa_dense_rows = 65u;
+
+        shelf::execution::PhysicalPagedAttentionPlan phys{};
+        const auto st = shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys);
+        check(st.ok() && st.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+                  phys.physical_count == 2u &&
+                  phys.kernels[0].qsa_dense_blocks == reinterpret_cast<uint64_t>(dense_blocks) &&
+                  phys.kernels[0].qsa_dense_counts == reinterpret_cast<uint64_t>(dense_counts) &&
+                  phys.kernels[0].qsa_dense_row_stride == 516u &&
+                  phys.kernels[1].qsa_dense_blocks ==
+                      reinterpret_cast<uint64_t>(dense_blocks + 1u * 516u) &&
+                  phys.kernels[1].qsa_dense_counts ==
+                      reinterpret_cast<uint64_t>(dense_counts + 1u) &&
+                  phys.kernels[1].qsa_dense_row_stride == 516u,
+              "resolve_paged_attention_physical binds offset dense block tables per region");
+
+        ctx.qsa_dense_mask_ptr = sink_bytes;
+        shelf::execution::PhysicalPagedAttentionPlan phys_mismatch{};
+        const auto st2 =
+            shelf::execution::resolve_paged_attention_physical(program, 1u, ctx, phys_mismatch);
+        check(st2.ok() && st2.value() == shelf::execution::PhysicalResolveStatus::Applicable &&
+                  phys_mismatch.kernels[0].qsa_dense_blocks == 0u &&
+                  phys_mismatch.kernels[0].qsa_dense_counts == 0u,
+              "mismatched qsa_dense_mask_ptr falls back to bitmask safely");
+    }
 
     std::printf("\nResults: %d failed\n", failed);
     return failed > 0 ? 1 : 0;

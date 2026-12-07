@@ -369,6 +369,9 @@ struct PhysicalPagedAttentionKernel {
     uint32_t row_begin = 0;
     uint32_t source_layer = 0;
     uint32_t max_visible_tokens = 0;
+    uint64_t qsa_dense_blocks = 0;
+    uint64_t qsa_dense_counts = 0;
+    uint32_t qsa_dense_row_stride = 0;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
 };
 

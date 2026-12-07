@@ -135,6 +135,9 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
     void* d_scores = nullptr;
     void* d_state_scores = nullptr;
     void* d_state_indices = nullptr;
+    void* d_dense_blocks = nullptr;
+    void* d_dense_counts = nullptr;
+    const std::uint32_t dense_stride = ((s.top_k + 1u) + 3u) & ~3u;
     bool ok = hipMalloc(&d_q, q.size() * sizeof(shelf::bf16_t)) == hipSuccess;
     ok = ok && hipMalloc(&d_pooled, pooled.size() * sizeof(shelf::bf16_t)) == hipSuccess;
     ok = ok && hipMalloc(&d_positions, s.positions.size() * sizeof(std::uint32_t)) == hipSuccess;
@@ -152,6 +155,10 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
                              static_cast<std::size_t>(rows) * state_count * sizeof(float)) == hipSuccess;
         ok = ok && hipMalloc(&d_state_indices,
                              static_cast<std::size_t>(rows) * state_count * sizeof(std::int32_t)) == hipSuccess;
+        ok = ok && hipMalloc(&d_dense_blocks,
+                             static_cast<std::size_t>(rows) * dense_stride * sizeof(std::int32_t)) ==
+                       hipSuccess;
+        ok = ok && hipMalloc(&d_dense_counts, rows * sizeof(std::uint32_t)) == hipSuccess;
     }
     ok = ok && hipMemcpy(d_q, q.data(), q.size() * sizeof(shelf::bf16_t),
                          hipMemcpyHostToDevice) == hipSuccess;
@@ -174,6 +181,8 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
         shelf::gpu::discard_cleanup_result(hipFree(d_scores));
         shelf::gpu::discard_cleanup_result(hipFree(d_state_scores));
         shelf::gpu::discard_cleanup_result(hipFree(d_state_indices));
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_blocks));
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_counts));
         return;
     }
 
@@ -240,6 +249,9 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
         ta.top_k = s.top_k;
         ta.mask_row_bytes = mask_row_bytes;
         ta.selected_row_stride = s.top_k;
+        ta.dense_blocks = static_cast<std::int32_t*>(d_dense_blocks);
+        ta.dense_counts = static_cast<std::uint32_t*>(d_dense_counts);
+        ta.dense_row_stride = dense_stride;
         ta.first = 1u;
         ta.last = 1u;
         if (tiles == 1u) {
@@ -270,10 +282,20 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
 
     std::vector<std::int32_t> got_selected(rows * s.top_k, -2);
     std::vector<std::uint8_t> got_mask(rows * mask_row_bytes, 0u);
+    std::vector<std::int32_t> got_dense(static_cast<std::size_t>(rows) * dense_stride, -2);
+    std::vector<std::uint32_t> got_dense_counts(rows, 0u);
     ok = hipMemcpy(got_selected.data(), d_selected, got_selected.size() * sizeof(std::int32_t),
                    hipMemcpyDeviceToHost) == hipSuccess;
     ok = ok && hipMemcpy(got_mask.data(), d_mask, got_mask.size(),
                          hipMemcpyDeviceToHost) == hipSuccess;
+    if (split) {
+        ok = ok && hipMemcpy(got_dense.data(), d_dense_blocks,
+                             got_dense.size() * sizeof(std::int32_t),
+                             hipMemcpyDeviceToHost) == hipSuccess;
+        ok = ok && hipMemcpy(got_dense_counts.data(), d_dense_counts,
+                             got_dense_counts.size() * sizeof(std::uint32_t),
+                             hipMemcpyDeviceToHost) == hipSuccess;
+    }
     check(ok, label + ": read back");
 
     for (std::uint32_t row = 0; row < rows; ++row) {
@@ -331,6 +353,75 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
         check(set_bits == static_cast<std::uint32_t>(visible_blocks.size()),
               label + ": row " + std::to_string(row) +
                   " bitmap bit count matches the selection plus the tail block");
+        if (split) {
+            std::vector<std::int32_t> expected_dense = want;
+            if (tail < s.blocks && ((s.positions[row] + 1u) % s.compress) != 0u) {
+                expected_dense.push_back(static_cast<std::int32_t>(tail));
+            }
+            std::sort(expected_dense.begin(), expected_dense.end());
+            const std::uint32_t dc = got_dense_counts[row];
+            bool dense_ok = (dc == static_cast<std::uint32_t>(expected_dense.size()));
+            if (dense_ok) {
+                std::vector<std::int32_t> row_dense(
+                    got_dense.begin() + static_cast<std::size_t>(row) * dense_stride,
+                    got_dense.begin() + static_cast<std::size_t>(row) * dense_stride + dc);
+                dense_ok = (row_dense == expected_dense);
+            }
+            check(dense_ok, label + ": row " + std::to_string(row) +
+                                " dense block table matches expected blocks");
+        }
+    }
+
+    if (split && tiles == 1u) {
+        shelf::kernel::QsaTopkArgs dense_only{};
+        dense_only.scores = static_cast<const float*>(d_scores);
+        dense_only.block_mask = nullptr;
+        dense_only.selected = nullptr;
+        dense_only.dense_blocks = static_cast<std::int32_t*>(d_dense_blocks);
+        dense_only.dense_counts = static_cast<std::uint32_t*>(d_dense_counts);
+        dense_only.dense_row_stride = dense_stride;
+        dense_only.positions = static_cast<const std::uint32_t*>(d_positions);
+        dense_only.rows = rows;
+        dense_only.block_begin = 0u;
+        dense_only.block_count = s.blocks;
+        dense_only.score_row_stride = std::max(s.blocks, shelf::kernel::kQsaScoreBlockTile);
+        dense_only.blocks = s.blocks;
+        dense_only.compress_ratio = s.compress;
+        dense_only.top_k = s.top_k;
+        dense_only.first = 1u;
+        dense_only.last = 1u;
+        bool dense_only_ok =
+            hipMemset(d_dense_blocks, 0xFF,
+                      static_cast<std::size_t>(rows) * dense_stride * sizeof(std::int32_t)) ==
+                hipSuccess &&
+            hipMemset(d_dense_counts, 0, rows * sizeof(std::uint32_t)) == hipSuccess &&
+            shelf::kernel::launch_qsa_topk_single_pass(dense_only, nullptr) == hipSuccess &&
+            hipDeviceSynchronize() == hipSuccess;
+        std::vector<std::int32_t> got_dense2(got_dense.size(), -2);
+        std::vector<std::uint32_t> got_counts2(rows, 0u);
+        dense_only_ok =
+            dense_only_ok &&
+            hipMemcpy(got_dense2.data(), d_dense_blocks, got_dense2.size() * sizeof(std::int32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(got_counts2.data(), d_dense_counts, got_counts2.size() * sizeof(std::uint32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess;
+        if (dense_only_ok) {
+            for (std::uint32_t row = 0u; row < rows; ++row) {
+                if (s.row_slots[row] >= s.max_sequences) continue;
+                if (got_counts2[row] != got_dense_counts[row]) {
+                    dense_only_ok = false;
+                    break;
+                }
+                const std::size_t off = static_cast<std::size_t>(row) * dense_stride;
+                for (std::uint32_t i = 0u; i < got_counts2[row]; ++i) {
+                    if (got_dense2[off + i] != got_dense[off + i]) {
+                        dense_only_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        check(dense_only_ok, label + ": single-pass dense-only mode matches");
     }
 
     {
@@ -378,6 +469,8 @@ void run_scenario(const Scenario& s, bool split = false, std::uint32_t tiles = 1
     (void)hipFree(d_scores);
     (void)hipFree(d_state_scores);
     (void)hipFree(d_state_indices);
+    (void)hipFree(d_dense_blocks);
+    (void)hipFree(d_dense_counts);
 }
 
 }  // namespace

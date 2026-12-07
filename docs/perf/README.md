@@ -14,6 +14,7 @@
 
 ## 直近のマージ済み最適化・実測記録（2026-12-01〜07、R9700 / ROCm 10.2）
 
+- **Qwen4-35B-A3B QSA Sparse Prefill 再設計（密 `int32` ブロック表・1 Wave32 FP16 WMMA・統一 `v_perm_b32`・閾値 4097）**: `rotg4:k4v4` チャンク 4,096 で `16Ki` `7,347.46 tok/s`（`+12.57%`）、`128Ki` `7,110.45 tok/s`（`+19.97%`）、`bf16` 参照 KLD `0.027744`（`rotg4`）/ `0.026337`（`bf16`）、全 4 条件 32/32 ID 一致 → [current.md](current.md)
 - **Qwen4-35B-A3B MoE Grouped Prefill 高再利用タイル化**（`f4574082..6e794d46`）: `rotg4:k4v4` `2Ki Prefill` `6,834.17 → 8,733.38 tok/s`（`+27.8%`）、`16Ki +13.3%`、`128Ki +8.9%`、BF16 参照 KLD `0.027442` → [current.md](current.md)
 - **Qwen4-35B-A3B 長文脈 Prefill（`qsa_sparse` WMMA・単一パス QSA Indexer）**（`08e2a319..153cc1fa`）: `rotg4:k4v4` `128Ki Prefill` `3,966.08 → 6,218.77 tok/s`（`+56.8%`、境界修正後 `5,929.81 tok/s`）、`64Ki +40.2%`、`32Ki +21.4%`、32/32 ID 一致、BF16 参照 KLD `0.027644` → [current.md](current.md)
 - **Qwen4-35B-A3B Verify / BatchDecode Megakernel `M <= 64` 拡張・DFlash2 適応バッチ制御**（`3b22c66f`）: `rotg4:k4v4` TP=1 `MTP K=2 c=16` `398.35 → 505.58 tok/s`（`+26.9%`）・`DFlash2 c=2` `147.38 → 214.47`（`+45.5%`）/ `c=8` `306.19 tok/s`（`+16.6%`）、EP=2 `MTP K=2 c=16` `314.56 → 434.81 tok/s`（`+38.2%`）→ [current.md](current.md)

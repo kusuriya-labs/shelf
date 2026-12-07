@@ -327,6 +327,11 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
     if (ctx.row_sequence_slots == nullptr || ctx.row_positions == nullptr)
         return bad("qsa select: row metadata missing");
     const uint32_t rows = ctx.actual_rows;
+    ctx.qsa_dense_blocks = nullptr;
+    ctx.qsa_dense_counts = nullptr;
+    ctx.qsa_dense_mask_ptr = nullptr;
+    ctx.qsa_dense_row_stride = 0u;
+    ctx.qsa_dense_rows = 0u;
     if (rows == 0u) return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     // Every visible block fits the top-k budget, so the selection keeps all of them. The
     // attention dispatch routes the same batch to the dense path; filling the mask keeps
@@ -417,6 +422,22 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
             const uint32_t row_tile =
                 use_single_pass ? single_pass_row_tile : ::shelf::kernel::kQsaScoreRowTile;
 
+            const uint32_t dense_stride = (args.top_k + 1u + 3u) & ~3u;
+            const uint64_t dense_counts_bytes =
+                (static_cast<uint64_t>(args.rows) * sizeof(uint32_t) + 255ull) & ~255ull;
+            const uint64_t dense_blocks_bytes =
+                static_cast<uint64_t>(args.rows) * dense_stride * sizeof(int32_t);
+            const bool emit_dense = use_single_pass && args.top_k != 0u &&
+                                    (dense_counts_bytes + dense_blocks_bytes) <= ctx.qsa_topk_workspace_bytes;
+            uint8_t* dense_base = emit_dense
+                ? reinterpret_cast<uint8_t*>(ctx.qsa_topk_scores)
+                : nullptr;
+            uint32_t* dense_counts_base =
+                emit_dense ? reinterpret_cast<uint32_t*>(dense_base) : nullptr;
+            int32_t* dense_blocks_base =
+                emit_dense ? reinterpret_cast<int32_t*>(dense_base + dense_counts_bytes) : nullptr;
+            bool all_dense_emitted = emit_dense;
+
             uint32_t launches = 0u;
             for (uint32_t rc = 0u; rc < args.rows; rc += row_tile) {
                 const uint32_t rc_rows = args.rows - rc < row_tile
@@ -457,6 +478,12 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                     ta.selected_row_stride = args.selected_row_stride;
                     ta.first = 1u;
                     ta.last = 1u;
+                    if (emit_dense) {
+                        ta.dense_blocks =
+                            dense_blocks_base + static_cast<uint64_t>(rc) * dense_stride;
+                        ta.dense_counts = dense_counts_base + rc;
+                        ta.dense_row_stride = dense_stride;
+                    }
                     const hipError_t error =
                         ::shelf::kernel::launch_qsa_topk_single_pass(ta, stream);
                     if (error != hipSuccess)
@@ -540,6 +567,12 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                     ta.selected_row_stride = args.selected_row_stride;
                     ta.first = 1u;
                     ta.last = 1u;
+                    if (emit_dense) {
+                        ta.dense_blocks =
+                            dense_blocks_base + static_cast<uint64_t>(rc) * dense_stride;
+                        ta.dense_counts = dense_counts_base + rc;
+                        ta.dense_row_stride = dense_stride;
+                    }
                     const hipError_t error =
                         ::shelf::kernel::launch_qsa_topk_single_pass(ta, stream);
                     if (error != hipSuccess)
@@ -549,6 +582,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                     ++launches;
                     continue;
                 }
+                all_dense_emitted = false;
                 for (uint32_t bt = 0u; bt < active_blocks;
                      bt += ::shelf::kernel::kQsaScoreBlockTile) {
                     const uint32_t tile_blocks =
@@ -621,6 +655,13 @@ Result<OptimizedLaunchResult> try_launch_qsa_select(
                                                  __LINE__);
                     ++launches;
                 }
+            }
+            if (all_dense_emitted) {
+                ctx.qsa_dense_blocks = dense_blocks_base;
+                ctx.qsa_dense_counts = dense_counts_base;
+                ctx.qsa_dense_mask_ptr = mask.value().ptr;
+                ctx.qsa_dense_row_stride = dense_stride;
+                ctx.qsa_dense_rows = args.rows;
             }
             record_physical_launch(launches);
             record_optimized_op();

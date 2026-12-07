@@ -83,6 +83,26 @@ std::uint32_t mask_bit(const std::vector<std::uint8_t>& mask, std::uint32_t row,
     return (mask[byte] >> (block & 7u)) & 1u;
 }
 
+void build_dense_from_mask(const std::vector<std::uint8_t>& mask,
+                           std::uint32_t rows, std::uint32_t mask_stride,
+                           std::uint32_t mask_blocks, std::uint32_t dense_stride,
+                           std::vector<std::int32_t>& dense_blocks,
+                           std::vector<std::uint32_t>& dense_counts) {
+    dense_blocks.assign(static_cast<std::size_t>(rows) * dense_stride, -1);
+    dense_counts.assign(rows, 0u);
+    for (std::uint32_t row = 0u; row < rows; ++row) {
+        std::uint32_t cnt = 0u;
+        for (std::uint32_t b = 0u; b < mask_blocks; ++b) {
+            const std::size_t byte = static_cast<std::size_t>(row) * mask_stride + (b >> 3u);
+            if (((mask[byte] >> (b & 7u)) & 1u) != 0u && cnt < dense_stride) {
+                dense_blocks[static_cast<std::size_t>(row) * dense_stride + cnt++] =
+                    static_cast<std::int32_t>(b);
+            }
+        }
+        dense_counts[row] = cnt;
+    }
+}
+
 std::vector<float> reference_attention(const std::vector<shelf::bf16_t>& q,
                                        const std::vector<shelf::bf16_t>& k_pool,
                                        const std::vector<shelf::bf16_t>& v_pool,
@@ -148,7 +168,11 @@ std::vector<float> reference_attention(const std::vector<shelf::bf16_t>& q,
 
 float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     float worst = 0.0f;
-    for (std::size_t i = 0; i < a.size(); ++i) worst = std::fmax(worst, std::fabs(a[i] - b[i]));
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const float diff = std::fabs(a[i] - b[i]);
+        if (!std::isfinite(diff)) return INFINITY;
+        worst = std::max(worst, diff);
+    }
     return worst;
 }
 
@@ -291,6 +315,85 @@ void run(std::uint32_t q_heads) {
     }
 
     {
+        auto empty = args;
+        empty.mask_blocks = 0u;
+        empty.mask_stride = 0u;
+        check(shelf::kernel::launch_qsa_sparse_attention(
+                  empty, d_k, d_v, nullptr, 1u, stream, q_heads / kKvHeads) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess &&
+              std::all_of(got.begin(), got.end(), [](float x) { return x == 0.0f; }),
+              "empty bitmap covers no blocks");
+    }
+
+    {
+        constexpr std::uint32_t kDenseStride = 36u;
+        std::vector<std::int32_t> h_dense_blocks;
+        std::vector<std::uint32_t> h_dense_counts;
+        build_dense_from_mask(mask, kRows, kMaskStride, kMaskBlocks, kDenseStride,
+                              h_dense_blocks, h_dense_counts);
+        std::int32_t* d_dense_blocks = nullptr;
+        std::uint32_t* d_dense_counts = nullptr;
+        check(hipMalloc(&d_dense_blocks, h_dense_blocks.size() * sizeof(std::int32_t)) == hipSuccess &&
+              hipMalloc(&d_dense_counts, h_dense_counts.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMemcpyAsync(d_dense_blocks, h_dense_blocks.data(),
+                             h_dense_blocks.size() * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_dense_counts, h_dense_counts.data(),
+                             h_dense_counts.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess,
+              "stage bf16 dense block table");
+        auto dense_args = args;
+        dense_args.block_mask = nullptr;
+        const shelf::kernel::QsaSparseDenseBlocks dense{d_dense_blocks, d_dense_counts, kDenseStride};
+        check(hipMemsetAsync(d_out, 0, got.size() * sizeof(float), stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  dense_args, d_k, d_v, stream, q_heads / kKvHeads, dense) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "launch wmma bf16 dense-only");
+        check(max_abs_diff(got, want) < 2.0e-2f && cosine_similarity(got, want) >= 0.9999,
+              "wmma bf16 dense-only matches the reference");
+        check(hipMemsetAsync(d_out, 0, got.size() * sizeof(float), stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_attention(
+                  dense_args, d_k, d_v, nullptr, 1u, stream, q_heads / kKvHeads, dense) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "launch single bf16 dense-only");
+        check(max_abs_diff(got, want) < 2.0e-2f,
+              "single split bf16 dense-only matches the reference");
+        dense_args.mask_blocks = 0u;
+        check(shelf::kernel::launch_qsa_sparse_attention(
+                  dense_args, d_k, d_v, d_partials, 8u, stream, q_heads / kKvHeads, dense) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_reduce(
+                  dense_args, d_partials, 8u, stream, q_heads / kKvHeads) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess && max_abs_diff(got, want) < 2.0e-2f,
+              "split dense-only attention needs no bitmap geometry");
+        dense_args.mask_blocks = 1u;
+        auto limited_mask = mask;
+        for (std::uint32_t row = 0; row < kRows; ++row) {
+            auto first = limited_mask.begin() + row * kMaskStride;
+            *first &= 1u;
+            std::fill(first + 1, first + kMaskStride, 0u);
+        }
+        const auto limited_ref = reference_attention(q, k_pool, v_pool, limited_mask, q_heads);
+        check(shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  dense_args, d_k, d_v, stream, q_heads / kKvHeads, dense) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess &&
+              max_abs_diff(got, limited_ref) < 2.0e-2f,
+              "dense WMMA respects the declared block limit");
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_blocks));
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_counts));
+    }
+
+    {
         const std::uint32_t splits = 8u;
         check(shelf::kernel::qsa_sparse_partial_bytes(kRows, kKvHeads, splits, q_heads / kKvHeads) <=
                   4u * 1024u * 1024u,
@@ -412,6 +515,42 @@ void run(std::uint32_t q_heads) {
         check(std::isnan(got[stride]) && std::isinf(got[stride + 1u]), "visible nonfinite V is preserved");
         check(std::all_of(got.begin() + 2u * stride, got.begin() + 3u * stride,
                           [](float x) { return x == 0.0f; }), "empty row stays zero");
+        constexpr std::uint32_t kDenseStride = 36u;
+        std::vector<std::int32_t> h_dense_blocks;
+        std::vector<std::uint32_t> h_dense_counts;
+        build_dense_from_mask(mask, kRows, kMaskStride, kMaskBlocks, kDenseStride,
+                              h_dense_blocks, h_dense_counts);
+        std::int32_t* d_dense_blocks = nullptr;
+        std::uint32_t* d_dense_counts = nullptr;
+        auto partial_dense = partial;
+        partial_dense.block_mask = nullptr;
+        check(hipMalloc(&d_dense_blocks, h_dense_blocks.size() * sizeof(std::int32_t)) == hipSuccess &&
+              hipMalloc(&d_dense_counts, h_dense_counts.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMemcpyAsync(d_dense_blocks, h_dense_blocks.data(),
+                             h_dense_blocks.size() * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_dense_counts, h_dense_counts.data(),
+                             h_dense_counts.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemsetAsync(d_out, 0, got.size() * sizeof(float), stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+                  partial_dense, d_k, d_v, stream, q_heads / kKvHeads,
+                  shelf::kernel::QsaSparseDenseBlocks{d_dense_blocks, d_dense_counts, kDenseStride}) ==
+                  hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "read masked nonfinite V dense-only");
+        check(got[0] == bf16_to_float(v_pool[base].data) &&
+              got[1] == bf16_to_float(v_pool[base + 1u].data),
+              "future nonfinite V is invisible in dense-only mode");
+        check(std::isnan(got[stride]) && std::isinf(got[stride + 1u]),
+              "visible nonfinite V is preserved in dense-only mode");
+        check(std::all_of(got.begin() + 2u * stride, got.begin() + 3u * stride,
+                          [](float x) { return x == 0.0f; }),
+              "empty row stays zero in dense-only mode");
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_blocks));
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_counts));
         check(hipMemcpyAsync(d_positions, kPositions, sizeof(kPositions), hipMemcpyHostToDevice, stream) == hipSuccess &&
               hipMemcpyAsync(d_slots, kSlots, sizeof(kSlots), hipMemcpyHostToDevice, stream) == hipSuccess,
               "restore row metadata");
@@ -443,6 +582,38 @@ void run(std::uint32_t q_heads) {
               hipStreamSynchronize(stream) == hipSuccess, "read scaled FP8 attention");
         check(cosine_similarity(expected, got) >= 0.9999 && max_abs_diff(expected, got) < 0.02f,
               "scaled FP8 WMMA matches the CPU reference");
+        constexpr std::uint32_t kDenseStride = 36u;
+        std::vector<std::int32_t> h_dense_blocks;
+        std::vector<std::uint32_t> h_dense_counts;
+        build_dense_from_mask(mask, kRows, kMaskStride, kMaskBlocks, kDenseStride,
+                              h_dense_blocks, h_dense_counts);
+        std::int32_t* d_dense_blocks = nullptr;
+        std::uint32_t* d_dense_counts = nullptr;
+        auto fp8_dense = args;
+        fp8_dense.block_mask = nullptr;
+        check(hipMalloc(&d_dense_blocks, h_dense_blocks.size() * sizeof(std::int32_t)) == hipSuccess &&
+              hipMalloc(&d_dense_counts, h_dense_counts.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMemcpyAsync(d_dense_blocks, h_dense_blocks.data(),
+                             h_dense_blocks.size() * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_dense_counts, h_dense_counts.data(),
+                             h_dense_counts.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemsetAsync(d_out, 0, got.size() * sizeof(float), stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_prefill_wmma_fp8(
+                  fp8_dense, reinterpret_cast<const std::uint8_t*>(d_k),
+                  reinterpret_cast<const std::uint8_t*>(d_v), d_partials, d_partials,
+                  stream, q_heads / kKvHeads,
+                  shelf::kernel::QsaSparseDenseBlocks{d_dense_blocks, d_dense_counts, kDenseStride}) ==
+                  hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, got.size() * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "read scaled FP8 attention dense-only");
+        check(cosine_similarity(expected, got) >= 0.9999 && max_abs_diff(expected, got) < 0.02f,
+              "scaled FP8 WMMA dense-only matches the CPU reference");
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_blocks));
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_counts));
     }
 
     check(shelf::kernel::launch_qsa_sparse_attention_fp8(
@@ -473,7 +644,8 @@ void run(std::uint32_t q_heads) {
                 q_heads / kKvHeads, failures);
 }
 
-void run_rotg4(std::uint32_t q_heads, std::uint8_t k_bits) {
+void run_rotg4(std::uint32_t q_heads, std::uint8_t k_bits,
+               std::uint32_t sink_slot_tokens = kPageTokens) {
     const shelf::kernel::RotG4KVCacheFormat format{k_bits, 4u, 16u};
     const std::uint32_t elems_per_token = kKvHeads * kHeadDim;
     const std::uint32_t k_slot_bytes = shelf::kernel::rotg4_k_slot_bytes(format);
@@ -481,7 +653,6 @@ void run_rotg4(std::uint32_t q_heads, std::uint8_t k_bits) {
     const std::uint64_t vecs_per_layer =
         static_cast<std::uint64_t>(kNumPages) * kPageTokens * kKvHeads;
     const std::uint32_t sink_slots = kMaxSequences;
-    const std::uint32_t sink_slot_tokens = kPageTokens;
     const std::uint64_t sink_elems_total =
         static_cast<std::uint64_t>(kLayers) * sink_slots * sink_slot_tokens * elems_per_token;
 
@@ -669,6 +840,64 @@ void run_rotg4(std::uint32_t q_heads, std::uint8_t k_bits) {
     check(diffw < 5.0e-3f && cosw >= 0.9999, "rotg4 qsa sparse wmma matches paged rotg4 qsa");
     check(got[static_cast<std::size_t>(3u) * q_heads * kHeadDim] == 0.0f,
           "rotg4 wmma invalid slot row stays zero");
+    {
+        constexpr std::uint32_t kDenseStride = 36u;
+        std::vector<std::int32_t> h_dense_blocks;
+        std::vector<std::uint32_t> h_dense_counts;
+        build_dense_from_mask(mask, kRows, kMaskStride, kMaskBlocks, kDenseStride,
+                              h_dense_blocks, h_dense_counts);
+        std::int32_t* d_dense_blocks = nullptr;
+        std::uint32_t* d_dense_counts = nullptr;
+        auto dense_args = args;
+        dense_args.block_mask = nullptr;
+        check(hipMalloc(&d_dense_blocks, h_dense_blocks.size() * sizeof(std::int32_t)) == hipSuccess &&
+              hipMalloc(&d_dense_counts, h_dense_counts.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMemcpyAsync(d_dense_blocks, h_dense_blocks.data(),
+                             h_dense_blocks.size() * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_dense_counts, h_dense_counts.data(),
+                             h_dense_counts.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemsetAsync(d_out, 0, out_elems * sizeof(float), stream) == hipSuccess,
+              "rotg4 stage dense");
+        const shelf::kernel::QsaSparseDenseBlocks dview{d_dense_blocks, d_dense_counts, kDenseStride};
+        check(shelf::kernel::launch_qsa_sparse_prefill_wmma_rotg4(
+                  dense_args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+                  sink_slots, sink_slot_tokens, format, stream,
+                  q_heads / kKvHeads, dview) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "rotg4 sparse wmma dense-only");
+        const float diff_d = max_abs_diff(got, ref);
+        const double cos_d = cosine_similarity(got, ref);
+        check(diff_d < 5.0e-3f && cos_d >= 0.9999,
+              "rotg4 qsa sparse wmma dense-only matches paged rotg4 qsa");
+        check(got[static_cast<std::size_t>(3u) * q_heads * kHeadDim] == 0.0f,
+              "rotg4 wmma dense-only invalid slot row stays zero");
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_blocks));
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_counts));
+    }
+    if (q_heads == 32u) {
+        auto large_q = q;
+        large_q[0].data = shelf::f32_to_bf16_rne(0x1p24f);
+        check(hipMemcpyAsync(d_q, large_q.data(), q.size() * sizeof(shelf::bf16_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_attention_rotg4(
+                  args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+                  sink_slots, sink_slot_tokens, format, nullptr, 1u, stream,
+                  q_heads / kKvHeads) == hipSuccess &&
+              hipMemcpyAsync(ref.data(), d_out, out_elems * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_prefill_wmma_rotg4(
+                  args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+                  sink_slots, sink_slot_tokens, format, stream, q_heads / kKvHeads) == hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess &&
+              max_abs_diff(got, ref) < 5.0e-3f,
+              "rotated Q outside FP16 range matches FP32 attention");
+    }
     std::fprintf(stderr, "qsa sparse rotg4 k%u q_per_kv=%u diff1=%.6f diff8=%.6f diffw=%.6f cosw=%.7f\n",
                  static_cast<unsigned>(k_bits), q_heads / kKvHeads, diff1, diff8, diffw, cosw);
 
@@ -929,6 +1158,43 @@ void run_rotg4_long_context(std::uint32_t ctx_tokens) {
     check(invalid_zero, "long ctx rotg4 wmma invalid slot stays zero");
     check(cos >= 0.9999 && diff < 5.0e-3f, "long ctx rotg4 wmma matches reference");
 
+    {
+        constexpr std::uint32_t kDenseStride = 516u;
+        std::vector<std::int32_t> h_dense_blocks;
+        std::vector<std::uint32_t> h_dense_counts;
+        build_dense_from_mask(mask, kLongRows, mask_stride, mask_blocks, kDenseStride,
+                              h_dense_blocks, h_dense_counts);
+        std::int32_t* d_dense_blocks = nullptr;
+        std::uint32_t* d_dense_counts = nullptr;
+        auto dense_args = args;
+        dense_args.block_mask = nullptr;
+        check(hipMalloc(&d_dense_blocks, h_dense_blocks.size() * sizeof(std::int32_t)) == hipSuccess &&
+              hipMalloc(&d_dense_counts, h_dense_counts.size() * sizeof(std::uint32_t)) == hipSuccess &&
+              hipMemcpyAsync(d_dense_blocks, h_dense_blocks.data(),
+                             h_dense_blocks.size() * sizeof(std::int32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemcpyAsync(d_dense_counts, h_dense_counts.data(),
+                             h_dense_counts.size() * sizeof(std::uint32_t),
+                             hipMemcpyHostToDevice, stream) == hipSuccess &&
+              hipMemsetAsync(d_out, 0, out_elems * sizeof(float), stream) == hipSuccess &&
+              shelf::kernel::launch_qsa_sparse_attention_rotg4(
+                  dense_args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+                  1u, kPageTokens, format, nullptr, 1u, stream,
+                  kLongQHeads / kLongKvHeads,
+                  shelf::kernel::QsaSparseDenseBlocks{d_dense_blocks, d_dense_counts, kDenseStride}) ==
+                  hipSuccess &&
+              hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float),
+                             hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess,
+              "long sparse wmma dense-only launch");
+        const float diff_d = max_abs_diff(got, ref);
+        const double cos_d = cosine_similarity(got, ref);
+        check(cos_d >= 0.9999 && diff_d < 5.0e-3f,
+              "long ctx rotg4 wmma dense-only matches reference");
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_blocks));
+        shelf::gpu::discard_cleanup_result(hipFree(d_dense_counts));
+    }
+
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     shelf::gpu::discard_cleanup_result(hipFree(d_q));
     shelf::gpu::discard_cleanup_result(hipFree(d_kin));
@@ -949,16 +1215,143 @@ void run_rotg4_long_context(std::uint32_t ctx_tokens) {
     shelf::gpu::discard_cleanup_result(hipFree(d_partials));
 }
 
+void run_dense_262145_boundary() {
+    constexpr std::uint32_t kBoundaryBlocks = 262145u;
+    constexpr std::uint32_t kCtxTokens = kBoundaryBlocks * kRatio;
+    constexpr std::uint32_t kBdyPages = (kCtxTokens + kPageTokens - 1u) / kPageTokens;
+    constexpr std::uint32_t kPhysPages = 8u;
+    constexpr std::uint32_t kBdyKvHeads = 2u;
+    constexpr std::uint32_t kBdyQHeads = 16u;
+    constexpr std::uint32_t kBdyRows = 2u;
+    constexpr std::uint32_t kDenseStride = 16u;
+    const std::uint32_t elems_per_token = kBdyKvHeads * kHeadDim;
+    const std::uint32_t elems_per_page = kPageTokens * elems_per_token;
+    const std::uint32_t elems_per_layer = kPhysPages * elems_per_page;
+
+    std::mt19937 rng(20261208u);
+    const std::vector<shelf::bf16_t> q = random_bf16(
+        static_cast<std::size_t>(kBdyRows) * kBdyQHeads * kHeadDim, rng);
+    const std::vector<shelf::bf16_t> k_pool = random_bf16(elems_per_layer, rng);
+    const std::vector<shelf::bf16_t> v_pool = random_bf16(elems_per_layer, rng);
+
+    std::vector<std::uint32_t> block_table(kBdyPages, 0u);
+    block_table[0u] = 1u;
+    block_table[16384u] = 2u;
+    block_table[kBdyPages - 1u] = 3u;
+
+    const std::uint32_t positions[kBdyRows] = {kCtxTokens - 3u, kCtxTokens - 1u};
+    const std::uint32_t slots[kBdyRows] = {0u, 0u};
+    std::vector<std::int32_t> h_dense(kBdyRows * kDenseStride, -1);
+    h_dense[0] = 0;
+    h_dense[1] = 65536;
+    h_dense[2] = static_cast<std::int32_t>(kBoundaryBlocks - 1u);
+    h_dense[kDenseStride + 0] = 0;
+    h_dense[kDenseStride + 1] = 65536;
+    h_dense[kDenseStride + 2] = static_cast<std::int32_t>(kBoundaryBlocks - 1u);
+    const std::uint32_t h_counts[kBdyRows] = {3u, 3u};
+
+    shelf::bf16_t *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+    std::uint32_t *d_pos = nullptr, *d_slots = nullptr, *d_tables = nullptr, *d_counts = nullptr;
+    std::int32_t* d_dense = nullptr;
+    float *d_out_wmma = nullptr, *d_out_ref = nullptr;
+    hipStream_t stream = nullptr;
+    const std::size_t out_elems = static_cast<std::size_t>(kBdyRows) * kBdyQHeads * kHeadDim;
+    check(hipMalloc(&d_q, q.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_k, k_pool.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_v, v_pool.size() * sizeof(shelf::bf16_t)) == hipSuccess &&
+          hipMalloc(&d_pos, sizeof(positions)) == hipSuccess &&
+          hipMalloc(&d_slots, sizeof(slots)) == hipSuccess &&
+          hipMalloc(&d_tables, block_table.size() * sizeof(std::uint32_t)) == hipSuccess &&
+          hipMalloc(&d_dense, h_dense.size() * sizeof(std::int32_t)) == hipSuccess &&
+          hipMalloc(&d_counts, sizeof(h_counts)) == hipSuccess &&
+          hipMalloc(&d_out_wmma, out_elems * sizeof(float)) == hipSuccess &&
+          hipMalloc(&d_out_ref, out_elems * sizeof(float)) == hipSuccess &&
+          hipStreamCreate(&stream) == hipSuccess,
+          "262145 boundary alloc");
+
+    check(hipMemcpyAsync(d_q, q.data(), q.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_k, k_pool.data(), k_pool.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_v, v_pool.data(), v_pool.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_pos, positions, sizeof(positions), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_slots, slots, sizeof(slots), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_tables, block_table.data(), block_table.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_dense, h_dense.data(), h_dense.size() * sizeof(std::int32_t), hipMemcpyHostToDevice, stream) == hipSuccess &&
+          hipMemcpyAsync(d_counts, h_counts, sizeof(h_counts), hipMemcpyHostToDevice, stream) == hipSuccess,
+          "262145 boundary copy");
+
+    shelf::kernel::PagedAttentionCommonArgs args{};
+    args.q = d_q;
+    args.output = d_out_wmma;
+    args.output_dtype = shelf::kernel::PagedAttentionOutputDType::F32;
+    args.q_row_stride = kBdyQHeads * kHeadDim;
+    args.output_row_stride = kBdyQHeads * kHeadDim;
+    args.row_sequence_slots = d_slots;
+    args.row_positions = d_pos;
+    args.block_tables = d_tables;
+    args.block_table_stride = kBdyPages;
+    args.max_sequences = 1u;
+    args.rows = kBdyRows;
+    args.layer = 0u;
+    args.page_tokens = kPageTokens;
+    args.num_pages = kPhysPages;
+    args.num_attention_layers = 1u;
+    args.q_heads = kBdyQHeads;
+    args.kv_heads = kBdyKvHeads;
+    args.head_dim = kHeadDim;
+    args.elems_per_token = elems_per_token;
+    args.elems_per_page = elems_per_page;
+    args.elems_per_layer = elems_per_layer;
+    args.scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    args.block_mask = nullptr;
+    args.mask_stride = 0u;
+    args.mask_blocks = kBoundaryBlocks;
+    args.mask_block_shift = kMaskShift;
+
+    const shelf::kernel::QsaSparseDenseBlocks dense{d_dense, d_counts, kDenseStride};
+    std::vector<float> got_wmma(out_elems, 0.0f);
+    std::vector<float> got_ref(out_elems, 0.0f);
+    check(hipMemsetAsync(d_out_wmma, 0, out_elems * sizeof(float), stream) == hipSuccess &&
+          shelf::kernel::launch_qsa_sparse_prefill_wmma_bf16(
+              args, d_k, d_v, stream, kBdyQHeads / kBdyKvHeads, dense) == hipSuccess &&
+          hipMemcpyAsync(got_wmma.data(), d_out_wmma, out_elems * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) == hipSuccess,
+          "262145 boundary wmma launch");
+    args.output = d_out_ref;
+    check(hipMemsetAsync(d_out_ref, 0, out_elems * sizeof(float), stream) == hipSuccess &&
+          shelf::kernel::launch_qsa_sparse_attention(
+              args, d_k, d_v, nullptr, 1u, stream, kBdyQHeads / kBdyKvHeads, dense) == hipSuccess &&
+          hipMemcpyAsync(got_ref.data(), d_out_ref, out_elems * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) == hipSuccess &&
+          hipStreamSynchronize(stream) == hipSuccess,
+          "262145 boundary ref launch");
+    const float diff = max_abs_diff(got_wmma, got_ref);
+    const double cos = cosine_similarity(got_wmma, got_ref);
+    check(cos >= 0.9999 && diff < 2.0e-2f, "262145 block boundary dense wmma matches scalar ref");
+
+    shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
+    shelf::gpu::discard_cleanup_result(hipFree(d_q));
+    shelf::gpu::discard_cleanup_result(hipFree(d_k));
+    shelf::gpu::discard_cleanup_result(hipFree(d_v));
+    shelf::gpu::discard_cleanup_result(hipFree(d_pos));
+    shelf::gpu::discard_cleanup_result(hipFree(d_slots));
+    shelf::gpu::discard_cleanup_result(hipFree(d_tables));
+    shelf::gpu::discard_cleanup_result(hipFree(d_dense));
+    shelf::gpu::discard_cleanup_result(hipFree(d_counts));
+    shelf::gpu::discard_cleanup_result(hipFree(d_out_wmma));
+    shelf::gpu::discard_cleanup_result(hipFree(d_out_ref));
+}
+
 int main() {
     run(24u);
     run(32u);
     run(48u);
-    run_rotg4(24u, 4u);
+    run_rotg4(24u, 4u, 3u);
     run_rotg4(32u, 4u);
     run_rotg4(48u, 4u);
     run_rotg4(32u, 5u);
     run_rotg4_long_context(16384u);
     run_rotg4_long_context(32771u);
     run_rotg4_long_context(131072u);
+    run_dense_262145_boundary();
     return failures == 0 ? 0 : 1;
 }

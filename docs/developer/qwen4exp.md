@@ -243,14 +243,28 @@ Qwen4Exp の indexer は `qwen_backbone::emit_qsa_indexer` で Q と K をまと
 `QSA_KEY_CACHE` は 4 token が揃った時点で mean → RMSNorm → partial RoPE を行い、
 pooled key を書く。`QSA_SELECT` は score と選択を分ける。score は
 `kQsaScoreRowTile × kQsaScoreBlockTile`（2048 row × 8192 block）の workspace に
-block tile 単位で書き、選択は tile ごとの radix select で上位 k を取り、tile を
-またぐ場合は直前までの上位 k と merge する。したがって score buffer は
-`rows × blocks` ではなく固定 workspace である。出力は行あたり
-`ceil(blocks / 32) * 4` byte の block bitmap（1 block = 1 bit、下位 block が下位 bit）で、
-選んだ block と、まだ揃っていない tail block の bit を立てる。
-`PagedAttentionNode` はこの bitmap を 2 番目の入力として、token を
-`position >> log2(compress_ratio)` の block で判定する。QSA 層は 4 層周期
-（0 始まりで 3, 7, ..., 47）。
+書く。全ブロックが収まる行数でスコアをまとめて計算できる場合は、単一パスの
+radix select で上位 k 件を選ぶ。それ以外の場合はブロックをタイルに分け、
+各タイルの候補を直前までの上位 k 件と統合する。
+`PagedAttentionNode` の第 2 入力は行あたり `ceil(blocks / 32) * 4` バイトの
+ビットマスクである。下位ビットからブロック番号順に選択結果を格納し、先頭から
+`position + 1` トークンまでを可視とする。
+
+単一パスで全行を処理し、既存の Top-K 作業領域に全行の表が収まる場合は、
+選択済みブロックの `int32` ID と行ごとの件数も出力する。ID は昇順で、
+各行の件数は未完成の末尾ブロックを含めて最大 `top_k + 1`。
+完全なブロック境界でビットマスクに次ブロックのビットが立っていても、
+因果境界の先は参照せず、密表にもその ID を含めない。
+Attention は同じビットマスクに対応する表を実行時に受け取り、要求ごとの
+行オフセットを適用する。表を生成しなかった場合はビットマスクを走査する。
+
+通常の単一要求で 256 行以上の Prefill では、選択が必要な場合、可視長
+4,096 トークンまではタイル化したマスク付き Attention を使用し、4,097 トークンから
+QSA Sparse Attention を使用する。256 行未満のマスク付き要求では別の条件で
+Sparse 経路を選ぶ。Sparse 経路では `gfx1200` / `gfx1201`、`rows >= 64`、
+`splits == 1` の場合に FP16 入力・FP32 累積の WMMA を使い、1 クエリ行と
+1 KV ヘッドを 1 Wave32 で処理する。対応するローカル Q/KV ヘッド比は 6、8、12。
+QSA 層は 4 層周期（0 始まりで 3, 7, ..., 47）。
 
 QSA を使う executor は、バッチ内の各要求の可視長（`prefix_tokens + num_tokens`）を、
 状態の更新や HIP Graph の再生より前に検査する。上限は `max_blocks × compress_ratio`
@@ -375,7 +389,7 @@ expert offload の E2E（TP=2）:
   - `Qwen4-35B-A3B` は `ple_layer_ids=[2]`（`layers.1.ple.*`）、`ngram_size=3`、`heads_per_ngram=8`、`ple_embed_dim=2048`、`split_ngram_parts=128` を持ち、`ple.head_dim = 2048 / ((3 - 1) * 8) = 128` となる。共通層 `src/shelf/models/qwen4/model/config.cpp`（および `ple_geometry.cpp`）と `PleTable` が任意の `ple.head_dim`（`128` / `160` を含む）に対応する。
 - **ROTG4 1M コンテキスト契約と QSA 疎アテンション最適化**:
   - `PagedAttentionSelector` は ROTG4 KV（`F32` 出力、`head_dim=256`、`page_tokens=16`）について `(q_heads=16, kv_heads=2)` および `(q_heads=8, kv_heads=1)` の両方で `max_visible_tokens = 1048576` まで `Optimized` 実装を選択する。
-  - `qsa_sparse.hip`（`launch_qsa_sparse_attention_rotg4` / `launch_qsa_sparse_prefill_wmma_*`）は `QPerKv=6/8/12` および直交 ROTG4 変換（token ごとの WHT を廃止し、`q` 事前変換 + 累積後 `acc` 逆変換のみを実行）に対応し、`paged_attention_dispatch.hip` は QSA decode 領域で `PhysicalPagedAttentionVariant::QsaSparseRotG4Compact` + `QsaReduce` を使用する（tree verify は `QsaSparseRotG4` を維持）。`splits == 1` かつ `rows >= 64` の `gfx1201` Prefill では専用の Wave32 `16×16×16` BF16 WMMA カーネル（`qsa_sparse_prefill_wmma_kernel`、LDS `<= 32 KiB`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を自動選択する。各行の因果境界と選択マスクを個別に適用し、マスク外の V に NaN や無限大が含まれる場合も、その行の出力から除外する。
+  - `qsa_sparse.hip`（`launch_qsa_sparse_attention_rotg4` / `launch_qsa_sparse_prefill_wmma_*`）は `QPerKv=6/8/12` および直交 ROTG4 変換（token ごとの WHT を廃止し、`q` 事前変換 + 累積後 `acc` 逆変換のみを実行）に対応し、`paged_attention_dispatch.hip` は QSA decode 領域で `PhysicalPagedAttentionVariant::QsaSparseRotG4Compact` + `QsaReduce` を使用する（tree verify は `QsaSparseRotG4` を維持）。`splits == 1` かつ `rows >= 64` の `gfx1201` Prefill では専用の Wave32 `16×16×16` FP16 WMMA カーネル（`qsa_sparse_prefill_wmma_kernel`、LDS `<= 32 KiB`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を自動選択する。各行の因果境界と選択マスクを個別に適用し、マスク外の V に NaN や無限大が含まれる場合も、その行の出力から除外する。
   - `qsa.hip` と `qsa_dispatch.hip` はレジスタ常駐 0-LDS・0-barrier の WMMA スコア計算（`qsa_score_wmma_kernel` / `qsa_score_slices_kernel`）と単一パス 3-pass Radix Top-K + wave-ballot マスク出力（`qsa_topk_single_pass_kernel`、LDS `8,320 B`、`spill=0`）を実行する。既存の `qsa_scores`（64 MiB）に 16 行以上が収まるときは行を分割し、それ未満では 8,192 ブロック単位の分割・結合を使う。スコアが同じ場合は小さいブロック ID を優先する。有効可視ブロック範囲は `!capturing_graph` 時は厳密上限、`capturing_graph` 時は 8,192-block 単位の `GraphCacheSlot::qsa_window_count` バケットへ制限する。
 - **B=1 Decode Megakernel（`gfx1201`）**:
   - 実装は `include/shelf/kernels/fused/qwen4_35b/megakernel.h`・`src/shelf/kernels/fused/qwen4_35b/megakernel.hip` および `include/shelf/inference/execution/qwen4_35b_megakernel.h`・`src/shelf/inference/execution/qwen4_35b_megakernel.hip` に置き、`src/shelf/models/qwen4/model/megakernel_eligibility.cpp`（`qwen4_35b_megakernel_capable` が `ExecutorConfig::qwen4_35b_megakernel` を設定）を経て `src/shelf/runtime/executor.hip` の単一リクエスト decode 経路から呼ぶ。

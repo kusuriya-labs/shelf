@@ -45,12 +45,7 @@ const ::shelf::runtime::StateBinding* find_state_binding_for_descriptor(
 
 constexpr uint32_t kPrefillKernelMinRows = kPagedAttentionPrefillMinRows;
 constexpr uint32_t kMaskedPrefillMinRows = 256u;
-// Crossover of the tiled masked prefill (WMMA, dense selection) and the sparse kernel with
-// the model's fixed 512-block budget. Measured pp (TP=2) at 4K/8K/16K/20K/24K/28K/32K/65K:
-// tiled is -0.3%/-2.7%/-0.5% at 4K/8K/16K and +0.3%/+0.9%/+1.3%/+2.2%/+5.5% from 20K on, so
-// the crossover sits between 16K and 20K visible tokens. Use the tiled path below 16K and
-// the sparse kernel at or above it.
-constexpr uint32_t kQsaSparsePrefillMinTokens = 16384u;
+constexpr uint32_t kQsaSparsePrefillMinTokens = 4097u;
 
 bool qsa_sparse_supported(const PagedAttentionResolvedArgs& args,
                           const HostExecutionContext& ctx) {
@@ -661,7 +656,8 @@ PhysicalResolveStatus append_decode_region(
 PhysicalResolveStatus append_qsa_region(const PagedAttentionResolvedArgs& a,
                                         const ::shelf::kernel::PagedAttentionCommonArgs& region,
                                         const HostExecutionContext& ctx,
-                                        PhysicalPagedAttentionPlan& out, uint32_t splits) {
+                                        PhysicalPagedAttentionPlan& out, uint32_t splits,
+                                        uint32_t row_begin = 0u) {
     const uint32_t q_per_kv = region.q_heads / region.kv_heads;
     if (splits > 1u) {
         const uint32_t max_splits = ::shelf::kernel::qsa_sparse_splits(
@@ -678,6 +674,17 @@ PhysicalResolveStatus append_qsa_region(const PagedAttentionResolvedArgs& a,
         return PhysicalResolveStatus::NotApplicable;
     PhysicalPagedAttentionKernel& k = out.kernels[out.physical_count++];
     k.common = region;
+    if (ctx.qsa_dense_blocks != nullptr && ctx.qsa_dense_counts != nullptr &&
+        ctx.qsa_dense_mask_ptr != nullptr &&
+        ctx.qsa_dense_mask_ptr == a.common.block_mask &&
+        ctx.qsa_dense_row_stride != 0u &&
+        static_cast<uint64_t>(row_begin) + region.rows <= ctx.qsa_dense_rows) {
+        k.qsa_dense_blocks = reinterpret_cast<uint64_t>(
+            ctx.qsa_dense_blocks +
+            static_cast<uint64_t>(row_begin) * ctx.qsa_dense_row_stride);
+        k.qsa_dense_counts = reinterpret_cast<uint64_t>(ctx.qsa_dense_counts + row_begin);
+        k.qsa_dense_row_stride = ctx.qsa_dense_row_stride;
+    }
     if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4) {
         k.variant = PhysicalPagedAttentionVariant::QsaSparseRotG4Compact;
         k.common.layer = a.rotg4_source_layer;
@@ -903,7 +910,7 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
             a.common.block_mask != nullptr ? kMaskedPrefillMinRows
                                            : kPagedAttentionPrefillMinRows;
         if (plan.qsa_sparse) {
-            if (append_qsa_region(a, region, ctx, out, plan.splits) !=
+            if (append_qsa_region(a, region, ctx, out, plan.splits, d.row_begin) !=
                 PhysicalResolveStatus::Applicable)
                 return PhysicalResolveStatus::NotApplicable;
             out.use_prefill = true;
@@ -1074,7 +1081,11 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     k.common, reinterpret_cast<const ::shelf::bf16_t*>(k.k_pool),
                     reinterpret_cast<const ::shelf::bf16_t*>(k.v_pool),
                     reinterpret_cast<float*>(k.partials), k.splits, stream,
-                    k.common.q_heads / k.common.kv_heads);
+                    k.common.q_heads / k.common.kv_heads,
+                    ::shelf::kernel::QsaSparseDenseBlocks{
+                        reinterpret_cast<const int32_t*>(k.qsa_dense_blocks),
+                        reinterpret_cast<const uint32_t*>(k.qsa_dense_counts),
+                        k.qsa_dense_row_stride});
                 break;
             case PhysicalPagedAttentionVariant::QsaSparseFp8:
                 herr = ::shelf::kernel::launch_qsa_sparse_attention_fp8(
@@ -1083,7 +1094,11 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     reinterpret_cast<const float*>(k.k_scale_pool),
                     reinterpret_cast<const float*>(k.v_scale_pool),
                     reinterpret_cast<float*>(k.partials), k.splits, stream,
-                    k.common.q_heads / k.common.kv_heads);
+                    k.common.q_heads / k.common.kv_heads,
+                    ::shelf::kernel::QsaSparseDenseBlocks{
+                        reinterpret_cast<const int32_t*>(k.qsa_dense_blocks),
+                        reinterpret_cast<const uint32_t*>(k.qsa_dense_counts),
+                        k.qsa_dense_row_stride});
                 break;
             case PhysicalPagedAttentionVariant::QsaSparseRotG4:
                 herr = ::shelf::kernel::launch_attention_paged_rotg4_qsa_split(
@@ -1105,7 +1120,11 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                     reinterpret_cast<const uint32_t*>(k.page_sink_ids),
                     k.sink_slots, k.sink_slot_tokens,
                     k.rotg4_format, reinterpret_cast<float*>(k.partials),
-                    k.splits, stream, k.common.q_heads / k.common.kv_heads);
+                    k.splits, stream, k.common.q_heads / k.common.kv_heads,
+                    ::shelf::kernel::QsaSparseDenseBlocks{
+                        reinterpret_cast<const int32_t*>(k.qsa_dense_blocks),
+                        reinterpret_cast<const uint32_t*>(k.qsa_dense_counts),
+                        k.qsa_dense_row_stride});
                 break;
             case PhysicalPagedAttentionVariant::QsaReduce:
                 herr = ::shelf::kernel::launch_qsa_sparse_reduce(

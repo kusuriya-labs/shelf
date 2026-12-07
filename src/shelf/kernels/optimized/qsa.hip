@@ -808,40 +808,57 @@ static_assert(sizeof(QsaSinglePassScratch) <= 32768u);
 
 __device__ __forceinline__ void qsa_single_pass_emit_all(
     uint32_t usable, uint32_t top_k, uint32_t blocks, uint32_t complete,
-    uint32_t* words, uint32_t mask_words, int32_t* out) {
+    bool has_partial_tail, uint32_t* words, uint32_t mask_words, int32_t* out,
+    int32_t* dense_blocks, uint32_t* dense_count) {
     const uint32_t t = threadIdx.x;
     const uint32_t stride = blockDim.x;
-    const uint32_t full_words = usable >> 5u;
-    const uint32_t rem_bits = usable & 31u;
-    for (uint32_t w = t; w < mask_words; w += stride) {
-        if (w < full_words)
-            words[w] = 0xFFFFFFFFu;
-        else if (w == full_words && rem_bits != 0u)
-            words[w] = (1u << rem_bits) - 1u;
-        else
-            words[w] = 0u;
+    if (words != nullptr) {
+        const uint32_t full_words = usable >> 5u;
+        const uint32_t rem_bits = usable & 31u;
+        for (uint32_t w = t; w < mask_words; w += stride) {
+            if (w < full_words)
+                words[w] = 0xFFFFFFFFu;
+            else if (w == full_words && rem_bits != 0u)
+                words[w] = (1u << rem_bits) - 1u;
+            else
+                words[w] = 0u;
+        }
+        __syncthreads();
+        if (t == 0u && complete < blocks)
+            words[complete >> 5u] |= (1u << (complete & 31u));
     }
-    __syncthreads();
-    if (t == 0u && complete < blocks)
-        words[complete >> 5u] |= (1u << (complete & 31u));
     if (out != nullptr) {
         for (uint32_t i = t; i < top_k; i += stride)
             out[i] = i < usable ? static_cast<int32_t>(i) : -1;
+    }
+    if (dense_blocks != nullptr && dense_count != nullptr) {
+        for (uint32_t i = t; i < usable; i += stride)
+            dense_blocks[i] = static_cast<int32_t>(i);
+        if (t == 0u) {
+            uint32_t cnt = usable;
+            if (has_partial_tail) {
+                dense_blocks[cnt] = static_cast<int32_t>(complete);
+                ++cnt;
+            }
+            *dense_count = cnt;
+        }
     }
 }
 
 __device__ void qsa_single_pass_select_and_emit(
     const float* __restrict__ scores_row, uint32_t usable, uint32_t k,
-    uint32_t out_top_k, uint32_t blocks, uint32_t complete,
+    uint32_t out_top_k, uint32_t blocks, uint32_t complete, bool has_partial_tail,
     QsaSinglePassScratch* s, uint32_t* __restrict__ words, uint32_t mask_words,
-    int32_t* __restrict__ out) {
+    int32_t* __restrict__ out, int32_t* __restrict__ dense_blocks,
+    uint32_t* __restrict__ dense_count) {
     const uint32_t t = threadIdx.x;
     const uint32_t lane = t & 31u;
     const uint32_t wave = t >> 5u;
     const uint32_t lane_mask = (1u << lane) - 1u;
 
     if (usable <= k) {
-        qsa_single_pass_emit_all(usable, out_top_k, blocks, complete, words, mask_words, out);
+        qsa_single_pass_emit_all(usable, out_top_k, blocks, complete, has_partial_tail,
+                                 words, mask_words, out, dense_blocks, dense_count);
         return;
     }
 
@@ -928,70 +945,108 @@ __device__ void qsa_single_pass_select_and_emit(
         }
     }
 
+    const bool emit_list = (dense_blocks != nullptr && dense_count != nullptr) || (out != nullptr);
+    constexpr uint32_t kChunkBlocks = kQsaSinglePassBins * 32u;
     uint32_t eq_rem = inclusive ? 0u : rank;
     uint32_t out_pos = 0u;
     uint32_t buf_id = 0u;
-    for (uint32_t base = 0u; base < usable; base += kQsaSinglePassThreads) {
-        const uint32_t idx = base + t;
-        const bool valid = idx < usable;
-        const uint32_t key = valid ? qsa_radix_key(scores_row[idx]) : 0u;
-        bool take = false;
-        if (inclusive) {
-            take = valid && (key >= prefix);
-        } else {
-            const bool is_gt = valid && (key > prefix);
-            if (eq_rem > 0u) {
-                const bool is_eq = valid && (key == prefix);
-                const uint32_t eq_m = static_cast<uint32_t>(__ballot(is_eq));
-                const uint32_t eq_w = __popc(eq_m);
-                const uint32_t eq_before_lane = __popc(eq_m & lane_mask);
-                if (lane == 0u) s->wave_cnt[buf_id][wave] = eq_w;
-                __syncthreads();
-                uint32_t eq_before_wave = 0u;
-                uint32_t eq_chunk = 0u;
-#pragma unroll
-                for (uint32_t w = 0u; w < kQsaSinglePassWaves; ++w) {
-                    const uint32_t c = s->wave_cnt[buf_id][w];
-                    if (w < wave) eq_before_wave += c;
-                    eq_chunk += c;
-                }
-                buf_id ^= 1u;
-                take = is_gt || (is_eq && (eq_before_wave + eq_before_lane < eq_rem));
-                eq_rem = eq_rem > eq_chunk ? (eq_rem - eq_chunk) : 0u;
+
+    for (uint32_t chunk_base = 0u; chunk_base < usable; chunk_base += kChunkBlocks) {
+        const uint32_t chunk_end =
+            usable - chunk_base < kChunkBlocks ? usable : (chunk_base + kChunkBlocks);
+        const uint32_t chunk_words = (chunk_end - chunk_base + 31u) >> 5u;
+
+        for (uint32_t base = chunk_base; base < chunk_end; base += kQsaSinglePassThreads) {
+            const uint32_t idx = base + t;
+            const bool valid = idx < chunk_end;
+            const uint32_t key = valid ? qsa_radix_key(scores_row[idx]) : 0u;
+            bool take = false;
+            if (inclusive) {
+                take = valid && (key >= prefix);
             } else {
-                take = is_gt;
+                const bool is_gt = valid && (key > prefix);
+                if (eq_rem > 0u) {
+                    const bool is_eq = valid && (key == prefix);
+                    const uint32_t eq_m = static_cast<uint32_t>(__ballot(is_eq));
+                    const uint32_t eq_w = __popc(eq_m);
+                    const uint32_t eq_before_lane = __popc(eq_m & lane_mask);
+                    if (lane == 0u) s->wave_cnt[buf_id][wave] = eq_w;
+                    __syncthreads();
+                    uint32_t eq_before_wave = 0u;
+                    uint32_t eq_chunk = 0u;
+#pragma unroll
+                    for (uint32_t w = 0u; w < kQsaSinglePassWaves; ++w) {
+                        const uint32_t c = s->wave_cnt[buf_id][w];
+                        if (w < wave) eq_before_wave += c;
+                        eq_chunk += c;
+                    }
+                    buf_id ^= 1u;
+                    take = is_gt || (is_eq && (eq_before_wave + eq_before_lane < eq_rem));
+                    eq_rem = eq_rem > eq_chunk ? (eq_rem - eq_chunk) : 0u;
+                } else {
+                    take = is_gt;
+                }
+            }
+            const uint32_t take_m = static_cast<uint32_t>(__ballot(take));
+            const uint32_t local_word = ((base - chunk_base) >> 5u) + wave;
+            if (lane == 0u) {
+                if (words != nullptr) {
+                    const uint32_t word_idx = (chunk_base >> 5u) + local_word;
+                    if (word_idx < mask_words) words[word_idx] = take_m;
+                }
+                if (emit_list && local_word < chunk_words) {
+                    s->hist[local_word] = take_m;
+                }
             }
         }
-        const uint32_t take_m = static_cast<uint32_t>(__ballot(take));
-        const uint32_t word_idx = (base >> 5u) + wave;
-        if (lane == 0u && word_idx < mask_words) words[word_idx] = take_m;
-        if (out != nullptr) {
-            const uint32_t take_w = __popc(take_m);
-            const uint32_t take_before_lane = __popc(take_m & lane_mask);
-            if (lane == 0u) s->wave_cnt[buf_id][wave] = take_w;
+
+        if (emit_list) {
             __syncthreads();
-            uint32_t take_before_wave = 0u;
-            uint32_t take_chunk = 0u;
-#pragma unroll
-            for (uint32_t w = 0u; w < kQsaSinglePassWaves; ++w) {
-                const uint32_t c = s->wave_cnt[buf_id][w];
-                if (w < wave) take_before_wave += c;
-                take_chunk += c;
+            const uint32_t w_per =
+                (chunk_words + kQsaSinglePassThreads - 1u) / kQsaSinglePassThreads;
+            const uint32_t w0 = t * w_per;
+            const uint32_t w1 = w0 + w_per < chunk_words ? (w0 + w_per) : chunk_words;
+            uint32_t my_cnt = 0u;
+            for (uint32_t w = w0; w < w1; ++w) my_cnt += __popc(s->hist[w]);
+            uint32_t exc = 0u;
+            uint32_t chunk_total = 0u;
+            qsa_radix_scan(my_cnt, s->wave_sums, exc, chunk_total);
+            uint32_t pos = out_pos + exc;
+            for (uint32_t w = w0; w < w1; ++w) {
+                uint32_t bits = s->hist[w];
+                while (bits != 0u) {
+                    const uint32_t bit =
+                        static_cast<uint32_t>(__ffs(static_cast<int>(bits)) - 1);
+                    bits &= bits - 1u;
+                    const int32_t blk = static_cast<int32_t>(chunk_base + w * 32u + bit);
+                    if (dense_blocks != nullptr) dense_blocks[pos] = blk;
+                    if (out != nullptr) out[pos] = blk;
+                    ++pos;
+                }
             }
-            buf_id ^= 1u;
-            if (take) out[out_pos + take_before_wave + take_before_lane] = static_cast<int32_t>(idx);
-            out_pos += take_chunk;
+            out_pos += chunk_total;
+            if (chunk_end < usable) __syncthreads();
         }
     }
 
-    const uint32_t written_words = ((usable + kQsaSinglePassThreads - 1u) >> 8u) * 8u;
-    for (uint32_t w = written_words + t; w < mask_words; w += kQsaSinglePassThreads)
-        words[w] = 0u;
-    __syncthreads();
-    if (t == 0u && complete < blocks)
-        words[complete >> 5u] |= (1u << (complete & 31u));
+    if (words != nullptr) {
+        const uint32_t written_words = ((usable + kQsaSinglePassThreads - 1u) >> 8u) * 8u;
+        for (uint32_t w = written_words + t; w < mask_words; w += kQsaSinglePassThreads)
+            words[w] = 0u;
+        __syncthreads();
+        if (t == 0u && complete < blocks)
+            words[complete >> 5u] |= (1u << (complete & 31u));
+    }
     if (out != nullptr) {
         for (uint32_t i = k + t; i < out_top_k; i += kQsaSinglePassThreads) out[i] = -1;
+    }
+    if (dense_blocks != nullptr && dense_count != nullptr && t == 0u) {
+        uint32_t cnt = k;
+        if (has_partial_tail) {
+            dense_blocks[cnt] = static_cast<int32_t>(complete);
+            ++cnt;
+        }
+        *dense_count = cnt;
     }
 }
 
@@ -1003,21 +1058,33 @@ __global__ __launch_bounds__(kQsaSinglePassThreads, 2) void qsa_topk_single_pass
 
     const uint32_t top_k =
         args.top_k < kQsaSelectMaxTopK ? args.top_k : kQsaSelectMaxTopK;
-    const uint32_t complete = (args.positions[row] + 1u) / args.compress_ratio;
+    const uint32_t vis_tokens = args.positions[row] + 1u;
+    const uint32_t complete = vis_tokens / args.compress_ratio;
     const uint32_t visible = complete < args.blocks ? complete : args.blocks;
     const uint32_t usable = visible < args.block_count ? visible : args.block_count;
     const uint32_t k = usable < top_k ? usable : top_k;
+    const bool has_partial_tail =
+        (complete < args.blocks) && ((vis_tokens % args.compress_ratio) != 0u);
 
-    uint32_t* words = reinterpret_cast<uint32_t*>(
-        args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes);
+    uint32_t* words = args.block_mask != nullptr
+        ? reinterpret_cast<uint32_t*>(
+              args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes)
+        : nullptr;
     const uint32_t mask_words = (args.blocks + 31u) / 32u;
     int32_t* out = args.selected != nullptr
         ? args.selected + static_cast<uint64_t>(row) * args.selected_row_stride
         : nullptr;
+    int32_t* dense_blocks = (args.dense_blocks != nullptr && args.dense_counts != nullptr)
+        ? args.dense_blocks + static_cast<uint64_t>(row) * args.dense_row_stride
+        : nullptr;
+    uint32_t* dense_count = (args.dense_blocks != nullptr && args.dense_counts != nullptr)
+        ? args.dense_counts + row
+        : nullptr;
 
     qsa_single_pass_select_and_emit(
         args.scores + static_cast<uint64_t>(row) * args.score_row_stride,
-        usable, k, args.top_k, args.blocks, complete, &scratch, words, mask_words, out);
+        usable, k, args.top_k, args.blocks, complete, has_partial_tail, &scratch, words,
+        mask_words, out, dense_blocks, dense_count);
 }
 
 __global__ __launch_bounds__(kQsaTopkMaxThreads) void qsa_topk_kernel(QsaTopkArgs args) {
@@ -1111,7 +1178,13 @@ __global__ __launch_bounds__(kQsaTopkMaxThreads) void qsa_topk_kernel(QsaTopkArg
     int32_t* out = args.selected != nullptr
         ? args.selected + static_cast<uint64_t>(row) * args.selected_row_stride
         : nullptr;
-    if (out != nullptr) {
+    int32_t* dense_blocks = (args.dense_blocks != nullptr && args.dense_counts != nullptr)
+        ? args.dense_blocks + static_cast<uint64_t>(row) * args.dense_row_stride
+        : nullptr;
+    uint32_t* dense_count = (args.dense_blocks != nullptr && args.dense_counts != nullptr)
+        ? args.dense_counts + row
+        : nullptr;
+    if (out != nullptr || dense_blocks != nullptr) {
         uint32_t width = 1u;
         while (width < block_max) width <<= 1u;
         for (uint32_t i = block_max + t; i < width; i += blockDim.x) indices[i] = INT32_MAX;
@@ -1128,21 +1201,38 @@ __global__ __launch_bounds__(kQsaTopkMaxThreads) void qsa_topk_kernel(QsaTopkArg
                 __syncthreads();
             }
         }
-        for (uint32_t i = t; i < args.top_k; i += blockDim.x)
-            out[i] = i < block_max ? indices[i] : -1;
+        if (out != nullptr) {
+            for (uint32_t i = t; i < args.top_k; i += blockDim.x)
+                out[i] = i < block_max ? indices[i] : -1;
+        }
+        if (dense_blocks != nullptr) {
+            for (uint32_t i = t; i < block_max; i += blockDim.x)
+                dense_blocks[i] = indices[i];
+        }
     }
-    uint32_t* words = reinterpret_cast<uint32_t*>(
-        args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes);
-    const uint32_t mask_words = (args.blocks + 31u) / 32u;
-    for (uint32_t i = t; i < mask_words; i += blockDim.x) words[i] = 0u;
-    __syncthreads();
-    for (uint32_t i = t; i < block_max; i += blockDim.x) {
-        const uint32_t block = static_cast<uint32_t>(indices[i]);
-        if (block < args.blocks) atomicOr(&words[block / 32u], 1u << (block % 32u));
+    const uint32_t vis_tokens = args.positions[row] + 1u;
+    const uint32_t complete = vis_tokens / args.compress_ratio;
+    if (dense_blocks != nullptr && dense_count != nullptr && t == 0u) {
+        uint32_t cnt = block_max;
+        if (complete < args.blocks && (vis_tokens % args.compress_ratio) != 0u) {
+            dense_blocks[cnt] = static_cast<int32_t>(complete);
+            ++cnt;
+        }
+        *dense_count = cnt;
     }
-    const uint32_t complete = (args.positions[row] + 1u) / args.compress_ratio;
-    if (t == 0u && complete < args.blocks)
-        atomicOr(&words[complete / 32u], 1u << (complete % 32u));
+    if (args.block_mask != nullptr) {
+        uint32_t* words = reinterpret_cast<uint32_t*>(
+            args.block_mask + static_cast<uint64_t>(row) * args.mask_row_bytes);
+        const uint32_t mask_words = (args.blocks + 31u) / 32u;
+        for (uint32_t i = t; i < mask_words; i += blockDim.x) words[i] = 0u;
+        __syncthreads();
+        for (uint32_t i = t; i < block_max; i += blockDim.x) {
+            const uint32_t block = static_cast<uint32_t>(indices[i]);
+            if (block < args.blocks) atomicOr(&words[block / 32u], 1u << (block % 32u));
+        }
+        if (t == 0u && complete < args.blocks)
+            atomicOr(&words[complete / 32u], 1u << (complete % 32u));
+    }
 }
 
 __device__ __forceinline__ float qsa_bf16_bits_value(uint32_t bits) {
@@ -1280,14 +1370,25 @@ hipError_t launch_qsa_score_wmma_batched(const QsaScoreBatchedArgs& args,
 }
 
 hipError_t launch_qsa_topk_single_pass(const QsaTopkArgs& args, hipStream_t stream) {
-    if (args.scores == nullptr || args.block_mask == nullptr ||
-        args.positions == nullptr || args.rows == 0u ||
+    const bool has_dense = args.dense_blocks != nullptr || args.dense_counts != nullptr;
+    if (args.scores == nullptr || args.positions == nullptr || args.rows == 0u ||
         args.top_k == 0u || args.top_k > kQsaSelectMaxTopK ||
         args.block_begin != 0u || args.block_count > args.blocks ||
-        args.compress_ratio == 0u || (args.mask_row_bytes & 3u) != 0u ||
-        (reinterpret_cast<uintptr_t>(args.block_mask) & 3u) != 0u ||
-        args.score_row_stride < args.block_count ||
-        args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u) {
+        args.compress_ratio == 0u || args.score_row_stride < args.block_count) {
+        return hipErrorInvalidValue;
+    }
+    if (args.block_mask == nullptr && !has_dense) {
+        return hipErrorInvalidValue;
+    }
+    if (args.block_mask != nullptr &&
+        ((args.mask_row_bytes & 3u) != 0u ||
+         (reinterpret_cast<uintptr_t>(args.block_mask) & 3u) != 0u ||
+         args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u)) {
+        return hipErrorInvalidValue;
+    }
+    if (has_dense &&
+        (args.dense_blocks == nullptr || args.dense_counts == nullptr ||
+         args.dense_row_stride < args.top_k + 1u)) {
         return hipErrorInvalidValue;
     }
     if (args.selected != nullptr && args.selected_row_stride < args.top_k) {
@@ -1298,15 +1399,27 @@ hipError_t launch_qsa_topk_single_pass(const QsaTopkArgs& args, hipStream_t stre
 }
 
 hipError_t launch_qsa_topk(const QsaTopkArgs& args, hipStream_t stream) {
+    const bool has_dense = args.dense_blocks != nullptr || args.dense_counts != nullptr;
     if (args.scores == nullptr || args.state_scores == nullptr ||
-        args.state_indices == nullptr || args.block_mask == nullptr ||
+        args.state_indices == nullptr ||
         args.positions == nullptr || args.rows == 0u ||
         args.top_k == 0u || args.top_k > kQsaSelectMaxTopK ||
         args.block_begin > args.blocks || args.block_count > args.blocks - args.block_begin ||
-        args.compress_ratio == 0u || (args.mask_row_bytes & 3u) != 0u ||
-        (reinterpret_cast<uintptr_t>(args.block_mask) & 3u) != 0u ||
-        args.score_row_stride < args.block_count ||
-        args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u) {
+        args.compress_ratio == 0u || args.score_row_stride < args.block_count) {
+        return hipErrorInvalidValue;
+    }
+    if (args.block_mask == nullptr && !has_dense) {
+        return hipErrorInvalidValue;
+    }
+    if (args.block_mask != nullptr &&
+        ((args.mask_row_bytes & 3u) != 0u ||
+         (reinterpret_cast<uintptr_t>(args.block_mask) & 3u) != 0u ||
+         args.mask_row_bytes < ((static_cast<uint64_t>(args.blocks) + 31u) / 32u) * 4u)) {
+        return hipErrorInvalidValue;
+    }
+    if (has_dense &&
+        (args.dense_blocks == nullptr || args.dense_counts == nullptr ||
+         args.dense_row_stride < args.top_k + 1u)) {
         return hipErrorInvalidValue;
     }
     if (args.selected != nullptr && args.selected_row_stride < args.top_k) {

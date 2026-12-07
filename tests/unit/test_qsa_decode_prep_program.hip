@@ -398,11 +398,24 @@ int main() {
         check(hipMemcpy(d_slots, &slot0, sizeof(slot0), hipMemcpyHostToDevice) == hipSuccess, "h2d ref slot");
         check(stage_requests(&staged, sizeof(staged)) == hipSuccess, "h2d ref req");
         ex::perf_stats_reset();
+        rctx.qsa_topk_workspace_bytes = 256u + 4u * sizeof(int32_t) - 1u;
         run_reference_unfused(prog_r1, rctx, stream);
         check(hipStreamSynchronize(stream) == hipSuccess, "sync ref B1");
         const uint64_t ref_launches = ex::perf_stats_instance().physical_kernel_launches;
         check(fused_launches + 2u == ref_launches,
               "fused 3-op saves 2 physical kernel launches (plus D2D copy when out!=in)");
+
+        check(rctx.qsa_dense_blocks == nullptr, "short top-k workspace uses the bitmap");
+        ++rctx.qsa_topk_workspace_bytes;
+        for (const auto& binding : prog_r1.dispatches) {
+            if (binding.kernel_id != rt::KernelId::QSA_SELECT) continue;
+            auto selection = ex::try_launch_qsa_select(prog_r1, binding, rctx, stream);
+            check(selection.ok() && rctx.qsa_dense_rows == 1u &&
+                  rctx.qsa_dense_counts == reinterpret_cast<uint32_t*>(rctx.qsa_topk_scores) &&
+                  rctx.qsa_dense_blocks == reinterpret_cast<int32_t*>(rctx.qsa_dense_counts + 64u),
+                  "exact top-k workspace fits one aligned dense row");
+        }
+        check(hipStreamSynchronize(stream) == hipSuccess, "sync exact workspace");
 
         verify_q_match(prog_r1, fctx, rctx, 1u, "eager B1 Q matches ref");
         compare_qsa_slots(pool, 0u, 1u, "eager B1 state matches ref");

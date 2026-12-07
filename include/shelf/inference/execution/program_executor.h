@@ -208,6 +208,12 @@ struct HostExecutionContext {
     float* qsa_scores = nullptr;
     float* qsa_topk_scores = nullptr;
     int32_t* qsa_topk_indices = nullptr;
+    uint64_t qsa_topk_workspace_bytes = 0;
+    int32_t* qsa_dense_blocks = nullptr;
+    uint32_t* qsa_dense_counts = nullptr;
+    const void* qsa_dense_mask_ptr = nullptr;
+    uint32_t qsa_dense_row_stride = 0;
+    uint32_t qsa_dense_rows = 0;
     uint32_t* error_word = nullptr;
     uint32_t splitk_tuning_rows = 0;
     uint32_t attention_tuning_rows = 0;
