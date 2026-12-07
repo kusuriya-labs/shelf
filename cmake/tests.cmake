@@ -317,6 +317,8 @@ target_sources(test_qwen4_35b_megakernel PRIVATE
 if(SHELF_HIP_GRAPH)
     target_compile_definitions(test_qwen4_35b_megakernel PRIVATE SHELF_HIP_GRAPH)
 endif()
+shelf_add_test(NAME test_exl3_rate12_fast6 SOURCE unit/test_exl3_rate12_fast6.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_gpu)
+target_include_directories(test_exl3_rate12_fast6 PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_plamo3_policy SOURCE unit/test_plamo3_policy.cpp LABELS "cpu;required" LIBRARIES shelf_models)
 shelf_add_test(NAME test_model_identity SOURCE unit/test_model_identity.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_moe_weight_plan SOURCE unit/test_moe_weight_plan.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35)

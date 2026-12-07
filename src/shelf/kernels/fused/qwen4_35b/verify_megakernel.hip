@@ -57,7 +57,6 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
     const uint64_t base_tile = nm_u
         ? (static_cast<uint64_t>(local_nt) * k_tiles_total + static_cast<uint64_t>(kc0_u) * 8u)
         : (static_cast<uint64_t>(kc0_u) * 8u * n_tiles_total + local_nt);
-    ConstGlobalPtr<uint32_t> wp = as_global(trellis_base) + base_tile * kWords;
     ConstGlobalPtr<uint32_t> qc_g = as_global(q_codes_all);
     ConstGlobalPtr<float> qs_g = as_global(q_scales_all);
 
@@ -77,50 +76,48 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
     }
 
     if (kc0_u < kc1_u) {
-        const bool fast4 = (rate_u == 8u);
-        ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
-        uint32_t cur[4]{};
-        uint32_t nxt[4]{};
+        ConstGlobalPtr<uint32_t> wp = as_global(trellis_base) + base_tile * kWords;
         const bool use_nt = (kMT == 1u) && (m_cnt_u <= 4u);
-        auto load4 = [&](uint32_t dst[4]) {
-            if (nm_u) {
-                if (use_nt) {
+        if (rate_u == 8u) {
+            ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
+            uint32_t cur[4]{};
+            uint32_t nxt[4]{};
+            auto load4 = [&](uint32_t dst[4]) {
+                if (nm_u) {
+                    if (use_nt) {
 #pragma unroll
-                    for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
-                        dst[s_i] = load_nt_u32(wp_fast + s_i * 32u);
+                        for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
+                            dst[s_i] = load_nt_u32(wp_fast + s_i * 32u);
+                        }
+                    } else {
+#pragma unroll
+                        for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
+                            dst[s_i] = wp_fast[s_i * 32u];
+                        }
                     }
+                    wp_fast += 128u;
                 } else {
 #pragma unroll
                     for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
-                        dst[s_i] = wp_fast[s_i * 32u];
+                        dst[s_i] = use_nt ? load_nt_u32(wp_fast) : *wp_fast;
+                        wp_fast += kt_stride;
                     }
                 }
-                wp_fast += 128u;
-            } else {
-#pragma unroll
-                for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
-                    dst[s_i] = use_nt ? load_nt_u32(wp_fast) : *wp_fast;
-                    wp_fast += kt_stride;
-                }
-            }
-        };
-        if (fast4) {
+            };
             load4(cur);
-        }
-        for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
-            float row_scale[kMT];
-            ConstGlobalPtr<u32x2_t> qrow[kMT];
-            int32x8_t acci[kMT];
+            for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                float row_scale[kMT];
+                ConstGlobalPtr<u32x2_t> qrow[kMT];
+                int32x8_t acci[kMT];
 #pragma unroll
-            for (uint32_t mt = 0u; mt < kMT; ++mt) {
-                row_scale[mt] = ok_m[mt] ? qs_g[qb[mt] + kc] : 0.0f;
-                qrow[mt] = ok_m[mt]
-                    ? reinterpret_cast<ConstGlobalPtr<u32x2_t>>(
-                          qc_g + static_cast<size_t>(qb[mt] + kc) * 32u + lane_high * 2u)
-                    : nullptr;
-                acci[mt] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
-            }
-            if (fast4) {
+                for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                    row_scale[mt] = ok_m[mt] ? qs_g[qb[mt] + kc] : 0.0f;
+                    qrow[mt] = ok_m[mt]
+                        ? reinterpret_cast<ConstGlobalPtr<u32x2_t>>(
+                              qc_g + static_cast<size_t>(qb[mt] + kc) * 32u + lane_high * 2u)
+                        : nullptr;
+                    acci[mt] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                }
 #pragma clang loop unroll(disable)
                 for (uint32_t kh = 0u; kh < 2u; ++kh) {
                     if (kh == 0u || kc + 1u < kc1_u) {
@@ -147,7 +144,81 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
                         for (uint32_t s_i = 0u; s_i < 4u; ++s_i) cur[s_i] = nxt[s_i];
                     }
                 }
-            } else {
+#pragma unroll
+                for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        acc[mt][j] += static_cast<float>(acci[mt][j]) * row_scale[mt];
+                    }
+                }
+            }
+        } else if (kMT == 1u && rate_u == 12u) {
+            ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
+            uint32_t cur[3]{};
+            uint32_t nxt[3]{};
+            load2_rate12(wp_fast, kt_stride, lane_high, nm_u, use_nt, cur);
+            for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                const float row_scale = ok_m[0] ? qs_g[qb[0] + kc] : 0.0f;
+                ConstGlobalPtr<u32x2_t> qrow = ok_m[0]
+                    ? reinterpret_cast<ConstGlobalPtr<u32x2_t>>(
+                          qc_g + static_cast<size_t>(qb[0] + kc) * 32u + lane_high * 2u)
+                    : nullptr;
+                int32x8_t acci{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma clang loop unroll(disable)
+                for (uint32_t kq = 0u; kq < 4u; ++kq) {
+                    if (kq < 3u || kc + 1u < kc1_u) {
+                        wp_fast += 2u * kt_stride;
+                        load2_rate12(wp_fast, kt_stride, lane_high, nm_u, use_nt, nxt);
+                    }
+                    {
+                        const int32x2_t a = decode_exl3_tile_a_rate12<false>(cur[0], cur[1], lane);
+                        const uint32_t qoff2 = (kq * 2u) * 2u;
+                        int32x2_t b{0, 0};
+                        if (ok_m[0]) {
+                            const u32x2_t bv = qrow[qoff2];
+                            b[0] = static_cast<int32_t>(bv[0]);
+                            b[1] = static_cast<int32_t>(bv[1]);
+                        }
+                        acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                            true, a, true, b, acci, false);
+                    }
+                    {
+                        const int32x2_t a = decode_exl3_tile_a_rate12<true>(cur[1], cur[2], lane);
+                        const uint32_t qoff2 = (kq * 2u + 1u) * 2u;
+                        int32x2_t b{0, 0};
+                        if (ok_m[0]) {
+                            const u32x2_t bv = qrow[qoff2];
+                            b[0] = static_cast<int32_t>(bv[0]);
+                            b[1] = static_cast<int32_t>(bv[1]);
+                        }
+                        acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                            true, a, true, b, acci, false);
+                    }
+                    if (kq < 3u || kc + 1u < kc1_u) {
+                        cur[0] = nxt[0];
+                        cur[1] = nxt[1];
+                        cur[2] = nxt[2];
+                    }
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[0][j] += static_cast<float>(acci[j]) * row_scale;
+                }
+            }
+        } else {
+            for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                float row_scale[kMT];
+                ConstGlobalPtr<u32x2_t> qrow[kMT];
+                int32x8_t acci[kMT];
+#pragma unroll
+                for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                    row_scale[mt] = ok_m[mt] ? qs_g[qb[mt] + kc] : 0.0f;
+                    qrow[mt] = ok_m[mt]
+                        ? reinterpret_cast<ConstGlobalPtr<u32x2_t>>(
+                              qc_g + static_cast<size_t>(qb[mt] + kc) * 32u + lane_high * 2u)
+                        : nullptr;
+                    acci[mt] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                }
 #pragma clang loop unroll(disable)
                 for (uint32_t ks = 0u; ks < 8u; ++ks) {
                     const int32x2_t a = decode_exl3_tile_a(wp, rate_u, lane);
@@ -165,12 +236,12 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
                             true, a, true, b, acci[mt], false);
                     }
                 }
-            }
 #pragma unroll
-            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                for (uint32_t mt = 0u; mt < kMT; ++mt) {
 #pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    acc[mt][j] += static_cast<float>(acci[mt][j]) * row_scale[mt];
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        acc[mt][j] += static_cast<float>(acci[mt][j]) * row_scale[mt];
+                    }
                 }
             }
         }
