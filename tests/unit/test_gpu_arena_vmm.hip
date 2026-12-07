@@ -1,4 +1,5 @@
 #include <shelf/core/memory/arena.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -120,6 +121,37 @@ int main() {
 
         auto st = arena.shutdown();
         check(st.ok(), "arena A shutdown ok");
+    }
+
+    for (const char* mode : {"0", "1"}) {
+        setenv("SHELF_ARENA_VMM", mode, 1);
+        auto result = shelf::gpu::GpuArena::create(0, MiB);
+        if (!result.ok()) return 1;
+        auto arena = result.release();
+        auto prefix = must_alloc(arena, 7, 1, "allocate prefix");
+        const auto mark = arena.used();
+        auto suffix = must_alloc(arena, 257, 256, "allocate aligned suffix");
+        const auto end = arena.used();
+        const auto committed = arena.committed();
+        hipStream_t producer = nullptr;
+        HIP_ASSERT(hipStreamCreateWithFlags(&producer, hipStreamNonBlocking));
+        HIP_ASSERT(hipMemsetAsync(prefix.data(), 0x5a, prefix.bytes(), producer));
+        HIP_ASSERT(hipMemsetAsync(suffix.data(), 0xff, suffix.bytes(), producer));
+        check(!arena.rewind(end + 1).ok(), "reject mark above used");
+        check(!arena.rewind(arena.capacity() + 1).ok(), "reject mark above capacity");
+        check(arena.used() == end && arena.rewind(end).ok(), "unchanged mark");
+        check(arena.rewind(mark).ok(), "rewind on default stream");
+        check(arena.used() == mark && arena.committed() == committed, "mapping retained");
+        auto reused = must_alloc(arena, suffix.bytes(), 256, "reuse aligned suffix");
+        check(reused.data() == suffix.data(), "alignment and address preserved");
+        uint8_t bytes[257] = {};
+        HIP_ASSERT(hipMemcpy(bytes, reused.data(), sizeof(bytes), hipMemcpyDeviceToHost));
+        check(std::all_of(bytes, bytes + sizeof(bytes), [](uint8_t b) { return b == 0; }),
+              "entire suffix cleared");
+        HIP_ASSERT(hipMemcpy(bytes, prefix.data(), prefix.bytes(), hipMemcpyDeviceToHost));
+        check(bytes[0] == 0x5a && bytes[6] == 0x5a, "prefix preserved");
+        HIP_ASSERT(hipStreamDestroy(producer));
+        check(arena.shutdown().ok() && !arena.rewind(0).ok(), "reject rewind after shutdown");
     }
 
     {

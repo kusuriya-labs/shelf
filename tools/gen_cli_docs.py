@@ -31,6 +31,7 @@ def sources(build_dir: Path) -> list[Source]:
                 "--help"), True),
         Source("bench-pp", REPO_ROOT / "docs/user/bench.md", (bench, "pp", "--help"), False),
         Source("bench-tg", REPO_ROOT / "docs/user/bench.md", (bench, "tg", "--help"), False),
+        Source("bench-suite", REPO_ROOT / "docs/user/bench.md", (bench, "suite", "--help"), False),
     ]
 
 

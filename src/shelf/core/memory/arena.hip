@@ -317,6 +317,40 @@ Result<DeviceAllocationView> GpuArena::allocate_aligned(std::size_t bytes, std::
     return DeviceAllocationView(aligned_ptr, bytes, device_);
 }
 
+Status GpuArena::rewind(std::size_t new_offset, hipStream_t stream) {
+    if (shutdown_) {
+        return Status::invalid_state("arena shutdown", __FILE__, __LINE__);
+    }
+    if (device_ < 0 || base_ == nullptr) {
+        return Status::invalid_state("arena moved from", __FILE__, __LINE__);
+    }
+    if (new_offset > offset_) {
+        return Status::out_of_range("rewind offset exceeds used bytes", __FILE__, __LINE__);
+    }
+    const std::size_t bytes = offset_ - new_offset;
+    if (bytes > 0u) {
+        auto dev_result = ScopedDevice::create(device_);
+        if (!dev_result.ok()) {
+            return dev_result.status();
+        }
+        hipError_t err = hipDeviceSynchronize();
+        if (err != hipSuccess) {
+            return Status::hip_error("hipDeviceSynchronize", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        void* dst = static_cast<char*>(base_) + new_offset;
+        err = hipMemsetAsync(dst, 0, bytes, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("hipMemsetAsync", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        err = hipStreamSynchronize(stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("hipStreamSynchronize", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    }
+    offset_ = new_offset;
+    return Status::make_ok();
+}
+
 Result<ArenaSet> ArenaSet::create(
     const std::vector<int>& devices,
     std::size_t capacity_bytes) {

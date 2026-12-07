@@ -77,6 +77,8 @@ if(SHELF_BUILD_BENCHMARKS AND NOT SHELF_HY4_ONLY)
         src/apps/bench/tg.hip
         src/apps/bench/quality.hip
         src/apps/bench/batch.hip
+        src/apps/bench/suite_spec.cpp
+        src/apps/bench/suite.hip
         src/apps/bench/gemm.hip
         src/apps/bench/exl3_int8.hip
         src/apps/bench/activation_quantize.hip
@@ -100,6 +102,7 @@ if(SHELF_BUILD_BENCHMARKS AND NOT SHELF_HY4_ONLY)
     target_compile_features(shelf-bench PRIVATE cxx_std_20)
     target_link_libraries(shelf-bench PRIVATE shelf)
     shelf_set_hip_archs(shelf-bench)
+    target_include_directories(shelf-bench SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
     target_include_directories(shelf-bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     execute_process(
         COMMAND git -C "${CMAKE_SOURCE_DIR}" rev-parse --short HEAD

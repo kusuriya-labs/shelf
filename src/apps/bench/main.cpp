@@ -7,6 +7,7 @@ int run_tp_reduce(int argc, char** argv);
 int run_tg(int argc, char** argv);
 int run_quality(int argc, char** argv);
 int run_batch(int argc, char** argv);
+int run_suite(int argc, char** argv);
 int run_activation_quantize(int argc, char** argv);
 int run_gemm(int argc, char** argv);
 int run_exl3_int8(int argc, char** argv);
@@ -35,6 +36,7 @@ void usage() {
     std::printf("  pp                 prefill benchmark\n");
     std::printf("  tg                 decode / token-generation benchmark\n");
     std::printf("  batch              continuous-batching / prefix-cache benchmark\n");
+    std::printf("  suite              single-load multi-case benchmark suite (pp / tg / batch / quality)\n");
     std::printf("\n");
     std::printf("Linear:\n");
     std::printf("  activation-quantize A8 activation quantization micro-benchmark\n");
@@ -88,6 +90,7 @@ int main(int argc, char** argv) {
     if (sub == "tg") return run_tg(argc - 1, argv + 1);
     if (sub == "quality") return run_quality(argc - 1, argv + 1);
     if (sub == "batch") return run_batch(argc - 1, argv + 1);
+    if (sub == "suite") return run_suite(argc - 1, argv + 1);
     if (sub == "activation-quantize") return run_activation_quantize(argc - 1, argv + 1);
     if (sub == "gemm") return run_gemm(argc - 1, argv + 1);
     if (sub == "exl3-int8") return run_exl3_int8(argc - 1, argv + 1);

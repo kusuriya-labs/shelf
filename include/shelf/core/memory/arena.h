@@ -29,6 +29,7 @@ public:
     GpuArena& operator=(const GpuArena&) = delete;
 
     Result<DeviceAllocationView> allocate_aligned(std::size_t bytes, std::size_t alignment);
+    Status rewind(std::size_t new_offset, hipStream_t stream = nullptr);
 
     Status shutdown();
     bool is_shutdown() const noexcept { return shutdown_; }

@@ -69,6 +69,12 @@ void test_dump_roundtrip() {
     check(writer.write(0, 17u, row1), "writer row1");
     check(writer.close(), "writer close");
 
+    {
+        shelf::bench::quality::DumpWriter interrupted;
+        check(interrupted.open(path, vocab, shelf::bench::quality::KvDtype::Bf16),
+              "open replacement");
+        check(interrupted.write(0, 99u, row1), "write partial replacement");
+    }
     shelf::bench::quality::DumpReader reader;
     std::string error;
     check(reader.open(path, error), "reader open");

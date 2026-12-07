@@ -111,16 +111,11 @@ batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::s
 
 ## GpuArena
 
-単一の連続virtual address range + bump allocator。物理device memoryは
-VMM（virtual address reservation + 増分physical commit）でbackingする。
+既定では単一の `hipMalloc` 領域を使う。`SHELF_ARENA_VMM=1` では連続した仮想アドレス範囲を予約し、割り当てに応じて物理メモリを追加する。
 
-- `capacity()`：reserved virtual addressの上限（callerが要求した値）。
-- `used()`：bump allocatorが払い出したlogical bytesのhigh-water mark。
-- `committed()`：現在physical device memoryへmapされているbytes。
-
-commitはchunk単位（commit quantum）で、`allocate_aligned()`の進みに応じて
-前方へだけ進む。個別free / decommitは無い（bump allocatorはindividual
-allocationのlifetimeを追跡しないため）。
+- `capacity()` は要求された容量、`used()` は次の割り当ての開始位置、`committed()` は確保済みの物理メモリ量を返す。
+- `rewind(mark, stream)` は同じアリーナで保存した `used()` の位置に戻す。呼び出し側はそれ以降に割り当てた領域を使うオブジェクトを破棄し、新しい処理の投入を終えておく。
+- 使用量を減らすときはデバイス上の先行処理を待ち、末尾領域を指定ストリーム（省略時は既定ストリーム）でゼロクリアする。完了後に使用量を更新する。VMM のマッピングと先頭のデータは保持される。
 
 ### arena budget
 

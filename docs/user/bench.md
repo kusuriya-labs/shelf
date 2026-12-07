@@ -7,6 +7,7 @@ E2E:
   pp                 prefill benchmark
   tg                 decode / token-generation benchmark
   batch              continuous-batching / prefix-cache benchmark
+  suite              single-load multi-case benchmark suite (pp / tg / batch / quality)
 
 Linear:
   activation-quantize A8 activation quantization micro-benchmark
@@ -39,7 +40,7 @@ Quality:
   quality            teacher-forced logits dump / quality comparison
 ```
 
-`--model-dir` は pp / tg / batch / quality で必須。他は model 不要。
+`--model-dir` は pp / tg / batch / quality / suite で必須（`suite` は JSON マニフェストの `model_dir` でも指定可）。他は model 不要。
 
 GEMV/GEMM are compute kinds. WMMA is an internal GEMM implementation
 detail and is not a `--variant` value.
@@ -253,6 +254,75 @@ byte order は同一ホスト内での比較を前提とする。
 
 品質 gate の合否判定と end-task は `tools/quality_gate.py` が行う。
 [../developer/testing.md](../developer/testing.md) の「quality regression」を参照。
+
+## suite
+
+単一 GPU 上へモデル重みを 1 回だけロードし、複数の `pp` / `tg` / `batch` / `quality` ケースを順次実行する。各ケースは単独サブコマンドと同一の実行経路を通り、ケースごとに Executor・KV プール・GDN/QSA 状態・HIP Graph キャッシュを作り直す。重みを保持したまま、KV キャッシュ形式（`bf16` / `fp8` / `rotg4:k5v4` / `rotg4:k4v4` 等）とコンテキスト長を切り替えられる。
+
+<!-- cli:bench-suite -->
+| option | 説明 |
+| --- | --- |
+| `--model-dir PATH` | model directory (required via CLI or JSON spec) |
+| `--spec PATH` | JSON manifest file path (or - for stdin) |
+| `--case SPEC` | inline case as JSON object or kind:k=v,... (repeatable) |
+| `--json-out PATH` | write structured JSON report to PATH (default stdout; - for stdout) |
+| `--device LIST` | comma separated GPU index (default 0) |
+| `--tensor-parallel N` | tensor parallel degree (single-GPU suite supports 1, default 1) |
+| `--expert-parallel N` | expert parallel degree (single-GPU suite supports 1, default 1) |
+| `--backbone-tp N` | single-GPU backbone TP degree 0 \| 1 (default 0 = auto) |
+| `--arena-gib N` | VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB) |
+| `--page-tokens N` | default KV page size in tokens (default 16) |
+| `--kv-cache-dtype SPEC` | default KV cache dtype: bf16\|fp8\|rotg4[:FORMAT] (default bf16) |
+| `--rope-factor FACTOR` | default RoPE scaling: auto \| 1 \| 2 \| 4 (default auto) |
+| `--tokens-file PATH` | default PSKLDTOK corpus file for cases |
+| `--tokens-offset N` | default corpus offset (default 0) |
+| `--decode-backend TYPE` | default decode backend: hip (default hip) |
+| `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
+| `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
+| `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
+| `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |
+| `--moe-cache-rebalance-steps N` | rebalance interval in steps (default 4) |
+| `--moe-cache-rebalance-routes N` | rebalance interval in routes (0 = auto) |
+| `--moe-cache-decay N` | halve expert frequency at this count (default 4096) |
+| `--moe-cache-log-interval N` | expert cache hit-rate log interval (default 64) |
+| `--moe-cache-oracle 0\|1` | log cache oracle decisions (default 0) |
+| `--ple-hot-cache-gib N` | pinned host block cache for PLE (default 0) |
+| `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
+| `--lm-head-int8 0\|1` | quantize the BF16 lm head to INT8 W32 on load (default 1) |
+| `--pcie-frac F` | share of PCIe the runtime may use (default 0.25) |
+| `--pcie-gbps F` | assumed PCIe bandwidth in GB/s (default 25) |
+| `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
+| `--loop-depth T` | default recurrent middle-layer loop passes T >= 1 |
+| `--loop-gate MODE` | default LoopCD-Hidden gate: think \| always \| off (default think) |
+| `--loop-cd-alpha F` | default LoopCD-Hidden extrapolation alpha (< 0 = auto) |
+<!-- /cli:bench-suite -->
+
+`--spec PATH`（`-` で標準入力）に JSON マニフェストを渡すか、`--case` を複数回指定してケース列を定義する。CLI 引数は JSON トップレベルの共通設定を上書きし、各ケース内の設定は共通設定を上書きする。`--json-out PATH`（既定は標準出力）に `model_load_ms`・`total_wall_ms`・各ケースの計測結果を構造化 JSON で出力する。
+
+ケースが失敗するとそこで停止し、終了コードを返す。JSON レポートをファイルに指定すると、全ケースが成功した時点で通常ファイルを置き換える。logits ダンプは書き込みが完了した時点で置き換える。先に完了したケースのダンプや CSV は残る。
+
+`batch` の `wall_ms` と `step_tokens` には、共通プレフィックスを登録する最初の要求、`warmup` 件の生成なし要求、計測対象の要求がすべて含まれる。`wall_ms` は最後の要求の処理ループが終わるまでの経過時間である。先行ケースがあるとプロセス内の初期化コストが変わり得るため、単独起動と比較する場合は `batch` を最初のケースに置く。
+
+### JSON マニフェスト形式
+
+トップレベルには共通設定（`model_dir`, `device`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `rope_factor`, `tokens_file`, `tokens_offset`, `decode_backend`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（`pp` / `tg` / `batch` / `quality`）、任意の `name`、および単独サブコマンドと同一仕様のオプションを持つ。
+
+主なエイリアス:
+- `pp`: `prompt_tokens` / `prompt_len`, `runs` / `repeats`, `tokens_file` / `token_file`, `prefill_chunk`, `ple_prefetch`, `warmup`, `kv_cache_dtype`
+- `tg`: `context` / `ctx`, `tokens` / `gen`, `tokens_file` / `token_file`, `prefill_chunk`, `warmup`, `mode`, `compute_logits`, `kv_cache_dtype`
+- `batch`: `prefix_tokens` / `ctx`, `suffix_tokens`, `max_new_tokens` / `gen`, `requests` / `concurrency` / `repeats`, `max_sched_tokens` / `prefill_chunk`, `same_suffix`, `warmup`, `kv_cache_dtype`
+- `quality`: `tokens_file` / `token_file`, `context` / `ctx`, `score_start_position` / `score_start`, `positions` / `gen`, `batch_size` / `concurrency`, `dump` / `dump_logits`, `compare` / `reference_logits`, `dump_prefill`, `prefill_chunk`, `kv_cache_dtype`
+
+```bash
+./build/shelf-bench suite --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+  --spec suite.json --json-out /tmp/suite_result.json
+
+# CLI の --case 指定（JSON オブジェクトまたは kind:k=v,... 形式）
+./build/shelf-bench suite --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+  --case 'pp:prompt_len=2048,prefill_chunk=4096,runs=3,warmup=1' \
+  --case 'tg:ctx=128,gen=64,warmup=4,kv_cache_dtype=rotg4:k4v4' \
+  --json-out /tmp/suite_cli.json
+```
 
 ## activation-quantize
 

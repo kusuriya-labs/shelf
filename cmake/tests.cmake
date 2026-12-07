@@ -253,6 +253,10 @@ shelf_add_test(NAME test_quality_metrics SOURCE unit/test_quality_metrics.cpp LA
 target_include_directories(test_quality_metrics PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
 shelf_add_test(NAME test_bench_executor_config SOURCE unit/test_bench_executor_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_qwen35_runtime)
 target_include_directories(test_bench_executor_config PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
+shelf_add_test(NAME test_bench_suite SOURCE unit/test_bench_suite.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
+target_sources(test_bench_suite PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench/suite_spec.cpp")
+target_include_directories(test_bench_suite PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/bench")
+target_include_directories(test_bench_suite SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_qwen35_config_tie SOURCE unit/test_qwen35_config_tie.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_moe_config SOURCE unit/test_moe_config.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_plamo3_lowering SOURCE unit/test_plamo3_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
@@ -695,6 +699,7 @@ if(SHELF_BUILD_BENCHMARKS)
             tg
             quality
             batch
+            suite
             activation-quantize
             gemm
             exl3-int8

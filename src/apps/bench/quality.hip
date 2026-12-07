@@ -1,4 +1,5 @@
 #include "bench_executor_config.h"
+#include "bench_runners.h"
 #include "executor_build.h"
 #include "bench_rope.h"
 #include "inkling2.h"
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,28 +32,8 @@
 
 namespace {
 
-struct QualityOptions {
-    std::string model_dir;
-    std::string tokens_file;
-    int context = 128;
-    int score_start = 0;
-    int positions = 0;
-    int prefill_chunk = 2048;
-    int batch_size = 1;
-    int page_tokens = 16;
-    std::vector<int> devices = {0};
-    int tp = 1;
-    int ep = 1;
-    int backbone_tp = 0;
-    double arena_gib = 0.0;
-    bool arena_auto = true;
-    shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
-    shelf::kernel::RotG4KVCacheFormat rotg4_format{};
-    std::string rope_factor = "auto";
-    bool dump_prefill = false;
-    std::string dump_path;
-    std::string compare_path;
-};
+using shelf::bench::QualityOptions;
+using shelf::bench::QualityResult;
 
 void print_usage(FILE* out) {
     fprintf(out,
@@ -172,14 +154,8 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
             }
         } else if (key == "--kv-cache-dtype") {
             const std::string dtype = need_value();
-            if (dtype == "bf16") {
-                opts.kv_dtype = shelf::kernel::KVCacheDType::BF16;
-            } else if (dtype == "fp8") {
-                opts.kv_dtype = shelf::kernel::KVCacheDType::FP8_E4M3;
-            } else if (shelf::kernel::parse_rotg4_kv_cache_format(
-                           dtype, opts.rotg4_format)) {
-                opts.kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
-            } else {
+            opts.kv_cache_dtype = dtype;
+            if (!shelf::bench::parse_kv_cache_dtype(dtype, opts.kv_dtype, opts.rotg4_format)) {
                 fprintf(stderr, "invalid --kv-cache-dtype: %s\n", dtype.c_str());
                 return false;
             }
@@ -217,7 +193,7 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
             const std::string text = need_value();
             if (text == "auto") {
                 opts.arena_auto = true;
-            } else if (!parse_double(text, opts.arena_gib) || opts.arena_gib <= 0.0) {
+            } else if (!parse_double(text, opts.arena_gib) || !shelf::bench::valid_arena_gib(opts.arena_gib)) {
                 fprintf(stderr, "invalid --arena-gib (expected N or auto)\n");
                 return false;
             } else {
@@ -311,6 +287,578 @@ shelf::bench::quality::KvDtype to_quality_dtype(shelf::kernel::KVCacheDType dtyp
     return shelf::bench::quality::KvDtype::Bf16;
 }
 
+struct PreparedQualityPlan {
+    std::vector<int32_t> corpus;
+    uint32_t context = 0;
+    uint32_t score_start = 0;
+    uint32_t positions = 0;
+    uint32_t required_seq_len = 0;
+    uint32_t batch_size = 0;
+    uint32_t pages_per_sequence = 0;
+    uint32_t num_pages = 0;
+    std::optional<::shelf::runtime::EffectiveRopeProfile> rope_profile;
+    ::shelf::runtime::ExecutorConfig exec_config;
+    shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
+    shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+};
+
+int prepare_quality_plan(const QualityOptions& opts, PreparedQualityPlan& plan) {
+    const int world_size = opts.tp * opts.ep;
+    std::error_code ec;
+    if (!opts.dump_path.empty() && !opts.compare_path.empty() &&
+        (opts.dump_path == opts.compare_path ||
+         std::filesystem::equivalent(opts.dump_path, opts.compare_path, ec))) {
+        fprintf(stderr, "dump and comparison baseline must be different files\n");
+        return 2;
+    }
+    if (opts.dump_prefill && (opts.batch_size != 1 || world_size != 1 ||
+        opts.dump_path.empty() || !opts.compare_path.empty())) {
+        fprintf(stderr, "--dump-prefill requires batch 1, single GPU, --dump and no --compare\n");
+        return 2;
+    }
+    if (!opts.kv_cache_dtype.empty()) {
+        if (!shelf::bench::parse_kv_cache_dtype(opts.kv_cache_dtype, plan.kv_dtype, plan.rotg4_format)) {
+            fprintf(stderr, "invalid --kv-cache-dtype: %s\n", opts.kv_cache_dtype.c_str());
+            return 2;
+        }
+    } else {
+        plan.kv_dtype = opts.kv_dtype;
+        plan.rotg4_format = opts.rotg4_format;
+    }
+    plan.corpus = read_token_corpus(opts.tokens_file);
+    if (plan.corpus.empty()) {
+        fprintf(stderr, "failed to read token corpus: %s\n", opts.tokens_file.c_str());
+        return 1;
+    }
+    plan.context = static_cast<uint32_t>(opts.context);
+    plan.score_start =
+        opts.score_start == 0 ? plan.context + 1u : static_cast<uint32_t>(opts.score_start);
+    if (opts.dump_prefill && plan.score_start != plan.context + 1u) {
+        fprintf(stderr, "--dump-prefill requires score start context+1\n");
+        return 1;
+    }
+    if (plan.score_start <= plan.context) {
+        fprintf(stderr, "score start %u must be greater than context %u\n",
+                plan.score_start, plan.context);
+        return 1;
+    }
+    const uint32_t max_scorable =
+        plan.corpus.size() > static_cast<std::size_t>(plan.score_start)
+            ? static_cast<uint32_t>(plan.corpus.size() - static_cast<std::size_t>(plan.score_start))
+            : 0u;
+    if (max_scorable == 0u) {
+        fprintf(stderr, "corpus too short for --context %d and --score-start-position %u\n",
+                opts.context, plan.score_start);
+        return 1;
+    }
+    plan.positions = opts.positions == 0 ? max_scorable : std::min<uint32_t>(
+        static_cast<uint32_t>(opts.positions), max_scorable);
+    plan.positions = std::min<uint32_t>(plan.positions, 2048u);
+    if (static_cast<uint64_t>(plan.score_start) + plan.positions >
+        static_cast<uint64_t>(plan.corpus.size())) {
+        fprintf(stderr, "corpus too short for score start %u and %u positions\n",
+                plan.score_start, plan.positions);
+        return 1;
+    }
+    plan.required_seq_len = plan.score_start + plan.positions;
+    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(
+        opts.model_dir, opts.rope_factor);
+    if (!rope_profile_result.ok()) {
+        fprintf(stderr, "rope profile: %s\n", rope_profile_result.status().message().c_str());
+        return 1;
+    }
+    plan.rope_profile = rope_profile_result.release();
+    if (plan.rope_profile.has_value()) {
+        const shelf::Status rope_status = shelf::bench::check_bench_rope_len(
+            *plan.rope_profile, opts.rope_factor, plan.required_seq_len);
+        if (!rope_status.ok()) {
+            fprintf(stderr, "%s\n", rope_status.message().c_str());
+            return 1;
+        }
+    }
+    plan.batch_size = static_cast<uint32_t>(opts.batch_size);
+    plan.pages_per_sequence =
+        ceil_div(plan.required_seq_len, static_cast<uint32_t>(opts.page_tokens)) + 1u;
+    plan.num_pages = plan.pages_per_sequence * plan.batch_size;
+    plan.exec_config = shelf::bench::make_quality_executor_config(
+        static_cast<uint32_t>(opts.prefill_chunk), plan.batch_size, plan.required_seq_len,
+        opts.dump_prefill, plan.rope_profile);
+    return 0;
+}
+
+int run_quality_with_runtime(const QualityOptions& opts,
+                             const PreparedQualityPlan& plan,
+                             const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                             shelf::state::SequenceSlotPool& seq_pool,
+                             shelf::state::GdnStatePool& gdn_pool,
+                             shelf::state::PagedKVPool& kv_pool,
+                             ::shelf::runtime::Executor& executor,
+                             const shelf::gpu::GpuArena& rank0_arena,
+                             ::shelf::runtime::TpCoordinator* tp_coord,
+                             hipStream_t stream,
+                             FILE* out,
+                             QualityResult* result_out) {
+    const uint32_t vocab = static_cast<uint32_t>(tc.vocab_size);
+    for (int32_t token : plan.corpus) {
+        if (token < 0 || static_cast<uint32_t>(token) >= vocab) {
+            fprintf(stderr, "corpus token %d out of vocab range: vocab=%u\n", token, vocab);
+            return 1;
+        }
+    }
+
+    std::vector<shelf::state::PagedSequenceState> sequences;
+    sequences.reserve(plan.batch_size);
+    auto release_sequences = [&]() {
+        bool ok = true;
+        for (auto& seq : sequences) {
+            if (tp_coord != nullptr) {
+                if (!tp_coord->on_sequence_released(seq).ok()) ok = false;
+            }
+            if (!shelf::state::release_paged_sequence_state(seq, stream).ok()) ok = false;
+        }
+        sequences.clear();
+        if (!ok) fprintf(stderr, "quality sequence release failed\n");
+        return ok;
+    };
+
+    for (uint32_t i = 0; i < plan.batch_size; ++i) {
+        auto seq_result = shelf::state::create_paged_sequence_state(
+            seq_pool, gdn_pool, kv_pool, plan.required_seq_len, stream);
+        if (!seq_result.ok()) {
+            fprintf(stderr, "create_paged_sequence_state failed: %s\n",
+                    seq_result.status().message().c_str());
+            release_sequences();
+            return 1;
+        }
+        sequences.push_back(seq_result.release());
+        if (tp_coord != nullptr) {
+            shelf::Status mirror_status = tp_coord->on_sequence_created(sequences.back());
+            if (!mirror_status.ok()) {
+                fprintf(stderr, "tp sequence mirror failed: %s\n",
+                        mirror_status.message().c_str());
+                release_sequences();
+                return 1;
+            }
+        }
+    }
+
+    shelf::bench::quality::DumpWriter writer;
+    if (opts.dump_prefill &&
+        !writer.open(opts.dump_path, vocab, to_quality_dtype(plan.kv_dtype), 1u)) {
+        fprintf(stderr, "cannot open dump\n");
+        release_sequences();
+        return 1;
+    }
+
+    const uint32_t chunk = std::min<uint32_t>(
+        static_cast<uint32_t>(opts.prefill_chunk),
+        plan.exec_config.max_batch_rows / plan.batch_size);
+    uint32_t processed = 0u;
+    hipError_t hip_err = hipSuccess;
+    while (processed < plan.context) {
+        const uint32_t chunk_len = std::min(chunk, plan.context - processed);
+        std::vector<::shelf::runtime::ScheduledRequest> reqs(plan.batch_size);
+        std::vector<int32_t> token_ids;
+        token_ids.reserve(static_cast<size_t>(plan.batch_size) * chunk_len);
+        for (uint32_t i = 0; i < plan.batch_size; ++i) {
+            auto& req = reqs[i];
+            req.sequence = &sequences[i];
+            req.handle = sequences[i].request_handle();
+            req.execution_class = shelf::runtime::ExecutionClass::PREFILL;
+            req.token_begin = i * chunk_len;
+            req.num_tokens = chunk_len;
+            req.prefix_tokens = sequences[i].position;
+            req.compute_logits = opts.dump_prefill || tp_coord != nullptr;
+            if (opts.dump_prefill) req.num_output_rows = chunk_len;
+            req.sample = false;
+            token_ids.insert(token_ids.end(),
+                             plan.corpus.begin() + processed,
+                             plan.corpus.begin() + processed + chunk_len);
+        }
+        ::shelf::runtime::ScheduledBatch batch;
+        batch.token_ids = token_ids.data();
+        batch.requests = reqs;
+        batch.num_tokens = chunk_len * plan.batch_size;
+        batch.num_requests = plan.batch_size;
+        batch.num_decode_requests = 0u;
+        batch.num_verify_requests = 0u;
+        batch.num_prefill_requests = plan.batch_size;
+        shelf::Result<::shelf::runtime::BatchExecutionOutput> exec_out{shelf::Status::invalid_state(
+            "unbound batch execution", __FILE__, __LINE__)};
+        if (tp_coord != nullptr) {
+            exec_out = tp_coord->on_execute(batch);
+        } else {
+            exec_out = ::shelf::runtime::execute_batch(executor, batch, stream);
+        }
+        if (!exec_out.ok()) {
+            fprintf(stderr, "context prefill failed at %u: %s\n", processed,
+                    exec_out.status().message().c_str());
+            release_sequences();
+            return 1;
+        }
+        auto prefill_out = exec_out.release();
+        if (opts.dump_prefill) {
+            const size_t logits_stride =
+                prefill_out.logits.ndim() == 2u ? prefill_out.logits.strides_data()[0] : 0u;
+            if (prefill_out.num_outputs != chunk_len || prefill_out.logits.ndim() != 2u ||
+                prefill_out.logits.dim(1) < vocab || logits_stride < vocab ||
+                prefill_out.logits.element_size() != sizeof(float)) {
+                fprintf(stderr, "unexpected prefill logits shape\n");
+                release_sequences();
+                return 1;
+            }
+            std::vector<float> rows(static_cast<size_t>(chunk_len) * vocab);
+            hip_err = hipStreamSynchronize(stream);
+            const hipError_t copy_err = (hip_err == hipSuccess)
+                ? (logits_stride == vocab
+                    ? hipMemcpy(rows.data(), prefill_out.logits.data<float>(),
+                                rows.size() * sizeof(float), hipMemcpyDeviceToHost)
+                    : hipMemcpy2D(rows.data(), vocab * sizeof(float),
+                                  prefill_out.logits.data<float>(), logits_stride * sizeof(float),
+                                  vocab * sizeof(float), chunk_len, hipMemcpyDeviceToHost))
+                : hip_err;
+            if (copy_err != hipSuccess) {
+                fprintf(stderr, "prefill logits copy failed\n");
+                release_sequences();
+                return 1;
+            }
+            for (uint32_t row = 0; row < chunk_len; ++row) {
+                const uint32_t pos = processed + row;
+                if (!writer.write(plan.corpus[pos + 1u], pos + 1u,
+                                  rows.data() + static_cast<size_t>(row) * vocab)) {
+                    release_sequences();
+                    return 1;
+                }
+            }
+        }
+        processed += chunk_len;
+    }
+    hip_err = hipStreamSynchronize(stream);
+    if (hip_err != hipSuccess) {
+        fprintf(stderr, "context sync failed: %s\n", hipGetErrorString(hip_err));
+        release_sequences();
+        return 1;
+    }
+    if (tp_coord != nullptr) {
+        hip_err = hipStreamSynchronize(tp_coord->rank(0).stream());
+        if (hip_err != hipSuccess) {
+            fprintf(stderr, "tp prefill sync failed: %s\n", hipGetErrorString(hip_err));
+            release_sequences();
+            return 1;
+        }
+    }
+
+    shelf::bench::quality::DumpReader reader;
+    shelf::bench::quality::Metrics metrics;
+    if (!opts.dump_path.empty() && !opts.dump_prefill) {
+        if (!writer.open(opts.dump_path, vocab, to_quality_dtype(plan.kv_dtype), plan.score_start)) {
+            fprintf(stderr, "cannot open --dump path: %s\n", opts.dump_path.c_str());
+            release_sequences();
+            return 1;
+        }
+    }
+    if (!opts.compare_path.empty()) {
+        std::string error;
+        if (!reader.open(opts.compare_path, error)) {
+            fprintf(stderr, "cannot open --compare path: %s (%s)\n",
+                    opts.compare_path.c_str(), error.c_str());
+            release_sequences();
+            return 1;
+        }
+        if (reader.header().vocab != vocab) {
+            fprintf(stderr, "baseline vocab %u does not match model vocab %u\n",
+                    reader.header().vocab, vocab);
+            release_sequences();
+            return 1;
+        }
+        if (reader.header().positions != plan.positions) {
+            fprintf(stderr, "baseline positions %llu does not match requested %u\n",
+                    static_cast<unsigned long long>(reader.header().positions), plan.positions);
+            release_sequences();
+            return 1;
+        }
+        if (reader.header().reserved != 0u && reader.header().reserved != plan.score_start) {
+            fprintf(stderr, "baseline score start %u does not match requested %u\n",
+                    reader.header().reserved, plan.score_start);
+            release_sequences();
+            return 1;
+        }
+        if (reader.header().reserved == 0u) {
+            fprintf(stderr, "baseline dump has no score start metadata; assuming %u\n",
+                    plan.score_start);
+        }
+    }
+
+    std::vector<float> host_logits(vocab);
+    std::vector<float> baseline_logits;
+    const uint32_t feed_begin = plan.context;
+    const uint32_t feed_end = plan.score_start + plan.positions - 1u;
+    for (uint32_t feed_index = feed_begin; feed_index < feed_end; ++feed_index) {
+        const bool scoring = (feed_index + 1u) >= plan.score_start;
+        const int32_t feed_token = plan.corpus[feed_index];
+        const int32_t target = plan.corpus[feed_index + 1u];
+        std::vector<int32_t> token_ids(plan.batch_size, feed_token);
+        std::vector<::shelf::runtime::ScheduledRequest> reqs(plan.batch_size);
+        for (uint32_t i = 0; i < plan.batch_size; ++i) {
+            auto& req = reqs[i];
+            req.sequence = &sequences[i];
+            req.handle = sequences[i].request_handle();
+            req.execution_class = shelf::runtime::ExecutionClass::DECODE;
+            req.token_begin = i;
+            req.num_tokens = 1u;
+            req.prefix_tokens = sequences[i].position;
+            req.compute_logits = true;
+            req.sample = false;
+        }
+        ::shelf::runtime::ScheduledBatch batch;
+        batch.token_ids = token_ids.data();
+        batch.requests = reqs;
+        batch.num_tokens = plan.batch_size;
+        batch.num_requests = plan.batch_size;
+        batch.num_decode_requests = plan.batch_size;
+        batch.num_verify_requests = 0u;
+        batch.num_prefill_requests = 0u;
+        shelf::Result<::shelf::runtime::BatchExecutionOutput> result{shelf::Status::invalid_state(
+            "unbound batch execution", __FILE__, __LINE__)};
+        if (tp_coord != nullptr) {
+            result = tp_coord->on_execute(batch);
+        } else {
+            result = ::shelf::runtime::execute_batch(executor, batch, stream);
+        }
+        if (!result.ok()) {
+            fprintf(stderr, "teacher-forced step %u failed: %s\n", feed_index,
+                    result.status().message().c_str());
+            release_sequences();
+            return 1;
+        }
+        ::shelf::runtime::BatchExecutionOutput batch_out = std::move(result.release());
+        if (batch_out.num_outputs != plan.batch_size) {
+            fprintf(stderr, "teacher-forced step %u produced %u outputs\n", feed_index,
+                    batch_out.num_outputs);
+            release_sequences();
+            return 1;
+        }
+        const auto& logits = batch_out.logits;
+        if (logits.ndim() != 2u || logits.dim(1) < vocab ||
+            logits.element_size() != sizeof(float)) {
+            fprintf(stderr,
+                    "unexpected logits shape ndim=%zu dim0=%zu dim1=%zu elem=%zu\n",
+                    logits.ndim(), logits.ndim() > 0u ? logits.dim(0) : 0u,
+                    logits.ndim() > 1u ? logits.dim(1) : 0u, logits.element_size());
+            release_sequences();
+            return 1;
+        }
+        if (!scoring) continue;
+        hip_err = hipStreamSynchronize(stream);
+        if (hip_err != hipSuccess) {
+            fprintf(stderr, "logits sync failed at %u: %s\n", feed_index,
+                    hipGetErrorString(hip_err));
+            release_sequences();
+            return 1;
+        }
+        if (tp_coord != nullptr) {
+            hip_err = hipStreamSynchronize(tp_coord->rank(0).stream());
+            if (hip_err != hipSuccess) {
+                fprintf(stderr, "tp logits sync failed at %u: %s\n", feed_index,
+                        hipGetErrorString(hip_err));
+                release_sequences();
+                return 1;
+            }
+        }
+        hip_err = hipMemcpy(host_logits.data(), logits.data<float>(), vocab * sizeof(float),
+                            hipMemcpyDeviceToHost);
+        if (hip_err != hipSuccess) {
+            fprintf(stderr, "logits copy failed at %u: %s\n", feed_index,
+                    hipGetErrorString(hip_err));
+            release_sequences();
+            return 1;
+        }
+        const uint32_t position = feed_index + 1u;
+        if (!opts.dump_path.empty() && !writer.write(target, position, host_logits.data())) {
+            fprintf(stderr, "dump write failed at %u\n", feed_index);
+            release_sequences();
+            return 1;
+        }
+        if (!opts.compare_path.empty()) {
+            int32_t baseline_target = 0;
+            uint32_t baseline_position = 0u;
+            std::string error;
+            if (!reader.read(baseline_logits, baseline_target, baseline_position, error)) {
+                fprintf(stderr, "baseline read failed at %u: %s\n", feed_index, error.c_str());
+                release_sequences();
+                return 1;
+            }
+            if (baseline_target != target || baseline_position != position) {
+                fprintf(stderr,
+                        "baseline row %u mismatch target=%d/%d position=%u/%u\n",
+                        feed_index, baseline_target, target, baseline_position, position);
+                release_sequences();
+                return 1;
+            }
+            shelf::bench::quality::accumulate_row(
+                baseline_logits.data(), host_logits.data(), vocab, target, metrics);
+        }
+    }
+
+    if (!opts.dump_path.empty() && !writer.close()) {
+        fprintf(stderr, "dump close failed\n");
+        release_sequences();
+        return 1;
+    }
+    if (!opts.compare_path.empty() && !reader.close()) {
+        fprintf(stderr, "baseline close failed\n");
+        release_sequences();
+        return 1;
+    }
+
+    const double base_ppl = shelf::bench::quality::perplexity(
+        metrics.nll_base, metrics.positions);
+    const double candidate_ppl = shelf::bench::quality::perplexity(
+        metrics.nll_candidate, metrics.positions);
+    const double delta_pct = base_ppl == 0.0
+        ? 0.0
+        : (candidate_ppl - base_ppl) / base_ppl * 100.0;
+    const double nll_delta_mean = metrics.positions == 0u ? 0.0
+        : (metrics.nll_candidate - metrics.nll_base) / static_cast<double>(metrics.positions);
+    const double kl_mean = shelf::bench::quality::mean_kl(metrics);
+    const double top1 = shelf::bench::quality::top1_agreement(metrics);
+    const double top5 = shelf::bench::quality::top5_overlap(metrics);
+
+    if (out != nullptr) {
+        fprintf(out, "QUALITY_POSITIONS=%u\n", plan.positions);
+        fprintf(out, "QUALITY_CONTEXT=%u\n", plan.context);
+        fprintf(out, "QUALITY_BATCH_SIZE=%u\n", plan.batch_size);
+        fprintf(out, "QUALITY_SCORE_START=%u\n", plan.score_start);
+        fprintf(out, "QUALITY_VOCAB=%u\n", vocab);
+        fprintf(out, "QUALITY_KV_DTYPE=%s\n",
+                shelf::bench::quality::kv_dtype_name(to_quality_dtype(plan.kv_dtype)));
+        if (!opts.dump_path.empty()) {
+            fprintf(out, "QUALITY_DUMP=%s\n", opts.dump_path.c_str());
+            fprintf(out, "QUALITY_DUMP_POSITIONS=%llu\n",
+                    static_cast<unsigned long long>(writer.positions()));
+        }
+        if (!opts.compare_path.empty()) {
+            fprintf(out, "QUALITY_BASELINE=%s\n", opts.compare_path.c_str());
+            fprintf(out, "QUALITY_PPL_BASELINE=%.9g\n", base_ppl);
+            fprintf(out, "QUALITY_PPL_CANDIDATE=%.9g\n", candidate_ppl);
+            fprintf(out, "QUALITY_PPL_DELTA_PCT=%.9g\n", delta_pct);
+            fprintf(out, "QUALITY_NLL_DELTA_MEAN=%.9g\n", nll_delta_mean);
+            fprintf(out, "QUALITY_KL_MEAN=%.9g\n", kl_mean);
+            fprintf(out, "QUALITY_TOP1_AGREEMENT=%.9g\n", top1);
+            fprintf(out, "QUALITY_TOP5_OVERLAP=%.9g\n", top5);
+            fprintf(out, "QUALITY_LOGIT_MAX_ABS_DELTA=%.9g\n", metrics.max_abs_delta);
+        }
+        fflush(out);
+    }
+
+    if (result_out != nullptr) {
+        QualityResult r;
+        r.positions = plan.positions;
+        r.context = plan.context;
+        r.batch_size = plan.batch_size;
+        r.score_start = plan.score_start;
+        r.vocab = vocab;
+        r.kv_cache_dtype = opts.kv_cache_dtype.empty()
+            ? shelf::bench::quality::kv_dtype_name(to_quality_dtype(plan.kv_dtype))
+            : opts.kv_cache_dtype;
+        r.dump_path = opts.dump_path;
+        r.dump_positions = writer.positions();
+        r.has_compare = !opts.compare_path.empty();
+        r.compare_path = opts.compare_path;
+        r.ppl_baseline = base_ppl;
+        r.ppl_candidate = candidate_ppl;
+        r.ppl_delta_pct = delta_pct;
+        r.nll_delta_mean = nll_delta_mean;
+        r.kl_mean = kl_mean;
+        r.top1_agreement = top1;
+        r.top5_overlap = top5;
+        r.logit_max_abs_delta = metrics.max_abs_delta;
+        r.arena_used_bytes = rank0_arena.used();
+        r.arena_committed_bytes = rank0_arena.committed();
+        *result_out = std::move(r);
+    }
+
+    return release_sequences() ? 0 : 1;
+}
+
+}
+
+namespace shelf::bench {
+
+int run_quality_loaded(const QualityOptions& opts,
+                       const shelf::models::LoadedModel& model,
+                       shelf::gpu::GpuArena& arena,
+                       hipStream_t stream,
+                       FILE* out,
+                       QualityResult* result_out) {
+    PreparedQualityPlan plan;
+    const int prep_rc = prepare_quality_plan(opts, plan);
+    if (prep_rc != 0) return prep_rc;
+
+    const auto& tc = model.hybrid_config();
+    const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
+    const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
+    const uint32_t num_attn_layers = count_attention_layers(tc);
+
+    auto seq_pool_result =
+        shelf::state::SequenceSlotPool::create(arena, plan.batch_size, plan.pages_per_sequence);
+    if (!seq_pool_result.ok()) {
+        fprintf(stderr, "SequenceSlotPool::create failed: %s\n",
+                seq_pool_result.status().message().c_str());
+        return 1;
+    }
+    auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
+
+    auto gdn_pool_result = shelf::state::GdnStatePool::create(
+        arena, plan.batch_size, shelf::qwen35::make_qwen35_gdn_state_layout(tc));
+    if (!gdn_pool_result.ok()) {
+        fprintf(stderr, "GdnStatePool::create failed: %s\n",
+                gdn_pool_result.status().message().c_str());
+        return 1;
+    }
+    auto gdn_pool = std::make_unique<shelf::state::GdnStatePool>(gdn_pool_result.release());
+
+    auto kv_pool_result = shelf::state::PagedKVPool::create(
+        arena, plan.num_pages, static_cast<uint32_t>(opts.page_tokens), num_attn_layers,
+        kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format);
+    if (!kv_pool_result.ok()) {
+        fprintf(stderr, "PagedKVPool::create failed: %s\n",
+                kv_pool_result.status().message().c_str());
+        return 1;
+    }
+    auto kv_pool = std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
+
+    auto exec_result = shelf_bench::build_executor(
+        model, *seq_pool, *gdn_pool, *kv_pool, arena, plan.exec_config);
+    if (!exec_result.ok()) {
+        fprintf(stderr, "create_model_executor failed: %s\n",
+                exec_result.status().message().c_str());
+        return 1;
+    }
+    auto executor = std::make_unique<::shelf::runtime::Executor>(exec_result.release());
+
+    const int rc = run_quality_with_runtime(
+        opts, plan, tc, *seq_pool, *gdn_pool, *kv_pool, *executor,
+        arena, nullptr, stream, out, result_out);
+
+    const hipError_t sync_err = hipStreamSynchronize(stream);
+    const shelf::Status shut_st = ::shelf::runtime::executor_shutdown(*executor);
+    executor.reset();
+    kv_pool.reset();
+    gdn_pool.reset();
+    seq_pool.reset();
+    if (rc != 0) return rc;
+    if (sync_err != hipSuccess) {
+        fprintf(stderr, "quality final sync failed: %s\n", hipGetErrorString(sync_err));
+        return 1;
+    }
+    if (!shut_st.ok()) {
+        fprintf(stderr, "quality executor shutdown failed: %s\n", shut_st.message().c_str());
+        return 1;
+    }
+    return 0;
+}
+
 }
 
 int run_quality(int argc, char** argv) {
@@ -370,12 +918,14 @@ int run_quality(int argc, char** argv) {
         hip_err = hipMemGetInfo(&free_bytes, &total_bytes);
         if (hip_err != hipSuccess) {
             fprintf(stderr, "hipMemGetInfo failed: %s\n", hipGetErrorString(hip_err));
+            (void)hipStreamDestroy(stream);
             return 1;
         }
         const std::size_t margin = 820ull * 1024ull * 1024ull;
         arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
         if (arena_bytes == 0) {
             fprintf(stderr, "no VRAM available for the arena\n");
+            (void)hipStreamDestroy(stream);
             return 1;
         }
         fprintf(stderr, "quality arena auto: free=%zu capacity=%zu\n", free_bytes, arena_bytes);
@@ -383,498 +933,112 @@ int run_quality(int argc, char** argv) {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);
     }
 
-    std::vector<int32_t> corpus = read_token_corpus(opts.tokens_file);
-    if (corpus.empty()) {
-        fprintf(stderr, "failed to read token corpus: %s\n", opts.tokens_file.c_str());
-        return 1;
-    }
-
-    const uint32_t context = static_cast<uint32_t>(opts.context);
-    const uint32_t score_start =
-        opts.score_start == 0 ? context + 1u : static_cast<uint32_t>(opts.score_start);
-    if (opts.dump_prefill && score_start != context + 1u) {
-        fprintf(stderr, "--dump-prefill requires score start context+1\n");
-        return 1;
-    }
-    if (score_start <= context) {
-        fprintf(stderr, "score start %u must be greater than context %u\n", score_start, context);
-        return 1;
-    }
-    const uint32_t max_scorable =
-        corpus.size() > static_cast<std::size_t>(score_start)
-            ? static_cast<uint32_t>(corpus.size() - static_cast<std::size_t>(score_start))
-            : 0u;
-    if (max_scorable == 0u) {
-        fprintf(stderr, "corpus too short for --context %d and --score-start-position %u\n",
-                opts.context, score_start);
-        return 1;
-    }
-    uint32_t positions = opts.positions == 0 ? max_scorable : std::min<uint32_t>(
-        static_cast<uint32_t>(opts.positions), max_scorable);
-    positions = std::min<uint32_t>(positions, 2048u);
-    if (static_cast<uint64_t>(score_start) + positions >
-        static_cast<uint64_t>(corpus.size())) {
-        fprintf(stderr, "corpus too short for score start %u and %u positions\n",
-                score_start, positions);
-        return 1;
-    }
-    const uint32_t required_seq_len = score_start + positions;
-    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(
-        opts.model_dir, opts.rope_factor);
-    if (!rope_profile_result.ok()) {
-        fprintf(stderr, "rope profile: %s\n", rope_profile_result.status().message().c_str());
-        return 1;
-    }
-    const auto& rope_profile = rope_profile_result.value();
-    if (rope_profile.has_value()) {
-        const shelf::Status rope_status = shelf::bench::check_bench_rope_len(
-            *rope_profile, opts.rope_factor, required_seq_len);
-        if (!rope_status.ok()) {
-            fprintf(stderr, "%s\n", rope_status.message().c_str());
-            return 1;
-        }
-    }
-    const uint32_t batch_size = static_cast<uint32_t>(opts.batch_size);
-    const uint32_t pages_per_sequence =
-        ceil_div(required_seq_len, static_cast<uint32_t>(opts.page_tokens)) + 1u;
-    const uint32_t num_pages = pages_per_sequence * batch_size;
-
-    ::shelf::runtime::ExecutorConfig exec_config =
-        shelf::bench::make_quality_executor_config(
-            static_cast<uint32_t>(opts.prefill_chunk), batch_size, required_seq_len,
-            opts.dump_prefill, rope_profile);
-
-    std::unique_ptr<shelf::gpu::GpuMemoryManager> tp_memory;
-    std::unique_ptr<::shelf::runtime::TpCoordinator> tp_coord;
-    std::unique_ptr<shelf::gpu::GpuArena> tp1_arena;
-    std::unique_ptr<shelf::models::LoadedModel> tp1_loaded;
-    std::unique_ptr<shelf::state::SequenceSlotPool> tp1_seq_pool;
-    std::unique_ptr<shelf::state::GdnStatePool> tp1_gdn_pool;
-    std::unique_ptr<shelf::state::PagedKVPool> tp1_kv_pool;
-    std::unique_ptr<::shelf::runtime::Executor> tp1_executor;
-    shelf::state::SequenceSlotPool* seq_pool = nullptr;
-    shelf::state::GdnStatePool* gdn_pool = nullptr;
-    shelf::state::PagedKVPool* kv_pool = nullptr;
-    ::shelf::runtime::Executor* executor = nullptr;
-
     if (world_size == 1) {
         auto arena_result = shelf::gpu::GpuArena::create(opts.devices[0], arena_bytes);
         if (!arena_result.ok()) {
             fprintf(stderr, "GpuArena::create failed: %s\n",
                     arena_result.status().message().c_str());
+            (void)hipStreamDestroy(stream);
             return 1;
         }
-        tp1_arena = std::make_unique<shelf::gpu::GpuArena>(arena_result.release());
+        auto tp1_arena = std::make_unique<shelf::gpu::GpuArena>(arena_result.release());
 
         auto model_result =
             shelf::models::LoadedModel::load(opts.model_dir, *tp1_arena, stream);
         if (!model_result.ok()) {
             fprintf(stderr, "model load failed: %s\n", model_result.status().message().c_str());
+            (void)tp1_arena->shutdown();
+            (void)hipStreamDestroy(stream);
             return 1;
         }
-        tp1_loaded = std::make_unique<shelf::models::LoadedModel>(model_result.release());
+        auto tp1_loaded = std::make_unique<shelf::models::LoadedModel>(model_result.release());
 
         hip_err = hipStreamSynchronize(stream);
         if (hip_err != hipSuccess) {
             fprintf(stderr, "weight sync failed: %s\n", hipGetErrorString(hip_err));
+            tp1_loaded.reset();
+            (void)tp1_arena->shutdown();
+            (void)hipStreamDestroy(stream);
             return 1;
         }
-    } else {
-        ::shelf::runtime::TpCoordinatorConfig tp_cfg;
-        tp_cfg.model_dir = opts.model_dir;
-        tp_cfg.devices = opts.devices;
-        tp_cfg.tensor_parallel = static_cast<uint32_t>(opts.tp);
-        tp_cfg.expert_parallel = static_cast<uint32_t>(opts.ep);
-        tp_cfg.backbone_tp_size = static_cast<uint32_t>(opts.backbone_tp);
-        tp_cfg.max_batch_rows = exec_config.max_batch_rows;
-        tp_cfg.max_scheduled_requests = exec_config.max_scheduled_requests;
-        tp_cfg.max_scheduled_output_rows = exec_config.max_scheduled_output_rows;
-        tp_cfg.max_seq_len = required_seq_len;
-        tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
-        tp_cfg.kv_cache_dtype = opts.kv_dtype;
-        tp_cfg.rotg4_kv_format = opts.rotg4_format;
-        if (rope_profile.has_value()) tp_cfg.rope_profile = *rope_profile;
-        auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
-        if (!memory_result.ok()) {
-            fprintf(stderr, "GpuMemoryManager::create failed: %s\n",
-                    memory_result.status().message().c_str());
+
+        const int rc = shelf::bench::run_quality_loaded(
+            opts, *tp1_loaded, *tp1_arena, stream, stdout, nullptr);
+
+        tp1_loaded.reset();
+        const shelf::Status arena_st = tp1_arena->shutdown();
+        const hipError_t destroy_err = hipStreamDestroy(stream);
+        if (rc != 0) return rc;
+        if (!arena_st.ok()) {
+            fprintf(stderr, "arena shutdown failed: %s\n", arena_st.message().c_str());
             return 1;
         }
-        tp_memory = std::make_unique<shelf::gpu::GpuMemoryManager>(memory_result.release());
-        tp_cfg.memory = tp_memory.get();
-        tp_cfg.working_set_reserve_bytes = 1ull * 1024ull * 1024ull * 1024ull;
-        shelf::Status sel = shelf::models::select_tp_rank_model(tp_cfg);
-        if (!sel.ok()) {
-            fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
+        if (destroy_err != hipSuccess) {
+            fprintf(stderr, "hipStreamDestroy failed: %s\n", hipGetErrorString(destroy_err));
             return 1;
         }
-        auto coord_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
-        if (!coord_result.ok()) {
-            fprintf(stderr, "TpCoordinator::create failed: %s\n",
-                    coord_result.status().message().c_str());
-            return 1;
-        }
-        tp_coord = coord_result.release();
-        seq_pool = &tp_coord->rank(0).sequence_pool();
-        gdn_pool = &tp_coord->rank(0).gdn_pool();
-        kv_pool = &tp_coord->rank(0).kv_pool();
-        executor = &tp_coord->rank(0).executor();
-        fprintf(stderr, "quality tp coordinator: ranks=%d transport=%s\n",
-                tp_coord->tp_size(), tp_coord->transport_name());
+        return 0;
     }
 
-    shelf::qwen_hybrid::QwenHybridConfig tc;
-    if (tp1_loaded != nullptr)
-        tc = tp1_loaded->hybrid_config();
-    else
-        tc = *shelf::models::rank_hybrid_config(tp_coord->rank(0).rank_model());
-    const uint32_t vocab = static_cast<uint32_t>(tc.vocab_size);
-    const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
-    const uint32_t num_attn_layers = count_attention_layers(tc);
-
-    for (int32_t token : corpus) {
-        if (token < 0 || static_cast<uint32_t>(token) >= vocab) {
-            fprintf(stderr, "corpus token %d out of vocab range: vocab=%u\n", token, vocab);
-            return 1;
-        }
+    PreparedQualityPlan plan;
+    const int prep_rc = prepare_quality_plan(opts, plan);
+    if (prep_rc != 0) {
+        (void)hipStreamDestroy(stream);
+        return prep_rc;
     }
 
-    if (world_size == 1) {
-        auto seq_pool_result = shelf::state::SequenceSlotPool::create(*tp1_arena, batch_size, pages_per_sequence);
-        if (!seq_pool_result.ok()) {
-            fprintf(stderr, "SequenceSlotPool::create failed: %s\n",
-                    seq_pool_result.status().message().c_str());
-            return 1;
-        }
-        tp1_seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
-        seq_pool = tp1_seq_pool.get();
-
-        auto gdn_pool_result = shelf::state::GdnStatePool::create(
-            *tp1_arena, batch_size, shelf::qwen35::make_qwen35_gdn_state_layout(tc));
-        if (!gdn_pool_result.ok()) {
-            fprintf(stderr, "GdnStatePool::create failed: %s\n",
-                    gdn_pool_result.status().message().c_str());
-            return 1;
-        }
-        tp1_gdn_pool = std::make_unique<shelf::state::GdnStatePool>(gdn_pool_result.release());
-        gdn_pool = tp1_gdn_pool.get();
-
-        auto kv_pool_result = shelf::state::PagedKVPool::create(
-            *tp1_arena, num_pages, static_cast<uint32_t>(opts.page_tokens), num_attn_layers,
-            kv_heads, head_dim, opts.kv_dtype, opts.rotg4_format);
-        if (!kv_pool_result.ok()) {
-            fprintf(stderr, "PagedKVPool::create failed: %s\n",
-                    kv_pool_result.status().message().c_str());
-            return 1;
-        }
-        tp1_kv_pool = std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
-        kv_pool = tp1_kv_pool.get();
-
-        auto exec_result = shelf_bench::build_executor(*tp1_loaded, 
-            *seq_pool, *gdn_pool, *kv_pool, *tp1_arena, exec_config);
-        if (!exec_result.ok()) {
-            fprintf(stderr, "create_model_executor failed: %s\n",
-                    exec_result.status().message().c_str());
-            return 1;
-        }
-        tp1_executor = std::make_unique<::shelf::runtime::Executor>(exec_result.release());
-        executor = tp1_executor.get();
-    }
-
-    std::vector<shelf::state::PagedSequenceState> sequences;
-    sequences.reserve(batch_size);
-    for (uint32_t i = 0; i < batch_size; ++i) {
-        auto seq_result = shelf::state::create_paged_sequence_state(
-            *seq_pool, *gdn_pool, *kv_pool, required_seq_len, stream);
-        if (!seq_result.ok()) {
-            fprintf(stderr, "create_paged_sequence_state failed: %s\n",
-                    seq_result.status().message().c_str());
-            return 1;
-        }
-        sequences.push_back(seq_result.release());
-        if (tp_coord != nullptr) {
-            shelf::Status mirror_status = tp_coord->on_sequence_created(sequences.back());
-            if (!mirror_status.ok()) {
-                fprintf(stderr, "tp sequence mirror failed: %s\n",
-                        mirror_status.message().c_str());
-                return 1;
-            }
-        }
-    }
-
-    shelf::bench::quality::DumpWriter writer;
-    if (opts.dump_prefill && !writer.open(opts.dump_path, vocab, to_quality_dtype(opts.kv_dtype), 1u)) {
-        fprintf(stderr, "cannot open dump\n");
+    ::shelf::runtime::TpCoordinatorConfig tp_cfg;
+    tp_cfg.model_dir = opts.model_dir;
+    tp_cfg.devices = opts.devices;
+    tp_cfg.tensor_parallel = static_cast<uint32_t>(opts.tp);
+    tp_cfg.expert_parallel = static_cast<uint32_t>(opts.ep);
+    tp_cfg.backbone_tp_size = static_cast<uint32_t>(opts.backbone_tp);
+    tp_cfg.max_batch_rows = plan.exec_config.max_batch_rows;
+    tp_cfg.max_scheduled_requests = plan.exec_config.max_scheduled_requests;
+    tp_cfg.max_scheduled_output_rows = plan.exec_config.max_scheduled_output_rows;
+    tp_cfg.max_seq_len = plan.required_seq_len;
+    tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
+    tp_cfg.kv_cache_dtype = plan.kv_dtype;
+    tp_cfg.rotg4_kv_format = plan.rotg4_format;
+    if (plan.rope_profile.has_value()) tp_cfg.rope_profile = *plan.rope_profile;
+    auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
+    if (!memory_result.ok()) {
+        fprintf(stderr, "GpuMemoryManager::create failed: %s\n",
+                memory_result.status().message().c_str());
+        (void)hipStreamDestroy(stream);
         return 1;
     }
-    const uint32_t chunk = std::min<uint32_t>(
-        static_cast<uint32_t>(opts.prefill_chunk), exec_config.max_batch_rows / batch_size);
-    uint32_t processed = 0u;
-    while (processed < context) {
-        const uint32_t chunk_len = std::min(chunk, context - processed);
-        std::vector<::shelf::runtime::ScheduledRequest> reqs(batch_size);
-        std::vector<int32_t> token_ids;
-        token_ids.reserve(static_cast<size_t>(batch_size) * chunk_len);
-        for (uint32_t i = 0; i < batch_size; ++i) {
-            auto& req = reqs[i];
-            req.sequence = &sequences[i];
-            req.handle = sequences[i].request_handle();
-            req.execution_class = shelf::runtime::ExecutionClass::PREFILL;
-            req.token_begin = i * chunk_len;
-            req.num_tokens = chunk_len;
-            req.prefix_tokens = sequences[i].position;
-            req.compute_logits = opts.dump_prefill || tp_coord != nullptr;
-            if (opts.dump_prefill) req.num_output_rows = chunk_len;
-            req.sample = false;
-            token_ids.insert(token_ids.end(), corpus.begin() + processed, corpus.begin() + processed + chunk_len);
-        }
-        ::shelf::runtime::ScheduledBatch batch;
-        batch.token_ids = token_ids.data();
-        batch.requests = reqs;
-        batch.num_tokens = chunk_len * batch_size;
-        batch.num_requests = batch_size;
-        batch.num_decode_requests = 0u;
-        batch.num_verify_requests = 0u;
-        batch.num_prefill_requests = batch_size;
-        shelf::Result<::shelf::runtime::BatchExecutionOutput> exec_out{shelf::Status::invalid_state(
-            "unbound batch execution", __FILE__, __LINE__)};
-        if (tp_coord != nullptr) {
-            exec_out = tp_coord->on_execute(batch);
-        } else {
-            exec_out = ::shelf::runtime::execute_batch(*executor, batch, stream);
-        }
-        if (!exec_out.ok()) {
-            fprintf(stderr, "context prefill failed at %u: %s\n", processed,
-                    exec_out.status().message().c_str());
-            return 1;
-        }
-        auto prefill_out = exec_out.release();
-        if (opts.dump_prefill) {
-            const size_t logits_stride =
-                prefill_out.logits.ndim() == 2u ? prefill_out.logits.strides_data()[0] : 0u;
-            if (prefill_out.num_outputs != chunk_len || prefill_out.logits.ndim() != 2u ||
-                prefill_out.logits.dim(1) < vocab || logits_stride < vocab ||
-                prefill_out.logits.element_size() != sizeof(float)) {
-                fprintf(stderr, "unexpected prefill logits shape\n");
-                return 1;
-            }
-            std::vector<float> rows(static_cast<size_t>(chunk_len) * vocab);
-            hip_err = hipStreamSynchronize(stream);
-            const hipError_t copy_err = (hip_err == hipSuccess)
-                ? (logits_stride == vocab
-                    ? hipMemcpy(rows.data(), prefill_out.logits.data<float>(),
-                                rows.size() * sizeof(float), hipMemcpyDeviceToHost)
-                    : hipMemcpy2D(rows.data(), vocab * sizeof(float),
-                                  prefill_out.logits.data<float>(), logits_stride * sizeof(float),
-                                  vocab * sizeof(float), chunk_len, hipMemcpyDeviceToHost))
-                : hip_err;
-            if (copy_err != hipSuccess) {
-                fprintf(stderr, "prefill logits copy failed\n");
-                return 1;
-            }
-            for (uint32_t row = 0; row < chunk_len; ++row) {
-                const uint32_t pos = processed + row;
-                if (!writer.write(corpus[pos + 1u], pos + 1u, rows.data() + static_cast<size_t>(row) * vocab)) return 1;
-            }
-        }
-        processed += chunk_len;
-    }
-    hip_err = hipStreamSynchronize(stream);
-    if (hip_err != hipSuccess) {
-        fprintf(stderr, "context sync failed: %s\n", hipGetErrorString(hip_err));
+    auto tp_memory = std::make_unique<shelf::gpu::GpuMemoryManager>(memory_result.release());
+    tp_cfg.memory = tp_memory.get();
+    tp_cfg.working_set_reserve_bytes = 1ull * 1024ull * 1024ull * 1024ull;
+    shelf::Status sel = shelf::models::select_tp_rank_model(tp_cfg);
+    if (!sel.ok()) {
+        fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
+        (void)hipStreamDestroy(stream);
         return 1;
     }
-    if (tp_coord != nullptr) {
-        hip_err = hipStreamSynchronize(tp_coord->rank(0).stream());
-        if (hip_err != hipSuccess) {
-            fprintf(stderr, "tp prefill sync failed: %s\n", hipGetErrorString(hip_err));
-            return 1;
-        }
-    }
-
-    shelf::bench::quality::DumpReader reader;
-    shelf::bench::quality::Metrics metrics;
-    if (!opts.dump_path.empty() && !opts.dump_prefill) {
-        if (!writer.open(opts.dump_path, vocab, to_quality_dtype(opts.kv_dtype), score_start)) {
-            fprintf(stderr, "cannot open --dump path: %s\n", opts.dump_path.c_str());
-            return 1;
-        }
-    }
-    if (!opts.compare_path.empty()) {
-        std::string error;
-        if (!reader.open(opts.compare_path, error)) {
-            fprintf(stderr, "cannot open --compare path: %s (%s)\n",
-                    opts.compare_path.c_str(), error.c_str());
-            return 1;
-        }
-        if (reader.header().vocab != vocab) {
-            fprintf(stderr, "baseline vocab %u does not match model vocab %u\n",
-                    reader.header().vocab, vocab);
-            return 1;
-        }
-        if (reader.header().positions != positions) {
-            fprintf(stderr, "baseline positions %llu does not match requested %u\n",
-                    static_cast<unsigned long long>(reader.header().positions), positions);
-            return 1;
-        }
-        if (reader.header().reserved != 0u && reader.header().reserved != score_start) {
-            fprintf(stderr, "baseline score start %u does not match requested %u\n",
-                    reader.header().reserved, score_start);
-            return 1;
-        }
-        if (reader.header().reserved == 0u) {
-            fprintf(stderr, "baseline dump has no score start metadata; assuming %u\n",
-                    score_start);
-        }
-    }
-
-    std::vector<float> host_logits(vocab);
-    std::vector<float> baseline_logits;
-    const uint32_t feed_begin = context;
-    const uint32_t feed_end = score_start + positions - 1u;
-    for (uint32_t feed_index = feed_begin; feed_index < feed_end; ++feed_index) {
-        const bool scoring = (feed_index + 1u) >= score_start;
-        const int32_t feed_token = corpus[feed_index];
-        const int32_t target = corpus[feed_index + 1u];
-        std::vector<int32_t> token_ids(batch_size, feed_token);
-        std::vector<::shelf::runtime::ScheduledRequest> reqs(batch_size);
-        for (uint32_t i = 0; i < batch_size; ++i) {
-            auto& req = reqs[i];
-            req.sequence = &sequences[i];
-            req.handle = sequences[i].request_handle();
-            req.execution_class = shelf::runtime::ExecutionClass::DECODE;
-            req.token_begin = i;
-            req.num_tokens = 1u;
-            req.prefix_tokens = sequences[i].position;
-            req.compute_logits = true;
-            req.sample = false;
-        }
-        ::shelf::runtime::ScheduledBatch batch;
-        batch.token_ids = token_ids.data();
-        batch.requests = reqs;
-        batch.num_tokens = batch_size;
-        batch.num_requests = batch_size;
-        batch.num_decode_requests = batch_size;
-        batch.num_verify_requests = 0u;
-        batch.num_prefill_requests = 0u;
-        shelf::Result<::shelf::runtime::BatchExecutionOutput> result{shelf::Status::invalid_state(
-            "unbound batch execution", __FILE__, __LINE__)};
-        if (tp_coord != nullptr) {
-            result = tp_coord->on_execute(batch);
-        } else {
-            result = ::shelf::runtime::execute_batch(*executor, batch, stream);
-        }
-        if (!result.ok()) {
-            fprintf(stderr, "teacher-forced step %u failed: %s\n", feed_index,
-                    result.status().message().c_str());
-            return 1;
-        }
-        ::shelf::runtime::BatchExecutionOutput out = std::move(result.release());
-        if (out.num_outputs != batch_size) {
-            fprintf(stderr, "teacher-forced step %u produced %u outputs\n", feed_index,
-                    out.num_outputs);
-            return 1;
-        }
-        const auto& logits = out.logits;
-        if (logits.ndim() != 2u || logits.dim(1) < vocab ||
-            logits.element_size() != sizeof(float)) {
-            fprintf(stderr,
-                    "unexpected logits shape ndim=%zu dim0=%zu dim1=%zu elem=%zu\n",
-                    logits.ndim(), logits.ndim() > 0u ? logits.dim(0) : 0u,
-                    logits.ndim() > 1u ? logits.dim(1) : 0u, logits.element_size());
-            return 1;
-        }
-        if (!scoring) continue;
-        hip_err = hipStreamSynchronize(stream);
-        if (hip_err != hipSuccess) {
-            fprintf(stderr, "logits sync failed at %u: %s\n", feed_index,
-                    hipGetErrorString(hip_err));
-            return 1;
-        }
-        if (tp_coord != nullptr) {
-            hip_err = hipStreamSynchronize(tp_coord->rank(0).stream());
-            if (hip_err != hipSuccess) {
-                fprintf(stderr, "tp logits sync failed at %u: %s\n", feed_index,
-                        hipGetErrorString(hip_err));
-                return 1;
-            }
-        }
-        hip_err = hipMemcpy(host_logits.data(), logits.data<float>(), vocab * sizeof(float),
-                            hipMemcpyDeviceToHost);
-        if (hip_err != hipSuccess) {
-            fprintf(stderr, "logits copy failed at %u: %s\n", feed_index,
-                    hipGetErrorString(hip_err));
-            return 1;
-        }
-        const uint32_t position = feed_index + 1u;
-        if (!opts.dump_path.empty() && !writer.write(target, position, host_logits.data())) {
-            fprintf(stderr, "dump write failed at %u\n", feed_index);
-            return 1;
-        }
-        if (!opts.compare_path.empty()) {
-            int32_t baseline_target = 0;
-            uint32_t baseline_position = 0u;
-            std::string error;
-            if (!reader.read(baseline_logits, baseline_target, baseline_position, error)) {
-                fprintf(stderr, "baseline read failed at %u: %s\n", feed_index, error.c_str());
-                return 1;
-            }
-            if (baseline_target != target || baseline_position != position) {
-                fprintf(stderr,
-                        "baseline row %u mismatch target=%d/%d position=%u/%u\n",
-                        feed_index, baseline_target, target, baseline_position, position);
-                return 1;
-            }
-            shelf::bench::quality::accumulate_row(
-                baseline_logits.data(), host_logits.data(), vocab, target, metrics);
-        }
-    }
-
-    if (!opts.dump_path.empty() && !writer.close()) {
-        fprintf(stderr, "dump close failed\n");
+    auto coord_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
+    if (!coord_result.ok()) {
+        fprintf(stderr, "TpCoordinator::create failed: %s\n",
+                coord_result.status().message().c_str());
+        (void)hipStreamDestroy(stream);
         return 1;
     }
-    if (!opts.compare_path.empty() && !reader.close()) {
-        fprintf(stderr, "baseline close failed\n");
-        return 1;
-    }
+    auto tp_coord = coord_result.release();
+    fprintf(stderr, "quality tp coordinator: ranks=%d transport=%s\n",
+            tp_coord->tp_size(), tp_coord->transport_name());
+    const auto tc = *shelf::models::rank_hybrid_config(tp_coord->rank(0).rank_model());
 
-    printf("QUALITY_POSITIONS=%u\n", positions);
-    printf("QUALITY_CONTEXT=%u\n", context);
-    printf("QUALITY_BATCH_SIZE=%u\n", batch_size);
-    printf("QUALITY_SCORE_START=%u\n", score_start);
-    printf("QUALITY_VOCAB=%u\n", vocab);
-    printf("QUALITY_KV_DTYPE=%s\n",
-           shelf::bench::quality::kv_dtype_name(to_quality_dtype(opts.kv_dtype)));
-    if (!opts.dump_path.empty()) {
-        printf("QUALITY_DUMP=%s\n", opts.dump_path.c_str());
-        printf("QUALITY_DUMP_POSITIONS=%llu\n",
-               static_cast<unsigned long long>(writer.positions()));
-    }
-    if (!opts.compare_path.empty()) {
-        const double base_ppl = shelf::bench::quality::perplexity(
-            metrics.nll_base, metrics.positions);
-        const double candidate_ppl = shelf::bench::quality::perplexity(
-            metrics.nll_candidate, metrics.positions);
-        const double delta_pct = base_ppl == 0.0
-            ? 0.0
-            : (candidate_ppl - base_ppl) / base_ppl * 100.0;
-        printf("QUALITY_BASELINE=%s\n", opts.compare_path.c_str());
-        printf("QUALITY_PPL_BASELINE=%.9g\n", base_ppl);
-        printf("QUALITY_PPL_CANDIDATE=%.9g\n", candidate_ppl);
-        printf("QUALITY_PPL_DELTA_PCT=%.9g\n", delta_pct);
-        printf("QUALITY_NLL_DELTA_MEAN=%.9g\n",
-               metrics.positions == 0u ? 0.0
-                   : (metrics.nll_candidate - metrics.nll_base) /
-                         static_cast<double>(metrics.positions));
-        printf("QUALITY_KL_MEAN=%.9g\n", shelf::bench::quality::mean_kl(metrics));
-        printf("QUALITY_TOP1_AGREEMENT=%.9g\n",
-               shelf::bench::quality::top1_agreement(metrics));
-        printf("QUALITY_TOP5_OVERLAP=%.9g\n",
-               shelf::bench::quality::top5_overlap(metrics));
-        printf("QUALITY_LOGIT_MAX_ABS_DELTA=%.9g\n", metrics.max_abs_delta);
-    }
-    fflush(stdout);
-    return 0;
+    const int rc = run_quality_with_runtime(
+        opts, plan, tc,
+        tp_coord->rank(0).sequence_pool(),
+        tp_coord->rank(0).gdn_pool(),
+        tp_coord->rank(0).kv_pool(),
+        tp_coord->rank(0).executor(),
+        tp_coord->rank(0).arena(),
+        tp_coord.get(), stream, stdout, nullptr);
+
+    tp_coord.reset();
+    (void)hipStreamDestroy(stream);
+    return rc;
 }

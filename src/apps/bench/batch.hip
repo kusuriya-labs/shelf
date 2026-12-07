@@ -1,4 +1,5 @@
 #include "bench_executor_config.h"
+#include "bench_runners.h"
 #include "executor_build.h"
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
@@ -14,6 +15,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,9 +24,11 @@
 #include <optional>
 #include <string>
 #include <vector>
-#include <chrono>
 
 namespace {
+
+using shelf::bench::BatchOptions;
+using shelf::bench::BatchResult;
 
 uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
@@ -41,31 +45,17 @@ void usage(FILE* f) {
         "                         (default 0; e.g. --device 0,2)\n"
         "  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1)\n"
         "  --page-tokens N        (default 16)\n"
+        "  --kv-cache-dtype SPEC  bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
+        "  --rope-factor FACTOR   auto | 1 | 2 | 4 (default auto)\n"
         "  --arena-gib N          (default auto = free VRAM minus 0.8 GiB)\n"
         "  --prefix-tokens N      shared prefix length (default 512)\n"
         "  --suffix-tokens N      per-request suffix length (default 8)\n"
         "  --max-new-tokens N     decode tokens per request (default 8)\n"
         "  --requests N           number of requests (default 4)\n"
-        "  --warmup N             discarded requests before measuring (default 0)\n"
+        "  --warmup N             prefill-only requests included in wall time (default 0)\n"
         "  --max-sched-tokens N   scheduler token budget per step (0 = prefix_tokens)\n"
         "  --same-suffix          identical suffix for every request\n");
 }
-
-struct BatchOptions {
-    std::string model_dir;
-    std::vector<int> devices = {0};
-    int tp = 1;
-    int page_tokens = 16;
-    double arena_gib = 0.0;
-    bool arena_auto = true;
-    int prefix_tokens = 512;
-    int suffix_tokens = 8;
-    int max_new_tokens = 8;
-    int requests = 4;
-    int warmup = 0;
-    int max_sched_tokens = 0;
-    bool same_suffix = false;
-};
 
 bool parse_int(const char* s, int& out) {
     if (s == nullptr || *s == '\0') return false;
@@ -109,7 +99,30 @@ bool parse_args(int argc, char** argv, BatchOptions& o) {
         else if (a == "--device") { const char* v = next("--device"); if (!v || !parse_devices(v, o.devices)) return false; }
         else if (a == "--tensor-parallel") { const char* v = next("--tensor-parallel"); if (!v || !parse_int(v, o.tp) || (o.tp != 1 && o.tp != 2 && o.tp != 4)) return false; }
         else if (a == "--page-tokens") { const char* v = next("--page-tokens"); if (!v || !parse_int(v, o.page_tokens)) return false; }
-        else if (a == "--arena-gib") { const char* v = next("--arena-gib"); if (!v) return false; if (std::strcmp(v, "auto") == 0) { o.arena_auto = true; } else { o.arena_gib = std::strtod(v, nullptr); if (o.arena_gib <= 0.0) return false; o.arena_auto = false; } }
+        else if (a == "--kv-cache-dtype") {
+            const char* v = next("--kv-cache-dtype");
+            if (!v) return false;
+            o.kv_cache_dtype = v;
+            shelf::kernel::KVCacheDType parsed = shelf::kernel::KVCacheDType::BF16;
+            if (!shelf::bench::parse_kv_cache_dtype(o.kv_cache_dtype, parsed, o.rotg4_format)) return false;
+        }
+        else if (a == "--rope-factor") {
+            const char* v = next("--rope-factor");
+            if (!v) return false;
+            o.rope_factor = v;
+            if (o.rope_factor != "auto" && o.rope_factor != "1" &&
+                o.rope_factor != "2" && o.rope_factor != "4") return false;
+        }
+        else if (a == "--arena-gib") {
+            const char* v = next("--arena-gib");
+            if (!v) return false;
+            o.arena_auto = std::strcmp(v, "auto") == 0;
+            if (!o.arena_auto) {
+                char* end = nullptr;
+                o.arena_gib = std::strtod(v, &end);
+                if (*end != '\0' || !shelf::bench::valid_arena_gib(o.arena_gib)) return false;
+            }
+        }
         else if (a == "--prefix-tokens") { const char* v = next("--prefix-tokens"); if (!v || !parse_int(v, o.prefix_tokens)) return false; }
         else if (a == "--suffix-tokens") { const char* v = next("--suffix-tokens"); if (!v || !parse_int(v, o.suffix_tokens)) return false; }
         else if (a == "--max-new-tokens") { const char* v = next("--max-new-tokens"); if (!v || !parse_int(v, o.max_new_tokens)) return false; }
@@ -147,11 +160,7 @@ struct RunResult {
     bool ok = false;
 };
 
-RunResult run_pass(::shelf::runtime::Executor& executor,
-                   shelf::state::SequenceSlotPool& seq_pool,
-                   shelf::state::GdnStatePool& gdn_pool,
-                   shelf::state::PagedKVPool& kv_pool,
-                   shelf::runtime::ContinuousBatcher& batcher,
+RunResult run_pass(shelf::runtime::ContinuousBatcher& batcher,
                    const BatchOptions& opts,
                    hipStream_t stream) {
     RunResult out;
@@ -216,20 +225,109 @@ RunResult run_pass(::shelf::runtime::Executor& executor,
     return out;
 }
 
-}  // namespace
+int run_batch_with_runtime(const BatchOptions& opts,
+                           const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                           uint32_t sched_tokens,
+                           uint32_t seq_len,
+                           shelf::state::SequenceSlotPool& seq_pool,
+                           shelf::state::GdnStatePool& gdn_pool,
+                           shelf::state::PagedKVPool& kv_pool,
+                           ::shelf::runtime::Executor& executor,
+                           const shelf::gpu::GpuArena& rank0_arena,
+                           ::shelf::runtime::TpCoordinator* tp_coordinator,
+                           hipStream_t stream,
+                           FILE* out,
+                           BatchResult* result_out) {
+    const uint32_t num_attn_layers = count_attention_layers(tc);
+    std::fprintf(stderr,
+        "[batch] layers=%zu attn_layers=%u gdn_states=%u conv_dim=%u conv_pad=%u conv_hist=%u v_heads=%u hk=%u hv=%u\n",
+        tc.num_hidden_layers, num_attn_layers, gdn_pool.num_gdn_states(),
+        gdn_pool.conv_dim(), gdn_pool.conv_dim_padded(), gdn_pool.conv_history(),
+        gdn_pool.num_v_heads(), gdn_pool.head_k(), gdn_pool.head_v());
 
-int run_batch(int argc, char** argv) {
-    BatchOptions opts;
-    if (!parse_args(argc, argv, opts)) {
-        usage(stderr);
-        return 2;
+    shelf::runtime::ContinuousBatcherConfig cfg;
+    cfg.max_num_batched_tokens = sched_tokens;
+    cfg.max_scheduled_requests = 1;
+    cfg.sampled_ids_only = tp_coordinator != nullptr;
+    cfg.max_seq_len = seq_len;
+    cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
+    cfg.eos_token_ids = tc.stop_tokens;
+
+    if (out != nullptr) {
+        std::fprintf(out, "prefix_tokens=%d suffix_tokens=%d requests=%d max_new=%d\n",
+                     opts.prefix_tokens, opts.suffix_tokens, opts.requests,
+                     opts.max_new_tokens);
     }
 
+    RunResult result;
+    {
+        shelf::runtime::ContinuousBatcher batcher(
+            executor, seq_pool, gdn_pool, kv_pool, cfg, stream);
+        if (tp_coordinator != nullptr) batcher.set_tp_batch_hook(tp_coordinator);
+        result = run_pass(batcher, opts, stream);
+    }
+    if (!result.ok) {
+        std::fprintf(stderr, "batch pass failed\n");
+        return 1;
+    }
+
+    if (out != nullptr) {
+        std::fprintf(out, "step_tokens=%llu steps=%llu wall_ms=%.1f\n",
+                     static_cast<unsigned long long>(result.step_tokens),
+                     static_cast<unsigned long long>(result.steps), result.prefill_ms);
+        for (std::size_t i = 0; i < result.generated.size(); ++i) {
+            std::fprintf(out, "GEN[%zu]=", i);
+            bool first = true;
+            for (int32_t tok : result.generated[i]) {
+                std::fprintf(out, "%s%d", first ? "" : ",", tok);
+                first = false;
+            }
+            std::fprintf(out, " (n=%zu)\n", result.generated[i].size());
+        }
+    }
+
+    if (result_out != nullptr) {
+        BatchResult r;
+        r.prefix_tokens = opts.prefix_tokens;
+        r.suffix_tokens = opts.suffix_tokens;
+        r.max_new_tokens = opts.max_new_tokens;
+        r.requests = opts.requests;
+        r.warmup = opts.warmup;
+        r.max_sched_tokens = static_cast<int>(sched_tokens);
+        r.same_suffix = opts.same_suffix;
+        r.page_tokens = opts.page_tokens;
+        r.kv_cache_dtype = opts.kv_cache_dtype;
+        r.step_tokens = result.step_tokens;
+        r.steps = result.steps;
+        r.wall_ms = result.prefill_ms;
+        r.tokens_per_sec = result.prefill_ms > 0.0
+            ? static_cast<double>(result.step_tokens) / (result.prefill_ms / 1000.0)
+            : 0.0;
+        r.generated = std::move(result.generated);
+        r.kv_reserved_bytes = kv_pool.reserved_bytes();
+        r.arena_used_bytes = rank0_arena.used();
+        r.arena_committed_bytes = rank0_arena.committed();
+        *result_out = std::move(r);
+    }
+
+    return 0;
+}
+
+}
+
+namespace shelf::bench {
+
+int run_batch_loaded(const BatchOptions& opts,
+                     const shelf::models::LoadedModel& model,
+                     shelf::gpu::GpuArena& arena,
+                     hipStream_t stream,
+                     FILE* out,
+                     BatchResult* result_out) {
     const uint32_t sched_tokens = opts.max_sched_tokens > 0
         ? static_cast<uint32_t>(opts.max_sched_tokens)
         : static_cast<uint32_t>(opts.prefix_tokens);
 
-    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(opts.model_dir, "auto");
+    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(opts.model_dir, opts.rope_factor);
     if (!rope_profile_result.ok()) {
         std::fprintf(stderr, "rope profile: %s\n", rope_profile_result.status().message().c_str());
         return 1;
@@ -244,6 +342,85 @@ int run_batch(int argc, char** argv) {
     const auto exec_config = config_result.release();
     const uint32_t seq_len = exec_config.max_context_tokens;
     const uint32_t num_pages = ceil_div(seq_len, static_cast<uint32_t>(opts.page_tokens)) + 2u;
+
+    shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
+    shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    if (!parse_kv_cache_dtype(opts.kv_cache_dtype, kv_dtype, rotg4_format)) {
+        std::fprintf(stderr, "invalid kv_cache_dtype: %s\n", opts.kv_cache_dtype.c_str());
+        return 2;
+    }
+
+    const auto& tc = model.hybrid_config();
+    const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
+    const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
+    const uint32_t num_attn_layers = count_attention_layers(tc);
+
+    auto seq_pool_result = shelf::state::SequenceSlotPool::create(arena, 2, num_pages);
+    if (!seq_pool_result.ok()) {
+        std::fprintf(stderr, "SequenceSlotPool::create failed: %s\n",
+                     seq_pool_result.status().message().c_str());
+        return 1;
+    }
+    auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
+
+    auto gdn_pool_result = shelf::state::GdnStatePool::create(
+        arena, 2, shelf::qwen35::make_qwen35_gdn_state_layout(tc));
+    if (!gdn_pool_result.ok()) {
+        std::fprintf(stderr, "GdnStatePool::create failed: %s\n",
+                     gdn_pool_result.status().message().c_str());
+        return 1;
+    }
+    auto gdn_pool = std::make_unique<shelf::state::GdnStatePool>(gdn_pool_result.release());
+
+    auto kv_pool_result = shelf::state::PagedKVPool::create(
+        arena, num_pages, static_cast<uint32_t>(opts.page_tokens),
+        num_attn_layers, kv_heads, head_dim, kv_dtype, rotg4_format);
+    if (!kv_pool_result.ok()) {
+        std::fprintf(stderr, "PagedKVPool::create failed: %s\n",
+                     kv_pool_result.status().message().c_str());
+        return 1;
+    }
+    auto kv_pool = std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
+
+    auto exec_result = shelf_bench::build_executor(
+        model, *seq_pool, *gdn_pool, *kv_pool, arena, exec_config);
+    if (!exec_result.ok()) {
+        std::fprintf(stderr, "create_executor failed: %s\n",
+                     exec_result.status().message().c_str());
+        return 1;
+    }
+    auto executor = std::make_unique<::shelf::runtime::Executor>(exec_result.release());
+
+    const int rc = run_batch_with_runtime(
+        opts, tc, sched_tokens, seq_len, *seq_pool, *gdn_pool, *kv_pool,
+        *executor, arena, nullptr, stream, out, result_out);
+
+    const hipError_t sync_err = hipStreamSynchronize(stream);
+    const shelf::Status shut_st = ::shelf::runtime::executor_shutdown(*executor);
+    executor.reset();
+    kv_pool.reset();
+    gdn_pool.reset();
+    seq_pool.reset();
+    if (rc != 0) return rc;
+    if (sync_err != hipSuccess) {
+        std::fprintf(stderr, "batch final sync failed: %s\n", hipGetErrorString(sync_err));
+        return 1;
+    }
+    if (!shut_st.ok()) {
+        std::fprintf(stderr, "batch executor shutdown failed: %s\n", shut_st.message().c_str());
+        return 1;
+    }
+    return 0;
+}
+
+}
+
+int run_batch(int argc, char** argv) {
+    BatchOptions opts;
+    if (!parse_args(argc, argv, opts)) {
+        usage(stderr);
+        return 2;
+    }
 
     if (hipSetDevice(opts.devices[0]) != hipSuccess) return 1;
 
@@ -267,170 +444,123 @@ int run_batch(int argc, char** argv) {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);
     }
 
-    hipStream_t stream = nullptr;
-    shelf::qwen_hybrid::QwenHybridConfig tc;
-    std::unique_ptr<shelf::gpu::GpuArena> tp1_arena;
-    std::unique_ptr<shelf::models::LoadedModel> tp1_model;
-    std::unique_ptr<shelf::state::SequenceSlotPool> tp1_seq_pool;
-    std::unique_ptr<shelf::state::GdnStatePool> tp1_gdn_pool;
-    std::unique_ptr<shelf::state::PagedKVPool> tp1_kv_pool;
-    std::unique_ptr<::shelf::runtime::Executor> tp1_executor;
-    std::unique_ptr<shelf::gpu::GpuMemoryManager> tp_memory;
-    std::unique_ptr<::shelf::runtime::TpCoordinator> tp_coordinator;
-    shelf::state::SequenceSlotPool* seq_pool = nullptr;
-    shelf::state::GdnStatePool* gdn_pool = nullptr;
-    shelf::state::PagedKVPool* kv_pool = nullptr;
-    ::shelf::runtime::Executor* executor = nullptr;
-
     if (opts.tp == 1) {
+        hipStream_t stream = nullptr;
         if (hipStreamCreate(&stream) != hipSuccess) return 1;
 
         auto arena_result = shelf::gpu::GpuArena::create(opts.devices[0], arena_bytes);
         if (!arena_result.ok()) {
             std::fprintf(stderr, "GpuArena::create failed: %s\n",
                          arena_result.status().message().c_str());
+            (void)hipStreamDestroy(stream);
             return 1;
         }
-        tp1_arena = std::make_unique<shelf::gpu::GpuArena>(arena_result.release());
+        auto tp1_arena = std::make_unique<shelf::gpu::GpuArena>(arena_result.release());
 
         auto model_result =
             shelf::models::LoadedModel::load(opts.model_dir, *tp1_arena, stream);
         if (!model_result.ok()) {
             std::fprintf(stderr, "model load failed: %s\n",
                          model_result.status().message().c_str());
+            (void)tp1_arena->shutdown();
+            (void)hipStreamDestroy(stream);
             return 1;
         }
-        tp1_model = std::make_unique<shelf::models::LoadedModel>(model_result.release());
-        if (hipStreamSynchronize(stream) != hipSuccess) return 1;
-
-        tc = tp1_model->hybrid_config();
-        const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
-        const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
-        const uint32_t num_attn_layers = count_attention_layers(tc);
-
-        auto seq_pool_result =
-            shelf::state::SequenceSlotPool::create(*tp1_arena, 2, num_pages);
-        if (!seq_pool_result.ok()) return 1;
-        tp1_seq_pool =
-            std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
-        seq_pool = tp1_seq_pool.get();
-
-        auto gdn_pool_result = shelf::state::GdnStatePool::create(
-            *tp1_arena, 2, shelf::qwen35::make_qwen35_gdn_state_layout(tc));
-        if (!gdn_pool_result.ok()) return 1;
-        tp1_gdn_pool =
-            std::make_unique<shelf::state::GdnStatePool>(gdn_pool_result.release());
-        gdn_pool = tp1_gdn_pool.get();
-
-        auto kv_pool_result = shelf::state::PagedKVPool::create(
-            *tp1_arena, num_pages, static_cast<uint32_t>(opts.page_tokens),
-            num_attn_layers, kv_heads, head_dim, shelf::kernel::KVCacheDType::BF16);
-        if (!kv_pool_result.ok()) return 1;
-        tp1_kv_pool =
-            std::make_unique<shelf::state::PagedKVPool>(kv_pool_result.release());
-        kv_pool = tp1_kv_pool.get();
-
-        auto exec_result = shelf_bench::build_executor(*tp1_model, 
-            *seq_pool, *gdn_pool, *kv_pool, *tp1_arena, exec_config);
-        if (!exec_result.ok()) {
-            std::fprintf(stderr, "create_executor failed: %s\n",
-                         exec_result.status().message().c_str());
+        auto tp1_model = std::make_unique<shelf::models::LoadedModel>(model_result.release());
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            tp1_model.reset();
+            (void)tp1_arena->shutdown();
+            (void)hipStreamDestroy(stream);
             return 1;
         }
-        tp1_executor =
-            std::make_unique<::shelf::runtime::Executor>(exec_result.release());
-        executor = tp1_executor.get();
-    } else {
-        ::shelf::runtime::TpCoordinatorConfig tp_cfg;
-        tp_cfg.model_dir = opts.model_dir;
-        tp_cfg.devices = opts.devices;
-        tp_cfg.max_batch_rows = sched_tokens;
-        tp_cfg.max_scheduled_requests = 1;
-        tp_cfg.max_scheduled_output_rows = 1;
-        tp_cfg.max_seq_len = seq_len;
-        tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
-        tp_cfg.kv_cache_dtype = shelf::kernel::KVCacheDType::BF16;
-        if (rope_profile.has_value()) tp_cfg.rope_profile = *rope_profile;
-        auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
-        if (!memory_result.ok()) {
-            fprintf(stderr, "GpuMemoryManager::create failed: %s\n",
-                    memory_result.status().message().c_str());
+
+        const int rc = shelf::bench::run_batch_loaded(
+            opts, *tp1_model, *tp1_arena, stream, stdout, nullptr);
+
+        tp1_model.reset();
+        const shelf::Status arena_st = tp1_arena->shutdown();
+        const hipError_t destroy_err = hipStreamDestroy(stream);
+        if (rc != 0) return rc;
+        if (!arena_st.ok()) {
+            std::fprintf(stderr, "arena shutdown failed: %s\n", arena_st.message().c_str());
             return 1;
         }
-        tp_memory = std::make_unique<shelf::gpu::GpuMemoryManager>(memory_result.release());
-        tp_cfg.memory = tp_memory.get();
-        tp_cfg.working_set_reserve_bytes = 0;
-        shelf::Status sel = shelf::models::select_tp_rank_model(tp_cfg);
-        if (!sel.ok()) {
-            std::fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
+        if (destroy_err != hipSuccess) {
+            std::fprintf(stderr, "hipStreamDestroy failed: %s\n", hipGetErrorString(destroy_err));
             return 1;
         }
-        auto tp_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
-        if (!tp_result.ok()) {
-            std::fprintf(stderr, "TpCoordinator::create failed: %s\n",
-                         tp_result.status().message().c_str());
-            return 1;
-        }
-        tp_coordinator = tp_result.release();
-        stream = tp_coordinator->rank(0).stream();
-        tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
-        seq_pool = &tp_coordinator->rank(0).sequence_pool();
-        gdn_pool = &tp_coordinator->rank(0).gdn_pool();
-        kv_pool = &tp_coordinator->rank(0).kv_pool();
-        executor = &tp_coordinator->rank(0).executor();
+        return 0;
     }
 
-    const uint32_t num_attn_layers = count_attention_layers(tc);
-    std::fprintf(stderr,
-        "[batch] layers=%zu attn_layers=%u gdn_states=%u conv_dim=%u conv_pad=%u conv_hist=%u v_heads=%u hk=%u hv=%u\n",
-        tc.num_hidden_layers, num_attn_layers, gdn_pool->num_gdn_states(),
-        gdn_pool->conv_dim(), gdn_pool->conv_dim_padded(), gdn_pool->conv_history(),
-        gdn_pool->num_v_heads(), gdn_pool->head_k(), gdn_pool->head_v());
-
-    shelf::runtime::ContinuousBatcherConfig cfg;
-    cfg.max_num_batched_tokens = sched_tokens;
-    cfg.max_scheduled_requests = 1;
-    cfg.sampled_ids_only = tp_coordinator != nullptr;
-    cfg.max_seq_len = seq_len;
-    cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
-    cfg.eos_token_ids = tc.stop_tokens;
-
-    auto run_one = [&]() -> RunResult {
-        shelf::runtime::ContinuousBatcherConfig c = cfg;
-        shelf::runtime::ContinuousBatcher batcher(
-            *executor, *seq_pool, *gdn_pool, *kv_pool, c, stream);
-        if (tp_coordinator != nullptr) batcher.set_tp_batch_hook(tp_coordinator.get());
-        return run_pass(*executor, *seq_pool, *gdn_pool, *kv_pool, batcher, opts, stream);
-    };
-
-    std::printf("prefix_tokens=%d suffix_tokens=%d requests=%d max_new=%d\n",
-                opts.prefix_tokens, opts.suffix_tokens, opts.requests,
-                opts.max_new_tokens);
-
-    RunResult result = run_one();
-    if (!result.ok) {
-        std::fprintf(stderr, "batch pass failed\n");
+    const uint32_t sched_tokens = opts.max_sched_tokens > 0
+        ? static_cast<uint32_t>(opts.max_sched_tokens)
+        : static_cast<uint32_t>(opts.prefix_tokens);
+    auto rope_profile_result = shelf::bench::resolve_bench_rope_profile(opts.model_dir, opts.rope_factor);
+    if (!rope_profile_result.ok()) {
+        std::fprintf(stderr, "rope profile: %s\n", rope_profile_result.status().message().c_str());
         return 1;
     }
-    std::printf("step_tokens=%llu steps=%llu wall_ms=%.1f\n",
-                static_cast<unsigned long long>(result.step_tokens),
-                static_cast<unsigned long long>(result.steps), result.prefill_ms);
-    for (std::size_t i = 0; i < result.generated.size(); ++i) {
-        std::printf("GEN[%zu]=", i);
-        bool first = true;
-        for (int32_t tok : result.generated[i]) {
-            std::printf("%s%d", first ? "" : ",", tok);
-            first = false;
-        }
-        std::printf(" (n=%zu)\n", result.generated[i].size());
+    const auto& rope_profile = rope_profile_result.value();
+    auto config_result = shelf::bench::make_batch_executor_config(
+        sched_tokens, opts.prefix_tokens, opts.suffix_tokens, opts.max_new_tokens, rope_profile);
+    if (!config_result.ok()) {
+        std::fprintf(stderr, "%s\n", config_result.status().message().c_str());
+        return 2;
+    }
+    const auto exec_config = config_result.release();
+    const uint32_t seq_len = exec_config.max_context_tokens;
+
+    shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
+    shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    if (!shelf::bench::parse_kv_cache_dtype(opts.kv_cache_dtype, kv_dtype, rotg4_format)) {
+        std::fprintf(stderr, "invalid kv_cache_dtype: %s\n", opts.kv_cache_dtype.c_str());
+        return 2;
     }
 
+    ::shelf::runtime::TpCoordinatorConfig tp_cfg;
+    tp_cfg.model_dir = opts.model_dir;
+    tp_cfg.devices = opts.devices;
+    tp_cfg.max_batch_rows = sched_tokens;
+    tp_cfg.max_scheduled_requests = 1;
+    tp_cfg.max_scheduled_output_rows = 1;
+    tp_cfg.max_seq_len = seq_len;
+    tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
+    tp_cfg.kv_cache_dtype = kv_dtype;
+    tp_cfg.rotg4_kv_format = rotg4_format;
+    if (rope_profile.has_value()) tp_cfg.rope_profile = *rope_profile;
+    auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);
+    if (!memory_result.ok()) {
+        fprintf(stderr, "GpuMemoryManager::create failed: %s\n",
+                memory_result.status().message().c_str());
+        return 1;
+    }
+    auto tp_memory = std::make_unique<shelf::gpu::GpuMemoryManager>(memory_result.release());
+    tp_cfg.memory = tp_memory.get();
+    tp_cfg.working_set_reserve_bytes = 0;
+    shelf::Status sel = shelf::models::select_tp_rank_model(tp_cfg);
+    if (!sel.ok()) {
+        std::fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
+        return 1;
+    }
+    auto tp_result = ::shelf::runtime::TpCoordinator::create(tp_cfg);
+    if (!tp_result.ok()) {
+        std::fprintf(stderr, "TpCoordinator::create failed: %s\n",
+                     tp_result.status().message().c_str());
+        return 1;
+    }
+    auto tp_coordinator = tp_result.release();
+    hipStream_t stream = tp_coordinator->rank(0).stream();
+    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
+
+    const int rc = run_batch_with_runtime(
+        opts, tc, sched_tokens, seq_len,
+        tp_coordinator->rank(0).sequence_pool(),
+        tp_coordinator->rank(0).gdn_pool(),
+        tp_coordinator->rank(0).kv_pool(),
+        tp_coordinator->rank(0).executor(),
+        tp_coordinator->rank(0).arena(),
+        tp_coordinator.get(), stream, stdout, nullptr);
+
     tp_coordinator.reset();
-    if (tp1_arena != nullptr) {
-        (void)tp1_arena->shutdown();
-    }
-    if (opts.tp == 1) {
-        (void)hipStreamDestroy(stream);
-    }
-    return 0;
+    return rc;
 }

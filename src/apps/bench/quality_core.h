@@ -1,5 +1,7 @@
 #pragma once
 
+#include "atomic_output.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -163,16 +165,10 @@ public:
     DumpWriter() = default;
     DumpWriter(const DumpWriter&) = delete;
     DumpWriter& operator=(const DumpWriter&) = delete;
-    ~DumpWriter() noexcept {
-        if (file_ != nullptr) {
-            std::fclose(file_);
-            file_ = nullptr;
-        }
-    }
 
     bool open(const std::string& path, uint32_t vocab, KvDtype dtype,
               uint32_t score_start = 0u) {
-        file_ = std::fopen(path.c_str(), "wb");
+        file_ = output_.open(path);
         if (file_ == nullptr) return false;
         header_ = DumpHeader{};
         std::memcpy(header_.magic, kDumpMagic, sizeof(kDumpMagic));
@@ -181,8 +177,6 @@ public:
         header_.kv_dtype = static_cast<uint32_t>(dtype);
         header_.reserved = score_start;
         if (std::fwrite(&header_, sizeof(header_), 1u, file_) != 1u) {
-            std::fclose(file_);
-            file_ = nullptr;
             return false;
         }
         return true;
@@ -205,14 +199,14 @@ public:
         if (std::fflush(file_) != 0) ok = false;
         if (std::fseek(file_, 0, SEEK_SET) != 0) ok = false;
         if (std::fwrite(&header_, sizeof(header_), 1u, file_) != 1u) ok = false;
-        if (std::fclose(file_) != 0) ok = false;
         file_ = nullptr;
-        return ok;
+        return ok && output_.commit();
     }
 
     uint64_t positions() const noexcept { return header_.positions; }
 
 private:
+    AtomicOutput output_;
     FILE* file_ = nullptr;
     DumpHeader header_{};
 };
