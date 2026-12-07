@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -46,6 +47,7 @@ struct RunOutcome {
     double total_ms = 0.0;
     uint32_t restored_tokens = 0u;
     std::vector<int32_t> generated;
+    std::vector<float> first_logits;
 };
 
 RunOutcome run_generation(
@@ -84,6 +86,14 @@ RunOutcome run_generation(
         if (!ttft_recorded && view.found && view.generated_size >= 1u) {
             out.ttft_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
+            std::size_t rows = 0;
+            const auto st = session.copy_logits(out.first_logits, rows, 1u);
+            if (!st.ok() || rows != 1u || out.first_logits.size() != session.model_info().vocab_size) {
+                std::fprintf(stderr, "first logits: rows=%zu size=%zu %s\n",
+                             rows, out.first_logits.size(), st.message().c_str());
+                (void)session.cancel_all();
+                return out;
+            }
             ttft_recorded = true;
         }
     }
@@ -105,6 +115,14 @@ RunOutcome run_generation(
     (void)session.retire(req_id);
     out.ok = true;
     return out;
+}
+
+bool matches_restore(const RunOutcome& reference, const RunOutcome& restored) {
+    return reference.ok && restored.ok && reference.generated == restored.generated &&
+           !reference.first_logits.empty() &&
+           reference.first_logits.size() == restored.first_logits.size() &&
+           std::memcmp(reference.first_logits.data(), restored.first_logits.data(),
+                       reference.first_logits.size() * sizeof(float)) == 0;
 }
 
 shelf::Result<ComputeConfig> base_config(
@@ -129,7 +147,8 @@ shelf::Result<ComputeConfig> base_config(
     cfg.max_seq_len = max_seq_len;
     cfg.max_concurrent_requests = 1u;
     cfg.page_tokens = 16u;
-    cfg.sampled_ids_only = true;
+    cfg.sampled_ids_only = false;
+    cfg.require_exact_logits = true;
     cfg.arena_mode = ArenaBudgetMode::Auto;
     cfg.working_set_reserve_bytes = 0u;
     cfg.private_target_weights = resolved.private_target_weights;
@@ -185,7 +204,7 @@ int main() {
     std::filesystem::create_directories(l3_dir, ec);
     { std::ofstream(marker) << "shelf kv-tier e2e scratch\n"; }
 
-    uint32_t cached_prefix_tokens = 4096u;
+    uint32_t cached_prefix_tokens = 4080u;
     if (const char* tok_env = std::getenv("SHELF_KV_TIER_E2E_TOKENS")) {
         const unsigned long parsed = std::strtoul(tok_env, nullptr, 10);
         if (parsed >= 256ul && (parsed % 16ul) == 0ul) {
@@ -255,6 +274,7 @@ int main() {
     }
     std::shared_ptr<KvTierAdapter> shared_tier(tier_res.release());
 
+    RunOutcome hot;
     {
         auto cfg1_res = base_config(model_dir, max_seq_len, true);
         if (!cfg1_res.ok()) {
@@ -278,6 +298,19 @@ int main() {
         std::unique_ptr<ComputeSession> sess1 = sess1_res.release();
         const RunOutcome warm = run_generation(*sess1, prompt, 1u);
         check(warm.ok && sess1->kv_tier_active(), "session1_save_and_offload");
+        hot = run_generation(*sess1, prompt, kMaxNewTokens);
+        const auto hot_stats = sess1->prefix_cache_stats();
+        check(hot.ok && hot.restored_tokens == cached_prefix_tokens &&
+                  hot_stats.restores == 1u && hot_stats.tier_restores == 0u, "l1_restore");
+        check(sess1->evict_hot_prefix_cache().ok(), "evict_before_l2_restore");
+        auto before_l2 = shared_tier->stats();
+        const auto ram = run_generation(*sess1, prompt, kMaxNewTokens);
+        auto after_l2 = shared_tier->stats();
+        check(ram.ok && ram.restored_tokens == cached_prefix_tokens &&
+                  before_l2.ok() && after_l2.ok() &&
+                  after_l2.value().l2_hits > before_l2.value().l2_hits &&
+                  after_l2.value().l3_hits == before_l2.value().l3_hits, "l2_restore");
+        check(matches_restore(hot, ram), "l2_matches_l1_logits_and_tokens");
         auto drained = sess1->drain_kv_tier_l2_to_l3();
         const uint32_t expected_pages = cached_prefix_tokens / 16u;
         check(drained.ok() && drained.value() >= expected_pages + 1u,
@@ -324,6 +357,7 @@ int main() {
                   st2.value().l3_bytes_read > 0u && st2.value().crc_failures == 0u &&
                   st2.value().active_leases == 0u,
               "session2_l3_read_and_crc_zero_leases");
+        check(matches_restore(hot, restored), "l3_matches_l1_logits_and_tokens");
         check(restored.generated == baseline.generated,
               "lossless_generated_tokens_100pct_match");
 

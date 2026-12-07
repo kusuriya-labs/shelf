@@ -140,7 +140,8 @@ save は page 揃え位置でのみ発生する。radix では次の 3 種類で
   prefill チャンクを分割せず一括実行し、`Executor` の `ExecuteBatchOptions::prefix_capture`
   （`PrefixBoundaryCapturePlan`）を用いて状態更新オペレーション
   （`STATEFUL_CAUSAL_CONV1D`・`GDN_RECURRENCE`・`QSA_KEY_CACHE`・`PLE_CONV`）のみ
-  境界前後の 2 相で実行し、中間で層ごとに capture slot へ D2D コピーして
+  境界前後の 2 相で実行する。各相では状態を更新する 1 演算までを実行範囲とし、
+  後続の SiLU や正規化との融合は範囲外になる。相の間で層ごとに capture slot へ D2D コピーし、
   `save_captured_boundary` で保存する。射影・正規化・RoPE・KV 書込み・Attention は
   1 チャンク分のバッチ全体で 1 回のみ実行される。
   `capture_slots == 0` または slot 方式では、scheduler がこの位置でチャンクを区切り

@@ -819,7 +819,7 @@ Status execute_program_range(
             ctx.staged_requests = ctx.prefix_capture_phase1_staged_requests;
             ctx.batch_context = ctx.prefix_capture_phase1_batch_context;
             auto phase1 = launch_single_dispatch(program, i, binding, mode, sync_each_op,
-                                                 ctx, stream, end);
+                                                 ctx, stream, i + 1u);
             if (!phase1.ok()) return phase1.status();
             if (!phase1.value().handled || phase1.value().advance != 1u) {
                 return Status::invalid_state(
@@ -835,7 +835,7 @@ Status execute_program_range(
             ctx.staged_request_count = ctx.prefix_capture_count;
             ctx.staged_verify_request_count = ctx.prefix_capture_phase2_verify_count;
             auto phase2 = launch_single_dispatch(program, i, binding, mode, sync_each_op,
-                                                 ctx, stream, end);
+                                                 ctx, stream, i + 1u);
             if (!phase2.ok()) return phase2.status();
             if (!phase2.value().handled || phase2.value().advance != 1u) {
                 return Status::invalid_state(
