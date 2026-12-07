@@ -1,4 +1,5 @@
 #include <shelf/models/qwen35/weights/model_weights.h>
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/qwen35/model/tensor_parallel_context.h>
@@ -333,6 +334,7 @@ Result<Qwen35ModelWeights> load_qwen35_weights_bf16(
     shelf::weights::WeightLoadOptions embed_load;
     embed_load.preshuffle = false;
     if (!config.tie_word_embeddings) embed_load.pinned_host = &weights.pinned_host;
+    gpu::ScopedStagedH2DUploader upload_scope;
 
     if (load_embedding) {
         auto m = shelf::weights::load_bf16_matrix(
@@ -381,6 +383,9 @@ Result<Qwen35ModelWeights> load_qwen35_weights_bf16(
         Status mtp = load_mtp_bf16(arena, stream, collection, options, weights);
         if (!mtp.ok()) return mtp;
     }
+
+    Status scope_st = upload_scope.shutdown();
+    if (!scope_st.ok()) return scope_st;
 
     hipError_t sync_err = hipStreamSynchronize(stream);
     if (sync_err != hipSuccess) {
@@ -574,6 +579,7 @@ Result<Qwen35ModelWeights> load_qwen35_weights_quantized_impl(
     hybrid_options.quantize_lm_head_int8_w32 =
         load_final && !config.tie_word_embeddings;
     hybrid_options.embedding_host_pinned = true;
+    gpu::ScopedStagedH2DUploader upload_scope;
 
     Status model_level = shelf::qwen_hybrid::load_hybrid_model_level_quantized(
         reader, config, arena, stream, hybrid_options, weights);
@@ -591,6 +597,9 @@ Result<Qwen35ModelWeights> load_qwen35_weights_quantized_impl(
         Status mtp = load_mtp_quantized(arena, stream, reader, options.weights, weights);
         if (!mtp.ok()) return mtp;
     }
+
+    Status scope_st = upload_scope.shutdown();
+    if (!scope_st.ok()) return scope_st;
 
     hipError_t sync_err = hipStreamSynchronize(stream);
     if (sync_err != hipSuccess) {

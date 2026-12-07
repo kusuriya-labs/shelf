@@ -1,4 +1,5 @@
 #include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/core/memory/types.h>
 
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -32,13 +33,8 @@ using ::shelf::weights::MatrixWeight;
 
 Status copy_to_device_sync(void* dst, const void* src, std::size_t bytes, hipStream_t stream,
                            const char* what) {
-    const hipError_t error = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
-    if (error != hipSuccess)
-        return Status::hip_error(what, hipGetErrorString(error), __FILE__, __LINE__);
-    const hipError_t sync_error = hipStreamSynchronize(stream);
-    if (sync_error != hipSuccess)
-        return Status::hip_error(what, hipGetErrorString(sync_error), __FILE__, __LINE__);
-    return Status::make_ok();
+    Status st = gpu::staged_upload_h2d_blocking(dst, src, bytes, stream);
+    return st.ok() ? st : st.with_context(what);
 }
 
 // Router and shared expert, in the order a request list carries them.
@@ -159,7 +155,7 @@ Result<qqb::QuantizedModelReader> open_reader(const std::string& dir,
 }
 
 Status load_bf16_plane(const qqb::QuantizedModelReader& reader, const std::string& name,
-    uint32_t experts, uint32_t rows, uint32_t cols, gpu::GpuArena& arena,
+    uint32_t experts, uint32_t rows, uint32_t cols, gpu::GpuArena& arena, hipStream_t stream,
     ::shelf::weights::PinnedHostArena* host, MatrixWeight& out) {
     auto resolved = reader.resolve(name);
     if (!resolved.ok()) return resolved.status();
@@ -183,8 +179,8 @@ Status load_bf16_plane(const qqb::QuantizedModelReader& reader, const std::strin
             {static_cast<size_t>(rows) * cols, cols, 1u});
         if (!tensor.ok()) return tensor.status();
         out.bf16 = tensor.release();
-        const auto err = hipMemcpy(out.bf16.data<void>(), v.data.data, bytes, hipMemcpyHostToDevice);
-        if (err != hipSuccess) return Status::hip_error("BF16 expert upload", hipGetErrorString(err), __FILE__, __LINE__);
+        Status st = gpu::staged_upload_h2d(out.bf16.data<void>(), v.data.data, bytes, stream);
+        if (!st.ok()) return st.with_context("BF16 expert upload");
     }
     out.experts = experts;
     out.rows = rows;
@@ -199,10 +195,10 @@ Status load_ffn(const qqb::QuantizedModelReader& reader, const MoeExpertGroupPla
     const auto& mlp = plan.mlp_prefix;
     if (fused_bf16) {
         auto st = load_bf16_plane(reader, mlp + "experts.gate_up_proj", plan.experts,
-            plan.w13_rows, plan.w13_cols, arena, host, f.expert_w13);
+            plan.w13_rows, plan.w13_cols, arena, stream, host, f.expert_w13);
         if (!st.ok()) return st;
         st = load_bf16_plane(reader, mlp + "experts.down_proj", plan.experts,
-            plan.w2_rows, plan.w2_cols, arena, host, f.expert_w2);
+            plan.w2_rows, plan.w2_cols, arena, stream, host, f.expert_w2);
         if (!st.ok()) return st;
     } else if (host_experts != 0u) {
         MoeExpertHostPlanes host_planes;
@@ -466,6 +462,7 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
         (partition || options.ep_size > 1u || options.stage.enabled))
         return Status::unsupported("BF16 MoE experts and MoE MTP require a single device", __FILE__, __LINE__);
 
+    gpu::ScopedStagedH2DUploader upload_scope;
     const bool stage_load = options.stage.enabled;
     const std::size_t num_layers = config.num_hidden_layers;
     if (stage_load && (options.stage.layers.layer_lo >= options.stage.layers.layer_hi ||
@@ -674,6 +671,8 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
         auto err = hipStreamSynchronize(stream);
         if (err != hipSuccess) return Status::hip_error("MTP weight upload", hipGetErrorString(err), __FILE__, __LINE__);
     }
+    Status scope_st = upload_scope.shutdown();
+    if (!scope_st.ok()) return scope_st;
     hipError_t sync_err = hipStreamSynchronize(stream);
     if (sync_err != hipSuccess) {
         return Status::hip_error("hipStreamSynchronize after qwen35moe weight load",

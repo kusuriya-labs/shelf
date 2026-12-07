@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
 #include <shelf/models/qwen4/model/config.h>
@@ -159,6 +160,7 @@ Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& re
                             gpu::GpuArena& arena, hipStream_t stream, moe::Qwen4MoeRankWeights& out,
                             FfnLoader emit_ffn) {
     const Qwen4LayerRange range = qwen4_layer_range(config, options.stage);
+    gpu::ScopedStagedH2DUploader upload_scope;
 
     Status st = Status::make_ok();
     if (range.load_embed) {
@@ -198,7 +200,7 @@ Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& re
         st = qwen4_sync_upload(stream, "Qwen4 MTP upload");
         if (!st.ok()) return st;
     }
-    return Status::make_ok();
+    return upload_scope.shutdown();
 }
 
 }  // namespace qwen4

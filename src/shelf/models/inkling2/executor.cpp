@@ -1,5 +1,6 @@
 #include <shelf/models/inkling2/executor.h>
 #include <shelf/models/inkling2/exl3_decode.h>
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/kernels/fused/exl3/rotate_out.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/exl3/row_prepare.h>
@@ -132,10 +133,10 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
         if (!view.ok()) return view.status().with_context(name);
         allocations.emplace(name, view.value());
     }
+    gpu::ScopedStagedH2DUploader upload_scope;
     for (const auto& [name, view] : allocations) {
         const auto bytes = host.bytes(name).value();
-        auto status = hip_status(hipMemcpyAsync(view.data(), bytes.data(), bytes.size(),
-                                                hipMemcpyHostToDevice, stream), "inkling2 upload");
+        auto status = gpu::staged_upload_h2d(view.data(), bytes.data(), bytes.size(), stream);
         if (!status.ok()) {
             const auto drained = hip_status(hipStreamSynchronize(stream), "inkling2 upload drain");
             return drained.ok() ? status.with_context(name) : drained.with_context(status.message());
@@ -196,8 +197,8 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
                         packed.data(), 4)) return invalid("inkling2: invalid trellis");
                 src = packed.data();
             }
-            return hip_status(hipMemcpy(dst.data<void>(), src, bytes.size(), hipMemcpyHostToDevice),
-                              "inkling2 EXL3 upload");
+            return gpu::staged_upload_h2d_blocking(dst.data<void>(), src, bytes.size(), stream)
+                .with_context("inkling2 EXL3 upload");
         };
         w.encoding = weights::MatrixEncoding::Exl3;
         weights::apply_default_compute_spec(w);
@@ -316,13 +317,17 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
                 (part == "suh" ? w.suh : part == "svh" ? w.svh : w.trellis) = dest;
                 for (unsigned e = 0; e < c.experts; ++e) {
                     const auto bytes = host.bytes(name(e)).value();
-                    status = hip_status(hipMemcpy(dest + e * stride, bytes.data(), stride, hipMemcpyHostToDevice),
-                                        "inkling2 expert upload");
+                    status = gpu::staged_upload_h2d(dest + e * stride, bytes.data(), stride, stream)
+                                 .with_context("inkling2 expert upload");
                     if (!status.ok()) return status;
                 }
             }
         }
     }
+    status = execution_status(stream);
+    if (!status.ok()) return status;
+    status = upload_scope.shutdown();
+    if (!status.ok()) return status;
     return out;
 }
 

@@ -1,4 +1,5 @@
 #include <shelf/runtime/dflash2/weights.h>
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -490,6 +491,7 @@ Result<DFlash2Weights> load_dflash2_weights(
     hipStream_t stream,
     const shelf::weights::WeightLoadOptions& options) {
     DFlash2Weights weights;
+    gpu::ScopedStagedH2DUploader upload_scope;
 
     if (shelf::weights::is_quantized_model_dir(model_dir)) {
         auto reader_result =
@@ -527,6 +529,9 @@ Result<DFlash2Weights> load_dflash2_weights(
         Status st = load_dflash2_weights_from(src, config, weights);
         if (!st.ok()) return st;
     }
+
+    Status scope_st = upload_scope.shutdown();
+    if (!scope_st.ok()) return scope_st;
 
     hipError_t sync_err = hipStreamSynchronize(stream);
     if (sync_err != hipSuccess) {

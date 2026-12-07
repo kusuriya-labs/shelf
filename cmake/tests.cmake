@@ -222,6 +222,10 @@ target_include_directories(test_qwen4moe_fp8_grouped SYSTEM PRIVATE "${CMAKE_SOU
 shelf_add_test(NAME test_qwen35_tp_weight_load SOURCE unit/test_qwen35_tp_weight_load.cpp LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35)
 
 shelf_add_test(NAME test_gpu_debug_ring SOURCE unit/test_gpu_debug_ring.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu)
+shelf_add_test(NAME test_staged_upload SOURCE unit/test_staged_upload.cpp LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu)
+target_link_options(test_staged_upload PRIVATE "LINKER:--wrap=hipHostMalloc" "LINKER:--wrap=hipHostFree"
+    "LINKER:--wrap=hipEventRecord" "LINKER:--wrap=hipEventSynchronize"
+    "LINKER:--wrap=hipStreamSynchronize" "LINKER:--wrap=hipDeviceSynchronize")
 shelf_add_test(NAME test_weight_load SOURCE unit/test_weight_load.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_models shelf_weights shelf_qwen35)
 shelf_add_test(NAME test_weight_store SOURCE unit/test_weight_store.cpp LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_io)
 shelf_add_test(NAME test_quant_codecs SOURCE unit/test_quant_codecs.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_weights)
@@ -774,6 +778,12 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
                              TIMEOUT 4560
                              SKIP_RETURN_CODE 77)
     endif()
+
+    add_test(NAME test_staged_upload_two_devices COMMAND shelf-gpu-test-runner
+        --gpu-count 2 --cost-gb 1 --timeout 120 --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+        -- $<TARGET_FILE:test_staged_upload> --two-devices)
+    set_tests_properties(test_staged_upload_two_devices PROPERTIES
+        LABELS "gpu2;optional" TIMEOUT 1080 SKIP_RETURN_CODE 77)
 
     foreach(ranks IN ITEMS 2 4)
         add_test(NAME test_tp_argmax_physical_${ranks} COMMAND shelf-gpu-test-runner

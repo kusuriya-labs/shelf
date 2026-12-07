@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
@@ -66,23 +67,14 @@ inline gpu::Tensor qwen4_alloc_f32(const std::vector<std::size_t>& shape,
 
 inline Status qwen4_copy_async(void* dst, const void* src, std::size_t bytes,
                                hipStream_t stream, const char* what) {
-    const hipError_t error =
-        hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
-    if (error != hipSuccess) {
-        return Status::hip_error(what, hipGetErrorString(error), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    Status st = gpu::staged_upload_h2d(dst, src, bytes, stream);
+    return st.ok() ? st : st.with_context(what);
 }
 
 inline Status qwen4_copy_from_staging(void* dst, const void* src, std::size_t bytes,
                                       hipStream_t stream, const char* what) {
-    Status st = qwen4_copy_async(dst, src, bytes, stream, what);
-    if (!st.ok()) return st;
-    const hipError_t error = hipStreamSynchronize(stream);
-    if (error != hipSuccess) {
-        return Status::hip_error(what, hipGetErrorString(error), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    Status st = gpu::staged_upload_h2d_blocking(dst, src, bytes, stream);
+    return st.ok() ? st : st.with_context(what);
 }
 
 }  // namespace qwen4

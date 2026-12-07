@@ -1,4 +1,5 @@
 #include <shelf/models/inkling2/dspark.h>
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/io/safetensors_reader.h>
 
 #include <algorithm>
@@ -412,6 +413,7 @@ Result<DSpark> DSpark::load(const std::string& dir, const ModelWeights& target, 
         return view.value().data();
     };
     // Concatenates BF16 tensors row-wise into one device matrix.
+    gpu::ScopedStagedH2DUploader upload_scope;
     auto matrix = [&](std::initializer_list<std::pair<std::string, std::size_t>> parts) -> Result<const bf16_t*> {
         std::size_t total = 0;
         for (const auto& [name, bytes] : parts) total += bytes;
@@ -421,8 +423,9 @@ Result<DSpark> DSpark::load(const std::string& dir, const ModelWeights& target, 
         for (const auto& [name, bytes] : parts) {
             auto data = bytes_of(name, bytes);
             if (!data.ok()) return data.status();
-            auto status = hip_status(hipMemcpyAsync(static_cast<std::byte*>(memory.value()) + offset, data.value().data(),
-                                                    bytes, hipMemcpyHostToDevice, stream), "inkling2 DSpark upload");
+            auto status = gpu::staged_upload_h2d(
+                static_cast<std::byte*>(memory.value()) + offset, data.value().data(), bytes,
+                stream).with_context("inkling2 DSpark upload");
             if (!status.ok()) return status;
             offset += bytes;
         }
@@ -529,8 +532,15 @@ Result<DSpark> DSpark::load(const std::string& dir, const ModelWeights& target, 
         auto product = allocate(std::size_t{32} * out.vocab_ * sizeof(float));
         for (const auto* status : {&columns, &fold_w, &fold_b, &product})
             if (!status->ok()) return status->status();
-        auto status = hip_status(hipMemcpy(columns.value(), transposed.data(), transposed.size() * 2, hipMemcpyHostToDevice), "inkling2 DSpark fold");
-        if (status.ok()) status = hip_status(hipMemcpy(static_cast<std::byte*>(columns.value()) + transposed.size() * 2, bias_data.value().data(), hidden * 2, hipMemcpyHostToDevice), "inkling2 DSpark fold");
+        auto status = gpu::staged_upload_h2d_blocking(
+            columns.value(), transposed.data(), transposed.size() * 2, stream)
+            .with_context("inkling2 DSpark fold");
+        if (status.ok()) {
+            status = gpu::staged_upload_h2d_blocking(
+                static_cast<std::byte*>(columns.value()) + transposed.size() * 2,
+                bias_data.value().data(), hidden * 2, stream)
+                .with_context("inkling2 DSpark fold");
+        }
         if (!status.ok()) return status;
         const auto* head = target.lm_head().bf16.data<bf16_t>();
         const auto* xs = static_cast<const bf16_t*>(columns.value());
@@ -573,7 +583,9 @@ Result<DSpark> DSpark::load(const std::string& dir, const ModelWeights& target, 
         *slot.first = static_cast<std::byte*>(memory.value()) + offset;
         offset += (slot.second + 63) & ~std::size_t{63};
     }
-    auto status = hip_status(hipStreamSynchronize(stream), "inkling2 DSpark load");
+    auto status = upload_scope.shutdown();
+    if (!status.ok()) return status;
+    status = hip_status(hipStreamSynchronize(stream), "inkling2 DSpark load");
     if (!status.ok()) return status;
     return out;
 }

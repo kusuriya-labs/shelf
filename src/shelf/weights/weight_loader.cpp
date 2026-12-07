@@ -1,3 +1,4 @@
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/core/memory/size_format.h>
 #include <shelf/weights/weight_loader.h>
 
@@ -141,26 +142,12 @@ gpu::Tensor alloc_bytes16(
 }
 
 Status copy_to_device(void* dst, const void* src, std::size_t bytes, hipStream_t stream) {
-    hipError_t e = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
-    if (e != hipSuccess) {
-        return Status::hip_error("hipMemcpyAsync", hipGetErrorString(e), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    return gpu::staged_upload_h2d(dst, src, bytes, stream);
 }
 
-// For a source that lives only for the duration of this call (a preshuffle staging
-// buffer). Pageable H2D hipMemcpyAsync may complete after the caller returns, so the
-// copy has to be ordered before the staging buffer is destroyed.
 Status copy_to_device_blocking(void* dst, const void* src, std::size_t bytes,
                                hipStream_t stream) {
-    Status st = copy_to_device(dst, src, bytes, stream);
-    if (!st.ok()) return st;
-    const hipError_t e = hipStreamSynchronize(stream);
-    if (e != hipSuccess) {
-        return Status::hip_error("hipStreamSynchronize", hipGetErrorString(e), __FILE__,
-                                 __LINE__);
-    }
-    return Status::make_ok();
+    return gpu::staged_upload_h2d_blocking(dst, src, bytes, stream);
 }
 
 Status expect_bytes(const std::string& name, const quantization::bundle::ByteSpan& span, std::size_t expected) {
@@ -181,13 +168,7 @@ Status upload_tensor_direct(const SafetensorsCollection& reader, const std::stri
     std::size_t bytes = 0;
     auto ptr_result = reader.tensor_data(name, bytes);
     if (!ptr_result.ok()) return ptr_result.status();
-    const void* src = ptr_result.value();
-
-    hipError_t e = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
-    if (e != hipSuccess) {
-        return Status::hip_error("hipMemcpyAsync", hipGetErrorString(e), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    return gpu::staged_upload_h2d(dst, ptr_result.value(), bytes, stream);
 }
 
 Status upload_tensor_f32_to_bf16(const SafetensorsCollection& reader, const std::string& name, void* dst, std::size_t n, hipStream_t stream) {
@@ -202,11 +183,7 @@ Status upload_tensor_f32_to_bf16(const SafetensorsCollection& reader, const std:
         converted[i].data = f32_to_bf16_rne(src_f[i]);
     }
 
-    hipError_t e = hipMemcpyAsync(dst, converted.data(), n * sizeof(bf16_t), hipMemcpyHostToDevice, stream);
-    if (e != hipSuccess) {
-        return Status::hip_error("hipMemcpyAsync", hipGetErrorString(e), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    return gpu::staged_upload_h2d(dst, converted.data(), n * sizeof(bf16_t), stream);
 }
 
 Result<MatrixWeight> load_bf16_matrix_raw(
@@ -1249,13 +1226,9 @@ Result<MatrixWeight> load_bf16_matrix(
         for (const shelf::weights::TensorPartitionRange& range : partition.ranges) {
             const char* row_src = src_base + range.global_offset * cols * kElem;
             const std::size_t copy_bytes = range.extent * cols * kElem;
-            const hipError_t err = hipMemcpyAsync(
-                dst + dst_row * cols * kElem, row_src, copy_bytes, hipMemcpyHostToDevice,
-                stream);
-            if (err != hipSuccess) {
-                return Status::hip_error("hipMemcpyAsync partitioned matrix rows",
-                                         hipGetErrorString(err), __FILE__, __LINE__);
-            }
+            Status st = gpu::staged_upload_h2d(
+                dst + dst_row * cols * kElem, row_src, copy_bytes, stream);
+            if (!st.ok()) return st;
             dst_row += range.extent;
         }
     } else if (partition.axis == 1) {
@@ -1263,13 +1236,10 @@ Result<MatrixWeight> load_bf16_matrix(
         const std::size_t dst_pitch = static_cast<std::size_t>(local[1]) * kElem;
         for (const shelf::weights::TensorPartitionRange& range : partition.ranges) {
             const char* col_src = src_base + range.global_offset * kElem;
-            const hipError_t err = hipMemcpy2DAsync(
+            Status st = gpu::staged_upload_h2d_2d(
                 dst + dst_col * kElem, dst_pitch, col_src, cols * kElem,
-                range.extent * kElem, rows, hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return Status::hip_error("hipMemcpy2DAsync partitioned matrix cols",
-                                         hipGetErrorString(err), __FILE__, __LINE__);
-            }
+                range.extent * kElem, rows, stream);
+            if (!st.ok()) return st;
             dst_col += range.extent;
         }
     } else {
@@ -1349,6 +1319,7 @@ Result<MatrixWeight> load_exl3_expert_plane(
     w.exl3_marker = alloc_bytes(experts * 4u, {experts, 4u}, {4u, 1u}, arena);
     if (!w.codes.ndim() || !w.exl3_suh.ndim() || !w.exl3_svh.ndim() || !w.exl3_marker.ndim())
         return Status::insufficient_memory("EXL3 expert plane", __FILE__, __LINE__);
+    gpu::ScopedStagedH2DUploader upload_scope;
     for (size_t e = 0; e < experts; ++e) {
         const auto& v = views[e];
         auto st = copy_to_device(w.codes.data<uint32_t>() + table[e].word_offset, v.codes.data, v.codes.size, stream);
@@ -1360,6 +1331,8 @@ Result<MatrixWeight> load_exl3_expert_plane(
         st = copy_to_device(w.exl3_marker.data<uint32_t>() + e, v.marker.data, v.marker.size, stream);
         if (!st.ok()) return st;
     }
+    Status scope_st = upload_scope.shutdown();
+    if (!scope_st.ok()) return scope_st;
     apply_default_compute_spec(w);
     return w;
 }

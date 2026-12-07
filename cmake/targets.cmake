@@ -40,6 +40,7 @@ target_compile_options(shelf_quant_reference PRIVATE -Wall -Wextra -Wpedantic -W
 add_library(shelf_gpu STATIC
     src/shelf/core/memory/tensor.cpp
     src/shelf/core/gpu/scoped_device.cpp
+    src/shelf/core/gpu/staged_upload.cpp
     src/shelf/core/gpu/debug_ring.hip
     src/shelf/core/memory/arena.hip
     src/shelf/core/memory/gpu_memory_manager.hip

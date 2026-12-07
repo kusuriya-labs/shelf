@@ -137,7 +137,10 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_core` は public include root と C++ 20 を提供する base INTERFACE target
 - `shelf_gpu` / `shelf_io` / `shelf_quant_format` / `shelf_quant_bundle` /
   `shelf_quant_reference` は下位の共有基盤
-- `shelf_weights` は model 非依存の weight loader（safetensors → GPU `MatrixWeight` / `Tensor`、`WeightStore` / `IQuantCodec`）
+- `shelf_weights` は model 非依存の weight loader（safetensors → GPU `MatrixWeight` / `Tensor`、`WeightStore` / `IQuantCodec`）。読み取り専用 `mmap` の重みは、CPU で書き込み可能なバッファへコピーしてから GPU に転送する。
+  共通の `StagedH2DUploader` は既定で 16 MiB のスロットを 2 個使う。各転送の完了イベントをストリームのデバイスで記録し、完了を確認してからスロットを再利用・解放する。pinned メモリが不足した場合はヒープ上のスロットを使い、転送ごとにストリームを同期する。
+  ロードスコープはスレッド単位で外側のアップローダーを再利用する。複数スレッドで共有するアップローダーはスロットの操作を直列化する。
+  EXL3 の expert グループではコード列を先行して転送し、各 expert の `suh`、`svh`、マーカーをそれぞれ連続した領域に集めて転送してから重みを返す。
 - `shelf_runtime` は model 非依存の共通 runtime。Executor / ContinuousBatcher /
   DFlash2 spec decode / `ISpecDrafter` / spec state 操作 / request 処理 / token budget /
   prefix cache / decode backend / TP / pipeline parallel / graph / program / `IProgramPass` /

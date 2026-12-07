@@ -1,5 +1,6 @@
 #include <shelf/weights/weight_store.h>
 
+#include <shelf/core/gpu/staged_upload.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -92,24 +94,8 @@ Tensor alloc_typed_tensor(std::size_t bytes,
     return tensor.release();
 }
 
-Status copy_h2d_async(void* dst, const void* src, std::size_t bytes, hipStream_t stream) {
-    if (bytes == 0u) return Status::make_ok();
-    const hipError_t err = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("hipMemcpyAsync", hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
-}
-
 Status copy_h2d_blocking(void* dst, const void* src, std::size_t bytes, hipStream_t stream) {
-    Status st = copy_h2d_async(dst, src, bytes, stream);
-    if (!st.ok()) return st;
-    if (bytes == 0u) return Status::make_ok();
-    const hipError_t err = hipStreamSynchronize(stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("hipStreamSynchronize", hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    return Status::make_ok();
+    return shelf::gpu::staged_upload_h2d_blocking(dst, src, bytes, stream);
 }
 
 Status expect_span_bytes(const std::string& label, const ByteSpan& span, std::size_t expected) {
@@ -1896,25 +1882,14 @@ public:
                     quantization::exl3::exl3_tiles_to_nmajor(
                         reinterpret_cast<const std::uint16_t*>(v.codes.data), cols / 16u,
                         rows / 16u, w.exl3_ka, reordered.data(), 1u);
-                    st = copy_h2d_blocking(
+                    st = gpu::staged_upload_h2d(
                         w.codes.data<std::uint8_t>() + static_cast<std::size_t>(e) * uniform_stride,
                         reordered.data(), static_cast<std::size_t>(uniform_stride), stream);
                 } else {
-                    st = copy_h2d_blocking(
+                    st = gpu::staged_upload_h2d(
                         w.codes.data<std::uint32_t>() + table[e].word_offset,
                         v.codes.data, v.codes.size, stream);
                 }
-                if (!st.ok()) return st;
-                st = copy_h2d_blocking(w.exl3_suh.data<std::uint16_t>() +
-                                           static_cast<std::size_t>(e) * cols,
-                                       v.suh.data, v.suh.size, stream);
-                if (!st.ok()) return st;
-                st = copy_h2d_blocking(w.exl3_svh.data<std::uint16_t>() +
-                                           static_cast<std::size_t>(e) * rows,
-                                       v.svh.data, v.svh.size, stream);
-                if (!st.ok()) return st;
-                st = copy_h2d_blocking(w.exl3_marker.data<std::uint32_t>() + e,
-                                       v.marker.data, 4u, stream);
                 if (!st.ok()) return st;
             } else {
                 const std::uint32_t slot = e - vram_experts;
@@ -1935,6 +1910,33 @@ public:
                             v.svh.data, static_cast<std::size_t>(w.exl3_svh_batch_stride_bytes));
             }
         }
+        auto upload_metadata = [&](Tensor& dst, ByteSpan QuantizedTensorView::*field) {
+            const std::size_t stride = (views.front()->*field).size;
+            const std::size_t batch = std::min<std::size_t>(vram_experts,
+                std::max<std::size_t>(1, gpu::StagedH2DUploader::kDefaultSlotBytes / stride));
+            std::vector<std::byte> packed(batch > 1 ? batch * stride : 0);
+            std::size_t first = 0;
+            while (first < vram_experts) {
+                const std::size_t count = std::min(batch, vram_experts - first);
+                const void* src = (views[first]->*field).data;
+                if (count > 1) {
+                    for (std::size_t i = 0; i < count; ++i)
+                        std::memcpy(packed.data() + i * stride, (views[first + i]->*field).data, stride);
+                    src = packed.data();
+                }
+                Status copied = copy_h2d_blocking(dst.data<std::byte>() + first * stride,
+                                                  src, count * stride, stream);
+                if (!copied.ok()) return copied;
+                first += count;
+            }
+            return Status::make_ok();
+        };
+        st = upload_metadata(w.exl3_suh, &QuantizedTensorView::suh);
+        if (!st.ok()) return st;
+        st = upload_metadata(w.exl3_svh, &QuantizedTensorView::svh);
+        if (!st.ok()) return st;
+        st = upload_metadata(w.exl3_marker, &QuantizedTensorView::marker);
+        if (!st.ok()) return st;
         return out;
     }
 
@@ -2109,6 +2111,12 @@ struct WeightStore::Impl {
     SafetensorsCollection collection;
     HfQuantMethod hf_method = HfQuantMethod::None;
     std::unordered_set<std::string> physical_tensors;
+    mutable shelf::gpu::StagedH2DUploader uploader;
+
+    shelf::gpu::StagedH2DUploader& upload_target() const {
+        auto* active = shelf::gpu::current_staged_uploader();
+        return active ? *active : uploader;
+    }
 
     bool has_physical(const std::string& name) const {
         return physical_tensors.find(name) != physical_tensors.end();
@@ -2629,6 +2637,7 @@ Result<Tensor> WeightStore::load_vector(const std::string& logical_name,
     if (impl_ == nullptr) {
         return Status::invalid_state("WeightStore is not open", __FILE__, __LINE__);
     }
+    shelf::gpu::ScopedStagedH2DUploader upload_scope(impl_->upload_target());
 
     if (preserve_f32 && impl_->backend != Impl::Backend::ShelfBundle) {
         const std::string canonical = impl_->resolve_canonical_name(logical_name);
@@ -2739,6 +2748,7 @@ Result<MatrixWeight> WeightStore::load_matrix(const MatrixLoadRequest& req,
     if (impl_ == nullptr) {
         return Status::invalid_state("WeightStore is not open", __FILE__, __LINE__);
     }
+    shelf::gpu::ScopedStagedH2DUploader upload_scope(impl_->upload_target());
     OwnedViewStaging staging;
     auto view_res = impl_->resolve_view(req.logical_name, staging);
     if (!view_res.ok()) return view_res.status();
@@ -2789,6 +2799,7 @@ Result<ExpertGroupWeights> WeightStore::load_expert_group(const ExpertGroupLoadR
     if (impl_ == nullptr) {
         return Status::invalid_state("WeightStore is not open", __FILE__, __LINE__);
     }
+    shelf::gpu::ScopedStagedH2DUploader upload_scope(impl_->upload_target());
 
     std::vector<OwnedViewStaging> primary_staging;
     std::vector<QuantizedTensorView> primary_views;
@@ -2872,9 +2883,14 @@ Result<ExpertGroupWeights> WeightStore::load_expert_group_from_reader(
 
     const WeightFormat fmt = qqm::to_weight_format(primary_views.front().encoding);
     const IQuantCodec& codec = quant_codec_for(fmt);
-    return codec.load_expert_group(
+    shelf::gpu::ScopedStagedH2DUploader upload_scope;
+    auto loaded = codec.load_expert_group(
         primary_views, second_views.empty() ? nullptr : &second_views,
         req, arena, host_arena, stream);
+    Status scope_st = upload_scope.shutdown();
+    if (!loaded.ok()) return loaded.status();
+    if (!scope_st.ok()) return scope_st;
+    return loaded;
 }
 
 FormatWorkspaceRequirement WeightStore::workspace_requirement(
