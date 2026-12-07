@@ -80,6 +80,31 @@ std::string kernel_sequence(const rt::Program& program) {
 
 int main() {
     {
+        rt::Program program;
+        rt::ValueBinding y{};
+        y.logical_value = rt::ValueId{3u};
+        y.slot = 2u;
+        program.values.push_back(y);
+        rt::DispatchBinding apply{};
+        apply.input_count = 3u;
+        apply.input_slots[1] = y.logical_value.id;
+        program.dispatches.push_back(apply);
+        check(program.has_exclusive_workspace_input(0u, 1u), "single workspace consumer");
+        program.dispatches[0].input_slots[0] = y.logical_value.id;
+        check(!program.has_exclusive_workspace_input(0u, 1u), "second input to the same command");
+        program.dispatches[0].input_slots[0] = 0u;
+        program.dispatches.push_back(apply);
+        check(!program.has_exclusive_workspace_input(0u, 1u), "later consumer");
+        program.dispatches.pop_back();
+        auto view = y;
+        view.logical_value = rt::ValueId{4u};
+        view.storage = rt::ValueStorage::WORKSPACE_VIEW;
+        program.values.push_back(view);
+        check(!program.has_exclusive_workspace_input(0u, 1u), "workspace with a view");
+        program.dispatches[0].input_slots[1] = view.logical_value.id;
+        check(!program.has_exclusive_workspace_input(0u, 1u), "workspace view as intermediate");
+    }
+    {
         auto graph = build_graph();
         auto status = rt::validate_primitive_graph(graph.g);
         check(status.ok(), "the hyper-connection graph validates");

@@ -1,5 +1,6 @@
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
+#include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
 
@@ -7,12 +8,10 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 namespace shelf::kernel {
 namespace {
@@ -1196,23 +1195,6 @@ __global__ __launch_bounds__(256, 2) void qsa_sparse_prefill_wmma_kernel(
 #endif
 }
 
-bool device_supports_gfx12_wmma() {
-    static std::atomic<int8_t> cache[16]{};
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return false;
-    const int8_t v = cache[dev].load(std::memory_order_relaxed);
-    if (v != 0) return v == 2;
-    hipDeviceProp_t prop{};
-    bool ok = false;
-    if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
-        const size_t length = std::strcspn(prop.gcnArchName, ":");
-        ok = length == 7u && (std::strncmp(prop.gcnArchName, "gfx1200", length) == 0 ||
-                              std::strncmp(prop.gcnArchName, "gfx1201", length) == 0);
-    }
-    cache[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
-    return ok;
-}
-
 template <uint32_t QPerKv>
 __global__ __launch_bounds__(kD) void qsa_sparse_reduce_kernel(
     const PagedAttentionCommonArgs a, const float* __restrict__ partials, uint32_t splits) {
@@ -1319,7 +1301,7 @@ hipError_t launch_qsa_sparse_prefill_wmma_typed(
         (common.output_row_stride % kDimsPerLane) != 0u)
         return hipErrorInvalidValue;
     if (common.tree_anc_offsets != nullptr) return hipErrorInvalidValue;
-    if (!device_supports_gfx12_wmma()) {
+    if (!detail::device_supports_gfx12_wmma()) {
         const dim3 grid(1u, common.kv_heads, common.rows);
         const dim3 block(32u, kWarps<QPerKv>);
         qsa_sparse_attention_kernel<DType, false, QPerKv><<<grid, block, 0, stream>>>(
@@ -1391,7 +1373,7 @@ hipError_t launch_qsa_sparse_attention_typed(
     if (common.tree_anc_offsets != nullptr) return hipErrorInvalidValue;
 
     if (splits == 1u && common.rows >= kQsaSparseWmmaPrefillMinRows &&
-        device_supports_gfx12_wmma()) {
+        detail::device_supports_gfx12_wmma()) {
         constexpr uint32_t kRowsPerCta = kWmmaRowsPerCtaFor<QPerKv>;
         const dim3 grid((common.rows + kRowsPerCta - 1u) / kRowsPerCta, common.kv_heads);
         qsa_sparse_prefill_wmma_kernel<DType, QPerKv><<<grid, 256u, 0, stream>>>(

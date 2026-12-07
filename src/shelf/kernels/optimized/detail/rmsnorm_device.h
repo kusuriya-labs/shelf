@@ -4,6 +4,7 @@
 #include <hip/hip_bf16.h>
 #include <cstdint>
 #include <cstddef>
+#include <cfloat>
 
 namespace shelf::kernel::detail {
 
@@ -91,13 +92,9 @@ __device__ __forceinline__ float rms_block_reduce_sum(float sum, float* wave_sum
     }
     if (lane == 0u) wave_sums[wave] = sum;
     __syncthreads();
-    if (wave == 0u) {
-        float total = lane < waves ? wave_sums[lane] : 0.0f;
-        total = rms_wave_reduce_sum(total);
-        if (lane == 0u) wave_sums[0] = total;
-    }
+    const float partial = lane < waves ? wave_sums[lane] : 0.0f;
     __syncthreads();
-    return wave_sums[0];
+    return __shfl(rms_wave_reduce_sum(partial), 0, 32);
 }
 
 __device__ __forceinline__ float rms_block_reduce_max(float val, float* wave_sums) {
@@ -111,45 +108,43 @@ __device__ __forceinline__ float rms_block_reduce_max(float val, float* wave_sum
     }
     if (lane == 0u) wave_sums[wave] = val;
     __syncthreads();
-    if (wave == 0u) {
-        float m = lane < waves ? wave_sums[lane] : 0.0f;
-        m = rms_wave_reduce_max(m);
-        if (lane == 0u) wave_sums[0] = m;
-    }
+    const float partial = lane < waves ? wave_sums[lane] : 0.0f;
     __syncthreads();
-    return wave_sums[0];
+    return __shfl(rms_wave_reduce_max(partial), 0, 32);
 }
 
-__device__ __forceinline__ float rms_block_inverse(float sum, float* wave_sums,
-                                                   uint32_t group_size, float eps) {
-    const float total = rms_block_reduce_sum(sum, wave_sums);
-    return rsqrtf(total / static_cast<float>(group_size) + eps);
+__device__ __forceinline__ bool rms_needs_scaling(float total, uint32_t count, float eps) {
+    return isinf(total) || (eps < FLT_MIN && total < FLT_MIN * static_cast<float>(count));
+}
+
+__device__ __forceinline__ float rms_scale(float peak, float eps) {
+    return fmaxf(peak, sqrtf(eps));
 }
 
 template <typename LoadChunkFn>
 __device__ __forceinline__ float rms_block_inverse_safe(
     float sum, float* wave_sums, uint32_t group_size, float eps, LoadChunkFn&& load_chunk) {
     const float total = rms_block_reduce_sum(sum, wave_sums);
-    if (__builtin_expect(!isinf(total), 1)) {
+    if (__builtin_expect(!rms_needs_scaling(total, group_size, eps), 1)) {
         return rsqrtf(total / static_cast<float>(group_size) + eps);
     }
     float local_max = 0.0f;
     uint32_t chunk = 0u;
-    for (uint32_t base = threadIdx.x * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
+    for (size_t base = threadIdx.x * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
         const RmsF32x4 x = load_chunk(base, chunk);
         local_max = fmaxf(local_max, fabsf(x.x0));
         local_max = fmaxf(local_max, fabsf(x.x1));
         local_max = fmaxf(local_max, fabsf(x.x2));
         local_max = fmaxf(local_max, fabsf(x.x3));
     }
-    const float max_abs = rms_block_reduce_max(local_max, wave_sums);
+    const float max_abs = rms_scale(rms_block_reduce_max(local_max, wave_sums), eps);
     if (!isfinite(max_abs) || max_abs <= 0.0f) {
         return rsqrtf(total / static_cast<float>(group_size) + eps);
     }
     float s0 = 0.0f;
     float s1 = 0.0f;
     chunk = 0u;
-    for (uint32_t base = threadIdx.x * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
+    for (size_t base = threadIdx.x * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
         const RmsF32x4 x = load_chunk(base, chunk);
         RmsF32x4 xs;
         xs.x0 = x.x0 / max_abs;
@@ -209,7 +204,7 @@ __device__ __forceinline__ void rmsnorm_row_body(
     RmsF32x4 c2{};
     RmsF32x4 c3{};
 
-    auto load_input_chunk = [&](uint32_t base) -> RmsF32x4 {
+    auto load_input_chunk = [&](size_t base) -> RmsF32x4 {
         const bool full = (base + 4u <= group_size);
         RmsF32x4 x;
         if (full && in_aligned) {
@@ -239,7 +234,7 @@ __device__ __forceinline__ void rmsnorm_row_body(
     float sum1 = 0.0f;
     uint32_t chunk = 0u;
 
-    for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
+    for (size_t base = tid * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
         const RmsF32x4 x = load_input_chunk(base);
         if (chunk == 0u) c0 = x;
         else if (chunk == 1u) c1 = x;
@@ -250,10 +245,10 @@ __device__ __forceinline__ void rmsnorm_row_body(
 
     const float inv = rms_block_inverse_safe(
         sum0 + sum1, wave_sums, group_size, eps,
-        [&](uint32_t base, uint32_t) -> RmsF32x4 { return load_input_chunk(base); });
+        [&](size_t base, uint32_t) -> RmsF32x4 { return load_input_chunk(base); });
 
     chunk = 0u;
-    for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
+    for (size_t base = tid * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
         const bool full = (base + 4u <= group_size);
         RmsF32x4 x;
         if (chunk == 0u) x = c0;
@@ -265,7 +260,7 @@ __device__ __forceinline__ void rmsnorm_row_body(
         if (!full) {
             const float xv[4] = {x.x0, x.x1, x.x2, x.x3};
             for (uint32_t j = 0u; j < 4u; ++j) {
-                const uint32_t h = base + j;
+                const size_t h = base + j;
                 if (h >= group_size) break;
                 float y = xv[j] * inv;
                 if constexpr (InT == RmsNormDataType::F32) {

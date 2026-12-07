@@ -9,6 +9,7 @@
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/elementwise.h>
+#include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/kernels/fused/moe/router.h>
@@ -61,9 +62,6 @@ constexpr uint32_t kH = 2048u;
 constexpr uint32_t kI = 512u;
 constexpr uint32_t kRowTile = 16u;
 constexpr uint32_t kOutBlock = 128u;
-constexpr uint32_t kBits = 4u;
-constexpr uint32_t kXqPitch = 272u;
-constexpr float kInvSqrt128 = 0.08838834764831844055f;
 
 using f32x8_t = float __attribute__((ext_vector_type(8)));
 using int32x2_t = int32_t __attribute__((ext_vector_type(2)));
@@ -112,6 +110,10 @@ __device__ __forceinline__ void decode_biased(const uint32_t* tile, uint32_t lan
 __global__ __launch_bounds__(512u)
 void one_row_gate_up_swiglu_kernel(krn::Exl3GemmArgs gate, krn::Exl3GemmArgs up,
                                    shelf::bf16_t* act_out, uint32_t act_row_stride) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr uint32_t kBits = 4u;
+    constexpr uint32_t kXqPitch = 272u;
+    constexpr float kInvSqrt128 = 0.08838834764831844055f;
     constexpr uint32_t kT = 512u;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
@@ -248,6 +250,12 @@ void one_row_gate_up_swiglu_kernel(krn::Exl3GemmArgs gate, krn::Exl3GemmArgs up,
         const float a = g / (1.0f + expf(-g));
         ybase[c] = shelf::bf16_t{__bfloat16_as_ushort(__float2bfloat16(u * a))};
     }
+#else
+    (void)gate;
+    (void)up;
+    (void)act_out;
+    (void)act_row_stride;
+#endif
 }
 
 struct Match {
@@ -388,6 +396,7 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         a.svh_batch_stride = w.payload.exl3.svh_batch_stride_bytes;
         return a;
     };
+    if (!krn::detail::device_supports_gfx12_wmma()) return false;
     out.gate = make_args(gw, go.ptr, go.row_stride);
     out.up = make_args(uw, uo.ptr, uo.row_stride);
     out.act = ao.ptr;
@@ -1631,18 +1640,7 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
     if (apply.input_slots[1] != comb.output_slots[0]) return kNone;
     if (ctx.tp_peer_armed && comb.output_slots[0] == ctx.tp_peer_value) return kNone;
 
-    const auto* y_binding = program.find_value(ValueId{comb.output_slots[0]});
-    if (y_binding == nullptr ||
-        (y_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         y_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW)) {
-        return kNone;
-    }
-    for (size_t j = comb_index + 2u; j < program.dispatches.size(); ++j) {
-        const auto& dj = program.dispatches[j];
-        for (uint32_t k = 0u; k < dj.input_count; ++k) {
-            if (dj.input_slots[k] == comb.output_slots[0]) return kNone;
-        }
-    }
+    if (!program.has_exclusive_workspace_input(comb_index + 1u, 1u)) return kNone;
 
     const Result<MoePlanView> plan = resolve_moe_plan(program, comb, ctx);
     if (!plan.ok()) return plan.status();
@@ -1773,7 +1771,8 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
 
     bool with_rmsnorm = false;
     PhysicalRmsNormLaunch norm{};
-    if (rmsnorm_enabled && comb_index + 2u < dispatch_end) {
+    if (rmsnorm_enabled && comb_index + 2u < dispatch_end &&
+        (!ctx.tp_peer_armed || ctx.tp_peer_value != apply.output_slots[0])) {
         const auto& b_norm = program.dispatches[comb_index + 2u];
         if (b_norm.kernel_id == KernelId::RMS_NORM &&
             b_norm.input_count == 1u && b_norm.output_count == 1u &&

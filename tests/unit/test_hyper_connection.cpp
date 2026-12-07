@@ -778,6 +778,10 @@ int main() {
                 args.normed_stride = norm_stride;
                 args.output_stride = out_stride;
                 args.sigmoid_gate = sigmoid_gate;
+                auto misaligned = args;
+                misaligned.input = static_cast<shelf::bf16_t*>(d_in) + 1u;
+                check(!shelf::kernel::hyper_up_mix_wide_eligible(misaligned),
+                      "wide fusion rejects misaligned input");
                 ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
                 ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
                 ok = ok && hipDeviceSynchronize() == hipSuccess;

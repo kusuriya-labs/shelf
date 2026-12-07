@@ -196,6 +196,7 @@ struct Program {
     uint64_t layout_fingerprint = 0;
 
     Status validate() const;
+    bool has_exclusive_workspace_input(size_t command, uint32_t input) const noexcept;
 
     const ValueBinding* find_value(ValueId v) const noexcept {
         for (const auto& b : values) {

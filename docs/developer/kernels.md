@@ -247,7 +247,7 @@ EXL3 カーネル群は通常経路を `src/shelf/kernels/optimized/linear/exl3_
   expert index 昇順のままなので出力は変わらない）
 - group は `kMxfp4GemmRowTile`(=16) slot までで、expert をまたがない。host 側の容量は
   `moe_group_count_upper_bound` / `moe_group_row_capacity` が単一の源。
-- `launch_moe_combine`: 16 バイト整列かつ `features % 8 == 0` のときは `moe_combine_vec8_kernel`（256 thread × 8 BF16 = 2,048 feature/block、4 ロード先読みパイプライン）、8 バイト整列時は `moe_combine_vec4_kernel`、非整列または CPU MoE 併用時は `moe_combine_kernel` を起動する。top_k 個の group row を **group row 昇順（= expert 昇順）** に並べ替えて f32 で蓄積し、最後に 1 回 bf16 へ丸めるため、出力は分割前後で bit 一致する。shared expert を渡すと `gate_weight[t * gate_row_stride] * shared[t]` を routed 合計の後に足す。`gate_sigmoid=true` 時はゲートロジットの sigmoid も同時に適用する。さらに `launch_moe_combine_hyper_apply` により、`[SIGMOID ->] MOE_COMBINE -> HYPER_APPLY [-> RMS_NORM]` を 1 launch で実行し中間 `ffn_output` の HBM 往復を省略できる。
+- `launch_moe_combine`: 出力と使用する入力が 16 バイト整列し、特徴数と BF16 行ストライドが 8 の倍数のときは `moe_combine_vec8_kernel`（256 thread × 8 BF16 = 2,048 feature/block、4 ロード先読みパイプライン）、同じ条件を 8 バイト整列・4 の倍数で満たす場合は `moe_combine_vec4_kernel`、非整列または CPU MoE 併用時は `moe_combine_kernel` を起動する。top_k 個の group row を **group row 昇順（= expert 昇順）** に並べ替えて f32 で蓄積し、最後に 1 回 bf16 へ丸めるため、出力は分割前後で bit 一致する。shared expert を渡すと `gate_weight[t * gate_row_stride] * shared[t]` を routed 合計の後に足す。`gate_sigmoid=true` 時はゲートロジットの sigmoid も同時に適用する。さらに `launch_moe_combine_hyper_apply` により、`[SIGMOID ->] MOE_COMBINE -> HYPER_APPLY [-> RMS_NORM]` を 1 launch で実行し中間 `ffn_output` の HBM 往復を省略できる。
 - activation 平面の生成は `launch_activation_quantize_mxfp4_rowref` の `row_index`
   間接参照を使う（`row_index[m] < 0` の行は zero operand + scale 1.0 になる）。
   これにより grouped GEMM は常に fragment order の 16 行 tile を連続で読む。

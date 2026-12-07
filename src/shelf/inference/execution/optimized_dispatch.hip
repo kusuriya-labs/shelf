@@ -1312,18 +1312,9 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
     const uint32_t hidden = b1.flags;
     if (hc == 0u || hidden == 0u || hc > ::shelf::kernel::kHyperUpMixMaxHc) return miss;
 
-    const auto* gate_binding = program.find_value(::shelf::runtime::ValueId{b0.output_slots[0]});
-    if (gate_binding == nullptr ||
-        (gate_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         gate_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW)) {
-        return miss;
-    }
-    for (size_t j = dispatch_index + 2u; j < program.dispatches.size(); ++j) {
-        const auto& dj = program.dispatches[j];
-        for (uint32_t n = 0u; n < dj.input_count; ++n) {
-            if (dj.input_slots[n] == b0.output_slots[0]) return miss;
-        }
-    }
+    if (static_cast<uint64_t>(hc) * hidden > UINT32_MAX ||
+        (ctx.tp_peer_armed && ctx.tp_peer_value == b0.output_slots[0]) ||
+        !program.has_exclusive_workspace_input(dispatch_index + 1u, 0u)) return miss;
 
     const void* up_weight = nullptr;
     const void* up_scales = nullptr;
@@ -1348,6 +1339,7 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
         const HostResolvedValue& out0v = out0_res.value();
         if (inv.ptr == nullptr || out0v.ptr == nullptr) return miss;
         if (inv.dtype != ValueDType::BF16 || out0v.dtype != ValueDType::BF16) return miss;
+        if (inv.row_domain != out0v.row_domain) return miss;
         if (inv.feature_count != e.cols || out0v.feature_count != e.rows) return miss;
         if (inv.row_stride < e.cols || out0v.row_stride < e.rows) return miss;
         rows = rows_for(out0v, ctx);
@@ -1381,6 +1373,7 @@ Result<OptimizedLaunchResult> try_launch_linear_hyper_up_mix(
         const HostResolvedValue& out0v = out0_res.value();
         if (inv.ptr == nullptr || out0v.ptr == nullptr) return miss;
         if (inv.dtype != ValueDType::BF16 || out0v.dtype != ValueDType::BF16) return miss;
+        if (inv.row_domain != out0v.row_domain) return miss;
         if (inv.feature_count != e.cols || out0v.feature_count != e.rows) return miss;
         if (inv.row_stride < e.cols || out0v.row_stride < e.rows) return miss;
         rows = rows_for(out0v, ctx);
@@ -2942,19 +2935,16 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_sigmoid(
         return miss;
     const ::shelf::runtime::ValueBinding* out_binding =
         program.find_value(::shelf::runtime::ValueId{sig.output_slots[0]});
-    if (out_binding == nullptr ||
-        out_binding->dtype != ::shelf::runtime::ValueDType::F32 ||
-        (out_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
-         out_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW))
+    if (out_binding == nullptr || out_binding->dtype != ValueDType::F32 ||
+        (ctx.tp_peer_armed && ctx.tp_peer_value == sig.output_slots[0]) ||
+        !program.has_exclusive_workspace_input(i + 1u, 2u))
         return miss;
-    for (size_t j = i + 2u; j < program.dispatches.size(); ++j)
-        for (uint32_t k = 0; k < program.dispatches[j].input_count; ++k)
-            if (program.dispatches[j].input_slots[k] == sig.output_slots[0]) return miss;
     const auto logits =
         resolve_host_value(program, ::shelf::runtime::ValueId{sig.input_slots[0]}, ctx);
     if (!logits.ok() ||
         (logits.value().dtype != ::shelf::runtime::ValueDType::F32 &&
          logits.value().dtype != ::shelf::runtime::ValueDType::BF16) ||
+        logits.value().row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS ||
         logits.value().feature_count != 1u || logits.value().row_stride == 0u ||
         logits.value().ptr == nullptr)
         return miss;

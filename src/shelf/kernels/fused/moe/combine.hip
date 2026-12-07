@@ -417,7 +417,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
     __shared__ float s_weight[kCombineMaxTopK];
     __shared__ float wave_sums[kHc][8];
     __shared__ float s_inv[kHc];
-    __shared__ uint32_t s_overflow[kHc];
+    __shared__ uint32_t s_rescale[kHc];
 
     load_and_sort_slots(args.slot_row_of, args.sel_weight, s_row, s_weight, t, args.top_k, tid);
 
@@ -483,19 +483,20 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_h
                 float total = lane < 8u ? wave_sums[h][lane] : 0.0f;
                 total = detail::rms_wave_reduce_sum(total);
                 if (lane == 0u) {
-                    s_overflow[h] = isinf(total) ? 1u : 0u;
+                    s_rescale[h] = detail::rms_needs_scaling(total, args.hidden, args.eps) ? 1u : 0u;
                     s_inv[h] = rsqrtf(total / static_cast<float>(args.hidden) + args.eps);
                 }
             }
         }
         __syncthreads();
 
-        const uint32_t any_ovf = s_overflow[0] | s_overflow[1] | s_overflow[2] | s_overflow[3];
-        if (__builtin_expect(any_ovf != 0u, 0)) {
+        const uint32_t any_rescale = s_rescale[0] | s_rescale[1] | s_rescale[2] | s_rescale[3];
+        if (__builtin_expect(any_rescale != 0u, 0)) {
             for (uint32_t h = 0u; h < kHc; ++h) {
-                if (s_overflow[h] == 0u) continue;
+                if (s_rescale[h] == 0u) continue;
                 const float lmax = active ? max_abs_bf16x8(av[h]) : 0.0f;
-                const float max_abs = detail::rms_block_reduce_max(lmax, wave_sums[0]);
+                const float max_abs = detail::rms_scale(
+                    detail::rms_block_reduce_max(lmax, wave_sums[0]), args.eps);
                 if (isfinite(max_abs) && max_abs > 0.0f) {
                     float ss0 = 0.0f;
                     float ss1 = 0.0f;
@@ -552,7 +553,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_g
     uint4 y0 = make_uint4(0u, 0u, 0u, 0u);
     uint4 y1 = make_uint4(0u, 0u, 0u, 0u);
     uint32_t chunk = 0u;
-    for (uint32_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u, ++chunk) {
+    for (size_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u, ++chunk) {
         if (chunk == 0u) {
             y0 = combine_vec8_element(
                 args.expert_output, s_row, s_weight, args.shared_output, gate, t, f, args.top_k,
@@ -580,7 +581,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_g
         float sum0 = 0.0f;
         float sum1 = 0.0f;
         chunk = 0u;
-        for (uint32_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u, ++chunk) {
+        for (size_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u, ++chunk) {
             uint4 y_pack;
             if (chunk == 0u) y_pack = y0;
             else if (chunk == 1u) y_pack = y1;
@@ -604,17 +605,18 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_g
         if constexpr (kWithRmsNorm) {
             const float total = detail::rms_block_reduce_sum(sum0 + sum1, wave_sums);
             float inv = rsqrtf(total / static_cast<float>(args.hidden) + args.eps);
-            if (__builtin_expect(isinf(total), 0)) {
+            if (__builtin_expect(detail::rms_needs_scaling(total, args.hidden, args.eps), 0)) {
                 float lmax = 0.0f;
-                for (uint32_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u) {
+                for (size_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u) {
                     const uint4 av = *reinterpret_cast<const uint4*>(apply_row + h_off + f);
                     lmax = fmaxf(lmax, max_abs_bf16x8(av));
                 }
-                const float max_abs = detail::rms_block_reduce_max(lmax, wave_sums);
+                const float max_abs = detail::rms_scale(
+                    detail::rms_block_reduce_max(lmax, wave_sums), args.eps);
                 if (isfinite(max_abs) && max_abs > 0.0f) {
                     float ss0 = 0.0f;
                     float ss1 = 0.0f;
-                    for (uint32_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u) {
+                    for (size_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u) {
                         const uint4 av = *reinterpret_cast<const uint4*>(apply_row + h_off + f);
                         accumulate_scaled_squares_bf16x8(av, max_abs, ss0, ss1);
                     }
@@ -624,7 +626,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_hyper_apply_g
                 }
             }
             chunk = 0u;
-            for (uint32_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u, ++chunk) {
+            for (size_t f = tid * 8u; f < args.hidden; f += kCombineVec8Threads * 8u, ++chunk) {
                 uint4 av;
                 if (chunk == 0u) av = a0;
                 else if (chunk == 1u) av = a1;

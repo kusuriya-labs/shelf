@@ -207,7 +207,7 @@ hipError_t launch_rmsnorm_offset_bf16(
 }
 
 uint32_t rmsnorm_bf16_pf_oneplus_block_size(uint32_t group_size) noexcept {
-    const uint32_t chunks = (group_size + 3u) / 4u;
+    const uint32_t chunks = group_size / 4u + (group_size % 4u != 0u);
     return chunks <= 32u ? 32u : chunks <= 64u ? 64u : chunks <= 128u ? 128u
                                                                       : 256u;
 }

@@ -1307,6 +1307,11 @@ Status finalize_layout(Ctx& c) {
     for (size_t i = 0; i + 1 < c.plan->dispatches.size(); ++i) {
         const auto& b0 = c.plan->dispatches[i];
         const auto& b1 = c.plan->dispatches[i + 1];
+        if (b0.kernel_id == KernelId::SIGMOID && b1.kernel_id == KernelId::MOE_COMBINE &&
+            b0.input_count == 1u && b0.output_count == 1u && b1.input_count == 3u &&
+            b1.input_slots[2] == b0.output_slots[0]) {
+            extend_lifetime(b0.input_slots[0], static_cast<uint32_t>(i + 1u));
+        }
         if ((b0.kernel_id == KernelId::LINEAR_BF16 || b0.kernel_id == KernelId::LINEAR_INT8_W32) &&
             b1.kernel_id == KernelId::HYPER_MIX &&
             b0.input_count == 1u && b0.output_count == 1u &&
@@ -1351,7 +1356,8 @@ Status finalize_layout(Ctx& c) {
             }
         }
     }
-    for (const auto& view : c.graph->views) {
+    for (auto it = c.graph->views.rbegin(); it != c.graph->views.rend(); ++it) {
+        const auto& view = *it;
         auto vit = c.lifetimes.find(view.value.id);
         if (vit == c.lifetimes.end()) continue;
         auto bit = c.lifetimes.find(view.base.id);
@@ -1722,6 +1728,24 @@ Status finalize_externals(Ctx& c) {
     return Status::make_ok();
 }
 
+}
+
+bool Program::has_exclusive_workspace_input(size_t command, uint32_t input) const noexcept {
+    if (command >= dispatches.size() || input >= dispatches[command].input_count) return false;
+    const uint32_t id = dispatches[command].input_slots[input];
+    const ValueBinding* value = find_value(ValueId{id});
+    if (value == nullptr || value->storage != ValueStorage::WORKSPACE) return false;
+    for (const auto& binding : values) {
+        if (binding.storage == ValueStorage::WORKSPACE_VIEW && binding.slot == value->slot)
+            return false;
+    }
+    for (size_t i = command; i < dispatches.size(); ++i) {
+        for (uint32_t j = 0u; j < dispatches[i].input_count; ++j) {
+            if (dispatches[i].input_slots[j] == id && (i != command || j != input))
+                return false;
+        }
+    }
+    return true;
 }
 
 Status Program::validate() const {

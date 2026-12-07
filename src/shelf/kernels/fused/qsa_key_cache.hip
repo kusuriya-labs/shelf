@@ -1,6 +1,7 @@
 #include <shelf/kernels/fused/qsa_key_cache.h>
 #include <shelf/kernels/fused/detail/qsa_common.h>
 #include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -197,6 +198,7 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_decode_prep_kernel(
     const bf16_t* x =
         prep.query + static_cast<std::size_t>(row) * prep.query_stride + head * kQsaHeadDim;
     __shared__ float normed[kQsaHeadDim];
+    static_assert(kQsaHeadDim == 32u * 4u);
     if (lane < 32u) {
         const uint32_t base = lane * 4u;
         const float x0 = bf16_value(x + base);
@@ -207,34 +209,19 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_decode_prep_kernel(
         float sum1 = x1 * x1;
         sum0 = __fmaf_rn(x2, x2, sum0);
         sum1 = __fmaf_rn(x3, x3, sum1);
-        float sum = sum0 + sum1;
-        sum += __shfl_down(sum, 16, 32);
-        sum += __shfl_down(sum, 8, 32);
-        sum += __shfl_down(sum, 4, 32);
-        sum += __shfl_down(sum, 2, 32);
-        sum += __shfl_down(sum, 1, 32);
-        const float total = __shfl(sum, 0, 32);
+        const float total = __shfl(detail::rms_wave_reduce_sum(sum0 + sum1), 0, 32);
         float inv = rsqrtf(total / static_cast<float>(kQsaHeadDim) + prep.query_eps);
-        if (__builtin_expect(isinf(total), 0)) {
+        if (__builtin_expect(detail::rms_needs_scaling(total, kQsaHeadDim, prep.query_eps), 0)) {
             float m = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
-            m = fmaxf(m, __shfl_down(m, 16, 32));
-            m = fmaxf(m, __shfl_down(m, 8, 32));
-            m = fmaxf(m, __shfl_down(m, 4, 32));
-            m = fmaxf(m, __shfl_down(m, 2, 32));
-            m = fmaxf(m, __shfl_down(m, 1, 32));
-            const float max_abs = __shfl(m, 0, 32);
+            const float max_abs = detail::rms_scale(
+                __shfl(detail::rms_wave_reduce_max(m), 0, 32), prep.query_eps);
             if (isfinite(max_abs) && max_abs > 0.0f) {
                 const float s0 = x0 / max_abs;
                 const float s1 = x1 / max_abs;
                 const float s2 = x2 / max_abs;
                 const float s3 = x3 / max_abs;
                 float ss = __fmaf_rn(s2, s2, s0 * s0) + __fmaf_rn(s3, s3, s1 * s1);
-                ss += __shfl_down(ss, 16, 32);
-                ss += __shfl_down(ss, 8, 32);
-                ss += __shfl_down(ss, 4, 32);
-                ss += __shfl_down(ss, 2, 32);
-                ss += __shfl_down(ss, 1, 32);
-                const float stotal = __shfl(ss, 0, 32);
+                const float stotal = __shfl(detail::rms_wave_reduce_sum(ss), 0, 32);
                 const float seps = (prep.query_eps / max_abs) / max_abs;
                 inv = rsqrtf(stotal / static_cast<float>(kQsaHeadDim) + seps) / max_abs;
             }

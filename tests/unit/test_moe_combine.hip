@@ -430,6 +430,10 @@ void run_fused_hc_case(hipStream_t stream, uint32_t rows, uint32_t hc, uint32_t 
             h_sel_w[static_cast<std::size_t>(r) * top_k + j] = 0.05f + 0.1f * static_cast<float>(j);
         }
     }
+    if (rows >= 2u) {
+        std::fill_n(h_slot_row.begin(), top_k, -1);
+        h_slot_row[top_k] = -1;
+    }
     std::vector<shelf::bf16_t> h_exp(static_cast<std::size_t>(expert_rows) * hidden);
     for (auto& v : h_exp) v = shelf::bf16_t{shelf::f32_to_bf16_rne(rnd() * 0.5f)};
     std::vector<shelf::bf16_t> h_shared(static_cast<std::size_t>(rows) * hidden);
@@ -444,7 +448,7 @@ void run_fused_hc_case(hipStream_t stream, uint32_t rows, uint32_t hc, uint32_t 
     std::vector<shelf::bf16_t> h_raw(static_cast<std::size_t>(rows) * width);
     for (std::size_t i = 0; i < h_raw.size(); ++i) {
         if (overflow_raw && (i % 13u == 0u)) {
-            h_raw[i] = shelf::bf16_t{0x7e00u};
+            h_raw[i] = shelf::bf16_t{0x7f7fu};
         } else {
             h_raw[i] = shelf::bf16_t{shelf::f32_to_bf16_rne(rnd())};
         }
@@ -629,6 +633,8 @@ int main() {
     run_bf16_sigmoid_gate_case(d, stream, kFeatures);
     run_bf16_sigmoid_gate_case(d, stream, 200u);
 
+    run_fused_hc_case(stream, 3u, 8u, 4104u, 5u, false, false, false, true, true, true,
+                      "fused hc8 third chunk and empty expert rows");
     run_fused_hc_case(stream, 1u, 4u, 2048u, 8u, true, true, true, true, false, false,
                       "fused hc4 h2048 M=1 norm");
     run_fused_hc_case(stream, 17u, 4u, 2048u, 8u, true, true, false, false, true, false,
