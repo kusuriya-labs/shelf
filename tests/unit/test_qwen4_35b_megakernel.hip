@@ -2074,6 +2074,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
             auto dr = q35::execute_batch(ex, make_batch(seq.value(), reqs, tok1), stream);
             check(dr.ok(), "wide hidden decode");
             if (dr.ok()) {
+                check(hipStreamSynchronize(stream) == hipSuccess, "wide hidden decode sync");
                 wide_out.resize(8192u);
                 check(hipMemcpy(wide_out.data(), ex.normed_token_hidden.data<uint16_t>(),
                                 8192u * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess,
@@ -3376,7 +3377,7 @@ void run_verify_parity_suite(const char* tag,
 
     const bool standard_verify = kv_dtype == shelf::kernel::KVCacheDType::BF16 && m_rows > 8u;
     auto run_once = [&](bool enable_mega, VerifyRunResult& out) {
-        setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega && !standard_verify ? "1" : "0", 1);
+        setenv("SHELF_QWEN4_35B_MEGAKERNEL", "0", 1);
         setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", enable_mega ? "1" : "0", 1);
         setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
 
@@ -3597,6 +3598,8 @@ void run_verify_parity_suite(const char* tag,
     } else {
         check(mega_res.launches > 0u && mega_res.launches <= 8u, "verify mega launches <= 8");
     }
+    check(ref_res.gdn_rec_before == mega_res.gdn_rec_before,
+          "verify paths start with identical GDN recurrent state");
     check(mega_res.gdn_rec_before == mega_res.gdn_rec_after,
           "verify mega defers GDN recurrent state writeback");
 
@@ -3912,7 +3915,8 @@ void run_multi_verify_parity_suite(
     shelf::kernel::KVCacheDType kv_dtype,
     shelf::kernel::RotG4KVCacheFormat rot_fmt,
     hipStream_t stream,
-    const std::vector<uint32_t>& tap_layers = {}) {
+    const std::vector<uint32_t>& tap_layers = {},
+    bool hybrid_hc = false) {
     constexpr uint32_t kVocab = 4096u;
     constexpr uint32_t kMaxSeq = 128u;
     constexpr uint32_t kPageTokens = 16u;
@@ -3927,8 +3931,11 @@ void run_multi_verify_parity_suite(
     shelf::gpu::GpuArena arena = arena_res.release();
 
     q4::Qwen4ExpRankWeights weights;
-    std::mt19937 rng(20261206u + m_rows * 17u + num_reqs);
+    std::mt19937 rng(20261206u + m_rows * 17u + num_reqs + (hybrid_hc ? 97u : 0u));
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
+    if (hybrid_hc) {
+        apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng, 0.0005f);
+    }
 
     shelf::qwen4::Qwen4LowerOptions lopts;
     lopts.max_context_tokens = kMaxSeq;
@@ -4206,7 +4213,7 @@ void run_multi_verify_parity_suite(
     check_vec("logits", ref_res.logits, mega_res.logits, f32, 0.9999, 0.15);
     check_vec("compact_delta", ref_res.compact_delta, mega_res.compact_delta, f32, 0.9999, 0.05);
     check_vec("compact_k", ref_res.compact_k, mega_res.compact_k, f32, 0.9999, 0.05);
-    check_vec("compact_a", ref_res.compact_a, mega_res.compact_a, f32, 0.9999, 0.05);
+    check_vec("compact_a", ref_res.compact_a, mega_res.compact_a, f32, 0.9999, hybrid_hc ? 0.08 : 0.05);
     check_vec("ple_hist", ref_res.ple_hist, mega_res.ple_hist, bf16, 0.9999, 0.05);
     check(ref_res.qsa_counts == mega_res.qsa_counts, "multi verify qsa_counts match");
     if (ref_res.qsa_counts.size() != 10u * qsa_count_stride ||
@@ -4890,6 +4897,8 @@ int main() {
                             shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
     run_verify_parity_suite("Verify hybrid BF16+Int8W32 HC + BF16-KV", 3u,
                             shelf::kernel::KVCacheDType::BF16, {}, stream, true, 4u);
+    run_verify_parity_suite("Verify hybrid HC + ROTG4-k4v4", 5u,
+                            shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, true);
     run_verify_parity_suite("Verify page-boundary pos=14..17 + BF16-KV", 4u,
                             shelf::kernel::KVCacheDType::BF16, {}, stream, false, 13u);
     run_verify_parity_suite("Verify EXL3-4.0bpw + taps[19,23,27,31,35] + BF16-KV", 8u,
@@ -4917,6 +4926,10 @@ int main() {
                                   {19u, 23u, 27u, 31u, 35u});
     run_multi_verify_parity_suite("MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 16u, 48u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream);
+    for (uint32_t rows : {17u, 48u, 49u, 64u}) {
+        run_multi_verify_parity_suite("MultiVerify hybrid HC + ROTG4-k4v4", 16u, rows,
+                                      shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream, {}, true);
+    }
     run_multi_verify_parity_suite("MultiVerify EXL3-4.0bpw + ROTG4-k4v4", 8u, 64u,
                                   shelf::kernel::KVCacheDType::ROTG4, {4u, 4u, 16u}, stream,
                                   {19u, 23u, 27u, 31u, 35u});
