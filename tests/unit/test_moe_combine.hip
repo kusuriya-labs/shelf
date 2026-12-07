@@ -1,6 +1,8 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
+#include <shelf/kernels/fused/hyper_connection.h>
 #include <shelf/kernels/optimized/linear/config.h>
+#include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/router.h>
 
@@ -407,6 +409,178 @@ void run_bf16_sigmoid_gate_case(Device& d, hipStream_t stream, uint32_t feats) {
     shelf::gpu::discard_cleanup_result(hipFree(d_gate_bf16));
 }
 
+void run_fused_hc_case(hipStream_t stream, uint32_t rows, uint32_t hc, uint32_t hidden,
+                       uint32_t top_k, bool with_shared, bool gate_sigmoid, bool gate_bf16,
+                       bool with_rmsnorm, bool inplace_raw, bool overflow_raw,
+                       const std::string& label) {
+    const uint32_t width = hc * hidden;
+    const uint32_t expert_rows = rows * top_k + 8u;
+    uint32_t s = 98765u + rows * 17u + hidden;
+    auto rnd = [&s]() {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>((s >> 8) & 0xffffu) / 32768.0f - 1.0f;
+    };
+
+    std::vector<int32_t> h_slot_row(static_cast<std::size_t>(rows) * top_k);
+    std::vector<float> h_sel_w(static_cast<std::size_t>(rows) * top_k);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t j = 0u; j < top_k; ++j) {
+            h_slot_row[static_cast<std::size_t>(r) * top_k + j] =
+                static_cast<int32_t>((r * top_k + (top_k - 1u - j)) % expert_rows);
+            h_sel_w[static_cast<std::size_t>(r) * top_k + j] = 0.05f + 0.1f * static_cast<float>(j);
+        }
+    }
+    std::vector<shelf::bf16_t> h_exp(static_cast<std::size_t>(expert_rows) * hidden);
+    for (auto& v : h_exp) v = shelf::bf16_t{shelf::f32_to_bf16_rne(rnd() * 0.5f)};
+    std::vector<shelf::bf16_t> h_shared(static_cast<std::size_t>(rows) * hidden);
+    for (auto& v : h_shared) v = shelf::bf16_t{shelf::f32_to_bf16_rne(rnd() * 0.5f)};
+    std::vector<float> h_gate_f32(rows * 4u, 0.0f);
+    std::vector<shelf::bf16_t> h_gate_bf16(rows * 4u, shelf::bf16_t{0});
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float g = rnd();
+        h_gate_f32[r * 4u] = g;
+        h_gate_bf16[r * 4u] = shelf::bf16_t{shelf::f32_to_bf16_rne(g)};
+    }
+    std::vector<shelf::bf16_t> h_raw(static_cast<std::size_t>(rows) * width);
+    for (std::size_t i = 0; i < h_raw.size(); ++i) {
+        if (overflow_raw && (i % 13u == 0u)) {
+            h_raw[i] = shelf::bf16_t{0x7e00u};
+        } else {
+            h_raw[i] = shelf::bf16_t{shelf::f32_to_bf16_rne(rnd())};
+        }
+    }
+    std::vector<shelf::bf16_t> h_inj(static_cast<std::size_t>(rows) * hc);
+    for (auto& v : h_inj) v = shelf::bf16_t{shelf::f32_to_bf16_rne(0.25f + 0.5f * std::fabs(rnd()))};
+    std::vector<shelf::bf16_t> h_norm_w(width);
+    for (auto& v : h_norm_w) v = shelf::bf16_t{shelf::f32_to_bf16_rne(rnd() * 0.25f)};
+
+    auto* d_exp = alloc<shelf::bf16_t>(h_exp.size());
+    auto* d_sw = alloc<float>(h_sel_w.size());
+    auto* d_sr = alloc<int32_t>(h_slot_row.size());
+    auto* d_sh = alloc<shelf::bf16_t>(h_shared.size());
+    auto* d_gf = alloc<float>(h_gate_f32.size());
+    auto* d_gb = alloc<shelf::bf16_t>(h_gate_bf16.size());
+    auto* d_raw_ref = alloc<shelf::bf16_t>(h_raw.size());
+    auto* d_raw_f = alloc<shelf::bf16_t>(h_raw.size());
+    auto* d_inj = alloc<shelf::bf16_t>(h_inj.size());
+    auto* d_nw = alloc<shelf::bf16_t>(h_norm_w.size());
+    auto* d_y_ref = alloc<shelf::bf16_t>(static_cast<std::size_t>(rows) * hidden);
+    auto* d_apply_ref = alloc<shelf::bf16_t>(h_raw.size());
+    auto* d_norm_ref = alloc<shelf::bf16_t>(h_raw.size());
+    auto* d_apply_f = alloc<shelf::bf16_t>(h_raw.size());
+    auto* d_norm_f = alloc<shelf::bf16_t>(h_raw.size());
+
+    h2d(d_exp, h_exp);
+    h2d(d_sw, h_sel_w);
+    h2d(d_sr, h_slot_row);
+    h2d(d_sh, h_shared);
+    h2d(d_gf, h_gate_f32);
+    h2d(d_gb, h_gate_bf16);
+    h2d(d_raw_ref, h_raw);
+    h2d(d_raw_f, h_raw);
+    h2d(d_inj, h_inj);
+    h2d(d_nw, h_norm_w);
+
+    const void* gate_ptr = with_shared
+        ? (gate_bf16 ? static_cast<const void*>(d_gb) : static_cast<const void*>(d_gf))
+        : nullptr;
+    check(moe::launch_moe_combine(
+              d_y_ref, d_exp, d_sw, d_sr, with_shared ? d_sh : nullptr,
+              static_cast<const float*>(gate_ptr), rows, top_k, hidden, hidden, hidden,
+              with_shared ? 4u : 0u, true, stream, gate_sigmoid, nullptr, nullptr, nullptr,
+              gate_bf16) == hipSuccess,
+          label + ": ref combine");
+    moe::HyperApplyArgs ha{};
+    ha.raw = d_raw_ref;
+    ha.y = d_y_ref;
+    ha.injection = d_inj;
+    ha.output = inplace_raw ? d_raw_ref : d_apply_ref;
+    ha.rows = rows;
+    ha.hc = hc;
+    ha.hidden = hidden;
+    ha.raw_stride = width;
+    ha.y_stride = hidden;
+    ha.injection_stride = hc;
+    ha.output_stride = width;
+    check(moe::launch_hyper_apply(ha, stream) == hipSuccess, label + ": ref apply");
+    if (with_rmsnorm) {
+        check(moe::launch_rmsnorm(
+                  ha.output, moe::RmsNormDataType::BF16, d_nw, moe::RmsNormDataType::BF16,
+                  moe::RmsNormWeightLayout::PER_FEATURE, moe::RmsNormWeightMode::ONE_PLUS,
+                  d_norm_ref, moe::RmsNormDataType::BF16, rows, width, hidden, width, width,
+                  1e-6f, stream) == hipSuccess,
+              label + ": ref norm");
+    }
+
+    moe::MoeCombineHyperApplyArgs fa{};
+    fa.expert_output = d_exp;
+    fa.sel_weight = d_sw;
+    fa.slot_row_of = d_sr;
+    fa.shared_output = with_shared ? d_sh : nullptr;
+    fa.shared_gate_weight = gate_ptr;
+    fa.raw = d_raw_f;
+    fa.injection = d_inj;
+    fa.norm_weight = with_rmsnorm ? d_nw : nullptr;
+    fa.apply_output = inplace_raw ? d_raw_f : d_apply_f;
+    fa.norm_output = with_rmsnorm ? d_norm_f : nullptr;
+    fa.rows = rows;
+    fa.top_k = top_k;
+    fa.hc = hc;
+    fa.hidden = hidden;
+    fa.expert_row_stride = hidden;
+    fa.shared_row_stride = hidden;
+    fa.shared_gate_row_stride = with_shared ? 4u : 0u;
+    fa.raw_stride = width;
+    fa.injection_stride = hc;
+    fa.apply_output_stride = width;
+    fa.norm_output_stride = with_rmsnorm ? width : 0u;
+    fa.eps = 1e-6f;
+    fa.include_experts = true;
+    fa.gate_sigmoid = gate_sigmoid;
+    fa.gate_bf16 = gate_bf16;
+    fa.with_rmsnorm = with_rmsnorm;
+    check(moe::moe_combine_hyper_apply_eligible(fa), label + ": eligible");
+    check(moe::launch_moe_combine_hyper_apply(fa, stream) == hipSuccess, label + ": fused launch");
+    check(hipStreamSynchronize(stream) == hipSuccess, label + ": sync");
+
+    const auto want_apply = d2h(inplace_raw ? d_raw_ref : d_apply_ref, h_raw.size());
+    const auto got_apply = d2h(inplace_raw ? d_raw_f : d_apply_f, h_raw.size());
+    std::size_t apply_diff = 0u;
+    for (std::size_t i = 0; i < want_apply.size(); ++i) {
+        if (want_apply[i].data != got_apply[i].data) ++apply_diff;
+    }
+    check(apply_diff == 0u, label + ": apply_output bit-exact");
+    if (with_rmsnorm) {
+        const auto want_norm = d2h(d_norm_ref, h_raw.size());
+        const auto got_norm = d2h(d_norm_f, h_raw.size());
+        double max_norm_diff = 0.0;
+        bool has_nan = false;
+        for (std::size_t i = 0; i < want_norm.size(); ++i) {
+            const float gv = bf16_to_f32(got_norm[i]);
+            const float wv = bf16_to_f32(want_norm[i]);
+            if (std::isnan(gv) || std::isinf(gv)) has_nan = true;
+            max_norm_diff = std::max(max_norm_diff, std::fabs(static_cast<double>(gv) - wv));
+        }
+        check(!has_nan && max_norm_diff <= 2.0e-2, label + ": norm_output matches reference");
+    }
+
+    shelf::gpu::discard_cleanup_result(hipFree(d_exp));
+    shelf::gpu::discard_cleanup_result(hipFree(d_sw));
+    shelf::gpu::discard_cleanup_result(hipFree(d_sr));
+    shelf::gpu::discard_cleanup_result(hipFree(d_sh));
+    shelf::gpu::discard_cleanup_result(hipFree(d_gf));
+    shelf::gpu::discard_cleanup_result(hipFree(d_gb));
+    shelf::gpu::discard_cleanup_result(hipFree(d_raw_ref));
+    shelf::gpu::discard_cleanup_result(hipFree(d_raw_f));
+    shelf::gpu::discard_cleanup_result(hipFree(d_inj));
+    shelf::gpu::discard_cleanup_result(hipFree(d_nw));
+    shelf::gpu::discard_cleanup_result(hipFree(d_y_ref));
+    shelf::gpu::discard_cleanup_result(hipFree(d_apply_ref));
+    shelf::gpu::discard_cleanup_result(hipFree(d_norm_ref));
+    shelf::gpu::discard_cleanup_result(hipFree(d_apply_f));
+    shelf::gpu::discard_cleanup_result(hipFree(d_norm_f));
+}
+
 }  // namespace
 
 int main() {
@@ -454,6 +628,23 @@ int main() {
     run_partial_feature_block_case(d, stream);
     run_bf16_sigmoid_gate_case(d, stream, kFeatures);
     run_bf16_sigmoid_gate_case(d, stream, 200u);
+
+    run_fused_hc_case(stream, 1u, 4u, 2048u, 8u, true, true, true, true, false, false,
+                      "fused hc4 h2048 M=1 norm");
+    run_fused_hc_case(stream, 17u, 4u, 2048u, 8u, true, true, false, false, true, false,
+                      "fused hc4 h2048 M=17 inplace no-norm");
+    run_fused_hc_case(stream, 129u, 4u, 2048u, 8u, true, true, true, true, false, false,
+                      "fused hc4 h2048 M=129 norm");
+    run_fused_hc_case(stream, 13u, 4u, 128u, 8u, false, false, false, true, false, false,
+                      "fused hc4 h128 M=13 no-shared norm");
+    run_fused_hc_case(stream, 17u, 4u, 2560u, 8u, true, true, true, true, false, false,
+                      "fused general h2560 M=17 norm");
+    run_fused_hc_case(stream, 9u, 4u, 2560u, 4u, true, false, false, false, true, false,
+                      "fused general h2560 M=9 inplace no-norm");
+    run_fused_hc_case(stream, 4u, 4u, 2048u, 8u, true, true, true, true, false, true,
+                      "fused hc4 h2048 overflow norm");
+    run_fused_hc_case(stream, 4u, 4u, 2560u, 8u, true, true, true, true, false, true,
+                      "fused general h2560 overflow norm");
 
     check(moe::launch_moe_combine(d.out, d.expert_out, d.sel_weight, d.slot_row_of, d.shared_out,
                                   nullptr, 1, 2, kFeatures, kFeatures, kFeatures, 1u,

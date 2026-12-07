@@ -61,4 +61,39 @@ inline hipError_t launch_moe_combine(
                               true, stream);
 }
 
+struct MoeCombineHyperApplyArgs {
+    const shelf::bf16_t* expert_output = nullptr;
+    const float* sel_weight = nullptr;
+    const int32_t* slot_row_of = nullptr;
+    const shelf::bf16_t* shared_output = nullptr;
+    const void* shared_gate_weight = nullptr;
+    const shelf::bf16_t* raw = nullptr;
+    const shelf::bf16_t* injection = nullptr;
+    const shelf::bf16_t* norm_weight = nullptr;
+    shelf::bf16_t* apply_output = nullptr;
+    shelf::bf16_t* norm_output = nullptr;
+    uint32_t rows = 0u;
+    uint32_t top_k = 0u;
+    uint32_t hc = 0u;
+    uint32_t hidden = 0u;
+    uint32_t expert_row_stride = 0u;
+    uint32_t shared_row_stride = 0u;
+    uint32_t shared_gate_row_stride = 0u;
+    uint32_t raw_stride = 0u;
+    uint32_t injection_stride = 0u;
+    uint32_t apply_output_stride = 0u;
+    uint32_t norm_output_stride = 0u;
+    float eps = 1e-6f;
+    bool include_experts = true;
+    bool gate_sigmoid = false;
+    bool gate_bf16 = false;
+    bool with_rmsnorm = false;
+};
+
+bool moe_combine_hyper_apply_eligible(const MoeCombineHyperApplyArgs& args) noexcept;
+
+hipError_t launch_moe_combine_hyper_apply(
+    const MoeCombineHyperApplyArgs& args,
+    hipStream_t stream);
+
 }  // namespace shelf::kernel

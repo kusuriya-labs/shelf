@@ -1587,6 +1587,281 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_gate(
                               gate_logits_row_stride, gate_bf16);
 }
 
+static bool byte_spans_disjoint(const void* a, uint64_t a_bytes,
+                                const void* b, uint64_t b_bytes) noexcept {
+    if (a == nullptr || b == nullptr || a_bytes == 0u || b_bytes == 0u) return true;
+    const uint64_t pa = reinterpret_cast<uintptr_t>(a);
+    const uint64_t pb = reinterpret_cast<uintptr_t>(b);
+    return pa + a_bytes <= pb || pb + b_bytes <= pa;
+}
+
+static uint64_t row_span_bytes(uint32_t rows, uint32_t stride, uint32_t features,
+                               uint32_t elem_bytes) noexcept {
+    if (rows == 0u) return 0u;
+    return (static_cast<uint64_t>(rows - 1u) * stride + features) * elem_bytes;
+}
+
+Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
+    const Program& program, size_t comb_index, size_t dispatch_end,
+    HostExecutionContext& ctx, hipStream_t stream,
+    const void* gate_logits, uint32_t gate_logits_row_stride, bool gate_bf16) {
+    static const bool enabled =
+        std::getenv("SHELF_DISABLE_MOE_COMBINE_HYPER_APPLY") == nullptr &&
+        std::getenv("SHELF_OP_DUMP") == nullptr &&
+        std::getenv("SHELF_OP_SYNC") == nullptr &&
+        std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
+    static const bool rmsnorm_enabled =
+        std::getenv("SHELF_DISABLE_HYPER_APPLY_RMSNORM") == nullptr;
+    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        ctx.cpu_projection != 0) {
+        return kNone;
+    }
+    if (comb_index + 1u >= dispatch_end || dispatch_end > program.dispatches.size()) {
+        return kNone;
+    }
+    const auto& comb = program.dispatches[comb_index];
+    const auto& apply = program.dispatches[comb_index + 1u];
+    if (comb.kernel_id != KernelId::MOE_COMBINE || apply.kernel_id != KernelId::HYPER_APPLY) {
+        return kNone;
+    }
+    if (comb.input_count != 3u || comb.output_count != 1u ||
+        apply.input_count != 3u || apply.output_count != 1u) {
+        return kNone;
+    }
+    if (apply.input_slots[1] != comb.output_slots[0]) return kNone;
+    if (ctx.tp_peer_armed && comb.output_slots[0] == ctx.tp_peer_value) return kNone;
+
+    const auto* y_binding = program.find_value(ValueId{comb.output_slots[0]});
+    if (y_binding == nullptr ||
+        (y_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE &&
+         y_binding->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW)) {
+        return kNone;
+    }
+    for (size_t j = comb_index + 2u; j < program.dispatches.size(); ++j) {
+        const auto& dj = program.dispatches[j];
+        for (uint32_t k = 0u; k < dj.input_count; ++k) {
+            if (dj.input_slots[k] == comb.output_slots[0]) return kNone;
+        }
+    }
+
+    const Result<MoePlanView> plan = resolve_moe_plan(program, comb, ctx);
+    if (!plan.ok()) return plan.status();
+
+    const bool include_experts = (comb.flags & 1u) != 0u;
+    const bool include_shared = (comb.flags & 2u) != 0u;
+
+    const auto expert_res = resolve_host_value(program, ValueId{comb.input_slots[0]}, ctx);
+    if (!expert_res.ok()) return expert_res.status();
+    const auto shared_res = resolve_host_value(program, ValueId{comb.input_slots[1]}, ctx);
+    if (!shared_res.ok()) return shared_res.status();
+    const auto y_res = resolve_host_value(program, ValueId{comb.output_slots[0]}, ctx);
+    if (!y_res.ok()) return y_res.status();
+
+    HostResolvedValue gate{};
+    if (gate_logits != nullptr) {
+        gate.ptr = const_cast<void*>(gate_logits);
+        gate.row_stride = gate_logits_row_stride;
+        gate.feature_count = 1u;
+        gate.dtype = gate_bf16 ? ValueDType::BF16 : ValueDType::F32;
+        gate.row_domain = ValueRowDomain::TOKEN_ROWS;
+    } else {
+        const auto gate_res = resolve_host_value(program, ValueId{comb.input_slots[2]}, ctx);
+        if (!gate_res.ok()) return gate_res.status();
+        gate = gate_res.value();
+    }
+
+    const HostResolvedValue& expert = expert_res.value();
+    const HostResolvedValue& shared = shared_res.value();
+    const HostResolvedValue& y_val = y_res.value();
+
+    const uint32_t hc = apply.group_size;
+    const uint32_t hidden = apply.flags;
+    if (hc == 0u || hidden == 0u) return kNone;
+    const uint64_t width64 = static_cast<uint64_t>(hc) * hidden;
+    if (width64 > UINT32_MAX) return kNone;
+    const uint32_t width = static_cast<uint32_t>(width64);
+
+    if (y_val.dtype != ValueDType::BF16 || y_val.feature_count != hidden ||
+        y_val.row_domain != ValueRowDomain::TOKEN_ROWS) {
+        return kNone;
+    }
+    if (include_experts &&
+        (expert.dtype != ValueDType::BF16 || expert.row_domain != ValueRowDomain::GROUPED_ROWS ||
+         expert.feature_count != hidden || expert.ptr == nullptr ||
+         expert.row_stride < hidden)) {
+        return kNone;
+    }
+    const bool gate_dtype_ok =
+        gate.dtype == ValueDType::F32 ||
+        (gate_logits != nullptr && gate_bf16 && gate.dtype == ValueDType::BF16);
+    if (include_shared &&
+        (shared.dtype != ValueDType::BF16 || shared.row_domain != ValueRowDomain::TOKEN_ROWS ||
+         shared.feature_count != hidden || shared.ptr == nullptr ||
+         shared.row_stride < hidden || !gate_dtype_ok ||
+         gate.feature_count != 1u || gate.row_stride == 0u || gate.ptr == nullptr)) {
+        return kNone;
+    }
+    if (include_experts) {
+        const auto* expert_binding = program.find_value(ValueId{comb.input_slots[0]});
+        if (expert_binding == nullptr) return kNone;
+        if (expert_binding->bytes <
+            static_cast<uint64_t>(plan.value().row_capacity) * expert.row_stride * 2u) {
+            return kNone;
+        }
+    }
+
+    const auto raw_res = resolve_host_value(program, ValueId{apply.input_slots[0]}, ctx);
+    if (!raw_res.ok()) return raw_res.status();
+    const auto inj_res = resolve_host_value(program, ValueId{apply.input_slots[2]}, ctx);
+    if (!inj_res.ok()) return inj_res.status();
+    const auto apply_res = resolve_host_value(program, ValueId{apply.output_slots[0]}, ctx);
+    if (!apply_res.ok()) return apply_res.status();
+
+    const HostResolvedValue& raw = raw_res.value();
+    const HostResolvedValue& injection = inj_res.value();
+    const HostResolvedValue& apply_out = apply_res.value();
+    if (raw.dtype != ValueDType::BF16 || injection.dtype != ValueDType::BF16 ||
+        apply_out.dtype != ValueDType::BF16) {
+        return kNone;
+    }
+    if (raw.feature_count != width || injection.feature_count != hc ||
+        apply_out.feature_count != width) {
+        return kNone;
+    }
+    if (raw.row_domain != ValueRowDomain::TOKEN_ROWS ||
+        injection.row_domain != ValueRowDomain::TOKEN_ROWS ||
+        apply_out.row_domain != ValueRowDomain::TOKEN_ROWS) {
+        return kNone;
+    }
+    if (raw.ptr == nullptr || injection.ptr == nullptr || apply_out.ptr == nullptr) {
+        return kNone;
+    }
+    const uint32_t rows = plan.value().tokens;
+    if (rows == 0u) return kNone;
+    const uint32_t expected_rows = ctx.actual_rows != 0u ? ctx.actual_rows : 1u;
+    if (rows != expected_rows) return kNone;
+    if (raw.row_stride < width || injection.row_stride < hc || apply_out.row_stride < width) {
+        return kNone;
+    }
+
+    const uint64_t raw_bytes = row_span_bytes(rows, raw.row_stride, width, 2u);
+    const uint64_t inj_bytes = row_span_bytes(rows, injection.row_stride, hc, 2u);
+    const uint64_t apply_bytes = row_span_bytes(rows, apply_out.row_stride, width, 2u);
+    const uint64_t expert_bytes = include_experts
+        ? static_cast<uint64_t>(plan.value().row_capacity) * expert.row_stride * 2u
+        : 0u;
+    const uint64_t shared_bytes = include_shared
+        ? row_span_bytes(rows, shared.row_stride, hidden, 2u)
+        : 0u;
+    const uint64_t gate_bytes = include_shared
+        ? row_span_bytes(rows, gate.row_stride, 1u, gate.dtype == ValueDType::BF16 ? 2u : 4u)
+        : 0u;
+
+    const bool raw_alias_ok =
+        byte_spans_disjoint(apply_out.ptr, apply_bytes, raw.ptr, raw_bytes) ||
+        (apply_out.ptr == raw.ptr && apply_out.row_stride == raw.row_stride);
+    if (!raw_alias_ok) return kNone;
+    if (!byte_spans_disjoint(apply_out.ptr, apply_bytes, injection.ptr, inj_bytes) ||
+        !byte_spans_disjoint(apply_out.ptr, apply_bytes,
+                             include_experts ? expert.ptr : nullptr, expert_bytes) ||
+        !byte_spans_disjoint(apply_out.ptr, apply_bytes,
+                             include_shared ? shared.ptr : nullptr, shared_bytes) ||
+        !byte_spans_disjoint(apply_out.ptr, apply_bytes,
+                             include_shared ? gate.ptr : nullptr, gate_bytes)) {
+        return kNone;
+    }
+
+    bool with_rmsnorm = false;
+    PhysicalRmsNormLaunch norm{};
+    if (rmsnorm_enabled && comb_index + 2u < dispatch_end) {
+        const auto& b_norm = program.dispatches[comb_index + 2u];
+        if (b_norm.kernel_id == KernelId::RMS_NORM &&
+            b_norm.input_count == 1u && b_norm.output_count == 1u &&
+            b_norm.input_slots[0] == apply.output_slots[0] &&
+            b_norm.flags == static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::ONE_PLUS)) {
+            const auto* norm_spec = program.find_value(ValueId{b_norm.output_slots[0]});
+            if (norm_spec != nullptr && norm_spec->row_domain == ValueRowDomain::TOKEN_ROWS) {
+                const auto resolved = resolve_rmsnorm_physical(program, b_norm, ctx, norm);
+                if (!resolved.ok()) return resolved.status();
+                if (resolved.value() == PhysicalResolveStatus::Applicable &&
+                    norm.variant == PhysicalRmsNormVariant::Bf16PfOnePlus &&
+                    norm.rows == rows && norm.features == width && norm.group_size == hidden &&
+                    norm.input == reinterpret_cast<uint64_t>(apply_out.ptr) &&
+                    norm.input_row_stride == apply_out.row_stride &&
+                    norm.weight != 0u && norm.output != 0u && norm.output_row_stride >= width) {
+                    const void* norm_ptr = reinterpret_cast<const void*>(norm.output);
+                    const uint64_t norm_bytes =
+                        row_span_bytes(rows, norm.output_row_stride, width, 2u);
+                    if (byte_spans_disjoint(norm_ptr, norm_bytes, raw.ptr, raw_bytes) &&
+                        byte_spans_disjoint(norm_ptr, norm_bytes, injection.ptr, inj_bytes) &&
+                        byte_spans_disjoint(norm_ptr, norm_bytes, apply_out.ptr, apply_bytes) &&
+                        byte_spans_disjoint(norm_ptr, norm_bytes,
+                                            include_experts ? expert.ptr : nullptr, expert_bytes) &&
+                        byte_spans_disjoint(norm_ptr, norm_bytes,
+                                            include_shared ? shared.ptr : nullptr, shared_bytes) &&
+                        byte_spans_disjoint(norm_ptr, norm_bytes,
+                                            include_shared ? gate.ptr : nullptr, gate_bytes)) {
+                        with_rmsnorm = true;
+                    }
+                }
+            }
+        }
+    }
+
+    ::shelf::kernel::MoeCombineHyperApplyArgs args{};
+    args.expert_output = include_experts ? static_cast<const ::shelf::bf16_t*>(expert.ptr) : nullptr;
+    args.sel_weight = plan.value().arrays.sel_weight;
+    args.slot_row_of = plan.value().arrays.slot_row_of;
+    args.shared_output = include_shared ? static_cast<const ::shelf::bf16_t*>(shared.ptr) : nullptr;
+    args.shared_gate_weight = include_shared ? gate.ptr : nullptr;
+    args.raw = static_cast<const ::shelf::bf16_t*>(raw.ptr);
+    args.injection = static_cast<const ::shelf::bf16_t*>(injection.ptr);
+    args.norm_weight =
+        with_rmsnorm ? reinterpret_cast<const ::shelf::bf16_t*>(norm.weight) : nullptr;
+    args.apply_output = static_cast<::shelf::bf16_t*>(apply_out.ptr);
+    args.norm_output =
+        with_rmsnorm ? reinterpret_cast<::shelf::bf16_t*>(norm.output) : nullptr;
+    args.rows = rows;
+    args.top_k = plan.value().top_k;
+    args.hc = hc;
+    args.hidden = hidden;
+    args.expert_row_stride = include_experts ? expert.row_stride : hidden;
+    args.shared_row_stride = include_shared ? shared.row_stride : hidden;
+    args.shared_gate_row_stride = include_shared ? gate.row_stride : 0u;
+    args.raw_stride = raw.row_stride;
+    args.injection_stride = injection.row_stride;
+    args.apply_output_stride = apply_out.row_stride;
+    args.norm_output_stride = with_rmsnorm ? norm.output_row_stride : 0u;
+    args.eps = with_rmsnorm ? norm.eps : 1e-6f;
+    args.include_experts = include_experts;
+    args.gate_sigmoid = gate_logits != nullptr;
+    args.gate_bf16 = gate_logits != nullptr && gate_bf16;
+    args.with_rmsnorm = with_rmsnorm;
+
+    if (!::shelf::kernel::moe_combine_hyper_apply_eligible(args)) {
+        if (with_rmsnorm) {
+            args.with_rmsnorm = false;
+            args.norm_weight = nullptr;
+            args.norm_output = nullptr;
+            args.norm_output_stride = 0u;
+            with_rmsnorm = false;
+            if (!::shelf::kernel::moe_combine_hyper_apply_eligible(args)) return kNone;
+        } else {
+            return kNone;
+        }
+    }
+
+    const hipError_t herr = ::shelf::kernel::launch_moe_combine_hyper_apply(args, stream);
+    if (herr == hipErrorNotSupported) return kNone;
+    if (herr != hipSuccess) {
+        return Status::hip_error("moe combine+hyper_apply launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    }
+    record_physical_launch(1u);
+    record_optimized_op();
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, with_rmsnorm ? 3u : 2u};
+}
+
 Result<OptimizedLaunchResult> try_launch_moe_gate_up_swiglu(
     const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
     hipStream_t stream) {

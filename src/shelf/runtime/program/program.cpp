@@ -1298,21 +1298,56 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
 
 Status finalize_layout(Ctx& c) {
     const auto& options = c.options;
+    auto extend_lifetime = [&](uint32_t slot, uint32_t end_cmd) {
+        auto it = c.lifetimes.find(slot);
+        if (it != c.lifetimes.end() && it->second.last_command < end_cmd) {
+            it->second.last_command = end_cmd;
+        }
+    };
     for (size_t i = 0; i + 1 < c.plan->dispatches.size(); ++i) {
         const auto& b0 = c.plan->dispatches[i];
         const auto& b1 = c.plan->dispatches[i + 1];
-        if (b0.kernel_id != KernelId::HYPER_APPLY || b1.kernel_id != KernelId::RMS_NORM)
-            continue;
-        if (b0.input_count != 3u || b0.output_count != 1u ||
-            b1.input_count != 1u || b1.output_count != 1u)
-            continue;
-        if (b1.input_slots[0] != b0.output_slots[0]) continue;
-        if (b1.flags != static_cast<uint32_t>(RmsNormWeightMode::ONE_PLUS)) continue;
-        const uint32_t next_cmd = static_cast<uint32_t>(i + 1u);
-        for (uint32_t s = 0; s < 3u; ++s) {
-            auto it = c.lifetimes.find(b0.input_slots[s]);
-            if (it != c.lifetimes.end() && it->second.last_command < next_cmd) {
-                it->second.last_command = next_cmd;
+        if ((b0.kernel_id == KernelId::LINEAR_BF16 || b0.kernel_id == KernelId::LINEAR_INT8_W32) &&
+            b1.kernel_id == KernelId::HYPER_MIX &&
+            b0.input_count == 1u && b0.output_count == 1u &&
+            b1.input_count == 2u && b1.output_count == 1u &&
+            b1.input_slots[0] == b0.output_slots[0]) {
+            extend_lifetime(b0.input_slots[0], static_cast<uint32_t>(i + 1u));
+        }
+        if (b0.kernel_id == KernelId::HYPER_APPLY && b1.kernel_id == KernelId::RMS_NORM &&
+            b0.input_count == 3u && b0.output_count == 1u &&
+            b1.input_count == 1u && b1.output_count == 1u &&
+            b1.input_slots[0] == b0.output_slots[0] &&
+            b1.flags == static_cast<uint32_t>(RmsNormWeightMode::ONE_PLUS)) {
+            const uint32_t next_cmd = static_cast<uint32_t>(i + 1u);
+            for (uint32_t s = 0; s < 3u; ++s) {
+                extend_lifetime(b0.input_slots[s], next_cmd);
+            }
+        }
+        if (b0.kernel_id == KernelId::MOE_COMBINE && b1.kernel_id == KernelId::HYPER_APPLY &&
+            b0.input_count == 3u && b0.output_count == 1u &&
+            b1.input_count == 3u && b1.output_count == 1u &&
+            b1.input_slots[1] == b0.output_slots[0]) {
+            uint32_t end_cmd = static_cast<uint32_t>(i + 1u);
+            if (i + 2u < c.plan->dispatches.size()) {
+                const auto& b2 = c.plan->dispatches[i + 2u];
+                if (b2.kernel_id == KernelId::RMS_NORM &&
+                    b2.input_count == 1u && b2.output_count == 1u &&
+                    b2.input_slots[0] == b1.output_slots[0] &&
+                    b2.flags == static_cast<uint32_t>(RmsNormWeightMode::ONE_PLUS)) {
+                    end_cmd = static_cast<uint32_t>(i + 2u);
+                }
+            }
+            for (uint32_t s = 0; s < 3u; ++s) {
+                extend_lifetime(b0.input_slots[s], end_cmd);
+            }
+            if (i > 0u) {
+                const auto& bp = c.plan->dispatches[i - 1u];
+                if (bp.kernel_id == KernelId::SIGMOID &&
+                    bp.input_count == 1u && bp.output_count == 1u &&
+                    bp.output_slots[0] == b0.input_slots[2]) {
+                    extend_lifetime(bp.input_slots[0], end_cmd);
+                }
             }
         }
     }

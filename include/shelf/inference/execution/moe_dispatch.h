@@ -190,4 +190,14 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_gate(
     uint32_t gate_logits_row_stride,
     bool gate_bf16 = false);
 
+Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
+    const ::shelf::runtime::Program& program,
+    size_t comb_index,
+    size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream,
+    const void* gate_logits,
+    uint32_t gate_logits_row_stride,
+    bool gate_bf16 = false);
+
 }

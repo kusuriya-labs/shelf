@@ -89,6 +89,7 @@ struct HyperApplyRmsNormArgs {
     float eps = 1e-6f;
 };
 
+bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept;
 hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream);
 hipError_t launch_hyper_mix(const HyperMixArgs& args, hipStream_t stream);
 hipError_t launch_hyper_inject(const HyperInjectArgs& args, hipStream_t stream);

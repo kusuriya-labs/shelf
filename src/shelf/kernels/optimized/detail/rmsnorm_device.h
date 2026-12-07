@@ -64,35 +64,103 @@ __device__ __forceinline__ float rms_wave_reduce_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ void rms_accumulate_squares(RmsF32x4 x, double& sum0, double& sum1) {
-    const double d0 = static_cast<double>(x.x0);
-    const double d1 = static_cast<double>(x.x1);
-    const double d2 = static_cast<double>(x.x2);
-    const double d3 = static_cast<double>(x.x3);
-    sum0 += d0 * d0;
-    sum1 += d1 * d1;
-    sum0 += d2 * d2;
-    sum1 += d3 * d3;
+__device__ __forceinline__ float rms_wave_reduce_max(float v) {
+    v = fmaxf(v, __shfl_down(v, 16, 32));
+    v = fmaxf(v, __shfl_down(v, 8, 32));
+    v = fmaxf(v, __shfl_down(v, 4, 32));
+    v = fmaxf(v, __shfl_down(v, 2, 32));
+    v = fmaxf(v, __shfl_down(v, 1, 32));
+    return v;
 }
 
-__device__ __forceinline__ float rms_block_inverse(double sum, double* block_sums,
-                                                    uint32_t group_size, float eps) {
+__device__ __forceinline__ void rms_accumulate_squares(RmsF32x4 x, float& sum0, float& sum1) {
+    sum0 = __fmaf_rn(x.x0, x.x0, sum0);
+    sum1 = __fmaf_rn(x.x1, x.x1, sum1);
+    sum0 = __fmaf_rn(x.x2, x.x2, sum0);
+    sum1 = __fmaf_rn(x.x3, x.x3, sum1);
+}
+
+__device__ __forceinline__ float rms_block_reduce_sum(float sum, float* wave_sums) {
     const uint32_t tid = threadIdx.x;
-    block_sums[tid] = sum;
-    __syncthreads();
-
-    for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
-        if (tid < s) block_sums[tid] += block_sums[tid + s];
-        __syncthreads();
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t waves = (blockDim.x + 31u) >> 5u;
+    sum = rms_wave_reduce_sum(sum);
+    if (waves <= 1u) {
+        return __shfl(sum, 0, 32);
     }
-
-    if (tid == 0u) {
-        block_sums[0] =
-            rsqrt(block_sums[0] / static_cast<double>(group_size) + static_cast<double>(eps));
+    if (lane == 0u) wave_sums[wave] = sum;
+    __syncthreads();
+    if (wave == 0u) {
+        float total = lane < waves ? wave_sums[lane] : 0.0f;
+        total = rms_wave_reduce_sum(total);
+        if (lane == 0u) wave_sums[0] = total;
     }
     __syncthreads();
+    return wave_sums[0];
+}
 
-    return static_cast<float>(block_sums[0]);
+__device__ __forceinline__ float rms_block_reduce_max(float val, float* wave_sums) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t waves = (blockDim.x + 31u) >> 5u;
+    val = rms_wave_reduce_max(val);
+    if (waves <= 1u) {
+        return __shfl(val, 0, 32);
+    }
+    if (lane == 0u) wave_sums[wave] = val;
+    __syncthreads();
+    if (wave == 0u) {
+        float m = lane < waves ? wave_sums[lane] : 0.0f;
+        m = rms_wave_reduce_max(m);
+        if (lane == 0u) wave_sums[0] = m;
+    }
+    __syncthreads();
+    return wave_sums[0];
+}
+
+__device__ __forceinline__ float rms_block_inverse(float sum, float* wave_sums,
+                                                   uint32_t group_size, float eps) {
+    const float total = rms_block_reduce_sum(sum, wave_sums);
+    return rsqrtf(total / static_cast<float>(group_size) + eps);
+}
+
+template <typename LoadChunkFn>
+__device__ __forceinline__ float rms_block_inverse_safe(
+    float sum, float* wave_sums, uint32_t group_size, float eps, LoadChunkFn&& load_chunk) {
+    const float total = rms_block_reduce_sum(sum, wave_sums);
+    if (__builtin_expect(!isinf(total), 1)) {
+        return rsqrtf(total / static_cast<float>(group_size) + eps);
+    }
+    float local_max = 0.0f;
+    uint32_t chunk = 0u;
+    for (uint32_t base = threadIdx.x * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
+        const RmsF32x4 x = load_chunk(base, chunk);
+        local_max = fmaxf(local_max, fabsf(x.x0));
+        local_max = fmaxf(local_max, fabsf(x.x1));
+        local_max = fmaxf(local_max, fabsf(x.x2));
+        local_max = fmaxf(local_max, fabsf(x.x3));
+    }
+    const float max_abs = rms_block_reduce_max(local_max, wave_sums);
+    if (!isfinite(max_abs) || max_abs <= 0.0f) {
+        return rsqrtf(total / static_cast<float>(group_size) + eps);
+    }
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    chunk = 0u;
+    for (uint32_t base = threadIdx.x * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
+        const RmsF32x4 x = load_chunk(base, chunk);
+        RmsF32x4 xs;
+        xs.x0 = x.x0 / max_abs;
+        xs.x1 = x.x1 / max_abs;
+        xs.x2 = x.x2 / max_abs;
+        xs.x3 = x.x3 / max_abs;
+        rms_accumulate_squares(xs, s0, s1);
+    }
+    const float scaled_total = rms_block_reduce_sum(s0 + s1, wave_sums);
+    const float scaled_eps = (eps / max_abs) / max_abs;
+    return rsqrtf(scaled_total / static_cast<float>(group_size) + scaled_eps) / max_abs;
 }
 
 using ::shelf::kernel::RmsNormDataType;
@@ -110,17 +178,41 @@ __device__ __forceinline__ void rmsnorm_row_body(
     const uint32_t g0 = gi * group_size;
     const size_t in_off = static_cast<size_t>(row) * input_row_stride + g0;
     const size_t out_off = static_cast<size_t>(row) * output_row_stride + g0;
-    const bool aligned = static_cast<uint32_t>(in_off & 3u) == 0u;
 
-    __shared__ double block_sums[256];
+    const uintptr_t in_addr = InT == RmsNormDataType::BF16
+        ? reinterpret_cast<uintptr_t>(reinterpret_cast<const bf16*>(input) + in_off)
+        : reinterpret_cast<uintptr_t>(reinterpret_cast<const float*>(input) + in_off);
+    const uintptr_t out_addr = OutT == RmsNormDataType::BF16
+        ? reinterpret_cast<uintptr_t>(reinterpret_cast<bf16*>(output) + out_off)
+        : reinterpret_cast<uintptr_t>(reinterpret_cast<float*>(output) + out_off);
+    const bool in_aligned = InT == RmsNormDataType::BF16
+        ? ((in_addr & 7u) == 0u)
+        : ((in_addr & 15u) == 0u);
+    const bool out_aligned = OutT == RmsNormDataType::BF16
+        ? ((out_addr & 7u) == 0u)
+        : ((out_addr & 15u) == 0u);
 
-    double sum0 = 0.0;
-    double sum1 = 0.0;
+    bool wt_aligned = false;
+    if constexpr (WLayout != RmsNormWeightLayout::NONE) {
+        const uint32_t w0 = (WLayout == RmsNormWeightLayout::PER_FEATURE) ? g0 : 0u;
+        const uintptr_t wt_addr = Wt == RmsNormDataType::BF16
+            ? reinterpret_cast<uintptr_t>(reinterpret_cast<const bf16*>(weight) + w0)
+            : reinterpret_cast<uintptr_t>(reinterpret_cast<const float*>(weight) + w0);
+        wt_aligned = Wt == RmsNormDataType::BF16
+            ? ((wt_addr & 7u) == 0u)
+            : ((wt_addr & 15u) == 0u);
+    }
 
-    for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u) {
+    __shared__ float wave_sums[8];
+    RmsF32x4 c0{};
+    RmsF32x4 c1{};
+    RmsF32x4 c2{};
+    RmsF32x4 c3{};
+
+    auto load_input_chunk = [&](uint32_t base) -> RmsF32x4 {
         const bool full = (base + 4u <= group_size);
         RmsF32x4 x;
-        if (full && aligned) {
+        if (full && in_aligned) {
             if constexpr (InT == RmsNormDataType::BF16) {
                 x = rms_load_bf16_x4(reinterpret_cast<const bf16*>(input) + in_off + base);
             } else {
@@ -140,24 +232,42 @@ __device__ __forceinline__ void rmsnorm_row_body(
                     ? __bfloat162float(reinterpret_cast<const bf16*>(input)[in_off + base + 3u])
                     : reinterpret_cast<const float*>(input)[in_off + base + 3u]) : 0.0f;
         }
+        return x;
+    };
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    uint32_t chunk = 0u;
+
+    for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
+        const RmsF32x4 x = load_input_chunk(base);
+        if (chunk == 0u) c0 = x;
+        else if (chunk == 1u) c1 = x;
+        else if (chunk == 2u) c2 = x;
+        else if (chunk == 3u) c3 = x;
         rms_accumulate_squares(x, sum0, sum1);
     }
 
-    const float inv = rms_block_inverse(sum0 + sum1, block_sums, group_size, eps);
+    const float inv = rms_block_inverse_safe(
+        sum0 + sum1, wave_sums, group_size, eps,
+        [&](uint32_t base, uint32_t) -> RmsF32x4 { return load_input_chunk(base); });
 
-    for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u) {
+    chunk = 0u;
+    for (uint32_t base = tid * 4u; base < group_size; base += blockDim.x * 4u, ++chunk) {
         const bool full = (base + 4u <= group_size);
-        if (!full && base + 3u >= group_size) {
+        RmsF32x4 x;
+        if (chunk == 0u) x = c0;
+        else if (chunk == 1u) x = c1;
+        else if (chunk == 2u) x = c2;
+        else if (chunk == 3u) x = c3;
+        else x = load_input_chunk(base);
+
+        if (!full) {
+            const float xv[4] = {x.x0, x.x1, x.x2, x.x3};
             for (uint32_t j = 0u; j < 4u; ++j) {
                 const uint32_t h = base + j;
                 if (h >= group_size) break;
-                float xv;
-                if constexpr (InT == RmsNormDataType::BF16) {
-                    xv = __bfloat162float(reinterpret_cast<const bf16*>(input)[in_off + h]);
-                } else {
-                    xv = reinterpret_cast<const float*>(input)[in_off + h];
-                }
-                float y = xv * inv;
+                float y = xv[j] * inv;
                 if constexpr (InT == RmsNormDataType::F32) {
                     y = rms_round_to_bf16_f32(y);
                 }
@@ -185,28 +295,6 @@ __device__ __forceinline__ void rmsnorm_row_body(
             continue;
         }
 
-        RmsF32x4 x;
-        if (aligned) {
-            if constexpr (InT == RmsNormDataType::BF16) {
-                x = rms_load_bf16_x4(reinterpret_cast<const bf16*>(input) + in_off + base);
-            } else {
-                x = rms_load_f32_x4(reinterpret_cast<const float*>(input) + in_off + base);
-            }
-        } else {
-            x.x0 = (InT == RmsNormDataType::BF16
-                    ? __bfloat162float(reinterpret_cast<const bf16*>(input)[in_off + base + 0u])
-                    : reinterpret_cast<const float*>(input)[in_off + base + 0u]);
-            x.x1 = (InT == RmsNormDataType::BF16
-                    ? __bfloat162float(reinterpret_cast<const bf16*>(input)[in_off + base + 1u])
-                    : reinterpret_cast<const float*>(input)[in_off + base + 1u]);
-            x.x2 = (InT == RmsNormDataType::BF16
-                    ? __bfloat162float(reinterpret_cast<const bf16*>(input)[in_off + base + 2u])
-                    : reinterpret_cast<const float*>(input)[in_off + base + 2u]);
-            x.x3 = (InT == RmsNormDataType::BF16
-                    ? __bfloat162float(reinterpret_cast<const bf16*>(input)[in_off + base + 3u])
-                    : reinterpret_cast<const float*>(input)[in_off + base + 3u]);
-        }
-
         RmsF32x4 y;
         y.x0 = x.x0 * inv;
         y.x1 = x.x1 * inv;
@@ -221,9 +309,16 @@ __device__ __forceinline__ void rmsnorm_row_body(
         }
 
         if constexpr (WLayout != RmsNormWeightLayout::NONE) {
+            const uint32_t wbase =
+                (WLayout == RmsNormWeightLayout::PER_FEATURE) ? (g0 + base) : base;
             RmsF32x4 w;
-            if constexpr (WLayout == RmsNormWeightLayout::PER_FEATURE) {
-                const uint32_t wbase = g0 + base;
+            if (wt_aligned) {
+                if constexpr (Wt == RmsNormDataType::BF16) {
+                    w = rms_load_bf16_x4(reinterpret_cast<const bf16*>(weight) + wbase);
+                } else {
+                    w = rms_load_f32_x4(reinterpret_cast<const float*>(weight) + wbase);
+                }
+            } else {
                 if constexpr (Wt == RmsNormDataType::BF16) {
                     const bf16* wp = reinterpret_cast<const bf16*>(weight);
                     w.x0 = __bfloat162float(wp[wbase + 0u]);
@@ -236,20 +331,6 @@ __device__ __forceinline__ void rmsnorm_row_body(
                     w.x1 = wp[wbase + 1u];
                     w.x2 = wp[wbase + 2u];
                     w.x3 = wp[wbase + 3u];
-                }
-            } else {
-                if constexpr (Wt == RmsNormDataType::BF16) {
-                    const bf16* wp = reinterpret_cast<const bf16*>(weight);
-                    w.x0 = __bfloat162float(wp[base + 0u]);
-                    w.x1 = __bfloat162float(wp[base + 1u]);
-                    w.x2 = __bfloat162float(wp[base + 2u]);
-                    w.x3 = __bfloat162float(wp[base + 3u]);
-                } else {
-                    const float* wp = reinterpret_cast<const float*>(weight);
-                    w.x0 = wp[base + 0u];
-                    w.x1 = wp[base + 1u];
-                    w.x2 = wp[base + 2u];
-                    w.x3 = wp[base + 3u];
                 }
             }
             if constexpr (WMode == RmsNormWeightMode::ONE_PLUS) {
@@ -265,7 +346,7 @@ __device__ __forceinline__ void rmsnorm_row_body(
             }
         }
 
-        if (aligned) {
+        if (out_aligned) {
             if constexpr (OutT == RmsNormDataType::BF16) {
                 rms_store_bf16_x4(reinterpret_cast<bf16*>(output) + out_off + base, y);
             } else {
@@ -289,4 +370,4 @@ __device__ __forceinline__ void rmsnorm_row_body(
     }
 }
 
-}  // namespace shelf::kernel::detail
+}

@@ -24,8 +24,14 @@ __device__ __forceinline__ shelf::bf16_t bf16_store(float value) {
         __float2bfloat16(value)))};
 }
 
-// Sigmoid is fused into the stream reduction so the [rows, hc * hidden] gate buffer is
-// written once and read once.
+__device__ __forceinline__ float hc_bits_load(uint32_t bits) {
+    return __uint_as_float(bits << 16u);
+}
+
+__device__ __forceinline__ uint32_t hc_bits_store(float value) {
+    return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(value)));
+}
+
 __global__ __launch_bounds__(kBlock) void hyper_mix_kernel(HyperMixArgs args) {
     const uint32_t row = blockIdx.x;
     const shelf::bf16_t* gate = static_cast<const shelf::bf16_t*>(args.gate) +
@@ -43,6 +49,47 @@ __global__ __launch_bounds__(kBlock) void hyper_mix_kernel(HyperMixArgs args) {
             acc += g * bf16_load(normed + offset);
         }
         output[i] = bf16_store(acc / static_cast<float>(args.hc));
+    }
+}
+
+__global__ __launch_bounds__(kBlock) void hyper_mix_vec8_kernel(HyperMixArgs args) {
+    const uint32_t row = blockIdx.x;
+    const shelf::bf16_t* gate = static_cast<const shelf::bf16_t*>(args.gate) +
+                                static_cast<std::uint64_t>(row) * args.gate_stride;
+    const shelf::bf16_t* normed = static_cast<const shelf::bf16_t*>(args.normed) +
+                                  static_cast<std::uint64_t>(row) * args.normed_stride;
+    shelf::bf16_t* output = static_cast<shelf::bf16_t*>(args.output) +
+                            static_cast<std::uint64_t>(row) * args.output_stride;
+    const uint32_t chunks = args.hidden >> 3u;
+    const float inv_hc = 1.0f / static_cast<float>(args.hc);
+    for (uint32_t chunk = threadIdx.x; chunk < chunks; chunk += blockDim.x) {
+        const uint32_t base = chunk << 3u;
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t h = 0u; h < args.hc; ++h) {
+            const uint32_t offset = h * args.hidden + base;
+            const uint4 gv = *reinterpret_cast<const uint4*>(gate + offset);
+            const uint4 nv = *reinterpret_cast<const uint4*>(normed + offset);
+            const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
+            const uint32_t nw[4] = {nv.x, nv.y, nv.z, nv.w};
+            #pragma unroll
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                float g0 = hc_bits_load(gw[p] & 0xFFFFu);
+                float g1 = hc_bits_load(gw[p] >> 16u);
+                if (args.sigmoid_gate != 0u) {
+                    g0 = 1.0f / (1.0f + __expf(-g0));
+                    g1 = 1.0f / (1.0f + __expf(-g1));
+                }
+                acc[2u * p + 0u] = __fmaf_rn(g0, hc_bits_load(nw[p] & 0xFFFFu), acc[2u * p + 0u]);
+                acc[2u * p + 1u] = __fmaf_rn(g1, hc_bits_load(nw[p] >> 16u), acc[2u * p + 1u]);
+            }
+        }
+        uint32_t ow[4];
+        #pragma unroll
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            ow[p] = hc_bits_store(acc[2u * p + 0u] * inv_hc) |
+                    (hc_bits_store(acc[2u * p + 1u] * inv_hc) << 16u);
+        }
+        *reinterpret_cast<uint4*>(output + base) = uint4{ow[0], ow[1], ow[2], ow[3]};
     }
 }
 
@@ -117,8 +164,6 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_kernel(HyperUpMixA
     out[i] = bf16_store(total / static_cast<float>(args.hc));
 }
 
-// Decode-sized row batches: one warp keeps every row of the tile for one hidden index,
-// so the [hc, hidden, k] up weight is loaded once for all rows instead of once per row.
 template <uint32_t kRowsTile, bool kInt8W32>
 __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
     HyperUpMixArgs args) {
@@ -181,7 +226,170 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
     }
 }
 
-// Scale(1/hc) -> Sigmoid -> Scale(2) in one pass.
+using short8_t = short __attribute__((ext_vector_type(8)));
+using float8_t = float __attribute__((ext_vector_type(8)));
+
+template <uint32_t kHc, uint32_t kRowsTile>
+__global__ __launch_bounds__((kRowsTile / 16u) * 32u, 2) void hyper_up_mix_wide_kernel(
+    HyperUpMixArgs args) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr uint32_t kCh = 16u;
+    constexpr uint32_t kNt = kHc * kCh;
+    constexpr uint32_t kKt = 32u;
+    constexpr uint32_t kPitch = 40u;
+    constexpr uint32_t kWaves = kRowsTile / 16u;
+    constexpr uint32_t kThreads = kWaves * 32u;
+    constexpr uint32_t kKV = kKt / 8u;
+    constexpr uint32_t kRS = kThreads / kKV;
+    constexpr uint32_t kAV = kRowsTile / kRS;
+    constexpr uint32_t kBV = kNt / kRS;
+    constexpr uint32_t kNV = (kRowsTile * kHc * (kCh / 8u)) / kThreads;
+    constexpr uint32_t kGemmShorts = (kRowsTile + kNt) * kPitch;
+    constexpr uint32_t kNormShorts = kRowsTile * kHc * kCh;
+    constexpr uint32_t kSmemShorts = kGemmShorts > kNormShorts ? kGemmShorts : kNormShorts;
+
+    static_assert(kWaves * 16u == kRowsTile);
+    static_assert(kRowsTile % kRS == 0u && kNt % kRS == 0u);
+    static_assert((kRowsTile * kHc * (kCh / 8u)) % kThreads == 0u);
+
+    alignas(16) __shared__ uint16_t smem[kSmemShorts];
+    uint16_t* const sA = smem;
+    uint16_t* const sB = smem + kRowsTile * kPitch;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t r0 = blockIdx.y * kRowsTile;
+    const uint32_t i0 = blockIdx.x * kCh;
+    if (r0 >= args.rows || i0 >= args.hidden) return;
+
+    const shelf::bf16_t* input_base = static_cast<const shelf::bf16_t*>(args.input);
+    const shelf::bf16_t* up_base = static_cast<const shelf::bf16_t*>(args.up_weight);
+    const shelf::bf16_t* normed_base = static_cast<const shelf::bf16_t*>(args.normed);
+    shelf::bf16_t* out_base = static_cast<shelf::bf16_t*>(args.output);
+
+    const uint32_t k8a = (tid % kKV) * 8u;
+    const uint32_t tr = tid / kKV;
+
+    uint4 pa[kAV];
+    uint4 pb[kBV];
+    auto fetch = [&](uint32_t k0) {
+        const uint32_t kk = k0 + k8a;
+        const bool in = (kk + 8u <= args.k);
+        #pragma unroll
+        for (uint32_t i = 0u; i < kAV; ++i) {
+            uint32_t r = r0 + tr + i * kRS;
+            if (r >= args.rows) r = args.rows - 1u;
+            pa[i] = in ? *reinterpret_cast<const uint4*>(
+                             input_base + static_cast<uint64_t>(r) * args.input_stride + kk)
+                       : make_uint4(0u, 0u, 0u, 0u);
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < kBV; ++i) {
+            const uint32_t tt = tr + i * kRS;
+            const uint32_t c = tt >> 4u;
+            const uint32_t ch = tt & 15u;
+            const uint64_t j = static_cast<uint64_t>(c) * args.hidden + i0 + ch;
+            pb[i] = in ? *reinterpret_cast<const uint4*>(up_base + j * args.k + kk)
+                       : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    float8_t acc[kHc];
+    #pragma unroll
+    for (uint32_t c = 0u; c < kHc; ++c) {
+        acc[c] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const uint32_t lane_lo = lane & 15u;
+    const uint32_t k_half = lane >> 4u;
+    const uint32_t a_row = wave * 16u + lane_lo;
+
+    fetch(0u);
+    for (uint32_t k0 = 0u; k0 < args.k; k0 += kKt) {
+        if (k0 > 0u) __syncthreads();
+        #pragma unroll
+        for (uint32_t i = 0u; i < kAV; ++i) {
+            *reinterpret_cast<uint4*>(&sA[(tr + i * kRS) * kPitch + k8a]) = pa[i];
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < kBV; ++i) {
+            *reinterpret_cast<uint4*>(&sB[(tr + i * kRS) * kPitch + k8a]) = pb[i];
+        }
+        __syncthreads();
+        if (k0 + kKt < args.k) fetch(k0 + kKt);
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < kKt / 16u; ++ks) {
+            const uint32_t k_off = ks * 16u + k_half * 8u;
+            const short8_t af = __builtin_bit_cast(
+                short8_t, *reinterpret_cast<const uint4*>(&sA[a_row * kPitch + k_off]));
+            #pragma unroll
+            for (uint32_t c = 0u; c < kHc; ++c) {
+                const uint32_t b_row = c * 16u + lane_lo;
+                const short8_t bf = __builtin_bit_cast(
+                    short8_t, *reinterpret_cast<const uint4*>(&sB[b_row * kPitch + k_off]));
+                acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, acc[c]);
+            }
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < kNV; ++i) {
+        const uint32_t idx = tid + i * kThreads;
+        const uint32_t rl = idx / (kHc * 2u);
+        const uint32_t rem = idx % (kHc * 2u);
+        const uint32_t c = rem >> 1u;
+        const uint32_t i8 = (rem & 1u) * 8u;
+        const uint32_t r = r0 + rl;
+        uint4 nv = make_uint4(0u, 0u, 0u, 0u);
+        if (r < args.rows) {
+            nv = *reinterpret_cast<const uint4*>(
+                normed_base + static_cast<uint64_t>(r) * args.normed_stride +
+                static_cast<uint64_t>(c) * args.hidden + i0 + i8);
+        }
+        *reinterpret_cast<uint4*>(&smem[(rl * kHc + c) * kCh + i8]) = nv;
+    }
+    __syncthreads();
+
+    const float inv_hc = 1.0f / static_cast<float>(kHc);
+    const uint32_t e0 = 8u * (lane >> 4u);
+    const uint32_t nn = lane & 15u;
+    uint16_t out_vals[8];
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t rl = wave * 16u + e0 + e;
+        float total = 0.0f;
+        #pragma unroll
+        for (uint32_t c = 0u; c < kHc; ++c) {
+            const float g = bf16_round_f32(acc[c][e]);
+            const float gate = (args.sigmoid_gate != 0u) ? (1.0f / (1.0f + __expf(-g))) : g;
+            const float nv = hc_bits_load(static_cast<uint32_t>(smem[(rl * kHc + c) * kCh + nn]));
+            total = __fmaf_rn(gate, nv, total);
+        }
+        out_vals[e] = static_cast<uint16_t>(hc_bits_store(total * inv_hc));
+    }
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t rl = wave * 16u + e0 + e;
+        smem[rl * kCh + nn] = out_vals[e];
+    }
+    __syncthreads();
+
+    const uint32_t out_rl = tid >> 1u;
+    const uint32_t out_i8 = (tid & 1u) * 8u;
+    const uint32_t out_r = r0 + out_rl;
+    if (out_r < args.rows) {
+        *reinterpret_cast<uint4*>(
+            out_base + static_cast<uint64_t>(out_r) * args.output_stride + i0 + out_i8) =
+            *reinterpret_cast<const uint4*>(&smem[out_rl * kCh + out_i8]);
+    }
+#else
+    (void)args;
+#endif
+}
+
 __global__ __launch_bounds__(kBlock) void hyper_inject_kernel(HyperInjectArgs args) {
     const uint32_t row = blockIdx.x;
     const shelf::bf16_t* input = static_cast<const shelf::bf16_t*>(args.input) +
@@ -212,14 +420,6 @@ __global__ __launch_bounds__(kBlock) void hyper_apply_kernel(HyperApplyArgs args
                             bf16_load(y + i) * bf16_load(injection + h);
         output[index] = bf16_store(value);
     }
-}
-
-__device__ __forceinline__ float hc_bits_load(uint32_t bits) {
-    return __uint_as_float(bits << 16u);
-}
-
-__device__ __forceinline__ uint32_t hc_bits_store(float value) {
-    return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(value)));
 }
 
 __global__ __launch_bounds__(kBlock) void hyper_apply_vec_kernel(HyperApplyArgs args) {
@@ -269,7 +469,6 @@ __device__ __forceinline__ detail::RmsF32x4 load_bf16_x4_scalar(const detail::bf
 template <uint32_t kBlockThreads>
 __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
     HyperApplyRmsNormArgs args) {
-    constexpr uint32_t kMaxCachedChunks = 4u;
     const uint32_t work = blockIdx.x;
     const uint32_t row = work / args.hc;
     const uint32_t h = work - row * args.hc;
@@ -296,10 +495,13 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
 
     const float gate = __bfloat162float(*inj_ptr);
 
-    __shared__ double block_sums[kBlockThreads];
-    detail::RmsF32x4 cached[kMaxCachedChunks];
-    double sum0 = 0.0;
-    double sum1 = 0.0;
+    __shared__ float wave_sums[8];
+    detail::RmsF32x4 c0{};
+    detail::RmsF32x4 c1{};
+    detail::RmsF32x4 c2{};
+    detail::RmsF32x4 c3{};
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
     uint32_t chunk = 0u;
 
     for (uint32_t base = tid * 4u; base < args.hidden; base += kBlockThreads * 4u, ++chunk) {
@@ -355,18 +557,33 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
             x.x2 = base + 2u < args.hidden ? __bfloat162float(b2) : 0.0f;
             x.x3 = base + 3u < args.hidden ? __bfloat162float(b3) : 0.0f;
         }
-        if (chunk < kMaxCachedChunks) cached[chunk] = x;
+        if (chunk == 0u) c0 = x;
+        else if (chunk == 1u) c1 = x;
+        else if (chunk == 2u) c2 = x;
+        else if (chunk == 3u) c3 = x;
         detail::rms_accumulate_squares(x, sum0, sum1);
     }
 
-    const float inv = detail::rms_block_inverse(sum0 + sum1, block_sums, args.hidden, args.eps);
+    const float inv = detail::rms_block_inverse_safe(
+        sum0 + sum1, wave_sums, args.hidden, args.eps,
+        [&](uint32_t base, uint32_t) -> detail::RmsF32x4 {
+            const bool full = (base + 4u <= args.hidden);
+            if (full && apply_aligned) return detail::rms_load_bf16_x4(apply_ptr + base);
+            return load_bf16_x4_scalar(apply_ptr + base, full ? 4u : (args.hidden - base));
+        });
     chunk = 0u;
 
     for (uint32_t base = tid * 4u; base < args.hidden; base += kBlockThreads * 4u, ++chunk) {
         const bool full = (base + 4u <= args.hidden);
         detail::RmsF32x4 x;
-        if (chunk < kMaxCachedChunks) {
-            x = cached[chunk];
+        if (chunk == 0u) {
+            x = c0;
+        } else if (chunk == 1u) {
+            x = c1;
+        } else if (chunk == 2u) {
+            x = c2;
+        } else if (chunk == 3u) {
+            x = c3;
         } else if (full && apply_aligned) {
             x = detail::rms_load_bf16_x4(apply_ptr + base);
         } else {
@@ -413,6 +630,24 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
 
 }  // namespace
 
+bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept {
+    if (args.up_is_int8_w32 != 0u) return false;
+    if (args.hc != 4u) return false;
+    if (args.rows <= 16u || args.hidden == 0u || args.k == 0u) return false;
+    if ((args.hidden & 15u) != 0u || (args.k & 15u) != 0u) return false;
+    if ((args.input_stride & 7u) != 0u || (args.normed_stride & 7u) != 0u ||
+        (args.output_stride & 7u) != 0u) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(args.up_weight) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(args.input) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(args.normed) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(args.output) & 15u) != 0u) {
+        return false;
+    }
+    return true;
+}
+
 hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
     if (args.up_weight == nullptr || args.input == nullptr || args.normed == nullptr ||
         args.output == nullptr) {
@@ -429,6 +664,23 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
     const bool is_int8_w32 = args.up_is_int8_w32 != 0u;
     if (is_int8_w32 && (args.up_scales == nullptr || (args.k % 32u) != 0u)) {
         return hipErrorInvalidValue;
+    }
+    static const bool wide_enabled = [] {
+        const char* e = std::getenv("SHELF_DISABLE_HYPER_UP_MIX_WIDE");
+        return e == nullptr || e[0] == '\0' || e[0] == '0';
+    }();
+    if (wide_enabled && hyper_up_mix_wide_eligible(args)) {
+        constexpr uint32_t kCh = 16u;
+        if (args.rows <= 64u) {
+            constexpr uint32_t kTile = 64u;
+            const dim3 grid(args.hidden / kCh, (args.rows + kTile - 1u) / kTile);
+            hyper_up_mix_wide_kernel<4u, kTile><<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+        } else {
+            constexpr uint32_t kTile = 128u;
+            const dim3 grid(args.hidden / kCh, (args.rows + kTile - 1u) / kTile);
+            hyper_up_mix_wide_kernel<4u, kTile><<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+        }
+        return hipGetLastError();
     }
     static const bool rows_tile_enabled = [] {
         const char* e = std::getenv("SHELF_HYPER_UP_MIX_ROWS");
@@ -464,7 +716,17 @@ hipError_t launch_hyper_mix(const HyperMixArgs& args, hipStream_t stream) {
         args.output_stride < args.hidden) {
         return hipErrorInvalidValue;
     }
-    hyper_mix_kernel<<<args.rows, kBlock, 0, stream>>>(args);
+    const bool vec_ok =
+        (args.hidden & 7u) == 0u && (args.gate_stride & 7u) == 0u &&
+        (args.normed_stride & 7u) == 0u && (args.output_stride & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(args.gate) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(args.normed) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(args.output) & 15u) == 0u;
+    if (vec_ok) {
+        hyper_mix_vec8_kernel<<<args.rows, kBlock, 0, stream>>>(args);
+    } else {
+        hyper_mix_kernel<<<args.rows, kBlock, 0, stream>>>(args);
+    }
     return hipGetLastError();
 }
 

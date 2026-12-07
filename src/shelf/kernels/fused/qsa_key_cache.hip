@@ -196,42 +196,49 @@ __global__ __launch_bounds__(kQsaHeadDim) void qsa_decode_prep_kernel(
     const uint32_t lane = threadIdx.x;
     const bf16_t* x =
         prep.query + static_cast<std::size_t>(row) * prep.query_stride + head * kQsaHeadDim;
-    __shared__ double block_sums[32];
     __shared__ float normed[kQsaHeadDim];
-    float x0 = 0.0f;
-    float x1 = 0.0f;
-    float x2 = 0.0f;
-    float x3 = 0.0f;
     if (lane < 32u) {
         const uint32_t base = lane * 4u;
-        x0 = bf16_value(x + base);
-        x1 = bf16_value(x + base + 1u);
-        x2 = bf16_value(x + base + 2u);
-        x3 = bf16_value(x + base + 3u);
-        const double d0 = static_cast<double>(x0);
-        const double d1 = static_cast<double>(x1);
-        const double d2 = static_cast<double>(x2);
-        const double d3 = static_cast<double>(x3);
-        double sum0 = d0 * d0;
-        double sum1 = d1 * d1;
-        sum0 += d2 * d2;
-        sum1 += d3 * d3;
-        block_sums[lane] = sum0 + sum1;
-    }
-    __syncthreads();
-    for (uint32_t s = 16u; s > 0u; s >>= 1u) {
-        if (lane < s) block_sums[lane] += block_sums[lane + s];
-        __syncthreads();
-    }
-    if (lane == 0u) {
-        block_sums[0] = static_cast<double>(
-            rsqrt(block_sums[0] / static_cast<double>(kQsaHeadDim) +
-                  static_cast<double>(prep.query_eps)));
-    }
-    __syncthreads();
-    if (lane < 32u) {
-        const float inv = static_cast<float>(block_sums[0]);
-        const uint32_t base = lane * 4u;
+        const float x0 = bf16_value(x + base);
+        const float x1 = bf16_value(x + base + 1u);
+        const float x2 = bf16_value(x + base + 2u);
+        const float x3 = bf16_value(x + base + 3u);
+        float sum0 = x0 * x0;
+        float sum1 = x1 * x1;
+        sum0 = __fmaf_rn(x2, x2, sum0);
+        sum1 = __fmaf_rn(x3, x3, sum1);
+        float sum = sum0 + sum1;
+        sum += __shfl_down(sum, 16, 32);
+        sum += __shfl_down(sum, 8, 32);
+        sum += __shfl_down(sum, 4, 32);
+        sum += __shfl_down(sum, 2, 32);
+        sum += __shfl_down(sum, 1, 32);
+        const float total = __shfl(sum, 0, 32);
+        float inv = rsqrtf(total / static_cast<float>(kQsaHeadDim) + prep.query_eps);
+        if (__builtin_expect(isinf(total), 0)) {
+            float m = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+            m = fmaxf(m, __shfl_down(m, 16, 32));
+            m = fmaxf(m, __shfl_down(m, 8, 32));
+            m = fmaxf(m, __shfl_down(m, 4, 32));
+            m = fmaxf(m, __shfl_down(m, 2, 32));
+            m = fmaxf(m, __shfl_down(m, 1, 32));
+            const float max_abs = __shfl(m, 0, 32);
+            if (isfinite(max_abs) && max_abs > 0.0f) {
+                const float s0 = x0 / max_abs;
+                const float s1 = x1 / max_abs;
+                const float s2 = x2 / max_abs;
+                const float s3 = x3 / max_abs;
+                float ss = __fmaf_rn(s2, s2, s0 * s0) + __fmaf_rn(s3, s3, s1 * s1);
+                ss += __shfl_down(ss, 16, 32);
+                ss += __shfl_down(ss, 8, 32);
+                ss += __shfl_down(ss, 4, 32);
+                ss += __shfl_down(ss, 2, 32);
+                ss += __shfl_down(ss, 1, 32);
+                const float stotal = __shfl(ss, 0, 32);
+                const float seps = (prep.query_eps / max_abs) / max_abs;
+                inv = rsqrtf(stotal / static_cast<float>(kQsaHeadDim) + seps) / max_abs;
+            }
+        }
         const float vals[4] = {x0, x1, x2, x3};
         for (uint32_t j = 0u; j < 4u; ++j) {
             const bf16_t rounded = bf16_from(

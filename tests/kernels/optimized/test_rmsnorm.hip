@@ -460,6 +460,63 @@ int main() {
         check(ok, per_feature ? "offset RMSNorm per-feature" : "offset RMSNorm per-head");
     }
 
+    {
+        auto run_overflow_case = [&](bool in_f32, uint32_t rows, uint32_t F, uint32_t G,
+                                     double scale, const char* label) {
+            Config cfg{in_f32, in_f32, L::PER_GROUP, M::ONE_PLUS, G};
+            std::vector<double> in_vals(static_cast<size_t>(rows) * F);
+            for (uint32_t m = 0; m < rows; ++m) {
+                for (uint32_t c = 0; c < F; ++c) {
+                    const double s = ((c & 1u) == 0u) ? 1.0 : -0.5;
+                    in_vals[static_cast<size_t>(m) * F + c] =
+                        s * scale * (1.0 + 0.125 * static_cast<double>((m + c) % 5u));
+                }
+            }
+            std::vector<double> wt_vals(G);
+            for (uint32_t i = 0; i < G; ++i) {
+                wt_vals[i] = ((static_cast<int>(i % 9u) - 4) * 0.05);
+            }
+            std::vector<double> want;
+            cpu_ref(cfg, in_vals, wt_vals, rows, F, G, F, F, 1e-6, want);
+            UploadResult up{};
+            if (!upload(arena, cfg, in_vals, F, wt_vals, rows, F, up, false)) {
+                check(false, label);
+                return;
+            }
+            const auto in_t = in_f32 ? shelf::kernel::RmsNormDataType::F32
+                                     : shelf::kernel::RmsNormDataType::BF16;
+            hipError_t h = shelf::kernel::launch_rmsnorm(
+                up.in_dev, in_t, up.wt_dev, shelf::kernel::RmsNormDataType::BF16,
+                cfg.layout, cfg.mode, up.out_dev, in_t, rows, F, G, F, F, 1e-6f, stream);
+            bool ok = (h == hipSuccess) && (hipStreamSynchronize(stream) == hipSuccess);
+            double max_abs = 0.0;
+            if (ok && in_f32) {
+                std::vector<float> got(want.size());
+                ok = hipMemcpy(got.data(), up.out_dev, got.size() * 4u, hipMemcpyDeviceToHost) ==
+                     hipSuccess;
+                for (size_t i = 0; ok && i < got.size(); ++i) {
+                    if (std::isnan(got[i]) || std::isinf(got[i])) ok = false;
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[i]) - want[i]));
+                }
+            } else if (ok) {
+                std::vector<uint16_t> got(want.size());
+                ok = hipMemcpy(got.data(), up.out_dev, got.size() * 2u, hipMemcpyDeviceToHost) ==
+                     hipSuccess;
+                for (size_t i = 0; ok && i < got.size(); ++i) {
+                    const float fv = f32_from_bf16(got[i]);
+                    if (std::isnan(fv) || std::isinf(fv)) ok = false;
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(fv) - want[i]));
+                }
+            }
+            std::printf("  [%s] max_abs=%.3g\n", label, max_abs);
+            check(ok && max_abs <= 2.5e-2, label);
+        };
+        run_overflow_case(false, 4u, 256u, 128u, 1.0e25, "overflow bf16 G=128 1e25");
+        run_overflow_case(false, 4u, 2048u, 2048u, 1.0e37, "overflow bf16 G=2048 1e37");
+        run_overflow_case(true, 4u, 512u, 128u, 1.0e25, "overflow f32 G=128 1e25");
+        run_overflow_case(true, 4u, 2048u, 2048u, 1.0e30, "overflow f32 G=2048 1e30");
+    }
+
     std::printf("\n=== %d passed, %d failed ===\n", passed, failed);
     return failed == 0 ? 0 : 1;
 }
