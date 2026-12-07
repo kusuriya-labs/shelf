@@ -470,7 +470,18 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         }
     }
     runtime::dflash2::DFlash2ExecutorConfig draft_config;
-    draft_config.coarse_head_bytes = impl.config_.dflash2_coarse_bytes;
+    const char* df_coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
+    if (!impl.config_.require_exact_logits && !tp_sharded && (df_coarse == nullptr || std::strcmp(df_coarse, "0") != 0)) {
+        draft_config.coarse_head_bytes = impl.config_.dflash2_coarse_bytes;
+        if (executor.head_screen_source != nullptr &&
+            executor.head_screen_mode != shelf::kernel::HeadScreenMode::Off) {
+            draft_config.shared_head_screen_codes = executor.head_screen_codes.data<void>();
+            draft_config.shared_head_screen_scales = executor.head_screen_scales.data<uint16_t>();
+            draft_config.shared_head_screen_source = executor.head_screen_source;
+            draft_config.shared_head_screen_mode = executor.head_screen_mode;
+            draft_config.shared_head_screen_hot = executor.head_screen_hot;
+        }
+    }
     draft_config.init_stream = stream;
     draft_config.max_prefill_feature_rows = impl.config_.dflash2_prefill_rows;
     draft_config.max_rows = static_cast<uint32_t>(dflash_config.block_size);

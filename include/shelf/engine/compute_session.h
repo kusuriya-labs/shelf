@@ -75,6 +75,7 @@ struct ComputeConfig {
     uint32_t max_concurrent_requests = 4;
     uint32_t prefill_decode_interval = 1;
     bool sampled_ids_only = false;
+    bool require_exact_logits = false;
     ArenaBudgetMode arena_mode = ArenaBudgetMode::Auto;
     std::size_t arena_bytes = 0;
     std::size_t draft_bytes = 0;

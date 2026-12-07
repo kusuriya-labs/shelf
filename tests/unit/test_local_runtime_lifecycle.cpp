@@ -115,6 +115,21 @@ int main() {
         }
     }
 
+    for (const std::size_t table_bytes : {1024u, 64u * 1024u * 1024u}) {
+        auto request = budget_request(64ull * 1024ull * 1024ull);
+        auto plan = rt::compile_local_plan(make_definition(), 4u);
+        if (!plan.ok()) return 1;
+        request.plan = plan.release();
+        request.plan.head_screen_bytes = table_bytes;
+        request.budget.optional_reserve_bytes = 256u;
+        auto prepared = rt::prepare_local_runtime(std::move(request));
+        if (!prepared.ok()) return 1;
+        const auto retained = table_bytes == 1024u ? table_bytes : 0u;
+        check(prepared.value().plan.head_screen_bytes == retained &&
+              prepared.value().budget.reserve.optional == 256u + retained,
+              "reserve the shared table only when the required KV fits");
+    }
+
     {
         auto single = compile_and_prepare(64ull * 1024ull * 1024ull);
         auto tp = compile_and_prepare(64ull * 1024ull * 1024ull,

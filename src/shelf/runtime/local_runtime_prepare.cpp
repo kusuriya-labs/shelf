@@ -23,7 +23,14 @@ Result<LocalRuntimePrepare> prepare_local_runtime(LocalRuntimePrepareRequest&& r
     MemoryPlanInputs budget = std::move(request.budget);
     budget.required_executor_bytes = prepared.plan.arena_bytes;
     budget.mtp_reserve_bytes = request.draft_runtime_mtp;
+    budget.optional_reserve_bytes += prepared.plan.head_screen_bytes;
     auto budget_result = plan_memory_budget(budget, request.topology);
+    if (!budget_result.ok() && budget_result.status().code() == Status::Code::insufficient_memory &&
+        prepared.plan.head_screen_bytes != 0u) {
+        budget.optional_reserve_bytes -= prepared.plan.head_screen_bytes;
+        prepared.plan.head_screen_bytes = 0u;
+        budget_result = plan_memory_budget(budget, request.topology);
+    }
     if (!budget_result.ok()) return budget_result.status();
     prepared.budget = budget_result.value();
 

@@ -2,7 +2,7 @@
 #include <shelf/runtime/ple_prefetch_worker.h>
 
 #include <shelf/core/gpu/scoped_device.h>
-#include <shelf/kernels/dflash2/coarse_head.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
@@ -19,13 +19,13 @@
 namespace shelf::runtime::mtp {
 
 bool mtp_coarse_head_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHELF_MTP_COARSE_HEAD");
-        if (value == nullptr || value[0] == '\0') return true;
-        return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
-               std::strcmp(value, "no") != 0;
-    }();
-    return enabled;
+    if (::shelf::kernel::default_head_screen_mode() == ::shelf::kernel::HeadScreenMode::Off) {
+        return false;
+    }
+    const char* value = std::getenv("SHELF_MTP_COARSE_HEAD");
+    if (value == nullptr || value[0] == '\0') return true;
+    return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+           std::strcmp(value, "no") != 0;
 }
 
 namespace {
@@ -49,18 +49,15 @@ bool mtp_fused_verify_enabled() {
     return enabled;
 }
 
-uint32_t mtp_coarse_head_keep() noexcept {
-    static const uint32_t keep = [] {
-        const char* value = std::getenv("SHELF_MTP_COARSE_HEAD_KEEP");
-        if (value == nullptr || value[0] == '\0') return 16u;
-        char* end = nullptr;
-        const unsigned long parsed = std::strtoul(value, &end, 10);
-        if (*value < '0' || *value > '9' || *end != '\0') return 16u;
-        return parsed > ::shelf::kernel::kDFlash2CoarseMaxBlocks
-            ? ::shelf::kernel::kDFlash2CoarseMaxBlocks
-            : static_cast<uint32_t>(parsed);
-    }();
-    return keep;
+uint32_t mtp_head_screen_hot() noexcept {
+    const char* value = std::getenv("SHELF_MTP_COARSE_HEAD_KEEP");
+    if (value == nullptr || value[0] == '\0') return ::shelf::kernel::default_head_screen_hot();
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (*value < '0' || *value > '9' || *end != '\0') return ::shelf::kernel::default_head_screen_hot();
+    return parsed > ::shelf::kernel::kHeadScreenMaxHot
+        ? ::shelf::kernel::kHeadScreenMaxHot
+        : static_cast<uint32_t>(parsed);
 }
 
 bool mtp_adaptive_k_enabled() noexcept {
@@ -743,7 +740,7 @@ Result<PendingBatch> submit_mtp_forward_tokens(
     options.use_verify_graph = compute_logits && rows <= 64u;
     options.mask_all_ones = all_ones;
     options.staging_slot = staging_slot & 1u;
-    options.allow_coarse_lm_head = compute_logits && drafter.sampling.temperature == 0.0f;
+    options.require_exact_logits = !compute_logits;
     return submit_batch(draft_executor(drafter), batch, stream, options);
 }
 
@@ -1103,90 +1100,13 @@ uint32_t target_gdn_key_heads(const Executor* target, uint32_t fallback) {
     return fallback;
 }
 
-void try_build_mtp_coarse_head(Executor& executor, const void* head_codes,
-                               const MtpDraftGeometry& geometry,
-                               uint32_t max_requests,
-                               gpu::GpuArena& arena,
-                               hipStream_t stream) {
-    if (!mtp_coarse_head_enabled() || executor.config.tp != nullptr || stream == nullptr) {
-        return;
-    }
-    const WeightSlot* lm_slot = nullptr;
-    for (const WeightSlot& slot : executor.host_weight_slots) {
-        if (slot.format == quantization::WeightFormat::Exl3Mul24 &&
-            slot.exl3_layout_flags == kExl3LayoutNone &&
-            !slot.vocab_sharded && slot.output_col_total == 0u &&
-            slot.rows == geometry.vocab_size && slot.cols == geometry.hidden_size &&
-            slot.k_padded == slot.cols &&
-            slot.payload.exl3.codes == head_codes &&
-            slot.payload.exl3.ka == 6u && !slot.payload.exl3.half_rate &&
-            !slot.payload.exl3.cpu_nmajor &&
-            slot.exl3_rate_blocks() == nullptr &&
-            (slot.rows % 128u) == 0u && (slot.cols % 128u) == 0u &&
-            slot.rows / 128u <= ::shelf::kernel::kDFlash2CoarseMaxBlocks) {
-            lm_slot = &slot;
-            break;
-        }
-    }
-    if (lm_slot == nullptr) return;
-    const uint32_t vocab = lm_slot->rows;
-    const uint32_t hidden = lm_slot->cols;
-    const uint32_t blocks = vocab / 128u;
-    const uint32_t keep = std::min(mtp_coarse_head_keep(), blocks);
-    const std::size_t coarse_bytes =
-        static_cast<std::size_t>(vocab) * static_cast<std::size_t>(hidden) * 3u / 8u;
-    const uint32_t max_rows = std::min<uint32_t>(
-        std::max<uint32_t>(max_requests, 1u), ::shelf::kernel::kDFlash2CoarseMaxRows);
-    const std::size_t maxima_bytes =
-        keep != 0u ? static_cast<std::size_t>(max_rows) * blocks * sizeof(float) : 0u;
-    const std::size_t selected_bytes =
-        keep != 0u ? static_cast<std::size_t>(blocks) * sizeof(int32_t) : 0u;
-    const std::size_t total_needed = coarse_bytes + maxima_bytes + selected_bytes + 4096u;
-    if (arena.capacity() <= arena.used() ||
-        (arena.capacity() - arena.used()) < total_needed) {
-        return;
-    }
-    auto coarse_view = arena.allocate_aligned(coarse_bytes, 256u);
-    if (!coarse_view.ok()) return;
-    auto coarse_tensor = gpu::Tensor::create<uint32_t>(
-        coarse_view.release(), {coarse_bytes / sizeof(uint32_t)}, {1u});
-    if (!coarse_tensor.ok()) return;
-    gpu::Tensor maxima_tensor;
-    gpu::Tensor selected_tensor;
-    if (keep != 0u) {
-        auto max_view = arena.allocate_aligned(maxima_bytes, 256u);
-        if (!max_view.ok()) return;
-        auto max_t = gpu::Tensor::create<float>(
-            max_view.release(), {max_rows, static_cast<std::size_t>(blocks)},
-            {static_cast<std::size_t>(blocks), 1u});
-        if (!max_t.ok()) return;
-        maxima_tensor = max_t.release();
-        auto sel_view = arena.allocate_aligned(selected_bytes, 256u);
-        if (!sel_view.ok()) return;
-        auto sel_t = gpu::Tensor::create<int32_t>(
-            sel_view.release(), {static_cast<std::size_t>(blocks)}, {1u});
-        if (!sel_t.ok()) return;
-        selected_tensor = sel_t.release();
-    }
-    hipError_t err = ::shelf::kernel::build_dflash2_coarse_head(
-        static_cast<const uint16_t*>(lm_slot->payload.exl3.codes),
-        coarse_tensor.value().data<uint32_t>(), vocab, hidden, stream);
-    if (err == hipSuccess) err = hipStreamSynchronize(stream);
-    if (err != hipSuccess) return;
-    executor.coarse_lm_head = coarse_tensor.release();
-    executor.coarse_lm_head_maxima = std::move(maxima_tensor);
-    executor.coarse_lm_head_selected = std::move(selected_tensor);
-    executor.coarse_lm_head_source = lm_slot->payload.exl3.codes;
-    executor.coarse_lm_head_keep = keep;
-}
-
 Result<Executor> create_draft_executor(
     const MtpDrafterInput& input, const MtpDraftGeometry& geometry,
     const MtpDrafterConfig& options, uint32_t max_requests,
     state::SequenceSlotPool& slot_pool, state::GdnStatePool& gdn_pool,
     state::PagedKVPool& kv_pool, gpu::GpuArena& arena, const TensorParallelContext* tp,
-    TpBatchHook* tp_hook, uint32_t tp_rank, hipStream_t init_stream,
-    bool allow_coarse_head) {
+    TpBatchHook* tp_hook, uint32_t tp_rank,
+    const Executor* target) {
     ModelDefinition definition;
     auto& model_input = definition.input;
     model_input.model.geometry.hidden_size = geometry.hidden_size;
@@ -1224,6 +1144,7 @@ Result<Executor> create_draft_executor(
     executor_config.gdn_key_heads = geometry.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(geometry.linear_num_key_heads) : 16u;
     executor_config.backend = ::shelf::runtime::DecodeBackend::Hip;
+    executor_config.disable_head_screen = true;
     auto executor = create_executor(std::move(definition), slot_pool,
                                     gdn_pool, kv_pool, arena);
     if (!executor.ok()) return executor.status();
@@ -1234,10 +1155,16 @@ Result<Executor> create_draft_executor(
             (void)executor_shutdown(executor.value());
             return attached;
         }
-    } else if (allow_coarse_head && tp_hook == nullptr && input.coarse_lm_head != nullptr &&
-               !input.coarse_lm_head->partition && input.coarse_lm_head->codes.ndim() != 0u) {
-        try_build_mtp_coarse_head(executor.value(), input.coarse_lm_head->codes.data(),
-                                  geometry, max_requests, arena, init_stream);
+    } else if (target != nullptr && target->head_screen_source != nullptr && mtp_coarse_head_enabled() &&
+               tp_hook == nullptr && input.coarse_lm_head != nullptr &&
+               !input.coarse_lm_head->partition && input.coarse_lm_head->codes.ndim() != 0u &&
+               input.coarse_lm_head->codes.data() == target->head_screen_source) {
+        auto& draft = executor.value();
+        draft.head_screen_codes = target->head_screen_codes;
+        draft.head_screen_scales = target->head_screen_scales;
+        draft.head_screen_source = target->head_screen_source;
+        draft.head_screen_mode = target->head_screen_mode;
+        draft.head_screen_hot = std::min(mtp_head_screen_hot(), static_cast<uint32_t>(geometry.vocab_size / 128u));
     }
     return executor;
 }
@@ -1343,8 +1270,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     if (shared_draft == nullptr) {
         auto executor = create_draft_executor(input, drafter->geometry, options, 1u,
             *drafter->slot_pool, *drafter->gdn_pool, *drafter->kv_pool, arena,
-            split ? target->config.tp : nullptr, tp_hook, tp_rank, stream,
-            allow_coarse_head);
+            split ? target->config.tp : nullptr, tp_hook, tp_rank,
+            !split && allow_coarse_head ? target : nullptr);
         if (!executor.ok()) {
             Status st = state::release_paged_sequence_state(*drafter->sequence, stream);
             (void)st;
@@ -2573,8 +2500,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
 
     auto make_shared = [&](const MtpDrafterInput& rank_input, gpu::GpuArena& rank_arena,
                            uint32_t local_kv_heads,
-                           uint32_t tp_rank, const TensorParallelContext* tp,
-                           hipStream_t init_stream)
+                           uint32_t tp_rank, const TensorParallelContext* tp)
         -> Result<std::unique_ptr<MtpDraftShared>> {
         auto shared = std::make_unique<MtpDraftShared>();
         shared->geometry = rank_input.geometry;
@@ -2604,7 +2530,8 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
 
         auto executor = create_draft_executor(rank_input, shared->geometry, options,
             max_requests, *shared->slot_pool, *shared->gdn_pool, *shared->kv_pool,
-            rank_arena, tp, tp_hook, tp_rank, init_stream, tp == nullptr && tp_rank == 0u);
+            rank_arena, tp, tp_hook, tp_rank,
+            (tp == nullptr && tp_rank == 0u) ? &target : nullptr);
         if (!executor.ok()) return executor.status();
         shared->executor = executor.release();
         if (tp_rank == 0u) {
@@ -2641,7 +2568,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
     const bool split = split_result.value();
     if (share_draft || split) {
         auto shared = make_shared(input, arena, options.local_kv_heads, 0u,
-                                  split ? target.config.tp : nullptr, stream);
+                                  split ? target.config.tp : nullptr);
         if (!shared.ok()) return shared.status();
         context.shared_draft = shared.release();
     }
@@ -2655,7 +2582,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
             }
             auto peer_shared = make_shared(*binding.mtp_input, *binding.arena,
                                            binding.local_kv_heads, binding.tp_rank,
-                                           binding.executor->config.tp, binding.stream);
+                                           binding.executor->config.tp);
             if (!peer_shared.ok()) {
                 (void)shutdown_mtp_spec_batch_context(context);
                 return peer_shared.status();
@@ -2674,14 +2601,14 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
             return drafter.status();
         }
         if (!split && context.shared_draft == nullptr && i > 0u &&
-            context.drafters[0]->executor.coarse_lm_head_source != nullptr) {
+            context.drafters[0]->executor.head_screen_source != nullptr) {
             Executor& dst_ex = drafter.value()->executor;
             const Executor& src_ex = context.drafters[0]->executor;
-            dst_ex.coarse_lm_head = src_ex.coarse_lm_head;
-            dst_ex.coarse_lm_head_maxima = src_ex.coarse_lm_head_maxima;
-            dst_ex.coarse_lm_head_selected = src_ex.coarse_lm_head_selected;
-            dst_ex.coarse_lm_head_source = src_ex.coarse_lm_head_source;
-            dst_ex.coarse_lm_head_keep = src_ex.coarse_lm_head_keep;
+            dst_ex.head_screen_codes = src_ex.head_screen_codes;
+            dst_ex.head_screen_scales = src_ex.head_screen_scales;
+            dst_ex.head_screen_source = src_ex.head_screen_source;
+            dst_ex.head_screen_mode = src_ex.head_screen_mode;
+            dst_ex.head_screen_hot = src_ex.head_screen_hot;
         }
         context.drafters.push_back(std::move(drafter.value()));
     }
@@ -3014,10 +2941,7 @@ Status mtp_draft_batch(
         options.use_verify_graph = compute_logits && token_count <= 64u && active.size() <= 16u;
         options.mask_all_ones = all_ones;
         options.staging_slot = staging_slot & 1u;
-        options.allow_coarse_lm_head = compute_logits &&
-            std::all_of(active.begin(), active.end(), [&](std::size_t i) {
-                return slots[i].drafter->sampling.temperature == 0.0f;
-            });
+        options.require_exact_logits = !compute_logits;
         return Status::make_ok();
     };
     auto submit_depth = [&](const std::vector<std::size_t>& active,

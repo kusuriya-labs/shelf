@@ -24,6 +24,7 @@ inline ::shelf::runtime::ExecutorConfig make_quality_executor_config(
     exec_config.max_scheduled_output_rows =
         dump_prefill ? exec_config.max_batch_rows : batch_size;
     exec_config.max_context_tokens = required_seq_len;
+    exec_config.disable_head_screen = true;
     if (rope_profile.has_value()) exec_config.rope_profile = *rope_profile;
     return exec_config;
 }
@@ -58,6 +59,7 @@ inline ::shelf::runtime::ExecutorConfig make_pp_executor_config(
     exec_config.max_batch_rows = exec_max_tokens;
     exec_config.max_scheduled_requests = 1u;
     exec_config.max_context_tokens = required_seq_len;
+    exec_config.disable_head_screen = true;
     exec_config.backend = backend;
     if (rope_profile.has_value()) exec_config.rope_profile = *rope_profile;
     return exec_config;

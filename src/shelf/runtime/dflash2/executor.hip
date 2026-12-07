@@ -5,7 +5,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/runtime/dflash2/context_state.h>
 #include <shelf/kernels/dflash2/attention.h>
-#include <shelf/kernels/dflash2/coarse_head.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
@@ -523,26 +523,59 @@ Result<DFlash2Executor> create_dflash2_executor(
         if (!st.ok()) return st;
     }
 
-    if (exec_config.coarse_head_bytes && !ex.proposal_sharded && ex.target_lm_head &&
-        exec_config.coarse_head_bytes == dflash2_coarse_head_bytes(*ex.target_lm_head) &&
-        ex.target_lm_head->codes.ndim() != 0) {
-        const auto start = std::chrono::steady_clock::now();
-        const auto used = arena.used();
-        st = allocate_contiguous_tensor<uint32_t>(
-            arena, {exec_config.coarse_head_bytes / sizeof(uint32_t)}, ex.coarse_head);
-        if (st.ok()) {
-            hipError_t err = shelf::kernel::build_dflash2_coarse_head(
-                ex.target_lm_head->codes.data<uint16_t>(), ex.coarse_head.data<uint32_t>(),
-                ex.local_vocab, hidden, exec_config.init_stream);
-            if (err == hipSuccess) err = hipStreamSynchronize(exec_config.init_stream);
-            if (err != hipSuccess)
-                return Status::hip_error("build drafter coarse head", hipGetErrorString(err), __FILE__, __LINE__);
-            std::fprintf(stderr, "DFLASH2_COARSE bytes=%zu build_ms=%.3f\n",
-                arena.used() - used,
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-        } else {
-            std::fprintf(stderr, "DFLASH2 coarse head allocation failed, using full head: %s\n",
-                         st.message().c_str());
+    if (exec_config.shared_head_screen_codes != nullptr &&
+        exec_config.shared_head_screen_scales != nullptr &&
+        exec_config.shared_head_screen_mode != shelf::kernel::HeadScreenMode::Off &&
+        !ex.proposal_sharded && ex.target_lm_head &&
+        ex.target_lm_head->codes.ndim() != 0 &&
+        exec_config.shared_head_screen_source == ex.target_lm_head->codes.data()) {
+        ex.head_screen_codes_ptr = exec_config.shared_head_screen_codes;
+        ex.head_screen_scales_ptr = exec_config.shared_head_screen_scales;
+        ex.head_screen_mode = exec_config.shared_head_screen_mode;
+        ex.head_screen_hot = std::min(exec_config.shared_head_screen_hot, ex.local_vocab / 128u);
+    } else if (exec_config.coarse_head_bytes && !ex.proposal_sharded && ex.target_lm_head &&
+               exec_config.coarse_head_bytes == dflash2_coarse_head_bytes(*ex.target_lm_head) &&
+               ex.target_lm_head->codes.ndim() != 0 &&
+               ex.target_lm_head->exl3_svh.ndim() != 0) {
+        const auto mode = shelf::kernel::default_head_screen_mode();
+        if (mode != shelf::kernel::HeadScreenMode::Off) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto used = arena.used();
+            const std::size_t codes_bytes =
+                shelf::kernel::head_screen_codes_bytes(ex.local_vocab, hidden, mode);
+            const std::size_t scales_bytes =
+                shelf::kernel::head_screen_scales_bytes(ex.local_vocab, hidden);
+            st = allocate_contiguous_tensor<uint32_t>(
+                arena, {codes_bytes / sizeof(uint32_t)}, ex.head_screen_codes);
+            if (st.ok()) {
+                st = allocate_contiguous_tensor<uint16_t>(
+                    arena, {scales_bytes / sizeof(uint16_t)}, ex.head_screen_scales);
+            }
+            if (st.ok()) {
+                hipError_t err = shelf::kernel::build_head_screen_exl3_mul24(
+                    ex.target_lm_head->codes.data<uint16_t>(),
+                    ex.target_lm_head->exl3_svh.data<uint16_t>(),
+                    ex.head_screen_codes.data<void>(),
+                    ex.head_screen_scales.data<uint16_t>(),
+                    ex.local_vocab, hidden, mode, exec_config.init_stream);
+                if (err == hipSuccess) err = hipStreamSynchronize(exec_config.init_stream);
+                if (err != hipSuccess)
+                    return Status::hip_error("build drafter head screen", hipGetErrorString(err), __FILE__, __LINE__);
+                ex.head_screen_codes_ptr = ex.head_screen_codes.data<void>();
+                ex.head_screen_scales_ptr = ex.head_screen_scales.data<uint16_t>();
+                ex.head_screen_mode = mode;
+                ex.head_screen_hot = std::min(shelf::kernel::default_head_screen_hot(), ex.local_vocab / 128u);
+                std::fprintf(stderr, "DFLASH2_HEAD_SCREEN mode=%ubit bytes=%zu build_ms=%.3f\n",
+                    static_cast<unsigned>(mode), arena.used() - used,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            } else {
+                ex.head_screen_codes = gpu::Tensor{};
+                ex.head_screen_scales = gpu::Tensor{};
+                const Status rewind = arena.rewind(used, exec_config.init_stream);
+                if (!rewind.ok()) return rewind;
+                std::fprintf(stderr, "DFLASH2 head screen allocation failed, using full head: %s\n",
+                             st.message().c_str());
+            }
         }
     }
 #ifdef SHELF_HIP_GRAPH
@@ -615,7 +648,12 @@ Status dflash2_executor_shutdown(DFlash2Executor& executor) noexcept {
     executor.activation_codes = gpu::Tensor{};
     executor.activation_scales = gpu::Tensor{};
     executor.exl3_lm_head_accum = gpu::Tensor{};
-    executor.coarse_head = gpu::Tensor{};
+    executor.head_screen_codes = gpu::Tensor{};
+    executor.head_screen_scales = gpu::Tensor{};
+    executor.head_screen_codes_ptr = nullptr;
+    executor.head_screen_scales_ptr = nullptr;
+    executor.head_screen_mode = shelf::kernel::HeadScreenMode::Off;
+    executor.head_screen_hot = 0;
     executor.conv_row_has_prev = gpu::Tensor{};
     executor.batch_descriptors = gpu::Tensor{};
     executor.max_rows = 0;
@@ -1217,9 +1255,19 @@ Status lm_head_quantize(
     return Status::make_ok();
 }
 
-bool use_coarse_head(const DFlash2Executor& executor, uint32_t rows) {
-    static_assert(shelf::kernel::kDflash2TopKScratchPerRow >= shelf::kernel::kDFlash2CoarseMaxBlocks);
-    return executor.coarse_head.ndim() && rows <= shelf::kernel::kDFlash2CoarseMaxRows;
+bool use_head_screen(const DFlash2Executor& executor, uint32_t rows, uint32_t vocab, uint32_t hidden) {
+    if (executor.head_screen_codes_ptr == nullptr ||
+        executor.head_screen_scales_ptr == nullptr ||
+        executor.head_screen_mode == shelf::kernel::HeadScreenMode::Off ||
+        rows == 0u || rows > shelf::kernel::kHeadScreenMaxRows) {
+        return false;
+    }
+    const std::size_t accum_bytes = executor.exl3_lm_head_accum.ndim() != 0u
+        ? executor.exl3_lm_head_accum.allocation_bytes()
+        : 0u;
+    const uint32_t hot = std::min(executor.head_screen_hot, vocab / 128u);
+    const auto required = shelf::kernel::head_screen_scratch_bytes(rows, vocab, hidden, hot);
+    return required != 0u && accum_bytes >= required;
 }
 
 Status lm_head_gemm(
@@ -1251,16 +1299,30 @@ Status lm_head_gemm(
             hipError_t err = shelf::kernel::launch_exl3_mul24_rotate_quantize(
                 hidden, weight.cols, weight.exl3_suh.data<uint16_t>(), codes, scales, rows,
                 weight.cols, layout.code_row_stride_bytes, layout.scale_row_stride_bytes, stream);
-            if (err == hipSuccess && proposal && use_coarse_head(executor, rows)) {
-                shelf::kernel::DFlash2CoarseHeadArgs args{
-                    executor.coarse_head.data<uint32_t>(), weight.codes.data<uint16_t>(),
-                    weight.exl3_svh.data<uint16_t>(), codes, scales, accum, logits,
-                    executor.topk_scratch_logits.data<float>(), executor.topk_scratch_ids.data<int32_t>(),
-                    rows, weight.rows, weight.cols, layout.code_row_stride_bytes,
-                    layout.scale_row_stride_bytes / 4, shelf::kernel::kDFlash2CoarseKeep};
-                err = shelf::kernel::launch_dflash2_coarse_head(args, stream);
+            if (err == hipSuccess && proposal &&
+                use_head_screen(executor, rows, weight.rows, weight.cols)) {
+                const uint32_t hot = std::min(executor.head_screen_hot, weight.rows / 128u);
+                shelf::kernel::HeadScreenArgs args{
+                    executor.head_screen_codes_ptr,
+                    executor.head_screen_scales_ptr,
+                    weight.codes.data<uint16_t>(),
+                    weight.exl3_svh.data<uint16_t>(),
+                    codes,
+                    scales,
+                    logits,
+                    accum,
+                    rows,
+                    weight.rows,
+                    weight.cols,
+                    layout.code_row_stride_bytes,
+                    layout.scale_row_stride_bytes / 4u,
+                    logits_row_stride,
+                    hot,
+                    executor.head_screen_mode,
+                    false};
+                err = shelf::kernel::launch_head_screen_exl3_mul24(args, stream);
                 if (err != hipSuccess)
-                    return Status::hip_error("drafter coarse head", hipGetErrorString(err), __FILE__, __LINE__);
+                    return Status::hip_error("drafter head screen", hipGetErrorString(err), __FILE__, __LINE__);
                 return Status::make_ok();
             }
             if (err == hipSuccess) {
@@ -1337,8 +1399,7 @@ Status draft_topk(DFlash2Executor& executor, uint32_t rows, hipStream_t stream) 
     const uint32_t vocab = executor.local_vocab;
     const uint32_t top_k = executor.config->selector_top_k;
     const auto vocab_offset = static_cast<int32_t>(executor.vocab_offset);
-    const float* logits = use_coarse_head(executor, rows)
-        ? executor.exl3_lm_head_accum.data<float>() : executor.proposal_logits.data<float>();
+    const float* logits = executor.proposal_logits.data<float>();
     hipError_t err;
     const bool use_reference =
         topk_reference_enabled() || top_k != shelf::kernel::kDflash2TopKMaxK;

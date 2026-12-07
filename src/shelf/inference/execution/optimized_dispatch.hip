@@ -1,5 +1,5 @@
 #include <shelf/kernels/fused/exl3/decode.h>
-#include <shelf/kernels/dflash2/coarse_head.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/kernels/fused/exl3/rotate_out.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/exl3/row_prepare.h>
@@ -974,38 +974,44 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                 *producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
                 ::shelf::kernel::launch_exl3_mul24_rotate_quantize(
                 x, in.row_stride, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream);
-            const bool use_coarse_head =
-                !out_bf16 && ctx.coarse_lm_head != nullptr &&
-                e.payload.exl3.codes == ctx.coarse_lm_head_source &&
+            const uint32_t screen_hot = ctx.head_screen_hot != 0u
+                ? std::min(ctx.head_screen_hot, n / 128u)
+                : 0u;
+            const bool use_head_screen =
+                !out_bf16 &&
+                ctx.head_screen_codes != nullptr &&
+                ctx.head_screen_scales != nullptr &&
+                ctx.head_screen_mode != ::shelf::kernel::HeadScreenMode::Off &&
+                e.payload.exl3.codes == ctx.head_screen_source &&
                 e.payload.exl3.ka == 6u && !e.payload.exl3.half_rate &&
                 e.exl3_rate_blocks() == nullptr && r0 == 0u && n_rows == rows &&
-                n_rows <= ::shelf::kernel::kDFlash2CoarseMaxRows &&
-                n <= ::shelf::kernel::kDFlash2CoarseMaxBlocks * 128u &&
-                dst.row_stride == n && e.output_col_offset == 0u &&
-                e.output_col_total == 0u && ctx.actual_stochastic_outputs == 0u &&
-                (ctx.coarse_lm_head_keep == 0u ||
-                 (ctx.coarse_lm_head_maxima != nullptr &&
-                  ctx.coarse_lm_head_selected != nullptr));
-            if (herr == hipSuccess && use_coarse_head) {
-                ::shelf::kernel::DFlash2CoarseHeadArgs coarse_args{
-                    ctx.coarse_lm_head,
+                n_rows <= ::shelf::kernel::kHeadScreenMaxRows &&
+                n <= ::shelf::kernel::kHeadScreenMaxBlocks * 128u &&
+                dst.row_stride >= n && (dst.row_stride % 4u) == 0u &&
+                e.output_col_offset == 0u && e.output_col_total == 0u &&
+                ctx.exl3_accum_bytes >= ::shelf::kernel::head_screen_scratch_bytes(
+                    n_rows, n, k, screen_hot);
+            if (herr == hipSuccess && use_head_screen) {
+                ::shelf::kernel::HeadScreenArgs screen_args{
+                    ctx.head_screen_codes,
+                    ctx.head_screen_scales,
                     static_cast<const uint16_t*>(e.payload.exl3.codes),
                     svh,
                     codes,
                     scales,
-                    yprime,
                     static_cast<float*>(out_ptr),
-                    ctx.coarse_lm_head_maxima,
-                    ctx.coarse_lm_head_selected,
+                    yprime,
                     n_rows,
                     n,
                     k,
                     code_stride,
                     scale_stride_bytes / 4u,
-                    ctx.coarse_lm_head_keep,
-                    true};
-                herr = ::shelf::kernel::launch_dflash2_coarse_head(coarse_args, stream);
-                launches += ctx.coarse_lm_head_keep != 0u ? 7u : 3u;
+                    dst.row_stride,
+                    screen_hot,
+                    ctx.head_screen_mode,
+                    false};
+                herr = ::shelf::kernel::launch_head_screen_exl3_mul24(screen_args, stream);
+                launches += screen_hot == 0u ? 3u : (n_rows == 1u ? 5u : 6u);
             } else {
                 if (herr == hipSuccess)
                     herr = ::shelf::kernel::launch_exl3_mul24_gemm(

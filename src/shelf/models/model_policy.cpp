@@ -1,7 +1,6 @@
 #include <shelf/models/model_policy.h>
 
 #include <shelf/core/runtime_tuning.h>
-#include <shelf/kernels/dflash2/coarse_head.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/tp_rank_model.h>
@@ -180,21 +179,6 @@ std::uint32_t max_mtp_drafts() noexcept {
 
 std::uint32_t max_mtp_prefill_rows() noexcept {
     return shelf::runtime::mtp::kMtpMaxPrefillRows;
-}
-
-std::size_t mtp_coarse_head_reserve_bytes(const LoadedModel& model) noexcept {
-    if (!runtime::mtp::mtp_coarse_head_enabled() ||
-        (model.family() != ModelFamily::Qwen4Exp && model.family() != ModelFamily::Qwen4Moe)) return 0u;
-    const auto& head = model.lm_head();
-    const auto blocks = head.rows / 128u;
-    if (head.encoding != weights::MatrixEncoding::Exl3 ||
-        head.quant_spec != quantization::QuantSpecId::EXL3_MUL24_INT8_V1 ||
-        head.exl3_ka != 6u || head.exl3_half || head.partition || head.preshuffled ||
-        head.exl3_rate_blocks.ndim() != 0u || head.k_padded != head.cols ||
-        head.cols == 0u || head.cols % 128u || head.rows == 0u || head.rows % 128u ||
-        blocks > kernel::kDFlash2CoarseMaxBlocks) return 0u;
-    return static_cast<std::size_t>(head.rows) * head.cols * 3u / 8u +
-        blocks * (kernel::kDFlash2CoarseMaxRows * sizeof(float) + sizeof(int32_t)) + 4096u;
 }
 
 std::size_t mtp_drafter_reserve_bytes(const LoadedModel& model,

@@ -339,14 +339,14 @@ Status build_host_execution_context(
         ctx.exl3_rowsum = ws_base + exl3_rowsum_offset;
         ctx.exl3_rowsum_bytes = workspace_bytes - exl3_rowsum_offset;
     }
-    if (options.allow_coarse_lm_head && executor.coarse_lm_head_source != nullptr) {
-        ctx.coarse_lm_head = executor.coarse_lm_head.data<uint32_t>();
-        ctx.coarse_lm_head_source = executor.coarse_lm_head_source;
-        ctx.coarse_lm_head_maxima = executor.coarse_lm_head_maxima.ndim() != 0u
-            ? executor.coarse_lm_head_maxima.data<float>() : nullptr;
-        ctx.coarse_lm_head_selected = executor.coarse_lm_head_selected.ndim() != 0u
-            ? executor.coarse_lm_head_selected.data<int32_t>() : nullptr;
-        ctx.coarse_lm_head_keep = executor.coarse_lm_head_keep;
+    if (!options.require_exact_logits &&
+        executor.head_screen_source != nullptr &&
+        executor.head_screen_mode != ::shelf::kernel::HeadScreenMode::Off) {
+        ctx.head_screen_codes = executor.head_screen_codes.data<void>();
+        ctx.head_screen_scales = executor.head_screen_scales.data<uint16_t>();
+        ctx.head_screen_source = executor.head_screen_source;
+        ctx.head_screen_mode = executor.head_screen_mode;
+        ctx.head_screen_hot = executor.head_screen_hot;
     }
     ctx.error_word = status_ptr;
     ctx.bucket_m = static_cast<uint32_t>(program.row_bucket);
@@ -1904,8 +1904,9 @@ Result<PendingBatch> submit_co_batch(
                     s.tree_committed_end_rows == options.tree_committed_end_rows &&
                     s.tree_row_parent == options.tree_row_parent &&
                     s.rope_positions == options.rope_positions &&
-                    s.coarse_lm_head_ptr == ctx.coarse_lm_head &&
-                    s.coarse_lm_head_keep == ctx.coarse_lm_head_keep &&
+                    s.head_screen_codes_ptr == ctx.head_screen_codes &&
+                    s.head_screen_hot == ctx.head_screen_hot &&
+                    s.head_screen_mode == static_cast<uint8_t>(ctx.head_screen_mode) &&
                     s.staging_slot == sslot &&
                     s.token_device_src == graph_token_dev;
             };
@@ -2062,8 +2063,9 @@ Result<PendingBatch> submit_co_batch(
                             gslot->tree_committed_end_rows = options.tree_committed_end_rows;
                             gslot->tree_row_parent = options.tree_row_parent;
                             gslot->rope_positions = options.rope_positions;
-                            gslot->coarse_lm_head_ptr = ctx.coarse_lm_head;
-                            gslot->coarse_lm_head_keep = ctx.coarse_lm_head_keep;
+                            gslot->head_screen_codes_ptr = ctx.head_screen_codes;
+                            gslot->head_screen_hot = ctx.head_screen_hot;
+                            gslot->head_screen_mode = static_cast<uint8_t>(ctx.head_screen_mode);
                             gslot->staging_slot = sslot;
                             gslot->token_device_src = graph_token_dev;
                             gslot->valid = true;
@@ -2250,11 +2252,11 @@ Executor::Executor(Executor&& other) noexcept
       sampled_tokens(std::move(other.sampled_tokens)),
       token_hidden(std::move(other.token_hidden)),
       normed_token_hidden(std::move(other.normed_token_hidden)),
-      coarse_lm_head(std::move(other.coarse_lm_head)),
-      coarse_lm_head_maxima(std::move(other.coarse_lm_head_maxima)),
-      coarse_lm_head_selected(std::move(other.coarse_lm_head_selected)),
-      coarse_lm_head_source(other.coarse_lm_head_source),
-      coarse_lm_head_keep(other.coarse_lm_head_keep),
+      head_screen_codes(std::move(other.head_screen_codes)),
+      head_screen_scales(std::move(other.head_screen_scales)),
+      head_screen_source(other.head_screen_source),
+      head_screen_mode(other.head_screen_mode),
+      head_screen_hot(other.head_screen_hot),
       pipeline_input_hidden(std::move(other.pipeline_input_hidden)),
       pipeline_output_hidden(std::move(other.pipeline_output_hidden)),
       dflash_target_hidden(std::move(other.dflash_target_hidden)),
@@ -2329,11 +2331,11 @@ Executor::Executor(Executor&& other) noexcept
     other.sampled_tokens = gpu::Tensor{};
     other.token_hidden = gpu::Tensor{};
     other.normed_token_hidden = gpu::Tensor{};
-    other.coarse_lm_head = gpu::Tensor{};
-    other.coarse_lm_head_maxima = gpu::Tensor{};
-    other.coarse_lm_head_selected = gpu::Tensor{};
-    other.coarse_lm_head_source = nullptr;
-    other.coarse_lm_head_keep = 0;
+    other.head_screen_codes = gpu::Tensor{};
+    other.head_screen_scales = gpu::Tensor{};
+    other.head_screen_source = nullptr;
+    other.head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
+    other.head_screen_hot = 0;
     other.pipeline_input_hidden = gpu::Tensor{};
     other.pipeline_output_hidden = gpu::Tensor{};
     other.dflash_target_hidden = {};
@@ -2450,11 +2452,11 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         sampled_tokens = std::move(other.sampled_tokens);
         token_hidden = std::move(other.token_hidden);
         normed_token_hidden = std::move(other.normed_token_hidden);
-        coarse_lm_head = std::move(other.coarse_lm_head);
-        coarse_lm_head_maxima = std::move(other.coarse_lm_head_maxima);
-        coarse_lm_head_selected = std::move(other.coarse_lm_head_selected);
-        coarse_lm_head_source = other.coarse_lm_head_source;
-        coarse_lm_head_keep = other.coarse_lm_head_keep;
+        head_screen_codes = std::move(other.head_screen_codes);
+        head_screen_scales = std::move(other.head_screen_scales);
+        head_screen_source = other.head_screen_source;
+        head_screen_mode = other.head_screen_mode;
+        head_screen_hot = other.head_screen_hot;
         pipeline_input_hidden = std::move(other.pipeline_input_hidden);
         pipeline_output_hidden = std::move(other.pipeline_output_hidden);
         dflash_target_hidden = std::move(other.dflash_target_hidden);
@@ -2522,11 +2524,11 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.sampled_tokens = gpu::Tensor{};
         other.token_hidden = gpu::Tensor{};
         other.normed_token_hidden = gpu::Tensor{};
-        other.coarse_lm_head = gpu::Tensor{};
-        other.coarse_lm_head_maxima = gpu::Tensor{};
-        other.coarse_lm_head_selected = gpu::Tensor{};
-        other.coarse_lm_head_source = nullptr;
-        other.coarse_lm_head_keep = 0;
+        other.head_screen_codes = gpu::Tensor{};
+        other.head_screen_scales = gpu::Tensor{};
+        other.head_screen_source = nullptr;
+        other.head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
+        other.head_screen_hot = 0;
         other.pipeline_input_hidden = gpu::Tensor{};
         other.pipeline_output_hidden = gpu::Tensor{};
         other.dflash_target_hidden = {};
@@ -2753,11 +2755,11 @@ Status executor_shutdown(Executor& ex) noexcept {
     ex.output_hidden = gpu::Tensor{};
     ex.token_hidden = gpu::Tensor{};
     ex.normed_token_hidden = gpu::Tensor{};
-    ex.coarse_lm_head = gpu::Tensor{};
-    ex.coarse_lm_head_maxima = gpu::Tensor{};
-    ex.coarse_lm_head_selected = gpu::Tensor{};
-    ex.coarse_lm_head_source = nullptr;
-    ex.coarse_lm_head_keep = 0;
+    ex.head_screen_codes = gpu::Tensor{};
+    ex.head_screen_scales = gpu::Tensor{};
+    ex.head_screen_source = nullptr;
+    ex.head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
+    ex.head_screen_hot = 0;
     ex.pipeline_input_hidden = gpu::Tensor{};
     ex.pipeline_output_hidden = gpu::Tensor{};
     for (auto& tap : ex.dflash_target_hidden) tap = gpu::Tensor{};
@@ -3293,6 +3295,32 @@ Result<ExecutorPlan> plan_executor(
     add_arena_alloc(arena_bytes,
                     static_cast<std::size_t>(rope_half) * rope_table_count * sizeof(double),
                     128u);
+
+    const auto mode = ::shelf::kernel::default_head_screen_mode();
+    if (!config.disable_head_screen && config.tp == nullptr && !stage_enabled &&
+        mode == ::shelf::kernel::HeadScreenMode::Bit3 && lowered_graph.external_outputs.size() >= 2u) {
+        for (const auto& node : lowered_graph.nodes) {
+            if (node.outputs.size() != 1u || node.outputs.front() != lowered_graph.external_outputs[1]) continue;
+            const auto* linear = std::get_if<LinearNode>(&node.node);
+            if (linear == nullptr || linear->out_dtype != ValueDType::F32 ||
+                linear->weight_index >= plan.host_weight_slots.size()) break;
+            const auto& slot = plan.host_weight_slots[linear->weight_index];
+            if (slot.format == quantization::WeightFormat::Exl3Mul24 &&
+                slot.exl3_layout_flags == kExl3LayoutNone && !slot.vocab_sharded &&
+                slot.output_col_total == 0u && slot.rows == V && slot.cols == H &&
+                slot.k_padded == slot.cols && slot.payload.exl3.codes != nullptr &&
+                slot.payload.exl3.svh != nullptr && slot.payload.exl3.ka == 6u &&
+                !slot.payload.exl3.half_rate && !slot.payload.exl3.cpu_nmajor &&
+                slot.exl3_rate_blocks() == nullptr) {
+                add_arena_alloc(plan.head_screen_bytes,
+                    ::shelf::kernel::head_screen_table_bytes(slot.rows, slot.cols, mode), 128u);
+                plan.head_screen_weight_slot = linear->weight_index;
+                plan.head_screen_hot = std::min(::shelf::kernel::default_head_screen_hot(), slot.rows / 128u);
+                plan.head_screen_mode = mode;
+            }
+            break;
+        }
+    }
 
     plan.arena_bytes = arena_bytes;
     return plan;
@@ -3937,6 +3965,45 @@ Result<Executor> create_executor_from_plan(
         ex.program_set_ready = true;
 
         ::shelf::runtime::warm_prepare_batch_descriptor(ex.batch_context, upload_stream);
+
+        if (plan.head_screen_mode != ::shelf::kernel::HeadScreenMode::Off &&
+            plan.head_screen_weight_slot < ex.host_weight_slots.size() &&
+            plan.head_screen_bytes > 0u &&
+            arena.capacity() > arena.used() &&
+            (arena.capacity() - arena.used()) >= plan.head_screen_bytes) {
+            const WeightSlot& lm_slot = ex.host_weight_slots[plan.head_screen_weight_slot];
+            const std::size_t codes_bytes = ::shelf::kernel::head_screen_codes_bytes(
+                lm_slot.rows, lm_slot.cols, plan.head_screen_mode);
+            const std::size_t scales_bytes = ::shelf::kernel::head_screen_scales_bytes(
+                lm_slot.rows, lm_slot.cols);
+            const auto checkpoint = arena.used();
+            st = allocate_contiguous_tensor<uint32_t>(arena, {codes_bytes / sizeof(uint32_t)}, ex.head_screen_codes);
+            if (st.ok()) {
+                st = allocate_contiguous_tensor<uint16_t>(arena, {scales_bytes / sizeof(uint16_t)}, ex.head_screen_scales);
+            }
+            if (st.ok()) {
+                const hipError_t err = ::shelf::kernel::build_head_screen_exl3_mul24(
+                    static_cast<const uint16_t*>(lm_slot.payload.exl3.codes),
+                    static_cast<const uint16_t*>(lm_slot.payload.exl3.svh),
+                    ex.head_screen_codes.data<void>(), ex.head_screen_scales.data<uint16_t>(),
+                    lm_slot.rows, lm_slot.cols, plan.head_screen_mode, upload_stream);
+                if (err != hipSuccess) {
+                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+                    return Status::hip_error("build head screen", hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                ex.head_screen_source = lm_slot.payload.exl3.codes;
+                ex.head_screen_mode = plan.head_screen_mode;
+                ex.head_screen_hot = plan.head_screen_hot;
+            } else {
+                ex.head_screen_codes = {};
+                ex.head_screen_scales = {};
+                st = arena.rewind(checkpoint, upload_stream);
+                if (!st.ok()) {
+                    shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
+                    return st;
+                }
+            }
+        }
 
         hipError_t serr = hipStreamSynchronize(upload_stream);
         if (serr != hipSuccess) {

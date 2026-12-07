@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
     config.mtp_serve = opt.serve_stdio;
     config.sampled_ids_only =
         opt.serve_stdio || ((opt.tp > 1 || opt.expert_parallel > 1) && opt.dump_logits_path.empty());
+    config.require_exact_logits = !opt.dump_logits_path.empty();
     config.mtp_drafts = resolved.mtp_drafts;
     config.mtp_window = static_cast<uint32_t>(opt.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(opt.mtp_sink);

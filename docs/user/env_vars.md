@@ -77,8 +77,10 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 同時実行数 `b` に応じて MTP ドラフト数を適応制御する（既定 `b <= 2`: 設定値 `K`、`b = 3..6`: `min(K, 1)`、`b >= 7`: `0`。しきい値は `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` で上書き可）。`0` で無効化し固定 `K` に戻す |
 | `SHELF_MTP_ADAPTIVE_K1_MIN` | `3` | serve | ドラフト数を最大 1 にする最小同時実行数 |
 | `SHELF_MTP_ADAPTIVE_AR_MIN` | `7` | serve | ドラフトを停止する最小同時実行数。このしきい値を優先する |
-| `SHELF_MTP_COARSE_HEAD` | `1` | compute / server / runtime | Qwen4 の単一 GPU・非分割 EXL3-INT8 6-bit `lm_head` でバッチ内の全要求が greedy の場合、MTP ドラフト生成段のみで 3-bit 粗ヘッドを使用する。`0` でフル 6-bit 経路へ戻す |
-| `SHELF_MTP_COARSE_HEAD_KEEP` | `16` | compute / server / runtime | `SHELF_MTP_COARSE_HEAD=1` 時に 3-bit 粗ヘッド上位ブロックを 6-bit 精査するブロック数（`0` で 3-bit のみ） |
+| `SHELF_HEAD_SCREEN` | `3bit` | compute / server / runtime | 単一 GPU・非分割の EXL3-INT8 6-bit `lm_head` に対して、起動時に 3-bit テーブルを構築する。1〜8 行の語彙射影で上位ブロックを選び、元の 6-bit 重みで精査する。未設定または `1` / `on` / `true` / `3bit` で有効。`0` / `off` / `false` でフル 6-bit 経路へ戻す（`shelf-bench quality` / `pp`・`--dump-logits` 等では自動でフル 6-bit へ切替） |
+| `SHELF_HEAD_SCREEN_HOT` | `32` | compute / server / runtime | `SHELF_HEAD_SCREEN` 有効時に 元の重みで精査するブロック数（`0..128`）。1 ブロックは 128 語で、既定値は 4,096 語に相当する。`0` は 3-bit 近似のみを使う |
+| `SHELF_MTP_COARSE_HEAD` | `1` | compute / server / runtime | `0` で MTP ドラフト側の語彙空間 screen 経路のみを無効化する（`SHELF_HEAD_SCREEN=off` の場合は常に無効） |
+| `SHELF_MTP_COARSE_HEAD_KEEP` | 未設定 | compute / server / runtime | 設定時は MTP ドラフト側の 6-bit 精査ブロック数を `SHELF_HEAD_SCREEN_HOT` より優先して上書きする |
 | `SHELF_MOE_SERIAL_VERIFY` | `0` | compute | `1` で qwen35moe と Qwen4-35B-A3B の単発 greedy 生成時に、MTP とツリーを使わない DFlash2 の候補を 1 行ずつ検証する。既定では候補をまとめて検証する |
 | `SHELF_PLAMO_HIP_GRAPH` | `1` | runtime | `0` で PLaMo 3 の c=1 decode HIP graph を無効にする |
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一要求・単一トークン decode を標準経路に戻す。BF16 KV キャッシュのみ対応 |

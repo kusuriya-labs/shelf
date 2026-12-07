@@ -274,6 +274,7 @@ struct ExecutorConfig {
     std::vector<std::shared_ptr<const ::shelf::runtime::IProgramPass>> custom_passes;
     bool default_verify_graph_cache = false;
     bool allow_chunked_recurrent_tree_verify = false;
+    bool disable_head_screen = false;
     shelf::scheduling::StopTokens stop_tokens;
 };
 
@@ -415,8 +416,9 @@ struct GraphCacheSlot {
     const void* tree_committed_end_rows = nullptr;
     const void* tree_row_parent = nullptr;
     const void* rope_positions = nullptr;
-    const void* coarse_lm_head_ptr = nullptr;
-    uint32_t coarse_lm_head_keep = 0;
+    const void* head_screen_codes_ptr = nullptr;
+    uint32_t head_screen_hot = 0;
+    uint8_t head_screen_mode = 0;
     uint8_t staging_slot = 0;
     bool valid = false;
 };
@@ -542,11 +544,11 @@ struct Executor {
     gpu::Tensor sampled_tokens;
     gpu::Tensor token_hidden;
     gpu::Tensor normed_token_hidden;
-    gpu::Tensor coarse_lm_head;
-    gpu::Tensor coarse_lm_head_maxima;
-    gpu::Tensor coarse_lm_head_selected;
-    const void* coarse_lm_head_source = nullptr;
-    uint32_t coarse_lm_head_keep = 0;
+    gpu::Tensor head_screen_codes;
+    gpu::Tensor head_screen_scales;
+    const void* head_screen_source = nullptr;
+    ::shelf::kernel::HeadScreenMode head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
+    uint32_t head_screen_hot = 0;
     gpu::Tensor pipeline_input_hidden;
     gpu::Tensor pipeline_output_hidden;
     std::array<gpu::Tensor, kMaxTargetHiddenTaps> dflash_target_hidden;
@@ -616,9 +618,10 @@ struct ExecutorPlan {
     std::uint64_t max_staging_bytes = 0;
     uint32_t stochastic_topk_partitions = 0;
     std::size_t stochastic_topk_scratch_bytes = 0;
-    // Exact arena bytes the create path consumes from the arena for this plan. Computed by
-    // plan_executor from the same shapes the allocation path reads, so it is the sole source
-    // of the executor's required capacity: nothing else may estimate it.
+    ::shelf::kernel::HeadScreenMode head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
+    uint32_t head_screen_hot = 0;
+    uint32_t head_screen_weight_slot = UINT32_MAX;
+    std::size_t head_screen_bytes = 0;
     std::size_t arena_bytes = 0;
     std::function<Status(Executor&)> post_create;
 };
@@ -729,7 +732,7 @@ struct ExecuteBatchOptions {
     bool adaptive_dflash2_verify = false;
     bool mask_all_ones = false;
     uint8_t staging_slot = 0u;
-    bool allow_coarse_lm_head = false;
+    bool require_exact_logits = false;
     PrefixBoundaryCapturePlan prefix_capture{};
 };
 

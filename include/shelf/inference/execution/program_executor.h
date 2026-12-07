@@ -1,5 +1,6 @@
 #pragma once
 #include <shelf/core/status.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/staging_layout.h>
@@ -198,11 +199,11 @@ struct HostExecutionContext {
     uint64_t exl3_accum_bytes = 0;
     void* exl3_rowsum = nullptr;
     uint64_t exl3_rowsum_bytes = 0;
-    const uint32_t* coarse_lm_head = nullptr;
-    const void* coarse_lm_head_source = nullptr;
-    float* coarse_lm_head_maxima = nullptr;
-    int32_t* coarse_lm_head_selected = nullptr;
-    uint32_t coarse_lm_head_keep = 0;
+    const void* head_screen_codes = nullptr;
+    const uint16_t* head_screen_scales = nullptr;
+    const void* head_screen_source = nullptr;
+    ::shelf::kernel::HeadScreenMode head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
+    uint32_t head_screen_hot = 0;
     void* moe_persistent_ctrl = nullptr;
     uint64_t moe_persistent_ctrl_bytes = 0;
     float* qsa_scores = nullptr;

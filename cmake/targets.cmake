@@ -318,7 +318,7 @@ if(SHELF_ENABLE_KV_TIER)
     target_compile_definitions(shelf_runtime PUBLIC SHELF_HAS_KV_TIER=1)
 endif()
 
-add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES} src/shelf/kernels/dflash2/coarse_head.hip)
+add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES} src/shelf/kernels/optimized/linear/head_screen.hip)
 target_compile_features(shelf_kernels_optimized PRIVATE cxx_std_20)
 target_include_directories(shelf_kernels_optimized PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_kernels_optimized PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

@@ -9,6 +9,7 @@
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
 #include <shelf/kernels/optimized/embedding.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/weights/matrix_weight.h>
 #include <hip/hip_runtime.h>
 
@@ -58,6 +59,11 @@ struct DFlash2ExecutorConfig {
     // `target_embed_tokens` as the single table.
     shelf::kernel::EmbeddingShardTable target_embed_shards{};
     std::size_t coarse_head_bytes = 0;
+    const void* shared_head_screen_codes = nullptr;
+    const uint16_t* shared_head_screen_scales = nullptr;
+    const void* shared_head_screen_source = nullptr;
+    shelf::kernel::HeadScreenMode shared_head_screen_mode = shelf::kernel::HeadScreenMode::Off;
+    uint32_t shared_head_screen_hot = 0;
     hipStream_t init_stream = nullptr;
 };
 
@@ -134,7 +140,12 @@ struct DFlash2Executor {
     gpu::Tensor activation_codes;
     gpu::Tensor activation_scales;
     gpu::Tensor exl3_lm_head_accum;
-    gpu::Tensor coarse_head;
+    gpu::Tensor head_screen_codes;
+    gpu::Tensor head_screen_scales;
+    const void* head_screen_codes_ptr = nullptr;
+    const uint16_t* head_screen_scales_ptr = nullptr;
+    shelf::kernel::HeadScreenMode head_screen_mode = shelf::kernel::HeadScreenMode::Off;
+    uint32_t head_screen_hot = 0;
 
     gpu::Tensor conv_row_has_prev;
     gpu::Tensor batch_descriptors;

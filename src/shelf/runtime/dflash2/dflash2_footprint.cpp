@@ -9,6 +9,7 @@
 #include <shelf/kernels/dflash2/batch.h>
 #include <shelf/kernels/dflash2/topk.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 
 #include <algorithm>
 #include <cstring>
@@ -37,10 +38,13 @@ std::size_t rows_for(const ::shelf::runtime::DFlash2Config& config, uint32_t dra
 std::size_t dflash2_coarse_head_bytes(const weights::MatrixWeight& head) noexcept {
     if (head.encoding != weights::MatrixEncoding::Exl3 ||
         head.quant_spec != quantization::QuantSpecId::EXL3_MUL24_INT8_V1 ||
-        head.exl3_ka != 6 || head.exl3_half || head.partition || head.preshuffled ||
-        head.cols != 5120 || head.k_padded != head.cols || head.rows != 248320)
+        head.exl3_rate_blocks.ndim() != 0u || head.exl3_ka != 6 || head.exl3_half || head.partition || head.preshuffled ||
+        head.k_padded != head.cols || head.cols == 0u || (head.cols % 128u) != 0u ||
+        head.rows == 0u || (head.rows % 128u) != 0u ||
+        (head.rows / 128u) > shelf::kernel::kHeadScreenMaxBlocks)
         return 0;
-    return size_t(head.rows) * head.cols * 3 / 8;
+    return shelf::kernel::head_screen_table_bytes(
+        head.rows, head.cols, shelf::kernel::default_head_screen_mode());
 }
 
 std::size_t dflash2_codebook_bytes(const ::shelf::runtime::DFlash2Config& config,

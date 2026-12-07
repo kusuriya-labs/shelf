@@ -2026,7 +2026,20 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             }
         }
         runtime::dflash2::DFlash2ExecutorConfig draft_config;
-        draft_config.coarse_head_bytes = self.state.config_.dflash2_coarse_bytes;
+        const char* df_coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
+        if (!self.state.config_.require_exact_logits && !target_lm_head_sharded &&
+            (df_coarse == nullptr || std::strcmp(df_coarse, "0") != 0)) {
+            draft_config.coarse_head_bytes = self.state.config_.dflash2_coarse_bytes;
+            const auto& target_exec = self.state.executor();
+            if (target_exec.head_screen_source != nullptr &&
+                target_exec.head_screen_mode != shelf::kernel::HeadScreenMode::Off) {
+                draft_config.shared_head_screen_codes = target_exec.head_screen_codes.data<void>();
+                draft_config.shared_head_screen_scales = target_exec.head_screen_scales.data<uint16_t>();
+                draft_config.shared_head_screen_source = target_exec.head_screen_source;
+                draft_config.shared_head_screen_mode = target_exec.head_screen_mode;
+                draft_config.shared_head_screen_hot = target_exec.head_screen_hot;
+            }
+        }
         draft_config.init_stream = self.state.stream();
         draft_config.max_rows = static_cast<uint32_t>(config.dflash_config.block_size);
         draft_config.max_batch_rows = batch_max_rows;

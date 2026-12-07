@@ -1,5 +1,6 @@
 #include <shelf/runtime/dflash2_config.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 
 #include <cstdio>
 #include <string>
@@ -81,8 +82,10 @@ int main() {
     head.rows = config.vocab_size;
     head.k_padded = head.cols = config.hidden_size;
     head.exl3_ka = 6;
-    check(shelf::runtime::dflash2_coarse_head_bytes(head) == 476774400u,
-          "packed three-bit head covers every vocabulary row");
+    const auto expected_screen_bytes = shelf::kernel::head_screen_table_bytes(
+        head.rows, head.cols, shelf::kernel::default_head_screen_mode());
+    check(shelf::runtime::dflash2_coarse_head_bytes(head) == expected_screen_bytes,
+          "head screen bytes match configured mode");
     head.exl3_ka = 4;
     check(shelf::runtime::dflash2_coarse_head_bytes(head) == 0u,
           "unsupported trellis uses the full head");

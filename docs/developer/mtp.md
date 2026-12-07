@@ -268,9 +268,11 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    を使い、複数行を含む場合は通常の `PREFILL` で実行する。
 2. **draft loop**: `i = 1..K-1` について、token は `draft[i-1]`、hidden は直前の
    MTP normed hidden、position は `position + i - 1`。greedy で `draft[i]` を得る。
-   Qwen4 を単一 GPU で実行し、バッチ内の全要求が greedy で、非分割の EXL3-INT8 6-bit `lm_head` を使う場合は、ロード時に生成した 3-bit 粗ヘッド
-   （`SHELF_MTP_COARSE_HEAD=1` 既定有効、`SHELF_MTP_COARSE_HEAD_KEEP` で上位ブロックの
-   6-bit 精査数を調整）をドラフト生成段のみに使用する。target verify は元の 6-bit `lm_head` を使う。
+   単一 GPU で非分割の EXL3-INT8 6-bit `lm_head` を使う場合、target Executor がロード時に
+   3-bit の語彙テーブルを構築する。通常のデコード、target verify、MTP ドラフトは同じ
+   テーブルを参照する。1〜8 行の射影で候補ブロックを選び、元の重みで精査する。
+   `SHELF_MTP_COARSE_HEAD_KEEP` でドラフト側の精査数を上書きできる。
+   `SHELF_MTP_COARSE_HEAD=0` でドラフト側の射影をフル 6-bit に戻せる。
    検証の行数やバッチ構成が変わると、近接した logits の丸めで greedy の生成列が変わる場合がある。
    [分割実行と greedy の実測](../perf/qwen4-mtp-ranks.md) を参照。
    同一 draft 長かつ単一 rank の batch / 単発 draft では、`submit_batch` と

@@ -6,6 +6,24 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## Qwen4-35B-A3B の 3-bit 語彙射影（R9700、単一要求）
+
+R9700 1 枚、ROCm 10.2、Release、HIP Graph 有効。Qwen4-35B-A3B EXL3-INT8 4 bpw と
+`rotg4:k4v4` を使い、`c19184b2` と 3-bit 語彙テーブルを有効にした版を同じ GPU で比較した。
+`shelf-compute --serve-stdio` に 2,058 トークンを入力し、温度 0、prefix cache 無効で
+128 トークン生成した。変更前・変更後・変更後・変更前の順にプロセスを起動し、それぞれ
+32 トークンのウォームアップ後に 3 回測定した。表は各版 6 回の `decode_tok_s` の中央値。
+MTP の候補数は 2、DFlash2 は FP8 ドラフターで実効候補数は 6。
+
+| 方式 | 変更前（tok/s） | 3-bit 既定（tok/s） | 増減 |
+| --- | ---: | ---: | ---: |
+| AR | 122.15 | 126.45 | +3.52% |
+| MTP2 | 124.35 | 126.05 | +1.37% |
+| DFlash2 | 73.15 | 74.65 | +2.05% |
+
+各方式で変更前後の生成 ID は 128 個すべて一致した。語彙数 248,320、隠れ次元 2,048 の
+テーブルは 198,656,000 バイトで、MTP と DFlash2 は target と共有する。
+
 ## 2026-12-07 Qwen4-35B-A3B EXL3-INT8 4 bpw QSA Sparse Prefill 再設計（R9700）
 
 Radeon AI PRO R9700（`gfx1201`）1 枚、ROCm 10.2、Release、HIP Graph 有効、`Qwen4-35B-A3B` EXL3-INT8 4 bpw（EXL3-INT8 重みフォーマットおよび `rotg4:k4v4` KV フォーマット無変更）、`--ple-prefetch 1`、`shelf-bench pp --mode forward` での同一環境 Before（`c98e8028`）対 After 実測比較である。

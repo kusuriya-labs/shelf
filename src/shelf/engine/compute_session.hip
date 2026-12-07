@@ -372,6 +372,7 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     exec_config.tp_combine_f32 = state.config_.tp_combine_f32;
     exec_config.max_context_tokens = state.config_.max_seq_len + 1u;
     exec_config.backend = state.config_.decode_backend;
+    exec_config.disable_head_screen = state.config_.require_exact_logits;
     exec_config.emit_normed_token_hidden = state.config_.mtp;
     if (exec_config.emit_normed_token_hidden) {
         const std::uint32_t width = state.model_->mtp_token_hidden_width();
@@ -488,30 +489,6 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
         return plan;
     };
 
-    const std::size_t arena_free = state.arena_->capacity() - state.arena_->used();
-    const std::size_t executor_reserve =
-        std::max(exec_plan.arena_bytes, state.config_.working_set_reserve_bytes);
-    const std::size_t base_reserve = executor_reserve + prefix_bytes.total() +
-        prefix_capture_bytes + drafter_total_bytes;
-    const char* coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
-    std::size_t optional_coarse_bytes = 0u;
-    if (state.config_.draft_config_ready && state.config_.tp == 1 &&
-        (coarse == nullptr || std::strcmp(coarse, "0") != 0)) {
-        const auto bytes = runtime::dflash2_coarse_head_bytes(state.model_->lm_head());
-        if (arena_free >= base_reserve + kv_required_bytes + bytes) {
-            state.config_.dflash2_coarse_bytes = bytes;
-            optional_coarse_bytes = bytes;
-            drafter_runtime_bytes += bytes;
-        }
-    }
-    if (state.config_.mtp && state.config_.tp == 1 && state.config_.expert_parallel == 1) {
-        const auto bytes = models::mtp_coarse_head_reserve_bytes(*state.model_);
-        if (arena_free >= base_reserve + kv_required_bytes + optional_coarse_bytes + bytes) {
-            optional_coarse_bytes += bytes;
-            drafter_runtime_bytes += bytes;
-        }
-    }
-
     runtime::LocalRuntimePrepareRequest prepare_request;
     prepare_request.plan = std::move(exec_plan);
     prepare_request.topology = runtime::MemoryTopology::Single;
@@ -528,7 +505,6 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
     prepare_request.budget.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
     prepare_request.budget.prefix_capture_bytes = prefix_capture_bytes;
     prepare_request.budget.draft_runtime_bytes = drafter_total_bytes;
-    prepare_request.budget.optional_reserve_bytes = optional_coarse_bytes;
     if (state.config_.draft_config_ready &&
         prepare_request.budget.safety_margin_bytes == 0u) {
         prepare_request.budget.safety_margin_bytes = 16ull * 1024ull * 1024ull;
