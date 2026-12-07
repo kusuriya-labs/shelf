@@ -37,7 +37,7 @@ Status PleInputRuntime::prepare(const ::shelf::scheduling::ScheduledBatch& batch
         return Status::unsupported(
             "the PLE input gather needs host token ids", __FILE__, __LINE__);
     }
-    out.assign(static_cast<std::size_t>(batch.num_tokens) * hidden_, bf16_t{0});
+    out.resize(static_cast<std::size_t>(batch.num_tokens) * hidden_);
     std::uint32_t row_offset = 0;
     for (std::uint32_t i = 0; i < batch.num_requests; ++i) {
         const auto& request = batch.requests[i];
@@ -64,14 +64,11 @@ Status PleInputRuntime::prepare(const ::shelf::scheduling::ScheduledBatch& batch
         const std::size_t count = request.num_tokens;
         const std::span<const std::int32_t> tokens(
             batch.token_ids + request.token_begin, count);
-        auto rows = table_->gather_bf16_batch(history, tokens);
-        if (!rows.ok()) return rows.status();
-        if (rows.value().size() != count * hidden_) {
-            return Status::invalid_state("PLE gather width mismatch", __FILE__,
-                                         __LINE__);
-        }
-        std::copy(rows.value().begin(), rows.value().end(),
-                  out.begin() + static_cast<std::size_t>(row_offset) * hidden_);
+        const std::span<bf16_t> dst_slice(
+            out.data() + static_cast<std::size_t>(row_offset) * hidden_,
+            count * hidden_);
+        Status gathered = table_->gather_bf16_batch_into(history, tokens, dst_slice);
+        if (!gathered.ok()) return gathered;
         history.insert(history.end(), tokens.begin(), tokens.end());
         row_offset += request.num_tokens;
     }

@@ -114,6 +114,28 @@ int check_head() {
                 }
             }
         }
+        args.mask_unselected_logits = true;
+        if (shelf::kernel::launch_dflash2_coarse_head(args, nullptr) != hipSuccess) return 1;
+        std::vector<float> masked_logits(rows * n);
+        if (hipMemcpy(masked_logits.data(), args.logits, masked_logits.size() * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) return 1;
+        for (uint32_t row = 0; row < rows; ++row) {
+            for (uint32_t col = 0; col < n; ++col) {
+                const auto i = row * n + col;
+                const bool fine = selected[col / 128];
+                const float ref = fine ? output[row * stride + col] : -INFINITY;
+                if (masked_logits[i] != ref) return 1;
+            }
+        }
+        args.keep = 0;
+        args.maxima = nullptr;
+        args.selected = nullptr;
+        args.mask_unselected_logits = false;
+        if (shelf::kernel::launch_dflash2_coarse_head(args, nullptr) != hipSuccess) return 1;
+        std::vector<float> coarse_null(rows * n);
+        if (hipMemcpy(coarse_null.data(), args.logits, coarse_null.size() * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) return 1;
+        if (coarse_null != coarse) return 1;
     }
     double error = 0.0, norm = 0.0;
     for (uint32_t r = 0; r < rows; ++r) {

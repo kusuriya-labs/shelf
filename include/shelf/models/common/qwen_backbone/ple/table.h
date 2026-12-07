@@ -81,6 +81,9 @@ public:
     Result<std::vector<bf16_t>> gather_bf16(const std::vector<std::int32_t>& history,
                                             std::size_t out_len) const;
 
+    Status gather_bf16_into(const std::vector<std::int32_t>& history,
+                            std::size_t out_len, std::span<bf16_t> out) const;
+
     Result<std::vector<bf16_t>> gather_bf16_stateless(
         const std::vector<std::int32_t>& prefix_tail,
         std::span<const std::int32_t> tokens) const;
@@ -88,6 +91,11 @@ public:
     Result<std::vector<bf16_t>> gather_bf16_batch(
         const std::vector<std::int32_t>& prefix_tail,
         std::span<const std::int32_t> tokens) const;
+
+    Status gather_bf16_batch_into(
+        const std::vector<std::int32_t>& prefix_tail,
+        std::span<const std::int32_t> tokens,
+        std::span<bf16_t> out) const;
 
 
 private:

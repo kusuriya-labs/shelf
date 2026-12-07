@@ -134,12 +134,17 @@ int main() {
             std::vector<std::int32_t> prefix;
             std::vector<std::int32_t> tokens;
         };
+        std::vector<std::int32_t> long_tokens(128u);
+        for (std::size_t i = 0; i < long_tokens.size(); ++i) {
+            long_tokens[i] = (i % 17u == 0u) ? eos : static_cast<std::int32_t>(1u + (i * 7u) % 90u);
+        }
         const std::vector<BatchCase> cases = {
             {{1, 2}, {3}},
             {{1, 2, 3}, {4, 5, 6, 7, 8}},
             {{}, {10, 20, eos, 30, 40, 50, 60, 70}},
             {{7, 8, 9}, {}},
             {{5}, {eos, eos, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}},
+            {{2, 4}, long_tokens},
         };
         for (std::size_t c = 0; c < cases.size(); ++c) {
             auto got = table.gather_bf16_batch(cases[c].prefix, cases[c].tokens);

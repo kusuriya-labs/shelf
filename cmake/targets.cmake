@@ -317,7 +317,7 @@ if(SHELF_ENABLE_KV_TIER)
     target_compile_definitions(shelf_runtime PUBLIC SHELF_HAS_KV_TIER=1)
 endif()
 
-add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES})
+add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES} src/shelf/kernels/dflash2/coarse_head.hip)
 target_compile_features(shelf_kernels_optimized PRIVATE cxx_std_20)
 target_include_directories(shelf_kernels_optimized PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_kernels_optimized PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -328,7 +328,6 @@ shelf_set_hip_archs(shelf_kernels_optimized)
 add_library(shelf_kernels_dflash2 STATIC
     src/shelf/kernels/dflash2/attention.hip
     src/shelf/kernels/dflash2/candidate_selector.hip
-    src/shelf/kernels/dflash2/coarse_head.hip
     src/shelf/kernels/dflash2/feature_concat.hip
     src/shelf/kernels/dflash2/grouped_dynamic_conv.hip
     src/shelf/kernels/dflash2/kv_ring.hip

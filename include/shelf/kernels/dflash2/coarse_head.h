@@ -28,6 +28,7 @@ struct DFlash2CoarseHeadArgs {
     uint32_t code_stride;
     uint32_t scale_stride;
     uint32_t keep;
+    bool mask_unselected_logits = false;
 };
 
 hipError_t launch_dflash2_coarse_head(const DFlash2CoarseHeadArgs& args, hipStream_t stream);

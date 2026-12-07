@@ -337,6 +337,15 @@ Status build_host_execution_context(
         ctx.exl3_rowsum = ws_base + exl3_rowsum_offset;
         ctx.exl3_rowsum_bytes = workspace_bytes - exl3_rowsum_offset;
     }
+    if (executor.coarse_lm_head.ndim() != 0u && executor.coarse_lm_head_source != nullptr) {
+        ctx.coarse_lm_head = executor.coarse_lm_head.data<uint32_t>();
+        ctx.coarse_lm_head_source = executor.coarse_lm_head_source;
+        ctx.coarse_lm_head_maxima = executor.coarse_lm_head_maxima.ndim() != 0u
+            ? executor.coarse_lm_head_maxima.data<float>() : nullptr;
+        ctx.coarse_lm_head_selected = executor.coarse_lm_head_selected.ndim() != 0u
+            ? executor.coarse_lm_head_selected.data<int32_t>() : nullptr;
+        ctx.coarse_lm_head_keep = executor.coarse_lm_head_keep;
+    }
     ctx.error_word = status_ptr;
     ctx.bucket_m = static_cast<uint32_t>(program.row_bucket);
     ctx.staging = executor.dispatch_staging;
@@ -853,8 +862,12 @@ Result<PendingBatch> submit_co_batch(
     prep.num_tokens = N;
     prep.num_requests = R;
 
+    const uint8_t sslot = options.staging_slot & 1u;
     auto* input_ids = executor.input_ids.data<int32_t>();
-    auto* staging = reinterpret_cast<::shelf::runtime::DeviceRequestDescriptor*>(executor.host_request_staging);
+    auto* staging = reinterpret_cast<::shelf::runtime::DeviceRequestDescriptor*>(
+                        executor.host_request_staging) +
+                    static_cast<std::size_t>(sslot) *
+                        executor.config.max_scheduled_requests * 3u;
     auto* pending_commits = static_cast<PendingRequestCommit*>(executor.host_pending_staging);
     uint32_t output_count = 0;
     uint32_t sampled_count = 0;
@@ -1253,6 +1266,7 @@ Result<PendingBatch> submit_co_batch(
     pending.commits = pending_commits;
     pending.commit_count = R;
     pending.submission_id = submission_id;
+    pending.staging_slot = sslot;
 
     hipEvent_t done = nullptr;
     hipError_t ce2 = hipEventCreateWithFlags(&done, hipEventDisableTiming);
@@ -1348,7 +1362,10 @@ Result<PendingBatch> submit_co_batch(
     const bool dflash_verify_rows_supported =
         !dflash_verify || N == 4u || N == 8u || N == 10u || N == 16u;
     const bool use_batch_graph_cache =
-        !dflash_verify && (R > 1u || ((verify_graph || prefill_graph) && options.use_verify_graph));
+        !dflash_verify &&
+        (R > 1u || sslot != 0u ||
+         batch.token_ids_location == ::shelf::runtime::TokenIdsLocation::Device ||
+         ((verify_graph || prefill_graph) && options.use_verify_graph));
     const auto& custom_decode = executor.config.custom_decode;
     const bool restrict_single_decode = custom_decode.restrict_graph_to_single_decode;
     const char* single_decode_env = custom_decode.single_decode_graph_env_override != nullptr
@@ -1604,12 +1621,14 @@ Result<PendingBatch> submit_co_batch(
         (exec_role == ::shelf::runtime::ExecutionRole::Decode || verify_graph || prefill_graph);
     auto stage_graph_inputs = [&]() {
         if (!token_ids_on_device) {
-            std::memcpy(executor.host_token_graph_staging, batch.token_ids,
-                        N * sizeof(int32_t));
-            token_src = executor.host_token_graph_staging;
+            auto* token_slot = static_cast<int32_t*>(executor.host_token_graph_staging) +
+                               static_cast<std::size_t>(sslot) * executor.config.max_batch_rows;
+            std::memcpy(token_slot, batch.token_ids, N * sizeof(int32_t));
+            token_src = token_slot;
         }
-        std::memcpy(executor.host_ctx_graph_staging, &host_ctx, sizeof(host_ctx));
-        ctx_src = executor.host_ctx_graph_staging;
+        auto* ctx_slot = executor.host_ctx_graph_staging + sslot;
+        std::memcpy(ctx_slot, &host_ctx, sizeof(host_ctx));
+        ctx_src = ctx_slot;
     };
     uint32_t attention_plan_key = 0u;
     uint32_t graph_qsa_window_count = 0u;
@@ -1785,8 +1804,8 @@ Result<PendingBatch> submit_co_batch(
 
         stq = launch_program_run(executor, *program, ctx, stream, dispatch_count, gpu_started);
         if (!stq.ok()) return stq;
-        auto* host_status = static_cast<uint32_t*>(executor.host_status_staging);
-        if (host_status == nullptr) {
+        auto* host_status = static_cast<uint32_t*>(executor.host_status_staging) + sslot;
+        if (executor.host_status_staging == nullptr) {
             return Status::invalid_state("host status staging not allocated",
                                          __FILE__, __LINE__);
         }
@@ -1884,6 +1903,9 @@ Result<PendingBatch> submit_co_batch(
                     s.tree_committed_end_rows == options.tree_committed_end_rows &&
                     s.tree_row_parent == options.tree_row_parent &&
                     s.rope_positions == options.rope_positions &&
+                    s.coarse_lm_head_ptr == ctx.coarse_lm_head &&
+                    s.coarse_lm_head_keep == ctx.coarse_lm_head_keep &&
+                    s.staging_slot == sslot &&
                     s.token_device_src == graph_token_dev;
             };
             GraphCacheSlot* gslot = nullptr;
@@ -2039,6 +2061,9 @@ Result<PendingBatch> submit_co_batch(
                             gslot->tree_committed_end_rows = options.tree_committed_end_rows;
                             gslot->tree_row_parent = options.tree_row_parent;
                             gslot->rope_positions = options.rope_positions;
+                            gslot->coarse_lm_head_ptr = ctx.coarse_lm_head;
+                            gslot->coarse_lm_head_keep = ctx.coarse_lm_head_keep;
+                            gslot->staging_slot = sslot;
                             gslot->token_device_src = graph_token_dev;
                             gslot->valid = true;
                             if (hipGraphLaunch(ge, stream) == hipSuccess) {
@@ -2224,6 +2249,11 @@ Executor::Executor(Executor&& other) noexcept
       sampled_tokens(std::move(other.sampled_tokens)),
       token_hidden(std::move(other.token_hidden)),
       normed_token_hidden(std::move(other.normed_token_hidden)),
+      coarse_lm_head(std::move(other.coarse_lm_head)),
+      coarse_lm_head_maxima(std::move(other.coarse_lm_head_maxima)),
+      coarse_lm_head_selected(std::move(other.coarse_lm_head_selected)),
+      coarse_lm_head_source(other.coarse_lm_head_source),
+      coarse_lm_head_keep(other.coarse_lm_head_keep),
       pipeline_input_hidden(std::move(other.pipeline_input_hidden)),
       pipeline_output_hidden(std::move(other.pipeline_output_hidden)),
       dflash_target_hidden(std::move(other.dflash_target_hidden)),
@@ -2298,6 +2328,11 @@ Executor::Executor(Executor&& other) noexcept
     other.sampled_tokens = gpu::Tensor{};
     other.token_hidden = gpu::Tensor{};
     other.normed_token_hidden = gpu::Tensor{};
+    other.coarse_lm_head = gpu::Tensor{};
+    other.coarse_lm_head_maxima = gpu::Tensor{};
+    other.coarse_lm_head_selected = gpu::Tensor{};
+    other.coarse_lm_head_source = nullptr;
+    other.coarse_lm_head_keep = 0;
     other.pipeline_input_hidden = gpu::Tensor{};
     other.pipeline_output_hidden = gpu::Tensor{};
     other.dflash_target_hidden = {};
@@ -2413,6 +2448,11 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         sampled_tokens = std::move(other.sampled_tokens);
         token_hidden = std::move(other.token_hidden);
         normed_token_hidden = std::move(other.normed_token_hidden);
+        coarse_lm_head = std::move(other.coarse_lm_head);
+        coarse_lm_head_maxima = std::move(other.coarse_lm_head_maxima);
+        coarse_lm_head_selected = std::move(other.coarse_lm_head_selected);
+        coarse_lm_head_source = other.coarse_lm_head_source;
+        coarse_lm_head_keep = other.coarse_lm_head_keep;
         pipeline_input_hidden = std::move(other.pipeline_input_hidden);
         pipeline_output_hidden = std::move(other.pipeline_output_hidden);
         dflash_target_hidden = std::move(other.dflash_target_hidden);
@@ -2480,6 +2520,11 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.sampled_tokens = gpu::Tensor{};
         other.token_hidden = gpu::Tensor{};
         other.normed_token_hidden = gpu::Tensor{};
+        other.coarse_lm_head = gpu::Tensor{};
+        other.coarse_lm_head_maxima = gpu::Tensor{};
+        other.coarse_lm_head_selected = gpu::Tensor{};
+        other.coarse_lm_head_source = nullptr;
+        other.coarse_lm_head_keep = 0;
         other.pipeline_input_hidden = gpu::Tensor{};
         other.pipeline_output_hidden = gpu::Tensor{};
         other.dflash_target_hidden = {};
@@ -2706,6 +2751,11 @@ Status executor_shutdown(Executor& ex) noexcept {
     ex.output_hidden = gpu::Tensor{};
     ex.token_hidden = gpu::Tensor{};
     ex.normed_token_hidden = gpu::Tensor{};
+    ex.coarse_lm_head = gpu::Tensor{};
+    ex.coarse_lm_head_maxima = gpu::Tensor{};
+    ex.coarse_lm_head_selected = gpu::Tensor{};
+    ex.coarse_lm_head_source = nullptr;
+    ex.coarse_lm_head_keep = 0;
     ex.pipeline_input_hidden = gpu::Tensor{};
     ex.pipeline_output_hidden = gpu::Tensor{};
     for (auto& tap : ex.dflash_target_hidden) tap = gpu::Tensor{};
@@ -2750,12 +2800,14 @@ PendingBatch::PendingBatch(PendingBatch&& other) noexcept
       commits(other.commits),
       commit_count(other.commit_count),
       submission_id(other.submission_id),
-      generation(other.generation) {
+      generation(other.generation),
+      staging_slot(other.staging_slot) {
     other.done = nullptr;
     other.commits = nullptr;
     other.commit_count = 0;
     other.submission_id = 0;
     other.generation = 0;
+    other.staging_slot = 0;
 }
 
 PendingBatch& PendingBatch::operator=(PendingBatch&& other) noexcept {
@@ -2767,10 +2819,13 @@ PendingBatch& PendingBatch::operator=(PendingBatch&& other) noexcept {
         commit_count = other.commit_count;
         submission_id = other.submission_id;
         generation = other.generation;
+        staging_slot = other.staging_slot;
         other.done = nullptr;
         other.commits = nullptr;
         other.commit_count = 0;
         other.submission_id = 0;
+        other.generation = 0;
+        other.staging_slot = 0;
     }
     return *this;
 }
@@ -3440,7 +3495,7 @@ Result<Executor> create_executor_from_plan(
     ex.batch_context_storage = bctx_res.release();
     ex.batch_context = ex.batch_context_storage.device_struct.data<::shelf::runtime::DeviceBatchContext>();
 
-    std::size_t staging_bytes = static_cast<std::size_t>(R) * 3u * sizeof(::shelf::runtime::DeviceRequestDescriptor);
+    std::size_t staging_bytes = static_cast<std::size_t>(R) * 6u * sizeof(::shelf::runtime::DeviceRequestDescriptor);
     void* host_ptr = nullptr;
     hipError_t herr = hipHostMalloc(&host_ptr, staging_bytes);
     if (herr != hipSuccess) {
@@ -3473,12 +3528,13 @@ Result<Executor> create_executor_from_plan(
 
     {
         void* status_host = nullptr;
-        hipError_t sterr = hipHostMalloc(&status_host, sizeof(uint32_t));
+        hipError_t sterr = hipHostMalloc(&status_host, 2u * sizeof(uint32_t));
         if (sterr != hipSuccess) {
             return Status::hip_error("hipHostMalloc host_status_staging",
                                      hipGetErrorString(sterr), __FILE__, __LINE__);
         }
-        *static_cast<uint32_t*>(status_host) = 0u;
+        static_cast<uint32_t*>(status_host)[0] = 0u;
+        static_cast<uint32_t*>(status_host)[1] = 0u;
         ex.host_status_staging = status_host;
     }
     {
@@ -3490,7 +3546,7 @@ Result<Executor> create_executor_from_plan(
 #ifdef SHELF_HIP_GRAPH
     {
         const std::size_t token_graph_bytes =
-            static_cast<std::size_t>(plan.max_batch_rows) * sizeof(int32_t);
+            static_cast<std::size_t>(plan.max_batch_rows) * 2u * sizeof(int32_t);
         void* token_graph_host = nullptr;
         hipError_t tgrerr = hipHostMalloc(&token_graph_host, token_graph_bytes);
         if (tgrerr != hipSuccess) {
@@ -3503,7 +3559,7 @@ Result<Executor> create_executor_from_plan(
     {
         void* ctx_graph_host = nullptr;
         hipError_t cgrerr = hipHostMalloc(&ctx_graph_host,
-            sizeof(::shelf::runtime::DeviceBatchContext));
+            2u * sizeof(::shelf::runtime::DeviceBatchContext));
         if (cgrerr != hipSuccess) {
             return Status::hip_error("hipHostMalloc host_ctx_graph_staging",
                                        hipGetErrorString(cgrerr), __FILE__, __LINE__);
@@ -3976,7 +4032,7 @@ Result<BatchExecutionOutput> complete_batch(
         return Status::invalid_state("host status staging not allocated", __FILE__,
                                      __LINE__);
     }
-    const uint32_t status = *host_status;
+    const uint32_t status = host_status[pending.staging_slot & 1u];
     if (status != static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE)) {
         poison_pending();
         executor.active_submission_id = 0u;
@@ -4026,6 +4082,65 @@ Result<BatchExecutionOutput> complete_batch(
     pending.submission_id = 0;
     pending.output = BatchExecutionOutput{};
     return out;
+}
+
+Status release_pending_batch_async(
+    Executor& executor,
+    PendingBatch&& pending) noexcept {
+    if (pending.done == nullptr) {
+        return Status::invalid_state("pending has no completion", __FILE__, __LINE__);
+    }
+    if (pending.submission_id == 0u ||
+        executor.active_submission_id != pending.submission_id) {
+        return Status::invalid_state(
+            "pending batch does not belong to active executor submission",
+            __FILE__, __LINE__);
+    }
+    if (executor.cpu_moe || executor.after_batch) {
+        return Status::unsupported("async batch release requires direct gpu execution",
+                                   __FILE__, __LINE__);
+    }
+    auto poison_pending = [&]() noexcept {
+        for (uint32_t i = 0; i < pending.commit_count; ++i) {
+            poison_if_current(pending.commits[i].sequence, pending.commits[i].handle);
+        }
+    };
+    hipError_t de = hipEventDestroy(pending.done);
+    pending.done = nullptr;
+    if (de != hipSuccess) {
+        poison_pending();
+        executor.active_submission_id = 0u;
+        return Status::hip_error("hipEventDestroy", hipGetErrorString(de), __FILE__, __LINE__);
+    }
+    for (uint32_t i = 0; i < pending.commit_count; ++i) {
+        const PendingRequestCommit& c = pending.commits[i];
+        if (c.sequence == nullptr) {
+            poison_pending();
+            executor.active_submission_id = 0u;
+            return Status::invalid_state("pending request sequence is null", __FILE__, __LINE__);
+        }
+        auto st = validate_sequence_append_commit(*c.sequence, c.handle, c.committed_tokens);
+        if (!st.ok()) {
+            poison_pending();
+            executor.active_submission_id = 0u;
+            return st;
+        }
+    }
+    for (uint32_t i = 0; i < pending.commit_count; ++i) {
+        const PendingRequestCommit& c = pending.commits[i];
+        auto st = commit_sequence_append(*c.sequence, c.handle, c.committed_tokens);
+        if (!st.ok()) {
+            poison_pending();
+            executor.active_submission_id = 0u;
+            return st;
+        }
+    }
+    executor.active_submission_id = 0u;
+    pending.commits = nullptr;
+    pending.commit_count = 0;
+    pending.submission_id = 0;
+    pending.output = BatchExecutionOutput{};
+    return Status::make_ok();
 }
 
 Result<PendingBatch> submit_batch(

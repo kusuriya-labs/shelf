@@ -91,9 +91,11 @@ __global__ void coarse_rotate(DFlash2CoarseHeadArgs a) {
     v.z *= kInvSqrt128 * f16_bits_to_f32(a.svh[col + 2]);
     v.w *= kInvSqrt128 * f16_bits_to_f32(a.svh[col + 3]);
     *reinterpret_cast<float4*>(a.logits + offset) = v;
-    float peak = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d));
-    if (!lane) a.maxima[blockIdx.y * (a.vocab / 128) + group] = peak;
+    if (a.maxima) {
+        float peak = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+        for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d));
+        if (!lane) a.maxima[blockIdx.y * (a.vocab / 128) + group] = peak;
+    }
 }
 
 __global__ void rank_blocks(DFlash2CoarseHeadArgs a) {
@@ -150,6 +152,7 @@ __global__ void refine_rotate(DFlash2CoarseHeadArgs a) {
         a.accum[offset] = logit;
     } else {
         a.accum[offset] = -INFINITY;
+        if (a.mask_unselected_logits) a.logits[offset] = -INFINITY;
     }
 }
 }
@@ -165,7 +168,7 @@ hipError_t build_dflash2_coarse_head(const uint16_t* trellis, uint32_t* packed,
 
 hipError_t launch_dflash2_coarse_head(const DFlash2CoarseHeadArgs& a, hipStream_t stream) {
     if (!a.packed || !a.trellis || !a.svh || !a.activations || !a.scales ||
-        !a.accum || !a.logits || !a.maxima || !a.selected || !a.rows ||
+        !a.accum || !a.logits || (a.keep && (!a.maxima || !a.selected)) || !a.rows ||
         a.rows > kDFlash2CoarseMaxRows || !a.vocab || a.vocab % 128 ||
         !a.hidden || a.hidden % 128 || a.code_stride < a.hidden || a.code_stride % 8 ||
         a.scale_stride < a.hidden / 128 || a.vocab / 128 > kDFlash2CoarseMaxBlocks) return hipErrorInvalidValue;

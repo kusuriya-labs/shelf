@@ -677,33 +677,107 @@ Result<std::vector<float>> PleTable::gather(const std::vector<std::int32_t>& his
     return out;
 }
 
-Result<std::vector<bf16_t>> PleTable::gather_bf16(
-    const std::vector<std::int32_t>& history, std::size_t out_len) const {
+Status PleTable::gather_bf16_into(
+    const std::vector<std::int32_t>& history, std::size_t out_len,
+    std::span<bf16_t> out) const {
     auto rows = ngram_rows(history, out_len);
     if (!rows.ok()) return rows.status();
-    std::vector<bf16_t> out(rows.value().size() * row_width_);
-    std::vector<float> decoded(row_width_);
-    auto dst = out.begin();
-    for (const auto row : rows.value()) {
+    const auto& row_ids = rows.value();
+    const std::size_t total_rows = row_ids.size();
+    const std::size_t expected = total_rows * row_width_;
+    if (out.size() != expected) {
+        return Status::invalid_argument("PLE gather_bf16_into buffer size mismatch",
+                                        __FILE__, __LINE__);
+    }
+    const bool parallel_ok =
+        out_len >= 64u && total_rows >= 256u && (!ngram_ || ngram_->capacity == 0u);
+    if (parallel_ok) {
+        const std::size_t worker_count = std::min<std::size_t>(8u, out_len / 32u);
+        std::vector<Status> errors(worker_count, Status::make_ok());
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count);
+        for (std::size_t w = 0u; w < worker_count; ++w) {
+            const std::size_t begin = total_rows * w / worker_count;
+            const std::size_t end = total_rows * (w + 1u) / worker_count;
+            workers.emplace_back([&, w, begin, end]() {
+                std::vector<float> decoded(row_width_);
+                for (std::size_t i = begin; i < end; ++i) {
+                    Status st = decode_row_into(row_ids[i], true, decoded);
+                    if (!st.ok()) {
+                        errors[w] = st;
+                        return;
+                    }
+                    bf16_t* dst = out.data() + i * row_width_;
+                    for (std::uint32_t j = 0u; j < row_width_; ++j) {
+                        dst[j] = bf16_t{shelf::f32_to_bf16_rne(decoded[j])};
+                    }
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        for (const Status& err : errors) {
+            if (!err.ok()) return err;
+        }
+        return Status::make_ok();
+    }
+    std::array<float, 64> stack_decoded{};
+    std::vector<float> heap_decoded;
+    std::span<float> decoded;
+    if (row_width_ <= stack_decoded.size()) {
+        decoded = std::span<float>(stack_decoded.data(), row_width_);
+    } else {
+        heap_decoded.resize(row_width_);
+        decoded = heap_decoded;
+    }
+    bf16_t* dst = out.data();
+    for (const auto row : row_ids) {
         auto status = decode_row_into(row, true, decoded);
         if (!status.ok()) return status;
-        dst = std::transform(decoded.begin(), decoded.end(), dst, [](float value) {
-            return bf16_t{shelf::f32_to_bf16_rne(value)};
-        });
+        for (std::uint32_t j = 0u; j < row_width_; ++j) {
+            dst[j] = bf16_t{shelf::f32_to_bf16_rne(decoded[j])};
+        }
+        dst += row_width_;
     }
+    return Status::make_ok();
+}
+
+Result<std::vector<bf16_t>> PleTable::gather_bf16(
+    const std::vector<std::int32_t>& history, std::size_t out_len) const {
+    const std::size_t head_count = head_offsets_.size();
+    std::vector<bf16_t> out(out_len * head_count * row_width_);
+    Status st = gather_bf16_into(history, out_len, out);
+    if (!st.ok()) return st;
     return out;
+}
+
+Status PleTable::gather_bf16_batch_into(
+    const std::vector<std::int32_t>& prefix_tail,
+    std::span<const std::int32_t> tokens,
+    std::span<bf16_t> out) const {
+    if (tokens.empty()) {
+        if (!out.empty()) {
+            return Status::invalid_argument("PLE gather_bf16_batch_into non-empty output",
+                                            __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+    const auto tail = std::min<std::size_t>(prefix_tail.size(), ngram_size_ - 1u);
+    std::vector<std::int32_t> history;
+    history.reserve(tail + tokens.size());
+    history.insert(history.end(), prefix_tail.end() - tail, prefix_tail.end());
+    history.insert(history.end(), tokens.begin(), tokens.end());
+    return gather_bf16_into(history, tokens.size(), out);
 }
 
 Result<std::vector<bf16_t>> PleTable::gather_bf16_batch(
     const std::vector<std::int32_t>& prefix_tail,
     std::span<const std::int32_t> tokens) const {
     if (tokens.empty()) return std::vector<bf16_t>{};
-    const auto tail = std::min<std::size_t>(prefix_tail.size(), ngram_size_ - 1u);
-    std::vector<std::int32_t> history;
-    history.reserve(tail + tokens.size());
-    history.insert(history.end(), prefix_tail.end() - tail, prefix_tail.end());
-    history.insert(history.end(), tokens.begin(), tokens.end());
-    return gather_bf16(history, tokens.size());
+    const std::size_t head_count = head_offsets_.size();
+    std::vector<bf16_t> out(tokens.size() * head_count * row_width_);
+    Status st = gather_bf16_batch_into(prefix_tail, tokens, out);
+    if (!st.ok()) return st;
+    return out;
 }
 
 Result<std::vector<bf16_t>> PleTable::gather_bf16_stateless(

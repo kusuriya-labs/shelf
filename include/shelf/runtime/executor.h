@@ -415,6 +415,9 @@ struct GraphCacheSlot {
     const void* tree_committed_end_rows = nullptr;
     const void* tree_row_parent = nullptr;
     const void* rope_positions = nullptr;
+    const void* coarse_lm_head_ptr = nullptr;
+    uint32_t coarse_lm_head_keep = 0;
+    uint8_t staging_slot = 0;
     bool valid = false;
 };
 
@@ -538,6 +541,11 @@ struct Executor {
     gpu::Tensor sampled_tokens;
     gpu::Tensor token_hidden;
     gpu::Tensor normed_token_hidden;
+    gpu::Tensor coarse_lm_head;
+    gpu::Tensor coarse_lm_head_maxima;
+    gpu::Tensor coarse_lm_head_selected;
+    const void* coarse_lm_head_source = nullptr;
+    uint32_t coarse_lm_head_keep = 0;
     gpu::Tensor pipeline_input_hidden;
     gpu::Tensor pipeline_output_hidden;
     std::array<gpu::Tensor, kMaxTargetHiddenTaps> dflash_target_hidden;
@@ -675,6 +683,7 @@ struct PendingBatch {
     uint32_t commit_count = 0;
     uint64_t submission_id = 0;
     uint64_t generation = 0;
+    uint8_t staging_slot = 0;
     PendingBatch() = default;
     ~PendingBatch() noexcept;
     PendingBatch(const PendingBatch&) = delete;
@@ -718,6 +727,7 @@ struct ExecuteBatchOptions {
     bool use_verify_graph = false;
     bool adaptive_dflash2_verify = false;
     bool mask_all_ones = false;
+    uint8_t staging_slot = 0u;
     PrefixBoundaryCapturePlan prefix_capture{};
 };
 
@@ -747,6 +757,10 @@ Result<BatchExecutionOutput> complete_batch(
     Executor& executor,
     PendingBatch&& pending,
     hipStream_t stream);
+
+Status release_pending_batch_async(
+    Executor& executor,
+    PendingBatch&& pending) noexcept;
 
 Result<BatchExecutionOutput> execute_batch(
     Executor& executor,

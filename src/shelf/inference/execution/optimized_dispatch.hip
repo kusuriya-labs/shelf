@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/exl3/decode.h>
+#include <shelf/kernels/dflash2/coarse_head.h>
 #include <shelf/kernels/fused/exl3/rotate_out.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/exl3/row_prepare.h>
@@ -973,20 +974,54 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                 *producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
                 ::shelf::kernel::launch_exl3_mul24_rotate_quantize(
                 x, in.row_stride, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream);
-            if (herr == hipSuccess)
-                herr = ::shelf::kernel::launch_exl3_mul24_gemm(
-                    codes, scales, code_stride, scale_stride_bytes,
-                    static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka,
-                    yprime, n_rows, n, k, splits, stream, nullptr, e.payload.exl3.half_rate, e.exl3_rate_blocks());
-            const bool can_defer = deferred && r0 == 0u && n_rows == rows && n == 5120u &&
-                out_bf16 && e.output_col_total == 0u && !e.has_exl3_linear_dense2b() && rows <= 16u;
-            if (herr == hipSuccess && can_defer) {
-                *deferred = {yprime, svh, out_ptr, rows, n, dst.row_stride, splits};
-            } else if (herr == hipSuccess) {
-                herr = ::shelf::kernel::launch_exl3_mul24_rotate_out(
-                    yprime, svh, out_ptr, out_dtype, n_rows, n, dst.row_stride, splits, stream);
+            const bool use_coarse_head =
+                !out_bf16 && ctx.coarse_lm_head != nullptr &&
+                e.payload.exl3.codes == ctx.coarse_lm_head_source &&
+                e.payload.exl3.ka == 6u && !e.payload.exl3.half_rate &&
+                e.exl3_rate_blocks() == nullptr && r0 == 0u && n_rows == rows &&
+                n_rows <= ::shelf::kernel::kDFlash2CoarseMaxRows &&
+                n <= ::shelf::kernel::kDFlash2CoarseMaxBlocks * 128u &&
+                dst.row_stride == n && e.output_col_offset == 0u &&
+                e.output_col_total == 0u && ctx.actual_stochastic_outputs == 0u &&
+                (ctx.coarse_lm_head_keep == 0u ||
+                 (ctx.coarse_lm_head_maxima != nullptr &&
+                  ctx.coarse_lm_head_selected != nullptr));
+            if (herr == hipSuccess && use_coarse_head) {
+                ::shelf::kernel::DFlash2CoarseHeadArgs coarse_args{
+                    ctx.coarse_lm_head,
+                    static_cast<const uint16_t*>(e.payload.exl3.codes),
+                    svh,
+                    codes,
+                    scales,
+                    yprime,
+                    static_cast<float*>(out_ptr),
+                    ctx.coarse_lm_head_maxima,
+                    ctx.coarse_lm_head_selected,
+                    n_rows,
+                    n,
+                    k,
+                    code_stride,
+                    scale_stride_bytes / 4u,
+                    ctx.coarse_lm_head_keep,
+                    true};
+                herr = ::shelf::kernel::launch_dflash2_coarse_head(coarse_args, stream);
+                launches += ctx.coarse_lm_head_keep != 0u ? 7u : 3u;
+            } else {
+                if (herr == hipSuccess)
+                    herr = ::shelf::kernel::launch_exl3_mul24_gemm(
+                        codes, scales, code_stride, scale_stride_bytes,
+                        static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka,
+                        yprime, n_rows, n, k, splits, stream, nullptr, e.payload.exl3.half_rate, e.exl3_rate_blocks());
+                const bool can_defer = deferred && r0 == 0u && n_rows == rows && n == 5120u &&
+                    out_bf16 && e.output_col_total == 0u && !e.has_exl3_linear_dense2b() && rows <= 16u;
+                if (herr == hipSuccess && can_defer) {
+                    *deferred = {yprime, svh, out_ptr, rows, n, dst.row_stride, splits};
+                } else if (herr == hipSuccess) {
+                    herr = ::shelf::kernel::launch_exl3_mul24_rotate_out(
+                        yprime, svh, out_ptr, out_dtype, n_rows, n, dst.row_stride, splits, stream);
+                }
+                launches += can_defer ? 2u : 3u;
             }
-            launches += can_defer ? 2u : 3u;
         }
         if (herr != hipSuccess)
             return Status::hip_error("exl3 int8 launch", hipGetErrorString(herr), __FILE__, __LINE__);
