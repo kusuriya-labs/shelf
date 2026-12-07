@@ -1,9 +1,12 @@
 import ast
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import importlib
 import json
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -314,6 +317,7 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             tok = self.Tokenizer.from_config(config)
             self.assertEqual(tok.eos_token_id, 248044)
 
+    @torch.inference_mode()
     def test_routed_capture_and_sparse_down_pool(self):
         from exllamav3.modules.block_sparse_mlp import BlockSparseMLP
         from exllamav3.modules.block_sparse_mlp_routing import pool_sparse_down_hessians
@@ -362,23 +366,193 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
                 self.assertEqual(cap[d.key]["count"], 4)
                 self.assertTrue(torch.isfinite(cap[d.key]["H"]).all())
 
-        merged = {}
-        for part in (x[:2], x[2:]):
-            cap = {}
-            sub_sel = selected[:2] if len(part) == 2 else selected[2:]
-            mlp.routing_fn = lambda *args, s=sub_sel: (s, torch.ones_like(s, dtype=torch.float32))
-            with mock.patch("exllamav3.modules.linear.ext.count_inf_nan"):
-                BlockSparseMLP.forward(mlp, part.half(), {"capture": cap})
-            for qmap, hd in cap.items():
-                if qmap not in merged:
-                    merged[qmap] = hd
-                else:
-                    merged[qmap]["H"] += hd["H"]
-                    merged[qmap]["count"] += hd["count"]
+        from exllamav3.conversion.convert_model import capture_module_parallel
+
+        def route(bsz, config, y, params):
+            assigned = params["input_ids"]
+            return assigned, torch.ones_like(assigned, dtype=torch.float32)
+
+        mlp.routing_fn = route
+        mlp.prepare_for_device = lambda x, params: x
+        mlp.forward = lambda x, params: BlockSparseMLP.forward(mlp, x, params)
+        with mock.patch("exllamav3.modules.linear.ext.count_inf_nan"), \
+             mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
+             mock.patch.object(torch.cuda, "synchronize"):
+            merged, refs = capture_module_parallel(
+                types.SimpleNamespace(calibration_all_experts=False), [mlp, mlp], ["cpu", "cpu"], None,
+                [x[:2].half(), x[2:].half()], [selected[:2], selected[2:]],
+                lambda *a: None, lambda *a: None, False, None, None, set())
+        self.assertEqual(set(refs), {0, 1})
+        self.assertEqual(merged["down0"]["count"], 4)
+        self.assertEqual(merged["down1"]["count"], 1)
         pool_sparse_down_hessians(downs, merged, min_rows=4)
         for d, gram in zip(downs, (hot.T @ hot, cold.T @ cold + 3 * expected / 5, 4 * expected / 5)):
             torch.testing.assert_close(merged[d.key]["H"], gram)
             self.assertEqual(merged[d.key]["count"], 4)
+
+    def test_device_selection(self):
+        from quant_devices import resolve_devices
+
+        from exllamav3.conversion.convert_model import calibration_row_shards
+
+        self.assertEqual([len(r) for r in calibration_row_shards(2, range(4), None)], [1, 1, 0, 0])
+        self.assertEqual(resolve_devices("auto", None, 1), ([0], None))
+        self.assertEqual(resolve_devices("2,0", "0.5,2", 3), ([2, 0], [0.5, 2]))
+        for selection, ratios, count in [
+            ("auto", None, 0), ("1,1", None, 2), ("2", None, 2), ("-1", None, 2),
+            ("", None, 2), ("0,", None, 2), ("auto", "1", 2), ("0", "", 1),
+            ("0", "nan", 1), ("0", "inf", 1), ("0", "-1", 1), ("0", "0", 1),
+        ]:
+            with self.subTest(selection=selection, ratios=ratios, count=count), self.assertRaises(ValueError):
+                resolve_devices(selection, ratios, count)
+
+    def test_worker_steals_and_seeds_follow_names(self):
+        from exllamav3.conversion import convert_model as convert
+        from exllamav3.modules.quant.exl3_lib.quantize import rotation_signs
+
+        linears = [types.SimpleNamespace(key=f"experts.{i}.gate", qmap="input", weights_numel=lambda: 64)
+                   for i in range(12)]
+        args = dict(work_dir=".", apply_out_scales=True, codebook="mul1")
+        strategy = {linear.key: 4 for linear in linears}
+        first = threading.Barrier(2, timeout=5)
+        stolen = threading.Event()
+        tls = threading.local()
+        processed = {}
+
+        def quantize(args, group, config, strategy, idx, devices, ratios, capture, state, progress):
+            dev, = devices
+            linear, = group
+            if not getattr(tls, "started", False):
+                tls.started = True
+                first.wait()
+            if dev == 0:
+                self.assertTrue(stolen.wait(5))
+            qa = convert.make_quant_args(args, idx, 4, devices, key=linear.key, qmap=linear.qmap)
+            processed[linear.key] = (dev, rotation_signs(128, "cpu", qa["seed"]), qa["input_seed"])
+            if len(processed) == len(linears) - 1:
+                stolen.set()
+
+        before = torch.get_rng_state()
+        with mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
+             mock.patch.object(torch.cuda, "synchronize"), mock.patch.object(convert, "quantize_group", quantize), \
+             mock.patch.object(convert, "ProgressBar", return_value=nullcontext(mock.Mock())):
+            convert.quantize_linears_parallel(args, linears, None, strategy, 7, [0, 1], [3, 1], None, None)
+        self.assertEqual(len(processed), len(linears))
+        self.assertEqual(sum(dev == 1 for dev, _, _ in processed.values()), len(linears) - 1)
+        self.assertEqual(len({seed for _, _, seed in processed.values()}), 1)
+        outputs = []
+        for linear in reversed(linears):
+            qa = convert.make_quant_args(args, 99, 4, [3], key=linear.key, qmap=linear.qmap)
+            signs = rotation_signs(128, "cpu", qa["seed"])
+            self.assertTrue(torch.equal(processed[linear.key][1], signs))
+            outputs.append(signs)
+        self.assertEqual(torch.unique(torch.stack(outputs), dim=0).shape[0], len(linears))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+    def test_shared_hessian_is_finalized_once(self):
+        from exllamav3.conversion.convert_model import make_quant_args
+        from exllamav3.modules.quant.exl3_lib import quantize
+
+        args = dict(work_dir=".", apply_out_scales=True, codebook="mul1")
+        keys = ["experts.0.gate", "experts.1.up"]
+        qas = [make_quant_args(args, 0, 4, ["cpu"], key=key, qmap="input") for key in keys]
+        barrier = threading.Barrier(2, timeout=5)
+        data = dict(H=torch.eye(128), count=1, finalized=False)
+
+        def finalize(qa):
+            barrier.wait()
+            return quantize.finalize_capture_H(data, qa, False)
+
+        with mock.patch.object(quantize, "block_ldl", wraps=quantize.block_ldl) as factor, \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(finalize, qas)
+        self.assertEqual(factor.call_count, 1)
+        self.assertFalse(first[0])
+        for a, b in zip(first[1:], second[1:]):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+        expected = quantize.rotation_signs(128, "cpu", qas[0]["input_seed"])
+        self.assertTrue(torch.equal(data["su"].flatten(), expected))
+
+    def test_worker_failure_cancels_and_joins(self):
+        from exllamav3.conversion.convert_model import run_device_workers
+
+        first = threading.Barrier(2, timeout=5)
+        stopped = threading.Event()
+
+        def work(i, cancelled):
+            first.wait()
+            if i == 0:
+                raise ValueError("worker failure")
+            self.assertTrue(cancelled.wait(5))
+            stopped.set()
+
+        with mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
+             self.assertRaisesRegex(ValueError, "worker failure"):
+            run_device_workers(None, 2, [0, 1], work, [0])
+        self.assertTrue(stopped.is_set())
+
+    def test_heterogeneous_stealing_targets_slowest_remaining_queue(self):
+        from exllamav3.conversion import convert_model as convert
+
+        linears = [types.SimpleNamespace(key=f"experts.{i}.gate", qmap="input", weights_numel=lambda: 100)
+                   for i in range(18)]
+        args = dict(work_dir=".", apply_out_scales=True, codebook="mul1")
+        strategy = {linear.key: 4 for linear in linears}
+        ready_to_steal = threading.Barrier(3, timeout=5)
+        stole = threading.Event()
+        dev_counts = {0: 0, 1: 0, 2: 0}
+        stolen_from_dev1 = []
+
+        def quantize(args, group, config, strategy, idx, devices, ratios, capture, state, progress):
+            dev, = devices
+            linear, = group
+            dev_counts[dev] += 1
+            if dev == 0 and dev_counts[0] == 7:
+                ready_to_steal.wait()
+                self.assertTrue(stole.wait(5))
+            elif dev == 1 and dev_counts[1] == 1:
+                ready_to_steal.wait()
+                self.assertTrue(stole.wait(5))
+            elif dev == 2 and dev_counts[2] == 3:
+                ready_to_steal.wait()
+            elif dev == 2 and dev_counts[2] == 4:
+                stolen_from_dev1.append(linear.key)
+                stole.set()
+
+        with mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
+             mock.patch.object(torch.cuda, "synchronize"), mock.patch.object(convert, "quantize_group", quantize), \
+             mock.patch.object(convert, "ProgressBar", return_value=nullcontext(mock.Mock())):
+            convert.quantize_linears_parallel(args, linears, None, strategy, 0, [0, 1, 2], [4, 1, 1], None, None)
+
+        self.assertEqual(stolen_from_dev1, ["experts.10.gate"])
+
+    def test_resume_with_changed_devices_clears_stale_ratios(self):
+        from exllamav3.conversion import convert_model as convert
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir, work_dir, out_dir = root / "m", root / "w", root / "o"
+            for d in (model_dir, work_dir, out_dir):
+                d.mkdir()
+            (work_dir / "ckpt").mkdir()
+            (work_dir / "ckpt" / "job.json").write_text(json.dumps({"next_module_idx": 1, "q_strategy": None}))
+            saved = {
+                "in_dir": str(model_dir), "out_dir": str(out_dir), "work_dir": str(work_dir),
+                "bits": 4.0, "devices": "0,1", "device_ratios": "2,1",
+                "checkpoint_interval": 120, "codebook": "mul1",
+            }
+            (work_dir / "args.json").write_text(json.dumps(saved))
+
+            parsed = convert.parser.parse_args(["-w", str(work_dir), "--resume", "--devices", "0"])
+            in_args, _, ok, err = convert.prepare(parsed)
+            self.assertTrue(ok, err)
+            self.assertEqual(in_args["devices"], "0")
+            self.assertEqual(in_args["device_ratios"], "")
+
+            parsed_same = convert.parser.parse_args(["-w", str(work_dir), "--resume", "--devices", "0,1"])
+            in_args_same, _, ok_same, err_same = convert.prepare(parsed_same)
+            self.assertTrue(ok_same, err_same)
+            self.assertEqual(in_args_same["device_ratios"], "2,1")
 
     def test_cholesky_damping_retry(self):
         from exllamav3.modules.quant.exl3_lib.quantize import damped_cholesky
@@ -426,7 +600,8 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             for d in (model_dir, work_dir, out_dir):
                 d.mkdir()
             recorded = []
-            with mock.patch.object(cli, 'resolve_backend', return_value='rocm'), \
+            with mock.patch('torch.cuda.device_count', return_value=2), \
+                 mock.patch.object(cli, 'resolve_backend', return_value='rocm'), \
                  mock.patch.object(cli, 'verify_extension', return_value={'ok': True}), \
                  mock.patch.object(cli, 'normalize_gdn_weights'), \
                  mock.patch.object(cli, 'quantize_embed_dir'), \
@@ -436,6 +611,7 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
                      'shelf_quantize.py', 'convert',
                      '--model', str(model_dir), '--work', str(work_dir), '--output', str(out_dir),
                      '--bpw', '4', '--projection-bpw', 'attn_kvo=6',
+                     '--devices', 'auto', '--device-ratios', '2,1.5',
                  ]):
                 cli.main()
             cmd = recorded[0]
@@ -444,6 +620,10 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             self.assertIn('--sigma-reg', cmd)
             self.assertEqual(cmd[cmd.index('--sigma-reg') + 1], '0.025')
             report = json.loads((out_dir / 'quantize_report.json').read_text())
+            self.assertEqual(cmd[cmd.index('--devices') + 1], '0,1')
+            self.assertEqual(cmd[cmd.index('--device-ratios') + 1], '2.0,1.5')
+            self.assertEqual(report['devices'], [0, 1])
+            self.assertEqual(report['device_ratios'], [2.0, 1.5])
             self.assertEqual(report['sigma_reg'], 0.025)
             self.assertEqual(report['projection_bpw'], {'attn_kvo': 6.0})
 
@@ -551,7 +731,9 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
 
         cpu_dev = torch.device('cpu')
         dummy_base = (types.SimpleNamespace(), types.SimpleNamespace(caps={}), None, None, None, False)
-        with mock.patch.object(convert_model.torch, 'device', return_value=cpu_dev), \
+        with mock.patch.object(torch.cuda, 'device_count', return_value=1), \
+             mock.patch.object(torch.cuda, 'set_device'), \
+             mock.patch.object(convert_model.torch, 'device', return_value=cpu_dev), \
              mock.patch.object(ngram_mod, 'prepare_ngram_table_for_conversion') as prep_mock, \
              mock.patch.object(convert_model, 'get_base_model', return_value=dummy_base), \
              mock.patch.object(convert_model, 'create_q_strategy', side_effect=RuntimeError('stop_after_setup')):

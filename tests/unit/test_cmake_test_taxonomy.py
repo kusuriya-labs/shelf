@@ -119,6 +119,9 @@ class TestCmakeTaxonomy(unittest.TestCase):
                 self.assertEqual(name in tests, optional)
                 if optional:
                     resource = "gpu1" if "GPU" in options.split() else "cpu"
+                    count = re.search(r"\bGPU_COUNT\s+(\d+)\b", options)
+                    if count:
+                        resource = f"gpu{count[1]}"
                     self.assertEqual(set(tests[name]["LABELS"]), {resource, "optional"})
                     self.assertEqual(tests[name]["SKIP_RETURN_CODE"], 77)
         if optional and not hy4 and enabled("SHELF_BUILD_BENCHMARKS"):

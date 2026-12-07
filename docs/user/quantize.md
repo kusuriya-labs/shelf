@@ -46,6 +46,19 @@ python tools/quantize/shelf_quantize.py convert \
 python tools/quantize/shelf_quantize.py validate /path/to/output
 ```
 
+### 複数 GPU で変換する
+
+`convert`（別名 `quantize`）は既定で GPU 0 を使う。`--devices auto` は PyTorch から見える全 GPU を選ぶ。特定の GPU を使う場合は、可視デバイス内の番号を `--devices 1,0` のように指定する。先頭が校正結果を集約する GPU になる。ROCm で上記の単体 GPU 用の環境変数を設定した場合は、使用する全 GPU がプロセスから見えるように設定し直す。異なる GPU アーキテクチャを組み合わせる場合は、それぞれを拡張のビルド対象に含める。例えば V620 と R9700 の組み合わせでは、ビルド時に `PYTORCH_ROCM_ARCH="gfx1030;gfx1201"` を指定する。
+
+```bash
+python tools/quantize/shelf_quantize.py convert --devices auto \
+  --model /path/to/model-bf16 --work /path/to/work --output /path/to/output --bpw 4
+```
+
+処理速度が異なる GPU では、例えば `--devices 1,0 --device-ratios 2,1` と指定すると、校正行やタイルをおおむね 2 対 1 に分ける。線形層と MoE expert の量子化では、先に終わった GPU が残りの仕事を引き受ける。比率を省略すると実測速度を利用する。`quantize_report.json` の `devices` は選択した番号の配列、`device_ratios` は指定した比率の配列（自動配分時は `null`）である。
+
+この指定が適用されるのは EXL3 変換工程である。`quantize-embed`、`quantize-qwen4-hc`、N-gram テーブルの変換は、それぞれ独自の処理を使う。
+
 ### 既存モデルの `embed_tokens` 高速 INT8 W32 変換（`shelf_quantize.py quantize-embed`）
 
 既存の BF16 `embed_tokens` / `embed.weight` を持つチェックポイント（EXL3-INT8 / FP8 / BF16）に対して、再量子化なしで対象シャードと `model.safetensors.index.json` のみを高速に変換・原子的置換する。

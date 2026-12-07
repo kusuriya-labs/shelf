@@ -357,7 +357,8 @@ class LowDiskTest(unittest.TestCase):
             def fake_run(*cmd, env=None):
                 calls.append([str(x) for x in cmd])
 
-            with mock.patch.object(q_mod, 'resolve_backend', return_value='cuda'), \
+            with mock.patch('torch.cuda.device_count', return_value=1), \
+                 mock.patch.object(q_mod, 'resolve_backend', return_value='cuda'), \
                  mock.patch.object(q_mod, 'verify_extension', return_value={'multiplier': 0x00DCD12D, 'path': 'ext', 'sha256': '0'}), \
                  mock.patch.object(q_mod, 'normalize_gdn_weights'), \
                  mock.patch.object(q_mod, 'quantize_embed_dir') as mock_qe, \

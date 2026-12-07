@@ -1,4 +1,8 @@
 import argparse
+import hashlib
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
+from quant_devices import resolve_devices
 import torch
 import time
 import sys
@@ -8,6 +12,7 @@ from ..modules.block_sparse_mlp_routing import pool_sparse_down_hessians
 from ..modules.linear import convert_exl3_group
 from ..modules.quant.exl3_lib.quantize import auto_split, get_temp_buffers
 from ..modules.quant import LinearFP16, LinearEXL3
+from ..util.device_copy import to_device
 from ..util.progress import ProgressBar
 from ..util.memory import free_mem, malloc_trim
 from ..util import Timer, human_time
@@ -31,40 +36,23 @@ torch.set_printoptions(precision = 5, sci_mode = False, linewidth = 200)
 
 
 def monkeypatch_triton_autotuner_thread_safety():
-    """
-    Triton's Autotuner.run() stores the call's arguments as `self.nargs` on the shared
-    kernel object and nulls the attribute on exit.
-
-    capture_module_parallel / advance_state_parallel run one worker thread per device
-    through the same JIT kernels, so a thread finishing run() while another is still inside
-    the seconds-long benchmark loop poisons {**self.nargs, ...}
-
-    Every use of nargs is confined to the calling thread's run() frame, so rebinding the
-    attribute to thread-local storage removes the race with no behavioral change
-    single-threaded. A data descriptor on the class also overrides pre-existing instance
-    attributes, so the patch is safe to apply at any point.
-    """
     try:
         from triton.runtime.autotuner import Autotuner
     except ImportError:
         return
-    if getattr(Autotuner, "_exl3_tls_nargs", False):
+    if getattr(Autotuner.run, "_exl3_device_cache", False):
         return
+    run = Autotuner.run
 
-    def _get_nargs(self):
-        tls = self.__dict__.get("_exl3_nargs_tls")
-        return getattr(tls, "value", None) if tls is not None else None
+    def guarded_run(tuner, *args, **kwargs):
+        lock = tuner.__dict__.setdefault("_exl3_run_lock", threading.RLock())
+        with lock:
+            caches = tuner.__dict__.setdefault("_exl3_caches", {})
+            tuner.cache = caches.setdefault(torch.cuda.current_device(), {})
+            return run(tuner, *args, **kwargs)
 
-    def _set_nargs(self, value):
-        tls = self.__dict__.get("_exl3_nargs_tls")
-        if tls is None:
-            tls = self.__dict__.setdefault("_exl3_nargs_tls", threading.local())
-        tls.value = value
-
-    Autotuner.nargs = property(_get_nargs, _set_nargs)
-    Autotuner._exl3_tls_nargs = True
-
-monkeypatch_triton_autotuner_thread_safety()
+    guarded_run._exl3_device_cache = True
+    Autotuner.run = guarded_run
 
 
 parser = argparse.ArgumentParser(allow_abbrev = False)
@@ -102,7 +90,7 @@ parser.add_argument("--inline-normalize-gdn", action = "store_true")
 parser.add_argument("-lcpi", "--last_checkpoint_index", type = int, default = None, help = "Last module index to checkpoint (for debug purposes)")
 parser.add_argument("-v", "--verbose", action = "store_true", help = "Verbose mode")
 parser.add_argument("-d", "--devices", type = str, default = "0", help = "List of devices to use for quantization, e.g. --devices 0,1,2")
-parser.add_argument("-dr", "--device_ratios", type = str, default = "", help = "Split ratio for devices, e.g. --device_ratio 2,2,4")
+parser.add_argument("-dr", "--device-ratios", "--device_ratios", dest="device_ratios", type = str, default = "", help = "Split ratio for devices, e.g. --device_ratio 2,2,4")
 parser.add_argument("-img", "--image_dump", action = "store_true", help = "Save model tensors as images (saved to working directory)")
 parser.add_argument("-cb", "--codebook", type = str, default = "mul1", help = "Codebook: mul1 (default), mcg or 3inst")
 parser.add_argument("--int8-grid", action = "store_true", default = None, help = "DEPRECATED (rejected): per-tensor s0 int8 grid. Superseded by the fixed grid + mul24 codebook, see doc/exl3_int8.md")
@@ -121,10 +109,6 @@ group.add_argument("--out_scales", type = str, default = "always", help = "Enabl
 parser.add_argument("--override_anyway", action = "store_true", help = "Allow resuming even when overriding settings that will break the existing job.")
 
 num_ref_states = 5
-
-progress_lock = threading.Lock()
-curr_progress = 0
-max_progress = 0
 
 def check_system():
     if os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") is not None:
@@ -279,6 +263,8 @@ def prepare(args) -> (dict, dict, bool, str):
                     )
             in_args[arg] = new
 
+    prev_devices = in_args.get("devices") if args.resume else None
+
     for arg_, can_override, default in [
         ("in_dir", True, None),
         ("out_dir", True, None),
@@ -318,6 +304,9 @@ def prepare(args) -> (dict, dict, bool, str):
         ("share_input_su", False, os.environ.get("EXL3_SHARE_INPUT_SU", "0") != "0"),
     ]:
         override(arg_, can_override if not args.override_anyway else True, default)
+
+    if args.resume and prev_devices != in_args.get("devices") and not args.device_ratios:
+        in_args["device_ratios"] = ""
 
     if not in_args.get("checkpoint_dtype"):
         in_args["checkpoint_dtype"] = "bf16" if in_args.get("low_disk") else "fp32"
@@ -495,11 +484,17 @@ def get_state_error(x, ref):
      return err.item(), cos, sq
 
 
-def make_quant_args(args, idx, K, devices, device_ratios = None, key = None):
+def rotation_seed(key, side):
+    data = f"{os.environ.get('SHELF_QUANTIZE_SEED', '0')}/{side}/{key}".encode()
+    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little")
+
+
+def make_quant_args(args, idx, K, devices, device_ratios = None, key = None, qmap = None):
     if K not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
         raise ValueError(f"交互幅トレリスで表現できないレート: {K}")
     quant_args = {
-        "seed": idx + int(os.environ.get("SHELF_QUANTIZE_SEED", "0")),
+        "seed": rotation_seed(key or idx, "output"),
+        "input_seed": rotation_seed(qmap or key or idx, "input"),
         "K": int(K),
         "sigma_reg": args.get("sigma_reg", 0.025),
         "half_bit": K != int(K),
@@ -632,176 +627,104 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
 
     for group in groups:
-        if len(group) > 1:
-            quant_args_list = [
-                make_quant_args(
-                    args,
-                    idx,
-                    strategy[l.key],
-                    *_tile_split_devices(l.weights_numel(), devices, device_ratios),
-                    key = l.key
-                ) for l in group]
-            with Timer() as t:
-                proxy_errs = convert_exl3_group(
-                    group,
-                    [capture_H[l.qmap] for l in group],
-                    quant_args_list,
-                    progress_str = f" -- <step>: {group_label(group)}",
-                )
-                for linear in group:
-                    assert isinstance(linear.inner, LinearEXL3)
-                    linear.inner.swap_cpu()
-            time_str = f"  [{t.interval / len(group):4.2f} s]"
-            for linear, quant_args, proxy_err in zip(group, quant_args_list, proxy_errs):
-                print_quantized_linear(config, linear, quant_args, proxy_err, time_str)
-            continue
+        quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, True)
 
-        linear = group[0]
-        if strategy[linear.key] == 16:
-            print(
-                f" -- Unquantized: {linear.key:{config.stc.max_key_len() + 6}}"
-                f"  bpw: {16:5.2f}",
-                flush = True
-            )
-        else:
-            quant_args = make_quant_args(
+
+def quantize_group(args, group, config, strategy, idx, devices, device_ratios, capture_H, state, show_progress):
+    if len(group) > 1:
+        quant_args_list = [
+            make_quant_args(
                 args,
                 idx,
-                strategy[linear.key],
-                *_tile_split_devices(linear.weights_numel(), devices, device_ratios),
-                key = linear.key
+                strategy[l.key],
+                *_tile_split_devices(l.weights_numel(), devices, device_ratios),
+                key = l.key, qmap = l.qmap
+            ) for l in group]
+        with Timer() as t:
+            proxy_errs = convert_exl3_group(
+                group,
+                [capture_H[l.qmap] for l in group],
+                quant_args_list,
+                progress_str = f" -- <step>: {group_label(group)}" if show_progress else None,
             )
-
-            with Timer() as t:
-                sr = os.path.join(args["work_dir"], f"images/{linear.key}.reg.jpg") \
-                    if args["image_dump"] else None
-                proxy_err = linear.convert_exl3(
-                    capture_H[linear.qmap] if state else linear.init_H_data(False),
-                    quant_args = quant_args,
-                    progress_str = f" -- <step>: {linear.key}",
-                    verbose = args["verbose"],
-                    save_reg = sr,
-                )
+            for linear in group:
                 assert isinstance(linear.inner, LinearEXL3)
                 linear.inner.swap_cpu()
-            print_quantized_linear(config, linear, quant_args, proxy_err, f"  [{t.interval:4.2f} s]")
+        time_str = f"  [{t.interval / len(group):4.2f} s]"
+        for linear, quant_args, proxy_err in zip(group, quant_args_list, proxy_errs):
+            print_quantized_linear(config, linear, quant_args, proxy_err, time_str)
+        return
+
+    linear = group[0]
+    if strategy[linear.key] == 16:
+        print(
+            f" -- Unquantized: {linear.key:{config.stc.max_key_len() + 6}}"
+            f"  bpw: {16:5.2f}",
+            flush = True
+        )
+    else:
+        quant_args = make_quant_args(
+            args,
+            idx,
+            strategy[linear.key],
+            *_tile_split_devices(linear.weights_numel(), devices, device_ratios),
+            key = linear.key, qmap = linear.qmap
+        )
+
+        with Timer() as t:
+            sr = os.path.join(args["work_dir"], f"images/{linear.key}.reg.jpg") \
+                if args["image_dump"] else None
+            proxy_err = linear.convert_exl3(
+                capture_H[linear.qmap] if state else linear.init_H_data(False),
+                quant_args = quant_args,
+                progress_str = f" -- <step>: {linear.key}" if show_progress else None,
+                verbose = args["verbose"],
+                save_reg = sr,
+            )
+            assert isinstance(linear.inner, LinearEXL3)
+            linear.inner.swap_cpu()
+        print_quantized_linear(config, linear, quant_args, proxy_err, f"  [{t.interval:4.2f} s]")
 
 
 def quantize_linears_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state):
-    assert not args["image_dump"], "Parallel mode is incompatible with --image_dump"
-    global curr_progress, max_progress
-
     allow_grouping = not args.get("rowblk_mixed") and state is not None and not args["verbose"]
     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
+    jobs = [(sum(l.weights_numel() for l in group), group) for group in groups]
+    queues = [deque() for _ in devices]
+    loads = [0] * len(devices)
+    speeds = device_ratios or [1] * len(devices)
+    for cost, group in sorted(jobs, key=lambda job: -job[0]):
+        owner = min(range(len(devices)), key=lambda i: (loads[i] + cost) / speeds[i] if speeds[i] else float("inf"))
+        queues[owner].append((cost, group))
+        loads[owner] += cost
 
-    # Split workload by group
-    all_dev_groups = [[] for _ in devices]
+    lock = threading.Lock()
+    progress_count = [0]
 
-    tot_numel = sum(linear.weights_numel() for linear in linears)
-    if device_ratios is None:
-        dev_numel = [tot_numel // len(devices) for _ in devices]
-    else:
-        tot_split = sum(device_ratios)
-        dev_numel = [tot_numel * r // tot_split for _, r in zip(devices, device_ratios)]
-
-    for group in groups:
-        g_numel = sum(linear.weights_numel() for linear in group)
-        fit = [d_numel - g_numel for d_numel in dev_numel]
-        bestfit = max(range(len(fit)), key = lambda x: fit[x])
-        dev_numel[bestfit] -= g_numel
-        all_dev_groups[bestfit].append(group)
-
-    with progress_lock:
-        curr_progress = 0
-        max_progress = len(linears)
-
-    # Worker thread. An uncaught exception in a worker must abort the whole job: a thread that
-    # dies mid-module would otherwise leave its linears unquantized while the job carries on,
-    # compiling a broken model at the end with only a warning in the scrollback
-    errors = []
-
-    def work_thread(device_idx, dev_groups):
-        try:
-            work_thread_(device_idx, dev_groups)
-        except BaseException as e:
-            errors.append(e)
-
-    def work_thread_(device_idx, dev_groups):
-        global curr_progress
-
-        with torch.inference_mode():
-            t0 = time.time()
-            work_numel = sum(l.weights_numel() for g in dev_groups for l in g)
-
-            for group in dev_groups:
-                if len(group) > 1:
-                    quant_args_list = [make_quant_args(args, idx, strategy[l.key], [device_idx], key = l.key) for l in group]
-                    proxy_errs = convert_exl3_group(
-                        group,
-                        [capture_H[l.qmap] for l in group],
-                        quant_args_list,
-                    )
-                    for linear, quant_args_local, proxy_err in zip(group, quant_args_list, proxy_errs):
-                        assert isinstance(linear.inner, LinearEXL3)
-                        linear.inner.swap_cpu()
-                        print_quantized_linear(config, linear, quant_args_local, proxy_err)
-                        with progress_lock:
-                            curr_progress += 1
-                    continue
-
-                linear = group[0]
-                quant_args_local = make_quant_args(args, idx, strategy[linear.key], [device_idx], key = linear.key)
-
-                proxy_err = linear.convert_exl3(
-                    capture_H[linear.qmap] if state else linear.init_H_data(False),
-                    quant_args = quant_args_local,
-                    verbose = args["verbose"],
-                    save_reg = False,
-                    override_swap_device = device_idx
+    def work(i, cancelled):
+        device = devices[i]
+        started = time.monotonic()
+        done = 0
+        while True:
+            with lock:
+                if cancelled.is_set():
+                    return
+                owner = i if queues[i] else max(
+                    range(len(queues)),
+                    key=lambda j: (loads[j] / speeds[j] if speeds[j] else float("inf")) if queues[j] else -1,
                 )
-                assert isinstance(linear.inner, LinearEXL3)
-                linear.inner.swap_cpu()
+                if not queues[owner]:
+                    break
+                cost, group = queues[owner].popleft()
+                loads[owner] -= cost
+            quantize_group(args, group, config, strategy, idx, [device], None, capture_H, state, False)
+            done += cost
+            with lock:
+                progress_count[0] += len(group)
+        torch.cuda.synchronize(device)
+        auto_split.report("quant_thread", device, done, time.monotonic() - started)
 
-                print_quantized_linear(config, linear, quant_args_local, proxy_err)
-                with progress_lock:
-                    curr_progress += 1
-
-            # The device is idle from here until the slowest thread finishes; its measured speed
-            # steers the next module's split
-            torch.cuda.synchronize(torch.device(device_idx))
-            auto_split.report("quant_thread", device_idx, work_numel, time.time() - t0)
-
-    # Launch
-    threads = []
-    for i, device_idx in enumerate(devices):
-        if len(all_dev_groups[i]):
-            t = threading.Thread(target = work_thread, args = (device_idx, all_dev_groups[i]))
-            t.daemon = True
-            threads.append(t)
-    for t in threads:
-        t.start()
-
-    try:
-        with ProgressBar(" -- Quantizing (parallel)", max_progress, transient = True) as progress:
-            while any(t.is_alive() for t in threads) and not errors:
-                progress.update(curr_progress)
-                time.sleep(0.1)
-    except KeyboardInterrupt as e:
-        from signal import pthread_kill, SIGTSTP, SIGKILL
-        for t in threads:
-            pthread_kill(t.ident, SIGTSTP)
-            pthread_kill(t.ident, SIGKILL)
-        print("Aborted.")
-        sys.exit()
-
-    if errors:
-        # Abort immediately (the other workers' remaining groups are wasted work); the traceback
-        # of the failing worker is what the user needs to see
-        print(f" !! Quantization worker failed, aborting job")
-        raise errors[0]
-
-    for t in threads:
-        t.join(timeout = 0.1)
+    run_device_workers(" -- Quantizing (parallel)", len(linears), devices, work, progress_count)
 
 
 def check_bad_rows(bad_rows, num_rows, max_fraction = 0.10):
@@ -824,13 +747,23 @@ def calibration_row_shards(num_rows, devices, device_ratios):
     """
     w = device_ratios if device_ratios else [1] * len(devices)
     tot = sum(w)
-    counts = [int(num_rows * r / tot) for r in w]   # ratios may be learned floats
-    counts[0] += num_rows - sum(counts)
+    targets = [num_rows * (r / tot) for r in w]
+    counts = [int(target) for target in targets]
+    residual_order = sorted(range(len(counts)), key=lambda i: targets[i] - counts[i], reverse=True)
+    for i in residual_order[:num_rows - sum(counts)]:
+        counts[i] += 1
     shards, start = [], 0
     for c in counts:
         shards.append(range(start, start + c))
         start += c
     return shards
+
+
+def unload_calib_replicas(replicas):
+    with ExitStack() as cleanup:
+        cleanup.callback(free_mem)
+        for replica in replicas:
+            cleanup.callback(replica.unload)
 
 
 def load_parallel_calib_modules(replica_models, idx, devices, load_slice, source = None):
@@ -844,59 +777,46 @@ def load_parallel_calib_modules(replica_models, idx, devices, load_slice, source
     try:
         for rm, dev in zip(replica_models, devices[1:]):
             rep = rm.modules[idx]
-            if source is None and rep.can_defer_load():
-                rm.config.stc.begin_deferred_load()
-                try:
-                    rep.load(torch.device(dev), load_slice = load_slice)
-                finally:
-                    rm.config.stc.end_deferred_load()
-            else:
-                rep.load(torch.device(dev), load_slice = load_slice,
-                         **({"source": source} if source is not None else {}))
             replicas.append(rep)
+            with torch.cuda.device(dev):
+                if source is None and rep.can_defer_load():
+                    rm.config.stc.begin_deferred_load()
+                    try:
+                        rep.load(torch.device(dev), load_slice = load_slice)
+                    finally:
+                        rm.config.stc.end_deferred_load()
+                else:
+                    rep.load(torch.device(dev), load_slice = load_slice,
+                             **({"source": source} if source is not None else {}))
         return replicas
     except Exception as e:
         print(f" !! Parallel calibration disabled for module {idx}: {e}")
-        for rep in replicas:
-            rep.unload()
-        free_mem()
+        unload_calib_replicas(replicas)
         return None
 
 
-def run_row_workers(title, num_rows, workers, progress_count):
-    """
-    Run one worker thread per device with a shared progress bar, mirroring the interrupt handling of
-    quantize_linears_parallel. Worker exceptions are collected and re-raised.
-    """
-    errors = []
-    def guard(fn):
-        def inner():
-            try:
-                with torch.inference_mode():
-                    fn()
-            except Exception as e:
-                errors.append(e)
-        return inner
-    threads = [threading.Thread(target = guard(w), daemon = True) for w in workers]
-    for t in threads:
-        t.start()
-    try:
-        with ProgressBar(title, num_rows) as progress:
-            while any(t.is_alive() for t in threads):
-                progress.update(progress_count[0])
-                time.sleep(0.05)
-            progress.update(progress_count[0])
-    except KeyboardInterrupt:
-        from signal import pthread_kill, SIGTSTP, SIGKILL
-        for t in threads:
-            pthread_kill(t.ident, SIGTSTP)
-            pthread_kill(t.ident, SIGKILL)
-        print("Aborted.")
-        sys.exit()
-    for t in threads:
-        t.join(timeout = 0.1)
-    if errors:
-        raise errors[0]
+def run_device_workers(title, total, devices, work, progress_count):
+    cancelled = threading.Event()
+
+    def worker(i):
+        try:
+            with torch.cuda.device(devices[i]), torch.inference_mode():
+                work(i, cancelled)
+        except BaseException:
+            cancelled.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        try:
+            pending = {pool.submit(worker, i) for i in range(len(devices))}
+            with ProgressBar(title, total) as progress:
+                while pending:
+                    finished, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    for result in finished:
+                        result.result()
+                    progress.update(progress_count[0])
+        finally:
+            cancelled.set()
 
 
 def capture_module_parallel(
@@ -925,58 +845,58 @@ def capture_module_parallel(
     lock = threading.Lock()
     progress_count = [0]
 
-    def make_worker(t_idx):
-        def worker():
-            module = modules[t_idx]
-            t0 = time.time()
-            done_rows = 0
-            for i in shards[t_idx]:
-                if i in bad_rows:
-                    with lock:
-                        progress_count[0] += 1
-                    continue
-                params = {
-                    "attn_mode": "flash_attn_nc",
-                    "capture": captures[t_idx],
-                    "capture_only_input": fast_head and i >= num_ref_states,
-                    "activate_all_experts": model.calibration_all_experts,
-                    "input_ids": original_input_ids[i],
-                }
-                if slicing:
-                    params["q_mlp_slice"] = current_slice
-                get_preserve(i, params)
-                rs = module.prepare_for_device(state[i], params)
-                rs = module.forward(rs, params)
-                put_preserve(i, params)
-                if i < num_ref_states:
-                    if model.calibration_all_experts:
-                        # Do not activate all experts for reference state, for error measurement
-                        params = {
-                            "attn_mode": "flash_attn_nc",
-                            "input_ids": original_input_ids[i],
-                        }
-                        if slicing:
-                            params["q_mlp_slice"] = current_slice
-                        get_preserve(i, params)
-                        rs = module.prepare_for_device(state[i], params)
-                        rs = module.forward(rs, params)
-                        put_preserve(i, params)
-                    if torch.isfinite(rs).all().item():
-                        with lock:
-                            ref_map[i] = rs.cpu()
-                    else:
-                        with lock:
-                            bad_rows.add(i)
-                        print(f" !! Non-finite reference state in calibration row {i}, excluding row")
-                rs = None
-                done_rows += 1
+    def work(t_idx, cancelled):
+        module = modules[t_idx]
+        t0 = time.time()
+        done_rows = 0
+        for i in shards[t_idx]:
+            if cancelled.is_set():
+                return
+            if i in bad_rows:
                 with lock:
                     progress_count[0] += 1
-            torch.cuda.synchronize(torch.device(devices[t_idx]))
-            auto_split.report("calib", devices[t_idx], done_rows, time.time() - t0)
-        return worker
+                continue
+            params = {
+                "attn_mode": "flash_attn_nc",
+                "capture": captures[t_idx],
+                "capture_only_input": fast_head and i >= num_ref_states,
+                "activate_all_experts": model.calibration_all_experts,
+                "input_ids": original_input_ids[i],
+            }
+            if slicing:
+                params["q_mlp_slice"] = current_slice
+            get_preserve(i, params)
+            rs = module.prepare_for_device(state[i], params)
+            rs = module.forward(rs, params)
+            put_preserve(i, params)
+            if i < num_ref_states:
+                if model.calibration_all_experts:
+                    # Do not activate all experts for reference state, for error measurement
+                    params = {
+                        "attn_mode": "flash_attn_nc",
+                        "input_ids": original_input_ids[i],
+                    }
+                    if slicing:
+                        params["q_mlp_slice"] = current_slice
+                    get_preserve(i, params)
+                    rs = module.prepare_for_device(state[i], params)
+                    rs = module.forward(rs, params)
+                    put_preserve(i, params)
+                if torch.isfinite(rs).all().item():
+                    with lock:
+                        ref_map[i] = rs.cpu()
+                else:
+                    with lock:
+                        bad_rows.add(i)
+                    print(f" !! Non-finite reference state in calibration row {i}, excluding row")
+            rs = None
+            done_rows += 1
+            with lock:
+                progress_count[0] += 1
+        torch.cuda.synchronize(torch.device(devices[t_idx]))
+        auto_split.report("calib", devices[t_idx], done_rows, time.time() - t0)
 
-    run_row_workers(title, len(state), [make_worker(i) for i in range(len(modules))], progress_count)
+    run_device_workers(title, len(state), devices, work, progress_count)
 
     # Merge secondary capture dicts into the primary one
     capture_H = captures[0]
@@ -984,16 +904,16 @@ def capture_module_parallel(
     for cap in captures[1:]:
         for qmap, hd in cap.items():
             if qmap not in capture_H:
-                hd["H"] = hd["H"].to(device)
-                hd["inf_nan"] = hd["inf_nan"].to(device)
+                hd["H"] = to_device(hd["H"], device)
+                hd["inf_nan"] = to_device(hd["inf_nan"], device)
                 hd["device"] = device
                 capture_H[qmap] = hd
             else:
                 m = capture_H[qmap]
-                m["H"] += hd["H"].to(device)
+                m["H"] += to_device(hd["H"], device)
                 m["count"] += hd["count"]
                 m["num_total"] += hd["num_total"]
-                m["inf_nan"] += hd["inf_nan"].to(device)
+                m["inf_nan"] += to_device(hd["inf_nan"], device)
         cap.clear()
 
     # Keyed by row index: rows excluded as non-finite leave gaps, so a list would misalign
@@ -1025,50 +945,50 @@ def advance_state_parallel(
     progress_count = [0]
     sums = [0.0, 0.0, 0.0, 0]
 
-    def make_worker(t_idx):
-        def worker():
-            module = modules[t_idx]
-            t0 = time.time()
-            done_rows = 0
-            for i in shards[t_idx]:
-                if i in bad_rows:
-                    with lock:
-                        progress_count[0] += 1
-                    continue
-                params = {
-                    "attn_mode": "flash_attn_nc",
-                    "input_ids": original_input_ids[i],
-                }
-                state[i] = module.prepare_for_device(state[i], params)
-                row_bad = False
-                if i < num_ref_states or not is_last_module:
-                    get_preserve(i, params)
-                    rs = module.forward(state[i], params)
-                    if not torch.isfinite(rs).all().item():
-                        row_bad = True
-                        with lock:
-                            bad_rows.add(i)
-                        print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
-                    state[i] = rs.cpu()
-                    put_preserve(i, params)
-                ref = ref_states.get(i) if i < num_ref_states else None
-                if ref is not None and have_linears and not row_bad:
-                    ref = ref.to(state[i].device)
-                    rfn, cos, sq = get_state_error(state[i], ref)
-                    ref_states[i] = None
-                    with lock:
-                        sums[0] += rfn
-                        sums[1] += cos
-                        sums[2] += sq
-                        sums[3] += 1
-                done_rows += 1
+    def work(t_idx, cancelled):
+        module = modules[t_idx]
+        t0 = time.time()
+        done_rows = 0
+        for i in shards[t_idx]:
+            if cancelled.is_set():
+                return
+            if i in bad_rows:
                 with lock:
                     progress_count[0] += 1
-            torch.cuda.synchronize(torch.device(devices[t_idx]))
-            auto_split.report("calib", devices[t_idx], done_rows, time.time() - t0)
-        return worker
+                continue
+            params = {
+                "attn_mode": "flash_attn_nc",
+                "input_ids": original_input_ids[i],
+            }
+            state[i] = module.prepare_for_device(state[i], params)
+            row_bad = False
+            if i < num_ref_states or not is_last_module:
+                get_preserve(i, params)
+                rs = module.forward(state[i], params)
+                if not torch.isfinite(rs).all().item():
+                    row_bad = True
+                    with lock:
+                        bad_rows.add(i)
+                    print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
+                state[i] = rs.cpu()
+                put_preserve(i, params)
+            ref = ref_states.get(i) if i < num_ref_states else None
+            if ref is not None and have_linears and not row_bad:
+                ref = ref.to(state[i].device)
+                rfn, cos, sq = get_state_error(state[i], ref)
+                ref_states[i] = None
+                with lock:
+                    sums[0] += rfn
+                    sums[1] += cos
+                    sums[2] += sq
+                    sums[3] += 1
+            done_rows += 1
+            with lock:
+                progress_count[0] += 1
+        torch.cuda.synchronize(torch.device(devices[t_idx]))
+        auto_split.report("calib", devices[t_idx], done_rows, time.time() - t0)
 
-    run_row_workers(title, len(state), [make_worker(i) for i in range(len(modules))], progress_count)
+    run_device_workers(title, len(state), devices, work, progress_count)
     return sums[0], sums[1], sums[2], sums[3]
 
 
@@ -1174,7 +1094,7 @@ def clear_temp_files(args):
 
 @torch.inference_mode()
 def main(args, job_state):
-    global max_progress, curr_progress, timed_blocks
+    global timed_blocks
 
     from .low_disk import validate_conversion_dirs
     validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
@@ -1183,13 +1103,15 @@ def main(args, job_state):
 
     torch.set_grad_enabled(False)
 
-    devices = [int(d) for d in args["devices"].split(",")]
+    devices, device_ratios = resolve_devices(args["devices"], args.get("device_ratios") or None,
+                                             torch.cuda.device_count())
     device = torch.device(devices[0])
-    if args.get("device_ratios"):
-        device_ratios = [int(d) for d in args["device_ratios"].split(",")]
-        assert len(devices) == len(device_ratios), "--devices and --device_ratios must be same length"
-    else:
-        device_ratios = None
+    torch.cuda.set_device(device)
+    if len(devices) > 1:
+        monkeypatch_triton_autotuner_thread_safety()
+    if device_ratios:
+        largest = max(device_ratios)
+        device_ratios = [w / largest for w in device_ratios]
 
     # Without explicit --device_ratios, split workloads start even and adapt: each split
     # workload reports per-device busy times, and subsequent modules divide work in proportion
@@ -1289,7 +1211,7 @@ def main(args, job_state):
 
     # With multiple devices, run the capture and state-advance forward passes with calibration rows split
     # across replicas of the current module, one per device. Calibration rows are independent and the H proxy
-    # is a plain sum over token batches, so shards merge exactly.
+    # is a sum over token batches.
     parallel_calib = (
         state is not None and
         len(devices) > 1
@@ -1376,24 +1298,24 @@ def main(args, job_state):
                         capture_replicas = load_parallel_calib_modules(
                             replica_models, idx, devices, current_slice if slicing else None)
                     if capture_replicas is not None:
-                        capture_H, ref_states = capture_module_parallel(
-                            model,
-                            [module] + capture_replicas,
-                            devices,
-                            eff_ratios("calib"),
-                            state,
-                            original_input_ids,
-                            get_preserve,
-                            put_preserve,
-                            slicing,
-                            current_slice,
-                            f" -- Capturing: {module.key}" + slice_str,
-                            bad_rows,
-                            fast_head=fast_head,
-                        )
-                        for rep in capture_replicas:
-                            rep.unload()
-                        free_mem()
+                        try:
+                            capture_H, ref_states = capture_module_parallel(
+                                model,
+                                [module] + capture_replicas,
+                                devices,
+                                eff_ratios("calib"),
+                                state,
+                                original_input_ids,
+                                get_preserve,
+                                put_preserve,
+                                slicing,
+                                current_slice,
+                                f" -- Capturing: {module.key}" + slice_str,
+                                bad_rows,
+                                fast_head=fast_head,
+                            )
+                        finally:
+                            unload_calib_replicas(capture_replicas)
                     else:
                         with ProgressBar(f" -- Capturing: {module.key}" + slice_str, len(state)) as progress:
                             capture_H = {}
@@ -1491,7 +1413,8 @@ def main(args, job_state):
             # (single large tensors, e.g. lm_head)
             quant_start = time.monotonic()
             if (
-                len(linears) >= len(devices) and
+                len(devices) > 1 and len(linears) >= len(devices) and
+                not args["image_dump"] and not args.get("share_input_su") and
                 all(strategy[l.key] <= 8 for l in linears)
             ):
                 quantize_linears_parallel(args, linears, config, strategy, idx, devices, eff_ratios("quant_thread"), capture_H, state)
@@ -1538,24 +1461,24 @@ def main(args, job_state):
         advance_start = time.monotonic()
         if state is not None:
             if advance_replicas is not None:
-                error, cos_error, sqnr_, num_measured = advance_state_parallel(
-                    model,
-                    [module] + advance_replicas,
-                    devices,
-                    eff_ratios("calib"),
-                    state,
-                    original_input_ids,
-                    get_preserve,
-                    put_preserve,
-                    ref_states,
-                    len(linears) > 0,
-                    idx >= len(model.modules) - 1,
-                    f" -- Forward pass: {module.key}",
-                    bad_rows,
-                )
-                for rep in advance_replicas:
-                    rep.unload()
-                free_mem()
+                try:
+                    error, cos_error, sqnr_, num_measured = advance_state_parallel(
+                        model,
+                        [module] + advance_replicas,
+                        devices,
+                        eff_ratios("calib"),
+                        state,
+                        original_input_ids,
+                        get_preserve,
+                        put_preserve,
+                        ref_states,
+                        len(linears) > 0,
+                        idx >= len(model.modules) - 1,
+                        f" -- Forward pass: {module.key}",
+                        bad_rows,
+                    )
+                finally:
+                    unload_calib_replicas(advance_replicas)
                 n = max(num_measured, 1)
                 error /= n
                 cos_error /= n
@@ -1665,7 +1588,8 @@ def main(args, job_state):
 
             # Quantize (same dispatch as the main loop)
             if (
-                len(linears) >= len(devices) and
+                len(devices) > 1 and len(linears) >= len(devices) and
+                not args["image_dump"] and not args.get("share_input_su") and
                 all(strategy[l.key] <= 8 for l in linears)
             ):
                 quantize_linears_parallel(args, linears, config, strategy, idx, devices, eff_ratios("quant_thread"), None, None)

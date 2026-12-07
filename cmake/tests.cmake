@@ -907,6 +907,8 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     shelf_optional_python(test_quantize_embed unit/test_quantize_embed MODULES ${exl3_python})
     shelf_optional_python(test_quantize_gdn unit/test_quantize_gdn MODULES ${torch_io})
     shelf_optional_python(test_qwen4_hc_int8_w32 unit/test_qwen4_hc_int8_w32 MODULES ${torch_io})
+    shelf_optional_python(test_multigpu_quantizer unit/test_multigpu_quantizer GPU_COUNT 2
+        MODULES ${exl3_python} exllamav3_ext)
     shelf_optional_python(test_qwen4_moe_quantizer unit/test_qwen4_moe_quantizer MODULES ${torch_io} tokenizers)
     shelf_optional_python(test_speculative_grammar server/test_speculative_grammar MODULES xgrammar)
     shelf_optional_python(test_tool_structural_tag server/test_tool_structural_tag MODULES xgrammar)

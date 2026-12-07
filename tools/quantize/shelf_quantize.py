@@ -15,6 +15,7 @@ QUANT = Path(__file__).resolve().parent
 EXT = QUANT / 'exl3_int8'
 sys.path.insert(0, str(QUANT))
 sys.path.insert(0, str(EXT))
+from quant_devices import DeviceSelectionError, resolve_devices
 from build_ext import resolve_backend, verify_extension
 from embed_int8_w32 import (
     has_qwen4_hc_tensors,
@@ -130,6 +131,8 @@ def convert(args):
     import torch
     _validate_conversion_dirs(args.model, args.work, args.output)
     backend = resolve_backend(_effective_backend(args.backend))
+    devices, ratios = resolve_devices(getattr(args, "devices", "0"), getattr(args, "device_ratios", None),
+                                     torch.cuda.device_count())
     info = verify_extension(backend)
     if args.hf_repo and args.ngram != 'none':
         raise ValueError('--hf-repo と --ngram の同時指定は未対応です。ローカル展開後に ngram_quantize.py を実行してください')
@@ -137,7 +140,10 @@ def convert(args):
     env = os.environ.copy()
     env.update(SHELF_QUANTIZE_SEED=str(args.seed), OMP_NUM_THREADS=str(args.threads), EXL3_BACKEND=backend)
     cmd = [sys.executable, EXT / 'convert.py', '-i', args.model, '-o', args.output,
-           '-w', args.work, '-b', args.bpw, '-cb', 'mul1']
+           '-w', args.work, '-b', args.bpw, '-cb', 'mul1',
+           '--devices', ','.join(map(str, devices))]
+    if ratios is not None:
+        cmd.extend(['--device-ratios', ','.join(map(str, ratios))])
     projections = {}
     for rule in args.projection_bpw:
         name, value = rule.split("=", 1)
@@ -204,7 +210,7 @@ def convert(args):
     run(sys.executable, QUANT / 'validate_exl3.py', args.output)
     report = {'model': str(args.model.resolve()), 'output': str(args.output.resolve()),
               'work': str(args.work.resolve()), 'bpw': args.bpw, 'ngram': args.ngram,
-              'embed_quant': args.embed_quant,
+              'embed_quant': args.embed_quant, 'devices': devices, 'device_ratios': ratios,
               'hc_quant': effective_hc_quant,
               'hc_quant_arg': hc_quant,
               'hc_quant_min_layer': hc_quant_min_layer,
@@ -280,6 +286,8 @@ def main():
     c.add_argument('--backend', choices=['auto', 'rocm', 'cuda'], default=None)
     for name in ('model', 'output', 'work'):
         c.add_argument('--' + name, type=Path, required=True)
+    c.add_argument('--devices', default='0', help='使用する GPU 番号の一覧または auto（既定は 0）')
+    c.add_argument('--device-ratios', help='GPU ごとの相対的な処理速度をカンマ区切りで指定')
     c.add_argument('--bpw', type=float, required=True)
     c.add_argument('--embed-quant', choices=('int8_w32', 'bf16'), default='int8_w32',
                    help='embed_tokens の保存形式 (既定: int8_w32)')
@@ -387,7 +395,10 @@ def main():
     elif args.command in ('convert', 'quantize'):
         if args.threads < 1 or args.seed < 0 or (args.shard_size is not None and args.shard_size < 1):
             p.error('threads と shard-size は正数、seed は 0 以上にしてください')
-        convert(args)
+        try:
+            convert(args)
+        except DeviceSelectionError as e:
+            p.error(str(e))
     elif args.command == 'quantize-embed':
         _run_int8_w32_subcommand(args, p, quantize_embed_dir, 'quantize-embed')
     elif args.command in ('quantize-dflash2-codebooks', 'quantize-codebooks'):

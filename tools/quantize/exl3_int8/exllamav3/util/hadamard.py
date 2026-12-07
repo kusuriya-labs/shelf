@@ -4,11 +4,8 @@ import os, glob
 from functools import lru_cache
 from ..ext import exllamav3_ext as ext
 
-had_dict: dict[int: torch.Tensor] | None = {}
-primes: set[int]
-
+@lru_cache(maxsize=1)
 def load_constants():
-    global had_dict, primes
 
     module_dir = os.path.dirname(os.path.abspath(__file__))
     had_dir = os.path.join(module_dir, "hadamard_data")
@@ -29,7 +26,8 @@ def load_constants():
     prime_path = os.path.join(had_dir, "primes.txt")
     with open(prime_path, "r") as f:
         lines = f.readlines()
-        primes = set([int(line) for line in lines if line.strip()])
+        primes = {int(line) for line in lines if line.strip()}
+    return had_dict, primes
 
 def sylvester(h: torch.Tensor):
     d = h.shape[0]
@@ -106,10 +104,7 @@ def paley2(n: int):
 
 @lru_cache(maxsize = 100)
 def get_hadamard(n: int):
-    global had_dict, primes
-
-    if not had_dict:
-        load_constants()
+    had_dict, primes = load_constants()
 
     if n in had_dict: return had_dict[n]
 

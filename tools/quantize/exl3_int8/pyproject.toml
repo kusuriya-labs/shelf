@@ -58,6 +58,7 @@ cu132 = [
 ]
 
 [tool.setuptools]
+py-modules = ["quant_devices"]
 package-dir = { "" = "." }
 include-package-data = true
 

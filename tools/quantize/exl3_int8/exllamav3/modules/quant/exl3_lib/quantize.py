@@ -3,6 +3,7 @@ import torch.nn.functional as F
 import math
 import os
 from ....ext import exllamav3_ext as ext
+from ....util.device_copy import to_device
 from ....util.progress import ProgressBar
 from ....util.memory import free_mem, list_gpu_tensors
 from ....util.hadamard import get_hadamard_dt
@@ -217,6 +218,9 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     # Copy input tiles to pinned memory. Input is always on the first device in the split
     copy_input_event = torch.cuda.Event(blocking = False)
     main_stream = get_quant_stream(devices[0])
+    caller = torch.cuda.current_stream(tiles.device)
+    main_stream.wait_stream(caller)
+    tiles.record_stream(main_stream)
     with torch.cuda.stream(main_stream):
         tiles = tiles.contiguous()
         pin_tiles.copy_(tiles, non_blocking = True)
@@ -330,6 +334,9 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
         q_tiles.copy_(pin_q_tiles, non_blocking = True)
         q_idx.copy_(pin_q_idx, non_blocking = True)
 
+    caller.wait_stream(main_stream)
+    q_tiles.record_stream(caller)
+    q_idx.record_stream(caller)
     return q_tiles, q_idx
 
 
@@ -844,10 +851,18 @@ def ldlq_batched(
     return weight_q, encoded
 
 
-finalize_capture_H_mutex = threading.Lock()
+def rotation_signs(size, device, seed):
+    if seed is None:
+        return (torch.randn(size, device=device) >= 0).float().mul_(2).sub_(1)
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    return torch.randint(2, (size,), device="cpu", generator=generator).float().mul_(2).sub_(1).to(device)
+
 
 def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
-    with finalize_capture_H_mutex:
+    with H_data.setdefault("finalize_lock", threading.Lock()):
+        input_seed = quant_args.get("input_seed")
+        if input_seed is None and "seed" in quant_args:
+            input_seed = (quant_args["seed"] ^ 0x9E3779B97F4A7C15) % (1 << 64)
 
         if H_data["H"].is_meta:
             H_data["L"] = None
@@ -857,14 +872,14 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
 
             H = H_data["H"]
             k = H.shape[0]
-            su = (torch.randn(k, device = H_data["device"]).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
+            su = rotation_signs(k, quant_args["devices"][0], input_seed).unsqueeze(1)
             H_data["su"] = su
 
             return True, None, None, su, None
 
         # Unswap H
         if "H_swap_device" in H_data:
-            H_data["H"] = H_data["H"].to(H_data["H_swap_device"])
+            H_data["H"] = H_data["H"].to(quant_args["devices"][0])
             del H_data["H_swap_device"]
 
         H = H_data["H"]
@@ -904,9 +919,8 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             print(f"     - H mean/std: {H.mean().item():.6f}   {H.std().item():.6f}")
             print(f"     - H diag min/max: {diag.min():.6f}   {diag.max():.6f} ")
 
-        # Random sign flips for input channel, fixed for the first linear layer to quantize with this H
         k = H.shape[0]
-        su = (torch.randn(k, device = H.device).sign() + 1e-5).sign().to(torch.float).unsqueeze(1)
+        su = rotation_signs(k, H.device, input_seed).unsqueeze(1)
         H_data["su"] = su
 
         # Input had
@@ -929,11 +943,11 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             dr = torch.arange(k)
             L[dr, dr] = 0
 
-        H_data["L"] = L
+        H_data["L"] = L.cpu() if L is not None else None
 
         # H is no longer needed except to compute proxy error so move to CPU
         H = H.cpu()
-        H_data["H"] = H.cpu()
+        H_data["H"] = H
 
         H_data["finalized"] = True
         H_data["diag"] = diag
@@ -1368,9 +1382,6 @@ def quantize_exl3(
         assert weight.dtype == torch.float
         tiles_k = weight.shape[0] // 16
 
-        if "seed" in quant_args:
-            torch.manual_seed(quant_args["seed"])
-
         devices = quant_args["devices"]
         device = torch.device(devices[0])
         if weight.device != device:
@@ -1380,20 +1391,14 @@ def quantize_exl3(
         # Get H, LDL decomp. and input/output sign flips
         q_fallback, H, L, su, H_diag = finalize_capture_H(H_data, quant_args, verbose)
         if H is not None and H.is_cuda:
-            H = H.to(device)
-        if L is not None and L.is_cuda:
-            L = L.to(device)
-        if su.is_cuda:
-            su = su.to(device)
-        if H_diag is not None and H_diag.is_cuda:
-            H_diag = H_diag.to(device)
-        sv = (torch.randn(n, device = device).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
+            H = to_device(H, device)
+        su = to_device(su, device)
+        if H_diag is not None:
+            H_diag = to_device(H_diag, device)
+        sv = rotation_signs(n, device, quant_args.get("seed")).unsqueeze(0)
 
-        # Move stored L to CPU (if not already), move working L to device
-        if H_data["L"] is not None:
-            H_data["L"] = H_data["L"].cpu()
         if L is not None:
-            L = L.to(device)
+            L = to_device(L, device)
 
         if verbose:
             weight_copy = weight.cpu()
@@ -1620,9 +1625,7 @@ def quantize_exl3_batch(
       - distinct Hessians over same-shape tensors (e.g. per-expert down projections): weights are stacked and
         run through ldlq_batched() with per-tensor L
 
-    RNG is re-seeded per tensor (finalize's su draw on first call for the qmap, then the per-tensor sv draw),
-    so per-tensor results should match quantize_exl3() in the wider matmuls. Tensors whose Hessian fails to
-    finalize (q_fallback) are routed through quantize_exl3() individually.
+    フォールバックが必要な行列は個別に量子化する。
 
     :return:
         list of (proxy_err, out_tensors) per input tensor; quant_args_list entries are updated in place like
@@ -1644,14 +1647,10 @@ def quantize_exl3_batch(
     progress_text = None if not progress_str else progress_str.replace("<step>", "Preparing")
     with ProgressBar(progress_text, 100) as pb:
 
-        # Finalize Hessians, replicating the serial path's per-tensor RNG stream. Fallback tensors are
-        # handled individually by quantize_exl3
         finalized = []
         batch_idx = []
         for t in range(n_t):
             qa = quant_args_list[t]
-            if "seed" in qa:
-                torch.manual_seed(qa["seed"])
             q_fallback, H, L, su, H_diag = finalize_capture_H(H_datas[t], qa, verbose)
             if q_fallback:
                 finalized.append(None)
@@ -1674,17 +1673,14 @@ def quantize_exl3_batch(
         regs = {}
         for bi, t in enumerate(batch_idx):
             qa = quant_args_list[t]
-            if "seed" in qa:
-                torch.manual_seed(qa["seed"])
             H, L, su, H_diag = finalized[t]
             weight = stager.get(t, weights[t])
             if bi + 1 < len(batch_idx):
                 stager.prefetch(batch_idx[bi + 1], weights[batch_idx[bi + 1]])
-            if su.is_cuda:
-                su = su.to(device)
-            if H_diag is not None and H_diag.is_cuda:
-                H_diag = H_diag.to(device)
-            sv = (torch.randn(weight.shape[1], device = device).sign() + 1e-5).sign().to(torch.float).unsqueeze(0)
+            su = to_device(su, device)
+            if H_diag is not None:
+                H_diag = to_device(H_diag, device)
+            sv = rotation_signs(weight.shape[1], device, qa.get("seed")).unsqueeze(0)
             shared_state = None
             if qa.get("share_input_su"):
                 shared_state = H_datas[t].get("shared_su_state")

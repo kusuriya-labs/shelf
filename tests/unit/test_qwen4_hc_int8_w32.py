@@ -332,7 +332,8 @@ class Qwen4HcInt8W32Test(unittest.TestCase):
                             shutil.rmtree(out_dir)
                         shutil.copytree(src, out_dir)
 
-                with mock.patch.object(cli_mod, 'resolve_backend', return_value='rocm'), \
+                with mock.patch('torch.cuda.device_count', return_value=1), \
+                     mock.patch.object(cli_mod, 'resolve_backend', return_value='rocm'), \
                      mock.patch.object(cli_mod, 'verify_extension', return_value={}), \
                      mock.patch.object(cli_mod, 'run', side_effect=fake_run), \
                      mock.patch.object(cli_mod, 'normalize_gdn_weights'):
