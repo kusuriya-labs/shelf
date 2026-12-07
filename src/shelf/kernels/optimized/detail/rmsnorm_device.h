@@ -121,6 +121,26 @@ __device__ __forceinline__ float rms_scale(float peak, float eps) {
     return fmaxf(peak, sqrtf(eps));
 }
 
+__device__ __forceinline__ float rms_wave_inverse_128(RmsF32x4 values, float eps) {
+    auto sum_squares = [](RmsF32x4 x) {
+        float even = 0.0f, odd = 0.0f;
+        rms_accumulate_squares(x, even, odd);
+        return __shfl(rms_wave_reduce_sum(even + odd), 0, 32);
+    };
+    const float total = sum_squares(values);
+    if (__builtin_expect(rms_needs_scaling(total, 128u, eps), 0)) {
+        const float peak = fmaxf(fmaxf(fabsf(values.x0), fabsf(values.x1)),
+                                 fmaxf(fabsf(values.x2), fabsf(values.x3)));
+        const float scale = rms_scale(__shfl(rms_wave_reduce_max(peak), 0, 32), eps);
+        if (isfinite(scale) && scale > 0.0f) {
+            const float scaled = sum_squares({values.x0 / scale, values.x1 / scale,
+                                              values.x2 / scale, values.x3 / scale});
+            return rsqrtf(scaled / 128.0f + (eps / scale) / scale) / scale;
+        }
+    }
+    return rsqrtf(total / 128.0f + eps);
+}
+
 template <typename LoadChunkFn>
 __device__ __forceinline__ float rms_block_inverse_safe(
     float sum, float* wave_sums, uint32_t group_size, float eps, LoadChunkFn&& load_chunk) {

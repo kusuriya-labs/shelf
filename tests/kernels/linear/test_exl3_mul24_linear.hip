@@ -2,6 +2,7 @@
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/exl3/row_prepare.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
+#include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/weights/matrix_weight.h>
@@ -1181,6 +1182,29 @@ bool test_prefill_producers_exact() {
     for (size_t i = 0; i < rsw.size(); ++i) if (std::abs(int(rsw[i]) - int(gc0[i])) > 1) ++att_bad;
     if (att_bad > 0u) {
         std::printf("FAIL attn_sigmoid_mul_rotate diff=%zu\n", att_bad);
+        return false;
+    }
+
+    f32in[0] = 1.0e30f;
+    HIP_OK(hipMemcpy(df32.p, f32in.data(), f32in.size() * sizeof(float), hipMemcpyHostToDevice));
+    Dev<float> normalized(f32in.size());
+    using namespace shelf::kernel;
+    HIP_OK(launch_rmsnorm(df32.p, RmsNormDataType::F32, dwt.p, RmsNormDataType::BF16,
+                          RmsNormWeightLayout::PER_GROUP, RmsNormWeightMode::DIRECT, normalized.p,
+                          RmsNormDataType::F32, rows, k, 128u, k, k, 1e-6f, nullptr));
+    const auto* gates = reinterpret_cast<const shelf::bf16_t*>(da.p);
+    HIP_OK(launch_exl3_attn_sigmoid_mul_rotate_quantize_f4(
+        normalized.p, k, gates, k, dsh0.p, dcr.p, dsr.p, rows, k, code_stride, scale_stride, nullptr));
+    HIP_OK(launch_exl3_gdn_norm_gate_rotate_quantize_f4(
+        df32.p, k, reinterpret_cast<const shelf::bf16_t*>(dwt.p), gates, k, dsh0.p, dc0.p, ds0.p,
+        1e-6f, rows, k, 128u, code_stride, scale_stride, nullptr, nullptr, 0u, true));
+    HIP_OK(hipMemcpy(gc0.data(), dc0.p, gc0.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(rsw.data(), dcr.p, rsw.size(), hipMemcpyDeviceToHost));
+    std::vector<float> fused_scales(rows * groups), ref_scales(rows * groups);
+    HIP_OK(hipMemcpy(fused_scales.data(), ds0.p, fused_scales.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(ref_scales.data(), dsr.p, ref_scales.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (gc0 != rsw || fused_scales != ref_scales) {
+        std::printf("FAIL GDN sigmoid codes or scales differ from separate RMSNorm and gate\n");
         return false;
     }
     return true;

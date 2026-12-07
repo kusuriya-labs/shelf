@@ -1,4 +1,5 @@
 #include <shelf/runtime/mtp/mtp_drafter.h>
+#include <shelf/runtime/ple_prefetch_worker.h>
 
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/kernels/dflash2/coarse_head.h>
@@ -1779,21 +1780,61 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
         return boundary->save(boundary->context, position, stream);
     };
 
+    std::optional<PlePrefetchWorker> ple_worker;
+    std::vector<bf16_t> ple_buf;
+    bool ple_used = false;
+    const uint32_t ple_ranks = drafter.tp_hook != nullptr
+        ? drafter.tp_hook->on_prefix_rank_count()
+        : 1u;
+    if (ple_prefetch_enabled() && target.external_input_stateless && target.external_prefix_restore) {
+        ple_worker.emplace(target.external_input_stateless);
+    }
+    auto chunk_end_for = [&](uint32_t pos) -> uint32_t {
+        uint32_t next = std::min(prompt_count, pos + chunk_limit);
+        if (checkpoint_position > pos && checkpoint_position < next)
+            next = checkpoint_position;
+        return next;
+    };
+
     for (uint32_t begin = start_position; begin < prompt_count;) {
         if (progress != nullptr && progress->should_stop != nullptr &&
             progress->should_stop(progress->stop_context)) {
             return Status::invalid_state("mtp prefill cancelled", __FILE__, __LINE__);
         }
-        uint32_t end = std::min(prompt_count, begin + chunk_limit);
-        if (checkpoint_position > begin && checkpoint_position < end)
-            end = checkpoint_position;
+        const uint32_t end = chunk_end_for(begin);
         const uint32_t rows = end - begin;
         const bool final_chunk = end == prompt_count;
         chunk_tokens.assign(prompt_tokens + begin, prompt_tokens + end);
+
+        std::vector<ExecuteBatchOptions> per_rank_options;
+        const std::vector<ExecuteBatchOptions>* options_ptr = nullptr;
+        if (ple_worker.has_value()) {
+            const std::vector<PlePrefetchKey> cur_keys{PlePrefetchKey{0u, begin, end}};
+            Status ple_err = Status::make_ok();
+            const bool taken = ple_worker->try_take(cur_keys, ple_buf, ple_err);
+            if (!ple_err.ok()) return ple_err;
+            if (end < prompt_count) {
+                const uint32_t next_end = chunk_end_for(end);
+                ple_worker->submit(
+                    {PlePrefetchKey{0u, end, next_end}},
+                    {PlePrefetchWorker::make_item(prompt_tokens, end, next_end, target.external_input_history_tokens)});
+            }
+            if (taken) {
+                if (ple_buf.size() != static_cast<std::size_t>(rows) * target.model.geometry.hidden_size)
+                    return Status::invalid_state("invalid PLE prefetch width", __FILE__, __LINE__);
+                per_rank_options.resize(std::max(1u, ple_ranks));
+                for (auto& opt : per_rank_options) {
+                    opt.prepared_external_input = ple_buf.data();
+                    opt.prepared_external_input_rows = rows;
+                }
+                options_ptr = &per_rank_options;
+                ple_used = true;
+            }
+        }
         auto target_output = run_target(
             drafter, target, target_sequence, chunk_tokens, begin, final_chunk,
             final_chunk, 1u, ::shelf::runtime::ExecutionClass::PREFILL, false, sampling,
-            drafter.sample_index, nullptr, stream);
+            drafter.sample_index, options_ptr, stream);
         if (!target_output.ok()) return target_output.status();
         if (final_chunk) {
             auto sampled = copy_sampled_token(target_output.value().sampled_tokens, stream);
@@ -1849,6 +1890,17 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
         if (!saved.ok()) return saved;
         report_progress(end);
         begin = end;
+    }
+
+    if (ple_used) {
+        const std::span<const int32_t> full_tokens(prompt_tokens, prompt_count);
+        Status restored = Status::make_ok();
+        if (drafter.tp_hook != nullptr) {
+            restored = drafter.tp_hook->on_prefix_restored(target_sequence, full_tokens);
+        } else if (target.external_prefix_restore) {
+            restored = target.external_prefix_restore(target_sequence.slot, full_tokens);
+        }
+        if (!restored.ok()) return restored;
     }
 
     MtpPrefillOutput output;

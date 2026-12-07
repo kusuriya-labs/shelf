@@ -1,3 +1,4 @@
+#include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 #include <shelf/kernels/fused/exl3/producer_rotate_rows.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
@@ -61,17 +62,13 @@ __global__ void __launch_bounds__(128) gdn_rotate_rows(
     const uint32_t t = threadIdx.x, lane = t & 31u, row = blockIdx.x, g = blockIdx.y, col = g * 128u + t;
     const float* input = p.input + static_cast<size_t>(row) * p.input_stride + g * 128u;
     const bf16_t* gate = p.gate + static_cast<size_t>(row) * p.gate_stride;
-    float sum = 0.f;
-    for (uint32_t i = lane; i < 128u; i += 32u) {
-        const float x = input[i];
-        sum += x * x;
-    }
-    for (int offset = 16; offset; offset >>= 1) sum += __shfl_xor(sum, offset, 32);
-    const float inv = rsqrtf(sum / 128u + p.eps);
+    const float* x = input + lane * 4u;
+    const float inv = detail::rms_wave_inverse_128({x[0], x[1], x[2], x[3]}, p.eps);
     const float z = bf16_to_f32(gate[col]);
     const float rounded = __bfloat162float(__float2bfloat16(input[t] * inv));
     const float norm = rounded * bf16_to_f32(p.weight[t]);
-    const float product = __bfloat162float(__float2bfloat16(norm * (z / (1.f + expf(-z)))));
+    const float gval = p.sigmoid_gate ? (1.f / (1.f + __expf(-z))) : (z / (1.f + expf(-z)));
+    const float product = __bfloat162float(__float2bfloat16(norm * gval));
     float v = product * f16_bits_to_f32(suh[col]);
     v = fwht128_smem(v, smem, t) * kInvSqrt128;
     float peak = fabsf(v);

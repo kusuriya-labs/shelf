@@ -232,6 +232,15 @@ pinned staging（`Executor::external_input_staging`）へ `memcpy` してから
 長生きしなければならないため、関数ローカルの `std::vector` や mmap を送信元にしない。
 staging は executor の初期化時に `hipHostMalloc` で 1 回だけ確保し、shutdown で解放する。
 
+多チャンクの prefill 経路（`ContinuousBatcher::step` の AR prefill、`serve.hip` の
+`mtp_prefill_step`、および `mtp_spec_prefill`）では、`PlePrefetchWorker`
+（`include/shelf/runtime/ple_prefetch_worker.h`）を用いて GPU が現在チャンクを実行している間に
+次チャンクのトークンと n-gram の次数に応じた直前の履歴をワーカーが所有し、PLE 行をバックグラウンドスレッドで `external_input_stateless` により並列 gather し、
+`ExecuteBatchOptions::prepared_external_input` 経由で受け渡す（`SHELF_PLE_PREFETCH=0` で無効化可能）。
+stateless gather でスキップされたシーケンス側の n-gram history は、prefill 完了時または
+非プリフェッチ経路へ遷移する直前に `external_prefix_restore`（TP 時は `on_prefix_restored`）で
+処理済みプレフィックスと再同期する。
+
 ### QSA
 
 Qwen4Exp の indexer は `qwen_backbone::emit_qsa_indexer` で Q と K をまとめて投影する。

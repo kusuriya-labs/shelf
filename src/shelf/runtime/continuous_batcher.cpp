@@ -1847,10 +1847,125 @@ Result<StepResult> ContinuousBatcher::step() {
         }
     }
 
+    const bool pure_prefill =
+        plan.batch.num_prefill_requests > 0u &&
+        plan.batch.num_decode_requests == 0u &&
+        plan.batch.num_verify_requests == 0u;
+    const bool ple_on = pure_prefill && ple_prefetch_enabled() &&
+                        executor_.external_input_stateless && executor_.external_prefix_restore;
+    std::vector<bf16_t> ple_buf;
+    bool have_ple = false;
+    auto restore_ple_history = [&](RuntimeRequest& req, uint32_t count) -> Status {
+        const std::span<const int32_t> span(req.input_tokens.data(), count);
+        if (tp_batch_hook_ != nullptr) {
+            return tp_batch_hook_->on_prefix_restored(req.sequence, span);
+        }
+        if (executor_.external_prefix_restore) {
+            return executor_.external_prefix_restore(req.sequence.slot, span);
+        }
+        return Status::make_ok();
+    };
+    if (ple_on) {
+        if (ple_worker_ == nullptr) {
+            ple_worker_ = std::make_unique<PlePrefetchWorker>(executor_.external_input_stateless);
+        }
+        std::vector<PlePrefetchKey> cur_keys;
+        cur_keys.reserve(plan.scheduled_requests.size());
+        bool keys_ok = true;
+        for (const auto& scheduled : plan.scheduled_requests) {
+            RuntimeRequest* req = resolve(scheduled);
+            if (req == nullptr) {
+                keys_ok = false;
+                break;
+            }
+            cur_keys.push_back(PlePrefetchKey{
+                req->id, scheduled.prefix_tokens,
+                scheduled.prefix_tokens + scheduled.num_tokens});
+        }
+        if (keys_ok) {
+            Status ple_err = Status::make_ok();
+            if (ple_worker_->try_take(cur_keys, ple_buf, ple_err) && ple_err.ok() &&
+                ple_buf.size() ==
+                    static_cast<std::size_t>(plan.batch.num_tokens) *
+                        executor_.model.geometry.hidden_size) {
+                have_ple = true;
+                const uint32_t rank_count = tp_batch_hook_ != nullptr
+                    ? tp_batch_hook_->on_prefix_rank_count()
+                    : 1u;
+                if (verify_options.empty()) verify_options.resize(std::max(1u, rank_count));
+                for (auto& opt : verify_options) {
+                    opt.prepared_external_input = ple_buf.data();
+                    opt.prepared_external_input_rows = plan.batch.num_tokens;
+                }
+            }
+        }
+    }
+    for (const auto& scheduled : plan.scheduled_requests) {
+        RuntimeRequest* req = resolve(scheduled);
+        if (req == nullptr) continue;
+        const uint32_t prompt_len = static_cast<uint32_t>(req->input_tokens.size());
+        const bool final_prefetch = have_ple && scheduled.prefix_tokens + scheduled.num_tokens == prompt_len;
+        if (final_prefetch || (!have_ple && req->ple_history_stale)) {
+            const uint32_t count = final_prefetch ? prompt_len : std::min(scheduled.prefix_tokens, prompt_len);
+            const Status st = restore_ple_history(*req, count);
+            if (!st.ok()) {
+                rollback_pending_captures();
+                return st;
+            }
+            req->ple_history_stale = false;
+        }
+    }
+    auto schedule_next_ple_prefetch = [&]() {
+        if (!ple_on || ple_worker_ == nullptr) return;
+        std::unordered_map<uint64_t, uint32_t> sim_pos;
+        sim_pos.reserve(plan.scheduled_requests.size());
+        for (const auto& scheduled : plan.scheduled_requests) {
+            RuntimeRequest* req = resolve(scheduled);
+            if (req != nullptr) {
+                sim_pos[req->id] = scheduled.prefix_tokens + scheduled.num_tokens;
+            }
+        }
+        std::vector<PlePrefetchKey> next_keys;
+        std::vector<PlePrefetchItem> next_items;
+        uint32_t budget_left = config_.max_num_batched_tokens;
+        const uint32_t req_cap = config_.max_scheduled_requests;
+        for (const RuntimeRequest* rp : active_requests) {
+            if (rp == nullptr || rp->state != RequestState::Active) continue;
+            if (rp->dflash && !rp->dflash->ready) continue;
+            if (rp->waiting_for_token_bitmask) continue;
+            auto it = sim_pos.find(rp->id);
+            const uint32_t pos = it != sim_pos.end() ? it->second : rp->sequence.position;
+            const uint32_t prompt_len = static_cast<uint32_t>(rp->input_tokens.size());
+            if (pos >= prompt_len) continue;
+            if (budget_left == 0u) break;
+            if (req_cap != 0u && next_keys.size() >= req_cap) break;
+            const uint32_t remaining = prompt_len - pos;
+            uint32_t take = remaining < budget_left ? remaining : budget_left;
+            if (rp->prefix_save_position != 0u && pos < rp->prefix_save_position &&
+                pos + take > rp->prefix_save_position) {
+                take = rp->prefix_save_position - pos;
+            }
+            if (pos + take > rp->sequence.max_seq_len) {
+                if (rp->sequence.max_seq_len <= pos) continue;
+                take = rp->sequence.max_seq_len - pos;
+            }
+            if (take == 0u) continue;
+            const uint32_t next_end = pos + take;
+            next_keys.push_back(PlePrefetchKey{rp->id, pos, next_end});
+            next_items.push_back(PlePrefetchWorker::make_item(
+                rp->input_tokens.data(), pos, next_end, executor_.external_input_history_tokens));
+            budget_left -= take;
+        }
+        if (!next_keys.empty()) {
+            ple_worker_->submit(std::move(next_keys), std::move(next_items));
+        }
+    };
+
     const auto exec_started = std::chrono::steady_clock::now();
     const bool bt_decode = plan.batch.num_tokens == plan.batch.num_requests;
     plan.batch.sampled_ids_only = config_.sampled_ids_only;
-    auto exec_result = [&] {
+    auto exec_result = [&]() -> Result<BatchExecutionOutput> {
+        schedule_next_ple_prefetch();
         if (tp_batch_hook_ != nullptr) {
             return verify_options.empty() ? tp_batch_hook_->on_execute(plan.batch)
                                           : tp_batch_hook_->on_execute(plan.batch, verify_options.data());
@@ -1872,6 +1987,8 @@ Result<StepResult> ContinuousBatcher::step() {
             prefill_request->prefill_ms += exec_ms;
             const uint32_t processed =
                 scheduled.prefix_tokens + scheduled.num_tokens;
+            if (exec_result.ok() && have_ple)
+                prefill_request->ple_history_stale = processed < prefill_request->input_tokens.size();
             const uint32_t base = prefill_request->restored_tokens;
             const uint32_t processed_new = processed > base ? processed - base : 0u;
             const uint32_t last_new =

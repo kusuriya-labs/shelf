@@ -62,8 +62,10 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     dense.n_tiles = ntiles_override;
     uint32_t auto_fuse = kExl3GroupedFuse;
     if (args.pre_rotated_codes != nullptr) {
-        if (args.avg_expert_rows >= 48u) {
+        if (args.avg_expert_rows >= 192u) {
             auto_fuse = kExl3GroupedPrefillFuse;
+        } else if (args.avg_expert_rows >= 40u) {
+            auto_fuse = 6u;
         } else if (args.avg_expert_rows >= 16u) {
             auto_fuse = 4u;
         }

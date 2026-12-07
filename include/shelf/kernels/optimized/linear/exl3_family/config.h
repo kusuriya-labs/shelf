@@ -9,7 +9,7 @@ inline constexpr uint32_t kExl3W16A16OutBlock = 128u;
 inline constexpr uint32_t kExl3W16A16RowTile = 16u;
 inline constexpr uint32_t kExl3W16A16Threads = 256u;
 inline constexpr uint32_t kExl3GroupedFuse = 2u;
-inline constexpr uint32_t kExl3GroupedPrefillFuse = 6u;
+inline constexpr uint32_t kExl3GroupedPrefillFuse = 8u;
 
 }  // namespace shelf::kernel
 

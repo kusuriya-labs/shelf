@@ -294,6 +294,180 @@ bool run_case(const Case& c) {
     return pass;
 }
 
+float bf16_to_f32_host(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+bool run_fused_silu_qk_case(const char* name, uint32_t conv_dim, uint32_t qk_dim,
+                            uint32_t state_index, uint32_t num_gdn_states, uint32_t max_sequences,
+                            const std::vector<Req>& reqs, uint32_t rows, uint32_t seed) {
+    const uint32_t history = 3u;
+    const uint32_t hist_stride = (conv_dim + 7u) & ~7u;
+    const uint64_t layer_stride = static_cast<uint64_t>(history) * hist_stride;
+    const uint64_t slot_stride = static_cast<uint64_t>(num_gdn_states) * layer_stride;
+    const uint64_t state_total = static_cast<uint64_t>(max_sequences) * slot_stride;
+    const uint32_t v_dim = conv_dim - 2u * qk_dim;
+    const float q_eps = 1.0e-6f;
+    const float k_eps = 1.0e-6f;
+    const float q_scale = 1.0f / std::sqrt(128.0f);
+
+    std::vector<uint16_t> h_w(static_cast<size_t>(conv_dim) * 4u);
+    std::vector<uint16_t> h_in(static_cast<size_t>(rows) * conv_dim);
+    std::vector<uint16_t> h_state(state_total);
+    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = bf16_bits(rng1k(seed * 3u + i) / 1000.0f);
+    for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = bf16_bits(rng1k(seed * 7u + i) / 1000.0f);
+    for (size_t i = 0; i < h_state.size(); ++i) h_state[i] = bf16_bits(rng1k(seed * 11u + i) / 512.0f);
+
+    std::vector<float> ref_q(static_cast<size_t>(rows) * qk_dim, 0.0f);
+    std::vector<float> ref_k(static_cast<size_t>(rows) * qk_dim, 0.0f);
+    std::vector<uint16_t> ref_v(static_cast<size_t>(rows) * v_dim, 0u);
+    std::vector<uint16_t> ref_state = h_state;
+
+    for (const Req& rq : reqs) {
+        const size_t sb = static_cast<size_t>(rq.slot) * slot_stride +
+                          static_cast<size_t>(state_index) * layer_stride;
+        std::vector<float> s0(conv_dim), s1(conv_dim), s2(conv_dim);
+        for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+            s0[ch] = bf16_to_f32_host(ref_state[sb + ch]);
+            s1[ch] = bf16_to_f32_host(ref_state[sb + hist_stride + ch]);
+            s2[ch] = bf16_to_f32_host(ref_state[sb + 2u * hist_stride + ch]);
+        }
+        std::vector<uint16_t> row_bf(conv_dim);
+        for (uint32_t t = 0; t < rq.row_count; ++t) {
+            const uint32_t row = rq.row_begin + t;
+            for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+                const float x = bf16_to_f32_host(h_in[static_cast<size_t>(row) * conv_dim + ch]);
+                const float w0 = bf16_to_f32_host(h_w[static_cast<size_t>(ch) * 4u + 0u]);
+                const float w1 = bf16_to_f32_host(h_w[static_cast<size_t>(ch) * 4u + 1u]);
+                const float w2 = bf16_to_f32_host(h_w[static_cast<size_t>(ch) * 4u + 2u]);
+                const float w3 = bf16_to_f32_host(h_w[static_cast<size_t>(ch) * 4u + 3u]);
+                const float y = w0 * s0[ch] + w1 * s1[ch] + w2 * s2[ch] + w3 * x;
+                s0[ch] = s1[ch]; s1[ch] = s2[ch]; s2[ch] = x;
+                const float a = y / (1.0f + std::exp(-y));
+                row_bf[ch] = bf16_bits(a);
+            }
+            for (uint32_t h = 0; h < qk_dim / 128u; ++h) {
+                float sq = 0.0f, sk = 0.0f;
+                for (uint32_t i = 0; i < 128u; ++i) {
+                    const float fq = bf16_to_f32_host(row_bf[h * 128u + i]);
+                    const float fk = bf16_to_f32_host(row_bf[qk_dim + h * 128u + i]);
+                    sq += fq * fq;
+                    sk += fk * fk;
+                }
+                const float iq = 1.0f / std::sqrt(sq + q_eps);
+                const float ik = 1.0f / std::sqrt(sk + k_eps);
+                for (uint32_t i = 0; i < 128u; ++i) {
+                    ref_q[static_cast<size_t>(row) * qk_dim + h * 128u + i] =
+                        (bf16_to_f32_host(row_bf[h * 128u + i]) * iq) * q_scale;
+                    ref_k[static_cast<size_t>(row) * qk_dim + h * 128u + i] =
+                        bf16_to_f32_host(row_bf[qk_dim + h * 128u + i]) * ik;
+                }
+            }
+            for (uint32_t c = 0; c < v_dim; ++c) {
+                ref_v[static_cast<size_t>(row) * v_dim + c] = row_bf[2u * qk_dim + c];
+            }
+        }
+        for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+            ref_state[sb + ch] = bf16_bits(s0[ch]);
+            ref_state[sb + hist_stride + ch] = bf16_bits(s1[ch]);
+            ref_state[sb + 2u * hist_stride + ch] = bf16_bits(s2[ch]);
+        }
+    }
+
+    void *d_w = nullptr, *d_in = nullptr, *d_st = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_rq = nullptr;
+    auto cleanup = [&]() {
+        for (void* p : {d_w, d_in, d_st, d_q, d_k, d_v, d_rq})
+            if (p) shelf::gpu::discard_cleanup_result(hipFree(p));
+    };
+    if (hipMalloc(&d_w, h_w.size() * 2u) != hipSuccess ||
+        hipMalloc(&d_in, h_in.size() * 2u) != hipSuccess ||
+        hipMalloc(&d_st, state_total * 2u) != hipSuccess ||
+        hipMalloc(&d_q, ref_q.size() * 4u) != hipSuccess ||
+        hipMalloc(&d_k, ref_k.size() * 4u) != hipSuccess ||
+        hipMalloc(&d_v, ref_v.size() * 2u) != hipSuccess ||
+        hipMalloc(&d_rq, reqs.size() * sizeof(::shelf::runtime::DeviceRequestDescriptor)) != hipSuccess) {
+        cleanup();
+        return false;
+    }
+    std::vector<::shelf::runtime::DeviceRequestDescriptor> h_rq(reqs.size());
+    uint32_t max_req_rows = 0u;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        h_rq[i] = {};
+        h_rq[i].request_handle.slot = reqs[i].slot;
+        h_rq[i].row_begin = reqs[i].row_begin;
+        h_rq[i].row_count = reqs[i].row_count;
+        if (reqs[i].row_count > max_req_rows) max_req_rows = reqs[i].row_count;
+    }
+    if (hipMemcpy(d_w, h_w.data(), h_w.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(d_in, h_in.data(), h_in.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(d_st, h_state.data(), h_state.size() * 2u, hipMemcpyHostToDevice) != hipSuccess ||
+        hipMemcpy(d_rq, h_rq.data(), h_rq.size() * sizeof(h_rq[0]), hipMemcpyHostToDevice) != hipSuccess) {
+        cleanup();
+        return false;
+    }
+
+    ::shelf::kernel::GdnConv1dSiluQkFusedArgs args{};
+    args.input = static_cast<const bf16t*>(d_in);
+    args.conv_weight = static_cast<const bf16t*>(d_w);
+    args.conv_state = static_cast<bf16t*>(d_st);
+    args.q_out = static_cast<float*>(d_q);
+    args.k_out = static_cast<float*>(d_k);
+    args.v_out = static_cast<bf16t*>(d_v);
+    args.requests = static_cast<const ::shelf::runtime::DeviceRequestDescriptor*>(d_rq);
+    args.num_requests = static_cast<uint32_t>(reqs.size());
+    args.actual_rows = rows;
+    args.max_request_rows = max_req_rows;
+    args.input_row_stride = conv_dim;
+    args.q_out_stride = qk_dim;
+    args.k_out_stride = qk_dim;
+    args.v_out_stride = v_dim;
+    args.conv_dim = conv_dim;
+    args.qk_dim = qk_dim;
+    args.group_size = 128u;
+    args.conv_history = 3u;
+    args.state_index = state_index;
+    args.max_sequences = max_sequences;
+    args.conv_slot_stride = slot_stride;
+    args.conv_layer_stride = layer_stride;
+    args.conv_history_stride = hist_stride;
+    args.q_eps = q_eps;
+    args.k_eps = k_eps;
+    args.q_scale = q_scale;
+
+    if (::shelf::kernel::launch_gdn_conv1d_silu_qk_fused(args, nullptr) != hipSuccess ||
+        hipDeviceSynchronize() != hipSuccess) {
+        cleanup();
+        return false;
+    }
+    std::vector<float> got_q(ref_q.size()), got_k(ref_k.size());
+    std::vector<uint16_t> got_v(ref_v.size()), got_state(state_total);
+    if (hipMemcpy(got_q.data(), d_q, got_q.size() * 4u, hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(got_k.data(), d_k, got_k.size() * 4u, hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(got_v.data(), d_v, got_v.size() * 2u, hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(got_state.data(), d_st, got_state.size() * 2u, hipMemcpyDeviceToHost) != hipSuccess) {
+        cleanup();
+        return false;
+    }
+    cleanup();
+
+    size_t q_bad = 0u, k_bad = 0u, v_bad = 0u, st_bad = 0u;
+    for (size_t i = 0; i < ref_q.size(); ++i)
+        if (!(std::fabs(got_q[i] - ref_q[i]) <= 2e-4f)) ++q_bad;
+    for (size_t i = 0; i < ref_k.size(); ++i)
+        if (!(std::fabs(got_k[i] - ref_k[i]) <= 2e-4f)) ++k_bad;
+    for (size_t i = 0; i < ref_v.size(); ++i)
+        if (got_v[i] != ref_v[i]) ++v_bad;
+    for (size_t i = 0; i < ref_state.size(); ++i)
+        if (got_state[i] != ref_state[i]) ++st_bad;
+    const bool ok = q_bad == 0u && k_bad == 0u && v_bad == 0u && st_bad == 0u;
+    std::printf("  [fused:%s] q_bad=%zu k_bad=%zu v_bad=%zu st_bad=%zu %s\n",
+                name, q_bad, k_bad, v_bad, st_bad, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -328,6 +502,12 @@ int main() {
     run({"27b-tp2-prefill", 5120, 0, 1, 1, {{0, 0, 128}}, 128, 0, 0, 202});
     run({"27b-tp2-decode-multi", 5120, 0, 2, 4,
          {{0, 0, 1}, {1, 1, 1}, {2, 2, 1}, {3, 3, 1}}, 4, 0, 0, 203});
+    if (!run_fused_silu_qk_case("qwen4-prefill-96", 8192, 2048, 0, 1, 2, {{0, 0, 96}}, 96, 301)) ++failures;
+    if (!run_fused_silu_qk_case("qwen4-prefill-multi", 8192, 2048, 1, 2, 4,
+                                {{2, 0, 40}, {0, 40, 35}}, 75, 302)) ++failures;
+
+    if (!run_fused_silu_qk_case("short-and-tiled", 512, 128, 0, 1, 4,
+                                {{3, 0, 1}, {1, 1, 2}, {0, 3, 65}}, 68, 303)) ++failures;
 
     std::printf("%s: %d failures\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;

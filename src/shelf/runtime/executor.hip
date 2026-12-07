@@ -2363,6 +2363,7 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         external_prefix_restore = std::move(other.external_prefix_restore);
         after_batch = std::move(other.after_batch);
         external_input_stateless = std::move(other.external_input_stateless);
+        external_input_history_tokens = other.external_input_history_tokens;
         config = other.config;
         batch_context_storage = std::move(other.batch_context_storage);
         if (batch_context_storage.device_struct.allocation_base() != nullptr) {

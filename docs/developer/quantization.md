@@ -399,16 +399,25 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
 
 - **INT8 活性（iu8 WMMA）**: 回転後の活性（`suh` と H128）を 128 要素ごとに int8 化し、
   iu8 WMMA で int32 累積して group scale と `kExl3Int8GridStep` を適用する。
-- prefill の pre-rotate 経路（`launch_exl3_grouped_activate` / `launch_exl3_grouped_swiglu_activate` →
-  `gemm_mul24_grouped_kernel_prerot`）では、入力の `suh` 乗算・H128 回転・INT8 量子化を事前実行し、
-  GEMM 側で XOR スウィズルした共有メモリ（入力バッファと出力エピローグを共用、LDS 16 KiB 以下）を用いて
-  1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する。
-  既定ではエキスパートあたり平均行数に応じて 2（16 行未満）・4（16〜47 行）・6（48 行以上、1 ブロック
-  あたり最大 96 行）を自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数
-  1 または 2（既定 2）を使う。事前回転で 4 グループ以上を指定した場合、n-tile 数の既定は 1。n-tile 数を
-  2 に固定すると融合は最大 4 グループとなる。高再利用経路には INT8 コードの 16 バイト整列と
-  `svh` の先頭および expert 間ストライドの 8 バイト整列が必要で、それ以外は最大 2 グループの経路を使う。
-  上書き設定は[環境変数一覧](../user/env_vars.md)を参照。
+- prefill の pre-rotate 経路（`launch_exl3_grouped_activate` / `launch_exl3_grouped_activate_pair` /
+  `launch_exl3_grouped_swiglu_activate` → `gemm_mul24_grouped_kernel_prerot` /
+  `gemm_mul24_grouped_kernel_prerot_up_swiglu`）では、入力の `suh` 乗算・H128 回転・INT8 量子化を事前実行し、
+  GEMM 側で XOR スウィズルした単一バッファ共有メモリ（入力バッファと 2 グループ出力エピローグを共用、LDS 16 KiB 以下）を用いて
+  1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する（4 bit では
+  32 レーン結合読込み＋`__shfl` 復号を適用）。`k >= 1024` の pre-rotate は 1 行あたり 1 CTA の
+  `exl3_grouped_activate_rowblock_kernel` を使用する。既定ではエキスパートあたり平均行数に応じて
+  2（16 行未満）・4（16〜39 行）・6（40〜191 行、1 ブロックあたり最大 96 行）・8（192 行以上、1 ブロックあたり最大 128 行）を
+  自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数 1 または 2（既定 2）を使う。
+- prefill の連続する `gate` + `up` + `SWIGLU` + `down`（`actual_rows > 16`、均一 3/4 bit・非ホスト退避・`n_tiles == 1`）では、
+  `try_launch_moe_grouped_prefill_fused`（`moe_dispatch.hip`）が 4 回のカーネル起動にまとめる。
+  `launch_exl3_grouped_activate_pair`（入力 BF16 を 1 回読み `gate`/`up` 双方の INT8 活性とスケールを生成）→
+  `gate` grouped GEMM → `launch_exl3_mul24_grouped_prerot_up_swiglu_activate`（`up` GEMM のエピローグに
+  SwiGLU・`down.suh`・H128 回転・INT8 量子化を融合し、`up` / SwiGLU 中間出力の HBM 往復を省略）→ `down` grouped GEMM。
+  `down` 側の一時 INT8 平面は既存の未使用ワークスペース領域（`down` 活性平面、未使用の SwiGLU / `up` 出力領域、または
+  `gate` 完了後の `gate` 活性平面）を再利用し、ローカルのエキスパート数・行容量・生存中の入出力との非重複を確認できた場合に融合を適用する。`SHELF_DISABLE_MOE_PREFILL_FUSED` で無効化できる。
+- 事前回転で 4 グループ以上を指定した場合、n-tile 数の既定は 1。n-tile 数を 2 に固定すると融合は最大 4 グループとなる。
+  高再利用経路には INT8 コードの 16 バイト整列と `svh` の先頭および expert 間ストライドの 8 バイト整列が必要で、
+  それ以外は最大 2 グループの経路を使う。上書き設定は[環境変数一覧](../user/env_vars.md)を参照。
 - loader は各 expert の mul24 marker（`0x00DCD12D`）とビット幅を検査する。GPU の標準レイアウトでは
   1〜8 の整数ビットと 2.5 / 3.5 / 4.5 ビットに対応し、expert ごとに幅が異なる場合はオフセット表を使う。
   host offload は均一幅、CPU MoE の N-major レイアウトは均一の 3 または 4 ビットが条件となる。

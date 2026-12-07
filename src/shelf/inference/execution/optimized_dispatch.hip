@@ -802,7 +802,7 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                     gdn_producer->input, gdn_producer->input_stride, gdn_producer->weight,
                     gdn_producer->gate, gdn_producer->gate_stride, suh, codes, scales,
                     gdn_producer->eps, n_rows, k, 128u, code_stride, scale_stride_bytes,
-                    stream, ctl, ctl_words);
+                    stream, ctl, ctl_words, gdn_producer->sigmoid_gate);
             } else if (producer) {
                 herr = ::shelf::kernel::launch_exl3_swiglu_rotate_quantize_f4(
                     producer->gate, producer->gate_stride, producer->up, producer->up_stride,
@@ -2844,8 +2844,10 @@ Result<OptimizedLaunchResult> try_launch_exl3_gdn_prefill_producer(
     const auto& b = program.dispatches[i + 1u];
     const auto& c = program.dispatches[i + 2u];
     const auto& d = program.dispatches[i + 3u];
+    const bool sigmoid_gate = b.kernel_id == KernelId::SIGMOID;
     if (program.dispatches[i - 1u].kernel_id != KernelId::GDN_RECURRENCE ||
-        a.kernel_id != KernelId::RMS_NORM || b.kernel_id != KernelId::SILU ||
+        a.kernel_id != KernelId::RMS_NORM ||
+        (b.kernel_id != KernelId::SILU && !sigmoid_gate) ||
         c.kernel_id != KernelId::MUL || d.kernel_id != KernelId::LINEAR_EXL3_INT8 ||
         a.input_count != 1u || a.output_count != 1u || b.input_count != 1u ||
         b.output_count != 1u || c.input_count != 2u || c.output_count != 1u ||
@@ -2880,8 +2882,10 @@ Result<OptimizedLaunchResult> try_launch_exl3_gdn_prefill_producer(
     auto rm = resolve_elementwise_physical(program, c, ctx, product);
     if (!rs.ok()) return rs.status();
     if (!rm.ok()) return rm.status();
+    const ElementwiseProfile expected_gate_profile =
+        sigmoid_gate ? ElementwiseProfile::SigmoidBf16ToF32 : ElementwiseProfile::SiluBf16ToF32;
     if (rs.value() != PhysicalResolveStatus::Applicable || rm.value() != PhysicalResolveStatus::Applicable ||
-        silu.profile != ElementwiseProfile::SiluBf16ToF32 ||
+        silu.profile != expected_gate_profile ||
         product.profile != ElementwiseProfile::MulF32F32ToBf16 ||
         silu.rows != norm.rows || product.rows != norm.rows ||
         silu.features != w.cols || product.features != w.cols || (silu.in0_stride % 4u) != 0u)
@@ -2893,7 +2897,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_gdn_prefill_producer(
         reinterpret_cast<const float*>(norm.input),
         reinterpret_cast<const ::shelf::bf16_t*>(silu.in0),
         reinterpret_cast<const ::shelf::bf16_t*>(norm.weight),
-        norm.input_row_stride, silu.in0_stride, norm.eps, false};
+        norm.input_row_stride, silu.in0_stride, norm.eps, false, sigmoid_gate};
     auto result = try_launch_linear_exl3_mul24(program, d, ctx, stream, nullptr, &gdn_producer);
     if (!result.ok()) return result;
     if (result.value().kind == OptimizedLaunchKind::Launched)
@@ -3054,6 +3058,12 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             }
             if (ctx.actual_rows >= 1u && ctx.actual_rows <= 16u) {
                 auto fused = try_launch_moe_grouped_gate_up_swiglu(
+                    program, dispatch_index, dispatch_end, ctx, stream);
+                if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched)
+                    return fused;
+            }
+            if (ctx.actual_rows > 16u) {
+                auto fused = try_launch_moe_grouped_prefill_fused(
                     program, dispatch_index, dispatch_end, ctx, stream);
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched)
                     return fused;
@@ -3475,6 +3485,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
         case KernelId::STATEFUL_CAUSAL_CONV1D: {
             auto moe = try_moe_hybrid_decode_fusion(program, dispatch_index, dispatch_end, ctx, stream);
             if (!moe.ok() || moe.value().kind == OptimizedLaunchKind::Launched) return moe;
+            auto gdn_fused = try_launch_gdn_conv1d_silu_qk_fused(
+                program, dispatch_index, dispatch_end, ctx, stream);
+            if (!gdn_fused.ok() || gdn_fused.value().kind == OptimizedLaunchKind::Launched)
+                return gdn_fused;
             return try_launch_gdn_conv1d(program, dispatch_index, ctx, stream);
         }
         case KernelId::GDN_RECURRENCE:

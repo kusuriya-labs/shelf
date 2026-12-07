@@ -13,6 +13,7 @@
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/runtime/ple_prefetch_worker.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/state_types.h>
@@ -210,6 +211,7 @@ struct MtpPendingPrefill {
     runtime::PostThinkingSamplingState post_thinking{};
     runtime::JaLangMixRequestState langmix{};
     MtpPrefillLog log{};
+    bool ple_history_stale = false;
 };
 
 struct MtpDeferredWarmup {
@@ -242,6 +244,7 @@ struct MtpServeContext {
     std::deque<uint64_t> snapshot_order;
     std::unordered_map<uint64_t, shelf::runtime::mtp::MtpDraftSnapshot> snapshots;
     runtime::OnlineNgramStats completed_ngram_stats{};
+    std::unique_ptr<shelf::runtime::PlePrefetchWorker> ple_worker;
 };
 
 struct MtpSnapshotSaveContext {
@@ -734,6 +737,7 @@ struct ServeController::Impl {
     }
 
     void mtp_release_pending(MtpServeContext& context, std::size_t index) {
+        if (context.ple_worker) context.ple_worker->clear_pending();
         MtpPendingPrefill& request = *context.pending_prefill[index];
         auto* tp = state.tp_coordinator_;
         if (tp != nullptr) {
@@ -877,16 +881,105 @@ struct ServeController::Impl {
         batch.speculative_verify = false;
 
         auto* tp = state.tp_coordinator_;
+        std::vector<bf16_t> ple_buf;
+        bool have_ple = false;
+        const bool ple_on = shelf::runtime::ple_prefetch_enabled() &&
+                            target.external_input_stateless && target.external_prefix_restore;
+        auto restore_ple_history = [&](MtpPendingPrefill& req, uint32_t count) -> shelf::Status {
+            const std::span<const int32_t> span(req.input_tokens.data(), count);
+            if (tp != nullptr) return tp->on_prefix_restored(*req.sequence, span);
+            if (target.external_prefix_restore) {
+                return target.external_prefix_restore(req.sequence->slot, span);
+            }
+            return shelf::Status::make_ok();
+        };
+        if (ple_on) {
+            if (mtp.ple_worker == nullptr) {
+                mtp.ple_worker = std::make_unique<shelf::runtime::PlePrefetchWorker>(
+                    target.external_input_stateless);
+            }
+            std::vector<shelf::runtime::PlePrefetchKey> cur_keys;
+            cur_keys.reserve(items.size());
+            for (const PrefillItem& item : items) {
+                const MtpPendingPrefill& req = *mtp.pending_prefill[item.pending_idx];
+                cur_keys.push_back(shelf::runtime::PlePrefetchKey{
+                    static_cast<uint64_t>(req.external_id), item.prompt_begin, item.prompt_end});
+            }
+            shelf::Status ple_err = shelf::Status::make_ok();
+            if (mtp.ple_worker->try_take(cur_keys, ple_buf, ple_err) && ple_err.ok() &&
+                ple_buf.size() ==
+                    static_cast<std::size_t>(batch.num_tokens) * target.model.geometry.hidden_size) {
+                have_ple = true;
+            }
+        }
+        auto schedule_next_ple_prefetch = [&]() {
+            if (!ple_on || mtp.ple_worker == nullptr) return;
+            std::vector<uint32_t> sim_pos(mtp.pending_prefill.size(), 0u);
+            for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
+                sim_pos[idx] = mtp.pending_prefill[idx]->processed_tokens;
+            }
+            for (const PrefillItem& item : items) {
+                sim_pos[item.pending_idx] = item.prompt_end;
+            }
+            std::vector<shelf::runtime::PlePrefetchKey> next_keys;
+            std::vector<shelf::runtime::PlePrefetchItem> next_items;
+            uint32_t next_budget = row_budget;
+            uint32_t next_outputs = 0u;
+            for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
+                if (next_budget == 0u || next_keys.size() >= req_cap) break;
+                const MtpPendingPrefill& req = *mtp.pending_prefill[idx];
+                const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
+                if (sim_pos[idx] >= prompt_len) continue;
+                const uint32_t remaining = prompt_len - sim_pos[idx];
+                const uint32_t take = std::min(remaining, next_budget);
+                const uint32_t next_end = sim_pos[idx] + take;
+                const bool next_final = (next_end == prompt_len);
+                if (next_final && next_outputs >= out_cap) break;
+                next_keys.push_back(shelf::runtime::PlePrefetchKey{
+                    static_cast<uint64_t>(req.external_id), sim_pos[idx], next_end});
+                next_items.push_back(shelf::runtime::PlePrefetchWorker::make_item(
+                    req.input_tokens.data(), sim_pos[idx], next_end, target.external_input_history_tokens));
+                next_budget -= take;
+                if (next_final) ++next_outputs;
+            }
+            if (!next_keys.empty()) {
+                mtp.ple_worker->submit(std::move(next_keys), std::move(next_items));
+            }
+        };
+
         const auto chunk_started = std::chrono::steady_clock::now();
         shelf::runtime::BatchExecutionOutput output;
         std::vector<int32_t> sampled_buf;
         const int32_t* sampled_ptr = nullptr;
         shelf::Status exec_status = shelf::Status::make_ok();
 
-        if (tp == nullptr && target.host_sampled_staging != nullptr &&
+        if (!have_ple) {
+            for (const PrefillItem& item : items) {
+                MtpPendingPrefill& req = *mtp.pending_prefill[item.pending_idx];
+                if (req.ple_history_stale) {
+                    const shelf::Status st = restore_ple_history(req, item.prompt_begin);
+                    if (!st.ok()) {
+                        exec_status = st;
+                        break;
+                    }
+                    req.ple_history_stale = false;
+                }
+            }
+        }
+
+        shelf::runtime::ExecuteBatchOptions exec_opt;
+        if (have_ple) {
+            exec_opt.prepared_external_input = ple_buf.data();
+            exec_opt.prepared_external_input_rows = batch.num_tokens;
+        }
+
+        if (exec_status.ok()) schedule_next_ple_prefetch();
+        if (exec_status.ok() && tp == nullptr && target.host_sampled_staging != nullptr &&
             target.host_sampled_staging_bytes >=
                 static_cast<std::size_t>(output_count) * sizeof(int32_t)) {
-            auto submitted = shelf::runtime::submit_batch(target, batch, state.stream());
+            auto submitted = have_ple
+                ? shelf::runtime::submit_batch(target, batch, state.stream(), exec_opt)
+                : shelf::runtime::submit_batch(target, batch, state.stream());
             if (!submitted.ok()) {
                 exec_status = submitted.status();
             } else {
@@ -899,10 +992,15 @@ struct ServeController::Impl {
                     sampled_ptr = host_sampled;
                 }
             }
-        } else {
+        } else if (exec_status.ok()) {
+            std::vector<shelf::runtime::ExecuteBatchOptions> per_rank_opts;
+            if (have_ple && tp != nullptr) {
+                per_rank_opts.assign(std::max<uint32_t>(1u, tp->on_prefix_rank_count()), exec_opt);
+            }
             auto executed = tp != nullptr
-                ? tp->on_execute(batch)
-                : shelf::runtime::execute_batch(target, batch, state.stream());
+                ? (have_ple ? tp->on_execute(batch, per_rank_opts.data()) : tp->on_execute(batch))
+                : (have_ple ? shelf::runtime::execute_batch(target, batch, state.stream(), exec_opt)
+                            : shelf::runtime::execute_batch(target, batch, state.stream()));
             if (!executed.ok()) {
                 exec_status = executed.status();
             } else {
@@ -926,6 +1024,23 @@ struct ServeController::Impl {
         const auto chunk_done = std::chrono::steady_clock::now();
         const double chunk_ms =
             std::chrono::duration<double, std::milli>(chunk_done - chunk_started).count();
+
+        if (exec_status.ok() && have_ple) {
+            for (const PrefillItem& item : items) {
+                MtpPendingPrefill& req = *mtp.pending_prefill[item.pending_idx];
+                if (item.final_chunk) {
+                    const shelf::Status st = restore_ple_history(
+                        req, static_cast<uint32_t>(req.input_tokens.size()));
+                    if (!st.ok()) {
+                        exec_status = st;
+                        break;
+                    }
+                    req.ple_history_stale = false;
+                } else {
+                    req.ple_history_stale = true;
+                }
+            }
+        }
 
         if (!exec_status.ok()) {
             const std::string message = "mtp prefill failed: " + exec_status.message();

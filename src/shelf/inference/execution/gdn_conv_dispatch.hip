@@ -20,6 +20,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cmath>
 
 namespace shelf::execution {
 namespace {
@@ -207,6 +209,199 @@ Result<OptimizedLaunchResult> try_launch_gdn_conv1d(
     record_physical_launch(1);
     record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+}
+
+namespace {
+
+bool gdn_conv_value_is_view(const ::shelf::runtime::Program& program,
+                            uint32_t view_slot, uint32_t base_slot,
+                            uint32_t expected_feature_offset,
+                            uint32_t expected_features) {
+    const auto* view_vb = program.find_value(::shelf::runtime::ValueId{view_slot});
+    const auto* base_vb = program.find_value(::shelf::runtime::ValueId{base_slot});
+    if (view_vb == nullptr || base_vb == nullptr) return false;
+    if (view_vb->storage != ::shelf::runtime::ValueStorage::WORKSPACE_VIEW ||
+        base_vb->storage != ::shelf::runtime::ValueStorage::WORKSPACE)
+        return false;
+    if (view_vb->slot != base_vb->slot || view_vb->dtype != ValueDType::BF16 ||
+        base_vb->dtype != ValueDType::BF16 ||
+        view_vb->row_domain != ValueRowDomain::TOKEN_ROWS ||
+        base_vb->row_domain != ValueRowDomain::TOKEN_ROWS)
+        return false;
+    if (view_vb->feature_count != expected_features || view_vb->row_stride != base_vb->row_stride) return false;
+    const uint64_t expected_off =
+        base_vb->offset + static_cast<uint64_t>(expected_feature_offset) * 2u;
+    return view_vb->offset == expected_off;
+}
+
+bool gdn_conv_ranges_disjoint(const void* a, size_t a_bytes,
+                              const void* b, size_t b_bytes) {
+    const uintptr_t ab = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bb = reinterpret_cast<uintptr_t>(b);
+    return ab + a_bytes <= bb || bb + b_bytes <= ab;
+}
+
+}
+
+Result<OptimizedLaunchResult> try_launch_gdn_conv1d_silu_qk_fused(
+    const ::shelf::runtime::Program& program, size_t dispatch_index,
+    size_t dispatch_end, HostExecutionContext& ctx, hipStream_t stream) {
+    static const bool enabled =
+        std::getenv("SHELF_DISABLE_GDN_CONV_FUSE") == nullptr &&
+        std::getenv("SHELF_OP_DUMP") == nullptr &&
+        std::getenv("SHELF_OP_SYNC") == nullptr;
+    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        dispatch_index + 4u >= dispatch_end)
+        return kNone;
+
+    const auto& d0 = program.dispatches[dispatch_index + 0u];
+    const auto& d1 = program.dispatches[dispatch_index + 1u];
+    const auto& d2 = program.dispatches[dispatch_index + 2u];
+    const auto& d3 = program.dispatches[dispatch_index + 3u];
+    const auto& d4 = program.dispatches[dispatch_index + 4u];
+    if (d0.kernel_id != KernelId::STATEFUL_CAUSAL_CONV1D ||
+        d1.kernel_id != KernelId::SILU ||
+        d2.kernel_id != KernelId::L2_NORMALIZE ||
+        d3.kernel_id != KernelId::L2_NORMALIZE ||
+        d4.kernel_id != KernelId::SCALE)
+        return kNone;
+    if (d0.input_count != 1u || d0.output_count != 1u ||
+        d1.input_count != 1u || d1.output_count != 1u ||
+        d2.input_count != 1u || d2.output_count != 1u ||
+        d3.input_count != 1u || d3.output_count != 1u ||
+        d4.input_count != 1u || d4.output_count != 1u)
+        return kNone;
+    if (d1.input_slots[0] != d0.output_slots[0] ||
+        d4.input_slots[0] != d2.output_slots[0] ||
+        d2.group_size != 128u || d3.group_size != 128u ||
+        d1.flags != 0u || d2.flags != 0u || d3.flags != 0u || d4.flags != 0u ||
+        !std::isfinite(d2.scalar_a) || !std::isfinite(d3.scalar_a) || !std::isfinite(d4.scalar_a))
+        return kNone;
+
+    PhysicalGdnConv1dLaunch conv{};
+    auto conv_res = resolve_gdn_conv1d_physical(program, d0, ctx, conv);
+    if (!conv_res.ok()) return conv_res.status();
+    if (conv_res.value() != PhysicalResolveStatus::Applicable) return kNone;
+    if (conv.args.actual_rows < 2u || conv.args.row_parent != nullptr ||
+        conv.args.conv_history_store != nullptr || conv.args.conv_history != 3u ||
+        (conv.args.conv_dim & 127u) != 0u)
+        return kNone;
+
+    auto silu_res = resolve_host_value(program, ::shelf::runtime::ValueId{d1.output_slots[0]}, ctx);
+    auto qout_res = resolve_host_value(program, ::shelf::runtime::ValueId{d4.output_slots[0]}, ctx);
+    auto kout_res = resolve_host_value(program, ::shelf::runtime::ValueId{d3.output_slots[0]}, ctx);
+    if (!silu_res.ok()) return silu_res.status();
+    if (!qout_res.ok()) return qout_res.status();
+    if (!kout_res.ok()) return kout_res.status();
+    const HostResolvedValue silu = silu_res.value();
+    const HostResolvedValue qout = qout_res.value();
+    const HostResolvedValue kout = kout_res.value();
+
+    const uint32_t qk_dim = qout.feature_count;
+    if (silu.dtype != ValueDType::BF16 || silu.row_domain != ValueRowDomain::TOKEN_ROWS ||
+        silu.feature_count != conv.args.conv_dim || silu.ptr == nullptr ||
+        silu.row_stride < conv.args.conv_dim || (silu.row_stride & 3u) != 0u)
+        return kNone;
+    if (qout.dtype != ValueDType::F32 || qout.row_domain != ValueRowDomain::TOKEN_ROWS ||
+        kout.dtype != ValueDType::F32 || kout.row_domain != ValueRowDomain::TOKEN_ROWS ||
+        qk_dim == 0u || (qk_dim & 127u) != 0u || kout.feature_count != qk_dim ||
+        qk_dim > conv.args.conv_dim / 2u ||
+        qout.ptr == nullptr || kout.ptr == nullptr ||
+        qout.row_stride < qk_dim || (qout.row_stride & 3u) != 0u ||
+        kout.row_stride < qk_dim || (kout.row_stride & 3u) != 0u)
+        return kNone;
+
+    if (!program.has_exclusive_workspace_input(dispatch_index + 1u, 0u) ||
+        !program.has_exclusive_workspace_input(dispatch_index + 4u, 0u))
+        return kNone;
+    if (!gdn_conv_value_is_view(program, d2.input_slots[0], d1.output_slots[0], 0u, qk_dim) ||
+        !gdn_conv_value_is_view(program, d3.input_slots[0], d1.output_slots[0], qk_dim, qk_dim))
+        return kNone;
+
+    const auto* silu_vb = program.find_value(::shelf::runtime::ValueId{d1.output_slots[0]});
+    if (silu_vb == nullptr) return kNone;
+    const uint64_t qk_bytes_end = silu_vb->offset + static_cast<uint64_t>(qk_dim) * 4u;
+    bool silu_overwritten = false;
+    for (size_t j = dispatch_index + 5u; j < program.dispatches.size(); ++j) {
+        const auto& dj = program.dispatches[j];
+        for (uint32_t n = 0u; n < dj.input_count; ++n) {
+            const uint32_t s = dj.input_slots[n];
+            if (s == d0.output_slots[0] || s == d2.output_slots[0] ||
+                s == d1.output_slots[0] || s == d2.input_slots[0] || s == d3.input_slots[0])
+                return kNone;
+            if (!silu_overwritten) {
+                const auto* vb = program.find_value(::shelf::runtime::ValueId{s});
+                if (vb != nullptr &&
+                    (vb->storage == ::shelf::runtime::ValueStorage::WORKSPACE ||
+                     vb->storage == ::shelf::runtime::ValueStorage::WORKSPACE_VIEW) &&
+                    vb->slot == silu_vb->slot && vb->offset < qk_bytes_end)
+                    return kNone;
+            }
+        }
+        for (uint32_t n = 0u; n < dj.output_count; ++n) {
+            const auto* vb = program.find_value(::shelf::runtime::ValueId{dj.output_slots[n]});
+            if (vb != nullptr && vb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
+                vb->slot == silu_vb->slot)
+                silu_overwritten = true;
+        }
+    }
+
+    auto* const v_out = static_cast<::shelf::bf16_t*>(silu.ptr) + 2u * qk_dim;
+    const size_t rows = conv.args.actual_rows;
+    const size_t in_bytes =
+        (static_cast<size_t>(rows - 1u) * conv.args.input_row_stride + conv.args.conv_dim) * 2u;
+    const size_t q_bytes =
+        (static_cast<size_t>(rows - 1u) * qout.row_stride + qk_dim) * 4u;
+    const size_t k_bytes =
+        (static_cast<size_t>(rows - 1u) * kout.row_stride + qk_dim) * 4u;
+    const size_t v_dim = conv.args.conv_dim - 2u * qk_dim;
+    const size_t v_bytes =
+        v_dim == 0u ? 0u : (static_cast<size_t>(rows - 1u) * silu.row_stride + v_dim) * 2u;
+    if (!gdn_conv_ranges_disjoint(conv.args.input, in_bytes, qout.ptr, q_bytes) ||
+        !gdn_conv_ranges_disjoint(conv.args.input, in_bytes, kout.ptr, k_bytes) ||
+        !gdn_conv_ranges_disjoint(conv.args.input, in_bytes, v_out, v_bytes) ||
+        !gdn_conv_ranges_disjoint(qout.ptr, q_bytes, kout.ptr, k_bytes) ||
+        !gdn_conv_ranges_disjoint(qout.ptr, q_bytes, v_out, v_bytes) ||
+        !gdn_conv_ranges_disjoint(kout.ptr, k_bytes, v_out, v_bytes))
+        return kNone;
+
+    ::shelf::kernel::GdnConv1dSiluQkFusedArgs fargs{};
+    fargs.input = conv.args.input;
+    fargs.conv_weight = conv.args.conv_weight;
+    fargs.conv_state = conv.args.conv_state;
+    fargs.q_out = static_cast<float*>(qout.ptr);
+    fargs.k_out = static_cast<float*>(kout.ptr);
+    fargs.v_out = v_out;
+    fargs.requests = conv.args.requests;
+    fargs.num_requests = conv.args.num_requests;
+    fargs.actual_rows = conv.args.actual_rows;
+    fargs.max_request_rows = conv.args.max_request_rows;
+    fargs.input_row_stride = conv.args.input_row_stride;
+    fargs.q_out_stride = qout.row_stride;
+    fargs.k_out_stride = kout.row_stride;
+    fargs.v_out_stride = silu.row_stride;
+    fargs.conv_dim = conv.args.conv_dim;
+    fargs.qk_dim = qk_dim;
+    fargs.group_size = 128u;
+    fargs.conv_history = conv.args.conv_history;
+    fargs.state_index = conv.args.state_index;
+    fargs.max_sequences = conv.args.max_sequences;
+    fargs.conv_slot_stride = conv.args.conv_slot_stride;
+    fargs.conv_layer_stride = conv.args.conv_layer_stride;
+    fargs.conv_history_stride = conv.args.conv_history_stride;
+    fargs.q_eps = d2.scalar_a;
+    fargs.k_eps = d3.scalar_a;
+    fargs.q_scale = d4.scalar_a;
+
+    const hipError_t herr =
+        ::shelf::kernel::launch_gdn_conv1d_silu_qk_fused(fargs, stream);
+    if (herr == hipErrorInvalidValue) return kNone;
+    if (herr != hipSuccess)
+        return Status::hip_error("gdn-conv1d-silu-qk fused launch",
+                                 hipGetErrorString(herr), __FILE__, __LINE__);
+    record_physical_launch(1);
+    for (uint32_t k = 0u; k < 5u; ++k) record_optimized_op();
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 5u};
 }
 
 }  // namespace shelf::execution

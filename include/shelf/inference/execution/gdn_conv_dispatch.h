@@ -16,4 +16,11 @@ Result<OptimizedLaunchResult> try_launch_gdn_conv1d(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Result<OptimizedLaunchResult> try_launch_gdn_conv1d_silu_qk_fused(
+    const ::shelf::runtime::Program& program,
+    size_t dispatch_index,
+    size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 }  // namespace shelf::execution

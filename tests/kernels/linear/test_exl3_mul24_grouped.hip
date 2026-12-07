@@ -462,6 +462,7 @@ bool run_split_case(uint32_t seed) {
     base.suh_batch_stride = static_cast<uint64_t>(k) * 2u;
     base.svh_batch_stride = static_cast<uint64_t>(n) * 2u;
     base.row_token = d_rt.p; base.group_capacity = group_count;
+    base.avg_expert_rows = 40u;
 
     auto launch = [&](const uint32_t* ge, const uint32_t* gr, const uint32_t* gc,
                       const uint32_t* gb, const uint32_t* eb, bool pre) {
@@ -864,6 +865,178 @@ bool run_prerot_fuse_modes_case(const char* name, uint32_t k, uint32_t n, uint32
     return std::all_of(empty.begin(), empty.end(), [](uint8_t v) { return v == 0xFFu; });
 }
 
+bool run_prefill_fused_up_swiglu_case(const char* name, uint32_t experts, uint32_t k, uint32_t n,
+                                      uint32_t bits, const std::vector<Group>& groups, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    const uint32_t group_count = static_cast<uint32_t>(groups.size());
+    const uint32_t plane_rows = group_count * kRowTile;
+    const uint64_t kt = k / 16u, nt = n / 16u;
+    const uint64_t trellis_words = kt * nt * 16u * bits;
+
+    std::vector<uint16_t> trellis(static_cast<size_t>(experts) * trellis_words);
+    std::vector<uint16_t> suh_gate(static_cast<size_t>(experts) * k);
+    std::vector<uint16_t> suh_up(static_cast<size_t>(experts) * k);
+    std::vector<uint16_t> svh_up(static_cast<size_t>(experts) * n);
+    std::vector<uint16_t> suh_down(static_cast<size_t>(experts) * n);
+    for (auto& w : trellis) w = static_cast<uint16_t>(rng());
+    for (auto& s : suh_gate) s = f16_bits((rng() & 1u) ? 1.0f : -1.0f);
+    for (auto& s : suh_up) s = f16_bits((rng() & 1u) ? 1.0f : -1.0f);
+    for (auto& s : svh_up) s = f16_bits(0.5f + std::fabs(nd(rng)));
+    for (auto& s : suh_down) s = f16_bits((rng() & 1u) ? 1.0f : -1.0f);
+
+    std::vector<uint16_t> input(static_cast<size_t>(plane_rows) * k);
+    std::vector<uint16_t> gate_out(static_cast<size_t>(plane_rows) * n);
+    for (auto& v : input) v = shelf::f32_to_bf16_rne(nd(rng));
+    for (auto& v : gate_out) v = shelf::f32_to_bf16_rne(nd(rng));
+
+    std::vector<int32_t> row_token(plane_rows, -1);
+    std::vector<uint32_t> group_expert(group_count), group_rows(group_count);
+    std::vector<uint32_t> expert_begin(experts + 1u, 0u);
+    std::vector<uint32_t> perm(plane_rows);
+    for (uint32_t i = 0; i < plane_rows; ++i) perm[i] = i;
+    std::shuffle(perm.begin(), perm.end(), rng);
+    for (uint32_t g = 0; g < group_count; ++g) {
+        group_expert[g] = groups[g].expert;
+        group_rows[g] = groups[g].rows;
+        for (uint32_t r = 0; r < kRowTile; ++r)
+            if (r < group_rows[g]) row_token[g * kRowTile + r] = static_cast<int32_t>(perm[g * kRowTile + r]);
+        ++expert_begin[groups[g].expert + 1u];
+    }
+    for (uint32_t e = 0; e < experts; ++e) expert_begin[e + 1u] += expert_begin[e];
+
+    const uint32_t scale_stride = k / 128u;
+    const uint32_t down_scale_stride = n / 128u;
+    Dev<uint16_t> d_in(input.size()), d_gate_out(gate_out.size()), d_up_out(gate_out.size());
+    Dev<uint16_t> d_trellis(trellis.size()), d_suh_g(suh_gate.size()), d_suh_u(suh_up.size());
+    Dev<uint16_t> d_svh_u(svh_up.size()), d_suh_d(suh_down.size());
+    Dev<int32_t> d_rt(plane_rows);
+    Dev<uint32_t> d_ge(group_count), d_gr(group_count), d_gc(1), d_eb(experts + 1u);
+    Dev<int8_t> d_cg_ref(static_cast<size_t>(plane_rows) * k), d_cu_ref(static_cast<size_t>(plane_rows) * k);
+    Dev<int8_t> d_cg_pair(static_cast<size_t>(plane_rows) * k), d_cu_pair(static_cast<size_t>(plane_rows) * k);
+    Dev<float> d_sg_ref(static_cast<size_t>(plane_rows) * scale_stride), d_su_ref(static_cast<size_t>(plane_rows) * scale_stride);
+    Dev<float> d_sg_pair(static_cast<size_t>(plane_rows) * scale_stride), d_su_pair(static_cast<size_t>(plane_rows) * scale_stride);
+    Dev<int8_t> d_cd_ref(static_cast<size_t>(plane_rows) * n), d_cd_fused(static_cast<size_t>(plane_rows) * n);
+    Dev<float> d_sd_ref(static_cast<size_t>(plane_rows) * down_scale_stride), d_sd_fused(static_cast<size_t>(plane_rows) * down_scale_stride);
+
+    HIP_OK(hipMemcpy(d_in.p, input.data(), input.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gate_out.p, gate_out.data(), gate_out.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_trellis.p, trellis.data(), trellis.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_suh_g.p, suh_gate.data(), suh_gate.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_suh_u.p, suh_up.data(), suh_up.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_svh_u.p, svh_up.data(), svh_up.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_suh_d.p, suh_down.data(), suh_down.size() * 2u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_rt.p, row_token.data(), row_token.size() * 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_ge.p, group_expert.data(), group_count * 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gr.p, group_rows.data(), group_count * 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_gc.p, &group_count, 4u, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_eb.p, expert_begin.data(), (experts + 1u) * 4u, hipMemcpyHostToDevice));
+
+    HIP_OK(hipMemset(d_cg_ref.p, 0, static_cast<size_t>(plane_rows) * k));
+    HIP_OK(hipMemset(d_cu_ref.p, 0, static_cast<size_t>(plane_rows) * k));
+    HIP_OK(hipMemset(d_cg_pair.p, 0, static_cast<size_t>(plane_rows) * k));
+    HIP_OK(hipMemset(d_cu_pair.p, 0, static_cast<size_t>(plane_rows) * k));
+    HIP_OK(hipMemset(d_sg_ref.p, 0, static_cast<size_t>(plane_rows) * scale_stride * 4u));
+    HIP_OK(hipMemset(d_su_ref.p, 0, static_cast<size_t>(plane_rows) * scale_stride * 4u));
+    HIP_OK(hipMemset(d_sg_pair.p, 0, static_cast<size_t>(plane_rows) * scale_stride * 4u));
+    HIP_OK(hipMemset(d_su_pair.p, 0, static_cast<size_t>(plane_rows) * scale_stride * 4u));
+
+    HIP_OK(kernel::launch_exl3_grouped_activate(
+        d_in.p, d_suh_g.p, d_cg_ref.p, d_sg_ref.p, d_ge.p, d_gr.p, d_gc.p, nullptr, d_rt.p,
+        plane_rows, k, k, static_cast<uint64_t>(k) * 2u, nullptr));
+    HIP_OK(kernel::launch_exl3_grouped_activate(
+        d_in.p, d_suh_u.p, d_cu_ref.p, d_su_ref.p, d_ge.p, d_gr.p, d_gc.p, nullptr, d_rt.p,
+        plane_rows, k, k, static_cast<uint64_t>(k) * 2u, nullptr));
+    HIP_OK(kernel::launch_exl3_grouped_activate_pair(
+        d_in.p, d_suh_g.p, d_suh_u.p, d_cg_pair.p, d_sg_pair.p, d_cu_pair.p, d_su_pair.p,
+        d_ge.p, d_gr.p, d_gc.p, nullptr, d_rt.p, plane_rows, k, k,
+        static_cast<uint64_t>(k) * 2u, static_cast<uint64_t>(k) * 2u, nullptr));
+
+    kernel::Exl3GemmArgs up_args{};
+    up_args.input = d_in.p;
+    up_args.input_row_stride = k;
+    up_args.row_token = d_rt.p;
+    up_args.trellis = d_trellis.p;
+    up_args.suh = d_suh_u.p;
+    up_args.svh = d_svh_u.p;
+    up_args.output = d_up_out.p;
+    up_args.output_row_stride = n;
+    up_args.group_expert = d_ge.p;
+    up_args.group_rows = d_gr.p;
+    up_args.group_count = d_gc.p;
+    up_args.expert_group_begin = d_eb.p;
+    up_args.rows = kRowTile;
+    up_args.k = k;
+    up_args.out_features = n;
+    up_args.ka = bits;
+    up_args.half = 0u;
+    up_args.trellis_batch_stride = trellis_words * 2u;
+    up_args.suh_batch_stride = static_cast<uint64_t>(k) * 2u;
+    up_args.svh_batch_stride = static_cast<uint64_t>(n) * 2u;
+    up_args.output_dtype = 0u;
+    up_args.groups = 8u;
+    up_args.pre_rotated_codes = d_cu_pair.p;
+    up_args.pre_rotated_scales = d_su_pair.p;
+    HIP_OK(hipMemset(d_up_out.p, 0, gate_out.size() * 2u));
+    HIP_OK(kernel::launch_exl3_mul24_grouped(up_args, 1u, n / 128u, group_count, nullptr));
+    HIP_OK(hipMemset(d_cd_ref.p, 0, static_cast<size_t>(plane_rows) * n));
+    HIP_OK(hipMemset(d_sd_ref.p, 0, static_cast<size_t>(plane_rows) * down_scale_stride * 4u));
+    HIP_OK(kernel::launch_exl3_grouped_swiglu_activate(
+        d_gate_out.p, d_up_out.p, d_suh_d.p, d_cd_ref.p, d_sd_ref.p, d_ge.p, d_gr.p, d_gc.p,
+        nullptr, nullptr, plane_rows, n, n, n, 1u, static_cast<uint64_t>(n) * 2u, nullptr));
+
+    HIP_OK(hipMemset(d_cd_fused.p, 0, static_cast<size_t>(plane_rows) * n));
+    HIP_OK(hipMemset(d_sd_fused.p, 0, static_cast<size_t>(plane_rows) * down_scale_stride * 4u));
+    HIP_OK(kernel::launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
+        up_args, d_gate_out.p, n, d_suh_d.p, static_cast<uint64_t>(n) * 2u,
+        d_cd_fused.p, d_sd_fused.p, 1u, n / 128u, group_count, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+
+    std::vector<int8_t> cg_r(static_cast<size_t>(plane_rows) * k), cg_p(cg_r.size());
+    std::vector<int8_t> cu_r(cg_r.size()), cu_p(cg_r.size());
+    std::vector<float> sg_r(static_cast<size_t>(plane_rows) * scale_stride), sg_p(sg_r.size());
+    std::vector<float> su_r(sg_r.size()), su_p(sg_r.size());
+    std::vector<int8_t> cd_r(static_cast<size_t>(plane_rows) * n), cd_f(cd_r.size());
+    std::vector<float> sd_r(static_cast<size_t>(plane_rows) * down_scale_stride), sd_f(sd_r.size());
+    HIP_OK(hipMemcpy(cg_r.data(), d_cg_ref.p, cg_r.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(cg_p.data(), d_cg_pair.p, cg_p.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(cu_r.data(), d_cu_ref.p, cu_r.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(cu_p.data(), d_cu_pair.p, cu_p.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(sg_r.data(), d_sg_ref.p, sg_r.size() * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(sg_p.data(), d_sg_pair.p, sg_p.size() * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(su_r.data(), d_su_ref.p, su_r.size() * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(su_p.data(), d_su_pair.p, su_p.size() * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(cd_r.data(), d_cd_ref.p, cd_r.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(cd_f.data(), d_cd_fused.p, cd_f.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(sd_r.data(), d_sd_ref.p, sd_r.size() * 4u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(sd_f.data(), d_sd_fused.p, sd_f.size() * 4u, hipMemcpyDeviceToHost));
+
+    size_t pair_bad = 0u, fused_code_bad = 0u, fused_scale_bad = 0u;
+    for (uint32_t g = 0u; g < group_count; ++g) {
+        for (uint32_t r = 0u; r < group_rows[g]; ++r) {
+            const uint32_t row = g * kRowTile + r;
+            if (std::memcmp(&cg_r[row * k], &cg_p[row * k], k) != 0 ||
+                std::memcmp(&cu_r[row * k], &cu_p[row * k], k) != 0 ||
+                std::memcmp(&sg_r[row * scale_stride], &sg_p[row * scale_stride], scale_stride * 4u) != 0 ||
+                std::memcmp(&su_r[row * scale_stride], &su_p[row * scale_stride], scale_stride * 4u) != 0)
+                ++pair_bad;
+            for (uint32_t c = 0u; c < n; ++c) {
+                const int diff = std::abs(static_cast<int>(cd_r[row * n + c]) - static_cast<int>(cd_f[row * n + c]));
+                if (diff > 1) ++fused_code_bad;
+            }
+            for (uint32_t sb = 0u; sb < down_scale_stride; ++sb) {
+                const float a = sd_r[row * down_scale_stride + sb];
+                const float b = sd_f[row * down_scale_stride + sb];
+                if (std::fabs(a - b) > 1e-4f * std::fmax(1.0f, std::fabs(a))) ++fused_scale_bad;
+            }
+        }
+    }
+    const bool ok = pair_bad == 0u && fused_code_bad == 0u && fused_scale_bad == 0u;
+    std::printf("%s: pair_bad=%zu fused_code_bad=%zu fused_scale_bad=%zu %s\n",
+                name, pair_bad, fused_code_bad, fused_scale_bad, ok ? "ok" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -921,6 +1094,10 @@ int main() {
     if (!run_gate_up_swiglu_case("gu-swiglu-nt2-b4-bf16", 6, 2048, 512, 4, 2, true, true, true, q36_verify, seed++)) ++failed;
     if (!run_gate_up_swiglu_case("gu-swiglu-nt1-b3-bf16", 6, 256, 512, 3, 1, false, false, true, q36_verify, seed++)) ++failed;
     if (!run_gate_up_swiglu_case("gu-swiglu-nt2-b3-f32", 6, 1152, 512, 3, 2, true, true, false, q36_verify, seed++)) ++failed;
+    const std::vector<Group> prefill_cap128 = {
+        {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16},
+        {0, 7}, {1, 0}, {2, 11}, {3, 16}, {3, 5}};
+    if (!run_prefill_fused_up_swiglu_case("prefill-fused-up-swiglu-b4", 4, 2048, 512, 4, prefill_cap128, seed++)) ++failed;
     if (failed != 0) {
         std::printf("FAILED: %d case(s)\n", failed);
         return 1;

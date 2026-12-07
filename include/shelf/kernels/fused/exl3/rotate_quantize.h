@@ -51,7 +51,8 @@ hipError_t launch_exl3_gdn_norm_gate_rotate_quantize_f4(
     const uint16_t* suh, int8_t* codes, float* scales, float eps,
     uint32_t rows, uint32_t k, uint32_t group_size,
     uint32_t code_row_stride_bytes, uint32_t scale_row_stride_bytes, hipStream_t stream,
-    uint32_t* reset_ctl = nullptr, uint32_t reset_ctl_words = 0u);
+    uint32_t* reset_ctl = nullptr, uint32_t reset_ctl_words = 0u,
+    bool sigmoid_gate = false);
 
 hipError_t launch_exl3_attn_sigmoid_mul_rotate_quantize_f4(
     const float* attn_out, uint32_t attn_stride,

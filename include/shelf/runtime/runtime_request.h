@@ -113,6 +113,7 @@ struct RuntimeRequest {
     double prefill_ms = 0.0;
     double prefill_log_ms = 0.0;
     uint32_t prefill_log_tokens = 0;
+    bool ple_history_stale = false;
 
     bool speculative_decode = false;
     bool dflash_used = false;

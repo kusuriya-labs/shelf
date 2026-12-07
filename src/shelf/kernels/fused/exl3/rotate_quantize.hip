@@ -1,5 +1,6 @@
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/exl3/row_prepare.h>
+#include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
@@ -374,6 +375,7 @@ __global__ void __launch_bounds__(256) exl3_mul24_norm_rotate_multi_kernel(
     }
 }
 
+template <bool kSigmoidGate>
 __global__ void __launch_bounds__(256) exl3_mul24_gdn_norm_gate_rotate_f4_kernel(
     const float* __restrict__ input, uint32_t in_stride,
     const uint16_t* __restrict__ weight,
@@ -390,17 +392,15 @@ __global__ void __launch_bounds__(256) exl3_mul24_gdn_norm_gate_rotate_f4_kernel
     const uint32_t g = static_cast<uint32_t>(wg % groups);
     const uint32_t col = g * 128u + lane * 4u;
     const float4 xv = *reinterpret_cast<const float4*>(input + static_cast<size_t>(m) * in_stride + col);
-    float sum = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
-    const float inv = rsqrtf(sum / 128.0f + eps);
+    const float inv = detail::rms_wave_inverse_128({xv.x, xv.y, xv.z, xv.w}, eps);
     const uint2 wt = *reinterpret_cast<const uint2*>(weight + lane * 4u);
     const uint2 gt = *reinterpret_cast<const uint2*>(gate + static_cast<size_t>(m) * gate_stride + col);
     auto fn = [&](float xval, uint16_t wb, uint16_t gb) {
         const float rounded = bf16_bits_to_f32_p(f32_to_bf16_bits_p(xval * inv));
         const float norm = rounded * bf16_bits_to_f32_p(wb);
         const float z = bf16_bits_to_f32_p(gb);
-        return bf16_bits_to_f32_p(f32_to_bf16_bits_p(norm * (z / (1.0f + expf(-z)))));
+        const float gval = kSigmoidGate ? (1.0f / (1.0f + __expf(-z))) : (z / (1.0f + expf(-z)));
+        return bf16_bits_to_f32_p(f32_to_bf16_bits_p(norm * gval));
     };
     quantize_store_group_p(
         fn(xv.x, wt.x & 0xFFFFu, gt.x & 0xFFFFu),
@@ -565,7 +565,7 @@ hipError_t launch_exl3_gdn_norm_gate_rotate_quantize_f4(
     const uint16_t* suh, int8_t* codes, float* scales, float eps,
     uint32_t rows, uint32_t k, uint32_t group_size,
     uint32_t code_row_stride_bytes, uint32_t scale_row_stride_bytes, hipStream_t stream,
-    uint32_t* reset_ctl, uint32_t reset_ctl_words) {
+    uint32_t* reset_ctl, uint32_t reset_ctl_words, bool sigmoid_gate) {
     if (rows == 0u) return hipSuccess;
     if (!input || !weight || !gate || !suh || !codes || !scales ||
         group_size != kBlock || k == 0u || (k % kBlock) != 0u ||
@@ -575,10 +575,17 @@ hipError_t launch_exl3_gdn_norm_gate_rotate_quantize_f4(
         return hipErrorInvalidValue;
     const uint32_t groups = k / kBlock;
     const size_t total = static_cast<size_t>(rows) * groups;
-    producer_f4_detail::exl3_mul24_gdn_norm_gate_rotate_f4_kernel<<<(total + 7u) / 8u, 256, 0, stream>>>(
-        input, input_stride, reinterpret_cast<const uint16_t*>(weight),
-        reinterpret_cast<const uint16_t*>(gate), gate_stride, suh, codes,
-        code_row_stride_bytes, scales, scale_row_stride_bytes / 4u, eps, rows, groups, reset_ctl, reset_ctl_words);
+    if (sigmoid_gate) {
+        producer_f4_detail::exl3_mul24_gdn_norm_gate_rotate_f4_kernel<true><<<(total + 7u) / 8u, 256, 0, stream>>>(
+            input, input_stride, reinterpret_cast<const uint16_t*>(weight),
+            reinterpret_cast<const uint16_t*>(gate), gate_stride, suh, codes,
+            code_row_stride_bytes, scales, scale_row_stride_bytes / 4u, eps, rows, groups, reset_ctl, reset_ctl_words);
+    } else {
+        producer_f4_detail::exl3_mul24_gdn_norm_gate_rotate_f4_kernel<false><<<(total + 7u) / 8u, 256, 0, stream>>>(
+            input, input_stride, reinterpret_cast<const uint16_t*>(weight),
+            reinterpret_cast<const uint16_t*>(gate), gate_stride, suh, codes,
+            code_row_stride_bytes, scales, scale_row_stride_bytes / 4u, eps, rows, groups, reset_ctl, reset_ctl_words);
+    }
     return hipGetLastError();
 }
 

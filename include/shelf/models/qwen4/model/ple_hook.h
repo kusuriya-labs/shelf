@@ -32,6 +32,7 @@ inline void install_ple_input_hook(
                                                std::span<const int32_t> tokens) {
             return runtime->seed(slot, tokens);
         };
+        ex.external_input_history_tokens = ple_table->history_tokens();
         ex.external_input_stateless = [ple_table](std::span<const std::int32_t> prefix_tail,
                                                   std::span<const std::int32_t> tokens,
                                                   std::vector<bf16_t>& out) {

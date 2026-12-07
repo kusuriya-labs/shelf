@@ -355,9 +355,16 @@ Result<OptimizedLaunchResult> try_launch_gdn_recurrence(
                 }
                 return ::shelf::kernel::launch_gdn_recurrence_f32_wmma_verify(args, stream);
             }
-            case PhysicalGdnRecurrenceVariant::Wmma:
+            case PhysicalGdnRecurrenceVariant::Wmma: {
+                void* scratch = ctx.exl3_dense;
+                size_t scratch_bytes = ctx.exl3_dense_bytes;
+                if (ctx.exl3_accum != nullptr && ctx.exl3_accum_bytes > scratch_bytes) {
+                    scratch = ctx.exl3_accum;
+                    scratch_bytes = ctx.exl3_accum_bytes;
+                }
                 return ::shelf::kernel::launch_gdn_recurrence_f32_wmma(
-                    args, stream, ctx.exl3_dense, ctx.exl3_dense_bytes);
+                    args, stream, scratch, scratch_bytes);
+            }
             default:
                 return ::shelf::kernel::launch_gdn_recurrence_f32(args, stream);
         }

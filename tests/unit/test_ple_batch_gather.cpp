@@ -4,6 +4,8 @@
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/quantization/ngram/ngram.h>
+#include <shelf/runtime/ple_prefetch_worker.h>
+#include <stdexcept>
 #include "support/temp_dir.h"
 
 #include <bit>
@@ -170,6 +172,59 @@ int main() {
                     stateless.value()[i].data == got.value()[i].data;
             check(wrapper_equal, "stateless wrapper matches batch gather");
         }
+
+        shelf::runtime::ExternalInputStatelessFn stateless_fn =
+            [&table](std::span<const std::int32_t> prefix_tail,
+                     std::span<const std::int32_t> tokens,
+                     std::vector<shelf::bf16_t>& out) {
+                std::vector<std::int32_t> tail(prefix_tail.begin(), prefix_tail.end());
+                auto rows = table.gather_bf16_stateless(tail, tokens);
+                if (!rows.ok()) return rows.status();
+                out = std::move(rows.value());
+                return shelf::Status::make_ok();
+            };
+        shelf::runtime::PlePrefetchWorker worker(stateless_fn);
+        const std::vector<std::int32_t> prompt_a = {1, 2, 3, 4, 5, 6, 7, 8};
+        const std::vector<std::int32_t> prompt_b = {9, 10, 11, 12, 13};
+        const std::vector<shelf::runtime::PlePrefetchKey> k1{{100u, 3u, 8u}};
+        const auto fourgram = shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 4u, 5u, 3u);
+        check(fourgram.prefix_tail == std::vector<std::int32_t>{2, 3, 4}, "4-gram retains three prefix tokens");
+        worker.submit(k1, {shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
+        std::vector<shelf::bf16_t> pf1;
+        shelf::Status pf_err = shelf::Status::make_ok();
+        check(worker.try_take(k1, pf1, pf_err) && pf_err.ok(), "ple worker single take ok");
+        const std::vector<std::int32_t> p1{2, 3}, t1{4, 5, 6, 7, 8};
+        auto ref1 = table.gather_bf16_stateless(p1, t1);
+        bool pf1_eq = ref1.ok() && pf1.size() == ref1.value().size();
+        for (std::size_t i = 0; pf1_eq && i < pf1.size(); ++i) pf1_eq = pf1[i].data == ref1.value()[i].data;
+        check(pf1_eq, "ple worker single output bit-exact");
+
+        const std::vector<shelf::runtime::PlePrefetchKey> k2{{100u, 0u, 4u}, {200u, 2u, 5u}};
+        worker.submit(k2, {
+            shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 0u, 4u, table.history_tokens()),
+            shelf::runtime::PlePrefetchWorker::make_item(prompt_b.data(), 2u, 5u, table.history_tokens()),
+        });
+        std::vector<shelf::bf16_t> pf2;
+        check(worker.try_take(k2, pf2, pf_err) && pf_err.ok(), "ple worker multi take ok");
+        const std::vector<std::int32_t> p2a{}, t2a{1, 2, 3, 4}, p2b{9, 10}, t2b{11, 12, 13};
+        auto ref2a = table.gather_bf16_stateless(p2a, t2a);
+        auto ref2b = table.gather_bf16_stateless(p2b, t2b);
+        bool pf2_eq = ref2a.ok() && ref2b.ok() && pf2.size() == ref2a.value().size() + ref2b.value().size();
+        for (std::size_t i = 0; pf2_eq && i < ref2a.value().size(); ++i)
+            pf2_eq = pf2[i].data == ref2a.value()[i].data;
+        for (std::size_t i = 0; pf2_eq && i < ref2b.value().size(); ++i)
+            pf2_eq = pf2[ref2a.value().size() + i].data == ref2b.value()[i].data;
+        check(pf2_eq, "ple worker multi output bit-exact");
+
+        worker.submit(k1, {shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
+        std::vector<shelf::bf16_t> pf_miss;
+        check(!worker.try_take(k2, pf_miss, pf_err) && pf_err.ok(), "ple worker key mismatch misses cleanly");
+        shelf::runtime::PlePrefetchWorker throwing_worker(
+            [](std::span<const int32_t>, std::span<const int32_t>, std::vector<shelf::bf16_t>&) -> shelf::Status {
+                throw std::runtime_error("gather failed");
+            });
+        throwing_worker.submit(k1, {shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
+        check(!throwing_worker.try_take(k1, pf_miss, pf_err) && !pf_err.ok(), "gather exception returned to caller");
     }
 
     const auto fp8 = root / "fp8";

@@ -61,7 +61,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_EXL3_INT8_FLAG` | `0.5` | runtime | `legacy` dense prefill 経路で行再量子化を避けて group scale 融合経路へ退避する massive activation 行のエネルギー比しきい値 |
 | `SHELF_EXL3_ROW_FUSE` | `1` | runtime | `legacy` dense prefill 経路で `rotate_quantize` と `rowprepare` を融合する（`0` または `SHELF_DISABLE_EXL3_ROW_FUSE` で分離） |
 | `SHELF_EXL3_INT8_ROTATE_F4` | 未設定 | runtime | EXL3-INT8 出力回転の f4 / 列分割経路の上書き制御（設定時は汎用 projection group 統合も無効化される） |
-| `SHELF_EXL3_GROUPED_FUSE` | 自動（inline `2`、prefill `2/4/6`） | runtime | grouped EXL3（MoE）の融合グループ数（1 グループ 16 行）。事前回転では `1 / 2 / 4 / 6 / 8`、n-tile が 2 のときは最大 4。inline 経路は最大 2 |
+| `SHELF_EXL3_GROUPED_FUSE` | 自動（inline `2`、prefill `2/4/6/8`） | runtime | grouped EXL3（MoE）の融合グループ数（1 グループ 16 行）。事前回転では `1 / 2 / 4 / 6 / 8`、n-tile が 2 のときは最大 4。inline 経路は最大 2 |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を `1` または `2` に固定する。出力幅は `128 × n-tile 数` の倍数が必要 |
 | `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で Qwen3.5 MoE の単一行 decode 用 Persistent-M1 経路を無効にする |
 | `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で Qwen3.5 MoE の B=1 最適化経路を無効にする |
@@ -97,7 +97,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_GDN_VERIFY_CHUNKED` | `1` | compute / server / runtime | `0` で DFlash2 verify の chunked GDN を無効にし、serial verify に戻す |
 | `SHELF_GDN_VERIFY_CHUNKED_EXACT` | `0` | runtime | `1` で chunked GDN verify に exact 経路を使う |
 | `SHELF_GDN_TREE_CHUNKED` | `1` | runtime | `0` で DFlash2 tree verify の chunked GDN を無効にする |
-| `SHELF_GDN_CONV1D_TILE` | 自動 | runtime | GDN causal conv1d の tile 選択を上書きする |
+| `SHELF_GDN_CONV1D_TILE` | 自動 | runtime | GDN causal conv1d の行タイル幅。既定は 32、0 は分割なし、正値は最小 3 行 |
 | `SHELF_PAGED_ATTENTION_SPLIT_REDUCE_QH` | 自動 | runtime | paged attention split-KV reduce の query head 処理経路を上書きする |
 | `SHELF_GEMM2D_GROUP` | 自動 | runtime | FP8 `Prefill2D` GEMM のグループ幅を上書きする |
 | `SHELF_PLAMO_EXL3_LINEAR` | `1` | runtime | `0` で PLaMo 3 の EXL3-INT8 専用線形・統合経路を無効にする |
@@ -194,7 +194,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_DEBUG_HIDDEN` / `SHELF_DEBUG_HIDDEN_FILE` | 未設定 | compute | `--hidden-taps` で取得した中間 hidden の出力先制御 |
 | `SHELF_LAYER_DUMP_DIR` / `SHELF_LAYER_INPUT_DEBUG` / `SHELF_LAYER_INPUT_OVERRIDE` | 未設定 | runtime | 層単位の入出力ダンプ・上書き |
 | `SHELF_LINEAR_DEBUG` / `SHELF_TP_SUM_DEBUG` / `SHELF_PLE_TIMING` | 未設定 | runtime | linear selector・TP reduce・PLE 実行時間の詳細ログ |
-| `SHELF_DISABLE_*` | 未設定 | runtime | 個別の融合カーネルを無効化して切り分ける（`FP8_BOUNDARY`, `FP8_FINAL`, `FP8_SWIGLU`, `MXFP4_PRODUCER`, `EXL3_PRODUCER`, `EXL3_ROW_FUSE`, `EXL3_GROUPED_PREROTATE`, `ATTN_Q_FUSION`, `ATTN_KV_FUSION`, `ATTN_RQ`, `GDN_RQ`, `SWIGLU_RQ`, `FINAL_RQ`, `LUCEBOX_FUSION`, `HYPER_UP_MIX`, `HYPER_UP_MIX_WIDE`, `MOE_COMBINE_SIGMOID`, `MOE_COMBINE_HYPER_APPLY`, `MOE_SCAN_SCATTER`, `MOE_GROUPED_GATE_UP_SWIGLU`, `SWIGLU_MOE_DOWN`, `BOUNDARY_I1`, `BOUNDARY_I8`, `BOUNDARY_I9`。また `SHELF_BOUNDARY_I9_SERIAL` で I9 を直列実行） |
+| `SHELF_DISABLE_*` | 未設定 | runtime | 個別の融合カーネルを無効化して切り分ける（`FP8_BOUNDARY`, `FP8_FINAL`, `FP8_SWIGLU`, `MXFP4_PRODUCER`, `EXL3_PRODUCER`, `EXL3_ROW_FUSE`, `EXL3_GROUPED_PREROTATE`, `ATTN_Q_FUSION`, `ATTN_KV_FUSION`, `ATTN_RQ`, `GDN_CONV_FUSE`, `GDN_RQ`, `SWIGLU_RQ`, `FINAL_RQ`, `LUCEBOX_FUSION`, `HYPER_UP_MIX`, `HYPER_UP_MIX_WIDE`, `MOE_COMBINE_SIGMOID`, `MOE_COMBINE_HYPER_APPLY`, `MOE_SCAN_SCATTER`, `MOE_GROUPED_GATE_UP_SWIGLU`, `MOE_PREFILL_FUSED`, `SWIGLU_MOE_DOWN`, `BOUNDARY_I1`, `BOUNDARY_I8`, `BOUNDARY_I9`。また `SHELF_BOUNDARY_I9_SERIAL` で I9 を直列実行） |
 | `SHELF_DFLASH2_COST_TRACE` / `SHELF_DFLASH2_BATCH_PHASE_TRACE` / `SHELF_DFLASH2_BATCH_PHASE_SYNC` / `SHELF_DFLASH2_VERIFY_TIMING_CSV` / `SHELF_DFLASH_PREFILL_TIMING` / `SHELF_DFLASH2_MEASURE_VERIFY_DRAFTS` / `SHELF_DFLASH2_TREE_*` | 未設定 | runtime | DFlash2 のフェーズ別時間・tree verify 検証・詳細トレース出力 |
 
 > [!NOTE]

@@ -26,6 +26,7 @@ struct Exl3GdnProducer {
     uint32_t gate_stride;
     float eps;
     bool b1_hybrid = false;
+    bool sigmoid_gate = false;
 };
 hipError_t launch_exl3_attn_rotate_rows(const Exl3AttnProducer&, const uint16_t*, int8_t*, float*,
                                        uint32_t, uint32_t, uint32_t, uint32_t, hipStream_t);

@@ -7,6 +7,7 @@
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/runtime/token_budget_scheduler.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/ple_prefetch_worker.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/runtime/prefix_cache.h>
@@ -284,6 +285,7 @@ class ContinuousBatcher {
     std::unique_ptr<SharedNgramCache> shared_ngram_cache_;
     OnlineNgramStats completed_ngram_stats_{};
     spec::SpecDecodeCoordinator spec_coordinator_{};
+    std::unique_ptr<PlePrefetchWorker> ple_worker_;
 
     uint64_t next_id_ = 0;
 

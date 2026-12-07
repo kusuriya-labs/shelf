@@ -130,6 +130,13 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_gate_up_swiglu(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
+    const ::shelf::runtime::Program& program,
+    size_t dispatch_index,
+    size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     const ::shelf::runtime::Program& program,
     size_t dispatch_index,

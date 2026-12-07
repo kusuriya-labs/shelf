@@ -473,6 +473,7 @@ struct Executor {
     ExternalInputPreparer external_input_preparer;
     ExternalPrefixRestoreHandler external_prefix_restore;
     ExternalInputStatelessFn external_input_stateless;
+    uint32_t external_input_history_tokens = 2u;
     // Runs after a batch has completed and before the next one is submitted. The Qwen4Exp
     // expert cache uses it to update residency from the routing the batch produced.
     std::function<Status(hipStream_t)> after_batch;

@@ -54,6 +54,7 @@ public:
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
     [[nodiscard]] std::size_t cached_blocks() const noexcept;
     [[nodiscard]] bool prefaulted() const noexcept { return prefaulted_; }
+    [[nodiscard]] std::uint32_t history_tokens() const noexcept { return ngram_size_ - 1u; }
     [[nodiscard]] std::uint32_t head_count() const noexcept {
         return static_cast<std::uint32_t>(head_offsets_.size());
     }

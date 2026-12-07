@@ -873,7 +873,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
         }
         const bool final_chunk = (offset + n == prompt_count);
         if (ple_worker.has_value()) {
-            const uint32_t tail = std::min<uint32_t>(2u, offset);
+            const uint32_t tail = std::min<uint32_t>(decoder.target->external_input_history_tokens, offset);
             std::vector<std::int32_t> prefix_tail(prompt_tokens + offset - tail,
                                                   prompt_tokens + offset);
             std::vector<std::int32_t> tokens(prompt_tokens + offset,
@@ -889,7 +889,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             const uint32_t next_offset = offset + n;
             if (next_offset < prompt_count) {
                 const uint32_t next_len = std::min(chunk_limit, prompt_count - next_offset);
-                const uint32_t next_tail = std::min<uint32_t>(2u, next_offset);
+                const uint32_t next_tail = std::min<uint32_t>(decoder.target->external_input_history_tokens, next_offset);
                 std::vector<std::int32_t> next_prefix_tail(
                     prompt_tokens + next_offset - next_tail,
                     prompt_tokens + next_offset);

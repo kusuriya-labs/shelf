@@ -59,4 +59,37 @@ hipError_t launch_exl3_grouped_swiglu_activate(
     uint64_t suh_batch_stride,
     hipStream_t stream);
 
+hipError_t launch_exl3_grouped_activate_pair(
+    const void* input,
+    const void* suh_a,
+    const void* suh_b,
+    void* codes_a,
+    float* scales_a,
+    void* codes_b,
+    float* scales_b,
+    const uint32_t* group_expert,
+    const uint32_t* group_rows,
+    const uint32_t* group_count,
+    const uint32_t* group_row_base,
+    const int32_t* row_token,
+    uint32_t row_capacity,
+    uint32_t k,
+    uint32_t input_row_stride,
+    uint64_t suh_a_batch_stride,
+    uint64_t suh_b_batch_stride,
+    hipStream_t stream);
+
+hipError_t launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
+    const Exl3GemmArgs& up,
+    const void* gate_out,
+    uint32_t gate_row_stride,
+    const void* down_suh,
+    uint64_t down_suh_batch_stride,
+    void* down_codes,
+    float* down_scales,
+    uint32_t bf16_intermediate,
+    uint32_t grid_x,
+    uint32_t grid_z,
+    hipStream_t stream);
+
 }  // namespace shelf::kernel
