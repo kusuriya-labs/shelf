@@ -42,6 +42,10 @@ int main() {
     check(mtp_spec_rows(3u, 7u) == 24u, "every slot reserves its own verify round");
     check(mtp_spec_rows(0u, 4u) == 0u, "no slots reserve nothing");
 
+    check(mtp_spec_rows(1, 2, 15) == 16u, "single hybrid grows past the neural depth");
+    check(mtp_spec_rows(8, 2, 15) == 24u, "copies share the batch row budget");
+    check(mtp_spec_rows(0, 2, 15) == 0u, "empty hybrid batch");
+
     const auto full = reference_config();
     const auto draft_geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(full);
     const auto gdn_full = shelf::qwen35::make_qwen35_gdn_state_layout(full);

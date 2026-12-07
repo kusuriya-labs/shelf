@@ -2,6 +2,7 @@
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
+#include <shelf/runtime/online_ngram.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
@@ -17,6 +18,7 @@
 #include <shelf/weights/matrix_weight.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -47,6 +49,8 @@ struct MtpDrafterConfig {
     // A batched context shares one history / compact log per rank, so its per-request
     // drafters leave those planes to the context.
     bool allocate_spec_buffers = true;
+    uint32_t copy_drafts = 0u;
+    uint32_t verify_drafts() const noexcept { return std::max(num_drafts, copy_drafts); }
 };
 
 struct MtpPrefillOutput {
@@ -205,6 +209,7 @@ struct MtpDrafter {
     SamplingConfig sampling;
     uint32_t max_seq_len = 0;
     uint32_t num_drafts = 0;
+    uint32_t verify_capacity = 0;
     uint32_t hidden_width = 0;
     bool wide_hidden = false;
     bool serial_verify = false;
@@ -236,7 +241,7 @@ struct MtpDrafterInput {
 // The row count the drafter's executor runs at: its own batch limit, widened to hold the
 // drafts plus the token the target verifies.
 inline uint32_t mtp_drafter_rows(const MtpDrafterConfig& options) noexcept {
-    const uint32_t verify_rows = options.num_drafts + 1u;
+    const uint32_t verify_rows = options.verify_drafts() + 1u;
     return options.max_batch_rows > verify_rows ? options.max_batch_rows : verify_rows;
 }
 
@@ -301,7 +306,7 @@ Result<MtpIterationOutput> mtp_spec_step(
     int32_t pending_token,
     uint32_t remaining_tokens,
     const int32_t* precomputed_drafts = nullptr,
-    int32_t stop_after_token = -1);
+    int32_t stop_after_token = -1, OnlineNgramMatcher* matcher = nullptr);
 
 // The draft phase of one MTP round: it advances the drafter's own 1-layer state over the
 // tokens the target committed last round, samples the draft proposals, and snapshots the
@@ -322,7 +327,8 @@ Result<MtpDraftResult> mtp_draft(
     int32_t pending_token,
     uint32_t remaining_tokens, uint32_t page_tokens = 0u,
     MtpBoundaryCapture* boundary = nullptr,
-    const int32_t* precomputed_drafts = nullptr);
+    const int32_t* precomputed_drafts = nullptr,
+    uint32_t precomputed_count = 0u);
 
 struct MtpDraftSnapshot;
 
@@ -350,6 +356,7 @@ struct MtpSpecBatchSlot {
     MtpBoundaryCapture* boundary_capture = nullptr;
     const int32_t* precomputed_drafts = nullptr;
     int32_t stop_after_token = -1;
+    OnlineNgramMatcher* matcher = nullptr;
 };
 
 struct MtpSpecBatchOutput {
@@ -409,9 +416,12 @@ struct MtpSpecBatchContext {
 // The rows one fused verify round can produce: every request contributes its drafts plus
 // the token the target verifies. The batch history / compact log is sized from this, not
 // from the drafter's prefill row limit.
-inline uint32_t mtp_spec_rows(uint32_t max_requests, uint32_t num_drafts) noexcept {
+inline uint32_t mtp_spec_rows(uint32_t max_requests, uint32_t num_drafts,
+                              uint32_t copy_drafts = 0u) noexcept {
+    if (max_requests == 0u) return 0u;
     const std::uint64_t drafts = static_cast<std::uint64_t>(num_drafts) + 1u;
-    const std::uint64_t rows = static_cast<std::uint64_t>(max_requests) * drafts;
+    const std::uint64_t rows = std::max(static_cast<std::uint64_t>(max_requests) * drafts,
+        copy_drafts ? static_cast<std::uint64_t>(copy_drafts) + 1u : 0u);
     return rows < 0xffffffffull ? static_cast<uint32_t>(rows) : 0xffffffffu;
 }
 

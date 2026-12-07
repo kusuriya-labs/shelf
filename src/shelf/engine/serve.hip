@@ -1237,7 +1237,9 @@ struct ServeController::Impl {
             }
             slot.page_tokens = capture_boundaries ? state.config_.page_tokens : 0u;
             runtime::OnlineNgramProposal prop{};
-            if (state.config_.ngram.enabled && effective_drafts > 0u &&
+            if (runnable_requests == 1u && state.config_.ngram.enabled) {
+                slot.matcher = &request.ngram;
+            } else if (state.config_.ngram.enabled && effective_drafts > 0u &&
                 slot.remaining_tokens > 1u &&
                 slot.sequence->position + 2u <= slot.sequence->max_seq_len) {
                 const uint32_t room = slot.sequence->max_seq_len - slot.sequence->position;
@@ -1277,6 +1279,7 @@ struct ServeController::Impl {
             boundaries[j].capture = mtp_capture_boundary;
             slots[j].boundary_capture = &boundaries[j];
         }
+        const auto hybrid_hits = slots.front().matcher != nullptr ? slots.front().matcher->stats().hits : 0u;
         auto stepped = shelf::runtime::mtp::mtp_spec_step_batch(mtp.batch, slots);
         if (!stepped.ok()) {
             const std::string message = "mtp batch step failed: " + stepped.status().message();
@@ -1307,7 +1310,7 @@ struct ServeController::Impl {
         for (std::size_t j = 0u; j < slots.size(); ++j) {
             MtpRequest& request = *mtp.active[indices[j]];
             const auto& out = result.slots[j];
-            if (ngram_proposals[j].hit) {
+            if (ngram_proposals[j].hit || (slots[j].matcher && request.ngram.stats().hits != hybrid_hits)) {
                 request.ngram.record_outcome(out.num_accepted);
             }
             for (uint32_t t = 0u; t < out.emitted_count; ++t) {
@@ -1947,7 +1950,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             config.dflash_config.block_size, config.dflash_drafts,
             self.state.config_.dflash2_sessions(),
             self.state.config_.max_concurrent_requests,
-            self.state.config_.dflash2_tree_budget);
+            self.state.config_.dflash2_tree_budget, self.state.config_.hybrid_copy_drafts());
         std::vector<const shelf::weights::MatrixWeight*> head_shards;
         uint32_t head_vocab_offset = 0;
         uint32_t head_local_vocab = 0;
@@ -2042,7 +2045,9 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         }
         draft_config.init_stream = self.state.stream();
         draft_config.max_rows = static_cast<uint32_t>(config.dflash_config.block_size);
-        draft_config.max_batch_rows = batch_max_rows;
+        draft_config.max_batch_rows = runtime::dflash2_batch_max_rows(
+            config.dflash_config.block_size, config.dflash_drafts, self.state.config_.dflash2_sessions(),
+            self.state.config_.max_concurrent_requests, self.state.config_.dflash2_tree_budget);
         draft_config.max_context_rows =
             static_cast<uint32_t>(config.dflash_config.sliding_window);
         draft_config.max_prefill_feature_rows = self.state.config_.dflash2_prefill_rows;
@@ -2133,6 +2138,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                 : self.state.config_.mtp_drafts;
         shelf::runtime::mtp::MtpDrafterConfig mtp_config;
         mtp_config.num_drafts = self.mtp.drafts;
+        mtp_config.copy_drafts = self.state.config_.hybrid_copy_drafts();
         mtp_config.window_tokens = static_cast<uint32_t>(self.state.config_.mtp_window);
         mtp_config.sink_tokens = static_cast<uint32_t>(self.state.config_.mtp_sink);
         mtp_config.max_seq_len = self.state.config_.max_seq_len;
@@ -2472,6 +2478,8 @@ void ServeController::write_final_stats() {
         }
         fprintf(stderr, "NGRAM_ROUNDS=%llu\n", static_cast<unsigned long long>(ng.rounds));
         fprintf(stderr, "NGRAM_HITS=%llu\n", static_cast<unsigned long long>(ng.hits));
+        fprintf(stderr, "NGRAM_TAILS=%llu\n", static_cast<unsigned long long>(ng.hybrid_tails));
+        fprintf(stderr, "NGRAM_RESUMED=%llu\n", static_cast<unsigned long long>(ng.resumed));
         fprintf(stderr, "NGRAM_SHARED_HITS=%llu\n", static_cast<unsigned long long>(ng.shared_hits));
         fprintf(stderr, "NGRAM_FIRST_SHARED_HITS=%llu\n", static_cast<unsigned long long>(ng.first_shared_hits));
         fprintf(stderr, "NGRAM_TREE_ROUNDS=%llu\n", static_cast<unsigned long long>(ng.tree_rounds));

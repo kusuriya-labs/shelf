@@ -246,7 +246,8 @@ int main(int argc, char** argv) {
         }
         if (config.mtp) {
             const uint32_t verify_rows = config.mtp_drafts + 1u;
-            const uint32_t batch_rows = config.max_concurrent_requests * verify_rows;
+            const uint32_t batch_rows = std::max(config.max_concurrent_requests * verify_rows,
+                                                 config.hybrid_copy_drafts() + 1u);
             if (config.max_num_batched_tokens < batch_rows) {
                 config.max_num_batched_tokens = batch_rows;
             }
@@ -263,7 +264,7 @@ int main(int argc, char** argv) {
         if (shelf::app::compute_dflash_enabled(opt)) {
             const uint32_t batch_rows = shelf::runtime::dflash2_batch_max_rows(
                 dflash_config.block_size, config.dflash2_drafts, config.dflash2_sessions(),
-                config.max_concurrent_requests, config.dflash2_tree_budget);
+                config.max_concurrent_requests, config.dflash2_tree_budget, config.hybrid_copy_drafts());
             if (config.max_num_batched_tokens < batch_rows) {
                 config.max_num_batched_tokens = batch_rows;
             }
@@ -293,8 +294,8 @@ int main(int argc, char** argv) {
         }
         if (shelf::app::compute_dflash_enabled(opt)) {
             const unsigned long dflash_rows =
-                std::max(static_cast<unsigned long>(dflash_config.block_size) + opt.dflash2_tree_extra,
-                         opt.dflash2_tree_budget);
+                std::max({static_cast<unsigned long>(dflash_config.block_size) + opt.dflash2_tree_extra,
+                          opt.dflash2_tree_budget, static_cast<unsigned long>(config.hybrid_copy_drafts()) + 1ul});
             unsigned long dflash_tokens =
                 std::max<unsigned long>(prompt_ids.size(), dflash_rows);
             dflash_tokens = std::min<unsigned long>(dflash_tokens, 2048UL);
@@ -318,7 +319,7 @@ int main(int argc, char** argv) {
             }
             config.max_num_batched_tokens = static_cast<uint32_t>(rows);
             config.max_scheduled_output_rows = opt.mtp
-                ? config.mtp_drafts + 1u
+                ? std::max(config.mtp_drafts, config.hybrid_copy_drafts()) + 1u
                 : (opt.ngram ? static_cast<uint32_t>(opt.ngram_drafts) + 1u : 0u);
         }
     }

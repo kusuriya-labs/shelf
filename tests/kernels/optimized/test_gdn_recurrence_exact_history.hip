@@ -63,6 +63,7 @@ struct Buf {
     float* out_cand = nullptr;
     ::shelf::state::GdnStateScalar* hist_ref = nullptr;
     ::shelf::state::GdnStateScalar* hist_cand = nullptr;
+    float* compact = nullptr;
     void* requests = nullptr;
     uint32_t rows = 0;
     uint32_t qk = 0;
@@ -73,13 +74,14 @@ struct Buf {
     void free_all() {
         void* bufs[] = {q,      k,        v,       a,        b,        dt_bias,   a_log,
                         state_ref, state_cand, out_ref, out_cand, hist_ref, hist_cand,
-                        requests};
+                        compact, requests};
         for (void* p : bufs)
             if (p) shelf::gpu::discard_cleanup_result(hipFree(p));
     }
 };
 
-bool setup(Buf& d, const Shapes& sh, uint32_t rows, uint32_t capture_rows, uint32_t seed) {
+bool setup(Buf& d, const Shapes& sh, uint32_t rows, uint32_t capture_rows, uint32_t seed,
+           float qk_scale = 1.0f) {
     d.rows = rows;
     d.seed = seed;
     d.qk = sh.key_heads * sh.head_k;
@@ -125,8 +127,8 @@ bool setup(Buf& d, const Shapes& sh, uint32_t rows, uint32_t capture_rows, uint3
     std::vector<uint16_t> hv((size_t)rows * d.vdim), ha((size_t)rows * sh.num_v_heads),
         hb((size_t)rows * sh.num_v_heads);
     uint32_t si = seed * 7919u + 3u;
-    for (size_t i = 0; i < hq.size(); ++i) hq[i] = rndf(si, 1.0f);
-    for (size_t i = 0; i < hk.size(); ++i) hk[i] = rndf(si, 1.0f);
+    for (size_t i = 0; i < hq.size(); ++i) hq[i] = rndf(si, qk_scale);
+    for (size_t i = 0; i < hk.size(); ++i) hk[i] = rndf(si, qk_scale);
     for (size_t i = 0; i < hv.size(); ++i) hv[i] = bf16_of(rndf(si, 1.0f));
     for (size_t i = 0; i < ha.size(); ++i) ha[i] = bf16_of(rndf(si, 0.5f));
     for (size_t i = 0; i < hb.size(); ++i) hb[i] = bf16_of(rndf(si, 0.5f));
@@ -275,6 +277,47 @@ bool run_case(const Shapes& sh, uint32_t rows, uint32_t capture_rows, hipStream_
     return ok && state_ok && out_ok && hist_ok;
 }
 
+bool check_deferred_prefixes(Buf& d, const Shapes& shape, hipStream_t stream) {
+    auto verify = make_args(d, shape);
+    verify.recurrent_state = d.state_cand;
+    verify.output = d.out_cand;
+    verify.skip_state_store = 1u;
+    verify.compact_delta_layer_stride = d.rows * d.vdim;
+    verify.compact_k_layer_stride = d.rows * shape.num_v_heads * shape.head_k;
+    verify.compact_a_layer_stride = d.rows * shape.num_v_heads;
+    const auto elements = verify.compact_delta_layer_stride + verify.compact_k_layer_stride +
+                          verify.compact_a_layer_stride;
+    if (hipMalloc(&d.compact, elements * sizeof(float)) != hipSuccess) return false;
+    verify.compact_delta = d.compact;
+    verify.compact_k = verify.compact_delta + verify.compact_delta_layer_stride;
+    verify.compact_a = verify.compact_k + verify.compact_k_layer_stride;
+    verify.compact_exact_replay = 1u;
+    auto decode = make_args(d, shape);
+    const size_t bytes = d.slot_stride * sizeof(float);
+    std::vector<float> actual(d.slot_stride), expected(d.slot_stride);
+    const auto equal_states = [&] {
+        return hipStreamSynchronize(stream) == hipSuccess &&
+               hipMemcpy(actual.data(), d.state_cand, bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+               hipMemcpy(expected.data(), d.state_ref, bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+               std::memcmp(actual.data(), expected.data(), bytes) == 0;
+    };
+    for (uint32_t count = 1u; count <= d.rows; ++count) {
+        if (!upload_req(d, 0u, d.rows) ||
+            shelf::kernel::launch_gdn_recurrence_f32_decode_vec_verify(verify, stream) != hipSuccess ||
+            !equal_states()) return false;
+        verify.compact_rows = count;
+        if (shelf::kernel::launch_gdn_recurrence_f32_wmma_commit(verify, stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) return false;
+        for (uint32_t row = 0; row < count; ++row) {
+            if (!upload_req(d, row, 1u) ||
+                shelf::kernel::launch_gdn_recurrence_f32_decode_vec(decode, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) return false;
+        }
+        if (!equal_states()) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +343,12 @@ int main() {
     const uint32_t row_counts[] = {1u, 2u, 4u, 8u, 12u, 17u};
     for (uint32_t rows : row_counts) run_case(sh, rows, rows, stream);
     run_case(sh, 8u, 3u, stream);
+    sh.num_v_heads = 32u;
+    Buf buffers;
+    check(setup(buffers, sh, 16u, 1u, 8273u, 0.05f) &&
+          check_deferred_prefixes(buffers, sh, stream),
+          "deferred anchor and 16 consecutive compact commits match single-row FP32 decode");
+    buffers.free_all();
 
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     std::printf("\nResults: %d passed, %d failed\n", passed, failed);

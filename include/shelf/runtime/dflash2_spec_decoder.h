@@ -26,6 +26,8 @@
 
 namespace shelf::runtime {
 
+class OnlineNgramMatcher;
+
 Status gather_spec_kv_path(PagedSequenceState& sequence, uint32_t position,
                            std::span<const uint32_t> rows, hipStream_t stream);
 
@@ -43,12 +45,15 @@ constexpr uint32_t dflash2_batch_max_rows(
     uint32_t drafts,
     uint32_t sessions,
     uint32_t max_concurrent_requests = 0u,
-    uint32_t tree_budget = 0u) noexcept {
+    uint32_t tree_budget = 0u, uint32_t copy_drafts = 0u) noexcept {
     const uint32_t s = sessions == 0u ? 1u : sessions;
     const uint32_t session_rows = dflash2_session_rows(block_size, drafts, tree_budget);
     const uint32_t extra_decode =
         max_concurrent_requests > s ? max_concurrent_requests - s : 0u;
-    const uint64_t total = static_cast<uint64_t>(s) * session_rows + extra_decode;
+    const uint64_t base_total = static_cast<uint64_t>(s) * session_rows + extra_decode;
+    const uint64_t copy_total =
+        copy_drafts > 0u ? static_cast<uint64_t>(copy_drafts) + 1u : 0u;
+    const uint64_t total = base_total < copy_total ? copy_total : base_total;
     return total > kDFlash2SpecMaxVerifyRows
         ? kDFlash2SpecMaxVerifyRows
         : static_cast<uint32_t>(total);
@@ -285,7 +290,8 @@ Result<DFlash2SpecIterationOutput> dflash2_spec_step(
     uint32_t proposal_drafts = 0u,
     const int32_t* precomputed_drafts = nullptr,
     uint32_t verify_limit = UINT32_MAX,
-    int32_t stop_after_token = -1);
+    int32_t stop_after_token = -1,
+    OnlineNgramMatcher* matcher = nullptr);
 
 Result<DFlash2SpecIterationOutput> dflash2_spec_step_tree(
     DFlash2SpecDecoder& decoder, int32_t pending_token, uint32_t remaining_tokens,

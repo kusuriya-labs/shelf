@@ -121,7 +121,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--mtp-sink N` | attention-sink tokens kept before the window |
 | `--mtp-drafts N` | speculative draft tokens per round (default auto: 2 for Qwen4 1-layer MTP, 7 otherwise; max 31) |
 | `--mtp-stats 0\|1` | print MTP speculative decode statistics (default 1) |
-| `--ngram` | enable online n-gram / suffix speculative decoding (standalone verify when no drafter, or pre-gate hybrid with --dflash2-model-dir / --mtp) |
+| `--ngram` | enable online n-gram / suffix speculative decoding (standalone verify when no drafter, or hybrid prompt copy with --dflash2-model-dir / --mtp) |
 | `--ngram-drafts N` | maximum n-gram draft tokens per round (default 15; standalone supports 3, 7, or 15 with HIP Graph verify) |
 | `--ngram-min-match N` | minimum suffix match length (0 = auto: 4 greedy, 6 stochastic; default 0) |
 | `--ngram-max-match N` | maximum suffix match length (default 32) |
@@ -308,7 +308,7 @@ dense checkpoint を TP=2 で動かす場合:
 `ContinuousBatcher` 経路を変更しない。詳細は
 [../developer/dflash2.md](../developer/dflash2.md) を参照。
 
-block size 8 の `DFlash2DraftModel`（`is_causal=true` および `Qwen4-35B-A3B` を含む）は `--dflash2-drafts 7`（`Qwen4-35B-A3B` では単一要求 `M=8`、ROTG4 複数要求では最大 `M=64` の Verify Megakernel へ直結。48 層 `qwen4_exp` のみ上限 6）、block size 16 の `DFlash2DraftModel` は `--dflash2-drafts 15` で最大幅を使う。
+DFlash2 のニューラル提案数は block size 8 で最大 7 個、block size 16 で最大 15 個。ターゲット側にも上限があり、`qwen4_exp` の実行経路を使うチェックポイント（Qwen4-35B-A3B の EXL3-INT8 形式を含む）では 6 個となる。起動時の `drafts capped` と `DFLASH2_DRAFTS` で実効値を確認できる。単一 GPU の線形検証ではコピーで補った候補を含めて最大 16 行を使える。
 単発 CLI と 1 セッションの stdio では、`--dflash2-prefill-rows 16` で drafter の prefill 幅を 16 行にできる。
 
 `--dflash2-adaptive` を指定すると、単発 CLI と stdio は TP=2 でも要求ごとに draft 数 `K` を調整する。
@@ -332,7 +332,7 @@ block size 8 の `DFlash2DraftModel`（`is_causal=true` および `Qwen4-35B-A3B
 `--ngram` を指定すると、現在のリクエスト履歴（入力プロンプト + 生成済みトークン、直近最大 131,072 トークン）から最長 suffix 一致を検出し、ドラフタの重みを読み込まずに draft トークンを提案する。詳細は [../developer/online_ngram.md](../developer/online_ngram.md) を参照。
 
 - **単独実行（`--ngram`）**: ドラフタ重みを使わず既定 `K=15`（`--ngram-drafts` 3/7/15）を上限に、一致長・複数候補の支持・前ラウンド受理数に応じて動的に提案長（3 / 7 / 15）を選択し、GDN 履歴には省メモリな `compact_log` を用いる。単一 GPU の Qwen GDN greedy では、一致長 12 未満で複数候補が分岐するとき予算 10 行の木検証を行う。複数要求では候補のない要求も同じバッチで 1 トークン進み、実行中の要求が 8 件以上になると通常のバッチ decode に切り替わって要求が減ると投機を再開する。GDN の途中状態を保存できないモデル形状では通常の decode を使う。
-- **ハイブリッド併用（`--dflash2-model-dir` + `--ngram` または `--mtp` + `--ngram`）**: 品質・コスト比ゲートで DFlash2 / MTP の期待受理と事前比較し、有利なヒット時のみ draft forward をスキップして検証へ流す（`Qwen4-35B-A3B` の単発・`ContinuousBatcher` 経路でも N-gram + DFlash2 ハイブリッドの verify 幅を `M <= 8` Verify Megakernel 範囲内に維持する。`gsm8k` と `verbatim` 編集ではベースラインと greedy 完全一致し、`code_direct`・`prose_direct` では DFlash2 各形式（BF16 / FP8 / EXL3 / Hybrid / Adaptive）間で完全一致するが、ベースラインとは計算順差により分岐する場合がある）。
+- **DFlash2 / MTP との併用**。単一要求では、長い直接一致でドラフタ forward を省略して履歴から直接コピーし、短い一致や編集直後はドラフタ候補の確認・末尾連結で続きを補う。単一 GPU の線形検証では `--ngram-drafts` で候補を最大 15 個まで指定できる。`NGRAM_TAILS` は末尾への追加回数、`NGRAM_RESUMED` はそのうち編集後に再開した回数を示す。並列検証では、モデルと入力によって浮動小数点演算の順序が逐次デコードと異なり、greedy の生成列が分岐する場合がある。
 - **L2 共有キャッシュ（オプトイン）**: `SHELF_NGRAM_SHARED_CACHE=1` を指定すると、同一バッチャー内のリクエスト横断で 8 トークン完全一致・後続 15 トークンを保持するホスト共有表（約 26 MiB）を利用できる（既定無効）。
 - 既定の最小一致長（`--ngram-min-match 0`）は greedy 時 `4`、stochastic（`--temperature > 0`）時 `6`、最大照合長は `--ngram-max-match 32`。`--ngram-stats 1` で `NGRAM_ROUNDS` / `NGRAM_HITS` / `NGRAM_ACCEPTED_DRAFTS` / `NGRAM_MEAN_ACCEPTED` / `NGRAM_DFLASH_SKIPPED` / `NGRAM_CPU_US_PER_ROUND` に加え、`NGRAM_TREE_ROUNDS` / `NGRAM_SHARED_HITS` / `NGRAM_FIRST_SHARED_HITS` を出力する。
 

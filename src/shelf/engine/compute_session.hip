@@ -625,6 +625,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
         mtp_request.num_drafts =
             state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts
                                           : state.config_.mtp_drafts;
+        mtp_request.copy_drafts = state.config_.hybrid_copy_drafts();
         mtp_request.max_seq_len = state.config_.max_seq_len;
         mtp_request.page_tokens = state.config_.page_tokens;
         mtp_request.max_batch_rows = std::min(
@@ -658,6 +659,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
     }
     runtime::DFlash2SpecDecoderConfig spec_config;
     spec_config.num_drafts = state.config_.dflash2_drafts == 0u ? 7u : state.config_.dflash2_drafts;
+    spec_config.copy_drafts = state.config_.hybrid_copy_drafts();
     spec_config.tree = state.config_.dflash2_tree;
     spec_config.tree_extra = state.config_.dflash2_tree_extra;
     spec_config.tree_budget = state.config_.dflash2_tree_budget;

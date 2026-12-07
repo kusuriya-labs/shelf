@@ -73,6 +73,9 @@ void OnlineNgramMatcher::reset() noexcept {
         std::fill(buckets4_.begin(), buckets4_.end(), 0u);
     }
     matches_ = 0u;
+    cursor_source_ = 0u;
+    cursor_limit_ = 0u;
+    cursor_context_ = 0u;
     total_tokens_ = 0u;
     consecutive_zero_accepts_ = 0u;
     cooldown_remaining_ = 0u;
@@ -112,6 +115,11 @@ void OnlineNgramMatcher::push_token_unlocked(int32_t token_id) noexcept {
         }
     }
     const uint64_t pos = total_tokens_;
+    if (cursor_source_ < cursor_limit_ && pos == cursor_context_ &&
+        pos - cursor_source_ < kWindowCapacity && ring_[cursor_source_ & kWindowMask] == token_id) {
+        ++cursor_source_;
+        ++cursor_context_;
+    }
     ring_[pos & kWindowMask] = token_id;
     total_tokens_ = pos + 1u;
     constexpr auto span = SharedNgramCache::kPrefix + SharedNgramCache::kSuffix;
@@ -260,6 +268,7 @@ OnlineNgramProposal OnlineNgramMatcher::propose(uint32_t num_drafts, bool stocha
         const uint32_t valid = static_cast<uint32_t>(std::min<uint64_t>(num_drafts, avail));
         if (valid > 0u) {
             out.hit = true;
+            out.source = best_cand + 1u;
             out.match_len = best_len;
             for (uint32_t i = 0u; i < matches; ++i) {
                 if (ring_[(positions[i] + 1u) & kWindowMask] ==
@@ -361,6 +370,131 @@ OnlineNgramProposal OnlineNgramMatcher::propose_hybrid(uint32_t limit, uint32_t 
     return proposal;
 }
 
+OnlineNgramHybridPrep OnlineNgramMatcher::prepare_hybrid_copy(uint32_t width, uint32_t neural_k,
+                                                              bool stochastic) {
+    OnlineNgramHybridPrep prep{};
+    const uint32_t cap = config_.num_drafts ? std::min(15u, config_.num_drafts) : 15u;
+    width = std::min(width, cap);
+    if (!config_.enabled || width == 0u || neural_k == 0u || neural_k > width) return prep;
+    prep.cooling = cooldown_remaining_ != 0u;
+    prep.direct = propose(width, stochastic);
+    if (prep.cooling || !prep.direct.hit) return prep;
+    --stats_.hits;
+    stats_.proposed_drafts -= prep.direct.count;
+    const uint32_t strong_min = std::max(effective_min_match(stochastic), stochastic ? 10u : 8u);
+    const uint32_t real_drafts = std::min(prep.direct.valid_drafts, width);
+    if (prep.direct.match_len >= strong_min && real_drafts >= neural_k) {
+        prep.direct.count = real_drafts;
+        prep.direct.valid_drafts = real_drafts;
+        prep.skip_drafter = true;
+        ++stats_.hits;
+        stats_.proposed_drafts += real_drafts;
+        if (prep.direct.source != UINT64_MAX) {
+            cursor_source_ = prep.direct.source;
+            cursor_limit_ = total_tokens_;
+            cursor_context_ = total_tokens_;
+        } else {
+            cursor_limit_ = 0u;
+        }
+    }
+    return prep;
+}
+
+uint32_t OnlineNgramMatcher::extend_draft_from(const OnlineNgramHybridPrep& prep,
+                                               std::span<int32_t> window, uint32_t drafts,
+                                               bool stochastic) {
+    const uint32_t cap = config_.num_drafts ? std::min(15u, config_.num_drafts) : 15u;
+    const auto width = static_cast<uint32_t>(std::min<std::size_t>(window.size(), cap));
+    if (!config_.enabled || prep.cooling || drafts == 0u || drafts > width) return drafts;
+    if (prep.direct.hit && prep.direct.tokens[0] == window[0] &&
+        prep.direct.valid_drafts >= drafts) {
+        const uint32_t limit_cap =
+            prep.direct.match_len >= 6u ? width : std::max(drafts, std::min(width, 7u));
+        const uint32_t count = std::min(prep.direct.valid_drafts, limit_cap);
+        std::copy_n(prep.direct.tokens.begin(), count, window.begin());
+        ++stats_.hits;
+        stats_.proposed_drafts += count;
+        if (prep.direct.source != UINT64_MAX) {
+            cursor_source_ = prep.direct.source;
+            cursor_limit_ = total_tokens_;
+            cursor_context_ = total_tokens_;
+        } else {
+            cursor_limit_ = 0u;
+        }
+        return count;
+    }
+    if (width == drafts) return drafts;
+    const uint64_t oldest = total_tokens_ > kWindowCapacity ? total_tokens_ - kWindowCapacity : 0u;
+    const uint64_t joined = total_tokens_ + drafts;
+    const auto from_end = [&](uint32_t distance) {
+        return distance <= drafts ? window[drafts - distance]
+                                  : ring_[(joined - distance) & kWindowMask];
+    };
+    uint64_t source = total_tokens_;
+    uint64_t limit = total_tokens_;
+    uint32_t tail_cap = width;
+    const uint32_t required = std::max({4u, effective_min_match(stochastic), drafts + 2u});
+    if (joined - oldest >= required) {
+        const auto bucket = bucket_index_4(from_end(4), from_end(3), from_end(2), from_end(1));
+        uint32_t longest = required - 1u;
+        for (uint32_t i = 0u; i < kBucketWays; ++i) {
+            const uint64_t end = buckets4_[bucket * kBucketWays + i];
+            if (end <= oldest || end >= total_tokens_) continue;
+            uint32_t matched = 0u;
+            while (matched < std::max(required, config_.max_match) && matched < end - oldest &&
+                   ring_[(end - matched - 1u) & kWindowMask] == from_end(matched + 1u))
+                ++matched;
+            if (matched > longest) {
+                longest = matched;
+                source = end;
+            }
+        }
+        if (source != total_tokens_ && longest < 6u) {
+            tail_cap = std::max(drafts, std::min(width, 7u));
+        }
+    }
+    if (source == total_tokens_ && joined - oldest >= 3u &&
+        cursor_source_ >= oldest && cursor_source_ < cursor_limit_ &&
+        cursor_context_ <= total_tokens_ && total_tokens_ - cursor_context_ <= 48u) {
+        for (uint64_t start = cursor_source_; start <= cursor_source_ + 48u &&
+             start + 3u < cursor_limit_; ++start) {
+            if (ring_[start & kWindowMask] == from_end(3) &&
+                ring_[(start + 1u) & kWindowMask] == from_end(2) &&
+                ring_[(start + 2u) & kWindowMask] == from_end(1)) {
+                source = start + 3u;
+                limit = cursor_limit_;
+                ++stats_.resumed;
+                break;
+            }
+        }
+    }
+    if (source == total_tokens_ || tail_cap <= drafts) return drafts;
+    const auto tail = static_cast<uint32_t>(std::min<uint64_t>(tail_cap - drafts, limit - source));
+    for (uint32_t i = 0u; i < tail; ++i) window[drafts + i] = ring_[(source + i) & kWindowMask];
+    cursor_source_ = source;
+    cursor_limit_ = limit;
+    cursor_context_ = joined;
+    ++stats_.hits;
+    ++stats_.hybrid_tails;
+    stats_.proposed_drafts += drafts + tail;
+    return drafts + tail;
+}
+
+uint32_t OnlineNgramMatcher::extend_draft(std::span<int32_t> window, uint32_t drafts,
+                                         bool stochastic) {
+    const uint32_t cap = config_.num_drafts ? std::min(15u, config_.num_drafts) : 15u;
+    const auto width = static_cast<uint32_t>(std::min<std::size_t>(window.size(), cap));
+    if (!config_.enabled || drafts == 0u || drafts > width) return drafts;
+    OnlineNgramHybridPrep prep{};
+    prep.cooling = cooldown_remaining_ != 0u;
+    prep.direct = propose(width, stochastic);
+    if (!prep.cooling && prep.direct.hit) {
+        --stats_.hits;
+        stats_.proposed_drafts -= prep.direct.count;
+    }
+    return extend_draft_from(prep, window, drafts, stochastic);
+}
+
 DFlash2Tree OnlineNgramMatcher::build_tree(int32_t anchor, uint32_t position, uint32_t budget,
                                            const OnlineNgramProposal& chain) {
     DFlash2Tree tree;
@@ -423,6 +557,7 @@ void OnlineNgramMatcher::record_outcome(uint32_t accepted_drafts) noexcept {
             consecutive_zero_accepts_ >= config_.cooldown_threshold) {
             cooldown_remaining_ = config_.cooldown_rounds;
             consecutive_zero_accepts_ = 0u;
+            cursor_limit_ = 0u;
         }
     } else {
         consecutive_zero_accepts_ = 0u;

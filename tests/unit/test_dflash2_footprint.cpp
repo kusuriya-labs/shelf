@@ -2,6 +2,8 @@
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 
+#include <bit>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -42,7 +44,38 @@ static DFlash2Config dflash2_reference_config() {
     return config;
 }
 
+static void test_chain_commit() {
+    for (bool deferred : {false, true}) {
+        float live = 0.314159f;
+        float reference = live;
+        for (uint32_t k = 1u; k <= 15u; ++k) {
+            for (uint32_t accepted = 0u; accepted <= k; ++accepted) {
+                const float anchor = live;
+                const auto update = [=](float state, uint32_t row) {
+                    return std::fma(state, 0.917f, 0.013f * static_cast<float>(row + k));
+                };
+                for (uint32_t i = 0; i <= accepted; ++i) reference = update(reference, i);
+                if (!deferred)
+                    for (uint32_t i = 0; i <= k; ++i) live = update(live, i);
+                const auto commit = shelf::runtime::gdn_chain_commit(deferred, k, accepted);
+                check(!deferred || !commit.restore_anchor, "deferred verify keeps its anchor");
+                if (commit.restore_anchor) live = anchor;
+                for (uint32_t i = 0; i < commit.replay_rows; ++i) live = update(live, i);
+                check(std::bit_cast<uint32_t>(live) == std::bit_cast<uint32_t>(reference),
+                      "chain commit reproduces the accepted prefix");
+            }
+        }
+    }
+}
+
 int main() {
+    test_chain_commit();
+    using shelf::runtime::dflash2_batch_max_rows;
+    check(dflash2_batch_max_rows(8, 3, 1, 1, 0, 15) == 16, "lone copy verify capacity");
+    check(dflash2_batch_max_rows(8, 3, 8, 8, 0, 15) == 32, "shared verify capacity");
+    check(dflash2_batch_max_rows(8, 3, 1, 1, 0, shelf::runtime::kDFlash2SpecMaxVerifyRows + 16u) ==
+              shelf::runtime::kDFlash2SpecMaxVerifyRows,
+          "copy verify capacity clamps to verify max");
     const DFlash2Config config = dflash2_reference_config();
     using shelf::runtime::dflash2_session_rows;
     check(dflash2_session_rows(8u, 7u) == 8u, "default chain capacity");

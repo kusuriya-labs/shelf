@@ -311,6 +311,107 @@ void test_reset_reuse_and_stats_merge() {
     CHECK(accum.dflash_skipped == 1u);
 }
 
+void test_hybrid_chain() {
+    OnlineNgramConfig config;
+    config.enabled = true;
+    config.min_match = 8u;
+    OnlineNgramMatcher matcher(config);
+    std::vector<int32_t> prompt;
+    for (int token = 0; token < 96; ++token) prompt.push_back(token);
+    matcher.ingest_span(prompt);
+    matcher.ingest_span(std::span(prompt).first(8));
+    std::array<int32_t, 15> drafts{111, 112};
+    CHECK(matcher.extend_draft(drafts, 2, false) == 2u);
+    CHECK(drafts[0] == 111 && drafts[1] == 112 && matcher.stats().hits == 0u);
+    drafts = {8, 999};
+    CHECK(matcher.extend_draft(drafts, 2, false) == 15u);
+    for (int i = 0; i < 15; ++i) CHECK(drafts[i] == 8 + i);
+
+    matcher.reset();
+    matcher.ingest_span(prompt);
+    matcher.ingest(999);
+    matcher.ingest_span(std::span(prompt).subspan(20, 6));
+    drafts = {26, 27};
+    CHECK(matcher.extend_draft(std::span(drafts).first(7), 2, false) == 7u);
+    for (int i = 0; i < 7; ++i) CHECK(drafts[i] == 26 + i);
+    CHECK(matcher.stats().hybrid_tails == 1 && matcher.stats().resumed == 0);
+
+    for (const int skip : {0, 1, 48, 49}) {
+        matcher.reset();
+        matcher.ingest_span(prompt);
+        matcher.ingest_span(std::span(prompt).first(8));
+        drafts = {8, 9};
+        CHECK(matcher.extend_draft(drafts, 2, false) == 15u);
+        matcher.ingest(8);
+        matcher.ingest(999);
+        const int start = 9 + skip;
+        matcher.ingest(start);
+        drafts = {start + 1, start + 2};
+        const auto count = matcher.extend_draft(drafts, 2, false);
+        CHECK(count == (skip <= 48 ? 15u : 2u));
+        CHECK(matcher.stats().resumed == (skip <= 48 ? 1u : 0u));
+        for (uint32_t i = 0; i < count; ++i) CHECK(drafts[i] == start + 1 + static_cast<int>(i));
+    }
+    matcher.reset();
+    matcher.ingest_span(prompt);
+    matcher.ingest_span(std::span(prompt).first(8));
+    drafts = {8};
+    CHECK(matcher.extend_draft(drafts, 1, false) == 15u);
+    matcher.ingest(999);
+    drafts = {18, 19};
+    CHECK(matcher.extend_draft(drafts, 2, false) == 2u);
+    for (int i = 0; i < 50; ++i) matcher.ingest(999);
+    drafts = {18, 19, 20};
+    CHECK(matcher.extend_draft(drafts, 3, false) == 3u);
+    matcher.reset();
+    matcher.ingest_span(prompt);
+    drafts = {18, 19, 20};
+    CHECK(matcher.extend_draft(drafts, 3, false) == 3u);
+    CHECK(matcher.stats().resumed == 0);
+
+    // Pre-draft strong skip vs weak confirmation and anchored tail check.
+    OnlineNgramConfig auto_cfg;
+    auto_cfg.enabled = true;
+    OnlineNgramMatcher auto_matcher(auto_cfg);
+    auto_matcher.ingest_span(prompt);
+    auto_matcher.ingest_span(std::span(prompt).first(8));
+    auto strong = auto_matcher.prepare_hybrid_copy(15u, 6u, false);
+    CHECK(strong.skip_drafter && strong.direct.count == 15u);
+    CHECK(auto_matcher.stats().hits == 1u);
+    for (int i = 0; i < 15; ++i) CHECK(strong.direct.tokens[i] == 8 + i);
+
+    // Weak 5-token match does not skip drafter, confirms on window[0], and caps to 7.
+    auto_matcher.reset();
+    auto_matcher.ingest_span(prompt);
+    auto_matcher.ingest(999);
+    auto_matcher.ingest_span(std::span(prompt).subspan(10, 5));
+    auto weak = auto_matcher.prepare_hybrid_copy(15u, 2u, false);
+    CHECK(!weak.skip_drafter && weak.direct.hit && auto_matcher.stats().hits == 0u);
+    drafts = {15, 999};
+    CHECK(auto_matcher.extend_draft_from(weak, drafts, 2u, false) == 7u);
+    CHECK(auto_matcher.stats().hits == 1u);
+    for (int i = 0; i < 7; ++i) CHECK(drafts[i] == 15 + i);
+
+    // Unanchored 4-token match inside 6 speculative draft tokens must not extend to 15.
+    auto_matcher.reset();
+    auto_matcher.ingest_span(prompt);
+    auto_matcher.ingest(999);
+    auto_matcher.ingest(998);
+    drafts = {500, 501, 30, 31, 32, 33};
+    CHECK(auto_matcher.extend_draft(drafts, 6u, false) == 6u);
+    CHECK(auto_matcher.stats().hybrid_tails == 0u);
+
+    // Anchored match (2 confirmed + 6 draft = 8) extends cleanly to 15.
+    auto_matcher.reset();
+    auto_matcher.ingest_span(prompt);
+    auto_matcher.ingest(999);
+    auto_matcher.ingest_span(std::span(prompt).subspan(28, 2));
+    drafts = {30, 31, 32, 33, 34, 35};
+    CHECK(auto_matcher.extend_draft(drafts, 6u, false) == 15u);
+    CHECK(auto_matcher.stats().hybrid_tails == 1u);
+    for (int i = 0; i < 15; ++i) CHECK(drafts[i] == 30 + i);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -357,6 +458,7 @@ int main(int argc, char** argv) {
     hybrid.ingest(0);
     hybrid.ingest(1);
     CHECK(hybrid.propose(7).hit);
+    test_hybrid_chain();
     test_boundaries_and_min_match();
     test_longest_and_newest_priority();
     test_max_match_and_window_wraparound();

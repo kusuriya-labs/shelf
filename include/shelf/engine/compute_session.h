@@ -70,6 +70,12 @@ struct ComputeConfig {
     uint32_t mtp_window = 4096;
     uint32_t mtp_sink = 64;
     runtime::OnlineNgramConfig ngram{};
+    uint32_t hybrid_copy_drafts() const noexcept {
+        if (!ngram.enabled || tp != 1u || expert_parallel != 1u ||
+            pipeline_parallel != 1u || dflash2_tree || dflash2_tree_budget || dflash2_tree_budget_auto)
+            return 0u;
+        return ngram.num_drafts == 0u || ngram.num_drafts > 15u ? 15u : ngram.num_drafts;
+    }
     uint32_t max_seq_len = 512;
     uint32_t max_num_batched_tokens = 0;
     uint32_t max_concurrent_requests = 4;

@@ -186,6 +186,7 @@ std::size_t mtp_drafter_reserve_bytes(const LoadedModel& model,
                                       bool batched, std::size_t max_requests) {
     shelf::runtime::mtp::MtpDrafterConfig options;
     options.num_drafts = request.num_drafts;
+    options.copy_drafts = request.copy_drafts;
     options.max_seq_len = request.max_seq_len;
     options.page_tokens = request.page_tokens;
     options.max_batch_rows = request.max_batch_rows;

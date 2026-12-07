@@ -86,6 +86,7 @@ struct MtpReserveRequest {
     std::uint32_t sink_tokens = 0;
     kernel::KVCacheDType kv_dtype = kernel::KVCacheDType::BF16;
     runtime::EffectiveRopeProfile rope_profile{};
+    std::uint32_t copy_drafts = 0u;
 };
 
 std::size_t mtp_drafter_reserve_bytes(const LoadedModel& model,

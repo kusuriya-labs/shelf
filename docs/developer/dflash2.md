@@ -636,8 +636,7 @@ token を host へ戻して次の position を決めたりしない。`draft_row
 
 verify は target の rolling state を進めるため、reject された draft の分を戻す。
 
-- GDN: round 開始で conv / recurrent を snapshot し、partial accept は compact log を
-  受理 path だけ再適用する。
+- GDN の単一 GPU 線形検証では、対応形状の再帰状態をラウンド開始時点に保ち、受理行の更新ログを一度適用する。その他の単発経路は状態を退避してから検証する。
 - QSA key state: `shelf::state::SpecStateHistory` の per-row history を使う。
   QSA key cache は verify 中に「その row を処理する前の partial と counts」を
   row ごとに保存し、`restore_spec_state()` が指定 row の状態を書き戻す。
@@ -762,11 +761,11 @@ round に 1 回 D2H し、Host 由来の token 列で batch を構築する（le
 commit は target state が確定してから行う（commit-only）。DFlash ring は proposal / verify /
 acceptance の間は変更しない。
 
-- full accept（`accepted == K`）: target state は既に正しい。verify の target tap `K+1` 行を
+- full accept（`accepted == K`）: 書き込みを遅延した再帰状態には全行の更新ログを適用する。verify の target tap `K+1` 行を
   `position_start = position` で ring へ append し、余剰 KV page を
   `rollback_sequence_append(ceil(sequence.position / page_tokens))` で trim する。
   pending は bonus token。
-- partial（`accepted < K`）: verify 前の conv snapshot を restore し、
+- partial（`accepted < K`）では
   `restore_gdn_spec_conv(pool, slot, history, accepted)` で conv を live へ戻した後、
   `commit_gdn_compact_log(pool, slot, log, requests, accepted + 1, key_heads)` で
   accept prefix の recurrent を再構成する。`sequence.position = position + accepted + 1` に
@@ -778,7 +777,7 @@ batched step（serve）の verify は live の recurrent state を書き換え�
 省略する）。live slot は base state のままなので、recurrent の snapshot / restore は
 無く、full accept でも `commit_gdn_compact_log` で `K + 1` 行を replay して確定する。
 conv は shift register のため、従来どおり conv snapshot（約 2.8 MiB）から戻す。
-単一 request の `dflash2_spec_step` は従来どおり verify が state を書き込む。
+単発の線形検証でも、単一 GPU、鍵ヘッド 16、値ヘッド 32 または 48、ヘッド次元 128 で chunk 検証が有効なら、同じ再帰状態を基点にする。部分受理では受理行の畳み込み履歴を直接復元する。
 
 ### GDN state history
 
@@ -791,7 +790,7 @@ partial reject 時に full target rerun を不要にするため、verify の各
   token から再計算できないため）。`create_gdn_spec_history` は `with_recurrent=false` で
   呼び、rec buffer を作らない。
 - partial reject の base 復元用に conv / recurrent の slot snapshot（各 1 slot 分）を
-  decoder に取る。
+  書き込みを遅延できない経路用に decoder に確保する。
 
 decoder あたりの GDN 消費（27B geometry、K=7）:
 
@@ -803,8 +802,8 @@ decoder あたりの GDN 消費（27B geometry、K=7）:
   GDN state を row 数分保持する。`GdnStatePool` 自体へは埋め込まない。
   - `conv`: `[row][num_gdn_states][conv_history][conv_history_stride]` BF16
     （live slot と同一 layout）
-- conv history rows = `config.num_drafts`。capture_rows は round の実 draft 数（`K`）。
-- compact log rows = `config.num_drafts + 1`（anchor + draft の実使用行）。
+- conv history rows = `config.verify_drafts()`。capture_rows は round の実 draft 数（`K`）。
+- compact log rows = `config.verify_drafts() + 1`（anchor + draft の実使用行）。
 - allocation は create 時の 1 回のみ。hot path allocation は行わない。
 - history / compact log は `DFlash2SpecDecoder` ごとに確保する（単一 request 用）。
   serve の session pool は確保しない（`step_buffers=false`）。batched step は
@@ -1330,15 +1329,11 @@ chain と tree は設定した最大幅で作業領域を確保し、ラウン�
 - DFlash2 の serve における compact verify は request 数と draft 数に関係なく、
   既定で lossy chunk を使う。`SHELF_GDN_VERIFY_CHUNKED=0` で serial に戻せる。
   `SHELF_GDN_VERIFY_CHUNKED_EXACT=1` を指定すると exact chunk を使う。
-  `shelf-compute` の単発 decoder は state store の方式が異なるため、serial のままである。
 
 chunk verify は lossy・exact とも逐次計算との bit 一致を保証せず、単一 request でも
 非投機 greedy と生成列が異なる場合がある。batch 形状でも生成列は分岐する。
 速度と生成列の評価、制限は [調査結果](../research/20261111/dflash2_policy.md) を参照。
 
-## Online N-gram ハイブリッド事前ゲート
+## Online N-gram との併用
 
-`--ngram` を併用すると、各ラウンドで `OnlineNgramMatcher::propose()` を先に評価し、
-一致時は `dflash2_propose_*` をスキップして `DFlash2SpecBatchSlot::precomputed_drafts`
-（または `dflash2_spec_step` の `precomputed_drafts`）経由で同一の `K + 1` 行 verify へ流す。
-詳細は [online_ngram.md](online_ngram.md) を参照。
+単一要求の線形検証ではドラフタの候補と履歴からのコピーを組み合わせる。複数要求では各スロットの行予算に従う。[照合と検証の仕様](online_ngram.md)

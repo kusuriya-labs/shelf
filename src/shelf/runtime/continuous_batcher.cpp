@@ -40,6 +40,7 @@ bool env_flag_set(const char* name) noexcept {
 }
 
 struct ContinuousBatcher::DFlash2RoundState {
+    double hybrid_proposal_ms = 0.0;
     uint32_t adaptive_batch_size = 0u;
     uint32_t adaptive_verify_budget = 0u;
     std::vector<DFlash2SpecBatchSlot> slots;
@@ -2479,6 +2480,41 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
                 slot.max_accept_drafts = request->draft_valid_prefix;
                 use_ngram_for_slot = request->ngram_round_active;
             }
+        } else if (config_.ngram.enabled && chain_batch && active_count == 1u &&
+                   !adaptive_ngram_rescue && slot.num_drafts != 0u && draft_room != 0u) {
+            auto& tokens = request->pending_ngram_proposal.tokens;
+            const uint32_t row_limit = verify_rows_per_slot ? verify_rows_per_slot - 1u : 0u;
+            const uint32_t model_limit = verify_row_budget >= 16u ? 15u : verify_cap;
+            uint32_t limit = std::min({row_limit, model_limit, draft_room,
+                                       slot.thinking_allowance,
+                                       static_cast<uint32_t>(tokens.size())});
+            if (slot.page_tokens && !slot.capture_boundary)
+                limit = std::min(limit, slot.page_tokens - request->sequence.position % slot.page_tokens - 1u);
+            const uint32_t neural_k = std::min(slot.num_drafts, limit);
+            if (neural_k != 0u) {
+                const auto hits = request->ngram.stats().hits;
+                const auto prep = request->ngram.prepare_hybrid_copy(limit, neural_k, stochastic);
+                if (prep.skip_drafter) {
+                    request->pending_ngram_proposal = prep.direct;
+                    slot.num_drafts = prep.direct.count;
+                    slot.precomputed_drafts = tokens.data();
+                    request->ngram.note_drafter_skipped();
+                    use_ngram_for_slot = true;
+                } else {
+                    const auto start = std::chrono::steady_clock::now();
+                    auto neural = dflash2_spec_propose_slot(*dflash_.batch, slot);
+                    if (!neural.ok()) return neural.status();
+                    const uint32_t depth =
+                        std::min(static_cast<uint32_t>(neural.value().size()), limit);
+                    std::copy_n(neural.value().begin(), depth, tokens.begin());
+                    slot.num_drafts = request->ngram.extend_draft_from(
+                        prep, std::span(tokens).first(limit), depth, stochastic);
+                    slot.precomputed_drafts = tokens.data();
+                    use_ngram_for_slot = request->ngram.stats().hits != hits;
+                    state.hybrid_proposal_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start).count();
+                }
+            }
         } else if (config_.ngram.enabled && draft_room > 0u) {
             if (!adaptive_ngram_rescue) {
                 request->pending_ngram_proposal = hybrid_proposal(ngram_limit, slot.num_drafts);
@@ -2547,7 +2583,8 @@ Status ContinuousBatcher::commit_dflash2_round_output(
     if (dflash_.stats != nullptr) {
         DFlash2BatcherStats& stats = *dflash_.stats;
         ++stats.rounds;
-        stats.round_ms += results.round_ms;
+        stats.round_ms += results.round_ms + state.hybrid_proposal_ms;
+        stats.draft_ms += state.hybrid_proposal_ms;
         stats.draft_gpu_ms += results.draft_gpu_ms;
         stats.verify_gpu_ms += results.verify_gpu_ms;
         for (std::size_t i = 0; i < state.slot_requests.size(); ++i) {
@@ -2618,7 +2655,7 @@ Status ContinuousBatcher::commit_dflash2_round_output(
             position.accepted_drafts += step.num_accepted;
             position.generated_tokens += step.emitted_count;
             if (state.slot_requests.size() == 1u) {
-                position.round_ms += results.round_ms;
+                position.round_ms += results.round_ms + state.hybrid_proposal_ms;
             }
         }
         prefix_capture_after_step(request);

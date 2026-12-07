@@ -597,7 +597,7 @@ uint32_t draft_ring_pages(const MtpDrafterConfig& options) noexcept {
     if (!draft_ring_enabled()) return 0u;
     if (options.window_tokens == 0u || options.page_tokens == 0u) return 0u;
     const uint64_t tokens = static_cast<uint64_t>(options.sink_tokens) +
-                            options.window_tokens + options.num_drafts + 1u;
+                            options.window_tokens + options.verify_drafts() + 1u;
     const uint64_t ring64 = static_cast<uint64_t>(spec_pages_for_tokens(
                                 static_cast<uint32_t>(tokens), options.page_tokens)) + 1u;
     const uint32_t logical =
@@ -990,15 +990,15 @@ std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
         exl3_linear_workspace) + grouped_executor_bytes;
 
     const std::size_t hidden_cache =
-        static_cast<std::size_t>(options.num_drafts + 1u) * effective_hidden_width * sizeof(bf16_t);
+        static_cast<std::size_t>(options.verify_drafts() + 1u) * effective_hidden_width * sizeof(bf16_t);
     const state::GdnStatePoolLayout gdn =
         target_gdn != nullptr ? *target_gdn : draft_gdn;
     std::size_t history = 0u;
     std::size_t compact = 0u;
     if (options.allocate_spec_buffers && !options.serial_verify) {
-        history = static_cast<std::size_t>(options.num_drafts) * gdn.num_gdn_states *
+        history = static_cast<std::size_t>(options.verify_drafts()) * gdn.num_gdn_states *
             gdn.conv_history_stride * gdn.conv_history * sizeof(bf16_t);
-        const std::uint64_t log_rows = static_cast<std::uint64_t>(options.num_drafts) + 1u;
+        const std::uint64_t log_rows = static_cast<std::uint64_t>(options.verify_drafts()) + 1u;
         const std::uint64_t vdim =
             static_cast<std::uint64_t>(gdn.num_v_heads) * gdn.head_v;
         const std::uint64_t qkdim =
@@ -1046,7 +1046,7 @@ std::size_t mtp_shared_draft_reserve_bytes(
     const std::uint32_t effective_hidden_width =
         hidden_width != 0u ? hidden_width : static_cast<std::uint32_t>(geometry.hidden_size);
     ExecutorConfig executor_config;
-    const uint32_t batch_rows = max_requests * (options.num_drafts + 1u);
+    const uint32_t batch_rows = max_requests * (options.verify_drafts() + 1u);
     executor_config.max_batch_rows =
         options.max_batch_rows > batch_rows ? options.max_batch_rows : batch_rows;
     executor_config.max_scheduled_requests = max_requests;
@@ -1066,7 +1066,7 @@ std::size_t mtp_shared_draft_reserve_bytes(
         wide_hidden, effective_hidden_width, geometry.hidden_size,
         executor_config.max_batch_rows);
     const std::size_t hidden_cache =
-        static_cast<std::size_t>(max_requests) * (options.num_drafts + 1u) *
+        static_cast<std::size_t>(max_requests) * (options.verify_drafts() + 1u) *
         effective_hidden_width * sizeof(bf16_t);
 
     constexpr std::size_t kMargin = 64ull * 1024ull * 1024ull;
@@ -1116,7 +1116,7 @@ Result<Executor> create_draft_executor(
     model_input.model.embed_tokens = input.embed_tokens;
     model_input.lowered = input.lowered;
     ExecutorConfig& executor_config = definition.config;
-    const uint32_t batch_rows = max_requests * (options.num_drafts + 1u);
+    const uint32_t batch_rows = max_requests * (options.verify_drafts() + 1u);
     executor_config.max_batch_rows =
         options.max_batch_rows > batch_rows ? options.max_batch_rows : batch_rows;
     executor_config.max_scheduled_requests = max_requests;
@@ -1192,7 +1192,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
             "window mask",
             __FILE__, __LINE__);
     }
-    if (options.num_drafts == 0u || options.num_drafts > kMtpMaxDrafts) {
+    if (options.num_drafts == 0u || options.verify_drafts() > kMtpMaxDrafts) {
         return Status::invalid_argument("mtp num_drafts is out of range", __FILE__,
                                         __LINE__);
     }
@@ -1216,6 +1216,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         drafter->geometry.num_key_value_heads = options.local_kv_heads;
     drafter->max_seq_len = options.max_seq_len;
     drafter->num_drafts = options.num_drafts;
+    drafter->verify_capacity = options.verify_drafts();
     drafter->hidden_width = input.hidden_width != 0u
         ? input.hidden_width
         : static_cast<std::uint32_t>(input.geometry.hidden_size);
@@ -1285,7 +1286,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         return status;
     };
     {
-        const std::uint32_t cache_rows = options.num_drafts + 1u;
+        const std::uint32_t cache_rows = options.verify_drafts() + 1u;
         auto cache = arena.allocate_aligned(
             static_cast<std::size_t>(cache_rows) * drafter->hidden_width *
                 sizeof(bf16_t),
@@ -1302,7 +1303,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     drafter->spec_pools = make_spec_pools(target);
     if (options.allocate_spec_buffers && !drafter->serial_verify) {
         auto spec_st = ::shelf::state::create_spec_state_history(
-            arena, drafter->spec_pools, options.num_drafts + 1u, false);
+            arena, drafter->spec_pools, options.verify_drafts() + 1u, false);
         if (!spec_st.ok()) return fail_with_sequence(spec_st.status());
         drafter->spec_state = spec_st.release();
     }
@@ -1310,11 +1311,11 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     const GdnStatePoolDeviceView pool = target_gdn_pool.device_view();
     if (options.allocate_spec_buffers && !drafter->serial_verify) {
         auto history = create_gdn_spec_history(arena, target_gdn_pool,
-                                               options.num_drafts, false);
+                                               options.verify_drafts(), false);
         if (!history.ok()) return fail_with_sequence(history.status());
         drafter->gdn_history = history.release();
 
-        const std::uint64_t log_rows = static_cast<std::uint64_t>(options.num_drafts) + 1u;
+        const std::uint64_t log_rows = static_cast<std::uint64_t>(options.verify_drafts()) + 1u;
         const std::uint64_t vdim =
             static_cast<std::uint64_t>(pool.num_v_heads) * pool.head_v;
         const std::uint64_t qkdim =
@@ -1402,7 +1403,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
             state.gdn_key_heads = target_gdn_key_heads(binding.executor, drafter->gdn_key_heads);
             if (options.allocate_spec_buffers) {
                 auto spec_st = ::shelf::state::create_spec_state_history(
-                    *binding.arena, state.spec_pools, options.num_drafts + 1u, false);
+                    *binding.arena, state.spec_pools, options.verify_drafts() + 1u, false);
                 if (!spec_st.ok()) return fail_with_sequence(spec_st.status());
                 state.spec_state = spec_st.release();
             }
@@ -1428,10 +1429,10 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
                 continue;
             }
             auto history = create_gdn_spec_history(*binding.arena, *binding.pool,
-                                                   options.num_drafts, false);
+                                                   options.verify_drafts(), false);
             if (!history.ok()) return fail_with_sequence(history.status());
             state.history = history.release();
-            const std::uint64_t log_rows = static_cast<std::uint64_t>(options.num_drafts) + 1u;
+            const std::uint64_t log_rows = static_cast<std::uint64_t>(options.verify_drafts()) + 1u;
             const std::uint64_t vdim =
                 static_cast<std::uint64_t>(pool.num_v_heads) * pool.head_v;
             const std::uint64_t qkdim =
@@ -1474,7 +1475,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         }
     }
 
-    drafter->last_tokens.reserve(options.num_drafts + 1u);
+    drafter->last_tokens.reserve(options.verify_drafts() + 1u);
     drafter->initialized = true;
     return drafter;
 }
@@ -2075,7 +2076,7 @@ Result<MtpDraftResult> mtp_draft(
     state::PagedSequenceState& target_sequence,
     int32_t pending_token,
     uint32_t remaining_tokens, uint32_t page_tokens, MtpBoundaryCapture* boundary,
-    const int32_t* precomputed_drafts) {
+    const int32_t* precomputed_drafts, uint32_t precomputed_count) {
     (void)target;
     if (!drafter.initialized) {
         return Status::invalid_state("mtp_draft: drafter is not initialized", __FILE__,
@@ -2095,7 +2096,11 @@ Result<MtpDraftResult> mtp_draft(
     const uint32_t room = position < drafter.max_seq_len
         ? drafter.max_seq_len - position
         : 0u;
-    uint32_t drafts = std::min(drafter.num_drafts, remaining_tokens - 1u);
+    const uint32_t target_drafts =
+        precomputed_drafts != nullptr && precomputed_count != 0u
+            ? std::min(precomputed_count, drafter.verify_capacity)
+            : drafter.num_drafts;
+    uint32_t drafts = std::min(target_drafts, remaining_tokens - 1u);
     if (room < 2u) drafts = 0u;
     else drafts = std::min(drafts, room - 1u);
 
@@ -2322,6 +2327,39 @@ Result<MtpDraftResult> mtp_draft(
     return result;
 }
 
+static uint32_t mtp_copy_limit(const MtpDrafter& drafter, const Executor& target,
+                               uint32_t position, uint32_t remaining, uint32_t page_tokens,
+                               uint32_t max_rows = 0u) noexcept {
+    if (remaining <= 1u || position + 1u >= drafter.max_seq_len) return 0u;
+    uint32_t limit = std::min({drafter.verify_capacity, remaining - 1u,
+                               drafter.max_seq_len - position - 1u, 15u});
+    if (target.config.max_scheduled_output_rows > 0u) {
+        limit = std::min(limit, target.config.max_scheduled_output_rows - 1u);
+    }
+    if (target.config.max_batch_rows > 0u) {
+        limit = std::min(limit, target.config.max_batch_rows - 1u);
+    }
+    if (max_rows > 0u) {
+        limit = std::min(limit, max_rows - 1u);
+    }
+    if (page_tokens != 0u) {
+        limit = std::min(limit, page_tokens - position % page_tokens - 1u);
+    }
+    return limit;
+}
+
+static void extend_mtp_draft_from(const OnlineNgramHybridPrep& prep, OnlineNgramMatcher* matcher,
+                                  const MtpDrafter& drafter, const Executor& target,
+                                  MtpDraftResult& plan, uint32_t remaining, uint32_t page_tokens,
+                                  uint32_t max_rows = 0u) {
+    if (matcher == nullptr || plan.drafts == 0u || prep.skip_drafter) return;
+    const uint32_t limit =
+        mtp_copy_limit(drafter, target, plan.position, remaining, page_tokens, max_rows);
+    if (limit < plan.drafts) return;
+    plan.drafts = matcher->extend_draft_from(prep, std::span(plan.proposals).first(limit),
+                                             plan.drafts, drafter.sampling.temperature != 0.0f);
+}
+
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,
     Executor& target,
@@ -2329,7 +2367,7 @@ Result<MtpIterationOutput> mtp_spec_step(
     int32_t pending_token,
     uint32_t remaining_tokens,
     const int32_t* precomputed_drafts,
-    int32_t stop_after_token) {
+    int32_t stop_after_token, OnlineNgramMatcher* matcher) {
     if (shelf::scheduling::is_stop_token(target.config.stop_tokens, pending_token)) {
         MtpIterationOutput stopped;
         stopped.pending_token = pending_token;
@@ -2337,10 +2375,30 @@ Result<MtpIterationOutput> mtp_spec_step(
         return stopped;
     }
     const auto started = std::chrono::steady_clock::now();
+    OnlineNgramHybridPrep copy_prep{};
+    const int32_t* active_precomputed = precomputed_drafts;
+    uint32_t precomputed_count = 0u;
+    if (active_precomputed == nullptr && matcher != nullptr) {
+        const uint32_t limit =
+            mtp_copy_limit(drafter, target, target_sequence.position, remaining_tokens, 0u);
+        const uint32_t neural_k = std::min(drafter.num_drafts, limit);
+        if (neural_k != 0u) {
+            copy_prep = matcher->prepare_hybrid_copy(
+                limit, neural_k, drafter.sampling.temperature != 0.0f);
+            if (copy_prep.skip_drafter) {
+                active_precomputed = copy_prep.direct.tokens.data();
+                precomputed_count = copy_prep.direct.count;
+                matcher->note_drafter_skipped();
+            }
+        }
+    }
     auto draft = mtp_draft(drafter, target, target_sequence, pending_token,
-                           remaining_tokens, 0u, nullptr, precomputed_drafts);
+                           remaining_tokens, 0u, nullptr, active_precomputed, precomputed_count);
     if (!draft.ok()) return draft.status();
-    const MtpDraftResult& plan = draft.value();
+    MtpDraftResult& plan = draft.value();
+    if (precomputed_drafts == nullptr) {
+        extend_mtp_draft_from(copy_prep, matcher, drafter, target, plan, remaining_tokens, 0u);
+    }
     const hipStream_t stream = drafter.target_stream;
     if (plan.decode_only) {
         auto output = mtp_decode_only(drafter, target, target_sequence, pending_token,
@@ -2482,13 +2540,13 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         return Status::invalid_argument("mtp batch context needs a positive slot count",
                                         __FILE__, __LINE__);
     }
-    if (options.max_batch_rows < options.num_drafts + 1u) {
+    if (options.max_batch_rows < options.verify_drafts() + 1u) {
         return Status::invalid_argument("mtp batch rows are below one verify round",
                                         __FILE__, __LINE__);
     }
     MtpSpecBatchContext context;
     context.target = &target;
-    const std::uint32_t spec_rows = mtp_spec_rows(max_requests, options.num_drafts);
+    const std::uint32_t spec_rows = mtp_spec_rows(max_requests, options.num_drafts, options.copy_drafts);
     context.max_rows = spec_rows;
     context.max_requests = max_requests;
     context.num_drafts = options.num_drafts;
@@ -2733,8 +2791,10 @@ Status shutdown_mtp_spec_batch_context(MtpSpecBatchContext& context) noexcept {
 }
 
 static uint32_t available_drafts(MtpDrafter& drafter, const MtpSpecBatchSlot& slot) {
+    const uint32_t cap =
+        slot.precomputed_drafts != nullptr ? drafter.verify_capacity : drafter.num_drafts;
     const uint32_t requested = slot.use_slot_drafts
-        ? std::min(slot.num_drafts, drafter.num_drafts) : drafter.num_drafts;
+        ? std::min(slot.num_drafts, cap) : cap;
     if (!drafter.needs_block_align || requested == 0u) return requested;
     if (drafter.window_tokens == 0u || drafter.ring_pages == 0u ||
         drafter.last_position % kDraftWindowBlockTokens != 0u) return 0u;
@@ -3374,8 +3434,38 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
         }
     }
     uint32_t draft_forwards = 0u;
-    Status drafted = mtp_draft_batch(context, slots, plans, stopped, draft_forwards);
+    OnlineNgramHybridPrep copy_prep{};
+    MtpSpecBatchSlot hybrid_slot{};
+    std::span<const MtpSpecBatchSlot> draft_slots = slots;
+    if (count == 1u && slots[0].matcher != nullptr && slots[0].precomputed_drafts == nullptr &&
+        (slots[0].ignore_eos ||
+         !shelf::scheduling::is_stop_token(context.target->config.stop_tokens,
+                                           slots[0].pending_token))) {
+        const uint32_t limit = mtp_copy_limit(*slots[0].drafter, *context.target,
+                                              slots[0].sequence->position,
+                                              slots[0].remaining_tokens, slots[0].page_tokens,
+                                              context.max_rows);
+        const uint32_t neural_k = std::min(available_drafts(*slots[0].drafter, slots[0]), limit);
+        if (neural_k != 0u) {
+            copy_prep = slots[0].matcher->prepare_hybrid_copy(
+                limit, neural_k, slots[0].drafter->sampling.temperature != 0.0f);
+            if (copy_prep.skip_drafter) {
+                hybrid_slot = slots[0];
+                hybrid_slot.precomputed_drafts = copy_prep.direct.tokens.data();
+                hybrid_slot.num_drafts = copy_prep.direct.count;
+                hybrid_slot.use_slot_drafts = true;
+                draft_slots = std::span<const MtpSpecBatchSlot>(&hybrid_slot, 1u);
+                slots[0].matcher->note_drafter_skipped();
+            }
+        }
+    }
+    Status drafted = mtp_draft_batch(context, draft_slots, plans, stopped, draft_forwards);
     if (!drafted.ok()) return drafted;
+    if (count == 1u && slots[0].precomputed_drafts == nullptr) {
+        extend_mtp_draft_from(copy_prep, slots[0].matcher, *slots[0].drafter, *context.target,
+                              plans[0], slots[0].remaining_tokens, slots[0].page_tokens,
+                              context.max_rows);
+    }
     for (std::size_t i = 0u; i < count; ++i) {
         const MtpSpecBatchSlot& slot = slots[i];
         results[i].pending_token = slot.pending_token;
@@ -3558,9 +3648,41 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
     uint32_t draft_forwards = 0u;
     std::vector<char> batch_stopped(slots.size(), 0);
     if (context.shared_draft != nullptr) {
-        Status drafted = mtp_draft_batch(context, slots, drafts, batch_stopped,
+        OnlineNgramHybridPrep copy_prep{};
+        MtpSpecBatchSlot hybrid_slot{};
+        std::span<const MtpSpecBatchSlot> draft_slots = slots;
+        if (slots.size() == 1u && slots[0].matcher != nullptr &&
+            slots[0].precomputed_drafts == nullptr &&
+            (slots[0].ignore_eos ||
+             !shelf::scheduling::is_stop_token(context.target->config.stop_tokens,
+                                               slots[0].pending_token))) {
+            const uint32_t limit = mtp_copy_limit(*slots[0].drafter, *context.target,
+                                                  slots[0].sequence->position,
+                                                  slots[0].remaining_tokens, slots[0].page_tokens,
+                                                  context.max_rows);
+            const uint32_t neural_k =
+                std::min(available_drafts(*slots[0].drafter, slots[0]), limit);
+            if (neural_k != 0u) {
+                copy_prep = slots[0].matcher->prepare_hybrid_copy(
+                    limit, neural_k, slots[0].drafter->sampling.temperature != 0.0f);
+                if (copy_prep.skip_drafter) {
+                    hybrid_slot = slots[0];
+                    hybrid_slot.precomputed_drafts = copy_prep.direct.tokens.data();
+                    hybrid_slot.num_drafts = copy_prep.direct.count;
+                    hybrid_slot.use_slot_drafts = true;
+                    draft_slots = std::span<const MtpSpecBatchSlot>(&hybrid_slot, 1u);
+                    slots[0].matcher->note_drafter_skipped();
+                }
+            }
+        }
+        Status drafted = mtp_draft_batch(context, draft_slots, drafts, batch_stopped,
                                          draft_forwards);
         if (!drafted.ok()) return drafted;
+        if (slots.size() == 1u && slots[0].precomputed_drafts == nullptr) {
+            extend_mtp_draft_from(copy_prep, slots[0].matcher, *slots[0].drafter, *context.target,
+                                  drafts[0], slots[0].remaining_tokens, slots[0].page_tokens,
+                                  context.max_rows);
+        }
         for (std::size_t i = 0u; i < slots.size(); ++i) {
             row_begin[i] = total_rows;
             if (batch_stopped[i] != 0) {
@@ -3594,14 +3716,38 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 drafts[i].decode_only = true;
                 continue;
             }
+            OnlineNgramHybridPrep copy_prep{};
+            const int32_t* active_precomputed = slot.precomputed_drafts;
+            uint32_t precomputed_count = 0u;
+            if (slots.size() == 1u && active_precomputed == nullptr && slot.matcher != nullptr) {
+                const uint32_t limit = mtp_copy_limit(*slot.drafter, *context.target,
+                                                      slot.sequence->position,
+                                                      slot.remaining_tokens, slot.page_tokens,
+                                                      context.max_rows);
+                const uint32_t neural_k = std::min(effective, limit);
+                if (neural_k != 0u) {
+                    copy_prep = slot.matcher->prepare_hybrid_copy(
+                        limit, neural_k, slot.drafter->sampling.temperature != 0.0f);
+                    if (copy_prep.skip_drafter) {
+                        active_precomputed = copy_prep.direct.tokens.data();
+                        precomputed_count = copy_prep.direct.count;
+                        slot.matcher->note_drafter_skipped();
+                    }
+                }
+            }
             slot.drafter->num_drafts = effective;
             auto draft = mtp_draft(*slot.drafter, *context.target, *slot.sequence,
                                    slot.pending_token, slot.remaining_tokens, slot.page_tokens,
-                                   slot.boundary_capture, slot.precomputed_drafts);
+                                   slot.boundary_capture, active_precomputed, precomputed_count);
             slot.drafter->num_drafts = saved_drafts;
             if (!draft.ok()) return draft.status();
             drafts[i] = draft.value();
-            draft_forwards += drafts[i].drafts;
+            if (active_precomputed == nullptr) draft_forwards += drafts[i].drafts;
+            if (slots.size() == 1u && slot.precomputed_drafts == nullptr) {
+                extend_mtp_draft_from(copy_prep, slot.matcher, *slot.drafter, *context.target,
+                                      drafts[i], slot.remaining_tokens, slot.page_tokens,
+                                      context.max_rows);
+            }
             if (!drafts[i].decode_only) total_rows += drafts[i].drafts + 1u;
         }
     }

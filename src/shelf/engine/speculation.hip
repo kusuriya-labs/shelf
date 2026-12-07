@@ -68,6 +68,8 @@ void append_ngram_metrics(SpeculationResult& result,
     const runtime::OnlineNgramStats& s = matcher.stats();
     add_u(result, "NGRAM_ROUNDS", s.rounds);
     add_u(result, "NGRAM_HITS", s.hits);
+    add_u(result, "NGRAM_TAILS", s.hybrid_tails);
+    add_u(result, "NGRAM_RESUMED", s.resumed);
     add_u(result, "NGRAM_ACCEPTED_DRAFTS", s.accepted_drafts);
     add_d(result, "NGRAM_MEAN_ACCEPTED", s.mean_accepted(), 3);
     add_u(result, "NGRAM_DFLASH_SKIPPED", s.dflash_skipped);
@@ -105,6 +107,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         serial_greedy_verify(executor, impl.model().moe_model() != nullptr, sampling,
                              post_thinking);
     drafter_config.num_drafts = mtp_drafts;
+    drafter_config.copy_drafts = impl.config_.hybrid_copy_drafts();
     drafter_config.window_tokens = static_cast<uint32_t>(impl.config_.mtp_window);
     drafter_config.sink_tokens = static_cast<uint32_t>(impl.config_.mtp_sink);
     drafter_config.max_seq_len = max_seq;
@@ -240,31 +243,18 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     const auto t_decode_start = std::chrono::steady_clock::now();
     bool finished = shelf::scheduling::is_stop_token(text_config.stop_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
-        const bool stochastic = drafter->sampling.temperature != 0.0f;
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
-        runtime::OnlineNgramProposal prop{};
-        if (impl.config_.ngram.enabled && remaining > 1u &&
-            sequence.position + 2u <= drafter->max_seq_len) {
-            const uint32_t room = drafter->max_seq_len - sequence.position;
-            const uint32_t eff_k =
-                std::min({drafter->num_drafts, remaining - 1u, room - 1u});
-            if (eff_k > 0u) {
-                prop = ngram.propose(eff_k, stochastic);
-                if (prop.hit) {
-                    ngram.note_drafter_skipped();
-                }
-            }
-        }
+        const auto hits_before = ngram.stats().hits;
         auto step_result = shelf::runtime::mtp::mtp_spec_step(
-            *drafter, executor, sequence, pending, remaining,
-            prop.hit ? prop.tokens.data() : nullptr, post_state.stop_after_token());
+            *drafter, executor, sequence, pending, remaining, nullptr, post_state.stop_after_token(),
+            impl.config_.ngram.enabled ? &ngram : nullptr);
         if (!step_result.ok()) {
             cleanup();
             return step_result.status();
         }
         auto step = step_result.release();
-        if (prop.hit) {
+        if (ngram.stats().hits != hits_before) {
             ngram.record_outcome(step.num_accepted);
         }
         for (uint32_t i = 0u; i < step.emitted_count; ++i) {
@@ -538,6 +528,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
 
     runtime::DFlash2SpecDecoderConfig decoder_config;
     decoder_config.num_drafts = static_cast<uint32_t>(dflash2_drafts);
+    decoder_config.copy_drafts = impl.config_.hybrid_copy_drafts();
     decoder_config.tree = dflash2_tree;
     decoder_config.tree_extra = static_cast<uint32_t>(dflash2_tree_extra);
     decoder_config.tree_budget = static_cast<uint32_t>(dflash2_tree_budget);
@@ -604,31 +595,20 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
 
     const auto t_decode_start = std::chrono::steady_clock::now();
     runtime::DFlash2AdaptiveController controller(decoder_config.num_drafts);
-    std::vector<uint64_t> adaptive_counts(decoder_config.num_drafts + 1u);
+    std::vector<uint64_t> adaptive_counts(decoder_config.verify_drafts() + 1u);
     uint64_t adaptive_rounds = 0;
     bool finished = shelf::scheduling::is_stop_token(decoder_config.eos_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
-        const bool stochastic = decoder.sampling.temperature != 0.0f;
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
         const uint32_t k = adaptive ? controller.current_k : decoder_config.num_drafts;
-        runtime::OnlineNgramProposal prop{};
-        const uint32_t position = decoder.sequence->position;
-        if (impl.config_.ngram.enabled && !dflash2_tree && remaining > 1u &&
-            position < decoder.sequence->max_seq_len) {
-            const uint32_t room = decoder.sequence->max_seq_len - position;
-            const uint32_t eff_k = std::min({decoder_config.num_drafts, remaining - 1u, room - 1u});
-            if (eff_k > 0u) {
-                prop = ngram.propose_hybrid(eff_k, k, controller.expected_rate(stochastic), 1u, stochastic);
-                if (prop.hit) ngram.note_drafter_skipped();
-            }
-        }
+        const auto hits_before = ngram.stats().hits;
         const int32_t stop_after = post_state.stop_after_token();
         auto step_result = dflash2_tree
             ? runtime::dflash2_spec_step_tree(decoder, pending, remaining, k, stop_after)
             : runtime::dflash2_spec_step(decoder, pending, remaining, 0u,
-                                        prop.hit ? prop.tokens.data() : nullptr,
-                                        prop.hit ? prop.count : k, stop_after);
+                                        nullptr, k, stop_after,
+                                        impl.config_.ngram.enabled ? &ngram : nullptr);
         if (!step_result.ok()) {
             (void)runtime::dflash2_spec_decoder_shutdown(decoder);
             (void)runtime::dflash2::dflash2_context_shutdown(context);
@@ -637,14 +617,15 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
             return step_result.status();
         }
         auto step = step_result.release();
-        if (prop.hit) {
+        const bool used_copy = ngram.stats().hits != hits_before;
+        if (used_copy) {
             ngram.record_outcome(step.num_accepted);
         }
         if (adaptive) {
             ++adaptive_rounds;
             ++adaptive_counts[step.num_drafts];
-            controller.observe(step.num_accepted, step.num_drafts, prop.hit, 1u);
-        } else if (impl.config_.ngram.enabled && !prop.hit) {
+            controller.observe(step.num_accepted, step.num_drafts, used_copy, 1u);
+        } else if (impl.config_.ngram.enabled && !used_copy) {
             controller.observe_fixed(step.num_accepted, step.num_drafts);
         }
         for (uint32_t i = 0; i < step.emitted_count; ++i) {

@@ -29,6 +29,8 @@ struct OnlineNgramStats {
     uint64_t first_shared_hits = 0u;
     uint64_t tree_rounds = 0u;
     uint64_t cooldown_skips = 0u;
+    uint64_t hybrid_tails = 0u;
+    uint64_t resumed = 0u;
     double cpu_us_total = 0.0;
 
     double mean_accepted() const noexcept {
@@ -50,6 +52,8 @@ struct OnlineNgramStats {
         first_shared_hits += other.first_shared_hits;
         tree_rounds += other.tree_rounds;
         cooldown_skips += other.cooldown_skips;
+        hybrid_tails += other.hybrid_tails;
+        resumed += other.resumed;
         cpu_us_total += other.cpu_us_total;
         return *this;
     }
@@ -64,6 +68,13 @@ struct OnlineNgramProposal {
     uint32_t valid_drafts = 0u;
     uint32_t count = 0u;
     std::array<int32_t, kMaxDraftTokens> tokens{};
+    uint64_t source = UINT64_MAX;
+};
+
+struct OnlineNgramHybridPrep {
+    OnlineNgramProposal direct{};
+    bool skip_drafter = false;
+    bool cooling = false;
 };
 
 inline constexpr uint32_t kNgramDecodeOnlyBatchSize = 8u;
@@ -121,6 +132,10 @@ public:
     OnlineNgramProposal propose_standalone(uint32_t limit, bool stochastic = false);
     OnlineNgramProposal propose_hybrid(uint32_t limit, uint32_t dflash_k, double dflash_rate,
                                        uint32_t batch_size, bool stochastic);
+    OnlineNgramHybridPrep prepare_hybrid_copy(uint32_t width, uint32_t neural_k, bool stochastic);
+    uint32_t extend_draft_from(const OnlineNgramHybridPrep& prep, std::span<int32_t> window,
+                               uint32_t drafts, bool stochastic);
+    uint32_t extend_draft(std::span<int32_t> window, uint32_t drafts, bool stochastic);
     void record_outcome(uint32_t accepted_drafts) noexcept;
     void note_drafter_skipped() noexcept { ++stats_.dflash_skipped; }
 
@@ -144,6 +159,9 @@ private:
     std::vector<int32_t> ring_{};
     std::vector<uint32_t> buckets2_{};
     std::vector<uint32_t> buckets4_{};
+    uint64_t cursor_source_ = 0u;
+    uint64_t cursor_limit_ = 0u;
+    uint64_t cursor_context_ = 0u;
     uint64_t total_tokens_ = 0u;
     uint32_t consecutive_zero_accepts_ = 0u;
     uint32_t cooldown_remaining_ = 0u;

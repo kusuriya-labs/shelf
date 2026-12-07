@@ -471,7 +471,7 @@ public:
         std::size_t max_requests) const override {
         if (!has_mtp_block()) return 0u;
         const auto requests = static_cast<std::uint32_t>(max_requests);
-        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts);
+        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts, options.copy_drafts);
         runtime::mtp::MtpDrafterConfig per_request = options;
         per_request.allocate_spec_buffers = false;
         const auto draft_geometry =
@@ -662,7 +662,7 @@ public:
         std::size_t max_requests) const override {
         if (!has_mtp_block()) return 0u;
         const auto requests = static_cast<std::uint32_t>(max_requests);
-        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts);
+        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts, options.copy_drafts);
         const std::size_t rows = runtime::mtp::mtp_drafter_rows(options);
         const std::size_t grouped =
             shelf::qwen35::moe::moe_executor_grouped_bytes(model_->text_config(), rows);
@@ -732,7 +732,7 @@ std::size_t qwen4_extra_spec_bytes(const shelf::qwen4::Qwen4TextConfig& tc,
                                    const runtime::mtp::MtpDrafterConfig& options) {
     if (!options.allocate_spec_buffers || options.serial_verify) return 0u;
     return shelf::qwen4::qwen4_spec_state_extra_bytes(
-        tc, options.max_seq_len + 1u, static_cast<std::size_t>(options.num_drafts) + 1u);
+        tc, options.max_seq_len + 1u, static_cast<std::size_t>(options.verify_drafts()) + 1u);
 }
 
 class Qwen4ExpInstance final : public IModelInstance {
@@ -873,8 +873,8 @@ public:
         std::size_t max_requests) const override {
         if (!has_mtp_block()) return 0u;
         const auto requests = static_cast<std::uint32_t>(max_requests);
-        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts);
-        const std::size_t rows = std::max(options.max_batch_rows, spec_rows);
+        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts, options.copy_drafts);
+        const std::size_t rows = std::max(options.max_batch_rows, runtime::mtp::mtp_spec_rows(requests, options.verify_drafts()));
         const std::size_t grouped = shelf::qwen4::mtp_grouped_executor_bytes(
             model_->text_config(), rows, options.max_seq_len + 1u);
         const auto shape = shelf::qwen4::exp::mtp_exl3_linear_shape(model_->weights());
@@ -1090,8 +1090,8 @@ public:
         std::size_t max_requests) const override {
         if (!has_mtp_block()) return 0u;
         const auto requests = static_cast<std::uint32_t>(max_requests);
-        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts);
-        const std::size_t rows = std::max(options.max_batch_rows, spec_rows);
+        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts, options.copy_drafts);
+        const std::size_t rows = std::max(options.max_batch_rows, runtime::mtp::mtp_spec_rows(requests, options.verify_drafts()));
         const std::size_t grouped = shelf::qwen4::moe::mtp_grouped_executor_bytes(*model_, rows);
         const auto shape = shelf::qwen4::moe::mtp_exl3_linear_shape(model_->weights());
         runtime::mtp::MtpDrafterConfig per_request = options;

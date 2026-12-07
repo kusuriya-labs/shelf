@@ -227,7 +227,7 @@ void compute_usage(const char* prog) {
            shelf::models::max_mtp_drafts());
     printf("  --mtp-stats 0|1        print MTP speculative decode statistics (default 1)\n");
     printf("  --ngram                enable online n-gram / suffix speculative decoding\n");
-    printf("                         (standalone verify when no drafter, or pre-gate hybrid\n");
+    printf("                         (standalone verify when no drafter, or hybrid prompt copy\n");
     printf("                         with --dflash2-model-dir / --mtp)\n");
     printf("  --ngram-drafts N       maximum n-gram draft tokens per round (default 15; standalone\n");
     printf("                         supports 3, 7, or 15 with HIP Graph verify)\n");

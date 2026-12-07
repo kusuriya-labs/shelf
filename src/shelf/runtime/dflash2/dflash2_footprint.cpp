@@ -90,7 +90,7 @@ std::size_t dflash2_spec_workspace_bytes(const DFlash2SpecDecoderConfig& config,
         return total + align_up(sizeof(::shelf::runtime::DeviceRequestDescriptor));
     }
 
-    const uint32_t history_rows = (config.num_drafts == 0u ? 1u : config.num_drafts) +
+    const uint32_t history_rows = std::max(1u, config.verify_drafts()) +
                                   (config.tree ? 1u + config.tree_extra : 0u);
     total += align_up(static_cast<std::size_t>(history_rows) * view.conv_slot_stride *
                       sizeof(bf16_t));
@@ -102,7 +102,7 @@ std::size_t dflash2_spec_workspace_bytes(const DFlash2SpecDecoderConfig& config,
                           sizeof(uint32_t));
     }
 
-    const std::size_t log_rows = static_cast<std::size_t>(config.num_drafts) + 1u;
+    const std::size_t log_rows = static_cast<std::size_t>(config.verify_drafts()) + 1u;
     const std::size_t states = view.num_gdn_states;
     const std::size_t dper = log_rows * static_cast<std::size_t>(view.num_v_heads) * view.head_v;
     const std::size_t kper = log_rows * static_cast<std::size_t>(view.num_v_heads) * view.head_k;
@@ -226,7 +226,7 @@ DFlash2Footprint dflash2_footprint(const ::shelf::runtime::DFlash2Config& config
         dflash2_spec_workspace_bytes(spec_config, view, false, false);
     const std::size_t batch_rows = dflash2_batch_max_rows(
         config.block_size == 0u ? 1u : config.block_size, spec_config.num_drafts,
-        sessions, max_concurrent_requests, spec_config.tree_budget);
+        sessions, max_concurrent_requests, spec_config.tree_budget, spec_config.copy_drafts);
     const std::size_t rec_snapshot_bytes = align_up(
         static_cast<std::size_t>(view.recurrent_slot_stride) *
         sizeof(::shelf::state::GdnStateScalar));
