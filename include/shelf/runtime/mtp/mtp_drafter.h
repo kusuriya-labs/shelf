@@ -143,7 +143,7 @@ struct MtpDraftPeer {
     state::PagedSequenceState* sequence = nullptr;
     hipStream_t stream = nullptr;
     int device = -1;
-    MtpDrafter* owner = nullptr;
+    std::unique_ptr<MtpDrafter> owner;
 };
 
 struct MtpDrafter {
@@ -380,7 +380,6 @@ struct MtpSpecBatchContext {
     // Rank-local draft executors and their per-slot sequences when the MTP block is
     // tensor-parallel. Only the leader's drafters appear in `drafters`.
     std::vector<std::unique_ptr<MtpDraftShared>> peer_shared_drafts;
-    std::vector<std::vector<std::unique_ptr<MtpDrafter>>> peer_drafters;
     // One entry per rank: pool / stream / device, the shared history and compact log, and
     // the commit descriptor this rank's accept path uploads.
     std::vector<MtpGdnRankState> ranks;

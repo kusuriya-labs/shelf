@@ -40,7 +40,6 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
         caps.spec.dflash2_supports_private_weights ? request.private_target_weights : false;
     out.private_target_lm_head =
         caps.spec.dflash2_supports_private_weights ? request.private_target_lm_head : false;
-    out.private_unsplit_mtp_lm_head = caps.spec.private_unsplit_mtp_lm_head;
     out.mtp_drafts = request.mtp_drafts != 0u ? request.mtp_drafts : caps.spec.default_mtp_drafts;
     out.dflash2_host_token_ids = caps.spec.dflash2_requires_host_token_ids;
     out.dflash2_drafts = request.dflash2_drafts;

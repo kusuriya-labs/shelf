@@ -189,10 +189,14 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         }
     }
     auto cleanup = [&]() {
-        (void)shelf::runtime::mtp::mtp_drafter_shutdown(*drafter, stream);
+        Status first = shelf::runtime::mtp::mtp_drafter_shutdown(*drafter, stream);
         drafter.reset();
-        if (tp != nullptr) (void)tp->on_sequence_released(sequence);
-        (void)shelf::state::release_paged_sequence_state(sequence, stream);
+        if (tp != nullptr) {
+            Status mirrored = tp->on_sequence_released(sequence);
+            if (first.ok()) first = mirrored;
+        }
+        Status released = shelf::state::release_paged_sequence_state(sequence, stream);
+        return first.ok() ? released : first;
     };
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
@@ -316,7 +320,8 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     add_d(result, "MTP_ROUND_MS", timing.round_ms, 2);
     append_ngram_metrics(result, ngram);
 
-    cleanup();
+    Status released = cleanup();
+    if (!released.ok()) return released;
 
     result.decode_tokens = decode_tokens;
     result.prefill_ms = elapsed_ms(t_prefill_start, t_prefill_end);

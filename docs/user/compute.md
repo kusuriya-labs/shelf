@@ -274,14 +274,12 @@ dense checkpoint を TP=2 で動かす場合:
   EP は routed expert の expert ID、TP は backbone と各 expert の matrix 軸を分割する。
   EXL3 INT8 の routed expert は local の N / K が 128 の倍数でなければならず、
   `moe_intermediate_size / (128 * tp_size)` が整数でない TP は起動時に `unsupported`
-  になる。`--serve-stdio` の TP では MTP block を全 rank に分割し、drafter は target の
-  語彙分割 lm_head を共用する。単発生成の TP は rank0 が MTP block 全体を持つ。
+  になる。qwen4exp の単発生成と `--serve-stdio` はどちらも、各 rank が分割した
+  MTP block と target の語彙射影を使って候補を選ぶ。
 - `--pipeline-parallel 2`、`--dump-logits` は未対応。
 - `--serve-stdio` は複数 request を同時に保持する。dense など QSA / PLE を持たない
   target は 1 round の verify を 4 request / 32 行ずつの chunk に分けて融合実行する。
-  qwen4exp は MTP draft を深さ単位で batch 化し、verify は既定で request ごとの
-  1 行 DECODE を使う。`SHELF_MTP_WAVEFRONT=1` で最大 4 request の Wavefront batch を
-  選べる。`--max-concurrent-requests` で request 数を制限する。
+  qwen4exp は MTP draft を深さ単位でまとめ、既定では複数の候補を一度に検証する。`--max-concurrent-requests` で request 数を制限する。
 - partial accept は GDN の compact log replay で復元する。target の再 forward は行わない。
 - prefix cache は MTP 経路でも使う。target の state に加えて MTP drafter の KV ring と
   hidden / position を保存・復元する。`done` の `restored_tokens` が復元した token 数である。
@@ -291,9 +289,8 @@ dense checkpoint を TP=2 で動かす場合:
 - `--mtp --serve-stdio` でも、prefill / decode 中は 3 秒ごとに `prefill_tok_s` /
   `decode_tok_s` を出し、done 時に prefill / TTFT / decode の総括を stderr に出す。
   serve の終了時には `MTP_BATCH ... chunks=... max_active=...` を出す。
-- Qwen4Exp は QSA / PLE を持つため、MTP draft を深さ単位で batch 化し、verify は
-  request ごとの 1 行 DECODE を使う。生成列は target-only と一致する。融合 verify を
-  使う family では near-tie により target-only と一致しないことがある。実測値は
+- Qwen4Exp で各候補を通常の 1 行 decode で検証するには `SHELF_MTP_FUSED_VERIFY=0` を指定する。
+  融合 verify では、候補のスコアが近いと通常生成と選択する ID が異なる場合がある。実測値は
   [../perf/current.md](../perf/current.md)、
   経緯は [../research/20261121/mtp_multi_request_verify.md](../research/20261121/mtp_multi_request_verify.md)。
 - qwen35moe の単一 GPU 実行では、EXL3 本体に MTP がない場合に

@@ -104,6 +104,126 @@ weights::MatrixWeight make_matrix(gpu::Tensor t, uint32_t rows, uint32_t cols) {
     return w;
 }
 
+struct DraftHook final : runtime::TpBatchHook {
+    hipStream_t peer_stream = nullptr;
+    unsigned attached = 0;
+    unsigned forwards = 0;
+
+    Status attach_aux_executor(Executor& ex, uint32_t rank) override {
+        check(rank == attached++, "補助 executor の rank");
+        check(!ex.tp_schedules.empty(), "各行数に分割実行計画がある");
+        for (const auto& schedule : ex.tp_schedules) {
+            bool tp = false, ep_argmax = false;
+            for (const auto& seg : schedule.segments) {
+                tp |= !seg.ep_scope && seg.barrier_after == runtime::TpBarrierKind::SumHidden;
+                ep_argmax |= seg.ep_scope && seg.argmax_dispatch != UINT32_MAX;
+            }
+            check(tp && ep_argmax, "TP の加算と EP の語彙 argmax が計画にある");
+        }
+        return Status::make_ok();
+    }
+
+    Result<runtime::BatchExecutionOutput> on_execute_aux(
+        const runtime::ScheduledBatch& batch, std::span<const runtime::TpAuxRank> ranks,
+        const runtime::ExecuteBatchOptions*) override {
+        check(ranks.size() == 2, "両 rank が draft を実行する");
+        check(hipStreamQuery(peer_stream) == hipSuccess, "peer のマスク転送が完了した");
+        for (const auto& rank : ranks) {
+            auto& ex = *rank.executor;
+            uint8_t mask = 0;
+            check(hipMemcpy(&mask, ex.input_mask.data<void>(), 1, hipMemcpyDeviceToHost)
+                      == hipSuccess && mask == 1, "窓マスクの先頭ブロック");
+            if (forwards == 0) {
+                auto* hidden = ex.normed_token_hidden.data<uint16_t>();
+                const size_t row_bytes = ex.normed_token_hidden.dim(1) * sizeof(uint16_t);
+                check(hipMemset(hidden, 0, row_bytes) == hipSuccess &&
+                      hipMemset(hidden + ex.normed_token_hidden.dim(1), 3, row_bytes)
+                          == hipSuccess, "行ごとに異なる hidden を設定");
+            } else {
+                uint16_t first = 0;
+                check(hipMemcpy(&first, ex.input_hidden.data<void>(), sizeof(first),
+                                hipMemcpyDeviceToHost) == hipSuccess && first == 0x0303,
+                      "次の深さが prefix 最終行の hidden を使う");
+            }
+            rank.sequences.front()->position += batch.num_tokens;
+        }
+        ++forwards;
+        runtime::BatchExecutionOutput out;
+        out.sampled_tokens = ranks.front().executor->sampled_tokens;
+        check(hipMemset(out.sampled_tokens.data<void>(), 0, sizeof(int32_t)) == hipSuccess,
+              "サンプルを設定");
+        return out;
+    }
+
+    Status on_sequence_created(const PagedSequenceState&) override { return Status::make_ok(); }
+    Status on_sequence_released(const PagedSequenceState&) override { return Status::make_ok(); }
+    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch&) override {
+        return Status::invalid_state("unexpected target forward", __FILE__, __LINE__);
+    }
+    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch,
+        const runtime::ExecuteBatchOptions*) override { return on_execute(batch); }
+};
+
+void check_split_draft(MtpDrafterInput input, MtpDrafterConfig cfg,
+                       GdnStatePool& pool, gpu::GpuArena& arena, hipStream_t stream) {
+    input.wide_hidden = true;
+    cfg.max_batch_rows = 4;
+    cfg.max_seq_len = 64;
+    auto& graph = input.lowered.graph;
+    graph.external_inputs.push_back(graph.alloc_value(4, runtime::ValueDType::U8));
+    cfg.window_tokens = 4;
+    cfg.sink_tokens = 0;
+    for (auto& node : input.lowered.graph.nodes) {
+        if (node.debug_name == "final_norm") node.tp_combine = 1;
+        if (node.debug_name == "logits") {
+            node.ep_combine = 1;
+            node.tp_combine_local_cols = input.geometry.vocab_size / 2;
+        }
+    }
+    runtime::TensorParallelContext contexts[2];
+    Executor targets[2];
+    for (unsigned r = 0; r < 2; ++r) {
+        contexts[r].tp_size = contexts[r].ep_size = 2;
+        contexts[r].tp_rank = contexts[r].ep_rank = r;
+        contexts[r].ep_enabled = true;
+        contexts[r].local_gdn_key_heads = 1;
+        targets[r].config.tp = &contexts[r];
+    }
+    DraftHook hook;
+    if (hipStreamCreateWithFlags(&hook.peer_stream, hipStreamNonBlocking) != hipSuccess) {
+        check(false, "peer stream の作成");
+        return;
+    }
+    std::vector<runtime::mtp::MtpGdnRankBinding> ranks{
+        {&pool, &arena, hook.peer_stream, 0, &targets[1], &input, 0u, 1u}};
+    auto cli = runtime::mtp::create_mtp_drafter(input, &targets[0], pool, arena, stream,
+                                                cfg, &ranks, &hook);
+    check(cli.ok(), "単発の分割 drafter を作成 " + cli.status().message());
+    if (cli.ok()) {
+        auto& draft = *cli.value();
+        check(draft.gdn_key_heads == 1, "GDN は rank 内の head 数を使う");
+        draft.last_tokens = {1, 2};
+        PagedSequenceState target_sequence;
+        target_sequence.position = 2;
+        auto plan = runtime::mtp::mtp_draft(draft, targets[0], target_sequence, 3, 4);
+        check(plan.ok() && hook.forwards == 2 && hook.attached == 2,
+              "2 行の prefix から 2 段の draft を実行 " + plan.status().message());
+        check(runtime::mtp::mtp_drafter_reset_sequence(draft, stream).ok() &&
+              draft.peers.size() == 1 && draft.peers.front().sequence->position == 0,
+              "両 rank の sequence をリセット");
+        check(runtime::mtp::mtp_drafter_shutdown(draft, stream).ok(), "単発の分割 drafter を解放");
+    }
+    hook.attached = 0;
+    auto batch = runtime::mtp::create_mtp_spec_batch_context(
+        targets[0], input, pool, arena, stream, cfg, 2u, &ranks, &hook);
+    check(batch.ok() && hook.attached == 2, "共有 executor を各 rank に一つ作成 " +
+          batch.status().message());
+    if (batch.ok())
+        check(runtime::mtp::shutdown_mtp_spec_batch_context(batch.value()).ok(),
+              "共有 executor を解放");
+    check(hipStreamDestroy(hook.peer_stream) == hipSuccess, "peer stream を解放");
+}
+
 struct BoundaryCtx {
     PrefixCache* cache = nullptr;
     PagedSequenceState* target_seq = nullptr;
@@ -439,6 +559,7 @@ int main() {
     check(runtime::mtp::mtp_drafter_shutdown(*drafter, stream).ok(), "drafter shutdown");
     drafter.reset();
     check(cache.shutdown().ok(), "cache shutdown");
+    check_split_draft(drafter_input, drafter_cfg, gdn_pool, arena, stream);
     check(runtime::executor_shutdown(executor).ok(), "executor shutdown");
     (void)hipStreamDestroy(stream);
     (void)arena.shutdown();

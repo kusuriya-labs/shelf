@@ -54,7 +54,6 @@ struct ResolvedModelOptions {
     bool supports_looped_adapter = false;
     bool private_target_weights = false;
     bool private_target_lm_head = true;
-    bool private_unsplit_mtp_lm_head = false;
     std::uint32_t mtp_drafts = 7;
     std::uint32_t dflash2_drafts = 7;
     std::vector<std::string> notices;

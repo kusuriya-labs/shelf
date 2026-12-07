@@ -15,8 +15,7 @@ qwen35moe の重みの形式と外部 MTP の読み込みは [qwen35moe.md](qwen
 
 dense model の TP=2 では、MTP block の重みは partition しない（TP partition plan に
 `mtp.*` の entry は無い）。各 rank が MTP block を複製して load し、drafter executor は
-rank0 だけで動かす。qwen4exp の `--serve-stdio --mtp` は `mtp_split` で MTP block を
-全 rank に分割する。
+rank0 だけで動かす。qwen4exp の単発生成と serve は、TP / EP の構成に合わせて MTP block を分割する。
 
 target の prefill / verify は `TpCoordinator::on_execute` で全 rank に同じ batch を流す。
 speculative verify は rank ごとの `ExecuteBatchOptions` を渡し、各 rank の
@@ -31,8 +30,8 @@ target sequence と対応付ける。MTP+TP のときは TP executor に
 MTP+TP では drafter と各 rank の GDN history / compact log 領域が KV pool の後ろに必要になる。
 `TpRankRuntime` は `MtpBatchReserveConfig` を受け取り、次の 2 項を working set reserve に加える。
 各 rank は verify 行分の共有 GDN history / compact log を
-`mtp_batch_rank_state_reserve_bytes` で計上する。`--serve-stdio` の TP 分割では全 rank が
-request 数分の `mtp_drafter_reserve_bytes` を計上する。verify 行は
+`mtp_batch_rank_state_reserve_bytes` で計上する。qwen4exp の TP / EP 分割では各 rank が
+`mtp_shared_draft_reserve_bytes` で drafter 領域を予約する。単発生成の request 数は 1 とする。verify 行は
 `mtp_spec_rows(max_requests, num_drafts)` = `max_requests * (num_drafts + 1)` であり、
 drafter の prefill 行数（`max_batch_rows`）とは独立である。drafter の executor は
 MTP block 自身の `mtp_exl3_linear_shape` で staging plane を見積もる。leader と peer で
@@ -41,14 +40,10 @@ MTP block 自身の `mtp_exl3_linear_shape` で staging plane を見積もる。
 
 qwen35moe の MTP は単一 GPU 用である。qwen4exp は TP=2 を qualified とし、TP=4 は未計測である。
 
-qwen4exp の `--serve-stdio --mtp` は、TP > 1 のとき MTP block を全 rank に load して
-TP 軸で分割する。`TpRankRuntimeConfig::mtp_split` が立つと MTP attention の Q/K/V/O は
-local head 数へ、routed experts は local expert 範囲へ分割される。drafter は target の
-語彙分割 lm_head をそのまま使い、draft の greedy は logits の TP combine で全語彙を
-得てから行う。MTP 用の full-vocabulary head は複製しない。
-
-単発生成（`--serve-stdio` なし）の TP は従来どおり rank0 が MTP block 全体を持つ。
-この経路では `mtp_split` を立てず、rank1 は MTP block を load しない。
+qwen4exp の単発生成と serve は、分割した MTP block と target の語彙射影を各 rank で共有する。
+各 drafter executor は target と同じ rank の TP コンテキストで実行計画を作り、coordinator の
+barrier に接続する。実行計画には attention 出力と expert 出力の加算、および語彙を分割した
+構成の argmax が含まれる。GDN の受理済み行を再適用するときは各 rank の key head 数を使う。
 
 qwen4exp のように QSA / PLE の per-row state を持つ target は、MTP block を 1 つの
 共有 executor で動かす。request ごとの MTP KV / hidden / position は独立させたまま、
@@ -68,6 +63,9 @@ qwen4exp の融合 verify は、各要求の K+1 行を下記のチャンク上�
 megakernel が有効な場合は `SHELF_QWEN4_35B_MEGAKERNEL=0`。有効時は浮動小数点
 near-tie 差により分岐しうる）と一致するが、4 request / 20 行では near-tie 分岐が残る。
 TP serve の融合 verify は rank ごとに `mtp_batch_rank_state_reserve_bytes` を MTP reserve へ加算する。
+
+Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
+[分割実行の実測](../perf/qwen4-mtp-ranks.md) を参照。
 
 ## serve-stdio
 
@@ -226,7 +224,9 @@ MTP 層は target とは独立した KV pool を持つ。
   `TpCoordinator::on_execute_aux` で全 rank に同じ batch として流す。peer の position は
   leader と同じ値へ進め、rewind も同時に適用する。peer sequence は `mtp.active` の
   並びではなく drafter slot に対応させる。hidden 入力は leader の hidden を host 経由で
-  peer の `input_hidden` へ配る。
+  peer の `input_hidden` へ配る。窓マスクのホストバッファは、各 rank の stream への転送が
+  完了するまで保持する。wide hidden の first pass が複数行を処理した場合、次の深さは
+  その request の最終行から開始する。
 
 ## Round
 
@@ -347,17 +347,12 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - partial accept は GDN spec history（`restore_gdn_spec_conv`）+ compact log replay（`commit_gdn_compact_log`）で復元する。target rerun や snapshot copy は行わない。
 - MTP の prefill first pass は 512 行以下へ分割する。target の prefill chunk は
   target-only と同じ値を使う。
-- MTP KV は target KV とは別 pool である。容量計画は
-  `mtp_batch_rank_state_reserve_bytes`（verify 行分の共有 history / compact log）と
-  `mtp_drafter_reserve_bytes`（split 時は全 rank、非 split 時は rank0 のみ。single-shot
-  では `padded_row_count` 後の grouped/executor 予算、wide `external_hidden_width` /
-  `emit_normed_token_hidden`、`gdn_pool`、`hidden_cache`、QSA/PLE history を含む）で行う。`--mtp-window > 0` 時は予約見積もりも `--mtp-window` / `--mtp-sink` の ring ページ数（`max_seq_len` 論理ページ上限でクランプ、`mtp_shared_draft_reserve_bytes` は `max_requests + 1` 倍）を反映する。
+- MTP KV は target KV と独立した pool に保持する。window を指定すると、予約容量は
+  `mtp-window` と `mtp-sink` から決めた ring のページ数に従う。
 - RotG4 target と併用した MTP KV は BF16 であり、target の descriptor を MTP block へ
   伝播しない。
-- qwen4exp の MTP block は serve の TP 分割では全 rank が持ち、単発生成では rank0 だけが
-  持つ。drafter の入力は final norm ではなく pre-mixer の wide residual（`hc * hidden`）
-  である。QSA / PLE を持つ target は `PleConvStatePool` / `QsaKeyStatePool` の
-  per-row state を戻さずに済むよう、深さごとの Wavefront `DECODE` batch で検証する。
+- qwen4exp の drafter は pre-mixer の wide residual（`hc * hidden`）を入力に取る。
+  TP / EP の配置と検証方式は [Tensor parallel](#tensor-parallel) を参照。
   この経路および融合 verify の生成列は標準 target 経路（B=1 megakernel が有効な場合は
   `SHELF_QWEN4_35B_MEGAKERNEL=0`。有効時は浮動小数点 near-tie 差により分岐しうる）と
   一致する。起源の logits は target の語彙分割 lm_head を TP combine して得る。

@@ -897,24 +897,17 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.drafter_sessions = state.config_.dflash2_sessions();
     }
     const bool stage_parallel = state.config_.tp > 1u || state.config_.expert_parallel > 1u;
-    const bool need_unsplit_mtp_lm_head =
-        stage_parallel && state.config_.mtp && !state.config_.mtp_serve &&
-        state.config_.resolved_ready &&
-        state.config_.resolved.private_unsplit_mtp_lm_head;
-    if (stage_parallel &&
-        (state.config_.private_target_weights || need_unsplit_mtp_lm_head)) {
-        const bool load_lm_head =
-            state.config_.private_target_weights ? state.config_.private_target_lm_head : true;
-        const bool load_embed = state.config_.private_target_weights;
+    if (stage_parallel && state.config_.private_target_weights) {
+        const bool load_lm_head = state.config_.private_target_lm_head;
         const std::string model_dir = state.config_.model_dir;
         tp_config.load_private_weights =
-            [model_dir, load_lm_head, load_embed](gpu::GpuArena& rank_arena,
+            [model_dir, load_lm_head](gpu::GpuArena& rank_arena,
                                                   hipStream_t rank_stream,
                                                   weights::MatrixWeight& lm_head,
                                                   weights::MatrixWeight& embed_tokens) {
                 return models::load_private_target_weights(
                     model_dir, rank_arena, rank_stream, lm_head, embed_tokens,
-                    load_lm_head, load_embed);
+                    load_lm_head, true);
             };
     }
     tp_config.target_hidden_taps = state.config_.target_hidden_taps;
@@ -926,7 +919,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     }
     tp_config.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
     tp_config.load_mtp_layers = state.config_.mtp;
-    tp_config.mtp_split = state.config_.mtp && state.config_.mtp_serve && stage_parallel;
+    tp_config.mtp_split = state.config_.mtp && stage_parallel;
     if (state.config_.mtp) {
         const uint32_t num_drafts =
             state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts

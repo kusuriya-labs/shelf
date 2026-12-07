@@ -215,8 +215,8 @@ public:
         input.lowered = lowered.release();
         input.token_row_intermediate =
             static_cast<std::size_t>(cfg.ffn.shared_expert_intermediate_size);
-        input.grouped_executor_bytes = ::shelf::qwen4::mtp_grouped_executor_bytes(
-            cfg, shelf::runtime::mtp::mtp_drafter_rows(options), 0u, context_.local_num_experts);
+        input.grouped_executor_bytes = mtp_grouped_reserve_bytes(
+            shelf::runtime::mtp::mtp_drafter_rows(options), lower_options.max_context_tokens);
         input.exl3_linear_shape = mtp_exl3_linear_shape();
         input.hidden_width =
             static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size);

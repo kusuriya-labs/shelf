@@ -16,10 +16,9 @@ checkpoint を Qwen4 系と判定する。`model_type` は allowlist gate であ
 `shelf-compute` は `--tensor-parallel 2|4` で起動する。prefix cache は QSA key state と
 PLE conv state を shadow slot に保持し（[prefix_cache.md](prefix_cache.md)）、restore 時に
 PLE の n-gram history を復元 prefix で再 seed する。DFlash2 は
-`--dflash2-model-dir` で有効になる。`--mtp` も使える。MTP block は rank0 が load し、
-TP で target の lm_head が語彙分割されるときは drafter 用に全語彙の lm_head を
-rank0 へ追加で load する（[mtp.md](mtp.md)）。QSA / PLE を持つため verify は深さごとの Wavefront DECODE batch を使い、
-生成列は target-only と一致する。routed expert は
+`--dflash2-model-dir` で有効になる。`--mtp` は checkpoint の MTP block を使う。
+単発生成と serve の TP / EP 分割、語彙射影の共有および候補の検証方式は
+[mtp.md](mtp.md) を参照。routed expert は
 `--expert-parallel` で expert ID を分割でき、`--tensor-parallel` が各 expert の
 matrix 軸（gate/up は N、down は K）を分割する。TP と EP の積が device 数になる。
 

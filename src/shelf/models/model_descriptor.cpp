@@ -307,7 +307,6 @@ ModelCapabilities make_qwen4_capabilities(const shelf::qwen4::Qwen4TextConfig& t
     caps.spec.dflash2_supports_private_weights = false;
     caps.spec.dflash2_max_drafts = is_qwen4_moe_fp8 ? 0u : 6u;
     caps.spec.supports_embedded_drafter = true;
-    caps.spec.private_unsplit_mtp_lm_head = true;
     caps.spec.default_mtp_drafts = tc.mtp_num_hidden_layers == 1u ? 2u : 7u;
     caps.spec.embedded_drafter_hidden_width =
         static_cast<std::uint32_t>(tc.hc_count * tc.hidden_size);
