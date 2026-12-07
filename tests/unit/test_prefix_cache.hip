@@ -911,6 +911,100 @@ void test_roundtrip(Env& env, PagedKVPool& kv, uint32_t tag) {
     free_seq(seq, env.stream);
 }
 
+void test_packed_rank_capture(Env& env) {
+    namespace rt = shelf::runtime;
+    struct Mirrors final : rt::TpBatchHook {
+        PagedSequenceState* peer = nullptr;
+        uint32_t on_prefix_rank_count() override { return 2; }
+        PagedSequenceState* on_prefix_rank_sequence(const PagedSequenceState&, uint32_t) override {
+            return peer;
+        }
+        shelf::Status on_sequence_created(const PagedSequenceState&) override { return shelf::Status::make_ok(); }
+        shelf::Status on_sequence_released(const PagedSequenceState&) override { return shelf::Status::make_ok(); }
+        shelf::Result<rt::BatchExecutionOutput> on_execute(const rt::ScheduledBatch& b) override {
+            return on_execute(b, nullptr);
+        }
+        shelf::Result<rt::BatchExecutionOutput> on_execute(const rt::ScheduledBatch&,
+                                                           const rt::ExecuteBatchOptions*) override {
+            return shelf::Status::unsupported("no executor", __FILE__, __LINE__);
+        }
+    } hook;
+    PrefixCacheConfig config;
+    config.checkpoints = 1;
+    config.capture_slots = 1;
+    config.min_prefix_tokens = 4;
+    PrefixStateBindings bindings{};
+    bindings.kv = env.kv_bf16;
+    bindings.gdn = env.gdn;
+    hipStream_t other = nullptr;
+    if (hipStreamCreate(&other) != hipSuccess) { check(false, "rank stream"); return; }
+    rt::PrefixCacheRankContext rank{env.kv_fp8, env.gdn, env.arena, other, 0};
+    const char* old = std::getenv("SHELF_GDN_PREFIX_STATE_DTYPE");
+    const std::optional<std::string> previous = old ? std::optional<std::string>(old) : std::nullopt;
+    setenv("SHELF_GDN_PREFIX_STATE_DTYPE", "invalid", 1);
+    check(!PrefixCache::create(*env.arena, bindings, config, {rank}).ok(), "reject invalid GDN dtype");
+    setenv("SHELF_GDN_PREFIX_STATE_DTYPE", "", 1);
+    {
+        auto empty_env = PrefixCache::create(*env.arena, bindings, config, {rank});
+        check(empty_env.ok() && empty_env.value().shutdown().ok(), "empty GDN dtype defaults to fp32");
+    }
+    setenv("SHELF_GDN_PREFIX_STATE_DTYPE", "int8", 1);
+    auto cache = PrefixCache::create(*env.arena, bindings, config, {rank});
+    if (previous) setenv("SHELF_GDN_PREFIX_STATE_DTYPE", previous->c_str(), 1);
+    else unsetenv("SHELF_GDN_PREFIX_STATE_DTYPE");
+    hipStream_t alt_stream = nullptr;
+    if (hipStreamCreate(&alt_stream) != hipSuccess) {
+        if (cache.ok()) (void)cache.value().shutdown();
+        (void)hipStreamDestroy(other);
+        check(false, "alt stream");
+        return;
+    }
+    auto src = make_seq(env, *env.kv_bf16), mirror = make_seq(env, *env.kv_fp8);
+    auto dst = make_seq(env, *env.kv_bf16), mirror_dst = make_seq(env, *env.kv_fp8);
+    auto dst2 = make_seq(env, *env.kv_bf16), mirror_dst2 = make_seq(env, *env.kv_fp8);
+    bool ok = cache.ok() && src && mirror && dst && mirror_dst && dst2 && mirror_dst2;
+    const auto view = env.gdn->device_view();
+    const auto n = view.recurrent_slot_stride;
+    auto data = [&](uint32_t slot) { return view.recurrent_base + n * slot; };
+    std::vector<float> a(n, 1.5f), b(n, -3.5f), result(n);
+    const auto tokens = make_tokens(16, 9900);
+    if (ok) {
+        hook.peer = &*mirror;
+        ok = cache.value().set_tp_hook(&hook).ok() &&
+             append_tokens(*src, 16, env.stream) && append_tokens(*mirror, 16, env.stream) &&
+             hipStreamSynchronize(env.stream) == hipSuccess &&
+             hipMemcpy(data(src->slot), a.data(), n * 4, hipMemcpyHostToDevice) == hipSuccess &&
+             hipMemcpy(data(mirror->slot), b.data(), n * 4, hipMemcpyHostToDevice) == hipSuccess;
+    }
+    if (ok) {
+        auto capture = cache.value().begin_capture(*src, env.stream);
+        ok = capture.ok() && cache.value().save_output_tail(capture.value(), *src, tokens, 16, env.stream).ok();
+        hook.peer = &*mirror_dst;
+        const auto hit = cache.value().lookup(tokens);
+        ok = ok && hit.hit() && cache.value().restore(hit.entry_id, *dst, alt_stream).ok() &&
+             hipStreamSynchronize(alt_stream) == hipSuccess && hipStreamSynchronize(other) == hipSuccess &&
+             dst->position == 16 && mirror_dst->position == 16 &&
+             hipMemcpy(result.data(), data(dst->slot), n * 4, hipMemcpyDeviceToHost) == hipSuccess && result == a &&
+             hipMemcpy(result.data(), data(mirror_dst->slot), n * 4, hipMemcpyDeviceToHost) == hipSuccess && result == b;
+        hook.peer = &*mirror_dst2;
+        ok = ok && cache.value().restore(hit.entry_id, *dst2, env.stream).ok() &&
+             hipStreamSynchronize(env.stream) == hipSuccess && hipStreamSynchronize(other) == hipSuccess &&
+             dst2->position == 16 && mirror_dst2->position == 16 &&
+             hipMemcpy(result.data(), data(dst2->slot), n * 4, hipMemcpyDeviceToHost) == hipSuccess && result == a &&
+             hipMemcpy(result.data(), data(mirror_dst2->slot), n * 4, hipMemcpyDeviceToHost) == hipSuccess && result == b;
+    }
+    check(ok, "packed capture and restore keep distinct rank shards");
+    free_seq(dst2, env.stream);
+    free_seq(mirror_dst2, env.stream);
+    free_seq(dst, env.stream);
+    free_seq(mirror_dst, env.stream);
+    free_seq(src, env.stream);
+    free_seq(mirror, env.stream);
+    if (cache.ok()) check(cache.value().shutdown().ok(), "packed rank cache shutdown");
+    check(hipStreamDestroy(alt_stream) == hipSuccess, "packed rank alt stream shutdown");
+    check(hipStreamDestroy(other) == hipSuccess, "packed rank stream shutdown");
+}
+
 void test_capture(Env& env) {
     PrefixCacheConfig config;
     config.checkpoints = 2;
@@ -1623,6 +1717,7 @@ int main() {
     run("rotg4-mirror-rollback", test_rotg4_mirror_rollback);
     run("roundtrip-rotg4", +[](Env& e) { test_roundtrip(e, *e.kv_rotg4, 79); });
     run("capture", test_capture);
+    run("packed-ranks", test_packed_rank_capture);
     run("captured-boundary", test_captured_boundary);
     run("eviction", test_eviction);
     run("pin", test_pin);

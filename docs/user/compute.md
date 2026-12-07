@@ -385,6 +385,10 @@ entry が増えたときは LRU で evict するが、再利用された entry 1
 同一プロンプトの再実行も page 1 個手前の checkpoint から restore する。
 DFlash2 経路でも prefix cache を使う。
 `-DSHELF_ENABLE_KV_TIER=ON` でビルドした場合は、`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` を指定することで、ホットキャッシュから退避した KV ページとハイブリッド状態を L2 RAM / L3 NVMe へオフロードし、VRAM 破棄後も冷復元できる。RotG4 と併用する場合は `:s0` を指定する。既定の `:s16` は FP16 保護領域を持つため、kv-tier との併用は起動時にエラーになる。
+
+`SHELF_GDN_PREFIX_STATE_DTYPE` は prefix cache 作成時に読み込み、ホストに保存する GDN 再帰状態の形式を選ぶ。
+既定の `fp32` は保存時の値をそのまま復元する。`int8` は保存容量と転送量を抑えるが、復元後の出力が変わる場合がある。
+推論中の再帰状態は FP32 で計算し、畳み込み履歴は元の精度で保存する。
 詳細は [../developer/prefix_cache.md](../developer/prefix_cache.md) を参照。
 
 ### Looped Adapter（後付け中間層ループ + LoopCD-Hidden）

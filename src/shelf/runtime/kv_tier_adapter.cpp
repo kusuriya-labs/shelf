@@ -21,15 +21,16 @@ namespace runtime {
 namespace {
 
 constexpr uint32_t kStateBlobMagic = 0x534B5654u;
-constexpr uint32_t kStateBlobVersion = 1u;
 
 struct KvTierStateHeader {
     uint32_t magic = kStateBlobMagic;
-    uint32_t version = kStateBlobVersion;
+    uint32_t version = static_cast<uint32_t>(KvTierStateFormat::Fp32);
     uint32_t ring_length = 0u;
     uint32_t ring_next_position = 0u;
     uint64_t payload_bytes = 0u;
 };
+
+static_assert(sizeof(KvTierStateHeader) == 24);
 
 uint64_t fnv1a_mix(uint64_t hash, uint64_t value) noexcept {
     constexpr uint64_t kPrime = 1099511628211ull;
@@ -429,27 +430,31 @@ Status KvTierAdapter::get_pages_raw(
     if (!key_st.ok()) return key_st;
 
     uint8_t* out_base = static_cast<uint8_t*>(out_packed_pages);
-    std::vector<uint8_t*> out_ptrs(num_pages);
-    std::vector<std::size_t> out_caps(num_pages, page_bytes);
-    std::vector<std::size_t> out_lens(num_pages, 0u);
-    std::vector<uint8_t> out_tiers(num_pages, 0u);
-    LeaseVecGuard guard;
-    guard.leases.assign(num_pages, nullptr);
-    for (std::size_t i = 0u; i < num_pages; ++i) {
-        out_ptrs[i] = out_base + i * page_bytes;
-    }
+    const std::size_t staging_page = (page_bytes + 4095u) & ~std::size_t(4095u);
+    if (staging_page < page_bytes)
+        return Status::invalid_argument("kv-tier page size overflow", __FILE__, __LINE__);
+    const auto budget = std::min(config_.l2_capacity_bytes, config_.staging_pool_bytes);
+    const auto batch = std::min(num_pages, std::max<std::size_t>(1, budget / staging_page));
+    std::vector<uint8_t*> out_ptrs(batch);
+    std::vector<std::size_t> out_caps(batch, page_bytes);
+    std::vector<std::size_t> out_lens(batch);
+    std::vector<uint8_t> out_tiers(batch);
+    for (std::size_t first = 0; first < num_pages; first += batch) {
+        const auto count = std::min(batch, num_pages - first);
+        for (std::size_t i = 0; i < count; ++i)
+            out_ptrs[i] = out_base + (first + i) * page_bytes;
 
-    const int32_t rc = kv_tier_get_pages_batch(
-        handle_, to_c_scope(scope), keys.data()->data(), num_pages,
-        out_ptrs.data(), out_caps.data(), out_lens.data(), out_tiers.data(),
-        0u, guard.leases.data());
-    if (rc != KV_TIER_OK) {
-        return status_from_rc(rc, "kv_tier_get_pages_batch failed", __LINE__);
-    }
-    for (std::size_t i = 0u; i < num_pages; ++i) {
-        if (out_tiers[i] == KV_TIER_NONE || out_lens[i] != page_bytes) {
-            return Status::out_of_range("kv_tier_get_pages_batch incomplete hit",
-                                        __FILE__, __LINE__);
+        LeaseVecGuard guard;
+        guard.leases.resize(count);
+        const int32_t rc = kv_tier_get_pages_batch(
+            handle_, to_c_scope(scope), keys[first].data(), count,
+            out_ptrs.data(), out_caps.data(), out_lens.data(), out_tiers.data(),
+            0u, guard.leases.data());
+        if (rc != KV_TIER_OK)
+            return status_from_rc(rc, "kv_tier_get_pages_batch failed", __LINE__);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (out_tiers[i] == KV_TIER_NONE || out_lens[i] != page_bytes)
+                return Status::out_of_range("kv_tier_get_pages_batch incomplete hit", __FILE__, __LINE__);
         }
     }
     return Status::make_ok();
@@ -462,8 +467,10 @@ Status KvTierAdapter::put_state_raw(
     uint64_t state_tag,
     std::span<const std::byte> state_bytes,
     uint32_t ring_length,
-    uint32_t ring_next_position) {
+    uint32_t ring_next_position,
+    KvTierStateFormat format) {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)format;
     (void)scope;
     (void)tokens;
     (void)state_tag;
@@ -496,7 +503,7 @@ Status KvTierAdapter::put_state_raw(
     if (state_staging_.size() < total_len) state_staging_.resize(total_len);
     KvTierStateHeader hdr{};
     hdr.magic = kStateBlobMagic;
-    hdr.version = kStateBlobVersion;
+    hdr.version = static_cast<uint32_t>(format);
     hdr.ring_length = ring_length;
     hdr.ring_next_position = ring_next_position;
     hdr.payload_bytes = static_cast<uint64_t>(state_bytes.size());
@@ -523,8 +530,10 @@ Status KvTierAdapter::get_state_raw(
     uint64_t state_tag,
     std::span<std::byte> out_state_bytes,
     uint32_t& out_ring_length,
-    uint32_t& out_ring_next_position) {
+    uint32_t& out_ring_next_position,
+    KvTierStateFormat format) {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)format;
     (void)scope;
     (void)tokens;
     (void)state_tag;
@@ -569,7 +578,7 @@ Status KvTierAdapter::get_state_raw(
     }
     KvTierStateHeader hdr{};
     std::memcpy(&hdr, state_staging_.data(), sizeof(hdr));
-    if (hdr.magic != kStateBlobMagic || hdr.version != kStateBlobVersion ||
+    if (hdr.magic != kStateBlobMagic || hdr.version != static_cast<uint32_t>(format) ||
         hdr.payload_bytes != out_state_bytes.size() ||
         got_len != sizeof(hdr) + hdr.payload_bytes) {
         return Status::invalid_state("kv-tier state payload mismatch", __FILE__, __LINE__);
@@ -594,8 +603,10 @@ Status KvTierAdapter::offload_checkpoint(
     std::span<const std::byte> state_bytes,
     uint32_t ring_length,
     uint32_t ring_next_position,
-    hipStream_t stream) {
+    hipStream_t stream,
+    KvTierStateFormat format) {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)format;
     (void)scope;
     (void)tokens;
     (void)state_tag;
@@ -626,7 +637,7 @@ Status KvTierAdapter::offload_checkpoint(
     }
     return put_state_raw(
         scope, tokens.subspan(0u, page_ids.size() * page_tokens_), state_tag,
-        state_bytes, ring_length, ring_next_position);
+        state_bytes, ring_length, ring_next_position, format);
 #endif
 }
 
@@ -641,8 +652,10 @@ Status KvTierAdapter::restore_checkpoint(
     std::span<std::byte> out_state_bytes,
     uint32_t& out_ring_length,
     uint32_t& out_ring_next_position,
-    hipStream_t stream) {
+    hipStream_t stream,
+    KvTierStateFormat format) {
 #if !defined(SHELF_HAS_KV_TIER) || !SHELF_HAS_KV_TIER
+    (void)format;
     (void)scope;
     (void)tokens;
     (void)matched_pages;
@@ -675,7 +688,7 @@ Status KvTierAdapter::restore_checkpoint(
 
     return get_state_raw(
         scope, matched_tokens, state_tag, out_state_bytes,
-        out_ring_length, out_ring_next_position);
+        out_ring_length, out_ring_next_position, format);
 #endif
 }
 

@@ -24,6 +24,7 @@ except ImportError:
     yaml = None
 
 KERNELS = {
+    "src/shelf/runtime/gdn_checkpoint.hip": "gdn_checkpoint_kernel",
     "src/shelf/kernels/fused/hunyuan_dense/decode.hip": "hymt_",
     "src/shelf/kernels/dflash2/feature_concat.hip": "feature_concat_kernel",
     "src/shelf/kernels/dflash2/candidate_selector.hip": "dflash2_candidate_selector_",

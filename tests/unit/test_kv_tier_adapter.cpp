@@ -100,8 +100,8 @@ int main() {
     cfg.l3_dir = test_dir;
     cfg.page_size_bytes = kPageBytes;
     cfg.l1_capacity_bytes = 2u * 1024u * 1024u;
-    cfg.l2_capacity_bytes = 4u * 1024u * 1024u;
-    cfg.staging_pool_bytes = 8u * 1024u * 1024u;
+    cfg.l2_capacity_bytes = 8u * (512u * 1024u + 4096u);
+    cfg.staging_pool_bytes = 256u * 1024u;
     cfg.l3_capacity_bytes = 64ull * 1024ull * 1024ull;
     cfg.l3_slab_size_bytes = 32ull * 1024ull * 1024ull;
     cfg.two_hit_admission = false;
@@ -179,6 +179,38 @@ int main() {
               st.value().l3_hits >= kNumPages + 1u && st.value().l3_bytes_written > 0u &&
               st.value().l3_bytes_read > 0u,
           "stats_and_zero_leases");
+
+    using shelf::runtime::KvTierStateFormat;
+    constexpr std::size_t rows = 1024;
+    constexpr std::size_t width = 128;
+    for (const auto format : {KvTierStateFormat::Fp32, KvTierStateFormat::GdnInt8}) {
+        const bool packed = format == KvTierStateFormat::GdnInt8;
+        const std::size_t bytes = rows * (packed ? width + sizeof(float) : width * sizeof(float));
+        const auto charged = (bytes + 24u + 4095u) & ~std::size_t(4095u);
+        const auto count = cfg.l2_capacity_bytes / charged;
+        std::vector<std::byte> payload(bytes, std::byte{42}), restored(bytes);
+        check(adapter->drain_l2_to_l3().ok(), "reset L2 capacity");
+        for (std::size_t i = 0; i < count; ++i) {
+            tokens.front() = static_cast<uint32_t>(i + (packed ? 1000 : 2000));
+            check(adapter->put_state_raw(scope_a, tokens, kStateTag, payload, 3, 4, format).ok(),
+                  "admit state in budget");
+        }
+        const auto usage = adapter->stats();
+        check(usage.ok() && usage.value().l2_entries == count &&
+              usage.value().l2_bytes_used == count * charged, "L2 charges serialized bytes");
+        check(count == (packed ? 30u : 8u), "GDN checkpoint capacity");
+        tokens.front() += 1u;
+        check(adapter->put_state_raw(scope_a, tokens, kStateTag, payload, 3, 4, format).ok(),
+              "insert beyond capacity");
+        const auto full = adapter->stats();
+        check(full.ok() && usage.ok() && full.value().l2_entries == count &&
+              full.value().l2_evictions == usage.value().l2_evictions + 1u, "evict at capacity");
+        check(adapter->get_state_raw(scope_a, tokens, kStateTag, restored, ring_len, ring_next, format).ok()
+              && restored == payload && ring_len == 3 && ring_next == 4, "state format round trip");
+        const auto wrong = packed ? KvTierStateFormat::Fp32 : KvTierStateFormat::GdnInt8;
+        check(!adapter->get_state_raw(scope_a, tokens, kStateTag, restored, ring_len, ring_next, wrong).ok(),
+              "reject wrong state format of equal size");
+    }
 
     check(adapter->shutdown().ok(), "adapter_shutdown");
     adapter.reset();

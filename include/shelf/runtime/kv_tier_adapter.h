@@ -90,6 +90,8 @@ uint64_t compute_kv_tier_state_tag(
     std::size_t state_bytes, const PrefixStateBindings* bindings = nullptr,
     uint32_t ring_bytes = 0) noexcept;
 
+enum class KvTierStateFormat : uint32_t { Fp32 = 1u, GdnInt8 = 2u };
+
 class KvTierAdapter {
  public:
     static bool is_compiled_in() noexcept;
@@ -139,7 +141,8 @@ class KvTierAdapter {
         uint64_t state_tag,
         std::span<const std::byte> state_bytes,
         uint32_t ring_length,
-        uint32_t ring_next_position);
+        uint32_t ring_next_position,
+        KvTierStateFormat format = KvTierStateFormat::Fp32);
 
     Status get_state_raw(
         KvTierTenantScope scope,
@@ -147,7 +150,8 @@ class KvTierAdapter {
         uint64_t state_tag,
         std::span<std::byte> out_state_bytes,
         uint32_t& out_ring_length,
-        uint32_t& out_ring_next_position);
+        uint32_t& out_ring_next_position,
+        KvTierStateFormat format = KvTierStateFormat::Fp32);
 
     Status offload_checkpoint(
         KvTierTenantScope scope,
@@ -159,7 +163,8 @@ class KvTierAdapter {
         std::span<const std::byte> state_bytes,
         uint32_t ring_length,
         uint32_t ring_next_position,
-        hipStream_t stream);
+        hipStream_t stream,
+        KvTierStateFormat format = KvTierStateFormat::Fp32);
 
     Status restore_checkpoint(
         KvTierTenantScope scope,
@@ -172,7 +177,8 @@ class KvTierAdapter {
         std::span<std::byte> out_state_bytes,
         uint32_t& out_ring_length,
         uint32_t& out_ring_next_position,
-        hipStream_t stream);
+        hipStream_t stream,
+        KvTierStateFormat format = KvTierStateFormat::Fp32);
 
     Result<std::size_t> drain_l2_to_l3();
 

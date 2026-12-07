@@ -275,6 +275,7 @@ class PrefixCache {
     PrefixCache() = default;
 
     struct TierHitRecord {
+        bool exact = false;
         uint64_t entry_id = 0u;
         std::vector<uint32_t> tokens;
         uint32_t matched_pages = 0u;
@@ -347,6 +348,8 @@ class PrefixCache {
     std::shared_ptr<AuxTable> aux_;
     std::shared_ptr<KvTierAdapter> kv_tier_;
     ::shelf::state::ColdPageCodec cold_codec_;
+    uint64_t exact_tier_namespace_ = 0;
+    uint64_t exact_tier_tag_ = 0;
     uint64_t kv_tier_state_tag_ = 0u;
     std::vector<TierHitRecord> tier_hits_;
     uint64_t next_tier_entry_id_ = 1u;

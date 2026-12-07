@@ -64,6 +64,16 @@ KV 以外の running state は `FamilyPrefixState`が管理する。
   GDN conv history / recurrent state + QSA state + PLE conv state + ring である。
   TP でも各 rank の shard をまとめて 1 slot に入る。
 - save は active slot から checkpoint slot への D2H copy、restore は H2D copy である。
+- `SHELF_GDN_PREFIX_STATE_DTYPE=int8` では、各 rank の GDN 再帰状態を GPU 上で
+  value 軸の行ごとに対称量子化する。転送する配列は行ごとの FP32 絶対最大値、続いて
+  行優先の符号付き 8 ビット値（−127～127）である。非有限値は 0 として扱い、全要素が
+  0 の行の絶対最大値は 0 とする。復元は rank の stream 上で FP32 に展開する。
+  圧縮転送用の GPU 作業領域（圧縮後の再帰状態と同じサイズ）は初回転送時に rank ごとに確保して再利用し、イベントで stream 間の順序を保ち、`shutdown` 時に解放する。
+  GPU の一時キャプチャは元の精度で保持する。畳み込み履歴、QSA、PLE、ring は同じ形式で転送する。
+- 単一 rank の kv-tier では FP32 のヘッダーは version 1、INT8 は version 2 である。
+  状態と KV ページの名前空間は保存形式ごとに分ける。INT8 モードでも以前の FP32 エントリを
+  検索し、より長い一致があれば FP32 のまま復元する。L3 から多数の KV ページを読むときは、
+  4 KiB にそろえた各ページがステージング領域と L2 の容量に収まる単位で読み出す。
 - rolling capture は GDN、PLE、QSA の部分ブロック（`partial`）とカウンタを
   ページ境界で GPU 上に退避する。通常の decode と prefill のインライン capture は
   同じ状態を保存する。capture slot 数は `--max-concurrent-requests`（slot 方式では 0）である。

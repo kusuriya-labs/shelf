@@ -6,6 +6,19 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## Qwen4-35B-A3B の GDN prefix チェックポイント
+
+EXL3-INT8 4 bpw、R9700 1 枚、ROCm 10.2。保存した再帰状態の転送量は片方向あたり
+FP32 で 60.000 MiB、INT8 で 15.469 MiB。畳み込み履歴はどちらも 1.406 MiB。
+4,096 トークンの実状態で GPU カーネルを 5 回ウォームアップし、100 回の HIP event 計測で
+pack の中央値は 0.135 ms、unpack は 0.123 ms だった。`rotg4:k4v4:s0` での L2 復元 TTFT 中央値（5 回計測）は
+4,096 トークンで FP32 32.2 ms に対し INT8 22.0 ms、16,384 トークンで FP32 84.7 ms に対し INT8 73.2 ms だった。
+
+英語文書（2,048）、日本語文書（4,096）、Rust（6,144）、C++（8,192）の各境界で保存し、
+同じ後続 128 トークンを入力した。BF16 KV と `rotg4:k4v4:s0` の計 8 条件で、cold prefill と
+FP32 復元の logits は全位置で一致した。INT8 復元の平均 KLD は FP32 復元に対して条件別に
+0.000663～0.036153 nats、Top-1 一致率は 89.84～100%。FP32 保存が既定である。
+
 ## Qwen4-35B-A3B の 3-bit 語彙射影（R9700、単一要求）
 
 R9700 1 枚、ROCm 10.2、Release、HIP Graph 有効。Qwen4-35B-A3B EXL3-INT8 4 bpw と

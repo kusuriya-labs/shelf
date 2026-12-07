@@ -1,12 +1,17 @@
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/executor.h>
 
+#include <shelf/runtime/gdn_checkpoint.h>
+
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace shelf {
@@ -31,15 +36,152 @@ struct HostRankLayout {
 
 struct HostLayout {
     std::vector<HostRankLayout> ranks;
+    bool packed = false;
     std::size_t ring = 0u;
     std::size_t ring_bytes = 0u;
     std::size_t slot_bytes = 0u;
+};
+
+class GdnStagingBuffer {
+ public:
+    GdnStagingBuffer() = default;
+    ~GdnStagingBuffer() { (void)shutdown(); }
+    GdnStagingBuffer(const GdnStagingBuffer&) = delete;
+    GdnStagingBuffer& operator=(const GdnStagingBuffer&) = delete;
+    GdnStagingBuffer(GdnStagingBuffer&& other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)),
+          bytes_(std::exchange(other.bytes_, 0u)),
+          ready_(std::exchange(other.ready_, nullptr)),
+          ready_recorded_(std::exchange(other.ready_recorded_, false)),
+          device_(std::exchange(other.device_, -1)) {}
+    GdnStagingBuffer& operator=(GdnStagingBuffer&& other) noexcept {
+        if (this != &other) {
+            (void)shutdown();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            bytes_ = std::exchange(other.bytes_, 0u);
+            ready_ = std::exchange(other.ready_, nullptr);
+            ready_recorded_ = std::exchange(other.ready_recorded_, false);
+            device_ = std::exchange(other.device_, -1);
+        }
+        return *this;
+    }
+
+    Status acquire(std::size_t required_bytes, hipStream_t stream) {
+        if (required_bytes == 0u) return Status::make_ok();
+        if (ptr_ != nullptr && bytes_ >= required_bytes) {
+            if (ready_recorded_ && ready_ != nullptr) {
+                const hipError_t wait_err = hipStreamWaitEvent(stream, ready_, 0u);
+                if (wait_err != hipSuccess) {
+                    return Status::hip_error("GDN staging wait", hipGetErrorString(wait_err),
+                                             __FILE__, __LINE__);
+                }
+            }
+            return Status::make_ok();
+        }
+        if (ptr_ != nullptr) {
+            Status st = shutdown();
+            if (!st.ok()) return st;
+        }
+        int dev = -1;
+        hipError_t err = hipGetDevice(&dev);
+        if (err != hipSuccess) {
+            return Status::hip_error("GDN staging device", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        void* ptr = nullptr;
+        err = hipMalloc(&ptr, required_bytes);
+        if (err != hipSuccess || ptr == nullptr) {
+            return Status::hip_error("GDN staging alloc", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        hipEvent_t ev = nullptr;
+        err = hipEventCreateWithFlags(&ev, hipEventDisableTiming);
+        if (err != hipSuccess) {
+            (void)hipFree(ptr);
+            return Status::hip_error("GDN staging event", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        ptr_ = ptr;
+        bytes_ = required_bytes;
+        ready_ = ev;
+        ready_recorded_ = false;
+        device_ = dev;
+        return Status::make_ok();
+    }
+
+    Status mark_used(hipStream_t stream) noexcept {
+        if (ready_ == nullptr) return Status::make_ok();
+        const hipError_t err = hipEventRecord(ready_, stream);
+        if (err != hipSuccess) {
+            const hipError_t sync = hipStreamSynchronize(stream);
+            ready_recorded_ = false;
+            if (sync != hipSuccess) {
+                return Status::hip_error("GDN staging sync", hipGetErrorString(sync),
+                                         __FILE__, __LINE__);
+            }
+            return Status::hip_error("GDN staging record", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        ready_recorded_ = true;
+        return Status::make_ok();
+    }
+
+    Status shutdown() noexcept {
+        if (ptr_ == nullptr && ready_ == nullptr) return Status::make_ok();
+        Status first_error = Status::make_ok();
+        std::optional<gpu::ScopedDevice> scope;
+        if (device_ >= 0) {
+            auto created = gpu::ScopedDevice::create(device_);
+            if (created.ok()) {
+                scope.emplace(created.release());
+            } else if (first_error.ok()) {
+                first_error = created.status();
+            }
+        }
+        if (ready_ != nullptr) {
+            if (ready_recorded_) {
+                const hipError_t sync = hipEventSynchronize(ready_);
+                if (sync != hipSuccess && first_error.ok()) {
+                    first_error = Status::hip_error("GDN staging wait shutdown",
+                                                    hipGetErrorString(sync), __FILE__, __LINE__);
+                }
+            }
+            const hipError_t err = hipEventDestroy(ready_);
+            ready_ = nullptr;
+            ready_recorded_ = false;
+            if (err != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("GDN staging event destroy",
+                                                hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        if (ptr_ != nullptr) {
+            const hipError_t err = hipFree(ptr_);
+            ptr_ = nullptr;
+            bytes_ = 0u;
+            if (err != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("GDN staging free",
+                                                hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        device_ = -1;
+        return first_error;
+    }
+
+    void* data() const noexcept { return ptr_; }
+
+ private:
+    void* ptr_ = nullptr;
+    std::size_t bytes_ = 0u;
+    hipEvent_t ready_ = nullptr;
+    bool ready_recorded_ = false;
+    int device_ = -1;
 };
 
 struct PrefixRank {
     ::shelf::state::StatePoolSet owned_active;
     ::shelf::state::StatePoolSet* borrowed_active = nullptr;
     ::shelf::state::StatePoolSet capture;
+    GdnStagingBuffer gdn_staging;
     hipStream_t stream = nullptr;
     int device = -1;
 
@@ -53,14 +195,29 @@ struct PrefixRank {
 };
 
 HostLayout make_host_layout(const std::vector<PrefixRank>& ranks,
-                            std::size_t ring_bytes) {
+                            std::size_t ring_bytes, bool packed) {
     HostLayout layout;
     layout.ranks.resize(ranks.size());
     std::size_t offset = 0u;
     for (std::size_t r = 0; r < ranks.size(); ++r) {
         layout.ranks[r].offset = offset;
         layout.ranks[r].bundle_template = ranks[r].active_pools().make_checkpoint_layout(nullptr);
-        offset += align_host(layout.ranks[r].bundle_template.total_bytes);
+        auto& bundle = layout.ranks[r].bundle_template;
+        if (packed) {
+            bundle.total_bytes = 0;
+            for (auto& entry : bundle.entries) {
+                entry.offset = bundle.total_bytes;
+                if (entry.state_id == state::kStateIdGdn) {
+                    const auto* pool = ranks[r].active_pools().find(entry.state_id);
+                    const auto& view = *static_cast<const state::GdnStatePoolDeviceView*>(pool->device_view_ptr());
+                    entry.bytes = align_host(view.conv_slot_stride * sizeof(bf16_t)) +
+                                  align_host(gdn_checkpoint_packed_bytes(view));
+                    layout.packed = true;
+                }
+                bundle.total_bytes += align_host(entry.bytes);
+            }
+        }
+        offset += align_host(bundle.total_bytes);
     }
     layout.ring = offset;
     offset += align_host(ring_bytes);
@@ -242,6 +399,10 @@ class FamilyPrefixState {
         const PrefixStateBindings& bindings,
         const std::vector<PrefixCacheRankContext>& extra_ranks,
         const PrefixCacheConfig& config) {
+        const char* dtype = std::getenv("SHELF_GDN_PREFIX_STATE_DTYPE");
+        const std::string_view format = (dtype != nullptr && dtype[0] != '\0') ? dtype : "fp32";
+        if (format != "fp32" && format != "int8")
+            return Status::invalid_argument("SHELF_GDN_PREFIX_STATE_DTYPE requires fp32 or int8", __FILE__, __LINE__);
         auto state = std::unique_ptr<FamilyPrefixState>(new FamilyPrefixState());
         state->checkpoints_ = config.checkpoints;
         state->capture_slots_ = config.capture_slots;
@@ -266,7 +427,9 @@ class FamilyPrefixState {
             if (!rank.ok()) return rank.status();
             state->ranks_.push_back(rank.release());
         }
-        state->layout_ = make_host_layout(state->ranks_, config.spec_ring_bytes);
+        state->exact_layout_ = make_host_layout(state->ranks_, config.spec_ring_bytes, false);
+        state->layout_ = format == "int8"
+            ? make_host_layout(state->ranks_, config.spec_ring_bytes, true) : state->exact_layout_;
         const Status allocate_st =
             state->host_.allocate(state->layout_.slot_bytes * config.checkpoints);
         if (!allocate_st.ok()) return allocate_st;
@@ -283,10 +446,15 @@ class FamilyPrefixState {
     }
 
     Status shutdown() noexcept {
-        Status first_error = host_.shutdown();
+        Status first_error = Status::make_ok();
+        for (auto& rank : ranks_) {
+            const Status st = rank.gdn_staging.shutdown();
+            if (!st.ok() && first_error.ok()) first_error = st;
+        }
+        const Status host_st = host_.shutdown();
+        if (!host_st.ok() && first_error.ok()) first_error = host_st;
         ranks_.clear();
-        if (!first_error.ok()) return first_error;
-        return Status::make_ok();
+        return first_error;
     }
 
     Result<uint32_t> acquire_capture_slot() {
@@ -357,66 +525,31 @@ class FamilyPrefixState {
 
     Status save_active(uint32_t check_slot, const PrefixSequenceSetAdapter& seqs,
                        uint32_t boundary, hipStream_t stream) {
-        std::byte* base = host_slot(check_slot);
-        if (base == nullptr) {
-            return Status::invalid_argument("prefix checkpoint slot out of range",
-                                            __FILE__, __LINE__);
-        }
-        for (uint32_t r = 0; r < ranks_.size(); ++r) {
-            PrefixRank& rank = ranks_[r];
-            hipStream_t use = stream;
-            std::optional<gpu::ScopedDevice> scope;
-            if (rank.device >= 0) {
-                auto created = gpu::ScopedDevice::create(rank.device);
-                if (!created.ok()) return created.status();
-                scope.emplace(created.release());
-                use = rank.stream;
-            }
-            ::shelf::state::CheckpointBundle bundle = layout_.ranks[r].bundle_template;
-            bundle.base = base + layout_.ranks[r].offset;
-            Status st = rank.active_pools().capture_all_checkpoints_at_boundary(
-                seqs.state_slot(r), &rank.active_pools(), seqs.state_slot(r), boundary, bundle, use);
-            if (!st.ok()) return st;
-        }
-        return Status::make_ok();
+        return transfer(seqs, boundary, stream, layout_, host_slot(check_slot), hipMemcpyDeviceToHost);
     }
 
     Status copy_capture(uint32_t check_slot, uint32_t capture_slot,
                         const PrefixSequenceSetAdapter& seqs, uint32_t boundary, hipStream_t stream) {
-        std::byte* base = host_slot(check_slot);
-        if (base == nullptr) {
-            return Status::invalid_argument("prefix checkpoint slot out of range",
-                                            __FILE__, __LINE__);
-        }
-        for (uint32_t r = 0; r < ranks_.size(); ++r) {
-            PrefixRank& rank = ranks_[r];
-            hipStream_t use = stream;
-            std::optional<gpu::ScopedDevice> scope;
-            if (rank.device >= 0) {
-                auto created = gpu::ScopedDevice::create(rank.device);
-                if (!created.ok()) return created.status();
-                scope.emplace(created.release());
-                use = rank.stream;
-            }
-            if (rank.capture.empty()) {
-                return Status::invalid_state("prefix capture pool missing", __FILE__, __LINE__);
-            }
-            ::shelf::state::CheckpointBundle bundle = layout_.ranks[r].bundle_template;
-            bundle.base = base + layout_.ranks[r].offset;
-            Status st = rank.capture.capture_all_checkpoints_at_boundary(
-                capture_slot, &rank.active_pools(), seqs.state_slot(r), boundary, bundle, use);
-            if (!st.ok()) return st;
-        }
-        return Status::make_ok();
+        return transfer(seqs, boundary, stream, layout_, host_slot(check_slot), hipMemcpyDeviceToHost, capture_slot);
     }
 
     Status restore_active(uint32_t check_slot, const PrefixSequenceSetAdapter& seqs,
-                          uint32_t boundary, hipStream_t stream) {
-        const std::byte* base = host_slot(check_slot);
-        if (base == nullptr) {
+                          uint32_t boundary, hipStream_t stream, std::byte* exact = nullptr) {
+        std::byte* slot_ptr = host_slot(check_slot);
+        if (slot_ptr == nullptr) {
             return Status::invalid_argument("prefix checkpoint slot out of range",
                                             __FILE__, __LINE__);
         }
+        if (exact && layout_.ring_bytes)
+            std::memcpy(slot_ptr + layout_.ring, exact + exact_layout_.ring, layout_.ring_bytes);
+        return transfer(seqs, boundary, stream, exact ? exact_layout_ : layout_,
+                        exact ? exact : slot_ptr, hipMemcpyHostToDevice);
+    }
+
+    Status transfer(const PrefixSequenceSetAdapter& seqs, uint32_t boundary, hipStream_t stream,
+                    const HostLayout& layout, std::byte* base, hipMemcpyKind direction,
+                    std::optional<uint32_t> capture_slot = {}) {
+        if (!base) return Status::invalid_argument("invalid prefix checkpoint", __FILE__, __LINE__);
         for (uint32_t r = 0; r < ranks_.size(); ++r) {
             PrefixRank& rank = ranks_[r];
             hipStream_t use = stream;
@@ -427,11 +560,35 @@ class FamilyPrefixState {
                 scope.emplace(created.release());
                 use = rank.stream;
             }
-            ::shelf::state::CheckpointBundle bundle = layout_.ranks[r].bundle_template;
-            bundle.base = const_cast<std::byte*>(base) + layout_.ranks[r].offset;
-            Status st = rank.active_pools().restore_all_checkpoints_at_boundary(
-                seqs.state_slot(r), boundary, bundle, use);
-            if (!st.ok()) return st;
+            if (capture_slot && rank.capture.empty()) {
+                return Status::invalid_state("prefix capture pool missing", __FILE__, __LINE__);
+            }
+            const uint32_t active_slot = seqs.state_slot(r);
+            const uint32_t slot = capture_slot.value_or(active_slot);
+            auto& pools = capture_slot ? rank.capture : rank.active_pools();
+            const auto& shard = layout.ranks[r];
+            for (const auto& entry : shard.bundle_template.entries) {
+                auto* pool = pools.find(entry.state_id);
+                if (!pool) return Status::invalid_state("prefix checkpoint pool missing", __FILE__, __LINE__);
+                auto* slice = base + shard.offset + entry.offset;
+                Status st = Status::make_ok();
+                if (layout.packed && entry.state_id == state::kStateIdGdn) {
+                    const auto& view = *static_cast<const state::GdnStatePoolDeviceView*>(pool->device_view_ptr());
+                    const auto packed_bytes = gdn_checkpoint_packed_bytes(view);
+                    st = rank.gdn_staging.acquire(packed_bytes, use);
+                    if (st.ok()) {
+                        st = transfer_gdn_checkpoint(view, slot, slice, direction, use, rank.gdn_staging.data());
+                        const Status mark_st = rank.gdn_staging.mark_used(use);
+                        if (st.ok() && !mark_st.ok()) st = mark_st;
+                    }
+                } else if (direction == hipMemcpyDeviceToHost) {
+                    st = pool->capture_checkpoint_at_boundary(slot, rank.active_pools().find(entry.state_id),
+                                                              active_slot, boundary, slice, use);
+                } else {
+                    st = pool->restore_checkpoint_at_boundary(slot, boundary, slice, use);
+                }
+                if (!st.ok()) return st;
+            }
         }
         return Status::make_ok();
     }
@@ -526,7 +683,10 @@ class FamilyPrefixState {
         return std::span<std::byte>(ptr, layout_.slot_bytes);
     }
 
-    std::size_t slot_bytes() const noexcept { return layout_.slot_bytes; }
+    KvTierStateFormat tier_format() const noexcept {
+        return layout_.packed ? KvTierStateFormat::GdnInt8 : KvTierStateFormat::Fp32;
+    }
+    std::size_t exact_slot_bytes() const noexcept { return exact_layout_.slot_bytes; }
 
     uint32_t capture_slots() const noexcept { return capture_slots_; }
 
@@ -571,6 +731,7 @@ class FamilyPrefixState {
 
     std::vector<PrefixRank> ranks_;
     HostLayout layout_;
+    HostLayout exact_layout_;
     HostCheckpointBlock host_;
     uint32_t checkpoints_ = 0;
     uint32_t capture_slots_ = 0;
@@ -718,12 +879,21 @@ Result<PrefixCache> PrefixCache::create(
                 "kv-tier offload only supports single-rank PrefixCache",
                 __FILE__, __LINE__);
         }
-        cache.kv_tier_state_tag_ = compute_kv_tier_state_tag(
-            active_kv_pool, cache.state_->slot_bytes(), &bindings, config.spec_ring_bytes);
+        cache.exact_tier_tag_ = compute_kv_tier_state_tag(
+            active_kv_pool, cache.state_->exact_slot_bytes(), &bindings, config.spec_ring_bytes);
+        cache.kv_tier_state_tag_ = cache.exact_tier_tag_;
         auto ns = kv_tier_model_namespace(config.kv_tier_shared_namespace, cache.kv_tier_state_tag_,
                                           bindings.execution_tag, config.model_dir,
                                           config.loop_adapter, config.draft_model_dir);
         if (!ns.ok()) return ns.status();
+        cache.exact_tier_namespace_ = ns.value();
+        if (cache.state_->tier_format() == KvTierStateFormat::GdnInt8) {
+            cache.kv_tier_state_tag_ ^= 0x47444e494e543802ull;
+            ns = kv_tier_model_namespace(config.kv_tier_shared_namespace, cache.kv_tier_state_tag_,
+                                         bindings.execution_tag, config.model_dir,
+                                         config.loop_adapter, config.draft_model_dir);
+            if (!ns.ok()) return ns.status();
+        }
         cache.config_.kv_tier_shared_namespace = ns.value();
         auto codec_res = ::shelf::state::ColdPageCodec::create(64u);
         if (!codec_res.ok()) return codec_res.status();
@@ -839,6 +1009,17 @@ PrefixHit PrefixCache::lookup(const std::vector<uint32_t>& tokens,
             config_.kv_tier_tenant_id, config_.kv_tier_shared_namespace};
         auto tier_res = kv_tier_->lookup_prefix(
             scope, tokens, kv_tier_state_tag_, max_position);
+        bool exact = false;
+        if (state_->tier_format() == KvTierStateFormat::GdnInt8 && (!tier_res.ok() || !tier_res.value().has_state_hit ||
+            tier_res.value().matched_chunks < std::min<std::size_t>(max_position, tokens.size()) / page_tokens_)) {
+            auto legacy = kv_tier_->lookup_prefix({scope.tenant_id, exact_tier_namespace_},
+                                                  tokens, exact_tier_tag_, max_position);
+            if (legacy.ok() && legacy.value().has_state_hit && (!tier_res.ok() ||
+                !tier_res.value().has_state_hit || legacy.value().matched_chunks > tier_res.value().matched_chunks)) {
+                tier_res = std::move(legacy);
+                exact = true;
+            }
+        }
         if (tier_res.ok()) {
             const KvTierPrefixHit& th = tier_res.value();
             const uint32_t tier_pos =
@@ -853,6 +1034,7 @@ PrefixHit PrefixCache::lookup(const std::vector<uint32_t>& tokens,
                 }
                 TierHitRecord rec;
                 rec.entry_id = tier_id;
+                rec.exact = exact;
                 rec.tokens.assign(tokens.begin(), tokens.begin() + tier_pos);
                 rec.matched_pages = static_cast<uint32_t>(th.matched_chunks);
                 rec.state_position = tier_pos;
@@ -1313,7 +1495,7 @@ Status PrefixCache::offload_to_tier(
     const Status st = kv_tier_->offload_checkpoint(
         scope, tok_span, kv_tier_state_tag_, *seq.kv_pool(), page_ids, cold_codec_,
         state_->tier_slot_bytes(check_slot, boundary), state_->ring_length(check_slot),
-        state_->ring_next(check_slot), stream);
+        state_->ring_next(check_slot), stream, state_->tier_format());
     if (!st.ok()) {
         // fail-open: L3 側の障害でホット側の保存済み推論を失敗扱いにしない。
         std::fprintf(stderr, "[prefix_cache] warning: kv-tier offload failed (continuing): %s\n",
@@ -1365,24 +1547,32 @@ Status PrefixCache::restore_from_tier(
         return checkpoint.status();
     }
     const uint32_t check_slot = checkpoint.value();
-    const KvTierTenantScope scope{
-        config_.kv_tier_tenant_id, config_.kv_tier_shared_namespace};
+    const KvTierTenantScope scope{config_.kv_tier_tenant_id,
+        rec.exact ? exact_tier_namespace_ : config_.kv_tier_shared_namespace};
+    HostCheckpointBlock legacy;
+    auto bytes = state_->host_slot_bytes_mut(check_slot);
     uint32_t ring_len = 0u;
     uint32_t ring_next = 0u;
-    Status st = kv_tier_->restore_checkpoint(
-        scope, rec.tokens, rec.matched_pages, kv_tier_state_tag_, kv_pool,
-        dst_pages, cold_codec_, state_->host_slot_bytes_mut(check_slot),
-        ring_len, ring_next, stream);
+    Status st = Status::make_ok();
+    if (rec.exact) {
+        st = legacy.allocate(state_->exact_slot_bytes());
+        bytes = {legacy.data(), legacy.bytes()};
+    }
+    if (st.ok()) st = kv_tier_->restore_checkpoint(
+        scope, rec.tokens, rec.matched_pages, rec.exact ? exact_tier_tag_ : kv_tier_state_tag_, kv_pool,
+        dst_pages, cold_codec_, bytes, ring_len, ring_next, stream,
+        rec.exact ? KvTierStateFormat::Fp32 : state_->tier_format());
     if (!st.ok()) {
         state_->release_checkpoint_slot(check_slot);
         (void)kv_pool.release_many(dst_pages);
         return st;
     }
-    st = state_->restore_active(check_slot, seqs, rec.state_position, stream);
+    st = state_->restore_active(check_slot, seqs, rec.state_position, stream, legacy.data());
     if (st.ok() && ring != nullptr && ring->valid()) {
         st = state_->load_ring_from_slot(check_slot, ring_len, ring_next, ring, stream);
     }
     const hipError_t sync_err = hipStreamSynchronize(stream);
+    const Status legacy_st = legacy.shutdown();
     state_->release_checkpoint_slot(check_slot);
     if (!st.ok()) {
         (void)kv_pool.release_many(dst_pages);
@@ -1392,6 +1582,10 @@ Status PrefixCache::restore_from_tier(
         (void)kv_pool.release_many(dst_pages);
         return Status::hip_error("kv-tier state restore sync",
                                  hipGetErrorString(sync_err), __FILE__, __LINE__);
+    }
+    if (!legacy_st.ok()) {
+        (void)kv_pool.release_many(dst_pages);
+        return legacy_st;
     }
     const std::size_t old_blocks = dst.block_table.size();
     std::vector<uint8_t> owned(dst_pages.size(), 1u);
