@@ -192,6 +192,8 @@ def create_q_strategy(
     matched = set()
     for key, target in targets.items():
         projection = key.rsplit(".", 1)[-1].removesuffix("_proj")
+        if "attn_kvo" in projection_bpw and key.endswith((".self_attn.k_proj", ".self_attn.v_proj", ".self_attn.o_proj")):
+            projection = "attn_kvo"
         if projection in projection_bpw:
             target.target_bpw = projection_bpw[projection]
             matched.add(projection)

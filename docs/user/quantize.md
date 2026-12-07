@@ -92,6 +92,9 @@ python tools/quantize/shelf_quantize.py quantize-qwen4-hc --model /path/to/qwen4
 主な線形層を交互幅で量子化するには `--bpw 2.5`、`--bpw 3.5`、`--bpw 4.5` のいずれかを指定する。例えば 3.5 bpw のタイルには 3 ビットと 4 ビットのシンボルが各 128 個入る。出力ヘッドや量子化対象外の重みを含む配布ファイル全体の平均は異なる。
 
 - `--projection-bpw gate=3 --projection-bpw up=3 --projection-bpw down=4.5` は対応する射影のレートを上書きする。
+- Qwen4 の主幹を 4 bpw、全 Attention 層の `self_attn.{k_proj,v_proj,o_proj}` を 6 bpw にするには `--bpw 4 --projection-bpw attn_kvo=6` を指定する。出力ヘッド・Vision・MTP には各部の設定を使う。
+- 既定の校正データは同梱のウェブ文書、コード、多言語文書、技術文書、百科事典、物語から指定行数・列数を切り出す。Qwen4 の MoE は各 expert に割り当てたトークンで down 射影を校正する。有効行数が 1,024 未満のときは、不足する行数に応じて同じ層の全 expert の平均 Gram 行列を加える。
+- Hessian の対角減衰係数は `--sigma-reg 0.025` が既定で、`0.01` も指定できる。Cholesky 分解に失敗した場合は対角減衰を増やして再試行する。
 - `--rowblk-mixed` は半ビット指定の dense 射影を 128 出力行ずつに分ける。入力方向の標本で上下の整数レートの再構成誤差を比較し、改善量の大きい順に上位 4 分の 1 を高レート、同数の下位ブロックを低レートにする。残りは指定レートを使う。
 - `--expert-heat heat.json` は、例えば `model.layers.0.mlp.experts.3` のような各 expert の完全名をキー、観測回数を値とした JSON オブジェクトを読み込む。頻度ファイルを持たないときは `--heat-alloc` を指定すると、校正時にルーターが選んだ回数を使う。各層・射影で頻度順にビットを配分する。基準が 3.5 bpw のときは低頻度側を 3 bpw、高頻度側を 4 bpw とし、expert 数が奇数なら中央は 3.5 bpw とする。
 

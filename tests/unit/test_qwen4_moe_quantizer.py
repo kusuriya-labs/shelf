@@ -303,8 +303,149 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             self.assertGreater(len(mtp_model.modules), 0)
             vis_model = self.Model.from_config(config, component='vision')
             self.assertGreater(len(vis_model.modules), 0)
+            from exllamav3.conversion.allocation import create_q_strategy
+            self.assertFalse(model.calibration_all_experts)
+            base, _ = create_q_strategy(model, mtp_model, config, 4, 6, 4, False, vis_model, 6)
+            mixed, _ = create_q_strategy(model, mtp_model, config, 4, 6, 4, False, vis_model, 6,
+                                         projection_bpw={"attn_kvo": 6})
+            changed = {key for key in base if mixed[key] != base[key]}
+            self.assertEqual(changed, {f"model.language_model.layers.3.self_attn.{p}_proj" for p in "kvo"})
+            self.assertTrue(all(mixed[key] == 6 for key in changed))
             tok = self.Tokenizer.from_config(config)
             self.assertEqual(tok.eos_token_id, 248044)
+
+    def test_routed_capture_and_sparse_down_pool(self):
+        from exllamav3.modules.block_sparse_mlp import BlockSparseMLP
+        from exllamav3.modules.block_sparse_mlp_routing import pool_sparse_down_hessians
+        from exllamav3.modules.linear import Linear
+
+        class Projection:
+            capture_H = Linear.capture_H
+            init_H_data = Linear.init_H_data
+            device = torch.device("cpu")
+            in_features = 2
+
+            def __init__(self, key):
+                self.qmap = self.key = key
+
+            def forward(self, x, params):
+                if "capture" in params:
+                    self.capture_H(x, params)
+                return x.float().clone()
+
+        selected = torch.tensor([[0], [1], [0], [0], [0]])
+        downs = [Projection(f"down{i}") for i in range(3)]
+        up = Projection("input")
+        mlp = types.SimpleNamespace(
+            alt_residual_channel=False, hidden_size=2, expert_size=2,
+            router_pre_norm=None, routing_gate=True, routed_pre_norm=None, latent_in=None,
+            routing_fn=lambda *args: (selected, torch.ones_like(selected, dtype=torch.float32)),
+            routing_cfg=None, routing_device=None, intermediate_size=2, num_local_experts=3,
+            num_experts=3, routed_down_calibration=True, ups=[up]*3, downs=downs,
+            gated=False, gateless_act=lambda x: x, latent_out=None, tp_reduce=False,
+            routed_post_norm=None, shared_experts=None,
+        )
+        x = torch.tensor([[1., 0.], [0., 3.], [2., 0.], [1., 1.], [1., 2.]])
+        expected = x.T @ x
+        hot = x[selected.flatten() == 0]
+        cold = x[1:2]
+        for _ in range(2):
+            cap = {}
+            with mock.patch("exllamav3.modules.linear.ext.count_inf_nan"):
+                BlockSparseMLP.forward(mlp, x.half(), {"capture": cap})
+            torch.testing.assert_close(cap["input"]["H"], expected)
+            self.assertEqual((cap["down0"]["count"], cap["down1"]["count"]), (4, 1))
+            self.assertNotIn("down2", cap)
+            pool_sparse_down_hessians(downs, cap, min_rows=4)
+            for d, gram in zip(downs, (hot.T @ hot, cold.T @ cold + 3 * expected / 5, 4 * expected / 5)):
+                torch.testing.assert_close(cap[d.key]["H"], gram)
+                self.assertEqual(cap[d.key]["count"], 4)
+                self.assertTrue(torch.isfinite(cap[d.key]["H"]).all())
+
+        merged = {}
+        for part in (x[:2], x[2:]):
+            cap = {}
+            sub_sel = selected[:2] if len(part) == 2 else selected[2:]
+            mlp.routing_fn = lambda *args, s=sub_sel: (s, torch.ones_like(s, dtype=torch.float32))
+            with mock.patch("exllamav3.modules.linear.ext.count_inf_nan"):
+                BlockSparseMLP.forward(mlp, part.half(), {"capture": cap})
+            for qmap, hd in cap.items():
+                if qmap not in merged:
+                    merged[qmap] = hd
+                else:
+                    merged[qmap]["H"] += hd["H"]
+                    merged[qmap]["count"] += hd["count"]
+        pool_sparse_down_hessians(downs, merged, min_rows=4)
+        for d, gram in zip(downs, (hot.T @ hot, cold.T @ cold + 3 * expected / 5, 4 * expected / 5)):
+            torch.testing.assert_close(merged[d.key]["H"], gram)
+            self.assertEqual(merged[d.key]["count"], 4)
+
+    def test_cholesky_damping_retry(self):
+        from exllamav3.modules.quant.exl3_lib.quantize import damped_cholesky
+
+        original = torch.tensor([[1., 1.02], [1.02, 1.]])
+        for sigma in (0.01, 0.025):
+            gram = original + torch.eye(2) * sigma
+            factor = damped_cholesky(gram, {"sigma_reg": sigma}, None)
+            torch.testing.assert_close(factor @ factor.T, original + torch.eye(2) * 0.025)
+
+        harder = torch.tensor([[1., 1.04], [1.04, 1.]])
+        gram = harder + torch.eye(2) * 0.025
+        factor = damped_cholesky(gram, {"sigma_reg": 0.025}, None)
+        torch.testing.assert_close(factor @ factor.T, harder + torch.eye(2) * 0.05)
+
+        unrecoverable = torch.tensor([[1., 100.], [100., 1.]])
+        with self.assertRaises(torch.linalg.LinAlgError):
+            damped_cholesky(unrecoverable + torch.eye(2) * 0.025, {"sigma_reg": 0.025}, None)
+
+    def test_bundled_calibration_uses_only_text(self):
+        from exllamav3.conversion.calibration_data import get_default_calibration, split_art
+
+        def encode(text, **kwargs):
+            return torch.tensor([[ord(c) for c in text[:1000]]], dtype=torch.long)
+
+        tokenizer = types.SimpleNamespace(encode=encode)
+        with self.assertRaises(ValueError):
+            split_art([], 1, 4, tokenizer)
+        with mock.patch.object(torch, "randint", side_effect=AssertionError("random token")):
+            for rows in (1, 7, 135):
+                args = {"cal_rows": rows, "cal_cols": 17}
+                a = torch.cat(get_default_calibration(args, tokenizer))
+                b = torch.cat(get_default_calibration(args, tokenizer))
+                self.assertEqual(a.shape, (rows, 17))
+                torch.testing.assert_close(a, b)
+
+    def test_cli_forwards_attn_kvo_and_sigma_reg(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('shelf_quantize_kvo_cli', QUANT_ROOT / 'shelf_quantize.py')
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_dir, work_dir, out_dir = root / 'm', root / 'w', root / 'o'
+            for d in (model_dir, work_dir, out_dir):
+                d.mkdir()
+            recorded = []
+            with mock.patch.object(cli, 'resolve_backend', return_value='rocm'), \
+                 mock.patch.object(cli, 'verify_extension', return_value={'ok': True}), \
+                 mock.patch.object(cli, 'normalize_gdn_weights'), \
+                 mock.patch.object(cli, 'quantize_embed_dir'), \
+                 mock.patch.object(cli, 'has_qwen4_hc_tensors', return_value=False), \
+                 mock.patch.object(cli, 'run', side_effect=lambda *a, **kw: recorded.append([str(x) for x in a])), \
+                 mock.patch.object(sys, 'argv', [
+                     'shelf_quantize.py', 'convert',
+                     '--model', str(model_dir), '--work', str(work_dir), '--output', str(out_dir),
+                     '--bpw', '4', '--projection-bpw', 'attn_kvo=6',
+                 ]):
+                cli.main()
+            cmd = recorded[0]
+            self.assertIn('--projection-bpw', cmd)
+            self.assertEqual(json.loads(cmd[cmd.index('--projection-bpw') + 1]), {'attn_kvo': 6.0})
+            self.assertIn('--sigma-reg', cmd)
+            self.assertEqual(cmd[cmd.index('--sigma-reg') + 1], '0.025')
+            report = json.loads((out_dir / 'quantize_report.json').read_text())
+            self.assertEqual(report['sigma_reg'], 0.025)
+            self.assertEqual(report['projection_bpw'], {'attn_kvo': 6.0})
 
     def test_single_calibration_row_visits_every_expert(self):
         from exllamav3.modules.block_sparse_mlp_routing import routing_std, routing_dots

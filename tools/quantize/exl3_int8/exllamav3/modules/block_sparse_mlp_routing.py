@@ -71,6 +71,30 @@ class RoutingCFG:
     e_score_bias_vl: torch.Tensor | None = None   # DeepSeek-V4 vision: selection bias for image rows
     expert_map: torch.Tensor | None = None       # original expert ID -> storage slot
 
+def pool_sparse_down_hessians(downs, capture, min_rows=1024):
+    downs = [down for down in downs if down.qmap and down.device is not None]
+    sparse = [down for down in downs if capture.get(down.qmap, {}).get("count", 0) < min_rows]
+    if not sparse:
+        return
+    width = downs[0].in_features
+    pooled = torch.zeros((width, width), dtype=torch.float32, device=downs[0].device)
+    total = 0
+    for down in downs:
+        data = capture.get(down.qmap)
+        if data and data["count"]:
+            pooled.add_(data["H"])
+            total += data["count"]
+    if total:
+        pooled.div_(total)
+    for down in sparse:
+        if down.qmap not in capture:
+            capture[down.qmap] = down.init_H_data(True)
+        data = capture[down.qmap]
+        if total:
+            data["H"].add_(pooled, alpha=min_rows - data["count"])
+            data["count"] = min_rows
+
+
 def routing_std(bsz, cfg, y, params):
     if bsz == 1 and not params.get("activate_all_experts"):
         if cfg.gate_tensor_t is None:

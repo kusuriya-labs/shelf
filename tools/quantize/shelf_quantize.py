@@ -142,7 +142,7 @@ def convert(args):
     for rule in args.projection_bpw:
         name, value = rule.split("=", 1)
         rate = float(value)
-        if name not in ("gate", "up", "down") or name in projections or rate not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
+        if name not in ("gate", "up", "down", "attn_kvo") or name in projections or rate not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
             raise ValueError(f"射影レートの指定が不正です: {rule}")
         projections[name] = rate
     if projections:
@@ -158,7 +158,9 @@ def convert(args):
         if args.bpw not in (2.5, 3.5, 4.5) and not any(v in (2.5, 3.5, 4.5) for v in projections.values()):
             raise ValueError("行ブロック配分には半ビットの目標レートを指定してください")
         cmd.append("--rowblk-mixed")
-    for option, value in [('-cd', args.calibration), ('-cr', args.cal_rows), ('-cc', args.cal_cols)]:
+    sigma_reg = getattr(args, "sigma_reg", 0.025)
+    for option, value in [('-cd', args.calibration), ('-cr', args.cal_rows), ('-cc', args.cal_cols),
+                          ('--sigma-reg', sigma_reg)]:
         if value is not None:
             cmd.extend([option, value])
     for option, value in [('--hf-repo', args.hf_repo), ('--hf-revision', args.hf_revision),
@@ -206,7 +208,7 @@ def convert(args):
               'hc_quant': effective_hc_quant,
               'hc_quant_arg': hc_quant,
               'hc_quant_min_layer': hc_quant_min_layer,
-              'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
+              'sigma_reg': sigma_reg, 'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
               'heat_alloc': args.heat_alloc, 'expert_heat': str(args.expert_heat) if args.expert_heat else None,
               'ngram_model_family': args.ngram_model_family, 'threads': args.threads,
               'seed': args.seed, 'low_disk': args.low_disk, 'hf_repo': args.hf_repo,
@@ -286,7 +288,7 @@ def main():
     c.add_argument('--hc-quant-min-layer', type=int, default=20,
                    help='int8_w32 化する Qwen4 HyperConnection の最小層番号 (既定: 20)')
     c.add_argument('--projection-bpw', metavar='射影=bpw', action='append', default=[],
-                   help='gate、up、down のレートを個別に指定。繰り返し指定できます')
+                   help='gate、up、down、主幹 self_attn の attn_kvo のレートを個別に指定。繰り返し指定できます')
     c.add_argument('--rowblk-mixed', action='store_true', help='128 出力行ごとに再構成誤差でビットを配分')
     heat = c.add_mutually_exclusive_group()
     heat.add_argument('--heat-alloc', action='store_true', help='校正コーパスのルーティング回数で expert に配分')
@@ -298,6 +300,7 @@ def main():
     c.add_argument('--calibration', type=Path)
     c.add_argument('--cal-rows', type=int)
     c.add_argument('--cal-cols', type=int)
+    c.add_argument('--sigma-reg', type=float, choices=(0.01, 0.025), default=0.025)
     c.add_argument('--low-disk', action='store_true')
     c.add_argument('--hf-repo')
     c.add_argument('--hf-revision')

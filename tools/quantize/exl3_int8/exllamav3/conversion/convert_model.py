@@ -3,7 +3,8 @@ import torch
 import time
 import sys
 from .. import Config, Model, Tokenizer
-from ..modules import Linear
+from ..modules import BlockSparseMLP, Linear
+from ..modules.block_sparse_mlp_routing import pool_sparse_down_hessians
 from ..modules.linear import convert_exl3_group
 from ..modules.quant.exl3_lib.quantize import auto_split, get_temp_buffers
 from ..modules.quant import LinearFP16, LinearEXL3
@@ -73,6 +74,7 @@ parser.add_argument("-o", "--out_dir", type = str, default = None, help = "Outpu
 parser.add_argument("-ss", "--shard_size", type = int, help = "Max shard size in MB, default: 8192")
 parser.add_argument("-b", "--bits", type = float, help = "Bits per weight")
 parser.add_argument("--projection-bpw", default=None)
+parser.add_argument("--sigma-reg", type=float, choices=(0.01, 0.025), default=None)
 parser.add_argument("--expert-heat", default=None)
 parser.add_argument("--heat-alloc", action="store_true", default=None)
 parser.add_argument("--rowblk-mixed", action="store_true", default=None)
@@ -283,6 +285,7 @@ def prepare(args) -> (dict, dict, bool, str):
         ("shard_size", True, 8192),
         ("bits", False, recipe_bits),
         ("projection_bpw", False, "{}"),
+        ("sigma_reg", False, 0.025),
         ("expert_heat", False, ""),
         ("heat_alloc", False, False),
         ("rowblk_mixed", False, False),
@@ -498,6 +501,7 @@ def make_quant_args(args, idx, K, devices, device_ratios = None, key = None):
     quant_args = {
         "seed": idx + int(os.environ.get("SHELF_QUANTIZE_SEED", "0")),
         "K": int(K),
+        "sigma_reg": args.get("sigma_reg", 0.025),
         "half_bit": K != int(K),
         "rowblk_mixed": bool(args.get("rowblk_mixed") and K != int(K) and key and ".experts." not in key),
         "devices": devices,
@@ -1363,9 +1367,6 @@ def main(args, job_state):
             qmaps = module.get_qmaps()
             if len(qmaps) > 0:
 
-                # Capture calibration input states during forward pass. For block-sparse models, all expert layers
-                # are activated to ensure all down projections capture at least some calibration data. When the
-                # state is advanced later, only selected experts will be used.
                 if state is not None:
                     capture_start = time.monotonic()
                     fast_head = (args["fast_head_capture"] and isinstance(module, Linear)
@@ -1436,6 +1437,9 @@ def main(args, job_state):
                                         bad_rows.add(i)
                                         print(f" !! Non-finite reference state in calibration row {i}, excluding row")
                                 rs = None
+                    for submodule in module:
+                        if isinstance(submodule, BlockSparseMLP) and submodule.routed_down_calibration:
+                            pool_sparse_down_hessians(submodule.downs, capture_H)
                     phase_times["capture"] += time.monotonic() - capture_start
                     print(f" -- Captured: {module.key}" + slice_str, flush = True)
 

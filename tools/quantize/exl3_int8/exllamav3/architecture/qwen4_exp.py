@@ -199,6 +199,7 @@ def build_qwen4_block(
             key_routing_gate = "gate",
             key_shared_gate = "shared_expert_gate",
             transpose_fused_weights = False,
+            routed_down_calibration = True,
             qmap = "block.mlp",
             qbits_key = qbits_key,
             interm_dtype = torch.half,
@@ -302,7 +303,6 @@ class Qwen4ExpModel(Model):
 
         self.logit_layer_idx = len(self.modules) - 1
 
-        self.calibration_all_experts = True
         self.caps.update({
             "linear_attn": True,
         })

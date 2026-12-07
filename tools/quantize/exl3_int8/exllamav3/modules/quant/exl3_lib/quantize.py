@@ -441,58 +441,42 @@ def save_failed_cholesky(H: torch.Tensor, quant_args: dict, debug_info: dict | N
         print(f" !! Failed to save Hessian debug dump: {e}")
 
 
+def damped_cholesky(H, quant_args, debug_info):
+    sigma = quant_args.get("sigma_reg", 0.025)
+    for attempt in range(11):
+        try:
+            return torch.linalg.cholesky(H)
+        except torch.linalg.LinAlgError:
+            if attempt == 0:
+                mean = H.diagonal().mean() / (1 + sigma)
+                save_failed_cholesky(H, quant_args, debug_info)
+            if attempt == 10:
+                raise
+            next_sigma = max(0.025, 2 * sigma)
+            H.diagonal().add_(mean, alpha=next_sigma - sigma)
+            sigma = next_sigma
+            print(f" !! Cholesky retry {attempt + 1}/10, sigma_reg={sigma:g}")
+
+
 def block_ldl(H: torch.Tensor, b: int, quant_args: dict, verbose: bool, debug_info: dict | None = None):
 
     n, _ = H.shape
     assert (n % b == 0)
     m = n // b
 
-    # Cholesky factorization: H = L @ L.T
-    # Try on GPU first
-    num_cholesky_retries = 0
-    retry_cpu = False
-    while True:
-        try:
-            L = torch.linalg.cholesky(H)
-            # H is not needed after this, move to CPU. Then overwrite H's GPU storage with L, since we can't otherwise
-            # free up that VRAM as the tensor is referenced by the parent frame
-            H_cpu = H.cpu()
-            H.copy_(L)  # VRAM copy, tiny overhead
-            L = H
-            H = H_cpu
-            break
-
-        except torch._C._LinAlgError as e:
-            num_cholesky_retries += 1
-            if num_cholesky_retries == 1:
-                # Capture the matrix as it first failed (retry damping has never actually
-                # recovered a failing decomposition, so the initial state is the interesting one)
-                save_failed_cholesky(H, quant_args, debug_info)
-            if num_cholesky_retries > 10:
-                print(" ## Cholesky decomp. failed, number of retries exceeded")
-                raise e
-            print(f" !! Cholesky decomp. failed, increasing diagonal damping, attempt {num_cholesky_retries}/10")
-            H.diagonal().add_(2.0 * quant_args.get("sigma_reg", 0.025) * H.diagonal().mean())
-            continue
-
-        # Fall back on CPU factorization
-        except Exception as e:
-            if e.__class__.__name__ == "OutOfMemoryError" or "CUDA out of memory" in str(e) or "HIP out of memory" in str(e):
-                retry_cpu = True
-                break
-            else:
-                raise e
-
-    if retry_cpu:
-        print(f" !! Out of memory on {str(H.device)}, trying CPU fallback")
+    try:
+        L = damped_cholesky(H, quant_args, debug_info)
+        H_cpu = H.to("cpu", copy=H.device.type == "cpu")
+    except RuntimeError as e:
+        if not isinstance(e, torch.OutOfMemoryError) and "out of memory" not in str(e).lower():
+            raise
+        print(f" !! Out of memory on {H.device}, trying CPU fallback")
         free_mem()
-        H_cpu = H.cpu()
-        L_cpu = torch.linalg.cholesky(H_cpu)
-        # This is ugly, but overwrite H in VRAM to avoid allocating a new tensor, then replace reference with CPU copy
-        H.copy_(L_cpu)
-        del L_cpu
-        L = H
-        H = H_cpu
+        H_cpu = H.to("cpu", copy=True)
+        L = damped_cholesky(H_cpu, quant_args, debug_info)
+    H.copy_(L)
+    del L
+    L, H = H, H_cpu
 
     # Get blocks along diagonal of L: DL.shape = (m, b, b)
     DL = torch.diagonal(L.reshape(m, b, m, b), dim1 = 0, dim2 = 2).permute(2, 0, 1)

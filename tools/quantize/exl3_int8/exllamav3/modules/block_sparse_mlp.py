@@ -75,10 +75,12 @@ class BlockSparseMLP(Module):
         frange_dim: int = 0,
         gate_up_interleaved: bool = False,
         alt_residual_channel: bool = False,
-        qbits_key: str = "bits"
+        qbits_key: str = "bits",
+        routed_down_calibration: bool = False
     ):
         super().__init__(config, key, None)
 
+        self.routed_down_calibration = routed_down_calibration
         self.interm_dtype = interm_dtype
         self.interm_div = interm_div
         self.router_type = router_type
@@ -562,6 +564,10 @@ class BlockSparseMLP(Module):
                 weight_sorted = flat_weight[order]
                 expert_count = torch.bincount(flat_expert_local, minlength = E + 1)
                 expert_count_list = expert_count.tolist()
+                input_params = params
+                if self.routed_down_calibration and "capture" in params:
+                    self.ups[0].capture_H(y, params)
+                    input_params = {k: v for k, v in params.items() if k != "capture"}
                 start = 0
                 for expert_idx in range(num_ex):
                     count = expert_count_list[expert_idx]
@@ -571,9 +577,9 @@ class BlockSparseMLP(Module):
                     top_x = token_sorted[start:end]
                     w = weight_sorted[start:end].unsqueeze(1)
                     current_state = y.index_select(0, top_x)
-                    u = self.ups[expert_idx].forward(current_state, params)
+                    u = self.ups[expert_idx].forward(current_state, input_params)
                     if self.gated:
-                        g = self.gates[expert_idx].forward(current_state, params)
+                        g = self.gates[expert_idx].forward(current_state, input_params)
                         a = u if self.interm_dtype == torch.half else torch.empty_like(u, dtype = torch.half)
                         self.activation_fn_call(g, u, a, self.act_limit)
                     else:
