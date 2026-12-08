@@ -719,6 +719,13 @@ int main() {
                     if (snap.ok()) {
                         auto& saved = snap.value();
                         auto& draft = *mix_ctx.drafters[0];
+                        const auto& table = draft.sequence->block_table;
+                        bool sink_is_pinned = table.size() > draft.ring_pages;
+                        for (size_t page = draft.ring_pages; page < table.size(); ++page) {
+                            sink_is_pinned = sink_is_pinned && table[page] != table[0] &&
+                                table[page] == table[1u + (page - 1u) % (draft.ring_pages - 1u)];
+                        }
+                        check(sink_is_pinned, "rolling KV pages preserve the sink page");
                         const size_t scale_bytes = page_tokens * tc.num_key_value_heads * sizeof(float);
                         const size_t page_bytes = page_tokens * tc.num_key_value_heads * Hd + scale_bytes;
                         check(saved.ring_k.front().size() == draft.ring_pages * page_bytes &&

@@ -103,6 +103,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     shelf::state::PagedSequenceState sequence = sequence_result.release();
 
     shelf::runtime::mtp::MtpDrafterConfig drafter_config;
+    drafter_config.require_exact_logits = impl.config_.require_exact_logits;
     drafter_config.serial_verify =
         serial_greedy_verify(executor, impl.model().moe_model() != nullptr, sampling,
                              post_thinking);

@@ -5,9 +5,11 @@
 #include <shelf/kernels/fused/mtp_batch_ops.h>
 #include <hip/hip_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -305,6 +307,131 @@ void test_depth_handoff(hipStream_t stream) {
     (void)hipFree(d_hdst);
 }
 
+void test_sharded_argmax_handoff(uint32_t ranks) {
+    using namespace shelf::kernel;
+    constexpr uint32_t rows = kMtpShardedArgmaxMaxRows;
+    constexpr uint32_t rounds = 64u;
+    constexpr uint32_t first_slot = UINT32_MAX - 5u;
+    constexpr uint32_t stride = 8u;
+    struct RankData {
+        float logits[rounds][rows][stride];
+        int32_t sampled[rounds][rows];
+        int32_t output[rounds][rows];
+    };
+    void* shared = nullptr;
+    RankData* data = nullptr;
+    constexpr unsigned flags = hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable;
+    if (hipHostMalloc(&shared, mtp_sharded_argmax_buffer_bytes(), flags) != hipSuccess) {
+        check(false, "allocate shared argmax epochs");
+        return;
+    }
+    if (hipHostMalloc(&data, ranks * sizeof(RankData), flags) != hipSuccess) {
+        check(false, "allocate mapped argmax test data");
+        (void)hipHostFree(shared);
+        return;
+    }
+    std::memset(shared, 0, mtp_sharded_argmax_buffer_bytes());
+    auto* epochs = reinterpret_cast<uint32_t*>(
+        static_cast<uint8_t*>(shared) + mtp_sharded_argmax_epochs_offset());
+    auto* aborted = reinterpret_cast<uint32_t*>(
+        static_cast<uint8_t*>(shared) + mtp_sharded_argmax_aborted_offset());
+    hipStream_t streams[4]{};
+    MtpShardedArgmaxHandoffArgs args[4]{};
+    RankData* mapped[4]{};
+    uint32_t offsets[4]{};
+    bool ready = true;
+    for (uint32_t r = 0u; r < ranks; ++r) {
+        epochs[r * kMtpShardedEpochStride] = first_slot;
+        void* device_shared = nullptr;
+        void* device_data = nullptr;
+        ready = hipSetDevice(r) == hipSuccess &&
+            hipStreamCreate(&streams[r]) == hipSuccess &&
+            hipHostGetDevicePointer(&device_shared, shared, 0u) == hipSuccess &&
+            hipHostGetDevicePointer(&device_data, data, 0u) == hipSuccess;
+        if (!ready) break;
+        mapped[r] = static_cast<RankData*>(device_data) + r;
+        auto* base = static_cast<uint8_t*>(device_shared);
+        auto& arg = args[r];
+        arg.rank = r;
+        arg.num_ranks = ranks;
+        arg.logits_row_stride = stride;
+        arg.local_vocab = r + 2u;
+        offsets[r] = r * (r + 3u) / 2u;
+        arg.local_offset = offsets[r];
+        arg.shared_pairs = reinterpret_cast<uint64_t*>(base);
+        arg.shared_epochs = reinterpret_cast<uint32_t*>(base + mtp_sharded_argmax_epochs_offset());
+        arg.aborted = reinterpret_cast<uint32_t*>(base + mtp_sharded_argmax_aborted_offset());
+        for (uint32_t n = 0u; n < rounds; ++n) {
+            for (uint32_t row = 0u; row <= n; ++row) {
+                const uint32_t winner = (n + row) % ranks;
+                const uint32_t local = (n + row + r) % arg.local_vocab;
+                data[r].sampled[n][row] = static_cast<int32_t>(local);
+                data[r].logits[n][row][local] = row % 3u == 0u || r == winner ? 1.0f :
+                    std::numeric_limits<float>::quiet_NaN();
+                data[r].output[n][row] = -1;
+            }
+        }
+    }
+    check(ready, "prepare all sharded argmax ranks");
+    for (uint32_t n = 0u; n < rounds && ready; ++n) {
+        for (uint32_t i = 0u; i < ranks; ++i) {
+            const uint32_t r = (n + i) % ranks;
+            auto& arg = args[r];
+            arg.local_sampled = mapped[r]->sampled[n];
+            arg.local_logits = mapped[r]->logits[n][0];
+            arg.step_tokens_out = mapped[r]->output[n];
+            arg.slot = first_slot + n;
+            arg.count = n + 1u;
+            ready = hipSetDevice(r) == hipSuccess &&
+                launch_mtp_sharded_argmax_handoff(arg, streams[r]).ok();
+            if (!ready) break;
+        }
+    }
+    check(ready, "submit consecutive sharded argmax rounds");
+    if (!ready) __atomic_store_n(aborted, 1u, __ATOMIC_RELEASE);
+    for (uint32_t r = 0u; r < ranks; ++r) {
+        if (streams[r] == nullptr) continue;
+        (void)hipSetDevice(r);
+        check(hipStreamSynchronize(streams[r]) == hipSuccess, "complete sharded argmax rounds");
+        if (ready) {
+            bool equal = true;
+            for (uint32_t n = 0u; n < rounds; ++n) {
+                for (uint32_t row = 0u; row <= n; ++row) {
+                    const uint32_t winner = row % 3u == 0u ? 0u : (n + row) % ranks;
+                    const auto id = static_cast<int32_t>(offsets[winner]) +
+                        data[winner].sampled[n][row];
+                    equal = equal && data[r].output[n][row] == id;
+                }
+            }
+            check(equal, "uneven shards, ties and epoch wrap agree on every GPU");
+        }
+    }
+    if (ready) {
+        (void)hipSetDevice(0);
+        auto arg = args[0];
+        arg.count = rows + 1u;
+        check(!launch_mtp_sharded_argmax_handoff(arg, streams[0]).ok(), "reject excess rows");
+        arg.count = 1u;
+        arg.rank = ranks;
+        check(!launch_mtp_sharded_argmax_handoff(arg, streams[0]).ok(), "reject invalid rank");
+        if (ranks > 1u) {
+            arg.rank = 0u;
+            ++arg.slot;
+            __atomic_store_n(aborted, 1u, __ATOMIC_RELEASE);
+            check(launch_mtp_sharded_argmax_handoff(arg, streams[0]).ok() &&
+                  hipStreamSynchronize(streams[0]) == hipSuccess, "abort missing peer");
+        }
+    }
+    for (uint32_t r = 0u; r < ranks; ++r) {
+        if (streams[r] == nullptr) continue;
+        (void)hipSetDevice(r);
+        (void)hipStreamDestroy(streams[r]);
+    }
+    (void)hipSetDevice(0);
+    (void)hipHostFree(data);
+    (void)hipHostFree(shared);
+}
+
 }
 
 int main() {
@@ -320,6 +447,9 @@ int main() {
     }
     test_restore_spec_state_batch(stream);
     test_depth_handoff(stream);
+    for (uint32_t ranks : {1u, 2u, 4u}) {
+        if (ranks <= static_cast<uint32_t>(device_count)) test_sharded_argmax_handoff(ranks);
+    }
     (void)hipStreamDestroy(stream);
     if (g_fail != 0) {
         std::printf("%d failure(s)\n", g_fail);

@@ -34,6 +34,7 @@ constexpr uint32_t kMtpMaxPrefillRows = 512u;
 
 struct MtpDrafterConfig {
     bool serial_verify = false;
+    bool require_exact_logits = false;
     uint32_t num_drafts = 7;
     uint32_t max_seq_len = 0;
     uint32_t page_tokens = 16;
@@ -129,6 +130,26 @@ struct MtpGdnRankState {
     ::shelf::state::SpecStateHistory spec_state{};
 };
 
+struct MtpShardedHeadInfo {
+    bool enabled = false;
+    uint32_t local_offset = 0u;
+    uint32_t local_vocab = 0u;
+    uint32_t global_vocab = 0u;
+    uint32_t shard_count = 1u;
+};
+
+struct MtpShardedArgmaxSync {
+    void* host_buffer = nullptr;
+    std::array<void*, 8u> device_buffers{};
+    uint32_t num_ranks = 0u;
+    uint32_t next_slot = 0u;
+};
+
+struct MtpRankWorkerPool;
+struct MtpRankWorkerPoolDeleter {
+    void operator()(MtpRankWorkerPool* pool) const noexcept;
+};
+
 struct MtpDraftShared {
     MtpDraftGeometry geometry;
     std::unique_ptr<state::SequenceSlotPool> slot_pool;
@@ -143,6 +164,7 @@ struct MtpDraftShared {
     int32_t* proposals_pinned = nullptr;
     int32_t* proposals_pinned_device = nullptr;
     std::size_t proposals_pinned_elems = 0u;
+    MtpShardedHeadInfo sharded_head{};
     bool initialized = false;
 };
 
@@ -185,6 +207,9 @@ struct MtpDrafter {
     std::size_t mask_staging_bytes = 0u;
     int32_t* proposals_pinned = nullptr;
     int32_t* proposals_pinned_device = nullptr;
+    MtpShardedHeadInfo sharded_head{};
+    MtpShardedArgmaxSync sharded_argmax_sync{};
+    std::unique_ptr<MtpRankWorkerPool, MtpRankWorkerPoolDeleter> rank_workers;
     std::uint32_t gdn_key_heads = 0;
 
     const state::GdnStatePool* target_pool = nullptr;
@@ -450,6 +475,8 @@ struct MtpSpecBatchContext {
     uint32_t max_requests = 0u;
     uint32_t num_drafts = 0u;
     bool initialized = false;
+    MtpShardedArgmaxSync sharded_argmax_sync{};
+    std::unique_ptr<MtpRankWorkerPool, MtpRankWorkerPoolDeleter> rank_workers;
     MtpBatchScratch scratch;
 };
 
@@ -512,6 +539,19 @@ Status mtp_cache_target_hidden(
 
 bool mtp_coarse_head_enabled() noexcept;
 
+uint32_t mtp_sharded_head_screen_hot(
+    uint32_t global_hot,
+    uint32_t local_vocab,
+    uint32_t shard_count) noexcept;
+
+bool mtp_sharded_head_screen_eligible(
+    uint32_t local_vocab,
+    uint32_t global_vocab,
+    uint32_t hidden_size,
+    uint32_t exl3_ka,
+    bool half_rate,
+    bool has_rate_blocks) noexcept;
+
 kernel::KVCacheDType mtp_drafter_kv_dtype(
     kernel::KVCacheDType target_kv_dtype) noexcept;
 
@@ -523,7 +563,9 @@ uint32_t mtp_adaptive_drafts_for_batch(
 
 uint32_t mtp_adaptive_drafts(
     uint32_t configured_drafts,
-    uint32_t active_requests, bool wide_verify = false) noexcept;
+    uint32_t active_requests,
+    bool wide_verify = false,
+    bool multi_rank_async = false) noexcept;
 
 }  // namespace mtp
 

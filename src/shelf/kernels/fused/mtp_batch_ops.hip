@@ -123,6 +123,91 @@ __global__ void shelf_mtp_depth_handoff_kernel(MtpDepthHandoffArgs args) {
     }
 }
 
+__launch_bounds__(64)
+__global__ void shelf_mtp_sharded_argmax_handoff_kernel(
+    MtpShardedArgmaxHandoffArgs args) {
+    __shared__ uint32_t aborted_seen;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t slot = args.slot % kMtpShardedArgmaxSlots;
+    const uint32_t slot_pair_base =
+        slot * kMtpMaxShardedRanks * kMtpShardedArgmaxMaxRows;
+    if (tid < args.count) {
+        const int32_t local_id = args.local_sampled[tid];
+        const uint32_t uid =
+            (local_id >= 0 && static_cast<uint32_t>(local_id) < args.local_vocab)
+                ? static_cast<uint32_t>(local_id)
+                : 0u;
+        const float val =
+            args.local_logits[static_cast<uint64_t>(tid) * args.logits_row_stride + uid];
+        const int32_t global_id = static_cast<int32_t>(args.local_offset + uid);
+        const uint64_t packed =
+            static_cast<uint64_t>(__float_as_uint(val)) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(global_id)) << 32u);
+        __hip_atomic_store(
+            args.shared_pairs + slot_pair_base + args.rank * kMtpShardedArgmaxMaxRows + tid,
+            packed, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        aborted_seen = 0u;
+        if (args.num_ranks > 1u) {
+            __threadfence_system();
+            uint32_t* slot_epochs =
+                args.shared_epochs;
+            const uint32_t self_idx = args.rank * kMtpShardedEpochStride;
+            const uint32_t epoch = args.slot + 1u;
+            __hip_atomic_store(slot_epochs + self_idx, epoch, __ATOMIC_RELEASE,
+                               __HIP_MEMORY_SCOPE_SYSTEM);
+            uint32_t rem = ((1u << args.num_ranks) - 1u) & ~(1u << args.rank);
+            while (rem != 0u) {
+                const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
+                const uint32_t seen = __hip_atomic_load(
+                    slot_epochs + p * kMtpShardedEpochStride, __ATOMIC_ACQUIRE,
+                    __HIP_MEMORY_SCOPE_SYSTEM);
+                if (seen - epoch < 0x80000000u) {
+                    rem &= ~(1u << p);
+                } else {
+                    if (args.aborted != nullptr &&
+                        __hip_atomic_load(args.aborted, __ATOMIC_ACQUIRE,
+                                          __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                        aborted_seen = 1u;
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(2);
+                }
+            }
+            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+    __syncthreads();
+    if (aborted_seen != 0u) return;
+    if (tid < args.count) {
+        float best_val = 0.0f;
+        int32_t best_id = 0;
+        for (uint32_t r = 0u; r < args.num_ranks; ++r) {
+            const uint64_t p = __hip_atomic_load(
+                args.shared_pairs + slot_pair_base + r * kMtpShardedArgmaxMaxRows + tid,
+                __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            const float v = __uint_as_float(static_cast<uint32_t>(p & 0xFFFFFFFFull));
+            const int32_t id = static_cast<int32_t>(static_cast<uint32_t>(p >> 32u));
+            if (r == 0u) {
+                best_val = v;
+                best_id = id;
+            } else {
+                const bool best_nan = isnan(best_val);
+                const bool cur_nan = isnan(v);
+                if ((best_nan && (!cur_nan || id < best_id)) ||
+                    (!cur_nan && (v > best_val || (v == best_val && id < best_id)))) {
+                    best_val = v;
+                    best_id = id;
+                }
+            }
+        }
+        if (args.step_tokens_out != nullptr) args.step_tokens_out[tid] = best_id;
+        if (args.proposals_out != nullptr) args.proposals_out[tid] = best_id;
+    }
+}
+
 }
 
 Status launch_mtp_restore_spec_state_batch(
@@ -188,6 +273,47 @@ Status launch_mtp_depth_handoff(
     if (err != hipSuccess) {
         return Status::hip_error(
             "shelf_mtp_depth_handoff_kernel",
+            hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status launch_mtp_sharded_argmax_handoff(
+    const MtpShardedArgmaxHandoffArgs& args,
+    hipStream_t stream) {
+    if (args.count == 0u) return Status::make_ok();
+    if (args.count > kMtpShardedArgmaxMaxRows) {
+        return Status::out_of_range(
+            "launch_mtp_sharded_argmax_handoff: count exceeds batch limit",
+            __FILE__, __LINE__);
+    }
+    if (args.num_ranks == 0u || args.num_ranks > kMtpMaxShardedRanks ||
+        args.rank >= args.num_ranks) {
+        return Status::out_of_range(
+            "launch_mtp_sharded_argmax_handoff: rank out of range",
+            __FILE__, __LINE__);
+    }
+    if (args.local_sampled == nullptr || args.local_logits == nullptr ||
+        args.local_vocab == 0u ||
+        static_cast<uint64_t>(args.local_offset) + args.local_vocab > uint64_t{INT32_MAX} + 1u ||
+        args.logits_row_stride < args.local_vocab ||
+        args.shared_pairs == nullptr ||
+        (args.num_ranks > 1u && args.shared_epochs == nullptr)) {
+        return Status::invalid_argument(
+            "launch_mtp_sharded_argmax_handoff: missing arguments",
+            __FILE__, __LINE__);
+    }
+    hipLaunchKernelGGL(
+        shelf_mtp_sharded_argmax_handoff_kernel,
+        dim3(1u),
+        dim3(args.count <= 32u ? 32u : 64u),
+        0u,
+        stream,
+        args);
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        return Status::hip_error(
+            "shelf_mtp_sharded_argmax_handoff_kernel",
             hipGetErrorString(err), __FILE__, __LINE__);
     }
     return Status::make_ok();

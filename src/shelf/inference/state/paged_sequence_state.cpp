@@ -13,7 +13,7 @@ Result<PagedSequenceState> create_paged_sequence_state(
     PagedKVPool& kv_pool,
     uint32_t max_seq_len,
     hipStream_t stream,
-    uint32_t ring_blocks) {
+    uint32_t ring_blocks, uint32_t pinned_ring_blocks) {
 
     uint32_t page_tokens = kv_pool.page_tokens();
     if (page_tokens == 0) {
@@ -33,6 +33,10 @@ Result<PagedSequenceState> create_paged_sequence_state(
     }
 
     ring_blocks = std::min(ring_blocks, max_blocks_per_seq);
+    if (pinned_ring_blocks > ring_blocks ||
+        (pinned_ring_blocks != 0u && pinned_ring_blocks == ring_blocks && ring_blocks < max_blocks_per_seq)) {
+        return Status::invalid_argument("invalid pinned KV ring prefix", __FILE__, __LINE__);
+    }
     if (ring_blocks > kv_pool.num_pages()) {
         return Status::invalid_argument("ring_blocks exceeds the KV pool", __FILE__, __LINE__);
     }
@@ -86,8 +90,11 @@ Result<PagedSequenceState> create_paged_sequence_state(
             ring.push_back(page.value());
         }
         state.block_table.resize(max_blocks_per_seq);
-        for (uint32_t i = 0; i < max_blocks_per_seq; ++i)
-            state.block_table[i] = ring[i % ring_blocks];
+        for (uint32_t i = 0; i < max_blocks_per_seq; ++i) {
+            const uint32_t index = i < ring_blocks ? i :
+                pinned_ring_blocks + (i - pinned_ring_blocks) % (ring_blocks - pinned_ring_blocks);
+            state.block_table[i] = ring[index];
+        }
         auto device_table = seq_pool.device_block_table(state.slot);
         const hipError_t err = hipMemcpyAsync(
             device_table.data<uint32_t>(), state.block_table.data(),

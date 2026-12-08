@@ -1,3 +1,4 @@
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/inference/state/gdn_state.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/model_policy.h>
@@ -351,6 +352,14 @@ int main() {
         check(mtp_adaptive_drafts(4u, 16u, true) == 4u, "adaptive b=16 keeps K=4");
         check(mtp_adaptive_drafts(4u, 17u, true) == 1u, "adaptive b=17 caps to K=1");
         check(mtp_adaptive_drafts(0u, 1u, true) == 0u, "adaptive configured=0 stays 0");
+        check(mtp_adaptive_drafts(2u, 1u, false, true) == 2u, "multi-rank async K=2 b=1 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 4u, false, true) == 2u, "multi-rank async K=2 b=4 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 8u, false, true) == 2u, "multi-rank async K=2 b=8 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 9u, false, true) == 0u, "multi-rank async K=2 b=9 switches to AR");
+        check(mtp_adaptive_drafts(2u, 16u, false, true) == 0u, "multi-rank async K=2 b=16 uses AR");
+        check(mtp_adaptive_drafts(3u, 8u, false, true) == 3u, "multi-rank async K=3 b=8 keeps K=3");
+        check(mtp_adaptive_drafts(3u, 16u, false, true) == 3u, "multi-rank async K=3 b=16 keeps K=3");
+        check(mtp_adaptive_drafts(3u, 17u, false, true) == 0u, "multi-rank async K=3 b=17 switches to AR");
         check(mtp_adaptive_drafts_for_batch(2u, 3u, 4u, 9u) == 2u,
               "adaptive custom thresholds respect k1_min");
         check(mtp_adaptive_drafts_for_batch(2u, 8u, 4u, 9u) == 1u,
@@ -383,6 +392,39 @@ int main() {
                   mtp_drafter_kv_dtype(KVCacheDType::ROTG4) == KVCacheDType::FP8_E4M3,
               "unknown drafter dtype uses the target-dependent default");
         ::unsetenv("SHELF_MTP_KV_DTYPE");
+    }
+
+    {
+        using shelf::runtime::mtp::mtp_sharded_head_screen_eligible;
+        using shelf::runtime::mtp::mtp_sharded_head_screen_hot;
+        check(shelf::kernel::head_screen_table_bytes(62080u, 2560u, shelf::kernel::HeadScreenMode::Bit3) == 62080000u,
+              "aligned codes and scales fit the per-rank table reservation");
+        check(mtp_sharded_head_screen_hot(32u, 62080u, 4u) == 8u,
+              "4-way sharded head screen splits 32 hot blocks to 8 per rank");
+        check(mtp_sharded_head_screen_hot(32u, 62080u, 1u) == 32u,
+              "1-way sharded head screen keeps 32 hot blocks");
+        check(mtp_sharded_head_screen_hot(0u, 62080u, 4u) == 0u,
+              "zero hot blocks stays zero");
+        check(mtp_sharded_head_screen_hot(1u, 62080u, 4u) == 1u,
+              "positive global hot guarantees at least 1 hot block per rank");
+        check(mtp_sharded_head_screen_hot(64u, 256u, 1u) == 2u,
+              "hot blocks clamp to local vocab block count");
+        check(mtp_sharded_head_screen_hot(32u, 64u, 4u) == 0u,
+              "sub-block vocab disables hot blocks");
+        check(mtp_sharded_head_screen_eligible(62080u, 248320u, 2560u, 6u, false, false),
+              "Qwen3.8-Flash-Next 4-way 6-bit EXL3 lm_head is eligible");
+        check(!mtp_sharded_head_screen_eligible(248320u, 248320u, 2560u, 6u, false, false),
+              "unsharded vocab is not sharded-eligible");
+        check(!mtp_sharded_head_screen_eligible(62000u, 248000u, 2560u, 6u, false, false),
+              "unaligned local vocab is rejected");
+        check(!mtp_sharded_head_screen_eligible(62080u, 248320u, 2500u, 6u, false, false),
+              "unaligned hidden size is rejected");
+        check(!mtp_sharded_head_screen_eligible(62080u, 248320u, 2560u, 4u, false, false),
+              "non-6-bit EXL3 is rejected");
+        check(!mtp_sharded_head_screen_eligible(62080u, 248320u, 2560u, 6u, true, false),
+              "half-rate EXL3 is rejected");
+        check(!mtp_sharded_head_screen_eligible(62080u, 248320u, 2560u, 6u, false, true),
+              "mixed-rate EXL3 is rejected");
     }
 
     if (g_fail != 0) {

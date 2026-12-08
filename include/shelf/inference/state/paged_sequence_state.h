@@ -95,7 +95,7 @@ struct PagedSequenceState {
         PagedKVPool& kv_pool,
         uint32_t max_seq_len,
         hipStream_t stream,
-        uint32_t ring_blocks);
+        uint32_t ring_blocks, uint32_t pinned_ring_blocks);
 
     friend Result<PagedSequenceState> create_paged_sequence_state(
         SequenceSlotPool& seq_pool,
@@ -143,7 +143,7 @@ Result<PagedSequenceState> create_paged_sequence_state(
     PagedKVPool& kv_pool,
     uint32_t max_seq_len,
     hipStream_t stream,
-    uint32_t ring_blocks = 0u);
+    uint32_t ring_blocks = 0u, uint32_t pinned_ring_blocks = 0u);
 
 Result<PagedSequenceState> create_paged_sequence_state(
     SequenceSlotPool& seq_pool,

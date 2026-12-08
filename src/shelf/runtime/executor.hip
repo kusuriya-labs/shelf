@@ -889,7 +889,7 @@ Result<PendingBatch> submit_co_batch(
     prep.num_tokens = N;
     prep.num_requests = R;
 
-    const uint8_t sslot = options.staging_slot & 1u;
+    const uint8_t sslot = options.staging_slot & (executor.config.staging_slots() - 1u);
     auto* input_ids = executor.input_ids.data<int32_t>();
     auto* staging = reinterpret_cast<::shelf::runtime::DeviceRequestDescriptor*>(
                         executor.host_request_staging) +
@@ -1307,6 +1307,18 @@ Result<PendingBatch> submit_co_batch(
 
     const void* token_src = batch.token_ids;
     const void* ctx_src = &host_ctx;
+    auto stage_host_inputs = [&]() {
+        if (!token_ids_on_device) {
+            auto* token_slot = static_cast<int32_t*>(executor.host_token_graph_staging) +
+                               static_cast<std::size_t>(sslot) * executor.config.max_batch_rows;
+            std::memcpy(token_slot, batch.token_ids, N * sizeof(int32_t));
+            token_src = token_slot;
+        }
+        auto* ctx_slot = executor.host_ctx_graph_staging + sslot;
+        std::memcpy(ctx_slot, &host_ctx, sizeof(host_ctx));
+        ctx_src = ctx_slot;
+    };
+    if (executor.config.pipeline_draft_depths) stage_host_inputs();
     const uint32_t live_ext_in_count =
         std::min<uint32_t>(ctx.external_input_count, ::shelf::runtime::kHostExternalValueCapacity);
     const uint32_t live_ext_out_count =
@@ -1658,17 +1670,6 @@ Result<PendingBatch> submit_co_batch(
         graph_tree_supported &&
         dflash_verify_rows_supported &&
         (exec_role == ::shelf::runtime::ExecutionRole::Decode || verify_graph || prefill_graph);
-    auto stage_graph_inputs = [&]() {
-        if (!token_ids_on_device) {
-            auto* token_slot = static_cast<int32_t*>(executor.host_token_graph_staging) +
-                               static_cast<std::size_t>(sslot) * executor.config.max_batch_rows;
-            std::memcpy(token_slot, batch.token_ids, N * sizeof(int32_t));
-            token_src = token_slot;
-        }
-        auto* ctx_slot = executor.host_ctx_graph_staging + sslot;
-        std::memcpy(ctx_slot, &host_ctx, sizeof(host_ctx));
-        ctx_src = ctx_slot;
-    };
     uint32_t attention_plan_key = 0u;
     uint32_t graph_qsa_window_count = 0u;
     bool graph_active = graph_eligible;
@@ -1766,7 +1767,7 @@ Result<PendingBatch> submit_co_batch(
             const bool ple_timing =
                 ple_timing_env != nullptr && ple_timing_env[0] != '0';
             if (use_device_external_input) {
-                const std::size_t needed_bytes = 2u * ext_row_id_slot_elems * sizeof(uint64_t);
+                const std::size_t needed_bytes = executor.config.staging_slots() * ext_row_id_slot_elems * sizeof(uint64_t);
                 if (executor.external_input_row_ids_staging_bytes < needed_bytes ||
                     N > executor.config.max_batch_rows) {
                     return Status::invalid_state(
@@ -2029,7 +2030,7 @@ Result<PendingBatch> submit_co_batch(
                 return on_error(live_plan_scratch_status);
             }
             if (slot_matches(*gslot)) {
-                stage_graph_inputs();
+                stage_host_inputs();
                 if (hipGraphLaunch(gslot->exec, stream) == hipSuccess) {
                     enqueued = true;
                     if (graph_debug_enabled())
@@ -2059,7 +2060,7 @@ Result<PendingBatch> submit_co_batch(
                     shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(gslot->exec));
                     *gslot = GraphCacheSlot{};
                 }
-                stage_graph_inputs();
+                stage_host_inputs();
                 const auto capture_start = std::chrono::steady_clock::now();
                 if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess) {
                     Status cap_st = host_step([&] { return enqueue_batch(true); });
@@ -2222,26 +2223,17 @@ Result<PendingBatch> submit_co_batch(
             stream, executor.completion_signal,
             static_cast<uint32_t>(submission_id));
     if (!completion_publish.ok()) {
-        shelf::gpu::discard_cleanup_result(hipStreamSynchronize(stream));
-        for (uint32_t i = 0; i < R; ++i) {
-            poison_if_current(pending_commits[i].sequence,
-                              pending_commits[i].handle);
-        }
         executor.active_submission_id = 0u;
         shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
-        return completion_publish;
+        return on_error(completion_publish);
     }
-    pending.generation = (submission_id << 1u) | sslot;
+    pending.generation = submission_id * executor.config.staging_slots() + sslot;
 
     hipError_t re = hipEventRecord(done, stream);
     if (re != hipSuccess) {
-        shelf::gpu::discard_cleanup_result(hipStreamSynchronize(stream));
-        for (uint32_t i = 0; i < R; ++i) {
-            poison_if_current(pending_commits[i].sequence, pending_commits[i].handle);
-        }
         executor.active_submission_id = 0u;
         shelf::gpu::discard_cleanup_result(hipEventDestroy(done));
-        return Status::hip_error("hipEventRecord", hipGetErrorString(re), __FILE__, __LINE__);
+        return on_error(Status::hip_error("hipEventRecord", hipGetErrorString(re), __FILE__, __LINE__));
     }
 
     pending.done = done;
@@ -3643,7 +3635,7 @@ Result<Executor> create_executor_from_plan(
     ex.batch_context_storage = bctx_res.release();
     ex.batch_context = ex.batch_context_storage.device_struct.data<::shelf::runtime::DeviceBatchContext>();
 
-    std::size_t staging_bytes = static_cast<std::size_t>(R) * 6u * sizeof(::shelf::runtime::DeviceRequestDescriptor);
+    std::size_t staging_bytes = static_cast<std::size_t>(R) * 3u * config.staging_slots() * sizeof(::shelf::runtime::DeviceRequestDescriptor);
     void* host_ptr = nullptr;
     hipError_t herr = hipHostMalloc(&host_ptr, staging_bytes);
     if (herr != hipSuccess) {
@@ -3676,13 +3668,12 @@ Result<Executor> create_executor_from_plan(
 
     {
         void* status_host = nullptr;
-        hipError_t sterr = hipHostMalloc(&status_host, 2u * sizeof(uint32_t));
+        hipError_t sterr = hipHostMalloc(&status_host, config.staging_slots() * sizeof(uint32_t));
         if (sterr != hipSuccess) {
             return Status::hip_error("hipHostMalloc host_status_staging",
                                      hipGetErrorString(sterr), __FILE__, __LINE__);
         }
-        static_cast<uint32_t*>(status_host)[0] = 0u;
-        static_cast<uint32_t*>(status_host)[1] = 0u;
+        std::fill_n(static_cast<uint32_t*>(status_host), config.staging_slots(), 0u);
         ex.host_status_staging = status_host;
     }
     {
@@ -3691,10 +3682,12 @@ Result<Executor> create_executor_from_plan(
         ex.completion_signal = completion.value();
     }
 
-#ifdef SHELF_HIP_GRAPH
+#ifndef SHELF_HIP_GRAPH
+    if (config.pipeline_draft_depths)
+#endif
     {
         const std::size_t token_graph_bytes =
-            static_cast<std::size_t>(plan.max_batch_rows) * 2u * sizeof(int32_t);
+            static_cast<std::size_t>(plan.max_batch_rows) * config.staging_slots() * sizeof(int32_t);
         void* token_graph_host = nullptr;
         hipError_t tgrerr = hipHostMalloc(&token_graph_host, token_graph_bytes);
         if (tgrerr != hipSuccess) {
@@ -3703,11 +3696,10 @@ Result<Executor> create_executor_from_plan(
         }
         ex.host_token_graph_staging = token_graph_host;
         ex.host_token_graph_staging_bytes = token_graph_bytes;
-    }
-    {
+
         void* ctx_graph_host = nullptr;
         hipError_t cgrerr = hipHostMalloc(&ctx_graph_host,
-            2u * sizeof(::shelf::runtime::DeviceBatchContext));
+            config.staging_slots() * sizeof(::shelf::runtime::DeviceBatchContext));
         if (cgrerr != hipSuccess) {
             return Status::hip_error("hipHostMalloc host_ctx_graph_staging",
                                        hipGetErrorString(cgrerr), __FILE__, __LINE__);
@@ -3715,7 +3707,6 @@ Result<Executor> create_executor_from_plan(
         ex.host_ctx_graph_staging =
             static_cast<::shelf::runtime::DeviceBatchContext*>(ctx_graph_host);
     }
-#endif
 
     if (plan.uses_qsa_state) {
         auto pool = ::shelf::state::QsaKeyStatePool::create(
@@ -4145,7 +4136,7 @@ Result<Executor> create_executor_from_plan(
     if (ex.external_input_device_preparer && ex.external_input_device_launcher &&
         ex.external_input_row_id_stride != 0u && ex.input_hidden.data<void>() != nullptr) {
         const std::size_t row_id_bytes =
-            2u * static_cast<std::size_t>(Npad) * ex.external_input_row_id_stride *
+            config.staging_slots() * static_cast<std::size_t>(Npad) * ex.external_input_row_id_stride *
             sizeof(uint64_t);
         auto device = gpu::ScopedDevice::create(ex.input_hidden.physical_device());
         if (!device.ok()) return device.status();
@@ -4263,7 +4254,7 @@ Result<BatchExecutionOutput> complete_batch(
         return Status::invalid_state("host status staging not allocated", __FILE__,
                                      __LINE__);
     }
-    const uint32_t status = host_status[pending.staging_slot & 1u];
+    const uint32_t status = host_status[pending.staging_slot];
     if (status != static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE)) {
         poison_pending();
         executor.active_submission_id = 0u;
@@ -4506,13 +4497,13 @@ DecodeStatus poll_decode(const Executor& executor, uint64_t generation) noexcept
     if (generation == 0u) return DecodeStatus::Pending;
     const uint32_t published = ::shelf::runtime::stream_signal_load(
         executor.completion_signal);
-    if (published != static_cast<uint32_t>(generation >> 1u)) {
+    if (published != static_cast<uint32_t>(generation / executor.config.staging_slots())) {
         return DecodeStatus::Pending;
     }
     const auto* host_status =
         static_cast<const uint32_t*>(executor.host_status_staging);
     if (host_status == nullptr) return DecodeStatus::Error;
-    return host_status[generation & 1u] ==
+    return host_status[generation % executor.config.staging_slots()] ==
                    static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE)
                ? DecodeStatus::Complete
                : DecodeStatus::Error;

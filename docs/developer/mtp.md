@@ -44,6 +44,16 @@ qwen4exp の単発生成と serve は、分割した MTP block と target の語
 各 drafter executor は target と同じ rank の TP コンテキストで実行計画を作り、coordinator の
 barrier に接続する。実行計画には attention 出力と expert 出力の加算、および語彙を分割した
 構成の argmax が含まれる。GDN の受理済み行を再適用するときは各 rank の key head 数を使う。
+語彙分割された EXL3-INT8 6-bit `lm_head` を持つマルチ GPU 構成（例: `EP=4, --backbone-tp 2` や `TP=4`）では、
+`SHELF_MTP_COARSE_HEAD` 既定有効かつ厳密 logits 不要時に、各 rank がローカル語彙シャードに対して
+3-bit の粗い語彙表をアリーナに構築する。62,080 語・隠れ次元 2,560 ではコードとスケールが合計 62,080,000 バイト、アリーナの追加予約はこれに 1,024 バイトを加えた量となる。
+精査ブロック数は全体の設定値を分割数で割って切り上げ、ローカルブロック数を上限とする。既定の 32 ブロックを 4 分割すると各 rank 8 ブロックとなり、全体で 4,096 語を 6-bit で再評価する。語彙全体の FP32 logits を集約する必要はない。各 rank のローカル argmax 候補と厳密 6-bit ロジットは、
+システムスコープ・アトミックを用いた 64-bit パック `(float_bits, global_id)` 比較カーネル
+`launch_mtp_sharded_argmax_handoff`（`mtp_batch_ops.hip`、同率時は最小 ID 優先。64 行まで対応）で GPU 完結のまま集約し、
+次段トークン入力と rank 0 のホストマップ済みピン留め提案バッファへ直接書き込む。
+各段は連番の世代を全 rank に渡す。候補を交互の 2 領域に書いてからシステムスコープの release で世代を公開し、他 rank の世代を acquire で確認する。先行 rank が同じ領域を再利用するには、全 rank が次の世代へ到達している必要がある。
+また、target の verify / decode / prefill でも top-2 統計不要時は `sampled_ids_only` を有効にして
+`tp_argmax_reduce` で GPU 上に留める。
 
 qwen4exp のように QSA / PLE の per-row state を持つ target は、MTP block を 1 つの
 共有 executor で動かす。request ごとの MTP KV / hidden / position は独立させたまま、
@@ -83,7 +93,7 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
   page 境界を保存するため admit 時に `mtp_spec_prefill` を使う。スナップショットは有効な KV の開始位置と sink・境界整列の状態も保存する。
 - 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。同じラウンドでは、検証バッチの空き枠に境界の要求を 1 行ずつ加える。入りきらない要求と、全要求のドラフト数が 0 のラウンドは `DECODE` で処理する。
 - 各 round では同時実行 request 数 `b` に応じてドラフト数を適応制御する（`SHELF_MTP_ADAPTIVE_K=1`
-  既定有効。単一 GPU で 64 行の Verify Megakernel が使える場合、`b <= 16` は設定値 `K`、`b = 17..32` は `min(K, 1)`、`b >= 33` は `K = 0`。その他の構成の切替点は 3 件と 7 件）。
+  既定有効。単一 GPU で 64 行の Verify Megakernel が使える場合、`b <= 16` は設定値 `K`、`b = 17..32` は `min(K, 1)`、`b >= 33` は `K = 0`。マルチ GPU 非同期 MTP 経路では検証チャンク上限 8 要求に合わせて `K <= 2` は `b <= 8` で `K`・`b >= 9` で `K = 0`、`K >= 3` は `b <= 16` で `K`・`b >= 17` で `K = 0`。その他の構成の切替点は 3 件と 7 件）。
   `K = 0` のスロットは直列 `B=1` ではなく単一のバッチ `DECODE` forward にまとめて実行する。
   AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
   （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
@@ -213,11 +223,9 @@ MTP 層は target とは独立した KV pool を持つ。
 - pool は 1 attention layer、`num_key_value_heads`、`attention_head_dim` で作る。target が
   BF16 / FP8 のときは target と同じ KV dtype、target が RotG4 のときは既定で FP8（`FP8_E4M3`、`SHELF_MTP_KV_DTYPE=bf16|fp8|rotg4` で上書き可能）を使う。
   RotG4 target pool と MTP pool は所有権も page table も共有しない。FP8 ring の prefix cache スナップショットは K/V 本体と per-head スケールを併せて保存・復元する。
-- `--mtp-window` が 0 でないときは ring を使う。ring page 数は
-  `ceil((sink + window + num_drafts + 1) / page_tokens) + 1` を
-  `ceil((max_seq_len + 1) / page_tokens) + 1` で頭打ちにした値である。
-  block table は論理長 `max_seq_len` のまま確保し、entry `i` は ring page
-  `i % ring_pages` を alias する。`--mtp-window 0` のときだけ全論理 page を確保する。
+- `--mtp-window` が正の場合、先頭の sink はマスクの 4 トークン境界に切り上げ、その範囲を覆う物理ページを固定する。残りの物理ページを末尾の窓に循環割り当てする。循環部分のページ数は
+  `ceil((window + verify_drafts + 4) / page_tokens) + 1`。固定部分を加えた全体は論理ページ数を上限とする。
+  小さいリングで長い入力を処理するときは、先頭と末尾の有効範囲をウォームアップし、同じ forward の書き込みが参照中の KV と重ならない行数に分割する。中間チェックポイントを保存するときは、その境界を基準に窓を確保する。`--mtp-window 0` は全論理ページを使う。
 - MTP 用の `SequenceSlotPool` / `GdnStatePool` / `PagedSequenceState` を別に持つ。
   単一 request では `GdnStatePool` は `create_executor` の geometry 検証を通すための
   1 state だけを持つ。batch の qwen4exp は request 数分の slot / GDN state /
@@ -229,12 +237,18 @@ MTP 層は target とは独立した KV pool を持つ。
   ときは必要な page 数を残して余剰 page を release する。
 - sequence の release は block table の alias を dedupe し、ring page を 1 回ずつ返す。
 - `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ。
-  leader の `MtpDrafter` は peer の executor と sequence を保持し、draft の各 forward を
-  `TpCoordinator::on_execute_aux` で全 rank に同じ batch として流す。peer の position は
+  leader の `MtpDrafter` は peer の executor と sequence を保持し、既定の非同期マルチランク経路
+  （`SHELF_MTP_MULTI_RANK_ASYNC=1`、既定有効。`0` で従来の同期フォールバックへ切替可能）では、
+  常駐ワーカーが各 rank のストリームへ最大 4 段を連続投入する。K=2・3 では最終段で各ストリームの完了を待ち、全段の実行状態を検査する。
+  各 rank は自身の target `normed_token_hidden` をローカル `hidden_cache` へ保持し、Depth 間の
+  hidden 収集は各 GPU ローカルで `launch_mtp_depth_handoff` により完結させるため、Depth ごとの
+  D2H / 3×H2D ブロードキャストとホスト同期が発生しない。窓マスクは 2 個のピン留めバッファにそれぞれ 2 段分の独立した領域を持ち、グループの完了後に再利用する。窓内に収まる区間では `mask_all_ones` により転送を省略する。
+  マルチ GPU のドラフター executor では、ROCm CLR における `TpContinuousGraph` キャプチャ後の
+  他ランク AQL カーネル間フェンス遅延増加が後続 target verify へ波及するのを防ぐため、
+  `draft_executor` 側のみ HIP Graph キャプチャを無効化している（target 側の AR / DECODE / VERIFY
+  グラフおよび単一 GPU ドラフターグラフは影響を受けない）。peer の position は
   leader と同じ値へ進め、rewind も同時に適用する。peer sequence は `mtp.active` の
-  並びではなく drafter slot に対応させる。hidden 入力は leader の hidden を host 経由で
-  peer の `input_hidden` へ配る。窓マスクのホストバッファは、各 rank の stream への転送が
-  完了するまで保持する。wide hidden の first pass が複数行を処理した場合、次の深さは
+  並びではなく drafter slot に対応させる。wide hidden の first pass が複数行を処理した場合、次の深さは
   その request の最終行から開始する。
 
 ## Round
@@ -270,10 +284,14 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    MTP normed hidden、position は `position + i - 1`。greedy で `draft[i]` を得る。
    単一 GPU で非分割の EXL3-INT8 6-bit `lm_head` を使う場合、target Executor がロード時に
    3-bit の語彙テーブルを構築する。通常のデコード、target verify、MTP ドラフトは同じ
-   テーブルを参照する。1〜4 行は FP16 の積和、5〜64 行は gfx12 の INT8 WMMA で候補ブロックを選び、
+   テーブルを参照する。マルチ GPU で語彙分割された EXL3-INT8 6-bit `lm_head` を使う場合も、
+   各 rank の MTP ドラフターがロード時にローカル語彙シャード用の 3-bit テーブルを構築し、
+   上位候補ブロックを 6-bit で厳密再評価した後に `launch_mtp_sharded_argmax_handoff` で
+   各 rank の候補間の greedy argmax を取得する。1〜4 行は FP16 の積和、5〜64 行は gfx12 の INT8 WMMA で候補ブロックを選び、
    元の重みで精査する。65 行以上または厳密な logits を要求する場合はフル 6-bit 射影を使う。
    `SHELF_MTP_COARSE_HEAD_KEEP` でドラフト側の精査数を上書きできる。
    `SHELF_MTP_COARSE_HEAD=0` でドラフト側の射影をフル 6-bit に戻せる。
+   `SHELF_MTP_MULTI_RANK_ASYNC=0` でマルチ GPU ドラフトのゼロホスト同期パイプラインを無効化できる。
    検証の行数やバッチ構成が変わると、近接した logits の丸めで greedy の生成列が変わる場合がある。
    [分割実行と greedy の実測](../perf/qwen4-mtp-ranks.md) を参照。
    同一 draft 長かつ単一 rank の batch / 単発 draft では、`submit_batch` と
@@ -398,7 +416,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - `src/shelf/inference/execution/optimized_dispatch.hip`（mul24 split の容量固定）
 - `src/shelf/inference/execution/paged_attention_dispatch.hip`（QSA split の容量固定）
 
-- `include/shelf/kernels/fused/mtp_batch_ops.h` / `src/shelf/kernels/fused/mtp_batch_ops.hip`（`launch_mtp_restore_spec_state_batch` / `launch_mtp_depth_handoff`）
+- `include/shelf/kernels/fused/mtp_batch_ops.h` / `src/shelf/kernels/fused/mtp_batch_ops.hip`（`launch_mtp_restore_spec_state_batch` / `launch_mtp_depth_handoff` / `launch_mtp_sharded_argmax_handoff`）
 - `include/shelf/runtime/mtp/mtp_drafter.h`（`MtpDrafterInput`、`mtp_drafter_rows`、`MtpBatchScratch`）
 - `include/shelf/models/qwen35/model/lower_to_primitives.h`（`emit_normed_token_hidden`）
 - `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
@@ -422,7 +440,8 @@ required test:
 - `test_compute_mtp_rejects_dflash2` / `test_compute_mtp_rejects_tp2` /
   `test_compute_mtp_drafts_reject_over_ceiling`
 - `test_mtp_prefill_batch` / `test_mtp_prefill_1tok`（1 トークン prefill 時のバッチ集計・prefix-cache 残余 1 トークン回帰・複数スロット N-gram ハイブリッド検証）
-- `test_mtp_batch_ops`（`launch_mtp_restore_spec_state_batch`・`launch_mtp_depth_handoff` のビット一致および境界検証）
+- `test_mtp_batch_ops`（`launch_mtp_restore_spec_state_batch`・`launch_mtp_depth_handoff`・`launch_mtp_sharded_argmax_handoff` のビット一致および境界検証）
+- `test_mtp_reserve`（マルチ GPU 3-bit `head_screen` 予約・精査ブロック配分・適応 K しきい値検証）
 
 optional external test:
 

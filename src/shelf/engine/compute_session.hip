@@ -4,6 +4,7 @@
 
 #include <shelf/core/memory/size_format.h>
 #include <shelf/inference/execution/gemm_lt.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/loaded_model.h>
@@ -930,12 +931,29 @@ Status ComputeSession::initialize_tensor_parallel() {
             runtime::mtp::mtp_drafter_kv_dtype(state.config_.kv_cache_dtype);
         tp_config.mtp_batch.max_requests =
             state.config_.mtp_serve ? mtp_batch_requests(num_drafts) : 1u;
-        tp_config.mtp_reserve = [](const shelf::runtime::TpRankModel& model,
-                                   const shelf::runtime::mtp::MtpDraftGeometry& geometry,
-                                   const runtime::MtpBatchReserveConfig& cfg,
-                                   const shelf::state::GdnStatePoolLayout& layout,
-                                   uint32_t tp_rank) {
-            return models::mtp_batch_reserve_bytes(model, geometry, cfg, layout, tp_rank);
+        tp_config.mtp_reserve = [require_exact = state.config_.require_exact_logits](
+                                    const shelf::runtime::TpRankModel& model,
+                                    const shelf::runtime::mtp::MtpDraftGeometry& geometry,
+                                    const runtime::MtpBatchReserveConfig& cfg,
+                                    const shelf::state::GdnStatePoolLayout& layout,
+                                    uint32_t tp_rank) {
+            std::size_t bytes =
+                models::mtp_batch_reserve_bytes(model, geometry, cfg, layout, tp_rank);
+            if (bytes != 0u && !require_exact && runtime::mtp::mtp_coarse_head_enabled()) {
+                const auto* head = model.lm_head();
+                if (head != nullptr && head->encoding == weights::MatrixEncoding::Exl3 &&
+                    head->exl3_ka == 6u && !head->exl3_half &&
+                    head->exl3_rate_blocks.ndim() == 0u &&
+                    head->k_padded == head->cols && !head->cpu_moe_nmajor &&
+                    (model.mtp_uses_per_rank_input() ? head->partition.has_value() : tp_rank == 0u)) {
+                    const std::size_t table = kernel::head_screen_table_bytes(
+                        static_cast<uint32_t>(head->rows),
+                        static_cast<uint32_t>(head->cols),
+                        kernel::default_head_screen_mode());
+                    if (table != 0u) bytes += table + 1024u;
+                }
+            }
+            return bytes;
         };
     }
 

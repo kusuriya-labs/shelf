@@ -225,6 +225,7 @@ struct MtpDeferredWarmup {
 
 struct MtpServeContext {
     bool wide_verify = false;
+    bool multi_rank_async = false;
     bool enabled = false;
     uint32_t drafts = 4;
     shelf::runtime::mtp::MtpSpecBatchContext batch;
@@ -757,7 +758,8 @@ struct ServeController::Impl {
         const uint32_t total_concurrent =
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
         const bool ar_regime =
-            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, total_concurrent, mtp.wide_verify) == 0u;
+            shelf::runtime::mtp::mtp_adaptive_drafts(
+                mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async) == 0u;
         for (const MtpDeferredWarmup& w : warmups) {
             std::size_t active_idx = mtp.active.size();
             for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
@@ -1061,7 +1063,8 @@ struct ServeController::Impl {
         const uint32_t total_concurrent =
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
         const bool ar_regime =
-            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, total_concurrent, mtp.wide_verify) == 0u;
+            shelf::runtime::mtp::mtp_adaptive_drafts(
+                mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async) == 0u;
 
         std::vector<std::size_t> finished_pending_indices;
         for (const PrefillItem& item : items) {
@@ -1220,7 +1223,8 @@ struct ServeController::Impl {
             if (req->generated < req->max_new_tokens) ++runnable_requests;
         }
         const uint32_t effective_drafts =
-            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, runnable_requests, mtp.wide_verify);
+            shelf::runtime::mtp::mtp_adaptive_drafts(
+                mtp.drafts, runnable_requests, mtp.wide_verify, mtp.multi_rank_async);
         for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
             MtpRequest& request = *mtp.active[i];
             if (request.generated >= request.max_new_tokens) continue;
@@ -2122,6 +2126,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                        ? 4u : self.state.config_.resolved.mtp_drafts)
                 : self.state.config_.mtp_drafts;
         shelf::runtime::mtp::MtpDrafterConfig mtp_config;
+        mtp_config.require_exact_logits = self.state.config_.require_exact_logits;
         mtp_config.num_drafts = self.mtp.drafts;
         mtp_config.copy_drafts = self.state.config_.hybrid_copy_drafts();
         mtp_config.window_tokens = static_cast<uint32_t>(self.state.config_.mtp_window);
@@ -2196,6 +2201,9 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             self.state.config_.tp == 1u && self.state.config_.expert_parallel == 1u &&
             self.state.config_.pipeline_parallel == 1u && !self.mtp.batch.drafters.front()->serial_verify &&
             self.state.executor().verify_batch_row_budget() >= 64u;
+        self.mtp.multi_rank_async =
+            !self.mtp.wide_verify && !self.mtp.batch.drafters.front()->serial_verify &&
+            self.mtp.batch.rank_workers != nullptr;
         for (uint32_t i = 0u; i < max_slots; ++i) {
             self.mtp.free_slots.push_back(max_slots - 1u - i);
         }

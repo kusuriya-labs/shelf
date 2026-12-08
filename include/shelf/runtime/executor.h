@@ -210,6 +210,8 @@ using GeometryValidator = std::function<Status(
     const PagedKVPool&)>;
 
 struct ExecutorConfig {
+    bool pipeline_draft_depths = false;
+    uint32_t staging_slots() const noexcept { return pipeline_draft_depths ? 4u : 2u; }
     GeometryValidator validate_geometry;
     uint32_t max_batch_rows = 0;
     uint32_t max_scheduled_requests = 0;

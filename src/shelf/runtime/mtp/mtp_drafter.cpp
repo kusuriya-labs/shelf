@@ -13,11 +13,151 @@
 #include <shelf/runtime/kv_pages.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace shelf::runtime::mtp {
+
+struct MtpRankWorkerPool {
+    std::vector<int> peer_devices;
+    std::vector<std::thread> threads;
+    std::vector<Status> statuses;
+    Status (*task_fn)(void*, uint32_t, hipError_t) = nullptr;
+    void* task_ctx = nullptr;
+    std::atomic<uint64_t> generation{0u};
+    std::atomic<uint32_t> completed{0u};
+    std::atomic<uint32_t> sleeping{0u};
+    std::atomic<bool> stop{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::condition_variable done_cv;
+
+    static void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+    }
+
+    explicit MtpRankWorkerPool(std::vector<int> peers)
+        : peer_devices(std::move(peers)), statuses(peer_devices.size() + 1u, Status::make_ok()) {
+        const uint32_t num_peers = static_cast<uint32_t>(peer_devices.size());
+        threads.reserve(num_peers);
+    }
+
+    Status start() try {
+        const uint32_t num_peers = static_cast<uint32_t>(peer_devices.size());
+        for (uint32_t w = 0u; w < num_peers; ++w) {
+            threads.emplace_back([this, w, num_peers]() {
+                const uint32_t rank = w + 1u;
+                const auto device_error = hipSetDevice(peer_devices[w]);
+                uint64_t seen = 0u;
+                for (;;) {
+                    uint64_t cur = generation.load(std::memory_order_acquire);
+                    if (cur == seen) {
+                        for (int spin = 0; spin < 1024; ++spin) {
+                            cur = generation.load(std::memory_order_acquire);
+                            if (cur != seen || stop.load(std::memory_order_acquire)) break;
+                            cpu_relax();
+                        }
+                        if (cur == seen && !stop.load(std::memory_order_acquire)) {
+                            std::unique_lock<std::mutex> lk(mutex);
+                            sleeping.fetch_add(1u, std::memory_order_seq_cst);
+                            cv.wait(lk, [&]() {
+                                return generation.load(std::memory_order_seq_cst) != seen ||
+                                       stop.load(std::memory_order_acquire);
+                            });
+                            sleeping.fetch_sub(1u, std::memory_order_seq_cst);
+                            cur = generation.load(std::memory_order_acquire);
+                        }
+                    }
+                    if (stop.load(std::memory_order_acquire) && cur == seen) break;
+                    seen = cur;
+                    statuses[rank] = task_fn(task_ctx, rank, device_error);
+                    if (completed.fetch_add(1u, std::memory_order_acq_rel) + 1u == num_peers) {
+                        std::lock_guard<std::mutex> lk(mutex);
+                        done_cv.notify_one();
+                    }
+                }
+            });
+        }
+        return Status::make_ok();
+    } catch (const std::exception& e) {
+        return Status::invalid_state(e.what(), __FILE__, __LINE__);
+    }
+
+    ~MtpRankWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            stop.store(true, std::memory_order_release);
+        }
+        cv.notify_all();
+        for (std::thread& t : threads) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    template <typename Fn, typename Abort>
+    Status run(Fn&& fn, Abort&& abort) {
+        const uint32_t num_peers = static_cast<uint32_t>(peer_devices.size());
+        auto invoke = [&](uint32_t rank, hipError_t device_error) -> Status {
+            Status result = Status::make_ok();
+            try {
+                result = device_error == hipSuccess ? fn(rank) :
+                    Status::hip_error("hipSetDevice", hipGetErrorString(device_error), __FILE__, __LINE__);
+            } catch (const std::exception& e) {
+                result = Status::invalid_state(e.what(), __FILE__, __LINE__);
+            } catch (...) {
+                result = Status::invalid_state("mtp rank worker failed", __FILE__, __LINE__);
+            }
+            if (!result.ok()) abort(result);
+            return result;
+        };
+        task_fn = [](void* raw, uint32_t rank, hipError_t error) -> Status {
+            return (*static_cast<decltype(invoke)*>(raw))(rank, error);
+        };
+        task_ctx = &invoke;
+        for (auto& st : statuses) st = Status::make_ok();
+        completed.store(0u, std::memory_order_release);
+        if (num_peers != 0u) {
+            generation.fetch_add(1u, std::memory_order_seq_cst);
+            if (sleeping.load(std::memory_order_seq_cst) != 0u) {
+                std::lock_guard<std::mutex> lk(mutex);
+                cv.notify_all();
+            }
+        }
+        statuses[0] = invoke(0u, hipSuccess);
+        if (num_peers != 0u) {
+            for (int spin = 0; spin < 4096; ++spin) {
+                if (completed.load(std::memory_order_acquire) >= num_peers) break;
+                cpu_relax();
+            }
+            if (completed.load(std::memory_order_acquire) < num_peers) {
+                std::unique_lock<std::mutex> lk(mutex);
+                done_cv.wait(lk, [&]() {
+                    return completed.load(std::memory_order_acquire) >= num_peers;
+                });
+            }
+        }
+        for (const Status& st : statuses) {
+            if (!st.ok()) return st;
+        }
+        return Status::make_ok();
+    }
+};
+
+void MtpRankWorkerPoolDeleter::operator()(MtpRankWorkerPool* pool) const noexcept {
+    delete pool;
+}
 
 bool mtp_coarse_head_enabled() noexcept {
     if (::shelf::kernel::default_head_screen_mode() == ::shelf::kernel::HeadScreenMode::Off) {
@@ -27,6 +167,31 @@ bool mtp_coarse_head_enabled() noexcept {
     if (value == nullptr || value[0] == '\0') return true;
     return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
            std::strcmp(value, "no") != 0;
+}
+
+uint32_t mtp_sharded_head_screen_hot(
+    uint32_t global_hot,
+    uint32_t local_vocab,
+    uint32_t shard_count) noexcept {
+    if (global_hot == 0u || local_vocab < 128u || shard_count == 0u) return 0u;
+    const uint32_t per_rank =
+        std::max<uint32_t>(1u, (global_hot + shard_count - 1u) / shard_count);
+    return std::min(per_rank, local_vocab / 128u);
+}
+
+bool mtp_sharded_head_screen_eligible(
+    uint32_t local_vocab,
+    uint32_t global_vocab,
+    uint32_t hidden_size,
+    uint32_t exl3_ka,
+    bool half_rate,
+    bool has_rate_blocks) noexcept {
+    if (local_vocab == 0u || global_vocab <= local_vocab || hidden_size == 0u) return false;
+    if ((local_vocab % 128u) != 0u || (hidden_size % 128u) != 0u) return false;
+    if ((local_vocab / 128u) > ::shelf::kernel::kHeadScreenMaxBlocks) return false;
+    if (exl3_ka != 6u || half_rate || has_rate_blocks) return false;
+    return ::shelf::kernel::head_screen_table_bytes(
+               local_vocab, hidden_size, ::shelf::kernel::HeadScreenMode::Bit3) != 0u;
 }
 
 kernel::KVCacheDType mtp_drafter_kv_dtype(
@@ -95,6 +260,16 @@ bool mtp_draft0_graph_enabled() noexcept {
     return enabled;
 }
 
+bool mtp_multi_rank_async_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("SHELF_MTP_MULTI_RANK_ASYNC");
+        if (value == nullptr || value[0] == '\0') return true;
+        return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+               std::strcmp(value, "no") != 0;
+    }();
+    return enabled;
+}
+
 hipError_t alloc_mapped_pinned_int32(std::size_t elems, int32_t*& host_out, int32_t*& dev_out) {
     host_out = nullptr;
     dev_out = nullptr;
@@ -138,6 +313,173 @@ struct DraftPipelineGuard {
         }
     }
 };
+
+void free_sharded_argmax_sync(MtpShardedArgmaxSync& sync) noexcept {
+    if (sync.host_buffer != nullptr) {
+        (void)hipHostFree(sync.host_buffer);
+        sync.host_buffer = nullptr;
+    }
+    sync.device_buffers.fill(nullptr);
+    sync.num_ranks = 0u;
+    sync.next_slot = 0u;
+}
+
+Status init_sharded_argmax_sync(MtpShardedArgmaxSync& sync, const std::vector<int>& devices) {
+    free_sharded_argmax_sync(sync);
+    if (devices.empty() || devices.size() > ::shelf::kernel::kMtpMaxShardedRanks) {
+        return Status::out_of_range("mtp sharded argmax rank count out of range",
+                                    __FILE__, __LINE__);
+    }
+    const std::size_t bytes = ::shelf::kernel::mtp_sharded_argmax_buffer_bytes();
+    hipError_t err = hipHostMalloc(
+        &sync.host_buffer, bytes, hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable);
+    if (err != hipSuccess || sync.host_buffer == nullptr) {
+        sync.host_buffer = nullptr;
+        return Status::hip_error("hipHostMalloc mtp sharded argmax sync",
+                                 hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    std::memset(sync.host_buffer, 0, bytes);
+    for (std::size_t r = 0u; r < devices.size(); ++r) {
+        auto scope = gpu::ScopedDevice::create(devices[r]);
+        if (!scope.ok()) {
+            free_sharded_argmax_sync(sync);
+            return scope.status();
+        }
+        void* dev_ptr = nullptr;
+        err = hipHostGetDevicePointer(&dev_ptr, sync.host_buffer, 0u);
+        if (err != hipSuccess || dev_ptr == nullptr) {
+            free_sharded_argmax_sync(sync);
+            return Status::hip_error("hipHostGetDevicePointer mtp sharded argmax sync",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        sync.device_buffers[r] = dev_ptr;
+    }
+    sync.num_ranks = static_cast<uint32_t>(devices.size());
+    sync.next_slot = 0u;
+    return Status::make_ok();
+}
+
+void sharded_argmax_set_aborted(MtpShardedArgmaxSync& sync, uint32_t flag) noexcept {
+    if (sync.host_buffer == nullptr) return;
+    auto* ptr = reinterpret_cast<uint32_t*>(
+        static_cast<uint8_t*>(sync.host_buffer) +
+        ::shelf::kernel::mtp_sharded_argmax_aborted_offset());
+    __atomic_store_n(ptr, flag, __ATOMIC_RELEASE);
+}
+
+struct MultiRankDraftGuard {
+    std::array<Executor*, ::shelf::kernel::kMtpMaxShardedRanks> executors{};
+    std::array<hipStream_t, ::shelf::kernel::kMtpMaxShardedRanks> streams{};
+    std::array<int, ::shelf::kernel::kMtpMaxShardedRanks> devices{};
+    uint32_t num_ranks = 0u;
+    MtpShardedArgmaxSync* sync = nullptr;
+    bool completed = false;
+
+    void abort(const Status& reason) const {
+        if (sync != nullptr) sharded_argmax_set_aborted(*sync, 1u);
+        for (uint32_t r = 0u; r < num_ranks; ++r) {
+            if (executors[r] == nullptr) continue;
+            if (executors[r]->tp_barrier != nullptr) {
+                executors[r]->tp_barrier->abort(reason);
+            }
+            if (executors[r]->ep_barrier != nullptr) {
+                executors[r]->ep_barrier->abort(reason);
+            }
+        }
+    }
+
+    ~MultiRankDraftGuard() {
+        if (completed) return;
+        abort(Status::invalid_state("mtp multi-rank async draft aborted", __FILE__, __LINE__));
+        bool drained = true;
+        for (uint32_t r = 0u; r < num_ranks; ++r) {
+            if (executors[r] == nullptr) continue;
+            auto scope = gpu::ScopedDevice::create(devices[r]);
+            if (!scope.ok() || hipStreamSynchronize(streams[r]) != hipSuccess) drained = false;
+            executors[r]->active_submission_id = 0u;
+        }
+        if (drained && sync != nullptr && sync->host_buffer != nullptr) {
+            std::memset(sync->host_buffer, 0, ::shelf::kernel::mtp_sharded_argmax_buffer_bytes());
+            sync->next_slot = 0u;
+        }
+    }
+};
+
+Status reduce_sharded_sampled_tokens_host(
+    const Executor* const* executors,
+    const MtpShardedHeadInfo* const* infos,
+    const int* devices,
+    uint32_t num_ranks,
+    uint32_t count,
+    int32_t* rank0_sampled_dev,
+    hipStream_t rank0_stream) {
+    if (count == 0u || num_ranks == 0u) return Status::make_ok();
+    std::vector<float> best_val(count, -INFINITY);
+    std::vector<int32_t> best_id(count, 0);
+    std::vector<int32_t> local_ids(count, 0);
+    std::vector<float> row_val(1u, 0.0f);
+    for (uint32_t r = 0u; r < num_ranks; ++r) {
+        if (executors[r] == nullptr || infos[r] == nullptr || !infos[r]->enabled) {
+            return Status::invalid_state("mtp sharded fallback reduce missing rank state",
+                                         __FILE__, __LINE__);
+        }
+        auto scope = gpu::ScopedDevice::create(devices[r]);
+        if (!scope.ok()) return scope.status();
+        const int32_t* sampled_ptr = executors[r]->sampled_tokens.data<int32_t>();
+        const float* logits_ptr = executors[r]->logits.data<float>();
+        if (sampled_ptr == nullptr || logits_ptr == nullptr) {
+            return Status::invalid_state("mtp sharded fallback reduce missing tensors",
+                                         __FILE__, __LINE__);
+        }
+        hipError_t err = hipMemcpy(
+            local_ids.data(), sampled_ptr, count * sizeof(int32_t), hipMemcpyDeviceToHost);
+        if (err != hipSuccess) {
+            return Status::hip_error("mtp sharded fallback sampled d2h",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        const std::size_t stride = executors[r]->logits.strides_data()[0];
+        for (uint32_t b = 0u; b < count; ++b) {
+            const int32_t lid = local_ids[b];
+            const uint32_t uid =
+                (lid >= 0 && static_cast<uint32_t>(lid) < infos[r]->local_vocab)
+                    ? static_cast<uint32_t>(lid)
+                    : 0u;
+            err = hipMemcpy(
+                row_val.data(), logits_ptr + static_cast<std::size_t>(b) * stride + uid,
+                sizeof(float), hipMemcpyDeviceToHost);
+            if (err != hipSuccess) {
+                return Status::hip_error("mtp sharded fallback logit d2h",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            const float v = row_val[0];
+            const int32_t gid = static_cast<int32_t>(infos[r]->local_offset + uid);
+            if (r == 0u) {
+                best_val[b] = v;
+                best_id[b] = gid;
+            } else {
+                const bool best_nan = std::isnan(best_val[b]);
+                const bool cur_nan = std::isnan(v);
+                if ((best_nan && (!cur_nan || gid < best_id[b])) ||
+                    (!cur_nan &&
+                     (v > best_val[b] || (v == best_val[b] && gid < best_id[b])))) {
+                    best_val[b] = v;
+                    best_id[b] = gid;
+                }
+            }
+        }
+    }
+    auto scope0 = gpu::ScopedDevice::create(devices[0]);
+    if (!scope0.ok()) return scope0.status();
+    hipError_t err = hipMemcpyAsync(
+        rank0_sampled_dev, best_id.data(), count * sizeof(int32_t),
+        hipMemcpyHostToDevice, rank0_stream);
+    if (err == hipSuccess) err = hipStreamSynchronize(rank0_stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("mtp sharded fallback sampled h2d",
+                                 hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
 
 Status ensure_pinned_mask_staging(uint8_t* (&slots)[2], std::size_t& capacity,
                                   std::size_t required) {
@@ -363,6 +705,78 @@ Status copy_hidden_to_all(MtpDrafter& drafter, const gpu::Tensor& source,
     Status st = copy_hidden_to_input(drafter, source, source_row_offset, rows, stream,
                                      dst_row);
     if (!st.ok()) return st;
+    if (rows == 0u || drafter.peers.empty()) return Status::make_ok();
+    const void* src_ptr = source.data<void>();
+    const bool from_cache =
+        drafter.hidden_cache.ndim() != 0u && src_ptr == drafter.hidden_cache.data<void>();
+    const bool from_target =
+        drafter.target_executor != nullptr &&
+        drafter.target_executor->normed_token_hidden.data<void>() != nullptr &&
+        src_ptr == drafter.target_executor->normed_token_hidden.data<void>();
+    const bool from_draft_norm =
+        draft_executor(drafter).normed_token_hidden.data<void>() != nullptr &&
+        src_ptr == draft_executor(drafter).normed_token_hidden.data<void>();
+    const bool from_draft_input =
+        draft_executor(drafter).input_hidden.data<void>() != nullptr &&
+        src_ptr == draft_executor(drafter).input_hidden.data<void>();
+    if (from_cache || from_target || from_draft_norm || from_draft_input) {
+        bool all_local = true;
+        for (const MtpDraftPeer& peer : drafter.peers) {
+            if (peer.executor == nullptr || peer.executor->input_hidden.data<void>() == nullptr) {
+                all_local = false;
+                break;
+            }
+            if (from_cache &&
+                (peer.owner == nullptr || peer.owner->hidden_cache.ndim() == 0u ||
+                 peer.owner->hidden_cache.data<void>() == nullptr ||
+                 rows > peer.owner->hidden_cache.dim(0) ||
+                 source_row_offset > peer.owner->hidden_cache.dim(0) - rows)) {
+                all_local = false;
+                break;
+            }
+            if (from_target &&
+                (peer.owner == nullptr || peer.owner->target_executor == nullptr ||
+                 peer.owner->target_executor->normed_token_hidden.data<void>() == nullptr)) {
+                all_local = false;
+                break;
+            }
+            if (from_draft_norm && peer.executor->normed_token_hidden.data<void>() == nullptr) {
+                all_local = false;
+                break;
+            }
+        }
+        if (all_local) {
+            const std::size_t row_bytes =
+                static_cast<std::size_t>(drafter.hidden_width) * sizeof(bf16_t);
+            const std::size_t src_off = static_cast<std::size_t>(source_row_offset) * row_bytes;
+            const std::size_t dst_off = static_cast<std::size_t>(dst_row) * row_bytes;
+            const std::size_t bytes = static_cast<std::size_t>(rows) * row_bytes;
+            for (const MtpDraftPeer& peer : drafter.peers) {
+                auto scope = shelf::gpu::ScopedDevice::create(peer.device);
+                if (!scope.ok()) return scope.status();
+                const void* peer_src = nullptr;
+                if (from_cache) {
+                    peer_src = peer.owner->hidden_cache.data<void>();
+                } else if (from_target) {
+                    peer_src = peer.owner->target_executor->normed_token_hidden.data<void>();
+                } else if (from_draft_norm) {
+                    peer_src = peer.executor->normed_token_hidden.data<void>();
+                } else {
+                    peer_src = peer.executor->input_hidden.data<void>();
+                }
+                void* peer_dst = peer.executor->input_hidden.data<void>();
+                const hipError_t err = hipMemcpyAsync(
+                    static_cast<std::uint8_t*>(peer_dst) + dst_off,
+                    static_cast<const std::uint8_t*>(peer_src) + src_off,
+                    bytes, hipMemcpyDeviceToDevice, peer.stream);
+                if (err != hipSuccess) {
+                    return Status::hip_error("mtp peer local hidden input copy",
+                                             hipGetErrorString(err), __FILE__, __LINE__);
+                }
+            }
+            return Status::make_ok();
+        }
+    }
     return copy_hidden_to_peer_inputs(drafter, source, source_row_offset, rows, stream,
                                       dst_row);
 }
@@ -379,19 +793,45 @@ Status cache_target_hidden(MtpDrafter& drafter, const Executor& target,
         dst_row > drafter.hidden_cache.dim(0) - rows) {
         return Status::out_of_range("mtp hidden cache rows exceeded", __FILE__, __LINE__);
     }
-    auto scope = shelf::gpu::ScopedDevice::create(drafter.target_device);
-    if (!scope.ok()) return scope.status();
     const std::size_t width = drafter.hidden_width;
-    const hipError_t err = hipMemcpyAsync(
-        static_cast<std::uint8_t*>(drafter.hidden_cache.data<void>()) +
-            static_cast<std::size_t>(dst_row) * width * sizeof(bf16_t),
-        static_cast<const std::uint8_t*>(target.normed_token_hidden.data<void>()) +
-            static_cast<std::size_t>(row_base) * width * sizeof(bf16_t),
-        static_cast<std::size_t>(rows) * width * sizeof(bf16_t),
-        hipMemcpyDeviceToDevice, stream);
-    if (err != hipSuccess) {
-        return Status::hip_error("mtp hidden cache copy", hipGetErrorString(err),
-                                 __FILE__, __LINE__);
+    const std::size_t row_bytes = width * sizeof(bf16_t);
+    {
+        auto scope = shelf::gpu::ScopedDevice::create(drafter.target_device);
+        if (!scope.ok()) return scope.status();
+        const hipError_t err = hipMemcpyAsync(
+            static_cast<std::uint8_t*>(drafter.hidden_cache.data<void>()) +
+                static_cast<std::size_t>(dst_row) * row_bytes,
+            static_cast<const std::uint8_t*>(target.normed_token_hidden.data<void>()) +
+                static_cast<std::size_t>(row_base) * row_bytes,
+            static_cast<std::size_t>(rows) * row_bytes,
+            hipMemcpyDeviceToDevice, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("mtp hidden cache copy", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+    for (const MtpDraftPeer& peer : drafter.peers) {
+        if (peer.owner == nullptr || peer.owner->target_executor == nullptr ||
+            peer.owner->target_executor->normed_token_hidden.data<void>() == nullptr ||
+            peer.owner->hidden_cache.ndim() == 0u ||
+            rows > peer.owner->hidden_cache.dim(0) ||
+            dst_row > peer.owner->hidden_cache.dim(0) - rows) {
+            continue;
+        }
+        auto scope = shelf::gpu::ScopedDevice::create(peer.device);
+        if (!scope.ok()) return scope.status();
+        const hipError_t err = hipMemcpyAsync(
+            static_cast<std::uint8_t*>(peer.owner->hidden_cache.data<void>()) +
+                static_cast<std::size_t>(dst_row) * row_bytes,
+            static_cast<const std::uint8_t*>(
+                peer.owner->target_executor->normed_token_hidden.data<void>()) +
+                static_cast<std::size_t>(row_base) * row_bytes,
+            static_cast<std::size_t>(rows) * row_bytes,
+            hipMemcpyDeviceToDevice, peer.stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("mtp peer hidden cache copy", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
     }
     return Status::make_ok();
 }
@@ -677,6 +1117,22 @@ Status mtp_restore_draft_snapshot(MtpDrafter& drafter,
             return Status::hip_error("mtp restore hidden", hipGetErrorString(copy),
                                      __FILE__, __LINE__);
         }
+        for (const MtpDraftPeer& peer : drafter.peers) {
+            if (peer.owner == nullptr || peer.owner->hidden_cache.ndim() == 0u ||
+                snapshot.last_tokens.size() > peer.owner->hidden_cache.dim(0)) {
+                continue;
+            }
+            auto peer_scope = shelf::gpu::ScopedDevice::create(peer.device);
+            if (!peer_scope.ok()) return peer_scope.status();
+            hipError_t pcopy = hipMemcpyAsync(peer.owner->hidden_cache.data<void>(),
+                                              snapshot.hidden.data(), bytes,
+                                              hipMemcpyHostToDevice, peer.stream);
+            if (pcopy == hipSuccess) pcopy = hipStreamSynchronize(peer.stream);
+            if (pcopy != hipSuccess) {
+                return Status::hip_error("mtp restore peer hidden", hipGetErrorString(pcopy),
+                                         __FILE__, __LINE__);
+            }
+        }
     }
     Status st = load_mtp_ring(drafter, snapshot.ring_k[0], snapshot.ring_v[0], stream);
     if (!st.ok()) return st;
@@ -716,16 +1172,25 @@ bool draft_ring_enabled() noexcept {
     return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
 }
 
+uint64_t draft_sink_rows(uint32_t sink) noexcept {
+    return (static_cast<uint64_t>(sink) + kDraftWindowBlockTokens - 1u) /
+        kDraftWindowBlockTokens * kDraftWindowBlockTokens;
+}
+
+uint32_t draft_sink_pages(uint32_t sink, uint32_t page_tokens, uint32_t ring_pages) noexcept {
+    if (page_tokens == 0u) return 0u;
+    return static_cast<uint32_t>(std::min<uint64_t>(
+        ring_pages, (draft_sink_rows(sink) + page_tokens - 1u) / page_tokens));
+}
+
 uint32_t draft_ring_pages(const MtpDrafterConfig& options) noexcept {
-    if (!draft_ring_enabled()) return 0u;
-    if (options.window_tokens == 0u || options.page_tokens == 0u) return 0u;
-    const uint64_t tokens = static_cast<uint64_t>(options.sink_tokens) +
-                            options.window_tokens + options.verify_drafts() + 1u;
-    const uint64_t ring64 = static_cast<uint64_t>(spec_pages_for_tokens(
-                                static_cast<uint32_t>(tokens), options.page_tokens)) + 1u;
-    const uint32_t logical =
-        ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
-    return ring64 < logical ? static_cast<uint32_t>(ring64) : logical;
+    if (!draft_ring_enabled() || options.window_tokens == 0u || options.page_tokens == 0u) return 0u;
+    const uint32_t logical = ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
+    const uint64_t rolling_tokens = static_cast<uint64_t>(options.window_tokens) +
+        options.verify_drafts() + kDraftWindowBlockTokens;
+    const uint64_t rolling_pages = (rolling_tokens + options.page_tokens - 1u) / options.page_tokens + 1u;
+    const uint64_t sink_pages = draft_sink_pages(options.sink_tokens, options.page_tokens, logical);
+    return static_cast<uint32_t>(std::min<uint64_t>(logical, sink_pages + rolling_pages));
 }
 
 uint32_t draft_mask_bytes(uint32_t max_seq_len) noexcept {
@@ -799,33 +1264,27 @@ Status upload_window_mask(MtpDrafter& drafter, std::span<const uint8_t> host,
 
 Status fill_draft_window_mask(MtpDrafter& drafter, uint32_t prefix,
                               uint32_t rows, hipStream_t stream,
-                              uint32_t staging_slot = 0u) {
+                              uint32_t staging_slot = 0u,
+                              bool sync_host = false) {
     if (drafter.mask_bytes == 0u || drafter.window_tokens == 0u) return Status::make_ok();
     void* dst = draft_executor(drafter).input_mask.data<void>();
     if (dst == nullptr || rows == 0u) return Status::make_ok();
     const uint32_t bytes = drafter.mask_bytes;
     const std::size_t total_bytes = static_cast<std::size_t>(rows) * bytes;
-    if (drafter.peers.empty()) {
-        auto& slots = drafter.shared_draft != nullptr
-            ? drafter.shared_draft->mask_staging_pinned
-            : drafter.mask_staging_pinned;
-        auto& capacity = drafter.shared_draft != nullptr
-            ? drafter.shared_draft->mask_staging_bytes
-            : drafter.mask_staging_bytes;
-        Status alloc = ensure_pinned_mask_staging(slots, capacity, total_bytes);
-        if (!alloc.ok()) return alloc;
-        uint8_t* pinned = slots[staging_slot & 1u];
-        std::memset(pinned, 0, total_bytes);
-        fill_draft_window_mask_rows(pinned, bytes, drafter.sink_tokens,
-                                    drafter.window_tokens, prefix, rows,
-                                    drafter.kv_valid_from, drafter.sink_valid);
-        return upload_window_mask(drafter, {pinned, total_bytes}, stream, false);
-    }
-    std::vector<std::uint8_t> host(total_bytes, 0u);
-    fill_draft_window_mask_rows(host.data(), bytes, drafter.sink_tokens,
+    auto& slots = drafter.shared_draft != nullptr
+        ? drafter.shared_draft->mask_staging_pinned
+        : drafter.mask_staging_pinned;
+    auto& capacity = drafter.shared_draft != nullptr
+        ? drafter.shared_draft->mask_staging_bytes
+        : drafter.mask_staging_bytes;
+    Status alloc = ensure_pinned_mask_staging(slots, capacity, total_bytes);
+    if (!alloc.ok()) return alloc;
+    uint8_t* pinned = slots[staging_slot & 1u];
+    std::memset(pinned, 0, total_bytes);
+    fill_draft_window_mask_rows(pinned, bytes, drafter.sink_tokens,
                                 drafter.window_tokens, prefix, rows,
                                 drafter.kv_valid_from, drafter.sink_valid);
-    return upload_window_mask(drafter, host, stream, true);
+    return upload_window_mask(drafter, {pinned, total_bytes}, stream, sync_host);
 }
 
 Result<PendingBatch> submit_mtp_forward_tokens(
@@ -899,13 +1358,23 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     ScheduledBatch batch = ::shelf::runtime::detail::make_single_request_batch(
         *drafter.sequence, requests, token_ptr, rows, prefix, 1u, compute_logits,
         true, execution_class, false, nullptr, 0u, token_location);
-    if (drafter.window_tokens != 0u) {
-        Status mask = fill_draft_window_mask(drafter, prefix, rows, stream);
+    const MtpShardedHeadInfo& sh_info = drafter.shared_draft != nullptr
+        ? drafter.shared_draft->sharded_head
+        : drafter.sharded_head;
+    batch.sampled_ids_only = !sh_info.enabled && !mtp_top2_enabled();
+    const bool all_ones = draft_window_mask_is_all_ones(drafter, prefix, rows);
+    const bool barriers_ready =
+        draft_executor(drafter).tp_schedules.empty() ||
+        draft_executor(drafter).tp_barrier != nullptr ||
+        draft_executor(drafter).ep_barrier != nullptr;
+    if (!all_ones || !barriers_ready) {
+        Status mask = fill_draft_window_mask(drafter, prefix, rows, stream, 0u, !barriers_ready);
         if (!mask.ok()) return mask;
     }
     ::shelf::runtime::ExecuteBatchOptions options;
     options.use_verify_graph = compute_logits && rows <= 64u;
-    options.mask_all_ones = drafter.window_tokens == 0u;
+    options.mask_all_ones = all_ones;
+    options.require_exact_logits = !compute_logits;
     if (drafter.tp_hook == nullptr) {
         return Status::invalid_state("mtp peers need a tp coordinator", __FILE__,
                                      __LINE__);
@@ -917,8 +1386,33 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     for (const MtpDraftPeer& peer : drafter.peers) {
         aux.push_back(::shelf::runtime::TpAuxRank{peer.executor, {peer.sequence}});
     }
-    return ::shelf::runtime::detail::execute_aux_ranks(
+    auto res = ::shelf::runtime::detail::execute_aux_ranks(
         *drafter.tp_hook, batch, aux, options);
+    if (!res.ok()) return res;
+    const MtpShardedHeadInfo& sh = drafter.shared_draft != nullptr
+        ? drafter.shared_draft->sharded_head
+        : drafter.sharded_head;
+    if (compute_logits && sh.enabled) {
+        std::array<const Executor*, ::shelf::kernel::kMtpMaxShardedRanks> execs{};
+        std::array<const MtpShardedHeadInfo*, ::shelf::kernel::kMtpMaxShardedRanks> infos{};
+        std::array<int, ::shelf::kernel::kMtpMaxShardedRanks> devs{};
+        const uint32_t num_ranks = 1u + static_cast<uint32_t>(drafter.peers.size());
+        execs[0] = &draft_executor(drafter);
+        infos[0] = &sh;
+        devs[0] = drafter.target_device;
+        for (std::size_t r = 0u; r < drafter.peers.size(); ++r) {
+            execs[r + 1u] = drafter.peers[r].executor;
+            infos[r + 1u] = drafter.peers[r].owner->shared_draft != nullptr
+                ? &drafter.peers[r].owner->shared_draft->sharded_head
+                : &drafter.peers[r].owner->sharded_head;
+            devs[r + 1u] = drafter.peers[r].device;
+        }
+        Status red = reduce_sharded_sampled_tokens_host(
+            execs.data(), infos.data(), devs.data(), num_ranks, 1u,
+            res.value().sampled_tokens.data<int32_t>(), stream);
+        if (!red.ok()) return red;
+    }
+    return res;
 }
 
 Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
@@ -1010,6 +1504,7 @@ Result<BatchExecutionOutput> run_target(MtpDrafter& drafter,
         sequence, requests, tokens.data(), static_cast<uint32_t>(tokens.size()), prefix,
         output_rows, compute_logits, sample, execution_class, speculative_verify,
         compute_logits ? &sampling : nullptr, sampling_index);
+    batch.sampled_ids_only = !mtp_top2_enabled();
     if (drafter.tp_hook != nullptr) {
         if (per_rank != nullptr && !per_rank->empty()) {
             return drafter.tp_hook->on_execute(batch, per_rank->data());
@@ -1291,6 +1786,8 @@ Result<bool> split_draft_ranks(const Executor* target,
         return Status::invalid_argument("mtp target is missing", __FILE__, __LINE__);
     if (ranks == nullptr || ranks->empty()) return false;
     const bool split = ranks->front().mtp_input != nullptr;
+    if (split && ranks->size() >= ::shelf::kernel::kMtpMaxShardedRanks)
+        return Status::out_of_range("mtp draft rank count exceeds the limit", __FILE__, __LINE__);
     for (const MtpGdnRankBinding& rank : *ranks) {
         if (rank.pool == nullptr || rank.arena == nullptr ||
             (rank.mtp_input != nullptr) != split ||
@@ -1315,7 +1812,10 @@ Result<Executor> create_draft_executor(
     state::SequenceSlotPool& slot_pool, state::GdnStatePool& gdn_pool,
     state::PagedKVPool& kv_pool, gpu::GpuArena& arena, const TensorParallelContext* tp,
     TpBatchHook* tp_hook, uint32_t tp_rank,
-    const Executor* target) {
+    const Executor* target,
+    hipStream_t init_stream,
+    MtpShardedHeadInfo* sharded_head_out) {
+    if (sharded_head_out != nullptr) *sharded_head_out = MtpShardedHeadInfo{};
     ModelDefinition definition;
     auto& model_input = definition.input;
     model_input.model.geometry.hidden_size = geometry.hidden_size;
@@ -1324,6 +1824,79 @@ Result<Executor> create_draft_executor(
         geometry.num_hidden_layers);
     model_input.model.embed_tokens = input.embed_tokens;
     model_input.lowered = input.lowered;
+
+    MtpShardedHeadInfo sharded{};
+    const void* sharded_trellis = nullptr;
+    const void* sharded_svh = nullptr;
+    uint32_t sharded_hidden = 0u;
+    const ::shelf::kernel::HeadScreenMode screen_mode =
+        ::shelf::kernel::default_head_screen_mode();
+    const bool coarse_head = !options.require_exact_logits && mtp_coarse_head_enabled();
+    if (tp != nullptr && coarse_head &&
+        screen_mode == ::shelf::kernel::HeadScreenMode::Bit3 &&
+        model_input.lowered.graph.external_outputs.size() >= 3u) {
+        auto& pg = model_input.lowered.graph;
+        const ValueId logits_id = pg.external_outputs[1];
+        std::size_t logits_node_idx = pg.nodes.size();
+        std::size_t sampling_node_idx = pg.nodes.size();
+        for (std::size_t ni = 0u; ni < pg.nodes.size(); ++ni) {
+            const auto& node = pg.nodes[ni];
+            if (node.outputs.size() == 1u && node.outputs.front() == logits_id &&
+                std::holds_alternative<LinearNode>(node.node)) {
+                logits_node_idx = ni;
+            }
+            if (node.inputs.size() == 1u && node.inputs.front() == logits_id &&
+                std::holds_alternative<SamplingNode>(node.node)) {
+                sampling_node_idx = ni;
+            }
+        }
+        if (logits_node_idx < pg.nodes.size() && sampling_node_idx < pg.nodes.size() &&
+            logits_id.id < pg.value_specs.size()) {
+            auto& logits_node = pg.nodes[logits_node_idx];
+            const auto& linear = std::get<LinearNode>(logits_node.node);
+            if ((logits_node.ep_combine != 0u || logits_node.tp_combine != 0u) &&
+                logits_node.tp_combine_local_cols != 0u &&
+                linear.out_dtype == ValueDType::F32 &&
+                linear.weight_index < model_input.lowered.weights.size()) {
+                auto& lm_slot = model_input.lowered.weights[linear.weight_index];
+                if (lm_slot.format == quantization::WeightFormat::Exl3Mul24 &&
+                    lm_slot.exl3_layout_flags == kExl3LayoutNone &&
+                    lm_slot.k_padded == lm_slot.cols &&
+                    lm_slot.payload.exl3.codes != nullptr &&
+                    lm_slot.payload.exl3.svh != nullptr &&
+                    !lm_slot.payload.exl3.cpu_nmajor &&
+                    tp->lm_head_tp_size > 1u &&
+                    lm_slot.output_col_offset <= lm_slot.output_col_total &&
+                    lm_slot.rows <= lm_slot.output_col_total - lm_slot.output_col_offset &&
+                    mtp_sharded_head_screen_eligible(
+                        lm_slot.rows, lm_slot.output_col_total, lm_slot.cols,
+                        lm_slot.payload.exl3.ka, lm_slot.payload.exl3.half_rate,
+                        lm_slot.exl3_rate_blocks() != nullptr)) {
+                    sharded.enabled = true;
+                    sharded.local_offset = lm_slot.output_col_offset;
+                    sharded.local_vocab = lm_slot.rows;
+                    sharded.global_vocab = lm_slot.output_col_total;
+                    sharded.shard_count = tp->lm_head_tp_size;
+                    sharded_trellis = lm_slot.payload.exl3.codes;
+                    sharded_svh = lm_slot.payload.exl3.svh;
+                    sharded_hidden = lm_slot.cols;
+
+                    logits_node.ep_combine = 0u;
+                    logits_node.tp_combine = 0u;
+                    logits_node.tp_combine_local_cols = 0u;
+                    lm_slot.output_col_offset = 0u;
+                    lm_slot.output_col_total = 0u;
+                    lm_slot.vocab_offset = 0u;
+                    lm_slot.vocab_sharded = false;
+                    pg.value_specs[logits_id.id].features = sharded.local_vocab;
+                    std::get<SamplingNode>(pg.nodes[sampling_node_idx].node).vocab_size =
+                        sharded.local_vocab;
+                    model_input.model.geometry.vocab_size = sharded.local_vocab;
+                }
+            }
+        }
+    }
+
     ExecutorConfig& executor_config = definition.config;
     const uint32_t batch_rows = max_requests * (options.verify_drafts() + 1u);
     executor_config.max_batch_rows =
@@ -1331,6 +1904,7 @@ Result<Executor> create_draft_executor(
     executor_config.max_scheduled_requests = max_requests;
     executor_config.max_scheduled_output_rows = max_requests;
     executor_config.tp = tp;
+    executor_config.pipeline_draft_depths = tp != nullptr;
     executor_config.external_hidden_input = true;
     executor_config.external_hidden_width =
         input.hidden_width != 0u
@@ -1353,18 +1927,76 @@ Result<Executor> create_draft_executor(
     executor_config.gdn_key_heads = geometry.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(geometry.linear_num_key_heads) : 16u;
     executor_config.backend = ::shelf::runtime::DecodeBackend::Hip;
-    executor_config.disable_head_screen = true;
+    const bool build_unsplit_coarse =
+        tp == nullptr && tp_hook != nullptr && target != nullptr &&
+        target->head_screen_source == nullptr && coarse_head;
+    executor_config.disable_head_screen = !build_unsplit_coarse;
     auto executor = create_executor(std::move(definition), slot_pool,
                                     gdn_pool, kv_pool, arena);
     if (!executor.ok()) return executor.status();
 
     if (tp != nullptr) {
+        executor.value().graph_failed = true;
         Status attached = tp_hook->attach_aux_executor(executor.value(), tp_rank);
         if (!attached.ok()) {
             (void)executor_shutdown(executor.value());
             return attached;
         }
-    } else if (target != nullptr && target->head_screen_source != nullptr && mtp_coarse_head_enabled() &&
+        if (sharded.enabled) {
+            auto& draft = executor.value();
+            const std::size_t codes_bytes = ::shelf::kernel::head_screen_codes_bytes(
+                sharded.local_vocab, sharded_hidden, screen_mode);
+            const std::size_t scales_bytes = ::shelf::kernel::head_screen_scales_bytes(
+                sharded.local_vocab, sharded_hidden);
+            const std::size_t table_bytes = ::shelf::kernel::head_screen_table_bytes(
+                sharded.local_vocab, sharded_hidden, screen_mode);
+            if (codes_bytes != 0u && scales_bytes != 0u && table_bytes != 0u &&
+                arena.capacity() > arena.used() &&
+                (arena.capacity() - arena.used()) >= table_bytes + 512u) {
+                const auto checkpoint = arena.used();
+                bool table_ok = false;
+                auto codes_view = arena.allocate_aligned(codes_bytes, 256u);
+                if (codes_view.ok()) {
+                    auto scales_view = arena.allocate_aligned(scales_bytes, 256u);
+                    if (scales_view.ok()) {
+                        auto codes_t = gpu::Tensor::create<uint32_t>(
+                            codes_view.release(), {codes_bytes / sizeof(uint32_t)}, {1u});
+                        auto scales_t = gpu::Tensor::create<uint16_t>(
+                            scales_view.release(), {scales_bytes / sizeof(uint16_t)}, {1u});
+                        if (codes_t.ok() && scales_t.ok()) {
+                            draft.head_screen_codes = codes_t.release();
+                            draft.head_screen_scales = scales_t.release();
+                            hipError_t berr = ::shelf::kernel::build_head_screen_exl3_mul24(
+                                static_cast<const uint16_t*>(sharded_trellis),
+                                static_cast<const uint16_t*>(sharded_svh),
+                                draft.head_screen_codes.data<void>(),
+                                draft.head_screen_scales.data<uint16_t>(),
+                                sharded.local_vocab, sharded_hidden, screen_mode, init_stream);
+                            if (berr == hipSuccess) berr = hipStreamSynchronize(init_stream);
+                            if (berr != hipSuccess) {
+                                (void)executor_shutdown(draft);
+                                return Status::hip_error(
+                                    "mtp sharded build head screen", hipGetErrorString(berr),
+                                    __FILE__, __LINE__);
+                            }
+                            draft.head_screen_source = sharded_trellis;
+                            draft.head_screen_mode = screen_mode;
+                            draft.head_screen_hot = mtp_sharded_head_screen_hot(
+                                mtp_head_screen_hot(), sharded.local_vocab, sharded.shard_count);
+                            table_ok = true;
+                        }
+                    }
+                }
+                if (!table_ok) {
+                    (void)arena.rewind(checkpoint, init_stream);
+                }
+            }
+            if (sharded_head_out != nullptr) *sharded_head_out = sharded;
+        }
+    } else if (build_unsplit_coarse && executor.value().head_screen_source != nullptr) {
+        executor.value().head_screen_hot = std::min(
+            mtp_head_screen_hot(), static_cast<uint32_t>(geometry.vocab_size / 128u));
+    } else if (target != nullptr && target->head_screen_source != nullptr && coarse_head &&
                tp_hook == nullptr && input.coarse_lm_head != nullptr &&
                !input.coarse_lm_head->partition && input.coarse_lm_head->codes.ndim() != 0u &&
                input.coarse_lm_head->codes.data() == target->head_screen_source) {
@@ -1473,7 +2105,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
 
     auto sequence = state::create_paged_sequence_state(
         draft_slot_pool(*drafter), draft_gdn_pool(*drafter), draft_kv_pool(*drafter),
-        options.max_seq_len, stream, ring_pages);
+        options.max_seq_len, stream, ring_pages,
+        draft_sink_pages(options.sink_tokens, options.page_tokens, ring_pages));
     if (!sequence.ok()) return sequence.status();
     drafter->sequence =
         std::make_unique<state::PagedSequenceState>(sequence.release());
@@ -1482,13 +2115,16 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         auto executor = create_draft_executor(input, drafter->geometry, options, 1u,
             *drafter->slot_pool, *drafter->gdn_pool, *drafter->kv_pool, arena,
             split ? target->config.tp : nullptr, tp_hook, tp_rank,
-            !split && allow_coarse_head ? target : nullptr);
+            !split && allow_coarse_head ? target : nullptr, stream,
+            &drafter->sharded_head);
         if (!executor.ok()) {
             Status st = state::release_paged_sequence_state(*drafter->sequence, stream);
             (void)st;
             return executor.status();
         }
         drafter->executor = executor.release();
+    } else {
+        drafter->sharded_head = shared_draft->sharded_head;
     }
 
     auto fail_with_sequence = [&](const Status& status) {
@@ -1721,6 +2357,31 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_slot(
         leader.value()->peers.push_back({&draft_executor(*owner), owner->sequence.get(),
                                          binding.stream, binding.device, std::move(owner)});
     }
+    if (mtp_multi_rank_async_enabled() && shared == nullptr && !leader.value()->peers.empty()) {
+        std::vector<int> all_devices;
+        std::vector<int> peer_devices;
+        all_devices.reserve(1u + leader.value()->peers.size());
+        peer_devices.reserve(leader.value()->peers.size());
+        all_devices.push_back(leader.value()->target_device);
+        for (const MtpDraftPeer& peer : leader.value()->peers) {
+            all_devices.push_back(peer.device);
+            peer_devices.push_back(peer.device);
+        }
+        if (leader.value()->sharded_head.enabled) {
+            Status sync_st = init_sharded_argmax_sync(
+                leader.value()->sharded_argmax_sync, all_devices);
+            if (!sync_st.ok()) {
+                (void)mtp_drafter_shutdown(*leader.value(), stream);
+                return sync_st;
+            }
+        }
+        leader.value()->rank_workers.reset(new MtpRankWorkerPool(std::move(peer_devices)));
+        Status started = leader.value()->rank_workers->start();
+        if (!started.ok()) {
+            (void)mtp_drafter_shutdown(*leader.value(), stream);
+            return started;
+        }
+    }
     return leader;
 }
 
@@ -1743,6 +2404,7 @@ Status mtp_drafter_shutdown(MtpDrafter& drafter, hipStream_t stream) noexcept {
     auto scope = gpu::ScopedDevice::create(drafter.target_device);
     if (!scope.ok()) return scope.status();
     Status first_error = Status::make_ok();
+    drafter.rank_workers.reset();
     for (auto& peer : drafter.peers) {
         Status st = mtp_drafter_shutdown(*peer.owner, peer.stream);
         if (first_error.ok() && !st.ok()) first_error = st;
@@ -1778,6 +2440,7 @@ Status mtp_drafter_shutdown(MtpDrafter& drafter, hipStream_t stream) noexcept {
         drafter.proposals_pinned = nullptr;
         drafter.proposals_pinned_device = nullptr;
     }
+    free_sharded_argmax_sync(drafter.sharded_argmax_sync);
     free_pinned_mask_staging(drafter.mask_staging_pinned, drafter.mask_staging_bytes);
     drafter.draft_proposals_device = nullptr;
     drafter.draft_step_tokens_device = nullptr;
@@ -1807,7 +2470,8 @@ Status mtp_drafter_reset_sequence(MtpDrafter& drafter, hipStream_t stream) noexc
         }
         auto sequence = state::create_paged_sequence_state(
             draft_slot_pool(target), draft_gdn_pool(target), draft_kv_pool(target),
-            target.max_seq_len, target_stream, target.ring_pages);
+            target.max_seq_len, target_stream, target.ring_pages,
+            draft_sink_pages(target.sink_tokens, draft_kv_pool(target).page_tokens(), target.ring_pages));
         if (!sequence.ok()) return sequence.status();
         target.sequence =
             std::make_unique<state::PagedSequenceState>(sequence.release());
@@ -1832,16 +2496,6 @@ Status mtp_drafter_reset_sequence(MtpDrafter& drafter, hipStream_t stream) noexc
         if (!st.ok()) return st;
     }
     return Status::make_ok();
-}
-
-// The draft attention only reads the attention sink and the last window of the prompt, so
-// the MTP block's K/V for the middle of a long prompt is never read. Skip those chunks.
-bool mtp_prefill_needed(const MtpDrafter& drafter, uint32_t chunk_begin, uint32_t chunk_end,
-                        uint32_t prompt_count) {
-    if (drafter.window_tokens == 0u || drafter.ring_pages == 0u) return true;
-    const uint32_t window_begin =
-        prompt_count > drafter.window_tokens ? prompt_count - drafter.window_tokens : 0u;
-    return chunk_begin < drafter.sink_tokens || chunk_end > window_begin;
 }
 
 Result<MtpPrefillOutput> mtp_spec_prefill(
@@ -1900,11 +2554,9 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
     }
     const uint32_t chunk_limit =
         target.config.max_batch_rows != 0u ? target.config.max_batch_rows : prompt_count;
-    const uint32_t mtp_limit = draft_executor(drafter).config.max_batch_rows;
     drafter.sampling = sampling;
     int32_t pending = -1;
     std::vector<int32_t> chunk_tokens;
-    std::vector<int32_t> mtp_tokens;
     const auto prefill_started = std::chrono::steady_clock::now();
     auto report_progress = [&](uint32_t processed_tokens) {
         if (progress == nullptr || progress->report == nullptr) return;
@@ -1981,21 +2633,9 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
             drafter.sample_index += 1u;
             const uint32_t last_row = end - 1u;
             const uint32_t build_end = rows > 1u ? last_row : begin;
-            for (uint32_t mtp_begin = begin; mtp_begin < build_end; mtp_begin += mtp_limit) {
-                const uint32_t mtp_end = std::min(build_end, mtp_begin + mtp_limit);
-                if (!mtp_prefill_needed(drafter, mtp_begin, mtp_end, prompt_count)) continue;
-                const uint32_t mtp_rows = mtp_end - mtp_begin;
-                mtp_tokens.resize(mtp_rows);
-                for (uint32_t i = 0u; i < mtp_rows; ++i) {
-                    mtp_tokens[i] = prompt_tokens[mtp_begin + i + 1u];
-                }
-                Status copy = copy_hidden_to_all(
-                    drafter, target.normed_token_hidden, mtp_begin - begin, mtp_rows, stream);
-                if (!copy.ok()) return copy;
-                auto mtp_output = run_mtp_forward(drafter, mtp_tokens, mtp_begin, false,
-                                                  stream);
-                if (!mtp_output.ok()) return mtp_output.status();
-            }
+            Status warmed = mtp_warmup_draft_from_hidden(
+                drafter, target.normed_token_hidden, 0u, prompt_tokens, begin, build_end, prompt_count, stream);
+            if (!warmed.ok()) return warmed;
             Status cache = cache_target_hidden(drafter, target, last_row - begin, 1u, 0u,
                                                stream);
             if (!cache.ok()) return cache;
@@ -2009,21 +2649,11 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
             continue;
         }
 
-        for (uint32_t mtp_begin = begin; mtp_begin < end; mtp_begin += mtp_limit) {
-            const uint32_t mtp_end = std::min(end, mtp_begin + mtp_limit);
-            if (!mtp_prefill_needed(drafter, mtp_begin, mtp_end, prompt_count)) continue;
-            const uint32_t mtp_rows = mtp_end - mtp_begin;
-            mtp_tokens.resize(mtp_rows);
-            for (uint32_t i = 0u; i < mtp_rows; ++i) {
-                mtp_tokens[i] = prompt_tokens[mtp_begin + i + 1u];
-            }
-            Status copy = copy_hidden_to_all(
-                drafter, target.normed_token_hidden, mtp_begin - begin, mtp_rows, stream);
-            if (!copy.ok()) return copy;
-            auto mtp_output = run_mtp_forward(drafter, mtp_tokens, mtp_begin, false,
-                                              stream);
-            if (!mtp_output.ok()) return mtp_output.status();
-        }
+        const uint32_t warmup_count = boundary != nullptr && boundary->save != nullptr
+            ? end + 1u : prompt_count;
+        Status warmed = mtp_warmup_draft_from_hidden(
+            drafter, target.normed_token_hidden, 0u, prompt_tokens, begin, end, warmup_count, stream);
+        if (!warmed.ok()) return warmed;
         Status saved = save_boundary(end);
         if (!saved.ok()) return saved;
         report_progress(end);
@@ -2271,6 +2901,321 @@ Result<MtpIterationOutput> accept_verified(
     return output;
 }
 
+struct MultiRankDraftRankView {
+    Executor* executor = nullptr;
+    const MtpShardedHeadInfo* sharded_head = nullptr;
+    int32_t* step_tokens_dev = nullptr;
+    hipStream_t stream = nullptr;
+    int device = -1;
+    bool wide_hidden = false;
+};
+
+struct MultiRankAsyncDraftPlan {
+    const MultiRankDraftRankView* ranks = nullptr;
+    uint32_t num_ranks = 0u;
+    const state::PagedSequenceState* const* const* rank_sequences = nullptr;
+    const MtpDrafter* const* mask_drafters = nullptr;
+    uint8_t* (*mask_staging_pinned)[2] = nullptr;
+    std::size_t* mask_staging_bytes = nullptr;
+    uint32_t mask_bytes = 0u;
+    uint32_t active_count = 0u;
+    uint32_t max_drafts = 0u;
+    uint32_t row_bytes = 0u;
+    const int32_t* d0_tokens = nullptr;
+    uint32_t d0_token_count = 0u;
+    const uint32_t* d0_row_counts = nullptr;
+    const uint32_t* d0_prefixes = nullptr;
+    const uint32_t* d0_src_rows = nullptr;
+    const uint32_t* base_positions = nullptr;
+    bool d0_force_prefill = false;
+    int32_t* proposals_pinned = nullptr;
+    int32_t* proposals_pinned_device = nullptr;
+    uint32_t proposals_stride = 1u;
+    MtpShardedArgmaxSync* sharded_sync = nullptr;
+    MtpRankWorkerPool* workers = nullptr;
+    uint32_t* draft_forwards = nullptr;
+};
+
+Status run_multi_rank_async_draft_pipeline(const MultiRankAsyncDraftPlan& plan) {
+    if (plan.num_ranks < 2u || plan.num_ranks > ::shelf::kernel::kMtpMaxShardedRanks ||
+        plan.active_count == 0u || plan.active_count > ::shelf::kernel::kMtpBatchOpMaxEntries ||
+        plan.max_drafts == 0u || plan.workers == nullptr || plan.proposals_pinned == nullptr) {
+        return Status::invalid_argument("mtp multi-rank async draft plan is incomplete",
+                                        __FILE__, __LINE__);
+    }
+    const bool sharded = plan.ranks[0].sharded_head != nullptr && plan.ranks[0].sharded_head->enabled;
+    for (uint32_t r = 0u; r < plan.num_ranks; ++r) {
+        const MultiRankDraftRankView& rv = plan.ranks[r];
+        if (rv.executor == nullptr || rv.step_tokens_dev == nullptr ||
+            !rv.executor->config.pipeline_draft_depths) {
+            return Status::invalid_state("mtp multi-rank async draft rank state missing",
+                                         __FILE__, __LINE__);
+        }
+        const bool r_sharded = rv.sharded_head != nullptr && rv.sharded_head->enabled;
+        if (r_sharded != sharded) {
+            return Status::invalid_state("mtp sharded head mismatch across ranks",
+                                         __FILE__, __LINE__);
+        }
+    }
+    if (sharded && (plan.sharded_sync == nullptr || plan.sharded_sync->host_buffer == nullptr ||
+                    plan.sharded_sync->num_ranks != plan.num_ranks ||
+                    plan.proposals_pinned_device == nullptr)) {
+        return Status::invalid_state("mtp sharded argmax sync not initialized",
+                                     __FILE__, __LINE__);
+    }
+
+    auto compute_all_ones = [&](const uint32_t* prefixes, const uint32_t* row_counts) -> bool {
+        for (uint32_t b = 0u; b < plan.active_count; ++b) {
+            if (!draft_window_mask_is_all_ones(*plan.mask_drafters[b], prefixes[b], row_counts[b])) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const bool d0_all_ones = compute_all_ones(plan.d0_prefixes, plan.d0_row_counts);
+    MultiRankDraftGuard guard{};
+    guard.num_ranks = plan.num_ranks;
+    guard.sync = sharded ? plan.sharded_sync : nullptr;
+    for (uint32_t r = 0u; r < plan.num_ranks; ++r) {
+        guard.executors[r] = plan.ranks[r].executor;
+        guard.streams[r] = plan.ranks[r].stream;
+        guard.devices[r] = plan.ranks[r].device;
+    }
+
+    auto abort_ranks = [&](const Status& reason) { guard.abort(reason); };
+    const uint32_t staging_slots = plan.ranks[0].executor->config.staging_slots();
+    std::array<uint32_t, ::shelf::kernel::kMtpBatchOpMaxEntries> depth_row_counts{};
+    std::array<uint32_t, ::shelf::kernel::kMtpBatchOpMaxEntries> depth_prefixes{};
+    std::array<std::vector<ScheduledRequest>, ::shelf::kernel::kMtpMaxShardedRanks> rank_requests;
+    for (uint32_t r = 0u; r < plan.num_ranks; ++r) {
+        rank_requests[r].resize(plan.active_count);
+    }
+
+    for (uint32_t depth = 0u; depth < plan.max_drafts; ++depth) {
+        const uint32_t sslot = depth % staging_slots;
+        const bool is_last = (depth + 1u == plan.max_drafts);
+        const bool force_prefill = (depth == 0u) ? plan.d0_force_prefill : false;
+        const uint32_t token_count = (depth == 0u) ? plan.d0_token_count : plan.active_count;
+        const uint32_t* cur_row_counts = nullptr;
+        const uint32_t* cur_prefixes = nullptr;
+        if (depth == 0u) {
+            cur_row_counts = plan.d0_row_counts;
+            cur_prefixes = plan.d0_prefixes;
+        } else {
+            for (uint32_t b = 0u; b < plan.active_count; ++b) {
+                depth_row_counts[b] = 1u;
+                depth_prefixes[b] = plan.base_positions[b] + depth - 1u;
+            }
+            cur_row_counts = depth_row_counts.data();
+            cur_prefixes = depth_prefixes.data();
+        }
+
+        const bool all_ones =
+            (depth == 0u) ? d0_all_ones : compute_all_ones(cur_prefixes, cur_row_counts);
+        uint8_t* mask_pinned = nullptr;
+        std::size_t mask_total_bytes = 0u;
+        if (!all_ones && token_count != 0u && plan.mask_bytes != 0u &&
+            plan.mask_staging_pinned != nullptr && plan.mask_staging_bytes != nullptr) {
+            mask_total_bytes = static_cast<std::size_t>(token_count) * plan.mask_bytes;
+            const std::size_t first_bytes = static_cast<std::size_t>(plan.d0_token_count) * plan.mask_bytes;
+            const std::size_t later_bytes = static_cast<std::size_t>(plan.active_count) * plan.mask_bytes;
+            Status alloc = ensure_pinned_mask_staging(
+                *plan.mask_staging_pinned, *plan.mask_staging_bytes, first_bytes + later_bytes);
+            if (!alloc.ok()) return alloc;
+            mask_pinned = (*plan.mask_staging_pinned)[sslot & 1u] + (sslot >= 2u ? first_bytes : 0u);
+            std::memset(mask_pinned, 0, mask_total_bytes);
+            uint32_t row_off = 0u;
+            for (uint32_t b = 0u; b < plan.active_count; ++b) {
+                const MtpDrafter& d = *plan.mask_drafters[b];
+                if (d.window_tokens == 0u) {
+                    std::memset(
+                        mask_pinned + static_cast<std::size_t>(row_off) * plan.mask_bytes,
+                        0xFF, static_cast<std::size_t>(cur_row_counts[b]) * plan.mask_bytes);
+                } else {
+                    fill_draft_window_mask_rows(
+                        mask_pinned + static_cast<std::size_t>(row_off) * plan.mask_bytes,
+                        plan.mask_bytes, d.sink_tokens, d.window_tokens, cur_prefixes[b],
+                        cur_row_counts[b], d.kv_valid_from, d.sink_valid);
+                }
+                row_off += cur_row_counts[b];
+            }
+        }
+
+        const uint32_t argmax_slot =
+            sharded ? (plan.sharded_sync->next_slot++) : 0u;
+        const bool allow_graph =
+            !force_prefill || plan.active_count <= 4u || mtp_draft0_graph_enabled();
+        ::shelf::runtime::ExecuteBatchOptions options{};
+        options.use_verify_graph =
+            allow_graph && token_count <= 64u && plan.active_count <= 16u;
+        options.mask_all_ones = all_ones;
+        options.staging_slot = sslot;
+        options.require_exact_logits = false;
+
+        const bool finish_group = is_last || sslot + 1u == staging_slots;
+
+        Status step_st = plan.workers->run([&](uint32_t r) -> Status {
+            const MultiRankDraftRankView& rv = plan.ranks[r];
+            Executor& exec_r = *rv.executor;
+            const hipStream_t stream_r = rv.stream;
+            auto scope = gpu::ScopedDevice::create(rv.device);
+            if (!scope.ok()) return scope.status();
+
+            if (mask_pinned != nullptr && exec_r.input_mask.data<void>() != nullptr) {
+                const hipError_t merr = hipMemcpyAsync(
+                    exec_r.input_mask.data<void>(), mask_pinned, mask_total_bytes,
+                    hipMemcpyHostToDevice, stream_r);
+                if (merr != hipSuccess) {
+                    return Status::hip_error("mtp multi-rank async mask upload",
+                                             hipGetErrorString(merr), __FILE__, __LINE__);
+                }
+            }
+
+            auto& reqs = rank_requests[r];
+            uint32_t token_begin = 0u;
+            uint32_t num_decode = 0u;
+            uint32_t num_prefill = 0u;
+            for (uint32_t b = 0u; b < plan.active_count; ++b) {
+                auto* seq = const_cast<state::PagedSequenceState*>(plan.rank_sequences[r][b]);
+                if (cur_prefixes[b] != seq->position) {
+                    if (plan.mask_drafters[b]->window_tokens == 0u ||
+                        plan.mask_drafters[b]->ring_pages == 0u) {
+                        return Status::invalid_state("mtp sequence position diverged from prefix",
+                                                     __FILE__, __LINE__);
+                    }
+                    seq->position = cur_prefixes[b];
+                }
+                ScheduledRequest req{};
+                req.sequence = seq;
+                req.handle = seq->request_handle();
+                req.execution_class = !force_prefill && cur_row_counts[b] == 1u
+                    ? ::shelf::runtime::ExecutionClass::DECODE
+                    : ::shelf::runtime::ExecutionClass::PREFILL;
+                req.token_begin = token_begin;
+                req.num_tokens = cur_row_counts[b];
+                req.prefix_tokens = cur_prefixes[b];
+                req.compute_logits = true;
+                req.sample = true;
+                req.num_output_rows = 1u;
+                if (req.execution_class == ::shelf::runtime::ExecutionClass::DECODE)
+                    ++num_decode;
+                else
+                    ++num_prefill;
+                reqs[b] = req;
+                token_begin += cur_row_counts[b];
+            }
+
+            ScheduledBatch batch{};
+            batch.token_ids = (depth == 0u) ? plan.d0_tokens : rv.step_tokens_dev;
+            batch.token_ids_location = (depth == 0u)
+                ? ::shelf::runtime::TokenIdsLocation::Host
+                : ::shelf::runtime::TokenIdsLocation::Device;
+            batch.requests = reqs;
+            batch.num_tokens = token_count;
+            batch.num_requests = plan.active_count;
+            batch.num_decode_requests = num_decode;
+            batch.num_prefill_requests = num_prefill;
+            batch.num_verify_requests = 0u;
+            batch.sampled_ids_only = !sharded && !mtp_top2_enabled();
+
+            auto pending = submit_batch(exec_r, batch, stream_r, options);
+            if (!pending.ok()) return pending.status();
+
+            const int32_t* sampled_ptr = pending.value().output.sampled_tokens.data<int32_t>();
+            int32_t* prop_dev_dst = (r == 0u && plan.proposals_pinned_device != nullptr)
+                ? (plan.proposals_pinned_device +
+                   static_cast<std::size_t>(depth) * plan.proposals_stride)
+                : nullptr;
+
+            if (!is_last) {
+                const void* hidden_src = rv.wide_hidden
+                    ? exec_r.normed_token_hidden.data<void>()
+                    : exec_r.output_hidden.data<void>();
+                ::shelf::kernel::MtpDepthHandoffArgs h{};
+                h.sampled_in = sharded ? nullptr : sampled_ptr;
+                h.step_tokens_out = sharded ? nullptr : rv.step_tokens_dev;
+                h.proposals_out = sharded ? nullptr : prop_dev_dst;
+                h.hidden_src = static_cast<const uint8_t*>(hidden_src);
+                h.hidden_dst = static_cast<uint8_t*>(exec_r.input_hidden.data<void>());
+                h.count = plan.active_count;
+                h.row_bytes = plan.row_bytes;
+                for (uint32_t b = 0u; b < plan.active_count; ++b) {
+                    h.src_rows[b] = (depth == 0u) ? plan.d0_src_rows[b] : b;
+                }
+                Status hst = ::shelf::kernel::launch_mtp_depth_handoff(h, stream_r);
+                if (!hst.ok()) return hst;
+                if (!sharded && r == 0u && prop_dev_dst == nullptr) {
+                    const hipError_t cerr = hipMemcpyAsync(
+                        plan.proposals_pinned +
+                            static_cast<std::size_t>(depth) * plan.proposals_stride,
+                        sampled_ptr, plan.active_count * sizeof(int32_t),
+                        hipMemcpyDeviceToHost, stream_r);
+                    if (cerr != hipSuccess) {
+                        return Status::hip_error("mtp multi-rank proposal d2h",
+                                                 hipGetErrorString(cerr), __FILE__, __LINE__);
+                    }
+                }
+            }
+
+            if (sharded) {
+                auto* sync_base = static_cast<uint8_t*>(plan.sharded_sync->device_buffers[r]);
+                ::shelf::kernel::MtpShardedArgmaxHandoffArgs sa{};
+                sa.local_sampled = sampled_ptr;
+                sa.local_logits = pending.value().output.logits.data<float>();
+                sa.logits_row_stride =
+                    static_cast<uint32_t>(pending.value().output.logits.strides_data()[0]);
+                sa.local_vocab = rv.sharded_head->local_vocab;
+                sa.local_offset = rv.sharded_head->local_offset;
+                sa.count = plan.active_count;
+                sa.rank = r;
+                sa.num_ranks = plan.num_ranks;
+                sa.slot = argmax_slot;
+                sa.shared_pairs = reinterpret_cast<uint64_t*>(sync_base);
+                sa.shared_epochs = reinterpret_cast<uint32_t*>(
+                    sync_base + ::shelf::kernel::mtp_sharded_argmax_epochs_offset());
+                sa.aborted = reinterpret_cast<const uint32_t*>(
+                    sync_base + ::shelf::kernel::mtp_sharded_argmax_aborted_offset());
+                sa.step_tokens_out = !is_last ? rv.step_tokens_dev : nullptr;
+                sa.proposals_out = (r == 0u) ? prop_dev_dst : nullptr;
+                Status sst = ::shelf::kernel::launch_mtp_sharded_argmax_handoff(sa, stream_r);
+                if (!sst.ok()) return sst;
+            } else if (is_last && r == 0u) {
+                const hipError_t cerr = hipMemcpyAsync(
+                    plan.proposals_pinned +
+                        static_cast<std::size_t>(depth) * plan.proposals_stride,
+                    sampled_ptr, plan.active_count * sizeof(int32_t),
+                    hipMemcpyDeviceToHost, stream_r);
+                if (cerr != hipSuccess) {
+                    return Status::hip_error("mtp multi-rank final proposal d2h",
+                                             hipGetErrorString(cerr), __FILE__, __LINE__);
+                }
+            }
+
+            if (!finish_group) {
+                return release_pending_batch_async(exec_r, std::move(pending.value()));
+            }
+            auto comp = complete_batch(exec_r, std::move(pending.value()), stream_r);
+            if (!comp.ok()) return comp.status();
+            for (uint32_t prior = 0u; prior < sslot; ++prior) {
+                const auto* hs = static_cast<const uint32_t*>(exec_r.host_status_staging);
+                if (hs != nullptr &&
+                    hs[prior] !=
+                        static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE)) {
+                    return Status::invalid_state("mtp multi-rank async draft did not complete",
+                                                 __FILE__, __LINE__);
+                }
+            }
+            return Status::make_ok();
+        }, abort_ranks);
+        if (!step_st.ok()) return step_st;
+        if (plan.draft_forwards != nullptr) ++(*plan.draft_forwards);
+    }
+
+    guard.completed = true;
+    return Status::make_ok();
+}
+
 }  // namespace
 
 static void capture_mtp_draft_boundary(MtpDrafter& drafter, MtpBoundaryCapture* boundary,
@@ -2349,6 +3294,77 @@ Result<MtpDraftResult> mtp_draft(
                                      stream);
         if (!first.ok()) return first.status();
         std::copy_n(precomputed_drafts, drafts, result.proposals.begin());
+    } else if (mtp_multi_rank_async_enabled() &&
+               !drafter.peers.empty() && !draft_executor(drafter).cpu_moe &&
+               (draft_executor(drafter).tp_schedules.empty() ||
+                draft_executor(drafter).tp_barrier != nullptr ||
+                draft_executor(drafter).ep_barrier != nullptr) &&
+               drafter.rank_workers != nullptr &&
+               drafter.draft_step_tokens_device != nullptr &&
+               drafter.proposals_pinned != nullptr &&
+               !(boundary != nullptr && boundary->capture != nullptr &&
+                 page_tokens != 0u && position % page_tokens == 0u)) {
+        const uint32_t num_ranks = 1u + static_cast<uint32_t>(drafter.peers.size());
+        std::array<MultiRankDraftRankView, ::shelf::kernel::kMtpMaxShardedRanks> rank_views{};
+        std::array<const state::PagedSequenceState*, ::shelf::kernel::kMtpMaxShardedRanks> seq_ptrs{};
+        std::array<const state::PagedSequenceState* const*, ::shelf::kernel::kMtpMaxShardedRanks> seq_rows{};
+        rank_views[0] = MultiRankDraftRankView{
+            &draft_executor(drafter),
+            drafter.shared_draft != nullptr ? &drafter.shared_draft->sharded_head : &drafter.sharded_head,
+            drafter.draft_step_tokens_device,
+            stream,
+            drafter.target_device,
+            drafter.wide_hidden,
+        };
+        seq_ptrs[0] = drafter.sequence.get();
+        seq_rows[0] = &seq_ptrs[0];
+        for (std::size_t r = 0u; r < drafter.peers.size(); ++r) {
+            const MtpDraftPeer& peer = drafter.peers[r];
+            rank_views[r + 1u] = MultiRankDraftRankView{
+                peer.executor,
+                peer.owner->shared_draft != nullptr ? &peer.owner->shared_draft->sharded_head
+                                                    : &peer.owner->sharded_head,
+                peer.owner->draft_step_tokens_device,
+                peer.stream,
+                peer.device,
+                peer.owner->wide_hidden,
+            };
+            seq_ptrs[r + 1u] = peer.sequence;
+            seq_rows[r + 1u] = &seq_ptrs[r + 1u];
+        }
+        const MtpDrafter* mask_drafter_ptr = &drafter;
+        const uint32_t d0_prefix = drafter.last_position;
+        const uint32_t d0_src_row = drafter.wide_hidden ? prefix_rows - 1u : 0u;
+        MultiRankAsyncDraftPlan plan{};
+        plan.ranks = rank_views.data();
+        plan.num_ranks = num_ranks;
+        plan.rank_sequences = seq_rows.data();
+        plan.mask_drafters = &mask_drafter_ptr;
+        plan.mask_staging_pinned = drafter.shared_draft != nullptr
+            ? &drafter.shared_draft->mask_staging_pinned
+            : &drafter.mask_staging_pinned;
+        plan.mask_staging_bytes = drafter.shared_draft != nullptr
+            ? &drafter.shared_draft->mask_staging_bytes
+            : &drafter.mask_staging_bytes;
+        plan.mask_bytes = drafter.mask_bytes;
+        plan.active_count = 1u;
+        plan.max_drafts = drafts;
+        plan.row_bytes = static_cast<uint32_t>(drafter.hidden_width * sizeof(bf16_t));
+        plan.d0_tokens = first_pass.data();
+        plan.d0_token_count = prefix_rows;
+        plan.d0_row_counts = &prefix_rows;
+        plan.d0_prefixes = &d0_prefix;
+        plan.d0_src_rows = &d0_src_row;
+        plan.base_positions = &position;
+        plan.d0_force_prefill = prefix_rows > 1u;
+        plan.proposals_pinned = drafter.proposals_pinned;
+        plan.proposals_pinned_device = drafter.proposals_pinned_device;
+        plan.proposals_stride = 1u;
+        plan.sharded_sync = &drafter.sharded_argmax_sync;
+        plan.workers = drafter.rank_workers.get();
+        Status st = run_multi_rank_async_draft_pipeline(plan);
+        if (!st.ok()) return st;
+        std::copy_n(drafter.proposals_pinned, drafts, result.proposals.begin());
     } else if (drafter.peers.empty() && !draft_executor(drafter).cpu_moe &&
                drafter.draft_step_tokens_device != nullptr &&
                drafter.proposals_pinned != nullptr &&
@@ -2720,6 +3736,7 @@ Result<MtpIterationOutput> mtp_spec_step(
             verify_count == 1u ? ::shelf::runtime::ExecutionClass::DECODE
                                : ::shelf::runtime::ExecutionClass::SPEC_VERIFY,
             true, &drafter.sampling, drafter.sample_index);
+        batch.sampled_ids_only = !mtp_top2_enabled();
         auto pending = submit_batch(target, batch, stream, verify_options[0]);
         if (!pending.ok()) return pending.status();
         auto* host_sampled = static_cast<int32_t*>(target.host_sampled_staging);
@@ -2817,6 +3834,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         target.qsa_state_pool != nullptr || target.ple_conv_state_pool != nullptr;
 
     auto make_shared = [&](const MtpDrafterInput& rank_input, gpu::GpuArena& rank_arena,
+                           hipStream_t rank_stream,
                            uint32_t local_kv_heads,
                            uint32_t tp_rank, const TensorParallelContext* tp)
         -> Result<std::unique_ptr<MtpDraftShared>> {
@@ -2850,21 +3868,30 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         auto executor = create_draft_executor(rank_input, shared->geometry, options,
             max_requests, *shared->slot_pool, *shared->gdn_pool, *shared->kv_pool,
             rank_arena, tp, tp_hook, tp_rank,
-            (tp == nullptr && tp_rank == 0u) ? &target : nullptr);
+            (tp == nullptr && tp_rank == 0u) ? &target : nullptr, rank_stream,
+            &shared->sharded_head);
         if (!executor.ok()) return executor.status();
         shared->executor = executor.release();
+        {
+            const std::size_t step_bytes =
+                static_cast<std::size_t>(max_requests) * sizeof(int32_t);
+            auto step_view = rank_arena.allocate_aligned(step_bytes, 256u);
+            if (!step_view.ok()) {
+                (void)executor_shutdown(shared->executor);
+                return step_view.status();
+            }
+            shared->draft_step_tokens_device =
+                static_cast<int32_t*>(step_view.release().data());
+        }
         if (tp_rank == 0u) {
             const std::size_t prop_bytes =
                 static_cast<std::size_t>(max_requests) * kMtpMaxDrafts * sizeof(int32_t);
             auto prop_view = rank_arena.allocate_aligned(prop_bytes, 256u);
-            if (!prop_view.ok()) return prop_view.status();
+            if (!prop_view.ok()) {
+                (void)executor_shutdown(shared->executor);
+                return prop_view.status();
+            }
             shared->draft_proposals_device = static_cast<int32_t*>(prop_view.release().data());
-            const std::size_t step_bytes =
-                static_cast<std::size_t>(max_requests) * sizeof(int32_t);
-            auto step_view = rank_arena.allocate_aligned(step_bytes, 256u);
-            if (!step_view.ok()) return step_view.status();
-            shared->draft_step_tokens_device =
-                static_cast<int32_t*>(step_view.release().data());
             shared->draft_proposals_stride = max_requests;
             const std::size_t prop_elems =
                 static_cast<std::size_t>(max_requests) * kMtpMaxDrafts;
@@ -2885,7 +3912,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
     if (!split_result.ok()) return split_result.status();
     const bool split = split_result.value();
     if (share_draft || split) {
-        auto shared = make_shared(input, arena, options.local_kv_heads, 0u,
+        auto shared = make_shared(input, arena, stream, options.local_kv_heads, 0u,
                                   split ? target.config.tp : nullptr);
         if (!shared.ok()) return shared.status();
         context.shared_draft = shared.release();
@@ -2899,6 +3926,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
                 return peer_scope.status();
             }
             auto peer_shared = make_shared(*binding.mtp_input, *binding.arena,
+                                           binding.stream,
                                            binding.local_kv_heads, binding.tp_rank,
                                            binding.executor->config.tp);
             if (!peer_shared.ok()) {
@@ -2936,6 +3964,32 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
     if (rank0_device_err != hipSuccess) {
         return Status::hip_error("hipGetDevice", hipGetErrorString(rank0_device_err),
                                  __FILE__, __LINE__);
+    }
+    if (mtp_multi_rank_async_enabled() && context.shared_draft != nullptr &&
+        !context.peer_shared_drafts.empty() && extra_ranks != nullptr) {
+        std::vector<int> all_devices;
+        std::vector<int> peer_devices;
+        all_devices.reserve(1u + context.peer_shared_drafts.size());
+        peer_devices.reserve(context.peer_shared_drafts.size());
+        all_devices.push_back(rank0_device);
+        for (const MtpGdnRankBinding& binding : *extra_ranks) {
+            if (binding.mtp_input == nullptr) continue;
+            all_devices.push_back(binding.device);
+            peer_devices.push_back(binding.device);
+        }
+        if (context.shared_draft->sharded_head.enabled) {
+            Status sync_st = init_sharded_argmax_sync(context.sharded_argmax_sync, all_devices);
+            if (!sync_st.ok()) {
+                (void)shutdown_mtp_spec_batch_context(context);
+                return sync_st;
+            }
+        }
+        context.rank_workers.reset(new MtpRankWorkerPool(std::move(peer_devices)));
+        Status started = context.rank_workers->start();
+        if (!started.ok()) {
+            (void)shutdown_mtp_spec_batch_context(context);
+            return started;
+        }
     }
     if (context.shared_draft != nullptr && !mtp_fused_verify_enabled()) {
         MtpGdnRankState rank0;
@@ -3021,6 +4075,8 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
 
 Status shutdown_mtp_spec_batch_context(MtpSpecBatchContext& context) noexcept {
     Status first_error = Status::make_ok();
+    context.rank_workers.reset();
+    free_sharded_argmax_sync(context.sharded_argmax_sync);
     for (MtpGdnRankState& rank : context.ranks) {
         Status st = shutdown_gdn_spec_history(rank.history);
         if (first_error.ok() && !st.ok()) first_error = st;
@@ -3044,7 +4100,8 @@ Status shutdown_mtp_spec_batch_context(MtpSpecBatchContext& context) noexcept {
             shared->proposals_pinned_elems = 0u;
         }
         free_pinned_mask_staging(shared->mask_staging_pinned, shared->mask_staging_bytes);
-        auto scope = gpu::ScopedDevice::create(shared->executor.input_hidden.physical_device());
+        const int dev = shared->executor.input_hidden.physical_device();
+        auto scope = gpu::ScopedDevice::create(dev);
         Status st = scope.ok() ? executor_shutdown(shared->executor) : scope.status();
         if (first_error.ok() && !st.ok()) first_error = st;
         shared.reset();
@@ -3180,6 +4237,25 @@ Status mtp_draft_batch(
     bool uniform_drafts = true;
     bool any_boundary_due = false;
     uint32_t token_offset = 0u;
+    bool all_peers_batch_hidden = batch_first_hidden && !context.peer_shared_drafts.empty();
+    if (all_peers_batch_hidden) {
+        for (std::size_t r = 0u; r < context.peer_shared_drafts.size() && all_peers_batch_hidden; ++r) {
+            if (context.peer_shared_drafts[r]->executor.input_hidden.data<void>() == nullptr) {
+                all_peers_batch_hidden = false;
+                break;
+            }
+            for (std::size_t i : active) {
+                const MtpDrafter& d = *slots[i].drafter;
+                if (r >= d.peers.size() || d.peers[r].owner == nullptr ||
+                    d.peers[r].owner->hidden_cache.ndim() == 0u ||
+                    d.peers[r].owner->hidden_cache.data<void>() == nullptr ||
+                    prefix_rows[i] > d.peers[r].owner->hidden_cache.dim(0)) {
+                    all_peers_batch_hidden = false;
+                    break;
+                }
+            }
+        }
+    }
     for (std::size_t i : active) {
         const MtpSpecBatchSlot& slot = slots[i];
         MtpDrafter& drafter = *slot.drafter;
@@ -3198,7 +4274,7 @@ Status mtp_draft_batch(
         tokens.insert(tokens.end(), first_tokens[i].begin(), first_tokens[i].end());
         row_counts.push_back(rows);
         prefixes.push_back(first_prefix[i]);
-        if (batch_first_hidden && drafter.peers.empty()) {
+        if (batch_first_hidden && (drafter.peers.empty() || all_peers_batch_hidden)) {
             const std::size_t row_bytes = drafter.hidden_width * sizeof(bf16_t);
             first_hidden_copies.push_back(DeviceCopyRange{
                 static_cast<uint8_t*>(executor.input_hidden.data<void>()) +
@@ -3216,6 +4292,29 @@ Status mtp_draft_batch(
         Status copy = copy_device_ranges_batch(
             first_hidden_copies.data(), static_cast<uint32_t>(first_hidden_copies.size()), stream);
         if (!copy.ok()) return copy;
+        if (all_peers_batch_hidden) {
+            for (std::size_t r = 0u; r < context.peer_shared_drafts.size(); ++r) {
+                const MtpDraftPeer& peer0 = slots[active.front()].drafter->peers[r];
+                auto scope = shelf::gpu::ScopedDevice::create(peer0.device);
+                if (!scope.ok()) return scope.status();
+                sc.copy_ranges.clear();
+                auto* peer_dst = static_cast<uint8_t*>(
+                    context.peer_shared_drafts[r]->executor.input_hidden.data<void>());
+                for (std::size_t i : active) {
+                    const MtpDrafter& d = *slots[i].drafter;
+                    const std::size_t row_bytes = d.hidden_width * sizeof(bf16_t);
+                    sc.copy_ranges.push_back(DeviceCopyRange{
+                        peer_dst + static_cast<std::size_t>(row_begin[i]) * row_bytes,
+                        d.peers[r].owner->hidden_cache.data<void>(),
+                        static_cast<std::size_t>(prefix_rows[i]) * row_bytes,
+                    });
+                }
+                Status pcopy = copy_device_ranges_batch(
+                    sc.copy_ranges.data(), static_cast<uint32_t>(sc.copy_ranges.size()),
+                    peer0.stream);
+                if (!pcopy.ok()) return pcopy;
+            }
+        }
     }
 
     auto build_depth_batch = [&](const std::vector<std::size_t>& depth_active,
@@ -3265,22 +4364,14 @@ Status mtp_draft_batch(
                 ++batch.num_prefill_requests;
         }
         batch.num_verify_requests = 0u;
+        batch.sampled_ids_only = !context.shared_draft->sharded_head.enabled && !mtp_top2_enabled();
         bool all_ones = true;
-        if (context.peer_shared_drafts.empty()) {
-            for (std::size_t b = 0u; b < depth_active.size(); ++b) {
-                if (!draft_window_mask_is_all_ones(
-                        *slots[depth_active[b]].drafter, depth_prefixes[b],
-                        depth_row_counts[b])) {
-                    all_ones = false;
-                    break;
-                }
-            }
-        } else {
-            for (std::size_t i : depth_active) {
-                if (slots[i].drafter->window_tokens != 0u) {
-                    all_ones = false;
-                    break;
-                }
+        for (std::size_t b = 0u; b < depth_active.size(); ++b) {
+            if (!draft_window_mask_is_all_ones(
+                    *slots[depth_active[b]].drafter, depth_prefixes[b],
+                    depth_row_counts[b])) {
+                all_ones = false;
+                break;
             }
         }
         if (!all_ones && token_count != 0u) {
@@ -3307,24 +4398,16 @@ Status mtp_draft_batch(
                         row_off += depth_row_counts[b];
                     }
                 };
-                if (context.peer_shared_drafts.empty()) {
-                    Status alloc = ensure_pinned_mask_staging(
-                        context.shared_draft->mask_staging_pinned,
-                        context.shared_draft->mask_staging_bytes, total_bytes);
-                    if (!alloc.ok()) return alloc;
-                    uint8_t* pinned =
-                        context.shared_draft->mask_staging_pinned[staging_slot & 1u];
-                    fill_into(pinned);
-                    Status st = upload_window_mask(
-                        *slots[depth_active.front()].drafter, {pinned, total_bytes}, stream, false);
-                    if (!st.ok()) return st;
-                } else {
-                    std::vector<std::uint8_t> host(total_bytes, 0u);
-                    fill_into(host.data());
-                    Status st = upload_window_mask(
-                        *slots[depth_active.front()].drafter, host, stream, true);
-                    if (!st.ok()) return st;
-                }
+                Status alloc = ensure_pinned_mask_staging(
+                    context.shared_draft->mask_staging_pinned,
+                    context.shared_draft->mask_staging_bytes, total_bytes);
+                if (!alloc.ok()) return alloc;
+                uint8_t* pinned =
+                    context.shared_draft->mask_staging_pinned[staging_slot & 1u];
+                fill_into(pinned);
+                Status st = upload_window_mask(
+                    *slots[depth_active.front()].drafter, {pinned, total_bytes}, stream, false);
+                if (!st.ok()) return st;
             }
         }
         const bool allow_graph =
@@ -3398,7 +4481,28 @@ Status mtp_draft_batch(
             }
             aux.push_back(std::move(peer));
         }
-        return ::shelf::runtime::detail::execute_aux_ranks(*hook, batch, aux, options);
+        auto res = ::shelf::runtime::detail::execute_aux_ranks(*hook, batch, aux, options);
+        if (!res.ok()) return res;
+        if (compute_logits && context.shared_draft->sharded_head.enabled) {
+            const uint32_t num_ranks = 1u + static_cast<uint32_t>(context.peer_shared_drafts.size());
+            std::array<const Executor*, ::shelf::kernel::kMtpMaxShardedRanks> execs{};
+            std::array<const MtpShardedHeadInfo*, ::shelf::kernel::kMtpMaxShardedRanks> infos{};
+            std::array<int, ::shelf::kernel::kMtpMaxShardedRanks> devs{};
+            execs[0] = &executor;
+            infos[0] = &context.shared_draft->sharded_head;
+            devs[0] = slots[depth_active.front()].drafter->target_device;
+            for (std::size_t r = 0u; r < context.peer_shared_drafts.size(); ++r) {
+                execs[r + 1u] = &context.peer_shared_drafts[r]->executor;
+                infos[r + 1u] = &context.peer_shared_drafts[r]->sharded_head;
+                devs[r + 1u] = slots[depth_active.front()].drafter->peers[r].device;
+            }
+            Status red = reduce_sharded_sampled_tokens_host(
+                execs.data(), infos.data(), devs.data(), num_ranks,
+                static_cast<uint32_t>(depth_active.size()),
+                res.value().sampled_tokens.data<int32_t>(), stream);
+            if (!red.ok()) return red;
+        }
+        return res;
     };
     auto copy_sampled_host = [](const gpu::Tensor& tensor, std::size_t n)
         -> Result<std::vector<int32_t>> {
@@ -3415,6 +4519,100 @@ Status mtp_draft_batch(
 
     const bool all_single_row = std::all_of(
         row_counts.begin(), row_counts.end(), [](uint32_t r) { return r == 1u; });
+    const bool multi_rank_pipeline =
+        mtp_multi_rank_async_enabled() &&
+        !all_precomputed && !any_precomputed && uniform_drafts &&
+        !any_boundary_due && !executor.cpu_moe &&
+        (executor.tp_schedules.empty() ||
+         executor.tp_barrier != nullptr ||
+         executor.ep_barrier != nullptr) &&
+        !context.peer_shared_drafts.empty() &&
+        context.rank_workers != nullptr &&
+        context.shared_draft->proposals_pinned != nullptr &&
+        context.shared_draft->draft_step_tokens_device != nullptr &&
+        active.size() <= ::shelf::kernel::kMtpBatchOpMaxEntries &&
+        max_drafts > 0u;
+    if (multi_rank_pipeline) {
+        const uint32_t num_ranks = 1u + static_cast<uint32_t>(context.peer_shared_drafts.size());
+        std::array<MultiRankDraftRankView, ::shelf::kernel::kMtpMaxShardedRanks> rank_views{};
+        std::array<std::array<const state::PagedSequenceState*, ::shelf::kernel::kMtpBatchOpMaxEntries>,
+                   ::shelf::kernel::kMtpMaxShardedRanks> seq_storage{};
+        std::array<const state::PagedSequenceState* const*, ::shelf::kernel::kMtpMaxShardedRanks> seq_rows{};
+        std::array<const MtpDrafter*, ::shelf::kernel::kMtpBatchOpMaxEntries> mask_drafters{};
+        std::array<uint32_t, ::shelf::kernel::kMtpBatchOpMaxEntries> d0_src_rows{};
+        std::array<uint32_t, ::shelf::kernel::kMtpBatchOpMaxEntries> base_positions{};
+
+        const MtpDrafter& ref0 = *slots[active.front()].drafter;
+        rank_views[0] = MultiRankDraftRankView{
+            &executor,
+            &context.shared_draft->sharded_head,
+            context.shared_draft->draft_step_tokens_device,
+            stream,
+            ref0.target_device,
+            ref0.wide_hidden,
+        };
+        for (std::size_t r = 0u; r < context.peer_shared_drafts.size(); ++r) {
+            const MtpDraftPeer& peer0 = ref0.peers[r];
+            rank_views[r + 1u] = MultiRankDraftRankView{
+                &context.peer_shared_drafts[r]->executor,
+                &context.peer_shared_drafts[r]->sharded_head,
+                context.peer_shared_drafts[r]->draft_step_tokens_device,
+                peer0.stream,
+                peer0.device,
+                peer0.owner->wide_hidden,
+            };
+        }
+        for (std::size_t b = 0u; b < active.size(); ++b) {
+            const std::size_t i = active[b];
+            const MtpDrafter& d = *slots[i].drafter;
+            mask_drafters[b] = &d;
+            d0_src_rows[b] = d.wide_hidden ? (row_begin[i] + prefix_rows[i] - 1u)
+                                           : static_cast<uint32_t>(b);
+            base_positions[b] = plans[i].position;
+            seq_storage[0][b] = d.sequence.get();
+            for (std::size_t r = 0u; r < context.peer_shared_drafts.size(); ++r) {
+                seq_storage[r + 1u][b] = d.peers[r].sequence;
+            }
+        }
+        for (uint32_t r = 0u; r < num_ranks; ++r) {
+            seq_rows[r] = seq_storage[r].data();
+        }
+        MultiRankAsyncDraftPlan plan{};
+        plan.ranks = rank_views.data();
+        plan.num_ranks = num_ranks;
+        plan.rank_sequences = seq_rows.data();
+        plan.mask_drafters = mask_drafters.data();
+        plan.mask_staging_pinned = &context.shared_draft->mask_staging_pinned;
+        plan.mask_staging_bytes = &context.shared_draft->mask_staging_bytes;
+        plan.mask_bytes = ref0.mask_bytes;
+        plan.active_count = static_cast<uint32_t>(active.size());
+        plan.max_drafts = max_drafts;
+        plan.row_bytes = static_cast<uint32_t>(ref0.hidden_width * sizeof(bf16_t));
+        plan.d0_tokens = tokens.data();
+        plan.d0_token_count = static_cast<uint32_t>(tokens.size());
+        plan.d0_row_counts = row_counts.data();
+        plan.d0_prefixes = prefixes.data();
+        plan.d0_src_rows = d0_src_rows.data();
+        plan.base_positions = base_positions.data();
+        plan.d0_force_prefill = !all_single_row;
+        plan.proposals_pinned = context.shared_draft->proposals_pinned;
+        plan.proposals_pinned_device = context.shared_draft->proposals_pinned_device;
+        plan.proposals_stride = context.shared_draft->draft_proposals_stride;
+        plan.sharded_sync = &context.sharded_argmax_sync;
+        plan.workers = context.rank_workers.get();
+        plan.draft_forwards = &draft_forwards;
+        Status st = run_multi_rank_async_draft_pipeline(plan);
+        if (!st.ok()) return st;
+        const int32_t* pinned = context.shared_draft->proposals_pinned;
+        const uint32_t stride = context.shared_draft->draft_proposals_stride;
+        for (uint32_t depth = 0u; depth < max_drafts; ++depth) {
+            for (std::size_t b = 0u; b < active.size(); ++b) {
+                plans[active[b]].proposals[depth] =
+                    pinned[static_cast<std::size_t>(depth) * stride + b];
+            }
+        }
+        return Status::make_ok();
+    }
     const bool device_pipeline =
         !all_precomputed && !any_precomputed && uniform_drafts &&
         context.peer_shared_drafts.empty() &&
@@ -3926,6 +5124,7 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
             batch.num_verify_requests = 0u;
             batch.num_prefill_requests = 0u;
             batch.speculative_verify = false;
+            batch.sampled_ids_only = !mtp_top2_enabled();
 
             MtpDrafter& leader = *slots[depth_slots[begin]].drafter;
             auto executed = leader.tp_hook != nullptr
@@ -4353,6 +5552,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         batch.num_verify_requests = static_cast<uint32_t>(requests.size());
         batch.num_prefill_requests = 0u;
         batch.speculative_verify = true;
+        batch.sampled_ids_only = !mtp_top2_enabled();
 
         options.resize(context.ranks.size());
         for (std::size_t r = 0u; r < options.size(); ++r) {
@@ -4564,6 +5764,44 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             Status copy = copy_device_ranges_batch(
                 cache_copies.data(), static_cast<uint32_t>(cache_copies.size()), stream);
             if (!copy.ok()) return copy;
+            if (context.ranks.size() > 1u) {
+                for (std::size_t ri = 1u; ri < context.ranks.size(); ++ri) {
+                    const MtpGdnRankState& rank = context.ranks[ri];
+                    if (rank.target == nullptr ||
+                        rank.target->normed_token_hidden.data<void>() == nullptr) {
+                        continue;
+                    }
+                    bool peer_cache_ok = true;
+                    for (std::size_t c = 0u; c < cn; ++c) {
+                        const MtpDrafter& d = *slots[chunk[c]].drafter;
+                        if (ri - 1u >= d.peers.size() || d.peers[ri - 1u].owner == nullptr ||
+                            d.peers[ri - 1u].owner->hidden_cache.ndim() == 0u ||
+                            chunk_committed[c] > d.peers[ri - 1u].owner->hidden_cache.dim(0)) {
+                            peer_cache_ok = false;
+                            break;
+                        }
+                    }
+                    if (!peer_cache_ok) continue;
+                    auto peer_scope = shelf::gpu::ScopedDevice::create(rank.device);
+                    if (!peer_scope.ok()) return peer_scope.status();
+                    cache_copies.clear();
+                    const auto* peer_src = static_cast<const uint8_t*>(
+                        rank.target->normed_token_hidden.data<void>());
+                    for (std::size_t c = 0u; c < cn; ++c) {
+                        MtpDrafter& d = *slots[chunk[c]].drafter;
+                        const std::size_t row_bytes = d.hidden_width * sizeof(bf16_t);
+                        cache_copies.push_back(DeviceCopyRange{
+                            d.peers[ri - 1u].owner->hidden_cache.data<void>(),
+                            peer_src + static_cast<std::size_t>(chunk_row_begin[c]) * row_bytes,
+                            static_cast<std::size_t>(chunk_committed[c]) * row_bytes,
+                        });
+                    }
+                    Status pcopy = copy_device_ranges_batch(
+                        cache_copies.data(), static_cast<uint32_t>(cache_copies.size()),
+                        rank.stream);
+                    if (!pcopy.ok()) return pcopy;
+                }
+            }
         }
         for (std::size_t c = 0u; c < cn; ++c) {
             const std::size_t i = chunk[c];
@@ -4667,6 +5905,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             batch.num_verify_requests = 0u;
             batch.num_prefill_requests = 0u;
             batch.speculative_verify = false;
+            batch.sampled_ids_only = !mtp_top2_enabled();
 
             MtpDrafter& leader = *slots[decode_pending[begin]].drafter;
             BatchExecutionOutput dec_output;
@@ -4706,13 +5945,79 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             }
             ++out.verify_chunks;
             total_rows += n;
+            bool dec_batch_cache_ok = context.target->normed_token_hidden.data<void>() != nullptr;
+            const int dec_target_dev = slots[decode_pending[begin]].drafter->target_device;
+            for (uint32_t b = 0u; b < n && dec_batch_cache_ok; ++b) {
+                const MtpDrafter& d = *slots[decode_pending[begin + b]].drafter;
+                if (d.target_device != dec_target_dev || d.hidden_cache.ndim() == 0u ||
+                    d.hidden_cache.dim(0) < 1u) {
+                    dec_batch_cache_ok = false;
+                }
+            }
+            if (dec_batch_cache_ok) {
+                auto scope = shelf::gpu::ScopedDevice::create(dec_target_dev);
+                if (!scope.ok()) return scope.status();
+                cache_copies.clear();
+                const auto* src_base = static_cast<const uint8_t*>(
+                    context.target->normed_token_hidden.data<void>());
+                for (uint32_t b = 0u; b < n; ++b) {
+                    MtpDrafter& d = *slots[decode_pending[begin + b]].drafter;
+                    const std::size_t row_bytes = d.hidden_width * sizeof(bf16_t);
+                    cache_copies.push_back(DeviceCopyRange{
+                        d.hidden_cache.data<void>(),
+                        src_base + static_cast<std::size_t>(b) * row_bytes,
+                        row_bytes,
+                    });
+                }
+                Status copy = copy_device_ranges_batch(
+                    cache_copies.data(), static_cast<uint32_t>(cache_copies.size()), stream);
+                if (!copy.ok()) return copy;
+                for (std::size_t ri = 1u; ri < context.ranks.size(); ++ri) {
+                    const MtpGdnRankState& rank = context.ranks[ri];
+                    if (rank.target == nullptr ||
+                        rank.target->normed_token_hidden.data<void>() == nullptr) {
+                        continue;
+                    }
+                    bool peer_ok = true;
+                    for (uint32_t b = 0u; b < n; ++b) {
+                        const MtpDrafter& d = *slots[decode_pending[begin + b]].drafter;
+                        if (ri - 1u >= d.peers.size() || d.peers[ri - 1u].owner == nullptr ||
+                            d.peers[ri - 1u].owner->hidden_cache.ndim() == 0u ||
+                            d.peers[ri - 1u].owner->hidden_cache.dim(0) < 1u) {
+                            peer_ok = false;
+                            break;
+                        }
+                    }
+                    if (!peer_ok) continue;
+                    auto peer_scope = shelf::gpu::ScopedDevice::create(rank.device);
+                    if (!peer_scope.ok()) return peer_scope.status();
+                    cache_copies.clear();
+                    const auto* peer_src = static_cast<const uint8_t*>(
+                        rank.target->normed_token_hidden.data<void>());
+                    for (uint32_t b = 0u; b < n; ++b) {
+                        MtpDrafter& d = *slots[decode_pending[begin + b]].drafter;
+                        const std::size_t row_bytes = d.hidden_width * sizeof(bf16_t);
+                        cache_copies.push_back(DeviceCopyRange{
+                            d.peers[ri - 1u].owner->hidden_cache.data<void>(),
+                            peer_src + static_cast<std::size_t>(b) * row_bytes,
+                            row_bytes,
+                        });
+                    }
+                    Status pcopy = copy_device_ranges_batch(
+                        cache_copies.data(), static_cast<uint32_t>(cache_copies.size()),
+                        rank.stream);
+                    if (!pcopy.ok()) return pcopy;
+                }
+            }
             for (uint32_t b = 0u; b < n; ++b) {
                 const std::size_t i = decode_pending[begin + b];
                 const MtpSpecBatchSlot& slot = slots[i];
                 MtpDrafter& drafter = *slot.drafter;
                 const uint32_t pos = positions[b];
-                Status cache = cache_target_hidden(drafter, *context.target, b, 1u, 0u, stream);
-                if (!cache.ok()) return cache;
+                if (!dec_batch_cache_ok) {
+                    Status cache = cache_target_hidden(drafter, *context.target, b, 1u, 0u, stream);
+                    if (!cache.ok()) return cache;
+                }
                 drafter.sample_index += 1u;
                 drafter.last_tokens.assign(1u, slot.pending_token);
                 drafter.last_position = pos;
@@ -4768,9 +6073,33 @@ Status mtp_warmup_draft_from_hidden(
                                      __FILE__, __LINE__);
     }
     std::vector<int32_t> mtp_tokens;
-    for (uint32_t mtp_begin = prompt_begin; mtp_begin < prompt_end; mtp_begin += mtp_limit) {
-        const uint32_t mtp_end = std::min(prompt_end, mtp_begin + mtp_limit);
-        if (!mtp_prefill_needed(drafter, mtp_begin, mtp_end, prompt_count)) continue;
+    const uint32_t page_tokens = draft_kv_pool(drafter).page_tokens();
+    const uint32_t pinned_pages = draft_sink_pages(drafter.sink_tokens, page_tokens, drafter.ring_pages);
+    const bool wraps = drafter.ring_pages != 0u &&
+        drafter.ring_pages < ::shelf::runtime::kv_pages_for_context(drafter.max_seq_len, page_tokens);
+    const uint64_t pinned_end = static_cast<uint64_t>(pinned_pages) * page_tokens;
+    const uint64_t rolling_capacity = static_cast<uint64_t>(drafter.ring_pages - pinned_pages) * page_tokens;
+    const uint32_t window_begin = prompt_count - std::min(prompt_count, drafter.window_tokens);
+    const uint32_t tail_begin = window_begin / kDraftWindowBlockTokens * kDraftWindowBlockTokens;
+    const uint64_t sink_end = draft_sink_rows(drafter.sink_tokens);
+    for (uint32_t mtp_begin = prompt_begin, mtp_end; mtp_begin < prompt_end; mtp_begin = mtp_end) {
+        mtp_end = mtp_begin + std::min(prompt_end - mtp_begin, mtp_limit);
+        if (drafter.ring_pages != 0u) {
+            if (mtp_begin >= sink_end && mtp_begin < tail_begin) {
+                mtp_end = std::min(prompt_end, tail_begin);
+                continue;
+            }
+            if (mtp_begin < sink_end && sink_end < tail_begin) {
+                mtp_end = static_cast<uint32_t>(std::min<uint64_t>(mtp_end, sink_end));
+            }
+        }
+        if (wraps) {
+            const uint64_t first = static_cast<uint64_t>(mtp_begin) + 1u;
+            const uint64_t first_visible = (first - std::min<uint64_t>(first, drafter.window_tokens)) /
+                kDraftWindowBlockTokens * kDraftWindowBlockTokens;
+            mtp_end = static_cast<uint32_t>(std::min<uint64_t>(
+                mtp_end, std::max(pinned_end, first_visible) + rolling_capacity));
+        }
         const uint32_t mtp_rows = mtp_end - mtp_begin;
         mtp_tokens.resize(mtp_rows);
         for (uint32_t i = 0u; i < mtp_rows; ++i) {
@@ -4811,12 +6140,22 @@ uint32_t mtp_adaptive_drafts_for_batch(
 
 uint32_t mtp_adaptive_drafts(
     uint32_t configured_drafts,
-    uint32_t active_requests, bool wide_verify) noexcept {
+    uint32_t active_requests,
+    bool wide_verify,
+    bool multi_rank_async) noexcept {
     if (!mtp_adaptive_k_enabled()) return configured_drafts;
     static const uint32_t k1_min = mtp_adaptive_threshold_env("SHELF_MTP_ADAPTIVE_K1_MIN", 0u);
     static const uint32_t ar_min = mtp_adaptive_threshold_env("SHELF_MTP_ADAPTIVE_AR_MIN", 0u);
-    return mtp_adaptive_drafts_for_batch(configured_drafts, active_requests,
-        k1_min ? k1_min : (wide_verify ? 17u : 3u), ar_min ? ar_min : (wide_verify ? 33u : 7u));
+    uint32_t default_k1_min = wide_verify ? 17u : 3u;
+    uint32_t default_ar_min = wide_verify ? 33u : 7u;
+    if (!wide_verify && multi_rank_async) {
+        default_ar_min = configured_drafts >= 3u ? 17u : 9u;
+        default_k1_min = default_ar_min;
+    }
+    return mtp_adaptive_drafts_for_batch(
+        configured_drafts, active_requests,
+        k1_min ? k1_min : default_k1_min,
+        ar_min ? ar_min : default_ar_min);
 }
 
 }  // namespace shelf::runtime::mtp
