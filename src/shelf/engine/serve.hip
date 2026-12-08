@@ -224,6 +224,7 @@ struct MtpDeferredWarmup {
 };
 
 struct MtpServeContext {
+    bool wide_verify = false;
     bool enabled = false;
     uint32_t drafts = 4;
     shelf::runtime::mtp::MtpSpecBatchContext batch;
@@ -756,7 +757,7 @@ struct ServeController::Impl {
         const uint32_t total_concurrent =
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
         const bool ar_regime =
-            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, total_concurrent) == 0u;
+            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, total_concurrent, mtp.wide_verify) == 0u;
         for (const MtpDeferredWarmup& w : warmups) {
             std::size_t active_idx = mtp.active.size();
             for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
@@ -1060,7 +1061,7 @@ struct ServeController::Impl {
         const uint32_t total_concurrent =
             static_cast<uint32_t>(mtp.active.size() + mtp.pending_prefill.size());
         const bool ar_regime =
-            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, total_concurrent) == 0u;
+            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, total_concurrent, mtp.wide_verify) == 0u;
 
         std::vector<std::size_t> finished_pending_indices;
         for (const PrefillItem& item : items) {
@@ -1209,17 +1210,17 @@ struct ServeController::Impl {
         if (mtp.active.empty()) return;
         std::vector<shelf::runtime::mtp::MtpSpecBatchSlot> slots;
         std::vector<std::size_t> indices;
-        std::vector<runtime::OnlineNgramProposal> ngram_proposals;
+        std::vector<uint64_t> ngram_hits_before;
         slots.reserve(mtp.active.size());
         indices.reserve(mtp.active.size());
-        ngram_proposals.reserve(mtp.active.size());
+        ngram_hits_before.reserve(mtp.active.size());
         const bool capture_boundaries = state.prefix_cache_.has_value();
         uint32_t runnable_requests = 0u;
         for (const auto& req : mtp.active) {
             if (req->generated < req->max_new_tokens) ++runnable_requests;
         }
         const uint32_t effective_drafts =
-            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, runnable_requests);
+            shelf::runtime::mtp::mtp_adaptive_drafts(mtp.drafts, runnable_requests, mtp.wide_verify);
         for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
             MtpRequest& request = *mtp.active[i];
             if (request.generated >= request.max_new_tokens) continue;
@@ -1236,26 +1237,11 @@ struct ServeController::Impl {
                 slot.remaining_tokens = std::min(slot.remaining_tokens, allowance);
             }
             slot.page_tokens = capture_boundaries ? state.config_.page_tokens : 0u;
-            runtime::OnlineNgramProposal prop{};
-            if (runnable_requests == 1u && state.config_.ngram.enabled) {
+            if (state.config_.ngram.enabled && effective_drafts > 0u) {
                 slot.matcher = &request.ngram;
-            } else if (state.config_.ngram.enabled && effective_drafts > 0u &&
-                slot.remaining_tokens > 1u &&
-                slot.sequence->position + 2u <= slot.sequence->max_seq_len) {
-                const uint32_t room = slot.sequence->max_seq_len - slot.sequence->position;
-                const uint32_t eff_k =
-                    std::min({effective_drafts, slot.remaining_tokens - 1u, room - 1u});
-                if (eff_k > 0u) {
-                    prop = request.ngram.propose(eff_k, request.stochastic);
-                    if (prop.hit) {
-                        request.ngram.note_drafter_skipped();
-                    }
-                }
             }
-            ngram_proposals.push_back(prop);
-            if (prop.hit) {
-                slot.precomputed_drafts = ngram_proposals.back().tokens.data();
-            }
+            ngram_hits_before.push_back(
+                slot.matcher != nullptr ? slot.matcher->stats().hits : 0u);
             slot.ignore_eos = request.ignore_eos;
             slot.stop_after_token = request.post_thinking.stop_after_token();
             slots.push_back(slot);
@@ -1279,7 +1265,6 @@ struct ServeController::Impl {
             boundaries[j].capture = mtp_capture_boundary;
             slots[j].boundary_capture = &boundaries[j];
         }
-        const auto hybrid_hits = slots.front().matcher != nullptr ? slots.front().matcher->stats().hits : 0u;
         auto stepped = shelf::runtime::mtp::mtp_spec_step_batch(mtp.batch, slots);
         if (!stepped.ok()) {
             const std::string message = "mtp batch step failed: " + stepped.status().message();
@@ -1310,7 +1295,8 @@ struct ServeController::Impl {
         for (std::size_t j = 0u; j < slots.size(); ++j) {
             MtpRequest& request = *mtp.active[indices[j]];
             const auto& out = result.slots[j];
-            if (ngram_proposals[j].hit || (slots[j].matcher && request.ngram.stats().hits != hybrid_hits)) {
+            if (slots[j].matcher != nullptr &&
+                request.ngram.stats().hits != ngram_hits_before[j]) {
                 request.ngram.record_outcome(out.num_accepted);
             }
             for (uint32_t t = 0u; t < out.emitted_count; ++t) {
@@ -2206,6 +2192,10 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             extra_ranks.empty() ? nullptr : &extra_ranks, tp);
         if (!batch.ok()) return batch.status();
         self.mtp.batch = batch.release();
+        self.mtp.wide_verify =
+            self.state.config_.tp == 1u && self.state.config_.expert_parallel == 1u &&
+            self.state.config_.pipeline_parallel == 1u && !self.mtp.batch.drafters.front()->serial_verify &&
+            self.state.executor().verify_batch_row_budget() >= 64u;
         for (uint32_t i = 0u; i < max_slots; ++i) {
             self.mtp.free_slots.push_back(max_slots - 1u - i);
         }

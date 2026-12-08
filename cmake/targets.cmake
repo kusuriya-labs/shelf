@@ -243,6 +243,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/ple_gather.hip
     src/shelf/kernels/fused/qsa_key_cache.hip
     src/shelf/kernels/fused/moe/hybrid_decode.hip
+    src/shelf/kernels/fused/mtp_batch_ops.hip
     src/shelf/kernels/fused/silu_scale.hip
     src/shelf/kernels/fused/tp_combine.hip
 )

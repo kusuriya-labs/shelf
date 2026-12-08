@@ -78,12 +78,12 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
   `prefill_decode_interval` と `max_num_batched_tokens` に従って複数 request の prompt を 1 回の
   target `PREFILL` batch にまとめて実行する。最終 chunk で anchor token を即座に `token` event
   として送出し、その chunk の MTP 41 層目ウォームアップは次の `step()` 先頭へ遅延させることで、
-  初回トークン（TTFT）前の MTP ブロックを解消する。同時実行数が AR 領域（既定 `b >= 7`）かつ
+  初回トークン（TTFT）前の MTP ブロックを解消する。同時実行数が AR 領域かつ
   ring 窓が有効な場合は、MTP 41 層目ウォームアップ自体を省略する。prefix cache 有効時は
   page 境界を保存するため admit 時に `mtp_spec_prefill` を使う。スナップショットは有効な KV の開始位置と sink・境界整列の状態も保存する。
 - 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。同じラウンドでは、検証バッチの空き枠に境界の要求を 1 行ずつ加える。入りきらない要求と、全要求のドラフト数が 0 のラウンドは `DECODE` で処理する。
 - 各 round では同時実行 request 数 `b` に応じてドラフト数を適応制御する（`SHELF_MTP_ADAPTIVE_K=1`
-  既定有効。`b <= 2` は設定値 `K`、`b = 3..6` は `min(K, 1)`、`b >= 7` は `K = 0`）。
+  既定有効。単一 GPU で 64 行の Verify Megakernel が使える場合、`b <= 16` は設定値 `K`、`b = 17..32` は `min(K, 1)`、`b >= 33` は `K = 0`。その他の構成の切替点は 3 件と 7 件）。
   `K = 0` のスロットは直列 `B=1` ではなく単一のバッチ `DECODE` forward にまとめて実行する。
   AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
   （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
@@ -265,7 +265,7 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    hidden は target の normed token hidden の同じ row を使う。positions は
    `last_position .. position-1`。これで MTP KV を committed prefix について更新し、
    draft 0 を得る。batch draft では全スロットが 1 行のときのみ `DECODE`（HIP Graph）
-   を使い、複数行を含む場合は通常の `PREFILL` で実行する。
+   を使い、複数行を含む場合は `PREFILL` で実行する。どちらも対応する形状では Graph を再利用する。
 2. **draft loop**: `i = 1..K-1` について、token は `draft[i-1]`、hidden は直前の
    MTP normed hidden、position は `position + i - 1`。greedy で `draft[i]` を得る。
    単一 GPU で非分割の EXL3-INT8 6-bit `lm_head` を使う場合、target Executor がロード時に
@@ -280,10 +280,17 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    `release_pending_batch_async`、2 スロットのピン留めステージングおよび
    `draft_step_tokens_device`（`TokenIdsLocation::Device`）により Depth 0→1 を
    ストリーム同期なしでパイプライン化し、窓内に収まる区間では `mask_all_ones` で
-   マスク転送を省略する。2 段ごとと最終段で完了を確認して候補を取得する。
+   マスク転送を省略する。Depth 間のトークン受け渡し・ホストマップ済みピン留め候補書込・
+   `input_hidden` 収集は融合カーネル `launch_mtp_depth_handoff`（`mtp_batch_ops.hip`）で
+   1 起動にまとめ、複数要求の Depth 0 バッチは `prefix_rows` 降順の正規化ソートで
+   HIP Graph キャッシュ形状の再利用性を高める（`SHELF_MTP_DRAFT0_GRAPH=0` で 5 要求以上の
+   Depth 0 複数行グラフを無効化可能）。2 段ごとと最終段で完了を確認して候補を取得する。
+   hidden の読み出し元と書き込み先は別のテンソルで、行を集める際に同じ領域を上書きしない。
+   カーネルは整列した部分を 16 バイト単位でコピーし、非整列行と末尾は要素単位で処理する。
+   ソート後も候補は元の要求番号に戻す。
 3. **verify**: dense や qwen4exp では `[pending, draft0..draftK-1]` の `K+1` row（複数要求時は各要求の検証行）を
    `SPEC_VERIFY` で 1 forward に流す（qwen4exp の Verify は BF16 KV で 2～8 行、Qwen4-35B-A3B の ROTG4 KV で 2～64 行のとき、
-   Verify Megakernel で融合実行する）。単一 GPU 時は `submit_batch` にピン留め `host_sampled_staging`
+   Verify Megakernel で融合実行する）。単一 GPU の Qwen4-35B は、通常の attention が部分和に使う領域の内部で先頭を 256 バイト境界にそろえ、検証に必要な容量が残る場合にその領域を再利用する。後続の語彙射影は同じストリームで実行する。単一 GPU 時は `submit_batch` にピン留め `host_sampled_staging`
    への非同期 D2H を連結して単一同期で回収し、`accept_verified` の `commit_request` H2D も
    ピン留めメモリから非同期投入する。Qwen4-35B-A3B の単発 greedy 生成は並列検証が既定で、`SHELF_MOE_SERIAL_VERIFY=1` で候補を 1 行ずつ検証する。Wavefront を明示的に有効にした場合は同じ列を深さごとに
    `DECODE` し、同じ深さの request を最大 4 request の Wavefront batch にまとめる。
@@ -298,7 +305,8 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
 `pool.recurrent_base` を直接書き換えずに GDN spec history（conv）と compact log のみを
 記録する。target GDN の snapshot コピーは行わず、次を順に行う。
 
-1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（バッチ経路ではチャンク全体を 1 起動で処理する `restore_gdn_spec_conv_batch`）で `gdn_history` から受理 prefix の conv を復元し、QSA / PLE history も復元する。
+1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（バッチ経路ではチャンク全体を 1 起動で処理する `restore_gdn_spec_conv_batch`）で `gdn_history` から受理 prefix の conv を復元し、QSA / PLE history もバッチ融合カーネル `launch_mtp_restore_spec_state_batch`（`mtp_batch_ops.hip`）で最大 16 要求分を 1 起動で復元する。
+   同じ起動の復元先スロットは要求ごとに独立し、読み出し元の履歴とは別のプール領域にある。
 2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`commit_gdn_compact_log`（バッチ経路ではスロットごとに異なる受理行数を単一カーネルで一括確定する `commit_gdn_compact_log_batch`）を実行して受理 `accepted + 1` row の recurrent state を確定する。バッチ経路はスロット番号、ログの先頭行と受理行数を最大 16 要求分、カーネル引数で値渡しする。0 行の要求は状態を更新しない。
 3. target sequence の `position` を `position + accepted + 1` にし、必要な page 数まで
    rollback する。
@@ -390,7 +398,8 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - `src/shelf/inference/execution/optimized_dispatch.hip`（mul24 split の容量固定）
 - `src/shelf/inference/execution/paged_attention_dispatch.hip`（QSA split の容量固定）
 
-- `include/shelf/runtime/mtp/mtp_drafter.h`（`MtpDrafterInput`、`mtp_drafter_rows`）
+- `include/shelf/kernels/fused/mtp_batch_ops.h` / `src/shelf/kernels/fused/mtp_batch_ops.hip`（`launch_mtp_restore_spec_state_batch` / `launch_mtp_depth_handoff`）
+- `include/shelf/runtime/mtp/mtp_drafter.h`（`MtpDrafterInput`、`mtp_drafter_rows`、`MtpBatchScratch`）
 - `include/shelf/models/qwen35/model/lower_to_primitives.h`（`emit_normed_token_hidden`）
 - `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
 - `include/shelf/models/loaded_model.h`（`has_mtp_block` / `mtp_drafter_input` / `mtp_drafter_reserve_bytes`）
@@ -412,7 +421,8 @@ required test:
 - `test_qwen35_mtp_weight_load`
 - `test_compute_mtp_rejects_dflash2` / `test_compute_mtp_rejects_tp2` /
   `test_compute_mtp_drafts_reject_over_ceiling`
-- `test_mtp_prefill_batch` / `test_mtp_prefill_1tok`（1 トークン prefill 時のバッチ集計・prefix-cache 残余 1 トークン回帰）
+- `test_mtp_prefill_batch` / `test_mtp_prefill_1tok`（1 トークン prefill 時のバッチ集計・prefix-cache 残余 1 トークン回帰・複数スロット N-gram ハイブリッド検証）
+- `test_mtp_batch_ops`（`launch_mtp_restore_spec_state_batch`・`launch_mtp_depth_handoff` のビット一致および境界検証）
 
 optional external test:
 
@@ -427,4 +437,4 @@ step の先頭で何も draft せず `finished=true`（出力 0 個）を返す�
 
 ## Online N-gram との併用
 
-単一要求の線形検証ではドラフタの候補と履歴からのコピーを組み合わせる。複数要求では各スロットの行予算に従う。[照合と検証の仕様](online_ngram.md)
+単一 GPU 構成（`tp == 1 && ep == 1 && pp == 1`）では、`--mtp` 指定時に `--no-ngram` が無ければ Online N-gram ハイブリッド投機を既定で有効にする。単一要求時は強一致でのドラフタ省略・末尾連結（最大 15 候補）を行い、2〜4 要求時は全スロットが強一致した場合のみドラフタを省略して検証形状の乱れを抑え、5 要求以上では通常 MTP ドラフトを維持してバッチ処理と HIP Graph 効率を保つ。[照合と検証の仕様](online_ngram.md)

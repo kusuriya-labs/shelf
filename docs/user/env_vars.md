@@ -76,9 +76,10 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_GRAPH_VERIFY` | `1` | runtime | `0` で DFlash2 / MTP の verify HIP graph 実行を無効にする |
 | `SHELF_MTP_FUSED_VERIFY` | `1` | compute / server / runtime | `0` で qwen4exp の MTP verify を K+1 行の融合 forward から 1 request 1 行の直列 verify に戻す |
 | `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
-| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 同時実行数 `b` に応じて MTP ドラフト数を適応制御する（既定 `b <= 2`: 設定値 `K`、`b = 3..6`: `min(K, 1)`、`b >= 7`: `0`。しきい値は `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` で上書き可）。`0` で無効化し固定 `K` に戻す |
-| `SHELF_MTP_ADAPTIVE_K1_MIN` | `3` | serve | ドラフト数を最大 1 にする最小同時実行数 |
-| `SHELF_MTP_ADAPTIVE_AR_MIN` | `7` | serve | ドラフトを停止する最小同時実行数。このしきい値を優先する |
+| `SHELF_MTP_ADAPTIVE_K` | `1` | compute / server / runtime | 同時実行数 `b` に応じて MTP ドラフト数を適応制御する（単一 GPU の 64 行 Verify Megakernel では `b <= 16`: 設定値 `K`、`b = 17..32`: `min(K, 1)`、`b >= 33`: `0`。その他の構成では 3 件で最大 1、7 件で 0。しきい値は `SHELF_MTP_ADAPTIVE_K1_MIN` / `SHELF_MTP_ADAPTIVE_AR_MIN` で上書き可）。`0` で無効化し固定 `K` に戻す |
+| `SHELF_MTP_ADAPTIVE_K1_MIN` | `17 / 3` | serve | ドラフト数を最大 1 にする最小同時実行数 |
+| `SHELF_MTP_ADAPTIVE_AR_MIN` | `33 / 7` | serve | ドラフトを停止する最小同時実行数。このしきい値を優先する |
+| `SHELF_MTP_DRAFT0_GRAPH` | `1` | serve / runtime | `0` で 5 要求以上の共有 MTP バッチ Depth 0（複数行）における HIP Graph キャプチャ・再生を無効化する |
 | `SHELF_HEAD_SCREEN` | `3bit` | compute / server / runtime | 単一 GPU・非分割の EXL3-INT8 6-bit `lm_head` に対して、起動時に 3-bit テーブルを構築する。1〜64 行の語彙射影で上位ブロックを選び、元の 6-bit 重みで精査する。65 行以上はフル 6-bit を使う。未設定または `1` / `on` / `true` / `3bit` で有効。`0` / `off` / `false` でフル 6-bit 経路へ戻す（`shelf-bench quality` / `pp`・`--dump-logits` 等では自動でフル 6-bit へ切替） |
 | `SHELF_HEAD_SCREEN_HOT` | `32` | compute / server / runtime | `SHELF_HEAD_SCREEN` 有効時に 元の重みで精査するブロック数（`0..128`）。1 ブロックは 128 語で、既定値は 4,096 語に相当する。`0` は 3-bit 近似のみを使う |
 | `SHELF_MTP_COARSE_HEAD` | `1` | compute / server / runtime | `0` で MTP ドラフト側の語彙空間 screen 経路のみを無効化する（`SHELF_HEAD_SCREEN=off` の場合は常に無効） |

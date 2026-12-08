@@ -746,6 +746,154 @@ int main() {
         }
     }
 
+    {
+        const auto layout = state::PleConvStatePoolLayout::make(1u, H);
+        auto ple = state::PleConvStatePool::create(arena, max_scheduled_requests, layout);
+        check(ple.ok(), "hybrid PLE pool");
+        if (!ple.ok()) return 1;
+        executor.ple_conv_state_pool = std::make_unique<state::PleConvStatePool>(ple.release());
+        for (uint32_t slot = 0; slot < max_scheduled_requests; ++slot)
+            check(executor.ple_conv_state_pool->initialize(slot, stream).ok(), "hybrid PLE init");
+        MtpDrafterInput shared_input = drafter_input;
+        shared_input.wide_hidden = true;
+        MtpDrafterConfig hyb_cfg = drafter_cfg;
+        hyb_cfg.serial_verify = false;
+        hyb_cfg.num_drafts = 2u;
+        hyb_cfg.copy_drafts = 15u;
+        hyb_cfg.kv_dtype = KVCacheDType::FP8_E4M3;
+        hyb_cfg.window_tokens = 128u;
+        hyb_cfg.sink_tokens = 16u;
+        auto run_pair = [&](bool enable_ngram, bool both_repeat,
+                            std::vector<int32_t>& out0, std::vector<int32_t>& out1,
+                            uint32_t& verify_chunks_sum, uint32_t& draft_forwards_sum) {
+            auto ctx_res = runtime::mtp::create_mtp_spec_batch_context(
+                executor, shared_input, gdn_pool, arena, stream, hyb_cfg, 2u);
+            check(ctx_res.ok(), "hybrid multi-slot context create");
+            if (!ctx_res.ok()) return;
+            auto ctx = ctx_res.release();
+            check(ctx.shared_draft != nullptr, "hybrid shared executor");
+            auto s0_res = state::create_paged_sequence_state(
+                seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
+            auto s1_res = state::create_paged_sequence_state(
+                seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
+            check(s0_res.ok() && s1_res.ok(), "hybrid multi-slot seqs");
+            if (s0_res.ok() && s1_res.ok()) {
+                auto s0 = s0_res.release();
+                auto s1 = s1_res.release();
+                std::vector<int32_t> p0 = {
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+                std::vector<int32_t> p1 = both_repeat
+                    ? p0
+                    : std::vector<int32_t>{
+                        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36};
+                auto pre0 = runtime::mtp::mtp_spec_prefill(
+                    *ctx.drafters[0], executor, s0, p0.data(),
+                    static_cast<uint32_t>(p0.size()), sampling);
+                auto pre1 = runtime::mtp::mtp_spec_prefill(
+                    *ctx.drafters[1], executor, s1, p1.data(),
+                    static_cast<uint32_t>(p1.size()), sampling);
+                check(pre0.ok() && pre1.ok(), "hybrid multi-slot prefill");
+                if (pre0.ok() && pre1.ok()) {
+                    int32_t pend0 = pre0.value().pending_token;
+                    int32_t pend1 = pre1.value().pending_token;
+                    runtime::OnlineNgramConfig ncfg{};
+                    ncfg.enabled = enable_ngram;
+                    runtime::OnlineNgramMatcher m0(ncfg), m1(ncfg);
+                    if (enable_ngram) {
+                        auto seed = [](runtime::OnlineNgramMatcher& matcher, int32_t pending, bool repeat) {
+                            const std::array<int32_t, 9> prefix{1, 2, 3, 4, 5, 6, 7, 8, pending};
+                            if (repeat) {
+                                matcher.ingest_span(prefix);
+                                matcher.ingest_span(std::array<int32_t, 4>{17, 18, 19, 20});
+                            }
+                            matcher.ingest_span(prefix);
+                        };
+                        seed(m0, pend0, both_repeat);
+                        seed(m1, pend1, true);
+                    }
+                    out0.push_back(pend0);
+                    out1.push_back(pend1);
+                    for (uint32_t r = 0u; r < 3u; ++r) {
+                        std::array<runtime::mtp::MtpSpecBatchSlot, 2> slots{};
+                        slots[0].drafter = ctx.drafters[0].get();
+                        slots[0].sequence = &s0;
+                        slots[0].pending_token = pend0;
+                        slots[0].num_drafts = 2u;
+                        slots[0].use_slot_drafts = true;
+                        slots[0].remaining_tokens = 16u;
+                        slots[0].ignore_eos = true;
+                        slots[0].matcher = enable_ngram ? &m0 : nullptr;
+                        slots[1].drafter = ctx.drafters[1].get();
+                        slots[1].sequence = &s1;
+                        slots[1].pending_token = pend1;
+                        slots[1].num_drafts = 2u;
+                        slots[1].use_slot_drafts = true;
+                        slots[1].remaining_tokens = 16u;
+                        slots[1].ignore_eos = true;
+                        slots[1].matcher = enable_ngram ? &m1 : nullptr;
+                        const uint64_t h0 = m0.stats().hits;
+                        const uint64_t h1 = m1.stats().hits;
+                        auto stepped = runtime::mtp::mtp_spec_step_batch(ctx, slots);
+                        check(stepped.ok(), "hybrid multi-slot step: " + stepped.status().message());
+                        if (!stepped.ok()) break;
+                        if (enable_ngram && r == 0u) {
+                            check(m1.stats().hits == 1u, "second slot supplies a verified copy");
+                            check(m0.stats().hits == static_cast<uint64_t>(both_repeat), "first slot match");
+                            check(m1.stats().dflash_skipped == static_cast<uint64_t>(both_repeat),
+                                  "skip only when every drafting slot matches");
+                        }
+                        verify_chunks_sum += stepped.value().verify_chunks;
+                        draft_forwards_sum += stepped.value().draft_forwards;
+                        if (enable_ngram && m0.stats().hits != h0)
+                            m0.record_outcome(stepped.value().slots[0].num_accepted);
+                        if (enable_ngram && m1.stats().hits != h1)
+                            m1.record_outcome(stepped.value().slots[1].num_accepted);
+                        for (uint32_t j = 0u; j < stepped.value().slots[0].emitted_count; ++j) {
+                            const int32_t tok = stepped.value().slots[0].emitted[j];
+                            out0.push_back(tok);
+                            if (enable_ngram) m0.ingest(tok);
+                        }
+                        for (uint32_t j = 0u; j < stepped.value().slots[1].emitted_count; ++j) {
+                            const int32_t tok = stepped.value().slots[1].emitted[j];
+                            out1.push_back(tok);
+                            if (enable_ngram) m1.ingest(tok);
+                        }
+                        pend0 = stepped.value().slots[0].pending_token;
+                        pend1 = stepped.value().slots[1].pending_token;
+                    }
+                }
+                check(state::release_paged_sequence_state(s0, stream).ok(), "hybrid s0 release");
+                check(state::release_paged_sequence_state(s1, stream).ok(), "hybrid s1 release");
+            }
+            check(runtime::mtp::shutdown_mtp_spec_batch_context(ctx).ok(), "hybrid ctx shutdown");
+        };
+        std::vector<int32_t> ref0, ref1, ng0, ng1;
+        uint32_t vc_ref = 0u, df_ref = 0u, vc_ng = 0u, df_ng = 0u;
+        run_pair(false, false, ref0, ref1, vc_ref, df_ref);
+        run_pair(true, false, ng0, ng1, vc_ng, df_ng);
+        const std::size_t n0 = std::min(ref0.size(), ng0.size());
+        const std::size_t n1 = std::min(ref1.size(), ng1.size());
+        check(n0 >= 4u && n1 >= 4u &&
+                  std::equal(ref0.begin(), ref0.begin() + static_cast<std::ptrdiff_t>(n0), ng0.begin()) &&
+                  std::equal(ref1.begin(), ref1.begin() + static_cast<std::ptrdiff_t>(n1), ng1.begin()),
+              "multi-slot hybrid ngram matches reference greedy tokens");
+        check(vc_ng == 3u, "multi-slot hybrid ngram never splits verify chunk");
+
+        std::vector<int32_t> bref0, bref1, bng0, bng1;
+        uint32_t bvc_ref = 0u, bdf_ref = 0u, bvc_ng = 0u, bdf_ng = 0u;
+        run_pair(false, true, bref0, bref1, bvc_ref, bdf_ref);
+        run_pair(true, true, bng0, bng1, bvc_ng, bdf_ng);
+        const std::size_t bn0 = std::min(bref0.size(), bng0.size());
+        const std::size_t bn1 = std::min(bref1.size(), bng1.size());
+        check(bn0 >= 4u && bn1 >= 4u &&
+                  std::equal(bref0.begin(), bref0.begin() + static_cast<std::ptrdiff_t>(bn0), bng0.begin()) &&
+                  std::equal(bref1.begin(), bref1.begin() + static_cast<std::ptrdiff_t>(bn1), bng1.begin()),
+              "multi-slot all-skip hybrid ngram matches reference greedy tokens");
+        check(bvc_ng == 3u, "multi-slot all-skip hybrid ngram never splits verify chunk");
+        executor.ple_conv_state_pool.reset();
+    }
+
     check(runtime::mtp::mtp_drafter_shutdown(*drafter, stream).ok(), "drafter shutdown");
     drafter.reset();
     check(cache.shutdown().ok(), "cache shutdown");

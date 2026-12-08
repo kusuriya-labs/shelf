@@ -146,6 +146,22 @@ def main() -> int:
     checker.check("ngram-stats-forwarded",
                   value_of(ngram_argv, "--ngram-stats") == "1",
                   repr(value_of(ngram_argv, "--ngram-stats")))
+    no_ngram_opts = shelf_server.parse_args([
+        "--model-dir", "models/unused",
+        "--device", "0",
+        "--mtp",
+        "--no-ngram",
+    ])
+    no_ngram_argv = shelf_server.build_compute_argv(no_ngram_opts)
+    checker.check("no-ngram-flag-forwarded", "--no-ngram" in no_ngram_argv, repr(no_ngram_argv))
+    checker.check("no-ngram-omits-ngram", "--ngram" not in no_ngram_argv, repr(no_ngram_argv))
+    try:
+        shelf_server.parse_args([
+            "--model-dir", "models/unused", "--ngram", "--no-ngram",
+        ])
+        checker.check("ngram-no-ngram-exclusive", False, "accepted")
+    except SystemExit:
+        checker.check("ngram-no-ngram-exclusive", True)
     checker.check("既定では decode 割り込みを転送しない",
                   "--prefill-decode-interval" not in default_argv,
                   repr(default_argv))

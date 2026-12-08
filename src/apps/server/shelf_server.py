@@ -183,8 +183,15 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--dflash2-radix-topn", str(opts.dflash2_radix_topn)]
     if opts.mtp:
         argv += ["--mtp", "--mtp-drafts", str(_resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))]
-    if opts.ngram:
-        argv += ["--ngram", "--ngram-drafts", str(opts.ngram_drafts)]
+    single_gpu_mtp = (opts.mtp and opts.tensor_parallel == 1 and
+                      opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
+    if opts.no_ngram:
+        argv.append("--no-ngram")
+    elif opts.ngram or single_gpu_mtp:
+        if opts.ngram:
+            argv.append("--ngram")
+        if opts.ngram or opts.ngram_drafts != 15:
+            argv += ["--ngram-drafts", str(opts.ngram_drafts)]
         if opts.ngram_min_match is not None:
             argv += ["--ngram-min-match", str(opts.ngram_min_match)]
         if opts.ngram_max_match is not None:
@@ -715,10 +722,14 @@ def parse_args(argv=None):
     parser.add_argument("--mtp", action="store_true",
                         help="checkpoint の MTP block を drafter として使う"
                              "（複数 request を同時に処理する）")
+    parser.add_argument("--no-mtp", action="store_false", dest="mtp", help="MTP を無効にする")
     parser.add_argument("--mtp-drafts", type=int, default=None,
                         help="MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4）")
     parser.add_argument("--ngram", action="store_true",
-                        help="online n-gram / suffix 投機的デコードを有効にする")
+                        help="online n-gram / suffix 投機的デコードを有効にする"
+                             "（単一 GPU の MTP 時は既定有効）")
+    parser.add_argument("--no-ngram", action="store_true",
+                        help="online n-gram ハイブリッド投機を無効にする")
     parser.add_argument("--ngram-drafts", type=int, default=15,
                         help="n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15）")
     parser.add_argument("--ngram-min-match", type=int, default=None,
@@ -851,6 +862,8 @@ def parse_args(argv=None):
     if (opts.ngram_min_match is not None and opts.ngram_max_match is not None and
             opts.ngram_max_match < opts.ngram_min_match):
         parser.error("--ngram-max-match must be >= --ngram-min-match")
+    if opts.ngram and opts.no_ngram:
+        parser.error("--ngram and --no-ngram are mutually exclusive")
     if opts.ngram and opts.pipeline_parallel > 1:
         parser.error("--ngram requires --pipeline-parallel 1")
     if opts.loop_cd_alpha is not None and (

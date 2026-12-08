@@ -114,8 +114,10 @@ Ready.
 | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
 | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | 互換用の引数。現在は実行経路に影響しない |
 | `--mtp` | checkpoint の MTP block を drafter として使う（複数 request を同時に処理する） |
+| `--no-mtp` | MTP を無効にする |
 | `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4） |
-| `--ngram` | online n-gram / suffix 投機的デコードを有効にする |
+| `--ngram` | online n-gram / suffix 投機的デコードを有効にする（単一 GPU の MTP 時は既定有効） |
+| `--no-ngram` | online n-gram ハイブリッド投機を無効にする |
 | `--ngram-drafts NGRAM_DRAFTS` | n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15） |
 | `--ngram-min-match NGRAM_MIN_MATCH` | 最小一致長（未指定時は自動: greedy 4 / stochastic 6） |
 | `--ngram-max-match NGRAM_MAX_MATCH` | 最大一致長（default 32） |
@@ -247,7 +249,7 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
   `--prefix-cache-save-interval` で調整できる。
 - tool calling / sampling / cancel は MTP 経路でも利用できる。cancel は prefill 中なら
   次の chunk 境界、生成中なら次の spec round で反映される。
-- 思考 budget（`reasoning_budget_tokens`）は MTP では無視し、通常の生成を行う。
+- 思考予算（`reasoning_budget_tokens`）に達すると、次の生成位置に指定の `reasoning_close_token` を置く。
 - `--mtp-drafts` は 4 前後が目安。大きすぎると verify の固定費が増える。
 - qwen4exp の安全経路は target-only と生成列が一致する。融合 verify を使う family では、
   near-tie が多い checkpoint で target-only と一致しないことがある。詳細は
@@ -875,7 +877,7 @@ strict tools の stream は完成した tool call をまとめて送る。生成
 制約付き request は DFlash2 が有効な場合、DFlash2 投機 decode と併用して動作する
 （thinking 有効時は `</think>` まで通常どおり DFlash2 で生成し、検出位置で状態を整えて
 次のラウンドから制約付き DFlash2 へ切り替える）。MTP が有効な場合は引き続き通常 decode へ
-フォールバックする。単一の非制約要求では、`--ngram` で DFlash2 / MTP のドラフトと入力履歴を組み合わせられる。[照合と検証の仕様](../developer/online_ngram.md)
+フォールバックする。単一 GPU の `--mtp` 構成では、`--no-ngram` を指定しない限り Online N-gram ハイブリッド投機が既定で有効になり、DFlash2 では `--ngram` 指定時にドラフトと入力履歴を組み合わせられる。[照合と検証の仕様](../developer/online_ngram.md)
 
 `--ngram` 単独でサーブすると、同時に処理している要求数に応じて検証する候補数を自動調整する。8 件以上の間は通常のバッチ decode を使い、要求が減ると投機を再開する。設定値と統計の意味は [compute の N-gram 設定](compute.md) を参照。
 

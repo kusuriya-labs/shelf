@@ -219,6 +219,7 @@ void compute_usage(const char* prog) {
     printf("                            without speculation\n");
     printf("  --dflash2-stats 0|1    print speculative decode statistics (default 1)\n");
     printf("  --mtp                  enable the checkpoint's MTP block as the drafter\n");
+    printf("  --no-mtp               disable MTP drafting\n");
     printf("  --mtp-dir PATH         load the qwen35moe MTP tensors from this checkpoint\n");
     printf("  --mtp-window N         draft attention window in tokens (0 = full context)\n");
     printf("  --mtp-sink N           attention-sink tokens kept before the window\n");
@@ -228,7 +229,9 @@ void compute_usage(const char* prog) {
     printf("  --mtp-stats 0|1        print MTP speculative decode statistics (default 1)\n");
     printf("  --ngram                enable online n-gram / suffix speculative decoding\n");
     printf("                         (standalone verify when no drafter, or hybrid prompt copy\n");
-    printf("                         with --dflash2-model-dir / --mtp)\n");
+    printf("                         with --dflash2-model-dir / --mtp; auto-enabled with --mtp\n");
+    printf("                         on single GPU unless --no-ngram is set)\n");
+    printf("  --no-ngram             disable online n-gram hybrid speculation\n");
     printf("  --ngram-drafts N       maximum n-gram draft tokens per round (default 15; standalone\n");
     printf("                         supports 3, 7, or 15 with HIP Graph verify)\n");
     printf("  --ngram-min-match N    minimum suffix match length (0 = auto: 4 greedy,\n");
@@ -523,6 +526,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
         } else if (std::strcmp(argv[i], "--mtp") == 0) {
             mtp = true;
+        } else if (std::strcmp(argv[i], "--no-mtp") == 0) {
+            mtp = false;
         } else if (std::strcmp(argv[i], "--mtp-dir") == 0 && i + 1 < argc) {
             opt.mtp_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--mtp-drafts") == 0 && i + 1 < argc) {
@@ -540,6 +545,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
         } else if (std::strcmp(argv[i], "--ngram") == 0) {
             ngram = true;
+        } else if (std::strcmp(argv[i], "--no-ngram") == 0) {
+            opt.no_ngram = true;
         } else if (std::strcmp(argv[i], "--ngram-drafts") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], ngram_drafts) || ngram_drafts == 0 ||
                 ngram_drafts > 64) {
@@ -916,15 +923,17 @@ int validate_compute_options(const ComputeOptions& opt) {
     }
 
 
-    if (opt.ngram) {
-        if (opt.ngram_min_match != 0 && opt.ngram_max_match < opt.ngram_min_match) {
-            fprintf(stderr, "--ngram-max-match must be >= --ngram-min-match\n");
-            return kComputeParseError;
-        }
-        if (pipeline_parallel != 1) {
-            fprintf(stderr, "--ngram currently requires --pipeline-parallel 1\n");
-            return kComputeParseError;
-        }
+    if (opt.ngram && opt.no_ngram) {
+        fprintf(stderr, "--ngram and --no-ngram are mutually exclusive\n");
+        return kComputeParseError;
+    }
+    if (compute_ngram_enabled(opt) && opt.ngram_min_match > opt.ngram_max_match) {
+        fprintf(stderr, "--ngram-max-match must be >= --ngram-min-match\n");
+        return kComputeParseError;
+    }
+    if (opt.ngram && pipeline_parallel != 1) {
+        fprintf(stderr, "--ngram currently requires --pipeline-parallel 1\n");
+        return kComputeParseError;
     }
 
     {

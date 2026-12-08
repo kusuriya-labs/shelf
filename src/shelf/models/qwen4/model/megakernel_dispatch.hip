@@ -1258,6 +1258,19 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
     return true;
 }
 
+uint8_t* verify_workspace(const HostExecutionContext& ctx) noexcept {
+    const auto base = reinterpret_cast<uintptr_t>(ctx.workspace);
+    const auto addr = reinterpret_cast<uintptr_t>(ctx.decode_attn_partials);
+    if (ctx.tp_size > 1u || ctx.tp_active || base == 0u || addr < base) return nullptr;
+    const auto offset = addr - base;
+    if (offset > ctx.workspace_bytes) return nullptr;
+    const auto padding = (uintptr_t{0} - addr) & 255u;
+    const uint64_t available = std::min<uint64_t>(ctx.decode_attn_partial_bytes,
+                                                  ctx.workspace_bytes - offset);
+    if (available < padding + kQwen4_35bVerifyTotalFixedScratchBytes) return nullptr;
+    return ctx.decode_attn_partials + padding;
+}
+
 uint64_t compute_program_fingerprint(const Program& program, const HostExecutionContext& ctx) noexcept {
     uint64_t h = 14695981039346656037ull;
     auto mix = [&](uint64_t v) {
@@ -1289,6 +1302,7 @@ uint64_t compute_program_fingerprint(const Program& program, const HostExecution
         mix(r.last_command);
     }
     mix(ctx.workspace_bytes);
+    mix(reinterpret_cast<uintptr_t>(verify_workspace(ctx)));
     mix(reinterpret_cast<uintptr_t>(ctx.workspace));
     mix(program.values.size());
     for (const auto& v : program.values) {
@@ -1541,12 +1555,12 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
 Status ensure_qwen4_35b_verify_allocs(
     Qwen4_35bMegakernelCache* cache,
     Qwen4_35bMegakernelCache::Entry& entry,
-    bool capturing_graph) noexcept {
-    if (entry.dev_verify_ctrl != nullptr && entry.dev_verify_scratch != nullptr) {
+    bool need_scratch, bool capturing_graph) noexcept {
+    if (entry.dev_verify_ctrl != nullptr && (!need_scratch || entry.dev_verify_scratch != nullptr)) {
         return Status::make_ok();
     }
     std::lock_guard<std::mutex> lock(cache->mu);
-    if (entry.dev_verify_ctrl != nullptr && entry.dev_verify_scratch != nullptr) {
+    if (entry.dev_verify_ctrl != nullptr && (!need_scratch || entry.dev_verify_scratch != nullptr)) {
         return Status::make_ok();
     }
     CaptureRelaxedGuard capture_guard(capturing_graph);
@@ -1564,7 +1578,7 @@ Status ensure_qwen4_35b_verify_allocs(
                                sizeof(Qwen4_35bVerifyCtrl), "qwen4_35b dev_verify_ctrl");
         if (!st.ok()) return st;
     }
-    if (entry.dev_verify_scratch == nullptr) {
+    if (need_scratch && entry.dev_verify_scratch == nullptr) {
         Status st = alloc_zero(reinterpret_cast<void**>(&entry.dev_verify_scratch),
                                kQwen4_35bVerifyTotalFixedScratchBytes, "qwen4_35b dev_verify_scratch");
         if (!st.ok()) return st;
@@ -1875,10 +1889,14 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
 
     const bool is_verify = (ctx.role == ExecutionRole::Verify);
     const bool use_multi = is_verify || (ctx.actual_rows >= 2u);
+    uint8_t* scratch = entry->dev_scratch;
     if (use_multi) {
+        scratch = verify_workspace(ctx);
         Status v_st = ensure_qwen4_35b_verify_allocs(
-            static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache), *entry, ctx.capturing_graph);
+            static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache), *entry,
+            scratch == nullptr, ctx.capturing_graph);
         if (!v_st.ok()) return v_st;
+        if (scratch == nullptr) scratch = entry->dev_verify_scratch;
     }
 
     Qwen4_35bMegakernelArgs args{};
@@ -1975,7 +1993,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.mask_bytes = p.mask_bytes;
 
     args.ctrl = entry->dev_ctrl;
-    args.scratch = use_multi ? entry->dev_verify_scratch : entry->dev_scratch;
+    args.scratch = scratch;
     args.error_word = ctx.error_word;
     if (use_multi) {
         args.rows = ctx.actual_rows;

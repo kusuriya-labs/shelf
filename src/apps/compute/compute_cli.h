@@ -90,6 +90,7 @@ struct ComputeOptions {
     unsigned long mtp_sink = 64;
     int mtp_stats = 1;
     bool ngram = false;
+    bool no_ngram = false;
     unsigned long ngram_drafts = 15;
     unsigned long ngram_min_match = 0;
     unsigned long ngram_max_match = 32;
@@ -114,6 +115,11 @@ struct ComputeOptions {
 inline constexpr int kComputeParseOk = 0;
 inline constexpr int kComputeParseHelp = 1;
 inline constexpr int kComputeParseError = 2;
+
+inline bool compute_ngram_enabled(const ComputeOptions& opt) {
+    return opt.ngram || (opt.mtp && !opt.no_ngram && opt.tp == 1 &&
+                         opt.expert_parallel == 1 && opt.pipeline_parallel == 1);
+}
 
 inline bool compute_dflash_enabled(const ComputeOptions& opt) {
     return !opt.dflash2_model_dir.empty();

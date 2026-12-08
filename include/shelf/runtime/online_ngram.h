@@ -137,6 +137,10 @@ public:
                                uint32_t drafts, bool stochastic);
     uint32_t extend_draft(std::span<int32_t> window, uint32_t drafts, bool stochastic);
     void record_outcome(uint32_t accepted_drafts) noexcept;
+    void trim_hybrid_copy(OnlineNgramHybridPrep& prep, uint32_t count) noexcept {
+        stats_.proposed_drafts -= prep.direct.count - count;
+        prep.direct.count = count;
+    }
     void note_drafter_skipped() noexcept { ++stats_.dflash_skipped; }
 
     const OnlineNgramConfig& config() const noexcept { return config_; }

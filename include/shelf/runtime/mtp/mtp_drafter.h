@@ -141,6 +141,7 @@ struct MtpDraftShared {
     uint8_t* mask_staging_pinned[2] = {nullptr, nullptr};
     std::size_t mask_staging_bytes = 0u;
     int32_t* proposals_pinned = nullptr;
+    int32_t* proposals_pinned_device = nullptr;
     std::size_t proposals_pinned_elems = 0u;
     bool initialized = false;
 };
@@ -183,6 +184,7 @@ struct MtpDrafter {
     uint8_t* mask_staging_pinned[2] = {nullptr, nullptr};
     std::size_t mask_staging_bytes = 0u;
     int32_t* proposals_pinned = nullptr;
+    int32_t* proposals_pinned_device = nullptr;
     std::uint32_t gdn_key_heads = 0;
 
     const state::GdnStatePool* target_pool = nullptr;
@@ -397,6 +399,43 @@ Status mtp_restore_draft_snapshot(MtpDrafter& drafter,
                                   const MtpDraftSnapshot& snapshot,
                                   hipStream_t stream);
 
+struct MtpBatchScratch {
+    std::vector<MtpDraftResult> drafts;
+    std::vector<char> stopped_slot;
+    std::vector<char> batch_stopped;
+    std::vector<OnlineNgramHybridPrep> copy_preps;
+    std::vector<MtpSpecBatchSlot> hybrid_slots;
+    std::vector<uint32_t> base_drafts;
+    std::vector<std::size_t> pending;
+    std::vector<std::size_t> decode_candidates;
+    std::vector<std::size_t> chunk;
+    std::vector<uint32_t> chunk_row_begin;
+    std::vector<int32_t> token_ids;
+    std::vector<ScheduledRequest> requests;
+    std::vector<int32_t> sampled;
+    std::vector<ExecuteBatchOptions> verify_options;
+    std::vector<MtpIterationOutput> chunk_outs;
+    std::vector<uint32_t> chunk_accepted;
+    std::vector<uint32_t> chunk_committed;
+    std::vector<uint32_t> chunk_drafts;
+    std::vector<GdnConvRestoreEntry> conv_entries;
+    std::vector<std::pair<state::SequenceSlotId, uint32_t>> spec_entries;
+    std::vector<DeviceCopyRange> copy_ranges;
+    std::vector<std::size_t> decode_pending;
+    std::vector<uint32_t> decode_positions;
+
+    std::vector<std::vector<int32_t>> draft_first_tokens;
+    std::vector<uint32_t> draft_prefix_rows;
+    std::vector<uint32_t> draft_first_prefix;
+    std::vector<uint32_t> draft_row_begin;
+    std::vector<std::size_t> draft_active;
+    std::vector<int32_t> draft_tokens;
+    std::vector<uint32_t> draft_row_counts;
+    std::vector<uint32_t> draft_prefixes;
+    std::vector<ScheduledRequest> draft_requests;
+    std::vector<DeviceCopyRange> draft_hidden_copies;
+};
+
 struct MtpSpecBatchContext {
     Executor* target = nullptr;
     std::vector<std::unique_ptr<MtpDrafter>> drafters;
@@ -411,6 +450,7 @@ struct MtpSpecBatchContext {
     uint32_t max_requests = 0u;
     uint32_t num_drafts = 0u;
     bool initialized = false;
+    MtpBatchScratch scratch;
 };
 
 // The rows one fused verify round can produce: every request contributes its drafts plus
@@ -483,7 +523,7 @@ uint32_t mtp_adaptive_drafts_for_batch(
 
 uint32_t mtp_adaptive_drafts(
     uint32_t configured_drafts,
-    uint32_t active_requests) noexcept;
+    uint32_t active_requests, bool wide_verify = false) noexcept;
 
 }  // namespace mtp
 

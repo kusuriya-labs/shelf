@@ -333,16 +333,24 @@ int main() {
 
     {
         using shelf::runtime::mtp::mtp_adaptive_drafts_for_batch;
-        check(mtp_adaptive_drafts_for_batch(2u, 0u) == 2u, "adaptive b=0 keeps configured");
-        check(mtp_adaptive_drafts_for_batch(2u, 1u) == 2u, "adaptive b=1 keeps K=2");
-        check(mtp_adaptive_drafts_for_batch(2u, 2u) == 2u, "adaptive b=2 keeps K=2");
-        check(mtp_adaptive_drafts_for_batch(2u, 3u) == 1u, "adaptive b=3 drops to K=1");
-        check(mtp_adaptive_drafts_for_batch(2u, 6u) == 1u, "adaptive b=6 keeps K=1");
-        check(mtp_adaptive_drafts_for_batch(2u, 7u) == 0u, "adaptive b=7 switches to AR");
-        check(mtp_adaptive_drafts_for_batch(2u, 16u) == 0u, "adaptive b=16 stays AR");
-        check(mtp_adaptive_drafts_for_batch(4u, 2u) == 4u, "adaptive b=2 keeps K=4");
-        check(mtp_adaptive_drafts_for_batch(4u, 4u) == 1u, "adaptive b=4 caps to K=1");
-        check(mtp_adaptive_drafts_for_batch(0u, 1u) == 0u, "adaptive configured=0 stays 0");
+        ::unsetenv("SHELF_MTP_ADAPTIVE_K1_MIN");
+        ::unsetenv("SHELF_MTP_ADAPTIVE_AR_MIN");
+        ::unsetenv("SHELF_MTP_ADAPTIVE_K");
+        using shelf::runtime::mtp::mtp_adaptive_drafts;
+        check(mtp_adaptive_drafts(2u, 3u, false) == 1u, "standard verify caps at three requests");
+        check(mtp_adaptive_drafts(2u, 7u, false) == 0u, "standard verify uses AR at seven requests");
+        check(mtp_adaptive_drafts(2u, 0u, true) == 2u, "adaptive b=0 keeps configured");
+        check(mtp_adaptive_drafts(2u, 1u, true) == 2u, "adaptive b=1 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 2u, true) == 2u, "adaptive b=2 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 4u, true) == 2u, "adaptive b=4 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 8u, true) == 2u, "adaptive b=8 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 16u, true) == 2u, "adaptive b=16 keeps K=2");
+        check(mtp_adaptive_drafts(2u, 17u, true) == 1u, "adaptive b=17 drops to K=1");
+        check(mtp_adaptive_drafts(2u, 32u, true) == 1u, "adaptive b=32 keeps K=1");
+        check(mtp_adaptive_drafts(2u, 33u, true) == 0u, "adaptive b=33 switches to AR");
+        check(mtp_adaptive_drafts(4u, 16u, true) == 4u, "adaptive b=16 keeps K=4");
+        check(mtp_adaptive_drafts(4u, 17u, true) == 1u, "adaptive b=17 caps to K=1");
+        check(mtp_adaptive_drafts(0u, 1u, true) == 0u, "adaptive configured=0 stays 0");
         check(mtp_adaptive_drafts_for_batch(2u, 3u, 4u, 9u) == 2u,
               "adaptive custom thresholds respect k1_min");
         check(mtp_adaptive_drafts_for_batch(2u, 8u, 4u, 9u) == 1u,

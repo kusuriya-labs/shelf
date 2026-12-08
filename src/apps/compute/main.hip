@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     config.mtp_drafts = resolved.mtp_drafts;
     config.mtp_window = static_cast<uint32_t>(opt.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(opt.mtp_sink);
-    config.ngram.enabled = opt.ngram;
+    config.ngram.enabled = shelf::app::compute_ngram_enabled(opt);
     config.ngram.num_drafts = static_cast<uint32_t>(opt.ngram_drafts);
     config.ngram.min_match = static_cast<uint32_t>(opt.ngram_min_match);
     config.ngram.max_match = static_cast<uint32_t>(opt.ngram_max_match);

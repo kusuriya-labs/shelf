@@ -121,6 +121,26 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         dctx.workspace_bytes = ex.execution_workspace.allocation_bytes();
         dctx.custom_decode_cache = &ex.custom_decode_cache;
 
+        {
+            auto scratch_ctx = dctx;
+            const auto fingerprint = [&] {
+                return shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(*base_prog, scratch_ctx);
+            };
+            const uint64_t fallback = fingerprint();
+            constexpr uint32_t required = shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes;
+            const auto base = reinterpret_cast<uintptr_t>(scratch_ctx.workspace);
+            uint8_t* aligned = scratch_ctx.workspace + ((uintptr_t{0} - base) & 255u) + 256u;
+            scratch_ctx.decode_attn_partials = aligned;
+            scratch_ctx.decode_attn_partial_bytes = required;
+            const uint64_t reused = fingerprint();
+            check(reused != fallback, "整列した検証領域を Graph に結び付ける");
+            scratch_ctx.decode_attn_partials -= 128u;
+            scratch_ctx.decode_attn_partial_bytes += 128u;
+            check(fingerprint() == reused, "128 バイトずれた領域の内側を再利用する");
+            --scratch_ctx.decode_attn_partial_bytes;
+            check(fingerprint() == fallback, "整列後に 1 バイト不足する領域を除外する");
+        }
+
         auto missing_bound = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
         check(!missing_bound.ok() && missing_bound.status().code() == shelf::Status::Code::invalid_state,
               "可視長未指定で KV ページ表全体が QSA プールに収まらない場合は拒否する");
