@@ -866,7 +866,8 @@ bool run_prerot_fuse_modes_case(const char* name, uint32_t k, uint32_t n, uint32
 }
 
 bool run_prefill_fused_up_swiglu_case(const char* name, uint32_t experts, uint32_t k, uint32_t n,
-                                      uint32_t bits, const std::vector<Group>& groups, uint32_t seed) {
+                                      uint32_t bits, const std::vector<Group>& groups, uint32_t seed,
+                                      uint32_t fuse = 8u) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.0f, 0.5f);
     const uint32_t group_count = static_cast<uint32_t>(groups.size());
@@ -974,7 +975,7 @@ bool run_prefill_fused_up_swiglu_case(const char* name, uint32_t experts, uint32
     up_args.suh_batch_stride = static_cast<uint64_t>(k) * 2u;
     up_args.svh_batch_stride = static_cast<uint64_t>(n) * 2u;
     up_args.output_dtype = 0u;
-    up_args.groups = 8u;
+    up_args.groups = fuse;
     up_args.pre_rotated_codes = d_cu_pair.p;
     up_args.pre_rotated_scales = d_su_pair.p;
     HIP_OK(hipMemset(d_up_out.p, 0, gate_out.size() * 2u));
@@ -990,14 +991,64 @@ bool run_prefill_fused_up_swiglu_case(const char* name, uint32_t experts, uint32
     HIP_OK(kernel::launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
         up_args, d_gate_out.p, n, d_suh_d.p, static_cast<uint64_t>(n) * 2u,
         d_cd_fused.p, d_sd_fused.p, 1u, n / 128u, group_count, nullptr));
+
+    std::vector<uint2> expected_chunks;
+    for (uint32_t e = 0; e < experts; ++e) {
+        const uint32_t end = expert_begin[e + 1];
+        for (uint32_t g = expert_begin[e]; g < end; g += fuse) {
+            uint32_t rows = 0;
+            for (uint32_t i = g; i < std::min(end, g + fuse); ++i) rows += group_rows[i];
+            if (rows != 0u) expected_chunks.push_back(make_uint2(e | (rows << 16u), g));
+        }
+    }
+    const uint32_t cap = std::max<uint32_t>(1u, expected_chunks.size());
+    Dev<uint2> d_chunks(cap + 1);
+    Dev<uint32_t> d_chunk_count(1);
+    Dev<int8_t> d_cg_cm(static_cast<size_t>(plane_rows) * k);
+    Dev<int8_t> d_cu_cm(static_cast<size_t>(plane_rows) * k);
+    Dev<float> d_sg_cm(static_cast<size_t>(plane_rows) * scale_stride);
+    Dev<float> d_su_cm(static_cast<size_t>(plane_rows) * scale_stride);
+    Dev<uint16_t> d_up_cm(gate_out.size());
+    Dev<int8_t> d_cd_cm(static_cast<size_t>(plane_rows) * n);
+    Dev<float> d_sd_cm(static_cast<size_t>(plane_rows) * down_scale_stride);
+    HIP_OK(hipMemset(d_chunks.p, 0xff, (cap + 1u) * sizeof(uint2)));
+    HIP_OK(hipMemset(d_chunk_count.p, 0, sizeof(uint32_t)));
+    HIP_OK(hipMemset(d_cg_cm.p, 0, static_cast<size_t>(plane_rows) * k));
+    HIP_OK(hipMemset(d_cu_cm.p, 0, static_cast<size_t>(plane_rows) * k));
+    HIP_OK(hipMemset(d_sg_cm.p, 0, static_cast<size_t>(plane_rows) * scale_stride * 4u));
+    HIP_OK(hipMemset(d_su_cm.p, 0, static_cast<size_t>(plane_rows) * scale_stride * 4u));
+    HIP_OK(hipMemset(d_up_cm.p, 0, gate_out.size() * 2u));
+    HIP_OK(hipMemset(d_cd_cm.p, 0, static_cast<size_t>(plane_rows) * n));
+    HIP_OK(hipMemset(d_sd_cm.p, 0, static_cast<size_t>(plane_rows) * down_scale_stride * 4u));
+    HIP_OK(kernel::launch_exl3_grouped_activate_pair(
+        d_in.p, d_suh_g.p, d_suh_u.p, d_cg_cm.p, d_sg_cm.p, d_cu_cm.p, d_su_cm.p,
+        d_ge.p, d_gr.p, d_gc.p, nullptr, d_rt.p, plane_rows, k, k,
+        static_cast<uint64_t>(k) * 2u, static_cast<uint64_t>(k) * 2u, nullptr,
+        d_eb.p, d_chunks.p, d_chunk_count.p, fuse, cap));
+    const kernel::Exl3GroupedChunkMap cm_view{d_chunks.p, d_chunk_count.p, fuse};
+    kernel::Exl3GemmArgs up_cm = up_args;
+    up_cm.output = d_up_cm.p;
+    up_cm.pre_rotated_codes = d_cu_cm.p;
+    up_cm.pre_rotated_scales = d_su_cm.p;
+    HIP_OK(kernel::launch_exl3_mul24_grouped(up_cm, 1u, n / 128u, group_count, nullptr, cm_view));
+    HIP_OK(kernel::launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
+        up_cm, d_gate_out.p, n, d_suh_d.p, static_cast<uint64_t>(n) * 2u,
+        d_cd_cm.p, d_sd_cm.p, 1u, n / 128u, group_count, nullptr, cm_view));
     HIP_OK(hipDeviceSynchronize());
 
     std::vector<int8_t> cg_r(static_cast<size_t>(plane_rows) * k), cg_p(cg_r.size());
     std::vector<int8_t> cu_r(cg_r.size()), cu_p(cg_r.size());
     std::vector<float> sg_r(static_cast<size_t>(plane_rows) * scale_stride), sg_p(sg_r.size());
     std::vector<float> su_r(sg_r.size()), su_p(sg_r.size());
-    std::vector<int8_t> cd_r(static_cast<size_t>(plane_rows) * n), cd_f(cd_r.size());
-    std::vector<float> sd_r(static_cast<size_t>(plane_rows) * down_scale_stride), sd_f(sd_r.size());
+    std::vector<int8_t> cd_r(static_cast<size_t>(plane_rows) * n), cd_f(cd_r.size()), cd_c(cd_r.size());
+    std::vector<float> sd_r(static_cast<size_t>(plane_rows) * down_scale_stride), sd_f(sd_r.size()), sd_c(sd_r.size());
+    std::vector<uint16_t> up_ref_h(gate_out.size()), up_cm_h(gate_out.size());
+    uint32_t h_chunk_count = 0u;
+    HIP_OK(hipMemcpy(&h_chunk_count, d_chunk_count.p, sizeof(uint32_t), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(up_ref_h.data(), d_up_out.p, up_ref_h.size() * 2u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(up_cm_h.data(), d_up_cm.p, up_cm_h.size() * 2u, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(cd_c.data(), d_cd_cm.p, cd_c.size(), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(sd_c.data(), d_sd_cm.p, sd_c.size() * 4u, hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(cg_r.data(), d_cg_ref.p, cg_r.size(), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(cg_p.data(), d_cg_pair.p, cg_p.size(), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(cu_r.data(), d_cu_ref.p, cu_r.size(), hipMemcpyDeviceToHost));
@@ -1011,7 +1062,24 @@ bool run_prefill_fused_up_swiglu_case(const char* name, uint32_t experts, uint32
     HIP_OK(hipMemcpy(sd_r.data(), d_sd_ref.p, sd_r.size() * 4u, hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(sd_f.data(), d_sd_fused.p, sd_f.size() * 4u, hipMemcpyDeviceToHost));
 
-    size_t pair_bad = 0u, fused_code_bad = 0u, fused_scale_bad = 0u;
+    size_t pair_bad = 0u, fused_code_bad = 0u, fused_scale_bad = 0u, cm_bad = 0u;
+    std::vector<uint2> entries(cap + 1);
+    HIP_OK(hipMemcpy(entries.data(), d_chunks.p, entries.size() * sizeof(uint2), hipMemcpyDeviceToHost));
+    if (h_chunk_count != expected_chunks.size() || entries[cap].x != UINT32_MAX ||
+        entries[cap].y != UINT32_MAX) ++cm_bad;
+    for (size_t i = 0; i < expected_chunks.size(); ++i) {
+        if (entries[i].x != expected_chunks[i].x || entries[i].y != expected_chunks[i].y) ++cm_bad;
+    }
+    HIP_OK(hipMemset(d_gc.p, 0, sizeof(uint32_t)));
+    HIP_OK(kernel::launch_exl3_grouped_activate_pair(
+        d_in.p, d_suh_g.p, d_suh_u.p, d_cg_cm.p, d_sg_cm.p, d_cu_cm.p, d_su_cm.p,
+        d_ge.p, d_gr.p, d_gc.p, nullptr, d_rt.p, plane_rows, k, k,
+        static_cast<uint64_t>(k) * 2u, static_cast<uint64_t>(k) * 2u, nullptr,
+        d_eb.p, d_chunks.p, d_chunk_count.p, fuse, cap));
+    uint32_t empty_count = UINT32_MAX;
+    HIP_OK(hipMemcpy(&empty_count, d_chunk_count.p, sizeof(empty_count), hipMemcpyDeviceToHost));
+    if (empty_count != 0u) ++cm_bad;
+    if (up_ref_h != up_cm_h || cd_f != cd_c || sd_f != sd_c) ++cm_bad;
     for (uint32_t g = 0u; g < group_count; ++g) {
         for (uint32_t r = 0u; r < group_rows[g]; ++r) {
             const uint32_t row = g * kRowTile + r;
@@ -1031,9 +1099,9 @@ bool run_prefill_fused_up_swiglu_case(const char* name, uint32_t experts, uint32
             }
         }
     }
-    const bool ok = pair_bad == 0u && fused_code_bad == 0u && fused_scale_bad == 0u;
-    std::printf("%s: pair_bad=%zu fused_code_bad=%zu fused_scale_bad=%zu %s\n",
-                name, pair_bad, fused_code_bad, fused_scale_bad, ok ? "ok" : "FAIL");
+    const bool ok = pair_bad == 0u && fused_code_bad == 0u && fused_scale_bad == 0u && cm_bad == 0u;
+    std::printf("%s: pair_bad=%zu fused_code_bad=%zu fused_scale_bad=%zu cm_bad=%zu chunks=%u %s\n",
+                name, pair_bad, fused_code_bad, fused_scale_bad, cm_bad, h_chunk_count, ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -1098,6 +1166,12 @@ int main() {
         {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16},
         {0, 7}, {1, 0}, {2, 11}, {3, 16}, {3, 5}};
     if (!run_prefill_fused_up_swiglu_case("prefill-fused-up-swiglu-b4", 4, 2048, 512, 4, prefill_cap128, seed++)) ++failed;
+    if (!run_prefill_fused_up_swiglu_case("empty-chunk-map", 1, 128, 128, 4,
+                                         {{0, 0}}, seed++, 4u)) ++failed;
+    std::vector<Group> many_groups(513u, {0u, 16u});
+    many_groups.back().rows = 1u;
+    if (!run_prefill_fused_up_swiglu_case("multiple-map-strips", 1, 128, 128, 4,
+                                         many_groups, seed++, 6u)) ++failed;
     if (failed != 0) {
         std::printf("FAILED: %d case(s)\n", failed);
         return 1;

@@ -294,6 +294,15 @@ void run_order_discriminating_case(Device& d, hipStream_t stream) {
     for (uint32_t f = 1; f < kFeatures; ++f)
         if (got[f].data != got[0].data)
             check(false, "order case: every feature column agrees");
+
+    h2d(d.slot_row_of, std::vector<int32_t>{0, 1, 0, 0});
+    h2d(d.sel_weight, std::vector<float>{1.0e8f, 1.0f, 1.0f, -1.0e8f});
+    const auto tied = moe::launch_moe_combine(d.out, d.expert_out, d.sel_weight,
+                                              d.slot_row_of, nullptr, nullptr, rows, top_k,
+                                              kFeatures, kFeatures, kFeatures, 1u, stream);
+    check(tied == hipSuccess && hipStreamSynchronize(stream) == hipSuccess &&
+              bf16_to_f32(d2h(d.out, 1u)[0]) == 1.0f,
+          "equal expert rows preserve their original accumulation order");
 }
 
 // features is not a multiple of the block width: the last block of a row is partial, and the

@@ -1,5 +1,6 @@
 #include "support/model_executor.h"
 #include <shelf/core/memory/arena.h>
+#include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/common/qwen_backbone/weight_slot.h>
@@ -299,6 +300,83 @@ int main() {
     check(hidden_finite(dec), "a real EXL3 decode step produces finite nonzero hidden rows");
     (void)st::release_paged_sequence_state(sequence, stream);
     check(::shelf::runtime::executor_shutdown(executor).ok(), "executor shutdown");
+
+    {
+        exl3_moe_fixture::Fixture ov_fix;
+        if (!exl3_moe_fixture::write_fixture(ov_fix, root / "exl3_ov", false, false, true)) {
+            check(false, "overlap fixture write");
+        } else {
+            auto ov_model_res = shelf::models::LoadedModel::load((root / "exl3_ov").string(), arena, stream);
+            check(ov_model_res.ok(), "overlap model load");
+            if (ov_model_res.ok()) {
+                shelf::models::LoadedModel ov_model = ov_model_res.release();
+                const auto& ov_tc = ov_model.hybrid_config();
+                const uint32_t ov_tokens = 256u;
+                const uint32_t ov_pages = (ov_tokens + page_tokens) / page_tokens + 16u;
+                auto ov_seqs = st::SequenceSlotPool::create(arena, 2u, ov_pages + 8u);
+                auto ov_gdns = st::GdnStatePool::create(arena, 2u, q35::make_qwen35_gdn_state_layout(ov_tc));
+                auto ov_kvs = st::PagedKVPool::create(
+                    arena, ov_pages, page_tokens, 2u,
+                    static_cast<uint32_t>(ov_tc.num_key_value_heads),
+                    static_cast<uint32_t>(ov_tc.attention_head_dim),
+                    shelf::kernel::KVCacheDType::BF16);
+                check(ov_seqs.ok() && ov_gdns.ok() && ov_kvs.ok(), "overlap pools create");
+                if (ov_seqs.ok() && ov_gdns.ok() && ov_kvs.ok()) {
+                    auto sq = ov_seqs.release();
+                    auto gd = ov_gdns.release();
+                    auto kv = ov_kvs.release();
+                    ::shelf::runtime::ExecutorConfig ov_cfg;
+                    ov_cfg.max_batch_rows = ov_tokens;
+                    ov_cfg.max_scheduled_requests = 1u;
+                    ov_cfg.max_scheduled_output_rows = ov_tokens;
+                    auto ov_ex_res = shelf_test::create_model_executor(ov_model, sq, gd, kv, arena, ov_cfg);
+                    check(ov_ex_res.ok(), "overlap executor create");
+                    if (ov_ex_res.ok()) {
+                        auto ov_ex = ov_ex_res.release();
+                        std::vector<int32_t> ov_prompt(ov_tokens);
+                        for (uint32_t i = 0u; i < ov_tokens; ++i)
+                            ov_prompt[i] = static_cast<int32_t>((i * 29u + 7u) % 1024u);
+                        auto run_prefill = [&](bool disable_overlap, std::vector<uint16_t>& out_h) -> bool {
+                            if (disable_overlap) ::setenv("SHELF_DISABLE_MOE_SHARED_OVERLAP", "1", 1);
+                            else ::unsetenv("SHELF_DISABLE_MOE_SHARED_OVERLAP");
+                            auto sres = st::create_paged_sequence_state(sq, gd, kv, ov_tokens + 16u, stream);
+                            if (!sres.ok()) return false;
+                            auto s = sres.release();
+                            std::vector<rt::ScheduledRequest> reqs;
+                            auto batch = make_batch(s, reqs, ov_prompt.data(), ov_tokens);
+                            reqs[0].num_output_rows = ov_tokens;
+                            batch.requests = reqs;
+                            auto res = ::shelf::runtime::execute_batch(ov_ex, batch, stream);
+                            if (!res.ok()) {
+                                (void)st::release_paged_sequence_state(s, stream);
+                                return false;
+                            }
+                            auto out = res.release();
+                            const bool fin = hidden_finite(out);
+                            const std::size_t cols = static_cast<std::size_t>(out.token_hidden.dim(1));
+                            out_h.resize(static_cast<std::size_t>(out.num_token_rows) * cols);
+                            const bool copied = hipMemcpy(out_h.data(), out.token_hidden.data(),
+                                                          out_h.size() * sizeof(uint16_t),
+                                                          hipMemcpyDeviceToHost) == hipSuccess;
+                            (void)st::release_paged_sequence_state(s, stream);
+                            return fin && copied;
+                        };
+                        std::vector<uint16_t> h_serial, h_overlap;
+                        const bool ok_serial = run_prefill(true, h_serial);
+                        check(ov_ex.moe_aux.stream == nullptr, "serial run uses the main stream");
+                        const bool ok_overlap = run_prefill(false, h_overlap);
+                        check(ov_ex.moe_aux.stream != nullptr, "shared expert uses an auxiliary stream");
+                        ::unsetenv("SHELF_DISABLE_MOE_SHARED_OVERLAP");
+                        check(ok_serial && ok_overlap, "256-row EXL3 MoE prefill serial and overlap succeed");
+                        check(h_serial == h_overlap && !h_serial.empty(),
+                              "256-row EXL3 MoE prefill aux-stream shared overlap matches serial bit-for-bit");
+                        check(::shelf::runtime::executor_shutdown(ov_ex).ok(), "overlap executor shutdown");
+                        check(ov_ex.moe_aux.stream == nullptr, "executor released auxiliary stream");
+                    }
+                }
+            }
+        }
+    }
 
     fs::remove_all(root, ec);
     std::printf("%s: %d failures\n", failed == 0 ? "PASS" : "FAIL", failed);

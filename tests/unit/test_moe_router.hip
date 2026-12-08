@@ -406,6 +406,23 @@ void run_case(uint32_t rows, uint32_t experts, uint32_t top_k, bool with_ties,
     compare_selection(p, ref, rows, experts, top_k, tag);
     compare_plan(p, rows, experts, top_k, tag);
 
+    if (experts == 127u || experts == 197u) {
+        constexpr uint32_t padded = 257u;
+        std::vector<float> padded_logits(static_cast<size_t>(rows) * padded, -1.0e30f);
+        for (uint32_t t = 0; t < rows; ++t) {
+            std::copy_n(logits.data() + static_cast<size_t>(t) * experts, experts,
+                        padded_logits.data() + static_cast<size_t>(t) * padded);
+        }
+        h2d(b.logits, padded_logits);
+        const hipError_t err = launch_moe_router(
+            b.logits, padded, b.sel_expert, b.sel_weight, b.tile_counts, rows, padded,
+            top_k, 0u, experts, b.error_word, stream);
+        check(err == hipSuccess && hipStreamSynchronize(stream) == hipSuccess &&
+                  d2h(b.sel_expert, rows * top_k) == p.sel_expert &&
+                  d2h(b.sel_weight, rows * top_k) == p.sel_weight,
+              tag + ": wave32 matches the two-wave router exactly");
+    }
+
     if (with_ties && experts >= 20u) {
         bool tie_small_index = true;
         for (uint32_t t = 0; t < rows; ++t) {
@@ -937,6 +954,9 @@ int main() {
     b.slot_row_of = dalloc<int32_t>(static_cast<std::size_t>(kMaxRows) * kMaxTopK);
 
     run_case(1, 8, 2, false, b, stream);
+    run_case(1, 1, 1, false, b, stream);
+    run_case(kMoeSlotTileTokens, 127, 7, true, b, stream);
+    run_case(kMoeSlotTileTokens + 1u, 197, 7, false, b, stream);
     run_case(1, 256, 8, true, b, stream);
     run_case(7, 256, 8, false, b, stream);
     run_case(64, 256, 8, true, b, stream);

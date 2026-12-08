@@ -1,4 +1,6 @@
 #include <shelf/inference/execution/cpu_moe.h>
+#include <shelf/inference/execution/moe_dispatch.h>
+#include <utility>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/fused/looped_qwen.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
@@ -220,6 +222,7 @@ Status build_host_execution_context(
     ctx.block_mask_all_ones = options.mask_all_ones;
     ctx.model_state = executor.host_model_state;
     ctx.state_views = executor.host_model_state.state_table;
+    ctx.moe_aux = &executor.moe_aux;
     ctx.cpu_moe = executor.cpu_moe.get();
     if (program.weight_slot_count > executor.host_weight_slots.size()) {
         return Status::invalid_state(
@@ -2263,6 +2266,7 @@ Executor::Executor() = default;
 Executor::Executor(Executor&& other) noexcept
     : model(other.model),
       cpu_moe(std::move(other.cpu_moe)),
+      moe_aux(std::exchange(other.moe_aux, {})),
       sequence_pool(other.sequence_pool),
       gdn_state_pool(other.gdn_state_pool),
       kv_pool(other.kv_pool),
@@ -2444,6 +2448,7 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         (void)st;
         model = other.model;
         cpu_moe = std::move(other.cpu_moe);
+        moe_aux = std::exchange(other.moe_aux, {});
         sequence_pool = other.sequence_pool;
         gdn_state_pool = other.gdn_state_pool;
         kv_pool = other.kv_pool;
@@ -2654,6 +2659,8 @@ bool Executor::is_shutdown() const noexcept {
 Status executor_shutdown(Executor& ex) noexcept {
     Status first_error = ex.cpu_moe ? ex.cpu_moe->shutdown() : Status::make_ok();
     ex.cpu_moe.reset();
+    const Status aux_status = ::shelf::execution::shutdown_moe_aux_streams(ex.moe_aux);
+    if (first_error.ok()) first_error = aux_status;
     if (ex.host_sampled_staging != nullptr) {
         hipError_t err = hipHostFree(ex.host_sampled_staging);
         if (first_error.ok() && err != hipSuccess) {

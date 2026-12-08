@@ -53,7 +53,8 @@ inline std::string config_json(bool mcg) {
     return json;
 }
 
-inline bool write_fixture(Fixture& f, const fs::path& dir, bool mcg = false, bool mixed = false) {
+inline bool write_fixture(Fixture& f, const fs::path& dir, bool mcg = false, bool mixed = false,
+                          bool exl3_shared_4bit = false) {
     f.dir = dir;
     f.mcg = mcg;
     f.config = moe_expert_fixture::text_config(128u, kRoutedIntermediate);
@@ -117,17 +118,29 @@ inline bool write_fixture(Fixture& f, const fs::path& dir, bool mcg = false, boo
                            moe_expert_fixture::make_bf16(4u * 256u, 7u)});
         planned.push_back({mlp + "shared_expert_gate.weight", shelf::io::SType::BF16, {1u, 256u},
                            moe_expert_fixture::make_bf16(256u, 13u)});
-        planned.push_back({mlp + "shared_expert.gate_proj.weight", shelf::io::SType::BF16,
-                           {128u, 256u}, moe_expert_fixture::make_bf16(128u * 256u, 17u)});
-        planned.push_back({mlp + "shared_expert.up_proj.weight", shelf::io::SType::BF16,
-                           {128u, 256u}, moe_expert_fixture::make_bf16(128u * 256u, 19u)});
-        planned.push_back({mlp + "shared_expert.down_proj.weight", shelf::io::SType::BF16,
-                           {256u, 128u}, moe_expert_fixture::make_bf16(256u * 128u, 23u)});
-        for (std::uint32_t expert = 0; expert < 4u; ++expert) {
-            const std::string base = mlp + "experts." + std::to_string(expert) + ".";
-            push_exl3(base + "gate_proj.weight", 256u, kRoutedIntermediate, kGateKa, 200u + expert);
-            push_exl3(base + "up_proj.weight", 256u, kRoutedIntermediate, kUpKa, 300u + expert, mixed);
-            push_exl3(base + "down_proj.weight", kRoutedIntermediate, 256u, mixed ? 3u + expert % 2u : kDownKa, 100u + expert, mixed && expert == 2u);
+        if (exl3_shared_4bit) {
+            push_exl3(mlp + "shared_expert.gate_proj.weight", 256u, 128u, 4u, 17u);
+            push_exl3(mlp + "shared_expert.up_proj.weight", 256u, 128u, 4u, 19u);
+            push_exl3(mlp + "shared_expert.down_proj.weight", 128u, 256u, 4u, 23u);
+            for (std::uint32_t expert = 0; expert < 4u; ++expert) {
+                const std::string base = mlp + "experts." + std::to_string(expert) + ".";
+                push_exl3(base + "gate_proj.weight", 256u, kRoutedIntermediate, 4u, 200u + expert);
+                push_exl3(base + "up_proj.weight", 256u, kRoutedIntermediate, 4u, 300u + expert);
+                push_exl3(base + "down_proj.weight", kRoutedIntermediate, 256u, 4u, 100u + expert);
+            }
+        } else {
+            planned.push_back({mlp + "shared_expert.gate_proj.weight", shelf::io::SType::BF16,
+                               {128u, 256u}, moe_expert_fixture::make_bf16(128u * 256u, 17u)});
+            planned.push_back({mlp + "shared_expert.up_proj.weight", shelf::io::SType::BF16,
+                               {128u, 256u}, moe_expert_fixture::make_bf16(128u * 256u, 19u)});
+            planned.push_back({mlp + "shared_expert.down_proj.weight", shelf::io::SType::BF16,
+                               {256u, 128u}, moe_expert_fixture::make_bf16(256u * 128u, 23u)});
+            for (std::uint32_t expert = 0; expert < 4u; ++expert) {
+                const std::string base = mlp + "experts." + std::to_string(expert) + ".";
+                push_exl3(base + "gate_proj.weight", 256u, kRoutedIntermediate, kGateKa, 200u + expert);
+                push_exl3(base + "up_proj.weight", 256u, kRoutedIntermediate, kUpKa, 300u + expert, mixed);
+                push_exl3(base + "down_proj.weight", kRoutedIntermediate, 256u, mixed ? 3u + expert % 2u : kDownKa, 100u + expert, mixed && expert == 2u);
+            }
         }
     }
 

@@ -8,8 +8,20 @@
 
 namespace shelf::kernel {
 
+struct Exl3GroupedChunkMap {
+    const uint2* chunks = nullptr;
+    const uint32_t* count = nullptr;
+    uint32_t groups = 0;
+
+    bool valid_for(uint32_t tile_groups) const {
+        if (chunks == nullptr) return count == nullptr && groups == 0u;
+        return count != nullptr && groups == tile_groups;
+    }
+};
+
 hipError_t launch_exl3_mul24_grouped(const Exl3GemmArgs& args, uint32_t n_tiles,
-                                     uint32_t grid_x, uint32_t grid_z, hipStream_t stream);
+                                     uint32_t grid_x, uint32_t grid_z, hipStream_t stream,
+                                     Exl3GroupedChunkMap chunk_map = {});
 
 hipError_t launch_exl3_mul24_grouped_gate_up_swiglu(
     const Exl3GemmArgs& gate,
@@ -77,7 +89,12 @@ hipError_t launch_exl3_grouped_activate_pair(
     uint32_t input_row_stride,
     uint64_t suh_a_batch_stride,
     uint64_t suh_b_batch_stride,
-    hipStream_t stream);
+    hipStream_t stream,
+    const uint32_t* expert_group_begin = nullptr,
+    uint2* chunk_map = nullptr,
+    uint32_t* chunk_count = nullptr,
+    uint32_t chunk_k_groups = 0u,
+    uint32_t chunk_cap = 0u);
 
 hipError_t launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
     const Exl3GemmArgs& up,
@@ -90,6 +107,7 @@ hipError_t launch_exl3_mul24_grouped_prerot_up_swiglu_activate(
     uint32_t bf16_intermediate,
     uint32_t grid_x,
     uint32_t grid_z,
-    hipStream_t stream);
+    hipStream_t stream,
+    Exl3GroupedChunkMap chunk_map = {});
 
 }  // namespace shelf::kernel

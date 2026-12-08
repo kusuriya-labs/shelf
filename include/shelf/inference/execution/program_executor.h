@@ -18,6 +18,13 @@
 
 namespace shelf::execution {
 class CpuMoe;
+
+struct MoeAuxStream {
+    hipStream_t stream = nullptr;
+    hipEvent_t ev_start = nullptr;
+    hipEvent_t ev_done = nullptr;
+    int device = -1;
+};
 struct HostExecutionContext;
 
 using CustomDecodeCacheDestroyFn = Status(*)(void*) noexcept;
@@ -159,6 +166,7 @@ struct TpSegmentGraphCache {
 };
 
 struct HostExecutionContext {
+    MoeAuxStream* moe_aux = nullptr;
     CpuMoe* cpu_moe = nullptr;
     const int32_t* cpu_expert_slots = nullptr;
     unsigned cpu_projection = 0;

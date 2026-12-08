@@ -7,7 +7,13 @@
 
 #include <cstdint>
 
+namespace shelf::runtime { struct WeightSlot; }
+
 namespace shelf::execution {
+
+bool exl3_prefill_swiglu_enabled();
+uint32_t exl3_dense_min_rows_setting();
+bool exl3_prefill_rb32_weight_ok(const ::shelf::runtime::WeightSlot& w);
 
 // Host-side description of the path a dispatch will take. Selection is separated from
 // execution so the whole table can be tested on the CPU; it is not passed to the GPU.

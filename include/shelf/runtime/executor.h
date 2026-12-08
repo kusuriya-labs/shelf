@@ -459,6 +459,7 @@ struct Executor {
     bool is_shutdown() const noexcept;
     RuntimeModelView model;
     std::unique_ptr<::shelf::execution::CpuMoe> cpu_moe;
+    ::shelf::execution::MoeAuxStream moe_aux;
 
     SequenceSlotPool* sequence_pool = nullptr;
     GdnStatePool* gdn_state_pool = nullptr;

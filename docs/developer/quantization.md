@@ -410,17 +410,25 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   `gemm_mul24_grouped_kernel_prerot_up_swiglu`）では、入力の `suh` 乗算・H128 回転・INT8 量子化を事前実行し、
   GEMM 側で XOR スウィズルした単一バッファ共有メモリ（入力バッファと 2 グループ出力エピローグを共用、LDS 16 KiB 以下）を用いて
   1 ブロックあたり最大 4 / 6 / 8 グループ（64 / 96 / 128 行）で EXL3 トレリス復号結果を再利用する（4 bit では
-  32 レーン結合読込み＋`__shfl` 復号を適用）。`k >= 1024` の pre-rotate は 1 行あたり 1 CTA の
+  32 レーン結合読込み＋`__shfl` 復号および `n_tiles == 1` のループ反転・事前フェッチを適用）。
+  `launch_exl3_grouped_activate_pair` は 1 グループ（最大 16 行）あたり 1 CTA で `suh` をレジスタ再利用し、
+  末尾 CTA で非空チャンクのみを詰めた `Exl3GroupedChunkMap` を同時生成して GEMM の空ブロック起動を省く。
+  `k >= 1024` の単体 pre-rotate は 1 行あたり 1 CTA の
   `exl3_grouped_activate_rowblock_kernel` を使用する。既定ではエキスパートあたり平均行数に応じて
-  2（16 行未満）・4（16〜39 行）・6（40〜191 行、1 ブロックあたり最大 96 行）・8（192 行以上、1 ブロックあたり最大 128 行）を
+  2（16 行未満）・4（16〜27 行）・6（28〜191 行、1 ブロックあたり最大 96 行）・8（192 行以上、1 ブロックあたり最大 128 行）を
   自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数 1 または 2（既定 2）を使う。
 - prefill の連続する `gate` + `up` + `SWIGLU` + `down`（`actual_rows > 16`、均一 3/4 bit・非ホスト退避・`n_tiles == 1`）では、
   `try_launch_moe_grouped_prefill_fused`（`moe_dispatch.hip`）が 4 回のカーネル起動にまとめる。
-  `launch_exl3_grouped_activate_pair`（入力 BF16 を 1 回読み `gate`/`up` 双方の INT8 活性とスケールを生成）→
+  `launch_exl3_grouped_activate_pair`（入力 BF16 を 1 回読み `gate`/`up` 双方の INT8 活性・スケールと `Exl3GroupedChunkMap` を生成）→
   `gate` grouped GEMM → `launch_exl3_mul24_grouped_prerot_up_swiglu_activate`（`up` GEMM のエピローグに
   SwiGLU・`down.suh`・H128 回転・INT8 量子化を融合し、`up` / SwiGLU 中間出力の HBM 往復を省略）→ `down` grouped GEMM。
   `down` 側の一時 INT8 平面は既存の未使用ワークスペース領域（`down` 活性平面、未使用の SwiGLU / `up` 出力領域、または
-  `gate` 完了後の `gate` 活性平面）を再利用し、ローカルのエキスパート数・行容量・生存中の入出力との非重複を確認できた場合に融合を適用する。`SHELF_DISABLE_MOE_PREFILL_FUSED` で無効化できる。
+  `gate` 完了後の `gate` 活性平面）を再利用し、ローカルのエキスパート数・行容量・生存中の入出力との非重複を確認できた場合に融合を適用する。
+  さらに直後に共有エキスパート（EXL3 `shared_gate` + `shared_up` + `SWIGLU` + `shared_down`、`rb32_gemmd` 適用対象）が続き、
+  既存の `exl3_xrot` / `exl3_dense` / `exl3_rowsum` およびワークスペース領域が routed experts と完全に非重複であることを検証できた場合は、
+  実行器が所有する補助ストリーム上で共有エキスパートを routed experts と並列実行する（追加 VRAM 確保なし。`shared_down` 出力が routed 中間領域と重なる場合は
+  `shared_down` GEMM のみ合流後に主ストリームで実行する）。グラフキャプチャ中は直列実行する。融合は `SHELF_DISABLE_MOE_PREFILL_FUSED`、
+  共有エキスパート並列実行は `SHELF_DISABLE_MOE_SHARED_OVERLAP` でそれぞれ無効化できる。
 - 事前回転で 4 グループ以上を指定した場合、n-tile 数の既定は 1。n-tile 数を 2 に固定すると融合は最大 4 グループとなる。
   高再利用経路には INT8 コードの 16 バイト整列と `svh` の先頭および expert 間ストライドの 8 バイト整列が必要で、
   それ以外は最大 2 グループの経路を使う。上書き設定は[環境変数一覧](../user/env_vars.md)を参照。

@@ -174,6 +174,44 @@ __device__ __forceinline__ void load_and_sort_slots(
     uint32_t t,
     uint32_t top_k,
     uint32_t tid) {
+    if (top_k <= 8u) {
+        if (tid < 32u) {
+            int32_t r = INT32_MAX;
+            float w = 0.0f;
+            if (tid < top_k) {
+                const size_t at = static_cast<size_t>(t) * top_k + tid;
+                r = slot_row_of[at];
+                w = sel_weight[at];
+            }
+            uint32_t order = tid;
+            auto cas = [&](uint32_t xor_mask, bool ascending) {
+                const int32_t orow = __shfl_xor_sync(0xffffffffULL, r, xor_mask);
+                const float ow = __shfl_xor_sync(0xffffffffULL, w, xor_mask);
+                const uint32_t other_order = __shfl_xor_sync(0xffffffffULL, order, xor_mask);
+                const bool partner_hi = (tid & xor_mask) != 0u;
+                const bool less = r < orow || (r == orow && order < other_order);
+                const bool take_larger = ascending == partner_hi;
+                const bool swap = take_larger ? less : !less;
+                if (swap) {
+                    order = other_order;
+                    r = orow;
+                    w = ow;
+                }
+            };
+            cas(1u, (tid & 2u) == 0u);
+            cas(2u, (tid & 4u) == 0u);
+            cas(1u, (tid & 4u) == 0u);
+            cas(4u, true);
+            cas(2u, true);
+            cas(1u, true);
+            if (tid < top_k) {
+                s_row[tid] = r;
+                s_weight[tid] = w;
+            }
+        }
+        __syncthreads();
+        return;
+    }
     if (tid < top_k) {
         const size_t at = static_cast<size_t>(t) * top_k + tid;
         s_row[tid] = slot_row_of[at];

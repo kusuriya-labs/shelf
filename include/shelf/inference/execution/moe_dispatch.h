@@ -207,4 +207,7 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
     uint32_t gate_logits_row_stride,
     bool gate_bf16 = false);
 
+struct MoeAuxStream;
+Status shutdown_moe_aux_streams(MoeAuxStream& aux);
+
 }

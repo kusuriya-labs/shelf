@@ -663,6 +663,12 @@ bool exl3_prefill_producer_enabled() {
     return enabled;
 }
 
+bool exl3_prefill_swiglu_enabled() {
+    return exl3_prefill_producer_enabled() &&
+           exl3_mul24_prefill_mode() == Exl3PrefillMode::Rb32 &&
+           std::getenv("SHELF_DISABLE_SWIGLU_RQ") == nullptr;
+}
+
 bool exl3_prefill_rb32_weight_ok(const ::shelf::runtime::WeightSlot& w) {
     return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
            w.payload.exl3.codes != nullptr &&
@@ -3209,9 +3215,7 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                                                        dispatch_end, ctx, stream);
             if (!moe_down.ok() || moe_down.value().kind != OptimizedLaunchKind::NotApplicable)
                 return moe_down;
-            if (exl3_prefill_producer_enabled() &&
-                exl3_mul24_prefill_mode() == Exl3PrefillMode::Rb32 &&
-                std::getenv("SHELF_DISABLE_SWIGLU_RQ") == nullptr &&
+            if (exl3_prefill_swiglu_enabled() &&
                 ctx.value_trace == nullptr && ctx.layer_override_count == 0u &&
                 dispatch_index + 1u < dispatch_end &&
                 program.dispatches[dispatch_index + 1u].kernel_id == KernelId::LINEAR_EXL3_INT8 &&
