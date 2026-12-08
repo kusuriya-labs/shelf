@@ -25,6 +25,10 @@ inline bool graph_topology(int ep, int tp, bool push, bool room, const std::arra
     return true;
 }
 
+inline bool graph_shared_overlap(bool owns_shared, bool capturing, bool async_shared_bcast = false) {
+    return owns_shared && !capturing && !async_shared_bcast;
+}
+
 struct BatchGraphLane {
     int sparse_slot = -1, dense_rows = 0;
     float temperature = 0, top_p = 0;

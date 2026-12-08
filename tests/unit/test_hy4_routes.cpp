@@ -386,6 +386,13 @@ int main() {
             }
             check(counts == std::array<int, 4>{11, 10, 10, 10}, "TP=4/EP=1 の shared_experts 配分件数が不正です");
         }
+        check(graph_shared_overlap(true, false), "所有 rank の eager 実行で共有 FFN が並列化されません");
+        check(!graph_shared_overlap(true, true), "Graph capture 中に共有 FFN が別ストリームへ分岐します");
+        check(!graph_shared_overlap(true, false, true), "非同期配信中に共有 FFN が別途起動されます");
+        check(!graph_shared_overlap(true, true, true), "Graph capture と非同期配信を指定すると共有 FFN が分岐します");
+        for (bool capturing : {false, true})
+            for (bool async_bcast : {false, true})
+                check(!graph_shared_overlap(false, capturing, async_bcast), "非所有 rank で共有 FFN が起動されます");
     }
     return failures ? 1 : 0;
 }

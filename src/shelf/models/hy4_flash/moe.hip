@@ -591,7 +591,7 @@ Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent,
     if (gpu.tp_size > 1) {
         const int shared_owner = shared_expert_owner_rank(layer, rank, gpu.tp_size);
         const bool owns_shared = rank == shared_owner;
-        const bool overlap = owns_shared && (!capture || (x.rows > 1 && capture->continuous()));
+        const bool overlap = graph_shared_overlap(owns_shared, capture != nullptr);
         Mat shared{};
         if (overlap)
             shared = start_shared_experts(op, prefix + "shared_experts", x);
@@ -930,7 +930,7 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
     const bool async_shared_bcast = gpu.tp_size > 1 && x.rows >= 256 && !op.capture && gpu.tp_eager_gpu_barrier;
     const bool early_async_bcast = async_shared_bcast && gpu.tp_size == 4;
     const bool overlap_shared =
-        gpu.tp_size > 1 && owns_shared && !async_shared_bcast && (!op.capture || op.capture->continuous());
+        gpu.tp_size > 1 && graph_shared_overlap(owns_shared, op.capture != nullptr, async_shared_bcast);
     if (early_async_bcast) {
         if (!owns_shared)
             shared = op.mat(x.rows, 3072);

@@ -2212,10 +2212,10 @@ void Residency::shutdown() {
             errors += std::string(hipGetErrorString(e)) + "\n";
     };
     for (auto &plan : target_graphs)
-        if (plan.tail || !plan.head_steps.empty() || !plan.tp_steps.empty())
+        if (plan.tail || !plan.head_steps.empty() || !plan.tp_steps.empty() || plan.sync_host)
             plan.release(*this, errors);
     for (auto &plan : draft_graphs)
-        if (plan.tail || !plan.head_steps.empty() || !plan.tp_steps.empty())
+        if (plan.tail || !plan.head_steps.empty() || !plan.tp_steps.empty() || plan.sync_host)
             plan.release(*this, errors);
     for (int r = 0; r < ranks; ++r) {
         if (local_expert[r]) {

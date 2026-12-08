@@ -22,7 +22,7 @@ Attention は展開前の KV latent を用い、query と value に fold 済み�
 
 Prefill の固定 EXL3 射影は 256 行以上で、K-major の trellis を N-major の INT8 タイルへ作業域内で展開する。出力次元が 128 の倍数かつ入力・重みが整列した形状では、入力行を LDS 経由で連続ロードし重みタイルを二重バッファ先読みするタイルカーネル（`128×128` または `64×128`）のエピローグへ FWHT-128・`svh` スケール・BF16/FP32 書き出しを直接融合し、中間の FP32 部分和と別カーネルの出力回転を省く（それ以外は直接読み込みのタイルカーネルと出力回転へフォールバックする）。128 個の K 要素ごとに INT32 の積和へ入力スケールを掛ける。K 分割ごとに格子幅を掛けて FP32 に丸め、分割順に加算した後で出力回転を行う。
 
-TP の eager 実行と rank 単位の連続 Graph では共有 FFN が別の stream で動く。共有 FFN の作業域で最も高い使用位置を記録し、その後ろを routed expert に割り当てる。合流するまで、線形射影の一時領域と出力の両方を保護する。
+TP > 1 の eager 実行では、共有 expert を持つ rank が別ストリームで共有 FFN を実行する。共有 FFN の作業域の末尾より後ろを routed expert に割り当て、合流まで一時領域と出力を保護する。大きな prefill で共有出力を非同期に配信する場合は、その配信経路が共有 FFN を起動する。HIP Graph の capture 中は、各 rank の compute ストリームで routed expert に続いて共有 FFN を実行する。これにより共有 FFN の分岐に伴う内部ストリームの割り当てを避ける。
 
 `SHELF_HY4_MOE_PERSISTENT=1` は、EP=TP=1 の 1 行 MoE で有効になる実験用の経路である。既定値は無効。共有 expert の gate/up が同じビット幅で、gate/up/down が所定形状の 3 または 4 bit の場合に使う。expert の個別計時中は従来の経路を使う。
 ルーターは重みの正規化後に expert ID の昇順で書き出す。共有 expert と routed expert は、同じストリーム上で gate/up/SwiGLU と down の二段に分けて処理する。各段は固定数の CTA で出力タイルを分担する。down 完了後、各列の加重和を expert ID 順に BF16 で計算する。外側の latent 射影と hyper-connection は既存の経路を使う。
