@@ -15,7 +15,6 @@ namespace {
 using namespace shelf::kernel::exl3_detail;
 using namespace shelf::kernel::exl3_detail::mul24;
 
-// RHT-256 用の決定的符号列（旧 octave_common.h から独立保持）
 __device__ __forceinline__ float sign_of(uint32_t index, uint32_t salt) {
     uint32_t x = index * 2654435761u + salt * 40503u + 12345u;
     x ^= x >> 16;
@@ -56,44 +55,34 @@ __device__ float read(Param p, size_t i) {
                                     : bf16_bits_to_f32(static_cast<const uint16_t *>(p.p)[i]);
 }
 __device__ float bv(Mat x, int row, int col) { return bf16_bits_to_f32(x.p[size_t(row) * x.cols + col]); }
-__device__ float wht(float v, float *scratch, int width) {
-    int c = threadIdx.x;
-    for (int step = 1; step < 32 && step < width; step *= 2) {
+__device__ __forceinline__ float wht_wave32(float v, int c) {
+#pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
         float other = __shfl_xor(v, step, 32);
         v = (c & step) ? other - v : v + other;
     }
-    if (width == 64) {
-        scratch[c] = v;
-        __syncthreads();
-        float other = scratch[c ^ 32];
-        v = (c & 32) ? other - v : v + other;
-        return v * rsqrtf(64.f);
-    }
-    if (width == 256) {
-        scratch[c] = v;
-        __syncthreads();
-        int lane = c & 31, wave = c >> 5;
-        float u[8];
+    return v;
+}
+__device__ __forceinline__ float wht256_finish(const float *scratch, int c) {
+    int lane = c & 31, wave = c >> 5;
+    float u[8];
 #pragma unroll
-        for (int w = 0; w < 8; ++w)
-            u[w] = scratch[w * 32 + lane];
-        float a0 = u[0] + u[1], a1 = u[0] - u[1];
-        float a2 = u[2] + u[3], a3 = u[2] - u[3];
-        float a4 = u[4] + u[5], a5 = u[4] - u[5];
-        float a6 = u[6] + u[7], a7 = u[6] - u[7];
-        float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
-        float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
-        float out[8] = {b0 + b4, b1 + b5, b2 + b6, b3 + b7, b0 - b4, b1 - b5, b2 - b6, b3 - b7};
-        return out[wave] * rsqrtf(256.f);
-    }
-    for (int step = 32; step < width; step *= 2) {
-        scratch[c] = v;
-        __syncthreads();
-        float other = scratch[c ^ step];
-        __syncthreads();
-        v = (c & step) ? other - v : v + other;
-    }
-    return v * rsqrtf(float(width));
+    for (int w = 0; w < 8; ++w)
+        u[w] = scratch[w * 32 + lane];
+    float a0 = u[0] + u[1], a1 = u[0] - u[1];
+    float a2 = u[2] + u[3], a3 = u[2] - u[3];
+    float a4 = u[4] + u[5], a5 = u[4] - u[5];
+    float a6 = u[6] + u[7], a7 = u[6] - u[7];
+    float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+    float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+    float out[8] = {b0 + b4, b1 + b5, b2 + b6, b3 + b7, b0 - b4, b1 - b5, b2 - b6, b3 - b7};
+    return out[wave] * rsqrtf(256.f);
+}
+__device__ __forceinline__ float wht64_finish(const float *scratch, int c) {
+    float v = scratch[c];
+    float other = scratch[c ^ 32];
+    v = (c & 32) ? other - v : v + other;
+    return v * rsqrtf(64.f);
 }
 __device__ float wht_shared(float v, float *scratch, int width, int c, bool active) {
     for (int step = 1; step < width; step *= 2) {
@@ -165,161 +154,117 @@ __global__ void pack_kv_combined(Mat lat, Mat rot, uint8_t *records) {
     else
         pack_part<64, 11>(rot, records, 260, 0, row, c, c < 64, scratch, codes);
 }
-template <int Width, int Salt>
-__global__ void unpack(const uint8_t *cache, const uint8_t *fresh, const int *ids, int first, int start, int slots,
-                       Mat out, int offset, const Hy4StepParams *params, bool sliding, int row_offset, int chunk_rows,
-                       const int *meta, const int32_t *page_table) {
-    int unpack_row = blockIdx.y + blockIdx.z * gridDim.y;
-    if (meta && unpack_row >= meta[512] + meta[513])
-        return;
-    __shared__ float scratch[Width];
-    start = step_at(start, params);
-    int base = kv_base(first, row_offset, sliding, params);
-    int c = threadIdx.x, sub = blockIdx.x, row = blockIdx.y + blockIdx.z * gridDim.y;
-    if (row >= out.rows)
-        return;
-    int id = ids ? ids[row] : base + row;
-    if (!ids && id >= start + row_offset + chunk_rows) {
-        out.p[size_t(row) * out.cols + sub * Width + c] = 0;
-        return;
+__device__ __forceinline__ void unpack_record_zero(_Float16 *out_lat, uint16_t *out_rot, int c) {
+    if (c < 128) {
+        int col = (c >> 5) * 128 + (c & 31) * 4;
+        __builtin_memset(out_lat + col, 0, 4 * sizeof(*out_lat));
     }
-    if (id < 0) {
-        out.p[size_t(row) * out.cols + sub * Width + c] = 0;
-        return;
-    }
-    const uint8_t *rec = id >= start ? fresh + size_t(id - start) * 294 : kv_record_const(cache, page_table, id, slots);
-    const uint8_t *src = rec + offset + sub * (Width / 2 + 2);
-    int code = (src[c / 2] >> (4 * (c % 2))) & 15;
-    float scale = __half2float(__ushort_as_half(src[Width / 2] | (src[Width / 2 + 1] << 8)));
-    float value = wht(levels[code] * scale, scratch, Width) * sign_of(c, Salt);
-    out.p[size_t(row) * out.cols + sub * Width + c] = f32_to_bf16_rne_device(value);
+    if (out_rot && c < 64)
+        out_rot[c] = 0;
 }
-__global__ void unpack_quant(const uint8_t *cache, const uint8_t *fresh, const int *ids, int first, int start,
-                             int slots, const uint16_t *suh, _Float16 *out, const Hy4StepParams *params,
-                             bool sliding, int row_offset, int chunk_rows, const int *meta, int max_rows,
-                             const int32_t *page_table) {
-    int row = blockIdx.y + blockIdx.z * gridDim.y, sub = blockIdx.x, c = threadIdx.x;
-    if ((meta && row >= meta[512] + meta[513]) || row >= max_rows)
-        return;
-    __shared__ float scratch[256];
-    alignas(8) __shared__ uint16_t decoded[256];
-    __shared__ uint8_t s_src[128];
-    start = step_at(start, params);
-    int base = kv_base(first, row_offset, sliding, params);
-    int id = ids ? ids[row] : base + row;
-    if ((!ids && id >= start + row_offset + chunk_rows) || id < 0) {
-        if (c < 64) {
-            int col = sub * 256 + (c / 32) * 128 + (c % 32) * 4;
-            for (int i = 0; i < 4; ++i)
-                out[size_t(row) * 512 + col + i] = 0;
-        }
-        return;
+__device__ __forceinline__ void unpack_record_fused(const uint8_t *rec, const uint16_t *suh,
+                                                    _Float16 *out_lat, uint16_t *out_rot, int c,
+                                                    uint8_t *s_rec, float *s0, float *s1, float *sr,
+                                                    uint16_t *decoded) {
+    s_rec[c] = rec[c];
+    if (c < 38)
+        s_rec[256 + c] = rec[256 + c];
+    __syncthreads();
+    float scale0 = __half2float(__ushort_as_half(uint16_t(s_rec[128]) | (uint16_t(s_rec[129]) << 8)));
+    float scale1 = __half2float(__ushort_as_half(uint16_t(s_rec[258]) | (uint16_t(s_rec[259]) << 8)));
+    int code0 = (s_rec[c >> 1] >> (4 * (c & 1))) & 15;
+    int code1 = (s_rec[130 + (c >> 1)] >> (4 * (c & 1))) & 15;
+    s0[c] = wht_wave32(levels[code0] * scale0, c);
+    s1[c] = wht_wave32(levels[code1] * scale1, c);
+    if (out_rot && c < 64) {
+        float scale_r = __half2float(__ushort_as_half(uint16_t(s_rec[292]) | (uint16_t(s_rec[293]) << 8)));
+        int code_r = (s_rec[260 + (c >> 1)] >> (4 * (c & 1))) & 15;
+        sr[c] = wht_wave32(levels[code_r] * scale_r, c);
     }
-    const uint8_t *rec = id >= start ? fresh + size_t(id - start) * 294 : kv_record_const(cache, page_table, id, slots);
-    const uint8_t *src = rec + sub * 130;
-    if (c < 128)
-        s_src[c] = src[c];
-    float scale = __half2float(__ushort_as_half(src[128] | (src[129] << 8)));
     __syncthreads();
-    int code = (s_src[c >> 1] >> (4 * (c & 1))) & 15;
-    float value = wht(levels[code] * scale, scratch, 256) * sign_of(c, 29);
-    decoded[c] = f32_to_bf16_rne_device(value);
+    decoded[c] = f32_to_bf16_rne_device(wht256_finish(s0, c) * sign_of(c, 29));
+    decoded[256 + c] = f32_to_bf16_rne_device(wht256_finish(s1, c) * sign_of(c, 29));
+    if (out_rot && c < 64)
+        out_rot[c] = f32_to_bf16_rne_device(wht64_finish(sr, c) * sign_of(c, 11));
     __syncthreads();
-    if (c < 64) {
-        int local_off = (c / 32) * 128 + (c % 32) * 4;
-        int col = sub * 256 + local_off;
-        const uint2 d_raw = *reinterpret_cast<const uint2 *>(decoded + local_off);
-        const uint2 s_raw = *reinterpret_cast<const uint2 *>(suh + col);
+    if (c < 128) {
+        int col = (c >> 5) * 128 + (c & 31) * 4;
+        const uint2 d_raw = *reinterpret_cast<const uint2 *>(decoded + col);
+        uint2 s_raw;
+        __builtin_memcpy(&s_raw, suh + col, sizeof(s_raw));
         float v[4] = {
             bf16_bits_to_f32(uint16_t(d_raw.x & 0xffffu)) * f16_bits_to_f32(uint16_t(s_raw.x & 0xffffu)),
             bf16_bits_to_f32(uint16_t(d_raw.x >> 16)) * f16_bits_to_f32(uint16_t(s_raw.x >> 16)),
             bf16_bits_to_f32(uint16_t(d_raw.y & 0xffffu)) * f16_bits_to_f32(uint16_t(s_raw.y & 0xffffu)),
             bf16_bits_to_f32(uint16_t(d_raw.y >> 16)) * f16_bits_to_f32(uint16_t(s_raw.y >> 16)),
         };
-        fwht128(v[0], v[1], v[2], v[3], c % 32);
-        float peak = 0;
+        fwht128(v[0], v[1], v[2], v[3], c & 31);
+        float peak = 0.f;
         for (float &f : v) {
             f *= kInvSqrt128;
             peak = fmaxf(peak, fabsf(f));
         }
-        for (int mask = 16; mask; mask /= 2)
+        for (int mask = 16; mask; mask >>= 1)
             peak = fmaxf(peak, __shfl_xor(peak, mask, 32));
-        float quant_scale = peak / 127;
-        _Float16 qh[4];
+        float quant_scale = peak / 127.f;
+        alignas(8) _Float16 qh[4];
         for (int i = 0; i < 4; ++i)
             qh[i] = quant_scale ? rintf(v[i] / quant_scale) * quant_scale : 0;
-        *reinterpret_cast<uint2 *>(out + size_t(row) * 512 + col) = *reinterpret_cast<const uint2 *>(qh);
+        __builtin_memcpy(out_lat + col, qh, sizeof(qh));
     }
 }
-template <int Width, int Salt>
-__global__ void unpack_batch(const uint8_t *cache, const uint8_t *fresh, const int *slots,
-                             const int *positions, int cache_slots, int stride, Mat out, int offset, bool sliding,
-                             int block_rows, const int32_t *page_table, int page_stride) {
-    __shared__ float scratch[Width];
-    int c = threadIdx.x, sub = blockIdx.x, t = blockIdx.y, block = blockIdx.z;
+__global__ void __launch_bounds__(256) unpack_quant_rot(const uint8_t *cache, const uint8_t *fresh, const int *ids,
+                                                        int first, int start, int slots, const uint16_t *suh,
+                                                        _Float16 *out, uint16_t *rot_out,
+                                                        const Hy4StepParams *params, bool sliding, int row_offset,
+                                                        int chunk_rows, const int *meta, int max_rows,
+                                                        const int32_t *page_table) {
+    int row = int(blockIdx.x) + int(blockIdx.y) * int(gridDim.x), c = threadIdx.x;
+    if ((meta && row >= meta[512] + meta[513]) || row >= max_rows)
+        return;
+    __shared__ uint8_t s_rec[296];
+    __shared__ float s0[256];
+    __shared__ float s1[256];
+    __shared__ float sr[64];
+    alignas(8) __shared__ uint16_t decoded[512];
+    start = step_at(start, params);
+    int base = kv_base(first, row_offset, sliding, params);
+    int id = ids ? ids[row] : base + row;
+    _Float16 *out_lat = out + size_t(row) * 512;
+    uint16_t *out_r = rot_out ? rot_out + size_t(row) * 64 : nullptr;
+    if (id >= start + row_offset + chunk_rows || id < 0) {
+        unpack_record_zero(out_lat, out_r, c);
+        return;
+    }
+    const uint8_t *rec = id >= start ? fresh + size_t(id - start) * 294 : kv_record_const(cache, page_table, id, slots);
+    unpack_record_fused(rec, suh, out_lat, out_r, c, s_rec, s0, s1, sr, decoded);
+}
+__global__ void __launch_bounds__(256) unpack_batch_quant_rot(const uint8_t *cache, const uint8_t *fresh,
+                                                              const int *slots, const int *positions, int cache_slots,
+                                                              int stride, const uint16_t *suh, _Float16 *out,
+                                                              uint16_t *rot_out, bool sliding, int block_rows,
+                                                              const int32_t *page_table, int page_stride) {
+    __shared__ uint8_t s_rec[296];
+    __shared__ float s0[256];
+    __shared__ float s1[256];
+    __shared__ float sr[64];
+    alignas(8) __shared__ uint16_t decoded[512];
+    int t = blockIdx.x, block = blockIdx.y, c = threadIdx.x;
     int row = block * block_rows, start = positions[row];
     int first = sliding ? max(0, start - 511) : 0;
     int id = first + t;
+    size_t idx = size_t(block) * stride + t;
+    _Float16 *out_lat = out + idx * 512;
+    uint16_t *out_r = rot_out ? rot_out + idx * 64 : nullptr;
     if (id >= start + block_rows) {
-        out.p[(size_t(block) * stride + t) * out.cols + sub * Width + c] = 0;
+        unpack_record_zero(out_lat, out_r, c);
         return;
     }
     const int32_t *pt = page_table ? page_table + size_t(slots[row]) * page_stride : nullptr;
     const uint8_t *rec = id >= start
         ? fresh + size_t(row + id - start) * 294
-        : (sliding ? cache + (size_t(slots[row]) * cache_slots + id % cache_slots) * 294
-                   : kv_record_const(cache, pt, id, cache_slots));
-    const uint8_t *src = rec + offset + sub * (Width / 2 + 2);
-    int code = (src[c / 2] >> (4 * (c % 2))) & 15;
-    float scale = __half2float(__ushort_as_half(src[Width / 2] | (src[Width / 2 + 1] << 8)));
-    float value = wht(levels[code] * scale, scratch, Width) * sign_of(c, Salt);
-    out.p[(size_t(block) * stride + t) * out.cols + sub * Width + c] = f32_to_bf16_rne_device(value);
-}
-__global__ void unpack_batch_quant(const uint8_t *cache, const uint8_t *fresh, const int *slots,
-                                   const int *positions, int cache_slots, int stride, const uint16_t *suh,
-                                   _Float16 *out, bool sliding, int block_rows,
-                                   const int32_t *page_table, int page_stride) {
-    __shared__ float scratch[256];
-    __shared__ uint16_t decoded[256];
-    int c = threadIdx.x, sub = blockIdx.x, t = blockIdx.y, block = blockIdx.z;
-    int row = block * block_rows, start = positions[row];
-    int first = sliding ? max(0, start - 511) : 0;
-    int id = first + t;
-    if (id >= start + block_rows) {
-        if (c < 64) {
-            int col = sub * 256 + (c / 32) * 128 + (c % 32) * 4;
-            for (int i = 0; i < 4; ++i)
-                out[(size_t(block) * stride + t) * 512 + col + i] = 0;
-        }
-        return;
-    }
-    const int32_t *pt = page_table ? page_table + size_t(slots[row]) * page_stride : nullptr;
-    const uint8_t *rec = id >= start
-        ? fresh + size_t(row + id - start) * 294
-        : (sliding ? cache + (size_t(slots[row]) * cache_slots + id % cache_slots) * 294
-                   : kv_record_const(cache, pt, id, cache_slots));
-    const uint8_t *src = rec + sub * 130;
-    int code = (src[c / 2] >> (4 * (c % 2))) & 15;
-    float scale = __half2float(__ushort_as_half(src[128] | (src[129] << 8)));
-    float value = wht(levels[code] * scale, scratch, 256) * sign_of(c, 29);
-    decoded[c] = f32_to_bf16_rne_device(value);
-    __syncthreads();
-    if (c < 64) {
-        int col = sub * 256 + (c / 32) * 128 + (c % 32) * 4;
-        float v[4], peak = 0;
-        for (int i = 0; i < 4; ++i)
-            v[i] = bf16_bits_to_f32(decoded[(c / 32) * 128 + (c % 32) * 4 + i]) * f16_bits_to_f32(suh[col + i]);
-        fwht128(v[0], v[1], v[2], v[3], c % 32);
-        for (float &f : v) {
-            f *= kInvSqrt128;
-            peak = fmaxf(peak, fabsf(f));
-        }
-        for (int mask = 16; mask; mask /= 2)
-            peak = fmaxf(peak, __shfl_xor(peak, mask, 32));
-        float quant_scale = peak / 127;
-        for (int i = 0; i < 4; ++i)
-            out[(size_t(block) * stride + t) * 512 + col + i] = quant_scale ? rintf(v[i] / quant_scale) * quant_scale : 0;
-    }
+        : kv_record_const(pt ? cache : cache + size_t(slots[row]) * cache_slots * 294, pt, id, cache_slots);
+    unpack_record_fused(rec, suh, out_lat, out_r, c, s_rec, s0, s1, sr, decoded);
 }
 __global__ void batch_offsets(int *offsets, const int *positions, int stride, bool sliding, int block_rows) {
     int row = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -483,6 +428,70 @@ __device__ IndexFragment index_fragment(const uint16_t *src) {
     auto hi = *reinterpret_cast<const uint2 *>(src + 8);
     uint4 packed{lo.x, lo.y, hi.x, hi.y};
     return __builtin_bit_cast(IndexFragment, packed);
+}
+
+__global__ void __launch_bounds__(256) index_scores_wmma_tiled(Mat q, Mat weights, const uint16_t *groups,
+                                                               int first, int rows, int start, int stride,
+                                                               float *scores, const int32_t *page_table) {
+    alignas(16) __shared__ uint16_t s_keys[64][128];
+    const int t = threadIdx.x;
+    const int wave = t >> 5;
+    const int lane = t & 31;
+    const int half = lane >> 4;
+    const int col = lane & 15;
+    const int r0 = blockIdx.y * 16;
+    const int r_end = min(rows, r0 + 16);
+    const int max_count = min(stride, (start + first + r_end - 1) / 4);
+    const int g_base = blockIdx.x * 64;
+    if (g_base >= max_count)
+        return;
+
+    const int kt_row = t >> 4;
+    const int kt_col = (t & 15) * 8;
+    const uint16_t *page_ptr = page_table
+        ? groups + size_t(page_table[g_base >> 6]) * 64 * 128
+        : groups + size_t(g_base) * 128;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        int gr = p * 16 + kt_row;
+        int g = g_base + gr;
+        int clamped = min(g, max_count - 1);
+        const uint16_t *src = page_table
+            ? page_ptr + size_t(clamped & 63) * 128 + kt_col
+            : groups + size_t(clamped) * 128 + kt_col;
+        *reinterpret_cast<uint4 *>(&s_keys[gr][kt_col]) = *reinterpret_cast<const uint4 *>(src);
+    }
+    __syncthreads();
+
+    const int w_g = wave & 3;
+    const int w_r = wave >> 2;
+    const int tile = g_base + w_g * 16;
+    const int group = tile + col;
+    IndexFragment k_frag[8];
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks)
+        k_frag[ks] = index_fragment(&s_keys[w_g * 16 + col][ks * 16 + half * 4]);
+
+    for (int ri = w_r; r0 + ri < r_end; ri += 2) {
+        const int r_local = r0 + ri;
+        const int row = first + r_local;
+        const int count = min(stride, (start + row) / 4);
+        if (tile >= count)
+            continue;
+        const uint16_t *query = q.p + (size_t(row) * 16 + col) * 128 + half * 4;
+        IndexSum dots{};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks)
+            dots = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                index_fragment(query + ks * 16), k_frag[ks], dots);
+        float sum = 0.f;
+#pragma unroll
+        for (int h = 0; h < 8; ++h)
+            sum += fmaxf(dots[h], 0.f) * bv(weights, row, half * 8 + h);
+        sum += __shfl_xor(sum, 16, 32);
+        if (!half && group < count)
+            scores[size_t(r_local) * stride + group] = sum;
+    }
 }
 
 __global__ void index_scores_wmma(Mat q, Mat weights, const uint16_t *groups, int first, int start,
@@ -1223,83 +1232,39 @@ __global__ void build_sparse_indices_batch(const int *top_slot_base, const int *
         }
     }
 }
-__global__ void unpack_quant_sparse_batch(const uint8_t *cache, const uint8_t *fresh, const int *all_ids,
-                                          const int *id_counts, const int *sparse_slots,
-                                          const int *sparse_positions, const int *sparse_blocks,
-                                          SparseLaneArgs args, int cache_slots, int block_rows, int id_stride,
-                                          const uint16_t *suh, _Float16 *all_out,
-                                          const int32_t *page_table, int page_stride) {
-    __shared__ float scratch[256];
-    __shared__ uint16_t decoded[256];
-    int sub = blockIdx.x, t = blockIdx.y, k = blockIdx.z, c = threadIdx.x;
+__global__ void __launch_bounds__(256) unpack_quant_rot_sparse_batch(const uint8_t *cache, const uint8_t *fresh,
+                                                                     const int *all_ids, const int *id_counts,
+                                                                     const int *sparse_slots,
+                                                                     const int *sparse_positions,
+                                                                     const int *sparse_blocks, SparseLaneArgs args,
+                                                                     int cache_slots, int block_rows, int id_stride,
+                                                                     const uint16_t *suh, _Float16 *all_out,
+                                                                     uint16_t *all_rot, const int32_t *page_table,
+                                                                     int page_stride) {
+    __shared__ uint8_t s_rec[296];
+    __shared__ float s0[256];
+    __shared__ float s1[256];
+    __shared__ float sr[64];
+    alignas(8) __shared__ uint16_t decoded[512];
+    int t = blockIdx.x, k = blockIdx.y, c = threadIdx.x;
     if (t >= id_counts[k])
         return;
     int slot = sparse_slots ? sparse_slots[k] : args.slot[k];
     int orig_block = sparse_blocks ? sparse_blocks[k] : k;
     int start = sparse_positions[k * block_rows];
-    int id = all_ids[size_t(k) * id_stride + t];
-    if (id < 0) {
-        if (c < 64) {
-            int col = sub * 256 + (c / 32) * 128 + (c % 32) * 4;
-            for (int i = 0; i < 4; ++i)
-                all_out[(size_t(k) * id_stride + t) * 512 + col + i] = 0;
-        }
+    size_t idx = size_t(k) * id_stride + t;
+    int id = all_ids[idx];
+    _Float16 *out_lat = all_out + idx * 512;
+    uint16_t *out_r = all_rot ? all_rot + idx * 64 : nullptr;
+    if (id < 0 || id >= start + block_rows) {
+        unpack_record_zero(out_lat, out_r, c);
         return;
     }
     const int32_t *pt = page_table ? page_table + size_t(slot) * page_stride : nullptr;
     const uint8_t *rec = id >= start ? fresh + size_t(orig_block * block_rows + (id - start)) * 294
                                      : (pt ? kv_record_const(cache, pt, id, cache_slots)
                                            : cache + (size_t(slot) * cache_slots + size_t(id % cache_slots)) * 294);
-    const uint8_t *src = rec + sub * 130;
-    int code = (src[c / 2] >> (4 * (c % 2))) & 15;
-    float scale = __half2float(__ushort_as_half(src[128] | (src[129] << 8)));
-    float value = wht(levels[code] * scale, scratch, 256) * sign_of(c, 29);
-    decoded[c] = f32_to_bf16_rne_device(value);
-    __syncthreads();
-    if (c < 64) {
-        int col = sub * 256 + (c / 32) * 128 + (c % 32) * 4;
-        float v[4], peak = 0;
-        for (int i = 0; i < 4; ++i)
-            v[i] = bf16_bits_to_f32(decoded[(c / 32) * 128 + (c % 32) * 4 + i]) * f16_bits_to_f32(suh[col + i]);
-        fwht128(v[0], v[1], v[2], v[3], c % 32);
-        for (float &f : v) {
-            f *= kInvSqrt128;
-            peak = fmaxf(peak, fabsf(f));
-        }
-        for (int mask = 16; mask; mask /= 2)
-            peak = fmaxf(peak, __shfl_xor(peak, mask, 32));
-        float quant_scale = peak / 127;
-        for (int i = 0; i < 4; ++i)
-            all_out[(size_t(k) * id_stride + t) * 512 + col + i] =
-                quant_scale ? rintf(v[i] / quant_scale) * quant_scale : 0;
-    }
-}
-__global__ void unpack_rot_sparse_batch(const uint8_t *cache, const uint8_t *fresh, const int *all_ids,
-                                        const int *id_counts, const int *sparse_slots,
-                                        const int *sparse_positions, const int *sparse_blocks,
-                                        SparseLaneArgs args, int cache_slots, int block_rows, int id_stride,
-                                        uint16_t *all_out, const int32_t *page_table, int page_stride) {
-    __shared__ float scratch[64];
-    int t = blockIdx.y, k = blockIdx.z, c = threadIdx.x;
-    if (t >= id_counts[k])
-        return;
-    int slot = sparse_slots ? sparse_slots[k] : args.slot[k];
-    int orig_block = sparse_blocks ? sparse_blocks[k] : k;
-    int start = sparse_positions[k * block_rows];
-    int id = all_ids[size_t(k) * id_stride + t];
-    if (id < 0) {
-        all_out[(size_t(k) * id_stride + t) * 64 + c] = 0;
-        return;
-    }
-    const int32_t *pt = page_table ? page_table + size_t(slot) * page_stride : nullptr;
-    const uint8_t *rec = id >= start ? fresh + size_t(orig_block * block_rows + (id - start)) * 294
-                                     : (pt ? kv_record_const(cache, pt, id, cache_slots)
-                                           : cache + (size_t(slot) * cache_slots + size_t(id % cache_slots)) * 294);
-    const uint8_t *src = rec + 260;
-    int code = (src[c / 2] >> (4 * (c % 2))) & 15;
-    float scale = __half2float(__ushort_as_half(src[32] | (src[33] << 8)));
-    float value = wht(levels[code] * scale, scratch, 64) * sign_of(c, 11);
-    all_out[(size_t(k) * id_stride + t) * 64 + c] = f32_to_bf16_rne_device(value);
+    unpack_record_fused(rec, suh, out_lat, out_r, c, s_rec, s0, s1, sr, decoded);
 }
 Selection select(Ops &op, const std::string &p, int layer, int start, Mat x, Mat qres, bool index_ready) {
     int end = start + x.rows;
@@ -1334,7 +1299,8 @@ Selection select(Ops &op, const std::string &p, int layer, int start, Mat x, Mat
             Mat q = op.rope(op.linear(p + "query_projection", qres), 16, start, 1e7f);
             Mat w = op.linear(p + "head_weight_projection", x);
             int stride = std::max(512, (bucket - 1) / 4);
-            int batch = std::min(16, x.rows - begin);
+            int max_batch = index_workspace_floats(64, stride) * sizeof(float) <= 32u * 1024u * 1024u ? 64 : 16;
+            int batch = std::min(max_batch, x.rows - begin);
             auto buffer = static_cast<float *>(op.arena.next(index_workspace_floats(batch, stride) * sizeof(float)));
             if (!op.gpu.sparse_top[op.rank][layer]) {
                 size_t rows = op.gpu.prefill_rows() + (op.gpu.batch_draft ? 6 * op.gpu.max_slots : 0);
@@ -1387,21 +1353,25 @@ void unpack_attention_kv(const uint8_t* cache, const uint8_t* fresh, const int* 
                          int start, int slots, const uint16_t* suh, _Float16* out,
                          const Hy4StepParams* params, bool sliding, int row_offset,
                          int chunk_rows, const int* meta, int rows, const int32_t* pages,
-                         hipStream_t stream) {
+                         hipStream_t stream, uint16_t* rot_out) {
+    if (rows <= 0)
+        return;
     const unsigned slices = (rows + 65534) / 65535;
     const unsigned height = (rows + slices - 1) / slices;
-    unpack_quant<<<dim3(2, height, slices), 256, 0, stream>>>(
-        cache, fresh, ids, first, start, slots, suh, out, params, sliding, row_offset,
+    unpack_quant_rot<<<dim3(height, slices), 256, 0, stream>>>(
+        cache, fresh, ids, first, start, slots, suh, out, rot_out, params, sliding, row_offset,
         chunk_rows, meta, rows, pages);
     checked(hipGetLastError());
 }
 void unpack_attention_kv_batch(const uint8_t* cache, const uint8_t* fresh, const int* slots,
                                const int* positions, int cache_slots, int stride, const uint16_t* suh,
                                _Float16* out, bool sliding, int block_rows, const int32_t* pages,
-                               int page_stride, int blocks, hipStream_t stream) {
-    unpack_batch_quant<<<dim3(2, stride, blocks), 256, 0, stream>>>(
-        cache, fresh, slots, positions, cache_slots, stride, suh, out, sliding,
-        block_rows, pages, page_stride);
+                               int page_stride, int blocks, hipStream_t stream, uint16_t* rot_out) {
+    if (stride <= 0 || blocks <= 0)
+        return;
+    unpack_batch_quant_rot<<<dim3(stride, blocks), 256, 0, stream>>>(
+        cache, fresh, slots, positions, cache_slots, stride, suh, out, rot_out, sliding,
+        block_rows, sliding ? nullptr : pages, page_stride);
     checked(hipGetLastError());
 }
 void copy_dsa_page_prefix(Residency &gpu, int rank, int32_t dst_page, int32_t src_page, int tokens, hipStream_t stream) {
@@ -1435,8 +1405,12 @@ void index_select(Mat q, Mat weights, const uint16_t *groups, int first, int row
                 groups, local_peak, elements, page_table);
             peak = local_peak;
         }
-        index_scores_wmma<<<dim3((stride + 63) / 64, rows), 128, 0, stream>>>(
-            q, weights, groups, first, start, stride, scores, page_table);
+        if (rows >= 8)
+            index_scores_wmma_tiled<<<dim3((stride + 63) / 64, (rows + 15) / 16), 256, 0, stream>>>(
+                q, weights, groups, first, rows, start, stride, scores, page_table);
+        else
+            index_scores_wmma<<<dim3((stride + 63) / 64, rows), 128, 0, stream>>>(
+                q, weights, groups, first, start, stride, scores, page_table);
         index_bounds<<<rows, 256, 0, stream>>>(q, weights, scores, first, start, stride, bounds, peak);
         index_scores_refine<<<dim3((stride + 255) / 256, rows), 256, 0, stream>>>(
             q, weights, groups, first, start, stride, scores, bounds, page_table);
@@ -1464,6 +1438,7 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
     if (!draft)
         selected = select(op, p + "compressed_indexer.", layer, start, hidden, qres, index_ready);
     Mat out = op.mat(hidden.rows, heads * 256);
+    size_t save_outer = op.arena.cursor;
     int slots = sliding ? std::min(op.gpu.tokens, size_t(518)) : op.gpu.tokens;
     const int32_t *page_table = (!sliding && op.gpu.page_table[op.rank])
         ? op.gpu.page_table[op.rank] + size_t(op.slot) * op.gpu.kv_page_stride
@@ -1471,13 +1446,57 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
     auto cache = op.gpu.cache[op.rank][layer] + (sliding || !page_table ? size_t(op.slot) * slots * 294 : 0);
     bool contiguous = sliding || (draft ? start <= 2048 : start + hidden.rows <= 2048);
     int begin = std::min(hidden.rows, std::max(0, 2048 - start));
-    bool batched_projection = !contiguous && !draft && start >= 2048 && start + hidden.rows > 4096 && hidden.rows > 16 && hidden.rows <= 1024;
+    bool batched_projection = !contiguous && !draft && start >= 2048 && start + hidden.rows > 4096 &&
+                              hidden.rows > 16 && hidden.rows <= 2048 &&
+                              size_t(hidden.rows) * heads * 512 * sizeof(_Float16) * 2 <= (op.arena.size - op.arena.cursor) / 4;
     _Float16 *batch_query = nullptr, *batch_values = nullptr;
     if (batched_projection) {
         size_t bytes = size_t(hidden.rows) * heads * 512 * sizeof(_Float16);
         batch_query = static_cast<_Float16 *>(op.arena.next(bytes));
         batch_values = static_cast<_Float16 *>(op.arena.next(bytes));
         checked(shelf_hy4_mla_project_query(q.p, op.gpu.folded[op.rank].at(p + "kv_b_proj"), batch_query, hidden.rows, heads, op.stream));
+    }
+    int sparse_total_rows = hidden.rows - begin;
+    int hoist_width = bucket / 4 + 8;
+    int hoist_ids_count = sparse_total_rows > 0
+        ? std::min(bucket, std::min(4 * hoist_width, 2044 * sparse_total_rows) + 4 * sparse_total_rows) + 8
+        : 0;
+    size_t hoist_bytes = sparse_total_rows > 0
+        ? size_t(sparse_total_rows) * 512 * 4 + size_t((hoist_width + 31) / 32) * 4 +
+          size_t((bucket + 31) / 32) * 4 + 516 * 4 + size_t(bucket + 8) * 4 +
+          size_t(hoist_ids_count) * (4 + 512 * 2 + 64 * 2) + 8192
+        : 0;
+    bool hoist_sparse_kv = !contiguous && !draft && !op.params && start + hidden.rows > 4096 &&
+                           sparse_total_rows > 64 && hoist_bytes <= (op.arena.size - op.arena.cursor) / 2;
+    int *hoist_groups = nullptr, *hoist_rev = nullptr, *hoist_meta = nullptr, *hoist_ids = nullptr;
+    _Float16 *hoist_prequant = nullptr;
+    Mat hoist_rot{nullptr, 0, 64};
+    if (hoist_sparse_kv) {
+        int mask_count = (hoist_width + 31) / 32;
+        int words = (bucket + 31) / 32;
+        int rev_count = bucket + 8;
+        hoist_groups = static_cast<int *>(op.arena.next(size_t(sparse_total_rows) * 512 * 4));
+        int *hoist_mask = static_cast<int *>(op.arena.next(size_t(mask_count) * 4));
+        unsigned *hoist_bits = static_cast<unsigned *>(op.arena.next(size_t(words) * 4));
+        hoist_meta = static_cast<int *>(op.arena.next(size_t(516) * 4));
+        hoist_rev = static_cast<int *>(op.arena.next(size_t(rev_count) * 4));
+        hoist_ids = static_cast<int *>(op.arena.next(size_t(hoist_ids_count) * 4));
+        hoist_rot = op.mat(hoist_ids_count, 64);
+        hoist_prequant = static_cast<_Float16 *>(op.arena.next(size_t(hoist_ids_count) * 512 * sizeof(_Float16)));
+        sparse_clear<<<(std::max({mask_count, words, rev_count, 516}) + 255) / 256, 256, 0, op.stream>>>(
+            hoist_mask, mask_count, hoist_bits, words, hoist_meta, hoist_rev, rev_count);
+        sort_top<<<sparse_total_rows, 512, 0, op.stream>>>(
+            op.gpu.sparse_top[op.rank][layer], hoist_groups, hoist_mask, begin, sparse_total_rows, hoist_width);
+        sparse_group_ids<<<1, 256, 0, op.stream>>>(
+            hoist_mask, sparse_total_rows, hoist_width, hoist_meta, hoist_ids, hoist_rev, hoist_bits,
+            start, begin, nullptr);
+        sparse_tail_emit<<<(sparse_total_rows + 3 + 255) / 256, 256, 0, op.stream>>>(
+            hoist_bits, hoist_ids, hoist_rev, hoist_meta, 2048, start + begin + sparse_total_rows, true,
+            start, begin, sparse_total_rows, nullptr);
+        checked(hipGetLastError());
+        unpack_attention_kv(cache, fresh, hoist_ids, 0, start, slots,
+            static_cast<const uint16_t *>(op.param(p + "kv_b_proj.suh").p), hoist_prequant, nullptr, sliding,
+            begin, sparse_total_rows, hoist_meta, hoist_ids_count, page_table, op.stream, hoist_rot.p);
     }
     for (int i = 0; i < hidden.rows;) {
         size_t save = op.arena.cursor;
@@ -1487,8 +1506,10 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
             if (i < begin) {
                 chunk_contiguous = true;
                 n = std::min(n, begin - i);
-            } else if (start + hidden.rows > 4096)
-                n = std::min(n, 64);
+            } else if (start + hidden.rows > 4096) {
+                int cap = (hoist_sparse_kv && heads <= 16) ? 256 : 64;
+                n = std::min(n, cap);
+            }
         }
         int stride = 0;
         for (int r = i; r < i + n && !selected.empty(); ++r)
@@ -1503,6 +1524,7 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
         int *ids_gpu = nullptr, *offsets_gpu = nullptr, *groups = nullptr;
         int *mask = nullptr, *meta = nullptr, *rev = nullptr;
         unsigned *bits = nullptr;
+        bool reused_hoist = false;
         if (draft && !chunk_contiguous && op.gpu.sparse_top[op.rank][layer]) {
             int last = op.slot_draft ? op.gpu.sparse_last[op.rank][op.slot][layer] : op.sparse_last_layer[layer];
             int pos = start - 1;
@@ -1553,11 +1575,20 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
             offsets_gpu = static_cast<int *>(op.arena.next(size_t(n) * stride * 4));
             contiguous_offsets<<<dim3((stride + 255) / 256, n), 256, 0, op.stream>>>(
                 offsets_gpu, n, stride, start, sliding, first, i, op.params);
+        } else if (hoist_sparse_kv) {
+            stride = 2048;
+            ids_count = hoist_ids_count;
+            meta = hoist_meta;
+            offsets_gpu = static_cast<int *>(op.arena.next(size_t(n) * stride * 4));
+            sparse_offsets<<<dim3((stride + 255) / 256, n), 256, 0, op.stream>>>(
+                hoist_groups + size_t(i - begin) * 512, hoist_rev, offsets_gpu, n, stride, start,
+                hoist_ids, hoist_meta, 0, i, nullptr);
+            reused_hoist = true;
         } else {
             int rows = n, pos0 = start + i;
             stride = 2048;
             int width = bucket / 4 + 8;
-            ids_count = std::min(4 * width, 2044 * rows) + 4 * rows + 8;
+            ids_count = std::min(bucket, std::min(4 * width, 2044 * rows) + 4 * rows) + 8;
             int words = (bucket + 31) / 32;
             int rev_count = bucket + 8;
             groups = static_cast<int *>(op.arena.next(size_t(rows) * 512 * 4));
@@ -1575,22 +1606,19 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
                                                                        start, i, op.params);
             sparse_tail_emit<<<(rows + 3 + 255) / 256, 256, 0, op.stream>>>(
                 bits, ids_gpu, rev, meta, 2048, pos0 + rows, true, start, i, rows, op.params);
-            sparse_offsets<<<dim3((std::max(stride, ids_count) + 255) / 256, rows), 256, 0, op.stream>>>(
-                groups, rev, offsets_gpu, rows, stride, start, ids_gpu, meta, ids_count, i, op.params);
+            sparse_offsets<<<dim3((stride + 255) / 256, rows), 256, 0, op.stream>>>(
+                groups, rev, offsets_gpu, rows, stride, start, ids_gpu, meta, 0, i, op.params);
         }
         checked(hipGetLastError());
-        bool fused = true;
         Mat a{nullptr, ids_count, 512};
-        Mat b = op.mat(ids_count, 64);
-        _Float16 *prequant = static_cast<_Float16 *>(op.arena.next(size_t(ids_count) * 512 * sizeof(_Float16)));
-        unsigned id_slices = (ids_count + 65534) / 65535;
-        unsigned id_rows = (ids_count + id_slices - 1) / id_slices;
-        unpack_attention_kv(cache, fresh, ids_gpu, first, start, slots,
-            static_cast<const uint16_t *>(op.param(p + "kv_b_proj.suh").p), prequant, op.params, sliding, i, n,
-            meta, ids_count, page_table, op.stream);
-        unpack<64, 11><<<dim3(1, id_rows, id_slices), 64, 0, op.stream>>>(cache, fresh, ids_gpu, first, start, slots, b, 260,
-                                                                  op.params, sliding, i, n, meta, page_table);
-        checked(hipGetLastError());
+        Mat b = reused_hoist ? hoist_rot : op.mat(ids_count, 64);
+        _Float16 *prequant = reused_hoist
+            ? hoist_prequant
+            : static_cast<_Float16 *>(op.arena.next(size_t(ids_count) * 512 * sizeof(_Float16)));
+        if (!reused_hoist)
+            unpack_attention_kv(cache, fresh, ids_gpu, first, start, slots,
+                static_cast<const uint16_t *>(op.param(p + "kv_b_proj.suh").p), prequant, op.params, sliding, i, n,
+                meta, ids_count, page_table, op.stream, b.p);
         attend_absorbed(op, p + "kv_b_proj", a, b, q.row(i, n), gate.row(i, n), offsets_gpu, stride,
                         sinks, out.row(i, n), chunk_contiguous, sliding, i, n, meta, prequant,
                         batch_query ? batch_query + size_t(i) * heads * 512 : nullptr,
@@ -1600,6 +1628,7 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
     }
     if (batched_projection)
         checked(shelf_hy4_mla_project_value(batch_values, op.gpu.folded[op.rank].at(p + "kv_b_proj"), gate.p, out.p, hidden.rows, heads, op.stream));
+    op.arena.cursor = save_outer;
     if (!draft) {
         save_records<<<(std::min(hidden.rows, slots) * 294 + 255) / 256, 256, 0, op.stream>>>(
             cache, fresh, hidden.rows, start, slots, op.params, page_table);
@@ -1662,11 +1691,7 @@ static void attend_batch_blocks(Ops &op, const std::string &p, int layer, bool s
         auto prequant = static_cast<_Float16 *>(op.arena.next(size_t(blocks) * stride * 512 * sizeof(_Float16)));
         unpack_attention_kv_batch(op.gpu.cache[op.rank][layer], fresh + size_t(first) * 294, device_slots + first, device_positions + first,
             cache_slots, stride, static_cast<const uint16_t *>(op.param(p + "kv_b_proj.suh").p), prequant,
-            sliding, block_rows, batch_pt, batch_pt_stride, blocks, op.stream);
-        unpack_batch<64, 11><<<dim3(1, stride, blocks), 64, 0, op.stream>>>(
-            op.gpu.cache[op.rank][layer], fresh + size_t(first) * 294, device_slots + first, device_positions + first,
-            cache_slots, stride, b, 260, sliding, block_rows, batch_pt, batch_pt_stride);
-        checked(hipGetLastError());
+            sliding, block_rows, batch_pt, batch_pt_stride, blocks, op.stream, b.p);
         auto offsets = static_cast<int *>(op.arena.next(size_t(rows) * stride * sizeof(int)));
         batch_offsets<<<dim3((stride + 255) / 256, rows), 256, 0, op.stream>>>(
             offsets, device_positions + first, stride, sliding, block_rows);
@@ -1759,15 +1784,10 @@ static void attend_batch_blocks(Ops &op, const std::string &p, int layer, bool s
         checked(hipGetLastError());
         auto prequant_sparse = static_cast<_Float16 *>(op.arena.next(size_t(K) * id_stride * 512 * sizeof(_Float16)));
         auto rotary_sparse = static_cast<uint16_t *>(op.arena.next(size_t(K) * id_stride * 64 * sizeof(uint16_t)));
-        unpack_quant_sparse_batch<<<dim3(2, id_stride, K), 256, 0, op.stream>>>(
+        unpack_quant_rot_sparse_batch<<<dim3(id_stride, K), 256, 0, op.stream>>>(
             op.gpu.cache[op.rank][layer], fresh, all_ids, id_counts, sparse_slots_dev, sparse_positions_dev,
             sparse_blocks_dev, args, cache_slots, block_rows, id_stride,
-            static_cast<const uint16_t *>(op.param(p + "kv_b_proj.suh").p), prequant_sparse,
-            batch_pt, batch_pt_stride);
-        checked(hipGetLastError());
-        unpack_rot_sparse_batch<<<dim3(1, id_stride, K), 64, 0, op.stream>>>(
-            op.gpu.cache[op.rank][layer], fresh, all_ids, id_counts, sparse_slots_dev, sparse_positions_dev,
-            sparse_blocks_dev, args, cache_slots, block_rows, id_stride, rotary_sparse,
+            static_cast<const uint16_t *>(op.param(p + "kv_b_proj.suh").p), prequant_sparse, rotary_sparse,
             batch_pt, batch_pt_stride);
         checked(hipGetLastError());
         attend_absorbed_sparse_batch(op, p + "kv_b_proj", prequant_sparse, rotary_sparse, q, gate, all_offsets,

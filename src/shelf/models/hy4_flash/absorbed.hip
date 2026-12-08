@@ -63,14 +63,13 @@ void attend_absorbed(Ops &op, const std::string &projection, Mat latent, Mat rot
     auto values = batch_values ? batch_values : op.arena.next(size_t(rows) * heads * 512 * 2);
     size_t length = size_t(rows) * heads * ((stride + 15) / 16 * 16);
     auto scores = static_cast<float *>(op.arena.next(length * 4));
-    auto probs = static_cast<uint16_t *>(op.arena.next(length * 2));
     if (!prequant) {
         quant_latent<<<dim3(4, latent.rows), 32, 0, op.stream>>>(
             latent, static_cast<const uint16_t *>(op.param(projection + ".suh").p), const_cast<_Float16 *>(input), meta);
         checked(hipGetLastError());
     }
     checked(shelf_hy4_mla_absorbed(q.p, folded, rotary.p, gate.p, sinks.p, sinks.type == io::SType::F32,
-                                   positions, stride, input, query, values, scores, probs, out.p, rows, heads,
+                                   positions, stride, input, query, values, scores, nullptr, out.p, rows, heads,
                                    op.stream, op.params, contiguous, sliding, row_offset, chunk_rows, batch_query != nullptr));
 }
 void attend_absorbed_batch(Ops &op, const std::string &projection, Mat latent, Mat rotary, Mat q, Mat gate,

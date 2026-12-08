@@ -260,10 +260,17 @@ hipError_t shelf_hy4_linear_workspace(const uint16_t *input, const uint16_t *suh
         if (expanded) {
             status = shelf::kernel::launch_exl3_mul24_recon_wmma(reinterpret_cast<const uint16_t *>(trellis),
                                                                  bits, expanded, padded_output, padded_input, stream, true);
-            if (status == hipSuccess)
+            if (status == hipSuccess) {
+                if (((reinterpret_cast<uintptr_t>(codes) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(expanded) & 7u) == 0u) &&
+                    ((padded_input & 15u) == 0u) && ((padded_output % 128) == 0))
+                    return shelf_hy4_prefill_wmma_fused(codes, scales, padded_input, padded_input / 32,
+                                                        expanded, svh, f32_output ? nullptr : output, f32_output,
+                                                        rows, output_width, padded_output, padded_input, stream, splits);
                 status = shelf_hy4_prefill_wmma(codes, scales, padded_input, padded_input / 32,
-                                                                       expanded, partial, rows, padded_output,
-                                                                       padded_input, stream, splits);
+                                                expanded, partial, rows, padded_output,
+                                                padded_input, stream, splits);
+            }
         } else {
             status = shelf_hy4_wmma(codes, scales, trellis, partial, rows, padded_input, padded_output, bits, stream, splits);
         }

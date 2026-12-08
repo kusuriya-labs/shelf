@@ -83,3 +83,9 @@ hipError_t shelf_hy4_expert_decode(const uint16_t *latent, const Hy4ExpertProjec
 hipError_t shelf_hy4_prefill_wmma(const int8_t* codes, const float* scales, uint32_t code_stride,
                                  uint32_t scale_stride_bytes, const int8_t* dense_weights, float* yprime,
                                  uint32_t rows, uint32_t n, uint32_t k, hipStream_t stream, uint32_t splits);
+
+hipError_t shelf_hy4_prefill_wmma_fused(const int8_t* codes, const float* scales, uint32_t code_stride,
+                                       uint32_t scale_stride_bytes, const int8_t* dense_weights,
+                                       const uint16_t* svh, uint16_t* bf16_output, float* f32_output,
+                                       uint32_t rows, uint32_t output_width, uint32_t padded_output,
+                                       uint32_t k, hipStream_t stream, uint32_t splits);

@@ -51,51 +51,6 @@ template <bool Max> __device__ float reduce(float x, float *parts) {
         return (p0 + p2) + (p1 + p3);
     }
 }
-__global__ void normalize(float *scores, uint16_t *probs, const void *sinks, bool fp32, int pitch, int slots,
-                             bool sliding, const Hy4StepParams *params, int row_offset, bool contiguous,
-                             int chunk_rows) {
-    __shared__ float parts[2][8];
-    int h = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
-    int limit = effective_stride(slots, contiguous, sliding, params, row_offset, chunk_rows);
-    limit = (limit + 15) / 16 * 16;
-    size_t base = (size_t(r) * gridDim.x + h) * pitch;
-    float sink =
-        fp32 ? static_cast<const float *>(sinks)[h] : bf16_bits_to_f32(static_cast<const uint16_t *>(sinks)[h]);
-    if (limit <= 2048) {
-        float val[8];
-        float peak = sink;
-        int n = 0;
-        for (int i = t; i < limit; i += 256, ++n) {
-            float v = scores[base + i];
-            val[n] = v;
-            peak = fmaxf(peak, v);
-        }
-        peak = reduce<true>(peak, parts[0]);
-        float sum = t ? 0.f : expf(sink - peak);
-        for (int k = 0; k < n; ++k) {
-            float e = expf(val[k] - peak);
-            val[k] = e;
-            sum += e;
-        }
-        sum = reduce<false>(sum, parts[1]);
-        for (int k = 0, i = t; k < n; ++k, i += 256)
-            probs[base + i] = f32_to_bf16_rne_device(val[k] / sum);
-        return;
-    }
-    float peak = sink;
-    for (int i = t; i < limit; i += 256)
-        peak = fmaxf(peak, scores[base + i]);
-    peak = reduce<true>(peak, parts[0]);
-    float sum = t ? 0.f : expf(sink - peak);
-    for (int i = t; i < limit; i += 256) {
-        float e = expf(scores[base + i] - peak);
-        scores[base + i] = e;
-        sum += e;
-    }
-    sum = reduce<false>(sum, parts[1]);
-    for (int i = t; i < limit; i += 256)
-        probs[base + i] = f32_to_bf16_rne_device(scores[base + i] / sum);
-}
 using H8 = _Float16 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ H8 half_frag(const _Float16 *p) {
     union {
@@ -359,96 +314,6 @@ __global__ void recall_scores(const _Float16 *input, const _Float16 *query, cons
         }
     }
 }
-template <int HeadGroups>
-__global__ void __launch_bounds__(256) recall_values_tiled(const _Float16 *input, const uint16_t *probs,
-                                                             const int *ids, int heads, int stride, int pitch,
-                                                             _Float16 *values, const Hy4StepParams *params,
-                                                             bool contiguous, bool sliding, int row_offset,
-                                                             int chunk_rows) {
-    int eff_stride = effective_stride(stride, contiguous, sliding, params, row_offset, chunk_rows);
-    int limit = (eff_stride + 15) / 16 * 16;
-    constexpr int HC = HeadGroups == 1 ? 1 : (HeadGroups == 2 ? 2 : 4);
-    constexpr int NC = 8 / HC;
-    constexpr int NT = 16 / NC;
-    __shared__ int s_ids[32];
-    __shared__ _Float16 s_v[32][264];
-    __shared__ _Float16 s_p[HeadGroups * 16][40];
-    int t = threadIdx.x, wave = t >> 5, lane = t & 31, lo = lane & 15, hi = lane >> 4;
-    int r = blockIdx.z;
-    int cb_base = blockIdx.x * 256;
-    int w_h = wave % HC, w_c = wave / HC;
-    F8 acc[NT]{};
-    const uint16_t *p_row = probs + size_t(r) * heads * pitch;
-    int p_h = t >> 2, p_k = (t & 3) * 8;
-    for (int k = 0; k < limit; k += 32) {
-        if (t < 32)
-            s_ids[t] = k + t < eff_stride ? ids[size_t(r) * stride + k + t] : -1;
-        __syncthreads();
-#pragma unroll
-        for (int tok = wave; tok < 32; tok += 8) {
-            int id = s_ids[tok];
-            *reinterpret_cast<uint4 *>(&s_v[tok][lane * 8]) =
-                id >= 0 ? *reinterpret_cast<const uint4 *>(input + size_t(id) * 512 + cb_base + lane * 8) : uint4{};
-        }
-        if (p_h < HeadGroups * 16) {
-            if (p_h < heads && k + p_k < pitch)
-                bf8_to_half8(*reinterpret_cast<const uint4 *>(p_row + size_t(p_h) * pitch + k + p_k), &s_p[p_h][p_k]);
-            else
-                *reinterpret_cast<uint4 *>(&s_p[p_h][p_k]) = uint4{};
-        }
-        __syncthreads();
-        for (int ks = 0; ks < 32 && k + ks < limit; ks += 16) {
-            H8 b = half_frag(&s_p[w_h * 16 + lo][ks + hi * 4]);
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-                H8 a{};
-                int c_idx = (w_c * NT + nt) * 16 + lo;
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    a[j] = s_v[ks + hi * 4 + (j & 3) + 8 * (j >> 2)][c_idx];
-                acc[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[nt]);
-            }
-        }
-        __syncthreads();
-    }
-    int h = w_h * 16 + lo;
-    if (h >= heads)
-        return;
-    _Float16 *dst = values + (size_t(r) * heads + h) * 512 + cb_base + w_c * (NT * 16) + hi * 8;
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        H8 out_h;
-#pragma unroll
-        for (int j = 0; j < 8; ++j)
-            out_h[j] = static_cast<_Float16>(acc[nt][j]);
-        *reinterpret_cast<H8 *>(dst + nt * 16) = out_h;
-    }
-}
-__global__ void recall_values(const _Float16 *input, const uint16_t *probs, const int *ids, int heads,
-                               int stride, int pitch, _Float16 *values, const Hy4StepParams *params,
-                               bool contiguous, bool sliding, int row_offset, int chunk_rows) {
-    int eff_stride = effective_stride(stride, contiguous, sliding, params, row_offset, chunk_rows);
-    int limit = (eff_stride + 15) / 16 * 16;
-    int lane = threadIdx.x % 32, lo = lane % 16, hi = lane / 16;
-    int cb = blockIdx.x * 64 + (threadIdx.x / 32) * 16, h = blockIdx.y * 16 + lo, r = blockIdx.z;
-    F8 acc{};
-    for (int k = 0; k < limit; k += 16) {
-        H8 a{};
-        for (int j = 0; j < 8; ++j) {
-            int pos = k + hi * 4 + j % 4 + 8 * (j / 4);
-            int token = pos < eff_stride ? ids[r * stride + pos] : -1;
-            if (token >= 0)
-                a[j] = input[size_t(token) * 512 + cb + lo];
-        }
-        H8 b{};
-        if (h < heads)
-            b = half_from_bf(probs + (size_t(r) * heads + h) * pitch + k + hi * 4);
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
-    }
-    if (h < heads)
-        for (int j = 0; j < 8; ++j)
-            values[(size_t(r) * heads + h) * 512 + cb + hi * 8 + j] = static_cast<_Float16>(acc[j]);
-}
 __global__ void project_value(const _Float16 *values, const _Float16 *w, const uint16_t *gate, int heads,
                               int rows, uint16_t *out, const int *block_map = nullptr, int block_rows = 1) {
     int lane = threadIdx.x % 32, lo = lane % 16, hi = lane / 16, h = blockIdx.z;
@@ -539,83 +404,708 @@ __global__ void __launch_bounds__(256) project_value_tiled(const _Float16 *value
         }
     }
 }
-__global__ void recall_fused_batch(const _Float16 *input, const _Float16 *query, const uint16_t *rotary,
-                                   const uint16_t *q, const int *ids, const int *row_positions, int heads,
-                                   int stride, int pitch, float *scores, uint16_t *probs, _Float16 *values,
-                                   const void *sinks, bool sink_fp32, bool sliding) {
-    __shared__ float parts[2][8];
-    int r = blockIdx.y, head_base = blockIdx.x * 16;
-    int eff_stride = sliding ? min(row_positions[r] + 1, 512) : row_positions[r] + 1;
-    int lane = threadIdx.x % 32, lo = lane % 16, hi = lane / 16;
-    int h = head_base + lo;
-    if (threadIdx.x < 128) {
-        for (int tile = 0; tile < pitch; tile += 64) {
-            int kb = tile + (threadIdx.x / 32) * 16;
-            if (kb >= pitch) continue;
-            int token = kb + lo < eff_stride ? ids[r * stride + kb + lo] : -1;
-            F8 acc{};
-            for (int k = 0; k < 512; k += 16) {
-                H8 a{};
-                if (token >= 0) a = half_frag(input + (size_t(r) * stride + token) * 512 + k + hi * 4);
-                H8 b{};
-                if (h < heads) b = half_frag(query + (size_t(r) * heads + h) * 512 + k + hi * 4);
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+template <int RowsPerCta>
+__global__ void __launch_bounds__(256) recall_scores_packed(const _Float16 *__restrict__ input,
+                                                            const _Float16 *__restrict__ query,
+                                                            const uint16_t *__restrict__ rotary,
+                                                            const uint16_t *__restrict__ q,
+                                                            const int *__restrict__ ids,
+                                                            int rows, int heads, int stride, int pitch,
+                                                            float *__restrict__ scores) {
+    constexpr int kHeadSlot = 32 / RowsPerCta;
+    __shared__ int s_tok_lo[RowsPerCta];
+    __shared__ int s_len[RowsPerCta];
+    alignas(16) __shared__ _Float16 s_a[128][40];
+    alignas(16) __shared__ _Float16 s_b[32][40];
+
+    const int t = threadIdx.x;
+    const int wave = t >> 5;
+    const int lane = t & 31;
+    const int lo = lane & 15;
+    const int hi = lane >> 4;
+    const int r_base = blockIdx.y * RowsPerCta;
+
+    if (t < RowsPerCta) {
+        int r = r_base + t;
+        if (r < rows) {
+            int tlo = ids[size_t(r) * stride];
+            int blo = 0, bhi = stride;
+            while (blo < bhi) {
+                int mid = (blo + bhi) >> 1;
+                if (ids[size_t(r) * stride + mid] >= 0)
+                    blo = mid + 1;
+                else
+                    bhi = mid;
             }
-            for (int k = 0; k < 64; k += 16) {
-                H8 a{};
-                if (token >= 0) a = half_from_bf(rotary + (size_t(r) * stride + token) * 64 + k + hi * 4);
-                H8 b{};
-                if (h < heads) b = half_from_bf(q + (size_t(r) * heads + h) * 256 + 192 + k + hi * 4);
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
-            }
-            if (h < heads) {
-                for (int j = 0; j < 8; ++j) {
-                    int col = kb + hi * 8 + j;
-                    scores[(size_t(r) * heads + h) * pitch + col] =
-                        col < eff_stride && ids[r * stride + col] >= 0 ? round_bf16(acc[j]) * 0.0625f : -INFINITY;
-                }
-            }
+            s_tok_lo[t] = tlo;
+            s_len[t] = tlo >= 0 ? blo : 0;
+        } else {
+            s_tok_lo[t] = -1;
+            s_len[t] = 0;
         }
     }
     __syncthreads();
-    int limit = (eff_stride + 15) / 16 * 16;
-    const int head_end = min(head_base + 16, heads);
-    for (int head = head_base; head < head_end; ++head) {
-        size_t base = (size_t(r) * heads + head) * pitch;
-        float sink = sink_fp32 ? static_cast<const float *>(sinks)[head]
-                               : bf16_bits_to_f32(static_cast<const uint16_t *>(sinks)[head]);
-        float peak = sink;
-        for (int i = threadIdx.x; i < limit; i += 256) peak = fmaxf(peak, scores[base + i]);
-        peak = reduce<true>(peak, parts[0]);
-        float sum = threadIdx.x ? 0.f : expf(sink - peak);
-        for (int i = threadIdx.x; i < limit; i += 256) {
-            float e = expf(scores[base + i] - peak);
-            scores[base + i] = e;
-            sum += e;
+
+    int kv_begin = INT_MAX, kv_end = 0;
+#pragma unroll
+    for (int ri = 0; ri < RowsPerCta; ++ri) {
+        if (s_len[ri] > 0) {
+            kv_begin = min(kv_begin, s_tok_lo[ri]);
+            kv_end = max(kv_end, s_tok_lo[ri] + s_len[ri]);
         }
-        sum = reduce<false>(sum, parts[1]);
-        for (int i = threadIdx.x; i < limit; i += 256)
-            probs[base + i] = f32_to_bf16_rne_device(scores[base + i] / sum);
+    }
+    if (!kv_end)
+        kv_begin = 0;
+    const int tok_base = kv_begin + blockIdx.x * 128;
+    if (tok_base >= kv_end)
+        return;
+
+    const int w_k = wave & 3;
+    const int w_q = wave >> 2;
+    const int tok_lane = (t >> 2) & 63;
+    const int k_lane = (t & 3) * 8;
+    const int q_load = t >> 2;
+    const int q_load_ri = q_load / kHeadSlot;
+    const int q_load_h = q_load % kHeadSlot;
+    const int q_load_r = r_base + q_load_ri;
+    const bool q_load_valid = q_load < 32 && q_load_r < rows && q_load_h < heads;
+
+    F8 acc[2]{};
+    for (int k = 0; k < 512; k += 32) {
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int tok = pass * 64 + tok_lane;
+            int tok_id = tok_base + tok;
+            *reinterpret_cast<uint4 *>(&s_a[tok][k_lane]) =
+                tok_id < kv_end ? *reinterpret_cast<const uint4 *>(input + size_t(tok_id) * 512 + k + k_lane) : uint4{};
+        }
+        if (q_load < 32) {
+            *reinterpret_cast<uint4 *>(&s_b[q_load][k_lane]) =
+                q_load_valid ? *reinterpret_cast<const uint4 *>(query + (size_t(q_load_r) * heads + q_load_h) * 512 + k + k_lane)
+                             : uint4{};
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            H8 b = half_frag(&s_b[w_q * 16 + lo][ks + hi * 4]);
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                H8 a = half_frag(&s_a[(w_k + mt * 4) * 16 + lo][ks + hi * 4]);
+                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[mt]);
+            }
+        }
         __syncthreads();
     }
-    if (threadIdx.x < 128) {
-        for (int tile = 0; tile < 512; tile += 64) {
-            int cb = tile + (threadIdx.x / 32) * 16;
-            F8 acc{};
-            for (int k = 0; k < limit; k += 16) {
-                H8 a{};
-                for (int j = 0; j < 8; ++j) {
-                    int pos = k + hi * 4 + j % 4 + 8 * (j / 4);
-                    int token = pos < eff_stride ? ids[r * stride + pos] : -1;
-                    if (token >= 0) a[j] = input[(size_t(r) * stride + token) * 512 + cb + lo];
-                }
-                H8 b{};
-                if (h < heads) b = half_from_bf(probs + (size_t(r) * heads + h) * pitch + k + hi * 4);
+    for (int k = 0; k < 64; k += 32) {
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int tok = pass * 64 + tok_lane;
+            int tok_id = tok_base + tok;
+            if (tok_id < kv_end)
+                bf8_to_half8(*reinterpret_cast<const uint4 *>(rotary + size_t(tok_id) * 64 + k + k_lane),
+                             &s_a[tok][k_lane]);
+            else
+                *reinterpret_cast<uint4 *>(&s_a[tok][k_lane]) = uint4{};
+        }
+        if (q_load < 32) {
+            if (q_load_valid)
+                bf8_to_half8(*reinterpret_cast<const uint4 *>(q + (size_t(q_load_r) * heads + q_load_h) * 256 + 192 + k + k_lane),
+                             &s_b[q_load][k_lane]);
+            else
+                *reinterpret_cast<uint4 *>(&s_b[q_load][k_lane]) = uint4{};
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            H8 b = half_frag(&s_b[w_q * 16 + lo][ks + hi * 4]);
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                H8 a = half_frag(&s_a[(w_k + mt * 4) * 16 + lo][ks + hi * 4]);
+                acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[mt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int q_slot = w_q * 16 + lo;
+    const int ri = q_slot / kHeadSlot;
+    const int h = q_slot % kHeadSlot;
+    const int r = r_base + ri;
+    if (r >= rows || h >= heads)
+        return;
+    const int tlo = s_tok_lo[ri];
+    const int rlen = s_len[ri];
+    float *dst = scores + (size_t(r) * heads + h) * pitch;
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int tok0 = tok_base + (w_k + mt * 4) * 16 + hi * 8;
+        const int col0 = tok0 - tlo;
+        if (col0 >= 0 && col0 + 7 < rlen && (col0 & 3) == 0 && (reinterpret_cast<uintptr_t>(scores) & 15u) == 0u) {
+            float s0 = round_bf16(acc[mt][0]) * 0.0625f;
+            float s1 = round_bf16(acc[mt][1]) * 0.0625f;
+            float s2 = round_bf16(acc[mt][2]) * 0.0625f;
+            float s3 = round_bf16(acc[mt][3]) * 0.0625f;
+            float s4 = round_bf16(acc[mt][4]) * 0.0625f;
+            float s5 = round_bf16(acc[mt][5]) * 0.0625f;
+            float s6 = round_bf16(acc[mt][6]) * 0.0625f;
+            float s7 = round_bf16(acc[mt][7]) * 0.0625f;
+            *reinterpret_cast<float4 *>(dst + col0) = float4{s0, s1, s2, s3};
+            *reinterpret_cast<float4 *>(dst + col0 + 4) = float4{s4, s5, s6, s7};
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int col = col0 + j;
+                if (col >= 0 && col < rlen)
+                    dst[col] = round_bf16(acc[mt][j]) * 0.0625f;
+            }
+        }
+    }
+}
+
+template <int RowsPerCta>
+__global__ void __launch_bounds__(256) recall_values_norm_packed(const _Float16 *__restrict__ input,
+                                                                 const float *__restrict__ scores,
+                                                                 const int *__restrict__ ids,
+                                                                 const void *__restrict__ sinks, bool sink_fp32,
+                                                                 int rows, int heads, int stride, int pitch,
+                                                                 _Float16 *__restrict__ values) {
+    constexpr int kHeadSlot = 32 / RowsPerCta;
+    __shared__ int s_tok_lo[RowsPerCta];
+    __shared__ int s_len[RowsPerCta];
+    __shared__ float s_peak[32];
+    __shared__ float s_sum[32];
+    __shared__ float s_parts[32][8];
+    alignas(16) __shared__ uint4 s_v_u4[16][64];
+    alignas(16) __shared__ _Float16 s_p[32][24];
+
+    const int t = threadIdx.x;
+    const int wave = t >> 5;
+    const int lane = t & 31;
+    const int lo = lane & 15;
+    const int hi = lane >> 4;
+    const int d_base = wave * 64;
+    const int r_base = blockIdx.y * RowsPerCta;
+
+    if (t < RowsPerCta) {
+        int r = r_base + t;
+        if (r < rows) {
+            int tlo = ids[size_t(r) * stride];
+            int blo = 0, bhi = stride;
+            while (blo < bhi) {
+                int mid = (blo + bhi) >> 1;
+                if (ids[size_t(r) * stride + mid] >= 0)
+                    blo = mid + 1;
+                else
+                    bhi = mid;
+            }
+            s_tok_lo[t] = tlo;
+            s_len[t] = tlo >= 0 ? blo : 0;
+        } else {
+            s_tok_lo[t] = -1;
+            s_len[t] = 0;
+        }
+    }
+    __syncthreads();
+
+    for (int qs = 0; qs < 32; ++qs) {
+        int ri = qs / kHeadSlot;
+        int h = qs % kHeadSlot;
+        int r = r_base + ri;
+        if (r < rows && h < heads) {
+            float sink = sink_fp32 ? static_cast<const float *>(sinks)[h]
+                                   : bf16_bits_to_f32(static_cast<const uint16_t *>(sinks)[h]);
+            float peak = sink;
+            int rlen = s_len[ri];
+            const float *sc = scores + (size_t(r) * heads + h) * pitch;
+            for (int i = t; i < rlen; i += 256)
+                peak = fmaxf(peak, sc[i]);
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                peak = fmaxf(peak, __shfl_down(peak, d, 32));
+            if (!lane)
+                s_parts[qs][wave] = peak;
+        }
+    }
+    __syncthreads();
+    if (t < 32) {
+        int ri = t / kHeadSlot;
+        int h = t % kHeadSlot;
+        if (r_base + ri < rows && h < heads) {
+            float p = s_parts[t][0];
+#pragma unroll
+            for (int w = 1; w < 8; ++w)
+                p = fmaxf(p, s_parts[t][w]);
+            s_peak[t] = p == -INFINITY ? 0.f : p;
+        } else {
+            s_peak[t] = 0.f;
+        }
+    }
+    __syncthreads();
+
+    for (int qs = 0; qs < 32; ++qs) {
+        int ri = qs / kHeadSlot;
+        int h = qs % kHeadSlot;
+        int r = r_base + ri;
+        if (r < rows && h < heads) {
+            float peak = s_peak[qs];
+            float sink = sink_fp32 ? static_cast<const float *>(sinks)[h]
+                                   : bf16_bits_to_f32(static_cast<const uint16_t *>(sinks)[h]);
+            float sum = t ? 0.f : expf(sink - peak);
+            int rlen = s_len[ri];
+            const float *sc = scores + (size_t(r) * heads + h) * pitch;
+            for (int i = t; i < rlen; i += 256)
+                sum += expf(sc[i] - peak);
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                sum += __shfl_down(sum, d, 32);
+            if (!lane)
+                s_parts[qs][wave] = sum;
+        }
+    }
+    __syncthreads();
+    if (t < 32) {
+        int ri = t / kHeadSlot;
+        int h = t % kHeadSlot;
+        if (r_base + ri < rows && h < heads) {
+            float p0 = s_parts[t][0] + s_parts[t][4], p1 = s_parts[t][1] + s_parts[t][5];
+            float p2 = s_parts[t][2] + s_parts[t][6], p3 = s_parts[t][3] + s_parts[t][7];
+            float sum = (p0 + p2) + (p1 + p3);
+            s_sum[t] = sum ? sum : 1.f;
+        } else {
+            s_sum[t] = 1.f;
+        }
+    }
+    __syncthreads();
+
+    int kv_begin = INT_MAX, kv_end = 0;
+#pragma unroll
+    for (int ri = 0; ri < RowsPerCta; ++ri) {
+        if (s_len[ri] > 0) {
+            kv_begin = min(kv_begin, s_tok_lo[ri]);
+            kv_end = max(kv_end, s_tok_lo[ri] + s_len[ri]);
+        }
+    }
+    if (!kv_end)
+        kv_begin = 0;
+    const int kv_t = t >> 6;
+    const int kv_chunk = t & 63;
+    const int p_q0 = t >> 4;
+    const int p_tok = t & 15;
+
+    F8 o_acc[2][4]{};
+    for (int blk = kv_begin; blk < kv_end; blk += 16) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            int tok_loc = p * 4 + kv_t;
+            int tok_id = blk + tok_loc;
+            uint4 val = tok_id < kv_end
+                ? *reinterpret_cast<const uint4 *>(input + size_t(tok_id) * 512 + kv_chunk * 8)
+                : uint4{};
+            s_v_u4[tok_loc][kv_chunk ^ (tok_loc & 7)] = val;
+        }
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            int qs = pass * 16 + p_q0;
+            int ri = qs / kHeadSlot;
+            int h = qs % kHeadSlot;
+            int r = r_base + ri;
+            int col = (blk + p_tok) - s_tok_lo[ri];
+            _Float16 pv = static_cast<_Float16>(0.f);
+            if (r < rows && h < heads && col >= 0 && col < s_len[ri]) {
+                float sc = scores[(size_t(r) * heads + h) * pitch + col];
+                uint16_t pb = f32_to_bf16_rne_device(expf(sc - s_peak[qs]) / s_sum[qs]);
+                pv = static_cast<_Float16>(bf16_bits_to_f32(pb));
+            }
+            s_p[qs][p_tok] = pv;
+        }
+        __syncthreads();
+
+        H8 b[2];
+        b[0] = half_frag(&s_p[lo][hi * 4]);
+        b[1] = half_frag(&s_p[16 + lo][hi * 4]);
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int c_col = d_base + nt * 16 + lo;
+            const int v_chunk = c_col >> 3;
+            const int v_in = c_col & 7;
+            H8 a_v;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int pos = hi * 4 + (j & 3) + 8 * (j >> 2);
+                a_v[j] = reinterpret_cast<const _Float16 *>(&s_v_u4[pos][v_chunk ^ (pos & 7)])[v_in];
+            }
+            o_acc[0][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_v, b[0], o_acc[0][nt]);
+            o_acc[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_v, b[1], o_acc[1][nt]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int qt = 0; qt < 2; ++qt) {
+        int qs = qt * 16 + lo;
+        int ri = qs / kHeadSlot;
+        int h = qs % kHeadSlot;
+        int r = r_base + ri;
+        if (r >= rows || h >= heads)
+            continue;
+        _Float16 *dst = values + (size_t(r) * heads + h) * 512 + d_base + hi * 8;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            H8 out_h;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                out_h[j] = static_cast<_Float16>(o_acc[qt][nt][j]);
+            *reinterpret_cast<H8 *>(dst + nt * 16) = out_h;
+        }
+    }
+}
+
+template <int SplitD>
+__global__ void __launch_bounds__(256) recall_values_norm_single(const _Float16 *__restrict__ input,
+                                                                 const float *__restrict__ scores,
+                                                                 const int *__restrict__ ids,
+                                                                 const void *__restrict__ sinks, bool sink_fp32,
+                                                                 int heads, int stride, int pitch,
+                                                                 _Float16 *__restrict__ values,
+                                                                 const Hy4StepParams *params, bool contiguous,
+                                                                 bool sliding, int row_offset, int chunk_rows) {
+    constexpr int kColsPerCta = 512 / SplitD;
+    constexpr int kChunksPerRow = kColsPerCta / 8;
+    constexpr int kNt = kColsPerCta / (8 * 16);
+    __shared__ int s_ids[16];
+    __shared__ float s_peak[16];
+    __shared__ float s_sum[16];
+    __shared__ float s_parts[16][8];
+    alignas(16) __shared__ uint4 s_v_u4[16][kChunksPerRow];
+    alignas(16) __shared__ _Float16 s_p[16][24];
+
+    const int t = threadIdx.x;
+    const int wave = t >> 5;
+    const int lane = t & 31;
+    const int lo = lane & 15;
+    const int hi = lane >> 4;
+    const int r = blockIdx.z;
+    const int head_base = blockIdx.y * 16;
+    const int head_cnt = min(16, heads - head_base);
+    const int cb_base = blockIdx.x * kColsPerCta;
+    const int d_base = wave * (kNt * 16);
+    const int eff_stride = effective_stride(stride, contiguous, sliding, params, row_offset, chunk_rows);
+    const int limit = (eff_stride + 15) / 16 * 16;
+
+    for (int hi_h = 0; hi_h < head_cnt; ++hi_h) {
+        int h = head_base + hi_h;
+        float sink = sink_fp32 ? static_cast<const float *>(sinks)[h]
+                               : bf16_bits_to_f32(static_cast<const uint16_t *>(sinks)[h]);
+        float peak = sink;
+        const float *sc = scores + (size_t(r) * heads + h) * pitch;
+        for (int i = t; i < limit; i += 256)
+            peak = fmaxf(peak, sc[i]);
+#pragma unroll
+        for (int d = 16; d; d >>= 1)
+            peak = fmaxf(peak, __shfl_down(peak, d, 32));
+        if (!lane)
+            s_parts[hi_h][wave] = peak;
+    }
+    __syncthreads();
+    if (t < head_cnt) {
+        float p = s_parts[t][0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w)
+            p = fmaxf(p, s_parts[t][w]);
+        s_peak[t] = p == -INFINITY ? 0.f : p;
+    }
+    __syncthreads();
+
+    for (int hi_h = 0; hi_h < head_cnt; ++hi_h) {
+        int h = head_base + hi_h;
+        float peak = s_peak[hi_h];
+        float sink = sink_fp32 ? static_cast<const float *>(sinks)[h]
+                               : bf16_bits_to_f32(static_cast<const uint16_t *>(sinks)[h]);
+        float sum = t ? 0.f : expf(sink - peak);
+        const float *sc = scores + (size_t(r) * heads + h) * pitch;
+        for (int i = t; i < limit; i += 256)
+            sum += expf(sc[i] - peak);
+#pragma unroll
+        for (int d = 16; d; d >>= 1)
+            sum += __shfl_down(sum, d, 32);
+        if (!lane)
+            s_parts[hi_h][wave] = sum;
+    }
+    __syncthreads();
+    if (t < head_cnt) {
+        float p0 = s_parts[t][0] + s_parts[t][4], p1 = s_parts[t][1] + s_parts[t][5];
+        float p2 = s_parts[t][2] + s_parts[t][6], p3 = s_parts[t][3] + s_parts[t][7];
+        float sum = (p0 + p2) + (p1 + p3);
+        s_sum[t] = sum ? sum : 1.f;
+    }
+    __syncthreads();
+
+    const int p_h = t >> 4;
+    const int p_tok = t & 15;
+    F8 acc[kNt]{};
+
+    for (int k = 0; k < limit; k += 16) {
+        if (t < 16)
+            s_ids[t] = (k + t < eff_stride) ? ids[size_t(r) * stride + k + t] : -1;
+        __syncthreads();
+        if constexpr (SplitD == 1) {
+            const int kv_t = t >> 6;
+            const int kv_chunk = t & 63;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                int tok_loc = p * 4 + kv_t;
+                int id = s_ids[tok_loc];
+                uint4 val = id >= 0
+                    ? *reinterpret_cast<const uint4 *>(input + size_t(id) * 512 + kv_chunk * 8)
+                    : uint4{};
+                s_v_u4[tok_loc][kv_chunk ^ (tok_loc & 7)] = val;
+            }
+        } else {
+            const int tok_loc = t >> 4;
+            const int kv_chunk = t & 15;
+            int id = s_ids[tok_loc];
+            uint4 val = id >= 0
+                ? *reinterpret_cast<const uint4 *>(input + size_t(id) * 512 + cb_base + kv_chunk * 8)
+                : uint4{};
+            s_v_u4[tok_loc][kv_chunk ^ (tok_loc & 7)] = val;
+        }
+        _Float16 pv = static_cast<_Float16>(0.f);
+        if (p_h < head_cnt && k + p_tok < limit) {
+            float sc = scores[(size_t(r) * heads + head_base + p_h) * pitch + k + p_tok];
+            uint16_t pb = f32_to_bf16_rne_device(expf(sc - s_peak[p_h]) / s_sum[p_h]);
+            pv = static_cast<_Float16>(bf16_bits_to_f32(pb));
+        }
+        s_p[p_h][p_tok] = pv;
+        __syncthreads();
+
+        H8 b = half_frag(&s_p[lo][hi * 4]);
+#pragma unroll
+        for (int nt = 0; nt < kNt; ++nt) {
+            const int c_col = d_base + nt * 16 + lo;
+            const int v_chunk = c_col >> 3;
+            const int v_in = c_col & 7;
+            H8 a_v;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int pos = hi * 4 + (j & 3) + 8 * (j >> 2);
+                a_v[j] = reinterpret_cast<const _Float16 *>(&s_v_u4[pos][v_chunk ^ (pos & 7)])[v_in];
+            }
+            acc[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_v, b, acc[nt]);
+        }
+        __syncthreads();
+    }
+
+    const int h = head_base + lo;
+    if (h >= heads)
+        return;
+    _Float16 *dst = values + (size_t(r) * heads + h) * 512 + cb_base + d_base + hi * 8;
+#pragma unroll
+    for (int nt = 0; nt < kNt; ++nt) {
+        H8 out_h;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            out_h[j] = static_cast<_Float16>(acc[nt][j]);
+        *reinterpret_cast<H8 *>(dst + nt * 16) = out_h;
+    }
+}
+
+__global__ void __launch_bounds__(256) recall_fused_batch(const _Float16 *input, const _Float16 *query,
+                                                          const uint16_t *rotary, const uint16_t *q,
+                                                          const int *ids, const int *row_positions, int heads,
+                                                          int stride, int pitch, float *scores, uint16_t *probs,
+                                                          _Float16 *values, const void *sinks, bool sink_fp32,
+                                                          bool sliding) {
+    alignas(16) __shared__ union {
+        struct {
+            int s_ids[128];
+            _Float16 s_a[128][40];
+            _Float16 s_b[16][40];
+        } qk;
+        struct {
+            int s_ids[32];
+            _Float16 s_v[32][264];
+            _Float16 s_p[16][40];
+        } pv;
+    } smem;
+
+    const int t = threadIdx.x;
+    const int wave = t >> 5;
+    const int lane = t & 31;
+    const int lo = lane & 15;
+    const int hi = lane >> 4;
+    const int r = blockIdx.y;
+    const int head_base = blockIdx.x * 16;
+    const int head_end = min(head_base + 16, heads);
+    const int head_cnt = head_end - head_base;
+    const int eff_stride = min(stride, sliding ? min(row_positions[r] + 1, 512) : row_positions[r] + 1);
+    const int limit = (eff_stride + 15) / 16 * 16;
+    const int h = head_base + lo;
+
+    const _Float16 *q_row = query + (size_t(r) * heads + head_base) * 512;
+    const uint16_t *qr_row = q + (size_t(r) * heads + head_base) * 256 + 192;
+    const _Float16 *in_row = input + size_t(r) * stride * 512;
+    const uint16_t *rot_row = rotary + size_t(r) * stride * 64;
+    const int tok_lane = (t >> 2) & 63;
+    const int k_lane = (t & 3) * 8;
+    const int h_lane = t >> 2;
+
+    for (int tile = 0; tile < limit; tile += 128) {
+        if (t < 128)
+            smem.qk.s_ids[t] = (tile + t < eff_stride) ? ids[size_t(r) * stride + tile + t] : -1;
+        __syncthreads();
+        F8 acc{};
+        for (int k = 0; k < 512; k += 32) {
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                int tok = pass * 64 + tok_lane;
+                int id = smem.qk.s_ids[tok];
+                *reinterpret_cast<uint4 *>(&smem.qk.s_a[tok][k_lane]) =
+                    id >= 0 ? *reinterpret_cast<const uint4 *>(in_row + size_t(id) * 512 + k + k_lane) : uint4{};
+            }
+            if (h_lane < 16) {
+                *reinterpret_cast<uint4 *>(&smem.qk.s_b[h_lane][k_lane]) =
+                    h_lane < head_cnt
+                        ? *reinterpret_cast<const uint4 *>(q_row + size_t(h_lane) * 512 + k + k_lane)
+                        : uint4{};
+            }
+            __syncthreads();
+#pragma unroll
+            for (int ks = 0; ks < 32; ks += 16) {
+                H8 a = half_frag(&smem.qk.s_a[wave * 16 + lo][ks + hi * 4]);
+                H8 b = half_frag(&smem.qk.s_b[lo][ks + hi * 4]);
                 acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
             }
-            if (h < heads)
+            __syncthreads();
+        }
+        for (int k = 0; k < 64; k += 32) {
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                int tok = pass * 64 + tok_lane;
+                int id = smem.qk.s_ids[tok];
+                if (id >= 0)
+                    bf8_to_half8(*reinterpret_cast<const uint4 *>(rot_row + size_t(id) * 64 + k + k_lane),
+                                 &smem.qk.s_a[tok][k_lane]);
+                else
+                    *reinterpret_cast<uint4 *>(&smem.qk.s_a[tok][k_lane]) = uint4{};
+            }
+            if (h_lane < 16) {
+                if (h_lane < head_cnt)
+                    bf8_to_half8(*reinterpret_cast<const uint4 *>(qr_row + size_t(h_lane) * 256 + k + k_lane),
+                                 &smem.qk.s_b[h_lane][k_lane]);
+                else
+                    *reinterpret_cast<uint4 *>(&smem.qk.s_b[h_lane][k_lane]) = uint4{};
+            }
+            __syncthreads();
+#pragma unroll
+            for (int ks = 0; ks < 32; ks += 16) {
+                H8 a = half_frag(&smem.qk.s_a[wave * 16 + lo][ks + hi * 4]);
+                H8 b = half_frag(&smem.qk.s_b[lo][ks + hi * 4]);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+            }
+            __syncthreads();
+        }
+        const int kb = tile + wave * 16;
+        if (kb < limit && h < heads) {
+            float out_s[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int loc = wave * 16 + hi * 8 + j;
+                out_s[j] = smem.qk.s_ids[loc] >= 0 ? round_bf16(acc[j]) * 0.0625f : -INFINITY;
+            }
+            float *dst = scores + (size_t(r) * heads + h) * pitch + kb + hi * 8;
+            *reinterpret_cast<float4 *>(dst) = float4{out_s[0], out_s[1], out_s[2], out_s[3]};
+            *reinterpret_cast<float4 *>(dst + 4) = float4{out_s[4], out_s[5], out_s[6], out_s[7]};
+        }
+        __syncthreads();
+    }
+
+    for (int head = head_base + wave; head < head_end; head += 8) {
+        const size_t base = (size_t(r) * heads + head) * pitch;
+        const float sink = sink_fp32 ? static_cast<const float *>(sinks)[head]
+                                     : bf16_bits_to_f32(static_cast<const uint16_t *>(sinks)[head]);
+        float peak = sink;
+        for (int i = lane; i < limit; i += 32)
+            peak = fmaxf(peak, scores[base + i]);
+#pragma unroll
+        for (int d = 16; d; d >>= 1)
+            peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+        if (peak == -INFINITY)
+            peak = 0.f;
+        float partial[8]{};
+        if (!lane)
+            partial[0] = expf(sink - peak);
+        for (int tile = 0; tile < limit; tile += 256) {
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                int i = tile + w * 32 + lane;
+                if (i < limit) {
+                    float e = expf(scores[base + i] - peak);
+                    scores[base + i] = e;
+                    partial[w] += e;
+                }
+            }
+        }
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                partial[w] += __shfl_down(partial[w], d, 32);
+        }
+        float sum = ((partial[0] + partial[4]) + (partial[2] + partial[6])) +
+                    ((partial[1] + partial[5]) + (partial[3] + partial[7]));
+        sum = __shfl(sum, 0, 32);
+        for (int i = lane; i < limit; i += 32)
+            probs[base + i] = sum ? f32_to_bf16_rne_device(scores[base + i] / sum) : 0;
+    }
+    __syncthreads();
+
+    const uint16_t *p_row = probs + (size_t(r) * heads + head_base) * pitch;
+    const int p_h = t >> 2;
+    const int p_k = (t & 3) * 8;
+    for (int cb_base = 0; cb_base < 512; cb_base += 256) {
+        F8 acc[2]{};
+        for (int k = 0; k < limit; k += 32) {
+            if (t < 32)
+                smem.pv.s_ids[t] = (k + t < eff_stride) ? ids[size_t(r) * stride + k + t] : -1;
+            __syncthreads();
+#pragma unroll
+            for (int tok = wave; tok < 32; tok += 8) {
+                int id = smem.pv.s_ids[tok];
+                *reinterpret_cast<uint4 *>(&smem.pv.s_v[tok][lane * 8]) =
+                    id >= 0 ? *reinterpret_cast<const uint4 *>(in_row + size_t(id) * 512 + cb_base + lane * 8) : uint4{};
+            }
+            if (p_h < 16) {
+                if (p_h < head_cnt && k + p_k < limit)
+                    bf8_to_half8(*reinterpret_cast<const uint4 *>(p_row + size_t(p_h) * pitch + k + p_k),
+                                 &smem.pv.s_p[p_h][p_k]);
+                else
+                    *reinterpret_cast<uint4 *>(&smem.pv.s_p[p_h][p_k]) = uint4{};
+            }
+            __syncthreads();
+            for (int ks = 0; ks < 32 && k + ks < limit; ks += 16) {
+                H8 b = half_frag(&smem.pv.s_p[lo][ks + hi * 4]);
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    H8 a{};
+                    int c_idx = (wave * 2 + nt) * 16 + lo;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        a[j] = smem.pv.s_v[ks + hi * 4 + (j & 3) + 8 * (j >> 2)][c_idx];
+                    acc[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc[nt]);
+                }
+            }
+            __syncthreads();
+        }
+        if (h < heads) {
+            _Float16 *dst = values + (size_t(r) * heads + h) * 512 + cb_base + wave * 32 + hi * 8;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                H8 out_h;
+#pragma unroll
                 for (int j = 0; j < 8; ++j)
-                    values[(size_t(r) * heads + h) * 512 + cb + hi * 8 + j] = static_cast<_Float16>(acc[j]);
+                    out_h[j] = static_cast<_Float16>(acc[nt][j]);
+                *reinterpret_cast<H8 *>(dst + nt * 16) = out_h;
+            }
         }
     }
 }
@@ -740,45 +1230,59 @@ hipError_t shelf_hy4_mla_absorbed(const uint16_t *q, const void *folded, const u
     auto rc = hipGetLastError();
     if (rc != hipSuccess)
         return rc;
-    if (heads == 64)
-        recall_scores_tiled<4><<<dim3((pitch + 127) / 128, 1, rows), 256, 0, stream>>>(
-            input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
-            chunk_rows);
-    else if (heads == 32)
-        recall_scores_tiled<2><<<dim3((pitch + 127) / 128, 1, rows), 256, 0, stream>>>(
-            input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
-            chunk_rows);
-    else if (heads <= 16)
-        recall_scores_tiled<1><<<dim3((pitch + 127) / 128, 1, rows), 256, 0, stream>>>(
-            input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
-            chunk_rows);
-    else
-        recall_scores<<<dim3((pitch + 63) / 64, (heads + 15) / 16, rows), 128, 0, stream>>>(
-            input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
-            chunk_rows);
-    rc = hipGetLastError();
-    if (rc != hipSuccess)
-        return rc;
-    normalize<<<dim3(heads, rows), 256, 0, stream>>>(scores, probs, sinks, sink_fp32, pitch, stride, sliding, params,
-                                                       row_offset, contiguous, chunk_rows);
-    rc = hipGetLastError();
-    if (rc != hipSuccess)
-        return rc;
-    if (heads == 64)
-        recall_values_tiled<4><<<dim3(2, 1, rows), 256, 0, stream>>>(
-            input, probs, indices, heads, stride, pitch, values, params, contiguous, sliding, row_offset, chunk_rows);
-    else if (heads == 32)
-        recall_values_tiled<2><<<dim3(2, 1, rows), 256, 0, stream>>>(
-            input, probs, indices, heads, stride, pitch, values, params, contiguous, sliding, row_offset, chunk_rows);
-    else if (heads <= 16)
-        recall_values_tiled<1><<<dim3(2, 1, rows), 256, 0, stream>>>(
-            input, probs, indices, heads, stride, pitch, values, params, contiguous, sliding, row_offset, chunk_rows);
-    else
-        recall_values<<<dim3(8, (heads + 15) / 16, rows), 128, 0, stream>>>(
-            input, probs, indices, heads, stride, pitch, values, params, contiguous, sliding, row_offset, chunk_rows);
-    rc = hipGetLastError();
-    if (rc != hipSuccess)
-        return rc;
+    if (!params && contiguous && !sliding && chunk_rows > 0 && rows >= 16 && heads <= 16) {
+        if (heads <= 8) {
+            recall_scores_packed<4><<<dim3((stride + 3 + 127) / 128, (rows + 3) / 4), 256, 0, stream>>>(
+                input, query, rotary, q, indices, rows, heads, stride, pitch, scores);
+            rc = hipGetLastError();
+            if (rc != hipSuccess)
+                return rc;
+            recall_values_norm_packed<4><<<dim3(1, (rows + 3) / 4), 256, 0, stream>>>(
+                input, scores, indices, sinks, sink_fp32, rows, heads, stride, pitch, values);
+        } else {
+            recall_scores_packed<2><<<dim3((stride + 1 + 127) / 128, (rows + 1) / 2), 256, 0, stream>>>(
+                input, query, rotary, q, indices, rows, heads, stride, pitch, scores);
+            rc = hipGetLastError();
+            if (rc != hipSuccess)
+                return rc;
+            recall_values_norm_packed<2><<<dim3(1, (rows + 1) / 2), 256, 0, stream>>>(
+                input, scores, indices, sinks, sink_fp32, rows, heads, stride, pitch, values);
+        }
+        rc = hipGetLastError();
+        if (rc != hipSuccess)
+            return rc;
+    } else {
+        if (heads == 64)
+            recall_scores_tiled<4><<<dim3((pitch + 127) / 128, 1, rows), 256, 0, stream>>>(
+                input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
+                chunk_rows);
+        else if (heads == 32)
+            recall_scores_tiled<2><<<dim3((pitch + 127) / 128, 1, rows), 256, 0, stream>>>(
+                input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
+                chunk_rows);
+        else if (heads <= 16)
+            recall_scores_tiled<1><<<dim3((pitch + 127) / 128, 1, rows), 256, 0, stream>>>(
+                input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
+                chunk_rows);
+        else
+            recall_scores<<<dim3((pitch + 63) / 64, (heads + 15) / 16, rows), 128, 0, stream>>>(
+                input, query, rotary, q, indices, heads, stride, pitch, scores, params, contiguous, sliding, row_offset,
+                chunk_rows);
+        rc = hipGetLastError();
+        if (rc != hipSuccess)
+            return rc;
+        if (rows >= 16)
+            recall_values_norm_single<1><<<dim3(1, (heads + 15) / 16, rows), 256, 0, stream>>>(
+                input, scores, indices, sinks, sink_fp32, heads, stride, pitch, values, params, contiguous, sliding,
+                row_offset, chunk_rows);
+        else
+            recall_values_norm_single<4><<<dim3(4, (heads + 15) / 16, rows), 256, 0, stream>>>(
+                input, scores, indices, sinks, sink_fp32, heads, stride, pitch, values, params, contiguous, sliding,
+                row_offset, chunk_rows);
+        rc = hipGetLastError();
+        if (rc != hipSuccess)
+            return rc;
+    }
     if (!projected) {
         if (rows > 16)
             project_value_tiled<<<dim3(2, (rows + 127) / 128, heads), 256, 0, stream>>>(values, w, gate, heads, rows, out);

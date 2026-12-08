@@ -20,11 +20,11 @@
 namespace shelf::hy4 {
 namespace {
 using Json = nlohmann::json;
-Json read_json(const Path &path) {
+Json read_json(const Path &path, Json::parser_callback_t callback = {}) {
     std::ifstream in(path);
     if (!in)
         throw std::runtime_error("ファイルを開けません: " + path.string());
-    return Json::parse(in);
+    return Json::parse(in, std::move(callback));
 }
 void require(bool valid, const std::string &msg) {
     if (!valid)
@@ -341,7 +341,9 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
     for (const auto &row : owners)
         for (int owner : row)
             require(owner >= 0 && owner < mg, "配置表の expert owner が EP 数を超えています");
-    const auto cfg = read_json(model / "config.json");
+    const auto cfg = read_json(model / "config.json", [](int depth, Json::parse_event_t event, Json &value) {
+        return depth != 2 || event != Json::parse_event_t::key || value != "tensor_storage";
+    });
     require(cfg.value("model_type", std::string{}) == "hy_v4_flash" && cfg.value("exl3_text_only", false) &&
                 cfg.at("num_hidden_layers") == 42 && cfg.at("hc_mult") == 4 &&
                 cfg.at("n_routed_experts") == 512 && cfg.at("num_experts_per_tok") == 16 &&
@@ -682,14 +684,16 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
     deferred_expert_keys.clear();
 }
 void Checkpoint::load(const Path &directory, bool draft) {
-    auto index = read_json(directory / "model.safetensors.index.json").at("weight_map");
     std::map<std::string, std::vector<std::string>> shards;
-    for (const auto &[key, file] : index.items()) {
-        require(key.starts_with("model.dfly_layers.") == draft, "本体・DFly の index が混在しています");
-        if (key.ends_with(".multi_head_embedding.embedding.weight") ||
-            key.ends_with(".multi_head_embedding.embedding.weight.scale"))
-            continue;
-        shards[file.get<std::string>()].push_back(key);
+    {
+        const auto index = read_json(directory / "model.safetensors.index.json");
+        for (const auto &[key, file] : index.at("weight_map").items()) {
+            require(key.starts_with("model.dfly_layers.") == draft, "本体・DFly の index が混在しています");
+            if (key.ends_with(".multi_head_embedding.embedding.weight") ||
+                key.ends_with(".multi_head_embedding.embedding.weight.scale"))
+                continue;
+            shards[file.get<std::string>()].push_back(key);
+        }
     }
     for (const auto &[file, keys] : shards) {
         require(Path(file).filename() == file, "shard ファイル名が不正です");

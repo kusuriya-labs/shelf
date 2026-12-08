@@ -11,11 +11,13 @@ expert の転送は peer access を有効にし、送信側 rank の kernel か�
 - replicated: `q_a_proj`、`kv_a_proj_with_mqa`、`shared_experts`、indexer、router、embedding、norm、hyper-connection、`routed_expert_down_proj` / `up_proj`、`mtp_fusion.eh_proj`、および `TP=4` 時の expert 重み
 - rank 0 専用（`TP>1` かつ `SHELF_HY4_DFLY_SINGLE_GPU=1` 指定時）: DFly2 全 5 層・`mtp_fusion`・`hidden_correction`（非分割で rank 0 のみに配置し、draft ラウンド全体を rank 0 単一 GPU の単独 HIP Graph で実行して TP collective を省き、生成した候補 ID のみを他 rank へ配信する）
 
+モデル設定から論理射影形状を読み、変換用の `tensor_storage` はホストに保持しない。重みの index は shard ごとに tensor 名を分類した時点で解放する。
+
 N / K の分割境界は 128 要素単位に揃える。`Split::N` の `.trellis` 重みはホスト側へ複製せず strided view のまま GPU へ転送し、`Residency::upload()` では各シャードの転送完了時およびアップロード完了後に `madvise(MADV_DONTNEED)` と `posix_fadvise(POSIX_FADV_DONTNEED)` で非 Engram 重みのページキャッシュを解放するよう OS に通知する。Engram の `lookup_table` はロード時にホストメモリへ複製して保持する。attention は head を TP lane に割り当て、`learnable_sink_param` は lane ごとの head 範囲を使う。`shared_experts` は全 TP rank へ複製し、TP 専用 AllReduce を省いたうえで `<= 16` 行の融合 `gate+up+SwiGLU` カーネルと `routed_experts` + collective との別 stream 重複実行を有効にする（`>= 256` 行の prefill では `prefill_experts` 完了後の collective 直前に別 stream で起動し、routed expert との帯域競合を避けつつ collective と重複実行する）。TP の 1 行 decode を Graph に記録するときは共有 expert も同じ stream に置く。row-parallel 射影（`o_proj` / `down_proj`）と `TP>1` の routed expert 部分和は FP32 で保持・all-reduce した後に BF16 へ丸める（`TP=4` の `> 2 MiB` 転送は Two-Shot Reduce-Scatter + All-Gather）。greedy argmax 時は各 rank で局所 argmax を求めて `(val, id)` 8 byte/行 のみ集約する。TP（`tp_recv`）、`lm_head` / `tp_argmax`（`lm_head_recv` 32 KiB/rank と `lm_*` event）、EP（`ep_recv`）はそれぞれ独立した受信バッファと同期 event を使う。TP lane は全 rank が attention と KV を持つため、workspace は TP 時に 1 GiB、KV と index は全 rank に確保する。TP 時の prefill チャンク上限 `tp_prefill_rows` は 4096 行である。
 
-Attention は展開前の KV latent を用い、query と value に fold 済みの KV 射影を適用する。行数にかかわらず、各 query で参照する KV の列を確定してから、同じ順序で射影、スコアの正規化、値の集約を行う。線形射影の K 方向の分割数も行列の形状から決める。4 bpw の 3072 → 1536 射影は、6 行では K の各分割が使う 3 グループの符号とスケールを LDS に置く。同じ 4 bpw 形状の TP=1 の共有 FFN は 16 行以下で同じ入力に対する gate と up をまとめて起動し、出力回転と SwiGLU を融合する。部分和の加算順序、ゲートと up の BF16 丸め位置は個別の射影と同じである。
+Attention は展開前の KV latent を用い、query と value に fold 済みの KV 射影を適用する。KV レコード（294 バイト）の展開は latent の WHT-256 復元＋FWHT-128 量子化と rotary の WHT-64 復元を 1 カーネル（1 トークン = 256 スレッド）に融合して行う。Full MLA の連続 prefill（16 行以上、`heads <= 16`）は複数 query 行で KV タイルを共有しつつ causal 上三角をスキップする `QK^T` カーネルと、正規化（BF16 確率丸めを含む）と `PV` 集約を融合した単一カーネルで実行する。疎な長文 prefill で作業域に収まる場合は、チャンク内の全疎行が参照する一意トークン集合の KV 展開と query / value 射影をチャンク全体で 1 回にまとめる。SWA は窓の先頭を起点に行ごとに 16 要素ずつ値を集約し、WMMA の加算順を保つ。SWA・疎な prefill・16 行未満および Graph 実行でも正規化と `PV` 集約を 1 カーネルに融合し（16 行未満は列方向 4 分割）、中間の `probs` HBM 読み書きと独立した正規化カーネル起動を省く。線形射影の K 方向の分割数も行列の形状から決める。4 bpw の 3072 → 1536 射影は、6 行では K の各分割が使う 3 グループの符号とスケールを LDS に置く。同じ 4 bpw 形状の TP=1 の共有 FFN は 16 行以下で同じ入力に対する gate と up をまとめて起動し、出力回転と SwiGLU を融合する。部分和の加算順序、ゲートと up の BF16 丸め位置は個別の射影と同じである。
 
-Prefill の固定 EXL3 射影は 256 行以上で、K-major の trellis を N-major の INT8 タイルへ作業域内で展開する。出力次元が 128 の倍数かつ 16 バイト整列の形状では、入力行と出力行を LDS 経由で連続ロード・連続ストアし、重みタイルを二重バッファ先読みする `128×128` タイルカーネルを使う（それ以外は直接読み込みのタイルカーネルへフォールバックする）。128 個の K 要素ごとに INT32 の積和へ入力スケールを掛け、出力回転までの K の分割と BF16 丸め位置は小さい行数の経路と共通である。
+Prefill の固定 EXL3 射影は 256 行以上で、K-major の trellis を N-major の INT8 タイルへ作業域内で展開する。出力次元が 128 の倍数かつ入力・重みが整列した形状では、入力行を LDS 経由で連続ロードし重みタイルを二重バッファ先読みするタイルカーネル（`128×128` または `64×128`）のエピローグへ FWHT-128・`svh` スケール・BF16/FP32 書き出しを直接融合し、中間の FP32 部分和と別カーネルの出力回転を省く（それ以外は直接読み込みのタイルカーネルと出力回転へフォールバックする）。128 個の K 要素ごとに INT32 の積和へ入力スケールを掛ける。K 分割ごとに格子幅を掛けて FP32 に丸め、分割順に加算した後で出力回転を行う。
 
 TP の eager 実行と rank 単位の連続 Graph では共有 FFN が別の stream で動く。共有 FFN の作業域で最も高い使用位置を記録し、その後ろを routed expert に割り当てる。合流するまで、線形射影の一時領域と出力の両方を保護する。
 
@@ -26,9 +28,9 @@ TP の eager 実行と rank 単位の連続 Graph では共有 FFN が別の str
 
 Prefill MoE の routed expert は最大 2048 入力行ずつ処理する。GPU で top-16 を expert 順に並べ、rank ごとのビットマスク、expert ごとの件数と開始位置を 64 ビット prefix scan で求める。入力タイルが 512 行以下なら同じ expert への経路を最大 64 件ずつ、それを超える場合は最大 96 件ずつまとめ、LDS ステージングと重み先読みで WMMA を実行する。gate と up の入力回転は前段で融合し、gate 出力回転の BF16 書き出し、up 出力回転＋SwiGLU（上限 10.0、BF16 丸め）＋down 入力回転・INT8 量子化、down 出力回転の BF16 書き出しを各 GEMM のエピローグへ融合することで中間の FP32 部分和バッファを省く。routed expert の融合経路は checkpoint で検証した 3・4 ビットの重みを扱い、入力回転後のスケールがゼロまたは非有限のグループはゼロに量子化する。`sum_prefill` / `add_prefill` は 16 バイト整列の固定幅 1536 の行を 8 BF16 要素（`uint4`）ずつ加算し、expert ID 順と加算ごとの BF16 丸め順序を維持する。expert 内の作業行と元の加算位置の対応を GPU に保持する。push と peer では宛先に経路を持つ行の latent と、その rank の選択情報だけを転送する。戻りは push では送信側が rank 0 の領域へ直接書き、peer では rank 0 が受信側の部分和を直接読んで加算する。host 転送には方向ごとの pinned buffer と event を使う。
 
-疎な層の Indexer は各 query の直前までに完了した 4-token グループから 511 個を選び、現在グループの causal な末尾を加える。位置 2047 までは全履歴を使う。位置 4096 以降の prefill では 16 ヘッドと 16 グループの BF16 内積を WMMA で求める。スコアの上位 16 ビットから 511 位を含む区間を決め、query と key の最大絶対値、head weight の絶対値和から求めた丸め誤差の余裕を両端に加える。この区間のスコアを scalar 経路と同じ順序で再計算してから、同点をグループ番号順に扱う radix 選択を行う。decode、verify と 6 行以下の入力は scalar 経路を使う。
+疎な層の Indexer は各 query の直前までに完了した 4-token グループから 511 個を選び、現在グループの causal な末尾を加える。位置 2047 までは全履歴を使う。位置 4096 以降の prefill では 16 ヘッドと 16 グループの BF16 内積を WMMA で求め、8 行以上のバッチでは 64 グループ分のキーを LDS に 1 度読み込んで最大 16 query 行で共有する。スコアの上位 16 ビットから 511 位を含む区間を決め、query と key の最大絶対値、head weight の絶対値和から求めた丸め誤差の余裕を両端に加える。この区間のスコアを scalar 経路と同じ順序で再計算してから、同点をグループ番号順に扱う radix 選択を行う。decode、verify と 6 行以下の入力は scalar 経路を使う。
 
-EP の prefill は最大 4096 行を受け付ける。attention の一時行列は最大 1024 query 行ずつ再利用し、疎な長文では 16 行ずつ処理する。疎な選択結果の領域は予約長と実行できるチャンク長の小さい方に合わせて作業域内に確保する。EP の作業域は rank 0 が 2 GiB、peer が 512 MiB である。TP は `tp_prefill_rows = 4096` まで受け付け、1 GiB の作業域内でチャンク処理する。
+EP の prefill は最大 4096 行を受け付ける。attention の一時行列は最大 1024 query 行ずつ再利用し、疎な長文では通常 64 行ずつ処理する。KV 展開をチャンク内で共有でき、各 rank の head 数が 16 以下なら、一度に最大 256 行を処理する。疎な選択結果の領域は予約長と実行できるチャンク長の小さい方に合わせて作業域内に確保する。EP の作業域は rank 0 が 2 GiB、peer が 512 MiB である。TP は `tp_prefill_rows = 4096` まで受け付け、1 GiB の作業域内でチャンク処理する。
 
 TP の生成とバッチセッションは rank 0 を呼び出し元のスレッドで実行する。他の rank が失敗すると collective と Graph capture の待ち合わせを中断し、全 rank の終了を待ってから呼び出し元に rank 番号とエラーの内容を通知する。
 
@@ -66,7 +68,7 @@ DFly2 の設定候補数 `K` は 2〜5（既定 4）、適応制御時の下限 
 
 TP=1（EP=1〜4）で `max_concurrent_requests=1..32`、TP=2（EP=1〜2）および TP=4（EP=1）で `max_concurrent_requests=1..16` を受け付け、`generate_batch`、`Hy4BatchSession`、および `batch_draft` を利用できる。物理 GPU 間の TP では Target・DFly2・Batch を rank ごとに capture する。各 collective の参加 rank はシステムスコープの release/acquire で再生世代を同期し、TP・EP 用の受信領域を交互に使う。連続 Graph を無効にした場合は collective 境界で Graph を分割し、peer の完了 event で連鎖再生する。
 
-`generate_batch` は TP=1 で 1〜32 件、TP>1 で 1〜16 件を受け付ける。prefill は入力ごとに実行し、decode では処理中のスロットと位置を GPU に渡す。通常の dense・sliding decode は各層で全行のスコア計算、正規化、値の集約を 1 つのカーネルで行い、KV と index を一括更新する。疎な attention の対象になる位置はスロットごとに処理する。
+`generate_batch` は TP=1 で 1〜32 件、TP>1 で 1〜16 件を受け付ける。prefill は入力ごとに実行し、decode では処理中のスロットと位置を GPU に渡す。通常の dense・sliding decode は各層で 8 wave 並列のスコア計算・wave 並列 Softmax・LDS タイル集約を 1 つのカーネルで行い、KV と index を一括更新する。疎な attention の対象になる位置はスロットごとに処理する。
 
 バッチ decode と verify で各 EP rank の GPU 計画は所有 expert、入力行、重み、元の加算順を保持する。複数行は expert ごとにまとめ、最大 16 行の `Hy4ExpertBatch` を全 rank で gfx1201 WMMA に渡す。部分和は各入力行の expert 順で計算し、rank 0 が rank 順に加算する。転送には通常経路と同じ方向別の peer 判定と 2 組の event を使用する。
 
