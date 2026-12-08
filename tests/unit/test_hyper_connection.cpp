@@ -30,6 +30,8 @@ std::vector<shelf::bf16_t> random_bf16(std::size_t count, std::mt19937& rng) {
 }  // namespace
 
 int main() {
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= 0) return 77;
     constexpr std::uint32_t kRows = 3;
     constexpr std::uint32_t kHc = 4;
     constexpr std::uint32_t kHidden = 128;
@@ -857,6 +859,657 @@ int main() {
         };
         run_mix_case(257u, 2048u, 0u, "hyper_mix vec8 M=257 h=2048");
         run_mix_case(19u, 255u, 3u, "hyper_mix unaligned M=19 h=255");
+    }
+
+    {
+        auto quantize_cpu_w32 = [](const std::vector<float>& src, std::uint32_t rows,
+                                   std::uint32_t cols, std::vector<std::uint8_t>& codes,
+                                   std::vector<shelf::fp16_t>& scales) {
+            const std::uint32_t ng = cols / 32u;
+            codes.resize(static_cast<std::size_t>(rows) * cols);
+            scales.resize(static_cast<std::size_t>(rows) * ng);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t g = 0u; g < ng; ++g) {
+                    float amax = 0.0f;
+                    for (std::uint32_t j = 0u; j < 32u; ++j) {
+                        amax = std::max(amax, std::fabs(src[static_cast<std::size_t>(r) * cols + g * 32u + j]));
+                    }
+                    const float sc_f = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                    const shelf::fp16_t sc_h = shelf::f32_to_fp16(sc_f);
+                    const float sc_q = shelf::fp16_to_f32(sc_h);
+                    scales[static_cast<std::size_t>(r) * ng + g] = sc_h;
+                    for (std::uint32_t j = 0u; j < 32u; ++j) {
+                        const float v = src[static_cast<std::size_t>(r) * cols + g * 32u + j] / sc_q;
+                        const int q = std::max(-127, std::min(127, static_cast<int>(std::nearbyintf(v))));
+                        codes[static_cast<std::size_t>(r) * cols + g * 32u + j] =
+                            static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                    }
+                }
+            }
+        };
+
+        auto quantize_act_cpu_g32 = [](const shelf::bf16_t* src, std::uint32_t rows,
+                                       std::uint32_t stride, std::uint32_t k,
+                                       std::vector<std::uint8_t>& codes,
+                                       std::vector<float>& scales) {
+            const std::uint32_t ng = k / 32u;
+            codes.resize(static_cast<std::size_t>(rows) * k);
+            scales.resize(static_cast<std::size_t>(rows) * ng);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t g = 0u; g < ng; ++g) {
+                    float amax = 0.0f;
+                    for (std::uint32_t j = 0u; j < 32u; ++j) {
+                        amax = std::max(
+                            amax,
+                            std::fabs(bf16_to_f32(
+                                src[static_cast<std::size_t>(r) * stride + g * 32u + j].data)));
+                    }
+                    const float sc = (amax > 0.0f && std::isfinite(amax)) ? (amax / 127.0f) : 1.0f;
+                    const float inv = (amax > 0.0f && std::isfinite(amax)) ? (127.0f / amax) : 0.0f;
+                    scales[static_cast<std::size_t>(r) * ng + g] = sc;
+                    for (std::uint32_t j = 0u; j < 32u; ++j) {
+                        const float v = bf16_to_f32(
+                            src[static_cast<std::size_t>(r) * stride + g * 32u + j].data);
+                        const int q = std::max(-127, std::min(127, static_cast<int>(std::nearbyintf(v * inv))));
+                        codes[static_cast<std::size_t>(r) * k + g * 32u + j] =
+                            static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                    }
+                }
+            }
+        };
+
+        auto run_up_mix_wide_w8a8 = [&](std::uint32_t rows, std::uint32_t hidden, std::uint32_t k,
+                                        std::uint32_t pad, std::uint32_t sigmoid_gate,
+                                        bool skewed, const char* label) {
+            constexpr std::uint32_t hc = 4u;
+            const std::uint32_t width = hc * hidden;
+            const std::uint32_t in_stride = k + pad;
+            const std::uint32_t norm_stride = width + pad;
+            const std::uint32_t out_stride = hidden + pad;
+            std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+            std::vector<float> w_f(static_cast<std::size_t>(width) * k);
+            for (float& x : w_f) x = dist(rng);
+            std::vector<std::uint8_t> h_codes;
+            std::vector<shelf::fp16_t> h_scales;
+            quantize_cpu_w32(w_f, width, k, h_codes, h_scales);
+
+            std::vector<shelf::bf16_t> h_in(static_cast<std::size_t>(rows) * in_stride);
+            std::vector<shelf::bf16_t> h_norm(static_cast<std::size_t>(rows) * norm_stride);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t j = 0u; j < in_stride; ++j) {
+                    float v = dist(rng);
+                    if (skewed && (j % 32u == 0u)) v *= 284.0f;
+                    h_in[static_cast<std::size_t>(r) * in_stride + j].data =
+                        shelf::f32_to_bf16_rne(v);
+                }
+            }
+            for (auto& v : h_norm) v.data = shelf::f32_to_bf16_rne(dist(rng));
+
+            std::vector<std::uint8_t> a_codes;
+            std::vector<float> a_scales;
+            quantize_act_cpu_g32(h_in.data(), rows, in_stride, k, a_codes, a_scales);
+
+            std::vector<float> want(static_cast<std::size_t>(rows) * hidden, 0.0f);
+            const std::uint32_t ng = k / 32u;
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t i = 0u; i < hidden; ++i) {
+                    float mix = 0.0f;
+                    for (std::uint32_t c = 0u; c < hc; ++c) {
+                        const std::size_t wrow = static_cast<std::size_t>(c) * hidden + i;
+                        float acc = 0.0f;
+                        for (std::uint32_t g = 0u; g < ng; ++g) {
+                            std::int32_t dot = 0;
+                            for (std::uint32_t j = 0u; j < 32u; ++j) {
+                                dot += static_cast<std::int32_t>(
+                                           static_cast<std::int8_t>(
+                                               a_codes[static_cast<std::size_t>(r) * k + g * 32u + j])) *
+                                       static_cast<std::int32_t>(
+                                           static_cast<std::int8_t>(
+                                               h_codes[wrow * k + g * 32u + j]));
+                            }
+                            const float ws = shelf::fp16_to_f32(h_scales[wrow * ng + g]);
+                            const float as = a_scales[static_cast<std::size_t>(r) * ng + g];
+                            acc = std::fmaf(static_cast<float>(dot), ws * as, acc);
+                        }
+                        const float g_bf = bf16_to_f32(shelf::f32_to_bf16_rne(acc));
+                        const float gate = sigmoid_gate != 0u
+                                               ? (1.0f / (1.0f + std::exp(-g_bf)))
+                                               : g_bf;
+                        const float nv = bf16_to_f32(
+                            h_norm[static_cast<std::size_t>(r) * norm_stride + wrow].data);
+                        mix = std::fmaf(gate, nv, mix);
+                    }
+                    want[static_cast<std::size_t>(r) * hidden + i] =
+                        bf16_to_f32(shelf::f32_to_bf16_rne(mix * 0.25f));
+                }
+            }
+
+            void *d_c = nullptr, *d_s = nullptr, *d_in = nullptr, *d_n = nullptr, *d_o = nullptr;
+            const std::size_t out_elems = static_cast<std::size_t>(rows) * out_stride;
+            bool ok = hipMalloc(&d_c, h_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_s, h_scales.size() * sizeof(shelf::fp16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_in, h_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_n, h_norm.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_o, out_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            if (ok) {
+                ok = hipMemcpy(d_c, h_codes.data(), h_codes.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_s, h_scales.data(), h_scales.size() * sizeof(shelf::fp16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_n, h_norm.data(), h_norm.size() * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemset(d_o, 0x5a, out_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+                shelf::kernel::HyperUpMixArgs args{};
+                args.up_weight = d_c;
+                args.up_scales = d_s;
+                args.up_is_int8_w32 = 1u;
+                args.input = d_in;
+                args.normed = d_n;
+                args.output = d_o;
+                args.rows = rows;
+                args.hc = hc;
+                args.hidden = hidden;
+                args.k = k;
+                args.input_stride = in_stride;
+                args.normed_stride = norm_stride;
+                args.output_stride = out_stride;
+                args.sigmoid_gate = sigmoid_gate;
+                auto bad_scales = args;
+                bad_scales.up_scales = nullptr;
+                context.check(!shelf::kernel::hyper_up_mix_wide_eligible(bad_scales),
+                              "w8a8 wide rejects null scales");
+                ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
+                ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
+                ok = ok && hipDeviceSynchronize() == hipSuccess;
+                std::vector<shelf::bf16_t> got(out_elems);
+                ok = ok && hipMemcpy(got.data(), d_o, out_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyDeviceToHost) == hipSuccess;
+                double err_sq = 0.0;
+                double ref_sq = 0.0;
+                bool has_nan = false;
+                for (std::uint32_t r = 0u; ok && r < rows; ++r) {
+                    for (std::uint32_t i = 0u; i < hidden; ++i) {
+                        const float gv =
+                            bf16_to_f32(got[static_cast<std::size_t>(r) * out_stride + i].data);
+                        if (std::isnan(gv) || std::isinf(gv)) has_nan = true;
+                        const double wv = want[static_cast<std::size_t>(r) * hidden + i];
+                        const double d = static_cast<double>(gv) - wv;
+                        err_sq += d * d;
+                        ref_sq += wv * wv;
+                    }
+                }
+                const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1e-12));
+                std::fprintf(stderr, "%s rel_L2=%g\n", label, rel_l2);
+                context.check(ok && !has_nan && rel_l2 < 1.0e-4, label);
+            } else {
+                context.check(false, label);
+            }
+            (void)hipFree(d_c);
+            (void)hipFree(d_s);
+            (void)hipFree(d_in);
+            (void)hipFree(d_n);
+            (void)hipFree(d_o);
+        };
+
+        run_up_mix_wide_w8a8(17u, 128u, 256u, 0u, 1u, false, "hyper_up_mix_wide_w8a8 M=17 h=128 k=256");
+        run_up_mix_wide_w8a8(64u, 256u, 256u, 8u, 1u, true, "hyper_up_mix_wide_w8a8 M=64 h=256 k=256 strided skew");
+        run_up_mix_wide_w8a8(65u, 128u, 320u, 0u, 1u, false, "hyper_up_mix_wide_w8a8 M=65 h=128 k=320");
+        run_up_mix_wide_w8a8(131u, 256u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=131 h=256 k=256 skew");
+        run_up_mix_wide_w8a8(257u, 256u, 96u, 16u, 0u, false, "hyper_up_mix_wide_w8a8 M=257 h=256 k=96 no-sig");
+        run_up_mix_wide_w8a8(64u, 2048u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=64 h=2048 k=256 qwen4");
+
+        auto run_apply_rmsnorm_quant = [&](std::uint32_t rows, std::uint32_t hidden,
+                                           std::uint32_t pad, const char* label) {
+            constexpr std::uint32_t hc = 4u;
+            const std::uint32_t width = hc * hidden;
+            const std::uint32_t ng = width / 32u;
+            const std::uint32_t r_stride = width + pad;
+            const std::uint32_t q_stride = width + pad;
+            const std::uint32_t s_stride = ng + (pad / 32u);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<shelf::bf16_t> h_raw(static_cast<std::size_t>(rows) * r_stride);
+            std::vector<shelf::bf16_t> h_y(static_cast<std::size_t>(rows) * hidden);
+            std::vector<shelf::bf16_t> h_inj(static_cast<std::size_t>(rows) * hc);
+            std::vector<shelf::bf16_t> h_w(width);
+            for (auto& v : h_raw) v.data = shelf::f32_to_bf16_rne(dist(rng));
+            for (auto& v : h_y) v.data = shelf::f32_to_bf16_rne(dist(rng));
+            for (auto& v : h_inj) v.data = shelf::f32_to_bf16_rne(dist(rng));
+            for (std::uint32_t i = 0u; i < width; ++i) {
+                float wv = dist(rng);
+                if ((i % 32u) == 0u) wv = 283.0f;
+                h_w[i].data = shelf::f32_to_bf16_rne(wv);
+            }
+
+            void *d_raw = nullptr, *d_y = nullptr, *d_inj = nullptr, *d_w = nullptr;
+            void *d_a0 = nullptr, *d_n0 = nullptr, *d_a1 = nullptr, *d_n1 = nullptr;
+            void *d_qc = nullptr, *d_qs = nullptr;
+            bool ok = hipMalloc(&d_raw, h_raw.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_y, h_y.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_inj, h_inj.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_w, h_w.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_a0, static_cast<std::size_t>(rows) * r_stride * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_n0, static_cast<std::size_t>(rows) * r_stride * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_a1, static_cast<std::size_t>(rows) * r_stride * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_n1, static_cast<std::size_t>(rows) * r_stride * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_qc, static_cast<std::size_t>(rows) * q_stride) == hipSuccess;
+            ok = ok && hipMalloc(&d_qs, static_cast<std::size_t>(rows) * s_stride * sizeof(float)) == hipSuccess;
+            if (ok) {
+                ok = hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_y, h_y.data(), h_y.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_inj, h_inj.data(), h_inj.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                shelf::kernel::HyperApplyRmsNormArgs args{};
+                args.raw = d_raw;
+                args.y = d_y;
+                args.injection = d_inj;
+                args.weight = d_w;
+                args.apply_output = d_a0;
+                args.norm_output = d_n0;
+                args.rows = rows;
+                args.hc = hc;
+                args.hidden = hidden;
+                args.raw_stride = r_stride;
+                args.y_stride = hidden;
+                args.injection_stride = hc;
+                args.apply_output_stride = r_stride;
+                args.norm_output_stride = r_stride;
+                args.eps = 1e-6f;
+                ok = ok && shelf::kernel::launch_hyper_apply_rmsnorm(args, nullptr) == hipSuccess;
+
+                auto qargs = args;
+                qargs.apply_output = d_a1;
+                qargs.norm_output = d_n1;
+                qargs.quant_codes = d_qc;
+                qargs.quant_scales = static_cast<float*>(d_qs);
+                qargs.quant_codes_stride = q_stride;
+                qargs.quant_scales_stride = s_stride;
+                ok = ok && shelf::kernel::launch_hyper_apply_rmsnorm(qargs, nullptr) == hipSuccess;
+                ok = ok && hipDeviceSynchronize() == hipSuccess;
+
+                std::vector<shelf::bf16_t> a0(static_cast<std::size_t>(rows) * r_stride);
+                std::vector<shelf::bf16_t> n0(static_cast<std::size_t>(rows) * r_stride);
+                std::vector<shelf::bf16_t> a1(static_cast<std::size_t>(rows) * r_stride);
+                std::vector<shelf::bf16_t> n1(static_cast<std::size_t>(rows) * r_stride);
+                std::vector<std::uint8_t> qc(static_cast<std::size_t>(rows) * q_stride);
+                std::vector<float> qs(static_cast<std::size_t>(rows) * s_stride);
+                ok = ok && hipMemcpy(a0.data(), d_a0, a0.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(n0.data(), d_n0, n0.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(a1.data(), d_a1, a1.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(n1.data(), d_n1, n1.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(qc.data(), d_qc, qc.size(), hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(qs.data(), d_qs, qs.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
+
+                std::size_t bf16_diffs = 0u;
+                for (std::uint32_t r = 0u; r < rows; ++r) {
+                    for (std::uint32_t i = 0u; i < width; ++i) {
+                        const std::size_t idx = static_cast<std::size_t>(r) * r_stride + i;
+                        if (a0[idx].data != a1[idx].data || n0[idx].data != n1[idx].data) ++bf16_diffs;
+                    }
+                }
+                std::vector<std::uint8_t> ref_c;
+                std::vector<float> ref_s;
+                quantize_act_cpu_g32(n0.data(), rows, r_stride, width, ref_c, ref_s);
+                double max_scale_rel = 0.0;
+                std::size_t code_bad = 0u;
+                for (std::uint32_t r = 0u; r < rows; ++r) {
+                    for (std::uint32_t g = 0u; g < ng; ++g) {
+                        const float got_s = qs[static_cast<std::size_t>(r) * s_stride + g];
+                        const float want_s = ref_s[static_cast<std::size_t>(r) * ng + g];
+                        max_scale_rel = std::max(
+                            max_scale_rel,
+                            static_cast<double>(std::fabs(got_s - want_s)) /
+                                std::max(static_cast<double>(std::fabs(want_s)), 1e-12));
+                    }
+                    for (std::uint32_t i = 0u; i < width; ++i) {
+                        const int gc = static_cast<int>(static_cast<std::int8_t>(
+                            qc[static_cast<std::size_t>(r) * q_stride + i]));
+                        const int wc = static_cast<int>(static_cast<std::int8_t>(
+                            ref_c[static_cast<std::size_t>(r) * width + i]));
+                        if (std::abs(gc - wc) > 1) ++code_bad;
+                    }
+                }
+                std::fprintf(stderr, "%s bf16_diffs=%zu code_bad=%zu max_scale_rel=%g\n",
+                             label, bf16_diffs, code_bad, max_scale_rel);
+                context.check(ok && bf16_diffs == 0u && code_bad == 0u && max_scale_rel < 1e-6, label);
+            } else {
+                context.check(false, label);
+            }
+            (void)hipFree(d_raw);
+            (void)hipFree(d_y);
+            (void)hipFree(d_inj);
+            (void)hipFree(d_w);
+            (void)hipFree(d_a0);
+            (void)hipFree(d_n0);
+            (void)hipFree(d_a1);
+            (void)hipFree(d_n1);
+            (void)hipFree(d_qc);
+            (void)hipFree(d_qs);
+        };
+
+        run_apply_rmsnorm_quant(1u, 32u, 0u, "hyper_apply_rmsnorm_quant M=1 h=32");
+        run_apply_rmsnorm_quant(17u, 96u, 0u, "hyper_apply_rmsnorm_quant M=17 h=96");
+        run_apply_rmsnorm_quant(33u, 2048u, 32u, "hyper_apply_rmsnorm_quant M=33 h=2048 strided");
+        run_apply_rmsnorm_quant(19u, 2560u, 0u, "hyper_apply_rmsnorm_quant M=19 h=2560");
+
+        auto run_w8a8_down_parity = [&](std::uint32_t rows, std::uint32_t n_out, std::uint32_t k_in,
+                                        std::uint32_t pad, bool out_bf16, const char* label) {
+            const std::uint32_t ng = k_in / 32u;
+            const std::uint32_t in_stride = k_in + pad;
+            const std::uint32_t out_stride = n_out + pad;
+            std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+            std::vector<float> w_f(static_cast<std::size_t>(n_out) * k_in);
+            for (float& x : w_f) x = dist(rng);
+            std::vector<std::uint8_t> w_codes;
+            std::vector<shelf::fp16_t> w_scales;
+            quantize_cpu_w32(w_f, n_out, k_in, w_codes, w_scales);
+
+            std::vector<shelf::bf16_t> h_in(static_cast<std::size_t>(rows) * in_stride);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t j = 0u; j < in_stride; ++j) {
+                    float v = dist(rng);
+                    if ((j % 32u) == 0u) v *= 284.0f;
+                    h_in[static_cast<std::size_t>(r) * in_stride + j].data =
+                        shelf::f32_to_bf16_rne(v);
+                }
+            }
+            std::vector<std::uint8_t> a_codes;
+            std::vector<float> a_scales;
+            quantize_act_cpu_g32(h_in.data(), rows, in_stride, k_in, a_codes, a_scales);
+
+            std::vector<float> want(static_cast<std::size_t>(rows) * n_out, 0.0f);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t o = 0u; o < n_out; ++o) {
+                    float acc = 0.0f;
+                    for (std::uint32_t g = 0u; g < ng; ++g) {
+                        std::int32_t dot = 0;
+                        for (std::uint32_t j = 0u; j < 32u; ++j) {
+                            dot += static_cast<std::int32_t>(
+                                       static_cast<std::int8_t>(
+                                           a_codes[static_cast<std::size_t>(r) * k_in + g * 32u + j])) *
+                                   static_cast<std::int32_t>(
+                                       static_cast<std::int8_t>(
+                                           w_codes[static_cast<std::size_t>(o) * k_in + g * 32u + j]));
+                        }
+                        const float ws = shelf::fp16_to_f32(w_scales[static_cast<std::size_t>(o) * ng + g]);
+                        const float as = a_scales[static_cast<std::size_t>(r) * ng + g];
+                        acc = std::fmaf(static_cast<float>(dot), ws * as, acc);
+                    }
+                    want[static_cast<std::size_t>(r) * n_out + o] =
+                        out_bf16 ? bf16_to_f32(shelf::f32_to_bf16_rne(acc)) : acc;
+                }
+            }
+
+            void *d_wc = nullptr, *d_ws = nullptr, *d_ac = nullptr, *d_as = nullptr;
+            void *d_in = nullptr, *d_out_pq = nullptr, *d_out_otf = nullptr;
+            const std::size_t elem_sz = out_bf16 ? sizeof(shelf::bf16_t) : sizeof(float);
+            const std::size_t out_bytes = static_cast<std::size_t>(rows) * out_stride * elem_sz;
+            bool ok = hipMalloc(&d_wc, w_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_ws, w_scales.size() * sizeof(shelf::fp16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ac, a_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_as, a_scales.size() * sizeof(float)) == hipSuccess;
+            ok = ok && hipMalloc(&d_in, h_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_out_pq, out_bytes) == hipSuccess;
+            ok = ok && hipMalloc(&d_out_otf, out_bytes) == hipSuccess;
+            if (ok) {
+                ok = hipMemcpy(d_wc, w_codes.data(), w_codes.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ws, w_scales.data(), w_scales.size() * sizeof(shelf::fp16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ac, a_codes.data(), a_codes.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_as, a_scales.data(), a_scales.size() * sizeof(float),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                const auto dtype = out_bf16 ? shelf::kernel::Int8W32GemmOutputDType::BF16
+                                            : shelf::kernel::Int8W32GemmOutputDType::F32;
+                ok = ok && shelf::kernel::launch_linear_int8_w32_w8a8_prequant(
+                               static_cast<const std::uint8_t*>(d_ac), k_in,
+                               static_cast<const float*>(d_as), ng,
+                               static_cast<const std::uint8_t*>(d_wc),
+                               static_cast<const shelf::fp16_t*>(d_ws),
+                               d_out_pq, out_stride, dtype, rows, n_out, k_in, nullptr) == hipSuccess;
+                if (out_bf16 && rows > 16u) {
+                    ok = ok && shelf::kernel::launch_linear_int8_w32(
+                                   static_cast<const shelf::bf16_t*>(d_in), in_stride,
+                                   static_cast<const std::uint8_t*>(d_wc),
+                                   static_cast<const shelf::fp16_t*>(d_ws),
+                                   d_out_otf, out_stride, dtype, rows, n_out, k_in, nullptr, true) == hipSuccess;
+                }
+                ok = ok && hipDeviceSynchronize() == hipSuccess;
+                double err_sq = 0.0, ref_sq = 0.0, otf_err_sq = 0.0;
+                if (out_bf16) {
+                    std::vector<shelf::bf16_t> got_pq(static_cast<std::size_t>(rows) * out_stride);
+                    std::vector<shelf::bf16_t> got_otf(static_cast<std::size_t>(rows) * out_stride);
+                    ok = ok && hipMemcpy(got_pq.data(), d_out_pq, out_bytes, hipMemcpyDeviceToHost) == hipSuccess;
+                    if (rows > 16u) {
+                        ok = ok && hipMemcpy(got_otf.data(), d_out_otf, out_bytes, hipMemcpyDeviceToHost) == hipSuccess;
+                    }
+                    for (std::uint32_t r = 0u; ok && r < rows; ++r) {
+                        for (std::uint32_t o = 0u; o < n_out; ++o) {
+                            const double wv = want[static_cast<std::size_t>(r) * n_out + o];
+                            const double pqv = bf16_to_f32(
+                                got_pq[static_cast<std::size_t>(r) * out_stride + o].data);
+                            err_sq += (pqv - wv) * (pqv - wv);
+                            ref_sq += wv * wv;
+                            if (rows > 16u) {
+                                const double otfv = bf16_to_f32(
+                                    got_otf[static_cast<std::size_t>(r) * out_stride + o].data);
+                                otf_err_sq += (otfv - wv) * (otfv - wv);
+                            }
+                        }
+                    }
+                } else {
+                    std::vector<float> got_pq(static_cast<std::size_t>(rows) * out_stride);
+                    ok = ok && hipMemcpy(got_pq.data(), d_out_pq, out_bytes, hipMemcpyDeviceToHost) == hipSuccess;
+                    for (std::uint32_t r = 0u; ok && r < rows; ++r) {
+                        for (std::uint32_t o = 0u; o < n_out; ++o) {
+                            const double wv = want[static_cast<std::size_t>(r) * n_out + o];
+                            const double pqv = got_pq[static_cast<std::size_t>(r) * out_stride + o];
+                            err_sq += (pqv - wv) * (pqv - wv);
+                            ref_sq += wv * wv;
+                        }
+                    }
+                }
+                const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1e-12));
+                const double otf_rel_l2 = std::sqrt(otf_err_sq / std::max(ref_sq, 1e-12));
+                std::fprintf(stderr, "%s pq_rel_L2=%g otf_rel_L2=%g\n", label, rel_l2, otf_rel_l2);
+                context.check(ok && rel_l2 < 1.0e-4 && otf_rel_l2 < 1.0e-4, label);
+            } else {
+                context.check(false, label);
+            }
+            (void)hipFree(d_wc);
+            (void)hipFree(d_ws);
+            (void)hipFree(d_ac);
+            (void)hipFree(d_as);
+            (void)hipFree(d_in);
+            (void)hipFree(d_out_pq);
+            (void)hipFree(d_out_otf);
+        };
+
+        run_w8a8_down_parity(1u, 129u, 96u, 0u, false, "hc_down_w8a8 M=1 N=129 K=96 F32");
+        run_w8a8_down_parity(17u, 256u, 8192u, 16u, true, "hc_down_w8a8 M=17 N=256 K=8192 strided");
+        run_w8a8_down_parity(33u, 129u, 320u, 8u, true, "hc_down_w8a8 M=33 N=129 K=320 strided");
+        run_w8a8_down_parity(64u, 256u, 8192u, 0u, false, "hc_down_w8a8 M=64 N=256 K=8192 F32");
+        run_w8a8_down_parity(529u, 256u, 512u, 0u, true, "hc_down_w8a8 M=529 N=256 K=512 tile32x128_k128");
+        run_w8a8_down_parity(2048u, 33u, 32u, 0u, true, "hc_down M=2048 N=33 K=32");
+        run_w8a8_down_parity(4096u, 33u, 96u, 0u, true, "hc_down M=4096 N=33 K=96");
+        run_w8a8_down_parity(529u, 256u, 160u, 0u, true, "hc_down_w8a8 M=529 N=256 K=160 tail_k128");
+        run_w8a8_down_parity(529u, 640u, 256u, 0u, true, "hc_down_w8a8 M=529 N=640 K=256 tile32x128");
+    }
+
+    {
+        auto run_pq_up_mix_parity = [&](std::uint32_t rows, std::uint32_t hidden, std::uint32_t k_in,
+                                        std::uint32_t pad, std::uint32_t sigmoid_gate,
+                                        float silu_scale, const char* label) {
+            constexpr std::uint32_t hc = 4u;
+            const std::uint32_t width = hc * hidden;
+            const std::uint32_t in_stride = k_in + pad;
+            const std::uint32_t norm_stride = width + pad;
+            const std::uint32_t out_stride = hidden + pad;
+            const std::uint32_t ng = k_in / 32u;
+
+            const auto h_w_bf16 = random_bf16(static_cast<std::size_t>(width) * k_in, rng);
+            const auto h_in = random_bf16(static_cast<std::size_t>(rows) * in_stride, rng);
+            const auto h_norm = random_bf16(static_cast<std::size_t>(rows) * norm_stride, rng);
+
+            std::vector<std::uint8_t> w_codes(static_cast<std::size_t>(width) * k_in);
+            std::vector<shelf::fp16_t> w_scales(static_cast<std::size_t>(width) * ng);
+            for (std::uint32_t o = 0u; o < width; ++o) {
+                for (std::uint32_t g = 0u; g < ng; ++g) {
+                    float amax = 0.0f;
+                    for (std::uint32_t t = 0u; t < 32u; ++t) {
+                        amax = std::max(
+                            amax, std::fabs(bf16_to_f32(
+                                      h_w_bf16[static_cast<std::size_t>(o) * k_in + g * 32u + t].data)));
+                    }
+                    const float sf = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                    const shelf::fp16_t s16 = shelf::f32_to_fp16(sf);
+                    w_scales[static_cast<std::size_t>(o) * ng + g] = s16;
+                    const float inv = 1.0f / shelf::fp16_to_f32(s16);
+                    for (std::uint32_t t = 0u; t < 32u; ++t) {
+                        const float v = bf16_to_f32(
+                            h_w_bf16[static_cast<std::size_t>(o) * k_in + g * 32u + t].data);
+                        const float q = std::max(-127.0f, std::min(127.0f, std::nearbyint(v * inv)));
+                        w_codes[static_cast<std::size_t>(o) * k_in + g * 32u + t] =
+                            static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                    }
+                }
+            }
+
+            std::vector<std::uint8_t> a_codes(static_cast<std::size_t>(rows) * k_in);
+            std::vector<float> a_scales(static_cast<std::size_t>(rows) * ng);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t g = 0u; g < ng; ++g) {
+                    float vals[32];
+                    float amax = 0.0f;
+                    for (std::uint32_t t = 0u; t < 32u; ++t) {
+                        const float x = bf16_to_f32(
+                            h_in[static_cast<std::size_t>(r) * in_stride + g * 32u + t].data) *
+                            silu_scale;
+                        const float y = x / (1.0f + std::exp(-x));
+                        const float yb = bf16_to_f32(shelf::f32_to_bf16_rne(y));
+                        vals[t] = yb;
+                        amax = std::max(amax, std::fabs(yb));
+                    }
+                    const float sf = amax > 0.0f ? (amax / 127.0f) : 1.0f;
+                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                    a_scales[static_cast<std::size_t>(r) * ng + g] = sf;
+                    for (std::uint32_t t = 0u; t < 32u; ++t) {
+                        const float q = std::max(-127.0f, std::min(127.0f, std::nearbyint(vals[t] * inv)));
+                        a_codes[static_cast<std::size_t>(r) * k_in + g * 32u + t] =
+                            static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                    }
+                }
+            }
+
+            std::vector<double> want(static_cast<std::size_t>(rows) * hidden, 0.0);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t i = 0u; i < hidden; ++i) {
+                    float total = 0.0f;
+                    for (std::uint32_t c = 0u; c < hc; ++c) {
+                        const std::uint32_t o = c * hidden + i;
+                        float dot = 0.0f;
+                        for (std::uint32_t g = 0u; g < ng; ++g) {
+                            std::int32_t idot = 0;
+                            for (std::uint32_t t = 0u; t < 32u; ++t) {
+                                const std::int32_t aq = static_cast<std::int8_t>(
+                                    a_codes[static_cast<std::size_t>(r) * k_in + g * 32u + t]);
+                                const std::int32_t wq = static_cast<std::int8_t>(
+                                    w_codes[static_cast<std::size_t>(o) * k_in + g * 32u + t]);
+                                idot += aq * wq;
+                            }
+                            const float ws = shelf::fp16_to_f32(
+                                w_scales[static_cast<std::size_t>(o) * ng + g]);
+                            const float as = a_scales[static_cast<std::size_t>(r) * ng + g];
+                            dot = std::fma(static_cast<float>(idot), ws * as, dot);
+                        }
+                        const float gd = bf16_to_f32(shelf::f32_to_bf16_rne(dot));
+                        const float gate =
+                            sigmoid_gate != 0u ? (1.0f / (1.0f + std::exp(-gd))) : gd;
+                        const float nv = bf16_to_f32(
+                            h_norm[static_cast<std::size_t>(r) * norm_stride + c * hidden + i].data);
+                        total = std::fma(gate, nv, total);
+                    }
+                    want[static_cast<std::size_t>(r) * hidden + i] =
+                        bf16_to_f32(shelf::f32_to_bf16_rne(total * 0.25f));
+                }
+            }
+
+            void *d_wc = nullptr, *d_ws = nullptr, *d_in = nullptr, *d_ac = nullptr,
+                 *d_as = nullptr, *d_norm = nullptr, *d_out = nullptr;
+            const std::size_t out_elems = static_cast<std::size_t>(rows) * out_stride;
+            bool ok = hipMalloc(&d_wc, w_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_ws, w_scales.size() * sizeof(shelf::fp16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_in, h_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ac, a_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_as, a_scales.size() * sizeof(float)) == hipSuccess;
+            ok = ok && hipMalloc(&d_norm, h_norm.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_out, out_elems * sizeof(shelf::bf16_t)) == hipSuccess;
+            if (ok) {
+                ok = hipMemcpy(d_wc, w_codes.data(), w_codes.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ws, w_scales.data(), w_scales.size() * sizeof(shelf::fp16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_norm, h_norm.data(), h_norm.size() * sizeof(shelf::bf16_t),
+                                     hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && shelf::kernel::launch_silu_scale_quant_int8_g32(
+                               static_cast<const shelf::bf16_t*>(d_in), in_stride,
+                               static_cast<std::uint8_t*>(d_ac), k_in,
+                               static_cast<float*>(d_as), ng, silu_scale, rows, k_in,
+                               nullptr) == hipSuccess;
+                shelf::kernel::HyperUpMixArgs args{};
+                args.up_weight = d_wc;
+                args.up_scales = d_ws;
+                args.up_is_int8_w32 = 1u;
+                args.input = d_ac;
+                args.act_scales = static_cast<const float*>(d_as);
+                args.act_scales_stride = ng;
+                args.act_is_int8_g32 = 1u;
+                args.normed = d_norm;
+                args.output = d_out;
+                args.rows = rows;
+                args.hc = hc;
+                args.hidden = hidden;
+                args.k = k_in;
+                args.input_stride = k_in;
+                args.normed_stride = norm_stride;
+                args.output_stride = out_stride;
+                args.sigmoid_gate = sigmoid_gate;
+                ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
+                ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
+                ok = ok && hipDeviceSynchronize() == hipSuccess;
+                std::vector<shelf::bf16_t> got(out_elems);
+                ok = ok && hipMemcpy(got.data(), d_out, out_elems * sizeof(shelf::bf16_t),
+                                     hipMemcpyDeviceToHost) == hipSuccess;
+                double err_sq = 0.0, ref_sq = 0.0;
+                for (std::uint32_t r = 0u; ok && r < rows; ++r) {
+                    for (std::uint32_t i = 0u; i < hidden; ++i) {
+                        const double gv = bf16_to_f32(
+                            got[static_cast<std::size_t>(r) * out_stride + i].data);
+                        const double wv = want[static_cast<std::size_t>(r) * hidden + i];
+                        err_sq += (gv - wv) * (gv - wv);
+                        ref_sq += wv * wv;
+                    }
+                }
+                const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1e-12));
+                std::fprintf(stderr, "%s rel_L2=%g\n", label, rel_l2);
+                context.check(ok && rel_l2 < 1.0e-4, label);
+            } else {
+                context.check(false, label);
+            }
+            (void)hipFree(d_wc);
+            (void)hipFree(d_ws);
+            (void)hipFree(d_in);
+            (void)hipFree(d_ac);
+            (void)hipFree(d_as);
+            (void)hipFree(d_norm);
+            (void)hipFree(d_out);
+        };
+
+        run_pq_up_mix_parity(33u, 128u, 96u, 8u, 1u, 0.25f, "silu_pq_up_mix M=33 h=128 k=96 strided");
+        run_pq_up_mix_parity(131u, 2048u, 256u, 0u, 1u, 0.25f, "silu_pq_up_mix M=131 h=2048 k=256");
+        run_pq_up_mix_parity(131u, 256u, 256u, 0u, 0u, 0.25f, "silu_pq_up_mix M=131 h=256 k=256 no-sigmoid");
     }
 
     std::fprintf(stderr, context.failed == 0 ? "PASS\n" : "FAILURES=%d\n", context.failed);

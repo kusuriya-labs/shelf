@@ -14,7 +14,26 @@ hipError_t launch_linear_int8_w32(
     const bf16_t* hidden, uint32_t hidden_row_stride,
     const uint8_t* weight_codes, const fp16_t* weight_scales,
     void* output, uint32_t output_row_stride, Int8W32GemmOutputDType output_dtype,
+    uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream, bool prefill_w8a8 = false);
+
+hipError_t launch_linear_int8_w32_w8a8_prequant(
+    const uint8_t* act_codes, uint32_t act_codes_row_stride,
+    const float* act_scales, uint32_t act_scales_row_stride,
+    const uint8_t* weight_codes, const fp16_t* weight_scales,
+    void* output, uint32_t output_row_stride, Int8W32GemmOutputDType output_dtype,
     uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream);
+
+hipError_t launch_quantize_bf16_to_int8_g32(
+    const bf16_t* src, uint32_t src_row_stride,
+    uint8_t* dst_codes, uint32_t dst_codes_row_stride,
+    float* dst_scales, uint32_t dst_scales_row_stride,
+    uint32_t rows, uint32_t k, hipStream_t stream);
+
+hipError_t launch_silu_scale_quant_int8_g32(
+    const bf16_t* src, uint32_t src_row_stride,
+    uint8_t* dst_codes, uint32_t dst_codes_row_stride,
+    float* dst_scales, uint32_t dst_scales_row_stride,
+    float scale_in, uint32_t rows, uint32_t k, hipStream_t stream);
 
 // Decode-shaped INT8 lm_head. Weights are row-major [vocab][k] signed codes with one
 // FP16 scale per 32-element block ([vocab][k/32]); the hidden rows are BF16 and the

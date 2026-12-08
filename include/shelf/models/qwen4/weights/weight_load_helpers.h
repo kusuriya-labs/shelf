@@ -9,6 +9,7 @@
 #include <shelf/weights/weight_loader.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace shelf {
@@ -50,17 +51,38 @@ inline Status load_qwen4_small(const quantization::bundle::QuantizedModelReader&
     return Status::make_ok();
 }
 
+inline bool qwen4_hc_keep_fp16() noexcept {
+    const char* env = std::getenv("SHELF_HC_KEEP_FP16");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+}
+
+inline Status load_qwen4_hc_matrix(const quantization::bundle::QuantizedModelReader& reader,
+                                   const std::string& name, bool is_main_model,
+                                   gpu::GpuArena& arena, hipStream_t stream,
+                                   const weights::WeightLoadOptions& options,
+                                   weights::MatrixWeight& out, const char* who) {
+    if (!is_main_model || qwen4_hc_keep_fp16()) {
+        return load_qwen4_matrix(reader, name, arena, stream, options, out, who);
+    }
+    weights::WeightLoadOptions hc_opts = options;
+    hc_opts.quantize_int8_w32 = true;
+    Status st = load_qwen4_matrix(reader, name, arena, stream, hc_opts, out, who);
+    if (st.ok()) out.prefill_w8a8 = out.encoding == weights::MatrixEncoding::Int8W32;
+    return st;
+}
+
 inline Status load_qwen4_hyper(const quantization::bundle::QuantizedModelReader& reader,
                                const std::string& prefix, gpu::GpuArena& arena,
                                hipStream_t stream,
                                const weights::WeightLoadOptions& options,
                                Qwen4HyperConnectionWeights& out, const char* who) {
+    const bool is_main_model = prefix.rfind("model.language_model.", 0) == 0;
     const std::vector<std::string> names = hyper_names(prefix);
-    Status st = load_qwen4_matrix(reader, names[0], arena, stream, options,
-                                  out.input_mix_down, who);
+    Status st = load_qwen4_hc_matrix(reader, names[0], is_main_model, arena, stream, options,
+                                     out.input_mix_down, who);
     if (!st.ok()) return st;
-    st = load_qwen4_matrix(reader, names[1], arena, stream, options, out.input_mix_up,
-                           who);
+    st = load_qwen4_hc_matrix(reader, names[1], is_main_model, arena, stream, options,
+                              out.input_mix_up, who);
     if (!st.ok()) return st;
     st = load_qwen4_matrix(reader, names[2], arena, stream, options, out.block_inject,
                            who);
@@ -73,11 +95,13 @@ inline Status load_qwen4_mixer(const quantization::bundle::QuantizedModelReader&
                                hipStream_t stream,
                                const weights::WeightLoadOptions& options,
                                Qwen4HyperConnectionWeights& out, const char* who) {
-    Status st = load_qwen4_matrix(reader, prefix + "input_mix_weight_down.weight", arena,
-                                  stream, options, out.input_mix_down, who);
+    const bool is_main_model = prefix.rfind("model.language_model.", 0) == 0;
+    Status st = load_qwen4_hc_matrix(reader, prefix + "input_mix_weight_down.weight",
+                                     is_main_model, arena, stream, options,
+                                     out.input_mix_down, who);
     if (!st.ok()) return st;
-    st = load_qwen4_matrix(reader, prefix + "input_mix_weight_up.weight", arena, stream,
-                           options, out.input_mix_up, who);
+    st = load_qwen4_hc_matrix(reader, prefix + "input_mix_weight_up.weight", is_main_model,
+                              arena, stream, options, out.input_mix_up, who);
     if (!st.ok()) return st;
     return load_qwen4_small(reader, prefix + "hc_norm.weight", arena, stream, options,
                             out.hc_norm, who);

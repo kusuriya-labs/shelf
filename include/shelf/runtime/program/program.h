@@ -58,6 +58,7 @@ struct WeightSlot {
     uint32_t output_col_total = 0;
     uint32_t vocab_offset = 0;
     bool vocab_sharded = false;
+    bool prefill_w8a8 = false;
     uint8_t exl3_layout_flags = kExl3LayoutNone;
     ValueDType payload_dtype = ValueDType::BF16;
     WeightPayloadView payload{};

@@ -228,6 +228,22 @@ __global__ __launch_bounds__(kUpMixThreads) void hyper_up_mix_rows_kernel(
 
 using short8_t = short __attribute__((ext_vector_type(8)));
 using float8_t = float __attribute__((ext_vector_type(8)));
+using i32x2_t = int32_t __attribute__((ext_vector_type(2)));
+using i32x8_t = int32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int8_t hc_i8_code(float v) {
+    const float rounded = rintf(v);
+    const float clamped = fminf(fmaxf(rounded, -127.0f), 127.0f);
+    return static_cast<int8_t>(static_cast<int32_t>(clamped));
+}
+
+__device__ __forceinline__ uint32_t hc_pack_i8x4(
+    float v0, float v1, float v2, float v3, float inv) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(hc_i8_code(v0 * inv))) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(hc_i8_code(v1 * inv))) << 8u) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(hc_i8_code(v2 * inv))) << 16u) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(hc_i8_code(v3 * inv))) << 24u);
+}
 
 template <uint32_t kHc, uint32_t kRowsTile>
 __global__ __launch_bounds__((kRowsTile / 16u) * 32u, 2) void hyper_up_mix_wide_kernel(
@@ -390,6 +406,466 @@ __global__ __launch_bounds__((kRowsTile / 16u) * 32u, 2) void hyper_up_mix_wide_
 #endif
 }
 
+template <uint32_t kHc, uint32_t kRowsTile>
+__global__ __launch_bounds__((kRowsTile / 16u) * 32u, 2) void hyper_up_mix_wide_w8a8_kernel(
+    HyperUpMixArgs args) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr uint32_t kCh = 16u;
+    constexpr uint32_t kNt = kHc * kCh;
+    constexpr uint32_t kKt = 32u;
+    constexpr uint32_t kPitch = 40u;
+    constexpr uint32_t kWaves = kRowsTile / 16u;
+    constexpr uint32_t kThreads = kWaves * 32u;
+    constexpr uint32_t kARS = kThreads >> 3u;
+    constexpr uint32_t kAR = kRowsTile / kARS;
+    constexpr uint32_t kNV = (kRowsTile * kHc * (kCh / 8u)) / kThreads;
+
+    static_assert(kWaves * 16u == kRowsTile);
+    static_assert(kRowsTile % kARS == 0u);
+    static_assert((kRowsTile * kHc * (kCh / 8u)) % kThreads == 0u);
+    static_assert(kThreads == 128u || kThreads == 256u);
+
+    union alignas(16) SharedBuf {
+        struct {
+            uint8_t sA[kRowsTile * kPitch];
+            uint8_t sB[kNt * kPitch];
+            float sAS[kRowsTile];
+            float sWS[kNt];
+        } gemm;
+        uint16_t norm[kRowsTile * kHc * kCh];
+    };
+    __shared__ SharedBuf smem;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t r0 = blockIdx.y * kRowsTile;
+    const uint32_t i0 = blockIdx.x * kCh;
+    if (r0 >= args.rows || i0 >= args.hidden) return;
+
+    const shelf::bf16_t* input_base = static_cast<const shelf::bf16_t*>(args.input);
+    const uint8_t* up_codes = static_cast<const uint8_t*>(args.up_weight);
+    const uint16_t* up_scales = static_cast<const uint16_t*>(args.up_scales);
+    const shelf::bf16_t* normed_base = static_cast<const shelf::bf16_t*>(args.normed);
+    shelf::bf16_t* out_base = static_cast<shelf::bf16_t*>(args.output);
+
+    const uint32_t lane_in_grp = tid & 7u;
+    const uint32_t tr_a = tid >> 3u;
+    const uint64_t num_groups = args.k >> 5u;
+
+    uint2 pa[kAR];
+    uint4 pb4 = make_uint4(0u, 0u, 0u, 0u);
+    uint2 pb2 = make_uint2(0u, 0u);
+    uint16_t ps = 0u;
+
+    auto fetch = [&](uint64_t k0) {
+        const uint64_t ka = k0 + lane_in_grp * 4u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < kAR; ++i) {
+            uint32_t r = r0 + tr_a + i * kARS;
+            if (r >= args.rows) r = args.rows - 1u;
+            pa[i] = *reinterpret_cast<const uint2*>(
+                input_base + static_cast<uint64_t>(r) * args.input_stride + ka);
+        }
+        if constexpr (kThreads == 128u) {
+            const uint32_t br = tid >> 1u;
+            const uint32_t bk = (tid & 1u) * 16u;
+            const uint64_t j = static_cast<uint64_t>(br >> 4u) * args.hidden + i0 + (br & 15u);
+            pb4 = *reinterpret_cast<const uint4*>(up_codes + j * args.k + k0 + bk);
+        } else {
+            const uint32_t br = tid >> 2u;
+            const uint32_t bk = (tid & 3u) * 8u;
+            const uint64_t j = static_cast<uint64_t>(br >> 4u) * args.hidden + i0 + (br & 15u);
+            pb2 = *reinterpret_cast<const uint2*>(up_codes + j * args.k + k0 + bk);
+        }
+        if (tid < kNt) {
+            const uint64_t j = static_cast<uint64_t>(tid >> 4u) * args.hidden + i0 + (tid & 15u);
+            ps = up_scales[j * num_groups + (k0 >> 5u)];
+        }
+    };
+
+    float8_t acc[kHc];
+    #pragma unroll
+    for (uint32_t c = 0u; c < kHc; ++c) {
+        acc[c] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const uint32_t lane_lo = lane & 15u;
+    const uint32_t k_half = lane >> 4u;
+    const uint32_t a_row = wave * 16u + lane_lo;
+    const uint32_t m_base = wave * 16u + k_half * 8u;
+
+    fetch(0u);
+    for (uint64_t k0 = 0u; k0 < args.k; k0 += kKt) {
+        if (k0 > 0u) __syncthreads();
+        #pragma unroll
+        for (uint32_t i = 0u; i < kAR; ++i) {
+            const uint32_t rl = tr_a + i * kARS;
+            const float v0 = __uint_as_float((pa[i].x & 0xFFFFu) << 16u);
+            const float v1 = __uint_as_float(pa[i].x & 0xFFFF0000u);
+            const float v2 = __uint_as_float((pa[i].y & 0xFFFFu) << 16u);
+            const float v3 = __uint_as_float(pa[i].y & 0xFFFF0000u);
+            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            amax = fmaxf(amax, __shfl_xor(amax, 1u, 8u));
+            amax = fmaxf(amax, __shfl_xor(amax, 2u, 8u));
+            amax = fmaxf(amax, __shfl_xor(amax, 4u, 8u));
+            const bool nz = (amax > 0.0f && isfinite(amax));
+            const float scale = nz ? (amax * (1.0f / 127.0f)) : 1.0f;
+            const float inv = nz ? __fdividef(127.0f, amax) : 0.0f;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.sA[rl * kPitch + lane_in_grp * 4u]) =
+                hc_pack_i8x4(v0, v1, v2, v3, inv);
+            if (lane_in_grp == 0u) smem.gemm.sAS[rl] = scale;
+        }
+        if constexpr (kThreads == 128u) {
+            const uint32_t br = tid >> 1u;
+            const uint32_t bk = (tid & 1u) * 16u;
+            *reinterpret_cast<uint2*>(&smem.gemm.sB[br * kPitch + bk]) =
+                make_uint2(pb4.x, pb4.y);
+            *reinterpret_cast<uint2*>(&smem.gemm.sB[br * kPitch + bk + 8u]) =
+                make_uint2(pb4.z, pb4.w);
+        } else {
+            const uint32_t br = tid >> 2u;
+            const uint32_t bk = (tid & 3u) * 8u;
+            *reinterpret_cast<uint2*>(&smem.gemm.sB[br * kPitch + bk]) = pb2;
+        }
+        if (tid < kNt) smem.gemm.sWS[tid] = __half2float(__ushort_as_half(ps));
+        __syncthreads();
+        if (k0 + kKt < args.k) fetch(k0 + kKt);
+
+        const uint2 av0 =
+            *reinterpret_cast<const uint2*>(&smem.gemm.sA[a_row * kPitch + k_half * 8u]);
+        const uint2 av1 =
+            *reinterpret_cast<const uint2*>(&smem.gemm.sA[a_row * kPitch + 16u + k_half * 8u]);
+        const i32x2_t af0{static_cast<int32_t>(av0.x), static_cast<int32_t>(av0.y)};
+        const i32x2_t af1{static_cast<int32_t>(av1.x), static_cast<int32_t>(av1.y)};
+        float as[8];
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) as[e] = smem.gemm.sAS[m_base + e];
+
+        #pragma unroll
+        for (uint32_t c = 0u; c < kHc; ++c) {
+            const uint32_t b_row = c * 16u + lane_lo;
+            const uint2 bv0 =
+                *reinterpret_cast<const uint2*>(&smem.gemm.sB[b_row * kPitch + k_half * 8u]);
+            const uint2 bv1 =
+                *reinterpret_cast<const uint2*>(&smem.gemm.sB[b_row * kPitch + 16u + k_half * 8u]);
+            const i32x2_t bf0{static_cast<int32_t>(bv0.x), static_cast<int32_t>(bv0.y)};
+            const i32x2_t bf1{static_cast<int32_t>(bv1.x), static_cast<int32_t>(bv1.y)};
+            i32x8_t step{0, 0, 0, 0, 0, 0, 0, 0};
+            step = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                true, af0, true, bf0, step, false);
+            step = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                true, af1, true, bf1, step, false);
+            const float ws = smem.gemm.sWS[b_row];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                acc[c][e] = __builtin_fmaf(static_cast<float>(step[e]), ws * as[e], acc[c][e]);
+            }
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < kNV; ++i) {
+        const uint32_t idx = tid + i * kThreads;
+        const uint32_t rl = idx / (kHc * 2u);
+        const uint32_t rem = idx % (kHc * 2u);
+        const uint32_t c = rem >> 1u;
+        const uint32_t i8 = (rem & 1u) * 8u;
+        const uint32_t r = r0 + rl;
+        uint4 nv = make_uint4(0u, 0u, 0u, 0u);
+        if (r < args.rows) {
+            nv = *reinterpret_cast<const uint4*>(
+                normed_base + static_cast<uint64_t>(r) * args.normed_stride +
+                static_cast<uint64_t>(c) * args.hidden + i0 + i8);
+        }
+        *reinterpret_cast<uint4*>(&smem.norm[(rl * kHc + c) * kCh + i8]) = nv;
+    }
+    __syncthreads();
+
+    const float inv_hc = 1.0f / static_cast<float>(kHc);
+    const uint32_t e0 = 8u * (lane >> 4u);
+    const uint32_t nn = lane & 15u;
+    uint16_t out_vals[8];
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t rl = wave * 16u + e0 + e;
+        float total = 0.0f;
+        #pragma unroll
+        for (uint32_t c = 0u; c < kHc; ++c) {
+            const float g = bf16_round_f32(acc[c][e]);
+            const float gate =
+                (args.sigmoid_gate != 0u) ? (1.0f / (1.0f + __expf(-g))) : g;
+            const float nv =
+                hc_bits_load(static_cast<uint32_t>(smem.norm[(rl * kHc + c) * kCh + nn]));
+            total = __fmaf_rn(gate, nv, total);
+        }
+        out_vals[e] = static_cast<uint16_t>(hc_bits_store(total * inv_hc));
+    }
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t rl = wave * 16u + e0 + e;
+        smem.norm[rl * kCh + nn] = out_vals[e];
+    }
+    __syncthreads();
+
+    const uint32_t out_rl = tid >> 1u;
+    const uint32_t out_i8 = (tid & 1u) * 8u;
+    const uint32_t out_r = r0 + out_rl;
+    if (out_r < args.rows) {
+        *reinterpret_cast<uint4*>(
+            out_base + static_cast<uint64_t>(out_r) * args.output_stride + i0 + out_i8) =
+            *reinterpret_cast<const uint4*>(&smem.norm[out_rl * kCh + out_i8]);
+    }
+#else
+    (void)args;
+#endif
+}
+
+template <uint32_t kHc, uint32_t kRowsTile, uint32_t kKt>
+__global__ __launch_bounds__((kRowsTile / 16u) * 32u, 2) void hyper_up_mix_wide_w8a8_pq_kernel(
+    HyperUpMixArgs args) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr uint32_t kCh = 16u;
+    constexpr uint32_t kNt = kHc * kCh;
+    constexpr uint32_t kGroups = kKt / 32u;
+    constexpr uint32_t kPitch = kKt + 8u;
+    constexpr uint32_t kWaves = kRowsTile / 16u;
+    constexpr uint32_t kThreads = kWaves * 32u;
+    constexpr uint32_t kChunks = kKt / 16u;
+    constexpr uint32_t kAIters = (kRowsTile * kChunks + kThreads - 1u) / kThreads;
+    constexpr uint32_t kBIters = (kNt * kChunks + kThreads - 1u) / kThreads;
+    constexpr uint32_t kASIters = (kRowsTile * kGroups + kThreads - 1u) / kThreads;
+    constexpr uint32_t kWSIters = (kNt * kGroups + kThreads - 1u) / kThreads;
+    constexpr uint32_t kNV = (kRowsTile * kHc * (kCh / 8u)) / kThreads;
+
+    static_assert(kWaves * 16u == kRowsTile);
+    static_assert((kRowsTile * kHc * (kCh / 8u)) % kThreads == 0u);
+
+    union alignas(16) SharedBuf {
+        struct {
+            uint8_t sA[kRowsTile * kPitch];
+            uint8_t sB[kNt * kPitch];
+            float sAS[kRowsTile * kGroups];
+            float sWS[kNt * kGroups];
+        } gemm;
+        uint16_t norm[kRowsTile * kHc * kCh];
+    };
+    __shared__ SharedBuf smem;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane16 = lane & 15u;
+    const uint32_t khalf = lane >> 4u;
+    const uint32_t r0 = blockIdx.y * kRowsTile;
+    const uint32_t i0 = blockIdx.x * kCh;
+    if (r0 >= args.rows || i0 >= args.hidden) return;
+
+    const uint8_t* act_codes = static_cast<const uint8_t*>(args.input);
+    const float* act_scales = args.act_scales;
+    const uint8_t* up_codes = static_cast<const uint8_t*>(args.up_weight);
+    const uint16_t* up_scales = static_cast<const uint16_t*>(args.up_scales);
+    const shelf::bf16_t* normed_base = static_cast<const shelf::bf16_t*>(args.normed);
+    shelf::bf16_t* out_base = static_cast<shelf::bf16_t*>(args.output);
+    const uint32_t total_groups = args.k >> 5u;
+
+    uint4 pa[kAIters];
+    uint4 pb[kBIters];
+    float psa[kASIters];
+    uint16_t psw[kWSIters];
+
+    auto fetch = [&](uint32_t k0) {
+        const uint32_t g0 = k0 >> 5u;
+        #pragma unroll
+        for (uint32_t i = 0u; i < kAIters; ++i) {
+            const uint32_t idx = tid + i * kThreads;
+            if (idx < kRowsTile * kChunks) {
+                const uint32_t rl = idx / kChunks;
+                const uint32_t kc = (idx % kChunks) * 16u;
+                uint32_t rg = r0 + rl;
+                if (rg >= args.rows) rg = args.rows - 1u;
+                pa[i] = (k0 + kc < args.k)
+                            ? *reinterpret_cast<const uint4*>(
+                                  act_codes + static_cast<uint64_t>(rg) * args.input_stride + k0 +
+                                  kc)
+                            : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < kBIters; ++i) {
+            const uint32_t idx = tid + i * kThreads;
+            if (idx < kNt * kChunks) {
+                const uint32_t nl = idx / kChunks;
+                const uint32_t kc = (idx % kChunks) * 16u;
+                const uint64_t j = static_cast<uint64_t>(nl >> 4u) * args.hidden + i0 + (nl & 15u);
+                pb[i] = (k0 + kc < args.k)
+                            ? *reinterpret_cast<const uint4*>(up_codes + j * args.k + k0 + kc)
+                            : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < kASIters; ++i) {
+            const uint32_t idx = tid + i * kThreads;
+            if (idx < kRowsTile * kGroups) {
+                uint32_t rg = r0 + (idx / kGroups);
+                if (rg >= args.rows) rg = args.rows - 1u;
+                const uint32_t gg = g0 + (idx % kGroups);
+                psa[i] = (gg < total_groups)
+                             ? act_scales[static_cast<uint64_t>(rg) * args.act_scales_stride + gg]
+                             : 0.0f;
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < kWSIters; ++i) {
+            const uint32_t idx = tid + i * kThreads;
+            if (idx < kNt * kGroups) {
+                const uint32_t nl = idx / kGroups;
+                const uint32_t gg = g0 + (idx % kGroups);
+                const uint64_t j = static_cast<uint64_t>(nl >> 4u) * args.hidden + i0 + (nl & 15u);
+                psw[i] = (gg < total_groups) ? up_scales[j * total_groups + gg] : 0u;
+            }
+        }
+    };
+
+    float8_t acc[kHc];
+    #pragma unroll
+    for (uint32_t c = 0u; c < kHc; ++c) {
+        acc[c] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const uint32_t a_row = wave * 16u + lane16;
+    const uint32_t m_base = wave * 16u + khalf * 8u;
+
+    fetch(0u);
+    for (uint32_t k0 = 0u; k0 < args.k; k0 += kKt) {
+        if (k0 > 0u) __syncthreads();
+        #pragma unroll
+        for (uint32_t i = 0u; i < kAIters; ++i) {
+            const uint32_t idx = tid + i * kThreads;
+            if (idx < kRowsTile * kChunks) {
+                uint8_t* dst = smem.gemm.sA + (idx / kChunks) * kPitch + (idx % kChunks) * 16u;
+                *reinterpret_cast<uint2*>(dst) = make_uint2(pa[i].x, pa[i].y);
+                *reinterpret_cast<uint2*>(dst + 8u) = make_uint2(pa[i].z, pa[i].w);
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < kBIters; ++i) {
+            const uint32_t idx = tid + i * kThreads;
+            if (idx < kNt * kChunks) {
+                uint8_t* dst = smem.gemm.sB + (idx / kChunks) * kPitch + (idx % kChunks) * 16u;
+                *reinterpret_cast<uint2*>(dst) = make_uint2(pb[i].x, pb[i].y);
+                *reinterpret_cast<uint2*>(dst + 8u) = make_uint2(pb[i].z, pb[i].w);
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < kASIters; ++i) {
+            const uint32_t idx = tid + i * kThreads;
+            if (idx < kRowsTile * kGroups) smem.gemm.sAS[idx] = psa[i];
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < kWSIters; ++i) {
+            const uint32_t idx = tid + i * kThreads;
+            if (idx < kNt * kGroups) smem.gemm.sWS[idx] = __half2float(__ushort_as_half(psw[i]));
+        }
+        __syncthreads();
+        if (k0 + kKt < args.k) fetch(k0 + kKt);
+
+        #pragma unroll
+        for (uint32_t g = 0u; g < kGroups; ++g) {
+            const uint32_t gk = g * 32u;
+            const uint2 av0 =
+                *reinterpret_cast<const uint2*>(smem.gemm.sA + a_row * kPitch + gk + khalf * 8u);
+            const uint2 av1 = *reinterpret_cast<const uint2*>(
+                smem.gemm.sA + a_row * kPitch + gk + 16u + khalf * 8u);
+            const i32x2_t af0{static_cast<int32_t>(av0.x), static_cast<int32_t>(av0.y)};
+            const i32x2_t af1{static_cast<int32_t>(av1.x), static_cast<int32_t>(av1.y)};
+            float as[8];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) as[e] = smem.gemm.sAS[(m_base + e) * kGroups + g];
+
+            #pragma unroll
+            for (uint32_t c = 0u; c < kHc; ++c) {
+                const uint32_t b_row = c * 16u + lane16;
+                const uint2 bv0 = *reinterpret_cast<const uint2*>(
+                    smem.gemm.sB + b_row * kPitch + gk + khalf * 8u);
+                const uint2 bv1 = *reinterpret_cast<const uint2*>(
+                    smem.gemm.sB + b_row * kPitch + gk + 16u + khalf * 8u);
+                const i32x2_t bf0{static_cast<int32_t>(bv0.x), static_cast<int32_t>(bv0.y)};
+                const i32x2_t bf1{static_cast<int32_t>(bv1.x), static_cast<int32_t>(bv1.y)};
+                i32x8_t step{0, 0, 0, 0, 0, 0, 0, 0};
+                step = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, af0, true, bf0, step, false);
+                step = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, af1, true, bf1, step, false);
+                const float ws = smem.gemm.sWS[b_row * kGroups + g];
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    acc[c][e] = __builtin_fmaf(static_cast<float>(step[e]), ws * as[e], acc[c][e]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < kNV; ++i) {
+        const uint32_t idx = tid + i * kThreads;
+        const uint32_t rl = idx / (kHc * 2u);
+        const uint32_t rem = idx % (kHc * 2u);
+        const uint32_t c = rem >> 1u;
+        const uint32_t i8 = (rem & 1u) * 8u;
+        const uint32_t r = r0 + rl;
+        uint4 nv = make_uint4(0u, 0u, 0u, 0u);
+        if (r < args.rows) {
+            nv = *reinterpret_cast<const uint4*>(
+                normed_base + static_cast<uint64_t>(r) * args.normed_stride +
+                static_cast<uint64_t>(c) * args.hidden + i0 + i8);
+        }
+        *reinterpret_cast<uint4*>(&smem.norm[(rl * kHc + c) * kCh + i8]) = nv;
+    }
+    __syncthreads();
+
+    const float inv_hc = 1.0f / static_cast<float>(kHc);
+    const uint32_t e0 = 8u * khalf;
+    uint16_t out_vals[8];
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t rl = wave * 16u + e0 + e;
+        float total = 0.0f;
+        #pragma unroll
+        for (uint32_t c = 0u; c < kHc; ++c) {
+            const float g = bf16_round_f32(acc[c][e]);
+            const float gate =
+                (args.sigmoid_gate != 0u) ? (1.0f / (1.0f + __expf(-g))) : g;
+            const float nv =
+                hc_bits_load(static_cast<uint32_t>(smem.norm[(rl * kHc + c) * kCh + lane16]));
+            total = __fmaf_rn(gate, nv, total);
+        }
+        out_vals[e] = static_cast<uint16_t>(hc_bits_store(total * inv_hc));
+    }
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t rl = wave * 16u + e0 + e;
+        smem.norm[rl * kCh + lane16] = out_vals[e];
+    }
+    __syncthreads();
+
+    const uint32_t out_rl = tid >> 1u;
+    const uint32_t out_i8 = (tid & 1u) * 8u;
+    const uint32_t out_r = r0 + out_rl;
+    if (out_r < args.rows) {
+        *reinterpret_cast<uint4*>(
+            out_base + static_cast<uint64_t>(out_r) * args.output_stride + i0 + out_i8) =
+            *reinterpret_cast<const uint4*>(&smem.norm[out_rl * kCh + out_i8]);
+    }
+#else
+    (void)args;
+#endif
+}
+
 __global__ __launch_bounds__(kBlock) void hyper_inject_kernel(HyperInjectArgs args) {
     const uint32_t row = blockIdx.x;
     const shelf::bf16_t* input = static_cast<const shelf::bf16_t*>(args.input) +
@@ -466,7 +942,7 @@ __device__ __forceinline__ detail::RmsF32x4 load_bf16_x4_scalar(const detail::bf
     return r;
 }
 
-template <uint32_t kBlockThreads>
+template <uint32_t kBlockThreads, bool kQuantInt8G32>
 __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
     HyperApplyRmsNormArgs args) {
     const uint32_t work = blockIdx.x;
@@ -486,6 +962,14 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
     detail::bf16* norm_ptr = reinterpret_cast<detail::bf16*>(args.norm_output) +
                              static_cast<size_t>(row) * args.norm_output_stride + g0;
     const detail::bf16* weight_ptr = reinterpret_cast<const detail::bf16*>(args.weight) + g0;
+    uint8_t* qcode_ptr = nullptr;
+    float* qscale_ptr = nullptr;
+    if constexpr (kQuantInt8G32) {
+        qcode_ptr = static_cast<uint8_t*>(args.quant_codes) +
+                    static_cast<size_t>(row) * args.quant_codes_stride + g0;
+        qscale_ptr = args.quant_scales +
+                     static_cast<size_t>(row) * args.quant_scales_stride + (g0 >> 5u);
+    }
 
     const bool raw_aligned = (reinterpret_cast<uintptr_t>(raw_ptr) & 7u) == 0u;
     const bool y_aligned = (reinterpret_cast<uintptr_t>(y_ptr) & 7u) == 0u;
@@ -603,13 +1087,44 @@ __global__ __launch_bounds__(kBlockThreads) void hyper_apply_rmsnorm_kernel(
             outv.x1 = (x.x1 * inv) * (1.0f + w.x1);
             outv.x2 = (x.x2 * inv) * (1.0f + w.x2);
             outv.x3 = (x.x3 * inv) * (1.0f + w.x3);
-            if (norm_aligned) {
-                detail::rms_store_bf16_x4(norm_ptr + base, outv);
+            if constexpr (kQuantInt8G32) {
+                alignas(8) detail::bf16 nb[4];
+                nb[0] = __float2bfloat16(outv.x0);
+                nb[1] = __float2bfloat16(outv.x1);
+                nb[2] = __float2bfloat16(outv.x2);
+                nb[3] = __float2bfloat16(outv.x3);
+                if (norm_aligned) {
+                    *reinterpret_cast<uint64_t*>(norm_ptr + base) =
+                        *reinterpret_cast<const uint64_t*>(nb);
+                } else {
+                    norm_ptr[base + 0u] = nb[0];
+                    norm_ptr[base + 1u] = nb[1];
+                    norm_ptr[base + 2u] = nb[2];
+                    norm_ptr[base + 3u] = nb[3];
+                }
+                const float q0 = __bfloat162float(nb[0]);
+                const float q1 = __bfloat162float(nb[1]);
+                const float q2 = __bfloat162float(nb[2]);
+                const float q3 = __bfloat162float(nb[3]);
+                float amax = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
+                amax = fmaxf(amax, __shfl_xor(amax, 1u, 8u));
+                amax = fmaxf(amax, __shfl_xor(amax, 2u, 8u));
+                amax = fmaxf(amax, __shfl_xor(amax, 4u, 8u));
+                const bool nz = (amax > 0.0f && isfinite(amax));
+                const float scale = nz ? (amax * (1.0f / 127.0f)) : 1.0f;
+                const float inv_s = nz ? __fdividef(127.0f, amax) : 0.0f;
+                *reinterpret_cast<uint32_t*>(qcode_ptr + base) =
+                    hc_pack_i8x4(q0, q1, q2, q3, inv_s);
+                if ((tid & 7u) == 0u) qscale_ptr[base >> 5u] = scale;
             } else {
-                norm_ptr[base + 0u] = __float2bfloat16(outv.x0);
-                norm_ptr[base + 1u] = __float2bfloat16(outv.x1);
-                norm_ptr[base + 2u] = __float2bfloat16(outv.x2);
-                norm_ptr[base + 3u] = __float2bfloat16(outv.x3);
+                if (norm_aligned) {
+                    detail::rms_store_bf16_x4(norm_ptr + base, outv);
+                } else {
+                    norm_ptr[base + 0u] = __float2bfloat16(outv.x0);
+                    norm_ptr[base + 1u] = __float2bfloat16(outv.x1);
+                    norm_ptr[base + 2u] = __float2bfloat16(outv.x2);
+                    norm_ptr[base + 3u] = __float2bfloat16(outv.x3);
+                }
             }
         } else {
             if (base + 0u < args.hidden) {
@@ -636,19 +1151,31 @@ bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept {
     if (args.input_stride < args.k ||
         args.normed_stride < static_cast<uint64_t>(args.hc) * args.hidden ||
         args.output_stride < args.hidden) return false;
-    if (args.up_is_int8_w32 != 0u) return false;
     if (args.hc != 4u) return false;
     if (args.rows <= 16u || args.hidden == 0u || args.k == 0u) return false;
-    if ((args.hidden & 15u) != 0u || (args.k & 15u) != 0u) return false;
-    if ((args.input_stride & 7u) != 0u || (args.normed_stride & 7u) != 0u ||
-        (args.output_stride & 7u) != 0u) {
-        return false;
-    }
+    if ((args.hidden & 15u) != 0u) return false;
+    if ((args.normed_stride & 7u) != 0u || (args.output_stride & 7u) != 0u) return false;
     if ((reinterpret_cast<uintptr_t>(args.up_weight) & 15u) != 0u ||
-        (reinterpret_cast<uintptr_t>(args.input) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(args.normed) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(args.output) & 15u) != 0u) {
         return false;
+    }
+    if (args.up_is_int8_w32 != 0u) {
+        if (args.up_scales == nullptr) return false;
+        if ((args.k & 31u) != 0u) return false;
+        if (args.act_is_int8_g32 != 0u) {
+            if (args.act_scales == nullptr || args.act_scales_stride < (args.k >> 5u)) return false;
+            if ((args.input_stride & 15u) != 0u) return false;
+            if ((reinterpret_cast<uintptr_t>(args.input) & 15u) != 0u) return false;
+        } else {
+            if ((args.input_stride & 3u) != 0u) return false;
+            if ((reinterpret_cast<uintptr_t>(args.input) & 7u) != 0u) return false;
+        }
+    } else {
+        if (args.act_is_int8_g32 != 0u) return false;
+        if ((args.k & 15u) != 0u) return false;
+        if ((args.input_stride & 7u) != 0u) return false;
+        if ((reinterpret_cast<uintptr_t>(args.input) & 15u) != 0u) return false;
     }
     return detail::device_supports_gfx12_wmma();
 }
@@ -670,23 +1197,56 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream) {
     if (is_int8_w32 && (args.up_scales == nullptr || (args.k % 32u) != 0u)) {
         return hipErrorInvalidValue;
     }
+    if (args.act_is_int8_g32 != 0u &&
+        (!is_int8_w32 || args.act_scales == nullptr || args.act_scales_stride < (args.k >> 5u))) {
+        return hipErrorInvalidValue;
+    }
     static const bool wide_enabled = [] {
         const char* e = std::getenv("SHELF_DISABLE_HYPER_UP_MIX_WIDE");
         return e == nullptr || e[0] == '\0' || e[0] == '0';
     }();
     if (wide_enabled && hyper_up_mix_wide_eligible(args)) {
         constexpr uint32_t kCh = 16u;
-        if (args.rows <= 64u) {
-            constexpr uint32_t kTile = 64u;
-            const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
-            hyper_up_mix_wide_kernel<4u, kTile><<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+        if (is_int8_w32 && args.act_is_int8_g32 != 0u) {
+            if (args.rows <= 64u) {
+                constexpr uint32_t kTile = 64u;
+                const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
+                hyper_up_mix_wide_w8a8_pq_kernel<4u, kTile, 64u>
+                    <<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            } else {
+                constexpr uint32_t kTile = 128u;
+                const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
+                hyper_up_mix_wide_w8a8_pq_kernel<4u, kTile, 64u>
+                    <<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            }
+        } else if (is_int8_w32) {
+            if (args.rows <= 64u) {
+                constexpr uint32_t kTile = 64u;
+                const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
+                hyper_up_mix_wide_w8a8_kernel<4u, kTile>
+                    <<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            } else {
+                constexpr uint32_t kTile = 128u;
+                const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
+                hyper_up_mix_wide_w8a8_kernel<4u, kTile>
+                    <<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            }
         } else {
-            constexpr uint32_t kTile = 128u;
-            const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
-            hyper_up_mix_wide_kernel<4u, kTile><<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            if (args.rows <= 64u) {
+                constexpr uint32_t kTile = 64u;
+                const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
+                hyper_up_mix_wide_kernel<4u, kTile>
+                    <<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            } else {
+                constexpr uint32_t kTile = 128u;
+                const dim3 grid(args.hidden / kCh, 1u + (args.rows - 1u) / kTile);
+                hyper_up_mix_wide_kernel<4u, kTile>
+                    <<<grid, (kTile / 16u) * 32u, 0, stream>>>(args);
+            }
         }
         return hipGetLastError();
     }
+    if (args.act_is_int8_g32 != 0u) return hipErrorNotSupported;
     static const bool rows_tile_enabled = [] {
         const char* e = std::getenv("SHELF_HYPER_UP_MIX_ROWS");
         return e == nullptr || e[0] == '\0' || e[0] != '0';
@@ -783,18 +1343,44 @@ hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStre
         args.norm_output_stride < width) {
         return hipErrorInvalidValue;
     }
+    const bool want_quant = (args.quant_codes != nullptr || args.quant_scales != nullptr);
+    if (want_quant) {
+        if (args.quant_codes == nullptr || args.quant_scales == nullptr) {
+            return hipErrorInvalidValue;
+        }
+        if ((args.hidden % 32u) != 0u) return hipErrorInvalidValue;
+        if (args.quant_codes_stride < width || args.quant_scales_stride < (width >> 5u)) {
+            return hipErrorInvalidValue;
+        }
+        if ((reinterpret_cast<uintptr_t>(args.quant_codes) & 3u) != 0u ||
+            (args.quant_codes_stride & 3u) != 0u) {
+            return hipErrorInvalidValue;
+        }
+    }
     const uint64_t grid64 = static_cast<uint64_t>(args.rows) * args.hc;
     if (grid64 > UINT32_MAX) return hipErrorInvalidValue;
     const uint32_t grid = static_cast<uint32_t>(grid64);
     const uint32_t chunks = args.hidden / 4u + (args.hidden % 4u != 0u);
-    if (chunks <= 32u) {
-        hyper_apply_rmsnorm_kernel<32u><<<grid, 32u, 0, stream>>>(args);
-    } else if (chunks <= 64u) {
-        hyper_apply_rmsnorm_kernel<64u><<<grid, 64u, 0, stream>>>(args);
-    } else if (chunks <= 128u) {
-        hyper_apply_rmsnorm_kernel<128u><<<grid, 128u, 0, stream>>>(args);
+    if (want_quant) {
+        if (chunks <= 32u) {
+            hyper_apply_rmsnorm_kernel<32u, true><<<grid, 32u, 0, stream>>>(args);
+        } else if (chunks <= 64u) {
+            hyper_apply_rmsnorm_kernel<64u, true><<<grid, 64u, 0, stream>>>(args);
+        } else if (chunks <= 128u) {
+            hyper_apply_rmsnorm_kernel<128u, true><<<grid, 128u, 0, stream>>>(args);
+        } else {
+            hyper_apply_rmsnorm_kernel<256u, true><<<grid, 256u, 0, stream>>>(args);
+        }
     } else {
-        hyper_apply_rmsnorm_kernel<256u><<<grid, 256u, 0, stream>>>(args);
+        if (chunks <= 32u) {
+            hyper_apply_rmsnorm_kernel<32u, false><<<grid, 32u, 0, stream>>>(args);
+        } else if (chunks <= 64u) {
+            hyper_apply_rmsnorm_kernel<64u, false><<<grid, 64u, 0, stream>>>(args);
+        } else if (chunks <= 128u) {
+            hyper_apply_rmsnorm_kernel<128u, false><<<grid, 128u, 0, stream>>>(args);
+        } else {
+            hyper_apply_rmsnorm_kernel<256u, false><<<grid, 256u, 0, stream>>>(args);
+        }
     }
     return hipGetLastError();
 }

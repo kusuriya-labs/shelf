@@ -11,6 +11,7 @@ RT::WeightSlot make_weight_slot(const W::MatrixWeight& w) {
     RT::WeightSlot s{};
     s.format = w.format();
     s.compute = w.compute_policy();
+    s.prefill_w8a8 = w.prefill_w8a8;
     s.residency = w.effective_residency();
     s.rows = w.rows;
     s.cols = w.cols;

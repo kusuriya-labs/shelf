@@ -85,6 +85,7 @@ inline constexpr MatrixEncoding to_matrix_encoding(quantization::WeightFormat fm
 
 struct MatrixWeight {
     quantization::QuantSpecId quant_spec = quantization::QuantSpecId::BF16_V1;
+    bool prefill_w8a8 = false;
     quantization::ComputeSpecId compute_spec = quantization::ComputeSpecId::BF16_F32_BF16;
     MatrixEncoding encoding = MatrixEncoding::Bf16;
     ResidencyKind residency = ResidencyKind::DeviceVram;

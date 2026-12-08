@@ -3,6 +3,8 @@
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/kernels/optimized/detail/device_arch.h>
+#include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 
@@ -404,14 +406,226 @@ void run_workspace_chain_test() {
     (void)hipFree(d_err);
 }
 
+void run_prefill_quant_down_fusion_test() {
+    if (!shelf::kernel::detail::device_supports_gfx12_wmma()) return;
+    constexpr uint32_t kHc = 4u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kWidth = kHc * kHidden;
+    constexpr uint32_t kDown = 256u;
+    constexpr uint32_t kBucketRows = 64u;
+    constexpr uint32_t kRows = 33u;
+
+    const auto h_raw = fill_bf16(static_cast<std::size_t>(kBucketRows) * kWidth, 111u);
+    const auto h_y = fill_bf16(static_cast<std::size_t>(kBucketRows) * kHidden, 222u);
+    const auto h_inj = fill_bf16(static_cast<std::size_t>(kBucketRows) * kHc, 333u);
+    const auto h_w = fill_bf16(kWidth, 444u);
+    const auto h_dw_bf16 = fill_bf16(static_cast<std::size_t>(kDown) * kWidth, 555u);
+
+    auto* d_raw = dalloc<shelf::bf16_t>(h_raw.size());
+    auto* d_y = dalloc<shelf::bf16_t>(h_y.size());
+    auto* d_inj = dalloc<shelf::bf16_t>(h_inj.size());
+    auto* d_w = dalloc<shelf::bf16_t>(h_w.size());
+    auto* d_dw_bf16 = dalloc<shelf::bf16_t>(h_dw_bf16.size());
+    auto* d_dw_codes = dalloc<uint8_t>(static_cast<std::size_t>(kDown) * kWidth);
+    auto* d_dw_scales = dalloc<shelf::fp16_t>(static_cast<std::size_t>(kDown) * (kWidth / 32u));
+    auto* d_apply = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kWidth);
+    auto* d_norm = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kWidth);
+    auto* d_down = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kDown);
+    auto* d_apply_ref = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kWidth);
+    auto* d_norm_ref = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kWidth);
+    auto* d_down_ref = dalloc<shelf::bf16_t>(static_cast<std::size_t>(kBucketRows) * kDown);
+    auto* d_err = dalloc<uint32_t>(1u);
+    const std::size_t scratch_bytes =
+        ((static_cast<std::size_t>(kBucketRows) * kWidth + 255u) & ~std::size_t(255u)) +
+        static_cast<std::size_t>(kBucketRows) * (kWidth / 32u) * sizeof(float);
+    auto* d_scratch = dalloc<uint8_t>(scratch_bytes);
+
+    check(hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "pf h2d raw");
+    check(hipMemcpy(d_y, h_y.data(), h_y.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "pf h2d y");
+    check(hipMemcpy(d_inj, h_inj.data(), h_inj.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "pf h2d inj");
+    check(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "pf h2d w");
+    check(hipMemcpy(d_dw_bf16, h_dw_bf16.data(), h_dw_bf16.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "pf h2d dw");
+    check(shelf::kernel::launch_quantize_bf16_to_int8_w32(
+              d_dw_bf16, kWidth, d_dw_codes, d_dw_scales, kDown, kWidth, nullptr) == hipSuccess,
+          "pf quantize dw");
+    check(hipDeviceSynchronize() == hipSuccess, "pf quantize sync");
+
+    rt::WeightSlot wslot{};
+    wslot.prefill_w8a8 = true;
+    wslot.rows = kDown;
+    wslot.cols = kWidth;
+    wslot.k_padded = kWidth;
+    wslot.format = shelf::quantization::WeightFormat::Int8W32;
+    wslot.payload.block.codes = d_dw_codes;
+    wslot.payload.block.scales = d_dw_scales;
+    wslot.payload.block.codes_row_stride_bytes = kWidth;
+    wslot.payload.block.scale_row_stride_bytes = (kWidth / 32u) * 2u;
+
+    rt::PrimitiveGraph g;
+    g.grouped_row_shape = rt::GroupedRowShape{0u, 0u};
+    const rt::ValueId raw = g.alloc_value(kWidth);
+    const rt::ValueId y_in = g.alloc_value(kHidden);
+    const rt::ValueId inj = g.alloc_value(kHc);
+    g.external_inputs = {raw, y_in, inj};
+
+    const rt::ValueId applied = g.alloc_value(kWidth);
+    {
+        rt::HyperApplyNode n;
+        n.shape = rt::RowwiseShapeKey{kWidth};
+        n.hc = kHc;
+        n.hidden = kHidden;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {raw, y_in, inj};
+        node.outputs = {applied};
+    }
+    const rt::ValueId normed = g.alloc_value(kWidth);
+    {
+        rt::RmsNormNode n;
+        n.shape = rt::RowwiseShapeKey{kWidth};
+        n.eps = 1e-6f;
+        n.group_size = kHidden;
+        n.parameter_index = 0u;
+        n.weight_mode = rt::RmsNormWeightMode::ONE_PLUS;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {applied};
+        node.outputs = {normed};
+    }
+    const rt::ValueId down = g.alloc_value(kDown);
+    {
+        rt::LinearNode n;
+        n.shape = rt::MatrixwiseShapeKey{kDown, kWidth};
+        n.weight_index = 0u;
+        n.out_dtype = rt::ValueDType::BF16;
+        auto& node = g.add_node(rt::PrimitiveNode{n});
+        node.inputs = {normed};
+        node.outputs = {down};
+    }
+    g.external_outputs = {applied, normed, down};
+
+    const rt::WeightTableView view{&wslot, 1u};
+    auto built = rt::build_program(g, view, rt::RowBucket::R64,
+                                   rt::ExecutionClass::PREFILL,
+                                   rt::ProgramBuildOptions{});
+    check(built.ok(), "pf build_program");
+    if (!built.ok()) return;
+    const rt::Program program = built.release();
+    auto* d_ws = dalloc<uint8_t>(program.workspace.total_bytes > 0u ? program.workspace.total_bytes : 256u);
+
+    rt::StaticParameterSlot param_slot{};
+    param_slot.device_ptr = d_w;
+    param_slot.elements = kWidth;
+    param_slot.dtype = rt::ValueDType::BF16;
+    rt::StaticParameterSlot* d_params = nullptr;
+    check(hipMalloc(&d_params, sizeof(param_slot)) == hipSuccess, "pf malloc params");
+    check(hipMemcpy(d_params, &param_slot, sizeof(param_slot), hipMemcpyHostToDevice) == hipSuccess, "pf h2d params");
+
+    hipStream_t stream = nullptr;
+    check(hipStreamCreate(&stream) == hipSuccess, "pf stream create");
+
+    const void* inputs[3] = {d_raw, d_y, d_inj};
+    void* outputs_fused[3] = {d_apply, d_norm, d_down};
+    ex::HostExecutionContext ctx{};
+    ctx.weights = &wslot;
+    ctx.weight_count = 1u;
+    ctx.host_parameters = &param_slot;
+    ctx.parameters = d_params;
+    ctx.host_parameter_count = 1u;
+    ctx.parameter_count = 1u;
+    ctx.workspace = d_ws;
+    ctx.workspace_bytes = program.workspace.total_bytes;
+    ctx.exl3_accum = d_scratch;
+    ctx.exl3_accum_bytes = scratch_bytes;
+    ctx.error_word = d_err;
+    ctx.actual_rows = kRows;
+    ctx.bucket_m = kBucketRows;
+    ctx.external_inputs = inputs;
+    ctx.external_input_count = 3u;
+    ctx.external_outputs = outputs_fused;
+    ctx.external_output_count = 3u;
+
+    ex::perf_stats_reset();
+    check(ex::execute_program(program, ctx, stream).ok(), "pf fused exec");
+    check(hipStreamSynchronize(stream) == hipSuccess, "pf fused sync");
+    const uint64_t fused_launches = ex::perf_stats_instance().physical_kernel_launches;
+    check(fused_launches == 2u, "pf 3-op hyper_apply+rmsnorm+hc_down uses 2 launches");
+
+    auto ref_ctx = ctx;
+    void* outputs_ref[3] = {d_apply_ref, d_norm_ref, d_down_ref};
+    ref_ctx.external_outputs = outputs_ref;
+    ref_ctx.exl3_accum = nullptr;
+    ref_ctx.exl3_accum_bytes = 0u;
+    check(ex::execute_program(program, ref_ctx, stream).ok(), "pf fallback exec");
+    check(hipStreamSynchronize(stream) == hipSuccess, "pf fallback sync");
+
+    const std::size_t w_elems = static_cast<std::size_t>(kRows) * kWidth;
+    const std::size_t d_elems = static_cast<std::size_t>(kRows) * kDown;
+    std::vector<shelf::bf16_t> ga(w_elems), wa(w_elems), gn(w_elems), wn(w_elems);
+    std::vector<shelf::bf16_t> gd(d_elems), wd(d_elems);
+    check(hipMemcpy(ga.data(), d_apply, w_elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "pf d2h a");
+    check(hipMemcpy(wa.data(), d_apply_ref, w_elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "pf d2h wa");
+    check(hipMemcpy(gn.data(), d_norm, w_elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "pf d2h n");
+    check(hipMemcpy(wn.data(), d_norm_ref, w_elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "pf d2h wn");
+    check(hipMemcpy(gd.data(), d_down, d_elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "pf d2h d");
+    check(hipMemcpy(wd.data(), d_down_ref, d_elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "pf d2h wd");
+    std::size_t diff_an = 0u, diff_d = 0u;
+    for (std::size_t i = 0; i < w_elems; ++i) {
+        if (ga[i].data != wa[i].data || gn[i].data != wn[i].data) ++diff_an;
+    }
+    for (std::size_t i = 0; i < d_elems; ++i) {
+        if (gd[i].data != wd[i].data) ++diff_d;
+    }
+    check(diff_an == 0u && diff_d == 0u, "pf fused quant+prequant bit-exact with on-the-fly w8a8");
+
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    check(hipMemset(d_down, 0, d_elems * sizeof(shelf::bf16_t)) == hipSuccess, "pf clear graph down");
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess, "pf graph begin");
+    check(ex::execute_program(program, ctx, stream).ok(), "pf graph capture");
+    check(hipStreamEndCapture(stream, &graph) == hipSuccess, "pf graph end");
+    check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess, "pf graph instantiate");
+    check(hipGraphLaunch(exec, stream) == hipSuccess, "pf graph launch");
+    check(hipStreamSynchronize(stream) == hipSuccess, "pf graph sync");
+    std::vector<shelf::bf16_t> gdg(d_elems);
+    check(hipMemcpy(gdg.data(), d_down, d_elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess, "pf d2h graph d");
+    std::size_t gdiff = 0u;
+    for (std::size_t i = 0; i < d_elems; ++i) {
+        if (gdg[i].data != wd[i].data) ++gdiff;
+    }
+    check(gdiff == 0u, "pf fused hip graph replay bit-exact");
+    (void)hipGraphExecDestroy(exec);
+    (void)hipGraphDestroy(graph);
+
+    (void)hipStreamDestroy(stream);
+    (void)hipFree(d_params);
+    (void)hipFree(d_ws);
+    (void)hipFree(d_scratch);
+    (void)hipFree(d_raw);
+    (void)hipFree(d_y);
+    (void)hipFree(d_inj);
+    (void)hipFree(d_w);
+    (void)hipFree(d_dw_bf16);
+    (void)hipFree(d_dw_codes);
+    (void)hipFree(d_dw_scales);
+    (void)hipFree(d_apply);
+    (void)hipFree(d_norm);
+    (void)hipFree(d_down);
+    (void)hipFree(d_apply_ref);
+    (void)hipFree(d_norm_ref);
+    (void)hipFree(d_down_ref);
+    (void)hipFree(d_err);
+}
+
 }  // namespace
 
 int main() {
+    int device_count = 0;
+    if (hipGetDeviceCount(&device_count) != hipSuccess || device_count <= 0) return 77;
     setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
     run_program_and_compare(false, 1u, "direct program fusion r1");
     run_program_and_compare(false, 4u, "direct program fusion r4");
     run_program_and_compare(true, 4u, "alias-safe fallback r4");
     run_workspace_chain_test();
+    run_prefill_quant_down_fusion_test();
     std::printf("%s (failures=%d)\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
 }

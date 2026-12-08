@@ -39,6 +39,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_INKLING2_SPEC` | `0` | Inkling `bench` (`tg --mode greedy`) | `1` で同梱 DSpark ドラフタによる 8 行 verify 投機デコードを実行する（`SHELF_INKLING2_FEATURES=device` 必須・BF16 語彙射影ターゲットのみ対応） |
 | `SHELF_INKLING2_TRACE_FILE` | 未設定 | Inkling `bench` (`tg --mode greedy`) | `SHELF_INKLING2_FEATURES=1` 時に特徴量軌跡（`PSFEAT01`）を書き出すファイルパス |
 | `SHELF_KV_POOL_PAGES` | 未設定（自動計算） | compute | 物理 KV pool のページ数を明示指定する（PP 等で全 stage のページ数を揃える用途） |
+| `SHELF_HC_KEEP_FP16` | `0` | Qwen4 compute / server / bench | `1` で本体の HyperConnection に従来のロード形式と演算を使う。未量子化の行列は BF16 のまま保持し、事前量子化済みの行列は BF16 活性化で計算する |
 | `SHELF_LM_HEAD_INT8` | `1` | compute / bench / runtime | `1` で BF16 の `lm_head` をロード時に INT8 W32 へ量子化する（`--lm-head-int8` と同等） |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式（`--tp-transport` と同等）。`host` は全方向でホスト転送、`auto` と `p2p` は検査を通った方向で peer 転送を使う |
 | `SHELF_TP_ARGMAX` | `1` | compute / server / bench | `1`（既定）で、全出力が制約なしの greedy サンプリングであり、最終語彙投影を TP または EP 軸で語彙分割した場合に、各行の最大値とトークン ID を交換する（`0` で無効化） |

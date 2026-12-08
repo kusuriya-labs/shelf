@@ -4,6 +4,8 @@
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/optimized/detail/device_arch.h>
+#include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/kernels/optimized/mean_streams.h>
 
 #include <cstdlib>
@@ -36,6 +38,14 @@ bool bf16_spans_disjoint(const void* a, uint32_t a_stride, uint32_t a_features,
     const uint64_t bb =
         (static_cast<uint64_t>(rows - 1u) * b_stride + b_features) * sizeof(uint16_t);
     return pa + ba <= pb || pb + bb <= pa;
+}
+
+bool byte_spans_disjoint(const void* a, uint64_t a_bytes,
+                         const void* b, uint64_t b_bytes) noexcept {
+    if (a == nullptr || b == nullptr || a_bytes == 0u || b_bytes == 0u) return true;
+    const uint64_t pa = reinterpret_cast<uintptr_t>(a);
+    const uint64_t pb = reinterpret_cast<uintptr_t>(b);
+    return pa + a_bytes <= pb || pb + b_bytes <= pa;
 }
 
 }  // namespace
@@ -345,6 +355,109 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
     args.apply_output_stride = apply_out.row_stride;
     args.norm_output_stride = norm.output_row_stride;
     args.eps = norm.eps;
+
+    if (dispatch_index + 2u < dispatch_end && rows > 16u && (hidden % 32u) == 0u &&
+        (width % 32u) == 0u && ::shelf::kernel::detail::device_supports_gfx12_wmma()) {
+        const auto& b2 = program.dispatches[dispatch_index + 2u];
+        const bool tp_ok = !ctx.tp_peer_armed ||
+                           (ctx.tp_peer_value != b0.output_slots[0] &&
+                            ctx.tp_peer_value != b1.output_slots[0] &&
+                            ctx.tp_peer_value != b2.output_slots[0]);
+        if (tp_ok && b2.kernel_id == ::shelf::runtime::KernelId::LINEAR_INT8_W32 &&
+            b2.input_count == 1u && b2.output_count == 1u &&
+            b2.input_slots[0] == b1.output_slots[0] &&
+            b2.weight_index < ctx.weight_count && ctx.weights != nullptr) {
+            const auto& e = ctx.weights[b2.weight_index];
+            if (e.prefill_w8a8 && e.format == ::shelf::quantization::WeightFormat::Int8W32 &&
+                e.payload.block.codes != nullptr && e.payload.block.scales != nullptr &&
+                e.rows > 0u && e.cols == width && e.k_padded == width &&
+                (reinterpret_cast<uintptr_t>(e.payload.block.codes) & 15u) == 0u) {
+                auto down_res = resolve_host_value(program, ValueId{b2.output_slots[0]}, ctx);
+                if (!down_res.ok()) return down_res.status();
+                const HostResolvedValue& down_out = down_res.value();
+                if (down_out.ptr != nullptr && down_out.dtype == ValueDType::BF16 &&
+                    down_out.row_domain == apply_out.row_domain &&
+                    down_out.feature_count >= e.rows &&
+                    down_out.row_stride >= down_out.feature_count &&
+                    static_cast<uint64_t>(e.output_col_offset) + e.rows <=
+                        down_out.feature_count) {
+                    const uint64_t codes_bytes =
+                        (static_cast<uint64_t>(rows) * width + 255ull) & ~255ull;
+                    const uint64_t scales_bytes =
+                        static_cast<uint64_t>(rows) * (width >> 5u) * sizeof(float);
+                    const uint64_t total_scratch = codes_bytes + scales_bytes;
+                    const uint64_t raw_bytes =
+                        (static_cast<uint64_t>(rows - 1u) * raw.row_stride + width) * 2ull;
+                    const uint64_t y_bytes =
+                        (static_cast<uint64_t>(rows - 1u) * y.row_stride + hidden) * 2ull;
+                    const uint64_t inj_bytes =
+                        (static_cast<uint64_t>(rows - 1u) * injection.row_stride + hc) * 2ull;
+                    const uint64_t apply_bytes =
+                        (static_cast<uint64_t>(rows - 1u) * apply_out.row_stride + width) * 2ull;
+                    const uint64_t norm_bytes =
+                        (static_cast<uint64_t>(rows - 1u) * norm.output_row_stride + width) * 2ull;
+                    const uint64_t down_bytes =
+                        (static_cast<uint64_t>(rows - 1u) * down_out.row_stride +
+                         down_out.feature_count) *
+                        2ull;
+
+                    uint8_t* scratch = nullptr;
+                    const void* cands[3] = {ctx.exl3_accum, ctx.exl3_dense, ctx.exl3_xrot};
+                    const uint64_t caps[3] = {ctx.exl3_accum_bytes, ctx.exl3_dense_bytes,
+                                              static_cast<uint64_t>(ctx.exl3_xrot_bytes)};
+                    for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                        if (cands[ci] == nullptr || caps[ci] < total_scratch) continue;
+                        if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
+                        if (byte_spans_disjoint(cands[ci], total_scratch, raw.ptr, raw_bytes) &&
+                            byte_spans_disjoint(cands[ci], total_scratch, y.ptr, y_bytes) &&
+                            byte_spans_disjoint(cands[ci], total_scratch, injection.ptr,
+                                                inj_bytes) &&
+                            byte_spans_disjoint(cands[ci], total_scratch, apply_out.ptr,
+                                                apply_bytes) &&
+                            byte_spans_disjoint(cands[ci], total_scratch, norm_ptr, norm_bytes) &&
+                            byte_spans_disjoint(cands[ci], total_scratch, down_out.ptr,
+                                                down_bytes)) {
+                            scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
+                            break;
+                        }
+                    }
+
+                    if (scratch != nullptr &&
+                        byte_spans_disjoint(down_out.ptr, down_bytes, apply_out.ptr, apply_bytes) &&
+                        byte_spans_disjoint(down_out.ptr, down_bytes, norm_ptr, norm_bytes)) {
+                        args.quant_codes = scratch;
+                        args.quant_scales = reinterpret_cast<float*>(scratch + codes_bytes);
+                        args.quant_codes_stride = width;
+                        args.quant_scales_stride = width >> 5u;
+                        const hipError_t herr =
+                            ::shelf::kernel::launch_hyper_apply_rmsnorm(args, stream);
+                        if (herr != hipSuccess) {
+                            return Status::hip_error("hyper apply+rmsnorm+quant launch",
+                                                     hipGetErrorString(herr), __FILE__, __LINE__);
+                        }
+                        void* down_ptr =
+                            static_cast<uint8_t*>(down_out.ptr) +
+                            static_cast<std::size_t>(e.output_col_offset) * sizeof(::shelf::bf16_t);
+                        const hipError_t derr =
+                            ::shelf::kernel::launch_linear_int8_w32_w8a8_prequant(
+                                scratch, width, args.quant_scales, width >> 5u,
+                                static_cast<const uint8_t*>(e.payload.block.codes),
+                                static_cast<const ::shelf::fp16_t*>(e.payload.block.scales),
+                                down_ptr, down_out.row_stride,
+                                ::shelf::kernel::Int8W32GemmOutputDType::BF16, rows, e.rows, e.cols,
+                                stream);
+                        if (derr != hipSuccess) {
+                            return Status::hip_error("int8 w32 w8a8 prequant launch",
+                                                     hipGetErrorString(derr), __FILE__, __LINE__);
+                        }
+                        record_physical_launch(2u);
+                        record_optimized_op();
+                        return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+                    }
+                }
+            }
+        }
+    }
 
     const hipError_t herr = ::shelf::kernel::launch_hyper_apply_rmsnorm(args, stream);
     if (herr == hipErrorNotSupported) return miss;

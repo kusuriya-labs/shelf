@@ -69,6 +69,9 @@ struct HyperUpMixArgs {
     uint32_t sigmoid_gate = 1;
     const void* up_scales = nullptr;
     uint32_t up_is_int8_w32 = 0;
+    const float* act_scales = nullptr;
+    uint32_t act_scales_stride = 0;
+    uint32_t act_is_int8_g32 = 0;
 };
 
 struct HyperApplyRmsNormArgs {
@@ -87,6 +90,10 @@ struct HyperApplyRmsNormArgs {
     uint32_t apply_output_stride = 0;
     uint32_t norm_output_stride = 0;
     float eps = 1e-6f;
+    void* quant_codes = nullptr;
+    float* quant_scales = nullptr;
+    uint32_t quant_codes_stride = 0;
+    uint32_t quant_scales_stride = 0;
 };
 
 bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept;
