@@ -910,6 +910,9 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     shelf_add_test(NAME test_hy4_reduce SOURCE unit/test_hy4_reduce.cpp LABELS "gpu1;optional" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_hy4_model)
     set_property(TARGET test_hy4_reduce APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
 
+    shelf_add_test(NAME test_hy4_moe_prefill SOURCE kernels/test_hy4_moe_prefill.cpp LABELS "gpu1;optional" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_hy4_model)
+    set_property(TARGET test_hy4_moe_prefill APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
+
     set(torch_io torch safetensors.torch numpy)
     set(exl3_python ${torch_io} tokenizers pydantic rich.progress triton typing_extensions)
     shelf_optional_python(test_hy4_flash_cpu unit/test_hy4_flash MODULES ${torch_io})

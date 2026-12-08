@@ -734,16 +734,18 @@ __global__ void count_prefill(const PrefillRoutes *choices, int size, int group,
     if (i < size && (choices[i / 16].masks[group] & (1u << (i % 16))))
         atomicAdd(histogram + choices[i / 16].choices[i % 16].expert, 1);
 }
+template <int Cap>
 __global__ void plan_prefill(int *histogram, Hy4ExpertBatch *batches, int *sizes) {
-    using Scan = rocprim::block_scan<unsigned, 512>;
+    using Scan = rocprim::block_scan<uint64_t, 512>;
     __shared__ typename Scan::storage_type storage;
     int expert = threadIdx.x, count = histogram[expert];
-    unsigned prefix;
-    Scan().exclusive_scan(unsigned(count + (((count + 31) / 32) << 16)), prefix, 0u, storage);
-    int start = prefix & 65535, batch = prefix >> 16;
+    uint64_t prefix;
+    uint64_t value = uint64_t(uint32_t(count)) | (uint64_t(uint32_t((count + Cap - 1) / Cap)) << 32);
+    Scan().exclusive_scan(value, prefix, uint64_t{0}, storage);
+    int start = int(prefix & 0xffffffffu), batch = int(prefix >> 32);
     histogram[expert] = start;
-    for (int i = 0; i < count; i += 32)
-        batches[batch++] = {start + i, min(32, count - i)};
+    for (int i = 0; i < count; i += Cap)
+        batches[batch++] = {start + i, min(Cap, count - i)};
     if (expert == 511) {
         sizes[0] = start + count;
         sizes[1] = batch;
@@ -762,65 +764,119 @@ __global__ void scatter_prefill(const PrefillRoutes *choices, int size, int grou
     }
     inverse[i] = j;
 }
-__global__ void sum_prefill(Mat x, const Hy4Route *routes, const int *inverse, Mat out, const PrefillRoutes *choices,
-                            int group, float *out_f32 = nullptr) {
-    int row = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
-    if (choices && !choices[row].masks[group]) return;
-    float sum = 0;
+__global__ void __launch_bounds__(192) sum_prefill(Mat x, const Hy4Route *routes, const int *inverse, Mat out,
+                                                   const PrefillRoutes *choices, int group, float *out_f32 = nullptr) {
+    const int row = blockIdx.y;
+    if (choices && !choices[row].masks[group])
+        return;
+    __shared__ int s_idx[16];
+    __shared__ float s_w[16];
+    const int tid = threadIdx.x;
+    if (tid < 16) {
+        const int j = inverse[size_t(row) * 16 + tid];
+        s_idx[tid] = j;
+        s_w[tid] = j >= 0 ? routes[j].weight : 0.f;
+    }
+    __syncthreads();
+    const int c = tid * 8;
+    float sum[8] = {};
     for (int i = 0; i < 16; ++i) {
-        int j = inverse[row * 16 + i];
+        const int j = s_idx[i];
         if (j >= 0) {
-            float term = round_bf16(routes[j].weight * bf16_bits_to_f32(x.p[j * 1536 + c]));
-            sum = out_f32 ? (sum + term) : round_bf16(sum + term);
+            const float w = s_w[i];
+            const uint4 raw = *reinterpret_cast<const uint4 *>(x.p + size_t(j) * 1536 + c);
+            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float t0 = round_bf16(w * bf16_bits_to_f32(uint16_t(words[p] & 0xffffu)));
+                const float t1 = round_bf16(w * bf16_bits_to_f32(uint16_t(words[p] >> 16)));
+                sum[2 * p] = out_f32 ? (sum[2 * p] + t0) : round_bf16(sum[2 * p] + t0);
+                sum[2 * p + 1] = out_f32 ? (sum[2 * p + 1] + t1) : round_bf16(sum[2 * p + 1] + t1);
+            }
         }
     }
-    if (out_f32)
-        out_f32[size_t(row) * 1536 + c] = sum;
-    else
-        out.p[row * 1536 + c] = f32_to_bf16_rne_device(sum);
-}
-__global__ void add_prefill(Mat sum, Mat partial, const PrefillRoutes *choices, int group) {
-    int row = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
-    if (choices[row].masks[group]) {
-        size_t i = size_t(row) * 1536 + c;
-        sum.p[i] = f32_to_bf16_rne_device(bf16_bits_to_f32(sum.p[i]) + bf16_bits_to_f32(partial.p[i]));
+    if (out_f32) {
+        float *dst = out_f32 + size_t(row) * 1536 + c;
+        *reinterpret_cast<float4 *>(dst) = float4{sum[0], sum[1], sum[2], sum[3]};
+        *reinterpret_cast<float4 *>(dst + 4) = float4{sum[4], sum[5], sum[6], sum[7]};
+    } else {
+        uint4 packed;
+        packed.x = uint32_t(f32_to_bf16_rne_device(sum[0])) | (uint32_t(f32_to_bf16_rne_device(sum[1])) << 16);
+        packed.y = uint32_t(f32_to_bf16_rne_device(sum[2])) | (uint32_t(f32_to_bf16_rne_device(sum[3])) << 16);
+        packed.z = uint32_t(f32_to_bf16_rne_device(sum[4])) | (uint32_t(f32_to_bf16_rne_device(sum[5])) << 16);
+        packed.w = uint32_t(f32_to_bf16_rne_device(sum[6])) | (uint32_t(f32_to_bf16_rne_device(sum[7])) << 16);
+        *reinterpret_cast<uint4 *>(out.p + size_t(row) * 1536 + c) = packed;
     }
+}
+__global__ void __launch_bounds__(192) add_prefill(Mat sum, Mat partial, const PrefillRoutes *choices, int group) {
+    const int row = blockIdx.y;
+    if (!choices[row].masks[group])
+        return;
+    const size_t offset = size_t(row) * 1536 + threadIdx.x * 8;
+    const uint4 a = *reinterpret_cast<const uint4 *>(sum.p + offset);
+    const uint4 b = *reinterpret_cast<const uint4 *>(partial.p + offset);
+    const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
+    const uint32_t bw[4] = {b.x, b.y, b.z, b.w};
+    uint32_t out_w[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t lo = f32_to_bf16_rne_device(
+            bf16_bits_to_f32(uint16_t(aw[p] & 0xffffu)) + bf16_bits_to_f32(uint16_t(bw[p] & 0xffffu)));
+        const uint32_t hi = f32_to_bf16_rne_device(
+            bf16_bits_to_f32(uint16_t(aw[p] >> 16)) + bf16_bits_to_f32(uint16_t(bw[p] >> 16)));
+        out_w[p] = lo | (hi << 16);
+    }
+    *reinterpret_cast<uint4 *>(sum.p + offset) = uint4{out_w[0], out_w[1], out_w[2], out_w[3]};
 }
 void prefill_experts(Ops &op, int layer, Mat latent, const PrefillRoutes *choices, Mat out,
                      bool sparse_output = false, float *out_f32 = nullptr) {
     const int group = op.gpu.moe_group(op.rank), capacity = latent.rows * 16;
     const int intermediate = op.gpu.expert_intermediate();
+    const int cap = latent.rows <= 512 ? prefill_expert_cap_small : prefill_expert_cap_large;
     auto mark = op.arena.cursor;
     auto histogram = static_cast<int *>(op.arena.next(512 * sizeof(int)));
     auto sizes = static_cast<int *>(op.arena.next(2 * sizeof(int)));
     auto inverse = static_cast<int *>(op.arena.next(capacity * sizeof(int)));
     auto routes = static_cast<Hy4Route *>(op.arena.next(capacity * sizeof(Hy4Route)));
-    auto batches = static_cast<Hy4ExpertBatch *>(op.arena.next((512 + capacity / 32) * sizeof(Hy4ExpertBatch)));
+    auto batches = static_cast<Hy4ExpertBatch *>(op.arena.next((512 + capacity / cap) * sizeof(Hy4ExpertBatch)));
     checked(hipMemsetAsync(histogram, 0, 512 * sizeof(int), op.stream));
     int blocks = (capacity + 255) / 256;
     count_prefill<<<blocks, 256, 0, op.stream>>>(choices, capacity, group, histogram);
-    plan_prefill<<<1, 512, 0, op.stream>>>(histogram, batches, sizes);
+    checked(plan_expert_prefill(histogram, batches, sizes, cap, op.stream));
     scatter_prefill<<<blocks, 256, 0, op.stream>>>(choices, capacity, group, histogram, routes, inverse);
     checked(hipGetLastError());
-    auto codes = static_cast<int8_t *>(op.arena.next(size_t(capacity) * 2 * 1536));
-    auto scales = static_cast<float *>(op.arena.next(size_t(capacity) * 2 * 12 * sizeof(float)));
-    auto partial = static_cast<float *>(op.arena.next(size_t(capacity) * 2 * intermediate * sizeof(float)));
+    auto codes0 = static_cast<int8_t *>(op.arena.next(size_t(capacity) * 1536));
+    auto scales0 = static_cast<float *>(op.arena.next(size_t(capacity) * 12 * sizeof(float)));
+    auto codes1 = static_cast<int8_t *>(op.arena.next(size_t(capacity) * 1536));
+    auto scales1 = static_cast<float *>(op.arena.next(size_t(capacity) * 12 * sizeof(float)));
     Mat values = op.mat(capacity, 1536);
     auto matrices = op.gpu.matrices[op.rank] + (layer - 1) * 1536;
-    checked(shelf_hy4_expert_decode(latent.p, matrices, routes, sizes, capacity, intermediate, codes, scales,
-                                    partial, values.p, op.stream, batches, sizes + 1, true, op.gpu.nmajor));
+    checked(shelf_hy4_expert_prefill(latent.p, matrices, routes, sizes, capacity, intermediate, codes0, scales0,
+                                     codes1, scales1, values.p, op.stream, batches, sizes + 1, cap, op.gpu.nmajor));
     if (op.gpu.cpu_moe) {
         wait_cpu(*op.gpu.cpu_moe, op.stream);
         checked(shelf_hy4_combine_cpu(values.p, routes, op.gpu.cpu_moe->weighted_picks(), nullptr, inverse,
                                       nullptr, nullptr, out.p, latent.rows, op.stream));
     } else {
-        sum_prefill<<<dim3(6, latent.rows), 256, 0, op.stream>>>(values, routes, inverse, out,
+        sum_prefill<<<dim3(1, latent.rows), 192, 0, op.stream>>>(values, routes, inverse, out,
                                                                  sparse_output ? choices : nullptr, group, out_f32);
         checked(hipGetLastError());
     }
     op.arena.cursor = mark;
 }
 }
+hipError_t plan_expert_prefill(int *histogram, Hy4ExpertBatch *batches, int *sizes, int cap, hipStream_t stream) {
+    if (!histogram || !batches || !sizes)
+        return hipErrorInvalidValue;
+    if (cap == prefill_expert_cap_small)
+        plan_prefill<prefill_expert_cap_small><<<1, 512, 0, stream>>>(histogram, batches, sizes);
+    else if (cap == prefill_expert_cap_large)
+        plan_prefill<prefill_expert_cap_large><<<1, 512, 0, stream>>>(histogram, batches, sizes);
+    else
+        return hipErrorInvalidValue;
+    return hipGetLastError();
+}
+
 void peer_prefill_packet(void *dst, const void *src, int rows, int group, hipStream_t stream) {
     copy_prefill<<<rows, 128, 0, stream>>>(static_cast<PrefillRoutes *>(dst), static_cast<const PrefillRoutes *>(src), group);
     checked(hipGetLastError());
@@ -864,8 +920,9 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
         for (int owner : gpu.model.owners[layer - 1])
             active |= 1u << owner;
     Mat shared{};
-    bool overlap_shared = gpu.tp_size > 1 && (!op.capture || op.capture->continuous());
-    if (overlap_shared)
+    const bool overlap_shared = gpu.tp_size > 1 && (!op.capture || op.capture->continuous());
+    const bool overlap_shared_with_comm = overlap_shared && x.rows >= 256;
+    if (overlap_shared && !overlap_shared_with_comm)
         shared = start_shared_experts(op, p + "shared_experts", x);
     Mat result = op.mat(x.rows, 1536);
     float *result_f32 = gpu.tp_size > 1 ? static_cast<float *>(op.arena.next(size_t(x.rows) * 1536 * sizeof(float)))
@@ -934,7 +991,7 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
             if (!(active & (1u << r))) continue;
             if (peer_result[r]) {
                 checked(hipStreamWaitEvent(op.stream, gpu.ready[r][0][0], 0));
-                add_prefill<<<dim3(6, tile.rows), 256, 0, op.stream>>>(sum, remote[r], choices, r);
+                add_prefill<<<dim3(1, tile.rows), 192, 0, op.stream>>>(sum, remote[r], choices, r);
                 checked(hipGetLastError());
                 gpu.transfer_bytes[r][0] += sum.bytes();
                 if (!gpu.push) {
@@ -963,6 +1020,8 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
         }
         op.arena.cursor = mark;
     }
+    if (overlap_shared_with_comm)
+        shared = start_shared_experts(op, p + "shared_experts", x);
     if (gpu.tp_size > 1) {
         gpu.tp_sum_f32(result.p, result_f32, op.rank, result.bytes(), op.capture);
         gpu.ep_reduce(result.p, op.rank, result.bytes(), op.capture);

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/models/hy4_flash/linear.h>
+#include <shelf/models/hy4_flash/moe_graph_plan.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,7 +12,7 @@ namespace shelf::hy4 {
 inline void partition_routes(std::vector<Hy4Route> &host, int rows, const std::array<int, 512> &owners,
                              int ranks, std::array<std::vector<Hy4Route>, 4> &routes,
                              std::array<std::vector<int>, 4> &offsets) {
-    if (rows < 1 || rows > 1024 || ranks < 1 || ranks > 4 || host.size() != size_t(rows) * 16)
+    if (rows < 1 || rows > expert_tile_rows || ranks < 1 || ranks > 4 || host.size() != size_t(rows) * 16)
         throw std::runtime_error("routing の行数または rank 数が不正です");
     for (int row = 0; row < rows; ++row) {
         for (int r = 0; r < ranks; ++r)
@@ -57,6 +57,8 @@ inline void validate_expert_table(const std::vector<Hy4ExpertProjection> &table,
         bool owned = owners[e] < 0 ? rank == 0 : owners[e] == rank;
         for (int kind = 0; kind < 3; ++kind) {
             const auto &entry = table[size_t(e) * 3 + kind];
+            if (owned && entry.bits != 3 && entry.bits != 4)
+                throw std::runtime_error("routed expert の射影は 3・4 ビットのみ対応します");
             if (owned != (entry.suh && entry.svh && entry.trellis))
                 throw std::runtime_error("expert 射影表の構築が配置表と一致しません");
         }

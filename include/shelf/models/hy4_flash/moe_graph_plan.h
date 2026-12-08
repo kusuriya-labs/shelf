@@ -4,7 +4,17 @@
 #include <cstddef>
 
 namespace shelf::hy4 {
-inline constexpr int expert_tile_rows = 1024;
+inline constexpr int expert_tile_rows = 2048;
+inline constexpr int prefill_expert_cap_small = 64;
+inline constexpr int prefill_expert_cap_large = 96;
+
+hipError_t plan_expert_prefill(int *histogram, Hy4ExpertBatch *batches, int *sizes, int cap, hipStream_t stream);
+
+hipError_t shelf_hy4_expert_prefill(const uint16_t *latent, const Hy4ExpertProjection *matrices,
+                                    const Hy4Route *routes, const int *count, int capacity, int intermediate,
+                                    int8_t *codes0, float *scales0, int8_t *codes1, float *scales1,
+                                    uint16_t *output, hipStream_t stream, const Hy4ExpertBatch *batches,
+                                    const int *num_batches, int cap, bool nmajor = false);
 
 struct alignas(16) Hy4MoePlan {
     static constexpr int max_rows = 6;

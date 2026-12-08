@@ -151,7 +151,7 @@ int main() {
     check(multi_gpu_vmm_allowed(4, "0"), "通常の複数 GPU 実行が拒否されました");
     check(!multi_gpu_vmm_allowed(2, "1") && !multi_gpu_vmm_allowed(4, "1"),
           "複数 GPU の VMM が拒否されません");
-    for (int rows : {1, 8, 24, 1024}) {
+    for (int rows : {1, 8, 24, 1024, expert_tile_rows - 1, expert_tile_rows}) {
         for (int ranks : {1, 3, 4}) {
             std::array<int, 512> owners{};
             for (int e = 0; e < 512; ++e)
@@ -200,7 +200,7 @@ int main() {
         }
     }
     {
-        const int rows = 1024;
+        const int rows = expert_tile_rows;
         std::array<int, 512> owners{};
         std::vector<Hy4Route> host;
         for (int row = 0; row < rows; ++row)
@@ -212,7 +212,7 @@ int main() {
         std::vector<int> undo;
         std::vector<Hy4ExpertBatch> groups;
         group_routes(routes[0], undo, groups);
-        check(routes[0].size() == 16384 && groups.size() == 1024,
+        check(routes[0].size() == size_t(rows) * 16 && groups.size() == size_t(rows),
               "全 route が 1 rank に集中した場合の分割が不正です");
         for (const auto &group : groups)
             check(group.count == 16, "16 行を超える expert が分割されません");
@@ -289,6 +289,17 @@ int main() {
                 threw = true;
             }
             check(threw, "所有 expert の svh 欠落が検出されません");
+            for (uint64_t bits : {6u, 16u}) {
+                auto unsupported = table;
+                unsupported[size_t(rank) * 3].bits = bits;
+                threw = false;
+                try {
+                    validate_expert_table(unsupported, placement, rank);
+                } catch (const std::runtime_error &) {
+                    threw = true;
+                }
+                check(threw, "未対応の expert ビット幅が拒否されません");
+            }
             auto stranger = table;
             for (int e = 0; e < 512; ++e)
                 if (placement[e] != rank) {
