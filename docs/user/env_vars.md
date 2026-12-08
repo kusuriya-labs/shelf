@@ -89,6 +89,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_QWEN4_35B_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の `Verify` megakernel（`BF16` KV は `2 <= M <= 8`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / EP=2 対応）を無効化する |
 | `SHELF_QWEN4_35B_BATCH_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B のマルチリクエスト `BatchDecode` megakernel（`BF16` KV は `2 <= M <= 16`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / EP=2 対応）を無効化する |
 | `SHELF_HY4_CONT_GRAPH` | `1` | runtime | `0` で Hy4-flash マルチ GPU（`tp_size > 1`）の連続 HIP Graph 用デバイス同期領域確保を無効化する |
+| `SHELF_HY4_EAGER_GPU_BARRIER` | `1` | runtime | `0` で Hy4-flash マルチ GPU（`tp_size > 1`、全方向 push P2P）の eager 集団通信用 GPU 同期バリアを無効化し、従来の event 同期経路へ戻す |
 | `SHELF_HY4_DFLY_SINGLE_GPU` | `0` | compute / server / runtime | `1` を指定すると `TP>1` の Hy4-flash DFly2 でドラフト重みを rank 0 単一 GPU へ非分割配置し集団通信なしで実行する（既定 `0` は TP 分散 DFly2） |
 | `SHELF_HY4_DFLY_HEAD_SCREEN` | 自動（`TP<=2` または単一 GPU DFly2 で `1`、`TP=4` で `0`） | compute / server / runtime | Hy4-flash DFly2 の 1 行の語彙射影にロード時構築の 3-bit `head_screen` を使用する（`1` で強制有効、`0` / `off` で無効。TP 分散では語彙分割を使う greedy が対象。Target と複数行は常に 6-bit） |
 | `SHELF_HY4_DFLY_HEAD_SCREEN_HOT` | `32` | compute / server / runtime | `SHELF_HY4_DFLY_HEAD_SCREEN` 有効時に 6-bit 精査する総ブロック数（`0..128`、1 ブロック = 128 語、`0` は 3-bit 近似のみ） |

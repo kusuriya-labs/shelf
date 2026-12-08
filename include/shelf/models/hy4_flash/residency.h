@@ -102,6 +102,7 @@ struct Residency {
     bool index_wmma = true;
     bool persistent_moe = false;
     bool nmajor = false;
+    bool tp_eager_gpu_barrier = false;
     std::unique_ptr<execution::CpuMoe> cpu_moe;
     struct HostExpertLayer {
         void *host = nullptr;
@@ -156,6 +157,7 @@ struct Residency {
     static int resolve_adaptive_ar_min();
     static bool resolve_dfly_head_screen(bool has_draft, int tp_size = 1, bool dfly_single_gpu = false);
     static uint32_t resolve_dfly_head_screen_hot();
+    static bool resolve_eager_gpu_barrier();
     size_t dfly_head_overhead_bytes(int rank = 0) const;
     void build_dfly_head_tables();
     ~Residency() noexcept;
@@ -177,6 +179,7 @@ struct Residency {
     std::array<uint64_t *, 4> moe_counts{};
     std::array<hipStream_t, 4> local_expert{};
     std::array<RankEvent, 4> local_ready{}, local_done{};
+    std::array<std::array<RankEvent, 4>, 4> bcast_ready{};
     std::array<std::array<void *, 4>, 4> small_staging{};
     void reserve_experts(int rank, Region &buffer);
     void create_event(RankEvent &event, int rank, unsigned flags = hipEventDisableTiming | hipEventReleaseToSystem);
@@ -219,6 +222,16 @@ struct Residency {
     std::array<void *, 4> tp_ptr{}, ep_ptr{};
     std::array<const void *, 4> tp_src_ptr{}, ep_src_ptr{};
     std::array<size_t, 4> tp_bytes{}, ep_bytes{};
+    std::array<std::array<void *, 4>, 2> tp_ptr_slot{}, ep_ptr_slot{}, tp_bcast_slot{};
+    std::array<std::array<const void *, 4>, 2> tp_src_slot{}, ep_src_slot{};
+    std::array<std::array<size_t, 4>, 2> tp_bytes_slot{}, ep_bytes_slot{}, tp_bcast_bytes_slot{};
+    std::array<int, 4> tp_pair_parity{}, ep_pair_parity{};
+    std::array<bool, 4> tp_last_two_shot{};
+    static constexpr size_t eager_sync_slots = 64;
+    uint32_t *eager_sync_host = nullptr;
+    std::array<uint32_t *, 4> eager_sync_dev{};
+    std::array<uint32_t *, 4> eager_epoch_dev{};
+    std::array<size_t, 4> eager_tp_cursor{}, eager_ep_cursor{};
     bool lm_head_tp = false;
     bool lm_host_fallback = false;
     int lm_head_ranks() const { return lm_head_tp ? ranks : 1; }
@@ -244,12 +257,20 @@ struct Residency {
     void abort_collectives();
     void reset_collectives();
     void reduce_pair(void *data, int rank, size_t bytes, bool ep, GraphCapture *capture = nullptr,
-                     const float *f32_src = nullptr);
+                     const float *f32_src = nullptr, uint16_t **bcast_data = nullptr, size_t bcast_bytes = 0,
+                     int bcast_owner = -1, bool copy_bcast = false);
     void reduce_tp4(void *data, int rank, size_t bytes, GraphCapture *capture = nullptr,
-                    const float *f32_src = nullptr);
+                    const float *f32_src = nullptr, uint16_t **bcast_data = nullptr, size_t bcast_bytes = 0,
+                    int bcast_owner = -1, bool copy_bcast = false);
+    void tp_broadcast_fallback(uint16_t *bcast_data, size_t bcast_bytes, int bcast_owner, int rank);
+    void tp_bcast_shared_async(void *shared_ptr, size_t shared_bytes, int shared_owner, int rank);
     void tp_sum(void *data, int rank, size_t bytes, GraphCapture *capture = nullptr);
     void tp_sum_f32(void *dst_bf16, const float *src_f32, int rank, size_t bf16_bytes,
                     GraphCapture *capture = nullptr);
+    void moe_sum(uint16_t *routed, const float *partial, uint16_t *&shared, int rows, int owner, int rank,
+                 GraphCapture *capture);
+    void tp_sum_f32_bcast(void *dst_bf16, const float *src_f32, uint16_t *&bcast_data, size_t bcast_bytes,
+                          int bcast_owner, int rank, size_t bf16_bytes, GraphCapture *capture = nullptr);
     void ep_reduce(void *data, int rank, size_t bytes, GraphCapture *capture = nullptr);
     void lm_scatter_hidden(const void *src, size_t bytes, std::array<void *, 4> &dst_out, bool capture = false);
     void lm_gather_argmax(const std::array<const float *, 4> &vals, const std::array<const int *, 4> &ids, int rows,
@@ -265,11 +286,19 @@ struct Residency {
     const void *device(const Weight &w) const;
 };
 void peer_copy(void *dst, const void *src, size_t bytes, hipStream_t stream = nullptr);
+void peer_copy_3(void *d0, void *d1, void *d2, const void *src, size_t bytes, hipStream_t stream = nullptr);
+void peer_copy_pair(void *dst0, const void *src0, void *dst1, const void *src1, size_t bytes, hipStream_t stream);
+void tp4_scatter_slices(const std::array<void *, 3> &dst, const std::array<const float *, 3> &src,
+                         size_t count, hipStream_t stream);
+bool tp4_sum_to_four(const std::array<void *, 4> &dst, const std::array<const void *, 4> &src,
+                     size_t count, hipStream_t stream);
 void tp_graph_barrier(uint32_t *rank_epoch, uint32_t *published, int rank, uint32_t mask, hipStream_t stream = nullptr);
 void tp_add_bf16(void *dst, const void *src, size_t bytes, hipStream_t stream = nullptr);
+void tp_add_bf16_out(void *dst, const void *a, const void *b, size_t bytes, hipStream_t stream = nullptr);
 void tp_sum_bf16_4(void *dst, const void *s0, const void *s1, const void *s2, const void *s3, size_t bytes,
                    hipStream_t stream = nullptr);
-void tp_add_f32_to_bf16(void *dst, const float *s0, const float *s1, size_t count, hipStream_t stream = nullptr);
+void tp_add_f32_to_bf16(void *dst, const float *s0, const float *s1, size_t count, hipStream_t stream = nullptr,
+                        void *peer_dst = nullptr);
 void tp_sum_f32_to_bf16_4(void *dst, const float *s0, const float *s1, const float *s2, const float *s3,
                           size_t count, hipStream_t stream = nullptr);
 void tp_argmax_pack(const float *vals, const int *ids, void *out_pairs, int rows, hipStream_t stream = nullptr);

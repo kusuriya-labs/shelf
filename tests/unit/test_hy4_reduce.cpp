@@ -631,6 +631,379 @@ void check_tp4_reduce_argmax_war() {
     }
     gpu.shutdown();
 }
+
+void check_bcast_and_kernels() {
+    using namespace shelf::hy4;
+    {
+        unsetenv("SHELF_HY4_EAGER_GPU_BARRIER");
+        if (!Residency::resolve_eager_gpu_barrier())
+            throw std::runtime_error("既定の collective 設定が不正です");
+        setenv("SHELF_HY4_EAGER_GPU_BARRIER", "0", 1);
+        if (Residency::resolve_eager_gpu_barrier())
+            throw std::runtime_error("無効化時の collective 設定が不正です");
+        setenv("SHELF_HY4_EAGER_GPU_BARRIER", "1", 1);
+        if (!Residency::resolve_eager_gpu_barrier())
+            throw std::runtime_error("有効化時の collective 設定が不正です");
+        setenv("SHELF_HY4_EAGER_GPU_BARRIER", "invalid", 1);
+        bool threw = false;
+        try {
+            (void)Residency::resolve_eager_gpu_barrier();
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        unsetenv("SHELF_HY4_EAGER_GPU_BARRIER");
+        if (!threw)
+            throw std::runtime_error("不正な SHELF_HY4_EAGER_GPU_BARRIER が拒否されません");
+    }
+    {
+        constexpr size_t count = 4099;
+        std::vector<float> f0(count), f1(count);
+        for (size_t i = 0; i < count; ++i) {
+            f0[i] = 1024.0f + float(int(i % 17) - 8) * 0.25f;
+            f1[i] = -1024.0f + float(int(i % 13) - 6) * 0.5f;
+        }
+        float *df0 = nullptr, *df1 = nullptr;
+        uint16_t *dout = nullptr;
+        checked(hipMalloc(&df0, count * 4));
+        checked(hipMalloc(&df1, count * 4));
+        checked(hipMalloc(&dout, count * 2));
+        checked(hipMemcpy(df0, f0.data(), count * 4, hipMemcpyHostToDevice));
+        checked(hipMemcpy(df1, f1.data(), count * 4, hipMemcpyHostToDevice));
+        tp_add_f32_to_bf16(dout, df0, df1, count);
+        std::vector<uint16_t> out(count);
+        checked(hipMemcpy(out.data(), dout, count * 2, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < count; ++i) {
+            const uint16_t exp = std::bit_cast<uint32_t>(f0[i] + f1[i]) >> 16;
+            if (out[i] != exp)
+                throw std::runtime_error("tp_add_f32_to_bf16 の結果が一致しません");
+        }
+        std::array<void *, 4> copies{dout};
+        for (size_t i = 1; i < copies.size(); ++i)
+            checked(hipMalloc(&copies[i], count * sizeof(uint16_t)));
+        tp_add_f32_to_bf16(copies[0], df0, df1, count, nullptr, copies[1]);
+        for (int r : {0, 1}) {
+            checked(hipMemcpy(out.data(), copies[r], count * sizeof(uint16_t), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < count; ++i)
+                if (out[i] != uint16_t(std::bit_cast<uint32_t>(f0[i] + f1[i]) >> 16))
+                    throw std::runtime_error("TP 部分和のローカル出力と EP への転送結果が一致しません");
+        }
+        for (size_t length : {2048u, 2047u}) {
+            peer_copy_pair(copies[2], df0, copies[3], df1, length * sizeof(float), nullptr);
+            std::vector<float> actual(length);
+            for (int i : {0, 1}) {
+                checked(hipMemcpy(actual.data(), copies[i + 2], length * sizeof(float), hipMemcpyDeviceToHost));
+                const auto &expected = i ? f1 : f0;
+                if (!std::equal(actual.begin(), actual.end(), expected.begin()))
+                    throw std::runtime_error("同じ peer への 2 入力の転送結果が一致しません");
+            }
+        }
+        std::array<const void *, 4> sources{df0, df1, df0, df1};
+        if (!tp4_sum_to_four(copies, sources, count, nullptr))
+            throw std::runtime_error("整列した 4 宛先の合算が拒否されました");
+        for (void *dst : copies) {
+            checked(hipMemcpy(out.data(), dst, count * sizeof(uint16_t), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < count; ++i) {
+                const float expected = ((f0[i] + f1[i]) + f0[i]) + f1[i];
+                if (out[i] != uint16_t(std::bit_cast<uint32_t>(expected) >> 16))
+                    throw std::runtime_error("4 宛先の合算順序または末尾が一致しません");
+            }
+        }
+        auto unaligned = copies;
+        unaligned[0] = dout + 1;
+        if (tp4_sum_to_four(unaligned, sources, count - 1, nullptr))
+            throw std::runtime_error("非整列の出力でベクトル合算を選択しました");
+        const std::array<void *, 3> slices{copies[1], copies[2], copies[3]};
+        const std::array<const float *, 3> inputs{df0, df1, df0 + 4};
+        for (size_t length : {2048u, 2047u}) {
+            tp4_scatter_slices(slices, inputs, length, nullptr);
+            std::vector<float> values(length);
+            for (int i = 0; i < 3; ++i) {
+                checked(hipMemcpy(values.data(), slices[i], length * sizeof(float), hipMemcpyDeviceToHost));
+                const auto *expected = i == 0 ? f0.data() : (i == 1 ? f1.data() : f0.data() + 4);
+                if (!std::equal(values.begin(), values.end(), expected))
+                    throw std::runtime_error("3 方向に分割した FP32 転送が一致しません");
+            }
+        }
+        for (size_t i = 1; i < copies.size(); ++i)
+            checked(hipFree(copies[i]));
+        checked(hipFree(dout));
+        checked(hipFree(df1));
+        checked(hipFree(df0));
+    }
+    {
+        constexpr size_t bytes = 131079;
+        std::vector<uint8_t> src(bytes);
+        for (size_t i = 0; i < bytes; ++i)
+            src[i] = uint8_t((i * 73 + 19) & 0xff);
+        uint8_t *d_src = nullptr, *d0 = nullptr, *d1 = nullptr, *d2 = nullptr;
+        checked(hipMalloc(&d_src, bytes));
+        checked(hipMalloc(&d0, bytes));
+        checked(hipMalloc(&d1, bytes));
+        checked(hipMalloc(&d2, bytes));
+        checked(hipMemcpy(d_src, src.data(), bytes, hipMemcpyHostToDevice));
+        peer_copy_3(d0, d1, d2, d_src, bytes);
+        for (uint8_t *dst : {d0, d1, d2}) {
+            std::vector<uint8_t> got(bytes);
+            checked(hipMemcpy(got.data(), dst, bytes, hipMemcpyDeviceToHost));
+            if (got != src)
+                throw std::runtime_error("peer_copy_3 の結果が一致しません");
+        }
+        constexpr size_t length = bytes - 11;
+        for (uint8_t *dst : {d0, d1, d2})
+            checked(hipMemset(dst, 0xa5, bytes));
+        peer_copy_3(d0 + 3, d1 + 3, d2 + 3, d_src + 1, length);
+        std::vector<uint8_t> expected(bytes, 0xa5), actual(bytes);
+        std::copy_n(src.begin() + 1, length, expected.begin() + 3);
+        for (uint8_t *dst : {d0, d1, d2}) {
+            checked(hipMemcpy(actual.data(), dst, bytes, hipMemcpyDeviceToHost));
+            if (actual != expected)
+                throw std::runtime_error("非整列の 3 宛先コピーで転送範囲が一致しません");
+        }
+        peer_copy(d0 + 3, d_src + 5, length);
+        std::copy_n(src.begin() + 5, length, expected.begin() + 3);
+        checked(hipMemcpy(actual.data(), d0, bytes, hipMemcpyDeviceToHost));
+        if (actual != expected)
+            throw std::runtime_error("非整列の peer コピーで転送範囲が一致しません");
+        checked(hipFree(d2));
+        checked(hipFree(d1));
+        checked(hipFree(d0));
+        checked(hipFree(d_src));
+    }
+    {
+        constexpr size_t count = 65539;
+        std::vector<uint16_t> a(count), b(count), out(count);
+        for (size_t i = 0; i < count; ++i) {
+            a[i] = std::bit_cast<uint32_t>(float((i % 13) + 1) * 0.5f) >> 16;
+            b[i] = std::bit_cast<uint32_t>(float((i % 7) + 2) * 0.25f) >> 16;
+        }
+        uint16_t *da = nullptr, *db = nullptr, *dout = nullptr;
+        checked(hipMalloc(&da, count * 2));
+        checked(hipMalloc(&db, count * 2));
+        checked(hipMalloc(&dout, count * 2));
+        checked(hipMemcpy(da, a.data(), count * 2, hipMemcpyHostToDevice));
+        checked(hipMemcpy(db, b.data(), count * 2, hipMemcpyHostToDevice));
+        tp_add_bf16_out(dout, da, db, count * 2);
+        checked(hipMemcpy(out.data(), dout, count * 2, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < count; ++i) {
+            float fa = std::bit_cast<float>(uint32_t(a[i]) << 16);
+            float fb = std::bit_cast<float>(uint32_t(b[i]) << 16);
+            uint16_t exp = std::bit_cast<uint32_t>(fa + fb) >> 16;
+            if (out[i] != exp)
+                throw std::runtime_error("tp_add_bf16_out の結果が一致しません");
+        }
+        checked(hipFree(dout));
+        checked(hipFree(db));
+        checked(hipFree(da));
+    }
+    {
+        constexpr size_t routed_elems = 16 * 1536;
+        constexpr size_t shared_elems = 64 * 3072;
+        constexpr size_t routed_bytes = routed_elems * 2;
+        constexpr size_t routed_f32_bytes = routed_elems * 4;
+        constexpr size_t shared_bytes = shared_elems * 2;
+        constexpr size_t recv_bytes = 24u << 20;
+        Checkpoint model;
+        Residency gpu(model, 64);
+        gpu.ranks = 4;
+        gpu.capture_barrier = std::make_unique<SyncBarrier>(4);
+        gpu.tp_size = 4;
+        gpu.ep_size = 1;
+        gpu.physical.fill(0);
+        gpu.tp_barrier[0] = std::make_unique<SyncBarrier>(4);
+        gpu.all_barrier = std::make_unique<SyncBarrier>(4);
+        std::array<uint16_t *, 4> routed{}, shared{};
+        std::array<float *, 4> routed_f32{};
+        for (int r = 0; r < 4; ++r) {
+            auto arena = shelf::gpu::GpuArena::create(
+                0, routed_bytes + routed_f32_bytes + shared_bytes + recv_bytes + 65536);
+            if (!arena.ok())
+                throw std::runtime_error(arena.status().message());
+            gpu.arenas.push_back(arena.release());
+            auto alloc = [&](size_t sz) {
+                auto m = gpu.arenas.back().allocate_aligned(sz, 256);
+                if (!m.ok())
+                    throw std::runtime_error(m.status().message());
+                return m.value().data();
+            };
+            routed[r] = static_cast<uint16_t *>(alloc(routed_bytes));
+            routed_f32[r] = static_cast<float *>(alloc(routed_f32_bytes));
+            shared[r] = static_cast<uint16_t *>(alloc(shared_bytes));
+            gpu.tp_recv[r] = alloc(recv_bytes);
+            checked(hipHostMalloc(&gpu.reduce_staging[r], tp_prefill_rows * 3072u * 2u));
+            checked(hipStreamCreateWithFlags(&gpu.compute[r], hipStreamNonBlocking));
+            checked(hipStreamCreateWithFlags(&gpu.local_expert[r], hipStreamNonBlocking));
+            gpu.create_event(gpu.local_ready[r], r);
+            gpu.create_event(gpu.local_done[r], r);
+            for (int owner = 0; owner < 4; ++owner)
+                gpu.create_event(gpu.bcast_ready[r][owner], r);
+            for (auto events : {&gpu.tp_ready, &gpu.tp_done, &gpu.tp_arrived, &gpu.tp_consumed, &gpu.tp_ag_done})
+                for (auto &event : (*events)[r])
+                    gpu.create_event(event, r);
+        }
+        for (int mode_idx = 0; mode_idx < 3; ++mode_idx) {
+            gpu.push = mode_idx != 1;
+            for (int r = 0; r < 4; ++r) {
+                gpu.peer[r].fill(mode_idx != 2);
+                gpu.peer[r][r] = true;
+            }
+            TpTeam(gpu).run([&](int r) {
+                for (int layer = 1; layer <= 8; ++layer) {
+                    const int owner = shared_expert_owner_rank(layer, r, 4);
+                    std::vector<float> h_routed(routed_elems);
+                    for (size_t i = 0; i < routed_elems; ++i)
+                        h_routed[i] = float((layer + r + int(i % 7)) * 0.5f);
+                    std::vector<uint16_t> h_shared(shared_elems, 0u);
+                    if (r == owner) {
+                        for (size_t i = 0; i < shared_elems; ++i)
+                            h_shared[i] = std::bit_cast<uint32_t>(float((layer * 3 + int(i % 11)) * 0.25f)) >> 16;
+                    }
+                    checked(hipMemcpyAsync(routed_f32[r], h_routed.data(), routed_f32_bytes, hipMemcpyHostToDevice,
+                                           gpu.compute[r]));
+                    checked(hipMemcpyAsync(shared[r], h_shared.data(), shared_bytes, hipMemcpyHostToDevice,
+                                           gpu.compute[r]));
+                    uint16_t *bcast_ptr = shared[r];
+                    gpu.tp_sum_f32_bcast(routed[r], routed_f32[r], bcast_ptr, shared_bytes, owner, r, routed_bytes);
+                    std::vector<uint16_t> got_routed(routed_elems), got_shared(shared_elems);
+                    checked(hipMemcpyAsync(got_routed.data(), routed[r], routed_bytes, hipMemcpyDeviceToHost,
+                                           gpu.compute[r]));
+                    checked(hipMemcpyAsync(got_shared.data(), bcast_ptr, shared_bytes, hipMemcpyDeviceToHost,
+                                           gpu.compute[r]));
+                    checked(hipStreamSynchronize(gpu.compute[r]));
+                    for (size_t i = 0; i < routed_elems; ++i) {
+                        float sum = 0.0f;
+                        for (int k = 0; k < 4; ++k)
+                            sum += float((layer + k + int(i % 7)) * 0.5f);
+                        if (got_routed[i] != (std::bit_cast<uint32_t>(sum) >> 16))
+                            throw std::runtime_error("TP=4 tp_sum_f32_bcast の routed 合算が一致しません");
+                    }
+                    for (size_t i = 0; i < shared_elems; ++i) {
+                        uint16_t exp = std::bit_cast<uint32_t>(float((layer * 3 + int(i % 11)) * 0.25f)) >> 16;
+                        if (got_shared[i] != exp)
+                            throw std::runtime_error("TP=4 tp_sum_f32_bcast の shared 配信が一致しません");
+                    }
+                }
+            });
+        }
+        gpu.push = true;
+        for (int r = 0; r < 4; ++r)
+            gpu.peer[r].fill(true);
+        TpTeam(gpu).run([&](int r) {
+            for (size_t test_elems : {size_t(16 * 3072), shared_elems}) {
+                const size_t test_bytes = test_elems * 2;
+                for (int layer = 1; layer <= 8; ++layer) {
+                    const int owner = shared_expert_owner_rank(layer, r, 4);
+                    std::vector<uint16_t> h_shared(test_elems, 0u);
+                    if (r == owner) {
+                        for (size_t i = 0; i < test_elems; ++i)
+                            h_shared[i] = std::bit_cast<uint32_t>(float((layer * 5 + int(i % 13)) * 0.25f)) >> 16;
+                        checked(hipEventSynchronize(gpu.local_done[r]));
+                        checked(hipMemcpyAsync(shared[r], h_shared.data(), test_bytes, hipMemcpyHostToDevice,
+                                               gpu.local_expert[r]));
+                    } else {
+                        checked(hipMemcpyAsync(shared[r], h_shared.data(), test_bytes, hipMemcpyHostToDevice,
+                                               gpu.compute[r]));
+                    }
+                    gpu.tp_bcast_shared_async(shared[r], test_bytes, owner, r);
+                    gpu.tp_barrier[0]->arrive_and_wait();
+                    checked(hipStreamWaitEvent(gpu.compute[r], gpu.local_done[owner], 0));
+                    std::vector<uint16_t> got_shared(test_elems);
+                    checked(hipMemcpyAsync(got_shared.data(), shared[r], test_bytes, hipMemcpyDeviceToHost,
+                                           gpu.compute[r]));
+                    checked(hipStreamSynchronize(gpu.compute[r]));
+                    for (size_t i = 0; i < test_elems; ++i) {
+                        uint16_t exp = std::bit_cast<uint32_t>(float((layer * 5 + int(i % 13)) * 0.25f)) >> 16;
+                        if (got_shared[i] != exp)
+                            throw std::runtime_error("TP=4 tp_bcast_shared_async の shared 配信が一致しません");
+                    }
+                }
+            }
+        });
+        gpu.shutdown();
+    }
+    {
+        constexpr size_t routed_elems = 16 * 1536;
+        constexpr size_t shared_elems = 16 * 3072;
+        constexpr size_t routed_bytes = routed_elems * 2;
+        constexpr size_t routed_f32_bytes = routed_elems * 4;
+        constexpr size_t shared_bytes = shared_elems * 2;
+        constexpr size_t recv_bytes = 24u << 20;
+        Checkpoint model;
+        Residency gpu(model, 64);
+        gpu.ranks = 4;
+        gpu.capture_barrier = std::make_unique<SyncBarrier>(4);
+        gpu.tp_size = 2;
+        gpu.ep_size = 2;
+        gpu.physical.fill(0);
+        for (int g = 0; g < 2; ++g) {
+            gpu.tp_barrier[g] = std::make_unique<SyncBarrier>(2);
+            gpu.ep_barrier[g] = std::make_unique<SyncBarrier>(2);
+        }
+        gpu.all_barrier = std::make_unique<SyncBarrier>(4);
+        std::array<uint16_t *, 4> routed{}, shared{};
+        std::array<float *, 4> routed_f32{};
+        for (int r = 0; r < 4; ++r) {
+            gpu.peer[r].fill(true);
+            auto arena = shelf::gpu::GpuArena::create(
+                0, routed_bytes + routed_f32_bytes + shared_bytes + recv_bytes + (12u << 20) + 65536);
+            if (!arena.ok())
+                throw std::runtime_error(arena.status().message());
+            gpu.arenas.push_back(arena.release());
+            auto alloc = [&](size_t sz) {
+                auto m = gpu.arenas.back().allocate_aligned(sz, 256);
+                if (!m.ok())
+                    throw std::runtime_error(m.status().message());
+                return m.value().data();
+            };
+            routed[r] = static_cast<uint16_t *>(alloc(routed_bytes));
+            routed_f32[r] = static_cast<float *>(alloc(routed_f32_bytes));
+            shared[r] = static_cast<uint16_t *>(alloc(shared_bytes));
+            gpu.tp_recv[r] = alloc(recv_bytes);
+            gpu.ep_recv[r] = alloc(12u << 20);
+            checked(hipStreamCreateWithFlags(&gpu.compute[r], hipStreamNonBlocking));
+            for (auto events : {&gpu.tp_ready, &gpu.tp_done, &gpu.tp_arrived, &gpu.tp_consumed,
+                                &gpu.ep_ready, &gpu.ep_done, &gpu.ep_arrived, &gpu.ep_consumed})
+                for (auto &event : (*events)[r])
+                    gpu.create_event(event, r);
+        }
+        gpu.push = true;
+        TpTeam(gpu).run([&](int r) {
+            for (int layer = 1; layer <= 6; ++layer) {
+                const int owner = shared_expert_owner_rank(layer, r, 2);
+                std::vector<float> h_routed(routed_elems);
+                for (size_t i = 0; i < routed_elems; ++i)
+                    h_routed[i] = float((layer + r + 1) * 0.5f);
+                std::vector<uint16_t> h_shared(shared_elems, 0u);
+                if (r == owner) {
+                    for (size_t i = 0; i < shared_elems; ++i)
+                        h_shared[i] = std::bit_cast<uint32_t>(float((layer * 5 + int(i % 9)) * 0.25f)) >> 16;
+                }
+                checked(hipMemcpyAsync(routed_f32[r], h_routed.data(), routed_f32_bytes, hipMemcpyHostToDevice,
+                                       gpu.compute[r]));
+                checked(hipMemcpyAsync(shared[r], h_shared.data(), shared_bytes, hipMemcpyHostToDevice,
+                                       gpu.compute[r]));
+                uint16_t *bcast_ptr = shared[r];
+                gpu.tp_sum_f32_bcast(routed[r], routed_f32[r], bcast_ptr, shared_bytes, owner, r, routed_bytes);
+                gpu.ep_reduce(routed[r], r, routed_bytes);
+                std::vector<uint16_t> got_routed(routed_elems), got_shared(shared_elems);
+                checked(hipMemcpyAsync(got_routed.data(), routed[r], routed_bytes, hipMemcpyDeviceToHost,
+                                       gpu.compute[r]));
+                checked(hipMemcpyAsync(got_shared.data(), bcast_ptr, shared_bytes, hipMemcpyDeviceToHost,
+                                       gpu.compute[r]));
+                checked(hipStreamSynchronize(gpu.compute[r]));
+                uint16_t exp_routed = std::bit_cast<uint32_t>(float((4 * layer + 10) * 0.5f)) >> 16;
+                for (size_t i = 0; i < routed_elems; ++i)
+                    if (got_routed[i] != exp_routed)
+                        throw std::runtime_error("TP2/EP2 tp_sum_f32_bcast + ep_reduce の routed 合算が一致しません");
+                for (size_t i = 0; i < shared_elems; ++i) {
+                    uint16_t exp = std::bit_cast<uint32_t>(float((layer * 5 + int(i % 9)) * 0.25f)) >> 16;
+                    if (got_shared[i] != exp)
+                        throw std::runtime_error("TP2/EP2 tp_sum_f32_bcast の shared 配信が一致しません");
+                }
+            }
+        });
+        gpu.shutdown();
+    }
+}
 }
 
 int main() {
@@ -667,6 +1040,7 @@ int main() {
             check_lm_head_collectives();
             check_tp4_collectives();
             check_tp4_reduce_argmax_war();
+            check_bcast_and_kernels();
         } catch (const std::exception &e) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;

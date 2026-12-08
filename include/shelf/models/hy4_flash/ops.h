@@ -59,6 +59,7 @@ class Ops {
     Mat linear(const std::string &name, Mat input);
     Mat norm(Mat x, const std::string &key, float eps = 1e-5f);
     Mat norm_from(Mat x, int first, int width, const std::string &key, float eps = 1e-5f);
+    Mat norm_sum(Mat a, Mat b, const std::string &key);
     Mat norm_bias(Mat x, const uint16_t *bias, const std::string &key, float eps = 1e-5f);
     Mat norm_slice(Mat x, int first, int width, const std::string &key, float eps = 1e-5f);
     Mat slice(Mat x, int first, int width);

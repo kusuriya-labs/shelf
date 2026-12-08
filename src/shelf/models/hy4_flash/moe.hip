@@ -531,7 +531,7 @@ Mat decode_experts(Ops &op, int layer, Mat latent, const Plan *plan, hipStream_t
     return output;
 }
 
-Mat start_shared_experts(Ops &op, const std::string &name, Mat x) {
+Mat start_shared_experts(Ops &op, const std::string &name, Mat x, bool record_done = true) {
     auto &gpu = op.gpu;
     int rank = op.rank;
     if (!op.capture)
@@ -542,7 +542,8 @@ Mat start_shared_experts(Ops &op, const std::string &name, Mat x) {
     Ops shared_op(gpu, rank, region, gpu.local_expert[rank]);
     Mat shared = feedforward(shared_op, name, x);
     op.arena.cursor = region.peak;
-    gpu.record_event(gpu.local_done[rank], rank, gpu.local_expert[rank]);
+    if (record_done)
+        gpu.record_event(gpu.local_done[rank], rank, gpu.local_expert[rank]);
     return shared;
 }
 
@@ -588,25 +589,30 @@ Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent,
     checked(hipGetLastError());
     auto capture = op.capture;
     if (gpu.tp_size > 1) {
+        const int shared_owner = shared_expert_owner_rank(layer, rank, gpu.tp_size);
+        const bool owns_shared = rank == shared_owner;
+        const bool overlap = owns_shared && (!capture || (x.rows > 1 && capture->continuous()));
         Mat shared{};
-        const bool overlap = !capture || (x.rows > 1 && capture->continuous());
         if (overlap)
             shared = start_shared_experts(op, prefix + "shared_experts", x);
         auto *result_f32 = static_cast<float *>(op.arena.next(size_t(x.rows) * 1536 * sizeof(float)));
         Mat result = decode_experts(op, layer, latent, reinterpret_cast<Plan *>(packets), op.stream, result_f32);
-        gpu.tp_sum_f32(result.p, result_f32, rank, result.bytes(), capture);
-        gpu.ep_reduce(result.p, rank, result.bytes(), capture);
         if (overlap)
             checked(hipStreamWaitEvent(op.stream, gpu.local_done[rank], 0));
-        else
+        else if (owns_shared)
             shared = feedforward(op, prefix + "shared_experts", x);
+        else
+            shared = op.mat(x.rows, 3072);
+        uint16_t *shared_ptr = shared.p;
+        gpu.moe_sum(result.p, result_f32, shared_ptr, x.rows, shared_owner, rank, capture);
+        shared.p = shared_ptr;
         if (gpu.expert_begin[rank]) {
             checked(hipEventSynchronize(gpu.expert_end[rank]));
             float ms;
             checked(hipEventElapsedTime(&ms, gpu.expert_begin[rank], gpu.expert_end[rank]));
             gpu.expert_ms[rank] += ms;
         }
-        return op.norm(op.add(shared, op.linear(prefix + "routed_expert_up_proj", result)),
+        return op.norm_sum(shared, op.linear(prefix + "routed_expert_up_proj", result),
                        prefix + "combine_output_norm.weight");
     }
     std::array<Plan *, 4> received{};
@@ -679,7 +685,7 @@ Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent,
         }
         checked(hipSetDevice(gpu.physical[rank]));
     }
-    return op.norm(op.add(shared, op.linear(prefix + "routed_expert_up_proj", result)),
+    return op.norm_sum(shared, op.linear(prefix + "routed_expert_up_proj", result),
                    prefix + "combine_output_norm.weight");
 }
 __global__ void pack_prefill(Mat latent, const Hy4Route *routes, const int *owners, int groups, unsigned peers,
@@ -911,7 +917,7 @@ Mat feedforward(Ops &op, const std::string &p, Mat x, bool clip) {
     Mat up = op.linear(p + ".up_proj", x);
     return op.linear(p + ".down_proj", op.swiglu(gate, up, clip));
 }
-static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat latent, const Hy4Route *picks) {
+static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat latent, const Hy4Route *picks, Mat shared) {
     auto &gpu = op.gpu;
     int groups = gpu.tp_size == 1 ? gpu.ep_size : 1;
     const int moe_groups = gpu.tp_size == 4 ? 4 : gpu.ep_size;
@@ -919,14 +925,24 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
     if (groups > 1)
         for (int owner : gpu.model.owners[layer - 1])
             active |= 1u << owner;
-    Mat shared{};
-    const bool overlap_shared = gpu.tp_size > 1 && (!op.capture || op.capture->continuous());
-    const bool overlap_shared_with_comm = overlap_shared && x.rows >= 256;
-    if (overlap_shared && !overlap_shared_with_comm)
+    const int shared_owner = shared_expert_owner_rank(layer, op.rank, gpu.tp_size);
+    const bool owns_shared = op.rank == shared_owner;
+    const bool async_shared_bcast = gpu.tp_size > 1 && x.rows >= 256 && !op.capture && gpu.tp_eager_gpu_barrier;
+    const bool early_async_bcast = async_shared_bcast && gpu.tp_size == 4;
+    const bool overlap_shared =
+        gpu.tp_size > 1 && owns_shared && !async_shared_bcast && (!op.capture || op.capture->continuous());
+    if (early_async_bcast) {
+        if (!owns_shared)
+            shared = op.mat(x.rows, 3072);
+        gpu.tp_bcast_shared_async(shared.p, size_t(x.rows) * 3072u * sizeof(uint16_t), shared_owner, op.rank);
+    } else if (overlap_shared) {
         shared = start_shared_experts(op, p + "shared_experts", x);
+    }
     Mat result = op.mat(x.rows, 1536);
-    float *result_f32 = gpu.tp_size > 1 ? static_cast<float *>(op.arena.next(size_t(x.rows) * 1536 * sizeof(float)))
-                                        : nullptr;
+    if (gpu.tp_size > 1 && !owns_shared && !async_shared_bcast)
+        shared = op.mat(x.rows, 3072);
+    float *result_f32 =
+        gpu.tp_size > 1 ? static_cast<float *>(op.arena.next(size_t(x.rows) * 1536 * sizeof(float))) : nullptr;
     auto mark = op.arena.cursor;
     const bool use_cpu = (groups == 1 && gpu.tp_size == 1 && gpu.cpu_moe != nullptr);
     const int *layer_owners = gpu.moe_owners[op.rank] + (layer - 1) * 512;
@@ -1020,17 +1036,30 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
         }
         op.arena.cursor = mark;
     }
-    if (overlap_shared_with_comm)
-        shared = start_shared_experts(op, p + "shared_experts", x);
-    if (gpu.tp_size > 1) {
-        gpu.tp_sum_f32(result.p, result_f32, op.rank, result.bytes(), op.capture);
-        gpu.ep_reduce(result.p, op.rank, result.bytes(), op.capture);
+    if (async_shared_bcast) {
+        if (!early_async_bcast) {
+            if (owns_shared)
+                shared = start_shared_experts(op, p + "shared_experts", x, false);
+            else
+                shared = op.mat(x.rows, 3072);
+            gpu.tp_bcast_shared_async(shared.p, size_t(x.rows) * 3072u * sizeof(uint16_t), shared_owner, op.rank);
+        }
+        gpu.tp_sum_f32(result.p, result_f32, op.rank, result.bytes(), nullptr);
+        gpu.ep_reduce(result.p, op.rank, result.bytes(), nullptr);
+        Mat routed_up = op.linear(p + "routed_expert_up_proj", result);
+        checked(hipStreamWaitEvent(op.stream, gpu.local_done[shared_owner], 0));
+        return op.norm_sum(shared, routed_up, p + "combine_output_norm.weight");
     }
     if (overlap_shared)
         checked(hipStreamWaitEvent(op.stream, gpu.local_done[op.rank], 0));
-    else
+    else if (owns_shared)
         shared = feedforward(op, p + "shared_experts", x);
-    return op.norm(op.add(shared, op.linear(p + "routed_expert_up_proj", result)), p + "combine_output_norm.weight");
+    if (gpu.tp_size > 1) {
+        uint16_t *shared_ptr = shared.p;
+        gpu.moe_sum(result.p, result_f32, shared_ptr, x.rows, shared_owner, op.rank, op.capture);
+        shared.p = shared_ptr;
+    }
+    return op.norm_sum(shared, op.linear(p + "routed_expert_up_proj", result), p + "combine_output_norm.weight");
 }
 
 void route_select(Ops &op, Mat x, const uint16_t *weight, const float *bias, const float *w_norms, Hy4Route *picks,
@@ -1067,6 +1096,10 @@ void route_select(Ops &op, Mat x, const uint16_t *weight, const float *bias, con
 
 Mat moe(Ops &op, int layer, Mat x) {
     std::string p = "model.layers." + std::to_string(layer) + ".mlp.";
+    Mat shared_prefill{};
+    if (op.gpu.tp_size == 4 && x.rows >= 256 && !op.capture && op.gpu.tp_eager_gpu_barrier &&
+        shared_expert_owned(layer, op.rank, op.gpu.tp_size))
+        shared_prefill = start_shared_experts(op, p + "shared_experts", x, false);
     Mat latent = op.linear(p + "routed_expert_down_proj", x);
     if (op.gpu.persistent_moe && x.rows == 1 && x.cols == 3072 && op.gpu.ep_size == 1 && op.gpu.tp_size == 1 &&
         !op.gpu.expert_begin[op.rank]) {
@@ -1107,6 +1140,6 @@ Mat moe(Ops &op, int layer, Mat x) {
         return decode_moe<Hy4GroupedPlan>(op, layer, p, x, latent, picks);
     if (Hy4MoePlan::supports(x.rows))
         return decode_moe<Hy4MoePlan>(op, layer, p, x, latent, picks);
-    return prefill_moe(op, layer, p, x, latent, picks);
+    return prefill_moe(op, layer, p, x, latent, picks, shared_prefill);
 }
 }

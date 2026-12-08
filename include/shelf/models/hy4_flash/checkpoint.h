@@ -32,6 +32,20 @@ struct WeightFile {
 
 void copy_weight_host(const Weight &weight, size_t byte_offset, size_t count, void *dst);
 
+inline int shared_expert_owner_lane(int layer, int tp_size) {
+    return tp_size > 1 ? (layer - 1) % tp_size : 0;
+}
+
+inline int shared_expert_owner_rank(int layer, int rank, int tp_size) {
+    if (tp_size <= 1)
+        return 0;
+    return (rank / tp_size) * tp_size + shared_expert_owner_lane(layer, tp_size);
+}
+
+inline bool shared_expert_owned(int layer, int rank, int tp_size) {
+    return rank == shared_expert_owner_rank(layer, rank, tp_size);
+}
+
 struct Checkpoint {
     Checkpoint() = default;
     Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &owners, int ep_size,

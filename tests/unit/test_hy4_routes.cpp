@@ -325,5 +325,67 @@ int main() {
         }
         check(threw, "射影表の長さ違反が検出されません");
     }
+    {
+        for (int ep : {1, 2, 3, 4}) {
+            for (int layer = 1; layer <= 41; ++layer) {
+                int owners_count = 0;
+                for (int r = 0; r < ep; ++r) {
+                    const bool owned = shared_expert_owned(layer, r, 1);
+                    check(owned == (r == 0), "TP=1 の shared_experts 所有判定が不正です");
+                    check(shared_expert_owner_rank(layer, r, 1) == 0, "TP=1 の shared_experts 所有 rank が不正です");
+                    owners_count += owned ? 1 : 0;
+                }
+                check(owners_count == 1, "TP=1 で shared_experts の所有数が 1 ではありません");
+            }
+        }
+        {
+            std::array<int, 2> counts{};
+            for (int layer = 1; layer <= 41; ++layer) {
+                int owners_count = 0;
+                for (int r = 0; r < 2; ++r) {
+                    const bool owned = shared_expert_owned(layer, r, 2);
+                    owners_count += owned ? 1 : 0;
+                    counts[r] += owned ? 1 : 0;
+                }
+                check(owners_count == 1, "TP=2/EP=1 で shared_experts の所有数が 1 ではありません");
+            }
+            check(counts[0] == 21 && counts[1] == 20, "TP=2/EP=1 の shared_experts 配分件数が不正です");
+        }
+        {
+            std::array<int, 4> counts{};
+            for (int layer = 1; layer <= 41; ++layer) {
+                for (int ep_group = 0; ep_group < 2; ++ep_group) {
+                    int group_owners = 0;
+                    const int expected_owner = ep_group * 2 + ((layer - 1) % 2);
+                    for (int lane = 0; lane < 2; ++lane) {
+                        const int r = ep_group * 2 + lane;
+                        const bool owned = shared_expert_owned(layer, r, 2);
+                        check(shared_expert_owner_rank(layer, r, 2) == expected_owner,
+                              "TP=2/EP=2 の TP グループ内 shared_experts 所有 rank が不正です");
+                        group_owners += owned ? 1 : 0;
+                        counts[r] += owned ? 1 : 0;
+                    }
+                    check(group_owners == 1, "TP=2/EP=2 の TP グループ内 shared_experts 所有数が 1 ではありません");
+                }
+            }
+            check(counts == std::array<int, 4>{21, 20, 21, 20}, "TP=2/EP=2 の shared_experts 配分件数が不正です");
+        }
+        {
+            std::array<int, 4> counts{};
+            for (int layer = 1; layer <= 41; ++layer) {
+                int owners_count = 0;
+                const int expected_owner = (layer - 1) % 4;
+                for (int r = 0; r < 4; ++r) {
+                    const bool owned = shared_expert_owned(layer, r, 4);
+                    check(shared_expert_owner_rank(layer, r, 4) == expected_owner,
+                          "TP=4/EP=1 の shared_experts 所有 rank が不正です");
+                    owners_count += owned ? 1 : 0;
+                    counts[r] += owned ? 1 : 0;
+                }
+                check(owners_count == 1, "TP=4/EP=1 で shared_experts の所有数が 1 ではありません");
+            }
+            check(counts == std::array<int, 4>{11, 10, 10, 10}, "TP=4/EP=1 の shared_experts 配分件数が不正です");
+        }
+    }
     return failures ? 1 : 0;
 }

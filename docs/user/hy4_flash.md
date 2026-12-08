@@ -58,7 +58,7 @@ TP の all-reduce により加算順が変わるため、EP のみの構成と�
 
 ## EP=1 × TP=4 の例
 
-R9700 × 4 で Attention / Layer 0 MLP / LM head / DFly2 を 4 分割し、`shared_experts` を全 rank に複製、routed expert を 4 GPU へ均等分散する（`attn_tp=4, moe_ep=4`）。配置表は `--tensor-parallel 4` を指定して生成する。
+R9700 × 4 で Attention / Layer 0 MLP / LM head / DFly2 を 4 分割し、各層の `shared_experts` を 1 枚に配置する。routed expert は配置表に従って 4 枚に分散する（`attn_tp=4, moe_ep=4`）。配置表は `--tensor-parallel 4` を指定して生成する。
 
 ```bash
 python3 tools/hy4_flash/placement.py /path/to/model --draft /path/to/dfly \

@@ -140,14 +140,14 @@ __global__ void normalize_from(Mat x, Param weight, Mat y, float eps, int first,
         y.p[by + c] =
             f32_to_bf16_rne_device(round_bf16(value(x, bx + c) * inv) * (weight.p ? read(weight, c) : 1.f));
 }
-__global__ void norm_bias_kernel(Mat x, const uint16_t *bias, Param weight, Mat y, float eps) {
+__global__ void norm_bias_kernel(Mat x, const uint16_t *bias, int bias_stride, Param weight, Mat y, float eps) {
     __shared__ float scratch[32];
     size_t base = size_t(blockIdx.x) * x.cols;
     uint16_t vals[12];
     int n = 0;
     float sum = 0;
     for (int c = threadIdx.x; c < x.cols; c += 256) {
-        float v = bf16_bits_to_f32(x.p[base + c]) + bf16_bits_to_f32(bias[c]);
+        float v = bf16_bits_to_f32(x.p[base + c]) + bf16_bits_to_f32(bias[size_t(blockIdx.x) * bias_stride + c]);
         vals[n] = f32_to_bf16_rne_device(v);
         float r = bf16_bits_to_f32(vals[n]);
         sum += r * r;
@@ -436,12 +436,45 @@ void checked(hipError_t e) {
 namespace {
 __global__ void peer_copy_kernel(uint8_t *dst, const uint8_t *src, size_t bytes) {
     size_t offset = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 16;
-    if (offset + 16 <= bytes) {
+    const uintptr_t addresses = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+    if ((addresses & 15u) == 0 && offset + 16 <= bytes) {
         *reinterpret_cast<uint4 *>(dst + offset) = *reinterpret_cast<const uint4 *>(src + offset);
         return;
     }
-    for (size_t i = offset; i < bytes; ++i)
+    for (size_t i = offset; i < bytes && i < offset + 16; ++i)
         dst[i] = src[i];
+}
+__global__ void copy_pair_kernel(uint4 *dst0, const uint4 *src0, uint4 *dst1, const uint4 *src1, size_t vectors) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < vectors) {
+        dst0[i] = src0[i];
+        dst1[i] = src1[i];
+    }
+}
+__global__ void peer_copy_3_vec_kernel(uint8_t *d0, uint8_t *d1, uint8_t *d2, const uint8_t *src, size_t bytes) {
+    size_t offset = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 16;
+    if (offset + 16 <= bytes) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(src + offset);
+        *reinterpret_cast<uint4 *>(d0 + offset) = v;
+        *reinterpret_cast<uint4 *>(d1 + offset) = v;
+        *reinterpret_cast<uint4 *>(d2 + offset) = v;
+        return;
+    }
+    for (size_t i = offset; i < bytes; ++i) {
+        const uint8_t b = src[i];
+        d0[i] = b;
+        d1[i] = b;
+        d2[i] = b;
+    }
+}
+__global__ void peer_copy_3_scalar_kernel(uint8_t *d0, uint8_t *d1, uint8_t *d2, const uint8_t *src, size_t bytes) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < bytes) {
+        const uint8_t b = src[i];
+        d0[i] = b;
+        d1[i] = b;
+        d2[i] = b;
+    }
 }
 }
 void peer_copy(void *dst, const void *src, size_t bytes, hipStream_t stream) {
@@ -452,11 +485,59 @@ void peer_copy(void *dst, const void *src, size_t bytes, hipStream_t stream) {
                                                      static_cast<const uint8_t *>(src), bytes);
     checked(hipGetLastError());
 }
+void peer_copy_pair(void *dst0, const void *src0, void *dst1, const void *src1, size_t bytes, hipStream_t stream) {
+    if (!bytes)
+        return;
+    const uintptr_t addresses = reinterpret_cast<uintptr_t>(dst0) | reinterpret_cast<uintptr_t>(src0) |
+                                reinterpret_cast<uintptr_t>(dst1) | reinterpret_cast<uintptr_t>(src1);
+    if ((addresses & 15u) || bytes % 16) {
+        peer_copy(dst0, src0, bytes, stream);
+        peer_copy(dst1, src1, bytes, stream);
+        return;
+    }
+    const size_t vectors = bytes / 16;
+    copy_pair_kernel<<<(vectors + 255) / 256, 256, 0, stream>>>(static_cast<uint4 *>(dst0),
+        static_cast<const uint4 *>(src0), static_cast<uint4 *>(dst1), static_cast<const uint4 *>(src1), vectors);
+    checked(hipGetLastError());
+}
+void peer_copy_3(void *d0, void *d1, void *d2, const void *src, size_t bytes, hipStream_t stream) {
+    if (!bytes)
+        return;
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(d0) | reinterpret_cast<uintptr_t>(d1) |
+                           reinterpret_cast<uintptr_t>(d2) | reinterpret_cast<uintptr_t>(src);
+    if ((bits & 15u) == 0 && bytes >= 16) {
+        size_t threads = (bytes + 15) / 16;
+        peer_copy_3_vec_kernel<<<(threads + 255) / 256, 256, 0, stream>>>(
+            static_cast<uint8_t *>(d0), static_cast<uint8_t *>(d1), static_cast<uint8_t *>(d2),
+            static_cast<const uint8_t *>(src), bytes);
+    } else {
+        peer_copy_3_scalar_kernel<<<(bytes + 255) / 256, 256, 0, stream>>>(
+            static_cast<uint8_t *>(d0), static_cast<uint8_t *>(d1), static_cast<uint8_t *>(d2),
+            static_cast<const uint8_t *>(src), bytes);
+    }
+    checked(hipGetLastError());
+}
 namespace {
-__global__ void add_bf16_kernel(uint16_t *dst, const uint16_t *src, size_t count) {
+__global__ void add_bf16_vec_kernel(uint16_t *dst, const uint16_t *a, const uint16_t *b, size_t count) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i * 8 + 7 < count) {
+        const uint4 va = reinterpret_cast<const uint4 *>(a)[i];
+        const uint4 vb = reinterpret_cast<const uint4 *>(b)[i];
+        auto add2 = [](uint32_t x0, uint32_t x1) {
+            const float f0 = bf16_bits_to_f32(uint16_t(x0 & 0xffffu)) + bf16_bits_to_f32(uint16_t(x1 & 0xffffu));
+            const float f1 = bf16_bits_to_f32(uint16_t(x0 >> 16)) + bf16_bits_to_f32(uint16_t(x1 >> 16));
+            return uint32_t(f32_to_bf16_rne_device(f0)) | (uint32_t(f32_to_bf16_rne_device(f1)) << 16);
+        };
+        reinterpret_cast<uint4 *>(dst)[i] = {add2(va.x, vb.x), add2(va.y, vb.y), add2(va.z, vb.z), add2(va.w, vb.w)};
+        return;
+    }
+    for (size_t k = i * 8; k < count; ++k)
+        dst[k] = f32_to_bf16_rne_device(bf16_bits_to_f32(a[k]) + bf16_bits_to_f32(b[k]));
+}
+__global__ void add_bf16_kernel(uint16_t *dst, const uint16_t *a, const uint16_t *b, size_t count) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < count)
-        dst[i] = f32_to_bf16_rne_device(bf16_bits_to_f32(dst[i]) + bf16_bits_to_f32(src[i]));
+        dst[i] = f32_to_bf16_rne_device(bf16_bits_to_f32(a[i]) + bf16_bits_to_f32(b[i]));
 }
 __global__ void sum_bf16_4_vec_kernel(uint16_t *dst, const uint16_t *s0, const uint16_t *s1, const uint16_t *s2,
                                       const uint16_t *s3, size_t count) {
@@ -487,14 +568,39 @@ __global__ void sum_bf16_4_scalar_kernel(uint16_t *dst, const uint16_t *s0, cons
         dst[i] = f32_to_bf16_rne_device(bf16_bits_to_f32(s0[i]) + bf16_bits_to_f32(s1[i]) +
                                         bf16_bits_to_f32(s2[i]) + bf16_bits_to_f32(s3[i]));
 }
-__global__ void add_f32_to_bf16_kernel(uint16_t *dst, const float *s0, const float *s1, size_t count) {
+template<bool Forward>
+__global__ void add_f32_to_bf16_vec_kernel(uint16_t *dst, uint16_t *peer_dst, const float *s0, const float *s1, size_t count) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count)
-        dst[i] = f32_to_bf16_rne_device(s0[i] + s1[i]);
+    if (i * 4 + 3 < count) {
+        const float4 a = reinterpret_cast<const float4 *>(s0)[i];
+        const float4 b = reinterpret_cast<const float4 *>(s1)[i];
+        uint2 out;
+        out.x = uint32_t(f32_to_bf16_rne_device(a.x + b.x)) | (uint32_t(f32_to_bf16_rne_device(a.y + b.y)) << 16);
+        out.y = uint32_t(f32_to_bf16_rne_device(a.z + b.z)) | (uint32_t(f32_to_bf16_rne_device(a.w + b.w)) << 16);
+        reinterpret_cast<uint2 *>(dst)[i] = out;
+        if constexpr (Forward)
+            reinterpret_cast<uint2 *>(peer_dst)[i] = out;
+        return;
+    }
+    for (size_t k = i * 4; k < count; ++k) {
+        const uint16_t sum = f32_to_bf16_rne_device(s0[k] + s1[k]);
+        dst[k] = sum;
+        if constexpr (Forward)
+            peer_dst[k] = sum;
+    }
 }
-__global__ void sum_f32_to_bf16_4_vec_kernel(uint16_t *dst, const float *s0, const float *s1, const float *s2,
-                                             const float *s3, size_t count) {
+template<bool Forward>
+__global__ void add_f32_to_bf16_kernel(uint16_t *dst, uint16_t *peer_dst, const float *s0, const float *s1, size_t count) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const uint16_t sum = f32_to_bf16_rne_device(s0[i] + s1[i]);
+        dst[i] = sum;
+        if constexpr (Forward)
+            peer_dst[i] = sum;
+    }
+}
+__device__ void store_tp4_sum(uint16_t *dst, const float *s0, const float *s1, const float *s2, const float *s3,
+                              size_t count, size_t i) {
     if (i * 4 + 3 < count) {
         float4 a = reinterpret_cast<const float4 *>(s0)[i];
         float4 b = reinterpret_cast<const float4 *>(s1)[i];
@@ -511,6 +617,28 @@ __global__ void sum_f32_to_bf16_4_vec_kernel(uint16_t *dst, const float *s0, con
     for (size_t k = i * 4; k < count; ++k)
         dst[k] = f32_to_bf16_rne_device(s0[k] + s1[k] + s2[k] + s3[k]);
 }
+__global__ void sum_f32_to_bf16_4_vec_kernel(uint16_t *dst, const float *s0, const float *s1, const float *s2,
+                                             const float *s3, size_t count) {
+    store_tp4_sum(dst, s0, s1, s2, s3, count, size_t(blockIdx.x) * blockDim.x + threadIdx.x);
+}
+struct SumDestinations {
+    uint16_t *ptr[4];
+};
+__global__ void sum_to_four_kernel(SumDestinations dst, const float *s0, const float *s1, const float *s2,
+                                   const float *s3, size_t count) {
+    const size_t i = size_t(blockIdx.x / 4) * blockDim.x + threadIdx.x;
+    store_tp4_sum(dst.ptr[blockIdx.x % 4], s0, s1, s2, s3, count, i);
+}
+struct SliceTransfers {
+    uint4 *dst[3];
+    const uint4 *src[3];
+};
+__global__ void scatter_slices_kernel(SliceTransfers transfers, size_t vectors) {
+    const size_t i = size_t(blockIdx.x / 3) * blockDim.x + threadIdx.x;
+    const unsigned peer = blockIdx.x % 3;
+    if (i < vectors)
+        transfers.dst[peer][i] = transfers.src[peer][i];
+}
 __global__ void sum_f32_to_bf16_4_scalar_kernel(uint16_t *dst, const float *s0, const float *s1, const float *s2,
                                                 const float *s3, size_t count) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -518,13 +646,24 @@ __global__ void sum_f32_to_bf16_4_scalar_kernel(uint16_t *dst, const float *s0, 
         dst[i] = f32_to_bf16_rne_device(s0[i] + s1[i] + s2[i] + s3[i]);
 }
 }
-void tp_add_bf16(void *dst, const void *src, size_t bytes, hipStream_t stream) {
+void tp_add_bf16_out(void *dst, const void *a, const void *b, size_t bytes, hipStream_t stream) {
     if (!bytes)
         return;
     size_t count = bytes / 2;
-    add_bf16_kernel<<<(count + 255) / 256, 256, 0, stream>>>(static_cast<uint16_t *>(dst),
-                                                  static_cast<const uint16_t *>(src), count);
+    const uintptr_t bits =
+        reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b);
+    if ((bits & 15u) == 0 && count >= 8) {
+        size_t vecs = (count + 7) / 8;
+        add_bf16_vec_kernel<<<(vecs + 255) / 256, 256, 0, stream>>>(
+            static_cast<uint16_t *>(dst), static_cast<const uint16_t *>(a), static_cast<const uint16_t *>(b), count);
+    } else {
+        add_bf16_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
+            static_cast<uint16_t *>(dst), static_cast<const uint16_t *>(a), static_cast<const uint16_t *>(b), count);
+    }
     checked(hipGetLastError());
+}
+void tp_add_bf16(void *dst, const void *src, size_t bytes, hipStream_t stream) {
+    tp_add_bf16_out(dst, dst, src, bytes, stream);
 }
 struct alignas(8) TpArgmaxPair {
     float val;
@@ -608,11 +747,27 @@ void tp_sum_bf16_4(void *dst, const void *s0, const void *s1, const void *s2, co
     }
     checked(hipGetLastError());
 }
-void tp_add_f32_to_bf16(void *dst, const float *s0, const float *s1, size_t count, hipStream_t stream) {
+template<bool Forward>
+static void launch_pair_sum(void *dst, uint16_t *peer_dst, const float *s0, const float *s1, size_t count, hipStream_t stream) {
     if (!count)
         return;
-    add_f32_to_bf16_kernel<<<(count + 255) / 256, 256, 0, stream>>>(static_cast<uint16_t *>(dst), s0, s1, count);
+    const uintptr_t fbits = reinterpret_cast<uintptr_t>(s0) | reinterpret_cast<uintptr_t>(s1);
+    const uintptr_t dbits = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(peer_dst);
+    if ((dbits & 7u) == 0 && (fbits & 15u) == 0 && count >= 4) {
+        size_t vecs = (count + 3) / 4;
+        add_f32_to_bf16_vec_kernel<Forward><<<(vecs + 255) / 256, 256, 0, stream>>>(
+            static_cast<uint16_t *>(dst), peer_dst, s0, s1, count);
+    } else {
+        add_f32_to_bf16_kernel<Forward><<<(count + 255) / 256, 256, 0, stream>>>(static_cast<uint16_t *>(dst), peer_dst, s0, s1, count);
+    }
     checked(hipGetLastError());
+}
+void tp_add_f32_to_bf16(void *dst, const float *s0, const float *s1, size_t count, hipStream_t stream,
+                        void *peer_dst) {
+    if (peer_dst)
+        launch_pair_sum<true>(dst, static_cast<uint16_t *>(peer_dst), s0, s1, count, stream);
+    else
+        launch_pair_sum<false>(dst, nullptr, s0, s1, count, stream);
 }
 void tp_sum_f32_to_bf16_4(void *dst, const float *s0, const float *s1, const float *s2, const float *s3,
                           size_t count, hipStream_t stream) {
@@ -629,6 +784,43 @@ void tp_sum_f32_to_bf16_4(void *dst, const float *s0, const float *s1, const flo
             static_cast<uint16_t *>(dst), s0, s1, s2, s3, count);
     }
     checked(hipGetLastError());
+}
+void tp4_scatter_slices(const std::array<void *, 3> &dst, const std::array<const float *, 3> &src,
+                         size_t count, hipStream_t stream) {
+    if (!count)
+        return;
+    uintptr_t addresses = 0;
+    for (int i = 0; i < 3; ++i)
+        addresses |= reinterpret_cast<uintptr_t>(src[i]) | reinterpret_cast<uintptr_t>(dst[i]);
+    if (count % 4 || (addresses & 15u)) {
+        for (int i = 0; i < 3; ++i)
+            peer_copy(dst[i], src[i], count * sizeof(float), stream);
+        return;
+    }
+    SliceTransfers transfers{};
+    for (int i = 0; i < 3; ++i) {
+        transfers.dst[i] = static_cast<uint4 *>(dst[i]);
+        transfers.src[i] = reinterpret_cast<const uint4 *>(src[i]);
+    }
+    const size_t vectors = count / 4;
+    scatter_slices_kernel<<<3 * ((vectors + 255) / 256), 256, 0, stream>>>(transfers, vectors);
+    checked(hipGetLastError());
+}
+bool tp4_sum_to_four(const std::array<void *, 4> &dst, const std::array<const void *, 4> &src,
+                     size_t count, hipStream_t stream) {
+    SumDestinations targets{};
+    for (int i = 0; i < 4; ++i) {
+        if ((reinterpret_cast<uintptr_t>(dst[i]) & 7u) || (reinterpret_cast<uintptr_t>(src[i]) & 15u))
+            return false;
+        targets.ptr[i] = static_cast<uint16_t *>(dst[i]);
+    }
+    if (count) {
+        sum_to_four_kernel<<<4 * ((count + 1023) / 1024), 256, 0, stream>>>(
+            targets, static_cast<const float *>(src[0]), static_cast<const float *>(src[1]),
+            static_cast<const float *>(src[2]), static_cast<const float *>(src[3]), count);
+        checked(hipGetLastError());
+    }
+    return true;
 }
 void tp_argmax_pack(const float *vals, const int *ids, void *out_pairs, int rows, hipStream_t stream) {
     if (rows <= 0)
@@ -705,9 +897,8 @@ Mat Ops::linear(const std::string &name, Mat x) {
         splits *= 2;
     auto partial = static_cast<float *>(arena.next(size_t(x.rows) * pn * 4 * splits));
     auto expanded = x.rows >= 256 ? static_cast<int8_t *>(arena.next(size_t(pk) * pn)) : nullptr;
-    float *f32 = gpu.tp_size > 1 && gpu.model.row_parallel(name, rank)
-                     ? static_cast<float *>(arena.next(y.bytes() * 2))
-                     : nullptr;
+    float *f32 =
+        gpu.tp_size > 1 && gpu.model.row_parallel(name, rank) ? static_cast<float *>(arena.next(y.bytes() * 2)) : nullptr;
     checked(shelf_hy4_linear_workspace(x.p, static_cast<const uint16_t *>(param(name + ".suh").p),
                              static_cast<const uint16_t *>(param(name + ".svh").p),
                              static_cast<const uint32_t *>(param(name + ".trellis").p), codes, scales, partial,
@@ -732,10 +923,18 @@ Mat Ops::norm_from(Mat x, int first, int width, const std::string &key, float ep
     checked(hipGetLastError());
     return y;
 }
+Mat Ops::norm_sum(Mat a, Mat b, const std::string &key) {
+    if (a.rows != b.rows || a.cols != b.cols || a.cols > 3072)
+        throw std::invalid_argument("加算と正規化の行列形状が不正です");
+    Mat y = mat(a.rows, a.cols);
+    norm_bias_kernel<<<a.rows, 256, 0, stream>>>(a, b.p, b.cols, param(key), y, 1e-5f);
+    checked(hipGetLastError());
+    return y;
+}
 Mat Ops::norm_bias(Mat x, const uint16_t *bias, const std::string &key, float eps) {
     Mat y = mat(x.rows, x.cols);
     Param w = key.empty() ? Param{} : param(key);
-    norm_bias_kernel<<<x.rows, 256, 0, stream>>>(x, bias, w, y, eps);
+    norm_bias_kernel<<<x.rows, 256, 0, stream>>>(x, bias, 0, w, y, eps);
     checked(hipGetLastError());
     return y;
 }

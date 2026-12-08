@@ -44,6 +44,7 @@ std::string base_name(const std::string &key) {
     return key;
 }
 bool expert_name(const std::string &base) { return base.find(".mlp.experts.") != std::string::npos; }
+bool shared_expert_name(const std::string &base) { return base.find(".mlp.shared_experts.") != std::string::npos; }
 bool draft_name(const std::string &base) { return base.starts_with("model.dfly_layers."); }
 bool lm_head_tp_enabled(int ranks) {
     if (ranks <= 1 || 120832 % (ranks * 128) != 0)
@@ -722,20 +723,14 @@ void Checkpoint::load(const Path &directory, bool draft) {
             const bool lm_head_slice = split_lm_head && base == "lm_head";
             const bool rank0_draft = draft && dfly_single_gpu;
             std::vector<int> targets;
-            const int mg = moe_groups();
-            if (expert_name(base)) {
-                int layer = 0, e = 0;
-                require(sscanf(key.c_str(), "model.layers.%d.mlp.experts.%d.", &layer, &e) == 2 && layer >= 1 &&
-                            layer <= 41 && e >= 0 && e < 512,
-                        "expert 名が不正です");
-                int group = owners[layer - 1][e];
-                require(group >= 0 && group < mg, "expert の所有 group が不正です");
-                if (tp == 4) {
-                    targets.push_back(group);
-                } else {
-                    for (int t = 0; t < tp; ++t)
-                        targets.push_back(group * tp + t);
-                }
+            if (shared_expert_name(base)) {
+                int layer = 0;
+                require(sscanf(key.c_str(), "model.layers.%d.mlp.shared_experts.", &layer) == 1 && layer >= 1 &&
+                            layer <= 41,
+                        "shared_experts 名が不正です");
+                for (int r = 0; r < ranks; ++r)
+                    if (shared_expert_owned(layer, r, tp))
+                        targets.push_back(r);
             } else if (rank0_draft) {
                 targets.push_back(0);
             } else {
@@ -744,10 +739,7 @@ void Checkpoint::load(const Path &directory, bool draft) {
                         targets.push_back(r);
             }
             const Split split = split_name(base, tp, split_lm_head, dfly_single_gpu);
-            const bool quantized = shape.contains(base) || expert_name(base);
-            const auto dims = shape.contains(base) ? shape.at(base)
-                                                   : (expert_name(base) ? std::array<int, 2>{1536, 1536}
-                                                                        : std::array<int, 2>{0, 0});
+            const auto logical_shape = shape.find(base);
             const int slice_parts = lm_head_slice ? ranks : (rank0_draft ? 1 : tp);
             for (int r : targets) {
                 const int slice_rank = lm_head_slice ? r : (rank0_draft ? 0 : (r % tp));
@@ -758,9 +750,9 @@ void Checkpoint::load(const Path &directory, bool draft) {
                 auto [it, ok] = local[r].emplace(key, std::move(view));
                 require(ok, "tensor 名の重複: " + key);
                 upload_order[r].push_back(&it->second);
-                if (quantized) {
+                if (logical_shape != shape.end()) {
                     auto &logical = local_shape[r][base];
-                    logical = dims;
+                    logical = logical_shape->second;
                     if (split == Split::N)
                         logical[1] /= slice_parts;
                     else if (split == Split::K)

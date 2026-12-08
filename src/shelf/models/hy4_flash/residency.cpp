@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
 #include <future>
 #include <limits>
 #include <numeric>
@@ -24,6 +25,22 @@ size_t align(size_t n) { return (n + 255) & ~size_t(255); }
 void check(hipError_t e) {
     if (e != hipSuccess)
         throw std::runtime_error(hipGetErrorString(e));
+}
+constexpr size_t peer_copy_3_max_bytes = 1u << 20;
+void tp4_eager_copy(void *dst, const void *src, size_t bytes, hipStream_t stream) {
+    if (bytes >= (256u << 10))
+        check(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream));
+    else
+        peer_copy(dst, src, bytes, stream);
+}
+void peer_copy_fanout(void *d0, void *d1, void *d2, const void *src, size_t bytes, hipStream_t stream) {
+    if (bytes <= peer_copy_3_max_bytes) {
+        peer_copy_3(d0, d1, d2, src, bytes, stream);
+        return;
+    }
+    peer_copy(d0, src, bytes, stream);
+    peer_copy(d1, src, bytes, stream);
+    peer_copy(d2, src, bytes, stream);
 }
 }
 void *Region::next(size_t length) {
@@ -94,6 +111,16 @@ uint32_t Residency::resolve_dfly_head_screen_hot() {
     if (err != std::errc{} || p != env + std::strlen(env) || value > kernel::kHeadScreenMaxHot)
         throw std::invalid_argument("SHELF_HY4_DFLY_HEAD_SCREEN_HOT は 0〜128 で指定してください");
     return static_cast<uint32_t>(value);
+}
+bool Residency::resolve_eager_gpu_barrier() {
+    const char *env = std::getenv("SHELF_HY4_EAGER_GPU_BARRIER");
+    if (!env || !*env)
+        return true;
+    if (std::string_view(env) == "0")
+        return false;
+    if (std::string_view(env) == "1")
+        return true;
+    throw std::invalid_argument("SHELF_HY4_EAGER_GPU_BARRIER は 0 または 1 で指定してください");
 }
 size_t Residency::dfly_head_overhead_bytes(int rank) const {
     constexpr size_t full_trellis_bytes = size_t(3072 / 16) * (hy4_vocab_size / 16) * 96u * sizeof(uint16_t);
@@ -505,7 +532,7 @@ void Residency::reserve_experts(int r, Region &buffer) {
     check(hipMemset(moe_counts[r], 0, 12 * sizeof(uint64_t)));
     check(hipStreamCreateWithFlags(&local_expert[r], hipStreamNonBlocking));
     create_event(local_ready[r], r, hipEventDisableTiming);
-    create_event(local_done[r], r, hipEventDisableTiming);
+    create_event(local_done[r], r, tp_size > 1 ? hipEventDisableTiming | hipEventReleaseToSystem : hipEventDisableTiming);
 }
 
 void Residency::collect_route_counts(int rank) {
@@ -663,6 +690,44 @@ bool Residency::configure_transports(PeerProbe probe) {
             }
         }
     }
+    bool distinct = ranks > 1;
+    for (int i = 0; i < ranks && distinct; ++i)
+        for (int j = i + 1; j < ranks && distinct; ++j)
+            if (physical[i] == physical[j])
+                distinct = false;
+    bool all_push = push && ranks > 1;
+    for (int s = 0; s < ranks && all_push; ++s)
+        for (int d = 0; d < ranks && all_push; ++d)
+            if (s != d && !peer[s][d])
+                all_push = false;
+    tp_eager_gpu_barrier = tp_size > 1 && distinct && all_push && resolve_eager_gpu_barrier();
+    if (tp_eager_gpu_barrier) {
+        const size_t sync_bytes = eager_sync_slots * 4u * sizeof(uint32_t);
+        if (!eager_sync_host) {
+            auto status = hipHostMalloc(&eager_sync_host, sync_bytes,
+                                        hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable);
+            if (status != hipSuccess) {
+                (void)hipGetLastError();
+                tp_eager_gpu_barrier = false;
+            }
+        }
+        if (tp_eager_gpu_barrier) {
+            std::memset(eager_sync_host, 0, sync_bytes);
+            for (int r = 0; r < ranks; ++r) {
+                check(hipSetDevice(physical[r]));
+                if (!eager_epoch_dev[r])
+                    check(hipMalloc(reinterpret_cast<void **>(&eager_epoch_dev[r]),
+                                    eager_sync_slots * sizeof(uint32_t)));
+                check(hipMemset(eager_epoch_dev[r], 0, eager_sync_slots * sizeof(uint32_t)));
+                check(hipHostGetDevicePointer(reinterpret_cast<void **>(&eager_sync_dev[r]), eager_sync_host, 0));
+            }
+            eager_tp_cursor = {};
+            eager_ep_cursor = {};
+        }
+    }
+    tp_pair_parity = {};
+    ep_pair_parity = {};
+    tp_last_two_shot = {};
     check(hipSetDevice(physical[0]));
     return host_reduce;
 }
@@ -859,6 +924,8 @@ void Residency::upload() {
                     for (auto events : {&ep_ready, &ep_done, &ep_arrived, &ep_consumed})
                         create_event((*events)[r][p], r);
             }
+            for (int owner = 0; owner < ranks; ++owner)
+                create_event(bcast_ready[r][owner], r);
             if (host_reduce)
                 check(hipHostMalloc(&reduce_staging[r], tp_prefill_rows * 3072u * 2u, hipHostMallocPortable));
         }
@@ -1030,15 +1097,32 @@ void Residency::reset_collectives() {
     for (auto &barrier : ep_barrier) if (barrier) barrier->reset();
 }
 void Residency::tp_sum(void *data, int rank, size_t bytes, GraphCapture *capture) {
-    if (tp_size == 4)
-        reduce_tp4(data, rank, bytes, capture);
-    else if (tp_size > 1)
-        reduce_pair(data, rank, bytes, false, capture);
+    if (tp_size <= 1)
+        return;
+    const size_t max_chunk =
+        (!capture && tp_size == 2 && tp_eager_gpu_barrier) ? ((tp_prefill_rows * 3072u * 2u) / 2u)
+                                                           : (tp_prefill_rows * 3072u * 2u);
+    if (capture || bytes <= max_chunk) {
+        if (tp_size == 4)
+            reduce_tp4(data, rank, bytes, capture);
+        else
+            reduce_pair(data, rank, bytes, false, capture);
+        return;
+    }
+    for (size_t off = 0; off < bytes; off += max_chunk) {
+        const size_t chunk = std::min(max_chunk, bytes - off);
+        auto *ptr = static_cast<uint8_t *>(data) + off;
+        if (tp_size == 4)
+            reduce_tp4(ptr, rank, chunk, nullptr);
+        else
+            reduce_pair(ptr, rank, chunk, false, nullptr);
+    }
 }
 void Residency::tp_sum_f32(void *dst_bf16, const float *src_f32, int rank, size_t bf16_bytes, GraphCapture *capture) {
     if (tp_size <= 1)
         return;
-    const size_t max_bf16 = (tp_prefill_rows * 3072u * 2u) / 2u;
+    const size_t max_bf16 =
+        (!capture && tp_size == 2 && tp_eager_gpu_barrier) ? (6u << 20) : ((tp_prefill_rows * 3072u * 2u) / 2u);
     for (size_t off = 0; off < bf16_bytes; off += max_bf16) {
         size_t chunk = std::min(max_bf16, bf16_bytes - off);
         auto *dst = static_cast<uint8_t *>(dst_bf16) + off;
@@ -1049,16 +1133,229 @@ void Residency::tp_sum_f32(void *dst_bf16, const float *src_f32, int rank, size_
             reduce_pair(dst, rank, chunk, false, capture, src);
     }
 }
-void Residency::ep_reduce(void *data, int rank, size_t bytes, GraphCapture *capture) {
-    if (ep_size > 1)
-        reduce_pair(data, rank, bytes, true, capture);
+void Residency::moe_sum(uint16_t *routed, const float *partial, uint16_t *&shared, int rows, int owner, int rank,
+                        GraphCapture *capture) {
+    const size_t count = size_t(rows) * 1536;
+    const size_t routed_bytes = count * sizeof(uint16_t);
+    const size_t shared_bytes = count * sizeof(float);
+    constexpr size_t half_ep = tp_prefill_rows * 1536u;
+    constexpr size_t half_tp = tp_prefill_rows * 3072u;
+    if (tp_size != 2 || ep_size != 2 || !capture || !capture->continuous() || shared_bytes > half_ep) {
+        tp_sum_f32_bcast(routed, partial, shared, shared_bytes, owner, rank, routed_bytes, capture);
+        ep_reduce(routed, rank, routed_bytes, capture);
+        return;
+    }
+    tp_bytes[rank] = shared_bytes;
+    all_barrier->arrive_and_wait();
+    const bool mismatch = std::any_of(tp_bytes.begin(), tp_bytes.end(), [&](size_t bytes) {
+        return bytes != shared_bytes;
+    });
+    all_barrier->arrive_and_wait();
+    if (mismatch)
+        throw std::runtime_error("MoE の rank 間で行数が一致しません");
+    const int tp_peer = rank ^ 1, ep_peer = rank ^ 2;
+    const size_t tp_offset = capture->step_parity(0) * half_tp;
+    const size_t ep_offset = capture->step_parity(1) * half_ep;
+    auto tp_slot = [&](int r) { return static_cast<uint8_t *>(tp_recv[r]) + tp_offset; };
+    auto ep_slot = [&](int r) { return static_cast<uint8_t *>(ep_recv[r]) + ep_offset; };
+    if (rank == owner)
+        peer_copy_pair(tp_slot(tp_peer), partial, tp_slot(tp_peer) + half_ep, shared, shared_bytes, compute[rank]);
+    else
+        peer_copy(tp_slot(tp_peer), partial, shared_bytes, compute[rank]);
+    capture->sync_ranks((1u << rank) | (1u << tp_peer));
+    tp_add_f32_to_bf16(routed, partial, reinterpret_cast<const float *>(tp_slot(rank)), count, compute[rank],
+                       ep_slot(ep_peer));
+    capture->sync_ranks((1u << rank) | (1u << ep_peer));
+    tp_add_bf16(routed, ep_slot(rank), routed_bytes, compute[rank]);
+    if (rank != owner)
+        shared = reinterpret_cast<uint16_t *>(tp_slot(rank) + half_ep);
 }
-void Residency::reduce_tp4(void *data, int rank, size_t bytes, GraphCapture *capture, const float *f32_src) {
+void Residency::tp_sum_f32_bcast(void *dst_bf16, const float *src_f32, uint16_t *&bcast_data, size_t bcast_bytes,
+                                 int bcast_owner, int rank, size_t bf16_bytes, GraphCapture *capture) {
+    if (tp_size <= 1)
+        return;
+    if (!bcast_bytes) {
+        tp_sum_f32(dst_bf16, src_f32, rank, bf16_bytes, capture);
+        return;
+    }
+    if (capture) {
+        if (tp_size == 4)
+            reduce_tp4(dst_bf16, rank, bf16_bytes, capture, src_f32, &bcast_data, bcast_bytes, bcast_owner, false);
+        else
+            reduce_pair(dst_bf16, rank, bf16_bytes, false, capture, src_f32, &bcast_data, bcast_bytes, bcast_owner, false);
+        return;
+    }
+    if (tp_eager_gpu_barrier) {
+        const size_t max_r = tp_size == 4 ? (1u << 20) : (3u << 20);
+        const size_t max_b = 6u << 20;
+        if (bf16_bytes <= max_r && bcast_bytes <= max_b) {
+            if (tp_size == 4)
+                reduce_tp4(dst_bf16, rank, bf16_bytes, nullptr, src_f32, &bcast_data, bcast_bytes, bcast_owner, false);
+            else
+                reduce_pair(dst_bf16, rank, bf16_bytes, false, nullptr, src_f32, &bcast_data, bcast_bytes, bcast_owner, false);
+            return;
+        }
+        const size_t chunks = std::max((bf16_bytes + max_r - 1) / max_r, (bcast_bytes + max_b - 1) / max_b);
+        size_t r_off = 0;
+        size_t b_off = 0;
+        for (size_t c = 0; c < chunks; ++c) {
+            const size_t r_rem = bf16_bytes - r_off;
+            const size_t b_rem = bcast_bytes - b_off;
+            const size_t r_chunk = (c + 1 == chunks) ? r_rem : std::min(r_rem, ((r_rem / (chunks - c)) + 15u) & ~size_t(15));
+            const size_t b_chunk = (c + 1 == chunks) ? b_rem : std::min(b_rem, ((b_rem / (chunks - c)) + 15u) & ~size_t(15));
+            uint16_t *b_ptr = bcast_data + b_off / sizeof(uint16_t);
+            auto *r_ptr = static_cast<uint8_t *>(dst_bf16) + r_off;
+            const float *s_ptr = src_f32 + r_off / 2u;
+            if (tp_size == 4)
+                reduce_tp4(r_ptr, rank, r_chunk, nullptr, s_ptr, &b_ptr, b_chunk, bcast_owner, true);
+            else
+                reduce_pair(r_ptr, rank, r_chunk, false, nullptr, s_ptr, &b_ptr, b_chunk, bcast_owner, true);
+            r_off += r_chunk;
+            b_off += b_chunk;
+        }
+        return;
+    }
+    tp_sum_f32(dst_bf16, src_f32, rank, bf16_bytes, nullptr);
+    if (bcast_bytes > 0)
+        tp_broadcast_fallback(bcast_data, bcast_bytes, bcast_owner, rank);
+}
+void Residency::ep_reduce(void *data, int rank, size_t bytes, GraphCapture *capture) {
+    if (ep_size <= 1)
+        return;
+    const size_t max_chunk =
+        (!capture && tp_eager_gpu_barrier) ? ((tp_prefill_rows * 1536u * 2u) / 2u) : (tp_prefill_rows * 1536u * 2u);
+    if (capture || bytes <= max_chunk) {
+        reduce_pair(data, rank, bytes, true, capture);
+        return;
+    }
+    for (size_t off = 0; off < bytes; off += max_chunk) {
+        const size_t chunk = std::min(max_chunk, bytes - off);
+        reduce_pair(static_cast<uint8_t *>(data) + off, rank, chunk, true, nullptr);
+    }
+}
+void Residency::tp_bcast_shared_async(void *shared_ptr, size_t shared_bytes, int shared_owner, int rank) {
+    if (tp_size <= 1 || shared_bytes == 0)
+        return;
+    const int group = rank / tp_size;
+    const int first = group * tp_size;
+    const int end = first + tp_size;
+    check(hipSetDevice(physical[rank]));
+    tp_bcast_slot[0][rank] = shared_ptr;
+    if (rank != shared_owner) {
+        check(hipEventSynchronize(local_done[shared_owner]));
+        record_event(bcast_ready[rank][shared_owner], rank, compute[rank]);
+    }
+    tp_barrier[group]->arrive_and_wait();
+    if (rank == shared_owner) {
+        for (int dst = first; dst < end; ++dst)
+            if (dst != shared_owner)
+                check(hipStreamWaitEvent(local_expert[rank], bcast_ready[dst][rank], 0));
+        if (tp_size == 4) {
+            for (int step : {1, 2, 3})
+                tp4_eager_copy(tp_bcast_slot[0][rank ^ step], shared_ptr, shared_bytes, local_expert[rank]);
+        } else {
+            const int other = shared_owner == first ? first + 1 : first;
+            peer_copy(tp_bcast_slot[0][other], shared_ptr, shared_bytes, local_expert[rank]);
+        }
+        record_event(local_done[rank], rank, local_expert[rank]);
+    }
+}
+void Residency::tp_broadcast_fallback(uint16_t *bcast_data, size_t bcast_bytes, int bcast_owner, int rank) {
+    if (tp_size <= 1 || bcast_bytes == 0)
+        return;
+    const int group = rank / tp_size;
+    const int first = group * tp_size;
+    const int end = first + tp_size;
+    auto &barrier = tp_barrier[group];
+    bool wait_for_readers = !push;
+    for (int dst = first; dst < end; ++dst)
+        wait_for_readers |= dst != bcast_owner && !peer[bcast_owner][dst];
+    const size_t max_chunk = tp_prefill_rows * 3072u * 2u;
+    for (size_t off = 0; off < bcast_bytes; off += max_chunk) {
+        const size_t chunk = std::min(max_chunk, bcast_bytes - off);
+        auto *ptr = reinterpret_cast<uint8_t *>(bcast_data) + off;
+        const int p = tp_size == 4 ? tp_parity[rank] : tp_parity[group];
+        check(hipSetDevice(physical[rank]));
+        if (tp_recorded[rank][p])
+            check(hipEventSynchronize(tp_consumed[rank][p]));
+        tp_bcast_slot[0][rank] = ptr;
+        tp_bcast_bytes_slot[0][rank] = chunk;
+        record_event(tp_ready[rank][p], rank);
+        barrier->arrive_and_wait();
+        bool mismatch = false;
+        for (int r = first; r < end; ++r)
+            if (tp_bcast_bytes_slot[0][r] != tp_bcast_bytes_slot[0][first])
+                mismatch = true;
+        if (mismatch)
+            throw std::runtime_error("collective の転送サイズが一致しません");
+        if (rank == bcast_owner) {
+            bool need_stage = false;
+            for (int dst = first; dst < end; ++dst) {
+                if (dst == bcast_owner)
+                    continue;
+                auto mode = select_reduce_transport(push, peer[bcast_owner][dst], peer[dst][bcast_owner]);
+                if (mode == ReduceTransport::push) {
+                    check(hipStreamWaitEvent(compute[rank], tp_ready[dst][p], 0));
+                    peer_copy(tp_bcast_slot[0][dst], ptr, chunk, compute[rank]);
+                } else if (mode == ReduceTransport::host) {
+                    need_stage = true;
+                }
+            }
+            if (need_stage) {
+                for (int dst = first; dst < end; ++dst)
+                    if (dst != bcast_owner && tp_recorded[dst][p ^ 1])
+                        check(hipStreamWaitEvent(compute[rank], tp_consumed[dst][p ^ 1], 0));
+                check(hipMemcpyAsync(reduce_staging[bcast_owner], ptr, chunk, hipMemcpyDeviceToHost, compute[rank]));
+            }
+            record_event(tp_done[bcast_owner][p], bcast_owner);
+        }
+        barrier->arrive_and_wait();
+        if (rank != bcast_owner) {
+            auto mode = select_reduce_transport(push, peer[bcast_owner][rank], peer[rank][bcast_owner]);
+            if (mode == ReduceTransport::push) {
+                check(hipStreamWaitEvent(compute[rank], tp_done[bcast_owner][p], 0));
+            } else if (mode == ReduceTransport::peer) {
+                check(hipStreamWaitEvent(compute[rank], tp_ready[bcast_owner][p], 0));
+                peer_copy(ptr, tp_bcast_slot[0][bcast_owner], chunk, compute[rank]);
+            } else {
+                check(hipStreamWaitEvent(compute[rank], tp_done[bcast_owner][p], 0));
+                check(hipMemcpyAsync(ptr, reduce_staging[bcast_owner], chunk, hipMemcpyHostToDevice, compute[rank]));
+            }
+            record_event(tp_consumed[rank][p], rank);
+        }
+        if (wait_for_readers) {
+            barrier->arrive_and_wait();
+            if (rank == bcast_owner) {
+                for (int dst = first; dst < end; ++dst)
+                    if (dst != bcast_owner)
+                        check(hipStreamWaitEvent(compute[rank], tp_consumed[dst][p], 0));
+                record_event(tp_consumed[rank][p], rank);
+            }
+        } else if (rank == bcast_owner) {
+            record_event(tp_consumed[rank][p], rank);
+        }
+        tp_recorded[rank][p] = true;
+        if (tp_size == 4)
+            tp_parity[rank] ^= 1;
+        else if (rank == first)
+            tp_parity[group] ^= 1;
+        barrier->arrive_and_wait();
+    }
+}
+void Residency::reduce_tp4(void *data, int rank, size_t bytes, GraphCapture *capture, const float *f32_src,
+                           uint16_t **bcast_data, size_t bcast_bytes, int bcast_owner, bool copy_bcast) {
     const size_t src_bytes = f32_src ? bytes * 2u : bytes;
     const size_t elem_size = f32_src ? sizeof(float) : sizeof(uint16_t);
     auto slot_2m = [&](int dst, int src, int parity_idx) -> uint8_t * {
         int idx = src < dst ? src : src - 1;
         return static_cast<uint8_t *>(tp_recv[dst]) + (size_t(parity_idx) * 3 + idx) * (2u << 20);
+    };
+    auto slot_12m_routed = [&](int dst, int src, int parity_idx) -> uint8_t * {
+        int idx = src < dst ? src : src - 1;
+        return static_cast<uint8_t *>(tp_recv[dst]) + size_t(parity_idx) * (12u << 20) + size_t(idx) * (2u << 20);
+    };
+    auto slot_12m_bcast = [&](int dst, int parity_idx) -> uint8_t * {
+        return static_cast<uint8_t *>(tp_recv[dst]) + size_t(parity_idx) * (12u << 20) + (6u << 20);
     };
     auto sum4 = [&](void *dst_ptr, const void *s0, const void *s1, const void *s2, const void *s3, size_t chunk_src) {
         if (f32_src)
@@ -1069,25 +1366,145 @@ void Residency::reduce_tp4(void *data, int rank, size_t bytes, GraphCapture *cap
             tp_sum_bf16_4(dst_ptr, s0, s1, s2, s3, chunk_src, compute[rank]);
     };
     if (capture) {
-        if (src_bytes > (2u << 20))
+        if (src_bytes > (2u << 20) || bcast_bytes > (6u << 20))
             throw std::runtime_error("Graph capture の転送サイズが大きすぎます");
         const int buf_slot = int(capture->step_parity(0));
         tp_ptr[rank] = data;
         tp_src_ptr[rank] = f32_src ? static_cast<const void *>(f32_src) : data;
         tp_bytes[rank] = src_bytes;
+        tp_bcast_bytes_slot[0][rank] = bcast_bytes;
         tp_barrier[0]->arrive_and_wait();
-        const bool mismatch = tp_bytes[rank] != tp_bytes[0];
+        bool mismatch = false;
+        for (int k = 1; k < 4; ++k)
+            if (tp_bytes[k] != tp_bytes[0] || tp_bcast_bytes_slot[0][k] != tp_bcast_bytes_slot[0][0])
+                mismatch = true;
         tp_barrier[0]->arrive_and_wait();
         if (mismatch)
             throw std::runtime_error("collective の転送サイズが一致しません");
-        for (int dst = 0; dst < 4; ++dst)
-            if (dst != rank)
-                peer_copy(slot_2m(dst, rank, buf_slot), tp_src_ptr[rank], src_bytes, compute[rank]);
+        peer_copy_fanout(slot_12m_routed(rank ^ 1, rank, buf_slot), slot_12m_routed(rank ^ 2, rank, buf_slot),
+                         slot_12m_routed(rank ^ 3, rank, buf_slot), tp_src_ptr[rank], src_bytes, compute[rank]);
+        if (bcast_bytes > 0 && rank == bcast_owner)
+            peer_copy_fanout(slot_12m_bcast(rank ^ 1, buf_slot), slot_12m_bcast(rank ^ 2, buf_slot),
+                             slot_12m_bcast(rank ^ 3, buf_slot), *bcast_data, bcast_bytes, compute[rank]);
         capture->step(0);
         const void *srcs[4]{};
         for (int k = 0; k < 4; ++k)
-            srcs[k] = k == rank ? tp_src_ptr[rank] : slot_2m(rank, k, buf_slot);
+            srcs[k] = k == rank ? tp_src_ptr[rank]
+                                : slot_12m_routed(rank, k, buf_slot);
         sum4(tp_ptr[rank], srcs[0], srcs[1], srcs[2], srcs[3], src_bytes);
+        if (bcast_bytes > 0 && rank != bcast_owner)
+            *bcast_data = reinterpret_cast<uint16_t *>(slot_12m_bcast(rank, buf_slot));
+        return;
+    }
+    if (tp_eager_gpu_barrier && src_bytes <= (2u << 20) && bcast_bytes <= (6u << 20)) {
+        const int p = tp_pair_parity[rank];
+        check(hipSetDevice(physical[rank]));
+        tp_ptr_slot[p][rank] = data;
+        tp_src_slot[p][rank] = f32_src ? static_cast<const void *>(f32_src) : data;
+        tp_bytes_slot[p][rank] = src_bytes;
+        tp_bcast_bytes_slot[p][rank] = bcast_bytes;
+        tp_barrier[0]->arrive_and_wait();
+        bool mismatch = false;
+        for (int k = 1; k < 4; ++k)
+            if (tp_bytes_slot[p][k] != tp_bytes_slot[p][0] ||
+                tp_bcast_bytes_slot[p][k] != tp_bcast_bytes_slot[p][0])
+                mismatch = true;
+        if (mismatch)
+            throw std::runtime_error("collective の転送サイズが一致しません");
+        peer_copy_fanout(slot_12m_routed(rank ^ 1, rank, p), slot_12m_routed(rank ^ 2, rank, p),
+                         slot_12m_routed(rank ^ 3, rank, p), tp_src_slot[p][rank], src_bytes, compute[rank]);
+        if (bcast_bytes > 0 && rank == bcast_owner)
+            peer_copy_fanout(slot_12m_bcast(rank ^ 1, p), slot_12m_bcast(rank ^ 2, p), slot_12m_bcast(rank ^ 3, p),
+                             *bcast_data, bcast_bytes, compute[rank]);
+        const size_t s = eager_tp_cursor[rank]++ & 31u;
+        tp_graph_barrier(eager_epoch_dev[rank] + s, eager_sync_dev[rank] + s * 4u, rank, 0xfu, compute[rank]);
+        const void *srcs[4]{};
+        for (int k = 0; k < 4; ++k)
+            srcs[k] = k == rank ? tp_src_slot[p][rank] : slot_12m_routed(rank, k, p);
+        sum4(data, srcs[0], srcs[1], srcs[2], srcs[3], src_bytes);
+        if (bcast_bytes > 0 && rank != bcast_owner) {
+            uint8_t *recv_bcast = slot_12m_bcast(rank, p);
+            if (copy_bcast)
+                peer_copy(*bcast_data, recv_bcast, bcast_bytes, compute[rank]);
+            else
+                *bcast_data = reinterpret_cast<uint16_t *>(recv_bcast);
+        }
+        tp_last_two_shot[rank] = false;
+        tp_pair_parity[rank] = p ^ 1;
+        return;
+    }
+    if (tp_eager_gpu_barrier && bcast_bytes == 0 && src_bytes > (2u << 20) && src_bytes <= (24u << 20)) {
+        const int p = tp_pair_parity[rank];
+        check(hipSetDevice(physical[rank]));
+        tp_ptr_slot[p][rank] = data;
+        tp_src_slot[p][rank] = f32_src ? static_cast<const void *>(f32_src) : data;
+        tp_bytes_slot[p][rank] = src_bytes;
+        tp_barrier[0]->arrive_and_wait();
+        bool mismatch = false;
+        for (int k = 1; k < 4; ++k)
+            if (tp_bytes_slot[p][k] != tp_bytes_slot[p][0])
+                mismatch = true;
+        if (mismatch)
+            throw std::runtime_error("collective の転送サイズが一致しません");
+        if (!tp_last_two_shot[rank]) {
+            const size_t s0 = eager_tp_cursor[rank]++ & 31u;
+            tp_graph_barrier(eager_epoch_dev[rank] + s0, eager_sync_dev[rank] + s0 * 4u, rank, 0xfu, compute[rank]);
+        }
+        const size_t count = bytes / 2u;
+        const size_t chunk_elems = ((count + 3) / 4 + 7) & ~size_t(7);
+        std::array<size_t, 4> first_elem{}, elem_len{}, dst_off{}, dst_len{};
+        for (int q = 0; q < 4; ++q) {
+            first_elem[q] = std::min(size_t(q) * chunk_elems, count);
+            elem_len[q] = std::min(chunk_elems, count - first_elem[q]);
+            dst_off[q] = first_elem[q] * 2u;
+            dst_len[q] = elem_len[q] * 2u;
+        }
+        const size_t slot_stride = (tp_prefill_rows * 3072u * 2u) / 4u;
+        auto slot_slice = [&](int dst, int src) -> uint8_t * {
+            int idx = src < dst ? src : src - 1;
+            return static_cast<uint8_t *>(tp_recv[dst]) + size_t(idx) * slot_stride;
+        };
+        if (f32_src && count % 32 == 0) {
+            std::array<void *, 3> dst{};
+            std::array<const float *, 3> src{};
+            for (int i = 0; i < 3; ++i) {
+                const int peer_rank = rank ^ (i + 1);
+                dst[i] = slot_slice(peer_rank, rank);
+                src[i] = f32_src + first_elem[peer_rank];
+            }
+            tp4_scatter_slices(dst, src, chunk_elems, compute[rank]);
+        } else {
+            for (int step : {1, 2, 3}) {
+                const int dst = rank ^ step;
+                if (f32_src)
+                    tp4_eager_copy(slot_slice(dst, rank), f32_src + first_elem[dst], elem_len[dst] * sizeof(float),
+                              compute[rank]);
+                else
+                    tp4_eager_copy(slot_slice(dst, rank), static_cast<const uint8_t *>(data) + dst_off[dst], dst_len[dst],
+                              compute[rank]);
+            }
+        }
+        const size_t s1 = eager_tp_cursor[rank]++ & 31u;
+        tp_graph_barrier(eager_epoch_dev[rank] + s1, eager_sync_dev[rank] + s1 * 4u, rank, 0xfu, compute[rank]);
+        auto *my_dst = static_cast<uint8_t *>(data) + dst_off[rank];
+        std::array<const void *, 4> srcs{};
+        for (int k = 0; k < 4; ++k)
+            srcs[k] = k == rank
+                          ? (static_cast<const uint8_t *>(tp_src_slot[p][rank]) + first_elem[rank] * elem_size)
+                          : static_cast<const void *>(slot_slice(rank, k));
+        std::array<void *, 4> destinations{};
+        for (int step = 0; step < 4; ++step)
+            destinations[step] = static_cast<uint8_t *>(tp_ptr_slot[p][rank ^ step]) + dst_off[rank];
+        if (!f32_src || !tp4_sum_to_four(destinations, srcs, elem_len[rank], compute[rank])) {
+            sum4(my_dst, srcs[0], srcs[1], srcs[2], srcs[3], elem_len[rank] * elem_size);
+            for (int step : {1, 2, 3})
+                tp4_eager_copy(static_cast<uint8_t *>(tp_ptr_slot[p][rank ^ step]) + dst_off[rank], my_dst,
+                               dst_len[rank], compute[rank]);
+        }
+        const size_t s2 = eager_tp_cursor[rank]++ & 31u;
+        tp_graph_barrier(eager_epoch_dev[rank] + s2, eager_sync_dev[rank] + s2 * 4u, rank, 0xfu, compute[rank]);
+        tp_last_two_shot[rank] = true;
+        tp_pair_parity[rank] = p ^ 1;
         return;
     }
     const int p = tp_parity[rank];
@@ -1153,6 +1570,8 @@ void Residency::reduce_tp4(void *data, int rank, size_t bytes, GraphCapture *cap
         tp_recorded[rank][p] = true;
         tp_parity[rank] ^= 1;
         tp_barrier[0]->arrive_and_wait();
+        if (bcast_bytes > 0)
+            tp_broadcast_fallback(*bcast_data, bcast_bytes, bcast_owner, rank);
         return;
     }
     const size_t count = bytes / 2;
@@ -1262,14 +1681,19 @@ void Residency::reduce_tp4(void *data, int rank, size_t bytes, GraphCapture *cap
             if (dst != rank && peer[dst][rank])
                 check(hipStreamWaitEvent(compute[rank], tp_consumed[dst][p], 0));
     }
+    if (bcast_bytes > 0)
+        tp_broadcast_fallback(*bcast_data, bcast_bytes, bcast_owner, rank);
 }
 void Residency::reduce_pair(void *data, int rank, size_t bytes, bool ep, GraphCapture *capture,
-                          const float *f32_src) {
+                          const float *f32_src, uint16_t **bcast_data, size_t bcast_bytes, int bcast_owner,
+                          bool copy_bcast) {
     const size_t src_bytes = f32_src ? bytes * 2u : bytes;
     const size_t max_bytes = tp_prefill_rows * (ep ? 1536u : 3072u) * 2u;
+    const size_t half = max_bytes / 2u;
     const int index = ep ? rank % tp_size : rank / tp_size;
     const int a = ep ? index : index * tp_size;
     const int b = ep ? a + tp_size : a + 1;
+    const int other = rank == a ? b : a;
     auto &barrier = ep ? ep_barrier[index] : tp_barrier[index];
     auto &recv = ep ? ep_recv : tp_recv;
     auto &ptr = ep ? ep_ptr : tp_ptr;
@@ -1283,14 +1707,16 @@ void Residency::reduce_pair(void *data, int rank, size_t bytes, bool ep, GraphCa
             tp_add_bf16(ptr[destination], received, bytes, compute[destination]);
     };
     if (capture) {
-        if (src_bytes > max_bytes)
+        if (src_bytes > max_bytes || (bcast_bytes > 0 && (ep || src_bytes > (6u << 20) || bcast_bytes > (6u << 20))))
             throw std::runtime_error("collective の転送サイズが一致しません");
-        const int other = rank == a ? b : a;
         ptr[rank] = data;
         src_ptr[rank] = f32_src ? static_cast<const void *>(f32_src) : data;
         pair_bytes[rank] = src_bytes;
+        if (!ep)
+            tp_bcast_bytes_slot[0][rank] = bcast_bytes;
         barrier->arrive_and_wait();
-        const bool mismatch = pair_bytes[a] != pair_bytes[b];
+        const bool mismatch = pair_bytes[a] != pair_bytes[b] ||
+                              (!ep && tp_bcast_bytes_slot[0][a] != tp_bcast_bytes_slot[0][b]);
         barrier->arrive_and_wait();
         if (mismatch)
             throw std::runtime_error("collective の転送サイズが一致しません");
@@ -1302,16 +1728,63 @@ void Residency::reduce_pair(void *data, int rank, size_t bytes, bool ep, GraphCa
             else
                 capture->step(group);
         };
-        const size_t half = max_bytes / 2;
-        const bool full_buffer = src_bytes > half;
+        const bool full_buffer = bcast_bytes == 0 && src_bytes > half;
         if (full_buffer)
             sync_pair();
         const size_t offset = full_buffer ? 0 : capture->step_parity(ep ? 1 : 0) * half;
         peer_copy(static_cast<uint8_t *>(recv[other]) + offset, src_ptr[rank], src_bytes, compute[rank]);
+        if (bcast_bytes > 0 && rank == bcast_owner)
+            peer_copy(static_cast<uint8_t *>(recv[other]) + offset + (6u << 20), *bcast_data, bcast_bytes,
+                      compute[rank]);
         sync_pair();
         sum2(rank, static_cast<uint8_t *>(recv[rank]) + offset);
+        if (bcast_bytes > 0 && rank != bcast_owner)
+            *bcast_data = reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(recv[rank]) + offset + (6u << 20));
         if (full_buffer)
             sync_pair();
+        return;
+    }
+    const size_t bcast_off_in_half = align(src_bytes);
+    if (tp_eager_gpu_barrier && src_bytes <= half &&
+        (bcast_bytes == 0 || (!ep && bcast_off_in_half + bcast_bytes <= half))) {
+        auto &parity_arr = ep ? ep_pair_parity : tp_pair_parity;
+        auto &ptr_slot = ep ? ep_ptr_slot : tp_ptr_slot;
+        auto &src_slot = ep ? ep_src_slot : tp_src_slot;
+        auto &bytes_slot = ep ? ep_bytes_slot : tp_bytes_slot;
+        const int p = parity_arr[rank];
+        check(hipSetDevice(physical[rank]));
+        ptr_slot[p][rank] = data;
+        src_slot[p][rank] = f32_src ? static_cast<const void *>(f32_src) : data;
+        bytes_slot[p][rank] = src_bytes;
+        if (!ep)
+            tp_bcast_bytes_slot[p][rank] = bcast_bytes;
+        barrier->arrive_and_wait();
+        const bool mismatch = bytes_slot[p][a] != bytes_slot[p][b] ||
+                              (!ep && tp_bcast_bytes_slot[p][a] != tp_bcast_bytes_slot[p][b]);
+        if (mismatch)
+            throw std::runtime_error("collective の転送サイズが一致しません");
+        const size_t offset = size_t(p) * half;
+        peer_copy(static_cast<uint8_t *>(recv[other]) + offset, src_slot[p][rank], src_bytes, compute[rank]);
+        if (bcast_bytes > 0 && rank == bcast_owner)
+            peer_copy(static_cast<uint8_t *>(recv[other]) + offset + bcast_off_in_half, *bcast_data, bcast_bytes,
+                      compute[rank]);
+        const uint32_t pair_mask = (1u << a) | (1u << b);
+        const size_t slot = ep ? (32u + (eager_ep_cursor[rank]++ & 31u)) : (eager_tp_cursor[rank]++ & 31u);
+        tp_graph_barrier(eager_epoch_dev[rank] + slot, eager_sync_dev[rank] + slot * 4u, rank, pair_mask,
+                         compute[rank]);
+        const uint8_t *received = static_cast<const uint8_t *>(recv[rank]) + offset;
+        if (f32_src)
+            tp_add_f32_to_bf16(data, f32_src, reinterpret_cast<const float *>(received), bytes / 2u, compute[rank]);
+        else
+            tp_add_bf16(data, received, bytes, compute[rank]);
+        if (bcast_bytes > 0 && rank != bcast_owner) {
+            uint8_t *recv_bcast = static_cast<uint8_t *>(recv[rank]) + offset + bcast_off_in_half;
+            if (copy_bcast)
+                peer_copy(*bcast_data, recv_bcast, bcast_bytes, compute[rank]);
+            else
+                *bcast_data = reinterpret_cast<uint16_t *>(recv_bcast);
+        }
+        parity_arr[rank] = p ^ 1;
         return;
     }
     auto &ready_events = ep ? ep_ready : tp_ready;
@@ -1372,6 +1845,8 @@ void Residency::reduce_pair(void *data, int rank, size_t bytes, bool ep, GraphCa
     }
     barrier->arrive_and_wait();
     check(hipSetDevice(physical[rank]));
+    if (bcast_bytes > 0 && !ep)
+        tp_broadcast_fallback(*bcast_data, bcast_bytes, bcast_owner, rank);
 }
 void Residency::lm_scatter_hidden(const void *src, size_t bytes, std::array<void *, 4> &dst_out, bool capture) {
     dst_out[0] = const_cast<void *>(src);
@@ -1806,6 +2281,11 @@ void Residency::shutdown() {
                     collect(hipEventDestroy(event));
                     event = {};
                 }
+        for (auto &event : bcast_ready[r])
+            if (event) {
+                collect(hipEventDestroy(event));
+                event = {};
+            }
         if (reduce_staging[r]) {
             collect(hipHostFree(reduce_staging[r]));
             reduce_staging[r] = nullptr;
@@ -1814,7 +2294,22 @@ void Residency::shutdown() {
             collect(hipHostFree(lm_staging[r]));
             lm_staging[r] = nullptr;
         }
+        if (eager_epoch_dev[r]) {
+            collect(hipFree(eager_epoch_dev[r]));
+            eager_epoch_dev[r] = nullptr;
+        }
+        eager_sync_dev[r] = nullptr;
     }
+    if (eager_sync_host) {
+        collect(hipHostFree(eager_sync_host));
+        eager_sync_host = nullptr;
+    }
+    eager_tp_cursor = {};
+    eager_ep_cursor = {};
+    tp_pair_parity = {};
+    ep_pair_parity = {};
+    tp_last_two_shot = {};
+    tp_eager_gpu_barrier = false;
     lm_hidden_buf.fill(nullptr);
     lm_head_recv.fill(nullptr);
     lm_logits_recv.fill(nullptr);
