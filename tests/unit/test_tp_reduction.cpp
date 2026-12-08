@@ -84,11 +84,38 @@ static void test_guards() {
     check(out == 0, "zero count leaves output untouched");
 }
 
+static void test_target_extents() {
+    using namespace shelf::runtime;
+    uint16_t data[48]{};
+    TpSumTarget t;
+    t.ptr = data;
+    t.rows = 2;
+    t.feature_count = t.row_stride = t.hidden = 2;
+    t.hc = 2;
+    t.fusion = TpCombineFusion::HyperApplyRmsNorm;
+    t.residual = data + 4;
+    t.fusion_output = data + 12;
+    t.injection = data + 20;
+    t.norm_output = data + 24;
+    t.norm_weight = data + 32;
+    t.residual_row_stride = t.output_row_stride = t.norm_output_row_stride = 4;
+    t.injection_row_stride = 2;
+    check(validate_tp_sum_target(t).ok(), "adjacent fusion views");
+    t.norm_output = data + 18;
+    check(!validate_tp_sum_target(t).ok(), "partial overlap of the two outputs");
+    t.norm_output = data + 30;
+    check(!validate_tp_sum_target(t).ok(), "partial overlap with weights");
+    t.norm_output = data + 24;
+    t.rows = UINT64_MAX / 4u + 1u;
+    check(tp_target_bytes(t) != 0 && !validate_tp_sum_target(t).ok(), "nonempty extent overflows");
+}
+
 int main() {
     test_bf16_single_round();
     test_bf16_two_rank_matches_single_round();
     test_f32_path();
     test_guards();
+    test_target_extents();
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

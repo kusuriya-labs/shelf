@@ -440,6 +440,10 @@ expert offload の E2E（TP=2）:
 - **MTP（1 層、`mtp_num_hidden_layers=1`）**:
   - 未指定時の `--mtp-drafts` は自動で `2` を選択する（`shelf-compute`・`shelf-server` ともに明示指定で上書き可能）。`defer_state_store=1u` + `gdn_history` conv 復元、device-side draft proposal 連鎖、単一・複数要求 `Verify Megakernel`（ROTG4 では最大 16 要求・64 行を 1 チャンクで検証）、および深さ単位バッチ draft（最大 16 要求 HIP Graph 対応） / Wavefront batch で動作する（[mtp.md](mtp.md)）。
 
+- **EP=4 MoE デコード／プリフィル最適化（`Qwen3.8-Flash-Next`、`hidden=2560`, `intermediate=640`, `512E/128E`, `top_k=10`）**:
+  - `moe_decode_plan_512_ep_kernel`（`src/shelf/kernels/fused/moe/router.hip`）が `rows <= 16` の 512 エキスパート EP ルーティング（`router + scan + scatter`）を単一カーネルへ融合する（`M=1` の連続 HIP Graph 再生を含む）。非キャプチャの単一行実行（eager / `--dump-logits` 等）では `moe_b1_persistent_ep4_kernel`（`src/shelf/kernels/fused/moe/persistent_m1.hip`、共有エキスパート有無両対応、`SHELF_MOE_PERSISTENT_EP4` で個別無効化可能）が MoE ブロック全体を 1 起動の持続カーネルへ統合する（HIP Graph キャプチャ中は協調起動ノードの再生遅延を避けるため `moe_decode_plan_512_ep_kernel` 側の非協調経路へ切り替える）。持続カーネルは同一ストリーム上で先行する Attention が使い終えた部分和領域を中間結果に使う。`moe_one_row_router_plan_kernel` も一般の EP スライスに対応する。
+  - EP 分割時の `avg_expert_rows` は所有エキスパート数ではなく全体エキスパート数（`logit_experts`）を分母とする `moe_avg_expert_rows()` で算出し、grouped EXL3 の融合グループ数選択が過大になるのを防ぐ。
+
 検証コマンド:
 
 ```bash

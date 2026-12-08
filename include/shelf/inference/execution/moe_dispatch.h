@@ -30,6 +30,14 @@ inline bool moe_persistent_enabled() noexcept {
     return enabled;
 }
 
+inline uint32_t moe_avg_expert_rows(uint32_t tokens, uint32_t top_k,
+                                    uint32_t logit_experts,
+                                    uint32_t owned_experts) noexcept {
+    const uint32_t denom = logit_experts != 0u ? logit_experts : owned_experts;
+    if (denom == 0u) return 0u;
+    return static_cast<uint32_t>((static_cast<uint64_t>(tokens) * top_k) / denom);
+}
+
 struct HostExecutionContext;
 
 // The plan arrays of one routing round, read out of the program workspace range the binding

@@ -5,7 +5,9 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -365,6 +367,197 @@ static void run_link_fallback_case(const std::vector<int>& devices, void* buffer
              5120u, ValueDType::F32, "directional-fallback");
 }
 
+static void run_hier_4gpu_case(uint64_t kRows, uint32_t kHidden) {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count < 4) return;
+    const std::vector<int> devs{0, 1, 2, 3};
+    auto sel_hier = create_tp_transport(devs);
+    if (!sel_hier.ok() || !sel_hier.value().peer_access_available) {
+        std::printf("four-rank peer access unavailable\n");
+        return;
+    }
+    TpTransport* t_hier = sel_hier.value().transport.get();
+    const auto verified = t_hier->verify();
+    check(verified.ok(), "four-rank peer transport verification");
+    if (!verified.ok()) return;
+
+    constexpr std::uint32_t kHc = 4u;
+    const std::uint32_t kWidth = kHidden * kHc;
+    const std::size_t kCombineBytes = kRows * kHidden * 2u;
+    const std::size_t kWidthBytes = kRows * kWidth * 2u;
+    const std::size_t kInjBytes = kRows * kHc * 2u;
+    const std::size_t kWeightBytes = kWidth * 2u;
+    check(t_hier->reserve(kCombineBytes).ok(), "hier4 reserve");
+
+    void* d_comb[4]{};
+    void* d_raw[4]{};
+    void* d_inj[4]{};
+    void* d_out[4]{};
+    void* d_nout[4]{};
+    void* d_nw[4]{};
+    hipStream_t st[4]{};
+    hipEvent_t ev[4]{};
+    for (int r = 0; r < 4; ++r) {
+        auto sc = shelf::gpu::ScopedDevice::create(r);
+        check(sc.ok(), "hier4 scope");
+        check(hipStreamCreate(&st[r]) == hipSuccess, "hier4 stream");
+        check(hipEventCreate(&ev[r]) == hipSuccess, "hier4 event");
+        check(hipMalloc(&d_comb[r], kCombineBytes) == hipSuccess, "hier4 comb");
+        check(hipMalloc(&d_raw[r], kWidthBytes) == hipSuccess, "hier4 raw");
+        check(hipMalloc(&d_inj[r], kInjBytes) == hipSuccess, "hier4 inj");
+        check(hipMalloc(&d_out[r], kWidthBytes) == hipSuccess, "hier4 out");
+        check(hipMalloc(&d_nout[r], kWidthBytes) == hipSuccess, "hier4 nout");
+        check(hipMalloc(&d_nw[r], kWeightBytes) == hipSuccess, "hier4 nw");
+    }
+
+    std::vector<std::uint16_t> h_comb[4];
+    for (int r = 0; r < 4; ++r) {
+        h_comb[r].resize(kRows * kHidden);
+        for (std::size_t i = 0; i < h_comb[r].size(); ++i) {
+            const float v = static_cast<float>(((i * (19u + r * 7u) + r * 31u) % 997u)) * (1.0f / 256.0f) - 2.0f;
+            h_comb[r][i] = shelf::f32_to_bf16_rne(v);
+        }
+    }
+    const float cancellation[4] = {0x1p30f, 1.0f, -0x1p30f, 1.0f};
+    for (unsigned r = 0; r < 4; ++r) h_comb[r][0] = shelf::f32_to_bf16_rne(cancellation[r]);
+    std::vector<std::uint16_t> h_raw(kRows * kWidth);
+    std::vector<std::uint16_t> h_inj(kRows * kHc);
+    std::vector<std::uint16_t> h_nw(kWidth);
+    for (std::size_t i = 0; i < h_raw.size(); ++i)
+        h_raw[i] = shelf::f32_to_bf16_rne(static_cast<float>((i * 23u) % 509u) * (1.0f / 256.0f) - 1.0f);
+    for (std::size_t i = 0; i < h_inj.size(); ++i)
+        h_inj[i] = shelf::f32_to_bf16_rne(0.25f + 0.1f * static_cast<float>(i % kHc));
+    for (std::size_t i = 0; i < h_nw.size(); ++i)
+        h_nw[i] = shelf::f32_to_bf16_rne(0.05f * static_cast<float>(static_cast<int>(i % 17u) - 8));
+
+    std::printf("four-rank combine rows=%llu hidden=%u\n", static_cast<unsigned long long>(kRows), kHidden);
+    auto run_mode = [&](shelf::runtime::TpCombineFusion fusion, const char* tag, bool mixed = false) {
+        for (int r = 0; r < 4; ++r) {
+            auto sc = shelf::gpu::ScopedDevice::create(r);
+            (void)hipMemcpy(d_comb[r], h_comb[r].data(), kCombineBytes, hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_raw[r], h_raw.data(), kWidthBytes, hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_inj[r], h_inj.data(), kInjBytes, hipMemcpyHostToDevice);
+            (void)hipMemcpy(d_nw[r], h_nw.data(), kWeightBytes, hipMemcpyHostToDevice);
+            (void)hipMemset(d_out[r], 0, kWidthBytes);
+            (void)hipMemset(d_nout[r], 0, kWidthBytes);
+            (void)hipEventRecord(ev[r], st[r]);
+        }
+        std::vector<TpSumTarget> targets(4);
+        std::vector<hipStream_t> streams(st, st + 4);
+        std::vector<hipEvent_t> ready(ev, ev + 4);
+        for (int r = 0; r < 4; ++r) {
+            targets[r].ptr = d_comb[r];
+            targets[r].rows = kRows;
+            targets[r].row_stride = kHidden;
+            targets[r].feature_count = kHidden;
+            targets[r].dtype = ValueDType::BF16;
+            targets[r].fusion = fusion;
+            if (fusion == shelf::runtime::TpCombineFusion::ResidualAdd) {
+                targets[r].residual = d_raw[r];
+                targets[r].fusion_output = d_out[r];
+                targets[r].residual_row_stride = kHidden;
+                targets[r].output_row_stride = kHidden;
+            } else if (fusion == shelf::runtime::TpCombineFusion::HyperApply ||
+                       fusion == shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+                targets[r].residual = d_raw[r];
+                targets[r].injection = d_inj[r];
+                targets[r].fusion_output = d_out[r];
+                targets[r].hidden = kHidden;
+                targets[r].hc = kHc;
+                targets[r].residual_row_stride = kWidth;
+                targets[r].injection_row_stride = kHc;
+                targets[r].output_row_stride = kWidth;
+                if (fusion == shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+                    targets[r].norm_weight = d_nw[r];
+                    targets[r].norm_output = d_nout[r];
+                    targets[r].norm_output_row_stride = kWidth;
+                    targets[r].norm_eps = 1e-6f;
+                }
+            }
+        }
+        if (mixed) targets.back().fusion = shelf::runtime::TpCombineFusion::HyperApply;
+        TpSumInvocation inv{targets, streams, ready};
+        check(t_hier->sum_hidden(inv).ok(), std::string("hier4 sum_hidden ") + tag);
+        for (int r = 0; r < 4; ++r) {
+            auto sc = shelf::gpu::ScopedDevice::create(r);
+            check(hipStreamSynchronize(st[r]) == hipSuccess, "four-rank combine sync");
+        }
+
+        const std::size_t check_elems =
+            (fusion == shelf::runtime::TpCombineFusion::HyperApply ||
+             fusion == shelf::runtime::TpCombineFusion::HyperApplyRmsNorm)
+                ? (kRows * kWidth)
+                : (kRows * kHidden);
+        std::vector<std::uint16_t> got[4];
+        for (int r = 0; r < 4; ++r) {
+            auto sc = shelf::gpu::ScopedDevice::create(r);
+            got[r].resize(check_elems);
+            void* src = (fusion == shelf::runtime::TpCombineFusion::None) ? d_comb[r] : d_out[r];
+            (void)hipMemcpy(got[r].data(), src, check_elems * 2u, hipMemcpyDeviceToHost);
+        }
+        for (int r = 1; r < 4; ++r) {
+            check(got[r] == got[0], std::string("hier4 rank parity ") + tag);
+        }
+        float max_err = 0.0f;
+        for (std::uint64_t row = 0; row < kRows; ++row) {
+            for (std::uint32_t col = 0; col < kHidden; ++col) {
+                const std::size_t idx = row * kHidden + col;
+                const float sum4 = bf16_to_f32_host(h_comb[0][idx]) + bf16_to_f32_host(h_comb[1][idx]) +
+                                   bf16_to_f32_host(h_comb[2][idx]) + bf16_to_f32_host(h_comb[3][idx]);
+                const float sum4_bf = bf16_to_f32_host(shelf::f32_to_bf16_rne(sum4));
+                if (fusion == shelf::runtime::TpCombineFusion::None) {
+                    max_err = std::fmax(max_err, std::fabs(bf16_to_f32_host(got[0][idx]) - sum4_bf));
+                } else if (fusion == shelf::runtime::TpCombineFusion::ResidualAdd) {
+                    const float want = bf16_to_f32_host(shelf::f32_to_bf16_rne(sum4 + bf16_to_f32_host(h_raw[idx])));
+                    max_err = std::fmax(max_err, std::fabs(bf16_to_f32_host(got[0][idx]) - want));
+                } else {
+                    for (std::uint32_t h = 0; h < kHc; ++h) {
+                        const std::size_t wi = row * kWidth + h * kHidden + col;
+                        const float want = bf16_to_f32_host(shelf::f32_to_bf16_rne(
+                            bf16_to_f32_host(h_raw[wi]) + sum4 * bf16_to_f32_host(h_inj[row * kHc + h])));
+                        max_err = std::fmax(max_err, std::fabs(bf16_to_f32_host(got[0][wi]) - want));
+                    }
+                }
+            }
+        }
+        check(max_err == 0.0f, std::string("hier4 numerical parity ") + tag);
+        if (fusion == shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+            std::vector<std::uint16_t> ngot[4];
+            for (int r = 0; r < 4; ++r) {
+                auto sc = shelf::gpu::ScopedDevice::create(r);
+                ngot[r].resize(kRows * kWidth);
+                (void)hipMemcpy(ngot[r].data(), d_nout[r], kWidthBytes, hipMemcpyDeviceToHost);
+            }
+            for (int r = 1; r < 4; ++r) {
+                if (mixed && r == 3) {
+                    check(std::all_of(ngot[r].begin(), ngot[r].end(), [](uint16_t v) { return v == 0; }),
+                          "rank without norm leaves its norm output untouched");
+                } else {
+                    check(ngot[r] == ngot[0], "hier4 rmsnorm rank parity");
+                }
+            }
+        }
+    };
+
+    run_mode(shelf::runtime::TpCombineFusion::None, "none");
+    run_mode(shelf::runtime::TpCombineFusion::HyperApplyRmsNorm, "mixed fusion", true);
+    run_mode(shelf::runtime::TpCombineFusion::ResidualAdd, "residual");
+    run_mode(shelf::runtime::TpCombineFusion::HyperApply, "hyper");
+    run_mode(shelf::runtime::TpCombineFusion::HyperApplyRmsNorm, "hyper_rmsnorm");
+
+    for (int r = 0; r < 4; ++r) {
+        auto sc = shelf::gpu::ScopedDevice::create(r);
+        (void)hipFree(d_comb[r]);
+        (void)hipFree(d_raw[r]);
+        (void)hipFree(d_inj[r]);
+        (void)hipFree(d_out[r]);
+        (void)hipFree(d_nout[r]);
+        (void)hipFree(d_nw[r]);
+        (void)hipEventDestroy(ev[r]);
+        (void)hipStreamDestroy(st[r]);
+    }
+}
+
 int main() {
     int device_count = 0;
     if (hipGetDeviceCount(&device_count) != hipSuccess || device_count < 2) {
@@ -482,6 +675,10 @@ int main() {
 
     destroy_pair(0, buffer_a, stream_a, ready_a);
     destroy_pair(1, buffer_b, stream_b, ready_b);
+
+    run_hier_4gpu_case(256u, 2560u);
+    run_hier_4gpu_case(48u, 4096u);
+    run_hier_4gpu_case(53u, 2560u);
 
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;

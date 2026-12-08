@@ -2,6 +2,29 @@
 
 namespace shelf::runtime {
 
+bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint32_t a_stride,
+                            const void* b, uint64_t b_rows, uint32_t b_stride) noexcept {
+    if (a == nullptr || b == nullptr || !a_stride || !b_stride || !a_rows || !b_rows) return true;
+    const auto pa = reinterpret_cast<uintptr_t>(a);
+    const auto pb = reinterpret_cast<uintptr_t>(b);
+    return pa <= pb ? a_rows <= (pb - pa) / sizeof(uint16_t) / a_stride
+                    : b_rows <= (pa - pb) / sizeof(uint16_t) / b_stride;
+}
+
+bool tp_norm_outputs_disjoint(const TpSumTarget& t) noexcept {
+    auto separate = [&](const void* p, uint64_t rows, uint32_t stride) {
+        return tp_bf16_views_disjoint(t.norm_output, t.rows, t.norm_output_row_stride,
+                                      p, rows, stride);
+    };
+    return separate(t.ptr, t.rows, t.row_stride) &&
+           separate(t.fusion_output, t.rows, t.output_row_stride) &&
+           separate(t.residual, t.rows, t.residual_row_stride) &&
+           separate(t.injection, t.rows, t.injection_row_stride) &&
+           separate(t.norm_weight, t.hc, t.hidden) &&
+           tp_bf16_views_disjoint(t.fusion_output, t.rows, t.output_row_stride,
+                                  t.norm_weight, t.hc, t.hidden);
+}
+
 namespace {
 
 bool value_used_elsewhere(const PrimitiveGraph& graph, ValueId value, uint32_t node_index) {
@@ -56,6 +79,40 @@ void try_fuse_combine_consumer(const PrimitiveGraph& graph, const Program& progr
         segment.fusion_residual = consumer.inputs[0];
         segment.fusion_injection = consumer.inputs[2];
         segment.fusion_output = consumer.outputs[0];
+        segment.dispatch_end = static_cast<uint32_t>(consumer_dispatch + 1u);
+        const std::size_t norm_dispatch = consumer_dispatch + 1u;
+        if (norm_dispatch < program.dispatches.size()) {
+            const uint32_t norm_index = program.dispatch_source_node[norm_dispatch];
+            const bool single_dispatch =
+                norm_dispatch + 1u >= program.dispatches.size() ||
+                program.dispatch_source_node[norm_dispatch + 1u] != norm_index;
+            if (single_dispatch && norm_index < graph.nodes.size()) {
+                const PrimitiveGraphNode& norm_node = graph.nodes[norm_index];
+                const auto& d_norm = program.dispatches[norm_dispatch];
+                if (norm_node.tp_combine == 0u && norm_node.ep_combine == 0u &&
+                    primitive_kind_of(norm_node.node) == PrimitiveKind::RMS_NORM &&
+                    norm_node.inputs.size() == 1u && norm_node.outputs.size() == 1u &&
+                    norm_node.inputs[0].id == consumer.outputs[0].id &&
+                    norm_node.outputs[0].id != consumer.outputs[0].id &&
+                    d_norm.kernel_id == KernelId::RMS_NORM &&
+                    d_norm.input_count == 1u && d_norm.output_count == 1u &&
+                    d_norm.input_slots[0] == consumer.outputs[0].id &&
+                    d_norm.output_slots[0] == norm_node.outputs[0].id) {
+                    const auto& rn = std::get<RmsNormNode>(norm_node.node);
+                    const ValueBinding* norm_out = program.find_value(norm_node.outputs[0]);
+                    if (rn.weight_mode == RmsNormWeightMode::ONE_PLUS &&
+                        rn.group_size == binding->feature_count &&
+                        rn.parameter_index != UINT32_MAX &&
+                        norm_out != nullptr && norm_out->dtype == ValueDType::BF16 &&
+                        norm_out->row_domain == ValueRowDomain::TOKEN_ROWS) {
+                        segment.fusion = TpCombineFusion::HyperApplyRmsNorm;
+                        segment.fusion_norm_dispatch = static_cast<uint32_t>(norm_dispatch);
+                        segment.dispatch_end = static_cast<uint32_t>(norm_dispatch + 1u);
+                    }
+                }
+            }
+        }
+        return;
     } else {
         return;
     }
@@ -158,11 +215,14 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
             if (pushed) {
                 current = TpProgramSegment{};
                 current.dispatch_begin = next_begin;
+                i = next_begin;
+                continue;
             } else {
                 current.barrier_after = TpBarrierKind::None;
                 current.combine_value = ValueId{};
                 current.combine_local_cols = 0;
                 current.fusion = TpCombineFusion::None;
+                current.fusion_norm_dispatch = UINT32_MAX;
                 current.ep_scope = false;
             }
         }

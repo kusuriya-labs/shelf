@@ -13,10 +13,13 @@
 #include <hip/hip_bf16.h>
 
 #include <algorithm>
+#include <cctype>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace shelf::runtime {
@@ -429,6 +432,35 @@ Status launch_add(const TpSumTarget& target, const void* peers_device, uint32_t 
         }
         return Status::make_ok();
     }
+    if (target.dtype == ValueDType::BF16 &&
+        target.fusion == TpCombineFusion::HyperApplyRmsNorm) {
+        ::shelf::kernel::TpSumHyperApplyRmsNormArgs args;
+        args.out = target.fusion_output;
+        args.norm_out = target.norm_output;
+        args.own = target.ptr;
+        args.peers = static_cast<const void* const*>(peers_device);
+        args.peer_count = npeers;
+        args.self_rank = self_rank;
+        args.raw = target.residual;
+        args.injection = target.injection;
+        args.norm_weight = target.norm_weight;
+        args.rows = target.rows;
+        args.hidden = target.hidden;
+        args.hc = target.hc;
+        args.combine_stride = target.row_stride;
+        args.raw_stride = target.residual_row_stride;
+        args.injection_stride = target.injection_row_stride;
+        args.output_stride = target.output_row_stride;
+        args.norm_output_stride = target.norm_output_row_stride;
+        args.eps = target.norm_eps;
+        const hipError_t err =
+            ::shelf::kernel::launch_tp_sum_hyper_apply_rmsnorm_bf16(args, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("tp fused hyper apply rmsnorm launch",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
     if (target.dtype == ValueDType::F32) {
         const uint64_t count = bytes / sizeof(float);
         tp_add_peers_f32_kernel<<<tp_grid_for(count), 256, 0, stream>>>(
@@ -450,6 +482,202 @@ Status launch_add(const TpSumTarget& target, const void* peers_device, uint32_t 
     return Status::make_ok();
 }
 
+__global__ __launch_bounds__(256u) void tp_hier_pack_pairs_kernel(
+    const uint4* __restrict__ own_mine,
+    const uint4* __restrict__ peer_mine,
+    uint4* __restrict__ dst_local,
+    uint64_t mine_vec8,
+    const uint4* __restrict__ own_cross,
+    const uint4* __restrict__ peer_cross,
+    uint4* __restrict__ dst_remote,
+    uint64_t cross_vec8) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t total = mine_vec8 + cross_vec8;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         v < total; v += stride) {
+        const bool is_mine = v < mine_vec8;
+        const uint64_t idx = is_mine ? v : (v - mine_vec8);
+        const uint4 a = is_mine ? own_mine[idx] : own_cross[idx];
+        const uint4 b = is_mine ? peer_mine[idx] : peer_cross[idx];
+        uint4* dst = is_mine ? dst_local : dst_remote;
+        dst[idx] = a;
+        dst[(is_mine ? mine_vec8 : cross_vec8) + idx] = b;
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+struct TpRankVectors {
+    const uint4* rank[4];
+};
+
+template <bool KeepF32>
+__global__ __launch_bounds__(256u) void tp_hier_sum_quarter_kernel(
+    TpRankVectors src, uint4* dst_local, uint4* dst_remote, uint64_t vectors) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         v < vectors; v += stride) {
+        float sum[8]{};
+#pragma unroll
+        for (uint32_t r = 0; r < 4; ++r) {
+            const uint4 chunk = src.rank[r][v];
+            const uint32_t words[4]{chunk.x, chunk.y, chunk.z, chunk.w};
+#pragma unroll
+            for (uint32_t w = 0; w < 4; ++w) {
+                const float lo = tp_bf16_to_f32(static_cast<uint16_t>(words[w]));
+                const float hi = tp_bf16_to_f32(static_cast<uint16_t>(words[w] >> 16u));
+                sum[2u * w] = r ? sum[2u * w] + lo : lo;
+                sum[2u * w + 1u] = r ? sum[2u * w + 1u] + hi : hi;
+            }
+        }
+        if constexpr (KeepF32) {
+#pragma unroll
+            for (uint32_t half = 0; half < 2; ++half) {
+                const float* f = sum + 4u * half;
+                const uint4 result = make_uint4(__float_as_uint(f[0]), __float_as_uint(f[1]),
+                                                __float_as_uint(f[2]), __float_as_uint(f[3]));
+                dst_local[2u * v + half] = dst_remote[2u * v + half] = result;
+            }
+        } else {
+            uint4 packed;
+            auto* words = reinterpret_cast<uint32_t*>(&packed);
+#pragma unroll
+            for (uint32_t w = 0; w < 4; ++w) {
+                words[w] = tp_f32_to_bf16(sum[2u * w]) |
+                    (static_cast<uint32_t>(tp_f32_to_bf16(sum[2u * w + 1u])) << 16u);
+            }
+            dst_local[v] = dst_remote[v] = packed;
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__global__ __launch_bounds__(256u) void tp_hier_stage4_ag_u4_kernel(
+    const uint4* __restrict__ src_mine,
+    uint4* __restrict__ dst_remote_mine,
+    uint64_t mine_u4,
+    const uint4* __restrict__ src_cross,
+    uint4* __restrict__ dst_local_cross,
+    uint4* __restrict__ dst_remote_cross,
+    uint64_t cross_u4) {
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t total = mine_u4 + cross_u4;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         v < total; v += stride) {
+        if (v < mine_u4) {
+            dst_remote_mine[v] = src_mine[v];
+        } else {
+            const uint64_t u = v - mine_u4;
+            const uint4 data = src_cross[u];
+            dst_local_cross[u] = data;
+            dst_remote_cross[u] = data;
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+bool tp_hier_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHELF_TP_HIER");
+        return env == nullptr || env[0] == '\0' || env[0] != '0';
+    }();
+    return enabled;
+}
+
+std::size_t tp_hier_min_bytes() {
+    static const std::size_t min_bytes = [] {
+        const char* env = std::getenv("SHELF_TP_HIER_MIN_BYTES");
+        if (env != nullptr && env[0] != '\0') {
+            return static_cast<std::size_t>(std::strtoull(env, nullptr, 10));
+        }
+        return static_cast<std::size_t>(262144u);
+    }();
+    return min_bytes;
+}
+
+std::size_t pcie_common_prefix_depth(const std::string& a, const std::string& b) noexcept {
+    if (a.empty() || b.empty()) return 0u;
+    const std::size_t lim = std::min(a.size(), b.size());
+    std::size_t depth = 0u;
+    std::size_t i = 0u;
+    while (i < lim && a[i] == b[i]) {
+        if (a[i] == '/') ++depth;
+        ++i;
+    }
+    return depth;
+}
+
+TpSwitchTopology4 detect_pcie_switch_topology_4(const std::vector<int>& devices) {
+    if (devices.size() != 4u) return TpSwitchTopology4{};
+    std::array<std::string, 4> paths{};
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        char bdf[64]{};
+        if (hipDeviceGetPCIBusId(bdf, static_cast<int>(sizeof(bdf)), devices[r]) != hipSuccess) {
+            continue;
+        }
+        std::string lower(bdf);
+        for (char& ch : lower) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        const std::string sysfs = "/sys/bus/pci/devices/" + lower;
+        char resolved[PATH_MAX]{};
+        if (realpath(sysfs.c_str(), resolved) != nullptr) {
+            paths[r] = resolved;
+        }
+    }
+    return resolve_pcie_switch_topology_4(paths);
+}
+
+}
+
+TpSwitchTopology4 resolve_pcie_switch_topology_4(
+    const std::array<std::string, 4>& sysfs_paths) noexcept {
+    const std::array<std::array<uint8_t, 4>, 3> matchings{{
+        {{0u, 1u, 2u, 3u}},
+        {{0u, 2u, 1u, 3u}},
+        {{0u, 3u, 1u, 2u}},
+    }};
+    std::size_t best_idx = 0u;
+    std::size_t best_score = 0u;
+    for (std::size_t m = 0u; m < 3u; ++m) {
+        const auto& p = matchings[m];
+        const std::size_t score =
+            pcie_common_prefix_depth(sysfs_paths[p[0]], sysfs_paths[p[1]]) +
+            pcie_common_prefix_depth(sysfs_paths[p[2]], sysfs_paths[p[3]]);
+        if (score > best_score) {
+            best_score = score;
+            best_idx = m;
+        }
+    }
+    const auto& chosen = matchings[best_idx];
+    const uint8_t p0 = chosen[0];
+    const uint8_t p1 = chosen[1];
+    const uint8_t q0 = chosen[2];
+    const uint8_t q1 = chosen[3];
+    TpSwitchTopology4 topo{};
+    topo.intra[p0] = p1;
+    topo.intra[p1] = p0;
+    topo.intra[q0] = q1;
+    topo.intra[q1] = q0;
+    topo.cross[p0] = q0;
+    topo.cross[q0] = p0;
+    topo.cross[p1] = q1;
+    topo.cross[q1] = p1;
+    topo.diag[p0] = q1;
+    topo.diag[q1] = p0;
+    topo.diag[p1] = q0;
+    topo.diag[q0] = p1;
+    topo.half_owner[p0] = 0u;
+    topo.half_owner[q0] = 0u;
+    topo.half_owner[p1] = 1u;
+    topo.half_owner[q1] = 1u;
+    topo.quarter_owner[p0] = 0u;
+    topo.quarter_owner[q0] = 1u;
+    topo.quarter_owner[p1] = 2u;
+    topo.quarter_owner[q1] = 3u;
+    return topo;
 }
 
 hipError_t launch_tp_sum_bf16_4(uint16_t* dst, const uint16_t* s0, const uint16_t* s1,
@@ -613,6 +841,9 @@ Result<std::unique_ptr<HipPeerTpTransport>> HipPeerTpTransport::create(
     transport->probe_buffers_.assign(rank_count, nullptr);
     transport->probe_streams_.assign(rank_count, nullptr);
     transport->probe_ready_.assign(rank_count, nullptr);
+    if (rank_count == 4u) {
+        transport->hier_topo_ = detect_pcie_switch_topology_4(devices);
+    }
 
     for (std::size_t r = 0; r < rank_count; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devices[r]);
@@ -827,6 +1058,313 @@ void HipPeerTpTransport::report_debug_rings() noexcept {
     }
 }
 
+Status HipPeerTpTransport::hier_sum_4(const TpSumInvocation& invocation, std::size_t bytes) {
+    const std::size_t parity = static_cast<std::size_t>(barrier_seq_[0] & 1u);
+    const TpSumTarget& first = invocation.targets[0];
+    const uint64_t rows = first.rows;
+    const uint32_t row_stride = first.row_stride;
+    const uint64_t r_bounds[5] = {
+        0u, rows / 4u, rows / 2u, rows - (rows / 4u + (rows % 4u != 0u)), rows
+    };
+    const uint64_t r2 = r_bounds[2];
+    const auto& topo = hier_topo_;
+    std::array<std::array<hipEvent_t, 4>, 4> stage{};
+    for (std::size_t r = 0; r < stage.size(); ++r) {
+        const auto intra = sent_[r][topo.intra[r]][parity];
+        stage[r] = {intra, sent_[r][topo.cross[r]][parity], sent_[r][topo.diag[r]][parity], intra};
+    }
+    const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_relaxed);
+    const uint64_t max_q_rows = std::max({
+        r_bounds[1] - r_bounds[0],
+        r_bounds[2] - r_bounds[1],
+        r_bounds[3] - r_bounds[2],
+        r_bounds[4] - r_bounds[3]
+    });
+    const uint64_t max_h_rows = std::max(r2, rows - r2);
+    const bool keep_f32 = first.fusion != TpCombineFusion::None;
+    const uint64_t half_elem_bytes = keep_f32 ? sizeof(float) : sizeof(uint16_t);
+    if (max_q_rows * static_cast<uint64_t>(row_stride) * sizeof(float) > inbox_cap ||
+        max_h_rows * static_cast<uint64_t>(row_stride) * half_elem_bytes > inbox_cap ||
+        (keep_f32 && max_h_rows * 2u > rows) ||
+        bytes > inbox_cap) {
+        return Status::unsupported("tp hier inbox capacity too small", __FILE__, __LINE__);
+    }
+
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        for (std::size_t q = 0u; q < 4u; ++q) {
+            if (q == r || consumed_recorded_[q][r][parity] == 0) continue;
+            if (const auto err = hipStreamWaitEvent(invocation.streams[r],
+                                                    consumed_[q][r][parity], 0);
+                err != hipSuccess) {
+                return Status::hip_error("hipStreamWaitEvent tp hier consumed",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        const std::size_t intra = topo.intra[r];
+        const uint64_t h_ot_begin = topo.half_owner[r] == 0u ? r2 : 0u;
+        const uint64_t h_ot_rows = topo.half_owner[r] == 0u ? (rows - r2) : r2;
+        const std::size_t copy_bytes =
+            static_cast<std::size_t>(h_ot_rows * row_stride * sizeof(uint16_t));
+        const auto* src_ptr =
+            static_cast<const uint16_t*>(invocation.targets[r].ptr) + h_ot_begin * row_stride;
+        std::vector<void*> dsts{inbox_[intra][r][parity]};
+        Status st = launch_broadcast_copy_peers(dsts, src_ptr, copy_bytes, invocation.streams[r]);
+        if (!st.ok()) return st;
+        if (const auto err = hipEventRecord(stage[r][0], invocation.streams[r]);
+            err != hipSuccess) {
+            return Status::hip_error("hipEventRecord tp hier s1", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        const std::size_t intra = topo.intra[r];
+        const std::size_t cross = topo.cross[r];
+        const std::size_t diag = topo.diag[r];
+        if (const auto err = hipStreamWaitEvent(invocation.streams[r],
+                                                stage[intra][0], 0);
+            err != hipSuccess) {
+            return Status::hip_error("hipStreamWaitEvent tp hier s1", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        const uint64_t h_me_begin = topo.half_owner[r] == 0u ? 0u : r2;
+        const uint32_t q_me = topo.quarter_owner[r];
+        const uint32_t q_cr = topo.quarter_owner[cross];
+        const uint64_t q_me_begin = r_bounds[q_me];
+        const uint64_t q_me_rows = r_bounds[q_me + 1u] - q_me_begin;
+        const uint64_t q_cr_begin = r_bounds[q_cr];
+        const uint64_t q_cr_rows = r_bounds[q_cr + 1u] - q_cr_begin;
+        const uint64_t q_me_in_h = q_me_begin - h_me_begin;
+        const uint64_t q_cr_in_h = q_cr_begin - h_me_begin;
+        const uint64_t mine_vec8 = (q_me_rows * row_stride) >> 3u;
+        const uint64_t cross_vec8 = (q_cr_rows * row_stride) >> 3u;
+        const auto* own_base = static_cast<const uint16_t*>(invocation.targets[r].ptr);
+        const auto* peer_base = static_cast<const uint16_t*>(inbox_[r][intra][parity]);
+        const uint32_t grid = tp_grid_for(mine_vec8 + cross_vec8);
+        tp_hier_pack_pairs_kernel<<<grid, 256u, 0, invocation.streams[r]>>>(
+            reinterpret_cast<const uint4*>(own_base + q_me_begin * row_stride),
+            reinterpret_cast<const uint4*>(peer_base + q_me_in_h * row_stride),
+            static_cast<uint4*>(inbox_[r][diag][parity]),
+            mine_vec8,
+            reinterpret_cast<const uint4*>(own_base + q_cr_begin * row_stride),
+            reinterpret_cast<const uint4*>(peer_base + q_cr_in_h * row_stride),
+            static_cast<uint4*>(inbox_[cross][r][parity]),
+            cross_vec8);
+        if (const auto err = hipGetLastError(); err != hipSuccess) {
+            return Status::hip_error("tp hier stage2 launch", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        if (const auto err = hipEventRecord(stage[r][1], invocation.streams[r]);
+            err != hipSuccess) {
+            return Status::hip_error("hipEventRecord tp hier s2", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        const std::size_t cross = topo.cross[r];
+        const std::size_t diag = topo.diag[r];
+        if (const auto err = hipStreamWaitEvent(invocation.streams[r],
+                                                stage[cross][1], 0);
+            err != hipSuccess) {
+            return Status::hip_error("hipStreamWaitEvent tp hier s2", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        const uint64_t h_me_begin = topo.half_owner[r] == 0u ? 0u : r2;
+        const uint32_t q_me = topo.quarter_owner[r];
+        const uint64_t q_me_begin = r_bounds[q_me];
+        const uint64_t q_me_rows = r_bounds[q_me + 1u] - q_me_begin;
+        const uint64_t vectors = (q_me_rows * row_stride) >> 3u;
+        TpRankVectors inputs{};
+        inputs.rank[r] = static_cast<const uint4*>(inbox_[r][diag][parity]);
+        inputs.rank[topo.intra[r]] = inputs.rank[r] + vectors;
+        inputs.rank[cross] = static_cast<const uint4*>(inbox_[r][cross][parity]);
+        inputs.rank[diag] = inputs.rank[cross] + vectors;
+        auto* remote = static_cast<uint4*>(inbox_[cross][diag][parity]);
+        if (keep_f32) {
+            auto* own = static_cast<float*>(invocation.targets[r].ptr);
+            auto* dst = reinterpret_cast<uint4*>(own + (q_me_begin - h_me_begin) * row_stride);
+            tp_hier_sum_quarter_kernel<true><<<tp_grid_for(vectors), 256u, 0, invocation.streams[r]>>>(
+                inputs, dst, remote, vectors);
+        } else {
+            auto* own = static_cast<uint16_t*>(invocation.targets[r].ptr);
+            auto* dst = reinterpret_cast<uint4*>(own + q_me_begin * row_stride);
+            tp_hier_sum_quarter_kernel<false><<<tp_grid_for(vectors), 256u, 0, invocation.streams[r]>>>(
+                inputs, dst, remote, vectors);
+        }
+        if (const auto err = hipGetLastError(); err != hipSuccess) {
+            return Status::hip_error("tp hier stage3 launch", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        if (const auto err = hipEventRecord(stage[r][2], invocation.streams[r]);
+            err != hipSuccess) {
+            return Status::hip_error("hipEventRecord tp hier s3", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        const std::size_t intra = topo.intra[r];
+        const std::size_t cross = topo.cross[r];
+        if (const auto err = hipStreamWaitEvent(invocation.streams[r],
+                                                stage[cross][2], 0);
+            err != hipSuccess) {
+            return Status::hip_error("hipStreamWaitEvent tp hier s3 cross",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        if (const auto err = hipStreamWaitEvent(invocation.streams[r],
+                                                stage[intra][2], 0);
+            err != hipSuccess) {
+            return Status::hip_error("hipStreamWaitEvent tp hier s3 intra",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        const uint64_t h_me_begin = topo.half_owner[r] == 0u ? 0u : r2;
+        const uint32_t q_me = topo.quarter_owner[r];
+        const uint32_t q_cr = topo.quarter_owner[cross];
+        const uint64_t q_me_begin = r_bounds[q_me];
+        const uint64_t q_me_rows = r_bounds[q_me + 1u] - q_me_begin;
+        const uint64_t q_cr_begin = r_bounds[q_cr];
+        const uint64_t q_cr_rows = r_bounds[q_cr + 1u] - q_cr_begin;
+        const uint64_t q_me_in_h = q_me_begin - h_me_begin;
+        const uint64_t q_cr_in_h = q_cr_begin - h_me_begin;
+        if (keep_f32) {
+            const uint64_t mine_u4 = (q_me_rows * row_stride) >> 2u;
+            const uint64_t cross_u4 = (q_cr_rows * row_stride) >> 2u;
+            auto* own_base_f32 = static_cast<float*>(invocation.targets[r].ptr);
+            auto* remote_half_f32 = static_cast<float*>(inbox_[intra][cross][parity]);
+            tp_hier_stage4_ag_u4_kernel<<<tp_grid_for(mine_u4 + cross_u4), 256u, 0,
+                                          invocation.streams[r]>>>(
+                reinterpret_cast<const uint4*>(own_base_f32 + q_me_in_h * row_stride),
+                reinterpret_cast<uint4*>(remote_half_f32 + q_me_in_h * row_stride),
+                mine_u4,
+                static_cast<const uint4*>(inbox_[r][intra][parity]),
+                reinterpret_cast<uint4*>(own_base_f32 + q_cr_in_h * row_stride),
+                reinterpret_cast<uint4*>(remote_half_f32 + q_cr_in_h * row_stride),
+                cross_u4);
+        } else {
+            const uint64_t mine_u4 = (q_me_rows * row_stride) >> 3u;
+            const uint64_t cross_u4 = (q_cr_rows * row_stride) >> 3u;
+            auto* own_base = static_cast<uint16_t*>(invocation.targets[r].ptr);
+            auto* remote_half = static_cast<uint16_t*>(inbox_[intra][cross][parity]);
+            tp_hier_stage4_ag_u4_kernel<<<tp_grid_for(mine_u4 + cross_u4), 256u, 0,
+                                          invocation.streams[r]>>>(
+                reinterpret_cast<const uint4*>(own_base + q_me_begin * row_stride),
+                reinterpret_cast<uint4*>(remote_half + q_me_in_h * row_stride),
+                mine_u4,
+                static_cast<const uint4*>(inbox_[r][intra][parity]),
+                reinterpret_cast<uint4*>(own_base + q_cr_begin * row_stride),
+                reinterpret_cast<uint4*>(remote_half + q_cr_in_h * row_stride),
+                cross_u4);
+        }
+        if (const auto err = hipGetLastError(); err != hipSuccess) {
+            return Status::hip_error("tp hier stage4 launch", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        if (const auto err = hipEventRecord(stage[r][3], invocation.streams[r]);
+            err != hipSuccess) {
+            return Status::hip_error("hipEventRecord tp hier s4", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+
+    for (std::size_t r = 0u; r < 4u; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+        if (!scope.ok()) return scope.status();
+        const std::size_t intra = topo.intra[r];
+        const std::size_t diag = topo.diag[r];
+        if (const auto err = hipStreamWaitEvent(invocation.streams[r],
+                                                stage[intra][3], 0);
+            err != hipSuccess) {
+            return Status::hip_error("hipStreamWaitEvent tp hier s4", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+        const auto& target = invocation.targets[r];
+        const bool owns_lo = topo.half_owner[r] == 0u;
+        const auto* own_base = static_cast<const uint16_t*>(target.ptr);
+        const void* src_lo = owns_lo ? target.ptr : inbox_[r][diag][parity];
+        const void* src_hi = owns_lo
+            ? inbox_[r][diag][parity]
+            : (keep_f32 ? target.ptr : static_cast<const void*>(own_base + r2 * row_stride));
+        if (target.fusion == TpCombineFusion::None) {
+            const uint64_t h_ot_begin = owns_lo ? r2 : 0u;
+            const uint64_t h_ot_rows = owns_lo ? (rows - r2) : r2;
+            const std::size_t copy_bytes =
+                static_cast<std::size_t>(h_ot_rows * row_stride * sizeof(uint16_t));
+            auto* dst_ptr = static_cast<uint16_t*>(target.ptr) + h_ot_begin * row_stride;
+            Status st = launch_copy(dst_ptr, inbox_[r][diag][parity], target, copy_bytes,
+                                    invocation.streams[r], debug_ring_view(r),
+                                    static_cast<uint32_t>(r), static_cast<uint32_t>(parity));
+            if (!st.ok()) return st;
+        } else if (target.fusion == TpCombineFusion::ResidualAdd) {
+            ::shelf::kernel::TpSplitResidualArgs args;
+            args.out = target.fusion_output;
+            args.src_lo = src_lo;
+            args.src_hi = src_hi;
+            args.split_row = r2;
+            args.residual = target.residual;
+            args.rows = target.rows;
+            args.features = target.feature_count;
+            args.lo_stride = row_stride;
+            args.hi_stride = row_stride;
+            args.residual_stride = target.residual_row_stride;
+            args.output_stride = target.output_row_stride;
+            args.src_is_f32 = keep_f32;
+            const hipError_t err =
+                ::shelf::kernel::launch_tp_split_residual_bf16(args, invocation.streams[r]);
+            if (err != hipSuccess) {
+                return Status::hip_error("tp hier fused residual launch",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        } else {
+            ::shelf::kernel::TpSplitHyperApplyArgs args;
+            args.out = target.fusion_output;
+            args.norm_out = target.norm_output;
+            args.src_lo = src_lo;
+            args.src_hi = src_hi;
+            args.split_row = r2;
+            args.raw = target.residual;
+            args.injection = target.injection;
+            args.norm_weight = target.norm_weight;
+            args.rows = target.rows;
+            args.hidden = target.hidden;
+            args.hc = target.hc;
+            args.lo_stride = row_stride;
+            args.hi_stride = row_stride;
+            args.raw_stride = target.residual_row_stride;
+            args.injection_stride = target.injection_row_stride;
+            args.output_stride = target.output_row_stride;
+            args.norm_output_stride = target.norm_output_row_stride;
+            args.eps = target.norm_eps;
+            args.with_rmsnorm = target.fusion == TpCombineFusion::HyperApplyRmsNorm;
+            args.src_is_f32 = keep_f32;
+            const hipError_t err =
+                ::shelf::kernel::launch_tp_split_hyper_apply_bf16(args, invocation.streams[r]);
+            if (err != hipSuccess) {
+                return Status::hip_error("tp hier fused hyper apply launch",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        for (std::size_t q = 0u; q < 4u; ++q) {
+            if (q == r) continue;
+            if (const auto err = hipEventRecord(consumed_[r][q][parity], invocation.streams[r]);
+                err != hipSuccess) {
+                return Status::hip_error("hipEventRecord tp hier consumed",
+                                         hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            consumed_recorded_[r][q][parity] = 1;
+        }
+    }
+    return Status::make_ok();
+}
+
 Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     const std::size_t rank_count = devices_.size();
     std::size_t bytes = 0;
@@ -836,6 +1374,40 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (inbox_bytes_.load(std::memory_order_relaxed) < bytes) {
         return Status::unsupported("tp inbox is not reserved", __FILE__, __LINE__);
+    }
+    if (rank_count == 4u && tp_hier_enabled() && !tp_reduce_legacy() &&
+        !invocation.peer_write_complete && tp_peer_link_map_all(peer_link_) &&
+        bytes >= tp_hier_min_bytes() &&
+        invocation.targets[0].dtype == ValueDType::BF16 &&
+        invocation.targets[0].rows >= 4u &&
+        (invocation.targets[0].fusion == TpCombineFusion::None ||
+         (invocation.targets[0].rows & 1u) == 0u) &&
+        (invocation.targets[0].row_stride & 7u) == 0u) {
+        bool hier_ok = true;
+        const TpCombineFusion fusion0 = invocation.targets[0].fusion;
+        for (std::size_t r = 0u; r < 4u; ++r) {
+            const auto& t = invocation.targets[r];
+            if (t.fusion != fusion0 || (reinterpret_cast<uintptr_t>(t.ptr) & 15u) != 0u) {
+                hier_ok = false;
+                break;
+            }
+            if (t.fusion != TpCombineFusion::None) {
+                auto overlaps = [&](const void* p, uint64_t rows, uint32_t stride) {
+                    return !tp_bf16_views_disjoint(t.ptr, t.rows, t.row_stride, p, rows, stride);
+                };
+                if (overlaps(t.residual, t.rows, t.residual_row_stride) ||
+                    overlaps(t.fusion_output, t.rows, t.output_row_stride) ||
+                    overlaps(t.injection, t.rows, t.injection_row_stride) ||
+                    overlaps(t.norm_output, t.rows, t.norm_output_row_stride) ||
+                    overlaps(t.norm_weight, t.hc, t.hidden)) {
+                    hier_ok = false;
+                    break;
+                }
+            }
+        }
+        if (hier_ok) {
+            return hier_sum_4(invocation, bytes);
+        }
     }
     const std::size_t parity = static_cast<std::size_t>(barrier_seq_[0] & 1u);
     const bool need_link_staging = !link_staging_.empty();
@@ -1349,6 +1921,8 @@ Status HipPeerTpTransport::record_graph_sum(int rank, uint32_t barrier_idx, uint
     }
     const std::size_t bytes = tp_target_bytes(target);
     if (bytes == 0u) return Status::make_ok();
+    const auto valid = validate_tp_sum_target(target);
+    if (!valid.ok()) return valid;
     if (inbox_bytes_.load(std::memory_order_relaxed) < bytes) {
         return Status::insufficient_memory("tp graph sum exceeds inbox capacity", __FILE__,
                                            __LINE__);
@@ -1583,7 +2157,9 @@ Status HipPeerTpTransport::sum_hidden(const TpSumInvocation& invocation) {
         [](const TpSumTarget& target) {
             return target.fusion == TpCombineFusion::None ||
                    target.fusion == TpCombineFusion::ResidualAdd ||
-                   (target.fusion == TpCombineFusion::HyperApply && target.dtype == ValueDType::BF16);
+                   ((target.fusion == TpCombineFusion::HyperApply ||
+                     target.fusion == TpCombineFusion::HyperApplyRmsNorm) &&
+                    target.dtype == ValueDType::BF16);
         }))
         return signal_sum(invocation, bytes);
     return enqueue_sum(invocation);

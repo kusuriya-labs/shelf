@@ -10,6 +10,12 @@ namespace shelf::kernel::detail {
 
 using bf16 = __hip_bfloat16;
 
+inline uint32_t rmsnorm_block_size(uint32_t group_size) noexcept {
+    const uint32_t chunks = group_size / 4u + (group_size % 4u != 0u);
+    return chunks <= 32u ? 32u : chunks <= 64u ? 64u : chunks <= 128u ? 128u
+                                                                      : 256u;
+}
+
 struct RmsF32x4 {
     float x0;
     float x1;

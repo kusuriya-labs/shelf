@@ -9,10 +9,22 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace shelf::runtime {
+
+struct TpSwitchTopology4 {
+    std::array<uint8_t, 4> intra{{1u, 0u, 3u, 2u}};
+    std::array<uint8_t, 4> cross{{2u, 3u, 0u, 1u}};
+    std::array<uint8_t, 4> diag{{3u, 2u, 1u, 0u}};
+    std::array<uint8_t, 4> half_owner{{0u, 1u, 0u, 1u}};
+    std::array<uint8_t, 4> quarter_owner{{0u, 2u, 1u, 3u}};
+};
+
+TpSwitchTopology4 resolve_pcie_switch_topology_4(
+    const std::array<std::string, 4>& sysfs_paths) noexcept;
 
 using TpPeerLinkMap = std::vector<std::vector<uint8_t>>;
 
@@ -71,6 +83,7 @@ private:
     Status ensure_link_staging(std::size_t bytes, std::size_t rank_count);
     Status ensure_buffers(std::size_t bytes, std::size_t rank_count);
     Status signal_sum(const TpSumInvocation& invocation, std::size_t bytes);
+    Status hier_sum_4(const TpSumInvocation& invocation, std::size_t bytes);
     Status ensure_lm_buffers(std::size_t rows, std::size_t rank_count);
     Status enqueue_sum(const TpSumInvocation& invocation);
     shelf::gpu::DebugRingDevice debug_ring_view(std::size_t rank) const noexcept;
@@ -80,6 +93,7 @@ private:
     TpCombineBackend backend_ = TpCombineBackend::Event;
     std::vector<std::vector<std::array<hipEvent_t, 2>>> sent_;
     std::vector<std::vector<std::array<hipEvent_t, 2>>> consumed_;
+    TpSwitchTopology4 hier_topo_{};
     std::vector<std::vector<std::array<char, 2>>> consumed_recorded_;
     std::vector<std::vector<std::array<void*, 2>>> inbox_;
     std::vector<std::array<void*, 2>> inbox_ptrs_dev_;

@@ -919,6 +919,162 @@ void check_split_scan(Buffers& b, hipStream_t stream) {
         (void)hipFree(p);
 }
 
+void check_ep4_fused_plans(hipStream_t stream) {
+    constexpr uint32_t kEGlobal = 512u;
+    constexpr uint32_t kELocal = 128u;
+    constexpr uint32_t kTopK = 10u;
+    constexpr uint32_t kMaxRows = 16u;
+    const uint32_t max_tiles = moe_slot_tile_count(kMaxRows);
+    const uint32_t max_groups = moe_group_count_upper_bound(kMaxRows, kELocal, kTopK);
+    const uint32_t max_row_cap = max_groups * kMxfp4GemmRowTile;
+
+    auto alloc_arrays = [&]() {
+        shelf::kernel::MoePlanArrays a{};
+        a.sel_expert = dalloc<int32_t>(kMaxRows * kTopK);
+        a.sel_weight = dalloc<float>(kMaxRows * kTopK);
+        a.tile_counts = dalloc<uint32_t>(kELocal * max_tiles);
+        a.expert_row_begin = dalloc<uint32_t>(kELocal + 1u);
+        a.tile_base = dalloc<uint32_t>(kELocal * max_tiles);
+        a.expert_group_begin = dalloc<uint32_t>(kELocal + 1u);
+        a.group_expert = dalloc<uint32_t>(max_groups);
+        a.group_rows = dalloc<uint32_t>(max_groups);
+        a.group_count = dalloc<uint32_t>(1u);
+        a.row_token = dalloc<int32_t>(max_row_cap);
+        a.slot_row_of = dalloc<int32_t>(kMaxRows * kTopK);
+        a.hit_slot = dalloc<uint32_t>(max_groups);
+        a.hit_rows = dalloc<uint32_t>(max_groups);
+        a.hit_base = dalloc<uint32_t>(max_groups);
+        a.hit_count = dalloc<uint32_t>(1u);
+        a.hit_expert_group_begin = dalloc<uint32_t>(kELocal + 1u);
+        a.miss_slot = dalloc<uint32_t>(max_groups);
+        a.miss_rows = dalloc<uint32_t>(max_groups);
+        a.miss_base = dalloc<uint32_t>(max_groups);
+        a.miss_count = dalloc<uint32_t>(1u);
+        a.miss_expert_group_begin = dalloc<uint32_t>(kELocal + 1u);
+        return a;
+    };
+    auto free_arrays = [](const shelf::kernel::MoePlanArrays& a) {
+        for (void* p : {static_cast<void*>(a.sel_expert), static_cast<void*>(a.sel_weight),
+                        static_cast<void*>(a.tile_counts), static_cast<void*>(a.expert_row_begin),
+                        static_cast<void*>(a.tile_base), static_cast<void*>(a.expert_group_begin),
+                        static_cast<void*>(a.group_expert), static_cast<void*>(a.group_rows),
+                        static_cast<void*>(a.group_count), static_cast<void*>(a.row_token),
+                        static_cast<void*>(a.slot_row_of), static_cast<void*>(a.hit_slot),
+                        static_cast<void*>(a.hit_rows), static_cast<void*>(a.hit_base),
+                        static_cast<void*>(a.hit_count), static_cast<void*>(a.hit_expert_group_begin),
+                        static_cast<void*>(a.miss_slot), static_cast<void*>(a.miss_rows),
+                        static_cast<void*>(a.miss_base), static_cast<void*>(a.miss_count),
+                        static_cast<void*>(a.miss_expert_group_begin)}) {
+            shelf::gpu::discard_cleanup_result(hipFree(p));
+        }
+    };
+
+    float* d_logits = dalloc<float>(static_cast<std::size_t>(kMaxRows) * kEGlobal);
+    uint32_t* d_err_ref = dalloc<uint32_t>(1u);
+    uint32_t* d_err_tst = dalloc<uint32_t>(1u);
+    auto ref = alloc_arrays();
+    auto tst = alloc_arrays();
+
+    auto compare_plans = [&](uint32_t rows, uint32_t expert_begin, const std::string& tag) {
+        const uint32_t slots = rows * kTopK;
+        const uint32_t groups = moe_group_count_upper_bound(rows, kELocal, kTopK);
+        const uint32_t rcap = groups * kMxfp4GemmRowTile;
+        const uint32_t gc_ref = d2h(ref.group_count, 1u)[0];
+        const uint32_t gc_tst = d2h(tst.group_count, 1u)[0];
+        const uint32_t hc_ref = d2h(ref.hit_count, 1u)[0];
+        const uint32_t hc_tst = d2h(tst.hit_count, 1u)[0];
+        const uint32_t mc_tst = d2h(tst.miss_count, 1u)[0];
+        check(gc_ref == gc_tst && hc_ref == hc_tst && mc_tst == 0u, tag + " group/hit counts");
+        check(d2h(ref.sel_expert, slots) == d2h(tst.sel_expert, slots), tag + " sel_expert");
+        const auto w_ref = d2h(ref.sel_weight, slots);
+        const auto w_tst = d2h(tst.sel_weight, slots);
+        float max_w = 0.0f;
+        for (uint32_t i = 0u; i < slots; ++i) max_w = std::fmax(max_w, std::fabs(w_ref[i] - w_tst[i]));
+        check(max_w <= 1e-5f, tag + " sel_weight");
+        check(d2h(ref.slot_row_of, slots) == d2h(tst.slot_row_of, slots), tag + " slot_row_of");
+        if (gc_ref == gc_tst && gc_ref > 0u) {
+            check(d2h(ref.group_expert, gc_ref) == d2h(tst.group_expert, gc_tst), tag + " group_expert");
+            check(d2h(ref.group_rows, gc_ref) == d2h(tst.group_rows, gc_tst), tag + " group_rows");
+            check(d2h(ref.hit_slot, hc_ref) == d2h(tst.hit_slot, hc_tst), tag + " hit_slot");
+            check(d2h(ref.hit_rows, hc_ref) == d2h(tst.hit_rows, hc_tst), tag + " hit_rows");
+            check(d2h(ref.hit_base, hc_ref) == d2h(tst.hit_base, hc_tst), tag + " hit_base");
+        }
+        check(d2h(ref.row_token, rcap) == d2h(tst.row_token, rcap), tag + " row_token");
+        (void)expert_begin;
+    };
+
+    for (uint32_t rows : {1u, 4u, 16u}) {
+        std::vector<float> logits = make_logits(rows, kEGlobal, kTopK, 9101u + rows, rows == 1u);
+        for (uint32_t case_id = 0u; case_id < 2u; ++case_id) {
+            if (case_id == 1u) {
+                for (uint32_t t = 0u; t < rows; ++t) {
+                    for (uint32_t e = 0u; e < kEGlobal; ++e) {
+                        logits[static_cast<std::size_t>(t) * kEGlobal + e] =
+                            (e < 16u) ? (10.0f - 0.1f * static_cast<float>(e)) : -5.0f;
+                    }
+                }
+            }
+            h2d(d_logits, logits);
+            for (uint32_t expert_begin : {0u, 128u, 256u, 384u}) {
+                const uint32_t groups = moe_group_count_upper_bound(rows, kELocal, kTopK);
+                const uint32_t tiles = moe_slot_tile_count(rows);
+                (void)hipMemsetAsync(d_err_ref, 0, sizeof(uint32_t), stream);
+                (void)hipMemsetAsync(d_err_tst, 0, sizeof(uint32_t), stream);
+                (void)hipMemsetAsync(ref.tile_counts, 0, kELocal * tiles * sizeof(uint32_t), stream);
+                check(launch_moe_router(d_logits, kEGlobal, ref.sel_expert, ref.sel_weight,
+                                        ref.tile_counts, rows, kEGlobal, kTopK, expert_begin,
+                                        kELocal, d_err_ref, stream) == hipSuccess,
+                      "ep4 ref router");
+                check(launch_moe_slot_scan_split(
+                          ref.tile_counts, ref.expert_row_begin, ref.tile_base,
+                          ref.expert_group_begin, ref.group_expert, ref.group_rows,
+                          ref.group_count, ref.row_token, nullptr, ref.hit_slot, ref.hit_rows,
+                          ref.hit_base, ref.hit_count, ref.miss_slot, ref.miss_rows, ref.miss_base,
+                          ref.miss_count, ref.hit_expert_group_begin, ref.miss_expert_group_begin,
+                          rows, kELocal, kTopK, stream) == hipSuccess,
+                      "ep4 ref scan");
+                check(launch_moe_slot_scatter(ref.sel_expert, ref.tile_base, ref.expert_row_begin,
+                                              ref.expert_group_begin, ref.row_token, ref.slot_row_of,
+                                              rows, kELocal, kTopK, stream) == hipSuccess,
+                      "ep4 ref scatter");
+
+                check(shelf::kernel::launch_moe_decode_plan_512_ep(
+                          d_logits, kEGlobal, tst, rows, expert_begin, kELocal, kTopK,
+                          d_err_tst, nullptr, stream) == hipSuccess,
+                      "ep4 decode_plan_512_ep");
+                check(hipStreamSynchronize(stream) == hipSuccess, "ep4 decode_plan sync");
+                compare_plans(rows, expert_begin,
+                              "decode_plan_512_ep r=" + std::to_string(rows) +
+                              " eb=" + std::to_string(expert_begin) +
+                              " c=" + std::to_string(case_id));
+
+                if (rows == 1u) {
+                    (void)hipMemsetAsync(d_err_tst, 0, sizeof(uint32_t), stream);
+                    check(shelf::kernel::launch_moe_one_row_router_plan(
+                              d_logits, kEGlobal, tst.sel_expert, tst.sel_weight, tst.tile_counts,
+                              tst.expert_row_begin, tst.tile_base, tst.expert_group_begin,
+                              tst.group_expert, tst.group_rows, tst.group_count, tst.row_token,
+                              tst.slot_row_of, tst.hit_slot, tst.hit_rows, tst.hit_base,
+                              tst.hit_count, tst.hit_expert_group_begin, tst.miss_count,
+                              kEGlobal, kTopK, expert_begin, kELocal, groups, d_err_tst, stream) ==
+                              hipSuccess,
+                          "ep4 one_row_router_plan");
+                    check(hipStreamSynchronize(stream) == hipSuccess, "ep4 one_row sync");
+                    compare_plans(1u, expert_begin,
+                                  "one_row_router_plan eb=" + std::to_string(expert_begin) +
+                                  " c=" + std::to_string(case_id));
+                }
+            }
+        }
+    }
+
+    free_arrays(ref);
+    free_arrays(tst);
+    shelf::gpu::discard_cleanup_result(hipFree(d_logits));
+    shelf::gpu::discard_cleanup_result(hipFree(d_err_ref));
+    shelf::gpu::discard_cleanup_result(hipFree(d_err_tst));
+}
+
 int main() {
     std::printf("=== MoE router / group plan (GPU) ===\n");
     int device_count = 0;
@@ -993,6 +1149,7 @@ int main() {
     check_split_scan(b, stream);
     check_fused_scan_scatter(b, stream);
     check_decode_plan(b, stream);
+    check_ep4_fused_plans(stream);
 
     shelf::gpu::discard_cleanup_result(hipFree(b.logits));
     shelf::gpu::discard_cleanup_result(hipFree(b.error_word));

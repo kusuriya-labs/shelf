@@ -18,6 +18,19 @@ struct alignas(64) MoePersistentCtrl {
     float router_logits[256];
 };
 
+struct MoePersistentEp4Workspace {
+    float router_logits[512];
+    uint32_t ep4_owned_count;
+    uint32_t ep4_owned_expert[10];
+    float ep4_owned_weight[10];
+    alignas(16) shelf::bf16_t ep4_routed_gate[10][640];
+    alignas(16) shelf::bf16_t ep4_routed_up[10][640];
+    alignas(16) shelf::bf16_t ep4_routed_out[10][2560];
+    alignas(16) shelf::bf16_t ep4_shared_gate[640];
+    alignas(16) shelf::bf16_t ep4_shared_up[640];
+    alignas(16) shelf::bf16_t ep4_shared_out[2560];
+};
+
 struct MoePersistentB1Args {
     const shelf::bf16_t* post_norm;
     const shelf::bf16_t* attention_residual;
@@ -84,10 +97,59 @@ struct MoePersistentB1Args {
     MoePersistentCtrl* ctrl;
 };
 
+struct MoePersistentEp4B1Args {
+    const shelf::bf16_t* post_norm;
+    shelf::bf16_t* combine_output;
+    const shelf::bf16_t* router_weight;
+    const shelf::bf16_t* shared_scale_weight;
+    const uint8_t* routed_gate_trellis;
+    const uint8_t* routed_gate_suh;
+    const uint8_t* routed_gate_svh;
+    uint64_t routed_gate_trellis_stride;
+    uint64_t routed_gate_suh_stride;
+    uint64_t routed_gate_svh_stride;
+    const uint8_t* routed_up_trellis;
+    const uint8_t* routed_up_suh;
+    const uint8_t* routed_up_svh;
+    uint64_t routed_up_trellis_stride;
+    uint64_t routed_up_suh_stride;
+    uint64_t routed_up_svh_stride;
+    const uint8_t* routed_down_trellis;
+    const uint8_t* routed_down_suh;
+    const uint8_t* routed_down_svh;
+    uint64_t routed_down_trellis_stride;
+    uint64_t routed_down_suh_stride;
+    uint64_t routed_down_svh_stride;
+    const uint32_t* shared_gate_trellis;
+    const uint16_t* shared_gate_suh;
+    const uint16_t* shared_gate_svh;
+    const uint32_t* shared_up_trellis;
+    const uint16_t* shared_up_suh;
+    const uint16_t* shared_up_svh;
+    const uint32_t* shared_down_trellis;
+    const uint16_t* shared_down_suh;
+    const uint16_t* shared_down_svh;
+    uint32_t expert_begin;
+    uint32_t has_shared;
+    uint32_t shared_nmajor;
+    uint32_t shared_logit_bf16;
+    uint32_t shared_gate_up_splits;
+    uint32_t swiglu_bf16_intermediate;
+    uint32_t* error_word;
+    MoePersistentCtrl* ctrl;
+    MoePersistentEp4Workspace* workspace;
+};
+
 hipError_t try_launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStream_t stream,
                                             bool& launched);
 bool moe_b1_persistent_m1_supported();
 
 hipError_t launch_moe_b1_persistent_m1(const MoePersistentB1Args& args, hipStream_t stream);
+
+hipError_t try_launch_moe_b1_persistent_ep4_m1(const MoePersistentEp4B1Args& args,
+                                               hipStream_t stream, bool& launched);
+bool moe_b1_persistent_ep4_m1_supported();
+
+hipError_t launch_moe_b1_persistent_ep4_m1(const MoePersistentEp4B1Args& args, hipStream_t stream);
 
 }

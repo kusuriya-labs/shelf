@@ -1,3 +1,4 @@
+#include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/moe_plan_scratch.h>
 #include <shelf/runtime/program/program.h>
@@ -427,6 +428,23 @@ int main() {
                                  rt::ProgramBuildOptions{})
                    .ok(),
               "an expert plane whose k_padded is not the activation plane width is rejected");
+    }
+
+    {
+        check(shelf::execution::moe_avg_expert_rows(2048u, 10u, 512u, 128u) == 40u,
+              "EP=4 avg_expert_rows uses global logit_experts (512), not owned_experts (128)");
+        check(shelf::execution::moe_avg_expert_rows(512u, 10u, 512u, 128u) == 10u,
+              "EP=4 avg_expert_rows at M=512 is 10, not 40");
+        check(shelf::execution::moe_avg_expert_rows(256u, 10u, 512u, 128u) == 5u,
+              "EP=4 avg_expert_rows at M=256 is 5");
+        check(shelf::execution::moe_avg_expert_rows(2048u, 10u, 512u, 256u) == 40u,
+              "EP=2 uses all 512 router logits");
+        check(shelf::execution::moe_avg_expert_rows(2048u, 10u, 512u, 512u) == 40u,
+              "EP=1 avg_expert_rows matches EP=4");
+        check(shelf::execution::moe_avg_expert_rows(2048u, 10u, 0u, 128u) == 160u,
+              "logit_experts==0 falls back to owned_experts");
+        check(shelf::execution::moe_avg_expert_rows(2048u, 10u, 0u, 0u) == 0u,
+              "zero experts returns 0");
     }
 
     std::printf("%s (%d passed, %d failed)\n", failed == 0 ? "PASS" : "FAIL", passed, failed);

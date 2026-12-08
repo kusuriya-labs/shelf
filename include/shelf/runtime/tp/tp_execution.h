@@ -30,6 +30,7 @@ enum class TpCombineFusion : uint8_t {
     None = 0,
     ResidualAdd = 1,
     HyperApply = 2,
+    HyperApplyRmsNorm = 3,
 };
 
 struct TpProgramSegment {
@@ -37,7 +38,6 @@ struct TpProgramSegment {
     uint32_t dispatch_end = 0;
     uint32_t producer_end = 0;
     TpBarrierKind barrier_after = TpBarrierKind::None;
-    // EP reduce runs after the TP reduce of the same combine value.
     bool ep_scope = false;
     ValueId combine_value{};
     uint32_t combine_local_cols = 0;
@@ -45,6 +45,7 @@ struct TpProgramSegment {
     ValueId fusion_residual{};
     ValueId fusion_injection{};
     ValueId fusion_output{};
+    uint32_t fusion_norm_dispatch = UINT32_MAX;
     ValueId argmax_output{};
     uint32_t argmax_dispatch = UINT32_MAX;
 };
@@ -77,7 +78,15 @@ struct TpSumTarget {
     uint32_t output_row_stride = 0;
     uint32_t hidden = 0;
     uint32_t hc = 0;
+    const void* norm_weight = nullptr;
+    void* norm_output = nullptr;
+    uint32_t norm_output_row_stride = 0;
+    float norm_eps = 1e-6f;
 };
+
+bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint32_t a_stride,
+                            const void* b, uint64_t b_rows, uint32_t b_stride) noexcept;
+bool tp_norm_outputs_disjoint(const TpSumTarget& target) noexcept;
 
 struct TpFineGrainedP2PView {
     void* my_inbox = nullptr;

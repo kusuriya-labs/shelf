@@ -124,6 +124,352 @@ extern "C" hipError_t __wrap_hipLaunchCooperativeKernel(const void* kernel, dim3
     return __real_hipLaunchCooperativeKernel(kernel, grid, block, args, shared, stream);
 }
 
+void run_ep4_persistent_test(hipStream_t stream) {
+    constexpr uint32_t kH = 2560u;
+    constexpr uint32_t kI = 640u;
+    constexpr uint32_t kEGlobal = 512u;
+    constexpr uint32_t kELocal = 128u;
+    constexpr uint32_t kTopK = 10u;
+    constexpr uint32_t kKa = 4u;
+    constexpr uint32_t kRowTile = 16u;
+    constexpr uint32_t kGroupCap = kTopK;
+    constexpr uint32_t kGroupedRows = kGroupCap * kRowTile;
+
+    auto arena_res = shelf::gpu::GpuArena::create(0, 1024ull * 1024ull * 1024ull);
+    check(arena_res.ok(), "ep4 create gpu arena");
+    if (!arena_res.ok()) return;
+    auto arena = std::move(arena_res.value());
+
+    const std::size_t trellis_u16_gu = static_cast<std::size_t>(kI / 16u) * (kH / 16u) * 16u * kKa;
+    const std::size_t trellis_u16_d = static_cast<std::size_t>(kH / 16u) * (kI / 16u) * 16u * kKa;
+
+    auto h_post = make_bf16_vec(kH, 41u, 1.0f);
+    auto h_router_w = make_bf16_vec(kEGlobal * kH, 43u, 0.25f);
+    auto h_router_w_empty = make_bf16_vec(kEGlobal * kH, 45u, 0.01f);
+    for (uint32_t e = 0u; e < 12u; ++e) {
+        for (uint32_t c = 0u; c < kH; ++c) {
+            const float sgn = bf16_bits_to_f32(h_post[c].data) >= 0.0f ? 1.0f : -1.0f;
+            h_router_w_empty[static_cast<std::size_t>(e) * kH + c] =
+                shelf::bf16_t{f32_to_bf16_bits(sgn * 0.5f)};
+        }
+    }
+    auto h_scale_w = make_bf16_vec(kH, 47u, 0.2f);
+    auto h_sg_tr = make_trellis_vec(trellis_u16_gu, 51u);
+    auto h_sg_suh = make_suh_vec(kH, 53u);
+    auto h_sg_svh = make_svh_vec(kI, 55u, 0.1f);
+    auto h_su_tr = make_trellis_vec(trellis_u16_gu, 57u);
+    auto h_su_suh = make_suh_vec(kH, 59u);
+    auto h_su_svh = make_svh_vec(kI, 61u, 0.1f);
+    auto h_sd_tr = make_trellis_vec(trellis_u16_d, 63u);
+    auto h_sd_suh = make_suh_vec(kI, 65u);
+    auto h_sd_svh = make_svh_vec(kH, 67u, 0.1f);
+
+    std::vector<uint16_t> h_rg_tr(kELocal * trellis_u16_gu);
+    std::vector<uint16_t> h_ru_tr(kELocal * trellis_u16_gu);
+    std::vector<uint16_t> h_rd_tr(kELocal * trellis_u16_d);
+    std::vector<uint16_t> h_rg_suh(kELocal * kH), h_ru_suh(kELocal * kH), h_rd_suh(kELocal * kI);
+    std::vector<uint16_t> h_rg_svh(kELocal * kI), h_ru_svh(kELocal * kI), h_rd_svh(kELocal * kH);
+    for (uint32_t e = 0u; e < kELocal; ++e) {
+        auto tr1 = make_trellis_vec(trellis_u16_gu, 10000u + e * 3u + 0u);
+        auto tr2 = make_trellis_vec(trellis_u16_gu, 10000u + e * 3u + 1u);
+        auto tr3 = make_trellis_vec(trellis_u16_d, 10000u + e * 3u + 2u);
+        auto sh1 = make_suh_vec(kH, 20000u + e * 3u + 0u);
+        auto sh2 = make_suh_vec(kH, 20000u + e * 3u + 1u);
+        auto sh3 = make_suh_vec(kI, 20000u + e * 3u + 2u);
+        auto sv1 = make_svh_vec(kI, 30000u + e * 3u + 0u, 0.08f);
+        auto sv2 = make_svh_vec(kI, 30000u + e * 3u + 1u, 0.08f);
+        auto sv3 = make_svh_vec(kH, 30000u + e * 3u + 2u, 0.08f);
+        std::memcpy(h_rg_tr.data() + e * trellis_u16_gu, tr1.data(), trellis_u16_gu * 2u);
+        std::memcpy(h_ru_tr.data() + e * trellis_u16_gu, tr2.data(), trellis_u16_gu * 2u);
+        std::memcpy(h_rd_tr.data() + e * trellis_u16_d, tr3.data(), trellis_u16_d * 2u);
+        std::memcpy(h_rg_suh.data() + e * kH, sh1.data(), kH * 2u);
+        std::memcpy(h_ru_suh.data() + e * kH, sh2.data(), kH * 2u);
+        std::memcpy(h_rd_suh.data() + e * kI, sh3.data(), kI * 2u);
+        std::memcpy(h_rg_svh.data() + e * kI, sv1.data(), kI * 2u);
+        std::memcpy(h_ru_svh.data() + e * kI, sv2.data(), kI * 2u);
+        std::memcpy(h_rd_svh.data() + e * kH, sv3.data(), kH * 2u);
+    }
+
+    auto* d_post = alloc_dev(arena, kH, h_post.data(), stream);
+    auto* d_out_ref = alloc_dev<shelf::bf16_t>(arena, kH, nullptr, stream);
+    auto* d_out_per = alloc_dev<shelf::bf16_t>(arena, kH, nullptr, stream);
+    auto* d_router_w = alloc_dev(arena, kEGlobal * kH, h_router_w.data(), stream);
+    auto* d_router_w_empty = alloc_dev(arena, kEGlobal * kH, h_router_w_empty.data(), stream);
+    auto* d_scale_w = alloc_dev(arena, kH, h_scale_w.data(), stream);
+    auto* d_logits = alloc_dev<float>(arena, kEGlobal, nullptr, stream);
+    auto* d_shared_logit_f32 = alloc_dev<float>(arena, 1u, nullptr, stream);
+    auto* d_shared_weight = alloc_dev<float>(arena, 1u, nullptr, stream);
+
+    auto* d_sg_tr = alloc_dev(arena, trellis_u16_gu, h_sg_tr.data(), stream);
+    auto* d_sg_suh = alloc_dev(arena, kH, h_sg_suh.data(), stream);
+    auto* d_sg_svh = alloc_dev(arena, kI, h_sg_svh.data(), stream);
+    auto* d_su_tr = alloc_dev(arena, trellis_u16_gu, h_su_tr.data(), stream);
+    auto* d_su_suh = alloc_dev(arena, kH, h_su_suh.data(), stream);
+    auto* d_su_svh = alloc_dev(arena, kI, h_su_svh.data(), stream);
+    auto* d_sd_tr = alloc_dev(arena, trellis_u16_d, h_sd_tr.data(), stream);
+    auto* d_sd_suh = alloc_dev(arena, kI, h_sd_suh.data(), stream);
+    auto* d_sd_svh = alloc_dev(arena, kH, h_sd_svh.data(), stream);
+
+    auto* d_rg_tr = alloc_dev(arena, h_rg_tr.size(), h_rg_tr.data(), stream);
+    auto* d_rg_suh = alloc_dev(arena, h_rg_suh.size(), h_rg_suh.data(), stream);
+    auto* d_rg_svh = alloc_dev(arena, h_rg_svh.size(), h_rg_svh.data(), stream);
+    auto* d_ru_tr = alloc_dev(arena, h_ru_tr.size(), h_ru_tr.data(), stream);
+    auto* d_ru_suh = alloc_dev(arena, h_ru_suh.size(), h_ru_suh.data(), stream);
+    auto* d_ru_svh = alloc_dev(arena, h_ru_svh.size(), h_ru_svh.data(), stream);
+    auto* d_rd_tr = alloc_dev(arena, h_rd_tr.size(), h_rd_tr.data(), stream);
+    auto* d_rd_suh = alloc_dev(arena, h_rd_suh.size(), h_rd_suh.data(), stream);
+    auto* d_rd_svh = alloc_dev(arena, h_rd_svh.size(), h_rd_svh.data(), stream);
+
+    auto* d_rg_out = alloc_dev<shelf::bf16_t>(arena, kGroupedRows * kI, nullptr, stream);
+    auto* d_ru_out = alloc_dev<shelf::bf16_t>(arena, kGroupedRows * kI, nullptr, stream);
+    auto* d_r_act = alloc_dev<shelf::bf16_t>(arena, kGroupedRows * kI, nullptr, stream);
+    auto* d_rd_out = alloc_dev<shelf::bf16_t>(arena, kGroupedRows * kH, nullptr, stream);
+    auto* d_sg_out = alloc_dev<shelf::bf16_t>(arena, kI, nullptr, stream);
+    auto* d_su_out = alloc_dev<shelf::bf16_t>(arena, kI, nullptr, stream);
+    auto* d_s_act = alloc_dev<shelf::bf16_t>(arena, kI, nullptr, stream);
+    auto* d_sd_out = alloc_dev<shelf::bf16_t>(arena, kH, nullptr, stream);
+    auto* d_xrot = alloc_dev<int8_t>(arena, 8192u, nullptr, stream);
+    auto* d_scales = alloc_dev<float>(arena, 256u, nullptr, stream);
+    auto* d_yprime = alloc_dev<float>(arena, 65536u, nullptr, stream);
+
+    const rt::MoePlanScratch scratch = rt::MoePlanScratch::make(1u, kELocal, kTopK);
+    auto* d_plan = alloc_dev<uint32_t>(arena, scratch.capacity_units, nullptr, stream);
+    auto* d_ep4_workspace = alloc_dev<krn::MoePersistentEp4Workspace>(arena, 1u, nullptr, stream);
+    auto* d_ctrl = alloc_dev<krn::MoePersistentCtrl>(arena, 1u, nullptr, stream);
+    auto* d_err = alloc_dev<uint32_t>(arena, 1u, nullptr, stream);
+
+    int32_t* sel_expert = reinterpret_cast<int32_t*>(d_plan + scratch.sel_expert_offset);
+    float* sel_weight = reinterpret_cast<float*>(d_plan + scratch.sel_weight_offset);
+    uint32_t* tile_counts = d_plan + scratch.tile_counts_offset;
+    uint32_t* expert_row_begin = d_plan + scratch.expert_row_begin_offset;
+    uint32_t* tile_base = d_plan + scratch.tile_base_offset;
+    uint32_t* expert_group_begin = d_plan + scratch.expert_group_begin_offset;
+    uint32_t* group_expert = d_plan + scratch.group_expert_offset;
+    uint32_t* group_rows = d_plan + scratch.group_rows_offset;
+    uint32_t* group_count = d_plan + scratch.group_count_offset;
+    int32_t* row_token = reinterpret_cast<int32_t*>(d_plan + scratch.row_token_offset);
+    int32_t* slot_row_of = reinterpret_cast<int32_t*>(d_plan + scratch.slot_row_of_offset);
+    uint32_t* hit_slot = d_plan + scratch.hit_slot_offset;
+    uint32_t* hit_rows = d_plan + scratch.hit_rows_offset;
+    uint32_t* hit_base = d_plan + scratch.hit_base_offset;
+    uint32_t* hit_count = d_plan + scratch.hit_count_offset;
+    uint32_t* hit_expert_group_begin = d_plan + scratch.hit_expert_group_begin_offset;
+    uint32_t* miss_count = d_plan + scratch.miss_count_offset;
+
+    const krn::Bf16GemmConfig bf16_b1{krn::Bf16GemmConfigId::ExactRows, 1u};
+    auto make_grouped = [&](const uint16_t* tr, const uint16_t* suh, const uint16_t* svh,
+                            const shelf::bf16_t* in, shelf::bf16_t* out, uint32_t rows_n,
+                            uint32_t cols_k, const int32_t* rt_ptr) {
+        krn::Exl3GroupedArgs a{};
+        a.trellis = tr;
+        a.suh = suh;
+        a.svh = svh;
+        a.input = in;
+        a.output = out;
+        a.out_features = rows_n;
+        a.k = cols_k;
+        a.input_row_stride = cols_k;
+        a.output_row_stride = rows_n;
+        a.output_dtype = 0u;
+        a.ka = kKa;
+        a.half = 0u;
+        a.trellis_batch_stride = (rows_n == kI ? trellis_u16_gu : trellis_u16_d) * 2u;
+        a.suh_batch_stride = static_cast<uint64_t>(cols_k) * 2u;
+        a.svh_batch_stride = static_cast<uint64_t>(rows_n) * 2u;
+        a.group_expert = hit_slot;
+        a.group_rows = hit_rows;
+        a.group_count = hit_count;
+        a.expert_group_begin = expert_group_begin;
+        a.row_token = rt_ptr;
+        a.group_row_base = hit_base;
+        a.group_capacity = kGroupCap;
+        return a;
+    };
+
+    auto run_ref = [&](const shelf::bf16_t* rw_ptr, uint32_t expert_begin, bool has_shared,
+                       shelf::bf16_t* out_ptr) {
+        check(krn::launch_gemm_bf16(bf16_b1, rw_ptr, d_post, d_logits,
+                                    krn::Bf16GemmOutputDType::F32, 1u, kEGlobal, kH, kH, kEGlobal,
+                                    stream) == hipSuccess,
+              "ep4 ref router");
+        check(krn::launch_moe_one_row_router_plan(
+                  d_logits, kEGlobal, sel_expert, sel_weight, tile_counts, expert_row_begin,
+                  tile_base, expert_group_begin, group_expert, group_rows, group_count, row_token,
+                  slot_row_of, hit_slot, hit_rows, hit_base, hit_count, hit_expert_group_begin,
+                  miss_count, kEGlobal, kTopK, expert_begin, kELocal, kGroupCap, d_err, stream) ==
+                  hipSuccess,
+              "ep4 ref plan");
+        check(krn::launch_gemm_exl3_int8_grouped(
+                  make_grouped(d_rg_tr, d_rg_suh, d_rg_svh, d_post, d_rg_out, kI, kH, row_token),
+                  stream) == hipSuccess,
+              "ep4 ref gate");
+        check(krn::launch_gemm_exl3_int8_grouped(
+                  make_grouped(d_ru_tr, d_ru_suh, d_ru_svh, d_post, d_ru_out, kI, kH, row_token),
+                  stream) == hipSuccess,
+              "ep4 ref up");
+        check(krn::launch_swiglu_bf16(d_rg_out, kI, d_ru_out, kI, d_r_act, kI, kGroupedRows, kI,
+                                      stream, false) == hipSuccess,
+              "ep4 ref swiglu");
+        check(krn::launch_gemm_exl3_int8_grouped(
+                  make_grouped(d_rd_tr, d_rd_suh, d_rd_svh, d_r_act, d_rd_out, kH, kI, nullptr),
+                  stream) == hipSuccess,
+              "ep4 ref down");
+        if (has_shared) {
+            check(krn::launch_gemm_bf16(bf16_b1, d_scale_w, d_post, d_shared_logit_f32,
+                                        krn::Bf16GemmOutputDType::F32, 1u, 1u, kH, kH, 1u,
+                                        stream) == hipSuccess,
+                  "ep4 ref shared scale");
+            check(krn::launch_sigmoid_f32(d_shared_logit_f32, 1u, d_shared_weight, 1u, 1u, 1u,
+                                          stream) == hipSuccess,
+                  "ep4 ref shared sigmoid");
+            check(krn::launch_exl3_mul24_rotate_quantize(d_post, kH, d_sg_suh, d_xrot, d_scales, 1u,
+                                                         kH, kH, 80u, stream) == hipSuccess,
+                  "ep4 ref sg rot");
+            check(krn::launch_exl3_mul24_gemm(d_xrot, d_scales, kH, 80u, d_sg_tr, kKa, d_yprime, 1u,
+                                              kI, kH, 2u, stream) == hipSuccess,
+                  "ep4 ref sg gemm");
+            check(krn::launch_exl3_mul24_rotate_out(d_yprime, d_sg_svh, d_sg_out,
+                                                    krn::Exl3OutputDType::BF16, 1u, kI, kI, 2u,
+                                                    stream) == hipSuccess,
+                  "ep4 ref sg out");
+            check(krn::launch_exl3_mul24_rotate_quantize(d_post, kH, d_su_suh, d_xrot, d_scales, 1u,
+                                                         kH, kH, 80u, stream) == hipSuccess,
+                  "ep4 ref su rot");
+            check(krn::launch_exl3_mul24_gemm(d_xrot, d_scales, kH, 80u, d_su_tr, kKa, d_yprime, 1u,
+                                              kI, kH, 2u, stream) == hipSuccess,
+                  "ep4 ref su gemm");
+            check(krn::launch_exl3_mul24_rotate_out(d_yprime, d_su_svh, d_su_out,
+                                                    krn::Exl3OutputDType::BF16, 1u, kI, kI, 2u,
+                                                    stream) == hipSuccess,
+                  "ep4 ref su out");
+            check(krn::launch_swiglu_bf16(d_sg_out, kI, d_su_out, kI, d_s_act, kI, 1u, kI, stream,
+                                          false) == hipSuccess,
+                  "ep4 ref sswiglu");
+            check(krn::launch_exl3_mul24_rotate_quantize(d_s_act, kI, d_sd_suh, d_xrot, d_scales,
+                                                         1u, kI, kI, 32u, stream) == hipSuccess,
+                  "ep4 ref sd rot");
+            check(krn::launch_exl3_mul24_gemm(d_xrot, d_scales, kI, 32u, d_sd_tr, kKa, d_yprime, 1u,
+                                              kH, kI, 1u, stream) == hipSuccess,
+                  "ep4 ref sd gemm");
+            check(krn::launch_exl3_mul24_rotate_out(d_yprime, d_sd_svh, d_sd_out,
+                                                    krn::Exl3OutputDType::BF16, 1u, kH, kH, 1u,
+                                                    stream) == hipSuccess,
+                  "ep4 ref sd out");
+        }
+        check(krn::launch_moe_combine(out_ptr, d_rd_out, sel_weight, slot_row_of,
+                                      has_shared ? d_sd_out : nullptr,
+                                      has_shared ? d_shared_weight : nullptr, 1u, kTopK, kH, kH, kH,
+                                      1u, true, stream, false) == hipSuccess,
+              "ep4 ref combine");
+    };
+
+    struct Ep4Case {
+        const char* name;
+        const shelf::bf16_t* rw;
+        uint32_t expert_begin;
+        bool has_shared;
+    };
+    const Ep4Case cases[4] = {
+        {"ep4_noshared", d_router_w, 128u, false},
+        {"ep4_shared", d_router_w, 256u, true},
+        {"ep4_empty_noshared", d_router_w_empty, 256u, false},
+        {"ep4_empty_shared", d_router_w_empty, 256u, true},
+    };
+
+    for (const auto& c : cases) {
+        run_ref(c.rw, c.expert_begin, c.has_shared, d_out_ref);
+        krn::MoePersistentEp4B1Args pargs{};
+        pargs.post_norm = d_post;
+        pargs.combine_output = d_out_per;
+        pargs.router_weight = c.rw;
+        pargs.shared_scale_weight = c.has_shared ? d_scale_w : nullptr;
+        pargs.routed_gate_trellis = reinterpret_cast<const uint8_t*>(d_rg_tr);
+        pargs.routed_gate_suh = reinterpret_cast<const uint8_t*>(d_rg_suh);
+        pargs.routed_gate_svh = reinterpret_cast<const uint8_t*>(d_rg_svh);
+        pargs.routed_gate_trellis_stride = trellis_u16_gu * 2u;
+        pargs.routed_gate_suh_stride = kH * 2u;
+        pargs.routed_gate_svh_stride = kI * 2u;
+        pargs.routed_up_trellis = reinterpret_cast<const uint8_t*>(d_ru_tr);
+        pargs.routed_up_suh = reinterpret_cast<const uint8_t*>(d_ru_suh);
+        pargs.routed_up_svh = reinterpret_cast<const uint8_t*>(d_ru_svh);
+        pargs.routed_up_trellis_stride = trellis_u16_gu * 2u;
+        pargs.routed_up_suh_stride = kH * 2u;
+        pargs.routed_up_svh_stride = kI * 2u;
+        pargs.routed_down_trellis = reinterpret_cast<const uint8_t*>(d_rd_tr);
+        pargs.routed_down_suh = reinterpret_cast<const uint8_t*>(d_rd_suh);
+        pargs.routed_down_svh = reinterpret_cast<const uint8_t*>(d_rd_svh);
+        pargs.routed_down_trellis_stride = trellis_u16_d * 2u;
+        pargs.routed_down_suh_stride = kI * 2u;
+        pargs.routed_down_svh_stride = kH * 2u;
+        if (c.has_shared) {
+            pargs.shared_gate_trellis = reinterpret_cast<const uint32_t*>(d_sg_tr);
+            pargs.shared_gate_suh = d_sg_suh;
+            pargs.shared_gate_svh = d_sg_svh;
+            pargs.shared_up_trellis = reinterpret_cast<const uint32_t*>(d_su_tr);
+            pargs.shared_up_suh = d_su_suh;
+            pargs.shared_up_svh = d_su_svh;
+            pargs.shared_down_trellis = reinterpret_cast<const uint32_t*>(d_sd_tr);
+            pargs.shared_down_suh = d_sd_suh;
+            pargs.shared_down_svh = d_sd_svh;
+        }
+        pargs.expert_begin = c.expert_begin;
+        pargs.has_shared = c.has_shared ? 1u : 0u;
+        pargs.shared_nmajor = 1u;
+        pargs.shared_logit_bf16 = 0u;
+        pargs.shared_gate_up_splits = 2u;
+        pargs.swiglu_bf16_intermediate = 0u;
+        pargs.error_word = d_err;
+        pargs.ctrl = d_ctrl;
+        pargs.workspace = d_ep4_workspace;
+
+        bool launched = false;
+        check(krn::try_launch_moe_b1_persistent_ep4_m1(pargs, stream, launched) == hipSuccess &&
+                  launched,
+              c.name);
+        check(hipStreamSynchronize(stream) == hipSuccess, "ep4 persistent sync");
+
+        std::vector<uint16_t> h_ref(kH), h_per(kH);
+        check(hipMemcpy(h_ref.data(), d_out_ref, kH * 2u, hipMemcpyDeviceToHost) == hipSuccess,
+              "ep4 copy ref");
+        check(hipMemcpy(h_per.data(), d_out_per, kH * 2u, hipMemcpyDeviceToHost) == hipSuccess,
+              "ep4 copy per");
+        uint32_t bit_diff = 0u;
+        float max_abs = 0.0f;
+        for (uint32_t i = 0u; i < kH; ++i) {
+            if (h_ref[i] != h_per[i]) ++bit_diff;
+            max_abs = std::fmax(max_abs, std::fabs(bf16_bits_to_f32(h_ref[i]) - bf16_bits_to_f32(h_per[i])));
+        }
+        std::printf("EP4 %s: bit_diff=%u/%u max_abs=%.6g\n", c.name, bit_diff, kH, max_abs);
+        check(max_abs <= 0.02f, c.name);
+
+        if (c.has_shared && c.rw == d_router_w) {
+            hipGraph_t graph = nullptr;
+            check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess,
+                  "ep4 begin capture");
+            check(krn::launch_moe_b1_persistent_ep4_m1(pargs, stream) == hipSuccess,
+                  "ep4 capture launch");
+            check(hipStreamEndCapture(stream, &graph) == hipSuccess && graph != nullptr,
+                  "ep4 end capture");
+            hipGraphExec_t exec = nullptr;
+            check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess &&
+                      exec != nullptr,
+                  "ep4 graph instantiate");
+            (void)hipGraphDestroy(graph);
+            std::vector<uint16_t> h_cur(kH);
+            for (int rep = 0; rep < 16; ++rep) {
+                check(hipMemsetAsync(d_out_per, 0, kH * 2u, stream) == hipSuccess, "ep4 clear");
+                check(hipGraphLaunch(exec, stream) == hipSuccess, "ep4 graph launch");
+                check(hipStreamSynchronize(stream) == hipSuccess, "ep4 graph sync");
+                check(hipMemcpy(h_cur.data(), d_out_per, kH * 2u, hipMemcpyDeviceToHost) ==
+                          hipSuccess,
+                      "ep4 copy graph");
+                check(h_cur == h_per, "ep4 graph replay deterministic");
+            }
+            (void)hipGraphExecDestroy(exec);
+        }
+    }
+}
+
 int main() {
     std::printf("=== moe persistent M1 parity & HIP graph replay test ===\n");
     int devices = 0;
@@ -497,6 +843,7 @@ int main() {
             check(h_l2_cur == h_l2_first, "graph replay layer2 deterministic across >=16 replays");
     }
     (void)hipGraphExecDestroy(exec);
+    run_ep4_persistent_test(stream);
     (void)hipStreamDestroy(stream);
     std::printf("%s: %d failures\n", failed == 0 ? "PASS" : "FAIL", failed);
     return failed == 0 ? 0 : 1;

@@ -294,17 +294,28 @@ void test_shared_expert_owner_and_schedule() {
             if (!sched.ok()) continue;
 
             std::uint32_t ep_hyper = 0u;
-            std::uint32_t tp_hyper = 0u;
+            std::uint32_t ep_hyper_norm = 0u;
+            std::uint32_t tp_hyper_norm = 0u;
             std::uint32_t ep_argmax = 0u;
             for (const auto& seg : sched.value().segments) {
                 if (seg.barrier_after == rt::TpBarrierKind::None) continue;
                 if (seg.ep_scope && seg.fusion == rt::TpCombineFusion::HyperApply) ++ep_hyper;
-                if (!seg.ep_scope && seg.fusion == rt::TpCombineFusion::HyperApply) ++tp_hyper;
+                if (seg.ep_scope && seg.fusion == rt::TpCombineFusion::HyperApplyRmsNorm) {
+                    check(seg.fusion_norm_dispatch != UINT32_MAX,
+                          "EP HyperApplyRmsNorm records norm dispatch");
+                    ++ep_hyper_norm;
+                }
+                if (!seg.ep_scope && seg.fusion == rt::TpCombineFusion::HyperApplyRmsNorm) {
+                    check(seg.fusion_norm_dispatch != UINT32_MAX,
+                          "TP HyperApplyRmsNorm records norm dispatch");
+                    ++tp_hyper_norm;
+                }
                 if (seg.ep_scope && seg.argmax_dispatch != UINT32_MAX) ++ep_argmax;
             }
-            check(ep_hyper == 4u, "all 4 EP MoE combines fuse HyperApply");
-            check(tp_hyper == (backbone_tp > 1u ? 4u : 0u),
-                  "backbone_tp=2 fuses HyperApply on all 4 attention/GDN layers");
+            check(ep_hyper_norm == 4u && ep_hyper == 0u,
+                  "all 4 EP MoE combines fuse HyperApplyRmsNorm");
+            check(tp_hyper_norm == (backbone_tp > 1u ? 4u : 0u),
+                  "backbone_tp=2 fuses HyperApplyRmsNorm on all 4 attention/GDN layers");
             check(ep_argmax == 1u, "EP=4 sharded lm_head binds argmax consumer");
         }
     }

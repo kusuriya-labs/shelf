@@ -71,6 +71,63 @@ int main() {
 
     check(tp_peer_link_map_all({}) && tp_peer_link_map_none({}),
           "an empty map is vacuously all and none");
+
+    {
+        const std::array<std::string, 4> rocm_dev_paths{
+            "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0/0000:03:00.0/0000:04:00.0/0000:08:00.0",
+            "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0/0000:03:00.0/0000:04:00.0/0000:0b:00.0",
+            "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0/0000:03:04.0/0000:0c:00.0/0000:10:00.0",
+            "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0/0000:03:04.0/0000:0c:00.0/0000:13:00.0",
+        };
+        const auto topo = shelf::runtime::resolve_pcie_switch_topology_4(rocm_dev_paths);
+        check(topo.intra[0] == 1u && topo.intra[1] == 0u &&
+              topo.intra[2] == 3u && topo.intra[3] == 2u,
+              "intra-switch partners are (0,1) and (2,3)");
+        check(topo.half_owner[0] != topo.half_owner[1] &&
+              topo.half_owner[2] != topo.half_owner[3],
+              "intra-switch partners own opposite halves");
+        for (int r = 0; r < 4; ++r) {
+            check(topo.cross[r] != static_cast<uint8_t>(r) && topo.cross[r] != topo.intra[r],
+                  "cross partner is on opposite switch");
+            check(topo.half_owner[topo.cross[r]] == topo.half_owner[r],
+                  "cross partner owns the same half");
+            check(topo.diag[r] == topo.intra[topo.cross[r]],
+                  "diag partner is intra partner of cross partner");
+        }
+        std::uint8_t qmask = 0u;
+        for (int r = 0; r < 4; ++r) qmask |= static_cast<std::uint8_t>(1u << topo.quarter_owner[r]);
+        check(qmask == 0x0Fu, "all 4 quarters assigned uniquely");
+    }
+    {
+        const std::array<std::string, 4> permuted_paths{
+            "/sys/devices/pci0000:00/0000:02:00.0/0000:03:00.0/0000:08:00.0",
+            "/sys/devices/pci0000:00/0000:02:00.0/0000:03:04.0/0000:10:00.0",
+            "/sys/devices/pci0000:00/0000:02:00.0/0000:03:00.0/0000:0b:00.0",
+            "/sys/devices/pci0000:00/0000:02:00.0/0000:03:04.0/0000:13:00.0",
+        };
+        const auto topo = shelf::runtime::resolve_pcie_switch_topology_4(permuted_paths);
+        check(topo.intra[0] == 2u && topo.intra[2] == 0u &&
+              topo.intra[1] == 3u && topo.intra[3] == 1u,
+              "permuted intra-switch partners are (0,2) and (1,3)");
+        check(topo.cross[0] == 1u && topo.cross[2] == 3u &&
+              topo.diag[0] == 3u && topo.diag[2] == 1u,
+              "permuted cross/diag partners match switch groups");
+    }
+    {
+        const std::array<std::string, 4> flat_paths{
+            "/sys/devices/pci0000:00/0000:01:00.0",
+            "/sys/devices/pci0000:00/0000:02:00.0",
+            "/sys/devices/pci0000:00/0000:03:00.0",
+            "/sys/devices/pci0000:00/0000:04:00.0",
+        };
+        const auto topo = shelf::runtime::resolve_pcie_switch_topology_4(flat_paths);
+        check(topo.intra[0] == 1u && topo.intra[2] == 3u,
+              "flat 4-GPU topology falls back cleanly to (0,1)/(2,3)");
+        const auto empty_topo = shelf::runtime::resolve_pcie_switch_topology_4({});
+        check(empty_topo.intra[0] == 1u && empty_topo.intra[2] == 3u,
+              "empty sysfs paths fall back cleanly to (0,1)/(2,3)");
+    }
+
     std::printf(g_fail == 0 ? "PASS\n" : "FAIL (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -2,6 +2,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
+#include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/kv_calib_dump.h>
 #include <shelf/inference/execution/linear_input_dump.h>
@@ -1114,6 +1115,38 @@ static Status execute_tp_segment(const ::shelf::runtime::Program& program,
     return execute_program_range(program, ctx, stream, begin, end);
 }
 
+static Result<bool> bind_tp_rmsnorm(const ::shelf::runtime::Program& program,
+                                    HostExecutionContext& ctx,
+                                    const ::shelf::runtime::TpProgramSegment& segment,
+                                    ::shelf::runtime::TpSumTarget& target) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SHELF_TP_FUSE_RMSNORM");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    if (!enabled || target.dtype != ::shelf::runtime::ValueDType::BF16 ||
+        !target.hidden || !target.hc || segment.fusion_norm_dispatch >= program.dispatches.size())
+        return false;
+    PhysicalRmsNormLaunch norm{};
+    auto result = resolve_rmsnorm_physical(program, program.dispatches[segment.fusion_norm_dispatch],
+                                           ctx, norm);
+    if (!result.ok()) return result.status();
+    const auto width = static_cast<uint64_t>(target.hc) * target.hidden;
+    if (result.value() != PhysicalResolveStatus::Applicable ||
+        norm.variant != PhysicalRmsNormVariant::Bf16PfOnePlus ||
+        norm.rows != target.rows || norm.features != width || norm.group_size != target.hidden ||
+        norm.input != reinterpret_cast<uintptr_t>(target.fusion_output) ||
+        norm.input_row_stride != target.output_row_stride || norm.output_row_stride < width ||
+        !norm.weight || !norm.output) return false;
+    auto fused = target;
+    fused.norm_output = reinterpret_cast<void*>(norm.output);
+    fused.norm_output_row_stride = norm.output_row_stride;
+    fused.norm_weight = reinterpret_cast<const void*>(norm.weight);
+    fused.norm_eps = norm.eps;
+    if (!::shelf::runtime::tp_norm_outputs_disjoint(fused)) return false;
+    target = fused;
+    return true;
+}
+
 #ifdef SHELF_HIP_GRAPH
 static bool tp_continuous_graph_enabled() {
     static const bool enabled = [] {
@@ -1359,6 +1392,7 @@ static Status try_execute_tp_continuous_graph(
             target.row_stride = value.row_stride;
             target.feature_count = value.feature_count;
             target.dtype = value.dtype;
+            uint32_t post_barrier_begin = segment.dispatch_end;
             if (fuse) {
                 auto residual = resolve_host_value(program, segment.fusion_residual, ctx);
                 if (!residual.ok()) {
@@ -1376,7 +1410,8 @@ static Status try_execute_tp_continuous_graph(
                 target.fusion_output = fused_output.value().ptr;
                 target.output_row_stride = fused_output.value().row_stride;
                 target.hidden = value.feature_count;
-                if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply) {
+                if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
+                    segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
                     auto injection = resolve_host_value(program, segment.fusion_injection, ctx);
                     if (!injection.ok()) {
                         capture_status = injection.status();
@@ -1388,6 +1423,19 @@ static Status try_execute_tp_continuous_graph(
                         target.hc = residual.value().feature_count / target.hidden;
                     }
                 }
+                if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+                    auto bound = bind_tp_rmsnorm(program, ctx, segment, target);
+                    if (!bound.ok()) {
+                        capture_status = bound.status();
+                        break;
+                    }
+                    if (!bound.value()) {
+                        target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                        post_barrier_begin = segment.fusion_norm_dispatch;
+                    }
+                }
+            } else if (segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
+                post_barrier_begin = segment.producer_end;
             }
 
             const bool is_ep_group = distinct_ep && active_barrier == ep_barrier;
@@ -1433,9 +1481,9 @@ static Status try_execute_tp_continuous_graph(
                     active_rank, barrier_idx, parity, target, stream, false);
                 if (!capture_status.ok()) break;
             }
-            if (!fuse && segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
+            if (post_barrier_begin < segment.dispatch_end) {
                 capture_status = execute_program_range(
-                    program, ctx, stream, segment.producer_end, segment.dispatch_end);
+                    program, ctx, stream, post_barrier_begin, segment.dispatch_end);
                 if (!capture_status.ok()) break;
             }
         }
@@ -1675,6 +1723,7 @@ Status execute_program_tp_ranges(
         target.row_stride = value.row_stride;
         target.feature_count = value.feature_count;
         target.dtype = value.dtype;
+        uint32_t post_barrier_begin = segment.dispatch_end;
         if (fuse) {
             auto residual =
                 resolve_host_value(program, segment.fusion_residual, ctx);
@@ -1688,7 +1737,8 @@ Status execute_program_tp_ranges(
             target.fusion_output = fused_output.value().ptr;
             target.output_row_stride = fused_output.value().row_stride;
             target.hidden = value.feature_count;
-            if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply) {
+            if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
+                segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
                 auto injection =
                     resolve_host_value(program, segment.fusion_injection, ctx);
                 if (!injection.ok()) return injection.status();
@@ -1698,6 +1748,16 @@ Status execute_program_tp_ranges(
                     target.hc = residual.value().feature_count / target.hidden;
                 }
             }
+            if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
+                auto bound = bind_tp_rmsnorm(program, ctx, segment, target);
+                if (!bound.ok()) return bound.status();
+                if (!bound.value()) {
+                    target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                    post_barrier_begin = segment.fusion_norm_dispatch;
+                }
+            }
+        } else if (segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
+            post_barrier_begin = segment.producer_end;
         }
         if (std::getenv("SHELF_TP_SUM_DEBUG") != nullptr) {
             std::fprintf(stderr,
@@ -1739,9 +1799,9 @@ Status execute_program_tp_ranges(
         ctx.tp_peer_written = false;
         ctx.tp_peer_value = 0;
         if (!st.ok()) return st;
-        if (!fuse && segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
+        if (post_barrier_begin < segment.dispatch_end) {
             Status consumer = execute_program_range(program, ctx, stream,
-                                                    segment.producer_end,
+                                                    post_barrier_begin,
                                                     segment.dispatch_end);
             if (!consumer.ok()) return consumer;
         }

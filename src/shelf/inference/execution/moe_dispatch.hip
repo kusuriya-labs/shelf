@@ -275,7 +275,7 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
     static const bool diag_disabled = std::getenv("SHELF_OP_DUMP") != nullptr ||
         std::getenv("SHELF_OP_SYNC") != nullptr ||
         std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (!moe_b1_opt_enabled() || diag_disabled || ctx.tp_active ||
+    if (!moe_b1_opt_enabled() || diag_disabled ||
         s < 2u || s + 1u >= program.dispatches.size())
         return false;
     if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
@@ -307,6 +307,11 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
         gd.output_slots[0] == sd.output_slots[0] ||
         ud.output_slots[0] == sd.output_slots[0])
         return false;
+    if (ctx.tp_peer_armed &&
+        (gd.output_slots[0] == ctx.tp_peer_value ||
+         ud.output_slots[0] == ctx.tp_peer_value ||
+         sd.output_slots[0] == ctx.tp_peer_value))
+        return false;
     if (gd.host_weight_index != ::shelf::runtime::kNoWeight ||
         ud.host_weight_index != ::shelf::runtime::kNoWeight ||
         dd.host_weight_index != ::shelf::runtime::kNoWeight)
@@ -332,6 +337,8 @@ bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& o
                 ::shelf::quantization::ComputePolicy::Int8AccumI32 &&
             w.payload.exl3.codes != nullptr && w.payload.exl3.suh != nullptr &&
             w.payload.exl3.svh != nullptr &&
+            !w.payload.exl3.cpu_nmajor && w.exl3_rate_blocks() == nullptr &&
+            !w.output_col_total && !w.output_col_offset &&
             w.experts >= 2u && w.k_padded == kH && w.cols == kH && w.rows == kI &&
             w.payload.exl3.ka == 4u && w.payload.exl3.half_rate == 0u && (w.rows & 127u) == 0u;
     };
@@ -656,8 +663,7 @@ Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
     const auto& p = plan.value();
     static const bool fuse = std::getenv("SHELF_DISABLE_MOE_SCAN_SCATTER") == nullptr &&
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
-    if (fuse && p.tokens <= 16u && p.experts == 256u && p.logit_experts == 256u &&
-        p.expert_begin == 0u && p.top_k == 8u && !ctx.value_trace && !ctx.layer_override_count &&
+    if (fuse && p.tokens <= 16u && !ctx.value_trace && !ctx.layer_override_count &&
         index + 2u < end && index + 2u < program.dispatches.size()) {
         const auto& scan = program.dispatches[index + 1u];
         const auto& scatter = program.dispatches[index + 2u];
@@ -668,14 +674,30 @@ Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
         };
         if (scan.kernel_id == KernelId::MOE_PLAN_SCAN && scatter.kernel_id == KernelId::MOE_PLAN_SCATTER &&
             scan.parameter_index0 == ::shelf::runtime::kNoParameter && same_plan(scan) && same_plan(scatter)) {
-            const auto err = ::shelf::kernel::launch_moe_decode_plan(
-                static_cast<const float*>(in.ptr), in.row_stride, p.arrays, p.tokens,
-                ctx.error_word, route_freq, stream);
-            if (err != hipSuccess)
-                return Status::hip_error("moe decode plan", hipGetErrorString(err), __FILE__, __LINE__);
-            record_physical_launch(1u);
-            for (unsigned i = 0; i < 3u; ++i) record_optimized_op();
-            return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+            if (p.experts == 256u && p.logit_experts == 256u &&
+                p.expert_begin == 0u && p.top_k == 8u) {
+                const auto err = ::shelf::kernel::launch_moe_decode_plan(
+                    static_cast<const float*>(in.ptr), in.row_stride, p.arrays, p.tokens,
+                    ctx.error_word, route_freq, stream);
+                if (err != hipSuccess)
+                    return Status::hip_error("moe decode plan", hipGetErrorString(err), __FILE__, __LINE__);
+                record_physical_launch(1u);
+                for (unsigned i = 0; i < 3u; ++i) record_optimized_op();
+                return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+            }
+            if (p.logit_experts == 512u && p.experts <= 128u && p.experts > 0u &&
+                p.expert_begin <= p.logit_experts - p.experts && p.top_k <= 16u && p.top_k > 0u) {
+                const auto err = ::shelf::kernel::launch_moe_decode_plan_512_ep(
+                    static_cast<const float*>(in.ptr), in.row_stride, p.arrays, p.tokens,
+                    p.expert_begin, p.experts, p.top_k, ctx.error_word, route_freq, stream);
+                if (err != hipSuccess && err != hipErrorNotSupported)
+                    return Status::hip_error("moe decode plan 512 ep", hipGetErrorString(err), __FILE__, __LINE__);
+                if (err == hipSuccess) {
+                    record_physical_launch(1u);
+                    for (unsigned i = 0; i < 3u; ++i) record_optimized_op();
+                    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3u};
+                }
+            }
         }
     }
     const hipError_t herr = ::shelf::kernel::launch_moe_router(
@@ -721,11 +743,17 @@ Result<OptimizedLaunchResult> try_launch_moe_router_plan_fused(
     const Result<MoePlanView> plan = resolve_moe_plan(program, rb, ctx);
     if (!plan.ok()) return plan.status();
     if (plan.value().tokens != 1u ||
-        plan.value().experts > ::shelf::kernel::kMoeRouterMaxExperts ||
-        plan.value().logit_experts != plan.value().experts ||
+        plan.value().logit_experts == 0u ||
+        plan.value().logit_experts > ::shelf::kernel::kMoeRouterMaxExperts ||
+        plan.value().experts == 0u ||
+        plan.value().experts > plan.value().logit_experts ||
+        plan.value().expert_begin > plan.value().logit_experts - plan.value().experts ||
+        plan.value().top_k == 0u ||
         plan.value().top_k > ::shelf::kernel::kMoeRouterMaxTopK ||
-        plan.value().expert_begin != 0u ||
-        plan.value().group_capacity < plan.value().top_k)
+        plan.value().group_capacity < std::min(plan.value().top_k, plan.value().experts))
+        return kNone;
+    if (plan.value().logit_experts == 512u && plan.value().experts <= 128u &&
+        plan.value().top_k <= 16u)
         return kNone;
     const Result<HostResolvedValue> in_res =
         resolve_host_value(program, ValueId{rb.input_slots[0]}, ctx);
@@ -1329,11 +1357,9 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
     args.expert_group_begin = plan.value().arrays.expert_group_begin;
     args.row_token = token_rows ? plan.value().arrays.row_token : nullptr;
     args.group_capacity = plan.value().group_capacity;
-    args.avg_expert_rows = plan.value().experts > 0u
-        ? static_cast<uint32_t>((static_cast<uint64_t>(plan.value().tokens) *
-                                 plan.value().top_k) /
-                                plan.value().experts)
-        : 0u;
+    args.avg_expert_rows = moe_avg_expert_rows(
+        plan.value().tokens, plan.value().top_k, plan.value().logit_experts,
+        plan.value().experts);
 
     // One INT8 activation plane per projection: rotating once here replaces the rotation
     // every N-tile block would otherwise repeat. Decode-sized routing keeps the fused
@@ -2084,8 +2110,8 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         plan.group_capacity == 0u || plan.group_capacity > 65535u) {
         return kNone;
     }
-    const uint32_t avg_expert_rows = static_cast<uint32_t>(
-        (static_cast<uint64_t>(plan.tokens) * plan.top_k) / plan.experts);
+    const uint32_t avg_expert_rows = moe_avg_expert_rows(
+        plan.tokens, plan.top_k, plan.logit_experts, plan.experts);
     static const uint32_t fuse_override = [] {
         const char* e = std::getenv("SHELF_EXL3_GROUPED_FUSE");
         if (e == nullptr) return 0u;
@@ -2713,13 +2739,332 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 4u};
 }
 
+namespace {
+
+bool moe_persistent_ep4_enabled() {
+    const char* v = std::getenv("SHELF_MOE_PERSISTENT_EP4");
+    if (v == nullptr || v[0] == '\0') return moe_persistent_enabled();
+    return std::strcmp(v, "0") != 0;
+}
+
+Result<OptimizedLaunchResult> try_launch_moe_b1_persistent_ep4(
+    const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (!moe_persistent_ep4_enabled() || ctx.capturing_graph || !ctx.decode_attn_partials ||
+        ctx.decode_attn_partial_bytes < sizeof(::shelf::kernel::MoePersistentEp4Workspace)) return kNone;
+    if (index + 9u > end) return kNone;
+
+    const auto& d0 = program.dispatches[index + 0u];
+    const auto& d1 = program.dispatches[index + 1u];
+    if (d0.kernel_id != KernelId::LINEAR_BF16 || d0.input_count != 1u || d0.output_count != 1u)
+        return kNone;
+
+    bool has_shared = false;
+    if (d1.kernel_id == KernelId::LINEAR_BF16 && d1.input_count == 1u && d1.output_count == 1u &&
+        d1.input_slots[0] == d0.input_slots[0]) {
+        if (index + 15u > end) return kNone;
+        has_shared = true;
+    } else if (d1.kernel_id != KernelId::MOE_ROUTER) {
+        return kNone;
+    }
+
+    const uint32_t count = has_shared ? 15u : 9u;
+    const size_t base = has_shared ? 1u : 0u;
+    const auto& d_router = program.dispatches[index + 1u + base];
+    const auto& d_scan = program.dispatches[index + 2u + base];
+    const auto& d_scatter = program.dispatches[index + 3u + base];
+    const auto& d_gate = program.dispatches[index + 4u + base];
+    const auto& d_up = program.dispatches[index + 5u + base];
+    const auto& d_swiglu = program.dispatches[index + 6u + base];
+    const auto& d_down = program.dispatches[index + 7u + base];
+    const auto& d_comb = program.dispatches[index + (has_shared ? 14u : 8u)];
+
+    if (d_router.kernel_id != KernelId::MOE_ROUTER || d_router.input_count != 1u ||
+        d_router.input_slots[0] != d0.output_slots[0] ||
+        d_router.parameter_index1 != ::shelf::runtime::kNoParameter ||
+        d_scan.kernel_id != KernelId::MOE_PLAN_SCAN || d_scan.input_count != 0u ||
+        d_scan.parameter_index0 != ::shelf::runtime::kNoParameter ||
+        d_scatter.kernel_id != KernelId::MOE_PLAN_SCATTER || d_scatter.input_count != 0u ||
+        d_gate.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED || d_gate.input_count != 1u ||
+        d_gate.output_count != 1u || d_gate.input_slots[0] != d0.input_slots[0] ||
+        d_gate.host_weight_index != ::shelf::runtime::kNoWeight ||
+        d_up.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED || d_up.input_count != 1u ||
+        d_up.output_count != 1u || d_up.input_slots[0] != d0.input_slots[0] ||
+        d_up.host_weight_index != ::shelf::runtime::kNoWeight ||
+        d_swiglu.kernel_id != KernelId::SWIGLU || d_swiglu.input_count != 2u ||
+        d_swiglu.output_count != 1u || d_swiglu.flags > 1u ||
+        d_swiglu.input_slots[0] != d_gate.output_slots[0] ||
+        d_swiglu.input_slots[1] != d_up.output_slots[0] ||
+        d_down.kernel_id != KernelId::LINEAR_EXL3_INT8_GROUPED || d_down.input_count != 1u ||
+        d_down.output_count != 1u || d_down.input_slots[0] != d_swiglu.output_slots[0] ||
+        d_down.host_weight_index != ::shelf::runtime::kNoWeight ||
+        d_comb.kernel_id != KernelId::MOE_COMBINE || d_comb.input_count != 3u ||
+        d_comb.output_count != 1u || d_comb.input_slots[0] != d_down.output_slots[0]) {
+        return kNone;
+    }
+
+    auto same_scratch = [&](const DispatchBinding& d) {
+        return d.scratch_slot == d_router.scratch_slot &&
+            d.scratch_tokens == d_router.scratch_tokens &&
+            d.scratch_experts == d_router.scratch_experts &&
+            d.scratch_top_k == d_router.scratch_top_k;
+    };
+    auto shared_or_same_scratch = [&](const DispatchBinding& d) {
+        if (d.scratch_slot == ::shelf::runtime::kNoWorkspace &&
+            d.scratch_tokens == 0u && d.scratch_experts == 0u && d.scratch_top_k == 0u)
+            return true;
+        return same_scratch(d);
+    };
+    if (!same_scratch(d_scan) || !same_scratch(d_scatter) || !same_scratch(d_gate) ||
+        !same_scratch(d_up) || !shared_or_same_scratch(d_swiglu) || !same_scratch(d_down) ||
+        !same_scratch(d_comb)) {
+        return kNone;
+    }
+
+    uint32_t dead_slots[11]{};
+    uint32_t dead_count = 0u;
+    dead_slots[dead_count++] = d0.output_slots[0];
+    dead_slots[dead_count++] = d_gate.output_slots[0];
+    dead_slots[dead_count++] = d_up.output_slots[0];
+    dead_slots[dead_count++] = d_swiglu.output_slots[0];
+    dead_slots[dead_count++] = d_down.output_slots[0];
+
+    const DispatchBinding* d_sgate = nullptr;
+    const DispatchBinding* d_sup = nullptr;
+    const DispatchBinding* d_sswiglu = nullptr;
+    const DispatchBinding* d_sdown = nullptr;
+    const DispatchBinding* d_sig = nullptr;
+
+    if (has_shared) {
+        d_sgate = &program.dispatches[index + 9u];
+        d_sup = &program.dispatches[index + 10u];
+        d_sswiglu = &program.dispatches[index + 11u];
+        d_sdown = &program.dispatches[index + 12u];
+        d_sig = &program.dispatches[index + 13u];
+        if (d_sgate->kernel_id != KernelId::LINEAR_EXL3_INT8 || d_sgate->input_count != 1u ||
+            d_sgate->output_count != 1u || d_sgate->input_slots[0] != d0.input_slots[0] ||
+            d_sup->kernel_id != KernelId::LINEAR_EXL3_INT8 || d_sup->input_count != 1u ||
+            d_sup->output_count != 1u || d_sup->input_slots[0] != d0.input_slots[0] ||
+            d_sswiglu->kernel_id != KernelId::SWIGLU || d_sswiglu->input_count != 2u ||
+            d_sswiglu->output_count != 1u || d_sswiglu->flags != d_swiglu.flags ||
+            d_sswiglu->input_slots[0] != d_sgate->output_slots[0] ||
+            d_sswiglu->input_slots[1] != d_sup->output_slots[0] ||
+            d_sdown->kernel_id != KernelId::LINEAR_EXL3_INT8 || d_sdown->input_count != 1u ||
+            d_sdown->output_count != 1u || d_sdown->input_slots[0] != d_sswiglu->output_slots[0] ||
+            d_sig->kernel_id != KernelId::SIGMOID || d_sig->input_count != 1u ||
+            d_sig->output_count != 1u || d_sig->input_slots[0] != d1.output_slots[0] ||
+            d_comb.flags != 3u ||
+            d_comb.input_slots[1] != d_sdown->output_slots[0] ||
+            d_comb.input_slots[2] != d_sig->output_slots[0] ||
+            !shared_or_same_scratch(*d_sgate) || !shared_or_same_scratch(*d_sup) ||
+            !shared_or_same_scratch(*d_sswiglu) || !shared_or_same_scratch(*d_sdown) ||
+            !shared_or_same_scratch(*d_sig)) {
+            return kNone;
+        }
+        dead_slots[dead_count++] = d1.output_slots[0];
+        dead_slots[dead_count++] = d_sgate->output_slots[0];
+        dead_slots[dead_count++] = d_sup->output_slots[0];
+        dead_slots[dead_count++] = d_sswiglu->output_slots[0];
+        dead_slots[dead_count++] = d_sdown->output_slots[0];
+        dead_slots[dead_count++] = d_sig->output_slots[0];
+    } else {
+        if (d_comb.flags != 1u) return kNone;
+    }
+
+    if (ctx.tp_peer_armed) {
+        for (uint32_t s = 0u; s < dead_count; ++s) {
+            if (dead_slots[s] == ctx.tp_peer_value) return kNone;
+        }
+    }
+    for (size_t j = index + count; j < program.dispatches.size(); ++j) {
+        const auto& dj = program.dispatches[j];
+        for (uint32_t k = 0u; k < dj.input_count; ++k) {
+            for (uint32_t s = 0u; s < dead_count; ++s) {
+                if (dj.input_slots[k] == dead_slots[s]) return kNone;
+            }
+        }
+    }
+
+    if (d0.weight_index >= ctx.weight_count || d_gate.weight_index >= ctx.weight_count ||
+        d_up.weight_index >= ctx.weight_count || d_down.weight_index >= ctx.weight_count) {
+        return kNone;
+    }
+    const WeightSlot& rw = ctx.weights[d0.weight_index];
+    const WeightSlot& rgw = ctx.weights[d_gate.weight_index];
+    const WeightSlot& ruw = ctx.weights[d_up.weight_index];
+    const WeightSlot& rdw = ctx.weights[d_down.weight_index];
+
+    auto bf16_w_ok = [](const WeightSlot& w, uint32_t rows, uint32_t cols) {
+        return w.format == ::shelf::quantization::WeightFormat::Bf16 &&
+            w.payload.bf16.data != nullptr && w.experts == 1u && w.rows == rows && w.cols == cols &&
+            w.output_col_total == 0u && w.output_col_offset == 0u;
+    };
+    auto exl3_w_ok = [](const WeightSlot& w, uint32_t experts, uint32_t rows, uint32_t cols,
+                        bool allow_nmajor) {
+        return w.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+            ::shelf::quantization::resolve_compute_policy(w.format, w.compute) ==
+                ::shelf::quantization::ComputePolicy::Int8AccumI32 &&
+            w.payload.exl3.codes != nullptr && w.payload.exl3.suh != nullptr &&
+            w.payload.exl3.svh != nullptr && w.exl3_rate_blocks() == nullptr &&
+            (allow_nmajor || !w.payload.exl3.cpu_nmajor) &&
+            w.experts == experts && w.rows == rows && w.cols == cols && w.k_padded == cols &&
+            w.payload.exl3.ka == 4u && w.payload.exl3.half_rate == 0u &&
+            w.output_col_total == 0u && w.output_col_offset == 0u;
+    };
+    if (!bf16_w_ok(rw, 512u, 2560u) ||
+        !exl3_w_ok(rgw, 128u, 640u, 2560u, false) ||
+        !exl3_w_ok(ruw, 128u, 640u, 2560u, false) ||
+        !exl3_w_ok(rdw, 128u, 2560u, 640u, false)) {
+        return kNone;
+    }
+
+    const WeightSlot* scw = nullptr;
+    const WeightSlot* sgw = nullptr;
+    const WeightSlot* suw = nullptr;
+    const WeightSlot* sdw = nullptr;
+    if (has_shared) {
+        if (d1.weight_index >= ctx.weight_count || d_sgate->weight_index >= ctx.weight_count ||
+            d_sup->weight_index >= ctx.weight_count || d_sdown->weight_index >= ctx.weight_count) {
+            return kNone;
+        }
+        scw = &ctx.weights[d1.weight_index];
+        sgw = &ctx.weights[d_sgate->weight_index];
+        suw = &ctx.weights[d_sup->weight_index];
+        sdw = &ctx.weights[d_sdown->weight_index];
+        if (!bf16_w_ok(*scw, 1u, 2560u) ||
+            !exl3_w_ok(*sgw, 1u, 640u, 2560u, true) ||
+            !exl3_w_ok(*suw, 1u, 640u, 2560u, true) ||
+            !exl3_w_ok(*sdw, 1u, 2560u, 640u, true)) {
+            return kNone;
+        }
+    }
+
+    const Result<MoePlanView> plan_res = resolve_moe_plan(program, d_router, ctx);
+    if (!plan_res.ok()) return plan_res.status();
+    const MoePlanView& plan = plan_res.value();
+    if (plan.tokens != 1u || plan.logit_experts != 512u || plan.experts != 128u ||
+        plan.top_k != 10u || plan.expert_begin > 384u || plan.group_capacity < 10u) {
+        return kNone;
+    }
+
+    auto get_val = [&](uint32_t slot, ValueDType dt, ValueRowDomain dom, uint32_t feat,
+                       HostResolvedValue& v) {
+        const Result<HostResolvedValue> r = resolve_host_value(program, ValueId{slot}, ctx);
+        if (!r.ok()) return false;
+        v = r.value();
+        return v.dtype == dt && v.row_domain == dom && v.feature_count == feat &&
+            v.row_stride >= feat && v.ptr != nullptr;
+    };
+
+    HostResolvedValue v_post{}, v_out{}, v_logits{};
+    if (!get_val(d0.input_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2560u, v_post) ||
+        !get_val(d_comb.output_slots[0], ValueDType::BF16, ValueRowDomain::TOKEN_ROWS, 2560u, v_out) ||
+        !get_val(d0.output_slots[0], ValueDType::F32, ValueRowDomain::TOKEN_ROWS, 512u, v_logits)) {
+        return kNone;
+    }
+
+    uint32_t shared_logit_bf16 = 0u;
+    uint32_t shared_gu_splits = 1u;
+    if (has_shared) {
+        const Result<HostResolvedValue> v_slogit_res =
+            resolve_host_value(program, ValueId{d1.output_slots[0]}, ctx);
+        const Result<HostResolvedValue> v_sweight_res =
+            resolve_host_value(program, ValueId{d_sig->output_slots[0]}, ctx);
+        if (!v_slogit_res.ok() || !v_sweight_res.ok()) return kNone;
+        const HostResolvedValue v_slogit = v_slogit_res.value();
+        const HostResolvedValue v_sweight = v_sweight_res.value();
+        if ((v_slogit.dtype != ValueDType::BF16 && v_slogit.dtype != ValueDType::F32) ||
+            v_slogit.row_domain != ValueRowDomain::TOKEN_ROWS || v_slogit.feature_count != 1u ||
+            v_sweight.dtype != ValueDType::F32 ||
+            v_sweight.row_domain != ValueRowDomain::TOKEN_ROWS || v_sweight.feature_count != 1u) {
+            return kNone;
+        }
+        shared_logit_bf16 = v_slogit.dtype == ValueDType::BF16 ? 1u : 0u;
+        const uint32_t shared_gu_scratch_rows = ctx.exl3_accum_bytes != 0ull
+            ? static_cast<uint32_t>(std::min<uint64_t>(ctx.exl3_accum_bytes / (640ull * 4ull), UINT32_MAX))
+            : 1u;
+        const uint32_t split_rows = ctx.splitk_tuning_rows != 0u ? ctx.splitk_tuning_rows : 1u;
+        const uint32_t splits = ::shelf::kernel::exl3_mul24_gemm_splits(
+            split_rows, 640u, 2560u, shared_gu_scratch_rows, 4u);
+        shared_gu_splits = (splits == 2u) ? 2u : 1u;
+    }
+
+    const uintptr_t p_lo = reinterpret_cast<uintptr_t>(v_post.ptr);
+    const uintptr_t p_hi = p_lo + static_cast<uint64_t>(v_post.row_stride) * 2ull;
+    const uintptr_t o_lo = reinterpret_cast<uintptr_t>(v_out.ptr);
+    const uintptr_t o_hi = o_lo + static_cast<uint64_t>(v_out.row_stride) * 2ull;
+    const uintptr_t ctrl_lo = reinterpret_cast<uintptr_t>(ctx.moe_persistent_ctrl);
+    const uintptr_t ctrl_hi = ctrl_lo + ctx.moe_persistent_ctrl_bytes;
+    if (moe_b1_gate_up::span_overlap(ctrl_lo, ctrl_hi, p_lo, p_hi) ||
+        moe_b1_gate_up::span_overlap(ctrl_lo, ctrl_hi, o_lo, o_hi)) {
+        return kNone;
+    }
+
+    ::shelf::kernel::MoePersistentEp4B1Args args{};
+    args.post_norm = static_cast<const ::shelf::bf16_t*>(v_post.ptr);
+    args.combine_output = static_cast<::shelf::bf16_t*>(v_out.ptr);
+    args.router_weight = static_cast<const ::shelf::bf16_t*>(rw.payload.bf16.data);
+    args.routed_gate_trellis = static_cast<const uint8_t*>(rgw.payload.exl3.codes);
+    args.routed_gate_suh = static_cast<const uint8_t*>(rgw.payload.exl3.suh);
+    args.routed_gate_svh = static_cast<const uint8_t*>(rgw.payload.exl3.svh);
+    args.routed_gate_trellis_stride = rgw.payload.exl3.codes_batch_stride_bytes;
+    args.routed_gate_suh_stride = rgw.payload.exl3.suh_batch_stride_bytes;
+    args.routed_gate_svh_stride = rgw.payload.exl3.svh_batch_stride_bytes;
+    args.routed_up_trellis = static_cast<const uint8_t*>(ruw.payload.exl3.codes);
+    args.routed_up_suh = static_cast<const uint8_t*>(ruw.payload.exl3.suh);
+    args.routed_up_svh = static_cast<const uint8_t*>(ruw.payload.exl3.svh);
+    args.routed_up_trellis_stride = ruw.payload.exl3.codes_batch_stride_bytes;
+    args.routed_up_suh_stride = ruw.payload.exl3.suh_batch_stride_bytes;
+    args.routed_up_svh_stride = ruw.payload.exl3.svh_batch_stride_bytes;
+    args.routed_down_trellis = static_cast<const uint8_t*>(rdw.payload.exl3.codes);
+    args.routed_down_suh = static_cast<const uint8_t*>(rdw.payload.exl3.suh);
+    args.routed_down_svh = static_cast<const uint8_t*>(rdw.payload.exl3.svh);
+    args.routed_down_trellis_stride = rdw.payload.exl3.codes_batch_stride_bytes;
+    args.routed_down_suh_stride = rdw.payload.exl3.suh_batch_stride_bytes;
+    args.routed_down_svh_stride = rdw.payload.exl3.svh_batch_stride_bytes;
+    if (has_shared) {
+        args.shared_scale_weight = static_cast<const ::shelf::bf16_t*>(scw->payload.bf16.data);
+        args.shared_gate_trellis = static_cast<const uint32_t*>(sgw->payload.exl3.codes);
+        args.shared_gate_suh = static_cast<const uint16_t*>(sgw->payload.exl3.suh);
+        args.shared_gate_svh = static_cast<const uint16_t*>(sgw->payload.exl3.svh);
+        args.shared_up_trellis = static_cast<const uint32_t*>(suw->payload.exl3.codes);
+        args.shared_up_suh = static_cast<const uint16_t*>(suw->payload.exl3.suh);
+        args.shared_up_svh = static_cast<const uint16_t*>(suw->payload.exl3.svh);
+        args.shared_down_trellis = static_cast<const uint32_t*>(sdw->payload.exl3.codes);
+        args.shared_down_suh = static_cast<const uint16_t*>(sdw->payload.exl3.suh);
+        args.shared_down_svh = static_cast<const uint16_t*>(sdw->payload.exl3.svh);
+    }
+    args.expert_begin = plan.expert_begin;
+    args.has_shared = has_shared ? 1u : 0u;
+    args.shared_nmajor = 1u;
+    args.shared_logit_bf16 = shared_logit_bf16;
+    args.shared_gate_up_splits = shared_gu_splits;
+    args.swiglu_bf16_intermediate = d_swiglu.flags != 0u ? 1u : 0u;
+    args.error_word = ctx.error_word;
+    args.workspace = reinterpret_cast<::shelf::kernel::MoePersistentEp4Workspace*>(ctx.decode_attn_partials);
+    args.ctrl = static_cast<::shelf::kernel::MoePersistentCtrl*>(ctx.moe_persistent_ctrl);
+
+    bool launched = false;
+    const hipError_t herr =
+        ::shelf::kernel::try_launch_moe_b1_persistent_ep4_m1(args, stream, launched);
+    if (herr != hipSuccess)
+        return Status::hip_error("moe b1 persistent ep4 m1 launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    if (!launched) return kNone;
+    record_physical_launch(1u);
+    for (uint32_t k = 0u; k < count; ++k) record_optimized_op();
+    return OptimizedLaunchResult{OptimizedLaunchKind::Launched, count};
+}
+
+}
+
 Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
     hipStream_t stream) {
     static const bool diag_disabled = std::getenv("SHELF_OP_DUMP") != nullptr ||
         std::getenv("SHELF_OP_SYNC") != nullptr ||
         std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (!moe_persistent_enabled() || diag_disabled || ctx.tp_active ||
+    if (!moe_persistent_enabled() || diag_disabled ||
         ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
         ctx.actual_rows != 1u || ctx.weights == nullptr ||
@@ -2728,6 +3073,9 @@ Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
         !::shelf::runtime::is_target_execution_class(program.execution_class) ||
         program.execution_class == ::shelf::runtime::ExecutionClass::PREFILL)
         return kNone;
+    auto ep4 = try_launch_moe_b1_persistent_ep4(program, index, end, ctx, stream);
+    if (!ep4.ok() || ep4.value().kind == OptimizedLaunchKind::Launched) return ep4;
+    if (ctx.tp_active) return kNone;
     if (index + 16u > end) return kNone;
     if (!::shelf::kernel::moe_b1_persistent_m1_supported()) return kNone;
 

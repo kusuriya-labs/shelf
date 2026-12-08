@@ -166,6 +166,15 @@ routed expert partial
   `HostMediatedTpTransport` は reference / fallback。
   `verify()` が失敗した場合は stderr に出して host 経路へ切り替える。
   `SHELF_TP_TRANSPORT=auto|p2p|host` で強制できる。
+- 4 rank のイベント経路では、全リンクで P2P を利用でき、BF16 入力が既定で 256 KiB 以上の場合に階層通信を選択する。
+  行数は 4 以上、行ストライドは 8 要素の倍数、入力の先頭は 16 バイト境界とする。連続 HIP Graph は独自のバリアを使用する。
+  各スイッチ内で半分の行を交換し、2 rank の BF16 ベクトルを組にしてスイッチ間で交換する。
+  担当する四分区間を rank 0、1、2、3 の順に FP32 で加算し、結果をスイッチ内で配布する。
+  融合する場合は全 rank で同じ融合種別を使い、偶数行の片側半分を入力領域に FP32 で保持する。
+  入力領域が後段の入力、重み、出力と重なる場合や、rank 間で融合種別が異なる場合は、通常の rank 別の加算経路を使う。
+- `TpCombineFusion::HyperApplyRmsNorm` は、`HYPER_APPLY` 直後の BF16 `RMS_NORM`（`ONE_PLUS`、特徴ごとの重み）を融合する。
+  単独 RMSNorm と同じブロック幅と 4 要素単位の二乗和縮約を使う。幅 4,096 以下で整列条件を満たす場合は適用結果をレジスタに保持し、
+  その他の幅や非整列のビューには単独 RMSNorm と共通の行演算を使う。正規化結果を別領域に書けない場合は正規化を独立して実行する。
 - RCCL は必須 dependency にしていない。all-to-all は未実装。
 
 R9700 では kernel からの peer load が壊れるため、transport は peer store のみで

@@ -46,6 +46,9 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_TP_CONTINUOUS_GRAPH` | `1` | compute / server / bench | `1`（既定）で、全方向 peer 書き込みが有効な 2 / 4 GPU 構成において、全層とデバイス間同期バリア・末尾 `tp_argmax` を単一の連続 HIP Graph としてキャプチャ・再生する（`0` で従来の分割グラフ経路へ戻す） |
 | `SHELF_TP_P2P_PROBE` | `1` | runtime | 起動時に方向ごとの peer 書き込みを検証する。`0` ではドライバーのアクセス可否を使う |
 | `SHELF_TP_FUSE` | `1` | runtime | `0` で HIP peer TP transport の融合を無効にする |
+| `SHELF_TP_FUSE_RMSNORM` | `1` | runtime | `0` で TP / EP combine 後の `HYPER_APPLY` と後続 `RMS_NORM` の単一カーネル融合を無効にする |
+| `SHELF_TP_HIER` | `1` | runtime | `0` で 4 GPU のイベント経路で、全方向 P2P を利用する階層通信を無効にする |
+| `SHELF_TP_HIER_MIN_BYTES` | `262144` | runtime | 4 GPU の階層通信を選ぶ最小入力サイズ。各 rank の行数 × 行ストライド × 2 バイトで判定する |
 | `SHELF_TP_SIGNAL_BARRIER` | 未設定 | compute / server / bench / tests | `1` で StreamSignal を強制、`0` で Event に固定する |
 | `SHELF_TP_DEBUG` | 未設定 | runtime | `1` で TP workspace の reserve / 拡張ログを stderr に出す |
 | `SHELF_PCIE_FRAC` | `0.25` | compute / server / bench | ランタイムが使用してよい PCIe 帯域の割合（`--pcie-frac` と同等） |
@@ -65,8 +68,9 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_EXL3_GROUPED_FUSE` | 自動（inline `2`、prefill `2/4/6/8`） | runtime | grouped EXL3（MoE）の融合グループ数（1 グループ 16 行）。事前回転では `1 / 2 / 4 / 6 / 8`、n-tile が 2 のときは最大 4。inline 経路は最大 2 |
 | `SHELF_EXL3_GROUPED_NTILES` | `0`（自動） | runtime | grouped EXL3（MoE）の n-tile 数を `1` または `2` に固定する。出力幅は `128 × n-tile 数` の倍数が必要 |
 | `SHELF_DISABLE_MOE_SHARED_OVERLAP` | 未設定 | runtime | `0` 以外の空でない値を設定すると MoE prefill 融合経路での補助ストリームによる共有エキスパート並列実行を無効化し、routed experts 完了後に直列実行する |
-| `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で Qwen3.5 MoE の単一行 decode 用 Persistent-M1 経路を無効にする |
-| `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で Qwen3.5 MoE の B=1 最適化経路を無効にする |
+| `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路（Qwen3.5 MoE および Qwen3.8-Flash-Next EP=4）を無効にする |
+| `SHELF_MOE_PERSISTENT_EP4` | `SHELF_MOE_PERSISTENT` に追従 | runtime | `0` で Qwen3.8-Flash-Next EP=4（`hidden=2560`・`intermediate=640`・`experts=512/128`）向けの非キャプチャ単一行 Persistent-M1 経路を無効にする |
+| `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で MoE の B=1 最適化経路を無効にする |
 | `SHELF_QWEN35MOE_FAST_DECODE` | `1` | runtime | 対応形状の Qwen3.5/3.6 MoE EXL3-INT8 で、単一リクエストの AR decode 融合を有効にする。`0` で既存経路に戻す。Persistent-M1 の切り替えとは独立 |
 
 ## 4. HIP Graph・GDN・RotG4 KV・PLaMo 3 制御
