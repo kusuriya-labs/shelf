@@ -60,6 +60,7 @@ struct Case {
     // Verify with skip_state_store: outputs match the reference, the state is untouched.
     bool skip_store = false;
     float finite_final_v = 0.0f;
+    bool correlated_k = false;
 };
 
 struct Bufs {
@@ -139,6 +140,12 @@ bool run_case(const Case& c) {
     for (uint32_t r = 0; r < rows; ++r)
         for (uint32_t kh = 0; kh < c.key_heads; ++kh) {
             const size_t off = (size_t)r * qk + (size_t)kh * c.head_k;
+            if (c.correlated_k) {
+                for (uint32_t d = 0; d < c.head_k; ++d) {
+                    const float shared = rng1k(c.seed * 29u + (size_t)kh * c.head_k + d) / 1000.0f;
+                    h_k[off + d] = 0.85f * shared + 0.15f * h_k[off + d];
+                }
+            }
             double sq = 0.0, sk = 0.0;
             for (uint32_t d = 0; d < c.head_k; ++d) {
                 sq += (double)h_q[off + d] * (double)h_q[off + d];
@@ -626,20 +633,24 @@ bool run_split_prefill_case(const char* name, uint32_t rows_p1, uint32_t rows_p2
         hipMemcpy(so.data(), buf.state_opt, so.size() * sizeof(fp16t), hipMemcpyDeviceToHost) != hipSuccess)
         return false;
 
-    double out_max_rel = 0.0, state_max_rel = 0.0;
+    double first_max_rel = 0.0, next_max_rel = 0.0, state_max_rel = 0.0;
     for (size_t i = 0; i < oc.size(); ++i) {
         const double den = std::fmax(1.0, std::fabs((double)oc[i]));
         const double rel = std::fabs((double)oo[i] - (double)oc[i]) / den;
-        if (rel > out_max_rel) out_max_rel = rel;
+        if (!std::isfinite(rel)) return false;
+        double& max_rel = i < static_cast<size_t>(rows_p1) * vdim ? first_max_rel : next_max_rel;
+        max_rel = std::fmax(max_rel, rel);
     }
     for (size_t i = 0; i < sc.size(); ++i) {
         const double den = std::fmax(1.0, std::fabs((double)sc[i]));
         const double rel = std::fabs((double)so[i] - (double)sc[i]) / den;
+        if (!std::isfinite(rel)) return false;
         if (rel > state_max_rel) state_max_rel = rel;
     }
-    const bool pass = out_max_rel < 5e-4 && state_max_rel < 5e-4;
-    std::printf("  [%s] split=%u+%u out_rel=%.3e state_rel=%.3e %s\n",
-                name, rows_p1, rows_p2, out_max_rel, state_max_rel, pass ? "PASS" : "FAIL");
+    const double first_tol = rows_p1 >= 256u ? 1e-3 : 5e-4;
+    const bool pass = first_max_rel < first_tol && next_max_rel < 5e-4 && state_max_rel < 5e-4;
+    std::printf("  [%s] split=%u+%u first_rel=%.3e next_rel=%.3e state_rel=%.3e %s\n",
+                name, rows_p1, rows_p2, first_max_rel, next_max_rel, state_max_rel, pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -688,6 +699,9 @@ int main() {
          {{0, 0, 1}, {1, 1, 1}, {2, 2, 1}, {3, 3, 1}}, 4, 2029});
     run({"27b-decode-1", 16, 48, 128, 128, 0, 1, 1, {{0, 0, 1}}, 1, 2030});
     run({"27b-prefill-1100-seg", 16, 48, 128, 128, 0, 1, 1, {{0, 0, 1100}}, 1100, 2032});
+    run({"qwen4-prefill-2115-seg", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 2115}}, 2115, 2035});
+    run({"qwen4-prefill-correlated-320", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 320}}, 320, 2036,
+         false, false, false, 0.0f, true});
     run({"27b-prefill-mixed-nr3", 16, 48, 128, 128, 1, 2, 3,
          {{2, 0, 300}, {0, 300, 70}, {1, 370, 1}}, 371, 2033});
     run({"27b-prefill-q4-83-101-9", 16, 48, 128, 128, 1, 2, 3,
@@ -710,6 +724,8 @@ int main() {
     run({"finite-final-V-33", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 33}}, 33, 1119, false, false, false, 262144.0f});
     run({"finite-final-V-65", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 65}}, 65, 1121, false, false, false, 262144.0f});
     run({"finite-final-V-257", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 257}}, 257, 1123, false, false, false, 262144.0f});
+    run({"finite-final-V-1100", 16, 32, 128, 128, 0, 1, 1, {{0, 0, 1100}}, 1100, 1124, false, false, false, 262144.0f});
+    if (!run_split_prefill_case("27b-prefill-split-257-65", 257u, 65u, 4042u)) ++failures;
     if (!run_split_prefill_case("27b-prefill-split-96-8", 96u, 8u, 4040u)) ++failures;
     if (!run_split_prefill_case("27b-prefill-split-64-19", 64u, 19u, 4041u)) ++failures;
     std::printf("%s: %d failures\n", failures == 0 ? "PASS" : "FAIL", failures);

@@ -10,6 +10,7 @@
 namespace shelf::kernel {
 namespace gdn_prefill_impl {
 
+using h2 = _Float16 __attribute__((ext_vector_type(2)));
 using h4 = _Float16 __attribute__((ext_vector_type(4)));
 using h8 = _Float16 __attribute__((ext_vector_type(8)));
 using f8 = float __attribute__((ext_vector_type(8)));
@@ -20,6 +21,7 @@ constexpr uint32_t kSV = 64u;
 constexpr uint32_t kKP = 136u;
 constexpr uint32_t kCP = 72u;
 constexpr uint32_t kLP = 68u;
+constexpr uint32_t kAP = 68u;
 constexpr uint32_t kWsRowsHp = 1024u;
 constexpr uint32_t kWsRowsFast = 1024u;
 constexpr uint32_t kMaxRepeat = 4u;
@@ -88,10 +90,12 @@ __device__ __forceinline__ WsView ws_view(uint8_t* b, size_t nvh, size_t kh, siz
     v.t16 = reinterpret_cast<_Float16*>(p);
     v.t16l = reinterpret_cast<_Float16*>(p + bt);
     v.sc16 = reinterpret_cast<_Float16*>(p + 2u * bt);
-    size_t off = 3u * bt;
+    size_t off;
     if constexpr (kHiPrec) {
-        v.sc16l = reinterpret_cast<_Float16*>(p + off);
-        off += bt;
+        v.sc16l = reinterpret_cast<_Float16*>(p + 3u * bt);
+        off = 4u * bt;
+    } else {
+        off = 3u * bt;
     }
     v.g = reinterpret_cast<float*>(p + off);
     v.beta = reinterpret_cast<float*>(p + off + bg);
@@ -113,18 +117,19 @@ __device__ __forceinline__ float bf2f(const bf16_t* p) {
 }
 
 __device__ __forceinline__ f8 wmma(h8 a, h8 b, f8 c) {
-#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
-#else
-    (void)a;
-    (void)b;
-    return c;
-#endif
 }
 
 __device__ __forceinline__ h8 frag(const _Float16* row, uint32_t kk, uint32_t hi) {
     const h4 x = *reinterpret_cast<const h4*>(row + kk * 16u + 4u * hi);
     const h4 y = *reinterpret_cast<const h4*>(row + kk * 16u + 8u + 4u * hi);
+    return h8{x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]};
+}
+
+__device__ __forceinline__ h8 frag_swz128(const h4 (*mat)[32u], uint32_t row, uint32_t kk, uint32_t hi) {
+    const uint32_t rsw = row & 15u;
+    const h4 x = mat[row][(kk * 4u + hi) ^ rsw];
+    const h4 y = mat[row][(kk * 4u + 2u + hi) ^ rsw];
     return h8{x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]};
 }
 
@@ -185,8 +190,8 @@ struct PrepLdsIn;
 
 template <>
 struct alignas(16) PrepLdsIn<false> {
-    _Float16 k[kC][kKP];
-    _Float16 q[kC / 2u][kKP];
+    h4 k[kC][32u];
+    h4 q[16u][32u];
 };
 
 template <>
@@ -201,8 +206,10 @@ struct PrepLdsMid;
 
 template <>
 struct alignas(16) PrepLdsMid<false> {
-    float L[kC][kLP];
-    _Float16 sc[kC][kCP];
+    union {
+        float L[kC][kLP];
+        _Float16 sc[kC][kAP];
+    };
 };
 
 template <>
@@ -222,17 +229,16 @@ struct alignas(16) PrepLds {
     float tot;
 };
 
-static_assert(sizeof(PrepLds<false>) <= 32u * 1024u);
+static_assert(sizeof(PrepLds<false>) <= 21504u);
 
-template <bool kHiPrec>
-__device__ __forceinline__ void gdn_prefill_prep_impl(const GdnRecurrenceArgs& a, const Ws& wsa) {
+__device__ __forceinline__ void gdn_prefill_prep_fast(const GdnRecurrenceArgs& a, const Ws& wsa) {
     const uint32_t cps = wsa.seg_rows / kC;
     const uint32_t r = blockIdx.x / cps;
     const uint32_t c = blockIdx.x % cps;
     const uint32_t kh = blockIdx.y;
     const uint32_t KH = a.key_heads;
     const uint32_t nvh = a.num_v_heads;
-    const WsView ws = ws_view<kHiPrec>(wsa.base, nvh, KH, wsa.ws_rows, wsa.scan_blocks);
+    const WsView ws = ws_view<false>(wsa.base, nvh, KH, wsa.ws_rows, wsa.scan_blocks);
     if (blockIdx.x == 0u && blockIdx.y == 0u && threadIdx.x == 0u) {
         *ws.nf_any = 0u;
     }
@@ -248,161 +254,77 @@ __device__ __forceinline__ void gdn_prefill_prep_impl(const GdnRecurrenceArgs& a
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u, w = tid >> 5u, lo = lane & 15u, hi = lane >> 4u;
 
-    __shared__ PrepLds<kHiPrec> s;
+    __shared__ PrepLds<false> s;
+
+    #pragma unroll 8
+    for (uint32_t it = 0u; it < 16u; ++it) {
+        const uint32_t idx = tid + it * 128u;
+        const uint32_t row = idx >> 5u, c4_idx = idx & 31u;
+        const uint32_t rc = row < nval ? row : nval - 1u;
+        float4 kv = *reinterpret_cast<const float4*>(
+            a.k + static_cast<size_t>(abs0 + rc) * a.k_row_stride + kh * kD + c4_idx * 4u);
+        if (row >= nval) kv = make_float4(0.f, 0.f, 0.f, 0.f);
+        const h4 kh4{static_cast<_Float16>(kv.x), static_cast<_Float16>(kv.y),
+                     static_cast<_Float16>(kv.z), static_cast<_Float16>(kv.w)};
+        const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4_idx * 4u;
+        s.in.k[row][c4_idx ^ (row & 15u)] = kh4;
+        *reinterpret_cast<h4*>(ws.k16 + go) = kh4;
+    }
+    detail::lds_barrier();
 
     f8 acc[5];
-    if constexpr (kHiPrec) {
-        #pragma unroll 8
-        for (uint32_t it = 0u; it < 16u; ++it) {
-            const uint32_t idx = tid + it * 128u;
-            const uint32_t row = idx >> 5u, c4 = (idx & 31u) * 4u;
-            const uint32_t rc = row < nval ? row : nval - 1u;
-            float4 kv = *reinterpret_cast<const float4*>(
-                a.k + static_cast<size_t>(abs0 + rc) * a.k_row_stride + kh * kD + c4);
-            float4 qv = *reinterpret_cast<const float4*>(
-                a.q + static_cast<size_t>(abs0 + rc) * a.q_row_stride + kh * kD + c4);
-            if (row >= nval) kv = qv = make_float4(0.f, 0.f, 0.f, 0.f);
-            const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4;
-            h4 kh4, kl4, qh4, ql4;
-            split4(kv, kh4, kl4);
-            split4(qv, qh4, ql4);
-            *reinterpret_cast<h4*>(&s.in.k[row][c4]) = kh4;
-            *reinterpret_cast<h4*>(&s.in.kl[row][c4]) = kl4;
-            *reinterpret_cast<h4*>(&s.in.q[row][c4]) = qh4;
-            *reinterpret_cast<h4*>(ws.k16 + go) = kh4;
-            *reinterpret_cast<h4*>(ws.k16l + go) = kl4;
-            *reinterpret_cast<h4*>(ws.q16 + go) = qh4;
-            *reinterpret_cast<h4*>(ws.q16l + go) = ql4;
+    #pragma unroll
+    for (uint32_t sidx = 0u; sidx < 3u; ++sidx) {
+        const uint32_t ti = w + 4u * sidx;
+        if (ti >= 10u) {
+            acc[sidx] = f8{};
+            continue;
         }
-        detail::lds_barrier();
-
-        #pragma unroll
-        for (uint32_t sidx = 0u; sidx < 5u; ++sidx) {
-            const uint32_t ti = w + 4u * sidx;
-            const uint32_t tri = ti % 10u;
-            const uint32_t I = tri < 1u ? 0u : tri < 3u ? 1u : tri < 6u ? 2u : 3u;
-            const uint32_t J = tri - (I * (I + 1u)) / 2u;
-            const _Float16* xa = ti < 10u ? &s.in.k[I * 16u + lo][0] : &s.in.q[I * 16u + lo][0];
-            const _Float16* xb = &s.in.k[J * 16u + lo][0];
-            f8 cacc = {};
-            #pragma unroll 2
-            for (uint32_t kk = 0u; kk < kD / 16u; ++kk) {
-                const h8 ah = frag(xa, kk, hi);
-                const h8 bh = frag(xb, kk, hi);
-                cacc = wmma(ah, bh, cacc);
-                const h8 bl = frag(&s.in.kl[J * 16u + lo][0], kk, hi);
-                cacc = wmma(ah, bl, cacc);
-                if (ti < 10u) cacc = wmma(frag(&s.in.kl[I * 16u + lo][0], kk, hi), bh, cacc);
-            }
-            acc[sidx] = cacc;
-        }
-        detail::lds_barrier();
-        #pragma unroll 8
-        for (uint32_t it = 0u; it < 16u; ++it) {
-            const uint32_t idx = tid + it * 128u;
-            const uint32_t row = idx >> 5u, c4 = (idx & 31u) * 4u;
-            const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4;
-            *reinterpret_cast<h4*>(&s.in.q[row][c4]) = *reinterpret_cast<const h4*>(ws.q16l + go);
-        }
-        detail::lds_barrier();
-        #pragma unroll
-        for (uint32_t sidx = 0u; sidx < 5u; ++sidx) {
-            const uint32_t ti = w + 4u * sidx;
-            if (ti < 10u) continue;
-            const uint32_t tri = ti - 10u;
-            const uint32_t I = tri < 1u ? 0u : tri < 3u ? 1u : tri < 6u ? 2u : 3u;
-            const uint32_t J = tri - (I * (I + 1u)) / 2u;
-            const _Float16* xal = &s.in.q[I * 16u + lo][0];
-            const _Float16* xb = &s.in.k[J * 16u + lo][0];
-            f8 cacc = acc[sidx];
-            #pragma unroll 2
-            for (uint32_t kk = 0u; kk < kD / 16u; ++kk)
-                cacc = wmma(frag(xal, kk, hi), frag(xb, kk, hi), cacc);
-            acc[sidx] = cacc;
-        }
-        detail::lds_barrier();
-    } else {
-        #pragma unroll 8
-        for (uint32_t it = 0u; it < 16u; ++it) {
-            const uint32_t idx = tid + it * 128u;
-            const uint32_t row = idx >> 5u, c4 = (idx & 31u) * 4u;
-            const uint32_t rc = row < nval ? row : nval - 1u;
-            float4 kv = *reinterpret_cast<const float4*>(
-                a.k + static_cast<size_t>(abs0 + rc) * a.k_row_stride + kh * kD + c4);
-            if (row >= nval) kv = make_float4(0.f, 0.f, 0.f, 0.f);
-            const h4 kh4{static_cast<_Float16>(kv.x), static_cast<_Float16>(kv.y),
-                         static_cast<_Float16>(kv.z), static_cast<_Float16>(kv.w)};
-            const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4;
-            *reinterpret_cast<h4*>(&s.in.k[row][c4]) = kh4;
-            *reinterpret_cast<h4*>(ws.k16 + go) = kh4;
-        }
+        const uint32_t I = ti < 1u ? 0u : ti < 3u ? 1u : ti < 6u ? 2u : 3u;
+        const uint32_t J = ti - (I * (I + 1u)) / 2u;
+        const uint32_t rA = I * 16u + lo;
+        const uint32_t rB = J * 16u + lo;
+        f8 cacc = {};
         #pragma unroll 4
-        for (uint32_t it = 0u; it < 8u; ++it) {
+        for (uint32_t kk = 0u; kk < kD / 16u; ++kk) {
+            cacc = wmma(frag_swz128(s.in.k, rA, kk, hi), frag_swz128(s.in.k, rB, kk, hi), cacc);
+        }
+        acc[sidx] = cacc;
+    }
+    acc[3] = f8{};
+    acc[4] = f8{};
+
+    #pragma unroll 1
+    for (uint32_t I = 0u; I < 4u; ++I) {
+        #pragma unroll 4
+        for (uint32_t it = 0u; it < 4u; ++it) {
             const uint32_t idx = tid + it * 128u;
-            const uint32_t row = idx >> 5u, c4 = (idx & 31u) * 4u;
+            const uint32_t lrow = idx >> 5u, c4_idx = idx & 31u;
+            const uint32_t row = I * 16u + lrow;
             const uint32_t rc = row < nval ? row : nval - 1u;
             float4 qv = *reinterpret_cast<const float4*>(
-                a.q + static_cast<size_t>(abs0 + rc) * a.q_row_stride + kh * kD + c4);
+                a.q + static_cast<size_t>(abs0 + rc) * a.q_row_stride + kh * kD + c4_idx * 4u);
             if (row >= nval) qv = make_float4(0.f, 0.f, 0.f, 0.f);
             const h4 qh4{static_cast<_Float16>(qv.x), static_cast<_Float16>(qv.y),
                          static_cast<_Float16>(qv.z), static_cast<_Float16>(qv.w)};
-            const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4;
-            *reinterpret_cast<h4*>(&s.in.q[row][c4]) = qh4;
+            const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4_idx * 4u;
+            s.in.q[lrow][c4_idx ^ (lrow & 15u)] = qh4;
             *reinterpret_cast<h4*>(ws.q16 + go) = qh4;
         }
         detail::lds_barrier();
 
+        const uint32_t tri_begin = (I * (I + 1u)) / 2u;
+        const uint32_t tri_end = tri_begin + I + 1u;
         #pragma unroll
-        for (uint32_t sidx = 0u; sidx < 5u; ++sidx) {
+        for (uint32_t sidx = 2u; sidx < 5u; ++sidx) {
             const uint32_t ti = w + 4u * sidx;
-            if (ti >= 13u) {
-                acc[sidx] = f8{};
-                continue;
-            }
-            const uint32_t tri = ti < 10u ? ti : ti - 10u;
-            const uint32_t I = tri < 1u ? 0u : tri < 3u ? 1u : tri < 6u ? 2u : 3u;
-            const uint32_t J = tri - (I * (I + 1u)) / 2u;
-            const _Float16* xa = ti < 10u ? &s.in.k[I * 16u + lo][0] : &s.in.q[I * 16u + lo][0];
-            const _Float16* xb = &s.in.k[J * 16u + lo][0];
+            if (ti < 10u + tri_begin || ti >= 10u + tri_end) continue;
+            const uint32_t J = ti - 10u - tri_begin;
+            const uint32_t rB = J * 16u + lo;
             f8 cacc = {};
             #pragma unroll 4
             for (uint32_t kk = 0u; kk < kD / 16u; ++kk) {
-                cacc = wmma(frag(xa, kk, hi), frag(xb, kk, hi), cacc);
-            }
-            acc[sidx] = cacc;
-        }
-        detail::lds_barrier();
-
-        #pragma unroll 4
-        for (uint32_t it = 0u; it < 8u; ++it) {
-            const uint32_t idx = tid + it * 128u;
-            const uint32_t lrow = idx >> 5u, c4 = (idx & 31u) * 4u;
-            const uint32_t row = lrow + 32u;
-            const uint32_t rc = row < nval ? row : nval - 1u;
-            float4 qv = *reinterpret_cast<const float4*>(
-                a.q + static_cast<size_t>(abs0 + rc) * a.q_row_stride + kh * kD + c4);
-            if (row >= nval) qv = make_float4(0.f, 0.f, 0.f, 0.f);
-            const h4 qh4{static_cast<_Float16>(qv.x), static_cast<_Float16>(qv.y),
-                         static_cast<_Float16>(qv.z), static_cast<_Float16>(qv.w)};
-            const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4;
-            *reinterpret_cast<h4*>(&s.in.q[lrow][c4]) = qh4;
-            *reinterpret_cast<h4*>(ws.q16 + go) = qh4;
-        }
-        detail::lds_barrier();
-
-        #pragma unroll
-        for (uint32_t sidx = 0u; sidx < 5u; ++sidx) {
-            const uint32_t ti = w + 4u * sidx;
-            if (ti < 13u) continue;
-            const uint32_t tri = ti - 10u;
-            const uint32_t I = tri < 6u ? 2u : 3u;
-            const uint32_t J = tri - (I * (I + 1u)) / 2u;
-            const _Float16* xa = &s.in.q[(I - 2u) * 16u + lo][0];
-            const _Float16* xb = &s.in.k[J * 16u + lo][0];
-            f8 cacc = {};
-            #pragma unroll 4
-            for (uint32_t kk = 0u; kk < kD / 16u; ++kk) {
-                cacc = wmma(frag(xa, kk, hi), frag(xb, kk, hi), cacc);
+                cacc = wmma(frag_swz128(s.in.q, lo, kk, hi), frag_swz128(s.in.k, rB, kk, hi), cacc);
             }
             acc[sidx] = cacc;
         }
@@ -442,13 +364,341 @@ __device__ __forceinline__ void gdn_prefill_prep_impl(const GdnRecurrenceArgs& a
             }
             if (tid == 31u) s.tot = gv;
         }
-        if constexpr (kHiPrec) {
-            for (uint32_t x = tid; x < kC * kLP / 4u; x += 128u)
-                reinterpret_cast<float4*>(&s.mid.sc[0][0])[x] = make_float4(0.f, 0.f, 0.f, 0.f);
-        } else {
-            for (uint32_t x = tid; x < kC * kCP / 8u; x += 128u)
-                reinterpret_cast<h8*>(&s.mid.sc[0][0])[x] = h8{};
+        detail::lds_barrier();
+        if (tid < kC) {
+            if (tid >= 32u) gv += s.tot;
+            s.G[tid] = gv;
+            s.B[tid] = bt;
+            const size_t go = static_cast<size_t>(ws0 + tid) * nvh + vh;
+            ws.g[go] = gv;
+            ws.beta[go] = bt;
         }
+        detail::lds_barrier();
+
+        #pragma unroll
+        for (uint32_t sidx = 2u; sidx < 5u; ++sidx) {
+            const uint32_t ti = w + 4u * sidx;
+            if (ti < 10u) continue;
+            const uint32_t tri = ti - 10u;
+            const uint32_t I = tri < 1u ? 0u : tri < 3u ? 1u : tri < 6u ? 2u : 3u;
+            const uint32_t J = tri - (I * (I + 1u)) / 2u;
+            const uint32_t j = J * 16u + lo;
+            const float gj = s.G[j];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t i = I * 16u + 8u * hi + e;
+                const bool ok = j <= i && i < nval;
+                s.mid.sc[i][j] = static_cast<_Float16>(
+                    ok ? __expf(s.G[i] - gj) * acc[sidx][e] : 0.0f);
+            }
+        }
+        detail::lds_barrier();
+
+        #pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t idx = tid + it * 128u;
+            const uint32_t row = idx >> 3u, c8 = (idx & 7u) * 8u;
+            if (c8 / 16u <= row / 16u) {
+                const size_t go = (static_cast<size_t>(ws0 + row) * nvh + vh) * kC + c8;
+                const h4 s0 = *reinterpret_cast<const h4*>(&s.mid.sc[row][c8]);
+                const h4 s1 = *reinterpret_cast<const h4*>(&s.mid.sc[row][c8 + 4u]);
+                *reinterpret_cast<h8*>(ws.sc16 + go) =
+                    h8{s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]};
+            }
+        }
+        detail::lds_barrier();
+
+        #pragma unroll
+        for (uint32_t sidx = 0u; sidx < 3u; ++sidx) {
+            const uint32_t ti = w + 4u * sidx;
+            if (ti >= 10u) continue;
+            const uint32_t I = ti < 1u ? 0u : ti < 3u ? 1u : ti < 6u ? 2u : 3u;
+            const uint32_t J = ti - (I * (I + 1u)) / 2u;
+            const uint32_t j = J * 16u + lo;
+            const float gj = s.G[j];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t i = I * 16u + 8u * hi + e;
+                const bool ok = j < i && i < nval;
+                s.mid.L[i][j] = ok ? s.B[i] * __expf(s.G[i] - gj) * acc[sidx][e] : 0.0f;
+            }
+        }
+        detail::lds_barrier();
+
+        if (hi == 0u) {
+            const uint32_t b0 = w * 16u;
+            float d[16];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                float4 lv[4];
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    lv[q] = *reinterpret_cast<const float4*>(&s.mid.L[b0 + i][b0 + 4u * q]);
+                }
+                const float lf[16] = {lv[0].x, lv[0].y, lv[0].z, lv[0].w, lv[1].x, lv[1].y,
+                                      lv[1].z, lv[1].w, lv[2].x, lv[2].y, lv[2].z, lv[2].w,
+                                      lv[3].x, lv[3].y, lv[3].z, lv[3].w};
+                float aacc = (i == lo) ? 1.0f : 0.0f;
+                #pragma unroll
+                for (uint32_t l = 0u; l < i; ++l) {
+                    aacc -= lf[l] * d[l];
+                }
+                d[i] = aacc;
+            }
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                s.mid.L[b0 + i][b0 + lo] = d[i];
+            }
+        }
+        detail::lds_barrier();
+
+        {
+            const uint32_t blk = w >> 1u;
+            const uint32_t r0 = blk * 32u;
+            const uint32_t row_base = ((w & 1u) * 2u + hi) * 4u;
+            float tk[16];
+            #pragma unroll
+            for (uint32_t k = 0u; k < 16u; ++k) tk[k] = s.mid.L[r0 + k][r0 + lo];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                float xe = 0.0f;
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const float4 av =
+                        *reinterpret_cast<const float4*>(&s.mid.L[r0 + 16u + row_base + e][r0 + 4u * q]);
+                    xe = fmaf(av.x, tk[4u * q + 0u], xe);
+                    xe = fmaf(av.y, tk[4u * q + 1u], xe);
+                    xe = fmaf(av.z, tk[4u * q + 2u], xe);
+                    xe = fmaf(av.w, tk[4u * q + 3u], xe);
+                }
+                s.mid.L[blk * 16u + row_base + e][32u + lo] = xe;
+            }
+            detail::lds_barrier();
+
+            float xk[16];
+            #pragma unroll
+            for (uint32_t k = 0u; k < 16u; ++k) xk[k] = s.mid.L[blk * 16u + k][32u + lo];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                float te = 0.0f;
+                #pragma unroll
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const float4 dv =
+                        *reinterpret_cast<const float4*>(&s.mid.L[r0 + 16u + row_base + e][r0 + 16u + 4u * q]);
+                    te = fmaf(dv.x, xk[4u * q + 0u], te);
+                    te = fmaf(dv.y, xk[4u * q + 1u], te);
+                    te = fmaf(dv.z, xk[4u * q + 2u], te);
+                    te = fmaf(dv.w, xk[4u * q + 3u], te);
+                }
+                s.mid.L[r0 + 16u + row_base + e][r0 + lo] = -te;
+            }
+            detail::lds_barrier();
+        }
+
+        {
+            const uint32_t mt = w >> 1u;
+            const uint32_t nt = w & 1u;
+            const uint32_t col = nt * 16u + lo;
+            const uint32_t q_begin = nt * 4u;
+            float y[8] = {};
+            #pragma unroll 1
+            for (uint32_t q = q_begin; q < 8u; ++q) {
+                const uint32_t k0 = 4u * q;
+                const float t0 = s.mid.L[k0 + 0u][col];
+                const float t1 = s.mid.L[k0 + 1u][col];
+                const float t2 = s.mid.L[k0 + 2u][col];
+                const float t3 = s.mid.L[k0 + 3u][col];
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const float4 av =
+                        *reinterpret_cast<const float4*>(&s.mid.L[32u + mt * 16u + 8u * hi + e][k0]);
+                    y[e] = fmaf(av.x, t0, y[e]);
+                    y[e] = fmaf(av.y, t1, y[e]);
+                    y[e] = fmaf(av.z, t2, y[e]);
+                    y[e] = fmaf(av.w, t3, y[e]);
+                }
+            }
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                s.mid.L[mt * 16u + 8u * hi + e][32u + col] = y[e];
+            }
+            detail::lds_barrier();
+
+            const uint32_t q_end = (mt + 1u) * 4u;
+            float z[8] = {};
+            #pragma unroll 1
+            for (uint32_t q = 0u; q < q_end; ++q) {
+                const uint32_t k0 = 4u * q;
+                const float y0 = s.mid.L[k0 + 0u][32u + col];
+                const float y1 = s.mid.L[k0 + 1u][32u + col];
+                const float y2 = s.mid.L[k0 + 2u][32u + col];
+                const float y3 = s.mid.L[k0 + 3u][32u + col];
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const float4 dv =
+                        *reinterpret_cast<const float4*>(&s.mid.L[32u + mt * 16u + 8u * hi + e][32u + k0]);
+                    z[e] = fmaf(dv.x, y0, z[e]);
+                    z[e] = fmaf(dv.y, y1, z[e]);
+                    z[e] = fmaf(dv.z, y2, z[e]);
+                    z[e] = fmaf(dv.w, y3, z[e]);
+                }
+            }
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                s.mid.L[32u + mt * 16u + 8u * hi + e][col] = -z[e];
+            }
+            detail::lds_barrier();
+        }
+
+        #pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t idx = tid + it * 128u;
+            const uint32_t row = idx >> 3u, c8 = (idx & 7u) * 8u;
+            if (c8 / 16u <= row / 16u) {
+                const size_t go = (static_cast<size_t>(ws0 + row) * nvh + vh) * kC + c8;
+                const float4 x0 = *reinterpret_cast<const float4*>(&s.mid.L[row][c8]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&s.mid.L[row][c8 + 4u]);
+                const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+                const Frag2f tv = split(xv);
+                *reinterpret_cast<h8*>(ws.t16 + go) = tv.h;
+                *reinterpret_cast<h8*>(ws.t16l + go) = tv.l;
+            }
+        }
+        if (sub + 1u < repeat) detail::lds_barrier();
+    }
+}
+
+__device__ __forceinline__ void gdn_prefill_prep_hp(const GdnRecurrenceArgs& a, const Ws& wsa) {
+    const uint32_t cps = wsa.seg_rows / kC;
+    const uint32_t r = blockIdx.x / cps;
+    const uint32_t c = blockIdx.x % cps;
+    const uint32_t kh = blockIdx.y;
+    const uint32_t KH = a.key_heads;
+    const uint32_t nvh = a.num_v_heads;
+    const WsView ws = ws_view<true>(wsa.base, nvh, KH, wsa.ws_rows, wsa.scan_blocks);
+    if (blockIdx.x == 0u && blockIdx.y == 0u && threadIdx.x == 0u) {
+        *ws.nf_any = 0u;
+    }
+    uint32_t row_begin = 0u, row_count = 0u, slot = 0u;
+    if (!request_rows(a, r, row_begin, row_count, slot)) return;
+    const uint32_t local0 = wsa.seg * wsa.seg_rows + c * kC;
+    if (local0 >= row_count) return;
+    const uint32_t nval = row_count - local0 < kC ? row_count - local0 : kC;
+    const uint32_t abs0 = row_begin + local0;
+    const uint32_t ws0 = r * wsa.seg_rows + c * kC;
+    const uint32_t repeat = nvh / KH;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u, w = tid >> 5u, lo = lane & 15u, hi = lane >> 4u;
+
+    __shared__ PrepLds<true> s;
+
+    f8 acc[5];
+    #pragma unroll 8
+    for (uint32_t it = 0u; it < 16u; ++it) {
+        const uint32_t idx = tid + it * 128u;
+        const uint32_t row = idx >> 5u, c4 = (idx & 31u) * 4u;
+        const uint32_t rc = row < nval ? row : nval - 1u;
+        float4 kv = *reinterpret_cast<const float4*>(
+            a.k + static_cast<size_t>(abs0 + rc) * a.k_row_stride + kh * kD + c4);
+        float4 qv = *reinterpret_cast<const float4*>(
+            a.q + static_cast<size_t>(abs0 + rc) * a.q_row_stride + kh * kD + c4);
+        if (row >= nval) kv = qv = make_float4(0.f, 0.f, 0.f, 0.f);
+        const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4;
+        h4 kh4, kl4, qh4, ql4;
+        split4(kv, kh4, kl4);
+        split4(qv, qh4, ql4);
+        *reinterpret_cast<h4*>(&s.in.k[row][c4]) = kh4;
+        *reinterpret_cast<h4*>(&s.in.kl[row][c4]) = kl4;
+        *reinterpret_cast<h4*>(&s.in.q[row][c4]) = qh4;
+        *reinterpret_cast<h4*>(ws.k16 + go) = kh4;
+        *reinterpret_cast<h4*>(ws.k16l + go) = kl4;
+        *reinterpret_cast<h4*>(ws.q16 + go) = qh4;
+        *reinterpret_cast<h4*>(ws.q16l + go) = ql4;
+    }
+    detail::lds_barrier();
+
+    #pragma unroll
+    for (uint32_t sidx = 0u; sidx < 5u; ++sidx) {
+        const uint32_t ti = w + 4u * sidx;
+        const uint32_t tri = ti % 10u;
+        const uint32_t I = tri < 1u ? 0u : tri < 3u ? 1u : tri < 6u ? 2u : 3u;
+        const uint32_t J = tri - (I * (I + 1u)) / 2u;
+        const _Float16* xa = ti < 10u ? &s.in.k[I * 16u + lo][0] : &s.in.q[I * 16u + lo][0];
+        const _Float16* xb = &s.in.k[J * 16u + lo][0];
+        f8 cacc = {};
+        #pragma unroll 2
+        for (uint32_t kk = 0u; kk < kD / 16u; ++kk) {
+            const h8 ah = frag(xa, kk, hi);
+            const h8 bh = frag(xb, kk, hi);
+            cacc = wmma(ah, bh, cacc);
+            const h8 bl = frag(&s.in.kl[J * 16u + lo][0], kk, hi);
+            cacc = wmma(ah, bl, cacc);
+            if (ti < 10u) cacc = wmma(frag(&s.in.kl[I * 16u + lo][0], kk, hi), bh, cacc);
+        }
+        acc[sidx] = cacc;
+    }
+    detail::lds_barrier();
+    #pragma unroll 8
+    for (uint32_t it = 0u; it < 16u; ++it) {
+        const uint32_t idx = tid + it * 128u;
+        const uint32_t row = idx >> 5u, c4 = (idx & 31u) * 4u;
+        const size_t go = (static_cast<size_t>(ws0 + row) * KH + kh) * kD + c4;
+        *reinterpret_cast<h4*>(&s.in.q[row][c4]) = *reinterpret_cast<const h4*>(ws.q16l + go);
+    }
+    detail::lds_barrier();
+    #pragma unroll
+    for (uint32_t sidx = 0u; sidx < 5u; ++sidx) {
+        const uint32_t ti = w + 4u * sidx;
+        if (ti < 10u) continue;
+        const uint32_t tri = ti - 10u;
+        const uint32_t I = tri < 1u ? 0u : tri < 3u ? 1u : tri < 6u ? 2u : 3u;
+        const uint32_t J = tri - (I * (I + 1u)) / 2u;
+        const _Float16* xal = &s.in.q[I * 16u + lo][0];
+        const _Float16* xb = &s.in.k[J * 16u + lo][0];
+        f8 cacc = acc[sidx];
+        #pragma unroll 2
+        for (uint32_t kk = 0u; kk < kD / 16u; ++kk)
+            cacc = wmma(frag(xal, kk, hi), frag(xb, kk, hi), cacc);
+        acc[sidx] = cacc;
+    }
+    detail::lds_barrier();
+
+    float graw[kMaxRepeat] = {}, braw[kMaxRepeat] = {};
+    if (tid < kC) {
+        const size_t row = abs0 + (tid < nval ? tid : nval - 1u);
+        #pragma unroll
+        for (uint32_t q = 0u; q < kMaxRepeat; ++q) {
+            if (q >= repeat) break;
+            const uint32_t vh = kh * repeat + q;
+            const float av = bf2f(a.a + row * a.a_row_stride + vh);
+            const float bv = bf2f(a.b + row * a.b_row_stride + vh);
+            const float dt_bias = bf2f(a.dt_bias + vh);
+            const float neg_exp_a_log = -__expf(bf2f(a.a_log + vh));
+            if (tid < nval) {
+                braw[q] = 1.0f / (1.0f + __expf(-bv));
+                graw[q] = neg_exp_a_log * __logf(1.0f + __expf(av + dt_bias));
+            }
+        }
+    }
+
+    #pragma unroll 1
+    for (uint32_t sub = 0u; sub < repeat; ++sub) {
+        const uint32_t vh = kh * repeat + sub;
+        float gv = graw[0], bt = braw[0];
+        #pragma unroll
+        for (uint32_t q = 1u; q < kMaxRepeat; ++q)
+            if (sub == q) { gv = graw[q]; bt = braw[q]; }
+        if (tid < kC) {
+            #pragma unroll
+            for (uint32_t d = 1u; d < 32u; d <<= 1u) {
+                const float up = __shfl_up(gv, d);
+                if (lane >= d) gv += up;
+            }
+            if (tid == 31u) s.tot = gv;
+        }
+        for (uint32_t x = tid; x < kC * kLP / 4u; x += 128u)
+            reinterpret_cast<float4*>(&s.mid.sc[0][0])[x] = make_float4(0.f, 0.f, 0.f, 0.f);
         detail::lds_barrier();
         if (tid < kC) {
             if (tid >= 32u) gv += s.tot;
@@ -474,10 +724,8 @@ __device__ __forceinline__ void gdn_prefill_prep_impl(const GdnRecurrenceArgs& a
                 const float d = __expf(s.G[i] - gj);
                 if (ti < 10u)
                     s.mid.L[i][j] = (j < i && i < nval) ? s.B[i] * d * acc[sidx][e] : 0.0f;
-                else if constexpr (kHiPrec)
-                    s.mid.sc[i][j] = (j <= i && i < nval) ? d * acc[sidx][e] : 0.0f;
                 else
-                    s.mid.sc[i][j] = static_cast<_Float16>((j <= i && i < nval) ? d * acc[sidx][e] : 0.0f);
+                    s.mid.sc[i][j] = (j <= i && i < nval) ? d * acc[sidx][e] : 0.0f;
             }
         }
         detail::lds_barrier();
@@ -591,19 +839,15 @@ __device__ __forceinline__ void gdn_prefill_prep_impl(const GdnRecurrenceArgs& a
             }
             *reinterpret_cast<h8*>(ws.t16 + go) = tv.h;
             *reinterpret_cast<h8*>(ws.t16l + go) = tv.l;
-            if constexpr (kHiPrec) {
-                Frag2f sv = {};
-                if (c8 / 16u <= row / 16u) {
-                    const float4 y0 = *reinterpret_cast<const float4*>(&s.mid.sc[row][c8]);
-                    const float4 y1 = *reinterpret_cast<const float4*>(&s.mid.sc[row][c8 + 4u]);
-                    const float yv[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
-                    sv = split(yv);
-                }
-                *reinterpret_cast<h8*>(ws.sc16 + go) = sv.h;
-                *reinterpret_cast<h8*>(ws.sc16l + go) = sv.l;
-            } else {
-                *reinterpret_cast<h8*>(ws.sc16 + go) = *reinterpret_cast<const h8*>(&s.mid.sc[row][c8]);
+            Frag2f sv = {};
+            if (c8 / 16u <= row / 16u) {
+                const float4 y0 = *reinterpret_cast<const float4*>(&s.mid.sc[row][c8]);
+                const float4 y1 = *reinterpret_cast<const float4*>(&s.mid.sc[row][c8 + 4u]);
+                const float yv[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
+                sv = split(yv);
             }
+            *reinterpret_cast<h8*>(ws.sc16 + go) = sv.h;
+            *reinterpret_cast<h8*>(ws.sc16l + go) = sv.l;
         }
         detail::lds_barrier();
     }
@@ -829,9 +1073,10 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
         detail::lds_barrier();
 
         const size_t toff = (static_cast<size_t>(trow) * nvh + vh) * kC;
+        const uint32_t blocks = kHiPrec ? kC / 16u : mt + 1u;
         f8 D[2] = {};
         #pragma unroll 1
-        for (uint32_t kk = 0u; kk < kC / 16u; ++kk) {
+        for (uint32_t kk = 0u; kk < blocks; ++kk) {
             const h8 ath = frag(ws.t16 + toff, kk, hi);
             const h8 atl = frag(ws.t16l + toff, kk, hi);
             bad |= h8_bad(ath) | h8_bad(atl);
@@ -867,7 +1112,7 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
         detail::lds_barrier();
 
         #pragma unroll 1
-        for (uint32_t kk = 0u; kk < kC / 16u; ++kk) {
+        for (uint32_t kk = 0u; kk < blocks; ++kk) {
             const h8 asc = frag(ws.sc16 + toff, kk, hi);
             bad |= h8_bad(asc);
             if constexpr (kHiPrec) {
@@ -982,14 +1227,14 @@ __device__ __forceinline__ void gdn_prefill_scan_impl(const GdnRecurrenceArgs& a
         }
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(128, 6)
 void shelf_gdn_prefill_prep(GdnRecurrenceArgs a, Ws wsa) {
-    gdn_prefill_prep_impl<false>(a, wsa);
+    gdn_prefill_prep_fast(a, wsa);
 }
 
 extern "C" __global__ __launch_bounds__(128)
 void shelf_gdn_prefill_prep_hp(GdnRecurrenceArgs a, Ws wsa) {
-    gdn_prefill_prep_impl<true>(a, wsa);
+    gdn_prefill_prep_hp(a, wsa);
 }
 
 extern "C" __global__ __launch_bounds__(256)
