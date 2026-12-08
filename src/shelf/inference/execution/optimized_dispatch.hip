@@ -699,6 +699,80 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
         return Status::invalid_state("exl3 int8 linear: no EXL3 workspace", __FILE__, __LINE__);
 
     const uint32_t n = e.rows, k = e.cols;
+    const uint16_t* suh = static_cast<const uint16_t*>(e.payload.exl3.suh);
+    const uint16_t* svh = static_cast<const uint16_t*>(e.payload.exl3.svh);
+    const auto rotate = [&](const ::shelf::bf16_t* x, int8_t* codes, float* scales, uint32_t n_rows,
+                            uint32_t code_stride, uint32_t scale_stride_bytes) {
+        return final_producer ? launch_final_gather_norm_rotate(
+            *final_producer, suh, codes, scales, n_rows, code_stride, scale_stride_bytes, stream) :
+            attn_producer && attn_producer->b1_hybrid ? ::shelf::kernel::launch_moe_hybrid_attn_rotate(
+                *attn_producer, suh, codes, scales, stream) :
+            attn_producer ? ::shelf::kernel::launch_exl3_attn_rotate_rows(
+                *attn_producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
+            gdn_producer && gdn_producer->b1_hybrid ? ::shelf::kernel::launch_moe_hybrid_gdn_rotate(
+                *gdn_producer, suh, codes, scales, stream) :
+            gdn_producer ? ::shelf::kernel::launch_exl3_gdn_rotate_rows(
+                *gdn_producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
+            producer ? ::shelf::kernel::launch_exl3_swiglu_rotate_rows(
+                *producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
+            ::shelf::kernel::launch_exl3_mul24_rotate_quantize(
+                x, in.row_stride, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream);
+    };
+    const uint32_t screen_hot = std::min(ctx.head_screen_hot, n / 128u);
+    const uint32_t screen_code_stride = k;
+    const uint32_t screen_scale_stride_bytes = ((k / 128u) * 4u + 15u) & ~15u;
+    const uint64_t screen_scales_offset =
+        (static_cast<uint64_t>(rows) * screen_code_stride + 255ull) & ~255ull;
+    const uint64_t screen_xrot_bytes =
+        screen_scales_offset + static_cast<uint64_t>(rows) * screen_scale_stride_bytes;
+    const std::size_t screen_scratch =
+        (!out_bf16 &&
+         ctx.head_screen_codes != nullptr &&
+         ctx.head_screen_scales != nullptr &&
+         ctx.head_screen_mode != ::shelf::kernel::HeadScreenMode::Off &&
+         e.payload.exl3.codes == ctx.head_screen_source &&
+         e.payload.exl3.ka == 6u && !e.payload.exl3.half_rate &&
+         e.exl3_rate_blocks() == nullptr &&
+         rows <= ::shelf::kernel::kHeadScreenMaxRows &&
+         n <= ::shelf::kernel::kHeadScreenMaxBlocks * 128u &&
+         dst.row_stride >= n && (dst.row_stride % 4u) == 0u &&
+         e.output_col_offset == 0u && e.output_col_total == 0u &&
+         screen_xrot_bytes <= ctx.exl3_xrot_bytes)
+        ? ::shelf::kernel::head_screen_scratch_bytes(rows, n, k, screen_hot)
+        : 0u;
+    if (screen_scratch != 0u && ctx.exl3_accum_bytes >= screen_scratch) {
+        int8_t* codes = reinterpret_cast<int8_t*>(ctx.exl3_xrot);
+        float* scales = reinterpret_cast<float*>(static_cast<uint8_t*>(ctx.exl3_xrot) + screen_scales_offset);
+        const ::shelf::bf16_t* x = reinterpret_cast<const ::shelf::bf16_t*>(in.ptr);
+        hipError_t herr = rotate(x, codes, scales, rows, screen_code_stride, screen_scale_stride_bytes);
+        if (herr == hipSuccess) {
+            ::shelf::kernel::HeadScreenArgs screen_args{
+                ctx.head_screen_codes,
+                ctx.head_screen_scales,
+                static_cast<const uint16_t*>(e.payload.exl3.codes),
+                svh,
+                codes,
+                scales,
+                static_cast<float*>(dst.ptr),
+                ctx.exl3_accum,
+                rows,
+                n,
+                k,
+                screen_code_stride,
+                screen_scale_stride_bytes / 4u,
+                dst.row_stride,
+                screen_hot,
+                ctx.head_screen_mode,
+                false};
+            herr = ::shelf::kernel::launch_head_screen_exl3_mul24(screen_args, stream);
+        }
+        if (herr != hipSuccess)
+            return Status::hip_error("exl3 int8 launch", hipGetErrorString(herr), __FILE__, __LINE__);
+        record_physical_launch(screen_hot == 0u ? 3u : (rows == 1u ? 5u : 6u));
+        record_optimized_op();
+        return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
+    }
+
     const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
         rows, n, k, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
     if (layout.chunk_rows == 0u)
@@ -758,8 +832,6 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
             !e.exl3_rate_blocks() && !e.payload.exl3.half_rate && !producer && !gdn_producer && !attn_producer && !final_producer &&
             super64 && exl3_mul24_use_dense(dense_ok, n_rows, dense_min_rows, ctx.exl3_rowsum_bytes);
         const ::shelf::bf16_t* x = reinterpret_cast<const ::shelf::bf16_t*>(in.ptr) + static_cast<size_t>(r0) * in.row_stride;
-        const uint16_t* suh = static_cast<const uint16_t*>(e.payload.exl3.suh);
-        const uint16_t* svh = static_cast<const uint16_t*>(e.payload.exl3.svh);
         void* out_ptr = static_cast<uint8_t*>(dst.ptr) +
             (static_cast<uint64_t>(e.output_col_offset) + static_cast<uint64_t>(r0) * dst.row_stride) * out_elem_bytes;
         const auto out_dtype =
@@ -960,74 +1032,21 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
             if (e.has_exl3_split4() && ctx.num_prefill_requests == 0u && ctx.splitk_tuning_rows == 0u &&
                 n_rows > 16u && n_rows <= 64u && scratch_rows >= 4u * n_rows)
                 splits = 4u;
-            herr = final_producer ? launch_final_gather_norm_rotate(
-                *final_producer, suh, codes, scales, n_rows, code_stride, scale_stride_bytes, stream) :
-                attn_producer && attn_producer->b1_hybrid ? ::shelf::kernel::launch_moe_hybrid_attn_rotate(
-                    *attn_producer, suh, codes, scales, stream) :
-                attn_producer ? ::shelf::kernel::launch_exl3_attn_rotate_rows(
-                    *attn_producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
-                gdn_producer && gdn_producer->b1_hybrid ? ::shelf::kernel::launch_moe_hybrid_gdn_rotate(
-                    *gdn_producer, suh, codes, scales, stream) :
-                gdn_producer ? ::shelf::kernel::launch_exl3_gdn_rotate_rows(
-                *gdn_producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
-                producer ? ::shelf::kernel::launch_exl3_swiglu_rotate_rows(
-                *producer, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream) :
-                ::shelf::kernel::launch_exl3_mul24_rotate_quantize(
-                x, in.row_stride, suh, codes, scales, n_rows, k, code_stride, scale_stride_bytes, stream);
-            const uint32_t screen_hot = ctx.head_screen_hot != 0u
-                ? std::min(ctx.head_screen_hot, n / 128u)
-                : 0u;
-            const bool use_head_screen =
-                !out_bf16 &&
-                ctx.head_screen_codes != nullptr &&
-                ctx.head_screen_scales != nullptr &&
-                ctx.head_screen_mode != ::shelf::kernel::HeadScreenMode::Off &&
-                e.payload.exl3.codes == ctx.head_screen_source &&
-                e.payload.exl3.ka == 6u && !e.payload.exl3.half_rate &&
-                e.exl3_rate_blocks() == nullptr && r0 == 0u && n_rows == rows &&
-                n_rows <= ::shelf::kernel::kHeadScreenMaxRows &&
-                n <= ::shelf::kernel::kHeadScreenMaxBlocks * 128u &&
-                dst.row_stride >= n && (dst.row_stride % 4u) == 0u &&
-                e.output_col_offset == 0u && e.output_col_total == 0u &&
-                ctx.exl3_accum_bytes >= ::shelf::kernel::head_screen_scratch_bytes(
-                    n_rows, n, k, screen_hot);
-            if (herr == hipSuccess && use_head_screen) {
-                ::shelf::kernel::HeadScreenArgs screen_args{
-                    ctx.head_screen_codes,
-                    ctx.head_screen_scales,
-                    static_cast<const uint16_t*>(e.payload.exl3.codes),
-                    svh,
-                    codes,
-                    scales,
-                    static_cast<float*>(out_ptr),
-                    yprime,
-                    n_rows,
-                    n,
-                    k,
-                    code_stride,
-                    scale_stride_bytes / 4u,
-                    dst.row_stride,
-                    screen_hot,
-                    ctx.head_screen_mode,
-                    false};
-                herr = ::shelf::kernel::launch_head_screen_exl3_mul24(screen_args, stream);
-                launches += screen_hot == 0u ? 3u : (n_rows == 1u ? 5u : 6u);
-            } else {
-                if (herr == hipSuccess)
-                    herr = ::shelf::kernel::launch_exl3_mul24_gemm(
-                        codes, scales, code_stride, scale_stride_bytes,
-                        static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka,
-                        yprime, n_rows, n, k, splits, stream, nullptr, e.payload.exl3.half_rate, e.exl3_rate_blocks());
-                const bool can_defer = deferred && r0 == 0u && n_rows == rows && n == 5120u &&
-                    out_bf16 && e.output_col_total == 0u && !e.has_exl3_linear_dense2b() && rows <= 16u;
-                if (herr == hipSuccess && can_defer) {
-                    *deferred = {yprime, svh, out_ptr, rows, n, dst.row_stride, splits};
-                } else if (herr == hipSuccess) {
-                    herr = ::shelf::kernel::launch_exl3_mul24_rotate_out(
-                        yprime, svh, out_ptr, out_dtype, n_rows, n, dst.row_stride, splits, stream);
-                }
-                launches += can_defer ? 2u : 3u;
+            herr = rotate(x, codes, scales, n_rows, code_stride, scale_stride_bytes);
+            if (herr == hipSuccess)
+                herr = ::shelf::kernel::launch_exl3_mul24_gemm(
+                    codes, scales, code_stride, scale_stride_bytes,
+                    static_cast<const uint16_t*>(e.payload.exl3.codes), e.payload.exl3.ka,
+                    yprime, n_rows, n, k, splits, stream, nullptr, e.payload.exl3.half_rate, e.exl3_rate_blocks());
+            const bool can_defer = deferred && r0 == 0u && n_rows == rows && n == 5120u &&
+                out_bf16 && e.output_col_total == 0u && !e.has_exl3_linear_dense2b() && rows <= 16u;
+            if (herr == hipSuccess && can_defer) {
+                *deferred = {yprime, svh, out_ptr, rows, n, dst.row_stride, splits};
+            } else if (herr == hipSuccess) {
+                herr = ::shelf::kernel::launch_exl3_mul24_rotate_out(
+                    yprime, svh, out_ptr, out_dtype, n_rows, n, dst.row_stride, splits, stream);
             }
+            launches += can_defer ? 2u : 3u;
         }
         if (herr != hipSuccess)
             return Status::hip_error("exl3 int8 launch", hipGetErrorString(herr), __FILE__, __LINE__);

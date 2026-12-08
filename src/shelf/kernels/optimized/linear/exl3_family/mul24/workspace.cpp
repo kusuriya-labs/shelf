@@ -25,6 +25,10 @@ WorkspaceLayout make_workspace_layout(
     const uint64_t rows_out = n == 0u ? 0u : accum_capacity / (static_cast<uint64_t>(n) * 4u);
     const uint64_t chunk64 = std::min<uint64_t>(std::min<uint64_t>(rows_in, rows_out), rows);
     l.chunk_rows = static_cast<uint32_t>(chunk64);
+    while (align256(static_cast<uint64_t>(l.chunk_rows) * k) >
+           xrot_capacity - static_cast<uint64_t>(l.chunk_rows) * l.scale_stride_bytes) {
+        --l.chunk_rows;
+    }
     l.scratch_rows = static_cast<uint32_t>(std::min<uint64_t>(rows_out, 0xFFFFFFFFull));
     l.dense_bytes = static_cast<uint64_t>(k) * n;
     if (l.chunk_rows == 0u) {

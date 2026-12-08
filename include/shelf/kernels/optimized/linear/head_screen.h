@@ -11,7 +11,7 @@ enum class HeadScreenMode : uint8_t {
     Bit3 = 3,
 };
 
-inline constexpr uint32_t kHeadScreenMaxRows = 8u;
+inline constexpr uint32_t kHeadScreenMaxRows = 64u;
 inline constexpr uint32_t kHeadScreenMaxBlocks = 2048u;
 inline constexpr uint32_t kHeadScreenMaxHot = 128u;
 inline constexpr uint32_t kHeadScreenDefaultHot = 32u;

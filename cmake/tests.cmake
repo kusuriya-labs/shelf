@@ -282,7 +282,7 @@ shelf_add_test(NAME test_mtp_reserve SOURCE unit/test_mtp_reserve.cpp LABELS "cp
 shelf_add_test(NAME test_mtp_prefill_batch SOURCE unit/test_mtp_prefill_batch.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_mtp_prefill_1tok SOURCE unit/test_mtp_prefill_1tok.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_qwen35_runtime shelf_qwen35)
 shelf_add_test(NAME test_dflash2_exl3_head SOURCE unit/test_dflash2_exl3_head.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime shelf_quant_reference)
-shelf_add_test(NAME test_head_screen SOURCE unit/test_head_screen.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_kernels_fused shelf_quant_reference shelf_core)
+shelf_add_test(NAME test_head_screen SOURCE unit/test_head_screen.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_kernels_fused shelf_quant_reference shelf_core)
 shelf_add_test(NAME test_dflash2_executor_alloc SOURCE unit/test_dflash2_executor_alloc.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_executor_footprint SOURCE unit/test_executor_footprint.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 shelf_add_test(NAME test_family_definition_contract SOURCE unit/test_family_definition_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime shelf_runtime shelf_weights shelf_gpu)

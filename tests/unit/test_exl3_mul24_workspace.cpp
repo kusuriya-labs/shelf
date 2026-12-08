@@ -96,6 +96,16 @@ int main() {
     check("k 640", 40u, 384u, 640u, 8ull * kGiB, 16ull * kGiB, 4ull * kGiB);
     check("k 896", 5u, 128u, 896u, 8ull * kGiB, 16ull * kGiB, 4ull * kGiB);
 
+    const auto aligned_rows = [](uint64_t capacity) {
+        return shelf::kernel::exl3_detail::mul24::make_workspace_layout(
+            3u, 128u, 128u, capacity, 4096u, 0u).chunk_rows;
+    };
+    if (aligned_rows(271u) != 0u || aligned_rows(272u) != 1u ||
+        aligned_rows(559u) != 2u || aligned_rows(560u) != 3u) {
+        std::printf("FAIL aligned activation scales capacity\n");
+        ++g_failures;
+    }
+
     if (g_failures == 0) {
         std::printf("ALL PASS\n");
         return 0;

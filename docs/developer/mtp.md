@@ -270,7 +270,8 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
    MTP normed hidden、position は `position + i - 1`。greedy で `draft[i]` を得る。
    単一 GPU で非分割の EXL3-INT8 6-bit `lm_head` を使う場合、target Executor がロード時に
    3-bit の語彙テーブルを構築する。通常のデコード、target verify、MTP ドラフトは同じ
-   テーブルを参照する。1〜8 行の射影で候補ブロックを選び、元の重みで精査する。
+   テーブルを参照する。1〜4 行は FP16 の積和、5〜64 行は gfx12 の INT8 WMMA で候補ブロックを選び、
+   元の重みで精査する。65 行以上または厳密な logits を要求する場合はフル 6-bit 射影を使う。
    `SHELF_MTP_COARSE_HEAD_KEEP` でドラフト側の精査数を上書きできる。
    `SHELF_MTP_COARSE_HEAD=0` でドラフト側の射影をフル 6-bit に戻せる。
    検証の行数やバッチ構成が変わると、近接した logits の丸めで greedy の生成列が変わる場合がある。
