@@ -1,5 +1,6 @@
 #pragma once
 #include <shelf/core/status.h>
+#include <shelf/kernels/fused/hyper_connection.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/program/program.h>
@@ -225,6 +226,8 @@ struct HostExecutionContext {
     uint32_t qsa_dense_row_stride = 0;
     uint32_t qsa_dense_rows = 0;
     uint32_t* error_word = nullptr;
+    ::shelf::kernel::HyperReadWorkState* hc_work = nullptr;
+    hipStream_t hc_stream = nullptr;
     uint32_t splitk_tuning_rows = 0;
     uint32_t attention_tuning_rows = 0;
     uint32_t bucket_m = 0;

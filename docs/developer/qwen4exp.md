@@ -103,8 +103,8 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   このとき HIP デバイスが利用可能かつ `SHELF_PLE_GPU_GATHER` が無効化されていない場合は、
   `MADV_HUGEPAGE` を付与した匿名マッピングへ各行の `[codes | scale]` をインターリーブ配置して
   `hipHostRegister(..., hipHostRegisterMapped | hipHostRegisterPortable)` でピン留め・デバイスマップし、
-  元の safetensors マッピングを解放し、`POSIX_FADV_DONTNEED` でファイルキャッシュの解放を OS に依頼する（FP8 shard も
-  同様に単一連続 `MADV_HUGEPAGE` 領域をピン留め登録する）。登録失敗時や GPU 不在時、または
+  シャードコピー完了ごとに `MADV_DONTNEED` と `POSIX_FADV_DONTNEED` でソースシャードのファイルキャッシュを解放する（12 GiB 以上の大規模テーブルでは重み読み込みと同時実行せず、ランク重み読み込み完了・重みシャードのページキャッシュ解放後に 1 回だけロードする。FP8 shard も
+  同様に単一連続 `MADV_HUGEPAGE` 領域をポータブル登録する）。ポータブル登録に成功した場合は同一プロセス内の全 GPU ランクから単一のホスト常駐テーブルを直接参照できる。登録失敗時や GPU 不在時、または
   `SHELF_PLE_GPU_GATHER=0` / `--ple-prefault 0` / `--ple-hot-cache-gib > 0` 指定時は、既存の
   Ngram はファイルの mmap、FP8 はホスト上のシャードまたは登録前の連続領域から CPU で行を読み出す。
 - MXFP4 / FP8 の preshuffle staging は関数ローカルの buffer を非同期コピーしない。
@@ -219,11 +219,13 @@ RMS_NORM -> LINEAR(down) -> SILU(1/hc) -> LINEAR(up) -> HYPER_MIX
   -> LINEAR(inject) -> HYPER_INJECT -> HYPER_APPLY
 ```
 
-本体の `attn_hyper_connection`、`mlp_hyper_connection`、最終 `hyper_connection_mixer` の `input_mix_weight_{down,up}` が対象となる。35B-A3B では合計 162 行列である。既定では、FP16 入力を BF16 に丸めた後、BF16 行列を K 方向に 32 要素ずつ量子化する。各グループの絶対値の最大値から FP16 スケールを計算し、保存したスケールで符号付き INT8 コードを求める。全要素がゼロのグループはスケール 1、コード 0 とする。非有限の入力と FP16 スケールのオーバーフローはロードエラーとなる。ロード時変換は K が 128 の倍数である場合に行う。事前量子化済みの行列は保存されたコードとスケールを使う。
+本体の `attn_hyper_connection`、`mlp_hyper_connection`、最終 `hyper_connection_mixer` の `input_mix_weight_{down,up}` が対象となる。35B-A3B では合計 162 行列、Qwen3.8-Flash-Next（48 層・97 箇所）では合計 194 行列である。既定では、FP16 入力を BF16 に丸めた後、BF16 行列を K 方向に 32 要素ずつ量子化する。各グループの絶対値の最大値から FP16 スケールを計算し、保存したスケールで符号付き INT8 コードを求める。全要素がゼロのグループはスケール 1、コード 0 とする。非有限の入力と FP16 スケールのオーバーフローはロードエラーとなる。ロード時変換は K が 32 の倍数である場合に行う（`K=320` の `input_mix_weight_up` を含む）。事前量子化済みの行列は保存されたコードとスケールを使う。
 
 `SHELF_HC_KEEP_FP16=1` を指定すると、各行列の従来のロード形式と実行経路を使う。既に INT8 の行列も従来の BF16 活性化で計算する。`mtp.*`、`block_inject`、`hc_norm` はこの切り替えの対象外である。
 
-既定の HC 射影では、16 行を超える BF16 出力に gfx12 の INT8 WMMA を使う。単独の down 射影は、既設の EXL3 スクラッチに活性化コードと FP32 スケールを作る。512 行までは 16×128、513 行以上は 32×128 の出力タイルを使う。有効なスクラッチがなければカーネル内で活性化を量子化する。up 射影の前後に SiLU と `HYPER_MIX` が連続し、中間値の用途を融合区間に限定できる場合は、`silu(x / hc)` の量子化と up 射影・混合を 2 回の起動で行う。16 行以下は従来の少数行カーネルを使う。
+既定の HC 射影では、16 行を超える BF16 出力に gfx12 の INT8 WMMA を使う。単独の `ONE_PLUS` `RMS_NORM` に続いて W8A8 が有効な本体 HC の `LINEAR_INT8_W32` が連続する場合（TP combine と `HYPER_APPLY` を融合した後のサイトを含む）は、`try_launch_rmsnorm_linear_int8_w32_w8a8` が `rmsnorm_oneplus_quant_int8_g32_kernel` で正規化済み BF16 と同時に `G=32` INT8 活性化コード・FP32 スケールを既設の EXL3 スクラッチへ書き出し、直後に `launch_linear_int8_w32_w8a8_prequant` を起動する（`SHELF_DISABLE_RMSNORM_INT8_W8A8` で無効化可能）。単独の down 射影も既設の EXL3 スクラッチに活性化コードと FP32 スケールを作り、512 行までは 16×128、513 行以上は 32×128 の出力タイルを使う。有効なスクラッチがなければカーネル内で活性化を量子化する。up 射影の前後に SiLU と `HYPER_MIX` が連続し、中間値の用途を融合区間に限定できる場合は、`silu(x / hc)` の量子化と up 射影・混合を 2 回の起動で行う。
+
+16 行以下の Decode / 少数行バッチでは、`hc == 4`、`hidden % 32 == 0`、`lowrank % 32 == 0`、`down`・`up` ともに `Int8W32` のサイトに対し、`try_launch_hyper_read_fused` が `[RMS_NORM ->] LINEAR_INT8_W32(down) -> [LINEAR_BF16(inject) ->] SILU -> LINEAR_INT8_W32(up) -> HYPER_MIX [-> HYPER_INJECT]` を 1 回のグリッド起動（`hyper_read_fused_int8_w32_kernel`、HIP Graph 互換、`SHELF_DISABLE_HC_READ_FUSED` で無効化可能）へ融合する。64 ワークグループが正規化と射影の仕事を順に取得し、各段階の仕事がすべて完了してから次段へ進む。実行中のブロックだけが仕事を取得するため、未起動のブロックの到着を待たない。進捗カウンタ 20 B は executor ごとにステータス領域に収め、最後のブロックが次の起動に向けて初期化する。融合はバッチの計算ストリーム上に限り、この領域を持つ executor は非同期解放時にも完了イベントを待つ。非融合フォールバック時は、小出力幅・広 K 向けの `linear_int8_w32_wide_k_kernel` と 8 バイトベクトル読み込み対応の `hyper_up_mix_int8_w32_vec_kernel`（16 行以下）を使う。
 
 `HYPER_APPLY` の直後に `ONE_PLUS`（`Bf16PfOnePlus`）の `RMS_NORM` が連続し、`RMS_NORM` の入力スロットが `HYPER_APPLY` の出力スロットと一致する場合は、`try_launch_hyper_apply_rmsnorm` が `launch_hyper_apply_rmsnorm`（`hyper_apply_rmsnorm_kernel`）へ融合して 1 launch で `apply_output` と `norm_output` の双方を書く。さらに直後に W8A8 が有効な本体 HC の `LINEAR_INT8_W32`（`rows > 16`、`hidden % 32 == 0`、BF16 出力）が連続し事前確保スクラッチが利用可能な場合は、`hyper_apply_rmsnorm_kernel<kBlockThreads, true>` が正規化済み BF16 出力と同時に `G=32` INT8 活性化コードおよび FP32 スケールを 1 パスで書き出し、続けて `launch_linear_int8_w32_w8a8_prequant` を起動して 3 ディスパッチを 2 物理起動へ融合する（追加 VRAM 確保なし、HIP Graph capture / replay 互換）。融合カーネルは 1 block あたり 1 `(row, stream)`（`group_size = hidden`）を担当する。BF16 に丸めた apply 出力から、単独の RMSNorm と同じ順序で FP32 wave32 シャッフル＋単段 LDS 還元（二乗和があふれる場合と、二乗平均・ε がともに極小の場合は入力を再スケーリング）により二乗和と逆平方根を求め重みを適用する。これにより `hyper_apply` と `shelf_rmsnorm_bf16_pf_oneplus` に対して BF16 ビット一致を保ち、HIP Graph の capture / replay と互換である。さらに、`[SIGMOID ->] MOE_COMBINE -> HYPER_APPLY [-> RMS_NORM]` が同一セグメント内に連続し省略する中間値にビューがなく、次のコマンドの 1 入力だけがそれを読む場合は、`try_launch_moe_combine_hyper_apply` が `launch_moe_combine_hyper_apply` へ融合して中間 `ffn_output` の HBM 往復を省略する（`SHELF_DISABLE_MOE_COMBINE_HYPER_APPLY` で無効化可能）。`finalize_layout` はこれらの隣接融合グループについて入力バッファの lifetime を最終コマンドまで延長し、出力バッファとの alias を防ぐ。`SHELF_DISABLE_HYPER_APPLY_RMSNORM` 設定時、トレース / layer override / dump 有効時、またはスパン非分離が成り立たない場合は融合を見送り、RMSNorm を個別に実行する。RMSNorm だけを無効化した場合、条件を満たす `MOE_COMBINE -> HYPER_APPLY` は融合できる。
 
@@ -235,11 +237,13 @@ checkpoint は `ngram-q`、FP8 shard checkpoint は E4M3 code × per-tensor BF16
 `PleInputRuntime` が sequence ごとの token history から 16 行を gather する。
 1 token あたり 16 行 = 2,560 要素である。
 
-PLE の外部入力は、テーブルを登録した GPU の executor が行番号バッファを確保できると、ホスト側で n-gram ハッシュ行番号だけを
+PLE の外部入力は、テーブルを登録した GPU（ポータブル登録成功時は同一プロセス内の全 GPU ランク）の executor が行番号バッファを確保できると、初期化時にデバイスごとのマップ済みポインタを解決し（`PleTable::resolve_gpu_gather_view`）、ホスト側で n-gram ハッシュ行番号だけを
 double-buffered pinned mapped 領域（`Executor::external_input_row_ids_staging`、2 スロット、`shutdown` で解放）へ
-書き込み、`launch_ple_gather`（`src/shelf/kernels/fused/ple_gather.hip`）がピン留めホスト RAM 上の PLE テーブルを
-PCIe 経由で直接読み出して `Executor::input_hidden` へ BF16 復号する（`Ngram4` / `Ngram5` / `mixed` / `FP8 E4M3` 全対応、
-CPU gather とビット一致、HIP Graph キャプチャ互換）。Graph は形状・入力経路・スロットごとに再利用する。PLE 付きバッチは非同期解放時も完了イベントを待ってから staging の再利用を許す。CPU プリフェッチは CPU 経路を選んだ executor で有効になる。
+書き込み、`PleTable::launch_gpu_gather_with_view` がストリームのデバイスを確認して `launch_ple_gather` を起動する。カーネルはピン留めホスト RAM 上の単一共有 PLE テーブルを
+PCIe 経由で直接読み出して各ランクの `Executor::input_hidden` へ BF16 復号する（`Ngram4` / `Ngram5` / `mixed` / `FP8 E4M3` 全対応、
+CPU gather とビット一致、HIP Graph キャプチャ互換、ホスト RAM 複製なし）。Graph は形状・入力経路・スロットごとに再利用する。PLE 付きバッチは非同期解放時も完了イベントを待ってから staging の再利用を許す。CPU プリフェッチは CPU 経路を選んだ executor で有効になる。
+
+大容量の PLE は重みと同時にプリフェッチしない。4 ビットの行データと行スケールから見積もった容量が 12 GiB 以上なら、共有ロード時にテーブルを取得する。ページ固定を使う場合、大容量テーブルのロード前に重みファイルのページキャッシュを退避する。8 GiB 以上の N-gram テーブルは最大 4 ワーカーでコピーし、各 head のコピー後に読み取り元のファイルマッピングとページキャッシュを解放する。
 
 CPU フォールバック時（`SHELF_PLE_GPU_GATHER=0`・低 RAM・`--ple-hot-cache-gib > 0`・ピン留め登録失敗時）や
 明示的に `ExecuteBatchOptions::prepared_external_input` が渡された場合は、従来どおり gather 結果を

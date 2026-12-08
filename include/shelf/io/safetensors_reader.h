@@ -66,6 +66,7 @@ class SafetensorsReader {
       Status populate_missing_pages() const;
       Status advise_willneed() const;
       Status advise_random() const;
+      Status advise_dontneed() const;
       Status lock_pages() const;
       Result<std::size_t> resident_pages() const;
 

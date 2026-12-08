@@ -6,14 +6,17 @@ namespace weight_load_test {
 
 void test_hc_load_policy(gpu::GpuArena& arena, hipStream_t stream) {
     const auto dir = make_case_dir("hc_load_policy");
-    const std::string fp = "down.weight", bf = "up.weight", tail = "tail.weight";
+    const std::string fp = "down.weight", bf = "up.weight", up320 = "up320.weight", tail = "tail.weight";
     constexpr uint32_t k = 128;
-    std::vector<uint8_t> fp_data(2u * k * 2u), bf_data(fp_data.size());
+    constexpr uint32_t k320 = 320;
+    std::vector<uint8_t> fp_data(2u * k * 2u), bf_data(fp_data.size()), up320_data(2u * k320 * 2u);
     const uint16_t fp_max = 0x57f0u, bf_max = shelf::f32_to_bf16_rne(127.0f);
     std::memcpy(fp_data.data(), &fp_max, 2);
     std::memcpy(bf_data.data(), &bf_max, 2);
+    std::memcpy(up320_data.data(), &bf_max, 2);
     std::vector<Planned> tensors = {
         {fp, io::SType::F16, {2, k}, fp_data}, {bf, io::SType::BF16, {2, k}, bf_data},
+        {up320, io::SType::BF16, {2, k320}, up320_data},
         {tail, io::SType::BF16, {1, 33}, std::vector<uint8_t>(66)},
         {"native.int8_w32", io::SType::I8, {1, 32}, std::vector<uint8_t>(32, 42)},
         {"native.int8_w32_scales", io::SType::F16, {1, 1}, {0, 0x40}}};
@@ -21,7 +24,7 @@ void test_hc_load_policy(gpu::GpuArena& arena, hipStream_t stream) {
     write_index(dir.string(), "model.safetensors", tensors);
     write_text((dir / "config.json").string(), "{}");
     auto source = quantization::bundle::synthesize_hf_quantized_source(
-        dir.string(), {fp, bf, tail, "native.weight"}, false);
+        dir.string(), {fp, bf, up320, tail, "native.weight"}, false);
     check(source.ok(), "mixed HC source");
     if (!source.ok()) return;
     auto reader = quantization::bundle::QuantizedModelReader::open_hf_source(source.release(), false);
@@ -33,32 +36,37 @@ void test_hc_load_policy(gpu::GpuArena& arena, hipStream_t stream) {
     unsetenv("SHELF_HC_KEEP_FP16");
     auto load = [&](const std::string& name, bool body, bool quantized, bool w8a8) {
         weights::MatrixWeight w;
+        weights::WeightLoadOptions options;
+        options.quantize_int8_w32 = true;
         auto st = qwen4::load_qwen4_hc_matrix(reader.value(), name, body, arena, stream,
-                                              {}, w, "test");
+                                              options, w, "test");
         check(st.ok(), "load HC " + name);
         if (!st.ok()) return;
         check((w.encoding == weights::MatrixEncoding::Int8W32) == quantized &&
                   qwen_backbone::make_weight_slot(w).prefill_w8a8 == w8a8, "HC policy " + name);
         if (!quantized || w.encoding != weights::MatrixEncoding::Int8W32) return;
         if (name == "native.weight") {
-            check(d2h(w.codes.data<void>(), 32) == tensors[3].bytes &&
-                      d2h(w.scales.data<void>(), 2) == tensors[4].bytes, "HC native unchanged");
+            check(d2h(w.codes.data<void>(), 32) == tensors[4].bytes &&
+                      d2h(w.scales.data<void>(), 2) == tensors[5].bytes, "HC native unchanged");
         } else {
-            std::vector<uint8_t> expected(2u * k, 0u);
+            const uint32_t cur_k = name == up320 ? k320 : k;
+            std::vector<uint8_t> expected(2u * cur_k, 0u);
             expected[0] = 127;
             check(d2h(w.codes.data<void>(), expected.size()) == expected, "HC codes " + name);
-            std::vector<uint8_t> scales(2u * k / 32u * 2u);
+            std::vector<uint8_t> scales(2u * cur_k / 32u * 2u);
             for (std::size_t i = 1; i < scales.size(); i += 2) scales[i] = 0x3c;
             check(d2h(w.scales.data<void>(), scales.size()) == scales, "HC scales " + name);
         }
     };
     load(fp, true, true, true);
     load(bf, true, true, true);
+    load(up320, true, true, true);
     load(tail, true, false, false);
     load("native.weight", true, true, true);
     load(bf, false, false, false);
     setenv("SHELF_HC_KEEP_FP16", "1", 1);
     load(fp, true, false, false);
+    load(up320, true, false, false);
     load("native.weight", true, true, false);
     if (had_previous) setenv("SHELF_HC_KEEP_FP16", saved.c_str(), 1);
     else unsetenv("SHELF_HC_KEEP_FP16");

@@ -429,6 +429,7 @@ void prefetch_ple_table(const std::string& model_dir) {
     if (!config_result.ok()) return;
     auto geometry = qwen4::make_qwen4_ple_geometry(config_result.value());
     if (!geometry.ok()) return;
+    if (qwen_backbone::defer_ple_prefetch(geometry.value())) return;
     auto table = PleTable::load_shared(model_dir, geometry.value());
     if (!table.ok()) return;
     std::lock_guard<std::mutex> lock(prefetched_ple_mutex);

@@ -61,11 +61,12 @@ inline Status load_qwen4_hc_matrix(const quantization::bundle::QuantizedModelRea
                                    gpu::GpuArena& arena, hipStream_t stream,
                                    const weights::WeightLoadOptions& options,
                                    weights::MatrixWeight& out, const char* who) {
-    if (!is_main_model || qwen4_hc_keep_fp16()) {
-        return load_qwen4_matrix(reader, name, arena, stream, options, out, who);
-    }
     weights::WeightLoadOptions hc_opts = options;
-    hc_opts.quantize_int8_w32 = true;
+    hc_opts.quantize_int8_w32 = is_main_model && !qwen4_hc_keep_fp16();
+    if (!hc_opts.quantize_int8_w32) {
+        return load_qwen4_matrix(reader, name, arena, stream, hc_opts, out, who);
+    }
+    hc_opts.allow_int8_w32_k32 = true;
     Status st = load_qwen4_matrix(reader, name, arena, stream, hc_opts, out, who);
     if (st.ok()) out.prefill_w8a8 = out.encoding == weights::MatrixEncoding::Int8W32;
     return st;

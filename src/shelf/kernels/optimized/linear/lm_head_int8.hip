@@ -347,11 +347,94 @@ __global__ __launch_bounds__(256) void quantize_bf16_to_int8_w32_kernel(
 }
 
 template <uint32_t kRows, bool kExact, bool kOutBf16>
+__global__ __launch_bounds__(256) void linear_int8_w32_wide_k_kernel(
+    const bf16_t* __restrict__ hidden, uint32_t hidden_row_stride,
+    const uint8_t* __restrict__ codes, const fp16_t* __restrict__ scales,
+    void* __restrict__ output, uint32_t output_row_stride,
+    uint32_t rows, uint32_t out_features, uint32_t k) {
+    const uint32_t out_row = blockIdx.x;
+    if (out_row >= out_features) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t grp_id = tid >> 1u;
+    const uint32_t half_in_grp = tid & 1u;
+    const uint32_t k_groups = k >> 5u;
+    const uint8_t* __restrict__ code_row = codes + static_cast<std::size_t>(out_row) * k;
+    const fp16_t* __restrict__ scale_row = scales + static_cast<std::size_t>(out_row) * k_groups;
+
+    float acc[kRows];
+#pragma unroll
+    for (uint32_t r = 0u; r < kRows; ++r) acc[r] = 0.0f;
+
+    for (uint32_t g = grp_id; g < k_groups; g += 128u) {
+        const uint32_t k_off = (g << 5u) + (half_in_grp << 4u);
+        const uint4 wv = *reinterpret_cast<const uint4*>(code_row + k_off);
+        const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+        const float scale = fp16_value(scale_row + g);
+#pragma unroll
+        for (uint32_t r = 0u; r < kRows; ++r) {
+            if (kExact || r < rows) {
+                const bf16_t* hp =
+                    hidden + static_cast<std::size_t>(r) * hidden_row_stride + k_off;
+                const uint4 x0 = *reinterpret_cast<const uint4*>(hp);
+                const uint4 x1 = *reinterpret_cast<const uint4*>(hp + 8u);
+                const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+                float dot = 0.0f;
+#pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const uint32_t cw = ww[p];
+                    const float w0 = static_cast<float>(static_cast<int8_t>(cw & 0xFFu));
+                    const float w1 = static_cast<float>(static_cast<int8_t>((cw >> 8u) & 0xFFu));
+                    const float w2 = static_cast<float>(static_cast<int8_t>((cw >> 16u) & 0xFFu));
+                    const float w3 = static_cast<float>(static_cast<int8_t>((cw >> 24u) & 0xFFu));
+                    const uint32_t xa = xw[2u * p];
+                    const uint32_t xb = xw[2u * p + 1u];
+                    dot = __fmaf_rn(w0, __uint_as_float((xa & 0xFFFFu) << 16u), dot);
+                    dot = __fmaf_rn(w1, __uint_as_float(xa & 0xFFFF0000u), dot);
+                    dot = __fmaf_rn(w2, __uint_as_float((xb & 0xFFFFu) << 16u), dot);
+                    dot = __fmaf_rn(w3, __uint_as_float(xb & 0xFFFF0000u), dot);
+                }
+                acc[r] = __fmaf_rn(dot, scale, acc[r]);
+            }
+        }
+    }
+
+    __shared__ float s_red[8u * kRows];
+#pragma unroll
+    for (uint32_t r = 0u; r < kRows; ++r) {
+        if (kExact || r < rows) {
+            const float ws = warp_sum(acc[r]);
+            if (lane == 0u) s_red[wave * kRows + r] = ws;
+        }
+    }
+    __syncthreads();
+    if (tid < kRows && (kExact || tid < rows)) {
+        float sum = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) sum += s_red[w * kRows + tid];
+        store_int8_w32_out<kOutBf16>(
+            output, static_cast<std::size_t>(tid) * output_row_stride + out_row, sum);
+    }
+}
+
+template <uint32_t kRows, bool kExact, bool kOutBf16>
 inline hipError_t launch_lm_head_rows(
     const bf16_t* hidden, uint32_t hidden_row_stride,
     const uint8_t* weight_codes, const fp16_t* weight_scales,
     void* logits, uint32_t logits_row_stride,
     uint32_t rows, uint32_t vocab, uint32_t k, hipStream_t stream) {
+    const bool wide_k_ok =
+        vocab <= 1024u && k >= 1024u && (k % kChunk) == 0u &&
+        (reinterpret_cast<uintptr_t>(hidden) & 15u) == 0u &&
+        (hidden_row_stride & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(weight_codes) & 15u) == 0u;
+    if (wide_k_ok) {
+        linear_int8_w32_wide_k_kernel<kRows, kExact, kOutBf16><<<vocab, 256u, 0, stream>>>(
+            hidden, hidden_row_stride, weight_codes, weight_scales, logits,
+            logits_row_stride, rows, vocab, k);
+        return hipGetLastError();
+    }
     const uint32_t grid = (vocab + kWarps - 1u) / kWarps;
     if ((k % kChunk) == 0u) {
         lm_head_int8_w32_kernel<kRows, kExact, kOutBf16><<<grid, kThreads, 0, stream>>>(
@@ -385,7 +468,10 @@ inline hipError_t launch_linear_int8_w32_impl(
     const uint8_t* weight_codes, const fp16_t* weight_scales,
     void* output, uint32_t output_row_stride,
     uint32_t rows, uint32_t out_features, uint32_t k, hipStream_t stream) {
-    if (rows >= kWmmaMinRows && (k % kWmmaKc) == 0u)
+    const uint64_t wmma_blocks =
+        static_cast<uint64_t>((out_features + kWmmaBlockVocab - 1u) / kWmmaBlockVocab) *
+        static_cast<uint64_t>((rows + kWmmaVocabTile - 1u) / kWmmaVocabTile);
+    if (rows >= kWmmaMinRows && (k % kWmmaKc) == 0u && wmma_blocks >= 32ull)
         return launch_lm_head_wmma<kOutBf16>(hidden, hidden_row_stride, weight_codes, weight_scales,
                                              output, output_row_stride, rows, out_features, k, stream);
     const std::size_t out_elem_bytes = kOutBf16 ? sizeof(bf16_t) : sizeof(float);

@@ -292,7 +292,8 @@ Result<MatrixWeight> load_quantized_view(
         }
         auto st = expect_bytes(name + " data", v.data, m * k * 2);
         if (!st.ok()) return st;
-        if (options.quantize_int8_w32 && (k % 128u) == 0u) {
+        const std::uint64_t k_align = options.allow_int8_w32_k32 ? kInt8W32Block : 128u;
+        if (options.quantize_int8_w32 && (k % k_align) == 0u) {
             const std::uint64_t blocks = k / kInt8W32Block;
             std::vector<std::uint8_t> codes(static_cast<std::size_t>(m * k));
             std::vector<shelf::fp16_t> scales(static_cast<std::size_t>(m * blocks));

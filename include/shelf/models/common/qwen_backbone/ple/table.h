@@ -24,6 +24,7 @@ namespace qwen_backbone {
 std::optional<std::uint64_t> parse_mem_available_bytes(std::string_view meminfo) noexcept;
 bool should_prefault_ple_table(std::uint64_t table_bytes,
                                std::uint64_t mem_available_bytes) noexcept;
+bool defer_ple_prefetch(const PleGeometry& geometry) noexcept;
 bool ple_prefault_enabled() noexcept;
 bool ple_gpu_gather_enabled() noexcept;
 
@@ -58,7 +59,25 @@ public:
     [[nodiscard]] std::size_t cached_blocks() const noexcept;
     [[nodiscard]] bool prefaulted() const noexcept { return prefaulted_; }
     [[nodiscard]] bool gpu_gather_ready() const noexcept { return gather_device_ >= 0; }
+    [[nodiscard]] bool gpu_gather_portable() const noexcept { return gather_portable_; }
     [[nodiscard]] int gather_device() const noexcept { return gather_device_; }
+    [[nodiscard]] bool gpu_gather_ready_for_device(int device) const noexcept {
+        return gather_device_ >= 0 && device >= 0 &&
+               (device == gather_device_ || gather_portable_);
+    }
+    struct GpuGatherDeviceView {
+        const PleTable* table = nullptr;
+        const void* ngram_heads = nullptr;
+        const std::uint8_t* fp8_table = nullptr;
+        const std::uint16_t* fp8_head_bias_f16 = nullptr;
+        int device = -1;
+    };
+    Result<GpuGatherDeviceView> resolve_gpu_gather_view(int device) const;
+    Status launch_gpu_gather_with_view(const GpuGatherDeviceView& view,
+                                       const std::uint64_t* row_ids_device,
+                                       bf16_t* output_device,
+                                       std::uint32_t num_tokens,
+                                       hipStream_t stream) const;
     [[nodiscard]] std::uint32_t history_tokens() const noexcept { return ngram_size_ - 1u; }
     [[nodiscard]] std::uint32_t head_count() const noexcept {
         return static_cast<std::uint32_t>(head_offsets_.size());
@@ -118,8 +137,10 @@ private:
         void* host = nullptr;
         void* device = nullptr;
         std::size_t bytes = 0u;
+        int owner_device = -1;
         bool registered = false;
         bool hip_malloc = false;
+        bool portable = false;
         PinnedHostMapping() = default;
         ~PinnedHostMapping() noexcept;
         PinnedHostMapping(PinnedHostMapping&& other) noexcept;
@@ -128,7 +149,16 @@ private:
         PinnedHostMapping& operator=(const PinnedHostMapping&) = delete;
         bool allocate(std::size_t payload) noexcept;
         bool register_mapped() noexcept;
+        [[nodiscard]] void* current_device_pointer() const noexcept;
         void release() noexcept;
+    };
+    struct DeviceViewEntry {
+        GpuGatherDeviceView view;
+        PinnedHostMapping owned_heads;
+    };
+    struct DeviceViewCache {
+        std::mutex mutex;
+        std::unordered_map<int, DeviceViewEntry> entries;
     };
     struct NgramHead {
         std::unique_ptr<io::SafetensorsReader> reader;
@@ -153,6 +183,7 @@ private:
         std::mutex mutex;
         PinnedHostMapping pinned_table;
         PinnedHostMapping pinned_heads;
+        std::vector<std::size_t> head_offsets_bytes;
         bool all_heads_4bit = false;
     };
     std::shared_ptr<NgramState> ngram_;
@@ -183,7 +214,9 @@ private:
     std::int32_t eos_token_id_ = 0;
     std::uint64_t payload_bytes_ = 0;
     bool prefaulted_ = false;
+    bool gather_portable_ = false;
     int gather_device_ = -1;
+    std::shared_ptr<DeviceViewCache> device_views_;
 
     std::vector<Shard> shards_;
     PinnedHostMapping fp8_mapping_;

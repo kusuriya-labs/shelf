@@ -17,6 +17,7 @@
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/core/gpu/cleanup.h>
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/types.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
@@ -1218,6 +1219,10 @@ Result<PendingBatch> submit_co_batch(
     const uint32_t dispatch_count =
         static_cast<uint32_t>(program->dispatches.size());
 
+    if (executor.execution_status.dim(0) > 1u) {
+        ctx.hc_work = reinterpret_cast<::shelf::kernel::HyperReadWorkState*>(status_ptr + 1);
+        ctx.hc_stream = stream;
+    }
     ctx.sampled_ids_only = batch.sampled_ids_only;
     if (capture_count > 0u) {
         ctx.prefix_capture_phase1_device_requests =
@@ -3773,11 +3778,16 @@ Result<Executor> create_executor_from_plan(
         ex.host_model_state = ms;
     }
 
-    st = allocate_contiguous_tensor<uint32_t>(arena, {1}, ex.execution_status);
+    const bool has_hc = std::any_of(plan.host_weight_slots.begin(), plan.host_weight_slots.end(),
+        [](const auto& slot) { return slot.prefill_w8a8; });
+    constexpr std::size_t hc_words = sizeof(::shelf::kernel::HyperReadWorkState) / sizeof(uint32_t);
+    const std::size_t status_words = 1u + (has_hc ? hc_words : 0u);
+    st = allocate_contiguous_tensor<uint32_t>(arena, {status_words}, ex.execution_status);
     if (!st.ok()) return st;
     {
-        uint32_t zero = 0;
-        hipError_t ce = hipMemcpy(ex.execution_status.data<uint32_t>(), &zero, sizeof(uint32_t), hipMemcpyHostToDevice);
+        uint32_t zeros[1u + hc_words]{};
+        hipError_t ce = hipMemcpy(ex.execution_status.data<uint32_t>(), zeros,
+                                  status_words * sizeof(uint32_t), hipMemcpyHostToDevice);
         if (ce != hipSuccess) {
             return Status::hip_error("hipMemcpy execution_status init", hipGetErrorString(ce), __FILE__, __LINE__);
         }
@@ -4137,9 +4147,11 @@ Result<Executor> create_executor_from_plan(
         const std::size_t row_id_bytes =
             2u * static_cast<std::size_t>(Npad) * ex.external_input_row_id_stride *
             sizeof(uint64_t);
+        auto device = gpu::ScopedDevice::create(ex.input_hidden.physical_device());
+        if (!device.ok()) return device.status();
         void* row_ids_host = nullptr;
         void* row_ids_dev = nullptr;
-        hipError_t alloc_err = hipHostMalloc(
+        const hipError_t alloc_err = hipHostMalloc(
             &row_ids_host, row_id_bytes, hipHostMallocMapped | hipHostMallocCoherent);
         if (alloc_err == hipSuccess && row_ids_host != nullptr) {
             const hipError_t ptr_err =
@@ -4348,12 +4360,12 @@ Status release_pending_batch_async(
             poison_if_current(pending.commits[i].sequence, pending.commits[i].handle);
         }
     };
-    if (executor.external_input_preparer) {
+    if (executor.external_input_preparer || executor.execution_status.dim(0) > 1u) {
         const hipError_t sync = hipEventSynchronize(pending.done);
         if (sync != hipSuccess) {
             poison_pending();
             executor.active_submission_id = 0u;
-            return Status::hip_error("wait for external input staging", hipGetErrorString(sync),
+            return Status::hip_error("wait for executor workspace", hipGetErrorString(sync),
                                      __FILE__, __LINE__);
         }
     }

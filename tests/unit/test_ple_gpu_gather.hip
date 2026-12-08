@@ -514,6 +514,108 @@ int main() {
         unsetenv("SHELF_PLE_HOT_CACHE_GIB");
     }
 
+    {
+        int dev_count = 0;
+        if (hipGetDeviceCount(&dev_count) == hipSuccess && dev_count >= 1) {
+            shelf::qwen4::Qwen4TextConfig cfg;
+            cfg.vocab_size = 128u;
+            cfg.ple.layer_ids = {2u};
+            cfg.ple.embed_dim = 2560u;
+            cfg.ple.head_dim = 160u;
+            cfg.ple.ngram_size = 3u;
+            cfg.ple.heads_per_ngram = 8u;
+            cfg.ple.ngram_vocab_size_base = 2u;
+            cfg.ple.eos_token_id = 42;
+            auto geom = shelf::qwen4::make_qwen4_ple_geometry(cfg).value();
+            const fs::path dir = root / "ngram4_160_multi";
+            std::vector<std::size_t> sizes;
+            for (auto s : geom.head_vocab_sizes) sizes.push_back(static_cast<std::size_t>(s));
+            write_ngram_fixture(dir, sizes, 160u, "ngram4");
+
+            check(hipSetDevice(0) == hipSuccess, "set dev 0");
+            const int regs_before = registrations;
+            auto loaded = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+            check(loaded.ok(), "load ngram4_160_multi");
+            if (loaded.ok()) {
+                const auto& table = loaded.value();
+                check(table.gpu_gather_ready(), "multi-gpu table ready");
+                check(table.gpu_gather_portable(), "multi-gpu table portable");
+                check(registrations - regs_before == 1, "single pinned host registration shared across gpus");
+                const std::vector<std::int32_t> prefix = {3, 17};
+                const std::vector<std::int32_t> tokens = {-1, 0, 42, 1, 2, 7, 19, 99};
+                const auto cpu_res = table.gather_bf16_batch(prefix, tokens);
+                check(cpu_res.ok(), "multi-gpu cpu ref");
+                const std::size_t n = tokens.size();
+                const std::size_t hc = table.head_count();
+                const std::size_t rw = table.row_width();
+                const std::size_t elems = n * hc * rw;
+                for (int d = 0; d < dev_count && cpu_res.ok(); ++d) {
+                    check(table.gpu_gather_ready_for_device(d), "gpu_gather_ready_for_device");
+                    auto view = table.resolve_gpu_gather_view(d);
+                    check(view.ok(), "resolve_gpu_gather_view");
+                    if (!view.ok()) continue;
+                    check(hipSetDevice(d) == hipSuccess, "set rank dev");
+                    hipStream_t rstream = nullptr;
+                    check(hipStreamCreate(&rstream) == hipSuccess, "rank stream");
+                    void* r_host = nullptr;
+                    void* r_dev = nullptr;
+                    shelf::bf16_t* d_out = nullptr;
+                    check(hipHostMalloc(&r_host, n * hc * sizeof(std::uint64_t),
+                                        hipHostMallocMapped | hipHostMallocCoherent |
+                                            hipHostMallocPortable) == hipSuccess,
+                          "rank row_ids malloc");
+                    check(hipHostGetDevicePointer(&r_dev, r_host, 0) == hipSuccess,
+                          "rank row_ids dev ptr");
+                    check(hipMalloc(&d_out, elems * sizeof(shelf::bf16_t)) == hipSuccess,
+                          "rank d_out malloc");
+                    if (r_host != nullptr && r_dev != nullptr && d_out != nullptr &&
+                        rstream != nullptr) {
+                        check(table.fill_row_ids_into(
+                                  prefix, tokens,
+                                  {static_cast<std::uint64_t*>(r_host), n * hc})
+                                  .ok(),
+                              "rank fill_row_ids");
+                        if (d != 0) {
+                            const auto wrong_view = table.resolve_gpu_gather_view(0);
+                            check(wrong_view.ok() && !table.launch_gpu_gather_with_view(
+                                      wrong_view.value(), static_cast<const std::uint64_t*>(r_dev),
+                                      d_out, static_cast<std::uint32_t>(n), rstream).ok(),
+                                  "reject view for another rank");
+                        }
+                        hipGraph_t g = nullptr;
+                        hipGraphExec_t ge = nullptr;
+                        check(hipStreamBeginCapture(rstream, hipStreamCaptureModeGlobal) == hipSuccess,
+                              "rank graph begin");
+                        check(table.launch_gpu_gather_with_view(
+                                  view.value(), static_cast<const std::uint64_t*>(r_dev),
+                                  d_out, static_cast<std::uint32_t>(n), rstream)
+                                  .ok(),
+                              "rank launch_gpu_gather_with_view");
+                        check(hipStreamEndCapture(rstream, &g) == hipSuccess, "rank graph end");
+                        check(hipGraphInstantiate(&ge, g, nullptr, nullptr, 0) == hipSuccess,
+                              "rank graph inst");
+                        check(hipGraphLaunch(ge, rstream) == hipSuccess, "rank graph launch");
+                        check(hipStreamSynchronize(rstream) == hipSuccess, "rank sync");
+                        std::vector<shelf::bf16_t> got(elems);
+                        check(hipMemcpy(got.data(), d_out, elems * sizeof(shelf::bf16_t),
+                                        hipMemcpyDeviceToHost) == hipSuccess,
+                              "rank d2h");
+                        check(std::memcmp(got.data(), cpu_res.value().data(),
+                                          elems * sizeof(shelf::bf16_t)) == 0,
+                              "rank ple gather bit-exact");
+                        if (ge != nullptr) (void)hipGraphExecDestroy(ge);
+                        if (g != nullptr) (void)hipGraphDestroy(g);
+                    }
+                    if (d_out != nullptr) (void)hipFree(d_out);
+                    if (r_host != nullptr) (void)hipHostFree(r_host);
+                    if (rstream != nullptr) (void)hipStreamDestroy(rstream);
+                }
+
+            }
+        }
+    }
+
+    check(hipSetDevice(0) == hipSuccess, "restore dev 0");
     check(registrations == 0, "all host mappings unregistered");
     (void)hipStreamDestroy(stream);
     std::fprintf(stderr, g_failures == 0 ? "PASS\n" : "FAILURES=%d\n", g_failures);

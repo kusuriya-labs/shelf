@@ -40,4 +40,19 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Result<OptimizedLaunchResult> try_launch_rmsnorm_linear_int8_w32_w8a8(
+    const ::shelf::runtime::Program& program,
+    std::size_t dispatch_index,
+    std::size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+Result<OptimizedLaunchResult> try_launch_hyper_read_fused(
+    const ::shelf::runtime::Program& program,
+    std::size_t dispatch_index,
+    std::size_t dispatch_end,
+    HostExecutionContext& ctx,
+    hipStream_t stream,
+    bool starts_with_rmsnorm);
+
 }  // namespace shelf::execution

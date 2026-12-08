@@ -3349,6 +3349,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
             return try_launch_linear_bf16(program, b, ctx, stream);
         }
         case KernelId::LINEAR_INT8_W32: {
+            auto hc_read = try_launch_hyper_read_fused(
+                program, dispatch_index, dispatch_end, ctx, stream, false);
+            if (!hc_read.ok() || hc_read.value().kind == OptimizedLaunchKind::Launched)
+                return hc_read;
             auto up_mix = try_launch_linear_hyper_up_mix(
                 program, dispatch_index, dispatch_end, ctx, stream);
             if (!up_mix.ok() || up_mix.value().kind == OptimizedLaunchKind::Launched)
@@ -3366,6 +3370,14 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 auto fused = ctx.custom_layer_dispatch(program, dispatch_index, dispatch_end, ctx, stream);
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
             }
+            auto hc_read = try_launch_hyper_read_fused(
+                program, dispatch_index, dispatch_end, ctx, stream, true);
+            if (!hc_read.ok() || hc_read.value().kind == OptimizedLaunchKind::Launched)
+                return hc_read;
+            auto hc_pf = try_launch_rmsnorm_linear_int8_w32_w8a8(
+                program, dispatch_index, dispatch_end, ctx, stream);
+            if (!hc_pf.ok() || hc_pf.value().kind == OptimizedLaunchKind::Launched)
+                return hc_pf;
             auto fp8 = try_launch_fp8_norm_quantize(program, dispatch_index, dispatch_end, ctx, stream);
             if (!fp8.ok() || fp8.value().kind == OptimizedLaunchKind::Launched) return fp8;
             auto gdn_mxfp4 = try_launch_mxfp4_gdn_gated_quantize(

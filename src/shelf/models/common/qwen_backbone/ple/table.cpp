@@ -1,5 +1,6 @@
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/core/gpu/cleanup.h>
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/runtime_tuning.h>
 #include <shelf/kernels/fused/ple_gather.h>
 
@@ -103,14 +104,19 @@ bool can_prefault(std::uint64_t bytes) noexcept {
     return available && should_prefault_ple_table(bytes, *available);
 }
 
-bool allocate_mapped_small(std::size_t bytes, void*& host_out, void*& device_out) noexcept {
+bool allocate_mapped_small(std::size_t bytes, void*& host_out, void*& device_out,
+                           bool& portable_out) noexcept {
     host_out = nullptr;
     device_out = nullptr;
+    portable_out = false;
     if (bytes == 0u) return false;
     hipError_t err = hipHostMalloc(
         &host_out, bytes, hipHostMallocMapped | hipHostMallocPortable);
-    if (err != hipSuccess) {
+    if (err == hipSuccess && host_out != nullptr) {
+        portable_out = true;
+    } else {
         (void)hipGetLastError();
+        host_out = nullptr;
         err = hipHostMalloc(&host_out, bytes, hipHostMallocMapped);
         if (err != hipSuccess || host_out == nullptr) {
             (void)hipGetLastError();
@@ -124,6 +130,7 @@ bool allocate_mapped_small(std::size_t bytes, void*& host_out, void*& device_out
         shelf::gpu::discard_cleanup_result(hipHostFree(host_out));
         host_out = nullptr;
         device_out = nullptr;
+        portable_out = false;
         return false;
     }
     return true;
@@ -147,6 +154,12 @@ void drop_file_page_cache(const std::string& path, off_t offset = 0, off_t lengt
     ::close(fd);
 }
 
+}
+
+bool defer_ple_prefetch(const PleGeometry& geometry) noexcept {
+    constexpr std::uint64_t threshold = 12ull << 30;
+    const std::uint64_t row_bytes = (static_cast<std::uint64_t>(geometry.row_width) + 1u) / 2u + 2u;
+    return geometry.padded_rows >= (threshold + row_bytes - 1u) / row_bytes;
 }
 
 std::optional<std::uint64_t> parse_mem_available_bytes(
@@ -204,33 +217,21 @@ PleTable::PinnedHostMapping::~PinnedHostMapping() noexcept {
     release();
 }
 
-PleTable::PinnedHostMapping::PinnedHostMapping(PinnedHostMapping&& other) noexcept
-    : host(other.host),
-      device(other.device),
-      bytes(other.bytes),
-      registered(other.registered),
-      hip_malloc(other.hip_malloc) {
-    other.host = nullptr;
-    other.device = nullptr;
-    other.bytes = 0u;
-    other.registered = false;
-    other.hip_malloc = false;
+PleTable::PinnedHostMapping::PinnedHostMapping(PinnedHostMapping&& other) noexcept {
+    *this = std::move(other);
 }
 
 PleTable::PinnedHostMapping& PleTable::PinnedHostMapping::operator=(
     PinnedHostMapping&& other) noexcept {
     if (this != &other) {
-        release();
-        host = other.host;
-        device = other.device;
-        bytes = other.bytes;
-        registered = other.registered;
-        hip_malloc = other.hip_malloc;
-        other.host = nullptr;
-        other.device = nullptr;
-        other.bytes = 0u;
-        other.registered = false;
-        other.hip_malloc = false;
+        std::swap(host, other.host);
+        std::swap(device, other.device);
+        std::swap(bytes, other.bytes);
+        std::swap(owner_device, other.owner_device);
+        std::swap(registered, other.registered);
+        std::swap(hip_malloc, other.hip_malloc);
+        std::swap(portable, other.portable);
+        other.release();
     }
     return *this;
 }
@@ -254,10 +255,15 @@ bool PleTable::PinnedHostMapping::allocate(std::size_t payload) noexcept {
 
 bool PleTable::PinnedHostMapping::register_mapped() noexcept {
     device = nullptr;
+    portable = false;
     if (host == nullptr || bytes == 0u) return false;
+    owner_device = current_hip_device();
+    if (owner_device < 0) return false;
     hipError_t err = hipHostRegister(
         host, bytes, hipHostRegisterMapped | hipHostRegisterPortable);
-    if (err != hipSuccess) {
+    if (err == hipSuccess) {
+        portable = true;
+    } else {
         (void)hipGetLastError();
         err = hipHostRegister(host, bytes, hipHostRegisterMapped);
         if (err != hipSuccess) {
@@ -271,12 +277,29 @@ bool PleTable::PinnedHostMapping::register_mapped() noexcept {
         (void)hipGetLastError();
         if (hipHostUnregister(host) == hipSuccess) registered = false;
         device = nullptr;
+        portable = false;
         return false;
     }
     return true;
 }
 
+void* PleTable::PinnedHostMapping::current_device_pointer() const noexcept {
+    void* ptr = nullptr;
+    const hipError_t err = hipHostGetDevicePointer(&ptr, host, 0);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        ptr = nullptr;
+    }
+    return ptr;
+}
+
 void PleTable::PinnedHostMapping::release() noexcept {
+    if (host == nullptr) return;
+    std::optional<gpu::ScopedDevice> device_guard;
+    if ((registered || hip_malloc) && current_hip_device() != owner_device) {
+        auto guard = gpu::ScopedDevice::create(owner_device);
+        if (guard.ok()) device_guard.emplace(guard.release());
+    }
     if (hip_malloc) {
         if (host != nullptr) {
             shelf::gpu::discard_cleanup_result(hipHostFree(host));
@@ -299,6 +322,7 @@ void PleTable::PinnedHostMapping::release() noexcept {
     bytes = 0u;
     registered = false;
     hip_malloc = false;
+    portable = false;
 }
 
 void PleTable::FreeDeleter::operator()(void* p) const noexcept {
@@ -400,7 +424,8 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
         }
         PinnedHostMapping table_map;
         if (!overflow && table_map.allocate(total_packed_bytes)) {
-            const std::size_t worker_count = std::min<std::size_t>(16u, head_count);
+            const std::size_t max_workers = total_packed_bytes >= (8ULL << 30) ? 4u : 16u;
+            const std::size_t worker_count = std::min<std::size_t>(max_workers, head_count);
             auto* dst_base = static_cast<std::uint8_t*>(table_map.host);
             run_load_workers(worker_count, [&](std::size_t w) {
                 for (std::size_t h = w; h < head_count; h += worker_count) {
@@ -417,6 +442,10 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
                         src_codes += width;
                         src_scales += 2u;
                     }
+                    if (total_packed_bytes >= (8ULL << 30)) {
+                        (void)head.reader->advise_dontneed();
+                        drop_file_page_cache(shard_paths[h]);
+                    }
                 }
             });
 
@@ -426,12 +455,15 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
                     head_count * sizeof(shelf::kernel::PleGatherNgramHead);
                 void* desc_host = nullptr;
                 void* desc_dev = nullptr;
-                if (allocate_mapped_small(desc_bytes, desc_host, desc_dev)) {
+                bool desc_portable = false;
+                if (allocate_mapped_small(desc_bytes, desc_host, desc_dev, desc_portable)) {
                     PinnedHostMapping heads_map;
                     heads_map.host = desc_host;
                     heads_map.device = desc_dev;
                     heads_map.bytes = desc_bytes;
+                    heads_map.owner_device = device;
                     heads_map.hip_malloc = true;
+                    heads_map.portable = desc_portable;
 
                     auto* descs = static_cast<shelf::kernel::PleGatherNgramHead*>(desc_host);
                     const auto* dev_bytes = static_cast<const std::uint8_t*>(table_map.device);
@@ -461,9 +493,13 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
                     }
                     result.ngram_->pinned_table = std::move(table_map);
                     result.ngram_->pinned_heads = std::move(heads_map);
+                    result.ngram_->head_offsets_bytes = std::move(head_offsets_bytes);
                     result.ngram_->all_heads_4bit = all_4bit;
                     result.prefaulted_ = true;
+                    result.gather_portable_ =
+                        result.ngram_->pinned_table.portable && result.ngram_->pinned_heads.portable;
                     result.gather_device_ = device;
+                    result.device_views_ = std::make_shared<DeviceViewCache>();
                     return result;
                 }
             }
@@ -713,29 +749,35 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
     if (fp8_base != nullptr) {
         if (table.fp8_mapping_.register_mapped()) {
             bool bias_ok = true;
+            bool bias_portable = true;
             if (!table.head_bias_f16_.empty()) {
                 const std::size_t bias_bytes =
                     table.head_bias_f16_.size() * sizeof(std::uint16_t);
                 void* bh = nullptr;
                 void* bd = nullptr;
-                if (allocate_mapped_small(bias_bytes, bh, bd)) {
+                if (allocate_mapped_small(bias_bytes, bh, bd, bias_portable)) {
                     std::memcpy(bh, table.head_bias_f16_.data(), bias_bytes);
                     table.fp8_bias_mapping_.host = bh;
                     table.fp8_bias_mapping_.device = bd;
                     table.fp8_bias_mapping_.bytes = bias_bytes;
+                    table.fp8_bias_mapping_.owner_device = device;
                     table.fp8_bias_mapping_.hip_malloc = true;
+                    table.fp8_bias_mapping_.portable = bias_portable;
                 } else {
                     bias_ok = false;
                 }
             }
             if (bias_ok) {
+                table.gather_portable_ = table.fp8_mapping_.portable && bias_portable;
                 table.gather_device_ = device;
+                table.device_views_ = std::make_shared<DeviceViewCache>();
             } else {
                 const auto err = hipHostUnregister(table.fp8_mapping_.host);
                 if (err != hipSuccess)
                     return Status::hip_error("PLE hipHostUnregister", hipGetErrorString(err), __FILE__, __LINE__);
                 table.fp8_mapping_.device = nullptr;
                 table.fp8_mapping_.registered = false;
+                table.fp8_mapping_.portable = false;
             }
         }
     }
@@ -785,6 +827,19 @@ Result<std::shared_ptr<const PleTable>> PleTable::load_shared(
     std::lock_guard<std::mutex> lock(mutex);
     auto& entry = cache[model_dir];
     if (auto existing = entry.lock()) return existing;
+    if (defer_ple_prefetch(geometry) && ple_gpu_gather_enabled() && ple_prefault_enabled() &&
+        ple_hot_cache_bytes() == 0u) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(model_dir, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            const auto& path = it->path();
+            const auto name = path.filename().string();
+            if (name == "model.safetensors" ||
+                (name.starts_with("model-") && name.ends_with(".safetensors"))) {
+                if (it->is_regular_file(ec)) drop_file_page_cache(path.string());
+            }
+        }
+    }
     auto loaded = load(model_dir, geometry);
     if (!loaded.ok()) return loaded.status();
     auto table = std::make_shared<const PleTable>(loaded.release());
@@ -1059,12 +1114,120 @@ Status PleTable::fill_row_ids_into(const std::vector<std::int32_t>& prefix_tail,
     return Status::make_ok();
 }
 
-Status PleTable::launch_gpu_gather(const std::uint64_t* row_ids_device,
-                                   bf16_t* output_device,
-                                   std::uint32_t num_tokens,
-                                   hipStream_t stream) const {
+Result<PleTable::GpuGatherDeviceView> PleTable::resolve_gpu_gather_view(int device) const {
+    if (!gpu_gather_ready_for_device(device)) {
+        return Status::unsupported("PLE GPU gather is not enabled for device", __FILE__, __LINE__);
+    }
+    if (device == gather_device_) {
+        GpuGatherDeviceView view{};
+        view.table = this;
+        view.device = device;
+        if (format_ == TableFormat::Ngram) {
+            if (!ngram_ || ngram_->pinned_heads.device == nullptr) {
+                return Status::invalid_state("PLE ngram GPU descriptor missing", __FILE__, __LINE__);
+            }
+            view.ngram_heads = ngram_->pinned_heads.device;
+        } else if (format_ == TableFormat::Fp8E4M3) {
+            if (fp8_mapping_.device == nullptr) {
+                return Status::invalid_state("PLE FP8 GPU mapping missing", __FILE__, __LINE__);
+            }
+            view.fp8_table = static_cast<const std::uint8_t*>(fp8_mapping_.device);
+            view.fp8_head_bias_f16 = static_cast<const std::uint16_t*>(fp8_bias_mapping_.device);
+        } else {
+            return Status::unsupported("PLE GPU gather format is not supported", __FILE__, __LINE__);
+        }
+        return view;
+    }
+    if (!device_views_) {
+        return Status::invalid_state("PLE device view cache missing", __FILE__, __LINE__);
+    }
+    std::lock_guard<std::mutex> lock(device_views_->mutex);
+    auto found = device_views_->entries.find(device);
+    if (found != device_views_->entries.end()) return found->second.view;
+
+    auto guard = gpu::ScopedDevice::create(device);
+    if (!guard.ok()) return guard.status();
+    DeviceViewEntry entry;
+    entry.view.table = this;
+    entry.view.device = device;
+    if (format_ == TableFormat::Ngram) {
+        if (!ngram_ || ngram_->pinned_table.host == nullptr || ngram_->pinned_heads.host == nullptr) {
+            return Status::invalid_state("PLE ngram GPU descriptor missing", __FILE__, __LINE__);
+        }
+        void* dev_table = ngram_->pinned_table.current_device_pointer();
+        if (dev_table == nullptr) {
+            return Status::unsupported("PLE table device pointer unavailable for rank",
+                                       __FILE__, __LINE__);
+        }
+        if (dev_table == ngram_->pinned_table.device) {
+            void* dev_heads = ngram_->pinned_heads.current_device_pointer();
+            if (dev_heads == nullptr) {
+                return Status::unsupported("PLE descriptor device pointer unavailable for rank",
+                                           __FILE__, __LINE__);
+            }
+            entry.view.ngram_heads = dev_heads;
+        } else {
+            const std::size_t head_count = ngram_->heads.size();
+            const std::size_t desc_bytes = head_count * sizeof(shelf::kernel::PleGatherNgramHead);
+            void* dh = nullptr;
+            void* dd = nullptr;
+            bool dp = false;
+            const bool ok = allocate_mapped_small(desc_bytes, dh, dd, dp);
+            if (!ok) {
+                return Status::unsupported("PLE per-device descriptor allocation failed", __FILE__,
+                                           __LINE__);
+            }
+            std::memcpy(dh, ngram_->pinned_heads.host, desc_bytes);
+            auto* descs = static_cast<shelf::kernel::PleGatherNgramHead*>(dh);
+            const auto* dev_bytes = static_cast<const std::uint8_t*>(dev_table);
+            for (std::size_t h = 0u; h < head_count; ++h) {
+                descs[h].codes = dev_bytes + ngram_->head_offsets_bytes[h];
+            }
+            entry.owned_heads.host = dh;
+            entry.owned_heads.device = dd;
+            entry.owned_heads.bytes = desc_bytes;
+            entry.owned_heads.owner_device = device;
+            entry.owned_heads.hip_malloc = true;
+            entry.owned_heads.portable = dp;
+            entry.view.ngram_heads = dd;
+        }
+    } else if (format_ == TableFormat::Fp8E4M3) {
+        void* dev_table = fp8_mapping_.current_device_pointer();
+        if (dev_table == nullptr) {
+            return Status::unsupported("PLE FP8 device pointer unavailable for rank",
+                                       __FILE__, __LINE__);
+        }
+        entry.view.fp8_table = static_cast<const std::uint8_t*>(dev_table);
+        if (fp8_bias_mapping_.host != nullptr) {
+            void* dev_bias = fp8_bias_mapping_.current_device_pointer();
+            if (dev_bias == nullptr) {
+                return Status::unsupported("PLE FP8 bias device pointer unavailable for rank",
+                                           __FILE__, __LINE__);
+            }
+            entry.view.fp8_head_bias_f16 = static_cast<const std::uint16_t*>(dev_bias);
+        }
+    } else {
+        return Status::unsupported("PLE GPU gather format is not supported", __FILE__, __LINE__);
+    }
+    const GpuGatherDeviceView out = entry.view;
+    device_views_->entries.emplace(device, std::move(entry));
+    return out;
+}
+
+Status PleTable::launch_gpu_gather_with_view(const GpuGatherDeviceView& view,
+                                             const std::uint64_t* row_ids_device,
+                                             bf16_t* output_device,
+                                             std::uint32_t num_tokens,
+                                             hipStream_t stream) const {
     if (!gpu_gather_ready()) {
         return Status::unsupported("PLE GPU gather is not enabled", __FILE__, __LINE__);
+    }
+    int stream_device = -1;
+    const auto status = stream != nullptr ? hipStreamGetDevice(stream, &stream_device)
+                                          : hipGetDevice(&stream_device);
+    if (status != hipSuccess || view.table != this || view.device != stream_device) {
+        return Status::invalid_argument("PLE gather view does not match table or stream device",
+                                        __FILE__, __LINE__);
     }
     if (num_tokens == 0u) return Status::make_ok();
     if (row_ids_device == nullptr || output_device == nullptr) {
@@ -1078,21 +1241,19 @@ Status PleTable::launch_gpu_gather(const std::uint64_t* row_ids_device,
     args.row_width = row_width_;
     args.output_row_stride = head_count() * row_width_;
     if (format_ == TableFormat::Ngram) {
-        if (!ngram_ || ngram_->pinned_heads.device == nullptr) {
+        if (!ngram_ || view.ngram_heads == nullptr) {
             return Status::invalid_state("PLE ngram GPU descriptor missing", __FILE__, __LINE__);
         }
         args.format = shelf::kernel::PleGatherFormat::Ngram;
-        args.ngram_heads =
-            static_cast<const shelf::kernel::PleGatherNgramHead*>(ngram_->pinned_heads.device);
+        args.ngram_heads = static_cast<const shelf::kernel::PleGatherNgramHead*>(view.ngram_heads);
         args.all_heads_4bit = ngram_->all_heads_4bit ? 1u : 0u;
     } else if (format_ == TableFormat::Fp8E4M3) {
-        if (fp8_mapping_.device == nullptr) {
+        if (view.fp8_table == nullptr) {
             return Status::invalid_state("PLE FP8 GPU mapping missing", __FILE__, __LINE__);
         }
         args.format = shelf::kernel::PleGatherFormat::Fp8E4M3;
-        args.fp8_table = static_cast<const std::uint8_t*>(fp8_mapping_.device);
-        args.fp8_head_bias_f16 =
-            static_cast<const std::uint16_t*>(fp8_bias_mapping_.device);
+        args.fp8_table = view.fp8_table;
+        args.fp8_head_bias_f16 = view.fp8_head_bias_f16;
         args.fp8_scale = fp8_scale_;
         args.fp8_total_rows = rows_;
     } else {
@@ -1103,6 +1264,20 @@ Status PleTable::launch_gpu_gather(const std::uint64_t* row_ids_device,
         return Status::hip_error("launch_ple_gather", hipGetErrorString(err), __FILE__, __LINE__);
     }
     return Status::make_ok();
+}
+
+Status PleTable::launch_gpu_gather(const std::uint64_t* row_ids_device,
+                                   bf16_t* output_device,
+                                   std::uint32_t num_tokens,
+                                   hipStream_t stream) const {
+    if (!gpu_gather_ready()) {
+        return Status::unsupported("PLE GPU gather is not enabled", __FILE__, __LINE__);
+    }
+    const int dev = current_hip_device();
+    auto view = resolve_gpu_gather_view(dev);
+    if (!view.ok()) return view.status();
+    return launch_gpu_gather_with_view(view.value(), row_ids_device, output_device, num_tokens,
+                                       stream);
 }
 
 Result<std::vector<float>> PleTable::gather(const std::vector<std::int32_t>& history,

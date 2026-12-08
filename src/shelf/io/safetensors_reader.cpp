@@ -340,6 +340,12 @@ Status SafetensorsReader::advise_random() const {
     return Status::make_ok();
 }
 
+Status SafetensorsReader::advise_dontneed() const {
+    if (madvise(pimpl_->file_map.data, pimpl_->file_map.size, MADV_DONTNEED) != 0)
+        return Status::invalid_state(std::strerror(errno), __FILE__, __LINE__);
+    return Status::make_ok();
+}
+
 Status SafetensorsReader::lock_pages() const {
     if (mlock(pimpl_->file_map.data, pimpl_->file_map.size) != 0)
         return Status::invalid_state(std::strerror(errno), __FILE__, __LINE__);

@@ -96,11 +96,69 @@ struct HyperApplyRmsNormArgs {
     uint32_t quant_scales_stride = 0;
 };
 
+struct RmsNormQuantInt8G32Args {
+    const void* input = nullptr;
+    const void* weight = nullptr;
+    void* norm_output = nullptr;
+    void* quant_codes = nullptr;
+    float* quant_scales = nullptr;
+    uint32_t rows = 0;
+    uint32_t hc = 0;
+    uint32_t hidden = 0;
+    uint32_t input_stride = 0;
+    uint32_t norm_output_stride = 0;
+    uint32_t quant_codes_stride = 0;
+    uint32_t quant_scales_stride = 0;
+    float eps = 1e-6f;
+};
+
+struct HyperReadWorkState {
+    uint32_t norm_next;
+    uint32_t norm_done;
+    uint32_t projection_next;
+    uint32_t projection_done;
+    uint32_t retired;
+};
+
+struct HyperReadFusedArgs {
+    HyperReadWorkState* work = nullptr;
+    const void* raw_input = nullptr;
+    const void* norm_weight = nullptr;
+    void* normed = nullptr;
+    const void* down_codes = nullptr;
+    const void* down_scales = nullptr;
+    const void* inject_weight = nullptr;
+    void* down_act = nullptr;
+    const void* up_codes = nullptr;
+    const void* up_scales = nullptr;
+    void* output = nullptr;
+    void* injection = nullptr;
+    uint32_t rows = 0;
+    uint32_t hc = 0;
+    uint32_t hidden = 0;
+    uint32_t lowrank = 0;
+    uint32_t raw_stride = 0;
+    uint32_t normed_stride = 0;
+    uint32_t down_act_stride = 0;
+    uint32_t output_stride = 0;
+    uint32_t injection_stride = 0;
+    float eps = 1e-6f;
+    float silu_scale = 0.25f;
+    float inject_scale = 2.0f;
+    float inject_inv_hc = 0.25f;
+    uint32_t sigmoid_gate = 1;
+};
+
 bool hyper_up_mix_wide_eligible(const HyperUpMixArgs& args) noexcept;
+bool hyper_read_fused_eligible(const HyperReadFusedArgs& args) noexcept;
 hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream);
 hipError_t launch_hyper_mix(const HyperMixArgs& args, hipStream_t stream);
 hipError_t launch_hyper_inject(const HyperInjectArgs& args, hipStream_t stream);
 hipError_t launch_hyper_apply(const HyperApplyArgs& args, hipStream_t stream);
 hipError_t launch_hyper_apply_rmsnorm(const HyperApplyRmsNormArgs& args, hipStream_t stream);
+hipError_t launch_rmsnorm_oneplus_quant_int8_g32(
+    const RmsNormQuantInt8G32Args& args, hipStream_t stream);
+hipError_t launch_hyper_read_fused_int8_w32(
+    const HyperReadFusedArgs& args, hipStream_t stream);
 
 }  // namespace shelf::kernel

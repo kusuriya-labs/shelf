@@ -1510,6 +1510,483 @@ int main() {
         run_pq_up_mix_parity(33u, 128u, 96u, 8u, 1u, 0.25f, "silu_pq_up_mix M=33 h=128 k=96 strided");
         run_pq_up_mix_parity(131u, 2048u, 256u, 0u, 1u, 0.25f, "silu_pq_up_mix M=131 h=2048 k=256");
         run_pq_up_mix_parity(131u, 256u, 256u, 0u, 0u, 0.25f, "silu_pq_up_mix M=131 h=256 k=256 no-sigmoid");
+        run_pq_up_mix_parity(131u, 2560u, 320u, 0u, 1u, 0.25f, "silu_pq_up_mix M=131 h=2560 k=320");
+
+        auto quantize_cpu_w32 = [](const std::vector<float>& src, std::uint32_t rows,
+                                   std::uint32_t cols, std::vector<std::uint8_t>& codes,
+                                   std::vector<shelf::fp16_t>& scales) {
+            const std::uint32_t ng = cols / 32u;
+            codes.resize(static_cast<std::size_t>(rows) * cols);
+            scales.resize(static_cast<std::size_t>(rows) * ng);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t g = 0u; g < ng; ++g) {
+                    float amax = 0.0f;
+                    for (std::uint32_t j = 0u; j < 32u; ++j) {
+                        amax = std::max(amax, std::fabs(src[static_cast<std::size_t>(r) * cols + g * 32u + j]));
+                    }
+                    const float sc_f = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                    const shelf::fp16_t sc_h = shelf::f32_to_fp16(sc_f);
+                    const float sc_q = shelf::fp16_to_f32(sc_h);
+                    scales[static_cast<std::size_t>(r) * ng + g] = sc_h;
+                    for (std::uint32_t j = 0u; j < 32u; ++j) {
+                        const float v = src[static_cast<std::size_t>(r) * cols + g * 32u + j] / sc_q;
+                        const int q = std::max(-127, std::min(127, static_cast<int>(std::nearbyintf(v))));
+                        codes[static_cast<std::size_t>(r) * cols + g * 32u + j] =
+                            static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                    }
+                }
+            }
+        };
+
+        auto run_decode_up_mix_vec = [&](std::uint32_t rows, std::uint32_t hidden,
+                                         std::uint32_t k_in, const char* label) {
+            constexpr std::uint32_t hc = 4u;
+            const std::uint32_t width = hc * hidden;
+            std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+            std::vector<float> w_f32(static_cast<std::size_t>(width) * k_in);
+            for (float& x : w_f32) x = dist(rng);
+            std::vector<std::uint8_t> w_codes;
+            std::vector<shelf::fp16_t> w_scales;
+            quantize_cpu_w32(w_f32, width, k_in, w_codes, w_scales);
+            const auto h_in = random_bf16(static_cast<std::size_t>(rows) * k_in, rng);
+            const auto h_norm = random_bf16(static_cast<std::size_t>(rows) * width, rng);
+            const std::uint32_t ng = k_in / 32u;
+            std::vector<double> want(static_cast<std::size_t>(rows) * hidden, 0.0);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t i = 0u; i < hidden; ++i) {
+                    double mix = 0.0;
+                    for (std::uint32_t c = 0u; c < hc; ++c) {
+                        const std::size_t wrow = static_cast<std::size_t>(c) * hidden + i;
+                        double dot = 0.0;
+                        for (std::uint32_t g = 0u; g < ng; ++g) {
+                            const double sc = shelf::fp16_to_f32(w_scales[wrow * ng + g]);
+                            double gdot = 0.0;
+                            for (std::uint32_t j = 0u; j < 32u; ++j) {
+                                const std::uint32_t kk = g * 32u + j;
+                                const double wq = static_cast<double>(
+                                    static_cast<std::int8_t>(w_codes[wrow * k_in + kk]));
+                                const double xv = bf16_to_f32(h_in[static_cast<std::size_t>(r) * k_in + kk].data);
+                                gdot += wq * xv;
+                            }
+                            dot += gdot * sc;
+                        }
+                        const double gd = bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(dot)));
+                        const double gate = 1.0 / (1.0 + std::exp(-gd));
+                        const double nv = bf16_to_f32(
+                            h_norm[static_cast<std::size_t>(r) * width + c * hidden + i].data);
+                        mix += gate * nv;
+                    }
+                    want[static_cast<std::size_t>(r) * hidden + i] =
+                        bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(mix * 0.25)));
+                }
+            }
+            void *d_wc = nullptr, *d_ws = nullptr, *d_in = nullptr, *d_norm = nullptr, *d_out = nullptr;
+            bool ok = hipMalloc(&d_wc, w_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_ws, w_scales.size() * sizeof(shelf::fp16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_in, h_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_norm, h_norm.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_out, static_cast<std::size_t>(rows) * hidden * sizeof(shelf::bf16_t)) == hipSuccess;
+            if (ok) {
+                ok = hipMemcpy(d_wc, w_codes.data(), w_codes.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ws, w_scales.data(), w_scales.size() * sizeof(shelf::fp16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_norm, h_norm.data(), h_norm.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                shelf::kernel::HyperUpMixArgs args{};
+                args.up_weight = d_wc;
+                args.up_scales = d_ws;
+                args.up_is_int8_w32 = 1u;
+                args.input = d_in;
+                args.normed = d_norm;
+                args.output = d_out;
+                args.rows = rows;
+                args.hc = hc;
+                args.hidden = hidden;
+                args.k = k_in;
+                args.input_stride = k_in;
+                args.normed_stride = width;
+                args.output_stride = hidden;
+                args.sigmoid_gate = 1u;
+                ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
+                ok = ok && hipDeviceSynchronize() == hipSuccess;
+                std::vector<shelf::bf16_t> got(static_cast<std::size_t>(rows) * hidden);
+                ok = ok && hipMemcpy(got.data(), d_out, got.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                double max_abs = 0.0;
+                for (std::size_t idx = 0u; ok && idx < got.size(); ++idx) {
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(bf16_to_f32(got[idx].data)) - want[idx]));
+                }
+                std::fprintf(stderr, "%s max_abs=%g\n", label, max_abs);
+                context.check(ok && max_abs <= 1.5e-2, label);
+            } else {
+                context.check(false, label);
+            }
+            (void)hipFree(d_wc);
+            (void)hipFree(d_ws);
+            (void)hipFree(d_in);
+            (void)hipFree(d_norm);
+            (void)hipFree(d_out);
+        };
+        run_decode_up_mix_vec(1u, 2560u, 320u, "hyper_up_mix_int8_vec M=1 h=2560 k=320");
+        run_decode_up_mix_vec(4u, 2560u, 320u, "hyper_up_mix_int8_vec M=4 h=2560 k=320");
+        run_decode_up_mix_vec(8u, 2560u, 320u, "hyper_up_mix_int8_vec M=8 h=2560 k=320");
+        run_decode_up_mix_vec(16u, 2560u, 320u, "hyper_up_mix_int8_vec M=16 h=2560 k=320");
+
+        auto run_rmsnorm_quant_down = [&](std::uint32_t rows, std::uint32_t hidden,
+                                          std::uint32_t lowrank, const char* label) {
+            constexpr std::uint32_t hc = 4u;
+            const std::uint32_t width = hc * hidden;
+            const std::uint32_t ng = width / 32u;
+            const auto h_in = random_bf16(static_cast<std::size_t>(rows) * width, rng);
+            const auto h_nw = random_bf16(width, rng);
+            std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+            std::vector<float> w_f32(static_cast<std::size_t>(lowrank) * width);
+            for (float& x : w_f32) x = dist(rng);
+            std::vector<std::uint8_t> w_codes;
+            std::vector<shelf::fp16_t> w_scales;
+            quantize_cpu_w32(w_f32, lowrank, width, w_codes, w_scales);
+
+            std::vector<shelf::bf16_t> ref_norm(static_cast<std::size_t>(rows) * width);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t c = 0u; c < hc; ++c) {
+                    double sq = 0.0;
+                    for (std::uint32_t i = 0u; i < hidden; ++i) {
+                        const double v = bf16_to_f32(h_in[static_cast<std::size_t>(r) * width + c * hidden + i].data);
+                        sq += v * v;
+                    }
+                    const double inv = 1.0 / std::sqrt(sq / static_cast<double>(hidden) + 1e-6);
+                    for (std::uint32_t i = 0u; i < hidden; ++i) {
+                        const double v = bf16_to_f32(h_in[static_cast<std::size_t>(r) * width + c * hidden + i].data);
+                        const double w = bf16_to_f32(h_nw[c * hidden + i].data);
+                        ref_norm[static_cast<std::size_t>(r) * width + c * hidden + i] =
+                            shelf::bf16_t{shelf::f32_to_bf16_rne(static_cast<float>((v * inv) * (1.0 + w)))};
+                    }
+                }
+            }
+
+            void *d_in = nullptr, *d_nw = nullptr, *d_norm = nullptr;
+            void *d_ac = nullptr, *d_as = nullptr, *d_wc = nullptr, *d_ws = nullptr;
+            void *d_out = nullptr, *d_ref_out = nullptr;
+            bool ok = hipMalloc(&d_in, h_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_nw, h_nw.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_norm, h_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ac, static_cast<std::size_t>(rows) * width) == hipSuccess;
+            ok = ok && hipMalloc(&d_as, static_cast<std::size_t>(rows) * ng * sizeof(float)) == hipSuccess;
+            ok = ok && hipMalloc(&d_wc, w_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_ws, w_scales.size() * sizeof(shelf::fp16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_out, static_cast<std::size_t>(rows) * lowrank * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ref_out, static_cast<std::size_t>(rows) * lowrank * sizeof(shelf::bf16_t)) == hipSuccess;
+            if (ok) {
+                ok = hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_wc, w_codes.data(), w_codes.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ws, w_scales.data(), w_scales.size() * sizeof(shelf::fp16_t), hipMemcpyHostToDevice) == hipSuccess;
+                shelf::kernel::RmsNormQuantInt8G32Args rargs{};
+                rargs.input = d_in;
+                rargs.weight = d_nw;
+                rargs.norm_output = d_norm;
+                rargs.quant_codes = d_ac;
+                rargs.quant_scales = static_cast<float*>(d_as);
+                rargs.rows = rows;
+                rargs.hc = hc;
+                rargs.hidden = hidden;
+                rargs.input_stride = width;
+                rargs.norm_output_stride = width;
+                rargs.quant_codes_stride = width;
+                rargs.quant_scales_stride = ng;
+                rargs.eps = 1e-6f;
+                ok = ok && shelf::kernel::launch_rmsnorm_oneplus_quant_int8_g32(rargs, nullptr) == hipSuccess;
+                ok = ok && shelf::kernel::launch_linear_int8_w32_w8a8_prequant(
+                               static_cast<const std::uint8_t*>(d_ac), width,
+                               static_cast<const float*>(d_as), ng,
+                               static_cast<const std::uint8_t*>(d_wc),
+                               static_cast<const shelf::fp16_t*>(d_ws),
+                               d_out, lowrank, shelf::kernel::Int8W32GemmOutputDType::BF16,
+                               rows, lowrank, width, nullptr) == hipSuccess;
+                ok = ok && shelf::kernel::launch_linear_int8_w32(
+                               static_cast<const shelf::bf16_t*>(d_norm), width,
+                               static_cast<const std::uint8_t*>(d_wc),
+                               static_cast<const shelf::fp16_t*>(d_ws),
+                               d_ref_out, lowrank, shelf::kernel::Int8W32GemmOutputDType::BF16,
+                               rows, lowrank, width, nullptr, false) == hipSuccess;
+                ok = ok && hipDeviceSynchronize() == hipSuccess;
+                std::vector<shelf::bf16_t> got_out(static_cast<std::size_t>(rows) * lowrank);
+                std::vector<shelf::bf16_t> ref_out(static_cast<std::size_t>(rows) * lowrank);
+                ok = ok && hipMemcpy(got_out.data(), d_out, got_out.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(ref_out.data(), d_ref_out, ref_out.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                double err_sq = 0.0, ref_sq = 0.0;
+                for (std::size_t idx = 0u; ok && idx < got_out.size(); ++idx) {
+                    const double g = bf16_to_f32(got_out[idx].data);
+                    const double r = bf16_to_f32(ref_out[idx].data);
+                    err_sq += (g - r) * (g - r);
+                    ref_sq += r * r;
+                }
+                const double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1e-12));
+                std::fprintf(stderr, "%s rel_L2=%g\n", label, rel_l2);
+                context.check(ok && rel_l2 < 1.5e-2, label);
+                std::vector<shelf::bf16_t> edge(width);
+                edge[1].data = 0x0080u;
+                edge[hidden].data = 0x7fc0u;
+                edge[2u * hidden].data = 0x7f80u;
+                rargs.rows = 1u;
+                rargs.eps = 1.0f;
+                ok = ok && hipMemcpy(d_in, edge.data(), width * sizeof(edge[0]), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemset(d_nw, 0, width * sizeof(edge[0])) == hipSuccess;
+                ok = ok && shelf::kernel::launch_rmsnorm_oneplus_quant_int8_g32(rargs, nullptr) == hipSuccess;
+                std::vector<std::int8_t> codes(width);
+                std::vector<float> scales(ng);
+                ok = ok && hipMemcpy(codes.data(), d_ac, width, hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(scales.data(), d_as, ng * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
+                for (std::uint32_t c = 0; c < width; ++c) {
+                    ok = ok && codes[c] == (c == 1u ? 1 : 0);
+                }
+                for (float scale : scales) ok = ok && std::isfinite(scale) && scale > 0.0f;
+                context.check(ok && scales[0] == 0x1p-126f, "RMSNorm INT8 finite scales and codes");
+            } else {
+                context.check(false, label);
+            }
+            (void)hipFree(d_in);
+            (void)hipFree(d_nw);
+            (void)hipFree(d_norm);
+            (void)hipFree(d_ac);
+            (void)hipFree(d_as);
+            (void)hipFree(d_wc);
+            (void)hipFree(d_ws);
+            (void)hipFree(d_out);
+            (void)hipFree(d_ref_out);
+        };
+        run_rmsnorm_quant_down(64u, 2560u, 320u, "rmsnorm_quant_w8a8_down M=64 h=2560 r=320");
+
+        auto run_hc_read_fused = [&](std::uint32_t rows, std::uint32_t hidden,
+                                     std::uint32_t lowrank, bool with_rmsnorm, bool with_inject,
+                                     bool use_graph, const char* label) {
+            constexpr std::uint32_t hc = 4u;
+            const float inject_scale = with_rmsnorm ? 2.0f : -0.5f;
+            const std::uint32_t width = hc * hidden;
+            const auto h_raw = random_bf16(static_cast<std::size_t>(rows) * width, rng);
+            const auto h_nw = random_bf16(width, rng);
+            const auto h_inj_w = random_bf16(static_cast<std::size_t>(hc) * width, rng);
+            std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+            std::vector<float> down_f32(static_cast<std::size_t>(lowrank) * width);
+            std::vector<float> up_f32(static_cast<std::size_t>(width) * lowrank);
+            for (float& x : down_f32) x = dist(rng);
+            for (float& x : up_f32) x = dist(rng);
+            std::vector<std::uint8_t> d_codes, u_codes;
+            std::vector<shelf::fp16_t> d_scales, u_scales;
+            quantize_cpu_w32(down_f32, lowrank, width, d_codes, d_scales);
+            quantize_cpu_w32(up_f32, width, lowrank, u_codes, u_scales);
+
+            std::vector<shelf::bf16_t> h_norm(static_cast<std::size_t>(rows) * width);
+            if (with_rmsnorm) {
+                for (std::uint32_t r = 0u; r < rows; ++r) {
+                    for (std::uint32_t c = 0u; c < hc; ++c) {
+                        double sq = 0.0;
+                        for (std::uint32_t i = 0u; i < hidden; ++i) {
+                            const double v = bf16_to_f32(h_raw[static_cast<std::size_t>(r) * width + c * hidden + i].data);
+                            sq += v * v;
+                        }
+                        const double inv = 1.0 / std::sqrt(sq / static_cast<double>(hidden) + 1e-6);
+                        for (std::uint32_t i = 0u; i < hidden; ++i) {
+                            const double v = bf16_to_f32(h_raw[static_cast<std::size_t>(r) * width + c * hidden + i].data);
+                            const double w = bf16_to_f32(h_nw[c * hidden + i].data);
+                            h_norm[static_cast<std::size_t>(r) * width + c * hidden + i] =
+                                shelf::bf16_t{shelf::f32_to_bf16_rne(static_cast<float>((v * inv) * (1.0 + w)))};
+                        }
+                    }
+                }
+            } else {
+                h_norm = h_raw;
+            }
+
+            const std::uint32_t d_ng = width / 32u;
+            const std::uint32_t u_ng = lowrank / 32u;
+            std::vector<shelf::bf16_t> ref_act(static_cast<std::size_t>(rows) * lowrank);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t n = 0u; n < lowrank; ++n) {
+                    double dot = 0.0;
+                    for (std::uint32_t g = 0u; g < d_ng; ++g) {
+                        const double sc = shelf::fp16_to_f32(d_scales[static_cast<std::size_t>(n) * d_ng + g]);
+                        double gd = 0.0;
+                        for (std::uint32_t j = 0u; j < 32u; ++j) {
+                            const std::uint32_t kk = g * 32u + j;
+                            gd += static_cast<double>(static_cast<std::int8_t>(d_codes[static_cast<std::size_t>(n) * width + kk])) *
+                                  bf16_to_f32(h_norm[static_cast<std::size_t>(r) * width + kk].data);
+                        }
+                        dot += gd * sc;
+                    }
+                    const double db = bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(dot)));
+                    const double xs = db * 0.25;
+                    ref_act[static_cast<std::size_t>(r) * lowrank + n] =
+                        shelf::bf16_t{shelf::f32_to_bf16_rne(static_cast<float>(xs / (1.0 + std::exp(-xs))))};
+                }
+            }
+            std::vector<double> ref_out(static_cast<std::size_t>(rows) * hidden, 0.0);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t i = 0u; i < hidden; ++i) {
+                    double mix = 0.0;
+                    for (std::uint32_t c = 0u; c < hc; ++c) {
+                        const std::size_t wrow = static_cast<std::size_t>(c) * hidden + i;
+                        double dot = 0.0;
+                        for (std::uint32_t g = 0u; g < u_ng; ++g) {
+                            const double sc = shelf::fp16_to_f32(u_scales[wrow * u_ng + g]);
+                            double gd = 0.0;
+                            for (std::uint32_t j = 0u; j < 32u; ++j) {
+                                const std::uint32_t kk = g * 32u + j;
+                                gd += static_cast<double>(static_cast<std::int8_t>(u_codes[wrow * lowrank + kk])) *
+                                      bf16_to_f32(ref_act[static_cast<std::size_t>(r) * lowrank + kk].data);
+                            }
+                            dot += gd * sc;
+                        }
+                        const double gd = bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(dot)));
+                        const double gate = 1.0 / (1.0 + std::exp(-gd));
+                        mix += gate * bf16_to_f32(h_norm[static_cast<std::size_t>(r) * width + c * hidden + i].data);
+                    }
+                    ref_out[static_cast<std::size_t>(r) * hidden + i] =
+                        bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(mix * 0.25)));
+                }
+            }
+            std::vector<double> ref_inj(static_cast<std::size_t>(rows) * hc, 0.0);
+            if (with_inject) {
+                for (std::uint32_t r = 0u; r < rows; ++r) {
+                    for (std::uint32_t c = 0u; c < hc; ++c) {
+                        double dot = 0.0;
+                        for (std::uint32_t kk = 0u; kk < width; ++kk) {
+                            dot += bf16_to_f32(h_inj_w[static_cast<std::size_t>(c) * width + kk].data) *
+                                   bf16_to_f32(h_norm[static_cast<std::size_t>(r) * width + kk].data);
+                        }
+                        const double db = bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(dot)));
+                        ref_inj[static_cast<std::size_t>(r) * hc + c] =
+                            bf16_to_f32(shelf::f32_to_bf16_rne(static_cast<float>(inject_scale / (1.0 + std::exp(-db * 0.25)))));
+                    }
+                }
+            }
+
+            void *d_raw = nullptr, *d_nw = nullptr, *d_norm = nullptr;
+            void *d_dc = nullptr, *d_ds = nullptr, *d_iw = nullptr;
+            void *d_act = nullptr, *d_uc = nullptr, *d_us = nullptr;
+            void *d_out = nullptr, *d_inj = nullptr;
+            shelf::kernel::HyperReadWorkState* work = nullptr;
+            hipStream_t strm = nullptr;
+            const std::uint32_t cu_mask[] = {3u, 0u};
+            const bool limited = hidden == 96u && rows == 7u;
+            bool ok = (limited ? hipExtStreamCreateWithCUMask(&strm, 2u, cu_mask)
+                               : hipStreamCreate(&strm)) == hipSuccess;
+            ok = ok && hipMalloc(&d_raw, h_raw.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_nw, h_nw.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_norm, h_norm.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_dc, d_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_ds, d_scales.size() * sizeof(shelf::fp16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_iw, h_inj_w.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_act, static_cast<std::size_t>(rows) * lowrank * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_uc, u_codes.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_us, u_scales.size() * sizeof(shelf::fp16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_out, static_cast<std::size_t>(rows) * hidden * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_inj, static_cast<std::size_t>(rows) * hc * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&work, sizeof(*work)) == hipSuccess;
+            ok = ok && hipMemset(work, 0, sizeof(*work)) == hipSuccess;
+            if (ok) {
+                ok = hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_norm, h_norm.data(), h_norm.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_dc, d_codes.data(), d_codes.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ds, d_scales.data(), d_scales.size() * sizeof(shelf::fp16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_iw, h_inj_w.data(), h_inj_w.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_uc, u_codes.data(), u_codes.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_us, u_scales.data(), u_scales.size() * sizeof(shelf::fp16_t), hipMemcpyHostToDevice) == hipSuccess;
+
+                shelf::kernel::HyperReadFusedArgs args{};
+                args.work = work;
+                args.raw_input = with_rmsnorm ? d_raw : nullptr;
+                args.norm_weight = with_rmsnorm ? d_nw : nullptr;
+                args.normed = d_norm;
+                args.down_codes = d_dc;
+                args.down_scales = d_ds;
+                args.inject_weight = with_inject ? d_iw : nullptr;
+                args.down_act = d_act;
+                args.up_codes = d_uc;
+                args.up_scales = d_us;
+                args.output = d_out;
+                args.injection = with_inject ? d_inj : nullptr;
+                args.rows = rows;
+                args.hc = hc;
+                args.hidden = hidden;
+                args.lowrank = lowrank;
+                args.raw_stride = width;
+                args.normed_stride = width;
+                args.down_act_stride = lowrank;
+                args.output_stride = hidden;
+                args.injection_stride = hc;
+                args.eps = 1e-6f;
+                args.silu_scale = 0.25f;
+                args.inject_scale = inject_scale;
+                args.inject_inv_hc = 0.25f;
+                args.sigmoid_gate = 1u;
+
+                ok = ok && shelf::kernel::hyper_read_fused_eligible(args);
+                if (ok && use_graph) {
+                    hipGraph_t graph = nullptr;
+                    hipGraphExec_t exec = nullptr;
+                    ok = hipStreamBeginCapture(strm, hipStreamCaptureModeGlobal) == hipSuccess;
+                    ok = ok && shelf::kernel::launch_hyper_read_fused_int8_w32(args, strm) == hipSuccess;
+                    ok = ok && hipStreamEndCapture(strm, &graph) == hipSuccess;
+                    std::size_t nodes = 0;
+                    ok = ok && hipGraphGetNodes(graph, nullptr, &nodes) == hipSuccess && nodes == 1u;
+                    ok = ok && hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess;
+                    for (int rep = 0; ok && rep < 3; ++rep) {
+                        ok = hipMemsetAsync(d_out, 0xff, static_cast<std::size_t>(rows) * hidden * 2u, strm) == hipSuccess;
+                        ok = ok && hipGraphLaunch(exec, strm) == hipSuccess;
+                    }
+                    ok = ok && hipStreamSynchronize(strm) == hipSuccess;
+                    if (exec != nullptr) (void)hipGraphExecDestroy(exec);
+                    if (graph != nullptr) (void)hipGraphDestroy(graph);
+                } else if (ok) {
+                    ok = shelf::kernel::launch_hyper_read_fused_int8_w32(args, strm) == hipSuccess;
+                    ok = ok && hipStreamSynchronize(strm) == hipSuccess;
+                }
+
+                std::vector<shelf::bf16_t> got_out(static_cast<std::size_t>(rows) * hidden);
+                std::vector<shelf::bf16_t> got_inj(static_cast<std::size_t>(rows) * hc);
+                ok = ok && hipMemcpy(got_out.data(), d_out, got_out.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                if (with_inject) {
+                    ok = ok && hipMemcpy(got_inj.data(), d_inj, got_inj.size() * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess;
+                }
+                double max_out = 0.0;
+                for (std::size_t idx = 0u; ok && idx < got_out.size(); ++idx) {
+                    ok = std::isfinite(bf16_to_f32(got_out[idx].data));
+                    max_out = std::max(max_out, std::fabs(static_cast<double>(bf16_to_f32(got_out[idx].data)) - ref_out[idx]));
+                }
+                double max_inj = 0.0;
+                if (with_inject) {
+                    for (std::size_t idx = 0u; ok && idx < got_inj.size(); ++idx) {
+                        ok = std::isfinite(bf16_to_f32(got_inj[idx].data));
+                        max_inj = std::max(max_inj, std::fabs(static_cast<double>(bf16_to_f32(got_inj[idx].data)) - ref_inj[idx]));
+                    }
+                }
+                std::fprintf(stderr, "%s max_out=%g max_inj=%g\n", label, max_out, max_inj);
+                context.check(ok && max_out <= 2.5e-2 && max_inj <= 2.5e-2, label);
+            } else {
+                context.check(false, label);
+            }
+            if (strm != nullptr) (void)hipStreamDestroy(strm);
+            (void)hipFree(work);
+            (void)hipFree(d_raw);
+            (void)hipFree(d_nw);
+            (void)hipFree(d_norm);
+            (void)hipFree(d_dc);
+            (void)hipFree(d_ds);
+            (void)hipFree(d_iw);
+            (void)hipFree(d_act);
+            (void)hipFree(d_uc);
+            (void)hipFree(d_us);
+            (void)hipFree(d_out);
+            (void)hipFree(d_inj);
+        };
+        for (std::uint32_t rows = 1u; rows <= 16u; ++rows) {
+            run_hc_read_fused(rows, 96u, 64u, true, true, true, "hc_read_fused partial row tiles");
+        }
+        run_hc_read_fused(15u, 96u, 576u, false, true, false, "hc_read_fused global activation");
+        run_hc_read_fused(1u, 2560u, 320u, true, true, true, "hc_read_fused M=1 h=2560 r=320 rms+inj graph");
+        run_hc_read_fused(4u, 2560u, 320u, true, true, false, "hc_read_fused M=4 h=2560 r=320 rms+inj");
+        run_hc_read_fused(8u, 2560u, 320u, false, true, false, "hc_read_fused M=8 h=2560 r=320 inj");
+        run_hc_read_fused(16u, 2560u, 320u, true, false, true, "hc_read_fused M=16 h=2560 r=320 mixer graph");
     }
 
     std::fprintf(stderr, context.failed == 0 ? "PASS\n" : "FAILURES=%d\n", context.failed);

@@ -74,6 +74,7 @@ struct WeightLoadOptions {
     // embedding table uses it, and never when it is tied to the lm_head.
     PinnedHostArena* pinned_host = nullptr;
     const TensorPartitionPlan* partition_plan = nullptr;
+    bool allow_int8_w32_k32 = false;
 };
 
 Result<gpu::Tensor> load_bf16_tensor(

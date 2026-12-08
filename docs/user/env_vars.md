@@ -39,7 +39,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_INKLING2_SPEC` | `0` | Inkling `bench` (`tg --mode greedy`) | `1` で同梱 DSpark ドラフタによる 8 行 verify 投機デコードを実行する（`SHELF_INKLING2_FEATURES=device` 必須・BF16 語彙射影ターゲットのみ対応） |
 | `SHELF_INKLING2_TRACE_FILE` | 未設定 | Inkling `bench` (`tg --mode greedy`) | `SHELF_INKLING2_FEATURES=1` 時に特徴量軌跡（`PSFEAT01`）を書き出すファイルパス |
 | `SHELF_KV_POOL_PAGES` | 未設定（自動計算） | compute | 物理 KV pool のページ数を明示指定する（PP 等で全 stage のページ数を揃える用途） |
-| `SHELF_HC_KEEP_FP16` | `0` | Qwen4 compute / server / bench | `1` で本体の HyperConnection に従来のロード形式と演算を使う。未量子化の行列は BF16 のまま保持し、事前量子化済みの行列は BF16 活性化で計算する |
+| `SHELF_HC_KEEP_FP16` | `0` | Qwen4・Qwen3.8-Flash-Next compute / server / bench | `1` で本体の HyperConnection に従来のロード形式と演算を使う。未量子化の行列は BF16 のまま保持し、事前量子化済みの行列は BF16 活性化で計算する |
 | `SHELF_LM_HEAD_INT8` | `1` | compute / bench / runtime | `1` で BF16 の `lm_head` をロード時に INT8 W32 へ量子化する（`--lm-head-int8` と同等） |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式（`--tp-transport` と同等）。`host` は全方向でホスト転送、`auto` と `p2p` は検査を通った方向で peer 転送を使う |
 | `SHELF_TP_ARGMAX` | `1` | compute / server / bench | `1`（既定）で、全出力が制約なしの greedy サンプリングであり、最終語彙投影を TP または EP 軸で語彙分割した場合に、各行の最大値とトークン ID を交換する（`0` で無効化） |
@@ -155,7 +155,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_MOE_CACHE_ORACLE` | `0` | compute / bench / runtime | `1` でキャッシュ oracle 判定をログ出力する（`--moe-cache-oracle`） |
 | `SHELF_PLE_HOT_CACHE_GIB` | `0`（全量常駐） | compute / server / bench / runtime | PLE 用 pinned host ブロックキャッシュ容量 GiB（`--ple-hot-cache-gib`） |
 | `SHELF_PLE_PREFAULT` | `1` | compute / server / bench / runtime | `1` かつ十分な `MemAvailable` 余白がある場合に PLE テーブルを全量常駐化する（`--ple-prefault`、`0` で無効） |
-| `SHELF_PLE_GPU_GATHER` | `1` | compute / server / bench / runtime | 既定では PLE 行をピン留めホスト RAM から GPU で直接読み出す。`0`、`--ple-prefault 0`、正の `--ple-hot-cache-gib`、空き RAM 不足、ピン留め失敗時は CPU で読み出す。Ngram4・Ngram5・混在・FP8 E4M3 に対応する |
+| `SHELF_PLE_GPU_GATHER` | `1` | compute / server / bench / runtime | ポータブル登録に成功すると、全ランクが同じピン留めホスト RAM テーブルから PLE 行を直接読み出す。登録元の GPU だけにマップできた場合、他のランクは CPU で読み出す。`0`、`--ple-prefault 0`、正の `--ple-hot-cache-gib`、空き RAM 不足、ピン留め失敗時は CPU で読み出す。Ngram4・Ngram5・混在・FP8 E4M3 に対応する |
 | `SHELF_PLE_PREFETCH` | `1` | compute / server / bench / runtime | CPU フォールバック時に `1` で prefill 中の次 PLE 行を先読みする（`--ple-prefetch`） |
 
 ## 7. Server・量子化ツール・テスト
@@ -208,7 +208,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_DEBUG_HIDDEN` / `SHELF_DEBUG_HIDDEN_FILE` | 未設定 | compute | `--hidden-taps` で取得した中間 hidden の出力先制御 |
 | `SHELF_LAYER_DUMP_DIR` / `SHELF_LAYER_INPUT_DEBUG` / `SHELF_LAYER_INPUT_OVERRIDE` | 未設定 | runtime | 層単位の入出力ダンプ・上書き |
 | `SHELF_LINEAR_DEBUG` / `SHELF_TP_SUM_DEBUG` / `SHELF_PLE_TIMING` | 未設定 | runtime | linear selector・TP reduce・PLE 実行時間の詳細ログ |
-| `SHELF_DISABLE_*` | 未設定 | runtime | 個別の融合カーネルを無効化して切り分ける（`FP8_BOUNDARY`, `FP8_FINAL`, `FP8_SWIGLU`, `MXFP4_PRODUCER`, `EXL3_PRODUCER`, `EXL3_ROW_FUSE`, `EXL3_GROUPED_PREROTATE`, `ATTN_Q_FUSION`, `ATTN_KV_FUSION`, `ATTN_RQ`, `GDN_CONV_FUSE`, `GDN_RQ`, `SWIGLU_RQ`, `FINAL_RQ`, `LUCEBOX_FUSION`, `HYPER_UP_MIX`, `HYPER_UP_MIX_WIDE`, `MOE_COMBINE_SIGMOID`, `MOE_COMBINE_HYPER_APPLY`, `MOE_SCAN_SCATTER`, `MOE_GROUPED_GATE_UP_SWIGLU`, `MOE_PREFILL_FUSED`, `MOE_SHARED_OVERLAP`, `SWIGLU_MOE_DOWN`, `BOUNDARY_I1`, `BOUNDARY_I8`, `BOUNDARY_I9`。また `SHELF_BOUNDARY_I9_SERIAL` で I9 を直列実行） |
+| `SHELF_DISABLE_*` | 未設定 | runtime | 個別の融合カーネルを無効化して切り分ける（`FP8_BOUNDARY`, `FP8_FINAL`, `FP8_SWIGLU`, `MXFP4_PRODUCER`, `EXL3_PRODUCER`, `EXL3_ROW_FUSE`, `EXL3_GROUPED_PREROTATE`, `ATTN_Q_FUSION`, `ATTN_KV_FUSION`, `ATTN_RQ`, `GDN_CONV_FUSE`, `GDN_RQ`, `SWIGLU_RQ`, `FINAL_RQ`, `LUCEBOX_FUSION`, `HC_READ_FUSED`, `RMSNORM_INT8_W8A8`, `HYPER_UP_MIX`, `HYPER_UP_MIX_WIDE`, `MOE_COMBINE_SIGMOID`, `MOE_COMBINE_HYPER_APPLY`, `MOE_SCAN_SCATTER`, `MOE_GROUPED_GATE_UP_SWIGLU`, `MOE_PREFILL_FUSED`, `MOE_SHARED_OVERLAP`, `SWIGLU_MOE_DOWN`, `BOUNDARY_I1`, `BOUNDARY_I8`, `BOUNDARY_I9`。また `SHELF_BOUNDARY_I9_SERIAL` で I9 を直列実行） |
 | `SHELF_DFLASH2_COST_TRACE` / `SHELF_DFLASH2_BATCH_PHASE_TRACE` / `SHELF_DFLASH2_BATCH_PHASE_SYNC` / `SHELF_DFLASH2_VERIFY_TIMING_CSV` / `SHELF_DFLASH_PREFILL_TIMING` / `SHELF_DFLASH2_MEASURE_VERIFY_DRAFTS` / `SHELF_DFLASH2_TREE_*` | 未設定 | runtime | DFlash2 のフェーズ別時間・tree verify 検証・詳細トレース出力 |
 
 > [!NOTE]

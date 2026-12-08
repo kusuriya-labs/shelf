@@ -26,6 +26,7 @@ int main() {
     if (!opened.ok()) return 2;
     auto reader = opened.release();
     if (!reader.populate_read().ok()) return 3;
+    if (!reader.advise_dontneed().ok()) return 15;
     const long page = sysconf(_SC_PAGESIZE);
     size_t length = 0;
     auto data = reader.tensor_data("x", length);
