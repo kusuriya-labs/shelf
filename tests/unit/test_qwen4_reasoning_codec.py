@@ -433,6 +433,61 @@ class RealQwen4TokenizerTests(unittest.IsolatedAsyncioTestCase):
                 resp = await client.post("/v1/chat/completions", json=payload)
                 self.assertEqual(resp.status, 200, f"{payload}: {await resp.text()}")
 
+        mixed_r = processor.encode("思考プロセス: 日本語と🫧絵文字とコード `x = 1`\n" * 8)
+        mixed_a = processor.encode("\n\n  最終回答: 🫧😀 def f(x): return x + 1\n" * 12)
+        full_ids = mixed_r + [cap["close_token"]] + mixed_a
+        ref = codec.split_generation(processor, full_ids, thinking=True)
+        parser = codec.new_region_parser(processor, thinking=True)
+        r_parts, a_parts = [], []
+        for tok in full_ids:
+            for d in parser.feed((tok,)):
+                (r_parts if d.region == codec.REASONING else a_parts).append(d.text)
+        for d in parser.finalize():
+            (r_parts if d.region == codec.REASONING else a_parts).append(d.text)
+        self.assertEqual("".join(r_parts), ref.reasoning)
+        self.assertEqual("".join(a_parts), ref.answer)
+        self.assertEqual(ref.reasoning, processor.decode(mixed_r, skip_special_tokens=True))
+        self.assertEqual(ref.answer, processor.decode(mixed_a, skip_special_tokens=True).lstrip())
+
+        self.assertTrue(parser.closed)
+        live = codec.new_region_parser(processor, thinking=False)
+        self.assertEqual("".join(d.text for d in live.feed(processor.encode("abc"))), "abc")
+        self.assertEqual(live.finalize(), [])
+
+        from unittest.mock import patch
+        def rewrite(ids, **kwargs):
+            return "changed" + str(len(ids))
+
+        for obj in (processor, type(processor)):
+            replacement = rewrite if obj is processor else staticmethod(rewrite)
+            with patch.object(obj, "decode", replacement):
+                live = codec.new_region_parser(processor, thinking=False)
+                parts = live.feed([1]) + live.feed([2]) + live.finalize()
+                self.assertEqual("".join(d.text for d in parts), "changed2")
+
+        processor.add_tokens(["added_test_word"])
+        processor.add_special_tokens({"additional_special_tokens": ["<added_test_control>"]})
+        extra = processor.convert_tokens_to_ids(["added_test_word", "<added_test_control>"])
+        ids = mixed_a + extra + mixed_r
+        live = codec.new_region_parser(processor, thinking=False)
+        parts = [d.text for token in ids for d in live.feed([token])]
+        parts.extend(d.text for d in live.finalize())
+        self.assertEqual("".join(parts), processor.decode(ids, skip_special_tokens=True).lstrip())
+        self.assertEqual(codec._decode_raw(processor, extra), processor.decode(extra, skip_special_tokens=False))
+
+        import concurrent.futures
+        prompt_reqs = [
+            parse_chat_request(
+                {"model": "shelf", "messages": [{"role": "user", "content": f"並列テスト #{i} 🫧 " * 64}]},
+                supported_efforts=accepted,
+            )
+            for i in range(16)
+        ]
+        seq_ids = [service.prepare(r).prompt_ids for r in prompt_reqs]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            par_ids = [p.prompt_ids for p in pool.map(service.prepare, prompt_reqs)]
+        self.assertEqual(par_ids, seq_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

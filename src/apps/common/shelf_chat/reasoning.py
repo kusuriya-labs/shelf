@@ -19,13 +19,12 @@ so the state machine is testable without a model.
 
 from __future__ import annotations
 
+from codecs import getincrementaldecoder
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
 
 REASONING = "reasoning"
 ANSWER = "answer"
-
-REPLACEMENT_CHARACTER = "\ufffd"
 
 __all__ = [
     "ANSWER",
@@ -52,6 +51,59 @@ class RegionText:
     answer_tokens: int
 
 
+class _RegionDecoder:
+    def __init__(self, region, start, decode, token_bytes):
+        self.region = region
+        self.start = self.offset = start
+        self.decode = decode
+        self.token_bytes = token_bytes
+        self.utf8 = getincrementaldecoder("utf-8")("replace") if token_bytes else None
+        self.strip_leading = region == ANSWER
+        self.parts: list[str] = []
+        self.closed = False
+        self.resynced = None
+
+    def text(self) -> str:
+        if len(self.parts) > 1:
+            self.parts = ["".join(self.parts)]
+        return self.parts[0] if self.parts else ""
+
+    def resync(self, text: str) -> None:
+        self.parts = [text]
+        self.resynced = text
+        self.offset = self.start
+        self.strip_leading = self.region == ANSWER
+        if self.utf8 is not None:
+            self.utf8.reset()
+
+    def advance(self, ids, end, *, final):
+        if self.closed or (not final and self.utf8 is None):
+            return ""
+        self.closed = final
+        if self.utf8 is None:
+            delta = self.decode(ids[self.start:end])
+        else:
+            raw = b"".join(self.token_bytes(token) for token in ids[self.offset:end])
+            delta = self.utf8.decode(raw, final)
+        self.offset = end
+        if self.strip_leading:
+            delta = delta.lstrip()
+            self.strip_leading = not delta
+        if self.resynced is not None:
+            prefix = self.resynced
+            if not delta.startswith(prefix):
+                if final:
+                    self.parts = [delta]
+                else:
+                    self.resync(prefix)
+                return ""
+            delta = delta[len(prefix):]
+            self.resynced = None
+        if delta:
+            self.parts.append(delta)
+        return delta
+
+
 class GenerationRegionParser:
     """Incremental ``REASONING`` / ``ANSWER`` splitter for one generation.
 
@@ -66,18 +118,22 @@ class GenerationRegionParser:
     """
 
     def __init__(self, decode: Callable[[Sequence[int]], str],
-                 close_ids: Sequence[int], *, thinking: bool = True):
+                 close_ids: Sequence[int], *, thinking: bool = True,
+                 token_bytes: Optional[Callable[[int], bytes]] = None):
         self._decode = decode
+        self._token_bytes = token_bytes
         self._close_ids = tuple(int(token) for token in close_ids)
         self._thinking = bool(thinking)
         self._ids: list[int] = []
         self._scan = 0
         self._cut: Optional[int] = None
-        self._reasoning = ""
-        self._answer = ""
+        self._reasoning_stream = _RegionDecoder(REASONING, 0, decode, token_bytes)
+        self._answer_stream: Optional[_RegionDecoder] = None
         self._finalized = False
         if not self._thinking:
             self._cut = 0
+            self._reasoning_stream.closed = True
+            self._answer_stream = _RegionDecoder(ANSWER, 0, decode, token_bytes)
 
     @property
     def thinking(self) -> bool:
@@ -85,11 +141,13 @@ class GenerationRegionParser:
 
     @property
     def reasoning(self) -> str:
-        return self._reasoning
+        return self._reasoning_stream.text()
 
     @property
     def answer(self) -> str:
-        return self._answer
+        if self._answer_stream is None:
+            return ""
+        return self._answer_stream.text()
 
     @property
     def closed(self) -> bool:
@@ -108,16 +166,19 @@ class GenerationRegionParser:
         return 0 if self._cut is None else len(self._ids) - self._cut
 
     def text(self, region: str) -> str:
-        return self._reasoning if region == REASONING else self._answer
+        return self.reasoning if region == REASONING else self.answer
 
     def emitted(self, region: str) -> str:
         return self.text(region)
 
     def resync(self, region: str, text: str) -> None:
         if region == REASONING:
-            self._reasoning = text
+            self._reasoning_stream.resync(text)
         else:
-            self._answer = text
+            if self._answer_stream is None:
+                start = 0 if self._cut is None else self._cut
+                self._answer_stream = _RegionDecoder(ANSWER, start, self._decode, self._token_bytes)
+            self._answer_stream.resync(text)
 
     def feed(self, token_ids: Sequence[int]) -> list[RegionDelta]:
         if self._finalized:
@@ -134,8 +195,8 @@ class GenerationRegionParser:
 
     def result(self) -> RegionText:
         return RegionText(
-            reasoning=self._reasoning,
-            answer=self._answer,
+            reasoning=self.reasoning,
+            answer=self.answer,
             closed=self.closed,
             reasoning_tokens=self.reasoning_tokens,
             answer_tokens=self.answer_tokens,
@@ -145,13 +206,43 @@ class GenerationRegionParser:
         self._locate_boundary()
         deltas: list[RegionDelta] = []
         if self._cut is None:
-            self._emit(REASONING, self._decode(self._ids), deltas, final=final)
+            safe_end = len(self._ids) - self._partial_close_hold(final=final)
+            delta = self._reasoning_stream.advance(
+                self._ids, safe_end, final=final)
+            if delta:
+                deltas.append(RegionDelta(region=REASONING, text=delta))
             return deltas
-        self._emit(REASONING, self._decode(self._ids[:self._reasoning_end()]),
-                   deltas, final=final)
-        self._emit(ANSWER, self._decode(self._ids[self._cut:]),
-                   deltas, final=final)
+
+        if not self._reasoning_stream.closed:
+            delta = self._reasoning_stream.advance(
+                self._ids, self._reasoning_end(), final=True)
+            if delta:
+                deltas.append(RegionDelta(region=REASONING, text=delta))
+
+        if self._answer_stream is None:
+            self._answer_stream = _RegionDecoder(
+                ANSWER, self._cut, self._decode, self._token_bytes)
+        elif self._answer_stream.start != self._cut:
+            self._answer_stream.start = self._cut
+            self._answer_stream.resync(self._answer_stream.text())
+
+        delta = self._answer_stream.advance(
+            self._ids, len(self._ids), final=final)
+        if delta:
+            deltas.append(RegionDelta(region=ANSWER, text=delta))
         return deltas
+
+    def _partial_close_hold(self, *, final: bool) -> int:
+        if final:
+            return 0
+        width = len(self._close_ids)
+        if width <= 1:
+            return 0
+        max_hold = min(width - 1, len(self._ids))
+        for size in range(max_hold, 0, -1):
+            if tuple(self._ids[-size:]) == self._close_ids[:size]:
+                return size
+        return 0
 
     def _reasoning_end(self) -> int:
         if self._cut is None:
@@ -166,38 +257,20 @@ class GenerationRegionParser:
             return
         limit = len(self._ids) - width
         position = self._scan
-        while position <= limit:
-            if tuple(self._ids[position:position + width]) == self._close_ids:
-                self._cut = position + width
-                return
-            position += 1
-        self._scan = max(self._scan, limit)
-
-    def _emit(self, region: str, full: str, deltas: list[RegionDelta],
-              *, final: bool) -> None:
-        if region == ANSWER:
-            full = full.lstrip()
-            current = self._answer
+        if width == 1:
+            target = self._close_ids[0]
+            while position <= limit:
+                if self._ids[position] == target:
+                    self._cut = position + 1
+                    return
+                position += 1
         else:
-            current = self._reasoning
-
-        if full == current:
-            return
-        if not final and full.endswith(REPLACEMENT_CHARACTER) \
-                and full.startswith(current):
-            return
-        if not full.startswith(current):
-            if not final:
-                return
-            delta = ""
-        else:
-            delta = full[len(current):]
-        if region == ANSWER:
-            self._answer = full
-        else:
-            self._reasoning = full
-        if delta:
-            deltas.append(RegionDelta(region=region, text=delta))
+            while position <= limit:
+                if tuple(self._ids[position:position + width]) == self._close_ids:
+                    self._cut = position + width
+                    return
+                position += 1
+        self._scan = max(self._scan, limit + 1)
 
 
 def split_regions(decode: Callable[[Sequence[int]], str],

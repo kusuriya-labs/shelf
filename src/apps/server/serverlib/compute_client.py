@@ -24,8 +24,28 @@ from typing import AsyncIterator, Optional
 
 _PR_SET_PDEATHSIG = 1
 _STDOUT_LIMIT_BYTES = 16 * 1024 * 1024
+_COOP_JSON_CHUNK = 8192
+_READER_BURST_YIELD = 64
 _SEED_MAX = (1 << 63) - 1
 _libc = ctypes.CDLL(None, use_errno=True) if sys.platform.startswith("linux") else None
+
+
+def _encode_json_line(payload: dict) -> bytes:
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+async def _encode_large_json_line(payload: dict) -> bytes:
+    ids = payload["input_ids"]
+    meta = {key: value for key, value in payload.items() if key != "input_ids"}
+    head = json.dumps(meta, separators=(",", ":"))
+    parts = [head[:-1], ',"input_ids":[' if len(head) > 2 else '"input_ids":[']
+    for offset in range(0, len(ids), _COOP_JSON_CHUNK):
+        if offset:
+            parts.append(",")
+        parts.append(json.dumps(ids[offset:offset + _COOP_JSON_CHUNK], separators=(",", ":"))[1:-1])
+        await asyncio.sleep(0)
+    parts.append("]}\n")
+    return "".join(parts).encode("utf-8")
 
 
 def new_random_seed() -> int:
@@ -138,6 +158,7 @@ class AsyncComputeClient:
         self._mailboxes: dict[int, asyncio.Queue] = {}
         self._control: asyncio.Queue = asyncio.Queue()
         self._write_lock = asyncio.Lock()
+        self._large_encode_lock = asyncio.Lock()
         self._state_changed = asyncio.Condition()
         self._control_lock = asyncio.Lock()
         self._next_request_id = 1
@@ -183,9 +204,11 @@ class AsyncComputeClient:
     async def _read_stdout(self) -> None:
         assert self._proc is not None
         assert self._proc.stdout is not None
+        stdout = self._proc.stdout
+        burst = 0
         try:
             while True:
-                line = await self._proc.stdout.readline()
+                line = await stdout.readline()
 
                 if not line:
                     await self._broadcast_error(ComputeError(
@@ -211,14 +234,16 @@ class AsyncComputeClient:
                             handle.write(json.dumps(record) + "\n")
 
                 if request_id is None:
-                    await self._control.put(event)
-                    continue
-
-                async with self._state_changed:
+                    self._control.put_nowait(event)
+                else:
                     mailbox = self._mailboxes.get(int(request_id))
+                    if mailbox is not None:
+                        mailbox.put_nowait(event)
 
-                if mailbox is not None:
-                    await mailbox.put(event)
+                burst += 1
+                if burst >= _READER_BURST_YIELD:
+                    burst = 0
+                    await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - reader death must reach pending requests
@@ -272,10 +297,12 @@ class AsyncComputeClient:
         if self._proc is None or self._proc.stdin is None:
             raise ComputeError("compute process is not running")
 
-        line = json.dumps(
-            payload,
-            separators=(",", ":"),
-        ).encode("utf-8") + b"\n"
+        input_ids = payload.get("input_ids")
+        if isinstance(input_ids, list) and len(input_ids) >= _COOP_JSON_CHUNK:
+            async with self._large_encode_lock:
+                line = await _encode_large_json_line(payload)
+        else:
+            line = _encode_json_line(payload)
 
         async with self._write_lock:
             if self._reader_error is not None:
@@ -283,8 +310,8 @@ class AsyncComputeClient:
             if self._proc is None or self._proc.stdin is None:
                 raise ComputeError("compute process is not running")
             try:
-                self._proc.stdin.write(line)
                 await self._proc.stdin.drain()
+                self._proc.stdin.write(line)
             except (BrokenPipeError, ConnectionResetError) as exc:
                 raise ComputeError("compute process closed its stdin") from exc
 
@@ -563,11 +590,12 @@ class AsyncComputeClient:
                     return
 
         finally:
-            if sent and not completed:
-                await self.cancel(request_id)
-                await self._drain_terminal(mailbox)
-
-            await self._end_request(request_id)
+            try:
+                if sent and not completed:
+                    await self.cancel(request_id)
+                    await self._drain_terminal(mailbox)
+            finally:
+                await self._end_request(request_id)
 
     # ----------------------------------------------------------------- shutdown
 

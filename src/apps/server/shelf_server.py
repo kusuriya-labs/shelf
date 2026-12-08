@@ -398,16 +398,25 @@ async def handle_responses(request: web.Request) -> web.Response:
             f"internal error: {exc}", code="internal_error"), status=500)
 
 
+_JSON_OFFLOAD_BYTES = 256 * 1024
+
+
+def _parse_json(raw: bytes):
+    return json.loads(raw.decode("utf-8"))
+
+
 async def _read_json(request: web.Request):
     try:
-        raw = await request.text()
-    except (UnicodeDecodeError, web.HTTPRequestEntityTooLarge) as exc:
-        raise OpenAIProtocolError(f"invalid request body: {exc}") from exc
+        raw = await request.read()
+    except web.HTTPRequestEntityTooLarge as exc:
+        raise OpenAIProtocolError("request body exceeds 16 MiB", status=413) from exc
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
+        if len(raw) >= _JSON_OFFLOAD_BYTES:
+            return await asyncio.to_thread(_parse_json, raw)
+        return _parse_json(raw)
+    except (ValueError, RecursionError) as exc:
         raise OpenAIProtocolError(
-            f"request body is not valid JSON: {exc}") from exc
+            f"request body is not valid UTF-8 JSON: {exc}") from exc
 
 
 async def _finish_stream(response: web.StreamResponse, body: dict) -> None:
@@ -541,7 +550,7 @@ async def handle_readiness(request: web.Request) -> web.Response:
 def create_app(service: ChatService, compute: AsyncComputeClient,
                server_meta: dict | None = None) -> web.Application:
     app = web.Application(
-        client_max_size=4 * 1024 * 1024
+        client_max_size=16 * 1024 * 1024
     )
 
     app["chat_service"] = service
@@ -976,6 +985,10 @@ async def _serve(opts) -> int:
         codec.load_processor, opts.model_dir, max_seq_len=opts.max_seq_len)
     if is_hy4:
         prompt_processor._shelf_hy4 = True
+    for attr in ("_shelf_reasoning_capability", "_shelf_reasoning_close_ids"):
+        cached = getattr(processor, attr, None)
+        if cached is not None and codec.supports_parallel_prepare(prompt_processor):
+            setattr(prompt_processor, attr, cached)
 
     compute = AsyncComputeClient(
         build_compute_argv(opts),

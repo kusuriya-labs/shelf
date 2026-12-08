@@ -18,14 +18,17 @@ from serverlib.chat_service import AssistantResult, ChatService, ContentDelta, R
 from serverlib.openai_protocol import OpenAIProtocolError, encode_chat_completion, parse_chat_request
 
 
-class Processor:
-    _shelf_reasoning_close_ids = (1000,)
+def processor():
+    from tokenizers import Tokenizer, decoders, models
+    from transformers import TokenizersBackend
+    from transformers.convert_slow_tokenizer import bytes_to_unicode
 
-    def apply_chat_template(self, *args, **kwargs):
-        return [5000, 5001]
-
-    def decode(self, ids, skip_special_tokens=True):
-        return bytes(x for x in ids if x < 256).decode("utf-8", errors="replace")
+    backend = Tokenizer(models.BPE({char: byte for byte, char in bytes_to_unicode().items()}, []))
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = TokenizersBackend(tokenizer_object=backend, clean_up_tokenization_spaces=False)
+    tokenizer.apply_chat_template = lambda *args, **kwargs: [5000, 5001]
+    tokenizer._shelf_reasoning_close_ids = (1000,)
+    return tokenizer
 
 
 class Compute:
@@ -68,7 +71,7 @@ async def run(checker):
 
     async def sample(text, stops, thinking=False):
         compute = Compute(text)
-        service = ChatService(Processor(), compute, "shelf", 1000)
+        service = ChatService(processor(), compute, "shelf", 1000)
         req = request(stop=stops, chat_template_kwargs={"enable_thinking": thinking})
         events = [event async for event in service.stream(req)]
         return compute, events
@@ -78,7 +81,7 @@ async def run(checker):
     checker.check("stream-content", "".join(e.text for e in events if isinstance(e, ContentDelta)) == "before ", repr(events))
     checker.check("stream-cancel-usage", compute.cancelled == 1 and isinstance(events[-1], StreamDone) and events[-1].finish_reason == "stop" and events[-1].completion_tokens == len("before STOP"), repr(events))
     compute = Compute(data)
-    service = ChatService(Processor(), compute, "shelf", 1000)
+    service = ChatService(processor(), compute, "shelf", 1000)
     result = await service.complete(request(stop="STOP", chat_template_kwargs={"enable_thinking": False}))
     checker.check("nonstream-parity", result.content == "before " and result.finish_reason == "stop" and result.completion_tokens == len("before STOP") and compute.cancelled == 1, repr(result))
     compute, events = await sample(list("abc ST".encode()), "STOP")
@@ -102,7 +105,7 @@ async def run(checker):
             return ({"tool_calls": [{"function": {"name": "f", "arguments": {"value": "STOP"}}}]}, [])
     tool = {"type": "function", "function": {"name": "f"}}
     compute = Compute(list("<tool_call>STOP</tool_call>".encode()))
-    service = ChatService(Processor(), compute, "shelf", 1000)
+    service = ChatService(processor(), compute, "shelf", 1000)
     with patch("serverlib.chat_service.codec.new_response_parser", return_value=FakeParser()):
         events = [e async for e in service.stream(request(stop="STOP", tools=[tool], chat_template_kwargs={"enable_thinking": False}))]
     checker.check("tool-markup-excluded", any(isinstance(e, ToolCallDelta) and "STOP" in e.arguments for e in events) and events[-1].finish_reason == "length" and compute.cancelled == 0, repr(events))
@@ -116,7 +119,7 @@ async def run(checker):
                     [{"type": "region_close", "field": "tool_calls", "value": call}])
     unfinished = list("<tool_call>\n<function=f>\n<parameter=x>\npartial".encode())
     compute = Compute(unfinished)
-    service = ChatService(Processor(), compute, "shelf", 1000)
+    service = ChatService(processor(), compute, "shelf", 1000)
     with patch("serverlib.chat_service.codec.new_response_parser", return_value=IncompleteParser()):
         events = [e async for e in service.stream(request(tools=[tool], chat_template_kwargs={"enable_thinking": False}))]
     checker.check("truncated-tool-stream-not-invented", not any(isinstance(e, (ToolCallDelta, ContentDelta)) for e in events)
@@ -125,14 +128,14 @@ async def run(checker):
     class CompleteCompute:
         async def generate(self, *args, **kwargs):
             return {"generated_ids": unfinished, "finish_reason": "length"}
-    service = ChatService(Processor(), CompleteCompute(), "shelf", 1000)
+    service = ChatService(processor(), CompleteCompute(), "shelf", 1000)
     with patch("serverlib.chat_service.codec.parse_answer", return_value={"content": "", "tool_calls": []}) as parse:
         result = await service.complete(request(tools=[tool], chat_template_kwargs={"enable_thinking": False}))
     checker.check("truncated-tool-nonstream-not-invented", result.finish_reason == "length" and not result.tool_calls
                   and parse.call_args.args[1] == "", repr(result))
 
     shared = Compute(list("alpha STOP trailing".encode()))
-    service = ChatService(Processor(), shared, "shelf", 1000)
+    service = ChatService(processor(), shared, "shelf", 1000)
     first, second = await asyncio.gather(service.complete(request(stop="STOP", chat_template_kwargs={"enable_thinking": False})), service.complete(request(stop="NEVER", chat_template_kwargs={"enable_thinking": False})))
     checker.check("concurrent-isolation", first.content == "alpha " and second.content == "alpha STOP trailing" and shared.cancelled == 1 and shared.completed == 1, repr((first, second)))
     both = AssistantResult(content="prefix", tool_calls=[{"function": {"name": "f", "arguments": "{}"}}], finish_reason="stop", prompt_tokens=2, completion_tokens=3)
@@ -140,7 +143,7 @@ async def run(checker):
     checker.check("content-with-prior-tool-call", message["content"] == "prefix" and bool(message["tool_calls"]), repr(message))
 
     compute = Compute(data)
-    service = ChatService(Processor(), compute, "shelf", 1000)
+    service = ChatService(processor(), compute, "shelf", 1000)
     async with TestClient(TestServer(create_app(service, compute))) as client:
         body = {"model": "shelf", "messages": [{"role": "user", "content": "hi"}], "stop": "STOP", "chat_template_kwargs": {"enable_thinking": False}}
         response = await client.post("/v1/chat/completions", json=body)

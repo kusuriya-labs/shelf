@@ -15,6 +15,7 @@ class ResponseStream:
         self.sequence = 0
         self.current = None
         self.key = None
+        self._parts: list[str] = []
 
     def event(self, kind, **values):
         payload = {"type": kind, "sequence_number": self.sequence, **values}
@@ -30,17 +31,22 @@ class ResponseStream:
         if self.current is None:
             return []
         item = self.current
+        accumulated = "".join(self._parts)
+        self._parts = []
         index = len(self.response["output"])
         base = {"item_id": item["id"], "output_index": index}
         events = []
         if item["type"] == "message":
             part = item["content"][0]
+            part["text"] = accumulated
             events.append(self.event("response.output_text.done", **base, content_index=0, text=part["text"], logprobs=[]))
             events.append(self.event("response.content_part.done", **base, content_index=0, part=part.copy()))
         elif item["type"] == "reasoning":
-            events.append(self.event("response.reasoning_text.done", **base, content_index=0, text=item["content"][0]["text"]))
+            item["content"][0]["text"] = accumulated
+            events.append(self.event("response.reasoning_text.done", **base, content_index=0, text=accumulated))
         else:
-            events.append(self.event("response.function_call_arguments.done", **base, arguments=item["arguments"]))
+            item["arguments"] = accumulated
+            events.append(self.event("response.function_call_arguments.done", **base, arguments=accumulated))
         if "status" in item:
             item["status"] = "completed"
         self.response["output"].append(item)
@@ -69,6 +75,7 @@ class ResponseStream:
             else:
                 item = {"id": "fc_" + uuid.uuid4().hex, "type": kind, "status": "in_progress", "call_id": delta.call_id, "name": delta.name or "", "arguments": ""}
             self.current, self.key = item, key
+            self._parts = []
             events.append(self.event("response.output_item.added", output_index=index, item=item.copy()))
             if kind == "message":
                 part = {"type": "output_text", "text": "", "annotations": []}
@@ -81,12 +88,12 @@ class ResponseStream:
         if kind == "function_call":
             if delta.name:
                 item["name"] = delta.name
-            item["arguments"] += delta.arguments
             if delta.arguments:
+                self._parts.append(delta.arguments)
                 events.append(self.event("response.function_call_arguments.delta", **base, delta=delta.arguments))
         else:
-            item["content"][0]["text"] += delta.text
             if delta.text:
+                self._parts.append(delta.text)
                 extra = {"logprobs": []} if kind == "message" else {}
                 events.append(self.event("response.output_text.delta" if kind == "message" else "response.reasoning_text.delta", **base, content_index=0, delta=delta.text, **extra))
         return events
@@ -96,7 +103,7 @@ class ResponseStream:
         self.response["status"] = "incomplete" if done.finish_reason == "length" else "completed"
         if self.response["status"] == "incomplete":
             self.response["incomplete_details"] = {"reason": "max_output_tokens"}
-        self.response["usage"] = usage(done.prompt_tokens, done.completion_tokens, done.cached_tokens)
+        self.response["usage"] = usage(done.prompt_tokens, done.completion_tokens, done.cached_tokens, done.reasoning_tokens)
         events.append(self.event("response." + self.response["status"], response=self.response))
         return events
 

@@ -2389,6 +2389,12 @@ shelf-bench pp --model-dir <qwen38-27b-exl3-4bpw-mul24> --mode forward --prompt-
 shelf-compute --model-dir <qwen38-27b-exl3-4bpw-mul24> --dflash2-model-dir <dflash2-drafter-exl3-4bpw-mul24> --dflash2-drafts 7 --kv-cache-dtype <bf16|fp8|rotg4:k4v4|rotg4:k5v4> --temperature 0 --max-new-tokens 128
 ```
 
+## Qwen4 のサーバー側ストリーミング処理
+
+Threadripper PRO 3995WX、Python 3.12、Transformers 5.14.1 と Qwen4-35B-A3B の実 tokenizer で測定した。日本語・結合文字・絵文字・コードを含む固定列を 8,192 トークンに切り、中央に思考終了トークンを置いた。GPU 推論とネットワーク I/O は計測から除いた。
+
+1 トークンずつパーサーに渡して両領域の出力を連結すると、一括デコードと完全に一致した。各トークンで領域全体をデコードする場合は 17.73 秒（1 回）、UTF-8 のデコード状態を保持する場合は 28.1 ms（7 回の中央値、約 29.1 万 token/s）だった。
+
 ## 記録規則
 
 - 新しい計測をしていない数値は更新しない。

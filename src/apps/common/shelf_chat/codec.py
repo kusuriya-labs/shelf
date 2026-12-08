@@ -197,6 +197,96 @@ def _render(processor, messages, tools, enable_thinking, add_generation_prompt,
     return _flatten_ids(ids)
 
 
+def _original_method(obj, name, module, qualname):
+    method = getattr(obj, name, None)
+    code = getattr(method, "__code__", None)
+    return (name not in vars(obj) and getattr(method, "__module__", None) == module
+            and getattr(code, "co_qualname", None) == qualname)
+
+
+def _tokenizer_family(tok):
+    cls = type(tok)
+    if cls.__module__.startswith("transformers_modules."):
+        if cls.__module__.endswith(".tokenization_qwen4") and cls.__name__ == "Qwen4Tokenizer":
+            return "qwen4"
+        if cls.__module__.endswith(".tokenization_plamo") and cls.__name__ == "Plamo3Tokenizer":
+            return "plamo3"
+    if (cls.__module__, cls.__name__) in (
+        ("transformers.tokenization_utils_tokenizers", "TokenizersBackend"),
+        ("transformers.models.qwen2.tokenization_qwen2", "Qwen2Tokenizer"),
+    ):
+        return "fast"
+    return None
+
+
+def supports_parallel_prepare(tok):
+    family = _tokenizer_family(tok)
+    if family == "qwen4":
+        module = type(tok).__module__
+        return all(_original_method(tok, name, module, "Qwen4Tokenizer." + name)
+                   for name in ("apply_chat_template", "encode"))
+    if family == "fast":
+        module = "transformers.tokenization_utils_base"
+        backend = tok.backend_tokenizer
+        return (backend.truncation is None and backend.padding is None
+                and backend.encode_special_tokens == tok.split_special_tokens
+                and all(_original_method(tok, name, module, "PreTrainedTokenizerBase." + name)
+                        for name in ("apply_chat_template", "encode")))
+    return False
+
+
+def _stream_token_bytes(tok):
+    family = _tokenizer_family(tok)
+    if family is None or tok.clean_up_tokenization_spaces:
+        return None
+    base = "transformers.tokenization_utils_base"
+    module = type(tok).__module__
+    if family == "qwen4":
+        if not _original_method(tok, "decode", module, "Qwen4Tokenizer.decode"):
+            return None
+    elif not _original_method(tok, "decode", base, "PreTrainedTokenizerBase.decode"):
+        return None
+    if family == "fast":
+        from tokenizers.decoders import ByteLevel
+        from transformers.convert_slow_tokenizer import bytes_to_unicode
+
+        backend = tok.backend_tokenizer
+        if (type(backend.decoder) is not ByteLevel or not _original_method(
+                tok, "_decode", "transformers.tokenization_utils_tokenizers", "TokenizersBackend._decode")):
+            return None
+        special = {i for i, token in backend.get_added_tokens_decoder().items() if token.special}
+        byte_map = {char: value for value, char in bytes_to_unicode().items()}
+
+        def token_bytes(token):
+            piece = backend.id_to_token(token) if token not in special else None
+            if piece is None:
+                return b""
+            try:
+                return bytes(byte_map[char] for char in piece)
+            except KeyError:
+                return piece.encode("utf-8")
+        return token_bytes
+
+    if not (_original_method(tok, "_decode", "transformers.tokenization_python", "PythonBackend._decode")
+            and _original_method(tok, "convert_tokens_to_string", module,
+                                 type(tok).__name__ + ".convert_tokens_to_string")
+            and _original_method(tok, "convert_ids_to_tokens", "transformers.tokenization_python",
+                                 "PythonBackend.convert_ids_to_tokens")):
+        return None
+    special = set(tok.all_special_ids)
+
+    def token_bytes(token):
+        if token in special:
+            return b""
+        piece = tok.convert_ids_to_tokens(token)
+        if family == "qwen4":
+            return bytes(tok.byte_decoder[char] for char in piece)
+        if piece.startswith("<0x"):
+            return bytes([int(piece[3:5], 16)])
+        return piece.encode("utf-8")
+    return token_bytes
+
+
 def decode_generated(processor, generated_ids: Iterable[int]) -> str:
     """Decode generated token IDs exactly like the Shelf CLI does."""
     return processor.decode(list(generated_ids), skip_special_tokens=True)
@@ -282,6 +372,7 @@ def new_region_parser(processor, *, thinking: bool):
         lambda ids: decode_generated(processor, ids),
         reasoning_close_ids(processor) if thinking else (),
         thinking=thinking,
+        token_bytes=_stream_token_bytes(processor),
     )
 
 
@@ -290,7 +381,7 @@ def split_generation(processor, generated_ids: Iterable[int], *,
     """Split one complete generation into reasoning and answer text."""
     ids = [int(token) for token in generated_ids]
     return reasoning.split_regions(
-        lambda chunk: decode_generated(processor, chunk),
+        lambda ids: decode_generated(processor, ids),
         ids,
         reasoning_close_ids(processor) if thinking else (),
         thinking=thinking,

@@ -135,6 +135,9 @@ def log_tokens(generated_ids) -> None:
         pass
 
 
+_PREPARE_CONCURRENCY = min(6, max(2, os.cpu_count() or 4))
+
+
 class ChatService:
     def __init__(self, processor, compute, model_name: str, max_seq_len: int,
                  inference_budget_tokens: int = 32768,
@@ -146,7 +149,12 @@ class ChatService:
                  reasoning_open_token: int = -1):
         self._processor = processor
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
-        self._prepare_lock = threading.Lock()
+        if codec.supports_parallel_prepare(self._prompt_processor):
+            if not getattr(self._prompt_processor, "_shelf_hy4", False):
+                codec.reasoning_capability(self._prompt_processor)
+            self._prepare_lock = threading.BoundedSemaphore(_PREPARE_CONCURRENCY)
+        else:
+            self._prepare_lock = threading.Lock()
         self._compute = compute
         self._model_name = model_name
         self._max_seq_len = max_seq_len
@@ -520,9 +528,10 @@ class ChatService:
         try:
             async for event in stream:
                 if "token_id" in event:
-                    generated.append(int(event["token_id"]))
+                    token_id = int(event["token_id"])
+                    generated.append(token_id)
                     tracker["tokens"] = len(generated)
-                    for delta in regions.feed(generated[-1:]):
+                    for delta in regions.feed((token_id,)):
                         tracker["reasoning_tokens"] = regions.reasoning_tokens
                         yield _region_event(delta)
                 elif "done" in event:
@@ -530,15 +539,16 @@ class ChatService:
                     final_ids = [int(x) for x in done.get("generated_ids", generated)]
                     log_tokens(final_ids)
                     tracker["tokens"] = len(final_ids)
-                    for delta in self._region_tail(regions, generated, final_ids):
-                        tracker["reasoning_tokens"] = regions.reasoning_tokens
+                    reasoning_tokens, tail = self._region_tail(regions, generated, final_ids)
+                    tracker["reasoning_tokens"] = reasoning_tokens
+                    for delta in tail:
                         yield _region_event(delta)
                     yield StreamDone(map_finish_reason(
                         str(done.get("finish_reason", "")), has_tool_calls=False),
                         prompt_tokens=len(prepared.prompt_ids),
                         completion_tokens=len(final_ids),
                         cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
-                        reasoning_tokens=regions.reasoning_tokens)
+                        reasoning_tokens=reasoning_tokens)
                     return
         except ComputeInvalidArgument as exc:
             raise OpenAIProtocolError(str(exc)) from exc
@@ -665,7 +675,7 @@ class ChatService:
         regions = codec.new_region_parser(
             self._processor, thinking=prepared.enable_thinking)
         parser = codec.new_response_parser(self._processor)
-        state: dict[str, Any] = {"content": "", "calls": 0, "answer": ""}
+        state: dict[str, Any] = {"content_parts": [], "calls": 0, "answer_parts": []}
         generated: list[int] = []
         done: dict | None = None
 
@@ -673,9 +683,10 @@ class ChatService:
         try:
             async for event in stream:
                 if "token_id" in event:
-                    generated.append(int(event["token_id"]))
+                    token_id = int(event["token_id"])
+                    generated.append(token_id)
                     tracker["tokens"] = len(generated)
-                    for delta in regions.feed(generated[-1:]):
+                    for delta in regions.feed((token_id,)):
                         tracker["reasoning_tokens"] = regions.reasoning_tokens
                         for item in self._consume_region(delta, parser, state):
                             yield item
@@ -684,8 +695,9 @@ class ChatService:
                     final_ids = [int(x) for x in done.get("generated_ids", generated)]
                     log_tokens(final_ids)
                     tracker["tokens"] = len(final_ids)
-                    for delta in self._region_tail(regions, generated, final_ids):
-                        tracker["reasoning_tokens"] = regions.reasoning_tokens
+                    reasoning_tokens, tail = self._region_tail(regions, generated, final_ids)
+                    tracker["reasoning_tokens"] = reasoning_tokens
+                    for delta in tail:
                         for item in self._consume_region(delta, parser, state):
                             yield item
 
@@ -697,12 +709,12 @@ class ChatService:
                             code="tool_parse_failure",
                         ) from exc
 
-                    _, complete = _complete_tool_text(state["answer"])
+                    _, complete = _complete_tool_text("".join(state["answer_parts"]))
                     if not complete:
                         if done.get("finish_reason") != "length":
                             raise ChatServiceError("incomplete tool call", code="tool_parse_failure")
                         final_events = []
-                        message = {"content": state["content"], "tool_calls": []}
+                        message = {"content": "".join(state["content_parts"]), "tool_calls": []}
                     if final_events:
                         for item in self._feed_parser(parser, "", state,
                                                       events=final_events):
@@ -726,14 +738,15 @@ class ChatService:
             prompt_tokens=len(prepared.prompt_ids),
             completion_tokens=len(final_ids),
             cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
-            reasoning_tokens=regions.reasoning_tokens)
+            reasoning_tokens=reasoning_tokens)
 
     def _region_tail(self, regions, generated: list[int],
-                     final_ids: list[int]) -> list[Any]:
+                     final_ids: list[int]):
         """Flush the incremental parser against the authoritative done tokens."""
         if final_ids[:len(generated)] == generated:
             deltas = regions.feed(final_ids[len(generated):])
-            return list(deltas) + list(regions.finalize())
+            deltas.extend(regions.finalize())
+            return regions.reasoning_tokens, deltas
 
         split = codec.split_generation(
             self._processor, final_ids, thinking=regions.thinking)
@@ -746,17 +759,15 @@ class ChatService:
                     "compute token stream diverged from done.generated_ids",
                     code="compute_error")
             tail = text[len(emitted):]
-            regions.resync(region, text)
             if tail:
                 deltas.append(reasoning.RegionDelta(region, tail))
-        regions.finalize()
-        return deltas
+        return split.reasoning_tokens, deltas
 
     def _consume_region(self, delta, parser, state: dict):
         if delta.region == codec.REASONING:
             yield ReasoningDelta(delta.text)
             return
-        state["answer"] += delta.text
+        state["answer_parts"].append(delta.text)
         for item in self._feed_parser(parser, delta.text, state):
             yield item
 
@@ -793,7 +804,7 @@ class ChatService:
                 self._validate_forced_name(request, call["function"]["name"])
 
     def _content_delta(self, state: dict, chunk: str) -> str:
-        state["content"] += chunk
+        state["content_parts"].append(chunk)
         return chunk
 
     def _finalize_tool_calls(self, message, state: dict):
@@ -804,10 +815,11 @@ class ChatService:
                 state["calls"] += 1
                 yield delta
         content = message.get("content") or ""
-        if content.startswith(state["content"]):
-            tail = content[len(state["content"]):]
+        emitted = "".join(state["content_parts"])
+        if content.startswith(emitted):
+            tail = content[len(emitted):]
             if tail:
-                state["content"] += tail
+                state["content_parts"].append(tail)
                 yield ContentDelta(tail)
 
 

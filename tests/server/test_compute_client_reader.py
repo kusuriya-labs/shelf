@@ -9,9 +9,11 @@ GPU と model は不要。
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -45,6 +47,11 @@ for line in sys.stdin:
             payload = {"event": "done", "request_id": rid,
                        "generated_ids": list(range(30000)),
                        "finish_reason": "length"}
+        elif mode == "echo_input":
+            ids = request["input_ids"]
+            payload = {"event": "done", "request_id": rid,
+                       "generated_ids": ids,
+                       "finish_reason": "stop"}
         else:
             payload = {"event": "token", "request_id": [], "token_id": 7}
         sys.stdout.write(json.dumps(payload) + "\n")
@@ -113,8 +120,40 @@ async def delayed_grammar_test(checker: Checker) -> None:
                   and [item["bitmask"] for item in sent[1:]] == ["initial", "next"], repr(sent))
 
 
+async def cancellation_during_send(checker):
+    client = compute_client.AsyncComputeClient([])
+    draining = asyncio.Event()
+    resume = asyncio.Event()
+    written = []
+
+    class Pipe:
+        async def drain(self):
+            draining.set()
+            await resume.wait()
+
+        def write(self, line):
+            payload = json.loads(line)
+            written.append(payload["op"])
+            if payload["op"] == "cancel":
+                client._mailboxes[payload["request_id"]].put_nowait({"event": "done"})
+
+    client._proc = SimpleNamespace(stdin=Pipe())
+    task = asyncio.create_task(client.generate(PROMPT, 10))
+    await draining.wait()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    checker.check("cancel-before-write", written == [] and client.inflight == 0)
+    resume.set()
+    task = asyncio.create_task(client.generate(PROMPT, 10))
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    checker.check("cancel-after-write", written == ["generate", "cancel"] and client.inflight == 0)
+
+
 async def run(checker: Checker) -> None:
     await delayed_grammar_test(checker)
+    await cancellation_during_send(checker)
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "fake_compute.py"
         script.write_text(FAKE_COMPUTE, encoding="utf-8")
@@ -147,6 +186,20 @@ async def run(checker: Checker) -> None:
             checker.check("huge-done-delivered", False, repr(exc))
         finally:
             await huge.shutdown()
+
+        echo = compute_client.AsyncComputeClient(
+            [sys.executable, "-I", str(script), "echo_input"], max_inflight=16)
+        await echo.start()
+        try:
+            sizes = [1, 8191, 8192, 8193, 20000, 32768, 65536, 100000] * 2
+            prompts = [list(range(i, i + size)) for i, size in enumerate(sizes)]
+            replies = await asyncio.wait_for(asyncio.gather(
+                *(echo.generate(ids, 4) for ids in prompts)), timeout=15)
+            checker.check("concurrent-json-lines", all(
+                done["generated_ids"] == ids for done, ids in zip(replies, prompts)),
+                f"sizes={sizes}")
+        finally:
+            await echo.shutdown()
 
         fault = compute_client.AsyncComputeClient(
             [sys.executable, "-I", str(script), "fault"], max_inflight=1)

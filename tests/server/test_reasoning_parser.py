@@ -29,13 +29,17 @@ class ByteDecoder:
         return data.decode("utf-8", errors="replace")
 
 
+def token_bytes(token):
+    return bytes([token]) if token < 1000 else b""
+
+
 def tokenize(text: str) -> list[int]:
     return list(text.encode("utf-8"))
 
 
 def run(ids, *, thinking=True, close=(CLOSE,), chunk_sizes=None):
     parser = reasoning.GenerationRegionParser(
-        ByteDecoder(), close, thinking=thinking)
+        ByteDecoder(), close, thinking=thinking, token_bytes=token_bytes)
     deltas = []
     if chunk_sizes is None:
         deltas.extend(parser.feed(ids))
@@ -133,10 +137,29 @@ def main() -> int:
 
     textual = tuple(tokenize("</think>"))
     ids = tokenize("think text") + list(textual) + tokenize("answer")
-    parser, _ = run(ids, close=textual, chunk_sizes=[1] * len(ids))
+    parser, deltas = run(ids, close=textual, chunk_sizes=[1] * len(ids))
     checker.check("textual-close-not-leaked",
                   parser.reasoning == "think text" and parser.answer == "answer",
                   repr(parser.result()))
+    checker.check("textual-close-deltas-no-leak",
+                  collect(deltas, reasoning.REASONING) == "think text"
+                  and collect(deltas, reasoning.ANSWER) == "answer",
+                  repr(deltas))
+
+    ids = tokenize("think </thi more") + list(textual) + tokenize("ans")
+    parser, deltas = run(ids, close=textual, chunk_sizes=[1] * len(ids))
+    checker.check("partial-close-false-alarm",
+                  parser.reasoning == "think </thi more" and parser.answer == "ans"
+                  and collect(deltas, reasoning.REASONING) == "think </thi more"
+                  and collect(deltas, reasoning.ANSWER) == "ans",
+                  repr(deltas))
+
+    ids = tokenize("think </thi")
+    parser, deltas = run(ids, close=textual, chunk_sizes=[1] * len(ids))
+    checker.check("partial-close-unclosed-flushed",
+                  parser.reasoning == "think </thi" and not parser.closed
+                  and collect(deltas, reasoning.REASONING) == "think </thi",
+                  repr(deltas))
 
     ids = tokenize("reason") + [CLOSE] + tokenize("answer")
     parser, deltas = run(ids, chunk_sizes=[6, 1, 6])
@@ -184,6 +207,113 @@ def main() -> int:
                   result.reasoning == "a" and result.answer == "b"
                   and result.reasoning_tokens == 1,
                   repr(result))
+
+    decoded_tokens = 0
+
+    def counting_bytes(token):
+        nonlocal decoded_tokens
+        decoded_tokens += 1
+        return token_bytes(token)
+
+    long_r = tokenize("R" + "あいうえおabc" * 50)
+    long_a = tokenize("\n\nA" + "漢字テストxyz😀🫧" * 80)
+    long_ids = long_r + [CLOSE] + long_a
+    parser = reasoning.GenerationRegionParser(ByteDecoder(), (CLOSE,), token_bytes=counting_bytes)
+    deltas = []
+    for tok in long_ids:
+        deltas.extend(parser.feed((tok,)))
+    deltas.extend(parser.finalize())
+    ref = reasoning.split_regions(ByteDecoder(), long_ids, (CLOSE,))
+    checker.check("linear-decode-parity",
+                  parser.reasoning == ref.reasoning and parser.answer == ref.answer
+                  and collect(deltas, reasoning.REASONING) == ref.reasoning
+                  and collect(deltas, reasoning.ANSWER) == ref.answer,
+                  f"r_match={parser.reasoning == ref.reasoning} a_match={parser.answer == ref.answer}")
+    checker.check("linear-decode-budget",
+                  decoded_tokens == len(long_ids) - 1,
+                  f"decoded_tokens={decoded_tokens} n={len(long_ids)}")
+
+    def sp_decode(chunk) -> str:
+        pieces = []
+        for token in chunk:
+            if token == 999:
+                continue
+            pieces.append(" hello" if token == 1 else " world" if token == 2 else "\n")
+        out = "".join(pieces)
+        return out[1:] if out.startswith(" ") else out
+
+    sp_r = [1, 2, 999, 1, 2] * 12
+    sp_a = [3, 3, 1, 2, 999, 1, 2] * 12
+    sp_ids = sp_r + [CLOSE] + sp_a
+    sp_parser = reasoning.GenerationRegionParser(sp_decode, (CLOSE,))
+    sp_deltas = []
+    for tok in sp_ids:
+        sp_deltas.extend(sp_parser.feed((tok,)))
+    sp_deltas.extend(sp_parser.finalize())
+    sp_ref = reasoning.split_regions(sp_decode, sp_ids, (CLOSE,))
+    checker.check("sentencepiece-window-parity",
+                  sp_parser.reasoning == sp_ref.reasoning
+                  and sp_parser.answer == sp_ref.answer
+                  and collect(sp_deltas, reasoning.REASONING) == sp_ref.reasoning
+                  and collect(sp_deltas, reasoning.ANSWER) == sp_ref.answer,
+                  f"got={(sp_parser.reasoning[:30], sp_parser.answer[:30])} ref={(sp_ref.reasoning[:30], sp_ref.answer[:30])}")
+
+    mixed_ids = (
+        tokenize("開始🫧") + [0xFF] + tokenize("継続😀" * 15)
+        + [CLOSE]
+        + tokenize("　 \n") + tokenize("🫧回答") + [0xFF] + tokenize("終😀" * 15)
+    )
+    m_parser, m_deltas = run(mixed_ids, chunk_sizes=[1] * len(mixed_ids))
+    m_ref = reasoning.split_regions(ByteDecoder(), mixed_ids, (CLOSE,))
+    checker.check("utf8-invalid-byte-window-parity",
+                  m_parser.reasoning == m_ref.reasoning
+                  and m_parser.answer == m_ref.answer
+                  and collect(m_deltas, reasoning.REASONING) == m_ref.reasoning
+                  and collect(m_deltas, reasoning.ANSWER) == m_ref.answer,
+                  repr((m_parser.reasoning[:20], m_parser.answer[:20])))
+
+    def non_monotonic_decode(chunk) -> str:
+        text = ByteDecoder()(chunk)
+        return text.replace(" .", ".")
+
+    nm_ids = tokenize("hello . world .")
+    nm_parser = reasoning.GenerationRegionParser(non_monotonic_decode, (CLOSE,), thinking=False)
+    nm_deltas = []
+    for tok in nm_ids:
+        nm_deltas.extend(nm_parser.feed((tok,)))
+    nm_deltas.extend(nm_parser.finalize())
+    checker.check("non-monotonic-fallback",
+                  collect(nm_deltas, reasoning.ANSWER) == nm_parser.answer == "hello. world.",
+                  repr(nm_parser.answer))
+
+    mixed = "é漢🫧e\u0301\ufffd"
+    parser = reasoning.GenerationRegionParser(ByteDecoder(), (CLOSE,), token_bytes=token_bytes)
+    deltas = []
+    for token in tokenize(mixed):
+        deltas.extend(parser.feed([token]))
+    checker.check("literal-replacement", collect(deltas, reasoning.REASONING) == mixed, repr(deltas))
+    parser.feed([CLOSE] + tokenize(" \t　"))
+    parser.resync(reasoning.ANSWER, "")
+    first = parser.feed(tokenize("答"))
+    parser.resync(reasoning.ANSWER, "答")
+    tail = parser.feed(tokenize(" 案")) + parser.finalize()
+    checker.check("resync-mid-answer", collect(first + tail, reasoning.ANSWER) == "答 案"
+                  and parser.answer == "答 案", repr(tail))
+
+    parser = reasoning.GenerationRegionParser(ByteDecoder(), (CLOSE,), token_bytes=token_bytes)
+    parser.feed(tokenize("reason"))
+    parser.resync(reasoning.ANSWER, "ans")
+    tail = parser.feed([CLOSE] + tokenize(" answer")) + parser.finalize()
+    checker.check("resync-before-close", parser.answer == "answer"
+                  and collect(tail, reasoning.ANSWER) == "wer", repr(tail))
+
+    for suffix in ("x", "aba", "abab   "):
+        raw = tokenize("ab" + suffix)
+        parser, deltas = run(raw, close=tuple(tokenize("abab")), chunk_sizes=[1] * len(raw))
+        before, separator, after = ("ab" + suffix).partition("abab")
+        checker.check("overlapping-close-" + suffix, parser.closed == bool(separator)
+                      and collect(deltas, reasoning.REASONING) == before
+                      and collect(deltas, reasoning.ANSWER) == after.lstrip(), repr(deltas))
 
     return checker.done()
 

@@ -54,7 +54,7 @@ class FakeService:
             else:
                 yield ContentDelta("hel")
                 yield ContentDelta("lo")
-            yield StreamDone("length" if self.length else "stop", 10, 4, 3)
+            yield StreamDone("length" if self.length else "stop", 10, 4, 3, reasoning_tokens=2)
         finally:
             self.closed.set()
 
@@ -86,6 +86,32 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
             events.append(data)
         self.assertEqual([e['sequence_number'] for e in events], list(range(len(events))))
         return events
+
+    async def test_json_offload_byte_boundary(self):
+        from shelf_server import _JSON_OFFLOAD_BYTES, _parse_json, _read_json
+        from unittest.mock import AsyncMock
+
+        threads = []
+        def parse(raw):
+            threads.append(threading.get_ident())
+            return _parse_json(raw)
+
+        raw = ('"' + '界' * ((_JSON_OFFLOAD_BYTES - 2) // 3) + '"').encode()
+        with patch("shelf_server._parse_json", side_effect=parse):
+            for size in (_JSON_OFFLOAD_BYTES - 1, _JSON_OFFLOAD_BYTES):
+                body = raw.ljust(size)
+                value = await _read_json(SimpleNamespace(read=AsyncMock(return_value=body)))
+                self.assertEqual(value, json.loads(body))
+        self.assertEqual(threads[0], threading.get_ident())
+        self.assertNotEqual(threads[1], threading.get_ident())
+
+    async def test_body_errors(self):
+        for endpoint in ("/v1/responses", "/v1/chat/completions"):
+            for data, status in ((b'{"x":"\xff"}', 400), (b'{' + b' ' * 262144, 400),
+                                 (b' ' * (16 * 1024 * 1024 + 1), 413)):
+                response = await self.client.post(endpoint, data=data)
+                self.assertEqual(response.status, status)
+                self.assertIn("error", await response.json())
 
     async def test_basic_usage_and_incomplete(self):
         self.service.length = True
@@ -219,6 +245,7 @@ class ResponsesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names, ['response.created', 'response.in_progress', 'response.output_item.added', 'response.reasoning_text.delta', 'response.reasoning_text.done', 'response.output_item.done', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed'])
         self.assertEqual(events[-1]['response']['output'][1]['content'][0]['text'], 'hello')
         self.assertEqual(events[-1]['response']['usage']['input_tokens_details']['cached_tokens'], 3)
+        self.assertEqual(events[-1]['response']['usage']['output_tokens_details']['reasoning_tokens'], 2)
 
     async def test_tool_stream(self):
         self.service.tool = True
@@ -409,6 +436,73 @@ class ComputeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(s2, s3)
             self.assertEqual(s0, 0)
             self.assertEqual(s42, 42)
+
+    async def test_serialized_prepare_plamo_tokenizer(self):
+        active = 0
+        overlap = False
+        guard = threading.Lock()
+
+        class Plamo3Tokenizer:
+            def apply_chat_template(self, messages, **_kwargs):
+                nonlocal active, overlap
+                with guard:
+                    active += 1
+                    if active > 1:
+                        overlap = True
+                try:
+                    import time
+                    time.sleep(0.03)
+                    return [1, 2]
+                finally:
+                    with guard:
+                        active -= 1
+
+            def encode(self, text, **_kwargs):
+                return [3]
+
+        class CustomTokenizer(Plamo3Tokenizer):
+            is_fast = True
+            _tokenizer = SimpleNamespace(encode=lambda text: [])
+
+        service = ChatService(Plamo3Tokenizer(), object(), "shelf", 128, supports_reasoning=False)
+        req = parse_chat_request({
+            "model": "shelf",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": False, "source_lang": "en", "target_lang": "ja"},
+        })
+        await asyncio.gather(
+            asyncio.to_thread(service.prepare, req),
+            asyncio.to_thread(service.prepare, req),
+        )
+        self.assertFalse(overlap)
+        service = ChatService(CustomTokenizer(), object(), "shelf", 128, supports_reasoning=False)
+        req = parse_chat_request({"model": "shelf", "messages": [{"role": "user", "content": "hi"}],
+                                  "chat_template_kwargs": {"enable_thinking": False}})
+        await asyncio.gather(*(asyncio.to_thread(service.prepare, req) for _ in range(3)))
+        self.assertFalse(overlap)
+
+    async def test_large_request_body_offloaded_json(self):
+        class FakeCompute:
+            async def generate(self, ids, maximum, **kwargs):
+                return {"generated_ids": [7], "finish_reason": "stop", "restored_tokens": 0}
+
+            async def shutdown(self):
+                pass
+
+        compute = FakeCompute()
+        service = ChatService(object(), compute, "shelf", 262144, inference_budget_tokens=32)
+        big_text = "a" * 300000
+        with patch('serverlib.chat_service.codec.prompt_ids', return_value=[1, 2, 3]), \
+             patch('serverlib.chat_service.codec.split_generation', return_value=SimpleNamespace(answer="ok", reasoning="", reasoning_tokens=0)), \
+             patch('serverlib.chat_service.codec.parse_answer', return_value={"content": "ok", "tool_calls": []}):
+            async with TestClient(TestServer(create_app(service, compute))) as client:
+                response = await client.post(
+                    '/v1/chat/completions',
+                    json={"model": "shelf", "messages": [{"role": "user", "content": big_text}]},
+                )
+                data = await response.json()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(data['choices'][0]['message']['content'], 'ok')
 
 
 if __name__ == '__main__':

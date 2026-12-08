@@ -24,6 +24,8 @@ http://127.0.0.1:8000/v1
 * `POST /v1/chat/completions`（非stream / stream）
 * `POST /v1/responses`（非stream / stream）
 
+両 POST エンドポイントは UTF-8 の JSON を受け付ける。リクエスト本文の上限は 16 MiB で、超過時は HTTP 413、不正な UTF-8 または JSON には HTTP 400 を返す。
+
 embeddings、vision、audio、認証、TLS、複数modelは対象外。
 
 依存は Python / `aiohttp` / `transformers==5.14.1` / `jinja2` である。

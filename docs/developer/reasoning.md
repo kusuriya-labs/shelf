@@ -73,7 +73,9 @@ Token 列を正本にする。
 - thinking 無効時は最初から `ANSWER` である。
 - `ANSWER` の先頭空白は strip する。`REASONING` は生成された文字列のまま返す。
 - 末尾が不完全な UTF-8 である間は出力を保留し、完結した時点で送る。
-  トークンごとに単純 decode して連結するのではなく、領域ごとに累積 Token 列を decode する。
+  バイト列に復元できる対応 tokenizer は領域ごとに UTF-8 のデコード状態を保持する。
+  独自の decode 処理では、後続 Token による文頭の書き換えにも対応するため、領域が確定してから一括でデコードする。
+- 複数 Token の close tag は部分一致を保留し、不一致または生成終了で保留分を推論本文に戻す。
 - close tag に到達せず EOS / `length` で終わった場合、`reasoning_content` のみを返し、
   `content` は空文字列、`tool_calls` は空である。回答を捏造しない。
 - streaming と非 streaming は同じ Parser を使う。最終的に

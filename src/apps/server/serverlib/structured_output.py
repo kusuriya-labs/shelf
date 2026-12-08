@@ -5,6 +5,7 @@ import base64
 import json
 import math
 import re
+import threading
 
 from .openai_protocol import OpenAIProtocolError
 
@@ -160,18 +161,20 @@ class GrammarFactory:
         self.processor = processor
         self.vocab_size = vocab_size
         self.compiler = None
+        self._lock = threading.Lock()
 
     def create(self, schema, *, tools=False):
         try:
             import xgrammar as xgr
             if not self.vocab_size:
                 raise ValueError("model vocabulary size is unavailable")
-            if self.compiler is None:
-                tokenizer = getattr(self.processor, "tokenizer", self.processor)
-                info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=self.vocab_size)
-                self.compiler = xgr.GrammarCompiler(info)
-            grammar = (self.compiler.compile_structural_tag(schema) if tools else
-                       self.compiler.compile_json_schema(json.dumps(schema), strict_mode=False))
+            with self._lock:
+                if self.compiler is None:
+                    tokenizer = getattr(self.processor, "tokenizer", self.processor)
+                    info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=self.vocab_size)
+                    self.compiler = xgr.GrammarCompiler(info)
+                grammar = (self.compiler.compile_structural_tag(schema) if tools else
+                           self.compiler.compile_json_schema(json.dumps(schema), strict_mode=False))
             return GrammarState(xgr, grammar, self.vocab_size)
         except ImportError as exc:
             raise OpenAIProtocolError("structured output requires xgrammar", param="tools" if tools else "response_format", code="unsupported_parameter") from exc

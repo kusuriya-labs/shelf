@@ -27,6 +27,10 @@ shelf-compute --serve-stdio   (token IDs in / token IDs out)
 起動順は model processor load → compute subprocess 起動 → `ping` → capability 取得 →
 HTTP listen である。server が ready になるまで port を accept しない。
 
+Qwen4 と、padding・truncation などのバックエンド設定を変更せずに使える Qwen2Tokenizer / TokenizersBackend は、プロンプトの準備を上限付きで並行実行する。PLaMo 3 と独自 tokenizer は直列で処理する。構造化出力では、文法コンパイラの初期化とコンパイルをロックで保護する。
+
+長い入力を JSON に変換する際はトークン列を分割し、チャンク間でイベントループに制御を戻す。compute の標準入力には、書き込みロックの下でリクエストごとに改行を含む 1 行を渡す。
+
 compute の親プロセス死亡時の扱い:
 
 - 通常の SIGINT / SIGTERM / SIGHUP では server の cleanup が
