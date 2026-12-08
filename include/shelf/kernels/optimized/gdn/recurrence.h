@@ -9,6 +9,18 @@
 
 namespace shelf::kernel {
 
+struct GdnCommitEntry {
+    uint32_t slot = 0;
+    uint32_t row_begin = 0;
+    uint32_t row_count = 0;
+};
+
+struct GdnCommitBatch {
+    static constexpr uint32_t capacity = 16;
+    uint32_t count = 0;
+    GdnCommitEntry entries[capacity]{};
+};
+
 struct GdnRecurrenceArgs {
     const float* q = nullptr;
     const float* k = nullptr;
@@ -101,7 +113,7 @@ launch_gdn_recurrence_f32_decode_vec_verify(
 hipError_t
 launch_gdn_recurrence_f32_decode_vec_commit(
     const GdnRecurrenceArgs& args,
-    hipStream_t stream);
+    hipStream_t stream, const GdnCommitBatch& batch = {});
 
 // Experimental: all requests must contain exactly one row, and inputs must be finite.
 hipError_t
@@ -154,6 +166,6 @@ bool gdn_recurrence_commit_supported(const GdnRecurrenceArgs& args);
 hipError_t
 launch_gdn_recurrence_f32_wmma_commit(
     const GdnRecurrenceArgs& args,
-    hipStream_t stream);
+    hipStream_t stream, const GdnCommitBatch& batch = {});
 
 }  // namespace shelf::kernel

@@ -484,30 +484,21 @@ __global__ __launch_bounds__(kThreads<QPerKv>) void qsa_sparse_attention_kernel(
                 process_block(block);
             }
         } else {
-            uint32_t j0 = 0u;
-            uint32_t j1 = nblk;
-            if (kSplit) {
-                const uint32_t per = (nblk + splits - 1u) / splits;
-                j0 = split * per;
-                j1 = j0 + per < nblk ? j0 + per : nblk;
-            }
-            if (j0 < j1) {
-                const uint32_t* words = reinterpret_cast<const uint32_t*>(
-                    a.block_mask + static_cast<std::size_t>(row) * a.mask_stride);
-                const uint32_t last_word = (j1 - 1u) >> 5u;
-                for (uint32_t wi = j0 >> 5u; wi <= last_word; ++wi) {
-                    uint32_t bits = words[wi];
-                    if (wi == (j0 >> 5u)) bits &= 0xFFFFFFFFu << (j0 & 31u);
-                    if (wi == last_word) {
-                        const uint32_t high = (j1 - 1u) & 31u;
-                        if (high != 31u) bits &= (1u << (high + 1u)) - 1u;
-                    }
-                    while (bits != 0u) {
-                        const uint32_t block =
-                            wi * 32u + static_cast<uint32_t>(__ffs(static_cast<int>(bits)) - 1);
-                        bits &= bits - 1u;
-                        process_block(block);
-                    }
+            const uint16_t* hwords = reinterpret_cast<const uint16_t*>(
+                a.block_mask + static_cast<std::size_t>(row) * a.mask_stride);
+            const uint32_t last_hw = (nblk - 1u) >> 4u;
+            const uint32_t step_hw = kSplit ? splits : 1u;
+            for (uint32_t hi = kSplit ? split : 0u; hi <= last_hw; hi += step_hw) {
+                uint32_t bits = hwords[hi];
+                if (hi == last_hw) {
+                    const uint32_t high = (nblk - 1u) & 15u;
+                    if (high != 15u) bits &= (1u << (high + 1u)) - 1u;
+                }
+                while (bits != 0u) {
+                    const uint32_t block =
+                        hi * 16u + static_cast<uint32_t>(__ffs(static_cast<int>(bits)) - 1);
+                    bits &= bits - 1u;
+                    process_block(block);
                 }
             }
         }

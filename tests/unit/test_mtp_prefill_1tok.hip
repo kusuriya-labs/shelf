@@ -657,6 +657,95 @@ int main() {
         }
     }
 
+    {
+        MtpDrafterConfig mix_cfg = drafter_cfg;
+        mix_cfg.serial_verify = false;
+        mix_cfg.kv_dtype = KVCacheDType::FP8_E4M3;
+        mix_cfg.window_tokens = 128u;
+        mix_cfg.sink_tokens = 16u;
+        auto mix_res = runtime::mtp::create_mtp_spec_batch_context(
+            executor, drafter_input, gdn_pool, arena, stream, mix_cfg, 2u);
+        check(mix_res.ok(), "create mixed boundary fp8 batch context");
+        if (mix_res.ok()) {
+            runtime::mtp::MtpSpecBatchContext mix_ctx = mix_res.release();
+            auto s0_res = state::create_paged_sequence_state(
+                seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
+            auto s1_res = state::create_paged_sequence_state(
+                seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
+            check(s0_res.ok() && s1_res.ok(), "mixed boundary seqs create");
+            if (s0_res.ok() && s1_res.ok()) {
+                PagedSequenceState s0 = s0_res.release();
+                PagedSequenceState s1 = s1_res.release();
+                std::vector<int32_t> p0 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+                std::vector<int32_t> p1 = {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+                auto pre0 = runtime::mtp::mtp_spec_prefill(
+                    *mix_ctx.drafters[0], executor, s0, p0.data(),
+                    static_cast<uint32_t>(p0.size()), sampling);
+                auto pre1 = runtime::mtp::mtp_spec_prefill(
+                    *mix_ctx.drafters[1], executor, s1, p1.data(),
+                    static_cast<uint32_t>(p1.size()), sampling);
+                check(pre0.ok() && pre1.ok(), "mixed boundary fp8 prefills ok");
+                if (pre0.ok() && pre1.ok()) {
+                    std::array<runtime::mtp::MtpSpecBatchSlot, 2> slots{};
+                    slots[0].drafter = mix_ctx.drafters[0].get();
+                    slots[0].sequence = &s0;
+                    slots[0].pending_token = pre0.value().pending_token;
+                    slots[0].num_drafts = 2u;
+                    slots[0].use_slot_drafts = true;
+                    slots[0].remaining_tokens = 16u;
+                    slots[0].ignore_eos = true;
+                    slots[1].drafter = mix_ctx.drafters[1].get();
+                    slots[1].sequence = &s1;
+                    slots[1].pending_token = pre1.value().pending_token;
+                    slots[1].num_drafts = 0u;
+                    slots[1].use_slot_drafts = true;
+                    slots[1].remaining_tokens = 16u;
+                    slots[1].ignore_eos = true;
+                    auto stepped = runtime::mtp::mtp_spec_step_batch(mix_ctx, slots);
+                    check(stepped.ok(), "mixed boundary step ok: " + stepped.status().message());
+                    if (stepped.ok()) {
+                        check(stepped.value().verify_chunks == 1u,
+                              "mixed boundary piggybacks decode_only into single verify chunk");
+                        check(stepped.value().slots[0].emitted_count >= 1u &&
+                                  stepped.value().slots[1].emitted_count == 1u,
+                              "mixed boundary emits tokens for both speculative and decode_only slots");
+                        check(mix_ctx.drafters[1]->kv_valid_from > 0u &&
+                                  mix_ctx.drafters[1]->needs_block_align,
+                              "mixed boundary decode_only slot records kv gap");
+                    }
+                    auto snap = runtime::mtp::mtp_save_draft_snapshot(
+                        *mix_ctx.drafters[0], s0.position, stream);
+                    check(snap.ok(), "fp8 drafter snapshot save ok");
+                    if (snap.ok()) {
+                        auto& saved = snap.value();
+                        auto& draft = *mix_ctx.drafters[0];
+                        const size_t scale_bytes = page_tokens * tc.num_key_value_heads * sizeof(float);
+                        const size_t page_bytes = page_tokens * tc.num_key_value_heads * Hd + scale_bytes;
+                        check(saved.ring_k.front().size() == draft.ring_pages * page_bytes &&
+                                  saved.ring_v.front().size() == draft.ring_pages * page_bytes,
+                              "FP8 ring includes a scale per token and head");
+                        for (auto& byte : saved.ring_k.front()) byte ^= 0x55;
+                        for (auto& byte : saved.ring_v.front()) byte ^= 0xaa;
+                        check(runtime::mtp::mtp_drafter_reset_sequence(
+                                  *mix_ctx.drafters[0], stream).ok(),
+                              "fp8 drafter reset ok");
+                        check(runtime::mtp::mtp_restore_draft_snapshot(
+                                  *mix_ctx.drafters[0], snap.value(), stream).ok(),
+                              "fp8 drafter snapshot restore ok");
+                        auto again = runtime::mtp::mtp_save_draft_snapshot(draft, s0.position, stream);
+                        check(again.ok() && again.value().ring_k == saved.ring_k &&
+                                  again.value().ring_v == saved.ring_v && again.value().hidden == saved.hidden,
+                              "restored FP8 ring, scales and hidden rows match byte for byte");
+                    }
+                }
+                check(state::release_paged_sequence_state(s0, stream).ok(), "mixed s0 release");
+                check(state::release_paged_sequence_state(s1, stream).ok(), "mixed s1 release");
+            }
+            check(runtime::mtp::shutdown_mtp_spec_batch_context(mix_ctx).ok(),
+                  "mixed boundary batch shutdown");
+        }
+    }
+
     check(runtime::mtp::mtp_drafter_shutdown(*drafter, stream).ok(), "drafter shutdown");
     drafter.reset();
     check(cache.shutdown().ok(), "cache shutdown");

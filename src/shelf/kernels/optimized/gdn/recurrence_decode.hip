@@ -461,7 +461,7 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_verify_body(const GdnR
 }
 
 template <uint32_t kVTile, uint32_t kThreads>
-__device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnRecurrenceArgs a) {
+__device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnRecurrenceArgs a, const GdnCommitBatch& batch) {
     constexpr uint32_t kWk = 128u;
     constexpr uint32_t kWarps = kThreads / 32u;
     constexpr uint32_t kV4 = kVTile / 4u;
@@ -472,14 +472,9 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
     const uint32_t hv = a.head_v;
     const uint32_t vgroups = hv / kVTile;
     const uint32_t vg = blockIdx.x % vgroups;
-    const uint32_t v_head = (blockIdx.x / vgroups) % a.num_v_heads;
-    const uint32_t request_index = blockIdx.x / (vgroups * a.num_v_heads);
-    if (request_index >= a.num_requests) return;
-    const ::shelf::runtime::DeviceRequestDescriptor req = a.requests[request_index];
-    const uint32_t slot = req.request_handle.slot;
-    if (slot >= a.max_sequences) return;
+    const uint32_t v_head = blockIdx.x / vgroups;
+    if (v_head >= a.num_v_heads || a.num_requests == 0u) return;
     if (a.compact_delta == nullptr || a.compact_k == nullptr || a.compact_a == nullptr) return;
-    if (a.compact_rows == 0u) return;
 
     __shared__ uint32_t bad_index;
     if (a.compact_row_indices != nullptr) {
@@ -507,58 +502,69 @@ __device__ __forceinline__ void gdn_recurrence_decode_vec_commit_body(const GdnR
 
     const uint64_t vdim = static_cast<uint64_t>(a.num_v_heads) * hv;
     const uint64_t qkdim = static_cast<uint64_t>(a.num_v_heads) * kWk;
-    const uint32_t row_begin = req.row_begin;
 
-    for (uint32_t li = 0u; li < a.num_gdn_states; ++li) {
-        ::shelf::state::GdnStateScalar* const state_head = a.recurrent_state
-            + static_cast<uint64_t>(slot) * a.recurrent_slot_stride
-            + static_cast<uint64_t>(li) * a.recurrent_layer_stride
-            + static_cast<uint64_t>(v_head) * kWk * hv
-            + v0 + lane_v4 * 4u;
-        const uint64_t dbase = static_cast<uint64_t>(li) * a.compact_delta_layer_stride;
-        const uint64_t kbase = static_cast<uint64_t>(li) * a.compact_k_layer_stride;
-        const uint64_t abase = static_cast<uint64_t>(li) * a.compact_a_layer_stride;
+    for (uint32_t request_index = 0u; request_index < a.num_requests; ++request_index) {
+        const GdnCommitEntry entry = a.requests == nullptr
+            ? batch.entries[request_index]
+            : GdnCommitEntry{a.requests[request_index].request_handle.slot,
+                             a.requests[request_index].row_begin, a.compact_rows};
+        const uint32_t slot = entry.slot;
+        if (slot >= a.max_sequences) continue;
+        const uint32_t req_rows = entry.row_count;
+        if (req_rows == 0u) continue;
+        const uint32_t row_begin = entry.row_begin;
 
-        float4 s_reg[kReps];
-        #pragma unroll
-        for (uint32_t r = 0u; r < kReps; ++r) {
-            const uint32_t kk = k_wave_base + r * kKStride + lane_k;
-            s_reg[r] = *reinterpret_cast<const float4*>(state_head + static_cast<size_t>(kk) * hv);
-        }
+        for (uint32_t li = 0u; li < a.num_gdn_states; ++li) {
+            ::shelf::state::GdnStateScalar* const state_head = a.recurrent_state
+                + static_cast<uint64_t>(slot) * a.recurrent_slot_stride
+                + static_cast<uint64_t>(li) * a.recurrent_layer_stride
+                + static_cast<uint64_t>(v_head) * kWk * hv
+                + v0 + lane_v4 * 4u;
+            const uint64_t dbase = static_cast<uint64_t>(li) * a.compact_delta_layer_stride;
+            const uint64_t kbase = static_cast<uint64_t>(li) * a.compact_k_layer_stride;
+            const uint64_t abase = static_cast<uint64_t>(li) * a.compact_a_layer_stride;
 
-        for (uint32_t i = 0u; i < a.compact_rows; ++i) {
-            const uint32_t row = a.compact_row_indices != nullptr
-                                     ? static_cast<uint32_t>(a.compact_row_indices[i])
-                                     : (row_begin + i);
-            const float egv = a.compact_a[abase + static_cast<size_t>(row) * a.num_v_heads +
-                                          static_cast<size_t>(v_head)];
-            const float* dp = a.compact_delta + dbase + static_cast<size_t>(row) * vdim +
-                              static_cast<size_t>(v_head) * hv + v0 + lane_v4 * 4u;
-            float4 dl;
-            if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u) {
-                dl = *reinterpret_cast<const float4*>(dp);
-            } else {
-                dl.x = dp[0];
-                dl.y = dp[1];
-                dl.z = dp[2];
-                dl.w = dp[3];
-            }
-            const float kl = a.compact_k[kbase + static_cast<size_t>(row) * qkdim +
-                                         static_cast<size_t>(v_head) * kWk + tid];
+            float4 s_reg[kReps];
             #pragma unroll
             for (uint32_t r = 0u; r < kReps; ++r) {
-                const float kr = __shfl(kl, r * kKStride + lane_k);
-                s_reg[r].x = __fmaf_rn(s_reg[r].x, egv, kr * dl.x);
-                s_reg[r].y = __fmaf_rn(s_reg[r].y, egv, kr * dl.y);
-                s_reg[r].z = __fmaf_rn(s_reg[r].z, egv, kr * dl.z);
-                s_reg[r].w = __fmaf_rn(s_reg[r].w, egv, kr * dl.w);
+                const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                s_reg[r] = *reinterpret_cast<const float4*>(state_head + static_cast<size_t>(kk) * hv);
             }
-        }
 
-        #pragma unroll
-        for (uint32_t r = 0u; r < kReps; ++r) {
-            const uint32_t kk = k_wave_base + r * kKStride + lane_k;
-            *reinterpret_cast<float4*>(state_head + static_cast<size_t>(kk) * hv) = s_reg[r];
+            for (uint32_t i = 0u; i < req_rows; ++i) {
+                const uint32_t row = a.compact_row_indices != nullptr
+                                         ? static_cast<uint32_t>(a.compact_row_indices[i])
+                                         : (row_begin + i);
+                const float egv = a.compact_a[abase + static_cast<size_t>(row) * a.num_v_heads +
+                                              static_cast<size_t>(v_head)];
+                const float* dp = a.compact_delta + dbase + static_cast<size_t>(row) * vdim +
+                                  static_cast<size_t>(v_head) * hv + v0 + lane_v4 * 4u;
+                float4 dl;
+                if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u) {
+                    dl = *reinterpret_cast<const float4*>(dp);
+                } else {
+                    dl.x = dp[0];
+                    dl.y = dp[1];
+                    dl.z = dp[2];
+                    dl.w = dp[3];
+                }
+                const float kl = a.compact_k[kbase + static_cast<size_t>(row) * qkdim +
+                                             static_cast<size_t>(v_head) * kWk + tid];
+                #pragma unroll
+                for (uint32_t r = 0u; r < kReps; ++r) {
+                    const float kr = __shfl(kl, r * kKStride + lane_k);
+                    s_reg[r].x = __fmaf_rn(s_reg[r].x, egv, kr * dl.x);
+                    s_reg[r].y = __fmaf_rn(s_reg[r].y, egv, kr * dl.y);
+                    s_reg[r].z = __fmaf_rn(s_reg[r].z, egv, kr * dl.z);
+                    s_reg[r].w = __fmaf_rn(s_reg[r].w, egv, kr * dl.w);
+                }
+            }
+
+            #pragma unroll
+            for (uint32_t r = 0u; r < kReps; ++r) {
+                const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                *reinterpret_cast<float4*>(state_head + static_cast<size_t>(kk) * hv) = s_reg[r];
+            }
         }
     }
 }
@@ -569,8 +575,8 @@ void shelf_gdn_recurrence_decode_vec_verify_v32_t128(GdnRecurrenceArgs a) {
 }
 
 extern "C" __global__ __launch_bounds__(128)
-void shelf_gdn_recurrence_decode_vec_commit_v32_t128(GdnRecurrenceArgs a) {
-    gdn_recurrence_decode_vec_commit_body<32u, 128u>(a);
+void shelf_gdn_recurrence_decode_vec_commit_v32_t128(GdnRecurrenceArgs a, const GdnCommitBatch batch) {
+    gdn_recurrence_decode_vec_commit_body<32u, 128u>(a, batch);
 }
 
 }
@@ -634,7 +640,7 @@ hipError_t launch_gdn_recurrence_f32_decode_vec_verify(
 }
 
 hipError_t launch_gdn_recurrence_f32_decode_vec_commit(
-    const GdnRecurrenceArgs& args, hipStream_t stream) {
+    const GdnRecurrenceArgs& args, hipStream_t stream, const GdnCommitBatch& batch) {
     constexpr uint32_t kVTile = 32u;
     constexpr uint32_t kThreads = 128u;
     if (args.head_k != 128u) return hipErrorInvalidValue;
@@ -642,7 +648,7 @@ hipError_t launch_gdn_recurrence_f32_decode_vec_commit(
     if (args.num_v_heads == 0u || args.num_gdn_states == 0u) return hipErrorInvalidValue;
     if (args.num_requests == 0u || args.compact_rows == 0u || args.max_sequences == 0u)
         return hipErrorInvalidValue;
-    if (args.recurrent_state == nullptr || args.requests == nullptr)
+    if (args.recurrent_state == nullptr || (args.requests == nullptr && (args.num_requests != batch.count || batch.count > batch.capacity)))
         return hipErrorInvalidValue;
     if (args.compact_delta == nullptr || args.compact_k == nullptr || args.compact_a == nullptr)
         return hipErrorInvalidValue;
@@ -654,11 +660,12 @@ hipError_t launch_gdn_recurrence_f32_decode_vec_commit(
         (args.recurrent_layer_stride & 3u) != 0u)
         return hipErrorInvalidValue;
     const uint32_t vgroups = args.head_v / kVTile;
-    const uint64_t grid_x = static_cast<uint64_t>(args.num_requests) * args.num_v_heads * vgroups;
-    if (grid_x == 0u) return hipErrorInvalidValue;
+    const uint64_t grid_x = static_cast<uint64_t>(args.num_v_heads) * vgroups;
+    if (grid_x == 0u || grid_x > 65535u) return hipErrorInvalidValue;
     const GdnRecurrenceArgs a = args;
     gdn_decode_impl::shelf_gdn_recurrence_decode_vec_commit_v32_t128<<<
-        dim3(static_cast<uint32_t>(grid_x)), kThreads, 0, stream>>>(a);
+        dim3(static_cast<uint32_t>(grid_x)),
+        kThreads, 0, stream>>>(a, batch);
     return hipGetLastError();
 }
 

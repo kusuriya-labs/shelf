@@ -7,6 +7,7 @@
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 using shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes;
@@ -167,6 +168,20 @@ int main() {
                   page_bytes * (static_cast<std::size_t>(full_pages) - ring_pages),
               "single drafter reserve matches exact full vs ring KV page delta");
 
+        for (auto dtype : {shelf::kernel::KVCacheDType::FP8_E4M3,
+                           shelf::kernel::KVCacheDType::ROTG4}) {
+            auto options = shared_opts;
+            options.kv_dtype = dtype;
+            const auto kv_bytes = shelf::state::PagedKVPool::page_bytes(
+                16u, 1u, 2u, 256u, dtype, {4u, 4u, 0u});
+            const auto delta = (page_bytes - kv_bytes) * ring_pages;
+            check(single_windowed - shelf::runtime::mtp::mtp_drafter_reserve_bytes(
+                      q4_geometry, options, 512u, 0u, true) == delta,
+                  "single compressed KV reserve follows physical ring layout");
+            check(shared_windowed - shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
+                      q4_geometry, options, 512u, 0u, true, {}, kRequests) == delta * (kRequests + 1u),
+                  "shared compressed KV reserve includes reset ring");
+        }
         shared_opts.max_seq_len = 2048u;
         shared_opts.window_tokens = 4096u;
         shared_opts.sink_tokens = 64u;
@@ -334,6 +349,32 @@ int main() {
               "adaptive custom thresholds respect ar_min");
         check(mtp_adaptive_drafts_for_batch(2u, 9u, 4u, 9u) == 0u,
               "adaptive custom thresholds enter AR at ar_min");
+    }
+
+    {
+        using shelf::kernel::KVCacheDType;
+        using shelf::runtime::mtp::mtp_drafter_kv_dtype;
+        ::unsetenv("SHELF_MTP_KV_DTYPE");
+        check(mtp_drafter_kv_dtype(KVCacheDType::ROTG4) == KVCacheDType::FP8_E4M3,
+              "rotg4 target defaults drafter KV to FP8_E4M3");
+        check(mtp_drafter_kv_dtype(KVCacheDType::FP8_E4M3) == KVCacheDType::FP8_E4M3,
+              "fp8 target preserves drafter FP8_E4M3");
+        check(mtp_drafter_kv_dtype(KVCacheDType::BF16) == KVCacheDType::BF16,
+              "bf16 target preserves drafter BF16");
+        ::setenv("SHELF_MTP_KV_DTYPE", "bf16", 1);
+        check(mtp_drafter_kv_dtype(KVCacheDType::ROTG4) == KVCacheDType::BF16,
+              "env bf16 overrides drafter KV");
+        ::setenv("SHELF_MTP_KV_DTYPE", "rotg4", 1);
+        check(mtp_drafter_kv_dtype(KVCacheDType::ROTG4) == KVCacheDType::ROTG4,
+              "env rotg4 overrides drafter KV");
+        ::setenv("SHELF_MTP_KV_DTYPE", "fp8", 1);
+        check(mtp_drafter_kv_dtype(KVCacheDType::BF16) == KVCacheDType::FP8_E4M3,
+              "env fp8 overrides drafter KV");
+        ::setenv("SHELF_MTP_KV_DTYPE", "invalid", 1);
+        check(mtp_drafter_kv_dtype(KVCacheDType::BF16) == KVCacheDType::BF16 &&
+                  mtp_drafter_kv_dtype(KVCacheDType::ROTG4) == KVCacheDType::FP8_E4M3,
+              "unknown drafter dtype uses the target-dependent default");
+        ::unsetenv("SHELF_MTP_KV_DTYPE");
     }
 
     if (g_fail != 0) {

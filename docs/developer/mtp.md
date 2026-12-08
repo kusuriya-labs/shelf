@@ -81,7 +81,7 @@ Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
   初回トークン（TTFT）前の MTP ブロックを解消する。同時実行数が AR 領域（既定 `b >= 7`）かつ
   ring 窓が有効な場合は、MTP 41 層目ウォームアップ自体を省略する。prefix cache 有効時は
   page 境界を保存するため admit 時に `mtp_spec_prefill` を使う。スナップショットは有効な KV の開始位置と sink・境界整列の状態も保存する。
-- 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。
+- 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。同じラウンドでは、検証バッチの空き枠に境界の要求を 1 行ずつ加える。入りきらない要求と、全要求のドラフト数が 0 のラウンドは `DECODE` で処理する。
 - 各 round では同時実行 request 数 `b` に応じてドラフト数を適応制御する（`SHELF_MTP_ADAPTIVE_K=1`
   既定有効。`b <= 2` は設定値 `K`、`b = 3..6` は `min(K, 1)`、`b >= 7` は `K = 0`）。
   `K = 0` のスロットは直列 `B=1` ではなく単一のバッチ `DECODE` forward にまとめて実行する。
@@ -211,8 +211,8 @@ external input index 0 を token buffer、index 1 以降を `input_hidden` に b
 MTP 層は target とは独立した KV pool を持つ。
 
 - pool は 1 attention layer、`num_key_value_heads`、`attention_head_dim` で作る。target が
-  BF16 / FP8 のときは target と同じ KV dtype、target が RotG4 のときは BF16 を使う。
-  RotG4 target pool と MTP pool は所有権も page table も共有しない。
+  BF16 / FP8 のときは target と同じ KV dtype、target が RotG4 のときは既定で FP8（`FP8_E4M3`、`SHELF_MTP_KV_DTYPE=bf16|fp8|rotg4` で上書き可能）を使う。
+  RotG4 target pool と MTP pool は所有権も page table も共有しない。FP8 ring の prefix cache スナップショットは K/V 本体と per-head スケールを併せて保存・復元する。
 - `--mtp-window` が 0 でないときは ring を使う。ring page 数は
   `ceil((sink + window + num_drafts + 1) / page_tokens) + 1` を
   `ceil((max_seq_len + 1) / page_tokens) + 1` で頭打ちにした値である。
@@ -298,8 +298,8 @@ prompt を `executor.config.max_batch_rows` 単位で chunk prefill する。
 `pool.recurrent_base` を直接書き換えずに GDN spec history（conv）と compact log のみを
 記録する。target GDN の snapshot コピーは行わず、次を順に行う。
 
-1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（`gdn_history` から受理 prefix の conv を復元）および QSA / PLE history の復元を実行する。
-2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`accept_verified` で `commit_gdn_compact_log` を実行して受理 `accepted + 1` row の recurrent state を確定する（batch path でも verify 前の不要な同期 `commit_request` H2D は行わない）。
+1. partial accept（`accepted < K`）時は `restore_gdn_spec_conv`（バッチ経路ではチャンク全体を 1 起動で処理する `restore_gdn_spec_conv_batch`）で `gdn_history` から受理 prefix の conv を復元し、QSA / PLE history も復元する。
+2. full accept（`accepted == K`）・partial accept（`accepted < K`）とも、`commit_gdn_compact_log`（バッチ経路ではスロットごとに異なる受理行数を単一カーネルで一括確定する `commit_gdn_compact_log_batch`）を実行して受理 `accepted + 1` row の recurrent state を確定する。バッチ経路はスロット番号、ログの先頭行と受理行数を最大 16 要求分、カーネル引数で値渡しする。0 行の要求は状態を更新しない。
 3. target sequence の `position` を `position + accepted + 1` にし、必要な page 数まで
    rollback する。
 
@@ -370,7 +370,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
   target-only と同じ値を使う。
 - MTP KV は target KV と独立した pool に保持する。window を指定すると、予約容量は
   `mtp-window` と `mtp-sink` から決めた ring のページ数に従う。
-- RotG4 target と併用した MTP KV は BF16 であり、target の descriptor を MTP block へ
+- RotG4 target と併用した MTP KV は既定で FP8（`FP8_E4M3`、`SHELF_MTP_KV_DTYPE` で切替可能）であり、target の descriptor を MTP block へ
   伝播しない。
 - qwen4exp の drafter は pre-mixer の wide residual（`hc * hidden`）を入力に取る。
   TP / EP の配置と検証方式は [Tensor parallel](#tensor-parallel) を参照。

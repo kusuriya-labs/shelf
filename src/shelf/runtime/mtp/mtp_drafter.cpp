@@ -28,6 +28,20 @@ bool mtp_coarse_head_enabled() noexcept {
            std::strcmp(value, "no") != 0;
 }
 
+kernel::KVCacheDType mtp_drafter_kv_dtype(
+    kernel::KVCacheDType target_kv_dtype) noexcept {
+    const char* env = std::getenv("SHELF_MTP_KV_DTYPE");
+    if (env != nullptr && env[0] != '\0') {
+        if (std::strcmp(env, "bf16") == 0) return kernel::KVCacheDType::BF16;
+        if (std::strcmp(env, "fp8") == 0) return kernel::KVCacheDType::FP8_E4M3;
+        if (std::strcmp(env, "rotg4") == 0) return kernel::KVCacheDType::ROTG4;
+    }
+    if (target_kv_dtype == kernel::KVCacheDType::ROTG4) {
+        return kernel::KVCacheDType::FP8_E4M3;
+    }
+    return target_kv_dtype;
+}
+
 namespace {
 
 constexpr uint32_t kMtpKvLayers = 1u;
@@ -390,9 +404,38 @@ uint64_t mtp_prefix_key(const std::vector<uint32_t>& tokens, uint32_t position) 
 
 namespace {
 
-std::size_t mtp_ring_kv_bytes(const state::PagedKVPool& pool) {
-    return static_cast<std::size_t>(pool.page_tokens()) * pool.kv_heads() *
-           pool.head_dim() * sizeof(bf16_t);
+constexpr kernel::RotG4KVCacheFormat kMtpDraftRotG4Format{4u, 4u, 0u};
+
+struct MtpRingPageLayout {
+    std::size_t k_bytes = 0u;
+    std::size_t v_bytes = 0u;
+    std::size_t scale_bytes = 0u;
+    std::size_t scale_elems = 0u;
+    std::size_t k_total = 0u;
+    std::size_t v_total = 0u;
+};
+
+MtpRingPageLayout mtp_ring_page_layout(const state::PagedKVPool& pool) {
+    MtpRingPageLayout layout{};
+    const std::size_t elems =
+        static_cast<std::size_t>(pool.page_tokens()) * pool.kv_heads() * pool.head_dim();
+    if (pool.dtype() == kernel::KVCacheDType::FP8_E4M3) {
+        layout.k_bytes = elems * sizeof(kernel::fp8e4m3_storage_t);
+        layout.v_bytes = elems * sizeof(kernel::fp8e4m3_storage_t);
+        layout.scale_elems = static_cast<std::size_t>(pool.page_tokens()) * pool.kv_heads();
+        layout.scale_bytes = layout.scale_elems * sizeof(float);
+    } else if (pool.dtype() == kernel::KVCacheDType::ROTG4) {
+        layout.k_bytes = static_cast<std::size_t>(pool.page_tokens()) * pool.kv_heads() *
+                         kernel::rotg4_k_slot_bytes(pool.rotg4_format());
+        layout.v_bytes = static_cast<std::size_t>(pool.page_tokens()) * pool.kv_heads() *
+                         kernel::rotg4_v_slot_bytes(pool.rotg4_format());
+    } else {
+        layout.k_bytes = elems * sizeof(bf16_t);
+        layout.v_bytes = elems * sizeof(bf16_t);
+    }
+    layout.k_total = layout.k_bytes + layout.scale_bytes;
+    layout.v_total = layout.v_bytes + layout.scale_bytes;
+    return layout;
 }
 
 Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
@@ -402,13 +445,17 @@ Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
                                    __FILE__, __LINE__);
     }
     const state::PagedKVPool& pool = draft_kv_pool(drafter);
+    if (pool.dtype() == kernel::KVCacheDType::ROTG4 && pool.sink_slots() != 0u) {
+        return Status::unsupported("mtp prefix snapshot does not support rotg4 sink slots",
+                                   __FILE__, __LINE__);
+    }
     if (drafter.sequence->block_table.size() < drafter.ring_pages) {
         return Status::invalid_state("mtp ring block table is too short", __FILE__,
                                      __LINE__);
     }
-    const std::size_t bytes = mtp_ring_kv_bytes(pool);
-    k.resize(bytes * drafter.ring_pages);
-    v.resize(bytes * drafter.ring_pages);
+    const MtpRingPageLayout layout = mtp_ring_page_layout(pool);
+    k.resize(layout.k_total * drafter.ring_pages);
+    v.resize(layout.v_total * drafter.ring_pages);
     const hipError_t sync = hipStreamSynchronize(stream);
     if (sync != hipSuccess) {
         return Status::hip_error("mtp prefix ring sync", hipGetErrorString(sync),
@@ -418,19 +465,36 @@ Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
         const state::PageId page = drafter.sequence->block_table[i];
         const auto kv = pool.k_view(0u, page);
         const auto vv = pool.v_view(0u, page);
-        const hipError_t kerr = hipMemcpy(k.data() + static_cast<std::size_t>(i) * bytes,
-                                          kv.data<void>(), bytes,
+        uint8_t* kdst = k.data() + static_cast<std::size_t>(i) * layout.k_total;
+        uint8_t* vdst = v.data() + static_cast<std::size_t>(i) * layout.v_total;
+        const hipError_t kerr = hipMemcpy(kdst, kv.data<void>(), layout.k_bytes,
                                           hipMemcpyDeviceToHost);
         if (kerr != hipSuccess) {
             return Status::hip_error("mtp prefix ring K", hipGetErrorString(kerr),
                                      __FILE__, __LINE__);
         }
-        const hipError_t verr = hipMemcpy(v.data() + static_cast<std::size_t>(i) * bytes,
-                                          vv.data<void>(), bytes,
+        const hipError_t verr = hipMemcpy(vdst, vv.data<void>(), layout.v_bytes,
                                           hipMemcpyDeviceToHost);
         if (verr != hipSuccess) {
             return Status::hip_error("mtp prefix ring V", hipGetErrorString(verr),
                                      __FILE__, __LINE__);
+        }
+        if (layout.scale_bytes != 0u) {
+            const std::size_t scale_off = static_cast<std::size_t>(page) * layout.scale_elems;
+            const hipError_t kserr = hipMemcpy(
+                kdst + layout.k_bytes, pool.k_scale_pool().data<float>() + scale_off,
+                layout.scale_bytes, hipMemcpyDeviceToHost);
+            if (kserr != hipSuccess) {
+                return Status::hip_error("mtp prefix ring K scale", hipGetErrorString(kserr),
+                                         __FILE__, __LINE__);
+            }
+            const hipError_t vserr = hipMemcpy(
+                vdst + layout.v_bytes, pool.v_scale_pool().data<float>() + scale_off,
+                layout.scale_bytes, hipMemcpyDeviceToHost);
+            if (vserr != hipSuccess) {
+                return Status::hip_error("mtp prefix ring V scale", hipGetErrorString(vserr),
+                                         __FILE__, __LINE__);
+            }
         }
     }
     return Status::make_ok();
@@ -443,35 +507,56 @@ Status load_mtp_ring(const MtpDrafter& drafter, const std::vector<uint8_t>& k,
                                    __FILE__, __LINE__);
     }
     const state::PagedKVPool& pool = draft_kv_pool(drafter);
-    const std::size_t bytes = mtp_ring_kv_bytes(pool);
-    if (k.size() != bytes * drafter.ring_pages ||
-        v.size() != bytes * drafter.ring_pages) {
+    if (pool.dtype() == kernel::KVCacheDType::ROTG4 && pool.sink_slots() != 0u) {
+        return Status::unsupported("mtp prefix snapshot does not support rotg4 sink slots",
+                                   __FILE__, __LINE__);
+    }
+    if (drafter.sequence->block_table.size() < drafter.ring_pages)
+        return Status::invalid_state("mtp ring block table is too short", __FILE__, __LINE__);
+    const MtpRingPageLayout layout = mtp_ring_page_layout(pool);
+    if (k.size() != layout.k_total * drafter.ring_pages ||
+        v.size() != layout.v_total * drafter.ring_pages) {
         return Status::invalid_argument("mtp prefix ring size mismatch", __FILE__,
                                         __LINE__);
     }
+    const hipError_t sync = hipStreamSynchronize(stream);
+    if (sync != hipSuccess)
+        return Status::hip_error("mtp prefix restore sync", hipGetErrorString(sync), __FILE__, __LINE__);
     for (uint32_t i = 0u; i < drafter.ring_pages; ++i) {
         const state::PageId page = drafter.sequence->block_table[i];
         const auto kv = pool.k_view(0u, page);
         const auto vv = pool.v_view(0u, page);
-        const hipError_t kerr = hipMemcpy(kv.data<void>(),
-                                          k.data() + static_cast<std::size_t>(i) * bytes,
-                                          bytes, hipMemcpyHostToDevice);
+        const uint8_t* ksrc = k.data() + static_cast<std::size_t>(i) * layout.k_total;
+        const uint8_t* vsrc = v.data() + static_cast<std::size_t>(i) * layout.v_total;
+        const hipError_t kerr = hipMemcpy(kv.data<void>(), ksrc, layout.k_bytes,
+                                          hipMemcpyHostToDevice);
         if (kerr != hipSuccess) {
             return Status::hip_error("mtp prefix restore K", hipGetErrorString(kerr),
                                      __FILE__, __LINE__);
         }
-        const hipError_t verr = hipMemcpy(vv.data<void>(),
-                                          v.data() + static_cast<std::size_t>(i) * bytes,
-                                          bytes, hipMemcpyHostToDevice);
+        const hipError_t verr = hipMemcpy(vv.data<void>(), vsrc, layout.v_bytes,
+                                          hipMemcpyHostToDevice);
         if (verr != hipSuccess) {
             return Status::hip_error("mtp prefix restore V", hipGetErrorString(verr),
                                      __FILE__, __LINE__);
         }
-    }
-    const hipError_t sync = hipStreamSynchronize(stream);
-    if (sync != hipSuccess) {
-        return Status::hip_error("mtp prefix restore sync", hipGetErrorString(sync),
-                                 __FILE__, __LINE__);
+        if (layout.scale_bytes != 0u) {
+            const std::size_t scale_off = static_cast<std::size_t>(page) * layout.scale_elems;
+            const hipError_t kserr = hipMemcpy(
+                pool.k_scale_pool().data<float>() + scale_off, ksrc + layout.k_bytes,
+                layout.scale_bytes, hipMemcpyHostToDevice);
+            if (kserr != hipSuccess) {
+                return Status::hip_error("mtp prefix restore K scale", hipGetErrorString(kserr),
+                                         __FILE__, __LINE__);
+            }
+            const hipError_t vserr = hipMemcpy(
+                pool.v_scale_pool().data<float>() + scale_off, vsrc + layout.v_bytes,
+                layout.scale_bytes, hipMemcpyHostToDevice);
+            if (vserr != hipSuccess) {
+                return Status::hip_error("mtp prefix restore V scale", hipGetErrorString(vserr),
+                                         __FILE__, __LINE__);
+            }
+        }
     }
     return Status::make_ok();
 }
@@ -494,15 +579,18 @@ Result<MtpDraftSnapshot> mtp_save_draft_snapshot(const MtpDrafter& drafter,
     snapshot.last_position = drafter.last_position;
     snapshot.last_tokens = drafter.last_tokens;
     snapshot.sample_index = drafter.sample_index;
-    if (drafter.hidden_cache.ndim() != 0u) {
+    if (drafter.hidden_cache.ndim() != 0u && !drafter.last_tokens.empty()) {
+        if (drafter.last_tokens.size() > drafter.hidden_cache.dim(0))
+            return Status::invalid_state("mtp snapshot hidden rows out of range", __FILE__, __LINE__);
         const std::size_t bytes =
-            static_cast<std::size_t>(drafter.hidden_width) * sizeof(bf16_t);
+            snapshot.last_tokens.size() * drafter.hidden_width * sizeof(bf16_t);
         snapshot.hidden.resize(bytes);
         auto scope = shelf::gpu::ScopedDevice::create(drafter.target_device);
         if (!scope.ok()) return scope.status();
-        const hipError_t copy = hipMemcpy(snapshot.hidden.data(),
+        hipError_t copy = hipMemcpyAsync(snapshot.hidden.data(),
                                           drafter.hidden_cache.data<void>(), bytes,
-                                          hipMemcpyDeviceToHost);
+                                          hipMemcpyDeviceToHost, stream);
+        if (copy == hipSuccess) copy = hipStreamSynchronize(stream);
         if (copy != hipSuccess) {
             return Status::hip_error("mtp snapshot hidden", hipGetErrorString(copy),
                                      __FILE__, __LINE__);
@@ -539,25 +627,20 @@ Status mtp_restore_draft_snapshot(MtpDrafter& drafter,
         return Status::invalid_argument("mtp restore rank count mismatch", __FILE__,
                                         __LINE__);
     }
-    drafter.sequence->position = snapshot.mtp_position;
-    drafter.last_position = snapshot.last_position;
-    drafter.last_tokens = snapshot.last_tokens;
-    drafter.sample_index = snapshot.sample_index;
-    drafter.kv_valid_from = snapshot.kv_valid_from;
-    drafter.sink_valid = snapshot.sink_valid;
-    drafter.needs_block_align = snapshot.needs_block_align;
     if (!snapshot.hidden.empty()) {
         const std::size_t bytes =
-            static_cast<std::size_t>(drafter.hidden_width) * sizeof(bf16_t);
-        if (snapshot.hidden.size() != bytes || drafter.hidden_cache.ndim() == 0u) {
+            snapshot.last_tokens.size() * drafter.hidden_width * sizeof(bf16_t);
+        if (snapshot.hidden.size() != bytes || drafter.hidden_cache.ndim() == 0u ||
+            snapshot.last_tokens.size() > drafter.hidden_cache.dim(0)) {
             return Status::invalid_argument("mtp restore hidden size mismatch", __FILE__,
                                             __LINE__);
         }
         auto scope = shelf::gpu::ScopedDevice::create(drafter.target_device);
         if (!scope.ok()) return scope.status();
-        const hipError_t copy = hipMemcpy(drafter.hidden_cache.data<void>(),
+        hipError_t copy = hipMemcpyAsync(drafter.hidden_cache.data<void>(),
                                           snapshot.hidden.data(), bytes,
-                                          hipMemcpyHostToDevice);
+                                          hipMemcpyHostToDevice, stream);
+        if (copy == hipSuccess) copy = hipStreamSynchronize(stream);
         if (copy != hipSuccess) {
             return Status::hip_error("mtp restore hidden", hipGetErrorString(copy),
                                      __FILE__, __LINE__);
@@ -576,11 +659,19 @@ Status mtp_restore_draft_snapshot(MtpDrafter& drafter,
         st = load_mtp_ring(*peer.owner, snapshot.ring_k[r + 1u],
                            snapshot.ring_v[r + 1u], peer.stream);
         if (!st.ok()) return st;
-        peer.owner->sequence->position = snapshot.mtp_position;
-        peer.owner->last_position = snapshot.last_position;
-        peer.owner->last_tokens = snapshot.last_tokens;
-        peer.owner->sample_index = snapshot.sample_index;
     }
+    auto restore_position = [&](MtpDrafter& rank) {
+        rank.sequence->position = snapshot.mtp_position;
+        rank.last_position = snapshot.last_position;
+        rank.last_hidden_offset = 0u;
+        rank.last_tokens = snapshot.last_tokens;
+        rank.sample_index = snapshot.sample_index;
+        rank.kv_valid_from = snapshot.kv_valid_from;
+        rank.sink_valid = snapshot.sink_valid;
+        rank.needs_block_align = snapshot.needs_block_align;
+    };
+    restore_position(drafter);
+    for (const MtpDraftPeer& peer : drafter.peers) restore_position(*peer.owner);
     return Status::make_ok();
 }
 
@@ -962,7 +1053,7 @@ std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
     const uint32_t pages = ring != 0u ? ring : full_pages;
     const std::size_t kv = state::PagedKVPool::page_bytes(
         options.page_tokens, kMtpKvLayers, kv_heads, geometry.attention_head_dim,
-        options.kv_dtype) * static_cast<std::size_t>(pages);
+        options.kv_dtype, kMtpDraftRotG4Format) * static_cast<std::size_t>(pages);
     const std::size_t slot_pool =
         ((static_cast<std::size_t>(full_pages) * sizeof(std::uint32_t) + 255u) / 256u) * 256u;
 
@@ -1034,7 +1125,7 @@ std::size_t mtp_shared_draft_reserve_bytes(
     const uint32_t ring_scale = ring != 0u ? max_requests + 1u : max_requests;
     const std::size_t kv = state::PagedKVPool::page_bytes(
         options.page_tokens, kMtpKvLayers, kv_heads, geometry.attention_head_dim,
-        options.kv_dtype) * static_cast<std::size_t>(pages) *
+        options.kv_dtype, kMtpDraftRotG4Format) * static_cast<std::size_t>(pages) *
         static_cast<std::size_t>(ring_scale);
     const std::size_t slot_pool =
         ((static_cast<std::size_t>(max_requests) * full_pages * sizeof(std::uint32_t) +
@@ -1256,7 +1347,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         auto kv_pool = state::PagedKVPool::create(
             arena, ring_pages != 0u ? ring_pages : pages, options.page_tokens,
             kMtpKvLayers, static_cast<uint32_t>(drafter->geometry.num_key_value_heads),
-            static_cast<uint32_t>(drafter->geometry.attention_head_dim), options.kv_dtype);
+            static_cast<uint32_t>(drafter->geometry.attention_head_dim), options.kv_dtype,
+            kMtpDraftRotG4Format);
         if (!kv_pool.ok()) return kv_pool.status();
         drafter->kv_pool = std::make_unique<state::PagedKVPool>(kv_pool.release());
     }
@@ -2582,7 +2674,8 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
             rank_arena, (ring_pages != 0u ? ring_pages : pages) * ring_scale,
             options.page_tokens, kMtpKvLayers,
             static_cast<uint32_t>(shared->geometry.num_key_value_heads),
-            static_cast<uint32_t>(shared->geometry.attention_head_dim), options.kv_dtype);
+            static_cast<uint32_t>(shared->geometry.attention_head_dim), options.kv_dtype,
+            kMtpDraftRotG4Format);
         if (!kv_pool.ok()) return kv_pool.status();
         shared->kv_pool = std::make_unique<state::PagedKVPool>(kv_pool.release());
 
@@ -2725,6 +2818,11 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
         auto ab = rank_arena.allocate_aligned(a_bytes, 256u);
         if (!ab.ok()) return ab.status();
         state.compact_a = static_cast<float*>(ab.release().data());
+        state.gdn_key_heads = target_gdn_key_heads(
+            executor,
+            input.geometry.linear_num_key_heads != 0u
+                ? input.geometry.linear_num_key_heads
+                : 16u);
         return state;
     };
 
@@ -2831,6 +2929,10 @@ Status mtp_draft_batch(
     std::vector<uint32_t> row_begin(count, 0u);
     uint32_t max_drafts = 0u;
     uint32_t token_offset = 0u;
+    std::vector<DeviceCopyRange> first_hidden_copies;
+    const bool batch_first_hidden =
+        context.peer_shared_drafts.empty() && executor.input_hidden.data<void>() != nullptr;
+    if (batch_first_hidden) first_hidden_copies.reserve(count);
 
     for (std::size_t i = 0u; i < count; ++i) {
         const MtpSpecBatchSlot& slot = slots[i];
@@ -2883,10 +2985,25 @@ Status mtp_draft_batch(
         for (uint32_t r = 0u; r + 1u < rows; ++r)
             first_tokens[i][r] = drafter.last_tokens[r + 1u];
         first_tokens[i][rows - 1u] = slot.pending_token;
-        Status copy = copy_hidden_to_all(drafter, drafter.hidden_cache, 0u, rows,
-                                           stream, row_begin[i]);
-        if (!copy.ok()) return copy;
+        if (batch_first_hidden && drafter.peers.empty()) {
+            const std::size_t row_bytes = drafter.hidden_width * sizeof(bf16_t);
+            first_hidden_copies.push_back(DeviceCopyRange{
+                static_cast<uint8_t*>(executor.input_hidden.data<void>()) +
+                    static_cast<std::size_t>(row_begin[i]) * row_bytes,
+                drafter.hidden_cache.data<void>(),
+                static_cast<std::size_t>(rows) * row_bytes,
+            });
+        } else {
+            Status copy = copy_hidden_to_all(drafter, drafter.hidden_cache, 0u, rows,
+                                               stream, row_begin[i]);
+            if (!copy.ok()) return copy;
+        }
         if (drafts > max_drafts) max_drafts = drafts;
+    }
+    if (!first_hidden_copies.empty()) {
+        Status copy = copy_device_ranges_batch(
+            first_hidden_copies.data(), static_cast<uint32_t>(first_hidden_copies.size()), stream);
+        if (!copy.ok()) return copy;
     }
 
     auto build_depth_batch = [&](const std::vector<std::size_t>& active,
@@ -3162,13 +3279,34 @@ Status mtp_draft_batch(
                 return Status::hip_error("mtp batch draft step token copy",
                                          hipGetErrorString(err), __FILE__, __LINE__);
             }
-            for (std::size_t b = 0u; b < active.size(); ++b) {
-                const std::size_t i = active[b];
-                const uint32_t source_row = row_begin[i] + prefix_rows[i] - 1u;
-                Status copy = copy_hidden_to_input(
-                    *slots[i].drafter, executor.normed_token_hidden, source_row, 1u,
-                    stream, static_cast<uint32_t>(b));
+            if (executor.input_hidden.data<void>() != nullptr && !active.empty()) {
+                std::vector<DeviceCopyRange> step_copies;
+                step_copies.reserve(active.size());
+                const std::size_t row_bytes = slots[active[0]].drafter->hidden_width * sizeof(bf16_t);
+                auto* dst_base = static_cast<uint8_t*>(executor.input_hidden.data<void>());
+                const auto* src_base =
+                    static_cast<const uint8_t*>(executor.normed_token_hidden.data<void>());
+                for (std::size_t b = 0u; b < active.size(); ++b) {
+                    const std::size_t i = active[b];
+                    const uint32_t source_row = row_begin[i] + prefix_rows[i] - 1u;
+                    step_copies.push_back(DeviceCopyRange{
+                        dst_base + b * row_bytes,
+                        src_base + static_cast<std::size_t>(source_row) * row_bytes,
+                        row_bytes,
+                    });
+                }
+                Status copy = copy_device_ranges_batch(
+                    step_copies.data(), static_cast<uint32_t>(step_copies.size()), stream);
                 if (!copy.ok()) return copy;
+            } else {
+                for (std::size_t b = 0u; b < active.size(); ++b) {
+                    const std::size_t i = active[b];
+                    const uint32_t source_row = row_begin[i] + prefix_rows[i] - 1u;
+                    Status copy = copy_hidden_to_input(
+                        *slots[i].drafter, executor.normed_token_hidden, source_row, 1u,
+                        stream, static_cast<uint32_t>(b));
+                    if (!copy.ok()) return copy;
+                }
             }
             Status rel0 = release_pending_batch_async(executor, std::move(first_pending.value()));
             if (!rel0.ok()) return rel0;
@@ -3202,13 +3340,26 @@ Status mtp_draft_batch(
                         return Status::hip_error("mtp batch draft step token copy",
                                                  hipGetErrorString(err), __FILE__, __LINE__);
                     }
-                    for (std::size_t b = 0u; b < active.size(); ++b) {
-                        const std::size_t i = active[b];
-                        Status copy = copy_hidden_to_input(
-                            *slots[i].drafter, executor.normed_token_hidden,
-                            static_cast<uint32_t>(b), 1u, stream,
-                            static_cast<uint32_t>(b));
-                        if (!copy.ok()) return copy;
+                    if (executor.input_hidden.data<void>() != nullptr && !active.empty()) {
+                        const std::size_t total_copy_bytes =
+                            active.size() * slots[active[0]].drafter->hidden_width * sizeof(bf16_t);
+                        err = hipMemcpyAsync(
+                            executor.input_hidden.data<void>(),
+                            executor.normed_token_hidden.data<void>(),
+                            total_copy_bytes, hipMemcpyDeviceToDevice, stream);
+                        if (err != hipSuccess) {
+                            return Status::hip_error("mtp batch draft hidden copy",
+                                                     hipGetErrorString(err), __FILE__, __LINE__);
+                        }
+                    } else {
+                        for (std::size_t b = 0u; b < active.size(); ++b) {
+                            const std::size_t i = active[b];
+                            Status copy = copy_hidden_to_input(
+                                *slots[i].drafter, executor.normed_token_hidden,
+                                static_cast<uint32_t>(b), 1u, stream,
+                                static_cast<uint32_t>(b));
+                            if (!copy.ok()) return copy;
+                        }
                     }
                 }
                 if (sync_now) {
@@ -3642,7 +3793,6 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
     MtpSpecBatchOutput out;
     out.slots.resize(slots.size());
     std::vector<MtpDraftResult> drafts(slots.size());
-    std::vector<uint32_t> row_begin(slots.size(), 0u);
     std::vector<char> stopped_slot(slots.size(), 0);
     uint32_t total_rows = 0u;
     uint32_t draft_forwards = 0u;
@@ -3684,7 +3834,6 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                                   context.max_rows);
         }
         for (std::size_t i = 0u; i < slots.size(); ++i) {
-            row_begin[i] = total_rows;
             if (batch_stopped[i] != 0) {
                 stopped_slot[i] = 1;
                 out.slots[i].pending_token = slots[i].pending_token;
@@ -3700,7 +3849,6 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 return Status::invalid_argument("mtp batch: slot is incomplete",
                                                 __FILE__, __LINE__);
             }
-            row_begin[i] = total_rows;
             if (!slot.ignore_eos && shelf::scheduling::is_stop_token(context.target->config.stop_tokens,
                                            slot.pending_token)) {
                 stopped_slot[i] = 1;
@@ -3758,9 +3906,13 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
     const hipStream_t stream = context.ranks.empty() ? nullptr
                                                      : context.ranks.front().stream;
     std::vector<std::size_t> pending;
+    std::vector<std::size_t> decode_candidates;
     pending.reserve(slots.size());
+    decode_candidates.reserve(slots.size());
     for (std::size_t i = 0u; i < slots.size(); ++i) {
+        if (stopped_slot[i] != 0) continue;
         if (!drafts[i].decode_only) pending.push_back(i);
+        else decode_candidates.push_back(i);
     }
 
     std::vector<std::size_t> chunk;
@@ -3769,10 +3921,11 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
     std::vector<ScheduledRequest> requests;
     std::vector<int32_t> sampled;
     std::size_t cursor = 0u;
+    std::size_t decode_cursor = 0u;
     const uint32_t verify_row_budget = context.target != nullptr
         ? context.target->verify_batch_row_budget() : 0u;
     const std::size_t chunk_max_requests = verify_row_budget != 0u
-        ? 16u : ::shelf::kernel::kGdnRecurrenceVerifyMaxRequests;
+        ? kernel::GdnCommitBatch::capacity : ::shelf::kernel::kGdnRecurrenceVerifyMaxRequests;
     const uint32_t chunk_max_rows = verify_row_budget != 0u
         ? verify_row_budget : ::shelf::kernel::kGdnRecurrenceVerifyBatchRows;
     while (cursor < pending.size()) {
@@ -3790,6 +3943,16 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             chunk_rows += rows;
             ++cursor;
         }
+        while (decode_cursor < decode_candidates.size() &&
+               chunk.size() < chunk_max_requests &&
+               chunk_rows + 1u <= chunk_max_rows &&
+               total_rows + 1u <= context.max_rows) {
+            const std::size_t i = decode_candidates[decode_cursor++];
+            chunk.push_back(i);
+            chunk_row_begin.push_back(chunk_rows);
+            chunk_rows += 1u;
+            total_rows += 1u;
+        }
         if (chunk.empty()) {
             return Status::invalid_state("mtp batch verify chunk is empty", __FILE__,
                                          __LINE__);
@@ -3801,8 +3964,9 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         for (std::size_t c = 0u; c < chunk.size(); ++c) {
             const std::size_t i = chunk[c];
             const MtpSpecBatchSlot& slot = slots[i];
+            const uint32_t slot_drafts = drafts[i].decode_only ? 0u : drafts[i].drafts;
             token_ids.push_back(slot.pending_token);
-            for (uint32_t j = 0u; j < drafts[i].drafts; ++j) {
+            for (uint32_t j = 0u; j < slot_drafts; ++j) {
                 token_ids.push_back(drafts[i].proposals[j]);
             }
             ScheduledRequest req;
@@ -3810,11 +3974,11 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             req.handle = slot.sequence->request_handle();
             req.execution_class = ::shelf::runtime::ExecutionClass::SPEC_VERIFY;
             req.token_begin = chunk_row_begin[c];
-            req.num_tokens = drafts[i].drafts + 1u;
+            req.num_tokens = slot_drafts + 1u;
             req.prefix_tokens = drafts[i].position;
             req.compute_logits = true;
             req.sample = true;
-            req.num_output_rows = drafts[i].drafts + 1u;
+            req.num_output_rows = slot_drafts + 1u;
             req.sampling = slot.drafter->sampling;
             req.sampling_index = slot.drafter->sample_index;
             requests.push_back(req);
@@ -3883,7 +4047,8 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         }
         for (std::size_t c = 0u; c < chunk.size(); ++c) {
             const std::size_t i = chunk[c];
-            for (uint32_t r = 0u; r <= drafts[i].drafts; ++r) {
+            const uint32_t slot_drafts = drafts[i].decode_only ? 0u : drafts[i].drafts;
+            for (uint32_t r = 0u; r <= slot_drafts; ++r) {
                 log_top2(output.logits, chunk_row_begin[c] + r, "fused",
                          drafts[i].position + r, static_cast<uint32_t>(i));
                 if (mtp_top2_enabled()) {
@@ -3895,32 +4060,209 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             }
         }
 
-        for (std::size_t c = 0u; c < chunk.size(); ++c) {
+        const std::size_t cn = chunk.size();
+        std::vector<MtpIterationOutput> chunk_outs(cn);
+        std::vector<uint32_t> chunk_accepted(cn, 0u);
+        std::vector<uint32_t> chunk_committed(cn, 0u);
+        std::vector<uint32_t> chunk_drafts(cn, 0u);
+        kernel::GdnCommitBatch commits{};
+        commits.count = static_cast<uint32_t>(cn);
+        for (std::size_t c = 0u; c < cn; ++c) {
             const std::size_t i = chunk[c];
             const MtpSpecBatchSlot& slot = slots[i];
-            std::vector<MtpGdnRankState> request_ranks = all_rank_states(*slot.drafter);
-            std::vector<int32_t> verify_tokens(drafts[i].drafts + 1u);
-            verify_tokens[0] = slot.pending_token;
-            for (uint32_t j = 0u; j < drafts[i].drafts; ++j) {
-                verify_tokens[j + 1u] = drafts[i].proposals[j];
+            const auto stop_tokens =
+                slot.ignore_eos ? shelf::scheduling::StopTokens{} : context.target->config.stop_tokens;
+            if (drafts[i].decode_only) {
+                chunk_drafts[c] = 0u;
+                chunk_accepted[c] = 0u;
+                chunk_committed[c] = 1u;
+                const int32_t tok = sampled_ptr[chunk_row_begin[c]];
+                MtpIterationOutput slot_out;
+                slot_out.emitted[0] = tok;
+                slot_out.emitted_count = 1u;
+                slot_out.pending_token = tok;
+                slot_out.num_accepted = 0u;
+                slot_out.finished = !slot.ignore_eos &&
+                    shelf::scheduling::is_stop_token(context.target->config.stop_tokens, tok);
+                chunk_outs[c] = slot_out;
+            } else {
+                SpecVerifyResult accepted_result;
+                Status accepted = spec_greedy_accept(
+                    drafts[i].proposals.data(), drafts[i].drafts,
+                    sampled_ptr + chunk_row_begin[c], true, accepted_result);
+                if (!accepted.ok()) return accepted;
+                spec_truncate_after_token(accepted_result, slot.stop_after_token);
+                const bool stopped = spec_bound_result(
+                    accepted_result, slot.remaining_tokens, stop_tokens);
+                const uint32_t accepted_drafts = accepted_result.num_accepted_drafts;
+                chunk_drafts[c] = drafts[i].drafts;
+                chunk_accepted[c] = accepted_drafts;
+                chunk_committed[c] = accepted_drafts + 1u;
+                MtpIterationOutput slot_out;
+                slot_out.finished = stopped;
+                slot_out.num_accepted = accepted_drafts;
+                slot_out.emitted_count = std::min(
+                    static_cast<uint32_t>(accepted_result.emitted_tokens.size()),
+                    slot.remaining_tokens);
+                for (uint32_t j = 0u; j < slot_out.emitted_count; ++j) {
+                    slot_out.emitted[j] = accepted_result.emitted_tokens[j];
+                }
+                slot_out.pending_token = accepted_result.correction_valid
+                    ? accepted_result.correction_token
+                    : accepted_result.bonus_token;
+                for (uint32_t j = 0u; j < slot_out.emitted_count; ++j) {
+                    if (shelf::scheduling::is_stop_token(stop_tokens, slot_out.emitted[j])) {
+                        slot_out.emitted_count = j + 1u;
+                        slot_out.finished = true;
+                        break;
+                    }
+                }
+                if (shelf::scheduling::is_stop_token(stop_tokens, slot_out.pending_token)) {
+                    slot_out.finished = true;
+                }
+                chunk_outs[c] = slot_out;
             }
-            auto accepted = accept_verified(
-                *slot.drafter, *context.target, *slot.sequence, drafts[i].position,
-                drafts[i].proposals.data(), drafts[i].drafts, verify_tokens,
-                sampled_ptr + chunk_row_begin[c], slot.remaining_tokens, request_ranks,
-                context.ranks, chunk_row_begin[c], stream, slot.ignore_eos,
-                slot.stop_after_token);
-            if (!accepted.ok()) return accepted.status();
-            slot.drafter->sample_index += static_cast<uint64_t>(drafts[i].drafts) + 1u;
-            out.slots[i] = accepted.value();
+            commits.entries[c] = {slot.sequence->slot, chunk_row_begin[c], chunk_committed[c]};
+        }
+
+        const auto restore_started = std::chrono::steady_clock::now();
+        std::vector<GdnConvRestoreEntry> conv_entries;
+        conv_entries.reserve(cn);
+        for (std::size_t ri = 0u; ri < context.ranks.size(); ++ri) {
+            MtpGdnRankState& rank = context.ranks[ri];
+            auto scope = shelf::gpu::ScopedDevice::create(rank.device);
+            if (!scope.ok()) return scope.status();
+            conv_entries.clear();
+            for (std::size_t c = 0u; c < cn; ++c) {
+                if (chunk_accepted[c] >= chunk_drafts[c]) continue;
+                const MtpSpecBatchSlot& slot = slots[chunk[c]];
+                if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) {
+                    conv_entries.push_back(GdnConvRestoreEntry{
+                        slot.sequence->slot,
+                        chunk_row_begin[c] + chunk_accepted[c],
+                    });
+                }
+            }
+            if (!conv_entries.empty()) {
+                Status conv = restore_gdn_spec_conv_batch(
+                    *rank.pool, rank.history, conv_entries.data(),
+                    static_cast<uint32_t>(conv_entries.size()), rank.stream);
+                if (!conv.ok()) return conv;
+            }
+            for (std::size_t c = 0u; c < cn; ++c) {
+                if (chunk_accepted[c] >= chunk_drafts[c]) continue;
+                const MtpSpecBatchSlot& slot = slots[chunk[c]];
+                Status spec_st = restore_rank_spec_state(
+                    rank, slot.sequence->slot, chunk_row_begin[c] + chunk_accepted[c] + 1u);
+                if (!spec_st.ok()) return spec_st;
+            }
+        }
+        const auto restore_done = std::chrono::steady_clock::now();
+        for (std::size_t ri = 0u; ri < context.ranks.size(); ++ri) {
+            MtpGdnRankState& rank = context.ranks[ri];
+            if (rank.pool == nullptr || rank.pool->num_gdn_states() == 0u) {
+                continue;
+            }
+            auto scope = shelf::gpu::ScopedDevice::create(rank.device);
+            if (!scope.ok()) return scope.status();
+            GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                rank.compact_delta, rank.compact_k, rank.compact_a,
+                rank.compact_delta_layer_stride, rank.compact_k_layer_stride,
+                rank.compact_a_layer_stride);
+            Status st = commit_gdn_compact_log_batch(
+                *rank.pool, compact, commits, rank.gdn_key_heads, rank.stream, true);
+            if (!st.ok()) return st;
+        }
+        const auto compact_done = std::chrono::steady_clock::now();
+        const double restore_ms =
+            std::chrono::duration<double, std::milli>(restore_done - restore_started).count();
+        const double compact_ms =
+            std::chrono::duration<double, std::milli>(compact_done - restore_done).count();
+
+        std::vector<DeviceCopyRange> cache_copies;
+        cache_copies.reserve(cn);
+        const int target_dev = slots[chunk[0]].drafter->target_device;
+        bool batch_cache_ok = context.target->normed_token_hidden.data<void>() != nullptr;
+        for (std::size_t c = 0u; c < cn && batch_cache_ok; ++c) {
+            const MtpDrafter& d = *slots[chunk[c]].drafter;
+            if (d.target_device != target_dev || d.hidden_cache.ndim() == 0 ||
+                chunk_committed[c] > d.hidden_cache.dim(0)) {
+                batch_cache_ok = false;
+            }
+        }
+        if (batch_cache_ok) {
+            auto scope = shelf::gpu::ScopedDevice::create(target_dev);
+            if (!scope.ok()) return scope.status();
+            const auto* src_base =
+                static_cast<const uint8_t*>(context.target->normed_token_hidden.data<void>());
+            for (std::size_t c = 0u; c < cn; ++c) {
+                MtpDrafter& drafter = *slots[chunk[c]].drafter;
+                const std::size_t row_bytes = drafter.hidden_width * sizeof(bf16_t);
+                cache_copies.push_back(DeviceCopyRange{
+                    drafter.hidden_cache.data<void>(),
+                    src_base + static_cast<std::size_t>(chunk_row_begin[c]) * row_bytes,
+                    static_cast<std::size_t>(chunk_committed[c]) * row_bytes,
+                });
+            }
+            Status copy = copy_device_ranges_batch(
+                cache_copies.data(), static_cast<uint32_t>(cache_copies.size()), stream);
+            if (!copy.ok()) return copy;
+        }
+        for (std::size_t c = 0u; c < cn; ++c) {
+            const std::size_t i = chunk[c];
+            const MtpSpecBatchSlot& slot = slots[i];
+            MtpDrafter& drafter = *slot.drafter;
+            const uint32_t page_tokens = slot.sequence->kv_pool()->page_tokens();
+            if (page_tokens == 0u) {
+                return Status::invalid_state("mtp accept: page_tokens is zero", __FILE__, __LINE__);
+            }
+            if (!batch_cache_ok) {
+                Status cache = cache_target_hidden(
+                    drafter, *context.target, chunk_row_begin[c], chunk_committed[c], 0u, stream);
+                if (!cache.ok()) return cache;
+            }
+            if (drafts[i].decode_only) {
+                drafter.sample_index += 1u;
+                drafter.last_tokens.assign(1u, slot.pending_token);
+                drafter.last_position = drafts[i].position;
+                drafter.last_hidden_offset = 0u;
+                record_decode_gap(drafter, drafts[i].position);
+                Status rollback = spec_trim_kv_to_position(*slot.sequence, page_tokens, stream);
+                if (!rollback.ok()) return rollback;
+                drafter.timing.rounds += 1u;
+                drafter.timing.generated_tokens += 1u;
+                drafter.timing.verify_rows += 1u;
+            } else {
+                drafter.sample_index += static_cast<uint64_t>(drafts[i].drafts) + 1u;
+                drafter.last_tokens.resize(chunk_committed[c]);
+                drafter.last_tokens[0] = slot.pending_token;
+                for (uint32_t j = 0u; j < chunk_accepted[c]; ++j) {
+                    drafter.last_tokens[j + 1u] = drafts[i].proposals[j];
+                }
+                drafter.last_position = drafts[i].position;
+                drafter.last_hidden_offset = 0u;
+                if (chunk_accepted[c] == chunk_drafts[c]) {
+                    Status rollback = spec_trim_kv_to_position(*slot.sequence, page_tokens, stream);
+                    if (!rollback.ok()) return rollback;
+                    drafter.timing.full_accepts += 1u;
+                } else {
+                    slot.sequence->position = drafts[i].position + chunk_committed[c];
+                    Status rollback = spec_trim_kv_to_position(*slot.sequence, page_tokens, stream);
+                    if (!rollback.ok()) return rollback;
+                    drafter.timing.partial_accepts += 1u;
+                    drafter.timing.gdn_restores += 1u;
+                    drafter.timing.gdn_restore_ms += restore_ms;
+                }
+                drafter.timing.compact_replay_ms += compact_ms;
+            }
+            out.slots[i] = chunk_outs[c];
         }
     }
 
     std::vector<std::size_t> decode_pending;
-    decode_pending.reserve(slots.size());
-    for (std::size_t i = 0u; i < slots.size(); ++i) {
-        if (!drafts[i].decode_only || stopped_slot[i]) continue;
-        decode_pending.push_back(i);
+    decode_pending.reserve(decode_candidates.size() - decode_cursor);
+    for (std::size_t idx = decode_cursor; idx < decode_candidates.size(); ++idx) {
+        decode_pending.push_back(decode_candidates[idx]);
     }
     if (!decode_pending.empty()) {
         uint32_t decode_cap = context.target->config.max_batch_rows;

@@ -612,6 +612,7 @@ workspace range や workspace storage の value と重ならないことを検�
 
 ### 実行側の契約
 
+- 2 wave で 1 行を処理するルーターは、最大値、指数関数の部分和、Top-K 候補を別々の共有メモリに保持する。各 wave は同じ最大値と合計で正規化する。
 - router は token tile 別の件数を **累算**する。したがって routing round は zero から始まら
   なければならず、`prepare_program_run` が program run の開始時に plan scratch range を 1 回
   memset する（層毎ではない。layer L の scatter までが layer L の round を使い、layer L+1 の

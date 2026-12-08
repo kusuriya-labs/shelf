@@ -82,6 +82,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_HEAD_SCREEN_HOT` | `32` | compute / server / runtime | `SHELF_HEAD_SCREEN` 有効時に 元の重みで精査するブロック数（`0..128`）。1 ブロックは 128 語で、既定値は 4,096 語に相当する。`0` は 3-bit 近似のみを使う |
 | `SHELF_MTP_COARSE_HEAD` | `1` | compute / server / runtime | `0` で MTP ドラフト側の語彙空間 screen 経路のみを無効化する（`SHELF_HEAD_SCREEN=off` の場合は常に無効） |
 | `SHELF_MTP_COARSE_HEAD_KEEP` | 未設定 | compute / server / runtime | 設定時は MTP ドラフト側の 6-bit 精査ブロック数を `SHELF_HEAD_SCREEN_HOT` より優先して上書きする |
+| `SHELF_MTP_KV_DTYPE` | 未設定 | compute / server / runtime | MTP ドラフター専用 KV キャッシュ形式を `bf16` / `fp8` / `rotg4` で上書きする（未設定・空文字・未対応値では target が `rotg4` のとき既定で `fp8`、それ以外は target と同一） |
 | `SHELF_MOE_SERIAL_VERIFY` | `0` | compute | `1` で qwen35moe と Qwen4-35B-A3B の単発 greedy 生成時に、MTP とツリーを使わない DFlash2 の候補を 1 行ずつ検証する。既定では候補をまとめて検証する |
 | `SHELF_PLAMO_HIP_GRAPH` | `1` | runtime | `0` で PLaMo 3 の c=1 decode HIP graph を無効にする |
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一要求・単一トークン decode を標準経路に戻す。BF16 KV キャッシュのみ対応 |

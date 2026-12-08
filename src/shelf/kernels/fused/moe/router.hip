@@ -176,6 +176,8 @@ __global__ void __launch_bounds__(kRouterThreads) moe_router_kernel(
     }
 
     __shared__ float s_val[kRouterWaves];
+    __shared__ float wave_max[kRouterWaves];
+    __shared__ float wave_sum[kRouterWaves];
     __shared__ int32_t s_idx[kRouterWaves];
     __shared__ uint32_t s_non_finite[kRouterWaves];
     __shared__ int32_t s_win_idx[kMoeRouterMaxTopK];
@@ -190,7 +192,7 @@ __global__ void __launch_bounds__(kRouterThreads) moe_router_kernel(
     for (uint32_t off = 16u; off > 0u; off >>= 1u)
         best = fmaxf(best, __shfl_xor_sync(0xffffffffULL, best, off));
     if (lane == 0u)
-        s_val[wave] = best;
+        wave_max[wave] = best;
     __syncthreads();
     uint32_t row_non_finite = s_non_finite[0];
     #pragma unroll
@@ -201,11 +203,11 @@ __global__ void __launch_bounds__(kRouterThreads) moe_router_kernel(
                   static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
                   static_cast<uint32_t>(::shelf::runtime::ProgramStatus::NUMERIC_ERROR));
     }
-    float row_max = s_val[0];
+    float row_max = wave_max[0];
     #pragma unroll
     for (uint32_t w = 1u; w < kRouterWaves; ++w)
-        if (s_val[w] > row_max)
-            row_max = s_val[w];
+        if (wave_max[w] > row_max)
+            row_max = wave_max[w];
     if (!isfinite(row_max))
         row_max = 0.0f;
 
@@ -218,12 +220,12 @@ __global__ void __launch_bounds__(kRouterThreads) moe_router_kernel(
     for (uint32_t off = 16u; off > 0u; off >>= 1u)
         sum += __shfl_xor_sync(0xffffffffULL, sum, off);
     if (lane == 0u)
-        s_val[wave] = sum;
+        wave_sum[wave] = sum;
     __syncthreads();
     float row_sum = 0.0f;
     #pragma unroll
     for (uint32_t w = 0u; w < kRouterWaves; ++w)
-        row_sum += s_val[w];
+        row_sum += wave_sum[w];
     const float inv_sum = row_sum > 0.0f ? 1.0f / row_sum : 0.0f;
     for (uint32_t i = 0u; i < n; ++i)
         v[i] *= inv_sum;

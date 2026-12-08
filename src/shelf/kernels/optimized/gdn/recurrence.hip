@@ -746,7 +746,7 @@ struct RowSmem {
 };
 
 template <bool kLossy>
-__device__ __forceinline__ void gdn_recurrence_wmma_commit_body(GdnRecurrenceArgs a) {
+__device__ __forceinline__ void gdn_recurrence_wmma_commit_body(GdnRecurrenceArgs a, const GdnCommitBatch& batch) {
     namespace g = gdngfx12;
     using g::f32x8_t;
     using g::Frag2;
@@ -758,17 +758,21 @@ __device__ __forceinline__ void gdn_recurrence_wmma_commit_body(GdnRecurrenceArg
     const uint32_t v_head = (blockIdx.x / vgroups) % a.num_v_heads;
     const uint32_t request_index = blockIdx.x / (vgroups * a.num_v_heads);
     if (request_index >= a.num_requests) return;
-    const ::shelf::runtime::DeviceRequestDescriptor req = a.requests[request_index];
-    const uint32_t slot = req.request_handle.slot;
+    const GdnCommitEntry entry = a.requests == nullptr
+        ? batch.entries[request_index]
+        : GdnCommitEntry{a.requests[request_index].request_handle.slot,
+                         a.requests[request_index].row_begin, a.compact_rows};
+    const uint32_t slot = entry.slot;
     if (slot >= a.max_sequences) return;
     if (a.compact_delta == nullptr || a.compact_k == nullptr || a.compact_a == nullptr)
         return;
-    if (a.compact_rows == 0u) return;
+    const uint32_t req_rows = entry.row_count;
+    if (req_rows == 0u) return;
     __shared__ uint32_t bad_index;
     if (a.compact_row_indices != nullptr) {
         if (threadIdx.x == 0u) {
             bad_index = 0u;
-            for (uint32_t i = 0u; i < a.compact_rows; ++i) {
+            for (uint32_t i = 0u; i < req_rows; ++i) {
                 const int32_t idx = a.compact_row_indices[i];
                 if (idx < 0 || static_cast<uint32_t>(idx) >= a.compact_row_capacity) {
                     bad_index = 1u;
@@ -794,7 +798,7 @@ __device__ __forceinline__ void gdn_recurrence_wmma_commit_body(GdnRecurrenceArg
 
     const uint32_t kt0 = (warp >> 1u) * 2u;
     const uint32_t vt0 = (warp & 1u) * 2u;
-    const uint32_t row_begin = req.row_begin;
+    const uint32_t row_begin = entry.row_begin;
 
     for (uint32_t li = 0u; li < a.num_gdn_states; ++li) {
         ::shelf::state::GdnStateScalar* state_head = a.recurrent_state
@@ -818,7 +822,7 @@ __device__ __forceinline__ void gdn_recurrence_wmma_commit_body(GdnRecurrenceArg
                     Sacc[ki * 2u + vj][e] = ld_state(sp + static_cast<size_t>(e) * hv);
             }
 
-        for (uint32_t i = 0u; i < a.compact_rows; ++i) {
+        for (uint32_t i = 0u; i < req_rows; ++i) {
             const uint32_t row = a.compact_row_indices != nullptr
                                      ? static_cast<uint32_t>(a.compact_row_indices[i])
                                      : (row_begin + i);
@@ -873,13 +877,13 @@ __device__ __forceinline__ void gdn_recurrence_wmma_commit_body(GdnRecurrenceArg
 
 
 extern "C" __global__ __launch_bounds__(gdngfx12::kWthreads, 1u)
-void shelf_gdn_recurrence_wmma_commit(GdnRecurrenceArgs a) {
-    gdn_recurrence_wmma_commit_body<true>(a);
+void shelf_gdn_recurrence_wmma_commit(GdnRecurrenceArgs a, const GdnCommitBatch batch) {
+    gdn_recurrence_wmma_commit_body<true>(a, batch);
 }
 
 extern "C" __global__ __launch_bounds__(gdngfx12::kWthreads, 1u)
-void shelf_gdn_recurrence_wmma_commit_exact(GdnRecurrenceArgs a) {
-    gdn_recurrence_wmma_commit_body<false>(a);
+void shelf_gdn_recurrence_wmma_commit_exact(GdnRecurrenceArgs a, const GdnCommitBatch batch) {
+    gdn_recurrence_wmma_commit_body<false>(a, batch);
 }
 
 extern "C" __global__ __launch_bounds__(gdngfx12::kWthreads, 1u)
@@ -1077,11 +1081,11 @@ bool gdn_recurrence_commit_supported(const GdnRecurrenceArgs& args) {
 }
 
 hipError_t launch_gdn_recurrence_f32_wmma_commit(
-    const GdnRecurrenceArgs& args, hipStream_t stream) {
+    const GdnRecurrenceArgs& args, hipStream_t stream, const GdnCommitBatch& batch) {
     if (!gdn_recurrence_commit_supported(args)) return hipErrorNotSupported;
     if (args.num_requests == 0u || args.compact_rows == 0u) return hipErrorInvalidValue;
     if (args.num_gdn_states == 0u) return hipErrorInvalidValue;
-    if (args.recurrent_state == nullptr || args.requests == nullptr)
+    if (args.recurrent_state == nullptr || (args.requests == nullptr && (args.num_requests != batch.count || batch.count > batch.capacity)))
         return hipErrorInvalidValue;
     if (args.compact_delta == nullptr || args.compact_k == nullptr || args.compact_a == nullptr)
         return hipErrorInvalidValue;
@@ -1103,12 +1107,12 @@ hipError_t launch_gdn_recurrence_f32_wmma_commit(
         (args.recurrent_layer_stride & 3u) == 0u;
     if (verify_fp32 && a.compact_exact_replay != 0u && state_aligned &&
         args.head_k == 128u && (args.head_v % 32u) == 0u) {
-        return launch_gdn_recurrence_f32_decode_vec_commit(a, stream);
+        return launch_gdn_recurrence_f32_decode_vec_commit(a, stream, batch);
     }
     if (a.compact_exact_replay != 0u)
-        shelf_gdn_recurrence_wmma_commit_exact<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
+        shelf_gdn_recurrence_wmma_commit_exact<<<grid, gdngfx12::kWthreads, 0, stream>>>(a, batch);
     else
-        shelf_gdn_recurrence_wmma_commit<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
+        shelf_gdn_recurrence_wmma_commit<<<grid, gdngfx12::kWthreads, 0, stream>>>(a, batch);
     return hipGetLastError();
 }
 

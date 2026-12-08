@@ -18,6 +18,7 @@
 #include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/memory_plan.h>
+#include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
@@ -168,10 +169,16 @@ Status ComputeSession::initialize(const ComputeConfig& config) {
             "pipeline_parallel must be positive", __FILE__, __LINE__);
     }
     if (state.config_.mtp &&
-        state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4)
+        state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4) {
+        const auto draft_kv = runtime::mtp::mtp_drafter_kv_dtype(state.config_.kv_cache_dtype);
+        const char* name = draft_kv == kernel::KVCacheDType::FP8_E4M3
+            ? "FP8"
+            : (draft_kv == kernel::KVCacheDType::ROTG4 ? "RotG4" : "BF16");
         std::fprintf(stderr,
-                     "MTP with rotg4 KV: the drafter runs with BF16 KV "
-                     "(the target keeps rotg4)\n");
+                     "MTP with rotg4 KV: the drafter runs with %s KV "
+                     "(the target keeps rotg4)\n",
+                     name);
+    }
 
     int dev_count = 0;
     if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count == 0) {
@@ -633,8 +640,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
         mtp_request.window_tokens = state.config_.mtp_window;
         mtp_request.sink_tokens = state.config_.mtp_sink;
         mtp_request.kv_dtype =
-            state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
-                ? kernel::KVCacheDType::BF16 : state.config_.kv_cache_dtype;
+            runtime::mtp::mtp_drafter_kv_dtype(state.config_.kv_cache_dtype);
         if (state.config_.rope_profile.has_value()) {
             mtp_request.rope_profile = *state.config_.rope_profile;
         }
@@ -921,8 +927,7 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.mtp_batch.window_tokens = state.config_.mtp_window;
         tp_config.mtp_batch.sink_tokens = state.config_.mtp_sink;
         tp_config.mtp_batch.kv_dtype =
-            state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4
-                ? kernel::KVCacheDType::BF16 : state.config_.kv_cache_dtype;
+            runtime::mtp::mtp_drafter_kv_dtype(state.config_.kv_cache_dtype);
         tp_config.mtp_batch.max_requests =
             state.config_.mtp_serve ? mtp_batch_requests(num_drafts) : 1u;
         tp_config.mtp_reserve = [](const shelf::runtime::TpRankModel& model,

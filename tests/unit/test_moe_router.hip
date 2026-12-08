@@ -933,7 +933,7 @@ int main() {
         return 1;
 
     constexpr uint32_t kMaxRows = 512u;
-    constexpr uint32_t kMaxExperts = 256u;
+    constexpr uint32_t kMaxExperts = kMoeRouterMaxExperts;
     constexpr uint32_t kMaxTopK = 8u;
     const uint32_t max_tiles = moe_slot_tile_count(kMaxRows);
     const uint32_t max_groups = moe_group_count_upper_bound(kMaxRows, kMaxExperts, kMaxTopK);
@@ -962,6 +962,7 @@ int main() {
     run_case(64, 256, 8, true, b, stream);
     run_case(65, 256, 8, false, b, stream);
     run_case(512, 256, 8, false, b, stream);
+    run_case(65, kMoeRouterMaxExperts - 1u, 8, false, b, stream);
 
     check(launch_moe_router(nullptr, 0, nullptr, nullptr, nullptr, 1, 8, 2, 0u, 8u, nullptr,
                             stream) != hipSuccess,

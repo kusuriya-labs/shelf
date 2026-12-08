@@ -472,6 +472,9 @@ Status mtp_cache_target_hidden(
 
 bool mtp_coarse_head_enabled() noexcept;
 
+kernel::KVCacheDType mtp_drafter_kv_dtype(
+    kernel::KVCacheDType target_kv_dtype) noexcept;
+
 uint32_t mtp_adaptive_drafts_for_batch(
     uint32_t configured_drafts,
     uint32_t active_requests,

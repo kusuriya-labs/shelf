@@ -1158,6 +1158,22 @@ void run_rotg4_long_context(std::uint32_t ctx_tokens) {
     check(invalid_zero, "long ctx rotg4 wmma invalid slot stays zero");
     check(cos >= 0.9999 && diff < 5.0e-3f, "long ctx rotg4 wmma matches reference");
 
+    constexpr uint32_t striped_splits = 3u;
+    check(shelf::kernel::launch_qsa_sparse_attention_rotg4(
+              args, d_kpool, d_vpool, d_ksink, d_vsink, d_sink_ids,
+              1u, kPageTokens, format, d_partials, striped_splits, stream,
+              kLongQHeads / kLongKvHeads) == hipSuccess, "long striped bitmap launch");
+    check(shelf::kernel::launch_qsa_sparse_reduce(
+              args, d_partials, striped_splits, stream, kLongQHeads / kLongKvHeads) == hipSuccess,
+          "long striped bitmap reduce");
+    check(hipMemcpyAsync(got.data(), d_out, out_elems * sizeof(float),
+                         hipMemcpyDeviceToHost, stream) == hipSuccess &&
+              hipStreamSynchronize(stream) == hipSuccess, "long striped bitmap readback");
+    const float striped_diff = max_abs_diff(got, ref);
+    std::fprintf(stderr, "long ctx=%u striped max_abs=%.7f\n", ctx_tokens, striped_diff);
+    check(cosine_similarity(got, ref) >= 0.9999 && striped_diff < 5.0e-3f,
+          "striped bitmap matches paged attention");
+
     {
         constexpr std::uint32_t kDenseStride = 516u;
         std::vector<std::int32_t> h_dense_blocks;
