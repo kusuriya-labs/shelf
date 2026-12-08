@@ -96,12 +96,17 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   へ読み込まず、mmap のページキャッシュを Cold 側、pinned host のブロックキャッシュを
   Hot 側として使う（`MADV_RANDOM` を設定）。ブロックは 2048 行である。このとき
   `MEMORY_PLAN host memory` の `PLE table` は Hot ブロックと codebook の実バイトを出し、
-  Cold 側の mmap は含まない。0（既定）では table はファイルマッピングのまま全量を使うため、
+  Cold 側の mmap は含まない。0（既定）ではテーブル全量を保持し、
   `PLE table` は `payload_bytes()`（テーブル全体のサイズ）を出す。さらに既定（`--ple-prefault 1` /
   `SHELF_PLE_PREFAULT` 未設定または 1）では `/proc/meminfo` の `MemAvailable` がテーブル合計 +
-  安全余白（1 GiB 以上では `max(8 GiB, table_bytes / 4)`）を満たす場合のみ、ロード時に最大
-  16 スレッドで各シャードに `MADV_WILLNEED` + `MADV_POPULATE_READ` を並列発行して事前フォールトし
-  （その後 `MADV_RANDOM` を設定）、低 RAM 環境では事前フォールトを抑止して `MADV_RANDOM` に切り替える。`--ple-prefault 0` / `SHELF_PLE_PREFAULT=0` で明示無効化できる。
+  安全余白（1 GiB 以上では `max(8 GiB, table_bytes / 4)`）を満たす場合のみ全量常駐化する。
+  このとき HIP デバイスが利用可能かつ `SHELF_PLE_GPU_GATHER` が無効化されていない場合は、
+  `MADV_HUGEPAGE` を付与した匿名マッピングへ各行の `[codes | scale]` をインターリーブ配置して
+  `hipHostRegister(..., hipHostRegisterMapped | hipHostRegisterPortable)` でピン留め・デバイスマップし、
+  元の safetensors マッピングを解放し、`POSIX_FADV_DONTNEED` でファイルキャッシュの解放を OS に依頼する（FP8 shard も
+  同様に単一連続 `MADV_HUGEPAGE` 領域をピン留め登録する）。登録失敗時や GPU 不在時、または
+  `SHELF_PLE_GPU_GATHER=0` / `--ple-prefault 0` / `--ple-hot-cache-gib > 0` 指定時は、既存の
+  Ngram はファイルの mmap、FP8 はホスト上のシャードまたは登録前の連続領域から CPU で行を読み出す。
 - MXFP4 / FP8 の preshuffle staging は関数ローカルの buffer を非同期コピーしない。
   同期コピーで device へ移してから buffer を破棄する。
 
@@ -121,7 +126,7 @@ GPU は coherent な mapped 領域へ system-scope release で通知し、CPU �
 
 grouped カーネルは N-major 順を 3bit・4bit 専用のテンプレート実体で読む。canonical 順の実体は CPU 併用の追加前と同じコードになる。combine の加算順序は従来経路と異なる。CPU 側の FFN は R9700 とビット単位で一致するが、ホット側の後にコールド側の FP32 合計を 1 回で足すため、logits は従来経路と一致しない。
 
-AVX2 スレッドプールと Doorbell 領域は executor ごとに保持する。CPU 併用・非併用を問わず PLE 付き executor でも Decode（`1 <= R == N <= 16`）と Verify の HIP Graph キャプチャが有効であり、外部入力ポインタやバッファ切り替え時は `GraphCacheSlot` 無効化と `DispatchStagingPool` の外部ポインタ再同期を行う。PLE 行の gather はホスト処理なので、キャプチャ外で毎ステップ pinned staging へ書き、H2D コピーだけを Graph に入れる。値のトレースと中間活性の差し替えでは、GPU が両平面を計算して各中間値を実体化する。
+AVX2 スレッドプールと Doorbell 領域は executor ごとに保持する。CPU 併用・非併用を問わず PLE 付き executor でも Decode（`1 <= R == N <= 16`）と Verify の HIP Graph キャプチャが有効であり、外部入力ポインタやバッファ切り替え時は `GraphCacheSlot` 無効化と `DispatchStagingPool` の外部ポインタ再同期を行う。PLE 直接 GPU gather が有効な場合はキャプチャ外で毎ステップ行番号だけを double-buffered pinned mapped 領域へ書き、`launch_ple_gather` カーネルを Graph にキャプチャする。CPU フォールバック時はキャプチャ外で毎ステップ pinned staging へ書き、H2D コピーを Graph に入れる。値のトレースと中間活性の差し替えでは、GPU が両平面を計算して各中間値を実体化する。
 
 ## 3. TP の contract
 
@@ -226,13 +231,18 @@ checkpoint は `ngram-q`、FP8 shard checkpoint は E4M3 code × per-tensor BF16
 `PleInputRuntime` が sequence ごとの token history から 16 行を gather する。
 1 token あたり 16 行 = 2,560 要素である。
 
-PLE の external input は、gather 結果も prefetch 済み buffer も、executor が持つ
-pinned staging（`Executor::external_input_staging`）へ `memcpy` してから
-`hipMemcpyAsync` で device へ送る。`hipMemcpyAsync` の送信元は enqueue より
-長生きしなければならないため、関数ローカルの `std::vector` や mmap を送信元にしない。
-staging は executor の初期化時に `hipHostMalloc` で 1 回だけ確保し、shutdown で解放する。
+PLE の外部入力は、テーブルを登録した GPU の executor が行番号バッファを確保できると、ホスト側で n-gram ハッシュ行番号だけを
+double-buffered pinned mapped 領域（`Executor::external_input_row_ids_staging`、2 スロット、`shutdown` で解放）へ
+書き込み、`launch_ple_gather`（`src/shelf/kernels/fused/ple_gather.hip`）がピン留めホスト RAM 上の PLE テーブルを
+PCIe 経由で直接読み出して `Executor::input_hidden` へ BF16 復号する（`Ngram4` / `Ngram5` / `mixed` / `FP8 E4M3` 全対応、
+CPU gather とビット一致、HIP Graph キャプチャ互換）。Graph は形状・入力経路・スロットごとに再利用する。PLE 付きバッチは非同期解放時も完了イベントを待ってから staging の再利用を許す。CPU プリフェッチは CPU 経路を選んだ executor で有効になる。
 
-多チャンクの prefill 経路（`ContinuousBatcher::step` の AR prefill、`serve.hip` の
+CPU フォールバック時（`SHELF_PLE_GPU_GATHER=0`・低 RAM・`--ple-hot-cache-gib > 0`・ピン留め登録失敗時）や
+明示的に `ExecuteBatchOptions::prepared_external_input` が渡された場合は、従来どおり gather 結果を
+executor が持つ pinned staging（`Executor::external_input_staging`）へ `memcpy` してから
+`hipMemcpyAsync` で device へ送る。CPU 経路は executor 初期化時に、直接 GPU 経路は明示的な準備済み入力を初めて受け取ったときに転送用 staging を確保し、shutdown で解放する。
+
+CPU フォールバック時の多チャンク prefill 経路（`ContinuousBatcher::step` の AR prefill、`serve.hip` の
 `mtp_prefill_step`、および `mtp_spec_prefill`）では、`PlePrefetchWorker`
 （`include/shelf/runtime/ple_prefetch_worker.h`）を用いて GPU が現在チャンクを実行している間に
 次チャンクのトークンと n-gram の次数に応じた直前の履歴をワーカーが所有し、PLE 行をバックグラウンドスレッドで `external_input_stateless` により並列 gather し、

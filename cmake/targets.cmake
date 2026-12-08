@@ -240,6 +240,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/hunyuan_dense/decode.hip
     src/shelf/kernels/fused/moe/router.hip
     src/shelf/kernels/fused/ple_conv.hip
+    src/shelf/kernels/fused/ple_gather.hip
     src/shelf/kernels/fused/qsa_key_cache.hip
     src/shelf/kernels/fused/moe/hybrid_decode.hip
     src/shelf/kernels/fused/silu_scale.hip

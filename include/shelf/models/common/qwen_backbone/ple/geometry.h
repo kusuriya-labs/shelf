@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace shelf {
@@ -39,11 +40,17 @@ inline Status validate_ple_geometry(const PleGeometry& geometry) {
         return Status::invalid_argument("PLE head geometry is inconsistent", __FILE__,
                                         __LINE__);
     }
-    for (const std::int64_t size : geometry.head_vocab_sizes) {
+    std::int64_t end = 0;
+    for (std::size_t head = 0; head < heads; ++head) {
+        const std::int64_t size = geometry.head_vocab_sizes[head];
+        const std::int64_t offset = geometry.head_offsets[head];
         if (size <= 0) {
             return Status::invalid_argument("PLE head vocab size is not positive",
                                             __FILE__, __LINE__);
         }
+        if (offset < end || offset > std::numeric_limits<std::int64_t>::max() - size)
+            return Status::invalid_argument("PLE head row range is invalid", __FILE__, __LINE__);
+        end = offset + size;
     }
     return Status::make_ok();
 }

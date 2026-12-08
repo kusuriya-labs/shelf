@@ -815,6 +815,20 @@ static bool attention_plan_key_for(
 }
 #endif
 
+Status allocate_external_input_staging(Executor& executor) {
+    const std::size_t bytes = static_cast<std::size_t>(executor.input_hidden.dim(0)) *
+                              executor.input_hidden.dim(1) * sizeof(bf16_t);
+    void* host = nullptr;
+    const hipError_t err = hipHostMalloc(&host, bytes, hipHostMallocDefault);
+    if (err != hipSuccess) {
+        return Status::hip_error("hipHostMalloc external input staging", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    executor.external_input_staging = host;
+    executor.external_input_staging_bytes = bytes;
+    return Status::make_ok();
+}
+
 Result<PendingBatch> submit_co_batch(
     Executor& executor,
     const ScheduledBatch& batch,
@@ -833,6 +847,13 @@ Result<PendingBatch> submit_co_batch(
 
     auto vst = validate_scheduled_batch(batch, executor.config.max_batch_rows, executor.config.max_scheduled_requests);
     if (!vst.ok()) return vst;
+
+    if (executor.external_input_preparer && executor.input_hidden.data<void>() != nullptr &&
+        executor.external_input_staging == nullptr && options.prepared_external_input != nullptr &&
+        options.prepared_external_input_rows == batch.num_tokens) {
+        auto st = allocate_external_input_staging(executor);
+        if (!st.ok()) return st;
+    }
 
     uint32_t min_visible_tokens = UINT32_MAX;
     uint32_t max_visible_tokens = 0u;
@@ -1478,6 +1499,10 @@ Result<PendingBatch> submit_co_batch(
         has_external_input_cfg ? executor.external_input_staging : nullptr;
     const uint64_t live_ext_staging_bytes =
         has_external_input_cfg ? static_cast<uint64_t>(executor.external_input_staging_bytes) : 0ull;
+    const void* const live_ext_row_ids_dev_ptr =
+        has_external_input_cfg ? executor.external_input_row_ids_device : nullptr;
+    const uint64_t live_ext_row_ids_bytes =
+        has_external_input_cfg ? static_cast<uint64_t>(executor.external_input_row_ids_staging_bytes) : 0ull;
     const uint64_t bitmask_words =
         (static_cast<uint64_t>(executor.model.geometry.vocab_size) + 31ull) / 32ull;
     const uint64_t bitmask_alloc_bytes =
@@ -1499,7 +1524,11 @@ Result<PendingBatch> submit_co_batch(
         if (s.has_external_input &&
             (s.external_input_staging_ptr != executor.external_input_staging ||
              s.external_input_staging_bytes !=
-                 static_cast<uint64_t>(executor.external_input_staging_bytes))) {
+                 static_cast<uint64_t>(executor.external_input_staging_bytes) ||
+             (s.use_device_external_input &&
+              (s.external_input_row_ids_device_ptr != executor.external_input_row_ids_device ||
+               s.external_input_row_ids_staging_bytes !=
+                   static_cast<uint64_t>(executor.external_input_row_ids_staging_bytes))))) {
             return false;
         }
         if (s.has_token_bitmask != 0 &&
@@ -1706,17 +1735,54 @@ Result<PendingBatch> submit_co_batch(
             return Status::invalid_state(e.what(), __FILE__, __LINE__);
         }
     };
-    // PLE 行の gather はホスト処理なので Graph の外で毎ステップ pinned staging へ書き、H2D コピーだけを Graph に入れる。
     const bool has_external_input = executor.external_input_preparer && executor.input_hidden.data<void>();
+    const bool use_device_external_input =
+        has_external_input &&
+        !(options.prepared_external_input != nullptr &&
+          options.prepared_external_input_rows == N) &&
+        executor.external_input_device_preparer &&
+        executor.external_input_device_launcher &&
+        executor.external_input_row_ids_staging != nullptr &&
+        executor.external_input_row_ids_device != nullptr &&
+        executor.external_input_row_id_stride != 0u;
+    const std::size_t ext_row_id_slot_elems =
+        use_device_external_input
+            ? static_cast<std::size_t>(executor.config.max_batch_rows) *
+                  executor.external_input_row_id_stride
+            : 0u;
     auto stage_external_input = [&]() -> Status {
         if (!has_external_input)
             return Status::make_ok();
         {
-            const std::size_t expected =
-                static_cast<std::size_t>(N) * executor.model.geometry.hidden_size;
             const char* ple_timing_env = std::getenv("SHELF_PLE_TIMING");
             const bool ple_timing =
                 ple_timing_env != nullptr && ple_timing_env[0] != '0';
+            if (use_device_external_input) {
+                const std::size_t needed_bytes = 2u * ext_row_id_slot_elems * sizeof(uint64_t);
+                if (executor.external_input_row_ids_staging_bytes < needed_bytes ||
+                    N > executor.config.max_batch_rows) {
+                    return Status::invalid_state(
+                        "external input row id staging is not allocated", __FILE__, __LINE__);
+                }
+                auto* row_ids_host =
+                    static_cast<uint64_t*>(executor.external_input_row_ids_staging) +
+                    static_cast<std::size_t>(sslot) * ext_row_id_slot_elems;
+                const std::chrono::steady_clock::time_point ple_t0 =
+                    std::chrono::steady_clock::now();
+                Status stq = executor.external_input_device_preparer(
+                    batch, row_ids_host,
+                    static_cast<std::size_t>(N) * executor.external_input_row_id_stride);
+                if (ple_timing) {
+                    const double ple_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ple_t0).count();
+                    std::fprintf(stderr,
+                                 "PLE_TIMING rows=%u ple_gather_ms=%.3f (gpu-row-ids)\n",
+                                 N, ple_ms);
+                }
+                return stq;
+            }
+            const std::size_t expected =
+                static_cast<std::size_t>(N) * executor.model.geometry.hidden_size;
             if (executor.external_input_staging == nullptr ||
                 executor.external_input_staging_bytes < expected * sizeof(bf16_t)) {
                 return Status::invalid_state("external input staging is not allocated",
@@ -1788,7 +1854,14 @@ Result<PendingBatch> submit_co_batch(
             executor.batch_context, executor.config.max_scheduled_requests, stream);
         if (!stq.ok()) return stq;
 
-        if (has_external_input) {
+        if (use_device_external_input) {
+            const auto* row_ids_dev =
+                static_cast<const uint64_t*>(executor.external_input_row_ids_device) +
+                static_cast<std::size_t>(sslot) * ext_row_id_slot_elems;
+            stq = executor.external_input_device_launcher(
+                row_ids_dev, executor.input_hidden.data<bf16_t>(), N, stream);
+            if (!stq.ok()) return stq;
+        } else if (has_external_input) {
             const std::size_t expected =
                 static_cast<std::size_t>(N) * executor.model.geometry.hidden_size;
             const bf16_t* staging = static_cast<const bf16_t*>(executor.external_input_staging);
@@ -1870,9 +1943,12 @@ Result<PendingBatch> submit_co_batch(
                     s.has_token_bitmask == static_cast<uint8_t>(prep.has_token_bitmask) &&
                     s.sampled_ids_only == graph_sampled_ids_only &&
                     s.has_external_input == has_external_input &&
+                    s.use_device_external_input == use_device_external_input &&
                     s.block_mask_all_ones == options.mask_all_ones &&
                     s.external_input_staging_ptr == live_ext_staging_ptr &&
                     s.external_input_staging_bytes == live_ext_staging_bytes &&
+                    s.external_input_row_ids_device_ptr == live_ext_row_ids_dev_ptr &&
+                    s.external_input_row_ids_staging_bytes == live_ext_row_ids_bytes &&
                     s.graph_token_bitmask_staging_ptr == live_bitmask_ptr &&
                     s.graph_token_bitmask_staging_bytes == live_bitmask_bytes &&
                     slot_executor_buffers_match(s, true) &&
@@ -2020,6 +2096,7 @@ Result<PendingBatch> submit_co_batch(
                             gslot->has_token_bitmask = static_cast<uint8_t>(prep.has_token_bitmask);
                             gslot->sampled_ids_only = graph_sampled_ids_only;
                             gslot->has_external_input = has_external_input;
+                            gslot->use_device_external_input = use_device_external_input;
                             gslot->block_mask_all_ones = options.mask_all_ones;
                             gslot->capture_rows = graph_capture_rows;
                             gslot->gdn_conv_history = graph_gdn_conv_history;
@@ -2052,6 +2129,8 @@ Result<PendingBatch> submit_co_batch(
                             gslot->input_mask_bytes = live_input_mask_bytes;
                             gslot->external_input_staging_ptr = live_ext_staging_ptr;
                             gslot->external_input_staging_bytes = live_ext_staging_bytes;
+                            gslot->external_input_row_ids_device_ptr = live_ext_row_ids_dev_ptr;
+                            gslot->external_input_row_ids_staging_bytes = live_ext_row_ids_bytes;
                             gslot->graph_token_bitmask_staging_ptr = live_bitmask_ptr;
                             gslot->graph_token_bitmask_staging_bytes = live_bitmask_bytes;
                             gslot->batch_context_ptr = executor.batch_context;
@@ -2195,6 +2274,10 @@ Executor::Executor(Executor&& other) noexcept
       external_input_preparer(std::move(other.external_input_preparer)),
       external_prefix_restore(std::move(other.external_prefix_restore)),
       external_input_stateless(std::move(other.external_input_stateless)),
+      external_input_device_preparer(std::move(other.external_input_device_preparer)),
+      external_input_device_launcher(std::move(other.external_input_device_launcher)),
+      external_input_row_id_stride(other.external_input_row_id_stride),
+      external_input_history_tokens(other.external_input_history_tokens),
       after_batch(std::move(other.after_batch)),
       config(other.config),
       batch_context_storage(std::move(other.batch_context_storage)),
@@ -2244,6 +2327,9 @@ Executor::Executor(Executor&& other) noexcept
       input_hidden(std::move(other.input_hidden)),
       external_input_staging(other.external_input_staging),
       external_input_staging_bytes(other.external_input_staging_bytes),
+      external_input_row_ids_staging(other.external_input_row_ids_staging),
+      external_input_row_ids_device(other.external_input_row_ids_device),
+      external_input_row_ids_staging_bytes(other.external_input_row_ids_staging_bytes),
       input_mask(std::move(other.input_mask)),
       rope_inv_freq(std::move(other.rope_inv_freq)),
       rope_table_stride(other.rope_table_stride),
@@ -2325,6 +2411,10 @@ Executor::Executor(Executor&& other) noexcept
     other.input_hidden = gpu::Tensor{};
     other.external_input_staging = nullptr;
     other.external_input_staging_bytes = 0;
+    other.external_input_row_ids_staging = nullptr;
+    other.external_input_row_ids_device = nullptr;
+    other.external_input_row_ids_staging_bytes = 0;
+    other.external_input_row_id_stride = 0u;
     other.input_mask = gpu::Tensor{};
     other.rope_inv_freq = gpu::Tensor{};
     other.output_hidden = gpu::Tensor{};
@@ -2366,6 +2456,9 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         external_prefix_restore = std::move(other.external_prefix_restore);
         after_batch = std::move(other.after_batch);
         external_input_stateless = std::move(other.external_input_stateless);
+        external_input_device_preparer = std::move(other.external_input_device_preparer);
+        external_input_device_launcher = std::move(other.external_input_device_launcher);
+        external_input_row_id_stride = other.external_input_row_id_stride;
         external_input_history_tokens = other.external_input_history_tokens;
         config = other.config;
         batch_context_storage = std::move(other.batch_context_storage);
@@ -2444,6 +2537,12 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         external_input_staging_bytes = other.external_input_staging_bytes;
         other.external_input_staging = nullptr;
         other.external_input_staging_bytes = 0;
+        external_input_row_ids_staging = other.external_input_row_ids_staging;
+        external_input_row_ids_device = other.external_input_row_ids_device;
+        external_input_row_ids_staging_bytes = other.external_input_row_ids_staging_bytes;
+        other.external_input_row_ids_staging = nullptr;
+        other.external_input_row_ids_device = nullptr;
+        other.external_input_row_ids_staging_bytes = 0;
         input_mask = std::move(other.input_mask);
         rope_inv_freq = std::move(other.rope_inv_freq);
         rope_table_stride = other.rope_table_stride;
@@ -2513,6 +2612,9 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.external_prefix_restore = nullptr;
         other.after_batch = nullptr;
         other.external_input_stateless = nullptr;
+        other.external_input_device_preparer = nullptr;
+        other.external_input_device_launcher = nullptr;
+        other.external_input_row_id_stride = 0u;
         other.batch_context_storage = ::shelf::runtime::DeviceBatchContextStorage{};
         other.input_ids = gpu::Tensor{};
         other.loop_think_state = gpu::Tensor{};
@@ -2777,6 +2879,16 @@ Status executor_shutdown(Executor& ex) noexcept {
         ex.external_input_staging = nullptr;
         ex.external_input_staging_bytes = 0;
     }
+    if (ex.external_input_row_ids_staging != nullptr) {
+        const hipError_t err = hipHostFree(ex.external_input_row_ids_staging);
+        if (first_error.ok() && err != hipSuccess) {
+            first_error = Status::hip_error("hipHostFree external input row id staging",
+                                            hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        ex.external_input_row_ids_staging = nullptr;
+        ex.external_input_row_ids_device = nullptr;
+        ex.external_input_row_ids_staging_bytes = 0;
+    }
     ex.input_mask = gpu::Tensor{};
     ex.rope_inv_freq = gpu::Tensor{};
     ex.model = RuntimeModelView{};
@@ -2789,6 +2901,9 @@ Status executor_shutdown(Executor& ex) noexcept {
     ex.external_input_preparer = nullptr;
     ex.external_prefix_restore = nullptr;
     ex.external_input_stateless = nullptr;
+    ex.external_input_device_preparer = nullptr;
+    ex.external_input_device_launcher = nullptr;
+    ex.external_input_row_id_stride = 0u;
     ex.host_model_state = ::shelf::kernel::ModelDispatchStateView{};
     ex.execution_status = gpu::Tensor{};
     ex.execution_workspace = gpu::Tensor{};
@@ -3494,16 +3609,6 @@ Result<Executor> create_executor_from_plan(
         st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, plan.external_hidden_width},
                                                 ex.input_hidden);
         if (!st.ok()) return st;
-        const std::size_t staging_bytes =
-            static_cast<std::size_t>(Npad) * plan.external_hidden_width * sizeof(bf16_t);
-        const hipError_t staging_error = hipHostMalloc(
-            &ex.external_input_staging, staging_bytes, hipHostMallocDefault);
-        if (staging_error != hipSuccess) {
-            return Status::hip_error("hipHostMalloc external input staging",
-                                     hipGetErrorString(staging_error), __FILE__,
-                                     __LINE__);
-        }
-        ex.external_input_staging_bytes = staging_bytes;
     }
     if (plan.external_input_count > 2u) {
         st = allocate_contiguous_tensor<uint8_t>(
@@ -4020,6 +4125,43 @@ Result<Executor> create_executor_from_plan(
         if (!post_st.ok()) return post_st;
     }
 
+    if (ex.external_input_device_preparer && ex.external_input_device_launcher &&
+        ex.external_input_row_id_stride != 0u && ex.input_hidden.data<void>() != nullptr) {
+        const std::size_t row_id_bytes =
+            2u * static_cast<std::size_t>(Npad) * ex.external_input_row_id_stride *
+            sizeof(uint64_t);
+        void* row_ids_host = nullptr;
+        void* row_ids_dev = nullptr;
+        hipError_t alloc_err = hipHostMalloc(
+            &row_ids_host, row_id_bytes, hipHostMallocMapped | hipHostMallocCoherent);
+        if (alloc_err == hipSuccess && row_ids_host != nullptr) {
+            const hipError_t ptr_err =
+                hipHostGetDevicePointer(&row_ids_dev, row_ids_host, 0);
+            if (ptr_err == hipSuccess && row_ids_dev != nullptr) {
+                ex.external_input_stateless = nullptr;
+                ex.external_input_row_ids_staging = row_ids_host;
+                ex.external_input_row_ids_device = row_ids_dev;
+                ex.external_input_row_ids_staging_bytes = row_id_bytes;
+            } else {
+                (void)hipGetLastError();
+                shelf::gpu::discard_cleanup_result(hipHostFree(row_ids_host));
+                ex.external_input_device_preparer = nullptr;
+                ex.external_input_device_launcher = nullptr;
+                ex.external_input_row_id_stride = 0u;
+            }
+        } else {
+            (void)hipGetLastError();
+            ex.external_input_device_preparer = nullptr;
+            ex.external_input_device_launcher = nullptr;
+            ex.external_input_row_id_stride = 0u;
+        }
+    }
+
+    if (ex.input_hidden.data<void>() != nullptr && ex.external_input_row_ids_device == nullptr) {
+        auto staging_status = allocate_external_input_staging(ex);
+        if (!staging_status.ok()) return staging_status;
+    }
+
     return ex;
 }
 
@@ -4199,6 +4341,15 @@ Status release_pending_batch_async(
             poison_if_current(pending.commits[i].sequence, pending.commits[i].handle);
         }
     };
+    if (executor.external_input_preparer) {
+        const hipError_t sync = hipEventSynchronize(pending.done);
+        if (sync != hipSuccess) {
+            poison_pending();
+            executor.active_submission_id = 0u;
+            return Status::hip_error("wait for external input staging", hipGetErrorString(sync),
+                                     __FILE__, __LINE__);
+        }
+    }
     hipError_t de = hipEventDestroy(pending.done);
     pending.done = nullptr;
     if (de != hipSuccess) {

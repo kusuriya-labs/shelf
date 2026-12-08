@@ -25,6 +25,10 @@ class PleInputRuntime {
     Status prepare(const ::shelf::scheduling::ScheduledBatch& batch,
                    std::vector<bf16_t>& out);
 
+    Status prepare_row_ids(const ::shelf::scheduling::ScheduledBatch& batch,
+                           std::uint64_t* out_row_ids,
+                           std::size_t capacity);
+
     void reset_sequence(std::uint32_t slot);
     Status seed(std::uint32_t slot, std::span<const std::int32_t> tokens);
 

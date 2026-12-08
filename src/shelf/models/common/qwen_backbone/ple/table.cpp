@@ -1,5 +1,7 @@
 #include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/runtime_tuning.h>
+#include <shelf/kernels/fused/ple_gather.h>
 
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/exl3/exl3.h>
@@ -7,27 +9,29 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
+#include <filesystem>
+#include <future>
 #include <fstream>
 #include <limits>
-#include <regex>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <hip/hip_runtime.h>
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
-#include <map>
-#include <mutex>
-#include <thread>
 #include <nlohmann/json.hpp>
 #include <shelf/io/safetensors_reader.h>
 
@@ -35,14 +39,13 @@ namespace shelf {
 namespace qwen_backbone {
 
 namespace {
+
 float bf16_bits_to_f32(std::uint16_t bits) {
     const std::uint32_t wide = static_cast<std::uint32_t>(bits) << 16;
     float value = 0.0f;
     std::memcpy(&value, &wide, sizeof(value));
     return value;
 }
-}  // namespace
-namespace {
 
 std::uint64_t ple_hot_cache_bytes() noexcept {
     const auto& tuning = shelf::core::process_runtime_tuning();
@@ -58,6 +61,12 @@ std::uint64_t ple_hot_cache_bytes() noexcept {
 }
 
 constexpr std::uint32_t kHotBlockRows = 2048u;
+constexpr std::size_t kHugePageBytes = 2ULL << 20;
+constexpr std::size_t kPageBytes = 4096u;
+
+std::size_t align_up(std::size_t value, std::size_t align) noexcept {
+    return (value + align - 1u) & ~(align - 1u);
+}
 
 std::uint64_t ple_prefault_safety_margin_bytes(std::uint64_t table_bytes) noexcept {
     constexpr std::uint64_t kOneGiB = 1024ULL * 1024ULL * 1024ULL;
@@ -79,7 +88,66 @@ std::optional<std::uint64_t> read_mem_available_bytes() noexcept {
         std::string_view(buf, static_cast<std::size_t>(n)));
 }
 
-}  // namespace
+int current_hip_device() noexcept {
+    int device = -1;
+    if (hipGetDevice(&device) != hipSuccess) {
+        (void)hipGetLastError();
+        return -1;
+    }
+    return device;
+}
+
+bool can_prefault(std::uint64_t bytes) noexcept {
+    if (!ple_prefault_enabled() || ple_hot_cache_bytes() != 0u) return false;
+    const auto available = read_mem_available_bytes();
+    return available && should_prefault_ple_table(bytes, *available);
+}
+
+bool allocate_mapped_small(std::size_t bytes, void*& host_out, void*& device_out) noexcept {
+    host_out = nullptr;
+    device_out = nullptr;
+    if (bytes == 0u) return false;
+    hipError_t err = hipHostMalloc(
+        &host_out, bytes, hipHostMallocMapped | hipHostMallocPortable);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        err = hipHostMalloc(&host_out, bytes, hipHostMallocMapped);
+        if (err != hipSuccess || host_out == nullptr) {
+            (void)hipGetLastError();
+            host_out = nullptr;
+            return false;
+        }
+    }
+    err = hipHostGetDevicePointer(&device_out, host_out, 0);
+    if (err != hipSuccess || device_out == nullptr) {
+        (void)hipGetLastError();
+        shelf::gpu::discard_cleanup_result(hipHostFree(host_out));
+        host_out = nullptr;
+        device_out = nullptr;
+        return false;
+    }
+    return true;
+}
+
+template<class Work>
+void run_load_workers(std::size_t count, Work work) {
+    std::vector<std::future<void>> workers;
+    workers.reserve(count - 1u);
+    for (std::size_t i = 1u; i < count; ++i) {
+        workers.push_back(std::async(std::launch::async | std::launch::deferred, work, i));
+    }
+    work(0u);
+    for (auto& worker : workers) worker.get();
+}
+
+void drop_file_page_cache(const std::string& path, off_t offset = 0, off_t length = 0) noexcept {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void)::posix_fadvise(fd, offset, length, POSIX_FADV_DONTNEED);
+    ::close(fd);
+}
+
+}
 
 std::optional<std::uint64_t> parse_mem_available_bytes(
     std::string_view meminfo) noexcept {
@@ -125,6 +193,114 @@ bool ple_prefault_enabled() noexcept {
            std::strcmp(value, "no") != 0;
 }
 
+bool ple_gpu_gather_enabled() noexcept {
+    const char* value = std::getenv("SHELF_PLE_GPU_GATHER");
+    if (value == nullptr || *value == '\0') return true;
+    return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
+           std::strcmp(value, "no") != 0;
+}
+
+PleTable::PinnedHostMapping::~PinnedHostMapping() noexcept {
+    release();
+}
+
+PleTable::PinnedHostMapping::PinnedHostMapping(PinnedHostMapping&& other) noexcept
+    : host(other.host),
+      device(other.device),
+      bytes(other.bytes),
+      registered(other.registered),
+      hip_malloc(other.hip_malloc) {
+    other.host = nullptr;
+    other.device = nullptr;
+    other.bytes = 0u;
+    other.registered = false;
+    other.hip_malloc = false;
+}
+
+PleTable::PinnedHostMapping& PleTable::PinnedHostMapping::operator=(
+    PinnedHostMapping&& other) noexcept {
+    if (this != &other) {
+        release();
+        host = other.host;
+        device = other.device;
+        bytes = other.bytes;
+        registered = other.registered;
+        hip_malloc = other.hip_malloc;
+        other.host = nullptr;
+        other.device = nullptr;
+        other.bytes = 0u;
+        other.registered = false;
+        other.hip_malloc = false;
+    }
+    return *this;
+}
+
+bool PleTable::PinnedHostMapping::allocate(std::size_t payload) noexcept {
+    if (payload == 0 || payload > std::numeric_limits<std::size_t>::max() - kHugePageBytes)
+        return false;
+    const std::size_t used = align_up(payload, kPageBytes);
+    const std::size_t reserved = align_up(used, used >= kHugePageBytes ? kHugePageBytes : kPageBytes);
+    void* ptr = ::mmap(nullptr, reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) return false;
+    if (used < reserved && ::munmap(static_cast<std::uint8_t*>(ptr) + used, reserved - used) != 0) {
+        (void)::munmap(ptr, reserved);
+        return false;
+    }
+    if (used >= kHugePageBytes) (void)::madvise(ptr, used, MADV_HUGEPAGE);
+    host = ptr;
+    bytes = used;
+    return true;
+}
+
+bool PleTable::PinnedHostMapping::register_mapped() noexcept {
+    device = nullptr;
+    if (host == nullptr || bytes == 0u) return false;
+    hipError_t err = hipHostRegister(
+        host, bytes, hipHostRegisterMapped | hipHostRegisterPortable);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        err = hipHostRegister(host, bytes, hipHostRegisterMapped);
+        if (err != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+    }
+    registered = true;
+    err = hipHostGetDevicePointer(&device, host, 0);
+    if (err != hipSuccess || device == nullptr) {
+        (void)hipGetLastError();
+        if (hipHostUnregister(host) == hipSuccess) registered = false;
+        device = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void PleTable::PinnedHostMapping::release() noexcept {
+    if (hip_malloc) {
+        if (host != nullptr) {
+            shelf::gpu::discard_cleanup_result(hipHostFree(host));
+        }
+    } else {
+        if (registered && host != nullptr) {
+            const hipError_t error = hipHostUnregister(host);
+            if (error != hipSuccess && error != hipErrorHostMemoryNotRegistered &&
+                error != hipErrorDeinitialized) {
+                std::fprintf(stderr, "PLE hipHostUnregister: %s\n", hipGetErrorString(error));
+                return;
+            }
+        }
+        if (host != nullptr && bytes > 0u) {
+            (void)::munmap(host, bytes);
+        }
+    }
+    host = nullptr;
+    device = nullptr;
+    bytes = 0u;
+    registered = false;
+    hip_malloc = false;
+}
+
 void PleTable::FreeDeleter::operator()(void* p) const noexcept {
     std::free(p);
 }
@@ -159,7 +335,10 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
     result.shard_count_ = static_cast<std::uint32_t>(sizes.size());
     result.ngram_ = std::make_shared<NgramState>();
     result.ngram_->heads.resize(sizes.size());
-    result.ngram_->capacity = static_cast<std::size_t>(ple_hot_cache_bytes() / (static_cast<std::uint64_t>(kHotBlockRows) * result.row_width_));
+    result.ngram_->capacity = static_cast<std::size_t>(
+        ple_hot_cache_bytes() /
+        (static_cast<std::uint64_t>(kHotBlockRows) * result.row_width_));
+    std::vector<std::string> shard_paths(sizes.size());
     std::uint64_t total_file_bytes = 0u;
     for (const auto& t : manifest.value().tables) {
         if (t.head >= result.ngram_->heads.size() ||
@@ -171,10 +350,12 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
             return Status::invalid_argument("ngram PLE table differs from the resolved geometry",
                                             __FILE__, __LINE__);
         }
-        auto opened = io::SafetensorsReader::open((std::filesystem::path(root) / t.shard).string());
+        const std::string shard_path = (std::filesystem::path(root) / t.shard).string();
+        auto opened = io::SafetensorsReader::open(shard_path);
         if (!opened.ok()) return opened.status();
         auto& head = result.ngram_->heads[t.head];
         head.reader = std::make_unique<io::SafetensorsReader>(opened.release());
+        shard_paths[t.head] = shard_path;
         total_file_bytes += head.reader->file_size();
         std::size_t bytes = 0;
         auto codes = head.reader->tensor_data(t.codes_tensor, bytes);
@@ -192,35 +373,119 @@ Result<PleTable> PleTable::load_ngram(const std::string& root,
         head.width = nq::row_bytes(t.dim, t.bits).value();
         result.payload_bytes_ += t.rows * (head.width + 2u) + bytes;
     }
-    bool do_prefault = false;
-    if (result.ngram_->capacity == 0u && ple_prefault_enabled()) {
-        const auto mem_avail = read_mem_available_bytes();
-        if (mem_avail.has_value() &&
-            should_prefault_ple_table(total_file_bytes, *mem_avail)) {
-            do_prefault = true;
+
+    const bool do_prefault = can_prefault(total_file_bytes);
+    const int device = do_prefault && ple_gpu_gather_enabled() ? current_hip_device() : -1;
+    if (device >= 0 && !result.ngram_->heads.empty()) {
+        const std::size_t head_count = result.ngram_->heads.size();
+        std::vector<std::size_t> head_offsets_bytes(head_count, 0u);
+        std::vector<std::size_t> head_strides(head_count, 0u);
+        std::size_t total_packed_bytes = 0u;
+        bool overflow = false;
+        for (std::size_t h = 0u; h < head_count; ++h) {
+            const auto& head = result.ngram_->heads[h];
+            const std::size_t stride = head.width + 2u;
+            if (head.rows > (std::numeric_limits<std::size_t>::max() - 63u) / stride) {
+                overflow = true;
+                break;
+            }
+            const std::size_t span = align_up(head.rows * stride, 64u);
+            if (span > std::numeric_limits<std::size_t>::max() - total_packed_bytes) {
+                overflow = true;
+                break;
+            }
+            head_offsets_bytes[h] = total_packed_bytes;
+            head_strides[h] = stride;
+            total_packed_bytes += span;
+        }
+        PinnedHostMapping table_map;
+        if (!overflow && table_map.allocate(total_packed_bytes)) {
+            const std::size_t worker_count = std::min<std::size_t>(16u, head_count);
+            auto* dst_base = static_cast<std::uint8_t*>(table_map.host);
+            run_load_workers(worker_count, [&](std::size_t w) {
+                for (std::size_t h = w; h < head_count; h += worker_count) {
+                    const auto& head = result.ngram_->heads[h];
+                    const std::size_t width = head.width;
+                    const std::size_t stride = head_strides[h];
+                    std::uint8_t* dst = dst_base + head_offsets_bytes[h];
+                    const std::uint8_t* src_codes = head.codes;
+                    const std::uint8_t* src_scales = head.scales;
+                    for (std::size_t r = 0u; r < head.rows; ++r) {
+                        std::memcpy(dst, src_codes, width);
+                        std::memcpy(dst + width, src_scales, 2u);
+                        dst += stride;
+                        src_codes += width;
+                        src_scales += 2u;
+                    }
+                }
+            });
+
+            if (table_map.register_mapped()) {
+
+                const std::size_t desc_bytes =
+                    head_count * sizeof(shelf::kernel::PleGatherNgramHead);
+                void* desc_host = nullptr;
+                void* desc_dev = nullptr;
+                if (allocate_mapped_small(desc_bytes, desc_host, desc_dev)) {
+                    PinnedHostMapping heads_map;
+                    heads_map.host = desc_host;
+                    heads_map.device = desc_dev;
+                    heads_map.bytes = desc_bytes;
+                    heads_map.hip_malloc = true;
+
+                    auto* descs = static_cast<shelf::kernel::PleGatherNgramHead*>(desc_host);
+                    const auto* dev_bytes = static_cast<const std::uint8_t*>(table_map.device);
+                    bool all_4bit = true;
+                    for (std::size_t h = 0u; h < head_count; ++h) {
+                        auto& head = result.ngram_->heads[h];
+                        shelf::kernel::PleGatherNgramHead d{};
+                        d.codes = dev_bytes + head_offsets_bytes[h];
+                        d.scales = nullptr;
+                        d.rows = head.rows;
+                        d.row_bytes = static_cast<std::uint32_t>(head.width);
+                        d.interleaved_stride = static_cast<std::uint32_t>(head_strides[h]);
+                        d.bits = head.bits;
+                        if (head.bits != 4u) all_4bit = false;
+                        for (std::size_t c = 0u; c < head.codebook.size() &&
+                                                c < shelf::kernel::kPleGatherMaxCodebook;
+                             ++c) {
+                            d.codebook[c] =
+                                static_cast<float>(std::bit_cast<_Float16>(head.codebook[c]));
+                        }
+                        descs[h] = d;
+                        head.codes = dst_base + head_offsets_bytes[h];
+                        head.scales = nullptr;
+                        head.interleaved_stride = head_strides[h];
+                        head.reader.reset();
+                        drop_file_page_cache(shard_paths[h]);
+                    }
+                    result.ngram_->pinned_table = std::move(table_map);
+                    result.ngram_->pinned_heads = std::move(heads_map);
+                    result.ngram_->all_heads_4bit = all_4bit;
+                    result.prefaulted_ = true;
+                    result.gather_device_ = device;
+                    return result;
+                }
+            }
         }
     }
+
     if (do_prefault && !result.ngram_->heads.empty()) {
         const std::size_t worker_count =
             std::min<std::size_t>(16u, result.ngram_->heads.size());
         std::vector<std::uint8_t> worker_ok(worker_count, 1u);
-        std::vector<std::thread> workers;
-        workers.reserve(worker_count);
-        for (std::size_t worker = 0; worker < worker_count; ++worker) {
-            workers.emplace_back([&, worker]() {
-                for (std::size_t h = worker; h < result.ngram_->heads.size();
-                     h += worker_count) {
-                    const auto& reader = result.ngram_->heads[h].reader;
-                    if (!reader) continue;
-                    (void)reader->advise_willneed();
-                    if (!reader->populate_read().ok()) {
-                        worker_ok[worker] = 0u;
-                    }
-                    (void)reader->advise_random();
+        run_load_workers(worker_count, [&](std::size_t worker) {
+            for (std::size_t h = worker; h < result.ngram_->heads.size();
+                 h += worker_count) {
+                const auto& reader = result.ngram_->heads[h].reader;
+                if (!reader) continue;
+                (void)reader->advise_willneed();
+                if (!reader->populate_read().ok()) {
+                    worker_ok[worker] = 0u;
                 }
-            });
-        }
-        for (auto& w : workers) w.join();
+                (void)reader->advise_random();
+            }
+        });
         bool all_ok = true;
         for (std::uint8_t ok : worker_ok) {
             if (ok == 0u) all_ok = false;
@@ -307,7 +572,7 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
     };
 
     auto first_shard_it = weight_map.find(shards.begin()->second);
-    if (first_shard_it == weight_map.end()) {
+    if (first_shard_it == weight_map.end() || !first_shard_it.value().is_string()) {
         return Status::invalid_argument("PLE shard is missing from the index", __FILE__,
                                         __LINE__);
     }
@@ -339,7 +604,7 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
     {
         auto scale_name = prefix + "ngram_embedding.weight_scale";
         auto scale_it = weight_map.find(scale_name);
-        if (scale_it == weight_map.end()) {
+        if (scale_it == weight_map.end() || !scale_it.value().is_string()) {
             return Status::invalid_argument("PLE FP8 weight_scale is missing", __FILE__,
                                             __LINE__);
         }
@@ -356,11 +621,31 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
             return Status::invalid_argument("PLE FP8 weight_scale size is invalid", __FILE__,
                                             __LINE__);
         }
-        const std::uint16_t scale_bits = *static_cast<const std::uint16_t*>(scale_data.value());
+        std::uint16_t scale_bits;
+        std::memcpy(&scale_bits, scale_data.value(), sizeof(scale_bits));
         table.fp8_scale_ = bf16_bits_to_f32(scale_bits);
     }
 
-    table.shards_.resize(table.shard_count_);
+    if (table.rows_ > std::numeric_limits<std::size_t>::max() / table.row_bytes_) {
+        return Status::insufficient_memory("FP8 PLE table exceeds address space", __FILE__, __LINE__);
+    }
+    const std::uint64_t total_payload_u64 =
+        static_cast<std::uint64_t>(table.shard_count_) * table.shard_rows_ * table.row_bytes_;
+    if (total_payload_u64 == 0u ||
+        total_payload_u64 > std::numeric_limits<std::size_t>::max() - kHugePageBytes) {
+        return Status::insufficient_memory("cannot allocate FP8 PLE table", __FILE__, __LINE__);
+    }
+    const std::size_t total_payload = static_cast<std::size_t>(total_payload_u64);
+    const int device = ple_gpu_gather_enabled() && can_prefault(total_payload)
+        ? current_hip_device() : -1;
+    if (device >= 0) table.fp8_mapping_.allocate(total_payload);
+    auto* fp8_base = static_cast<std::uint8_t*>(table.fp8_mapping_.host);
+    if (fp8_base == nullptr) table.shards_.resize(table.shard_count_);
+
+    const std::size_t shard_bytes =
+        static_cast<std::size_t>(table.shard_rows_) * table.row_bytes_;
+    std::vector<std::pair<std::string, off_t>> copied_ranges;
+    if (fp8_base != nullptr) copied_ranges.resize(table.shard_count_);
     auto load_shard = [&](std::uint32_t id) -> Status {
         auto name_it = shards.find(id);
         if (name_it == shards.end()) {
@@ -368,16 +653,11 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
                                             __FILE__, __LINE__);
         }
         auto shard_it = weight_map.find(name_it->second);
-        if (shard_it == weight_map.end()) {
+        if (shard_it == weight_map.end() || !shard_it.value().is_string()) {
             return Status::invalid_argument("PLE shard is missing from the index",
                                             __FILE__, __LINE__);
         }
         const std::string shard_file = shard_it.value().get<std::string>();
-        const std::string shard_path = model_dir + "/" + shard_file;
-        const std::size_t row_bytes_in = static_cast<std::size_t>(table.row_width_);
-        const std::size_t out_bytes =
-            static_cast<std::size_t>(table.shard_rows_) * table.row_bytes_;
-
         auto reader = reader_for(shard_file);
         if (!reader.ok()) return reader.status();
         auto spec = reader.value()->tensor_spec(name_it->second);
@@ -391,42 +671,74 @@ Result<PleTable> PleTable::load_index_shards(const std::string& model_dir,
         std::size_t bytes = 0;
         auto data = reader.value()->tensor_data(name_it->second, bytes);
         if (!data.ok()) return data.status();
-        if (bytes != static_cast<std::size_t>(table.shard_rows_) * row_bytes_in) {
+        if (bytes != shard_bytes) {
             return Status::invalid_argument("PLE shard byte count is invalid", __FILE__,
                                             __LINE__);
         }
-        void* memory = nullptr;
-        if (::posix_memalign(&memory, 64u, out_bytes) != 0) {
-            return Status::insufficient_memory("cannot allocate PLE shard", __FILE__,
-                                               __LINE__);
+        if (fp8_base != nullptr) {
+            copied_ranges[id] = {model_dir + "/" + shard_file,
+                                 static_cast<off_t>(reader.value()->data_base_offset() + spec.value().data_begin)};
+            std::memcpy(fp8_base + static_cast<std::size_t>(id) * shard_bytes, data.value(), bytes);
+        } else {
+            void* memory = nullptr;
+            if (::posix_memalign(&memory, 64u, bytes) != 0)
+                return Status::insufficient_memory("cannot allocate PLE shard", __FILE__, __LINE__);
+            table.shards_[id].data.reset(static_cast<std::uint8_t*>(memory));
+            table.shards_[id].bytes = bytes;
+            std::memcpy(memory, data.value(), bytes);
         }
-        std::memcpy(memory, data.value(), bytes);
-        table.shards_[id].data.reset(static_cast<std::uint8_t*>(memory));
-        table.shards_[id].bytes = out_bytes;
         return Status::make_ok();
     };
     const std::uint32_t worker_count =
         std::min<std::uint32_t>(16u, table.shard_count_);
     std::vector<Status> errors(worker_count, Status::make_ok());
-    std::vector<std::thread> workers;
-    workers.reserve(worker_count);
-    for (std::uint32_t worker = 0; worker < worker_count; ++worker) {
-        workers.emplace_back([&, worker]() {
-            for (std::uint32_t id = worker; id < table.shard_count_; id += worker_count) {
-                Status status = load_shard(id);
-                if (!status.ok()) {
-                    errors[worker] = status;
-                    return;
-                }
+    run_load_workers(worker_count, [&](std::uint32_t worker) {
+        for (std::uint32_t id = worker; id < table.shard_count_; id += worker_count) {
+            Status status = load_shard(id);
+            if (!status.ok()) {
+                errors[worker] = status;
+                return;
             }
-        });
-    }
-    for (std::thread& worker : workers) worker.join();
+        }
+    });
     for (const Status& error : errors) {
         if (!error.ok()) return error;
     }
-    table.payload_bytes_ = static_cast<std::uint64_t>(table.shard_count_) *
-                           table.shard_rows_ * table.row_bytes_;
+    table.payload_bytes_ = total_payload_u64;
+
+    readers.clear();
+    for (const auto& [path, offset] : copied_ranges)
+        drop_file_page_cache(path, offset, static_cast<off_t>(shard_bytes));
+
+    if (fp8_base != nullptr) {
+        if (table.fp8_mapping_.register_mapped()) {
+            bool bias_ok = true;
+            if (!table.head_bias_f16_.empty()) {
+                const std::size_t bias_bytes =
+                    table.head_bias_f16_.size() * sizeof(std::uint16_t);
+                void* bh = nullptr;
+                void* bd = nullptr;
+                if (allocate_mapped_small(bias_bytes, bh, bd)) {
+                    std::memcpy(bh, table.head_bias_f16_.data(), bias_bytes);
+                    table.fp8_bias_mapping_.host = bh;
+                    table.fp8_bias_mapping_.device = bd;
+                    table.fp8_bias_mapping_.bytes = bias_bytes;
+                    table.fp8_bias_mapping_.hip_malloc = true;
+                } else {
+                    bias_ok = false;
+                }
+            }
+            if (bias_ok) {
+                table.gather_device_ = device;
+            } else {
+                const auto err = hipHostUnregister(table.fp8_mapping_.host);
+                if (err != hipSuccess)
+                    return Status::hip_error("PLE hipHostUnregister", hipGetErrorString(err), __FILE__, __LINE__);
+                table.fp8_mapping_.device = nullptr;
+                table.fp8_mapping_.registered = false;
+            }
+        }
+    }
     return table;
 }
 
@@ -483,9 +795,6 @@ Result<std::shared_ptr<const PleTable>> PleTable::load_shared(
 std::uint64_t PleTable::host_bytes() const noexcept {
     if (ngram_) {
         std::lock_guard<std::mutex> lock(ngram_->mutex);
-        // Without a hot cache the whole n-gram payload stays mapped and is read through
-        // the page cache. With a hot cache only the taken blocks are host-resident and
-        // the cold mapping is left out, so the codebooks and blocks are what it holds.
         if (ngram_->capacity == 0u) return payload_bytes_;
         std::uint64_t bytes = 0;
         for (const auto& head : ngram_->heads) bytes += head.codebook.size() * 2u;
@@ -502,7 +811,12 @@ std::size_t PleTable::cached_blocks() const noexcept {
 }
 
 const std::uint8_t* PleTable::row_ptr(std::uint64_t row) const noexcept {
-    if (row >= rows_ || shard_rows_ == 0u) return nullptr;
+    if (row >= rows_ || row_bytes_ == 0u) return nullptr;
+    if (fp8_mapping_.host != nullptr) {
+        return static_cast<const std::uint8_t*>(fp8_mapping_.host) +
+               static_cast<std::size_t>(row) * row_bytes_;
+    }
+    if (shard_rows_ == 0u) return nullptr;
     const std::uint64_t shard = row / shard_rows_;
     const std::uint64_t local = row % shard_rows_;
     if (shard >= shards_.size()) return nullptr;
@@ -539,10 +853,19 @@ Status PleTable::decode_row_into(std::uint64_t row, bool include_head_bias, std:
         const std::size_t h = head_for_row(row);
         const auto& head = state.heads[h];
         const std::size_t local = static_cast<std::size_t>(row - head_offsets_[h]);
+        if (local >= head.rows)
+            return Status::out_of_range("PLE head row is out of range", __FILE__, __LINE__);
         const std::size_t block = local / kHotBlockRows;
         const std::uint64_t key = (static_cast<std::uint64_t>(h) << 48u) | block;
-        const std::uint8_t* codes = head.codes + local * head.width;
-        const std::uint8_t* scale = head.scales + local * 2u;
+        const std::uint8_t* codes = nullptr;
+        const std::uint8_t* scale = nullptr;
+        if (head.interleaved_stride != 0u) {
+            codes = head.codes + local * head.interleaved_stride;
+            scale = codes + head.width;
+        } else {
+            codes = head.codes + local * head.width;
+            scale = head.scales + local * 2u;
+        }
         if (state.capacity != 0u) {
             lock.lock();
             auto found = state.index.find(key);
@@ -657,6 +980,129 @@ Result<std::vector<std::uint64_t>> PleTable::ngram_rows(
         }
     }
     return rows;
+}
+
+Status PleTable::fill_row_ids_into(const std::vector<std::int32_t>& prefix_tail,
+                                   std::span<const std::int32_t> tokens,
+                                   std::span<std::uint64_t> out_row_ids) const {
+    const std::size_t head_count = head_offsets_.size();
+    if (tokens.empty()) {
+        if (!out_row_ids.empty()) {
+            return Status::invalid_argument("PLE row id output must be empty",
+                                            __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+    if (ngram_size_ < 2u || heads_per_ngram_ == 0u ||
+        head_count != (ngram_size_ - 1u) * heads_per_ngram_) {
+        return Status::invalid_argument("PLE hash geometry is invalid", __FILE__, __LINE__);
+    }
+    if (out_row_ids.size() != tokens.size() * head_count) {
+        return Status::invalid_argument("PLE row id buffer size mismatch", __FILE__, __LINE__);
+    }
+    const std::size_t tail = std::min<std::size_t>(prefix_tail.size(), ngram_size_ - 1u);
+    const std::int32_t* tail_ptr =
+        tail != 0u ? (prefix_tail.data() + (prefix_tail.size() - tail)) : nullptr;
+    const std::int32_t* tok_ptr = tokens.data();
+    auto hist_at = [&](std::size_t idx) noexcept -> std::int32_t {
+        return idx < tail ? tail_ptr[idx] : tok_ptr[idx - tail];
+    };
+    const bool local_for_ngram = (format_ == TableFormat::Ngram);
+    std::uint64_t* dst = out_row_ids.data();
+    const std::size_t total = tail + tokens.size();
+    for (std::size_t position = tail; position < total; ++position) {
+        for (std::uint32_t ngram = 2u; ngram <= ngram_size_; ++ngram) {
+            const std::size_t head_begin = (ngram - 2u) * heads_per_ngram_;
+            const std::size_t head_end = head_begin + heads_per_ngram_;
+            std::uint64_t mixed = 0u;
+            for (std::uint32_t shift = 0u; shift < ngram; ++shift) {
+                std::int32_t token = eos_token_id_;
+                if (position >= shift) {
+                    bool in_segment = true;
+                    for (std::size_t i = position - shift; i < position; ++i) {
+                        if (hist_at(i) == eos_token_id_) {
+                            in_segment = false;
+                            break;
+                        }
+                    }
+                    if (in_segment) token = hist_at(position - shift);
+                }
+                const std::uint64_t weighted =
+                    static_cast<std::uint64_t>(static_cast<std::int64_t>(token)) *
+                    static_cast<std::uint64_t>(layer_multipliers_[shift]);
+                if (shift == 0u) mixed = weighted;
+                else mixed ^= weighted;
+            }
+            for (std::size_t head = head_begin; head < head_end; ++head) {
+                const std::int64_t size = head_vocab_sizes_[head];
+                if (size <= 0) {
+                    return Status::invalid_argument(
+                        "PLE head vocab size is not positive", __FILE__, __LINE__);
+                }
+                std::int64_t remainder = static_cast<std::int64_t>(mixed) % size;
+                if (remainder < 0) remainder += size;
+                if (local_for_ngram) {
+                    *dst++ = static_cast<std::uint64_t>(remainder);
+                } else {
+                    const std::uint64_t global_row =
+                        static_cast<std::uint64_t>(head_offsets_[head]) +
+                        static_cast<std::uint64_t>(remainder);
+                    if (global_row >= rows_) {
+                        return Status::out_of_range("PLE row is out of range",
+                                                    __FILE__, __LINE__);
+                    }
+                    *dst++ = global_row;
+                }
+            }
+        }
+    }
+    return Status::make_ok();
+}
+
+Status PleTable::launch_gpu_gather(const std::uint64_t* row_ids_device,
+                                   bf16_t* output_device,
+                                   std::uint32_t num_tokens,
+                                   hipStream_t stream) const {
+    if (!gpu_gather_ready()) {
+        return Status::unsupported("PLE GPU gather is not enabled", __FILE__, __LINE__);
+    }
+    if (num_tokens == 0u) return Status::make_ok();
+    if (row_ids_device == nullptr || output_device == nullptr) {
+        return Status::invalid_argument("PLE GPU gather pointers are null", __FILE__, __LINE__);
+    }
+    shelf::kernel::PleGatherArgs args;
+    args.row_ids = row_ids_device;
+    args.output = output_device;
+    args.num_tokens = num_tokens;
+    args.head_count = head_count();
+    args.row_width = row_width_;
+    args.output_row_stride = head_count() * row_width_;
+    if (format_ == TableFormat::Ngram) {
+        if (!ngram_ || ngram_->pinned_heads.device == nullptr) {
+            return Status::invalid_state("PLE ngram GPU descriptor missing", __FILE__, __LINE__);
+        }
+        args.format = shelf::kernel::PleGatherFormat::Ngram;
+        args.ngram_heads =
+            static_cast<const shelf::kernel::PleGatherNgramHead*>(ngram_->pinned_heads.device);
+        args.all_heads_4bit = ngram_->all_heads_4bit ? 1u : 0u;
+    } else if (format_ == TableFormat::Fp8E4M3) {
+        if (fp8_mapping_.device == nullptr) {
+            return Status::invalid_state("PLE FP8 GPU mapping missing", __FILE__, __LINE__);
+        }
+        args.format = shelf::kernel::PleGatherFormat::Fp8E4M3;
+        args.fp8_table = static_cast<const std::uint8_t*>(fp8_mapping_.device);
+        args.fp8_head_bias_f16 =
+            static_cast<const std::uint16_t*>(fp8_bias_mapping_.device);
+        args.fp8_scale = fp8_scale_;
+        args.fp8_total_rows = rows_;
+    } else {
+        return Status::unsupported("PLE GPU gather format is not supported", __FILE__, __LINE__);
+    }
+    const hipError_t err = shelf::kernel::launch_ple_gather(args, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("launch_ple_gather", hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
 }
 
 Result<std::vector<float>> PleTable::gather(const std::vector<std::int32_t>& history,
@@ -796,5 +1242,5 @@ Result<std::vector<bf16_t>> PleTable::gather_bf16_stateless(
     return gather_bf16_batch(prefix_tail, tokens);
 }
 
-}  // namespace qwen_backbone
-}  // namespace shelf
+}
+}

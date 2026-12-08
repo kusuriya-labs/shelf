@@ -344,6 +344,14 @@ using ExternalInputStatelessFn =
                          std::span<const std::int32_t> tokens,
                          std::vector<bf16_t>& out)>;
 
+using ExternalInputDevicePreparer =
+    std::function<Status(const ScheduledBatch&, std::uint64_t* row_ids_host,
+                         std::size_t capacity)>;
+
+using ExternalInputDeviceLauncher =
+    std::function<Status(const std::uint64_t* row_ids_device, bf16_t* output_device,
+                         std::uint32_t rows, hipStream_t stream)>;
+
 struct GraphCacheSlot {
     hipGraphExec_t exec = nullptr;
     uint32_t token_count = 0;
@@ -371,6 +379,7 @@ struct GraphCacheSlot {
     uint8_t has_token_bitmask = 0;
     uint8_t sampled_ids_only = 0;
     bool has_external_input = false;
+    bool use_device_external_input = false;
     bool block_mask_all_ones = false;
     uint32_t capture_rows = 0;
     const void* gdn_conv_history = nullptr;
@@ -403,6 +412,8 @@ struct GraphCacheSlot {
     uint64_t input_mask_bytes = 0;
     const void* external_input_staging_ptr = nullptr;
     uint64_t external_input_staging_bytes = 0;
+    const void* external_input_row_ids_device_ptr = nullptr;
+    uint64_t external_input_row_ids_staging_bytes = 0;
     const void* graph_token_bitmask_staging_ptr = nullptr;
     uint64_t graph_token_bitmask_staging_bytes = 0;
     const void* batch_context_ptr = nullptr;
@@ -475,6 +486,9 @@ struct Executor {
     ExternalInputPreparer external_input_preparer;
     ExternalPrefixRestoreHandler external_prefix_restore;
     ExternalInputStatelessFn external_input_stateless;
+    ExternalInputDevicePreparer external_input_device_preparer;
+    ExternalInputDeviceLauncher external_input_device_launcher;
+    uint32_t external_input_row_id_stride = 0u;
     uint32_t external_input_history_tokens = 2u;
     // Runs after a batch has completed and before the next one is submitted. The Qwen4Exp
     // expert cache uses it to update residency from the routing the batch produced.
@@ -532,6 +546,9 @@ struct Executor {
     gpu::Tensor input_hidden;
     void* external_input_staging = nullptr;
     size_t external_input_staging_bytes = 0;
+    void* external_input_row_ids_staging = nullptr;
+    void* external_input_row_ids_device = nullptr;
+    size_t external_input_row_ids_staging_bytes = 0;
     // Optional per-row block mask for the drafter-wide attention (MTP sliding window).
     gpu::Tensor input_mask;
 

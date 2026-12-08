@@ -1,0 +1,521 @@
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/io/safetensors_writer.h>
+#include <shelf/kernels/fused/ple_gather.h>
+#include <shelf/models/common/qwen_backbone/ple/input.h>
+#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/ple_geometry.h>
+#include <shelf/quantization/ngram/ngram.h>
+#include "support/temp_dir.h"
+
+#include <hip/hip_runtime.h>
+#include <nlohmann/json.hpp>
+
+#include <bit>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace nq = shelf::quantization::ngram;
+
+namespace {
+enum class MappingFailure { None, Register, GetPointer, Descriptor };
+MappingFailure mapping_failure = MappingFailure::None;
+int registrations = 0;
+}
+
+extern "C" hipError_t __real_hipHostRegister(void*, std::size_t, unsigned);
+extern "C" hipError_t __real_hipHostUnregister(void*);
+extern "C" hipError_t __real_hipHostGetDevicePointer(void**, void*, unsigned);
+extern "C" hipError_t __real_hipHostMalloc(void**, std::size_t, unsigned);
+
+extern "C" hipError_t __wrap_hipHostRegister(void* host, std::size_t bytes, unsigned flags) {
+    if (mapping_failure == MappingFailure::Register) return hipErrorOutOfMemory;
+    auto err = __real_hipHostRegister(host, bytes, flags);
+    if (err == hipSuccess) ++registrations;
+    return err;
+}
+
+extern "C" hipError_t __wrap_hipHostUnregister(void* host) {
+    auto err = __real_hipHostUnregister(host);
+    if (err == hipSuccess) --registrations;
+    return err;
+}
+
+extern "C" hipError_t __wrap_hipHostGetDevicePointer(void** device, void* host, unsigned flags) {
+    if (mapping_failure == MappingFailure::GetPointer) return hipErrorInvalidValue;
+    return __real_hipHostGetDevicePointer(device, host, flags);
+}
+
+extern "C" hipError_t __wrap_hipHostMalloc(void** host, std::size_t bytes, unsigned flags) {
+    if (mapping_failure == MappingFailure::Descriptor) return hipErrorOutOfMemory;
+    return __real_hipHostMalloc(host, bytes, flags);
+}
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++g_failures;
+    }
+}
+
+void write_ngram_fixture(const fs::path& dir,
+                         const std::vector<std::size_t>& sizes,
+                         std::size_t dim,
+                         const std::string& profile) {
+    fs::create_directories(dir);
+    nq::Manifest manifest;
+    manifest.profile = profile;
+    manifest.source_model = "test";
+    for (std::size_t h = 0u; h < sizes.size(); ++h) {
+        nq::Table t;
+        t.id = "head_" + std::to_string(h);
+        t.name = t.id;
+        t.shard = t.id + ".safetensors";
+        t.codes_tensor = t.id + ".codes";
+        t.scale_tensor = t.id + ".scale";
+        t.codebook_tensor = t.id + ".codebook";
+        t.layer = 1u;
+        t.head = h;
+        t.ngram_order = 2u + h / 8u;
+        t.rows = sizes[h];
+        t.dim = dim;
+        t.bits = profile == "ngram4" ? 4u : (profile == "ngram5" ? 5u : (h < 8u ? 4u : 5u));
+        const auto width = nq::row_bytes(t.dim, t.bits).value();
+        std::vector<std::uint8_t> codes(t.rows * width, 0u);
+        std::vector<std::uint8_t> indices(t.dim);
+        std::vector<std::uint16_t> scales(t.rows, 0u);
+        for (std::size_t r = 0u; r < t.rows; ++r) {
+            const bool zero_row = ((r + h) % 19u == 0u);
+            if (zero_row) {
+                scales[r] = 0u;
+                continue;
+            }
+            const float s_val = 0.05f + 0.03f * static_cast<float>((r * 7u + h * 3u) % 31u);
+            scales[r] = std::bit_cast<std::uint16_t>(_Float16(s_val));
+            for (std::size_t j = 0u; j < t.dim; ++j) {
+                indices[j] = static_cast<std::uint8_t>(
+                    (h * 11u + r * 5u + j * 3u) % (1u << t.bits));
+            }
+            check(nq::pack(indices, t.bits, {codes.data() + r * width, width}).ok(),
+                  "pack fixture");
+        }
+        std::vector<std::uint16_t> book(1u << t.bits);
+        for (std::size_t i = 0u; i < book.size(); ++i) {
+            const float v = -1.0f + 2.0f * static_cast<float>(i) /
+                                        static_cast<float>(book.size() - 1u);
+            book[i] = std::bit_cast<std::uint16_t>(_Float16(v));
+        }
+        auto writer = shelf::io::SafetensorsWriter::create((dir / t.shard).string());
+        check(writer.ok(), "writer create");
+        auto& w = writer.value();
+        check(w.plan_tensor(t.codes_tensor, shelf::io::SType::U8, {t.rows, width}).ok(), "p0");
+        check(w.plan_tensor(t.scale_tensor, shelf::io::SType::F16, {t.rows}).ok(), "p1");
+        check(w.plan_tensor(t.codebook_tensor, shelf::io::SType::F16, {book.size()}).ok(), "p2");
+        check(w.write_header().ok(), "hdr");
+        check(w.write_tensor(t.codes_tensor, codes.data(), codes.size()).ok(), "w0");
+        check(w.write_tensor(t.scale_tensor, scales.data(), scales.size() * 2u).ok(), "w1");
+        check(w.write_tensor(t.codebook_tensor, book.data(), book.size() * 2u).ok(), "w2");
+        check(w.finish().ok(), "fin");
+        manifest.tables.push_back(t);
+    }
+    auto json = nq::serialize_manifest(manifest);
+    check(json.ok(), "serialize manifest");
+    std::ofstream(dir / "ngram_manifest.json") << json.value();
+}
+
+void write_fp8_fixture(const fs::path& dir,
+                       const shelf::qwen4::Qwen4TextConfig& config,
+                       std::size_t dim) {
+    fs::create_directories(dir);
+    const std::size_t padded = shelf::qwen4::qwen4_ple_padded_rows(config).value();
+    const std::size_t parts = config.ple.split_ngram_parts;
+    const std::size_t shard_rows = padded / parts;
+    const std::string shard_file = "fp8.safetensors";
+    auto wres = shelf::io::SafetensorsWriter::create((dir / shard_file).string());
+    check(wres.ok(), "fp8 writer");
+    auto& w = wres.value();
+    nlohmann::json weight_map = nlohmann::json::object();
+    const std::string prefix =
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    const std::string scale_name = prefix + "weight_scale";
+    check(w.plan_tensor(scale_name, shelf::io::SType::BF16, {1u}).ok(), "fp8 plan scale");
+    weight_map[scale_name] = shard_file;
+    std::vector<std::string> names;
+    for (std::size_t s = 0u; s < parts; ++s) {
+        std::string nm = prefix + "shard_" + std::to_string(s) + ".weight";
+        names.push_back(nm);
+        weight_map[nm] = shard_file;
+        check(w.plan_tensor(nm, shelf::io::SType::F8_E4M3, {shard_rows, dim}).ok(), "fp8 plan");
+    }
+    check(w.write_header().ok(), "fp8 header");
+    const std::uint16_t scale_bits = shelf::f32_to_bf16_rne(0.375f);
+    check(w.write_tensor(scale_name, &scale_bits, sizeof(scale_bits)).ok(), "fp8 write scale");
+    std::vector<std::uint8_t> buf(shard_rows * dim);
+    for (std::size_t s = 0u; s < parts; ++s) {
+        for (std::size_t i = 0u; i < buf.size(); ++i) {
+            buf[i] = static_cast<std::uint8_t>((s * 37u + i) & 0xFFu);
+        }
+        check(w.write_tensor(names[s], buf.data(), buf.size()).ok(), "fp8 write shard");
+    }
+    check(w.finish().ok(), "fp8 finish");
+    std::ofstream(dir / "model.safetensors.index.json")
+        << nlohmann::json{{"weight_map", weight_map}}.dump();
+}
+
+void verify_table_gpu_vs_cpu(const shelf::qwen_backbone::PleTable& table,
+                             const std::vector<std::int32_t>& prefix,
+                             const std::vector<std::int32_t>& tokens,
+                             hipStream_t stream,
+                             const char* label) {
+    check(table.gpu_gather_ready(), label);
+    const std::size_t n = tokens.size();
+    const std::size_t hc = table.head_count();
+    const std::size_t rw = table.row_width();
+    const std::size_t elems = n * hc * rw;
+
+    auto cpu_res = table.gather_bf16_batch(prefix, tokens);
+    check(cpu_res.ok() && cpu_res.value().size() == elems, label);
+    if (!cpu_res.ok()) return;
+
+    void* row_ids_host = nullptr;
+    void* row_ids_dev = nullptr;
+    check(hipHostMalloc(&row_ids_host, n * hc * sizeof(std::uint64_t),
+                        hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess,
+          "alloc row_ids");
+    check(hipHostGetDevicePointer(&row_ids_dev, row_ids_host, 0) == hipSuccess, "dev ptr");
+    shelf::bf16_t* d_out = nullptr;
+    check(hipMalloc(&d_out, elems * sizeof(shelf::bf16_t)) == hipSuccess, "alloc d_out");
+
+    shelf::Status fill_st = table.fill_row_ids_into(
+        prefix, tokens,
+        std::span<std::uint64_t>(static_cast<std::uint64_t*>(row_ids_host), n * hc));
+    check(fill_st.ok(), "fill_row_ids_into");
+    shelf::Status launch_st = table.launch_gpu_gather(
+        static_cast<const std::uint64_t*>(row_ids_dev), d_out,
+        static_cast<std::uint32_t>(n), stream);
+    check(launch_st.ok(), "launch_gpu_gather");
+    check(hipStreamSynchronize(stream) == hipSuccess, "sync");
+
+    std::vector<shelf::bf16_t> gpu_out(elems);
+    check(hipMemcpy(gpu_out.data(), d_out, elems * sizeof(shelf::bf16_t),
+                    hipMemcpyDeviceToHost) == hipSuccess,
+          "d2h");
+
+    std::size_t bit_diffs = 0u;
+    for (std::size_t i = 0u; i < elems; ++i) {
+        if (gpu_out[i].data != cpu_res.value()[i].data) {
+            if (bit_diffs == 0u) {
+                std::fprintf(stderr, "DIFF %s at %zu: gpu=0x%04x cpu=0x%04x\n",
+                             label, i, gpu_out[i].data, cpu_res.value()[i].data);
+            }
+            ++bit_diffs;
+        }
+    }
+    check(bit_diffs == 0u, label);
+
+    (void)hipFree(d_out);
+    (void)hipHostFree(row_ids_host);
+}
+
+void verify_oob_row_ids_zero(const shelf::qwen_backbone::PleTable& table,
+                             hipStream_t stream,
+                             const char* label) {
+    const std::size_t hc = table.head_count();
+    const std::size_t rw = table.row_width();
+    const std::size_t elems = hc * rw;
+    void* row_ids_host = nullptr;
+    void* row_ids_dev = nullptr;
+    check(hipHostMalloc(&row_ids_host, hc * sizeof(std::uint64_t),
+                        hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess,
+          "oob alloc");
+    check(hipHostGetDevicePointer(&row_ids_dev, row_ids_host, 0) == hipSuccess, "oob ptr");
+    auto* rids = static_cast<std::uint64_t*>(row_ids_host);
+    for (std::size_t h = 0u; h < hc; ++h) {
+        rids[h] = h % 2u == 0u ? UINT64_MAX : table.rows() + h;
+    }
+    shelf::bf16_t* d_out = nullptr;
+    check(hipMalloc(&d_out, elems * sizeof(shelf::bf16_t)) == hipSuccess, "oob d_out");
+    check(hipMemset(d_out, 0xAA, elems * sizeof(shelf::bf16_t)) == hipSuccess, "oob memset");
+    check(table.launch_gpu_gather(static_cast<const std::uint64_t*>(row_ids_dev), d_out, 1u,
+                                  stream)
+              .ok(),
+          label);
+    check(hipStreamSynchronize(stream) == hipSuccess, "oob sync");
+    std::vector<shelf::bf16_t> out(elems);
+    check(hipMemcpy(out.data(), d_out, elems * sizeof(shelf::bf16_t),
+                    hipMemcpyDeviceToHost) == hipSuccess,
+          "oob d2h");
+    bool all_zero = true;
+    for (const auto& v : out) {
+        if (v.data != 0u) {
+            all_zero = false;
+            break;
+        }
+    }
+    check(all_zero, label);
+    (void)hipFree(d_out);
+    (void)hipHostFree(row_ids_host);
+}
+
+void verify_hip_graph_replay(const std::shared_ptr<const shelf::qwen_backbone::PleTable>& table,
+                             hipStream_t stream) {
+    const std::uint32_t hc = table->head_count();
+    const std::uint32_t rw = table->row_width();
+    const std::uint32_t hidden = hc * rw;
+    for (const std::uint32_t m : {1u, 16u, 48u}) {
+        auto rt_cpu = shelf::qwen_backbone::PleInputRuntime::create(table, hidden);
+        auto rt_gpu = shelf::qwen_backbone::PleInputRuntime::create(table, hidden);
+        void* row_ids_host = nullptr;
+        void* row_ids_dev = nullptr;
+        check(hipHostMalloc(&row_ids_host, static_cast<std::size_t>(m) * hc * sizeof(std::uint64_t),
+                            hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess,
+              "graph row_ids alloc");
+        check(hipHostGetDevicePointer(&row_ids_dev, row_ids_host, 0) == hipSuccess,
+              "graph row_ids dev");
+        shelf::bf16_t* d_out = nullptr;
+        check(hipMalloc(&d_out, static_cast<std::size_t>(m) * hidden * sizeof(shelf::bf16_t)) ==
+                  hipSuccess,
+              "graph d_out");
+
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) == hipSuccess,
+              "graph begin capture");
+        check(table->launch_gpu_gather(static_cast<const std::uint64_t*>(row_ids_dev), d_out, m,
+                                       stream)
+                  .ok(),
+              "graph launch in capture");
+        check(hipStreamEndCapture(stream, &graph) == hipSuccess && graph != nullptr,
+              "graph end capture");
+        check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess &&
+                  exec != nullptr,
+              "graph instantiate");
+        (void)hipGraphDestroy(graph);
+
+        shelf::state::PagedSequenceState seq{};
+        seq.slot = 0u;
+        seq.position = 0u;
+        std::vector<shelf::bf16_t> gpu_out(static_cast<std::size_t>(m) * hidden);
+        for (std::uint32_t step = 0u; step < 5u; ++step) {
+            std::vector<std::int32_t> toks(m);
+            for (std::uint32_t i = 0u; i < m; ++i) {
+                toks[i] = static_cast<std::int32_t>((step * 97u + i * 13u) % 248320u);
+            }
+            seq.position = (step < 3u ? step : step - 1u) * m;
+            shelf::scheduling::ScheduledRequest req{};
+            req.sequence = &seq;
+            req.token_begin = 0u;
+            req.num_tokens = m;
+            req.prefix_tokens = seq.position;
+            shelf::scheduling::ScheduledBatch batch{};
+            batch.token_ids = toks.data();
+            batch.token_ids_location = shelf::scheduling::TokenIdsLocation::Host;
+            batch.requests = {&req, 1u};
+            batch.num_tokens = m;
+            batch.num_requests = 1u;
+            batch.num_decode_requests = m == 1u ? 1u : 0u;
+            batch.num_verify_requests = m > 1u ? 1u : 0u;
+
+            std::vector<shelf::bf16_t> cpu_out;
+            check(rt_cpu->prepare(batch, cpu_out).ok(), "graph cpu prepare");
+            check(rt_gpu->prepare_row_ids(batch, static_cast<std::uint64_t*>(row_ids_host),
+                                          static_cast<std::size_t>(m) * hc)
+                      .ok(),
+                  "graph gpu prepare_row_ids");
+            check(hipGraphLaunch(exec, stream) == hipSuccess, "graph launch");
+            check(hipStreamSynchronize(stream) == hipSuccess, "graph sync");
+            check(hipMemcpy(gpu_out.data(), d_out, gpu_out.size() * sizeof(shelf::bf16_t),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "graph d2h");
+            check(cpu_out.size() == gpu_out.size() &&
+                      std::memcmp(cpu_out.data(), gpu_out.data(),
+                                  gpu_out.size() * sizeof(shelf::bf16_t)) == 0,
+                  "graph replay bit-exact");
+        }
+
+        (void)hipGraphExecDestroy(exec);
+        (void)hipFree(d_out);
+        (void)hipHostFree(row_ids_host);
+    }
+}
+
+}
+
+int main() {
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count <= 0) {
+        std::fprintf(stderr, "SKIP: no HIP device\n");
+        return 77;
+    }
+    hipStream_t stream = nullptr;
+    if (hipStreamCreate(&stream) != hipSuccess) {
+        std::fprintf(stderr, "FAIL: hipStreamCreate\n");
+        return 1;
+    }
+
+    unsetenv("SHELF_PLE_GPU_GATHER");
+    unsetenv("SHELF_PLE_PREFAULT");
+    unsetenv("SHELF_PLE_HOT_CACHE_GIB");
+
+    shelf_test::ScopedTempDir temp_dir("shelf-ple-gpu-gather-");
+    check(temp_dir.ok(), "temp dir");
+    if (!temp_dir.ok()) return 1;
+    const fs::path& root = temp_dir.path();
+
+    for (const std::size_t dim : {std::size_t{128u}, std::size_t{160u}, std::size_t{131u}}) {
+        for (const std::string profile : {"ngram4", "ngram5", "mixed"}) {
+            shelf::qwen4::Qwen4TextConfig cfg;
+            cfg.vocab_size = 128u;
+            cfg.ple.layer_ids = {2u};
+            cfg.ple.embed_dim = static_cast<std::uint32_t>(dim * 16u);
+            cfg.ple.head_dim = static_cast<std::uint32_t>(dim);
+            cfg.ple.ngram_size = 3u;
+            cfg.ple.heads_per_ngram = 8u;
+            cfg.ple.ngram_vocab_size_base = 2u;
+            cfg.ple.eos_token_id = 42;
+            auto sizes = shelf::qwen4::qwen4_ple_head_vocab_sizes(cfg).value();
+            const fs::path dir = root / (profile + "_" + std::to_string(dim));
+            write_ngram_fixture(dir, sizes, dim, profile);
+            auto geom = shelf::qwen4::make_qwen4_ple_geometry(cfg).value();
+            auto loaded = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+            check(loaded.ok(), "load ngram fixture");
+            if (!loaded.ok()) continue;
+            auto table = std::make_shared<const shelf::qwen_backbone::PleTable>(loaded.release());
+            const std::vector<std::int32_t> oob_tokens = {
+                -1, INT_MIN, INT_MAX, 0, 42, 42, 127, 999999, 1, 2, 3, 42, -99999};
+            verify_table_gpu_vs_cpu(*table, {}, oob_tokens, stream, "ngram oob/eos");
+            verify_table_gpu_vs_cpu(*table, {42, 7}, oob_tokens, stream, "ngram prefix");
+            std::vector<std::int32_t> batch_2048(2048u);
+            for (std::size_t i = 0u; i < batch_2048.size(); ++i) {
+                batch_2048[i] = (i % 53u == 0u) ? 42 : static_cast<std::int32_t>(i * 19u - 500);
+            }
+            verify_table_gpu_vs_cpu(*table, {5, 6}, batch_2048, stream, "ngram 2048");
+            verify_oob_row_ids_zero(*table, stream, "ngram oob row ids");
+            if (dim == 128u && profile == "ngram4") {
+                verify_hip_graph_replay(table, stream);
+            }
+        }
+    }
+
+    for (const std::size_t dim : {std::size_t{128u}, std::size_t{131u}}) {
+        shelf::qwen4::Qwen4TextConfig cfg;
+        cfg.vocab_size = 128u;
+        cfg.ple.layer_ids = {2u};
+        cfg.ple.embed_dim = static_cast<std::uint32_t>(dim * 16u);
+        cfg.ple.head_dim = static_cast<std::uint32_t>(dim);
+        cfg.ple.ngram_size = 3u;
+        cfg.ple.heads_per_ngram = 8u;
+        cfg.ple.ngram_vocab_size_base = 2u;
+        cfg.ple.split_ngram_parts = 4u;
+        cfg.ple.eos_token_id = 42;
+        const fs::path dir = root / ("fp8_" + std::to_string(dim));
+        write_fp8_fixture(dir, cfg, dim);
+        auto geom = shelf::qwen4::make_qwen4_ple_geometry(cfg).value();
+        auto loaded = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        check(loaded.ok(), "load fp8 fixture");
+        if (loaded.ok()) {
+            const auto& table = loaded.value();
+            const std::vector<std::int32_t> tokens = {-1, 0, 42, 1, 2, 3, INT_MAX, 50, 51, 52};
+            verify_table_gpu_vs_cpu(table, {9, 10}, tokens, stream, "fp8 gpu vs cpu");
+            verify_oob_row_ids_zero(table, stream, "fp8 oob row ids");
+            const auto expected = table.gather_bf16_batch({}, tokens);
+            for (const auto key : {"SHELF_PLE_PREFAULT", "SHELF_PLE_HOT_CACHE_GIB", "SHELF_PLE_GPU_GATHER"}) {
+                setenv(key, std::strcmp(key, "SHELF_PLE_HOT_CACHE_GIB") == 0 ? "1" : "0", 1);
+                auto fallback = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+                unsetenv(key);
+                check(fallback.ok() && !fallback.value().gpu_gather_ready(), "FP8 CPU fallback");
+                if (!fallback.ok()) continue;
+                const auto rows = fallback.value().gather_bf16_batch({}, tokens);
+                check(rows.ok() && expected.ok() && rows.value().size() == expected.value().size() &&
+                      std::memcmp(rows.value().data(), expected.value().data(),
+                                  rows.value().size() * sizeof(shelf::bf16_t)) == 0,
+                      "FP8 CPU fallback bit-exact");
+            }
+        }
+    }
+
+    {
+        shelf::qwen4::Qwen4TextConfig cfg;
+        cfg.vocab_size = 128u;
+        cfg.ple.layer_ids = {2u};
+        cfg.ple.embed_dim = 2048u;
+        cfg.ple.head_dim = 128u;
+        cfg.ple.ngram_size = 3u;
+        cfg.ple.heads_per_ngram = 8u;
+        cfg.ple.ngram_vocab_size_base = 2u;
+        cfg.ple.eos_token_id = 42;
+        auto geom = shelf::qwen4::make_qwen4_ple_geometry(cfg).value();
+        const fs::path dir = root / "ngram4_128";
+
+        setenv("SHELF_PLE_GPU_GATHER", "0", 1);
+        auto disabled = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        check(disabled.ok() && !disabled.value().gpu_gather_ready() &&
+                  disabled.value().prefaulted(),
+              "SHELF_PLE_GPU_GATHER=0 disables gpu gather");
+        unsetenv("SHELF_PLE_GPU_GATHER");
+
+        if (disabled.ok()) {
+            const std::vector<std::int32_t> tokens = {9, -1, 42, 51};
+            const auto expected = disabled.value().gather_bf16_batch({}, tokens);
+            for (const auto failure : {MappingFailure::Register, MappingFailure::GetPointer,
+                                       MappingFailure::Descriptor}) {
+                mapping_failure = failure;
+                auto table = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+                mapping_failure = MappingFailure::None;
+                check(table.ok() && !table.value().gpu_gather_ready() && registrations == 0,
+                      "failed mapping restores original table");
+                if (!table.ok()) continue;
+                const auto rows = table.value().gather_bf16_batch({}, tokens);
+                check(rows.ok() && expected.ok() && rows.value().size() == expected.value().size() &&
+                      std::memcmp(rows.value().data(), expected.value().data(),
+                                  rows.value().size() * sizeof(shelf::bf16_t)) == 0,
+                      "mapping failure CPU rows bit-exact");
+            }
+            auto enabled = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+            check(enabled.ok() && enabled.value().gpu_gather_ready(),
+                  "re-enabled gpu gather loads");
+            if (enabled.ok()) {
+                const std::vector<std::int32_t> cross_tokens = {1, 2, 42, 7, 9, -1, 100};
+                auto raw_cpu = disabled.value().gather_bf16_batch({5, 6}, cross_tokens);
+                auto thp_cpu = enabled.value().gather_bf16_batch({5, 6}, cross_tokens);
+                check(raw_cpu.ok() && thp_cpu.ok() &&
+                          raw_cpu.value().size() == thp_cpu.value().size() &&
+                          std::memcmp(raw_cpu.value().data(), thp_cpu.value().data(),
+                                      raw_cpu.value().size() * sizeof(shelf::bf16_t)) == 0,
+                      "interleaved THP table matches raw mmap CPU gather bitwise");
+            }
+        }
+
+        setenv("SHELF_PLE_PREFAULT", "0", 1);
+        auto no_prefault = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        check(no_prefault.ok() && !no_prefault.value().gpu_gather_ready() &&
+                  !no_prefault.value().prefaulted(),
+              "SHELF_PLE_PREFAULT=0 disables gpu gather");
+        unsetenv("SHELF_PLE_PREFAULT");
+
+        setenv("SHELF_PLE_HOT_CACHE_GIB", "0.001", 1);
+        auto hot_cache = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        check(hot_cache.ok() && !hot_cache.value().gpu_gather_ready() &&
+                  !hot_cache.value().prefaulted(),
+              "hot cache disables gpu gather");
+        unsetenv("SHELF_PLE_HOT_CACHE_GIB");
+    }
+
+    check(registrations == 0, "all host mappings unregistered");
+    (void)hipStreamDestroy(stream);
+    std::fprintf(stderr, g_failures == 0 ? "PASS\n" : "FAILURES=%d\n", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

@@ -33,6 +33,26 @@ inline void install_ple_input_hook(
             return runtime->seed(slot, tokens);
         };
         ex.external_input_history_tokens = ple_table->history_tokens();
+        if (ex.input_hidden.data<void>() != nullptr &&
+            (static_cast<std::uint64_t>(ple_table->head_count()) * ple_table->row_width() != hidden ||
+             ex.input_hidden.dim(1) != hidden)) {
+            return Status::invalid_state("PLE embedding width differs from input tensor", __FILE__, __LINE__);
+        }
+        if (ple_table->gpu_gather_ready() && ex.input_hidden.data<void>() != nullptr &&
+            ple_table->gather_device() == ex.input_hidden.physical_device()) {
+            ex.external_input_row_id_stride = ple_table->head_count();
+            ex.external_input_device_preparer =
+                [runtime](const ::shelf::scheduling::ScheduledBatch& batch,
+                          std::uint64_t* row_ids_host, std::size_t capacity) {
+                    return runtime->prepare_row_ids(batch, row_ids_host, capacity);
+                };
+            ex.external_input_device_launcher =
+                [ple_table](const std::uint64_t* row_ids_device, bf16_t* output_device,
+                            std::uint32_t rows, hipStream_t stream) {
+                    return ple_table->launch_gpu_gather(
+                        row_ids_device, output_device, rows, stream);
+                };
+        }
         ex.external_input_stateless = [ple_table](std::span<const std::int32_t> prefix_tail,
                                                   std::span<const std::int32_t> tokens,
                                                   std::vector<bf16_t>& out) {

@@ -150,8 +150,9 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_MOE_CACHE_LOG_INTERVAL` | `64` | compute / bench / runtime | expert キャッシュ hit 率のログ間隔（`--moe-cache-log-interval`） |
 | `SHELF_MOE_CACHE_ORACLE` | `0` | compute / bench / runtime | `1` でキャッシュ oracle 判定をログ出力する（`--moe-cache-oracle`） |
 | `SHELF_PLE_HOT_CACHE_GIB` | `0`（全量常駐） | compute / server / bench / runtime | PLE 用 pinned host ブロックキャッシュ容量 GiB（`--ple-hot-cache-gib`） |
-| `SHELF_PLE_PREFAULT` | `1` | compute / server / bench / runtime | `1` かつ十分な `MemAvailable` 余白がある場合に mmap PLE テーブルを並列事前フォールトする（`--ple-prefault`、`0` で無効） |
-| `SHELF_PLE_PREFETCH` | `1` | compute / server / bench / runtime | `1` で prefill 中に次の PLE 行を先読みする（`--ple-prefetch`） |
+| `SHELF_PLE_PREFAULT` | `1` | compute / server / bench / runtime | `1` かつ十分な `MemAvailable` 余白がある場合に PLE テーブルを全量常駐化する（`--ple-prefault`、`0` で無効） |
+| `SHELF_PLE_GPU_GATHER` | `1` | compute / server / bench / runtime | 既定では PLE 行をピン留めホスト RAM から GPU で直接読み出す。`0`、`--ple-prefault 0`、正の `--ple-hot-cache-gib`、空き RAM 不足、ピン留め失敗時は CPU で読み出す。Ngram4・Ngram5・混在・FP8 E4M3 に対応する |
+| `SHELF_PLE_PREFETCH` | `1` | compute / server / bench / runtime | CPU フォールバック時に `1` で prefill 中の次 PLE 行を先読みする（`--ple-prefetch`） |
 
 ## 7. Server・量子化ツール・テスト
 

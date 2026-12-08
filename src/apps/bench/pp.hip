@@ -557,7 +557,9 @@ int run_pp_with_runtime(const PpOptions& opts,
         : (ple_prefetch_env != nullptr && ple_prefetch_env[0] != '0');
     std::optional<PlePrefetchWorker> ple_worker;
     if (ple_prefetch_on) {
-        if (ple_table != nullptr) {
+        if (executor.external_input_row_ids_device != nullptr) {
+            fprintf(stderr, "PLE_GPU_GATHER enabled (pinned host direct GPU gather)\n");
+        } else if (ple_table != nullptr) {
             ple_worker.emplace(ple_table);
             fprintf(stderr, "PLE_PREFETCH enabled (one-chunk-ahead worker)\n");
         } else {

@@ -5,6 +5,8 @@
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/common/qwen_backbone/ple/geometry.h>
 
+#include <hip/hip_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,6 +25,7 @@ std::optional<std::uint64_t> parse_mem_available_bytes(std::string_view meminfo)
 bool should_prefault_ple_table(std::uint64_t table_bytes,
                                std::uint64_t mem_available_bytes) noexcept;
 bool ple_prefault_enabled() noexcept;
+bool ple_gpu_gather_enabled() noexcept;
 
 class PleTable {
 public:
@@ -54,6 +57,8 @@ public:
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
     [[nodiscard]] std::size_t cached_blocks() const noexcept;
     [[nodiscard]] bool prefaulted() const noexcept { return prefaulted_; }
+    [[nodiscard]] bool gpu_gather_ready() const noexcept { return gather_device_ >= 0; }
+    [[nodiscard]] int gather_device() const noexcept { return gather_device_; }
     [[nodiscard]] std::uint32_t history_tokens() const noexcept { return ngram_size_ - 1u; }
     [[nodiscard]] std::uint32_t head_count() const noexcept {
         return static_cast<std::uint32_t>(head_offsets_.size());
@@ -75,6 +80,15 @@ public:
 
     Result<std::vector<std::uint64_t>> ngram_rows(
         const std::vector<std::int32_t>& history, std::size_t out_len) const;
+
+    Status fill_row_ids_into(const std::vector<std::int32_t>& prefix_tail,
+                             std::span<const std::int32_t> tokens,
+                             std::span<std::uint64_t> out_row_ids) const;
+
+    Status launch_gpu_gather(const std::uint64_t* row_ids_device,
+                             bf16_t* output_device,
+                             std::uint32_t num_tokens,
+                             hipStream_t stream) const;
 
     Result<std::vector<float>> gather(const std::vector<std::int32_t>& history,
                                       std::size_t out_len) const;
@@ -98,9 +112,24 @@ public:
         std::span<const std::int32_t> tokens,
         std::span<bf16_t> out) const;
 
-
 private:
     Status decode_row_into(std::uint64_t row, bool include_head_bias, std::span<float> out) const;
+    struct PinnedHostMapping {
+        void* host = nullptr;
+        void* device = nullptr;
+        std::size_t bytes = 0u;
+        bool registered = false;
+        bool hip_malloc = false;
+        PinnedHostMapping() = default;
+        ~PinnedHostMapping() noexcept;
+        PinnedHostMapping(PinnedHostMapping&& other) noexcept;
+        PinnedHostMapping& operator=(PinnedHostMapping&& other) noexcept;
+        PinnedHostMapping(const PinnedHostMapping&) = delete;
+        PinnedHostMapping& operator=(const PinnedHostMapping&) = delete;
+        bool allocate(std::size_t payload) noexcept;
+        bool register_mapped() noexcept;
+        void release() noexcept;
+    };
     struct NgramHead {
         std::unique_ptr<io::SafetensorsReader> reader;
         const std::uint8_t* codes = nullptr;
@@ -108,6 +137,7 @@ private:
         std::vector<std::uint16_t> codebook;
         std::size_t rows = 0;
         std::size_t width = 0;
+        std::size_t interleaved_stride = 0;
         unsigned bits = 0;
     };
     struct NgramBlock {
@@ -121,6 +151,9 @@ private:
         std::size_t capacity = 0;
         std::size_t next = 0;
         std::mutex mutex;
+        PinnedHostMapping pinned_table;
+        PinnedHostMapping pinned_heads;
+        bool all_heads_4bit = false;
     };
     std::shared_ptr<NgramState> ngram_;
     static Result<PleTable> load_ngram(const std::string& root,
@@ -150,13 +183,16 @@ private:
     std::int32_t eos_token_id_ = 0;
     std::uint64_t payload_bytes_ = 0;
     bool prefaulted_ = false;
+    int gather_device_ = -1;
 
     std::vector<Shard> shards_;
+    PinnedHostMapping fp8_mapping_;
+    PinnedHostMapping fp8_bias_mapping_;
     std::vector<std::uint16_t> head_bias_f16_;
     std::vector<std::int64_t> head_offsets_;
     std::vector<std::int64_t> head_vocab_sizes_;
     std::vector<std::int64_t> layer_multipliers_;
 };
 
-}  // namespace qwen_backbone
-}  // namespace shelf
+}
+}

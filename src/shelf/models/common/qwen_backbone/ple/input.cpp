@@ -78,5 +78,63 @@ Status PleInputRuntime::prepare(const ::shelf::scheduling::ScheduledBatch& batch
     return Status::make_ok();
 }
 
+Status PleInputRuntime::prepare_row_ids(
+    const ::shelf::scheduling::ScheduledBatch& batch,
+    std::uint64_t* out_row_ids,
+    std::size_t capacity) {
+    if (table_ == nullptr || batch.num_requests > batch.requests.size() ||
+        batch.token_ids == nullptr || batch.num_requests == 0u ||
+        out_row_ids == nullptr) {
+        return Status::invalid_argument("PLE input batch is empty", __FILE__, __LINE__);
+    }
+    if (batch.token_ids_location != ::shelf::scheduling::TokenIdsLocation::Host) {
+        return Status::unsupported(
+            "the PLE input gather needs host token ids", __FILE__, __LINE__);
+    }
+    const std::size_t head_count = table_->head_count();
+    const std::size_t required = static_cast<std::size_t>(batch.num_tokens) * head_count;
+    if (head_count == 0u || capacity < required) {
+        return Status::invalid_argument("PLE row id buffer is too small", __FILE__, __LINE__);
+    }
+    std::uint32_t row_offset = 0;
+    for (std::uint32_t i = 0; i < batch.num_requests; ++i) {
+        const auto& request = batch.requests[i];
+        if (request.sequence == nullptr) {
+            return Status::invalid_argument("PLE request has no sequence", __FILE__,
+                                            __LINE__);
+        }
+        const std::uint32_t slot = request.sequence->slot;
+        const std::uint32_t position = request.sequence->position;
+        auto& history = history_[slot];
+        if (position == 0u && !history.empty()) history.clear();
+        if (history.size() > position) history.resize(position);
+        if (history.size() < position) {
+            return Status::invalid_state(
+                "PLE token history does not cover the request prefix", __FILE__,
+                __LINE__);
+        }
+        if (request.token_begin > batch.num_tokens ||
+            request.num_tokens > batch.num_tokens - request.token_begin ||
+            request.num_tokens > batch.num_tokens - row_offset) {
+            return Status::invalid_argument("PLE token range exceeds the batch", __FILE__,
+                                            __LINE__);
+        }
+        const std::size_t count = request.num_tokens;
+        const std::span<const std::int32_t> tokens(
+            batch.token_ids + request.token_begin, count);
+        const std::span<std::uint64_t> dst_slice(
+            out_row_ids + static_cast<std::size_t>(row_offset) * head_count,
+            count * head_count);
+        Status filled = table_->fill_row_ids_into(history, tokens, dst_slice);
+        if (!filled.ok()) return filled;
+        history.insert(history.end(), tokens.begin(), tokens.end());
+        row_offset += request.num_tokens;
+    }
+    if (row_offset != batch.num_tokens) {
+        return Status::invalid_state("PLE input row count mismatch", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
 }  // namespace qwen_backbone
 }  // namespace shelf
