@@ -18,10 +18,19 @@ using namespace shelf::hy4;
 
 static void test_adaptive_recovery() {
     Hy4DflyAdaptiveController controller;
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < 8; ++i)
         controller.observe(0, 1);
     if (controller.current_k != 2)
         throw std::runtime_error("低受理が続いても K=2 に下がりません");
+    for (int i = 0; i < 8; ++i)
+        controller.observe(0, 1);
+    if (controller.current_k != 0)
+        throw std::runtime_error("極低受理が続いても K=0 に下がりません");
+    for (int i = 0; i < controller.ar_probe_interval - 1; ++i)
+        if (controller.observe_ar(1) != 0)
+            throw std::runtime_error("AR 退避がプローブ間隔前に解除されました");
+    if (controller.observe_ar(1) != 2)
+        throw std::runtime_error("AR 退避後のプローブで K=2 に復帰しません");
 
     for (int k = 2; k < 5; ++k) {
         const int accepted = k == 2 ? 1 : k;
@@ -58,28 +67,73 @@ static int test_adaptive_controller() {
         return 1;
     } catch (const std::invalid_argument &) {}
 
+    for (int batch : {7, 8, 15, 16}) {
+        Hy4DflyAdaptiveController c(2, 1);
+        if (c.prepare(batch, true, batch) != 0 || c.prepare(batch - 1, true, batch) != 2)
+            return 1;
+        if (c.observe(0, batch) != 0)
+            return 1;
+        c.start_probe();
+        double middle = batch < 8 ? 0.15 : batch < 16 ? 0.6 : 0.95;
+        if (c.observe(middle, batch) != 0)
+            return 1;
+        c.start_probe();
+        if (c.observe(1.1, batch) < 2)
+            return 1;
+    }
+    for (int batch : {8, 16, 32}) {
+        if (Hy4DflyAdaptiveController::select_k(4, 4.0, batch, 8) != 0)
+            return 1;
+        Hy4DflyAdaptiveController high_conc;
+        for (int r = 0; r < 7; ++r)
+            if (high_conc.observe(4, batch, true, 8) != 4)
+                return 1;
+        if (high_conc.observe(4, batch, true, 8) != 0)
+            return 1;
+        for (int r = 0; r < 64; ++r)
+            if (high_conc.observe_ar(batch, true, 8) != 0)
+                return 1;
+    }
+    if (Hy4DflyAdaptiveController::select_k(2, 0.20, 4, 0) != 2 ||
+        Hy4DflyAdaptiveController::select_k(2, 0.05, 4, 0) != 0 ||
+        Hy4DflyAdaptiveController::select_k(2, 0.70, 8, 0) != 2 ||
+        Hy4DflyAdaptiveController::select_k(2, 0.40, 8, 0) != 0 ||
+        Hy4DflyAdaptiveController::select_k(2, 0.90, 16, 0) != 3 ||
+        Hy4DflyAdaptiveController::select_k(2, 0.80, 16, 0) != 0)
+        return 1;
+
     for (int batch : {1, 16, 32}) {
         Hy4DflyAdaptiveController c;
         for (int r = 0; r < 7; ++r)
-            if (c.observe(0, batch) != 4)
+            if (c.observe(0, batch, true, 0) != 4)
                 return 1;
-        if (c.observe(0, batch) != 2 || c.switches != 1)
+        if (c.observe(0, batch, true, 0) != 2 || c.switches != 1)
+            return 1;
+        for (int r = 0; r < 7; ++r)
+            if (c.observe(0, batch, true, 0) != 2)
+                return 1;
+        if (c.observe(0, batch, true, 0) != 0 || c.switches != 2)
+            return 1;
+        for (int r = 0; r < c.ar_probe_interval - 1; ++r)
+            if (c.observe_ar(batch, true, 0) != 0)
+                return 1;
+        if (c.observe_ar(batch, true, 0) != 2 || c.switches != 3)
             return 1;
 
         const int cap = batch > 16 ? 4 : 5;
         for (int k = 2; k < cap; ++k) {
             for (int r = 0; r < 7; ++r)
-                if (c.observe(k, batch) != k || c.acc_ema != k)
+                if (c.observe(k, batch, true, 0) != k || c.acc_ema != k)
                     return 1;
-            if (c.observe(k, batch) != k + 1)
+            if (c.observe(k, batch, true, 0) != k + 1)
                 return 1;
         }
         for (int r = 0; r < 16; ++r)
-            if (c.observe(cap, batch) != cap)
+            if (c.observe(cap, batch, true, 0) != cap)
                 return 1;
         for (int r = 0; r < 24; ++r)
-            c.observe(0, batch);
-        if (c.current_k != 2)
+            c.observe(0, batch, true, 0);
+        if (c.current_k != 0)
             return 1;
     }
 
@@ -90,12 +144,12 @@ static int test_adaptive_controller() {
         double b;
     };
     const std::vector<BandCase> bands{
-        {2, 16, 0.75, 0.875},
-        {3, 16, 0.75, 0.875},
-        {3, 16, 1.75, 1.875},
-        {4, 16, 1.75, 1.875},
-        {4, 16, 3.125, 3.25},
-        {5, 16, 3.125, 3.25},
+        {2, 4, 0.75, 0.875},
+        {3, 4, 0.75, 0.875},
+        {3, 4, 1.75, 1.875},
+        {4, 4, 1.75, 1.875},
+        {4, 4, 3.125, 3.25},
+        {5, 4, 3.125, 3.25},
         {2, 32, 1.25, 1.375},
         {3, 32, 1.25, 1.375},
         {3, 32, 2.375, 2.50},
@@ -104,12 +158,142 @@ static int test_adaptive_controller() {
     for (const auto &band : bands) {
         Hy4DflyAdaptiveController c(band.start_k, 8, 0.25f);
         for (int r = 0; r < 64; ++r) {
-            int got = c.observe((r % 2) ? band.a : band.b, band.batch);
+            int got = c.observe((r % 2) ? band.a : band.b, band.batch, true, 0);
             if (got != band.start_k || c.switches != 0)
                 return 1;
         }
     }
     return 0;
+}
+
+static void test_dfly_single_gpu_and_head_screen_config() {
+    unsetenv("SHELF_HY4_DFLY_SINGLE_GPU");
+    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN");
+    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
+    unsetenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN");
+
+    if (Checkpoint::resolve_dfly_single_gpu(1, true) || Checkpoint::resolve_dfly_single_gpu(4, false) ||
+        Checkpoint::resolve_dfly_single_gpu(2, true) || Checkpoint::resolve_dfly_single_gpu(4, true))
+        throw std::runtime_error("単一 GPU DFly2 の既定無効条件が不正です");
+    setenv("SHELF_HY4_DFLY_SINGLE_GPU", "1", 1);
+    if (!Checkpoint::resolve_dfly_single_gpu(4, true) || !Checkpoint::resolve_dfly_single_gpu(2, true))
+        throw std::runtime_error("SHELF_HY4_DFLY_SINGLE_GPU=1 が反映されません");
+    setenv("SHELF_HY4_DFLY_SINGLE_GPU", "0", 1);
+    if (Checkpoint::resolve_dfly_single_gpu(4, true))
+        throw std::runtime_error("SHELF_HY4_DFLY_SINGLE_GPU=0 が反映されません");
+    setenv("SHELF_HY4_DFLY_SINGLE_GPU", "2", 1);
+    bool threw = false;
+    try {
+        (void)Checkpoint::resolve_dfly_single_gpu(4, true);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    if (!threw)
+        throw std::runtime_error("不正な SHELF_HY4_DFLY_SINGLE_GPU が拒否されません");
+    unsetenv("SHELF_HY4_DFLY_SINGLE_GPU");
+
+    if (Residency::resolve_dfly_head_screen(false) || !Residency::resolve_dfly_head_screen(true, 1, false) ||
+        !Residency::resolve_dfly_head_screen(true, 2, false) || Residency::resolve_dfly_head_screen(true, 4, false) ||
+        !Residency::resolve_dfly_head_screen(true, 4, true))
+        throw std::runtime_error("DFly2 head screen の既定値が不正です");
+    setenv("SHELF_HY4_DFLY_HEAD_SCREEN", "0", 1);
+    if (Residency::resolve_dfly_head_screen(true))
+        throw std::runtime_error("SHELF_HY4_DFLY_HEAD_SCREEN=0 が反映されません");
+    setenv("SHELF_HY4_DFLY_HEAD_SCREEN", "3bit", 1);
+    if (!Residency::resolve_dfly_head_screen(true))
+        throw std::runtime_error("SHELF_HY4_DFLY_HEAD_SCREEN=3bit が反映されません");
+    setenv("SHELF_HY4_DFLY_HEAD_SCREEN", "invalid", 1);
+    threw = false;
+    try {
+        (void)Residency::resolve_dfly_head_screen(true);
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    if (!threw)
+        throw std::runtime_error("不正な SHELF_HY4_DFLY_HEAD_SCREEN が拒否されません");
+    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN");
+
+    if (Residency::resolve_dfly_head_screen_hot() != 32u)
+        throw std::runtime_error("DFly2 head screen hot の既定値が不正です");
+    setenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT", "0", 1);
+    if (Residency::resolve_dfly_head_screen_hot() != 0u)
+        throw std::runtime_error("SHELF_HY4_DFLY_HEAD_SCREEN_HOT=0 が反映されません");
+    setenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT", "200", 1);
+    threw = false;
+    try {
+        (void)Residency::resolve_dfly_head_screen_hot();
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    if (!threw)
+        throw std::runtime_error("範囲外の SHELF_HY4_DFLY_HEAD_SCREEN_HOT が拒否されません");
+    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
+
+    if (Residency::resolve_adaptive_ar_min() != default_adaptive_ar_min)
+        throw std::runtime_error("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN の既定値が不正です");
+    setenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN", "0", 1);
+    if (Residency::resolve_adaptive_ar_min() != 0)
+        throw std::runtime_error("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN=0 が反映されません");
+    setenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN", "40", 1);
+    threw = false;
+    try {
+        (void)Residency::resolve_adaptive_ar_min();
+    } catch (const std::invalid_argument &) {
+        threw = true;
+    }
+    if (!threw)
+        throw std::runtime_error("範囲外の SHELF_HY4_DFLY_ADAPTIVE_AR_MIN が拒否されません");
+    unsetenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN");
+
+    Checkpoint model;
+    model.tp = 4;
+    model.ranks = 4;
+    model.has_draft = true;
+    model.split_lm_head = true;
+    model.dfly_single_gpu = false;
+    Residency tp4_default(model, 32, 2);
+    if (tp4_default.dfly_head_screen || tp4_default.dfly_head_screen_sharded ||
+        tp4_default.dfly_head_overhead_bytes(0) != 0)
+        throw std::runtime_error("TP=4 既定の head screen 設定が不正です");
+    setenv("SHELF_HY4_DFLY_HEAD_SCREEN", "1", 1);
+    Residency tp4_opt_in(model, 32, 2);
+    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN");
+    if (!tp4_opt_in.dfly_head_screen || !tp4_opt_in.dfly_head_screen_sharded ||
+        tp4_opt_in.dfly_head_overhead_bytes(0) == 0 ||
+        tp4_opt_in.dfly_head_overhead_bytes(1) != tp4_opt_in.dfly_head_overhead_bytes(0) ||
+        tp4_opt_in.dfly_head_overhead_bytes(0) > (110ull << 20))
+        throw std::runtime_error("TP=4 明示有効時の分散 head screen 設定または VRAM 予約サイズが不正です");
+
+    setenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT", "unused", 1);
+    Residency disabled_hot(model, 32, 2);
+    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
+    for (int r = 0; r < 4; ++r)
+        if (disabled_hot.dfly_head_overhead_bytes(r) || disabled_hot.dfly_head_full_kmajor)
+            throw std::runtime_error("無効な head_screen にメモリを予約しています");
+
+    model.tp = 2;
+    model.ep = 2;
+    Residency tp2_sharded(model, 32, 2);
+    if (!tp2_sharded.dfly_head_screen || !tp2_sharded.dfly_head_screen_sharded ||
+        tp2_sharded.dfly_head_overhead_bytes(0) == 0 ||
+        tp2_sharded.dfly_head_overhead_bytes(1) != tp2_sharded.dfly_head_overhead_bytes(0) ||
+        tp2_sharded.dfly_head_overhead_bytes(0) > (110ull << 20))
+        throw std::runtime_error("TP=2 の分散 head screen 設定または VRAM 予約サイズが不正です");
+    model.tp = 4;
+    model.ep = 1;
+
+    model.dfly_single_gpu = true;
+    Residency single_hot32(model, 32, 2);
+    if (!single_hot32.dfly_head_screen || single_hot32.dfly_head_screen_sharded ||
+        single_hot32.dfly_head_screen_hot != 32u || single_hot32.dfly_head_overhead_bytes(1) != 0)
+        throw std::runtime_error("単一 GPU DFly2 で head screen が有効になりません");
+    const size_t bytes_hot32 = single_hot32.dfly_head_overhead_bytes(0);
+    setenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT", "0", 1);
+    Residency single_hot0(model, 32, 2);
+    const size_t bytes_hot0 = single_hot0.dfly_head_overhead_bytes(0);
+    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
+    if (bytes_hot0 == 0 || bytes_hot0 >= bytes_hot32 || bytes_hot0 > (430ull << 20) || bytes_hot32 > (710ull << 20))
+        throw std::runtime_error("DFly2 head screen の VRAM 予約サイズ計算が不正です");
 }
 
 static void test_weight_slice_and_cache_lifecycle() {
@@ -436,21 +620,25 @@ int main() {
         Hy4DflyAdaptiveController high, low;
         int cap = batch > 16 ? 4 : 5;
         for (int i = 0; i < 32; ++i) {
-            high.observe(high.current_k, batch);
-            low.observe(0, batch);
+            high.observe(high.current_k, batch, true, 0);
+            low.observe(0, batch, true, 0);
         }
-        if (high.current_k != cap || low.current_k != 2) return 1;
+        if (high.current_k != cap || low.current_k != 0) return 1;
+        for (int i = 0; i < low.ar_probe_interval; ++i)
+            low.observe_ar(batch, true, 0);
+        if (low.current_k != 2) return 1;
         for (int i = 0; i < 48; ++i) {
-            high.observe(0, batch);
-            low.observe(low.current_k, batch);
+            high.observe(0, batch, true, 0);
+            low.observe(low.current_k, batch, true, 0);
         }
-        if (high.current_k != 2 || low.current_k != cap) return 1;
+        if (high.current_k != 0 || low.current_k != cap) return 1;
         high.reset(3);
         if (high.switches || high.rounds || high.acc_ema || low.current_k != cap) return 1;
     }
     test_adaptive_recovery();
     if (test_adaptive_controller())
         return 1;
+    test_dfly_single_gpu_and_head_screen_config();
     std::vector<int> cancelled;
     Hy4BatchSession session(gpu, {}, [&](int id, const std::vector<int> &ids, const char *reason) {
         if (!ids.empty() || std::string_view(reason) != "cancelled")

@@ -6,9 +6,10 @@ expert の転送は peer access を有効にし、送信側 rank の kernel か�
 
 `--expert-parallel` と `--tensor-parallel` で EP × TP の構成を選ぶ（`TP=1, EP=1..4`、`TP=2, EP=1..2`、`EP=1 × TP=4` に対応）。rank は `ep * tp_size + tp` の順で並ぶ。`TP=2` では配置表の値が exact EP group、`EP=1 × TP=4` では `moe_group(rank) = rank` として全 4 rank に routed expert を `Split::None` で均等分割する（実質 `Attention TP=4 + MoE EP=4`）。TP では次の matrix axis を分割する。
 
-- N 分割: `q_b_proj`、`kv_b_proj`、`linear_gate`、Layer 0 MLP・DFly2 の `gate_proj` / `up_proj`、`lm_head`、および `TP=2` 時の expert の `gate_proj` / `up_proj`
-- K 分割: `o_proj`、Layer 0 MLP・DFly2 の `down_proj`、および `TP=2` 時の expert の `down_proj`
+- N 分割: `q_b_proj`、`kv_b_proj`、`linear_gate`、Layer 0 MLP・DFly2 の `gate_proj` / `up_proj`、`lm_head`、および `TP=2` 時の expert の `gate_proj` / `up_proj`（`SHELF_HY4_DFLY_SINGLE_GPU=1` 時は DFly2 を rank 0 非分割へ切替）
+- K 分割: `o_proj`、Layer 0 MLP・DFly2 の `down_proj`、および `TP=2` 時の expert の `down_proj`（`SHELF_HY4_DFLY_SINGLE_GPU=1` 時は DFly2 を rank 0 非分割へ切替）
 - replicated: `q_a_proj`、`kv_a_proj_with_mqa`、`shared_experts`、indexer、router、embedding、norm、hyper-connection、`routed_expert_down_proj` / `up_proj`、`mtp_fusion.eh_proj`、および `TP=4` 時の expert 重み
+- rank 0 専用（`TP>1` かつ `SHELF_HY4_DFLY_SINGLE_GPU=1` 指定時）: DFly2 全 5 層・`mtp_fusion`・`hidden_correction`（非分割で rank 0 のみに配置し、draft ラウンド全体を rank 0 単一 GPU の単独 HIP Graph で実行して TP collective を省き、生成した候補 ID のみを他 rank へ配信する）
 
 N / K の分割境界は 128 要素単位に揃える。`Split::N` の `.trellis` 重みはホスト側へ複製せず strided view のまま GPU へ転送し、`Residency::upload()` では各シャードの転送完了時およびアップロード完了後に `madvise(MADV_DONTNEED)` と `posix_fadvise(POSIX_FADV_DONTNEED)` で非 Engram 重みのページキャッシュを解放するよう OS に通知する。Engram の `lookup_table` はロード時にホストメモリへ複製して保持する。attention は head を TP lane に割り当て、`learnable_sink_param` は lane ごとの head 範囲を使う。`shared_experts` は全 TP rank へ複製し、TP 専用 AllReduce を省いたうえで `<= 16` 行の融合 `gate+up+SwiGLU` カーネルと `routed_experts` + collective との別 stream 重複実行を有効にする（`>= 256` 行の prefill では `prefill_experts` 完了後の collective 直前に別 stream で起動し、routed expert との帯域競合を避けつつ collective と重複実行する）。TP の 1 行 decode を Graph に記録するときは共有 expert も同じ stream に置く。row-parallel 射影（`o_proj` / `down_proj`）と `TP>1` の routed expert 部分和は FP32 で保持・all-reduce した後に BF16 へ丸める（`TP=4` の `> 2 MiB` 転送は Two-Shot Reduce-Scatter + All-Gather）。greedy argmax 時は各 rank で局所 argmax を求めて `(val, id)` 8 byte/行 のみ集約する。TP（`tp_recv`）、`lm_head` / `tp_argmax`（`lm_head_recv` 32 KiB/rank と `lm_*` event）、EP（`ep_recv`）はそれぞれ独立した受信バッファと同期 event を使う。TP lane は全 rank が attention と KV を持つため、workspace は TP 時に 1 GiB、KV と index は全 rank に確保する。TP 時の prefill チャンク上限 `tp_prefill_rows` は 4096 行である。
 
@@ -49,10 +50,14 @@ eager 実行では各 forward の開始時に 4 つの Engram 層の行を非同
 
 TP=1、EP=1〜4 では、SWA 30 層の固定長リングバッファと生成履歴をスロットごとに持ち、DSA 12 層の KV（294 B/tok/layer）と圧縮 index（64 B/tok/layer、4-token グループ単位）は `kv_page_tokens = 256` の共有ページプールとスロット別 `page_table` を介して参照する。DFly2 の隠れ状態と疎な attention の選択行もスロットに対応付ける。均一な幅のバッチでは decode と verify が同じ rank 別 Graph 実装を使う。EP=1 では層 0 と残りの層をまとめた 2 個の Graph を順に起動する。EP が複数の場合は rank 0 の routed expert と共有 FFN を別々の stream で実行し、合流後に部分和を加える。候補数が均一なバッチでは、DFly2 は各スロットの候補を 1 回の Graph 起動で生成する。Target は最大 4 件、DFly2 は最大 2 件の Graph を予約単位で保持する。バッチのキーには稼働中の件数と候補数 `draft_tokens` を含め、上限を超えた場合は順番に入れ替える。疎な attention を使う行ではスロット番号と 2048 境界までの行数を区別し、draft ではスロットごとのサンプリング設定も区別する。位置、seed、受理行、token ID、Engram 入力は再生ごとに更新する。対応する転送構成と切替方法は[操作方法](../user/hy4_flash.md)を参照する。
 
-DFly2 の候補数 `K` は 2〜5（既定 4）。`--dfly-adaptive` を有効にすると、各要求の `Hy4DflyAdaptiveController` が、投機ラウンドごとにその要求の受理数（anchor を除く）の指数移動平均（EMA、係数 0.25）を更新する。スロットを割り当てるたびに初期 K、EMA、切替回数を初期化する。開始時と切り替え直後は最初の観測値で EMA を初期化し、同じ `K` で 8 ラウンド観測してから次の切り替えを許可する。上昇は一度に 1 段とし、下降時は受理数に見合う段まで下げる。17 スロット以上で投機する場合は検証の前に上限 4 を適用する。
+DFly2 の設定候補数 `K` は 2〜5（既定 4）、適応制御時の下限 `min_draft_tokens` は 0 である。`--dfly-adaptive` を有効にすると、各要求の `Hy4DflyAdaptiveController` が投機ラウンドごとにその要求の受理数（anchor を除く）の指数移動平均（EMA、係数 0.25）を更新する。`SHELF_HY4_DFLY_ADAPTIVE_AR_MIN`（既定 `0` = 受理率ベース、`1..32` で明示的な強制退避）以上の同時実行ステップは即座に `K=0`（通常 AR decode）へ退避し、しきい値未満へ戻ると投機を再開する。受理率ベースでは同時実行数に応じた下降しきい値（`1〜7`: `0.10` 未満、`8〜15`: `0.55` 未満、`16〜`: `0.85` 未満）を `K=2` で下回ると `K=0` へ退避し、16 トークンごとに `K=2` を再試行する。AR と投機が同じバッチに混在するときは、そのステップだけ全レーンで候補を 2 個検証する。AR 中だったレーンは再試行に入り、8 ラウンド後に表の上昇しきい値を適用する。スロットを割り当てるたびに初期 K、EMA、切替回数を初期化する。開始時と切り替え直後は最初の観測値で EMA を初期化し、同じ `K` で 8 ラウンド観測してから次の切り替えを許可する。上昇は一度に 1 段とし、下降時は受理数に見合う段まで下げる。17 スロット以上で投機する場合は検証の前に上限 4 を適用する。
 
 | 稼働中のスロット数 | 切り替えの境界 | 上昇する平均受理数 | 下降する平均受理数 |
 | --- | --- | --- | --- |
+| `>= AR_MIN`（`AR_MIN > 0`） | 0 固定 | — | 即座に 0（AR 退避） |
+| 1〜7 | 0 / 2 | 0.20 以上（16 AR ステップごとに再試行） | 0.10 未満 |
+| 8〜15 | 0 / 2 | 0.70 以上（16 AR ステップごとに再試行） | 0.55 未満 |
+| 16〜32 | 0 / 2 | 1.05 以上（16 AR ステップごとに再試行） | 0.85 未満 |
 | 1〜16 | 2 / 3 | 0.90 以上 | 0.70 未満 |
 | 1〜16 | 3 / 4 | 1.95 以上 | 1.65 未満 |
 | 1〜16 | 4 / 5 | 3.35 以上 | 3.05 未満 |
@@ -81,7 +86,12 @@ DFly2 はスロット `s` の anchor と候補を `K_s + 1` 行に詰める。�
 
 `lm_head`（`[120832, 3072]`）は、総物理 rank 数 `ranks = ep * tp > 1` かつ `120832 % (ranks * 128) == 0`（例: `ranks = 2, 4`）で `SHELF_HY4_LM_HEAD_TP` が `0` 以外のとき、TP=1 / TP>1 双方で語彙方向（128 列タイル単位）に全 rank へ均等分割してロード・実行する。端数により割り切れない rank 数（例: `ranks = 3`）および `SHELF_HY4_LM_HEAD_TP=0` では rank 0（TP>1 では各 rank）に全語彙を維持する。
 
-greedy 生成時は各 rank が担当語彙のローカル最大値とグローバル語彙 ID を計算し、`tp_argmax_pack` / `tp_argmax_reduce`（8 B/row）で集約する。sampling / logits 出力時は `tp_scatter_logits` で全語彙 logits へ組み立てる。`lm_hidden_buf` / `lm_head_recv` / `lm_logits_recv` / `lm_staging` と `lm_ready` / `lm_done` / `lm_arrived` / `lm_consumed` は、`tp_recv` / `ep_recv` / `reduce_staging` / `tp_*` / `ep_*` から物理的・論理的に完全に分離し、MoE reduction との WAR ハザードを防止する。HIP Graph 経路では `GraphHeadStep` を介して `scatter` / rank 別 `rank_exec` / reduction をイベント同期で再生する。`test_hy4_graph BODY DRAFT lmhead` は `SHELF_HY4_LM_HEAD_TP=0` と `1` の出力（prefill logits、greedy/sample、K=2..5、batch、Graph ON/OFF、push/peer/host）の一致と rank 0 の重み削減を検証する。
+greedy 生成時は各 rank が担当語彙のローカル最大値とグローバル語彙 ID を計算し、`tp_argmax_pack` / `tp_argmax_reduce`（8 B/row）で集約する。sampling / logits 出力時は `tp_scatter_logits` で全語彙 logits へ組み立てる。`lm_hidden_buf` / `lm_head_recv` / `lm_logits_recv` / `lm_staging` と `lm_ready` / `lm_done` / `lm_arrived` / `lm_consumed` は、`tp_recv` / `ep_recv` / `reduce_staging` / `tp_*` / `ep_*` から物理的・論理的に完全に分離し、MoE reduction との WAR ハザードを防止する。HIP Graph 経路では `GraphHeadStep` を介して `scatter` / rank 別 `rank_exec` / reduction をイベント同期で再生する。
+DFly2 の 3-bit `head_screen` は 1 行のドラフト射影に限って使用する。複数行のドラフト、Target の全射影、`--dump-logits` は 6-bit を使う。TP 分散時は各 rank が 128 語単位の担当範囲を変換し、greedy の局所最大値と語彙 ID を集約する。分散時のサンプリングは全語彙の 6-bit logits を使用する。各 rank の精査ブロック数は指定値を rank 数で割って切り上げる。
+
+単一 GPU のドラフトでは rank 0 に全語彙の表を置く。`HOT=0` では転置した重みの置き場所として起動時の作業域を再利用する。`HOT>0` では任意のブロックを精査できるように全担当語彙の N-major 重みを保持する。Target の語彙が分割されているとき、単一 GPU モードで複数スロットを使う場合、または粗射影を無効にした場合は、rank 0 に厳密射影用の K-major 重みも置く。必要な表は重みの転送時に構築し、各 stream の完了後に作業域を推論へ返す。
+
+`test_hy4_graph BODY DRAFT lmhead` は `SHELF_HY4_LM_HEAD_TP=0` と `1` の出力（prefill logits、greedy/sample、K=2..5、batch、Graph ON/OFF、push/peer/host）の一致と rank 0 の重み削減を検証する。
 
 ## CPU 併用 MoE（`--moe-cpu`）
 

@@ -61,7 +61,9 @@ struct Checkpoint {
     std::array<std::array<uint8_t, 512>, 41> expert_bits{};
     bool mixed = false;
     bool split_lm_head = false;
+    bool dfly_single_gpu = false;
     int lm_head_ranks() const { return split_lm_head ? ranks : 1; }
+    static bool resolve_dfly_single_gpu(int tp_size, bool has_draft);
     Owners owners{};
     bool has_draft = false;
     int ep = 1;

@@ -51,12 +51,14 @@ bool lm_head_tp_enabled(int ranks) {
     const char *env = std::getenv("SHELF_HY4_LM_HEAD_TP");
     return !env || !*env || std::string_view(env) != "0";
 }
-Split split_name(const std::string &base, int tp, bool split_lm_head) {
+Split split_name(const std::string &base, int tp, bool split_lm_head, bool dfly_single_gpu) {
     if (base == "lm_head")
         return split_lm_head ? Split::N : Split::None;
     if (base.find(".mlp.shared_experts.") != std::string::npos)
         return Split::None;
     if (draft_name(base)) {
+        if (dfly_single_gpu)
+            return Split::None;
         if (base == "model.dfly_layers.mtp_fusion.eh_proj")
             return Split::None;
         if (base.ends_with(".self_attn.q_b_proj") || base.ends_with(".self_attn.kv_b_proj") ||
@@ -295,6 +297,18 @@ void Checkpoint::drop_weight_page_cache() const {
     for (size_t i = 0; i < weight_files.size(); ++i)
         drop_weight_file_cache(i);
 }
+bool Checkpoint::resolve_dfly_single_gpu(int tp_size, bool has_draft) {
+    if (tp_size <= 1 || !has_draft)
+        return false;
+    const char *env = std::getenv("SHELF_HY4_DFLY_SINGLE_GPU");
+    if (!env || !*env)
+        return false;
+    if (std::string_view(env) == "0")
+        return false;
+    if (std::string_view(env) == "1")
+        return true;
+    throw std::invalid_argument("SHELF_HY4_DFLY_SINGLE_GPU は 0 または 1 で指定してください");
+}
 Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &layout,
                        int ep_size, int tp_size, int requested_host_experts, bool requested_moe_cpu)
     : owners(layout), has_draft(!draft.empty()), ep(ep_size), tp(tp_size), ranks(ep_size * tp_size),
@@ -322,6 +336,7 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
     require(ep >= 1 && tp >= 1 && ranks <= 4, "EP / TP の構成が不正です");
     require(tp == 1 || tp == 2 || (tp == 4 && ep == 1), "TP は 1、2 または EP 1 × TP 4 に対応します");
     split_lm_head = lm_head_tp_enabled(ranks);
+    dfly_single_gpu = resolve_dfly_single_gpu(tp, has_draft);
     const int mg = moe_groups();
     for (const auto &row : owners)
         for (int owner : row)
@@ -643,7 +658,7 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
             for (int t = 0; t < tp; ++t)
                 targets.push_back(group * tp + t);
         }
-        const Split split = split_name(base, tp, split_lm_head);
+        const Split split = split_name(base, tp, split_lm_head, dfly_single_gpu);
         for (int r : targets) {
             const int slice_rank = r % tp;
             Weight view = make_view(key, src, split, slice_rank, tp);
@@ -701,6 +716,7 @@ void Checkpoint::load(const Path &directory, bool draft) {
                 continue;
             }
             const bool lm_head_slice = split_lm_head && base == "lm_head";
+            const bool rank0_draft = draft && dfly_single_gpu;
             std::vector<int> targets;
             const int mg = moe_groups();
             if (expert_name(base)) {
@@ -716,19 +732,21 @@ void Checkpoint::load(const Path &directory, bool draft) {
                     for (int t = 0; t < tp; ++t)
                         targets.push_back(group * tp + t);
                 }
+            } else if (rank0_draft) {
+                targets.push_back(0);
             } else {
                 for (int r = 0; r < ranks; ++r)
                     if (tp > 1 || lm_head_slice || r == 0)
                         targets.push_back(r);
             }
-            const Split split = split_name(base, tp, split_lm_head);
+            const Split split = split_name(base, tp, split_lm_head, dfly_single_gpu);
             const bool quantized = shape.contains(base) || expert_name(base);
             const auto dims = shape.contains(base) ? shape.at(base)
                                                    : (expert_name(base) ? std::array<int, 2>{1536, 1536}
                                                                         : std::array<int, 2>{0, 0});
-            const int slice_parts = lm_head_slice ? ranks : tp;
+            const int slice_parts = lm_head_slice ? ranks : (rank0_draft ? 1 : tp);
             for (int r : targets) {
-                const int slice_rank = lm_head_slice ? r : (r % tp);
+                const int slice_rank = lm_head_slice ? r : (rank0_draft ? 0 : (r % tp));
                 Weight view = make_view(key, entry->second, split, slice_rank, slice_parts);
                 view.rank = r;
                 view.offset = (bytes[r] + 15) & ~size_t(15);
@@ -744,7 +762,7 @@ void Checkpoint::load(const Path &directory, bool draft) {
                     else if (split == Split::K)
                         logical[0] /= slice_parts;
                 }
-                if (tp > 1 && split == Split::K)
+                if (tp > 1 && !rank0_draft && split == Split::K)
                     row_split[r].insert(base);
             }
         }

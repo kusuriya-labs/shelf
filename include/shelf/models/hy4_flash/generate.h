@@ -27,17 +27,24 @@ struct Hy4DflyStats {
 struct Hy4DflyAdaptiveController {
     int current_k = default_draft_tokens;
     int min_switch_interval = 8;
+    int ar_probe_interval = 16;
     float ema_alpha = 0.25f;
     double acc_ema = 0.0;
     size_t rounds = 0;
     size_t rounds_since_switch = 0;
+    size_t ar_steps_since_switch = 0;
     size_t switches = 0;
+    int suspended_k = -1;
+    bool probing = false;
 
     explicit Hy4DflyAdaptiveController(int initial_k = default_draft_tokens, int switch_interval = 8,
                                        float alpha = 0.25f);
     void reset(int initial_k);
-    static int select_k(int current_k, double acc_ema, int batch_size);
-    int observe(double accepted_per_lane, int batch_size, bool adaptive = true);
+    int prepare(int batch_size, bool adaptive, int ar_min);
+    void start_probe();
+    static int select_k(int current_k, double acc_ema, int batch_size, int ar_min = default_adaptive_ar_min);
+    int observe(double accepted_per_lane, int batch_size, bool adaptive = true, int ar_min = default_adaptive_ar_min);
+    int observe_ar(int batch_size, bool adaptive = true, int ar_min = default_adaptive_ar_min);
 };
 struct Hy4PrefixStats {
     bool enabled = false;

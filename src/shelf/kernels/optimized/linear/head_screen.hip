@@ -1220,8 +1220,9 @@ hipError_t build_head_screen_exl3_mul24(
 }
 
 hipError_t launch_head_screen_exl3_mul24(const HeadScreenArgs& a, hipStream_t stream) {
-    if (a.screen_codes == nullptr || a.screen_scales == nullptr || a.trellis == nullptr ||
-        a.svh == nullptr || a.activations == nullptr || a.act_scales == nullptr ||
+    if (a.screen_codes == nullptr || a.screen_scales == nullptr ||
+        (a.hot != 0u && (a.trellis == nullptr || a.svh == nullptr)) ||
+        a.activations == nullptr || a.act_scales == nullptr ||
         a.logits == nullptr || a.scratch == nullptr ||
         a.mode != HeadScreenMode::Bit3 ||
         a.rows == 0u || a.rows > kHeadScreenMaxRows ||

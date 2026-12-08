@@ -1,6 +1,8 @@
 #include <shelf/models/hy4_flash/residency.h>
 #include <shelf/models/hy4_flash/absorbed.h>
+#include <shelf/models/hy4_flash/linear.h>
 #include <shelf/models/hy4_flash/routes.h>
+#include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <sys/mman.h>
 #include <algorithm>
@@ -36,13 +38,13 @@ int Residency::parse_draft_tokens(std::string_view value) {
     int drafts = 0;
     auto [p, err] = std::from_chars(value.data(), value.data() + value.size(), drafts);
     if (value.empty() || p != value.data() + value.size() || err != std::errc{} ||
-        drafts < min_draft_tokens || drafts > max_draft_tokens)
+        drafts < min_configured_draft_tokens || drafts > max_draft_tokens)
         throw std::invalid_argument("DFly2 の候補数は 2〜5 で指定してください");
     return drafts;
 }
 int Residency::resolve_draft_tokens(int requested) {
     if (requested != 0) {
-        if (requested < min_draft_tokens || requested > max_draft_tokens)
+        if (requested < min_configured_draft_tokens || requested > max_draft_tokens)
             throw std::invalid_argument("DFly2 の候補数は 2〜5 で指定してください");
         return requested;
     }
@@ -61,9 +63,68 @@ bool Residency::resolve_adaptive_draft(bool requested) {
         return true;
     throw std::invalid_argument("SHELF_HY4_DFLY_ADAPTIVE は 0 または 1 で指定してください");
 }
+int Residency::resolve_adaptive_ar_min() {
+    const char *env = std::getenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN");
+    if (!env || !*env)
+        return default_adaptive_ar_min;
+    int value = 0;
+    auto [p, err] = std::from_chars(env, env + std::strlen(env), value);
+    if (err != std::errc{} || p != env + std::strlen(env) || value < 0 || value > 32)
+        throw std::invalid_argument("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN は 0〜32 で指定してください");
+    return value;
+}
+bool Residency::resolve_dfly_head_screen(bool has_draft, int tp_size, bool dfly_single_gpu) {
+    if (!has_draft)
+        return false;
+    const char *env = std::getenv("SHELF_HY4_DFLY_HEAD_SCREEN");
+    if (!env || !*env)
+        return tp_size <= 2 || dfly_single_gpu;
+    constexpr auto invalid = static_cast<kernel::HeadScreenMode>(255);
+    const auto mode = kernel::parse_head_screen_mode(env, invalid);
+    if (mode != invalid)
+        return mode == kernel::HeadScreenMode::Bit3;
+    throw std::invalid_argument("SHELF_HY4_DFLY_HEAD_SCREEN は 0 または 1 で指定してください");
+}
+uint32_t Residency::resolve_dfly_head_screen_hot() {
+    const char *env = std::getenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
+    if (!env || !*env)
+        return kernel::kHeadScreenDefaultHot;
+    unsigned long value = 0;
+    auto [p, err] = std::from_chars(env, env + std::strlen(env), value);
+    if (err != std::errc{} || p != env + std::strlen(env) || value > kernel::kHeadScreenMaxHot)
+        throw std::invalid_argument("SHELF_HY4_DFLY_HEAD_SCREEN_HOT は 0〜128 で指定してください");
+    return static_cast<uint32_t>(value);
+}
+size_t Residency::dfly_head_overhead_bytes(int rank) const {
+    constexpr size_t full_trellis_bytes = size_t(3072 / 16) * (hy4_vocab_size / 16) * 96u * sizeof(uint16_t);
+    constexpr size_t full_svh_bytes = size_t(hy4_vocab_size) * sizeof(uint16_t);
+    if (!dfly_head_screen_sharded && rank != 0)
+        return 0;
+    const int parts = dfly_head_screen_sharded ? model.lm_head_ranks() : 1;
+    const uint32_t vocab = hy4_vocab_size / parts;
+    size_t bytes = 0;
+    if (dfly_head_screen) {
+        bytes += align(kernel::head_screen_codes_bytes(vocab, 3072u, kernel::HeadScreenMode::Bit3)) +
+                 align(kernel::head_screen_scales_bytes(vocab, 3072u));
+        if (dfly_head_screen_hot)
+            bytes += align(full_trellis_bytes / parts);
+    }
+    if (dfly_head_full_kmajor)
+        bytes += align(full_trellis_bytes);
+    if (!dfly_head_screen_sharded && model.split_lm_head &&
+        (dfly_head_full_kmajor || (dfly_head_screen && dfly_head_screen_hot)))
+        bytes += align(full_svh_bytes);
+    return bytes;
+}
 Residency::Residency(Checkpoint &model, size_t tokens, int slots, size_t kv_pool_tokens, int drafts, bool adaptive)
     : model(model), tokens(tokens), max_slots(slots), draft_tokens(resolve_draft_tokens(drafts)),
-      kv_pool_tokens(kv_pool_tokens), batch_draft(false), adaptive_draft(resolve_adaptive_draft(adaptive)) {
+      kv_pool_tokens(kv_pool_tokens), batch_draft(false), adaptive_draft(resolve_adaptive_draft(adaptive)),
+      adaptive_ar_min(resolve_adaptive_ar_min()),
+      dfly_head_screen(resolve_dfly_head_screen(model.has_draft, model.tp, model.dfly_single_gpu) &&
+                       (model.tp == 1 || model.dfly_single_gpu || model.split_lm_head)),
+      dfly_head_screen_sharded(dfly_head_screen && !model.dfly_single_gpu && model.tp > 1 && model.split_lm_head),
+      dfly_head_screen_hot(dfly_head_screen ? resolve_dfly_head_screen_hot() : 0u),
+      dfly_head_full_kmajor(model.dfly_single_gpu && model.split_lm_head && (!dfly_head_screen || slots > 1)) {
     if (slots < 1 || slots > 32)
         throw std::invalid_argument("スロット数は 1〜32 で指定してください");
     if (this->kv_pool_tokens == 0) {
@@ -89,7 +150,7 @@ Residency::Residency(Checkpoint &model, size_t tokens, int slots, size_t kv_pool
     tp_size = model.tp;
     for (int r = 0; r < model.ranks; ++r)
         for (const auto &[name, dims] : model.shape)
-            if (name.ends_with(".self_attn.kv_b_proj"))
+            if (name.ends_with(".self_attn.kv_b_proj") && model.shape_of(name, r))
                 folded[r][name] = nullptr;
     if (!tokens || tokens > 2097152)
         throw std::runtime_error("KV の予約長が範囲外です");
@@ -185,10 +246,24 @@ Status Residency::reserve() {
             if (r == 0 || tp_size > 1)
                 base_overhead[r] += 2 * lm_logits_chunk_bytes;
         }
+    }
+    const size_t required_pages = kv_pool_tokens ? pages_for_tokens(kv_pool_tokens) : kv_page_stride;
+    if (dfly_head_screen && !model.dfly_single_gpu) {
+        for (int r = 0; r < ranks; ++r) {
+            const size_t kv_bytes = (tp_size > 1 || r == 0) ? required_pages * per_page_bytes : 0;
+            if (align(model.bytes[r]) + base_overhead[r] + dfly_head_overhead_bytes(r) + kv_bytes > available[r]) {
+                dfly_head_screen = false;
+                dfly_head_screen_sharded = false;
+                break;
+            }
+        }
+    }
+    for (int r = 0; r < ranks; ++r) {
+        base_overhead[r] += dfly_head_overhead_bytes(r);
         const int64_t budget = int64_t(available[r]) - int64_t(align(model.bytes[r]) + base_overhead[r]);
         if (budget < 0)
             return Status::unsupported("要求された配置と予約長は GPU の空き容量に収まりません", __FILE__, __LINE__);
-        if (attention_rank)
+        if (tp_size > 1 || r == 0)
             min_attention_budget = std::min(min_attention_budget, budget);
     }
     if (kv_pool_tokens > 0) {
@@ -273,6 +348,23 @@ Status Residency::reserve() {
             lm_head_recv[r] = buffer.next(2 * 4 * lm_argmax_stride);
             if (r == 0 || tp_size > 1)
                 lm_logits_recv[r] = buffer.next(2 * lm_logits_chunk_bytes);
+        }
+        if (dfly_head_screen && (dfly_head_screen_sharded || r == 0)) {
+            const uint32_t vocab = hy4_vocab_size / (dfly_head_screen_sharded ? ranks : 1);
+            dfly_head_screen_codes_rank[r] =
+                buffer.next(kernel::head_screen_codes_bytes(vocab, 3072u, kernel::HeadScreenMode::Bit3));
+            dfly_head_screen_scales_rank[r] =
+                static_cast<uint16_t *>(buffer.next(kernel::head_screen_scales_bytes(vocab, 3072u)));
+            if (dfly_head_screen_hot)
+                dfly_head_nmajor_trellis_rank[r] =
+                    static_cast<uint16_t *>(buffer.next(size_t(3072 / 16) * (vocab / 16) * 96 * sizeof(uint16_t)));
+        }
+        if (r == 0 && !dfly_head_screen_sharded && lm_head_tp) {
+            if (dfly_head_full_kmajor)
+                dfly_head_kmajor_trellis = static_cast<uint32_t *>(buffer.next(size_t(3072 / 16) *
+                    (hy4_vocab_size / 16) * 96 * sizeof(uint16_t)));
+            if (dfly_head_full_kmajor || (dfly_head_screen && dfly_head_screen_hot))
+                dfly_head_svh = static_cast<uint16_t *>(buffer.next(hy4_vocab_size * sizeof(uint16_t)));
         }
         reserve_experts(r, buffer);
         workspace[r] = {static_cast<uint8_t *>(buffer.next(work)), work};
@@ -806,8 +898,57 @@ void Residency::upload() {
                 }
         }
     }
+    if (dfly_head_screen || dfly_head_full_kmajor)
+        build_dfly_head_tables();
     model.drop_weight_page_cache();
     check(hipSetDevice(physical[0]));
+}
+void Residency::build_dfly_head_tables() {
+    if (!dfly_head_screen && !dfly_head_full_kmajor)
+        return;
+    const auto begin = std::chrono::steady_clock::now();
+    const int parts = dfly_head_screen_sharded ? ranks : 1;
+    const uint32_t vocab = hy4_vocab_size / parts;
+    constexpr int k_tiles = 3072 / 16;
+    const int n_tiles = vocab / 16;
+    const size_t bytes = size_t(k_tiles) * n_tiles * 48 * sizeof(uint32_t);
+    for (int r = 0; r < parts; ++r) {
+        check(hipSetDevice(physical[r]));
+        auto scratch = workspace[r];
+        const auto *src = static_cast<const uint32_t *>(device(model.at("lm_head.trellis", r)));
+        const auto *svh = static_cast<const uint16_t *>(device(model.at("lm_head.svh", r)));
+        if (!dfly_head_screen_sharded && lm_head_tp) {
+            const auto &weight = model.at("lm_head.trellis", -1);
+            const auto &scale = model.at("lm_head.svh", -1);
+            if (weight.bytes != bytes || scale.bytes != vocab * sizeof(uint16_t))
+                throw std::runtime_error("DFly2 語彙射影の重みサイズが一致しません");
+            auto *full = dfly_head_kmajor_trellis ? dfly_head_kmajor_trellis :
+                         static_cast<uint32_t *>(scratch.next(bytes));
+            auto *scale_dst = dfly_head_svh ? dfly_head_svh : static_cast<uint16_t *>(scratch.next(scale.bytes));
+            check(hipMemcpyAsync(full, weight.host, bytes, hipMemcpyHostToDevice, compute[r]));
+            check(hipMemcpyAsync(scale_dst, scale.host, scale.bytes, hipMemcpyHostToDevice, compute[r]));
+            src = full;
+            svh = scale_dst;
+        }
+        if (dfly_head_screen) {
+            auto *nmajor = dfly_head_nmajor_trellis_rank[r];
+            if (!nmajor)
+                nmajor = static_cast<uint16_t *>(scratch.next(bytes));
+            check(shelf_hy4_trellis_to_nmajor(src, reinterpret_cast<uint32_t *>(nmajor), k_tiles, n_tiles, 48,
+                                              compute[r]));
+            check(kernel::build_head_screen_exl3_mul24(nmajor, svh, dfly_head_screen_codes_rank[r],
+                                                       dfly_head_screen_scales_rank[r], vocab, 3072u,
+                                                       kernel::HeadScreenMode::Bit3, compute[r]));
+        }
+    }
+    for (int r = 0; r < parts; ++r) {
+        check(hipSetDevice(physical[r]));
+        check(hipStreamSynchronize(compute[r]));
+    }
+    check(hipSetDevice(physical[0]));
+    fprintf(stderr, "dfly_head_build_ms=%.3f single_gpu=%d screen=%d sharded=%d hot=%u\n",
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(),
+            int(model.dfly_single_gpu), int(dfly_head_screen), int(dfly_head_screen_sharded), dfly_head_screen_hot);
 }
 void Residency::create_event(RankEvent &event, int rank, unsigned flags) {
     check(hipSetDevice(physical[rank]));
@@ -1687,6 +1828,11 @@ void Residency::shutdown() {
     lm_parity = 0;
     lm_head_tp = false;
     lm_host_fallback = false;
+    dfly_head_kmajor_trellis = nullptr;
+    dfly_head_svh = nullptr;
+    dfly_head_screen_codes_rank.fill(nullptr);
+    dfly_head_screen_scales_rank.fill(nullptr);
+    dfly_head_nmajor_trellis_rank.fill(nullptr);
     for (int r = 0; r < ranks; ++r)
         if (expert_begin[r] || expert_end[r]) {
             auto status = hipSetDevice(physical[r]);

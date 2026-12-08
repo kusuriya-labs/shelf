@@ -439,6 +439,84 @@ hipError_t shelf_hy4_head_argmax(const uint16_t *x, const uint16_t *suh, const u
 }
 
 namespace {
+__global__ void logits_argmax_tiles(const float *logits, float *tile_vals, int *tile_ids, int vocab_width,
+                                    int vocab_offset, int num_tiles) {
+    const int base = blockIdx.x * 128 + threadIdx.x * 4;
+    const float4 v = *reinterpret_cast<const float4 *>(logits + size_t(blockIdx.y) * vocab_width + base);
+    const float s[4] = {v.x, v.y, v.z, v.w};
+    float best = -INFINITY;
+    int id = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (s[i] > best) {
+            best = s[i];
+            id = vocab_offset + base + i;
+        }
+    }
+    for (int mask = 16; mask; mask >>= 1) {
+        float ov = __shfl_xor(best, mask, 32);
+        int oi = __shfl_xor(id, mask, 32);
+        if (ov > best || (ov == best && oi < id)) {
+            best = ov;
+            id = oi;
+        }
+    }
+    if (!threadIdx.x) {
+        const size_t idx = size_t(blockIdx.y) * num_tiles + blockIdx.x;
+        tile_vals[idx] = best;
+        tile_ids[idx] = id;
+    }
+}
+
+__global__ void trellis_to_nmajor_kernel(const uint4 *src_kmajor, uint4 *dst_nmajor, int k_tiles, int n_tiles,
+                                         int vecs_per_tile) {
+    const int nt = blockIdx.x;
+    const int kt = blockIdx.y;
+    const size_t src_base = (size_t(kt) * n_tiles + nt) * vecs_per_tile;
+    const size_t dst_base = (size_t(nt) * k_tiles + kt) * vecs_per_tile;
+    for (int i = threadIdx.x; i < vecs_per_tile; i += blockDim.x)
+        dst_nmajor[dst_base + i] = src_kmajor[src_base + i];
+}
+}
+
+hipError_t shelf_hy4_rotate_input(const uint16_t *x, const uint16_t *suh, int8_t *codes, float *scales,
+                                  int rows, int width, hipStream_t stream) {
+    if (!x || !suh || !codes || !scales || (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(suh)) % 8 ||
+        reinterpret_cast<uintptr_t>(codes) % 4 || rows < 1 || rows > 192 || width < 128 || width % 128)
+        return hipErrorInvalidValue;
+    rotate_input<<<dim3(width / 128, rows), 32, 0, stream>>>(x, suh, codes, scales, width, width);
+    return hipGetLastError();
+}
+
+hipError_t shelf_hy4_logits_argmax(const float *logits, float *tile_vals, int *tile_ids, int *tokens, int rows,
+                                   hipStream_t stream, int vocab_width, int vocab_offset, float *best_vals,
+                                   int *best_ids) {
+    if (!logits || reinterpret_cast<uintptr_t>(logits) % alignof(float4) || !tile_vals || !tile_ids ||
+        (bool(best_vals) != bool(best_ids)) || (!tokens && !best_ids) || rows < 1 || rows > 192 ||
+        vocab_width < 128 || vocab_width % 128 || vocab_offset < 0 || vocab_offset > INT_MAX - (vocab_width - 1))
+        return hipErrorInvalidValue;
+    const int num_tiles = vocab_width / 128;
+    logits_argmax_tiles<<<dim3(num_tiles, rows), 32, 0, stream>>>(
+        logits, tile_vals, tile_ids, vocab_width, vocab_offset, num_tiles);
+    auto status = hipGetLastError();
+    if (status != hipSuccess)
+        return status;
+    argmax_tiles_reduce<<<rows, 256, 0, stream>>>(tile_vals, tile_ids, tokens, num_tiles, best_vals, best_ids);
+    return hipGetLastError();
+}
+
+hipError_t shelf_hy4_trellis_to_nmajor(const uint32_t *src_kmajor, uint32_t *dst_nmajor, int k_tiles,
+                                       int n_tiles, int words_per_tile, hipStream_t stream) {
+    if (!src_kmajor || !dst_nmajor || (reinterpret_cast<uintptr_t>(src_kmajor) |
+        reinterpret_cast<uintptr_t>(dst_nmajor)) % alignof(uint4) || k_tiles < 1 || n_tiles < 1 ||
+        words_per_tile < 4 || words_per_tile % 4)
+        return hipErrorInvalidValue;
+    trellis_to_nmajor_kernel<<<dim3(n_tiles, k_tiles), 32, 0, stream>>>(
+        reinterpret_cast<const uint4 *>(src_kmajor), reinterpret_cast<uint4 *>(dst_nmajor),
+        k_tiles, n_tiles, words_per_tile / 4);
+    return hipGetLastError();
+}
+
+namespace {
 template<bool Decode>
 __global__ void combine_cpu(const uint16_t *values, const Hy4Route *routes, const uint16_t *cold,
                             const int *offsets, const int *inverse, const int32_t *ids, const int *owners,

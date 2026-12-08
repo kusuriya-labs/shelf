@@ -93,6 +93,14 @@ target_include_directories(shelf_cpu_moe_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_
 target_link_libraries(shelf_cpu_moe_runtime PUBLIC shelf_core shelf_cpu_moe shelf_cpu_moe_doorbell shelf_gpu)
 target_compile_options(shelf_cpu_moe_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
+add_library(shelf_head_screen STATIC src/shelf/kernels/optimized/linear/head_screen.hip)
+target_compile_features(shelf_head_screen PRIVATE cxx_std_20)
+target_include_directories(shelf_head_screen PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_head_screen PUBLIC shelf_core hip::host)
+target_compile_options(shelf_head_screen PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+set_target_properties(shelf_head_screen PROPERTIES POSITION_INDEPENDENT_CODE ON)
+shelf_set_hip_archs(shelf_head_screen)
+
 add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/checkpoint.cpp
     src/shelf/models/hy4_flash/graph.cpp
@@ -106,7 +114,7 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_cpu_moe_runtime shelf_quant_reference)
+target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES gfx1201)
 
 if(SHELF_HIP_GRAPH)
@@ -319,11 +327,11 @@ if(SHELF_ENABLE_KV_TIER)
     target_compile_definitions(shelf_runtime PUBLIC SHELF_HAS_KV_TIER=1)
 endif()
 
-add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES} src/shelf/kernels/optimized/linear/head_screen.hip)
+add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES})
 target_compile_features(shelf_kernels_optimized PRIVATE cxx_std_20)
 target_include_directories(shelf_kernels_optimized PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_kernels_optimized PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(shelf_kernels_optimized PUBLIC shelf_exl3_prefill shelf_gpu shelf_runtime shelf_inference_state shelf_kernels_fused)
+target_link_libraries(shelf_kernels_optimized PUBLIC shelf_exl3_prefill shelf_head_screen shelf_gpu shelf_runtime shelf_inference_state shelf_kernels_fused)
 target_compile_options(shelf_kernels_optimized PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_kernels_optimized)
 

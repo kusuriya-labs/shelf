@@ -15,10 +15,12 @@
 namespace shelf::hy4 {
 inline constexpr int max_prefill_chunk = 4096;
 inline constexpr int tp_prefill_rows = max_prefill_chunk;
-inline constexpr int min_draft_tokens = 2;
+inline constexpr int min_draft_tokens = 0;
+inline constexpr int min_configured_draft_tokens = 2;
 inline constexpr int max_draft_tokens = 5;
 inline constexpr int max_verify_rows = max_draft_tokens + 1;
 inline constexpr int default_draft_tokens = 4;
+inline constexpr int default_adaptive_ar_min = 0;
 inline constexpr size_t kv_page_tokens = 256;
 inline constexpr size_t kv_page_groups = kv_page_tokens / 4;
 inline constexpr int hy4_vocab_size = 120832;
@@ -87,6 +89,16 @@ struct Residency {
     size_t kv_page_stride = 0;
     bool batch_draft;
     bool adaptive_draft = false;
+    int adaptive_ar_min = default_adaptive_ar_min;
+    bool dfly_head_screen = false;
+    bool dfly_head_screen_sharded = false;
+    uint32_t dfly_head_screen_hot = 32u;
+    bool dfly_head_full_kmajor = false;
+    uint32_t *dfly_head_kmajor_trellis = nullptr;
+    uint16_t *dfly_head_svh = nullptr;
+    std::array<void *, 4> dfly_head_screen_codes_rank{};
+    std::array<uint16_t *, 4> dfly_head_screen_scales_rank{};
+    std::array<uint16_t *, 4> dfly_head_nmajor_trellis_rank{};
     bool index_wmma = true;
     bool persistent_moe = false;
     bool nmajor = false;
@@ -141,6 +153,11 @@ struct Residency {
     static int parse_draft_tokens(std::string_view value);
     static int resolve_draft_tokens(int requested = 0);
     static bool resolve_adaptive_draft(bool requested = false);
+    static int resolve_adaptive_ar_min();
+    static bool resolve_dfly_head_screen(bool has_draft, int tp_size = 1, bool dfly_single_gpu = false);
+    static uint32_t resolve_dfly_head_screen_hot();
+    size_t dfly_head_overhead_bytes(int rank = 0) const;
+    void build_dfly_head_tables();
     ~Residency() noexcept;
     Residency(const Residency &) = delete;
     Residency &operator=(const Residency &) = delete;

@@ -58,6 +58,16 @@ hipError_t shelf_hy4_head_argmax(const uint16_t *x, const uint16_t *suh, const u
                                  hipStream_t stream = nullptr, int vocab_width = 120832, int vocab_offset = 0,
                                  float *best_vals = nullptr, int *best_ids = nullptr);
 
+hipError_t shelf_hy4_rotate_input(const uint16_t *x, const uint16_t *suh, int8_t *codes, float *scales,
+                                  int rows, int width, hipStream_t stream = nullptr);
+
+hipError_t shelf_hy4_logits_argmax(const float *logits, float *tile_vals, int *tile_ids, int *tokens, int rows,
+                                   hipStream_t stream = nullptr, int vocab_width = 120832, int vocab_offset = 0,
+                                   float *best_vals = nullptr, int *best_ids = nullptr);
+
+hipError_t shelf_hy4_trellis_to_nmajor(const uint32_t *src_kmajor, uint32_t *dst_nmajor, int k_tiles,
+                                       int n_tiles, int words_per_tile, hipStream_t stream = nullptr);
+
 hipError_t shelf_hy4_expert_decode(const uint16_t *latent, const Hy4ExpertProjection *matrices,
                                    const Hy4Route *routes, const int *count, int capacity, int intermediate,
                                    int8_t *codes, float *scales, float *partial, uint16_t *output,

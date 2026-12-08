@@ -89,6 +89,10 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_QWEN4_35B_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の `Verify` megakernel（`BF16` KV は `2 <= M <= 8`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / EP=2 対応）を無効化する |
 | `SHELF_QWEN4_35B_BATCH_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B のマルチリクエスト `BatchDecode` megakernel（`BF16` KV は `2 <= M <= 16`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / EP=2 対応）を無効化する |
 | `SHELF_HY4_CONT_GRAPH` | `1` | runtime | `0` で Hy4-flash マルチ GPU（`tp_size > 1`）の連続 HIP Graph 用デバイス同期領域確保を無効化する |
+| `SHELF_HY4_DFLY_SINGLE_GPU` | `0` | compute / server / runtime | `1` を指定すると `TP>1` の Hy4-flash DFly2 でドラフト重みを rank 0 単一 GPU へ非分割配置し集団通信なしで実行する（既定 `0` は TP 分散 DFly2） |
+| `SHELF_HY4_DFLY_HEAD_SCREEN` | 自動（`TP<=2` または単一 GPU DFly2 で `1`、`TP=4` で `0`） | compute / server / runtime | Hy4-flash DFly2 の 1 行の語彙射影にロード時構築の 3-bit `head_screen` を使用する（`1` で強制有効、`0` / `off` で無効。TP 分散では語彙分割を使う greedy が対象。Target と複数行は常に 6-bit） |
+| `SHELF_HY4_DFLY_HEAD_SCREEN_HOT` | `32` | compute / server / runtime | `SHELF_HY4_DFLY_HEAD_SCREEN` 有効時に 6-bit 精査する総ブロック数（`0..128`、1 ブロック = 128 語、`0` は 3-bit 近似のみ） |
+| `SHELF_HY4_DFLY_ADAPTIVE_AR_MIN` | `0` | compute / server / runtime | Hy4-flash `--dfly-adaptive` で即座に `K=0`（通常 AR decode）へ退避する最小同時実行数（`0..32`、既定 `0` は同時実行数別の受理率しきい値で自動判定） |
 | `SHELF_QWEN4_35B_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると Qwen4-35B-A3B megakernel が適用されなかった理由を stderr へ出力する |
 | `SHELF_GDN_RECURRENCE_EXACT` | `0` | runtime | `0`（既定）で lossy、`1` で exact な GDN recurrence 経路を使う |
 | `SHELF_GDN_PREFILL_CHUNKED` | `1` | runtime | `1`（既定）で lossy GDN prefill を並列 `prep` + 逐次 `scan` の chunked 経路で実行する。`0` で従来の v32 経路へ戻す |
@@ -177,6 +181,7 @@ embedding、prefix checkpoint、offload 用バッファもドライバの GTT �
 | `SHELF_QWEN35_KERNEL_MODE` | `optimized` | runtime | `correctness` を指定すると参照実装（correctness path）で実行する |
 | `SHELF_QWEN35_PERF_STATS` | `0` | bench / runtime | `1` と `--perf-stats-output` の併用で dispatch 統計 JSON を出力する |
 | `SHELF_QWEN35_PERF_TIMING` | `0` | bench / runtime | `1`（`PERF_STATS=1`・TP=1 併用）で `semantic_timing.csv` に GPU event 時間を記録する |
+| `SHELF_HY4_PERF_STATS` | `0` | compute / server / runtime | `1` で Hy4-flash の単一要求の区間時間と、バッチの draft / verify 時間、Graph の再生状況を stderr へ出力する |
 | `SHELF_PP_HOST_TIMING` | `0` | bench (`pp`) | `1` で `shelf-bench pp` の CPU 側区間時間を stderr へ出力する |
 | `SHELF_BATCH_TRACE` | 未設定 | compute | 設定すると step ごとの batch・`arena_used` トレースを stderr へ出力する |
 | `SHELF_BATCH_STEPWALL` | 未設定 | runtime | 設定すると continuous batcher の step 壁時計時間を出力する |

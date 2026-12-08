@@ -312,3 +312,9 @@ HumanEval と MXFP4（`models/Qwen3.8-27B-Quark-AWQ-MXFP4`）も同じ手順で�
 
 PPL の符号がモデル／コーパスで一貫しない場合は「精度向上」と結論しない。
 top-1 と KL を主指標とし、PPL は参照値として扱う。
+
+## Hy4-flash の適応 DFly2
+
+同じ入力 ID、生成長、placement、EP/TP 構成で AR と DFly2 の greedy 出力を照合する。`--dump-logits` は単一要求の最終 prefill 行を FP32 で保存するため、同じ並列構成の基準ビルドとバイト単位で比較できる。バッチでは各要求の生成列、`batch_agg_tok_s`、`draft_rounds`、`accepted`、`k_switches` を記録する。通常の AR に退避する境界の測定では同時要求数 7、8、15、16 を区別する。
+
+粗射影の比較では `SHELF_HY4_DFLY_SINGLE_GPU`、`SHELF_HY4_DFLY_HEAD_SCREEN`、`SHELF_HY4_DFLY_HEAD_SCREEN_HOT`、候補数と Graph の設定を記録する。初回の表構築時間は `dfly_head_build_ms`、各 rank の予約量は `request` と `committed` で確認する。追加で区間を測る場合は `SHELF_HY4_PERF_STATS=1` を指定する。

@@ -1452,7 +1452,7 @@ Mat attention_inner(Ops &op, const std::string &p, int layer, int start, Mat hid
                     Mat rot, Mat gate, Selection &selected, bool draft, int heads, bool sliding, bool index_ready = false) {
     int bucket = op.max_kv_len > 0 ? op.max_kv_len : std::max(2048, (start + hidden.rows + 63) / 64 * 64);
     Param sinks = op.param(p + "learnable_sink_param");
-    if (op.gpu.tp_size > 1) {
+    if (op.gpu.tp_size > 1 && !(draft && op.gpu.model.dfly_single_gpu)) {
         const int first = (op.rank % op.gpu.tp_size) * heads;
         sinks.p = sinks.type == io::SType::F32
                       ? static_cast<const void *>(static_cast<const float *>(sinks.p) + first)
@@ -1628,7 +1628,7 @@ static void attend_batch_blocks(Ops &op, const std::string &p, int layer, bool s
                                 const int *device_slots, const int *device_positions, int block_rows,
                                 Mat hidden, Mat qres, Mat q, Mat gate, uint8_t *fresh, Mat out) {
     Param sinks = op.param(p + "learnable_sink_param");
-    if (op.gpu.tp_size > 1) {
+    if (op.gpu.tp_size > 1 && !(draft && op.gpu.model.dfly_single_gpu)) {
         const int first = (op.rank % op.gpu.tp_size) * (q.cols / 256);
         sinks.p = sinks.type == io::SType::F32
                       ? static_cast<const void *>(static_cast<const float *>(sinks.p) + first)

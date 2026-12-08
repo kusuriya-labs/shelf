@@ -24,10 +24,13 @@ struct Target {
 
     float *head_logits(Mat hidden);
     void head_argmax(Mat hidden, int *tokens);
+    float *draft_head_logits(Mat hidden);
+    void draft_head_argmax(Mat hidden, int *tokens);
 
     bool target_graph = false, draft_graph = false;
 
   private:
+    float *screen_logits(Mat hidden);
     void sample(float *logits, int rows, int position, uint64_t rng, int *ids, float *distribution,
                 const Hy4StepParams *params = nullptr);
     std::vector<int> predict(Mat hidden, int position, bool draft = false, const Path &dump = {},

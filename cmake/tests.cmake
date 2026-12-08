@@ -1034,6 +1034,7 @@ shelf_add_test(NAME test_qwen4exp_ngram SOURCE unit/test_qwen4exp_ngram.cpp LABE
 shelf_add_test(NAME test_ple_batch_gather SOURCE unit/test_ple_batch_gather.cpp LABELS "cpu;required" TIMEOUT 120 LIBRARIES shelf_qwen4 shelf_quant_ngram)
 shelf_add_test(NAME test_hy4_session SOURCE unit/test_hy4_session.cpp LABELS "cpu;required" LIBRARIES shelf_hy4_model)
 target_include_directories(test_hy4_session PRIVATE "${CMAKE_SOURCE_DIR}/src")
+shelf_add_test(NAME test_hy4_dfly_head SOURCE unit/test_hy4_dfly_head.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_hy4_model shelf_quant_reference)
 shelf_add_test(NAME test_hy4_backend SOURCE unit/test_hy4_backend.cpp LABELS "cpu;required" LIBRARIES shelf_models)
 shelf_add_test(NAME test_hy4_routes SOURCE unit/test_hy4_routes.cpp LABELS "cpu;required" LIBRARIES shelf_core hip::host)
 
