@@ -153,6 +153,83 @@ struct alignas(16) Qwen4SharedMem {
 
 static_assert(sizeof(Qwen4SharedMem) <= 16384u, "SharedMem must stay within 16 KiB for gfx1201");
 
+struct alignas(16) Qwen4VerifyQCache {
+    alignas(16) uint32_t codes[64u * 34u];
+    float scales[64u];
+};
+
+struct Qwen4VerifyRoutes {
+    static constexpr uint32_t kGroups = kQwen4_35bVerifyMaxM * kTopK / 32u;
+    uint32_t row_mask[2][kE];
+    uint32_t first_pair[kE];
+    uint32_t expert_rank[kE];
+    uint32_t first_mask[kGroups];
+    uint32_t group_base[kGroups];
+    uint16_t pair_expert[kQwen4_35bVerifyMaxM * kTopK];
+};
+
+static_assert(kThreads == kE && kQwen4_35bVerifyMaxM == 64u);
+static_assert(sizeof(Qwen4VerifyQCache) <= 8u * 16u * 36u * sizeof(bf16_t));
+
+template <bool kEp2>
+__device__ __forceinline__ void group_verify_routes(
+    Qwen4_35bVerifyCtrl& ctrl, Qwen4VerifyRoutes& routes, uint32_t rows,
+    uint32_t expert_begin, uint32_t local_experts, uint32_t tid) {
+    routes.row_mask[0][tid] = 0u;
+    routes.row_mask[1][tid] = 0u;
+    routes.first_pair[tid] = UINT32_MAX;
+    if (tid < Qwen4VerifyRoutes::kGroups) routes.first_mask[tid] = 0u;
+    __syncthreads();
+    for (uint32_t idx = tid; idx < rows * kTopK; idx += kThreads) {
+        const uint32_t m = idx / kTopK;
+        const uint32_t eid = static_cast<uint32_t>(ctrl.sel_expert[m][idx % kTopK]);
+        const uint32_t local = kEp2 ? eid - expert_begin : eid;
+        if (!kEp2 || local < local_experts) {
+            atomicOr(&routes.row_mask[m >> 5u][local], 1u << (m & 31u));
+            atomicMin(&routes.first_pair[local], idx);
+            routes.pair_expert[idx] = static_cast<uint16_t>(local);
+        } else {
+            routes.pair_expert[idx] = UINT16_MAX;
+        }
+    }
+    lds_barrier();
+    const uint32_t first = routes.first_pair[tid];
+    if (first != UINT32_MAX) atomicOr(&routes.first_mask[first >> 5u], 1u << (first & 31u));
+    lds_barrier();
+    if (tid < 32u) {
+        const uint32_t count = tid < Qwen4VerifyRoutes::kGroups ? __popc(routes.first_mask[tid]) : 0u;
+        uint32_t prefix = count;
+#pragma unroll
+        for (uint32_t off = 1u; off < Qwen4VerifyRoutes::kGroups; off <<= 1u) {
+            const uint32_t prev = __shfl_up(prefix, off, 32);
+            if (tid >= off) prefix += prev;
+        }
+        if (tid < Qwen4VerifyRoutes::kGroups) routes.group_base[tid] = prefix - count;
+        if (tid == Qwen4VerifyRoutes::kGroups - 1u) ctrl.unique_count = prefix;
+    }
+    lds_barrier();
+    if (first != UINT32_MAX) {
+        const uint32_t group = first >> 5u;
+        const uint32_t before = (1u << (first & 31u)) - 1u;
+        const uint32_t rank = routes.group_base[group] + __popc(routes.first_mask[group] & before);
+        routes.expert_rank[tid] = rank;
+        ctrl.unique_expert_id[rank] = static_cast<int32_t>(tid);
+        ctrl.unique_pair_count[rank] = __popc(routes.row_mask[0][tid]) + __popc(routes.row_mask[1][tid]);
+    }
+    lds_barrier();
+    for (uint32_t idx = tid; idx < rows * kTopK; idx += kThreads) {
+        const uint32_t local = routes.pair_expert[idx];
+        if (local == UINT16_MAX) continue;
+        const uint32_t m = idx / kTopK;
+        const uint32_t rank = routes.expert_rank[local];
+        const uint32_t before = (1u << (m & 31u)) - 1u;
+        const uint32_t pos = __popc(routes.row_mask[m >> 5u][local] & before) +
+                             (m >= 32u ? __popc(routes.row_mask[0][local]) : 0u);
+        ctrl.unique_pair_m[rank][pos] = static_cast<uint8_t>(m);
+        ctrl.unique_pair_k[rank][pos] = static_cast<uint8_t>(idx % kTopK);
+    }
+}
+
 struct alignas(16) Qwen4VerifySharedMem {
     alignas(16) uint8_t args_buf[sizeof(Qwen4_35bMegakernelArgs)];
     alignas(16) uint8_t ld_buf[sizeof(Qwen4_35bLayerDesc)];
@@ -177,10 +254,12 @@ struct alignas(16) Qwen4VerifySharedMem {
     uint32_t cfg_lin_out_m_stride;
     alignas(16) float red[256];
     union {
+        Qwen4VerifyRoutes routes;
         struct {
             union {
                 alignas(16) float accum[kQwen4_35bVerifyTileM * 128u];
                 alignas(16) bf16_t w_lds[8u * 16u * 36u];
+                Qwen4VerifyQCache qcache;
             };
             uint32_t q_base_lds[kQwen4_35bVerifyMaxM];
             uint32_t in_off_lds[kQwen4_35bVerifyMaxM];
@@ -560,34 +639,46 @@ __device__ __forceinline__ uint32_t decode_exl3_state_b3(uint32_t state) {
     return __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x01010101u, 3u, false) >> 2u;
 }
 
+__device__ __forceinline__ uint32_t decode_exl3_state_b3_bias(uint32_t state, uint32_t bias_c) {
+    return __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x40404040u, bias_c, false);
+}
+
+__device__ __forceinline__ int32_t pack4_exl3_b3_signed(
+    uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3, uint32_t bias_c) {
+    const uint32_t p01 = __builtin_amdgcn_perm(
+        decode_exl3_state_b3_bias(s1, bias_c), decode_exl3_state_b3_bias(s0, bias_c), 0x0c0c0501u);
+    const uint32_t p23 = __builtin_amdgcn_perm(
+        decode_exl3_state_b3_bias(s3, bias_c), decode_exl3_state_b3_bias(s2, bias_c), 0x0c0c0501u);
+    return static_cast<int32_t>(p01 | (p23 << 16u));
+}
+
+template <bool kFastBias = false>
 __device__ __forceinline__ int32x2_t decode_exl3_tile_a_rate8(uint32_t w1, uint32_t lane) {
-    const uint32_t w0 = __shfl(w1, (lane + 31u) & 31u);
-    uint32_t packed0 = 0u;
-    uint32_t packed1 = 0u;
-#pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        const uint32_t pos = 20u + i * 4u;
-        const uint32_t e = pos + 16u;
-        const uint32_t wl = (e - 1u) >> 5u;
-        const uint32_t r = 32u - (e - 32u * wl);
-        const uint32_t lo = wl == 0u ? w0 : w1;
-        const uint32_t hi = wl == 0u ? 0u : w0;
-        const uint32_t state = __builtin_amdgcn_alignbit(hi, lo, r) & 0xFFFFu;
-        const uint32_t b3 = decode_exl3_state_b3(state);
-        if (i < 4u) packed0 |= b3 << (i * 8u);
-        else packed1 |= b3 << ((i - 4u) * 8u);
+    uint32_t bias_c = 0x80C0u;
+    if constexpr (!kFastBias) {
+        asm("" : "+v"(bias_c));
     }
+    const uint32_t w0 = __shfl(w1, (lane + 31u) & 31u);
+    const uint32_t u_hi = __builtin_amdgcn_alignbit(w0, w1, 20u);
     int32x2_t a;
-    a[0] = static_cast<int32_t>(packed0 ^ 0x80808080u);
-    a[1] = static_cast<int32_t>(packed1 ^ 0x80808080u);
+    a[0] = pack4_exl3_b3_signed(
+        __builtin_amdgcn_ubfe(u_hi, 8u, 16u),
+        __builtin_amdgcn_ubfe(u_hi, 4u, 16u),
+        u_hi & 0xFFFFu,
+        w1 >> 16u, bias_c);
+    a[1] = pack4_exl3_b3_signed(
+        __builtin_amdgcn_ubfe(w1, 12u, 16u),
+        __builtin_amdgcn_ubfe(w1, 8u, 16u),
+        __builtin_amdgcn_ubfe(w1, 4u, 16u),
+        w1 & 0xFFFFu, bias_c);
     return a;
 }
 
 __device__ __forceinline__ void load2_rate12(
-    ConstGlobalPtr<uint32_t> pair_lane, uint64_t kt_stride, uint32_t lane_high,
+    ConstGlobalPtr<uint32_t> pair_lane, uint32_t kt_stride, uint32_t lane_high,
     bool nmajor, bool use_nt, uint32_t (&words)[3]) {
-    const uint64_t middle = nmajor ? 32u : 32u + lane_high * (kt_stride - 48u);
-    const uint64_t last = nmajor ? 64u : kt_stride + 16u;
+    const uint32_t middle = nmajor ? 32u : 32u + lane_high * (kt_stride - 48u);
+    const uint32_t last = nmajor ? 64u : kt_stride + 16u;
     if (use_nt) {
         words[0] = load_nt_u32(pair_lane);
         words[1] = load_nt_u32(pair_lane + middle);
@@ -599,7 +690,7 @@ __device__ __forceinline__ void load2_rate12(
     }
 }
 
-template <bool kTile1>
+template <bool kTile1, bool kFastBias = false>
 __device__ __forceinline__ int32x2_t decode_exl3_tile_a_rate12(
     uint32_t r_a, uint32_t r_b, uint32_t lane) {
     const uint32_t half_lane = lane >> 1u;
@@ -642,22 +733,33 @@ __device__ __forceinline__ int32x2_t decode_exl3_tile_a_rate12(
     const uint32_t sh = 10u + (odd << 4u);
     const uint32_t u0 = __builtin_amdgcn_alignbit(w0, w1, sh);
     const uint32_t u1 = __builtin_amdgcn_alignbit(w1, p_xor1, sh);
-    const uint32_t packed0 =
-        decode_exl3_state_b3(u0 >> 16u) |
-        (decode_exl3_state_b3((u0 >> 10u) & 0xFFFFu) << 8u) |
-        (decode_exl3_state_b3((u0 >> 4u) & 0xFFFFu) << 16u) |
-        (decode_exl3_state_b3(__builtin_amdgcn_alignbit(u0, u1, 30u) & 0xFFFFu) << 24u);
-    const uint32_t packed1 =
-        decode_exl3_state_b3(__builtin_amdgcn_alignbit(u0, u1, 24u) & 0xFFFFu) |
-        (decode_exl3_state_b3(__builtin_amdgcn_alignbit(u0, u1, 18u) & 0xFFFFu) << 8u) |
-        (decode_exl3_state_b3((u1 >> 12u) & 0xFFFFu) << 16u) |
-        (decode_exl3_state_b3((u1 >> 6u) & 0xFFFFu) << 24u);
+    uint32_t bias_c = 0x80C0u;
+    if constexpr (!kFastBias) {
+        asm("" : "+v"(bias_c));
+    }
     int32x2_t a;
-    a[0] = static_cast<int32_t>(packed0 ^ 0x80808080u);
-    a[1] = static_cast<int32_t>(packed1 ^ 0x80808080u);
+    a[0] = pack4_exl3_b3_signed(
+        u0 >> 16u,
+        __builtin_amdgcn_ubfe(u0, 10u, 16u),
+        __builtin_amdgcn_ubfe(u0, 4u, 16u),
+        __builtin_amdgcn_alignbit(u0, u1, 30u) & 0xFFFFu, bias_c);
+    a[1] = pack4_exl3_b3_signed(
+        __builtin_amdgcn_alignbit(u0, u1, 24u) & 0xFFFFu,
+        __builtin_amdgcn_alignbit(u0, u1, 18u) & 0xFFFFu,
+        __builtin_amdgcn_ubfe(u1, 12u, 16u),
+        __builtin_amdgcn_ubfe(u1, 6u, 16u), bias_c);
     return a;
 }
 
+__device__ __forceinline__ int32_t signed_dot4(int32_t weights, int32_t codes, int32_t accum) {
+#if defined(__GFX10__)
+    return __builtin_amdgcn_sdot4(weights, codes, accum, false);
+#else
+    return __builtin_amdgcn_sudot4(true, weights, true, codes, accum, false);
+#endif
+}
+
+template <bool kIncludeFallback = true>
 __device__ __forceinline__ void gemm_exl3_prequant_f32(
     bool nmajor,
     const uint32_t* trellis_base,
@@ -685,14 +787,12 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32(
     const uint32_t n_tiles_total = n >> 4u;
     const uint32_t local_nt = local_nt_base + warp;
     const uint32_t kWords = 4u * rate_u;
-    const uint64_t kt_stride = nm_u
-        ? static_cast<uint64_t>(kWords)
-        : static_cast<uint64_t>(n_tiles_total) * kWords;
+    const uint32_t kt_stride = nm_u ? kWords : (n_tiles_total * kWords);
     const uint64_t base_tile = nm_u
         ? (static_cast<uint64_t>(local_nt) * k_tiles_total + static_cast<uint64_t>(kc0_u) * 8u)
         : (static_cast<uint64_t>(kc0_u) * 8u * n_tiles_total + local_nt);
 
-    f32x8_t acc{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc = 0.0f;
 
     if (kc0_u < kc1_u) {
         ConstGlobalPtr<uint32_t> wp = as_global(trellis_base) + base_tile * kWords;
@@ -720,7 +820,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32(
                 const uint32_t qk = kc - q_kc_base_u;
                 const uint32_t qw = q_codes_u32[qk * 32u + lane];
                 const float row_scale = q_scales[qk];
-                int32x8_t acci{0, 0, 0, 0, 0, 0, 0, 0};
+                int32_t acci = 0;
 #pragma clang loop unroll(disable)
                 for (uint32_t kh = 0u; kh < 2u; ++kh) {
                     if (kh == 0u || kc + 1u < kc1_u) {
@@ -728,23 +828,20 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32(
                     }
 #pragma unroll
                     for (uint32_t ks = 0u; ks < 4u; ++ks) {
-                        const int32x2_t a = decode_exl3_tile_a_rate8(cur[ks], lane);
-                        const uint32_t ksub = kh * 4u + ks;
-                        const uint32_t bw0 = __shfl(qw, ksub * 4u + lane_high * 2u);
-                        const uint32_t bw1 = __shfl(qw, ksub * 4u + lane_high * 2u + 1u);
-                        int32x2_t b;
-                        b[0] = (lane16 == 0u) ? static_cast<int32_t>(bw0) : 0;
-                        b[1] = (lane16 == 0u) ? static_cast<int32_t>(bw1) : 0;
-                        acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acci, false);
+                        const int32x2_t a = decode_exl3_tile_a_rate8<kIncludeFallback>(cur[ks], lane);
+                        const uint32_t kh_lane = kh * 16u + lane_high * 2u;
+                        const uint32_t bw0 = __shfl(qw, kh_lane + ks * 4u);
+                        const uint32_t bw1 = __shfl(qw, kh_lane + ks * 4u + 1u);
+                        acci = signed_dot4(a[0], static_cast<int32_t>(bw0), acci);
+                        acci = signed_dot4(a[1], static_cast<int32_t>(bw1), acci);
                     }
                     if (kh == 0u || kc + 1u < kc1_u) {
 #pragma unroll
                         for (uint32_t s_i = 0u; s_i < 4u; ++s_i) cur[s_i] = nxt[s_i];
                     }
                 }
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j)
-                    acc[j] += static_cast<float>(acci[j]) * row_scale;
+                acci += __shfl_xor(acci, 16u);
+                acc += static_cast<float>(acci) * row_scale;
             }
         } else if (rate_u == 12u) {
             uint32_t cur[3]{};
@@ -755,7 +852,179 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32(
                 const uint32_t qk = kc - q_kc_base_u;
                 const uint32_t qw = q_codes_u32[qk * 32u + lane];
                 const float row_scale = q_scales[qk];
-                int32x8_t acci{0, 0, 0, 0, 0, 0, 0, 0};
+                int32_t acci = 0;
+#pragma clang loop unroll(disable)
+                for (uint32_t kq = 0u; kq < 4u; ++kq) {
+                    if (kq < 3u || kc + 1u < kc1_u) {
+                        wp_fast += 2u * kt_stride;
+                        load2_rate12(wp_fast, kt_stride, lane_high, nm_u, true, nxt);
+                    }
+                    {
+                        const int32x2_t a = decode_exl3_tile_a_rate12<false, kIncludeFallback>(cur[0], cur[1], lane);
+                        const uint32_t ksub = kq * 2u;
+                        const uint32_t bw0 = __shfl(qw, ksub * 4u + lane_high * 2u);
+                        const uint32_t bw1 = __shfl(qw, ksub * 4u + lane_high * 2u + 1u);
+                        acci = signed_dot4(a[0], static_cast<int32_t>(bw0), acci);
+                        acci = signed_dot4(a[1], static_cast<int32_t>(bw1), acci);
+                    }
+                    {
+                        const int32x2_t a = decode_exl3_tile_a_rate12<true, kIncludeFallback>(cur[1], cur[2], lane);
+                        const uint32_t ksub = kq * 2u + 1u;
+                        const uint32_t bw0 = __shfl(qw, ksub * 4u + lane_high * 2u);
+                        const uint32_t bw1 = __shfl(qw, ksub * 4u + lane_high * 2u + 1u);
+                        acci = signed_dot4(a[0], static_cast<int32_t>(bw0), acci);
+                        acci = signed_dot4(a[1], static_cast<int32_t>(bw1), acci);
+                    }
+                    if (kq < 3u || kc + 1u < kc1_u) {
+                        cur[0] = nxt[0];
+                        cur[1] = nxt[1];
+                        cur[2] = nxt[2];
+                    }
+                }
+                acci += __shfl_xor(acci, 16u);
+                acc += static_cast<float>(acci) * row_scale;
+            }
+        } else if constexpr (kIncludeFallback) {
+            for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                const uint32_t qk = kc - q_kc_base_u;
+                const uint32_t qw = q_codes_u32[qk * 32u + lane];
+                const float row_scale = q_scales[qk];
+                int32_t acci = 0;
+#pragma clang loop unroll(disable)
+                for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                    const int32x2_t a = decode_exl3_tile_a(wp, rate_u, lane);
+                    wp += kt_stride;
+                    const uint32_t bw0 = __shfl(qw, ks * 4u + lane_high * 2u);
+                    const uint32_t bw1 = __shfl(qw, ks * 4u + lane_high * 2u + 1u);
+                    acci = signed_dot4(a[0], static_cast<int32_t>(bw0), acci);
+                    acci = signed_dot4(a[1], static_cast<int32_t>(bw1), acci);
+                }
+                acci += __shfl_xor(acci, 16u);
+                acc += static_cast<float>(acci) * row_scale;
+            }
+        }
+    }
+
+    if (lane_high == 0u) {
+        const float grid_step = ::shelf::quantization::exl3::kExl3Int8GridStep;
+        partial_out128[warp * 16u + lane16] = acc * grid_step;
+    }
+    lds_barrier();
+}
+
+template <bool kIncludeFallback = true>
+__device__ __forceinline__ void gemm_exl3_prequant_f32_dot2(
+    bool nmajor,
+    const uint32_t* trellis_base,
+    uint32_t rate_x2,
+    uint32_t local_nt_base,
+    const uint32_t* __restrict__ q_codes_all,
+    const float* __restrict__ q_scales_all,
+    const uint32_t* q_base_pair,
+    uint32_t n,
+    uint32_t k,
+    uint32_t kc0,
+    uint32_t kc1,
+    float* partial_out_m,
+    uint32_t partial_m_stride,
+    uint32_t tid) {
+    const bool nm_u = uniform_bool(nmajor);
+    const uint32_t rate_u = uniform_u32(rate_x2);
+    const uint32_t kc0_u = uniform_u32(kc0);
+    const uint32_t kc1_u = uniform_u32(kc1);
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lane16 = lane & 15u;
+    const uint32_t lane_high = lane >> 4u;
+    const uint32_t k_tiles_total = k >> 4u;
+    const uint32_t n_tiles_total = n >> 4u;
+    const uint32_t local_nt = local_nt_base + warp;
+    const uint32_t kWords = 4u * rate_u;
+    const uint32_t kt_stride = nm_u ? kWords : (n_tiles_total * kWords);
+    const uint64_t base_tile = nm_u
+        ? (static_cast<uint64_t>(local_nt) * k_tiles_total + static_cast<uint64_t>(kc0_u) * 8u)
+        : (static_cast<uint64_t>(kc0_u) * 8u * n_tiles_total + local_nt);
+    ConstGlobalPtr<uint32_t> qc_g = as_global(q_codes_all);
+    ConstGlobalPtr<float> qs_g = as_global(q_scales_all);
+    const uint32_t qb0 = uniform_u32(q_base_pair[0u]);
+    const uint32_t qb1 = uniform_u32(q_base_pair[1u]);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    if (kc0_u < kc1_u) {
+        ConstGlobalPtr<uint32_t> wp = as_global(trellis_base) + base_tile * kWords;
+        if (rate_u == 8u) {
+            uint32_t cur[4]{};
+            uint32_t nxt[4]{};
+            ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
+            auto load4 = [&](uint32_t dst[4]) {
+                if (nm_u) {
+#pragma unroll
+                    for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
+                        dst[s_i] = load_nt_u32(wp_fast + s_i * 32u);
+                    }
+                    wp_fast += 128u;
+                } else {
+#pragma unroll
+                    for (uint32_t s_i = 0u; s_i < 4u; ++s_i) {
+                        dst[s_i] = load_nt_u32(wp_fast);
+                        wp_fast += kt_stride;
+                    }
+                }
+            };
+            load4(cur);
+            for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                const uint32_t q0 = qb0 + kc;
+                const uint32_t q1 = qb1 + kc;
+                const uint32_t qw0 = qc_g[static_cast<size_t>(q0) * 32u + lane];
+                const uint32_t qw1 = qc_g[static_cast<size_t>(q1) * 32u + lane];
+                const float rs0 = qs_g[q0];
+                const float rs1 = qs_g[q1];
+                int32_t acci0 = 0;
+                int32_t acci1 = 0;
+#pragma clang loop unroll(disable)
+                for (uint32_t kh = 0u; kh < 2u; ++kh) {
+                    if (kh == 0u || kc + 1u < kc1_u) {
+                        load4(nxt);
+                    }
+#pragma unroll
+                    for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                        const int32x2_t a = decode_exl3_tile_a_rate8(cur[ks], lane);
+                        const uint32_t kh_lane = kh * 16u + lane_high * 2u;
+                        const uint32_t b0_0 = __shfl(qw0, kh_lane + ks * 4u);
+                        const uint32_t b0_1 = __shfl(qw0, kh_lane + ks * 4u + 1u);
+                        const uint32_t b1_0 = __shfl(qw1, kh_lane + ks * 4u);
+                        const uint32_t b1_1 = __shfl(qw1, kh_lane + ks * 4u + 1u);
+                        acci0 = signed_dot4(a[0], static_cast<int32_t>(b0_0), acci0);
+                        acci0 = signed_dot4(a[1], static_cast<int32_t>(b0_1), acci0);
+                        acci1 = signed_dot4(a[0], static_cast<int32_t>(b1_0), acci1);
+                        acci1 = signed_dot4(a[1], static_cast<int32_t>(b1_1), acci1);
+                    }
+                    if (kh == 0u || kc + 1u < kc1_u) {
+#pragma unroll
+                        for (uint32_t s_i = 0u; s_i < 4u; ++s_i) cur[s_i] = nxt[s_i];
+                    }
+                }
+                acci0 += __shfl_xor(acci0, 16u);
+                acci1 += __shfl_xor(acci1, 16u);
+                acc0 += static_cast<float>(acci0) * rs0;
+                acc1 += static_cast<float>(acci1) * rs1;
+            }
+        } else if (rate_u == 12u) {
+            uint32_t cur[3]{};
+            uint32_t nxt[3]{};
+            ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
+            load2_rate12(wp_fast, kt_stride, lane_high, nm_u, true, cur);
+            for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                const uint32_t q0 = qb0 + kc;
+                const uint32_t q1 = qb1 + kc;
+                const uint32_t qw0 = qc_g[static_cast<size_t>(q0) * 32u + lane];
+                const uint32_t qw1 = qc_g[static_cast<size_t>(q1) * 32u + lane];
+                const float rs0 = qs_g[q0];
+                const float rs1 = qs_g[q1];
+                int32_t acci0 = 0;
+                int32_t acci1 = 0;
 #pragma clang loop unroll(disable)
                 for (uint32_t kq = 0u; kq < 4u; ++kq) {
                     if (kq < 3u || kc + 1u < kc1_u) {
@@ -765,22 +1034,26 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32(
                     {
                         const int32x2_t a = decode_exl3_tile_a_rate12<false>(cur[0], cur[1], lane);
                         const uint32_t ksub = kq * 2u;
-                        const uint32_t bw0 = __shfl(qw, ksub * 4u + lane_high * 2u);
-                        const uint32_t bw1 = __shfl(qw, ksub * 4u + lane_high * 2u + 1u);
-                        int32x2_t b;
-                        b[0] = (lane16 == 0u) ? static_cast<int32_t>(bw0) : 0;
-                        b[1] = (lane16 == 0u) ? static_cast<int32_t>(bw1) : 0;
-                        acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acci, false);
+                        const uint32_t b0_0 = __shfl(qw0, ksub * 4u + lane_high * 2u);
+                        const uint32_t b0_1 = __shfl(qw0, ksub * 4u + lane_high * 2u + 1u);
+                        const uint32_t b1_0 = __shfl(qw1, ksub * 4u + lane_high * 2u);
+                        const uint32_t b1_1 = __shfl(qw1, ksub * 4u + lane_high * 2u + 1u);
+                        acci0 = signed_dot4(a[0], static_cast<int32_t>(b0_0), acci0);
+                        acci0 = signed_dot4(a[1], static_cast<int32_t>(b0_1), acci0);
+                        acci1 = signed_dot4(a[0], static_cast<int32_t>(b1_0), acci1);
+                        acci1 = signed_dot4(a[1], static_cast<int32_t>(b1_1), acci1);
                     }
                     {
                         const int32x2_t a = decode_exl3_tile_a_rate12<true>(cur[1], cur[2], lane);
                         const uint32_t ksub = kq * 2u + 1u;
-                        const uint32_t bw0 = __shfl(qw, ksub * 4u + lane_high * 2u);
-                        const uint32_t bw1 = __shfl(qw, ksub * 4u + lane_high * 2u + 1u);
-                        int32x2_t b;
-                        b[0] = (lane16 == 0u) ? static_cast<int32_t>(bw0) : 0;
-                        b[1] = (lane16 == 0u) ? static_cast<int32_t>(bw1) : 0;
-                        acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acci, false);
+                        const uint32_t b0_0 = __shfl(qw0, ksub * 4u + lane_high * 2u);
+                        const uint32_t b0_1 = __shfl(qw0, ksub * 4u + lane_high * 2u + 1u);
+                        const uint32_t b1_0 = __shfl(qw1, ksub * 4u + lane_high * 2u);
+                        const uint32_t b1_1 = __shfl(qw1, ksub * 4u + lane_high * 2u + 1u);
+                        acci0 = signed_dot4(a[0], static_cast<int32_t>(b0_0), acci0);
+                        acci0 = signed_dot4(a[1], static_cast<int32_t>(b0_1), acci0);
+                        acci1 = signed_dot4(a[0], static_cast<int32_t>(b1_0), acci1);
+                        acci1 = signed_dot4(a[1], static_cast<int32_t>(b1_1), acci1);
                     }
                     if (kq < 3u || kc + 1u < kc1_u) {
                         cur[0] = nxt[0];
@@ -788,39 +1061,47 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32(
                         cur[2] = nxt[2];
                     }
                 }
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j)
-                    acc[j] += static_cast<float>(acci[j]) * row_scale;
+                acci0 += __shfl_xor(acci0, 16u);
+                acci1 += __shfl_xor(acci1, 16u);
+                acc0 += static_cast<float>(acci0) * rs0;
+                acc1 += static_cast<float>(acci1) * rs1;
             }
-        } else {
+        } else if constexpr (kIncludeFallback) {
             for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
-                const uint32_t qk = kc - q_kc_base_u;
-                const uint32_t qw = q_codes_u32[qk * 32u + lane];
-                const float row_scale = q_scales[qk];
-                int32x8_t acci{0, 0, 0, 0, 0, 0, 0, 0};
+                const uint32_t q0 = qb0 + kc;
+                const uint32_t q1 = qb1 + kc;
+                const uint32_t qw0 = qc_g[static_cast<size_t>(q0) * 32u + lane];
+                const uint32_t qw1 = qc_g[static_cast<size_t>(q1) * 32u + lane];
+                const float rs0 = qs_g[q0];
+                const float rs1 = qs_g[q1];
+                int32_t acci0 = 0;
+                int32_t acci1 = 0;
 #pragma clang loop unroll(disable)
                 for (uint32_t ks = 0u; ks < 8u; ++ks) {
                     const int32x2_t a = decode_exl3_tile_a(wp, rate_u, lane);
                     wp += kt_stride;
-                    const uint32_t bw0 = __shfl(qw, ks * 4u + lane_high * 2u);
-                    const uint32_t bw1 = __shfl(qw, ks * 4u + lane_high * 2u + 1u);
-                    int32x2_t b;
-                    b[0] = (lane16 == 0u) ? static_cast<int32_t>(bw0) : 0;
-                    b[1] = (lane16 == 0u) ? static_cast<int32_t>(bw1) : 0;
-                    acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acci, false);
+                    const uint32_t b0_0 = __shfl(qw0, ks * 4u + lane_high * 2u);
+                    const uint32_t b0_1 = __shfl(qw0, ks * 4u + lane_high * 2u + 1u);
+                    const uint32_t b1_0 = __shfl(qw1, ks * 4u + lane_high * 2u);
+                    const uint32_t b1_1 = __shfl(qw1, ks * 4u + lane_high * 2u + 1u);
+                    acci0 = signed_dot4(a[0], static_cast<int32_t>(b0_0), acci0);
+                    acci0 = signed_dot4(a[1], static_cast<int32_t>(b0_1), acci0);
+                    acci1 = signed_dot4(a[0], static_cast<int32_t>(b1_0), acci1);
+                    acci1 = signed_dot4(a[1], static_cast<int32_t>(b1_1), acci1);
                 }
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j)
-                    acc[j] += static_cast<float>(acci[j]) * row_scale;
+                acci0 += __shfl_xor(acci0, 16u);
+                acci1 += __shfl_xor(acci1, 16u);
+                acc0 += static_cast<float>(acci0) * rs0;
+                acc1 += static_cast<float>(acci1) * rs1;
             }
         }
     }
 
-    if (lane16 == 0u) {
+    if (lane_high == 0u) {
         const float grid_step = ::shelf::quantization::exl3::kExl3Int8GridStep;
-#pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j)
-            partial_out128[warp * 16u + lane_high * 8u + j] = acc[j] * grid_step;
+        partial_out_m[warp * 16u + lane16] = acc0 * grid_step;
+        partial_out_m[static_cast<size_t>(partial_m_stride) + warp * 16u + lane16] =
+            acc1 * grid_step;
     }
     lds_barrier();
 }

@@ -20,6 +20,20 @@ void check_hip(hipError_t err, const char* msg) {
     }
 }
 
+__global__ void test_signed_pack(uint32_t* mismatch_count) {
+    const uint32_t state = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t states[4]{state, state ^ 0x5555u, state ^ 0xAAAAu, state ^ 0xFFFFu};
+    uint32_t expected = 0u;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t product = states[i] * 0xDCD12Du;
+        const uint32_t sum = (product & 255u) + ((product >> 8u) & 255u) +
+                             ((product >> 16u) & 255u) + (product >> 24u);
+        expected |= (((sum + 3u) / 4u) ^ 128u) << (8u * i);
+    }
+    const uint32_t packed = pack4_exl3_b3_signed(states[0], states[1], states[2], states[3], 0x80C0u);
+    if (packed != expected) atomicAdd(mismatch_count, 1u);
+}
+
 __global__ void test_decode_rate12_kernel(
     const uint32_t* __restrict__ tiles96,
     uint32_t num_pairs,
@@ -116,6 +130,33 @@ __global__ void fast_gemm_exl3_kernel(
         partial_out128, threadIdx.x, q_kc_base);
 }
 
+__global__ void fast_gemm_exl3_dot2_kernel(
+    bool nmajor,
+    const uint32_t* __restrict__ trellis_base,
+    uint32_t rate_x2,
+    uint32_t local_nt_base,
+    const uint32_t* __restrict__ q_codes_all,
+    const float* __restrict__ q_scales_all,
+    uint32_t qb0,
+    uint32_t qb1,
+    uint32_t n,
+    uint32_t k,
+    uint32_t kc0,
+    uint32_t kc1,
+    uint32_t partial_m_stride,
+    float* __restrict__ partial_out_m) {
+    __shared__ uint32_t qb_pair[2];
+    if (threadIdx.x == 0u) {
+        qb_pair[0] = qb0;
+        qb_pair[1] = qb1;
+    }
+    __syncthreads();
+    gemm_exl3_prequant_f32_dot2<true>(
+        nmajor, trellis_base, rate_x2, local_nt_base,
+        q_codes_all, q_scales_all, qb_pair,
+        n, k, kc0, kc1, partial_out_m, partial_m_stride, threadIdx.x);
+}
+
 }
 
 int main() {
@@ -141,6 +182,14 @@ int main() {
     check_hip(hipMemcpy(d_tiles96, h_tiles96.data(), h_tiles96.size() * sizeof(uint32_t), hipMemcpyHostToDevice),
               "hipMemcpy tiles");
     check_hip(hipMemset(d_mismatch, 0, sizeof(uint32_t)), "hipMemset mismatch");
+
+    test_signed_pack<<<256u, 256u>>>(d_mismatch);
+    uint32_t pack_mismatches = 0u;
+    check_hip(hipMemcpy(&pack_mismatches, d_mismatch, sizeof(uint32_t), hipMemcpyDeviceToHost), "copy pack");
+    if (pack_mismatches != 0u) {
+        std::fprintf(stderr, "FAIL: signed pack mismatches=%u\n", pack_mismatches);
+        return 1;
+    }
 
     test_decode_rate12_kernel<<<kNumPairs, 32u>>>(d_tiles96, kNumPairs, d_mismatch);
     check_hip(hipDeviceSynchronize(), "sync decode test");
@@ -215,6 +264,79 @@ int main() {
         }
     }
     std::printf("PASS: gemm_exl3_prequant_f32 bit-exact (rates 7/8/12, both layouts, all kc ranges)\n");
+
+    std::vector<uint32_t> h_qcodes2(kKChunks * 3u * 32u);
+    for (uint32_t& w : h_qcodes2) w = rng();
+    std::vector<float> h_qscales2(kKChunks * 3u);
+    for (float& s : h_qscales2) {
+        s = static_cast<float>(static_cast<int32_t>(rng() % 200u) - 100) * 1e-3f;
+    }
+    uint32_t* d_qcodes2 = nullptr;
+    float* d_qscales2 = nullptr;
+    float* d_out_ref1 = nullptr;
+    float* d_out_dot2 = nullptr;
+    constexpr uint32_t kDot2Stride = 256u;
+    check_hip(hipMalloc(&d_qcodes2, h_qcodes2.size() * sizeof(uint32_t)), "hipMalloc qcodes2");
+    check_hip(hipMalloc(&d_qscales2, h_qscales2.size() * sizeof(float)), "hipMalloc qscales2");
+    check_hip(hipMalloc(&d_out_ref1, 128u * sizeof(float)), "hipMalloc out_ref1");
+    check_hip(hipMalloc(&d_out_dot2, kDot2Stride * 2u * sizeof(float)), "hipMalloc out_dot2");
+    check_hip(hipMemcpy(d_qcodes2, h_qcodes2.data(), h_qcodes2.size() * sizeof(uint32_t), hipMemcpyHostToDevice),
+              "copy qcodes2");
+    check_hip(hipMemcpy(d_qscales2, h_qscales2.data(), h_qscales2.size() * sizeof(float), hipMemcpyHostToDevice),
+              "copy qscales2");
+
+    std::vector<float> h_ref1(128u), h_dot2(kDot2Stride * 2u);
+    const uint32_t qb0 = kKChunks;
+    const uint32_t qb1 = kKChunks * 2u;
+    for (uint32_t rate_x2 : {7u, 8u, 12u}) {
+        for (bool nmajor : {true, false}) {
+            for (uint32_t nt_base : {0u, 8u}) {
+                for (uint32_t kc0 = 0; kc0 <= kKChunks; ++kc0) {
+                    for (uint32_t kc1 = kc0; kc1 <= kKChunks; ++kc1) {
+                        ref_gemm_exl3_kernel<<<1u, 256u>>>(
+                            nmajor, d_trellis, rate_x2, nt_base,
+                            d_qcodes2 + qb0 * 32u, d_qscales2 + qb0,
+                            kN, kK, kc0, kc1, d_out_ref);
+                        ref_gemm_exl3_kernel<<<1u, 256u>>>(
+                            nmajor, d_trellis, rate_x2, nt_base,
+                            d_qcodes2 + qb1 * 32u, d_qscales2 + qb1,
+                            kN, kK, kc0, kc1, d_out_ref1);
+                        check_hip(hipMemset(d_out_dot2, 0xff, sizeof(float) * kDot2Stride * 2u), "clear dot2");
+                        fast_gemm_exl3_dot2_kernel<<<1u, 256u>>>(
+                            nmajor, d_trellis, rate_x2, nt_base,
+                            d_qcodes2, d_qscales2, qb0, qb1,
+                            kN, kK, kc0, kc1, kDot2Stride, d_out_dot2);
+                        check_hip(hipMemcpy(h_ref.data(), d_out_ref, sizeof(float) * 128u, hipMemcpyDeviceToHost),
+                                  "copy ref0");
+                        check_hip(hipMemcpy(h_ref1.data(), d_out_ref1, sizeof(float) * 128u, hipMemcpyDeviceToHost),
+                                  "copy ref1");
+                        check_hip(hipMemcpy(h_dot2.data(), d_out_dot2, sizeof(float) * kDot2Stride * 2u, hipMemcpyDeviceToHost),
+                                  "copy dot2");
+                        for (uint32_t i = 128u; i < kDot2Stride; ++i) {
+                            uint32_t pad0, pad1;
+                            std::memcpy(&pad0, &h_dot2[i], sizeof(pad0));
+                            std::memcpy(&pad1, &h_dot2[kDot2Stride + i], sizeof(pad1));
+                            if (pad0 != UINT32_MAX || pad1 != UINT32_MAX) {
+                                std::fprintf(stderr, "FAIL: dot2 padding at %u\n", i);
+                                return 1;
+                            }
+                        }
+                        if (std::memcmp(h_ref.data(), h_dot2.data(), sizeof(float) * 128u) != 0 ||
+                            std::memcmp(h_ref1.data(), h_dot2.data() + kDot2Stride, sizeof(float) * 128u) != 0) {
+                            std::fprintf(stderr, "FAIL: dot2 rate_x2=%u nmajor=%d nt=%u kc=[%u,%u)\n",
+                                         rate_x2, nmajor, nt_base, kc0, kc1);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("PASS: gemm_exl3_prequant_f32_dot2 bit-exact (rates 7/8/12, both layouts, all kc ranges)\n");
+    check_hip(hipFree(d_qcodes2), "hipFree qcodes2");
+    check_hip(hipFree(d_qscales2), "hipFree qscales2");
+    check_hip(hipFree(d_out_ref1), "hipFree out_ref1");
+    check_hip(hipFree(d_out_dot2), "hipFree out_dot2");
 
     check_hip(hipFree(d_tiles96), "hipFree tiles96");
     check_hip(hipFree(d_mismatch), "hipFree mismatch");

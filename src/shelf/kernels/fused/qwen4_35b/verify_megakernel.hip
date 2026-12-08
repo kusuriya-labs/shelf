@@ -23,8 +23,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
     uint32_t local_nt_base,
     uint32_t m_base,
     uint32_t m_count,
-    const uint32_t* __restrict__ q_codes_all,
-    const float* __restrict__ q_scales_all,
+    const uint8_t* __restrict__ scratch,
     uint32_t n,
     uint32_t k,
     uint32_t kc0,
@@ -32,7 +31,7 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
     bool do_rotate,
     const uint16_t* svh128,
     bf16_t* out_base,
-    uint32_t nb_col_off,
+    uint32_t task_nb,
     float* partial_out_m,
     uint32_t partial_m_stride,
     Qwen4VerifySharedMem& s,
@@ -51,22 +50,21 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
     const uint32_t n_tiles_total = n >> 4u;
     const uint32_t local_nt = local_nt_base + warp;
     const uint32_t kWords = 4u * rate_u;
-    const uint64_t kt_stride = nm_u
-        ? static_cast<uint64_t>(kWords)
-        : static_cast<uint64_t>(n_tiles_total) * kWords;
+    const uint32_t kt_stride = nm_u ? kWords : (n_tiles_total * kWords);
     const uint64_t base_tile = nm_u
         ? (static_cast<uint64_t>(local_nt) * k_tiles_total + static_cast<uint64_t>(kc0_u) * 8u)
         : (static_cast<uint64_t>(kc0_u) * 8u * n_tiles_total + local_nt);
-    ConstGlobalPtr<uint32_t> qc_g = as_global(q_codes_all);
-    ConstGlobalPtr<float> qs_g = as_global(q_scales_all);
 
-    const uint32_t last_m_hi = m_cnt_u - (kMT - 1u) * 16u;
-    uint32_t qb[kMT];
-    bool ok_m[kMT];
+    uint32_t qrow_off[kMT];
+    uint32_t qscale_idx[kMT];
+    {
+        const uint32_t last_m_hi = m_cnt_u - (kMT - 1u) * 16u;
 #pragma unroll
-    for (uint32_t mt = 0u; mt < kMT; ++mt) {
-        ok_m[mt] = (mt + 1u < kMT) || (lane16 < last_m_hi);
-        qb[mt] = ok_m[mt] ? s.u.exl3.q_base_lds[m_base + mt * 16u + lane16] : 0u;
+        for (uint32_t mt = 0u; mt < kMT; ++mt) {
+            const uint32_t rm = ((mt + 1u < kMT) || (lane16 < last_m_hi)) ? (mt * 16u + lane16) : 0u;
+            qscale_idx[mt] = rm;
+            qrow_off[mt] = rm * 34u + lane_high * 2u;
+        }
     }
 
     f32x8_t acc[kMT];
@@ -74,6 +72,25 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
     for (uint32_t mt = 0u; mt < kMT; ++mt) {
         acc[mt] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     }
+
+    constexpr bool kDoubleBufQ = (kMT <= 2u);
+    constexpr uint32_t kBufRowStride = kDoubleBufQ ? (kMT * 16u) : 0u;
+    constexpr uint32_t kQScaleWordOff =
+        static_cast<uint32_t>((kQwen4_35bVerifyOffQScales - kQwen4_35bVerifyOffQCodes) >> 2u);
+    auto load_qcache = [&](uint32_t kc_idx, uint32_t buf_row_off) {
+        ConstGlobalPtr<uint32_t> qc_g = as_global(
+            reinterpret_cast<const uint32_t*>(scratch + kQwen4_35bVerifyOffQCodes));
+        for (uint32_t m = warp; m < m_cnt_u; m += 8u) {
+            const uint32_t qb_m = s.u.exl3.q_base_lds[m_base + m];
+            s.u.exl3.qcache.codes[(buf_row_off + m) * 34u + lane] =
+                qc_g[static_cast<size_t>(qb_m + kc_idx) * 32u + lane];
+        }
+        if (tid < m_cnt_u) {
+            s.u.exl3.qcache.scales[buf_row_off + tid] =
+                __uint_as_float(qc_g[kQScaleWordOff + s.u.exl3.q_base_lds[m_base + tid] + kc_idx]);
+        }
+        lds_barrier();
+    };
 
     if (kc0_u < kc1_u) {
         ConstGlobalPtr<uint32_t> wp = as_global(trellis_base) + base_tile * kWords;
@@ -106,16 +123,14 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
             };
             load4(cur);
             for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                const uint32_t buf_row = kDoubleBufQ ? ((kc & 1u) * kBufRowStride) : 0u;
+                const uint32_t buf_code_off = buf_row * 34u;
+                load_qcache(kc, buf_row);
                 float row_scale[kMT];
-                ConstGlobalPtr<u32x2_t> qrow[kMT];
                 int32x8_t acci[kMT];
 #pragma unroll
                 for (uint32_t mt = 0u; mt < kMT; ++mt) {
-                    row_scale[mt] = ok_m[mt] ? qs_g[qb[mt] + kc] : 0.0f;
-                    qrow[mt] = ok_m[mt]
-                        ? reinterpret_cast<ConstGlobalPtr<u32x2_t>>(
-                              qc_g + static_cast<size_t>(qb[mt] + kc) * 32u + lane_high * 2u)
-                        : nullptr;
+                    row_scale[mt] = s.u.exl3.qcache.scales[buf_row + qscale_idx[mt]];
                     acci[mt] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
                 }
 #pragma clang loop unroll(disable)
@@ -123,18 +138,16 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
                     if (kh == 0u || kc + 1u < kc1_u) {
                         load4(nxt);
                     }
+                    const uint32_t kh_off = buf_code_off + kh * 16u;
 #pragma unroll
                     for (uint32_t ks = 0u; ks < 4u; ++ks) {
                         const int32x2_t a = decode_exl3_tile_a_rate8(cur[ks], lane);
-                        const uint32_t qoff2 = (kh * 4u + ks) * 2u;
+                        const uint32_t qoff = kh_off + ks * 4u;
 #pragma unroll
                         for (uint32_t mt = 0u; mt < kMT; ++mt) {
-                            int32x2_t b{0, 0};
-                            if (ok_m[mt]) {
-                                const u32x2_t bv = qrow[mt][qoff2];
-                                b[0] = static_cast<int32_t>(bv[0]);
-                                b[1] = static_cast<int32_t>(bv[1]);
-                            }
+                            const u32x2_t bv = *reinterpret_cast<const u32x2_t*>(
+                                s.u.exl3.qcache.codes + qrow_off[mt] + qoff);
+                            const int32x2_t b{static_cast<int32_t>(bv[0]), static_cast<int32_t>(bv[1])};
                             acci[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                                 true, a, true, b, acci[mt], false);
                         }
@@ -151,6 +164,9 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
                         acc[mt][j] += static_cast<float>(acci[mt][j]) * row_scale[mt];
                     }
                 }
+                if constexpr (!kDoubleBufQ) {
+                    lds_barrier();
+                }
             }
         } else if (kMT == 1u && rate_u == 12u) {
             ConstGlobalPtr<uint32_t> wp_fast = wp + lane;
@@ -158,11 +174,10 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
             uint32_t nxt[3]{};
             load2_rate12(wp_fast, kt_stride, lane_high, nm_u, use_nt, cur);
             for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
-                const float row_scale = ok_m[0] ? qs_g[qb[0] + kc] : 0.0f;
-                ConstGlobalPtr<u32x2_t> qrow = ok_m[0]
-                    ? reinterpret_cast<ConstGlobalPtr<u32x2_t>>(
-                          qc_g + static_cast<size_t>(qb[0] + kc) * 32u + lane_high * 2u)
-                    : nullptr;
+                const uint32_t buf_row = (kc & 1u) * kBufRowStride;
+                const uint32_t buf_code_off = buf_row * 34u;
+                load_qcache(kc, buf_row);
+                const float row_scale = s.u.exl3.qcache.scales[buf_row + qscale_idx[0u]];
                 int32x8_t acci{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma clang loop unroll(disable)
                 for (uint32_t kq = 0u; kq < 4u; ++kq) {
@@ -170,27 +185,20 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
                         wp_fast += 2u * kt_stride;
                         load2_rate12(wp_fast, kt_stride, lane_high, nm_u, use_nt, nxt);
                     }
+                    const uint32_t kq_off = buf_code_off + kq * 8u;
                     {
                         const int32x2_t a = decode_exl3_tile_a_rate12<false>(cur[0], cur[1], lane);
-                        const uint32_t qoff2 = (kq * 2u) * 2u;
-                        int32x2_t b{0, 0};
-                        if (ok_m[0]) {
-                            const u32x2_t bv = qrow[qoff2];
-                            b[0] = static_cast<int32_t>(bv[0]);
-                            b[1] = static_cast<int32_t>(bv[1]);
-                        }
+                        const u32x2_t bv = *reinterpret_cast<const u32x2_t*>(
+                            s.u.exl3.qcache.codes + qrow_off[0u] + kq_off);
+                        const int32x2_t b{static_cast<int32_t>(bv[0]), static_cast<int32_t>(bv[1])};
                         acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                             true, a, true, b, acci, false);
                     }
                     {
                         const int32x2_t a = decode_exl3_tile_a_rate12<true>(cur[1], cur[2], lane);
-                        const uint32_t qoff2 = (kq * 2u + 1u) * 2u;
-                        int32x2_t b{0, 0};
-                        if (ok_m[0]) {
-                            const u32x2_t bv = qrow[qoff2];
-                            b[0] = static_cast<int32_t>(bv[0]);
-                            b[1] = static_cast<int32_t>(bv[1]);
-                        }
+                        const u32x2_t bv = *reinterpret_cast<const u32x2_t*>(
+                            s.u.exl3.qcache.codes + qrow_off[0u] + kq_off + 4u);
+                        const int32x2_t b{static_cast<int32_t>(bv[0]), static_cast<int32_t>(bv[1])};
                         acci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                             true, a, true, b, acci, false);
                     }
@@ -207,31 +215,26 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
             }
         } else {
             for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+                const uint32_t buf_row = kDoubleBufQ ? ((kc & 1u) * kBufRowStride) : 0u;
+                const uint32_t buf_code_off = buf_row * 34u;
+                load_qcache(kc, buf_row);
                 float row_scale[kMT];
-                ConstGlobalPtr<u32x2_t> qrow[kMT];
                 int32x8_t acci[kMT];
 #pragma unroll
                 for (uint32_t mt = 0u; mt < kMT; ++mt) {
-                    row_scale[mt] = ok_m[mt] ? qs_g[qb[mt] + kc] : 0.0f;
-                    qrow[mt] = ok_m[mt]
-                        ? reinterpret_cast<ConstGlobalPtr<u32x2_t>>(
-                              qc_g + static_cast<size_t>(qb[mt] + kc) * 32u + lane_high * 2u)
-                        : nullptr;
+                    row_scale[mt] = s.u.exl3.qcache.scales[buf_row + qscale_idx[mt]];
                     acci[mt] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
                 }
 #pragma clang loop unroll(disable)
                 for (uint32_t ks = 0u; ks < 8u; ++ks) {
                     const int32x2_t a = decode_exl3_tile_a(wp, rate_u, lane);
                     wp += kt_stride;
-                    const uint32_t qoff2 = ks * 2u;
+                    const uint32_t qoff = buf_code_off + ks * 4u;
 #pragma unroll
                     for (uint32_t mt = 0u; mt < kMT; ++mt) {
-                        int32x2_t b{0, 0};
-                        if (ok_m[mt]) {
-                            const u32x2_t bv = qrow[mt][qoff2];
-                            b[0] = static_cast<int32_t>(bv[0]);
-                            b[1] = static_cast<int32_t>(bv[1]);
-                        }
+                        const u32x2_t bv = *reinterpret_cast<const u32x2_t*>(
+                            s.u.exl3.qcache.codes + qrow_off[mt] + qoff);
+                        const int32x2_t b{static_cast<int32_t>(bv[0]), static_cast<int32_t>(bv[1])};
                         acci[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                             true, a, true, b, acci[mt], false);
                     }
@@ -243,15 +246,22 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
                         acc[mt][j] += static_cast<float>(acci[mt][j]) * row_scale[mt];
                     }
                 }
+                if constexpr (!kDoubleBufQ) {
+                    lds_barrier();
+                }
             }
         }
     }
 
+    if constexpr (kDoubleBufQ) {
+        lds_barrier();
+    }
     const float grid_step = ::shelf::quantization::exl3::kExl3Int8GridStep;
+    const uint32_t last_m_hi_ep = m_cnt_u - (kMT - 1u) * 16u;
     if (do_rot_u) {
 #pragma unroll
         for (uint32_t mt = 0u; mt < kMT; ++mt) {
-            const uint32_t tile_m = (mt + 1u < kMT) ? 16u : last_m_hi;
+            const uint32_t tile_m = (mt + 1u < kMT) ? 16u : last_m_hi_ep;
             if (lane16 < tile_m) {
                 float* dst = s.u.exl3.accum + static_cast<size_t>(lane16) * 128u +
                              warp * 16u + lane_high * 8u;
@@ -260,12 +270,12 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
             }
             lds_barrier();
             rotate_out_128_bf16_scatter(
-                s.u.exl3.accum, 128u, svh128, out_base, nb_col_off, m_base + mt * 16u, tile_m, s, tid);
+                s.u.exl3.accum, 128u, svh128, out_base, task_nb << 7u, m_base + mt * 16u, tile_m, s, tid);
         }
     } else {
 #pragma unroll
         for (uint32_t mt = 0u; mt < kMT; ++mt) {
-            const uint32_t tile_m = (mt + 1u < kMT) ? 16u : last_m_hi;
+            const uint32_t tile_m = (mt + 1u < kMT) ? 16u : last_m_hi_ep;
             if (lane16 < tile_m) {
                 float* dst = partial_out_m + static_cast<size_t>(mt * 16u + lane16) * partial_m_stride +
                              warp * 16u + lane_high * 8u;
@@ -2460,37 +2470,10 @@ void qwen4_35b_verify_megakernel_kernel(
                                 args.verify_ctrl->sel_expert[m],
                                 args.verify_ctrl->sel_weight[m], lane);
                         }
-                        uint16_t* seen = reinterpret_cast<uint16_t*>(s.red);
-                        seen[p_tid] = 0xFFFFu;
-                        lds_barrier();
-                        if (p_tid == 0u) {
-                            const uint32_t e_begin = args.expert_begin;
-                            const uint32_t e_end = e_begin + args.local_experts;
-                            uint32_t u_cnt = 0u;
-                            for (uint32_t m = 0u; m < m_p; ++m) {
-                                for (uint32_t k_i = 0u; k_i < kTopK; ++k_i) {
-                                    const uint32_t eid =
-                                        static_cast<uint32_t>(args.verify_ctrl->sel_expert[m][k_i]);
-                                    if constexpr (kEp2) {
-                                        if (eid < e_begin || eid >= e_end) continue;
-                                    }
-                                    const uint32_t local_eid = kEp2 ? (eid - e_begin) : eid;
-                                    uint16_t found = seen[local_eid];
-                                    if (found == 0xFFFFu) {
-                                        found = static_cast<uint16_t>(u_cnt);
-                                        seen[local_eid] = found;
-                                        args.verify_ctrl->unique_expert_id[u_cnt] =
-                                            static_cast<int32_t>(local_eid);
-                                        args.verify_ctrl->unique_pair_count[u_cnt] = 0u;
-                                        ++u_cnt;
-                                    }
-                                    const uint32_t p = args.verify_ctrl->unique_pair_count[found]++;
-                                    args.verify_ctrl->unique_pair_m[found][p] = static_cast<uint8_t>(m);
-                                    args.verify_ctrl->unique_pair_k[found][p] = static_cast<uint8_t>(k_i);
-                                }
-                            }
-                            args.verify_ctrl->unique_count = u_cnt;
-                        }
+                        uint32_t tid = p_tid;
+                        asm volatile("" : "+v"(tid));
+                        group_verify_routes<kEp2>(*args.verify_ctrl, s.u.routes, m_p,
+                                                  args.expert_begin, args.local_experts, tid);
                     } else if (cta >= 1u && cta <= 8u && ld.w_shared_gate_proj != runtime::kNoWeight) {
                         const bool is_up = (cta >= 5u);
                         const uint32_t nb = (cta - 1u) & 3u;
@@ -3254,6 +3237,7 @@ void qwen4_35b_verify_megakernel_kernel(
                         const uint32_t* tbase = nullptr;
                         uint32_t rate_x2 = 0u, local_nt = 0u;
                         resolve_exl3_expert_block(tw, task_exp, task_nb, tbase, rate_x2, local_nt);
+                        rate_x2 = uniform_u32(rate_x2);
                         const bool nmajor = uniform_bool((tw.experts <= 1u) || tw.payload.exl3.cpu_nmajor);
                         const uint16_t* svh = do_rotate
                             ? reinterpret_cast<const uint16_t*>(
@@ -3265,34 +3249,42 @@ void qwen4_35b_verify_megakernel_kernel(
                             const uint32_t m_sub = uniform_u32((task_m_count - m0) > 48u ? 48u : (task_m_count - m0));
                             float* sub_partial = do_rotate ? task_partial
                                                            : (task_partial + static_cast<size_t>(m0) * partial_m_stride);
-                            if (m_sub == 1u) {
-                                const uint32_t qb0 = s.u.exl3.q_base_lds[m0];
-                                gemm_exl3_prequant_f32(
-                                    nmajor, tbase, rate_x2, local_nt,
-                                    sc_qc() + static_cast<size_t>(qb0) * 32u, sc_qs() + qb0,
-                                    tw.rows, tw.cols, kc0, kc1, sub_partial, p_tid);
+                            if (m_sub <= 2u && (rate_x2 == 8u || rate_x2 == 12u)) {
+                                if (m_sub == 1u) {
+                                    const uint32_t qb0 = s.u.exl3.q_base_lds[m0];
+                                    gemm_exl3_prequant_f32<false>(
+                                        nmajor, tbase, rate_x2, local_nt,
+                                        sc_qc() + static_cast<size_t>(qb0) * 32u, sc_qs() + qb0,
+                                        tw.rows, tw.cols, kc0, kc1, sub_partial, p_tid);
+                                } else {
+                                    gemm_exl3_prequant_f32_dot2<false>(
+                                        nmajor, tbase, rate_x2, local_nt,
+                                        sc_qc(), sc_qs(), s.u.exl3.q_base_lds + m0,
+                                        tw.rows, tw.cols, kc0, kc1,
+                                        sub_partial, partial_m_stride, p_tid);
+                                }
                                 if (do_rotate) {
                                     rotate_out_128_bf16_scatter(
                                         s.u.exl3.accum, 128u, svh_nb,
-                                        task_out, task_nb * 128u, m0, 1u, s, p_tid);
+                                        task_out, task_nb << 7u, m0, m_sub, s, p_tid);
                                 }
                             } else if (m_sub <= 16u) {
                                 gemm_exl3_prequant_f32_mt<1u>(
                                     nmajor, tbase, rate_x2, local_nt, m0, m_sub,
-                                    sc_qc(), sc_qs(), tw.rows, tw.cols, kc0, kc1,
-                                    do_rotate, svh_nb, task_out, task_nb * 128u,
+                                    args.scratch, tw.rows, tw.cols, kc0, kc1,
+                                    do_rotate, svh_nb, task_out, task_nb,
                                     sub_partial, partial_m_stride, s, p_tid);
                             } else if (m_sub <= 32u) {
                                 gemm_exl3_prequant_f32_mt<2u>(
                                     nmajor, tbase, rate_x2, local_nt, m0, m_sub,
-                                    sc_qc(), sc_qs(), tw.rows, tw.cols, kc0, kc1,
-                                    do_rotate, svh_nb, task_out, task_nb * 128u,
+                                    args.scratch, tw.rows, tw.cols, kc0, kc1,
+                                    do_rotate, svh_nb, task_out, task_nb,
                                     sub_partial, partial_m_stride, s, p_tid);
                             } else {
                                 gemm_exl3_prequant_f32_mt<3u>(
                                     nmajor, tbase, rate_x2, local_nt, m0, m_sub,
-                                    sc_qc(), sc_qs(), tw.rows, tw.cols, kc0, kc1,
-                                    do_rotate, svh_nb, task_out, task_nb * 128u,
+                                    args.scratch, tw.rows, tw.cols, kc0, kc1,
+                                    do_rotate, svh_nb, task_out, task_nb,
                                     sub_partial, partial_m_stride, s, p_tid);
                             }
                         }
